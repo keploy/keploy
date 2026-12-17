@@ -91,6 +91,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
+	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -878,6 +879,30 @@ func (p *Proxy) probeMysqlRecord(
 	// A client that has gone, or a run that has ended, needs no upstream: a
 	// dial still in flight is abandoned rather than waited for.
 	clientGone := !clientSpoke && clientErr != nil && !isTimeout(clientErr)
+	// When handshakes are not held (pre == nil), the client has already sent a
+	// TLS ClientHello, and the probe's own upstream dial is still in flight,
+	// hand that dial off as a pending Predialed so the proxy can complete the
+	// client-side MITM TLS handshake immediately instead of starving the
+	// client's TLSHandshakeTimeout behind a slow upstream TCP connect, while
+	// still reusing that single upstream connection when generic dispatch dials.
+	//
+	// Trade-off in no-hold mode when the upstream is unreachable: the client
+	// completes the MITM TLS handshake, writes its request, and then receives
+	// an unexpected EOF while handleConnection returns the dial error; the
+	// non-MySQL port verdict is also cached even when the pending dial fails.
+	// Plaintext client-first connections keep the synchronous up.stop path in
+	// record mode so immediate upstream refusals surface directly as
+	// upstream-dial-failed (whereas lookUndecidedReplay hands off on any first
+	// client bytes because replay mocks or bypass-rule dispatch may never need
+	// the upstream connection).
+	if clientSpoke && pTls.IsTLSHandshake(clientBytes) && !cancelled && pre == nil && !errors.Is(clientErr, errLookIncomplete) {
+		if pending := up.handoffIfDialing(dstAddr); pending != nil {
+			src := replayConn(srcConn, clientBytes, logger)
+			probe := notMysql("client-spoke-first", src)
+			probe.Predialed = pending
+			return probe, nil
+		}
+	}
 	dstConn, greeting, upErr, dialErr := up.stop(cancelled || clientGone)
 	src := replayConn(srcConn, clientBytes, logger)
 
@@ -1323,9 +1348,10 @@ type upstreamLook struct {
 	done   chan struct{}
 	cancel context.CancelFunc // abandons a dial still in flight
 
-	mu      sync.Mutex
-	conn    net.Conn // the upstream, once reached
-	stopped bool
+	mu       sync.Mutex
+	conn     net.Conn // the upstream, once reached
+	doneDial bool     // true once dialProbeUpstream / pre.Look has returned
+	stopped  bool
 
 	greeting []byte
 	err      error // what ended the read
@@ -1352,7 +1378,10 @@ func startUpstreamLook(ctx context.Context, logger *zap.Logger, dstAddr string, 
 		if conn == nil {
 			c, err := dialProbeUpstream(dialCtx, logger, dstAddr)
 			if err != nil {
+				l.mu.Lock()
 				l.dialErr = err
+				l.doneDial = true
+				l.mu.Unlock()
 				return
 			}
 			conn = c
@@ -1360,7 +1389,7 @@ func startUpstreamLook(ctx context.Context, logger *zap.Logger, dstAddr string, 
 		l.mu.Lock()
 		// errLookIncomplete until the read returns: a read that panics
 		// leaves it, and what it had read is lost with it.
-		l.conn, l.dialErr, l.err = conn, nil, errLookIncomplete
+		l.conn, l.dialErr, l.err, l.doneDial = conn, nil, errLookIncomplete, true
 		stopped := l.stopped
 		l.mu.Unlock()
 		if stopped {
@@ -1370,6 +1399,24 @@ func startUpstreamLook(ctx context.Context, logger *zap.Logger, dstAddr string, 
 		l.greeting, l.err = readGreeting(ctx, conn, matcher)
 	}()
 	return l
+}
+
+// handoffIfDialing detaches an upstream dial that is still in flight so the
+// caller can proceed immediately (for example, to complete a client-side TLS
+// handshake) while still reusing the single upstream connection when a later
+// dial takes it. Returns nil once the dial has already finished, so the caller
+// uses stop synchronously.
+func (l *upstreamLook) handoffIfDialing(dstAddr string) *util.Predialed {
+	l.mu.Lock()
+	if l.conn != nil || l.doneDial {
+		l.mu.Unlock()
+		return nil
+	}
+	l.stopped = true
+	l.mu.Unlock()
+	return util.AdoptPending(dstAddr, l.done, func() (net.Conn, error) {
+		return l.conn, l.dialErr
+	}, l.cancel)
 }
 
 // stop ends the look if it is still reading, and returns the upstream, what

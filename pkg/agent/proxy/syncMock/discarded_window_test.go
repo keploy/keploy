@@ -1441,3 +1441,61 @@ func TestNoteDiscardedWindowFlushDeferredCutDrops(t *testing.T) {
 		}
 	})
 }
+
+func TestDeferredCutOnDropAtMostOnce(t *testing.T) {
+	t.Run("partial_budget_eviction_and_flush_never_double_emits", func(t *testing.T) {
+		base := time.Now().Round(0)
+		m, out, dropped := newPrimedDiscardedTestMgr(t, base)
+		m.pool = newHoldPool(2048)
+
+		const n = 40
+		d0 := base.Add(-40 * time.Second)
+		for i := 0; i < n; i++ {
+			at := d0.Add(time.Duration(i) * 100 * time.Millisecond)
+			m.NoteDiscardedWindow(at, at.Add(50*time.Millisecond))
+			mk := perTestWriteMockAt(at.Add(10*time.Millisecond), fmt.Sprintf("http://dep/dedup/%d", i))
+			mk.ConnectionID = fmt.Sprintf("conn-b-%d", i)
+			m.AddMock(mk)
+		}
+		m.ResolveRange(base.Add(-time.Millisecond), base, "sweep", true, false)
+		drainMockChan(out)
+
+		m.sharedLossMu.Lock()
+		buffered, evicted := len(m.deferredCutMocks), m.deferredCutEvicted
+		m.sharedLossMu.Unlock()
+		if !evicted || buffered == 0 {
+			t.Fatalf("fixture: want both evicted and buffered stubs, got buffered=%d evicted=%v", buffered, evicted)
+		}
+
+		m.FlushDeferredCutDrops()
+		if got := dropped.Load(); got != n {
+			t.Fatalf("FlushDeferredCutDrops with partial budget eviction notified %d times for %d mocks, want %d", got, n, n)
+		}
+	})
+
+	t.Run("evicted_span_overlapped_by_multiple_kept_tests_and_flush_fires_OnDrop_once", func(t *testing.T) {
+		base := time.Now().Round(0)
+		m, out, dropped := newPrimedDiscardedTestMgr(t, base)
+
+		d1 := base.Add(-20 * time.Second)
+		m.NoteDiscardedWindow(d1, d1.Add(200*time.Millisecond))
+		m.AddMock(perTestWriteMockAt(d1.Add(50*time.Millisecond), "http://dep/evicted-once"))
+		m.ResolveRange(base.Add(-time.Millisecond), base, "sweep", true, false)
+		drainMockChan(out)
+
+		m.SetMemoryPressure(true)
+		m.SetMemoryPressure(false)
+
+		if sent := m.SendingTestCase("kept-a", d1, d1.Add(100*time.Millisecond)); sent {
+			t.Fatal("kept-a overlapping cutLost was not refused")
+		}
+		if sent := m.SendingTestCase("kept-b", d1.Add(-time.Second), d1.Add(time.Second)); sent {
+			t.Fatal("kept-b overlapping cutLost was not refused")
+		}
+		m.FlushDeferredCutDrops()
+
+		if got := dropped.Load(); got != 1 {
+			t.Fatalf("evicted span overlapped by 2 kept tests + Flush notified OnDrop %d times, want 1", got)
+		}
+	})
+}

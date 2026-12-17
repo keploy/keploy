@@ -548,8 +548,11 @@ type protoscopeDiff struct {
 	// groups) on either side, by noise path: compared ignoring order, which
 	// element drifted is unknowable.
 	repeatedMessages map[string]bool
-	// steady: a path some occurrence of which did not drift.
-	steady map[string]bool
+	// namesMessage: a path some occurrence of which is a message (or a
+	// group), whose fields are judged themselves: a path naming it would
+	// silence them all, so it is not learned (NoiseSkipOverBroad), even
+	// where another occurrence of the field drifted as a value.
+	namesMessage map[string]bool
 	// expVals, actVals: by noise path, the values of the occurrences that
 	// drifted, each side's, in the same order.
 	expVals, actVals map[string][]string
@@ -601,7 +604,7 @@ func protoscopeFieldsOfBoth(expected, actual string, shapes map[string]models.Gr
 func diffFields(exp, act map[string]protoscopeField, shapes map[string]models.GrpcFieldShape) protoscopeDiff {
 	d := protoscopeDiff{
 		added: map[string]bool{}, removed: map[string]bool{}, typeChanges: map[string]bool{}, valueChanges: map[string]bool{},
-		countChanges: map[string]bool{}, repeatedMessages: map[string]bool{}, steady: map[string]bool{},
+		countChanges: map[string]bool{}, repeatedMessages: map[string]bool{}, namesMessage: map[string]bool{},
 		expVals: map[string][]string{}, actVals: map[string][]string{},
 		packedExp: map[string][]string{}, packedAct: map[string][]string{},
 	}
@@ -620,7 +623,6 @@ func diffFields(exp, act map[string]protoscopeField, shapes map[string]models.Gr
 		switch {
 		case shapes[np].ImplicitPresence && !repeated && holdsDefault(own[p]):
 			// A proto3 default written out: the same value as none.
-			d.steady[np] = true
 		case shapes[np].ImplicitPresence && !repeated:
 			d.valueChanges[np] = true
 		case repeated && !sameWireShape(own[p], first):
@@ -661,27 +663,23 @@ func diffFields(exp, act map[string]protoscopeField, shapes map[string]models.Gr
 			d.valueChanges[np] = true
 			d.expVals[np] = append(d.expVals[np], e.value)
 			d.actVals[np] = append(d.actVals[np], a.value)
-		case e.kind == kindMessage || e.kind == kindGroup:
-			// A message is its fields, judged themselves; a path naming it
-			// would silence them all, so it counts as one that did not
-			// drift (another occurrence of its field may be a string).
-			d.steady[np] = true
+		case e.kind == kindMessage || e.kind == kindGroup || a.kind == kindMessage || a.kind == kindGroup:
+			// A message, on either side, is its fields, judged themselves; a
+			// path naming it would silence them all (another occurrence of
+			// its field may be a string).
+			d.namesMessage[np] = true
 		case e.kind == kindVarint && a.kind == kindVarint && varintText(e.value) == varintText(a.value):
 			// The same varint written in more bytes than it needs.
-			d.steady[np] = true
 		case e.kind == kindVarint && a.kind == kindVarint && shapes[np].Bool && varintZero(e.value) == varintZero(a.value):
 			// A bool written as another varint of the same truth: the same
 			// value (the schema says so).
-			d.steady[np] = true
 		case e.kind == kindVarint && a.kind == kindVarint && shapes[np].Varint32 && sameLow32(e.value, a.value):
 			// A 32-bit field (an int32 written as ten bytes, say) whose
 			// varints differ only above the 32 bits it is read from.
-			d.steady[np] = true
 		case e.value != a.value && lenBytes(e) && lenBytes(a) && samePackedVarints(e.value, a.value, shapes[np]):
 			// A packed list of varints, each element the same value as its
 			// field reads it (a bool's truth, a 32-bit field's low bits)
 			// however it is written.
-			d.steady[np] = true
 		case e.value != a.value && lenBytes(e) && lenBytes(a) && packedCount(e.value, shapes[np]) != packedCount(a.value, shapes[np]):
 			// A packed list (the schema says a repeated scalar) holding
 			// more or fewer elements, or one that does not read as one.
@@ -695,7 +693,12 @@ func diffFields(exp, act map[string]protoscopeField, shapes map[string]models.Gr
 				d.packedAct[np] = append(d.packedAct[np], a.value)
 			}
 		default:
-			d.steady[np] = true
+			// The same value on both sides (a value its pattern allowed on
+			// both, too): it held, and bounds no path learned where another
+			// occurrence of its field drifted, as a field of a JSON list's
+			// items that held in some items (matcher.BodyNoiseFromJSONDiff).
+			// A path that would overrule a pattern is the caller's to refuse
+			// (NoiseFieldPaths: PATTERN_TOO_NARROW).
 		}
 	}
 	for p := range act {
@@ -706,85 +709,186 @@ func diffFields(exp, act map[string]protoscopeField, shapes map[string]models.Gr
 	return d
 }
 
-// reorderedOccurrences are the occurrences of repeated fields (one per
-// message holding the field: its path less the element's index, "2#0.1")
-// that came back in another order, each with its field's noise path ("2.1"),
-// among the fields judge admits: as many elements on both sides, two or
-// more, that the order rule (matcher.LeavesReordered, the one JSON arrays
-// are judged by) calls reordered: some replayed element shares more of its
-// leaves (elementLeaves) with a recorded element at another index than with
-// the one at its own. Elements that also drifted are a reorder too: their
-// fields, paired by position, would otherwise be learned as noise at every
-// position, and the reorder go green. An occurrence inside a reordered one's
-// elements is said by it, and left out.
+// listOccurrences is each occurrence of a field in fields (one per message
+// holding it: its path less the element's index, "2#0.1"), its elements'
+// paths in order ("" for a gap).
+func listOccurrences(fields map[string]protoscopeField) map[string][]string {
+	out := map[string][]string{}
+	for p := range fields {
+		cut := strings.LastIndex(p, "#")
+		i, err := strconv.Atoi(p[cut+1:])
+		if err != nil {
+			continue
+		}
+		list := p[:cut]
+		for len(out[list]) <= i {
+			out[list] = append(out[list], "")
+		}
+		out[list][i] = p
+	}
+	return out
+}
+
+// pairOccurrences pairs the elements of the occurrences of repeated fields
+// (listOccurrences) among the fields judge admits that hold as many
+// elements on both sides, two or more: the pairing comparer
+// (matcher.PairLeaves, by the leaves each element holds, elementLeaves),
+// which pairs by position unless the order rule (matcher.LeavesReordered,
+// the one JSON arrays are judged by) calls the occurrence reordered: some
+// replayed element shares more of its leaves with a recorded element at
+// another index than with the one at its own. Elements that also drifted
+// are a reorder too: their fields, paired by position, would otherwise be
+// learned as noise at every position.
+//
+// paired is a copy of act whose elements of each such occurrence are
+// renumbered to the recorded element each pairs with, so a positional
+// comparison of exp and paired compares each element with its own pair:
+// neither side is reordered, the copy is. moved holds the occurrences
+// paired out of position, unpairable those the rule calls reordered whose
+// elements pair with none (one replaced by an element with nothing in
+// common, or a tie: matcher.PairLeaves), each with its field's noise path
+// ("2.1"). Occurrences are judged outermost first, each after the ones
+// around it were paired; one inside an unpairable occurrence's elements is
+// said by it, and left out.
 //
 // Each judged occurrence's elements are read into leaf sets, nested lists'
 // elements again for each list holding them, each leaf keyed by its path in
 // the element: about the body's fields times the square of the depth of
-// judged lists around them, plus the rule's own (LeavesReordered); the sets
-// live while one occurrence is judged.
-func reorderedOccurrences(exp, act map[string]protoscopeField, shapes map[string]models.GrpcFieldShape, opaque map[string]bool, judge func(np string) bool) map[string]string {
-	// lists: each occurrence of a field, its elements' paths in order.
-	lists := func(fields map[string]protoscopeField) map[string][]string {
-		out := map[string][]string{}
-		for p := range fields {
-			cut := strings.LastIndex(p, "#")
-			i, err := strconv.Atoi(p[cut+1:])
-			if err != nil {
+// judged lists around them, plus the pairing's own (matcher.PairLeaves).
+func pairOccurrences(exp, act map[string]protoscopeField, shapes map[string]models.GrpcFieldShape, opaque map[string]bool, keepOrder bool, judge func(np string) bool) (paired map[string]protoscopeField, moved, unpairable, pairedLists map[string]string) {
+	paired, moved, unpairable, pairedLists = act, map[string]string{}, map[string]string{}, map[string]string{}
+	e := listOccurrences(exp)
+	// By depth (the "#"s in an occurrence's path), outermost first: an
+	// occurrence's path names its elements' recorded indices only once the
+	// lists around it were paired.
+	levels := map[int][]string{}
+	deepest := -1
+	for list, ev := range e {
+		if len(ev) < 2 {
+			continue
+		}
+		depth := strings.Count(list, "#")
+		levels[depth] = append(levels[depth], list)
+		deepest = max(deepest, depth)
+	}
+	expChildren := childIndex(exp)
+	judged := map[string]bool{}
+	for depth := 0; depth <= deepest; depth++ {
+		if len(levels[depth]) == 0 {
+			continue
+		}
+		slices.Sort(levels[depth])
+		a := listOccurrences(paired)
+		actChildren := childIndex(paired)
+		renames := map[string]string{} // live element path -> recorded index's
+		for _, list := range levels[depth] {
+			ev, av := e[list], a[list]
+			if len(ev) != len(av) || insideOccurrence(list, unpairable) {
 				continue
 			}
-			list := p[:cut]
-			for len(out[list]) <= i {
-				out[list] = append(out[list], "")
+			np := fieldNoisePath(list)
+			admit, seen := judged[np]
+			if !seen {
+				admit = judge(np)
+				judged[np] = admit
 			}
-			out[list][i] = p
+			if !admit {
+				continue
+			}
+			rec := make([]map[string]struct{}, len(ev))
+			live := make([]map[string]struct{}, len(av))
+			for i := range ev {
+				rec[i] = elementLeaves(exp, expChildren, shapes, opaque, ev[i])
+				live[i] = elementLeaves(paired, actChildren, shapes, opaque, av[i])
+			}
+			// Compared in order, a list the order rule does not call
+			// reordered pairs by position, as the matcher paired it; so
+			// does a list of scalars whose shared values kept their order
+			// (matcher.ValuesReordered: a window that slid): as a JSON
+			// array of scalars, it is named by its path however its
+			// elements pair, and learned so.
+			if keepOrder {
+				scalars := !holdsMessages(exp, expChildren, ev) && !holdsMessages(paired, actChildren, av)
+				if scalars && !matcher.ValuesReordered(leafSetValues(rec), leafSetValues(live)) ||
+					!scalars && !matcher.LeavesReordered(rec, len(live), func(i int) map[string]struct{} { return live[i] }) {
+					continue
+				}
+			}
+			pairing, ok := matcher.PairLeaves(rec, live)
+			if !ok {
+				unpairable[list] = np
+				continue
+			}
+			pairedLists[list] = np
+			for i, j := range pairing {
+				if i != j && av[j] != "" {
+					renames[av[j]] = list + "#" + strconv.Itoa(i)
+					moved[list] = np
+				}
+			}
 		}
-		return out
-	}
-	e, a := lists(exp), lists(act)
-	var expChildren, actChildren map[string][]string
-	judged := map[string]bool{}
-	out := map[string]string{}
-	for list, ev := range e {
-		av := a[list]
-		if len(ev) != len(av) || len(ev) < 2 {
+		if len(renames) == 0 {
 			continue
 		}
-		np := fieldNoisePath(list)
-		admit, seen := judged[np]
-		if !seen {
-			admit = judge(np)
-			judged[np] = admit
+		next := make(map[string]protoscopeField, len(paired))
+		for p, f := range paired {
+			next[renamedPath(p, renames)] = f
 		}
-		if !admit {
-			continue
-		}
-		if expChildren == nil {
-			expChildren, actChildren = childIndex(exp), childIndex(act)
-		}
-		rec := make([]map[string]struct{}, len(ev))
-		for i := range ev {
-			rec[i] = elementLeaves(exp, expChildren, shapes, opaque, ev[i])
-		}
-		if matcher.LeavesReordered(rec, len(av), func(i int) map[string]struct{} { return elementLeaves(act, actChildren, shapes, opaque, av[i]) }) {
-			out[list] = np
+		paired = next
+	}
+	return paired, moved, unpairable, pairedLists
+}
+
+// holdsMessages reports whether any of a list's elements is a message (or
+// a group): one holding fields (children), as protoscope read it.
+func holdsMessages(fields map[string]protoscopeField, children map[string][]string, elements []string) bool {
+	for _, p := range elements {
+		if k := fields[p].kind; k == kindMessage || k == kindGroup || len(children[p]) > 0 {
+			return true
 		}
 	}
-	for list := range out {
-		if insideOccurrence(list, out) {
-			delete(out, list)
-		}
+	return false
+}
+
+// leafSetValues is each element of a list of scalars (its leaf set) as one
+// value, equal exactly when the sets are.
+func leafSetValues(sets []map[string]struct{}) []string {
+	out := make([]string, len(sets))
+	for i, s := range sets {
+		out[i] = strings.Join(slices.Sorted(maps.Keys(s)), "\x00")
 	}
 	return out
+}
+
+// renamedPath is p with its element path that renames holds (an element's
+// path, "2#1": p itself or a prefix of it ending before a ".") replaced. An
+// element's path holds one "#" more than its list's, so at most one prefix
+// of p is renamed at one depth.
+func renamedPath(p string, renames map[string]string) string {
+	for i := 0; i <= len(p); i++ {
+		if i < len(p) && p[i] != '.' {
+			continue
+		}
+		if to, ok := renames[p[:i]]; ok {
+			return to + p[i:]
+		}
+	}
+	return p
 }
 
 // insideOccurrence reports whether path p lies inside an element of one of
 // occurrences (by occurrence path, "2#0.1"): some prefix of p ending just
 // before a "#" names one: one lookup per "#" in p.
 func insideOccurrence[V any](p string, occurrences map[string]V) bool {
+	return occurrenceOf(p, occurrences) != ""
+}
+
+// occurrenceOf is the outermost of occurrences (by path) that p lies
+// inside, "" for none.
+func occurrenceOf[V any](p string, occurrences map[string]V) string {
 	for i := strings.IndexByte(p, '#'); i >= 0; {
 		if _, ok := occurrences[p[:i]]; ok {
-			return true
+			return p[:i]
 		}
 		j := strings.IndexByte(p[i+1:], '#')
 		if j < 0 {
@@ -792,7 +896,7 @@ func insideOccurrence[V any](p string, occurrences map[string]V) bool {
 		}
 		i += 1 + j
 	}
-	return false
+	return ""
 }
 
 // elementLeaves is the leaf set of the element at path p (one of a list's
@@ -805,12 +909,21 @@ func insideOccurrence[V any](p string, occurrences map[string]V) bool {
 // written out, left out. An element that is no message is the one leaf of
 // its value.
 func elementLeaves(fields map[string]protoscopeField, children map[string][]string, shapes map[string]models.GrpcFieldShape, opaque map[string]bool, p string) map[string]struct{} {
+	return elementLeavesExcept(fields, children, shapes, opaque, p, nil)
+}
+
+// elementLeavesExcept is elementLeaves with the fields whose noise path
+// except holds (nil: none) left out, and what they hold.
+func elementLeavesExcept(fields map[string]protoscopeField, children map[string][]string, shapes map[string]models.GrpcFieldShape, opaque map[string]bool, p string, except map[string]bool) map[string]struct{} {
 	out := map[string]struct{}{}
 	if p == "" {
 		return out
 	}
 	var walk func(q string)
 	walk = func(q string) {
+		if q != p && except[fieldNoisePath(q)] {
+			return
+		}
 		f := fields[q]
 		if q != p && opaque[fieldNoisePath(q)] {
 			// An entry of an opaque field (a map's), which the matcher

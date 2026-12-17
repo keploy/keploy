@@ -453,10 +453,165 @@ func TestTheRunnerStoresTheWorkerMocksAsSessionMocks(t *testing.T) {
 			jwks = append(jwks, m)
 		}
 	}
-	if len(jwks) != 1 || jwks[0].TestModeInfo.Lifetime != models.LifetimeSession || jwks[0].TestModeInfo.IsFiltered {
-		t.Fatalf("stored jwks-1 %d times (%+v); want once, a session mock", len(jwks), jwks)
+	if len(jwks) != 1 || jwks[0].TestModeInfo.Lifetime != models.LifetimeSession || jwks[0].TestModeInfo.IsFiltered || !jwks[0].TestModeInfo.IsSessionMapped {
+		t.Fatalf("stored jwks-1 %d times (%+v); want once, a session-mapped session mock", len(jwks), jwks)
 	}
-	if !slices.Contains(setup.startupMockNames, "jwks-1") {
-		t.Fatalf("names for every step %v; want jwks-1 among them", setup.startupMockNames)
+	if _, ok := setup.workerMockNames["jwks-1"]; !ok {
+		t.Fatalf("setup.workerMockNames = %v; want jwks-1 tracked for mismatch exclusion", setup.workerMockNames)
+	}
+	if slices.Contains(setup.startupMockNames, "jwks-1") {
+		t.Fatalf("setup.startupMockNames = %v; worker mocks must not bloat per-step MockMapping", setup.startupMockNames)
+	}
+	// Verify checkMockMismatches excludes session-served worker mocks.
+	mm := r.checkMockMismatches(setup, []MockRef{{Name: "jwks-1"}, {Name: "own-1"}}, []models.MockState{{Name: "jwks-1", Kind: models.HTTP}, {Name: "own-1", Kind: models.HTTP}})
+	if len(mm.ExpectedMocks) != 1 || mm.ExpectedMocks[0].Name != "own-1" || len(mm.ConsumedMocks) != 1 || mm.ConsumedMocks[0].Name != "own-1" {
+		t.Fatalf("checkMockMismatches did not exclude worker mock jwks-1: %+v", mm)
+	}
+}
+
+// TestTheRunnerCuratedBackgroundFailClosed verifies that Runner.setupTestSet
+// promotes read-only curated-background mocks to session mocks and tracks them
+// in workerMockNames, while failing closed on curated writes (e.g. HTTP POST)
+// and broker message deliveries (e.g. Kafka Fetch with records): those stay
+// per-test and are NOT added to workerMockNames.
+func TestTheRunnerCuratedBackgroundFailClosed(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "")
+	instr := &setupInstr{}
+	roCurated := &models.Mock{
+		Name: "curated-get-1",
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", models.MetadataCuratedReadOnlyKey: "true"},
+			HTTPReq:  &models.HTTPReq{Method: models.Method("GET"), URL: "/cfg"},
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true, IsFiltered: true},
+	}
+	writeCurated := &models.Mock{
+		Name: "curated-post-1",
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks"},
+			HTTPReq:  &models.HTTPReq{Method: models.Method("POST"), URL: "/orders"},
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true, IsFiltered: true},
+	}
+	kafkaDelivery := &models.Mock{
+		Name: "curated-kafka-fetch-1",
+		Kind: models.KAFKA,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", models.MetadataCuratedReadOnlyKey: "true"},
+			GenericRequests: []models.Payload{{
+				Message: []models.OutputBinary{{Data: `{"header":{"apiKey":1,"apiVersion":11}}`}},
+			}},
+			GenericResponses: []models.Payload{{
+				Message: []models.OutputBinary{{Data: `{"body":{"errorCode":0,"topics":[{"partitions":[{"errorCode":0,"recordBatches":[{"records":[{"value":"order-1"}]}]}]}]}}`}},
+			}},
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true, IsFiltered: true},
+	}
+	own := &models.Mock{
+		Name:         "own-1",
+		Kind:         models.HTTP,
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true, IsFiltered: true},
+	}
+	r := &Runner{
+		logger:          zap.NewNop(),
+		instrumentation: instr,
+		mappingDB: &wholeMappingDB{
+			stubMappingDB: &stubMappingDB{mappings: map[string][]models.MockEntry{"step-1": {{Name: "own-1"}}}, hasMeaningful: true},
+			mapping: &models.Mapping{Worker: []models.MockEntry{
+				{Name: "curated-get-1", Rule: models.CuratedBackgroundRule},
+				{Name: "curated-post-1", Rule: models.CuratedBackgroundRule},
+				{Name: "curated-kafka-fetch-1", Rule: models.CuratedBackgroundRule},
+			}},
+		},
+		mockDB: &skippingMockDB{filtered: []*models.Mock{roCurated, writeCurated, kafkaDelivery, own}},
+	}
+	setup, err := r.setupTestSet(context.Background(), "test-set-curated", time.Time{})
+	if err != nil {
+		t.Fatalf("setupTestSet: %v", err)
+	}
+	defer setup.cleanup()
+
+	storedByName := make(map[string]*models.Mock, len(instr.stored))
+	for _, m := range instr.stored {
+		storedByName[m.Name] = m
+	}
+	if got := storedByName["curated-get-1"]; got == nil || got.TestModeInfo.Lifetime != models.LifetimeSession || !got.TestModeInfo.IsSessionMapped {
+		t.Fatalf("curated-get-1 = %+v, want promoted LifetimeSession + IsSessionMapped", got)
+	}
+	if _, ok := setup.workerMockNames["curated-get-1"]; !ok {
+		t.Fatal("promoted curated-get-1 missing from setup.workerMockNames")
+	}
+	for _, failClosed := range []string{"curated-post-1", "curated-kafka-fetch-1"} {
+		got := storedByName[failClosed]
+		if got == nil {
+			t.Fatalf("%s missing from stored mocks", failClosed)
+		}
+		if got.TestModeInfo.Lifetime != models.LifetimePerTest || got.TestModeInfo.IsSessionMapped {
+			t.Fatalf("%s was wrongly promoted: Lifetime=%v IsSessionMapped=%v", failClosed, got.TestModeInfo.Lifetime, got.TestModeInfo.IsSessionMapped)
+		}
+		if _, ok := setup.workerMockNames[failClosed]; ok {
+			t.Fatalf("unpromoted %s must not be tracked in setup.workerMockNames", failClosed)
+		}
+	}
+}
+
+// The runner serves a per-test read the recording proves stable to every
+// step, as keploy test does (models.ServeStableReadsAsSession): two
+// recordings of one read, on two connections, answered alike, are stored on
+// the agent as one session mock each, not as per-test mocks. Under the
+// proven switch a step is answered only from what it owns: they stay
+// per-test.
+func TestTheRunnerStoresAProvenStableReadAsASessionMock(t *testing.T) {
+	const kind models.Kind = "RunnerStableReadTest"
+	t.Cleanup(models.RegisterStableRead(kind, func(m *models.Mock) (models.StableRead, bool) {
+		if m.Spec.HTTPReq == nil {
+			return models.StableRead{}, false
+		}
+		return models.StableRead{Read: m.Spec.HTTPReq.URL, Answer: m.Spec.HTTPReq.Body}, true
+	}))
+	read := func(name, conn string) *models.Mock {
+		return &models.Mock{Name: name, Kind: kind,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "mocks", models.MetadataLifetimeKey: "perTest", "connID": conn},
+				HTTPReq:  &models.HTTPReq{URL: "the-read", Body: "the-answer"},
+			}}
+	}
+	for _, proven := range []bool{false, true} {
+		name := "not proven"
+		if proven {
+			name = "proven switch"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", "")
+			if proven {
+				t.Setenv("KEPLOY_PROVEN", "1")
+			}
+			instr := &setupInstr{}
+			r := &Runner{
+				logger:          zap.NewNop(),
+				instrumentation: instr,
+				mappingDB:       &stubMappingDB{mappings: map[string][]models.MockEntry{}},
+				mockDB:          &skippingMockDB{filtered: []*models.Mock{read("read-1", "1"), read("read-2", "2")}},
+			}
+			setup, err := r.setupTestSet(context.Background(), "test-set-0", time.Time{})
+			if err != nil {
+				t.Fatalf("setupTestSet: %v", err)
+			}
+			defer setup.cleanup()
+			want := models.LifetimeSession
+			if proven {
+				want = models.LifetimePerTest
+			}
+			if len(instr.stored) != 2 {
+				t.Fatalf("stored %d mocks on the agent; want read-1 and read-2 once each", len(instr.stored))
+			}
+			for _, m := range instr.stored {
+				if m.DeriveLifetime(); m.TestModeInfo.Lifetime != want {
+					t.Errorf("%s stored with lifetime %v; want %v", m.Name, m.TestModeInfo.Lifetime, want)
+				}
+			}
+		})
 	}
 }

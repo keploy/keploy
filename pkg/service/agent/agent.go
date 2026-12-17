@@ -52,8 +52,18 @@ type ClientMockStorage struct {
 	// unfilteredDisk (non-nil on the streaming path under strict residency or
 	// when UnfilteredCount exceeds unfilteredResidentLimit) holds the unfiltered
 	// (config/session/connection) pool in a DiskMocks store with bounded
-	// resident memory and lazy HTTP response spilling.
+	// resident memory and lazy HTTP/Mongo response spilling.
 	unfilteredDisk *proxyPkg.DiskMocks
+	// decodedUnf caches a single decoded immutable snapshot of unfilteredDisk
+	// for retain-off stagings (BaseTime, mode switches) when keptGen is
+	// unchanged and neither replaced nor promotedToSession is non-empty.
+	// Callers MUST pass unfOwned=false to FilterConfigMocks*NoDeepCopy so
+	// per-test IsFiltered/consume/hydrate writes land on fresh ShallowCopies
+	// and never mutate the cached snapshot.
+	decodedUnfMu    sync.Mutex
+	decodedUnfGen   uint64
+	decodedUnf      []*models.Mock
+	decodedUnfLoads atomic.Int64
 	// id uniquely identifies this published storage generation; keptGen bumps
 	// whenever loadKeptLearning updates stored mocks or disk onLoad hooks.
 	id      uint64
@@ -1543,6 +1553,9 @@ func (a *Agent) finalizeClientMocks(ctx context.Context, storage *ClientMockStor
 				_ = ps.diskMocks.Close()
 			}
 			if ps.unfilteredDisk != nil && ps.unfilteredDisk != storage.unfilteredDisk {
+				ps.decodedUnfMu.Lock()
+				ps.decodedUnf = nil
+				ps.decodedUnfMu.Unlock()
 				_ = ps.unfilteredDisk.Close()
 			}
 		}
@@ -1673,7 +1686,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	resBudget := proxyPkg.ResolveMockMemoryBudget(a.logger)
 	var disk *proxyPkg.DiskMocks
 	if pkg.IsStrictMockWindow(a.config != nil && a.config.Test.StrictMockWindow) || a.stagesMockReplay() {
-		d, diskErr := proxyPkg.NewDiskMocks(a.logger)
+		d, diskErr := proxyPkg.NewDiskMocksWithBudget(a.logger, diskStoreMemBudgetBytes(resBudget))
 		if diskErr != nil {
 			a.logger.Warn("on-disk mock store unavailable; keeping per-test mocks resident", zap.Error(diskErr))
 		} else {
@@ -1935,6 +1948,27 @@ func (s *ClientMockStorage) noteRefused(mock *models.Mock) {
 		s.refused = map[string]bool{}
 	}
 	s.refused[mock.Name] = !mock.OutsideTestScopes()
+}
+
+// loadUnfilteredSnapshot decodes unfilteredDisk once per keptGen so retain-off
+// stagings (BaseTime, mode switches) with no replacements or lax promotions do
+// not re-read and re-decode the full on-disk unfiltered store on every test.
+// Callers MUST pass unfOwned=false to FilterConfigMocks*NoDeepCopy so the
+// cached slice stays immutable across tests.
+func (s *ClientMockStorage) loadUnfilteredSnapshot(keptGen uint64, unfDisk *proxyPkg.DiskMocks) ([]*models.Mock, error) {
+	s.decodedUnfMu.Lock()
+	defer s.decodedUnfMu.Unlock()
+	if s.decodedUnf != nil && s.decodedUnfGen == keptGen {
+		return s.decodedUnf, nil
+	}
+	loaded, err := unfDisk.LoadAll()
+	if err != nil {
+		return nil, err
+	}
+	s.decodedUnf = loaded
+	s.decodedUnfGen = keptGen
+	s.decodedUnfLoads.Add(1)
+	return loaded, nil
 }
 
 // maxStreamPresize bounds the slice capacity pre-allocated from a /storemocks
@@ -3457,14 +3491,25 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 			originalUnfiltered := residentUnfiltered
 			unfOwned := false
 			if unfDisk != nil {
-				loadedUnf, loadErr := unfDisk.LoadAll()
+				var loadedUnf []*models.Mock
+				var loadErr error
+				reusedSnapshot := false
+				if !proxyPkg.MockWindowDisabled() && len(replaced) == 0 && len(promotedToSession) == 0 {
+					loadedUnf, loadErr = storage.loadUnfilteredSnapshot(keptGen, unfDisk)
+					reusedSnapshot = loadErr == nil
+				} else {
+					loadedUnf, loadErr = unfDisk.LoadAll()
+				}
 				if loadErr != nil {
 					utils.LogError(a.logger, loadErr, "failed to load unfiltered mocks from the agent's on-disk store")
 					return nil, nil, stageRetainPlan{}, loadErr
 				}
 				if len(residentUnfiltered) == 0 {
 					originalUnfiltered = loadedUnf
-					unfOwned = true
+					// Only take ownership when freshly decoded; cached snapshots
+					// MUST stay immutable (unfOwned=false) so per-test IsFiltered,
+					// consume, and HydrateResponse mutations never leak across tests.
+					unfOwned = !reusedSnapshot
 				} else {
 					originalUnfiltered = dedupByName(residentUnfiltered, loadedUnf)
 				}

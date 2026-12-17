@@ -34,6 +34,12 @@ type Predialed struct {
 	// onClosed is what the watch runs, kept so a connection handed back
 	// (Return) is watched again.
 	onClosed func()
+
+	// pending holds an upstream dial still in flight (AdoptPending).
+	pending       bool
+	pendingDone   <-chan struct{}
+	pendingResult func() (net.Conn, error)
+	pendingCancel context.CancelFunc
 }
 
 // NewPredialed wraps conn, dialled to addr by DialUpstream: a pre-dialled
@@ -77,6 +83,24 @@ func Adopt(addr string, conn net.Conn) *Predialed {
 	return &Predialed{addr: addr, conn: conn}
 }
 
+// AdoptPending wraps an upstream dial still in flight at addr as a Predialed.
+// When the client has already spoken first (such as sending a TLS ClientHello),
+// handing the in-flight dial off here lets the proxy start the client-side TLS
+// handshake immediately instead of blocking behind a slow upstream TCP connect,
+// while the connection's first dial of addr still awaits and reuses that exact
+// upstream connection. If nothing dials addr before the connection ends,
+// CloseIfUnused cancels the dial and closes any socket that completed
+// concurrently.
+func AdoptPending(addr string, done <-chan struct{}, result func() (net.Conn, error), cancel context.CancelFunc) *Predialed {
+	return &Predialed{
+		addr:          addr,
+		pending:       true,
+		pendingDone:   done,
+		pendingResult: result,
+		pendingCancel: cancel,
+	}
+}
+
 // Look takes the connection for a look at what its destination sends first
 // (the MySQL detection probe), as the first dial of addr would, but hands it
 // over even when the destination has already closed it: the look reads that
@@ -84,7 +108,8 @@ func Adopt(addr string, conn net.Conn) *Predialed {
 // dial would open a fresh one. Return hands it back. nil when there is none to
 // take (a nil Predialed, taken already, or dialled at another address).
 func (p *Predialed) Look(addr string) net.Conn {
-	return p.takeConn("tcp", addr, false)
+	c, _ := p.takeConn(context.Background(), "tcp", addr, false)
+	return c
 }
 
 // Take is take for a dial made outside this package that dials addr itself
@@ -94,7 +119,8 @@ func (p *Predialed) Look(addr string) net.Conn {
 // caller while the handshake was held, so handing it over passes the app's
 // close through instead of opening a second connection the caller never made.
 func (p *Predialed) Take(addr string) net.Conn {
-	return p.takeConn("tcp", addr, false)
+	c, _ := p.takeConn(context.Background(), "tcp", addr, false)
+	return c
 }
 
 // predialedKey is the context key PredialedFrom reads.
@@ -120,38 +146,93 @@ func PredialedFrom(ctx context.Context) *Predialed {
 
 // take hands the connection to the first dial of its address, once.
 func (p *Predialed) take(network, addr string) net.Conn {
-	return p.takeConn(network, addr, true)
+	c, _ := p.takeConn(context.Background(), network, addr, true)
+	return c
+}
+
+// takeCtx is take bounded by ctx, returning a pending dial error if one failed.
+func (p *Predialed) takeCtx(ctx context.Context, network, addr string) (net.Conn, error) {
+	return p.takeConn(ctx, network, addr, true)
 }
 
 // takeConn is take; one the destination closed is handed over too unless
 // dialling, which dials afresh instead.
-func (p *Predialed) takeConn(network, addr string, dialling bool) net.Conn {
+func (p *Predialed) takeConn(ctx context.Context, network, addr string, dialling bool) (net.Conn, error) {
 	if p == nil || !strings.HasPrefix(network, "tcp") {
-		return nil
+		return nil, nil
 	}
 	p.mu.Lock()
 	if p.taken || (addr != p.addr && !slices.Contains(p.aliases, addr)) {
 		p.mu.Unlock()
-		return nil
+		return nil, nil
 	}
 	p.taken = true
+	pending := p.pending
+	pendingDone := p.pendingDone
+	pendingResult := p.pendingResult
+	pendingCancel := p.pendingCancel
 	done := p.watchDone
+	conn := p.conn
 	p.mu.Unlock()
+	if pending {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		select {
+		case <-pendingDone:
+			if pendingCancel != nil {
+				pendingCancel()
+			}
+			c, err := pendingResult()
+			if err != nil {
+				if dialling {
+					return nil, err
+				}
+				return nil, nil
+			}
+			if c == nil {
+				return nil, nil
+			}
+			p.mu.Lock()
+			p.conn = c
+			p.pending = false
+			p.mu.Unlock()
+			if dialling && closedByPeer(c) {
+				_ = c.Close()
+				return nil, nil
+			}
+			return c, nil
+		case <-ctx.Done():
+			if pendingCancel != nil {
+				pendingCancel()
+			}
+			go func() {
+				<-pendingDone
+				if c, err := pendingResult(); err == nil && c != nil {
+					_ = c.Close()
+				}
+			}()
+			if dialling {
+				return nil, ctx.Err()
+			}
+			return nil, nil
+		}
+	}
 	if done != nil {
 		// End the watch before the connection changes hands: a read
 		// deadline in the past wakes it, and the connection is handed over
 		// with none.
-		_ = p.conn.SetReadDeadline(time.Unix(1, 0))
+		_ = conn.SetReadDeadline(time.Unix(1, 0))
 		<-done
-		_ = p.conn.SetReadDeadline(time.Time{})
+		_ = conn.SetReadDeadline(time.Time{})
 	}
 	// A connection the destination has already closed is no use to the
 	// dial: it dials afresh, as it did before connections were pre-dialled.
-	if dialling && closedByPeer(p.conn) {
-		_ = p.conn.Close()
-		return nil
+	if dialling && closedByPeer(conn) {
+		_ = conn.Close()
+		return nil, nil
 	}
-	return p.conn
+	return conn, nil
 }
 
 // CloseIfUnused closes the connection if no dial took it: the application's
@@ -162,10 +243,29 @@ func (p *Predialed) CloseIfUnused() {
 		return
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !p.taken {
-		p.taken = true
-		_ = p.conn.Close()
+	if p.taken {
+		p.mu.Unlock()
+		return
+	}
+	p.taken = true
+	pending := p.pending
+	pendingDone := p.pendingDone
+	pendingResult := p.pendingResult
+	pendingCancel := p.pendingCancel
+	conn := p.conn
+	p.mu.Unlock()
+	if pending {
+		if pendingCancel != nil {
+			pendingCancel()
+		}
+		<-pendingDone
+		if c, err := pendingResult(); err == nil && c != nil {
+			_ = c.Close()
+		}
+		return
+	}
+	if conn != nil {
+		_ = conn.Close()
 	}
 }
 
@@ -235,7 +335,22 @@ func DialRaw(ctx context.Context, d *net.Dialer, network, addr string, pre *Pred
 // dialRaw is DialRaw, reporting whether the connection was the pre-dialled
 // one.
 func dialRaw(ctx context.Context, d *net.Dialer, network, addr string, pre *Predialed) (net.Conn, bool, error) {
-	if c := pre.take(network, addr); c != nil {
+	takeCtx := ctx
+	if d != nil && d.Timeout != 0 {
+		var cancel context.CancelFunc
+		takeCtx, cancel = context.WithTimeout(takeCtx, d.Timeout)
+		defer cancel()
+	}
+	if d != nil && !d.Deadline.IsZero() {
+		var cancel context.CancelFunc
+		takeCtx, cancel = context.WithDeadline(takeCtx, d.Deadline)
+		defer cancel()
+	}
+	c, err := pre.takeCtx(takeCtx, network, addr)
+	if err != nil {
+		return nil, false, err
+	}
+	if c != nil {
 		return c, true, nil
 	}
 	u, err := DialUpstream(ctx, d, network, addr)

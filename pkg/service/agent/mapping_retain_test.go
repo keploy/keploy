@@ -607,10 +607,11 @@ func TestMappingReplayUnfilteredParityWithFullStage(t *testing.T) {
 		}
 	}
 
-	// Only 2 LoadAll calls total: 1 at BaseTime + 1 forced fallback after DeleteUnFilteredMock at test 20.
+	// Only 1 LoadAll call total: 1 at BaseTime, reused from the immutable
+	// decoded snapshot on the post-DeleteUnFilteredMock fallback.
 	st := loadStorage(t, retAgent)
-	if got := st.unfilteredDisk.LoadAllCalls(); got != 2 {
-		t.Fatalf("retAgent unfilteredDisk.LoadAllCalls() = %d, want 2 (1 initial + 1 post-DeleteUnFilteredMock)", got)
+	if got := st.unfilteredDisk.LoadAllCalls(); got != 1 {
+		t.Fatalf("retAgent unfilteredDisk.LoadAllCalls() = %d, want 1 (1 initial, reused on post-DeleteUnFilteredMock fallback)", got)
 	}
 }
 
@@ -899,11 +900,12 @@ func TestMappingReplayBindingParityMatrix(t *testing.T) {
 			compareAll(t, s.name, refProxy.mm, retProxy.mm)
 		}
 
-		// LoadAll: 1 at BaseTime + 1 on derived-replaced-test3 + 1 on mapped-4-after-replaced.
-		// Crucially: mapped-0, empty-mapping-nonexact, empty-mapping-exact added ZERO extra LoadAll!
+		// LoadAll: 1 at BaseTime + 1 on derived-replaced-test3 (len(replaced)>0
+		// bypasses snapshot reuse); mapped-4-after-replaced reuses the cached
+		// immutable snapshot and empty-mapping transitions add ZERO extra LoadAll!
 		st := loadStorage(t, retAgent)
-		if got := st.unfilteredDisk.LoadAllCalls(); got != 3 {
-			t.Fatalf("LoadAllCalls = %d, want 3 (1 BaseTime + 1 replaced + 1 post-replaced; 0 on empty-mapping transitions)", got)
+		if got := st.unfilteredDisk.LoadAllCalls(); got != 2 {
+			t.Fatalf("LoadAllCalls = %d, want 2 (1 BaseTime + 1 replaced; post-replaced reuses snapshot, 0 on empty-mapping transitions)", got)
 		}
 	})
 

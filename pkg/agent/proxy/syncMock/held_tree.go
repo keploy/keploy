@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"math/bits"
 	"sort"
 	"time"
 
@@ -20,6 +21,18 @@ const (
 // O(H) memmove shifts under SyncMockManager.mu.
 type heldTree struct {
 	root *heldNode
+	// ops counts B-tree work performed by insert, takeRange, and
+	// dropOldestToCap: node visits, slice shifts/splits/compactions, and
+	// takeRange leaf binary-search probes (not insert/inner searches or
+	// read-only tree walks). Guarded by the caller's SyncMockManager.mu;
+	// used by scale tests alongside wall-clock bounds to guard O(log H)
+	// tree work without TSAN timing sensitivity (deterministic for
+	// single-threaded sequences and bounded under concurrent load).
+	ops uint64
+}
+
+func (t *heldTree) workOps() uint64 {
+	return t.ops
 }
 
 type heldNode struct {
@@ -101,6 +114,7 @@ func (t *heldTree) collapseRoot() {
 func (t *heldTree) insert(h heldMock) {
 	at := h.mock.Spec.ReqTimestampMock
 	if t.root == nil {
+		t.ops++
 		entries := make([]heldMock, 1, 16)
 		entries[0] = h
 		s := 0
@@ -118,7 +132,8 @@ func (t *heldTree) insert(h heldMock) {
 		}
 		return
 	}
-	if right := insertHeldNode(t.root, h, at); right != nil {
+	if right := insertHeldNode(t.root, h, at, &t.ops); right != nil {
+		t.ops++
 		nr := &heldNode{
 			leaf:     false,
 			children: []*heldNode{t.root, right},
@@ -128,13 +143,15 @@ func (t *heldTree) insert(h heldMock) {
 	}
 }
 
-func insertHeldNode(n *heldNode, h heldMock, at time.Time) *heldNode {
+func insertHeldNode(n *heldNode, h heldMock, at time.Time, ops *uint64) *heldNode {
+	*ops++
 	if n.leaf {
 		i := sort.Search(len(n.entries), func(i int) bool {
 			return at.Before(n.entries[i].mock.Spec.ReqTimestampMock)
 		})
 		n.entries = append(n.entries, heldMock{})
 		copy(n.entries[i+1:], n.entries[i:])
+		*ops += uint64(len(n.entries) - i)
 		n.entries[i] = h
 		n.count++
 		n.bytes += h.size
@@ -151,6 +168,7 @@ func insertHeldNode(n *heldNode, h heldMock, at time.Time) *heldNode {
 			return nil
 		}
 		mid := len(n.entries) / 2
+		*ops += uint64(len(n.entries))
 		rightEntries := make([]heldMock, len(n.entries)-mid, heldLeafMax)
 		copy(rightEntries, n.entries[mid:])
 		clear(n.entries[mid:])
@@ -170,7 +188,7 @@ func insertHeldNode(n *heldNode, h heldMock, at time.Time) *heldNode {
 	if idx < 0 {
 		idx = 0
 	}
-	right := insertHeldNode(n.children[idx], h, at)
+	right := insertHeldNode(n.children[idx], h, at, ops)
 	if right == nil {
 		n.count++
 		n.bytes += h.size
@@ -188,12 +206,14 @@ func insertHeldNode(n *heldNode, h heldMock, at time.Time) *heldNode {
 	pos := idx + 1
 	n.children = append(n.children, nil)
 	copy(n.children[pos+1:], n.children[pos:])
+	*ops += uint64(len(n.children) - pos)
 	n.children[pos] = right
 	if len(n.children) <= heldInnerMax {
 		n.recompute()
 		return nil
 	}
 	mid := len(n.children) / 2
+	*ops += uint64(len(n.children))
 	rightChildren := make([]*heldNode, len(n.children)-mid, heldInnerMax)
 	copy(rightChildren, n.children[mid:])
 	clear(n.children[mid:])
@@ -210,7 +230,7 @@ func (t *heldTree) takeRange(start, end, sharedFrom time.Time, others claims, se
 	if t.root == nil || start.After(end) || end.Before(t.root.minAt) || start.After(t.root.maxAt) {
 		return nil, 0, 0
 	}
-	if takeRangeNode(t.root, start, end, sharedFrom, others, self, &taken, &deltaBytes, &deltaShared) {
+	if takeRangeNode(t.root, start, end, sharedFrom, others, self, &taken, &deltaBytes, &deltaShared, &t.ops) {
 		t.root = nil
 		return taken, deltaBytes, deltaShared
 	}
@@ -238,17 +258,21 @@ func takeRangeNode(
 	taken *[]*models.Mock,
 	deltaBytes *int64,
 	deltaShared *int,
+	ops *uint64,
 ) (emptied bool) {
+	*ops++
 	if end.Before(n.minAt) || start.After(n.maxAt) {
 		return false
 	}
 	if sharedFrom.IsZero() && !n.minAt.Before(start) && !n.maxAt.After(end) {
+		*ops += uint64(n.count)
 		collectAllMocks(n, taken)
 		*deltaBytes -= n.bytes
 		*deltaShared -= n.shared
 		return true
 	}
 	if n.leaf {
+		*ops += uint64(2 * bits.Len(uint(len(n.entries))))
 		lo := sort.Search(len(n.entries), func(i int) bool {
 			return !n.entries[i].mock.Spec.ReqTimestampMock.Before(start)
 		})
@@ -258,6 +282,7 @@ func takeRangeNode(
 		if lo >= hi {
 			return false
 		}
+		*ops += uint64(len(n.entries) - lo)
 		if sharedFrom.IsZero() {
 			for i := lo; i < hi; i++ {
 				h := n.entries[i]
@@ -316,7 +341,7 @@ func takeRangeNode(
 		}
 		beforeCount := c.count
 		beforeShared := c.shared
-		if takeRangeNode(c, start, end, sharedFrom, others, self, taken, deltaBytes, deltaShared) {
+		if takeRangeNode(c, start, end, sharedFrom, others, self, taken, deltaBytes, deltaShared, ops) {
 			changed = true
 			continue
 		}
@@ -327,6 +352,7 @@ func takeRangeNode(
 		stay++
 	}
 	if stay != i {
+		*ops += uint64(len(n.children) - stay)
 		k := stay + copy(n.children[stay:], n.children[i:])
 		clear(n.children[k:])
 		n.children = n.children[:k]
@@ -449,7 +475,7 @@ func (t *heldTree) dropOldestToCap(targetBytes int64, visit func(heldMock)) (del
 		return 0, 0
 	}
 	need := t.root.bytes - targetBytes
-	if dropOldestBytesNode(t.root, &need, visit, &deltaBytes, &deltaShared) {
+	if dropOldestBytesNode(t.root, &need, visit, &deltaBytes, &deltaShared, &t.ops) {
 		t.root = nil
 		return deltaBytes, deltaShared
 	}
@@ -463,11 +489,14 @@ func dropOldestBytesNode(
 	visit func(heldMock),
 	deltaBytes *int64,
 	deltaShared *int,
+	ops *uint64,
 ) (emptied bool) {
+	*ops++
 	if *need <= 0 {
 		return false
 	}
 	if n.bytes <= *need {
+		*ops += uint64(n.count)
 		visitAllHeld(n, visit)
 		*need -= n.bytes
 		*deltaBytes -= n.bytes
@@ -475,6 +504,7 @@ func dropOldestBytesNode(
 		return true
 	}
 	if n.leaf {
+		*ops += uint64(len(n.entries))
 		cut := 0
 		for cut < len(n.entries) && *need > 0 {
 			h := n.entries[cut]
@@ -500,7 +530,7 @@ func dropOldestBytesNode(
 	for i := 0; i < len(n.children) && *need > 0; i++ {
 		c := n.children[i]
 		beforeCount := c.count
-		if dropOldestBytesNode(c, need, visit, deltaBytes, deltaShared) {
+		if dropOldestBytesNode(c, need, visit, deltaBytes, deltaShared, ops) {
 			removed = i + 1
 			changed = true
 			continue
@@ -511,6 +541,7 @@ func dropOldestBytesNode(
 		break
 	}
 	if removed > 0 {
+		*ops += uint64(len(n.children) - removed)
 		k := copy(n.children, n.children[removed:])
 		clear(n.children[k:])
 		n.children = n.children[:k]

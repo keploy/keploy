@@ -288,9 +288,20 @@ func (p *Proxy) lookUndecidedReplay(ctx context.Context, logger *zap.Logger, src
 	}
 	// A client that has gone, or a run that has ended, needs no server: a
 	// dial still in flight is abandoned rather than waited for. One that
-	// spoke may be passed through yet, by what it showed.
+	// spoke (plaintext or TLS) already decided client-first dispatch: in
+	// replay mode, the connection may be served from mocks or a bypass rule,
+	// so hand any still-in-flight server dial off as a pending Predialed
+	// rather than blocking dispatch behind a slow or blackholed server
+	// connect. The caller reuses that single dial if it passes through, or
+	// cancels it via CloseIfUnused if mocks serve the connection.
 	clientSpoke := len(read) > 0
 	clientGone := !clientSpoke && readErr != nil && !isTimeout(readErr)
+	if clientSpoke && ctx.Err() == nil && pre == nil && !errors.Is(readErr, errLookIncomplete) {
+		if pending := up.handoffIfDialing(dstAddr); pending != nil {
+			look.Predialed = pending
+			return look, nil
+		}
+	}
 	conn, first, upErr, dialErr := up.stop(clientGone || ctx.Err() != nil)
 	switch {
 	case errors.Is(readErr, errLookIncomplete) || errors.Is(upErr, errLookIncomplete) || errors.Is(dialErr, errLookIncomplete):
@@ -380,9 +391,10 @@ type serverLook struct {
 	done   chan struct{}
 	cancel context.CancelFunc // abandons a dial still in flight
 
-	mu      sync.Mutex
-	conn    net.Conn
-	stopped bool
+	mu       sync.Mutex
+	conn     net.Conn
+	doneDial bool
+	stopped  bool
 
 	first   []byte
 	err     error // what ended the read
@@ -401,13 +413,16 @@ func startServerLook(ctx context.Context, logger *zap.Logger, dstAddr string, pr
 		if conn == nil {
 			c, err := dialProbeUpstream(dialCtx, logger, dstAddr)
 			if err != nil {
+				l.mu.Lock()
 				l.dialErr = err
+				l.doneDial = true
+				l.mu.Unlock()
 				return
 			}
 			conn = c
 		}
 		l.mu.Lock()
-		l.conn, l.dialErr, l.err = conn, nil, errLookIncomplete
+		l.conn, l.dialErr, l.err, l.doneDial = conn, nil, errLookIncomplete, true
 		stopped := l.stopped
 		l.mu.Unlock()
 		if stopped {
@@ -419,6 +434,22 @@ func startServerLook(ctx context.Context, logger *zap.Logger, dstAddr string, pr
 		l.first, l.err = buf[:n], err
 	}()
 	return l
+}
+
+// handoffIfDialing detaches a server dial still in flight so a client that
+// already spoke first does not wait on a slow upstream connect before its
+// client-side TLS handshake or bypass-rule check.
+func (l *serverLook) handoffIfDialing(dstAddr string) *util.Predialed {
+	l.mu.Lock()
+	if l.conn != nil || l.doneDial {
+		l.mu.Unlock()
+		return nil
+	}
+	l.stopped = true
+	l.mu.Unlock()
+	return util.AdoptPending(dstAddr, l.done, func() (net.Conn, error) {
+		return l.conn, l.dialErr
+	}, l.cancel)
 }
 
 // stop ends the look if it is still reading, and returns the server, what was
