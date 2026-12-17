@@ -1158,7 +1158,19 @@ func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, t
 		if !started {
 			return true, ""
 		}
-		return waitForAppReady(ctx, r.logger, r.config, probeTargetForSet(ctx, r.config.Test, testCases, testSetID, r.logger, appPortReachabilityOf(r.instrumentation), publishedPortsOf(r.logger, r.instrumentation).of(testSetID))), ""
+		probe := probeTargetForSet(ctx, r.config.Test, testCases, testSetID, r.logger, appPortReachabilityOf(r.instrumentation), publishedPortsOf(r.logger, r.instrumentation).of(testSetID))
+		ready, why, probedAddr := waitForAppReadyStatus(ctx, r.logger, r.config, probe)
+		if probedAddr != "" {
+			if host, _, err := net.SplitHostPort(probedAddr); err == nil && host != "" {
+				r.readyHosts.Store(testSetID, []string{host})
+			}
+		}
+		if ready {
+			r.clearKeptAppNeverReady()
+		} else if why != "" {
+			r.setKeptAppNeverReady(why, probedAddr)
+		}
+		return ready, why
 	}
 	p := provenReadiness{logger: r.logger, cfg: r.config, docker: utils.IsDockerCmd(utils.CmdType(r.config.CommandType)), keys: models.LogKeys(ctx)}
 	scheme, host, port, ok := firstDialTarget(ctx, r.config.Test, testCases, testSetID, r.logger, publishedPortsOf(r.logger, r.instrumentation).of(testSetID))
@@ -1282,4 +1294,32 @@ func (r *Replayer) markReadiness(ctx context.Context) {
 // waitForAppReady's --delay would be dead time per set).
 func waitsForApp(serveTest, firstSet bool) bool {
 	return !serveTest || firstSet || provenswitch.On()
+}
+
+// waitForKeptOrFreshApp runs the readiness gate for testSetID across both the
+// compose and non-compose branches. When an earlier test set in the same
+// kept-alive run hit the readiness ceiling, later sets never assume the app is
+// "already warm": they record the probed host for log redaction on testSetID,
+// probe once whether the port now accepts (running full appReady if so to
+// honor Stage 2 HTTP/gRPC checks), and otherwise return the stored not-ready
+// reason immediately without re-paying the full ceiling.
+func (r *Replayer) waitForKeptOrFreshApp(ctx context.Context, testCases []*models.TestCase, testSetID string, serveTest, warm bool) (bool, string) {
+	if !waitsForApp(serveTest, r.isFirstTestSet) {
+		if why, addr := r.keptAppNeverReady(); why != "" {
+			if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
+				r.readyHosts.Store(testSetID, []string{host})
+			}
+			if addr != "" && tcpAddressAcceptsOnce(ctx, addr) {
+				r.clearKeptAppNeverReady()
+				return r.appReady(ctx, testCases, testSetID, true, warm)
+			}
+			if ctx.Err() != nil {
+				return false, ""
+			}
+			return false, why
+		}
+		r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
+		return true, ""
+	}
+	return r.appReady(ctx, testCases, testSetID, true, warm)
 }

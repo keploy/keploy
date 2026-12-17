@@ -14,10 +14,6 @@ archives:
     name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
     builds:
       - keploy
-      - keploy-windows
-    format_overrides:
-      - goos: windows
-        format: binary
 
 builds:
   - binary: keploy
@@ -51,7 +47,6 @@ builds:
     goos:
       - linux
       - darwin
-      - windows
     goarch:
       - amd64
       - arm64
@@ -60,8 +55,6 @@ builds:
     # done by release.yml's build-darwin job, not here — this
     # config has no universal_binaries block and no darwin post hook.
     ignore:
-      - goos: windows
-        goarch: amd64
       - goos: darwin
         goarch: amd64
     tags:
@@ -155,25 +148,3 @@ builds:
           - viper_bind_struct
           - netgo
           - osusergo
-
-  - binary: keploy
-    id: keploy-windows
-    main: ./main.go
-    ldflags:
-      - -s -w -X main.dsn={{.Env.SENTRY_DSN_BINARY}}
-      - -s -w -X main.version={{.Version}}
-      - -s -w -X main.apiServerURI={{.Env.SERVER_URL}}
-      - -s -w -X main.gitHubClientID={{.Env.GITHUB_APP_CLIENT_ID}}
-    # Still cgo, but no longer for the interception backend — that is pure Go
-    # now. The Postgres integration pulls pg_query_go, which embeds the
-    # Postgres parser in C, so the mingw cross-toolchain stays.
-    env:
-      - CGO_ENABLED=1
-      - CC=x86_64-w64-mingw32-gcc
-      - CXX=x86_64-w64-mingw32-g++
-    goos:
-      - windows
-    goarch:
-      - amd64
-    tags:
-      - viper_bind_struct

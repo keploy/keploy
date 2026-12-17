@@ -140,6 +140,9 @@ type payloadOnDisk struct {
 	longSummary, longTarget bool
 	// fingerprint is RequestFingerprint's.
 	fingerprint string
+	// stableRead is StableReadOf's, nil when the mock is no read its kind
+	// declares (RegisterStableRead).
+	stableRead *StableRead
 	// matched has the bit of each registry in onDiskPredicates that matched
 	// the mock.
 	matched uint8
@@ -192,6 +195,12 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 		mysqlSessionReusable:    mysqlIsSessionReusableCommand(m),
 	}
 	d.fingerprint = requestFingerprint(m)
+	// What the mock reads, for ServeStableReadsAsSession: worked out
+	// whatever the proven switch says now, as an index kept across runs
+	// (the mock file's index cache) may serve a run without it.
+	if r, ok := stableReadOf(m); ok {
+		d.stableRead = &r
+	}
 	d.summary, d.longSummary = keptDisplay(MockSummaryFromSpec(m))
 	d.target, d.longTarget = keptDisplay(MockTargetFromSpec(m))
 	d.authored = m.Spec.Authored != nil
@@ -377,6 +386,9 @@ func (m *Mock) IndexEntryBytes() int64 {
 	d := m.onDisk
 	// d.at.Name is m.Name's string, not a copy.
 	n += str(d.summary) + str(d.target) + str(d.fingerprint)
+	if sr := d.stableRead; sr != nil {
+		n += int(unsafe.Sizeof(*sr)) + str(sr.Read) + str(sr.Answer)
+	}
 	if f := d.fault; f != nil {
 		n += int(unsafe.Sizeof(*f)) + str(f.Observed)
 	}

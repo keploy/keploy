@@ -122,6 +122,15 @@ func (m *SyncMockManager) EndRecording() {
 
 	m.mu.Lock()
 	mocks := len(m.buffer)
+	var countable uint64
+	for _, mk := range m.buffer {
+		if mk != nil && !mk.IsUndelivered() {
+			countable++
+		}
+	}
+	if countable > 0 {
+		m.endRecordingBufferDrops.Add(countable)
+	}
 	clear(m.buffer)
 	m.buffer = m.buffer[:0]
 	m.keepSettledLocked(0, m.settled.at[:0])

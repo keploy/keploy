@@ -4864,7 +4864,7 @@ func filterConfigMocksMappingMode(_ context.Context, logger *zap.Logger, m []*mo
 		if p.Version != "api.keploy.io/v1beta1" && p.Version != "api.keploy.io/v1beta2" {
 			isNonKeploy = true
 		}
-		p.TestModeInfo.IsFiltered = mapping[p.Name]
+		p.TestModeInfo.IsFiltered = mapping[p.Name] || p.TestModeInfo.IsSessionMapped
 		pool = append(pool, p)
 	}
 	if isNonKeploy {

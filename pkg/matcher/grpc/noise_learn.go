@@ -50,7 +50,9 @@ import (
 // have reached such a field.
 //
 // ignoreOrdering is the replay's (test.ignoreOrdering), as
-// matcher.BodyNoiseFromJSONDiff takes it.
+// matcher.BodyNoiseFromJSONDiff takes it, and as the comparison used it
+// (Match): a list's elements in any order when it is on, in order when it is
+// off, the recorded schema read or not.
 func NoiseFieldPaths(r models.Result, ignoreOrdering bool) (paths []string, skipped []matcher.NoiseSkip, why string, reason models.NoiseFailureReason) {
 	var row *models.BodyResult
 	messages := 0

@@ -105,9 +105,10 @@ type FakeConn struct {
 	// (0 while there is no run), and the first and last capture time
 	// (ReadAt, UnixNano) among them. reportRun is told of the run once it
 	// ends (endRunLocked).
-	runFirst       uint32
-	runFrom, runTo int64
-	reportRun      func(Dropped)
+	runFirst        uint32
+	runFrom, runTo  int64
+	floorDroppedSeq uint64
+	reportRun       func(Dropped)
 	// tap is Tap's: told of every byte as it leaves the FakeConn, nil while
 	// there is none. It takes the place of a copy of consumed kept under mu,
 	// so the FakeConn is no larger for it.
@@ -743,6 +744,9 @@ func noRun(Dropped) {}
 // (floorCoversLocked): fill refuses an unnumbered chunk under a floor. Caller
 // holds mu.
 func (f *FakeConn) dropLocked(c Chunk) {
+	if c.SeqNo > f.floorDroppedSeq {
+		f.floorDroppedSeq = c.SeqNo
+	}
 	if f.runFirst == 0 {
 		f.runFirst = c.ConnSeq
 	}
@@ -809,6 +813,17 @@ func (f *FakeConn) DropBefore(seq uint32, report func(Dropped)) {
 	}
 	f.floor, f.reportRun = seq, report
 	f.mu.Unlock()
+}
+
+// FloorDroppedSeqNo returns the highest Chunk.SeqNo intentionally discarded by
+// DropBefore (or SkipThrough before the floor). Gap-detecting parsers use this
+// so chunks deliberately dropped by the floor (such as unsolicited server bytes
+// before the first request) are never mistaken for capture holes.
+func (f *FakeConn) FloorDroppedSeqNo() uint64 {
+	f.mu.Lock()
+	seq := f.floorDroppedSeq
+	f.mu.Unlock()
+	return seq
 }
 
 // SettleStart puts the stream's start behind it for a reader that will not

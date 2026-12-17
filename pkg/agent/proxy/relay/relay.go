@@ -155,6 +155,18 @@ type Relay struct {
 	// notTakenChunks and notTakenBytes count the destination chunks the
 	// client did not take, which the parser was not given.
 	notTakenChunks, notTakenBytes atomic.Int64
+	// clientRead counts the bytes read from the client's socket, teed or
+	// not. Past the client stream's ReadThrough, it is what the client sent
+	// that the parser never consumed (chargeUpgradeNotMade).
+	clientRead atomic.Int64
+	// upgradeNotMadeAt is armed by an upgrade the relay could not make with
+	// no client bytes past the parser's read yet: one more than the client
+	// stream's ReadThrough then, and 0 when nothing is armed. The first
+	// client byte read past it charges the loss (chargeUpgradeOnRawBytes).
+	upgradeNotMadeAt atomic.Int64
+	// upgradeChargedThrough is clientRead as the last upgrade not made was
+	// charged: raw bytes up to it are charged already (claimUpgradeLoss).
+	upgradeChargedThrough atomic.Int64
 	// destReset: the destination's forwarder read a reset (ECONNRESET), so
 	// run makes the proxy's close of the client a reset too
 	// (resetClientOnClose).
@@ -923,6 +935,8 @@ func (r *Relay) forward(
 			t.noteCarried(chunk.ReadAt)
 			if dir == fakeconn.FromClient {
 				chunk.ConnSeq = r.order.FromClient()
+				r.clientRead.Add(int64(n))
+				r.chargeUpgradeOnRawBytes(ctx)
 			} else {
 				// AfterClientClose: numbered after the client's FIN (numbered
 				// below, as the client's Read returns io.EOF), by

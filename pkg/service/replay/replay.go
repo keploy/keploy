@@ -679,8 +679,16 @@ type Replayer struct {
 	envRewrites   atomic.Pointer[[]models.EnvRewrite]
 	notJudgedSets map[string]bool
 	// neverReadySets are those of them not judged because their application
-	// never got ready (proven switch): they ran no test, and have no results.
+	// never got ready: they ran no test, and have no results.
 	neverReadySets map[string]bool
+	// neverReadyReasons holds the honest not-ready reason for each set in
+	// neverReadySets so Start can pass it via SetHalt to AfterTestSetRun.
+	neverReadyReasons map[string]string
+	// keptAppNeverReadyWhy/Addr remember a readiness ceiling failure on a
+	// kept-alive app so later test sets in the same run do not skip readiness
+	// as "already warm" and fire into a still-refusing port.
+	keptAppNeverReadyWhy  string
+	keptAppNeverReadyAddr string
 	// noVerdictSets are, per test set of this run, its tests that got no
 	// verdict (TestResult.VerdictUnknown), whatever the set's status:
 	// markNoVerdict. A stop that takes the set to USER_ABORT skips the rules
@@ -1534,6 +1542,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 	r.testRunID = testRunID
 	r.firstRun = true
 	r.keptAppWaited = false
+	r.clearKeptAppNeverReady()
 	// What the run's last set does is done by the last set that runs
 	// (noLaterSetRuns), not by the last set by its place: a later set that
 	// is wholly ignored or has no test case returns before it begins its
@@ -1908,6 +1917,8 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 		setEndCtx := ctx
 		if at, ok := setStopAt[testSet]; ok {
 			setEndCtx = WithSetHaltAppLogs(WithSetHalt(ctx, setStops[at]), setStopLogs[testSet])
+		} else if reason := r.neverReadyReason(testSet); reason != "" {
+			setEndCtx = WithSetHalt(ctx, reason)
 		}
 		r.completeTestReportMu.RLock()
 		setRefusal := r.setRefusal
@@ -3039,11 +3050,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if _, ok := r.hookImpl.(wholeSetMockMutator); ok {
 			return nil, nil, errWholeSetMockMutator
 		}
-		// The mocks the set's worker-mock rules marked, read once: the
-		// mapping-based loader names them for every test, and every path
-		// serves them as session mocks (models.ServeAsSession).
-		workerMocks := r.defaultWorkerScope(ctx, testSetID)
-		useMappingBased, expectedTestMockMappings, startupMockNames = r.determineMockingStrategyWith(ctx, testSetID, isMappingEnabled, workerMocks)
+		// The mocks the set's worker-mock rules and two-pass curation marked,
+		// read once: user worker-rule entries are promoted unconditionally and
+		// curated-background entries only when read-only and non-delivery
+		// (models.ServeWorkerScopeAsSession).
+		workerRuleMocks, curatedMocks := r.defaultWorkerScopeSplit(ctx, testSetID)
+		useMappingBased, expectedTestMockMappings, startupMockNames = r.determineMockingStrategy(ctx, testSetID, isMappingEnabled)
 		// fromWindows: under the proven switch, a set with no mappings.yaml,
 		// whose test windows say what each test case owns once its mocks are
 		// read (windowOwnership).
@@ -3103,6 +3115,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			mocksThatHaveMappings[n] = true
 			mocksWeNeed[n] = true
 		}
+		// Session-served worker mocks (worker-rule: and curation-background)
+		// are loaded once for the set and marked IsSessionMapped by
+		// ServeWorkerScopeAsSession so mapping-mode match preference holds
+		// without repeating every worker name in every test's MockMapping
+		// (O(T*C)). Curated entries that fail the read-only/non-delivery guard
+		// remain in filtered (per-test).
+		for _, n := range workerRuleMocks {
+			mocksThatHaveMappings[n] = true
+			mocksWeNeed[n] = true
+		}
+		for _, n := range curatedMocks {
+			mocksThatHaveMappings[n] = true
+			mocksWeNeed[n] = true
+		}
 
 		if isMappingEnabled && len(expectedTestMockMappings) > 0 {
 			// Populate the Registry
@@ -3140,11 +3166,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 		}
 		// Get all mocks for mapping-based filtering
-		filtered, unfiltered, payloads, lookup, skipped, err := r.loadTestSetMocks(ctx, testSetID, mocksThatHaveMappings, mocksWeNeed)
+		filtered, unfiltered, payloads, lookup, skipped, whole, err := r.loadTestSetMocks(ctx, testSetID, mocksThatHaveMappings, mocksWeNeed)
 		if err != nil {
 			return nil, nil, err
 		}
-		filtered, unfiltered = models.ServeAsSession(filtered, unfiltered, workerMocks)
+		filtered, unfiltered = models.ServeWorkerScopeAsSession(filtered, unfiltered, workerRuleMocks, curatedMocks)
+		// A per-test read the recording proves stable (the same read
+		// answered alike in several tests or on several connections, or one
+		// its parser says cannot change, such as a database catalog read a
+		// recorder before the parser knew it stated per-test) is served to
+		// every test: the test that first sends it at replay need not be
+		// the one that recorded it. Decided from the recording, once,
+		// before the first test runs; not under the proven switch, where a
+		// test is answered only from what it owns.
+		filtered, unfiltered = models.ServeStableReadsAsSession(filtered, unfiltered, whole.perTest, whole.session, recordedTestWindows(testCases))
 		if fromWindows {
 			expectedTestMockMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, filtered, unfiltered)
 		}
@@ -3528,9 +3563,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// and a compose app keploy started again for this set is waited for,
 		// as a start (not warm: its --delay is kept).
 		r.keptAppWaited = true
-		if !waitsForApp(serveTest, r.isFirstTestSet) {
-			r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
-		} else if ready, why := r.appReady(runTestSetCtx, testCases, testSetID, true, serveTest && !r.isFirstTestSet && composeRestart == nil); !ready && why == "" {
+		if ready, why := r.waitForKeptOrFreshApp(runTestSetCtx, testCases, testSetID, serveTest, serveTest && !r.isFirstTestSet && composeRestart == nil); !ready && why == "" {
 			return neverReady(beforeAccept)
 		} else if !ready {
 			notReady = why
@@ -3755,9 +3788,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// branch above — so the readiness skip arms only when the
 			// one-shot spawn actually fired.
 			r.keptAppWaited = true
-			if !waitsForApp(serveTest, r.isFirstTestSet) {
-				r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
-			} else if ready, why := r.appReady(runTestSetCtx, testCases, testSetID, true, serveTest && !r.isFirstTestSet); !ready && why == "" {
+			if ready, why := r.waitForKeptOrFreshApp(runTestSetCtx, testCases, testSetID, serveTest, serveTest && !r.isFirstTestSet); !ready && why == "" {
 				return neverReady(beforeAccept)
 			} else if !ready {
 				notReady = why
@@ -3781,10 +3812,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 	}
 
-	if err := r.hookImpl.BeforeTestSetReplay(runTestSetCtx, testSetID); err != nil {
-		utils.LogError(r.logger, err, "BeforeTestSetReplay hook failed; inspect your custom hook implementation or disable it for this test set if this failure is expected",
-			zap.String("testSetID", testSetID),
-		)
+	if notReady == "" {
+		if err := r.hookImpl.BeforeTestSetReplay(runTestSetCtx, testSetID); err != nil {
+			utils.LogError(r.logger, err, "BeforeTestSetReplay hook failed; inspect your custom hook implementation or disable it for this test set if this failure is expected",
+				zap.String("testSetID", testSetID),
+			)
+		}
 	}
 
 	ignoredTests := matcherUtils.ArrayToMap(r.config.Test.IgnoredTests[testSetID])
@@ -3813,8 +3846,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 	// var to exit the loop
 	var exitLoop bool
-	// An application that never got ready runs no test (proven switch): the
-	// set is not judged, below.
+	// An application that never got ready runs no test: the set is not judged,
+	// below.
 	if notReady != "" {
 		exitLoop = true
 		testSetStatus = models.TestSetStatusInternalErr
@@ -7323,20 +7356,25 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 
 	// An application that never got ready ran no test: the set is not judged,
-	// saying why first (proven switch, readiness_proven.go).
+	// saying why first.
 	if notReady != "" {
 		if notJudged == "" {
 			notJudged = "not judged: " + notReady
 		} else {
 			notJudged = "not judged: " + notReady + "; " + notJudged
 		}
-		r.logger.Error("test-set is not judged: its application never got ready, so keploy fired none of its tests; the run goes on to the next test-set ("+provenswitch.Env+"=1)",
+		msg := "test-set is not judged: its application never got ready, so keploy fired none of its tests; the run goes on to the next test-set"
+		if provenswitch.On() {
+			msg += " (" + provenswitch.Env + "=1)"
+		}
+		r.logger.Error(msg,
 			zap.String("test-set", testSetID),
 			zap.String("reason", models.HostsInText(ctx, notReady, r.readyHostsOf(testSetID)...)),
 			zap.String("next_step", "start the application so that it listens where the set's first test dials (or answers its --health-url), see its logs in this report for why it did not, then run the test-set again"))
 		testSetStatus = models.TestSetStatusInternalErr
 		r.markNotJudged(testSetID)
 		r.markNeverReady(testSetID)
+		r.markNeverReadyReason(testSetID, notReady)
 	}
 	// A test case keploy did not begin on its agent stopped the set before
 	// it. When that left the set keploy's own failure (INTERNAL_ERR), the
@@ -8650,7 +8688,7 @@ func (r *Replayer) getTestSetMocks(ctx context.Context, reader pkg.TestSetMocksR
 // skipped is the documents of the mock file the store's decoders skipped
 // (models.TestSetMocks Skipped and SkippedWindowed); none from a store that
 // reads one pool per call.
-func (r *Replayer) loadTestSetMocks(ctx context.Context, testSetID string, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool) (filtered, unfiltered []*models.Mock, payloads models.PayloadSource, lookup map[string]mockDisplayInfo, skipped skippedDocs, err error) {
+func (r *Replayer) loadTestSetMocks(ctx context.Context, testSetID string, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool) (filtered, unfiltered []*models.Mock, payloads models.PayloadSource, lookup map[string]mockDisplayInfo, skipped skippedDocs, whole wholeSetMocks, err error) {
 	var set models.TestSetMocks
 	switch reader := r.mockDB.(type) {
 	case pkg.TestSetMockIndexReader:
@@ -8660,7 +8698,7 @@ func (r *Replayer) loadTestSetMocks(ctx context.Context, testSetID string, mocks
 	default:
 		filtered, unfiltered, err = r.GetMocks(ctx, testSetID, models.BaseTime, time.Now(), mocksThatHaveMappings, mocksWeNeed)
 		if err != nil {
-			return nil, nil, nil, nil, skippedDocs{}, err
+			return nil, nil, nil, nil, skippedDocs{}, wholeSetMocks{}, err
 		}
 		allSession := unfiltered
 		if len(mocksThatHaveMappings) > 0 {
@@ -8671,14 +8709,23 @@ func (r *Replayer) loadTestSetMocks(ctx context.Context, testSetID string, mocks
 				allSession = nil
 			}
 		}
-		return filtered, unfiltered, nil, newMockLookup(filtered, allSession), skippedDocs{}, nil
+		// No store-wide per-test pool: the evidence is what the run loads.
+		return filtered, unfiltered, nil, newMockLookup(filtered, allSession), skippedDocs{}, wholeSetMocks{session: allSession}, nil
 	}
 	if err != nil {
 		// The pass that failed is the one the per-test pool was read in.
 		utils.LogError(r.logger, err, "failed to get filtered mocks")
-		return nil, nil, nil, nil, skippedDocs{}, err
+		return nil, nil, nil, nil, skippedDocs{}, wholeSetMocks{}, err
 	}
-	return set.Filtered, set.Unfiltered, set.Payloads, newMockLookup(set.AllPerTest, set.AllSession), skippedDocs{kinds: set.Skipped, windowed: set.SkippedWindowed}, nil
+	return set.Filtered, set.Unfiltered, set.Payloads, newMockLookup(set.AllPerTest, set.AllSession), skippedDocs{kinds: set.Skipped, windowed: set.SkippedWindowed}, wholeSetMocks{perTest: set.AllPerTest, session: set.AllSession}, nil
+}
+
+// wholeSetMocks is a test set's per-test and session mocks before the
+// mapping prune left any out of the run's pools, nil for a pool the store
+// does not read whole: what models.ServeStableReadsAsSession reads its
+// evidence from.
+type wholeSetMocks struct {
+	perTest, session []*models.Mock
 }
 
 // errWholeSetMockMutator refuses a run whose hooks still implement
@@ -8970,10 +9017,10 @@ func (r *Replayer) backgroundMockNames(ctx context.Context, testSetID string) []
 //     that landed in r.exact.pool (so dual-listed tests: + startup: mocks
 //     owned by r.exact.owned stay enforced, and rejected mappings cannot
 //     excuse window-owned mocks).
-//   - Without exact serving: startupMockNames (mappings.yaml startup: plus
-//     worker-rule entries from defaultWorkerScope) plus the set's remaining
-//     mappings.yaml worker: entries (r.backgroundMockNames) when mapping is
-//     enabled.
+//   - Without exact serving: startupMockNames (mappings.yaml startup:) plus,
+//     when mapping is enabled, session-served worker entries
+//     (r.defaultWorkerScope) and the set's remaining mappings.yaml worker:
+//     entries (r.backgroundMockNames).
 func (r *Replayer) backgroundExcludedMockNames(ctx context.Context, testSetID string, isMappingEnabled, fromWindows bool, startupMockNames []string) []string {
 	var out []string
 	seen := make(map[string]bool, len(startupMockNames))
@@ -9008,6 +9055,9 @@ func (r *Replayer) backgroundExcludedMockNames(ctx context.Context, testSetID st
 		add(n)
 	}
 	if isMappingEnabled {
+		for _, n := range r.defaultWorkerScope(ctx, testSetID) {
+			add(n)
+		}
 		for _, n := range r.backgroundMockNames(ctx, testSetID) {
 			add(n)
 		}
@@ -11368,45 +11418,43 @@ func (r *Replayer) defaultWorkerScope(ctx context.Context, testSetID string) []s
 			zap.Error(err))
 		return nil
 	}
-	return m.WorkerRuleMockNames()
+	return m.SessionWorkerMockNames()
 }
 
-// withNames is names with more appended, less those names holds already.
-func withNames(names, more []string) []string {
-	if len(more) == 0 {
-		return names
+// defaultWorkerScopeSplit returns the set's user worker-rule mock names and
+// two-pass curated-background mock names separately so ServeWorkerScopeAsSession
+// can enforce the read-only and non-delivery guard on curated entries alone.
+func (r *Replayer) defaultWorkerScopeSplit(ctx context.Context, testSetID string) (workerRule, curated []string) {
+	if r.mappingDB == nil || r.exactServing() || (r.config != nil && r.config.DisableMapping) {
+		return nil, nil
 	}
-	seen := make(map[string]bool, len(names)+len(more))
-	for _, n := range names {
-		seen[n] = true
+	mr, ok := r.mappingDB.(mappingReader)
+	if !ok {
+		return nil, nil
 	}
-	for _, n := range more {
-		if !seen[n] {
-			seen[n] = true
-			names = append(names, n)
-		}
+	m, err := mr.GetMapping(ctx, testSetID)
+	if err != nil {
+		r.logger.Debug("Failed to read the worker scope from mappings; continuing without it",
+			zap.String("testSetID", testSetID),
+			zap.Error(err))
+		return nil, nil
 	}
-	return names
+	return m.WorkerRuleMockNames(), m.CuratedBackgroundMockNames()
 }
 
 // The third return is the test-set's startup mock names — boot traffic that
-// belongs to no test case — and, without the proven switch, its worker scope
-// (defaultWorkerScope). On the mapping-based path the agent loads strictly
+// belongs to no test case. On the mapping-based path the agent loads strictly
 // by name (Agent.loadPerTestMocks -> disk.LoadByNames), so these must be merged
 // into every per-test name list or the app's boot mocks are absent from the
-// pool. The timestamp path does not need them: it reloads the same mocks via
-// disk.LoadBefore(firstWindowStart).
+// pool. Session-served worker mocks (defaultWorkerScopeSplit) are kept out of
+// the per-test startup name list and marked IsSessionMapped once per set via
+// models.ServeWorkerScopeAsSession. The timestamp path does not need them: it
+// reloads startup mocks via disk.LoadBefore(firstWindowStart).
 //
 // Returned even when the mapping is not "meaningful", so a caller that falls
 // back to timestamp filtering still sees them; harmless there, since that path
 // ignores names entirely.
 func (r *Replayer) determineMockingStrategy(ctx context.Context, testSetID string, isMappingEnabled bool) (bool, map[string][]models.MockEntry, []string) {
-	return r.determineMockingStrategyWith(ctx, testSetID, isMappingEnabled, r.defaultWorkerScope(ctx, testSetID))
-}
-
-// determineMockingStrategyWith is determineMockingStrategy with the mocks the
-// set's worker-mock rules marked (defaultWorkerScope) read already.
-func (r *Replayer) determineMockingStrategyWith(ctx context.Context, testSetID string, isMappingEnabled bool, workerMocks []string) (bool, map[string][]models.MockEntry, []string) {
 	// Default to timestamp-based strategy with empty mappings.
 	defaultMappings := make(map[string][]models.MockEntry)
 
@@ -11431,7 +11479,13 @@ func (r *Replayer) determineMockingStrategyWith(ctx context.Context, testSetID s
 	} else {
 		startupNames = (&models.Mapping{Startup: startup}).StartupMockNames()
 	}
-	startupNames = withNames(startupNames, workerMocks)
+	// Worker mocks are NOT merged into startupNames here: merging them into
+	// every test's per-test MockMapping (MergeStartupMockNames) would bloat
+	// every UpdateMockParams call by O(C) and pin them in UnfilteredWindow.
+	// Instead, loadMocksForAgent adds workerRuleMocks and curatedMocks to
+	// set-load mocksWeNeed once, and models.ServeWorkerScopeAsSession marks
+	// eligible entries IsSessionMapped=true once per set so mapping-mode
+	// IsFiltered preference is preserved with zero per-test bloat.
 
 	// Try to get mappings from the database.
 	expectedTestMockMappings, hasMeaningfulMappings, err := r.mappingDB.Get(ctx, testSetID)
@@ -11443,8 +11497,8 @@ func (r *Replayer) determineMockingStrategyWith(ctx context.Context, testSetID s
 	}
 
 	// A set's worker mocks alone do not make it mapped: they are session mocks
-	// on either path (models.ServeAsSession), and a set whose tests list
-	// nothing keeps the timestamp path, which reads each test's own mocks.
+	// on either path (models.ServeWorkerScopeAsSession), and a set whose tests
+	// list nothing keeps the timestamp path, which reads each test's own mocks.
 	if hasMeaningfulMappings {
 		// Meaningful mappings were found, so use the mapping-based strategy.
 		r.logger.Debug("Using mapping-based mock filtering strategy",
