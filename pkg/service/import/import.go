@@ -425,6 +425,8 @@ func (pi *PostmanImporter) writeTestData(testItem TestData, root, testsPath stri
 			requestSchema = constructRequest(&testItem.Request, globalVariables)
 		}
 
+		pi.dropFormFiles(testName, &requestSchema)
+
 		responseSchema := constructResponse(response)
 
 		testCase := &yaml.NetworkTrafficDoc{
@@ -480,6 +482,9 @@ func constructRequest(req *PostmanRequest, variables map[string]string) models.H
 		requestSchema.Form = processFormdataBody(req.Body.Formdata)
 		if len(requestSchema.Form) > 0 {
 			setMultipartContentType(requestSchema.Header)
+		} else {
+			// A Content-Type from the collection carries a boundary that no body has.
+			removeMultipartContentType(requestSchema.Header)
 		}
 	}
 
@@ -496,6 +501,41 @@ func setMultipartContentType(headers map[string]string) {
 		}
 	}
 	headers["Content-Type"] = "multipart/form-data"
+}
+
+// removeMultipartContentType deletes a multipart Content-Type header, whatever its case.
+func removeMultipartContentType(headers map[string]string) {
+	for key, value := range headers {
+		if strings.EqualFold(key, "Content-Type") && strings.HasPrefix(strings.ToLower(strings.TrimSpace(value)), "multipart/form-data") {
+			delete(headers, key)
+		}
+	}
+}
+
+// dropFormFiles removes file fields from an imported request. Postman records
+// host paths for them, and replay only opens files inside the recording
+// folder, so a file field would make replay fail before it sent the request.
+// The text fields stay, and the skipped files are logged so the request can be
+// re-recorded with keploy.
+func (pi *PostmanImporter) dropFormFiles(testName string, req *models.HTTPReq) {
+	var kept []models.FormData
+	var skipped []string
+	for _, field := range req.Form {
+		if len(field.Values) == 0 && len(field.Paths) > 0 {
+			skipped = append(skipped, field.Paths...)
+			continue
+		}
+		kept = append(kept, field)
+	}
+	if len(skipped) == 0 {
+		return
+	}
+	req.Form = kept
+	if len(kept) == 0 {
+		removeMultipartContentType(req.Header)
+	}
+	pi.logger.Warn("Skipping form-data file fields on import; record this request with keploy to replay it with its files",
+		zap.String("test", testName), zap.Strings("files", skipped))
 }
 
 func extractHeaders(headers []map[string]interface{}) map[string]string {
