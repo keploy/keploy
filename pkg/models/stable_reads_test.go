@@ -17,6 +17,7 @@ var stableAt = time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 // its body what it was answered, and a "stable" header the parser's verdict.
 func registerStableTestReads(t *testing.T) {
 	t.Helper()
+	t.Setenv("KEPLOY_PROVEN", "")
 	t.Cleanup(RegisterStableRead(stableTestKind, func(m *Mock) (StableRead, bool) {
 		r := m.Spec.HTTPReq
 		if r == nil {
