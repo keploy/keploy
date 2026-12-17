@@ -152,11 +152,12 @@ var ingressStatNames = [ingressStatCount]string{
 
 // ingressShared are the main object's maps the ingress object uses in place
 // of its own (MapReplacements): the moved ports, the bind hooks' notes of
-// what the app bound, and the agent's own connections to the app with their
+// what the app bound and which moved binds they already reported
+// (bind_event_seen), the agent's own connections to the app with their
 // real callers, which the main object's getpeername hooks read, and the
 // lookup's counts, which the main object's k_sockops adds to (an own
 // connection it could not note).
-var ingressShared = []string{"app_port_info", "app_port_binds", "app_bind_socks", "pending_holds", "ingress_own_socks", "ingress_own", "ingress_callers", "ingress_lookup_stats"}
+var ingressShared = []string{"app_port_info", "app_port_binds", "app_bind_socks", "pending_holds", "bind_event_seen", "ingress_own_socks", "ingress_own", "ingress_callers", "ingress_lookup_stats"}
 
 // appPortTranslate mirrors struct app_port_translate: the proxy port and the
 // port the app's bind was moved to.
@@ -336,6 +337,8 @@ func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingress
 		"app_port_binds": h.objects.AppPortBinds,
 		"app_bind_socks": h.objects.AppBindSocks,
 		"pending_holds":  h.objects.PendingHolds,
+		// The moved binds the bind hooks already reported (one event each).
+		"bind_event_seen": h.objects.BindEventSeen,
 		// The getpeername hooks (main object) read these to name the real
 		// caller of a connection the app accepted from the agent.
 		"ingress_own_socks": h.objects.IngressOwnSocks,

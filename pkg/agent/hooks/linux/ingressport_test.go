@@ -138,7 +138,7 @@ func TestAHoldWithoutOneOfTheMainObjectsMapsNamesIt(t *testing.T) {
 			h := NewHooks(zap.NewNop(), &config.Config{})
 			// Not loaded in the kernel: the guard only checks that each is there.
 			h.objects.AppPortInfo, h.objects.AppPortBinds = &ebpf.Map{}, &ebpf.Map{}
-			h.objects.AppBindSocks, h.objects.PendingHolds = &ebpf.Map{}, &ebpf.Map{}
+			h.objects.AppBindSocks, h.objects.PendingHolds, h.objects.BindEventSeen = &ebpf.Map{}, &ebpf.Map{}, &ebpf.Map{}
 			h.objects.IngressOwnSocks, h.objects.IngressOwn, h.objects.IngressCallers = &ebpf.Map{}, &ebpf.Map{}, &ebpf.Map{}
 			h.objects.IngressLookupStats = &ebpf.Map{}
 			switch missing {
@@ -150,6 +150,8 @@ func TestAHoldWithoutOneOfTheMainObjectsMapsNamesIt(t *testing.T) {
 				h.objects.AppBindSocks = nil
 			case "pending_holds":
 				h.objects.PendingHolds = nil
+			case "bind_event_seen":
+				h.objects.BindEventSeen = nil
 			case "ingress_own_socks":
 				h.objects.IngressOwnSocks = nil
 			case "ingress_own":
