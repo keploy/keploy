@@ -8,7 +8,7 @@
 //
 // learn is what an auto-noise learner (k8s-proxy's auto-replay) does with a
 // failed gRPC test: it takes the paths keploy's shared learner,
-// grpc.NoiseFieldPaths (order kept, as auto-replay compares it), gives for
+// grpc.NoiseFieldPaths (order kept, the mode the lane tests), gives for
 // the test's body difference, and nothing
 // when the learner refuses or the failure is high-risk
 // (models.IsAutoReplayHighRisk: a schema change). It prints each

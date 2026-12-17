@@ -5230,7 +5230,10 @@ func putBack(v interface{}, kept []keptBody) bool {
 // sequence; models.PostgresV3QuerySpec.InvocationID). Its date and time words
 // are the recording's own clock, and a value found there did not flow from
 // it: read as payload, a clock the app read late in F (past what the lead
-// accounts for) was a value from that recording, refused as changed.
+// accounts for) was a value from that recording, refused as changed. Nor
+// the session settings its answer was written in (its TimeZone, DateStyle
+// and IntervalStyle): the server's, which the application never reads as a
+// value (a zone name, "ISO, MDY").
 //
 // Nor what frames it on the wire: a Mongo frame's header (its length, its
 // request id, the id it answers, its opcode) and a MySQL packet's (its
@@ -5252,6 +5255,11 @@ func payloadSpec(spec models.MockSpec) models.MockSpec {
 	if pg := spec.PostgresV3; pg != nil && pg.Query != nil {
 		q := *pg.Query
 		q.InvocationID = ""
+		if r := q.Response; r != nil && (r.TimeZone != "" || r.DateStyle != "" || r.IntervalStyle != "") {
+			c := *r
+			c.TimeZone, c.DateStyle, c.IntervalStyle = "", "", ""
+			q.Response = &c
+		}
 		q.SQLNormalized = pgMarkersBlanked(q.SQLNormalized, len(q.BindValues)+len(q.Literals))
 		p := *pg
 		p.Query = &q

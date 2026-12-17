@@ -854,6 +854,7 @@ run_loadtest() {
 
 section "Building sample application images"
 docker_build_retry docker compose build
+docker_compose_pull_retry --profile loadtest --ignore-buildable
 
 section "Cleaning previous artifacts"
 sudo rm -rf keploy/

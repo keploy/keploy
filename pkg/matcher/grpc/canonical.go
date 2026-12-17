@@ -74,13 +74,13 @@ type canonOrder struct {
 	// even when order is kept: a map's entries, which protobuf gives no
 	// order.
 	unordered map[string]bool
-	// packed: the repeated scalar fields, each by its shape, whose elements
-	// compare in any order when order is ignored, as a JSON array's do:
-	// a packed record holds many of them in one field, so sorting blocks
-	// alone leaves them as written. Order ignored, every block of such a
-	// field (packed records, or elements written one per line) is read as
-	// one list and written one element per line (mergePacked), which the
-	// block sort then orders.
+	// packed: the repeated scalar fields, each by its shape: a packed
+	// record holds many elements in one field, so comparing blocks alone
+	// compares how the list was packed. Every block of such a field
+	// (packed records, or elements written one per line) is read as one
+	// list and written one element per line, in order (mergePacked): with
+	// order kept they compare in order, packed or not; with order ignored
+	// the block sort then orders them, as a JSON array's elements.
 	packed map[string]models.GrpcFieldShape
 	// asWritten: the packed paths left as written on both sides
 	// (canonicalizePair), as one side had to leave them.
@@ -96,20 +96,20 @@ type canonOrder struct {
 // the other's elements, one per line, and a learner reads a value that
 // changed as the list's length changing.
 func canonicalizePair(expected, actual string, keepRepeatedOrder bool, ord canonOrder) (string, string) {
-	if keepRepeatedOrder || len(ord.packed) == 0 {
+	if len(ord.packed) == 0 {
 		return canonicalizeWith(expected, keepRepeatedOrder, ord), canonicalizeWith(actual, keepRepeatedOrder, ord)
 	}
 	expLeft, actLeft := map[string]bool{}, map[string]bool{}
 	eo, ao := ord, ord
 	eo.leftAsWritten, ao.leftAsWritten = expLeft, actLeft
-	e, a := canonicalizeWith(expected, false, eo), canonicalizeWith(actual, false, ao)
+	e, a := canonicalizeWith(expected, keepRepeatedOrder, eo), canonicalizeWith(actual, keepRepeatedOrder, ao)
 	if maps.Equal(expLeft, actLeft) {
 		return e, a
 	}
 	both := maps.Clone(expLeft)
 	maps.Copy(both, actLeft)
 	ord.asWritten = both
-	return canonicalizeWith(expected, false, ord), canonicalizeWith(actual, false, ord)
+	return canonicalizeWith(expected, keepRepeatedOrder, ord), canonicalizeWith(actual, keepRepeatedOrder, ord)
 }
 
 // canonicalizeWith is canonicalize with what a schema tells of order (ord).
@@ -135,9 +135,11 @@ func canonicalizeRecursive(s string, depth int, keepRepeatedOrder bool, ord cano
 		// Degenerate input: avoid n^2 sorts/work.
 		return normalizeWhitespace(s)
 	}
-	if !keepRepeatedOrder {
-		blocks = mergePacked(blocks, ord, prefix)
-	}
+	// A packed field's elements one per line, in order: with order kept, a
+	// list packed on one side and written one element per line on the
+	// other (both encodings a parser reads as the same list) compares
+	// equal; with order ignored, the block sort then orders them.
+	blocks = mergePacked(blocks, ord, prefix)
 	// Recursively canonicalize inner bodies of each block
 	for i := range blocks {
 		blocks[i] = canonicalizeBlock(blocks[i], depth, keepRepeatedOrder, ord, prefix)
@@ -275,15 +277,15 @@ func canonicalizeBlock(block string, depth int, keepRepeatedOrder bool, ord cano
 
 // mergePacked is blocks with every block of a packed field (ord.packed) --
 // packed records, or elements written one per line, which a parser reads
-// into one list -- written as the list's elements, one per line as written
-// unpacked, each in its own encoding (unpackedElements): sorted with the
-// other blocks, a list then compares as its elements in any order however it
-// was split into records, packed or not, and protoscope wrote it -- its
-// order and its packing ignored, each element's own bytes compared as with
-// order kept; a list of another length holds another number of
-// occurrences, as a JSON array would. A
-// field any of whose blocks is no whole elements of its shape (packedBlock:
-// a noise mark, a group, a scalar of another wire class), or named in
+// into one list -- written as the list's elements, in order, one per line
+// as written unpacked, each in its own encoding (unpackedElements): a list
+// then compares as its elements however it was split into records, packed
+// or not, and protoscope wrote it -- its packing ignored, each element's
+// own bytes compared; in order with order kept, and, sorted with the other
+// blocks, in any order with order ignored; a list of another length holds
+// another number of occurrences, as a JSON array would. A field any of
+// whose blocks is no whole elements of its shape (packedBlock: a noise
+// mark, a group, a scalar of another wire class), or named in
 // ord.asWritten, or of more than maxPackedElements elements, is left as
 // written, its records compared as protoscope wrote them; so is every
 // list, when their elements would be more blocks than canonicalization
