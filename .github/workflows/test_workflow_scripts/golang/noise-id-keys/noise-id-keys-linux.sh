@@ -23,6 +23,28 @@
 #      difference too: /slots and /seen fail, or pass only by keploy test's
 #      default pass of a response that gained fields alone, which names
 #      them. An {id} entry excusing the key would pass them with neither.
+#   4. A list whose items moved and each drifted (GET /rooms: the two rooms
+#      in the other order, each room's stamp another): keploy's learner
+#      (learn: matcher.BodyNoiseFromJSONDiff, what auto-replay and
+#      enterprise's auto-noise call, with the replay's ignoreOrdering) pairs
+#      the items by what they hold, not by their positions, and learns the
+#      drift as one path for every item, body.rooms.stamp, whatever their
+#      count or order (keploy/enterprise#4091; before, the reorder hid
+#      which item became which and nothing was learned). Order ignored
+#      (keploy's default) nothing is refused; order kept, the learner also
+#      says the list's order changed (UNSTABLE_ORDER at rooms).
+#   5. With body.rooms.stamp written into the /rooms case: keploy test
+#      passes the rooms reordered and drifted again, and in order and
+#      drifted, order ignored; with order kept (--ignore-ordering=false),
+#      reordered, it still fails, and the learner refuses it as the order
+#      alone.
+#   6. A room renamed beside the reorder: keploy test fails it, and the
+#      learner learns the name, order ignored or kept: the rooms still pair
+#      by their numbers, and a field that drifted in any paired item is
+#      noise (keploy/enterprise#4091: auto-replay runs the same build with
+#      every call answered, so the learner takes the drift as not the app's
+#      change; this lane's rename is deliberate and is learned all the same).
+#      Order kept, it still refuses the reorder (UNSTABLE_ORDER at rooms).
 # Before {id} entries, step 1 found forty per-id departAt entries in the
 # /options case.
 #
@@ -32,6 +54,8 @@
 set -uo pipefail
 
 source "${GITHUB_WORKSPACE:-.}/.github/workflows/test_workflow_scripts/test-iid.sh" 2>/dev/null || true
+# shellcheck source=../../go-retry.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../../go-retry.sh" || exit 1
 # shellcheck source=../../sudo_env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../../sudo_env.sh" || exit 1
 
@@ -47,7 +71,18 @@ fail() {
 
 WORK="$(mktemp -d)"
 echo "work dir: $WORK"
-(cd "$SRC" && go build -o "$WORK/idkeys-app" ./app) || { echo "::error::build failed"; exit 1; }
+# The app, and learn built against this keploy checkout, from a copy: its
+# go.sum is written there, not into the checkout. learn reads keploy's
+# report, so it takes keploy's yaml fork as keploy's go.mod replaces it.
+ROOT="$(cd "$SRC/../../../../.." && pwd)"
+YAML="$(awk '$1 == "replace" && $2 == "gopkg.in/yaml.v3" && $3 == "=>" { print $4 "@" $5 }' "$ROOT/go.mod")"
+[ -n "$YAML" ] || { echo "::error::keploy's go.mod replaces no gopkg.in/yaml.v3"; exit 1; }
+if ! cp -r "$SRC" "$WORK/src" ||
+    ! (cd "$WORK/src" && go mod edit -replace "go.keploy.io/server/v3=$ROOT" -replace "gopkg.in/yaml.v3=$YAML" &&
+        go_retry mod tidy && go_retry build -o "$WORK/idkeys-app" ./app && go_retry build -o "$WORK/learn" ./learn); then
+    echo "::error::build failed"
+    exit 1
+fi
 cd "$WORK" || exit 1
 
 listening() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -107,7 +142,9 @@ n="$(curl -s "http://127.0.0.1:$APP/seen?q=lisbon" | yq -p=json -r '.lastSeen | 
 for p in /version /about /apps/7/version; do
     [ "$(curl -s "http://127.0.0.1:$APP$p" | yq -p=json -r '.version')" = fixed ] || fail "GET $p did not answer the label while recording"
 done
-wait_tests 7 "$REC_PID" || fail "keploy record wrote $(test_files) test cases, want 7"
+[ "$(curl -s "http://127.0.0.1:$APP/rooms" | yq -p=json -r '[.rooms[].name] | join(",")')" = "room 1,room 2" ] ||
+    fail "GET /rooms did not answer room 1, then room 2, while recording"
+wait_tests 8 "$REC_PID" || fail "keploy record wrote $(test_files) test cases, want 8"
 stop_pid "$REC_PID"
 REC_PID=""
 own
@@ -117,8 +154,9 @@ opt_case="$(grep -l 'url: .*/options' keploy/test-set-0/tests/*.yaml | head -n1)
 holds_case="$(grep -l 'url: .*/holds' keploy/test-set-0/tests/*.yaml | head -n1)"
 slots_case="$(grep -l 'url: .*/slots' keploy/test-set-0/tests/*.yaml | head -n1)"
 seen_case="$(grep -l 'url: .*/seen' keploy/test-set-0/tests/*.yaml | head -n1)"
-[ -n "$opt_case" ] && [ -n "$holds_case" ] && [ -n "$slots_case" ] && [ -n "$seen_case" ] ||
-    { echo "::error::no recorded test case of GET /options, /holds, /slots or /seen"; exit 1; }
+rooms_case="$(grep -l 'url: .*/rooms' keploy/test-set-0/tests/*.yaml | head -n1)"
+[ -n "$opt_case" ] && [ -n "$holds_case" ] && [ -n "$slots_case" ] && [ -n "$seen_case" ] && [ -n "$rooms_case" ] ||
+    { echo "::error::no recorded test case of GET /options, /holds, /slots, /seen or /rooms"; exit 1; }
 noise() { yq -r '.spec.assertions.noise // {} | keys | .[]' "$1"; }
 per_id='^body\.options\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.'
 echo "== /options noise: $(noise "$opt_case" | tr '\n' ' ')"
@@ -139,18 +177,25 @@ body_noise() { noise "$1" | grep '^body\.' | tr '\n' ' '; }
 [ "$(body_noise "$seen_case")" = 'body.lastSeen.{id} ' ] ||
     fail "1: the /seen case's body noise is not body.lastSeen.{id} alone"
 
-# replay <name> <label>: keploy test of the recording, the app answering
-# label; RC is its exit code.
+[ -z "$(body_noise "$rooms_case")" ] ||
+    fail "1: the /rooms case was recorded with body noise ($(body_noise "$rooms_case")), want none"
+
+# replay <name> <label> [rooms stamp [flag...]]: keploy test of the
+# recording, the app answering label, the rooms in that order ("reversed"
+# or as recorded) with that stamp (the recorded s0 when none), and keploy
+# test's flags; RC is its exit code.
 replay() {
-    local before
+    local before name="$1" label="$2" rooms="${3:-}" stamp="${4:-s0}"
+    shift $(($# < 4 ? $# : 4))
     before="$(newest_run)"
-    sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "env LABEL=$2 ./idkeys-app" \
-        --delay 1 --health-path /healthz --generateGithubActions=false --disable-tele >"$1.log" 2>&1 </dev/null
+    # shellcheck disable=SC2024 # the log is this user's, in its own work dir
+    sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "env LABEL=$label ROOMS=$rooms STAMP=$stamp ./idkeys-app" \
+        --delay 1 --health-path /healthz --generateGithubActions=false --disable-tele "$@" >"$name.log" 2>&1 </dev/null
     RC=$?
     own
     if [ "$(newest_run)" = "$before" ] || [ ! -f "$(REPORT)" ]; then
-        fail "$1: keploy test wrote no report (exit $RC)"
-        tail -30 "$1.log"
+        fail "$name: keploy test wrote no report (exit $RC)"
+        tail -30 "$name.log"
     fi
 }
 
@@ -204,10 +249,48 @@ added_reported '/seen' "$seen_case" ||
     fail "3: GET /seen passed with a new id, and not as gained fields: an {id} entry excused a key the recording lacks"
 echo "== /slots: $(case_test '/slots' .status), /seen: $(case_test '/seen' .status); passed as gained fields: $(grep -ac 'Additive response schema change detected' changed.log)"
 
+# 4. The rooms reordered, each stamp drifted: learned for every room.
+# learned <step> <log> <want lines>: the learner printed exactly those.
+learned() {
+    [ "$(cat "$2")" = "$3" ] || fail "$1: the learner said \"$(tr '\n' ';' <"$2")\", want \"$(printf '%s' "$3" | tr '\n' ';')\""
+}
+replay drifted fixed reversed s1
+[ "$(case_test '/rooms$' .status)" = FAILED ] || fail "4: GET /rooms passed with each room's stamp drifted"
+./learn "$(REPORT)" '/rooms$' true | tee learn-ignored.log
+learned "4 (order ignored)" learn-ignored.log "learned body.rooms.stamp"
+./learn "$(REPORT)" '/rooms$' false | tee learn-kept.log
+learned "4 (order kept)" learn-kept.log "learned body.rooms.stamp
+refused rooms=UNSTABLE_ORDER"
+yq -i '.spec.assertions.noise["body.rooms.stamp"] = []' "$rooms_case"
+[ "$(body_noise "$rooms_case")" = 'body.rooms.stamp ' ] || fail "4: the /rooms case does not hold body.rooms.stamp alone"
+
+# 5. The learned path holds for every room, in any order; the order alone
+#    still fails when it is kept.
+replay rooms-reordered fixed reversed s2
+[ "$(case_test '/rooms$' .status)" = PASSED ] || fail "5: GET /rooms failed reordered with body.rooms.stamp learned, order ignored"
+replay rooms-in-order fixed "" s3
+[ "$(case_test '/rooms$' .status)" = PASSED ] || fail "5: GET /rooms failed in order with body.rooms.stamp learned"
+replay rooms-order-kept fixed reversed s4 --ignore-ordering=false
+[ "$(case_test '/rooms$' .status)" = FAILED ] || fail "5: GET /rooms passed reordered with order kept"
+./learn "$(REPORT)" '/rooms$' false | tee learn-order.log
+learned "5 (order kept)" learn-order.log "refused rooms=UNSTABLE_ORDER"
+
+# 6. One room renamed (and the rooms reordered, the stamps drifted). keploy
+#    test fails it. The rooms pair by their numbers and the name drifted in
+#    one paired room, so the learner learns body.rooms.name, in order or not
+#    (keploy/enterprise#4091); order kept, the reorder is still refused.
+replay rooms-renamed fixed renamed s5
+[ "$(case_test '/rooms$' .status)" = FAILED ] || fail "6: GET /rooms passed with a room renamed"
+./learn "$(REPORT)" '/rooms$' true | tee learn-renamed.log
+learned "6 (order ignored)" learn-renamed.log "learned body.rooms.name"
+./learn "$(REPORT)" '/rooms$' false | tee learn-renamed-kept.log
+learned "6 (order kept)" learn-renamed-kept.log "learned body.rooms.name
+refused rooms=UNSTABLE_ORDER"
+
 if [ "$FAIL" -eq 0 ]; then
     echo "noise-id-keys e2e passed"
 else
     echo "noise-id-keys e2e FAILED ($FAIL)"
-    for f in record same changed; do echo "== $f"; grep -aE 'status|PASSED|FAILED|error' "$f.log" 2>/dev/null | tail -5; done
+    for f in record same changed drifted rooms-reordered rooms-in-order rooms-order-kept rooms-renamed; do echo "== $f"; grep -aE 'status|PASSED|FAILED|error' "$f.log" 2>/dev/null | tail -5; done
 fi
 exit "$FAIL"

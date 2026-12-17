@@ -1126,7 +1126,30 @@ type PostgresV3Response struct {
 	// or a fastpath function invocation, never both. nil/omit on
 	// non-FunctionCall invocations.
 	FunctionCall *PostgresV3FunctionCall `json:"functionCall,omitempty" yaml:"functionCall,omitempty" bson:"function_call,omitempty"`
+
+	// TimeZone, DateStyle and IntervalStyle are the session's settings
+	// of those names (as the server last reported them, in its
+	// ParameterStatus) when the server wrote these rows, recorded for
+	// an answer with a column the server sent in binary whose text they
+	// write: a timestamptz's (in TimeZone and DateStyle), a timestamp's
+	// and a date's (in DateStyle), an interval's (in IntervalStyle),
+	// alone or in an array, a range or a record. A replay asked for such
+	// a column in text writes it as the server would have in that
+	// session.
+	// PostgresV3SettingUnknown when a statement that may change the
+	// setting ran and the server had not yet reported its value again;
+	// "" when not recorded (a recording of an older keploy, an answer
+	// with no such column, a setting the server never reported), which a
+	// replay writes as before.
+	TimeZone      string `json:"timeZone,omitempty" yaml:"timeZone,omitempty" bson:"time_zone,omitempty"`
+	DateStyle     string `json:"dateStyle,omitempty" yaml:"dateStyle,omitempty" bson:"date_style,omitempty"`
+	IntervalStyle string `json:"intervalStyle,omitempty" yaml:"intervalStyle,omitempty" bson:"interval_style,omitempty"`
 }
+
+// PostgresV3SettingUnknown is a PostgresV3Response session setting the
+// recorder did not know when the server wrote the rows. No server takes
+// it for TimeZone, DateStyle or IntervalStyle.
+const PostgresV3SettingUnknown = "unknown"
 
 // PostgresV3Notice is one NoticeResponse ('N') message. Wire format
 // mirrors ErrorResponse — same field codes (S/V/C/M/D/H/P/W) but

@@ -22,8 +22,8 @@
 #      learned noise kept, each graded as the change it is: a field added
 #      (LOW SCHEMA_ADDED), a field removed and a field of another wire type
 #      (HIGH SCHEMA_BROKEN).
-#   5. keploy test with order kept (--ignore-ordering=false, as auto-replay
-#      compares) of an app answering its repeated message (field 11, two
+#   5. keploy test with order kept (--ignore-ordering=false, the mode under
+#      test) of an app answering its repeated message (field 11, two
 #      rooms) in another order, a room drifted too (room 3, room 1 for
 #      room 1, room 2), fails, and the learner refuses it as the list's
 #      order changing (UNSTABLE_ORDER at 11), learning nothing: not each
@@ -138,8 +138,8 @@ ID="$(basename "$CASE" .yaml)"
 # replay <name> <shape> [slot [flag...]]: keploy test of the recording
 # against the app answering in that shape, with that time slot (field 7.8;
 # the recorded 09:00 when none) and keploy test's flags; VERDICT is the
-# test's "status risk categories". Order is kept, as auto-replay keeps it
-# and verdict learn reads the comparison, unless the flags given set
+# test's "status risk categories". Order is kept (the mode under test), and
+# verdict learn reads the comparison so, unless the flags given set
 # --ignore-ordering again (step 6): the last one given wins.
 replay() {
     local before name="$1" shape="$2" slot="${3:-}"

@@ -45,7 +45,7 @@ func grpcTestCase() models.TestCase {
 // files: a testcase with no description must encode a nil Metadata map,
 // exactly as before the metadata map existed.
 func TestSpecMetadataStaysAbsentWhenUnset(t *testing.T) {
-	if md := specMetadata(""); md != nil {
+	if md := specMetadata(models.TestCase{}); md != nil {
 		t.Fatalf("expected nil metadata for unset fields, got %v", md)
 	}
 	if schema := buildHTTPSchema(httpTestCase(), zap.NewNop()); schema.Metadata != nil {
