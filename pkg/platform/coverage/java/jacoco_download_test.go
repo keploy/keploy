@@ -21,7 +21,7 @@ import (
 )
 
 func TestDownloadJaCoCoRefusesUnpinnedVersion(t *testing.T) {
-	err := downloadAndExtractJaCoCoCli(context.Background(), zap.NewNop(), "9.9.9", t.TempDir())
+	err := downloadAndExtractJaCoCoCli(context.Background(), zap.NewNop(), "9.9.9", makePrivateTestCacheDir(t))
 	if err == nil {
 		t.Fatal("an unpinned JaCoCo version was downloaded")
 	}
@@ -31,14 +31,14 @@ func TestInstallJaCoCoCLIChecksThePinnedZip(t *testing.T) {
 	jar := []byte("not a real cli, but not empty")
 	body := zipBytes(t, jacocoCLIEntry, jar)
 	sum := sha256.Sum256(body)
-	dir := t.TempDir()
+	dir := makePrivateTestCacheDir(t)
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(body)
 	}))
 	defer srv.Close()
 
-	err := installJaCoCoCLI(context.Background(), zap.NewNop(), srv.Client(), srv.URL, hex.EncodeToString(sum[:]), dir, int64(len(body)), int64(len(jar)))
+	err := installJaCoCoCLI(context.Background(), zap.NewNop(), srv.Client(), srv.URL, hex.EncodeToString(sum[:]), sha256Hex(jar), dir, int64(len(body)), int64(len(jar)))
 	if err != nil {
 		t.Fatalf("install: %v", err)
 	}
@@ -53,12 +53,12 @@ func TestInstallJaCoCoCLIChecksThePinnedZip(t *testing.T) {
 	// A second member whose name climbs out of the archive is not the CLI.
 	evil := zipBytes(t, "../jacococli.jar", []byte("escaped"))
 	evilSum := sha256.Sum256(evil)
-	evilDir := t.TempDir()
-	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	evilDir := makePrivateTestCacheDir(t)
+	evilSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(evil)
 	}))
 	defer evilSrv.Close()
-	if err := installJaCoCoCLI(context.Background(), zap.NewNop(), evilSrv.Client(), evilSrv.URL, hex.EncodeToString(evilSum[:]), evilDir, int64(len(evil)), 1024); err == nil {
+	if err := installJaCoCoCLI(context.Background(), zap.NewNop(), evilSrv.Client(), evilSrv.URL, hex.EncodeToString(evilSum[:]), sha256Hex([]byte("escaped")), evilDir, int64(len(evil)), 1024); err == nil {
 		t.Fatal("a zip whose only jacococli.jar climbs out of the archive was installed")
 	}
 	if _, err := os.Stat(filepath.Join(evilDir, "jacococli.jar")); !os.IsNotExist(err) {
@@ -69,13 +69,13 @@ func TestInstallJaCoCoCLIChecksThePinnedZip(t *testing.T) {
 func TestInstallJaCoCoCLIRefusesABadChecksum(t *testing.T) {
 	jar := []byte("cli")
 	body := zipBytes(t, jacocoCLIEntry, jar)
-	dir := t.TempDir()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	dir := makePrivateTestCacheDir(t)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(body)
 	}))
 	defer srv.Close()
 
-	err := installJaCoCoCLI(context.Background(), zap.NewNop(), srv.Client(), srv.URL, "0000000000000000000000000000000000000000000000000000000000000000", dir, int64(len(body)), int64(len(jar)))
+	err := installJaCoCoCLI(context.Background(), zap.NewNop(), srv.Client(), srv.URL, "0000000000000000000000000000000000000000000000000000000000000000", sha256Hex(jar), dir, int64(len(body)), int64(len(jar)))
 	if err == nil {
 		t.Fatal("a zip with the wrong sha256 was extracted")
 	}
@@ -88,9 +88,9 @@ func TestInstallJaCoCoCLIKeepsAUsableCLIAtTheDestination(t *testing.T) {
 	jar := []byte("fresh cli")
 	body := zipBytes(t, jacocoCLIEntry, jar)
 	sum := sha256.Sum256(body)
-	dir := t.TempDir()
+	dir := makePrivateTestCacheDir(t)
 	cliPath := filepath.Join(dir, "jacococli.jar")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(body)
 	}))
 	defer srv.Close()
@@ -101,7 +101,7 @@ func TestInstallJaCoCoCLIKeepsAUsableCLIAtTheDestination(t *testing.T) {
 		if err := os.WriteFile(cliPath, existing, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		err := installJaCoCoCLI(context.Background(), zap.NewNop(), srv.Client(), srv.URL, hex.EncodeToString(sum[:]), dir, int64(len(body)), int64(len(jar)))
+		err := installJaCoCoCLI(context.Background(), zap.NewNop(), srv.Client(), srv.URL, hex.EncodeToString(sum[:]), sha256Hex(jar), dir, int64(len(body)), int64(len(jar)))
 		if err != nil {
 			t.Fatalf("install over %d existing bytes: %v", len(existing), err)
 		}
@@ -128,14 +128,14 @@ func TestInstallJaCoCoCLIRefusesADownloadPastTheZipCap(t *testing.T) {
 	body := zipBytes(t, jacocoCLIEntry, jar)
 	sum := sha256.Sum256(body)
 	cap := int64(len(body)) - 1
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(body)
 	}))
 	defer srv.Close()
 
 	// The body is a valid archive with the pinned digest; only the cap
 	// stands between it and extraction, so this fails if the cap is gone.
-	err := installJaCoCoCLI(context.Background(), zap.NewNop(), srv.Client(), srv.URL, hex.EncodeToString(sum[:]), t.TempDir(), cap, int64(len(jar)))
+	err := installJaCoCoCLI(context.Background(), zap.NewNop(), srv.Client(), srv.URL, hex.EncodeToString(sum[:]), sha256Hex(jar), makePrivateTestCacheDir(t), cap, int64(len(jar)))
 	if err == nil {
 		t.Fatal("a download past the zip cap was accepted")
 	}
@@ -145,12 +145,12 @@ func TestInstallJaCoCoCLIRefusesADownloadPastTheZipCap(t *testing.T) {
 }
 
 func TestInstallJaCoCoCLIRefusesAnHTTPError(t *testing.T) {
-	dir := t.TempDir()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	dir := makePrivateTestCacheDir(t)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no", http.StatusBadGateway)
 	}))
 	defer srv.Close()
-	err := installJaCoCoCLI(context.Background(), zap.NewNop(), srv.Client(), srv.URL, jacocoZipSHA256, dir, maxJacocoZipBytes, maxJacocoJarBytes)
+	err := installJaCoCoCLI(context.Background(), zap.NewNop(), srv.Client(), srv.URL, jacocoZipSHA256, jacocoCliSHA256, dir, maxJacocoZipBytes, maxJacocoJarBytes)
 	if err == nil {
 		t.Fatal("a failed download was treated as a CLI")
 	}
@@ -160,7 +160,7 @@ func TestInstallJaCoCoCLIRefusesATimeout(t *testing.T) {
 	jar := []byte("cli")
 	body := zipBytes(t, jacocoCLIEntry, jar)
 	sum := sha256.Sum256(body)
-	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	slow := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(300 * time.Millisecond)
 		_, _ = w.Write(body)
 	}))
@@ -170,7 +170,7 @@ func TestInstallJaCoCoCLIRefusesATimeout(t *testing.T) {
 
 	// The body is a valid archive with the pinned digest; only the client
 	// timeout stands between it and extraction, so this fails without it.
-	err := installJaCoCoCLI(context.Background(), zap.NewNop(), client, slow.URL, hex.EncodeToString(sum[:]), t.TempDir(), maxJacocoZipBytes, maxJacocoJarBytes)
+	err := installJaCoCoCLI(context.Background(), zap.NewNop(), client, slow.URL, hex.EncodeToString(sum[:]), sha256Hex(jar), makePrivateTestCacheDir(t), maxJacocoZipBytes, maxJacocoJarBytes)
 	if err == nil {
 		t.Fatal("a download that outlasted the client timeout was accepted")
 	}
