@@ -1231,6 +1231,16 @@ type ExactWorkerSkippedServer interface {
 	ServeExactWorkerSkipped(names, skipped []string) error
 }
 
+// ExactWorkerReusableServer is implemented by a proxy that serves, under exact
+// serving, a worker scope part of which is read-only two-pass curated
+// background mocks (models.CuratedBackgroundRule): ServeExactWorkerReusable is
+// ServeExactWorker, with reusable those names of names that may answer any
+// number of test windows in the staging without being spent on the first
+// window's consume.
+type ExactWorkerReusableServer interface {
+	ServeExactWorkerReusable(names, reusable []string) error
+}
+
 // ExactBackgroundServer is implemented by a proxy that serves a test set's
 // background (its worker scope and its pool) by the background rules under
 // exact serving (models.RecordedWithS12Routing, replay.RegisterS12Serving):

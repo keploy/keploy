@@ -277,6 +277,32 @@ func TestPressureLettingGoOfATakenMockIsCountedAndSaid(t *testing.T) {
 			t.Fatal("a mock owed to its window was said dropped")
 		}
 	})
+	t.Run("held_stale_cut_not_double_counted_in_pressure", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		m := New(zap.New(core))
+		m.SetOutputChannel(make(chan *models.Mock, 4))
+		var onDrops int
+		m.OnDrop(func(*models.Mock) { onDrops++ })
+
+		staleHeld := addMockTo("held-stale", false)
+		m.mu.Lock()
+		m.holdLocked(heldMock{mock: staleHeld, why: droppedOutsideAnyWindow})
+		m.mu.Unlock()
+
+		_, _, addedBefore, _ := m.GetDropStats()
+		m.SetMemoryPressure(true)
+		m.SetMemoryPressure(false)
+
+		if _, dropped, added, _ := m.GetDropStats(); dropped != 0 || added != addedBefore {
+			t.Fatalf("held stale cut under pressure double-counted: pressureDropped=%d added=%d (was %d); want 0 and unchanged", dropped, added, addedBefore)
+		}
+		if onDrops != 1 || m.cutDrops.Load() != 1 {
+			t.Fatalf("held stale cut under pressure: onDrops=%d cutDrops=%d, want 1 and 1", onDrops, m.cutDrops.Load())
+		}
+		if namedDrop(logs, zapcore.WarnLevel, staleHeld, MockDrop(heldLetGo)) {
+			t.Fatal("held stale cut routed to heldCut was also reported via reportPressureDrop")
+		}
+	})
 }
 
 // send says at once what it dropped at once: AddMock's own look at the output

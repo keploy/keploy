@@ -453,8 +453,10 @@ func TestBodyNoiseFromJSONDiff_IgnoreOrdering(t *testing.T) {
 		// The same two elements, swapped: not a difference at all under
 		// ignoreOrdering.
 		reordered = `{"items":[{"id":"b","ts":"t2"},{"id":"a","ts":"t1"}]}`
-		// Reordered AND drifting, so which element moved is unknowable.
+		// Reordered AND drifting: the elements pair by their ids.
 		reorderedAndDrifted = `{"items":[{"id":"b","ts":"t9"},{"id":"a","ts":"t8"}]}`
+		// Reordered and nothing in common: no element pairs.
+		unpairable = `{"items":[{"id":"c","ts":"t9"},{"id":"a","ts":"t1"}]}`
 	)
 
 	t.Run("a pure reordering yields nothing", func(t *testing.T) {
@@ -464,8 +466,15 @@ func TestBodyNoiseFromJSONDiff_IgnoreOrdering(t *testing.T) {
 		}
 	})
 
-	t.Run("an unpairable difference is refused, not attributed", func(t *testing.T) {
+	t.Run("a reordered drift is attributed by pairing", func(t *testing.T) {
 		paths, skipped := BodyNoiseFromJSONDiff(exp, reorderedAndDrifted, nil, true)
+		if len(paths) != 1 || paths[0] != "items.ts" || len(skipped) != 0 {
+			t.Errorf("paths=%v skipped=%+v, want [items.ts] and nothing refused", paths, skipped)
+		}
+	})
+
+	t.Run("an unpairable difference is refused, not attributed", func(t *testing.T) {
+		paths, skipped := BodyNoiseFromJSONDiff(exp, unpairable, nil, true)
 		if len(paths) != 0 {
 			t.Errorf("paths = %v; element pairing is unknowable here, so no path is trustworthy", paths)
 		}

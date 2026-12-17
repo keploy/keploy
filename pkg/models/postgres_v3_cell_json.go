@@ -28,6 +28,24 @@ package models
 //     a `$pgtype` discriminator so the decoder can route without a tag
 //     system. The discriminator is keploy-internal and not visible in
 //     YAML output.
+//   * An array cell holding, at any depth, a value JSON has no value for
+//     (a time, a pgtype struct other than a bit string, or a non-finite
+//     float: jsonTypedElems) is written in a `$pgtype: array` wrapper,
+//     each element as a cell of its type is; any other array as the plain
+//     list it is (an inet[] as its texts, which the load reads back as
+//     inets by its column's type: pgTypedValue), a -0 or a whole float from 2^63 in it written
+//     as a JSON number that reads back as that float (floatToJSON), as a
+//     released keploy reads it too. The codec's array map (other
+//     dimensions or lower bounds) and record map are written in a
+//     `$pgtype: array` or `$pgtype: record` wrapper when they hold such a
+//     value or a bit string (typedMapToJSON); otherwise as the plain map
+//     they are. An object of other keys than a wrapper's is a document,
+//     whatever its $pgtype (jsonKeysAre).
+//   * A json array document a codec older than the []byte one decoded to
+//     []any, or a document map in a record's field, cannot be told from an
+//     array cell or a record's value: one holding a non-finite float (or,
+//     in a wrapped array or record, beside a value that is wrapped) is
+//     wrapped too, and its objects read back as the cells they match.
 //   * json.Decoder.UseNumber preserves int-vs-float identity through the
 //     untyped parse — without it every JSON number returns as float64
 //     and integer cells lose their Go-type identity.
@@ -67,12 +85,20 @@ const (
 	jsonPgTypePolygon    = "polygon"
 	jsonPgTypeHstore     = "hstore"
 	jsonPgTypeMultirange = "multirange"
-	// jsonPgTypeFloat wraps non-finite float64/float32 cells. encoding/json
-	// errors on math.NaN()/±Inf with "json: unsupported value: NaN", so a
-	// DOUBLE PRECISION / REAL column landing on NaN or ±Infinity (Postgres
-	// accepts both) would otherwise abort the whole mock-record pipeline.
-	// Finite floats still emit as bare JSON numbers — only NaN/±Inf takes
-	// the envelope.
+	// jsonPgTypeArray wraps an array cell holding an element JSON has no
+	// value for (jsonTypedElems): its elements, each written as a cell of
+	// its type is.
+	jsonPgTypeArray = "array"
+	// jsonPgTypeRecord wraps a record cell (the codec's {"oids",
+	// "fields"} map) holding a field JSON has no value for: its field
+	// types and its fields, each written as a cell of its type is.
+	jsonPgTypeRecord = "record"
+	// jsonPgTypeFloat wraps non-finite float64/float32 cells.
+	// encoding/json errors on math.NaN()/±Inf with "json: unsupported
+	// value: NaN", so a DOUBLE PRECISION / REAL column landing on NaN or
+	// ±Infinity (Postgres accepts both) would otherwise abort the whole
+	// mock-record pipeline. Other floats emit as bare JSON numbers (a -0
+	// as -0.0, floatToJSON) — only NaN/±Inf take the envelope.
 	jsonPgTypeFloat = "float"
 )
 
@@ -102,9 +128,11 @@ func cellValueToJSON(v any) any {
 			"data":        base64.StdEncoding.EncodeToString(x),
 		}
 	case time.Time:
+		// RFC 3339 writes an offset in whole minutes: a time in a zone
+		// whose offset has seconds is written in UTC (wholeMinuteZone).
 		return map[string]any{
 			jsonPgTypeKey: jsonPgTypeTimestamp,
-			"value":       x.Format(time.RFC3339Nano),
+			"value":       wholeMinuteZone(x).Format(time.RFC3339Nano),
 		}
 	case pgtype.Numeric:
 		intStr := ""
@@ -278,7 +306,27 @@ func cellValueToJSON(v any) any {
 		return floatToJSON(x)
 	case float32:
 		return floatToJSON(float64(x))
-	case []any, map[string]any:
+	case []any:
+		// An array cell whose elements (at any depth) include one JSON
+		// has no value for (a timestamptz[]'s time.Time, a numeric[]'s
+		// pgtype.Numeric, a float8[]'s NaN): written in the $pgtype:
+		// array wrapper, each element as a cell of its type is, which
+		// arrayFromJSON reads back as those values. Written as the
+		// element objects encoding/json gives, they came back as text, a
+		// float or an object of Go field names, which no codec encodes
+		// back for the client, and a NaN or an infinity failed the write.
+		if jsonTypedElems(x) {
+			return map[string]any{jsonPgTypeKey: jsonPgTypeArray, jsonArrayElements: arrayElemsToJSON(x)}
+		}
+		return jsonBinaryElems(v)
+	case map[string]any:
+		// An array of other dimensions or lower bounds than one from 1,
+		// or a record (the codec's maps, as the recorder decodes them),
+		// holding a value JSON has no value for: written in the $pgtype:
+		// array or record wrapper, as a []any of such elements is.
+		if w, ok := typedMapToJSON(x); ok {
+			return w
+		}
 		// An array cell (bytea[], a multi-dim array), a record, or a
 		// json/jsonb document: written as before, but for a []byte element
 		// or value at any depth, which encoding/json would write as a bare
@@ -295,16 +343,21 @@ func cellValueToJSON(v any) any {
 
 // jsonBinaryElems is v, an array, record or document cell's value, with
 // each []byte in it at any depth replaced by its $pgtype: binary wrapper,
-// and each [16]uint8, net.HardwareAddr and pgtype.Bits by the object a
-// cell of its type is written as (cellValueToJSON), and everything else as
-// it is: a container that holds none of them is itself.
+// each [16]uint8, net.HardwareAddr and pgtype.Bits by the object a cell of
+// its type is written as (cellValueToJSON), each -0 and whole float from
+// 2^63 by the number floatToJSON writes, and everything else as it is: a
+// container that holds none of them is itself.
 func jsonBinaryElems(v any) any {
-	if !holdsBytes(v) {
+	if !jsonNeedsElems(v) {
 		return v
 	}
 	switch x := v.(type) {
 	case []byte, [16]uint8, net.HardwareAddr, pgtype.Bits:
 		return cellValueToJSON(x)
+	case float64:
+		return floatToJSON(x)
+	case float32:
+		return floatToJSON(float64(x))
 	case []any:
 		out := make([]any, len(x))
 		for i, e := range x {
@@ -321,6 +374,386 @@ func jsonBinaryElems(v any) any {
 	return v
 }
 
+// jsonNeedsElems reports whether v holds, at any depth, a value
+// jsonBinaryElems writes otherwise than encoding/json does (holdsBytes, or
+// a float jsonFloatAsNumber reports).
+func jsonNeedsElems(v any) bool {
+	switch x := v.(type) {
+	case []byte, [16]uint8, net.HardwareAddr, pgtype.Bits:
+		return true
+	case float64:
+		return jsonFloatAsNumber(x)
+	case float32:
+		return jsonFloatAsNumber(float64(x))
+	case []any:
+		for _, e := range x {
+			if jsonNeedsElems(e) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, e := range x {
+			if jsonNeedsElems(e) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// jsonTypedElems reports whether x, an array cell's elements or a record's
+// fields, holds at any depth of its nested arrays and records a value of a
+// type pgx scans an element to that JSON has no value for: a time, a
+// pgtype struct other than a bit string, or a non-finite float. An inet
+// is not one: encoding/json writes it as its text, which a released
+// keploy replays, and which the load reads back as the inet by its
+// column's type (pgTypedValue).
+func jsonTypedElems(x []any) bool {
+	for _, e := range x {
+		switch y := e.(type) {
+		case []any:
+			if jsonTypedElems(y) {
+				return true
+			}
+		case map[string]any:
+			if typedMapNeedsWrap(y) {
+				return true
+			}
+		case time.Time, pgtype.Numeric, pgtype.Interval, pgtype.Time,
+			pgtype.Point, pgtype.Line, pgtype.Lseg, pgtype.Box, pgtype.Path,
+			pgtype.Polygon, pgtype.Circle, pgtype.TID, pgtype.TSVector,
+			pgtype.Hstore, pgtype.Range[any], pgtype.Multirange[pgtype.Range[any]]:
+			return true
+		case float64:
+			if jsonWrapsFloat(y) {
+				return true
+			}
+		case float32:
+			if jsonWrapsFloat(float64(y)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// The keys of the codec's array and record maps (integrations'
+// pkg/postgres/v3/codec): an array of other dimensions or lower bounds
+// than one from 1 is {"dims", "lower_bounds", "elements"[,
+// "null_bitmap": true]}, a binary record {"oids", "fields"}.
+const (
+	jsonArrayDims        = "dims"
+	jsonArrayLowerBounds = "lower_bounds"
+	jsonArrayElements    = "elements"
+	jsonArrayNullBitmap  = "null_bitmap"
+	jsonRecordOIDs       = "oids"
+	jsonRecordFields     = "fields"
+)
+
+// typedMapToJSON is m, the codec's array or record map, in the $pgtype:
+// array or record wrapper, and ok, when its elements or fields hold a
+// value JSON has no value for (jsonTypedElems) or a bit string, whose
+// object a plain map's elements read back as a document's
+// (jsonDocumentFromJSON). A 1-D array of bit strings is not wrapped: its
+// list reads them back (recoverJSONArray), as a released keploy does.
+// Its dimensions, lower bounds and field types are integers, as they are.
+// A map of any other keys (a json/jsonb document, which holds no such
+// value), or one holding no such value, is not ok: it is written as
+// before.
+func typedMapToJSON(m map[string]any) (map[string]any, bool) {
+	if !typedMapNeedsWrap(m) {
+		return nil, false
+	}
+	switch {
+	case isJSONArrayMap(m):
+		elems := m[jsonArrayElements].([]any)
+		w := map[string]any{
+			jsonPgTypeKey:        jsonPgTypeArray,
+			jsonArrayDims:        m[jsonArrayDims],
+			jsonArrayLowerBounds: m[jsonArrayLowerBounds],
+			jsonArrayElements:    arrayElemsToJSON(elems),
+		}
+		if _, ok := m[jsonArrayNullBitmap]; ok {
+			w[jsonArrayNullBitmap] = true
+		}
+		return w, true
+	case isJSONRecordMap(m):
+		fields := m[jsonRecordFields].([]any)
+		out := make([]any, len(fields))
+		for i, f := range fields {
+			out[i] = cellValueToJSON(f)
+		}
+		return map[string]any{
+			jsonPgTypeKey:    jsonPgTypeRecord,
+			jsonRecordOIDs:   m[jsonRecordOIDs],
+			jsonRecordFields: out,
+		}, true
+	}
+	return nil, false
+}
+
+// typedMapNeedsWrap reports whether m is the codec's array or record map
+// whose elements or fields hold a value JSON has no value for
+// (jsonTypedElems) or a bit string: typedMapToJSON's wrap, without
+// building it.
+func typedMapNeedsWrap(m map[string]any) bool {
+	var x []any
+	switch {
+	case isJSONArrayMap(m):
+		x = m[jsonArrayElements].([]any)
+	case isJSONRecordMap(m):
+		x = m[jsonRecordFields].([]any)
+	default:
+		return false
+	}
+	return jsonTypedElems(x) || jsonHoldsBits(x)
+}
+
+// jsonHoldsBits reports whether x, an array's elements or a record's
+// fields, holds a pgtype.Bits, itself or in a nested array. (One in a
+// nested record map makes jsonTypedElems true.)
+func jsonHoldsBits(x []any) bool {
+	for _, e := range x {
+		switch y := e.(type) {
+		case pgtype.Bits:
+			return true
+		case []any:
+			if jsonHoldsBits(y) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isJSONArrayMap reports whether m has the codec's array map's keys and
+// kinds: dims, lower_bounds and elements lists, dims and lower_bounds of
+// integers, and a null_bitmap of true if any.
+func isJSONArrayMap(m map[string]any) bool {
+	switch len(m) {
+	case 3:
+	case 4:
+		if b, ok := m[jsonArrayNullBitmap].(bool); !ok || !b {
+			return false
+		}
+	default:
+		return false
+	}
+	dims, ok1 := m[jsonArrayDims].([]any)
+	lbs, ok2 := m[jsonArrayLowerBounds].([]any)
+	_, ok3 := m[jsonArrayElements].([]any)
+	return ok1 && ok2 && ok3 && jsonInts(dims) && jsonInts(lbs)
+}
+
+// isJSONRecordMap reports whether m has the codec's record map's keys and
+// kinds: an oids list of integers and a fields list as long.
+func isJSONRecordMap(m map[string]any) bool {
+	if len(m) != 2 {
+		return false
+	}
+	oids, ok1 := m[jsonRecordOIDs].([]any)
+	fields, ok2 := m[jsonRecordFields].([]any)
+	return ok1 && ok2 && len(oids) == len(fields) && jsonInts(oids)
+}
+
+// jsonInts reports whether each of x is an integer of a Go type the codec
+// holds one as.
+func jsonInts(x []any) bool {
+	for _, e := range x {
+		switch e.(type) {
+		case int, int32, int64, uint32:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// jsonWrapsFloat reports whether f is written in the $pgtype: float
+// wrapper (floatToJSON): JSON has no NaN or infinity.
+func jsonWrapsFloat(f float64) bool {
+	return math.IsNaN(f) || math.IsInf(f, 0)
+}
+
+// jsonFloatAsNumber reports whether f is written as a JSON number other
+// than encoding/json writes it (floatToJSON): a -0, or a whole float from
+// 2^63.
+func jsonFloatAsNumber(f float64) bool {
+	return (f == 0 && math.Signbit(f)) || f >= 1<<63
+}
+
+// arrayElemsToJSON is x, an array cell's elements, with each element
+// written as a cell of its type is (cellValueToJSON) and each nested array
+// as a list of its own elements so written.
+func arrayElemsToJSON(x []any) []any {
+	out := make([]any, len(x))
+	for i, e := range x {
+		if sub, ok := e.([]any); ok {
+			out[i] = arrayElemsToJSON(sub)
+			continue
+		}
+		out[i] = cellValueToJSON(e)
+	}
+	return out
+}
+
+// arrayFromJSON is the array cell a $pgtype: array wrapper holds: each
+// element read back as a cell is (recoverCellFromJSON), each nested list
+// as a nested array.
+func arrayFromJSON(m map[string]any) (any, error) {
+	elems, ok := m[jsonArrayElements].([]any)
+	if !ok {
+		return nil, fmt.Errorf("PostgresV3Cell: $pgtype array: elements must be a list, got %T", m[jsonArrayElements])
+	}
+	out, err := arrayElemsFromJSON(elems)
+	if err != nil {
+		return nil, err
+	}
+	if len(m) == 2 {
+		return out, nil
+	}
+	// The codec's array map: its dimensions and lower bounds, and its
+	// null_bitmap flag. Its elements are flat: a nested list is no
+	// element of it.
+	for i, e := range elems {
+		if _, sub := e.([]any); sub {
+			return nil, fmt.Errorf("PostgresV3Cell: $pgtype array: element %d is a list; the elements of an array with dims are flat", i)
+		}
+	}
+	want := 4
+	if _, ok := m[jsonArrayNullBitmap]; ok {
+		if b, isBool := m[jsonArrayNullBitmap].(bool); !isBool || !b {
+			return nil, fmt.Errorf("PostgresV3Cell: $pgtype array: null_bitmap must be true, got %v", m[jsonArrayNullBitmap])
+		}
+		want = 5
+	}
+	if len(m) != want {
+		return nil, fmt.Errorf("PostgresV3Cell: $pgtype array: want elements, dims, lower_bounds and an optional null_bitmap")
+	}
+	dims, err := jsonIntList(m[jsonArrayDims])
+	if err != nil {
+		return nil, fmt.Errorf("PostgresV3Cell: $pgtype array dims: %w", err)
+	}
+	lbs, err := jsonIntList(m[jsonArrayLowerBounds])
+	if err != nil {
+		return nil, fmt.Errorf("PostgresV3Cell: $pgtype array lower_bounds: %w", err)
+	}
+	if err := checkJSONArrayShape(dims, lbs, len(out)); err != nil {
+		return nil, fmt.Errorf("PostgresV3Cell: $pgtype array: %w", err)
+	}
+	a := map[string]any{jsonArrayDims: dims, jsonArrayLowerBounds: lbs, jsonArrayElements: out}
+	if want == 5 {
+		a[jsonArrayNullBitmap] = true
+	}
+	return a, nil
+}
+
+// jsonMaxArrayDims is Postgres's MAXDIM: an array has at most 6
+// dimensions.
+const jsonMaxArrayDims = 6
+
+// checkJSONArrayShape is an error unless dims and lbs are the codec's
+// array map's (shapedArray in integrations' pkg/postgres/v3/codec): 1 to
+// 6 dimensions, a lower bound for each, each length at least 1, each
+// lower bound plus length an int4 (ArrayCheckBounds), and as many elements
+// as the lengths' product.
+func checkJSONArrayShape(dims, lbs []any, n int) error {
+	if len(dims) == 0 || len(dims) > jsonMaxArrayDims {
+		return fmt.Errorf("want 1 to %d dims, got %d", jsonMaxArrayDims, len(dims))
+	}
+	if len(lbs) != len(dims) {
+		return fmt.Errorf("want %d lower_bounds, got %d", len(dims), len(lbs))
+	}
+	total := int64(1)
+	for i := range dims {
+		length, lb := dims[i].(int64), lbs[i].(int64)
+		if length < 1 || length > math.MaxInt32 {
+			return fmt.Errorf("dims[%d]: want a length from 1 to %d, got %d", i, math.MaxInt32, length)
+		}
+		if lb < math.MinInt32 || lb > math.MaxInt32-length {
+			return fmt.Errorf("lower_bounds[%d]: %d plus length %d is outside int4", i, lb, length)
+		}
+		if total *= length; total > int64(n) {
+			return fmt.Errorf("dims %v want more than the %d elements", dims, n)
+		}
+	}
+	if total != int64(n) {
+		return fmt.Errorf("dims %v want %d elements, got %d", dims, total, n)
+	}
+	return nil
+}
+
+// recordFromJSON is the record cell a $pgtype: record wrapper holds: its
+// field types, and each field read back as a cell is.
+func recordFromJSON(m map[string]any) (any, error) {
+	if len(m) != 3 {
+		return nil, fmt.Errorf("PostgresV3Cell: $pgtype record: want only its oids and fields")
+	}
+	oids, err := jsonIntList(m[jsonRecordOIDs])
+	if err != nil {
+		return nil, fmt.Errorf("PostgresV3Cell: $pgtype record oids: %w", err)
+	}
+	for i, o := range oids {
+		if n := o.(int64); n < 0 || n > math.MaxUint32 {
+			return nil, fmt.Errorf("PostgresV3Cell: $pgtype record oids[%d]: %d is not a type OID", i, n)
+		}
+	}
+	fields, ok := m[jsonRecordFields].([]any)
+	if !ok || len(fields) != len(oids) {
+		return nil, fmt.Errorf("PostgresV3Cell: $pgtype record: want a list of %d fields, got %T", len(oids), m[jsonRecordFields])
+	}
+	out := make([]any, len(fields))
+	for i, f := range fields {
+		r, err := recoverCellFromJSON(f)
+		if err != nil {
+			return nil, fmt.Errorf("PostgresV3Cell: record field %d: %w", i, err)
+		}
+		out[i] = r
+	}
+	return map[string]any{jsonRecordOIDs: oids, jsonRecordFields: out}, nil
+}
+
+// jsonIntList is v, a JSON list of integers, as a list of int64.
+func jsonIntList(v any) ([]any, error) {
+	x, ok := v.([]any)
+	if !ok {
+		return nil, fmt.Errorf("want a list, got %T", v)
+	}
+	out := make([]any, len(x))
+	for i, e := range x {
+		n, ok := e.(json.Number)
+		if !ok {
+			return nil, fmt.Errorf("[%d]: want an integer, got %T", i, e)
+		}
+		k, err := n.Int64()
+		if err != nil {
+			return nil, fmt.Errorf("[%d]: %w", i, err)
+		}
+		out[i] = k
+	}
+	return out, nil
+}
+
+func arrayElemsFromJSON(x []any) ([]any, error) {
+	out := make([]any, len(x))
+	for i, e := range x {
+		var (
+			r   any
+			err error
+		)
+		if sub, ok := e.([]any); ok {
+			r, err = arrayElemsFromJSON(sub)
+		} else {
+			r, err = recoverCellFromJSON(e)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("PostgresV3Cell: array[%d]: %w", i, err)
+		}
+		out[i] = r
+	}
+	return out, nil
+}
+
 func vec2ToJSON(v pgtype.Vec2) map[string]any {
 	return map[string]any{"x": floatToJSON(v.X), "y": floatToJSON(v.Y)}
 }
@@ -334,10 +767,14 @@ func vec2SeqToJSON(ps []pgtype.Vec2) []any {
 }
 
 // floatToJSON returns a json.Marshal-safe Go value for f. Finite floats
-// pass through as-is so they emit as bare JSON numbers; NaN / ±Inf are
-// wrapped in the `$pgtype: float` envelope (encoding/json rejects them
-// with "unsupported value: NaN" / "+Inf" / "-Inf" otherwise, which would
-// abort the whole InsertMock call). Decode side: decodeJSONFloat.
+// emit as bare JSON numbers, f itself but for two that encoding/json
+// writes as an integer, which read back as another value: a -0 (written
+// -0, read back as the integer 0) is written -0.0, and a whole float from
+// 2^63 (written in all its digits, read back as a uint64) in exponent
+// form; any keploy reads either back as the float. NaN / ±Inf are wrapped
+// in the `$pgtype: float` envelope (encoding/json rejects them with
+// "unsupported value: NaN" / "+Inf" / "-Inf" otherwise, which would abort
+// the whole InsertMock call). Decode side: decodeJSONFloat.
 //
 // The wrapped string uses the same tokens math.NaN() and strconv print —
 // "NaN", "+Inf", "-Inf" — so it round-trips through strconv.ParseFloat
@@ -350,6 +787,14 @@ func floatToJSON(f float64) any {
 		return map[string]any{jsonPgTypeKey: jsonPgTypeFloat, "value": "+Inf"}
 	case math.IsInf(f, -1):
 		return map[string]any{jsonPgTypeKey: jsonPgTypeFloat, "value": "-Inf"}
+	case f == 0 && math.Signbit(f):
+		// encoding/json writes -0, which reads back as the integer 0.
+		return json.Number("-0.0")
+	case f >= 1<<63:
+		// encoding/json writes a whole float from 2^63 (1e19) in all its
+		// digits, which reads back as a uint64 (an xid8's): in exponent
+		// form it reads back as the float.
+		return json.Number(strconv.FormatFloat(f, 'e', -1, 64))
 	}
 	return f
 }
@@ -386,10 +831,14 @@ func recoverCellFromJSON(raw any) (any, error) {
 		// Prefer int64 — yaml.v3 widens every !!int to int64 through
 		// the untyped decode path, so the JSON path matches that
 		// width to keep cohort matching's type-switch consistent.
-		// Fall through to float64 only if the literal carries a
-		// fraction or overflows int64.
+		// An integer past int64 (an xid8 from 2^63) is a uint64, as
+		// yaml.v3 reads it. Fall through to float64 only if the literal
+		// carries a fraction or overflows uint64.
 		if i, err := x.Int64(); err == nil {
 			return i, nil
+		}
+		if u, err := strconv.ParseUint(string(x), 10, 64); err == nil {
+			return u, nil
 		}
 		f, err := x.Float64()
 		if err != nil {
@@ -413,8 +862,10 @@ func recoverCellFromJSON(raw any) (any, error) {
 // record, or a json/jsonb array), read back element by element. The
 // encoder writes an element as a value JSON carries, or, for one it cannot
 // (jsonBinaryElems), as a []byte's, a uuid's or a macaddr's binary wrapper
-// or a bit string's object; no other pgtype shape: a range, a numeric, an
-// interval or an inet element is written as encoding/json writes it. So
+// or a bit string's object; an array holding any other pgtype shape (a
+// range, a numeric, an interval, a time) is written in the $pgtype: array
+// wrapper (arrayFromJSON) and does not reach here, but an inet[], whose
+// elements encoding/json writes as their texts, and an older mock's do. So
 // an element object is read as a document's (recoverJSONDocumentValue),
 // which takes the three wrappers, but for exactly a bit string's object;
 // a {"prefix": "10.0.0.0/8"} in a jsonb array is the application's.
@@ -742,8 +1193,34 @@ func decodeJSONByDiscriminator(disc string, m map[string]any) (any, error) {
 		return multirangeFromJSON(m)
 	case jsonPgTypeFloat:
 		return decodeJSONFloat(m["value"])
+	case jsonPgTypeArray:
+		if !jsonKeysAre(m, jsonArrayElements) && !jsonKeysAre(m, jsonArrayElements, jsonArrayDims, jsonArrayLowerBounds) &&
+			!jsonKeysAre(m, jsonArrayElements, jsonArrayDims, jsonArrayLowerBounds, jsonArrayNullBitmap) {
+			break
+		}
+		return arrayFromJSON(m)
+	case jsonPgTypeRecord:
+		if !jsonKeysAre(m, jsonRecordOIDs, jsonRecordFields) {
+			break
+		}
+		return recordFromJSON(m)
 	}
 	return nil, fmt.Errorf("PostgresV3Cell: %w %q", errUnknownJSONPgType, disc)
+}
+
+// jsonKeysAre reports whether m's keys are exactly "$pgtype" and keys: an
+// array or record wrapper's. An object of other keys with such a $pgtype
+// (an older mock's document) is a document, as before the wrappers.
+func jsonKeysAre(m map[string]any, keys ...string) bool {
+	if len(m) != len(keys)+1 {
+		return false
+	}
+	for _, k := range keys {
+		if _, ok := m[k]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // errUnknownJSONPgType is decodeJSONByDiscriminator's error for a
@@ -1379,8 +1856,16 @@ func parseWideYearRFC3339(s string) (time.Time, error) {
 	if neg {
 		year = -year
 	}
+	// In the offset the text gave: time.Parse gives the Local location
+	// when the offset is Local's in year 0, and time.Date in Local applies
+	// Local's offset of the real year (a local mean time, seconds off,
+	// before standard time zones).
+	loc := time.UTC
+	if _, off := t.Zone(); off != 0 {
+		loc = time.FixedZone("", off)
+	}
 	return time.Date(year, t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(),
-		t.Nanosecond(), t.Location()), nil
+		t.Nanosecond(), loc), nil
 }
 
 func decodeJSONPrefix(v any) (netip.Prefix, error) {
@@ -1607,8 +2092,9 @@ func asFloat64(v any) (float64, error) {
 	case map[string]any:
 		// `$pgtype: float` envelope (see floatToJSON) — only emitted for
 		// non-finite floats. Recovering here keeps Vec2/Line/Circle field
-		// decoders symmetric with the encoder: a NaN/±Inf bound on a
-		// geometric pgtype round-trips back to the same Go float64.
+		// decoders symmetric with the encoder: a NaN/±Inf coordinate of a
+		// geometric pgtype round-trips back to the same Go float64 (a -0
+		// is the number -0.0, a json.Number).
 		if disc, ok := t[jsonPgTypeKey].(string); ok && disc == jsonPgTypeFloat {
 			f, err := decodeJSONFloat(t["value"])
 			if err != nil {
