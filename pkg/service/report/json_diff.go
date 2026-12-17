@@ -48,6 +48,12 @@ func GenerateTableDiff(expected, actual string) (string, error) {
 		if aok && bok && av == bv {
 			continue
 		}
+		if aok && !bok && hasMatchingChildPath(bMap, k, av) {
+			continue
+		}
+		if !aok && bok && hasMatchingChildPath(aMap, k, bv) {
+			continue
+		}
 
 		hasDiffs = true
 		path := strings.TrimPrefix(k, "$.")
@@ -70,6 +76,24 @@ func GenerateTableDiff(expected, actual string) (string, error) {
 	}
 
 	return strings.TrimSpace(sb.String()), nil
+}
+
+func hasMatchingChildPath(m map[string]string, key, containerVal string) bool {
+	var prefix string
+	switch containerVal {
+	case "[]":
+		prefix = key + "["
+	case "{}":
+		prefix = key + "."
+	default:
+		return false
+	}
+	for path := range m {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // parseJSONLoose parses a JSON string into an interface{}, using UseNumber to preserve number precision.
@@ -97,6 +121,10 @@ func parseJSONLoose(s string) (any, error) {
 func flattenToMap(v any, base string, out map[string]string) {
 	switch x := v.(type) {
 	case map[string]any:
+		if len(x) == 0 {
+			out[pathWithDollar(base)] = "{}"
+			return
+		}
 		keys := make([]string, 0, len(x))
 		for k := range x {
 			keys = append(keys, k)
@@ -110,6 +138,10 @@ func flattenToMap(v any, base string, out map[string]string) {
 			flattenToMap(x[k], next, out)
 		}
 	case []any:
+		if len(x) == 0 {
+			out[pathWithDollar(base)] = "[]"
+			return
+		}
 		for i, it := range x {
 			next := fmt.Sprintf("%s[%d]", base, i)
 			if base == "" {
