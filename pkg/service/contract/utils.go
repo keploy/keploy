@@ -374,9 +374,6 @@ func extractVariableTypes(obj map[string]interface{}) map[string]map[string]inte
 // element. A scalar root is described by its own type.
 func SchemaForBody(body interface{}, objectProps map[string]map[string]interface{}) models.Schema {
 	// Empty recorded bodies decode to an empty map; nil represents JSON null.
-	if body == nil {
-		return models.Schema{Type: "object", Nullable: true}
-	}
 	arr, ok := body.([]interface{})
 	if !ok {
 		// An object root keeps the properties the caller already extracted.

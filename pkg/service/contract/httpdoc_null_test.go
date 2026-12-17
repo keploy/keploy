@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	yamlLib "gopkg.in/yaml.v3"
 )
@@ -11,9 +12,13 @@ import (
 // TestSchemaForBody_JSONNull distinguishes decoded JSON null from an object.
 func TestSchemaForBody_JSONNull(t *testing.T) {
 	schema := SchemaForBody(nil, nil)
-	if schema.Type != "object" || !schema.Nullable {
-		t.Fatalf("JSON null schema = %+v, want nullable object", schema)
-	}
+	require.Equal(t, "string", schema.Type)
+	require.True(t, schema.Nullable)
+	require.Nil(t, schema.Properties)
+
+	inferred := schemaForValue(nil)
+	finalizeSchema(inferred)
+	require.Equal(t, schemaFromMap(inferred), schema)
 }
 
 // TestHTTPDocToOpenAPI_JSONNull checks root nulls and non-null controls in both
@@ -26,8 +31,8 @@ func TestHTTPDocToOpenAPI_JSONNull(t *testing.T) {
 		wantType string
 		nullable bool
 	}{
-		{name: "null", body: `null`, wantType: "object", nullable: true},
-		{name: "padded null", body: "  null \n", wantType: "object", nullable: true},
+		{name: "null", body: `null`, wantType: "string", nullable: true},
+		{name: "padded null", body: "  null \n", wantType: "string", nullable: true},
 		{name: "empty body", body: "", wantType: "object"},
 		{name: "whitespace body", body: "   ", wantType: "object"},
 		{name: "JSON whitespace body", body: " \n\t\r ", wantType: "object"},
