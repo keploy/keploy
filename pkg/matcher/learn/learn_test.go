@@ -386,6 +386,42 @@ func TestRawOfLeavesOutAPostgresInvocationsWhereAndWhen(t *testing.T) {
 	}
 }
 
+// A Postgres answer's session settings (the TimeZone, DateStyle and
+// IntervalStyle the server wrote its rows in) are the server's, never a
+// value that flowed: they are left out of the recording's text, its rows
+// kept, and the recording itself is not changed.
+func TestRawOfLeavesOutAPostgresAnswersSessionSettings(t *testing.T) {
+	resp := &models.PostgresV3Response{
+		RowDescription: []models.PostgresV3ColumnDescriptor{{Name: "city", TypeOID: 25}},
+		Rows:           []models.PostgresV3Cells{{models.NewValueCell("Lisbon")}},
+		TimeZone:       "Pacific/Chatham",
+		DateStyle:      "German, DMY",
+		IntervalStyle:  "postgres_verbose",
+	}
+	m := &models.Mock{Name: "mock-3", Kind: models.PostgresV3, Spec: models.MockSpec{PostgresV3: &models.PostgresV3Spec{
+		Type:  models.PostgresV3TypeQuery,
+		Query: &models.PostgresV3QuerySpec{SQLNormalized: "SELECT city FROM t", Response: resp},
+	}}}
+	r := RawOf(m, false)
+	for _, word := range []string{"Chatham", "German", "postgres_verbose"} {
+		if strings.Contains(r.Text(), word) {
+			t.Errorf("raw text %q holds the session's %s", r.Text(), word)
+		}
+	}
+	if !strings.Contains(r.Text(), "Lisbon") {
+		t.Errorf("raw text %q: its rows were left out", r.Text())
+	}
+	if m.Spec.PostgresV3.Query.Response != resp || resp.TimeZone != "Pacific/Chatham" || resp.DateStyle != "German, DMY" || resp.IntervalStyle != "postgres_verbose" {
+		t.Errorf("RawOf changed the recording's answer: %+v", m.Spec.PostgresV3.Query.Response)
+	}
+	// An answer with no settings is the recording's own, not a copy.
+	plain := &models.PostgresV3Response{Rows: resp.Rows}
+	spec := payloadSpec(models.MockSpec{PostgresV3: &models.PostgresV3Spec{Type: models.PostgresV3TypeQuery, Query: &models.PostgresV3QuerySpec{Response: plain}}})
+	if spec.PostgresV3.Query.Response != plain {
+		t.Errorf("payloadSpec copied an answer with no settings")
+	}
+}
+
 // F runs each test FullRoundLead past its recorded instant from when it
 // begins, so an app that reads its clock late in F (a loaded box) binds a
 // value the lead may not account for. It flowed from nowhere, and with no

@@ -5,9 +5,11 @@ import (
 	"math"
 	"math/big"
 	"net"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -467,6 +469,396 @@ func TestPostgresV3Cell_JSONDocumentsKeepTheirObjects(t *testing.T) {
 		}
 		if _, err := back.GobEncode(); err != nil {
 			t.Errorf("cell %d does not gob-encode for the agent after its reload: %v", i, err)
+		}
+	}
+}
+
+// pgTypedArrayCells are array cells whose elements pgx scans to a Go type
+// JSON has no value for: a timestamptz[]'s time.Time, a numeric[]'s
+// pgtype.Numeric, an interval[]'s, a range[]'s, an inet[]'s (cell 4), a
+// box[]'s, a float8[]'s and a float4[]'s infinity, in one dimension and in
+// two.
+func pgTypedArrayCells() PostgresV3Cells {
+	big20, _ := new(big.Int).SetString("-123456789012345678900001", 10)
+	ts := time.Date(2024, 1, 2, 3, 4, 5, 123456000, time.UTC)
+	return PostgresV3Cells{
+		NewValueCell([]any{ts, nil}),
+		NewValueCell([]any{
+			pgtype.Numeric{Int: big.NewInt(15), Exp: -1, Valid: true},
+			nil,
+			pgtype.Numeric{NaN: true, Valid: true},
+			pgtype.Numeric{Int: big20, Exp: -4, Valid: true},
+		}),
+		NewValueCell([]any{pgtype.Interval{Days: 1, Valid: true}, pgtype.Interval{Months: -2, Microseconds: 3, Valid: true}}),
+		NewValueCell([]any{
+			pgtype.Range[any]{Lower: int64(1), Upper: int64(3), LowerType: pgtype.Inclusive, UpperType: pgtype.Exclusive, Valid: true},
+			pgtype.Range[any]{LowerType: pgtype.Empty, UpperType: pgtype.Empty, Valid: true},
+			nil,
+		}),
+		NewValueCell([]any{netip.MustParsePrefix("10.0.0.1/32"), netip.MustParsePrefix("2001:db8::/32"), nil}),
+		NewValueCell([]any{pgtype.Box{P: [2]pgtype.Vec2{{X: 1, Y: 1}, {X: 0, Y: 0}}, Valid: true}}),
+		NewValueCell([]any{1.5, math.Inf(1), nil}),
+		NewValueCell([]any{float32(1.5), float32(math.Inf(-1))}),
+		NewValueCell([]any{[]any{ts, nil}, []any{nil, ts}}),
+		NewValueCell([]any{[]any{pgtype.Numeric{Int: big.NewInt(1), Valid: true}}, []any{pgtype.Numeric{Int: big.NewInt(2), Valid: true}}}),
+	}
+}
+
+// An array cell's elements of such a type round-trip through the JSON mock
+// store as the values pgx scanned: they came back as text (a timestamp's
+// RFC 3339, an inet's prefix), a float (a numeric, its digits past a
+// float64's lost), or an object of the struct's Go field names, which no
+// codec encodes back for the client, and a float8[] holding NaN or an
+// infinity failed the mock's write.
+func TestPostgresV3Cell_JSONKeepsAnArraysTypedElements(t *testing.T) {
+	in := pgTypedArrayCells()
+	body, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	// All but the inet[], which is written as its elements' texts (a
+	// released keploy replays them; the load reads them back as inets by
+	// their column's type: TestAPostgresInetArrayFromJSONComesBackByItsColumnsType).
+	if n := strings.Count(string(body), `"$pgtype":"array"`); n != len(in)-1 {
+		t.Errorf("want each of the %d cells but the inet[] in one array wrapper, got %d: %s", len(in)-1, n, body)
+	}
+	var back PostgresV3Cells
+	if err := json.Unmarshal(body, &back); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, body)
+	}
+	want := pgTypedArrayCells()
+	// The JSON store reads a float4 back as a float64, as for a cell.
+	want[7] = NewValueCell([]any{1.5, math.Inf(-1)})
+	want[4] = NewValueCell([]any{"10.0.0.1/32", "2001:db8::/32", nil})
+	for i := range want {
+		if !reflect.DeepEqual(back[i], want[i]) {
+			t.Errorf("cell %d came back as %#v, want %#v", i, back[i].Value, want[i].Value)
+		}
+	}
+	if t.Failed() {
+		t.Logf("JSON: %s", body)
+	}
+	for i, c := range back {
+		if _, err := c.GobEncode(); err != nil {
+			t.Errorf("cell %d does not gob-encode for the agent after its reload: %v", i, err)
+		}
+	}
+}
+
+// A mock written before, a typed array's elements as encoding/json wrote
+// them, loads as it did: text and numbers.
+func TestPostgresV3Cell_AnOlderMocksTypedArrayStillLoads(t *testing.T) {
+	var back PostgresV3Cells
+	if err := json.Unmarshal([]byte(`[["2024-01-02T03:04:05Z",null],[1.5,"NaN"]]`), &back); err != nil {
+		t.Fatalf("an older mock's typed array does not load: %v", err)
+	}
+	want := PostgresV3Cells{NewValueCell([]any{"2024-01-02T03:04:05Z", nil}), NewValueCell([]any{1.5, "NaN"})}
+	if !reflect.DeepEqual(back, want) {
+		t.Fatalf("it loaded as %#v, want %#v", back, want)
+	}
+}
+
+// A $pgtype: array wrapper with anything but a list of elements is no
+// array: the mock's load fails rather than guessing.
+func TestPostgresV3Cell_AMalformedArrayWrapperFails(t *testing.T) {
+	for _, body := range []string{
+		`[{"$pgtype":"array","elements":"x"}]`,
+		`[{"$pgtype":"array","elements":null}]`,
+	} {
+		var back PostgresV3Cells
+		if err := json.Unmarshal([]byte(body), &back); err == nil {
+			t.Errorf("%s loaded as %#v", body, back)
+		}
+	}
+}
+
+// An object whose $pgtype is "array" or "record" but whose other keys are
+// not a wrapper's is an older mock's document (a jsonb value of the
+// application's), and loads as one, as before the wrappers.
+func TestPostgresV3Cell_ADocumentWithAnArrayOrRecordPgtypeStillLoads(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want map[string]any
+	}{
+		{`[{"$pgtype":"array","note":"x"}]`, map[string]any{"$pgtype": "array", "note": "x"}},
+		{`[{"$pgtype":"array","elements":[],"x":1}]`, map[string]any{"$pgtype": "array", "elements": []any{}, "x": int64(1)}},
+		{`[{"$pgtype":"array","dims":[1],"elements":["x"]}]`, map[string]any{"$pgtype": "array", "dims": []any{int64(1)}, "elements": []any{"x"}}},
+		{`[{"$pgtype":"record","oids":[25],"fields":["x"],"x":1}]`, map[string]any{"$pgtype": "record", "oids": []any{int64(25)}, "fields": []any{"x"}, "x": int64(1)}},
+		{`[{"$pgtype":"record"}]`, map[string]any{"$pgtype": "record"}},
+	} {
+		var back PostgresV3Cells
+		if err := json.Unmarshal([]byte(tc.body), &back); err != nil {
+			t.Errorf("%s does not load: %v", tc.body, err)
+			continue
+		}
+		if want := (PostgresV3Cells{NewValueCell(tc.want)}); !reflect.DeepEqual(back, want) {
+			t.Errorf("%s loaded as %#v, want %#v", tc.body, back, want)
+		}
+	}
+}
+
+// The codec's array map (integrations' pkg/postgres/v3/codec keeps an
+// array of other dimensions or lower bounds than one from 1 so, and one
+// whose null bitmap the server sent with no NULL in it) and its record
+// map, holding values JSON has no value for, round-trip through the JSON
+// mock store as those values, their dimensions, lower bounds and field
+// types as integers: their elements and fields came back as text, floats
+// or objects of Go field names, which no codec encodes back for the
+// client, a BC date failed the mock's write, and a record's date came
+// back as RFC 3339 text.
+func TestPostgresV3Cell_JSONKeepsAShapedArraysAndARecordsTypedValues(t *testing.T) {
+	big20, _ := new(big.Int).SetString("-123456789012345678900001", 10)
+	in := PostgresV3Cells{
+		NewValueCell(map[string]any{
+			"dims":         []any{int32(2), int32(1)},
+			"lower_bounds": []any{int32(1), int32(1)},
+			"elements":     []any{pgtype.Numeric{Int: big.NewInt(15), Exp: -1, Valid: true}, pgtype.Numeric{Int: big20, Exp: -4, Valid: true}},
+		}),
+		NewValueCell(map[string]any{
+			"dims":         []any{int32(2)},
+			"lower_bounds": []any{int32(0)},
+			"elements":     []any{time.Date(-43, 3, 15, 0, 0, 0, 0, time.UTC), "infinity"},
+		}),
+		NewValueCell(map[string]any{
+			"dims":         []any{int32(1)},
+			"lower_bounds": []any{int32(1)},
+			"elements":     []any{math.Copysign(0, -1)},
+			"null_bitmap":  true,
+		}),
+		NewValueCell(map[string]any{
+			"oids": []any{int64(1082), int64(1700), int64(3802), int64(1007), int64(2249)},
+			"fields": []any{
+				time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC),
+				pgtype.Numeric{Int: big.NewInt(150), Exp: -2, Valid: true},
+				`{"a": 1}`,
+				[]any{int64(1), nil},
+				map[string]any{"oids": []any{int64(1186)}, "fields": []any{pgtype.Interval{Days: 1, Valid: true}}},
+			},
+		}),
+		// A record whose one such value is a field of its record field.
+		NewValueCell(map[string]any{
+			"oids":   []any{int64(2249)},
+			"fields": []any{map[string]any{"oids": []any{int64(1186)}, "fields": []any{pgtype.Interval{Days: 1, Valid: true}}}},
+		}),
+		// A bit string's object in a plain map read back as a document's.
+		NewValueCell(map[string]any{
+			"dims":         []any{int32(1)},
+			"lower_bounds": []any{int32(0)},
+			"elements":     []any{pgtype.Bits{Bytes: []byte{0xa0}, Len: 3, Valid: true}},
+		}),
+		NewValueCell(map[string]any{
+			"oids":   []any{int64(1560)},
+			"fields": []any{pgtype.Bits{Bytes: []byte{0xa0}, Len: 3, Valid: true}},
+		}),
+	}
+	body, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	// The array of a -0 needs no wrapper: its -0 is written -0.0, which
+	// any keploy reads back as -0 (a released keploy reads a wrapper as a
+	// document).
+	if n := strings.Count(string(body), `"$pgtype":"array"`); n != 3 {
+		t.Errorf("want each of the 3 arrays holding a value JSON has none for in an array wrapper, got %d: %s", n, body)
+	}
+	if !strings.Contains(string(body), `"elements":[-0.0]`) {
+		t.Errorf("want the -0 element written -0.0: %s", body)
+	}
+	if n := strings.Count(string(body), `"$pgtype":"record"`); n != 5 {
+		t.Errorf("want each record and its record field in a record wrapper, got %d: %s", n, body)
+	}
+	var back PostgresV3Cells
+	if err := json.Unmarshal(body, &back); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, body)
+	}
+	// Integers come back as int64, as any JSON cell's do.
+	want := PostgresV3Cells{
+		NewValueCell(map[string]any{
+			"dims":         []any{int64(2), int64(1)},
+			"lower_bounds": []any{int64(1), int64(1)},
+			"elements":     in[0].Value.(map[string]any)["elements"],
+		}),
+		NewValueCell(map[string]any{
+			"dims":         []any{int64(2)},
+			"lower_bounds": []any{int64(0)},
+			"elements":     in[1].Value.(map[string]any)["elements"],
+		}),
+		NewValueCell(map[string]any{
+			"dims":         []any{int64(1)},
+			"lower_bounds": []any{int64(1)},
+			"elements":     []any{math.Copysign(0, -1)},
+			"null_bitmap":  true,
+		}),
+		in[3],
+		in[4],
+		NewValueCell(map[string]any{
+			"dims":         []any{int64(1)},
+			"lower_bounds": []any{int64(0)},
+			"elements":     in[5].Value.(map[string]any)["elements"],
+		}),
+		in[6],
+	}
+	for i := range want {
+		if !reflect.DeepEqual(back[i], want[i]) {
+			t.Errorf("cell %d came back as %#v, want %#v", i, back[i].Value, want[i].Value)
+		}
+	}
+	negZero := back[2].Value.(map[string]any)["elements"].([]any)[0].(float64)
+	if !math.Signbit(negZero) {
+		t.Errorf("the -0 element came back as %v", negZero)
+	}
+	if t.Failed() {
+		t.Logf("JSON: %s", body)
+	}
+	for i, c := range back {
+		if _, err := c.GobEncode(); err != nil {
+			t.Errorf("cell %d does not gob-encode for the agent after its reload: %v", i, err)
+		}
+	}
+}
+
+// A map with the array or record map's keys that holds no value JSON
+// lacks (a jsonb document, or such an array of text) is written as it
+// was, with no wrapper, and reads back as before.
+func TestPostgresV3Cell_JSONWritesAPlainShapedMapAsBefore(t *testing.T) {
+	for _, v := range []map[string]any{
+		{"dims": []any{int64(2)}, "lower_bounds": []any{int64(0)}, "elements": []any{"a", nil}},
+		{"oids": []any{int64(25)}, "fields": []any{"x"}},
+		{"dims": "x", "lower_bounds": []any{}, "elements": []any{time.Now()}},
+		// A document's numbers are floats: not the codec's integers.
+		{"dims": []any{1.0}, "lower_bounds": []any{1.0}, "elements": []any{math.Copysign(0, -1)}},
+		{"oids": []any{1.0}, "fields": []any{math.Copysign(0, -1)}},
+	} {
+		body, err := json.Marshal(NewValueCell(v))
+		if err != nil {
+			t.Fatalf("marshal %#v: %v", v, err)
+		}
+		if strings.Contains(string(body), "$pgtype") {
+			t.Errorf("%#v written in a wrapper: %s", v, body)
+		}
+	}
+}
+
+// A float's -0, alone and as an array's element, round-trips through the
+// JSON mock store: encoding/json wrote -0, which read back as the integer
+// 0, and the replay sent 0.
+func TestPostgresV3Cell_JSONKeepsANegativeZero(t *testing.T) {
+	negZero := math.Copysign(0, -1)
+	in := PostgresV3Cells{NewValueCell(negZero), NewValueCell(float32(negZero)), NewValueCell([]any{1.5, negZero})}
+	body, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var back PostgresV3Cells
+	if err := json.Unmarshal(body, &back); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, body)
+	}
+	got := []any{back[0].Value, back[1].Value, nil}
+	if a, ok := back[2].Value.([]any); ok && len(a) == 2 {
+		got[2] = a[1]
+	}
+	for i, g := range got {
+		if f, ok := g.(float64); !ok || f != 0 || !math.Signbit(f) {
+			t.Errorf("cell %d's -0 came back as %#v: %s", i, g, body)
+		}
+	}
+}
+
+// A time in a zone whose offset has seconds (the recorder's local zone
+// before 1900, a local mean time) round-trips through the JSON mock store
+// as the same instant: RFC 3339 wrote its offset in minutes, and it came
+// back seconds off.
+func TestPostgresV3Cell_JSONKeepsATimeInAZoneOfSeconds(t *testing.T) {
+	lmt := time.FixedZone("LMT", 19270) // +05:21:10
+	for _, v := range []time.Time{
+		time.Date(1850, 1, 1, 5, 21, 10, 0, lmt),
+		time.Date(-43, 3, 15, 12, 0, 0, 0, lmt),
+	} {
+		in := PostgresV3Cells{NewValueCell(v), NewValueCell([]any{v})}
+		body, err := json.Marshal(in)
+		if err != nil {
+			t.Fatalf("marshal %v: %v", v, err)
+		}
+		var back PostgresV3Cells
+		if err := json.Unmarshal(body, &back); err != nil {
+			t.Fatalf("unmarshal: %v\n%s", err, body)
+		}
+		got := []any{back[0].Value, nil}
+		if a, ok := back[1].Value.([]any); ok && len(a) == 1 {
+			got[1] = a[0]
+		}
+		for i, g := range got {
+			if tm, ok := g.(time.Time); !ok || !tm.Equal(v) {
+				t.Errorf("%v (cell %d) came back as %#v: %s", v, i, g, body)
+			}
+		}
+	}
+}
+
+// An array or record wrapper whose dimensions, lower bounds, null bitmap
+// flag or field types are not what the encoder writes is no array or
+// record: the mock's load fails rather than guessing.
+func TestPostgresV3Cell_AMalformedShapedArrayOrRecordWrapperFails(t *testing.T) {
+	for _, body := range []string{
+		`[{"$pgtype":"array","dims":[1],"lower_bounds":[1],"elements":["x"],"null_bitmap":false}]`,
+		`[{"$pgtype":"array","dims":["1"],"lower_bounds":[1],"elements":["x"]}]`,
+		`[{"$pgtype":"array","dims":[1],"lower_bounds":[1.5],"elements":["x"]}]`,
+		`[{"$pgtype":"array","dims":[5],"lower_bounds":[1,2],"elements":["x"]}]`,
+		`[{"$pgtype":"array","dims":[2],"lower_bounds":[1],"elements":["x"]}]`,
+		`[{"$pgtype":"array","dims":[1],"lower_bounds":[1,2],"elements":["x"]}]`,
+		`[{"$pgtype":"array","dims":[1],"lower_bounds":[1],"elements":["x","y"]}]`,
+		`[{"$pgtype":"array","dims":[],"lower_bounds":[],"elements":[]}]`,
+		`[{"$pgtype":"array","dims":[0],"lower_bounds":[1],"elements":[]}]`,
+		`[{"$pgtype":"array","dims":[1,1,1,1,1,1,1],"lower_bounds":[1,1,1,1,1,1,1],"elements":["x"]}]`,
+		`[{"$pgtype":"array","dims":[2],"lower_bounds":[2147483647],"elements":["x","y"]}]`,
+		`[{"$pgtype":"array","dims":[1],"lower_bounds":[2147483647],"elements":["x"]}]`,
+		`[{"$pgtype":"array","dims":[1],"lower_bounds":[9223372036854775807],"elements":["x"]}]`,
+		`[{"$pgtype":"array","dims":[1],"lower_bounds":[-2147483649],"elements":["x"]}]`,
+		`[{"$pgtype":"array","dims":[1],"lower_bounds":[0],"elements":[[1,2]]}]`,
+		`[{"$pgtype":"record","oids":[-1],"fields":["x"]}]`,
+		`[{"$pgtype":"record","oids":[4294967296],"fields":["x"]}]`,
+		`[{"$pgtype":"record","oids":[25],"fields":[]}]`,
+		`[{"$pgtype":"record","oids":["25"],"fields":["x"]}]`,
+	} {
+		var back PostgresV3Cells
+		if err := json.Unmarshal([]byte(body), &back); err == nil {
+			t.Errorf("%s loaded as %#v", body, back)
+		}
+	}
+}
+
+// parseWideYearRFC3339 reads the RFC 3339 text time.Format writes for a
+// year that is not four digits as the instant it names, whatever the
+// replaying machine's zone. It read the text in year 0, where time.Parse
+// gives the Local location when the text's offset is Local's offset in
+// year 0, and the time was rebuilt in Local, at Local's offset of the
+// real year. That needs a Local whose year-0 offset (its local mean time)
+// is whole minutes: Africa/Johannesburg's +01:52 read a +01:52 time of
+// year 12345 at +02:00, 8 minutes off.
+func TestParseWideYearRFC3339(t *testing.T) {
+	jnb, err := time.LoadLocation("Africa/Johannesburg")
+	if err != nil {
+		t.Skipf("no zone database: %v", err)
+	}
+	saved := time.Local
+	time.Local = jnb
+	t.Cleanup(func() { time.Local = saved })
+	for _, want := range []time.Time{
+		time.Date(12345, 1, 1, 0, 0, 0, 0, time.FixedZone("", 6720)),
+		time.Date(-43, 6, 1, 12, 0, 0, 0, time.FixedZone("", 6720)),
+		time.Date(-43, 1, 15, 12, 0, 0, 0, time.FixedZone("", -5*3600)),
+		time.Date(-43, 3, 15, 12, 0, 0, 0, time.UTC),
+		time.Date(0, 2, 29, 0, 0, 0, 0, time.UTC),
+		time.Date(12345, 6, 7, 1, 2, 3, 500_000_000, time.FixedZone("", -3600)),
+	} {
+		s := want.Format(time.RFC3339Nano)
+		if got, err := parseWideYearRFC3339(s); err != nil || !got.Equal(want) {
+			t.Errorf("parseWideYearRFC3339(%q) = %v, %v; want %v", s, got, err, want)
+		}
+	}
+	for _, s := range []string{"", "-", "abcde-01-01T00:00:00Z", "12345-13-01T00:00:00Z"} {
+		if got, err := parseWideYearRFC3339(s); err == nil {
+			t.Errorf("parseWideYearRFC3339(%q) = %v", s, got)
 		}
 	}
 }

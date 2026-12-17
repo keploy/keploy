@@ -1049,16 +1049,30 @@ func TestATestCasesNumberKeyInAnyCaseKeepsItsField(t *testing.T) {
 	}
 }
 
-// Order ignored, a packed repeated scalar (flags, one field holding every
-// element) compares as its elements in any order with protos, as its JSON
-// array does; order kept, a permutation still fails.
+// A packed repeated scalar (flags, one field holding every element) compares
+// as its elements with protos, as its JSON array does, as test.ignoreOrdering
+// says (keploy/enterprise#4091: the user's ordering contract holds with
+// protos as without): order ignored, in any order; order kept, a permutation
+// fails, and the learner, told the replay's ignoreOrdering as auto-replay
+// tells it, says the order changed and learns nothing. The same list
+// written one element per line (unpacked), as a parser reads it, is no
+// difference either way.
 func TestAPackedListPermutedPassesIgnoringOrderWithProtos(t *testing.T) {
 	const rec, live = "1: {\"o-1\"}\n5: {`010001`}", "1: {\"o-1\"}\n5: {`000101`}"
 	for _, ignoreOrdering := range []bool{true, false} {
 		r := protoReplayer(t)
 		r.config.Test.IgnoreOrdering = ignoreOrdering
-		if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live)); pass != ignoreOrdering {
+		pass, res := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live))
+		if pass != ignoreOrdering {
 			t.Errorf("ignoring order %v: passed %v", ignoreOrdering, pass)
+		}
+		if !ignoreOrdering {
+			if paths, skipped, why, _ := grpcMatcher.NoiseFieldPaths(*res, ignoreOrdering); why != "" || len(paths) != 0 || len(skipped) != 1 || skipped[0].Path != "5" || skipped[0].Reason != "UNSTABLE_ORDER" {
+				t.Errorf("order kept: learned %v refused %+v why %q; want 5 UNSTABLE_ORDER alone", paths, skipped, why)
+			}
+		}
+		if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n5: 1\n5: 0\n5: 1")); !pass {
+			t.Errorf("ignoring order %v: the same list unpacked failed", ignoreOrdering)
 		}
 	}
 	// Other elements fail, order ignored or not.
@@ -1070,7 +1084,9 @@ func TestAPackedListPermutedPassesIgnoringOrderWithProtos(t *testing.T) {
 }
 
 // A repeated scalar inside a map's value, where no name path reaches, is
-// compared as its elements in any order too when order is ignored.
+// compared as its elements in any order too when order is ignored, and in
+// its order when order is kept; the map's entries compare in any order
+// either way.
 func TestAPackedListInAMapValuePermutedPassesIgnoringOrder(t *testing.T) {
 	dir := t.TempDir()
 	const proto = `syntax = "proto3";
@@ -1086,18 +1102,44 @@ message Order {
 	if err := os.WriteFile(filepath.Join(dir, "orders.proto"), []byte(proto), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfg := &config.Config{}
-	cfg.Test.ProtoDir = dir
-	cfg.Test.IgnoreOrdering = true
-	r := &Replayer{config: cfg, logger: zap.NewNop()}
-	body := func(qty string) string {
-		return "1: {\"o-1\"}\n9: {\n  1: {\"a\"}\n  2: {1: {`" + qty + "`}}\n}"
+	entry := func(key, qty string) string { return "9: {\n  1: {\"" + key + "\"}\n  2: {1: {`" + qty + "`}}\n}" }
+	rec := "1: {\"o-1\"}\n" + entry("a", "010203") + "\n" + entry("b", "04")
+	for _, ignoreOrdering := range []bool{true, false} {
+		cfg := &config.Config{}
+		cfg.Test.ProtoDir = dir
+		cfg.Test.IgnoreOrdering = ignoreOrdering
+		r := &Replayer{config: cfg, logger: zap.NewNop()}
+		if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n"+entry("b", "04")+"\n"+entry("a", "010203"))); !pass {
+			t.Errorf("ignoring order %v: a map's entries in another order failed", ignoreOrdering)
+		}
+		if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n"+entry("a", "030102")+"\n"+entry("b", "04"))); pass != ignoreOrdering {
+			t.Errorf("ignoring order %v: a map value's list in another order passed %v", ignoreOrdering, pass)
+		}
+		if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n"+entry("a", "030104")+"\n"+entry("b", "04"))); pass {
+			t.Errorf("ignoring order %v: a map value's list of other elements passed", ignoreOrdering)
+		}
 	}
-	if pass, _ := compareWithProtos(r, ordersCase(body("010203"), nil), ordersResp(body("030102"))); !pass {
-		t.Error("a map value's list in another order failed")
+}
+
+// The recorded release's schema reads the noise even when the run has no
+// schema for the new response (its bodies cannot be shown decoded): the
+// result still carries the field shapes the comparison read the packed list
+// by, so a learner reads it as the comparison did. Order kept, a permuted
+// packed list is then refused as the list's order changing, not learned.
+func TestTheRecordedSchemasShapesReachTheLearnerWithoutTheRunsSchema(t *testing.T) {
+	const rec, live = "1: {\"o-1\"}\n5: {`010001`}", "1: {\"o-1\"}\n5: {`000101`}"
+	r := &Replayer{config: &config.Config{}, logger: zap.NewNop()}
+	r.SetGrpcSchemaSource(&fakeSchemas{recorded: map[string]*protoschema.Schema{"set-1": ordersSchema(t, ordersProto)}, recordedLabel: "release:app:v1", targetNote: "no schema uploaded for the release under test"})
+	pass, res := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live))
+	if pass {
+		t.Fatal("order kept: a permuted packed list passed")
 	}
-	if pass, _ := compareWithProtos(r, ordersCase(body("010203"), nil), ordersResp(body("030104"))); pass {
-		t.Error("a map value's list of other elements passed")
+	if res.GrpcDecode == nil || res.GrpcDecode.ExpectedJSON != "" || res.GrpcDecode.FieldShapes == nil {
+		t.Fatalf("want the recorded schema's field shapes and no decoded bodies, got %+v", res.GrpcDecode)
+	}
+	paths, skipped, why, _ := grpcMatcher.NoiseFieldPaths(*res, false)
+	if why != "" || len(paths) != 0 || len(skipped) != 1 || skipped[0].Path != "5" || skipped[0].Reason != "UNSTABLE_ORDER" {
+		t.Errorf("learned %v refused %+v why %q; want 5 UNSTABLE_ORDER alone", paths, skipped, why)
 	}
 }
 
