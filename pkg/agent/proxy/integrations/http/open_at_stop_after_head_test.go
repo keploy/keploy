@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1727,6 +1728,446 @@ func TestRecordV2_OpenAtStopResTimestampAtLeastStopAtSurvivesMonotonicClamp(t *t
 			}
 		default:
 			t.Fatal("no pre-head zero-stop OpenAtStop mock emitted")
+		}
+	})
+}
+
+// TestRecordV2_OpenAtStopAfterHeadViaStopBegunAtBeforeNoteStop verifies that
+// when a producer marks a stop-time close via
+// MarkPeerEndedBy(FromDest, false, EndAtStop) and supplies the capture-clock
+// stop instant via Session.SetStopBegunAt before SyncMockManager.NoteStop fires
+// (for example a DaemonSet stop whose drain stays open while the recorded pod
+// exits and closes its sockets), a framed long-poll watch quiet for at least
+// openAtStopAfterHeadQuiet before that instant is recorded as an after-head
+// OpenAtStop fault mock with ResTimestampMock == stopAt, while pre-stop closes
+// read during or after the drain (even with SetStopBegunAt or RecordingDone
+// set), active streams, zero/nil callbacks, pre-stop peer ends, and pre-stop
+// calls answered during the drain behave unchanged.
+func TestRecordV2_OpenAtStopAfterHeadViaStopBegunAtBeforeNoteStop(t *testing.T) {
+	const (
+		plainReq  = "GET /v1/buckets/app HTTP/1.1\r\nHost: cfg.example\r\n\r\n"
+		plainResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"version\": 4}"
+	)
+	base := time.Date(2026, 12, 10, 12, 30, 0, 0, time.UTC)
+
+	t.Run("nil Session and nil/zero/lazy SetStopBegunAt are safe", func(t *testing.T) {
+		var nilSess *supervisor.Session
+		nilSess.SetStopBegunAt(func() time.Time { return base })
+		if at, ok := nilSess.StopBegunInstant(); ok || !at.IsZero() {
+			t.Fatalf("nil Session.StopBegunInstant() = (%v, %v), want (zero, false)", at, ok)
+		}
+		empty := &supervisor.Session{}
+		empty.SetStopBegunAt(nil)
+		if at, ok := empty.StopBegunInstant(); ok || !at.IsZero() {
+			t.Fatalf("nil SetStopBegunAt: StopBegunInstant() = (%v, %v), want (zero, false)", at, ok)
+		}
+		var lazyNs atomic.Int64
+		lazySess := &supervisor.Session{}
+		lazySess.SetStopBegunAt(func() time.Time {
+			if ns := lazyNs.Load(); ns != 0 {
+				return time.Unix(0, ns).UTC()
+			}
+			return time.Time{}
+		})
+		if at, ok := lazySess.StopBegunInstant(); ok || !at.IsZero() {
+			t.Fatalf("zero lazy SetStopBegunAt: StopBegunInstant() = (%v, %v), want (zero, false)", at, ok)
+		}
+		want := base.Add(10 * time.Second)
+		lazyNs.Store(want.UnixNano())
+		if at, ok := lazySess.StopBegunInstant(); !ok || !at.Equal(want) {
+			t.Fatalf("flipped lazy SetStopBegunAt: StopBegunInstant() = (%v, %v), want (%v, true)", at, ok, want)
+		}
+		lazySess.SetStopBegunAt(nil)
+		if at, ok := lazySess.StopBegunInstant(); ok || !at.IsZero() {
+			t.Fatalf("cleared SetStopBegunAt: StopBegunInstant() = (%v, %v), want (zero, false)", at, ok)
+		}
+	})
+
+	cases := append(append([]ahAnswer{}, ahAnswers...), ahPartial[0])
+	for _, a := range cases {
+		for _, closeRecDone := range []bool{true, false} {
+			mode := "recording_done_closed"
+			if !closeRecDone {
+				mode = "recording_done_nil_slot0"
+			}
+			t.Run(a.name+"/"+mode, func(t *testing.T) {
+				core, logs := observer.New(zapcore.DebugLevel)
+				h := &HTTP{Logger: zap.New(core)}
+				sess, sendReq, closeReq, sendResp, closeResp, mocks := newTestSession(t)
+				sess.Logger = zap.New(core)
+				// Mgr is present, but NoteStop is NEVER called (simulating a
+				// DaemonSet stop drain still held open when the pod exits).
+				sess.Mgr = syncMock.New(nil)
+				if closeRecDone {
+					recDone := make(chan struct{})
+					close(recDone)
+					sess.RecordingDone = recDone
+				}
+				// Install SetStopBegunAt while still returning zero (live
+				// recording), then flip it when the stop begins so recordV2
+				// must read the callback lazily rather than at install time.
+				var stopNs atomic.Int64
+				sess.SetStopBegunAt(func() time.Time {
+					if ns := stopNs.Load(); ns != 0 {
+						return time.Unix(0, ns).UTC()
+					}
+					return time.Time{}
+				})
+				headReadAt := base.Add(2 * time.Second)
+				stopAt := headReadAt.Add(openAtStopAfterHeadQuiet + time.Second)
+
+				// Plain GET answered on the same keep-alive connection, followed
+				// by the watch whose framed head (and optional partial body)
+				// arrives, then a stop-time close marked EndAtStop by the producer.
+				sendReq([]byte(plainReq), base, base.Add(time.Millisecond))
+				sendResp([]byte(plainResp), base.Add(10*time.Millisecond), base.Add(11*time.Millisecond))
+				sendReq([]byte(ahWatchReq), base.Add(1*time.Second), base.Add(1*time.Second+time.Millisecond))
+				sendResp([]byte(a.head+a.body), headReadAt, headReadAt.Add(time.Millisecond))
+				stopNs.Store(stopAt.UnixNano())
+				sess.MarkPeerEndedBy(fakeconn.FromDest, false, supervisor.EndAtStop)
+				closeReq()
+				closeResp()
+
+				if err := h.recordV2(context.Background(), sess); err != nil {
+					t.Fatalf("recordV2: %v", err)
+				}
+
+				var got []*models.Mock
+				for {
+					select {
+					case m := <-mocks:
+						got = append(got, m)
+					default:
+						goto drained
+					}
+				}
+			drained:
+				if len(got) != 2 {
+					t.Fatalf("recorded %d mocks, want 2 (plain GET + watch OpenAtStop)", len(got))
+				}
+				if got[0].Spec.Fault != nil || got[0].Spec.HTTPResp == nil || got[0].Spec.HTTPResp.StatusCode != 200 {
+					t.Fatalf("mock[0] = %+v, want answered HTTP 200 plain GET", got[0].Spec)
+				}
+				watch := got[1]
+				wantOpenAfterHead(t, watch, a)
+				if !watch.Spec.ResTimestampMock.Equal(stopAt) {
+					t.Fatalf("watch ResTimestampMock = %v, want stopAt %v", watch.Spec.ResTimestampMock, stopAt)
+				}
+				for _, e := range logs.All() {
+					if strings.Contains(e.Message, "left out a mock") || strings.Contains(e.Message, "failed to build mock") {
+						t.Fatalf("unexpected drop log: %s %v", e.Message, e.ContextMap())
+					}
+				}
+			})
+		}
+	}
+
+	// Pre-stop ends read during the stop drain (SetStopBegunAt non-zero,
+	// RecordingDone open, no EndAtStop) OR after RecordingDone closes when the
+	// producer marked the pre-stop close EndUnjudged must NOT be misclassified
+	// as OpenAtStop.
+	preStopCases := []struct{ name, req, resp string }{
+		{"watch_closed_pre_stop", ahWatchReq, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"v\":\r\n"},
+		{"download_truncated_pre_stop", "GET /files/report.bin HTTP/1.1\r\nHost: files.example\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\n\r\n0123456789"},
+	}
+	for _, c := range preStopCases {
+		t.Run("pre_stop_unmarked_end_during_drain_is_not_open_at_stop/"+c.name, func(t *testing.T) {
+			h := &HTTP{Logger: zaptest.NewLogger(t)}
+			sess, sendReq, closeReq, sendResp, closeResp, mocks := newTestSession(t)
+			sess.Mgr = syncMock.New(nil)
+			stopAt := base.Add(10 * time.Second)
+			sess.SetStopBegunAt(func() time.Time { return stopAt })
+			sendReq([]byte(c.req), base, base.Add(time.Millisecond))
+			sendResp([]byte(c.resp), base.Add(10*time.Millisecond), base.Add(11*time.Millisecond))
+			closeReq()
+			closeResp()
+
+			_ = h.recordV2(context.Background(), sess)
+			select {
+			case m := <-mocks:
+				if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+					t.Fatalf("%s: pre-stop unmarked close during drain misclassified as OpenAtStop (fault=%+v ResTimestampMock=%v)", c.name, m.Spec.Fault, m.Spec.ResTimestampMock)
+				}
+			default:
+			}
+		})
+		t.Run("pre_stop_unjudged_end_after_recording_done_is_not_open_at_stop/"+c.name, func(t *testing.T) {
+			h := &HTTP{Logger: zaptest.NewLogger(t)}
+			sess, sendReq, closeReq, sendResp, closeResp, mocks := newTestSession(t)
+			sess.Mgr = syncMock.New(nil)
+			stopAt := base.Add(10 * time.Second)
+			sess.Mgr.NoteStop(stopAt)
+			recDone := make(chan struct{})
+			close(recDone)
+			sess.RecordingDone = recDone
+			sess.SetStopBegunAt(func() time.Time { return stopAt })
+			sendReq([]byte(c.req), base, base.Add(time.Millisecond))
+			sendResp([]byte(c.resp), base.Add(10*time.Millisecond), base.Add(11*time.Millisecond))
+			sess.MarkPeerEndedBy(fakeconn.FromClient, false, supervisor.EndUnjudged)
+			closeReq()
+			closeResp()
+
+			_ = h.recordV2(context.Background(), sess)
+			select {
+			case m := <-mocks:
+				if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+					t.Fatalf("%s: pre-stop EndUnjudged close after RecordingDone misclassified as OpenAtStop (fault=%+v ResTimestampMock=%v)", c.name, m.Spec.Fault, m.Spec.ResTimestampMock)
+				}
+			default:
+			}
+		})
+	}
+
+	t.Run("stop instant within quiet window stays left out", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		h := &HTTP{Logger: zap.New(core)}
+		sess, sendReq, closeReq, sendResp, closeResp, mocks := newTestSession(t)
+		sess.Logger = zap.New(core)
+		sess.Mgr = syncMock.New(nil)
+		recDone := make(chan struct{})
+		close(recDone)
+		sess.RecordingDone = recDone
+
+		headReadAt := base.Add(2 * time.Second)
+		// Only 500ms of quiet before stop (< default 2s openAtStopAfterHeadQuiet):
+		// active streaming body must stay left out (no false hold).
+		stopAt := headReadAt.Add(500 * time.Millisecond)
+		sess.SetStopBegunAt(func() time.Time { return stopAt })
+		sess.MarkPeerEndedBy(fakeconn.FromDest, false, supervisor.EndAtStop)
+
+		sendReq([]byte(ahWatchReq), base.Add(1*time.Second), base.Add(1*time.Second+time.Millisecond))
+		sendResp([]byte(ahAnswers[0].head), headReadAt, headReadAt.Add(time.Millisecond))
+		closeReq()
+		closeResp()
+
+		_ = h.recordV2(context.Background(), sess)
+		select {
+		case m := <-mocks:
+			t.Fatalf("unexpected mock emitted for stream within quiet window: %+v", m.Spec)
+		default:
+		}
+		foundEOF := false
+		for _, e := range logs.All() {
+			if e.Message == supervisor.LeftOutDebugMsg || e.Message == supervisor.LeftOutWarnMsg {
+				if reason, _ := e.ContextMap()["reason"].(string); strings.Contains(reason, "read response body: unexpected EOF") {
+					foundEOF = true
+				}
+			}
+		}
+		if !foundEOF {
+			t.Fatalf("expected %q with unexpected EOF reason, got logs: %v", supervisor.LeftOutDebugMsg, logs.All())
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		fn   func() time.Time
+	}{
+		{"nil StopBegunAt", nil},
+		{"zero StopBegunAt", func() time.Time { return time.Time{} }},
+	} {
+		t.Run(tc.name+" without NoteStop stays left out", func(t *testing.T) {
+			core, logs := observer.New(zapcore.DebugLevel)
+			h := &HTTP{Logger: zap.New(core)}
+			sess, sendReq, closeReq, sendResp, closeResp, mocks := newTestSession(t)
+			sess.Logger = zap.New(core)
+			sess.Mgr = syncMock.New(nil)
+			recDone := make(chan struct{})
+			close(recDone)
+			sess.RecordingDone = recDone
+			sess.SetStopBegunAt(tc.fn)
+			sess.MarkPeerEndedBy(fakeconn.FromDest, false, supervisor.EndAtStop)
+
+			headReadAt := base.Add(2 * time.Second)
+			sendReq([]byte(ahWatchReq), base.Add(1*time.Second), base.Add(1*time.Second+time.Millisecond))
+			sendResp([]byte(ahAnswers[0].head), headReadAt, headReadAt.Add(time.Millisecond))
+			closeReq()
+			closeResp()
+
+			_ = h.recordV2(context.Background(), sess)
+			select {
+			case m := <-mocks:
+				t.Fatalf("unexpected mock emitted without stop instant: %+v", m.Spec)
+			default:
+			}
+			foundEOF := false
+			for _, e := range logs.All() {
+				if e.Message == supervisor.LeftOutDebugMsg || e.Message == supervisor.LeftOutWarnMsg {
+					if reason, _ := e.ContextMap()["reason"].(string); strings.Contains(reason, "read response body: unexpected EOF") {
+						foundEOF = true
+					}
+				}
+			}
+			if !foundEOF {
+				t.Fatalf("expected %q with unexpected EOF reason, got logs: %v", supervisor.LeftOutDebugMsg, logs.All())
+			}
+		})
+	}
+
+	t.Run("pre-stop call answered after SetStopBegunAt before NoteStop stays answered", func(t *testing.T) {
+		h := &HTTP{Logger: zaptest.NewLogger(t)}
+		sess, sendReq, closeReq, sendResp, closeResp, mocks := newTestSession(t)
+		sess.Mgr = syncMock.New(nil)
+		recDone := make(chan struct{})
+		close(recDone)
+		sess.RecordingDone = recDone
+		stopAt := base.Add(2 * time.Second)
+		sess.SetStopBegunAt(func() time.Time { return stopAt })
+
+		// SetStopBegunAt must NOT close RecordingStop (no premature wake of
+		// PeekOrStop or bodyStop while NoteStop has not fired).
+		if stopCh := sess.RecordingStop(base); stopCh != nil {
+			select {
+			case <-stopCh:
+				t.Fatal("RecordingStop channel closed by SetStopBegunAt without NoteStop")
+			default:
+			}
+		}
+
+		// Request began before stopAt; complete response arrives asynchronously
+		// after stopAt while NoteStop has not fired. Wait until recordV2 is
+		// actually blocked on DestStream rather than using a fixed sleep.
+		sendReq([]byte(plainReq), base, base.Add(time.Millisecond))
+		done := make(chan error, 1)
+		go func() { done <- h.recordV2(context.Background(), sess) }()
+		for limit := time.Now().Add(5 * time.Second); ; {
+			if w, _ := sess.DestStream.Waiting(); w {
+				break
+			}
+			if time.Now().After(limit) {
+				t.Fatal("recordV2 never waited on DestStream")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		select {
+		case m := <-mocks:
+			t.Fatalf("premature mock emitted before response arrived: %+v", m.Spec)
+		default:
+		}
+		sendResp([]byte(plainResp), stopAt.Add(200*time.Millisecond), stopAt.Add(201*time.Millisecond))
+		closeReq()
+		closeResp()
+
+		if err := <-done; err != nil {
+			t.Fatalf("recordV2: %v", err)
+		}
+		select {
+		case got := <-mocks:
+			if got.Spec.Fault != nil {
+				t.Fatalf("answered pre-stop call erroneously recorded with Fault %+v", got.Spec.Fault)
+			}
+			if got.Spec.HTTPResp == nil || got.Spec.HTTPResp.StatusCode != 200 || got.Spec.HTTPResp.Body != `{"version": 4}` {
+				t.Fatalf("unexpected answered mock response: %+v", got.Spec.HTTPResp)
+			}
+		default:
+			t.Fatal("pre-stop answered call emitted no mock")
+		}
+	})
+
+	t.Run("NoteStop RecordingStopAt takes precedence over SetStopBegunAt", func(t *testing.T) {
+		h := &HTTP{Logger: zaptest.NewLogger(t)}
+		sess, sendReq, closeReq, sendResp, closeResp, mocks := newTestSession(t)
+		sess.Mgr = syncMock.New(nil)
+		headReadAt := base.Add(2 * time.Second)
+		noteStopAt := headReadAt.Add(openAtStopAfterHeadQuiet + 2*time.Second)
+		otherStopAt := headReadAt.Add(openAtStopAfterHeadQuiet + 9*time.Second)
+		sess.Mgr.NoteStop(noteStopAt)
+		sess.SetStopBegunAt(func() time.Time { return otherStopAt })
+		sess.MarkPeerEndedBy(fakeconn.FromDest, false, supervisor.EndAtStop)
+
+		sendReq([]byte(ahWatchReq), base.Add(1*time.Second), base.Add(1*time.Second+time.Millisecond))
+		sendResp([]byte(ahAnswers[0].head), headReadAt, headReadAt.Add(time.Millisecond))
+		closeReq()
+		closeResp()
+
+		if err := h.recordV2(context.Background(), sess); err != nil {
+			t.Fatalf("recordV2: %v", err)
+		}
+		select {
+		case got := <-mocks:
+			wantOpenAfterHead(t, got, ahAnswers[0])
+			if !got.Spec.ResTimestampMock.Equal(noteStopAt) {
+				t.Fatalf("ResTimestampMock = %v, want NoteStop instant %v (not SetStopBegunAt %v)", got.Spec.ResTimestampMock, noteStopAt, otherStopAt)
+			}
+		default:
+			t.Fatal("expected watch OpenAtStop mock")
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		mark func(*supervisor.Session)
+	}{
+		{
+			name: "pre-stop client cancel (EndMayBeFault)",
+			mark: func(s *supervisor.Session) {
+				s.MarkPeerEndedBy(fakeconn.FromClient, false, supervisor.EndMayBeFault)
+			},
+		},
+		{
+			name: "pre-stop upstream close without EndFollowedStop",
+			mark: func(s *supervisor.Session) {
+				s.MarkPeerEnded(fakeconn.FromDest, false)
+			},
+		},
+	} {
+		t.Run("SetStopBegunAt does not override "+tc.name, func(t *testing.T) {
+			h := &HTTP{Logger: zaptest.NewLogger(t)}
+			sess, sendReq, closeReq, sendResp, closeResp, mocks := newTestSession(t)
+			sess.Mgr = syncMock.New(nil)
+			headReadAt := base.Add(2 * time.Second)
+			stopAt := headReadAt.Add(openAtStopAfterHeadQuiet + time.Second)
+			sess.SetStopBegunAt(func() time.Time { return stopAt })
+			tc.mark(sess)
+
+			if streamEndedByStop(sess) {
+				t.Fatalf("streamEndedByStop(sess) = true for %s with SetStopBegunAt; want false", tc.name)
+			}
+			if at, ok := streamEndedStopAt(sess); ok || !at.IsZero() {
+				t.Fatalf("streamEndedStopAt(sess) = (%v, %v) for %s with SetStopBegunAt; want (zero, false)", at, ok, tc.name)
+			}
+
+			sendReq([]byte(ahWatchReq), base.Add(1*time.Second), base.Add(1*time.Second+time.Millisecond))
+			sendResp([]byte(ahAnswers[0].head), headReadAt, headReadAt.Add(time.Millisecond))
+			closeReq()
+			closeResp()
+
+			_ = h.recordV2(context.Background(), sess)
+			select {
+			case m := <-mocks:
+				if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+					t.Fatalf("SetStopBegunAt erroneously overrode %s into OpenAtStop: %+v", tc.name, m.Spec.Fault)
+				}
+			default:
+			}
+		})
+	}
+
+	t.Run("pre-head open-at-stop watch uses SetStopBegunAt for ResTimestampMock", func(t *testing.T) {
+		h := &HTTP{Logger: zaptest.NewLogger(t)}
+		sess, sendReq, closeReq, _, closeResp, mocks := newTestSession(t)
+		sess.Mgr = syncMock.New(nil)
+		stopAt := base.Add(5 * time.Second)
+		sess.SetStopBegunAt(func() time.Time { return stopAt })
+		sess.MarkPeerEndedBy(fakeconn.FromDest, false, supervisor.EndAtStop)
+
+		sendReq([]byte(ahWatchReq), base.Add(1*time.Second), base.Add(1*time.Second+time.Millisecond))
+		closeReq()
+		closeResp()
+
+		if err := h.recordV2(context.Background(), sess); err != nil {
+			t.Fatalf("recordV2: %v", err)
+		}
+		select {
+		case got := <-mocks:
+			if got.Spec.Fault == nil || !got.Spec.Fault.OpenAtStop || got.Spec.Fault.AfterHead {
+				t.Fatalf("fault = %+v, want pre-head OpenAtStop", got.Spec.Fault)
+			}
+			if !got.Spec.ResTimestampMock.Equal(stopAt) {
+				t.Fatalf("pre-head watch ResTimestampMock = %v, want stopAt %v", got.Spec.ResTimestampMock, stopAt)
+			}
+		default:
+			t.Fatal("expected pre-head OpenAtStop mock")
 		}
 	})
 }

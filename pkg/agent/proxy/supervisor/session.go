@@ -311,6 +311,13 @@ type sessionStops struct {
 	// ClientEndNoFault observe it race-free. Kept out of line here so Session
 	// stays in the 640 B size class.
 	clientEndAt atomic.Int64
+	// stopBegunAt, when installed via SetStopBegunAt, returns the capture-clock
+	// instant at which the recording began stopping even before
+	// SyncMockManager.NoteStop fires (for example during a DaemonSet stop
+	// drain while parsers stay open to finish pre-stop calls). Kept out of
+	// line here so Session stays in the 640 B size class and sessions that
+	// never call SetStopBegunAt pay zero allocation.
+	stopBegunAt atomic.Pointer[func() time.Time]
 }
 
 // madeStops is the session's sessionStops, made by the first call that needs
@@ -1061,6 +1068,45 @@ func (s *Session) RecordingStopAt() (time.Time, bool) {
 		return syncMock.Get().RecordingStopAt()
 	}
 	return time.Time{}, false
+}
+
+// SetStopBegunAt installs a callback returning the capture-clock instant at
+// which the recording began stopping, even before SyncMockManager.NoteStop
+// fires (for example during a DaemonSet stop drain while parsers stay open to
+// finish pre-stop calls). The callback returns the zero time while recording
+// is live. Stored out of line on sessionStops so Session stays in its 640 B
+// size class. Nil-safe; passing nil clears any installed callback without
+// allocating.
+func (s *Session) SetStopBegunAt(fn func() time.Time) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		if p := s.stops.Load(); p != nil {
+			p.stopBegunAt.Store(nil)
+		}
+		return
+	}
+	s.madeStops().stopBegunAt.Store(&fn)
+}
+
+// StopBegunInstant reports the capture-clock stop instant from SetStopBegunAt
+// when the producer has noted a recording stop, or (zero, false) when none
+// was installed or the callback returns the zero time. Nil-safe.
+func (s *Session) StopBegunInstant() (time.Time, bool) {
+	if s == nil {
+		return time.Time{}, false
+	}
+	p := s.stops.Load()
+	if p == nil {
+		return time.Time{}, false
+	}
+	fp := p.stopBegunAt.Load()
+	if fp == nil {
+		return time.Time{}, false
+	}
+	at := (*fp)()
+	return at, !at.IsZero()
 }
 
 // OrphanSpans is where a Session's unrecordable spans go instead of its manager
