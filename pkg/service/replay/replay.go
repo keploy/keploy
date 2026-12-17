@@ -3166,11 +3166,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 		}
 		// Get all mocks for mapping-based filtering
-		filtered, unfiltered, payloads, lookup, skipped, err := r.loadTestSetMocks(ctx, testSetID, mocksThatHaveMappings, mocksWeNeed)
+		filtered, unfiltered, payloads, lookup, skipped, whole, err := r.loadTestSetMocks(ctx, testSetID, mocksThatHaveMappings, mocksWeNeed)
 		if err != nil {
 			return nil, nil, err
 		}
 		filtered, unfiltered = models.ServeWorkerScopeAsSession(filtered, unfiltered, workerRuleMocks, curatedMocks)
+		// A per-test read the recording proves stable (the same read
+		// answered alike in several tests or on several connections, or one
+		// its parser says cannot change, such as a database catalog read a
+		// recorder before the parser knew it stated per-test) is served to
+		// every test: the test that first sends it at replay need not be
+		// the one that recorded it. Decided from the recording, once,
+		// before the first test runs; not under the proven switch, where a
+		// test is answered only from what it owns.
+		filtered, unfiltered = models.ServeStableReadsAsSession(filtered, unfiltered, whole.perTest, whole.session, recordedTestWindows(testCases))
 		if fromWindows {
 			expectedTestMockMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, filtered, unfiltered)
 		}
@@ -8679,7 +8688,7 @@ func (r *Replayer) getTestSetMocks(ctx context.Context, reader pkg.TestSetMocksR
 // skipped is the documents of the mock file the store's decoders skipped
 // (models.TestSetMocks Skipped and SkippedWindowed); none from a store that
 // reads one pool per call.
-func (r *Replayer) loadTestSetMocks(ctx context.Context, testSetID string, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool) (filtered, unfiltered []*models.Mock, payloads models.PayloadSource, lookup map[string]mockDisplayInfo, skipped skippedDocs, err error) {
+func (r *Replayer) loadTestSetMocks(ctx context.Context, testSetID string, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool) (filtered, unfiltered []*models.Mock, payloads models.PayloadSource, lookup map[string]mockDisplayInfo, skipped skippedDocs, whole wholeSetMocks, err error) {
 	var set models.TestSetMocks
 	switch reader := r.mockDB.(type) {
 	case pkg.TestSetMockIndexReader:
@@ -8689,7 +8698,7 @@ func (r *Replayer) loadTestSetMocks(ctx context.Context, testSetID string, mocks
 	default:
 		filtered, unfiltered, err = r.GetMocks(ctx, testSetID, models.BaseTime, time.Now(), mocksThatHaveMappings, mocksWeNeed)
 		if err != nil {
-			return nil, nil, nil, nil, skippedDocs{}, err
+			return nil, nil, nil, nil, skippedDocs{}, wholeSetMocks{}, err
 		}
 		allSession := unfiltered
 		if len(mocksThatHaveMappings) > 0 {
@@ -8700,14 +8709,23 @@ func (r *Replayer) loadTestSetMocks(ctx context.Context, testSetID string, mocks
 				allSession = nil
 			}
 		}
-		return filtered, unfiltered, nil, newMockLookup(filtered, allSession), skippedDocs{}, nil
+		// No store-wide per-test pool: the evidence is what the run loads.
+		return filtered, unfiltered, nil, newMockLookup(filtered, allSession), skippedDocs{}, wholeSetMocks{session: allSession}, nil
 	}
 	if err != nil {
 		// The pass that failed is the one the per-test pool was read in.
 		utils.LogError(r.logger, err, "failed to get filtered mocks")
-		return nil, nil, nil, nil, skippedDocs{}, err
+		return nil, nil, nil, nil, skippedDocs{}, wholeSetMocks{}, err
 	}
-	return set.Filtered, set.Unfiltered, set.Payloads, newMockLookup(set.AllPerTest, set.AllSession), skippedDocs{kinds: set.Skipped, windowed: set.SkippedWindowed}, nil
+	return set.Filtered, set.Unfiltered, set.Payloads, newMockLookup(set.AllPerTest, set.AllSession), skippedDocs{kinds: set.Skipped, windowed: set.SkippedWindowed}, wholeSetMocks{perTest: set.AllPerTest, session: set.AllSession}, nil
+}
+
+// wholeSetMocks is a test set's per-test and session mocks before the
+// mapping prune left any out of the run's pools, nil for a pool the store
+// does not read whole: what models.ServeStableReadsAsSession reads its
+// evidence from.
+type wholeSetMocks struct {
+	perTest, session []*models.Mock
 }
 
 // errWholeSetMockMutator refuses a run whose hooks still implement

@@ -556,3 +556,62 @@ func TestTheRunnerCuratedBackgroundFailClosed(t *testing.T) {
 		}
 	}
 }
+
+// The runner serves a per-test read the recording proves stable to every
+// step, as keploy test does (models.ServeStableReadsAsSession): two
+// recordings of one read, on two connections, answered alike, are stored on
+// the agent as one session mock each, not as per-test mocks. Under the
+// proven switch a step is answered only from what it owns: they stay
+// per-test.
+func TestTheRunnerStoresAProvenStableReadAsASessionMock(t *testing.T) {
+	const kind models.Kind = "RunnerStableReadTest"
+	t.Cleanup(models.RegisterStableRead(kind, func(m *models.Mock) (models.StableRead, bool) {
+		if m.Spec.HTTPReq == nil {
+			return models.StableRead{}, false
+		}
+		return models.StableRead{Read: m.Spec.HTTPReq.URL, Answer: m.Spec.HTTPReq.Body}, true
+	}))
+	read := func(name, conn string) *models.Mock {
+		return &models.Mock{Name: name, Kind: kind,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "mocks", models.MetadataLifetimeKey: "perTest", "connID": conn},
+				HTTPReq:  &models.HTTPReq{URL: "the-read", Body: "the-answer"},
+			}}
+	}
+	for _, proven := range []bool{false, true} {
+		name := "not proven"
+		if proven {
+			name = "proven switch"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", "")
+			if proven {
+				t.Setenv("KEPLOY_PROVEN", "1")
+			}
+			instr := &setupInstr{}
+			r := &Runner{
+				logger:          zap.NewNop(),
+				instrumentation: instr,
+				mappingDB:       &stubMappingDB{mappings: map[string][]models.MockEntry{}},
+				mockDB:          &skippingMockDB{filtered: []*models.Mock{read("read-1", "1"), read("read-2", "2")}},
+			}
+			setup, err := r.setupTestSet(context.Background(), "test-set-0", time.Time{})
+			if err != nil {
+				t.Fatalf("setupTestSet: %v", err)
+			}
+			defer setup.cleanup()
+			want := models.LifetimeSession
+			if proven {
+				want = models.LifetimePerTest
+			}
+			if len(instr.stored) != 2 {
+				t.Fatalf("stored %d mocks on the agent; want read-1 and read-2 once each", len(instr.stored))
+			}
+			for _, m := range instr.stored {
+				if m.DeriveLifetime(); m.TestModeInfo.Lifetime != want {
+					t.Errorf("%s stored with lifetime %v; want %v", m.Name, m.TestModeInfo.Lifetime, want)
+				}
+			}
+		})
+	}
+}

@@ -22,6 +22,20 @@
 #                         service or of the network is tried again with
 #                         backoff; any other failure (no identity, a locked
 #                         keychain) ends it at once.
+#   verify-signer BIN     verify BIN's strict codesign signature, hardened
+#                         runtime flag, secure timestamp, Authority
+#                         (NOTARIZE_IDENTITY) and TeamIdentifier
+#                         (NOTARIZE_EXPECTED_TEAM_ID).
+#   check-cert            inspect the keychain leaf certificate for
+#                         NOTARIZE_IDENTITY (failing if missing or ambiguous):
+#                         warn (< NOTARIZE_CERT_WARN_DAYS, exits 0 with a
+#                         ::warning:: annotation and GITHUB_STEP_SUMMARY note)
+#                         and fail (< NOTARIZE_CERT_FAIL_DAYS, exits 1 with
+#                         ::error::).
+#   check-macho-cert BIN  extract the embedded CMS Developer ID Application
+#                         leaf certificate from a thin 64-bit Mach-O binary
+#                         and apply the same two-tier expiry check without
+#                         touching any keychain or secrets.
 #   submit BIN STATE      zip BIN alone with ditto, keep the zip and its
 #                         SHA-256 in the directory STATE, send the zip to
 #                         Apple without waiting, and keep the submission id
@@ -52,8 +66,10 @@
 # and are never printed.
 #
 # Exit codes (release.yml branches on none of them; keep them stable):
-#   0  signed; submitted; resume answered; or Apple accepted this zip
-#   1  a final failure: a refusal another try cannot fix, Apple's Invalid or
+#   0  signed; verified; cert valid or in warn tier; submitted; resume
+#      answered; or Apple accepted this zip
+#   1  a final failure: a refusal another try cannot fix, signer mismatch,
+#      cert missing/ambiguous/within fail threshold, Apple's Invalid or
 #      Rejected, an answer that is not one of Apple's, no submission id
 #   2  usage error or missing input
 #   5  Apple's services or the network failed on every try, or the wait's
@@ -61,7 +77,15 @@
 #      a rerun of the job resumes it
 #
 # Inputs (environment):
-#   NOTARIZE_IDENTITY     sign: the codesign identity
+#   NOTARIZE_IDENTITY     sign, verify-signer, check-cert: the codesign identity
+#   NOTARIZE_EXPECTED_TEAM_ID
+#                         verify-signer: pinned Apple Developer Team ID
+#   NOTARIZE_CERT_WARN_DAYS
+#                         check-cert, check-macho-cert: warn threshold in days
+#                         (exits 0 with ::warning:: and step summary)       (60)
+#   NOTARIZE_CERT_FAIL_DAYS
+#                         check-cert, check-macho-cert: hard-fail threshold
+#                         in days (exits 1 with ::error::)                   (7)
 #   NOTARIZE_APPLE_ID, NOTARIZE_TEAM_ID, NOTARIZE_PASSWORD
 #                         submit and wait: the Apple ID, its team and its
 #                         app-specific password
@@ -70,8 +94,10 @@
 #   NOTARIZE_ATTEMPTS     tries of one codesign, submit or log call       (5)
 #   NOTARIZE_BACKOFF_S    the first wait after a failed call, doubling up
 #                         to 300                                         (15)
-#   NOTARIZE_XCRUN, NOTARIZE_CODESIGN, NOTARIZE_DITTO
-#                         the tools                  (xcrun, codesign, ditto)
+#   NOTARIZE_XCRUN, NOTARIZE_CODESIGN, NOTARIZE_DITTO, NOTARIZE_SECURITY,
+#   NOTARIZE_OPENSSL, NOTARIZE_PYTHON3
+#                         the tools (xcrun, codesign, ditto, security,
+#                         openssl, python3)
 #
 # Tests: notarize-darwin.tests.sh, run by linux-ci-scripts.yml.
 set -u
@@ -88,7 +114,7 @@ die() {
 }
 
 usage() {
-  die 2 "usage: $me sign BIN | submit BIN STATE | resume STATE | wait STATE BIN"
+  die 2 "usage: $me sign BIN | verify-signer BIN | check-cert | check-macho-cert BIN | submit BIN STATE | resume STATE | wait STATE BIN"
 }
 
 whole() {
@@ -100,10 +126,19 @@ whole() {
 XCRUN=${NOTARIZE_XCRUN:-xcrun}
 CODESIGN=${NOTARIZE_CODESIGN:-codesign}
 DITTO=${NOTARIZE_DITTO:-ditto}
+SECURITY=${NOTARIZE_SECURITY:-security}
+OPENSSL=${NOTARIZE_OPENSSL:-openssl}
+PYTHON3=${NOTARIZE_PYTHON3:-python3}
+CERT_WARN_DAYS=${NOTARIZE_CERT_WARN_DAYS:-60}
+CERT_FAIL_DAYS=${NOTARIZE_CERT_FAIL_DAYS:-7}
 WAIT_S=${NOTARIZE_WAIT_S:-5400}
 POLL_S=${NOTARIZE_POLL_S:-30}
 ATTEMPTS=${NOTARIZE_ATTEMPTS:-5}
 BACKOFF_S=${NOTARIZE_BACKOFF_S:-15}
+whole NOTARIZE_CERT_WARN_DAYS "$CERT_WARN_DAYS"
+whole NOTARIZE_CERT_FAIL_DAYS "$CERT_FAIL_DAYS"
+[ "$CERT_WARN_DAYS" -ge "$CERT_FAIL_DAYS" ] ||
+  die 2 "NOTARIZE_CERT_WARN_DAYS ($CERT_WARN_DAYS) must be >= NOTARIZE_CERT_FAIL_DAYS ($CERT_FAIL_DAYS)"
 whole NOTARIZE_WAIT_S "$WAIT_S"
 whole NOTARIZE_POLL_S "$POLL_S"
 whole NOTARIZE_ATTEMPTS "$ATTEMPTS"
@@ -226,6 +261,153 @@ cmd_sign() {
   1) die 1 "signing $bin failed; nothing was submitted to Apple." ;;
   *) die 5 "signing $bin: Apple's timestamp service (timestamp.apple.com) or the network failed on every try; nothing was submitted to Apple. Rerun only the failed build-darwin job." ;;
   esac
+}
+
+cmd_verify_signer() {
+  [ $# -eq 1 ] || usage
+  local bin=$1
+  [ -f "$bin" ] || die 2 "verify-signer: no binary at $bin"
+  [ -n "${NOTARIZE_IDENTITY:-}" ] || die 2 "verify-signer: NOTARIZE_IDENTITY is not set"
+  [ -n "${NOTARIZE_EXPECTED_TEAM_ID:-}" ] || die 2 "verify-signer: NOTARIZE_EXPECTED_TEAM_ID is not set"
+  call "$CODESIGN" --verify --strict --verbose=2 "$bin"
+  [ "$rc" -eq 0 ] || die 1 "verify-signer: codesign --verify --strict failed for $bin (exit $rc): $out"
+  call "$CODESIGN" -dv --verbose=4 "$bin"
+  [ "$rc" -eq 0 ] || die 1 "verify-signer: codesign inspect failed for $bin (exit $rc): $out"
+  printf '%s\n' "$out" | grep -qFx "TeamIdentifier=${NOTARIZE_EXPECTED_TEAM_ID}" ||
+    die 1 "verify-signer: $bin TeamIdentifier does not match expected '${NOTARIZE_EXPECTED_TEAM_ID}': $out"
+  printf '%s\n' "$out" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)' ||
+    die 1 "verify-signer: $bin does not have the hardened runtime flag enabled: $out"
+  printf '%s\n' "$out" | grep -qFx "Authority=${NOTARIZE_IDENTITY}" ||
+    die 1 "verify-signer: $bin Authority does not match expected '${NOTARIZE_IDENTITY}': $out"
+  printf '%s\n' "$out" | grep -qE '^Timestamp=[^[:space:]]' ||
+    die 1 "verify-signer: $bin is missing a secure timestamp: $out"
+  log "verified signature on $bin (TeamIdentifier=${NOTARIZE_EXPECTED_TEAM_ID}, Authority=${NOTARIZE_IDENTITY}, runtime+timestamp)"
+}
+
+check_leaf_cert_pem() {
+  local subcmd=$1 pem=$2 label=$3 enddate fail_secs warn_secs msg
+  enddate=$(printf '%s\n' "$pem" | "$OPENSSL" x509 -noout -enddate 2>&1)
+  rc=$?
+  [ "$rc" -eq 0 ] || die 1 "${subcmd}: could not read expiry of '${label}': $enddate"
+  fail_secs=$((CERT_FAIL_DAYS * 86400))
+  warn_secs=$((CERT_WARN_DAYS * 86400))
+  if ! printf '%s\n' "$pem" | "$OPENSSL" x509 -noout -checkend "$fail_secs" >/dev/null 2>&1; then
+    msg="signing certificate '${label}' expires within ${CERT_FAIL_DAYS} days (${enddate}); renew before releasing"
+    printf '::error::%s: %s: %s\n' "$me" "$subcmd" "$msg"
+    die 1 "${subcmd}: $msg"
+  fi
+  if ! printf '%s\n' "$pem" | "$OPENSSL" x509 -noout -checkend "$warn_secs" >/dev/null 2>&1; then
+    msg="signing certificate '${label}' expires within ${CERT_WARN_DAYS} days (${enddate}); renew before hard-fail threshold (${CERT_FAIL_DAYS} days)"
+    printf '::warning::%s: %s: %s\n' "$me" "$subcmd" "$msg"
+    log "${subcmd}: WARNING: $msg"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+      printf '### macOS Signing Certificate Expiry Warning\n\n- %s\n' "$msg" >>"$GITHUB_STEP_SUMMARY"
+    fi
+    return 0
+  fi
+  log "${subcmd}: signing certificate '${label}' is valid for at least ${CERT_WARN_DAYS} days (${enddate})"
+}
+
+cmd_check_cert() {
+  [ $# -eq 0 ] || usage
+  [ -n "${NOTARIZE_IDENTITY:-}" ] || die 2 "check-cert: NOTARIZE_IDENTITY is not set"
+  local pem cert_count
+  pem=$("$SECURITY" find-certificate -a -c "$NOTARIZE_IDENTITY" -p 2>&1)
+  rc=$?
+  cert_count=$(printf '%s\n' "$pem" | grep -c 'BEGIN CERTIFICATE')
+  if [ "$rc" -ne 0 ] || [ "$cert_count" -eq 0 ]; then
+    die 1 "check-cert: could not find signing certificate '${NOTARIZE_IDENTITY}' in keychain: $pem"
+  fi
+  if [ "$cert_count" -gt 1 ]; then
+    die 1 "check-cert: ambiguous signing certificate '${NOTARIZE_IDENTITY}' in keychain (matched ${cert_count} certificates)"
+  fi
+  check_leaf_cert_pem check-cert "$pem" "$NOTARIZE_IDENTITY"
+}
+
+cmd_check_macho_cert() {
+  [ $# -eq 1 ] || usage
+  local bin=$1 cms_tmp certs_pem leaf_pem subj
+  [ -f "$bin" ] || die 2 "check-macho-cert: no binary at $bin"
+  cms_tmp=$(mktemp) || die 1 "check-macho-cert: cannot create temp file"
+  if ! "$PYTHON3" - "$bin" "$cms_tmp" <<'PYEOF'
+import struct, sys
+
+bin_path, out_path = sys.argv[1], sys.argv[2]
+data = open(bin_path, "rb").read()
+if len(data) < 32 or struct.unpack_from("<I", data, 0)[0] != 0xFEEDFACF:
+    sys.stderr.write(f"not a thin 64-bit Mach-O binary: {bin_path}\n")
+    sys.exit(1)
+ncmds = struct.unpack_from("<I", data, 16)[0]
+pos = 32
+sig_off = sig_size = None
+for _ in range(ncmds):
+    if pos + 8 > len(data):
+        sys.stderr.write("truncated Mach-O load commands\n")
+        sys.exit(1)
+    cmd, cmdsize = struct.unpack_from("<II", data, pos)
+    if cmdsize < 8 or pos + cmdsize > len(data):
+        sys.stderr.write("malformed Mach-O load command\n")
+        sys.exit(1)
+    if cmd == 0x1D:
+        if cmdsize < 16 or pos + 16 > len(data):
+            sys.stderr.write("truncated LC_CODE_SIGNATURE command\n")
+            sys.exit(1)
+        sig_off, sig_size = struct.unpack_from("<II", data, pos + 8)
+    pos += cmdsize
+if sig_off is None or sig_off + sig_size > len(data) or sig_size < 12:
+    sys.stderr.write("missing or truncated LC_CODE_SIGNATURE\n")
+    sys.exit(1)
+magic, _, count = struct.unpack_from(">III", data, sig_off)
+if magic != 0xFADE0CC0:
+    sys.stderr.write("LC_CODE_SIGNATURE is not a SuperBlob\n")
+    sys.exit(1)
+cms_der = None
+for i in range(count):
+    idx_off = sig_off + 12 + 8 * i
+    if idx_off + 8 > sig_off + sig_size:
+        sys.stderr.write("truncated SuperBlob index\n")
+        sys.exit(1)
+    slot, blob_rel = struct.unpack_from(">II", data, idx_off)
+    if slot == 0x10000:
+        b = sig_off + blob_rel
+        if b + 8 > sig_off + sig_size:
+            sys.stderr.write("truncated CMS blob header\n")
+            sys.exit(1)
+        bmagic, blen = struct.unpack_from(">II", data, b)
+        if bmagic == 0xFADE0B01 and blen > 8 and b + blen <= sig_off + sig_size:
+            cms_der = data[b + 8 : b + blen]
+if not cms_der:
+    sys.stderr.write("binary carries no CMS certificate signature (ad-hoc or unsigned)\n")
+    sys.exit(1)
+open(out_path, "wb").write(cms_der)
+PYEOF
+  then
+    rm -f "$cms_tmp"
+    die 1 "check-macho-cert: failed to extract CMS signature from $bin"
+  fi
+  certs_pem=$("$OPENSSL" pkcs7 -inform DER -in "$cms_tmp" -print_certs 2>&1)
+  rc=$?
+  rm -f "$cms_tmp"
+  if [ "$rc" -ne 0 ] || ! printf '%s\n' "$certs_pem" | grep -q 'BEGIN CERTIFICATE'; then
+    die 1 "check-macho-cert: could not parse CMS certificates in $bin: $certs_pem"
+  fi
+  leaf_pem=$(printf '%s\n' "$certs_pem" | "$PYTHON3" -c '
+import re, sys
+text = sys.stdin.read()
+blocks = re.findall(r"(subject=[^\n]*\n(?:issuer=[^\n]*\n)?-----BEGIN CERTIFICATE-----\n.*?-----END CERTIFICATE-----)", text, re.S)
+for blk in blocks:
+    if "Developer ID Application" in blk.splitlines()[0]:
+        m = re.search(r"(-----BEGIN CERTIFICATE-----.*-----END CERTIFICATE-----)", blk, re.S)
+        if m:
+            print(m.group(1))
+            sys.exit(0)
+sys.exit(1)
+')
+  if [ -z "$leaf_pem" ]; then
+    die 1 "check-macho-cert: no Developer ID Application leaf certificate found in $bin CMS signature"
+  fi
+  subj=$(printf '%s\n' "$leaf_pem" | "$OPENSSL" x509 -noout -subject 2>/dev/null || echo "$bin")
+  check_leaf_cert_pem check-macho-cert "$leaf_pem" "$subj"
 }
 
 cmd_submit() {
@@ -377,6 +559,9 @@ cmd=$1
 shift
 case $cmd in
 sign) cmd_sign "$@" ;;
+verify-signer) cmd_verify_signer "$@" ;;
+check-cert) cmd_check_cert "$@" ;;
+check-macho-cert) cmd_check_macho_cert "$@" ;;
 submit) cmd_submit "$@" ;;
 resume) cmd_resume "$@" ;;
 wait) cmd_wait "$@" ;;

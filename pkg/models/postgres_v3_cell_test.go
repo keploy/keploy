@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/gob"
 	"encoding/json"
+	"math"
 	"math/big"
 	"net"
 	"net/netip"
@@ -1019,4 +1020,364 @@ func yamlInts(v any) any {
 		return out
 	}
 	return v
+}
+
+// pgYAMLScalars are values yaml.v3 wrote in a form that read back as
+// another value: a float8's or float4's -0 (written -0, read as the
+// integer 0), a BC time and one past year 9999 (written as untagged text
+// no YAML timestamp matches, read as that text), and a time in a zone
+// whose offset has seconds (the recorder's local zone before 1900, a
+// local mean time: written with its offset in minutes, read back seconds
+// off).
+func pgYAMLScalars() []any {
+	lmt := time.FixedZone("LMT", 19270) // +05:21:10
+	return []any{
+		math.Copysign(0, -1),
+		float32(math.Copysign(0, -1)),
+		time.Date(-43, 3, 15, 12, 0, 0, 0, time.UTC),
+		time.Date(-4712, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(12345, 6, 7, 1, 2, 3, 500_000_000, time.UTC),
+		time.Date(1800, 1, 1, 0, 0, 0, 0, lmt),
+		time.Date(-43, 3, 15, 12, 0, 0, 0, lmt),
+	}
+}
+
+// sameYAMLScalar reports whether got is want as it reads back: the same
+// float with its sign (a float32 reads back as a float64), or the same
+// instant.
+func sameYAMLScalar(got, want any) bool {
+	switch w := want.(type) {
+	case float64:
+		g, ok := got.(float64)
+		return ok && g == w && math.Signbit(g) == math.Signbit(w)
+	case float32:
+		g, ok := got.(float64)
+		return ok && g == float64(w) && math.Signbit(g) == math.Signbit(float64(w))
+	case time.Time:
+		g, ok := got.(time.Time)
+		return ok && g.Equal(w)
+	}
+	return false
+}
+
+// Each such value reads back from mocks.yaml as itself, alone, as an
+// array's element, as a record's field and as a range's and a
+// multirange's bound: the replay wrote 0 for a -0, sent a BC timestamp's
+// RFC 3339 text, and shifted a pre-1900 time.
+func TestPostgresV3Cell_YAMLKeepsNegativeZeroAndTimesYAMLCannotWrite(t *testing.T) {
+	for _, v := range pgYAMLScalars() {
+		in := PostgresV3Cells{
+			NewValueCell(v),
+			NewValueCell([]any{int64(1), v}),
+			NewValueCell(map[string]any{"oids": []any{int64(1)}, "fields": []any{v}}),
+			NewValueCell(pgtype.Range[any]{Lower: v, LowerType: pgtype.Inclusive, UpperType: pgtype.Unbounded, Valid: true}),
+			NewValueCell(pgtype.Multirange[pgtype.Range[any]]{{Upper: v, LowerType: pgtype.Unbounded, UpperType: pgtype.Exclusive, Valid: true}}),
+			// A range as an array's element and a record's field, and a
+			// multirange as an array's element.
+			NewValueCell([]any{pgtype.Range[any]{Lower: v, LowerType: pgtype.Inclusive, UpperType: pgtype.Unbounded, Valid: true}}),
+			NewValueCell(map[string]any{"oids": []any{int64(3910)}, "fields": []any{pgtype.Range[any]{Lower: v, LowerType: pgtype.Inclusive, UpperType: pgtype.Unbounded, Valid: true}}}),
+			NewValueCell([]any{pgtype.Multirange[pgtype.Range[any]]{{Upper: v, LowerType: pgtype.Unbounded, UpperType: pgtype.Exclusive, Valid: true}}}),
+		}
+		body, err := yaml.Marshal(in)
+		if err != nil {
+			t.Fatalf("%#v: marshal: %v", v, err)
+		}
+		var back PostgresV3Cells
+		if err := yaml.Unmarshal(body, &back); err != nil {
+			t.Fatalf("%#v: unmarshal: %v\n%s", v, err, body)
+		}
+		got := []any{back[0].Value, nil, nil, nil, nil, nil, nil, nil}
+		if a, ok := back[1].Value.([]any); ok && len(a) == 2 {
+			got[1] = a[1]
+		}
+		if m, ok := back[2].Value.(map[string]any); ok {
+			if f, ok := m["fields"].([]any); ok && len(f) == 1 {
+				got[2] = f[0]
+			}
+		}
+		if r, ok := back[3].Value.(pgtype.Range[any]); ok {
+			got[3] = r.Lower
+		}
+		// A multirange reads back as its ranges' mappings, which the
+		// codec makes ranges of.
+		if mr, ok := back[4].Value.([]any); ok && len(mr) == 1 {
+			if r, ok := mr[0].(map[string]any); ok {
+				got[4] = r["upper"]
+			}
+		}
+		// A nested range reads back as its mapping, a nested multirange
+		// as its ranges' mappings.
+		bound := func(x any, key string) any {
+			if m, ok := x.(map[string]any); ok {
+				return m[key]
+			}
+			return nil
+		}
+		if a, ok := back[5].Value.([]any); ok && len(a) == 1 {
+			got[5] = bound(a[0], "lower")
+		}
+		if m, ok := back[6].Value.(map[string]any); ok {
+			if f, ok := m["fields"].([]any); ok && len(f) == 1 {
+				got[6] = bound(f[0], "lower")
+			}
+		}
+		if a, ok := back[7].Value.([]any); ok && len(a) == 1 {
+			if mr, ok := a[0].([]any); ok && len(mr) == 1 {
+				got[7] = bound(mr[0], "upper")
+			}
+		}
+		for i, g := range got {
+			if !sameYAMLScalar(g, v) {
+				t.Errorf("%#v (cell %d) came back as %#v\n%s", v, i, g, body)
+			}
+		}
+	}
+}
+
+// A time of a year 0 (1 BC) to 9999 in a zone of whole minutes is
+// written as before: a plain YAML timestamp, as a release before this one
+// reads back as a time.
+func TestPostgresV3Cell_YAMLWritesAnOrdinaryTimeAsBefore(t *testing.T) {
+	for _, v := range []time.Time{
+		time.Date(2024, 1, 2, 3, 4, 5, 0, time.FixedZone("", 19800)),
+		time.Date(0, 5, 6, 7, 8, 9, 123456789, time.UTC),
+		time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC),
+	} {
+		want, err := yaml.Marshal([]any{v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := yaml.Marshal(PostgresV3Cells{NewValueCell(v)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(body) != string(want) {
+			t.Errorf("%v written as\n%s\nwant, as before,\n%s", v, body, want)
+		}
+	}
+}
+
+// pgGeomFloats is the coordinates of x, a geometric value as a cell holds
+// it or the mapping an array's element reads back as, in field order.
+func pgGeomFloats(x any) []float64 {
+	var out []float64
+	vec := func(v pgtype.Vec2) { out = append(out, v.X, v.Y) }
+	switch g := x.(type) {
+	case float64:
+		out = append(out, g)
+	case int64:
+		out = append(out, float64(g))
+	case pgtype.Point:
+		vec(g.P)
+	case pgtype.Line:
+		out = append(out, g.A, g.B, g.C)
+	case pgtype.Lseg:
+		vec(g.P[0])
+		vec(g.P[1])
+	case pgtype.Box:
+		vec(g.P[0])
+		vec(g.P[1])
+	case pgtype.Path:
+		for _, p := range g.P {
+			vec(p)
+		}
+	case pgtype.Polygon:
+		for _, p := range g.P {
+			vec(p)
+		}
+	case pgtype.Circle:
+		vec(g.P)
+		out = append(out, g.R)
+	case []any:
+		for _, e := range g {
+			out = append(out, pgGeomFloats(e)...)
+		}
+	case map[string]any:
+		for _, k := range []string{"p", "x", "y", "a", "b", "c", "r"} {
+			if e, ok := g[k]; ok {
+				out = append(out, pgGeomFloats(e)...)
+			}
+		}
+	}
+	return out
+}
+
+// sameFloatBits reports whether got and want are the same floats: equal
+// bits, or both NaN.
+func sameFloatBits(got, want []float64) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if math.IsNaN(got[i]) && math.IsNaN(want[i]) {
+			continue
+		}
+		if math.Float64bits(got[i]) != math.Float64bits(want[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// A geometric value's -0, NaN and infinite coordinates read back from
+// mocks.yaml as themselves, alone and as an array's element: a -0 came
+// back as 0, and a NaN or infinity failed the mock file's load.
+func TestPostgresV3Cell_YAMLKeepsAGeometricValuesSpecialFloats(t *testing.T) {
+	for _, f := range []float64{math.Copysign(0, -1), math.NaN(), math.Inf(1), math.Inf(-1)} {
+		for _, g := range []any{
+			pgtype.Point{P: pgtype.Vec2{X: f, Y: 1.5}, Valid: true},
+			pgtype.Line{A: 1.5, B: f, C: -2.5, Valid: true},
+			pgtype.Lseg{P: [2]pgtype.Vec2{{X: f, Y: 1.5}, {X: 2.5, Y: f}}, Valid: true},
+			pgtype.Box{P: [2]pgtype.Vec2{{X: 2.5, Y: f}, {X: f, Y: 1.5}}, Valid: true},
+			pgtype.Path{P: []pgtype.Vec2{{X: f, Y: 1.5}, {X: 2.5, Y: 3.5}}, Closed: true, Valid: true},
+			pgtype.Polygon{P: []pgtype.Vec2{{X: 1.5, Y: f}, {X: 2.5, Y: 3.5}}, Valid: true},
+			pgtype.Circle{P: pgtype.Vec2{X: f, Y: 1.5}, R: f, Valid: true},
+		} {
+			in := PostgresV3Cells{NewValueCell(g), NewValueCell([]any{g})}
+			body, err := yaml.Marshal(in)
+			if err != nil {
+				t.Fatalf("%#v: marshal: %v", g, err)
+			}
+			// Written as YAML writes a float (.nan, .inf, -.inf, -0.0), as
+			// a release before this one reads it.
+			if bytes.Contains(body, []byte("NaN")) || bytes.Contains(body, []byte("Inf")) {
+				t.Errorf("%#v written as no YAML float:\n%s", g, body)
+			}
+			var back PostgresV3Cells
+			if err := yaml.Unmarshal(body, &back); err != nil {
+				t.Errorf("%#v: unmarshal: %v\n%s", g, err, body)
+				continue
+			}
+			want := pgGeomFloats(g)
+			// A point, lseg, box or polygon reads back as its mapping,
+			// which the codec makes the value of the column's type.
+			if !sameFloatBits(pgGeomFloats(back[0].Value), want) {
+				t.Errorf("%#v came back as %#v\n%s", g, back[0].Value, body)
+			}
+			if got := pgGeomFloats(back[1].Value); !sameFloatBits(got, want) {
+				t.Errorf("%#v as an element came back as %#v\n%s", g, back[1].Value, body)
+			}
+		}
+	}
+}
+
+// A geometric cell's non-finite coordinate as mocks.yaml wrote it before
+// (NaN, +Inf, -Inf tagged !!float, which yaml.v3 does not read as one)
+// loads, and its -0 (-0 tagged !!float, which yaml.v3 reads as 0) reads
+// back as -0.
+func TestPostgresV3Cell_YAMLReadsAnOlderGeometricNonFiniteCoordinate(t *testing.T) {
+	body := `- p:
+    x: !!float NaN
+    y: !!float +Inf
+  valid: true
+- a: !!float -Inf
+  b: !!float 1
+  c: !!float -0
+  valid: true
+`
+	var back PostgresV3Cells
+	if err := yaml.Unmarshal([]byte(body), &back); err != nil {
+		t.Fatalf("an older mock's geometric cell does not load: %v", err)
+	}
+	// A point reads back as its mapping, which the codec makes a point.
+	if got := pgGeomFloats(back[0].Value); !sameFloatBits(got, []float64{math.NaN(), math.Inf(1)}) {
+		t.Errorf("point loaded as %#v", back[0].Value)
+	}
+	if _, ok := back[1].Value.(pgtype.Line); !ok || !sameFloatBits(pgGeomFloats(back[1].Value), []float64{math.Inf(-1), 1, math.Copysign(0, -1)}) {
+		t.Errorf("line loaded as %#v", back[1].Value)
+	}
+}
+
+// An integer past int64 (an xid8 from 2^63) reads back from mocks.yaml and
+// the JSON mock store as the uint64 it is, alone and as an array's
+// element: mocks.yaml failed the file's load, and JSON read it as a
+// float64, rounded.
+func TestPostgresV3Cell_KeepsAUint64PastInt64(t *testing.T) {
+	for _, u := range []uint64{1 << 63, math.MaxUint64, 1<<63 + 1} {
+		in := PostgresV3Cells{NewValueCell(u), NewValueCell([]any{u, nil})}
+		want := PostgresV3Cells{NewValueCell(u), NewValueCell([]any{u, nil})}
+		yb, err := yaml.Marshal(in)
+		if err != nil {
+			t.Fatalf("%d: yaml marshal: %v", u, err)
+		}
+		var back PostgresV3Cells
+		if err := yaml.Unmarshal(yb, &back); err != nil || !reflect.DeepEqual(back, want) {
+			t.Errorf("%d: mocks.yaml read back %#v, %v\n%s", u, back, err, yb)
+		}
+		jb, err := json.Marshal(in)
+		if err != nil {
+			t.Fatalf("%d: json marshal: %v", u, err)
+		}
+		back = nil
+		if err := json.Unmarshal(jb, &back); err != nil || !reflect.DeepEqual(back, want) {
+			t.Errorf("%d: JSON read back %#v, %v\n%s", u, back, err, jb)
+		}
+	}
+}
+
+// A whole float from 2^63 (1e19) and a -0, alone, as an array's element
+// and as a record's field, read back from the JSON mock store as the float
+// they are: encoding/json wrote 1e19 in all its digits, which read back as
+// a uint64 that no float8 or float4 encodes, and -0 as -0, which read back
+// as the integer 0. They are written as JSON numbers, in no $pgtype
+// wrapper, which a released keploy reads as a document.
+func TestPostgresV3Cell_JSONKeepsAWholeFloatPastInt64(t *testing.T) {
+	for _, f := range []float64{1 << 63, 1e19, 9.3e18, 1.8446744073709552e19, math.MaxFloat64, math.Copysign(0, -1)} {
+		for _, v := range []any{f, float32(f)} {
+			if g, ok := v.(float32); ok && math.IsInf(float64(g), 0) {
+				continue
+			}
+			want := v
+			if g, ok := v.(float32); ok {
+				want = float64(g)
+			}
+			in := PostgresV3Cells{
+				NewValueCell(v),
+				NewValueCell([]any{v, nil}),
+				NewValueCell(map[string]any{"oids": []any{int64(701)}, "fields": []any{v}}),
+			}
+			b, err := json.Marshal(in)
+			if err != nil {
+				t.Fatalf("%v: marshal: %v", v, err)
+			}
+			if bytes.Contains(b, []byte("$pgtype")) {
+				t.Errorf("%T %v written in a wrapper: %s", v, v, b)
+			}
+			var back PostgresV3Cells
+			if err := json.Unmarshal(b, &back); err != nil {
+				t.Fatalf("%v: unmarshal: %v\n%s", v, err, b)
+			}
+			got := []any{back[0].Value, nil, nil}
+			if a, ok := back[1].Value.([]any); ok && len(a) == 2 {
+				got[1] = a[0]
+			}
+			if m, ok := back[2].Value.(map[string]any); ok {
+				if fs, ok := m["fields"].([]any); ok && len(fs) == 1 {
+					got[2] = fs[0]
+				}
+			}
+			for i, g := range got {
+				gf, ok := g.(float64)
+				if !ok || math.Float64bits(gf) != math.Float64bits(want.(float64)) {
+					t.Errorf("%T %v (cell %d) came back as %#v\n%s", v, v, i, g, b)
+				}
+			}
+		}
+	}
+}
+
+// A !pg/timestamp scalar that is no time fails the mock's load, alone, in
+// an array and as a range's bound: only keploy writes the tag, so it is a
+// corrupt mock, which loaded as the scalar's text.
+func TestPostgresV3Cell_YAMLACorruptTimestampFails(t *testing.T) {
+	for _, body := range []string{
+		"- !pg/timestamp garbage\n",
+		"- [1, !pg/timestamp garbage]\n",
+		"- lower: !pg/timestamp garbage\n  upper: null\n  lowertype: 105\n  uppertype: 85\n  valid: true\n",
+	} {
+		var back PostgresV3Cells
+		if err := yaml.Unmarshal([]byte(body), &back); err == nil {
+			t.Errorf("%q loaded as %#v", body, back)
+		}
+	}
 }
