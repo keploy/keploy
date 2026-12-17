@@ -78,6 +78,19 @@ func TestParseDockerCmdFlagSpellings(t *testing.T) {
 }
 
 func TestParseDockerCmdQuotedFlags(t *testing.T) {
+	t.Run("unmatched_apostrophe_fallback", func(t *testing.T) {
+		container, network, err := ParseDockerCmd("docker run --name app --network kn img echo it's up", utils.DockerRun, nil)
+		if err != nil {
+			t.Fatalf("ParseDockerCmd: %v", err)
+		}
+		if container != "app" {
+			t.Errorf("container = %q, want %q", container, "app")
+		}
+		if network != "kn" {
+			t.Errorf("network = %q, want %q", network, "kn")
+		}
+	})
+
 	cases := []struct {
 		name string
 		cmd  string

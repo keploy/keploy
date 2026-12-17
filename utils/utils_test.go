@@ -41,9 +41,12 @@ func TestDockerRunQuotedFlagValues(t *testing.T) {
 		{"empty quoted net alias before value", `docker run --name=my-app --net "" --net='my-net' img`, "my-app", "my-net"},
 		{"empty quoted values only", `docker run --name "" --network='' img`, "", ""},
 		{"unquoted values", `docker run --name my-app --network=my-net img`, "my-app", "my-net"},
-		{"unclosed double quote", `docker run --name "my-app --network my-net img`, "", ""},
-		{"unclosed single quote", `docker run --name my-app --network 'my-net img`, "", ""},
-		{"trailing backslash", `docker run --name my-app --network my-net img\`, "", ""},
+		{"unclosed double quote", `docker run --name "my-app --network my-net img`, `"my-app`, "my-net"},
+		{"unclosed single quote", `docker run --name my-app --network 'my-net img`, "my-app", "'my-net"},
+		{"trailing backslash", `docker run --name my-app --network my-net img\`, "my-app", "my-net"},
+		{"unmatched_apostrophe_after_flags", `docker run --name app --network kn img echo it's up`, "app", "kn"},
+		{"trailing_backslash_after_flags", `docker run --name app --network kn img echo \`, "app", "kn"},
+		{"windows_cmd_backslash_and_apostrophe", `docker run --name=app --network=kn img cmd /C echo it's up C:\`, "app", "kn"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

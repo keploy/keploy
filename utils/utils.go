@@ -2945,17 +2945,23 @@ func DockerRunHasRm(cmd string) bool {
 // names in cmd, accepting both "--flag value" and "--flag=value". Docker
 // accepts either spelling for every long flag, so a parser that understands
 // only one of them silently reads nothing from perfectly valid commands.
-// Shell quotes and escapes are decoded; malformed quoting returns "".
+// Shell quotes and escapes are decoded via scanShellWords. Malformed quoting
+// falls back to whitespace splitting via strings.Fields so commands such as
+// "echo it's up" and Windows cmd /C inputs keep working.
 func dockerLongFlagValue(cmd string, names ...string) string {
-	words, ok := scanShellWords(cmd)
-	if !ok {
-		return ""
+	var parts []string
+	if words, ok := scanShellWords(cmd); ok {
+		parts = make([]string, len(words))
+		for i, word := range words {
+			parts[i] = word.value
+		}
+	} else {
+		parts = strings.Fields(cmd)
 	}
-	for i, word := range words {
-		part := word.value
+	for i, part := range parts {
 		for _, name := range names {
-			if part == name && i+1 < len(words) && words[i+1].value != "" {
-				return words[i+1].value
+			if part == name && i+1 < len(parts) && parts[i+1] != "" {
+				return parts[i+1]
 			}
 			// An empty "--flag=" is not a value: keep scanning, so it cannot
 			// swallow a real occurrence later in the command.
