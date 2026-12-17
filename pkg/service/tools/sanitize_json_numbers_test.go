@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // A body that holds a secret is decoded and written back, and everything in
@@ -64,14 +66,25 @@ func TestRedactJSONStringKeepsWhatIsNotASecret(t *testing.T) {
 	}
 }
 
-// A string that holds more than one JSON document is not one JSON value;
-// it was left as it was, and still is, with its trailing bytes.
-func TestRedactJSONStringLeavesTrailingDataAlone(t *testing.T) {
+// A string that holds more than one JSON document is not one JSON value,
+// but redactNode still redacts any secret in it via the scalar path.
+func TestRedactNodeRedactsSecretInTrailingJSONString(t *testing.T) {
 	secret := "fake-secret-value-for-tests-0001"
 	secretSet := map[string]struct{}{secret: {}}
-	in := `{"token":"` + secret + `"} {"x":1}`
-	changed, out, _ := redactJSONString(in, "body", secretSet, map[string]string{}, map[string]string{}, "test-1")
-	if changed || out != in {
-		t.Fatalf("want the string untouched, got changed=%v %q", changed, out)
+	in := "body: '" + `{"token":"` + secret + `"} {"x":1}` + "'"
+
+	var root yaml.Node
+	if err := yaml.Unmarshal([]byte(in), &root); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	var repls []replacement
+	redactNode(&root, nil, secretSet, map[string]string{}, map[string]string{}, &repls, map[string]string{}, "test-1")
+
+	if len(repls) != 1 {
+		t.Fatalf("want 1 replacement, got %d", len(repls))
+	}
+	if !strings.Contains(repls[0].old, secret) {
+		t.Fatalf("the replacement does not cover the secret: %q", repls[0].old)
 	}
 }

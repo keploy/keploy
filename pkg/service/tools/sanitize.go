@@ -460,26 +460,11 @@ func redactNode(
 						if changed {
 							v.Value = newVal
 							*repls = append(*repls, jsonRepls...)
+						} else if containsAnySecret(v.Value, secretSet) {
+							redactStringScalar(v, key, newPath, secrets, repls, headerKeyToPlaceholder, testName)
 						}
 					} else if containsAnySecret(v.Value, secretSet) {
-						orig := v.Value
-						base := keyToSecretKey(key)
-						base = testPrefixedBase(testName, base)
-
-						secKey := uniqueKeyForValue(base, orig, secrets)
-
-						if !looksLikeTemplate(orig) {
-							secrets[secKey] = orig // store FULL enclosing value (e.g., "Bearer ...")
-						}
-						ph := fmt.Sprintf("{{string .secret.%s }}", secKey)
-						v.Tag = "!!str"
-						v.Style = yaml.DoubleQuotedStyle
-						v.Value = ph
-						*repls = append(*repls, replacement{old: orig, new: ph})
-
-						if isReqHeaderPath(newPath) {
-							headerKeyToPlaceholder[strings.ToLower(key)] = ph
-						}
+						redactStringScalar(v, key, newPath, secrets, repls, headerKeyToPlaceholder, testName)
 					}
 				}
 			default:
@@ -499,6 +484,37 @@ func redactNode(
 			n.Value = ph
 			*repls = append(*repls, replacement{old: orig, new: ph})
 		}
+	}
+}
+
+// redactStringScalar records a scalar string that contains a secret and
+// replaces the whole scalar value with a secret placeholder.
+func redactStringScalar(
+	v *yaml.Node,
+	key string,
+	newPath []string,
+	secrets map[string]string,
+	repls *[]replacement,
+	headerKeyToPlaceholder map[string]string,
+	testName string,
+) {
+	orig := v.Value
+	base := keyToSecretKey(key)
+	base = testPrefixedBase(testName, base)
+
+	secKey := uniqueKeyForValue(base, orig, secrets)
+
+	if !looksLikeTemplate(orig) {
+		secrets[secKey] = orig // store FULL enclosing value (e.g., "Bearer ...")
+	}
+	ph := fmt.Sprintf("{{string .secret.%s }}", secKey)
+	v.Tag = "!!str"
+	v.Style = yaml.DoubleQuotedStyle
+	v.Value = ph
+	*repls = append(*repls, replacement{old: orig, new: ph})
+
+	if isReqHeaderPath(newPath) {
+		headerKeyToPlaceholder[strings.ToLower(key)] = ph
 	}
 }
 
