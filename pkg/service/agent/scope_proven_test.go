@@ -715,7 +715,7 @@ func TestAReplayedListedTestIsSkippedWithItsReason(t *testing.T) {
 	ctx := context.Background()
 	_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "orders"}, os.Getpid())
 	require.Nil(t, serr)
-	require.NoError(t, a.SetScopeSkips(ctx, map[string]string{"orders::TestToken": "flaky: replay_only"}, nil, nil, false))
+	require.NoError(t, a.SetScopeSkips(ctx, map[string]string{"orders::TestToken": "flaky: replay_only"}, nil, nil, false, ""))
 
 	b, serr := a.ProvenBegin(ctx, begin("TestToken"))
 	require.Nil(t, serr)
@@ -745,7 +745,7 @@ func TestASkippedEndOfAGatedTestIsAccepted(t *testing.T) {
 	require.NoError(t, a.SetScopeSkips(ctx, map[string]string{
 		"orders::TestToken": "flaky: replay_only",
 		"orders::TestRan":   "flaky: replay_only",
-	}, nil, nil, false))
+	}, nil, nil, false, ""))
 	b, serr := a.ProvenBegin(ctx, begin("TestToken"))
 	require.Nil(t, serr)
 	require.Equal(t, models.ScopeActionSkip, b.Action)
@@ -795,7 +795,7 @@ func TestASkippedEndOfAGatedTestLeavesTheOpenTestOpen(t *testing.T) {
 	ctx := context.Background()
 	_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "orders"}, os.Getpid())
 	require.Nil(t, serr)
-	require.NoError(t, a.SetScopeSkips(ctx, map[string]string{"orders::TestToken": "flaky: replay_only"}, nil, nil, false))
+	require.NoError(t, a.SetScopeSkips(ctx, map[string]string{"orders::TestToken": "flaky: replay_only"}, nil, nil, false, ""))
 	b, serr := a.ProvenBegin(ctx, begin("TestToken"))
 	require.Nil(t, serr)
 	require.Equal(t, models.ScopeActionSkip, b.Action)
@@ -824,7 +824,7 @@ func TestATestThatNeedsAnotherRunsOnlyAfterItBegan(t *testing.T) {
 		"o::TestUse":     {{Test: "o::TestMake", Reason: why}},
 		"o::TestGated":   {{Test: "o::TestNever", Reason: "never"}},
 		"o::TestOfGated": {{Test: "o::TestMake", Reason: "make"}, {Test: "o::TestGated", Reason: "gated"}, {Test: "o::TestNever", Reason: "never"}},
-	}, nil, false))
+	}, nil, false, ""))
 	run := func(name string) models.ScopeBeginResp {
 		t.Helper()
 		b, serr := a.ProvenBegin(ctx, begin(name))
@@ -851,7 +851,7 @@ func TestATestThatNeedsAnotherRunsOnlyAfterItBegan(t *testing.T) {
 
 	r, _ := wireAgent(t, models.MODE_RECORD)
 	claimSelf(t, r)
-	require.NoError(t, r.SetScopeSkips(ctx, nil, map[string][]models.ScopeNeed{"o::TestUse": {{Test: "o::TestMake", Reason: why}}}, nil, false))
+	require.NoError(t, r.SetScopeSkips(ctx, nil, map[string][]models.ScopeNeed{"o::TestUse": {{Test: "o::TestMake", Reason: why}}}, nil, false, ""))
 	b, serr = r.ProvenBegin(ctx, begin("TestUse"))
 	require.Nil(t, serr)
 	require.Empty(t, b.Action, "a record never skips")
@@ -866,7 +866,7 @@ func TestANewSessionForgetsWhichTestsBegan(t *testing.T) {
 	session := func() {
 		t.Helper()
 		claimSelf(t, a)
-		require.NoError(t, a.SetScopeSkips(ctx, nil, map[string][]models.ScopeNeed{"o::TestUse": {{Test: "o::TestMake", Reason: why}}}, nil, false))
+		require.NoError(t, a.SetScopeSkips(ctx, nil, map[string][]models.ScopeNeed{"o::TestUse": {{Test: "o::TestMake", Reason: why}}}, nil, false, ""))
 	}
 	session()
 	b, serr := a.ProvenBegin(ctx, begin("TestMake"))
@@ -886,7 +886,7 @@ func TestARecordNeverSkips(t *testing.T) {
 	a, _ := wireAgent(t, models.MODE_RECORD)
 	ctx := context.Background()
 	claimSelf(t, a)
-	require.NoError(t, a.SetScopeSkips(ctx, map[string]string{"o::TestToken": "listed"}, nil, nil, false))
+	require.NoError(t, a.SetScopeSkips(ctx, map[string]string{"o::TestToken": "listed"}, nil, nil, false, ""))
 	b, serr := a.ProvenBegin(ctx, begin("TestToken"))
 	require.Nil(t, serr)
 	require.Empty(t, b.Action)
@@ -1062,6 +1062,7 @@ func TestAnEndOfATestThatIsNotOpenIsRefused(t *testing.T) {
 func TestAMissFailsTheReplayedTestAndStaysInTheRunsMisses(t *testing.T) {
 	a, p := wireAgent(t, models.MODE_TEST)
 	ctx := context.Background()
+	require.NoError(t, a.SetScopeSkips(ctx, nil, nil, nil, false, "keploy/reports/r1/replay.yaml"))
 	_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "orders"}, os.Getpid())
 	require.Nil(t, serr)
 	_, serr = a.ProvenBegin(ctx, begin("TestPlaceOrder"))
@@ -1078,7 +1079,7 @@ func TestAMissFailsTheReplayedTestAndStaysInTheRunsMisses(t *testing.T) {
 	require.True(t, strings.HasPrefix(e.Reason, "keploy: "), e.Reason)
 	require.Contains(t, e.Reason, "POST /audit/{}?x={} to 127.0.0.1:18282 had no recorded answer")
 	require.Contains(t, e.Reason, "a MySQL call to db:3306 had no recorded answer")
-	require.Contains(t, e.Reason, "keploy mock quarantine orders::TestPlaceOrder --reason")
+	require.True(t, strings.HasSuffix(e.Reason, ". Details: keploy/reports/r1/replay.yaml"), e.Reason)
 	require.NotContains(t, e.Reason, "secret", "no value the app sent is rendered")
 	require.NotContains(t, e.Reason, "example.com", "a DNS miss is protocol-phase")
 
@@ -1743,7 +1744,7 @@ func TestAnUnmadeRecordedCallIsEvidence(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"mock-1"}, ev.Unconsumed, "the audit call was not made; DNS is protocol-phase")
 
-	reason := evidenceReason("orders::TestPlaceOrder", ev, a.mocksFound(ev.Unconsumed), time.Time{}, nil, scopeSet{})
+	reason := evidenceReason("orders::TestPlaceOrder", ev, a.mocksFound(ev.Unconsumed), time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, reason, "recorded call POST 127.0.0.1:18282/audit (mock-1) was never made")
 }
 
@@ -1765,7 +1766,7 @@ func TestAMappedMockThatIsNotLoadedIsAnError(t *testing.T) {
 func TestTheWireResetsWithTheSession(t *testing.T) {
 	a, _ := wireAgent(t, models.MODE_TEST)
 	ctx := context.Background()
-	require.NoError(t, a.SetScopeSkips(ctx, map[string]string{"o::TestA": "listed"}, nil, nil, false))
+	require.NoError(t, a.SetScopeSkips(ctx, map[string]string{"o::TestA": "listed"}, nil, nil, false, ""))
 	claimSelf(t, a)
 	_, serr := a.ProvenBegin(ctx, begin("TestB"))
 	require.Nil(t, serr)
@@ -1870,20 +1871,17 @@ func TestAMissKeepsTheLearnStepsReason(t *testing.T) {
 func TestAFailedTestsReasonSaysWhyEachCallMissed(t *testing.T) {
 	learned := sanitizedMiss(models.UnmatchedCall{Protocol: "Mongo", Destination: "mongo:27017", Reason: models.MissRequestChanged, Differs: []string{"body.docs.msgs.0.appId"},
 		NextSteps: "The record round's replay saw body.docs.msgs.0.appId differ: it carries a value keploy cannot follow yet.", FieldDiffs: []models.MockFieldDiff{{Path: "body.docs.msgs.0.appId"}}})
-	r := evidenceReason("api::TestSlowStep", &models.ScopeEvidence{Misses: []models.UnmatchedCall{learned, learned}}, nil, time.Time{}, nil, scopeSet{})
+	r := evidenceReason("api::TestSlowStep", &models.ScopeEvidence{Misses: []models.UnmatchedCall{learned, learned}}, nil, time.Time{}, nil, scopeSet{}, "")
 	require.Equal(t, "keploy: a Mongo call to mongo:27017 had no recorded answer (body.docs.msgs.{}.appId differs); a Mongo call to mongo:27017 had no recorded answer (body.docs.msgs.{}.appId differs).\n"+
-		"a Mongo call to mongo:27017 missed (request_changed): The record round's replay saw body.docs.msgs.{}.appId differ: it carries a value keploy cannot follow yet.\n"+
-		"If this is an intended change, re-record it: keploy mock record -c \"<your command, selecting api::TestSlowStep>\"\n"+
-		"If it is flaky, not broken: keploy mock quarantine api::TestSlowStep --reason \"<why>\"", r, "one line per reason, said once")
+		"a Mongo call to mongo:27017 missed (request_changed): The record round's replay saw body.docs.msgs.{}.appId differ: it carries a value keploy cannot follow yet.", r, "one line per reason, said once")
 
-	plain := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x", NextSteps: "Re-record."}}}, nil, time.Time{}, nil, scopeSet{})
-	require.Equal(t, "keploy: GET /x had no recorded answer. If this is an intended change, re-record it: keploy mock record -c \"<your command, selecting t>\"\n"+
-		"If it is flaky, not broken: keploy mock quarantine t --reason \"<why>\"", plain, "a miss without the learn step's reason reads as it did")
+	plain := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x", NextSteps: "Re-record."}}}, nil, time.Time{}, nil, scopeSet{}, "")
+	require.Equal(t, "keploy: GET /x had no recorded answer.", plain, "a miss without the learn step's reason reads as it did")
 
 	began := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
 	early := learned
 	early.At = began.Add(-time.Second)
-	r = evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{early}}, nil, began, nil, scopeSet{})
+	r = evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{early}}, nil, began, nil, scopeSet{}, "")
 	require.NotContains(t, r, "missed (request_changed)", "a call made before the test began is not explained as the test's")
 
 	var many []models.UnmatchedCall
@@ -1892,7 +1890,7 @@ func TestAFailedTestsReasonSaysWhyEachCallMissed(t *testing.T) {
 		c.Destination = fmt.Sprintf("mongo-%d:27017", i)
 		many = append(many, c)
 	}
-	r = evidenceReason("t", &models.ScopeEvidence{Misses: many}, nil, time.Time{}, nil, scopeSet{})
+	r = evidenceReason("t", &models.ScopeEvidence{Misses: many}, nil, time.Time{}, nil, scopeSet{}, "")
 	require.Equal(t, 5, strings.Count(r, "missed (request_changed)"))
 	require.Contains(t, r, "and 2 more call(s) missed for a reason keploy record's full round gave")
 }
@@ -1905,9 +1903,7 @@ func TestAFailedTestsReasonSaysWhyAMissWhoseViewWentMissed(t *testing.T) {
 	const gone = "keploy record's full round decided this request in test-2, and the replay ended test-2 before keploy diagnosed its miss, so no recording is named for it: keploy reads nothing of a view a test's begin or end replaced."
 	ev := &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /orders", Reason: models.MissViewReplaced, NextSteps: gone}}}
 	require.Equal(t, "keploy: POST /orders had no recorded answer.\n"+
-		"POST /orders missed (view_replaced): "+gone+"\n"+
-		"If this is an intended change, re-record it: keploy mock record -c \"<your command, selecting test-2>\"\n"+
-		"If it is flaky, not broken: keploy mock quarantine test-2 --reason \"<why>\"", evidenceReason("test-2", ev, nil, time.Time{}, nil, scopeSet{}))
+		"POST /orders missed (view_replaced): "+gone, evidenceReason("test-2", ev, nil, time.Time{}, nil, scopeSet{}, ""))
 }
 
 // End to end on the agent: the test's end answers fail with the learn
@@ -1985,16 +1981,37 @@ func TestEvidenceKeepsAnHTTPCallsShape(t *testing.T) {
 	declared := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://store/orders/kqzxwv"},
 		Variables: models.MockVariables{"orderId": {Recorded: "kqzxwv", Bind: "url.path[1]"}}}}
 	require.Equal(t, "GET store/orders/{} (mock-1)", mockText("mock-1", declared), "a mock's declared variable place holds a recorded value")
-	r := evidenceReason("orders::TestA", &models.ScopeEvidence{Misses: []models.UnmatchedCall{sanitizedMiss(miss)}, Unconsumed: []string{"mock-3"}}, map[string]*models.Mock{"mock-3": mock}, time.Time{}, nil, scopeSet{})
+	r := evidenceReason("orders::TestA", &models.ScopeEvidence{Misses: []models.UnmatchedCall{sanitizedMiss(miss)}, Unconsumed: []string{"mock-3"}}, map[string]*models.Mock{"mock-3": mock}, time.Time{}, nil, scopeSet{}, "")
 	for _, v := range []string{"alice@example.com", "ord_9f8e7d", "s3cret", "507f1f77bcf86cd799439011", "true"} {
 		require.NotContains(t, r, v)
 	}
 }
 
-func TestTheReasonQuotesAnIDTheShellWouldSplit(t *testing.T) {
-	r := evidenceReason("tests/a.py::test_x[1-2] y", &models.ScopeEvidence{Unconsumed: []string{"m"}}, nil, time.Time{}, nil, scopeSet{})
-	require.Contains(t, r, "keploy mock quarantine 'tests/a.py::test_x[1-2] y' --reason")
-	require.Equal(t, "orders::TestA", shellQuote("orders::TestA"))
+// A failed test's reason states what keploy saw, and names the file the
+// replay writes its report to: no command that presumes the change was
+// intended (re-record it) or that the test is flaky (quarantine it). What to
+// do is the end of the replay's output, which knows every test's evidence.
+func TestTheReasonNamesTheReportAndNoRemedy(t *testing.T) {
+	ev := &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x", Destination: "h:80", Differs: []string{"header.accept"}}},
+		Unconsumed: []string{"m"}}
+	r := evidenceReason("tests/a.py::test_x[1-2] y", ev, nil, time.Time{}, nil, scopeSet{}, "keploy/reports/20261027T112439Z-1-abcdef/replay.yaml")
+	require.Equal(t, "keploy: GET /x to h:80 had no recorded answer (header.accept differs); recorded call m was never made. Details: keploy/reports/20261027T112439Z-1-abcdef/replay.yaml", r)
+	for _, advice := range []string{"intended", "re-record", "keploy mock record", "flaky", "quarantine"} {
+		require.NotContains(t, r, advice)
+	}
+	// With no report named (a CLI that writes none), the facts alone.
+	require.Equal(t, "keploy: recorded call m was never made.", evidenceReason("t", &models.ScopeEvidence{Unconsumed: []string{"m"}}, nil, time.Time{}, nil, scopeSet{}, ""))
+}
+
+// The reason a failed test is given names the report the CLI pushed with the
+// gate; a session that pushed none names none.
+func TestTheGatePushNamesTheReport(t *testing.T) {
+	a, _ := wireAgent(t, models.MODE_TEST)
+	require.Equal(t, "", a.reportFile())
+	require.NoError(t, a.SetScopeSkips(context.Background(), nil, nil, nil, false, "keploy/reports/r1/replay.yaml"))
+	require.Equal(t, "keploy/reports/r1/replay.yaml", a.reportFile())
+	require.NoError(t, a.SetScopeSkips(context.Background(), nil, nil, nil, false, ""))
+	require.Equal(t, "", a.reportFile())
 }
 
 // A harness shows the agent's text as it stands, so a build whose commands
@@ -2017,8 +2034,7 @@ func TestWhatTheAgentTellsAHarnessGoesThroughRunnableText(t *testing.T) {
 	e, serr := a.ProvenEnd(ctx, models.ScopeReq{Name: "TestPlaceOrder", Outcome: "passed"})
 	require.Nil(t, serr)
 	require.Equal(t, models.ScopeActionFail, e.Action)
-	require.Equal(t, "[keploy: GET /x to 127.0.0.1:18282 had no recorded answer. If this is an intended change, re-record it: keploy mock record -c \"<your command, selecting orders::TestPlaceOrder>\"\n"+
-		"If it is flaky, not broken: keploy mock quarantine orders::TestPlaceOrder --reason \"<why>\"]", e.Reason)
+	require.Equal(t, "[keploy: GET /x to 127.0.0.1:18282 had no recorded answer.]", e.Reason)
 
 	refused := scopeErr(http.StatusConflict, models.ScopeErrNotInRun, "not in a run", "run it through keploy")
 	require.Equal(t, "not in a run", refused.Message)
@@ -2666,15 +2682,17 @@ func TestAMissNamesWhatDiffersWithoutValues(t *testing.T) {
 		Differs: []string{"body.amount", "body.users.alice@example.role", "body.orders.123456.total", "header.authorization", "body.items[].sku9X0001234[]", "header.x-b3-traceid"}})
 	// A header's name is the protocol's: never written {}.
 	require.Equal(t, []string{"body.amount", "body.users.{}.role", "body.orders.{}.total", "header.authorization", "body.items[].{}[]", "header.x-b3-traceid"}, miss.Differs)
-	reason := evidenceReason("orders::TestCharge", &models.ScopeEvidence{Misses: []models.UnmatchedCall{miss}}, nil, time.Time{}, nil, scopeSet{})
-	require.Contains(t, reason, "POST /charge to pay.internal had no recorded answer (body.amount, body.users.{}.role, body.orders.{}.total and 3 more differ)")
+	reason := evidenceReason("orders::TestCharge", &models.ScopeEvidence{Misses: []models.UnmatchedCall{miss}}, nil, time.Time{}, nil, scopeSet{}, "")
+	// Every field is named: when two changes are in one call, the one left
+	// out could be the one that matters.
+	require.Contains(t, reason, "POST /charge to pay.internal had no recorded answer (body.amount, body.users.{}.role, body.orders.{}.total, header.authorization, body.items[].{}[] and header.x-b3-traceid differ)")
 	require.NotContains(t, reason, "alice")
 
 	// The path-shape rule names both the call and its differing fields: no
 	// ID, token or random key the app sent reaches the reason.
 	shaped := sanitizedMiss(models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "POST /charge/a1b2", Destination: "pay.internal",
 		Differs: []string{"body.users.kqzx9w.role", "body.keys.NffrFeUfNVaHib", "query.ord_9f8e"}})
-	shapedReason := evidenceReason("orders::TestCharge", &models.ScopeEvidence{Misses: []models.UnmatchedCall{shaped}}, nil, time.Time{}, nil, scopeSet{})
+	shapedReason := evidenceReason("orders::TestCharge", &models.ScopeEvidence{Misses: []models.UnmatchedCall{shaped}}, nil, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, shapedReason, "POST /charge/{} to pay.internal had no recorded answer (body.users.{}.role, body.keys.{} and query.{} differ)")
 	for _, v := range []string{"a1b2", "kqzx9w", "NffrFeUfNVaHib", "ord_9f8e"} {
 		require.NotContains(t, shapedReason, v)
@@ -2682,14 +2700,31 @@ func TestAMissNamesWhatDiffersWithoutValues(t *testing.T) {
 	// The reason shapes what differs itself, part by part, for a miss not
 	// shaped before (a backstop: the strict comparison shapes each key).
 	raw := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /charge",
-		Differs: []string{"body.users.kqzx9w.role"}}}}, nil, time.Time{}, nil, scopeSet{})
+		Differs: []string{"body.users.kqzx9w.role"}}}}, nil, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, raw, "POST /charge had no recorded answer (body.users.{}.role differs)")
 
-	one := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /charge", Differs: []string{"body.amount"}}}}, nil, time.Time{}, nil, scopeSet{})
+	// A call that differs in more than maxDiffersInline fields names that
+	// many, and how many more the report names, when the reason names the
+	// report; without one, every field.
+	var many []string
+	for i := 0; i < maxDiffersInline+3; i++ {
+		name := string(rune('a' + i%26))
+		if i >= 26 {
+			name += name
+		}
+		many = append(many, "body."+name)
+	}
+	wide := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "POST /charge", Differs: many}
+	bounded := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{wide}}, nil, time.Time{}, nil, scopeSet{}, "keploy/reports/r/replay.yaml")
+	require.Contains(t, bounded, "body.y and 3 more differ; all in Details). Details: keploy/reports/r/replay.yaml")
+	require.NotContains(t, bounded, "body.z")
+	require.Contains(t, evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{wide}}, nil, time.Time{}, nil, scopeSet{}, ""), "body.aa and body.bb differ)")
+
+	one := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /charge", Differs: []string{"body.amount"}}}}, nil, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, one, "POST /charge had no recorded answer (body.amount differs)")
-	two := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x", Differs: []string{"host", "header.accept"}}}}, nil, time.Time{}, nil, scopeSet{})
+	two := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x", Differs: []string{"host", "header.accept"}}}}, nil, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, two, "GET /x had no recorded answer (host and header.accept differ)")
-	none := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x"}}}, nil, time.Time{}, nil, scopeSet{})
+	none := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x"}}}, nil, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, none, "GET /x had no recorded answer.")
 }
 
@@ -2722,7 +2757,7 @@ func TestAMissSaysWhyAFieldWasRefused(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			m := miss
 			m.Kind, m.At = c.kind, c.at
-			reason := evidenceReason("usage::TestUsage", &models.ScopeEvidence{Misses: []models.UnmatchedCall{m}}, nil, c.beganAt, nil, scopeSet{})
+			reason := evidenceReason("usage::TestUsage", &models.ScopeEvidence{Misses: []models.UnmatchedCall{m}}, nil, c.beganAt, nil, scopeSet{}, "")
 			require.Contains(t, reason, "GET /v1/usage to api.internal"+c.where+" (body.since and body.users.{}.since differ: "+since+")")
 			require.NotContains(t, reason, "kqzx9w")
 		})
@@ -2731,10 +2766,10 @@ func TestAMissSaysWhyAFieldWasRefused(t *testing.T) {
 	// a value in; with no field named as differing it gives the why alone,
 	// and two are joined.
 	two := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x",
-		FieldReasons: []models.FieldReason{{Field: "body.since", Why: since}, {Field: "body.users.kqzx9w.since", Why: "kqzx9w"}, {Field: "body.expires", Why: ttl}}}}}, nil, time.Time{}, nil, scopeSet{})
+		FieldReasons: []models.FieldReason{{Field: "body.since", Why: since}, {Field: "body.users.kqzx9w.since", Why: "kqzx9w"}, {Field: "body.expires", Why: ttl}}}}}, nil, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, two, "GET /x had no recorded answer ("+since+"; "+ttl+")")
 	require.NotContains(t, two, "kqzx9w")
-	plain := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x", Differs: []string{"body.q"}}}}, nil, time.Time{}, nil, scopeSet{})
+	plain := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x", Differs: []string{"body.q"}}}}, nil, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, plain, "GET /x had no recorded answer (body.q differs).")
 
 	// The run's summary shows a miss's next step as evidence keeps it
@@ -2765,7 +2800,7 @@ func TestAMissSaysWhyAFieldWasRefused(t *testing.T) {
 		many = append(many, models.FieldReason{Field: f, Why: "keploy.yml's noise lets " + f + " vary only within \"^x$\"; the live value (a string of 2 bytes) is outside it, so it is compared"})
 	}
 	whys := many[0].Why + "; " + many[1].Why + "; " + many[2].Why + "; and 57 more reasons"
-	sixty := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x", FieldReasons: many}}}, nil, time.Time{}, nil, scopeSet{})
+	sixty := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x", FieldReasons: many}}}, nil, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, sixty, "GET /x had no recorded answer ("+whys+")")
 	require.NotContains(t, sixty, many[3].Why)
 	capped := sanitizedMiss(models.UnmatchedCall{Protocol: "HTTP", NextSteps: "re-record the test", FieldReasons: many})
@@ -2779,7 +2814,7 @@ func TestAMissSaysWhyAFieldWasRefused(t *testing.T) {
 		Differs: []string{"bind.$1"}, FieldReasons: []models.FieldReason{{Field: "bind.$1", Why: bound}}})
 	require.Equal(t, []models.FieldReason{{Field: "bind.$1", Why: bound}}, pg.FieldReasons)
 	require.Equal(t, []string{"bind.$1"}, pg.Differs)
-	pgReason := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{pg}}, nil, time.Time{}, nil, scopeSet{})
+	pgReason := evidenceReason("t", &models.ScopeEvidence{Misses: []models.UnmatchedCall{pg}}, nil, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, pgReason, " (bind.$1 differs: "+bound+")")
 }
 
@@ -3325,10 +3360,10 @@ func TestAnExtraCallLineCountsTheSkippedReadsThatAnsweredIt(t *testing.T) {
 	first.SkippedReads = []string{"mock-1", "mock-9"}
 	second.SkippedReads = []string{"mock-1", "mock-9", "mock-6"}
 	skippedOf := map[string]string{"mock-1": "o::TestCRUD", "mock-6": "o::TestCRUD"}
-	r := evidenceReason("o::TestA", &models.ScopeEvidence{Misses: []models.UnmatchedCall{first, second}}, nil, time.Time{}, skippedOf, scopeSet{})
+	r := evidenceReason("o::TestA", &models.ScopeEvidence{Misses: []models.UnmatchedCall{first, second}}, nil, time.Time{}, skippedOf, scopeSet{}, "")
 	require.Contains(t, r, "GET /x to h:80 was called 6 times: 1 recorded, 2 answered by o::TestCRUD's reads mock-1, mock-6 (that test is skipped), 1 answered by a skipped test's read mock-9, 2 extra.")
 
-	r = evidenceReason("o::TestA", &models.ScopeEvidence{Misses: []models.UnmatchedCall{x, x}}, nil, time.Time{}, skippedOf, scopeSet{})
+	r = evidenceReason("o::TestA", &models.ScopeEvidence{Misses: []models.UnmatchedCall{x, x}}, nil, time.Time{}, skippedOf, scopeSet{}, "")
 	require.Contains(t, r, "GET /x to h:80 was called 3 times, recorded 1.", "no skipped read answered it: the line reads as before")
 }
 
@@ -3340,12 +3375,12 @@ func TestAnExtraCallLineCountsTheSkippedReadsThatAnsweredIt(t *testing.T) {
 func TestAMissNamesASkippedTestsReadOnlyWhenItRepeatsOne(t *testing.T) {
 	skippedOf := map[string]string{"mock-1": "o::TestCRUD"}
 	differs := models.UnmatchedCall{Differs: []string{"body.cas"}}
-	require.Equal(t, " (body.cas differs)", missWhyText(differs, skippedOf))
+	require.Equal(t, " (body.cas differs)", missWhyText(differs, skippedOf, ""))
 	plain := models.UnmatchedCall{Repeat: &models.RepeatNote{Mock: "mock-1"}}
-	require.Empty(t, missWhyText(plain, skippedOf), "a repeat that is no skipped test's read is named one")
+	require.Empty(t, missWhyText(plain, skippedOf, ""), "a repeat that is no skipped test's read is named one")
 	skipped := models.UnmatchedCall{Repeat: &models.RepeatNote{Mock: "mock-1", SkippedRead: true}}
-	require.Equal(t, ": it is one call past o::TestCRUD's read mock-1 (that test is skipped), which answers as many calls as that test recorded and already answered one at this replay", missWhyText(skipped, skippedOf))
-	require.Equal(t, ": it is one call past a skipped test's read mock-1, which answers as many calls as that test recorded and already answered one at this replay", missWhyText(skipped, nil))
+	require.Equal(t, ": it is one call past o::TestCRUD's read mock-1 (that test is skipped), which answers as many calls as that test recorded and already answered one at this replay", missWhyText(skipped, skippedOf, ""))
+	require.Equal(t, ": it is one call past a skipped test's read mock-1, which answers as many calls as that test recorded and already answered one at this replay", missWhyText(skipped, nil, ""))
 }
 
 // A replayed test's window names the skipped tests' reads that answered its
@@ -3402,8 +3437,9 @@ func TestAReplayedTestsWindowNamesTheSkippedReadsThatAnsweredIt(t *testing.T) {
 // An authored mock (keploy mock derive or generate) the test never called
 // is no recording a re-record replaces: a record keeps a test's authored
 // mocks. Its reason says it is authored, with its author's reason, and
-// gives the exact command that takes it out; re-recording is offered only
-// for what was recorded.
+// gives the exact command that takes it out. No re-record or quarantine is
+// offered, for an authored mock or a recorded one: what to do is the end of
+// the replay's output.
 func TestANeverMadeAuthoredMockIsGivenItsRemoveCommand(t *testing.T) {
 	derived := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{
 		HTTPReq:  &models.HTTPReq{Method: "POST", URL: "http://pay.internal/charge"},
@@ -3414,29 +3450,29 @@ func TestANeverMadeAuthoredMockIsGivenItsRemoveCommand(t *testing.T) {
 	recorded := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://pay.internal/rates"}}}
 	mocks := map[string]*models.Mock{"mock-12": derived, "mock-13": generated, "mock-2": recorded}
 
-	only := evidenceReason("checkout::TestCheckoutDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-13", "mock-12"}}, mocks, time.Time{}, nil, scopeSet{})
+	only := evidenceReason("checkout::TestCheckoutDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-13", "mock-12"}}, mocks, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, only, `authored call POST pay.internal/charge (mock-12) was never made ("card declined")`)
 	require.Contains(t, only, `authored call POST pay.internal/charge (mock-13) was never made ("payments hangs")`, "a fault mock is named by its request too")
 	require.NotContains(t, only, "recorded call")
 	require.Contains(t, only, "A re-record keeps an authored mock. If the test no longer makes its call, remove it:\n"+
 		"keploy mock derive --remove checkout::TestCheckoutDeclined/mock-12\n"+
 		"keploy mock derive --remove checkout::TestCheckoutDeclined/mock-13\n"+
-		"If the call changed, derive or generate it again into this test.\n")
+		"If the call changed, derive or generate it again into this test.")
 	require.NotContains(t, only, "re-record it", "a re-record keeps the authored mocks, so it cannot clear this test")
-	require.Contains(t, only, "keploy mock quarantine checkout::TestCheckoutDeclined --reason")
+	require.NotContains(t, only, "quarantine")
 
-	mixed := evidenceReason("checkout::TestCheckoutDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-12", "mock-2"}}, mocks, time.Time{}, nil, scopeSet{})
+	mixed := evidenceReason("checkout::TestCheckoutDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-12", "mock-2"}}, mocks, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, mixed, "recorded call GET pay.internal/rates (mock-2) was never made")
-	require.Contains(t, mixed, "re-record it: keploy mock record", "a recorded call never made is still re-recorded")
+	require.NotContains(t, mixed, "re-record it", "a failed test's reason states what keploy saw")
 	require.Contains(t, mixed, "\nkeploy mock derive --remove checkout::TestCheckoutDeclined/mock-12\nIf the call changed")
 	require.NotContains(t, mixed, "derive --remove checkout::TestCheckoutDeclined/mock-2", "a recorded mock is not authored")
 
 	missed := evidenceReason("checkout::TestCheckoutDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-12"},
-		Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /charge", Destination: "pay.internal"}}}, mocks, time.Time{}, nil, scopeSet{})
-	require.Contains(t, missed, "re-record it", "a call with no answer is re-recorded, whatever else the test left unmade")
+		Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /charge", Destination: "pay.internal"}}}, mocks, time.Time{}, nil, scopeSet{}, "")
+	require.NotContains(t, missed, "re-record it", "a failed test's reason states what keploy saw")
 	require.Contains(t, missed, "keploy mock derive --remove checkout::TestCheckoutDeclined/mock-12")
 
-	plain := evidenceReason("t", &models.ScopeEvidence{Unconsumed: []string{"mock-2"}}, mocks, time.Time{}, nil, scopeSet{})
+	plain := evidenceReason("t", &models.ScopeEvidence{Unconsumed: []string{"mock-2"}}, mocks, time.Time{}, nil, scopeSet{}, "")
 	require.NotContains(t, plain, "authored")
 	require.NotContains(t, plain, "derive")
 
@@ -3444,7 +3480,7 @@ func TestANeverMadeAuthoredMockIsGivenItsRemoveCommand(t *testing.T) {
 	unexplained := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{
 		HTTPReq:  &models.HTTPReq{Method: "POST", URL: "http://pay.internal/charge"},
 		Authored: &models.Authored{How: models.AuthoredGenerated}}}
-	bare := evidenceReason("t", &models.ScopeEvidence{Unconsumed: []string{"mock-14"}}, map[string]*models.Mock{"mock-14": unexplained}, time.Time{}, nil, scopeSet{})
+	bare := evidenceReason("t", &models.ScopeEvidence{Unconsumed: []string{"mock-14"}}, map[string]*models.Mock{"mock-14": unexplained}, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, bare, "authored call POST pay.internal/charge (mock-14) was never made.")
 	require.NotContains(t, bare, `("")`)
 
@@ -3457,7 +3493,7 @@ func TestANeverMadeAuthoredMockIsGivenItsRemoveCommand(t *testing.T) {
 		Authored: &models.Authored{How: models.AuthoredDerived, Reason: "card declined"}}}
 	lazy.LeavePayloadOnDisk(noPayloadSource{}, models.PayloadAt{Name: "mock-15"})
 	require.Nil(t, lazy.Spec.Authored, "the row needs a mock whose authored block is on disk")
-	onDisk := evidenceReason("t", &models.ScopeEvidence{Unconsumed: []string{"mock-15"}}, map[string]*models.Mock{"mock-15": lazy}, time.Time{}, nil, scopeSet{})
+	onDisk := evidenceReason("t", &models.ScopeEvidence{Unconsumed: []string{"mock-15"}}, map[string]*models.Mock{"mock-15": lazy}, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, onDisk, "authored call ")
 	require.Contains(t, onDisk, "keploy mock derive --remove t/mock-15")
 	require.NotContains(t, onDisk, "re-record it")
@@ -3465,9 +3501,9 @@ func TestANeverMadeAuthoredMockIsGivenItsRemoveCommand(t *testing.T) {
 }
 
 // The commands a failed test's reason names act on the set the replay
-// serves: each remove line of an authored mock the test never called, and
-// the quarantine line, end in the flags the replay's gate named the set
-// with, each quoted for a shell. None, and they carry no flags.
+// serves: each remove line of an authored mock the test never called ends
+// in the flags the replay's gate named the set with, each quoted for a
+// shell. None, and they carry no flags.
 func TestAFailedTestsCommandsCarryTheSetsFlags(t *testing.T) {
 	authored := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{
 		HTTPReq:  &models.HTTPReq{Method: "POST", URL: "http://pay.internal/charge"},
@@ -3477,39 +3513,39 @@ func TestAFailedTestsCommandsCarryTheSetsFlags(t *testing.T) {
 	flags := []string{"--local", "--name", "checkout", "--path", "/srv/my app"}
 	const named = ` --local --name checkout --path '/srv/my app'`
 
-	only := evidenceReason("checkout::TestDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-12"}}, mocks, time.Time{}, nil, scopeSet{flags: flags})
+	only := evidenceReason("checkout::TestDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-12"}}, mocks, time.Time{}, nil, scopeSet{flags: flags}, "")
 	require.Contains(t, only, "remove it:\nkeploy mock derive --remove checkout::TestDeclined/mock-12"+named+"\nIf the call changed")
-	require.Equal(t, `If it is flaky, not broken: keploy mock quarantine checkout::TestDeclined --reason "<why>"`+named, lastLine(only))
 
-	mixed := evidenceReason("checkout::TestDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-12", "mock-2"}}, mocks, time.Time{}, nil, scopeSet{flags: flags})
+	mixed := evidenceReason("checkout::TestDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-12", "mock-2"}}, mocks, time.Time{}, nil, scopeSet{flags: flags}, "")
 	require.Contains(t, mixed, "\nkeploy mock derive --remove checkout::TestDeclined/mock-12"+named+"\nIf the call changed")
-	require.Equal(t, `If it is flaky, not broken: keploy mock quarantine checkout::TestDeclined --reason "<why>"`+named, lastLine(mixed))
 
-	none := evidenceReason("checkout::TestDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-12"}}, mocks, time.Time{}, nil, scopeSet{})
+	none := evidenceReason("checkout::TestDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-12"}}, mocks, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, none, "\nkeploy mock derive --remove checkout::TestDeclined/mock-12\nIf the call changed")
-	require.Equal(t, `If it is flaky, not broken: keploy mock quarantine checkout::TestDeclined --reason "<why>"`, lastLine(none))
+
+	// An ID a shell would split is quoted in the command.
+	split := evidenceReason("tests/a.py::test_x[1-2] y", &models.ScopeEvidence{Unconsumed: []string{"mock-12"}}, mocks, time.Time{}, nil, scopeSet{}, "")
+	require.Contains(t, split, "keploy mock derive --remove 'tests/a.py::test_x[1-2] y/mock-12'")
+	require.Equal(t, "orders::TestA", shellQuote("orders::TestA"))
 
 	// A set of Keploy Cloud's recordings: keploy mock derive refuses it, so
-	// no remove (or derive-again) command is named, the reason says why,
-	// and the quarantine line carries the set's flags.
+	// no remove (or derive-again) command is named, and the reason says why.
 	cloud := scopeSet{flags: []string{"--name", "checkout", "--branch", "feat x"}, cloud: true}
-	const cloudNamed = ` --name checkout --branch 'feat x'`
 	for _, unmade := range [][]string{{"mock-12"}, {"mock-12", "mock-2"}} {
-		r := evidenceReason("checkout::TestDeclined", &models.ScopeEvidence{Unconsumed: unmade}, mocks, time.Time{}, nil, cloud)
+		r := evidenceReason("checkout::TestDeclined", &models.ScopeEvidence{Unconsumed: unmade}, mocks, time.Time{}, nil, cloud, "")
 		require.NotContains(t, r, "derive --remove", unmade)
 		require.NotContains(t, r, "derive or generate it again", unmade)
 		require.Contains(t, r, "authored call POST pay.internal/charge (mock-12) was never made", unmade)
 		require.Contains(t, r, "A re-record keeps an authored mock, and keploy mock derive takes one out only of a set on disk, not of Keploy Cloud's recordings.", unmade)
-		require.Equal(t, `If it is flaky, not broken: keploy mock quarantine checkout::TestDeclined --reason "<why>"`+cloudNamed, lastLine(r), unmade)
+		require.NotContains(t, r, "quarantine", unmade)
 	}
 }
 
 // Each command a failed test's reason names is read by a shell, pasted as
 // printed, as exactly its words: the set's last flag value is the set's
 // name, with no period, semicolon or other punctuation of the sentence
-// around it. Before, the quarantine command ended its sentence's period
-// ("--name t2-go." named set "t2-go."), and the remove commands were joined
-// by "; " and ended the same way.
+// around it. Before, the remove commands were joined by "; " and ended the
+// sentence's period ("--name t2-go." named set "t2-go."). A reason states
+// what keploy saw, so the only command it names is an authored mock's remove.
 func TestAFailedTestsCommandsParseAsPrinted(t *testing.T) {
 	authored := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{
 		HTTPReq:  &models.HTTPReq{Method: "POST", URL: "http://pay.internal/charge"},
@@ -3519,8 +3555,6 @@ func TestAFailedTestsCommandsParseAsPrinted(t *testing.T) {
 	const id = "checkout::TestDeclined"
 	flags := []string{"--local", "--path", "/srv/my app", "--branch", "it's", "--name", "t2-go"}
 	cmd := func(words ...string) []string { return append(words, flags...) }
-	record := []string{"keploy", "mock", "record", "-c", "<your command, selecting " + id + ">"}
-	quarantine := cmd("keploy", "mock", "quarantine", id, "--reason", "<why>")
 	remove := func(n string) []string { return cmd("keploy", "mock", "derive", "--remove", id+"/"+n) }
 
 	for _, c := range []struct {
@@ -3530,17 +3564,17 @@ func TestAFailedTestsCommandsParseAsPrinted(t *testing.T) {
 		want [][]string
 	}{
 		{"authored mocks only", &models.ScopeEvidence{Unconsumed: []string{"mock-12", "mock-13"}}, scopeSet{flags: flags},
-			[][]string{remove("mock-12"), remove("mock-13"), quarantine}},
+			[][]string{remove("mock-12"), remove("mock-13")}},
 		{"authored and recorded", &models.ScopeEvidence{Unconsumed: []string{"mock-12", "mock-2"}}, scopeSet{flags: flags},
-			[][]string{record, remove("mock-12"), quarantine}},
+			[][]string{remove("mock-12")}},
 		{"a call with no answer", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /charge", Destination: "pay.internal"}}}, scopeSet{flags: flags},
-			[][]string{record, quarantine}},
+			nil},
 		{"Keploy Cloud's set", &models.ScopeEvidence{Unconsumed: []string{"mock-12"}}, scopeSet{flags: flags, cloud: true},
-			[][]string{quarantine}},
+			nil},
 		{"no set named", &models.ScopeEvidence{Unconsumed: []string{"mock-12", "mock-2"}}, scopeSet{},
-			[][]string{record, {"keploy", "mock", "derive", "--remove", id + "/mock-12"}, {"keploy", "mock", "quarantine", id, "--reason", "<why>"}}},
+			[][]string{{"keploy", "mock", "derive", "--remove", id + "/mock-12"}}},
 	} {
-		r := evidenceReason(id, c.ev, mocks, time.Time{}, nil, c.set)
+		r := evidenceReason(id, c.ev, mocks, time.Time{}, nil, c.set, "")
 		require.Equal(t, c.want, commandsIn(t, r), "%s:\n%s", c.name, r)
 
 		// What keploy could not judge, said after the reason, goes on a
@@ -3554,11 +3588,11 @@ func TestAFailedTestsCommandsParseAsPrinted(t *testing.T) {
 
 // A test keploy saw miss a call, beside a call over a Unix socket that
 // keploy cannot capture, stays failed, and its reason says the call it could
-// not judge on a line of its own: the quarantine command keeps its words.
+// not judge on a line of its own, and names no command: it states what keploy saw.
 func TestAFailedTestsCommandsKeepTheirWordsBesideALossNotJudged(t *testing.T) {
 	a, p := wireAgent(t, models.MODE_TEST)
 	a.Hooks = unixHooks{losses: models.CaptureLosses{{Kind: models.CaptureLossUnixSocket, Count: 1, What: "/var/run/postgresql/.s.PGSQL.5432"}}}
-	require.NoError(t, a.SetScopeSkips(context.Background(), nil, nil, []string{"--local", "--name", "t2-go"}, false))
+	require.NoError(t, a.SetScopeSkips(context.Background(), nil, nil, []string{"--local", "--name", "t2-go"}, false, ""))
 	claimSelf(t, a)
 	ctx := context.Background()
 	_, serr := a.ProvenBegin(ctx, begin("TestA"))
@@ -3569,10 +3603,7 @@ func TestAFailedTestsCommandsKeepTheirWordsBesideALossNotJudged(t *testing.T) {
 	require.Equal(t, models.ScopeActionFail, e.Action)
 	r := windowOf(t, a, "o::TestA").Evidence.Reason
 	require.Contains(t, r, "\nAlso not judged: ", r)
-	require.Equal(t, [][]string{
-		{"keploy", "mock", "record", "-c", "<your command, selecting o::TestA>"},
-		{"keploy", "mock", "quarantine", "o::TestA", "--reason", "<why>", "--local", "--name", "t2-go"},
-	}, commandsIn(t, r), r)
+	require.Empty(t, commandsIn(t, r), r)
 }
 
 // commandsIn is each keploy mock command in text, as a shell splits it,
@@ -3602,19 +3633,19 @@ func commandsIn(t *testing.T, text string) [][]string {
 	return out
 }
 
-// lastLine is text's last line.
-func lastLine(text string) string { return text[strings.LastIndexByte(text, '\n')+1:] }
-
 // The flags the replay's gate names its set with (SetScopeSkips) are the
-// agent's own copy, and go into the reason of each test the replay fails:
-// one failed for a call with no answer, and one whose reason is written
-// again with what keploy could not capture. A new session forgets them.
+// agent's own copy, and the report it names goes into the reason of each
+// test the replay fails: one failed for a call with no answer, and one whose
+// reason is written again with what keploy could not capture. A new session
+// forgets both.
 func TestTheReplaysSetFlagsReachEachFailedTestsReason(t *testing.T) {
 	a, p := wireAgent(t, models.MODE_TEST)
 	ctx := context.Background()
 	flags := []string{"--local", "--name", "checkout"}
-	require.NoError(t, a.SetScopeSkips(ctx, nil, nil, flags, false))
+	const report = ".keploy-run/runs/r1/replay.yaml"
+	require.NoError(t, a.SetScopeSkips(ctx, nil, nil, flags, false, report))
 	flags[2] = "other"
+	require.Equal(t, scopeSet{flags: []string{"--local", "--name", "checkout"}}, a.scopeSetFlags(), "the agent keeps its own copy of the flags")
 	claimSelf(t, a)
 	fail := func(name string) string {
 		t.Helper()
@@ -3626,23 +3657,22 @@ func TestTheReplaysSetFlagsReachEachFailedTestsReason(t *testing.T) {
 		require.Equal(t, models.ScopeActionFail, e.Action)
 		return e.Reason
 	}
-	require.Equal(t, `If it is flaky, not broken: keploy mock quarantine o::TestA --reason "<why>" --local --name checkout`, lastLine(fail("TestA")))
+	require.True(t, strings.HasSuffix(fail("TestA"), " Details: "+report), "the reason ends by naming the report")
 
 	a.Hooks = countingHooks{refusals: models.PIDMapRefusals{Excluded: 1}}
 	lost := fail("TestB")
 	require.Contains(t, lost, "excluded_pids", "the reason is written again with the loss")
-	require.Equal(t, `If it is flaky, not broken: keploy mock quarantine o::TestB --reason "<why>" --local --name checkout`, lastLine(lost))
+	require.Contains(t, lost, "Details: "+report)
 
 	require.NoError(t, a.resetSession(ctx))
+	require.Equal(t, scopeSet{}, a.scopeSetFlags(), "the flags belong to the session whose gate named them")
 	claimSelf(t, a)
-	require.Equal(t, `If it is flaky, not broken: keploy mock quarantine o::TestC --reason "<why>"`, lastLine(fail("TestC")), "the flags belong to the session whose gate named them")
+	require.NotContains(t, fail("TestC"), "Details:", "the report belongs to the session whose gate named it")
 	require.Equal(t, scopeSet{}, a.scopeSetFlags(), "a new session forgets the set")
 
-	// A gate that names a set of Keploy Cloud's recordings: its flags end
-	// the quarantine line, and the agent keeps that it is Keploy Cloud's.
-	require.NoError(t, a.SetScopeSkips(ctx, nil, nil, []string{"--name", "checkout", "--app", "pay"}, true))
+	// A gate that names a set of Keploy Cloud's recordings: the agent keeps that it is Keploy Cloud's.
+	require.NoError(t, a.SetScopeSkips(ctx, nil, nil, []string{"--name", "checkout", "--app", "pay"}, true, ""))
 	require.Equal(t, scopeSet{flags: []string{"--name", "checkout", "--app", "pay"}, cloud: true}, a.scopeSetFlags())
-	require.Equal(t, `If it is flaky, not broken: keploy mock quarantine o::TestD --reason "<why>" --name checkout --app pay`, lastLine(fail("TestD")))
 }
 
 // noPayloadSource is a PayloadSource that reads nothing back.

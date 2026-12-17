@@ -1339,7 +1339,7 @@ func (ys *MockYaml) writeMockDoc(ctx context.Context, mockPath, mockFileName str
 		// chance: skip it here and the whole test set loses its provenance
 		// comment, because every later InsertMock sees a file that exists.
 		if isFileEmpty {
-			if version := utils.GetVersionAsComment(); version != "" {
+			if version := utils.FileHead(utils.MocksAbout); version != "" {
 				if _, err := writer.WriteString(version); err != nil {
 					return fmt.Errorf("failed to write version comment: %w", err)
 				}
