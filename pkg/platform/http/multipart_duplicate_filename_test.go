@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
@@ -18,11 +19,23 @@ import (
 
 func TestMultipartDuplicateFilenameSlotLinking(t *testing.T) {
 	tests := []struct {
+		failFirst bool
+		extra     bool
 		name      string
 		form      []models.FormData
 		fileBytes []string
 		wantBytes [][]string
 	}{
+		{
+			name: "first write fails", failFirst: true,
+			form:      []models.FormData{{Key: "upload", FileNames: []string{"upload.txt", "upload.txt"}, Paths: []string{"/agent/first", "/agent/second"}}},
+			fileBytes: []string{"first", "second"}, wantBytes: [][]string{{"", "second"}},
+		},
+		{
+			name: "extra unmatched binary part", extra: true,
+			form:      []models.FormData{{Key: "upload", FileNames: []string{"upload.txt"}, Paths: []string{"/agent/first"}}},
+			fileBytes: []string{"first", "extra"}, wantBytes: [][]string{{"first"}},
+		},
 		{
 			name: "distinct fields",
 			form: []models.FormData{
@@ -60,6 +73,8 @@ func TestMultipartDuplicateFilenameSlotLinking(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			t.Setenv("TMPDIR", tempDir)
 			var body bytes.Buffer
 			mw := multipart.NewWriter(&body)
 
@@ -94,7 +109,21 @@ func TestMultipartDuplicateFilenameSlotLinking(t *testing.T) {
 				t.Fatalf("close multipart body: %v", err)
 			}
 
-			res := &http.Response{Body: io.NopCloser(bytes.NewReader(body.Bytes()))}
+			var stream io.Reader = bytes.NewReader(body.Bytes())
+			if tt.failFirst {
+				// Restore the writable directory only when the second part is read.
+				t.Setenv("TMPDIR", filepath.Join(tempDir, "missing"))
+				marker := []byte("--" + mw.Boundary())
+				positions := bytes.SplitN(body.Bytes(), marker, 4)
+				if len(positions) != 4 {
+					t.Fatal("missing second file boundary")
+				}
+				split := len(positions[0]) + len(marker) + len(positions[1]) + len(marker) + len(positions[2])
+				stream = io.MultiReader(bytes.NewReader(body.Bytes()[:split]), &multipartRestoreReader{
+					Reader: bytes.NewReader(body.Bytes()[split:]), restore: func() { t.Setenv("TMPDIR", tempDir) },
+				})
+			}
+			res := &http.Response{Body: io.NopCloser(stream)}
 			tcChan := make(chan *models.TestCase, 1)
 			ended := &atomic.Bool{}
 			agent := &AgentClient{logger: zap.NewNop()}
@@ -115,6 +144,12 @@ func TestMultipartDuplicateFilenameSlotLinking(t *testing.T) {
 					t.Fatalf("field %d got %d paths, want %d", i, len(form.Paths), len(tt.form[i].Paths))
 				}
 				for j, path := range form.Paths {
+					if tt.failFirst && i == 0 && j == 0 {
+						if path != "" || form.Captured[j] != "" {
+							t.Fatalf("failed slot retained path: %+v", form)
+						}
+						continue
+					}
 					t.Cleanup(func(path string) func() {
 						return func() { _ = os.Remove(path) }
 					}(path))
@@ -132,6 +167,28 @@ func TestMultipartDuplicateFilenameSlotLinking(t *testing.T) {
 					}
 				}
 			}
+			entries, err := os.ReadDir(tempDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != len(allPaths) {
+				t.Fatalf("temp files: %d, linked paths: %d", len(entries), len(allPaths))
+			}
+
 		})
 	}
+}
+
+// multipartRestoreReader switches the temp directory synchronously between parts.
+type multipartRestoreReader struct {
+	io.Reader
+	restore func()
+}
+
+func (r *multipartRestoreReader) Read(p []byte) (int, error) {
+	if r.restore != nil {
+		r.restore()
+		r.restore = nil
+	}
+	return r.Reader.Read(p)
 }

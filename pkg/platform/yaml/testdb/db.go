@@ -1536,6 +1536,8 @@ func (ts *TestYaml) TakeFormPartsLeftOut() (parts []models.FormPartLeftOut, more
 	return parts, more
 }
 
+const multipartDupDir = ".dup"
+
 func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName string) error {
 	// 1. Offload large request body (>1MB) to assets directory
 	if len(tc.HTTPReq.Body) > LargeBodyThreshold {
@@ -1665,15 +1667,15 @@ func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName st
 				}
 				baseDestPath := filepath.Join(assetDir, safeFileName)
 				destPath := baseDestPath
-				if len(form.FileNames) > 1 {
-					destPath = filepath.Join(assetDir, strconv.Itoa(j), safeFileName)
+				if len(form.FileNames) > 1 || safeFileName == multipartDupDir {
+					destPath = filepath.Join(assetDir, multipartDupDir, strconv.Itoa(j), safeFileName)
 				}
 				if usedDestinationPaths[destPath] {
 					baseKey := baseDestPath
 					for {
 						index := nextCollisionIndex[baseKey]
 						nextCollisionIndex[baseKey] = index + 1
-						destPath = filepath.Join(assetDir, strconv.Itoa(index), safeFileName)
+						destPath = filepath.Join(assetDir, multipartDupDir, strconv.Itoa(index), safeFileName)
 						if !usedDestinationPaths[destPath] {
 							break
 						}

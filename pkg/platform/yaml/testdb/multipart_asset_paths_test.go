@@ -10,6 +10,28 @@ import (
 )
 
 func TestMultipartDuplicateFilenameAssetPaths(t *testing.T) {
+	for _, name := range []string{"0", ".dup"} {
+		t.Run("reserved directory collision "+name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "keploy")
+			db := NewWithNaming(zap.NewNop(), root, NamingDescriptive)
+			tc := &models.TestCase{HTTPReq: models.HTTPReq{Form: []models.FormData{
+				{Key: "upload", FileNames: []string{name}, Values: []string{"literal"}},
+				{Key: "upload", FileNames: []string{"same.txt", "same.txt"}, Values: []string{"first", "second"}},
+			}}}
+			if err := db.saveAssets("set", tc, "test-1"); err != nil {
+				t.Fatal(err)
+			}
+			base := filepath.Join("set", "assets", "test-1", "upload")
+			literal := filepath.Join(base, name)
+			if name == ".dup" {
+				literal = filepath.Join(base, ".dup", "0", name)
+			}
+			assertMultipartAssetFiles(t, root, []string{"literal", "first", "second"}, []string{
+				literal, filepath.Join(base, ".dup", "0", "same.txt"), filepath.Join(base, ".dup", "1", "same.txt"),
+			})
+		})
+	}
+
 	t.Run("temp files", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "keploy")
 		db := NewWithNaming(zap.NewNop(), root, NamingDescriptive)
@@ -40,8 +62,8 @@ func TestMultipartDuplicateFilenameAssetPaths(t *testing.T) {
 		assertMultipartAssetFiles(t, root,
 			[]string{"first temp content", "second temp content"},
 			[]string{
-				filepath.Join("set", "assets", "test-1", "upload", "0", "upload.txt"),
-				filepath.Join("set", "assets", "test-1", "upload", "1", "upload.txt"),
+				filepath.Join("set", "assets", "test-1", "upload", ".dup", "0", "upload.txt"),
+				filepath.Join("set", "assets", "test-1", "upload", ".dup", "1", "upload.txt"),
 			})
 	})
 
@@ -66,8 +88,8 @@ func TestMultipartDuplicateFilenameAssetPaths(t *testing.T) {
 		assertMultipartAssetFiles(t, root,
 			[]string{"first inline content", "second inline content"},
 			[]string{
-				filepath.Join("set", "assets", "test-1", "upload", "0", "upload.txt"),
-				filepath.Join("set", "assets", "test-1", "upload", "1", "upload.txt"),
+				filepath.Join("set", "assets", "test-1", "upload", ".dup", "0", "upload.txt"),
+				filepath.Join("set", "assets", "test-1", "upload", ".dup", "1", "upload.txt"),
 			})
 	})
 
@@ -128,7 +150,7 @@ func TestMultipartDuplicateFilenameAssetPaths(t *testing.T) {
 			[]string{"first field", "second field"},
 			[]string{
 				filepath.Join("set", "assets", "test-1", "upload", "upload.txt"),
-				filepath.Join("set", "assets", "test-1", "upload", "0", "upload.txt"),
+				filepath.Join("set", "assets", "test-1", "upload", ".dup", "0", "upload.txt"),
 			})
 	})
 }
