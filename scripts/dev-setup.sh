@@ -32,6 +32,16 @@ case "${1:-}" in
 esac
 
 failures=0
+
+# has_cap N: true when capability N is set in $cap_eff (the hex mask
+# from /proc/self/status CapEff). Bash arithmetic is signed 64-bit;
+# capability bits in use here are far below bit 63.
+cap_eff=""
+has_cap() {
+	[ -n "$cap_eff" ] || return 1
+	(( (16#$cap_eff >> $1) & 1 ))
+}
+
 pass() { printf 'PASS %s\n' "$1"; }
 warn() { printf 'WARN %s\n' "$1"; }
 fail() {
@@ -63,9 +73,21 @@ else
 fi
 
 # --- Docker (containerised apps/deps paths only) --------------------
+# Probe with a bounded wait, detecting the timeout tool first: on a
+# host without `timeout` (stock macOS ships none), invoking it would
+# fail with the error swallowed and misreport a missing binary as a
+# dead daemon.
+timeout_cmd=()
+if command -v timeout >/dev/null 2>&1; then
+	timeout_cmd=(timeout 10)
+elif command -v gtimeout >/dev/null 2>&1; then
+	timeout_cmd=(gtimeout 10)
+fi
 if ! command -v docker >/dev/null 2>&1; then
 	warn "docker CLI not found (only needed for Docker-based record/test paths, not unit tests)"
-elif timeout 10 docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
+elif [ "${#timeout_cmd[@]}" -eq 0 ]; then
+	warn "cannot probe the docker daemon (no timeout/gtimeout command found); check manually with: docker info (only needed for Docker-based record/test paths, not unit tests)"
+elif "${timeout_cmd[@]}" docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
 	pass "docker daemon reachable"
 else
 	warn "docker daemon not reachable (only needed for Docker-based record/test paths, not unit tests)"
@@ -85,10 +107,22 @@ Linux)
 	else
 		warn "cgroup v2 not found (v1 layout); memory limits use the env/cgroup-v1 fallbacks (see KEPLOY_MEMORY_LIMIT_BYTES)"
 	fi
+	# Root identity alone does not confer capture privileges: an
+	# ordinary container starts UID 0 with none of the required
+	# capabilities. Probe the effective set — the same rule
+	# `keploy doctor` applies: CAP_SYS_ADMIN, or
+	# CAP_BPF+CAP_PERFMON+CAP_NET_ADMIN.
 	if [ "$(id -u)" = "0" ]; then
-		pass "running as root (native capture privileges satisfied)"
+		cap_eff="$(awk '$1 == "CapEff:" { print $2; exit }' /proc/self/status 2>/dev/null || true)"
+		if [ -z "$cap_eff" ]; then
+			warn "running as root, but effective capabilities could not be verified (/proc/self/status unreadable); native capture needs CAP_SYS_ADMIN or CAP_BPF+CAP_PERFMON+CAP_NET_ADMIN — inside a devcontainer grant them (cap_add) or run privileged"
+		elif has_cap 21 || { has_cap 39 && has_cap 38 && has_cap 12; }; then
+			pass "running as root with the capture capabilities held (CapEff $cap_eff)"
+		else
+			warn "running as root without the capture capabilities (CapEff $cap_eff; need CAP_SYS_ADMIN or CAP_BPF+CAP_PERFMON+CAP_NET_ADMIN); inside a devcontainer grant them (cap_add BPF PERFMON NET_ADMIN) or run privileged"
+		fi
 	else
-		warn "not root: native record needs root or CAP_BPF/CAP_PERFMON (sudo keploy record ...); inside a devcontainer expect eBPF tests to be unavailable without extra caps"
+		warn "not root: native record needs CAP_SYS_ADMIN or CAP_BPF+CAP_PERFMON+CAP_NET_ADMIN held (sudo keploy record ... for root); inside a devcontainer expect eBPF tests to be unavailable without extra caps"
 	fi
 	;;
 *)
