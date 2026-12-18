@@ -1,6 +1,7 @@
 package export
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -120,5 +121,32 @@ func TestConvertRequestBodyOptionsFollowTheRequestContentType(t *testing.T) {
 				t.Errorf("request body options = %#v; want %#v", body.Options, tc.wantOpts)
 			}
 		})
+	}
+}
+
+func TestConvertRequestURLPreservesEscapedPathSegments(t *testing.T) {
+	schema := convertSchema(nil, "", "")
+	schema.Request.URL = "http://example.com/files/a%2Fb"
+	collection := ConvertKeployHTTPToPostmanCollection(zap.NewNop(), schema)
+
+	data, err := json.Marshal(collection)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var item struct {
+		Request struct {
+			URL struct {
+				Path []string
+			}
+		}
+	}
+	if err := json.Unmarshal(data, &item); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{"files", "a%2Fb"}
+	if !reflect.DeepEqual(item.Request.URL.Path, want) {
+		t.Errorf("path = %v, want %v", item.Request.URL.Path, want)
 	}
 }
