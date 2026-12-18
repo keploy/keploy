@@ -23,11 +23,10 @@ command: ""
 templatize:
   testSets: []
 selection:
+  enabled: false
   testMapPath: keploy/test-map.yaml
-  forceFullOnGlobs:
-    - middleware/**
-    - pkg/common/**
-    - config/**
+  manifestPath: ""
+  forceFullOnGlobs: []
 port: 0
 proxyPort: 16789
 incomingProxyPort: %d

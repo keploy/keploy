@@ -1118,14 +1118,21 @@ func (r *Replayer) SetStoreMocksPrelude(p models.StoreMocksPrelude) error {
 func (r *Replayer) Start(ctx context.Context) (err error) {
 
 	r.logger.Debug("Starting Keploy replay... Please wait.")
-	if r.testMap != nil {
-		endpoints, discoverErr := (testmap.ManifestDiscoverer{
-			File: filepath.Join(r.config.Path, "routes.yaml"),
-		}).Discover("")
-		if discoverErr != nil {
-			r.logger.Warn("failed to load route manifest", zap.Error(discoverErr))
-		} else {
-			r.testMap.SetEndpoints(endpoints)
+	if r.testMapEnabled() {
+		defer func() {
+			if err := r.testMap.Write(r.testMapPath()); err != nil {
+				r.logger.Warn("failed to write test map", zap.Error(err))
+			}
+		}()
+		if r.config.Selection.ManifestPath != "" {
+			endpoints, discoverErr := (testmap.ManifestDiscoverer{
+				File: r.config.Selection.ManifestPath,
+			}).Discover("")
+			if discoverErr != nil {
+				r.logger.Warn("failed to load route manifest", zap.Error(discoverErr))
+			} else {
+				r.testMap.SetEndpoints(endpoints)
+			}
 		}
 	}
 	// A run of keploy test is a session of its own: what its log names by a
@@ -2185,6 +2192,10 @@ func (r *Replayer) testMapPath() string {
 	return filepath.Join(r.config.Path, configured)
 }
 
+func (r *Replayer) testMapEnabled() bool {
+	return r.testMap != nil && r.config.Selection.Enabled
+}
+
 // replayRunOutcome decides how a replay run reports itself: the process exit
 // code, and the error Start returns.
 //
@@ -2510,14 +2521,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// The in-process fields kept of this set's results are read back within
 	// this run of it, and only then (inProcessResults).
 	defer r.inProcess.forget(testRunID, testSetID)
-	defer func() {
-		if r.testMap == nil {
-			return
-		}
-		if err := r.testMap.Write(r.testMapPath()); err != nil {
-			r.logger.Warn("failed to write test map", zap.Error(err))
-		}
-	}()
 	// Whether this run of the set is judged is this run's to say: a mark left
 	// by an earlier attempt, or an earlier Start, says nothing about it.
 	r.forgetNotJudged(testSetID)
@@ -4274,7 +4277,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// deferred streaming pass does not run in the recorded order.
 	streamingOutOfOrder := false
 	for _, testCase := range testCases {
-		if r.testMap != nil {
+		if r.testMapEnabled() {
 			r.testMap.Add(testSetID, testCase)
 		}
 		if _, ok := selectedTests[testCase.Name]; !ok && len(selectedTests) != 0 {
