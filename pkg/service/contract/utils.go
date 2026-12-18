@@ -424,9 +424,10 @@ func ExtractURLPath(URL string) (string, string) {
 // GenerateHeader turns a recorded request's headers into OpenAPI parameters.
 //
 // The names are sorted because ranging over the map would emit them in Go's
-// random iteration order: the same recording produced a different document on
-// every run, which shows up as a spurious diff in the generated contract and
-// breaks snapshot comparisons.
+// random iteration order, so the header parameters changed order between runs.
+// This makes only the header order stable: path and query parameters are still
+// emitted in map order (see #5514), and OperationID comes from
+// generateUniqueID(), so the full document can differ for other reasons.
 func GenerateHeader(header map[string]string) []models.Parameter {
 	names := make([]string, 0, len(header))
 	for name := range header {
