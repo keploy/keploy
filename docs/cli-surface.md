@@ -57,11 +57,14 @@ start turns off only the second half: a non-canonical, non-empty tag
 is then kept per-test. A mock with no type tag at all stays
 session-tier either way, so strict-window mode alone does not make it
 checkable. `test.strictMockWindow: true` turns off neither half at
-disk-load time. A mock whose recorder stated a lifetime
-is kept as stated, including a stated per-test lifetime, and that
-mock can be checked. A metadata tag alone does not. Mongo, Redis, and
-gRPC-style kinds are outside that fallback, so their per-test mocks
-can be checked too.
+disk-load time. A mock whose HTTP, HTTP/2, or MySQL recorder stated a
+lifetime is kept as stated, including a stated per-test lifetime, and
+that mock can be checked. A metadata tag alone does not. The Generic
+recorder states a per-test lifetime for later exchanges too, but
+serving does not read it: Generic keeps its `type=config` session
+classification, so a stated per-test Generic mock is not checkable
+this way either. Mongo, Redis, and the other gRPC-style kinds are
+outside that fallback, so their per-test mocks can be checked too.
 
 Set-wide, it does not run for `--base-path`, for `--disable-mapping`,
 or for a test set with no usable `mappings.yaml`. Every test in that

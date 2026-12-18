@@ -257,7 +257,9 @@ The container memory limit in bytes, injected by the deployment
 cgroup files, so a `hostPID` pod whose `/proc/self/cgroup` resolves to
 the root cgroup still reads its authoritative limit (the budget source
 is reported as `env-memory-limit`). It feeds the mock budget's
-effective limit: `min(70% of limit, limit − 512 MiB)`.
+effective limit: for limits over 512 MiB, `min(70% of limit,
+limit − 512 MiB)`; at or below 512 MiB, 70% of the limit (nothing is
+subtracted).
 
 Only a positive decimal byte count counts. Unset, empty, `max`, zero
 or negative, unparsable, or at or over 4 PiB (`1<<52`, where a cgroup
@@ -270,7 +272,9 @@ or `keploy.yml` key sets it.
 Overrides the mock residency budget B in the agent
 (`pkg/agent/proxy/mock_budget.go`). Default B is 30% of the effective
 `GOMEMLIMIT` (explicit `GOMEMLIMIT` if set, clamped to the
-cgroup-derived limit above, else a 1 GiB default).
+cgroup-derived limit above; with no limit source at all, a 1 GiB
+container default derives a 512 MiB effective limit, so the default
+B is 153.6 MiB).
 
 | Value | Effect |
 |---|---|
@@ -296,9 +300,13 @@ history instead of the CLI re-sending that map on every test case
 (`pkg/service/replay/replay.go`). Any other value leaves the default,
 which is off.
 
-Once an agent has been replaced mid-run, or a retry has rewound the
-CLI's map, the flag stops applying for the rest of that run: the CLI's
-map is the only complete record, and keploy sends that instead.
+If the agent is replaced mid-run, the flag stops applying for the
+rest of the run: the CLI's map is the only complete record, and keploy
+sends that instead. A retry that rewound the CLI's map stops it only
+within that test set (the agent's own history is not rewound, so it
+would filter against the previous cycle): once the next test set's
+`MockOutgoing` has been answered, the agent's per-set history has been
+reset and agent-owned history resumes.
 
 ### `KEPLOY_CARRY_OVER_CAP_MIB` — positive integer, MiB
 
