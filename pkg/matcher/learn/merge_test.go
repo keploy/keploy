@@ -421,3 +421,28 @@ func TestMergeVariableNeverPromotesDeclared(t *testing.T) {
 		t.Fatalf("MergeVariable(declared, declared) lost Source: %+v", bothDecl)
 	}
 }
+
+// A Mongo insert can establish a minted variable at its bind while a later
+// merge contributes only a use. The minted shape belongs to the bind and must
+// survive that merge so replay can enforce the declared form on the value.
+func TestMergeVariableKeepsMintedShapeWithItsBind(t *testing.T) {
+	minted := &models.MintedShape{
+		Rule:       "service-account-id",
+		MintedForm: models.MintedForm{MinLen: 32, MaxLen: 32},
+	}
+	learnedUse := models.MockVariable{Recorded: "a1b2", Use: []string{"body.filter._id"}}
+	mintedBind := models.MockVariable{Recorded: "a1b2", Bind: "body.docs[0]._id", Minted: minted}
+
+	got := MergeVariable(learnedUse, mintedBind)
+	if got.Bind != mintedBind.Bind || got.Minted == nil || *got.Minted != *minted {
+		t.Fatalf("MergeVariable lost the minted bind metadata: %+v", got)
+	}
+	if got.Use[0] != learnedUse.Use[0] {
+		t.Fatalf("MergeVariable lost the later use: %+v", got)
+	}
+
+	got.Minted.MinLen = 99
+	if minted.MinLen == 99 || mintedBind.Minted.MinLen == 99 {
+		t.Fatal("MergeVariable shares the minted shape with an input")
+	}
+}

@@ -213,6 +213,12 @@ func MergeVariable(a, b models.MockVariable) models.MockVariable {
 	}
 	if a.Bind == "" {
 		a.Bind, a.Clock = b.Bind, append([]models.ClockRead(nil), b.Clock...)
+		if b.Minted == nil {
+			a.Minted = nil
+		} else {
+			minted := *b.Minted
+			a.Minted = &minted
+		}
 	} else if b.Bind != "" && len(b.Clock) == 0 {
 		a.Clock = nil
 	}
