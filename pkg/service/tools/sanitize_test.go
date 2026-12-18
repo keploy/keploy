@@ -12,7 +12,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/platform/yaml/testdb"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
@@ -179,12 +181,16 @@ spec:
 		require.NoError(t, os.WriteFile(filepath.Join(testsDir, "test-1.yaml"), []byte(file1Content), 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(testsDir, "test-2.yaml"), []byte(file2Content), 0o644))
 
-		// Cancel on the 2nd loop check (when test-1 is done, before test-2 starts)
-		ctx := newCancelOnNthCheckContext(2)
-		tools := &Tools{logger: zap.NewNop()}
+		// One set check, then cancel before the second file.
+		ctx := newCancelOnNthCheckContext(3)
+		tools := &Tools{logger: zap.NewNop(), testDB: testdb.New(zap.NewNop(), tmpDir), config: &config.Config{Path: tmpDir}}
 
-		err := tools.SanitizeTestSetDir(ctx, setDir)
+		err := tools.Sanitize(ctx)
 		require.ErrorIs(t, err, context.Canceled)
+		assert.Contains(t, err.Error(), "1 test file(s) could not be sanitized")
+		assert.Contains(t, err.Error(), filepath.Join(testsDir, "test-2.yaml"))
+		assert.Contains(t, err.Error(), "keploy normalize")
+		require.ErrorContains(t, tools.Sanitize(context.Background()), "incomplete sanitization")
 
 		// test-1.yaml must be rewritten with placeholders (no raw secret)
 		out1, err := os.ReadFile(filepath.Join(testsDir, "test-1.yaml"))
@@ -213,6 +219,14 @@ spec:
 			}
 		}
 		assert.True(t, found, "secret.yaml must contain the exact original secret value %q, got: %v", secretToken, secrets)
+		done, err := tools.DesanitizeTestSet("test-set-0", tmpDir)
+		require.NoError(t, err)
+		require.True(t, done)
+		_, err = os.Stat(filepath.Join(setDir, sanitizeIncompleteFile))
+		require.ErrorIs(t, err, os.ErrNotExist)
+		require.NoError(t, tools.Sanitize(context.Background()))
+		require.NoError(t, tools.Sanitize(context.Background()))
+
 	})
 
 	t.Run("cancelling before any file is sanitized does not create secret.yaml", func(t *testing.T) {

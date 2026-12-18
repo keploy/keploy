@@ -56,6 +56,7 @@ func (t *Tools) Sanitize(ctx context.Context) error {
 	}
 
 	var failed []string
+	var failures []error
 	for _, testSetID := range testSets {
 		// Check for context cancellation
 		select {
@@ -79,6 +80,16 @@ func (t *Tools) Sanitize(ctx context.Context) error {
 			zap.String("testSetID", testSetID),
 			zap.String("dir", testSetDir))
 
+		if set, err := openTestSet(testSetDir); err == nil {
+			_, markerErr := set.Lstat(sanitizeIncompleteFile)
+			_ = set.Close()
+			if !errors.Is(markerErr, fs.ErrNotExist) {
+				failed = append(failed, testSetID)
+				failures = append(failures, fmt.Errorf("%s has incomplete sanitization; run `keploy normalize` before sanitizing again", testSetID))
+				continue
+			}
+		}
+
 		// if secret.yaml exists in the testSetDir then skip sanitization
 		if hasSecretsFile(testSetDir) {
 			t.logger.Info("secret.yaml found in the test set directory, skipping sanitization",
@@ -93,6 +104,7 @@ func (t *Tools) Sanitize(ctx context.Context) error {
 				zap.String("dir", testSetDir),
 				zap.Error(err))
 			failed = append(failed, testSetID)
+			failures = append(failures, err)
 			continue
 		}
 	}
@@ -101,7 +113,7 @@ func (t *Tools) Sanitize(ctx context.Context) error {
 	// The others were sanitized; these were not, or not entirely, and their
 	// tests may still hold secrets. That is a failed run, not a logged aside.
 	if len(failed) > 0 {
-		return fmt.Errorf("test set(s) %s were not entirely sanitized and may still hold secrets", strings.Join(failed, ", "))
+		return errors.Join(append(failures, fmt.Errorf("test set(s) %s were not entirely sanitized and may still hold secrets", strings.Join(failed, ", ")))...)
 	}
 	return nil
 }
@@ -197,7 +209,12 @@ func (t *Tools) sanitizeTestSetDir(ctx context.Context, testSetDir string) (retE
 		if len(aggSecrets) == 0 {
 			return
 		}
-		if err := WriteSecretsYAML(secretPath, aggSecrets); err != nil {
+		if retErr != nil {
+			if err := writeTestSetFile(set, sanitizeIncompleteFile, []byte("Run keploy normalize before sanitizing again.\n"), secretsFileMode, true); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("mark incomplete sanitization: %w", err))
+			}
+		}
+		if err := writeSecretsIn(set, secretsFile, aggSecrets); err != nil {
 			retErr = errors.Join(retErr, fmt.Errorf("write secret.yaml: %w", err))
 			return
 		}
@@ -221,13 +238,18 @@ func (t *Tools) sanitizeTestSetDir(ctx context.Context, testSetDir string) (retE
 		return nil
 	}
 
-	for _, name := range files {
-		// Check for context cancellation
+	for i, name := range files {
 		select {
 		case <-ctx.Done():
 			t.logger.Info("File sanitization cancelled by context")
-			return ctx.Err()
+			for _, remaining := range files[i:] {
+				unsanitized = append(unsanitized, filepath.Join(testSetDir, "tests", remaining))
+			}
+			retErr = ctx.Err()
 		default:
+		}
+		if retErr != nil {
+			break
 		}
 
 		f := filepath.Join(testSetDir, "tests", name)
@@ -243,7 +265,7 @@ func (t *Tools) sanitizeTestSetDir(ctx context.Context, testSetDir string) (retE
 
 	if len(unsanitized) > 0 {
 		// A rerun skips a test set that has a secret.yaml, so say how to finish.
-		return fmt.Errorf("%d test file(s) could not be sanitized and may still hold secrets: %s; to finish, run `keploy normalize` to restore the test set, fix those files, then sanitize it again", len(unsanitized), strings.Join(unsanitized, ", "))
+		return errors.Join(retErr, fmt.Errorf("%d test file(s) could not be sanitized and may still hold secrets: %s; to finish, run `keploy normalize` to restore the test set, fix those files, then sanitize it again", len(unsanitized), strings.Join(unsanitized, ", ")))
 	}
 	return nil
 }
@@ -1022,6 +1044,8 @@ func writeSecretsIn(dir *os.Root, name string, secrets map[string]string) error 
 // secretsFile is the name of a sanitized test set's secret.yaml.
 const secretsFile = "secret.yaml"
 
+const sanitizeIncompleteFile = ".sanitize-incomplete"
+
 // secretsFileMode is secret.yaml's: it holds the secrets taken out of the
 // tests, so only its owner reads it. It used to be written 0777, which a
 // usual umask makes 0755: every user on the host could read them.
@@ -1466,6 +1490,11 @@ func (t *Tools) desanitizeTestSet(testSetID string, path string) (bool, error) {
 		if err != nil {
 			return false, fmt.Errorf("failed to desanitize file %s: %w", f, err)
 		}
+	}
+
+	// Clear the partial-run marker only after every test was restored.
+	if err := set.Remove(sanitizeIncompleteFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("remove incomplete sanitization marker: %w", err)
 	}
 
 	// Remove secret.yaml after desanitization
