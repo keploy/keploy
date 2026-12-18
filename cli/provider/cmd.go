@@ -2888,7 +2888,7 @@ func (c *CmdConfigurator) CreateConfigFile(ctx context.Context, defaultCfg confi
 	}
 
 	// Ensure the config directory exists before creating the file
-	if err := os.MkdirAll(c.cfg.ConfigPath, os.ModePerm); err != nil {
+	if err := utils.MkdirAllForUser(c.logger, c.cfg.ConfigPath, 0o755); err != nil {
 		errMsg := fmt.Sprintf("failed to create config directory: %v", err)
 		utils.LogError(c.logger, err, errMsg)
 		return errors.New(errMsg)

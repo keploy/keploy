@@ -440,6 +440,11 @@ func SetupCaCertEnvWithOptions(ctx context.Context, logger *zap.Logger, certPEM 
 				zap.Error(err))
 		}
 	}
+	if err := run.publish(); err != nil {
+		_ = run.remove()
+		utils.LogError(logger, err, "Failed to publish this run's CA directory in the tmp folder")
+		return err
+	}
 	return nil
 }
 
@@ -512,11 +517,6 @@ func setupJavaTrustStoreEnvAt(logger *zap.Logger, certPEM []byte, jksPath string
 
 	if err := generateTrustStore(mergedPath, jksPath, decodeFirstCertDER(certPEM)); err != nil {
 		return fmt.Errorf("failed to build the Java truststore: %w", err)
-	}
-	// Readable by the app, which may run as the same user; the store contains
-	// only public certificates, no secrets.
-	if err := os.Chmod(jksPath, 0644); err != nil {
-		logger.Debug("could not chmod the Java truststore", zap.String("path", jksPath), zap.Error(err))
 	}
 
 	// The JVM splits JAVA_TOOL_OPTIONS on whitespace with no quoting, so a store
@@ -1096,8 +1096,15 @@ func forEachPEMCertificate(data []byte, fn func(der []byte)) {
 }
 
 func setupSharedVolume(ctx context.Context, logger *zap.Logger, exportPath string, ca *caState) error {
-	if err := os.MkdirAll(exportPath, 0755); err != nil {
+	if err := os.MkdirAll(exportPath, 0o755); err != nil {
 		return fmt.Errorf("failed to create export dir: %w", err)
+	}
+	// Explicit fchmod on an owned directory fd so non-root app containers
+	// mounting exportPath :ro can traverse it even if the agent runs under
+	// a restrictive umask (e.g. 0077), while still allowing a same-owner
+	// symlink export path and refusing foreign-owned symlinks or dirs.
+	if err := chmodExportDir(exportPath, 0o755); err != nil {
+		return fmt.Errorf("failed to chmod export dir: %w", err)
 	}
 
 	// Load the trust roots the apps need besides keploy's CA: the operator's
@@ -1126,7 +1133,7 @@ func setupSharedVolume(ctx context.Context, logger *zap.Logger, exportPath strin
 	merged := mergeCABundle(systemBundle, ca.certPEM)
 
 	crtPath := filepath.Join(exportPath, "ca.crt")
-	if err := os.WriteFile(crtPath, merged, 0644); err != nil {
+	if err := writePublicCertFileAtomically(crtPath, merged); err != nil {
 		return fmt.Errorf("failed to write ca.crt to shared volume: %w", err)
 	}
 
@@ -1137,7 +1144,7 @@ func setupSharedVolume(ctx context.Context, logger *zap.Logger, exportPath strin
 	// would double-trust the system roots (harmless but wasteful); pointing
 	// it at keploy-ca.crt is the minimal correct input.
 	keployOnlyPath := filepath.Join(exportPath, "keploy-ca.crt")
-	if err := os.WriteFile(keployOnlyPath, ca.certPEM, 0644); err != nil {
+	if err := writePublicCertFileAtomically(keployOnlyPath, ca.certPEM); err != nil {
 		return fmt.Errorf("failed to write keploy-ca.crt to shared volume: %w", err)
 	}
 
@@ -1189,6 +1196,40 @@ func setupSharedVolume(ctx context.Context, logger *zap.Logger, exportPath strin
 	// return early without signalling — readiness stays unlatched so
 	// operators can restart the agent with fixed config.
 	markCAReady()
+	return nil
+}
+
+// writePublicCertFileAtomically stages public certificate data in a 0600 temp
+// file beside destPath, sets explicit 0644 on the open descriptor, closes it,
+// and atomically renames it into place. The destination never exists with
+// group/other write bits (even under umask 0), stays 0644 under restrictive
+// umasks (e.g. 0077), and never follows a pre-existing symlink.
+func writePublicCertFileAtomically(destPath string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(destPath), "."+filepath.Base(destPath)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temporary public cert file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		return fmt.Errorf("failed to write public cert file: %w", err)
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		return fmt.Errorf("failed to chmod public cert file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("failed to close public cert file: %w", err)
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return fmt.Errorf("failed to publish public cert file: %w", err)
+	}
+	cleanup = false
 	return nil
 }
 
@@ -1386,10 +1427,12 @@ func setupNativeForApp(ctx context.Context, logger *zap.Logger, ca *caState, _ c
 		caPath := filepath.Join(path, certFileName)
 		finalCAPath = caPath // Keep one valid path for env vars
 
-		// Write the cert with explicit 0644 (NOT os.Create's 0666, which under
-		// keploy's process-wide umask 0 left a world-WRITABLE anchor any local
-		// user could swap). O_TRUNC so a stale same-name file is overwritten.
-		fs, err := os.OpenFile(caPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+		// Write the cert with explicit 0644 (never group- or world-writable
+		// under a zero umask), then chmod on the open descriptor so a
+		// restrictive umask (e.g. 0077) cannot strip group/other read bits
+		// needed by non-root apps. O_TRUNC so a stale same-name file is
+		// overwritten.
+		fs, err := os.OpenFile(caPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 		if err != nil {
 			utils.LogError(logger, err, "Failed to create path for ca certificate", zap.Any("root store path", path))
 			return err
@@ -1397,6 +1440,11 @@ func setupNativeForApp(ctx context.Context, logger *zap.Logger, ca *caState, _ c
 		if _, err = fs.Write(ca.certPEM); err != nil {
 			fs.Close()
 			utils.LogError(logger, err, "Failed to write custom ca certificate", zap.Any("root store path", path))
+			return err
+		}
+		if err = fs.Chmod(0o644); err != nil {
+			_ = fs.Close()
+			utils.LogError(logger, err, "Failed to chmod custom ca certificate", zap.Any("root store path", path))
 			return err
 		}
 		fs.Close()
@@ -1734,17 +1782,38 @@ func generateTrustStore(certPath, jksPath string, keployDER []byte) error {
 		return fmt.Errorf("no CERTIFICATE PEM blocks found in %s", certPath)
 	}
 
-	f, err := os.Create(jksPath)
+	tmp, err := os.CreateTemp(filepath.Dir(jksPath), "."+filepath.Base(jksPath)+".tmp-*")
 	if err != nil {
-		return fmt.Errorf("failed to create jks file: %w", err)
+		return fmt.Errorf("failed to create temporary jks file: %w", err)
 	}
-	defer f.Close()
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
 	password := []byte("changeit")
-	if err := ks.Store(f, password); err != nil {
+	if err := ks.Store(tmp, password); err != nil {
 		return fmt.Errorf("failed to store jks: %w", err)
 	}
-
+	// Readable by the app, which may run as another user (e.g. under sudo or
+	// in a shared container volume); the truststore holds public certificates
+	// only. Stage as 0600, chmod on the open descriptor to 0644, close, and
+	// atomically rename so jksPath is never world-writable (even under umask
+	// 0), stays 0644 under restrictive umasks, and never follows a symlink.
+	if err := tmp.Chmod(0o644); err != nil {
+		return fmt.Errorf("failed to chmod jks file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("failed to close jks file: %w", err)
+	}
+	if err := os.Rename(tmpPath, jksPath); err != nil {
+		return fmt.Errorf("failed to publish jks file: %w", err)
+	}
+	cleanup = false
 	return nil
 }
 

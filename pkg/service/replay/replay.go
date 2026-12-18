@@ -10828,7 +10828,7 @@ func (r *Replayer) copyFile(srcPath, dstPath string, mode os.FileMode) error {
 		return err
 	}
 
-	dstFile, err := yaml.OpenFileInRecording(r.config.Path, dstPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
+	dstFile, err := yaml.OpenFileInRecording(r.config.Path, dstPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		_ = srcFile.Close()
 		return err
