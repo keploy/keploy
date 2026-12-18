@@ -13,6 +13,10 @@ import (
 // fakeProbes builds Probes with a scripted exec table keyed by
 // "name arg1 arg2" and a scripted filesystem (only listed paths exist).
 func fakeProbes(goos string, euid int, existing []string, execOut map[string]string) Probes {
+	return fakeProbesWithCaps(goos, euid, existing, execOut, "0000000000000000")
+}
+
+func fakeProbesWithCaps(goos string, euid int, existing []string, execOut map[string]string, capEffHex string) Probes {
 	paths := map[string]bool{}
 	for _, p := range existing {
 		paths[p] = true
@@ -22,6 +26,12 @@ func fakeProbes(goos string, euid int, existing []string, execOut map[string]str
 		GOARCH:     "amd64",
 		EUID:       func() int { return euid },
 		PathExists: func(p string) bool { return paths[p] },
+		ReadFile: func(path string) ([]byte, error) {
+			if capEffHex == "ERR" {
+				return nil, errors.New("no status file")
+			}
+			return []byte("CapEff:\t" + capEffHex + "\n"), nil
+		},
 		Run: func(_ context.Context, name string, args ...string) (string, error) {
 			key := name + " " + strings.Join(args, " ")
 			if out, ok := execOut[key]; ok {
@@ -55,7 +65,7 @@ func TestRunLinuxAllPass(t *testing.T) {
 		[]string{"/sys/kernel/btf/vmlinux", "/sys/fs/cgroup/cgroup.controllers"},
 		allPassExec())
 	r := Run(context.Background(), p, "v3.0.0+oss")
-	assert.False(t, r.Failed())
+	assert.False(t, r.Failed(context.Background()))
 	assert.Equal(t, Summary{Pass: len(r.Checks)}, r.Summary)
 	assert.Equal(t, "linux/amd64", byName(r)["os"].Detail)
 	assert.Equal(t, "kernel 6.8.0-generic", byName(r)["kernel"].Detail)
@@ -71,8 +81,8 @@ func TestRunLinuxNonRootFailsRequired(t *testing.T) {
 	assert.Equal(t, StatusFail, priv.Status)
 	assert.True(t, priv.Required)
 	assert.Contains(t, priv.Remediation, "sudo")
-	assert.True(t, r.Failed())
-	assert.Equal(t, 1, r.FailedRequired())
+	assert.True(t, r.Failed(context.Background()))
+	assert.Equal(t, 1, r.FailedRequired(context.Background()))
 }
 
 func TestRunWindowsSkipsLinuxChecks(t *testing.T) {
@@ -87,7 +97,7 @@ func TestRunWindowsSkipsLinuxChecks(t *testing.T) {
 		assert.Equal(t, StatusSkip, checks[name].Status, "%s must skip off Linux", name)
 	}
 	assert.Equal(t, StatusWarn, checks["capture-platform"].Status)
-	assert.False(t, r.Failed(), "warn/skip never fail the run")
+	assert.False(t, r.Failed(context.Background()), "warn/skip never fail the run")
 }
 
 func TestRunDockerUnreachableWarnsOnly(t *testing.T) {
@@ -97,7 +107,7 @@ func TestRunDockerUnreachableWarnsOnly(t *testing.T) {
 		[]string{"/sys/kernel/btf/vmlinux", "/sys/fs/cgroup/cgroup.controllers"}, execOut)
 	r := Run(context.Background(), p, "v3.0.0+oss")
 	assert.Equal(t, StatusWarn, byName(r)["docker"].Status)
-	assert.False(t, r.Failed())
+	assert.False(t, r.Failed(context.Background()))
 }
 
 func TestRunMissingBTFAndLowUlimitWarn(t *testing.T) {
@@ -108,7 +118,31 @@ func TestRunMissingBTFAndLowUlimitWarn(t *testing.T) {
 	checks := byName(r)
 	assert.Equal(t, StatusWarn, checks["kernel-btf"].Status)
 	assert.Equal(t, StatusWarn, checks["file-descriptors"].Status)
-	assert.False(t, r.Failed())
+	assert.False(t, r.Failed(context.Background()))
+}
+
+// A non-root process holding CAP_BPF+CAP_PERFMON (CapEff bits 39+38)
+// passes the privileges check instead of failing it.
+func TestRunLinuxNonRootWithCapabilitiesPasses(t *testing.T) {
+	p := fakeProbesWithCaps("linux", 1000,
+		[]string{"/sys/kernel/btf/vmlinux", "/sys/fs/cgroup/cgroup.controllers"},
+		allPassExec(), "000000c000000000")
+	r := Run(context.Background(), p, "v3.0.0+oss")
+	assert.Equal(t, StatusPass, byName(r)["privileges"].Status)
+	assert.False(t, r.Failed(context.Background()))
+}
+
+// When capabilities cannot be read at all, the check warns instead
+// of asserting they are missing.
+func TestRunLinuxCapabilitiesUnreadableWarns(t *testing.T) {
+	p := fakeProbesWithCaps("linux", 1000,
+		[]string{"/sys/kernel/btf/vmlinux", "/sys/fs/cgroup/cgroup.controllers"},
+		allPassExec(), "ERR")
+	r := Run(context.Background(), p, "v3.0.0+oss")
+	priv := byName(r)["privileges"]
+	assert.Equal(t, StatusWarn, priv.Status)
+	assert.NotEmpty(t, priv.Remediation)
+	assert.False(t, r.Failed(context.Background()))
 }
 
 func TestRenderText(t *testing.T) {

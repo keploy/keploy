@@ -23,9 +23,14 @@ import (
 type Status string
 
 const (
+	// StatusPass means the check ran and found what it needed.
 	StatusPass Status = "pass"
+	// StatusWarn means the check ran and found a limitation worth
+	// knowing about; it never fails the run by itself.
 	StatusWarn Status = "warn"
+	// StatusFail means a required check found a blocking problem.
 	StatusFail Status = "fail"
+	// StatusSkip means the check does not apply on this host.
 	StatusSkip Status = "skip"
 )
 
@@ -55,7 +60,7 @@ type Result struct {
 }
 
 // Failed reports whether any required check failed.
-func (r Result) Failed() bool {
+func (r Result) Failed(_ context.Context) bool {
 	for _, c := range r.Checks {
 		if c.Required && c.Status == StatusFail {
 			return true
@@ -65,7 +70,7 @@ func (r Result) Failed() bool {
 }
 
 // FailedRequired counts the required checks that failed.
-func (r Result) FailedRequired() int {
+func (r Result) FailedRequired(_ context.Context) int {
 	n := 0
 	for _, c := range r.Checks {
 		if c.Required && c.Status == StatusFail {
@@ -81,6 +86,7 @@ type Probes struct {
 	GOARCH     string
 	EUID       func() int
 	PathExists func(string) bool
+	ReadFile   func(string) ([]byte, error)
 	Run        func(ctx context.Context, name string, args ...string) (string, error)
 }
 
@@ -94,6 +100,7 @@ func DefaultProbes() Probes {
 			_, err := os.Stat(path)
 			return err == nil
 		},
+		ReadFile: os.ReadFile,
 		Run: func(ctx context.Context, name string, args ...string) (string, error) {
 			out, err := exec.CommandContext(ctx, name, args...).Output()
 			return strings.TrimSpace(string(out)), err
@@ -167,7 +174,8 @@ func kernelCheck(ctx context.Context, p Probes) Check {
 	out, err := p.run(ctx, "uname", "-r")
 	if err != nil || out == "" {
 		return Check{Name: "kernel", Status: StatusWarn, Required: false,
-			Detail: "could not determine the kernel release (uname -r failed)"}
+			Detail:      "could not determine the kernel release (uname -r failed)",
+			Remediation: "diagnosis continues without the kernel release; run `uname -r` manually if the kernel version matters"}
 	}
 	return Check{Name: "kernel", Status: StatusPass, Detail: "kernel " + out}
 }
@@ -196,6 +204,32 @@ func cgroupCheck(p Probes) Check {
 		Remediation: "memory limits fall back to KEPLOY_MEMORY_LIMIT_BYTES / cgroup v1 reads; cgroup v2 gives the most accurate accounting"}
 }
 
+const (
+	capSysAdmin = 21
+	capPerfmon  = 38
+	capBpf      = 39
+)
+
+// capEff reads the process effective capability set from
+// /proc/self/status. ok is false when it cannot be read or parsed —
+// callers must not conclude capabilities are missing from that.
+func (p Probes) capEff() (uint64, bool) {
+	if p.ReadFile == nil {
+		return 0, false
+	}
+	data, err := p.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if rest, ok := strings.CutPrefix(line, "CapEff:"); ok {
+			v, err := strconv.ParseUint(strings.TrimSpace(rest), 16, 64)
+			return v, err == nil
+		}
+	}
+	return 0, false
+}
+
 func privilegesCheck(p Probes) Check {
 	if p.GOOS != "linux" {
 		return Check{Name: "privileges", Status: StatusSkip, Detail: "only checked on Linux"}
@@ -203,9 +237,19 @@ func privilegesCheck(p Probes) Check {
 	if p.EUID() == 0 {
 		return Check{Name: "privileges", Status: StatusPass, Detail: "running as root", Required: true}
 	}
-	return Check{Name: "privileges", Status: StatusFail, Required: true,
-		Detail:      fmt.Sprintf("running as uid %d; native capture needs root or CAP_BPF/CAP_PERFMON", p.EUID()),
-		Remediation: "re-run with sudo (sudo keploy record ...), or grant the keploy binary those capabilities"}
+	if eff, ok := p.capEff(); ok {
+		has := func(cap int) bool { return eff&(1<<cap) != 0 }
+		if has(capSysAdmin) || (has(capBpf) && has(capPerfmon)) {
+			return Check{Name: "privileges", Status: StatusPass, Required: true,
+				Detail: fmt.Sprintf("running as uid %d with the required capabilities held (CapEff %016x)", p.EUID(), eff)}
+		}
+		return Check{Name: "privileges", Status: StatusFail, Required: true,
+			Detail:      fmt.Sprintf("running as uid %d without CAP_BPF+CAP_PERFMON or CAP_SYS_ADMIN (CapEff %016x); native capture needs root or those capabilities", p.EUID(), eff),
+			Remediation: "re-run with sudo (sudo keploy record ...), or grant the keploy binary those capabilities (setcap cap_bpf,cap_perfmon+ep)"}
+	}
+	return Check{Name: "privileges", Status: StatusWarn,
+		Detail:      "could not verify effective capabilities from /proc/self/status; native capture needs root or CAP_BPF+CAP_PERFMON",
+		Remediation: "if record then fails with permission denied, re-run with sudo or grant those capabilities (setcap cap_bpf,cap_perfmon+ep on the binary)"}
 }
 
 func dockerCheck(ctx context.Context, p Probes) Check {
@@ -224,11 +268,13 @@ func fdLimitCheck(ctx context.Context, p Probes) Check {
 	}
 	out, err := p.run(ctx, "sh", "-c", "ulimit -n")
 	if err != nil {
-		return Check{Name: "file-descriptors", Status: StatusWarn, Detail: "could not read ulimit -n"}
+		return Check{Name: "file-descriptors", Status: StatusWarn, Detail: "could not read ulimit -n",
+			Remediation: "check your shell's limit with `ulimit -n` (recordings with many connections need it raised)"}
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(out))
 	if err != nil {
-		return Check{Name: "file-descriptors", Status: StatusWarn, Detail: "could not parse ulimit -n output"}
+		return Check{Name: "file-descriptors", Status: StatusWarn, Detail: "could not parse ulimit -n output",
+			Remediation: "check your shell's limit with `ulimit -n` (recordings with many connections need it raised)"}
 	}
 	if n < 4096 {
 		return Check{Name: "file-descriptors", Status: StatusWarn,
@@ -249,7 +295,8 @@ func toolCheck(ctx context.Context, p Probes, name, bin string, args ...string) 
 	out, err := p.run(ctx, bin, args...)
 	if err != nil {
 		return Check{Name: name, Status: StatusWarn,
-			Detail: fmt.Sprintf("%s not found (only needed to build from source)", bin)}
+			Detail:      fmt.Sprintf("%s not found (only needed to build from source)", bin),
+			Remediation: fmt.Sprintf("install %s only if you build Keploy from source; released binaries do not need it", bin)}
 	}
 	return Check{Name: name, Status: StatusPass, Detail: out}
 }

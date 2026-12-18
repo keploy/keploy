@@ -834,8 +834,12 @@ func (c *CmdConfigurator) validate(ctx context.Context, cmd *cobra.Command) erro
 	// filesystem and the call fails with a misleading ENOENT
 	// "failed to write config file" ERROR (kafka-ecommerce CI
 	// run 2541/10). Skip the create-on-missing branch for the
-	// agent subcommand specifically.
-	if !IsConfigFileFound && cmd.Name() != "agent" {
+	// agent subcommand specifically. `doctor` is skipped for the
+	// same shape of reason: it is a read-only host diagnostic whose
+	// contract is to change nothing — creating keploy.yml would
+	// break it, and on a read-only directory the write failure
+	// would stop the probes from running at all.
+	if !IsConfigFileFound && cmd.Name() != "agent" && cmd.Name() != "doctor" {
 		err := c.CreateConfigFile(ctx, defaultCfg)
 		if err != nil {
 			c.logger.Error("failed to create config file", zap.Error(err))
@@ -999,54 +1003,68 @@ func (c *CmdConfigurator) PreProcessFlags(cmd *cobra.Command) error {
 		// repo decides: files.Read is viper's read of it, bounded -- a FIFO,
 		// a link to /dev/zero or a file past keploy's limits is refused, where
 		// viper.ReadInConfig blocked for good or ran out of memory.
+		readFailed := false
 		if err := files.Read(configFile); err != nil {
-			errMsg := "failed to read config file"
-			utils.LogError(c.logger, err, errMsg, zap.String("file", configFile))
-			return errors.New(errMsg)
+			if cmd.Name() == "doctor" {
+				// Doctor diagnoses the host, not the app config: a
+				// malformed keploy.yml must not stop the probes.
+				// Continue flags-only (the override merge below is
+				// skipped with the base read) and say so.
+				c.logger.Warn("doctor: ignoring unreadable config file and continuing with defaults",
+					zap.String("file", configFile), zap.Error(err))
+				readFailed = true
+				IsConfigFileFound = false
+			} else {
+				errMsg := "failed to read config file"
+				utils.LogError(c.logger, err, errMsg, zap.String("file", configFile))
+				return errors.New(errMsg)
+			}
 		}
-		// 6) Base exists → try merging <last-dir>.keploy.yml (override) from the application folder (current working directory)
-		lastDir, err := utils.GetLastDirectory()
-		if err != nil {
-			errMsg := "failed to get last directory name for override config file"
-			utils.LogError(c.logger, err, errMsg)
-			return errors.New(errMsg)
-		}
-
-		// Get current working directory (application folder) for override file
-		appDir, err := os.Getwd()
-		if err != nil {
-			errMsg := "failed to get current working directory for override config file"
-			utils.LogError(c.logger, err, errMsg)
-			return errors.New(errMsg)
-		}
-
-		// overridePath is <appDir>/<lastDir>.keploy.yml (in application folder, not configPath)
-		overridePath := filepath.Join(appDir, fmt.Sprintf("%s.keploy.yml", lastDir))
-
-		if _, statErr := os.Stat(overridePath); statErr == nil {
-			// The name the run has before the override: keploy.yml's
-			// appName, or a given --app-name or KEPLOY_APPNAME, which no
-			// file overrides.
-			named := viper.GetString("appName")
-			if err := files.Merge(overridePath); err != nil {
-				errMsg := fmt.Sprintf("failed to merge override config file: %s", overridePath)
+		if !readFailed {
+			// 6) Base exists → try merging <last-dir>.keploy.yml (override) from the application folder (current working directory)
+			lastDir, err := utils.GetLastDirectory()
+			if err != nil {
+				errMsg := "failed to get last directory name for override config file"
 				utils.LogError(c.logger, err, errMsg)
 				return errors.New(errMsg)
 			}
-			// A blank or null appName in the override names no app, so it
-			// is no choice, as a blank --app-name is none: keploy.yml's
-			// appName names the run, not the folder with a warning that
-			// keploy.yml names no app.
-			if strings.TrimSpace(viper.GetString("appName")) == "" {
-				viper.Set("appName", named)
+
+			// Get current working directory (application folder) for override file
+			appDir, err := os.Getwd()
+			if err != nil {
+				errMsg := "failed to get current working directory for override config file"
+				utils.LogError(c.logger, err, errMsg)
+				return errors.New(errMsg)
 			}
-			c.logger.Info("merged override config file", zap.String("file", overridePath))
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			errMsg := fmt.Sprintf("failed to stat override config file: %s", overridePath)
-			utils.LogError(c.logger, statErr, errMsg)
-			return errors.New(errMsg)
+
+			// overridePath is <appDir>/<lastDir>.keploy.yml (in application folder, not configPath)
+			overridePath := filepath.Join(appDir, fmt.Sprintf("%s.keploy.yml", lastDir))
+
+			if _, statErr := os.Stat(overridePath); statErr == nil {
+				// The name the run has before the override: keploy.yml's
+				// appName, or a given --app-name or KEPLOY_APPNAME, which no
+				// file overrides.
+				named := viper.GetString("appName")
+				if err := files.Merge(overridePath); err != nil {
+					errMsg := fmt.Sprintf("failed to merge override config file: %s", overridePath)
+					utils.LogError(c.logger, err, errMsg)
+					return errors.New(errMsg)
+				}
+				// A blank or null appName in the override names no app, so it
+				// is no choice, as a blank --app-name is none: keploy.yml's
+				// appName names the run, not the folder with a warning that
+				// keploy.yml names no app.
+				if strings.TrimSpace(viper.GetString("appName")) == "" {
+					viper.Set("appName", named)
+				}
+				c.logger.Info("merged override config file", zap.String("file", overridePath))
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				errMsg := fmt.Sprintf("failed to stat override config file: %s", overridePath)
+				utils.LogError(c.logger, statErr, errMsg)
+				return errors.New(errMsg)
+			}
+			IsConfigFileFound = true
 		}
-		IsConfigFileFound = true
 	}
 
 	// 7) Unmarshal, with test.globalNoise as the files write it

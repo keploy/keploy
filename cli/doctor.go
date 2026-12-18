@@ -57,8 +57,8 @@ func Doctor(ctx context.Context, _ *zap.Logger, _ *config.Config, _ ServiceFacto
 			} else if _, err := fmt.Fprint(out, doctor.RenderText(result)); err != nil {
 				return err
 			}
-			if result.Failed() {
-				return fmt.Errorf("doctor: %d required check(s) failed (see remediation)", result.FailedRequired())
+			if result.Failed(ctx) {
+				return fmt.Errorf("doctor: %d required check(s) failed (see remediation)", result.FailedRequired(ctx))
 			}
 			return nil
 		},
