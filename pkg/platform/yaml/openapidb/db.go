@@ -66,8 +66,15 @@ func (ts *OpenAPIYaml) GetTestCasesSchema(ctx context.Context, testSetID string,
 		return nil, err
 	}
 	for _, j := range files {
+		// A schema folder also holds whatever an editor or the OS left in
+		// it (.DS_Store, a backup, a subfolder): only .yaml files are
+		// schemas, so the rest is passed over.
+		ext := filepath.Ext(j.Name())
+		if j.IsDir() || ext != ".yaml" {
+			continue
+		}
 
-		name := strings.TrimSuffix(j.Name(), filepath.Ext(j.Name()))
+		name := strings.TrimSuffix(j.Name(), ext)
 		data, err := yaml.ReadRecordingFileF(ctx, ts.logger, root, TestPath, name, yaml.FormatYAML)
 		if err != nil {
 			err = outOfSchemas(root, filepath.Join(TestPath, j.Name()), err)
