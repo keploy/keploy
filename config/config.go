@@ -80,7 +80,7 @@ type Config struct {
 	// pinned to MySQL again, as listed ports are.
 	DisableMysqlAutoDetect bool `json:"disableMysqlAutoDetect" yaml:"disableMysqlAutoDetect" mapstructure:"disableMysqlAutoDetect"`
 	// DisablePgTimeSliceCohort turns off, for this project, the PostgreSQL
-	// v3 replayer's time-slice fallback. Nothing reads
+	// v3 replayer's time-slice fallback. Nothing in this repository reads
 	// KEPLOY_PG_V3_TIMESLICE_COHORT, so that name does not turn it off.
 	// When a query matches no
 	// recording on its parameter types and values (the driver sends other

@@ -19,17 +19,15 @@ These do not follow that order:
 - `KEPLOY_STRICT_MOCK_WINDOW` is read once at process start. `0`,
   `false`, `no`, or `off` forces strict containment off and wins over
   `test.strictMockWindow`.
-- `KEPLOY_DISABLETELE` only turns telemetry off. A false value does
-  nothing.
 - A `KEPLOY_APPNAME` that is only whitespace is ignored. A name wins
   over `keploy.yml`. `--app-name` wins when it names an app.
 
 Viper binds flat config keys with the prefix `KEPLOY_` (`AutomaticEnv`).
 `appName` is `KEPLOY_APPNAME`. Nested keys are not rewritten, so
-`report.format` is not `KEPLOY_REPORT_FORMAT`. A deleted key is not a
-binding: `KEPLOY_INCI` is under removed names. The sections below are
-the variables read with `os.Getenv` on top of that binding, plus names
-still recognised only so a stale value can warn.
+`report.format` is not `KEPLOY_REPORT_FORMAT`. The deleted key `inCi`
+is still bound that way (`KEPLOY_INCI`); see removed names. The sections
+below are the variables read with `os.Getenv` on top of that binding,
+plus names still recognised only so a stale value can warn.
 
 ## Recording
 
@@ -262,6 +260,14 @@ Once an agent has been replaced mid-run, or a retry has rewound the
 CLI's map, the flag stops applying for the rest of that run: the CLI's
 map is the only complete record, and keploy sends that instead.
 
+### `KEPLOY_CARRY_OVER_CAP_MIB` — positive integer, MiB
+
+Bounds (in MiB) what the carry-over mock tier holds in the agent
+(`pkg/agent/proxy/carryover.go`). Default 16 MiB. A positive integer
+replaces the cap; unset, non-positive, or unparsable keeps 16 MiB.
+Above the cap, carry-over stops in recorded order: the
+earliest-recorded mocks are kept.
+
 ### `KEPLOY_PROVEN`
 
 Staging switch for the proven model. The CLI reads it. The agent does
@@ -335,7 +341,8 @@ set (`config.RecordBuffer`, resolved in `cli/provider/cmd.go`):
 
 `disablePgTimeSliceCohort: true` in `keploy.yml` turns the fallback off
 for the project. That is the setting replay reads (`config/config.go`).
-`KEPLOY_PG_V3_TIMESLICE_COHORT` is not read; see removed names below.
+Nothing in this repository reads `KEPLOY_PG_V3_TIMESLICE_COHORT`; see
+removed names below.
 Under `KEPLOY_PROVEN=1` the fallback, when it is left on, serves only
 the recording of the live values.
 
@@ -513,10 +520,13 @@ test of an application is not given these (`pkg/platform/http/agent.go`).
 
 ### `KEPLOY_DISABLETELE`
 
-`strconv.ParseBool` true (`1`, `t`, `T`, `TRUE`, `true`, `True`) turns
-telemetry off (`cli/provider/telemetry_optout.go`). It never turns
-telemetry on. The same off-switch is `--disable-tele` or a set
-`DO_NOT_TRACK`. `keploy.yml` is not written.
+The viper binding of `disableTele`: an explicit `--disable-tele` wins
+over it, and it wins over `disableTele` in `keploy.yml`. A true value
+(`1`, `t`, `T`, `TRUE`, `true`, `True`) turns telemetry off, but
+`false` is not inert — it overrides `disableTele: true` in
+`keploy.yml` and turns telemetry back on. Only `DO_NOT_TRACK` and
+`--disable-tele` are pure off switches: neither can turn telemetry on.
+Nothing here writes `keploy.yml`.
 
 ### `KEPLOY_TELEMETRY_URL`
 
@@ -548,8 +558,8 @@ Do not set them.
 |---|---|
 | `KEPLOY_AGENT_READY_TIMEOUT` | Nothing reads it. If it is set, keploy warns that the wait follows the agent's start progress instead of a wall-clock timeout (`cli/provider/agent_ready.go`). |
 | `KEPLOY_NEW_RELAY` | Removed. If it is set, the proxy warns and ignores it. A stale value does not select an old parser. To skip parsing, use `KEPLOY_DISABLE_PARSING=1` (`pkg/agent/proxy/proxy.go`). |
-| `KEPLOY_INCI` | Deleted config key `inCi`. Under the proven switch a value from the environment is ignored and named once. Nothing reads it (`cli/provider/deleted.go`). |
-| `KEPLOY_PG_V3_TIMESLICE_COHORT` | Old comments called `=0` a process-wide off switch for the PostgreSQL v3 time-slice fallback. Nothing reads the name, so setting it leaves the fallback on. Set `disablePgTimeSliceCohort: true` in `keploy.yml`. |
+| `KEPLOY_INCI` | Deleted config key `inCi`, still bound by viper (`KEPLOY_INCI`, `--in-ci`, `keploy.yml`) but read by nothing in this repository. Only under `KEPLOY_PROVEN` is a set value ignored with one warning naming it (`cli/provider/deleted.go`); without the switch it is kept in the config and unused. |
+| `KEPLOY_PG_V3_TIMESLICE_COHORT` | Old comments called `=0` a process-wide off switch for the PostgreSQL v3 time-slice fallback. Nothing in this repository reads the name, so setting it leaves the fallback on. Set `disablePgTimeSliceCohort: true` in `keploy.yml`. |
 
 ## Names that are not environment variables
 
