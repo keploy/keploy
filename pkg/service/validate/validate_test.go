@@ -2,6 +2,7 @@ package validate
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -100,6 +101,13 @@ func TestValidateNoSets(t *testing.T) {
 	r := Validate(t.TempDir())
 	assert.True(t, r.Failed())
 	assert.Contains(t, findingText(r), "no test-set-* folders found")
+	// Sets must serialize as [] (Findings already does), never null:
+	// jq/typed consumers iterate it.
+	assert.NotNil(t, r.Sets)
+	assert.Empty(t, r.Sets)
+	data, err := json.Marshal(r)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"sets":[]`)
 }
 
 func TestValidateEmptyAndMalformedTestFiles(t *testing.T) {
@@ -151,6 +159,49 @@ tests:
 	text := findingText(r)
 	assert.Contains(t, text, `reference mock "mock-9"`)
 	assert.Contains(t, text, `duplicate mapping entries for test "test-1"`)
+}
+
+// A mocks file that fails to decode must produce its own finding
+// only — not a flood of false "not in the mock set" findings for
+// mocks that exist on disk but were never decoded.
+func TestValidateMalformedMocksDoesNotFloodMissingRefs(t *testing.T) {
+	root := t.TempDir()
+	writeValidSet(t, root, "test-set-0")
+	require.NoError(t, os.WriteFile(filepath.Join(root, "test-set-0", "mocks.yaml"), []byte(":\n\t- ["), 0o600))
+	writeMappings(t, root, "test-set-0", `version: api.keploy.io/v1beta1
+kind: TestMocksMapping
+test_set_id: test-set-0
+tests:
+    - id: test-1
+      mock_entries:
+        - name: mock-0
+          kind: Http
+`)
+
+	r := Validate(root)
+	text := findingText(r)
+	assert.Contains(t, text, "malformed mocks")
+	assert.NotContains(t, text, "not in the mock set")
+}
+
+// A file over the validation bound is skipped with a warning, not
+// an error: it may be a perfectly healthy recording validate
+// simply did not read.
+func TestValidateOversizeTestFileWarnsAndSkips(t *testing.T) {
+	root := t.TempDir()
+	writeValidSet(t, root, "test-set-0")
+	big := make([]byte, (64<<20)+1)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "test-set-0", "tests", "test-1.yaml"), big, 0o600))
+
+	r := Validate(root)
+	assert.False(t, r.Failed(), "oversize alone must not fail validation; findings:\n%s", findingText(r))
+	found := false
+	for _, f := range r.Findings {
+		if f.Severity == SeverityWarn && strings.Contains(f.Message, "skipped, not validated") {
+			found = true
+		}
+	}
+	assert.True(t, found, "expected an oversize skip warning; findings:\n%s", findingText(r))
 }
 
 func TestValidateTruncatedGobMocks(t *testing.T) {

@@ -87,6 +87,16 @@ const (
 	nextRerecord         = "re-record the test set (keploy record), or restore the file from version control"
 )
 
+// errFileTooLarge marks a readCapped refusal for size alone. The
+// file may be perfectly valid — a busy set's mocks.yaml can exceed
+// the bound legitimately — validate simply did not look at it, so
+// callers report it as a warning, never an error.
+var errFileTooLarge = errors.New("file exceeds the validation size bound")
+
+func tooLargeErr(path string, size int64) error {
+	return fmt.Errorf("%w: %s is %d bytes, over the %d-byte validation bound", errFileTooLarge, path, size, maxValidateFileBytes)
+}
+
 func readCapped(path string) ([]byte, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -96,9 +106,24 @@ func readCapped(path string) ([]byte, error) {
 		return nil, fmt.Errorf("not a regular file")
 	}
 	if info.Size() > maxValidateFileBytes {
-		return nil, fmt.Errorf("file is %d bytes, over the %d-byte validation bound", info.Size(), maxValidateFileBytes)
+		return nil, tooLargeErr(path, info.Size())
 	}
 	return os.ReadFile(path)
+}
+
+// addReadError reports a readCapped failure for the file called
+// `what` (a noun phrase: "test case", "mocks", "mappings").
+// Oversize is a warning — the file was skipped, not found broken —
+// so a healthy oversized recording does not fail validation;
+// anything else stays an error with the re-record next step.
+func addReadError(add func(Severity, string, string, string), rel, what string, err error) {
+	if errors.Is(err, errFileTooLarge) {
+		add(SeverityWarn, rel,
+			fmt.Sprintf("%s skipped, not validated: %v", what, err),
+			"recordings may legitimately exceed the bound; split into smaller sets to validate, or ignore while replay is healthy")
+		return
+	}
+	add(SeverityError, rel, fmt.Sprintf("cannot read %s: %v", what, err), nextRerecord)
 }
 
 // Validate checks every test-set-* directory under root (the keploy
@@ -116,7 +141,7 @@ func Validate(root string) Result {
 			"pass --path pointing at the project root or its keploy folder, in a directory where a recording exists")
 		return result
 	}
-	var sets []string
+	sets := []string{}
 	for _, e := range entries {
 		if e.IsDir() && strings.HasPrefix(e.Name(), "test-set-") {
 			sets = append(sets, e.Name())
@@ -144,10 +169,10 @@ func validateSet(logger *zap.Logger, dir, set string, result *Result) {
 	}
 
 	testNames, testFiles := validateTests(logger, filepath.Join(dir, "tests"), set, result, add)
-	mockNames := validateMocks(filepath.Join(dir, "mocks.yaml"), filepath.Join(dir, "mocks.json"),
+	mockNames, mocksComplete := validateMocks(filepath.Join(dir, "mocks.yaml"), filepath.Join(dir, "mocks.json"),
 		filepath.Join(dir, "mocks.gob"), set, result, add)
 	_ = testNames
-	validateMappings(logger, dir, set, mockNames, testFiles, add)
+	validateMappings(logger, dir, set, mockNames, mocksComplete, testFiles, add)
 }
 
 // validateTests decodes every test file with the same reader replay
@@ -199,7 +224,7 @@ func validateTests(logger *zap.Logger, testsDir, set string, result *Result,
 		rel := filepath.Join("tests", name)
 		data, err := readCapped(filepath.Join(testsDir, name))
 		if err != nil {
-			add(SeverityError, rel, fmt.Sprintf("cannot read test case: %v", err), nextRerecord)
+			addReadError(add, rel, "test case", err)
 			continue
 		}
 		if len(strings.TrimSpace(string(data))) == 0 {
@@ -243,8 +268,14 @@ func decodeTestCase(logger *zap.Logger, format pyaml.Format, data []byte) (*mode
 
 // validateMocks decodes whichever mock files exist and returns the
 // set of mock names they define.
+// validateMocks decodes every mocks file present and returns the
+// collected mock names plus whether every file decoded in full.
+// The completeness flag gates validateMappings' missing-reference
+// check: when a mocks file could not be read or decoded, the name
+// set is known-incomplete and "not in the mock set" findings would
+// be false positives for mocks that exist but were not decoded.
 func validateMocks(yamlPath, jsonPath, gobPath, set string, result *Result,
-	add func(Severity, string, string, string)) map[string]bool {
+	add func(Severity, string, string, string)) (map[string]bool, bool) {
 	names := map[string]bool{}
 	present := 0
 	for _, p := range []string{yamlPath, jsonPath, gobPath} {
@@ -255,8 +286,10 @@ func validateMocks(yamlPath, jsonPath, gobPath, set string, result *Result,
 	if present == 0 {
 		add(SeverityWarn, "mocks.yaml", "no mocks file (mocks.yaml, mocks.json or mocks.gob) in this set",
 			"a set recorded with dependency calls should have one; re-record if replay reports no_mocks")
-		return names
+		// No file at all: referenced mocks really are absent.
+		return names, true
 	}
+	complete := true
 	if present > 1 {
 		add(SeverityWarn, "mocks.yaml", "multiple mock files coexist (yaml/json/gob); which one replay loads depends on format detection",
 			"keep one mock format per set and remove the others")
@@ -277,17 +310,21 @@ func validateMocks(yamlPath, jsonPath, gobPath, set string, result *Result,
 	if _, err := os.Stat(yamlPath); err == nil {
 		data, err := readCapped(yamlPath)
 		if err != nil {
-			add(SeverityError, "mocks.yaml", fmt.Sprintf("cannot read mocks: %v", err), nextRerecord)
+			addReadError(add, "mocks.yaml", "mocks", err)
+			complete = false
 		} else if len(strings.TrimSpace(string(data))) == 0 {
 			add(SeverityError, "mocks.yaml", "mocks file is empty", nextRerecord)
+			complete = false
 		} else {
 			docs, err := decodeYAMLDocs(data)
 			if err != nil {
 				add(SeverityError, "mocks.yaml", fmt.Sprintf("malformed mocks YAML (doc %v): %v", errDocIndex(err), err), nextRerecord)
+				complete = false
 			} else {
 				mocks, err := mockdb.DecodeMocks(docs, zap.NewNop())
 				if err != nil {
 					add(SeverityError, "mocks.yaml", fmt.Sprintf("cannot decode mocks: %v", err), nextRerecord)
+					complete = false
 				} else {
 					collect(mocks, "mocks.yaml")
 				}
@@ -298,15 +335,18 @@ func validateMocks(yamlPath, jsonPath, gobPath, set string, result *Result,
 	if _, err := os.Stat(jsonPath); err == nil {
 		data, err := readCapped(jsonPath)
 		if err != nil {
-			add(SeverityError, "mocks.json", fmt.Sprintf("cannot read mocks: %v", err), nextRerecord)
+			addReadError(add, "mocks.json", "mocks", err)
+			complete = false
 		} else {
 			docs, err := decodeJSONDocs(data)
 			if err != nil {
 				add(SeverityError, "mocks.json", fmt.Sprintf("malformed mocks JSON: %v", err), nextRerecord)
+				complete = false
 			} else {
 				mocks, err := mockdb.DecodeMocksJSON(docs, zap.NewNop())
 				if err != nil {
 					add(SeverityError, "mocks.json", fmt.Sprintf("cannot decode mocks: %v", err), nextRerecord)
+					complete = false
 				} else {
 					collect(mocks, "mocks.json")
 				}
@@ -315,9 +355,11 @@ func validateMocks(yamlPath, jsonPath, gobPath, set string, result *Result,
 	}
 
 	if _, err := os.Stat(gobPath); err == nil {
-		validateGobMocks(gobPath, set, result, add, collect)
+		if !validateGobMocks(gobPath, set, result, add, collect) {
+			complete = false
+		}
 	}
-	return names
+	return names, complete
 }
 
 type docError struct {
@@ -384,13 +426,23 @@ func decodeJSONDocs(data []byte) ([]*pyaml.NetworkTrafficDocJSON, error) {
 // validateGobMocks mirrors mockdb's gob reader (magic header, then a
 // gob stream of Mock values) but reports a truncated tail as a
 // finding instead of accepting it the way replay does.
+// validateGobMocks decodes the gob stream into collect and
+// reports whether the file decoded in full. A truncated tail
+// still collects the mocks decoded before the cut but reports
+// incomplete, so mapping references to the lost mocks are not
+// falsely reported missing.
 func validateGobMocks(gobPath, set string, result *Result,
-	add func(Severity, string, string, string), collect func([]*models.Mock, string)) {
+	add func(Severity, string, string, string), collect func([]*models.Mock, string)) bool {
+
+	if info, err := os.Stat(gobPath); err == nil && info.Size() > maxValidateFileBytes {
+		addReadError(add, "mocks.gob", "mocks", tooLargeErr(gobPath, info.Size()))
+		return false
+	}
 
 	f, err := os.Open(gobPath)
 	if err != nil {
 		add(SeverityError, "mocks.gob", fmt.Sprintf("cannot read mocks: %v", err), nextRerecord)
-		return
+		return false
 	}
 	defer func() { _ = f.Close() }()
 	br := bufio.NewReader(f)
@@ -399,13 +451,13 @@ func validateGobMocks(gobPath, set string, result *Result,
 	if _, err := io.ReadFull(br, magic); err != nil {
 		add(SeverityError, "mocks.gob",
 			fmt.Sprintf("cannot read gob header (file may be truncated): %v", err), nextRerecord)
-		return
+		return false
 	}
 	if string(magic) != mockdb.GobMockMagic {
 		add(SeverityError, "mocks.gob",
 			fmt.Sprintf("unrecognized gob header %q (want keploy gob mocks from this or a compatible version)", string(magic)),
 			"re-record the set with this keploy version")
-		return
+		return false
 	}
 
 	dec := gob.NewDecoder(br)
@@ -416,18 +468,18 @@ func validateGobMocks(gobPath, set string, result *Result,
 			switch {
 			case errors.Is(err, io.EOF):
 				collect(decoded, "mocks.gob")
-				return
+				return true
 			case errors.Is(err, io.ErrUnexpectedEOF):
 				add(SeverityError, "mocks.gob",
 					fmt.Sprintf("mocks file is truncated: %d mock(s) decoded before the cut", len(decoded)),
 					nextRerecord+" (replay tolerates the truncated tail; the mocks after the cut are lost)")
 				collect(decoded, "mocks.gob")
-				return
+				return false
 			default:
 				add(SeverityError, "mocks.gob",
 					fmt.Sprintf("cannot decode mock after %d decoded: %v", len(decoded), err), nextRerecord)
 				collect(decoded, "mocks.gob")
-				return
+				return false
 			}
 		}
 		mCopy := m
@@ -435,9 +487,12 @@ func validateGobMocks(gobPath, set string, result *Result,
 	}
 }
 
-// validateMappings checks mappings.yaml/.json structure and that
-// every mock it names exists in the decoded mock set.
-func validateMappings(logger *zap.Logger, dir, set string, mockNames, testFiles map[string]bool,
+// validateMappings checks mappings.yaml/.json structure and —
+// only when the mock set decoded completely (mocksComplete) —
+// that every mock it names exists in the decoded mock set. With
+// an incomplete mock set the missing-reference check would flood
+// false positives for mocks that exist but were not decoded.
+func validateMappings(logger *zap.Logger, dir, set string, mockNames map[string]bool, mocksComplete bool, testFiles map[string]bool,
 	add func(Severity, string, string, string)) {
 
 	var path string
@@ -458,7 +513,7 @@ func validateMappings(logger *zap.Logger, dir, set string, mockNames, testFiles 
 
 	data, err := readCapped(path)
 	if err != nil {
-		add(SeverityError, rel, fmt.Sprintf("cannot read mappings: %v", err), nextRerecord)
+		addReadError(add, rel, "mappings", err)
 		return
 	}
 	if len(strings.TrimSpace(string(data))) == 0 {
@@ -494,16 +549,18 @@ func validateMappings(logger *zap.Logger, dir, set string, mockNames, testFiles 
 	collectRefs(mapping.Shared)
 	collectRefs(mapping.Runner)
 
-	var missing []string
-	for name := range referenced {
-		if !mockNames[name] {
-			missing = append(missing, name)
+	if mocksComplete {
+		var missing []string
+		for name := range referenced {
+			if !mockNames[name] {
+				missing = append(missing, name)
+			}
 		}
-	}
-	sort.Strings(missing)
-	for _, name := range missing {
-		add(SeverityError, rel, fmt.Sprintf("mappings reference mock %q, which is not in the mock set", name),
-			"restore the missing mock (re-record the set), or remove the stale mapping entries")
+		sort.Strings(missing)
+		for _, name := range missing {
+			add(SeverityError, rel, fmt.Sprintf("mappings reference mock %q, which is not in the mock set", name),
+				"restore the missing mock (re-record the set), or remove the stale mapping entries")
+		}
 	}
 }
 
