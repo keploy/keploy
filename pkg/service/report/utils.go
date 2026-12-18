@@ -162,6 +162,11 @@ func applyCliColorsToDiff(diff string) string {
 	sb.Grow(len(diff) + 100)
 
 	scanner := bufio.NewScanner(strings.NewReader(diff))
+	// A diff line holds a whole value (a body field can be megabytes), and
+	// the scanner's default 64 KiB token limit would stop at the first such
+	// line, silently dropping it and every line after it. The diff is already
+	// in memory, so let the scanner hold any one of its lines.
+	scanner.Buffer(make([]byte, 0, 64*1024), len(diff)+1)
 	first := true
 
 	for scanner.Scan() {
