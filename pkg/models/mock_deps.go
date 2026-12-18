@@ -57,6 +57,13 @@ var mockDeps = struct {
 // removes mocks without it (a CLI built without the parser) judges each of
 // its mocks alone. It returns the declaration it replaced (nil: none), for a
 // caller that puts it back.
+//
+// A mock whose payload is left on disk (LeavePayloadOnDisk) keeps fn's answer
+// for every kind but HTTP, worked out when it was left there: fn must read
+// only the payload and metadata a replay does not change (not TestModeInfo,
+// the lifetime, Spec.Async or the "type" key), or a mock read as an index
+// entry answers differently from the mock whole. HTTP's links are worked out
+// from the mock's state each time (StatefulSequenceKey).
 func RegisterMockDeps(kind Kind, fn MockDepsFunc) (previous MockDepsFunc) {
 	mockDeps.Lock()
 	defer mockDeps.Unlock()

@@ -109,8 +109,8 @@ func payloadMocks() map[string]func() *Mock {
 				ReqTimestampMock: payloadAt, ResTimestampMock: payloadAt.Add(time.Millisecond),
 			}}
 		},
-		"mysql-ping":    mysqlOf("mysql-ping", "COM_PING"),
-		"mysql-query":   mysqlOf("mysql-query", "COM_QUERY"),
+		"mysql-ping":  mysqlOf("mysql-ping", "COM_PING"),
+		"mysql-query": mysqlOf("mysql-query", "COM_QUERY"),
 		"dns": func() *Mock {
 			return &Mock{Version: "api.keploy.io/v1beta1", Name: "dns", Kind: DNS, Spec: MockSpec{
 				Metadata:         map[string]string{"type": "config"},

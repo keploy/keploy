@@ -225,9 +225,10 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 		// Only a cursor recording has a sequence (StatefulSequenceKey), so
 		// only its body is hashed: the read of a large file is not slowed by
 		// hashing every body. A replay that later makes a mock a cursor
-		// recording (none does: re-classing makes one reusable) finds no key.
-		if _, ok := StatefulSequenceKey(m); ok {
-			d.httpSequence = httpRequestSequenceKey(m)
+		// recording (none does: ReclassAsBackgroundConfig in enterprise's
+		// replayengine makes one reusable) finds no key.
+		if key, ok := StatefulSequenceKey(m); ok {
+			d.httpSequence = strings.TrimPrefix(key, perTestSequencePrefix)
 			d.hasHTTPSequence = true
 		}
 	} else if fn := mockDepsFuncOf(m.Kind); fn != nil {

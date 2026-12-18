@@ -2472,12 +2472,14 @@ func (ys *MockYaml) decodeMockDocs(reader *yaml.MockReader, logger *zap.Logger, 
 				connFailures++
 			}
 			r.route(mock, false)
+			if src != nil {
+				// Routing reads the payload, so after it. The links (deps.Add)
+				// are read from what LeavePayloadOnDisk keeps of it, which
+				// works them out once.
+				mock.LeavePayloadOnDisk(src, models.PayloadAt{Offset: doc.off, Length: doc.n, Name: mock.Name})
+			}
 			if r.visit == nil {
 				deps.Add(mock) // after routing, as the gob reader
-			}
-			if src != nil {
-				// Last: routing and the links read the payload.
-				mock.LeavePayloadOnDisk(src, models.PayloadAt{Offset: doc.off, Length: doc.n, Name: mock.Name})
 			}
 		}
 		if builder != nil {
