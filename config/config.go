@@ -134,7 +134,10 @@ type Config struct {
 
 // Selection configures metadata used by change-aware test selection.
 type Selection struct {
-	TestMapPath      string   `json:"testMapPath" yaml:"testMapPath" mapstructure:"testMapPath"`
+	Enabled     bool   `json:"enabled" yaml:"enabled" mapstructure:"enabled"`
+	TestMapPath string `json:"testMapPath" yaml:"testMapPath" mapstructure:"testMapPath"`
+	// ManifestPath is an optional YAML mapping "METHOD /path" to handler source files.
+	ManifestPath     string   `json:"manifestPath" yaml:"manifestPath" mapstructure:"manifestPath"`
 	ForceFullOnGlobs []string `json:"forceFullOnGlobs" yaml:"forceFullOnGlobs" mapstructure:"forceFullOnGlobs"`
 }
 
