@@ -16,6 +16,8 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestItemsContainerUnmarshal_DoesNotTreatFoldersAsRequests(t *testing.T) {
@@ -937,8 +939,11 @@ func TestCaptureMissingResponseWithCanceledContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	importer := NewPostmanImporter(ctx, zap.NewNop())
+	core, logs := observer.New(zapcore.DebugLevel)
+	importer := NewPostmanImporter(ctx, zap.New(core))
 	item := TestData{Request: PostmanRequest{Method: http.MethodGet, URL: server.URL}}
 	require.ErrorIs(t, importer.processEmptyResponse(&item, nil, ""), context.Canceled)
 	require.Empty(t, item.Response)
+	assert.Empty(t, logs.FilterLevelExact(zapcore.ErrorLevel).All(),
+		"cancellation should not be logged as an error")
 }
