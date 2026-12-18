@@ -69,6 +69,10 @@ func (h *HTTP) serveOnMiss(ctx context.Context, clientConn net.Conn, reqBuf []by
 	if !opts.OnMiss.PassesThroughOnMiss() {
 		return false, nil
 	}
+	if isCloudMetadataReplayTargetResolved(ctx, request, dstCfg) {
+		h.Logger.Debug("on-miss passthrough: refusing live dial to cloud metadata endpoint during replay")
+		return false, nil
+	}
 	if dstCfg == nil || dstCfg.Addr == "" {
 		h.Logger.Debug("on-miss passthrough: no upstream address known; falling back to hard miss")
 		return false, nil
@@ -182,6 +186,7 @@ func (h *HTTP) serveOnMiss(ctx context.Context, clientConn net.Conn, reqBuf []by
 // dial's and a handshake's error name it whole.
 func (h *HTTP) dialUpstream(ctx context.Context, dstCfg *models.ConditionalDstCfg) (conn net.Conn, err error) {
 	defer func() { err = models.HostsInError(ctx, err, dstCfg.Addr, tlsServerName(dstCfg)) }()
+	ctx = pUtil.WithBlockMetadataDials(ctx)
 	d := &net.Dialer{Timeout: 30 * time.Second}
 	raw, err := pUtil.DialDestinationWith(ctx, h.Logger,
 		pUtil.DialTarget{Addr: dstCfg.Addr, Fabricated: dstCfg.AddrFabricated},
