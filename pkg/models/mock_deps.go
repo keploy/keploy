@@ -76,13 +76,37 @@ func DepsOf(m *Mock) MockDeps {
 	if m == nil {
 		return MockDeps{}
 	}
-	mockDeps.RLock()
-	fn := mockDeps.byKind[m.Kind]
-	mockDeps.RUnlock()
+	if d := m.onDisk; d != nil && m.Kind != HTTP {
+		// Its payload is on disk: its deps were worked out from it when it
+		// was left there (LeavePayloadOnDisk). An HTTP mock's are worked out
+		// now, from the request part kept then (StatefulSequenceKey).
+		return d.deps.clone()
+	}
+	fn := mockDepsFuncOf(m.Kind)
 	if fn == nil {
 		return MockDeps{}
 	}
 	return fn(m)
+}
+
+// mockDepsFuncOf is the MockDepsFunc registered for kind, nil for none.
+func mockDepsFuncOf(kind Kind) MockDepsFunc {
+	mockDeps.RLock()
+	defer mockDeps.RUnlock()
+	return mockDeps.byKind[kind]
+}
+
+// clone is d with slices of its own, so a caller that appends to or changes
+// what DepsOf returned leaves a kept answer as it was.
+func (d MockDeps) clone() MockDeps {
+	var out MockDeps
+	if len(d.Provides) > 0 {
+		out.Provides = append([]string(nil), d.Provides...)
+	}
+	if len(d.Requires) > 0 {
+		out.Requires = append([]MockRequirement(nil), d.Requires...)
+	}
+	return out
 }
 
 // UnmetRequirement is a mock recorded against a key that no mock of its test

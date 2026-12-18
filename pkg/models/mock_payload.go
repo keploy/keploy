@@ -166,6 +166,20 @@ type payloadOnDisk struct {
 	// method, path, and fingerprint headers only) needed to run
 	// AnsweredByPassThrough after Spec.HTTPReq is dropped.
 	httpPassThrough *httpPassThroughMeta
+	// httpSequence is HTTPSequenceKey of an HTTP cursor recording's request
+	// (method, URL, body hash): the part of StatefulSequenceKey the payload
+	// gives. The rest (whether the mock is still a cursor recording, and its
+	// lifetime class) is worked out from the mock's state when it is asked
+	// for, as a replay can change that state (a curation re-classing a mock as
+	// background config). hasHTTPSequence is false for a mock that was no
+	// cursor recording when its payload was left on disk.
+	httpSequence    string
+	hasHTTPSequence bool
+	// deps is DepsOf's for a kind other than HTTP whose kind registers a
+	// MockDepsFunc (MySQL's prepared statements), worked out while the
+	// payload was in memory: those read only the payload and the metadata
+	// kept with the mock.
+	deps MockDeps
 }
 
 // onDiskPredicates is every registry whose predicates read a mock's payload;
@@ -207,6 +221,18 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 	d.messageDelivery, _ = isBuiltInMessageDelivery(m)
 	d.replaces = m.Spec.Authored.replaces()
 	d.httpPassThrough = extractHTTPPassThrough(m)
+	if m.Kind == HTTP {
+		// Only a cursor recording has a sequence (StatefulSequenceKey), so
+		// only its body is hashed: the read of a large file is not slowed by
+		// hashing every body. A replay that later makes a mock a cursor
+		// recording (none does: re-classing makes one reusable) finds no key.
+		if _, ok := StatefulSequenceKey(m); ok {
+			d.httpSequence = httpRequestSequenceKey(m)
+			d.hasHTTPSequence = true
+		}
+	} else if fn := mockDepsFuncOf(m.Kind); fn != nil {
+		d.deps = fn(m)
+	}
 	if f := m.Spec.Fault; f != nil {
 		kept := *f
 		kept.Observed = strings.Clone(f.Observed)
@@ -385,7 +411,13 @@ func (m *Mock) IndexEntryBytes() int64 {
 	}
 	d := m.onDisk
 	// d.at.Name is m.Name's string, not a copy.
-	n += str(d.summary) + str(d.target) + str(d.fingerprint)
+	n += str(d.summary) + str(d.target) + str(d.fingerprint) + str(d.httpSequence)
+	for _, k := range d.deps.Provides {
+		n += int(unsafe.Sizeof(k)) + str(k)
+	}
+	for _, r := range d.deps.Requires {
+		n += int(unsafe.Sizeof(r)) + str(r.Key)
+	}
 	if sr := d.stableRead; sr != nil {
 		n += int(unsafe.Sizeof(*sr)) + str(sr.Read) + str(sr.Answer)
 	}
