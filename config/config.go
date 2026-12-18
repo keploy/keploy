@@ -894,13 +894,17 @@ func TestSetNames(values []string) []string {
 	return out
 }
 
+// SetSelectedServices selects the services the contract command works on.
+// The flag is comma-separated and keeps the space after each comma, so the
+// names are trimmed and blank ones dropped, as SetSelectedTests does.
 func SetSelectedServices(conf *Config, services []string) {
-	// string is "s1,s2" so i want to get s1,s2
-	conf.Contract.Services = services
+	conf.Contract.Services = TestSetNames(services)
 }
 
+// SetSelectedContractTests selects the recorded test sets the contract command
+// reads, trimmed as SetSelectedServices trims the services.
 func SetSelectedContractTests(conf *Config, tests []string) {
-	conf.Contract.Tests = tests
+	conf.Contract.Tests = TestSetNames(tests)
 }
 
 // SetSelectedTestSets selects the test sets testSets names for a report,
