@@ -3,9 +3,7 @@ package postmanimport
 import (
 	"context"
 	"reflect"
-	"strings"
 	"testing"
-	"time"
 
 	"go.uber.org/zap"
 )
@@ -43,30 +41,48 @@ func TestExtractGlobalVariablesResolvesChains(t *testing.T) {
 	}
 }
 
-// A reference that closes a cycle must be left unresolved instead of being
-// followed forever.
+// A reference that closes a cycle is left exactly as written, and the variables
+// on the cycle keep their recorded text instead of growing or swapping.
 func TestExtractGlobalVariablesLeavesCycles(t *testing.T) {
 	pi := NewPostmanImporter(context.Background(), zap.NewNop())
-	done := make(chan map[string]string, 1)
-	go func() {
-		done <- pi.extractGlobalVariables(postmanVars(
-			"a", "{{b}}",
-			"b", "{{a}}",
-			"self", "{{self}}",
-			"unknown", "{{nope}}",
-		))
-	}()
 
-	var got map[string]string
-	select {
-	case got = <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("extractGlobalVariables did not finish: a cycle was followed")
+	cases := []struct {
+		name string
+		kv   []string
+		want map[string]string
+	}{
+		{
+			name: "two step cycle keeps both values as written",
+			kv:   []string{"a", "{{b}}", "b", "{{a}}"},
+			want: map[string]string{"a": "{{b}}", "b": "{{a}}"},
+		},
+		{
+			name: "self reference with a prefix",
+			kv:   []string{"a", "x{{a}}"},
+			want: map[string]string{"a": "x{{a}}"},
+		},
+		{
+			name: "doubled self reference does not grow",
+			kv:   []string{"a", "{{a}}{{a}}"},
+			want: map[string]string{"a": "{{a}}{{a}}"},
+		},
+		{
+			name: "prefix into a cycle",
+			kv:   []string{"a", "/v1{{b}}", "b", "{{a}}"},
+			want: map[string]string{"a": "/v1{{b}}", "b": "{{a}}"},
+		},
+		{
+			name: "unknown reference is kept",
+			kv:   []string{"a", "{{nope}}"},
+			want: map[string]string{"a": "{{nope}}"},
+		},
 	}
-
-	for _, key := range []string{"a", "b", "self", "unknown"} {
-		if !strings.Contains(got[key], "{{") {
-			t.Errorf("%s = %q, want its unresolved reference left as written", key, got[key])
-		}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := pi.extractGlobalVariables(postmanVars(c.kv...))
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("got %v, want %v", got, c.want)
+			}
+		})
 	}
 }
