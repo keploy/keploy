@@ -638,7 +638,7 @@ func (r *Report) GenerateReport(ctx context.Context) error {
 		// per-suite aggregates); --report-path addresses a single test-set
 		// file with no run identity, so the combination is rejected rather
 		// than silently emitting a run-shaped document about one file.
-		if config.IsMachineReportFormat(r.config.Report.Format) {
+		if config.IsMachineReportFormat(r.config.Report.Format) || r.config.Report.Format == config.ReportFormatGitHub {
 			return fmt.Errorf("--format %s is not supported with --report-path; use the database-backed report path instead", r.config.Report.Format)
 		}
 		// File mode (single test-set file)
@@ -707,6 +707,37 @@ func (r *Report) GenerateReport(ctx context.Context) error {
 			}
 		}
 		return r.generateNDJSON(latestRunID, reports)
+	}
+
+	// --format github: Actions job summary + annotations, like the
+	// machine formats a whole-run projection. Placed before the global
+	// --json blob so an explicit format wins, as NDJSON does above.
+	if r.config.Report.Format == config.ReportFormatGitHub {
+		reports, err := r.collectReports(ctx, latestRunID, testSetIDs)
+		if err != nil {
+			return fmt.Errorf("failed to collect reports for github output: %w", err)
+		}
+		if len(r.config.Report.TestCaseIDs) > 0 {
+			for name, rep := range reports {
+				rep.Tests = r.filterTestsByIDs(rep.Tests, r.config.Report.TestCaseIDs)
+				rep.Total = len(rep.Tests)
+				rep.Success, rep.Failure, rep.Ignored, rep.Obsolete = 0, 0, 0, 0
+				for _, t := range rep.Tests {
+					switch t.Status {
+					case models.TestStatusPassed:
+						rep.Success++
+					case models.TestStatusFailed:
+						rep.Failure++
+					case models.TestStatusIgnored:
+						rep.Ignored++
+					case models.TestStatusObsolete:
+						rep.Obsolete++
+					}
+				}
+				reports[name] = rep
+			}
+		}
+		return r.generateGitHub(latestRunID, reports)
 	}
 
 	if r.config.JSONOutput {
