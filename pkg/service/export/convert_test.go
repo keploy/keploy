@@ -125,28 +125,40 @@ func TestConvertRequestBodyOptionsFollowTheRequestContentType(t *testing.T) {
 }
 
 func TestConvertRequestURLPreservesEscapedPathSegments(t *testing.T) {
-	schema := convertSchema(nil, "", "")
-	schema.Request.URL = "http://example.com/files/a%2Fb"
-	collection := ConvertKeployHTTPToPostmanCollection(zap.NewNop(), schema)
-
-	data, err := json.Marshal(collection)
-	if err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		name string
+		url  string
+		want []string
+	}{
+		{name: "encoded slash stays in its segment", url: "http://example.com/files/a%2Fb", want: []string{"files", "a%2Fb"}},
+		{name: "trailing slash is preserved", url: "http://example.com/files/", want: []string{"files", ""}},
 	}
 
-	var item struct {
-		Request struct {
-			URL struct {
-				Path []string
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := convertSchema(nil, "", "")
+			schema.Request.URL = tc.url
+			collection := ConvertKeployHTTPToPostmanCollection(zap.NewNop(), schema)
+
+			data, err := json.Marshal(collection)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-	}
-	if err := json.Unmarshal(data, &item); err != nil {
-		t.Fatal(err)
-	}
 
-	want := []string{"files", "a%2Fb"}
-	if !reflect.DeepEqual(item.Request.URL.Path, want) {
-		t.Errorf("path = %v, want %v", item.Request.URL.Path, want)
+			var item struct {
+				Request struct {
+					URL struct {
+						Path []string
+					}
+				}
+			}
+			if err := json.Unmarshal(data, &item); err != nil {
+				t.Fatal(err)
+			}
+
+			if !reflect.DeepEqual(item.Request.URL.Path, tc.want) {
+				t.Errorf("path = %v, want %v", item.Request.URL.Path, tc.want)
+			}
+		})
 	}
 }

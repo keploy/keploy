@@ -41,7 +41,7 @@ func ConvertKeployHTTPToPostmanCollection(logger *zap.Logger, http *models.HTTPS
 		"protocol": parsedURL.Scheme,
 		"host":     []string{parsedURL.Hostname()},
 		"port":     parsedURL.Port(),
-		"path":     strings.Split(strings.Trim(parsedURL.EscapedPath(), "/"), "/"),
+		"path":     strings.Split(strings.TrimPrefix(parsedURL.EscapedPath(), "/"), "/"),
 		"query":    http.Request.URLParams,
 	}
 	request.Method = string(http.Request.Method)
