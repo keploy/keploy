@@ -47,6 +47,66 @@ func convertSchema(reqForm []models.FormData, reqCT, respCT string) *models.HTTP
 	}
 }
 
+// requestPathOf returns the Postman url.path array for a request with the given URL.
+func requestPathOf(t *testing.T, rawURL string) []string {
+	t.Helper()
+	s := &models.HTTPSchema{Request: models.HTTPReq{Method: "GET", URL: rawURL}}
+	c := ConvertKeployHTTPToPostmanCollection(zap.NewNop(), s)
+	if c == nil {
+		t.Fatal("collection is nil")
+	}
+	req, ok := c["request"].(postmanimport.PostmanRequest)
+	if !ok {
+		t.Fatalf("request has type %T, want PostmanRequest", c["request"])
+	}
+	urlMap, ok := req.URL.(map[string]interface{})
+	if !ok {
+		t.Fatalf("url has type %T, want map[string]interface{}", req.URL)
+	}
+	path, ok := urlMap["path"].([]string)
+	if !ok {
+		t.Fatalf("path has type %T, want []string", urlMap["path"])
+	}
+	return path
+}
+
+// TestConvertURLPathKeepsEncodedSeparators locks the Postman path array to the
+// URL's ESCAPED path. It used to be built from parsedURL.Path, which Go has
+// already decoded: http://example.com/files/a%2Fb was exported as
+// "files/a/b", so Postman could no longer rebuild the original request path
+// and APIs that use encoded slashes inside an identifier were broken.
+func TestConvertURLPathKeepsEncodedSeparators(t *testing.T) {
+	tests := []struct {
+		name   string
+		rawURL string
+		want   []string
+	}{
+		{
+			name:   "encoded slash stays inside its segment",
+			rawURL: "http://example.com/files/a%2Fb",
+			want:   []string{"files/a%2Fb"},
+		},
+		{
+			name:   "plain path is unchanged",
+			rawURL: "http://example.com/files/a/b",
+			want:   []string{"files/a/b"},
+		},
+		{
+			name:   "root path stays empty",
+			rawURL: "http://example.com",
+			want:   []string{""},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := requestPathOf(t, tc.rawURL); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("path = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
 func requestBodyOf(t *testing.T, s *models.HTTPSchema) postmanimport.PostmanRequestBody {
 	t.Helper()
 	c := ConvertKeployHTTPToPostmanCollection(zap.NewNop(), s)
