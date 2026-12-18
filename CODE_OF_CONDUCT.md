@@ -117,7 +117,7 @@ the community.
 ## Contact info
 
 * [Slack](https://keploy.io/slack)
-* [Mail](hello@keploy.io)
+* [Mail](mailto:hello@keploy.io)
 
 ## Support 🙏 
 
