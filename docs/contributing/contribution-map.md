@@ -10,14 +10,14 @@ mechanics, see `AGENTS.md` in the repository root and
 
 ## The repositories
 
-| Repository | What lives there | Public contributions |
-|---|---|---|
-| `keploy/keploy` | The open-source CLI: record/test verbs, agent, proxy, matchers, OSS protocol parsers, on-disk formats. | Yes — most fixes and features start here. |
-| `keploy/integrations` | Additional protocol parsers, private to Keploy. Fetched only in CI and downstream builds, never in a clean clone's module graph. | No — private. If your bug is in a private parser, file the issue in `keploy/keploy` against the observable behaviour (wrong mock, decode failure) and maintainers will route it. |
-| `keploy/enterprise` | The commercial build: wider platform interceptors (native macOS/Windows capture), enterprise hooks, hosted features. Built on this repository's interfaces ("thin hooks" register into `cli/provider`). | No — private. Behaviour that exists only there is reported the same way: observable symptom in `keploy/keploy`, routed by maintainers. |
-| `keploy/docs` | The documentation site (Docusaurus). Current-version pages live in `versioned_docs/version-4.0.0/`; archived versions are historical. | Yes. Follow that repository's `STYLE.md` and land feature docs in the current version only. |
-| `keploy/samples-go`, `samples-python`, `samples-typescript`, `samples-java` | Minimal sample applications per language, used by this repository's CI matrix for end-to-end record/replay. | Yes — new samples and fixes welcome; a behaviour change without sample coverage is hard to verify (see below). |
-| `keploy/go-sdk`, `java-sdk`, `typescript-sdk`, `python-sdk` | Test-framework integrations shipped per ecosystem (for example the Go `keploytest` helpers). | Yes, per repository. Version pins in docs must match a released SDK version. |
+| Repository                                                                  | What lives there                                                                                                                                                                                        | Public contributions                                                                                                                                                             |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `keploy/keploy`                                                             | The open-source CLI: record/test verbs, agent, proxy, matchers, OSS protocol parsers, on-disk formats.                                                                                                  | Yes — most fixes and features start here.                                                                                                                                        |
+| `keploy/integrations`                                                       | Additional protocol parsers, private to Keploy. Fetched only in CI and downstream builds, never in a clean clone's module graph.                                                                        | No — private. If your bug is in a private parser, file the issue in `keploy/keploy` against the observable behaviour (wrong mock, decode failure) and maintainers will route it. |
+| `keploy/enterprise`                                                         | The commercial build: wider platform interceptors (native macOS/Windows capture), enterprise hooks, hosted features. Built on this repository's interfaces ("thin hooks" register into `cli/provider`). | No — private. Behaviour that exists only there is reported the same way: observable symptom in `keploy/keploy`, routed by maintainers.                                           |
+| `keploy/docs`                                                               | The documentation site (Docusaurus). Current-version pages live in `versioned_docs/version-4.0.0/`; archived versions are historical.                                                                   | Yes. Follow that repository's `STYLE.md` and land feature docs in the current version only.                                                                                      |
+| `keploy/samples-go`, `samples-python`, `samples-typescript`, `samples-java` | Minimal sample applications per language, used by this repository's CI matrix for end-to-end record/replay.                                                                                             | Yes — new samples and fixes welcome; a behaviour change without sample coverage is hard to verify (see below).                                                                   |
+| `keploy/go-sdk`, `java-sdk`, `typescript-sdk`, `python-sdk`                 | Test-framework integrations shipped per ecosystem (for example the Go `keploytest` helpers).                                                                                                            | Yes, per repository. Version pins in docs must match a released SDK version.                                                                                                     |
 
 ## Editions: why the same command behaves differently
 
@@ -51,13 +51,35 @@ counterpart (a new hook in `keploy`, its implementation in
 1. Land the public side first: the interface, the registration
    point, and tests that exercise it with a fake. Public CI must
    stay green without the private code.
-2. Pair the branches for CI by adding an `Integration-Ref: <branch>`
-   line to the public PR body — the `setup-private-parsers` action
-   resolves cross-repo pairings in that order (explicit
-   `Integration-Ref:` line, then same-named head branch, then
-   `vars.INTEGRATION_REF`, then `main`). Without it, CI tests your
-   public branch against the private `main`, which may not have the
-   counterpart yet.
+2. Pair the branches for CI — for `keploy/integrations` counterparts,
+   add an `Integration-Ref: <branch>` line to the public PR body.
+   The `setup-private-parsers` action resolves the ref in that order
+   (explicit `Integration-Ref:` line, then same-named head branch,
+   then `vars.INTEGRATION_REF`, then `main`). Without it, CI tests
+   your public branch against the private `main`, which may not
+   have the counterpart yet. Two limits to know:
+
+   - **Fork PRs cannot pair.** CI fetches the private parsers only
+     for same-repository PRs and pushes to `main` —
+     `prepare_and_run.yml` skips `setup-private-parsers` when the
+     PR head is a fork, so an `Integration-Ref:` line there is
+     ignored. Ask a maintainer to run the paired check instead,
+     for example by pushing your branch into `keploy/keploy` or
+     opening the pairing from a same-repository branch.
+   - **A pairing can silently fall back.** If the named ref does
+     not exist or its fetch fails, the action moves on to the next
+     candidate and ultimately builds against `main`. Before
+     treating a pairing as verified, check the `Config Git & Fetch`
+     step log for `Fetched integrations@<ref>` and confirm it is
+     the ref you named.
+
+   `keploy/enterprise` counterparts are **not** paired by
+   `Integration-Ref:` — that mechanism selects a
+   `keploy/integrations` ref only. Enterprise verification runs in
+   the enterprise repository's own CI, driven by maintainers;
+   describe the public-side contract in the PR body so the
+   enterprise side can be exercised against it.
+
 3. Never commit a private repository's code, traces, or test
    fixtures into a public repository to "show the fix" — describe
    the behaviour and link the private change by reference only, and
