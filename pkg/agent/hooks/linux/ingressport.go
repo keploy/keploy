@@ -21,7 +21,7 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
-	"go.keploy.io/server/v3/utils/plaintcp"
+	"go.keploy.io/server/v3/utils/bindaddr"
 )
 
 // ingressHold holds an application's moved ports from inside its bind, so a
@@ -51,7 +51,9 @@ type ingressHold struct {
 	agentExit  link.Link     // k_ingress_agent_exit on sched_process_exit: the agent's exit stops the steering
 	agentKill  link.Link     // k_ingress_agent_killed on signal_generate: a SIGKILL sent to the agent does, as it is sent
 	seed       *ebpf.Program // k_ingress_seed, a restarted agent's seeding (BPF_PROG_TEST_RUN)
-	park       net.Listener  // dual-stack, MPTCP off, so a sockmap takes it
+	park       net.Listener  // MultiListener(park4, park6) or park4 alone when IPv6 disabled
+	park4      net.Listener  // 127.0.0.1:0 plain TCP, ingress_park[0]
+	park6      net.Listener  // [::1]:0 IPV6_V6ONLY=1 plain TCP, ingress_park[1] (nil if IPv6 disabled)
 	forwarders *ebpf.Map     // ingress_forwarders, a sockhash by port
 	parkMap    *ebpf.Map     // ingress_park, the park's sockmap
 	yielded    *ebpf.Map     // ingress_yielded, the ports the agent yields
@@ -197,13 +199,14 @@ func (h *Hooks) startIngressHold(ctx context.Context, cgroupPath string, reserve
 }
 
 // ingressParkReservedPorts returns the sorted, deduplicated set of TCP ports
-// that the ingress park listener must not claim when binding [::]:0. The park
-// listener is opened during Hooks.Load before StartProxy and StartAgentServer
-// bind the agent's own ports; when one of those ports lies inside Linux's
-// ip_local_port_range (for example Kubernetes sidecar control-plane port
-// 45995 inside 32768-60999), an unconstrained [::]:0 bind can steal it,
-// leaving StartAgentServer stuck in EADDRINUSE while incoming health checks
-// complete TCP handshakes into the unaccepted park queue and time out.
+// that the ingress park listeners must not claim when binding 127.0.0.1:0 and
+// [::1]:0. The park listeners are opened during Hooks.Load before StartProxy
+// and StartAgentServer bind the agent's own ports; when one of those ports
+// lies inside Linux's ip_local_port_range (for example Kubernetes sidecar
+// control-plane port 45995 inside 32768-60999), an unconstrained ephemeral
+// bind can steal it, leaving StartAgentServer stuck in EADDRINUSE while
+// incoming health checks complete TCP handshakes into the unaccepted park
+// queue and time out.
 func (h *Hooks) ingressParkReservedPorts(opts agent.HookCfg, setupOpts config.Agent) []uint16 {
 	seen := make(map[uint16]struct{})
 	addUint32 := func(p uint32) {
@@ -290,16 +293,38 @@ func ingressParkListenerPort(ln net.Listener) uint16 {
 	return uint16(n)
 }
 
-// ingressParkListen opens the ingress park TCP listener. Tests may swap it
-// to exercise reserved-port collision avoidance through startIngressHold and
-// loadIngressHold without waiting for the kernel to pick a specific port.
-var ingressParkListen = plaintcp.Listen
+// ingressParkListen opens an ingress park TCP listener on a concrete loopback
+// address. Tests may swap it to exercise reserved-port collision avoidance
+// through startIngressHold and loadIngressHold without waiting for the kernel
+// to pick a specific port.
+var ingressParkListen = func(ctx context.Context, _ string, address string) (net.Listener, error) {
+	host, portStr, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	sa, err := bindaddr.ParseSpecific(host)
+	if err != nil {
+		return nil, err
+	}
+	p, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return nil, err
+	}
+	return bindaddr.ListenTCP(ctx, sa, uint16(p))
+}
 
-// openIngressPark opens the dual-stack plain-TCP park listener on [::]:0
-// without claiming any port in reserved. Any listener that lands on a reserved
-// port is kept open while asking the kernel for another so the same port is
-// not handed back, and all colliding listeners are closed before returning.
+// openIngressPark opens the IPv4 loopback plain-TCP park listener on 127.0.0.1:0
+// without claiming any port in reserved.
 func openIngressPark(listen func(context.Context, string, string) (net.Listener, error), reserved []uint16) (net.Listener, error) {
+	return openIngressParkOn(listen, "tcp4", "127.0.0.1:0", reserved)
+}
+
+// openIngressParkOn opens a plain-TCP park listener on the given concrete
+// loopback address without claiming any port in reserved. Any listener that
+// lands on a reserved port is kept open while asking the kernel for another so
+// the same port is not handed back, and all colliding listeners are closed
+// before returning.
+func openIngressParkOn(listen func(context.Context, string, string) (net.Listener, error), network, address string, reserved []uint16) (net.Listener, error) {
 	avoid := make(map[uint16]struct{}, len(reserved))
 	for _, p := range reserved {
 		if p != 0 {
@@ -314,10 +339,10 @@ func openIngressPark(listen func(context.Context, string, string) (net.Listener,
 	}()
 	maxAttempts := len(avoid) + 1
 	for i := 0; i < maxAttempts; i++ {
-		ln, err := listen(context.Background(), "tcp", "[::]:0")
+		ln, err := listen(context.Background(), network, address)
 		if err != nil {
 			if len(held) > 0 {
-				return nil, fmt.Errorf("ingress park listener could not avoid reserved ports %v: %w", reserved, err)
+				return nil, fmt.Errorf("ingress park listener (%s) could not avoid reserved ports %v: %w", address, reserved, err)
 			}
 			return nil, err
 		}
@@ -327,7 +352,31 @@ func openIngressPark(listen func(context.Context, string, string) (net.Listener,
 		}
 		held = append(held, ln)
 	}
-	return nil, fmt.Errorf("ingress park listener could not avoid reserved ports %v after %d attempts", reserved, maxAttempts)
+	return nil, fmt.Errorf("ingress park listener (%s) could not avoid reserved ports %v after %d attempts", address, reserved, maxAttempts)
+}
+
+// openIngressParkPair opens the required IPv4 loopback park listener
+// (127.0.0.1:0) and the optional IPv6 loopback park listener ([::1]:0).
+// IPv6 bind failures are tolerated only when bindaddr.IsIPv6Unavailable(err6)
+// reports IPv6 is disabled on the host/loopback; any other error closes park4
+// and fails closed so real bind/resource errors are never hidden.
+func openIngressParkPair(logger *zap.Logger, listen func(context.Context, string, string) (net.Listener, error), reserved []uint16) (park4 net.Listener, park6 net.Listener, err error) {
+	park4, err = openIngressParkOn(listen, "tcp4", "127.0.0.1:0", reserved)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open the IPv4 ingress park listener: %w", err)
+	}
+	park6, err6 := openIngressParkOn(listen, "tcp6", "[::1]:0", reserved)
+	if err6 != nil {
+		if !bindaddr.IsIPv6Unavailable(err6) {
+			_ = park4.Close()
+			return nil, nil, fmt.Errorf("open the IPv6 ingress park listener: %w", err6)
+		}
+		if logger != nil {
+			logger.Debug("IPv6 loopback ingress park unavailable (IPv6 may be disabled on lo); steering IPv4 only", zap.Error(err6))
+		}
+		park6 = nil
+	}
+	return park4, park6, nil
 }
 
 func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingressHold, error) {
@@ -395,18 +444,32 @@ func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingress
 		return nil, errors.New("the ingress object lacks a program or map this agent needs: it is older than this agent")
 	}
 
-	// The park listener: plain TCP (a Go listener is MPTCP by default on a
-	// kernel with MPTCP, and a sockmap refuses one), dual-stack so one socket
-	// takes a moved port's IPv4 and IPv6 connections alike, and never on a port
-	// reserved for this agent's own control-plane, proxy, or DNS listeners.
-	park, err := openIngressPark(ingressParkListen, reserved)
+	// Two family-specific loopback park listeners (plain TCP, never MPTCP,
+	// never wildcard [::]:0):
+	//   - ingress_park[0] = 127.0.0.1:0 (required for AF_INET sk_lookup)
+	//   - ingress_park[1] = [::1]:0 IPV6_V6ONLY=1 (optional when IPv6 loopback
+	//     is disabled, e.g. net.ipv6.conf.lo.disable_ipv6=1)
+	park4, park6, err := openIngressParkPair(h.logger, ingressParkListen, reserved)
 	if err != nil {
 		coll.Close()
-		return nil, fmt.Errorf("open the ingress park listener: %w", err)
+		return nil, err
 	}
-	hold.park = park
-	// The park goes in the lookup's sockmap only once the ingress accepts on
-	// it (ArmIngressPark).
+	hold.park4 = park4
+	hold.park6 = park6
+	if park6 != nil {
+		ml, mlErr := bindaddr.NewMultiListener(park4, park6)
+		if mlErr != nil {
+			_ = park4.Close()
+			_ = park6.Close()
+			coll.Close()
+			return nil, fmt.Errorf("combine ingress park listeners: %w", mlErr)
+		}
+		hold.park = ml
+	} else {
+		hold.park = park4
+	}
+	// The parks go in the lookup's sockmap only once the ingress accepts on
+	// them (ArmIngressPark).
 
 	// The release program before the lookup: a note the bind hooks write
 	// is taken back when its socket goes, so a port the app let go is not
@@ -684,16 +747,22 @@ func (h *Hooks) armIngressPark() error {
 	if hold == nil {
 		return nil
 	}
-	if err := putListener(hold.parkMap, 0, hold.park); err != nil {
-		return fmt.Errorf("put the park listener in the sockmap: %w", err)
+	if err := putListener(hold.parkMap, 0, hold.park4); err != nil {
+		return fmt.Errorf("put the IPv4 park listener in the sockmap: %w", err)
+	}
+	if hold.park6 != nil {
+		if err := putListener(hold.parkMap, 1, hold.park6); err != nil {
+			_ = hold.parkMap.Delete(uint32(0))
+			return fmt.Errorf("put the IPv6 park listener in the sockmap: %w", err)
+		}
 	}
 	return nil
 }
 
-// StopIngressPark takes the park out of the lookup's sockmap and closes it,
-// for an ingress manager whose park accept loop stopped: a call to a moved
-// port that no forwarder takes is then refused, as without the hold, never
-// held for a park nothing accepts. A no-op when nothing is held.
+// StopIngressPark takes the park listeners out of the lookup's sockmap and
+// closes them, for an ingress manager whose park accept loop stopped: a call
+// to a moved port that no forwarder takes is then refused, as without the
+// hold, never held for a park nothing accepts. A no-op when nothing is held.
 func (h *Hooks) StopIngressPark() {
 	h.ingressMu.RLock()
 	defer h.ingressMu.RUnlock()
@@ -702,8 +771,10 @@ func (h *Hooks) StopIngressPark() {
 		return
 	}
 	if hold.parkMap != nil {
-		if err := hold.parkMap.Delete(uint32(0)); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			h.logger.Debug("could not take the ingress park out of the lookup's sockmap; closing it does", zap.Error(err))
+		for _, slot := range []uint32{0, 1} {
+			if err := hold.parkMap.Delete(slot); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				h.logger.Debug("could not take the ingress park out of the lookup's sockmap; closing it does", zap.Uint32("slot", slot), zap.Error(err))
+			}
 		}
 	}
 	if hold.park != nil {

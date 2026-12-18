@@ -245,7 +245,7 @@ func osPicks(t *testing.T, ports ...int) *[]*pickListener {
 	t.Cleanup(func() { portListen = was })
 	picks := &[]*pickListener{}
 	portListen = func(_ context.Context, network, address string) (net.Listener, error) {
-		if network != "tcp" || address != ":0" || len(ports) == 0 {
+		if network != "tcp4" || address != "127.0.0.1:0" || len(ports) == 0 {
 			return nil, fmt.Errorf("unexpected listen on %s %s", network, address)
 		}
 		if n := len(*picks); n > 0 && (*picks)[n-1].closed {

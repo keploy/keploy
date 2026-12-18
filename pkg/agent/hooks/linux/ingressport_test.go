@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -133,7 +134,20 @@ func TestTheIngressObjectSharesEveryMapItHasWithTheMainObject(t *testing.T) {
 // A hold whose main object lacks one of the shared maps does not start, and
 // says which map it lacks; nothing of the ingress object is loaded first.
 func TestAHoldWithoutOneOfTheMainObjectsMapsNamesIt(t *testing.T) {
-	for _, missing := range ingressShared {
+	// Explicit expected list so removing a map (such as bind_event_seen) from
+	// ingressShared fails this test instead of silently shrinking the loop.
+	expectedShared := []string{
+		"app_port_info",
+		"app_port_binds",
+		"app_bind_socks",
+		"pending_holds",
+		"bind_event_seen",
+		"ingress_own_socks",
+		"ingress_own",
+		"ingress_callers",
+		"ingress_lookup_stats",
+	}
+	for _, missing := range expectedShared {
 		t.Run(missing, func(t *testing.T) {
 			h := NewHooks(zap.NewNop(), &config.Config{})
 			// Not loaded in the kernel: the guard only checks that each is there.
@@ -161,7 +175,7 @@ func TestAHoldWithoutOneOfTheMainObjectsMapsNamesIt(t *testing.T) {
 			case "ingress_lookup_stats":
 				h.objects.IngressLookupStats = nil
 			default:
-				t.Fatalf("ingressShared names %s, which this test does not know", missing)
+				t.Fatalf("expectedShared names %s, which this test does not know", missing)
 			}
 			hold, err := h.loadIngressHold(t.TempDir())
 			if hold != nil || err == nil || !strings.Contains(err.Error(), "the main object's "+missing+" is not loaded") {
@@ -169,6 +183,57 @@ func TestAHoldWithoutOneOfTheMainObjectsMapsNamesIt(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOpenIngressParkPairFailsClosedOnNonUnavailableIPv6Error(t *testing.T) {
+	t.Run("non-unavailable IPv6 bind error fails closed and closes park4", func(t *testing.T) {
+		var opened4 net.Listener
+		fakeListen := func(_ context.Context, network, address string) (net.Listener, error) {
+			if network == "tcp4" {
+				ln, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err != nil {
+					return nil, err
+				}
+				opened4 = ln
+				return ln, nil
+			}
+			return nil, &net.OpError{Op: "listen", Net: "tcp6", Err: syscall.EADDRINUSE}
+		}
+		park4, park6, err := openIngressParkPair(zap.NewNop(), fakeListen, nil)
+		if err == nil {
+			if park4 != nil {
+				_ = park4.Close()
+			}
+			if park6 != nil {
+				_ = park6.Close()
+			}
+			t.Fatalf("expected error on IPv6 EADDRINUSE, got nil (park4=%v park6=%v)", park4, park6)
+		}
+		if opened4 == nil {
+			t.Fatalf("expected IPv4 park listener to have been opened before IPv6 attempt")
+		}
+		// Verify park4 was closed when park6 failed.
+		if _, aerr := opened4.Accept(); aerr == nil {
+			t.Fatalf("expected park4 to be closed on park6 failure")
+		}
+	})
+
+	t.Run("IPv6 unavailable error degrades cleanly to IPv4-only park", func(t *testing.T) {
+		fakeListen := func(_ context.Context, network, _ string) (net.Listener, error) {
+			if network == "tcp4" {
+				return net.Listen("tcp4", "127.0.0.1:0")
+			}
+			return nil, &net.OpError{Op: "listen", Net: "tcp6", Err: syscall.EAFNOSUPPORT}
+		}
+		park4, park6, err := openIngressParkPair(zap.NewNop(), fakeListen, nil)
+		if err != nil {
+			t.Fatalf("expected IPv4-only fallback on EAFNOSUPPORT, got %v", err)
+		}
+		defer func() { _ = park4.Close() }()
+		if park4 == nil || park6 != nil {
+			t.Fatalf("got park4=%v park6=%v; want non-nil park4 and nil park6", park4, park6)
+		}
+	})
 }
 
 // The park listener goes into the sockmap by its socket: a map that is not
@@ -265,7 +330,7 @@ func TestOpenIngressParkAvoidsReservedPorts(t *testing.T) {
 		second := &fakeParkListener{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 45996}}
 		calls := 0
 		ln, err := openIngressPark(func(_ context.Context, network, address string) (net.Listener, error) {
-			if network != "tcp" || address != "[::]:0" {
+			if network != "tcp4" || address != "127.0.0.1:0" {
 				t.Fatalf("unexpected listen args (%q, %q)", network, address)
 			}
 			calls++

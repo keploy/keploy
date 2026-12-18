@@ -43,6 +43,7 @@ const (
 	bpfMapIngressCallers              = "ingress_callers"
 	bpfMapIngressLookupStats          = "ingress_lookup_stats"
 	bpfMapIngressOwn                  = "ingress_own"
+	bpfMapIngressOwnNetns             = "ingress_own_netns"
 	bpfMapIngressOwnSocks             = "ingress_own_socks"
 	bpfMapInstanceLost                = "instance_lost"
 	bpfMapInstanceOfTgid              = "instance_of_tgid"
@@ -224,6 +225,7 @@ type bpfMapSpecs struct {
 	IngressCallers              *ebpf.MapSpec `ebpf:"ingress_callers"`
 	IngressLookupStats          *ebpf.MapSpec `ebpf:"ingress_lookup_stats"`
 	IngressOwn                  *ebpf.MapSpec `ebpf:"ingress_own"`
+	IngressOwnNetns             *ebpf.MapSpec `ebpf:"ingress_own_netns"`
 	IngressOwnSocks             *ebpf.MapSpec `ebpf:"ingress_own_socks"`
 	InstanceLost                *ebpf.MapSpec `ebpf:"instance_lost"`
 	InstanceOfTgid              *ebpf.MapSpec `ebpf:"instance_of_tgid"`
@@ -317,6 +319,7 @@ type bpfMaps struct {
 	IngressCallers              *ebpf.Map `ebpf:"ingress_callers"`
 	IngressLookupStats          *ebpf.Map `ebpf:"ingress_lookup_stats"`
 	IngressOwn                  *ebpf.Map `ebpf:"ingress_own"`
+	IngressOwnNetns             *ebpf.Map `ebpf:"ingress_own_netns"`
 	IngressOwnSocks             *ebpf.Map `ebpf:"ingress_own_socks"`
 	InstanceLost                *ebpf.Map `ebpf:"instance_lost"`
 	InstanceOfTgid              *ebpf.Map `ebpf:"instance_of_tgid"`
@@ -386,6 +389,7 @@ func (m *bpfMaps) Close() error {
 		m.IngressCallers,
 		m.IngressLookupStats,
 		m.IngressOwn,
+		m.IngressOwnNetns,
 		m.IngressOwnSocks,
 		m.InstanceLost,
 		m.InstanceOfTgid,

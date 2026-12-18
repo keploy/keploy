@@ -4711,10 +4711,12 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 
 // mockAgentHost returns the loopback host to pair with the agent HTTP port.
 // In native mode the agent binds strictly to IPv4 loopback (127.0.0.1:%d, see
-// agentBindAddr in pkg/agent/routes/server.go); exporting "localhost" causes
+// agentBindAddrs in pkg/agent/routes/server.go); exporting "localhost" causes
 // dual-stack clients such as Python on Windows to attempt ::1 first and stall
 // ~2s per request waiting for the IPv6 connection timeout. Docker and compose
-// modes bind :%d inside the container and keep "localhost".
+// modes bind 127.0.0.1 plus UP container interface IPs inside the container
+// (published to 127.0.0.1 on the host) and keep "localhost" for compatibility
+// with existing docker/compose callers.
 func mockAgentHost(isDocker bool) string {
 	if isDocker {
 		return "localhost"
@@ -4727,8 +4729,9 @@ func mockAgentHost(isDocker bool) string {
 // plugin / glue-code can mark per-test boundaries
 // (POST {KEPLOY_MOCK_AGENT}/agent/scope/begin|end). The child inherits this
 // process's environment. Native mode binds 127.0.0.1:<agentPort> so it exports
-// http://127.0.0.1:<agentPort> directly; docker-run and docker-compose bind
-// :<agentPort> and keep http://localhost:<agentPort>. Harmless when unused.
+// http://127.0.0.1:<agentPort> directly; docker-run and docker-compose keep
+// http://localhost:<agentPort> for host-side published port compatibility.
+// Harmless when unused.
 //
 // Nothing at all outside mock mode: there the wrapped command is the
 // application under test, and it is handed nothing.
