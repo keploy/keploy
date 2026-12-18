@@ -249,6 +249,46 @@ Session-lifetime and connection-lifetime mocks are never dropped for
 this reason. Opt out with `KEPLOY_STRICT_MOCK_WINDOW=0` or with
 `test.strictMockWindow: false` in `keploy.yml`.
 
+### `KEPLOY_MEMORY_LIMIT_BYTES` — container limit, bytes (agent)
+
+The container memory limit in bytes, injected by the deployment
+(downward API) into replay sidecars and DaemonSet agents
+(`pkg/agent/memoryguard/limit.go`). The agent checks it before the
+cgroup files, so a `hostPID` pod whose `/proc/self/cgroup` resolves to
+the root cgroup still reads its authoritative limit (the budget source
+is reported as `env-memory-limit`). It feeds the mock budget's
+effective limit: `min(70% of limit, limit − 512 MiB)`.
+
+Only a positive decimal byte count counts. Unset, empty, `max`, zero
+or negative, unparsable, or at or over 4 PiB (`1<<52`, where a cgroup
+limit reads as no limit) is ignored and the agent falls through to
+cgroup v2 `memory.max`, then v1 `memory.limit_in_bytes`. No CLI flag
+or `keploy.yml` key sets it.
+
+### `KEPLOY_MOCK_RESIDENT_BUDGET` — mock residency override
+
+Overrides the mock residency budget B in the agent
+(`pkg/agent/proxy/mock_budget.go`). Default B is 30% of the effective
+`GOMEMLIMIT` (explicit `GOMEMLIMIT` if set, clamped to the
+cgroup-derived limit above, else a 1 GiB default).
+
+| Value | Effect |
+|---|---|
+| `40%` | That percentage (greater than 0, at most 100) of the effective limit. |
+| `300MiB`, `314572800` | Absolute bytes; IEC (`MiB`, `GiB`) and SI (`MB`, `M`) suffixes parse. |
+
+Unset or empty keeps the default. An invalid value — including a
+percentage outside (0, 100] — is ignored with one warning naming the
+fallback, never a zero budget.
+
+### `KEPLOY_MOCK_WINDOW` — mock window kill switch
+
+`off`, `0`, `false`, or `no` (any case, surrounding spaces ignored)
+disables the delta-retain and window paths and restores the full
+per-test restage (`MockWindowDisabled` in
+`pkg/agent/proxy/mock_budget.go`). Unset, or any other value, keeps
+the window enabled: on is the default.
+
 ### `KEPLOY_AGENT_OWNS_CONSUMED` — experimental, default off
 
 `1` or `true` (any case) makes the agent apply its own consumed-mock
