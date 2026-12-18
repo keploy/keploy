@@ -97,7 +97,7 @@ func runLogger() (*zap.Logger, *os.File, error) {
 func start(ctx context.Context) {
 	logger, logFile, err := newLogger()
 	if err != nil {
-		fmt.Println("Failed to start the logger for the CLI", err)
+		fmt.Fprintf(os.Stderr, "failed to initialize logger: %v\n", err)
 		utils.ErrCode = 1
 		return
 	}
@@ -406,7 +406,7 @@ func maybeAttachDebugFileSink(logger *zap.Logger, args []string) (*os.File, *log
 	if path == "" {
 		return nil, nil
 	}
-	if !flagOn(args, "debug") && !flagOn(args, "debug-file") {
+	if !flagOn(args, "debug") && !flagOn(args, "verbose") && !flagOn(args, "debug-file") {
 		return nil, nil
 	}
 	dir, name := filepath.Dir(path), filepath.Base(path)

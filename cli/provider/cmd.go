@@ -410,6 +410,9 @@ func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 
 	case "keploy":
 		cmd.PersistentFlags().Bool("debug", c.cfg.Debug, "Run in debug mode")
+		if cmd.PersistentFlags().Lookup("verbose") == nil {
+			cmd.PersistentFlags().Bool("verbose", c.cfg.Verbose, "Enable verbose debug logging (alias for --debug)")
+		}
 		cmd.PersistentFlags().Bool("disable-tele", c.cfg.DisableTele, "Run in telemetry mode")
 		cmd.PersistentFlags().Bool("disable-ansi", c.cfg.DisableANSI, "Disable ANSI color in logs")
 		cmd.PersistentFlags().String("storage-format", c.cfg.StorageFormat, "Serialization format for testcases/mocks/reports/mappings: yaml (default) or json")
@@ -1560,7 +1563,13 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 	if cmd.Name() != "agent" && !machine {
 		PrintLogo(log.PrimarySink(), disableAnsi)
 	}
-	if c.cfg.Debug {
+	if f := cmd.Flags().Lookup("verbose"); f != nil {
+		if verbose, err := cmd.Flags().GetBool("verbose"); err == nil && verbose {
+			c.cfg.Verbose = true
+		}
+	}
+	if c.cfg.Debug || c.cfg.Verbose {
+		c.cfg.Debug = true
 		logger, err := log.ChangeLogLevel(zap.DebugLevel)
 		*c.logger = *logger
 		if err != nil {
