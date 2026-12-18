@@ -368,6 +368,10 @@ func (pi *PostmanImporter) scanForEmptyResponses(collection *PostmanCollectionSt
 	return false
 }
 
+// promptCancelGrace is how long a failed read of the answer waits for the context
+// to be canceled, since an interrupt can end the read first.
+const promptCancelGrace = 200 * time.Millisecond
+
 // promptUserForCapture asks whether to capture the missing responses. It returns
 // the context's error if the import is canceled while it waits for the answer.
 func (pi *PostmanImporter) promptUserForCapture() (bool, error) {
@@ -397,6 +401,14 @@ func (pi *PostmanImporter) promptUserForCapture() (bool, error) {
 			return false, err
 		}
 		if a.err != nil {
+			// On Windows, Ctrl+C can end the read with io.EOF slightly before the
+			// context is canceled, so give the cancellation a moment to arrive
+			// before treating this as a plain input failure.
+			select {
+			case <-pi.ctx.Done():
+				return false, pi.ctx.Err()
+			case <-time.After(promptCancelGrace):
+			}
 			pi.logger.Error("Failed to read user input", zap.Error(a.err))
 			return false, nil
 		}
