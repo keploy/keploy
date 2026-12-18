@@ -247,6 +247,31 @@ type CmdConfigurator struct {
 	configRead bool
 }
 
+// CommandLogFields returns the command name and execution mode attached to
+// log lines for cmd. Operational commands use their name as the mode (record,
+// replay, test), while the agent reports the mode its --mode flag selected.
+func CommandLogFields(cmd *cobra.Command) (command, mode string) {
+	if cmd == nil {
+		return "", ""
+	}
+	command = cmd.Name()
+	mode = command
+	if command == "agent" && cmd.Flags().Lookup("mode") != nil {
+		if m, err := cmd.Flags().GetString("mode"); err == nil && m != "" {
+			mode = m
+		}
+	}
+	return command, mode
+}
+
+func (c *CmdConfigurator) attachCommandLogContext(cmd *cobra.Command) {
+	if c == nil || c.logger == nil {
+		return
+	}
+	command, mode := CommandLogFields(cmd)
+	*c.logger = *log.WithCommandContext(c.logger, command, mode)
+}
+
 // pinProvenSwitch is what the agent's --proven flag decides: the agent's
 // switch, pinned on or off from the flag (provenswitch.Pin). A variable only so
 // a test can see the call without pinning the switch for the rest of its
@@ -768,6 +793,7 @@ func aliasNormalizeFunc(_ *pflag.FlagSet, name string) pflag.NormalizedName {
 // test, which said nothing about the refusal and scrolled the line that did
 // out of view. A command Validate lets through is left as it was.
 func (c *CmdConfigurator) Validate(ctx context.Context, cmd *cobra.Command) error {
+	c.attachCommandLogContext(cmd)
 	err := c.validate(ctx, cmd)
 	if err != nil {
 		cmd.SilenceUsage = true
@@ -1454,6 +1480,7 @@ func (c *CmdConfigurator) keployFolderPath(path string) (string, error) {
 }
 
 func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command) error {
+	c.attachCommandLogContext(cmd)
 	// The calls keploy.yaml declares shared apply to every mock this process
 	// derives the lifetime of (loading a recording to replay it), and travel
 	// with the derived lifetime to the agent.
