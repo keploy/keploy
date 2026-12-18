@@ -12,8 +12,10 @@ import (
 
 // fakeProbes builds Probes with a scripted exec table keyed by
 // "name arg1 arg2" and a scripted filesystem (only listed paths exist).
+// The default CapEff is a typical root mask, so privileges passes
+// unless a test says otherwise.
 func fakeProbes(goos string, euid int, existing []string, execOut map[string]string) Probes {
-	return fakeProbesWithCaps(goos, euid, existing, execOut, "0000000000000000")
+	return fakeProbesWithCaps(goos, euid, existing, execOut, "000001ffffffffff")
 }
 
 func fakeProbesWithCaps(goos string, euid int, existing []string, execOut map[string]string, capEffHex string) Probes {
@@ -73,9 +75,9 @@ func TestRunLinuxAllPass(t *testing.T) {
 }
 
 func TestRunLinuxNonRootFailsRequired(t *testing.T) {
-	p := fakeProbes("linux", 1000,
+	p := fakeProbesWithCaps("linux", 1000,
 		[]string{"/sys/kernel/btf/vmlinux", "/sys/fs/cgroup/cgroup.controllers"},
-		allPassExec())
+		allPassExec(), "0000000000000000")
 	r := Run(context.Background(), p, "v3.0.0+oss")
 	priv := byName(r)["privileges"]
 	assert.Equal(t, StatusFail, priv.Status)
@@ -121,12 +123,13 @@ func TestRunMissingBTFAndLowUlimitWarn(t *testing.T) {
 	assert.False(t, r.Failed(context.Background()))
 }
 
-// A non-root process holding CAP_BPF+CAP_PERFMON (CapEff bits 39+38)
-// passes the privileges check instead of failing it.
+// A non-root process holding CAP_BPF+CAP_PERFMON+CAP_NET_ADMIN
+// (CapEff bits 39+38+12) passes the privileges check instead of
+// failing it.
 func TestRunLinuxNonRootWithCapabilitiesPasses(t *testing.T) {
 	p := fakeProbesWithCaps("linux", 1000,
 		[]string{"/sys/kernel/btf/vmlinux", "/sys/fs/cgroup/cgroup.controllers"},
-		allPassExec(), "000000c000000000")
+		allPassExec(), "000000c000001000")
 	r := Run(context.Background(), p, "v3.0.0+oss")
 	assert.Equal(t, StatusPass, byName(r)["privileges"].Status)
 	assert.False(t, r.Failed(context.Background()))
@@ -145,8 +148,63 @@ func TestRunLinuxCapabilitiesUnreadableWarns(t *testing.T) {
 	assert.False(t, r.Failed(context.Background()))
 }
 
+// Root is not enough when capabilities were dropped: UID 0 with an
+// empty effective set fails the required privileges check.
+func TestRunLinuxRootWithoutCapabilitiesFails(t *testing.T) {
+	p := fakeProbesWithCaps("linux", 0,
+		[]string{"/sys/kernel/btf/vmlinux", "/sys/fs/cgroup/cgroup.controllers"},
+		allPassExec(), "0000000000000000")
+	r := Run(context.Background(), p, "v3.0.0+oss")
+	priv := byName(r)["privileges"]
+	assert.Equal(t, StatusFail, priv.Status)
+	assert.True(t, priv.Required)
+	assert.True(t, r.Failed(context.Background()))
+}
+
+// CAP_BPF+CAP_PERFMON without CAP_NET_ADMIN cannot load the
+// cgroup-sock-addr/sock_ops programs: the split branch must fail.
+func TestRunLinuxSplitCapsWithoutNetAdminFails(t *testing.T) {
+	p := fakeProbesWithCaps("linux", 1000,
+		[]string{"/sys/kernel/btf/vmlinux", "/sys/fs/cgroup/cgroup.controllers"},
+		allPassExec(), "000000c000000000")
+	r := Run(context.Background(), p, "v3.0.0+oss")
+	assert.Equal(t, StatusFail, byName(r)["privileges"].Status)
+}
+
+// Unreadable capabilities warn even for root: inspection failure
+// never asserts presence or absence.
+func TestRunLinuxRootCapabilitiesUnreadableWarns(t *testing.T) {
+	p := fakeProbesWithCaps("linux", 0,
+		[]string{"/sys/kernel/btf/vmlinux", "/sys/fs/cgroup/cgroup.controllers"},
+		allPassExec(), "ERR")
+	r := Run(context.Background(), p, "v3.0.0+oss")
+	priv := byName(r)["privileges"]
+	assert.Equal(t, StatusWarn, priv.Status)
+	assert.NotEmpty(t, priv.Remediation)
+	assert.False(t, r.Failed(context.Background()))
+}
+
+// A kernel below 5.10 is reported as a (non-required) kernel fail —
+// the same floor record enforces — and 5.10 itself passes.
+func TestRunLinuxOldKernelReportedNotRequired(t *testing.T) {
+	execOut := allPassExec()
+	execOut["uname -r"] = "5.4.0-generic"
+	p := fakeProbes("linux", 0,
+		[]string{"/sys/kernel/btf/vmlinux", "/sys/fs/cgroup/cgroup.controllers"}, execOut)
+	r := Run(context.Background(), p, "v3.0.0+oss")
+	kern := byName(r)["kernel"]
+	assert.Equal(t, StatusFail, kern.Status)
+	assert.False(t, kern.Required)
+	assert.NotEmpty(t, kern.Remediation)
+	assert.False(t, r.Failed(context.Background()), "kernel alone never gates the exit status")
+
+	execOut["uname -r"] = "5.10.0-91-generic"
+	r = Run(context.Background(), p, "v3.0.0+oss")
+	assert.Equal(t, StatusPass, byName(r)["kernel"].Status)
+}
+
 func TestRenderText(t *testing.T) {
-	p := fakeProbes("linux", 1000, nil, allPassExec())
+	p := fakeProbesWithCaps("linux", 1000, nil, allPassExec(), "0000000000000000")
 	text := RenderText(Run(context.Background(), p, "v3.0.0+oss"))
 	require.Contains(t, text, "PASS os: linux/amd64")
 	require.Contains(t, text, "FAIL privileges:")

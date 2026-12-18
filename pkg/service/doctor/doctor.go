@@ -102,7 +102,16 @@ func DefaultProbes() Probes {
 		},
 		ReadFile: os.ReadFile,
 		Run: func(ctx context.Context, name string, args ...string) (string, error) {
-			out, err := exec.CommandContext(ctx, name, args...).Output()
+			cmd := exec.CommandContext(ctx, name, args...)
+			if name == "go" {
+				// Doctor installs nothing: GOTOOLCHAIN=local keeps
+				// `go version` from downloading (and caching) a
+				// newer toolchain just to answer the probe. The
+				// override is child-only; the parent environment
+				// is untouched.
+				cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
+			}
+			out, err := cmd.Output()
 			return strings.TrimSpace(string(out)), err
 		},
 	}
@@ -177,7 +186,41 @@ func kernelCheck(ctx context.Context, p Probes) Check {
 			Detail:      "could not determine the kernel release (uname -r failed)",
 			Remediation: "diagnosis continues without the kernel release; run `uname -r` manually if the kernel version matters"}
 	}
+	// The kernel floor is the same one record enforces at startup
+	// (isCompatible): below 5.10 there is no usable eBPF, so report
+	// it here — doctor is the command a user on such a kernel runs.
+	// Advisory (not required-fail): privileges alone gates the exit
+	// status, as documented on Doctor.
+	major, minor, ok := parseKernelRelease(out)
+	if !ok {
+		return Check{Name: "kernel", Status: StatusWarn,
+			Detail:      "could not parse the kernel release " + out,
+			Remediation: "check `uname -r` output manually; eBPF capture needs kernel 5.10 or newer"}
+	}
+	if major < 5 || (major == 5 && minor < 10) {
+		return Check{Name: "kernel", Status: StatusFail,
+			Detail:      fmt.Sprintf("kernel %s is below the 5.10 minimum for eBPF capture", out),
+			Remediation: "upgrade to a 5.10+ kernel, or run the app in Docker on a supported host; `keploy record` refuses to start on this kernel"}
+	}
 	return Check{Name: "kernel", Status: StatusPass, Detail: "kernel " + out}
+}
+
+// parseKernelRelease extracts major.minor from a uname -r string
+// such as "6.8.0-generic" or "5.15.0-91-generic".
+func parseKernelRelease(release string) (major, minor int, ok bool) {
+	fields := strings.FieldsFunc(release, func(r rune) bool {
+		return !(r >= '0' && r <= '9') && r != '.'
+	})
+	if len(fields) == 0 {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(fields[0], ".", 3)
+	if len(parts) < 2 {
+		return 0, 0, false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	return major, minor, err1 == nil && err2 == nil
 }
 
 func btfCheck(p Probes) Check {
@@ -205,6 +248,7 @@ func cgroupCheck(p Probes) Check {
 }
 
 const (
+	capNetAdmin = 12
 	capSysAdmin = 21
 	capPerfmon  = 38
 	capBpf      = 39
@@ -234,22 +278,29 @@ func privilegesCheck(p Probes) Check {
 	if p.GOOS != "linux" {
 		return Check{Name: "privileges", Status: StatusSkip, Detail: "only checked on Linux"}
 	}
-	if p.EUID() == 0 {
-		return Check{Name: "privileges", Status: StatusPass, Detail: "running as root", Required: true}
-	}
+	// Effective capabilities are the source of truth, for root too:
+	// a UID-0 process can run with an empty effective (and bounding)
+	// set, and cannot load eBPF programs then. CAP_NET_ADMIN is in
+	// the split branch because the cgroup-sock-addr/sock_ops programs
+	// need CAP_NET_ADMIN or CAP_SYS_ADMIN on 5.10+ kernels.
 	if eff, ok := p.capEff(); ok {
 		has := func(cap int) bool { return eff&(1<<cap) != 0 }
-		if has(capSysAdmin) || (has(capBpf) && has(capPerfmon)) {
+		who := fmt.Sprintf("uid %d", p.EUID())
+		if p.EUID() == 0 {
+			who = "root (uid 0)"
+		}
+		if has(capSysAdmin) || (has(capBpf) && has(capPerfmon) && has(capNetAdmin)) {
 			return Check{Name: "privileges", Status: StatusPass, Required: true,
-				Detail: fmt.Sprintf("running as uid %d with the required capabilities held (CapEff %016x)", p.EUID(), eff)}
+				Detail: fmt.Sprintf("running as %s with the required capabilities held (CapEff %016x)", who, eff)}
 		}
 		return Check{Name: "privileges", Status: StatusFail, Required: true,
-			Detail:      fmt.Sprintf("running as uid %d without CAP_BPF+CAP_PERFMON or CAP_SYS_ADMIN (CapEff %016x); native capture needs root or those capabilities", p.EUID(), eff),
-			Remediation: "re-run with sudo (sudo keploy record ...), or grant the keploy binary those capabilities (setcap cap_bpf,cap_perfmon+ep)"}
+			Detail:      fmt.Sprintf("running as %s without CAP_SYS_ADMIN, or CAP_BPF+CAP_PERFMON+CAP_NET_ADMIN (CapEff %016x); native capture needs those capabilities", who, eff),
+			Remediation: "re-run with sudo (sudo keploy record ...), or grant the keploy binary those capabilities (setcap cap_bpf,cap_perfmon,cap_net_admin+ep)"}
 	}
+	// Capabilities unreadable: warn, never assert — for root too.
 	return Check{Name: "privileges", Status: StatusWarn,
-		Detail:      "could not verify effective capabilities from /proc/self/status; native capture needs root or CAP_BPF+CAP_PERFMON",
-		Remediation: "if record then fails with permission denied, re-run with sudo or grant those capabilities (setcap cap_bpf,cap_perfmon+ep on the binary)"}
+		Detail:      "could not verify effective capabilities from /proc/self/status; native capture needs CAP_SYS_ADMIN, or CAP_BPF+CAP_PERFMON+CAP_NET_ADMIN",
+		Remediation: "if record then fails with permission denied, re-run with sudo or grant those capabilities (setcap cap_bpf,cap_perfmon,cap_net_admin+ep on the binary)"}
 }
 
 func dockerCheck(ctx context.Context, p Probes) Check {

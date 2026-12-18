@@ -776,12 +776,18 @@ func (c *CmdConfigurator) Validate(ctx context.Context, cmd *cobra.Command) erro
 }
 
 func (c *CmdConfigurator) validate(ctx context.Context, cmd *cobra.Command) error {
-	err := isCompatible(c.logger)
-	if err != nil {
-		return err
+	// Doctor diagnoses the host, so the recording startup gate must
+	// not run before it: on a kernel too old for eBPF, `keploy
+	// doctor` is exactly the command that has to explain why. Its
+	// kernel check reports the incompatibility in the result
+	// instead of this gate rejecting the diagnostic outright.
+	if cmd.Name() != "doctor" {
+		if err := isCompatible(c.logger); err != nil {
+			return err
+		}
 	}
 	defaultCfg := *c.cfg
-	err = c.PreProcessFlags(cmd)
+	err := c.PreProcessFlags(cmd)
 	if err != nil {
 		c.logger.Error("failed to preprocess flags", zap.Error(err))
 		return err
@@ -1045,23 +1051,41 @@ func (c *CmdConfigurator) PreProcessFlags(cmd *cobra.Command) error {
 				// appName, or a given --app-name or KEPLOY_APPNAME, which no
 				// file overrides.
 				named := viper.GetString("appName")
+				merged := true
 				if err := files.Merge(overridePath); err != nil {
-					errMsg := fmt.Sprintf("failed to merge override config file: %s", overridePath)
-					utils.LogError(c.logger, err, errMsg)
+					if cmd.Name() == "doctor" {
+						// Same fallback as the unreadable base
+						// file above: a malformed override must
+						// not stop the probes. Explicit flags
+						// still win over every file layer.
+						c.logger.Warn("doctor: ignoring unreadable override config file and continuing with defaults",
+							zap.String("file", overridePath), zap.Error(err))
+						merged = false
+					} else {
+						errMsg := fmt.Sprintf("failed to merge override config file: %s", overridePath)
+						utils.LogError(c.logger, err, errMsg)
+						return errors.New(errMsg)
+					}
+				}
+				if merged {
+					// A blank or null appName in the override names no app, so it
+					// is no choice, as a blank --app-name is none: keploy.yml's
+					// appName names the run, not the folder with a warning that
+					// keploy.yml names no app.
+					if strings.TrimSpace(viper.GetString("appName")) == "" {
+						viper.Set("appName", named)
+					}
+					c.logger.Info("merged override config file", zap.String("file", overridePath))
+				}
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				if cmd.Name() == "doctor" {
+					c.logger.Warn("doctor: ignoring unstatable override config file and continuing with defaults",
+						zap.String("file", overridePath), zap.Error(statErr))
+				} else {
+					errMsg := fmt.Sprintf("failed to stat override config file: %s", overridePath)
+					utils.LogError(c.logger, statErr, errMsg)
 					return errors.New(errMsg)
 				}
-				// A blank or null appName in the override names no app, so it
-				// is no choice, as a blank --app-name is none: keploy.yml's
-				// appName names the run, not the folder with a warning that
-				// keploy.yml names no app.
-				if strings.TrimSpace(viper.GetString("appName")) == "" {
-					viper.Set("appName", named)
-				}
-				c.logger.Info("merged override config file", zap.String("file", overridePath))
-			} else if !errors.Is(statErr, os.ErrNotExist) {
-				errMsg := fmt.Sprintf("failed to stat override config file: %s", overridePath)
-				utils.LogError(c.logger, statErr, errMsg)
-				return errors.New(errMsg)
 			}
 			IsConfigFileFound = true
 		}
@@ -1069,9 +1093,19 @@ func (c *CmdConfigurator) PreProcessFlags(cmd *cobra.Command) error {
 
 	// 7) Unmarshal, with test.globalNoise as the files write it
 	if err := files.Unmarshal(c.cfg); err != nil {
-		errMsg := "failed to unmarshal the config"
-		utils.LogError(c.logger, err, errMsg)
-		return errors.New(errMsg)
+		if cmd.Name() == "doctor" {
+			// A base file whose fields have the wrong types
+			// reads fine as raw YAML and only fails here, at
+			// typed decoding. Doctor ignores the app config:
+			// warn and continue flags-only (whatever decoding
+			// managed to fill stays unused by the probes)
+			// rather than stopping the diagnosis.
+			c.logger.Warn("doctor: ignoring undecodable config and continuing with defaults", zap.Error(err))
+		} else {
+			errMsg := "failed to unmarshal the config"
+			utils.LogError(c.logger, err, errMsg)
+			return errors.New(errMsg)
+		}
 	}
 
 	// 8) Persist the path used
