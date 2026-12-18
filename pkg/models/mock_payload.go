@@ -140,6 +140,11 @@ type payloadOnDisk struct {
 	longSummary, longTarget bool
 	// fingerprint is RequestFingerprint's.
 	fingerprint string
+	// deps is DepsOf's: the mock's links to the other mocks of its test set,
+	// read while the payload was still decoded. The kinds' deps functions read
+	// the payload (an HTTP request's sequence, a MySQL statement's commands),
+	// so they cannot answer for an entry without it.
+	deps MockDeps
 	// matched has the bit of each registry in onDiskPredicates that matched
 	// the mock.
 	matched uint8
@@ -188,6 +193,7 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 	d := &payloadOnDisk{
 		src:                     src,
 		at:                      at,
+		deps:                    DepsOf(m),
 		mysqlStatementLifecycle: m.IsMySQLStatementLifecycle(),
 		mysqlSessionReusable:    mysqlIsSessionReusableCommand(m),
 	}
@@ -343,9 +349,9 @@ func (m *Mock) IndexEntryFrom(src PayloadSource) *Mock {
 
 // IndexEntryBytes estimates the heap m, a mock whose payload is on disk, holds
 // of its own: the Mock and what LeavePayloadOnDisk kept of it (its strings,
-// metadata, async block and origin, and the payload's place and the answers
-// read from it). It is what a kept entry costs a cache of entries, 0 when m's
-// payload is not on disk.
+// metadata, async block and origin, and the payload's place, the answers read
+// from it and its links to the other mocks of its set). It is what a kept entry
+// costs a cache of entries, 0 when m's payload is not on disk.
 func (m *Mock) IndexEntryBytes() int64 {
 	if !m.PayloadOnDisk() {
 		return 0
@@ -377,6 +383,18 @@ func (m *Mock) IndexEntryBytes() int64 {
 	d := m.onDisk
 	// d.at.Name is m.Name's string, not a copy.
 	n += str(d.summary) + str(d.target) + str(d.fingerprint)
+	if ps := d.deps.Provides; len(ps) > 0 {
+		n += len(ps) * int(unsafe.Sizeof(""))
+		for _, key := range ps {
+			n += str(key)
+		}
+	}
+	if rs := d.deps.Requires; len(rs) > 0 {
+		n += len(rs) * int(unsafe.Sizeof(MockRequirement{}))
+		for _, r := range rs {
+			n += str(r.Key)
+		}
+	}
 	if f := d.fault; f != nil {
 		n += int(unsafe.Sizeof(*f)) + str(f.Observed)
 	}

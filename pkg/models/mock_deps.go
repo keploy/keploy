@@ -71,10 +71,15 @@ func RegisterMockDeps(kind Kind, fn MockDepsFunc) (previous MockDepsFunc) {
 }
 
 // DepsOf reads m's links to the other mocks of its test set; none when its
-// kind declares none.
+// kind declares none. A mock whose payload is on disk (LeavePayloadOnDisk)
+// answers with the links read while it was still decoded: its kind's links are
+// read from the payload.
 func DepsOf(m *Mock) MockDeps {
 	if m == nil {
 		return MockDeps{}
+	}
+	if m.onDisk != nil {
+		return m.onDisk.deps
 	}
 	mockDeps.RLock()
 	fn := mockDeps.byKind[m.Kind]

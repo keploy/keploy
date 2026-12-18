@@ -52,6 +52,50 @@ func TestMySQLDepsLinkAStatementsCommandsToItsPrepare(t *testing.T) {
 	}
 }
 
+// A mock whose payload a read left on disk (LeavePayloadOnDisk), and the index
+// entry copied from it (IndexEntryFrom), still answers what DepsOf reads of it
+// as it did whole: the links come from the payload (an HTTP request's stateful
+// sequence, a MySQL statement's commands), which an entry no longer holds.
+// Whatever keeps the providers of kept mocks reads them off entries.
+func TestDepsOfAMockWhosePayloadIsOnDisk(t *testing.T) {
+	recorded := map[string]func() *Mock{
+		"http stateful sequence": func() *Mock {
+			return httpRecording("GET", "http://counter/next", "", nil)
+		},
+		"mysql prepare": func() *Mock {
+			return mysqlStmtMock("mock-1", "3", &mysql.StmtPreparePacket{Query: "INSERT INTO t VALUES (?)"}, &mysql.StmtPrepareOkPacket{StatementID: 77})
+		},
+		"mysql execute": func() *Mock {
+			return mysqlStmtMock("mock-2", "3", &mysql.StmtExecutePacket{StatementID: 77}, &mysql.OKPacket{})
+		},
+	}
+	src := &fileSource{recorded: recorded}
+	for name, build := range recorded {
+		t.Run(name, func(t *testing.T) {
+			whole := build()
+			whole.DeriveLifetime()
+			want := DepsOf(whole)
+			if len(want.Provides)+len(want.Requires) == 0 {
+				t.Fatal("precondition: the mock has no links to keep")
+			}
+
+			m := build()
+			m.DeriveLifetime()
+			m.LeavePayloadOnDisk(src, PayloadAt{Name: name})
+			if got := DepsOf(m); !reflect.DeepEqual(got, want) {
+				t.Fatalf("DepsOf of a mock whose payload is on disk = %+v; whole %+v", got, want)
+			}
+			entry := m.IndexEntryFrom(src)
+			if entry == nil {
+				t.Fatal("the mock whose payload is on disk has no index entry")
+			}
+			if got := DepsOf(entry); !reflect.DeepEqual(got, want) {
+				t.Fatalf("DepsOf of an index entry = %+v; whole %+v", got, want)
+			}
+		})
+	}
+}
+
 func TestMockDepsCheckFindsTheRequirementsNoMockMeets(t *testing.T) {
 	prepare := mysqlStmtMock("mock-1", "0", &mysql.StmtPreparePacket{Query: "SELECT ?"}, &mysql.StmtPrepareOkPacket{StatementID: 1})
 	met := mysqlStmtMock("mock-2", "0", &mysql.StmtExecutePacket{StatementID: 1}, &mysql.OKPacket{})

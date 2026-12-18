@@ -86,6 +86,12 @@ func sameAsRead(t *testing.T, got, want models.TestSetMocks) {
 			if g, ws := asTheAgentGetsIt(t, sent), asTheAgentGetsIt(t, wantSent); !reflect.DeepEqual(g, ws) {
 				t.Fatalf("%s: the agent gets mock %s as\n%+v\na whole read sends\n%+v", pool.name, m.Name, g, ws)
 			}
+			// An entry keeps what its links to the other mocks of its set were
+			// read as, though its payload is gone: a prune or curation working
+			// on entries must see the same links as one working on the mocks.
+			if g, ws := models.DepsOf(m), models.DepsOf(sent); !reflect.DeepEqual(g, ws) {
+				t.Fatalf("%s: mock %s links to %+v; its payload read back links to %+v", pool.name, m.Name, g, ws)
+			}
 		}
 	}
 	if !reflect.DeepEqual(got.Skipped, want.Skipped) || !reflect.DeepEqual(got.SkippedWindowed, want.SkippedWindowed) {
