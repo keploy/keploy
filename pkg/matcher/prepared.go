@@ -368,7 +368,7 @@ func CountJSONFieldDiffs(exp, act JSONFields) int {
 	if exp.together != nil && act.together != nil {
 		// Under noise naming id keys: read together, as JSONFieldDiffs does.
 		e, a := collectBoth(exp.together.doc, act.together.doc, exp.together.ni)
-		added, removed, typeChanges, valueChanges := diffMaps(e, a)
+		added, removed, typeChanges, valueChanges := diffMaps(e, a, false)
 		return len(added) + len(removed) + len(typeChanges) + len(valueChanges)
 	}
 	exp, act = exp.alone(), act.alone()
