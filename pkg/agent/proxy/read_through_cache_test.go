@@ -9,6 +9,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func rtTestMongoMock(name, serviceID, respOwner string, ts time.Time) *models.Mock {
@@ -189,6 +190,92 @@ func TestReadThroughMemo_ConflictSentinelPairAcross60UMPs(t *testing.T) {
 				t.Fatal("new set after ResetForReplaySession should serve unconflicted key")
 			}
 		})
+	}
+}
+
+// TestReadThroughStore_ConflictRemovesOrderAndFreesCapacity verifies that a
+// conflicted key is removed from both the maps and the FIFO order slice, does
+// not keep pinning bytes, and does not consume the entry cap.
+func TestReadThroughStore_ConflictRemovesOrderAndFreesCapacity(t *testing.T) {
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	a := rtTestHTTPMock("", "/conflict", `{"v":1}`, base)
+	b := rtTestHTTPMock("", "/conflict", `{"v":2}`, base.Add(time.Millisecond))
+	keyA, okA := models.ReadThroughKey(a)
+	keyB, okB := models.ReadThroughKey(b)
+	if !okA || !okB || keyA != keyB {
+		t.Fatalf("conflict fixture keys = (%q,%v) vs (%q,%v), want same valid key", keyA, okA, keyB, okB)
+	}
+	digestA := models.ReadThroughResponseDigest(a)
+	digestB := models.ReadThroughResponseDigest(b)
+	if digestA == digestB {
+		t.Fatal("conflict fixture responses must have distinct digests")
+	}
+
+	var s readThroughStore
+	s.upsertKeyWithDigest(a, keyA, digestA, 2, zap.NewNop())
+	if len(s.order) != 1 || s.bytes <= 0 {
+		t.Fatalf("initial upsert: order=%d bytes=%d, want 1 and >0", len(s.order), s.bytes)
+	}
+
+	s.upsertKeyWithDigest(b, keyB, digestB, 2, zap.NewNop())
+	if len(s.order) != 0 || len(s.orderKeys) != 0 {
+		t.Fatalf("conflict left order=%d orderKeys=%d, want both 0", len(s.order), len(s.orderKeys))
+	}
+	if len(s.byKey) != 0 || len(s.byName) != 0 || len(s.respDigest) != 0 || s.bytes != 0 {
+		t.Fatalf("conflict left byKey=%d byName=%d respDigest=%d bytes=%d, want all empty/0",
+			len(s.byKey), len(s.byName), len(s.respDigest), s.bytes)
+	}
+	if _, poisoned := s.conflicted[keyA]; !poisoned {
+		t.Fatal("conflicted key was not poisoned")
+	}
+
+	// Two unique keys must still fit under capEntries=2 after the conflict, and
+	// the poisoned key must stay rejected.
+	c := rtTestHTTPMock("", "/c", `{"ok":1}`, base.Add(2*time.Millisecond))
+	d := rtTestHTTPMock("", "/d", `{"ok":1}`, base.Add(3*time.Millisecond))
+	for _, mk := range []*models.Mock{c, d} {
+		key, ok := models.ReadThroughKey(mk)
+		if !ok {
+			t.Fatalf("ReadThroughKey failed for %s", mk.Name)
+		}
+		s.upsertKeyWithDigest(mk, key, models.ReadThroughResponseDigest(mk), 2, zap.NewNop())
+	}
+	if len(s.order) != 2 || len(s.byKey) != 2 {
+		t.Fatalf("after conflict: order=%d byKey=%d, want 2/2", len(s.order), len(s.byKey))
+	}
+	s.upsertKeyWithDigest(a, keyA, digestA, 2, zap.NewNop())
+	if len(s.order) != 2 || len(s.byKey) != 2 {
+		t.Fatalf("poisoned key was reinserted: order=%d byKey=%d", len(s.order), len(s.byKey))
+	}
+}
+
+// TestReadThroughStore_LogsSizeOnStaging verifies that every staging logs the
+// read-through store's entry count and estimated bytes at debug level.
+func TestReadThroughStore_LogsSizeOnStaging(t *testing.T) {
+	core, logs := observer.New(zap.DebugLevel)
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.New(core))
+	defer mm.Close()
+
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	rt := rtTestHTTPMock("", "/v1/log", `{"ok":1}`, base)
+	mm.SetMocksWithWindow([]*models.Mock{rt}, nil, base, base.Add(10*time.Second))
+
+	entries := logs.FilterMessage("mockmanager: session read-through store size").All()
+	if len(entries) != 1 {
+		t.Fatalf("got %d store-size debug logs, want 1", len(entries))
+	}
+	ctx := entries[0].ContextMap()
+	if fmt.Sprint(ctx["entries"]) != "1" {
+		t.Fatalf("store-size log entries = %v, want 1", ctx["entries"])
+	}
+	if ctx["bytes"] == nil || fmt.Sprint(ctx["bytes"]) == "0" {
+		t.Fatalf("store-size log bytes = %v, want > 0", ctx["bytes"])
+	}
+
+	// A staging with no read-through mocks still logs the retained size.
+	mm.SetMocksWithWindow(nil, nil, base.Add(time.Second), base.Add(20*time.Second))
+	if got := len(logs.FilterMessage("mockmanager: session read-through store size").All()); got != 2 {
+		t.Fatalf("got %d store-size debug logs after second staging, want 2", got)
 	}
 }
 

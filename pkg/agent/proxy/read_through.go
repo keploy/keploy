@@ -220,7 +220,10 @@ type readThroughStore struct {
 	respDigest map[string]string
 	conflicted map[string]struct{}
 	order      []*models.Mock
+	orderKeys  []string
+	bytes      int64
 	warnedCap  bool
+	warnedByte bool
 	memo       readThroughMemo
 }
 
@@ -230,12 +233,83 @@ func (s *readThroughStore) clearTables() {
 	s.respDigest = nil
 	s.conflicted = nil
 	s.order = nil
+	s.orderKeys = nil
+	s.bytes = 0
 	s.warnedCap = false
+	s.warnedByte = false
 }
 
 func (s *readThroughStore) clear() {
 	s.clearTables()
 	s.memo.clear()
+}
+
+// removeOrderLocked removes mk from the FIFO order and its parallel key slice
+// while preserving the insertion order of the remaining entries.
+func (s *readThroughStore) removeOrderLocked(mk *models.Mock) bool {
+	for i, m := range s.order {
+		if m != mk {
+			continue
+		}
+		copy(s.order[i:], s.order[i+1:])
+		last := len(s.order) - 1
+		s.order[last] = nil
+		s.order = s.order[:last]
+		if i < len(s.orderKeys) {
+			copy(s.orderKeys[i:], s.orderKeys[i+1:])
+			s.orderKeys = s.orderKeys[:len(s.orderKeys)-1]
+		}
+		return true
+	}
+	return false
+}
+
+// evictOldestLocked drops the oldest entry from every index, subtracts its
+// estimated bytes, and releases its memo anchor so the payload can be GC'd.
+func (s *readThroughStore) evictOldestLocked() bool {
+	if len(s.order) == 0 {
+		return false
+	}
+	oldest := s.order[0]
+	key := ""
+	if len(s.orderKeys) > 0 {
+		key = s.orderKeys[0]
+	}
+	copy(s.order[0:], s.order[1:])
+	last := len(s.order) - 1
+	s.order[last] = nil
+	s.order = s.order[:last]
+	if len(s.orderKeys) > 0 {
+		copy(s.orderKeys[0:], s.orderKeys[1:])
+		s.orderKeys = s.orderKeys[:len(s.orderKeys)-1]
+	}
+	if oldest == nil {
+		return true
+	}
+	if key != "" && s.byKey[key] == oldest {
+		delete(s.byKey, key)
+		delete(s.respDigest, key)
+	}
+	if oldest.Name != "" && s.byName[oldest.Name] == oldest {
+		delete(s.byName, oldest.Name)
+	}
+	s.bytes -= estimateReadThroughMockBytes(oldest)
+	if s.bytes < 0 {
+		s.bytes = 0
+	}
+	s.memo.evict(oldest)
+	return true
+}
+
+func (s *readThroughStore) debugLogLocked(logger *zap.Logger) {
+	if logger == nil {
+		return
+	}
+	logger.Debug("mockmanager: session read-through store size",
+		zap.Int("entries", len(s.order)),
+		zap.Int64("bytes", s.bytes),
+		zap.Int("max_entries", models.DefaultReadThroughMaxEntries),
+		zap.Int64("max_bytes", models.DefaultReadThroughMaxBytes))
 }
 
 func (s *readThroughStore) upsertKey(mk *models.Mock, key string, capEntries int, logger *zap.Logger) {
@@ -270,6 +344,12 @@ func (s *readThroughStore) upsertKeyWithDigest(mk *models.Mock, key, digest stri
 			if existing != nil && existing.Name != "" {
 				delete(s.byName, existing.Name)
 			}
+			if existing != nil && s.removeOrderLocked(existing) {
+				s.bytes -= estimateReadThroughMockBytes(existing)
+				if s.bytes < 0 {
+					s.bytes = 0
+				}
+			}
 			s.memo.evict(existing)
 			s.conflicted[key] = struct{}{}
 			if logger != nil {
@@ -285,6 +365,21 @@ func (s *readThroughStore) upsertKeyWithDigest(mk *models.Mock, key, digest stri
 	if capEntries <= 0 {
 		capEntries = models.DefaultReadThroughMaxEntries
 	}
+	sz := estimateReadThroughMockBytes(mk)
+	if sz > models.DefaultReadThroughMaxBytes {
+		if !s.warnedByte && logger != nil {
+			s.warnedByte = true
+			logger.Warn("mockmanager: read-through mock exceeds session store byte cap; refusing to stage",
+				zap.String("mockName", mk.Name),
+				zap.Int64("bytes", sz),
+				zap.Int64("max_bytes", models.DefaultReadThroughMaxBytes),
+				zap.String("next_step", "reduce the response size or split recording duration if more distinct read-through payloads must be retained per session"))
+		}
+		return
+	}
+	for s.bytes+sz > models.DefaultReadThroughMaxBytes && len(s.order) > 0 {
+		s.evictOldestLocked()
+	}
 	if len(s.order) >= capEntries {
 		if !s.warnedCap && logger != nil {
 			s.warnedCap = true
@@ -295,12 +390,17 @@ func (s *readThroughStore) upsertKeyWithDigest(mk *models.Mock, key, digest stri
 		}
 		return
 	}
+	if s.bytes+sz > models.DefaultReadThroughMaxBytes {
+		return
+	}
 	s.byKey[key] = mk
 	s.respDigest[key] = digest
 	if mk.Name != "" {
 		s.byName[mk.Name] = mk
 	}
 	s.order = append(s.order, mk)
+	s.orderKeys = append(s.orderKeys, key)
+	s.bytes += sz
 }
 
 // estimateReadThroughMockBytes returns a fast, allocation-free estimate of the
