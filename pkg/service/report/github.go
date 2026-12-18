@@ -21,9 +21,9 @@ const maxGitHubAnnotations = 10
 const maxGitHubReasonChars = 200
 
 var (
-	gitHubDataEscaper      = strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A")
-	gitHubPropertyEscaper  = strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A", ":", "%3A", ",", "%2C")
-	githubMarkdownEscaper  = strings.NewReplacer("|", "\\|", "\r", " ", "\n", " ")
+	gitHubDataEscaper     = strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A")
+	gitHubPropertyEscaper = strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A", ":", "%3A", ",", "%2C")
+	githubMarkdownEscaper = strings.NewReplacer("|", "\\|", "\r", " ", "\n", " ")
 )
 
 // generateGitHub renders the --format github projection of a whole run:
@@ -32,7 +32,7 @@ var (
 // threaded one through config, else to r.out as well. It never changes
 // the report command's exit status: `keploy test` owns the failing exit.
 func (r *Report) generateGitHub(runID string, reports map[string]*models.TestReport) error {
-	for _, line := range buildGitHubAnnotations(reports) {
+	for _, line := range buildGitHubAnnotations(reports, r.resolveTestCaseFile) {
 		if _, err := r.out.WriteString(line + "\n"); err != nil {
 			return err
 		}
@@ -65,6 +65,126 @@ func gitHubSuiteNames(reports map[string]*models.TestReport) []string {
 	return names
 }
 
+// resolveTestCaseFile returns the test case's on-disk path the way
+// testdb discovery finds it: .yaml or .json (mixed directories are
+// supported), preferring the configured storage format when both
+// exist. It falls back to the .yaml spelling when neither exists on
+// disk (a report for a recording that has since moved), so the
+// annotation still names the conventional location.
+func (r *Report) resolveTestCaseFile(t models.TestResult) string {
+	if t.TestCasePath == "" {
+		return ""
+	}
+	id := gitHubTestID(t)
+	exts := []string{".yaml", ".json"}
+	if r.config != nil && r.config.StorageFormat == "json" {
+		exts = []string{".json", ".yaml"}
+	}
+	for _, ext := range exts {
+		p := filepath.Join(t.TestCasePath, "tests", id+ext)
+		if _, err := os.Stat(p); err == nil {
+			return filepath.ToSlash(p)
+		}
+	}
+	return filepath.ToSlash(filepath.Join(t.TestCasePath, "tests", id+".yaml"))
+}
+
+// gitHubSuiteCounts recounts a suite verdict-aware from its tests
+// when they are present: a not-judged row (VerdictUnknown) counts in
+// NONE of passed/failed/obsolete/ignored, however its status reads —
+// the persisted counters include a not-judged PASSED row in Success,
+// which would report a success rate the run never earned. Suites
+// without inline tests keep their persisted counters.
+func gitHubSuiteCounts(rep *models.TestReport) (passed, failed, obsolete, ignored, notJudged int) {
+	if len(rep.Tests) == 0 {
+		return rep.Success, rep.Failure, rep.Obsolete, rep.Ignored, 0
+	}
+	for _, t := range rep.Tests {
+		if len(t.VerdictUnknown()) > 0 {
+			notJudged++
+			continue
+		}
+		switch t.Status {
+		case models.TestStatusPassed:
+			passed++
+		case models.TestStatusFailed:
+			failed++
+		case models.TestStatusObsolete:
+			obsolete++
+		case models.TestStatusIgnored:
+			ignored++
+		}
+	}
+	return passed, failed, obsolete, ignored, notJudged
+}
+
+func gitHubFirstLine(s string) string {
+	line, _, _ := strings.Cut(s, "\n")
+	return strings.TrimSpace(line)
+}
+
+// gitHubSuiteFailure is one suite-level failure JUnit would carry as
+// a case of its own (buildJUnitSuite): capture loss, an unread
+// provenance verdict, an unreached mock.real destination, unclaimed
+// calls, or a set status that fails the run with no failed case to
+// explain it. Label is FAILED or NOT JUDGED, as JUnit types them.
+type gitHubSuiteFailure struct {
+	label  string
+	reason string
+}
+
+func gitHubSuiteFailures(rep *models.TestReport) []gitHubSuiteFailure {
+	var out []gitHubSuiteFailure
+	if cv := rep.CaptureVerification; cv != nil && cv.Status == models.CaptureIncompleteStatus {
+		out = append(out, gitHubSuiteFailure{"FAILED",
+			capBytes("capture incomplete: "+gitHubFirstLine(cv.Reason), maxGitHubReasonChars)})
+	}
+	if rep.Proven && rep.Status == string(models.TestSetStatusInternalErr) {
+		reason := notJudgedSetMessage
+		if line := gitHubFirstLine(rep.FailureReason); line != "" {
+			reason += ": " + line
+		}
+		out = append(out, gitHubSuiteFailure{"NOT JUDGED", capBytes(reason, maxGitHubReasonChars)})
+	}
+	if rep.RealFailure != "" {
+		out = append(out, gitHubSuiteFailure{"FAILED",
+			capBytes("mock.real destination not reached: "+gitHubFirstLine(rep.RealFailure), maxGitHubReasonChars)})
+	}
+	calls, held := splitHeld(rep.UnclaimedCalls)
+	if len(calls) > 0 {
+		message := "a call after the last test got no recorded answer"
+		for _, c := range calls {
+			if c.BeforeSet {
+				message = "a call outside every test got no recorded answer"
+				break
+			}
+		}
+		out = append(out, gitHubSuiteFailure{"FAILED",
+			capBytes(fmt.Sprintf("%s (%d call(s))", message, len(calls)), maxGitHubReasonChars)})
+	}
+	if len(held) > 0 {
+		out = append(out, gitHubSuiteFailure{"FAILED",
+			capBytes(fmt.Sprintf("a call held for a later test's recording got no recorded answer by the set's end (%d call(s))", len(held)), maxGitHubReasonChars)})
+	}
+	if len(out) == 0 && setFailsRun(rep.Status) {
+		explained := false
+		for _, t := range rep.Tests {
+			if redCase(t) {
+				explained = true
+				break
+			}
+		}
+		if !explained {
+			reason := notPassedSetMessage(rep.Status)
+			if line := gitHubFirstLine(rep.FailureReason); line != "" {
+				reason += ": " + line
+			}
+			out = append(out, gitHubSuiteFailure{"FAILED", capBytes(reason, maxGitHubReasonChars)})
+		}
+	}
+	return out
+}
+
 func gitHubTestID(t models.TestResult) string {
 	if t.TestCaseID != "" {
 		return t.TestCaseID
@@ -93,7 +213,7 @@ func gitHubFailureReason(t models.TestResult) string {
 // a totals line with the success rate, and every red case by name.
 func buildGitHubSummary(runID string, reports map[string]*models.TestReport) string {
 	var b strings.Builder
-	total, passed, failed, obsolete, ignored := 0, 0, 0, 0, 0
+	total, passed, failed, obsolete, ignored, notJudged := 0, 0, 0, 0, 0, 0
 	var totalDur time.Duration
 	anyFailed := false
 	var failedLines []string
@@ -101,12 +221,18 @@ func buildGitHubSummary(runID string, reports map[string]*models.TestReport) str
 	for _, name := range gitHubSuiteNames(reports) {
 		rep := reports[name]
 		total += rep.Total
-		passed += rep.Success
-		failed += rep.Failure
-		obsolete += rep.Obsolete
-		ignored += rep.Ignored
+		p, f, o, i, nj := gitHubSuiteCounts(rep)
+		passed += p
+		failed += f
+		obsolete += o
+		ignored += i
+		notJudged += nj
 		if dur, err := parseTimeString(rep.TimeTaken); err == nil {
 			totalDur += dur
+		}
+		for _, sf := range gitHubSuiteFailures(rep) {
+			anyFailed = true
+			failedLines = append(failedLines, fmt.Sprintf("- %s — %s: %s", name, sf.label, sf.reason))
 		}
 		for _, t := range rep.Tests {
 			if len(t.VerdictUnknown()) > 0 {
@@ -138,17 +264,23 @@ func buildGitHubSummary(runID string, reports map[string]*models.TestReport) str
 	b.WriteString("|---|---|---|---|---|---|---|\n")
 	for _, name := range gitHubSuiteNames(reports) {
 		rep := reports[name]
+		p, f, o, i, _ := gitHubSuiteCounts(rep)
 		fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d | %s |\n",
-			githubMarkdownEscaper.Replace(name), rep.Total, rep.Success, rep.Failure,
-			rep.Obsolete, rep.Ignored, rep.TimeTaken)
+			githubMarkdownEscaper.Replace(name), rep.Total, p, f, o, i, rep.TimeTaken)
 	}
 
+	// The success rate is over judged tests only: a not-judged row is
+	// neither a pass nor a failure, and counting it in the denominator
+	// (or numerator, via the persisted Success counter) misstates both.
 	successPct := 0.0
-	if total > 0 {
-		successPct = 100 * float64(passed) / float64(total)
+	if judged := total - notJudged; judged > 0 {
+		successPct = 100 * float64(passed) / float64(judged)
 	}
 	fmt.Fprintf(&b, "\n**Total:** %d tests · %d passed (%.1f%%) · %d failed · %d obsolete · %d ignored",
 		total, passed, successPct, failed, obsolete, ignored)
+	if notJudged > 0 {
+		fmt.Fprintf(&b, " · %d not judged", notJudged)
+	}
 	if totalDur > 0 {
 		fmt.Fprintf(&b, " · took %s", totalDur.Round(time.Millisecond))
 	}
@@ -164,11 +296,21 @@ func buildGitHubSummary(runID string, reports map[string]*models.TestReport) str
 }
 
 // buildGitHubAnnotations renders the capped ::error/::warning lines in
-// deterministic (suite, then test) order: FAILED and not-judged cases
-// are errors (the JUnit mapping in junit.go), OBSOLETE cases warnings.
-func buildGitHubAnnotations(reports map[string]*models.TestReport) []string {
+// deterministic (suite, then test) order: suite-level failures first
+// (the JUnit suite cases), then FAILED and not-judged cases as errors
+// (the JUnit mapping in junit.go), OBSOLETE cases as warnings.
+// resolveFile maps a test result to its on-disk testcase path (empty
+// omits the file property).
+func buildGitHubAnnotations(reports map[string]*models.TestReport, resolveFile func(models.TestResult) string) []string {
 	var lines []string
 	for _, name := range gitHubSuiteNames(reports) {
+		for _, sf := range gitHubSuiteFailures(reports[name]) {
+			if len(lines) >= maxGitHubAnnotations {
+				return lines
+			}
+			title := fmt.Sprintf("%s %s", name, sf.label)
+			lines = append(lines, "::error title="+gitHubPropertyEscaper.Replace(title)+"::"+gitHubDataEscaper.Replace(sf.reason))
+		}
 		for _, t := range reports[name].Tests {
 			var level, label, reason string
 			switch {
@@ -190,8 +332,7 @@ func buildGitHubAnnotations(reports map[string]*models.TestReport) []string {
 			id := gitHubTestID(t)
 			title := fmt.Sprintf("%s/%s %s", name, id, label)
 			var props []string
-			if t.TestCasePath != "" {
-				file := filepath.ToSlash(filepath.Join(t.TestCasePath, "tests", id+".yaml"))
+			if file := resolveFile(t); file != "" {
 				props = append(props, "file="+gitHubPropertyEscaper.Replace(file))
 			}
 			props = append(props, "title="+gitHubPropertyEscaper.Replace(title))

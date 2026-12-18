@@ -723,6 +723,12 @@ func (r *Report) GenerateReport(ctx context.Context) error {
 				rep.Total = len(rep.Tests)
 				rep.Success, rep.Failure, rep.Ignored, rep.Obsolete = 0, 0, 0, 0
 				for _, t := range rep.Tests {
+					// Verdict-aware, as the summary below is: a
+					// not-judged row counts toward Total but toward
+					// none of the four outcome counters.
+					if len(t.VerdictUnknown()) > 0 {
+						continue
+					}
 					switch t.Status {
 					case models.TestStatusPassed:
 						rep.Success++

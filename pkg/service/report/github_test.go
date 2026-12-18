@@ -10,10 +10,22 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
+
+// yamlTestCaseResolver mirrors the pre-fix forced-.yaml resolution
+// for the older builder tests; the resolver itself is pinned by
+// TestResolveTestCaseFilePrefersExistingFormat.
+func yamlTestCaseResolver(t models.TestResult) string {
+	if t.TestCasePath == "" {
+		return ""
+	}
+	return filepath.ToSlash(filepath.Join(t.TestCasePath, "tests", gitHubTestID(t)+".yaml"))
+}
 
 func gitHubFixtureReports() map[string]*models.TestReport {
 	return map[string]*models.TestReport{
@@ -86,7 +98,7 @@ func TestBuildGitHubAnnotations(t *testing.T) {
 		},
 	}
 
-	lines := buildGitHubAnnotations(reports)
+	lines := buildGitHubAnnotations(reports, yamlTestCaseResolver)
 	if len(lines) != 3 {
 		t.Fatalf("expected 3 annotations (failed, not-judged, obsolete), got %d: %v", len(lines), lines)
 	}
@@ -110,7 +122,7 @@ func TestBuildGitHubAnnotationsCap(t *testing.T) {
 		})
 	}
 	reports := map[string]*models.TestReport{"test-set-0": {TestSet: "test-set-0", Total: len(tests), Tests: tests}}
-	if got := len(buildGitHubAnnotations(reports)); got != maxGitHubAnnotations {
+	if got := len(buildGitHubAnnotations(reports, yamlTestCaseResolver)); got != maxGitHubAnnotations {
 		t.Fatalf("annotations = %d, want cap %d", got, maxGitHubAnnotations)
 	}
 }
@@ -162,4 +174,90 @@ func TestGenerateReport_FormatGitHub(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A PASSED row keploy could not judge (TestMocksUnread) must not count
+// as passed: the summary reports it as not judged, separately, and
+// the success rate is over judged tests only.
+func TestBuildGitHubSummaryNotJudgedExcludedFromPassed(t *testing.T) {
+	reports := map[string]*models.TestReport{
+		"test-set-0": {
+			TestSet: "test-set-0", Total: 2, Success: 2, TimeTaken: "1s",
+			Tests: []models.TestResult{
+				{Kind: models.HTTP, TestCaseID: "test-1", Status: models.TestStatusPassed,
+					FailureInfo: models.FailureInfo{TestMocksUnread: true}},
+				{Kind: models.HTTP, TestCaseID: "test-2", Status: models.TestStatusPassed},
+			},
+		},
+	}
+	summary := buildGitHubSummary("test-run-1", reports)
+	for _, want := range []string{
+		"## Keploy test report — test-run-1 (FAILED)",
+		"| test-set-0 | 2 | 1 | 0 | 0 | 0 | 1s |",
+		"2 tests · 1 passed (100.0%)",
+		"1 not judged",
+		"- test-set-0/test-1 — NOT JUDGED:",
+	} {
+		if !strings.Contains(summary, want) {
+			t.Errorf("summary missing %q:\n%s", want, summary)
+		}
+	}
+}
+
+// A suite failed by capture loss (Status FAILED, zero failed tests)
+// still fails the summary and carries an annotation, with its reason.
+func TestBuildGitHubSuiteLevelFailures(t *testing.T) {
+	reports := map[string]*models.TestReport{
+		"test-set-0": {
+			TestSet: "test-set-0", Status: string(models.TestSetStatusFailed),
+			FailureReason: "capture incomplete: agent lost a process",
+			Total:         1, Success: 1, TimeTaken: "1s",
+			CaptureVerification: &models.CaptureVerification{
+				Status: models.CaptureIncompleteStatus, Reason: "agent lost a process",
+			},
+			Tests: []models.TestResult{
+				{Kind: models.HTTP, TestCaseID: "test-1", Status: models.TestStatusPassed},
+			},
+		},
+	}
+	summary := buildGitHubSummary("test-run-1", reports)
+	if !strings.Contains(summary, "## Keploy test report — test-run-1 (FAILED)") ||
+		!strings.Contains(summary, "- test-set-0 — FAILED: capture incomplete: agent lost a process") {
+		t.Errorf("suite-level capture failure missing from summary:\n%s", summary)
+	}
+	lines := buildGitHubAnnotations(reports, yamlTestCaseResolver)
+	if len(lines) != 1 || !strings.HasPrefix(lines[0], "::error title=test-set-0 FAILED::capture incomplete:") {
+		t.Errorf("suite-level annotation wrong: %v", lines)
+	}
+
+	// A set that failed with no failed case and no other suite-level
+	// cause still reads FAILED, with the set's reason.
+	reports["test-set-0"].CaptureVerification = nil
+	reports["test-set-0"].FailureReason = "app halted"
+	summary = buildGitHubSummary("test-run-1", reports)
+	if !strings.Contains(summary, "test set FAILED: it did not pass, though no test case of it failed: app halted") {
+		t.Errorf("generic set-failure line missing:\n%s", summary)
+	}
+}
+
+// The annotation file property must name the testcase file that
+// exists (json storage included), not a forced .yaml spelling.
+func TestResolveTestCaseFilePrefersExistingFormat(t *testing.T) {
+	dir := t.TempDir()
+	testsDir := filepath.Join(dir, "tests")
+	require.NoError(t, os.MkdirAll(testsDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(testsDir, "test-1.json"), []byte("{}"), 0o600))
+
+	r := &Report{config: &config.Config{}}
+	got := r.resolveTestCaseFile(models.TestResult{TestCaseID: "test-1", TestCasePath: dir})
+	assert.Equal(t, filepath.ToSlash(filepath.Join(dir, "tests", "test-1.json")), got)
+
+	require.NoError(t, os.WriteFile(filepath.Join(testsDir, "test-1.yaml"), []byte("{}"), 0o600))
+	assert.Equal(t, filepath.ToSlash(filepath.Join(dir, "tests", "test-1.yaml")),
+		r.resolveTestCaseFile(models.TestResult{TestCaseID: "test-1", TestCasePath: dir}),
+		"yaml preferred under the default storage format")
+	r.config.StorageFormat = "json"
+	assert.Equal(t, filepath.ToSlash(filepath.Join(dir, "tests", "test-1.json")),
+		r.resolveTestCaseFile(models.TestResult{TestCaseID: "test-1", TestCasePath: dir}),
+		"json preferred when storage format is json")
 }
