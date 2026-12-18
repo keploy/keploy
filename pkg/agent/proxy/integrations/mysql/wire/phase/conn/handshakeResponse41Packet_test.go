@@ -119,6 +119,67 @@ func TestDecodeHandshakeResponse_BoundsChecking(t *testing.T) {
 			expectError:   true,
 			errorContains: "handshake response packet too short for auth data",
 		},
+		{
+			// SEC-07 regression: a length-encoded length of 2^64-1 wraps
+			// negative as int(); the bounds check must compare unconverted
+			// or the slice below panics instead of returning an error.
+			name: "auth length-encoded overflow",
+			data: func() []byte {
+				data := make([]byte, 32)
+				binary.LittleEndian.PutUint32(data[:4],
+					mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA)
+				data = append(data, 0x00)
+				data = append(data, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
+				return append(data, []byte("abc")...)
+			}(),
+			expectError:   true,
+			errorContains: "handshake response packet too short for auth data",
+		},
+		{
+			name: "connection attributes total length-encoded overflow",
+			data: func() []byte {
+				data := make([]byte, 32)
+				binary.LittleEndian.PutUint32(data[:4],
+					mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA|mysql.CLIENT_CONNECT_ATTRS)
+				data = append(data, 0x00) // empty username
+				data = append(data, 0x00) // auth length 0
+				data = append(data, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
+				return append(data, []byte("abc")...)
+			}(),
+			expectError:   true,
+			errorContains: "handshake response packet too short for connection attributes data",
+		},
+		{
+			name: "connection attribute key length-encoded overflow",
+			data: func() []byte {
+				data := make([]byte, 32)
+				binary.LittleEndian.PutUint32(data[:4],
+					mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA|mysql.CLIENT_CONNECT_ATTRS)
+				data = append(data, 0x00) // empty username
+				data = append(data, 0x00) // auth length 0
+				data = append(data, 0x0A) // total attrs length: 9-byte key length + "k"
+				data = append(data, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
+				return append(data, 'k')
+			}(),
+			expectError:   true,
+			errorContains: "handshake response packet too short for connection attribute key",
+		},
+		{
+			name: "connection attribute value length-encoded overflow",
+			data: func() []byte {
+				data := make([]byte, 32)
+				binary.LittleEndian.PutUint32(data[:4],
+					mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA|mysql.CLIENT_CONNECT_ATTRS)
+				data = append(data, 0x00) // empty username
+				data = append(data, 0x00) // auth length 0
+				data = append(data, 0x0C) // total attrs length: 1+1 + 9-byte value length + "v"
+				data = append(data, 0x01, 'k')
+				data = append(data, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
+				return append(data, 'v')
+			}(),
+			expectError:   true,
+			errorContains: "handshake response packet too short for connection attribute value",
+		},
 	}
 
 	for _, tt := range tests {

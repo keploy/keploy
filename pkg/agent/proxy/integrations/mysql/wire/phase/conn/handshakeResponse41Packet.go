@@ -76,11 +76,13 @@ func DecodeHandshakeResponse(_ context.Context, logger *zap.Logger, data []byte)
 		data = data[n:]
 
 		if length > 0 {
-			authLen := int(length)
-			// Fix: Add bounds check to prevent panic if packet is truncated
-			if len(data) < authLen {
+			// Compare unconverted: int(length) wraps negative for a
+			// length-encoded 2^64-1, bypassing an int bounds check and
+			// panicking on the slice (same pattern mysql/utils guards).
+			if length > uint64(len(data)) {
 				return nil, errors.New("handshake response packet too short for auth data")
 			}
+			authLen := int(length)
 			packet.AuthResponse = data[:authLen]
 			data = data[authLen:]
 		}
@@ -131,8 +133,9 @@ func DecodeHandshakeResponse(_ context.Context, logger *zap.Logger, data []byte)
 		}
 		data = data[n:]
 
-		// Check if we have enough data for the total attributes length
-		if len(data) < int(totalLength) {
+		// Check if we have enough data for the total attributes length,
+		// unconverted (see the auth-length check above).
+		if totalLength > uint64(len(data)) {
 			return nil, errors.New("handshake response packet too short for connection attributes data")
 		}
 
@@ -147,8 +150,8 @@ func DecodeHandshakeResponse(_ context.Context, logger *zap.Logger, data []byte)
 			}
 			attributesData = attributesData[n:]
 
-			// Check if we have enough data for the key
-			if len(attributesData) < int(keyLength) {
+			// Check if we have enough data for the key, unconverted.
+			if keyLength > uint64(len(attributesData)) {
 				return nil, errors.New("handshake response packet too short for connection attribute key")
 			}
 
@@ -161,8 +164,8 @@ func DecodeHandshakeResponse(_ context.Context, logger *zap.Logger, data []byte)
 			}
 			attributesData = attributesData[n:]
 
-			// Check if we have enough data for the value
-			if len(attributesData) < int(valueLength) {
+			// Check if we have enough data for the value, unconverted.
+			if valueLength > uint64(len(attributesData)) {
 				return nil, errors.New("handshake response packet too short for connection attribute value")
 			}
 
