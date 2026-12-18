@@ -28,6 +28,15 @@ jobs:
 
       - name: Run Gosec Security Scanner
         uses: securego/gosec@5eb1d104ef85ff2c905c877eb600e8c1dee33a22 # v2.30.0
+        env:
+          # The action's pinned container lags a release (the v2.30.0
+          # action points at the 2.29.0 image, Go 1.27.0) and sets
+          # GOTOOLCHAIN=local, so against this repo's go 1.27.3 every
+          # package fails to load and gosec silently produces an
+          # empty SARIF (verified locally: 0 results, exit 0).
+          # GOTOOLCHAIN=auto downloads the exact toolchain go.mod
+          # requires instead — slower weekly lane, correct scan.
+          GOTOOLCHAIN: auto
         with:
           # -no-fail: findings surface in code scanning, not as a red
           # job. The SARIF upload below is the signal maintainers triage.
