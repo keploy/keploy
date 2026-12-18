@@ -88,7 +88,7 @@ func InferSchema(testCases []models.TestCase) (*openapi3.T, error) {
 			op.Responses.Set(statusCode, &openapi3.ResponseRef{Value: &openapi3.Response{Description: &description}})
 		}
 
-		if responseSchema, ok := inferSchemaFromBody(tc.HTTPResp.Body); ok {
+		if responseSchema, ok := inferSchemaFromBody(tc.HTTPResp.BodyText()); ok {
 			if responseSchemas[op] == nil {
 				responseSchemas[op] = make(map[string]map[string]interface{})
 			}

@@ -416,7 +416,7 @@ func (r *Replayer) startFailedRow(run *templates.Run, sent, view *models.TestCas
 			StatusCode:    got.StatusCode,
 			StatusMessage: got.StatusMessage,
 			Header:        got.Header,
-			Body:          exp.HTTPResp.Body,
+			Body:          exp.HTTPResp.BodyText(),
 			BodyRaw:       exp.HTTPResp.BodyRaw,
 			BodyUndecoded: exp.HTTPResp.BodyUndecoded,
 		}
@@ -436,7 +436,7 @@ func (r *Replayer) startFailedRow(run *templates.Run, sent, view *models.TestCas
 			StatusCode:    got.StatusCode,
 			StatusMessage: got.StatusMessage,
 			Header:        got.Header,
-			Body:          got.Body,
+			Body:          got.BodyText(),
 			BodyRaw:       got.BodyRaw,
 			BodyUndecoded: got.BodyUndecoded,
 		}

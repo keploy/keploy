@@ -43,7 +43,8 @@ func CorrelationsFromMock(logger *zap.Logger, m *models.Mock) []models.FieldCorr
 	}
 	// An answer with no body (a 204) echoes nothing, so its request, however
 	// large, is not parsed either.
-	if strings.TrimSpace(m.Spec.HTTPResp.Body) == "" {
+	respBody := m.Spec.HTTPResp.BodyText()
+	if strings.TrimSpace(respBody) == "" {
 		return nil
 	}
 	reqFlat := flattenJSONBody(m.Spec.HTTPReq.Body)
@@ -61,14 +62,14 @@ func CorrelationsFromMock(logger *zap.Logger, m *models.Mock) []models.FieldCorr
 			}
 		}
 	}
-	if len(written) == 0 || !answerMayHold(m.Spec.HTTPResp.Body, written) {
+	if len(written) == 0 || !answerMayHold(respBody, written) {
 		return nil
 	}
 
 	// Index the answer's scalar values the request wrote → the body paths that
 	// carry them. Other values are never looked up, so they are not kept.
 	respByValue := make(map[string][]string, len(written))
-	for path, vals := range flattenJSONBody(m.Spec.HTTPResp.Body) {
+	for path, vals := range flattenJSONBody(respBody) {
 		for _, v := range vals {
 			if _, ok := written[v]; ok {
 				respByValue[v] = append(respByValue[v], "body."+path)

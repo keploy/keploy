@@ -1608,19 +1608,19 @@ func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName st
 	}
 
 	// 2. Skip large response body (>1MB) — save only metadata, not the body
-	if len(tc.HTTPResp.Body) > LargeBodyThreshold {
+	if respBody := tc.HTTPResp.BodyText(); len(respBody) > LargeBodyThreshold {
 		contentType := tc.HTTPResp.Header["Content-Type"]
 		if contentType == "" {
 			contentType = "unknown"
 		}
-		tc.HTTPResp.BodySize = int64(len(tc.HTTPResp.Body))
+		tc.HTTPResp.BodySize = int64(len(respBody))
 		tc.HTTPResp.BodySkipped = true
 		ts.logger.Debug("response body exceeds 1MB, skipping body storage",
 			zap.String("testcase", tcsName),
 			zap.Int64("body_size_bytes", tc.HTTPResp.BodySize),
 			zap.String("content_type", contentType),
 			zap.Int("status_code", tc.HTTPResp.StatusCode))
-		tc.HTTPResp.Body = ""
+		tc.HTTPResp.SetBody("")
 	}
 
 	// 3. Handle form data assets (files and large values)

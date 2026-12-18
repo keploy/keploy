@@ -253,11 +253,11 @@ func CompareHTTPResp(tcs1, tcs2 *models.TestCase, noiseConfig models.GlobalNoise
 		// Use BodySize from whichever was skipped; for the non-skipped one, use actual body length
 		expectedSize := tcs1.HTTPResp.BodySize
 		if !tcs1.HTTPResp.BodySkipped {
-			expectedSize = int64(len(tcs1.HTTPResp.Body))
+			expectedSize = int64(len(tcs1.HTTPResp.BodyText()))
 		}
 		actualSize := tcs2.HTTPResp.BodySize
 		if !tcs2.HTTPResp.BodySkipped {
-			actualSize = int64(len(tcs2.HTTPResp.Body))
+			actualSize = int64(len(tcs2.HTTPResp.BodyText()))
 		}
 
 		logger.Info("response body was greater than 1MB during recording, comparing body size",
@@ -270,12 +270,12 @@ func CompareHTTPResp(tcs1, tcs2 *models.TestCase, noiseConfig models.GlobalNoise
 		if !tcs1.HTTPResp.BodySkipped {
 			logger.Debug("tcs1 response body (other side was skipped)",
 				zap.String("testcase", tcs1.Name),
-				zap.Int("body_bytes", len(tcs1.HTTPResp.Body)))
+				zap.Int("body_bytes", len(tcs1.HTTPResp.BodyText())))
 		}
 		if !tcs2.HTTPResp.BodySkipped {
 			logger.Debug("tcs2 response body (other side was skipped)",
 				zap.String("testcase", tcs2.Name),
-				zap.Int("body_bytes", len(tcs2.HTTPResp.Body)))
+				zap.Int("body_bytes", len(tcs2.HTTPResp.BodyText())))
 		}
 
 		bodySizeResult = models.IntResult{
@@ -289,10 +289,11 @@ func CompareHTTPResp(tcs1, tcs2 *models.TestCase, noiseConfig models.GlobalNoise
 		}
 
 		// Clear both bodies so body comparison below runs as empty vs empty
-		tcs1.HTTPResp.Body = ""
-		tcs2.HTTPResp.Body = ""
+		tcs1.HTTPResp.SetBody("")
+		tcs2.HTTPResp.SetBody("")
 	}
 
+	expBody, actBody := tcs1.HTTPResp.BodyText(), tcs2.HTTPResp.BodyText()
 	//compare http resp
 	respCompare := models.RespCompare{
 		StatusCode: models.IntResult{
@@ -303,8 +304,8 @@ func CompareHTTPResp(tcs1, tcs2 *models.TestCase, noiseConfig models.GlobalNoise
 		HeadersResult: []models.HeaderResult{},
 		BodyResult: models.BodyResult{
 			Normal:   true,
-			Expected: tcs1.HTTPResp.Body,
-			Actual:   tcs2.HTTPResp.Body,
+			Expected: expBody,
+			Actual:   actBody,
 		},
 		BodySizeResult: bodySizeResult,
 	}
@@ -352,12 +353,12 @@ func CompareHTTPResp(tcs1, tcs2 *models.TestCase, noiseConfig models.GlobalNoise
 
 	// compare http resp body
 	bodyType1 := models.Plain
-	if json.Valid([]byte(tcs1.HTTPResp.Body)) {
+	if json.Valid([]byte(expBody)) {
 		bodyType1 = models.JSON
 	}
 
 	bodyType2 := models.Plain
-	if json.Valid([]byte(tcs2.HTTPResp.Body)) {
+	if json.Valid([]byte(actBody)) {
 		bodyType2 = models.JSON
 	}
 
@@ -371,7 +372,7 @@ func CompareHTTPResp(tcs1, tcs2 *models.TestCase, noiseConfig models.GlobalNoise
 	bodyRes := true
 
 	// stores the json body after removing the noise
-	cleanExp, cleanAct := tcs1.HTTPResp.Body, tcs2.HTTPResp.Body
+	cleanExp, cleanAct := expBody, actBody
 	var jsonComparisonResult matcher.JSONComparisonResult
 	if !skipBody && bodyType1 == models.JSON {
 		//validate the stored json
@@ -401,7 +402,7 @@ func CompareHTTPResp(tcs1, tcs2 *models.TestCase, noiseConfig models.GlobalNoise
 		// debug log for cleanExp and cleanAct
 		logger.Debug("compared bodies", zap.Int("expected_bytes", len(cleanExp)), zap.Int("actual_bytes", len(cleanAct)))
 	} else {
-		if !skipBody && tcs1.HTTPResp.Body != tcs2.HTTPResp.Body {
+		if !skipBody && expBody != actBody {
 			pass = false
 			bodyRes = false
 		}
