@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml/testdb"
 	"go.uber.org/zap"
@@ -132,4 +133,59 @@ spec:
 			t.Errorf("expected failure: name and price differ and are not noise")
 		}
 	})
+}
+
+// TestJsonContainsDecodedFromYAML_4607 decodes a test case through the
+// production YAML decoder, so json_contains reaches AssertionMatch as a
+// map[models.AssertionType]interface{} with YAML ints and strings, and judges
+// the JSON response body as recorded: {"id":1,"name":"om"}.
+func TestJsonContainsDecodedFromYAML_4607(t *testing.T) {
+	answer := &models.HTTPResp{StatusCode: 200, Body: `{"id":1,"name":"om"}`}
+	for _, c := range []struct {
+		name       string
+		assertions string
+		want       bool
+	}{
+		{"all fields", "    json_contains:\n      name: om\n      id: 1\n", true},
+		{"string field", "    json_contains:\n      name: om\n", true},
+		{"int field", "    json_contains:\n      id: 1\n", true},
+		{"wrong value", "    json_contains:\n      id: 2\n", false},
+		{"invalid JSON string", "    json_contains: 'not json'\n", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fixture := `version: api.keploy.io/v1beta1
+kind: Http
+name: json-contains-4607
+spec:
+  metadata: {}
+  req:
+    method: GET
+    proto_major: 1
+    proto_minor: 1
+    url: http://localhost:8080/json
+    header: {}
+    body: ""
+  resp:
+    status_code: 200
+    header: {}
+    body: '{"id":1,"name":"om"}'
+  assertions:
+` + c.assertions
+			var doc yaml.NetworkTrafficDoc
+			if err := yamlv3.Unmarshal([]byte(fixture), &doc); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			tc, err := testdb.Decode(&doc, zap.NewNop())
+			if err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			if _, ok := tc.Assertions[models.JsonContains]; !ok {
+				t.Fatalf("decoded assertions = %#v, want json_contains", tc.Assertions)
+			}
+			pass, _ := AssertionMatch(tc, answer, zap.NewNop())
+			if pass != c.want {
+				t.Fatalf("AssertionMatch = %v, want %v", pass, c.want)
+			}
+		})
+	}
 }
