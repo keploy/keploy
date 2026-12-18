@@ -90,6 +90,9 @@ type pyCoverageFile struct {
 			PercentCoveredDisplay string  `json:"percent_covered_display"`
 			MissingLines          int     `json:"missing_lines"`
 			ExcludedLines         int     `json:"excluded_lines"`
+			NumBranches           int     `json:"num_branches"`
+			CoveredBranches       int     `json:"covered_branches"`
+			NumPartialBranches    int     `json:"num_partial_branches"`
 		} `json:"summary"`
 		MissingLines  []int `json:"missing_lines"`
 		ExcludedLines []int `json:"excluded_lines"`
@@ -101,13 +104,18 @@ type pyCoverageFile struct {
 		PercentCoveredDisplay string  `json:"percent_covered_display"`
 		MissingLines          int     `json:"missing_lines"`
 		ExcludedLines         int     `json:"excluded_lines"`
+		NumBranches           int     `json:"num_branches"`
+		CoveredBranches       int     `json:"covered_branches"`
+		NumPartialBranches    int     `json:"num_partial_branches"`
 	} `json:"totals"`
 }
 
 func (p *Python) GetCoverage() (models.TestCoverage, error) {
 	testCov := models.TestCoverage{
-		FileCov:  make(map[string]string),
-		TotalCov: "",
+		FileCov:         make(map[string]string),
+		TotalCov:        "",
+		FileBranchCov:   make(map[string]string),
+		FileFunctionCov: make(map[string]string),
 	}
 
 	covFileName := os.Getenv("COVERAGE_FILE")
@@ -159,14 +167,27 @@ func (p *Python) GetCoverage() (models.TestCoverage, error) {
 	}
 	for filename, file := range cov.Files {
 		testCov.FileCov[filename] = file.Summary.PercentCoveredDisplay + "%"
+		if file.Summary.NumBranches > 0 {
+			testCov.FileBranchCov[filename] = formatPercent(file.Summary.CoveredBranches, file.Summary.NumBranches)
+		}
 	}
 	testCov.TotalCov = cov.Totals.PercentCoveredDisplay + "%"
+	if cov.Totals.NumBranches > 0 {
+		testCov.TotalBranchCov = formatPercent(cov.Totals.CoveredBranches, cov.Totals.NumBranches)
+	}
 	testCov.Loc = models.Loc{
 		Total:   cov.Totals.NumStatements,
 		Covered: cov.Totals.CoveredLines,
 	}
 
 	return testCov, nil
+}
+
+func formatPercent(covered, total int) string {
+	if total <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%.2f%%", float64(covered*100)/float64(total))
 }
 
 func (p *Python) AppendCoverage(coverage *models.TestCoverage, testRunID string) error {

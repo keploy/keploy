@@ -94,8 +94,10 @@ type Coverage map[string]struct {
 
 func (j *Javascript) GetCoverage() (models.TestCoverage, error) {
 	testCov := models.TestCoverage{
-		FileCov:  make(map[string]string),
-		TotalCov: "",
+		FileCov:         make(map[string]string),
+		TotalCov:        "",
+		FileBranchCov:   make(map[string]string),
+		FileFunctionCov: make(map[string]string),
 	}
 
 	coverageFilePaths, err := getCoverageFilePathsJavascript(filepath.Join(".", ".nyc_output", "processinfo"))
@@ -110,7 +112,12 @@ func (j *Javascript) GetCoverage() (models.TestCoverage, error) {
 	// no of statements covered is the no of entries in S which has a value greater than 0
 	// Total no of statements is len of S
 
-	linesCoveredPerFile := make(map[string]map[string]bool) // filename -> line -> covered/not covered
+	type fileState struct {
+		lines     map[string]bool   // statement id -> covered/not covered
+		functions map[string]bool   // function id -> covered/not covered
+		branches  map[string][]bool // branch id -> covered/not covered per branch path
+	}
+	files := make(map[string]*fileState)
 
 	for _, coverageFilePath := range coverageFilePaths {
 
@@ -125,21 +132,40 @@ func (j *Javascript) GetCoverage() (models.TestCoverage, error) {
 		}
 
 		for filename, file := range cov {
-			if _, ok := linesCoveredPerFile[filename]; !ok {
-				linesCoveredPerFile[filename] = make(map[string]bool)
-			}
-			for line, isStatementCovered := range file.S {
-				if _, ok := linesCoveredPerFile[filename][line]; !ok {
-					linesCoveredPerFile[filename][line] = false
+			state := files[filename]
+			if state == nil {
+				state = &fileState{
+					lines:     make(map[string]bool),
+					functions: make(map[string]bool),
+					branches:  make(map[string][]bool),
 				}
-
-				switch isExecSegmentCov := isStatementCovered.(type) {
-				case float64:
-					if (isExecSegmentCov) > 0 {
-						linesCoveredPerFile[filename][line] = true
-					}
-				default:
-					linesCoveredPerFile[filename][line] = false
+				files[filename] = state
+			}
+			for statement, isStatementCovered := range file.S {
+				if _, ok := state.lines[statement]; !ok {
+					state.lines[statement] = false
+				}
+				if isHit(isStatementCovered) {
+					state.lines[statement] = true
+				}
+			}
+			for function, hits := range file.F {
+				if _, ok := state.functions[function]; !ok {
+					state.functions[function] = false
+				}
+				if isHit(hits) {
+					state.functions[function] = true
+				}
+			}
+			for branch, paths := range file.B {
+				hits := branchHits(paths)
+				if len(hits) > len(state.branches[branch]) {
+					grown := make([]bool, len(hits))
+					copy(grown, state.branches[branch])
+					state.branches[branch] = grown
+				}
+				for i, covered := range hits {
+					state.branches[branch][i] = state.branches[branch][i] || covered
 				}
 			}
 		}
@@ -147,26 +173,101 @@ func (j *Javascript) GetCoverage() (models.TestCoverage, error) {
 
 	totalLines := 0
 	totalCoveredLines := 0
-	coveredLinesPerFile := make(map[string]int) // filename -> no of covered lines
-	for filename, lines := range linesCoveredPerFile {
-		for _, isCovered := range lines {
+	totalFunctions := 0
+	totalCoveredFunctions := 0
+	totalBranches := 0
+	totalCoveredBranches := 0
+	for filename, state := range files {
+		coveredLines := 0
+		for _, isCovered := range state.lines {
 			totalLines++
 			if isCovered {
 				totalCoveredLines++
-				coveredLinesPerFile[filename]++
+				coveredLines++
 			}
+		}
+		if len(state.lines) > 0 {
+			testCov.FileCov[filename] = formatPercent(coveredLines, len(state.lines))
+		}
+
+		coveredFunctions := 0
+		for _, isCovered := range state.functions {
+			totalFunctions++
+			if isCovered {
+				totalCoveredFunctions++
+				coveredFunctions++
+			}
+		}
+		if len(state.functions) > 0 {
+			testCov.FileFunctionCov[filename] = formatPercent(coveredFunctions, len(state.functions))
+		}
+
+		coveredBranches := 0
+		branches := 0
+		for _, paths := range state.branches {
+			for _, isCovered := range paths {
+				totalBranches++
+				branches++
+				if isCovered {
+					totalCoveredBranches++
+					coveredBranches++
+				}
+			}
+		}
+		if branches > 0 {
+			testCov.FileBranchCov[filename] = formatPercent(coveredBranches, branches)
 		}
 	}
 
-	for filename, lines := range linesCoveredPerFile {
-		testCov.FileCov[filename] = strconv.FormatFloat(float64(coveredLinesPerFile[filename]*100)/float64(len(lines)), 'f', 2, 64) + "%"
+	if totalLines > 0 {
+		testCov.TotalCov = formatPercent(totalCoveredLines, totalLines)
 	}
-	testCov.TotalCov = strconv.FormatFloat(float64(totalCoveredLines*100)/float64(totalLines), 'f', 2, 64) + "%"
+	if totalFunctions > 0 {
+		testCov.TotalFunctionCov = formatPercent(totalCoveredFunctions, totalFunctions)
+	}
+	if totalBranches > 0 {
+		testCov.TotalBranchCov = formatPercent(totalCoveredBranches, totalBranches)
+	}
 	testCov.Loc = models.Loc{
 		Total:   totalLines,
 		Covered: totalCoveredLines,
 	}
 	return testCov, nil
+}
+
+func isHit(value interface{}) bool {
+	switch v := value.(type) {
+	case float64:
+		return v > 0
+	case int:
+		return v > 0
+	case bool:
+		return v
+	default:
+		return false
+	}
+}
+
+func branchHits(value interface{}) []bool {
+	switch v := value.(type) {
+	case []interface{}:
+		hits := make([]bool, len(v))
+		for i, hit := range v {
+			hits[i] = isHit(hit)
+		}
+		return hits
+	case float64, int, bool:
+		return []bool{isHit(v)}
+	default:
+		return nil
+	}
+}
+
+func formatPercent(covered, total int) string {
+	if total <= 0 {
+		return ""
+	}
+	return strconv.FormatFloat(float64(covered*100)/float64(total), 'f', 2, 64) + "%"
 }
 
 func (j *Javascript) AppendCoverage(coverage *models.TestCoverage, testRunID string) error {

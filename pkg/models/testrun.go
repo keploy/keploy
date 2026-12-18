@@ -181,9 +181,13 @@ type CaptureVerification struct {
 }
 
 type TestCoverage struct {
-	FileCov  map[string]string `json:"fileCoverage" yaml:"file_coverage"`
-	TotalCov string            `json:"totalCoverage" yaml:"total_coverage"`
-	Loc      Loc               `json:"loc" yaml:"loc"`
+	FileCov          map[string]string `json:"fileCoverage" yaml:"file_coverage"`
+	TotalCov         string            `json:"totalCoverage" yaml:"total_coverage"`
+	FileBranchCov    map[string]string `json:"fileBranchCoverage" yaml:"file_branch_coverage"`
+	TotalBranchCov   string            `json:"totalBranchCoverage" yaml:"total_branch_coverage"`
+	FileFunctionCov  map[string]string `json:"fileFunctionCoverage" yaml:"file_function_coverage"`
+	TotalFunctionCov string            `json:"totalFunctionCoverage" yaml:"total_function_coverage"`
+	Loc              Loc               `json:"loc" yaml:"loc"`
 }
 
 type Loc struct {

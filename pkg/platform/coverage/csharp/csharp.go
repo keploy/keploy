@@ -27,7 +27,8 @@ type Csharp struct {
 }
 
 type CoverageStructure struct {
-	LineRate float64 `xml:"line-rate,attr"`
+	LineRate   float64 `xml:"line-rate,attr"`
+	BranchRate float64 `xml:"branch-rate,attr"`
 
 	Packages []struct {
 		Classes []struct {
@@ -99,8 +100,10 @@ func buildCsharpCoverageCmd(cmd, executable, goos string) string {
 
 func (cs *Csharp) GetCoverage() (models.TestCoverage, error) {
 	testCov := models.TestCoverage{
-		FileCov:  make(map[string]string),
-		TotalCov: "",
+		FileCov:         make(map[string]string),
+		TotalCov:        "",
+		FileBranchCov:   make(map[string]string),
+		FileFunctionCov: make(map[string]string),
 	}
 
 	// Define the path to cobertura file
@@ -118,10 +121,13 @@ func (cs *Csharp) GetCoverage() (models.TestCoverage, error) {
 
 	// complete line-by-line coverage
 	coverageStruct := CoverageStructure{}
-	if err := xml.Unmarshal([]byte(coberturaPath), &coverageStruct); err != nil {
+	if err := xml.NewDecoder(file).Decode(&coverageStruct); err != nil {
 		return testCov, fmt.Errorf("failed to unmarshal cobertura file: %w", err)
 	}
 	testCov.TotalCov = strconv.FormatFloat(coverageStruct.LineRate*100, 'E', -1, 64)
+	if coverageStruct.BranchRate > 0 {
+		testCov.TotalBranchCov = fmt.Sprintf("%.2f%%", coverageStruct.BranchRate*100)
+	}
 
 	// class coverage
 	totalClasses, classCovered := 0.0, 0.0
@@ -135,6 +141,9 @@ func (cs *Csharp) GetCoverage() (models.TestCoverage, error) {
 
 			classCoverage := (classCovered / totalClasses) * 100
 			testCov.FileCov[class.FileName] = strconv.FormatFloat(classCoverage, 'E', -1, 64) + "%"
+			if class.ClassBranchRate > 0 {
+				testCov.FileBranchCov[class.FileName] = fmt.Sprintf("%.2f%%", class.ClassBranchRate*100)
+			}
 		}
 	}
 
