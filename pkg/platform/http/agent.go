@@ -833,55 +833,30 @@ func (a *AgentClient) readIncomingParts(ctx context.Context, res *http.Response,
 			// its size and the path by its folder (models.FormFilePathLogText).
 			a.logger.Debug("Received binary file part", zap.String("file_name", models.FormFileNameLogText(fileName)), zap.String("sanitized_name", models.FormFileNameLogText(sanitizedFileName)))
 
+			formIdx, fileIdx, ok := findNextFileSlot(pendingTestCase, linkedFiles, fileName, sanitizedFileName)
+			if !ok {
+				a.logger.Debug("Skipping binary part without an available file slot", zap.String("file_name", models.FormFileNameLogText(fileName)))
+				continue
+			}
+			linkedFiles[[2]int{formIdx, fileIdx}] = true
+			pendingTestCase.HTTPReq.Form[formIdx].Paths[fileIdx] = ""
 			savePath := filepath.Join(os.TempDir(), fmt.Sprintf("keploy_%d_%s", time.Now().UnixNano(), sanitizedFileName))
 			outFile, err := os.Create(savePath)
 			if err != nil {
 				utils.LogError(a.logger, models.FormFilePathsInError(err, savePath), "failed to create temp file for stream")
 				continue
 			}
-
-			_, err = io.Copy(outFile, part)
-			outFile.Close()
-			if err != nil {
+			_, copyErr := io.Copy(outFile, part)
+			closeErr := outFile.Close()
+			if err := errors.Join(copyErr, closeErr); err != nil {
 				utils.LogError(a.logger, models.FormFilePathsInError(err, savePath), "failed to write file stream to disk")
+				if err := os.Remove(savePath); err != nil {
+					utils.LogError(a.logger, models.FormFilePathsInError(err, savePath), "failed to remove partial stream file")
+				}
 				continue
 			}
+			pendingTestCase.HTTPReq.Form[formIdx].Paths[fileIdx] = savePath
 			a.logger.Debug("Successfully wrote binary file to temp storage", zap.String("path", models.FormFilePathLogText(savePath)))
-			// Link matching file path logic
-			updated := false
-			for i := range pendingTestCase.HTTPReq.Form {
-				form := &pendingTestCase.HTTPReq.Form[i]
-				for j, fname := range form.FileNames {
-					slot := [2]int{i, j}
-					if (fname == fileName || fname == sanitizedFileName || filepath.Base(fname) == sanitizedFileName) &&
-						j < len(form.Paths) && form.Paths[j] != "" && !linkedFiles[slot] {
-						form.Paths[j] = savePath
-						linkedFiles[slot] = true
-						updated = true
-						break
-					}
-				}
-				if updated {
-					break
-				}
-			}
-			if !updated {
-				for i := range pendingTestCase.HTTPReq.Form {
-					form := &pendingTestCase.HTTPReq.Form[i]
-					for j, path := range form.Paths {
-						slot := [2]int{i, j}
-						if path != "" && !linkedFiles[slot] {
-							form.Paths[j] = savePath
-							linkedFiles[slot] = true
-							updated = true
-							break
-						}
-					}
-					if updated {
-						break
-					}
-				}
-			}
 
 		} else if part.FormName() == "delimiter" {
 			if pendingTestCase == nil {
@@ -896,6 +871,25 @@ func (a *AgentClient) readIncomingParts(ctx context.Context, res *http.Response,
 		}
 	}
 	return false
+}
+
+func findNextFileSlot(tc *models.TestCase, linked map[[2]int]bool, fileName, sanitizedFileName string) (formIdx, fileIdx int, ok bool) {
+	for i, form := range tc.HTTPReq.Form {
+		for j, fname := range form.FileNames {
+			if (fname == fileName || fname == sanitizedFileName || filepath.Base(fname) == sanitizedFileName) &&
+				j < len(form.Paths) && form.Paths[j] != "" && !linked[[2]int{i, j}] {
+				return i, j, true
+			}
+		}
+	}
+	for i, form := range tc.HTTPReq.Form {
+		for j, path := range form.Paths {
+			if path != "" && !linked[[2]int{i, j}] {
+				return i, j, true
+			}
+		}
+	}
+	return 0, 0, false
 }
 
 // capturedByAgent marks the paths of tc's file parts, a test case this client
