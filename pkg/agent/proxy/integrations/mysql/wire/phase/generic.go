@@ -16,6 +16,9 @@ import (
 //ref: https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_basic_eof_packet.html
 
 func DecodeEOF(_ context.Context, data []byte, capabilities uint32) (*mysql.EOFPacket, error) {
+	if len(data) == 0 {
+		return nil, fmt.Errorf("EOF packet too short: empty")
+	}
 	if len(data) > 5 {
 		return nil, fmt.Errorf("EOF packet too long for EOF")
 	}
@@ -25,6 +28,9 @@ func DecodeEOF(_ context.Context, data []byte, capabilities uint32) (*mysql.EOFP
 	}
 
 	if capabilities&uint32(mysql.CLIENT_PROTOCOL_41) > 0 {
+		if len(data) < 5 {
+			return nil, fmt.Errorf("EOF packet too short for CLIENT_PROTOCOL_41: %d bytes", len(data))
+		}
 		packet.Warnings = binary.LittleEndian.Uint16(data[1:3])
 		packet.StatusFlags = binary.LittleEndian.Uint16(data[3:5])
 	}
@@ -137,16 +143,28 @@ func DecodeOk(_ context.Context, data []byte, capabilities uint32) (*mysql.OKPac
 	var pos = 1
 
 	packet.AffectedRows, _, n = utils.ReadLengthEncodedInteger(data[pos:])
+	if n == 0 {
+		return nil, fmt.Errorf("malformed OK packet: truncated affected rows")
+	}
 	pos += n
 	packet.LastInsertID, _, n = utils.ReadLengthEncodedInteger(data[pos:])
+	if n == 0 {
+		return nil, fmt.Errorf("malformed OK packet: truncated last insert id")
+	}
 	pos += n
 
 	if capabilities&uint32(mysql.CLIENT_PROTOCOL_41) > 0 {
+		if len(data)-pos < 4 {
+			return nil, fmt.Errorf("OK packet too short for status flags and warnings: %d bytes after lenenc integers", len(data)-pos)
+		}
 		packet.StatusFlags = binary.LittleEndian.Uint16(data[pos:])
 		pos += 2
 		packet.Warnings = binary.LittleEndian.Uint16(data[pos:])
 		pos += 2
 	} else if capabilities&uint32(mysql.CLIENT_TRANSACTIONS) > 0 {
+		if len(data)-pos < 2 {
+			return nil, fmt.Errorf("OK packet too short for status flags: %d bytes after lenenc integers", len(data)-pos)
+		}
 		packet.StatusFlags = binary.LittleEndian.Uint16(data[pos:])
 		pos += 2
 	}
