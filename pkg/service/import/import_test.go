@@ -283,6 +283,52 @@ func TestImport_NestedFoldersAndDuplicateFolderNames(t *testing.T) {
 	assert.True(t, os.IsNotExist(err), "folder containing only empty subfolders should be skipped")
 }
 
+// A folder's variable list holds Postman variable objects, which carry more
+// than strings (a disabled flag, an object description). Nothing reads a
+// folder's variables, so they must not stop the collection from importing.
+func TestImport_FolderVariablesWithNonStringFields(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	collection := `{
+		"info": {
+			"name": "Folder Variables",
+			"schema": "https://schema.getpostman.com/json/collection/v2.0.0/collection.json"
+		},
+		"item": [
+			{
+				"name": "Users",
+				"variable": [
+					{"key": "a", "value": "b", "disabled": true},
+					{"key": "c", "value": {"nested": "object"}, "description": {"content": "why", "type": "text/plain"}}
+				],
+				"item": [
+					{
+						"name": "List users",
+						"request": {
+							"method": "GET",
+							"header": [],
+							"url": "https://example.com/users"
+						},
+						"response": [
+							{"name": "ok", "status": "OK", "code": 200, "body": "[]", "header": []}
+						]
+					}
+				]
+			}
+		]
+	}`
+
+	colPath := filepath.Join(".", "collection.json")
+	require.NoError(t, os.WriteFile(colPath, []byte(collection), 0o600))
+
+	pi := NewPostmanImporter(context.Background(), zap.NewNop())
+	require.NoError(t, pi.Import(colPath, ""))
+
+	test1, err := os.ReadFile(filepath.Join("keploy", "Users", "tests", "test-1.yaml"))
+	require.NoError(t, err)
+	assert.Contains(t, string(test1), "https://example.com/users")
+}
+
 func TestValidateCollectionTestSetNames_NestedFolders(t *testing.T) {
 	colWithInvalidNonEmpty := &PostmanCollectionStruct{
 		Items: ItemsContainer{
