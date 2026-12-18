@@ -40,4 +40,11 @@ func TestPprofServerRoutes(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = notPprof.Body.Close() }()
 	assert.Equal(t, http.StatusNotFound, notPprof.StatusCode, "only /debug/pprof routes are served")
+
+	// GET-only dispatch, like net/http/pprof's own registrations: a
+	// POST must not reach the handlers (e.g. start a CPU profile).
+	post, err := http.Post(srv.URL+"/debug/pprof/cmdline", "text/plain", nil)
+	require.NoError(t, err)
+	defer func() { _ = post.Body.Close() }()
+	assert.Equal(t, http.StatusMethodNotAllowed, post.StatusCode, "pprof routes are GET-only")
 }

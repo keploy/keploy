@@ -59,13 +59,16 @@ var gitHubClientID = "Iv23liFBvIVhL29i9BAp"
 // newAgentHTTPServer's bounds in pkg/agent/routes/server.go.
 func newPprofServer() *http.Server {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/debug/pprof/", nethttppprof.Index)
-	mux.HandleFunc("/debug/pprof/cmdline", nethttppprof.Cmdline)
-	mux.HandleFunc("/debug/pprof/profile", nethttppprof.Profile)
-	mux.HandleFunc("/debug/pprof/symbol", nethttppprof.Symbol)
-	mux.HandleFunc("/debug/pprof/trace", nethttppprof.Trace)
+	// GET-only patterns, mirroring net/http/pprof's own registrations:
+	// without the method prefix a POST would reach the handlers (and
+	// start a CPU profile) where the standard mux dispatch rejects it.
+	mux.HandleFunc("GET /debug/pprof/", nethttppprof.Index)
+	mux.HandleFunc("GET /debug/pprof/cmdline", nethttppprof.Cmdline)
+	mux.HandleFunc("GET /debug/pprof/profile", nethttppprof.Profile)
+	mux.HandleFunc("GET /debug/pprof/symbol", nethttppprof.Symbol)
+	mux.HandleFunc("GET /debug/pprof/trace", nethttppprof.Trace)
 	for _, profile := range pprof.Profiles() {
-		mux.Handle("/debug/pprof/"+profile.Name(), nethttppprof.Handler(profile.Name()))
+		mux.Handle("GET /debug/pprof/"+profile.Name(), nethttppprof.Handler(profile.Name()))
 	}
 	return &http.Server{
 		Handler:           mux,
