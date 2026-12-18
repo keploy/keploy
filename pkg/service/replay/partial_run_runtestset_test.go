@@ -143,14 +143,21 @@ func (m *prMappingDB) insertCalls() int {
 	return m.inserts
 }
 
+type prResultScope struct {
+	testRunID string
+	testSetID string
+}
+
 // prReportDB records the report the run persisted. That report — not the CLI
 // log line — is what the YAML, JUnit, --format json and the cloud UI render,
 // so the assertions read it.
 type prReportDB struct {
-	mu          sync.Mutex
-	results     []models.TestResult
-	report      *models.TestReport
-	failInserts bool
+	mu      sync.Mutex
+	results []models.TestResult
+	// resultScopes parallels results, which stays flat for direct test assertions.
+	resultScopes []prResultScope
+	report       *models.TestReport
+	failInserts  bool
 	// failInsertOf fails only the named test's result insert, with that error.
 	failInsertOf map[string]error
 	// onFailInsert, when set, is called with the insert's context as a
@@ -169,14 +176,17 @@ type prReportDB struct {
 }
 
 func (f *prReportDB) GetAllTestRunIDs(context.Context) ([]string, error) { return nil, nil }
-func (f *prReportDB) GetTestCaseResults(context.Context, string, string) ([]models.TestResult, error) {
+func (f *prReportDB) GetTestCaseResults(_ context.Context, testRunID, testSetID string) ([]models.TestResult, error) {
 	if f.onRead != nil {
 		f.onRead()
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]models.TestResult, 0, len(f.results))
-	for _, r := range f.results {
+	for i, r := range f.results {
+		if f.resultScopes[i] != (prResultScope{testRunID, testSetID}) {
+			continue
+		}
 		if r.TestCaseID != f.dropOnRead {
 			out = append(out, r)
 		}
@@ -190,16 +200,24 @@ func (f *prReportDB) GetReport(context.Context, string, string) (*models.TestRep
 	return nil, nil
 }
 
-// ClearTestCaseResults drops every result kept, as the YAML report store
-// (reportdb) does. Replayer.Start clears the run's results before every
-// attempt at a test set, so a --must-pass or flaky-check rerun reads only its
-// own results.
-func (f *prReportDB) ClearTestCaseResults(context.Context, string, string) {
+// ClearTestCaseResults drops only results inserted for the target run and set,
+// preserving sibling sets and other runs as the YAML report store (reportdb) does.
+// Replayer.Start clears that set before every --must-pass or flaky-check attempt.
+func (f *prReportDB) ClearTestCaseResults(_ context.Context, testRunID, testSetID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.results = nil
+	var kept []models.TestResult
+	var keptScopes []prResultScope
+	for i, result := range f.results {
+		if f.resultScopes[i] != (prResultScope{testRunID, testSetID}) {
+			kept = append(kept, result)
+			keptScopes = append(keptScopes, f.resultScopes[i])
+		}
+	}
+	f.results = kept
+	f.resultScopes = keptScopes
 }
-func (f *prReportDB) InsertTestCaseResult(ctx context.Context, _ string, _ string, r *models.TestResult) error {
+func (f *prReportDB) InsertTestCaseResult(ctx context.Context, testRunID, testSetID string, r *models.TestResult) error {
 	f.mu.Lock()
 	if f.failInserts {
 		f.mu.Unlock()
@@ -213,6 +231,8 @@ func (f *prReportDB) InsertTestCaseResult(ctx context.Context, _ string, _ strin
 		}
 		return err
 	}
+	// Tests can reset results directly between runs; discard their old scopes.
+	f.resultScopes = append(f.resultScopes[:len(f.results)], prResultScope{testRunID, testSetID})
 	f.results = append(f.results, *r)
 	f.mu.Unlock()
 	return nil
@@ -737,6 +757,54 @@ func (p *prRun) runTestSet(t *testing.T, serveTest bool) models.TestSetStatus {
 // ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
+
+func TestPartialRunReportDBScopesResults(t *testing.T) {
+	ctx := t.Context()
+	db := &prReportDB{}
+	insert := func(run, set, id, name string) {
+		t.Helper()
+		if err := db.InsertTestCaseResult(ctx, run, set, &models.TestResult{TestCaseID: id, Name: name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(run, set, wantID string) {
+		t.Helper()
+		got, err := db.GetTestCaseResults(ctx, run, set)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wantID == "" {
+			if len(got) != 0 {
+				t.Fatalf("%s/%s: got %+v, want no results", run, set, got)
+			}
+		} else if len(got) != 1 || got[0].TestCaseID != wantID {
+			t.Fatalf("%s/%s: got %+v, want only %s", run, set, got, wantID)
+		}
+	}
+	insert("run-0", "set-0", "target", "")
+	insert("run-0", "set-1", "sibling", "set-0")
+	insert("run-1", "set-0", "other-run", "set-0")
+	db.results[0].Name = "changed-by-hook"
+	db.ClearTestCaseResults(ctx, "run-0", "missing-set")
+	db.ClearTestCaseResults(ctx, "missing-run", "set-0")
+	check("run-0", "set-0", "target")
+	check("run-0", "set-1", "sibling")
+	check("run-1", "set-0", "other-run")
+	db.ClearTestCaseResults(ctx, "run-0", "set-0")
+	check("run-0", "set-0", "")
+	check("run-0", "set-1", "sibling")
+	check("run-1", "set-0", "other-run")
+	if len(db.results) != 2 {
+		t.Fatalf("stored %d results, want the two preserved rows", len(db.results))
+	}
+	insert("run-0", "set-0", "retry", "report-name")
+	check("run-0", "set-0", "retry")
+	// Existing harness tests reset the flat slice before starting another run.
+	db.results = nil
+	insert("run-2", "set-2", "fresh", "")
+	check("run-2", "set-2", "fresh")
+	check("run-0", "set-1", "")
+}
 
 // TestRunTestSetHealthyRunPasses is the control. Without it every assertion
 // below is satisfiable by a harness that never reaches the loop at all, and by

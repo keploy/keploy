@@ -61,7 +61,7 @@ func (fe *TestReport) ClearTestCaseResults(_ context.Context, testRunID string, 
 	fe.m.Lock()
 	defer fe.m.Unlock()
 
-	fe.tests[testRunID] = make(map[string][]models.TestResult)
+	delete(fe.tests[testRunID], testSetID)
 }
 
 // recording is the recording the reports folder is in: the root its files are
