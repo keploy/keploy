@@ -35,7 +35,14 @@ const perTestSequencePrefix = "perTest\x00"
 // not count in LegacyKindFallbackFires, which measures the mocks a replay
 // loads to serve, and m is left as it was.
 func StatefulSequenceKey(m *Mock) (string, bool) {
-	if m == nil || m.Kind != HTTP || m.Spec.HTTPReq == nil {
+	if m == nil || m.Kind != HTTP {
+		return "", false
+	}
+	if d := m.onDisk; d != nil {
+		if !d.hasHTTPSequence {
+			return "", false
+		}
+	} else if m.Spec.HTTPReq == nil {
 		return "", false
 	}
 	info := m.TestModeInfo
@@ -47,11 +54,20 @@ func StatefulSequenceKey(m *Mock) (string, bool) {
 	if info.Consume != ConsumeCursorSaturate {
 		return "", false
 	}
-	key := HTTPSequenceKey(string(m.Spec.HTTPReq.Method), m.Spec.HTTPReq.URL, m.Spec.HTTPReq.Body)
+	key := httpRequestSequenceKey(m)
 	if info.Lifetime == LifetimePerTest {
 		key = perTestSequencePrefix + key
 	}
 	return key, true
+}
+
+// httpRequestSequenceKey is HTTPSequenceKey of m's request, an HTTP mock with
+// one: from its payload when in memory, else what LeavePayloadOnDisk kept.
+func httpRequestSequenceKey(m *Mock) string {
+	if d := m.onDisk; d != nil {
+		return d.httpSequence
+	}
+	return HTTPSequenceKey(string(m.Spec.HTTPReq.Method), m.Spec.HTTPReq.URL, m.Spec.HTTPReq.Body)
 }
 
 // HTTPSequenceKey is the request part of a stateful sequence's identity: its
