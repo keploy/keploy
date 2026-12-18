@@ -1,0 +1,63 @@
+name: Govulncheck
+
+# Non-blocking govulncheck lane (SEC-17): weekly + manual only,
+# never on pull_request. The vulnerability database changes weekly,
+# so a weekly scan tracks it without adding minutes (and DB-fetch
+# flakiness) to every PR; findings land in the job summary and the
+# uploaded report for maintainer triage, and the scan step is
+# continue-on-error so the lane stays informational, never gating.
+# This exists so dependency-CVE questions (e.g. #3897) can be
+# answered with a scan instead of opinion.
+#
+# Toolchain: setup-go installs the exact Go go.mod pins, and the
+# pinned govulncheck (v1.11.0, requiring Go 1.26) builds with it.
+# Actions are pinned to commit SHAs, matching #5540/#5697/#5712.
+on:
+  schedule:
+    - cron: '23 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    name: Govulncheck (weekly, non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+      - name: Run govulncheck
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          "$(go env GOPATH)/bin/govulncheck" ./... 2>&1 | tee govulncheck.txt
+
+      - name: Publish report to job summary
+        if: always()
+        run: |
+          {
+            echo '## govulncheck'
+            echo '```'
+            cat govulncheck.txt 2>/dev/null || echo '(no report produced — see the Run govulncheck step log)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: govulncheck-report
+          path: govulncheck.txt
+          if-no-files-found: warn
+          retention-days: 90
