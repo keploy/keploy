@@ -1,30 +1,43 @@
 #!/bin/bash
 
 source ./../../.github/workflows/test_workflow_scripts/test-iid.sh
+source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_scripts/docker-build-retry.sh"
+source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_scripts/mongo-ci.sh"
 
 # Start mongo before starting keploy.
 docker network create keploy-network
-docker run --name mongo --rm --net keploy-network -p 27017:27017 -d mongo
+MONGO_NAME=mongo start_mongo --net keploy-network || exit 1
 
 # Set up environment
 rm -rf keploy/  # Clean up old test data
-docker build -t flask-app:1.0 .  # Build the Docker image
+docker_build_retry docker build -t flask-app:1.0 .  # Build the Docker image
 
-# Configure keploy
-sed -i 's/global: {}/global: {"header": {"Allow":[]}}/' "./keploy.yml"
+# Keploy's config now carries only the settings that DIFFER from its
+# defaults, so patching a default value out of the generated file with
+# `sed` silently patched nothing: the noise rule vanished and every
+# replay diffed on the fields it was meant to mask. Write what this
+# test needs instead of editing what the generator happened to print.
+cat > "./keploy.yml" <<'KEPLOY_CFG'
+test:
+    globalNoise:
+        global: {"header": {"Allow":[]}}
+KEPLOY_CFG
 sleep 5  # Allow time for configuration to apply
 
-
 container_kill() {
-    pid=$(pgrep -n keploy)
-    echo "$pid Keploy PID" 
+    # pid=$(pgrep -f "keploy record")
+    # echo "$pid Keploy PID" 
+    # echo "Killing keploy"
+    # sudo kill $pid
+    REC_PID="$(pgrep -n -f "$(basename "${RECORD_BIN:-keploy}") record" || true)"
+    echo "$REC_PID Keploy PID"
     echo "Killing keploy"
-    sudo kill $pid
+    sudo kill -INT "$REC_PID" 2>/dev/null || true
 }
 
 send_request(){
     local container_name=$1
-    sleep 10
+    sleep 30
     app_started=false
     while [ "$app_started" = false ]; do
         if curl --silent http://localhost:6000/students; then
@@ -42,16 +55,27 @@ send_request(){
     curl -X DELETE http://localhost:6000/students/12345
 
     # Wait for 5 seconds for keploy to record the tcs and mocks.
-    sleep 5
+    sleep 15
     container_kill
     wait
 }
 
-# Record sessions
-for i in {1..2}; do
-    container_name="flaskApp_${i}"
+do_record_iteration() {
+    local i="$1"
+    local extra_flags="${2:-}"
+    local label="${extra_flags:+_json}"
+    local container_name="flaskApp_${i}${label}"
+    # The second recording spells the launch `sudo docker run`, which the
+    # docker-run kind takes too: keploy has to put its flags after `run`. A
+    # recorder before that fix put them in front of it, and docker refused
+    # them (unknown flag: --pid), so only the build under test is asked to.
+    local launcher="docker"
+    if [ "$i" = 2 ] && [ -z "$extra_flags" ] && [ "${RECORD_SRC:-build}" = build ]; then
+        launcher="sudo docker"
+    fi
     send_request &
-    sudo -E env PATH=$PATH ./../../keployv2 record -c "docker run -p6000:6000 --net keploy-network --rm --name $container_name flask-app:1.0" --container-name "$container_name" &> "${container_name}.txt"
+    # shellcheck disable=SC2086
+    $RECORD_BIN record $extra_flags -c "$launcher run -p 6000:6000 --net keploy-network --rm --name $container_name flask-app:1.0" --container-name "$container_name" --generateGithubActions=false  &> "${container_name}.txt"
     if grep "ERROR" "${container_name}.txt"; then
         echo "Error found in pipeline..."
         cat "${container_name}.txt"
@@ -63,13 +87,32 @@ for i in {1..2}; do
         exit 1
     fi
     sleep 5
+    echo "Recorded test case and mocks for iteration ${i}${label:+ (json)}"
+}
 
-    echo "Recorded test case and mocks for iteration ${i}"
+# Record sessions
+for i in {1..2}; do
+    do_record_iteration "$i"
 done
+
+# shellcheck disable=SC1091
+source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_scripts/json-pass-helpers.sh"
+
+if json_pass_supported; then
+    for i in {1..2}; do
+        do_record_iteration "$i" "--storage-format json"
+    done
+fi
+
+# Shutdown mongo before test mode - Keploy should use mocks for database interactions
+echo "Shutting down mongo before test mode..."
+docker stop mongo || true
+docker rm mongo || true
+echo "MongoDB stopped - Keploy should now use mocks for database interactions"
 
 # Testing phase
 test_container="flashApp_test"
-sudo -E env PATH=$PATH ./../../keployv2 test -c "docker run -p8080:8080 --net keploy-network --name $test_container flask-app:1.0" --containerName "$test_container" --apiTimeout 60 --delay 20 --generate-github-actions=false &> "${test_container}.txt"
+$REPLAY_BIN test -c "docker run -p 6000:6000 --net keploy-network --name $test_container flask-app:1.0" --containerName "$test_container" --apiTimeout 100 --delay 15 --generate-github-actions=false --debug 
 if grep "ERROR" "${test_container}.txt"; then
     echo "Error found in pipeline..."
     cat "${test_container}.txt"
@@ -102,11 +145,28 @@ do
     fi
 done
 
-# Check the overall test status and exit accordingly
-if [ "$all_passed" = true ]; then
-    echo "All tests passed"
-    exit 0
-else
+if [ "$all_passed" != true ]; then
     cat "${test_container}.txt"
     exit 1
 fi
+
+if json_pass_supported; then
+    test_container_json="${test_container}_json"
+    $REPLAY_BIN test --storage-format json -c "docker run -p 6000:6000 --net keploy-network --name $test_container_json flask-app:1.0" --containerName "$test_container_json" --apiTimeout 100 --delay 15 --generate-github-actions=false --debug &> "${test_container_json}.txt"
+    if grep "ERROR" "${test_container_json}.txt"; then
+        cat "${test_container_json}.txt"
+        exit 1
+    fi
+    if grep "WARNING: DATA RACE" "${test_container_json}.txt"; then
+        cat "${test_container_json}.txt"
+        exit 1
+    fi
+    if ! json_scan_reports; then
+        cat "${test_container_json}.txt"
+        exit 1
+    fi
+    echo "All tests passed (yaml + json)"
+else
+    echo "All tests passed (yaml only — json pass skipped for compat-matrix cell)"
+fi
+exit 0

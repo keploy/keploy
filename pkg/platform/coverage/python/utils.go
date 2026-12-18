@@ -1,24 +1,57 @@
 package python
 
 import (
+	"errors"
+	"fmt"
+	"io"
 	"os"
+	"strings"
 
-	"go.keploy.io/server/v2/utils"
+	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
-func createPyCoverageConfig(logger *zap.Logger) {
-	// Define the content of the .coveragerc file
-	configContent := `[run]
-omit =
-    /usr/*
-sigterm = true
-`
+// errNonStandaloneCoverageRC marks a .coveragerc path that is a symlink,
+// hardlink, or non-regular file so callers can log a single clear warning.
+var errNonStandaloneCoverageRC = errors.New("not a standalone regular file")
 
-	// Create or overwrite the .coveragerc file
-	file, err := os.Create(".coveragerc")
-	if err != nil {
-		utils.LogError(logger, err, "failed to create .coveragerc file")
+// afterVerifyPyCoverageHook is nil in production; unit tests set it to verify
+// that the read and in-place rewrite operate on the same verified descriptor.
+var afterVerifyPyCoverageHook func()
+
+func createPyCoverageConfig(logger *zap.Logger) error {
+	// Atomically create a new .coveragerc first so Chmod and ownership
+	// handback apply only to files created by this call.
+	created := false
+	file, err := os.OpenFile(".coveragerc", os.O_RDWR|os.O_CREATE|os.O_EXCL|oNoFollow|oNonBlock, 0o644)
+	if err == nil {
+		created = true
+	} else if os.IsExist(err) {
+		// Open the pre-existing file once with O_RDWR|O_NOFOLLOW|O_NONBLOCK so
+		// symlinks and FIFOs are refused without blocking and the read and
+		// in-place rewrite operate on the same verified regular descriptor.
+		file, err = os.OpenFile(".coveragerc", os.O_RDWR|oNoFollow|oNonBlock, 0o644)
+		if err != nil {
+			if isNonRegularOpenErr(err) {
+				return fmt.Errorf(".coveragerc is %w: %w", errNonStandaloneCoverageRC, err)
+			}
+			return fmt.Errorf("failed to open existing .coveragerc file: %w", err)
+		}
+		fi, statErr := file.Stat()
+		if statErr != nil {
+			_ = file.Close()
+			return fmt.Errorf("failed to stat existing .coveragerc file: %w", statErr)
+		}
+		if !fi.Mode().IsRegular() {
+			_ = file.Close()
+			return fmt.Errorf(".coveragerc is %w (mode %s)", errNonStandaloneCoverageRC, fi.Mode())
+		}
+		if linkErr := verifySingleLink(fi); linkErr != nil {
+			_ = file.Close()
+			return fmt.Errorf("%w: %w", errNonStandaloneCoverageRC, linkErr)
+		}
+	} else {
+		return fmt.Errorf("failed to create .coveragerc file: %w", err)
 	}
 	defer func() {
 		if err := file.Close(); err != nil {
@@ -26,10 +59,160 @@ sigterm = true
 		}
 	}()
 
-	_, err = file.WriteString(configContent)
-	if err != nil {
-		utils.LogError(logger, err, "failed to write to .coveragerc file")
+	if afterVerifyPyCoverageHook != nil {
+		afterVerifyPyCoverageHook()
 	}
 
-	logger.Debug("Configuration written to .coveragerc")
+	var existingConfig string
+	if !created {
+		const maxCoverageRCBytes = 1 << 20
+		data, readErr := io.ReadAll(io.LimitReader(file, maxCoverageRCBytes+1))
+		if readErr != nil {
+			return fmt.Errorf("failed to read existing .coveragerc file: %w", readErr)
+		}
+		if len(data) > maxCoverageRCBytes {
+			return fmt.Errorf(".coveragerc exceeds %d bytes", maxCoverageRCBytes)
+		}
+		existingConfig = string(data)
+	}
+
+	// Merge existing config with Keploy's required settings.
+	mergedConfig := mergeCoverageConfig(existingConfig, logger)
+
+	if created {
+		// Explicit chmod so a non-root Python app can read a newly created
+		// .coveragerc even when keploy runs under a restrictive umask (e.g.
+		// 0077), and hand ownership back to SUDO_USER when invoked via sudo.
+		if err := file.Chmod(0o644); err != nil {
+			utils.LogError(logger, err, "failed to set permissions on .coveragerc file")
+		}
+		utils.RestoreFileOwnershipOf(logger, file, ".coveragerc")
+	} else {
+		if truncErr := file.Truncate(0); truncErr != nil {
+			return fmt.Errorf("failed to truncate existing .coveragerc file: %w", truncErr)
+		}
+	}
+
+	if _, err := file.WriteAt([]byte(mergedConfig), 0); err != nil {
+		return fmt.Errorf("failed to write to .coveragerc file: %w", err)
+	}
+
+	logger.Debug("Configuration written to .coveragerc with preserved user settings")
+	return nil
+}
+
+// mergeCoverageConfig merges existing configuration with Keploy's required settings
+func mergeCoverageConfig(existingConfig string, logger *zap.Logger) string {
+	// In the below config, in the concurrency section, we are setting the concurrency to multiprocessing and thread.
+	// Where multiprocessing is for collecting coverage for processes spawned by the Python application,
+	// and thread is for collecting coverage for the main thread.
+	keploySettings := map[string]string{
+		"sigterm":     "true",
+		"concurrency": "multiprocessing, thread",
+		"parallel":    "true",
+		"data_file":   ".coverage.keploy",
+	}
+
+	// If no existing config, create with Keploy defaults
+	if existingConfig == "" {
+		logger.Info("No existing .coveragerc found, creating with Keploy defaults")
+		return createDefaultKeployConfig(keploySettings)
+	}
+
+	logger.Info("Existing .coveragerc found, merging with Keploy settings")
+
+	// Parse existing config and merge with Keploy settings
+	return parseAndMergeConfig(existingConfig, keploySettings, logger)
+}
+
+// createDefaultKeployConfig creates a basic configuration with only Keploy requirements
+func createDefaultKeployConfig(keploySettings map[string]string) string {
+	config := "[run]\n"
+	config += "omit =\n    /usr/*\n"
+	// Add all Keploy settings since there are no existing settings to process
+	emptyProcessedSettings := make(map[string]bool)
+	settingLines := addMissingKeploySettings(keploySettings, emptyProcessedSettings)
+	for _, line := range settingLines {
+		config += line + "\n"
+	}
+	return config
+}
+
+// parseAndMergeConfig parses the existing config and merges it with Keploy settings
+func parseAndMergeConfig(existingConfig string, keploySettings map[string]string, logger *zap.Logger) string {
+	lines := strings.Split(existingConfig, "\n")
+	var result []string
+	var currentSection string
+	runSectionFound := false
+	runSectionProcessed := false
+	processedSettings := make(map[string]bool) // Track which Keploy settings have been processed
+
+	for _, line := range lines {
+		trimmedLine := strings.TrimSpace(line)
+
+		// Detect section headers
+		if strings.HasPrefix(trimmedLine, "[") && strings.HasSuffix(trimmedLine, "]") {
+			currentSection = trimmedLine
+			if currentSection == "[run]" {
+				runSectionFound = true
+			} else if runSectionFound && !runSectionProcessed {
+				// We're leaving the [run] section, add any missing Keploy settings
+				result = append(result, addMissingKeploySettings(keploySettings, processedSettings)...)
+				runSectionProcessed = true
+			}
+			result = append(result, line)
+			continue
+		}
+
+		// Process settings within [run] section
+		if currentSection == "[run]" && trimmedLine != "" && !strings.HasPrefix(trimmedLine, "#") {
+			settingName := extractSettingName(trimmedLine)
+
+			// Check if this is a Keploy required setting
+			if keployValue, isKeploySetting := keploySettings[settingName]; isKeploySetting {
+				if settingName != "omit" {
+					// Override with Keploy value
+					result = append(result, fmt.Sprintf("%s = %s", settingName, keployValue))
+					logger.Debug("Overriding setting with Keploy requirement", zap.String("setting", settingName), zap.String("value", keployValue))
+					processedSettings[settingName] = true // Mark as processed
+					continue
+				}
+			}
+		}
+
+		// Add the original line if not processed above
+		result = append(result, line)
+	}
+
+	// If [run] section was found but not all Keploy settings were processed
+	if runSectionFound && !runSectionProcessed {
+		result = append(result, addMissingKeploySettings(keploySettings, processedSettings)...)
+	}
+
+	// If no [run] section was found, add it with Keploy settings
+	if !runSectionFound {
+		result = append([]string{"[run]"}, append(addMissingKeploySettings(keploySettings, processedSettings), result...)...)
+	}
+
+	return strings.Join(result, "\n")
+}
+
+// extractSettingName extracts the setting name from a configuration line
+func extractSettingName(line string) string {
+	parts := strings.SplitN(line, "=", 2)
+	if len(parts) > 0 {
+		return strings.TrimSpace(parts[0])
+	}
+	return ""
+}
+
+// addMissingKeploySettings adds any Keploy settings that weren't found in the existing config
+func addMissingKeploySettings(keploySettings map[string]string, processedSettings map[string]bool) []string {
+	var result []string
+	for key, value := range keploySettings {
+		if !processedSettings[key] {
+			result = append(result, fmt.Sprintf("%s = %s", key, value))
+		}
+	}
+	return result
 }

@@ -3,15 +3,30 @@ package provider
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
-	"go.keploy.io/server/v2/utils"
+	"go.keploy.io/server/v3/utils"
 )
 
-func (c *CmdConfigurator) noCommandError() error {
-	return errors.New("missing required -c flag or appCmd in config file")
-}
+// errNoCommand is ValidateFlags' error for a `keploy record` or `keploy test`
+// given no application command (no -c, no appCmd in keploy.yml). One value,
+// so Validate can tell it from the rest and show the user a command line:
+// it used to be built anew on each call (noCommandError), so Validate's
+// `err == c.noCommandError()` compared two different values, was never true,
+// and the hint under it was never printed.
+var errNoCommand = errors.New("missing required -c flag or appCmd in config file")
+
+// ErrNoTestSets is ValidateFlags' error for a `keploy test` with no keploy
+// folder to replay. ValidateFlags has said so already, with the command that
+// records one, so a caller returns it without saying it again; the binary's
+// main exits 1 (utils.ExitKeployError) for it, as for any error a command
+// returns. It used to be an os.Exit(1) inside ValidateFlags, which skipped
+// every deferred call of the run: main's removal of the run's temp log among
+// them, so each such run left one more keploy-logs-*.txt in the temp
+// directory.
+var ErrNoTestSets = errors.New("no test-sets found to replay")
 
 // alreadyRunning checks that during test mode, if user provides the basePath, then it implies that the application is already running somewhere.
 func alreadyRunning(cmd, basePath string) bool {
@@ -27,42 +42,62 @@ var Logo = `
        ▓█████████▌▓▓   ██▓█▄  ▓█▄▓▓ ▐█▌  ██ ▓█  █▌  ██  █▌ █▓
       ▓▓▓▓▀▀▀▀▓▓▓▓▓▓▌  ██  █▓  ▓▌▄▄ ▐█▓▄▓█▀ █▓█ ▀█▄▄█▀   █▓█
        ▓▌                           ▐█▌                   █▌
-        ▓
+        ▓                                         OPEN SOURCE
 `
 
-func PrintLogo(disableANSI bool) {
-	if binaryToDocker := os.Getenv("BINARY_TO_DOCKER"); binaryToDocker != "true" {
-		printKeployLogo(disableANSI, Logo)
-		fmt.Printf("%s: %v\n\n", utils.VersionIdenitfier, utils.Version)
+func PrintLogo(wr io.Writer, disableANSI bool) {
+	if os.Getenv("BINARY_TO_DOCKER") != "true" {
+		printKeployLogo(wr, disableANSI, Logo)
+		// print version to the same writer
+		// A console that cannot be written to does not end the run: the
+		// logo, the version and the `logs:` line are said to it as every
+		// other console line is, whose write errors end nothing either. A
+		// log.Fatalf here exited from inside a command, past every deferred
+		// call of the run, the removal of its temp log among them.
+		_, _ = fmt.Fprintf(wr, "%s: %v\n", utils.VersionIdentifier, utils.Version)
+		// Where this run's log is, beside its version: a temp file at a name
+		// the run picked (keploy log.LogFilePattern), which a user can find
+		// only by being told.
+		if utils.LogFile != nil {
+			_, _ = fmt.Fprintf(wr, "logs: %s\n", utils.LogFile.Name())
+		}
+		_, _ = fmt.Fprintln(wr)
 	}
 }
 
-// PrintKeployLogo prints the Keploy logo to the console, optionally with a gradient color effect.
-func printKeployLogo(useColor bool, logo string) {
-	// ANSI escape code to reset color
+func printKeployLogo(wr io.Writer, disableANSI bool, logo string) {
 	const reset = "\033[0m"
-	if !useColor {
-		// Print each line of the logo
-		lines := strings.Split(logo, "\n")
-		for i, line := range lines {
-			for j, char := range line {
-				var color = getLogoColor(i, j)
+	lines := strings.Split(logo, "\n")
 
-				// Print each character
-				fmt.Print(color, string(char), reset)
+	if !disableANSI {
+		for i, line := range lines {
+			for j, ch := range line {
+				color := getLogoColor(i, j)
+				// wrapper now uses fmt.Fprint, so this will correctly print color + char + reset
+				FprintWrapper(false, wr, color, string(ch), reset)
 			}
-			fmt.Println()
+			FprintWrapper(true, wr) // newline after each line
 		}
 	} else {
-		fmt.Print(logo)
-		fmt.Println()
+		// plain logo (no per-char coloring)
+		FprintWrapper(false, wr, logo)
+		FprintWrapper(true, wr)
 	}
+}
 
+// FprintWrapper prints all its args (like fmt.Fprint) and optionally a leading
+// newline. A write that fails ends nothing (PrintLogo).
+func FprintWrapper(newLine bool, wr io.Writer, a ...interface{}) {
+	if newLine {
+		_, _ = fmt.Fprintln(wr)
+	}
+	if len(a) > 0 {
+		_, _ = fmt.Fprint(wr, a...)
+	}
 }
 
 // Get the color for the logo at position (i, j)
 func getLogoColor(i, j int) string {
-	// Orange to Yellow gradient colors (reversed order)
 	gradientColors := []string{
 		"\033[38;5;202m", // Dark Orange
 		"\033[38;5;208m",

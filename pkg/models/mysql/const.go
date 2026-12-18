@@ -41,6 +41,7 @@ const (
 // Some constants for MySQL
 const (
 	EncryptedPassword = "encrypted_password"
+	PlainPassword     = "plain_password"
 	AuthSwithResponse = "AuthSwitchResponse"
 )
 
@@ -89,6 +90,28 @@ const (
 	CLIENT_REMEMBER_OPTIONS
 )
 
+// MariaDB's extended capabilities.
+// https://mariadb.com/kb/en/connection/#capabilities
+const (
+	// CLIENT_MYSQL is bit 0 (CLIENT_LONG_PASSWORD, which every MySQL server
+	// and client sets). A MariaDB server clears it in its greeting, and a
+	// client that speaks MariaDB's extensions clears it in its
+	// HandshakeResponse41: both then send their extended capabilities, the
+	// server in the greeting's reserved bytes, the client in the last four
+	// bytes of its filler.
+	CLIENT_MYSQL = CLIENT_LONG_PASSWORD
+
+	// The extended capabilities below are bits 32-63 of the 64-bit
+	// capabilities, given here as bits of the 32-bit word the wire carries.
+
+	// MARIADB_CLIENT_EXTENDED_METADATA: every column definition carries
+	// extended type information after its org_name.
+	MARIADB_CLIENT_EXTENDED_METADATA uint32 = 1 << 3
+	// MARIADB_CLIENT_CACHE_METADATA: a result set's column count is followed
+	// by a byte that says whether its column definitions follow.
+	MARIADB_CLIENT_CACHE_METADATA uint32 = 1 << 4
+)
+
 type FieldType byte
 
 // Field Types
@@ -111,6 +134,10 @@ const (
 	FieldTypeVarChar
 	FieldTypeBit
 )
+
+// FieldTypeVector is MySQL 9's VECTOR (MYSQL_TYPE_VECTOR): a length-encoded
+// string of float32s in a binary row.
+const FieldTypeVector FieldType = 0xf2
 
 // Additional Field Types
 const (
@@ -144,6 +171,15 @@ const (
 	PART_KEY_FLAG       = 16384
 	GROUP_FLAG          = 32768
 	UNIQUE_FLAG         = 65536
+)
+
+// Cursor types for prepared statements
+const (
+	CURSOR_TYPE_NO_CURSOR     byte = 0x0
+	CURSOR_TYPE_READ_ONLY     byte = 0x1
+	CURSOR_TYPE_FOR_UPDATE    byte = 0x2
+	CURSOR_TYPE_SCROLLABLE    byte = 0x4
+	PARAMETER_COUNT_AVAILABLE byte = 0x8
 )
 
 // Utility command Packet Status

@@ -7,95 +7,639 @@ on:
 permissions:
   contents: write
 
+env:
+  KEPLOY_INTERNAL: "1"
+  # Central ref for the keploy/integrations commit every build leg in
+  # this workflow checks out via setup-private-parsers. Mirrors the
+  # default in prepare_and_run.yml + golangci-lint.yml so all three
+  # workflows track the same integrations ref. Prefer the repo-level
+  # `vars.INTEGRATION_REF` when set (so operators can override without
+  # editing this file), falling back to `main`. Pin to a specific SHA
+  # via the repo var if a feat branch needs to carry a cross-repo change.
+  INTEGRATION_REF: ${{ vars.INTEGRATION_REF || 'main' }}
+
+# Session 174: release.yml is split across native platform runners to
+# unblock CGO_ENABLED=1 release builds. pg_query_go v6.2.2 (Session P)
+# links libpg_query via cgo, so every release binary needs a native
+# toolchain:
+#
+#   - linux: cross-compiling to linux from macOS without osxcross/zig-cc
+#     is out of scope (Session P TODO in goreleaser.yaml).
+#   - darwin: cross-compiling to darwin from linux needs osxcross; same
+#     issue.
+#   - windows: no unsigned OSS Windows release asset is published here;
+#     Windows users install the signed binary via https://keploy.io/ent/dl/
+#     (documented at https://keploy.io/docs/installation/windows-installation/).
+#
+# Job graph:
+#   build-linux   (matrix amd64/arm64, native linux; cgo linked fully
+#                  static against musl by zig cc, checked to start on
+#                  Debian 11, Ubuntu 20.04, Amazon Linux 2, Rocky Linux 8)
+#   build-darwin  (macos-latest, Apple-silicon runner; native clang
+#                  builds the single darwin/arm64 binary,
+#                  notarize-darwin.sh signs it and has Apple
+#                  notarize it before archiving)
+#   release       (ubuntu-latest, downloads all per-platform archives
+#                  and creates the GitHub release via `gh release create`)
+#   build-docker / build-docker-manifest / mark-latest (unchanged;
+#     consume the linux binaries uploaded by build-linux)
+#
+# Why not `goreleaser release --skip=build` on a merger job: goreleaser
+# OSS does not support merging per-platform dist trees across runs (the
+# split-and-merge story is Pro-only). Producing archives by hand with
+# the same name_template goreleaser used (keploy_<os>_<arch>.tar.gz,
+# so keploy_darwin_arm64.tar.gz for the Apple-silicon-only macOS
+# build) keeps keploy.sh's download URLs stable — keploy.sh,
+# `keploy update` (pkg/service/tools) and the install docs each
+# hard-code these exact asset names, so a rename here breaks every
+# existing install path. goreleaser.yaml stays in the repo for local
+# snapshot builds and as the canonical ldflags source of truth.
+
 jobs:
-#  build-ui:
-#    runs-on: ubuntu-latest
-#    steps:
-#      - uses: actions/checkout@v4
-#        with:
-#          fetch-depth: 0
-#
-#      - name: Set up Go
-#        uses: actions/setup-go@v2
-#        with:
-#          go-version: "1.20"
+  # ---------------------------------------------------------------
+  # keploy/integrations' tests against the tagged tree, with KEPLOY_PROVEN
+  # unset and set (integrations-tests.yml, against INTEGRATION_REF as the
+  # builds below are). It runs beside the builds; release (the binaries) and
+  # build-docker (the images) wait for it, so a tag whose tree fails
+  # integrations' tests publishes neither. Once integrations is fixed, re-run
+  # the failed jobs (`gh run rerun <run> --failed`) within a day, while the
+  # builds' artifacts last (retention-days: 1): it tests integrations' ref
+  # again and publishes. After a day, re-run all jobs.
+  # ---------------------------------------------------------------
+  integrations-tests:
+    uses: ./.github/workflows/integrations-tests.yml
+    # What integrations-tests.yml asks for; the workflow's contents: write is
+    # not passed on.
+    permissions:
+      contents: read
+      pull-requests: read
+    secrets:
+      INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE: ${{ secrets.INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE }}
 
-#      - name: Checkout UI
-#        uses: actions/checkout@v4
-#        with:
-#          repository: keploy/ui
-#          path: ui
-#
-#      - name: Cache UI
-#        id: cache-ui
-#        uses: actions/cache@v3
-#        with:
-#          path: web
-#          key: ${{ hashFiles('ui/src') }}
-#
-#      - name: Set up Node
-#        if: steps.cache-ui.outputs.cache-hit != 'true'
-#        uses: actions/setup-node@v3
-#        with:
-#          node-version: '14'
-#
-#      - name: Build web app
-#        if: steps.cache-ui.outputs.cache-hit != 'true'
-#        run: |
-#          cd $GITHUB_WORKSPACE/ui
-#          npm install
-#          npm run build
-#          cp -r public $GITHUB_WORKSPACE/web
-#          rm -rf $GITHUB_WORKSPACE/ui
-
-  build-go:
-    runs-on: macos-latest
-    # runs-on: ubuntu-latest
-#    needs: build-ui
+  # ---------------------------------------------------------------
+  # Linux native builds (amd64 + arm64).
+  #
+  # Produces TWO binaries per arch:
+  #   - keploy (ldflags include SENTRY_DSN_BINARY) → archived as
+  #     keploy_linux_<arch>.tar.gz for the public GitHub release.
+  #   - keploy-docker (ldflags include SENTRY_DSN_DOCKER) → uploaded
+  #     raw for the downstream build-docker job, which COPYs it into
+  #     Dockerfile.runtime. Matches the existing
+  #     release-keploy-linux-<arch> artifact contract so build-docker
+  #     below is unchanged.
+  # ---------------------------------------------------------------
+  build-linux:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ">=1.23"
 
-#      - name: Checkout UI
-#        uses: actions/checkout@v4
-#        with:
-#          repository: keploy/ui
-#          path: ui
-#
-#      - name: Cache UI
-#        id: cache-ui
-#        uses: actions/cache@v3
-#        with:
-#          path: web
-#          key: ${{ hashFiles('ui/src') }}
+      - name: Add Private Parsers
+        uses: ./.github/actions/setup-private-parsers
+        with:
+          ssh-private-key: ${{ secrets.INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE }}
+          go-cache: true
+          # See INTEGRATION_REF in the workflow-level env block.
+          integration-ref: ${{ env.INTEGRATION_REF }}
+
+      - name: Resolve release version
+        id: ver
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      # The pinned zig (zig cc, with musl) the linux binaries link with,
+      # cached on its pin so ziglang.org is asked once per version.
+      - name: Cache zig
+        uses: actions/cache@v4
+        with:
+          path: .zig
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/linux/zig-toolchain.sh') }}
+
+      - name: Stage zig
+        run: |
+          sh .github/scripts/linux/zig-toolchain.sh "$GITHUB_WORKSPACE/.zig"
+          echo "KEPLOY_ZIG=$GITHUB_WORKSPACE/.zig/zig/zig" >> "$GITHUB_ENV"
+          echo "ZIG_GLOBAL_CACHE_DIR=$RUNNER_TEMP/zig-cache" >> "$GITHUB_ENV"
+
+      - name: Build keploy (public binary)
+        # cgo for pg_query_go / libpg_query, linked FULLY STATIC against
+        # musl by zig cc, so the binary runs on any Linux whatever its libc:
+        # linked by the runner's gcc against its glibc, v3.6.164 needed
+        # GLIBC_2.34 and did not start on Debian 11, Ubuntu 20.04, RHEL 8 or
+        # Amazon Linux 2. build-linux-release.sh is the recipe (and checks
+        # the binary is static and stripped).
+        env:
+          SENTRY_DSN_BINARY: ${{ secrets.SENTRY_DSN_BINARY }}
+          SERVER_URL: https://api.keploy.io
+          GITHUB_APP_CLIENT_ID: ${{ secrets.CLIENT_ID_GITHUB_APP }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euxo pipefail
+          mkdir -p out/public
+          sh .github/scripts/linux/build-linux-release.sh binary "${{ matrix.arch }}" out/public/keploy "${SENTRY_DSN_BINARY}"
+
+      - name: Package keploy_linux_${{ matrix.arch }}.tar.gz
+        run: |
+          set -euxo pipefail
+          mkdir -p archive
+          cp out/public/keploy archive/keploy
+          chmod +x archive/keploy
+          tar -C archive -czf "keploy_linux_${{ matrix.arch }}.tar.gz" keploy
+
+      - name: Upload public release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-archive-linux-${{ matrix.arch }}
+          path: keploy_linux_${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Build keploy-docker (docker sentry dsn)
+        env:
+          SENTRY_DSN_DOCKER: ${{ secrets.SENTRY_DSN_DOCKER }}
+          SERVER_URL: https://api.keploy.io
+          GITHUB_APP_CLIENT_ID: ${{ secrets.CLIENT_ID_GITHUB_APP }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euxo pipefail
+          mkdir -p out/docker
+          sh .github/scripts/linux/build-linux-release.sh binary "${{ matrix.arch }}" out/docker/keploy "${SENTRY_DSN_DOCKER}"
+          chmod +x out/docker/keploy
+
+      # Before anything is published: both binaries start, and the Postgres
+      # parser (the C code), linked the release's way, passes its tests, on
+      # the oldest distributions keploy supports (glibc 2.26 to 2.31).
+      - name: Run on Debian 11, Ubuntu 20.04, Amazon Linux 2 and Rocky Linux 8
+        run: |
+          set -euxo pipefail
+          sh .github/scripts/linux/build-linux-release.sh pgtest "${{ matrix.arch }}" out/pgparse.test
+          sh .github/scripts/linux/check-linux-release-distros.sh out/public/keploy "${{ matrix.arch }}" out/pgparse.test
+          sh .github/scripts/linux/check-linux-release-distros.sh out/docker/keploy "${{ matrix.arch }}" out/pgparse.test
+
+      # Artifact name matches the previous build-go output so the
+      # build-docker matrix legs below download exactly what they did
+      # before (no changes to the docker flow).
+      - name: Upload docker linux binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-keploy-linux-${{ matrix.arch }}
+          path: out/docker/keploy
+          if-no-files-found: error
+          retention-days: 1
+
+  # ---------------------------------------------------------------
+  # Darwin native build. macOS ships as darwin/arm64 only (Apple
+  # silicon); there is no darwin/amd64 leg. macos-latest is itself an
+  # Apple-silicon runner, so this is a plain host build: Xcode's clang
+  # links the cgo binary against the SDK already on the runner, no
+  # cross-toolchain. .github/scripts/macos/notarize-darwin.sh signs the
+  # binary, submits it to Apple's notary service and waits for Apple's
+  # answer, each in its own step; its header says why not gon.
+  #
+  # Apple's notary, authentication and timestamp services fail now and
+  # then. The job uploads the signed zip and its submission id (artifact
+  # darwin-notary-state) before it waits, so rerunning only this job
+  # ("Re-run failed jobs") resumes that same submission: no build, no
+  # signing, no second submission.
+  # ---------------------------------------------------------------
+  build-darwin:
+    # The wait for Apple's answer is bounded at 90 minutes (NOTARIZE_WAIT_S
+    # below), so the job ends with the submission id and the rerun hint
+    # before this ceiling; checkout, build, signing and upload take a few
+    # minutes, and a rerun skips the build, signing and upload.
+    timeout-minutes: 120
+    runs-on: macos-latest
+    env:
+      NOTARY_STATE: notary-state
+      # Flip DARWIN_SIGNER_NAME (and DARWIN_TEAM_ID / NOTARIZE_APPLE_ID if the
+      # Apple team changes) when the Developer ID certificate moves to the
+      # organization Apple account.
+      DARWIN_TEAM_ID: U556F4ET6E
+      DARWIN_SIGNER_NAME: "Shubham Jain"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # On a first attempt nothing matches (a pattern that matches no
+      # artifact downloads none and passes), and resume says false.
+      - name: Download an earlier attempt's notarization state
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          pattern: darwin-notary-state
+          path: ${{ env.NOTARY_STATE }}
+          merge-multiple: 'true'
+
+      - name: Resume an earlier attempt's notarization?
+        id: notary
+        run: bash .github/scripts/macos/notarize-darwin.sh resume "$NOTARY_STATE" >> "$GITHUB_OUTPUT"
+
+      - name: Add Private Parsers
+        if: steps.notary.outputs.resume != 'true'
+        uses: ./.github/actions/setup-private-parsers
+        with:
+          ssh-private-key: ${{ secrets.INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE }}
+          go-cache: true
+          # See INTEGRATION_REF in the workflow-level env block.
+          integration-ref: ${{ env.INTEGRATION_REF }}
+
       - name: Import Code-Signing Certificates
+        if: steps.notary.outputs.resume != 'true'
         uses: Apple-Actions/import-codesign-certs@v5
         with:
-          # The certificates in a PKCS12 file encoded as a base64 string created with "openssl base64 -in cert.p12 -out cert-base64.txt"
           p12-file-base64: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_P12_BASE64 }}
-          # The password used to import the PKCS12 file.
           p12-password: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_PASSWORD }}
-      - name:  Install gon for code signing and app notarization
-        run: |
-          wget -q https://github.com/Bearer/gon/releases/download/v0.0.37/gon_macos.zip
-          unzip gon_macos.zip -d /usr/local/bin
-          rm -rf gon_macos.zip
-          
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v6
-        with:
-          distribution: goreleaser
-          version: v1.26.2
-          args: release --rm-dist
+
+      - name: Check signing certificate expiry (warn < 60d, fail < 7d)
+        if: steps.notary.outputs.resume != 'true'
         env:
-          AC_PROVIDER: ${{ secrets.APPLE_ACCOUNT_TEAM_ID }}
-          AC_PASSWORD: ${{ secrets.APPLE_ACCOUNT_PASSWORD }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"
+          NOTARIZE_CERT_WARN_DAYS: "60"
+          NOTARIZE_CERT_FAIL_DAYS: "7"
+        run: bash .github/scripts/macos/notarize-darwin.sh check-cert
+
+      - name: Resolve release version
+        if: steps.notary.outputs.resume != 'true'
+        id: ver
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build darwin/arm64 (native clang)
+        if: steps.notary.outputs.resume != 'true'
+        # CGO_ENABLED=1 with Apple clang. GOOS/GOARCH are the runner's
+        # own, so pg_query_go's libpg_query links against the SDK
+        # that ships with Xcode on the runner. No external toolchain
+        # install. notarize-darwin.sh signs the binary in place and
+        # zips it for Apple; its wait writes the accepted binary back here.
+        env:
+          CGO_ENABLED: "1"
+          GOOS: darwin
+          GOARCH: arm64
           SENTRY_DSN_BINARY: ${{ secrets.SENTRY_DSN_BINARY }}
-          GITTHUB_APP_CLIENT_ID: ${{ secrets.CLIENT_ID_GITHUB_APP }}
           SERVER_URL: https://api.keploy.io
+          GITHUB_APP_CLIENT_ID: ${{ secrets.CLIENT_ID_GITHUB_APP }}
+        run: |
+          set -euxo pipefail
+          version="${{ steps.ver.outputs.version }}"
+          mkdir -p dist/keploy_darwin_arm64
+          go build \
+            -tags=viper_bind_struct \
+            -ldflags="-s -w \
+              -X main.dsn=${SENTRY_DSN_BINARY} \
+              -X main.version=${version} \
+              -X main.apiServerURI=${SERVER_URL} \
+              -X main.gitHubClientID=${GITHUB_APP_CLIENT_ID}" \
+            -o dist/keploy_darwin_arm64/keploy \
+            ./main.go
+          chmod +x dist/keploy_darwin_arm64/keploy
+
+      - name: Code-sign
+        if: steps.notary.outputs.resume != 'true'
+        env:
+          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"
+        run: bash .github/scripts/macos/notarize-darwin.sh sign dist/keploy_darwin_arm64/keploy
+
+      - name: Verify macOS code signature
+        if: steps.notary.outputs.resume != 'true'
+        env:
+          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"
+          NOTARIZE_EXPECTED_TEAM_ID: ${{ env.DARWIN_TEAM_ID }}
+        run: bash .github/scripts/macos/notarize-darwin.sh verify-signer dist/keploy_darwin_arm64/keploy
+
+      - name: Submit to Apple's notary service
+        if: steps.notary.outputs.resume != 'true'
+        env:
+          NOTARIZE_APPLE_ID: shubhamkjain@outlook.com
+          NOTARIZE_TEAM_ID: ${{ secrets.APPLE_ACCOUNT_TEAM_ID }}
+          NOTARIZE_PASSWORD: ${{ secrets.APPLE_ACCOUNT_PASSWORD }}
+        run: bash .github/scripts/macos/notarize-darwin.sh submit dist/keploy_darwin_arm64/keploy "$NOTARY_STATE"
+
+      # Before the wait, so that a rerun of this job finds the submission.
+      - name: Keep the submission for a rerun
+        if: steps.notary.outputs.resume != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: darwin-notary-state
+          path: ${{ env.NOTARY_STATE }}
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+      - name: Wait for Apple's notary service
+        env:
+          NOTARIZE_APPLE_ID: shubhamkjain@outlook.com
+          NOTARIZE_TEAM_ID: ${{ secrets.APPLE_ACCOUNT_TEAM_ID }}
+          NOTARIZE_PASSWORD: ${{ secrets.APPLE_ACCOUNT_PASSWORD }}
+          NOTARIZE_WAIT_S: '5400'
+        run: bash .github/scripts/macos/notarize-darwin.sh wait "$NOTARY_STATE" dist/keploy_darwin_arm64/keploy
+
+      - name: Re-check signer identity of the binary from the accepted zip
+        env:
+          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"
+          NOTARIZE_EXPECTED_TEAM_ID: ${{ env.DARWIN_TEAM_ID }}
+        run: bash .github/scripts/macos/notarize-darwin.sh verify-signer dist/keploy_darwin_arm64/keploy
+
+      - name: Package keploy_darwin_arm64.tar.gz
+        run: |
+          set -euxo pipefail
+          mkdir -p archive
+          cp dist/keploy_darwin_arm64/keploy archive/keploy
+          chmod +x archive/keploy
+          tar -C archive -czf keploy_darwin_arm64.tar.gz keploy
+
+      - name: Upload darwin release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-archive-darwin-arm64
+          path: keploy_darwin_arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  # ---------------------------------------------------------------
+  # Final release assembly: downloads per-platform archives from the
+  # native build jobs and publishes a single GitHub release.
+  #
+  # We use `gh release create` directly rather than `goreleaser
+  # release --skip=build` because goreleaser OSS cannot merge dist
+  # trees produced on different runners (split-and-merge is a Pro
+  # feature). The release block in goreleaser.yaml is small
+  # (prerelease:auto, mode:replace, draft:false, make_latest:false)
+  # so replicating it here is trivial.
+  # ---------------------------------------------------------------
+  release:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    needs: [build-linux, build-darwin, integrations-tests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download linux amd64 archive
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: release-archive-linux-amd64
+          path: release-assets
+
+      - name: Download linux arm64 archive
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: release-archive-linux-arm64
+          path: release-assets
+
+      - name: Download darwin archive
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: release-archive-darwin-arm64
+          path: release-assets
+
+      - name: Publish GitHub release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euxo pipefail
+          ls -la release-assets/
+          # prerelease:auto — pre-release if the tag has a suffix
+          # (v1.2.3-beta1, -rc1, etc).
+          prerelease_flag=""
+          if [[ "$TAG" == *-* ]]; then
+            prerelease_flag="--prerelease"
+          fi
+          # Idempotent publish: if a previous run of this workflow
+          # got as far as creating the release but died before
+          # uploading assets (e.g. v3.5.1 where `gh release create`
+          # failed partway; or a manual pre-create by an operator),
+          # re-running this step with `gh release create` would
+          # abort with "a release with the same tag name already
+          # exists". Check first, then dispatch to create vs. upload.
+          # --clobber on upload lets a re-run overwrite partial
+          # uploads from a prior-failed run so the release assets
+          # end up in the intended final state either way.
+          # make_latest:false in goreleaser.yaml — marking-latest is
+          # deferred to the mark-latest job below (only after docker
+          # images have been published and signed).
+          assets=(
+            release-assets/keploy_linux_amd64.tar.gz
+            release-assets/keploy_linux_arm64.tar.gz
+            release-assets/keploy_darwin_arm64.tar.gz
+          )
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — uploading assets with --clobber"
+            gh release upload "$TAG" \
+              --repo "${{ github.repository }}" \
+              --clobber \
+              "${assets[@]}"
+          else
+            echo "Release $TAG does not exist — creating"
+            gh release create "$TAG" \
+              --repo "${{ github.repository }}" \
+              --title "$TAG" \
+              --generate-notes \
+              --latest=false \
+              $prerelease_flag \
+              "${assets[@]}"
+          fi
+
+  # Per-platform docker image build. Each matrix leg runs on a
+  # native runner for its target arch (ubuntu-latest for amd64,
+  # ubuntu-24.04-arm for arm64) so Dockerfile.runtime's RUN steps
+  # (apt-get + sed/chmod) execute natively — no qemu anywhere in
+  # the release pipeline, not even for the base-image bootstrap.
+  # Each leg pushes by digest without a tag; build-docker-manifest
+  # below stitches the per-arch digests into the final multi-arch
+  # manifest list and signs it.
+  build-docker:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    needs: [build-linux, integrations-tests]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+            artifact: release-keploy-linux-amd64
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            artifact: release-keploy-linux-arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Docker buildx
+        uses: docker/setup-buildx-action@v3.12.0
+
+      - name: Log into registry ghcr.io
+        uses: docker/login-action@v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5.10.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+
+      - name: Download prebuilt binary
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/keploy-linux-${{ matrix.arch }}
+
+      - name: Make binary executable
+        run: chmod +x dist/keploy-linux-${{ matrix.arch }}/keploy
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6.19.2
+        with:
+          context: .
+          file: ./Dockerfile.runtime
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digest for manifest stitch
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Combine the per-arch digests published by each build-docker leg
+  # into a single multi-arch manifest list under the public
+  # metadata-derived tags, then cosign-sign the resulting manifest
+  # list. Signing at the manifest level covers every arch ref in one
+  # go (cosign walks the manifest). Kept on ubuntu-latest because
+  # only docker/imagetools + cosign run here — no per-arch workload.
+  build-docker-manifest:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    needs: build-docker
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3.10.1
+
+      - name: Setup Docker buildx
+        uses: docker/setup-buildx-action@v3.12.0
+
+      - name: Log into registry ghcr.io
+        uses: docker/login-action@v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5.10.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+
+      # The download is this repo's own action, which is read from the
+      # checkout; nothing else here needs one.
+      - name: Checkout the repository's actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Download per-arch digests
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Create manifest list and push
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf 'ghcr.io/${{ github.repository }}@sha256:%s ' *)
+
+      - name: Inspect and capture manifest digest
+        id: inspect
+        run: |
+          TAG="${{ steps.meta.outputs.version }}"
+          IMAGE="ghcr.io/${{ github.repository }}:$TAG"
+          docker buildx imagetools inspect "$IMAGE"
+          DIGEST=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .}}' | jq -r '.manifest.digest')
+          if [ -z "$DIGEST" ] || [ "$DIGEST" = "null" ]; then
+            echo "::error::failed to resolve manifest digest for $IMAGE"
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Sign the published Docker image
+        env:
+          COSIGN_EXPERIMENTAL: "true"
+        run: cosign sign --yes ghcr.io/${{ github.repository }}@${{ steps.inspect.outputs.digest }}
+
+  mark-latest:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    needs: [release, build-docker-manifest]
+    runs-on: ubuntu-latest
+    # Only mark stable releases (no pre-release suffix like -beta1, -rc1) as latest
+    if: ${{ !contains(github.ref_name, '-') }}
+    steps:
+      - name: Mark release as latest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IS_PRERELEASE=$(gh release view "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            --json isPrerelease --jq '.isPrerelease')
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            gh release edit "${{ github.ref_name }}" \
+              --repo "${{ github.repository }}" \
+              --latest
+          else
+            echo "Skipping: ${{ github.ref_name }} is a pre-release"
+          fi

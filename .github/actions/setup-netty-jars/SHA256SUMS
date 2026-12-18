@@ -1,0 +1,9 @@
+65cce901ecf0f9d6591cc7750772614ab401a84415dc9aec9da4d046f0f9a77c  netty-common-4.1.118.Final.jar
+0eea4e8666a9636a28722661d8ba5fa8564477e75fec6dd2ff3e324e361f8b3c  netty-buffer-4.1.118.Final.jar
+ab3751e717daef9c8d91e4d74728a48730bd8530b72e2466b222b2ea3fb07db9  netty-transport-4.1.118.Final.jar
+3170c225972c18b6850d28add60db15bb28d83c4e3d5b686ca220e0bd7273c8a  netty-resolver-4.1.118.Final.jar
+4abd215fd1ed7ce86509d169cc9cbede5042176c265a79b3b70602b017226c3f  netty-codec-4.1.118.Final.jar
+e115e42ca1e3cc8d85e3a632d8faa102d18c0ebc1fa4511af30bec79f8c147d4  netty-codec-dns-4.1.118.Final.jar
+26e3f8a5e859fd62cf3c13dc6d75e4e18879f000a5d0ad7f58f8679675d23dae  netty-handler-4.1.118.Final.jar
+c0e0fdaffaba849e3145b2b96288fc8fc6f3b2a623cf72aaba708288348e4938  netty-resolver-dns-4.1.118.Final.jar
+69b16793d7b41ea76a762bd2bd144fc4f7c39c156a7a59ebf69baeb560fb10b7  netty-transport-native-unix-common-4.1.118.Final.jar

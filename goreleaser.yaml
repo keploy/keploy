@@ -1,7 +1,19 @@
 # GoReleaser configuration
+
+release:
+  # If the tag has a pre-release part (e.g. -beta1), this becomes a GitHub pre-release.
+  prerelease: auto
+  # Optional but useful; avoids accumulating duplicate draft releases.
+  mode: replace
+  # Release is published but not marked as latest until binaries and Docker image are ready.
+  draft: false
+  make_latest: false
+
 archives:
- -
+  - id: default
     name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+    builds:
+      - keploy
 
 builds:
   - binary: keploy
@@ -11,50 +23,128 @@ builds:
       - -s -w -X main.dsn={{.Env.SENTRY_DSN_BINARY}}
       - -s -w -X main.version={{.Version}}
       - -s -w -X main.apiServerURI={{.Env.SERVER_URL}}
-      - -s -w -X main.gitHubClientID={{.Env.GITTHUB_APP_CLIENT_ID}}
+      - -s -w -X main.gitHubClientID={{.Env.GITHUB_APP_CLIENT_ID}}
+    # pg_query_go / libpg_query requires cgo. The release itself does not
+    # run goreleaser: .github/workflows/release.yml builds each platform on
+    # its own native runner, the linux binaries with
+    # .github/scripts/linux/build-linux-release.sh. This file mirrors it for
+    # local snapshot builds and as the ldflags source of truth.
+    #
+    # linux: FULLY STATIC against musl, linked by zig cc (the overrides
+    # below; KEPLOY_ZIG names the zig, .github/scripts/linux/zig-toolchain.sh
+    # stages the pinned one). Linked against the build host's glibc,
+    # v3.6.164 needed GLIBC_2.34 and exited at once on Debian 11, Ubuntu
+    # 20.04, RHEL 8 and Amazon Linux 2. netgo and osusergo keep DNS and user
+    # lookups pure Go (a static binary cannot load the host's NSS modules);
+    # -static and -z stack-size are pins: zig's musl target already links
+    # static with a 16 MiB PT_GNU_STACK, and musl caps a thread at 8 MiB, so
+    # 8 MiB keeps glibc's default thread stack if zig's defaults change (the
+    # Postgres parser's C code recurses on the calling thread's stack; a
+    # 128 KiB header crashes it at 300 levels of nesting); --strip-all
+    # because zig cc does not act on -s.
     env:
-      - CGO_ENABLED=0
+      - CGO_ENABLED=1
     goos:
       - linux
       - darwin
-      - windows
+    goarch:
+      - amd64
+      - arm64
+    # macOS ships as darwin/arm64 only (Apple silicon); the amd64 leg is
+    # not built anywhere. Signing/notarization of the darwin binary is
+    # done by release.yml's build-darwin job, not here — this
+    # config has no universal_binaries block and no darwin post hook.
+    ignore:
+      - goos: darwin
+        goarch: amd64
+    tags:
+      - viper_bind_struct
+    overrides:
+      - goos: linux
+        goarch: amd64
+        env:
+          - CGO_ENABLED=1
+          - CC={{ envOrDefault "KEPLOY_ZIG" "zig" }} cc -target x86_64-linux-musl
+        ldflags:
+          - -s -w -X main.dsn={{.Env.SENTRY_DSN_BINARY}}
+          - -s -w -X main.version={{.Version}}
+          - -s -w -X main.apiServerURI={{.Env.SERVER_URL}}
+          - -s -w -X main.gitHubClientID={{.Env.GITHUB_APP_CLIENT_ID}}
+          - -linkmode=external -extldflags '-static -Wl,-z,stack-size=8388608 -Wl,--strip-all'
+        tags:
+          - viper_bind_struct
+          - netgo
+          - osusergo
+      - goos: linux
+        goarch: arm64
+        env:
+          - CGO_ENABLED=1
+          - CC={{ envOrDefault "KEPLOY_ZIG" "zig" }} cc -target aarch64-linux-musl
+        ldflags:
+          - -s -w -X main.dsn={{.Env.SENTRY_DSN_BINARY}}
+          - -s -w -X main.version={{.Version}}
+          - -s -w -X main.apiServerURI={{.Env.SERVER_URL}}
+          - -s -w -X main.gitHubClientID={{.Env.GITHUB_APP_CLIENT_ID}}
+          - -linkmode=external -extldflags '-static -Wl,-z,stack-size=8388608 -Wl,--strip-all'
+        tags:
+          - viper_bind_struct
+          - netgo
+          - osusergo
+
+  # Docker image binaries. Separate from the public linux binaries
+  # above because the docker image reports crashes to a distinct
+  # Sentry project (SENTRY_DSN_DOCKER) so telemetry from containerised
+  # and self-hosted users stays disentangled. Not added to any
+  # archive — the binaries live in dist/ for the docker-release job
+  # to consume via `Dockerfile.runtime`.
+  #
+  # cgo for pg_query_go, linked static against musl as the keploy build's
+  # linux targets are (see there).
+  - binary: keploy
+    id: keploy-docker
+    main: ./main.go
+    ldflags:
+      - -s -w -X main.dsn={{.Env.SENTRY_DSN_DOCKER}}
+      - -s -w -X main.version={{.Version}}
+      - -s -w -X main.apiServerURI={{.Env.SERVER_URL}}
+      - -s -w -X main.gitHubClientID={{.Env.GITHUB_APP_CLIENT_ID}}
+    env:
+      - CGO_ENABLED=1
+    goos:
+      - linux
     goarch:
       - amd64
       - arm64
     tags:
       - viper_bind_struct
-
-  # - binary: keploy
-  #   id: keploy-macos
-  #   main: ./cli/server/main.go
-  #   env:
-  #     - CGO_ENABLED=0
-  #   goos:
-  #     - darwin
-  #   goarch:
-  #     - amd64
-  #     - arm64
-
-universal_binaries:
--
-  # ID of resulting universal binary.
-  #
-  # Defaults to the project name.
-  id: keploy-mac-universal
-
-  # IDs to use to filter the built binaries.
-  #
-  # Defaults to the `id` field.
-  # Since: v1.3.
-  ids:
-    - keploy
-
-  # Whether to remove the previous single-arch binaries from the artifact list.
-  # If left as false, your end release might have both several macOS archives:
-  # amd64, arm64 and all.
-  #
-  # Defaults to false.
-  replace: true
-  hooks:
-    post: gon -log-level=info -log-json ./gon.json
-
+    overrides:
+      - goos: linux
+        goarch: amd64
+        env:
+          - CGO_ENABLED=1
+          - CC={{ envOrDefault "KEPLOY_ZIG" "zig" }} cc -target x86_64-linux-musl
+        ldflags:
+          - -s -w -X main.dsn={{.Env.SENTRY_DSN_DOCKER}}
+          - -s -w -X main.version={{.Version}}
+          - -s -w -X main.apiServerURI={{.Env.SERVER_URL}}
+          - -s -w -X main.gitHubClientID={{.Env.GITHUB_APP_CLIENT_ID}}
+          - -linkmode=external -extldflags '-static -Wl,-z,stack-size=8388608 -Wl,--strip-all'
+        tags:
+          - viper_bind_struct
+          - netgo
+          - osusergo
+      - goos: linux
+        goarch: arm64
+        env:
+          - CGO_ENABLED=1
+          - CC={{ envOrDefault "KEPLOY_ZIG" "zig" }} cc -target aarch64-linux-musl
+        ldflags:
+          - -s -w -X main.dsn={{.Env.SENTRY_DSN_DOCKER}}
+          - -s -w -X main.version={{.Version}}
+          - -s -w -X main.apiServerURI={{.Env.SERVER_URL}}
+          - -s -w -X main.gitHubClientID={{.Env.GITHUB_APP_CLIENT_ID}}
+          - -linkmode=external -extldflags '-static -Wl,-z,stack-size=8388608 -Wl,--strip-all'
+        tags:
+          - viper_bind_struct
+          - netgo
+          - osusergo

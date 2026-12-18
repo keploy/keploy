@@ -1,0 +1,65 @@
+# e2e-ca-bundle-merge.yml — runs tests/e2e/ca-bundle-merge/run.sh on push and
+# PR. The test brings up, via docker compose, among others:
+#   * ca-writer (locally built kpl-ca-merge:local — see Dockerfile.setup: a
+#     debian:trixie-slim base with ca-certificates + curl installed) invokes
+#     the Go harness which calls SetupCA(..., isDocker=true) so
+#     setupSharedVolume runs end-to-end.
+#   * tls-probe (REUSES the same kpl-ca-merge:local image — see
+#     docker-compose.yml — so distro parity with the writer is guaranteed)
+#     then curls real sts.us-east-1.amazonaws.com with --cacert pointing at
+#     the merged file (must succeed) and at the keploy-only file (must fail
+#     with curl exit 60 — proves the guard by demonstrating the bug would
+#     exist without the merge).
+#
+# Further services cover trust-store sources other than the image's CA
+# bundle: a writer with no bundle (an empty /etc/ssl/certs), writers given a
+# private corporate CA through SSL_CERT_DIR and SSL_CERT_FILE, and a local
+# HTTPS server that CA signed (corp-pki, corp-server). run.sh lists the
+# assertions, [A] to [F].
+#
+# Network egress to AWS STS is required; if the runner lacks it, this job
+# will fail the [A] to [D] assertions — that is the intended behaviour and mirrors
+# what a real customer would observe.
+
+name: e2e-ca-bundle-merge
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - pkg/agent/proxy/tls/**
+      - tests/e2e/ca-bundle-merge/**
+      - .github/workflows/e2e-ca-bundle-merge.yml
+      # run.sh pulls and builds through it.
+      - .github/workflows/test_workflow_scripts/docker-build-retry.sh
+  pull_request:
+    paths:
+      - pkg/agent/proxy/tls/**
+      - tests/e2e/ca-bundle-merge/**
+      - .github/workflows/e2e-ca-bundle-merge.yml
+      # run.sh pulls and builds through it.
+      - .github/workflows/test_workflow_scripts/docker-build-retry.sh
+
+permissions:
+  contents: read
+
+# keploy's own CI: the keploy it runs marks its telemetry internal, out of the customer metrics.
+env:
+  KEPLOY_INTERNAL: "1"
+
+jobs:
+  e2e-ca-bundle-merge:
+    name: e2e-ca-bundle-merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show docker/compose versions
+        run: |
+          docker version
+          docker compose version
+
+      - name: Run e2e harness
+        working-directory: tests/e2e/ca-bundle-merge
+        run: bash ./run.sh

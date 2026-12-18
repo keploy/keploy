@@ -1,0 +1,81 @@
+name: HTTP Stale-Pool Race Regression (Linux)
+# Regression test for issue #4165 — the upstream-pool half-close race
+# in keploy's HTTP/1.1 ingress proxy that surfaced as silent request
+# drops + downstream 503/UC under bursty traffic with idle gaps longer
+# than the backend's keep-alive (gunicorn 2s default).
+#
+# The workflow now gates only the PR binary. The older latest-release
+# bug-demonstration leg was useful while published releases still predated the
+# fix, but current releases include it and that leg no longer adds signal.
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: 'The type of runner to use for this job'
+        type: string
+        required: false
+        default: 'ubuntu-latest'
+      jobs_to_run:
+        description: 'Controls which jobs to run. "all" runs everything.'
+        type: string
+        required: false
+        default: 'all'
+
+# keploy's own CI: the keploy it runs marks its telemetry internal, out of the customer metrics.
+env:
+  KEPLOY_INTERNAL: "1"
+
+jobs:
+  http_stale_pool_race_linux:
+    if: ${{ inputs.jobs_to_run == 'all' }}
+    runs-on: ${{ inputs.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - job: record_with_build
+            record_src: build
+            # The PR's binary MUST keep the test green. If this
+            # leg fails, either the fix regressed or the burst
+            # parameters drift from what reproduces the race.
+            continue_on_error: false
+    name: stale-pool-race (${{ matrix.config.job }})
+    timeout-minutes: 15
+    continue-on-error: ${{ matrix.config.continue_on_error }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          repository: keploy/keploy
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - id: record
+        uses: ./.github/actions/download-binary
+        with:
+          src: ${{ matrix.config.record_src }}
+
+      - name: Run regression test
+        env:
+          RECORD_BIN: ${{ steps.record.outputs.path }}
+        # Run via `bash <script>` rather than `source` so the
+        # script's intentional avoidance of `set -e` is not overridden
+        # by the workflow step's default `-eo pipefail`. The script's
+        # `client_status=$?` capture and cleanup-then-fail sequencing
+        # depend on commands not short-circuiting the parent shell.
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/python/http-stale-pool-race/python-linux.sh"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: http-stale-pool-race-${{ matrix.config.job }}-logs
+          path: |
+            .github/workflows/test_workflow_scripts/python/http-stale-pool-race/record_logs.txt
+            .github/workflows/test_workflow_scripts/python/http-stale-pool-race/keploy/
+          if-no-files-found: warn
+          retention-days: 7

@@ -1,25 +1,61 @@
 name: Python On Docker
-on: [pull_request]
+on:
+  workflow_call:
+# keploy's own CI: the keploy it runs marks its telemetry internal, out of the customer metrics.
+env:
+  KEPLOY_INTERNAL: "1"
+
 jobs:
   python_docker:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: record_latest_replay_build
+            record_src: latest
+            replay_src: build
+          - job: record_build_replay_latest
+            record_src: build
+            replay_src: latest
+          - job: record_build_replay_build
+            record_src: build
+            replay_src: build
+    name: ${{ matrix.job }}
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    - name: Run build script
-      run: |
-         source ./.github/workflows/test_workflow_scripts/update-docker.sh
+      - id: image
+        uses: ./.github/actions/download-image
+        with:
+          artifact_name: docker-image-linux-amd64
 
-    - name: Build binary
-      run: |
-        go build -race -tags=viper_bind_struct -o keployv2
-    - name: Checkout the samples-python repository
-      uses: actions/checkout@v4
-      with:
-        repository: keploy/samples-python
-        path: samples-python
-    - name: Run the flask-mongo application
-      run: |
-        cd samples-python/flask-mongo
-        source ./../../.github/workflows/test_workflow_scripts/python-docker.sh
+      - id: record
+        uses: ./.github/actions/download-binary
+        with:
+          src: ${{ matrix.record_src }}
+
+      - id: replay
+        uses: ./.github/actions/download-binary
+        with:
+          src: ${{ matrix.replay_src }}
+
+      - name: Checkout the samples-python repository
+        uses: actions/checkout@v4
+        with:
+          repository: keploy/samples-python
+          path: samples-python
+      - name: Run the flask-mongo application
+        env:
+          RECORD_BIN: ${{ steps.record.outputs.path }}
+          REPLAY_BIN: ${{ steps.replay.outputs.path }}
+          RECORD_SRC: ${{ matrix.record_src }}
+        run: |
+          cd samples-python/flask-mongo
+          source ./../../.github/workflows/test_workflow_scripts/python-docker.sh
