@@ -26,21 +26,23 @@ import (
 
 const (
 	// jacocoReleaseVersion is the CLI distribution PreProcess downloads.
-	// The agent default in java.go is a different artifact (0.8.13 from the
-	// local Maven repo) and is not this download.
-	jacocoReleaseVersion = "0.8.12"
+	// 0.8.16 is the first release covering Java 27 class files (major 71);
+	// 0.8.12's ASM cannot parse those, so coverage silently vanished for
+	// Java 27 apps. The agent defaults in java.go are different artifacts
+	// (from the local Maven repo) and are not this download.
+	jacocoReleaseVersion = "0.8.16"
 
-	// jacocoZipSHA256 is the sha256 of jacoco-0.8.12.zip. The same bytes are
+	// jacocoZipSHA256 is the sha256 of jacoco-0.8.16.zip. The same bytes are
 	// published on GitHub releases and on Maven Central. The Maven Central
 	// copy matches the sha1 Maven publishes beside it
-	// (c77282468d7e311b7e3e4b03dc9a8c7837902b4b).
-	jacocoZipSHA256 = "35cf2a2b8937659ecbc8d0d3902dfa7f55b7ed2250e82424036a3e1d12462cd7"
+	// (abd615d11b2adef760a3c67735c34c39f1983022).
+	jacocoZipSHA256 = "a7b90535b30a7159dab62d8db0b276ed1f7bc73b7c2354d314503cd34b9c00ba"
 
 	// jacocoCliSHA256 is the sha256 of lib/jacococli.jar extracted from
-	// jacoco-0.8.12.zip.
-	jacocoCliSHA256 = "594c01125b84864a7fc5a9efab19b71b7de36b27346863f6d7cd0cd45400ceb0"
+	// jacoco-0.8.16.zip.
+	jacocoCliSHA256 = "1f2a806225623fbd9f53d1ee0e42a6975323de0adebe01c12fc464ed147d756a"
 
-	// The 0.8.12 zip is about 4 MiB and lib/jacococli.jar is about 573 KiB.
+	// The 0.8.16 zip is about 4 MiB and lib/jacococli.jar is about 605 KiB.
 	maxJacocoZipBytes     = 32 << 20
 	maxJacocoJarBytes     = 8 << 20
 	jacocoDownloadTimeout = 2 * time.Minute

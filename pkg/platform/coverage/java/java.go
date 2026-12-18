@@ -37,23 +37,48 @@ func New(ctx context.Context, logger *zap.Logger, reportDB coverage.ReportDB, cm
 	}
 }
 
-func (j *Java) PreProcess(_ bool) (string, error) {
-	// default location for jar of jacoco agent
-	jacocoAgentPath := "~/.m2/repository/org/jacoco/org.jacoco.agent/0.8.13/org.jacoco.agent-0.8.13-runtime.jar"
-	if j.jacocoAgentPath != "" {
-		jacocoAgentPath = j.jacocoAgentPath
-	}
-	var err error
-	jacocoAgentPath, err = utils.ExpandPath(jacocoAgentPath)
-	if err == nil {
-		isFileExist, err := utils.FileExists(jacocoAgentPath)
-		if err == nil && isFileExist {
-			j.cmd = buildJavaCoverageCmd(j.cmd, j.executable, jacocoAgentPath, runtime.GOOS)
+// expandJacocoCandidate is utils.ExpandPath, a var so tests can point
+// the ~/.m2 probes at a temp home (getHomeDir reads the OS account, so
+// HOME cannot be redirected from a test).
+var expandJacocoCandidate = utils.ExpandPath
+
+// resolveJacocoAgentPath picks the JaCoCo agent jar to instrument with:
+// the explicit --jacocoAgentPath when set, else the first existing default
+// in ~/.m2 (0.8.16 before 0.8.13, so Java 27 apps get a new-enough agent
+// while existing 0.8.13-only installs keep working for older bytecode).
+// It returns "" with no error when no candidate exists, matching the
+// proceed-without-agent behaviour coverage has always had; a path that
+// cannot be expanded is the only error.
+func resolveJacocoAgentPath(override string) (string, error) {
+	candidates := []string{override}
+	if override == "" {
+		candidates = candidates[:0]
+		for _, version := range []string{"0.8.16", "0.8.13"} {
+			candidates = append(candidates, fmt.Sprintf("~/.m2/repository/org/jacoco/org.jacoco.agent/%s/org.jacoco.agent-%s-runtime.jar", version, version))
 		}
 	}
+	for _, candidate := range candidates {
+		expanded, err := expandJacocoCandidate(candidate)
+		if err != nil {
+			return "", err
+		}
+		exists, err := utils.FileExists(expanded)
+		if err != nil || !exists {
+			continue
+		}
+		return expanded, nil
+	}
+	return "", nil
+}
+
+func (j *Java) PreProcess(_ bool) (string, error) {
+	jacocoAgentPath, err := resolveJacocoAgentPath(j.jacocoAgentPath)
 	if err != nil {
 		j.logger.Info("failed to find jacoco agent. If jacoco agent is present in a different path, please set it using --jacocoAgentPath")
 		return j.cmd, err
+	}
+	if jacocoAgentPath != "" {
+		j.cmd = buildJavaCoverageCmd(j.cmd, j.executable, jacocoAgentPath, runtime.GOOS)
 	}
 	// download jacoco cli
 	jacocoPath, isTemp, err := prepareJacocoCacheDir(j.logger)
