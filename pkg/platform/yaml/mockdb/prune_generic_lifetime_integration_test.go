@@ -40,12 +40,14 @@ func TestUpdateMocks_GenericConfigLifetime(t *testing.T) {
 			fixture := []*models.Mock{
 				generic(0, models.MetadataLifetimePerTest, ordinary),                        // unused: pruned
 				generic(1, models.MetadataLifetimePerTest, ordinary),                        // consumed: kept and learned noise merged
-				generic(2, models.MetadataLifetimeSession, ordinary),                        // session: kept
+				generic(2, models.MetadataLifetimeSession, ordinary),                        // session: kept and learned noise merged
 				generic(3, "", ordinary),                                                    // legacy: kept
 				nonGeneric,                                                                  // non-Generic config/perTest: kept
 				generic(5, models.MetadataLifetimePerTest, startupCutoff.Add(-time.Second)), // startup: kept
 				generic(6, models.MetadataLifetimePerTest, pruneBefore.Add(time.Second)),    // recorded after replay start: kept
 				generic(7, models.MetadataLifetimePerTest, ordinary),                        // undelivered: kept
+				generic(8, models.MetadataLifetimePerTest, ordinary.Add(time.Minute)),       // between tests
+				generic(9, models.MetadataLifetimePerTest, ordinary.Add(time.Second)),       // response outside test
 			}
 			fixture[1].Spec.ReqBodyNoise = map[string][]string{
 				"body.existing": {},
@@ -53,6 +55,7 @@ func TestUpdateMocks_GenericConfigLifetime(t *testing.T) {
 			}
 			fixture[7].Spec.Metadata[models.MetadataUndeliveredKey] = models.MetadataUndelivered
 			consumed := map[string]models.MockState{
+				"mock-2": {Name: "mock-2", ReqBodyNoise: map[string][]string{"body.session": {}}},
 				"mock-1": {Name: "mock-1", ReqBodyNoise: map[string][]string{
 					"body.learned": {},
 					"body.shared":  {},
@@ -61,11 +64,15 @@ func TestUpdateMocks_GenericConfigLifetime(t *testing.T) {
 			dir := t.TempDir()
 			writePruneFixture(t, dir, format, fixture, "")
 			ys := New(zap.NewNop(), dir, "mocks")
-			if err := ys.UpdateMocks(context.Background(), pruneSet, consumed, pruneBefore, startupCutoff); err != nil {
+			windows := models.NewWindowSchedule([]models.TestWindow{
+				{Start: ordinary, End: ordinary.Add(time.Second)},
+				{Start: ordinary.Add(2 * time.Minute), End: ordinary.Add(3 * time.Minute)},
+			})
+			if err := ys.UpdateMocksInWindows(context.Background(), pruneSet, consumed, pruneBefore, startupCutoff, windows); err != nil {
 				t.Fatal(err)
 			}
 			got := readDepsSet(t, dir)
-			wantNames := []string{"mock-1", "mock-2", "mock-3", "mock-4", "mock-5", "mock-6", "mock-7"}
+			wantNames := []string{"mock-1", "mock-2", "mock-3", "mock-4", "mock-5", "mock-6", "mock-7", "mock-8", "mock-9"}
 			if names := depsNamesOf(got); !reflect.DeepEqual(names, wantNames) {
 				t.Fatalf("prune kept %v, want %v", names, wantNames)
 			}
@@ -81,6 +88,9 @@ func TestUpdateMocks_GenericConfigLifetime(t *testing.T) {
 				if want.Kind == models.GENERIC && (!reflect.DeepEqual(m.Spec.GenericRequests, want.Spec.GenericRequests) || !reflect.DeepEqual(m.Spec.GenericResponses, want.Spec.GenericResponses)) {
 					t.Errorf("mock-%d changed its Generic request or response payload", i)
 				}
+			}
+			if _, ok := got["mock-2"].Spec.ReqBodyNoise["body.session"]; !ok {
+				t.Error("consumed session config lost learned noise")
 			}
 			noise := got["mock-1"].Spec.ReqBodyNoise
 			if len(noise) != 3 {
