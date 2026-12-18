@@ -9,6 +9,7 @@ import (
 	"go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml/testdb"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	yamlv3 "gopkg.in/yaml.v3"
 )
 
@@ -137,20 +138,28 @@ spec:
 
 // TestJsonContainsDecodedFromYAML_4607 decodes a test case through the
 // production YAML decoder, so json_contains reaches AssertionMatch as a
-// map[models.AssertionType]interface{} with YAML ints and strings, and judges
-// the JSON response body as recorded: {"id":1,"name":"om"}.
+// map[models.AssertionType]interface{} with YAML ints, strings and nested
+// objects, and judges the JSON response body as recorded:
+// {"id":1,"name":"om","meta":{"k":1,"other":"x"}}.
+//
+// The two ways a json_contains can fail are kept apart by their log: a value
+// that is JSON but does not match says "json_contains assertion failed",
+// while a string that is not JSON at all says it "cannot be read".
 func TestJsonContainsDecodedFromYAML_4607(t *testing.T) {
-	answer := &models.HTTPResp{StatusCode: 200, Body: `{"id":1,"name":"om"}`}
+	answer := &models.HTTPResp{StatusCode: 200, Body: `{"id":1,"name":"om","meta":{"k":1,"other":"x"}}`}
 	for _, c := range []struct {
 		name       string
 		assertions string
 		want       bool
+		said       string
 	}{
-		{"all fields", "    json_contains:\n      name: om\n      id: 1\n", true},
-		{"string field", "    json_contains:\n      name: om\n", true},
-		{"int field", "    json_contains:\n      id: 1\n", true},
-		{"wrong value", "    json_contains:\n      id: 2\n", false},
-		{"invalid JSON string", "    json_contains: 'not json'\n", false},
+		{"all fields", "    json_contains:\n      name: om\n      id: 1\n", true, ""},
+		{"string field", "    json_contains:\n      name: om\n", true, ""},
+		{"int field", "    json_contains:\n      id: 1\n", true, ""},
+		{"nested field", "    json_contains:\n      meta:\n        k: 1\n", true, ""},
+		{"JSON string", "    json_contains: '{\"id\":1}'\n", true, ""},
+		{"wrong value", "    json_contains:\n      id: 2\n", false, "json_contains assertion failed"},
+		{"invalid JSON string", "    json_contains: 'not json'\n", false, "cannot be read"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fixture := `version: api.keploy.io/v1beta1
@@ -182,9 +191,22 @@ spec:
 			if _, ok := tc.Assertions[models.JsonContains]; !ok {
 				t.Fatalf("decoded assertions = %#v, want json_contains", tc.Assertions)
 			}
-			pass, _ := AssertionMatch(tc, answer, zap.NewNop())
+			core, logs := observer.New(zap.ErrorLevel)
+			pass, _ := AssertionMatch(tc, answer, zap.New(core))
 			if pass != c.want {
 				t.Fatalf("AssertionMatch = %v, want %v", pass, c.want)
+			}
+			if c.said == "" {
+				if logs.Len() != 0 {
+					t.Fatalf("logged %v, want nothing", logs.All())
+				}
+				return
+			}
+			if logs.Len() != 1 {
+				t.Fatalf("logged %v, want exactly one message saying %q", logs.All(), c.said)
+			}
+			if msg := logs.All()[0].Message; !strings.Contains(msg, c.said) {
+				t.Fatalf("logged %q, want it to say %q", msg, c.said)
 			}
 		})
 	}
