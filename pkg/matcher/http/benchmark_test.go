@@ -37,6 +37,7 @@ func BenchmarkMatch(b *testing.B) {
 	noiseConfig := map[string]map[string][]string{"body": {"id": {}}}
 
 	b.ReportAllocs()
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		ok, _ := Match(tc, actual, noiseConfig, false, false, logger, false)
 		benchMatchSink = ok
@@ -49,6 +50,7 @@ func BenchmarkCompareHTTPResp(b *testing.B) {
 	actual := absTestCase(benchJSONBodyReplay, map[string][]string{"body": []string{"id"}})
 
 	b.ReportAllocs()
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		ok, _ := CompareHTTPResp(recorded, actual, models.GlobalNoise{}, false, logger)
 		benchMatchSink = ok
@@ -66,6 +68,7 @@ func BenchmarkAbsMatch(b *testing.B) {
 	noiseConfig := map[string]map[string][]string{"body": {"id": {}}}
 
 	b.ReportAllocs()
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		ok, _, _, _ := AbsMatch(recorded, actual, noiseConfig, false, logger)
 		benchMatchSink = ok
