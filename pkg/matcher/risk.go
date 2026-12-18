@@ -111,12 +111,26 @@ func obsEqual(a, b scalarObs, withValues bool) bool {
 
 // foldedScalars compares every scalar an array folded into path, not only the
 // last one. equal is false when the two sequences differ; sameTypes is false
-// when they differ in type anywhere (not just in value or count).
-func foldedScalars(exp, act pathMaps, path string) (equal, sameTypes bool) {
+// when they differ in type anywhere (not just in value or count). With
+// ignoreOrdering the sequences are compared as multisets, as the matcher pairs
+// reordered array elements: a reorder is not a change.
+func foldedScalars(exp, act pathMaps, path string, ignoreOrdering bool) (equal, sameTypes bool) {
+	if _, ok := exp.observed[path]; !ok {
+		if _, ok := act.observed[path]; !ok {
+			// One scalar per side, already compared by type and last value.
+			return true, true
+		}
+	}
 	eo, ao := scalarObsAt(exp, path), scalarObsAt(act, path)
 	_, eHasValues := exp.values[path]
 	_, aHasValues := act.values[path]
 	withValues := eHasValues || aHasValues
+	if ignoreOrdering {
+		// The matcher pairs reordered elements by content, so compare the
+		// folded scalars as multisets: sorting both sequences by type and
+		// value pairs them up in any order.
+		eo, ao = sortedObs(eo), sortedObs(ao)
+	}
 	n := len(eo)
 	if len(ao) > n {
 		n = len(ao)
@@ -135,6 +149,20 @@ func foldedScalars(exp, act pathMaps, path string) (equal, sameTypes bool) {
 		}
 	}
 	return true, true
+}
+
+// sortedObs is a copy of s ordered by type, then by canonical value, so two
+// sequences holding the same observations in any order compare equal index by
+// index under obsEqual.
+func sortedObs(s []scalarObs) []scalarObs {
+	out := append([]scalarObs(nil), s...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].typ != out[j].typ {
+			return out[i].typ < out[j].typ
+		}
+		return canonicalFieldValue(out[i].typ, out[i].val) < canonicalFieldValue(out[j].typ, out[j].val)
+	})
+	return out
 }
 
 // coveredOnly reports whether every scalar m holds at path is one a
@@ -257,7 +285,7 @@ func ComputeFailureAssessmentJSON(expJSON, actJSON string, bodyNoise map[string]
 	}
 	bothSides(&expMaps, &actMaps)
 
-	added, removed, typeChanges, valueChanges := diffMaps(expMaps, actMaps)
+	added, removed, typeChanges, valueChanges := diffMaps(expMaps, actMaps, ignoreOrdering)
 
 	assess := &models.FailureAssessment{
 		AddedFields:   added,
@@ -289,7 +317,10 @@ func ComputeFailureAssessmentJSON(expJSON, actJSON string, bodyNoise map[string]
 		// main, so neither the auto-pass nor an auto-replay's noise learning
 		// (which skips HIGH) treats it as new fields only.
 		assess.ValueChanges = nil
-		if hasAdded {
+		if hasAdded || hasValue {
+			// A folded value that is not merely reordered (an element gained
+			// a field, say) is still a difference: grading it identical would
+			// pass a test the matcher failed. Keep main's additive grade.
 			assess.Reasons = []string{"Backward-compatible: only new fields added."}
 			assess.Category = []models.FailureCategory{models.SchemaAdded}
 			assess.Risk = models.Low
@@ -421,7 +452,7 @@ func ChangedDecodedJSONFieldPaths(exp, act interface{}, known map[string][]strin
 
 	expMaps, actMaps := collectBoth(exp, act, idx)
 
-	_, removed, typeChanges, valueChanges := diffMaps(expMaps, actMaps)
+	_, removed, typeChanges, valueChanges := diffMaps(expMaps, actMaps, false)
 
 	// live is the live document read alone, each scalar a pattern-guarded
 	// entry matched set aside: whether the live value at a path is inside
@@ -447,11 +478,40 @@ func ChangedDecodedJSONFieldPaths(exp, act interface{}, known map[string][]strin
 		})
 		return out
 	})
+	// recordedAt is the recorded scalar a path's change comes from: for a
+	// path an array folded several scalars into, the last observation that
+	// differs from the live side's (so a redacted earlier element is seen
+	// even when the last element agrees); elsewhere its single value.
+	recordedAt := func(path string) (string, bool) {
+		v, ok := expMaps.values[path]
+		if !ok {
+			return "", false
+		}
+		if _, folded := expMaps.observed[path]; !folded {
+			if _, foldedLive := actMaps.observed[path]; !foldedLive {
+				return v, true
+			}
+		}
+		seqE, seqA := scalarObsAt(expMaps, path), scalarObsAt(actMaps, path)
+		n := len(seqE)
+		if len(seqA) > n {
+			n = len(seqA)
+		}
+		for i := n - 1; i >= 0; i-- {
+			if i >= len(seqE) {
+				continue
+			}
+			if i >= len(seqA) || !obsEqual(seqE[i], seqA[i], true) {
+				return seqE[i].val, true
+			}
+		}
+		return v, true
+	}
 	keep := func(path string) bool {
 		if excludeRecordedValue == nil {
 			return true
 		}
-		v, ok := expMaps.values[path]
+		v, ok := recordedAt(path)
 		if !ok || !excludeRecordedValue(v) {
 			return true
 		}
@@ -542,15 +602,19 @@ func foldedDiffObs(exp, act pathMaps, path string) (eo, ao scalarObs, found bool
 	for i := 0; i < n; i++ {
 		switch {
 		case i >= len(seqE):
-			return scalarObs{}, seqA[i], true
+			return scalarObs{val: missingElement}, seqA[i], true
 		case i >= len(seqA):
-			return seqE[i], scalarObs{}, true
+			return seqE[i], scalarObs{val: missingElement}, true
 		case !obsEqual(seqE[i], seqA[i], withValues):
 			return seqE[i], seqA[i], true
 		}
 	}
 	return eo, ao, false
 }
+
+// missingElement is reported for the side an array's folded path has no
+// element on, so it does not read like an empty-string value.
+const missingElement = "<missing element>"
 
 func jsonFieldDiffs(expJSON, actJSON string, known map[string][]string, typeStrict map[string]struct{}, pathPrefix string, maxVal int, reportDetails bool, redactValue func(string) bool) []models.MockFieldDiff {
 	if !json.Valid([]byte(expJSON)) || !json.Valid([]byte(actJSON)) {
@@ -571,7 +635,7 @@ func jsonFieldDiffs(expJSON, actJSON string, known map[string][]string, typeStri
 
 	expMaps, actMaps := collectBothWithDetails(exp, act, idx, reportDetails)
 
-	added, removed, typeChanges, valueChanges := diffMaps(expMaps, actMaps)
+	added, removed, typeChanges, valueChanges := diffMaps(expMaps, actMaps, false)
 
 	trunc := func(s string) string {
 		if maxVal <= 0 || len(s) <= maxVal {
@@ -588,6 +652,9 @@ func jsonFieldDiffs(expJSON, actJSON string, known map[string][]string, typeStri
 		return trunc(raw)
 	}
 	formatTyped := func(typ, raw string) string {
+		if typ == "" {
+			return trunc(raw)
+		}
 		if redactValue != nil && redactValue(raw) {
 			return typ + ": " + redactedDiffValue
 		}
@@ -862,7 +929,7 @@ func scalarTypeValue(v interface{}) (typ, val string) {
 // the same lists, and the failure assessment's reasons, the reports, the yaml
 // output and the capped diff subset built from them read the same on every
 // run.
-func diffMaps(exp, act pathMaps) (added, removed, typeChanges, valueChanges []string) {
+func diffMaps(exp, act pathMaps, ignoreOrdering bool) (added, removed, typeChanges, valueChanges []string) {
 	seen := map[string]struct{}{}
 
 	// look at expected keys
@@ -877,22 +944,27 @@ func diffMaps(exp, act pathMaps) (added, removed, typeChanges, valueChanges []st
 			typeChanges = append(typeChanges, k)
 			continue
 		}
+		_, expFolded := exp.observed[k]
+		_, actFolded := act.observed[k]
+		if expFolded || actFolded {
+			// Arrays fold their elements into one "[]" path; the last value
+			// can match while an earlier element changed. Compare every
+			// folded scalar, as a multiset when ordering is ignored.
+			if equal, sameTypes := foldedScalars(exp, act, k, ignoreOrdering); !equal {
+				if !sameTypes {
+					typeChanges = append(typeChanges, k)
+				} else {
+					valueChanges = append(valueChanges, k)
+				}
+			}
+			continue
+		}
 		// same type and it's a primitive leaf we tracked
 		ev, eok := exp.values[k]
 		av, aok := act.values[k]
 		// If both present and differ -> value change
 		if eok && aok && ev != av && !(expType == "number" && equalJSONNumbers(json.Number(ev), json.Number(av))) {
 			valueChanges = append(valueChanges, k)
-			continue
-		}
-		// Arrays fold their elements into one "[]" path; the last value can
-		// match while an earlier element changed. Compare every folded scalar.
-		if equal, sameTypes := foldedScalars(exp, act, k); !equal {
-			if !sameTypes {
-				typeChanges = append(typeChanges, k)
-			} else {
-				valueChanges = append(valueChanges, k)
-			}
 		}
 	}
 

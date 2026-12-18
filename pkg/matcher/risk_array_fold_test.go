@@ -117,3 +117,58 @@ func TestComputeFailureAssessmentJSON_ReorderedArrayWithNoAdditionIsIdentical(t 
 		t.Fatalf("assessment = %+v, want SchemaUnchanged/None identical", a)
 	}
 }
+
+// A field added to one array element is no added path when another element
+// already has it: it shows only as a folded value change. Containment still
+// holds (the answer is the recording plus members), so this keeps main's
+// additive grade, but it must never be graded identical: the body failed.
+func TestComputeFailureAssessmentJSON_FoldedElementAdditionIsNotIdentical(t *testing.T) {
+	const exp, act = `{"v":[{"a":1,"b":3},{"a":2}]}`, `{"v":[{"a":1,"b":3},{"a":2,"b":9}]}`
+	a, err := ComputeFailureAssessmentJSON(exp, act, nil, false)
+	if err != nil || a == nil {
+		t.Fatalf("assessment: %+v, %v", a, err)
+	}
+	if a.Risk != models.Low || !slices.Equal(a.Category, []models.FailureCategory{models.SchemaAdded}) {
+		t.Fatalf("assessment = %+v, want SchemaAdded/Low as main", a)
+	}
+	if reasons := strings.Join(a.Reasons, " "); strings.Contains(reasons, "identical") {
+		t.Fatalf("reasons %q claim the documents are identical", a.Reasons)
+	}
+}
+
+// With ordering ignored, a reordered array is not retyped: the folded
+// sequences compare as multisets, so only the field that really changed (s)
+// is reported, as on main.
+func TestComputeFailureAssessmentJSON_ReorderedArrayIsNotATypeChange(t *testing.T) {
+	const exp, act = `{"v":[{"n":null},{"n":"b"},{"n":"x"}],"s":"ok"}`, `{"v":[{"n":"b"},{"n":null},{"n":"x"}],"s":"bad"}`
+	a, err := ComputeFailureAssessmentJSON(exp, act, nil, true)
+	if err != nil || a == nil {
+		t.Fatalf("assessment: %+v, %v", a, err)
+	}
+	if a.Risk != models.Medium || len(a.TypeChanges) != 0 || !slices.Equal(a.ValueChanges, []string{"s"}) ||
+		!slices.Equal(a.Category, []models.FailureCategory{models.SchemaUnchanged}) {
+		t.Fatalf("assessment = %+v, want SchemaUnchanged/Medium with only s changed", a)
+	}
+}
+
+// A redacted recorded value in an earlier array element excuses a changed
+// folded path, even when the last element agrees, but an unredacted one that
+// changed still reports it.
+func TestChangedJSONFieldPaths_RedactedEarlierElement(t *testing.T) {
+	redacted := func(v string) bool { return v == "<REDACTED>" }
+	if got := ChangedJSONFieldPaths(`{"t":["<REDACTED>","pub"]}`, `{"t":["secret","pub"]}`, nil, nil, false, redacted); got != nil {
+		t.Fatalf("changed %v; want none", got)
+	}
+	if got := ChangedJSONFieldPaths(`{"t":["<REDACTED>","pub"]}`, `{"t":["secret","other"]}`, nil, nil, false, redacted); !slices.Equal(got, []string{"t[]"}) {
+		t.Fatalf("changed %v; want [t[]]", got)
+	}
+}
+
+// A folded path with no element on one side says so instead of showing an
+// empty-string value.
+func TestJSONFieldDiffs_MissingFoldedElement(t *testing.T) {
+	diffs := JSONFieldDiffs(`{"ids":[1,2]}`, `{"ids":[1,2,2]}`, nil, "body.", 0)
+	if len(diffs) != 1 || diffs[0].Path != "body.ids[]" || diffs[0].Expected != missingElement || diffs[0].Actual != "2" {
+		t.Fatalf("field diffs = %+v, want one value change at body.ids[] expected %q actual 2", diffs, missingElement)
+	}
+}
