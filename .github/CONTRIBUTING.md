@@ -10,7 +10,7 @@ The filename is historical; the page is the first-contribution guide.
 
 ## Code of conduct
 
-Contributors are expected to adhere to the [Code of Conduct](CODE_OF_CONDUCT.md).
+Contributors are expected to adhere to the [Code of Conduct](../CODE_OF_CONDUCT.md).
 
 ## Prerequisites for the contributors
 
@@ -47,7 +47,7 @@ In most cases, you can add this signoff to your commit automatically with the
 address (sorry, no pseudonyms or anonymous contributions). An example of signing off on a commit:
 
 ```
-$ commit -s -m “my commit message w/signoff”
+$ git commit -s -m "my commit message w/signoff"
 ```
 
 To ensure all your commits are signed, you may choose to add this alias to your global `.gitconfig`:
@@ -75,15 +75,21 @@ A pull request is mergeable only when all of the following are true:
    is part of the sentence). The document is [CLA.md](CLA.md). The check
    is [`.github/workflows/cla.yml`](workflows/cla.yml). Comment `recheck`
    after you fix a failed signature.
-3. **Conventional Commits.** The subject is `type(scope): summary`
-   (`feat`, `fix`, `docs`, `test`, `refactor`, `chore`, …), then a blank
-   line and a short body saying why. `.cz.toml` pins
-   `cz_conventional_commits`.
+3. **Lint.** CI runs golangci-lint and fails on any issue on a line your
+   change adds or edits. Run the same check CI runs, from your branch
+   with `origin/main` fetched:
+   `golangci-lint run --new-from-merge-base=origin/main`.
 4. **Tests.** `go test` the packages you changed. When the change crosses
    record, replay, the proxy, or a sample app, follow the `keploy-e2e-test`
    skill (`.claude/skills/keploy-e2e-test/SKILL.md`) and extend an existing
    end-to-end sample instead of inventing a new pipeline. Docs-only
    changes do not need one; say so in the pull-request template.
+
+By convention (no CI check enforces it; the local commitizen hook in
+`.pre-commit-config.yaml` expects it), commits use Conventional Commits:
+the subject is `type(scope): summary` (`feat`, `fix`, `docs`, `test`,
+`refactor`, `chore`, …), then a blank line and a short body saying why.
+`.cz.toml` pins `cz_conventional_commits`.
 
 **Create a [GitHub issue](https://github.com/keploy/keploy/issues) for any changes beyond typos and small fixes.**
 

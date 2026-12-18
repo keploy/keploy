@@ -1,7 +1,7 @@
 # Your first contribution to Keploy
 
 This file used to be the Hacktoberfest 2023 guide (`HACKTOBERFEST2023`
-issues, a 2023 banner). Hacktoberfest 2023 and 2026 are over. Keep the
+issues, a 2023 banner). This page is no longer seasonal. Keep the
 filename so old links still land here, and use the page as the short
 checklist for a first pull request.
 
@@ -20,10 +20,10 @@ The longer notes are in
 
 Open a GitHub issue first for anything larger than a typo or a small fix.
 
-## Four gates every pull request has to pass
+## Checks every pull request has to pass
 
-A pull request needs all four. Missing one is why otherwise-fine changes
-sit red.
+A pull request needs all of these. Missing one is why otherwise-fine
+changes sit red.
 
 ### 1. Developer Certificate of Origin
 
@@ -50,21 +50,19 @@ request. Sign by commenting this sentence, including the period:
 I have read the CLA Document and I hereby sign the CLA.
 ```
 
-The commit email has to be the email you sign with. If you fix the
-email or the comment, comment `recheck` so the check runs again.
+The email on your commits must be linked to the GitHub account that
+posted the signing comment. If you fix the email or the comment,
+comment `recheck` so the check runs again.
 
-### 3. Conventional Commits
+### 3. Lint
 
-This repo uses [Conventional Commits](https://www.conventionalcommits.org/)
-(`.cz.toml`, type `cz_conventional_commits`). The subject is
-`type(scope): what changed`, for example `fix(replay): ...` or
-`docs: ...`. Types in use include `feat`, `fix`, `docs`, `test`,
-`refactor`, and `chore`. Put a blank line after the subject and a short
-paragraph on why the change exists, then the `Signed-off-by` trailer.
+CI runs golangci-lint and fails on any issue on a line your change adds
+or edits. Check the same lines the same way CI does, from your branch
+with `origin/main` fetched:
 
-Fill in [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)
-when you open the pull request. Say what changed, why, and how you tested
-it.
+```bash
+golangci-lint run --new-from-merge-base=origin/main
+```
 
 ### 4. Tests, including end-to-end when the change crosses a boundary
 
@@ -88,6 +86,22 @@ that is the `keploy-e2e-test` skill at
 Extend an existing sample when you can. A docs-only or comment-only
 change does not need a new pipeline; say that in the pull-request
 template.
+
+## One convention to follow: Conventional Commits
+
+This is a repo convention, not a CI gate: no check turns a pull request
+red over it, but the local commitizen hook (`.pre-commit-config.yaml`)
+expects it. This repo uses
+[Conventional Commits](https://www.conventionalcommits.org/)
+(`.cz.toml`, type `cz_conventional_commits`). The subject is
+`type(scope): what changed`, for example `fix(replay): ...` or
+`docs: ...`. Types in use include `feat`, `fix`, `docs`, `test`,
+`refactor`, and `chore`. Put a blank line after the subject and a short
+paragraph on why the change exists, then the `Signed-off-by` trailer.
+
+Fill in [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)
+when you open the pull request. Say what changed, why, and how you tested
+it.
 
 ## Where to ask
 
