@@ -6,6 +6,16 @@ import "testing"
 // a document nested past its limit; the cap keeps a fuzz input small.
 const fuzzPostmanMax = 8 << 10
 
+// countCollectRequests totals the leaf requests in a container: the
+// top-level requests plus every request collected from its folders.
+func countCollectRequests(ic *ItemsContainer) int {
+	n := len(ic.TestDataItems)
+	for i := range ic.PostmanItems {
+		n += len(ic.PostmanItems[i].CollectRequests())
+	}
+	return n
+}
+
 // FuzzItemsContainerUnmarshalJSON: no items array panics the Postman import.
 // A folder (an element with "item") stays a folder, and a request stays a
 // request. go test runs the seeds; go test -fuzz explores from them.
@@ -41,6 +51,11 @@ func FuzzItemsContainerUnmarshalJSON(f *testing.F) {
 			t.Fatalf("round trip counts folders %d->%d requests %d->%d for %s",
 				len(ic.PostmanItems), len(again.PostmanItems),
 				len(ic.TestDataItems), len(again.TestDataItems), out)
+		}
+		// Top-level counts cannot see a request lost inside a folder, so
+		// compare the total leaf requests too.
+		if got, want := countCollectRequests(&again), countCollectRequests(&ic); got != want {
+			t.Fatalf("round trip collected requests %d, want %d for %s", got, want, out)
 		}
 	})
 }
