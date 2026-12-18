@@ -52,6 +52,18 @@ func Root(ctx context.Context, logger *zap.Logger, svcFactory ServiceFactory, cm
 		},
 	}
 
+	// Attach the executed command name and mode to every log line for this
+	// invocation, before any child PreRunE (including flag/cert validation)
+	// logs. Provider's Validate re-attaches the same fields idempotently when
+	// a command is constructed and run without Root (tests, enterprise).
+	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		if logger != nil {
+			command, mode := provider.CommandLogFields(cmd)
+			*logger = *log.WithCommandContext(logger, command, mode)
+		}
+		return nil
+	}
+
 	defaultHelpFunc := rootCmd.HelpFunc()
 
 	rootCmd.SetHelpFunc(func(cmd *cobra.Command, args []string) {

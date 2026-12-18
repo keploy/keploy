@@ -47,6 +47,122 @@ var (
 	primaryPrefix string
 )
 
+// commandContext is the command and mode of this CLI invocation. Every logger
+// this package builds or rebuilds attaches them as structured fields, so a
+// line keeps saying which command and mode produced it across --debug,
+// --disable-ansi, --json and agent mode. Guarded by commandContextMu for the
+// same reason as the sink state above: CLI startup is single-threaded, but the
+// race detector runs the whole binary.
+var (
+	commandContextMu      sync.Mutex
+	commandContextCommand string
+	commandContextMode    string
+	commandContextFields  []zap.Field
+)
+
+func setCommandContext(command, mode string) {
+	commandContextMu.Lock()
+	defer commandContextMu.Unlock()
+	commandContextCommand = command
+	commandContextMode = mode
+	if command == "" && mode == "" {
+		commandContextFields = nil
+		return
+	}
+	commandContextFields = []zap.Field{
+		zap.String("command", command),
+		zap.String("mode", mode),
+	}
+}
+
+func activeCommandContext() (command, mode string, fields []zap.Field) {
+	commandContextMu.Lock()
+	defer commandContextMu.Unlock()
+	return commandContextCommand, commandContextMode, append([]zap.Field(nil), commandContextFields...)
+}
+
+// commandContextCore attaches the command context fields to a logger while
+// remembering the unadorned core, so calling WithCommandContext again with the
+// same command is a no-op and with a different one replaces the fields rather
+// than appending a second copy. It also keeps the marker through logger.With,
+// which is what makes an existing logger passed to a later CLI stage
+// idempotent.
+type commandContextCore struct {
+	base    zapcore.Core
+	applied zapcore.Core
+	fields  []zapcore.Field
+	command string
+	mode    string
+}
+
+func newCommandContextCore(base zapcore.Core, command, mode string, fields []zap.Field) *commandContextCore {
+	applied := base
+	if len(fields) > 0 {
+		applied = base.With(fields)
+	}
+	return &commandContextCore{
+		base:    base,
+		applied: applied,
+		fields:  fields,
+		command: command,
+		mode:    mode,
+	}
+}
+
+func (c *commandContextCore) Enabled(lvl zapcore.Level) bool { return c.applied.Enabled(lvl) }
+func (c *commandContextCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	return c.applied.Check(ent, ce)
+}
+func (c *commandContextCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
+	return c.applied.Write(ent, fields)
+}
+func (c *commandContextCore) Sync() error { return c.applied.Sync() }
+func (c *commandContextCore) With(fields []zapcore.Field) zapcore.Core {
+	return newCommandContextCore(c.base.With(fields), c.command, c.mode, c.fields)
+}
+
+func attachCommandContext(logger *zap.Logger, command, mode string, fields []zap.Field) *zap.Logger {
+	if logger == nil {
+		return nil
+	}
+	existing, wrapped := logger.Core().(*commandContextCore)
+	if wrapped && existing.command == command && existing.mode == mode && len(fields) > 0 {
+		return logger
+	}
+	base := logger.Core()
+	if wrapped {
+		base = existing.base
+	}
+	if len(fields) == 0 {
+		if !wrapped {
+			return logger
+		}
+		return logger.WithOptions(zap.WrapCore(func(zapcore.Core) zapcore.Core { return base }))
+	}
+	return logger.WithOptions(zap.WrapCore(func(zapcore.Core) zapcore.Core {
+		return newCommandContextCore(base, command, mode, fields)
+	}))
+}
+
+// WithCommandContext records command and mode as the active CLI context and
+// returns logger carrying them as structured fields. Every logger subsequently
+// built or rebuilt by this package (ChangeLogLevel, RedirectToStderr, AddMode,
+// ChangeColorEncoding) also carries them. Calling it again with the same
+// command and mode on the same logger returns the logger unchanged.
+func WithCommandContext(logger *zap.Logger, command, mode string) *zap.Logger {
+	setCommandContext(command, mode)
+	_, _, fields := activeCommandContext()
+	return attachCommandContext(logger, command, mode, fields)
+}
+
+func withActiveCommandContext(logger *zap.Logger) *zap.Logger {
+	command, mode, fields := activeCommandContext()
+	if len(fields) == 0 {
+		return logger
+	}
+	return attachCommandContext(logger, command, mode, fields)
+}
+
 // setPrimarySink records the console destination for subsequent logger
 // rebuilds. Not exported: the sink must only ever move as a side effect of a
 // helper in this package that also rebuilds the logger.
@@ -116,6 +232,7 @@ func TestOnlyResetSink() {
 	defer primarySinkMu.Unlock()
 	primarySink = nil
 	primaryPrefix = ""
+	setCommandContext("", "")
 	LogCfg = defaultLogCfg()
 }
 
@@ -551,6 +668,7 @@ func newLogger(withFile bool) (*zap.Logger, *os.File, error) {
 
 	LogCfg = defaultLogCfg()
 	setPrimaryPrefix("")
+	setCommandContext("", "")
 
 	// Build the core with our custom encoder
 	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
@@ -604,7 +722,7 @@ func ChangeLogLevel(level zapcore.Level) (*zap.Logger, error) {
 	// Use our custom encoder when building
 	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
 
-	logger := reattachDebugFileSink(zap.New(newRedactingCore(core)))
+	logger := withActiveCommandContext(reattachDebugFileSink(zap.New(newRedactingCore(core))))
 	if level == zap.DebugLevel {
 		for _, n := range takeLogFileNotes() {
 			logger.Debug(n.msg, zap.String("reason", n.reason))
@@ -655,7 +773,7 @@ func RedirectToStderr() (*zap.Logger, error) {
 	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
 
 	logger := zap.New(newRedactingCore(core))
-	return reattachDebugFileSink(logger), nil
+	return withActiveCommandContext(reattachDebugFileSink(logger)), nil
 }
 
 func AddMode(mode string) (*zap.Logger, error) {
@@ -667,7 +785,7 @@ func AddMode(mode string) (*zap.Logger, error) {
 	core := consoleCoreWithPrefix(cfg, primarySyncer(), cfg.Level, prefix)
 
 	logger := zap.New(newRedactingCore(core))
-	return reattachDebugFileSinkWithPrefix(logger, prefix), nil
+	return withActiveCommandContext(reattachDebugFileSinkWithPrefix(logger, prefix)), nil
 }
 
 func ChangeColorEncoding() (*zap.Logger, error) {
@@ -685,7 +803,7 @@ func ChangeColorEncoding() (*zap.Logger, error) {
 	// --disable-ansi mode and non-string zap fields (Any/Binary/Reflect)
 	// would leak from that path.
 	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
-	return reattachDebugFileSink(zap.New(newRedactingCore(core))), nil
+	return withActiveCommandContext(reattachDebugFileSink(zap.New(newRedactingCore(core)))), nil
 }
 
 // cappedWriteSyncer wraps a WriteSyncer and stops accepting bytes once
@@ -898,8 +1016,19 @@ func AddDebugFileSink(logger *zap.Logger, file *os.File, capBytes int64) (*zap.L
 	// bounding data-loss-on-crash to ~1s of records.
 	buffered := &zapcore.BufferedWriteSyncer{WS: capped, Size: 256 << 10, FlushInterval: time.Second}
 	debugCore := newRedactingCore(consoleCore(LogCfg, buffered, debugSinkLevel{capped}))
+	contextCore, wrapped := logger.Core().(*commandContextCore)
 	newLogger := logger.WithOptions(zap.WrapCore(func(c zapcore.Core) zapcore.Core {
-		return zapcore.NewTee(c, debugCore)
+		consoleBranch := c
+		if wrapped {
+			// Lift the context wrapper above the tee so both branches carry
+			// the command fields once instead of the file branch losing them.
+			consoleBranch = contextCore.base
+		}
+		tee := zapcore.NewTee(consoleBranch, debugCore)
+		if wrapped && len(contextCore.fields) > 0 {
+			return newCommandContextCore(tee, contextCore.command, contextCore.mode, contextCore.fields)
+		}
+		return tee
 	}))
 	return newLogger, &DebugFileSink{
 		capped:     capped,
