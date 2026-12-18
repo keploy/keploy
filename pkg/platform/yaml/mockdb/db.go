@@ -44,6 +44,12 @@ const mockFormatGob = "gob"
 // decoding to a corrupt struct.
 const gobMockMagic = "keploy-gob-v1\n"
 
+// GobMockMagic is gobMockMagic exported for readers outside this package
+// (keploy validate) that must verify the header without duplicating the
+// literal. It is frozen for the same reason gobMockMagic is: bump the
+// suffix only on a breaking format change, in lockstep there.
+const GobMockMagic = gobMockMagic
+
 // configuredMockFormat holds the mock format selected via config file
 // (record.mockFormat). The env var KEPLOY_MOCK_FORMAT takes precedence
 // so ad-hoc runs can override the file without editing it.
