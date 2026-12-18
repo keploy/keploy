@@ -48,11 +48,12 @@ var (
 )
 
 // commandContext is the command and mode of this CLI invocation. Every logger
-// this package builds or rebuilds attaches them as structured fields, so a
-// line keeps saying which command and mode produced it across --debug,
-// --disable-ansi, --json and agent mode. Guarded by commandContextMu for the
-// same reason as the sink state above: CLI startup is single-threaded, but the
-// race detector runs the whole binary.
+// this package builds or rebuilds attaches the command as a structured field,
+// and the mode only when it differs from the command, so a line keeps saying
+// which command produced it across --debug, --disable-ansi, --json and agent
+// mode without repeating the command name as a second field. Guarded by
+// commandContextMu for the same reason as the sink state above: CLI startup is
+// single-threaded, but the race detector runs the whole binary.
 var (
 	commandContextMu      sync.Mutex
 	commandContextCommand string
@@ -65,14 +66,24 @@ func setCommandContext(command, mode string) {
 	defer commandContextMu.Unlock()
 	commandContextCommand = command
 	commandContextMode = mode
+	commandContextFields = commandContextFieldList(command, mode)
+}
+
+// commandContextFieldList is the structured context a command attaches: the
+// command, and the mode only when it says something the command does not. For
+// every command but the agent, CommandLogFields makes the mode the command's
+// own name (record, replay, test), so emitting both put
+// {"command":"record","mode":"record"} on every line for no information. The
+// agent's --mode is the one mode that differs, and the one worth a field.
+func commandContextFieldList(command, mode string) []zap.Field {
 	if command == "" && mode == "" {
-		commandContextFields = nil
-		return
+		return nil
 	}
-	commandContextFields = []zap.Field{
-		zap.String("command", command),
-		zap.String("mode", mode),
+	fields := []zap.Field{zap.String("command", command)}
+	if mode != "" && mode != command {
+		fields = append(fields, zap.String("mode", mode))
 	}
+	return fields
 }
 
 func activeCommandContext() (command, mode string, fields []zap.Field) {
@@ -145,10 +156,12 @@ func attachCommandContext(logger *zap.Logger, command, mode string, fields []zap
 }
 
 // WithCommandContext records command and mode as the active CLI context and
-// returns logger carrying them as structured fields. Every logger subsequently
-// built or rebuilt by this package (ChangeLogLevel, RedirectToStderr, AddMode,
-// ChangeColorEncoding) also carries them. Calling it again with the same
-// command and mode on the same logger returns the logger unchanged.
+// returns logger carrying them as structured fields: the command, and the mode
+// only when it differs from the command (the agent's --mode). Every logger
+// subsequently built or rebuilt by this package (ChangeLogLevel,
+// RedirectToStderr, AddMode, ChangeColorEncoding) also carries them. Calling it
+// again with the same command and mode on the same logger returns the logger
+// unchanged.
 func WithCommandContext(logger *zap.Logger, command, mode string) *zap.Logger {
 	setCommandContext(command, mode)
 	_, _, fields := activeCommandContext()
