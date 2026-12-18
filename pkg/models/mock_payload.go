@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"maps"
+	"sort"
 	"strings"
 	"time"
 	"unsafe"
@@ -46,6 +48,15 @@ type PayloadSource interface {
 // agent: a replay's hooks decrypt it. It is handed the mock whole, and may
 // change its payload only (MutatePayload).
 type PayloadMutator func(ctx context.Context, m *Mock) error
+
+// DocumentSource is an optional PayloadSource capability: it hands back a
+// mock's document as the file holds it, bytes and all, without decoding it.
+type DocumentSource interface {
+	// LoadDocument reads the document at at, as recorded.
+	LoadDocument(ctx context.Context, at PayloadAt) ([]byte, error)
+	// DocumentFormat is the documents' format: "yaml" or "json".
+	DocumentFormat() string
+}
 
 // BatchPayloadSource is an optional PayloadSource capability that reads a
 // batch of on-disk mock payloads with a single file open, stat, and SameFile
@@ -175,6 +186,12 @@ type payloadOnDisk struct {
 	// cursor recording when its payload was left on disk.
 	httpSequence    string
 	hasHTTPSequence bool
+	// consumerLoop is ConsumerLoopOf's: a registered predicate (Kafka's
+	// Fetch/OffsetCommit) reads the payload's requests.
+	consumerLoop ConsumerLoopInfo
+	// asRead is stateDigest of the mock when its payload was left on disk:
+	// RecordedDocument tells by it whether the mock is still as recorded.
+	asRead uint64
 	// deps is DepsOf's for a kind other than HTTP whose kind registers a
 	// MockDepsFunc (MySQL's prepared statements), worked out while the
 	// payload was in memory: those read only the payload and the metadata
@@ -221,6 +238,7 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 	d.messageDelivery, _ = isBuiltInMessageDelivery(m)
 	d.replaces = m.Spec.Authored.replaces()
 	d.httpPassThrough = extractHTTPPassThrough(m)
+	d.consumerLoop = consumerLoopHooks.lookup(m)
 	if m.Kind == HTTP {
 		// Only a cursor recording has a sequence (StatefulSequenceKey), so
 		// only its body is hashed: the read of a large file is not slowed by
@@ -254,7 +272,57 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 		Async:            m.Spec.Async,
 	}
 	m.Noise = nil
+	d.asRead = stateDigest(m)
 	m.onDisk = d
+}
+
+// stateDigest digests what a mock whose payload is on disk holds of its
+// document besides the payload: its identity, its metadata (as kept: without
+// "operation") and its times and async block. A change to any of them since
+// the read makes the mock no longer the document as recorded.
+func stateDigest(m *Mock) uint64 {
+	h := fnv.New64a()
+	w := func(parts ...string) {
+		for _, p := range parts {
+			_, _ = h.Write([]byte(p))
+			_, _ = h.Write([]byte{0})
+		}
+	}
+	w(string(m.Version), m.Name, string(m.Kind), m.ConnectionID)
+	keys := make([]string, 0, len(m.Spec.Metadata))
+	for k := range m.Spec.Metadata {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		w(k, m.Spec.Metadata[k])
+	}
+	w(fmt.Sprint(m.Spec.Created), m.Spec.ReqTimestampMock.String(), m.Spec.ResTimestampMock.String())
+	if a := m.Spec.Async; a != nil {
+		w("async", fmt.Sprintf("%+v", *a))
+	}
+	return h.Sum64()
+}
+
+// RecordedDocument is m's document as its file holds it, and that file's
+// format ("yaml" or "json"), when m's payload is on disk, m is still as it was
+// read (its metadata, times and async block unchanged), and its source can
+// hand documents back (DocumentSource). ok is false otherwise, and m is to be
+// written from WithPayload. The document is the recorded one: the source's
+// payload mutator does not change it.
+func (m *Mock) RecordedDocument(ctx context.Context) (doc []byte, format string, ok bool, err error) {
+	if !m.PayloadOnDisk() || stateDigest(m) != m.onDisk.asRead {
+		return nil, "", false, nil
+	}
+	ds, isDoc := m.onDisk.src.(DocumentSource)
+	if !isDoc {
+		return nil, "", false, nil
+	}
+	doc, err = ds.LoadDocument(ctx, m.onDisk.at)
+	if err != nil {
+		return nil, "", false, err
+	}
+	return doc, ds.DocumentFormat(), true, nil
 }
 
 // maxKeptDisplay is the longest summary or target (MockSummaryFromSpec,
@@ -412,7 +480,7 @@ func (m *Mock) IndexEntryBytes() int64 {
 	}
 	d := m.onDisk
 	// d.at.Name is m.Name's string, not a copy.
-	n += str(d.summary) + str(d.target) + str(d.fingerprint) + str(d.httpSequence)
+	n += str(d.summary) + str(d.target) + str(d.fingerprint) + str(d.httpSequence) + str(d.consumerLoop.ClientID)
 	for _, k := range d.deps.Provides {
 		n += int(unsafe.Sizeof(k)) + str(k)
 	}

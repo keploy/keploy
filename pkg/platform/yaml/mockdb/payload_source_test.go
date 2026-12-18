@@ -312,3 +312,46 @@ func TestPayloadSourceReadsBackTheLastDocument(t *testing.T) {
 		}
 	}
 }
+
+// RecordedDocument hands back an index entry's document as the file holds
+// it, in the file's format, while the entry is as read; an entry whose
+// metadata or async block changed since is not, and a replaced file is an
+// error, as WithPayload's.
+func TestRecordedDocument(t *testing.T) {
+	ctx := context.Background()
+	content := grpcDoc("mock-0", "/a.A/One") + "---\n" + grpcDoc("mock-1", "/a.A/Two")
+	_, path, mocks := indexOne(t, yaml.FormatYAML, content)
+	for i, m := range mocks {
+		doc, format, ok, err := m.RecordedDocument(ctx)
+		if err != nil || !ok || format != "yaml" {
+			t.Fatalf("mock-%d: ok=%v format=%q err=%v", i, ok, format, err)
+		}
+		if !strings.Contains(content, strings.TrimSpace(string(doc))) || !strings.Contains(string(doc), m.Name) {
+			t.Fatalf("mock-%d's document is not the file's:\n%s", i, doc)
+		}
+	}
+	changed := mocks[0].DeepCopy()
+	changed.Spec.Metadata["type"] = "changed"
+	if _, _, ok, err := changed.RecordedDocument(ctx); ok || err != nil {
+		t.Fatalf("an entry whose metadata changed: ok=%v err=%v, want not as recorded", ok, err)
+	}
+	moved := mocks[1].DeepCopy()
+	moved.Spec.Async = &models.AsyncMeta{Lane: "l", AnchorPos: 3}
+	if _, _, ok, _ := moved.RecordedDocument(ctx); ok {
+		t.Fatal("an entry whose async block changed is as recorded")
+	}
+	if _, _, ok, _ := mocks[0].DeepCopy().RecordedDocument(ctx); !ok {
+		t.Fatal("an unchanged copy of an entry is not as recorded")
+	}
+
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := mocks[0].RecordedDocument(ctx); !errors.Is(err, models.ErrPayloadFileReplaced) {
+		t.Fatalf("a replaced file: %v, want ErrPayloadFileReplaced", err)
+	}
+}

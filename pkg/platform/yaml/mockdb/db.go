@@ -100,6 +100,13 @@ type MockYaml struct {
 	// every mock past that point (live_pass.go).
 	reads readMarks
 
+	// NoIndexCache keeps this MockYaml's index reads (IndexTestSetMocks)
+	// out of the process's cache of mock-file indexes: neither answered from
+	// it nor kept in it. For a file read once and then removed or rewritten
+	// (a temporary copy, a file being recorded), whose index would only push
+	// out the kept indexes of the files a replay reads again.
+	NoIndexCache bool
+
 	// OpenMockFile opens a set's mock file to write it, inside the
 	// recording: yaml.OpenFileInRecording when nil. A test stands a disk
 	// that fails behind it.
@@ -2392,7 +2399,7 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 		builder *indexBuilder
 		kept    *indexedFile
 	)
-	if src != nil && mockIndexCache.on() {
+	if src != nil && !ys.NoIndexCache && mockIndexCache.on() {
 		if probe, err = newFileProbe(reader); err == nil {
 			if kept = mockIndexCache.lookup(probe); kept == nil {
 				builder = newIndexBuilder(mockIndexCache.budgetNow())

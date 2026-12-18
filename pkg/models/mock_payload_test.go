@@ -134,6 +134,7 @@ type answers struct {
 	Kind                                    Kind
 	Name, Type                              string
 	Deps                                    MockDeps
+	ConsumerLoop                            ConsumerLoopInfo
 	SequenceKey                             string
 	HasSequenceKey                          bool
 }
@@ -148,7 +149,7 @@ func answersOf(m *Mock) answers {
 		Staged: IsStagedAtStaging(m), MarksOutOfWindow: MarksOutOfWindow(m),
 		Place: PlaceOf(m), Windowed: NewWindowedMock(m),
 		Lifetime: m.TestModeInfo.Lifetime, Kind: m.Kind, Name: m.Name, Type: m.Spec.Metadata["type"],
-		Deps: DepsOf(m), SequenceKey: seqKey, HasSequenceKey: hasSeqKey,
+		Deps: DepsOf(m), SequenceKey: seqKey, HasSequenceKey: hasSeqKey, ConsumerLoop: ConsumerLoopOf(m),
 	}
 }
 
@@ -165,6 +166,12 @@ func registerPayloadPredicates(t *testing.T) {
 		}),
 		RegisterAnswerPlaced(HTTP, func(m *Mock) bool { return url(m, "ReceiveMessage") }),
 		RegisterCarryOver(HTTP, func(m *Mock) bool { return url(m, "/v1/orders") }),
+		RegisterConsumerLoop(HTTP, func(m *Mock) ConsumerLoopInfo {
+			if url(m, "ReceiveMessage") {
+				return ConsumerLoopInfo{Role: ConsumerLoopPoll, ClientID: "poller-1"}
+			}
+			return ConsumerLoopInfo{}
+		}),
 		RegisterStagingNeed(Mongo, StagingNeed{Use: StagingWithStartup, Match: func(m *Mock) bool { return len(m.Spec.MongoRequests) == 1 }}),
 		RegisterStagingNeed(DNS, StagingNeed{Use: StagingRelease, Match: func(m *Mock) bool { return m.Spec.DNSReq != nil }}),
 	} {
