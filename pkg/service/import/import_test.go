@@ -925,3 +925,26 @@ func TestConstructRequestResolvesHyphenatedVariableInURLAndCurl(t *testing.T) {
 		t.Fatalf("curl command does not carry the resolved url: %q", curl)
 	}
 }
+
+func TestExtractGlobalVariablesResolvesNestedVariablesInAnyOrder(t *testing.T) {
+	pi := &PostmanImporter{logger: zap.NewNop()}
+	collection := []map[string]interface{}{
+		{"key": "url", "value": "{{host}}/api"},
+		{"key": "host", "value": "{{scheme}}://{{domain}}"},
+		{"key": "scheme", "value": "https"},
+		{"key": "domain", "value": "example.test"},
+		{"key": "self", "value": "{{self}}"},
+		{"key": "ping", "value": "{{pong}}"},
+		{"key": "pong", "value": "{{ping}}"},
+		{"key": "off", "value": "{{missing}}"},
+	}
+
+	// Map iteration order is random, so repeat to make an order dependence show.
+	for i := 0; i < 100; i++ {
+		got := pi.extractGlobalVariables(collection)
+		require.Equal(t, "https://example.test/api", got["url"], "run %d", i)
+		require.Equal(t, "https://example.test", got["host"], "run %d", i)
+		require.Equal(t, "{{self}}", got["self"], "a self reference stays as written")
+		require.Equal(t, "{{missing}}", got["off"], "an unknown variable stays as written")
+	}
+}
