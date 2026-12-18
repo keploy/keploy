@@ -56,12 +56,16 @@ comment `recheck` so the check runs again.
 
 ### 3. Lint
 
-CI runs golangci-lint and fails on any issue on a line your change adds
-or edits. Check the same lines the same way CI does, from your branch
-with `origin/main` fetched:
+CI runs golangci-lint (pinned at v2.14.0 — earlier builds cannot read
+this Go version's export data; use the same version) and fails on any
+issue on a line your change adds or edits. Check the same lines the
+same way CI does, from your branch against upstream `main` (your fork's
+`origin/main` may be stale; add upstream once with
+`git remote add upstream https://github.com/keploy/keploy.git` and
+`git fetch upstream`):
 
 ```bash
-golangci-lint run --new-from-merge-base=origin/main
+golangci-lint run --new-from-merge-base=upstream/main
 ```
 
 ### 4. Tests, including end-to-end when the change crosses a boundary
@@ -82,10 +86,11 @@ Unit tests cover pure logic. Behaviour that crosses record, replay, the
 proxy, or a sample app is covered by an end-to-end sample and its script
 under `.github/workflows/test_workflow_scripts/`. The decision tree for
 that is the `keploy-e2e-test` skill at
-[`.claude/skills/keploy-e2e-test/SKILL.md`](.claude/skills/keploy-e2e-test/SKILL.md).
-Extend an existing sample when you can. A docs-only or comment-only
-change does not need a new pipeline; say that in the pull-request
-template.
+[`.claude/skills/keploy-e2e-test/SKILL.md`](.claude/skills/keploy-e2e-test/SKILL.md):
+run an existing sample unchanged when it already covers the behaviour,
+extend it when it almost does, and add a new sample only as a last
+resort. A docs-only or comment-only change does not need a new
+pipeline; say that in the pull-request template.
 
 ## One convention to follow: Conventional Commits
 

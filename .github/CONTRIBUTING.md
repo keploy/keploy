@@ -15,7 +15,7 @@ Contributors are expected to adhere to the [Code of Conduct](../CODE_OF_CONDUCT.
 ## Prerequisites for the contributors
 
 Contributors should have knowledge of git, go, and markdown for most projects since the project work heavily depends on them.
-We encourage Contributors to set up Keploy for local development and play around with the code and tests to get more comfortable with the project. 
+We encourage Contributors to set up Keploy for local development and play around with the code and tests to get more comfortable with the project.
 
 Sections
 
@@ -76,14 +76,22 @@ A pull request is mergeable only when all of the following are true:
    is [`.github/workflows/cla.yml`](workflows/cla.yml). Comment `recheck`
    after you fix a failed signature.
 3. **Lint.** CI runs golangci-lint and fails on any issue on a line your
-   change adds or edits. Run the same check CI runs, from your branch
-   with `origin/main` fetched:
-   `golangci-lint run --new-from-merge-base=origin/main`.
+   change adds or edits. CI pins golangci-lint **v2.14.0** — earlier
+   builds cannot read this Go version's export data (see
+   [`.github/workflows/golangci-lint.yml`](workflows/golangci-lint.yml)),
+   so use the same version locally. Run the same check CI runs, from
+   your branch against the upstream base (your fork's `origin/main` may
+   be stale — fetch upstream first):
+   `git fetch upstream` (add it once with
+   `git remote add upstream https://github.com/keploy/keploy.git`), then
+   `golangci-lint run --new-from-merge-base=upstream/main`.
 4. **Tests.** `go test` the packages you changed. When the change crosses
    record, replay, the proxy, or a sample app, follow the `keploy-e2e-test`
-   skill (`.claude/skills/keploy-e2e-test/SKILL.md`) and extend an existing
-   end-to-end sample instead of inventing a new pipeline. Docs-only
-   changes do not need one; say so in the pull-request template.
+   skill (`.claude/skills/keploy-e2e-test/SKILL.md`): run an existing
+   end-to-end sample unchanged when it already covers the behaviour,
+   extend it when it almost does, and add a new sample only as a last
+   resort. Docs-only changes do not need one; say so in the
+   pull-request template.
 
 By convention (no CI check enforces it; the local commitizen hook in
 `.pre-commit-config.yaml` expects it), commits use Conventional Commits:
@@ -115,10 +123,11 @@ git clone https://github.com/<GITHUB_USERNAME>/keploy.git
 
 3. Go into the directory containing the project and edit the changes.
 
-
-Merging a pull request to this repository ships the CLI. Documentation
-site changes belong in
-[keploy/docs](https://github.com/keploy/docs) and publish to
+Merging a pull request makes the change part of `main`, available for a
+subsequent release — releases publish from version tags
+([`.github/workflows/release.yml`](workflows/release.yml)), so a merge
+alone does not publish a CLI build. Documentation site changes belong
+in [keploy/docs](https://github.com/keploy/docs) and publish to
 [https://keploy.io](https://keploy.io) from that repository.
 
 ## <a name="contributing-keploy">Keploy Contribution Flow</a>
@@ -128,27 +137,29 @@ Practices for Production Environments](https://peter.bourgon.org/go-in-productio
 
 There are many ways in which you can contribute to Keploy.
 
-###  <a name="keploy-server">Keploy Server</a>
+### <a name="keploy-server">Keploy Server</a>
 
 #### Report a Bug
+
 Report all issues through GitHub Issues using the [Report a Bug](https://github.com/keploy/keploy/issues/new?assignees=&labels=&template=bug_report.md&title=) template.
 To help resolve your issue as quickly as possible, read the template and provide all the requested information.
 
 #### Feature request
+
 We welcome all feature requests, whether it's to add new functionality to an existing extension or to offer an idea for a brand new extension.
 File your feature request through GitHub Issues using the [Feature Request](https://github.com/keploy/keploy/issues/new?assignees=&labels=&template=feature_request.md&title=) template.
 
 #### Close a Bug
+
 We welcome contributions that help make keploy bug free & improve the experience of our users. You can also find issues tagged [Good First Issues](https://github.com/keploy/keploy/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
 
-###  <a name="keploy-docs">Keploy Documentation</a>
+### <a name="keploy-docs">Keploy Documentation</a>
 
 The Keploy documentation site uses Docusaurus 2, which is a static website generator, you can make changes locally without previewing them in the browser.
 
-In the process of shipping features quickly, we may forget to keep our docs up to date. You can help by suggesting improvements to our documentation using the [Documentation Improvement](https://github.com/keploy/docs/issues) template. 
+In the process of shipping features quickly, we may forget to keep our docs up to date. You can help by suggesting improvements to our documentation using the [Documentation Improvement](https://github.com/keploy/docs/issues) template.
 
 Please refer to [Keploy Docs Contributing Guide](https://github.com/keploy/docs/blob/main/CONTRIBUTING.md#-how-to-set-up-the-docs-website-locally) for setting up your development environment and the follow [Keploy Style Guide](https://github.com/keploy/docs/blob/main/STYLE.md).
-
 
 # Contact
 
