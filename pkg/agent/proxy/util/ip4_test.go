@@ -23,7 +23,7 @@ func TestToIP4AddressStr(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := ToIP4AddressStr(tt.ip); got != tt.want {
-				t.Errorf("ToIP4AddressStr(%#08x) = %q, want %q", tt.ip, got, tt.want)
+				t.Errorf("ToIP4AddressStr(%#010x) = %q, want %q", tt.ip, got, tt.want)
 			}
 		})
 	}
@@ -33,13 +33,24 @@ func TestToIP4AddressStr(t *testing.T) {
 // (a<<24 | b<<16 | c<<8 | d), including addresses with zero octets in the
 // middle.
 func TestToIP4AddressStrMatchesOctetLayout(t *testing.T) {
-	for _, ip := range []uint32{
-		0x7f000001, 0x08080808, 0x01010101, 0xc0a80001, 0xfe0180c0,
-		0x0000ffff, 0xff000000, 0x0a000001,
-	} {
-		want := fmt.Sprintf("%d.%d.%d.%d", byte(ip>>24), byte(ip>>16), byte(ip>>8), byte(ip))
+	// Hardcoded expectations, not the same shift-and-mask expression the
+	// implementation uses, so a wrong octet order fails this test.
+	hardcoded := map[uint32]string{
+		0x7f000001: "127.0.0.1",
+		0x08080808: "8.8.8.8",
+		0x01010101: "1.1.1.1",
+		0xc0a80001: "192.168.0.1",
+		0xfe0180c0: "254.1.128.192",
+		0x0000ffff: "0.0.255.255",
+		0xff000000: "255.0.0.0",
+		0x0a000001: "10.0.0.1",
+	}
+	for ip, want := range hardcoded {
 		if got := ToIP4AddressStr(ip); got != want {
-			t.Errorf("ToIP4AddressStr(%#08x) = %q, want %q", ip, got, want)
+			t.Errorf("ToIP4AddressStr(%#010x) = %q, want %q", ip, got, want)
+		}
+		if got := oldToIP4AddressStr(ip); got != want {
+			t.Errorf("oldToIP4AddressStr(%#010x) = %q, want %q", ip, got, want)
 		}
 	}
 }
