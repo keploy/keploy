@@ -243,7 +243,7 @@ func placeholderAt(s string, m []int) Placeholder {
 // whole placeholder.
 func findEncoded(s string) []Placeholder {
 	var out []Placeholder
-	lower := strings.ToLower(s)
+	lower := asciiLower(s)
 	from := 0
 	for {
 		i := strings.Index(lower[from:], "%7b%7b")
@@ -268,6 +268,27 @@ func findEncoded(s string) []Placeholder {
 		}
 		from = start + len("%7b%7b")
 	}
+}
+
+// asciiLower lowercases the ASCII letters of s and leaves every other byte as
+// it is. Unlike strings.ToLower it maps one byte to one byte for any input,
+// valid UTF-8 or not (ToLower widens a few runes, and turns an invalid byte
+// into U+FFFD), so an offset into its result is an offset into s. That is all
+// findEncoded needs: the text it searches for, "%7b%7b" and "%7d%7d", is ASCII.
+func asciiLower(s string) string {
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; 'A' <= c && c <= 'Z' {
+			if b == nil {
+				b = []byte(s)
+			}
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	if b == nil {
+		return s
+	}
+	return string(b)
 }
 
 // hasEncodedOpen reports whether s holds "%7B%7B" in any letter case. It looks

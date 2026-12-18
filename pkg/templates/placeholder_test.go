@@ -113,6 +113,39 @@ func TestContains_FindsTheEncodedFormInAnyCase(t *testing.T) {
 	assert.True(t, hasEncodedOpen("x%%7B%7B"))
 }
 
+// A placeholder's span is cut out of the original text, so the search for its
+// encoded form needs a lowercase copy of the same byte length. After text
+// whose lowercase is wider or narrower (İ, Ⱥ, the Kelvin and Angstrom signs,
+// an invalid byte), Find missed the placeholder or panicked.
+func TestFind_NonASCIIBeforeAnEncodedPlaceholder(t *testing.T) {
+	const enc = "%7B%7Bstring%20.id%7D%7D"
+	for _, c := range []struct {
+		name, text string
+		start      int
+	}{
+		{"an invalid UTF-8 byte", "name=caf\xe9&id=" + enc, 13},
+		{"a rune whose lowercase is wider", "Ⱥ" + enc, 2},
+		{"a dotted capital I", "İ" + enc, 2},
+		{"the Kelvin sign", "\u212A" + enc, 3},
+		{"the Angstrom sign", "\u212B" + enc, 3},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ps := Find(c.text)
+			require.Len(t, ps, 1)
+			assert.Equal(t, c.start, ps[0].Start)
+			assert.Equal(t, len(c.text), ps[0].End)
+			assert.Equal(t, "{{string .id}}", ps[0].Text)
+			assert.Equal(t, TypeString, ps[0].Type)
+			assert.Equal(t, "id", ps[0].Key)
+			assert.True(t, Contains(c.text))
+			text, at, ok := FirstHeld(c.text)
+			assert.True(t, ok)
+			assert.Equal(t, "{{string .id}}", text)
+			assert.Equal(t, c.start, at)
+		})
+	}
+}
+
 // FIRST HELD IS A TEXT'S FIRST TEMPLATE TEXT, a secret excepted: what keploy
 // templatize reads, over each file of a set, to leave a set that holds any as
 // it is. It is any "{{", optional capture and type, '.', no brace up to "}}":
