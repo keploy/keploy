@@ -25,6 +25,7 @@ const (
 	bpfMapAppConnsOn                  = "app_conns_on"
 	bpfMapAppPortBinds                = "app_port_binds"
 	bpfMapAppPortInfo                 = "app_port_info"
+	bpfMapBindEventSeen               = "bind_event_seen"
 	bpfMapBindEvents                  = "bind_events"
 	bpfMapDnsNs4ToPort                = "dns_ns4_to_port"
 	bpfMapDnsNs6ToPort                = "dns_ns6_to_port"
@@ -200,6 +201,7 @@ type bpfMapSpecs struct {
 	AppConnsOn                  *ebpf.MapSpec `ebpf:"app_conns_on"`
 	AppPortBinds                *ebpf.MapSpec `ebpf:"app_port_binds"`
 	AppPortInfo                 *ebpf.MapSpec `ebpf:"app_port_info"`
+	BindEventSeen               *ebpf.MapSpec `ebpf:"bind_event_seen"`
 	BindEvents                  *ebpf.MapSpec `ebpf:"bind_events"`
 	DnsNs4ToPort                *ebpf.MapSpec `ebpf:"dns_ns4_to_port"`
 	DnsNs6ToPort                *ebpf.MapSpec `ebpf:"dns_ns6_to_port"`
@@ -287,6 +289,7 @@ type bpfMaps struct {
 	AppConnsOn                  *ebpf.Map `ebpf:"app_conns_on"`
 	AppPortBinds                *ebpf.Map `ebpf:"app_port_binds"`
 	AppPortInfo                 *ebpf.Map `ebpf:"app_port_info"`
+	BindEventSeen               *ebpf.Map `ebpf:"bind_event_seen"`
 	BindEvents                  *ebpf.Map `ebpf:"bind_events"`
 	DnsNs4ToPort                *ebpf.Map `ebpf:"dns_ns4_to_port"`
 	DnsNs6ToPort                *ebpf.Map `ebpf:"dns_ns6_to_port"`
@@ -350,6 +353,7 @@ func (m *bpfMaps) Close() error {
 		m.AppConnsOn,
 		m.AppPortBinds,
 		m.AppPortInfo,
+		m.BindEventSeen,
 		m.BindEvents,
 		m.DnsNs4ToPort,
 		m.DnsNs6ToPort,

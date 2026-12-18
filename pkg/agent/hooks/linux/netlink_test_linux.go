@@ -205,9 +205,10 @@ func nlAddDefaultRouteV4(gw net.IP) error {
 }
 
 // createIsolatedNetns creates a fresh network namespace without external tools
-// and returns an open file descriptor referencing it. The helper goroutine
-// deliberately stays locked to its OS thread until return so the Go runtime
-// discards the switched thread cleanly.
+// and returns an open file descriptor referencing it. The helper restores its
+// OS thread to the original network namespace before unlocking and returning
+// so that even if it ran on M0 (the thread-group leader, which the Go runtime
+// parks rather than exits), /proc/self/ns/net stays on the process's real netns.
 func createIsolatedNetns() (int, error) {
 	type res struct {
 		fd  int
@@ -215,35 +216,62 @@ func createIsolatedNetns() (int, error) {
 	}
 	ch := make(chan res, 1)
 	go func() {
-		runtime.LockOSThread()
-		if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-			ch <- res{err: fmt.Errorf("unshare CLONE_NEWNET: %w", err)}
-			return
-		}
-		path := fmt.Sprintf("/proc/self/task/%d/ns/net", unix.Gettid())
-		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			ch <- res{err: fmt.Errorf("open %s: %w", path, err)}
-			return
-		}
-		ch <- res{fd: fd}
+		fd, err := func() (int, error) {
+			runtime.LockOSThread()
+			origPath := fmt.Sprintf("/proc/self/task/%d/ns/net", unix.Gettid())
+			origFD, err := unix.Open(origPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				runtime.UnlockOSThread()
+				return -1, fmt.Errorf("open original netns %s: %w", origPath, err)
+			}
+			defer func() {
+				if serr := unix.Setns(origFD, unix.CLONE_NEWNET); serr == nil {
+					runtime.UnlockOSThread()
+				}
+				_ = unix.Close(origFD)
+			}()
+			if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+				return -1, fmt.Errorf("unshare CLONE_NEWNET: %w", err)
+			}
+			path := fmt.Sprintf("/proc/self/task/%d/ns/net", unix.Gettid())
+			fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				return -1, fmt.Errorf("open %s: %w", path, err)
+			}
+			return fd, nil
+		}()
+		ch <- res{fd: fd, err: err}
 	}()
 	r := <-ch
 	return r.fd, r.err
 }
 
-// runInNetnsFD executes fn on a dedicated OS thread switched into nsFD. Because
-// the goroutine does not call runtime.UnlockOSThread before returning, the Go
-// runtime terminates the thread cleanly without leaking the namespace change.
+// runInNetnsFD executes fn on a locked OS thread switched into nsFD, then
+// restores the thread to its original network namespace before unlocking and
+// returning so M0 is never parked inside a temporary test namespace.
 func runInNetnsFD(nsFD int, fn func() error) error {
 	ch := make(chan error, 1)
 	go func() {
-		runtime.LockOSThread()
-		if err := unix.Setns(nsFD, unix.CLONE_NEWNET); err != nil {
-			ch <- fmt.Errorf("setns: %w", err)
-			return
-		}
-		ch <- fn()
+		err := func() error {
+			runtime.LockOSThread()
+			origPath := fmt.Sprintf("/proc/self/task/%d/ns/net", unix.Gettid())
+			origFD, err := unix.Open(origPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				runtime.UnlockOSThread()
+				return fmt.Errorf("open original netns %s: %w", origPath, err)
+			}
+			defer func() {
+				if serr := unix.Setns(origFD, unix.CLONE_NEWNET); serr == nil {
+					runtime.UnlockOSThread()
+				}
+				_ = unix.Close(origFD)
+			}()
+			if err := unix.Setns(nsFD, unix.CLONE_NEWNET); err != nil {
+				return fmt.Errorf("setns: %w", err)
+			}
+			return fn()
+		}()
+		ch <- err
 	}()
 	return <-ch
 }

@@ -14,7 +14,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/relay"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
-	"go.keploy.io/server/v3/utils/plaintcp"
+	"go.keploy.io/server/v3/utils/bindaddr"
 )
 
 // errListenerNotMarked is Accepted's answer while the proxy's listener is not
@@ -35,20 +35,88 @@ func (p *Proxy) SetListenerCounter(c agent.ListenerCounter) {
 	p.listenerCounter = c
 }
 
-// listen opens the proxy's listener at addr, plain TCP either way (never Go's
-// default MPTCP): with no counter, unmarked; with one, ListenMarked. A mark
-// that fails leaves the listener unmarked, its counts unknown, and the proxy
-// listening all the same, with a WARN.
+// listen opens the proxy's listener at a single concrete addr (kept for unit
+// tests); production StartProxy calls listenTargets with the exact redirect
+// target set.
 func (p *Proxy) listen(ctx context.Context, addr string) (net.Listener, error) {
-	if p.listenerCounter == nil {
-		return plaintcp.Listen(context.Background(), "tcp", addr)
-	}
-	ln, markErr, err := ListenMarked(ctx, addr, p.listenerCounter.MarkProxyListener)
+	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	p.noteMark(ln, markErr)
-	return ln, nil
+	sa, err := bindaddr.ParseSpecific(host)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return nil, err
+	}
+	return p.listenTargets(ctx, []bindaddr.SpecificAddr{sa}, uint16(port), false)
+}
+
+// listenTargets opens plain-TCP proxy listeners on every concrete address in
+// addrs (wrapping multiple addresses in a bindaddr.MultiListener whose Addr()
+// is the primary IPv4 address). When optionalV6 is true, a bind error on an
+// IPv6 loopback target (e.g. IPv6 disabled on the host) is skipped once the
+// primary IPv4 target is bound. When listenerCounter is set, EVERY underlying
+// socket is marked before listen() and has TCP Fast Open disabled.
+func (p *Proxy) listenTargets(ctx context.Context, addrs []bindaddr.SpecificAddr, port uint16, optionalV6 bool) (net.Listener, error) {
+	if len(addrs) == 0 {
+		addrs = []bindaddr.SpecificAddr{bindaddr.Loopback4()}
+	}
+	var opened []net.Listener
+	closeAll := func() {
+		for _, l := range opened {
+			_ = l.Close()
+		}
+	}
+	var firstMarkErr error
+	boundPort := port
+	for _, sa := range addrs {
+		var (
+			ln      net.Listener
+			markErr error
+			err     error
+		)
+		if p.listenerCounter == nil {
+			ln, err = bindaddr.ListenTCP(context.Background(), sa, boundPort)
+		} else {
+			ln, markErr, err = listenMarkedSpecific(ctx, sa, boundPort, p.listenerCounter.MarkProxyListener)
+		}
+		if err != nil {
+			if optionalV6 && sa.Is6() && len(opened) > 0 && bindaddr.IsIPv6Unavailable(err) {
+				p.logger.Debug("skipping unavailable optional IPv6 proxy listener target",
+					zap.String("target", sa.HostPort(boundPort)), zap.Error(err))
+				continue
+			}
+			closeAll()
+			return nil, err
+		}
+		if boundPort == 0 {
+			if ta, ok := ln.Addr().(*net.TCPAddr); ok && ta.Port > 0 && ta.Port <= 65535 {
+				boundPort = uint16(ta.Port)
+			}
+		}
+		if markErr != nil && firstMarkErr == nil {
+			firstMarkErr = markErr
+		}
+		opened = append(opened, ln)
+	}
+	var out net.Listener
+	if len(opened) == 1 {
+		out = opened[0]
+	} else {
+		ml, err := bindaddr.NewMultiListener(opened...)
+		if err != nil {
+			closeAll()
+			return nil, err
+		}
+		out = ml
+	}
+	if p.listenerCounter != nil {
+		p.noteMark(out, firstMarkErr)
+	}
+	return out, nil
 }
 
 // adoptListener takes ln, the proxy's listener its agent bound and held before
@@ -70,21 +138,31 @@ func (p *Proxy) adoptListener(ln net.Listener) net.Listener {
 	return ln
 }
 
-// markListening hands ln's socket, already listening, to mark, and turns off
-// TCP Fast Open on it, as ListenMarked does for the socket it opens.
+// markListening hands every underlying listening socket of ln (including all
+// sockets in a bindaddr.MultiListener) to mark, and turns off TCP Fast Open on
+// each, as ListenMarked does for the socket it opens.
 func markListening(ln net.Listener, mark func(rc syscall.RawConn) error) error {
-	tl, ok := ln.(*net.TCPListener)
-	if !ok {
-		return fmt.Errorf("the proxy's listener is not TCP (%T)", ln)
+	listeners := []net.Listener{ln}
+	if ml, ok := ln.(*bindaddr.MultiListener); ok {
+		listeners = ml.Listeners()
 	}
-	rc, err := tl.SyscallConn()
-	if err != nil {
-		return fmt.Errorf("reach the proxy's listener: %w", err)
+	for _, l := range listeners {
+		tl, ok := l.(*net.TCPListener)
+		if !ok {
+			return fmt.Errorf("the proxy's listener is not TCP (%T)", l)
+		}
+		rc, err := tl.SyscallConn()
+		if err != nil {
+			return fmt.Errorf("reach the proxy's listener: %w", err)
+		}
+		if err := mark(rc); err != nil {
+			return fmt.Errorf("marking it failed: %w", err)
+		}
+		if err := noFastOpen(l); err != nil {
+			return err
+		}
 	}
-	if err := mark(rc); err != nil {
-		return fmt.Errorf("marking it failed: %w", err)
-	}
-	return noFastOpen(ln)
+	return nil
 }
 
 // noteMark keeps ln as the marked listener whose accepts are counted, or, when
@@ -220,54 +298,66 @@ func (p *Proxy) canary(ctx context.Context, ln net.Listener) {
 		return
 	}
 	defer context.AfterFunc(ctx, func() { _ = ln.Close() })()
-	port := ln.Addr().(*net.TCPAddr).Port
-	var c net.Conn
-	var err error
+	targets := []net.Listener{ln}
+	if ml, ok := ln.(*bindaddr.MultiListener); ok {
+		targets = ml.Listeners()
+	}
 	var d net.Dialer
-	for _, host := range []string{"127.0.0.1", "::1"} {
-		if c, err = d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port))); err == nil {
-			break
+	for _, targetLn := range targets {
+		ta, ok := targetLn.Addr().(*net.TCPAddr)
+		if !ok || ta == nil {
+			continue
 		}
-	}
-	if err != nil {
-		if p.canaryStopped(ctx) {
-			return
+		dialAddr := targetLn.Addr().String()
+		network := "tcp4"
+		if ta.IP != nil && ta.IP.To4() == nil {
+			network = "tcp6"
 		}
-		err = fmt.Errorf("connect to the proxy's own listener to check the kernel's count: %w", err)
-		p.accepts.Fail(fmt.Errorf("%w: %v", models.ErrProxyConnsUnsupported, err))
-		p.warnUncounted(err)
-		return
-	}
-	defer c.Close()
-	mine := c.LocalAddr().(*net.TCPAddr).Port
-	for {
-		conn, err := ln.Accept()
+		c, err := d.DialContext(ctx, network, dialAddr)
 		if err != nil {
 			if p.canaryStopped(ctx) {
 				return
 			}
-			err = fmt.Errorf("accept the proxy's own check of the kernel's count: %w", err)
+			err = fmt.Errorf("connect to the proxy's own listener (%s) to check the kernel's count: %w", dialAddr, err)
 			p.accepts.Fail(fmt.Errorf("%w: %v", models.ErrProxyConnsUnsupported, err))
 			p.warnUncounted(err)
 			return
 		}
-		if ra, ok := conn.RemoteAddr().(*net.TCPAddr); !ok || ra.Port != mine || !ra.IP.IsLoopback() {
-			p.keepEarly(conn)
-			continue
+		mineAddr := c.LocalAddr().(*net.TCPAddr)
+		matched := false
+		for !matched {
+			conn, err := ln.Accept()
+			if err != nil {
+				_ = c.Close()
+				if p.canaryStopped(ctx) {
+					return
+				}
+				err = fmt.Errorf("accept the proxy's own check of the kernel's count (%s): %w", dialAddr, err)
+				p.accepts.Fail(fmt.Errorf("%w: %v", models.ErrProxyConnsUnsupported, err))
+				p.warnUncounted(err)
+				return
+			}
+			if ra, ok := conn.RemoteAddr().(*net.TCPAddr); !ok || ra.Port != mineAddr.Port || !ra.IP.Equal(mineAddr.IP) {
+				p.keepEarly(conn)
+				continue
+			}
+			okCount := p.countAccept(conn)
+			if okCount {
+				p.checkPairedBytes(c, conn)
+			}
+			_ = conn.Close()
+			// Never handled: nothing else would forget it, or its pairing.
+			p.paired.remove(conn)
+			p.pairs.Delete(pairKey(conn))
+			if !okCount {
+				_ = c.Close()
+				return
+			}
+			matched = true
 		}
-		ok := p.countAccept(conn)
-		if ok {
-			p.checkPairedBytes(c, conn)
-		}
-		_ = conn.Close()
-		// Never handled: nothing else would forget it, or its pairing.
-		p.paired.remove(conn)
-		p.pairs.Delete(pairKey(conn))
-		if ok {
-			p.logger.Debug("the kernel counts the connections to the proxy's listener")
-		}
-		return
+		_ = c.Close()
 	}
+	p.logger.Debug("the kernel counts the connections to the proxy's listener")
 }
 
 // canaryStopped reports whether the proxy's stop (ctx) is what ended the
@@ -478,8 +568,24 @@ func (p *Proxy) closeAccepts() {
 // accept is one the kernel counts. markErr says why the listener is not
 // marked; the listener is open all the same. err is listen's own failure.
 func ListenMarked(ctx context.Context, addr string, mark func(rc syscall.RawConn) error) (ln net.Listener, markErr error, err error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	sa, err := bindaddr.ParseSpecific(host)
+	if err != nil {
+		return nil, nil, err
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return nil, nil, err
+	}
+	return listenMarkedSpecific(ctx, sa, uint16(port), mark)
+}
+
+func listenMarkedSpecific(ctx context.Context, sa bindaddr.SpecificAddr, port uint16, mark func(rc syscall.RawConn) error) (ln net.Listener, markErr error, err error) {
 	marked := false
-	lc := plaintcp.Config(func(_, _ string, rc syscall.RawConn) error {
+	ln, err = bindaddr.ListenTCP(ctx, sa, port, func(_, _ string, rc syscall.RawConn) error {
 		// One socket per listen; a second would be a listener the
 		// first's mark does not cover.
 		if marked || markErr != nil {
@@ -493,7 +599,6 @@ func ListenMarked(ctx context.Context, addr string, mark func(rc syscall.RawConn
 		marked = true
 		return nil
 	})
-	ln, err = lc.Listen(ctx, "tcp", addr)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -559,16 +664,37 @@ func (p *Proxy) ListenDrops() (models.ListenDrops, error) {
 	if _, err := p.accepts.Accepted(); err != nil {
 		return models.ListenDrops{}, err
 	}
-	rc, err := ln.(*net.TCPListener).SyscallConn()
-	if err != nil {
-		return models.ListenDrops{}, fmt.Errorf("%w: reach the proxy's listener: %v", models.ErrProxyConnsUnsupported, err)
+	var tcpLns []*net.TCPListener
+	if ml, ok := ln.(*bindaddr.MultiListener); ok {
+		for _, sub := range ml.Listeners() {
+			if tl, ok := sub.(*net.TCPListener); ok {
+				tcpLns = append(tcpLns, tl)
+			}
+		}
+	} else if tl, ok := ln.(*net.TCPListener); ok {
+		tcpLns = append(tcpLns, tl)
 	}
-	own, err := listenerDrops(rc)
-	if err != nil {
-		return models.ListenDrops{}, err
+	if len(tcpLns) == 0 {
+		return models.ListenDrops{}, fmt.Errorf("%w: proxy listener %T is not a TCP listener", models.ErrProxyConnsUnsupported, ln)
 	}
-	d := models.ListenDrops{Listener: own}
-	if d.Net, err = netListenDrops(rc); err != nil {
+	var totalOwn uint64
+	var firstRC syscall.RawConn
+	for _, tl := range tcpLns {
+		rc, err := tl.SyscallConn()
+		if err != nil {
+			return models.ListenDrops{}, fmt.Errorf("%w: reach the proxy's listener: %v", models.ErrProxyConnsUnsupported, err)
+		}
+		if firstRC == nil {
+			firstRC = rc
+		}
+		own, err := listenerDrops(rc)
+		if err != nil {
+			return models.ListenDrops{}, err
+		}
+		totalOwn += own
+	}
+	d := models.ListenDrops{Listener: totalOwn}
+	if d.Net, err = netListenDrops(firstRC); err != nil {
 		d.Net, d.NetUnread = 0, err.Error()
 	} else {
 		d.NetKnown = true
