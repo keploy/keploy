@@ -1,0 +1,48 @@
+name: Actionlint
+
+# Lint the workflows themselves: syntax, expressions, runner labels
+# and action references, on every change under .github/. Shellcheck
+# integration is disabled (-shellcheck=): the run: blocks in this
+# repo are mostly workflow-script plumbing whose findings belong to
+# the script-test lanes, and toggling them by runner image would
+# make this lane's signal depend on what the image happens to ship.
+# Actions are pinned to commit SHAs, matching #5540/#5697; the
+# linter itself is installed at a pinned module version.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/**'
+      - '.github/actions/**'
+      - '.github/actionlint.yaml'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/**'
+      - '.github/actions/**'
+      - '.github/actionlint.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    name: Lint workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install actionlint
+        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
+      - name: Lint workflows
+        run: |
+          "$(go env GOPATH)/bin/actionlint" -shellcheck= -color=false
