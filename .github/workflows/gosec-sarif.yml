@@ -1,0 +1,40 @@
+name: Gosec SARIF
+
+# Non-blocking gosec scan, uploaded to code scanning as SARIF under its
+# own category. Weekly + manual only (never on pull_request): the
+# baseline carries many long-standing, mostly annotated findings, and
+# this lane's job is visibility of NEW findings in the Security tab —
+# it must never gate or noise a PR. Real bugs found by triage land as
+# ordinary fix PRs (see #5703 for the MySQL handshake G115 fixes).
+# Actions are pinned to commit SHAs, matching #5540/#5697.
+on:
+  schedule:
+    - cron: '17 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gosec:
+    name: Gosec scan (SARIF)
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run Gosec Security Scanner
+        uses: securego/gosec@5eb1d104ef85ff2c905c877eb600e8c1dee33a22 # v2.30.0
+        with:
+          # -no-fail: findings surface in code scanning, not as a red
+          # job. The SARIF upload below is the signal maintainers triage.
+          args: '-no-fail -fmt sarif -out results.sarif ./...'
+
+      - name: Upload SARIF to code scanning
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          sarif_file: results.sarif
+          category: gosec
