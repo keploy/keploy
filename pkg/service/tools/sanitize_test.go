@@ -96,3 +96,64 @@ func TestSanitizeFileInPlace_ARequestRendersBackAsRecorded(t *testing.T) {
 		})
 	}
 }
+
+// redactJSONString rewrites a JSON body only to put a placeholder where a
+// secret was: every other value keeps the literal text it was written with.
+// Decoded into float64 and marshalled, a 64-bit id was rounded, 10.50 became
+// 10.5 and <, > and & were HTML-escaped.
+func TestRedactJSONString_KeepsTheLiteralTextOfEveryOtherValue(t *testing.T) {
+	const secret = "sk_" + "live_51H8xYzAbCdEfGhIjKlMnOpQrStUvWx"
+	const placeholder = `"{{string .secret.Test1_Token }}"`
+	for _, c := range []struct {
+		name, in, want string
+	}{
+		{
+			name: "a 64-bit integer id",
+			in:   `{"id": 12345678901234567890, "token": "` + secret + `"}`,
+			want: `{"id":12345678901234567890,"token":` + placeholder + `}`,
+		},
+		{
+			name: "an integer past 2^53",
+			in:   `{"id": 9007199254740993, "token": "` + secret + `"}`,
+			want: `{"id":9007199254740993,"token":` + placeholder + `}`,
+		},
+		{
+			name: "a decimal",
+			in:   `{"price": 10.50, "token": "` + secret + `"}`,
+			want: `{"price":10.50,"token":` + placeholder + `}`,
+		},
+		{
+			name: "an exponent",
+			in:   `{"ratio": 1.50e+3, "token": "` + secret + `"}`,
+			want: `{"ratio":1.50e+3,"token":` + placeholder + `}`,
+		},
+		{
+			name: "HTML characters",
+			in:   `{"note": "<b>&</b>", "token": "` + secret + `"}`,
+			want: `{"note":"<b>&</b>","token":` + placeholder + `}`,
+		},
+		{
+			name: "nested arrays",
+			in:   `{"items": [{"id": 12345678901234567890}, [10.50, "<&>"]], "token": "` + secret + `"}`,
+			want: `{"items":[{"id":12345678901234567890},[10.50,"<&>"]],"token":` + placeholder + `}`,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			secrets := map[string]string{}
+			changed, got, repls := redactJSONString(c.in, "body", map[string]struct{}{secret: {}}, nil, secrets, "test-1")
+			require.True(t, changed, "the body holds the secret, so it changed")
+			assert.Equal(t, c.want, got)
+			assert.Equal(t, map[string]string{"Test1_Token": secret}, secrets)
+			assert.Equal(t, []replacement{{old: secret, new: "{{string .secret.Test1_Token }}"}}, repls)
+		})
+	}
+}
+
+// A JSON body with no secret in it is returned as it was, not re-encoded.
+func TestRedactJSONString_NoSecretLeavesTheBodyAsItWas(t *testing.T) {
+	const body = `{"id": 12345678901234567890, "note": "<b>&</b>"}`
+	changed, got, repls := redactJSONString(body, "body", map[string]struct{}{"sk_" + "live_51H8xYzAbCdEfGhIjKlMnOpQrStUvWx": {}}, nil, map[string]string{}, "test-1")
+	assert.False(t, changed)
+	assert.Equal(t, body, got)
+	assert.Empty(t, repls)
+}

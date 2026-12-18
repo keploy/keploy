@@ -538,7 +538,16 @@ func redactJSONString(s string, parentKey string, secretSet map[string]struct{},
 	secretNames map[string]string, secrets map[string]string, testName string) (bool, string, []replacement) {
 
 	var v interface{}
-	if err := json.Unmarshal([]byte(s), &v); err != nil {
+	dec := json.NewDecoder(strings.NewReader(s))
+	// A number is kept as the literal it was written as: a float64 rounds a
+	// 64-bit id and turns 10.50 into 10.5.
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		return false, s, nil
+	}
+	// As json.Unmarshal, which Decode is not: the whole string is one value.
+	var trailing interface{}
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return false, s, nil
 	}
 	var repls []replacement
@@ -546,11 +555,14 @@ func redactJSONString(s string, parentKey string, secretSet map[string]struct{},
 	if !changed {
 		return false, s, nil
 	}
-	b, err := json.Marshal(v) // compact
-	if err != nil {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	// As the app wrote it: <, > and & stay as they are in a JSON body.
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil { // compact
 		return false, s, nil
 	}
-	return true, string(b), repls
+	return true, strings.TrimSuffix(b.String(), "\n"), repls
 }
 
 func redactJSONValue(v *interface{}, parentKey string, secretSet map[string]struct{},
