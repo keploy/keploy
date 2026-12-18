@@ -30,6 +30,11 @@ type pathReport struct {
 type pathMaps struct {
 	types  map[string]string // path -> type ("string","number","boolean","null")
 	values map[string]string // path -> scalar stringified value (only for non-typeStrict primitives)
+	// observed holds, in traversal order, every scalar an array folded into
+	// the same path (an array's elements share one "[]" path). It is set only
+	// when a second scalar reaches a path, so non-array comparisons allocate
+	// nothing extra; types and values keep the last occurrence as before.
+	observed map[string][]scalarObs
 	// report is non-nil only when collecting for JSONFieldDiffsWithTypeStrict.
 	report *pathReport
 	// coveredTypes and coveredValues hold, as types and values do, the
@@ -43,6 +48,93 @@ type pathMaps struct {
 
 func newPathMaps() pathMaps {
 	return pathMaps{types: map[string]string{}, values: map[string]string{}}
+}
+
+// scalarObs is one scalar leaf an array folded into a path.
+type scalarObs struct {
+	typ, val string
+}
+
+// recordScalar stores a scalar leaf at path, keeping the last occurrence in
+// types/values as the path maps always have and remembering the sequence
+// when an array folds more than one scalar into the path.
+func recordScalar(out *pathMaps, path, typ, val string, typeStrict bool) {
+	if prevType, ok := out.types[path]; ok {
+		seq := out.observed[path]
+		if seq == nil {
+			if out.observed == nil {
+				out.observed = map[string][]scalarObs{}
+			}
+			seq = []scalarObs{{typ: prevType, val: out.values[path]}}
+		}
+		out.observed[path] = append(seq, scalarObs{typ: typ, val: val})
+	}
+	out.types[path] = typ
+	if !typeStrict {
+		out.values[path] = val
+	} else if out.report != nil {
+		if out.report.strictValues == nil {
+			out.report.strictValues = map[string]string{}
+		}
+		out.report.strictValues[path] = val
+	}
+}
+
+// scalarObsAt is the sequence of scalars a path holds: the collected
+// observations when an array folded several into it, else its single last one.
+func scalarObsAt(m pathMaps, path string) []scalarObs {
+	if seq := m.observed[path]; len(seq) > 0 {
+		return seq
+	}
+	typ, ok := m.types[path]
+	if !ok {
+		return nil
+	}
+	return []scalarObs{{typ: typ, val: m.values[path]}}
+}
+
+// obsEqual reports whether two scalar observations are the same under the
+// comparison diffMaps applies: same type and value, numbers by mathematical
+// value. withValues is false for a type-strict path, whose value is ignored.
+func obsEqual(a, b scalarObs, withValues bool) bool {
+	if a.typ != b.typ {
+		return false
+	}
+	if !withValues || a.val == b.val {
+		return true
+	}
+	if a.typ == "number" {
+		return equalJSONNumbers(json.Number(a.val), json.Number(b.val))
+	}
+	return false
+}
+
+// foldedScalars compares every scalar an array folded into path, not only the
+// last one. equal is false when the two sequences differ; sameTypes is false
+// when they differ in type anywhere (not just in value or count).
+func foldedScalars(exp, act pathMaps, path string) (equal, sameTypes bool) {
+	eo, ao := scalarObsAt(exp, path), scalarObsAt(act, path)
+	_, eHasValues := exp.values[path]
+	_, aHasValues := act.values[path]
+	withValues := eHasValues || aHasValues
+	n := len(eo)
+	if len(ao) > n {
+		n = len(ao)
+	}
+	sameTypes = true
+	for i := 0; i < n; i++ {
+		if i >= len(eo) || i >= len(ao) {
+			return false, sameTypes
+		}
+		if eo[i].typ != ao[i].typ {
+			sameTypes = false
+			return false, false
+		}
+		if !obsEqual(eo[i], ao[i], withValues) {
+			return false, sameTypes
+		}
+	}
+	return true, true
 }
 
 // coveredOnly reports whether every scalar m holds at path is one a
@@ -180,27 +272,32 @@ func ComputeFailureAssessmentJSON(expJSON, actJSON string, bodyNoise map[string]
 	hasValue := len(valueChanges) > 0
 
 	// The path maps above keep one value per path, an array's elements
-	// folded into one "[]" path (the last element's value wins), so they
-	// cannot see a value, a field or an element that changed inside an array
-	// while another element still holds it, and they read a reordered array
-	// as changed values. "Only new fields were added" is decided by
-	// containment instead (JSONContainsWithNoiseControl, with the noise and
-	// the ordering the comparison applied): every recorded value is still
-	// where it was, element for element, and the answer differs only by
-	// members it added. keploy test's additive-schema auto-pass trusts this
-	// grade (Low), so it passes nothing else.
+	// folded into one "[]" path (and foldedScalars compares every element
+	// folded there); they cannot pair reordered elements, so they read a
+	// reordered array as changed values. "Only new fields were added" is
+	// decided by containment instead (JSONContainsWithNoiseControl, with the
+	// noise and the ordering the comparison applied): every recorded value
+	// is still where it was, element for element, and the answer differs
+	// only by members it added. keploy test's additive-schema auto-pass
+	// trusts this grade (Low), so it passes nothing else.
 	contains, decided, _ := JSONContainsWithNoiseControl(NewValidatedJSON(exp, act), bodyNoise, ignoreOrdering, nil)
 	samePaths := !hasAdded && !hasRemoved && !hasType && !hasValue
-	if decided && contains && !samePaths && !hasRemoved && !hasType {
+	if decided && contains && !hasRemoved && !hasType {
 		// The values the path maps call changed are how they fold arrays
 		// (a reordered array): every recorded value is still there. A field
 		// they read as removed or retyped keeps its HIGH grade below, as on
 		// main, so neither the auto-pass nor an auto-replay's noise learning
 		// (which skips HIGH) treats it as new fields only.
 		assess.ValueChanges = nil
-		assess.Reasons = []string{"Backward-compatible: only new fields added."}
-		assess.Category = []models.FailureCategory{models.SchemaAdded}
-		assess.Risk = models.Low
+		if hasAdded {
+			assess.Reasons = []string{"Backward-compatible: only new fields added."}
+			assess.Category = []models.FailureCategory{models.SchemaAdded}
+			assess.Risk = models.Low
+		} else {
+			assess.Reasons = []string{"Schema and values are identical."}
+			assess.Category = []models.FailureCategory{models.SchemaUnchanged}
+			assess.Risk = models.None
+		}
 		return assess, nil
 	}
 	notContained := ""
@@ -227,8 +324,10 @@ func ComputeFailureAssessmentJSON(expJSON, actJSON string, bodyNoise map[string]
 	if samePaths && notContained == "" {
 		assess.Reasons = append(assess.Reasons, "Schema and values are identical.")
 	}
-	if notContained != "" && (!decided || (!hasRemoved && !hasType && !hasValue)) {
-		// What the path maps do not show, or that the arrays went unpaired.
+	if notContained != "" && (!decided || (!hasRemoved && !hasType)) {
+		// That the arrays no longer hold the recording, element for element
+		// (even when a folded value path is already named below), or went
+		// unpaired.
 		assess.Reasons = append(assess.Reasons, notContained)
 	}
 
@@ -421,6 +520,38 @@ func JSONFieldDiffsWithTypeStrictRedacted(expJSON, actJSON string, known map[str
 	return jsonFieldDiffs(expJSON, actJSON, known, typeStrict, pathPrefix, maxVal, true, redactValue)
 }
 
+// foldedDiffObs finds the folded scalar observations to report at path when
+// the last one on both sides agrees (so the old last-value maps saw no
+// difference) while an earlier element in the array did. found is false when
+// the last observations differ too: those keep the last-value maps' report.
+func foldedDiffObs(exp, act pathMaps, path string) (eo, ao scalarObs, found bool) {
+	seqE, seqA := scalarObsAt(exp, path), scalarObsAt(act, path)
+	if len(seqE) == 0 || len(seqA) == 0 {
+		return eo, ao, false
+	}
+	_, eHasValues := exp.values[path]
+	_, aHasValues := act.values[path]
+	withValues := eHasValues || aHasValues
+	if !obsEqual(seqE[len(seqE)-1], seqA[len(seqA)-1], withValues) {
+		return eo, ao, false
+	}
+	n := len(seqE)
+	if len(seqA) > n {
+		n = len(seqA)
+	}
+	for i := 0; i < n; i++ {
+		switch {
+		case i >= len(seqE):
+			return scalarObs{}, seqA[i], true
+		case i >= len(seqA):
+			return seqE[i], scalarObs{}, true
+		case !obsEqual(seqE[i], seqA[i], withValues):
+			return seqE[i], seqA[i], true
+		}
+	}
+	return eo, ao, false
+}
+
 func jsonFieldDiffs(expJSON, actJSON string, known map[string][]string, typeStrict map[string]struct{}, pathPrefix string, maxVal int, reportDetails bool, redactValue func(string) bool) []models.MockFieldDiff {
 	if !json.Valid([]byte(expJSON)) || !json.Valid([]byte(actJSON)) {
 		return nil
@@ -474,21 +605,31 @@ func jsonFieldDiffs(expJSON, actJSON string, known map[string][]string, typeStri
 
 	var out []models.MockFieldDiff
 	for _, p := range valueChanges {
+		expected, actual := expMaps.values[p], actMaps.values[p]
+		if eo, ao, ok := foldedDiffObs(expMaps, actMaps, p); ok {
+			expected, actual = eo.val, ao.val
+		}
 		out = append(out, models.MockFieldDiff{
 			Path:     pathPrefix + p,
 			Kind:     models.DiffKindValueChanged,
-			Expected: formatScalar(expMaps.values[p]),
-			Actual:   formatScalar(actMaps.values[p]),
+			Expected: formatScalar(expected),
+			Actual:   formatScalar(actual),
 		})
 	}
 
 	typeDiffs := make([]models.MockFieldDiff, 0, len(typeChanges))
 	for _, p := range typeChanges {
+		eTyp, eVal := expMaps.types[p], valueOf(expMaps, p)
+		aTyp, aVal := actMaps.types[p], valueOf(actMaps, p)
+		if eo, ao, ok := foldedDiffObs(expMaps, actMaps, p); ok {
+			eTyp, eVal = eo.typ, eo.val
+			aTyp, aVal = ao.typ, ao.val
+		}
 		typeDiffs = append(typeDiffs, models.MockFieldDiff{
 			Path:     pathPrefix + p,
 			Kind:     models.DiffKindTypeChanged,
-			Expected: formatTyped(expMaps.types[p], valueOf(expMaps, p)),
-			Actual:   formatTyped(actMaps.types[p], valueOf(actMaps, p)),
+			Expected: formatTyped(eTyp, eVal),
+			Actual:   formatTyped(aTyp, aVal),
 		})
 	}
 
@@ -671,15 +812,7 @@ func collectJSON(v interface{}, path string, ni noiseIndex, out *pathMaps, recor
 		}
 	case string, float64, json.Number, bool, nil:
 		typ, val := scalarTypeValue(t)
-		out.types[path] = typ
-		if !typeStrict {
-			out.values[path] = val
-		} else if out.report != nil {
-			if out.report.strictValues == nil {
-				out.report.strictValues = map[string]string{}
-			}
-			out.report.strictValues[path] = val
-		}
+		recordScalar(out, path, typ, val, typeStrict)
 	default:
 		// other JSON forms won't appear here
 	}
@@ -748,11 +881,18 @@ func diffMaps(exp, act pathMaps) (added, removed, typeChanges, valueChanges []st
 		ev, eok := exp.values[k]
 		av, aok := act.values[k]
 		// If both present and differ -> value change
-		if eok && aok && ev != av {
-			if expType == "number" && equalJSONNumbers(json.Number(ev), json.Number(av)) {
-				continue
-			}
+		if eok && aok && ev != av && !(expType == "number" && equalJSONNumbers(json.Number(ev), json.Number(av))) {
 			valueChanges = append(valueChanges, k)
+			continue
+		}
+		// Arrays fold their elements into one "[]" path; the last value can
+		// match while an earlier element changed. Compare every folded scalar.
+		if equal, sameTypes := foldedScalars(exp, act, k); !equal {
+			if !sameTypes {
+				typeChanges = append(typeChanges, k)
+			} else {
+				valueChanges = append(valueChanges, k)
+			}
 		}
 	}
 
