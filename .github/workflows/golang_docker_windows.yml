@@ -297,6 +297,17 @@ jobs:
           & $script
           exit $LASTEXITCODE
 
+      - name: Verify bindaddr and portholder on Windows host
+        if: matrix.app.name == 'go-http-no-deps'
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
+            Write-Error "go toolchain not found on Windows runner PATH; cannot run bindaddr/portholder host gate"
+            exit 1
+          }
+          go test -count=1 -v ./utils/bindaddr ./utils/portholder
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Prune stale git isolation dirs
         if: always()
         continue-on-error: true
