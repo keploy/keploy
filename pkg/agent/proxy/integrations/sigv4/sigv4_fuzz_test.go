@@ -22,14 +22,25 @@ func renderAuthorization(a Auth) string {
 		", Signature=" + strings.Repeat("0", 64)
 }
 
-// scopeSeeds are credentials from the existing tests and the shapes a
-// credential must refuse: a wrong part count, an empty part, a date that is
-// not YYYYMMDD, and bytes a header can carry.
-func scopeSeeds() []string {
+// acceptedScopeSeeds are credentials ParseScope reads: the canonical ones
+// from the existing tests, plus shapes outside canonical SigV4 that it
+// nevertheless accepts because only the part count, emptiness and the date
+// are checked — the other parts are opaque strings compared downstream.
+func acceptedScopeSeeds() []string {
 	return []string{
 		"AKIAOLD/20261124/us-east-1/sqs/aws4_request",
 		"AKIANEW/20261125/us-east-1/sqs/aws4_request",
 		"AKIA1/20261124/us-east-1/s3/aws4_request",
+		"AKIA/20261124/us east 1/sqs/aws4_request",     // space in region
+		"AKIA/20261124/us-east-1/sqs/aws4_request\r\n", // trailing CRLF rides in the terminator
+		"AKIA/20261124/REGION/SERVICE/TERMINATOR",      // uppercase parts
+	}
+}
+
+// refusedScopeSeeds are the shapes ParseScope must refuse: a wrong part
+// count, an empty part, and a date that is not a real YYYYMMDD day.
+func refusedScopeSeeds() []string {
+	return []string{
 		"",
 		"AKIA/20261124/us-east-1/sqs", // four parts
 		"AKIA/20261124/us-east-1/sqs/aws4_request/extra", // six parts
@@ -40,9 +51,21 @@ func scopeSeeds() []string {
 		"AKIA/20261301/us-east-1/sqs/aws4_request",       // month 13
 		"AKIA/20260230/us-east-1/sqs/aws4_request",       // 30 February
 		"AKIA/2026112/us-east-1/sqs/aws4_request",        // short date
-		"AKIA/20261124/us east 1/sqs/aws4_request",       // space in region
-		"AKIA/20261124/us-east-1/sqs/aws4_request\r\n",   // header line ending
-		"AKIA/20261124/REGION/SERVICE/TERMINATOR",        // uppercase parts
+	}
+}
+
+func scopeSeeds() []string {
+	return append(acceptedScopeSeeds(), refusedScopeSeeds()...)
+}
+
+// TestParseScopeRefusesSeeds pins the refused scope seeds: a fuzz seed
+// alone never asserts refusal (the target returns when parsing fails), so
+// a loosened parser would otherwise drift past them unnoticed.
+func TestParseScopeRefusesSeeds(t *testing.T) {
+	for _, s := range refusedScopeSeeds() {
+		if _, ok := ParseScope(s); ok {
+			t.Fatalf("ParseScope(%q) accepted, want refused", s)
+		}
 	}
 }
 
@@ -68,15 +91,25 @@ func FuzzParseScope(f *testing.F) {
 	})
 }
 
-// authorizationSeeds are headers from the existing tests and the shapes
-// ParseAuthorization must refuse: another scheme, a missing or repeated part,
-// an unknown part, and a signature that is not 64 lowercase hex digits.
-func authorizationSeeds() []string {
+// acceptedAuthorizationSeeds are headers ParseAuthorization reads: the
+// canonical ones from the existing tests, in any part order, plus extra
+// spaces around parts, which it accepts because each part is trimmed.
+func acceptedAuthorizationSeeds() []string {
 	sig := strings.Repeat("a", 64)
 	return []string{
 		"AWS4-HMAC-SHA256 Credential=AKIAOLD/20261124/us-east-1/sqs/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-target, Signature=" + sig,
 		"AWS4-HMAC-SHA256 Credential=AKIANEW/20261125/us-east-1/sqs/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target, Signature=" + strings.Repeat("b", 64),
-		"AWS4-HMAC-SHA256 SignedHeaders=host, Credential=AKIA/20261124/us-east-1/s3/aws4_request, Signature=" + sig, // any order
+		"AWS4-HMAC-SHA256 SignedHeaders=host, Credential=AKIA/20261124/us-east-1/s3/aws4_request, Signature=" + sig,     // any order
+		"AWS4-HMAC-SHA256  Credential=AKIA/20261124/us-east-1/s3/aws4_request ,  SignedHeaders=host , Signature=" + sig, // spaces around parts
+	}
+}
+
+// refusedAuthorizationSeeds are the shapes ParseAuthorization must refuse:
+// another scheme, a missing, repeated or empty part, an unknown part, and
+// a signature that is not 64 lowercase hex digits.
+func refusedAuthorizationSeeds() []string {
+	sig := strings.Repeat("a", 64)
+	return []string{
 		"",
 		"Bearer some-token",
 		"aws4-hmac-sha256 Credential=AKIA/20261124/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=" + sig, // wrong case
@@ -89,15 +122,73 @@ func authorizationSeeds() []string {
 		"AWS4-HMAC-SHA256 Credential=AKIA/20261124/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=" + strings.Repeat("a", 63),    // short signature
 		"AWS4-HMAC-SHA256 Credential=AKIA/20261124/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=" + strings.Repeat("a", 65),    // long signature
 		"AWS4-HMAC-SHA256 Credential=AKIA/20261124/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=" + strings.Repeat("z", 64),    // not hex
-		"AWS4-HMAC-SHA256  Credential=AKIA/20261124/us-east-1/s3/aws4_request ,  SignedHeaders=host , Signature=" + sig,                    // spaces
 		"AWS4-HMAC-SHA256 Credential=AKIA/20261124/us-east-1/s3/aws4_request,, SignedHeaders=host, Signature=" + sig,                       // empty part
 	}
 }
 
+func authorizationSeeds() []string {
+	return append(acceptedAuthorizationSeeds(), refusedAuthorizationSeeds()...)
+}
+
+// TestParseAuthorizationRefusesSeeds pins the refused authorization seeds.
+func TestParseAuthorizationRefusesSeeds(t *testing.T) {
+	for _, s := range refusedAuthorizationSeeds() {
+		if _, ok := ParseAuthorization(s); ok {
+			t.Fatalf("ParseAuthorization(%q) accepted, want refused", s)
+		}
+	}
+}
+
+// rotatedScope is s after a credential rotation: a different key id and
+// date, the parts that are compared (region, service, terminator) kept.
+func rotatedScope(s Scope) Scope {
+	s.KeyID += "ROTATED"
+	if s.Date == "20280101" {
+		s.Date = "20280102"
+	} else {
+		s.Date = "20280101"
+	}
+	return s
+}
+
+// rotatedSignedHeaders toggles the session token's presence in a
+// SignedHeaders list: added when absent, removed when present. A list
+// holding nothing but the token cannot lose it (an empty SignedHeaders
+// does not parse), so there the token is repeated instead; either way
+// SignedHeadersWithoutToken reads the result as the original.
+func rotatedSignedHeaders(list string) string {
+	var kept []string
+	hasToken := false
+	for _, h := range strings.Split(list, ";") {
+		if h == SecurityTokenHeader {
+			hasToken = true
+			continue
+		}
+		kept = append(kept, h)
+	}
+	if hasToken {
+		if strings.Join(kept, ";") == "" {
+			return SecurityTokenHeader + ";" + SecurityTokenHeader
+		}
+		return strings.Join(kept, ";")
+	}
+	return strings.Join(append(kept, SecurityTokenHeader), ";")
+}
+
+// rotatedAuthorization renders a after rotating its key id, date,
+// signature and session-token presence: the live header a replay with
+// fresh credentials would send for the same call.
+func rotatedAuthorization(a Auth) string {
+	return Algorithm + " Credential=" + renderScope(rotatedScope(a.Scope)) +
+		", SignedHeaders=" + rotatedSignedHeaders(a.SignedHeaders) +
+		", Signature=" + strings.Repeat("f", 64)
+}
+
 // FuzzParseAuthorization holds ParseAuthorization to its grammar over any
 // string: a header it reads re-renders to a header that reads back as the same
-// Auth, and compares equal to the original (the key id, date and signature are
-// not compared). A panic fails the target.
+// Auth, compares equal to the original, and compares equal to a rotated copy
+// (different key id, date, signature and session-token presence). A panic
+// fails the target.
 func FuzzParseAuthorization(f *testing.F) {
 	for _, v := range authorizationSeeds() {
 		f.Add(v)
@@ -118,30 +209,34 @@ func FuzzParseAuthorization(f *testing.F) {
 		if diffs, ok := AuthorizationDiffs(v, rendered); !ok || len(diffs) != 0 {
 			t.Fatalf("AuthorizationDiffs(%q, %q) = %+v, %v; want no diffs", v, rendered, diffs, ok)
 		}
+		// Rotation and replay: fresh key id, date, signature and token
+		// presence on the live side must still compare equal.
+		rotated := rotatedAuthorization(a)
+		if diffs, ok := AuthorizationDiffs(rendered, rotated); !ok || len(diffs) != 0 {
+			t.Fatalf("AuthorizationDiffs(%q, %q) = %+v, %v; want no diffs for the rotated header", rendered, rotated, diffs, ok)
+		}
 	})
 }
 
-// presignedSeeds are queries from the existing tests and the shapes
-// ParsePresigned must refuse: a missing or repeated parameter, another
-// algorithm, a credential or date that does not parse, and a signature that is
-// not 64 lowercase hex digits.
-func presignedSeeds() []string {
-	sig := strings.Repeat("c", 64)
-	valid := func() url.Values {
-		return url.Values{
-			AmzAlgorithm:  {Algorithm},
-			AmzCredential: {"AKIA1/20261124/us-east-1/s3/aws4_request"},
-			AmzDate:       {"20261124T100000Z"},
-			AmzSignature:  {sig},
-		}
+// presignedQuery encodes a valid presigned query after mutate.
+func presignedQuery(mutate func(url.Values)) string {
+	q := url.Values{
+		AmzAlgorithm:  {Algorithm},
+		AmzCredential: {"AKIA1/20261124/us-east-1/s3/aws4_request"},
+		AmzDate:       {"20261124T100000Z"},
+		AmzSignature:  {strings.Repeat("c", 64)},
 	}
-	with := func(mutate func(url.Values)) string {
-		q := valid()
-		mutate(q)
-		return q.Encode()
-	}
+	mutate(q)
+	return q.Encode()
+}
+
+// acceptedPresignedSeeds are queries ParsePresigned reads: the canonical
+// ones from the existing tests, plus an extra parameter (which it ignores,
+// leaving it to the plain query comparison) and a plus in the key id
+// (an opaque credential part).
+func acceptedPresignedSeeds() []string {
 	return []string{
-		valid().Encode(),
+		presignedQuery(func(q url.Values) {}),
 		url.Values{
 			AmzAlgorithm:     {Algorithm},
 			AmzCredential:    {"AKIA2/20261125/us-east-1/s3/aws4_request"},
@@ -149,6 +244,18 @@ func presignedSeeds() []string {
 			AmzSignature:     {strings.Repeat("d", 64)},
 			AmzSecurityToken: {"session-tok"},
 		}.Encode(),
+		presignedQuery(func(q url.Values) { q.Set("X-Amz-Expires", "900") }),                                            // extra parameter
+		presignedQuery(func(q url.Values) { q[AmzCredential] = []string{"AKIA+1/20261124/us-east-1/s3/aws4_request"} }), // plus in key id
+	}
+}
+
+// refusedPresignedSeeds are the shapes ParsePresigned must refuse: a
+// missing or repeated parameter, another algorithm, a credential or date
+// that does not parse, and a signature that is not 64 lowercase hex digits.
+func refusedPresignedSeeds() []string {
+	sig := strings.Repeat("c", 64)
+	with := presignedQuery
+	return []string{
 		"",
 		"X-Amz-Algorithm=" + Algorithm,
 		with(func(q url.Values) { delete(q, AmzAlgorithm) }),
@@ -168,16 +275,55 @@ func presignedSeeds() []string {
 		with(func(q url.Values) { q[AmzSignature] = []string{strings.Repeat("c", 65)} }),                       // long signature
 		with(func(q url.Values) { q[AmzSignature] = []string{strings.Repeat("C", 64)} }),                       // uppercase signature
 		with(func(q url.Values) { q[AmzSignature] = []string{strings.Repeat("z", 64)} }),                       // not hex
-		with(func(q url.Values) { q.Set("X-Amz-Expires", "900") }),                                             // extra parameter
-		with(func(q url.Values) { q[AmzCredential] = []string{"AKIA+1/20261124/us-east-1/s3/aws4_request"} }),  // plus in key id
 		"X-Amz-Algorithm=" + Algorithm + ";X-Amz-Credential=AKIA/20261124/us-east-1/s3/aws4_request",           // semicolons
 	}
 }
 
+func presignedSeeds() []string {
+	return append(acceptedPresignedSeeds(), refusedPresignedSeeds()...)
+}
+
+// TestParsePresignedRefusesSeeds pins the refused presigned seeds.
+func TestParsePresignedRefusesSeeds(t *testing.T) {
+	for _, s := range refusedPresignedSeeds() {
+		q, _ := url.ParseQuery(s)
+		if _, ok := ParsePresigned(q); ok {
+			t.Fatalf("ParsePresigned(%q) accepted, want refused", s)
+		}
+	}
+}
+
+// rotatedPresigned is q after a credential rotation: a different key id,
+// date, signature and session token, the compared scope parts kept.
+func rotatedPresigned(q url.Values, scope Scope) url.Values {
+	out := make(url.Values, len(q)+1)
+	for k, vs := range q {
+		out[k] = append([]string(nil), vs...)
+	}
+	out.Set(AmzCredential, renderScope(rotatedScope(scope)))
+	if out.Get(AmzDate) == "20280102T000000Z" {
+		out.Set(AmzDate, "20280103T000000Z")
+	} else {
+		out.Set(AmzDate, "20280102T000000Z")
+	}
+	if out.Get(AmzSignature) == strings.Repeat("f", 64) {
+		out.Set(AmzSignature, strings.Repeat("e", 64))
+	} else {
+		out.Set(AmzSignature, strings.Repeat("f", 64))
+	}
+	if out.Get(AmzSecurityToken) == "rotated-session-tok" {
+		out.Set(AmzSecurityToken, "other-session-tok")
+	} else {
+		out.Set(AmzSecurityToken, "rotated-session-tok")
+	}
+	return out
+}
+
 // FuzzParsePresigned holds ParsePresigned to its grammar over any query
 // string: a query it reads re-encodes to one that reads back as the same
-// Scope, and compares equal to the original (the signature, signing time and
-// session token are not compared). A panic fails the target.
+// Scope, compares equal to the original, and compares equal to a rotated
+// copy (different credential, date, signature and session token). A panic
+// fails the target.
 func FuzzParsePresigned(f *testing.F) {
 	for _, raw := range presignedSeeds() {
 		f.Add(raw)
@@ -201,6 +347,12 @@ func FuzzParsePresigned(f *testing.F) {
 		}
 		if by, diffs := PresignedDiffs(q, again); len(by) != 4 || len(diffs) != 0 {
 			t.Fatalf("PresignedDiffs(%q, %q) = %v, %+v; want four parameters and no diffs", q.Encode(), again.Encode(), by, diffs)
+		}
+		// Rotation and replay: fresh credential, date, signature and
+		// session token on the live side must still compare equal.
+		rotated := rotatedPresigned(again, p2.Scope)
+		if by, diffs := PresignedDiffs(again, rotated); len(by) != 4 || len(diffs) != 0 {
+			t.Fatalf("PresignedDiffs(%q, %q) = %v, %+v; want four parameters and no diffs for the rotated query", again.Encode(), rotated.Encode(), by, diffs)
 		}
 	})
 }
