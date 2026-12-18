@@ -722,8 +722,8 @@ func ReadFromPeer(ctx context.Context, logger *zap.Logger, conn net.Conn, buffCh
 // The address arrives in host order, a.b.c.d as a<<24 | b<<16 | c<<8 | d
 // (the eBPF map's layout), so each octet is one shift and a mask. The previous
 // implementation formatted the value as a 32-character binary string and parsed
-// four substrings back out of it, which allocated and parsed on every captured
-// packet; this runs in the proxy's per-packet path.
+// four substrings back out of it. Its caller (destAddr in handshake_hold.go)
+// runs once per redirected connection, not once per packet.
 func ToIP4AddressStr(ip uint32) string {
 	return fmt.Sprintf("%d.%d.%d.%d", byte(ip>>24), byte(ip>>16), byte(ip>>8), byte(ip))
 }
