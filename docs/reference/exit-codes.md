@@ -38,8 +38,10 @@ Keploy never overwrites the runner's code once it is known. Three
 ## Codes Keploy does not assign
 
 - **2** is Go's own runtime exit for an unrecovered panic or fatal
-  error. Keploy deliberately does not use it, so a 2 always means
-  "crashed", never "usage error".
+  error. Keploy deliberately does not use it, so a Keploy-originated
+  2 always means "crashed", never "usage error". A wrapped command
+  that exits 2 itself still propagates verbatim, so runner code 2
+  remains ambiguous between the two.
 - **5** belongs to the enterprise build (a command that needs a
   session it cannot use). This build never exits 5 itself — but a
   wrapped runner may, and it propagates verbatim per the `<runner>`
@@ -47,11 +49,18 @@ Keploy never overwrites the runner's code once it is known. Three
 
 ## Choosing what to branch on
 
-- Branch on `3`/`4`/`6`/`8` to show setup or invocation help — those
-  are never the tests' fault.
-- Branch on `1` for "Keploy ran and failed"; then read the run's
-  report (`keploy/reports/test-run-*/`) to tell a failing suite from
-  an infrastructure failure.
-- Anything else non-zero is the wrapped command's own code (or a
-  signal stop, `128+N`): report it as the command's result, not as a
-  Keploy failure.
+For commands that cannot propagate a runner code, branch on
+`3`/`4`/`6`/`8` to show setup or invocation help — Keploy-originated
+codes there are never the tests' fault — and on `1` for "Keploy ran
+and failed", then read the run's report
+(`keploy/reports/test-run-*/`) to tell a failing suite from an
+infrastructure failure.
+
+For wrapped commands (`keploy record`, `keploy test`,
+`keploy mock`), the exit code alone cannot distinguish the two
+sources: a wrapped command exiting `3`, `4`, `6`, `8`, or `1` itself
+propagates verbatim and reads exactly like Keploy's own code.
+Anything else non-zero is likewise the wrapped command's own code
+(or a signal stop, `128+N`) — report it as the command's result, not
+as a Keploy failure, and use the run's report or logs to tell a
+runner failure from a Keploy failure when it matters.

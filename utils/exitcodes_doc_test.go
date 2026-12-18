@@ -2,6 +2,7 @@ package utils
 
 import (
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -37,13 +38,24 @@ func TestExitCodesDocumented(t *testing.T) {
 		}
 	}
 
-	assigned := map[int]string{
-		0:                          "success",
-		ExitKeployError:            "ExitKeployError",
-		ExitPrivilegeRequired:      "ExitPrivilegeRequired",
-		ExitUnsupportedPlatform:    "ExitUnsupportedPlatform",
-		ExitEnvironmentUnsupported: "ExitEnvironmentUnsupported",
-		ExitUsageError:             "ExitUsageError",
+	// The assigned inventory is derived from the constant declarations
+	// in exitcodes.go itself, not hand-listed here: a newly assigned
+	// constant that nobody documents fails this test by construction.
+	assigned := map[int]string{0: "success"}
+	constDecl := regexp.MustCompile(`(?m)^\s*(Exit\w+)\s*=\s*(\d+)\s*$`)
+	src, err := os.ReadFile("exitcodes.go")
+	if err != nil {
+		t.Fatalf("read exitcodes.go: %v", err)
+	}
+	for _, m := range constDecl.FindAllStringSubmatch(string(src), -1) {
+		code, err := strconv.Atoi(m[2])
+		if err != nil {
+			t.Fatalf("parse exit code for %s: %v", m[1], err)
+		}
+		assigned[code] = m[1]
+	}
+	if len(assigned) < 2 {
+		t.Fatalf("parsed %d assigned exit codes from exitcodes.go, want the full constant set", len(assigned))
 	}
 	for code, name := range assigned {
 		if !documented[code] {
