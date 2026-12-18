@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
@@ -505,7 +506,7 @@ func (v reqView) putBack(p variables.Place, rec held) (reqView, bool) {
 }
 
 func (v reqView) asReq(input *req) *req {
-	out := &req{method: v.method, header: v.header, body: []byte(v.body), raw: input.raw, encoded: input.sentBody(), arrived: input.arrived}
+	out := &req{method: v.method, header: v.header, body: []byte(v.body), raw: input.raw, encoded: input.sentBody(), arrived: input.arrived, headerValueOnly: input.headerValueOnly}
 	u := url.URL{}
 	if input.url != nil {
 		u = *input.url
@@ -780,11 +781,10 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 	}
 	for _, d := range decls {
 		for _, vp := range d.requestPlaces() {
-			if o, clock := clockAt[vp.place.String()]; clock {
-				// Two learnings that disagree on what the place holds: a
-				// variable's value, which its recorded value is put back
-				// at, and a read of the clock, which is checked as it
-				// came. keploy cannot hold one value to both.
+			o, clock := clockAt[vp.place.String()]
+			if clock && !vp.whole() {
+				// A word-level variable inside a whole-leaf clock read cannot
+				// be checked against both without moving the clock text.
 				return refuse(fmt.Sprintf("%s was learned both as variable %s and as %s, a read of the application's clock: keploy cannot hold one value to both, so it refuses the call. Record the test again", vp.raw, d.name, o.String()))
 			}
 			r, ok := rec.read(vp)
@@ -829,15 +829,21 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 			if l.body && l.kind != r.kind && typeChange == nil {
 				typeChange = typeChanged(m.Name, d.name, vp, r.raw, l.raw)
 			}
-			if k := leafKey(vp.place); vp.whole() {
-				if asRecorded, ok = asRecorded.putBack(vp.place, r); !ok {
-					return nil, nil
+			// A read of the application's clock a variable also binds or uses
+			// keeps the call's own live value so fitsRecording (strictDiff)
+			// checks it against this call's clock window, while liveAt records
+			// it for holdVariables (parity with Mongo's variable pass).
+			if !clock {
+				if k := leafKey(vp.place); vp.whole() {
+					if asRecorded, ok = asRecorded.putBack(vp.place, r); !ok {
+						return nil, nil
+					}
+				} else {
+					if wordsAt[k] == nil {
+						wordLeaves = append(wordLeaves, k)
+					}
+					wordsAt[k] = append(wordsAt[k], wordBack{vp: vp, name: d.name, put: variables.WordPut{At: vp.at, From: l.value, To: r.value}})
 				}
-			} else {
-				if wordsAt[k] == nil {
-					wordLeaves = append(wordLeaves, k)
-				}
-				wordsAt[k] = append(wordsAt[k], wordBack{vp: vp, name: d.name, put: variables.WordPut{At: vp.at, From: l.value, To: r.value}})
 			}
 			liveAt[vp.key()] = l
 			if leaf, ok := learn.LeafPath(vp.place.String()); ok {
@@ -910,7 +916,7 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 	// keploy.yml's entry with patterns names is left as the call sent it:
 	// those patterns decide it in the comparison below, and no noise
 	// learned there excuses a value they refuse.
-	user := h.newStrictNoise(headerNoise, userBodyNoise, urlNoise)
+	user := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise)
 	user.declaredRules = rules
 	for k := range m.Spec.ReqBodyNoise {
 		raw, ok := learn.VarPlace(learn.Leaf{Path: k}, jsonBody)
@@ -1438,6 +1444,58 @@ func (h *HTTP) fullRoundVariables(ctx context.Context, input *req, mockDb integr
 	}
 }
 
+// preferLatestStartupBootVarHits applies the same latest-boot startup ordering
+// as preferLatestStartupBoot to variable-pass hits so variable-bearing startup
+// recordings from a later boot beat earlier-boot failures across lifetimes and
+// tiers, while keeping owned open-test recordings first and post-cutoff session
+// recordings in the tail. Zero-allocation fast path when no non-owned startup
+// hit carries a non-zero boot epoch.
+func preferLatestStartupBootVarHits(hits []*varHit, own func(*models.Mock) bool, startupCutoff time.Time) []*varHit {
+	if len(hits) <= 1 {
+		return hits
+	}
+	hasMultiBoot := false
+	for _, h := range hits {
+		if own != nil && own(h.mock) {
+			continue
+		}
+		if isStartupBootCandidate(h.mock, startupCutoff) && models.BootEpochOf(h.mock) > 0 {
+			hasMultiBoot = true
+			break
+		}
+	}
+	if !hasMultiBoot {
+		return hits
+	}
+	out := make([]*varHit, len(hits))
+	copy(out, hits)
+	sort.SliceStable(out, func(i, j int) bool {
+		mi, mj := out[i].mock, out[j].mock
+		ownI := own != nil && own(mi)
+		ownJ := own != nil && own(mj)
+		if ownI != ownJ {
+			return ownI
+		}
+		if ownI {
+			return false
+		}
+		preI := isStartupBootCandidate(mi, startupCutoff)
+		preJ := isStartupBootCandidate(mj, startupCutoff)
+		if preI != preJ {
+			return preI
+		}
+		if !preI {
+			return false
+		}
+		ei, ej := models.BootEpochOf(mi), models.BootEpochOf(mj)
+		if ei != ej {
+			return ei > ej
+		}
+		return false
+	})
+	return out
+}
+
 // pickHit chooses the hit that answers: the first of hits, and among the
 // reusable (ConsumeCursorSaturate) recordings of this call whose variables
 // hold, the first in record order not yet served, else the last (a call past
@@ -1455,6 +1513,7 @@ func (h *HTTP) fullRoundVariables(ctx context.Context, input *req, mockDb integr
 // non-nil, is then the call's miss. commit marks the answer served once the
 // call is answered (nil when no mark applies).
 func (h *HTTP) pickHit(hits []*varHit, own func(*models.Mock) bool, mockDb integrations.MockMemDb, statefulMocks bool, member func(*models.Mock) bool) (*varHit, func(), *answeredSequence) {
+	hits = preferLatestStartupBootVarHits(hits, own, integrations.StartupCutoffOf(mockDb))
 	first := hits[0]
 	if !statefulMocks || first.mock.TestModeInfo.Consume != models.ConsumeCursorSaturate {
 		return first, nil, nil
@@ -2013,7 +2072,7 @@ func (h *HTTP) exactOnly(ctx context.Context, input *req, pool []*models.Mock, m
 	if len(pool) == 0 {
 		return nil, false, false, nil
 	}
-	served, _, retry, err := h.strictServe(ctx, input, pool, pool, mockDb, h.newStrictNoise(headerNoise, userBodyNoise, urlNoise).withSources(mockDb), statefulMocks)
+	served, _, retry, err := h.strictServe(ctx, input, pool, pool, mockDb, h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb), statefulMocks)
 	if err != nil || retry || served == nil {
 		return nil, false, retry, err
 	}

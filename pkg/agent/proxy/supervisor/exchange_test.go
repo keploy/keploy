@@ -546,3 +546,30 @@ func TestASessionStaysInThe640ByteSizeClass(t *testing.T) {
 		t.Fatalf("a Session is %d B, past the 640 B size class: each connection's takes 704 B", n)
 	}
 }
+
+func TestSessionCaptureLossAndLosslessRelayBits(t *testing.T) {
+	var nilSess *Session
+	nilSess.MarkCaptureLoss()
+	nilSess.MarkLosslessRelay()
+	if nilSess.HasCaptureLoss() || nilSess.IsLosslessRelay() {
+		t.Fatal("nil session reported capture loss or lossless relay")
+	}
+
+	s := &Session{}
+	if s.HasCaptureLoss() || s.IsLosslessRelay() {
+		t.Fatal("fresh session reported loss or lossless relay")
+	}
+	s.MarkPeerEnded(fakeconn.FromClient, true)
+	s.MarkEndedWithConnection(fakeconn.FromDest)
+	s.MarkLosslessRelay()
+	if !s.IsLosslessRelay() || s.HasCaptureLoss() {
+		t.Fatalf("after MarkLosslessRelay: lossless=%v loss=%v, want true/false", s.IsLosslessRelay(), s.HasCaptureLoss())
+	}
+	s.MarkCaptureLoss()
+	if !s.IsLosslessRelay() || !s.HasCaptureLoss() {
+		t.Fatalf("after MarkCaptureLoss: lossless=%v loss=%v, want true/true", s.IsLosslessRelay(), s.HasCaptureLoss())
+	}
+	if s.PeerEnded(fakeconn.FromClient) != PeerReset || !s.EndedWithConnection(fakeconn.FromDest) {
+		t.Fatalf("peerEnds bits disturbed: peer=%v endedWith=%v", s.PeerEnded(fakeconn.FromClient), s.EndedWithConnection(fakeconn.FromDest))
+	}
+}

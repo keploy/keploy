@@ -136,6 +136,7 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	if err != nil {
 		return hit, err
 	}
+	schemaMatched = preferLatestStartupBoot(schemaMatched, own, integrations.StartupCutoffOf(mockDb))
 	best := h.byteEqualBody(input.body, schemaMatched)
 	if best == nil {
 		return hit, nil
@@ -155,7 +156,7 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	if !claimed {
 		return hit, nil
 	}
-	recordServedAbsentExcusedForHTTP(mockDb, best, input.header, headerNoise, false)
+	recordServedAbsentExcusedForHTTP(ctx, mockDb, best, input, headerNoise, false)
 	if commitCursor != nil {
 		commitCursor()
 	}

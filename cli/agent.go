@@ -219,6 +219,32 @@ var agentPreBindsProxyPorts = func(isDocker bool) bool {
 	return !isDocker && runtime.GOOS != "linux"
 }
 
+// agentPreBindSkip lets a downstream build (such as native Windows passive
+// record mode) decide at PreRunE time whether the agent skips pre-binding
+// proxy and DNS sockets altogether. Guarded by agentPreBindSkipMu so tests
+// and startup registration remain race-free.
+var (
+	agentPreBindSkipMu sync.RWMutex
+	agentPreBindSkip   func(cmd *cobra.Command) bool
+)
+
+// RegisterAgentPreBindSkip registers a predicate consulted by `keploy agent`
+// before pre-binding its proxy and DNS sockets on non-Linux hosts. When fn
+// returns true, neither the proxy TCP listener nor the UDP/TCP DNS sockets are
+// pre-bound. Passing nil clears any previously registered predicate.
+func RegisterAgentPreBindSkip(fn func(cmd *cobra.Command) bool) {
+	agentPreBindSkipMu.Lock()
+	agentPreBindSkip = fn
+	agentPreBindSkipMu.Unlock()
+}
+
+func shouldSkipAgentPreBind(cmd *cobra.Command) bool {
+	agentPreBindSkipMu.RLock()
+	fn := agentPreBindSkip
+	agentPreBindSkipMu.RUnlock()
+	return fn != nil && fn(cmd)
+}
+
 // readYAMLAgentPorts reads proxyPort and dnsPort, for a hand-run `keploy
 // agent` that omitted --proxy-port or --dns-port, from the config the CLI
 // reads in PreProcessFlags, so PreBindPorts binds the configured ports rather
@@ -275,7 +301,7 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 			return nil
 		}
 		isDocker, _ := cmd.Flags().GetBool("is-docker")
-		if !agentPreBindsProxyPorts(isDocker) || isDaemonSetAgent() || coreAgent.EbpfProxyPortOverride != 0 {
+		if !agentPreBindsProxyPorts(isDocker) || isDaemonSetAgent() || coreAgent.EbpfProxyPortOverride != 0 || shouldSkipAgentPreBind(cmd) {
 			return nil
 		}
 		proxyChanged := cmd.Flags().Changed("proxy-port")

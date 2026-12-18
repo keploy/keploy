@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+	"unsafe"
 
 	"go.keploy.io/server/v3/pkg"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
@@ -371,5 +372,107 @@ func TestCaptureAndCaptureGRPC_InvertedStillSweepStaleMocks(t *testing.T) {
 	CaptureGRPC(ctxGRPC, zap.NewNop(), make(chan *models.TestCase, 1), stream, 9090, true, false, models.IncomingOptions{})
 	if _, _, _, buf := mgrGRPC.GetDropStats(); buf != 0 {
 		t.Fatalf("gRPC buffer size after inverted CaptureGRPC = %d, want 0 (stale mock must be swept)", buf)
+	}
+}
+
+// makeWallInvertedMonoOrderedPair builds two time.Time values with Go monotonic
+// readings where monotonic order proves resp is monoDelta after req, while wall
+// time stepped backwards by 1 second (modeling an NTP/VM wall-clock step or
+// Go's separate wall/monotonic reads across goroutines).
+func makeWallInvertedMonoOrderedPair(t *testing.T, base time.Time, monoDelta time.Duration) (reqT, respT time.Time) {
+	t.Helper()
+	type goTimeLayout struct {
+		wall uint64
+		ext  int64
+		loc  *time.Location
+	}
+	const hasMonotonic = 1 << 63
+	const wallSecShift = 30
+	reqT = base
+	respT = base.Add(monoDelta)
+	rp := (*goTimeLayout)(unsafe.Pointer(&respT))
+	if rp.wall&hasMonotonic == 0 {
+		t.Fatalf("setup invalid: base time %v has no monotonic reading", base)
+	}
+	rp.wall -= 1 << wallSecShift
+	if respT.Before(reqT) || respT.Sub(reqT) != monoDelta {
+		t.Fatalf("setup invalid: monotonic order must hold (before=%v sub=%v want=%v)", respT.Before(reqT), respT.Sub(reqT), monoDelta)
+	}
+	if !models.IsInvertedWindow(reqT, respT) {
+		t.Fatalf("setup invalid: wall-clock IsInvertedWindow must be true (req=%v resp=%v)", reqT, respT)
+	}
+	return reqT, respT
+}
+
+// A complete HTTP exchange whose monotonic timestamps prove resp >= req must
+// never be dropped when the OS wall clock stepped backwards between readings.
+func TestCapture_WallInvertedMonoOrderedNeverDrops(t *testing.T) {
+	req, res := makeWallInvertedMonoOrderedPair(t, time.Now().Add(-time.Second), 20*time.Millisecond)
+	mgr, _, maps, caused, _ := invertedManager(t, req)
+	w := mgr.OpenWindow(req, nil)
+	tcChan := make(chan *models.TestCase, 1)
+	ctx := syncMock.WithWindow(syncMock.NewContext(context.Background(), mgr), w)
+
+	Capture(ctx, zap.NewNop(), tcChan, httptest.NewRequest(http.MethodGet, "http://app.local/mono-ordered", nil), windowResp(), req, res, models.IncomingOptions{}, true, true, 8080)
+
+	var tc *models.TestCase
+	select {
+	case tc = <-tcChan:
+	default:
+		t.Fatal("Capture dropped a monotonically-ordered HTTP exchange due to wall-clock step")
+	}
+	if models.IsInvertedWindow(tc.HTTPReq.Timestamp, tc.HTTPResp.Timestamp) {
+		t.Fatalf("captured TC has wall-inverted window: req=%v resp=%v", tc.HTTPReq.Timestamp, tc.HTTPResp.Timestamp)
+	}
+	if got := tc.HTTPResp.Timestamp.Sub(tc.HTTPReq.Timestamp); got != 20*time.Millisecond {
+		t.Fatalf("captured TC elapsed = %v, want 20ms", got)
+	}
+	if got := invertedMapping(t, maps, tc.Name); len(got) != 1 || got[0] != caused.Name {
+		t.Fatalf("mapped %v, want [%s]", got, caused.Name)
+	}
+	if n := mgr.InvertedTestCases(); n != 0 {
+		t.Fatalf("InvertedTestCases = %d, want 0", n)
+	}
+}
+
+// A complete gRPC call whose monotonic timestamps prove resp >= req must never
+// be dropped when the OS wall clock stepped backwards between readings.
+func TestCaptureGRPC_WallInvertedMonoOrderedNeverDrops(t *testing.T) {
+	origHook := GRPCCaptureHook
+	GRPCCaptureHook = nil
+	defer func() { GRPCCaptureHook = origHook }()
+
+	req, res := makeWallInvertedMonoOrderedPair(t, time.Now().Add(-time.Second), 20*time.Millisecond)
+	mgr, _, maps, caused, _ := invertedManager(t, req)
+	w := mgr.OpenWindow(req, nil)
+	tcChan := make(chan *models.TestCase, 1)
+	ctx := syncMock.WithWindow(syncMock.NewContext(context.Background(), mgr), w)
+	stream := &pkg.HTTP2Stream{
+		GRPCReq: &models.GrpcReq{
+			Timestamp: req,
+			Headers:   models.GrpcHeaders{PseudoHeaders: map[string]string{":path": "/orders.OrderService/MonoOrdered"}},
+		},
+		GRPCResp: &models.GrpcResp{Timestamp: res},
+	}
+
+	CaptureGRPC(ctx, zap.NewNop(), tcChan, stream, 9090, true, true, models.IncomingOptions{})
+
+	var tc *models.TestCase
+	select {
+	case tc = <-tcChan:
+	default:
+		t.Fatal("CaptureGRPC dropped a monotonically-ordered gRPC call due to wall-clock step")
+	}
+	if models.IsInvertedWindow(tc.GrpcReq.Timestamp, tc.GrpcResp.Timestamp) {
+		t.Fatalf("captured gRPC TC has wall-inverted window: req=%v resp=%v", tc.GrpcReq.Timestamp, tc.GrpcResp.Timestamp)
+	}
+	if got := tc.GrpcResp.Timestamp.Sub(tc.GrpcReq.Timestamp); got != 20*time.Millisecond {
+		t.Fatalf("captured gRPC TC elapsed = %v, want 20ms", got)
+	}
+	if got := invertedMapping(t, maps, tc.Name); len(got) != 1 || got[0] != caused.Name {
+		t.Fatalf("mapped %v, want [%s]", got, caused.Name)
+	}
+	if n := mgr.InvertedTestCases(); n != 0 {
+		t.Fatalf("InvertedTestCases = %d, want 0", n)
 	}
 }

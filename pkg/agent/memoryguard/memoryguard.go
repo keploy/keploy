@@ -361,12 +361,27 @@ func (g *guard) cgroup() (cgroupSample, error) {
 	return readCgroupSample(g.memoryCurrentPath, g.limitPath)
 }
 
+// setMemoryLimitFn is debug.SetMemoryLimit in production; unit tests may swap
+// it temporarily to assert install-then-bump ordering across all guard paths.
+var setMemoryLimitFn = debug.SetMemoryLimit
+
+// installMemoryLimitDirect is the single production GOMEMLIMIT writer in this
+// package: it installs b and increments memoryLimitGen strictly afterwards so
+// Start, applySoftLimit/sample re-fits, and run shutdown restore all preserve
+// post-install ordering through one helper by construction.
+func installMemoryLimitDirect(b int64) int64 {
+	prev := setMemoryLimitFn(b)
+	memoryLimitGen.Add(1)
+	return prev
+}
+
 func (g *guard) installMemoryLimit(b int64) {
 	if g.setMemoryLimit != nil {
 		g.setMemoryLimit(b)
+		memoryLimitGen.Add(1)
 		return
 	}
-	debug.SetMemoryLimit(b)
+	installMemoryLimitDirect(b)
 }
 
 func (g *guard) goMemory() goMemory {
@@ -411,6 +426,21 @@ func LimitBytes(limitMB uint64) (int64, error) {
 // goMemoryBudget is GoMemoryBudget's figure, as the guard's last sample (or
 // Start) found it; 0 while no guard runs.
 var goMemoryBudget atomic.Int64
+
+// memoryLimitGen increments after every debug.SetMemoryLimit call performed by
+// the guard so hot paths can detect GOMEMLIMIT changes with one atomic load.
+var memoryLimitGen atomic.Uint64
+
+// guardDone holds the done channel of the most recently started guard's run
+// goroutine (closed after g.run and all of its defers return) so package tests
+// can synchronize on shutdown without relying on GoMemoryBudget() != 0.
+var guardDone atomic.Pointer[chan struct{}]
+
+// MemoryLimitGeneration returns a monotonically increasing generation counter
+// bumped after each GOMEMLIMIT install or restore by the memory guard.
+func MemoryLimitGeneration() uint64 {
+	return memoryLimitGen.Load()
+}
 
 // GoMemoryBudget returns the Go memory budget the guard holds the agent to:
 // 90% of its memory budget (--memory-limit, or the container's limit where
@@ -457,6 +487,17 @@ func SetGoMemoryBudgetForTest(b int64) (restore func()) {
 	return func() { goMemoryBudget.Store(was) }
 }
 
+// SetMemoryLimitForTest installs b via debug.SetMemoryLimit and advances
+// MemoryLimitGeneration as an in-flight guard re-fit does (without changing
+// GoMemoryBudget), returning a restore func that puts the previous GOMEMLIMIT
+// back and advances the generation again. Tests only.
+func SetMemoryLimitForTest(b int64) (restore func()) {
+	prev := installMemoryLimitDirect(b)
+	return func() {
+		installMemoryLimitDirect(prev)
+	}
+}
+
 // Start enables the memory guard when a Docker agent is running with a limit.
 func Start(ctx context.Context, logger *zap.Logger, isDocker bool, memoryLimitMB uint64) error {
 	resetAllPressure()
@@ -492,7 +533,7 @@ func Start(ctx context.Context, logger *zap.Logger, isDocker bool, memoryLimitMB
 	if goMemLimit < minGoMemLimitBytes {
 		goMemLimit = minGoMemLimitBytes
 	}
-	prevMemLimit := debug.SetMemoryLimit(goMemLimit)
+	prevMemLimit := installMemoryLimitDirect(goMemLimit)
 
 	g := &guard{
 		logger:            logger,
@@ -511,14 +552,19 @@ func Start(ctx context.Context, logger *zap.Logger, isDocker bool, memoryLimitMB
 		zap.String("memory_current_path", g.memoryCurrentPath))
 	g.sampleSoftLimit()
 
-	go g.run(ctx)
+	done := make(chan struct{})
+	guardDone.Store(&done)
+	go func() {
+		defer close(done)
+		g.run(ctx)
+	}()
 	return nil
 }
 
 func (g *guard) run(ctx context.Context) {
 	defer goMemoryBudget.Store(0)
 	defer g.resetPressure()
-	defer debug.SetMemoryLimit(g.prevMemLimit)
+	defer installMemoryLimitDirect(g.prevMemLimit)
 
 	wait := g.wait
 	if wait == nil {

@@ -97,6 +97,13 @@ func (w *packetWalk) anchor() {
 	w.on, w.hdrN, w.rest = true, 0, 0
 }
 
+// midPacket reports whether an anchored walk stands inside a packet's header
+// or payload. An unanchored walk (!w.on, such as before the first answer on a
+// mid-connection join) is NOT mid-packet framing loss.
+func (w *packetWalk) midPacket() bool {
+	return w.on && (w.hdrN != 0 || w.rest != 0)
+}
+
 // mark says the server's next bytes start the answer to a command the client
 // sent, which starts at sequence id start: a new exchange.
 func (w *packetWalk) mark(start byte) {

@@ -52,8 +52,18 @@ type ClientMockStorage struct {
 	// unfilteredDisk (non-nil on the streaming path under strict residency or
 	// when UnfilteredCount exceeds unfilteredResidentLimit) holds the unfiltered
 	// (config/session/connection) pool in a DiskMocks store with bounded
-	// resident memory and lazy HTTP response spilling.
+	// resident memory and lazy HTTP/Mongo response spilling.
 	unfilteredDisk *proxyPkg.DiskMocks
+	// decodedUnf caches a single decoded immutable snapshot of unfilteredDisk
+	// for retain-off stagings (BaseTime, mode switches) when keptGen is
+	// unchanged and neither replaced nor promotedToSession is non-empty.
+	// Callers MUST pass unfOwned=false to FilterConfigMocks*NoDeepCopy so
+	// per-test IsFiltered/consume/hydrate writes land on fresh ShallowCopies
+	// and never mutate the cached snapshot.
+	decodedUnfMu    sync.Mutex
+	decodedUnfGen   uint64
+	decodedUnf      []*models.Mock
+	decodedUnfLoads atomic.Int64
 	// id uniquely identifies this published storage generation; keptGen bumps
 	// whenever loadKeptLearning updates stored mocks or disk onLoad hooks.
 	id      uint64
@@ -115,6 +125,7 @@ type Agent struct {
 	stagedUnfMu   sync.Mutex
 	stagedUnf     stagedUnfilteredState
 	stagedStartup stagedStartupState
+	pass2Win      pass2WindowState
 	Ip            string
 
 	// stagingMu guards active staged batched storemocks uploads (storemocks_staged.go).
@@ -123,11 +134,9 @@ type Agent struct {
 	lastCommittedStagingID string
 	stagingTTL             time.Duration // 0 uses defaultStoreMocksStageTTL
 
-	// strictLogOnce de-dupes the "strict mock window enabled" Info log
-	// so it fires at most once per agent process instead of once per
-	// test. Operators searching agent logs for strict-mode activity
-	// still find a hit; they just don't get swamped by one line per
-	// test on large suites.
+	// strictLogOnce keeps the Debug "strict mock-window containment is on"
+	// line to once per agent process instead of once per test, so a
+	// --debug log of a large suite is not swamped by it.
 	strictLogOnce sync.Once
 
 	// setupCtx is the Setup-scoped context captured during Setup().
@@ -1142,13 +1151,17 @@ func (a *Agent) BoundProxyPorts() (proxyPort, dnsPort uint32) {
 	if a == nil || a.config == nil {
 		return 0, 0
 	}
-	proxyPort = a.config.Agent.ProxyPort
-	if proxyPort == 0 {
-		proxyPort = a.config.ProxyPort
+	if !coreAgent.SkipProxyListener {
+		proxyPort = a.config.Agent.ProxyPort
+		if proxyPort == 0 {
+			proxyPort = a.config.ProxyPort
+		}
 	}
-	dnsPort = a.config.Agent.DnsPort
-	if dnsPort == 0 {
-		dnsPort = a.config.DNSPort
+	if !coreAgent.IsObserveOnly() {
+		dnsPort = a.config.Agent.DnsPort
+		if dnsPort == 0 {
+			dnsPort = a.config.DNSPort
+		}
 	}
 	return proxyPort, dnsPort
 }
@@ -1540,6 +1553,9 @@ func (a *Agent) finalizeClientMocks(ctx context.Context, storage *ClientMockStor
 				_ = ps.diskMocks.Close()
 			}
 			if ps.unfilteredDisk != nil && ps.unfilteredDisk != storage.unfilteredDisk {
+				ps.decodedUnfMu.Lock()
+				ps.decodedUnf = nil
+				ps.decodedUnfMu.Unlock()
 				_ = ps.unfilteredDisk.Close()
 			}
 		}
@@ -1670,7 +1686,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	resBudget := proxyPkg.ResolveMockMemoryBudget(a.logger)
 	var disk *proxyPkg.DiskMocks
 	if pkg.IsStrictMockWindow(a.config != nil && a.config.Test.StrictMockWindow) || a.stagesMockReplay() {
-		d, diskErr := proxyPkg.NewDiskMocks(a.logger)
+		d, diskErr := proxyPkg.NewDiskMocksWithBudget(a.logger, diskStoreMemBudgetBytes(resBudget))
 		if diskErr != nil {
 			a.logger.Warn("on-disk mock store unavailable; keeping per-test mocks resident", zap.Error(diskErr))
 		} else {
@@ -1686,7 +1702,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	// exceeds unfilteredResidentLimit, so large unfiltered corpora never stay
 	// decoded in storage.unfiltered forever.
 	var unfilteredDisk *proxyPkg.DiskMocks
-	if header.UnfilteredCount > 0 && (disk != nil || header.UnfilteredCount > unfilteredResidentLimit) {
+	if header.UnfilteredCount > 0 && (disk != nil || header.UnfilteredCount > unfilteredResidentLimit || int64(header.UnfilteredCount)*3072 > resBudget.BudgetBytes) {
 		unfMemCap := int64(unfilteredDiskBudgetBytes)
 		if scaled := resBudget.BudgetBytes / 16; scaled > 0 && scaled < unfMemCap {
 			unfMemCap = scaled
@@ -1696,6 +1712,8 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 			a.logger.Warn("on-disk unfiltered mock store unavailable; keeping unfiltered mocks resident", zap.Error(udErr))
 		} else {
 			ud.SetIndexBudget(resBudget.IndexBudgetBytes)
+			ud.SetSortByReqTime()
+			ud.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
 			unfilteredDisk = ud
 		}
 	}
@@ -1932,6 +1950,27 @@ func (s *ClientMockStorage) noteRefused(mock *models.Mock) {
 	s.refused[mock.Name] = !mock.OutsideTestScopes()
 }
 
+// loadUnfilteredSnapshot decodes unfilteredDisk once per keptGen so retain-off
+// stagings (BaseTime, mode switches) with no replacements or lax promotions do
+// not re-read and re-decode the full on-disk unfiltered store on every test.
+// Callers MUST pass unfOwned=false to FilterConfigMocks*NoDeepCopy so the
+// cached slice stays immutable across tests.
+func (s *ClientMockStorage) loadUnfilteredSnapshot(keptGen uint64, unfDisk *proxyPkg.DiskMocks) ([]*models.Mock, error) {
+	s.decodedUnfMu.Lock()
+	defer s.decodedUnfMu.Unlock()
+	if s.decodedUnf != nil && s.decodedUnfGen == keptGen {
+		return s.decodedUnf, nil
+	}
+	loaded, err := unfDisk.LoadAll()
+	if err != nil {
+		return nil, err
+	}
+	s.decodedUnf = loaded
+	s.decodedUnfGen = keptGen
+	s.decodedUnfLoads.Add(1)
+	return loaded, nil
+}
+
 // maxStreamPresize bounds the slice capacity pre-allocated from a /storemocks
 // header's client-provided counts, so a malformed header can't trigger a huge
 // upfront allocation (CodeQL: untrusted allocation size). Real pools are far
@@ -1965,6 +2004,18 @@ type stagedStartupState struct {
 	consumedRewinds  uint64
 }
 
+type pass2WindowState struct {
+	valid     bool
+	storageID uint64
+	keptGen   uint64
+	loadGen   uint64
+	win       *proxyPkg.UnfilteredWindow
+}
+
+type unfilteredWindowSetter interface {
+	SetUnfilteredWindow(w *proxyPkg.UnfilteredWindow) error
+}
+
 type stageRetainPlan struct {
 	retainUnfiltered        bool
 	retainMappingUnfiltered bool
@@ -1977,7 +2028,47 @@ func (a *Agent) invalidateStagedUnfiltered() {
 	a.stagedUnfMu.Lock()
 	a.stagedUnf = stagedUnfilteredState{}
 	a.stagedStartup = stagedStartupState{}
+	hadWin := a.pass2Win.valid
+	a.pass2Win = pass2WindowState{}
 	a.stagedUnfMu.Unlock()
+	if hadWin {
+		if ws, ok := a.Proxy.(unfilteredWindowSetter); ok {
+			_ = ws.SetUnfilteredWindow(nil)
+		}
+	}
+}
+
+func (a *Agent) getPass2Window(storageID, keptGen, loadGen uint64) *proxyPkg.UnfilteredWindow {
+	a.stagedUnfMu.Lock()
+	defer a.stagedUnfMu.Unlock()
+	if a.pass2Win.valid && a.pass2Win.storageID == storageID && a.pass2Win.keptGen == keptGen && a.pass2Win.loadGen == loadGen {
+		return a.pass2Win.win
+	}
+	return nil
+}
+
+func (a *Agent) setPass2Window(storageID, keptGen, loadGen uint64, w *proxyPkg.UnfilteredWindow) {
+	a.stagedUnfMu.Lock()
+	a.pass2Win = pass2WindowState{
+		valid:     w != nil,
+		storageID: storageID,
+		keptGen:   keptGen,
+		loadGen:   loadGen,
+		win:       w,
+	}
+	a.stagedUnfMu.Unlock()
+}
+
+func (a *Agent) clearPass2WindowIfSet() {
+	a.stagedUnfMu.Lock()
+	had := a.pass2Win.valid
+	a.pass2Win = pass2WindowState{}
+	a.stagedUnfMu.Unlock()
+	if had {
+		if ws, ok := a.Proxy.(unfilteredWindowSetter); ok {
+			_ = ws.SetUnfilteredWindow(nil)
+		}
+	}
 }
 
 func (a *Agent) setStagedUnfiltered(s stagedUnfilteredState) {
@@ -2720,10 +2811,19 @@ func (a *Agent) UpdateMockParams(ctx context.Context, params models.MockFilterPa
 	return a.stageMocks(ctx, params, nil, nil)
 }
 
-// setOpenTestAbsentHeaders atomically replaces the active open-test absent
-// agent-header excusal sets (propagated, hop-minted, and minted agent keys) on
-// the proxy's mock manager. Passing all nil clears the active sets.
-func (a *Agent) setOpenTestAbsentHeaders(propagated, hopMinted map[string]string, mintedKeys []string) {
+// setOpenTestAbsentHeaders atomically replaces the open test ID, all three
+// Rule 1 absent agent-header sets, per-test ExcusedAbsentHeaderNames, and
+// TolerateAbsentHeaderKeys on the proxy's mock manager. Passing empty testID,
+// all nil, and tolerateAbsentKeys=false clears the active snapshot.
+func (a *Agent) setOpenTestAbsentHeaders(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool) {
+	if s, ok := a.Proxy.(coreAgent.AbsentHeaderKeysToleratorSetter); ok {
+		s.SetOpenTestAbsentHeaderRules(testID, propagated, hopMinted, mintedKeys, excusedNames, tolerateAbsentKeys)
+		return
+	}
+	if s, ok := a.Proxy.(coreAgent.AbsentHeaderNamesSetter); ok {
+		s.SetOpenTestAbsentHeaderNames(testID, propagated, hopMinted, mintedKeys, excusedNames)
+		return
+	}
 	if s, ok := a.Proxy.(coreAgent.AbsentAgentHeadersSetter); ok {
 		s.SetOpenTestAbsentAgentHeaders(propagated, hopMinted, mintedKeys)
 		return
@@ -2731,6 +2831,29 @@ func (a *Agent) setOpenTestAbsentHeaders(propagated, hopMinted map[string]string
 	if s, ok := a.Proxy.(coreAgent.AbsentPropagatedHeadersSetter); ok {
 		s.SetOpenTestAbsentPropagated(propagated)
 	}
+}
+
+// openTestIDOf resolves the test ID for a test-opening MockFilterParams.
+func openTestIDOf(params models.MockFilterParams) string {
+	if params.OpenTestID != "" {
+		return params.OpenTestID
+	}
+	if params.Exact != nil && params.Exact.Test != "" {
+		return params.Exact.Test
+	}
+	if params.TestRequest != nil && params.TestRequest.Test != "" {
+		return params.TestRequest.Test
+	}
+	return ""
+}
+
+// DrainExcusedAbsentHeaderNames returns and clears the absent-header-name
+// excusals recorded for testID on the proxy's mock manager.
+func (a *Agent) DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader {
+	if r, ok := a.Proxy.(coreAgent.ExcusedAbsentHeaderNamesReader); ok {
+		return r.DrainExcusedAbsentHeaderNames(testID)
+	}
+	return nil
 }
 
 // opening is a test's variables, begun as the mock filter that opens the test
@@ -2807,7 +2930,7 @@ func (a *Agent) OpenTestCase(ctx context.Context, params models.MockFilterParams
 // with it the per-test mocks named alsoLoad that the on-disk store holds,
 // whatever params' own load reads (mocksForParams). With open, the staging
 // opens a test, whose variables begin with it (OpenTestCase).
-func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, alsoLoad []string, open *opening) error {
+func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, alsoLoad []string, open *opening) (retErr error) {
 	stageStart := time.Now()
 	var activeStorage *ClientMockStorage
 	if v, ok := a.clientMocks.Load(uint64(0)); ok {
@@ -2853,12 +2976,29 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 	// ranges one staging's trees and source, the last set's until then.
 	a.readKindFromDisk()
 
-	// Every accepted filter call replaces the active absent agent-header sets:
-	// a test-opening call installs all three atomically, and staging clears them.
+	// Clear any previous test's absent agent-header rules and tolerance BEFORE
+	// swapping the test window so no in-flight call on the outgoing window can
+	// observe the incoming test's tolerance. On a test-opening call, install
+	// the new rules only after the new window is live and staging succeeded.
+	a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
 	if params.BeginsTestVariables() {
-		a.setOpenTestAbsentHeaders(params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys)
-	} else {
-		a.setOpenTestAbsentHeaders(nil, nil, nil)
+		defer func() {
+			if retErr == nil {
+				a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, params.TolerateAbsentHeaderKeys)
+			}
+		}()
+	}
+	if params.StagesSet() || params.ExactStaging {
+		if ew, ok := a.Proxy.(coreAgent.ExplicitWorkerStartupSetter); ok {
+			var explicit []string
+			if n := len(params.BackgroundMocks) + len(params.StartupMocks) + len(params.WorkerRuleMocks); n > 0 {
+				explicit = make([]string, 0, n)
+				explicit = append(explicit, params.BackgroundMocks...)
+				explicit = append(explicit, params.StartupMocks...)
+				explicit = append(explicit, params.WorkerRuleMocks...)
+			}
+			ew.SetExplicitWorkerStartupMocks(explicit)
+		}
 	}
 
 	// Atomically update mocks AND the active test window when the proxy
@@ -3090,38 +3230,30 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 		zap.Int("mockMappingCount", len(params.MockMapping)),
 		zap.Bool("strictMockWindow", params.StrictMockWindow))
 
-	// Strict mock-window is OPT-IN via either the per-call flag
-	// (params.StrictMockWindow) or the process-wide KEPLOY_STRICT_MOCK_WINDOW
-	// env override. Surface the EFFECTIVE state so operators searching
-	// agent logs for "strict mock window enabled" find hits regardless of
-	// which route they used — previously the log fired only on the per-call
-	// flag, making env-only opt-ins invisible.
+	// Strict mock-window comes from the per-call flag (params.StrictMockWindow,
+	// test.strictMockWindow, on by default) or this process's
+	// KEPLOY_STRICT_MOCK_WINDOW env override. Log the EFFECTIVE state, so a
+	// --debug log shows strict mode whichever route turned it on.
 	//
 	// keploy mock replay's own staging (params.ExactStaging) is no user's
-	// strict window: the notice, about keploy test's per-test windows, is
-	// not printed for it.
+	// strict window: neither Debug line, both about keploy test's per-test
+	// windows, is logged for it.
 	if strictEnabled := pkg.IsStrictMockWindow(params.StrictMockWindow); strictEnabled && !params.ExactStaging {
-		// Fire the activation message at most once per agent process
-		// (sync.Once). Info (project logging policy disallows Warn for
-		// expected-default state); the escape-hatch names are embedded
-		// inline so operators hitting unexpected "missing mock" errors
-		// after an upgrade can opt out without digging through docs.
-		// Per-test diagnostics drop to Debug.
+		// Strict is the default, so this is the normal state of every
+		// keploy test run, not something to act on: it is logged at Debug,
+		// once per agent process (sync.Once). An INFO paragraph here printed
+		// on every run, passing ones included, and sent readers of the
+		// output after missing mocks that were not there (keploy/enterprise
+		// #3683). test.strictMockWindow: false is the opt-out that reaches
+		// every agent: it travels in these params, while the env var does
+		// not reach an agent started through sudo.
 		a.strictLogOnce.Do(func() {
-			a.logger.Info(
-				"strict mock-window containment is ACTIVE for this session — per-test mocks whose request "+
-					"timestamp falls outside the outer test window will be dropped rather than promoted "+
-					"across tests. If your replays start reporting missing mocks after an upgrade, this "+
-					"is likely why. To opt out: set KEPLOY_STRICT_MOCK_WINDOW=0 in the environment, OR "+
-					"test.strictMockWindow: false in keploy.yaml. A recording whose recorder stated each "+
-					"mock's lifetime (spec.metadata.lifetime) serves each test its own calls in every mode: "+
-					"declare an HTTP call every test may make in keploy.yaml (sessionCalls), or record the "+
-					"test set again.",
+			a.logger.Debug("strict mock-window containment is on",
 				zap.Bool("viaPerCallFlag", params.StrictMockWindow),
 				zap.Bool("viaEnvOverride", !params.StrictMockWindow && strictEnabled),
-				zap.String("escape_hatch_env", "KEPLOY_STRICT_MOCK_WINDOW=0"),
-				zap.String("escape_hatch_config", "test.strictMockWindow: false"))
+				zap.String("opt_out_config", "test.strictMockWindow: false"))
 		})
+		// Enterprise CI (python-postgres-tls) greps this line: keep its text.
 		a.logger.Debug("strict mock window active for test",
 			zap.Time("windowStart", params.AfterTime),
 			zap.Time("windowEnd", params.BeforeTime))
@@ -3277,101 +3409,167 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	if storage.metrics != nil && unfDisk != nil {
 		storage.metrics.logAboveBudgetOnce(a.logger, storage)
 	}
+
+	// Pass-2 bounded unfiltered windowing: engages on Pass-2 mapping sessions
+	// (params.UseMappingBased) for BaseTime, mapped, and unmapped timestamp-mode
+	// tests alike when unfilteredDisk's estimated decoded footprint exceeds the
+	// resolved residency budget B and KEPLOY_MOCK_WINDOW=off is not set.
+	// Keeping the window engaged on unmapped Pass-2 tests avoids decoding the
+	// entire pool via unfDisk.LoadAll() while UnfilteredWindow applies
+	// FilterConfigMocksTierAwareNoDeepCopy's exact IsFiltered stamping and
+	// filtered-first ordering across resident and admitted mocks.
+	var winBudgetBytes int64
+	if storage.metrics != nil && storage.metrics.budget.BudgetBytes > 0 {
+		winBudgetBytes = storage.metrics.budget.BudgetBytes
+	} else {
+		winBudgetBytes = proxyPkg.ResolveMockMemoryBudget(a.logger).BudgetBytes
+	}
+	ws, hasWinSetter := a.Proxy.(unfilteredWindowSetter)
+	usePass2Window := hasWinSetter &&
+		params.UseMappingBased &&
+		unfDisk != nil &&
+		len(residentUnfiltered) == 0 &&
+		len(promotedToSession) == 0 &&
+		!proxyPkg.MockWindowDisabled() &&
+		unfDisk.EstimatedDecodedBytes() > winBudgetBytes
+
 	retainUnfiltered := false
 	retainMappingUnfiltered := false
-	if len(replaced) > 0 && storage.metrics != nil {
-		storage.metrics.recordFallbackReplaced()
-	}
-	if mapped {
-		if allowRetainMappingUnf && !params.AfterTime.Equal(models.BaseTime) &&
-			len(promotedToSession) == 0 && len(replaced) == 0 &&
-			a.matchesStagedUnfiltered(storageID, keptGen, true, unfSensitive, unfModeSensitive) {
-			retainUnfiltered = true
-			retainMappingUnfiltered = true
-		} else if unfModeSensitive && allowRetainMappingUnf && !params.AfterTime.Equal(models.BaseTime) &&
-			len(promotedToSession) == 0 && len(replaced) == 0 && storage.metrics != nil &&
-			!a.matchesStagedUnfiltered(storageID, keptGen, true, unfSensitive, unfModeSensitive) {
-			storage.metrics.recordFallbackUnfSensitive()
-		}
-	} else {
-		retainUnfiltered = allowRetainUnf && !unfSensitive &&
-			len(promotedToSession) == 0 && len(replaced) == 0 &&
-			a.matchesStagedUnfiltered(storageID, keptGen, false, unfSensitive, unfModeSensitive)
-	}
-
 	var unfilteredMocks []*models.Mock
 	var stagedSnap stagedUnfilteredState
-	if !retainUnfiltered {
-		originalUnfiltered := residentUnfiltered
-		unfOwned := false
-		if unfDisk != nil {
-			loadedUnf, loadErr := unfDisk.LoadAll()
-			if loadErr != nil {
-				utils.LogError(a.logger, loadErr, "failed to load unfiltered mocks from the agent's on-disk store")
-				return nil, nil, stageRetainPlan{}, loadErr
-			}
-			if len(residentUnfiltered) == 0 {
-				originalUnfiltered = loadedUnf
-				unfOwned = true
-			} else {
-				originalUnfiltered = dedupByName(residentUnfiltered, loadedUnf)
-			}
-		}
 
-		a.logger.Debug("Original mocks before filtering",
-			zap.Int("originalFiltered", len(originalFiltered)),
-			zap.Int("originalUnfiltered", len(originalUnfiltered)))
-
-		if mapped {
-			unfilteredMocks = pkg.FilterConfigMocksMappingNoDeepCopy(ctx, a.logger, originalUnfiltered, params.MockMapping, unfOwned)
+	if usePass2Window {
+		unfLoadGen := unfDisk.LoadGen()
+		win := a.getPass2Window(storageID, keptGen, unfLoadGen)
+		if win == nil {
+			var wErr error
+			win, wErr = proxyPkg.NewUnfilteredWindow(unfDisk, winBudgetBytes, nil, a.logger)
+			if wErr != nil {
+				utils.LogError(a.logger, wErr, "failed to initialize Pass-2 unfiltered mock window")
+				return nil, nil, stageRetainPlan{}, wErr
+			}
+			win.SetReplaced(replaced)
+			win.SetTimestampStrict(agentStrict)
+			if err := ws.SetUnfilteredWindow(win); err != nil {
+				utils.LogError(a.logger, err, "failed to install Pass-2 unfiltered mock window on proxy")
+				return nil, nil, stageRetainPlan{}, err
+			}
+			a.setPass2Window(storageID, keptGen, unfLoadGen, win)
 		} else {
-			unfilteredMocks = pkg.FilterConfigMocksTierAwareNoDeepCopy(ctx, a.logger, originalUnfiltered, params.AfterTime, params.BeforeTime, agentStrict, firstWindowStart, unfOwned)
-			if len(promotedToSession) > 0 {
-				unfilteredMocks = append(unfilteredMocks, promotedToSession...)
-				a.logger.Debug("lax-promoted per-test mocks into session pool for cross-test reuse",
-					zap.Int("count", len(promotedToSession)))
+			win.SetReplaced(replaced)
+			win.SetTimestampStrict(agentStrict)
+		}
+		if !params.AfterTime.Equal(models.BaseTime) {
+			retainUnfiltered = true
+			_, hasMappingProxy := a.Proxy.(coreAgent.MappingUnfilteredRetainingWindowedProxy)
+			retainMappingUnfiltered = mapped && hasMappingProxy
+		}
+	} else {
+		a.clearPass2WindowIfSet()
+
+		if len(replaced) > 0 && storage.metrics != nil {
+			storage.metrics.recordFallbackReplaced()
+		}
+		if mapped {
+			if allowRetainMappingUnf && !params.AfterTime.Equal(models.BaseTime) &&
+				len(promotedToSession) == 0 && len(replaced) == 0 &&
+				a.matchesStagedUnfiltered(storageID, keptGen, true, unfSensitive, unfModeSensitive) {
+				retainUnfiltered = true
+				retainMappingUnfiltered = true
+			} else if unfModeSensitive && allowRetainMappingUnf && !params.AfterTime.Equal(models.BaseTime) &&
+				len(promotedToSession) == 0 && len(replaced) == 0 && storage.metrics != nil &&
+				!a.matchesStagedUnfiltered(storageID, keptGen, true, unfSensitive, unfModeSensitive) {
+				storage.metrics.recordFallbackUnfSensitive()
 			}
+		} else {
+			retainUnfiltered = allowRetainUnf && !unfSensitive &&
+				len(promotedToSession) == 0 && len(replaced) == 0 &&
+				a.matchesStagedUnfiltered(storageID, keptGen, false, unfSensitive, unfModeSensitive)
 		}
 
-		// Count IsFiltered distribution for debugging
-		var filteredCount, unfilteredCount int
-		for _, m := range unfilteredMocks {
-			if m.TestModeInfo.IsFiltered {
-				filteredCount++
-			} else {
-				unfilteredCount++
+		if !retainUnfiltered {
+			originalUnfiltered := residentUnfiltered
+			unfOwned := false
+			if unfDisk != nil {
+				var loadedUnf []*models.Mock
+				var loadErr error
+				reusedSnapshot := false
+				if !proxyPkg.MockWindowDisabled() && len(replaced) == 0 && len(promotedToSession) == 0 {
+					loadedUnf, loadErr = storage.loadUnfilteredSnapshot(keptGen, unfDisk)
+					reusedSnapshot = loadErr == nil
+				} else {
+					loadedUnf, loadErr = unfDisk.LoadAll()
+				}
+				if loadErr != nil {
+					utils.LogError(a.logger, loadErr, "failed to load unfiltered mocks from the agent's on-disk store")
+					return nil, nil, stageRetainPlan{}, loadErr
+				}
+				if len(residentUnfiltered) == 0 {
+					originalUnfiltered = loadedUnf
+					// Only take ownership when freshly decoded; cached snapshots
+					// MUST stay immutable (unfOwned=false) so per-test IsFiltered,
+					// consume, and HydrateResponse mutations never leak across tests.
+					unfOwned = !reusedSnapshot
+				} else {
+					originalUnfiltered = dedupByName(residentUnfiltered, loadedUnf)
+				}
 			}
-		}
-		a.logger.Debug("After filtering",
-			zap.Int("filteredMocks", len(filteredMocks)),
-			zap.Int("unfilteredMocks", len(unfilteredMocks)),
-			zap.Int("unfilteredWithIsFilteredTrue", filteredCount),
-			zap.Int("unfilteredWithIsFilteredFalse", unfilteredCount))
 
-		if len(replaced) > 0 {
-			unfilteredMocks = models.WithoutReplaced(unfilteredMocks, replaced)
-		}
-		if len(promotedToSession) == 0 && len(replaced) == 0 &&
-			!params.AfterTime.IsZero() && !params.BeforeTime.IsZero() {
+			a.logger.Debug("Original mocks before filtering",
+				zap.Int("originalFiltered", len(originalFiltered)),
+				zap.Int("originalUnfiltered", len(originalUnfiltered)))
+
 			if mapped {
-				if !proxyPkg.MockWindowDisabled() {
+				unfilteredMocks = pkg.FilterConfigMocksMappingNoDeepCopy(ctx, a.logger, originalUnfiltered, params.MockMapping, unfOwned)
+			} else {
+				unfilteredMocks = pkg.FilterConfigMocksTierAwareNoDeepCopy(ctx, a.logger, originalUnfiltered, params.AfterTime, params.BeforeTime, agentStrict, firstWindowStart, unfOwned)
+				if len(promotedToSession) > 0 {
+					unfilteredMocks = append(unfilteredMocks, promotedToSession...)
+					a.logger.Debug("lax-promoted per-test mocks into session pool for cross-test reuse",
+						zap.Int("count", len(promotedToSession)))
+				}
+			}
+
+			// Count IsFiltered distribution for debugging
+			var filteredCount, unfilteredCount int
+			for _, m := range unfilteredMocks {
+				if m.TestModeInfo.IsFiltered {
+					filteredCount++
+				} else {
+					unfilteredCount++
+				}
+			}
+			a.logger.Debug("After filtering",
+				zap.Int("filteredMocks", len(filteredMocks)),
+				zap.Int("unfilteredMocks", len(unfilteredMocks)),
+				zap.Int("unfilteredWithIsFilteredTrue", filteredCount),
+				zap.Int("unfilteredWithIsFilteredFalse", unfilteredCount))
+
+			if len(replaced) > 0 {
+				unfilteredMocks = models.WithoutReplaced(unfilteredMocks, replaced)
+			}
+			if len(promotedToSession) == 0 && len(replaced) == 0 &&
+				!params.AfterTime.IsZero() && !params.BeforeTime.IsZero() {
+				if mapped {
+					if !proxyPkg.MockWindowDisabled() {
+						stagedSnap = stagedUnfilteredState{
+							valid:           true,
+							storageID:       storageID,
+							keptGen:         keptGen,
+							windowSensitive: unfSensitive,
+							modeSensitive:   unfModeSensitive,
+							mapped:          true,
+						}
+					}
+				} else if !unfSensitive {
 					stagedSnap = stagedUnfilteredState{
 						valid:           true,
 						storageID:       storageID,
 						keptGen:         keptGen,
-						windowSensitive: unfSensitive,
+						windowSensitive: false,
 						modeSensitive:   unfModeSensitive,
-						mapped:          true,
+						mapped:          false,
 					}
-				}
-			} else if !unfSensitive {
-				stagedSnap = stagedUnfilteredState{
-					valid:           true,
-					storageID:       storageID,
-					keptGen:         keptGen,
-					windowSensitive: false,
-					modeSensitive:   unfModeSensitive,
-					mapped:          false,
 				}
 			}
 		}

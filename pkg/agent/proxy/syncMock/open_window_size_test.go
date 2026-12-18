@@ -256,7 +256,7 @@ func TestHoldKeepsWithinItsByteBudget(t *testing.T) {
 			t.Fatalf("%s: %d mocks held and the request was never given up", c.name, n)
 		}
 		mgr.mu.Lock()
-		left, leftBytes := len(mgr.held)+len(mgr.buffer), mgr.heldBytes
+		left, leftBytes := mgr.held.len()+len(mgr.buffer), mgr.heldBytes
 		mgr.mu.Unlock()
 		if left != 0 || leftBytes != 0 {
 			t.Fatalf("%s: giving the only request in flight up left %d mocks, %d bytes counted", c.name, left, leftBytes)
@@ -267,7 +267,7 @@ func TestHoldKeepsWithinItsByteBudget(t *testing.T) {
 		mgr, n, gaveUp = fillHold(c.mk, n-1)
 		heap := liveHeap() - before
 		mgr.mu.Lock()
-		held, counted := len(mgr.held), mgr.heldBytes
+		held, counted := mgr.held.len(), mgr.heldBytes
 		mgr.mu.Unlock()
 		runtime.KeepAlive(mgr)
 		t.Logf("%-30s the hold is full at %5d mocks: %5.1f MiB of heap, %5.1f MiB counted (budget %d MiB)",
@@ -328,9 +328,9 @@ func TestHoldKeepsWithinItsBudgetForAYoungRequest(t *testing.T) {
 		mgr, n, gaveUp := fill(n - 1)
 		heap := liveHeap() - before
 		mgr.mu.Lock()
-		held, counted := len(mgr.held), mgr.heldBytes
+		held, counted := mgr.held.len(), mgr.heldBytes
 		young := 0
-		for _, h := range mgr.held {
+		for _, h := range mgr.held.all() {
 			if !h.mock.Spec.ReqTimestampMock.Before(now.Add(-StaleHorizon)) {
 				young++
 			}
@@ -364,7 +364,7 @@ func TestHoldCountsFollowTheHold(t *testing.T) {
 		mgr.mu.Lock()
 		defer mgr.mu.Unlock()
 		var all int64
-		for _, h := range mgr.held {
+		for _, h := range mgr.held.all() {
 			if h.size != mockSize(h.mock) {
 				t.Fatalf("%s: a held mock is counted as %d bytes, its size is %d", step, h.size, mockSize(h.mock))
 			}
@@ -408,8 +408,8 @@ func TestHoldCountsFollowTheHold(t *testing.T) {
 	check("after the last window ended")
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
-	if len(mgr.held) != 0 || mgr.heldBytes != 0 {
-		t.Fatalf("no window is open and the hold counts %d mocks, %d bytes", len(mgr.held), mgr.heldBytes)
+	if mgr.held.len() != 0 || mgr.heldBytes != 0 {
+		t.Fatalf("no window is open and the hold counts %d mocks, %d bytes", mgr.held.len(), mgr.heldBytes)
 	}
 }
 

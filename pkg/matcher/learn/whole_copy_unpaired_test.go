@@ -77,9 +77,11 @@ func staffBlockCall(t *testing.T, rec, live, rq, fq string) Input {
 
 // TestAClientIDTheClientTestSentWholeIsBoundAtItsRequest: the insert's
 // client_id is the authorize request's url.query.client_id whole, in both
-// runs: a Value bound there whole, its words paired or not.
+// runs: a Value bound there whole, even when R and F happened to pair
+// word-for-word (a 3rd replay run's base64url HMAC has random '-'/'_' splits
+// that would break word-indexed bindings).
 func TestAClientIDTheClientTestSentWholeIsBoundAtItsRequest(t *testing.T) {
-	for _, kind := range []string{"unpaired", "shape"} {
+	for _, kind := range []string{"unpaired", "shape", "paired"} {
 		t.Run(kind, func(t *testing.T) {
 			rec, live := sealedPair(t, 1794446576090003375, kind)
 			d := oWord(t, Decide(staffBlockCall(t, rec, live, rec, live)), rec, live)
@@ -93,9 +95,9 @@ func TestAClientIDTheClientTestSentWholeIsBoundAtItsRequest(t *testing.T) {
 
 // TestAClientIDNoEarlierLeafHoldsWholeInBothRunsStaysRefused: where no leaf
 // before the call holds the field whole in both runs (the request sent
-// another client_id in one run, or it is another test's), or the runs'
-// words pair, the whole-copy rule decides nothing: the field is refused as
-// before, or read word by word.
+// another client_id in one run, or it is another test's), or a non-signed
+// text's words pair cleanly, the whole-copy rule decides nothing: the field
+// is refused as before, or read word by word.
 func TestAClientIDNoEarlierLeafHoldsWholeInBothRunsStaysRefused(t *testing.T) {
 	rec, live := sealedPair(t, 1794446576090003375, "unpaired")
 	other, _ := sealedPair(t, 1794446576090003375+int64(time.Hour), "unpaired")
@@ -120,9 +122,33 @@ func TestAClientIDNoEarlierLeafHoldsWholeInBothRunsStaysRefused(t *testing.T) {
 			t.Fatalf("bound whole to %s %s: %s; want no whole bind to another test's place", d.From.Mock, d.From.Path, d.Line)
 		}
 	})
-	t.Run("the words pair", func(t *testing.T) {
-		rec, live := sealedPair(t, 1794446576090003375, "paired")
-		for _, d := range Decide(staffBlockCall(t, rec, live, rec, live)) {
+	t.Run("paired signed token with forged signature or payload does not bind whole", func(t *testing.T) {
+		pRec, pLive := sealedPair(t, 1794446576090003375, "paired")
+		pOther, _ := sealedPair(t, 1794446576090003375+int64(time.Hour), "paired")
+		recPay, recSig, _ := strings.Cut(pRec, ".")
+		livePay, liveSig, _ := strings.Cut(pLive, ".")
+		otherPay, otherSig, _ := strings.Cut(pOther, ".")
+		for _, tc := range []struct{ name, rq, fq string }{
+			{"forged signature in live request", pRec, livePay + "." + otherSig},
+			{"forged payload in live request", pRec, otherPay + "." + liveSig},
+			{"forged signature in recorded request", recPay + "." + otherSig, pLive},
+			{"forged payload in recorded request", otherPay + "." + recSig, pLive},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, d := range Decide(staffBlockCall(t, pRec, pLive, tc.rq, tc.fq)) {
+					if d.Outcome == OutcomeValue && d.At.Word < 0 {
+						t.Fatalf("unexpected whole bind with forged token: %s", d.Line)
+					}
+				}
+			})
+		}
+	})
+	t.Run("non-signed paired words read one by one", func(t *testing.T) {
+		const (
+			rVal = "order,69f0abcd1234567890abcdef,item,111111112222222233333333"
+			lVal = "order,69f1fedcba0987654321fedc,item,444444445555555566666666"
+		)
+		for _, d := range Decide(staffBlockCall(t, rVal, lVal, rVal, lVal)) {
 			if d.At.Word < 0 {
 				t.Fatalf("decided whole: %s; want its changed words read one by one", d.Line)
 			}

@@ -786,7 +786,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 	a.seedConsumedRewinds(params)
 	switch {
 	case ex.Stage:
-		a.setOpenTestAbsentHeaders(nil, nil, nil)
+		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
 		staging := params
 		staging.Exact = nil
 		// Exact serving goes on, with no pool, before the stage lands: no
@@ -895,7 +895,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if err := a.serveWorkerExactly(es); err != nil {
 			return err
 		}
-		a.setOpenTestAbsentHeaders(params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys)
+		a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, false)
 		if len(ex.Concurrent) > 0 {
 			return a.serveTestConcurrently(es, ex, owned, open)
 		}
@@ -916,7 +916,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		// Exact serving's pool call begins no test: replace the active absent
 		// agent-header sets with nil before pool/ahead mocks go live so
 		// the previous test's values never leak into between-test calls.
-		a.setOpenTestAbsentHeaders(nil, nil, nil)
+		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
 		if err := a.servePoolAhead(es, pool, ex.Ahead); err != nil {
 			return err
 		}
@@ -1203,6 +1203,22 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 	a.scopeMu.Lock()
 	reachable := reachableWorker(a.testWorker, a.testReached, a.testReachAt, a.testBg, once)
 	has := len(a.testWorker) > 0
+	var reusable []string
+	if len(reachable) > 0 {
+		curated := make(map[string]bool)
+		for _, e := range a.testWorker {
+			if models.IsCuratedBackgroundEntry(e) && e.Name != "" {
+				curated[e.Name] = true
+			}
+		}
+		if len(curated) > 0 {
+			for _, n := range reachable {
+				if curated[n] {
+					reusable = append(reusable, n)
+				}
+			}
+		}
+	}
 	a.scopeMu.Unlock()
 	ws, ok := es.(coreAgent.ExactWorkerServer)
 	if !ok {
@@ -1210,6 +1226,11 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 			return errors.New("this keploy agent's proxy cannot serve a test set's worker scope, the calls no test case owns")
 		}
 		return nil
+	}
+	if len(reusable) > 0 {
+		if rs, ok := es.(coreAgent.ExactWorkerReusableServer); ok {
+			return rs.ServeExactWorkerReusable(reachable, reusable)
+		}
 	}
 	return ws.ServeExactWorker(reachable)
 }

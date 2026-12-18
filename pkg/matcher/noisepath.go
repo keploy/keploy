@@ -2,14 +2,15 @@ package matcher
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -55,9 +56,11 @@ import (
 // cannot be expressed without collateral is refused rather than emitted.
 //
 // That check is only as good as the document it reads. Fields the walker cannot
-// address separately — array elements, and keys differing only in case or
-// containing a literal dot — are treated as one, so a candidate covering any of
-// them is refused unless every one of them drifted. Erring toward refusal is
+// address separately — keys differing only in case or containing a literal dot
+// — are treated as one, so a candidate covering any of them is refused unless
+// every one of them drifted. Array elements alias too, by design: a field of a
+// list's items that drifted in any paired item is learned for every item (see
+// BodyNoiseFromJSONDiff). Erring toward refusal is
 // deliberate: a refused case stays red with a reason, an over-broad entry goes
 // green while quietly asserting less.
 
@@ -88,15 +91,19 @@ const (
 	// entry matches a field name at any depth. Emitting it would stop asserting
 	// something that is still being asserted today.
 	NoiseSkipOverBroad NoiseSkipReason = "OVER_BROAD"
-	// NoiseSkipOrderAmbiguous — ignoreOrdering is on and this array's elements
-	// cannot be paired, so which element drifted is unknowable and any path
-	// derived from a positional pairing may name a field that never moved.
+	// NoiseSkipOrderAmbiguous — this array's elements cannot be paired
+	// (PairLeaves: an element shares nothing but constant fields with any
+	// element of the other side, or a tie), or the pairing would stand only
+	// on values the derived paths excuse (PairsStand), so which element
+	// drifted is unknowable and any path derived from a guessed pairing may
+	// name a field that never moved, or hide an element replaced.
 	NoiseSkipOrderAmbiguous NoiseSkipReason = "ORDER_AMBIGUOUS"
 	// NoiseSkipUnstableOrder — the array came back in another order (the order
 	// rule, ArrayReordered). An order difference is not a drifting value: noise
 	// on its fields would only hide the reorder, so the case stays failed and is
-	// judged as unstable order. Only produced under the proven switch, where
-	// response arrays are compared in order.
+	// judged as unstable order. Only produced where order is compared
+	// (ignoreOrdering off, the proven switch, or a gRPC repeated field read
+	// with its schema).
 	NoiseSkipUnstableOrder NoiseSkipReason = "UNSTABLE_ORDER"
 	// NoiseSkipUnresolved — the derived entries do not make the matcher accept the
 	// response. Reported by asking the matcher itself rather than by reasoning
@@ -104,13 +111,32 @@ const (
 	NoiseSkipUnresolved NoiseSkipReason = "UNRESOLVED"
 	// NoiseSkipInvalidJSON — one of the bodies is not JSON.
 	NoiseSkipInvalidJSON NoiseSkipReason = "INVALID_JSON"
+	// NoiseSkipPatternTooNarrow — a noise entry with value patterns already
+	// holds this field (or one it lies in or holds) to the values its author
+	// allowed, and a value on one side or the other is not one of them. An
+	// entry learned here would excuse any value and overrule that pattern:
+	// only its author can say whether the value belongs in it. A consumer
+	// shows Entry, Recorded and Replayed, so the author knows which entry.
+	NoiseSkipPatternTooNarrow NoiseSkipReason = "PATTERN_TOO_NARROW"
 )
 
 // NoiseSkip is one difference that must not be auto-noised. Path is the best
 // available identifier for it and is empty for a root-level difference.
+// Entry, Unapplied, Recorded and Replayed are set for
+// NoiseSkipPatternTooNarrow: the noise entry whose patterns hold the field,
+// as its author wrote it ("body.created_at.seconds", "body.8.1"); whether
+// its patterns could not be applied to the field at all (written by field
+// name for a field whose recorded value no pattern reads), so no pattern can
+// be widened and the field is to be listed without one; and the values at
+// Path on each side (joined by ", "), leaving out a value the pattern
+// allowed.
 type NoiseSkip struct {
-	Path   string
-	Reason NoiseSkipReason
+	Path      string
+	Reason    NoiseSkipReason
+	Entry     string
+	Unapplied bool
+	Recorded  string
+	Replayed  string
 }
 
 // BodyNoiseFromJSONDiff returns the noise paths covering the differences between
@@ -137,15 +163,42 @@ type NoiseSkip struct {
 // actually matches, exactly as the matcher treats it.
 //
 // ignoreOrdering must be the value the replay will use. With it set the matcher
-// pairs array elements greedily rather than by position, so a pure reordering is
-// not a difference at all and a genuine one cannot be attributed to a particular
-// element.
+// pairs array elements in any order, so a pure reordering is not a difference
+// at all, and a difference inside the elements is attributed by pairing them
+// (PairElements: by the leaves they share, their positions kept) rather than
+// by position; elements no pairing tells apart are refused as
+// NoiseSkipOrderAmbiguous.
 //
-// Under the proven switch (provenswitch.On) response arrays are compared in
-// order whatever ignoreOrdering says, and every array that differs is first put
-// to the order rule (ArrayReordered): a reordered array is refused as
-// NoiseSkipUnstableOrder rather than learned as noise, and only an array whose
-// elements pair by index is walked for drifting leaves.
+// With it unset, or under the proven switch (provenswitch.On, where response
+// arrays are compared in order whatever ignoreOrdering says), every array of
+// structured elements that differs is first put to the order rule
+// (ArrayReordered): a reordered array is refused as NoiseSkipUnstableOrder
+// rather than learned as noise, and its elements are then paired as above,
+// so a field that drifted inside them is still learned, by its index-free
+// key. An array of scalars is reordered when the values both sides hold
+// come in another order (ValuesReordered); one whose shared values kept
+// their order (a window that slid, [1,2,3] to [2,3,4]) is learned by its
+// key as it is with order ignored, a path that then excuses any order of it
+// too.
+//
+// Either way, a field of a list's items that drifted in any paired item is
+// learned by its index-free path, though it held in the others: the path
+// excuses it in every item, as a top-level field that drifted once is
+// learned. A replay whose every call was answered runs the recorded build,
+// so a value that differs is the app's own non-determinism, in one item or
+// in all of them. With order ignored, an item replaced by one sharing
+// nothing with it pairs with none (NoiseSkipOrderAmbiguous, above), and a
+// pairing must still stand once the paths are known (below). With order
+// kept and no reorder, items are compared by position, as the matcher
+// compares them: an item replaced in place is its fields drifting there,
+// and is learned so. The gRPC learner learns a field of a repeated field's
+// messages the same way.
+//
+// Either way, a pairing must still stand once the paths are known: a pair
+// that would then share nothing compared (only values the paths excuse, or
+// ones every element holds), or a reorder the paths would hide, has the
+// paths inside its array taken back and the array refused
+// (NoiseSkipOrderAmbiguous).
 //
 // Both return values are sorted and deduplicated: this output is persisted to a
 // test case file, and Go map order would rewrite the file on every run.
@@ -170,10 +223,12 @@ func BodyNoiseFromJSONDiff(expJSON, actJSON string, known map[string][]string, i
 		return nil, []NoiseSkip{{Reason: NoiseSkipInvalidJSON}}
 	}
 
-	// The proven model compares response arrays in order, so the replay this
-	// noise is for does too, and the order rule replaces the multiset pairing.
-	orderRule := provenswitch.On()
+	// A replay that compares arrays in order (ignoreOrdering off, or the
+	// proven switch) judges every array that differs by the order rule: a
+	// reorder is said as one (UNSTABLE_ORDER), never learned as drifts at
+	// the positions it moved. One that ignores order pairs the elements.
 	ignoreOrdering = ResponseIgnoreOrdering(ignoreOrdering)
+	orderRule := !ignoreOrdering
 
 	w := &noiseCandidateWalk{
 		seen:            map[string]bool{},
@@ -221,13 +276,17 @@ func BodyNoiseFromJSONDiff(expJSON, actJSON string, known map[string][]string, i
 		// and a per-id one outranks the id-key spelling in the matcher, so the
 		// collapsed entry would resolve nothing there; the per-id candidate is
 		// what lets the caller name the pattern that is too narrow.
-		if g.collapsed != "" && !w.anyAddressed(g.members) {
+		if g.collapsed != "" && !w.anyAddressed(g.members) && !slices.ContainsFunc(g.members, func(p string) bool { return w.unpairedInList[p] }) {
 			if _, ok := cov.coversOnly(g.collapsed, w.drifted, w.alreadySilenced); ok {
 				paths = append(paths, g.collapsed)
 				continue
 			}
 		}
 		for _, p := range g.members {
+			if w.unpairedInList[p] {
+				w.skip(p, NoiseSkipOrderAmbiguous)
+				continue
+			}
 			if _, ok := cov.coversOnly(p, w.drifted, w.alreadySilenced); !ok {
 				w.skip(p, NoiseSkipOverBroad)
 				continue
@@ -237,6 +296,8 @@ func BodyNoiseFromJSONDiff(expJSON, actJSON string, known map[string][]string, i
 	}
 
 	sort.Strings(paths)
+	// A pairing must still stand on what the paths leave compared.
+	paths = w.pairingsStand(paths)
 
 	// Ground truth. Everything above reasons ABOUT the matcher's noise semantics —
 	// which entry excuses a removed key, when a pattern on a container relaxes its
@@ -270,14 +331,17 @@ type noiseCandidateWalk struct {
 	knownGlobalRegs map[string][]*regexp.Regexp
 	hasKnownGlobal  bool
 	ignoreOrdering  bool
-	// orderRule applies ArrayReordered to every array that differs (the proven
-	// switch); ignoreOrdering is then false.
+	// orderRule applies ArrayReordered to every array that differs (order
+	// compared: ignoreOrdering off, or the proven switch); ignoreOrdering is
+	// then false.
 	orderRule bool
 
 	seen     map[string]bool
 	skipSeen map[NoiseSkip]bool
 	paths    []string
 	skipped  []NoiseSkip
+	// paired: the arrays whose elements were paired, for pairingsStand.
+	paired []pairedArray
 	// drifted holds the NODE IDENTITY of every scalar difference found, including
 	// ones already covered or later refused. Coverage is judged against all of
 	// them: a path that also covers another field that genuinely drifted is not
@@ -290,6 +354,12 @@ type noiseCandidateWalk struct {
 	// traversal key "a.b.c" with {"a":{"b":{"c":…}}}). Array elements DO alias, by
 	// design — the walker cannot address them separately either.
 	drifted map[string]bool
+	// unpairedInList holds the keys of the leaves inside an array whose
+	// elements no pairing tells apart (tallyUnpaired) that differ there: a
+	// path for one would excuse it where which element became which, and
+	// so whether it drifted at all, is unknowable (NoiseSkipOrderAmbiguous),
+	// as the gRPC learner refuses a field of an unpaired occurrence.
+	unpairedInList map[string]bool
 }
 
 // alreadySilenced reports whether the test case's existing noise unconditionally
@@ -471,8 +541,14 @@ func (w *noiseCandidateWalk) walk(key, id string, exp, act interface{}, ambiguou
 		if w.knownMatches(key) && !allJSONScalars(e) {
 			ancestorNoisy = true
 		}
-		// Under ignoreOrdering the matcher pairs elements greedily, so a positional
-		// walk would attribute a drift to whichever element sits at that index.
+		// Under ignoreOrdering the matcher pairs elements in any order, so a
+		// positional walk would attribute a drift to whichever element sits at
+		// that index. The elements are paired instead (PairElements: by the
+		// leaves they share, positions kept), and each pair walked: a drift
+		// inside an element is learned at the array's key, which names that
+		// field in every element whatever their count or order. Elements no
+		// pairing tells apart (one replaced by one with nothing in common, or
+		// a tie) leave which element drifted unknowable: refused.
 		//
 		// That only matters when the elements have INTERNAL structure. Every
 		// element of an array shares the array's own traversal key, so for an array
@@ -483,26 +559,62 @@ func (w *noiseCandidateWalk) walk(key, id string, exp, act interface{}, ambiguou
 			if sameElementMultiset(e, a) {
 				return
 			}
-			w.skip(key, NoiseSkipOrderAmbiguous)
+			pairing, ok := PairElements(key, e, a, w.excusedInArray(ancestorNoisy))
+			if !ok {
+				w.skip(key, NoiseSkipOrderAmbiguous)
+				w.tallyUnpaired(key, e, a)
+				return
+			}
+			w.walkPairs(key, id, e, a, pairing, ambiguous, ancestorNoisy, false)
 			return
 		}
-		// The order rule, for EVERY array, scalars included: with order compared a
-		// reordered array of scalars is an order difference too, not a value that
-		// drifted at the array's key. An array the matcher already accepts as it
-		// stands (its differences all excused by noise) has nothing to refuse and
-		// nothing to learn, so it is left before the rule can call it reordered.
+		// The order rule: with order compared, a list whose elements match
+		// only in another order is an order difference, not values that
+		// drifted at the positions it moved. An array the matcher already
+		// accepts as it stands (its differences all excused by noise) has
+		// nothing to refuse and nothing to learn, so it is left before the
+		// rule can call it reordered.
+		//
+		// An array of scalars is reordered when the values both sides hold
+		// come in another order (ValuesReordered): a pure reorder, or a swap
+		// beside a changed value ([1,2,3] to [3,2,9]). One whose shared
+		// values kept their order (a window that slid, [1,2,3] to [2,3,4],
+		// or values changed in place) is named by its key however its
+		// elements pair, and is learned so below, as order ignored learns
+		// it. An array of structured elements the rule calls reordered is
+		// refused at the array, and the elements are then paired
+		// (PairElements) and each pair walked, so a field that drifted inside
+		// them is still learned, by the array's key, as it would be had the
+		// order held: the next replay then fails on the order alone. Elements
+		// no pairing tells apart are left asserted under the order's refusal.
 		if w.orderRule && len(e) > 1 {
 			if w.arrayMatchesAsIs(key, e, a, ancestorNoisy) {
 				return
 			}
-			if ArrayReorderedUnderNoise(key, e, a, w.excusedInArray(ancestorNoisy)) {
+			scalars := allJSONScalars(e) && allJSONScalars(a)
+			if scalars && scalarValuesReordered(e, a) || !scalars && ArrayReorderedUnderNoise(key, e, a, w.excusedInArray(ancestorNoisy)) {
 				w.skip(key, NoiseSkipUnstableOrder)
+				if scalars {
+					return
+				}
+				if pairing, ok := PairElements(key, e, a, w.excusedInArray(ancestorNoisy)); ok {
+					w.walkPairs(key, id, e, a, pairing, ambiguous, ancestorNoisy, true)
+				} else {
+					w.tallyUnpaired(key, e, a)
+				}
 				return
 			}
 		}
 		// The walker recurses into elements with the key UNCHANGED, so every
 		// element contributes to the same path. This is precisely what makes an
 		// index-free path the only spelling that can ever match.
+		//
+		// Order ignored, an array of scalars holding the same values in
+		// another order is no difference (the matcher compares them in any
+		// order): nothing drifted at the positions they moved to.
+		if w.ignoreOrdering && allJSONScalars(e) && allJSONScalars(a) && sameElementMultiset(e, a) {
+			return
+		}
 		for i := range e {
 			w.walk(key, id, e[i], a[i], ambiguous, ancestorNoisy)
 		}
@@ -554,6 +666,206 @@ func (w *noiseCandidateWalk) walk(key, id string, exp, act interface{}, ambiguou
 			w.skip(key, NoiseSkipUnrepresentable)
 		default:
 			w.emit(key)
+		}
+	}
+}
+
+// pairedArray is an array whose elements were paired (PairElements) and
+// walked pair by pair: what pairingsStand needs to judge the pairing again
+// once the paths are known.
+type pairedArray struct {
+	key           string
+	e, a          []interface{}
+	pairing       []int
+	ancestorNoisy bool
+	// reordered: the order rule called it reordered (order kept).
+	reordered bool
+}
+
+// tallyUnpaired judges the leaves of an array whose elements no pairing
+// tells apart (refused at key), which the walk leaves unwalked, as the gRPC
+// learner judges an unpaired occurrence (insideReorderedTally): each leaf's
+// values on both sides, compared as the multisets they are. One that differs
+// there, or that only a side holds, is unpairedInList; one holding the same
+// values on both sides bounds nothing.
+func (w *noiseCandidateWalk) tallyUnpaired(key string, e, a []interface{}) {
+	exp, act := map[string][]string{}, map[string][]string{}
+	for _, v := range e {
+		collectLeafValues(exp, key, v)
+	}
+	for _, v := range a {
+		collectLeafValues(act, key, v)
+	}
+	for k, ev := range exp {
+		if av, ok := act[k]; ok && slices.Equal(sortedCopy(ev), sortedCopy(av)) {
+			continue
+		}
+		w.markUnpaired(k)
+	}
+	for k := range act {
+		if _, ok := exp[k]; !ok {
+			w.markUnpaired(k)
+		}
+	}
+}
+
+func (w *noiseCandidateWalk) markUnpaired(key string) {
+	if w.unpairedInList == nil {
+		w.unpairedInList = map[string]bool{}
+	}
+	w.unpairedInList[key] = true
+}
+
+// collectLeafValues adds to out, by walker key, every scalar value beneath v
+// (an element of the array at key), spelled canonically.
+func collectLeafValues(out map[string][]string, key string, v interface{}) {
+	switch t := v.(type) {
+	case map[string]interface{}:
+		for k, c := range t {
+			collectLeafValues(out, childNoisePath(key, k), c)
+		}
+	case []interface{}:
+		for _, c := range t {
+			collectLeafValues(out, key, c)
+		}
+	default:
+		// Canonically, as the matcher reads them: 1.0 is 1, "1" is not.
+		var sb strings.Builder
+		if !writeCanonicalMultisetValue(&sb, v) {
+			fmt.Fprintf(&sb, "%T\x00%v", v, v)
+		}
+		out[key] = append(out[key], sb.String())
+	}
+}
+
+func sortedCopy(v []string) []string {
+	c := slices.Clone(v)
+	slices.Sort(c)
+	return c
+}
+
+// walkPairs walks each pair of a paired array (pairing[i]: the live index
+// paired with recorded i), and keeps the array for pairingsStand.
+func (w *noiseCandidateWalk) walkPairs(key, id string, e, a []interface{}, pairing []int, ambiguous, ancestorNoisy, reordered bool) {
+	for i := range e {
+		w.walk(key, id, e[i], a[pairing[i]], ambiguous, ancestorNoisy)
+	}
+	w.paired = append(w.paired, pairedArray{key: key, e: e, a: a, pairing: pairing, ancestorNoisy: ancestorNoisy, reordered: reordered})
+}
+
+// pairingsStand takes back the paths that would leave a paired array's
+// pairing standing on nothing compared: with every path to be emitted
+// excused (paths, read as the matcher reads noise: a dotted path by its
+// index, one with no dot as a field at any depth), each pair must still
+// share a leaf that not every element holds (PairsStand), and a reorder
+// still be one. Else the paths would excuse the very values that told the
+// elements apart, so that the matcher could no longer see an element
+// replaced, or the order changed: the paths naming a field inside that
+// array are taken back, and the array refused (ORDER_AMBIGUOUS). Refusals
+// found inside its pairs stand: each is a difference whatever the pairing.
+// Every array is judged against all the paths, before any is taken back:
+// a path another array gives up may still have refused this one, which
+// errs toward refusing, never toward learning.
+func (w *noiseCandidateWalk) pairingsStand(paths []string) []string {
+	if len(w.paired) == 0 || len(paths) == 0 {
+		return paths
+	}
+	dotted := map[string][]string{}
+	global := map[string]bool{}
+	for _, p := range paths {
+		if strings.Contains(p, ".") {
+			dotted[p] = nil
+		} else {
+			global[strings.ToLower(p)] = true
+		}
+	}
+	idx := buildNoiseIndex(dotted, nil)
+	learned := func(k, field string) bool {
+		if regs, noisy := idx.match(strings.ToLower(k)); noisy && len(regs) == 0 {
+			return true
+		}
+		return field != "" && global[strings.ToLower(field)]
+	}
+	takenBack := map[string]bool{}
+	for _, pa := range w.paired {
+		known := w.excusedInArray(pa.ancestorNoisy)
+		excused := func(k, field string, value interface{}) bool {
+			return known(k, field, value) || learned(k, field)
+		}
+		stands := !pa.reordered || ArrayReorderedUnderNoise(pa.key, pa.e, pa.a, excused)
+		if stands {
+			rec := make([]map[string]struct{}, len(pa.e))
+			live := make([]map[string]struct{}, len(pa.a))
+			for i := range pa.e {
+				rec[i] = elementLeaves(pa.key, pa.e[i], excused)
+				live[i] = elementLeaves(pa.key, pa.a[i], excused)
+			}
+			stands = PairsStand(rec, live, pa.pairing)
+		}
+		if !stands {
+			w.takeBackInside(pa, paths, takenBack)
+		}
+	}
+	if len(takenBack) == 0 {
+		return paths
+	}
+	kept := paths[:0]
+	for _, p := range paths {
+		if !takenBack[p] {
+			kept = append(kept, p)
+		}
+	}
+	return kept
+}
+
+// takeBackInside marks, in takenBack, each of paths that names a field
+// inside a paired array's elements (as the matcher reads it), and refuses
+// the array.
+func (w *noiseCandidateWalk) takeBackInside(pa pairedArray, paths []string, takenBack map[string]bool) {
+	inside := map[string]string{} // lowered walker key -> field name
+	for _, side := range [][]interface{}{pa.e, pa.a} {
+		for _, v := range side {
+			collectKeys(inside, pa.key, "", v)
+		}
+	}
+	for _, p := range paths {
+		var hit bool
+		if strings.Contains(p, ".") {
+			idx := buildNoiseIndex(map[string][]string{p: nil}, nil)
+			for k := range inside {
+				if _, noisy := idx.match(k); noisy {
+					hit = true
+					break
+				}
+			}
+		} else {
+			for _, f := range inside {
+				if strings.EqualFold(f, p) {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit {
+			takenBack[p] = true
+		}
+	}
+	w.skip(pa.key, NoiseSkipOrderAmbiguous)
+}
+
+// collectKeys adds to out the walker key (lowered) of every node beneath v,
+// an element of the array at key, with its field name.
+func collectKeys(out map[string]string, key, field string, v interface{}) {
+	switch t := v.(type) {
+	case map[string]interface{}:
+		for k, child := range t {
+			ck := childNoisePath(key, k)
+			out[strings.ToLower(ck)] = k
+			collectKeys(out, ck, k, child)
+		}
+	case []interface{}:
+		for _, child := range t {
+			collectKeys(out, key, field, child)
 		}
 	}
 }
@@ -731,6 +1043,29 @@ func childNoisePath(key, field string) string {
 		return field
 	}
 	return key + "." + field
+}
+
+// scalarValuesReordered is ValuesReordered for two JSON arrays of scalars,
+// each element as its canonical value (sameElementMultiset's spelling). An
+// element that cannot be spelled so counts as reordered: refused, not
+// learned.
+func scalarValuesReordered(e, a []interface{}) bool {
+	canon := func(vals []interface{}) []string {
+		out := make([]string, 0, len(vals))
+		for _, v := range vals {
+			var sb strings.Builder
+			if !writeCanonicalMultisetValue(&sb, v) {
+				return nil
+			}
+			out = append(out, sb.String())
+		}
+		return out
+	}
+	ce, ca := canon(e), canon(a)
+	if ce == nil || ca == nil {
+		return true
+	}
+	return ValuesReordered(ce, ca)
 }
 
 // sameElementMultiset reports whether two arrays hold the same elements in some

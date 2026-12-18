@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -150,8 +151,19 @@ type takenUp struct {
 	first byte
 	// read: its answer has been read whole.
 	read bool
-	// emit records its mock; nil when it records none (left out, or a PREPARE
-	// held for its framing: heldPrepare records it).
+	// reanchoring: this exchange was entered at a chunk boundary where
+	// packetWalk was mid-packet after a capture hook miss, to prove the
+	// re-anchor by full-protocol framing + capture-order confirmation +
+	// shadowWalk divergence. It never emits a mock (left out via leaveOut),
+	// and any framing fault in it stops the connection closed.
+	reanchoring bool
+	// checkShadow: confirmation also requires shadowWalk (the un-reanchored
+	// walk saved before re-anchoring) to still be mid-packet, providing
+	// 2-exchange defense-in-depth against 1- and 2-exchange corrupted-header
+	// split tails ending at this cut.
+	checkShadow bool
+	// emit records its mock (or leaves it out when reanchoring); nil when
+	// it records none (already left out, or a PREPARE held for its framing).
 	emit   func()
 	queued []func()
 }
@@ -192,6 +204,83 @@ func (t *takenUp) flush() {
 	t.queued = nil
 }
 
+// errReadPastCommand is wrapped by answerStartsAfter when bytes already read
+// from the server stream were not all captured before the command taken up.
+var errReadPastCommand = errors.New("the server's bytes read before the answer to the command taken up after a response left out were not all captured before that command")
+
+// initialHookLoss returns the connection's starting capture-hook loss
+// baseline. When the caller attached a pre-captured baseline via
+// supervisor.WithHookLossBaseline (lock-free, in capture order before the
+// parser goroutine started), it returns that value without invoking the
+// on-demand counter (zero BPF syscalls on healthy connection start);
+// otherwise it falls back to reading currentHookLoss once at command-phase
+// entry.
+func initialHookLoss(ctx context.Context, sess *supervisor.Session) uint64 {
+	if v, ok := supervisor.HookLossBaseline(ctx); ok {
+		return v
+	}
+	if sess != nil {
+		if v, ok := supervisor.HookLossBaseline(sess.Ctx); ok {
+			return v
+		}
+	}
+	return currentHookLoss(ctx, sess)
+}
+
+// currentHookLoss reads the capture-hook loss counter from ctx (or sess.Ctx),
+// returning 0 when no hook-loss counter is attached.
+func currentHookLoss(ctx context.Context, sess *supervisor.Session) uint64 {
+	if fn := supervisor.HookLossCountFn(ctx); fn != nil {
+		return fn()
+	}
+	if sess != nil {
+		if fn := supervisor.HookLossCountFn(sess.Ctx); fn != nil {
+			return fn()
+		}
+	}
+	return 0
+}
+
+// clearSkippedCommandState resets decode state invalidated by a command left
+// out during hook-loss resync:
+//   - LastOp is reset to wire.RESET and the active database is marked unknown
+//     (fail-closed if the skipped command was COM_INIT_DB or USE);
+//   - COM_STMT_EXECUTE consumes any buffered COM_STMT_SEND_LONG_DATA parameters
+//     and may rebind parameter types (new_params_bind_flag=1), so both
+//     LongDataParams[stmtID] and StmtParamTypes[stmtID] are dropped (fail
+//     closed so a later flag=0 execute is left out rather than decoded with
+//     stale types);
+//   - COM_STMT_RESET discards buffered long data for stmtID;
+//   - COM_RESET_CONNECTION and COM_CHANGE_USER reset all session prepared
+//     statements and parameter state.
+func clearSkippedCommandState(decodeCtx *wire.DecodeContext, clientKey net.Conn, cmdBuf []byte) {
+	if decodeCtx.LastOp != nil && clientKey != nil {
+		decodeCtx.LastOp.Store(clientKey, wire.RESET)
+	}
+	decodeCtx.MarkDatabaseUnknown()
+	if len(cmdBuf) <= 4 {
+		return
+	}
+	switch cmdBuf[4] {
+	case mysql.COM_STMT_EXECUTE:
+		if len(cmdBuf) >= 9 {
+			stmtID := binary.LittleEndian.Uint32(cmdBuf[5:9])
+			delete(decodeCtx.LongDataParams, stmtID)
+			delete(decodeCtx.StmtParamTypes, stmtID)
+		}
+	case mysql.COM_STMT_RESET:
+		if len(cmdBuf) >= 9 {
+			stmtID := binary.LittleEndian.Uint32(cmdBuf[5:9])
+			delete(decodeCtx.LongDataParams, stmtID)
+		}
+	case mysql.COM_RESET_CONNECTION, mysql.COM_CHANGE_USER:
+		clear(decodeCtx.PreparedStatements)
+		clear(decodeCtx.StmtIDToQuery)
+		clear(decodeCtx.LongDataParams)
+		clear(decodeCtx.StmtParamTypes)
+	}
+}
+
 // answerStartsAfter makes the cut of a re-align (realignAnswer) for the answer
 // to the command taken up, which began in the client's chunk numbered cmdFirst
 // and ended in cmdLast, and checks where it leaves the server's stream: every
@@ -205,7 +294,7 @@ func (t *takenUp) flush() {
 // there is lost framing; the end of the stream is returned as it is.
 func answerStartsAfter(sess *supervisor.Session, cmdFirst, cmdLast uint32) error {
 	if last := sess.DestStream.LastReadConnSeq(); last != 0 && !(fakeconn.Chunk{ConnSeq: last}).CapturedBefore(cmdFirst) {
-		return framingLost("the server's bytes read before the answer to the command taken up after a response left out were not all captured before that command")
+		return fmt.Errorf("%w: %w", ErrFramingLost, errReadPastCommand)
 	}
 	next, err := sess.DestStream.Peek()
 	if err != nil {
@@ -450,6 +539,17 @@ type packetSeq struct {
 	// oversized is set once a packet of the response continued over several
 	// (a payload of 16 MiB or more): see oversizedNotRecorded.
 	oversized bool
+	// straddleFirst and straddleLast hold the capture-sequence span
+	// [first, last] of the most recent single response packet read whose bytes
+	// crossed from an earlier chunk into a later chunk (first < last).
+	straddleFirst uint32
+	straddleLast  uint32
+}
+
+func (s *packetSeq) recordStraddle(first, last uint32) {
+	if first != 0 && last != 0 && (fakeconn.Chunk{ConnSeq: first}).CapturedBefore(last) {
+		s.straddleFirst, s.straddleLast = first, last
+	}
 }
 
 // responseSeq is the sequence of the response to a command whose last packet
@@ -685,6 +785,10 @@ func firstResponsePacket(ctx context.Context, logger *zap.Logger, sess *supervis
 		}
 		return buf, nil
 	}
+	var pktStart uint32
+	if p, perr := sess.DestStream.Peek(); perr == nil {
+		pktStart = p.ConnSeq
+	}
 	ownErr := false
 	buf, err := readPacketChecked(logger, sess.DestStream, func(header []byte) error {
 		if seq.next != 0 && mayBeServersOwnErr(header) {
@@ -693,6 +797,7 @@ func firstResponsePacket(ctx context.Context, logger *zap.Logger, sess *supervis
 		}
 		return seq.take(header, "first packet")
 	})
+	seq.recordStraddle(pktStart, sess.DestStream.LastReadConnSeq())
 	if err != nil {
 		if errors.Is(err, ErrFramingLost) {
 			err = found("V2: mysql response packet out of sequence", err)

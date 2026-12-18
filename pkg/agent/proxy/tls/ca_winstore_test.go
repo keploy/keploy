@@ -1,662 +1,1449 @@
 package tls
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/hex"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/pavlo-v-chernykh/keystore-go/v4"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 )
 
-// certutilAdds is what a row's certutil answers: the user store's add and the
-// machine store's, each its output and error; calls is every add asked, true
-// for the user store.
-type certutilAdds struct {
-	userOut, machineOut []byte
-	userErr, machineErr error
-	calls               []bool
-}
-
-func (c *certutilAdds) add(_ context.Context, user bool, _ string) ([]byte, error) {
-	c.calls = append(c.calls, user)
-	if user {
-		return c.userOut, c.userErr
-	}
-	return c.machineOut, c.machineErr
-}
-
-// swapWindowsStore has installWindowsCA read the user's store through holds
-// and find the machine's empty, run certutil through c and see the token as
-// elevated, for the row; swapMachineStore then changes the machine's.
-func swapWindowsStore(t *testing.T, holds func([]byte) (bool, error), c *certutilAdds, elevated bool) {
+// swapWindowsLegacyKeyDir redirects legacy Windows CA key-dir discovery to dir
+// for the duration of the test (even on non-Windows hosts).
+func swapWindowsLegacyKeyDir(t *testing.T, dir string) {
 	t.Helper()
-	h, m, a, e := userRootHoldsFn, machineRootHoldsFn, certutilAddFn, tokenElevatedFn
+	orig := windowsLegacyKeyDirFn
+	windowsLegacyKeyDirFn = func(*zap.Logger) string { return dir }
 	t.Cleanup(func() {
-		userRootHoldsFn, machineRootHoldsFn, certutilAddFn, tokenElevatedFn = h, m, a, e
-		noteUntrustedStore("")
+		windowsLegacyKeyDirFn = orig
+		stashPersistedWindowsCA(persistedWindowsCA{})
 	})
-	userRootHoldsFn, machineRootHoldsFn, certutilAddFn = holds, notHeld, c.add
-	tokenElevatedFn = func() bool { return elevated }
 }
 
-// swapMachineStore has installWindowsCA read the machine's store through
-// holds; swapWindowsStore restores it.
-func swapMachineStore(holds func([]byte) (bool, error)) { machineRootHoldsFn = holds }
-
-func notHeld([]byte) (bool, error) { return false, nil }
-
-// exitErr is a real *exec.ExitError whose code is not certutil's: the test
-// binary's own, refusing a flag it does not know.
-func exitErr(t *testing.T) error {
+// legacyPersistedWindowsCA mints a v3.12.2-style persisted Windows CA:
+// CN="Keploy MITM CA <id>", self-signed, IsCA=true, 10-year lifetime, NO EKU.
+func legacyPersistedWindowsCA(t *testing.T) *caState {
 	t.Helper()
-	err := exec.Command(os.Args[0], "-test.no-such-flag").Run()
-	var e *exec.ExitError
-	if !errors.As(err, &e) || uint32(e.ExitCode()) == hrNotSupported {
-		t.Fatalf("want an exit error with another code, got %v", err)
+	ca, err := generateRunCAForOS("linux")
+	if err != nil {
+		t.Fatalf("generateRunCAForOS(linux): %v", err)
 	}
-	return err
+	if len(ca.cert.ExtKeyUsage) != 0 {
+		t.Fatalf("expected v3.12.2 test CA to have no EKU, got %v", ca.cert.ExtKeyUsage)
+	}
+	return ca
 }
 
-const (
-	notSupportedOut = "CertUtil: -addstore command FAILED: 0x80070032 (WIN32: 50 ERROR_NOT_SUPPORTED)\r\nCertUtil: The request is not supported.\r\n"
-	accessDeniedOut = "CertUtil: -addstore command FAILED: 0x80070005 (WIN32: 5 ERROR_ACCESS_DENIED)\r\nCertUtil: Access is denied.\r\n"
-	// windowsKeptCA is where keploy keeps a Windows user's CA. Rows that
-	// reach the record of a No (declinedRecord) keep theirs in a directory of
-	// their own (tempKeptCA), never in a real user's.
-	windowsKeptCA = `C:\Users\runner\AppData\Local\Keploy\ca\ca.crt`
-)
+// TestSetupNativeWindows_NeverWritesStoresKeyDirOrJDK proves native Windows CA
+// setup never invokes certutil, never invokes keytool, never writes ca.key or
+// ca.crt to %LOCALAPPDATA%\Keploy\ca, and never mutates any Windows store.
+func TestSetupNativeWindows_NeverWritesStoresKeyDirOrJDK(t *testing.T) {
+	localAppData := t.TempDir()
+	t.Setenv("LOCALAPPDATA", localAppData)
 
-func TestAStandardUserWhoseSessionCannotShowTheTrustPromptNeverAsksTheMachineStore(t *testing.T) {
-	keptCA := tempKeptCA(t)
-	c := &certutilAdds{userOut: []byte(notSupportedOut), userErr: exitErr(t)}
-	swapWindowsStore(t, notHeld, c, false)
-	err := installWindowsCA(context.Background(), zap.NewNop(), "x.crt", []byte("der"), keptCA)
-	if !errors.Is(err, errNoTrustPrompt) {
-		t.Fatalf("installWindowsCA = %v, want errNoTrustPrompt", err)
-	}
-	if !reflect.DeepEqual(c.calls, []bool{true}) {
-		t.Fatalf("certutil adds asked = %v (true: the user store), want the user store's only", c.calls)
-	}
-}
-
-func TestAStandardUsersOtherUserStoreFailureIsReturnedWithNoMachineStoreAndNoElevation(t *testing.T) {
-	keptCA := tempKeptCA(t)
-	c := &certutilAdds{userOut: []byte(accessDeniedOut), userErr: exitErr(t)}
-	swapWindowsStore(t, notHeld, c, false)
-	core, logs := observer.New(zapcore.DebugLevel)
-	err := installWindowsCA(context.Background(), zap.New(core), "x.crt", []byte("der"), keptCA)
-	if err != c.userErr {
-		t.Fatalf("installWindowsCA = %v, want the user store's error %v", err, c.userErr)
-	}
-	if !reflect.DeepEqual(c.calls, []bool{true}) {
-		t.Fatalf("certutil adds asked = %v, want the user store's only", c.calls)
-	}
-	var step string
-	for _, e := range logs.All() {
-		if s, ok := e.ContextMap()["next_step"].(string); ok {
-			step = s
+	// Plant tripwire certutil and keytool scripts on PATH / JAVA_HOME so any
+	// attempt to execute either tool immediately records a call.
+	tripwireLog := filepath.Join(t.TempDir(), "tripwire.log")
+	if runtime.GOOS != "windows" {
+		binDir := t.TempDir()
+		writeScript(t, filepath.Join(binDir, "certutil"), "echo \"certutil $*\" >> "+tripwireLog+"\nexit 1\n")
+		jdkDir := t.TempDir()
+		writeScript(t, filepath.Join(jdkDir, "bin", "keytool"), "echo \"keytool $*\" >> "+tripwireLog+"\nexit 1\n")
+		cc := filepath.Join(jdkDir, "lib", "security", "cacerts")
+		if err := os.MkdirAll(filepath.Dir(cc), 0o755); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if !strings.Contains(step, keptCA) || strings.Contains(strings.ToLower(step), "elevated") {
-		t.Fatalf("next_step = %q, want the kept CA's step and no elevation", step)
-	}
-}
-
-func TestAnElevatedRunThatCannotUseTheUserStoreFallsBackToTheMachineStore(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		machineErr error
-	}{{"the machine store takes it", nil}, {"the machine store refuses it", errors.New("machine refused")}} {
-		t.Run(tc.name, func(t *testing.T) {
-			keptCA := tempKeptCA(t)
-			c := &certutilAdds{userOut: []byte(notSupportedOut), userErr: exitErr(t), machineErr: tc.machineErr}
-			swapWindowsStore(t, notHeld, c, true)
-			core, logs := observer.New(zapcore.InfoLevel)
-			err := installWindowsCA(context.Background(), zap.New(core), "x.crt", []byte("der"), keptCA)
-			if err != tc.machineErr {
-				t.Fatalf("installWindowsCA = %v, want the machine store's answer %v", err, tc.machineErr)
-			}
-			if !reflect.DeepEqual(c.calls, []bool{true, false}) {
-				t.Fatalf("certutil adds asked = %v, want the user store's, then the machine store's", c.calls)
-			}
-			// A CA the machine store took is said in one INFO line naming
-			// that store; one it refused is not said to be there.
-			var named []observer.LoggedEntry
-			for _, e := range logs.All() {
-				if strings.Contains(e.Message, `LocalMachine\Root`) {
-					named = append(named, e)
-				}
-			}
-			want := 0
-			if tc.machineErr == nil {
-				want = 1
-			}
-			if len(named) != want || (want == 1 && named[0].Level != zapcore.InfoLevel) {
-				t.Fatalf("lines naming the machine store = %v, want %d at INFO", named, want)
-			}
-		})
-	}
-}
-
-// A CA either Windows ROOT store holds, the user's or the machine's (where an
-// administrator or a company's group policy puts it for every user), is
-// trusted: for a standard user in a session with no desktop, whose
-// certutil add would fail for want of the trust prompt, keploy's setup asks
-// certutil nothing, warns of nothing and leaves no hint.
-func TestACAThatEitherWindowsRootStoreHoldsIsReusedWithNoCertutilWarningOrHint(t *testing.T) {
-	held := func([]byte) (bool, error) { return true, nil }
-	unread := func([]byte) (bool, error) { return false, errors.New("store unread") }
-	for _, tc := range []struct {
-		name          string
-		user, machine func([]byte) (bool, error)
-	}{
-		{"the user's store", held, notHeld},
-		{"the machine's store, not the user's", notHeld, held},
-		{"the machine's store, the user's unread", unread, held},
-		{"both stores", held, held},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			keptCA := tempKeptCA(t)
-			c := &certutilAdds{userOut: []byte(notSupportedOut), userErr: exitErr(t)}
-			var askedUser, askedMachine []byte
-			swapWindowsStore(t, func(der []byte) (bool, error) { askedUser = der; return tc.user(der) }, c, false)
-			swapMachineStore(func(der []byte) (bool, error) { askedMachine = der; return tc.machine(der) })
-			noteUntrustedStore("a hint from an earlier setup")
-			core, logs := observer.New(zapcore.WarnLevel)
-			if _, err := trustOnWindows(context.Background(), zap.New(core), "x.crt", []byte("the CA"), keptCA); err != nil {
-				t.Fatalf("trustOnWindows = %v, want nil: a store holds the CA", err)
-			}
-			if len(c.calls) != 0 {
-				t.Fatalf("certutil adds asked = %v, want none: a store holds the CA", c.calls)
-			}
-			if string(askedUser) != "the CA" || (askedMachine != nil && string(askedMachine) != "the CA") {
-				t.Fatalf("stores asked for %q (user) and %q (machine), want the CA", askedUser, askedMachine)
-			}
-			if logs.Len() != 0 {
-				t.Fatalf("warnings = %v, want none: a store holds the CA", logs.All())
-			}
-			if why := UntrustedStoreWhy(); why != "" {
-				t.Fatalf("UntrustedStoreWhy = %q, want \"\": a store holds the CA", why)
-			}
-		})
-	}
-}
-
-// A store that cannot be read counts as not holding the CA: unless the other
-// holds it, the setup adds it to the user's store, as to an empty one.
-func TestACAThatNoReadableWindowsRootStoreHoldsIsAddedToTheUsers(t *testing.T) {
-	unread := func([]byte) (bool, error) { return true, errors.New("store unread") }
-	for _, tc := range []struct {
-		name          string
-		user, machine func([]byte) (bool, error)
-	}{
-		{"neither store holds it", notHeld, notHeld},
-		{"the user's unread, the machine's not holding it", unread, notHeld},
-		{"the user's not holding it, the machine's unread", notHeld, unread},
-		{"neither store read", unread, unread},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			keptCA := tempKeptCA(t)
-			c := &certutilAdds{}
-			swapWindowsStore(t, tc.user, c, false)
-			swapMachineStore(tc.machine)
-			if err := installWindowsCA(context.Background(), zap.NewNop(), "x.crt", []byte("der"), keptCA); err != nil {
-				t.Fatalf("installWindowsCA = %v, want nil", err)
-			}
-			if !reflect.DeepEqual(c.calls, []bool{true}) {
-				t.Fatalf("certutil adds asked = %v, want the user store's", c.calls)
-			}
-		})
-	}
-}
-
-func TestNoTrustPromptIsCertutilsNotSupportedCodeOnly(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		out  string
-		err  error
-		want bool
-	}{
-		{"not supported", notSupportedOut, exitErr(t), true},
-		{"access denied", accessDeniedOut, exitErr(t), false},
-		{"another failure", "", errors.New("certutil not found"), false},
-	} {
-		if got := noTrustPrompt([]byte(tc.out), tc.err); got != tc.want {
-			t.Errorf("%s: noTrustPrompt = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
-
-func TestCertutilAddsToTheUsersStoreOrTheMachines(t *testing.T) {
-	user := certutilCmd(context.Background(), true, "x.crt").Args
-	machine := certutilCmd(context.Background(), false, "x.crt").Args
-	if want := []string{"certutil", "-user", "-addstore", "-f", "ROOT", "x.crt"}; !reflect.DeepEqual(user, want) {
-		t.Fatalf("the user store's add = %q, want %q", user, want)
-	}
-	if want := []string{"certutil", "-addstore", "-f", "ROOT", "x.crt"}; !reflect.DeepEqual(machine, want) {
-		t.Fatalf("the machine store's add = %q, want %q", machine, want)
-	}
-}
-
-func TestASessionWithNoTrustPromptSetsTheCAUpAndNamesTheStep(t *testing.T) {
-	keptCA := tempKeptCA(t)
-	c := &certutilAdds{userOut: []byte(notSupportedOut), userErr: exitErr(t)}
-	swapWindowsStore(t, notHeld, c, false)
-	core, logs := observer.New(zapcore.WarnLevel)
-	if _, err := trustOnWindows(context.Background(), zap.New(core), "x.crt", []byte("der"), keptCA); err != nil {
-		t.Fatalf("trustOnWindows = %v, want nil: the app is given the CA where its runtime reads one", err)
-	}
-	why := UntrustedStoreWhy()
-	if !strings.Contains(why, storeOnlyClients) || !strings.Contains(why, `certutil -user -addstore ROOT "`+keptCA+`"`) {
-		t.Fatalf("UntrustedStoreWhy = %q, want the runtimes it refuses and the step for the kept CA", why)
-	}
-	if logs.Len() != 1 || logs.All()[0].ContextMap()["next_step"] != trustStep(keptCA) {
-		t.Fatalf("warnings = %v, want one naming the step", logs.All())
+		writeJKS(t, cc, "changeit", nil)
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("JAVA_HOME", jdkDir)
 	}
 
-	if _, err := trustOnWindows(context.Background(), zap.NewNop(), "x.crt", []byte("der"), ""); err != nil {
-		t.Fatalf("trustOnWindows with no kept CA = %v, want nil", err)
-	}
-	if why := UntrustedStoreWhy(); !strings.Contains(why, "LOCALAPPDATA") || strings.Contains(why, "certutil") {
-		t.Fatalf("UntrustedStoreWhy with no kept CA = %q, want that each run asks again", why)
-	}
+	// Verify the Windows store seam sees zero reads/deletes during setupNativeWindows.
+	stores := &rootStores{}
+	swapRootStores(t, stores, true)
 
-	// A later setup the store takes clears it.
-	c.userErr = nil
-	if _, err := trustOnWindows(context.Background(), zap.NewNop(), "x.crt", []byte("der"), keptCA); err != nil {
-		t.Fatalf("trustOnWindows = %v, want nil", err)
-	}
-	if why := UntrustedStoreWhy(); why != "" {
-		t.Fatalf("UntrustedStoreWhy after the store took the CA = %q, want empty", why)
-	}
-
-	// Any other failure is the setup's.
-	c.userOut, c.userErr = []byte(accessDeniedOut), exitErr(t)
-	if _, err := trustOnWindows(context.Background(), zap.NewNop(), "x.crt", []byte("der"), keptCA); err != c.userErr {
-		t.Fatalf("trustOnWindows = %v, want the user store's error", err)
-	}
-	if why := UntrustedStoreWhy(); why != "" {
-		t.Fatalf("UntrustedStoreWhy after a failed setup = %q, want empty", why)
-	}
-}
-
-// cancelledOut is certutil's answer when the user answers No to Windows'
-// prompt to trust the CA it adds to their ROOT store.
-const cancelledOut = "CertUtil: -addstore command FAILED: 0x800704c7 (WIN32: 1223 ERROR_CANCELLED)\r\nCertUtil: The operation was canceled by the user.\r\n"
-
-// A No to Windows' prompt to trust keploy's CA is the user's answer for every
-// trust store: an elevated run, which could write the machine's store and ask
-// nobody, adds the CA there no more than a standard user's run does.
-func TestANoToTheTrustPromptAddsTheCAToNoStoreElevatedOrNot(t *testing.T) {
-	for _, elevated := range []bool{true, false} {
-		t.Run(map[bool]string{true: "elevated", false: "standard user"}[elevated], func(t *testing.T) {
-			keptCA := tempKeptCA(t)
-			c := &certutilAdds{userOut: []byte(cancelledOut), userErr: exitErr(t)}
-			swapWindowsStore(t, notHeld, c, elevated)
-			err := installWindowsCA(context.Background(), zap.NewNop(), "x.crt", []byte("der"), keptCA)
-			if !errors.Is(err, errUserDeclined) {
-				t.Fatalf("installWindowsCA = %v, want errUserDeclined", err)
-			}
-			if !reflect.DeepEqual(c.calls, []bool{true}) {
-				t.Fatalf("certutil adds asked = %v (true: the user store), want only the user store's, the add the user said No to: no machine-store write", c.calls)
-			}
-		})
-	}
-}
-
-// A Yes puts keploy's CA in the store Windows asked about, the user's, and in
-// no other: an elevated run writes the machine's store only when the user's
-// cannot take the CA at all (TestAnElevatedRunThatCannotUseTheUserStoreFallsBackToTheMachineStore).
-func TestAYesToTheTrustPromptPutsTheCAInTheUsersStoreOnlyElevatedOrNot(t *testing.T) {
-	for _, elevated := range []bool{true, false} {
-		t.Run(map[bool]string{true: "elevated", false: "standard user"}[elevated], func(t *testing.T) {
-			keptCA := tempKeptCA(t)
-			c := &certutilAdds{}
-			swapWindowsStore(t, notHeld, c, elevated)
-			if err := installWindowsCA(context.Background(), zap.NewNop(), "x.crt", []byte("der"), keptCA); err != nil {
-				t.Fatalf("installWindowsCA = %v, want nil", err)
-			}
-			if !reflect.DeepEqual(c.calls, []bool{true}) {
-				t.Fatalf("certutil adds asked = %v, want the user store's only", c.calls)
-			}
-		})
-	}
-}
-
-func TestUserDeclinedIsCertutilsCancelledCodeOnly(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		out  string
-		err  error
-		want bool
-	}{
-		{"cancelled", cancelledOut, exitErr(t), true},
-		{"cancelled, the code in upper case", strings.ToUpper(cancelledOut), exitErr(t), true},
-		{"not supported", notSupportedOut, exitErr(t), false},
-		{"access denied", accessDeniedOut, exitErr(t), false},
-		{"another failure", "", errors.New("certutil not found"), false},
-	} {
-		if got := userDeclined([]byte(tc.out), tc.err); got != tc.want {
-			t.Errorf("%s: userDeclined = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-	if noTrustPrompt([]byte(cancelledOut), exitErr(t)) {
-		t.Error("noTrustPrompt(certutil's cancelled answer) = true, want false: a No is not a session with no desktop")
-	}
-}
-
-// After a No the run goes on, the app given keploy's CA where its runtime
-// reads one; the warning and each lost handshake's reason
-// (UntrustedStoreWhy) say what does not work and how to opt in.
-func TestANoToTheTrustPromptGoesOnSayingWhatDoesNotWorkAndHowToOptIn(t *testing.T) {
-	for _, elevated := range []bool{true, false} {
-		t.Run(map[bool]string{true: "elevated", false: "standard user"}[elevated], func(t *testing.T) {
-			kept := tempKeptCA(t)
-			c := &certutilAdds{userOut: []byte(cancelledOut), userErr: exitErr(t)}
-			swapWindowsStore(t, notHeld, c, elevated)
-			core, logs := observer.New(zapcore.WarnLevel)
-			declined, err := trustOnWindows(context.Background(), zap.New(core), "x.crt", []byte("der"), kept)
-			if err != nil || !declined {
-				t.Fatalf("trustOnWindows = %v, %v; want declined, nil: the run goes on", declined, err)
-			}
-			if !reflect.DeepEqual(c.calls, []bool{true}) {
-				t.Fatalf("certutil adds asked = %v, want the user store's only", c.calls)
-			}
-			why := UntrustedStoreWhy()
-			if !strings.Contains(why, "answered No") || !strings.Contains(why, storeOnlyClients) || !strings.Contains(why, `certutil -user -addstore ROOT "`+kept+`"`) {
-				t.Fatalf("UntrustedStoreWhy = %q, want the No, the runtimes it refuses and the opt-in step for the kept CA", why)
-			}
-			if logs.Len() != 1 {
-				t.Fatalf("warnings = %v, want one", logs.All())
-			}
-			w := logs.All()[0]
-			if w.ContextMap()["next_step"] != optInStep(kept) || !strings.Contains(w.Message, "no trust store") ||
-				!strings.Contains(w.Message, storeOnlyClients) || !strings.Contains(w.Message, "HTTPS calls fail") ||
-				!strings.Contains(w.Message, "go 1.27 or later") {
-				t.Fatalf("warning = %q %v, want what does not work and the opt-in step", w.Message, w.ContextMap())
-			}
-		})
-	}
-	c := &certutilAdds{userOut: []byte(cancelledOut), userErr: exitErr(t)}
-	swapWindowsStore(t, notHeld, c, true)
-	if declined, err := trustOnWindows(context.Background(), zap.NewNop(), "x.crt", []byte("der"), ""); err != nil || !declined {
-		t.Fatalf("trustOnWindows with no kept CA = %v, %v; want declined, nil", declined, err)
-	}
-	if why := UntrustedStoreWhy(); !strings.Contains(why, "LOCALAPPDATA") || strings.Contains(why, "certutil") {
-		t.Fatalf("UntrustedStoreWhy with no kept CA = %q, want that each run asks again", why)
-	}
-	// A session with no desktop is not a No.
-	c.userOut = []byte(notSupportedOut)
-	swapWindowsStore(t, notHeld, c, false)
-	if declined, err := trustOnWindows(context.Background(), zap.NewNop(), "x.crt", []byte("der"), tempKeptCA(t)); err != nil || declined {
-		t.Fatalf("trustOnWindows with no desktop = %v, %v; want not declined, nil", declined, err)
-	}
-}
-
-// swapJavaImport has setupNativeWindows import into a JDK keystore through
-// a recorder, for the row, and returns how many imports were asked.
-func swapJavaImport(t *testing.T) *int {
-	t.Helper()
-	asked := new(int)
-	real := installJavaCAForHomeFn
-	installJavaCAForHomeFn = func(context.Context, *zap.Logger, string, string, string) (javaInstall, error) {
-		*asked++
-		return javaInstall{}, nil
-	}
-	t.Cleanup(func() { installJavaCAForHomeFn = real })
-	return asked
-}
-
-// The JDK's keystore is a trust store too, read by every program of that
-// JDK: after a No keploy imports its CA into none, and the run's CA setup is
-// still over (the env vars, and Java's truststore the client points
-// JAVA_TOOL_OPTIONS at). After a Yes it imports it, as before.
-func TestANoToTheTrustPromptImportsTheCAIntoNoJDKKeystore(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		userOut    string
-		declined   bool
-		wantImport int
-	}{
-		{"No", cancelledOut, true, 0},
-		{"Yes", "", false, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, k := range []string{"NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CARGO_HTTP_CAINFO"} {
-				t.Setenv(k, "")
-			}
-			ResetCAReadyForTest()
-			t.Cleanup(ResetCAReadyForTest)
-			t.Cleanup(func() { recordNativeInstall(nil) })
-			c := &certutilAdds{}
-			if tc.declined {
-				c.userOut, c.userErr = []byte(tc.userOut), exitErr(t)
-			}
-			swapWindowsStore(t, notHeld, c, true)
-			imports := swapJavaImport(t)
-			ca, err := generateRunCA()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := setupNativeWindows(context.Background(), zap.NewNop(), ca, ephemeralStore{}, "", runAlias(ca)); err != nil {
-				t.Fatalf("setupNativeWindows = %v, want nil", err)
-			}
-			if *imports != tc.wantImport {
-				t.Fatalf("JDK keystore imports asked = %d, want %d", *imports, tc.wantImport)
-			}
-			if !reflect.DeepEqual(c.calls, []bool{true}) {
-				t.Fatalf("certutil adds asked = %v, want the user store's only", c.calls)
-			}
-			select {
-			case <-CAReady():
-			default:
-				t.Fatal("the CA setup is not over: the run must go on")
-			}
-		})
-	}
-}
-
-// tempKeptCA is a kept CA's path in a directory of the row's own, where the
-// record of a No (declinedRecord) goes.
-func tempKeptCA(t *testing.T) string {
-	t.Helper()
-	return filepath.Join(t.TempDir(), caCertFileName)
-}
-
-// A No outlives the run that heard it: a later elevated run that cannot ask
-// (no desktop) puts the CA in the machine's store no more than that run did.
-// A Yes clears it, and so does the CA found in a store (the user trusted it
-// by hand); after that, such a run falls back to the machine's store again.
-func TestANoIsRecordedSoALaterElevatedRunThatCannotAskWritesNoStore(t *testing.T) {
-	held := func([]byte) (bool, error) { return true, nil }
-	for _, tc := range []struct {
-		name  string
-		clear func(t *testing.T, kept string)
-	}{
-		{"a later Yes clears it", func(t *testing.T, kept string) {
-			swapWindowsStore(t, notHeld, &certutilAdds{}, false)
-			if err := installWindowsCA(context.Background(), zap.NewNop(), "x.crt", []byte("der"), kept); err != nil {
-				t.Fatalf("installWindowsCA after a Yes = %v, want nil", err)
-			}
-		}},
-		{"the CA found in a store clears it", func(t *testing.T, kept string) {
-			swapWindowsStore(t, held, &certutilAdds{}, false)
-			if err := installWindowsCA(context.Background(), zap.NewNop(), "x.crt", []byte("der"), kept); err != nil {
-				t.Fatalf("installWindowsCA with the CA in a store = %v, want nil", err)
-			}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			kept := tempKeptCA(t)
-			// The No, in a standard user's run with a desktop.
-			swapWindowsStore(t, notHeld, &certutilAdds{userOut: []byte(cancelledOut), userErr: exitErr(t)}, false)
-			if err := installWindowsCA(context.Background(), zap.NewNop(), "x.crt", []byte("der"), kept); !errors.Is(err, errUserDeclined) {
-				t.Fatalf("installWindowsCA = %v, want errUserDeclined", err)
-			}
-			if _, err := os.Stat(filepath.Join(filepath.Dir(kept), declinedRecordName)); err != nil {
-				t.Fatalf("the No is not recorded beside the kept CA: %v", err)
-			}
-			// A later elevated run with no desktop.
-			noDesktop := &certutilAdds{userOut: []byte(notSupportedOut), userErr: exitErr(t)}
-			swapWindowsStore(t, notHeld, noDesktop, true)
-			core, logs := observer.New(zapcore.WarnLevel)
-			declined, err := trustOnWindows(context.Background(), zap.New(core), "x.crt", []byte("der"), kept)
-			if err != nil || !declined {
-				t.Fatalf("trustOnWindows after a recorded No = %v, %v; want declined, nil", declined, err)
-			}
-			if !reflect.DeepEqual(noDesktop.calls, []bool{true}) {
-				t.Fatalf("certutil adds asked = %v, want the user store's only: no machine-store write after a recorded No", noDesktop.calls)
-			}
-			// It says the No is an earlier run's, where it is recorded, and
-			// steps that work from a run that cannot ask.
-			record := filepath.Join(filepath.Dir(kept), declinedRecordName)
-			if logs.Len() != 1 {
-				t.Fatalf("warnings = %v, want one", logs.All())
-			}
-			w := logs.All()[0]
-			if !strings.Contains(w.Message, "earlier run") || w.ContextMap()["record_of_the_no"] != record || w.ContextMap()["next_step"] != declinedEarlierStep(kept) {
-				t.Fatalf("warning = %q %v, want the earlier run's No, its record and the steps for a run that cannot ask", w.Message, w.ContextMap())
-			}
-			if step := declinedEarlierStep(kept); !strings.Contains(step, "session signed in to the desktop") || !strings.Contains(step, record) {
-				t.Fatalf("declinedEarlierStep = %q, want the desktop session's step and the record to delete", step)
-			}
-			if why := UntrustedStoreWhy(); !strings.Contains(why, "earlier run") {
-				t.Fatalf("UntrustedStoreWhy = %q, want the earlier run's No", why)
-			}
-
-			tc.clear(t, kept)
-			if declinedBefore(kept) {
-				t.Fatal("the record of the No is still there")
-			}
-			noDesktop = &certutilAdds{userOut: []byte(notSupportedOut), userErr: exitErr(t)}
-			swapWindowsStore(t, notHeld, noDesktop, true)
-			if err := installWindowsCA(context.Background(), zap.NewNop(), "x.crt", []byte("der"), kept); err != nil {
-				t.Fatalf("installWindowsCA = %v, want nil: the machine store takes it", err)
-			}
-			if !reflect.DeepEqual(noDesktop.calls, []bool{true, false}) {
-				t.Fatalf("certutil adds asked = %v, want the user store's, then the machine store's", noDesktop.calls)
-			}
-		})
-	}
-}
-
-// With no kept CA, or a kept CA's path that names no directory here, a No is
-// recorded nowhere.
-func TestANoIsRecordedOnlyBesideAKeptCA(t *testing.T) {
-	for _, kept := range []string{"", "relative/ca.crt", windowsKeptCA} {
-		if filepath.IsAbs(kept) {
-			continue // windowsKeptCA is absolute on Windows
-		}
-		if p := declinedRecord(kept); p != "" {
-			t.Errorf("declinedRecord(%q) = %q, want none", kept, p)
-		}
-	}
-	kept := tempKeptCA(t)
-	if want := filepath.Join(filepath.Dir(kept), declinedRecordName); declinedRecord(kept) != want {
-		t.Fatalf("declinedRecord(%q) = %q, want %q", kept, declinedRecord(kept), want)
-	}
-}
-
-// The machine store is the fallback only for an elevated run whose user store
-// could not ask (no desktop): a failure keploy cannot name could be a No in a
-// form it does not know, so it is the setup's, as for a standard user.
-func TestAnElevatedRunFallsBackToTheMachineStoreOnlyWhenTheUserStoreCouldNotAsk(t *testing.T) {
-	c := &certutilAdds{userOut: []byte(accessDeniedOut), userErr: exitErr(t)}
-	swapWindowsStore(t, notHeld, c, true)
-	err := installWindowsCA(context.Background(), zap.NewNop(), "x.crt", []byte("der"), tempKeptCA(t))
-	if err != c.userErr {
-		t.Fatalf("installWindowsCA = %v, want the user store's error %v", err, c.userErr)
-	}
-	if !reflect.DeepEqual(c.calls, []bool{true}) {
-		t.Fatalf("certutil adds asked = %v, want the user store's only: no machine-store write for a failure keploy cannot name", c.calls)
-	}
-}
-
-// The setup records a No beside the CA its store keeps, and a later standard
-// user's run that cannot ask (no desktop) holds to it: no JDK keystore gets
-// the CA, and the warning names the earlier run's No.
-func TestANoRecordedBesideTheKeptCAHoldsForAStandardUsersRunThatCannotAsk(t *testing.T) {
-	for _, k := range []string{"NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CARGO_HTTP_CAINFO"} {
-		t.Setenv(k, "")
-	}
 	ResetCAReadyForTest()
 	t.Cleanup(ResetCAReadyForTest)
-	t.Cleanup(func() { recordNativeInstall(nil) })
-	store := &fileStore{dir: t.TempDir()}
-	ca, err := generateRunCA()
+	t.Cleanup(func() { recordNativeInstall(nil); noteUntrustedStore("") })
+	noteUntrustedStore("stale hint from before")
+
+	store := selectCAStoreForOS(zap.NewNop(), false, "windows")
+	if _, ok := store.(*ephemeralStore); !ok {
+		t.Fatalf("selectCAStoreForOS(windows) = %T, want *ephemeralStore", store)
+	}
+	ca, err := generateRunCAForOS("windows")
 	if err != nil {
 		t.Fatal(err)
 	}
-	imports := swapJavaImport(t)
+	setActiveCA(ca)
 
-	swapWindowsStore(t, notHeld, &certutilAdds{userOut: []byte(cancelledOut), userErr: exitErr(t)}, false)
-	if err := setupNativeWindows(context.Background(), zap.NewNop(), ca, store, "", runAlias(ca)); err != nil {
-		t.Fatalf("setupNativeWindows after a No = %v, want nil", err)
-	}
-	if _, err := os.Stat(filepath.Join(store.dir, declinedRecordName)); err != nil {
-		t.Fatalf("the No is not recorded beside the kept CA in %s: %v", store.dir, err)
-	}
-
-	ResetCAReadyForTest()
-	noDesktop := &certutilAdds{userOut: []byte(notSupportedOut), userErr: exitErr(t)}
-	swapWindowsStore(t, notHeld, noDesktop, false)
-	core, logs := observer.New(zapcore.WarnLevel)
-	if err := setupNativeWindows(context.Background(), zap.New(core), ca, store, "", runAlias(ca)); err != nil {
-		t.Fatalf("setupNativeWindows with no desktop = %v, want nil", err)
-	}
-	if *imports != 0 {
-		t.Fatalf("JDK keystore imports asked = %d, want none after a No", *imports)
-	}
-	if !reflect.DeepEqual(noDesktop.calls, []bool{true}) {
-		t.Fatalf("certutil adds asked = %v, want the user store's only", noDesktop.calls)
-	}
-	if logs.Len() != 1 || !strings.Contains(logs.All()[0].Message, "earlier run") {
-		t.Fatalf("warnings = %v, want one naming the earlier run's No", logs.All())
+	if err := setupNativeWindows(context.Background(), zap.NewNop()); err != nil {
+		t.Fatalf("setupNativeWindows = %v, want nil", err)
 	}
 	select {
 	case <-CAReady():
 	default:
-		t.Fatal("the CA setup is not over: the run must go on")
+		t.Fatal("CAReady() was not closed by setupNativeWindows")
+	}
+	if why := UntrustedStoreWhy(); why == "" {
+		t.Fatal("UntrustedStoreWhy() = empty, want store-only client guidance")
+	}
+	if _, err := os.Stat(filepath.Join(localAppData, "Keploy", "ca")); !os.IsNotExist(err) {
+		t.Fatalf("setupNativeWindows created persisted CA dir (%v); ca.key must never be written to disk", err)
+	}
+	if len(stores.deletes) != 0 {
+		t.Fatalf("unexpected store mutations during setupNativeWindows: %v", stores.deletes)
+	}
+	if b, err := os.ReadFile(tripwireLog); err == nil && len(b) > 0 {
+		t.Fatalf("setupNativeWindows invoked external trust-store tool:\n%s", b)
 	}
 }
 
-// A recorded No answers only a run that could not ask: any other failure of
-// the user store's add is the setup's, said as it is, and no store, a JDK's
-// included, gets the CA.
-func TestARecordedNoDoesNotHideAnotherFailureOfTheUserStore(t *testing.T) {
-	for _, k := range []string{"NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CARGO_HTTP_CAINFO"} {
-		t.Setenv(k, "")
-	}
-	ResetCAReadyForTest()
-	t.Cleanup(ResetCAReadyForTest)
-	t.Cleanup(func() { recordNativeInstall(nil) })
-	store := &fileStore{dir: t.TempDir()}
-	if err := os.WriteFile(filepath.Join(store.dir, declinedRecordName), []byte("an earlier No\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	ca, err := generateRunCA()
+// TestIsLegacyPersistedWindowsKeployCA_SafetyGuards verifies the fallback
+// matcher catches legacy unconstrained Keploy MITM CAs and never matches user
+// CAs, forged non-self-signed certs, non-CA leaves, or new EKU-constrained
+// ephemeral Windows CAs.
+func TestIsLegacyPersistedWindowsKeployCA_SafetyGuards(t *testing.T) {
+	legacyPersisted := legacyPersistedWindowsCA(t)
+	newConstrained, err := generateRunCAForOS("windows")
 	if err != nil {
 		t.Fatal(err)
 	}
-	imports := swapJavaImport(t)
-	for _, elevated := range []bool{true, false} {
-		c := &certutilAdds{userOut: []byte(accessDeniedOut), userErr: exitErr(t)}
-		swapWindowsStore(t, notHeld, c, elevated)
-		if err := setupNativeWindows(context.Background(), zap.NewNop(), ca, store, "", runAlias(ca)); err != c.userErr {
-			t.Fatalf("elevated=%v: setupNativeWindows = %v, want the user store's error %v", elevated, err, c.userErr)
+	userCA := selfSignedDER(t, "Corp Root CA")
+	samePrefixNonCA := func() []byte {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if !reflect.DeepEqual(c.calls, []bool{true}) {
-			t.Fatalf("elevated=%v: certutil adds asked = %v, want the user store's only", elevated, c.calls)
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: caCNPrefix + "notaca"},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			BasicConstraintsValid: true,
+			IsCA:                  false,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return der
+	}()
+	// Same CN prefix + IsCA + no EKU, but signed by a DIFFERENT issuer (not self-signed).
+	forgedByOther := func() []byte {
+		issuerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issuerTmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(2),
+			Subject:               pkix.Name{CommonName: "Other Issuer"},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			KeyUsage:              x509.KeyUsageCertSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		issuerDER, err := x509.CreateCertificate(rand.Reader, issuerTmpl, issuerTmpl, &issuerKey.PublicKey, issuerKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issuerCert, err := x509.ParseCertificate(issuerDER)
+		if err != nil {
+			t.Fatal(err)
+		}
+		childKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		childTmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(3),
+			Subject:               pkix.Name{CommonName: caCNPrefix + "forged"},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			KeyUsage:              x509.KeyUsageCertSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, childTmpl, issuerCert, &childKey.PublicKey, issuerKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return der
+	}()
+
+	for _, tc := range []struct {
+		name string
+		der  []byte
+		want bool
+	}{
+		{"legacy persisted unconstrained Keploy MITM CA", legacyPersisted.der, true},
+		{"new EKU-constrained ephemeral Windows CA", newConstrained.der, false},
+		{"unrelated user CA", userCA, false},
+		{"Keploy CN prefix but IsCA=false", samePrefixNonCA, false},
+		{"Keploy CN prefix but not self-signed", forgedByOther, false},
+		{"retired My Custom CA (handled separately by fingerprint)", legacyCADER(t), false},
+		{"malformed DER", []byte("not-der"), false},
+	} {
+		if got := isLegacyPersistedWindowsKeployCA(tc.der); got != tc.want {
+			t.Errorf("%s: isLegacyPersistedWindowsKeployCA = %v, want %v", tc.name, got, tc.want)
 		}
 	}
-	if *imports != 0 {
-		t.Fatalf("JDK keystore imports asked = %d, want none: the setup failed", *imports)
+}
+
+// TestLegacyClean_RemovesAllV3122Leftovers_Elevated seeds every v3.12.2
+// Windows leftover — %LOCALAPPDATA%\Keploy\ca\{ca.key, ca.crt, trust-declined},
+// CurrentUser\Root & LocalMachine\Root entries (both persisted Keploy MITM CA
+// and retired My Custom CA, plus an orphaned persisted CA with no ca.crt), and
+// JDK cacerts entries — and asserts `keploy ca clean` (SweepLegacyCAAggressive)
+// removes all of them while leaving unrelated user CAs untouched, and is
+// idempotent on a second run.
+func TestLegacyClean_RemovesAllV3122Leftovers_Elevated(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake keytool helper uses a POSIX shell wrapper")
+	}
+	oldPaths := caStorePath
+	caStorePath = []string{t.TempDir() + "/"}
+	t.Cleanup(func() { caStorePath = oldPaths })
+	useTempDir(t)
+
+	persisted := legacyPersistedWindowsCA(t)
+	orphaned := legacyPersistedWindowsCA(t) // no ca.crt on disk — exercises fallback matching
+	constrained, err := generateRunCAForOS("windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyStatic := legacyCADER(t)
+	corpRoot := selfSignedDER(t, "Corp Root CA")
+
+	// Seed %LOCALAPPDATA%\Keploy\ca\{ca.key, ca.crt, trust-declined}.
+	keyDir := filepath.Join(t.TempDir(), "Keploy", "ca")
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string][]byte{
+		caKeyFileName:      persisted.keyPEM,
+		caCertFileName:     persisted.certPEM,
+		declinedRecordName: []byte("the user answered No\n"),
+	} {
+		if err := os.WriteFile(filepath.Join(keyDir, name), content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	swapWindowsLegacyKeyDir(t, keyDir)
+
+	// Seed CurrentUser\Root and LocalMachine\Root.
+	stores := &rootStores{held: map[winRootStore][][]byte{
+		userRootStore:    {corpRoot, persisted.der, orphaned.der, legacyStatic, constrained.der},
+		machineRootStore: {corpRoot, persisted.der, legacyStatic},
+	}}
+	swapRootStores(t, stores, true)
+
+	// Seed JDK cacerts (JKS) with persisted keploy-mitm-<id>, retired keployCA, and corp-root.
+	jdkDir := filepath.Join(t.TempDir(), "jdk")
+	_, calls := fakeDeletingKeytool(t, jdkDir)
+	cacerts := filepath.Join(jdkDir, "lib", "security", "cacerts")
+	if err := os.MkdirAll(filepath.Dir(cacerts), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	persistedAlias := runAlias(persisted)
+	writeJKS(t, cacerts, "changeit", map[string][]byte{
+		persistedAlias: persisted.der,
+		legacyCAAlias:  legacyStatic,
+		"corp-root":    corpRoot,
+	})
+	t.Setenv("JAVA_HOME", jdkDir)
+	t.Setenv("PATH", filepath.Join(t.TempDir(), "no-bin"))
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	SweepLegacyCAAggressive(context.Background(), zap.New(core), false)
+
+	// 1. %LOCALAPPDATA%\Keploy\ca and all 3 files must be completely gone.
+	if _, err := os.Stat(keyDir); !os.IsNotExist(err) {
+		t.Fatalf("persisted key dir %s still exists after clean (%v)", keyDir, err)
+	}
+
+	// 2. CurrentUser\Root keeps only corpRoot and EKU-constrained cert.
+	wantUser := [][]byte{corpRoot, constrained.der}
+	if !reflect.DeepEqual(stores.held[userRootStore], wantUser) {
+		t.Fatalf("CurrentUser\\Root after clean holds %d certs, want 2 (corpRoot + constrained)", len(stores.held[userRootStore]))
+	}
+
+	// 3. LocalMachine\Root keeps only corpRoot.
+	wantMachine := [][]byte{corpRoot}
+	if !reflect.DeepEqual(stores.held[machineRootStore], wantMachine) {
+		t.Fatalf("LocalMachine\\Root after clean holds %d certs, want 1 (corpRoot)", len(stores.held[machineRootStore]))
+	}
+
+	// 4. JDK cacerts keeps only corp-root.
+	gotAliases := keystoreAliases(t, cacerts, "changeit", map[string]string{
+		string(persisted.der): "persisted",
+		string(legacyStatic):  "legacy",
+		string(corpRoot):      "corp",
+	})
+	if !reflect.DeepEqual(gotAliases, []string{"corp-root=corp"}) {
+		t.Fatalf("JDK cacerts aliases after clean = %v, want [corp-root=corp]", gotAliases)
+	}
+
+	// 5. Key compromise advisory must be logged when ca.key was removed.
+	var sawAdvisory bool
+	for _, e := range logs.All() {
+		if strings.Contains(e.Message, "compromised") {
+			sawAdvisory = true
+		}
+	}
+	if !sawAdvisory {
+		t.Fatalf("expected INFO log advising user to treat removed key as compromised; logs=%v", logs.All())
+	}
+
+	// 6. Second run must be a complete idempotent no-op.
+	stores.deletes = nil
+	callsBefore := len(readCalls(t, calls))
+	SweepLegacyCAAggressive(context.Background(), zap.NewNop(), false)
+	if len(stores.deletes) != 0 {
+		t.Fatalf("second clean attempted store deletes: %v", stores.deletes)
+	}
+	if len(readCalls(t, calls)) != callsBefore {
+		t.Fatalf("second clean ran extra keytool commands: %v", readCalls(t, calls)[callsBefore:])
+	}
+}
+
+// TestLegacyClean_NonElevatedWarnsWithExactAdminGuidance proves that when a
+// standard (non-elevated) user runs `keploy ca clean` and a persisted Keploy CA
+// exists in LocalMachine\Root, it still cleans CurrentUser\Root and deletes
+// %LOCALAPPDATA%\Keploy\ca\ca.key, leaves LocalMachine\Root untouched, and logs
+// a loud WARN with the exact elevated `keploy ca clean` + `certutil -delstore`
+// commands.
+func TestLegacyClean_NonElevatedWarnsWithExactAdminGuidance(t *testing.T) {
+	oldPaths := caStorePath
+	caStorePath = []string{t.TempDir() + "/"}
+	t.Cleanup(func() { caStorePath = oldPaths })
+	useTempDir(t)
+	t.Setenv("JAVA_HOME", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+
+	persisted := legacyPersistedWindowsCA(t)
+	thumb := sha1.Sum(persisted.der)
+	thumbHex := hex.EncodeToString(thumb[:])
+
+	keyDir := filepath.Join(t.TempDir(), "Keploy", "ca")
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keyDir, caKeyFileName), persisted.keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keyDir, caCertFileName), persisted.certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	swapWindowsLegacyKeyDir(t, keyDir)
+
+	stores := &rootStores{held: map[winRootStore][][]byte{
+		userRootStore:    {persisted.der},
+		machineRootStore: {persisted.der},
+	}}
+	swapRootStores(t, stores, false)
+
+	core, logs := observer.New(zapcore.WarnLevel)
+	SweepLegacyCAAggressive(context.Background(), zap.New(core), false)
+
+	// User store and persisted key dir were cleaned.
+	if len(stores.held[userRootStore]) != 0 {
+		t.Fatalf("CurrentUser\\Root still holds %d certs", len(stores.held[userRootStore]))
+	}
+	if _, err := os.Stat(filepath.Join(keyDir, caKeyFileName)); !os.IsNotExist(err) {
+		t.Fatalf("ca.key still exists after non-elevated clean (%v)", err)
+	}
+
+	// LocalMachine\Root was NOT deleted and produced a loud WARN with exact guidance.
+	if len(stores.held[machineRootStore]) != 1 {
+		t.Fatal("non-elevated clean unexpectedly modified LocalMachine\\Root")
+	}
+	if !reflect.DeepEqual(stores.deletes, []storeDelete{{userRootStore, persisted.der}}) {
+		t.Fatalf("store deletes = %v, want only userRootStore", stores.deletes)
+	}
+	if logs.Len() != 1 {
+		t.Fatalf("warnings = %v, want 1 warning for LocalMachine\\Root", logs.All())
+	}
+	w := logs.All()[0]
+	step, _ := w.ContextMap()["next_step"].(string)
+	if !strings.Contains(w.Message, `LocalMachine\Root`) || !strings.Contains(w.Message, "not elevated") {
+		t.Fatalf("warning message = %q, want LocalMachine\\Root and not elevated", w.Message)
+	}
+	if !strings.Contains(step, "keploy ca clean") || !strings.Contains(step, "certutil -delstore ROOT "+thumbHex) || !strings.Contains(step, "administrator") {
+		t.Fatalf("next_step = %q, want administrator guidance with 'keploy ca clean' and exact thumbprint %s", step, thumbHex)
+	}
+}
+
+// TestLegacyClean_HeadlessUserRootRemovalStillDeletesKeyAndWarns verifies that
+// in a headless session (no desktop for Windows' removal dialog), `keploy ca
+// clean` still destroys %LOCALAPPDATA%\Keploy\ca\ca.key immediately and warns
+// with the exact desktop command to remove the public cert.
+func TestLegacyClean_HeadlessUserRootRemovalStillDeletesKeyAndWarns(t *testing.T) {
+	oldPaths := caStorePath
+	caStorePath = []string{t.TempDir() + "/"}
+	t.Cleanup(func() { caStorePath = oldPaths })
+	useTempDir(t)
+	t.Setenv("JAVA_HOME", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+
+	persisted := legacyPersistedWindowsCA(t)
+	thumb := sha1.Sum(persisted.der)
+	thumbHex := hex.EncodeToString(thumb[:])
+
+	keyDir := filepath.Join(t.TempDir(), "Keploy", "ca")
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keyDir, caKeyFileName), persisted.keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keyDir, caCertFileName), persisted.certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	swapWindowsLegacyKeyDir(t, keyDir)
+
+	stores := &rootStores{
+		held:      map[winRootStore][][]byte{userRootStore: {persisted.der}},
+		deleteErr: map[winRootStore]error{userRootStore: errRemovalNoPrompt},
+	}
+	swapRootStores(t, stores, false)
+
+	core, logs := observer.New(zapcore.WarnLevel)
+	SweepLegacyCAAggressive(context.Background(), zap.New(core), false)
+
+	// Even though user-store removal could not show a dialog, ca.key MUST be gone.
+	if _, err := os.Stat(filepath.Join(keyDir, caKeyFileName)); !os.IsNotExist(err) {
+		t.Fatalf("ca.key survived headless clean (%v)", err)
+	}
+	if logs.Len() != 1 || !strings.Contains(logs.All()[0].Message, "no desktop") {
+		t.Fatalf("warnings = %v, want 1 no-desktop warning", logs.All())
+	}
+	step, _ := logs.All()[0].ContextMap()["next_step"].(string)
+	if !strings.Contains(step, "certutil -user -delstore ROOT "+thumbHex) || !strings.Contains(step, "keploy ca clean") {
+		t.Fatalf("next_step = %q, want desktop removal command with thumbprint %s", step, thumbHex)
+	}
+}
+
+// TestLegacyClean_PKCS12AndAdminRequiredJDKWarn proves PKCS12 cacerts (JDK 18+)
+// are cleaned via keytool -list/-exportcert/-delete, and a failed keytool
+// -delete (e.g. Program Files JDK needing admin) logs a loud WARN with guidance.
+func TestLegacyClean_PKCS12AndAdminRequiredJDKWarn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake keytool is a POSIX shell script")
+	}
+	persisted := legacyPersistedWindowsCA(t)
+	persistedAlias := runAlias(persisted)
+
+	t.Run("PKCS12 keystore deletes persisted keploy-mitm alias", func(t *testing.T) {
+		dir := t.TempDir()
+		calls := filepath.Join(dir, "calls")
+		jdk := filepath.Join(dir, "jdk")
+		pemPath := filepath.Join(dir, "persisted.pem")
+		if err := os.WriteFile(pemPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: persisted.der}), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeScript(t, filepath.Join(jdk, "bin", "keytool"),
+			"echo \"keytool $*\" >> "+calls+"\n"+
+				"case \"$1\" in\n"+
+				"  -list) printf '%s, Jan 1, 2026, trustedCertEntry,\\n' '"+persistedAlias+"';;\n"+
+				"  -exportcert) case \"$4\" in '"+persistedAlias+"') /bin/cat "+pemPath+";; *) exit 1;; esac;;\n"+
+				"  -delete) exit 0;;\n"+
+				"esac\n")
+		cc := filepath.Join(jdk, "lib", "security", "cacerts")
+		if err := os.MkdirAll(filepath.Dir(cc), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cc, []byte("PKCS12"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("JAVA_HOME", jdk)
+		swapWindowsLegacyKeyDir(t, filepath.Join(dir, "Keploy", "ca"))
+
+		SweepLegacyJavaAlias(context.Background(), zap.NewNop())
+		got := readCalls(t, calls)
+		var sawDelete bool
+		for _, line := range got {
+			if strings.HasPrefix(line, "keytool -delete -alias "+persistedAlias+" ") {
+				sawDelete = true
+			}
+		}
+		if !sawDelete {
+			t.Fatalf("expected keytool -delete for %s on PKCS12 keystore; calls=%q", persistedAlias, got)
+		}
+	})
+
+	t.Run("failed keytool delete warns loudly with admin guidance", func(t *testing.T) {
+		dir := t.TempDir()
+		jdk := filepath.Join(dir, "jdk")
+		_, _ = fakeDeletingKeytool(t, jdk)
+		t.Setenv(envFakeKeytoolFails, "1")
+		cc := filepath.Join(jdk, "lib", "security", "cacerts")
+		if err := os.MkdirAll(filepath.Dir(cc), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeJKS(t, cc, "changeit", map[string][]byte{persistedAlias: persisted.der})
+		t.Setenv("JAVA_HOME", jdk)
+		swapWindowsLegacyKeyDir(t, filepath.Join(dir, "Keploy", "ca"))
+
+		core, logs := observer.New(zapcore.WarnLevel)
+		SweepLegacyJavaAlias(context.Background(), zap.New(core))
+		if logs.Len() != 1 {
+			t.Fatalf("warnings = %v, want 1 warning when keytool -delete fails", logs.All())
+		}
+		step, _ := logs.All()[0].ContextMap()["next_step"].(string)
+		if !strings.Contains(step, "keploy ca clean") || !strings.Contains(step, "-delete -alias "+persistedAlias) {
+			t.Fatalf("next_step = %q, want admin guidance naming keploy ca clean and keytool -delete", step)
+		}
+	})
+}
+
+// TestLegacyClean_UnrelatedFilePreservesKeyDir verifies that removing legacy
+// persisted Windows CA files never deletes unrelated user files in the folder.
+func TestLegacyClean_UnrelatedFilePreservesKeyDir(t *testing.T) {
+	keyDir := filepath.Join(t.TempDir(), "Keploy", "ca")
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keyDir, caKeyFileName), []byte("key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := filepath.Join(keyDir, "my-notes.txt")
+	if err := os.WriteFile(unrelated, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := removeLegacyWindowsKeyDir(zap.NewNop(), keyDir, false); err != nil {
+		t.Fatalf("removeLegacyWindowsKeyDir: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(keyDir, caKeyFileName)); !os.IsNotExist(err) {
+		t.Fatalf("ca.key was not removed (%v)", err)
+	}
+	if b, err := os.ReadFile(unrelated); err != nil || string(b) != "keep me" {
+		t.Fatalf("unrelated file was affected: %q, %v", b, err)
+	}
+}
+
+// TestSweepLegacyCA_AutomaticallyCleansPersistedWindowsLeftovers verifies the
+// boot-time split sequence (SweepLegacyCA followed asynchronously by
+// SweepLegacyJavaAlias) stashes the persisted ca.crt fingerprint before
+// deleting ca.crt so SweepLegacyJavaAlias still matches and removes the exact
+// fingerprint from JDK cacerts.
+func TestSweepLegacyCA_AutomaticallyCleansPersistedWindowsLeftovers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake keytool helper uses a POSIX shell wrapper")
+	}
+	oldPaths := caStorePath
+	caStorePath = []string{t.TempDir() + "/"}
+	t.Cleanup(func() { caStorePath = oldPaths })
+	useTempDir(t)
+
+	// Use an EKU-bearing cert in ca.crt so ONLY the stashed fingerprint (not the
+	// no-EKU fallback) can match it during SweepLegacyJavaAlias after ca.crt is
+	// deleted by SweepLegacyCA!
+	persisted, err := generateRunCAForOS("windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDir := filepath.Join(t.TempDir(), "Keploy", "ca")
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keyDir, caKeyFileName), persisted.keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keyDir, caCertFileName), persisted.certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	swapWindowsLegacyKeyDir(t, keyDir)
+
+	origMarker := windowsLegacySweepMarkerDirFn
+	windowsLegacySweepMarkerDirFn = func(*zap.Logger) string { return "" }
+	t.Cleanup(func() { windowsLegacySweepMarkerDirFn = origMarker })
+
+	stores := &rootStores{held: map[winRootStore][][]byte{
+		userRootStore:    {persisted.der},
+		machineRootStore: {persisted.der},
+	}}
+	swapRootStores(t, stores, true)
+
+	jdkDir := filepath.Join(t.TempDir(), "jdk")
+	_, _ = fakeDeletingKeytool(t, jdkDir)
+	cacerts := filepath.Join(jdkDir, "lib", "security", "cacerts")
+	if err := os.MkdirAll(filepath.Dir(cacerts), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeJKS(t, cacerts, "changeit", map[string][]byte{runAlias(persisted): persisted.der})
+	t.Setenv("JAVA_HOME", jdkDir)
+
+	SweepLegacyCA(context.Background(), zap.NewNop(), false)
+	if _, err := os.Stat(keyDir); !os.IsNotExist(err) {
+		t.Fatalf("SweepLegacyCA did not remove %s (%v)", keyDir, err)
+	}
+	// Startup sweep must NEVER prompt on CurrentUser\Root, while silently
+	// cleaning LocalMachine\Root when elevated.
+	if len(stores.held[userRootStore]) != 1 {
+		t.Fatalf("SweepLegacyCA prompted/mutated CurrentUser\\Root during startup; held=%d", len(stores.held[userRootStore]))
+	}
+	if len(stores.held[machineRootStore]) != 0 {
+		t.Fatalf("SweepLegacyCA did not silently remove persisted cert from elevated LocalMachine\\Root")
+	}
+
+	// Now SweepLegacyJavaAlias runs after ca.crt is already deleted on disk.
+	SweepLegacyJavaAlias(context.Background(), zap.NewNop())
+	got := keystoreAliases(t, cacerts, "changeit", map[string]string{string(persisted.der): "persisted"})
+	if len(got) != 0 {
+		t.Fatalf("SweepLegacyJavaAlias did not remove stashed persisted cert alias from cacerts: %v", got)
+	}
+}
+
+// TestSetupCAForApp_LegacyCleanupFailureNeverAbortsRun proves legacy CA cleanup
+// during startup is strictly best-effort and fail-open: errors (access denied,
+// missing store API, delete error), timeouts, and panics log ONE short warning
+// naming 'keploy ca clean' and never fail SetupCAForApp, never prompt on
+// CurrentUser\Root, and run at most once per user/version via a marker file.
+func TestSetupCAForApp_LegacyCleanupFailureNeverAbortsRun(t *testing.T) {
+	setupSeams := func(t *testing.T, markerDir string) {
+		t.Helper()
+		oldPaths := caStorePath
+		caStorePath = []string{t.TempDir() + "/"}
+		t.Cleanup(func() { caStorePath = oldPaths })
+		useTempDir(t)
+		t.Setenv("JAVA_HOME", t.TempDir())
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("TMPDIR", t.TempDir())
+		t.Setenv("TMP", t.TempDir())
+		t.Setenv("TEMP", t.TempDir())
+
+		origMarker := windowsLegacySweepMarkerDirFn
+		windowsLegacySweepMarkerDirFn = func(*zap.Logger) string { return markerDir }
+		t.Cleanup(func() { windowsLegacySweepMarkerDirFn = origMarker })
+
+		swapWindowsLegacyKeyDir(t, filepath.Join(t.TempDir(), "Keploy", "ca"))
+
+		origNative := setupNativeForAppFn
+		setupNativeForAppFn = func(ctx context.Context, logger *zap.Logger, ca *caState, _ caStore, _ int, _ string) error {
+			return setupNativeWindows(ctx, logger)
+		}
+		t.Cleanup(func() { setupNativeForAppFn = origNative })
+
+		ResetCAReadyForTest()
+		t.Cleanup(ResetCAReadyForTest)
+	}
+
+	t.Run("store_read_error_access_denied_continues_with_one_warning", func(t *testing.T) {
+		setupSeams(t, t.TempDir())
+		stores := &rootStores{
+			readErr: map[winRootStore]error{
+				userRootStore:    errors.New("access denied opening CurrentUser\\Root"),
+				machineRootStore: errors.New("access denied opening LocalMachine\\Root"),
+			},
+		}
+		swapRootStores(t, stores, false)
+
+		core, logs := observer.New(zapcore.WarnLevel)
+		if err := SetupCAForApp(context.Background(), zap.New(core), false, 0, ""); err != nil {
+			t.Fatalf("SetupCAForApp aborted on legacy cleanup error: %v", err)
+		}
+		cleanupLogs := logs.FilterMessageSnippet("legacy CA cleanup")
+		if cleanupLogs.Len() != 1 {
+			t.Fatalf("cleanup warnings = %v, want exactly 1 concise warning", cleanupLogs.All())
+		}
+		step, _ := cleanupLogs.All()[0].ContextMap()["next_step"].(string)
+		if !strings.Contains(step, "keploy ca clean") {
+			t.Fatalf("next_step = %q, want 'keploy ca clean'", step)
+		}
+	})
+
+	t.Run("store_delete_error_continues_with_one_warning", func(t *testing.T) {
+		setupSeams(t, t.TempDir())
+		persisted := legacyPersistedWindowsCA(t)
+		stores := &rootStores{
+			held:      map[winRootStore][][]byte{machineRootStore: {persisted.der}},
+			deleteErr: map[winRootStore]error{machineRootStore: errors.New("access denied deleting root")},
+		}
+		swapRootStores(t, stores, true)
+
+		core, logs := observer.New(zapcore.WarnLevel)
+		if err := SetupCAForApp(context.Background(), zap.New(core), false, 0, ""); err != nil {
+			t.Fatalf("SetupCAForApp aborted on legacy delete error: %v", err)
+		}
+		cleanupLogs := logs.FilterMessageSnippet("legacy CA cleanup")
+		if cleanupLogs.Len() != 1 {
+			t.Fatalf("cleanup warnings = %v, want exactly 1 warning", cleanupLogs.All())
+		}
+		step, _ := cleanupLogs.All()[0].ContextMap()["next_step"].(string)
+		if !strings.Contains(step, "keploy ca clean") {
+			t.Fatalf("next_step = %q, want 'keploy ca clean'", step)
+		}
+	})
+
+	t.Run("non_elevated_machine_and_user_roots_never_prompt_and_continue", func(t *testing.T) {
+		setupSeams(t, t.TempDir())
+		persisted := legacyPersistedWindowsCA(t)
+		stores := &rootStores{
+			held: map[winRootStore][][]byte{
+				userRootStore:    {persisted.der},
+				machineRootStore: {persisted.der},
+			},
+		}
+		swapRootStores(t, stores, false)
+
+		core, logs := observer.New(zapcore.WarnLevel)
+		if err := SetupCAForApp(context.Background(), zap.New(core), false, 0, ""); err != nil {
+			t.Fatalf("SetupCAForApp aborted when legacy certs remained: %v", err)
+		}
+		if len(stores.deletes) != 0 {
+			t.Fatalf("startup sweep unexpectedly attempted store deletes: %v", stores.deletes)
+		}
+		cleanupLogs := logs.FilterMessageSnippet("legacy CA cleanup")
+		if cleanupLogs.Len() != 1 {
+			t.Fatalf("cleanup warnings = %v, want exactly 1 warning", cleanupLogs.All())
+		}
+		step, _ := cleanupLogs.All()[0].ContextMap()["next_step"].(string)
+		if !strings.Contains(step, "keploy ca clean") {
+			t.Fatalf("next_step = %q, want 'keploy ca clean'", step)
+		}
+	})
+
+	t.Run("hung_cleanup_times_out_promptly_and_continues", func(t *testing.T) {
+		setupSeams(t, t.TempDir())
+		origTimeout := legacyCleanupTimeout
+		legacyCleanupTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { legacyCleanupTimeout = origTimeout })
+
+		unblock := make(chan struct{})
+		exited := make(chan struct{})
+		t.Cleanup(func() {
+			close(unblock)
+			<-exited
+		})
+		origRead := rootStoreCertsFn
+		rootStoreCertsFn = func(winRootStore) ([][]byte, error) {
+			defer close(exited)
+			<-unblock
+			return nil, nil
+		}
+		t.Cleanup(func() { rootStoreCertsFn = origRead })
+
+		core, logs := observer.New(zapcore.WarnLevel)
+		start := time.Now()
+		err := SetupCAForApp(context.Background(), zap.New(core), false, 0, "")
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("SetupCAForApp aborted on legacy cleanup timeout: %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("SetupCAForApp stalled %s on hung cleanup, want prompt timeout (~50ms)", elapsed)
+		}
+		cleanupLogs := logs.FilterMessageSnippet("legacy CA cleanup")
+		if cleanupLogs.Len() != 1 {
+			t.Fatalf("cleanup warnings = %v, want exactly 1 timeout warning", cleanupLogs.All())
+		}
+		step, _ := cleanupLogs.All()[0].ContextMap()["next_step"].(string)
+		if !strings.Contains(step, "keploy ca clean") {
+			t.Fatalf("next_step = %q, want 'keploy ca clean'", step)
+		}
+	})
+
+	t.Run("cleanup_panic_recovered_and_continues", func(t *testing.T) {
+		setupSeams(t, t.TempDir())
+		origRead := rootStoreCertsFn
+		rootStoreCertsFn = func(winRootStore) ([][]byte, error) {
+			panic("simulated crypt32 load failure")
+		}
+		t.Cleanup(func() { rootStoreCertsFn = origRead })
+
+		core, logs := observer.New(zapcore.WarnLevel)
+		if err := SetupCAForApp(context.Background(), zap.New(core), false, 0, ""); err != nil {
+			t.Fatalf("SetupCAForApp aborted on legacy cleanup panic: %v", err)
+		}
+		cleanupLogs := logs.FilterMessageSnippet("legacy CA cleanup")
+		if cleanupLogs.Len() != 1 {
+			t.Fatalf("cleanup warnings = %v, want 1 recovered-panic warning", cleanupLogs.All())
+		}
+	})
+
+	t.Run("once_per_user_version_marker_skips_second_run_but_explicit_clean_still_runs", func(t *testing.T) {
+		markerDir := t.TempDir()
+		setupSeams(t, markerDir)
+
+		var readCalls atomic.Int32
+		origRead := rootStoreCertsFn
+		origDel := rootStoreDeleteFn
+		rootStoreCertsFn = func(winRootStore) ([][]byte, error) {
+			readCalls.Add(1)
+			return nil, nil
+		}
+		rootStoreDeleteFn = func(winRootStore, []byte) (bool, error) { return false, nil }
+		t.Cleanup(func() {
+			rootStoreCertsFn = origRead
+			rootStoreDeleteFn = origDel
+		})
+
+		// First startup run sweeps once and writes the marker.
+		core, logs := observer.New(zapcore.WarnLevel)
+		if err := SetupCAForApp(context.Background(), zap.New(core), false, 0, ""); err != nil {
+			t.Fatalf("first SetupCAForApp: %v", err)
+		}
+		cleanupLogs := logs.FilterMessageSnippet("legacy CA cleanup")
+		if cleanupLogs.Len() != 0 {
+			t.Fatalf("unexpected cleanup warnings on clean machine: %v", cleanupLogs.All())
+		}
+		firstCalls := readCalls.Load()
+		if firstCalls == 0 {
+			t.Fatal("expected first run to inspect stores once")
+		}
+
+		// Second startup run skips cleanup completely (zero store calls).
+		ResetCAReadyForTest()
+		if err := SetupCAForApp(context.Background(), zap.New(core), false, 0, ""); err != nil {
+			t.Fatalf("second SetupCAForApp: %v", err)
+		}
+		if got := readCalls.Load(); got != firstCalls {
+			t.Fatalf("second startup run made %d extra store reads despite marker, want 0", got-firstCalls)
+		}
+
+		// Explicit `keploy ca clean` ignores the marker and runs anyway.
+		SweepLegacyCAAggressive(context.Background(), zap.NewNop(), false)
+		if got := readCalls.Load(); got <= firstCalls {
+			t.Fatalf("explicit SweepLegacyCAAggressive skipped stores despite marker; reads=%d", got)
+		}
+	})
+
+	t.Run("cancelled_context_does_not_write_marker", func(t *testing.T) {
+		markerDir := t.TempDir()
+		setupSeams(t, markerDir)
+
+		origRead := rootStoreCertsFn
+		rootStoreCertsFn = func(winRootStore) ([][]byte, error) { return nil, nil }
+		t.Cleanup(func() { rootStoreCertsFn = origRead })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		core, _ := observer.New(zapcore.WarnLevel)
+		if err := SetupCAForApp(ctx, zap.New(core), false, 0, ""); err != nil {
+			t.Fatalf("SetupCAForApp on cancelled ctx: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(markerDir, legacyStartupMarkerName)); !os.IsNotExist(err) {
+			t.Fatalf("cancelled startup sweep unexpectedly wrote marker (%v)", err)
+		}
+	})
+}
+
+func extractJavaTrustStoreFlag(opts string) string {
+	for _, f := range strings.Fields(opts) {
+		if strings.HasPrefix(f, "-Djavax.net.ssl.trustStore=") {
+			return strings.TrimPrefix(f, "-Djavax.net.ssl.trustStore=")
+		}
+	}
+	return ""
+}
+
+// TestSecondSetupCaCertEnvJavaTrustsTheSecondCA verifies that a second
+// SetupCaCertEnv call in the same process (e.g. a multi-set native test run
+// where the first run's context and temp dir have been cleaned up) updates
+// Keploy's own -Djavax.net.ssl.trustStore flag in JAVA_TOOL_OPTIONS to the new
+// run's JKS while leaving any user-configured trustStore flag untouched.
+func TestSecondSetupCaCertEnvJavaTrustsTheSecondCA(t *testing.T) {
+	t.Run("replaces_keploy_flag_on_second_setup", func(t *testing.T) {
+		isolateCertEnv(t)
+		tmp := useTempDir(t)
+		withSystemSearch(t, nil, nil)
+		t.Setenv(EnvJavaToolOptions, "-Xmx256m")
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		if err := SetupCaCertEnv(ctx1, zap.NewNop(), testCACertPEM()); err != nil {
+			t.Fatal(err)
+		}
+		dirs := runDirsIn(t, tmp)
+		if len(dirs) != 1 {
+			t.Fatalf("want 1 run dir, got %q", dirs)
+		}
+		firstJKS := extractJavaTrustStoreFlag(os.Getenv(EnvJavaToolOptions))
+		if firstJKS == "" {
+			t.Fatalf("first SetupCaCertEnv set no trustStore in %q", os.Getenv(EnvJavaToolOptions))
+		}
+		run1 := liveRunOf(t, dirs[0])
+		cancel1()
+		waitRunGone(t, run1)
+
+		ca2, err := generateRunCA()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		if err := SetupCaCertEnv(ctx2, zap.NewNop(), ca2.certPEM); err != nil {
+			t.Fatal(err)
+		}
+		opts := os.Getenv(EnvJavaToolOptions)
+		if !strings.Contains(opts, "-Xmx256m") {
+			t.Fatalf("user flag -Xmx256m lost from JAVA_TOOL_OPTIONS=%q", opts)
+		}
+		jks := extractJavaTrustStoreFlag(opts)
+		if jks == "" || jks == firstJKS {
+			t.Fatalf("second SetupCaCertEnv did not update trustStore: first=%q second=%q opts=%q", firstJKS, jks, opts)
+		}
+		f, err := os.Open(jks)
+		if err != nil {
+			t.Fatalf("second run trustStore %q does not exist: %v", jks, err)
+		}
+		ks := keystore.New()
+		loadErr := ks.Load(f, []byte("changeit"))
+		_ = f.Close()
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		found := false
+		for _, a := range ks.Aliases() {
+			if e, err := ks.GetTrustedCertificateEntry(a); err == nil && bytes.Equal(e.Certificate.Content, ca2.cert.Raw) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("second run trustStore %q does not contain the second CA", jks)
+		}
+		dirs2 := runDirsIn(t, tmp)
+		if len(dirs2) != 1 {
+			t.Fatalf("want 1 run dir for second setup, got %q", dirs2)
+		}
+		run2 := liveRunOf(t, dirs2[0])
+		cancel2()
+		waitRunGone(t, run2)
+	})
+
+	t.Run("preserves_user_configured_truststore", func(t *testing.T) {
+		isolateCertEnv(t)
+		tmp := useTempDir(t)
+		withSystemSearch(t, nil, nil)
+		const userFlag = "-Djavax.net.ssl.trustStore=/user/custom-cacerts.jks"
+		t.Setenv(EnvJavaToolOptions, userFlag)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		if err := SetupCaCertEnv(ctx, zap.NewNop(), testCACertPEM()); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		if got := os.Getenv(EnvJavaToolOptions); got != userFlag {
+			cancel()
+			t.Fatalf("JAVA_TOOL_OPTIONS = %q, want untouched user flag %q", got, userFlag)
+		}
+		dirs := runDirsIn(t, tmp)
+		if len(dirs) != 1 {
+			cancel()
+			t.Fatalf("want 1 run dir, got %q", dirs)
+		}
+		run := liveRunOf(t, dirs[0])
+		cancel()
+		waitRunGone(t, run)
+	})
+}
+
+// TestSetupNativeWindowsWarnsStoreOnlyClientsAndSetsUntrustedStoreWhy verifies
+// that native Windows CA setup explicitly warns operators about store-only
+// clients (including Windows' built-in Schannel curl.exe) and populates
+// UntrustedStoreWhy for capture-loss attribution.
+func TestSetupNativeWindowsWarnsStoreOnlyClientsAndSetsUntrustedStoreWhy(t *testing.T) {
+	restore := SetUntrustedStoreWhyForTest("")
+	defer restore()
+	ResetCAReadyForTest()
+	t.Cleanup(ResetCAReadyForTest)
+
+	core, logs := observer.New(zapcore.WarnLevel)
+	if err := setupNativeWindows(context.Background(), zap.New(core)); err != nil {
+		t.Fatalf("setupNativeWindows: %v", err)
+	}
+	why := UntrustedStoreWhy()
+	if why == "" || !strings.Contains(why, ".NET") || !strings.Contains(why, "WinHTTP") || !strings.Contains(why, "curl.exe (Schannel)") {
+		t.Fatalf("UntrustedStoreWhy() = %q, want non-empty reason naming .NET, WinHTTP, and curl.exe (Schannel)", why)
+	}
+	if logs.Len() != 1 {
+		t.Fatalf("warnings = %d (%v), want 1 clear warning", logs.Len(), logs.All())
+	}
+	msg := logs.All()[0].Message
+	for _, want := range []string{".NET", "PowerShell", "WinHTTP", "curl.exe (Schannel)", "Go", "JAVA_TOOL_OPTIONS", "until an in-process sandbox trust hook lands"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("warning %q missing %q", msg, want)
+		}
+	}
+	for _, bad := range []string{"OpenSSL/curl", "CURL_CA_BUNDLE"} {
+		if strings.Contains(msg, bad) {
+			t.Fatalf("warning %q falsely mentions %q", msg, bad)
+		}
+	}
+}
+
+// TestIsLegacyPersistedWindowsKeployCA_RejectsForgedNonSelfSignedCert verifies
+// that a certificate spoofing a Keploy CN with Subject==Issuer but signed by a
+// different key fails the self-signature check and is never treated as a legacy
+// Keploy CA.
+func TestIsLegacyPersistedWindowsKeployCA_RejectsForgedNonSelfSignedCert(t *testing.T) {
+	subjectKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := pkix.Name{CommonName: "Keploy MITM CA deadbeef"}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(99),
+		Subject:               name,
+		Issuer:                name,
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	forgedDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &subjectKey.PublicKey, signerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isLegacyPersistedWindowsKeployCA(forgedDER) {
+		t.Fatal("forged non-self-signed certificate matched isLegacyPersistedWindowsKeployCA; self-signature check must reject it")
+	}
+}
+
+// TestRemoveLegacyWindowsJavaAliases_SkipsNonKeployCertUnderKeployAlias verifies
+// that an alias named keploy-mitm-* whose stored certificate is NOT a legacy
+// Keploy CA is never deleted from JDK cacerts.
+func TestRemoveLegacyWindowsJavaAliases_SkipsNonKeployCertUnderKeployAlias(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake keytool wrapper uses POSIX shell")
+	}
+	fakeJDK := t.TempDir()
+	binDir := filepath.Join(fakeJDK, "bin")
+	secDir := filepath.Join(fakeJDK, "lib", "security")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(secDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	userCertDER := selfSignedDER(t, "Corp Root CA")
+	userCertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: userCertDER})
+	certFile := filepath.Join(fakeJDK, "user.pem")
+	if err := os.WriteFile(certFile, userCertPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Write a non-JKS file as cacerts so jdkKeystoreAllEntries falls back to keytool.
+	if err := os.WriteFile(filepath.Join(secDir, "cacerts"), []byte("pkcs12-placeholder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deleteLog := filepath.Join(fakeJDK, "deletes.log")
+	ktScript := "#!/bin/sh\n" +
+		"for a in \"$@\"; do\n" +
+		"  case \"$a\" in\n" +
+		"    -list) echo 'keploy-mitm-deadbeef, Jan 1, 2026, trustedCertEntry,'; exit 0 ;;\n" +
+		"    -exportcert) /bin/cat '" + certFile + "'; exit 0 ;;\n" +
+		"    -delete) echo \"$*\" >> '" + deleteLog + "'; exit 0 ;;\n" +
+		"  esac\n" +
+		"done\n"
+	if err := os.WriteFile(filepath.Join(binDir, "keytool"), []byte(ktScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("JAVA_HOME", fakeJDK)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	useTempDir(t)
+
+	removeLegacyWindowsJavaAliases(context.Background(), zap.NewNop(), persistedWindowsCA{})
+	if b, err := os.ReadFile(deleteLog); err == nil && len(bytes.TrimSpace(b)) > 0 {
+		t.Fatalf("non-Keploy cert under keploy-mitm-* alias was deleted: %q", string(b))
+	}
+}
+
+// TestSweepLegacyJavaAlias_BoundedFailOpenAndMarker verifies that
+// SweepLegacyJavaAlias enforces legacyCleanupTimeout on a hung keytool,
+// records a single warning naming 'keploy ca clean', writes the once-per-user
+// marker so a second run skips keytool completely, and does not write the
+// marker when the caller context is already cancelled.
+func TestSweepLegacyJavaAlias_BoundedFailOpenAndMarker(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake keytool wrapper uses POSIX shell")
+	}
+	setupFakeHungJDK := func(t *testing.T, markerDir string, sleepSec string) (callsFile string) {
+		t.Helper()
+		fakeJDK := t.TempDir()
+		binDir := filepath.Join(fakeJDK, "bin")
+		secDir := filepath.Join(fakeJDK, "lib", "security")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(secDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(secDir, "cacerts"), []byte("pkcs12-placeholder"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		callsFile = filepath.Join(fakeJDK, "calls.log")
+		ktScript := "#!/bin/sh\necho call >> '" + callsFile + "'\nexec /bin/sleep " + sleepSec + "\n"
+		if err := os.WriteFile(filepath.Join(binDir, "keytool"), []byte(ktScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("JAVA_HOME", fakeJDK)
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		useTempDir(t)
+		origMarker := windowsLegacySweepMarkerDirFn
+		windowsLegacySweepMarkerDirFn = func(*zap.Logger) string { return markerDir }
+		t.Cleanup(func() { windowsLegacySweepMarkerDirFn = origMarker })
+		swapWindowsLegacyKeyDir(t, filepath.Join(t.TempDir(), "Keploy", "ca"))
+		return callsFile
+	}
+
+	t.Run("hung_keytool_is_bounded_warns_and_sets_marker", func(t *testing.T) {
+		markerDir := t.TempDir()
+		callsFile := setupFakeHungJDK(t, markerDir, "30")
+		origTimeout := legacyCleanupTimeout
+		legacyCleanupTimeout = 150 * time.Millisecond
+		t.Cleanup(func() { legacyCleanupTimeout = origTimeout })
+
+		core, logs := observer.New(zapcore.WarnLevel)
+		start := time.Now()
+		SweepLegacyJavaAlias(context.Background(), zap.New(core))
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("SweepLegacyJavaAlias hung for %v despite %v timeout", elapsed, legacyCleanupTimeout)
+		}
+		if logs.Len() != 1 {
+			t.Fatalf("warnings = %v, want 1 warning", logs.All())
+		}
+		step, _ := logs.All()[0].ContextMap()["next_step"].(string)
+		if !strings.Contains(step, "keploy ca clean") {
+			t.Fatalf("next_step = %q, want 'keploy ca clean'", step)
+		}
+		firstCalls, err := os.ReadFile(callsFile)
+		if err != nil || len(bytes.TrimSpace(firstCalls)) == 0 {
+			t.Fatalf("expected keytool to be invoked on first run (%v)", err)
+		}
+
+		// Second run must skip keytool completely via the marker.
+		core2, logs2 := observer.New(zapcore.WarnLevel)
+		SweepLegacyJavaAlias(context.Background(), zap.New(core2))
+		afterCalls, _ := os.ReadFile(callsFile)
+		if string(afterCalls) != string(firstCalls) || logs2.Len() != 0 {
+			t.Fatalf("second SweepLegacyJavaAlias ran despite marker: calls=%q->%q warnings=%d", firstCalls, afterCalls, logs2.Len())
+		}
+	})
+
+	t.Run("cancelled_context_does_not_write_java_marker", func(t *testing.T) {
+		markerDir := t.TempDir()
+		_ = setupFakeHungJDK(t, markerDir, "1")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		SweepLegacyJavaAlias(ctx, zap.NewNop())
+		if _, err := os.Stat(filepath.Join(markerDir, legacyJavaMarkerName)); !os.IsNotExist(err) {
+			t.Fatalf("cancelled SweepLegacyJavaAlias unexpectedly wrote marker (%v)", err)
+		}
+	})
+}
+
+// TestStartSweepAndCaCleanKeepVendorRootNamedByCaCrt verifies that a non-Keploy
+// or forged certificate planted in the user-writable %LOCALAPPDATA%\Keploy\ca\ca.crt
+// is rejected by readPersistedWindowsCA and NEVER deleted from CurrentUser\Root
+// or LocalMachine\Root by either an elevated startup sweep or `keploy ca clean`.
+func TestStartSweepAndCaCleanKeepVendorRootNamedByCaCrt(t *testing.T) {
+	type v1TBS struct {
+		Raw                asn1.RawContent
+		Version            int `asn1:"optional,explicit,default:0,tag:0"`
+		SerialNumber       *big.Int
+		SignatureAlgorithm pkix.AlgorithmIdentifier
+		Issuer             asn1.RawValue
+		Validity           asn1.RawValue
+		Subject            asn1.RawValue
+		PublicKey          asn1.RawValue
+		UniqueID           asn1.BitString   `asn1:"optional,tag:1"`
+		SubjectUniqueID    asn1.BitString   `asn1:"optional,tag:2"`
+		Extensions         []pkix.Extension `asn1:"omitempty,optional,explicit,tag:3"`
+	}
+	type v1CertASN1 struct {
+		TBS    asn1.RawValue
+		SigAlg pkix.AlgorithmIdentifier
+		Sig    asn1.BitString
+	}
+
+	buildV1SelfSigned := func(t *testing.T, cn string) []byte {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(131),
+			Subject:      pkix.Name{CommonName: cn},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().AddDate(10, 0, 0),
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tbs v1TBS
+		if _, err := asn1.Unmarshal(c.RawTBSCertificate, &tbs); err != nil {
+			t.Fatal(err)
+		}
+		tbs.Raw = nil
+		tbs.Version = 0
+		tbs.Extensions = nil
+		tbsDER, err := asn1.Marshal(tbs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(tbsDER)
+		sig, err := ecdsa.SignASN1(rand.Reader, key, sum[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := asn1.Marshal(v1CertASN1{
+			TBS:    asn1.RawValue{FullBytes: tbsDER},
+			SigAlg: tbs.SignatureAlgorithm,
+			Sig:    asn1.BitString{Bytes: sig, BitLength: len(sig) * 8},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := x509.ParseCertificate(out)
+		if err != nil {
+			t.Fatalf("parse v1 cert: %v", err)
+		}
+		if p.Version != 1 || p.BasicConstraintsValid || p.IsCA {
+			t.Fatalf("v1 cert shape: version=%d bcv=%v isCA=%v", p.Version, p.BasicConstraintsValid, p.IsCA)
+		}
+		if err := p.CheckSignatureFrom(p); err != nil {
+			t.Fatalf("v1 cert self-signature: %v", err)
+		}
+		return out
+	}
+
+	buildOwnKeyOtherIssuer := func(t *testing.T, cn, issuerCN string) []byte {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(132),
+			Subject:               pkix.Name{CommonName: cn},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().AddDate(10, 0, 0),
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		}
+		parent := &x509.Certificate{
+			Subject:               pkix.Name{CommonName: issuerCN},
+			PublicKey:             &key.PublicKey,
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.CheckSignatureFrom(p); err != nil {
+			t.Fatalf("own-key other-issuer self-signature: %v", err)
+		}
+		return der
+	}
+
+	sandboxSweep := func(t *testing.T, certDER []byte) *rootStores {
+		t.Helper()
+		oldPaths := caStorePath
+		caStorePath = []string{t.TempDir() + "/"}
+		t.Cleanup(func() { caStorePath = oldPaths })
+		useTempDir(t)
+
+		dir := t.TempDir()
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+		if err := os.WriteFile(filepath.Join(dir, caCertFileName), certPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		markerDir := t.TempDir()
+		origMarker := windowsLegacySweepMarkerDirFn
+		windowsLegacySweepMarkerDirFn = func(*zap.Logger) string { return markerDir }
+		t.Cleanup(func() { windowsLegacySweepMarkerDirFn = origMarker })
+		swapWindowsLegacyKeyDir(t, dir)
+
+		stores := &rootStores{held: map[winRootStore][][]byte{
+			userRootStore:    {certDER},
+			machineRootStore: {certDER},
+		}}
+		swapRootStores(t, stores, true)
+		return stores
+	}
+
+	vendorDER := selfSignedDER(t, "Contoso Corp Root CA")
+	v1DER := buildV1SelfSigned(t, caCNPrefix+"v1cert")
+	ownKeyOtherIssuerDER := buildOwnKeyOtherIssuer(t, caCNPrefix+"subj", caCNPrefix+"other")
+
+	// Also build a forged cert with a Keploy CN signed by a different key.
+	subjectKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedName := pkix.Name{CommonName: "Keploy MITM CA deadbeef"}
+	forgedTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(101),
+		Subject:               forgedName,
+		Issuer:                forgedName,
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	forgedDER, err := x509.CreateCertificate(rand.Reader, forgedTmpl, forgedTmpl, &subjectKey.PublicKey, signerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rejected := []struct {
+		name string
+		der  []byte
+	}{
+		{"vendor_root", vendorDER},
+		{"forged_ca", forgedDER},
+		{"v1_self_signed_no_basic_constraints", v1DER},
+		{"own_key_other_issuer", ownKeyOtherIssuerDER},
+	}
+
+	t.Run("readPersistedWindowsCA_rejects_vendor_and_forged_certs", func(t *testing.T) {
+		for _, tc := range rejected {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tc.der})
+				if err := os.WriteFile(filepath.Join(dir, caCertFileName), certPEM, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				got := readPersistedWindowsCA(dir)
+				if got.hasFP || got.alias != "" {
+					t.Fatalf("%s: readPersistedWindowsCA accepted non-Keploy cert: %+v", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("elevated_startup_sweep_keeps_vendor_root_named_by_ca_crt", func(t *testing.T) {
+		for _, tc := range rejected {
+			t.Run(tc.name, func(t *testing.T) {
+				stores := sandboxSweep(t, tc.der)
+				SweepLegacyCA(context.Background(), zap.NewNop(), false)
+				if got := stores.held[machineRootStore]; len(got) != 1 || !bytes.Equal(got[0], tc.der) {
+					t.Fatalf("elevated startup sweep deleted %s named by ca.crt: machine=%d", tc.name, len(got))
+				}
+				if got := stores.held[userRootStore]; len(got) != 1 || !bytes.Equal(got[0], tc.der) {
+					t.Fatalf("startup sweep modified user root store for %s: user=%d", tc.name, len(got))
+				}
+			})
+		}
+	})
+
+	t.Run("ca_clean_keeps_vendor_root_named_by_ca_crt", func(t *testing.T) {
+		for _, tc := range rejected {
+			t.Run(tc.name, func(t *testing.T) {
+				stores := sandboxSweep(t, tc.der)
+				SweepLegacyCAAggressive(context.Background(), zap.NewNop(), false)
+				if got := stores.held[userRootStore]; len(got) != 1 || !bytes.Equal(got[0], tc.der) {
+					t.Fatalf("keploy ca clean deleted %s from CurrentUser\\Root: user=%d", tc.name, len(got))
+				}
+				if got := stores.held[machineRootStore]; len(got) != 1 || !bytes.Equal(got[0], tc.der) {
+					t.Fatalf("keploy ca clean deleted %s from LocalMachine\\Root: machine=%d", tc.name, len(got))
+				}
+			})
+		}
+	})
+}
+
+// TestSweepLegacyCAMidSweepCancelDoesNotWriteStartupMarker verifies that
+// cancelling the parent context while a legacy store read is in flight aborts
+// the sweep promptly and does NOT write the once-per-user startup marker.
+func TestSweepLegacyCAMidSweepCancelDoesNotWriteStartupMarker(t *testing.T) {
+	markerDir := t.TempDir()
+	origMarker := windowsLegacySweepMarkerDirFn
+	windowsLegacySweepMarkerDirFn = func(*zap.Logger) string { return markerDir }
+	t.Cleanup(func() { windowsLegacySweepMarkerDirFn = origMarker })
+	swapWindowsLegacyKeyDir(t, filepath.Join(t.TempDir(), "Keploy", "ca"))
+
+	origTimeout := legacyCleanupTimeout
+	legacyCleanupTimeout = 5 * time.Second
+	t.Cleanup(func() { legacyCleanupTimeout = origTimeout })
+
+	inRead := make(chan struct{})
+	releaseRead := make(chan struct{})
+	readExited := make(chan struct{})
+
+	origRead := rootStoreCertsFn
+	rootStoreCertsFn = func(winRootStore) ([][]byte, error) {
+		defer close(readExited)
+		select {
+		case <-inRead:
+		default:
+			close(inRead)
+		}
+		<-releaseRead
+		return nil, errNoWindowsStore
+	}
+	t.Cleanup(func() {
+		rootStoreCertsFn = origRead
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		SweepLegacyCA(ctx, zap.NewNop(), false)
+	}()
+
+	<-inRead
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		close(releaseRead)
+		t.Fatal("SweepLegacyCA did not return promptly after parent ctx cancel")
+	}
+	close(releaseRead)
+	<-readExited
+	if _, err := os.Stat(filepath.Join(markerDir, legacyStartupMarkerName)); !os.IsNotExist(err) {
+		t.Fatalf("mid-sweep cancelled SweepLegacyCA unexpectedly wrote startup marker (%v)", err)
 	}
 }

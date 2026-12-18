@@ -225,6 +225,7 @@ var (
 	activeOwner               *graceOwner
 	disarmHooks               []func()
 	detachHooks               []func()
+	tracingAttachHooks        []*tracingAttachHookEntry
 	unpinnedLockFDs           []int
 	retainedAnchorLinks       []link.Link
 	privateOverlayDevs        = map[uint64]bool{}
@@ -644,6 +645,64 @@ func RegisterDetachHook(fn func()) {
 	stateMu.Unlock()
 }
 
+type tracingAttachHookEntry struct {
+	fn func(link.Link)
+}
+
+// OnTracingAttached registers a callback invoked synchronously right after
+// every successful bpfsafety.AttachTracing call (and never for internal
+// grace/anchor no-ops or failed attaches). The returned function unregisters
+// the callback cleanly.
+//
+// Callback contract:
+//   - Register before Hooks.Load: links attached earlier are not replayed.
+//   - No bpfsafety lock is held when fn runs, and unixconn invokes
+//     AttachTracing synchronously inside its stall watch while h.objectsMutex
+//     is read-held, so callbacks must be fast and must not panic.
+//   - Callbacks must not close or retain l beyond the call (ownership stays
+//     with AttachTracing's caller).
+func OnTracingAttached(fn func(link.Link)) func() {
+	if fn == nil {
+		return func() {}
+	}
+	entry := &tracingAttachHookEntry{fn: fn}
+	stateMu.Lock()
+	tracingAttachHooks = append(tracingAttachHooks, entry)
+	stateMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			stateMu.Lock()
+			for i, e := range tracingAttachHooks {
+				if e == entry {
+					tracingAttachHooks = append(tracingAttachHooks[:i], tracingAttachHooks[i+1:]...)
+					break
+				}
+			}
+			stateMu.Unlock()
+		})
+	}
+}
+
+func notifyTracingAttached(l link.Link) {
+	if l == nil {
+		return
+	}
+	stateMu.Lock()
+	if len(tracingAttachHooks) == 0 {
+		stateMu.Unlock()
+		return
+	}
+	cbs := make([]func(link.Link), len(tracingAttachHooks))
+	for i, e := range tracingAttachHooks {
+		cbs[i] = e.fn
+	}
+	stateMu.Unlock()
+	for _, cb := range cbs {
+		cb(l)
+	}
+}
+
 // PinBeforeAttach pins prog into the active host-bpffs grace directory BEFORE
 // link.AttachTracing is called, and records prog's trampoline key for clean-exit
 // /proc/kallsyms image-liveness snapshotting.
@@ -701,8 +760,10 @@ func AttachTracing(prog *ebpf.Program, object, name, role string) (link.Link, er
 			stateMu.Unlock()
 			ReportStaleTrampoline(logger, name, err)
 		}
+		return nil, err
 	}
-	return l, err
+	notifyTracingAttached(l)
+	return l, nil
 }
 
 // UnpinFailedAttach removes the host-bpffs grace pin created by PinBeforeAttach

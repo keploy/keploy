@@ -296,9 +296,22 @@ func (p *Proxy) recordViaSupervisor(
 		// It costs the recording nothing as the recording stops
 		// (Session.RecordingStopping): no span opens (openSpan), and the tee
 		// then logs no WARN for it.
-		OnCaptureDesync: func(string) bool {
+		OnCaptureDesync: func(reason string) bool {
+			svSess.MarkCaptureLoss()
 			svSess.StoppedAt()
-			return !svSess.RecordingStopping()
+			if svSess.RecordingStopping() {
+				return false
+			}
+			if canResyncAfterGap {
+				if kind, ok := teeDropLoss(reason); ok {
+					dstAddr := "<nil>"
+					if addr := dstConn.RemoteAddr(); addr != nil {
+						dstAddr = addr.String()
+					}
+					p.losses.Add(kind, reason+" on a connection to "+dstAddr)
+				}
+			}
+			return true
 		},
 		// The destination's stream ends where the client stopped taking it
 		// (it closed its socket, and refused what came after): a parser
@@ -346,6 +359,43 @@ func (p *Proxy) recordViaSupervisor(
 		ReaderLag: p.parserLag,
 	}
 
+	dstAddr := ""
+	if opts.DstCfg != nil {
+		dstAddr = opts.DstCfg.Addr
+	}
+	if dstAddr == "" && dstConn != nil && dstConn.RemoteAddr() != nil {
+		dstAddr = dstConn.RemoteAddr().String()
+	}
+	srcPort := 0
+	if srcConn != nil {
+		if tcpAddr, ok := srcConn.RemoteAddr().(*net.TCPAddr); ok {
+			srcPort = tcpAddr.Port
+		}
+	}
+	if p.shouldNoCATLSForConn(ctx, models.MODE_RECORD, NoCATLSPassthroughInfo{
+		DstAddr:  dstAddr,
+		SrcPort:  srcPort,
+		SrcPID:   opts.SrcPid,
+		Protocol: noCADBProtocolName(string(parserType)),
+	}) {
+		// In no-CA record mode (global or selective for a tapped process), never
+		// terminate in-band DB TLS upgrades with a Keploy MITM CA. Leaving
+		// TLSUpgradeFn nil makes relay.handleUpgradeTLS release the client hold
+		// and forward the client's raw TLS ClientHello straight to the real DB
+		// server, charging CaptureLossSTARTTLS as the client's bytes go through
+		// raw (none for a client that hangs up at its request). A Postgres
+		// server that declines TLS goes on in cleartext, recorded.
+		relayCfg.TLSUpgradeFn = nil
+		relayCfg.ProbePreambleWithoutTLSUpgrade = true
+		relayCfg.OnCaptureLoss = func(kind models.CaptureLossKind, what string, hosts ...models.LossHost) {
+			if kind == models.CaptureLossSTARTTLS {
+				p.reportNoCADBTLSPassthrough(string(parserType), dstAddr, srcPort, opts.SrcPid, hosts...)
+				return
+			}
+			p.losses.Add(kind, what, hosts...)
+		}
+	}
+
 	// One call sets the relay's client-direction brake AND the parser's
 	// view of it. They are set together because they cannot be allowed
 	// to drift: the relay holding bytes the parser does not know are
@@ -364,6 +414,7 @@ func (p *Proxy) recordViaSupervisor(
 	svSess.ClientStream = r.ClientStream()
 	svSess.DestStream = r.DestStream()
 	svSess.Order = r.StreamedBefore
+	svSess.MarkLosslessRelay()
 	reads.follow(svSess.ClientStream, r.Teed)
 	svSess.Directives = r.Directives()
 	svSess.Acks = r.Acks()
@@ -657,6 +708,14 @@ func (p *Proxy) recordViaSupervisor(
 
 	if relayErr := <-relayDone; relayErr != nil && !errors.Is(relayErr, context.Canceled) {
 		logger.Debug("relay exited with error", zap.Error(relayErr))
+	}
+	// An upgrade the parser asked for that the relay never got to, with client
+	// bytes gone through raw after it, is charged as a refused one is
+	// (SettleUnhandledDirectives).
+	if n := r.SettleUnhandledDirectives(relayCtx); n > 0 {
+		logger.Debug("relay ended before handling TLS upgrades the parser asked for; charged as capture losses",
+			zap.String("parser", string(parserType)),
+			zap.Int("upgrades", n))
 	}
 	return err
 }

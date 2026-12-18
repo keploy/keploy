@@ -907,7 +907,7 @@ func stdGroups(rec, live string) bool {
 // a longer value), so no echo is answered here, as none is for a whole word
 // wordBy binds.
 func (dc *decider) wholeCopy(path string, bare variables.Address, rec, live string, rd textReading) (Decision, bool) {
-	if len(rd.Instants) > 0 || !rd.ChangedShape && !slices.ContainsFunc(rd.Words, func(w readWord) bool { return w.RecIdx < 0 || w.LiveIdx < 0 }) {
+	if len(rd.Instants) > 0 || !rd.ChangedShape && !slices.ContainsFunc(rd.Words, func(w readWord) bool { return w.RecIdx < 0 || w.LiveIdx < 0 }) && !dottedSignedToken(rec, live) {
 		return Decision{}, false
 	}
 	var src []evPlace
@@ -920,6 +920,28 @@ func (dc *decider) wholeCopy(path string, bare variables.Address, rec, live stri
 		return Decision{}, false
 	}
 	return dc.bound(path, bare, -1, changedInstant{r: rec, l: live, rec: rec}, src, ", the earliest place before the call that holds it whole in both runs"), true
+}
+
+// dottedSignedToken reports whether rec and live are both two-part signed
+// URL-safe base64 tokens ("<payload>.<mac>", e.g. a stateless HMAC-signed
+// client ID whose base64url halves contain random '-' and '_' characters that
+// vary word counts across runs). Neither half may be a 3-part JWT, plain text,
+// or pure hex, and the signature half must carry at least tokenBits of entropy.
+func dottedSignedToken(rec, live string) bool {
+	if strings.Count(rec, ".") != 1 || strings.Count(live, ".") != 1 {
+		return false
+	}
+	r0, r1, _ := strings.Cut(rec, ".")
+	l0, l1, _ := strings.Cut(live, ".")
+	if r0 == "" || r1 == "" || l0 == "" || l1 == "" || len(r1) != len(l1) || r0 == l0 || r1 == l1 {
+		return false
+	}
+	const b64url = "-_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	if strings.Trim(r0, b64url) != "" || strings.Trim(l0, b64url) != "" ||
+		strings.Trim(r1, b64url) != "" || strings.Trim(l1, b64url) != "" {
+		return false
+	}
+	return randomToken(r1, l1)
 }
 
 // unpaired decides a text where a word was added or dropped: refused whole
@@ -4243,6 +4265,135 @@ func tokenStepAt(rec, live, v, f string) ([]variables.Step, bool) {
 	return nil, false
 }
 
+// useTokenSteps returns the decode/token or word step suffix (e.g.
+// "|urltoken.3", "|token.1", "|pct|urltoken.1", "#1", "|pct#2") locating
+// (srcRec, srcLive) inside (recLeaf, liveLeaf) when the source held the value
+// whole and replacing only that token or word in liveLeaf with srcRec
+// reproduces recLeaf byte-for-byte (no other byte in the leaf changed).
+func useTokenSteps(recLeaf, liveLeaf, srcRec, srcLive string) (string, bool) {
+	if srcRec == "" || srcLive == "" || srcRec == srcLive {
+		return "", false
+	}
+	if len(srcRec) > len(recLeaf) || len(srcLive) > len(liveLeaf) {
+		return "", false
+	}
+	if !strings.Contains(recLeaf, "%") && !strings.Contains(liveLeaf, "%") {
+		if len(srcRec) >= len(recLeaf) || len(srcLive) >= len(liveLeaf) || !strings.Contains(recLeaf, srcRec) || !strings.Contains(liveLeaf, srcLive) {
+			return "", false
+		}
+	}
+	steps, ok := tokenStepAt(recLeaf, liveLeaf, srcRec, srcLive)
+	word := -1
+	if !ok {
+		steps, ok = uuidStepAt(recLeaf, liveLeaf, srcRec, srcLive)
+	}
+	if !ok {
+		steps, word, ok = wordStepAt(recLeaf, liveLeaf, srcRec, srcLive)
+		if !ok {
+			return "", false
+		}
+	}
+	addr := variables.Address{Steps: steps, Word: word}
+	if gotRec, ok := addr.WordOf(recLeaf); !ok || gotRec != srcRec {
+		return "", false
+	}
+	if gotLive, ok := addr.WordOf(liveLeaf); !ok || gotLive != srcLive {
+		return "", false
+	}
+	if back, ok := addr.ReplaceWord(liveLeaf, srcRec); !ok || back != recLeaf {
+		return "", false
+	}
+	var b strings.Builder
+	for _, st := range steps {
+		b.WriteByte('|')
+		b.WriteString(string(st))
+	}
+	if word >= 0 {
+		b.WriteByte('#')
+		b.WriteString(strconv.Itoa(word))
+	}
+	return b.String(), true
+}
+
+// uuidStepAt locates a hyphenated 36-byte hex UUID (v as recorded, f in round
+// F) embedded inside a longer string (rec, live) where tokenStepAt could not
+// isolate it (for example glued to hyphenated prefixes/suffixes like
+// "ci-api-<uuid>-<hash8>"). It returns ([UUID(n)], true) directly or
+// ([StepPct, UUID(n)], true) through percent-decoding.
+func uuidStepAt(rec, live, v, f string) ([]variables.Step, bool) {
+	if rec == v && live == f {
+		return nil, false
+	}
+	if st, ok := cutUUIDAt(rec, live, v, f); ok {
+		return []variables.Step{st}, true
+	}
+	if !strings.Contains(rec, "%") && !strings.Contains(live, "%") {
+		return nil, false
+	}
+	r, rok := variables.Decode(variables.StepPct, rec)
+	l, lok := variables.Decode(variables.StepPct, live)
+	if !rok || !lok || (r == v && l == f) {
+		return nil, false
+	}
+	if st, ok := cutUUIDAt(r, l, v, f); ok {
+		return []variables.Step{variables.StepPct, st}, true
+	}
+	return nil, false
+}
+
+func cutUUIDAt(rec, live, v, f string) (variables.Step, bool) {
+	r, l := 0, 0
+	for n := 0; ; n++ {
+		rs, re, rok := variables.NextUUID(rec, r, len(rec))
+		ls, le, lok := variables.NextUUID(live, l, len(live))
+		if !rok || !lok {
+			return "", false
+		}
+		if rec[rs:re] == v && live[ls:le] == f {
+			return variables.UUID(n), true
+		}
+		r, l = re, le
+	}
+}
+
+// wordStepAt locates a single ASCII alphanumeric word (v as recorded, f in
+// round F) embedded inside a longer string (rec, live) where every surrounding
+// byte is identical (ChangedWord). It returns (nil, k, true) directly or
+// ([StepPct], k, true) through percent-decoding. Random base64url tokens are
+// refused here because a later run may introduce '-' or '_' and split the word.
+func wordStepAt(rec, live, v, f string) ([]variables.Step, int, bool) {
+	if !isSingleWord(v) || !isSingleWord(f) || randomToken(v, f) {
+		return nil, -1, false
+	}
+	if rec != v && live != f {
+		if k, ok := ChangedWord(rec, live); ok && wordOf(rec, k) == v && wordOf(live, k) == f {
+			return nil, k, true
+		}
+	}
+	if !strings.Contains(rec, "%") && !strings.Contains(live, "%") {
+		return nil, -1, false
+	}
+	r, rok := variables.Decode(variables.StepPct, rec)
+	l, lok := variables.Decode(variables.StepPct, live)
+	if !rok || !lok || r == v || l == f {
+		return nil, -1, false
+	}
+	if k, ok := ChangedWord(r, l); ok && wordOf(r, k) == v && wordOf(l, k) == f {
+		return []variables.Step{variables.StepPct}, k, true
+	}
+	return nil, -1, false
+}
+
+// isSingleWord reports whether s is non-empty and consists of a single
+// variables.Words word (ASCII letters and digits only).
+func isSingleWord(s string) bool {
+	if s == "" {
+		return false
+	}
+	ws := variables.Words(s)
+	return len(ws) == 1 && ws[0][0] == 0 && ws[0][1] == len(s)
+}
+
 // pctWord is n where v is the n-th word of rec percent-decoded, rec a text
 // that holds escapes and whose own words do not hold v ("9Lk" of
 // "code=q3Zx%2B9Lk", whose own word there is "2B9Lk"): a replay reads that
@@ -4553,7 +4704,7 @@ func (p Place) BindAt() (at, live string, ok bool) {
 	switch {
 	case p.Var == "":
 		return "", "", false
-	case p.Whole:
+	case p.Whole, p.UseSteps != "":
 		return p.Var, p.Live, true
 	case !p.Client:
 		return "", "", false

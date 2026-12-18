@@ -1763,6 +1763,65 @@ func BackgroundCursorOf(db MockMemDb) (MockCursor, bool) {
 	return nil, false
 }
 
+// StartupCutoffProvider exposes the staged test set's first-recorded-test
+// cutoff so matchers can distinguish pre-first-test startup recordings from
+// post-first-test session recordings when applying boot-epoch preference
+// across tiers and lifetimes.
+type StartupCutoffProvider interface {
+	StartupCutoff() time.Time
+}
+
+// StartupCutoffOf returns db's startup cutoff timestamp, unwrapping any
+// BaseMockDb wrapper, or the zero time when db does not expose one.
+func StartupCutoffOf(db MockMemDb) time.Time {
+	for db != nil {
+		if p, ok := db.(StartupCutoffProvider); ok {
+			return p.StartupCutoff()
+		}
+		if bp, ok := db.(interface{ BaseMockDb() MockMemDb }); ok {
+			next := bp.BaseMockDb()
+			if next == db {
+				break
+			}
+			db = next
+			continue
+		}
+		break
+	}
+	return time.Time{}
+}
+
+// StartupBootEpochProvider reports the highest positive recorded boot epoch
+// observed in the staged test set (monotonic within a set until the next set
+// boundary, plus the active off-heap window) whose earliest request timestamp
+// precedes cutoff (or across all timestamps when cutoff is zero), scoped to
+// kind and window keys when keys are provided. Giant-cohort streaming uses
+// this to keep the first-fit fast path whenever no eligible pre-cutoff
+// recording carries boot_epoch > 0.
+type StartupBootEpochProvider interface {
+	MaxStartupBootEpoch(cutoff time.Time, kind models.Kind, keys ...string) int
+}
+
+// MaxStartupBootEpochOf returns (maxEpoch, true) when db (or its unwrapped
+// BaseMockDb) implements StartupBootEpochProvider, or (0, false) otherwise.
+func MaxStartupBootEpochOf(db MockMemDb, cutoff time.Time, kind models.Kind, keys ...string) (int, bool) {
+	for db != nil {
+		if p, ok := db.(StartupBootEpochProvider); ok {
+			return p.MaxStartupBootEpoch(cutoff, kind, keys...), true
+		}
+		if bp, ok := db.(interface{ BaseMockDb() MockMemDb }); ok {
+			next := bp.BaseMockDb()
+			if next == db {
+				break
+			}
+			db = next
+			continue
+		}
+		break
+	}
+	return 0, false
+}
+
 // S12Background reports whether db serves its staged set by the background
 // rules (BackgroundCursorOf's ok): false for a set served by
 // today's rules, and for a store that implements none of them.

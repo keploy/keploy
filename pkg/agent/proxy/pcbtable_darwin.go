@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"unsafe"
 
+	"go.keploy.io/server/v3/utils/bindaddr"
 	"golang.org/x/sys/unix"
 )
 
@@ -100,7 +102,7 @@ func getsockopt(fd, level, name int, val unsafe.Pointer, vallen *uint32) error {
 // (checkXNUCounts says what is checked). A layout that moved would read other
 // numbers, and leaves every wait unknown.
 func proveXNUCounts() error {
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	ln, err := bindaddr.ListenTCP(context.Background(), bindaddr.Loopback4(), 0)
 	if err != nil {
 		return fmt.Errorf("listen for the counts' proof: %w", err)
 	}

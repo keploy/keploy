@@ -24,13 +24,15 @@ import (
 // build added since); see the replay's additive auto-pass.
 //
 // Repeated fields are compared as the comparison compares them: a map's
-// entries (WithUnorderedFieldSet) in any order, a list in any order when
-// ignoreOrdering, else in order.
+// entries (WithUnorderedFieldSet) in any order, a list -- a repeated
+// scalar's elements too, however packed (WithPackedFieldSet) -- in any
+// order when ignoreOrdering (as the proven switch leaves it), else in order.
 func AddedFieldsOnly(tc *models.TestCase, actual *models.GrpcResp, noiseConfig map[string]map[string][]string, result *models.Result, ignoreOrdering bool, opts ...MatchOption) (added []AddedField, ok bool) {
 	var mo matchOptions
 	for _, o := range opts {
 		o(&mo)
 	}
+	ignoreOrdering = matcher.ResponseIgnoreOrdering(ignoreOrdering)
 	if result == nil || !result.StatusCode.Normal {
 		return nil, false
 	}
@@ -60,8 +62,7 @@ func AddedFieldsOnly(tc *models.TestCase, actual *models.GrpcResp, noiseConfig m
 		return nil, false
 	}
 	for i := range expMsgs {
-		e := canonicalizeWith(stripNoisyBlocks(expMsgs[i].DecodedData, paths, 0), !ignoreOrdering, mo.unordered)
-		a := canonicalizeWith(stripNoisyBlocks(actMsgs[i].DecodedData, paths, 0), !ignoreOrdering, mo.unordered)
+		e, a := canonicalizePair(stripNoisyBlocks(expMsgs[i].DecodedData, paths, 0), stripNoisyBlocks(actMsgs[i].DecodedData, paths, 0), !ignoreOrdering, canonOrder{unordered: mo.unordered, packed: mo.packed})
 		el, ok1 := fieldValues(e)
 		al, ok2 := fieldValues(a)
 		if !ok1 || !ok2 {
@@ -116,6 +117,12 @@ func valuesOf(s, prefix string, depth int, out map[string]string) bool {
 		seen[n]++
 		if prefix != "" {
 			path = prefix + "." + path
+		}
+		if mark := strings.TrimSpace(block[strings.IndexByte(block, ':')+1:]); strings.HasPrefix(mark, noiseMark) {
+			// A value its noise pattern allowed (stripNoisyBlocks): equal
+			// only to the same mark, never to a value written 0.
+			out[path] = mark
+			continue
 		}
 		if inner, nested := nestedMessage(block); nested && allFields(inner) {
 			out[path] = ""

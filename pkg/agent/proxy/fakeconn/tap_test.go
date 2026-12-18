@@ -70,3 +70,44 @@ func TestTheTapIsToldOfEveryByteAsItLeaves(t *testing.T) {
 		t.Fatalf("the tap removed was told %q", told)
 	}
 }
+
+func TestFakeConnOnChunkObservesEveryChunkInOrder(t *testing.T) {
+	var nilFC *FakeConn
+	nilFC.OnChunk(func(Chunk) {})
+
+	ch := make(chan Chunk, 4)
+	ch <- Chunk{Dir: FromDest, ConnSeq: 100, SeqNo: 1, Bytes: []byte("hello")}
+	ch <- Chunk{Dir: FromDest, ConnSeq: 112, SeqNo: 2, Bytes: []byte("world!")}
+	ch <- Chunk{Dir: FromDest, ConnSeq: 120, SeqNo: 3, Bytes: []byte("tail")}
+	close(ch)
+
+	f := New(ch, nil, nil)
+	var seen []Chunk
+	f.OnChunk(func(c Chunk) { seen = append(seen, c) })
+
+	// Partial reads of the first chunk must still fire OnChunk only once for it.
+	buf := make([]byte, 2)
+	for i := 0; i < 3; i++ {
+		if _, err := f.Read(buf); err != nil {
+			t.Fatalf("Read %d: %v", i, err)
+		}
+	}
+	if len(seen) != 1 || seen[0].ConnSeq != 100 || seen[0].SeqNo != 1 || string(seen[0].Bytes) != "hello" {
+		t.Fatalf("after first chunk: seen=%+v, want single chunk seq=100", seen)
+	}
+
+	// Read second chunk, then clear callback before third chunk.
+	if c, err := f.ReadChunk(); err != nil || string(c.Bytes) != "world!" {
+		t.Fatalf("ReadChunk = (%q, %v), want world!", c.Bytes, err)
+	}
+	if len(seen) != 2 || seen[1].ConnSeq != 112 || seen[1].SeqNo != 2 {
+		t.Fatalf("after second chunk: seen=%+v, want 2 chunks", seen)
+	}
+	f.OnChunk(nil)
+	if c, err := f.ReadChunk(); err != nil || string(c.Bytes) != "tail" {
+		t.Fatalf("ReadChunk tail = (%q, %v), want tail", c.Bytes, err)
+	}
+	if len(seen) != 2 {
+		t.Fatalf("cleared OnChunk still fired: len(seen)=%d, want 2", len(seen))
+	}
+}

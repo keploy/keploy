@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/distribution/reference"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/pkg/models"
@@ -24,7 +25,13 @@ import (
 )
 
 type DockerConfigStruct struct {
-	DockerImage  string
+	// DockerImage is the repository of the keploy agent image; the agent
+	// container runs its tag for this build's version (see AgentImage).
+	DockerImage string
+	// AgentImage, when set, is the whole image reference the keploy agent
+	// container runs, in place of DockerImage's tag for this build's version:
+	// an embedder's pin, such as a mirrored or private registry's image.
+	AgentImage   string
 	Envs         map[string]string
 	VolumeMounts []string
 	// RunVolumes are an embedder's volumes of which each docker-run run has
@@ -35,6 +42,28 @@ type DockerConfigStruct struct {
 
 var DockerConfig = DockerConfigStruct{
 	DockerImage: "ghcr.io/keploy/keploy",
+}
+
+// AgentImage is the image the keploy agent container runs, whether docker
+// run (getAlias) or compose (GenerateKeployAgentService) starts it: the
+// embedder's pin (DockerConfig.AgentImage) when there is one, else
+// DockerConfig.DockerImage tagged with this build's version. One function, so
+// a pin cannot reach one launch path and miss the other.
+//
+// A pin that is not an image reference (repository, tag or digest) is an
+// error, not a name to try; a bare image ID is not one either. (getAlias
+// still renders the image as one word of its shell command, aliasWord: the
+// grammar admits no space, but it does admit [ and ], an IPv6 registry's
+// [::1].)
+func AgentImage() (string, error) {
+	img := strings.TrimSpace(DockerConfig.AgentImage)
+	if img == "" {
+		return DockerConfig.DockerImage + ":v" + utils.Version, nil
+	}
+	if _, err := reference.ParseNormalizedNamed(img); err != nil {
+		return "", fmt.Errorf("the pinned keploy agent image %q is not an image reference: %w", img, err)
+	}
+	return img, nil
 }
 
 // shellQuote renders s as a single POSIX shell word.
@@ -231,10 +260,8 @@ func GetKeployDockerAlias(ctx context.Context, logger *zap.Logger, conf *config.
 }
 
 // setAgentEnvs puts on DockerConfig.Envs the variables the agent's container
-// is given (-e): this machine's installation id, and KEPLOY_INTERNAL=1 when
-// the run is keploy's own (telemetry.AgentEnv: KEPLOY_INTERNAL, a CI run of a
-// keploy/ repository), since the container gets neither that variable nor the
-// CI's, and its telemetry would be counted as a user's.
+// is given (-e): this machine's installation id, and KEPLOY_INTERNAL=1 only
+// when KEPLOY_INTERNAL is explicitly set on the client (telemetry.AgentEnv).
 func setAgentEnvs(conf *config.Config) {
 	if DockerConfig.Envs == nil {
 		DockerConfig.Envs = map[string]string{}
@@ -281,8 +308,17 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 	// Get the name of the operating system.
 	osName := runtime.GOOS
 	//TODO: configure the hardcoded port mapping
-	img := DockerConfig.DockerImage + ":v" + utils.Version
-	logger.Info("Starting keploy in docker with image", zap.String("image:", img))
+	img, err := AgentImage()
+	if err != nil {
+		return "", err
+	}
+	// One word of the alias however the embedder spelled its pin: quoted for
+	// the shell, or refused where cmd.exe would act on it (aliasWord).
+	imgWord, err := aliasWord("the keploy agent image", img)
+	if err != nil {
+		return "", err
+	}
+	logger.Info("Starting keploy in docker with image", zap.String("image", img))
 	// envParts is assembled and joined rather than concatenated: the alias is
 	// split on single spaces on windows (util_windows.go), so an empty piece
 	// would become an empty argv entry.
@@ -446,7 +482,7 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 			appPortsStr +
 			" --cap-add=BPF --cap-add=PERFMON --cap-add=NET_ADMIN --cap-add=SYS_RESOURCE --cap-add=SYS_PTRACE" + agentSecurityOptFlags() + " " + Volumes +
 			" -e KEPLOY_LAUNCH_MODE=docker -v /sys/fs/cgroup:/sys/fs/cgroup -v /sys/kernel/debug:/sys/kernel/debug -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/bpf:/run/keploy/host-bpffs " +
-			" --rm " + img + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() + " --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + settleReadsSuffix(opts) + provenSuffix() + rootSuffix(conf)
+			" --rm " + imgWord + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() + " --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + settleReadsSuffix(opts) + provenSuffix() + rootSuffix(conf)
 
 		if opts.EnableTesting {
 			alias += " --enable-testing"
@@ -516,7 +552,7 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 				appPortsStr +
 				" --cap-add=BPF --cap-add=PERFMON --cap-add=NET_ADMIN --cap-add=SYS_RESOURCE --cap-add=SYS_PTRACE " + Volumes +
 				" -e KEPLOY_LAUNCH_MODE=docker -v /sys/fs/cgroup:/sys/fs/cgroup -v /sys/kernel/debug:/sys/kernel/debug -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/bpf:/run/keploy/host-bpffs " +
-				" --rm " + img + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() +
+				" --rm " + imgWord + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() +
 				" --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + settleReadsSuffix(opts) + provenSuffix() + rootSuffix(conf)
 
 			if opts.EnableTesting {
@@ -573,7 +609,7 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 			appPortsStr +
 			" --cap-add=BPF --cap-add=PERFMON --cap-add=NET_ADMIN --cap-add=SYS_RESOURCE --cap-add=SYS_PTRACE " + Volumes +
 			" -e KEPLOY_LAUNCH_MODE=docker -v /sys/fs/cgroup:/sys/fs/cgroup -v debugfs:/sys/kernel/debug:rw -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/bpf:/run/keploy/host-bpffs " +
-			" --rm " + img + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() +
+			" --rm " + imgWord + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() +
 			" --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + settleReadsSuffix(opts) + provenSuffix() + rootSuffix(conf)
 
 		if opts.EnableTesting {
@@ -645,7 +681,7 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 				appPortsStr +
 				" --cap-add=BPF --cap-add=PERFMON --cap-add=NET_ADMIN --cap-add=SYS_RESOURCE --cap-add=SYS_PTRACE " + Volumes +
 				" -e KEPLOY_LAUNCH_MODE=docker -v /sys/fs/cgroup:/sys/fs/cgroup -v /sys/kernel/debug:/sys/kernel/debug -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/bpf:/run/keploy/host-bpffs " +
-				" --rm " + img + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() +
+				" --rm " + imgWord + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() +
 				" --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + settleReadsSuffix(opts) + provenSuffix() + rootSuffix(conf)
 
 			if opts.EnableTesting {
@@ -701,7 +737,7 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 			appPortsStr +
 			" --cap-add=BPF --cap-add=PERFMON --cap-add=NET_ADMIN --cap-add=SYS_RESOURCE --cap-add=SYS_PTRACE " + Volumes +
 			" -e KEPLOY_LAUNCH_MODE=docker -v /sys/fs/cgroup:/sys/fs/cgroup -v debugfs:/sys/kernel/debug:rw -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/bpf:/run/keploy/host-bpffs " +
-			" --rm " + img + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() +
+			" --rm " + imgWord + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() +
 			" --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + settleReadsSuffix(opts) + provenSuffix() + rootSuffix(conf)
 
 		if opts.EnableTesting {

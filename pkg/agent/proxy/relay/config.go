@@ -119,7 +119,14 @@ type Config struct {
 	// capture: today a TLS upgrade (STARTTLS, Postgres SSLRequest) it could
 	// not make, after which the connection is not parsed. kind, what and the
 	// hosts what names are as for models.CaptureLoss (captureloss.Counter's
-	// Add). Nil is safe.
+	// Add). Nil is safe. An upgrade it refused for want of an upgrader
+	// (ErrNoTLSUpgrader) is told of only once the client's bytes go through
+	// raw after it: on the directive processor if they had, else on the
+	// client's forwarder as it reads the first of them, before it writes them
+	// on (so it must not block). A client that sends nothing more after its
+	// request lost nothing, and it is not told of at all. An upgrade the relay
+	// never handled because the connection ended first, upgrader or none, is
+	// told of by the same rule (SettleUnhandledDirectives).
 	OnCaptureLoss func(kind models.CaptureLossKind, what string, hosts ...models.LossHost)
 
 	// OnClientHandshakeFailed, when set, is handed the error of a
@@ -192,8 +199,19 @@ type Config struct {
 
 	// TLSUpgradeFn performs TLS handshakes in response to
 	// KindUpgradeTLS directives. If nil, a KindUpgradeTLS directive
-	// is acked with OK=false and a wrapped ErrNoTLSUpgrader.
+	// is acked with OK=false and a wrapped ErrNoTLSUpgrader (unless
+	// ProbePreambleWithoutTLSUpgrade is set and the directive requests a
+	// destination preamble that declines TLS).
 	TLSUpgradeFn TLSUpgradeFn
+
+	// ProbePreambleWithoutTLSUpgrade, when true alongside a nil TLSUpgradeFn,
+	// runs Step 1's destination preamble exchange before refusing the TLS
+	// upgrade with ErrNoTLSUpgrader. Set only by no-CA record mode so a
+	// Postgres server that declines TLS ('N') continues in cleartext and is
+	// recorded, while a server that accepts TLS ('S') is refused and passed
+	// through raw. When false (the default), a nil TLSUpgradeFn refuses
+	// immediately before touching the destination socket.
+	ProbePreambleWithoutTLSUpgrade bool
 
 	// ClientTLSFirst swaps the order of the two handshakes performed for a
 	// KindUpgradeTLS directive: client side first, destination side second.

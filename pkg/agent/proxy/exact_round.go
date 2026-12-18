@@ -36,8 +36,9 @@ import (
 // Lock order: swapMu (read) before the round lock; the round lock before a
 // view's mu and the leaves (claims, staging names, the tracker, the disk
 // store's, and what a consume's tier takes in the settle: mirrorMu, hitMu,
-// treesMu, connMu read, a tree's, windowMu read, consumedMu, revMu,
-// answeredLog.mu, the kept learning's filedBases.mu and keptLoad.mu).
+// treesMu, connMu read, a tree's, carry.mu, outsideState.spendMu, windowMu
+// read, consumedMu, revMu, answeredLog.mu, the kept learning's filedBases.mu
+// and keptLoad.mu).
 // Nothing holding it takes swapMu, a variables table's lock or a consume door:
 // prepareOutside, which takes swapMu, runs before it. A view install that
 // begins variables takes the variables' lock and then this one
@@ -458,7 +459,7 @@ func (m *MockManager) restoreLocked(names []string) {
 // spend for the staging is checked against), or mk.
 func (m *MockManager) stagedRecording(mk *models.Mock) *models.Mock {
 	if st := m.exact.outside.cur.Load(); st != nil && st.epoch == m.stagingEpoch.Load() {
-		if r := st.staged[mk.Name]; r != nil {
+		if r := m.resolveOutsideStaged(st, mk); r != nil {
 			return r
 		}
 	}
@@ -1249,6 +1250,8 @@ var (
 	// replay declares no sources (the manager's, promoted).
 	_ integrations.SourcesDeclarer         = (*heldScope)(nil)
 	_ integrations.AbsentPropagatedMatcher = (*heldScope)(nil)
+	_ integrations.AbsentVerdictMatcher    = (*heldScope)(nil)
+	_ integrations.AbsentNamesMatcher      = (*heldScope)(nil)
 )
 
 // heldScope is the manager held to one call's staging (HoldToRound): its
@@ -1455,6 +1458,62 @@ func (h *heldScope) RecordServedAbsentExcused(mk *models.Mock, keys []string) {
 	h.MockManager.RecordServedAbsentExcused(mk, keys)
 }
 
+// AbsentVerdict implements integrations.AbsentVerdictMatcher on heldScope,
+// failing closed (returning nil) once the staging has moved.
+func (h *heldScope) AbsentVerdict(mk *models.Mock) func(key, recVal string) integrations.AbsentHeaderVerdict {
+	if h.moved() {
+		return nil
+	}
+	return h.MockManager.AbsentVerdict(mk)
+}
+
+// HasAbsentNames implements integrations.AbsentNamesMatcher on heldScope,
+// failing closed (returning false) once the staging has moved.
+func (h *heldScope) HasAbsentNames() bool {
+	if h.moved() {
+		return false
+	}
+	return h.MockManager.HasAbsentNames()
+}
+
+// AbsentNameOK implements integrations.AbsentNamesMatcher on heldScope,
+// failing closed (returning false) once the staging has moved.
+func (h *heldScope) AbsentNameOK(key string) bool {
+	if h.moved() {
+		return false
+	}
+	return h.MockManager.AbsentNameOK(key)
+}
+
+// RecordExcusedAbsentHeaderNames implements integrations.AbsentNamesMatcher on
+// heldScope, ignoring calls after the staging has moved.
+func (h *heldScope) RecordExcusedAbsentHeaderNames(mk *models.Mock, excusals []models.ExcusedAbsentHeader) {
+	if h.moved() {
+		return
+	}
+	h.MockManager.RecordExcusedAbsentHeaderNames(mk, excusals)
+}
+
+// TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator on
+// heldScope, failing closed (returning false) once the staging has moved.
+func (h *heldScope) TolerateAbsentHeaderKeys() bool {
+	if h.moved() {
+		return false
+	}
+	return h.MockManager.TolerateAbsentHeaderKeys()
+}
+
+// IsExplicitWorkerOrStartup implements integrations.Pass1AbsentTolerator on
+// heldScope, failing closed (returning false) once the staging has moved.
+func (h *heldScope) IsExplicitWorkerOrStartup(name string) bool {
+	if h.moved() {
+		return false
+	}
+	return h.MockManager.IsExplicitWorkerOrStartup(name)
+}
+
+var _ integrations.Pass1AbsentTolerator = (*heldScope)(nil)
+
 func (h *heldScope) RevisionByKind(kind models.Kind) uint64 {
 	return h.generation(h.MockManager.RevisionByKind(kind))
 }
@@ -1561,6 +1620,19 @@ func (h *heldScope) RangePerTestMocksInWindow(fn func(*models.Mock) bool) error 
 	return h.rangePerTestMocksInWindowIn(h.readView(), func(mk *models.Mock) bool {
 		return !h.moved() && !h.viewGone() && (h.hides(mk) || fn(mk))
 	})
+}
+
+func (h *heldScope) BaseMockDb() integrations.MockMemDb { return h.MockManager }
+
+// FilterWindowChunk implements integrations.WindowChunkFilter so transient
+// giant-cohort chunks streamed off-heap honor h's round-hold, exactView.shows,
+// unspent, and learned-state visibility filters identically to GetUnFilteredMocks.
+func (h *heldScope) FilterWindowChunk(chunk []*models.Mock) []*models.Mock {
+	out, _ := h.held(chunk, nil)
+	if v := h.readView(); v != nil {
+		out = v.keep(out)
+	}
+	return out
 }
 
 func (h *heldScope) GetSessionMocks() ([]*models.Mock, error) {

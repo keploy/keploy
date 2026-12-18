@@ -17,6 +17,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.keploy.io/server/v3/pkg/variables"
 )
 
 // Side is the half of an exchange a value is in.
@@ -50,6 +51,17 @@ type Seen struct {
 	// Name is the variable the learn step put at Place (bound or used
 	// there), "" for none (Named).
 	Name string
+	// SubLeaf is true when the learn step placed a sub-leaf variable address
+	// (a decode/token step or word, e.g. "url.query.prefix|urltoken.1") at
+	// Place (Named). A later call carrying the same leaf whole must not bind
+	// a whole-leaf variable on top of that sub-leaf address (which would
+	// overlap at replay), and instead resolves to the earlier whole source.
+	SubLeaf bool
+	// Used is true when the learn step placed any variable Use (whole or
+	// sub-leaf) at Place (Named). A later call using Place via UseSteps must
+	// not add a second Bind on top of Place's existing Use (which would
+	// overlap at replay), and instead resolves to the earlier bind source.
+	Used bool
 	// Stamp: the leaf is its answer's own clock stamp by its protocol (an
 	// HTTP answer's Date header within the span keploy stamped the exchange
 	// in: AnswerStamp, instants.go rule 3), which no value came from. Its
@@ -902,6 +914,15 @@ type Place struct {
 	// such word is, or the place is a call's, whose request a replay reads
 	// only to put its recorded values back (wordBindAt).
 	Word string
+	// UseSteps, when non-empty on a place whose source sent the value whole
+	// (Whole false, Var non-empty, and the source is a bindable call or client
+	// request), is the decode/token or word step suffix (e.g. "|urltoken.3",
+	// "|token.1", "#1", or "|pct#2") locating that value inside this call's
+	// longer string leaf, such that replacing only that token or word in the
+	// live leaf with the source's recorded value reproduces the recorded leaf
+	// byte-for-byte (useTokenSteps). Stored as a string so Place remains
+	// comparable.
+	UseSteps string
 	// UnbindableWhy, when non-empty, says why this place cannot bind a
 	// variable (for example, a repeated or dotted/bracketed form key, or a
 	// form body that could not be parsed).
@@ -2566,7 +2587,7 @@ func (dc *DriftCache) clientSetAside(r, l Leaf, at time.Time, clients []Earlier,
 	}
 	v := dc.ofIn(r.Value, l.Value, w, at)
 	if from, ok := appearedIn(dc, v, at, clients, nil, nil, &earlierHeld{}); ok {
-		if from.Word == "" && !from.Whole && from.Claim == "" && from.Path != "" {
+		if from.Word == "" && !from.Whole && from.Claim == "" && from.UseSteps == "" && from.Path != "" {
 			if idx := clientWordIndex(clients, from.Mock, from.Path, r.Value); idx >= 0 {
 				from.Word = from.Path + "#" + strconv.Itoa(idx)
 			}
@@ -3746,6 +3767,7 @@ func newDrift(rec, live string, w *Window, lead bool, call time.Time, zone *time
 	for _, p := range d.pieces {
 		d.pieceWords = append(d.pieceWords, changedWords(p))
 	}
+	d.pruneRandomTokenSubWords()
 	// Its instants (instants.go).
 	d.readInstants()
 	return d
@@ -4225,9 +4247,12 @@ func appearedIn(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, r
 	// A client test's request that held the one word the value changed by
 	// (Place.Word) is a place to bind that word, ranked after the test's
 	// request that sent the value whole and before such a call, for the
-	// same reason. rank is twice placeRank's, so these ranks lie between.
+	// same reason. A bindable source that sent a single token whole inside
+	// this leaf (Place.UseSteps, every surrounding byte identical) ranks
+	// next (own call, then run call, then client request), before unbindable
+	// places. rank scales placeRank by 8 so every sub-rank lies between.
 	var best Place
-	rank := 2 * noPlaceRank
+	rank := 8 * noPlaceRank
 	for _, e := range served {
 		for _, s := range e.Seen {
 			// A place F saw hold its recorded value did not drift: the
@@ -4251,12 +4276,27 @@ func appearedIn(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, r
 			if !ok || !e.Gave && fol.refuteSeen(e, s, whole, v) {
 				continue
 			}
-			p, r := seenPlace(e, s, whole), 2*placeRank(e, s, whole)
-			if !whole {
+			pr := placeRank(e, s, whole)
+			p, r := seenPlace(e, s, whole), 8*pr
+			if !whole && pr < noPlaceRank {
 				if p.Claim = claimAt(p, s.Leaf.Value, s.Live, recorded, v.live); p.Claim != "" {
-					r = 2*clientWholeRank - 1
+					r = 8*clientWholeRank - 2
 				} else if p.Word = wordBindAt(p, s.Leaf.Value, s.Live, recorded, v.live); p.Word != "" {
-					r = 2*clientWholeRank + 1
+					r = 8*clientWholeRank + 2
+				} else if !s.SubLeaf && !s.Used && p.Var != "" && ((p.Side == Request && !p.Given && p.CallBinds()) || (p.Client && p.Side == Request && !p.Gave)) {
+					ur := 8*clientWholeRank + 5
+					switch {
+					case p.Own && p.Side == Request && !p.Given:
+						ur = 8*clientWholeRank + 3
+					case p.Run && p.Side == Request && !p.Given:
+						ur = 8*clientWholeRank + 4
+					}
+					if ur < rank {
+						if steps, ok := useTokenSteps(recorded, v.live, s.Leaf.Value, s.Live); ok {
+							p.UseSteps = steps
+							r = ur
+						}
+					}
 				}
 			}
 			if r < rank {
@@ -4273,7 +4313,7 @@ func appearedIn(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, r
 			}
 		}
 	}
-	if rank < 2*noPlaceRank {
+	if rank < 8*noPlaceRank {
 		return best, true
 	}
 	// No other rule reads a value the test gave (classifyRead).
@@ -4737,9 +4777,17 @@ func partOf(value, part string) string {
 // an answer, or the test case's own request, the earlier first. A place
 // that uses the run's variable (Seen.Name) is none (noPlaceRank): its value
 // came from the run's place that binds it, which a later call uses too,
-// never a second variable bound at the use.
+// never a second variable bound at the use. A place that already carries a
+// sub-leaf variable address (Seen.SubLeaf) matched whole also returns
+// noPlaceRank so a later call never binds a whole-leaf variable on top of
+// that sub-leaf address (which would overlap at replay). Invariant (shared
+// with RunVariable): whenever a SubLeaf address was learned in the same
+// round, the variable's bind source is among the earlier places, so
+// skipping the SubLeaf leaf resolves to that bind source rather than
+// losing provenance; partial (!whole) matches keep the leaf visible at
+// unbindable rank so unrelated flowed tokens are still refused.
 func placeRank(e Earlier, s Seen, whole bool) int {
-	if models.RunVariable(s.Name) {
+	if models.RunVariable(s.Name) || (s.SubLeaf && whole) {
 		return noPlaceRank
 	}
 	// A client test's request that sent the value whole binds it at the
@@ -5182,7 +5230,10 @@ func putBack(v interface{}, kept []keptBody) bool {
 // sequence; models.PostgresV3QuerySpec.InvocationID). Its date and time words
 // are the recording's own clock, and a value found there did not flow from
 // it: read as payload, a clock the app read late in F (past what the lead
-// accounts for) was a value from that recording, refused as changed.
+// accounts for) was a value from that recording, refused as changed. Nor
+// the session settings its answer was written in (its TimeZone, DateStyle
+// and IntervalStyle): the server's, which the application never reads as a
+// value (a zone name, "ISO, MDY").
 //
 // Nor what frames it on the wire: a Mongo frame's header (its length, its
 // request id, the id it answers, its opcode) and a MySQL packet's (its
@@ -5204,6 +5255,11 @@ func payloadSpec(spec models.MockSpec) models.MockSpec {
 	if pg := spec.PostgresV3; pg != nil && pg.Query != nil {
 		q := *pg.Query
 		q.InvocationID = ""
+		if r := q.Response; r != nil && (r.TimeZone != "" || r.DateStyle != "" || r.IntervalStyle != "") {
+			c := *r
+			c.TimeZone, c.DateStyle, c.IntervalStyle = "", "", ""
+			q.Response = &c
+		}
 		q.SQLNormalized = pgMarkersBlanked(q.SQLNormalized, len(q.BindValues)+len(q.Literals))
 		p := *pg
 		p.Query = &q
@@ -5770,25 +5826,47 @@ func Named(e Earlier, vars models.MockVariables, clocks map[string]models.ClockO
 	}
 	sort.Strings(names)
 	at := map[string]string{}
+	subLeaf := map[string]bool{}
+	used := map[string]bool{}
+	recordPlace := func(raw, name string, isUse bool) {
+		if raw == "" {
+			return
+		}
+		if at[raw] == "" {
+			at[raw] = name
+		}
+		if addr, err := variables.ParseAddress(raw); err == nil {
+			if base := addr.Place.String(); base != "" {
+				if len(addr.Steps) > 0 || addr.Word >= 0 {
+					subLeaf[base] = true
+				}
+				if isUse {
+					used[base] = true
+				}
+			}
+		} else if isUse {
+			used[raw] = true
+		}
+	}
 	for _, name := range names {
 		v := vars[name]
 		if v.Echo {
 			continue
 		}
-		if v.Bind != "" && at[v.Bind] == "" {
-			at[v.Bind] = name
-		}
+		recordPlace(v.Bind, name, false)
 		for _, u := range v.Use {
-			if at[u] == "" {
-				at[u] = name
-			}
+			recordPlace(u, name, true)
 		}
 	}
 	e.Seen = append([]Seen(nil), e.Seen...)
 	for i, s := range e.Seen {
 		e.Seen[i].Name = ""
+		e.Seen[i].SubLeaf = false
+		e.Seen[i].Used = false
 		if s.Side == Request && s.Place != "" {
 			e.Seen[i].Name = at[s.Place]
+			e.Seen[i].SubLeaf = subLeaf[s.Place]
+			e.Seen[i].Used = used[s.Place]
 		}
 		o, clock := clocks[s.Leaf.Path]
 		e.Seen[i].Clock = s.Side == Request && clock && o.Plain()
@@ -5857,6 +5935,92 @@ func (d *valueDrift) readIDParts(forms [][2]string) {
 			}
 		}
 	}
+}
+
+// randomTokenChanceMaxLen is the maximum length of a delimiter-split sub-word
+// inside an opaque base64url random token that pruneRandomTokenSubWords treats
+// as a chance fragment (1-3 characters, such as "a" or "x9" between '-'/'_'
+// inside a 43-character random API key). Any sub-word of 4 or more characters
+// (including short integer IDs such as 4821 or 48213377) is always preserved.
+const randomTokenChanceMaxLen = 3
+
+// pruneRandomTokenSubWords prunes 1-3 character chance sub-words from a
+// whole-leaf URL-safe base64url random token (randomToken: >= tokenBits of
+// changed base64url entropy, not hex-only, not decoded text) in
+// ClassifyFollowing/ClassifyGiven. Without this, '-' or '_' inside a random
+// base64url token (for example "kep_<43-char-base64url>") splits into 1-3
+// character fragments under isWord/wordByte that collide by chance with
+// unrelated earlier mocks, while readIDParts is defeated by a shared prefix
+// such as "kep_".
+//
+// Whole-token forms (which idByte holds intact in lost[2]/gained[2]) and every
+// sub-word of 4 or more characters are always preserved so real whole copies
+// and embedded IDs (including 4-to-9-digit integer IDs inside composites) are
+// never suppressed. Standard base64 tokens containing '+', '/', or '=' are
+// skipped automatically because idByte does not hold them whole in lost[2].
+func (d *valueDrift) pruneRandomTokenSubWords() {
+	if d.decoded || !randomToken(d.rec, d.live) {
+		return
+	}
+	// Never prune unless idByte (readings[2]) holds both whole values (this
+	// also skips standard base64 with '+', '/', '='), so eachChanged can never
+	// become vacuous.
+	if len(d.lost) <= 2 || len(d.gained) <= 2 || !d.lost[2][d.rec] || !d.gained[2][d.live] {
+		return
+	}
+	// Strip shared literal prefix/suffix (e.g. "REF-" on a prefixed hex ID vs
+	// "kep_" on a base64url API key): only prune when the changed body itself
+	// is a non-hex opaque base64url token containing '-' or '_' that would
+	// otherwise fragment it into chance sub-words.
+	head := 0
+	for head < min(len(d.rec), len(d.live)) && d.rec[head] == d.live[head] {
+		head++
+	}
+	r, l := d.rec[head:], d.live[head:]
+	for len(r) > 0 && len(l) > 0 && r[len(r)-1] == l[len(l)-1] {
+		r, l = r[:len(r)-1], l[:len(l)-1]
+	}
+	hexOnly := func(s string) bool { return strings.Trim(strings.ToLower(s), "-_0123456789abcdef") == "" }
+	if hexOnly(r) || hexOnly(l) || (!strings.ContainsAny(r, "-_") && !strings.ContainsAny(l, "-_")) {
+		return
+	}
+	keepRec := func(t string) bool {
+		return t == d.rec || strings.EqualFold(t, d.rec) || len(t) > randomTokenChanceMaxLen
+	}
+	keepLive := func(t string) bool {
+		return t == d.live || strings.EqualFold(t, d.live) || len(t) > randomTokenChanceMaxLen
+	}
+	for i := range d.lost {
+		for t := range d.lost[i] {
+			if !keepRec(t) {
+				delete(d.lost[i], t)
+			}
+		}
+		for t := range d.gained[i] {
+			if !keepLive(t) {
+				delete(d.gained[i], t)
+			}
+		}
+		for t := range d.movedRec[i] {
+			if !keepRec(t) {
+				delete(d.movedRec[i], t)
+			}
+		}
+		for t := range d.movedLive[i] {
+			if !keepLive(t) {
+				delete(d.movedLive[i], t)
+			}
+		}
+	}
+	kept := d.pieces[:0]
+	keptWords := d.pieceWords[:0]
+	for i, p := range d.pieces {
+		if keepRec(p.rec) || keepLive(p.live) {
+			kept = append(kept, p)
+			keptWords = append(keptWords, d.pieceWords[i])
+		}
+	}
+	d.pieces, d.pieceWords = kept, keptWords
 }
 
 // insideAnotherID reports whether t, a word of value v (recorded, or as it

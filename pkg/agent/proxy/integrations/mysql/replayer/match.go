@@ -617,6 +617,25 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		return nil, false, nil, io.EOF
 	}
 
+	// Hold the in-flight window guard from before EnsureWindowCohort /
+	// pool read until the consume settles or misses so boundary evictions
+	// never race with this command.
+	defer integrations.BeginWindowCall(mockDb)()
+
+	// Pass-2 unfiltered window backstop: admit any off-heap cohort for this
+	// command's {Q, QM, QS} or {E, EM, ES} keys before Pass-1/Pass-2 reads.
+	var mysqlWinKeys []string
+	var giantMySQL bool
+	if integrations.WindowKindActive(mockDb, models.MySQL) {
+		mysqlWinKeys = liveMySQLWindowKeys(req, decodeCtx)
+		if len(mysqlWinKeys) > 0 {
+			if err := integrations.EnsureWindowCohort(mockDb, models.MySQL, mysqlWinKeys...); err != nil {
+				return nil, false, nil, err
+			}
+			giantMySQL = integrations.HasDeferredGiantCohort(mockDb, models.MySQL, mysqlWinKeys...)
+		}
+	}
+
 	connID := ""
 	if v := ctx.Value(models.ClientConnectionIDKey); v != nil {
 		if s, ok := v.(string); ok {
@@ -885,7 +904,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// pass has read the per-test and connection tiers, they are kept in
 	// perTestTier / connectionTier (tiersRead) and only the session tier is
 	// read again.
-	var pool, perTestTier, connectionTier, windowCandidates []*models.Mock
+	var pool, perTestTier, startupTier, resSessionTier, connectionTier, windowCandidates []*models.Mock
 	tiersRead := false
 
 	// fetchTiers reads the three pools the scan merges. sessionOf is the
@@ -995,6 +1014,16 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			return err
 		}
 		tiersRead = true // recordedQuery reads these tiers, not a second snapshot
+		if giantMySQL {
+			if st, sErr := mockDb.GetStartupMocks(); sErr == nil {
+				startupTier = st
+			}
+			if rs, rErr := mockDb.GetSessionScopedMocks(); rErr == nil {
+				resSessionTier = rs
+			} else {
+				resSessionTier = sessionMocks
+			}
+		}
 		pool = merge(perTestTier, sessionMocks, connectionTier)
 		// An empty pool is no error: it is loaded (non-nil, so never read
 		// again for this command), the scan below finds no candidate, and the
@@ -1126,7 +1155,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// session tier through it, so that walk computes the keys of its own kind
 	// of command alone, once per staging.
 	keyReader, _ := mockDb.(integrations.SessionKeyReader)
-	if opts.fullScan {
+	if opts.fullScan || giantMySQL {
 		keyReader = nil
 	}
 	windowPass := !opts.fullScan && windowActive &&
@@ -1168,6 +1197,82 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// failed.
 	var walkErr error
 	var candidates iter.Seq[*models.Mock]
+	fullPoolCandidates := func() iter.Seq[*models.Mock] {
+		if giantMySQL {
+			return func(yield func(*models.Mock) bool) {
+				for _, mk := range perTestTier {
+					if !yield(mk) {
+						return
+					}
+				}
+				// Yield ALL startup mocks strictly before session mocks (exact
+				// parity with MockManager.GetSessionMocks, never interleaving
+				// startup's independent SortOrder space with m.unfiltered).
+				seenStartup := make(map[*models.Mock]struct{}, len(startupTier))
+				for _, mk := range startupTier {
+					if mk == nil {
+						continue
+					}
+					seenStartup[mk] = struct{}{}
+					if !yield(mk) {
+						return
+					}
+				}
+				si := 0
+				stopped := false
+				orderLess := func(a, b *models.Mock) bool {
+					if a == nil || b == nil {
+						return a != nil
+					}
+					if a.TestModeInfo.SortOrder != b.TestModeInfo.SortOrder {
+						return a.TestModeInfo.SortOrder < b.TestModeInfo.SortOrder
+					}
+					return a.TestModeInfo.ID < b.TestModeInfo.ID
+				}
+				if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 2048, func(chunk []*models.Mock) bool {
+					for _, om := range chunk {
+						for si < len(resSessionTier) && orderLess(resSessionTier[si], om) {
+							rm := resSessionTier[si]
+							si++
+							if _, dup := seenStartup[rm]; dup {
+								continue
+							}
+							if !yield(rm) {
+								stopped = true
+								return false
+							}
+						}
+						if !yield(om) {
+							stopped = true
+							return false
+						}
+					}
+					return true
+				}); err != nil {
+					walkErr = err
+					return
+				}
+				if stopped {
+					return
+				}
+				for ; si < len(resSessionTier); si++ {
+					rm := resSessionTier[si]
+					if _, dup := seenStartup[rm]; dup {
+						continue
+					}
+					if !yield(rm) {
+						return
+					}
+				}
+				for _, mk := range connectionTier {
+					if !yield(mk) {
+						return
+					}
+				}
+			}
+		}
+		return slices.Values(pool)
+	}
 	windowReader, hasWindowReader := mockDb.(integrations.SessionWindowReader)
 	switch {
 	case keyedPass:
@@ -1250,7 +1355,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			windowCandidates = inWindowOnly(pool)
 			candidates = slices.Values(windowCandidates)
 		} else {
-			candidates = slices.Values(pool)
+			candidates = fullPoolCandidates()
 		}
 	}
 
@@ -1316,7 +1421,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if integrations.UnheldWhy(mockDb) != "" || opts.restaged != nil && opts.restaged() {
 			return everyPlace
 		}
-		return poolPlaces(pool).or(answered)
+		p := poolPlaces(pool).or(answered)
+		if gp, ok := integrations.WindowGlobalPoolMeta(mockDb, models.MySQL).(redactedPlaces); ok {
+			p = p.or(gp)
+		}
+		return p
 	}}
 	// The names of every COM_STMT_EXECUTE mock, for the debug log only. It is a
 	// pass over the whole pool, so it runs only when the line will be written,
@@ -1747,7 +1856,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if sameStatementOnly && !ok && c > 0 && maskSQLLiterals(id) != lq.maskedLiterals() {
 			c = 0
 		}
-		if evaluated != nil {
+		if firstPass && evaluated != nil {
 			evaluated[key] = evalResult{ok: ok, score: c, recorded: id}
 		}
 		return ok, c, id
@@ -2101,7 +2210,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							ev.score = 0
 						}
 						ev.recorded = expectedQuery
-						if evaluated != nil {
+						if firstPass && evaluated != nil {
 							evaluated[key] = ev
 						}
 					}
@@ -2363,7 +2472,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				return nil, false, nil, err
 			}
 		}
-		candidates = slices.Values(pool)
+		candidates = fullPoolCandidates()
 		maxMatchedCount, matchedResp, matchedMock, scoreTop = 0, nil, nil, 0
 		queryMatched, stmtMatched, execDecided = false, false, false
 		bestPartialMock, bestPartialQuery = nil, ""
@@ -2911,7 +3020,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		phase := models.MatchPhaseExhausted
 		switch {
 		case mysqlCandidates == 0:
-			phase = models.MatchPhaseNoMocks
+			if integrations.WindowKindActive(mockDb, models.MySQL) && integrations.WindowTotalByKind(mockDb, models.MySQL) > 0 {
+				phase = models.MatchPhaseExhausted
+			} else {
+				phase = models.MatchPhaseNoMocks
+			}
 		case gate.rejected > 0:
 			phase = models.MatchPhaseStrict
 		}
@@ -2953,6 +3066,20 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				miss.nextSteps = exactLiteralNextSteps
 			}
 		}
+		winAnn := integrations.WindowMissAnnotation(mockDb, models.MySQL)
+		if winAnn != "" {
+			if miss.why != "" {
+				miss.why += "\n" + winAnn
+			} else {
+				miss.why = winAnn
+			}
+		}
+		integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+			Kind:                models.MySQL,
+			Matched:             false,
+			ClosestMock:         bestPartialMockName,
+			ClosestResidentOnly: winAnn != "",
+		})
 		return nil, false, miss, nil
 	}
 
@@ -2988,6 +3115,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// A reclaimed mock was already consumed by its earlier overlapping window
 	// and CommitWindowReclaim just consumed its unconsumed replacement.
 	if !reclaimed {
+		if len(mysqlWinKeys) > 0 {
+			_ = integrations.AdmitWindowMock(mockDb, matchedMock)
+		}
 		if okk := updateMock(ctx, logger, matchedMock, mockDb, detectedNoise); !okk {
 			logger.Debug("failed to update the matched mock")
 			return nil, false, nil, &refusedConsume{mock: matchedMock}
@@ -3114,6 +3244,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	if opts.served != nil {
 		*opts.served = servedRecording{mock: matchedMock, own: testsOwn(matchedMock), window: winStart}
 	}
+	integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+		Kind:     models.MySQL,
+		Matched:  true,
+		MockName: matchedMock.Name,
+	})
 
 	if debugOn {
 		logger.Debug("matched command with the mock", zap.String("mock", matchedMock.Name))

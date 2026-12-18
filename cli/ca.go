@@ -16,8 +16,8 @@ func init() {
 
 // CA groups commands that manage Keploy's MITM certificate authority on this
 // host. Today it carries one subcommand, `clean`, which removes the retired
-// static CA that older keploy versions (and the old "bake it into your image"
-// recipe) left trusted machine-wide.
+// static CA and any previously persisted Windows Keploy MITM CAs left behind
+// by older keploy versions.
 func CA(ctx context.Context, logger *zap.Logger, _ *config.Config, _ ServiceFactory, _ CmdConfigurator) *cobra.Command {
 	caCmd := &cobra.Command{
 		Use:   "ca",
@@ -28,25 +28,31 @@ func CA(ctx context.Context, logger *zap.Logger, _ *config.Config, _ ServiceFact
 }
 
 // caCleanCmd removes every trace of the retired static MITM CA (CN="My Custom
-// CA", whose private key was public) from this host's trust store (on Windows,
-// the user's and the machine's ROOT stores), JDK keystore and leftover temp
-// files. It matches strictly by the retired CA's fingerprint,
-// so it never touches a user's own certificate. Modern keploy runs generate a
-// fresh CA per run and clean it up at teardown; this command is for hosts that
-// still carry the old one.
+// CA", whose private key was public) and any previously persisted Windows
+// Keploy MITM CAs (in %LOCALAPPDATA%\Keploy\ca, CurrentUser\Root,
+// LocalMachine\Root, and JDK cacerts) plus leftover temp trust files.
+// Current keploy versions on Windows generate a fresh ephemeral in-memory CA
+// per run and never write to any Windows certificate store or JDK cacerts; this
+// command cleans up hosts that still carry older entries.
 func caCleanCmd(ctx context.Context, logger *zap.Logger) *cobra.Command {
 	var fresh bool
-	example, done := "sudo keploy ca clean --fresh", "done. If anything could not be removed, re-run with sudo so the system trust store is writable."
+	example := "sudo keploy ca clean --fresh"
+	done := "done. If anything could not be removed, re-run with sudo so the system trust store is writable."
+	longDesc := "Remove the retired static Keploy MITM CA (CN=\"My Custom CA\") and any previously persisted Windows Keploy MITM CAs from this host's trust stores, JDK cacerts, and leftover temp/config directories.\n\n" +
+		"On Windows, older versions persisted a 10-year CA key under %LOCALAPPDATA%\\Keploy\\ca and installed its certificate into CurrentUser\\Root, LocalMachine\\Root (when run elevated), and JDK cacerts. " +
+		"If you previously accepted Windows' trust prompt for Keploy's CA, treat that key as compromised and run 'keploy ca clean' (from an administrator's prompt if Keploy ever ran elevated or modified a system JDK)."
 	if runtime.GOOS == "windows" {
-		// No sudo: the machine's ROOT store is written from an administrator's prompt.
-		example, done = "keploy ca clean   (from an administrator's prompt, to clean the machine's ROOT store too)", "done. The machine's ROOT store is changed only by keploy run from an administrator's prompt."
+		// No sudo: the machine's ROOT store and system JDK cacerts are written from an administrator's prompt.
+		example = "keploy ca clean   # from an administrator's prompt, to clean LocalMachine\\Root and system JDK cacerts too"
+		done = "done. If any LocalMachine\\Root or system JDK cacerts entries could not be removed, re-run 'keploy ca clean' from an administrator's prompt."
 	}
 	cleanCmd := &cobra.Command{
 		Use:     "clean",
-		Short:   "Remove the retired static Keploy MITM CA from this host's trust store",
+		Short:   "Remove retired and legacy persisted Keploy MITM CAs from this host",
+		Long:    longDesc,
 		Example: example,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			logger.Info("removing the retired static Keploy MITM CA from this host (matched by fingerprint)")
+			logger.Info("removing retired and legacy persisted Keploy MITM CAs from this host")
 			ptls.SweepLegacyCAAggressive(ctx, logger, fresh)
 			logger.Info(done)
 			return nil

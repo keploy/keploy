@@ -153,9 +153,10 @@ func waitForAppReadyBounded(t *testing.T, ctx context.Context, logger *zap.Logge
 }
 
 // For an application whose process keploy does not run, the wait before the
-// first test stays bounded: an address gate that never accepts warns and
-// fires the tests past --health-poll-timeout, and a health URL that never
-// answers 2xx falls back to the fixed --delay.
+// first test stays bounded: an address gate that never accepts treats the app
+// as not ready past --health-poll-timeout (never firing tests into a refusing
+// port), and a health URL that never answers 2xx falls back to the fixed
+// --delay.
 func TestTheWaitBeforeTheFirstTestOfAnAppKeployDoesNotRunIsBounded(t *testing.T) {
 	refusing := net.JoinHostPort("127.0.0.1", strconv.Itoa(testnet.SharedPort(t)))
 	t.Run("app ready probe address", func(t *testing.T) {
@@ -163,8 +164,8 @@ func TestTheWaitBeforeTheFirstTestOfAnAppKeployDoesNotRunIsBounded(t *testing.T)
 		cfg := &config.Config{}
 		cfg.Test.AppReadyProbeAddr = refusing
 		cfg.Test.HealthPollTimeout = 500 * time.Millisecond
-		if !waitForAppReadyBounded(t, context.Background(), zap.New(core), cfg) {
-			t.Fatal("not ready, want the tests fired past the ceiling")
+		if waitForAppReadyBounded(t, context.Background(), zap.New(core), cfg) {
+			t.Fatal("ready on a refusing port past the ceiling, want not ready so tests are not fired early")
 		}
 		if n := logs.FilterMessageSnippet("did not accept a connection within the ceiling").Len(); n != 1 {
 			t.Errorf("said %d times that the address did not accept within the ceiling, want once", n)

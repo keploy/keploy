@@ -18,6 +18,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"go.keploy.io/server/v3/config"
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
@@ -31,10 +32,12 @@ type lossCounter struct {
 	before, after models.CaptureLosses
 	errAt         map[int]error
 	reads         int
+	flags         []bool
 }
 
-func (c *lossCounter) GetCaptureLosses(context.Context) (models.CaptureLosses, error) {
+func (c *lossCounter) GetCaptureLosses(ctx context.Context) (models.CaptureLosses, error) {
 	c.reads++
+	c.flags = append(c.flags, coreAgent.IsFinalCaptureLossRead(ctx))
 	if err := c.errAt[c.reads]; err != nil {
 		return nil, err
 	}
@@ -210,7 +213,11 @@ func TestARecordingThatLostACallIsNotKeptUnderTheSwitch(t *testing.T) {
 				require.NoError(t, err)
 				require.Zero(t, utils.ErrCode)
 				require.Len(t, got, 2, "kept")
-				require.Zero(t, c.reads)
+				require.Equal(t, []bool{false, true}, c.flags, "default mode takes unmarked baseline and one final read")
+				warns := logs.FilterLevelExact(zapcore.WarnLevel).FilterMessageSnippet("keploy's agent could not capture every call while this mock recording ran").All()
+				require.Len(t, warns, 1, "default mode warns once on judged capture losses without failing")
+				require.Equal(t, "[parser_stalled]", fmt.Sprint(warns[0].ContextMap()["kinds"]))
+				require.Equal(t, uint64(2), warns[0].ContextMap()["count"])
 				return
 			}
 			require.ErrorContains(t, err, "the recording is incomplete")
@@ -612,4 +619,273 @@ func TestAPerTestResultsFileNamesItsHostsWithNoTag(t *testing.T) {
 	}
 	require.Equal(t, to.Hosts(), r.Tests[0].Evidence.CaptureIncomplete[0].Hosts, "the receipt it was made from changed")
 	require.Equal(t, why.Hosts(), r.Real.Incomplete[0].Hosts, "the receipt it was made from changed")
+}
+
+type mockFinalFlagInstr struct {
+	Instrumentation
+	captureFlags   []bool
+	unchargedFlags []bool
+	unchargedErr   error
+}
+
+func (f *mockFinalFlagInstr) GetCaptureLosses(ctx context.Context) (models.CaptureLosses, error) {
+	f.captureFlags = append(f.captureFlags, coreAgent.IsFinalCaptureLossRead(ctx))
+	return nil, nil
+}
+
+func (f *mockFinalFlagInstr) GetUnchargedCaptureLosses(ctx context.Context) (models.CaptureLosses, error) {
+	f.unchargedFlags = append(f.unchargedFlags, coreAgent.IsFinalCaptureLossRead(ctx))
+	return nil, f.unchargedErr
+}
+
+type mockCaptureOnlyFinalInstr struct {
+	Instrumentation
+	captureFlags []bool
+}
+
+func (f *mockCaptureOnlyFinalInstr) GetCaptureLosses(ctx context.Context) (models.CaptureLosses, error) {
+	f.captureFlags = append(f.captureFlags, coreAgent.IsFinalCaptureLossRead(ctx))
+	return nil, nil
+}
+
+func TestMockRecordMarksOnlyFinalEndReadAsFinal(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	ctx := context.Background()
+
+	t.Run("capture-only reader marks end read final", func(t *testing.T) {
+		instr := &mockCaptureOnlyFinalInstr{}
+		m := &mockService{logger: zap.NewNop(), instrumentation: instr, config: &config.Config{}}
+		base := m.captureLossBaseline(ctx)
+		_, err := m.captureLossesDuring(ctx, base)
+		require.NoError(t, err)
+		require.Equal(t, []bool{false, true}, instr.captureFlags, "baseline must be unmarked and end read must be final")
+	})
+
+	t.Run("uncharged reader marks end read final once", func(t *testing.T) {
+		instr := &mockFinalFlagInstr{}
+		m := &mockService{logger: zap.NewNop(), instrumentation: instr, config: &config.Config{}}
+		base := m.captureLossBaseline(ctx)
+		_, err := m.captureLossesDuring(ctx, base)
+		require.NoError(t, err)
+		require.Equal(t, []bool{true}, instr.unchargedFlags, "end uncharged read must be final")
+		require.Equal(t, []bool{false, false}, instr.captureFlags, "baseline and follow-up count read stay non-final when uncharged read succeeded")
+
+		_, err = m.runLosses(ctx, base, nil, nil, models.PIDMapRefusals{})
+		require.NoError(t, err)
+		require.Equal(t, []bool{true, false}, instr.unchargedFlags, "follow-up runLosses read must not redundantly mark final")
+	})
+
+	t.Run("unsupported uncharged falls back to final capture read", func(t *testing.T) {
+		instr := &mockFinalFlagInstr{unchargedErr: models.ErrCaptureLossesUnsupported}
+		m := &mockService{logger: zap.NewNop(), instrumentation: instr, config: &config.Config{}}
+		base := m.captureLossBaseline(ctx)
+		_, err := m.captureLossesDuring(ctx, base)
+		require.NoError(t, err)
+		require.Equal(t, []bool{true}, instr.unchargedFlags)
+		require.Equal(t, []bool{false, true}, instr.captureFlags, "fallback GetCaptureLosses must be marked final when uncharged is unsupported")
+	})
+
+	t.Run("failed uncharged falls back to final capture read", func(t *testing.T) {
+		instr := &mockFinalFlagInstr{unchargedErr: errors.New("drain failed")}
+		m := &mockService{logger: zap.NewNop(), instrumentation: instr, config: &config.Config{}}
+		base := m.captureLossBaseline(ctx)
+		_, err := m.captureLossesDuring(ctx, base)
+		require.Error(t, err)
+		require.Equal(t, []bool{true}, instr.unchargedFlags)
+		require.Equal(t, []bool{false, true}, instr.captureFlags, "fallback GetCaptureLosses must be marked final when uncharged fails")
+	})
+
+	t.Run("default mode marks only final end read and warns with byte detail", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		const set = "orders-default"
+		keys := models.NewLogKeySession()
+		w := keys.LossText().Say("winsock_passive: left_in_ring to ").Host("orders-svc:8443").Say(": 4096 unnamed bytes (pid 1234)")
+		after := models.CaptureLosses{
+			{Kind: models.CaptureLossUnrecorded, Count: 1, What: w.String(), Hosts: w.Hosts(), HostsListed: true},
+			{Kind: models.CaptureLossContainerUnread, Count: 2, What: "container pg"},
+			{Kind: models.CaptureLossKernelSkip, Count: 3, What: "k_connect"},
+		}
+		core, logs := observer.New(zapcore.WarnLevel)
+		db := newStatefulMockDB()
+		c := &lossCounter{after: after}
+		inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+		cfg := &config.Config{}
+		cfg.Mock.Name = set
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		svc := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg)
+		var console bytes.Buffer
+		svc.(ConsoleSetter).SetConsole(&console)
+
+		err := svc.Record(context.Background())
+		require.NoError(t, err)
+		require.Zero(t, utils.ErrCode)
+		require.Len(t, db.get(set), 2, "default mode keeps the recording")
+		require.Equal(t, []bool{false, true}, c.flags, "baseline must be unmarked and final end read must be marked final")
+
+		warns := logs.FilterMessageSnippet("keploy's agent could not capture every call while this mock recording ran").All()
+		require.Len(t, warns, 1)
+		f := warns[0].ContextMap()
+		require.Equal(t, set, f["mock-set"])
+		require.Equal(t, "[connection_unrecorded]", fmt.Sprint(f["kinds"]), "only judged losses should warn; container_unread and kernel_skipped are excluded")
+		require.Equal(t, uint64(1), f["count"])
+		reason, _ := f["reason"].(string)
+		require.Contains(t, reason, "4096 unnamed bytes")
+		require.Contains(t, reason, "left_in_ring")
+		require.NotContains(t, reason, "orders-svc", "log must redact listed host")
+		require.Contains(t, console.String(), "to orders-svc:8443 "+models.HostTagLabel(keys.HostTag("orders-svc"))+": 4096 unnamed bytes")
+	})
+
+	t.Run("default mode ignores unsupported or non-judged losses without warning", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		const set = "orders-clean"
+		core, logs := observer.New(zapcore.WarnLevel)
+		db := newStatefulMockDB()
+		c := &lossCounter{after: models.CaptureLosses{
+			{Kind: models.CaptureLossContainerUnread, Count: 1, What: "container pg"},
+			{Kind: models.CaptureLossKernelSkip, Count: 2, What: "k_connect"},
+		}}
+		inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+		cfg := &config.Config{}
+		cfg.Mock.Name = set
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		err := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg).Record(context.Background())
+		require.NoError(t, err)
+		require.Zero(t, utils.ErrCode)
+		require.Equal(t, []bool{false, true}, c.flags)
+		require.Empty(t, logs.FilterMessageSnippet("keploy's agent could not capture every call").All())
+	})
+}
+
+func TestDefaultMockRecordWarnsOnFailedReadsAndExcludesPIDMapKinds(t *testing.T) {
+	t.Run("failed starting baseline read warns once and keeps recording", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		const set = "orders-base-fail"
+		core, logs := observer.New(zapcore.WarnLevel)
+		db := newStatefulMockDB()
+		c := &lossCounter{errAt: map[int]error{1: errors.New("agent unreachable")}}
+		inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+		cfg := &config.Config{}
+		cfg.Mock.Name = set
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		err := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg).Record(context.Background())
+		require.NoError(t, err)
+		require.Zero(t, utils.ErrCode)
+		require.Len(t, db.get(set), 2, "recording must be kept in default mode")
+		require.Equal(t, []bool{false}, c.flags, "no final read when baseline failed")
+
+		warns := logs.FilterMessageSnippet("starting capture-loss baseline").All()
+		require.Len(t, warns, 1)
+		require.Equal(t, "agent unreachable", warns[0].ContextMap()["error"])
+	})
+
+	t.Run("unsupported starting baseline read stays quiet", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		const set = "orders-base-unsupported"
+		core, logs := observer.New(zapcore.WarnLevel)
+		db := newStatefulMockDB()
+		c := &lossCounter{errAt: map[int]error{1: fmt.Errorf("%w: 404", models.ErrCaptureLossesUnsupported)}}
+		inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+		cfg := &config.Config{}
+		cfg.Mock.Name = set
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		err := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg).Record(context.Background())
+		require.NoError(t, err)
+		require.Zero(t, utils.ErrCode)
+		require.Len(t, db.get(set), 2)
+		require.Equal(t, []bool{false}, c.flags)
+		require.Empty(t, logs.FilterMessageSnippet("capture-loss").All())
+		require.Empty(t, logs.FilterMessageSnippet("captured every call").All())
+	})
+
+	t.Run("failed final read warns and keeps recording", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		const set = "orders-final-fail"
+		core, logs := observer.New(zapcore.WarnLevel)
+		db := newStatefulMockDB()
+		c := &lossCounter{errAt: map[int]error{2: errors.New("agent dead")}}
+		inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+		cfg := &config.Config{}
+		cfg.Mock.Name = set
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		err := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg).Record(context.Background())
+		require.NoError(t, err)
+		require.Zero(t, utils.ErrCode)
+		require.Len(t, db.get(set), 2, "recording must be kept when final read fails in default mode")
+		require.Equal(t, []bool{false, true}, c.flags)
+
+		warns := logs.FilterMessageSnippet("keploy could not read whether its agent captured every call at the end of this mock recording").All()
+		require.Len(t, warns, 1)
+		require.Equal(t, set, warns[0].ContextMap()["mock-set"])
+		require.Equal(t, "agent dead", warns[0].ContextMap()["error"])
+	})
+
+	t.Run("unsupported final read stays quiet", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		const set = "orders-final-unsupported"
+		core, logs := observer.New(zapcore.WarnLevel)
+		db := newStatefulMockDB()
+		c := &lossCounter{errAt: map[int]error{2: fmt.Errorf("%w: 404", models.ErrCaptureLossesUnsupported)}}
+		inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+		cfg := &config.Config{}
+		cfg.Mock.Name = set
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		err := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg).Record(context.Background())
+		require.NoError(t, err)
+		require.Zero(t, utils.ErrCode)
+		require.Len(t, db.get(set), 2)
+		require.Equal(t, []bool{false, true}, c.flags)
+		require.Empty(t, logs.FilterMessageSnippet("captured every call").All())
+	})
+
+	t.Run("PID-map kinds do not emit duplicate WARN", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		const set = "orders-pidmap-only"
+		core, logs := observer.New(zapcore.WarnLevel)
+		db := newStatefulMockDB()
+		c := &lossCounter{after: models.CaptureLosses{
+			{Kind: models.CaptureLossPIDMap, Count: 2, What: "target map full"},
+			{Kind: models.CaptureLossPIDMapExcluded, Count: 1, What: "excluded map full"},
+		}}
+		inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+		cfg := &config.Config{}
+		cfg.Mock.Name = set
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		err := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg).Record(context.Background())
+		require.NoError(t, err)
+		require.Zero(t, utils.ErrCode)
+		require.Equal(t, []bool{false, true}, c.flags)
+		require.Empty(t, logs.FilterMessageSnippet("keploy's agent could not capture every call").All(),
+			"PID-map kinds are reported by the PID-map check and must not duplicate-warn here")
+
+		// When a non-PID-map judged loss accompanies PID-map kinds, only the
+		// non-PID-map judged loss is warned.
+		core2, logs2 := observer.New(zapcore.WarnLevel)
+		db2 := newStatefulMockDB()
+		c2 := &lossCounter{after: models.CaptureLosses{
+			{Kind: models.CaptureLossPIDMap, Count: 2, What: "target map full"},
+			{Kind: models.CaptureLossPIDMapExcluded, Count: 1, What: "excluded map full"},
+			{Kind: models.CaptureLossUnrecorded, Count: 1, What: "4096 unnamed bytes", HostsListed: true},
+		}}
+		inst2 := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c2}
+		err = New(zap.New(core2), inst2, db2, nil, FileStore{}, nil, cfg).Record(context.Background())
+		require.NoError(t, err)
+		warns := logs2.FilterMessageSnippet("keploy's agent could not capture every call").All()
+		require.Len(t, warns, 1)
+		require.Equal(t, "[connection_unrecorded]", fmt.Sprint(warns[0].ContextMap()["kinds"]))
+		require.Equal(t, uint64(1), warns[0].ContextMap()["count"])
+	})
 }

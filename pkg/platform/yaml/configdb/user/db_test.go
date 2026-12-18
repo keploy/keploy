@@ -20,14 +20,6 @@ func withMachineID(t *testing.T, raw string, err error) {
 	t.Cleanup(func() { machineID = old })
 }
 
-// withHostName makes the OS hostname host (or err) for one test.
-func withHostName(t *testing.T, host string, err error) {
-	t.Helper()
-	old := hostName
-	hostName = func() (string, error) { return host, err }
-	t.Cleanup(func() { hostName = old })
-}
-
 func withTempHome(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -40,14 +32,6 @@ func withTempHome(t *testing.T) string {
 	}
 	t.Setenv("KEPLOY_DISABLETELE", "")
 	t.Setenv("DO_NOT_TRACK", "")
-	processFallbackIDMu.Lock()
-	processFallbackID = ""
-	processFallbackIDMu.Unlock()
-	t.Cleanup(func() {
-		processFallbackIDMu.Lock()
-		processFallbackID = ""
-		processFallbackIDMu.Unlock()
-	})
 	return dir
 }
 
@@ -74,70 +58,70 @@ func TestGetInstallationIDSendsAKeyedHashOfTheMachineID(t *testing.T) {
 			t.Setenv("KEPLOY_INDOCKER", tc.inDocker)
 			t.Setenv("INSTALLATION_ID", tc.envID)
 			withMachineID(t, tc.raw, tc.err)
-			got, err := New(zap.NewNop(), nil).GetInstallationID(context.Background())
+			db := New(zap.NewNop(), nil)
+			got, err := db.GetInstallationID(context.Background())
 			if err != nil {
 				t.Fatalf("GetInstallationID: %v", err)
 			}
 			if got != tc.want {
 				t.Fatalf("GetInstallationID = %q, want %q", got, tc.want)
 			}
+			if looked := db.LookupInstallationID(context.Background()); looked != got {
+				t.Fatalf("LookupInstallationID = %q, want %q", looked, got)
+			}
 		})
 	}
 }
 
-// When machineid is unavailable or empty, or KEPLOY_INDOCKER=true has no
-// INSTALLATION_ID, GetInstallationID persists and reuses a unique random 64-hex
-// fallback ID in ~/.keploy/keploy.yaml instead of returning "" (unattributed)
-// or the constant hash of "".
-func TestGetInstallationIDPersistsFallbackWhenMachineIDUnavailable(t *testing.T) {
-	emptyHash := installationID("")
+// Single-path rule: when no OS machine id is available (or KEPLOY_INDOCKER=true
+// carries no host INSTALLATION_ID), GetInstallationID and LookupInstallationID
+// both return "" and never mint, read, or write a fallback ID (even if an old
+// keploy.yaml happens to contain an installationID).
+func TestGetInstallationIDReturnsEmptyWhenOSMachineIDUnavailable(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		inDocker string
 		raw      string
 		err      error
+		envID    string
 	}{
 		{name: "empty machine id", raw: ""},
+		{name: "whitespace machine id", raw: "  \t\n"},
 		{name: "machine id error", raw: "", err: errors.New("no machine id")},
-		{name: "container with no INSTALLATION_ID", inDocker: "true", raw: "container-id"},
+		{name: "container with no INSTALLATION_ID", inDocker: "true", raw: "container-id", envID: ""},
+		{name: "container with whitespace INSTALLATION_ID", inDocker: "true", raw: "container-id", envID: "   "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			home1 := withTempHome(t)
+			home := withTempHome(t)
 			t.Setenv("KEPLOY_INDOCKER", tc.inDocker)
-			t.Setenv("INSTALLATION_ID", "")
+			t.Setenv("INSTALLATION_ID", tc.envID)
 			withMachineID(t, tc.raw, tc.err)
 
 			db := New(zap.NewNop(), nil)
-			first, err := db.GetInstallationID(context.Background())
+			got, err := db.GetInstallationID(context.Background())
 			if err != nil {
-				t.Fatalf("first GetInstallationID: %v", err)
+				t.Fatalf("GetInstallationID: %v", err)
 			}
-			if len(first) != 64 {
-				t.Fatalf("first fallback id = %q (len %d), want 64-hex", first, len(first))
+			if got != "" {
+				t.Fatalf("GetInstallationID = %q, want empty", got)
 			}
-			if first == emptyHash {
-				t.Fatalf("fallback id must not be HMAC of empty string (%q)", emptyHash)
+			if looked := db.LookupInstallationID(context.Background()); looked != "" {
+				t.Fatalf("LookupInstallationID = %q, want empty", looked)
 			}
-			// Verify persisted in ~/.keploy/keploy.yaml and stable across calls.
-			if _, statErr := os.Stat(filepath.Join(home1, ".keploy", "keploy.yaml")); statErr != nil {
-				t.Fatalf("expected persisted keploy.yaml: %v", statErr)
-			}
-			second, err := db.GetInstallationID(context.Background())
-			if err != nil {
-				t.Fatalf("second GetInstallationID: %v", err)
-			}
-			if second != first {
-				t.Fatalf("second GetInstallationID = %q, want persisted %q", second, first)
+			if _, statErr := os.Lstat(filepath.Join(home, ".keploy")); !os.IsNotExist(statErr) {
+				t.Fatalf("GetInstallationID created ~/.keploy (stat err=%v)", statErr)
 			}
 
-			// A distinct home directory receives a distinct fallback ID.
-			withTempHome(t)
-			other, err := db.GetInstallationID(context.Background())
-			if err != nil {
-				t.Fatalf("other home GetInstallationID: %v", err)
+			// Even if a pre-existing keploy.yaml holds a legacy installationID,
+			// it must not be used as a fallback source over the OS machine id.
+			if err := db.WriteKeployConfig(&KeployConfig{InstallationID: "legacy-yaml-id"}); err != nil {
+				t.Fatalf("WriteKeployConfig: %v", err)
 			}
-			if len(other) != 64 || other == first {
-				t.Fatalf("other home id = %q, want distinct 64-hex from %q", other, first)
+			if got2, err := db.GetInstallationID(context.Background()); err != nil || got2 != "" {
+				t.Fatalf("GetInstallationID with legacy keploy.yaml = (%q, %v), want (\"\", nil)", got2, err)
+			}
+			if looked2 := db.LookupInstallationID(context.Background()); looked2 != "" {
+				t.Fatalf("LookupInstallationID with legacy keploy.yaml = %q, want empty", looked2)
 			}
 		})
 	}
@@ -157,164 +141,15 @@ func TestInstallationIDNamesEachMachineApart(t *testing.T) {
 	}
 }
 
-// LookupInstallationID gives the id GetInstallationID gives wherever that
-// needs no new one, and writes nothing: where GetInstallationID would mint
-// and persist a fallback id, it gives "" and leaves no keploy.yaml; once a
-// fallback id is persisted, it gives that one.
-func TestLookupInstallationIDNeverMintsOrWrites(t *testing.T) {
-	const raw = "3f2c9a1b7d4e4c0f9a6b2d8e1c5f7a90"
-	for _, tc := range []struct {
-		name          string
-		inDocker      string
-		raw           string
-		err           error
-		envID         string
-		needsFallback bool
-	}{
-		{name: "a machine id", raw: raw},
-		{name: "a container keploy started, with the host's id", inDocker: "true", raw: "container-id", envID: "host-id"},
-		{name: "empty machine id", raw: "", needsFallback: true},
-		{name: "machine id error", err: errors.New("no machine id"), needsFallback: true},
-		{name: "a container with no INSTALLATION_ID", inDocker: "true", raw: "container-id", needsFallback: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			home := withTempHome(t)
-			t.Setenv("KEPLOY_INDOCKER", tc.inDocker)
-			t.Setenv("INSTALLATION_ID", tc.envID)
-			withMachineID(t, tc.raw, tc.err)
-			db := New(zap.NewNop(), nil)
-			keployYAML := filepath.Join(home, ".keploy", "keploy.yaml")
-
-			looked := db.LookupInstallationID(context.Background())
-			if _, err := os.Stat(keployYAML); !os.IsNotExist(err) {
-				t.Fatalf("LookupInstallationID wrote %s (stat err=%v)", keployYAML, err)
-			}
-			if tc.needsFallback {
-				if looked != "" {
-					t.Fatalf("LookupInstallationID = %q with no id to find, want \"\"", looked)
-				}
-			}
-			got, err := db.GetInstallationID(context.Background())
-			if err != nil {
-				t.Fatalf("GetInstallationID: %v", err)
-			}
-			if !tc.needsFallback && looked != got {
-				t.Fatalf("LookupInstallationID = %q, GetInstallationID = %q: want the same id", looked, got)
-			}
-			if again := db.LookupInstallationID(context.Background()); again != got {
-				t.Fatalf("after GetInstallationID gave %q, LookupInstallationID = %q", got, again)
-			}
-		})
-	}
-}
-
-// When ~/.keploy/keploy.yaml cannot be written (for example in a
-// readOnlyRootFilesystem pod or --read-only container without a machine-id),
-// GetInstallationID derives a stable 64-hex ID from the hostname across
-// separate processes rather than minting a fresh random ID per invocation,
-// caches it so LookupInstallationID returns the process-held ID without
-// reading disk, and returns "" for generic or unavailable hostnames.
-func TestGetInstallationID_ReadOnlyHomeUsesStableHostnameFallback(t *testing.T) {
-	home := withTempHome(t)
-	// Blocking ~/.keploy with a regular file forces WriteKeployConfig to fail
-	// reliably even when tests run as root inside a container.
-	if err := os.WriteFile(filepath.Join(home, ".keploy"), []byte("unwritable"), 0o444); err != nil {
-		t.Fatalf("plant .keploy blocker: %v", err)
-	}
-	t.Setenv("KEPLOY_INDOCKER", "")
-	t.Setenv("INSTALLATION_ID", "")
-	withMachineID(t, "", errors.New("no machine id"))
-	db := New(zap.NewNop(), nil)
-
-	withHostName(t, "payments-7d9c8b-x9k2m", nil)
-	if before := db.LookupInstallationID(context.Background()); before != "" {
-		t.Fatalf("LookupInstallationID before GetInstallationID = %q, want empty", before)
-	}
-	first, err := db.GetInstallationID(context.Background())
-	if err != nil {
-		t.Fatalf("first GetInstallationID: %v", err)
-	}
-	wantFirst := installationID("hostname:payments-7d9c8b-x9k2m")
-	if first != wantFirst {
-		t.Fatalf("read-only hostname fallback = %q, want %q", first, wantFirst)
-	}
-	// LookupInstallationID must return the in-process cached fallback ID when
-	// keploy.yaml does not exist on disk.
-	if looked := db.LookupInstallationID(context.Background()); looked != first {
-		t.Fatalf("LookupInstallationID after read-only GetInstallationID = %q, want %q", looked, first)
-	}
-
-	// Simulate a second process in the same read-only pod by clearing the
-	// in-process cache: it must derive the exact same ID.
-	processFallbackIDMu.Lock()
-	processFallbackID = ""
-	processFallbackIDMu.Unlock()
-	second, err := db.GetInstallationID(context.Background())
-	if err != nil {
-		t.Fatalf("second process GetInstallationID: %v", err)
-	}
-	if second != first {
-		t.Fatalf("second process in same read-only pod got %q, want stable %q", second, first)
-	}
-
-	// A different pod hostname must derive a distinct 64-hex ID.
-	processFallbackIDMu.Lock()
-	processFallbackID = ""
-	processFallbackIDMu.Unlock()
-	withHostName(t, "orders-4a1f2c-m3n4p", nil)
-	other, err := db.GetInstallationID(context.Background())
-	if err != nil {
-		t.Fatalf("other pod GetInstallationID: %v", err)
-	}
-	if len(other) != 64 || other == first {
-		t.Fatalf("other pod id = %q, want distinct 64-hex from %q", other, first)
-	}
-
-	// Generic or unavailable hostnames must not mint a per-process random ID.
-	for _, tc := range []struct {
-		name string
-		host string
-		err  error
-	}{
-		{name: "empty hostname", host: ""},
-		{name: "localhost", host: "localhost"},
-		{name: "localhost.localdomain", host: "LOCALHOST.LOCALDOMAIN"},
-		{name: "buildkitsandbox", host: "buildkitsandbox"},
-		{name: "hostname error", err: errors.New("no hostname")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			processFallbackIDMu.Lock()
-			processFallbackID = ""
-			processFallbackIDMu.Unlock()
-			withHostName(t, tc.host, tc.err)
-			got, err := db.GetInstallationID(context.Background())
-			if err != nil {
-				t.Fatalf("GetInstallationID: %v", err)
-			}
-			if got != "" {
-				t.Fatalf("GetInstallationID(%s) = %q, want empty", tc.name, got)
-			}
-		})
-	}
-}
-
-func TestWriteKeployConfigAndFallbackEnforceOwnerOnlyHomeDir(t *testing.T) {
+func TestWriteKeployConfigEnforcesOwnerOnlyHomeDir(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX directory permission modes")
 	}
 
 	t.Run("fresh-home-creates-0700-dir-and-0600-file", func(t *testing.T) {
 		home := withTempHome(t)
-		t.Setenv("KEPLOY_INDOCKER", "true")
-		t.Setenv("INSTALLATION_ID", "")
-		withMachineID(t, "", errors.New("no machine id"))
-
-		id, err := New(zap.NewNop(), nil).GetInstallationID(context.Background())
-		if err != nil {
-			t.Fatalf("GetInstallationID: %v", err)
-		}
-		if len(id) != 64 {
-			t.Fatalf("fallback id = %q (len %d), want 64-hex", id, len(id))
+		if err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{UpdatePrompt: "2026-12-12"}); err != nil {
+			t.Fatalf("WriteKeployConfig: %v", err)
 		}
 		dirInfo, err := os.Lstat(filepath.Join(home, ".keploy"))
 		if err != nil {
@@ -341,7 +176,7 @@ func TestWriteKeployConfigAndFallbackEnforceOwnerOnlyHomeDir(t *testing.T) {
 		if err := os.Chmod(dir, 0o755); err != nil {
 			t.Fatalf("chmod: %v", err)
 		}
-		if err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{InstallationID: "abc"}); err != nil {
+		if err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{UpdatePrompt: "2026-12-12"}); err != nil {
 			t.Fatalf("WriteKeployConfig: %v", err)
 		}
 		dirInfo, err := os.Lstat(dir)
@@ -367,7 +202,7 @@ func TestWriteKeployConfigAndFallbackEnforceOwnerOnlyHomeDir(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 
-		err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{InstallationID: "abc"})
+		err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{UpdatePrompt: "2026-12-12"})
 		if err == nil {
 			t.Fatal("WriteKeployConfig succeeded on read-only 0555 ~/.keploy, want error")
 		}
@@ -390,7 +225,7 @@ func TestWriteKeployConfigAndFallbackEnforceOwnerOnlyHomeDir(t *testing.T) {
 		if err := os.Symlink(target, link); err != nil {
 			t.Fatalf("symlink: %v", err)
 		}
-		err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{InstallationID: "abc"})
+		err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{UpdatePrompt: "2026-12-12"})
 		if err == nil {
 			t.Fatal("WriteKeployConfig succeeded through symlinked ~/.keploy, want refusal")
 		}
@@ -419,7 +254,7 @@ func TestWriteKeployConfigAndFallbackEnforceOwnerOnlyHomeDir(t *testing.T) {
 		if err := os.Symlink(canary, filepath.Join(dir, "keploy.yaml")); err != nil {
 			t.Fatalf("symlink: %v", err)
 		}
-		err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{InstallationID: "abc"})
+		err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{UpdatePrompt: "2026-12-12"})
 		if err == nil {
 			t.Fatal("WriteKeployConfig succeeded through symlinked keploy.yaml, want refusal")
 		}
@@ -433,7 +268,7 @@ func TestWriteKeployConfigAndFallbackEnforceOwnerOnlyHomeDir(t *testing.T) {
 	})
 }
 
-func TestGetInstallationIDNeverWritesFallbackWhenTelemetryOff(t *testing.T) {
+func TestGetInstallationIDReturnsEmptyWhenTelemetryOff(t *testing.T) {
 	cases := []struct {
 		name string
 		cfg  *config.Config
@@ -448,19 +283,23 @@ func TestGetInstallationIDNeverWritesFallbackWhenTelemetryOff(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			home := withTempHome(t)
-			t.Setenv("KEPLOY_INDOCKER", "true")
+			t.Setenv("KEPLOY_INDOCKER", "")
 			t.Setenv("INSTALLATION_ID", "")
-			withMachineID(t, "", errors.New("no machine id"))
+			withMachineID(t, "3f2c9a1b7d4e4c0f9a6b2d8e1c5f7a90", nil)
 			for k, v := range tc.env {
 				t.Setenv(k, v)
 			}
 
-			got, err := New(zap.NewNop(), tc.cfg).GetInstallationID(context.Background())
+			db := New(zap.NewNop(), tc.cfg)
+			got, err := db.GetInstallationID(context.Background())
 			if err != nil {
 				t.Fatalf("GetInstallationID: %v", err)
 			}
 			if got != "" {
 				t.Fatalf("GetInstallationID while telemetry off = %q, want empty", got)
+			}
+			if looked := db.LookupInstallationID(context.Background()); looked != "" {
+				t.Fatalf("LookupInstallationID while telemetry off = %q, want empty", looked)
 			}
 			if _, statErr := os.Lstat(filepath.Join(home, ".keploy")); !os.IsNotExist(statErr) {
 				t.Fatalf("GetInstallationID while telemetry off created ~/.keploy (stat err=%v)", statErr)

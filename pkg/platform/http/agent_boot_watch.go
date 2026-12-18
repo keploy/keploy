@@ -1429,6 +1429,29 @@ func (s *agentSeen) note(l agentLook, now time.Duration) {
 	}
 }
 
+// agentPortHeldError preserves the watch's detailed diagnostic text while
+// matching both pkg.ErrAgentPortHeld and its wrapped pkg.ErrAgentNotReady
+// through errors.Is, and identifying the held-port verdict via AgentPortHeld.
+type agentPortHeldError struct {
+	msg string
+}
+
+func (e *agentPortHeldError) Error() string       { return e.msg }
+func (e *agentPortHeldError) Unwrap() error       { return pkg.ErrAgentPortHeld }
+func (e *agentPortHeldError) AgentPortHeld() bool { return true }
+
+// agentPortUnopenedError preserves the watch's detailed diagnostic text while
+// matching both pkg.ErrAgentPortUnopened and its wrapped pkg.ErrAgentNotReady
+// through errors.Is, and identifying the never-connected verdict via
+// AgentPortUnopened.
+type agentPortUnopenedError struct {
+	msg string
+}
+
+func (e *agentPortUnopenedError) Error() string           { return e.msg }
+func (e *agentPortUnopenedError) Unwrap() error           { return pkg.ErrAgentPortUnopened }
+func (e *agentPortUnopenedError) AgentPortUnopened() bool { return true }
+
 // givenUp is why the wait for the agent at uri is given up on at now of
 // keploy's runnable time, the looks having found no new state and no healthy
 // answer for silence of it. An agent that has stopped may have taken a
@@ -1439,8 +1462,10 @@ func (s *agentSeen) givenUp(uri string, silence, now time.Duration) error {
 	var why string
 	switch {
 	case s.last.kind == agentRefused && !s.taken:
-		return fmt.Errorf("%w: nothing answers at %s: no keploy agent is there, or it has stopped; no connection was taken for %s of keploy's runnable time (%s); start the agent there, or point keploy at the one that runs (its agent URI)",
-			pkg.ErrAgentNotReady, uri, silence, s.last.found)
+		return &agentPortUnopenedError{
+			msg: fmt.Sprintf("%s: nothing answers at %s: no keploy agent is there, or it has stopped; no connection was taken for %s of keploy's runnable time (%s); start the agent there, or point keploy at the one that runs (its agent URI)",
+				pkg.ErrAgentNotReady.Error(), uri, silence, s.last.found),
+		}
 	case s.last.kind == agentRefused:
 		why = fmt.Sprintf("the keploy agent at %s has stopped: something took connections there, and none was taken for %s of keploy's runnable time since (%s); keploy found nothing new there for %s; the last look that found something there: %s",
 			uri, (now - s.takenAt).Round(time.Millisecond), s.last.found, silence, s.lastTaken.found)
@@ -1456,6 +1481,9 @@ func (s *agentSeen) givenUp(uri string, silence, now time.Duration) error {
 	// that found something take its connection got it.
 	if s.answered && s.lastAnswer != s.lastTaken {
 		why += "; its last answer: " + s.lastAnswer.found
+	}
+	if !s.healthy && (s.last.kind == agentHeld || s.last.kind == agentClosed) {
+		return &agentPortHeldError{msg: fmt.Sprintf("%s: %s", pkg.ErrAgentNotReady.Error(), why)}
 	}
 	return fmt.Errorf("%w: %s", pkg.ErrAgentNotReady, why)
 }

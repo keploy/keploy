@@ -1,8 +1,10 @@
 package grpc
 
 import (
+	"bytes"
 	"testing"
 
+	"github.com/protocolbuffers/protoscope"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -104,5 +106,44 @@ func TestAddedFieldsOnly_ComparesEveryValue(t *testing.T) {
 	}
 	if !added(list, "3: 2\n3: 1\n9: 1", true) {
 		t.Fatal("a reordered list was not passed under ignoreOrdering")
+	}
+}
+
+// Order ignored, an answer whose repeated scalar came back in another order
+// and that added a field is additive, as Match compares the list.
+func TestAddedFieldsOnly_APackedListInAnotherOrder(t *testing.T) {
+	packed := WithPackedFieldSet(map[string]models.GrpcFieldShape{"3": {Kind: models.GrpcFieldScalar, Repeated: true}})
+	tc := shapeCase("1: {\"o-1\"}\n3: {`010203`}", nil)
+	act := shapeActual("1: {\"o-1\"}\n3: {`030102`}\n9: {\"new\"}", nil)
+	_, res := Match(tc, act, map[string]map[string][]string{}, true, zap.NewNop(), false, packed)
+	if added, ok := AddedFieldsOnly(tc, act, map[string]map[string][]string{}, res, true, packed); !ok || len(added) != 1 || added[0] != (AddedField{0, "9#0"}) {
+		t.Fatalf("added = %v, %v; want field 9 alone", added, ok)
+	}
+	if _, ok := AddedFieldsOnly(tc, shapeActual("1: {\"o-1\"}\n3: {`030104`}\n9: {\"new\"}", nil), map[string]map[string][]string{}, res, true, packed); ok {
+		t.Fatal("a list of other elements beside an added field was called additive")
+	}
+}
+
+// Each element of a list written one per line reads back as its bytes.
+func TestUnpackedElementsReadBackAsTheirBytes(t *testing.T) {
+	for _, tc := range []struct {
+		raw   []byte
+		shape models.GrpcFieldShape
+	}{
+		{[]byte{0x01, 0xac, 0x02, 0x81, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01}, models.GrpcFieldShape{Kind: models.GrpcFieldScalar, Repeated: true}},
+		{[]byte{0x00, 0x00, 0xc0, 0x3f, 0x0d, 0x00, 0x00, 0x80}, models.GrpcFieldShape{Kind: models.GrpcFieldScalar, Repeated: true, Width: 4}},
+		{[]byte{0, 0, 0, 0, 0, 0, 0xf8, 0x3f}, models.GrpcFieldShape{Kind: models.GrpcFieldScalar, Repeated: true, Width: 8}},
+	} {
+		var back []byte
+		for _, e := range unpackedElements(tc.raw, tc.shape) {
+			b, err := protoscope.NewScanner(e).Exec()
+			if err != nil {
+				t.Fatalf("%q: %v", e, err)
+			}
+			back = append(back, b...)
+		}
+		if !bytes.Equal(back, tc.raw) {
+			t.Errorf("% x read back as % x (%q)", tc.raw, back, unpackedElements(tc.raw, tc.shape))
+		}
 	}
 }

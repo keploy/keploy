@@ -6,7 +6,7 @@ inputs:
     description: 'The private SSH deploy key for the integrations repository.'
     required: true
   go-cache:
-    description: 'Whether to enable Go module caching (default: true).'
+    description: 'Whether to restore the public Go cache read-only (default: true). Never saves caches from private-parser runs.'
     required: false
     default: 'true'
   integration-ref:
@@ -29,10 +29,66 @@ runs:
   using: composite
   steps:
     - name: Set up Go
+      id: go
       uses: actions/setup-go@v6
       with:
         go-version-file: go.mod
-        cache: ${{ inputs.go-cache }}
+        # SECURITY: never enable actions/setup-go's built-in cache in this
+        # composite action. setup-go's post-job hook saves BOTH GOMODCACHE
+        # and GOCACHE AFTER `go get github.com/keploy/integrations` and
+        # `go build`, which writes private source and compiled objects into
+        # refs/heads/main Actions caches that fork PRs can restore. When
+        # inputs.go-cache is true, restore the public setup-go cache
+        # read-only below (actions/cache/restore has no post-save hook).
+        cache: false
+
+    - name: Resolve public Go cache paths and key (non-Windows)
+      if: inputs.go-cache == 'true' && runner.os != 'Windows'
+      id: go-cache-unix
+      shell: bash
+      env:
+        RUNNER_OS_VAL: ${{ runner.os }}
+        RUNNER_ARCH_VAL: ${{ runner.arch }}
+        GO_VER: ${{ steps.go.outputs.go-version }}
+      run: |
+        arch="$(printf '%s' "$RUNNER_ARCH_VAL" | tr '[:upper:]' '[:lower:]')"
+        if [ "$RUNNER_OS_VAL" = "Linux" ] && [ -n "${ImageOS:-}" ]; then
+          prefix="setup-go-${RUNNER_OS_VAL}-${arch}-${ImageOS}-go-${GO_VER}-"
+        else
+          prefix="setup-go-${RUNNER_OS_VAL}-${arch}-go-${GO_VER}-"
+        fi
+        {
+          printf 'gomodcache=%s\n' "$(go env GOMODCACHE)"
+          printf 'gocache=%s\n' "$(go env GOCACHE)"
+          printf 'prefix=%s\n' "$prefix"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Resolve public Go cache paths and key (Windows)
+      if: inputs.go-cache == 'true' && runner.os == 'Windows'
+      id: go-cache-win
+      shell: pwsh
+      env:
+        RUNNER_OS_VAL: ${{ runner.os }}
+        RUNNER_ARCH_VAL: ${{ runner.arch }}
+        GO_VER: ${{ steps.go.outputs.go-version }}
+      run: |
+        $arch = $env:RUNNER_ARCH_VAL.ToLowerInvariant()
+        $prefix = "setup-go-$($env:RUNNER_OS_VAL)-$arch-go-$($env:GO_VER)-"
+        "gomodcache=$(go env GOMODCACHE)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "gocache=$(go env GOCACHE)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "prefix=$prefix" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+    - name: Restore public Go cache (read-only)
+      if: inputs.go-cache == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ${{ runner.os == 'Windows' && steps.go-cache-win.outputs.gomodcache || steps.go-cache-unix.outputs.gomodcache }}
+          ${{ runner.os == 'Windows' && steps.go-cache-win.outputs.gocache || steps.go-cache-unix.outputs.gocache }}
+        key: ${{ runner.os == 'Windows' && steps.go-cache-win.outputs.prefix || steps.go-cache-unix.outputs.prefix }}${{ hashFiles('**/go.sum') }}
+        restore-keys: |
+          ${{ runner.os == 'Windows' && steps.go-cache-win.outputs.prefix || steps.go-cache-unix.outputs.prefix }}${{ hashFiles('go.sum') }}
+          ${{ runner.os == 'Windows' && steps.go-cache-win.outputs.prefix || steps.go-cache-unix.outputs.prefix }}
 
     # --- Add Known Hosts (all OSes) ---
     #

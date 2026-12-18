@@ -19,6 +19,7 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/utils"
+	"go.keploy.io/server/v3/utils/bindaddr"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -37,7 +38,6 @@ func NewHooks(logger *zap.Logger, cfg *config.Config) *Hooks {
 		sess:         agent.NewSessions(),
 		m:            sync.Mutex{},
 		proxyIP4:     "127.0.0.1",
-		proxyIP6:     [4]uint32{0000, 0000, 0000, 0001},
 		proxyPort:    cfg.ProxyPort,
 		dnsPort:      cfg.DNSPort,
 		conf:         cfg,
@@ -274,6 +274,34 @@ func (h *Hooks) Load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	return nil
 }
 
+// attachAndHoldIngress attaches the ingress bind hooks and, when they attach,
+// starts the ingress hold with the agent's reserved ports so the park listener
+// never claims a port the agent itself is about to bind.
+func (h *Hooks) attachAndHoldIngress(
+	ctx context.Context,
+	cGroupPath string,
+	objs bpfObjects,
+	opts agent.HookCfg,
+	setupOpts config.Agent,
+	attach func(link.CgroupOptions) (link.Link, error),
+	startHold func(context.Context, string, ...uint16),
+) error {
+	if err := h.attachIngress(cGroupPath, objs, attach); err != nil {
+		if !setupOpts.MockMode {
+			return err
+		}
+		h.logger.Warn("the ingress hooks did not attach; the app's incoming requests will not be recorded as test cases", zap.Error(err))
+		return nil
+	}
+	// The bind hooks now move the app's bind inside bind(2) and write
+	// app_port_info. Hold the moved ports from that moment, so a call
+	// to one before keploy's forwarder listens is served, not refused.
+	// Never let the park's [::]:0 bind steal this agent's own
+	// control-plane, proxy, DNS, or configured ports.
+	startHold(ctx, cGroupPath, h.ingressParkReservedPorts(opts, setupOpts)...)
+	return nil
+}
+
 // attachIngress attaches the bind hooks to cGroupPath with attach
 // (link.AttachCgroup; a test passes one that refuses a hook).
 func (h *Hooks) attachIngress(cGroupPath string, objs bpfObjects, attach func(link.CgroupOptions) (link.Link, error)) error {
@@ -363,6 +391,12 @@ func (h *Hooks) sendFinalAgentInfo(info structs.AgentInfo, start func(*structs.A
 	// slot consumed by the BPF cgroup hooks) before it is written.
 	if agent.AgentInfoCustomizer != nil {
 		agent.AgentInfoCustomizer(&info)
+	}
+	// In observe-only mode the agent does not bind local DNS listeners and must
+	// never redirect DNS queries; force DNSPort = -1 as defense-in-depth
+	// alongside BPF's KEPLOY_FLAG_OBSERVE_ONLY guard.
+	if info.Flags&structs.FlagObserveOnly != 0 {
+		info.DNSPort = -1
 	}
 
 	// OR'd in after the customizer so a downstream build setting its own
@@ -687,16 +721,8 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	// test runner, so a failure to attach here only means no requests are recorded; the egress capture
 	// the run depends on goes ahead.
 	if (opts.Mode == models.MODE_RECORD && !setupOpts.MockMode) || (setupOpts.MockMode && setupOpts.RecordRequests && len(agent.GetPortToSendToKernel(ctx, opts.Rules)) > 0) {
-		if err := h.attachIngress(cGroupPath, objs, link.AttachCgroup); err != nil {
-			if !setupOpts.MockMode {
-				return err
-			}
-			h.logger.Warn("the ingress hooks did not attach; the app's incoming requests will not be recorded as test cases", zap.Error(err))
-		} else {
-			// The bind hooks now move the app's bind inside bind(2) and write
-			// app_port_info. Hold the moved ports from that moment, so a call
-			// to one before keploy's forwarder listens is served, not refused.
-			h.startIngressHold(ctx, cGroupPath)
+		if err := h.attachAndHoldIngress(ctx, cGroupPath, objs, opts, setupOpts, link.AttachCgroup, h.startIngressHold); err != nil {
+			return err
 		}
 	}
 
@@ -711,41 +737,6 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 		return err
 	}
 	h.connect4 = c4
-
-	udp4, err := link.AttachCgroup(link.CgroupOptions{
-		Path:    cGroupPath,
-		Attach:  ebpf.AttachCGroupUDP4Sendmsg,
-		Program: objs.K_udp4Sendmsg,
-	})
-	if err != nil {
-		h.logger.Error("failed to attach the udp4 sendmsg cgroup hook (unconnected UDP DNS won't be intercepted)", zap.Error(err))
-	} else {
-		h.udp4Sendmsg = udp4
-	}
-
-	// Partner to udp4_sendmsg: rewrites the source of the DNS reply back to
-	// the original nameserver address. Without it, strict DNS clients (RFC
-	// 5452 source validation — dnspython, raw recvfrom-based clients, glibc
-	// res_send on the unconnected path) see the reply coming from keploy's
-	// DNS port, reject it as spoofed, and retransmit until they time out
-	// with EAI_AGAIN / "Temporary failure in name resolution".
-	//
-	// Attach is non-fatal on purpose. `cgroup/recvmsg4` requires kernel
-	// >= 5.11; if it is not available the non-strict client paths (glibc
-	// res_send's connected branch, Go's pure resolver, dig, getent) still
-	// work via the existing getpeername4 hook, so a missing recvmsg4
-	// attach is a strict-subset degradation of the pre-fix behaviour
-	// rather than a regression.
-	udp4Recv, err := link.AttachCgroup(link.CgroupOptions{
-		Path:    cGroupPath,
-		Attach:  ebpf.AttachCGroupUDP4Recvmsg,
-		Program: objs.K_udp4Recvmsg,
-	})
-	if err != nil {
-		h.logger.Warn("failed to attach the udp4 recvmsg cgroup hook (requires kernel >= 5.11; strict DNS clients may fail with EAI_AGAIN, other clients unaffected)", zap.Error(err))
-	} else {
-		h.udp4Recvmsg = udp4Recv
-	}
 
 	gp4, err := link.AttachCgroup(link.CgroupOptions{
 		Path:    cGroupPath,
@@ -771,33 +762,6 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	}
 	h.connect6 = c6
 
-	udp6, err := link.AttachCgroup(link.CgroupOptions{
-		Path:    cGroupPath,
-		Attach:  ebpf.AttachCGroupUDP6Sendmsg,
-		Program: objs.K_udp6Sendmsg,
-	})
-	if err != nil {
-		h.logger.Error("failed to attach the udp6 sendmsg cgroup hook (unconnected UDP DNS won't be intercepted)", zap.Error(err))
-	} else {
-		h.udp6Sendmsg = udp6
-	}
-
-	// IPv6 partner to udp6_sendmsg — see the equivalent comment on the
-	// udp4_recvmsg attach above for the full rationale. Same attach-is-
-	// non-fatal trade-off: strict DNS clients lose source-address rewriting
-	// if the hook is missing, but every other client path continues to
-	// work via getpeername6.
-	udp6Recv, err := link.AttachCgroup(link.CgroupOptions{
-		Path:    cGroupPath,
-		Attach:  ebpf.AttachCGroupUDP6Recvmsg,
-		Program: objs.K_udp6Recvmsg,
-	})
-	if err != nil {
-		h.logger.Warn("failed to attach the udp6 recvmsg cgroup hook (requires kernel >= 5.11; strict DNS clients may fail with EAI_AGAIN, other clients unaffected)", zap.Error(err))
-	} else {
-		h.udp6Recvmsg = udp6Recv
-	}
-
 	gp6, err := link.AttachCgroup(link.CgroupOptions{
 		Path:    cGroupPath,
 		Attach:  ebpf.AttachCgroupInet6GetPeername,
@@ -810,16 +774,9 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	}
 	h.gp6 = gp6
 
-	dnsEg, err := link.AttachCgroup(link.CgroupOptions{
-		Path:    cGroupPath,
-		Attach:  ebpf.AttachCGroupInetEgress,
-		Program: objs.K_dnsEgress,
-	})
-	if err != nil {
-		utils.LogError(h.logger, err, "failed to attach the DNS egress credit cgroup hook")
+	if err := h.attachDNSHooks(cGroupPath, objs, link.AttachCgroup); err != nil {
 		return err
 	}
-	h.dnsEgress = dnsEg
 
 	h.logger.Debug("keploy initialized and probes added to the kernel.")
 
@@ -924,18 +881,59 @@ func (h *Hooks) ProxyIPv4() string {
 }
 
 // ProxyIPv6 is the native IPv6 address the application reaches the proxy at,
-// once Load has returned, or "" when the proxy uses an IPv4-mapped or unset
-// IPv6 address (in which case IPv6 DNS slots fall back to ::1).
+// once Load has returned, or "" when the proxy uses an IPv4-mapped, loopback
+// (::1), or unset IPv6 address (in which case IPv6 DNS slots fall back to ::1).
 func (h *Hooks) ProxyIPv6() string {
 	var b [16]byte
 	for i := 0; i < 4; i++ {
 		binary.BigEndian.PutUint32(b[i*4:], h.proxyIP6[i])
 	}
 	ip := net.IP(b[:])
-	if ip.IsUnspecified() || ip.To4() != nil {
+	if ip.IsUnspecified() || ip.To4() != nil || ip.IsLoopback() {
 		return ""
 	}
 	return ip.String()
+}
+
+// RedirectTargets returns the exact concrete IP addresses for proxy and DNS
+// listeners, derived from the same proxy_info written into the eBPF maps.
+//
+//   - Proxy: 127.0.0.1 in native/hostNetwork mode, {127.0.0.1, containerIP} in
+//     Docker bridge mode (when ProxyIPv4() is a non-loopback container IP), plus
+//     ProxyIPv6() when native IPv6 is configured.
+//   - DNS: IPv4 is ProxyIPv4(); IPv6 is ProxyIPv6() if native IPv6 else ::1
+//     (matching keploy/ebpf/headers/k_tcpv4.h, which always redirects native
+//     IPv6 DNS queries to ProxyIPv6() or ::1 in every mode).
+func (h *Hooks) RedirectTargets() agent.RedirectTargets {
+	v4 := bindaddr.Loopback4()
+	if s := strings.TrimSpace(h.ProxyIPv4()); s != "" {
+		if sa, err := bindaddr.ParseSpecific(s); err == nil {
+			v4 = sa
+		}
+	}
+	v6 := bindaddr.Loopback6()
+	nativeV6 := false
+	if s := strings.TrimSpace(h.ProxyIPv6()); s != "" {
+		if sa, err := bindaddr.ParseSpecific(s); err == nil {
+			v6 = sa
+			nativeV6 = true
+		}
+	}
+	var proxyAddrs []bindaddr.SpecificAddr
+	if v4 != bindaddr.Loopback4() {
+		proxyAddrs = append(proxyAddrs, bindaddr.Loopback4(), v4)
+	} else {
+		proxyAddrs = append(proxyAddrs, v4)
+	}
+	if nativeV6 {
+		proxyAddrs = append(proxyAddrs, v6)
+	}
+	dnsAddrs := []bindaddr.SpecificAddr{v4, v6}
+	return agent.RedirectTargets{
+		Proxy:      proxyAddrs,
+		DNS:        dnsAddrs,
+		OptionalV6: !nativeV6,
+	}
 }
 
 // Compile-time proof that the Linux hooks report where the proxy is reached:
@@ -944,6 +942,7 @@ func (h *Hooks) ProxyIPv6() string {
 var (
 	_ agent.ProxyAddressReporter     = (*Hooks)(nil)
 	_ agent.ProxyIPv6AddressReporter = (*Hooks)(nil)
+	_ agent.RedirectTargetReporter   = (*Hooks)(nil)
 )
 
 func (h *Hooks) unLoad(_ context.Context, opts agent.HookCfg) {
@@ -1202,7 +1201,11 @@ func (h *Hooks) GetProxyInfo(ctx context.Context, opts config.Agent, cfg agent.H
 		port = cfg.Port
 	}
 
-	if !opts.IsDocker {
+	// Use 127.0.0.1 for native mode and hostNetwork sidecars (where every
+	// redirected app shares the agent's network namespace). DaemonSet agents
+	// run hostNetwork: true while intercepted pods live in their own network
+	// namespaces, so DaemonSet mode must keep resolving the node/container IP.
+	if !opts.IsDocker || (bindaddr.HostNetworkEnabled() && os.Getenv("KEPLOY_DAEMONSET_ENABLED") != "true") {
 		proxyIP, err := IPv4ToUint32("127.0.0.1")
 		if err != nil {
 			return structs.ProxyInfo{}, err
@@ -1355,6 +1358,81 @@ func (h *Hooks) SetProxyPorts(proxyPort, dnsPort uint32) error {
 	}
 	info := h.agentInfo
 	info.Proxy.Port = proxyPort
-	info.DNSPort = int32(dnsPort)
+	if info.Flags&structs.FlagObserveOnly != 0 {
+		info.DNSPort = -1
+	} else {
+		info.DNSPort = int32(dnsPort)
+	}
 	return h.sendAgentInfoLocked(info)
+}
+
+// attachDNSHooks attaches the cgroup hooks that redirect and SNAT unconnected
+// UDP DNS traffic and grant per-datagram/TCP DNS credits (udp4/6 sendmsg and
+// recvmsg, plus dns_egress). In observe-only mode (agent.IsObserveOnly()) none
+// of these hooks are needed — DNS traffic must pass through directly to the
+// upstream resolver — so all five attaches are skipped.
+func (h *Hooks) attachDNSHooks(cGroupPath string, objs bpfObjects, attach func(link.CgroupOptions) (link.Link, error)) error {
+	if agent.IsObserveOnly() {
+		h.logger.Info("observe-only mode: skipping DNS redirect cgroup hooks (udp4/6 sendmsg/recvmsg, dns_egress)")
+		return nil
+	}
+
+	udp4, err := attach(link.CgroupOptions{
+		Path:    cGroupPath,
+		Attach:  ebpf.AttachCGroupUDP4Sendmsg,
+		Program: objs.K_udp4Sendmsg,
+	})
+	if err != nil {
+		h.logger.Error("failed to attach the udp4 sendmsg cgroup hook (unconnected UDP DNS won't be intercepted)", zap.Error(err))
+	} else {
+		h.udp4Sendmsg = udp4
+	}
+
+	// Partner to udp4_sendmsg: rewrites the source of the DNS reply back to
+	// the original nameserver address. Attach is non-fatal on purpose if the
+	// host kernel refuses cgroup/recvmsg4 (available since kernel 5.2).
+	udp4Recv, err := attach(link.CgroupOptions{
+		Path:    cGroupPath,
+		Attach:  ebpf.AttachCGroupUDP4Recvmsg,
+		Program: objs.K_udp4Recvmsg,
+	})
+	if err != nil {
+		h.logger.Warn("failed to attach the udp4 recvmsg cgroup hook (strict DNS clients may fail with EAI_AGAIN, other clients unaffected)", zap.Error(err))
+	} else {
+		h.udp4Recvmsg = udp4Recv
+	}
+
+	udp6, err := attach(link.CgroupOptions{
+		Path:    cGroupPath,
+		Attach:  ebpf.AttachCGroupUDP6Sendmsg,
+		Program: objs.K_udp6Sendmsg,
+	})
+	if err != nil {
+		h.logger.Error("failed to attach the udp6 sendmsg cgroup hook (unconnected UDP DNS won't be intercepted)", zap.Error(err))
+	} else {
+		h.udp6Sendmsg = udp6
+	}
+
+	udp6Recv, err := attach(link.CgroupOptions{
+		Path:    cGroupPath,
+		Attach:  ebpf.AttachCGroupUDP6Recvmsg,
+		Program: objs.K_udp6Recvmsg,
+	})
+	if err != nil {
+		h.logger.Warn("failed to attach the udp6 recvmsg cgroup hook (strict DNS clients may fail with EAI_AGAIN, other clients unaffected)", zap.Error(err))
+	} else {
+		h.udp6Recvmsg = udp6Recv
+	}
+
+	dnsEg, err := attach(link.CgroupOptions{
+		Path:    cGroupPath,
+		Attach:  ebpf.AttachCGroupInetEgress,
+		Program: objs.K_dnsEgress,
+	})
+	if err != nil {
+		utils.LogError(h.logger, err, "failed to attach the DNS egress credit cgroup hook")
+		return err
+	}
+	h.dnsEgress = dnsEg
+	return nil
 }

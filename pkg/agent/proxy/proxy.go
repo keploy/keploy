@@ -512,6 +512,12 @@ type Proxy struct {
 	// request taker wired (SetRequestTakerCheck); nil means unchecked.
 	requestTakerCheck atomic.Pointer[requestTakerCheckBox]
 
+	// noCARecord enables in-process no-CA TLS recording (zero MITM CA setup,
+	// teardown, or TLS termination in MODE_RECORD). Never enabled in replay.
+	noCARecord         atomic.Bool
+	noCATLSPredicate   atomic.Pointer[func(NoCATLSPassthroughInfo) bool]
+	noCATLSPassthrough atomic.Pointer[func(NoCATLSPassthroughInfo)]
+
 	// selfCalls counts the self-calls passed through, and selfCallOwners the
 	// processes of the run that served them: the run's first is logged at
 	// INFO, the rest at Debug, and their total when the run ends
@@ -1148,11 +1154,11 @@ func (p *Proxy) javaHomePID() uint32 {
 var setupCAForApp = pTls.SetupCAForApp
 
 // caSetupNextStep is what a failed CA setup on goos says to do. Native
-// Windows has no volume or system bundle to fix: keploy's CA goes in the
-// user's own trust store, with no administrator, as the setup's error says.
+// Windows keeps its per-run CA in memory only and never installs into any
+// Windows certificate store (requiring no administrator privileges).
 func caSetupNextStep(goos string) string {
 	if goos == "windows" {
-		return "follow the next_step of the CA install error above: keploy's CA goes in your Windows user's Trusted Root store, which needs no administrator. Run keploy again after fixing."
+		return "keploy on Windows keeps its per-run CA in memory only and never installs into any Windows certificate store (no administrator required). Check the error above, then run keploy again."
 	}
 	return "Verify the agent container has write access to the " +
 		"shared /tmp/keploy-tls volume (docker/k8s mode) or " +
@@ -1166,10 +1172,286 @@ func caSetupNextStep(goos string) string {
 // exercise StartProxy without modifying host trust stores.
 var SkipCAForTest bool
 
+// NoCATLSPassthroughInfo describes an outgoing TLS ClientHello spliced raw to
+// its real upstream (zero MITM, zero CA) while no-CA record capture is active.
+type NoCATLSPassthroughInfo struct {
+	DstAddr  string
+	SNI      string
+	SrcPort  int
+	SrcPID   uint32
+	Protocol string
+}
+
+func noCADBProtocolName(raw string) string {
+	s := strings.TrimSpace(raw)
+	switch strings.ToLower(s) {
+	case "mysql":
+		return "MySQL"
+	case "postgres", "postgres_v2", "postgres_v3", "postgresql":
+		return "PostgreSQL"
+	case "mongo", "mongodb":
+		return "MongoDB"
+	case "redis":
+		return "Redis"
+	case "":
+		return "Database TLS"
+	default:
+		return s
+	}
+}
+
+func (p *Proxy) reportNoCADBTLSPassthrough(protocol, dstAddr string, srcPort int, srcPID uint32, _ ...models.LossHost) {
+	protoName := noCADBProtocolName(protocol)
+	target := strings.TrimSpace(dstAddr)
+	if target == "" {
+		target = "unknown-host"
+	}
+	var lt models.LossText
+	lt.Sayf("%s on ", protoName)
+	if target != "unknown-host" {
+		lt.Host(target)
+	} else {
+		lt.Say(target)
+	}
+	lt.Say(" was not recorded (no-CA record relayed TLS upgrade raw without MITM)")
+	msg := lt.String()
+	if p.logger != nil {
+		p.logger.Warn("CAPTURE LOSS: "+msg,
+			zap.String("protocol", protoName),
+			zap.String("target", target),
+			zap.Int("src_port", srcPort),
+			zap.Uint32("pid", srcPID))
+	}
+	p.losses.Add(models.CaptureLossSTARTTLS, msg, lt.Hosts()...)
+	p.notifyNoCATLSPassthrough(NoCATLSPassthroughInfo{
+		DstAddr:  dstAddr,
+		SrcPort:  srcPort,
+		SrcPID:   srcPID,
+		Protocol: protoName,
+	})
+}
+
+// SetNoCARecord enables or disables no-CA in-process TLS recording on this
+// proxy. When enabled, StartProxy skips CA generation and truststore install,
+// StopProxyServer skips CA teardown, GET /ca returns 204 with X-Keploy-No-CA,
+// and outgoing TLS ClientHello connections in MODE_RECORD are passed through
+// raw to their real upstream without MITM. Never enable in replay mode.
+func (p *Proxy) SetNoCARecord(enabled bool) {
+	p.noCARecord.Store(enabled)
+	pTls.SetNoCAMode(enabled)
+}
+
+// NoCARecord reports whether no-CA in-process TLS recording is active.
+func (p *Proxy) NoCARecord() bool {
+	return p.noCARecord.Load()
+}
+
+// SetNoCATLSPredicate registers an optional per-connection predicate consulted
+// in MODE_RECORD to decide whether a TLS ClientHello or in-band DB TLS upgrade
+// should be spliced raw instead of MITM'd.
+//
+// Memoization contract: the predicate is evaluated at most once per connection
+// (cached in the per-connection cell attached by serveConnection), using the
+// first dispatch site's NoCATLSPassthroughInfo. That first info may omit SNI
+// (for example at DB STARTTLS or V2 supervisor sites), and at the V2 supervisor
+// site it is consulted for every V2-recorded connection even if no TLS upgrade
+// follows. Predicates must therefore key on stable connection attributes such
+// as process identity (SrcPID), DstAddr, or Protocol rather than assuming SNI
+// is always populated.
+//
+// When set without SetNoCARecord(true), the agent still serves its active MITM
+// CA (in-memory on Windows) for runtimes that trust a per-run CA bundle and
+// signals X-Keploy-Skip-Java-TrustStore on GET /ca so tapped JVMs skip per-run
+// JKS setup. Never consulted in replay mode. Passing nil clears the predicate
+// and restores Java truststore setup.
+func (p *Proxy) SetNoCATLSPredicate(fn func(NoCATLSPassthroughInfo) bool) {
+	if fn == nil {
+		p.noCATLSPredicate.Store(nil)
+		pTls.SetSkipJavaTrustStore(false)
+		return
+	}
+	p.noCATLSPredicate.Store(&fn)
+	pTls.SetSkipJavaTrustStore(true)
+}
+
+// HasNoCATLSPredicate reports whether a selective per-connection no-CA TLS
+// predicate is currently registered.
+func (p *Proxy) HasNoCATLSPredicate() bool {
+	return p.noCATLSPredicate.Load() != nil
+}
+
+type connNoCADecisionKey struct{}
+
+type connNoCADecision struct {
+	mu      sync.Mutex
+	decided bool
+	splice  bool
+}
+
+func withConnNoCADecision(ctx context.Context) context.Context {
+	return context.WithValue(ctx, connNoCADecisionKey{}, &connNoCADecision{})
+}
+
+// shouldNoCATLSForConn evaluates shouldNoCATLS at most once per connection
+// using the per-connection decision cell attached by serveConnection, so
+// multi-stage dispatch never invokes the predicate twice with conflicting
+// answers.
+func (p *Proxy) shouldNoCATLSForConn(ctx context.Context, mode models.Mode, info NoCATLSPassthroughInfo) bool {
+	if mode != models.MODE_RECORD {
+		return false
+	}
+	if p.noCARecord.Load() {
+		return true
+	}
+	if !p.HasNoCATLSPredicate() {
+		return false
+	}
+	d, _ := ctx.Value(connNoCADecisionKey{}).(*connNoCADecision)
+	if d == nil {
+		// serveConnection always attaches a decision cell; fail safe toward raw
+		// splice if an internal caller ever omits it.
+		return true
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.decided {
+		return d.splice
+	}
+	d.splice = p.shouldNoCATLS(mode, info)
+	d.decided = true
+	return d.splice
+}
+
+// shouldNoCATLS reports whether this connection should bypass MITM TLS
+// termination in favor of raw passthrough. Always returns false outside
+// MODE_RECORD so replay mode is never affected. If the predicate panics,
+// recovers and returns true (raw splice) so the user's application is not
+// broken.
+func (p *Proxy) shouldNoCATLS(mode models.Mode, info NoCATLSPassthroughInfo) (splice bool) {
+	if mode != models.MODE_RECORD {
+		return false
+	}
+	if p.noCARecord.Load() {
+		return true
+	}
+	fnPtr := p.noCATLSPredicate.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		return false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if p.logger != nil {
+				p.logger.Warn("selective no-CA TLS predicate panicked; splicing TLS raw to avoid breaking the application",
+					zap.Any("panic", r),
+					zap.String("dst", info.DstAddr),
+					zap.Uint32("pid", info.SrcPID),
+					zap.Stack("stack"))
+			}
+			splice = true
+		}
+	}()
+	return (*fnPtr)(info)
+}
+
+// SetNoCATLSPassthroughHook registers an optional callback invoked whenever
+// no-CA record mode passes a TLS ClientHello or in-band DB TLS upgrade raw to
+// its real upstream. Passing nil clears the hook. It must not block: for a DB
+// upgrade it runs on the relay's goroutines (the client forwarder, as the
+// first raw bytes are read and before they are written on to the server, or
+// the directive processor), or after the relay ends.
+func (p *Proxy) SetNoCATLSPassthroughHook(fn func(NoCATLSPassthroughInfo)) {
+	if fn == nil {
+		p.noCATLSPassthrough.Store(nil)
+		return
+	}
+	p.noCATLSPassthrough.Store(&fn)
+}
+
+func (p *Proxy) notifyNoCATLSPassthrough(info NoCATLSPassthroughInfo) {
+	if fnPtr := p.noCATLSPassthrough.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)(info)
+	}
+}
+
+// RecordCaptureLoss forwards an out-of-band capture loss (for example from an
+// in-process no-CA TLS tap) into the proxy's run-level capture-loss report.
+func (p *Proxy) RecordCaptureLoss(kind models.CaptureLossKind, what string, hosts ...models.LossHost) {
+	p.losses.Add(kind, what, hosts...)
+}
+
+// noCADBTLSUpgrader implements models.TLSUpgrader for legacy record paths when
+// no-CA record mode is active: plaintext DB handshakes proceed normally, while
+// an in-band TLS ClientHello is spliced raw to the real DB server without
+// generating or presenting a Keploy MITM CA.
+type noCADBTLSUpgrader struct {
+	proxy    *Proxy
+	srcConn  *net.Conn
+	dstConn  *net.Conn
+	dstAddr  string
+	srcPort  int
+	srcPID   uint32
+	parser   string
+	logger   *zap.Logger
+	reported atomic.Bool
+}
+
+func (p *Proxy) newNoCADBTLSUpgrader(srcConn, dstConn *net.Conn, dstAddr string, srcPort int, srcPID uint32, parser string) models.TLSUpgrader {
+	return &noCADBTLSUpgrader{
+		proxy:   p,
+		srcConn: srcConn,
+		dstConn: dstConn,
+		dstAddr: dstAddr,
+		srcPort: srcPort,
+		srcPID:  srcPID,
+		parser:  parser,
+		logger:  p.logger,
+	}
+}
+
+func (u *noCADBTLSUpgrader) UpgradeClientTLS(_ context.Context, _ time.Time) (net.Conn, bool, bool, error) {
+	realSrc := *u.srcConn
+	if sc, ok := realSrc.(*util.SafeConn); ok {
+		realSrc = sc.Unwrap()
+	}
+	r := bufio.NewReader(realSrc)
+	peek, err := r.Peek(5)
+	if err != nil {
+		if err == io.EOF {
+			safe := util.NewSafeConnWithReader(*u.srcConn, io.MultiReader(r, realSrc), u.logger)
+			return safe, false, false, nil
+		}
+		return nil, false, false, err
+	}
+	isClientHello := len(peek) >= 5 && peek[0] == 0x16 && peek[1] == 0x03 &&
+		(peek[2] == 0x00 || peek[2] == 0x01 || peek[2] == 0x02 || peek[2] == 0x03)
+	if !isClientHello {
+		safe := util.NewSafeConnWithReader(*u.srcConn, io.MultiReader(r, realSrc), u.logger)
+		return safe, false, false, nil
+	}
+	if u.reported.CompareAndSwap(false, true) {
+		u.proxy.reportNoCADBTLSPassthrough(u.parser, u.dstAddr, u.srcPort, u.srcPID)
+	}
+	replaySrc := &util.Conn{
+		Conn:   realSrc,
+		Reader: io.MultiReader(r, realSrc),
+		Logger: u.logger,
+	}
+	realDst := *u.dstConn
+	if sc, ok := realDst.(*util.SafeConn); ok {
+		realDst = sc.Unwrap()
+	}
+	util.RelayRawPassthrough(replaySrc, realDst)
+	return nil, false, false, io.EOF
+}
+
+func (u *noCADBTLSUpgrader) UpgradeDestTLS(_ *tls.Config) (net.Conn, error) {
+	return nil, errors.New("no-CA record mode does not MITM destination TLS upgrades")
+}
+
 // setupCA installs keploy's CA for the app, the JAVA_HOME auto-detect reading
 // the CLI's process only (javaHomePID).
 func (p *Proxy) setupCA(ctx context.Context) error {
-	if SkipCAForTest {
+	if SkipCAForTest || p.noCARecord.Load() {
 		return nil
 	}
 	return setupCAForApp(ctx, p.logger, p.IsDocker, int(p.javaHomePID()), p.caJavaHome)
@@ -1980,7 +2262,7 @@ func (p *Proxy) detachThenRemoveCA(ctx context.Context) {
 	p.runAuxTeardown(ctx)
 	unlock() // the CA's removal does not hold up a start, which no longer runs
 	utils.TeardownStep()
-	if !SkipCAForTest {
+	if !SkipCAForTest && !p.noCARecord.Load() {
 		pTls.TeardownNativeCA(p.logger)
 	}
 }
@@ -2412,10 +2694,13 @@ func logSetupCAFailure(logger *zap.Logger, err error) {
 func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 	p.bindContainerKeys(ctx)
 
-	// Skip the TCP listener if configured. DNS + parsers + session still run.
+	// Skip the TCP listener if configured. In observe-only mode
+	// (FlagObserveOnly), DNS listeners are also skipped so DNS passes through
+	// directly to the upstream resolver.
 	if agent.SkipProxyListener {
 		p.skipListener = true
 	}
+	skipDNS := agent.IsObserveOnly()
 
 	//first initialize the integrations
 	err := p.InitIntegrations(ctx)
@@ -2507,6 +2792,15 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 	// Create a channel to signal readiness of each server
 	readyChan := make(chan error, 1)
 
+	// Set DNS/proxy override addresses before launching p.start so p.start's
+	// proxyBindTargets() sees the final p.IP4/p.IP6 without a data race.
+	if len(opts.DNSIPv4Addr) != 0 {
+		p.IP4 = opts.DNSIPv4Addr
+	}
+	if len(opts.DNSIPv6Addr) != 0 {
+		p.IP6 = opts.DNSIPv6Addr
+	}
+
 	// start the proxy server. p.start is the sole writer of readyChan:
 	// it sends the startup error (or nil on success) exactly once on
 	// every code path — skipListener, listen failure, and successful
@@ -2524,29 +2818,22 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 		return nil
 	})
 
-	//change the ip4 and ip6 if provided in the opts in case of docker environment
-	if len(opts.DNSIPv4Addr) != 0 {
-		p.IP4 = opts.DNSIPv4Addr
+	if !skipDNS {
+		// Capture the ORIGINAL cluster resolver list from /etc/resolv.conf
+		// BEFORE binding our own listener on p.DNSPort. This MUST happen
+		// here (not lazily on first query) because in Kubernetes sidecar
+		// deployments the injector rewrites the app container's resolv.conf
+		// nameserver entry to 127.0.0.1 and redirects DNS traffic to the
+		// agent's port 26789 via iptables/eBPF (resolv.conf itself has no
+		// port syntax — standard `nameserver` lines are IP-only). If we
+		// ever pick that loopback entry up as our "upstream" we forward
+		// queries back to ourselves. The sidecar's own /etc/resolv.conf
+		// still points at CoreDNS at this point, so the snapshot we take
+		// here is the correct set of real upstream resolvers. Errors are
+		// non-fatal: on failure the forwarder simply falls back to the
+		// legacy default response.
+		p.captureDNSUpstream()
 	}
-
-	if len(opts.DNSIPv6Addr) != 0 {
-		p.IP6 = opts.DNSIPv6Addr
-	}
-
-	// Capture the ORIGINAL cluster resolver list from /etc/resolv.conf
-	// BEFORE binding our own listener on p.DNSPort. This MUST happen
-	// here (not lazily on first query) because in Kubernetes sidecar
-	// deployments the injector rewrites the app container's resolv.conf
-	// nameserver entry to 127.0.0.1 and redirects DNS traffic to the
-	// agent's port 26789 via iptables/eBPF (resolv.conf itself has no
-	// port syntax — standard `nameserver` lines are IP-only). If we
-	// ever pick that loopback entry up as our "upstream" we forward
-	// queries back to ourselves. The sidecar's own /etc/resolv.conf
-	// still points at CoreDNS at this point, so the snapshot we take
-	// here is the correct set of real upstream resolvers. Errors are
-	// non-fatal: on failure the forwarder simply falls back to the
-	// legacy default response.
-	p.captureDNSUpstream()
 	p.logAgentEgressKnobs()
 
 	// Wait for the proxy server to be ready or fail
@@ -2554,11 +2841,13 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 		return err
 	}
 
-	// Serve DNS over TCP and UDP, and wait for both to be bound.
-	if err := p.startDNSServers(ctx, g); err != nil {
-		return err
+	if !skipDNS {
+		// Serve DNS over TCP and UDP, and wait for both to be bound.
+		if err := p.startDNSServers(ctx, g); err != nil {
+			return err
+		}
+		utils.BootStep("the DNS servers listen")
 	}
-	utils.BootStep("the DNS servers listen")
 
 	if p.auxiliaryHook != nil {
 		if err := p.runAuxStart(ctx); err != nil {
@@ -2591,10 +2880,16 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 		}
 	}
 
-	p.logger.Info("Keploy has taken control of the DNS resolution mechanism, your application may misbehave if you have provided wrong domain name in your application code.")
+	if !skipDNS {
+		p.logger.Info("Keploy has taken control of the DNS resolution mechanism, your application may misbehave if you have provided wrong domain name in your application code.")
+	}
 
 	if p.skipListener {
-		p.logger.Info("Proxy TCP listener intentionally not bound (SkipProxyListener is set); DNS and session services are live but no port is accepting connections")
+		if skipDNS {
+			p.logger.Info("Proxy TCP listener and DNS servers intentionally not bound (observe-only mode); session services are live and DNS passes through untouched")
+		} else {
+			p.logger.Info("Proxy TCP listener intentionally not bound (SkipProxyListener is set); DNS and session services are live but no port is accepting connections")
+		}
 	} else {
 		p.logger.Info(fmt.Sprintf("Proxy started at port:%v", p.Port))
 	}
@@ -2745,21 +3040,30 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 	endListen := beginBootWork("the proxy listener's start")
 	defer endListen() // a panic's path: its thread let go, the stage over
 
-	// It will listen on all the interfaces: on the pre-bound listener when
-	// the agent bound and held it before constructing its hooks (macOS,
-	// Windows), marked for the hooks' count as listen marks its own
-	// (adoptListener), or else on p.Port — moving to a free port where taken
-	// and SetPortMover is installed.
+	// Listen only on the exact concrete redirect targets declared by the hooks
+	// (never wildcard 0.0.0.0 or [::]): either adopt the pre-bound listener
+	// held before hook construction (macOS, Windows) after verifying its bound
+	// targets match the hooks' declared redirect targets, or bind now via
+	// listenTargets (moving to a free port where taken and SetPortMover is
+	// installed).
 	var listener net.Listener
+	targets := p.proxyBindTargets()
 	if pb := PreBoundSocketsFromContext(ctx); pb != nil {
 		if ln := pb.TakeProxyListener(); ln != nil {
+			if err := verifyTargetsCovered("proxy", targets.Proxy, targets.OptionalV6, pb.ProxyTargets); err != nil {
+				_ = ln.Close()
+				p.detachThenRemoveCA(ctx)
+				endListen()
+				readyChan <- err
+				return err
+			}
 			p.Port = pb.ProxyPort
 			listener = p.adoptListener(ln)
 		}
 	}
 	if listener == nil {
 		err := p.bindOrMove("proxy", &p.Port, func(port uint32) error {
-			ln, err := p.listen(ctx, fmt.Sprintf(":%v", port))
+			ln, err := p.listenTargets(ctx, targets.Proxy, uint16(port), targets.OptionalV6)
 			listener = ln
 			return err
 		}, func() { _ = listener.Close() })
@@ -3327,6 +3631,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 
 	// This is used to handle the parser errors
 	parserErrGrp, parserCtx := errgroup.WithContext(ctx)
+	parserCtx = withConnNoCADecision(parserCtx)
 	parserCtx = context.WithValue(parserCtx, models.ErrGroupKey, parserErrGrp)
 	parserCtx = context.WithValue(parserCtx, models.ClientConnectionIDKey, fmt.Sprint(clientConnID))
 	parserCtx = context.WithValue(parserCtx, models.DestConnectionIDKey, fmt.Sprint(destConnID))
@@ -3460,7 +3765,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// From the session's snapshot, as the handshake hold decides it: the
 	// proxy field is rewritten by Record while connections are handled.
 	if outgoingOpts.OpportunisticTLSIntercept {
-		if err := p.opportunisticTLSIntercept(parserCtx, srcConn, dstAddr, predialed, rule.Backdate, outgoingOpts); err != nil {
+		if err := p.opportunisticTLSIntercept(parserCtx, rule.Mode, srcConn, dstAddr, predialed, rule.Backdate, outgoingOpts); err != nil {
 			utils.LogError(p.logger, err, "opportunistic TLS intercept failed",
 				zap.String("server address", dstAddr))
 			return err
@@ -3632,7 +3937,17 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			// Built HERE, in handleConnection scope, so it holds pointers to
 			// the real srcConn/dstConn variables the deferred close uses —
 			// not to copies. See recordMySQLOutgoing's doc comment.
-			mysqlUpgrader := util.NewConnTLSUpgrader(&srcConn, &dstConn, p.logger, p.clientTLSHandler(dstAddr, srcProcess(outgoingOpts)))
+			var mysqlUpgrader models.TLSUpgrader
+			if p.shouldNoCATLSForConn(parserCtx, rule.Mode, NoCATLSPassthroughInfo{
+				DstAddr:  dstAddr,
+				SrcPort:  sourcePort,
+				SrcPID:   outgoingOpts.SrcPid,
+				Protocol: noCADBProtocolName(string(integrations.MYSQL)),
+			}) {
+				mysqlUpgrader = p.newNoCADBTLSUpgrader(&srcConn, &dstConn, dstAddr, sourcePort, outgoingOpts.SrcPid, string(integrations.MYSQL))
+			} else {
+				mysqlUpgrader = util.NewConnTLSUpgrader(&srcConn, &dstConn, p.logger, p.clientTLSHandler(dstAddr, srcProcess(outgoingOpts)))
+			}
 			return p.recordMySQLOutgoing(parserCtx, srcConn, dstConn, rule.MC,
 				parserErrGrp, mysqlLogger, clientConnID, destConnID, outgoingOpts, mysqlUpgrader)
 		}
@@ -3697,7 +4012,16 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// exactly the one client that's actually speaking SSLRequest.
 	// This keeps the short-greeting deadlock (Redis PING, memcached
 	// 'quit', etc.) off the default code path.
+	pgNoCA := false
 	if agent.InterceptPostgresSSLRequest && isPostgresSSLRequestPrefix(testBuffer) {
+		pgNoCA = p.shouldNoCATLSForConn(parserCtx, rule.Mode, NoCATLSPassthroughInfo{
+			DstAddr:  dstAddr,
+			SrcPort:  sourcePort,
+			SrcPID:   outgoingOpts.SrcPid,
+			Protocol: noCADBProtocolName(string(integrations.POSTGRES_V2)),
+		})
+	}
+	if !pgNoCA && agent.InterceptPostgresSSLRequest && isPostgresSSLRequestPrefix(testBuffer) {
 		sslBuf, perr := reader.Peek(8)
 		if perr != nil {
 			utils.LogError(p.logger, perr, "client started with a Postgres SSLRequest prefix (00 00 00 08 04) but did not deliver the full 8-byte packet; the connection likely dropped mid-handshake — verify the client is a standard libpq/pgx/pq and check for a mismatched sslmode or an intermediary terminating the TCP stream",
@@ -3711,7 +4035,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// has not seen it, so the client's TLS cannot be handed to the server
 	// as it is (the pass-through before keploy's TLS, below).
 	answeredSSLRequest := false
-	if agent.InterceptPostgresSSLRequest && isPostgresSSLRequest(testBuffer) {
+	if !pgNoCA && agent.InterceptPostgresSSLRequest && isPostgresSSLRequest(testBuffer) {
 		answeredSSLRequest = true
 		p.logger.Debug("Postgres SSLRequest detected, accepting and upgrading to TLS",
 			zap.Int("sourcePort", sourcePort),
@@ -3893,6 +4217,34 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		if bypassRule, ok := bypassByServerName(p.logger, outgoingOpts.Rules, name, uint(destInfo.Port)); ok && helloErr == nil {
 			p.logger.Debug("a bypassRule names the TLS server the client asks for; passing the connection through before keploy's TLS",
 				zap.String("serverName", models.HostLogName(parserCtx, name)), zap.String("ruleHost", bypassRule.Host), zap.Uint("rulePort", bypassRule.Port))
+			return p.passBypassRulesUndecided(parserCtx, p.logger, srcConn, &dstConn, func() (net.Conn, error) {
+				return util.DialDestination(parserCtx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: predialed})
+			}, nil, dstAddr, name)
+		}
+	}
+
+	if isTLS && !answeredSSLRequest && rule.Mode == models.MODE_RECORD && (p.noCARecord.Load() || p.HasNoCATLSPredicate()) {
+		// No-CA in-process TLS capture (global or selective per-connection) is
+		// active in record mode: peek SNI so the predicate and passthrough hook
+		// see the real target, while preserving the exact ClientHello bytes on
+		// srcConn if the predicate declines raw splice and falls through to MITM.
+		name, hello, helloErr := serverNameOf(srcConn)
+		read := srcConn
+		srcConn = &util.Conn{Conn: stripUtilConn(read), Reader: io.MultiReader(bytes.NewReader(hello), read), Logger: p.logger}
+		if name == "" {
+			name = connectTargetHost
+		}
+		if helloErr == nil {
+			hosts.add(name)
+		}
+		info := NoCATLSPassthroughInfo{
+			DstAddr: dstAddr,
+			SNI:     name,
+			SrcPort: sourcePort,
+			SrcPID:  outgoingOpts.SrcPid,
+		}
+		if p.shouldNoCATLSForConn(parserCtx, rule.Mode, info) {
+			p.notifyNoCATLSPassthrough(info)
 			return p.passBypassRulesUndecided(parserCtx, p.logger, srcConn, &dstConn, func() (net.Conn, error) {
 				return util.DialDestination(parserCtx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: predialed})
 			}, nil, dstAddr, name)
@@ -4411,7 +4763,16 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			if parserType == integrations.MYSQL ||
 				parserType == integrations.POSTGRES_V2 ||
 				parserType == integrations.POSTGRES_V3 {
-				upgrader = util.NewConnTLSUpgrader(&srcConn, &dstConn, p.logger, p.clientTLSHandler(dstAddr, srcProcess(outgoingOpts)))
+				if p.shouldNoCATLSForConn(parserCtx, rule.Mode, NoCATLSPassthroughInfo{
+					DstAddr:  dstAddr,
+					SrcPort:  sourcePort,
+					SrcPID:   outgoingOpts.SrcPid,
+					Protocol: noCADBProtocolName(string(parserType)),
+				}) {
+					upgrader = p.newNoCADBTLSUpgrader(&srcConn, &dstConn, dstAddr, sourcePort, outgoingOpts.SrcPid, string(parserType))
+				} else {
+					upgrader = util.NewConnTLSUpgrader(&srcConn, &dstConn, p.logger, p.clientTLSHandler(dstAddr, srcProcess(outgoingOpts)))
+				}
 			}
 			session := p.buildRecordSession(srcConn, dstConn, rule.MC, parserErrGrp, logger, clientConnID, destConnID, outgoingOpts, upgrader)
 			err := matchedParser.RecordOutgoing(parserCtx, session)
@@ -6040,6 +6401,16 @@ func (p *Proxy) ServeExactWorkerSkipped(names, skipped []string) error {
 	return nil
 }
 
+// ServeExactWorkerReusable implements agent.ExactWorkerReusableServer (exact.go).
+func (p *Proxy) ServeExactWorkerReusable(names, reusable []string) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.ServeExactWorkerReusable(names, reusable)
+	return nil
+}
+
 // StageExactBackground implements agent.ExactBackgroundServer
 // (exact_background.go).
 func (p *Proxy) StageExactBackground(rules string) error {
@@ -6079,6 +6450,12 @@ func (p *Proxy) KeepRecording(key string, size int64, decode func() (*models.Moc
 // SetRecordedBefore implements agent.RecordedBeforeSetter (exact.go).
 func (p *Proxy) SetRecordedBefore(src func(t time.Time, visit func(*models.Mock) bool) error) error {
 	return p.stageOn("recordedBefore", func(m *MockManager) { m.SetRecordedBefore(src) })
+}
+
+// SetUnfilteredWindow installs (or clears when w == nil) the Pass-2 bounded
+// unfiltered window on the active MockManager.
+func (p *Proxy) SetUnfilteredWindow(w *UnfilteredWindow) error {
+	return p.stageOn("unfilteredWindow", func(m *MockManager) { m.SetUnfilteredWindow(w) })
 }
 
 var _ agent.RecordedBeforeSetter = (*Proxy)(nil)
@@ -6728,7 +7105,10 @@ func isByKindAnswer(err error) bool {
 // uncountedAnswer reports whether answer is one no verdict of keploy test
 // reads (isByKindAnswer).
 func uncountedAnswer(answer string) bool {
-	return answer == models.AnswerByKind || answer == models.AnswerHeaderExcused || models.AnsweredAsAnother(answer)
+	return answer == models.AnswerByKind ||
+		answer == models.AnswerHeaderExcused ||
+		answer == models.AnswerHeaderAbsentTolerated ||
+		models.AnsweredAsAnother(answer)
 }
 
 // noteAnswerDropped says that the report of a background write answered by
@@ -6750,7 +7130,7 @@ func (p *Proxy) noteAnswerDropped(err error) {
 				zap.Int("kept", maxPendingMockErrors))
 			return
 		}
-		if r := pe.MismatchReport; r.Answer == models.AnswerHeaderExcused {
+		if r := pe.MismatchReport; r.Answer == models.AnswerHeaderExcused || r.Answer == models.AnswerHeaderAbsentTolerated {
 			p.logger.Warn("a header-excused answer audit entry was not kept for its test's report: its window already holds as many answers as it keeps; no test verdict reads it",
 				zap.String("answer", r.Answer), zap.String("recorded", r.ClosestMock), zap.Int64("dropped", n),
 				zap.Int("kept", maxPendingMockErrors))
@@ -6956,6 +7336,8 @@ func (p *Proxy) ContinueTestErrorCaptureCtx(ctx context.Context) {
 var _ agent.ActiveWindowCloser = (*Proxy)(nil)
 var _ agent.AbsentPropagatedHeadersSetter = (*Proxy)(nil)
 var _ agent.AbsentAgentHeadersSetter = (*Proxy)(nil)
+var _ agent.AbsentHeaderNamesSetter = (*Proxy)(nil)
+var _ agent.ExcusedAbsentHeaderNamesReader = (*Proxy)(nil)
 
 // SetOpenTestAbsentPropagated installs or clears the open test's absent
 // propagated header map on the proxy's mock manager.
@@ -6972,6 +7354,39 @@ func (p *Proxy) SetOpenTestAbsentAgentHeaders(propagated, hopMinted map[string]s
 	if m := p.getMockManager(); m != nil {
 		m.SetOpenTestAbsentAgentHeaders(propagated, hopMinted, mintedKeys)
 	}
+}
+
+// SetOpenTestAbsentHeaderNames atomically installs or clears the open test ID,
+// Rule 1 absent agent-header sets, and per-test ExcusedAbsentHeaderNames on
+// the proxy's mock manager.
+func (p *Proxy) SetOpenTestAbsentHeaderNames(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string) {
+	if m := p.getMockManager(); m != nil {
+		m.SetOpenTestAbsentHeaderNames(testID, propagated, hopMinted, mintedKeys, excusedNames)
+	}
+}
+
+// SetOpenTestAbsentHeaderRules atomically installs or clears the open test ID,
+// Rule 1 absent agent-header sets, per-test ExcusedAbsentHeaderNames, and
+// TolerateAbsentHeaderKeys on the proxy's mock manager.
+func (p *Proxy) SetOpenTestAbsentHeaderRules(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool) {
+	if m := p.getMockManager(); m != nil {
+		m.SetOpenTestAbsentHeaderRules(testID, propagated, hopMinted, mintedKeys, excusedNames, tolerateAbsentKeys)
+	}
+}
+
+// SetExplicitWorkerStartupMocks records the mock names explicitly listed in
+// Mapping.Worker and Mapping.Startup on the proxy's mock manager.
+func (p *Proxy) SetExplicitWorkerStartupMocks(names []string) {
+	_ = p.stageOn("explicitWorkerStartup", func(m *MockManager) { m.SetExplicitWorkerStartupMocks(names) })
+}
+
+// DrainExcusedAbsentHeaderNames returns and clears the absent-header-name
+// excusals recorded for testID on the proxy's mock manager.
+func (p *Proxy) DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader {
+	if m := p.getMockManager(); m != nil {
+		return m.DrainExcusedAbsentHeaderNames(testID)
+	}
+	return nil
 }
 
 // CloseActiveTestWindow closes the currently active per-test mock window on the

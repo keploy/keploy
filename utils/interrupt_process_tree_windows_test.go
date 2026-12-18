@@ -12,14 +12,12 @@ import (
 	"go.uber.org/zap"
 )
 
-// A stop on Windows that had to force-kill the app says so: ping -t answers a
-// CTRL_BREAK with its statistics and goes on, so the stop's grace runs out
-// and taskkill /F ends it. The stop used to set its kill and then return
+// A stop on Windows that had to force-kill the app says so: a process not
+// launched inside Keploy's ConPTY cannot receive a ConPTY CTRL_C, so taskkill
+// /F ends it and reports why. The stop used to set its kill and then return
 // none, and a set's end that killed its app was judged.
 func TestTheWindowsStopSaysItKilled(t *testing.T) {
 	cmd := exec.Command("ping", "-t", "127.0.0.1")
-	// As keploy starts a native app on Windows: the CTRL_BREAK goes to its
-	// group, not to this test's.
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

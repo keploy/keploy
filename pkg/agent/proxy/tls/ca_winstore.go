@@ -2,39 +2,25 @@ package tls
 
 import (
 	"bytes"
-	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
+	"io/fs"
+	"strings"
 	"sync/atomic"
 
 	"go.uber.org/zap"
 )
 
-// errNoTrustPrompt is a user-store add certutil failed with ERROR_NOT_SUPPORTED:
-// Windows asks the user, in a dialog, whether to trust a new root in their
-// ROOT store, and a session with no desktop to show it in (a CI runner's
-// service, an OpenSSH session, a scheduled task) cannot ask.
-var errNoTrustPrompt = errors.New("this session has no desktop for Windows' prompt to trust keploy's CA")
-
-// errUserDeclined is a user-store add the user refused: they answered No to
-// Windows' dialog asking whether to trust keploy's CA, and certutil failed
-// the add with ERROR_CANCELLED; or, in a run whose add could not ask (no
-// desktop), a No an earlier run heard (declinedRecord, errDeclinedEarlier). That No is the user's answer for
-// every trust store: keploy then adds its CA to none, the machine's
-// included, also in a run that could write the machine's.
-var errUserDeclined = errors.New("the user answered No to Windows' prompt to trust keploy's CA")
-
-// errDeclinedEarlier is errUserDeclined from a No an earlier run recorded
-// beside the kept CA (declinedRecord): this run's add failed without asking.
-var errDeclinedEarlier = fmt.Errorf("%w in an earlier run, which this run could not ask again", errUserDeclined)
-
-// winRootStore names a Windows ROOT store keploy changes: the current user's
-// own (its .Default physical store, which holds what was added to it, not
-// the machine's roots its view takes in), or the machine's
+// winRootStore names a Windows ROOT store that legacy cleanup inspects and
+// cleans: the current user's own (.Default physical store, which holds what was
+// added to it, not the machine's roots its view takes in), or the machine's
 // (LocalMachine\Root), which only an elevated run may change.
+//
+// Current Keploy versions never add a CA to either store.
 type winRootStore int
 
 const (
@@ -62,223 +48,315 @@ var errRemovalNoPrompt = errors.New("this session has no desktop for Windows' pr
 // (ca_winstore_other.go).
 var errNoWindowsStore = errors.New("there is no Windows certificate store on this platform")
 
-// hrNotSupported is ERROR_NOT_SUPPORTED as the HRESULT certutil reports it in.
-const hrNotSupported = 0x80070032
-
-// hrCancelled is ERROR_CANCELLED as the HRESULT certutil reports it in: the
-// user answered No to Windows' dialog.
-const hrCancelled = 0x800704C7
-
-// The Windows store, certutil and the process token, as installWindowsCA
-// and the retired CA's sweep reach them (ca_winstore_windows.go); rows swap
-// them.
-var (
-	userRootHoldsFn    = userRootHolds
-	machineRootHoldsFn = machineRootHolds
-	certutilAddFn      = certutilAdd
-	tokenElevatedFn    = tokenElevated
-	rootStoreCertsFn   = rootStoreCerts
-	rootStoreDeleteFn  = rootStoreDelete
-)
-
-// trustedWindowsStore names the Windows ROOT store that already holds
-// keploy's CA der, "" when none does: the current user's, or the machine's
-// (LocalMachine\Root, where an administrator or a company's group policy puts
-// a CA every user of the machine trusts). A client that reads the Windows
-// store (Go, .NET) trusts a CA in either, so keploy's setup adds it to
-// neither again and warns of nothing. The user's view of ROOT takes in the
-// machine's on the Windows tested (11, 26200); the machine's own store is
-// read as well, so the outcome does not rest on that view. Reading either
-// needs no administrator. A store that cannot be read counts as not holding
-// the CA: the setup then adds it to the user's, as it would to an empty one.
-func trustedWindowsStore(logger *zap.Logger, der []byte) string {
-	inUser, userErr := userRootHoldsFn(der)
-	if userErr == nil && inUser {
-		return "the current user's Windows ROOT store"
-	}
-	inMachine, machineErr := machineRootHoldsFn(der)
-	if machineErr == nil && inMachine {
-		return `the machine's Windows ROOT store (LocalMachine\Root)`
-	}
-	logger.Debug("no Windows ROOT store holds keploy's CA, or one could not be read; adding it to the current user's",
-		zap.NamedError("user_store_error", userErr), zap.NamedError("machine_store_error", machineErr))
-	return ""
-}
-
-// certutilAdd adds the certificate at certPath to the ROOT store, the current
-// user's when user is set, else the machine's, and returns certutil's output.
-func certutilAdd(ctx context.Context, user bool, certPath string) ([]byte, error) {
-	return certutilCmd(ctx, user, certPath).CombinedOutput()
-}
-
-// certutilCmd is certutilAdd's command.
-func certutilCmd(ctx context.Context, user bool, certPath string) *exec.Cmd {
-	args := []string{"-addstore", "-f", "ROOT", certPath}
-	if user {
-		args = append([]string{"-user"}, args...)
-	}
-	return exec.CommandContext(ctx, "certutil", args...)
-}
-
-// noTrustPrompt says whether certutil's failed add was ERROR_NOT_SUPPORTED: by
-// its exit code, the HRESULT it failed with, or by that code in its output,
-// which no locale translates.
-func noTrustPrompt(out []byte, err error) bool {
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && uint32(exit.ExitCode()) == hrNotSupported {
-		return true
-	}
-	return bytes.Contains(out, []byte("0x80070032"))
-}
-
-// userDeclined says whether certutil's failed add was ERROR_CANCELLED, the
-// user's No to Windows' prompt: by its exit code, the HRESULT it failed with,
-// or by that code in its output, which no locale translates (certutil prints
-// it in lower case).
-func userDeclined(out []byte, err error) bool {
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && uint32(exit.ExitCode()) == hrCancelled {
-		return true
-	}
-	return bytes.Contains(bytes.ToLower(out), []byte("0x800704c7"))
-}
-
-// declinedRecordName is the file, beside the CA keploy keeps for this user,
-// that records the user's No to Windows' prompt to trust it. A later run
-// whose add cannot ask (no desktop), standard user or elevated, reads it, and
-// puts the CA in no store, not the machine's, not a JDK's, as the run that
-// heard the No did. A Yes, or the CA found in a Windows ROOT store (the user
-// trusted it by hand), removes it.
+// declinedRecordName is the marker file older Keploy versions wrote under
+// %LOCALAPPDATA%\Keploy\ca when the user answered No to Windows' trust prompt.
+// Retained so legacy cleanup and `keploy ca clean` remove it along with ca.key
+// and ca.crt.
 const declinedRecordName = "trust-declined"
 
-// declinedRecord is the record's path beside the kept CA keptAt, "" when
-// there is no place for it: keploy keeps no CA for this user, or keptAt is
-// not an absolute path.
-func declinedRecord(keptAt string) string {
-	if keptAt == "" || !filepath.IsAbs(keptAt) {
-		return ""
-	}
-	return filepath.Join(filepath.Dir(keptAt), declinedRecordName)
-}
-
-// noteDeclined records the user's No beside the kept CA keptAt.
-func noteDeclined(logger *zap.Logger, keptAt string) {
-	p := declinedRecord(keptAt)
-	if p == "" {
-		return
-	}
-	if err := os.WriteFile(p, []byte("the user answered No to Windows' prompt to trust keploy's CA\n"), 0600); err != nil {
-		logger.Warn("could not record the No to Windows' prompt to trust keploy's CA: a later elevated run with no desktop, which cannot ask, may add keploy's CA to the machine's store (LocalMachine\\Root)", zap.String("path", p), zap.Error(err))
-	}
-}
-
-// clearDeclined removes the record of a No beside the kept CA keptAt.
-func clearDeclined(logger *zap.Logger, keptAt string) {
-	p := declinedRecord(keptAt)
-	if p == "" {
-		return
-	}
-	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-		logger.Debug("could not remove the record of the user's No to Windows' prompt to trust keploy's CA", zap.String("path", p), zap.Error(err))
-	}
-}
-
-// declinedBefore says whether an earlier run recorded the user's No beside
-// the kept CA keptAt.
-func declinedBefore(keptAt string) bool {
-	p := declinedRecord(keptAt)
-	if p == "" {
-		return false
-	}
-	_, err := os.Lstat(p)
-	return err == nil
-}
-
-// envTrustingClients are the runtimes the app is given keploy's CA for, in
-// the env vars the client sets (SetupCaCertEnv): SSL_CERT_FILE takes the
-// place of the Windows store for Go from go 1.27 on
-// (x509sslcertoverrideplatform). storeOnlyClients read only the Windows
-// store, so they trust keploy's CA only when it is there.
-const (
-	envTrustingClients = "Node, Python, OpenSSL-based clients, Cargo, Java, and Go programs whose go.mod says go 1.27 or later"
-	storeOnlyClients   = ".NET, PowerShell, and Go programs whose go.mod says an older go"
+// Windows store and process-token seams used by legacy cleanup
+// (ca_winstore_windows.go); unit tests swap them.
+var (
+	tokenElevatedFn   = tokenElevated
+	rootStoreCertsFn  = rootStoreCerts
+	rootStoreDeleteFn = rootStoreDelete
 )
 
-// trustOnWindows puts keploy's CA in the user's Windows trust store
-// (installWindowsCA). A session that cannot show Windows' trust prompt
-// (errNoTrustPrompt) is not a failed setup: the app keploy starts is given
-// keploy's CA where its runtime reads one (SetupCaCertEnv:
-// envTrustingClients), and a client that reads only the Windows store
-// (storeOnlyClients) rejects keploy's certificate, each such handshake charged
-// as a capture loss that names the one step, with no administrator, that
-// makes it trusted (UntrustedStoreWhy). keptAt is the certificate keploy keeps
-// across runs, "" when it keeps none.
-//
-// A user who answered No to Windows' prompt (errUserDeclined), in this run
-// or, recorded, in an earlier one this run could not ask again
-// (errDeclinedEarlier), gets the same run, and declined is true: keploy's CA
-// then goes in no trust store, so the caller adds it to no JDK keystore
-// either. The warning says what does not work and how to opt in.
-func trustOnWindows(ctx context.Context, logger *zap.Logger, certPath string, der []byte, keptAt string) (declined bool, err error) {
-	err = installWindowsCA(ctx, logger, certPath, der, keptAt)
-	switch {
-	case errors.Is(err, errDeclinedEarlier):
-		noteUntrustedStore("keploy's CA is not in this user's Windows trust store, the only one " + storeOnlyClients + " read, because Windows' prompt to trust it was answered No in an earlier run, and this run could not ask again: " + declinedEarlierStep(keptAt))
-		logger.Warn("Windows' prompt to trust keploy's CA was answered No in an earlier run, and this run could not ask again, so keploy added its CA to no trust store (not yours, not the machine's, not a JDK's). The app is given keploy's CA where its runtime reads one ("+envTrustingClients+"); a client that reads only the Windows store ("+storeOnlyClients+", among them) rejects keploy's certificate, so its HTTPS calls fail and are neither recorded nor mocked",
-			zap.String("record_of_the_no", declinedRecord(keptAt)), zap.String("next_step", declinedEarlierStep(keptAt)))
-		return true, nil
-	case errors.Is(err, errUserDeclined):
-		noteUntrustedStore("keploy's CA is not in this user's Windows trust store, the only one " + storeOnlyClients + " read, because Windows' prompt to trust it was answered No: " + optInStep(keptAt))
-		logger.Warn("Windows' prompt to trust keploy's CA was answered No, so keploy added it to no trust store (not yours, not the machine's, not a JDK's). The app is given keploy's CA where its runtime reads one ("+envTrustingClients+"); a client that reads only the Windows store ("+storeOnlyClients+", among them) rejects keploy's certificate, so its HTTPS calls fail and are neither recorded nor mocked",
-			zap.String("next_step", optInStep(keptAt)))
-		return true, nil
-	case errors.Is(err, errNoTrustPrompt):
-		noteUntrustedStore("keploy's CA is not in this user's Windows trust store, the only one " + storeOnlyClients + " read, because this session has no desktop for Windows' prompt to trust it: " + trustStep(keptAt))
-		logger.Warn("this session cannot show Windows' prompt to trust keploy's CA: the app is given keploy's CA where its runtime reads one ("+envTrustingClients+"), and a TLS call of a client that reads only the Windows store ("+storeOnlyClients+", among them) is refused as a capture loss",
-			zap.String("next_step", trustStep(keptAt)))
-		return false, nil
-	default:
-		noteUntrustedStore("")
-		return false, err
-	}
-}
-
-// optInStep is how a user who answered No to Windows' prompt to trust
-// keploy's CA opts in later, with no administrator.
-func optInStep(keptAt string) string {
-	if keptAt == "" {
-		return "to have those calls trusted, recorded and mocked, run keploy again and answer Yes to Windows' prompt to trust its CA (no administrator is needed); keploy keeps no CA for this user (LOCALAPPDATA is not set), so each run asks again"
-	}
-	return "to have those calls trusted, recorded and mocked, run keploy again and answer Yes to Windows' prompt to trust its CA, or run 'certutil -user -addstore ROOT \"" + keptAt + "\"' (no administrator is needed for either). keploy keeps that CA, so later runs reuse it with no prompt"
-}
-
-// declinedEarlierStep is how a user whose No an earlier run recorded beside
-// the kept CA keptAt opts in, from a run that cannot ask: where Windows can
-// ask, or by dropping the record.
-func declinedEarlierStep(keptAt string) string {
-	return "to have those calls trusted, recorded and mocked, trust keploy's CA from a session signed in to the desktop: run keploy there and answer Yes to Windows' prompt, or run 'certutil -user -addstore ROOT \"" + keptAt + "\"' there (no administrator is needed for either); keploy then finds it in your store and drops the record of the No. Or delete '" + declinedRecord(keptAt) + "' to let an elevated run with no desktop add it to the machine's store (LocalMachine\\Root), which every user of this machine trusts"
-}
-
-// trustStep is the one step, with no administrator, that puts keploy's CA in
-// the user's Windows trust store.
-func trustStep(keptAt string) string {
-	if keptAt == "" {
-		return "run keploy from a session signed in to the desktop and accept Windows' prompt to trust its CA (no administrator is needed); keploy keeps no CA for this user (LOCALAPPDATA is not set), so each run asks again"
-	}
-	return "trust keploy's CA once, with no administrator, from a session signed in to the desktop: run keploy there and accept Windows' prompt, or run 'certutil -user -addstore ROOT \"" + keptAt + "\"' there. keploy keeps that CA, so later runs, with a desktop or not, reuse it with no prompt"
-}
-
-// untrustedStore is UntrustedStoreWhy's answer, set by each Windows CA setup.
+// untrustedStore is UntrustedStoreWhy's answer.
 var untrustedStore atomic.Pointer[string]
 
 func noteUntrustedStore(why string) { untrustedStore.Store(&why) }
 
 // UntrustedStoreWhy is why a client that reads only the Windows trust store
 // rejects keploy's certificate in this run, with the step that fixes it; ""
-// when that store holds keploy's CA, or off Windows.
+// when unset or off Windows.
 func UntrustedStoreWhy() string {
 	if p := untrustedStore.Load(); p != nil {
 		return *p
 	}
 	return ""
+}
+
+// Windows trust-bundle admission rule:
+//
+// W is every certificate in this machine's Windows ROOT stores (LocalMachine
+// and CurrentUser, all physical stores) that Windows' own offline chain engine
+// trusts as a self-signed serverAuth root and that is not part of Microsoft's
+// public root program — not in the AuthRoot CTL and carrying no root-program,
+// restricting, or unknown Microsoft-reserved property on any copy — i.e. the
+// roots an admin, GPO, or the user added. Public roots come only from Mozilla's
+// set (NSS \ Disallowed, with Mozilla's constraints); a machine root holding a
+// Mozilla root's key is left to Mozilla's copy.
+
+const (
+	winStoreLocalMachineRoot         = `LOCAL_MACHINE\ROOT`
+	winStoreCurrentUserRoot          = `CURRENT_USER\ROOT`
+	systemCABundleSourceWindowsStore = "windows-root-store"
+
+	// Win32 CERT_TRUST_STATUS ErrorStatus / InfoStatus bits mirrored here so
+	// the platform-neutral bundle builder and its cross-platform unit tests
+	// share the exact bitmask constants with ca_winstore_windows.go.
+	winCertTrustIsNotTimeValid          uint32 = 0x00000001
+	winCertTrustIsNotTimeNested         uint32 = 0x00000002
+	winCertTrustIsSelfSigned            uint32 = 0x00000008
+	winCertTrustIsNotValidForUsage      uint32 = 0x00000010
+	winCertTrustRevocationStatusUnknown uint32 = 0x00000040
+	winCertTrustCTLIsNotTimeValid       uint32 = 0x00020000
+	winCertTrustIsOfflineRevocation     uint32 = 0x01000000
+
+	winCertTrustIgnorableChainStatus uint32 = winCertTrustIsNotTimeValid |
+		winCertTrustIsNotTimeNested |
+		winCertTrustCTLIsNotTimeValid |
+		winCertTrustRevocationStatusUnknown |
+		winCertTrustIsOfflineRevocation
+)
+
+// caBundle carries the assembled PEM trust bundle, its human-readable source
+// label, and provenance for Mozilla NSS roots. nssKept is populated ONLY when
+// the Windows (NSS \ D) U W formula ran; on Linux/macOS and explicit
+// SSL_CERT_FILE it stays nil so upstream_roots.go runs its existing path
+// unchanged.
+type caBundle struct {
+	pem     []byte
+	source  string
+	nssKept map[[32]byte]bool
+}
+
+// winStoreCandidate is one unique certificate collected from Windows'
+// LocalMachine\ROOT or CurrentUser\ROOT stores, with root-program and
+// restriction properties OR'd across every copy sharing the same exact DER
+// before deduplication.
+type winStoreCandidate struct {
+	der                 []byte
+	storeName           string // winStoreLocalMachineRoot or winStoreCurrentUserRoot
+	inAuthRootCTL       bool   // SHA-1 present in Microsoft's AuthRoot CTL
+	programOrRestricted bool   // OR'd across all copies: props {83,84,98,104,105,122,126,127} U [128,0x7FFF] or prop-enum error
+	hasPublicMarker     bool   // true if inAuthRootCTL or carries root-program props {83,98,105}
+	excludeReason       string // diagnostic reason (e.g. "authroot-ctl", "prop=126", "unknown-prop=130")
+	chainCallErr        error  // non-nil -> excluded (fail closed)
+	chainErrorStatus    uint32 // TrustStatus.ErrorStatus from CertGetCertificateChain
+	anchor              bool   // single-element chain with CERT_TRUST_IS_SELF_SIGNED
+}
+
+// winStoreSnapshot is the platform-neutral snapshot fed into buildTrustBundle.
+// enabled is true on Windows production (and cross-platform unit tests) and
+// false on !windows production.
+type winStoreSnapshot struct {
+	enabled    bool
+	disallowed map[[32]byte]bool
+	candidates []winStoreCandidate
+	ctlState   string // "absent" | "unparseable" | "unsupported_alg=<oid>" | "read_error=<err>" | "store_error=<err>" | "entries=N this_update=<RFC3339>"
+	chainCalls int
+	elapsedMs  int64
+}
+
+// winStoreSnapshotFn is the package seam for reading Windows certificate
+// stores. Production reads the machine/user stores once on Windows and returns
+// a disabled snapshot on !windows.
+var winStoreSnapshotFn = readWindowsStoreSnapshot
+
+// winStoreSummaryLogged gates the one-per-process Info summary log for the
+// Windows trust bundle.
+var winStoreSummaryLogged atomic.Bool
+
+// winAuthRootCTLReadErrState maps a Windows registry open/read error for the
+// AuthRoot CTL into a distinct ctlState label: fs.ErrNotExist (which matches
+// registry.ErrNotExist / ERROR_FILE_NOT_FOUND on Windows and syscall.ENOENT on
+// Unix) maps to "absent", while any other error (such as access denied) reports
+// "read_error=<err>".
+func winAuthRootCTLReadErrState(err error) string {
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		return "absent"
+	}
+	return "read_error=" + err.Error()
+}
+
+// winAuthRootCTLStoreErrState maps a CertOpenStore(MEMORY) error into a
+// distinct ctlState label rather than collapsing it to "absent".
+func winAuthRootCTLStoreErrState(err error) string {
+	if err == nil {
+		return "absent"
+	}
+	return "store_error=" + err.Error()
+}
+
+// winStorePropIsProgramOrRestricted classifies a Windows certificate context
+// property ID. Any Microsoft root-program marker ({83, 98, 105}), any
+// restriction property ({84, 104, 122, 126, 127}), or any unknown
+// Microsoft-reserved property in [128, 0x7FFF] excludes the certificate (fail
+// closed). User/application-defined properties >= 0x8000 are ignored.
+func winStorePropIsProgramOrRestricted(propID uint32) (programOrRestricted, hasPublicMarker bool, reason string) {
+	switch propID {
+	case 83, 98, 105:
+		return true, true, fmt.Sprintf("prop=%d", propID)
+	case 84, 104, 122, 126, 127:
+		return true, false, fmt.Sprintf("prop=%d", propID)
+	}
+	if propID >= 128 && propID <= 0x7FFF {
+		return true, false, fmt.Sprintf("unknown-prop=%d", propID)
+	}
+	return false, false, ""
+}
+
+// buildWindowsTrustBundle evaluates the single unconditional Windows trust
+// bundle formula (NSS \ D) U W from nssRoots() and snap, preserving exact
+// provenance in nssKept so LoadUpstreamRootCAs retains Mozilla's
+// distrust-after constraints on every surviving Mozilla root.
+func buildWindowsTrustBundle(logger *zap.Logger, fallback []byte, snap winStoreSnapshot) caBundle {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	allNSSDERs := make(map[[32]byte]bool)
+	allNSSSPKIs := make(map[string]bool)
+	nssKept := make(map[[32]byte]bool)
+	seen := make(map[[32]byte]bool)
+
+	var out bytes.Buffer
+	nssRemovedByDisallowed := 0
+	for root := range nssRoots() {
+		sum := sha256.Sum256(root.Certificate)
+		allNSSDERs[sum] = true
+		if cert, err := x509.ParseCertificate(root.Certificate); err == nil {
+			allNSSSPKIs[string(cert.RawSubjectPublicKeyInfo)] = true
+		}
+		if len(fallback) == 0 {
+			continue
+		}
+		if snap.disallowed[sum] {
+			nssRemovedByDisallowed++
+			continue
+		}
+		if seen[sum] {
+			continue
+		}
+		seen[sum] = true
+		nssKept[sum] = true
+		_ = pem.Encode(&out, &pem.Block{Type: "CERTIFICATE", Bytes: root.Certificate})
+	}
+
+	legacy, legacyOK := legacyCAFingerprint()
+	storeRootsAdded := 0
+	storeCertsExcluded := 0
+
+	for _, c := range snap.candidates {
+		if len(c.der) == 0 {
+			storeCertsExcluded++
+			continue
+		}
+		// Roots only: only LocalMachine\ROOT and CurrentUser\ROOT candidates
+		// are ever eligible (empty or any other store label is rejected).
+		if c.storeName != winStoreLocalMachineRoot && c.storeName != winStoreCurrentUserRoot {
+			storeCertsExcluded++
+			logger.Debug("excluding Windows store certificate from non-ROOT store",
+				zap.String("store", c.storeName))
+			continue
+		}
+		sum := sha256.Sum256(c.der)
+		if legacyOK && sum == legacy {
+			storeCertsExcluded++
+			continue
+		}
+		if allNSSDERs[sum] || seen[sum] {
+			continue
+		}
+		cert, err := x509.ParseCertificate(c.der)
+		if err != nil {
+			storeCertsExcluded++
+			if !c.hasPublicMarker && warnOnce("winstore-drop:"+hex.EncodeToString(sum[:])) {
+				logger.Warn("excluding Windows ROOT certificate that Go crypto/x509 could not parse",
+					zap.String("store", c.storeName),
+					zap.String("reason", "x509_parse_error"),
+					zap.Error(err))
+			}
+			continue
+		}
+		if strings.HasPrefix(cert.Subject.CommonName, caCNPrefix) {
+			storeCertsExcluded++
+			continue
+		}
+		if allNSSSPKIs[string(cert.RawSubjectPublicKeyInfo)] {
+			storeCertsExcluded++
+			logger.Debug("excluding Windows ROOT certificate sharing a Mozilla root public key",
+				zap.String("subject", cert.Subject.String()),
+				zap.String("store", c.storeName))
+			continue
+		}
+		if c.inAuthRootCTL || c.programOrRestricted {
+			storeCertsExcluded++
+			reason := c.excludeReason
+			if reason == "" {
+				if c.inAuthRootCTL {
+					reason = "authroot-ctl"
+				} else {
+					reason = "program-or-restricted-property"
+				}
+			}
+			if !c.hasPublicMarker && warnOnce("winstore-drop:"+hex.EncodeToString(sum[:])) {
+				logger.Warn("excluding Windows ROOT certificate carrying an inexpressible restriction or unknown Microsoft property",
+					zap.String("subject", cert.Subject.String()),
+					zap.String("store", c.storeName),
+					zap.String("reason", reason))
+			} else {
+				logger.Debug("excluding Windows public root-program certificate",
+					zap.String("subject", cert.Subject.String()),
+					zap.String("store", c.storeName),
+					zap.String("reason", reason))
+			}
+			continue
+		}
+		unignorable := c.chainErrorStatus &^ winCertTrustIgnorableChainStatus
+		if c.chainCallErr != nil || unignorable != 0 || !c.anchor {
+			storeCertsExcluded++
+			reason := "not-self-signed-anchor"
+			if c.chainCallErr != nil {
+				reason = fmt.Sprintf("chain-call-error=%v", c.chainCallErr)
+			} else if unignorable != 0 {
+				reason = fmt.Sprintf("chain-error-status=%#x", unignorable)
+			}
+			if !c.hasPublicMarker && (c.chainCallErr != nil || (unignorable != 0 && unignorable != winCertTrustIsNotValidForUsage)) {
+				if warnOnce("winstore-drop:" + hex.EncodeToString(sum[:])) {
+					logger.Warn("excluding Windows ROOT certificate rejected by offline serverAuth chain verification",
+						zap.String("subject", cert.Subject.String()),
+						zap.String("store", c.storeName),
+						zap.String("reason", reason))
+				}
+			} else {
+				logger.Debug("excluding Windows ROOT certificate not trusted as a self-signed serverAuth root",
+					zap.String("subject", cert.Subject.String()),
+					zap.String("store", c.storeName),
+					zap.String("reason", reason))
+			}
+			continue
+		}
+		seen[sum] = true
+		_ = pem.Encode(&out, &pem.Block{Type: "CERTIFICATE", Bytes: c.der})
+		storeRootsAdded++
+	}
+
+	ctlState := snap.ctlState
+	if ctlState == "" {
+		ctlState = "absent"
+	}
+	if winStoreSummaryLogged.CompareAndSwap(false, true) {
+		logger.Info("built Windows CA trust bundle from Mozilla roots and Windows ROOT stores",
+			zap.Int("storeRootsAdded", storeRootsAdded),
+			zap.Int("storeCertsExcluded", storeCertsExcluded),
+			zap.Int("nssRemovedByDisallowed", nssRemovedByDisallowed),
+			zap.Int("chainCalls", snap.chainCalls),
+			zap.String("authroot_ctl", ctlState),
+			zap.Int64("elapsedMs", snap.elapsedMs))
+	}
+
+	sources := []string{}
+	if len(nssKept) > 0 {
+		sources = append(sources, systemCABundleSourceEmbedded)
+	}
+	if storeRootsAdded > 0 || nssRemovedByDisallowed > 0 {
+		sources = append(sources, systemCABundleSourceWindowsStore)
+	}
+	return caBundle{
+		pem:     out.Bytes(),
+		source:  strings.Join(sources, ","),
+		nssKept: nssKept,
+	}
 }

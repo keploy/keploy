@@ -105,9 +105,10 @@ type FakeConn struct {
 	// (0 while there is no run), and the first and last capture time
 	// (ReadAt, UnixNano) among them. reportRun is told of the run once it
 	// ends (endRunLocked).
-	runFirst       uint32
-	runFrom, runTo int64
-	reportRun      func(Dropped)
+	runFirst        uint32
+	runFrom, runTo  int64
+	floorDroppedSeq uint64
+	reportRun       func(Dropped)
 	// tap is Tap's: told of every byte as it leaves the FakeConn, nil while
 	// there is none. It takes the place of a copy of consumed kept under mu,
 	// so the FakeConn is no larger for it.
@@ -149,10 +150,11 @@ type FakeConn struct {
 	// reader): the reader's next byte does not start a chunk
 	// (AtChunkBoundary). In the same padding.
 	partial bool
-	// closed sits in the same 8-byte word as waiting..partial so first and
-	// lastReadSeq pack into a single 8-byte word, leaving room for watermark
-	// without growing FakeConn past 312 bytes.
+	// closed and hasOnChunk sit in the same 8-byte word as waiting..partial so
+	// first and lastReadSeq pack into a single 8-byte word, leaving room for
+	// watermark without growing FakeConn past 312 bytes.
 	closed          atomic.Bool
+	hasOnChunk      atomic.Bool
 	lastReadNano    atomic.Int64
 	lastWrittenNano atomic.Int64
 	// heldNano is HoldFrom's: the capture time (ReadAt, UnixNano) of the
@@ -385,6 +387,7 @@ func (f *FakeConn) next(stop <-chan struct{}) error {
 		report, run := f.startLocked(c)
 		f.mu.Unlock()
 		report(run)
+		f.notifyChunk(c)
 	}
 }
 
@@ -741,6 +744,9 @@ func noRun(Dropped) {}
 // (floorCoversLocked): fill refuses an unnumbered chunk under a floor. Caller
 // holds mu.
 func (f *FakeConn) dropLocked(c Chunk) {
+	if c.SeqNo > f.floorDroppedSeq {
+		f.floorDroppedSeq = c.SeqNo
+	}
 	if f.runFirst == 0 {
 		f.runFirst = c.ConnSeq
 	}
@@ -807,6 +813,17 @@ func (f *FakeConn) DropBefore(seq uint32, report func(Dropped)) {
 	}
 	f.floor, f.reportRun = seq, report
 	f.mu.Unlock()
+}
+
+// FloorDroppedSeqNo returns the highest Chunk.SeqNo intentionally discarded by
+// DropBefore (or SkipThrough before the floor). Gap-detecting parsers use this
+// so chunks deliberately dropped by the floor (such as unsolicited server bytes
+// before the first request) are never mistaken for capture holes.
+func (f *FakeConn) FloorDroppedSeqNo() uint64 {
+	f.mu.Lock()
+	seq := f.floorDroppedSeq
+	f.mu.Unlock()
+	return seq
 }
 
 // SettleStart puts the stream's start behind it for a reader that will not
@@ -1047,6 +1064,43 @@ type fakeConnAux struct {
 	capturedThrough   int64
 	watermarkCh       chan struct{}
 	pastFn            func(time.Time) (bool, <-chan struct{})
+	onChunk           func(Chunk)
+}
+
+// OnChunk installs a callback invoked once on the reader goroutine for each
+// chunk pulled off the underlying stream channel, in arrival order, with its
+// full metadata (Dir, ConnSeq, SeqNo, Bytes). Pass nil to clear it. Stored
+// behind aux so FakeConn stays within its 312-byte size budget. Nil-safe.
+func (f *FakeConn) OnChunk(fn func(Chunk)) {
+	if f == nil {
+		return
+	}
+	f.deadlineMu.Lock()
+	if fn == nil {
+		if f.aux != nil {
+			f.aux.onChunk = nil
+		}
+		f.hasOnChunk.Store(false)
+	} else {
+		f.ensureAuxLocked().onChunk = fn
+		f.hasOnChunk.Store(true)
+	}
+	f.deadlineMu.Unlock()
+}
+
+func (f *FakeConn) notifyChunk(c Chunk) {
+	if !f.hasOnChunk.Load() {
+		return
+	}
+	f.deadlineMu.Lock()
+	var fn func(Chunk)
+	if f.aux != nil {
+		fn = f.aux.onChunk
+	}
+	f.deadlineMu.Unlock()
+	if fn != nil {
+		fn(c)
+	}
 }
 
 func (f *FakeConn) ensureAuxLocked() *fakeConnAux {
@@ -1110,6 +1164,12 @@ func (f *FakeConn) SetCapturedPast(fn func(time.Time) (bool, <-chan struct{})) {
 		aux.watermarkCh = nil
 	}
 	f.deadlineMu.Unlock()
+}
+
+// IsClosed reports whether this FakeConn has been closed (Close was called or
+// the receiver is nil). Lock-free.
+func (f *FakeConn) IsClosed() bool {
+	return f == nil || f.closed.Load()
 }
 
 // CapturedPast reports whether the producer guarantees no future chunk with

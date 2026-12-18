@@ -7,9 +7,9 @@ import (
 	"go.keploy.io/server/v3/pkg/platform/telemetry"
 )
 
-// A native agent gets KEPLOY_INTERNAL as its --keploy-internal flag (sudo
-// drops the variable): the agent marks its own run from it, so its telemetry
-// is keploy's own, and without the flag it marks nothing.
+// A native agent gets explicit KEPLOY_INTERNAL as its --keploy-internal flag
+// (sudo drops the variable): the agent restores KEPLOY_INTERNAL=1 from it,
+// and without the flag it sets nothing.
 func TestAgentInternalFlagMarksTheAgentsRun(t *testing.T) {
 	for _, tc := range []struct {
 		name string

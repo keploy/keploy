@@ -388,12 +388,25 @@ type SimulationConfig struct {
 	// URL it is sent to, the Host it asks for, and the Host header its test
 	// was recorded with ("" when it has none).
 	SentTo func(target *url.URL, host, recordedHost string)
+	// OnGotConn, when non-nil, is called immediately before the request bytes
+	// are written to the connection: from httptrace.ClientTrace.GotConn for
+	// HTTP and HTTP streaming (in client.Do's goroutine, after dial and TLS
+	// handshake, for a new or reused connection alike), and immediately before
+	// opening the stream on the dialed connection for gRPC. Returning a non-nil
+	// error aborts the request before any request bytes reach the app.
+	OnGotConn func(ctx context.Context) error
 	// TLSConfig, when non-nil, is applied to the http.Transport used by
 	// the replay client. Lets callers pin a specific cert (e.g. for
 	// short-lived replay pods serving a self-signed cert) without
 	// relaxing TLS verification globally. Default nil preserves the
 	// stdlib system-pool behaviour.
 	TLSConfig *tls.Config
+	// PeerOwnerChecker, when non-nil and TLSConfig is nil, verifies whether the
+	// live connected TCP peer (local -> remote) belongs to the application
+	// process scope Keploy launched so self-signed/dev certificates of the
+	// launched app can be trusted automatically while all other peers fail
+	// closed to SystemCertPool verification. Ignored when TLSConfig is non-nil.
+	PeerOwnerChecker ReplayPeerOwnerChecker
 	// CleartextGRPCFallbackHost, when non-empty, names the single non-loopback
 	// host (hostname or IP literal, without port) for which SimulateGRPC may
 	// fall back to cleartext HTTP/2 when a call recorded with :scheme https
@@ -876,47 +889,69 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	_, hasAcceptEncoding := req.Header["Accept-Encoding"]
 	disableCompression := !hasAcceptEncoding
 
-	var client *http.Client
+	var tlsClientConfig *tls.Config
+	if cfg.TLSConfig != nil {
+		tlsClientConfig = cfg.TLSConfig.Clone()
+		if len(tlsClientConfig.NextProtos) > 0 {
+			tlsClientConfig.NextProtos = append([]string(nil), tlsClientConfig.NextProtos...)
+		}
+	}
+
+	var transport *http.Transport
 	keepAlive, ok := req.Header["Connection"]
 	if ok && strings.EqualFold(keepAlive[0], "keep-alive") {
 		logger.Debug("simulating request with conn:keep-alive")
-		client = &http.Client{
-			Timeout: cfg.RequestTimeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-			Transport: &http.Transport{
-				DisableCompression: disableCompression,
-				TLSClientConfig:    cfg.TLSConfig,
-			},
+		transport = &http.Transport{
+			DisableCompression: disableCompression,
+			TLSClientConfig:    tlsClientConfig,
 		}
 	} else if ok && strings.EqualFold(keepAlive[0], "close") {
 		logger.Debug("simulating request with conn:close")
-		client = &http.Client{
-			Timeout: cfg.RequestTimeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-			Transport: &http.Transport{
-				DisableKeepAlives:  true,
-				DisableCompression: disableCompression,
-				TLSClientConfig:    cfg.TLSConfig,
-			},
+		transport = &http.Transport{
+			DisableKeepAlives:  true,
+			DisableCompression: disableCompression,
+			TLSClientConfig:    tlsClientConfig,
 		}
 	} else {
 		logger.Debug("simulating request with conn:keep-alive (maxIdleConn=1)")
-		client = &http.Client{
-			Timeout: cfg.RequestTimeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-			Transport: &http.Transport{
-				DisableKeepAlives:  false,
-				MaxIdleConns:       1,
-				DisableCompression: disableCompression,
-				TLSClientConfig:    cfg.TLSConfig,
-			},
+		transport = &http.Transport{
+			DisableKeepAlives:  false,
+			MaxIdleConns:       1,
+			DisableCompression: disableCompression,
+			TLSClientConfig:    tlsClientConfig,
 		}
+	}
+
+	if cfg.TLSConfig == nil && cfg.PeerOwnerChecker != nil {
+		var nextProtos []string
+		if tc.HTTPReq.ProtoMajor == 2 {
+			nextProtos = []string{"h2", "http/1.1"}
+		}
+		peerChecker := cfg.PeerOwnerChecker
+		transport.DialTLSContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			var dialer net.Dialer
+			rawConn, dialErr := dialer.DialContext(dialCtx, network, addr)
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			// Handshake directly on dialCtx so test.apiTimeout and the proven
+			// switch's no-clock rule govern the handshake identically to the
+			// default and --app-ca transports.
+			tlsConn, hsErr := handshakeReplayTLS(dialCtx, rawConn, replayTLSServerName(addr), nextProtos, nil, peerChecker)
+			if hsErr != nil {
+				_ = rawConn.Close()
+				return nil, hsErr
+			}
+			return tlsConn, nil
+		}
+	}
+
+	client := &http.Client{
+		Timeout: cfg.RequestTimeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: transport,
 	}
 
 	// A request recorded over HTTP/2 is sent over HTTP/2: a cleartext one
@@ -1283,6 +1318,112 @@ func heldOnConnection(req *http.Request, w *reSendWait) *http.Request {
 	}))
 }
 
+// SendAbortedError reports that a test request was aborted before any request
+// bytes were sent to the application because a pre-send hook failed (for
+// example, OnGotConn or BeforeSimulateReal returning an agent error).
+//
+// App-side error classifiers (isPreResponseConnRefused, IsAppConnectionError,
+// IsTransportConnReset, IsAppTimeout) do not read through SendAbortedError so
+// an agent error wrapping ECONNREFUSED, ECONNRESET, EOF, or a timeout is never
+// retried as an app refusal/reset or misattributed as APP_CONNECTION_ERROR /
+// APP_TIMEOUT. IsAppNoAnswer returns true for SendAbortedError because no
+// request reached the app and no answer came back, keeping replay's prune and
+// mappings.yaml holds active regardless of the underlying agent error shape.
+// Callers inspecting the underlying cause still match it via errors.Is /
+// errors.As through Unwrap.
+type SendAbortedError struct {
+	Err error
+}
+
+func (e *SendAbortedError) Error() string {
+	if e == nil || e.Err == nil {
+		return "request aborted before send"
+	}
+	return e.Err.Error()
+}
+
+func (e *SendAbortedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsSendAborted reports whether err is or wraps a *SendAbortedError.
+func IsSendAborted(err error) bool {
+	var sae *SendAbortedError
+	return errors.As(err, &sae)
+}
+
+// WrapSendAborted wraps err in *SendAbortedError unless err is nil or already
+// wraps one.
+func WrapSendAborted(err error) error {
+	if err == nil {
+		return nil
+	}
+	var sae *SendAbortedError
+	if errors.As(err, &sae) {
+		return err
+	}
+	return &SendAbortedError{Err: err}
+}
+
+// withOnGotConn returns req with a trace that invokes onGotConn in client.Do's
+// goroutine right before the request is written to the connection, plus a
+// cancel func and a getter for any abort error returned by onGotConn. Any time
+// spent inside onGotConn is held out of the app's answer-stall watchdog. When
+// onGotConn returns a non-nil error, withOnGotConn wraps it in
+// *SendAbortedError, closes info.Conn, and cancels the request context before
+// returning so net/http and x/net/http2 cannot write request bytes to the app
+// or retry on another connection, and doRequestWithConnRefusedRetry stops
+// immediately without probing or re-sending.
+func withOnGotConn(req *http.Request, onGotConn func(context.Context) error) (*http.Request, context.CancelFunc, func() error) {
+	if onGotConn == nil {
+		return req, func() {}, func() error { return nil }
+	}
+	simCtx, simCancel := context.WithCancelCause(req.Context())
+	var (
+		mu       sync.Mutex
+		abortErr error
+	)
+	traced := req.WithContext(httptrace.WithClientTrace(simCtx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			defer holdAnswerStall(simCtx)()
+			if err := onGotConn(simCtx); err != nil {
+				sae := WrapSendAborted(err)
+				mu.Lock()
+				if abortErr == nil {
+					abortErr = sae
+				}
+				mu.Unlock()
+				if info.Conn != nil {
+					_ = info.Conn.Close()
+				}
+				simCancel(sae)
+			}
+		},
+	}))
+	getAbortErr := func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		return abortErr
+	}
+	return traced, func() { simCancel(nil) }, getAbortErr
+}
+
+type cancelOnCloseReadCloser struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnCloseReadCloser) Close() error {
+	err := c.ReadCloser.Close()
+	if c.cancel != nil {
+		c.cancel()
+	}
+	return err
+}
+
 // waitToReSend is the wait of a test request refused at addr on a context
 // EndsWithApp marked, until it may be sent again: until addr accepts a
 // connection, or, where the address may not be probed (AddressProbeAllowed),
@@ -1340,6 +1481,9 @@ func waitToReSend(ctx context.Context, logger *zap.Logger, what, addr string, re
 // errors.Is unwraps the *url.Error -> *net.OpError -> *os.SyscallError ->
 // syscall.Errno chain, so no manual unwrapping is needed.
 func isPreResponseConnRefused(err error) bool {
+	if IsSendAborted(err) {
+		return false
+	}
 	return neterr.IsConnRefused(err)
 }
 
@@ -1459,7 +1603,7 @@ func (e *AppTimeoutError) Timeout() bool { return true }
 // app's answer, excluding ErrAnswerStalled, DNS timeouts, TCP dial timeouts,
 // unbounded mode, and gRPC's fallback default timeout when apiTimeout == 0.
 func IsAppTimeout(err error) bool {
-	if err == nil || errors.Is(err, ErrAnswerStalled) {
+	if err == nil || IsSendAborted(err) || errors.Is(err, ErrAnswerStalled) {
 		return false
 	}
 	var te *AppTimeoutError
@@ -1510,7 +1654,7 @@ func isClientAPITimeout(parentCtx context.Context, err error, timeout time.Durat
 // re-send its caller gates on the mocks the request consumed, and so does
 // IsAppNoAnswer.
 func IsAppConnectionError(err error) bool {
-	if err == nil {
+	if err == nil || IsSendAborted(err) {
 		return false
 	}
 	var dnsErr *net.DNSError
@@ -1523,13 +1667,16 @@ func IsAppConnectionError(err error) bool {
 // IsAppNoAnswer reports whether err says a test request got no complete
 // answer: none came in time (isTimedOut), the request was cancelled (a stop:
 // context.Canceled), or the connection closed part-way through the answer
-// (isAnswerCutShort). grpc-go turns the end of a call's
+// (isAnswerCutShort), or a pre-send hook aborted the request before bytes
+// reached the app (IsSendAborted). grpc-go turns the end of a call's
 // context into a status and keeps no cause, so a gRPC call's is its code
 // (isGRPCNoAnswer). This is replay's no-answer mark, and replay asks only this
-// to set it. It holds off a new mappings.yaml. The mocks prune runs past it,
-// keeping each marked test's own mocks, unless a cancel ended the request
-// (IsNoAnswerCanceled) or those mocks could not be read: then it holds the
-// whole set.
+// to set it. It holds off a new mappings.yaml. For ordinary app timeouts and
+// cut-short answers, the mocks prune runs past it, keeping each marked test's
+// own mocks, unless a cancel ended the request (IsNoAnswerCanceled) or those
+// mocks could not be read: then it holds the whole set. A pre-send abort
+// (IsSendAborted) holds the whole set via its own prune refusal reason
+// (send_aborted).
 //
 // It is not APP_CONNECTION_ERROR: a stop's cancel is not the app being down.
 // An answer that came back whole but does not decode (answerDoesNotDecode) is
@@ -1537,6 +1684,9 @@ func IsAppConnectionError(err error) bool {
 func IsAppNoAnswer(err error) bool {
 	if err == nil {
 		return false
+	}
+	if IsSendAborted(err) {
+		return true
 	}
 	return isTimedOut(err) ||
 		errors.Is(err, context.Canceled) ||
@@ -1580,7 +1730,7 @@ func IsNoAnswerCanceled(err error) bool {
 // nothing irreversible happened" invariant that makes the ECONNREFUSED re-send
 // safe. Without that gate this must NEVER drive a retry.
 func IsTransportConnReset(err error) bool {
-	if err == nil {
+	if err == nil || IsSendAborted(err) {
 		return false
 	}
 	// net/http surfaces a peer-side drop during the response read as a bare
@@ -1610,6 +1760,13 @@ func doRequestWithConnRefusedRetry(ctx context.Context, logger *zap.Logger, clie
 		resp, err := client.Do(req)
 		if err == nil {
 			return resp, nil
+		}
+		// Never probe or re-send a request whose own context has ended (for
+		// example, a pre-send OnGotConn abort or caller cancellation): net/http
+		// returns context.Cause(req.Context()), which may wrap an agent-side
+		// connection refusal or reset that did not come from the application.
+		if req.Context().Err() != nil {
+			return nil, err
 		}
 		refused := isPreResponseConnRefused(err)
 		// A reset or drop is asked about too: at a published port where the
@@ -1736,7 +1893,18 @@ func SimulateHTTP(ctx context.Context, tc *models.TestCase, testSet string, logg
 	logger.Debug("Sending request to user app", zap.String("testcase", tc.Name), zap.Any("metadata", utils.GetReqShape(prepared.Request)), zap.Int64("content_length", prepared.Request.ContentLength))
 
 	// Execute the request (re-sending only on a pre-response connection-refused)
+	var cancelGotConn context.CancelFunc
+	var gotConnErr func() error
+	prepared.Request, cancelGotConn, gotConnErr = withOnGotConn(prepared.Request, cfg.OnGotConn)
+	defer cancelGotConn()
 	httpResp, errHTTPReq := doRequestWithConnRefusedRetry(ctx, logger, prepared.Client, prepared.Request, cfg.AppPortReachability, prepared.AppPort)
+	if abortErr := gotConnErr(); abortErr != nil {
+		if httpResp != nil && httpResp.Body != nil {
+			_ = httpResp.Body.Close()
+		}
+		prepared.Client.CloseIdleConnections()
+		return nil, abortErr
+	}
 	if errHTTPReq != nil {
 		prepared.Client.CloseIdleConnections()
 		if cfg.answer.didStall() {
@@ -1892,7 +2060,23 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 	logger.Debug("Sending streaming request to user app", zap.String("testcase", tc.Name), zap.Any("metadata", utils.GetReqShape(prepared.Request)), zap.Int64("content_length", prepared.Request.ContentLength))
 
 	// Execute the request (re-sending only on a pre-response connection-refused)
+	var cancelGotConn context.CancelFunc
+	var gotConnErr func() error
+	prepared.Request, cancelGotConn, gotConnErr = withOnGotConn(prepared.Request, cfg.OnGotConn)
+	cancelHandedOff := false
+	defer func() {
+		if !cancelHandedOff {
+			cancelGotConn()
+		}
+	}()
 	httpResp, errHTTPReq := doRequestWithConnRefusedRetry(ctx, logger, prepared.Client, prepared.Request, cfg.AppPortReachability, prepared.AppPort)
+	if abortErr := gotConnErr(); abortErr != nil {
+		if httpResp != nil && httpResp.Body != nil {
+			_ = httpResp.Body.Close()
+		}
+		prepared.Client.CloseIdleConnections()
+		return nil, abortErr
+	}
 	if errHTTPReq != nil {
 		prepared.Client.CloseIdleConnections()
 		if cfg.answer.didStall() {
@@ -1977,6 +2161,10 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 	if cfg.answer != nil {
 		streamReader = &answerReader{ReadCloser: streamReader, w: cfg.answer}
 		handedOff = true
+	}
+	if cfg.OnGotConn != nil {
+		streamReader = &cancelOnCloseReadCloser{ReadCloser: streamReader, cancel: cancelGotConn}
+		cancelHandedOff = true
 	}
 	return &StreamingHTTPResponse{
 		StatusCode:    httpResp.StatusCode,
@@ -3770,6 +3958,48 @@ func WaitForPort(ctx context.Context, host string, port string, timeout time.Dur
 // privileges or a bad config.
 var ErrAgentNotReady = errors.New("keploy-agent did not become ready in time")
 
+type agentPortHeldSentinel struct{}
+
+func (*agentPortHeldSentinel) Error() string {
+	return ErrAgentNotReady.Error() + ": agent port holds or closes connections without answering healthy"
+}
+
+func (*agentPortHeldSentinel) Unwrap() error { return ErrAgentNotReady }
+
+// AgentPortHeld identifies this sentinel by behavior for callers matching
+// via errors.As without requiring a direct symbol pin.
+func (*agentPortHeldSentinel) AgentPortHeld() bool { return true }
+
+// ErrAgentPortHeld is the error of an agent watched at its URI whose port
+// accepts connections and holds or closes them without ever answering its
+// health check healthy (pkg/platform/http, agent_boot_watch.go). It wraps
+// ErrAgentNotReady so existing callers checking errors.Is(err,
+// ErrAgentNotReady) continue to match, while callers whose agent starts
+// asynchronously (such as a sidecar behind init containers) can distinguish a
+// bound but unresponsive port from one where nothing takes a connection yet.
+var ErrAgentPortHeld error = &agentPortHeldSentinel{}
+
+type agentPortUnopenedSentinel struct{}
+
+func (*agentPortUnopenedSentinel) Error() string {
+	return ErrAgentNotReady.Error() + ": nothing takes a connection on the agent port yet"
+}
+
+func (*agentPortUnopenedSentinel) Unwrap() error { return ErrAgentNotReady }
+
+// AgentPortUnopened identifies this sentinel by behavior for callers matching
+// via errors.As without requiring a direct symbol pin.
+func (*agentPortUnopenedSentinel) AgentPortUnopened() bool { return true }
+
+// ErrAgentPortUnopened is the error of an agent watched at its URI where
+// nothing ever took a connection during the watch window (pkg/platform/http,
+// agent_boot_watch.go). It wraps ErrAgentNotReady so existing callers checking
+// errors.Is(err, ErrAgentNotReady) continue to match, while callers waiting on
+// an asynchronously started agent (such as a sidecar behind init containers or
+// an image pull) can recognize the never-connected verdict by type rather than
+// matching error text.
+var ErrAgentPortUnopened error = &agentPortUnopenedSentinel{}
+
 // AgentStartWatcher is implemented by an instrumentation that can watch the
 // start of the agent it set up (pkg/platform/http's AgentClient): a wait for an
 // agent it did not start itself (docker compose starts it as a service of the
@@ -4236,10 +4466,15 @@ type TestCaseFilterSender interface {
 }
 
 // FilterAck reports per-call response acknowledgements from an agent's
-// /updatemockparams response headers.
+// /updatemockparams response headers. TolerateAbsentHeaderKeys is a capability
+// flag meaning the agent understands MockFilterParams.TolerateAbsentHeaderKeys
+// (not that tolerance was applied for that call — e.g. KEPLOY_PROVEN=1 forces
+// tolerance off).
 type FilterAck struct {
-	TestRequestRead         bool
-	AbsentPropagatedApplied bool
+	TestRequestRead          bool
+	AbsentPropagatedApplied  bool
+	AbsentHeaderNames        bool
+	TolerateAbsentHeaderKeys bool
 }
 
 // FilterAckSender is an optional extension of the instrumentation a replay
@@ -4247,6 +4482,14 @@ type FilterAck struct {
 // UpdateMockParams does and returns the per-call response acknowledgements.
 type FilterAckSender interface {
 	SendFilterWithAck(ctx context.Context, params models.MockFilterParams) (FilterAck, error)
+}
+
+// ExcusedAbsentHeaderNamesReader is an optional extension of the
+// instrumentation a replay talks to the agent through: it drains the
+// absent-header-name excusals (from the per-test list or the requestheader
+// bucket) attributed to testID at excusal time.
+type ExcusedAbsentHeaderNamesReader interface {
+	DrainExcusedAbsentHeaderNames(ctx context.Context, testID string) ([]models.ExcusedAbsentHeader, error)
 }
 
 // BackgroundRulesReader is an optional extension of the instrumentation a
@@ -4621,7 +4864,7 @@ func filterConfigMocksMappingMode(_ context.Context, logger *zap.Logger, m []*mo
 		if p.Version != "api.keploy.io/v1beta1" && p.Version != "api.keploy.io/v1beta2" {
 			isNonKeploy = true
 		}
-		p.TestModeInfo.IsFiltered = mapping[p.Name]
+		p.TestModeInfo.IsFiltered = mapping[p.Name] || p.TestModeInfo.IsSessionMapped
 		pool = append(pool, p)
 	}
 	if isNonKeploy {

@@ -767,7 +767,7 @@ while [ "$grew" -eq 1 ]; do
 done
 # The builds run beside it and publish nothing; every other job waits for it.
 for j in "${rel_jobs[@]}"; do
-  case "$j" in integrations-tests | build-linux | build-darwin | build-windows) continue ;; esac
+  case "$j" in integrations-tests | build-linux | build-darwin) continue ;; esac
   case "$gated" in *" $j "*) ;; *) problem "$j does not wait for integrations-tests" ;; esac
 done
 for j in release build-docker; do

@@ -27,6 +27,12 @@ type OutsideTestMiss struct {
 	Count int `json:"count" yaml:"count"`
 	// NextStep is what to do about it, in keploy's words.
 	NextStep string `json:"nextStep" yaml:"next_step"`
+	// ClosestMock names the closest recorded mock when the matcher found one.
+	ClosestMock string `json:"closestMock,omitempty" yaml:"closest_mock,omitempty"`
+	// FieldDiffs carries value-free closest-mock field differences (Path and
+	// Kind only, with body paths collapsed to "body" so no customer value
+	// ever enters the report).
+	FieldDiffs []MockFieldDiff `json:"fieldDiffs,omitempty" yaml:"field_diffs,omitempty"`
 }
 
 // When an outside-test miss was made (OutsideTestMiss.When).
@@ -67,6 +73,31 @@ const (
 		"if this is expected asynchronous background traffic, classify it with a workerMockRule or drain it before the earlier request responds"
 )
 
+// outsideTestMissKey is the comparable deduplication key for OutsideTestMissesOf.
+type outsideTestMissKey struct {
+	protocol    string
+	call        string
+	pathTag     string
+	destination string
+	when        string
+	nextStep    string
+}
+
+func sanitizeOutsideFieldDiffs(diffs []MockFieldDiff) []MockFieldDiff {
+	if len(diffs) == 0 {
+		return nil
+	}
+	out := make([]MockFieldDiff, 0, len(diffs))
+	for _, d := range diffs {
+		path := d.Path
+		if strings.HasPrefix(path, "body.") || strings.HasPrefix(path, "body[") {
+			path = "body"
+		}
+		out = append(out, MockFieldDiff{Path: path, Kind: d.Kind})
+	}
+	return out
+}
+
 // OutsideTestMissesOf is calls, the misses a test set's application made
 // outside every test that fail nothing, as the set's report names them
 // (OutsideTestMiss): each call once, in the order first made, with how many
@@ -75,17 +106,21 @@ const (
 // out. nil for none.
 func OutsideTestMissesOf(calls []UnmatchedCall) []OutsideTestMiss {
 	var out []OutsideTestMiss
-	at := map[OutsideTestMiss]int{}
+	at := map[outsideTestMissKey]int{}
 	for _, c := range calls {
 		if c.Answer != "" || c.MatchPhase == MatchPhaseNoRequest {
 			continue
 		}
-		m := outsideTestMissOf(c)
-		if i, ok := at[m]; ok {
+		m, key := outsideTestMissOf(c)
+		if i, ok := at[key]; ok {
 			out[i].Count++
+			if out[i].ClosestMock == "" && len(out[i].FieldDiffs) == 0 && (m.ClosestMock != "" || len(m.FieldDiffs) > 0) {
+				out[i].ClosestMock = m.ClosestMock
+				out[i].FieldDiffs = m.FieldDiffs
+			}
 			continue
 		}
-		at[m] = len(out)
+		at[key] = len(out)
 		m.Count = 1
 		out = append(out, m)
 	}
@@ -111,8 +146,15 @@ func OutsideTestNextStep(c UnmatchedCall) string {
 }
 
 // outsideTestMissOf is c as OutsideTestMissesOf names it, with no count.
-func outsideTestMissOf(c UnmatchedCall) OutsideTestMiss {
-	m := OutsideTestMiss{Protocol: c.Protocol, When: OutsideAfterLastTest, NextStep: OutsideTestNextStep(c)}
+func outsideTestMissOf(c UnmatchedCall) (OutsideTestMiss, outsideTestMissKey) {
+	diffs := sanitizeOutsideFieldDiffs(c.FieldDiffs)
+	m := OutsideTestMiss{
+		Protocol:    c.Protocol,
+		When:        OutsideAfterLastTest,
+		NextStep:    OutsideTestNextStep(c),
+		ClosestMock: c.ClosestMock,
+		FieldDiffs:  diffs,
+	}
 	switch {
 	case c.BeforeSet:
 		m.When = OutsideBeforeFirstTest
@@ -134,10 +176,24 @@ func outsideTestMissOf(c UnmatchedCall) OutsideTestMiss {
 		name = strings.TrimSpace(name)
 		m.Call = strings.TrimSpace(qtype + " " + HostShape(name))
 		m.Destination = TaggedHostLogName(name, c.HostTag)
-		return m
+		return m, outsideTestMissKey{
+			protocol:    m.Protocol,
+			call:        m.Call,
+			pathTag:     m.PathTag,
+			destination: m.Destination,
+			when:        m.When,
+			nextStep:    m.NextStep,
+		}
 	}
 	m.Call = UnmatchedCallLogShape(c)
 	m.PathTag = c.PathTag
 	m.Destination = TaggedHostLogName(c.Destination, c.HostTag)
-	return m
+	return m, outsideTestMissKey{
+		protocol:    m.Protocol,
+		call:        m.Call,
+		pathTag:     m.PathTag,
+		destination: m.Destination,
+		when:        m.When,
+		nextStep:    m.NextStep,
+	}
 }

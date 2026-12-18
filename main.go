@@ -26,6 +26,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/utils"
+	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.keploy.io/server/v3/utils/log"
 	"go.uber.org/zap"
 
@@ -150,11 +151,21 @@ func start(ctx context.Context) {
 	// Start pprof HTTP server for live profiling if PPROF_PORT is set
 	if pprofPort := os.Getenv("PPROF_PORT"); pprofPort != "" {
 		go func() {
-			addr := "localhost:" + pprofPort
-			logger.Info("pprof server starting", zap.String("addr", addr))
-			if err := http.ListenAndServe(addr, nil); err != nil {
+			p, err := strconv.ParseUint(pprofPort, 10, 16)
+			if err != nil || p == 0 {
+				logger.Error("pprof server failed; PPROF_PORT must be a valid port in 1..65535",
+					zap.String("port", pprofPort), zap.Error(err))
+				return
+			}
+			ln, err := bindaddr.ListenTCP(context.Background(), bindaddr.Loopback4(), uint16(p))
+			if err != nil {
 				logger.Error("pprof server failed; check that PPROF_PORT is a valid port and not already in use, or unset the env var to disable",
 					zap.String("port", pprofPort), zap.Error(err))
+				return
+			}
+			logger.Info("pprof server starting", zap.String("addr", ln.Addr().String()))
+			if err := http.Serve(ln, nil); err != nil {
+				logger.Error("pprof server failed", zap.String("port", pprofPort), zap.Error(err))
 			}
 		}()
 	}
@@ -382,9 +393,11 @@ func writesKeployFolder(root *cobra.Command, args []string) bool {
 // asked for it on its own command line (args): --debug (the CLI forwards its
 // own --debug to the agent), or --debug-file. Nothing left in the folder
 // asks for it: a run after a --debug run writes no debug file unless it asks
-// too. Before opening the file, it adds the file's basename (unanchored, so
-// per-test-set copies at every depth are ignored too) to the folder's
-// .gitignore: a folder whose .gitignore cannot be written gets no debug file.
+// too. Before opening the file, it adds escaped, anchored entries for the
+// file's basename (/<base> and /*/<base>, covering the origin file and
+// single-segment per-test-set rotated copies without over-matching deeper
+// subtrees) to the folder's .gitignore: a folder whose .gitignore cannot be
+// written gets no debug file.
 //
 // All errors are non-fatal — if the file can't be opened (read-only mount,
 // permission, etc.), the process continues with the original logger.
@@ -397,8 +410,8 @@ func maybeAttachDebugFileSink(logger *zap.Logger, args []string) (*os.File, *log
 		return nil, nil
 	}
 	dir, name := filepath.Dir(path), filepath.Base(path)
-	// Ignored at every depth (no leading slash): the per-test-set copies too.
-	if err := utils.AddToGitIgnore(logger, dir, name); err != nil {
+	// Anchored to <dir>/<base> and <dir>/<scope>/<base>, with metacharacters escaped.
+	if err := utils.AddDebugFileToGitIgnore(logger, dir, name); err != nil {
 		logger.Warn("KEPLOY_DEBUG_FILE set, but its folder's .gitignore could not be made to ignore it; continuing without the debug file, which would land in a folder users commit",
 			zap.Error(err))
 		return nil, nil

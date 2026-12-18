@@ -49,6 +49,27 @@ type ClockRunTaker interface {
 	TakeClockRun(ctx context.Context, run string) error
 }
 
+// SimulateReanchorHook is an optional AgentHooks capability: ReanchorSimulate
+// re-anchors the app's clock for the same in-flight test case immediately
+// before its request is written when the gap since BeforeSimulate exceeded a
+// small bound. It returns reanchored=true only when the clock was actually
+// moved; an intentional refusal (e.g. gaveUp, opt-out, already ended) returns
+// (false, nil) so the route answers {"reanchored":false} and the CLI preserves
+// the original freeze-to-send lag origin. Hooks that do not implement it answer
+// /hooks/before-simulate with Reanchor=true as 501 Not Implemented rather than
+// re-running BeforeSimulate.
+type SimulateReanchorHook interface {
+	ReanchorSimulate(ctx context.Context, t time.Time, testSetID string, tcName string) (reanchored bool, err error)
+}
+
+// AfterSimulateLagHook is an optional AgentHooks capability:
+// AfterSimulateWithLag runs AfterSimulate while also reporting the measured
+// real elapsed lag between the final clock set and the request write so time
+// freeze diagnostics can include send-window stalls alongside start clamps.
+type AfterSimulateLagHook interface {
+	AfterSimulateWithLag(ctx context.Context, testSetID string, tcName string, sendLag time.Duration) error
+}
+
 // AppClockReader is an optional AgentHooks capability: AppClock is the
 // instant the app's clock showed at the real instant real, as the hooks moved
 // it (the enterprise time-freeze), false where they cannot tell. The agent

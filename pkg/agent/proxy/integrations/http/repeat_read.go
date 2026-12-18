@@ -17,23 +17,28 @@ import (
 // value excuses none, so a proof made without the set's noise is never wider
 // than the matcher.
 type RepeatReadNoise struct {
-	// whole are the header names the matcher never compares; pats, by
-	// lowercased name, the headers it compares unless the recorded and the
-	// live value each match one (splitHeaderNoise).
-	whole map[string]bool
-	pats  map[string][]*regexp.Regexp
+	// whole are the header names the matcher never compares; valueOnly are
+	// the headers whose presence is compared while rotated values are ignored;
+	// pats, by lowercased name, the headers it compares unless the recorded
+	// and the live value each match one (splitHeaderNoise).
+	whole     map[string]bool
+	valueOnly map[string]bool
+	pats      map[string][]*regexp.Regexp
 }
 
 // NewRepeatReadNoise is the header noise the strict matcher compares a set's
 // calls with under opts, which a replay hands its agent for the set
 // (NewRequestNoise): keploy.yml's header noise, and the static list
-// (models.ProvenFlakyHeaderNoise) unless the run turns it off
+// (models.ProvenFlakyPresenceExcusedHeaderNoise plus value-only
+// models.ProvenFlakyValueOnlyHeaderNoise) unless the run turns it off
 // (test.disableAutoHeaderNoise). Only opts' NoiseConfig and
 // DisableAutoHeaderNoise are read. A pattern that does not compile excuses no
 // value, as in the matcher.
 func NewRepeatReadNoise(opts models.OutgoingOptions) RepeatReadNoise {
-	whole, pats := splitHeaderNoise(zap.NewNop(), requestHeaderNoise(opts, models.ProvenFlakyHeaderNoise()))
-	return RepeatReadNoise{whole: whole, pats: pats}
+	headerNoise := requestHeaderNoise(opts, models.ProvenFlakyPresenceExcusedHeaderNoise())
+	whole, pats := splitHeaderNoise(zap.NewNop(), headerNoise)
+	valueOnly := requestHeaderValueOnlyNoise(opts, headerNoise, models.ProvenFlakyValueOnlyHeaderNoise())
+	return RepeatReadNoise{whole: whole, valueOnly: valueOnly, pats: pats}
 }
 
 // RepeatReadOf is m as one recording of a repeated read: recordings of one
@@ -92,6 +97,9 @@ func RepeatReadOf(m *models.Mock, n RepeatReadNoise) (call, answer string, ok bo
 				qh = append(qh, lk+" (within keploy.yml's patterns)")
 				continue
 			}
+		} else if n.valueOnly[lk] {
+			qh = append(qh, lk+" (value ignored)")
+			continue
 		} else if learned.learnedNoiseAt("header."+lk, "") {
 			qh = append(qh, lk+" (learned)")
 			continue

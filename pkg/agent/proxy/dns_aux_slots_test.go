@@ -299,9 +299,9 @@ func holdTCPWithFreeUDP4(t *testing.T) uint32 {
 		}
 	}()
 	for i := 0; i < 32; i++ {
-		ln, err := net.Listen("tcp", ":0")
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
-			t.Fatalf("listen tcp :0: %v", err)
+			t.Fatalf("listen tcp4 127.0.0.1:0: %v", err)
 		}
 		port := uint32(ln.Addr().(*net.TCPAddr).Port)
 		pc, err := net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", port))

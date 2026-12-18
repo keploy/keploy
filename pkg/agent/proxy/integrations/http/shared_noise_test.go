@@ -243,6 +243,9 @@ func noiseDiff(got, want RequestNoise) string {
 			}
 		}
 	}
+	if !reflect.DeepEqual(got.HeaderValueOnly, want.HeaderValueOnly) {
+		d = append(d, fmt.Sprintf("headerValueOnly noise %v, want %v", got.HeaderValueOnly, want.HeaderValueOnly))
+	}
 	if !reflect.DeepEqual(got.URL, want.URL) {
 		d = append(d, fmt.Sprintf("url noise %q, want %q", got.URL, want.URL))
 	}

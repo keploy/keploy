@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/token"
 
@@ -417,8 +418,10 @@ func (a *AgentClient) SendFilterWithAck(ctx context.Context, params models.MockF
 		return pkg.FilterAck{}, err
 	}
 	return pkg.FilterAck{
-		TestRequestRead:         header.Get(models.TestRequestReadHeader) == models.TestRequestRead,
-		AbsentPropagatedApplied: header.Get(models.AbsentPropagatedHeadersAckHeader) == models.AbsentPropagatedHeadersAckApplied,
+		TestRequestRead:          header.Get(models.TestRequestReadHeader) == models.TestRequestRead,
+		AbsentPropagatedApplied:  header.Get(models.AbsentPropagatedHeadersAckHeader) == models.AbsentPropagatedHeadersAckApplied,
+		AbsentHeaderNames:        header.Get(models.AbsentHeaderNamesAckHeader) == models.AbsentHeaderNamesAckV1,
+		TolerateAbsentHeaderKeys: header.Get(models.TolerateAbsentHeaderKeysAckHeader) == models.TolerateAbsentHeaderKeysAckV1,
 	}, nil
 }
 
@@ -1565,11 +1568,83 @@ func (a *AgentClient) BeforeSimulate(ctx context.Context, timestamp *time.Time, 
 	})
 }
 
+// BeforeSimulateReanchor asks the agent to re-anchor the clock for the same
+// in-flight test case immediately before request write. Returns (true, nil)
+// only when the agent answers 200 OK with {"reanchored":true}; refusals
+// (204, 200 {"reanchored":false}, or a bare 200 without JSON) fail closed to
+// (false, nil) so callers keep the original freeze-to-send lag origin.
+func (a *AgentClient) BeforeSimulateReanchor(ctx context.Context, timestamp *time.Time, testSetID string, tcName string) (bool, error) {
+	if timestamp == nil || timestamp.IsZero() || a.conf.AgentURI() == "" {
+		return false, nil
+	}
+	body, err := json.Marshal(models.BeforeSimulateRequest{
+		TimeStamp:    *timestamp,
+		TestSetID:    testSetID,
+		TestCaseName: tcName,
+		Reanchor:     true,
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to marshal payload: %w", err)
+	}
+	const endpoint = "/hooks/before-simulate"
+	hctx, stop := a.whileAgentRuns(ctx)
+	defer stop()
+	req, err := newAgentRequest(hctx, http.MethodPost, a.conf.AgentURI()+endpoint, bytes.NewReader(body))
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := doAgent(&a.client, req)
+	if err != nil {
+		if errors.Is(context.Cause(hctx), errAgentExited) {
+			return false, fmt.Errorf("%w before it answered %s", errAgentExited, endpoint)
+		}
+		if ctx.Err() != nil {
+			return false, fmt.Errorf("stopped waiting for keploy's agent to answer %s: %w", endpoint, context.Cause(ctx))
+		}
+		return false, fmt.Errorf("keploy's agent did not answer %s: %w", endpoint, err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode == http.StatusNoContent {
+		return false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		if b := strings.TrimSpace(string(respBody)); b != "" {
+			return false, fmt.Errorf("agent hook failed: %d: %s", resp.StatusCode, b)
+		}
+		return false, fmt.Errorf("agent hook failed: %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return false, nil
+	}
+	var res models.BeforeSimulateResponse
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return false, nil
+	}
+	return res.Reanchored, nil
+}
+
 func (a *AgentClient) AfterSimulate(ctx context.Context, tcName string, testSetID string) error {
 	return a.callHook(ctx, "/hooks/after-simulate", models.AfterSimulateRequest{
 		TestSetID:    testSetID,
 		TestCaseName: tcName,
 	})
+}
+
+func (a *AgentClient) AfterSimulateWithLag(ctx context.Context, tcName string, testSetID string, sendLag time.Duration) error {
+	req := models.AfterSimulateRequest{
+		TestSetID:    testSetID,
+		TestCaseName: tcName,
+	}
+	if sendLag > 0 {
+		req.SendLagNS = sendLag.Nanoseconds()
+	}
+	return a.callHook(ctx, "/hooks/after-simulate", req)
 }
 
 func (a *AgentClient) BeforeTestRun(ctx context.Context, testRunID string) error {
@@ -2616,6 +2691,9 @@ type lossesAnswer struct {
 // getCaptureLossesAndAgent is GetCaptureLossesAndAgent's exchange, unbounded.
 func (a *AgentClient) getCaptureLossesAndAgent(ctx context.Context) (models.CaptureLosses, string, error) {
 	url := fmt.Sprintf("%s/capturelosses", a.conf.AgentURI())
+	if coreAgent.IsFinalCaptureLossRead(ctx) {
+		url += "?" + coreAgent.FinalCaptureLossReadQuery + "=1"
+	}
 	req, err := newAgentRequest(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to create request: %w", err)
@@ -2657,6 +2735,9 @@ func (a *AgentClient) GetUnchargedCaptureLosses(ctx context.Context) (models.Cap
 // unbounded.
 func (a *AgentClient) getUnchargedCaptureLosses(ctx context.Context) (models.CaptureLosses, error) {
 	url := fmt.Sprintf("%s/capturelosses/uncharged", a.conf.AgentURI())
+	if coreAgent.IsFinalCaptureLossRead(ctx) {
+		url += "?" + coreAgent.FinalCaptureLossReadQuery + "=1"
+	}
 	req, err := newAgentRequest(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
@@ -3148,9 +3229,8 @@ func (a *AgentClient) nativeAgentArgs(opts models.SetupOptions) ([]string, error
 	// The proven model's staging switch: sudo drops KEPLOY_PROVEN on the way to
 	// the agent, so it travels as a flag.
 	args = append(args, provenswitch.AgentArgs()...)
-	// Whether the run is keploy's own (KEPLOY_INTERNAL, a CI run of a keploy/
-	// repository), which sudo drops too, so the agent's telemetry is not
-	// counted as a user's.
+	// Forward explicit KEPLOY_INTERNAL across sudo as a flag without computing
+	// any client-side CI or build verdict (telemetry.AgentArgs).
 	args = append(args, telemetry.AgentArgs()...)
 	// And the Docker endpoint the tests' containers run on, which sudo drops
 	// too, so the agent can name container destinations (containerkey).
@@ -4173,35 +4253,90 @@ func relaxPerfEventParanoid() error {
 	return err
 }
 
-// fetchAgentCA retrieves the running agent's MITM CA public certificate over the
-// token-authenticated control-plane API. a.client already carries the bearer
-// token, so this inherits the same guard as every other control-plane call. The
-// returned bytes are a PEM certificate — public material, never the private key.
-func (a *AgentClient) fetchAgentCA(ctx context.Context) ([]byte, error) {
+// errAgentNoCARecord is returned by fetchAgentCA when the agent explicitly
+// signals (204 No Content + X-Keploy-No-CA: 1) that no-CA in-process TLS
+// recording is active and no MITM CA exists for this run.
+var errAgentNoCARecord = errors.New("agent is running in no-CA record mode")
+
+// shouldSkipClientCASetup reports whether the native client may skip
+// SetupCaCertEnv. Only true when the agent explicitly signalled no-CA record
+// mode AND the client is running in MODE_RECORD (never in replay/test mode).
+func shouldSkipClientCASetup(caErr error, mode models.Mode) bool {
+	return errors.Is(caErr, errAgentNoCARecord) && mode == models.MODE_RECORD
+}
+
+// setupCaCertEnvWithOptionsFn is a package-private seam for unit tests to
+// observe CAEnvOptions passed by setupClientCAEnv without mutating process env.
+var setupCaCertEnvWithOptionsFn = ptls.SetupCaCertEnvWithOptions
+
+// setupClientCAEnv fetches the running agent's public MITM CA certificate and
+// configures the native client's per-run CA environment. Both no-CA skip and
+// Java truststore skip are strictly gated to MODE_RECORD so replay mode never
+// omits truststore setup.
+func (a *AgentClient) setupClientCAEnv(ctx context.Context, mode models.Mode) error {
+	certPEM, skipJavaTrustStore, caErr := a.fetchAgentCAWithFlags(ctx)
+	if shouldSkipClientCASetup(caErr, mode) {
+		a.logger.Debug("agent is running in no-CA record mode; skipping MITM CA truststore setup")
+		return nil
+	}
+	if caErr != nil {
+		utils.LogError(a.logger, caErr, "failed to fetch the agent's CA certificate; the app would not trust keploy's MITM leaves",
+			zap.String("next_step", "ensure the agent started cleanly (check the agent log for a SetupCA error) and retry"))
+		return caErr
+	}
+	caOpts := ptls.CAEnvOptions{
+		SkipJavaTrustStore: shouldSkipJavaTrustStore(skipJavaTrustStore, mode),
+	}
+	if err := setupCaCertEnvWithOptionsFn(ctx, a.logger, certPEM, caOpts); err != nil {
+		utils.LogError(a.logger, err, "failed to set TLS environment")
+		return err
+	}
+	return nil
+}
+
+// shouldSkipJavaTrustStore reports whether the native client may omit creating
+// a per-run Java JKS truststore and modifying JAVA_TOOL_OPTIONS. Only true
+// when the agent explicitly sent X-Keploy-Skip-Java-TrustStore: 1 AND the
+// client is running in MODE_RECORD (never in replay/test mode).
+func shouldSkipJavaTrustStore(skipHeader bool, mode models.Mode) bool {
+	return skipHeader && mode == models.MODE_RECORD
+}
+
+// fetchAgentCAWithFlags retrieves the running agent's MITM CA public
+// certificate over the token-authenticated control-plane API, along with
+// whether the agent asked to skip per-run Java truststore setup. a.client
+// already carries the bearer token, so this inherits the same guard as every
+// other control-plane call. The returned bytes are a PEM certificate — public
+// material, never the private key.
+func (a *AgentClient) fetchAgentCAWithFlags(ctx context.Context) ([]byte, bool, error) {
 	url := fmt.Sprintf("%s/ca", a.conf.AgentURI())
 	req, err := newAgentRequest(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build CA request: %w", err)
+		return nil, false, fmt.Errorf("failed to build CA request: %w", err)
 	}
 	res, err := doAgent(&a.client, req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to request the agent CA: %w", err)
+		return nil, false, fmt.Errorf("failed to request the agent CA: %w", err)
 	}
 	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode == http.StatusNoContent && res.Header.Get(models.AgentNoCAHeader) == "1" {
+		return nil, false, errAgentNoCARecord
+	}
 	if res.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
-		return nil, fmt.Errorf("agent returned %d fetching the CA: %s", res.StatusCode, strings.TrimSpace(string(body)))
+		return nil, false, fmt.Errorf("agent returned %d fetching the CA: %s", res.StatusCode, strings.TrimSpace(string(body)))
 	}
+	skipJava := res.Header.Get(models.AgentSkipJavaTrustStoreHeader) == "1"
 	// Cap the read: a CA PEM is a few KB; a megabyte ceiling is generous and
 	// bounds a misbehaving endpoint.
 	certPEM, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read the agent CA: %w", err)
+		return nil, false, fmt.Errorf("failed to read the agent CA: %w", err)
 	}
 	if len(certPEM) == 0 {
-		return nil, fmt.Errorf("agent returned an empty CA certificate")
+		return nil, false, fmt.Errorf("agent returned an empty CA certificate")
 	}
-	return certPEM, nil
+	return certPEM, skipJava, nil
 }
 
 // runFlagsOf takes the app's published ports, networks and host entries out
@@ -4557,16 +4692,7 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 	// write host files no app reads — so it is skipped there. The files are
 	// removed when ctx, the run, ends.
 	if !isDockerCmd && opts.CommandType != string(utils.DockerCompose) {
-		certPEM, caErr := a.fetchAgentCA(ctx)
-		if caErr != nil {
-			utils.LogError(a.logger, caErr, "failed to fetch the agent's CA certificate; the app would not trust keploy's MITM leaves",
-				zap.String("next_step", "ensure the agent started cleanly (check the agent log for a SetupCA error) and retry"))
-			return caErr
-		}
-		// TODO : Proxy or TLS should not be imported in the agent
-		// This is done because to set env variable for TLS
-		if err = ptls.SetupCaCertEnv(ctx, a.logger, certPEM); err != nil {
-			utils.LogError(a.logger, err, "failed to set TLS environment")
+		if err = a.setupClientCAEnv(ctx, opts.Mode); err != nil {
 			return err
 		}
 	}
@@ -4585,10 +4711,12 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 
 // mockAgentHost returns the loopback host to pair with the agent HTTP port.
 // In native mode the agent binds strictly to IPv4 loopback (127.0.0.1:%d, see
-// agentBindAddr in pkg/agent/routes/server.go); exporting "localhost" causes
+// agentBindAddrs in pkg/agent/routes/server.go); exporting "localhost" causes
 // dual-stack clients such as Python on Windows to attempt ::1 first and stall
 // ~2s per request waiting for the IPv6 connection timeout. Docker and compose
-// modes bind :%d inside the container and keep "localhost".
+// modes bind 127.0.0.1 plus UP container interface IPs inside the container
+// (published to 127.0.0.1 on the host) and keep "localhost" for compatibility
+// with existing docker/compose callers.
 func mockAgentHost(isDocker bool) string {
 	if isDocker {
 		return "localhost"
@@ -4601,8 +4729,9 @@ func mockAgentHost(isDocker bool) string {
 // plugin / glue-code can mark per-test boundaries
 // (POST {KEPLOY_MOCK_AGENT}/agent/scope/begin|end). The child inherits this
 // process's environment. Native mode binds 127.0.0.1:<agentPort> so it exports
-// http://127.0.0.1:<agentPort> directly; docker-run and docker-compose bind
-// :<agentPort> and keep http://localhost:<agentPort>. Harmless when unused.
+// http://127.0.0.1:<agentPort> directly; docker-run and docker-compose keep
+// http://localhost:<agentPort> for host-side published port compatibility.
+// Harmless when unused.
 //
 // Nothing at all outside mock mode: there the wrapped command is the
 // application under test, and it is handed nothing.
@@ -7363,6 +7492,37 @@ func (a *AgentClient) TestVariables(ctx context.Context) ([]models.VariableBindi
 		return nil, err
 	}
 	return out.Variables, nil
+}
+
+// DrainExcusedAbsentHeaderNames drains the absent-header-name excusals
+// attributed to testID on the agent (GET /agent/excusedabsentheaders?test=...).
+// An older agent returning 404 is treated as empty with no error.
+func (a *AgentClient) DrainExcusedAbsentHeaderNames(ctx context.Context, testID string) ([]models.ExcusedAbsentHeader, error) {
+	if a.conf.AgentURI() == "" {
+		return nil, nil
+	}
+	u := a.conf.AgentURI() + "/excusedabsentheaders?test=" + neturl.QueryEscape(testID)
+	req, err := newAgentRequest(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := doAgent(&a.client, req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if res.StatusCode != http.StatusOK {
+		rawBody, _ := readAgentBody(res)
+		return nil, agentRespErr("drain excused absent header names", res, rawBody)
+	}
+	var out models.ExcusedAbsentHeadersResp
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out.Headers, nil
 }
 
 // startWithConsoleTee starts an agent's cmd through start, its output going

@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-chi/render"
 
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -82,8 +83,13 @@ func (a *Agent) HandleDrainCaptureLosses(w http.ResponseWriter, r *http.Request)
 
 // HandleUnchargedCaptureLosses answers GET /agent/capturelosses/uncharged:
 // what the agent could not capture since the run began that no test's end
-// charged, by kind (what was lost after the last test ended). 501 from an
-// agent that cannot count, as HandleCaptureLosses.
+// charged, by kind (what was lost after the last test ended). When the query
+// sets final=1 (coreAgent.FinalCaptureLossReadQuery), the request context is
+// marked with coreAgent.WithFinalCaptureLossRead so a drainer may run a
+// bounded barrier and add named losses to the returned counts; drainers must
+// tolerate a repeated GET because net/http can replay an idempotent GET on a
+// reused connection. 501 from an agent that cannot count, as
+// HandleCaptureLosses.
 func (a *Agent) HandleUnchargedCaptureLosses(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	s, ok := a.svc.(unchargedLossReader)
@@ -92,7 +98,11 @@ func (a *Agent) HandleUnchargedCaptureLosses(w http.ResponseWriter, r *http.Requ
 		render.JSON(w, r, map[string]string{"error": models.ErrCaptureLossesUnsupported.Error()})
 		return
 	}
-	losses, err := s.UnchargedCaptureLosses(r.Context())
+	ctx := r.Context()
+	if r.URL.Query().Get(coreAgent.FinalCaptureLossReadQuery) == "1" {
+		ctx = coreAgent.WithFinalCaptureLossRead(ctx)
+	}
+	losses, err := s.UnchargedCaptureLosses(ctx)
 	switch {
 	case errors.Is(err, models.ErrCaptureLossesUnsupported):
 		render.Status(r, http.StatusNotImplemented)
@@ -112,10 +122,13 @@ func (a *Agent) HandleUnchargedCaptureLosses(w http.ResponseWriter, r *http.Requ
 
 // HandleCaptureLosses answers GET /agent/capturelosses: the calls the agent
 // intercepted and could not record or mock, and the processes it could not
-// track, by kind, each counted since it started. Safe to poll; it takes
-// nothing away. An agent that cannot count answers 501, never 200 with
-// nothing: a caller fails a test on a loss, and must tell "none" from
-// "cannot say".
+// track, by kind, each counted since it started. Mid-run reads take nothing
+// away and are safe to poll. When the query sets final=1
+// (coreAgent.FinalCaptureLossReadQuery), a drainer may run a bounded barrier
+// and add named losses to its counts; drainers must tolerate a repeated GET
+// because net/http can replay an idempotent GET on a reused connection. An
+// agent that cannot count answers 501, never 200 with nothing: a caller fails
+// a test on a loss, and must tell "none" from "cannot say".
 func (a *Agent) HandleCaptureLosses(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	s, ok := a.svc.(captureLossReader)
@@ -124,7 +137,11 @@ func (a *Agent) HandleCaptureLosses(w http.ResponseWriter, r *http.Request) {
 		render.JSON(w, r, map[string]string{"error": models.ErrCaptureLossesUnsupported.Error()})
 		return
 	}
-	losses, err := s.CaptureLosses(r.Context())
+	ctx := r.Context()
+	if r.URL.Query().Get(coreAgent.FinalCaptureLossReadQuery) == "1" {
+		ctx = coreAgent.WithFinalCaptureLossRead(ctx)
+	}
+	losses, err := s.CaptureLosses(ctx)
 	switch {
 	case errors.Is(err, models.ErrCaptureLossesUnsupported):
 		render.Status(r, http.StatusNotImplemented)

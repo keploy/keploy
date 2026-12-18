@@ -13,6 +13,14 @@
 //	                  "fixed", as an option that became held does
 //	GET /seen?q=Q     {"lastSeen": {id: now}} for two ids, and for a third
 //	                  id when LABEL is not "fixed"
+//	GET /rooms        {"rooms": [{"name": "room 1", "no": 1, "stamp":
+//	                  "r1-STAMP"}, {"name": "room 2", "no": 2, "stamp":
+//	                  "r2-STAMP"}]}, a list
+//	                  whose items each hold a stamp (STAMP, from the
+//	                  environment, "s0" when unset: no time, so keploy
+//	                  record writes no noise for it), in the other order
+//	                  when ROOMS is "reversed", and with room 2 named
+//	                  "room 9" too when it is "renamed"
 //
 // The option ids are UUIDs derived from the query, so they are the same on
 // every call of one request, as a mocked upstream serves them back at replay.
@@ -75,6 +83,27 @@ func main() {
 			seen[optionID(q, 2)] = now
 		}
 		answer(w, map[string]interface{}{"query": q, "lastSeen": seen})
+	})
+	stamp := os.Getenv("STAMP")
+	if stamp == "" {
+		stamp = "s0"
+	}
+	http.HandleFunc("/rooms", func(w http.ResponseWriter, r *http.Request) {
+		rooms := []interface{}{
+			map[string]interface{}{"name": "room 1", "no": 1, "stamp": "r1-" + stamp},
+			map[string]interface{}{"name": "room 2", "no": 2, "stamp": "r2-" + stamp},
+		}
+		switch os.Getenv("ROOMS") {
+		case "renamed":
+			// One room renamed, its number and the other room as they
+			// were: one paired item's field drifted. keploy test fails it;
+			// the learner learns it (keploy/enterprise#4091).
+			rooms[1].(map[string]interface{})["name"] = "room 9"
+			fallthrough
+		case "reversed":
+			rooms[0], rooms[1] = rooms[1], rooms[0]
+		}
+		answer(w, map[string]interface{}{"rooms": rooms})
 	})
 	version := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Build", label)

@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,9 +34,9 @@ const caCNPrefix = "Keploy MITM CA "
 // It replaces the committed, //go:embed-ed static CA (asset/ca.crt +
 // asset/ca.key) whose private key was a public shared secret: anyone with the
 // repo could mint leaves every keploy install trusted. The signing key now
-// lives here, in the agent's memory. Only the per-pod (Kubernetes) and
-// per-user (Windows) storage backends persist it to disk, and never into a
-// location the application container can read (see castore.go).
+// lives here, in the agent's memory. Only the per-pod (Kubernetes) storage
+// backend persists it to disk, and never into a location the application
+// container can read (see castore.go).
 type caState struct {
 	certPEM []byte            // PEM of the CA certificate (public, safe to hand to the client)
 	keyPEM  []byte            // PEM of the CA private key (secret; persisted only by fileStore)
@@ -117,17 +118,27 @@ func activeCADER() []byte {
 	return nil
 }
 
+// windowsCAValidity caps the forward lifetime of an ephemeral Windows run CA.
+// NotBefore remains 20 years in the past so enterprise frozen-clock replays of
+// older recordings still validate, while NotAfter is bounded to 24 hours so an
+// ephemeral CA can never become a long-lived anchor.
+const windowsCAValidity = 24 * time.Hour
+
 // generateRunCA mints a fresh, self-signed MITM CA for one run.
 //
 // ECDSA P-256 matches the leaf key type mintLeaf mints (CertForClient) and the
-// retired static CA, so nothing downstream has to learn a new algorithm. The
-// validity window is deliberately wide — NotBefore 20 years in the past,
-// NotAfter 10 years ahead — because enterprise time-freezing replays past
-// recordings against a frozen clock and signs leaves with
-// NotBefore = recordTime − 1 year (CertForClient). The CA must be valid at that
-// frozen instant, and 20 years covers every realistic recording age while a
-// fresh key per run means the long window is not a security liability.
+// retired static CA, so nothing downstream has to learn a new algorithm.
+// NotBefore is deliberately 20 years in the past because enterprise
+// time-freezing replays past recordings against a frozen clock and signs leaves
+// with NotBefore = recordTime − 1 year (CertForClient); the CA must be valid at
+// that frozen instant. On Windows, the CA is strictly per-run in memory and is
+// additionally constrained to TLS server authentication (ExtKeyUsageServerAuth)
+// with a short 24-hour NotAfter lifetime cap (and MaxPathLen 0).
 func generateRunCA() (*caState, error) {
+	return generateRunCAForOS(runtime.GOOS)
+}
+
+func generateRunCAForOS(goos string) (*caState, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate CA private key: %w", err)
@@ -145,12 +156,19 @@ func generateRunCA() (*caState, error) {
 	runID := hex.EncodeToString(idBytes)
 
 	now := time.Now()
+	notAfter := now.AddDate(10, 0, 0)
+	var extKeyUsage []x509.ExtKeyUsage
+	if goos == "windows" {
+		notAfter = now.Add(windowsCAValidity)
+		extKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: caCNPrefix + runID},
 		NotBefore:             now.AddDate(-20, 0, 0),
-		NotAfter:              now.AddDate(10, 0, 0),
+		NotAfter:              notAfter,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		ExtKeyUsage:           extKeyUsage,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 		MaxPathLen:            0,

@@ -273,3 +273,87 @@ func TestLifetimeUnderCountsNoLegacyKindFallback(t *testing.T) {
 		t.Fatalf("DeriveLifetime counted %d legacy-fallback fires, want 2", got)
 	}
 }
+
+func TestSessionCallRule_ExactPath(t *testing.T) {
+	t.Cleanup(func() { SetSessionCalls(nil) })
+
+	// Problem rejects setting both path and pathPrefix, accepts path alone;
+	// a conflicting rule must also fail closed and match no call.
+	if got := (SessionCallRule{Host: "vault:8200", Method: "GET", Path: "/v1/secret/metadata/tokens"}).Problem(); got != "" {
+		t.Fatalf("valid Path rule reported problem: %q", got)
+	}
+	conflict := SessionCallRule{Host: "vault:8200", Method: "GET", Path: "/v1/a", PathPrefix: "/v1/b"}
+	if got := conflict.Problem(); got == "" {
+		t.Fatal("rule with both Path and PathPrefix reported no problem")
+	}
+	SetSessionCalls([]SessionCallRule{conflict})
+	if covered, named := SessionCallDeclared("GET", "vault:8200", "/v1/a"); covered || named {
+		t.Fatalf("conflicting Path+PathPrefix rule matched: covered=%v named=%v; want false, false", covered, named)
+	}
+	conflictMock := statedHTTP("GET", "/v1/a", "vault:8200")
+	conflictMock.DeriveLifetime()
+	if conflictMock.TestModeInfo.Lifetime != LifetimePerTest || conflictMock.DeclaredSessionCall() {
+		t.Fatalf("conflicting Path+PathPrefix rule derived lifetime=%v declared=%v; want per-test, false", conflictMock.TestModeInfo.Lifetime, conflictMock.DeclaredSessionCall())
+	}
+
+	rules := []SessionCallRule{
+		{Host: "localhost:8200", Method: "GET", Path: "/v1/secret/metadata/keploy/personal-access-tokens"},
+		{Host: "localhost:8200", Path: "/v1/secret/metadata/keploy/no-method"},
+	}
+	SetSessionCalls(rules)
+
+	// Exact path derives LifetimeSession and DeclaredSessionCall=true, while
+	// subpaths under the same prefix stay LifetimePerTest and DeclaredSessionCall=false.
+	exact := statedHTTP("GET", "/v1/secret/metadata/keploy/personal-access-tokens?list=true", "localhost:8200")
+	exact.DeriveLifetime()
+	if exact.TestModeInfo.Lifetime != LifetimeSession {
+		t.Fatalf("exact path derived %v, want session", exact.TestModeInfo.Lifetime)
+	}
+	if !exact.DeclaredSessionCall() {
+		t.Fatal("exact path DeclaredSessionCall = false, want true")
+	}
+
+	subpath := statedHTTP("GET", "/v1/secret/metadata/keploy/personal-access-tokens/_user/org/sa?list=true", "localhost:8200")
+	subpath.DeriveLifetime()
+	if subpath.TestModeInfo.Lifetime != LifetimePerTest {
+		t.Fatalf("subpath derived %v, want per-test", subpath.TestModeInfo.Lifetime)
+	}
+	if subpath.DeclaredSessionCall() {
+		t.Fatal("subpath DeclaredSessionCall = true, want false")
+	}
+
+	wrongMethod := statedHTTP("POST", "/v1/secret/metadata/keploy/personal-access-tokens", "localhost:8200")
+	wrongMethod.DeriveLifetime()
+	if wrongMethod.TestModeInfo.Lifetime != LifetimePerTest {
+		t.Fatalf("wrong method derived %v, want per-test", wrongMethod.TestModeInfo.Lifetime)
+	}
+
+	noMethod := statedHTTP("GET", "/v1/secret/metadata/keploy/no-method", "localhost:8200")
+	noMethod.DeriveLifetime()
+	if noMethod.TestModeInfo.Lifetime != LifetimeSession {
+		t.Fatalf("exact path without method derived %v, want session", noMethod.TestModeInfo.Lifetime)
+	}
+	if noMethod.DeclaredSessionCall() {
+		t.Fatal("exact path without method DeclaredSessionCall = true, want false")
+	}
+
+	for _, tc := range []struct {
+		method, host, path string
+		covered, named     bool
+	}{
+		{"GET", "localhost:8200", "/v1/secret/metadata/keploy/personal-access-tokens", true, true},
+		{"GET", "localhost:8200", "/v1/secret/metadata/keploy/personal-access-tokens/", false, false},
+		{"GET", "localhost:8200", "/v1/secret/metadata/keploy/personal-access-tokensx", false, false},
+		{"GET", "localhost:8200", "/V1/SECRET/METADATA/KEPLOY/PERSONAL-ACCESS-TOKENS", false, false},
+		{"GET", "localhost:8200", "/v1/secret/metadata/keploy/Personal-Access-Tokens", false, false},
+		{"GET", "localhost:8200", "/v1/secret/metadata/keploy/personal-access-tokens/_user/sa", false, false},
+		{"POST", "localhost:8200", "/v1/secret/metadata/keploy/personal-access-tokens", false, false},
+		{"GET", "localhost:8200", "/v1/secret/metadata/keploy/no-method", true, false},
+		{"GET", "localhost:8200", "/v1/secret/metadata/keploy/no-method/sub", false, false},
+	} {
+		covered, named := SessionCallDeclared(tc.method, tc.host, tc.path)
+		if covered != tc.covered || named != tc.named {
+			t.Errorf("%s %s%s: covered=%v named=%v; want %v, %v", tc.method, tc.host, tc.path, covered, named, tc.covered, tc.named)
+		}
+	}
+}

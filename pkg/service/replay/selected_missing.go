@@ -107,7 +107,7 @@ func (r *Replayer) failMissingSelected(ctx context.Context, testRunID, testSetID
 	rows := make([]models.TestResult, 0, len(missing))
 	for _, name := range missing {
 		res := r.notFoundResult(testSetID, name)
-		if err := r.reportDB.InsertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
+		if err := r.insertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
 			utils.LogError(r.logger, err, "failed to insert test case result for a selected test case that is not on disk")
 			return nil, err
 		}

@@ -1,5 +1,6 @@
 #!/bin/bash
 source "$(dirname "${BASH_SOURCE[0]}")/../../go-retry.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../pokeapi-fixture.sh"
 
 # E2E for the proven model's row S3 (KEPLOY_PROVEN=1, the proven model's staging
 # gate): a recording made WITHOUT --sync writes mappings.yaml at its end,
@@ -58,6 +59,8 @@ done
 rm -f ./keploy.yml
 rm -rf ./keploy/
 
+pokeapi_fixture_start
+
 go_retry build -o http-pokeapi
 echo "go binary built"
 
@@ -110,6 +113,7 @@ if grep -qE "mappings.yaml was not written|failed to save the test-mock mappings
     fail "the proven recording did not save all it captured, or its mappings" record_logs.txt
 fi
 [ "$record_rc" -eq 0 ] || fail "keploy record exited $record_rc" record_logs.txt
+pokeapi_fixture_stop
 
 shopt -s nullglob
 sets=( ./keploy/test-set-* )
@@ -149,7 +153,7 @@ for tc in "$set_dir"/tests/*.yaml; do
             # A recorded HTTP mock keeps the request's path as its url and the
             # host in its Host header.
             case "$(mock_field "$owned" '.spec.req.header.Host')$(mock_field "$owned" '.spec.req.url')" in
-                pokeapi.co/api/v2/location-area*) ;;
+                "${POKEAPI_FIXTURE_HOST}"*/api/v2/location-area*) ;;
                 *) fail "$id owns $owned, which is not a pokeapi location-area call" "$mappings" "$set_dir/mocks.yaml" ;;
             esac
             location_tests+=("$id")
@@ -203,6 +207,8 @@ yq '.spec.resp.body' "$first_location_test" | jq '{results: [.location[] | {name
 req=internal/pokeapi/poke_req.go
 anchor='func (client \*Client) LocationArearesponse() (models.Location, error) {'
 grep -q "^${anchor}\$" "$req" || fail "$req no longer declares LocationArearesponse as this lane patches it"
+step3_bak="/tmp/poke_req.go.step3.$$"
+cp "$req" "$step3_bak"
 sed -i "/^${anchor}\$/a\\
 \\tif data, err := os.ReadFile(\"$PWD/recorded-locations.json\"); err == nil {\\
 \\t\\tv := models.Location{}\\
@@ -211,7 +217,7 @@ sed -i "/^${anchor}\$/a\\
 \\t}" "$req"
 grep -q "recorded-locations.json" "$req" || fail "could not patch $req"
 go_retry build -o http-pokeapi-nocall
-git checkout -- "$req"
+mv "$step3_bak" "$req"
 
 rm -rf ./keploy/reports
 removed_rc=0

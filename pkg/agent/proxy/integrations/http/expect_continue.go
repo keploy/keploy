@@ -156,9 +156,18 @@ func looksLikeNewHTTPRequestPrefix(b []byte) (matched bool, needMore bool) {
 // the new request untouched (returning any partial first-line bytes read in
 // carry, never crossing the header section boundary).
 func drainPendingRefusedBodyV2(stream *fakeconn.FakeConn, f refusedExpectBodyFraming) (carry []byte, firstChunk fakeconn.Chunk, hasFirst bool, err error) {
+	return drainPendingRefusedBodyV2Gap(stream, f, nil)
+}
+
+func drainPendingRefusedBodyV2Gap(stream *fakeconn.FakeConn, f refusedExpectBodyFraming, gap *http1GapState) (carry []byte, firstChunk fakeconn.Chunk, hasFirst bool, err error) {
 	c, perr := stream.Peek()
 	if perr != nil {
 		return nil, fakeconn.Chunk{}, false, perr
+	}
+	if gap != nil {
+		if gerr := gap.checkClientChunk(c); gerr != nil {
+			return nil, fakeconn.Chunk{}, false, gerr
+		}
 	}
 	matched, needMore := looksLikeNewHTTPRequestPrefix(c.Bytes)
 	if matched {
@@ -174,6 +183,11 @@ func drainPendingRefusedBodyV2(stream *fakeconn.FakeConn, f refusedExpectBodyFra
 			pc, err := stream.Peek()
 			if err != nil {
 				return nil, fakeconn.Chunk{}, false, err
+			}
+			if gap != nil {
+				if gerr := gap.checkClientChunk(pc); gerr != nil {
+					return nil, fakeconn.Chunk{}, false, gerr
+				}
 			}
 			if !hasNonEmptyFirst && emptyLinesBefore(pc.Bytes) < len(pc.Bytes) {
 				firstChunk = pc
@@ -216,6 +230,15 @@ func drainPendingRefusedBodyV2(stream *fakeconn.FakeConn, f refusedExpectBodyFra
 		rem := f.contentLength - len(probe)
 		var scratch [32 * 1024]byte
 		for rem > 0 {
+			if gap != nil {
+				pc, perr := stream.Peek()
+				if perr != nil {
+					return nil, fakeconn.Chunk{}, false, perr
+				}
+				if gerr := gap.checkClientChunk(pc); gerr != nil {
+					return nil, fakeconn.Chunk{}, false, gerr
+				}
+			}
 			want := rem
 			if want > len(scratch) {
 				want = len(scratch)
@@ -248,6 +271,11 @@ func drainPendingRefusedBodyV2(stream *fakeconn.FakeConn, f refusedExpectBodyFra
 		pc, err := stream.Peek()
 		if err != nil {
 			return nil, fakeconn.Chunk{}, false, err
+		}
+		if gap != nil {
+			if gerr := gap.checkClientChunk(pc); gerr != nil {
+				return nil, fakeconn.Chunk{}, false, gerr
+			}
 		}
 		prevLen := len(buf)
 		buf = append(buf, pc.Bytes...)
@@ -398,7 +426,7 @@ func precedesInReplayOrder(a, b *models.Mock, own func(*models.Mock) bool) bool 
 // nonNoiseHeaderMismatches counts non-noise request header differences between
 // live and rec so an earlier accepted mock with a different non-noise header
 // (e.g. X-Key: a vs X-Key: b) does not preempt a closer refused mock.
-func nonNoiseHeaderMismatches(live http.Header, rec map[string]string, headerNoise map[string][]string) int {
+func nonNoiseHeaderMismatches(live http.Header, rec map[string]string, headerNoise map[string][]string, valueOnly map[string]bool) int {
 	isNoisy := func(k string) bool {
 		lk := strings.ToLower(k)
 		switch lk {
@@ -420,14 +448,24 @@ func nonNoiseHeaderMismatches(live http.Header, rec map[string]string, headerNoi
 		if isNoisy(k) {
 			continue
 		}
-		recNorm[strings.ToLower(k)] = v
+		lk := strings.ToLower(k)
+		if valueOnly[lk] {
+			recNorm[lk] = "\x00present"
+			continue
+		}
+		recNorm[lk] = v
 	}
 	liveNorm := make(map[string]string, len(live))
 	for k, vs := range live {
 		if isNoisy(k) {
 			continue
 		}
-		liveNorm[strings.ToLower(k)] = strings.Join(vs, ",")
+		lk := strings.ToLower(k)
+		if valueOnly[lk] {
+			liveNorm[lk] = "\x00present"
+			continue
+		}
+		liveNorm[lk] = strings.Join(vs, ",")
 	}
 	mismatches := 0
 	for k, rv := range recNorm {
@@ -506,9 +544,10 @@ func (h *HTTP) hasEarlierAcceptedExpectCandidate(
 	if err != nil || len(schemaMatched) == 0 {
 		return false
 	}
-	refMismatches := nonNoiseHeaderMismatches(input.header, pickedRef.Spec.HTTPReq.Header, headerNoise)
+	valueOnly := headerValueOnlyFor(ctx, input)
+	refMismatches := nonNoiseHeaderMismatches(input.header, pickedRef.Spec.HTTPReq.Header, headerNoise, valueOnly)
 	for _, acc := range schemaMatched {
-		if nonNoiseHeaderMismatches(input.header, acc.Spec.HTTPReq.Header, headerNoise) <= refMismatches {
+		if nonNoiseHeaderMismatches(input.header, acc.Spec.HTTPReq.Header, headerNoise, valueOnly) <= refMismatches {
 			return true
 		}
 	}

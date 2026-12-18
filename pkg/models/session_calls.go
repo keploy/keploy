@@ -18,10 +18,10 @@ import (
 // Under the proven switch (KEPLOY_PROVEN) a test is served, of the calls a
 // rule declares, only a recording made outside every test (in TestMain or at
 // start-up), and only of a call the rule names exactly: Method set and
-// PathPrefix the call's whole path (names). Another test's recording of it
-// stays that test's.
+// Path or PathPrefix the call's whole path (names). Another test's recording
+// of it stays that test's.
 //
-// Host is required; Method and PathPrefix narrow the rule when set.
+// Host is required; Method and Path or PathPrefix narrow the rule when set.
 type SessionCallRule struct {
 	// Host is the upstream's host, compared case-insensitively. Without a port
 	// it matches the host on any port; with one, only that port.
@@ -29,6 +29,9 @@ type SessionCallRule struct {
 	// Method, when set, restricts the rule to one HTTP method
 	// (case-insensitive).
 	Method string `json:"method,omitempty" yaml:"method,omitempty" mapstructure:"method"`
+	// Path, when set, restricts the rule to that exact request path (never its
+	// subpaths). Mutually exclusive with PathPrefix.
+	Path string `json:"path,omitempty" yaml:"path,omitempty" mapstructure:"path"`
 	// PathPrefix, when set, restricts the rule to the paths it begins, on
 	// segment boundaries: "/oauth" matches "/oauth" and "/oauth/token", not
 	// "/oauthx". A PathPrefix that ends with "/" matches anything under it.
@@ -44,13 +47,15 @@ func (r SessionCallRule) Problem() string {
 		return "it names no host"
 	case strings.Contains(r.Host, "://") || strings.ContainsAny(r.Host, "/?#"):
 		return "its host is a URL or a path; name the host, and a port if it has one, as the request's Host header does"
+	case r.Path != "" && r.PathPrefix != "":
+		return "it sets both path and pathPrefix; set one or the other"
 	}
 	return ""
 }
 
 // matches reports whether the rule covers a call of method to host and path.
 func (r SessionCallRule) matches(method, host, path string) bool {
-	if r.Host == "" {
+	if r.Host == "" || (r.Path != "" && r.PathPrefix != "") {
 		return false
 	}
 	if r.Method != "" && !strings.EqualFold(r.Method, method) {
@@ -58,6 +63,9 @@ func (r SessionCallRule) matches(method, host, path string) bool {
 	}
 	if !sessionCallHostMatches(r.Host, host) {
 		return false
+	}
+	if r.Path != "" {
+		return path == r.Path
 	}
 	if r.PathPrefix == "" {
 		return true
@@ -69,11 +77,17 @@ func (r SessionCallRule) matches(method, host, path string) bool {
 }
 
 // names reports whether the rule names a call of method to host and path
-// exactly: it states the method, and its PathPrefix is the call's whole path,
-// on a host it matches. Under the proven switch only such a rule serves a
+// exactly: it states the method, and its Path or PathPrefix is the call's whole
+// path, on a host it matches. Under the proven switch only such a rule serves a
 // test a recording made outside every test (Mock.DeclaredSessionCall).
 func (r SessionCallRule) names(method, host, path string) bool {
-	return r.Method != "" && r.PathPrefix == path && r.matches(method, host, path)
+	if r.Method == "" {
+		return false
+	}
+	if r.Path != "" {
+		return r.Path == path && r.matches(method, host, path)
+	}
+	return r.PathPrefix == path && r.matches(method, host, path)
 }
 
 func sessionCallHostMatches(rule, host string) bool {

@@ -2144,10 +2144,12 @@ func TestVariables_AClockReadBesideAVariableIsCheckedInItsCallsWindow(t *testing
 		clocks map[string]models.ClockOffset
 		noise  bool
 		why    string
+		wantOK bool
 	}{
-		{"a read in the query", map[string]models.ClockOffset{"url.query.since": plain}, false, ""},
-		{"with learned noise beside it", map[string]models.ClockOffset{"url.query.since": plain}, true, ""},
-		{"a read where the variable sits", map[string]models.ClockOffset{"url.path.1": plain}, false, "learned both as variable orderId"},
+		{"a read in the query", map[string]models.ClockOffset{"url.query.since": plain}, false, "", true},
+		{"with learned noise beside it", map[string]models.ClockOffset{"url.query.since": plain}, true, "", true},
+		// A whole-leaf clock at a non-timestamp variable fails the clock check.
+		{"a clock read where a non-time variable sits", map[string]models.ClockOffset{"url.path.1": plain}, false, "", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			mocks := createAndReadBack("ord-rec-1")
@@ -2171,15 +2173,26 @@ func TestVariables_AClockReadBesideAVariableIsCheckedInItsCallsWindow(t *testing
 				wantProblem(t, ok, diag, c.why)
 				return
 			}
-			if !ok {
-				t.Fatalf("this call's own read of the clock refused: %+v", diag)
+			if ok != c.wantOK {
+				t.Fatalf("matched %v (%+v); want %v", ok, diag, c.wantOK)
 			}
 		})
 	}
-	// A JSON body's place a variable holds and a clock read was learned at
-	// is refused the same way, the place read in the variables' grammar.
-	t.Run("a read where a body variable sits", func(t *testing.T) {
+	// A whole-leaf body place learned as both a clock read and a variable is
+	// held to both (matching Mongo's variable pass); a word-level variable
+	// inside a whole-leaf clock read still fails closed.
+	t.Run("a read where a whole body variable sits", func(t *testing.T) {
 		m := varMock("mock-1", "POST", "http://store/orders", `{"at":"`+recAt+`"}`, 201, `{}`, models.MockVariables{"first": clockV(t, recAt, "body.at", false)})
+		m.Spec.Clocks = map[string]models.ClockOffset{"body.at": plain}
+		r := liveReq("POST", "/orders", `{"at":"`+now+`"}`)
+		r.arrived = base.Add(2 * time.Second)
+		ok, _, diag := matchVarIn(t, clockConn(true, base), newHTTP(), &varDb{perTest: []*models.Mock{at(m, 1)}}, r)
+		if !ok {
+			t.Fatalf("whole-leaf clock+variable in window refused: %+v", diag)
+		}
+	})
+	t.Run("a word variable inside a body clock read still fails closed", func(t *testing.T) {
+		m := varMock("mock-1", "POST", "http://store/orders", `{"at":"`+recAt+`"}`, 201, `{}`, models.MockVariables{"first": bindV("2026", "body.at#0")})
 		m.Spec.Clocks = map[string]models.ClockOffset{"body.at": plain}
 		r := liveReq("POST", "/orders", `{"at":"`+now+`"}`)
 		r.arrived = base.Add(2 * time.Second)
@@ -2193,10 +2206,10 @@ func TestVariables_AClockReadBesideAVariableIsCheckedInItsCallsWindow(t *testing
 // variable) is served in its test's window, and its read checked there: an
 // hour off is no match. Learned as the run's variable alone (a later test
 // copied it where its own clock did not explain it), it is served too. A
-// place learned as both (a createdAt that is the app's clock and that a
-// later call carries) is refused: the HTTP replay cannot hold one value to
-// both yet, so it fails closed. That is a stated limit; the Mongo replay
-// checks both.
+// whole-leaf place learned as both (a createdAt that is the app's clock and
+// that a later call carries) is held to both: served when in window and
+// consistent with the variable, refused when out of window or disagreeing
+// with the bound variable (parity with Mongo's replay).
 func TestAPlaceLearnedAsOneThingIsServed(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
 	base := time.Date(2026, 10, 30, 5, 8, 52, 0, time.UTC)
@@ -2216,7 +2229,8 @@ func TestAPlaceLearnedAsOneThingIsServed(t *testing.T) {
 		{"the clock read alone", clock, nil, base, true},
 		{"the clock read alone, an hour off", clock, nil, base.Add(time.Hour), false},
 		{"the variable alone", nil, variable, base, true},
-		{"both: refused, a stated limit", clock, variable, base, false},
+		{"both: in window and binds variable", clock, variable, base, true},
+		{"both: out of clock window is refused", clock, variable, base.Add(time.Hour), false},
 	} {
 		m := varMock("mock-195", "PUT", "http://store/v1/secret/data/pat", body(rec), 200, `{"data":{"version":2}}`, row.vars)
 		m.Spec.Clocks = row.clocks
@@ -2227,4 +2241,47 @@ func TestAPlaceLearnedAsOneThingIsServed(t *testing.T) {
 			t.Errorf("%s: served %v (%+v); want %v", row.name, ok, diag, row.want)
 		}
 	}
+
+	// Both on a second call that uses the variable: must satisfy BOTH the
+	// clock window and the earlier call's bound value.
+	t.Run("both: second call enforces both clock window and bound value", func(t *testing.T) {
+		m1 := varMock("mock-1", "PUT", "http://store/v1/secret/data/pat", body(rec), 200, `{"data":{"version":1}}`, models.MockVariables{
+			"run-lastUsedAt": bindV(rec, "body.data.lastUsedAt"),
+		})
+		m1.Spec.Clocks = clock
+		m2 := varMock("mock-2", "PUT", "http://store/v1/secret/data/pat2", body(rec), 200, `{"data":{"version":1}}`, models.MockVariables{
+			"run-lastUsedAt": useV(rec, []string{"body.data.lastUsedAt"}),
+		})
+		m2.Spec.Clocks = clock
+
+		// Matching bound value within clock window succeeds.
+		db := &varDb{perTest: []*models.Mock{at(m1, 1), at(m2, 2)}}
+		h := newHTTP()
+		ctx := clockConn(true, base)
+		r1 := liveReq("PUT", "/v1/secret/data/pat", body(strconv.FormatInt(base.Unix(), 10)))
+		r1.arrived = base.Add(100 * time.Millisecond)
+		if ok, _, diag := matchVarIn(t, ctx, h, db, r1); !ok {
+			t.Fatalf("first call refused: %+v", diag)
+		}
+		r2 := liveReq("PUT", "/v1/secret/data/pat2", body(strconv.FormatInt(base.Unix(), 10)))
+		r2.arrived = base.Add(200 * time.Millisecond)
+		if ok, _, diag := matchVarIn(t, ctx, h, db, r2); !ok {
+			t.Fatalf("second call matching both clock and bound var refused: %+v", diag)
+		}
+
+		// Within clock window (+1s) but disagreeing with the bound value fails.
+		db2 := &varDb{perTest: []*models.Mock{at(m1, 1), at(m2, 2)}}
+		h2 := newHTTP()
+		ctx2 := clockConn(true, base)
+		r1b := liveReq("PUT", "/v1/secret/data/pat", body(strconv.FormatInt(base.Unix(), 10)))
+		r1b.arrived = base.Add(100 * time.Millisecond)
+		if ok, _, diag := matchVarIn(t, ctx2, h2, db2, r1b); !ok {
+			t.Fatalf("first call refused: %+v", diag)
+		}
+		r2b := liveReq("PUT", "/v1/secret/data/pat2", body(strconv.FormatInt(base.Add(time.Second).Unix(), 10)))
+		r2b.arrived = base.Add(200 * time.Millisecond)
+		if ok, _, _ := matchVarIn(t, ctx2, h2, db2, r2b); ok {
+			t.Fatal("second call in clock window but disagreeing with bound variable unexpectedly matched")
+		}
+	})
 }

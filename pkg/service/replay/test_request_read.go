@@ -111,6 +111,83 @@ func (s *absentNotAppliedState) reason() string {
 	return "absent propagated-header rules not applied: agent predates them"
 }
 
+// absentHeaderNamesState tracks whether any /updatemockparams ack in the
+// current test set lacked X-Keploy-Absent-Header-Names: v1 (older agent).
+type absentHeaderNamesState struct {
+	mu          sync.Mutex
+	unsupported bool
+}
+
+func (s *absentHeaderNamesState) reset() {
+	s.mu.Lock()
+	s.unsupported = false
+	s.mu.Unlock()
+}
+
+func (s *absentHeaderNamesState) note(supported bool) {
+	if supported {
+		return
+	}
+	s.mu.Lock()
+	s.unsupported = true
+	s.mu.Unlock()
+}
+
+func (s *absentHeaderNamesState) isUnsupported() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unsupported
+}
+
+func hasRequestHeaderBucket(noise map[string]map[string][]string) bool {
+	for k, entries := range noise {
+		if strings.EqualFold(k, "requestheader") && len(entries) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldDrainExcusedAbsentHeaderNames reports whether this test can have
+// recorded absent-header-name excusals on the agent: either the opening filter
+// carried non-empty ExcusedAbsentHeaderNames, or a requestheader noise bucket
+// is configured globally or for testSetID. When neither is active, skipping
+// GET /agent/excusedabsentheaders avoids an extra HTTP round-trip per test on
+// the default path.
+func (r *Replayer) shouldDrainExcusedAbsentHeaderNames(testSetID string, open testOpening) bool {
+	if len(open.excusedAbsentNames) > 0 || open.tolerateAbsentHeaderKeys {
+		return true
+	}
+	if r == nil || r.config == nil {
+		return false
+	}
+	if hasRequestHeaderBucket(r.config.Test.GlobalNoise.Global) {
+		return true
+	}
+	if tsNoise, ok := r.config.Test.GlobalNoise.Testsets[testSetID]; ok && hasRequestHeaderBucket(tsNoise) {
+		return true
+	}
+	return false
+}
+
+func (r *Replayer) drainExcusedAbsentHeaderNamesForTest(ctx context.Context, testSetID, testName string, open testOpening) []models.ExcusedAbsentHeader {
+	if !r.instrument || r.noAgent || r.absentHeaderNames.isUnsupported() {
+		return nil
+	}
+	if !r.shouldDrainExcusedAbsentHeaderNames(testSetID, open) {
+		return nil
+	}
+	reader, ok := r.instrumentation.(pkg.ExcusedAbsentHeaderNamesReader)
+	if !ok {
+		return nil
+	}
+	excused, err := reader.DrainExcusedAbsentHeaderNames(ctx, testName)
+	if err != nil || len(excused) == 0 {
+		return nil
+	}
+	return excused
+}
+
 // absentExcusedState tracks per-set absent header reasons (from opening and
 // test-response providers) and excused test-response headers so
 // TestReport.ExcusedAbsentHeaders aggregates both served mocks and excused test
@@ -279,23 +356,74 @@ func summarizeExcusedAbsentHeadersWithDetails(
 	return out
 }
 
-// sendFilter sends params to the agent (UpdateMockParams), and, of a filter
-// that opens a test case carrying its request (record's full round) or any
-// absent agent-header rules, notes the agent's per-call acknowledgements
-// (pkg.FilterAckSender / pkg.TestCaseFilterSender).
-func (r *Replayer) sendFilter(ctx context.Context, params models.MockFilterParams) error {
-	wantReq := params.TestRequest != nil
-	wantAbsent := params.HasAbsentAgentHeaders()
-	if !wantReq && !wantAbsent {
-		return r.instrumentation.UpdateMockParams(ctx, params)
+// filterExcusedAbsentHeaderNames trims, lowercases, deduplicates, and filters
+// provider-supplied absent-header names before sending /updatemockparams,
+// dropping empty, malformed (!models.IsValidAbsentHeaderName), policy-refused
+// (!models.AllowsAbsentHeaderName), or over-budget names with a warning log
+// so one invalid name from a provider never 422-fails the test's filter update.
+func (r *Replayer) filterExcusedAbsentHeaderNames(testID string, names []string) []string {
+	if len(names) == 0 {
+		return nil
 	}
-	var ack pkg.FilterAck
-	var err error
+	var kept []string
+	seen := make(map[string]struct{}, len(names))
+	totalBytes := 0
+	for _, raw := range names {
+		norm := strings.ToLower(strings.TrimSpace(raw))
+		if norm == "" || !models.IsValidAbsentHeaderName(norm) || !models.AllowsAbsentHeaderName(norm, nil) {
+			if r != nil && r.logger != nil {
+				loggedName := norm
+				if norm == "" || !models.IsValidAbsentHeaderName(norm) {
+					loggedName = "<malformed>"
+				}
+				r.logger.Warn("dropping invalid, disallowed, or empty excused absent header name before filter update",
+					zap.String("testCase", testID),
+					zap.String("header", loggedName))
+			}
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		if len(kept) >= models.MaxAbsentAgentHeaderCount || totalBytes+len(norm) > models.MaxAbsentTotalBytes {
+			if r != nil && r.logger != nil {
+				r.logger.Warn("dropping excused absent header name past filter budget before filter update",
+					zap.String("testCase", testID),
+					zap.String("header", norm))
+			}
+			continue
+		}
+		seen[norm] = struct{}{}
+		kept = append(kept, norm)
+		totalBytes += len(norm)
+	}
+	return kept
+}
+
+// sendFilter sends params to the agent (UpdateMockParams), and, whenever the
+// instrumentation implements pkg.FilterAckSender, reads the per-call response
+// acknowledgements (TestRequestRead, AbsentPropagatedApplied, and the
+// X-Keploy-Absent-Header-Names capability header on every filter ack).
+func (r *Replayer) sendFilter(ctx context.Context, params models.MockFilterParams) error {
+	if len(params.ExcusedAbsentHeaderNames) > 0 {
+		params.ExcusedAbsentHeaderNames = r.filterExcusedAbsentHeaderNames(params.OpenTestID, params.ExcusedAbsentHeaderNames)
+	}
+	wantReq := params.TestRequest != nil
 	if s, ok := r.instrumentation.(pkg.FilterAckSender); ok {
-		ack, err = s.SendFilterWithAck(ctx, params)
-	} else if wantReq {
+		ack, err := s.SendFilterWithAck(ctx, params)
+		if err != nil {
+			return err
+		}
+		r.noteOpening(params, ack.TestRequestRead)
+		r.noteAbsentPropagatedAck(params, ack.AbsentPropagatedApplied)
+		r.absentHeaderNames.note(ack.AbsentHeaderNames)
+		return nil
+	}
+	var err error
+	var reqRead bool
+	if wantReq {
 		if s, ok := r.instrumentation.(pkg.TestCaseFilterSender); ok {
-			ack.TestRequestRead, err = s.SendTestCaseFilter(ctx, params)
+			reqRead, err = s.SendTestCaseFilter(ctx, params)
 		} else {
 			err = r.instrumentation.UpdateMockParams(ctx, params)
 		}
@@ -305,15 +433,23 @@ func (r *Replayer) sendFilter(ctx context.Context, params models.MockFilterParam
 	if err != nil {
 		return err
 	}
-	r.noteOpening(params, ack.TestRequestRead)
-	r.noteAbsentPropagatedAck(params, ack.AbsentPropagatedApplied)
+	r.noteOpening(params, reqRead)
+	r.noteAbsentPropagatedAck(params, false)
+	if len(params.ExcusedAbsentHeaderNames) > 0 || params.TolerateAbsentHeaderKeys {
+		r.absentHeaderNames.note(false)
+	}
 	return nil
 }
 
-// noteAbsentPropagatedAck records when non-empty absent agent-header rules were
-// sent to an agent that did not acknowledge applying them.
+// noteAbsentPropagatedAck records when non-empty Rule 1 absent agent-header
+// rules were sent to an agent that did not acknowledge applying them.
+// Per-test ExcusedAbsentHeaderNames are tracked separately via
+// absentHeaderNames (TestReport.AbsentHeaderNamesUnsupported).
 func (r *Replayer) noteAbsentPropagatedAck(params models.MockFilterParams, applied bool) {
-	if !params.HasAbsentAgentHeaders() || applied {
+	hasRule1 := len(params.AbsentPropagatedHeaders) > 0 ||
+		len(params.AbsentHopMintedHeaders) > 0 ||
+		len(params.AbsentMintedAgentKeys) > 0
+	if !hasRule1 || applied {
 		return
 	}
 	r.absentNotApplied.note(pkg.AgentVersionOf(r.instrumentation))

@@ -1,12 +1,15 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"os"
 	"sync"
 	"time"
 
@@ -14,11 +17,172 @@ import (
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
+
+const (
+	// defaultDiskStoreMemCapBytes caps DiskMocks' in-memory encoded record cache
+	// (matching DiskMocks' default residentBudgetBytes) when no container memory
+	// budget scales it lower.
+	defaultDiskStoreMemCapBytes int64 = 64 << 20
+	minDiskStoreMemCapBytes     int64 = 4 << 20
+
+	// batchSpillThresholdBytes bounds how much spillable HTTP/Mongo response
+	// payload StoreMocksBatch keeps in RAM across a single batch decode before
+	// streaming subsequent large responses to a temporary rollback-safe spill
+	// file (protecting the agent even if an older sender packs many multi-MB
+	// mocks into one batch).
+	batchSpillThresholdBytes int64 = 8 << 20
+	batchSpillMinRespBytes   int   = 8 * 1024
+)
+
+func diskStoreMemBudgetBytes(resBudget proxyPkg.MockMemoryBudget) int64 {
+	capBytes := defaultDiskStoreMemCapBytes
+	if resBudget.BudgetBytes > 0 {
+		if scaled := resBudget.BudgetBytes / 8; scaled < capBytes {
+			capBytes = scaled
+		}
+	}
+	if capBytes < minDiskStoreMemCapBytes {
+		capBytes = minDiskStoreMemCapBytes
+	}
+	return capBytes
+}
+
+type batchSpillEntry struct {
+	off int64
+	n   int64
+}
+
+type batchSpilledPayload struct {
+	HTTP  *models.HTTPResp
+	Mongo []models.MongoResponse
+}
+
+type batchResponseSpiller struct {
+	f        *os.File
+	path     string
+	offset   int64
+	disabled bool
+}
+
+// Package-level test hooks for StoreMocksBatch response spilling, guarded by
+// batchSpillHooksMu so tests stay race-free under -race without adding
+// test-only fields to the production Agent struct.
+var (
+	batchSpillHooksMu      sync.RWMutex
+	testOnBatchSpill       func(idx int, m *models.Mock, spiller *batchResponseSpiller)
+	testBeforeBatchRestore func(idx int, spiller *batchResponseSpiller)
+)
+
+func (s *batchResponseSpiller) closeAndRemove() {
+	if s == nil {
+		return
+	}
+	if s.f != nil {
+		_ = s.f.Close()
+		s.f = nil
+	}
+	if s.path != "" {
+		_ = os.Remove(s.path)
+		s.path = ""
+	}
+}
+
+func (s *batchResponseSpiller) spill(m *models.Mock) (batchSpillEntry, error) {
+	if s.disabled {
+		return batchSpillEntry{}, errors.New("batch response spiller disabled")
+	}
+	if s.f == nil {
+		f, err := os.CreateTemp("", "keploy-batch-spill-*.gob")
+		if err != nil {
+			s.disabled = true
+			return batchSpillEntry{}, err
+		}
+		path := f.Name()
+		if os.Remove(path) == nil {
+			path = ""
+		}
+		s.f = f
+		s.path = path
+	}
+	var buf bytes.Buffer
+	enc := gob.NewEncoder(&buf)
+	payload := batchSpilledPayload{
+		HTTP:  m.Spec.HTTPResp,
+		Mongo: m.Spec.MongoResponses,
+	}
+	if err := enc.Encode(&payload); err != nil {
+		s.disabled = true
+		return batchSpillEntry{}, err
+	}
+	off := s.offset
+	n, err := s.f.Write(buf.Bytes())
+	if err != nil {
+		s.disabled = true
+		return batchSpillEntry{}, err
+	}
+	s.offset += int64(n)
+	// Clear response payloads only after CreateTemp, Encode, and Write all
+	// succeed so any error leaves m intact in memory for fail-open ingest.
+	m.Spec.HTTPResp = nil
+	m.Spec.MongoResponses = nil
+	return batchSpillEntry{off: off, n: int64(n)}, nil
+}
+
+func (s *batchResponseSpiller) restore(m *models.Mock, e batchSpillEntry) error {
+	if s == nil || s.f == nil || e.n <= 0 {
+		return nil
+	}
+	sr := io.NewSectionReader(s.f, e.off, e.n)
+	var payload batchSpilledPayload
+	if err := gob.NewDecoder(sr).Decode(&payload); err != nil {
+		return err
+	}
+	m.Spec.HTTPResp = payload.HTTP
+	m.Spec.MongoResponses = payload.Mongo
+	return nil
+}
+
+func spillableResponseSize(m *models.Mock) int {
+	if m == nil {
+		return 0
+	}
+	switch m.Kind {
+	case models.HTTP:
+		if m.Spec.HTTPResp != nil {
+			return len(m.Spec.HTTPResp.Body)
+		}
+	case models.Mongo:
+		n := 0
+		for i := range m.Spec.MongoResponses {
+			switch v := m.Spec.MongoResponses[i].Message.(type) {
+			case *models.MongoOpMessage:
+				if v != nil {
+					for _, sec := range v.Sections {
+						n += len(sec)
+					}
+				}
+			case *models.MongoOpReply:
+				if v != nil {
+					for _, doc := range v.Documents {
+						n += len(doc)
+					}
+				}
+			case *models.MongoOpCompressed:
+				if v != nil {
+					n += len(v.CompressedData)
+				}
+			}
+		}
+		return n
+	}
+	return 0
+}
 
 // defaultStoreMocksStageTTL bounds how long an idle staged upload session is
 // retained before its temporary DiskMocks file is automatically closed and
@@ -115,7 +279,7 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 	resBudget := proxyPkg.ResolveMockMemoryBudget(a.logger)
 	var disk *proxyPkg.DiskMocks
 	if pkg.IsStrictMockWindow(a.config != nil && a.config.Test.StrictMockWindow) || a.stagesMockReplay() {
-		d, diskErr := proxyPkg.NewDiskMocks(a.logger)
+		d, diskErr := proxyPkg.NewDiskMocksWithBudget(a.logger, diskStoreMemBudgetBytes(resBudget))
 		if diskErr != nil {
 			a.logger.Warn("on-disk mock store unavailable; keeping per-test mocks resident", zap.Error(diskErr))
 		} else {
@@ -127,7 +291,7 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 		}
 	}
 	var unfilteredDisk *proxyPkg.DiskMocks
-	if req.UnfilteredCount > 0 && (disk != nil || req.UnfilteredCount > unfilteredResidentLimit) {
+	if req.UnfilteredCount > 0 && (disk != nil || req.UnfilteredCount > unfilteredResidentLimit || int64(req.UnfilteredCount)*3072 > resBudget.BudgetBytes) {
 		unfMemCap := int64(unfilteredDiskBudgetBytes)
 		if scaled := resBudget.BudgetBytes / 16; scaled > 0 && scaled < unfMemCap {
 			unfMemCap = scaled
@@ -137,6 +301,8 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 			a.logger.Warn("on-disk unfiltered mock store unavailable; keeping unfiltered mocks resident", zap.Error(udErr))
 		} else {
 			ud.SetIndexBudget(resBudget.IndexBudgetBytes)
+			ud.SetSortByReqTime()
+			ud.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
 			unfilteredDisk = ud
 		}
 	}
@@ -321,8 +487,17 @@ func (a *Agent) StoreMocksBatch(ctx context.Context, stagingID string, seq int, 
 	st.mu.Unlock()
 
 	// Decode the full bounded batch before mutating stage state so a mid-batch
-	// connection reset or decode error never partially appends mocks.
+	// connection reset or decode error never partially appends mocks. If a
+	// sender packs more than batchSpillThresholdBytes of large HTTP/Mongo
+	// responses into one batch, spill excess responses to a rollback-safe temp
+	// file during decode so batch RAM stays bounded even against older senders.
 	batch := make([]*models.Mock, 0, presizeCap(header.Count))
+	var batchSpills map[int]batchSpillEntry
+	var spiller *batchResponseSpiller
+	defer func() {
+		spiller.closeAndRemove()
+	}()
+	var batchRespBytes int64
 	for i := 0; i < header.Count; i++ {
 		if i&255 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -336,9 +511,51 @@ func (a *Agent) StoreMocksBatch(ctx context.Context, stagingID string, seq int, 
 		if err := coreAgent.AdmitMock(&m); err != nil {
 			return models.StoreMocksBatchResp{}, err
 		}
+		if respSz := spillableResponseSize(&m); respSz >= batchSpillMinRespBytes {
+			// Skip spilling on the last mock in the batch (nothing remains to
+			// decode) and when spilling has been disabled after a prior error.
+			if batchRespBytes+int64(respSz) > batchSpillThresholdBytes && i+1 < header.Count && (spiller == nil || !spiller.disabled) {
+				if spiller == nil {
+					spiller = &batchResponseSpiller{}
+					batchSpills = make(map[int]batchSpillEntry)
+				}
+				entry, err := spiller.spill(&m)
+				if err != nil {
+					spiller.disabled = true
+					if a.logger != nil {
+						a.logger.Warn("batch response spill unavailable; keeping remaining batch responses resident",
+							zap.Int("seq", seq),
+							zap.Int("mockIndex", i+1),
+							zap.Int("batchCount", header.Count),
+							zap.Error(err))
+					}
+					batchRespBytes += int64(respSz)
+				} else {
+					batchSpills[len(batch)] = entry
+					batchSpillHooksMu.RLock()
+					onSpill := testOnBatchSpill
+					batchSpillHooksMu.RUnlock()
+					if onSpill != nil {
+						onSpill(len(batch), &m, spiller)
+					}
+				}
+			} else {
+				batchRespBytes += int64(respSz)
+			}
+		}
 		batch = append(batch, &m)
 	}
 
+	var removeStage bool
+	defer func() {
+		if removeStage {
+			a.stagingMu.Lock()
+			if cur, ok := a.staging[stagingID]; ok && cur == st {
+				delete(a.staging, stagingID)
+			}
+			a.stagingMu.Unlock()
+		}
+	}()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.closed || st.committing {
@@ -370,7 +587,24 @@ func (a *Agent) StoreMocksBatch(ctx context.Context, stagingID string, seq int, 
 
 	baseIdx := st.ingested
 	for j, mock := range batch {
+		if entry, ok := batchSpills[j]; ok {
+			batchSpillHooksMu.RLock()
+			beforeRestore := testBeforeBatchRestore
+			batchSpillHooksMu.RUnlock()
+			if beforeRestore != nil {
+				beforeRestore(j, spiller)
+			}
+			if err := spiller.restore(mock, entry); err != nil {
+				// Mocks 0..j-1 may already have been appended to st; close and
+				// remove the stage so retries receive ErrStoreMocksStageNotFound
+				// and restart cleanly instead of duplicating earlier mocks.
+				st.closeLocked()
+				removeStage = true
+				return models.StoreMocksBatchResp{}, fmt.Errorf("storemocks batch %d: restore spilled mock %d/%d: %w", seq, j+1, len(batch), err)
+			}
+		}
 		a.ingestStagedMockLocked(st, mock, baseIdx+j)
+		batch[j] = nil
 	}
 	st.ingested += len(batch)
 	st.nextSeq++

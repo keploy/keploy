@@ -22,6 +22,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
 	"go.keploy.io/server/v3/utils"
+	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )
@@ -599,16 +600,24 @@ func (p *Proxy) bindEphemeralDNS(ctx context.Context, bindIP4, bindIP6 string, n
 			_ = pc.Close()
 			_ = ln.Close()
 			return nil, nil, nil, nil, err6
-		} else if needV6 && (neterr.IsAddrInUse(err6) || neterr.IsBindExcluded(err6)) {
+		} else if !needV6 && bindaddr.IsIPv6Unavailable(err6) {
+			// IPv6 is disabled on this host/loopback; IPv4 DNS alone suffices.
+		} else if neterr.IsAddrInUse(err6) || neterr.IsBindExcluded(err6) {
 			_ = ln.Close()
 			discard = append(discard, pc)
 			lastErr = err6
 			continue
+		} else {
+			_ = pc.Close()
+			_ = ln.Close()
+			return nil, nil, nil, nil, err6
 		}
 		var ln6 net.Listener
 		if t6, err6 := listenExactDNSTCP(context.Background(), "tcp6", net.JoinHostPort(bindIP6, actualPortStr)); err6 == nil {
 			ln6 = t6
-		} else if needV6 && (neterr.IsAddrInUse(err6) || neterr.IsBindExcluded(err6)) {
+		} else if !needV6 && bindaddr.IsIPv6Unavailable(err6) {
+			// IPv6 is disabled on this host/loopback; IPv4 DNS alone suffices.
+		} else if neterr.IsAddrInUse(err6) || neterr.IsBindExcluded(err6) {
 			if pc6 != nil {
 				_ = pc6.Close()
 			}
@@ -616,6 +625,13 @@ func (p *Proxy) bindEphemeralDNS(ctx context.Context, bindIP4, bindIP6 string, n
 			discard = append(discard, pc)
 			lastErr = err6
 			continue
+		} else {
+			if pc6 != nil {
+				_ = pc6.Close()
+			}
+			_ = pc.Close()
+			_ = ln.Close()
+			return nil, nil, nil, nil, err6
 		}
 		p.DNSPort = actualPort
 		return pc, pc6, ln, ln6, nil
@@ -629,10 +645,9 @@ func (p *Proxy) bindEphemeralDNS(ctx context.Context, bindIP4, bindIP6 string, n
 // where another socket holds a configured port and the port may move
 // (SetPortMover), a free one. They bind it alone (no SO_REUSEPORT): with it, a
 // second agent bound the same port beside the first, and the kernel then shared
-// each one's DNS queries between the two. On Linux both UDP and TCP listeners
-// bind the exact redirect target addresses (never 0.0.0.0 or [::]); on
-// non-Linux platforms TCP binds the wildcard port so taken-port checks match
-// the OS contract. When DestInfo implements DNSSlotFilterAttacher, UDP sockets
+// each one's DNS queries between the two. On every platform both UDP and TCP
+// listeners bind the exact concrete redirect target addresses (never 0.0.0.0
+// or [::]). When DestInfo implements DNSSlotFilterAttacher, UDP sockets
 // attach SO_ATTACH_BPF inside ListenConfig.Control before bind() so slot 0 has
 // zero unfiltered receive window. The bind is a stage of the agent's start of
 // its own, on the calling goroutine (utils.BeginBootWork), so that a bind that
@@ -649,28 +664,63 @@ func (p *Proxy) bindDNS(ctx context.Context) (udpConn net.PacketConn, udp6Conn n
 		}
 	}
 	if pb := PreBoundSocketsFromContext(ctx); pb != nil {
-		if pc, ln := pb.TakeDNSSockets(); pc != nil && ln != nil {
+		if pc, pc6, ln, ln6 := pb.TakeDNSSocketsAll(); pc != nil && ln != nil {
+			targets := p.proxyBindTargets()
+			if err := verifyTargetsCovered("DNS", targets.DNS, targets.OptionalV6, pb.DNSTargets); err != nil {
+				_ = pc.Close()
+				_ = ln.Close()
+				if pc6 != nil {
+					_ = pc6.Close()
+				}
+				if ln6 != nil {
+					_ = ln6.Close()
+				}
+				return nil, nil, nil, nil, err
+			}
 			if filterAttacher != nil {
-				sc, ok := pc.(syscall.Conn)
-				if !ok {
-					_ = pc.Close()
-					_ = ln.Close()
-					return nil, nil, nil, nil, fmt.Errorf("%w: pre-bound DNS UDP socket does not expose syscall.Conn", errDNSFilterAttach)
-				}
-				rc, rcErr := sc.SyscallConn()
-				if rcErr != nil {
-					_ = pc.Close()
-					_ = ln.Close()
-					return nil, nil, nil, nil, fmt.Errorf("%w: %w", errDNSFilterAttach, rcErr)
-				}
-				if attErr := filterAttacher.AttachDNSSlotFilter(rc); attErr != nil {
-					_ = pc.Close()
-					_ = ln.Close()
-					return nil, nil, nil, nil, fmt.Errorf("%w: %w", errDNSFilterAttach, attErr)
+				for _, udpSock := range []net.PacketConn{pc, pc6} {
+					if udpSock == nil {
+						continue
+					}
+					sc, ok := udpSock.(syscall.Conn)
+					if !ok {
+						_ = pc.Close()
+						_ = ln.Close()
+						if pc6 != nil {
+							_ = pc6.Close()
+						}
+						if ln6 != nil {
+							_ = ln6.Close()
+						}
+						return nil, nil, nil, nil, fmt.Errorf("%w: pre-bound DNS UDP socket does not expose syscall.Conn", errDNSFilterAttach)
+					}
+					rc, rcErr := sc.SyscallConn()
+					if rcErr != nil {
+						_ = pc.Close()
+						_ = ln.Close()
+						if pc6 != nil {
+							_ = pc6.Close()
+						}
+						if ln6 != nil {
+							_ = ln6.Close()
+						}
+						return nil, nil, nil, nil, fmt.Errorf("%w: %w", errDNSFilterAttach, rcErr)
+					}
+					if attErr := filterAttacher.AttachDNSSlotFilter(rc); attErr != nil {
+						_ = pc.Close()
+						_ = ln.Close()
+						if pc6 != nil {
+							_ = pc6.Close()
+						}
+						if ln6 != nil {
+							_ = ln6.Close()
+						}
+						return nil, nil, nil, nil, fmt.Errorf("%w: %w", errDNSFilterAttach, attErr)
+					}
 				}
 			}
 			p.DNSPort = pb.DNSPort
-			return pc, nil, ln, nil, nil
+			return pc, pc6, ln, ln6, nil
 		}
 	}
 	bindIP4, bindIP6 := p.resolveAuxDNSBindTargets()
@@ -694,11 +744,9 @@ func (p *Proxy) bindDNS(ctx context.Context) (udpConn net.PacketConn, udp6Conn n
 		var pc6 net.PacketConn
 		if c6, err6 := p.listenDNSUDP(ctx, "udp6", net.JoinHostPort(bindIP6, portStr), filterAttacher); err6 == nil {
 			pc6 = c6
-		} else if errors.Is(err6, errDNSFilterAttach) {
-			_ = pc.Close()
-			_ = ln.Close()
-			return err6
-		} else if needV6 && (neterr.IsAddrInUse(err6) || neterr.IsBindExcluded(err6)) {
+		} else if !needV6 && bindaddr.IsIPv6Unavailable(err6) {
+			// IPv6 is disabled on this host/loopback; IPv4 DNS alone suffices.
+		} else {
 			_ = pc.Close()
 			_ = ln.Close()
 			return err6
@@ -706,7 +754,9 @@ func (p *Proxy) bindDNS(ctx context.Context) (udpConn net.PacketConn, udp6Conn n
 		var ln6 net.Listener
 		if t6, err6 := listenExactDNSTCP(context.Background(), "tcp6", net.JoinHostPort(bindIP6, portStr)); err6 == nil {
 			ln6 = t6
-		} else if needV6 && (neterr.IsAddrInUse(err6) || neterr.IsBindExcluded(err6)) {
+		} else if !needV6 && bindaddr.IsIPv6Unavailable(err6) {
+			// IPv6 is disabled on this host/loopback; IPv4 DNS alone suffices.
+		} else {
 			if pc6 != nil {
 				_ = pc6.Close()
 			}
@@ -1130,7 +1180,35 @@ func (p *Proxy) resolveUncachedDNSResponse(question dns.Question, mode models.Mo
 		mark := p.dnsCallRound()
 		// Use recorded DNS mocks only.
 		if mockingEnabled {
-			if resp, mocked := p.getMockedDNSResponse(question); mocked {
+			resp, mocked, err := p.getMockedDNSResponse(question)
+			if err != nil {
+				p.logger.Error("DNS mock window lookup failed; failing closed with SERVFAIL",
+					zap.String("qname", question.Name),
+					zap.Uint16("qtype", question.Qtype),
+					zap.Error(err))
+				if p.errChannel != nil || p.workersServed() {
+					now := time.Now()
+					report := &models.MockMismatchReport{
+						At:            now,
+						Protocol:      "DNS",
+						ActualSummary: fmt.Sprintf("%s %s", dns.TypeToString[question.Qtype], question.Name),
+						Command:       dns.TypeToString[question.Qtype],
+						NextSteps:     fmt.Sprintf("Keploy internal error: DNS mock window store read failed (%v); inspect agent logs and disk/temp storage.", err),
+						HostTag:       p.dnsKeys().HostTag(question.Name),
+					}
+					integrations.StampMark(report, mark)
+					p.sendDNSMiss(models.ParserError{
+						ParserErrorType: models.ErrMockNotFound,
+						Err:             fmt.Errorf("keploy internal DNS mock window lookup error for %s (%s): %w", p.dnsName(question.Name), dns.TypeToString[question.Qtype], err),
+						At:              now,
+						MismatchReport:  report,
+					}, question)
+				}
+				msg := new(dns.Msg)
+				msg.SetRcode(&dns.Msg{Question: []dns.Question{question}}, dns.RcodeServerFailure)
+				return dnsCacheEntry{Msg: msg}
+			}
+			if mocked {
 				return p.replayDNSAnswer(question, resp)
 			}
 		}
@@ -1611,17 +1689,20 @@ func (p *Proxy) dnsCallRound() integrations.CallRound {
 	return integrations.MarkCallRound(mgr)
 }
 
-func (p *Proxy) getMockedDNSResponse(question dns.Question) (dnsCacheEntry, bool) {
+func (p *Proxy) getMockedDNSResponse(question dns.Question) (dnsCacheEntry, bool, error) {
 	mgr := p.getMockManager()
 	if mgr == nil {
-		return dnsCacheEntry{}, false
+		return dnsCacheEntry{}, false, nil
 	}
 
 	// DNS mocks are stateless config mocks — no need to consume or
 	// bump SortOrder. Just find and return the matching response.
-	filteredMocks, unfilteredMocks := mgr.GetStatelessMocks(models.DNS, question.Name)
+	filteredMocks, unfilteredMocks, err := mgr.GetStatelessMocksWithErr(models.DNS, question.Name)
+	if err != nil {
+		return dnsCacheEntry{}, false, err
+	}
 	if len(filteredMocks) == 0 && len(unfilteredMocks) == 0 {
-		return dnsCacheEntry{}, false
+		return dnsCacheEntry{}, false, nil
 	}
 
 	// A question may hold up to three recorded answers, one of each kind
@@ -1641,9 +1722,9 @@ func (p *Proxy) getMockedDNSResponse(question dns.Question) (dnsCacheEntry, bool
 		}
 	}
 	if best == nil {
-		return dnsCacheEntry{}, false
+		return dnsCacheEntry{}, false, nil
 	}
-	return dnsMockAnswer(best, p.logger), true
+	return dnsMockAnswer(best, p.logger), true, nil
 }
 
 // replayDNSAnswer is a replay's answer to question, whose best recorded answer

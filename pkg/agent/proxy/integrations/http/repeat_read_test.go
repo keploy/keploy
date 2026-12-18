@@ -185,10 +185,11 @@ func TestRepeatReadNoiseIsTheMatchersHeaderNoise(t *testing.T) {
 		{DisableAutoHeaderNoise: true},
 		{NoiseConfig: map[string]map[string][]string{"header": {"Referer": {}, "X-Trace": {`^t-`}, "traceparent": {`^00-`}}}},
 	} {
-		whole, pats := splitHeaderNoise(zap.NewNop(), NewRequestNoise(zap.NewNop(), opts).Header)
+		reqNoise := NewRequestNoise(zap.NewNop(), opts)
+		whole, pats := splitHeaderNoise(zap.NewNop(), reqNoise.Header)
 		n := NewRepeatReadNoise(opts)
-		if fmt.Sprint(n.whole) != fmt.Sprint(whole) || fmt.Sprint(patsOf(n.pats)) != fmt.Sprint(patsOf(pats)) {
-			t.Errorf("%+v: the proof's noise %v %v is not the matcher's %v %v", opts, n.whole, patsOf(n.pats), whole, patsOf(pats))
+		if fmt.Sprint(n.whole) != fmt.Sprint(whole) || fmt.Sprint(n.valueOnly) != fmt.Sprint(reqNoise.HeaderValueOnly) || fmt.Sprint(patsOf(n.pats)) != fmt.Sprint(patsOf(pats)) {
+			t.Errorf("%+v: the proof's noise %v %v %v is not the matcher's %v %v %v", opts, n.whole, n.valueOnly, patsOf(n.pats), whole, reqNoise.HeaderValueOnly, patsOf(pats))
 		}
 	}
 }

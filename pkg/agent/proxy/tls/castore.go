@@ -32,8 +32,8 @@ type caStore interface {
 	loadOrGenerate(logger *zap.Logger) (*caState, error)
 	// persistsKey reports whether the key is kept across runs. It drives whether
 	// native teardown removes the system-store install: an ephemeral run removes
-	// what it installed, while a persisted per-user Windows CA keeps its install
-	// so the user is not re-prompted on the next run.
+	// what it installed, while a persisted per-pod CA keeps its key across
+	// sidecar restarts.
 	persistsKey() bool
 }
 
@@ -44,11 +44,17 @@ type caStore interface {
 //     running app keeps trusting its leaves. If we are in a cluster but no
 //     agent-only dir was mounted, fall back to in-memory (never write the key to
 //     an app-readable volume) and say so loudly.
-//   - native Windows: persist per-user so the ROOT-store trust prompt fires at
-//     most once rather than every run.
-//   - everything else (native Linux, native macOS, docker run / compose): keep
-//     the key in memory only — pure per-run.
+//   - everything else (native Linux, native macOS, native Windows, docker run /
+//     compose): keep the key in memory only — pure per-run, never written to
+//     disk.
 func selectCAStore(logger *zap.Logger, isDocker bool) caStore {
+	return selectCAStoreForOS(logger, isDocker, runtime.GOOS)
+}
+
+func selectCAStoreForOS(logger *zap.Logger, isDocker bool, goos string) caStore {
+	if goos == "windows" {
+		return &ephemeralStore{}
+	}
 	if isDocker && os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
 		dir := os.Getenv(EnvCAKeyDir)
 		switch {
@@ -66,12 +72,6 @@ func selectCAStore(logger *zap.Logger, isDocker bool) caStore {
 			return &fileStore{dir: dir, label: "kubernetes per-pod"}
 		}
 		return &ephemeralStore{}
-	}
-
-	if runtime.GOOS == "windows" {
-		if dir := windowsCAKeyDir(logger); dir != "" {
-			return &fileStore{dir: dir, label: "windows per-user"}
-		}
 	}
 
 	return &ephemeralStore{}
@@ -93,9 +93,11 @@ func isSubPath(parent, child string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// windowsCAKeyDir returns a per-user directory for the persisted CA on Windows,
-// or "" if none can be resolved (in which case the caller falls back to an
-// ephemeral in-memory CA).
+// windowsCAKeyDir returns the per-user directory where older Keploy versions
+// persisted the Windows CA key/cert (%LOCALAPPDATA%\Keploy\ca), or "" if none
+// can be resolved. Current versions keep Windows CA keys strictly in memory;
+// this helper is retained so legacy cleanup and `keploy ca clean` can locate
+// and remove previously persisted files.
 func windowsCAKeyDir(logger *zap.Logger) string {
 	base := os.Getenv("LOCALAPPDATA")
 	if base == "" {

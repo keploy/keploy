@@ -1424,8 +1424,9 @@ func TestDesyncedRelayKeepsFeedingAResyncCapableParser(t *testing.T) {
 	}
 }
 
-// A TLS upgrade the relay could not make is a capture loss: what follows on
-// the connection is not parsed, so the relay says so, once per failed upgrade.
+// A TLS upgrade the relay could not make is a capture loss once the client's
+// bytes go through after it: they are not parsed, so the relay says so, once
+// (TestAnUpgradeNotMadeIsChargedOnlyForRawBytesAfterIt covers more).
 func TestAFailedTLSUpgradeIsACaptureLoss(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex
@@ -1440,6 +1441,9 @@ func TestAFailedTLSUpgradeIsACaptureLoss(t *testing.T) {
 	if ack := <-h.r.Acks(); ack.OK {
 		t.Fatal("expected OK=false without an upgrader")
 	}
+	// What the client sends next goes through raw: that is the loss.
+	h.writeClient([]byte{0x16})
+	h.readDest(1)
 	mu.Lock()
 	defer mu.Unlock()
 	if len(kinds) != 1 || kinds[0] != models.CaptureLossSTARTTLS {

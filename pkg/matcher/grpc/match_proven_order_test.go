@@ -1,6 +1,7 @@
 package grpc
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -97,7 +98,7 @@ func TestCanonicalizeKeepingRepeatedOrder(t *testing.T) {
 // the switch with that said where the user reads a failure: the result's
 // assessment (persisted in the report, rendered in JUnit) carries the reason
 // and the proto-files way out for a map, graded as a reordered JSON array is.
-// A value change is graded as before.
+// A value change is graded as one, field by field, with no reorder reason.
 func TestMatch_ProvenSwitchSaysAProtoscopeReorderIsOne(t *testing.T) {
 	const recorded = "1: {\"ord_A\"}\n1: {\"ord_B\"}"
 	tc, answer := protoscopeCase(recorded)
@@ -108,14 +109,15 @@ func TestMatch_ProvenSwitchSaysAProtoscopeReorderIsOne(t *testing.T) {
 		t.Fatalf("assessment %+v, risk %s, categories %v; want the reorder reason with the proto-files hint, MEDIUM, SCHEMA_UNCHANGED", a, res.FailureInfo.Risk, res.FailureInfo.Category)
 	}
 	_, res = Match(tc, answer("1: {\"ord_A\"}\n1: {\"ord_C\"}"), map[string]map[string][]string{}, true, zap.NewNop(), false)
-	if res.FailureInfo.Assessment != nil || res.FailureInfo.Risk != models.High || len(res.FailureInfo.Category) != 1 || res.FailureInfo.Category[0] != models.SchemaBroken {
-		t.Fatalf("a value change: assessment %+v, risk %s, categories %v; want HIGH SCHEMA_BROKEN as before", res.FailureInfo.Assessment, res.FailureInfo.Risk, res.FailureInfo.Category)
+	if a := res.FailureInfo.Assessment; a == nil || !slices.Equal(a.ValueChanges, []string{"1"}) || strings.Contains(strings.Join(a.Reasons, " "), "another order") ||
+		res.FailureInfo.Risk != models.Medium || !slices.Equal(res.FailureInfo.Category, []models.FailureCategory{models.SchemaUnchanged}) {
+		t.Fatalf("a value change: assessment %+v, risk %s, categories %v; want field 1's value changed, no reorder reason, MEDIUM SCHEMA_UNCHANGED", res.FailureInfo.Assessment, res.FailureInfo.Risk, res.FailureInfo.Category)
 	}
 }
 
 // A stream is graded a reorder only if every message that differs is one: a
 // first message only reordered and a second with a changed value is a real
-// change (HIGH, SCHEMA_BROKEN), with no reorder reason.
+// change, graded with no reorder reason.
 func TestMatch_ProvenSwitchGradesAStreamByEveryMessage(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
 	msgs := func(bodies ...string) []models.GrpcLengthPrefixedMessage {
@@ -130,8 +132,8 @@ func TestMatch_ProvenSwitchGradesAStreamByEveryMessage(t *testing.T) {
 	live := answer("")
 	live.SetMessages(msgs("1: {\"ord_B\"}\n1: {\"ord_A\"}", "2: 999"))
 	ok, res := Match(tc, live, map[string]map[string][]string{}, true, zap.NewNop(), false)
-	if ok || res.FailureInfo.Risk != models.High || res.FailureInfo.Assessment != nil {
-		t.Fatalf("matched %v, risk %s, assessment %+v; want a real change: HIGH, no reorder reason", ok, res.FailureInfo.Risk, res.FailureInfo.Assessment)
+	if a := res.FailureInfo.Assessment; ok || res.FailureInfo.Risk != models.Medium || a == nil || strings.Contains(strings.Join(a.Reasons, " "), "another order") {
+		t.Fatalf("matched %v, risk %s, assessment %+v; want a real change: MEDIUM (a changed value), no reorder reason", ok, res.FailureInfo.Risk, res.FailureInfo.Assessment)
 	}
 	live.SetMessages(msgs("1: {\"ord_B\"}\n1: {\"ord_A\"}", "2: 100"))
 	if _, res := Match(tc, live, map[string]map[string][]string{}, true, zap.NewNop(), false); res.FailureInfo.Risk != models.Medium || res.FailureInfo.Assessment == nil {

@@ -442,6 +442,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	//     (PIDMapReader). Read here, with the compose app still parked.
 	pidBase := m.pidMapBaseline(ctx, "record")
 	lossesBase := m.captureLossBaseline(ctx)
+	defaultLossBase := m.defaultRecordLossBaseline(ctx)
 
 	// 5. Release the compose app now that the capture is armed and draining.
 	//    This is the post-arm half of step 2 — see releaseComposeApp.
@@ -523,6 +524,10 @@ func (m *mockService) Record(ctx context.Context) error {
 	pidCheck := m.pidMapRefusedDuring(persistCtx, pidBase, "record")
 	// So is what else it could not capture (under the proven switch).
 	lostAll, lostErr := m.captureLossesDuring(persistCtx, lossesBase)
+	// In default mode (switch off, outside compose), issue one final read
+	// before stopCapture() and warn on any judged capture losses without
+	// failing or discarding the recording.
+	m.warnDefaultRecordLosses(persistCtx, name, defaultLossBase)
 	// A record that is judged keeps what it captured whatever the agent
 	// could not capture (design v14 §7.5): each test's window carries what
 	// was lost while it ran or before it (a loss charges the test open when

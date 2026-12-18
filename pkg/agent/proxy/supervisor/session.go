@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"net"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -159,7 +160,9 @@ type Session struct {
 	// endedWithConnectionShift, one bit per fakeconn.Direction: that stream
 	// ended because its connection did (MarkEndedWithConnection); from
 	// clientEndShift, which end that records no fault the client's own end
-	// was, first or not (ClientEndNoFault); and, from clientEndErrnoShift,
+	// was, first or not (ClientEndNoFault); captureLossBit and
+	// losslessRelayBit for per-connection capture-loss and relay provenance
+	// (MarkCaptureLoss, MarkLosslessRelay); and, from clientEndErrnoShift,
 	// the errno the client's socket gave after the relay was done with it
 	// (MarkClientEndError). Internal; one word here, in the padding after
 	// the bools, so a Session stays in its size class with clientStopped.
@@ -309,6 +312,19 @@ type sessionStops struct {
 	// ClientEndNoFault observe it race-free. Kept out of line here so Session
 	// stays in the 640 B size class.
 	clientEndAt atomic.Int64
+	// stopBegunAt, when installed via SetStopBegunAt, returns the capture-clock
+	// instant at which the recording began stopping even before
+	// SyncMockManager.NoteStop fires (for example during a DaemonSet stop
+	// drain while parsers stay open to finish pre-stop calls). Kept out of
+	// line here so Session stays in the 640 B size class and sessions that
+	// never call SetStopBegunAt pay zero allocation.
+	stopBegunAt atomic.Pointer[func() time.Time]
+	// openHTTPObserver, when installed via SetOpenHTTPObserver, receives
+	// register/unregister callbacks from the HTTP/1.1 V2 recorder when a
+	// response head becomes whole and when that exchange finishes. Stored out
+	// of line here so Session stays in the 640 B size class and typed as any
+	// to avoid a supervisor -> integrations/http import cycle.
+	openHTTPObserver atomic.Pointer[any]
 }
 
 // madeStops is the session's sessionStops, made by the first call that needs
@@ -539,6 +555,50 @@ const endedWhereClientStoppedBit = 1 << (peerEndFirstShift + 4)
 // clientEndedBeforeDestBit, in peerEnds, after endedWhereClientStoppedBit:
 // ClientEndedBeforeDest.
 const clientEndedBeforeDestBit = 1 << (peerEndFirstShift + 5)
+
+// captureLossBit, in peerEnds, after clientEndedBeforeDestBit: the producer
+// observed per-connection capture loss on this connection (such as a relay tee
+// capture desync on either direction, a TCP copied_seq byte gap, or a capture
+// hole).
+const captureLossBit = 1 << (peerEndFirstShift + 6)
+
+// losslessRelayBit, in peerEnds, after captureLossBit: the producer is a
+// forwarding relay whose transport delivers traffic losslessly unless
+// captureLossBit is explicitly set (e.g. a tee drop).
+const losslessRelayBit = 1 << (peerEndFirstShift + 7)
+
+// MarkCaptureLoss records that the producer observed per-connection capture
+// loss on this connection (e.g. a relay tee desync on either direction, a TCP
+// copied_seq byte gap, or a capture hole). Unlike an agent-wide hook-loss
+// counter, this flag is scoped strictly to this connection. Nil-safe.
+func (s *Session) MarkCaptureLoss() {
+	if s == nil {
+		return
+	}
+	s.peerEnds.Or(captureLossBit)
+}
+
+// HasCaptureLoss reports whether the producer recorded per-connection capture
+// loss on this connection (MarkCaptureLoss). Nil-safe.
+func (s *Session) HasCaptureLoss() bool {
+	return s != nil && s.peerEnds.Load()&captureLossBit != 0
+}
+
+// MarkLosslessRelay records that this session is fed by a forwarding relay
+// that does not silently drop responses (any tee-level capture drop on this
+// connection still calls MarkCaptureLoss). Nil-safe.
+func (s *Session) MarkLosslessRelay() {
+	if s == nil {
+		return
+	}
+	s.peerEnds.Or(losslessRelayBit)
+}
+
+// IsLosslessRelay reports whether this session was marked by a lossless relay
+// producer (MarkLosslessRelay). Nil-safe.
+func (s *Session) IsLosslessRelay() bool {
+	return s != nil && s.peerEnds.Load()&losslessRelayBit != 0
+}
 
 // EndFollowedStop reports whether the first end of the connection
 // (FirstPeerEnded) was the application's stop, which records no fault
@@ -1017,6 +1077,93 @@ func (s *Session) RecordingStopAt() (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// SetStopBegunAt installs a callback returning the capture-clock instant at
+// which the recording began stopping, even before SyncMockManager.NoteStop
+// fires (for example during a DaemonSet stop drain while parsers stay open to
+// finish pre-stop calls). The callback returns the zero time while recording
+// is live. Stored out of line on sessionStops so Session stays in its 640 B
+// size class. Nil-safe; passing nil clears any installed callback without
+// allocating.
+func (s *Session) SetStopBegunAt(fn func() time.Time) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		if p := s.stops.Load(); p != nil {
+			p.stopBegunAt.Store(nil)
+		}
+		return
+	}
+	s.madeStops().stopBegunAt.Store(&fn)
+}
+
+// StopBegunInstant reports the capture-clock stop instant from SetStopBegunAt
+// when the producer has noted a recording stop, or (zero, false) when none
+// was installed or the callback returns the zero time. Nil-safe.
+func (s *Session) StopBegunInstant() (time.Time, bool) {
+	if s == nil {
+		return time.Time{}, false
+	}
+	p := s.stops.Load()
+	if p == nil {
+		return time.Time{}, false
+	}
+	fp := p.stopBegunAt.Load()
+	if fp == nil {
+		return time.Time{}, false
+	}
+	at := (*fp)()
+	return at, !at.IsZero()
+}
+
+func isNilObserver(obs any) bool {
+	if obs == nil {
+		return true
+	}
+	rv := reflect.ValueOf(obs)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+// SetOpenHTTPObserver installs an observer notified by the HTTP/1.1 V2
+// recorder when a response head is whole and when that exchange finishes.
+// Stored out of line on sessionStops so Session stays in its 640 B size class.
+// Nil-safe; passing nil or a typed-nil value clears any installed observer
+// without allocating.
+func (s *Session) SetOpenHTTPObserver(obs any) {
+	if s == nil {
+		return
+	}
+	if isNilObserver(obs) {
+		if p := s.stops.Load(); p != nil {
+			p.openHTTPObserver.Store(nil)
+		}
+		return
+	}
+	s.madeStops().openHTTPObserver.Store(&obs)
+}
+
+// OpenHTTPObserver returns the observer installed via SetOpenHTTPObserver,
+// or nil when none was set. Nil-safe.
+func (s *Session) OpenHTTPObserver() any {
+	if s == nil {
+		return nil
+	}
+	p := s.stops.Load()
+	if p == nil {
+		return nil
+	}
+	op := p.openHTTPObserver.Load()
+	if op == nil {
+		return nil
+	}
+	return *op
+}
+
 // OrphanSpans is where a Session's unrecordable spans go instead of its manager
 // (Session.Orphans). *syncMock.Spans is one.
 type OrphanSpans interface {
@@ -1307,6 +1454,7 @@ func (s *Session) emitMockCore(m *models.Mock, shutdown bool) (bool, error) {
 		if !shutdown {
 			if ctx := s.Ctx; ctx != nil {
 				if err := ctx.Err(); err != nil {
+					mgr.NotePostRecordRefusedAtStop(m)
 					s.ReportLeftOut(m, LeftOutRefusedAtStop)
 					return true, err
 				}
@@ -1462,6 +1610,14 @@ func ResetLeftOutWarningsForTest() { leftOutWarns.Reset(); tunnelWarns.Reset() }
 // nil m is reported as a mock with no times: the flag it was left out for has
 // been taken, so it must still be counted. Nil-safe.
 func (s *Session) ReportLeftOut(m *models.Mock, reason string) {
+	s.ReportLeftOutNamed(m, exchangeNameFromMock(m), reason)
+}
+
+// ReportLeftOutNamed is ReportLeftOut that also records a sanitized exchange
+// identity (such as "METHOD host/path", never query parameters, credentials,
+// headers, or body payload) in the log entry and forwards it to any
+// WithLeftOutHook attached to Session.Ctx. Nil-safe.
+func (s *Session) ReportLeftOutNamed(m *models.Mock, exchange, reason string) {
 	if s == nil {
 		return
 	}
@@ -1469,17 +1625,27 @@ func (s *Session) ReportLeftOut(m *models.Mock, reason string) {
 	if m == nil {
 		m = &models.Mock{}
 	}
+	exchange = SanitizeExchangeName(exchange)
+	if exchange == "" {
+		exchange = exchangeNameFromMock(m)
+	}
 	unread := m.IsUndelivered()
 	spanned := !unread && s.spanLeftOut(m.Spec.ReqTimestampMock, m.Spec.ResTimestampMock)
 	s.manager().NoteMockLeftOut()
 	if s.OnPendingCleared != nil {
 		s.OnPendingCleared()
 	}
+	if hook := LeftOutHook(s.Ctx); hook != nil {
+		hook(m.Kind, exchange, reason)
+	}
 	if s.Logger == nil {
 		return
 	}
 	fields := []zap.Field{zap.String("connID", s.ClientConnID), zap.String("mockName", m.Name),
 		zap.String("kind", string(m.Kind)), zap.String("reason", reason), zap.Bool("spanRecorded", spanned)}
+	if exchange != "" {
+		fields = append(fields, zap.String("exchange", exchange))
+	}
 	cause := leftOutCause(reason)
 	class := leftOutClass(cause)
 	ok, held, _ := leftOutWarns.AllowOr(cause, class)
@@ -1627,6 +1793,13 @@ func (s *Session) ReportTunnel(host string) {
 // streams' end, and reports an exchange the end cut as it would before the
 // stop. Nil-safe.
 func (s *Session) ReportStoppedOn(kind models.Kind, reqTs time.Time, reason string) {
+	s.ReportStoppedOnNamed(kind, reqTs, "", reason)
+}
+
+// ReportStoppedOnNamed is ReportStoppedOn that also carries the sanitized
+// exchange identity (e.g. "METHOD host/path") of the exchange the parser
+// stopped on. Nil-safe.
+func (s *Session) ReportStoppedOnNamed(kind models.Kind, reqTs time.Time, exchange, reason string) {
 	if s == nil {
 		return
 	}
@@ -1634,10 +1807,10 @@ func (s *Session) ReportStoppedOn(kind models.Kind, reqTs time.Time, reason stri
 	if mark, ok := s.TakeMockIncomplete(); ok {
 		reason = mark + ": " + reason
 	}
-	s.ReportLeftOut(&models.Mock{
+	s.ReportLeftOutNamed(&models.Mock{
 		Kind: kind,
 		Spec: models.MockSpec{ReqTimestampMock: reqTs, ResTimestampMock: stop},
-	}, reason)
+	}, exchange, reason)
 }
 
 // StoppedAt is the instant this connection stopped being recorded: the first of

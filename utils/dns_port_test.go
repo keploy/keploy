@@ -20,7 +20,7 @@ func udpPicks(t *testing.T, closeFails bool, taken ...uint32) *[]uint32 {
 	asked := &[]uint32{}
 	udpListen = func(network, address string) (net.PacketConn, error) {
 		var port uint32
-		if _, err := fmt.Sscanf(address, ":%d", &port); err != nil || network != "udp" {
+		if _, err := fmt.Sscanf(address, "127.0.0.1:%d", &port); err != nil || network != "udp4" {
 			return nil, fmt.Errorf("unexpected UDP bind on %s %s", network, address)
 		}
 		*asked = append(*asked, port)
@@ -77,7 +77,7 @@ func TestADNSPortsProbeBindsUDPBesideTCP(t *testing.T) {
 			t.Cleanup(func() { portListen = wasTCP })
 			var opened []*pickListener
 			portListen = func(_ context.Context, network, address string) (net.Listener, error) {
-				if network != "tcp" || address != fmt.Sprintf(":%d", port) {
+				if network != "tcp4" || address != fmt.Sprintf("127.0.0.1:%d", port) {
 					return nil, fmt.Errorf("unexpected TCP listen on %s %s", network, address)
 				}
 				l := &pickListener{port: port}
@@ -120,7 +120,7 @@ func TestTheOSsPickForADNSPortIsFreeOverUDP(t *testing.T) {
 		udpSeq := []int{59001, 59002, 59003}
 		var openedUDP []*udpStandIn
 		udpListen = func(network, address string) (net.PacketConn, error) {
-			if network != "udp" || address != ":0" {
+			if network != "udp4" || address != "127.0.0.1:0" {
 				return nil, fmt.Errorf("unexpected UDP bind on %s %s", network, address)
 			}
 			if n := len(openedUDP); n > 0 && openedUDP[n-1].closed {
@@ -137,7 +137,7 @@ func TestTheOSsPickForADNSPortIsFreeOverUDP(t *testing.T) {
 		var checkedTCP []uint32
 		portListen = func(_ context.Context, network, address string) (net.Listener, error) {
 			var p uint32
-			if _, err := fmt.Sscanf(address, ":%d", &p); err != nil || network != "tcp" {
+			if _, err := fmt.Sscanf(address, "127.0.0.1:%d", &p); err != nil || network != "tcp4" {
 				return nil, fmt.Errorf("unexpected TCP listen on %s %s", network, address)
 			}
 			// Verify the matching UDP socket is STILL open while TCP is bound.
@@ -185,13 +185,13 @@ func TestTheOSsPickForADNSPortIsFreeOverUDP(t *testing.T) {
 		var openedTCP []*pickListener
 		var checkedUDP []uint32
 		udpListen = func(network, address string) (net.PacketConn, error) {
-			if address == ":0" {
+			if address == "127.0.0.1:0" {
 				p := nextUDP
 				nextUDP++
 				return &udpStandIn{port: p}, nil
 			}
 			var p uint32
-			if _, err := fmt.Sscanf(address, ":%d", &p); err != nil {
+			if _, err := fmt.Sscanf(address, "127.0.0.1:%d", &p); err != nil {
 				return nil, err
 			}
 			// Verify the matching TCP listener is STILL held open while UDP is probed.
@@ -211,7 +211,7 @@ func TestTheOSsPickForADNSPortIsFreeOverUDP(t *testing.T) {
 			return &udpStandIn{port: int(p)}, nil
 		}
 		portListen = func(_ context.Context, network, address string) (net.Listener, error) {
-			if address == ":0" {
+			if address == "127.0.0.1:0" {
 				// Verify every previously rejected TCP :0 pick stays held until stage 2 returns.
 				if n := len(openedTCP); n > 0 && openedTCP[n-1].closed {
 					t.Errorf("previous rejected TCP pick %d was closed before next :0 ask", openedTCP[n-1].port)
@@ -223,7 +223,7 @@ func TestTheOSsPickForADNSPortIsFreeOverUDP(t *testing.T) {
 			}
 			// Every port in the 55000..55099 UDP cursor block is excluded on TCP!
 			var p uint32
-			if _, err := fmt.Sscanf(address, ":%d", &p); err != nil {
+			if _, err := fmt.Sscanf(address, "127.0.0.1:%d", &p); err != nil {
 				return nil, err
 			}
 			if p >= 55000 && p < 55100 {
@@ -251,7 +251,7 @@ func TestTheOSsPickForADNSPortIsFreeOverUDP(t *testing.T) {
 		nextUDP := 55000
 		nextTCP := 63300
 		udpListen = func(network, address string) (net.PacketConn, error) {
-			if address == ":0" {
+			if address == "127.0.0.1:0" {
 				p := nextUDP
 				nextUDP++
 				return &udpStandIn{port: p}, nil
@@ -260,7 +260,7 @@ func TestTheOSsPickForADNSPortIsFreeOverUDP(t *testing.T) {
 			return nil, errors.New("WSAEACCES udp excluded")
 		}
 		portListen = func(_ context.Context, network, address string) (net.Listener, error) {
-			if address == ":0" {
+			if address == "127.0.0.1:0" {
 				p := nextTCP
 				nextTCP++
 				return &pickListener{port: p}, nil
@@ -334,7 +334,7 @@ func TestTheOSsPickForADNSPortIsFreeOverUDP(t *testing.T) {
 		nextUDP := 55000
 		nextTCP := 63300
 		udpListen = func(network, address string) (net.PacketConn, error) {
-			if address == ":0" {
+			if address == "127.0.0.1:0" {
 				p := nextUDP
 				nextUDP++
 				return &udpStandIn{port: p}, nil
@@ -342,7 +342,7 @@ func TestTheOSsPickForADNSPortIsFreeOverUDP(t *testing.T) {
 			return nil, errors.New("udp blocked")
 		}
 		portListen = func(_ context.Context, network, address string) (net.Listener, error) {
-			if address == ":0" {
+			if address == "127.0.0.1:0" {
 				p := nextTCP
 				nextTCP++
 				return &pickListener{port: p}, nil
@@ -388,7 +388,7 @@ func TestTheOSsPickForADNSPortIsFreeOverUDP(t *testing.T) {
 		udpAsks := 0
 		nextTCP := 62000
 		udpListen = func(network, address string) (net.PacketConn, error) {
-			if address == ":0" {
+			if address == "127.0.0.1:0" {
 				udpAsks++
 				if udpAsks <= 2 {
 					return &udpStandIn{port: 54000 + udpAsks}, nil
@@ -398,7 +398,7 @@ func TestTheOSsPickForADNSPortIsFreeOverUDP(t *testing.T) {
 			return nil, errors.New("udp blocked")
 		}
 		portListen = func(_ context.Context, network, address string) (net.Listener, error) {
-			if address == ":0" {
+			if address == "127.0.0.1:0" {
 				p := nextTCP
 				nextTCP++
 				return &pickListener{port: p}, nil
@@ -420,7 +420,7 @@ func TestTheOSsPickForADNSPortIsFreeOverUDP(t *testing.T) {
 		// Full stage 1 (9 UDP picks, all TCP-blocked) + stage 2 :0 fails immediately (0 TCP picks).
 		nextUDP := 56000
 		udpListen = func(network, address string) (net.PacketConn, error) {
-			if address == ":0" {
+			if address == "127.0.0.1:0" {
 				p := nextUDP
 				nextUDP++
 				return &udpStandIn{port: p}, nil
@@ -428,7 +428,7 @@ func TestTheOSsPickForADNSPortIsFreeOverUDP(t *testing.T) {
 			return nil, errors.New("udp blocked")
 		}
 		portListen = func(_ context.Context, network, address string) (net.Listener, error) {
-			if address == ":0" {
+			if address == "127.0.0.1:0" {
 				return nil, errTCPZero
 			}
 			return nil, errors.New("tcp blocked")
@@ -451,7 +451,7 @@ func TestTheOSsPickForADNSPortIsFreeOverUDP(t *testing.T) {
 		t.Cleanup(func() { udpListen, portListen = wasUDP, wasTCP })
 
 		udpListen = func(network, address string) (net.PacketConn, error) {
-			if address == ":0" {
+			if address == "127.0.0.1:0" {
 				return &udpStandIn{port: 40001, closeFails: true}, nil
 			}
 			return nil, errors.New("unexpected")

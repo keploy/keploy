@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
@@ -343,7 +344,7 @@ func (w *captureWatch) afterTestCases(ctx context.Context) {
 		case <-readCtx.Done():
 		}
 	}()
-	now, err := w.reader.GetCaptureLosses(readCtx)
+	now, err := w.reader.GetCaptureLosses(coreAgent.WithFinalCaptureLossRead(readCtx))
 	now = now.Without(models.CaptureLossContainerUnread) // charged by its mock (mapped)
 	w.mu.Lock()
 	defer w.mu.Unlock()

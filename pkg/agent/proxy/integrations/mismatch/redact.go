@@ -11,7 +11,7 @@ const ValueRedacted = "(redacted)"
 
 // sensitiveKeyTokens marks header / query / body key names whose values must
 // never be printed into a report (they commonly carry credentials).
-var sensitiveKeyTokens = []string{"auth", "key", "token", "secret", "cookie", "signature", "credential", "password", "passwd", "pwd"}
+var sensitiveKeyTokens = []string{"auth", "key", "token", "secret", "cookie", "signature", "hmac", "credential", "password", "passwd", "pwd"}
 
 // IsSensitiveKey reports whether a header, query-param, or JSON body key/path
 // looks like it carries a credential and should be redacted.

@@ -981,8 +981,11 @@ func extraFlagOn(args []string, name string) bool {
 // GenerateKeployAgentService creates a Docker Compose service configuration for keploy-agent
 // based on the SetupOptions and returns it as a yaml.Node that can be appended to a compose file
 func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Node, error) {
-	// Build the Docker image name
-	img := DockerConfig.DockerImage + ":v" + utils.Version
+	img, err := AgentImage()
+	if err != nil {
+		return nil, err
+	}
+	idc.logger.Debug("keploy agent compose service image", zap.String("image", img))
 
 	// Generate environment variables
 	envVars := []string{
@@ -1002,9 +1005,9 @@ func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Nod
 	if installationID != "" {
 		envVars = append(envVars, fmt.Sprintf("INSTALLATION_ID=%s", installationID))
 	}
-	// A run that is keploy's own (KEPLOY_INTERNAL, a CI run of a keploy/
-	// repository) says so to its agent's container, which gets neither the
-	// variable nor the CI's: its telemetry is then not counted as a user's.
+	// Forward explicit KEPLOY_INTERNAL to the agent container (containers do
+	// not inherit host environment variables); never relay a client-side CI or
+	// build verdict as KEPLOY_INTERNAL.
 	if e := telemetry.AgentEnv(); e != "" {
 		envVars = append(envVars, e)
 	}

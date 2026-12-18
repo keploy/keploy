@@ -29,11 +29,12 @@ import (
 // lock leaves that directory, with no certificate in it: nothing tells it from
 // a run starting, so it stays.
 const (
-	runDirPrefix  = "keploy-ca-"
-	runLockName   = "run.lock"
-	runCAFile     = "keploy-ca.crt"
-	runBundleFile = "keploy-ca-bundle.crt"
-	runEndedMark  = ".ended-"
+	runDirPrefix          = "keploy-ca-"
+	runLockName           = "run.lock"
+	runCAFile             = "keploy-ca.crt"
+	runBundleFile         = "keploy-ca-bundle.crt"
+	runJavaTrustStoreFile = "keploy-java-truststore.jks"
+	runEndedMark          = ".ended-"
 )
 
 // runDirPattern is the name of this user's run directories up to the random

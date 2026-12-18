@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -25,10 +26,14 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/rlimit"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/internal/testnet"
+	"go.keploy.io/server/v3/utils/bindaddr"
+	"go.keploy.io/server/v3/utils/plaintcp"
 )
 
 // ingressHoldAgent loads keploy's main object as the agent does and returns
@@ -269,19 +274,31 @@ func TestAMovedPortIsHeldByTheParkUntilItsForwarderListens(t *testing.T) {
 
 func listenerProtocol(t *testing.T, ln net.Listener) int {
 	t.Helper()
-	rc, err := ln.(*net.TCPListener).SyscallConn()
-	if err != nil {
-		t.Fatal(err)
+	listeners := []net.Listener{ln}
+	if ml, ok := ln.(*bindaddr.MultiListener); ok {
+		listeners = ml.Listeners()
 	}
-	var p int
-	var gerr error
-	if err := rc.Control(func(fd uintptr) { p, gerr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PROTOCOL) }); err != nil {
-		t.Fatal(err)
+	var first int
+	for i, l := range listeners {
+		rc, err := l.(*net.TCPListener).SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p int
+		var gerr error
+		if err := rc.Control(func(fd uintptr) { p, gerr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PROTOCOL) }); err != nil {
+			t.Fatal(err)
+		}
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		if i == 0 {
+			first = p
+		} else if p != first {
+			t.Fatalf("MultiListener socket %d protocol = %d, want %d", i, p, first)
+		}
 	}
-	if gerr != nil {
-		t.Fatal(gerr)
-	}
-	return p
+	return first
 }
 
 // ingressSockHelperEnv runs the test binary as an app process in the hold's
@@ -701,4 +718,113 @@ func TestTheLookupParksWhereTheGoNotesSayTheAppsSocketsTakeCalls(t *testing.T) {
 			}
 		})
 	}
+}
+
+// startIngressHold forwards reserved ports through loadIngressHold into
+// openIngressPark so the park listener never claims a reserved agent port on
+// a real kernel, releases any colliding socket before returning, and fails
+// closed if no non-reserved port can be bound.
+func TestStartIngressHoldAvoidsReservedPort(t *testing.T) {
+	pickFreePort := func(t *testing.T) uint16 {
+		t.Helper()
+		probe, err := plaintcp.Listen(context.Background(), "tcp", "[::]:0")
+		if err != nil {
+			t.Fatalf("pick free port: %v", err)
+		}
+		port := ingressParkListenerPort(probe)
+		_ = probe.Close()
+		if port == 0 {
+			t.Fatalf("probe bound port 0 (%v)", probe.Addr())
+		}
+		return port
+	}
+
+	t.Run("skips reserved port end-to-end through startIngressHold", func(t *testing.T) {
+		h := ingressHoldAgent(t)
+		reserved := pickFreePort(t)
+		reservedAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(reserved)))
+
+		origListen := ingressParkListen
+		t.Cleanup(func() { ingressParkListen = origListen })
+
+		calls := 0
+		ingressParkListen = func(ctx context.Context, network, address string) (net.Listener, error) {
+			calls++
+			if calls == 1 {
+				return origListen(ctx, network, reservedAddr)
+			}
+			return origListen(ctx, network, address)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(func() {
+			cancel()
+			h.closeIngressHold()
+		})
+		h.startIngressHold(ctx, holdCgroup(t), reserved)
+		if !h.IngressHeld() {
+			t.Fatal("the hold did not start after retrying past the reserved port")
+		}
+		if calls < 2 {
+			t.Fatalf("ingressParkListen calls = %d, want >= 2", calls)
+		}
+		park := h.IngressParkListener()
+		parkPort := ingressParkListenerPort(park)
+		if parkPort == 0 || parkPort == reserved {
+			t.Fatalf("park bound port %d, want non-zero port != reserved %d", parkPort, reserved)
+		}
+		armPark(t, h)
+
+		// The colliding listener on reserved must have been closed before
+		// startIngressHold returned so the agent's own listener can bind it.
+		rebind, err := plaintcp.Listen(context.Background(), "tcp", reservedAddr)
+		if err != nil {
+			t.Fatalf("reserved port %d remained occupied after startIngressHold: %v", reserved, err)
+		}
+		_ = rebind.Close()
+	})
+
+	t.Run("fails closed and releases reserved port on exhaustion", func(t *testing.T) {
+		h := ingressHoldAgent(t)
+		core, logs := observer.New(zapcore.WarnLevel)
+		h.logger = zap.New(core)
+		reserved := pickFreePort(t)
+		reservedAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(reserved)))
+
+		origListen := ingressParkListen
+		t.Cleanup(func() { ingressParkListen = origListen })
+
+		calls := 0
+		ingressParkListen = func(ctx context.Context, network, address string) (net.Listener, error) {
+			calls++
+			if calls == 1 {
+				return origListen(ctx, network, reservedAddr)
+			}
+			return nil, syscall.EADDRINUSE
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		h.startIngressHold(ctx, holdCgroup(t), reserved)
+		if h.IngressHeld() || h.IngressParkListener() != nil {
+			t.Fatalf("hold started despite failing to avoid reserved port %d", reserved)
+		}
+		if calls != 2 {
+			t.Fatalf("ingressParkListen calls = %d, want 2", calls)
+		}
+		rebind, err := plaintcp.Listen(context.Background(), "tcp", reservedAddr)
+		if err != nil {
+			t.Fatalf("reserved port %d remained occupied after exhausted startIngressHold: %v", reserved, err)
+		}
+		_ = rebind.Close()
+
+		warns := logs.FilterMessageSnippet("keploy cannot hold the application's port from its bind").All()
+		if len(warns) != 1 {
+			t.Fatalf("warn count = %d, want 1: %v", len(warns), logs.All())
+		}
+		errField, _ := warns[0].ContextMap()["error"].(string)
+		if !strings.Contains(errField, "could not avoid reserved ports") {
+			t.Fatalf("warn error = %q, want mention of could not avoid reserved ports", errField)
+		}
+	})
 }

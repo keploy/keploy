@@ -205,19 +205,20 @@ func (m *MockManager) servedAsNamed(caller *models.Mock) *models.Mock {
 	return m.servedAsIn(st, caller)
 }
 
-// outsideNow is the outside answers prepared for the current staging, nil
-// when none are. It takes no lock.
+// outsideNow is the outside answers prepared for the current staging, nil when
+// none are. It takes no lock.
 func (m *MockManager) outsideNow() *outsideState {
-	if st := m.exact.outside.cur.Load(); st != nil && st.epoch == m.stagingEpoch.Load() {
-		return st
+	st := m.exact.outside.cur.Load()
+	if st == nil || st.epoch != m.stagingEpoch.Load() {
+		return nil
 	}
-	return nil
+	return st
 }
 
 // servedAsIn is servedAsNamed read from st, the current staging's outside
 // answers.
 func (m *MockManager) servedAsIn(st *outsideState, caller *models.Mock) *models.Mock {
-	if r := st.staged[caller.Name]; r != nil {
+	if r := m.resolveOutsideStaged(st, caller); r != nil {
 		return m.servedAs(r)
 	}
 	if _, said := st.unstaged.LoadOrStore(caller.Name, true); !said {

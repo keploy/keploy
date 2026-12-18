@@ -15,14 +15,17 @@ import (
 // The patterns decodeText read a run's alphabet by before it read them
 // byte by byte (isHexRun, isB32Run).
 var (
-	hexRunPattern   = regexp.MustCompile(`^[0-9a-fA-F]+$`)
-	b32RunPattern   = regexp.MustCompile(`^[A-Z2-7]+=*$`)
-	b32LowerPattern = regexp.MustCompile(`^[a-z2-7]+=*$`)
+	hexRunPattern      = regexp.MustCompile(`^[0-9a-fA-F]+$`)
+	lowerHexRunPattern = regexp.MustCompile(`^[0-9a-f]+$`)
+	upperHexRunPattern = regexp.MustCompile(`^[0-9A-F]+$`)
+	b32RunPattern      = regexp.MustCompile(`^[A-Z2-7]+=*$`)
+	b32LowerPattern    = regexp.MustCompile(`^[a-z2-7]+=*$`)
 )
 
 // patternDecodeText is decodeText as it read a run's alphabets by their
 // patterns.
 func patternDecodeText(c string) (string, bool) {
+	singleHex := lowerHexRunPattern.MatchString(c) || upperHexRunPattern.MatchString(c)
 	if hexRunPattern.MatchString(c) && len(c)%2 == 0 {
 		if b, err := hex.DecodeString(c); err == nil && isASCIIText(b) {
 			return string(b), true
@@ -32,6 +35,12 @@ func patternDecodeText(c string) (string, bool) {
 		if b, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.TrimRight(strings.ToUpper(c), "=")); err == nil && len(b) > 0 && isASCIIText(b) {
 			return string(b), true
 		}
+	}
+	if singleHex {
+		if t, ok := b64Decode(c); ok && isASCIIText([]byte(t)) {
+			return t, true
+		}
+		return "", false
 	}
 	return b64Decode(c)
 }

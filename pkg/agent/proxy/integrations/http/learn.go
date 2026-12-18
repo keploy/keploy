@@ -65,8 +65,13 @@ type learnNoise struct {
 	// none.
 	declaredRules
 	// headers are the header names never compared: keploy.yml's, and the
-	// static list's (models.FlakyHeaders) but the credentials.
+	// presence-safe static list's (models.FlakyPresenceExcusedHeaderNoise +
+	// models.ProvenOnlyFlakyHeaders).
 	headers map[string]bool
+	// valueOnlyHeaders are the static signature/credential headers whose
+	// presence must match between recorded and live calls while their rotated
+	// values are ignored (models.ProvenFlakyValueOnlyHeaderNoise).
+	valueOnlyHeaders map[string]bool
 	// headerPats are keploy.yml's header entries with patterns, by
 	// lowercased name: such a header is compared unless its recorded and
 	// its live value each match one (headerCovers).
@@ -108,11 +113,12 @@ func (h *HTTP) newLearnNoise(opts models.OutgoingOptions, bodyNoise map[string][
 	n := learnNoise{body: matcher.NewNoiseLookup(bodyNoise), url: compileURLNoise(h.Logger, urlNoise)}
 	n.headers, n.headerPats = splitHeaderNoise(h.Logger, opts.NoiseConfig["header"])
 	n.ownHeaders = map[string]bool{}
+	n.valueOnlyHeaders = map[string]bool{}
 	if !opts.DisableAutoHeaderNoise {
 		// keploy.yml's own entry on a name the static lists hold wins, as
 		// NewRequestNoise keeps it for the strict matcher: a pattern the user
 		// gave such a header still holds both its values.
-		for _, k := range models.FlakyHeaders {
+		for k := range models.FlakyPresenceExcusedHeaderNoise() {
 			if credentialHeaders[k] {
 				continue
 			}
@@ -121,13 +127,19 @@ func (h *HTTP) newLearnNoise(opts models.OutgoingOptions, bodyNoise map[string][
 				n.headers[k] = true
 			}
 		}
-		// The proven switch's own additions, as the strict matcher reads
-		// them (models.ProvenFlakyHeaderNoise): the learn step runs under the
-		// switch only.
 		for _, k := range models.ProvenOnlyFlakyHeaders {
 			n.ownHeaders[k] = true
 			if _, user := n.headerPats[k]; !user {
 				n.headers[k] = true
+			}
+		}
+		for k := range models.ProvenFlakyValueOnlyHeaderNoise() {
+			if credentialHeaders[k] {
+				continue
+			}
+			n.ownHeaders[k] = true
+			if _, userPat := n.headerPats[k]; !userPat && !n.headers[k] {
+				n.valueOnlyHeaders[k] = true
 			}
 		}
 	}
@@ -275,6 +287,11 @@ func (n learnNoise) shape(p httpParts, d string) learn.Shape {
 			// keploy's own noise: never read. keploy.yml's is a leaf its
 			// noise excuses (httpKnown), which the learn step still reads
 			// for a variable's use (learn.Declarer).
+			continue
+		case n.valueOnlyHeaders[k] && n.ownHeaders[k]:
+			// Presence must still match on both sides, while rotated values
+			// are ignored and never learned.
+			s.Fixed["header_present."+k] = ""
 			continue
 		}
 		add("header."+k, v, false)
@@ -590,6 +607,18 @@ func (k httpKnown) ExcusedPair(rec, live learn.Leaf, inRec, inLive bool) (bool, 
 	// keploy.yml's entry with patterns is the user's word on the leaf: no
 	// noise learned there excuses a value its patterns refuse.
 	_, guarded := k.n.userPatterns(ref.Noise)
+	// AWS SigV4 Authorization is read by its parts before learned noise
+	// (founder decision 25, matching strict_compare.go): a call re-signed
+	// with the same region, service, terminator and signed headers is exact
+	// (no drift to learn as noise, and never a tie or false elsewhere match
+	// against another test's SigV4 call), while a call whose credential scope,
+	// signed headers or scheme changed is never excused by learned noise.
+	if inRec && inLive && !guarded && ref.Noise == "header.authorization" && !k.n.headers["authorization"] && (k.values == nil || !k.values.IsNoisy(rec.Value)) {
+		if _, recSigV4 := parseSigV4Authorization(rec.Value); recSigV4 {
+			diffs, ok := sigV4AuthorizationDiffs(rec.Value, live.Value)
+			return ok && len(diffs) == 0, false
+		}
+	}
 	_, clock := k.clocks[ref.Path]
 	_, declared := k.declared[ref.Path]
 	if !guarded && !clock && !declared && (learnedCovers(k.learned, ref.Path) || ref.Noise != ref.Path && hasKey(k.learned, ref.Noise)) {
@@ -2176,6 +2205,10 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, why
 				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
 			}
+			if why := n.sigV4Why(res.Diff.Drift, recordedParts(m), live, m); why != "" {
+				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, why
+				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
+			}
 			if m.Spec.ReqTimestampMock.IsZero() {
 				// A mock's earlier places are the recordings made before
 				// it (a pool mock's, every one; the test's own, those of
@@ -2195,7 +2228,74 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
 			}
 			givenVars := givenBindings(mockDb)
-			plan, why := learnPlan(tracker, test, answered, c.Shape, own, learned, earlier, givenVars)
+			var plan pairing
+			if len(res.Tied) > 0 {
+				_, why = learnPlanWith(tracker, test, answered, c.Shape, own, learned, earlier, givenVars, true)
+				if why == "" {
+					plan, why = learnPlan(tracker, test, answered, c.Shape, own, learned, earlier, givenVars)
+				}
+			} else {
+				plan, why = learnPlan(tracker, test, answered, c.Shape, own, learned, earlier, givenVars)
+			}
+			if why != "" && len(res.Tied) > 0 {
+				// Multiple unconsumed recordings drifted in the exact same
+				// places (for example, reads of two newly minted IDs whose
+				// sorted listing order flipped between record and round F,
+				// possibly repeated across multiple list passes in the test).
+				// Adopt a tied candidate only when uniquely one distinct
+				// variable-binding signature holds across the tied pool
+				// (picking its earliest unconsumed recording in recorded order,
+				// never falling back to noise or colliding distinct sources).
+				type tiedHit struct {
+					idx      int
+					diff     learn.Diff
+					sig      string
+					m        *models.Mock
+					c        learn.Candidate
+					own      bool
+					learned  []learn.Learned
+					answered *models.Mock
+					earlier  []learn.Earlier
+				}
+				var chosen *tiedHit
+				ambiguous := false
+				for _, idx := range res.Tied {
+					tm, tc, town := sc.mocks[idx], sc.cands[idx], sc.own[idx]
+					if stuck(tm, read.at) || tm.Spec.ReqTimestampMock.IsZero() {
+						continue
+					}
+					tdiff := learn.Compare(liveShape, tc.Shape, tc.Known)
+					if n.patternWhy(tdiff.Drift, liveShape, tc.Shape) != "" || n.sigV4Why(tdiff.Drift, recordedParts(tm), live, tm) != "" {
+						continue
+					}
+					tLearned, tAnswered, tEarlier, tWhy := classify(tm, tc, town, tdiff.Drift)
+					if tWhy != "" || n.heldLearned(tLearned) != "" {
+						continue
+					}
+					tPlan, tPlanWhy := learnPlanWith(tracker, test, tAnswered, tc.Shape, town, tLearned, tEarlier, givenVars, true)
+					if tPlanWhy != "" || !hasBoundVarUse(tPlan) {
+						continue
+					}
+					sig := boundVarUseSignature(tPlan)
+					if chosen == nil {
+						chosen = &tiedHit{
+							idx: idx, diff: tdiff, sig: sig, m: tm, c: tc, own: town,
+							learned: tLearned, answered: tAnswered, earlier: tEarlier,
+						}
+					} else if sig != chosen.sig {
+						ambiguous = true
+						break
+					}
+				}
+				if chosen != nil && !ambiguous {
+					chosenPlan, chosenWhy := learnPlan(tracker, test, chosen.answered, chosen.c.Shape, chosen.own, chosen.learned, chosen.earlier, givenVars)
+					if chosenWhy == "" {
+						res.Index, res.Diff = chosen.idx, chosen.diff
+						m, c, own = chosen.m, chosen.c, chosen.own
+						learned, answered, earlier, plan, why = chosen.learned, chosen.answered, chosen.earlier, chosenPlan, ""
+					}
+				}
+			}
 			if why != "" {
 				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, why
 				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
@@ -2608,11 +2708,54 @@ func newPairing() pairing {
 //     earlier than any call it makes. Its name is the key's alone in the
 //     test: no other variable takes it. A given's says why (learn.GivenWhy).
 func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Shape, own bool, learned []learn.Learned, earlier []learn.Earlier, given []variables.Binding) (pairing, string) {
+	return learnPlanWith(tracker, test, m, rec, own, learned, earlier, given, false)
+}
+
+func learnPlanWith(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Shape, own bool, learned []learn.Learned, earlier []learn.Earlier, given []variables.Binding, dryRun bool) (pairing, string) {
 	p := newPairing()
 	jsonReq := rec.Fixed["body"] == "json"
 	reserved := make(map[string]bool, len(given))
 	for _, g := range given {
 		reserved[g.Name] = true
+	}
+	var dryNames map[string]string
+	var dryTaken map[string]bool
+	if dryRun {
+		dryNames = map[string]string{}
+		dryTaken = map[string]bool{}
+	}
+	namePlace := func(named learn.Place) (string, bool) {
+		if !dryRun {
+			return tracker.PlaceName(test, named, reserved)
+		}
+		key := "t\x00" + named.Mock + "\x00" + named.Var
+		if named.Run {
+			key = "r\x00" + named.Mock + "\x00" + named.Var
+		}
+		if name, ok := dryNames[key]; ok {
+			return name, true
+		}
+		name, ok := tracker.PeekPlaceName(test, named, reserved, dryTaken)
+		if !ok {
+			return "", false
+		}
+		dryNames[key], dryTaken[name] = name, true
+		return name, true
+	}
+	nameOwn := func(mockName, place string) (string, bool) {
+		if !dryRun {
+			return tracker.Name(test, mockName, place, reserved)
+		}
+		key := "t\x00" + mockName + "\x00" + place
+		if name, ok := dryNames[key]; ok {
+			return name, true
+		}
+		name, ok := tracker.PeekName(test, mockName, place, reserved, dryTaken)
+		if !ok {
+			return "", false
+		}
+		dryNames[key], dryTaken[name] = name, true
+		return name, true
 	}
 	answers := func(l learn.Learned, from []learn.Leaf) []string {
 		var out []string
@@ -2739,12 +2882,28 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 				return p, r.Path + " carries a value " + from.Mock + " sent " + learn.SentWhere(from) + ", at a place keploy cannot follow a variable to (a form or multipart field)"
 			}
 			// u is what the variable is at r, recorded and as F saw it: r
-			// whole, or, bound at a word of a client test's request
-			// (learn.Place.Word), r's one changed word (learn.ChangedWord),
-			// used at that word where r is longer than it. A replay reads a
-			// word only of a string.
+			// whole, a token inside r located by from.UseSteps (every
+			// surrounding byte identical), or, bound at a word of a client
+			// test's request (learn.Place.Word), r's one changed word
+			// (learn.ChangedWord), used at that word where r is longer than
+			// it. A replay reads a token or word only of a string.
 			u, uLive := r, l.Live.Value
-			if from.Word != "" {
+			if from.UseSteps != "" {
+				if r.Type != learn.String {
+					return p, r.Path + " carries a token " + from.Mock + " sent " + learn.SentWhere(from) + " at " + bindAt + ", inside a value that is no string, which a replay reads no token of"
+				}
+				at, err := variables.ParseAddress(use + from.UseSteps)
+				if err != nil {
+					return p, r.Path + " carries a token " + from.Mock + " sent " + learn.SentWhere(from) + " at " + bindAt + ", at a place keploy cannot follow a variable to"
+				}
+				var okRec, okLive bool
+				u.Value, okRec = at.WordOf(r.Value)
+				uLive, okLive = at.WordOf(l.Live.Value)
+				if !okRec || !okLive {
+					return p, r.Path + " carries a token " + from.Mock + " sent " + learn.SentWhere(from) + " at " + bindAt + ", which keploy cannot read back at " + at.String()
+				}
+				use = at.String()
+			} else if from.Word != "" {
 				pl, _ := variables.Parse(use)
 				k, _ := learn.ChangedWord(r.Value, l.Live.Value)
 				at := variables.Address{Place: pl, Word: k}
@@ -2785,7 +2944,7 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 			// leaf whole.
 			named := from
 			named.Var = bindAt
-			name, ok := tracker.PlaceName(test, named, reserved)
+			name, ok := namePlace(named)
 			if !ok {
 				return p, "the test ended before " + r.Path + " was learned"
 			}
@@ -2857,7 +3016,7 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 				p.vars[name] = v
 				continue
 			}
-			name, ok := tracker.Name(test, m.Name, place, reserved)
+			name, ok := nameOwn(m.Name, place)
 			if !ok {
 				return p, "the test ended before " + r.Path + " was learned"
 			}
@@ -2877,6 +3036,57 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 		}
 	}
 	return p, ""
+}
+
+// hasBoundVarUse reports whether p uses at least one variable bound at an
+// earlier place (rather than learning pure noise or echo-only binds).
+func hasBoundVarUse(p pairing) bool {
+	for _, v := range p.vars {
+		if !v.Echo && len(v.Use) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// boundVarUseSignature canonically identifies which earlier source(s) and
+// recorded value(s) p binds at its use places. Repeated recordings of the same
+// entity across multiple passes produce the same signature so the earliest
+// unconsumed recording in recorded order is chosen deterministically, whereas
+// two tied candidates binding to different sources produce different signatures
+// and fail closed.
+func boundVarUseSignature(p pairing) string {
+	var parts []string
+	for name, v := range p.vars {
+		if v.Echo || len(v.Use) == 0 {
+			continue
+		}
+		b := p.values[name]
+		uses := slices.Clone(v.Use)
+		sort.Strings(uses)
+		var sb strings.Builder
+		for i, u := range uses {
+			if i > 0 {
+				sb.WriteByte('\x00')
+			}
+			sb.WriteString(strconv.Quote(u))
+		}
+		sb.WriteByte('\x00')
+		sb.WriteString(strconv.Quote(b.Mock))
+		sb.WriteByte('\x00')
+		sb.WriteString(strconv.Quote(b.Place))
+		sb.WriteByte('\x00')
+		sb.WriteString(strconv.Quote(b.Recorded))
+		sb.WriteByte('\x00')
+		if b.Given {
+			sb.WriteByte('1')
+		} else {
+			sb.WriteByte('0')
+		}
+		parts = append(parts, sb.String())
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "\x01")
 }
 
 // givenBindings are the values the running test case's request gave
@@ -3459,6 +3669,34 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 		}
 		reread = true
 	}
+}
+
+// sigV4Why is why the learn step refuses to learn noise onto a recorded AWS
+// SigV4 Authorization header whose credential scope, signed headers, or scheme
+// changed in record's full round (founder decision 25).
+func (n learnNoise) sigV4Why(drift []string, rec, live httpParts, m *models.Mock) string {
+	if n.headers["authorization"] || !slices.Contains(drift, "header.authorization") {
+		return ""
+	}
+	if _, guarded := n.userPatterns("header.authorization"); guarded {
+		return ""
+	}
+	rv := rec.header["authorization"]
+	if rv == "" || util.NewNoiseChecker(m.Noise).IsNoisy(rv) {
+		return ""
+	}
+	if _, recSigV4 := parseSigV4Authorization(rv); !recSigV4 {
+		return ""
+	}
+	diffs, ok := sigV4AuthorizationDiffs(rv, live.header["authorization"])
+	if !ok {
+		return "header.authorization is not AWS SigV4 as recorded, and keploy does not learn that as noise"
+	}
+	if len(diffs) > 0 {
+		part := strings.TrimPrefix(diffs[0].diff.Path, "header.authorization.")
+		return "header.authorization changed its AWS SigV4 " + part + ", and keploy does not learn that as noise"
+	}
+	return ""
 }
 
 // sigV4PartsHold reports whether a live request holds the AWS SigV4 parts of

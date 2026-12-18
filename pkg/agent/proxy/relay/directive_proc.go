@@ -52,6 +52,119 @@ func (r *Relay) processDirectives(ctx context.Context, stopping <-chan struct{})
 	}
 }
 
+// upgradeNotMadeLoss is the STARTTLS capture loss told for a TLS upgrade the
+// parser asked for that the relay did not make, refused or never handled.
+const upgradeNotMadeLoss = "a TLS upgrade the parser asked for"
+
+// chargeUpgradeNotMade charges a TLS upgrade the parser asked for that the
+// relay did not make, refused for want of an upgrader (ErrNoTLSUpgrader:
+// no-CA record mode) or never handled because the connection ended first
+// (SettleUnhandledDirectives, with an upgrader or without), as a STARTTLS
+// capture loss, once the client's bytes go through raw after the request:
+// bytes it sent past what the parser has read. Those the relay has already
+// read are charged now; otherwise, with arm (the relay still running), the
+// first one the client sends is (chargeUpgradeOnRawBytes), and a connection
+// that ends at its request, such as a health check that sends an SSLRequest
+// and hangs up, lost nothing and is never charged. It assumes the parser
+// reads nothing past its request once it has asked, as the MySQL and
+// Postgres recorders do, and that every client byte before the request
+// reached the parser (no tee drop, no stash dropped at a pause): the request
+// is the client's first message on a DB connection. Raw bytes are charged
+// once, however many upgrades were asked for before them, on time or late
+// (claimUpgradeLoss). Reports whether it charged now.
+func (r *Relay) chargeUpgradeNotMade(ctx context.Context, arm bool) bool {
+	mark := r.clientStream.ReadThrough()
+	if r.clientRead.Load() > mark {
+		return r.claimUpgradeLoss(mark) && r.chargeUpgradeLoss(ctx)
+	}
+	if !arm {
+		return false
+	}
+	r.upgradeNotMadeAt.Store(mark + 1)
+	// A client byte read between the look above and the arming did not see
+	// it armed: charge for it here, unless its forwarder did. (No test can
+	// place a byte in that window; the logic is the forwarder's mirror.)
+	if r.clientRead.Load() > mark && r.upgradeNotMadeAt.CompareAndSwap(mark+1, 0) {
+		return r.claimUpgradeLoss(mark) && r.chargeUpgradeLoss(ctx)
+	}
+	return false
+}
+
+// chargeUpgradeOnRawBytes charges an armed upgrade the relay did not make
+// (chargeUpgradeNotMade) once the client has sent bytes past its mark. Called
+// by the client's forwarder as it reads.
+func (r *Relay) chargeUpgradeOnRawBytes(ctx context.Context) {
+	at := r.upgradeNotMadeAt.Load()
+	if at == 0 || r.clientRead.Load() <= at-1 || !r.upgradeNotMadeAt.CompareAndSwap(at, 0) {
+		return
+	}
+	if r.claimUpgradeLoss(at - 1) {
+		r.chargeUpgradeLoss(ctx)
+	}
+}
+
+// claimUpgradeLoss claims the charge for the raw client bytes past mark, and
+// reports whether this caller won it: not when a charge already covered bytes
+// past mark (upgradeChargedThrough), so raw bytes are charged once whichever
+// path, on time or late, and however many upgrades, asked first. A charge
+// covers what the client had sent as it was claimed: a parser that reads as
+// far as that, or past it, and asks again is charged again for the bytes
+// after its new read, even those sent before it (which a parser that reads
+// nothing past its request, the rule chargeUpgradeNotMade assumes, never
+// does).
+func (r *Relay) claimUpgradeLoss(mark int64) bool {
+	for {
+		through := r.upgradeChargedThrough.Load()
+		if mark < through {
+			return false
+		}
+		if r.upgradeChargedThrough.CompareAndSwap(through, r.clientRead.Load()) {
+			return true
+		}
+	}
+}
+
+// chargeUpgradeLoss tells Config.OnCaptureLoss of an upgrade not made, unless
+// ctx is done, and reports whether it did.
+func (r *Relay) chargeUpgradeLoss(ctx context.Context) bool {
+	if ctx.Err() != nil || r.cfg.OnCaptureLoss == nil {
+		return false
+	}
+	r.cfg.OnCaptureLoss(models.CaptureLossSTARTTLS, upgradeNotMadeLoss)
+	return true
+}
+
+// SettleUnhandledDirectives charges the TLS upgrades the parser asked for that
+// the relay never handled, and returns how many it charged. It must not run
+// concurrently with Run: call it once Run has returned and the parser's
+// RecordOutgoing has returned. A parser the supervisor retired as hung can
+// still be running, and an upgrade it asks for after this call goes uncharged;
+// its retirement is reported on its own.
+//
+// The directive processor ends with the connection, so a directive a parser
+// behind it sends after that, or one still queued then, is never handled (the
+// parser reads the closed ack channel's zero Ack). Such an upgrade was not
+// made, as one the relay has no upgrader for, and is charged by the same rule
+// (chargeUpgradeNotMade): only if the client's bytes went through raw after
+// the request and no charge covered them yet, and not once ctx is done. Other
+// kinds need nothing once Run has returned.
+func (r *Relay) SettleUnhandledDirectives(ctx context.Context) int {
+	n := 0
+	for {
+		select {
+		case d, ok := <-r.directives:
+			if !ok {
+				return n
+			}
+			if d.Kind == directive.KindUpgradeTLS && r.chargeUpgradeNotMade(ctx, false) {
+				n++
+			}
+		default:
+			return n
+		}
+	}
+}
+
 // clientHandshakeError is a client-side TLS upgrade whose handshake failed
 // (TLSUpgradeFn with isClient=false): handleDirective hands err to
 // Config.OnClientHandshakeFailed.
@@ -76,9 +189,14 @@ func (r *Relay) handleDirective(ctx context.Context, stopping <-chan struct{}, d
 			// The client's side of the handshake failed: the proxy
 			// charges it as any client-side handshake.
 			r.cfg.OnClientHandshakeFailed(ctx, client.err)
+		case errors.Is(ack.Err, ErrNoTLSUpgrader):
+			// No upgrader (no-CA record mode): what the client sends after
+			// its request goes through raw and is not parsed, a loss once
+			// it does, and none for a client that sends nothing more.
+			r.chargeUpgradeNotMade(ctx, true)
 		case r.cfg.OnCaptureLoss != nil:
 			// What follows on this connection is not parsed.
-			r.cfg.OnCaptureLoss(models.CaptureLossSTARTTLS, "a TLS upgrade the parser asked for")
+			r.cfg.OnCaptureLoss(models.CaptureLossSTARTTLS, upgradeNotMadeLoss)
 		}
 		return ack
 	case directive.KindPauseDir:
@@ -163,7 +281,13 @@ func (r *Relay) handleUpgradeTLS(ctx context.Context, stopping <-chan struct{}, 
 	// the no-upgrader return below was exactly that bug.
 	heldAtEntry := r.holdClient.Load()
 
-	if r.cfg.TLSUpgradeFn == nil {
+	// With no TLSUpgradeFn the upgrade is refused immediately by default so
+	// callers without a TLS upgrader never block waiting for a preamble. Only
+	// when ProbePreambleWithoutTLSUpgrade is explicitly enabled (no-CA record
+	// mode) and the parser asks for a destination preamble (Postgres
+	// SSLRequest) do we read Step 1 first so a server that declines TLS goes on
+	// in cleartext while a server that accepts TLS is refused before Step 2.
+	if r.cfg.TLSUpgradeFn == nil && (!r.cfg.ProbePreambleWithoutTLSUpgrade || d.TLS == nil || d.TLS.PreambleReadFromDest == 0) {
 		// No pause was installed, so endUpgradePause only does the
 		// flush half here — which is the half that matters: the parser
 		// asked for an upgrade this relay cannot perform, and the bytes
@@ -503,6 +627,13 @@ func (r *Relay) handleUpgradeTLS(ctx context.Context, stopping <-chan struct{}, 
 				BoundaryWrittenAt: boundaryWrittenAt,
 			}
 		}
+	}
+
+	if r.cfg.TLSUpgradeFn == nil {
+		// The server accepted TLS: the client's handshake, still to come,
+		// goes to it as it is.
+		r.endUpgradePause(heldAtEntry, false, barrierTeeOffset)
+		return directive.Ack{Kind: d.Kind, OK: false, Err: ErrNoTLSUpgrader, PreamblePayload: preamblePayload}
 	}
 
 	// Step 2 — TLS handshakes. Atomic two-sided upgrade: run both

@@ -136,6 +136,7 @@ func b64Read(s string, clock map[string]bool, everySplit bool) string {
 type b64Reader struct {
 	sb         strings.Builder
 	seen       map[string]bool
+	skipSpans  [][]hexSpan
 	texts      map[string]string
 	level      []string
 	clock      map[string]bool
@@ -143,6 +144,12 @@ type b64Reader struct {
 	keepRuns   bool
 	runs       []decodedRun
 	offs       []int
+}
+
+// hexSpan is a [st, en) byte offset span within a b64Reader level text that
+// holds an opaque binary hex word skipped from speculative decoding.
+type hexSpan struct {
+	st, en int
 }
 
 // decodedRun is a run of the base64 alphabets (nextB64Run) a b64Reader
@@ -205,12 +212,18 @@ func (rd *b64Reader) next() {
 		next = append(next, t)
 		return true
 	}
+	trySpan := func(c string, spans []hexSpan, st, en int) bool {
+		if spanOverlaps(spans, st, en) {
+			return false
+		}
+		return try(c)
+	}
 	// hexWhole: the last run tryRun read decoded whole past its "0x" (or
 	// "0X"), in any encoding (set on every read).
 	hexWhole := false
-	tryRun := func(run string) bool {
+	tryRun := func(run string, spans []hexSpan, base int) bool {
 		slash, glued := runSeparators(run)
-		whole := try(run)
+		whole := trySpan(run, spans, base, base+len(run))
 		if everySplit || slash {
 			// A part of a run decoded whole, here or in a text read
 			// before (texts), that decodes to a piece of the run's text
@@ -220,7 +233,21 @@ func (rd *b64Reader) next() {
 			// its length, moving one into the run) adds no copy of the
 			// text's words to one side's form.
 			wholeText, had := rd.texts[run]
-			for _, part := range strings.FieldsFunc(run, func(r rune) bool { return r == '/' || r == '.' }) {
+			for i := 0; i < len(run); {
+				for i < len(run) && (run[i] == '/' || run[i] == '.') {
+					i++
+				}
+				pSt := i
+				for i < len(run) && run[i] != '/' && run[i] != '.' {
+					i++
+				}
+				if i == pSt {
+					continue
+				}
+				if spanOverlaps(spans, base+pSt, base+i) {
+					continue
+				}
+				part := run[pSt:i]
 				if pt, ok := decodeText(part); had && ok && strings.Contains(wholeText, pt) {
 					continue
 				}
@@ -231,7 +258,7 @@ func (rd *b64Reader) next() {
 		if !prefixed {
 			h, prefixed = strings.CutPrefix(run, "0X")
 		}
-		hexWhole = prefixed && try(h)
+		hexWhole = prefixed && trySpan(h, spans, base+2, base+len(run))
 		if whole {
 			return true
 		}
@@ -249,22 +276,30 @@ func (rd *b64Reader) next() {
 					break
 				}
 			}
-			if !inside && try(run[sp[0]:sp[1]]) {
+			if !inside && trySpan(run[sp[0]:sp[1]], spans, base+sp[0], base+sp[1]) {
 				read = append(read, sp)
 			}
 		}
 		return false
 	}
 	for li, text := range rd.level {
+		var levelSpans []hexSpan
+		if li < len(rd.skipSpans) {
+			levelSpans = rd.skipSpans[li]
+		}
 		texts := []string{text}
 		j, joins := joinWrapped(text)
 		if j != text {
 			texts = append(texts, j)
 		}
 		for ti, tx := range texts {
+			spans := levelSpans
+			if ti == 1 {
+				spans = mapWrappedSpans(text, tx, levelSpans)
+			}
 			for st, en, ok := nextB64Run(tx, 0); ok; st, en, ok = nextB64Run(tx, en) {
 				ix := [2]int{st, en}
-				whole := tryRun(tx[ix[0]:ix[1]])
+				whole := tryRun(tx[ix[0]:ix[1]], spans, ix[0])
 				// A run decoded whole where it stands in the level's text,
 				// or whole past its "0x": its text stands for it.
 				if ti == 0 && rd.keepRuns && (whole || hexWhole) {
@@ -287,24 +322,34 @@ func (rd *b64Reader) next() {
 				}
 			retry:
 				for _, st := range starts {
-					if st != ix[0] && try(tx[st:ix[1]]) {
+					if st != ix[0] && trySpan(tx[st:ix[1]], spans, st, ix[1]) {
 						break
 					}
 					for k := len(joins) - 1; k >= 0; k-- {
-						if c := joins[k]; c > st && c < ix[1] && try(tx[st:c]) {
+						if c := joins[k]; c > st && c < ix[1] && trySpan(tx[st:c], spans, st, c) {
 							break retry
 						}
 					}
 				}
 			}
-			for part := range strings.SplitSeq(tx, ".") {
-				if isB64Run(part) {
-					try(part)
+			for off := 0; off <= len(tx); {
+				dot := strings.IndexByte(tx[off:], '.')
+				end := len(tx)
+				if dot >= 0 {
+					end = off + dot
 				}
+				part := tx[off:end]
+				if isB64Run(part) {
+					trySpan(part, spans, off, end)
+				}
+				if dot < 0 {
+					break
+				}
+				off = end + 1
 			}
 		}
 	}
-	rd.level, rd.offs = next, nextOffs
+	rd.level, rd.offs, rd.skipSpans = next, nextOffs, nil
 }
 
 // b64Pair is b64Text of a drifted value's two sides, recorded and live
@@ -337,6 +382,11 @@ func b64Pair(rec, live string, clock clockSet, clockOf func(rec, live string) cl
 		rd.keepRuns, rd.offs = true, []int{-1}
 	}
 	for depth := 0; depth < maxDecodeLevels && (len(r.level) > 0 || len(l.level) > 0); depth++ {
+		if len(r.level) == len(l.level) {
+			for i := range r.level {
+				addBinaryHexRuns(r, l, i, r.level[i], l.level[i])
+			}
+		}
 		r.next()
 		l.next()
 		// Where neither side decoded more, nothing new is read.
@@ -346,6 +396,142 @@ func b64Pair(rec, live string, clock clockSet, clockOf func(rec, live string) cl
 		}
 	}
 	return r.sb.String(), l.sb.String(), [2][]decodedRun{r.runs, l.runs}
+}
+
+// spanOverlaps reports whether [st, en) overlaps any span in spans.
+func spanOverlaps(spans []hexSpan, st, en int) bool {
+	for _, sp := range spans {
+		if st < sp.en && en > sp.st {
+			return true
+		}
+	}
+	return false
+}
+
+// mapWrappedSpans maps sorted non-overlapping word spans from orig to joined,
+// where joined is joinWrapped(orig). joinWrapped only removes whitespace runs
+// immediately followed by a b64Byte (never whitespace), so scanning orig and
+// joined in lockstep maps every non-deleted byte offset exactly.
+func mapWrappedSpans(orig, joined string, spans []hexSpan) []hexSpan {
+	if len(spans) == 0 {
+		return nil
+	}
+	out := make([]hexSpan, 0, len(spans))
+	oi, ji := 0, 0
+	for _, sp := range spans {
+		for oi < sp.st {
+			if ji < len(joined) && orig[oi] == joined[ji] {
+				ji++
+			}
+			oi++
+		}
+		jSt := ji
+		for oi < sp.en {
+			if ji < len(joined) && orig[oi] == joined[ji] {
+				ji++
+			}
+			oi++
+		}
+		out = append(out, hexSpan{st: jSt, en: ji})
+	}
+	return out
+}
+
+// hasHexRunAtLeast reports whether s contains a contiguous run of at least n
+// hex digits. Used as a zero-allocation fast-path guard before segmenting.
+func hasHexRunAtLeast(s string, n int) bool {
+	run := 0
+	for i := 0; i < len(s); i++ {
+		if isHex(s[i]) {
+			run++
+			if run >= n {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
+}
+
+func isB32ASCIIText(s string) bool {
+	b, ok := b32Decode(s)
+	return ok && len(b) > 0 && isASCIIText(b)
+}
+
+func isB64ASCIIText(s string) bool {
+	t, ok := b64Decode(s)
+	return ok && isASCIIText([]byte(t))
+}
+
+// addBinaryHexRuns marks the exact byte spans of aligned changed word pairs
+// (rWord, lWord) in rec and live that are both single-case even-length hex
+// runs of the same case (with or without a matching "0x"/"0X" prefix) where
+// the pair is not text on both sides in hex (isText), ASCII base32, or ASCII
+// base64. Scoping skips to exact byte spans prevents cross-slot suppression
+// when the same hex string also appears in a genuine text-hex slot, and also
+// prevents prefixed runs (such as "REQ-<hex24>") from base64-decoding across
+// the opaque hex suffix while still letting non-overlapping parts (such as the
+// base64 payload in "<base64>--<hex_digest>") decode normally.
+//
+// Intentional fail-open boundary: from one side alone, keploy cannot tell a
+// chance ASCII decode of random binary bytes from a real encoded ID. If the
+// generator or encoding changes between record and replay — specifically
+// (1) recorded random binary hex paired with live hex of a flowed ID, or
+// (2) recorded hex of a flowed ID paired with live hex-only base64 of a flowed
+// ID — the pair is not text in the same encoding on both sides, so both spans
+// are skipped and the position falls open to noise.
+func addBinaryHexRuns(r, l *b64Reader, li int, rec, live string) {
+	if !hasHexRunAtLeast(rec, minEncodedRun) || !hasHexRunAtLeast(live, minEncodedRun) {
+		return
+	}
+	rSegs, lSegs := segmentsBy(rec, isWord), segmentsBy(live, isWord)
+	if len(rSegs) != len(lSegs) || len(rSegs) == 0 || rSegs[0].word != lSegs[0].word {
+		return
+	}
+	rOff, lOff := 0, 0
+	for i := range rSegs {
+		rs, ls := rSegs[i], lSegs[i]
+		rSt, rEn := rOff, rOff+len(rs.text)
+		lSt, lEn := lOff, lOff+len(ls.text)
+		rOff, lOff = rEn, lEn
+		if !rs.word || !ls.word || rs.text == ls.text {
+			continue
+		}
+		rw, lw := rs.text, ls.text
+		rh, lh := rw, lw
+		switch {
+		case strings.HasPrefix(rw, "0x") && strings.HasPrefix(lw, "0x"):
+			rh, lh = rw[2:], lw[2:]
+		case strings.HasPrefix(rw, "0X") && strings.HasPrefix(lw, "0X"):
+			rh, lh = rw[2:], lw[2:]
+		}
+		if !sameCaseEvenHex(rh, lh) {
+			continue
+		}
+		rb, rErr := hex.DecodeString(rh)
+		lb, lErr := hex.DecodeString(lh)
+		if rErr != nil || lErr != nil {
+			continue
+		}
+		if isText(rb) && isText(lb) {
+			continue
+		}
+		if isB32ASCIIText(rh) && isB32ASCIIText(lh) {
+			continue
+		}
+		if isB64ASCIIText(rh) && isB64ASCIIText(lh) {
+			continue
+		}
+		for len(r.skipSpans) <= li {
+			r.skipSpans = append(r.skipSpans, nil)
+		}
+		for len(l.skipSpans) <= li {
+			l.skipSpans = append(l.skipSpans, nil)
+		}
+		r.skipSpans[li] = append(r.skipSpans[li], hexSpan{st: rSt, en: rEn})
+		l.skipSpans[li] = append(l.skipSpans[li], hexSpan{st: lSt, en: lEn})
+	}
 }
 
 // union is a new set of the words of a and of b.
@@ -904,8 +1090,12 @@ func b64Byte(c byte) bool {
 // ASCII text, and base32 in one case (the alphabet's upper case, or all
 // lower case): what they carry is an id or a name in ASCII, and a run that
 // decodes otherwise is a word far more often than an encoded value (its
-// decode is garbage that would refuse fresh ids).
+// decode is garbage that would refuse fresh ids). A single-case hex run
+// (all [0-9a-f] or all [0-9A-F]) falls through to base64 only when it decodes
+// to ASCII text: digits in base64 map to 0xd0..0xf7 lead bytes, so random hex
+// tokens occasionally base64-decode into accidental multi-byte UTF-8 garbage.
 func decodeText(c string) (string, bool) {
+	singleHex := isSingleCaseHex(c)
 	if isHexRun(c) && len(c)%2 == 0 {
 		if b, err := hex.DecodeString(c); err == nil && isASCIIText(b) {
 			return string(b), true
@@ -913,6 +1103,12 @@ func decodeText(c string) (string, bool) {
 	}
 	if b, ok := b32Decode(c); ok && len(b) > 0 && isASCIIText(b) {
 		return string(b), true
+	}
+	if singleHex {
+		if t, ok := b64Decode(c); ok && isASCIIText([]byte(t)) {
+			return t, true
+		}
+		return "", false
 	}
 	return b64Decode(c)
 }
@@ -958,6 +1154,45 @@ func isHexRun(s string) bool {
 		}
 	}
 	return s != ""
+}
+
+// isLowerHex reports whether s is non-empty and consists solely of lowercase
+// hex digits [0-9a-f].
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// isUpperHex reports whether s is non-empty and consists solely of uppercase
+// hex digits [0-9A-F].
+func isUpperHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// isSingleCaseHex reports whether s is a non-empty hex run in one case (all
+// [0-9a-f] or all [0-9A-F]).
+func isSingleCaseHex(s string) bool {
+	return isLowerHex(s) || isUpperHex(s)
+}
+
+// sameCaseEvenHex reports whether a and b are both even-length single-case hex
+// runs of at least minEncodedRun characters sharing the same hex case.
+func sameCaseEvenHex(a, b string) bool {
+	if len(a) < minEncodedRun || len(b) < minEncodedRun || len(a)%2 != 0 || len(b)%2 != 0 {
+		return false
+	}
+	return isLowerHex(a) && isLowerHex(b) || isUpperHex(a) && isUpperHex(b)
 }
 
 // isB32Run is whether s is a run of base32's alphabet in one case, its

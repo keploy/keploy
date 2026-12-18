@@ -3,6 +3,7 @@ package models
 import (
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func TestIsInvertedWindow(t *testing.T) {
@@ -51,5 +52,88 @@ func TestTestCaseWindow(t *testing.T) {
 	}
 	if !IsInvertedWindow(TestCaseWindow(grpcTC)) {
 		t.Fatal("IsInvertedWindow(TestCaseWindow(grpcTC)) = false, want true")
+	}
+}
+
+func TestReconcileMonotonicEnd(t *testing.T) {
+	type goTimeLayout struct {
+		wall uint64
+		ext  int64
+		loc  *time.Location
+	}
+	const hasMonotonic = 1 << 63
+	const wallSecShift = 30
+
+	stepWallBack := func(base time.Time, monoDelta time.Duration) time.Time {
+		t.Helper()
+		res := base.Add(monoDelta)
+		rp := (*goTimeLayout)(unsafe.Pointer(&res))
+		if rp.wall&hasMonotonic == 0 {
+			t.Fatalf("base %v lacks monotonic reading", base)
+		}
+		rp.wall -= 1 << wallSecShift
+		if res.Before(base) || !IsInvertedWindow(base, res) {
+			t.Fatalf("setup invalid: before=%v inv=%v", res.Before(base), IsInvertedWindow(base, res))
+		}
+		return res
+	}
+
+	now := time.Now()
+	for _, delta := range []time.Duration{0, 15 * time.Millisecond} {
+		end := stepWallBack(now, delta)
+		got := ReconcileMonotonicEnd(now, end)
+		if IsInvertedWindow(now, got) {
+			t.Fatalf("delta=%v: reconciled window still inverted: start=%v got=%v", delta, now, got)
+		}
+		if got.Sub(now) != delta {
+			t.Fatalf("delta=%v: got.Sub(now) = %v, want %v", delta, got.Sub(now), delta)
+		}
+		if !got.Equal(end) {
+			t.Fatalf("delta=%v: monotonic instant changed: got=%v want=%v", delta, got, end)
+		}
+	}
+
+	// Genuine monotonic inversion must NOT be reconciled away.
+	realInv := now.Add(-10 * time.Millisecond)
+	if got := ReconcileMonotonicEnd(now, realInv); !IsInvertedWindow(now, got) {
+		t.Fatalf("genuine monotonic inversion was reconciled: start=%v got=%v", now, got)
+	}
+
+	// Wall-only (no monotonic reading) inversion must NOT be reconciled away.
+	wallInv := now.Add(-10 * time.Millisecond).Round(0)
+	if got := ReconcileMonotonicEnd(now, wallInv); !IsInvertedWindow(now, got) {
+		t.Fatalf("wall-only inversion was reconciled: start=%v got=%v", now, got)
+	}
+
+	// In-order and zero inputs pass through unchanged.
+	inOrder := now.Add(5 * time.Millisecond)
+	if got := ReconcileMonotonicEnd(now, inOrder); !got.Equal(inOrder) {
+		t.Fatalf("in-order changed: got=%v want=%v", got, inOrder)
+	}
+	if got := ReconcileMonotonicEnd(time.Time{}, now); !got.Equal(now) {
+		t.Fatalf("zero start changed end: got=%v want=%v", got, now)
+	}
+
+	// ReconcileTestCaseWindow updates HTTP and gRPC test cases in place.
+	if s, e := ReconcileTestCaseWindow(nil); !s.IsZero() || !e.IsZero() {
+		t.Fatalf("nil TC = [%v, %v], want zeros", s, e)
+	}
+	httpTC := &TestCase{
+		Kind:     HTTP,
+		HTTPReq:  HTTPReq{Timestamp: now},
+		HTTPResp: HTTPResp{Timestamp: stepWallBack(now, 9*time.Millisecond)},
+	}
+	s, e := ReconcileTestCaseWindow(httpTC)
+	if IsInvertedWindow(s, e) || IsInvertedWindow(httpTC.HTTPReq.Timestamp, httpTC.HTTPResp.Timestamp) || e.Sub(s) != 9*time.Millisecond {
+		t.Fatalf("HTTP ReconcileTestCaseWindow failed: s=%v e=%v tcResp=%v", s, e, httpTC.HTTPResp.Timestamp)
+	}
+	grpcTC := &TestCase{
+		Kind:     GRPC_EXPORT,
+		GrpcReq:  GrpcReq{Timestamp: now},
+		GrpcResp: GrpcResp{Timestamp: stepWallBack(now, 11*time.Millisecond)},
+	}
+	s, e = ReconcileTestCaseWindow(grpcTC)
+	if IsInvertedWindow(s, e) || IsInvertedWindow(grpcTC.GrpcReq.Timestamp, grpcTC.GrpcResp.Timestamp) || e.Sub(s) != 11*time.Millisecond {
+		t.Fatalf("gRPC ReconcileTestCaseWindow failed: s=%v e=%v tcResp=%v", s, e, grpcTC.GrpcResp.Timestamp)
 	}
 }

@@ -1,5 +1,6 @@
 #!/bin/bash
 source "$(dirname "${BASH_SOURCE[0]}")/../../go-retry.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../pokeapi-fixture.sh"
 
 # E2E for the mock-mismatch report. Reuses the http-pokeapi sample (it makes
 # mockable outgoing HTTP calls), records it, then MUTATES the recorded mocks so
@@ -67,6 +68,8 @@ if [ -f "./keploy.yml" ]; then
 fi
 rm -rf keploy/
 
+pokeapi_fixture_start
+
 go_retry build -o http-pokeapi
 echo "go binary built"
 
@@ -86,9 +89,9 @@ test:
         global: {"body": {"updated_at":[]}}
 KEPLOY_CFG
     if [ "${1:-}" = declared ]; then
-        cat >> "$config_file" <<'KEPLOY_CFG'
+        cat >> "$config_file" <<KEPLOY_CFG
 sessionCalls:
-    - host: "pokeapi.co"
+    - host: "${POKEAPI_FIXTURE_HOST}"
 KEPLOY_CFG
     fi
 }
@@ -134,13 +137,18 @@ send_request() {
 # A recording that leaves a test without its mapping (step 9's THIN-recording
 # error) is otherwise left with nothing to tell why. It adds under 200 lines.
 send_request &
+req_pid=$!
 "$RECORD_BIN" record -c "./http-pokeapi" --sync --debug --generateGithubActions=false 2>&1 | tee record_logs.txt
 if grep "WARNING: DATA RACE" record_logs.txt; then
     echo "::error::Race condition detected in recording"
     cat record_logs.txt
     exit 1
 fi
-wait
+wait "$req_pid" || {
+    echo "::error::background send_request failed"
+    exit 1
+}
+pokeapi_fixture_stop
 echo "Recorded test cases and mocks"
 
 # The recording as recorded, before the mutation below, for the proven-switch
@@ -1138,10 +1146,51 @@ s1_case host '.header.Host = "pokeapi.invalid"' 'Host: pokeapi.invalid' host
 #      caller.
 s1_case user-agent '.header["User-Agent"] = "curl/8.4.0"' 'User-Agent: curl/8.4.0' header.user-agent
 
-# 14c. A credential (design v14 §7.2 item 8): without the switch Authorization
-#      is on the static noise list, so a recording made with a token the app
-#      does not send still answers; with it, the credential is compared.
-s1_case credential '.header.Authorization = "Bearer recorded-token"' 'Authorization: Bearer recorded-token' header.authorization
+# 14c. A missing credential (Decision 7 + design v14 §7.2 item 8): Authorization
+#      presence is never auto-excused, so a recording made with a token the app
+#      does not send must fail matching BOTH without the switch (default mode)
+#      and under KEPLOY_PROVEN=1 (which also names header.authorization).
+rm -rf ./s1-credential-run
+mkdir ./s1-credential-run
+cp -a ./pristine-run/keploy ./s1-credential-run/keploy
+rm -rf ./s1-credential-run/keploy/reports
+for mf in ./s1-credential-run/keploy/test-set-*/mocks.yaml; do
+    yq -i '(select(.kind == "Http") | .spec.req) |= (.header.Authorization = "Bearer recorded-token")' "$mf"
+done
+cred_http=$(cat ./s1-credential-run/keploy/test-set-*/mocks.yaml | grep -c '^kind: Http$')
+cred_changed=$(cat ./s1-credential-run/keploy/test-set-*/mocks.yaml | grep -cF -- 'Authorization: Bearer recorded-token')
+if [ "$cred_http" -eq 0 ] || [ "$cred_changed" -ne "$cred_http" ]; then
+    echo "::error::S1 case credential wrote 'Authorization: Bearer recorded-token' on $cred_changed of $cred_http recorded HTTP calls"
+    exit 1
+fi
+for phase in off on; do
+    rm -rf ./s1-credential-run/keploy/reports
+    if [ "$phase" = on ]; then
+        KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "./http-pokeapi" --path ./s1-credential-run --delay 7 --generateGithubActions=false 2>&1 | tee "s1_credential_${phase}_logs.txt"
+    else
+        "$REPLAY_BIN" test -c "./http-pokeapi" --path ./s1-credential-run --delay 7 --generateGithubActions=false 2>&1 | tee "s1_credential_${phase}_logs.txt"
+    fi
+    cred_rc=${PIPESTATUS[0]}
+    if grep "WARNING: DATA RACE" "s1_credential_${phase}_logs.txt"; then
+        echo "::error::Race condition detected in S1 case credential (switch $phase)"
+        exit 1
+    fi
+    "$REPLAY_BIN" report --format json --path ./s1-credential-run > "ndjson_s1_credential_${phase}.txt" 2>/dev/null
+    if [ "$cred_rc" -eq 0 ] || ! jq -es 'length > 0 and all(.status == "FAILED")' "ndjson_s1_credential_${phase}.txt" > /dev/null; then
+        echo "::error::S1 case credential (switch $phase): a call missing a recorded Authorization header must get no recorded answer and fail its test (exit $cred_rc)"
+        jq -s 'map({test_case_id, status})' "ndjson_s1_credential_${phase}.txt"
+        exit 1
+    fi
+    if [ "$phase" = on ]; then
+        cred_report=$(ls -1t ./s1-credential-run/keploy/reports/test-run-*/test-set-*-report.yaml | head -n 1)
+        if ! FIELD="header.authorization" yq -e '[.tests[].failure_info.unmatched_calls[]?.field_diffs[]?.path] | any_c(. == strenv(FIELD))' "$cred_report" > /dev/null; then
+            echo "::error::S1 case credential: under KEPLOY_PROVEN=1 the report must name header.authorization as what differs in the call that got no recorded answer"
+            yq '.tests[].failure_info.unmatched_calls' "$cred_report"
+            exit 1
+        fi
+    fi
+done
+echo "✓ S1 credential: missing recorded Authorization failed both default mode and KEPLOY_PROVEN=1 (with header.authorization reported)"
 
 # 14d. NOT a difference: the same client in another version. The User-Agent
 #      is compared by its first product token's name, so this recording still

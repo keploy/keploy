@@ -161,6 +161,7 @@ func TestTierKeyKeepsEveryFieldButTheID(t *testing.T) {
 		TestModeInfo: models.TestModeInfo{
 			ID:              7,
 			IsFiltered:      true,
+			IsSessionMapped: true,
 			SortOrder:       42,
 			Lifetime:        models.LifetimeSession,
 			LifetimeDerived: true,

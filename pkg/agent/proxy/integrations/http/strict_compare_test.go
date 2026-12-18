@@ -58,9 +58,12 @@ func strictMatch(t *testing.T, input *req, headerNoise, bodyNoise map[string][]s
 func strictMatchIn(t *testing.T, ctx context.Context, input *req, headerNoise, bodyNoise map[string][]string, urlNoise []string, mocks ...*models.Mock) (*models.Mock, *matchDiag) {
 	t.Helper()
 	t.Setenv("KEPLOY_PROVEN", "1")
-	hn := models.ProvenFlakyHeaderNoise()
+	hn := models.ProvenFlakyPresenceExcusedHeaderNoise()
 	for k, v := range headerNoise {
 		hn[k] = v
+	}
+	if vo := requestHeaderValueOnlyNoise(models.OutgoingOptions{}, hn, models.ProvenFlakyValueOnlyHeaderNoise()); len(vo) > 0 {
+		ctx = withHeaderValueOnly(ctx, vo)
 	}
 	db := &mockMemDb{mocks: mocks, updateUnFilteredReturn: true}
 	ok, stub, diag, err := newHTTP().match(ctx, input, db, hn, bodyNoise, urlNoise, true, false, false, true, true)
@@ -142,16 +145,26 @@ func TestStrictComparesCredentials(t *testing.T) {
 		t.Fatal("the switched static list lost a signing timestamp")
 	}
 
-	// decode.go builds a request's header noise from flakyHeaderNoise.
+	// decode.go builds a request's header noise from flakyHeaderNoise (presence+value)
+	// and flakyValueOnlyHeaderNoise (value-only when present on both sides).
+	// Under the proven switch CredentialHeaders are in neither list; without it
+	// they stay out of presence noise (so missing credentials fail) while
+	// remaining in value-only noise (so rotated values match when present).
 	for _, h := range models.CredentialHeaders {
 		if _, ok := flakyHeaderNoise()[h]; ok {
-			t.Fatalf("under the switch decode still treats %s as noise", h)
+			t.Fatalf("under the switch decode still treats %s as presence noise", h)
+		}
+		if _, ok := flakyValueOnlyHeaderNoise()[h]; ok {
+			t.Fatalf("under the switch decode still treats %s as value-only noise", h)
 		}
 	}
 	t.Setenv("KEPLOY_PROVEN", "")
 	for _, h := range models.CredentialHeaders {
-		if _, ok := flakyHeaderNoise()[h]; !ok {
-			t.Fatalf("without the switch %s left the static list", h)
+		if _, ok := flakyHeaderNoise()[h]; ok {
+			t.Fatalf("without the switch %s must not be in presence-excusing flakyHeaderNoise", h)
+		}
+		if _, ok := flakyValueOnlyHeaderNoise()[h]; !ok {
+			t.Fatalf("without the switch %s left flakyValueOnlyHeaderNoise", h)
 		}
 	}
 }

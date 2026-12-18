@@ -1082,6 +1082,8 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		RequiredNotMade: counts.requiredNotMade,
 		RequiredNotDue:  counts.requiredNotDue,
 
+		BackgroundMisses: counts.background,
+
 		AnsweredAsAnother: answeredAsAnotherReceipt(counts.asAnother),
 
 		CaptureIncomplete: incompleteLosses,
@@ -2867,6 +2869,10 @@ type replayCounts struct {
 	// that no test was charged with (Receipt.UnchargedMisses); nil when the
 	// misses were not read.
 	uncharged []UnchargedMiss
+	// background are, under the proven switch, the background misses no
+	// test's evidence lists (Receipt.BackgroundMisses); nil when the misses
+	// were not read.
+	background []UnchargedMiss
 	// settleErr is why the agent's end-of-run hook failed (settleRun): the
 	// run did not complete, and what it served was not read.
 	settleErr error
@@ -3160,6 +3166,9 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 	// carries (withWorkerAnswersUnread).
 	placed := consumedErr == nil && answersPlaced(consumed)
 	counts.tests = withEnded(withRealListed(withReal(withEvidence(withWorkerAnswersUnread(testReceipts(flows, placed, missesErr == nil), detail.windows), detail.windows), detail.windows), m.realListed), detail.windows)
+	if missesErr == nil && provenswitch.On() {
+		counts.background = backgroundMisses(misses, counts.tests)
+	}
 	// Every answer, where and when, whatever test it fell in or none: one a
 	// test's line does not name (served between tests, or in another test)
 	// may still have shaped what the test did after it.
@@ -3452,19 +3461,15 @@ func withRecordedIn(tests []TestReceipt, owners map[string][]string, windows []m
 // the one made at the same moment, of the same protocol and closest mock. ""
 // when none of misses, or more than one, is so.
 func missTagOf(misses []models.UnmatchedCall) func(models.UnmatchedCall) string {
-	type key struct {
-		at                int64
-		protocol, closest string
-	}
-	tags := map[key]string{}
-	count := map[key]int{}
+	tags := map[missIdentity]string{}
+	count := map[missIdentity]int{}
 	for _, m := range misses {
-		k := key{m.At.UnixNano(), m.Protocol, m.ClosestMock}
+		k := missIdentityOf(m)
 		tags[k] = m.PathTag
 		count[k]++
 	}
 	return func(c models.UnmatchedCall) string {
-		k := key{c.At.UnixNano(), c.Protocol, c.ClosestMock}
+		k := missIdentityOf(c)
 		if count[k] != 1 {
 			return ""
 		}

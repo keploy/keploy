@@ -144,6 +144,21 @@ jobs:
           INTEGRATIONS_DESC: keploy/integrations ${{ steps.ref.outputs.ref }} (${{ steps.ref.outputs.sha }})
         run: bash keploy/.github/workflows/test_workflow_scripts/integrations-tests.sh parsers keploy integrations
 
+      # Defense in depth: integrations-tests.sh binds keploy/integrations via a
+      # local replace directive so it should never enter ~/go/pkg/mod. Before
+      # saving the module cache to refs/heads/main (which fork PRs can restore),
+      # purge any unexpected keploy/integrations entry and fail loudly.
+      - name: Verify Go module cache contains no private modules
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
+        run: |
+          found="$(find ~/go/pkg/mod -maxdepth 5 -path '*keploy/integrations*' 2>/dev/null || true)"
+          if [ -n "$found" ]; then
+            echo "::error::private keploy/integrations found in ~/go/pkg/mod before cache save; purging and failing:"
+            printf '%s\n' "$found"
+            rm -rf ~/go/pkg/mod/github.com/keploy/integrations* ~/go/pkg/mod/cache/download/github.com/keploy/integrations*
+            exit 1
+          fi
+
       - name: Save the Go module cache
         if: ${{ !cancelled() && steps.cache.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v4

@@ -47,6 +47,11 @@ type Agent struct {
 	// serves asks from; nil is the agent process's own (netnames.Default),
 	// the one its proxy reads.
 	netNames *netnames.Store
+	// warnedDroppedHeaders records header names already logged at Warn when
+	// dropped from /updatemockparams absent-header excusal rules so a version
+	// skew logs once per header name per agent run rather than once per test.
+	warnedDroppedMu      sync.Mutex
+	warnedDroppedHeaders map[string]struct{}
 }
 
 // agentReadyFilePath is the path MakeAgentReady writes on success. It
@@ -184,6 +189,7 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		r.Get("/mockerrors", a.GetMockErrors)
 		r.Get("/ids", a.HandleIDs)
 		r.Get("/variables", a.HandleTestVariables)
+		r.Get("/excusedabsentheaders", a.HandleExcusedAbsentHeaders)
 		r.Post("/test-capture/begin", a.BeginTestErrorCapture)
 		r.Post("/test-window/close", a.CloseActiveTestWindow)
 		// Per-test scope API for `keploy mock record|replay` — a user's test
@@ -271,10 +277,17 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		r.Post("/hooks/after-test-run", a.HandleAfterTestRun)
 		r.Post("/hooks/app-starts-anew", a.HandleAppStartsAnew)
 		r.Post("/hooks/clock-run", a.HandleClockRun)
+		if d.OpenCallsHandler != nil {
+			r.Get("/open-calls", d.OpenCallsHandler)
+		}
 	})
 }
 
-type DefaultRoutes struct{}
+type DefaultRoutes struct {
+	// OpenCallsHandler, when non-nil, serves GET /agent/open-calls.
+	// Leaving it nil keeps the route unregistered (HTTP 404).
+	OpenCallsHandler http.HandlerFunc
+}
 
 type RouteHook interface {
 	New(r chi.Router, agent agent.Service, logger *zap.Logger)
@@ -399,6 +412,27 @@ func (a *Agent) HandleBeforeSimulate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	real := provenswitch.On() && len(req.Real) > 0
+	if req.Reanchor {
+		if real {
+			http.Error(w, "reanchor is not supported for mock.real test cases", http.StatusBadRequest)
+			return
+		}
+		rh, ok := agent.ActiveHooks.(agent.SimulateReanchorHook)
+		if !ok {
+			http.Error(w, "clock reanchor is not supported by active hooks", http.StatusNotImplemented)
+			return
+		}
+		reanchored, err := rh.ReanchorSimulate(r.Context(), req.TimeStamp, req.TestSetID, req.TestCaseName)
+		if err != nil {
+			a.logger.Error("failed to reanchor before simulate hook", zap.Error(err))
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(models.BeforeSimulateResponse{Reanchored: reanchored})
+		return
+	}
 	// A mock.real case without a recorded request time has nothing to
 	// freeze to: only its move onto real time below.
 	if !real || !req.TimeStamp.IsZero() {
@@ -432,7 +466,17 @@ func (a *Agent) HandleAfterSimulate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := agent.ActiveHooks.AfterSimulate(r.Context(), req.TestSetID, req.TestCaseName); err != nil {
+	var err error
+	if req.SendLagNS > 0 {
+		if lh, ok := agent.ActiveHooks.(agent.AfterSimulateLagHook); ok {
+			err = lh.AfterSimulateWithLag(r.Context(), req.TestSetID, req.TestCaseName, time.Duration(req.SendLagNS))
+		} else {
+			err = agent.ActiveHooks.AfterSimulate(r.Context(), req.TestSetID, req.TestCaseName)
+		}
+	} else {
+		err = agent.ActiveHooks.AfterSimulate(r.Context(), req.TestSetID, req.TestCaseName)
+	}
+	if err != nil {
 		a.logger.Error("failed to execute after simulate hook", zap.Error(err))
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -492,12 +536,23 @@ func (a *Agent) Health(w http.ResponseWriter, r *http.Request) {
 // it. A 503 before SetupCA has established the CA lets the client distinguish
 // "not ready yet" from a transport failure.
 func (a *Agent) CACert(w http.ResponseWriter, _ *http.Request) {
-	certPEM := pTls.ActiveCACertPEM()
+	if pTls.IsNoCAMode() {
+		w.Header().Set(models.AgentNoCAHeader, "1")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	a.writeCACert(w, pTls.ActiveCACertPEM())
+}
+
+func (a *Agent) writeCACert(w http.ResponseWriter, certPEM []byte) {
 	if len(certPEM) == 0 {
 		http.Error(w, "CA not ready", http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Content-Type", "application/x-pem-file")
+	if pTls.SkipJavaTrustStore() {
+		w.Header().Set(models.AgentSkipJavaTrustStoreHeader, "1")
+	}
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(certPEM); err != nil {
 		a.logger.Debug("failed to write CA certificate response", zap.Error(err))
@@ -904,7 +959,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 	// or send(), discarding any uploaded form files immediately so inverted
 	// test cases never occupy hold capacity or wait on the watermark.
 	dropIfInverted := func(t *models.TestCase) bool {
-		tcReqTime, tcRespTime := testCaseWindow(t)
+		tcReqTime, tcRespTime := models.ReconcileTestCaseWindow(t)
 		if !models.IsInvertedWindow(tcReqTime, tcRespTime) {
 			return false
 		}
@@ -930,7 +985,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		// its GrpcReq's and GrpcResp's. Read as an HTTP one's, they were zero,
 		// on which the span checks below make no claim, so a gRPC test case a
 		// pause or a hole overlapped was streamed without the mocks it lost.
-		tcReqTime, tcRespTime := testCaseWindow(t)
+		tcReqTime, tcRespTime := models.ReconcileTestCaseWindow(t)
 		// Fail closed on any test case whose captured response timestamp
 		// precedes its request timestamp: keeping a test case without
 		// guaranteed mocks breaks replay.
@@ -939,6 +994,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 			return true
 		}
 		if _, left := leftovers[tcReqTime.UnixNano()]; left && !tcReqTime.IsZero() {
+			syncmgr.Get().NoteLeftOut(tcReqTime, tcRespTime)
 			a.logger.Debug("Test case left out: its request was in flight across the stop of a recording that has ended",
 				zap.Time("request_time", tcReqTime))
 			return true
@@ -978,6 +1034,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		mockDropped := syncmgr.Get().WasMockDroppedForTC(t.AgentName())
 
 		if hasPressure || hasOrphan || mockDropped {
+			syncmgr.Get().NoteLeftOut(spanFrom, spanTo)
 			tcsSuppressedSoFar++
 			// A stop cut's span is recorded before its orphan span
 			// (SyncMockManager.RecordStopCutWindow): one this orphan check

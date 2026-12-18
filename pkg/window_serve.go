@@ -303,3 +303,53 @@ func RecordedInWindow(m *models.Mock, w ServeWindow) bool {
 	}
 	return untimedMock(m) || placedIn(m, w)
 }
+
+// StampConfigMockForTimestampWindow applies FilterConfigMocksTierAwareNoDeepCopy's
+// exact per-mock routing rule (serveRuleOf) to a single unfiltered/config mock
+// for window [afterTime, beforeTime] with startup cutoff firstWindowStart and
+// strict flag strictPerCall. It updates mk's TestModeInfo.IsFiltered (and
+// Lifetime where FilterConfigMocksTierAware sets it) and reports whether the
+// mock is kept (include) and whether it belongs in the filtered-first partition
+// (filteredPartition, which sorts ahead of the unfiltered partition in
+// FilterConfigMocksTierAware).
+//
+// When afterTime or beforeTime is zero, FilterConfigMocksTierAware returns the
+// input unchanged in one partition (include=true, filteredPartition=true).
+func StampConfigMockForTimestampWindow(logger *zap.Logger, mk *models.Mock, afterTime, beforeTime time.Time, strictPerCall bool, firstWindowStart time.Time) (include bool, filteredPartition bool) {
+	if mk == nil {
+		return false, false
+	}
+	if afterTime.IsZero() || beforeTime.IsZero() {
+		return true, true
+	}
+	w := ServeWindow{
+		Start:         afterTime,
+		End:           beforeTime,
+		FirstStart:    firstWindowStart,
+		StrictPerCall: strictPerCall,
+	}
+	switch serveRuleOf(logger, mk, w) {
+	case ruleWindowBoundDropped, ruleAnsweredBeforeAsked, ruleOutOfWindow:
+		return false, false
+	case ruleWindowBoundInWindow, ruleWindowBoundStartup:
+		mk.TestModeInfo.Lifetime = models.LifetimePerTest
+		mk.TestModeInfo.IsFiltered = true
+		return true, true
+	case ruleUntimed, ruleInWindow, ruleStartup:
+		mk.TestModeInfo.IsFiltered = true
+		return true, true
+	case ruleTaggedConfig:
+		mk.TestModeInfo.Lifetime = models.LifetimeSession
+		mk.TestModeInfo.IsFiltered = false
+		return true, false
+	case ruleTaggedConnection:
+		mk.TestModeInfo.Lifetime = models.LifetimeConnection
+		mk.TestModeInfo.IsFiltered = false
+		return true, false
+	case ruleSessionLifetime, ruleLaxPromoted:
+		mk.TestModeInfo.IsFiltered = false
+		return true, false
+	default:
+		return false, false
+	}
+}

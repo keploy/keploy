@@ -227,10 +227,9 @@ func stopOne(dir string) stopRowOutcome {
 	return a.stop()
 }
 
-// stopTwoAtOnce starts two apps and sends each its CTRL_BREAK as keploy's
-// stop does (SendSignal), the second sent while the first send is on the
-// first app's console. What each app wrote is read before the apps are
-// stopped (keploy's stop), so only those two sends can have reached them.
+// stopTwoAtOnce starts two apps and sends each its CTRL_C concurrently as
+// keploy's stop does (SendSignal), so each app receives Ctrl+C through its own
+// ConPTY with no cross-talk and no console attachment on keploy.
 func stopTwoAtOnce(dir string) []stopRowOutcome {
 	var apps []*rowApp
 	defer func() {
@@ -253,31 +252,21 @@ func stopTwoAtOnce(dir string) []stopRowOutcome {
 		}
 		apps = append(apps, a)
 	}
-	var errB error
-	sentB := make(chan struct{})
-	var once sync.Once
-	whileOnTheAppsConsole = func() {
-		once.Do(func() {
-			go func() {
-				errB = SendSignal(zap.NewNop(), -apps[1].group, syscall.SIGINT)
-				close(sentB)
-			}()
-			// The second send starts while this one is on the first app's
-			// console.
-			time.Sleep(time.Second)
-		})
+	errs := make([]error, len(apps))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, a := range apps {
+		wg.Add(1)
+		go func(idx int, app *rowApp) {
+			defer wg.Done()
+			<-start
+			errs[idx] = SendSignal(zap.NewNop(), -app.group, syscall.SIGINT)
+		}(i, a)
 	}
-	errA := SendSignal(zap.NewNop(), -apps[0].group, syscall.SIGINT)
-	var secondErr error
-	select {
-	case <-sentB:
-		secondErr = errB
-	case <-time.After(time.Minute):
-		secondErr = errors.New("the second send had not returned in a minute, or never began (the first went through no app's console)")
-	}
-	whileOnTheAppsConsole = nil
-	outs := make([]stopRowOutcome, 2)
-	for i, err := range []error{errA, secondErr} {
+	close(start)
+	wg.Wait()
+	outs := make([]stopRowOutcome, len(apps))
+	for i, err := range errs {
 		if err != nil {
 			outs[i].StopErr = err.Error()
 		}
@@ -293,7 +282,7 @@ func stopTwoAtOnce(dir string) []stopRowOutcome {
 }
 
 // standIn is a stand-in keploy: it stops one app, or two at once, and sends
-// a CTRL_BREAK to a process that does not exist.
+// a CTRL_C to a process that does not exist.
 func standIn(dir string, two bool) standInOutcome {
 	out := standInOutcome{ConsoleBefore: consoleState()}
 	if two {
@@ -394,14 +383,13 @@ func TestOnWindowsKeploysStopReachesTheAppWhenKeployHasNoConsole(t *testing.T) {
 		t.Fatalf("the stand-in made %d stops; want 1", len(out.Stops))
 	}
 	checkTheStopReachedTheApp(t, out.Stops[0])
-	if !strings.Contains(out.SendToNone, "AttachConsole") {
-		t.Fatalf("a CTRL_BREAK to no process returned %q; want its failure from the app's console (AttachConsole) said", out.SendToNone)
+	if !strings.Contains(out.SendToNone, "pseudo console") {
+		t.Fatalf("a CTRL_C to no process returned %q; want missing pseudo console reported", out.SendToNone)
 	}
 }
 
-// Two sends at once from a keploy with no console: the second waits while
-// the first is on its app's console, so each CTRL_BREAK is sent from its own
-// app's console and both apps end on their interrupts.
+// Two sends at once from a keploy with no console: each CTRL_C is delivered
+// through its own application's ConPTY and both apps end on their interrupts.
 func TestOnWindowsKeploysStopReachesTwoAppsSentAtOnce(t *testing.T) {
 	out := runStandIn(t, "keploy-two", windows.DETACHED_PROCESS, "none")
 	if len(out.Stops) != 2 {
