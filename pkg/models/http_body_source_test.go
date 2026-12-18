@@ -61,18 +61,26 @@ func TestJSONUnmarshalDropsFrames(t *testing.T) {
 	assert.Equal(t, `{"ok":true}`, resp.BodyText())
 }
 
-// BSON stores one body copy: frames when the response has them, Body
-// otherwise. Reading an older document that holds both uses the frames as its
+// BSON writes the body beside the frames for one release, so a reader that
+// predates the frames still reads it, and it is the frames' body even when
+// Body is stale. Reading a document that holds both uses the frames as its
 // source and derives Body from them.
-func TestBSONStoresOneBodyCopyAndDerivesFromLegacyFrames(t *testing.T) {
+func TestBSONKeepsBodyBesideFramesForOldReaders(t *testing.T) {
 	resp := framesOnlyResp()
+	resp.Body = "stale"
 	raw, err := bson.Marshal(resp)
 	require.NoError(t, err)
 	var doc bson.M
 	require.NoError(t, bson.Unmarshal(raw, &doc))
-	_, hasBody := doc["body"]
-	assert.False(t, hasBody, "framed response wrote Body beside its frames: %+v", doc)
+	assert.Equal(t, "{\"n\":1}\n{\"n\":2}", doc["body"], "Body beside the frames is not their body: %+v", doc)
 	assert.NotEmpty(t, doc["streambody"])
+
+	// A reader that knows only Body, as one written before the frames does.
+	var oldReader struct {
+		Body string `bson:"body"`
+	}
+	require.NoError(t, bson.Unmarshal(raw, &oldReader))
+	assert.Equal(t, "{\"n\":1}\n{\"n\":2}", oldReader.Body)
 
 	var back HTTPResp
 	require.NoError(t, bson.Unmarshal(raw, &back))

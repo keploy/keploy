@@ -541,13 +541,14 @@ type httpRespBSONReader struct {
 	Marks             *httpAnswerMarksBSON `bson:"marks,omitempty"`
 }
 
-// MarshalBSON — see the HTTPReq version above. Same rationale. One copy of
-// the body is written: the frames when the response has them, else Body.
+// MarshalBSON — see the HTTPReq version above. Same rationale. The frames are
+// written with the body they make, so a reader that predates them still reads
+// the body from Body; a reader that knows both takes the frames as its source.
 func (h HTTPResp) MarshalBSON() ([]byte, error) {
 	body := h.Body
 	var stream []HTTPStreamChunk
 	if len(h.StreamBody) > 0 && !h.BodyUndecoded {
-		body, stream = "", h.StreamBody
+		body, stream = h.storedBody(), h.StreamBody
 	}
 	return bson.Marshal(httpRespBSON{
 		StatusCode:    h.StatusCode,
