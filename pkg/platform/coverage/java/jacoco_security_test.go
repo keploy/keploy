@@ -112,14 +112,14 @@ func assertNoFilesInDir(t *testing.T, dir string) {
 }
 
 func TestJaCoCoPinnedDefaults(t *testing.T) {
-	if jacocoReleaseVersion != "0.8.12" {
-		t.Fatalf("jacocoReleaseVersion = %q, want %q", jacocoReleaseVersion, "0.8.12")
+	if jacocoReleaseVersion != "0.8.16" {
+		t.Fatalf("jacocoReleaseVersion = %q, want %q", jacocoReleaseVersion, "0.8.16")
 	}
-	const wantZipSHA = "35cf2a2b8937659ecbc8d0d3902dfa7f55b7ed2250e82424036a3e1d12462cd7"
+	const wantZipSHA = "a7b90535b30a7159dab62d8db0b276ed1f7bc73b7c2354d314503cd34b9c00ba"
 	if jacocoZipSHA256 != wantZipSHA {
 		t.Fatalf("jacocoZipSHA256 = %q, want %q", jacocoZipSHA256, wantZipSHA)
 	}
-	const wantCliSHA = "594c01125b84864a7fc5a9efab19b71b7de36b27346863f6d7cd0cd45400ceb0"
+	const wantCliSHA = "1f2a806225623fbd9f53d1ee0e42a6975323de0adebe01c12fc464ed147d756a"
 	if jacocoCliSHA256 != wantCliSHA {
 		t.Fatalf("jacocoCliSHA256 = %q, want %q", jacocoCliSHA256, wantCliSHA)
 	}
@@ -141,7 +141,7 @@ func TestJaCoCoDownloadAndExtractHappyPathAndCacheReuse(t *testing.T) {
 	var reqCount atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqCount.Add(1)
-		if r.URL.Path != "/v0.8.12/jacoco-0.8.12.zip" {
+		if r.URL.Path != "/v"+jacocoReleaseVersion+"/jacoco-"+jacocoReleaseVersion+".zip" {
 			http.NotFound(w, r)
 			return
 		}
