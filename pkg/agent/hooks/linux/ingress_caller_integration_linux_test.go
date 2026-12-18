@@ -37,7 +37,10 @@ type noAddrConn struct{ net.Conn }
 func (noAddrConn) RemoteAddr() net.Addr { return &net.UnixAddr{Name: "@", Net: "unix"} }
 
 // appSeesCallers attaches the main object's getpeername hooks to cg, as the
-// agent does, and makes this process a member of the recorded application
+// agent does, with its connect hooks, which the agent attaches with them: they
+// note the network namespace each of keploy's own connections is made in,
+// which the getpeername hooks check (no client is registered, so they
+// redirect nothing). It makes this process a member of the recorded application
 // (pid_filter): in target_namespace_pids, with the agent registered in
 // Docker mode and the agent's pid one no process has. The test process is
 // then the app that accepts keploy's connections, and keploy too.
@@ -49,6 +52,8 @@ func appSeesCallers(t *testing.T, h *Hooks, cg string) {
 	}{
 		{h.objects.K_getpeername4, ebpf.AttachCgroupInet4GetPeername},
 		{h.objects.K_getpeername6, ebpf.AttachCgroupInet6GetPeername},
+		{h.objects.K_connect4, ebpf.AttachCGroupInet4Connect},
+		{h.objects.K_connect6, ebpf.AttachCGroupInet6Connect},
 	} {
 		l, err := link.AttachCgroup(link.CgroupOptions{Path: cg, Attach: p.attach, Program: p.prog})
 		if err != nil {
