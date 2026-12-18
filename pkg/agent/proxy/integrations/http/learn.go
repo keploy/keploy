@@ -736,7 +736,8 @@ func respLeaves(r *models.HTTPResp) []learn.Leaf {
 		sort.Strings(names)
 		out = append(out, learn.Leaf{Path: "header{names}", Type: learn.Keys, Value: strings.Join(names, "\n"), Unnamed: true})
 	}
-	if v, ok := learn.DecodeJSON([]byte(r.Body)); ok {
+	bodyText := r.BodyText()
+	if v, ok := learn.DecodeJSON([]byte(bodyText)); ok {
 		body := map[string]learn.Leaf{}
 		learn.JSONLeaves("body", v, body)
 		for _, l := range body {
@@ -746,8 +747,8 @@ func respLeaves(r *models.HTTPResp) []learn.Leaf {
 		if k, ok := learn.KeysLeaf("body", v); ok {
 			out = append(out, k)
 		}
-	} else if r.Body != "" {
-		out = append(out, learn.Leaf{Path: "body", Noise: "body", Type: learn.String, Value: r.Body})
+	} else if bodyText != "" {
+		out = append(out, learn.Leaf{Path: "body", Noise: "body", Type: learn.String, Value: bodyText})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out
@@ -3510,7 +3511,7 @@ func answerAsRecorded(rec, served *models.HTTPResp) bool {
 	}
 	return rec.StatusCode == served.StatusCode && rec.StatusMessage == served.StatusMessage &&
 		rec.ProtoMajor == served.ProtoMajor && rec.ProtoMinor == served.ProtoMinor &&
-		maps.Equal(rec.Header, served.Header) && rec.Body == served.Body &&
+		maps.Equal(rec.Header, served.Header) && rec.BodyText() == served.BodyText() &&
 		rec.BodyUndecoded == served.BodyUndecoded && bytes.Equal(rec.BodyRaw, served.BodyRaw) && rec.Binary == served.Binary &&
 		rec.BodySkipped == served.BodySkipped && rec.BodySize == served.BodySize &&
 		reflect.DeepEqual(rec.StreamBody, served.StreamBody)

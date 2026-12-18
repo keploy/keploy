@@ -92,7 +92,7 @@ func (h *HTTP) encodeAnswer(stub *models.Mock, rewrite answerRewrite, held *mode
 		respBody = string(raw)
 		body = respBody
 	} else {
-		body = resp.Body
+		body = resp.BodyText()
 		if rewrite != nil {
 			header, body = rewrite(header, body)
 		}

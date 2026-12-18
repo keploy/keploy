@@ -408,13 +408,15 @@ func (m *mockService) withRunIDs(tc *models.TestCase) *models.TestCase {
 		return tc
 	}
 	out := *tc
-	out.HTTPResp.Body = m.ids.Rewrite(tc.HTTPResp.Body)
+	resp := tc.HTTPResp.Clone()
+	resp.VisitBody(m.ids.Rewrite)
 	if len(tc.HTTPResp.Header) > 0 {
-		out.HTTPResp.Header = make(map[string]string, len(tc.HTTPResp.Header))
+		resp.Header = make(map[string]string, len(tc.HTTPResp.Header))
 		for k, v := range tc.HTTPResp.Header {
-			out.HTTPResp.Header[k] = m.ids.Rewrite(v)
+			resp.Header[k] = m.ids.Rewrite(v)
 		}
 	}
+	out.HTTPResp = *resp
 	if tc.Kind == models.GRPC_EXPORT {
 		// A gRPC answer holds this run's ids where an HTTP one does: in its
 		// messages and its metadata.

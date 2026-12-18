@@ -6165,7 +6165,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					} else {
 						bodyForMatcher := capturedBody
 						if streamMatched {
-							bodyForMatcher = expectedStream.HTTPResp.Body
+							bodyForMatcher = expectedStream.HTTPResp.BodyText()
 						}
 
 						httpResp = &models.HTTPResp{
@@ -9840,8 +9840,8 @@ func (r *Replayer) autoPassHTTPResponseSchemaAddition(tc *models.TestCase, actua
 	}
 
 	assessment, assessmentErr := matcherUtils.ComputeFailureAssessmentJSON(
-		tc.HTTPResp.Body,
-		actualResponse.Body,
+		tc.HTTPResp.BodyText(),
+		actualResponse.BodyText(),
 		bodyNoiseForTestCase(tc.Noise, noiseConfig),
 		r.config.Test.IgnoreOrdering,
 	)

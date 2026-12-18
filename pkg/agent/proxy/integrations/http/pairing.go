@@ -202,7 +202,7 @@ func oneAnswer(mocks []*models.Mock) bool {
 			first = resp
 			continue
 		}
-		if resp.StatusCode != first.StatusCode || resp.Body != first.Body || !reflect.DeepEqual(withoutDate(resp.Header), withoutDate(first.Header)) {
+		if resp.StatusCode != first.StatusCode || resp.BodyText() != first.BodyText() || !reflect.DeepEqual(withoutDate(resp.Header), withoutDate(first.Header)) {
 			return false
 		}
 	}

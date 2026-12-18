@@ -295,12 +295,15 @@ func (e formFileErr) Error() string { return e.text }
 func (e formFileErr) Unwrap() error { return e.err }
 
 // HTTPResp is an HTTP response. StreamBody is a streamed body's frames, as a
-// recording keeps them in YAML (MarshalYAML). JSON carries the body alone, one
-// form of the stream: Keploy Cloud receives and serves a test case as JSON and
-// edits its Body (the golden body), so frames carried beside it would go stale
-// and outvote the edit. A test case read from frames has a Body that splits back
-// into them (streamChunksToLegacyBody), and the replay compares a stream that
-// kept no frames with its Body, read as the app's stream is read.
+// recording keeps them in YAML (MarshalYAML). The frames are the body's
+// source where a response has them, and Body is derived from them
+// (http_body_source.go): edit through SetBody, VisitBody or TransformBody.
+// JSON carries the body alone, one form of the stream: Keploy Cloud receives
+// and serves a test case as JSON and edits its Body (the golden body), so
+// frames carried beside it would go stale and outvote the edit. A test case
+// read from frames has a Body that splits back into them
+// (streamChunksToLegacyBody), and the replay compares a stream that kept no
+// frames with its Body, read as the app's stream is read.
 type HTTPResp struct {
 	StatusCode    int               `json:"status_code" yaml:"status_code"` // e.g. 200
 	Header        map[string]string `json:"header" yaml:"header"`
@@ -347,20 +350,19 @@ func (h HTTPReq) EffectiveBodyBytes() []byte {
 	return []byte(h.Body)
 }
 
-// EffectiveBody returns BodyRaw as a string when BodyUndecoded is set, else Body.
+// EffectiveBody returns the response's body as its source holds it: BodyRaw
+// as a string when BodyUndecoded is set, the flat form of StreamBody when it
+// has frames, else Body.
 func (h HTTPResp) EffectiveBody() string {
-	if h.BodyUndecoded {
-		return string(h.BodyRaw)
-	}
-	return h.Body
+	return h.BodyText()
 }
 
-// EffectiveBodyBytes returns BodyRaw when BodyUndecoded is set, else []byte(Body).
+// EffectiveBodyBytes returns the bytes of EffectiveBody.
 func (h HTTPResp) EffectiveBodyBytes() []byte {
 	if h.BodyUndecoded {
 		return []byte(h.BodyRaw)
 	}
-	return []byte(h.Body)
+	return []byte(h.BodyText())
 }
 
 // HTTPResponseHasNoBody reports whether a response carries no body whatever
@@ -504,10 +506,10 @@ func (h *HTTPReq) UnmarshalBSON(data []byte) error {
 type httpRespBSON struct {
 	StatusCode    int               `bson:"statuscode"`
 	Header        map[string]string `bson:"header"`
-	Body          string            `bson:"body"`
+	Body          string            `bson:"body,omitempty"`
 	BodyRaw       BinaryBytes       `bson:"bodyraw,omitempty"`
 	BodyUndecoded bool              `bson:"bodyundecoded,omitempty"`
-	StreamBody    []HTTPStreamChunk `bson:"streambody"`
+	StreamBody    []HTTPStreamChunk `bson:"streambody,omitempty"`
 	BodySkipped   bool              `bson:"bodyskipped"`
 	BodySize      int64             `bson:"bodysize"`
 	StatusMessage string            `bson:"statusmessage"`
@@ -539,15 +541,21 @@ type httpRespBSONReader struct {
 	Marks             *httpAnswerMarksBSON `bson:"marks,omitempty"`
 }
 
-// MarshalBSON — see the HTTPReq version above. Same rationale.
+// MarshalBSON — see the HTTPReq version above. Same rationale. One copy of
+// the body is written: the frames when the response has them, else Body.
 func (h HTTPResp) MarshalBSON() ([]byte, error) {
+	body := h.Body
+	var stream []HTTPStreamChunk
+	if len(h.StreamBody) > 0 && !h.BodyUndecoded {
+		body, stream = "", h.StreamBody
+	}
 	return bson.Marshal(httpRespBSON{
 		StatusCode:    h.StatusCode,
 		Header:        h.Header,
-		Body:          h.Body,
+		Body:          body,
 		BodyRaw:       h.BodyRaw,
 		BodyUndecoded: h.BodyUndecoded,
-		StreamBody:    h.StreamBody,
+		StreamBody:    stream,
 		BodySkipped:   h.BodySkipped,
 		BodySize:      h.BodySize,
 		StatusMessage: h.StatusMessage,
@@ -594,6 +602,12 @@ func (h *HTTPResp) UnmarshalBSON(data []byte) error {
 		Timestamp:     ts,
 
 		HeaderLineLengths: raw.HeaderLineLengths,
+	}
+	// A document that already holds both copies (an earlier keploy wrote
+	// Body beside StreamBody) reads the frames as the source, even if Body is
+	// stale; a recording with only Body keeps it.
+	if len(raw.StreamBody) > 0 && !raw.BodyUndecoded {
+		h.Body = h.bodyFromFrames()
 	}
 	if h.Marks, err = raw.Marks.marks(); err != nil {
 		return fmt.Errorf("HTTPResp.UnmarshalBSON marks: %w", err)
