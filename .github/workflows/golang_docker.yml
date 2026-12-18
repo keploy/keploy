@@ -11,7 +11,7 @@ jobs:
     # The longest healthy job in this repo runs ~32 min, so this is ~2x
     # headroom and cannot trip a job that is merely slow.
     timeout-minutes: 60
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -128,7 +128,7 @@ jobs:
     # out the script's no-progress guard (HANG_GUARD, 300s) on each recorder
     # before it can say so.
     timeout-minutes: 30
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     name: agent-restart (image_build)
     steps:
@@ -174,7 +174,7 @@ jobs:
   agent_ipv6_only_kind:
     # A healthy run takes a few minutes, most of it the cluster's start.
     timeout-minutes: 30
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -241,7 +241,7 @@ jobs:
   # resolv.conf the app shares; the app must start and see them.
   disable_tele_docker:
     timeout-minutes: 20
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     name: disable-tele and docker --dns (record_build, image_build)
     steps:
@@ -296,7 +296,7 @@ jobs:
   two_runs_docker:
     # A healthy run takes about a minute; this bounds a hung step.
     timeout-minutes: 20
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     name: two docker runs on one host (record_build, image_build)
     steps:
@@ -347,7 +347,7 @@ jobs:
   replay_isolation:
     # A healthy run takes a few minutes; this bounds a hung step.
     timeout-minutes: 30
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     name: replay network isolation (image_build)
     steps:

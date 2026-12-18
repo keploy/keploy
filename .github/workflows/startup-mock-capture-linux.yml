@@ -90,7 +90,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           RECORD_BIN: ${{ steps.record.outputs.path }}
-          WITH_MONGO: ${{ ((github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+          WITH_MONGO: ${{ ((github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
         run: |
           bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/python/worker-mock-rules/python-linux.sh"
 

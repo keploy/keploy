@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Add Private Parsers
-        if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         uses: ./.github/actions/setup-private-parsers
         with:
           ssh-private-key: ${{ secrets.INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE }}
@@ -116,7 +116,7 @@ jobs:
     # behaviour where update-docker.sh's add_race_flag regex
     # silently failed to match, so the previous linux docker image
     # was also non-race despite the CI script's intent.
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -157,7 +157,7 @@ jobs:
     # osxcross toolchain, which is heavy to maintain for a single
     # build leg. macos-latest is already arm64 on the GitHub-hosted
     # fleet so the build is native (no cross-compile).
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -184,7 +184,7 @@ jobs:
 
   build-windows-amd64:
     # Native windows/amd64 cgo build on self-hosted runner.
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: [self-hosted, Windows, X64]
     outputs:
       # keploy.exe's SHA-256, as kept on this machine: what the Windows lanes
@@ -648,7 +648,7 @@ jobs:
     # fork PRs, and the Windows self-hosted leg is gated too. Building
     # and uploading an image tarball that no downstream job will load
     # just burns runner minutes.
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     needs: [build-and-upload]
     runs-on: ubuntu-latest
     steps:
@@ -692,7 +692,7 @@ jobs:
     # headroom and cannot trip a job that is merely slow.
     timeout-minutes: 60
     needs: [build-linux-arm64]
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -862,7 +862,7 @@ jobs:
     needs: [build-and-upload, upload-latest, build-docker-image-amd64]
     uses: ./.github/workflows/golang_docker.yml
   run_fuzzer_linux:
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     needs: [build-and-upload, upload-latest]
     uses: ./.github/workflows/fuzzer_linux.yml
     secrets:
@@ -898,7 +898,7 @@ jobs:
     # job via the download-image composite action — pre-loading here
     # would duplicate the artifact download + docker load for every
     # test job.
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: [self-hosted, macOS, native]
     timeout-minutes: 10
     # It runs the pull request's scripts on the machine these runners share,
@@ -970,7 +970,7 @@ jobs:
       MAC_RUNNER_USER_PASSWORD: ${{ secrets.MAC_RUNNER_USER_PASSWORD }}
 
   clean_up_docker_macos:
-    if: ${{ always() && ((github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+    if: ${{ always() && ((github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
     runs-on: [self-hosted, macOS, native]
     # precheck-macos is here only for its result: the sweep below runs when
     # the script's cases passed there, and without it here that result is
@@ -1110,7 +1110,7 @@ jobs:
     # image itself is loaded inside each downstream test job via the
     # download-image composite action — pre-loading here would
     # duplicate the artifact download + docker load for every test.
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: [self-hosted, Windows, X64]
     # Same rationale as build-windows-amd64: bound the wall-clock so a
     # hung self-hosted Windows runner cannot stall the whole pipeline.
@@ -1289,7 +1289,7 @@ jobs:
       windows_binary_sha256: ${{ needs.build-windows-amd64.outputs.keploy_exe_sha256 }}
 
   cleanup_windows:
-    if: ${{ always() && ((github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+    if: ${{ always() && ((github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
     runs-on: [self-hosted, Windows, X64]
     needs: [run_golang_docker_windows]
     # The only self-hosted job in the repo that had no cap, so it inherited
