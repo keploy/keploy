@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -62,6 +61,6 @@ func TestGenDocsGeneratesPublicSurface(t *testing.T) {
 	for name, want := range snapshot {
 		data, err := os.ReadFile(filepath.Join(outDir, name))
 		require.NoError(t, err)
-		assert.True(t, strings.EqualFold(string(data), want), "%s changed between runs", name)
+		assert.Equal(t, want, string(data), "%s changed between runs", name)
 	}
 }

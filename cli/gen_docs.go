@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/cobra/doc"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
@@ -27,7 +28,7 @@ func init() {
 // footer is normalised away so re-runs over an unchanged tree are
 // byte-identical — a daily date churn would make any downstream
 // diff useless.
-func GenDocs(ctx context.Context, _ *zap.Logger, _ *config.Config, _ ServiceFactory, cmdConfigurator CmdConfigurator) *cobra.Command {
+func GenDocs(ctx context.Context, logger *zap.Logger, _ *config.Config, _ ServiceFactory, cmdConfigurator CmdConfigurator) *cobra.Command {
 	var outDir string
 	cmd := &cobra.Command{
 		Use:    "gen-docs",
@@ -53,6 +54,7 @@ func GenDocs(ctx context.Context, _ *zap.Logger, _ *config.Config, _ ServiceFact
 	cmd.Flags().StringVarP(&outDir, "output", "o", "cli-docs", "Directory to write one Markdown file per command into")
 
 	if err := cmdConfigurator.AddFlags(cmd); err != nil {
+		utils.LogError(logger, err, "failed to add flags to the gen-docs command")
 		return nil
 	}
 	return cmd
