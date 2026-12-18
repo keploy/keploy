@@ -29,6 +29,15 @@ func newCommandContextTestLogger(t *testing.T) (*zap.Logger, *os.File) {
 	return logger, console
 }
 
+// modeField is the mode a line is expected to carry: the logger emits it only
+// when it says something the command does not.
+func modeField(command, mode string) string {
+	if mode == "" || mode == command {
+		return ""
+	}
+	return mode
+}
+
 func assertCommandContextLine(t *testing.T, out string, command, mode string) {
 	t.Helper()
 	line := strings.TrimSpace(out)
@@ -46,11 +55,47 @@ func assertCommandContextLine(t *testing.T, out string, command, mode string) {
 	if fields["command"] != command {
 		t.Errorf("command field = %q, want %q (line %q)", fields["command"], command, line)
 	}
-	if fields["mode"] != mode {
-		t.Errorf("mode field = %q, want %q (line %q)", fields["mode"], mode, line)
+	gotMode, hasMode := fields["mode"]
+	if mode == "" {
+		if hasMode {
+			t.Errorf("mode field = %q, want it omitted when it repeats the command (line %q)", gotMode, line)
+		}
+	} else if gotMode != mode {
+		t.Errorf("mode field = %q, want %q (line %q)", gotMode, mode, line)
 	}
-	if strings.Count(out, `"command"`) != 1 || strings.Count(out, `"mode"`) != 1 {
+	wantModes := 0
+	if mode != "" {
+		wantModes = 1
+	}
+	if strings.Count(out, `"command"`) != 1 || strings.Count(out, `"mode"`) != wantModes {
 		t.Errorf("command/mode fields duplicated in line: %q", line)
+	}
+}
+
+func TestCommandContextFieldListEmitsModeOnlyWhenItDiffers(t *testing.T) {
+	cases := []struct {
+		name    string
+		command string
+		mode    string
+		want    map[string]string
+	}{
+		{"no context", "", "", nil},
+		{"mode repeats the command", "record", "record", map[string]string{"command": "record"}},
+		{"empty mode", "record", "", map[string]string{"command": "record"}},
+		{"agent mode differs", "agent", "test", map[string]string{"command": "agent", "mode": "test"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := commandContextFieldList(tc.command, tc.mode)
+			if len(fields) != len(tc.want) {
+				t.Fatalf("fields = %v, want %v", fields, tc.want)
+			}
+			for _, f := range fields {
+				if got, ok := tc.want[f.Key]; !ok || got != f.String {
+					t.Errorf("field %q = %q, want %v", f.Key, f.String, tc.want)
+				}
+			}
+		})
 	}
 }
 
@@ -64,17 +109,54 @@ func TestCommandContextFieldsPersistAcrossRebuilds(t *testing.T) {
 		{"AddMode", func(*zap.Logger) (*zap.Logger, error) { return AddMode("agent") }},
 		{"ChangeColorEncoding", func(*zap.Logger) (*zap.Logger, error) { return ChangeColorEncoding() }},
 	}
+	contexts := []struct {
+		name    string
+		command string
+		mode    string
+	}{
+		{"mode repeats the command", "record", "record"},
+		{"mode differs from the command", "agent", "test"},
+	}
 	for _, tc := range rebuilds {
-		t.Run(tc.name, func(t *testing.T) {
-			logger, console := newCommandContextTestLogger(t)
-			logger = WithCommandContext(logger, "record", "record")
-			logger, err := tc.build(logger)
-			if err != nil {
-				t.Fatalf("%s: %v", tc.name, err)
-			}
-			logger.Info("probe")
-			_ = logger.Sync()
-			assertCommandContextLine(t, readFile(t, console.Name()), "record", "record")
+		for _, ctx := range contexts {
+			t.Run(tc.name+"/"+ctx.name, func(t *testing.T) {
+				logger, console := newCommandContextTestLogger(t)
+				logger = WithCommandContext(logger, ctx.command, ctx.mode)
+				logger, err := tc.build(logger)
+				if err != nil {
+					t.Fatalf("%s: %v", tc.name, err)
+				}
+				logger.Info("probe")
+				_ = logger.Sync()
+				assertCommandContextLine(t, readFile(t, console.Name()), ctx.command, modeField(ctx.command, ctx.mode))
+			})
+		}
+	}
+}
+
+func TestCommandContextFieldsSurviveRedirectToStderr(t *testing.T) {
+	contexts := []struct {
+		name    string
+		command string
+		mode    string
+	}{
+		{"mode repeats the command", "record", "record"},
+		{"mode differs from the command", "agent", "test"},
+	}
+	for _, ctx := range contexts {
+		t.Run(ctx.name, func(t *testing.T) {
+			logger, _ := newCommandContextTestLogger(t)
+			logger = WithCommandContext(logger, ctx.command, ctx.mode)
+
+			out := captureFileOutput(t, &os.Stderr, func() {
+				redirected, err := RedirectToStderr()
+				if err != nil {
+					t.Fatalf("RedirectToStderr: %v", err)
+				}
+				redirected.Info("probe")
+				_ = redirected.Sync()
+			})
+			assertCommandContextLine(t, out, ctx.command, modeField(ctx.command, ctx.mode))
 		})
 	}
 }
@@ -84,52 +166,67 @@ func TestWithCommandContextIsIdempotentAndReplacesPreviousContext(t *testing.T) 
 	logger = WithCommandContext(logger, "record", "record")
 	logger = WithCommandContext(logger, "record", "record")
 	logger.Info("recording")
-	_ = logger.Sync()
 
 	logger = WithCommandContext(logger, "test", "test")
 	logger.Info("testing")
+
+	logger = WithCommandContext(logger, "agent", "test")
+	logger.Info("agent testing")
 	_ = logger.Sync()
 
 	lines := strings.Split(strings.TrimSpace(readFile(t, console.Name())), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 log lines, got %d: %q", len(lines), lines)
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 log lines, got %d: %q", len(lines), lines)
 	}
-	assertCommandContextLine(t, lines[0], "record", "record")
-	assertCommandContextLine(t, lines[1], "test", "test")
+	assertCommandContextLine(t, lines[0], "record", "")
+	assertCommandContextLine(t, lines[1], "test", "")
+	assertCommandContextLine(t, lines[2], "agent", "test")
 }
 
 func TestCommandContextFieldsReachDebugFileSinkAndSurviveRebuilds(t *testing.T) {
-	logger, console := newCommandContextTestLogger(t)
-	logger = WithCommandContext(logger, "replay", "replay")
-
-	debugFile := createForTest(t, filepath.Join(t.TempDir(), "debug.log"))
-	withSink, sink := AddDebugFileSink(logger, debugFile, 0)
-	if sink == nil {
-		t.Fatal("AddDebugFileSink returned nil sink")
+	contexts := []struct {
+		name    string
+		command string
+		mode    string
+	}{
+		{"mode repeats the command", "replay", "replay"},
+		{"mode differs from the command", "agent", "test"},
 	}
-	SetDebugFileSink(sink)
-	t.Cleanup(func() { SetDebugFileSink(nil) })
+	for _, ctx := range contexts {
+		t.Run(ctx.name, func(t *testing.T) {
+			logger, console := newCommandContextTestLogger(t)
+			logger = WithCommandContext(logger, ctx.command, ctx.mode)
 
-	rebuilt, err := ChangeColorEncoding()
-	if err != nil {
-		t.Fatalf("ChangeColorEncoding: %v", err)
-	}
-	withSink = rebuilt
-	withSink.Info("probe")
-	_ = withSink.Sync()
-	if err := sink.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
+			debugFile := createForTest(t, filepath.Join(t.TempDir(), "debug.log"))
+			withSink, sink := AddDebugFileSink(logger, debugFile, 0)
+			if sink == nil {
+				t.Fatal("AddDebugFileSink returned nil sink")
+			}
+			SetDebugFileSink(sink)
+			t.Cleanup(func() { SetDebugFileSink(nil) })
 
-	assertCommandContextLine(t, readFile(t, console.Name()), "replay", "replay")
-	assertCommandContextLine(t, readFile(t, debugFile.Name()), "replay", "replay")
+			rebuilt, err := ChangeColorEncoding()
+			if err != nil {
+				t.Fatalf("ChangeColorEncoding: %v", err)
+			}
+			withSink = rebuilt
+			withSink.Info("probe")
+			_ = withSink.Sync()
+			if err := sink.Flush(); err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+
+			assertCommandContextLine(t, readFile(t, console.Name()), ctx.command, modeField(ctx.command, ctx.mode))
+			assertCommandContextLine(t, readFile(t, debugFile.Name()), ctx.command, modeField(ctx.command, ctx.mode))
+		})
+	}
 }
 
 func TestNewAndResetClearCommandContext(t *testing.T) {
 	t.Cleanup(TestOnlyResetSink)
 	TestOnlyResetSink()
 
-	setCommandContext("record", "record")
+	setCommandContext("agent", "test")
 	if _, _, fields := activeCommandContext(); len(fields) != 2 {
 		t.Fatalf("setCommandContext did not store fields: %v", fields)
 	}

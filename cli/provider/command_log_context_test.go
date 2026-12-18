@@ -59,27 +59,54 @@ func TestCommandLogFields(t *testing.T) {
 }
 
 func TestAttachCommandLogContextAddsFieldsOnce(t *testing.T) {
-	t.Cleanup(log.TestOnlyResetSink)
-	log.TestOnlyResetSink()
-
-	core, logs := observer.New(zapcore.InfoLevel)
-	logger := zap.New(core)
-	c := NewCmdConfigurator(logger, config.New())
-	cmd := &cobra.Command{Use: "record"}
-
-	c.attachCommandLogContext(cmd)
-	c.attachCommandLogContext(cmd)
-	c.logger.Info("probe")
-
-	entries := logs.All()
-	if len(entries) != 1 {
-		t.Fatalf("expected 1 entry, got %d", len(entries))
+	cases := []struct {
+		name  string
+		build func() *cobra.Command
+		want  map[string]interface{}
+	}{
+		{
+			name:  "record",
+			build: func() *cobra.Command { return &cobra.Command{Use: "record"} },
+			want:  map[string]interface{}{"command": "record"},
+		},
+		{
+			name: "agent uses its mode flag",
+			build: func() *cobra.Command {
+				cmd := &cobra.Command{Use: "agent"}
+				cmd.Flags().String("mode", "", "")
+				_ = cmd.Flags().Set("mode", "test")
+				return cmd
+			},
+			want: map[string]interface{}{"command": "agent", "mode": "test"},
+		},
 	}
-	fields := entries[0].ContextMap()
-	if fields["command"] != "record" || fields["mode"] != "record" {
-		t.Errorf("context fields = %v, want command=record mode=record", fields)
-	}
-	if len(fields) != 2 {
-		t.Errorf("expected exactly command and mode fields, got %v", fields)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(log.TestOnlyResetSink)
+			log.TestOnlyResetSink()
+
+			core, logs := observer.New(zapcore.InfoLevel)
+			logger := zap.New(core)
+			c := NewCmdConfigurator(logger, config.New())
+			cmd := tc.build()
+
+			c.attachCommandLogContext(cmd)
+			c.attachCommandLogContext(cmd)
+			c.logger.Info("probe")
+
+			entries := logs.All()
+			if len(entries) != 1 {
+				t.Fatalf("expected 1 entry, got %d", len(entries))
+			}
+			fields := entries[0].ContextMap()
+			if len(fields) != len(tc.want) {
+				t.Errorf("expected exactly %d context fields, got %v", len(tc.want), fields)
+			}
+			for k, v := range tc.want {
+				if fields[k] != v {
+					t.Errorf("context field %q = %v, want %v", k, fields[k], v)
+				}
+			}
+		})
 	}
 }
