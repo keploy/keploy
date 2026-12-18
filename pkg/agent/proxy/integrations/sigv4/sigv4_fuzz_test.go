@@ -101,6 +101,7 @@ func acceptedAuthorizationSeeds() []string {
 		"AWS4-HMAC-SHA256 Credential=AKIANEW/20261125/us-east-1/sqs/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target, Signature=" + strings.Repeat("b", 64),
 		"AWS4-HMAC-SHA256 SignedHeaders=host, Credential=AKIA/20261124/us-east-1/s3/aws4_request, Signature=" + sig,     // any order
 		"AWS4-HMAC-SHA256  Credential=AKIA/20261124/us-east-1/s3/aws4_request ,  SignedHeaders=host , Signature=" + sig, // spaces around parts
+		"AWS4-HMAC-SHA256 Credential=AKIA/20261124/us-east-1/s3/aws4_request, SignedHeaders=host ;x-amz-security-token, Signature=" + sig, // space before the token separator
 	}
 }
 
@@ -152,9 +153,13 @@ func rotatedScope(s Scope) Scope {
 }
 
 // rotatedSignedHeaders toggles the session token's presence in a
-// SignedHeaders list: added when absent, removed when present. A list
-// holding nothing but the token cannot lose it (an empty SignedHeaders
-// does not parse), so there the token is repeated instead; either way
+// SignedHeaders list: added when absent, removed when present. Two
+// shapes cannot lose the token: a list holding nothing but the token
+// (an empty SignedHeaders does not parse), and a list whose token is
+// last with whitespace before it (`host ;x-amz-security-token` —
+// ParseAuthorization trims that whitespace on re-read, so removing
+// the token would make AuthorizationDiffs report a helper-caused
+// mismatch). There the token is repeated instead; either way
 // SignedHeadersWithoutToken reads the result as the original.
 func rotatedSignedHeaders(list string) string {
 	var kept []string
@@ -167,8 +172,8 @@ func rotatedSignedHeaders(list string) string {
 		kept = append(kept, h)
 	}
 	if hasToken {
-		if strings.Join(kept, ";") == "" {
-			return SecurityTokenHeader + ";" + SecurityTokenHeader
+		if joined := strings.Join(kept, ";"); joined == "" || strings.HasSuffix(joined, " ") || strings.HasSuffix(joined, "\t") {
+			return list + ";" + SecurityTokenHeader
 		}
 		return strings.Join(kept, ";")
 	}
