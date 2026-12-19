@@ -266,8 +266,6 @@ func decodeTestCase(logger *zap.Logger, format pyaml.Format, data []byte) (*mode
 	return testdb.Decode(doc, logger)
 }
 
-// validateMocks decodes whichever mock files exist and returns the
-// set of mock names they define.
 // validateMocks decodes every mocks file present and returns the
 // collected mock names plus whether every file decoded in full.
 // The completeness flag gates validateMappings' missing-reference
@@ -424,13 +422,11 @@ func decodeJSONDocs(data []byte) ([]*pyaml.NetworkTrafficDocJSON, error) {
 }
 
 // validateGobMocks mirrors mockdb's gob reader (magic header, then a
-// gob stream of Mock values) but reports a truncated tail as a
-// finding instead of accepting it the way replay does.
-// validateGobMocks decodes the gob stream into collect and
-// reports whether the file decoded in full. A truncated tail
-// still collects the mocks decoded before the cut but reports
-// incomplete, so mapping references to the lost mocks are not
-// falsely reported missing.
+// gob stream of Mock values), decodes the stream into collect and
+// reports whether the file decoded in full. Unlike replay, a truncated
+// tail is reported as a finding; the mocks decoded before the cut are
+// still collected but the file reports incomplete, so mapping
+// references to the lost mocks are not falsely reported missing.
 func validateGobMocks(gobPath, set string, result *Result,
 	add func(Severity, string, string, string), collect func([]*models.Mock, string)) bool {
 
