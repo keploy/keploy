@@ -90,6 +90,13 @@ func TestValidateConfigFile(t *testing.T) {
 		assert.NoError(t, ValidateConfigFile(p))
 	})
 
+	t.Run("non-numeric port key fails", func(t *testing.T) {
+		p := write(t, "test:\n  replaceWith:\n    global:\n      port:\n        abc: 8081\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "port")
+	})
+
 	t.Run("numeric-keyed port map wrong value type fails", func(t *testing.T) {
 		p := write(t, "test:\n  replaceWith:\n    global:\n      port:\n        8080: soon\n")
 		err := ValidateConfigFile(p)

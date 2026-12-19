@@ -682,6 +682,9 @@
           "additionalProperties": {
             "type": "integer"
           },
+          "propertyNames": {
+            "pattern": "^[0-9]+$"
+          },
           "type": "object"
         },
         "url": {

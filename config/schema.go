@@ -152,13 +152,24 @@ func (g *schemaGen) schemaFor(t reflect.Type) (any, error) {
 			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 			// Numeric-keyed maps (e.g. replaceWith port maps) reach
 			// validation with stringified keys (see
-			// normalizeYAMLKeys), so their VALUE schema still
-			// applies via additionalProperties.
+			// normalizeYAMLKeys), so their VALUE schema applies via
+			// additionalProperties AND propertyNames constrains the
+			// keys back to numeric spellings ({"abc": 8081} must not
+			// pass for a map[uint32]uint32).
 			elem, err := g.schemaFor(t.Elem())
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"type": "object", "additionalProperties": elem}, nil
+			pattern := "^[0-9]+$"
+			switch t.Key().Kind() {
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+				pattern = "^-?[0-9]+$"
+			}
+			return map[string]any{
+				"type":                 "object",
+				"additionalProperties": elem,
+				"propertyNames":        map[string]any{"pattern": pattern},
+			}, nil
 		default:
 			// Exotic key kinds cannot appear in YAML mappings the
 			// loader accepts here; stay permissive rather than fail.
