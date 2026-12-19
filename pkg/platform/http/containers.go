@@ -12,7 +12,6 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -39,9 +38,6 @@ func forgetContainers(uri string) {
 // before it is asked to start a session; it never waits for one. A list it
 // could not take only costs keys, and is said at Warn.
 func (a *AgentClient) pushContainers(ctx context.Context) {
-	if !provenswitch.On() {
-		return
-	}
 	uri := a.conf.AgentURI()
 	v, ok := containerPushers.Load(uri)
 	if !ok {

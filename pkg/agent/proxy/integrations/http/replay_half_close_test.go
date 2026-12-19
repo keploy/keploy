@@ -211,33 +211,30 @@ func TestReplay_AHalfClosedAppsHeldAnswerIsHeldPastItsFIN(t *testing.T) {
 			for _, finFirst := range []bool{true, false} {
 				order := map[bool]string{true: "its FIN before the answer", false: "its FIN after the answer"}[finFirst]
 				for _, end := range []string{"the app resets", "the run ends"} {
-					for _, proven := range []string{"", "1"} {
-						t.Run(shape.name+"/"+atRecord+"/"+order+"/"+end+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-							t.Setenv("KEPLOY_PROVEN", proven)
-							m := throughDisk(t, halfClosedAtRecord(t, shape.read, readOn))
-							if !m.Spec.Fault.AppEndedFirst {
-								t.Fatalf("recorded %+v, want it marked as an app that ended its side first", *m.Spec.Fault)
+					t.Run(shape.name+"/"+atRecord+"/"+order+"/"+end, func(t *testing.T) {
+						m := throughDisk(t, halfClosedAtRecord(t, shape.read, readOn))
+						if !m.Spec.Fault.AppEndedFirst {
+							t.Fatalf("recorded %+v, want it marked as an app that ended its side first", *m.Spec.Fault)
+						}
+						r := replayTo(t, m, jdkRequest(7), finFirst, nil)
+						if finFirst {
+							r.held(t)
+							readsUntilItsTimeout(t, r.app, shape.body)
+						} else {
+							readsUntilItsTimeout(t, r.app, shape.body)
+							if err := r.app.(*net.TCPConn).CloseWrite(); err != nil {
+								t.Fatal(err)
 							}
-							r := replayTo(t, m, jdkRequest(7), finFirst, nil)
-							if finFirst {
-								r.held(t)
-								readsUntilItsTimeout(t, r.app, shape.body)
-							} else {
-								readsUntilItsTimeout(t, r.app, shape.body)
-								if err := r.app.(*net.TCPConn).CloseWrite(); err != nil {
-									t.Fatal(err)
-								}
-								r.held(t)
-							}
-							r.stillHeld(t, "before the app's own timeout")
-							if end == "the app resets" {
-								r.appResets(t)
-							} else {
-								r.stop()
-							}
-							r.ended(t, end)
-						})
-					}
+							r.held(t)
+						}
+						r.stillHeld(t, "before the app's own timeout")
+						if end == "the app resets" {
+							r.appResets(t)
+						} else {
+							r.stop()
+						}
+						r.ended(t, end)
+					})
 				}
 			}
 		}
@@ -261,19 +258,16 @@ func TestReplay_ATimeoutServedToAHalfClosedAppIsHeldPastItsFIN(t *testing.T) {
 			okHead("0123456789", map[string]string{"Content-Length": "10"}),
 			"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n01234"},
 	} {
-		for _, proven := range []string{"", "1"} {
-			t.Run(row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
-				r := replayTo(t, throughDisk(t, faultMock(row.fault, row.resp)), faultReq, true, nil)
-				r.held(t)
-				if s := appGivesUp(t, r.app); s != (seen{row.want, "its own timeout"}) {
-					t.Fatalf("the half-closed app saw %+v; want %q, then nothing until its own timeout", s, row.want)
-				}
-				r.stillHeld(t, "before the app's own timeout")
-				r.stop()
-				r.ended(t, "the run ends")
-			})
-		}
+		t.Run(row.name, func(t *testing.T) {
+			r := replayTo(t, throughDisk(t, faultMock(row.fault, row.resp)), faultReq, true, nil)
+			r.held(t)
+			if s := appGivesUp(t, r.app); s != (seen{row.want, "its own timeout"}) {
+				t.Fatalf("the half-closed app saw %+v; want %q, then nothing until its own timeout", s, row.want)
+			}
+			r.stillHeld(t, "before the app's own timeout")
+			r.stop()
+			r.ended(t, "the run ends")
+		})
 	}
 }
 
@@ -297,22 +291,19 @@ func TestReplay_AFINAfterTheHeldAnswerEndsTheHold(t *testing.T) {
 				okHead("0123456789", map[string]string{"Content-Length": "10"}))
 		}},
 	} {
-		for _, proven := range []string{"", "1"} {
-			t.Run(row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
-				r := replayTo(t, row.mock(t), row.request, false, nil)
-				readsUntilItsTimeout(t, r.app, row.body)
-				if err := r.app.(*net.TCPConn).CloseWrite(); err != nil {
-					t.Fatal(err)
-				}
-				if err := awaitReturn(t, r.done); err != nil {
-					t.Fatalf("decodeHTTP = %v once the app closed after the answer, want nil", err)
-				}
-				if markedAt(r.marks) {
-					t.Fatal("the serve marked the connection idle at a FIN sent after the answer; want it let go")
-				}
-			})
-		}
+		t.Run(row.name, func(t *testing.T) {
+			r := replayTo(t, row.mock(t), row.request, false, nil)
+			readsUntilItsTimeout(t, r.app, row.body)
+			if err := r.app.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			if err := awaitReturn(t, r.done); err != nil {
+				t.Fatalf("decodeHTTP = %v once the app closed after the answer, want nil", err)
+			}
+			if markedAt(r.marks) {
+				t.Fatal("the serve marked the connection idle at a FIN sent after the answer; want it let go")
+			}
+		})
 	}
 }
 
@@ -405,27 +396,24 @@ func TestReplay_AnUnmarkedServeAsksTheSocketBeforeItWrites(t *testing.T) {
 		{"stopped_reading", &models.Fault{Kind: models.FaultStoppedReading, AfterHead: true, BodyBytes: 5, ContentLength: 10}, faultReq},
 		{"a timeout after the head", &models.Fault{Kind: models.FaultTimeout, AfterHead: true, BodyBytes: 5}, faultReq},
 	} {
-		for _, proven := range []string{"", "1"} {
-			t.Run(row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
-				m := faultMock(row.fault, okHead("0123456789", map[string]string{"Content-Length": "10"}))
-				r := replayTo(t, m, row.request, false, func(c net.Conn) net.Conn { return &finAfterWriteConn{Conn: c} })
-				const want = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n01234"
-				got := make([]byte, len(want))
-				_ = r.app.SetReadDeadline(time.Now().Add(10 * time.Second)) // turns a hang into a failure
-				if _, err := io.ReadFull(r.app, got); err != nil || string(got) != want {
-					t.Fatalf("the app read %q (%v); want %q", got, err, want)
-				}
-				if err := r.app.(*net.TCPConn).CloseWrite(); err != nil {
-					t.Fatal(err)
-				}
-				if err := awaitReturn(t, r.done); err != nil {
-					t.Fatalf("decodeHTTP = %v once the app closed after the answer, want nil", err)
-				}
-				if markedAt(r.marks) {
-					t.Fatal("the serve held past a FIN the app sent after the answer: its look came after the write")
-				}
-			})
-		}
+		t.Run(row.name, func(t *testing.T) {
+			m := faultMock(row.fault, okHead("0123456789", map[string]string{"Content-Length": "10"}))
+			r := replayTo(t, m, row.request, false, func(c net.Conn) net.Conn { return &finAfterWriteConn{Conn: c} })
+			const want = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n01234"
+			got := make([]byte, len(want))
+			_ = r.app.SetReadDeadline(time.Now().Add(10 * time.Second)) // turns a hang into a failure
+			if _, err := io.ReadFull(r.app, got); err != nil || string(got) != want {
+				t.Fatalf("the app read %q (%v); want %q", got, err, want)
+			}
+			if err := r.app.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			if err := awaitReturn(t, r.done); err != nil {
+				t.Fatalf("decodeHTTP = %v once the app closed after the answer, want nil", err)
+			}
+			if markedAt(r.marks) {
+				t.Fatal("the serve held past a FIN the app sent after the answer: its look came after the write")
+			}
+		})
 	}
 }

@@ -77,9 +77,6 @@ func (s switchedStore) ExactServing() bool { return *s.on }
 // recording still answers, as before; exact serving is read at each request.
 func TestUnderExactServingOnlyAnIdenticalExchangeIsServed(t *testing.T) {
 	book, pens := wireRequest("book"), wireRequest("pens")
-	if sim := fuzzyCheck(book, pens); sim <= 0.9 {
-		t.Fatalf("the changed request is %.2f like the recording; the row needs one the per-test similarity serves", sim)
-	}
 	ctx, logger := context.Background(), zap.NewNop()
 	for _, filtered := range []bool{true, false} {
 		name := fmt.Sprintf("filtered=%v", filtered)
@@ -104,52 +101,23 @@ func TestUnderExactServingOnlyAnIdenticalExchangeIsServed(t *testing.T) {
 		if len(consumed) != 0 {
 			t.Fatalf("%s: a miss consumed %v", name, consumed)
 		}
-
-		// Switch off: no such capability, or exact serving not on.
-		on = false
-		for what, db := range map[string]integrations.MockMemDb{
-			"no exact serving":  servedStore{mocks: mocks(), consumed: &consumed},
-			"exact serving off": exact,
-		} {
-			consumed = nil
-			ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{pens}, db)
-			if err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "1250" || len(consumed) != 1 {
-				t.Fatalf("%s, %s: the changed request: ok %v, %v, %v, consumed %v; want the closest recording, as before", name, what, ok, resp, err, consumed)
-			}
-		}
-
-		// Exact serving begun between two requests on one store.
-		on = true
-		consumed = nil
-		if ok, _, _ = fuzzyMatch(ctx, logger, [][]byte{pens}, exact); ok || len(consumed) != 0 {
-			t.Fatalf("%s: exact serving begun after the store was first read: served %v, consumed %v", name, ok, consumed)
-		}
 	}
 }
 
-// Under exact serving a one-byte change ("book" -> "booK") is a miss, with
-// nothing consumed: the recording answers its own exchange only, not one
-// near enough. Without exact serving the closest recording answers it.
+// A one-byte change ("book" -> "booK") is a miss, with nothing consumed.
 func TestUnderExactServingAOneByteChangeIsAMiss(t *testing.T) {
 	book, booK := longWireRequest("book"), longWireRequest("booK")
-	if sim := fuzzyCheck(book, booK); sim <= 0.99 {
-		t.Fatalf("the changed request is %.4f like the recording; the row needs one above 0.99", sim)
-	}
 	ctx, logger := context.Background(), zap.NewNop()
 	for _, filtered := range []bool{true, false} {
-		for _, on := range []bool{true, false} {
-			var consumed []string
-			db := switchedStore{servedStore{mocks: []*models.Mock{priceMock("mock-book", book, "1250", filtered)}, consumed: &consumed}, &on}
-			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{booK}, db)
-			if err != nil {
-				t.Fatalf("filtered=%v exact=%v: %v", filtered, on, err)
-			}
-			if on && (ok || len(consumed) != 0) {
-				t.Fatalf("filtered=%v: a one-byte change was served under exact serving: %v, consumed %v", filtered, resp, consumed)
-			}
-			if !on && (!ok || len(resp) != 1 || resp[0].Message[0].Data != "1250" || len(consumed) != 1) {
-				t.Fatalf("filtered=%v, switch off: ok %v, %v, consumed %v; want the closest recording, as before", filtered, ok, resp, consumed)
-			}
+		on := true
+		var consumed []string
+		db := switchedStore{servedStore{mocks: []*models.Mock{priceMock("mock-book", book, "1250", filtered)}, consumed: &consumed}, &on}
+		ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{booK}, db)
+		if err != nil {
+			t.Fatalf("filtered=%v: %v", filtered, err)
+		}
+		if ok || len(consumed) != 0 {
+			t.Fatalf("filtered=%v: a one-byte change was served: %v, consumed %v", filtered, resp, consumed)
 		}
 	}
 	// Nor is it the answered exchange again: an extra call is an identical one.
@@ -186,7 +154,7 @@ func TestAnExchangeLikeAnAnsweredOneIsNotAnExtraCall(t *testing.T) {
 		t.Fatalf("the answered exchange again: %d, want an extra call recorded once", n)
 	}
 	if n := extraCall([][]byte{pens}, db); n != 0 {
-		t.Fatalf("a changed exchange, %.2f like the answered one, is an extra call recorded %d times", fuzzyCheck(book, pens), n)
+		t.Fatalf("a changed exchange is an extra call recorded %d times", n)
 	}
 }
 
@@ -242,19 +210,7 @@ func TestUnderExactServingARedactedBufferIsNoExcuse(t *testing.T) {
 			if err != nil || ok || resp != nil || len(consumed) != 0 {
 				t.Errorf("%s: served under exact serving: ok %v, %v, %v, consumed %v; want a miss", name, ok, resp, err, consumed)
 			}
-			// Switch off: the redacted buffer is skipped, as before.
-			on = false
-			ok, resp, err = fuzzyMatch(ctx, logger, row.live, db)
-			if err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "OK-USER-42" || len(consumed) != 1 {
-				t.Errorf("%s, switch off: ok %v, %v, %v, consumed %v; want the recording, as before", name, ok, resp, err, consumed)
-			}
 		}
-	}
-	// The other buffers of a redacted exchange still decide: with the switch
-	// off, a changed hello does not match exactly through the token.
-	mk := []*models.Mock{tokenMock("mock-token", true, "OK-USER-42", 1, "HELLO v1", "", "GET balance")}
-	if idx := findExactMatch(mk, [][]byte{[]byte("HELLO v2"), []byte(changed), []byte("GET balance")}, false); idx != -1 {
-		t.Fatalf("switch off: a changed hello matched exactly through the redacted token: %d", idx)
 	}
 }
 
@@ -322,12 +278,6 @@ func TestUnderExactServingBytesAreComparedNotTheirEncoding(t *testing.T) {
 			if n := extraCall([][]byte{row.live}, answered{mocks: []*models.Mock{m}}); n != 0 {
 				t.Errorf("%s: an extra call recorded %d times, want none", name, n)
 			}
-			// Switch off: served, as before.
-			on = false
-			ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{row.live}, db)
-			if err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "OK" || len(consumed) != 1 {
-				t.Errorf("%s, switch off: ok %v, %v, %v, consumed %v; want the recording, as before", name, ok, resp, err, consumed)
-			}
 		}
 	}
 	// Nor through the pieces the recording holds: a recording whose first
@@ -338,9 +288,6 @@ func TestUnderExactServingBytesAreComparedNotTheirEncoding(t *testing.T) {
 	live := [][]byte{{0x3c, 0x83, 0x46, 'X'}}
 	if got := findExactMatch([]*models.Mock{cut}, live, true); got != -1 {
 		t.Errorf("an unknown type cut like the recording: findExactMatch = %d under exact serving, want -1", got)
-	}
-	if got := findExactMatch([]*models.Mock{cut}, live, false); got != 0 {
-		t.Errorf("an unknown type cut like the recording, switch off: findExactMatch = %d, want 0, as before", got)
 	}
 	// Nor by the bytes binary data that is not base64 decodes to before it
 	// fails: "PING!" decodes as far as 3c 83 46, and a live 3c 83 46 differs.
@@ -407,9 +354,6 @@ func TestUnderExactServingEveryPieceIsComparedAsBytes(t *testing.T) {
 			if got := findExactMatch([]*models.Mock{m}, c.live, true); got != -1 {
 				t.Errorf("%s: findExactMatch = %d under exact serving, want -1", name, got)
 			}
-			if got := findExactMatch([]*models.Mock{m}, c.live, false); got != 0 {
-				t.Errorf("%s, switch off: findExactMatch = %d, want 0, as before", name, got)
-			}
 			consumed = nil
 			if ok, _, err := fuzzyMatch(ctx, logger, c.rec, db); err != nil || !ok || len(consumed) != 1 {
 				t.Errorf("%s: the recorded bytes under exact serving: ok %v, %v, consumed %v; want served", name, ok, err, consumed)
@@ -452,14 +396,6 @@ func TestUnderExactServingARecordedPieceOfSeveralMessagesDiffers(t *testing.T) {
 			if n := extraCall(reqs, answered{mocks: []*models.Mock{m}}); n != 0 {
 				t.Errorf("%s: an extra call recorded %d times, want none", name, n)
 			}
-			// Switch off: the first message alone is compared, as before.
-			want := -1
-			if live == "PI" {
-				want = 0
-			}
-			if got := findExactMatch([]*models.Mock{m}, reqs, false); got != want {
-				t.Errorf("%s, switch off: findExactMatch = %d, want %d, as before", name, got, want)
-			}
 		}
 	}
 	// Nor through the pieces the recording holds: a two-piece recording whose
@@ -470,9 +406,6 @@ func TestUnderExactServingARecordedPieceOfSeveralMessagesDiffers(t *testing.T) {
 	for _, reqs := range [][][]byte{{[]byte("HELLO"), []byte("PI")}, {[]byte("HELLOPI")}} {
 		if got := findExactMatch([]*models.Mock{m}, reqs, true); got != -1 {
 			t.Errorf("recorded [HELLO, [PI, NG]], live %q: findExactMatch = %d under exact serving, want -1", reqs, got)
-		}
-		if got := findExactMatch([]*models.Mock{m}, reqs, false); got != 0 {
-			t.Errorf("recorded [HELLO, [PI, NG]], live %q, switch off: findExactMatch = %d, want 0, as before", reqs, got)
 		}
 	}
 	// A recorded piece that holds no message differs under exact serving,

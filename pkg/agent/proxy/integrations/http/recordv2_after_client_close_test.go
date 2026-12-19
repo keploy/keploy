@@ -233,13 +233,12 @@ func TestRecordV2_ThroughTheRelayAResponseTheClientClosedPartwayIsRecordedAsFarA
 		// relay never says the stream ended where the client stopped: the
 		// client's end came first, and the same rows hold.
 		for _, silent := range []bool{false, true} {
-			for _, proven := range []string{"", "1"} {
+			for _, proven := range []string{"1"} {
 				after := "the rest after the FIN"
 				if silent {
 					after = "the server silent after the FIN"
 				}
 				t.Run(row.name+"/"+after+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv("KEPLOY_PROVEN", proven)
 					c := newRelayedConn(t)
 					c.startRelay(t)
 					if !row.behind {
@@ -364,44 +363,41 @@ func TestRecordV2_ThroughTheRelayAResponseTheClientStoppedReadingThatDoesNotDeco
 		{"a trailer line ended by a bare LF", head + "1\r\n{\r\n0\r\nX-Checksum: 1\n", "\r\n", "a line ends with a bare LF", false},
 	} {
 		read := row.read
-		for _, proven := range []string{"", "1"} {
-			t.Run(row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
-				c := newRelayedConn(t)
-				c.start(t)
-				write(t, c.app, c.src, jdkRequest(7))
-				relayed(t, c.dest, jdkRequest(7))
-				if _, err := c.dest.Write([]byte(read)); err != nil {
-					t.Fatal(err)
+		t.Run(row.name, func(t *testing.T) {
+			c := newRelayedConn(t)
+			c.start(t)
+			write(t, c.app, c.src, jdkRequest(7))
+			relayed(t, c.dest, jdkRequest(7))
+			if _, err := c.dest.Write([]byte(read)); err != nil {
+				t.Fatal(err)
+			}
+			relayed(t, c.app, read)
+			if err := c.app.Close(); err != nil {
+				t.Fatal(err)
+			}
+			awaitFIN(t, c.dest)
+			if _, err := c.dest.Write([]byte(row.rest)); err != nil {
+				t.Fatal(err)
+			}
+			_ = c.dest.Close()
+			select {
+			case err := <-c.done:
+				if err == nil || !strings.Contains(err.Error(), row.err) {
+					t.Fatalf("recordV2 = %v, want the error that it could not read the body (%q)", err, row.err)
 				}
-				relayed(t, c.app, read)
-				if err := c.app.Close(); err != nil {
-					t.Fatal(err)
-				}
-				awaitFIN(t, c.dest)
-				if _, err := c.dest.Write([]byte(row.rest)); err != nil {
-					t.Fatal(err)
-				}
-				_ = c.dest.Close()
-				select {
-				case err := <-c.done:
-					if err == nil || !strings.Contains(err.Error(), row.err) {
-						t.Fatalf("recordV2 = %v, want the error that it could not read the body (%q)", err, row.err)
-					}
-				case <-time.After(10 * time.Second):
-					t.Fatal("recordV2 did not return within 10s of the connection's end")
-				}
-				if row.cutByTheStream && !c.sess.EndedWhereClientStopped() {
-					t.Fatal("the relay did not say the destination's stream ended where the client stopped")
-				}
-				select {
-				case m := <-c.mocks:
-					t.Fatalf("recorded a %d with the body %q (fault: %s); want nothing: net/http does not read it",
-						m.Spec.HTTPResp.StatusCode, m.Spec.HTTPResp.Body, m.Spec.Fault)
-				default:
-				}
-			})
-		}
+			case <-time.After(10 * time.Second):
+				t.Fatal("recordV2 did not return within 10s of the connection's end")
+			}
+			if row.cutByTheStream && !c.sess.EndedWhereClientStopped() {
+				t.Fatal("the relay did not say the destination's stream ended where the client stopped")
+			}
+			select {
+			case m := <-c.mocks:
+				t.Fatalf("recorded a %d with the body %q (fault: %s); want nothing: net/http does not read it",
+					m.Spec.HTTPResp.StatusCode, m.Spec.HTTPResp.Body, m.Spec.Fault)
+			default:
+			}
+		})
 	}
 }
 
@@ -415,43 +411,38 @@ func TestRecordV2_ThroughTheRelayAGzipBodyTheClientStoppedReadingIsDecodedAsFarA
 	text := strings.Repeat("keploy records what the client read. ", 400)
 	z := string(gzipped(t, text))
 	read := "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n" + z[:len(z)/2]
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
-			c := newRelayedConn(t)
-			c.start(t)
-			write(t, c.app, c.src, jdkRequest(7))
-			relayed(t, c.dest, jdkRequest(7))
-			if _, err := c.dest.Write([]byte(read)); err != nil {
-				t.Fatal(err)
-			}
-			relayed(t, c.app, read)
-			if err := c.app.Close(); err != nil {
-				t.Fatal(err)
-			}
-			awaitFIN(t, c.dest)
-			if _, err := c.dest.Write([]byte(z[len(z)/2:])); err != nil {
-				t.Fatal(err)
-			}
-			mocks := c.end(t)
-			if len(mocks) != 1 {
-				t.Fatalf("recorded %d mocks, want the one exchange, decoded as far as the client read it", len(mocks))
-			}
-			got := mocks[0].Spec.HTTPResp
-			if f := mocks[0].Spec.Fault; f == nil || f.Kind != models.FaultStoppedReading || got.Body == "" || !strings.HasPrefix(text, got.Body) {
-				t.Fatalf("recorded %d bytes of body (fault: %s), want a leading part of the %d the server sent, with a stopped_reading fault",
-					len(got.Body), f, len(text))
-			}
-			if cl := got.Header["Content-Length"]; cl != strconv.Itoa(len(got.Body)) {
-				t.Fatalf("recorded with a Content-Length of %q, want a whole answer's head: the %d bytes of body the app decoded", cl, len(got.Body))
-			}
-			// Replay serves the body decoded, compressed again: the fault
-			// counts the bytes it serves, not the compressed ones the app
-			// read; and the upstream's close was to end the body.
-			if f := mocks[0].Spec.Fault; f.BodyBytes != int64(len(got.Body)) || f.ContentLength != 0 || f.Chunked {
-				t.Fatalf("recorded the fault %+v, want %d body bytes (the body decoded), framed by the close", f, len(got.Body))
-			}
-		})
+	c := newRelayedConn(t)
+	c.start(t)
+	write(t, c.app, c.src, jdkRequest(7))
+	relayed(t, c.dest, jdkRequest(7))
+	if _, err := c.dest.Write([]byte(read)); err != nil {
+		t.Fatal(err)
+	}
+	relayed(t, c.app, read)
+	if err := c.app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	awaitFIN(t, c.dest)
+	if _, err := c.dest.Write([]byte(z[len(z)/2:])); err != nil {
+		t.Fatal(err)
+	}
+	mocks := c.end(t)
+	if len(mocks) != 1 {
+		t.Fatalf("recorded %d mocks, want the one exchange, decoded as far as the client read it", len(mocks))
+	}
+	got := mocks[0].Spec.HTTPResp
+	if f := mocks[0].Spec.Fault; f == nil || f.Kind != models.FaultStoppedReading || got.Body == "" || !strings.HasPrefix(text, got.Body) {
+		t.Fatalf("recorded %d bytes of body (fault: %s), want a leading part of the %d the server sent, with a stopped_reading fault",
+			len(got.Body), f, len(text))
+	}
+	if cl := got.Header["Content-Length"]; cl != strconv.Itoa(len(got.Body)) {
+		t.Fatalf("recorded with a Content-Length of %q, want a whole answer's head: the %d bytes of body the app decoded", cl, len(got.Body))
+	}
+	// Replay serves the body decoded, compressed again: the fault
+	// counts the bytes it serves, not the compressed ones the app
+	// read; and the upstream's close was to end the body.
+	if f := mocks[0].Spec.Fault; f.BodyBytes != int64(len(got.Body)) || f.ContentLength != 0 || f.Chunked {
+		t.Fatalf("recorded the fault %+v, want %d body bytes (the body decoded), framed by the close", f, len(got.Body))
 	}
 }
 

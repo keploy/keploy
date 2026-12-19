@@ -56,24 +56,6 @@ func TestTheOneRecordingLeftIsAnotherCallsWhereAFieldIsOnOneSide(t *testing.T) {
 		if tc.noise != nil {
 			opts.NoiseConfig = map[string]map[string][]string{"requestbody": tc.noise}
 		}
-		t.Run(tc.name, func(t *testing.T) {
-			setProven(t, false)
-			h := newHTTP()
-			got := serveReportedWith(t, h, oneRecording(t, h, mk, tc.recorded), opts, mk(tc.call))
-			a := got.answers()
-			if got.status != 200 || got.body != `{"hit":1}` || len(a) != 1 || a[0].Answer != models.AnswerClosestBody || !slices.Equal(a[0].Differs, tc.differs) || a[0].ClosestMock != "mock-one-1" {
-				t.Fatalf("%s against the one recording %s got %d %q with answer reports %+v, want it served, and one %q of mock-one-1 naming %q", tc.call, tc.recorded, got.status, got.body, a, models.AnswerClosestBody, tc.differs)
-			}
-			if !tc.nextNoise {
-				return
-			}
-			next := models.OutgoingOptions{NoiseConfig: keployYmlRequestBodyNoise(t, a[0].NextSteps)}
-			h = newHTTP()
-			again := serveReportedWith(t, h, oneRecording(t, h, mk, tc.recorded), next, mk(tc.call))
-			if again.status != 200 || again.body != `{"hit":1}` || len(again.answers()) != 0 {
-				t.Fatalf("with the next step's keploy.yml noise %v, %s got %d %q with answer reports %+v, want the recording served as its own", next.NoiseConfig, tc.call, again.status, again.body, again.answers())
-			}
-		})
 		t.Run(tc.name+", proven switch", func(t *testing.T) {
 			setProven(t, true)
 			h := newHTTP()
@@ -103,14 +85,11 @@ func TestTheOneRecordingLeftIsTheCallsOwnWithNoFieldOnOneSide(t *testing.T) {
 	}{
 		{name: "the same body, keys in another order", recorded: `{"name":"ada","age":3}`, call: `{"age":3,"name":"ada"}`},
 		{name: "noise covers the field only the call has", recorded: `{"name":"ada"}`, call: `{"name":"ada","role":"admin"}`, noise: map[string][]string{"role": {}}},
-		{name: "noise covers the field only the call has, and a value differs", recorded: `{"name":"ada"}`, call: `{"name":"bob","role":"admin"}`, noise: map[string][]string{"role": {}}},
 		{name: "noise covers a nested field only the recording has", recorded: `{"user":{"name":"ada","role":"admin"}}`, call: `{"user":{"name":"ada"}}`, noise: map[string][]string{"user.role": {}}},
 		{name: "noise covers the form key only the call has", recorded: `q=ada`, call: `q=ada&admin=1`, form: true, noise: map[string][]string{"admin": {}}},
 		{name: "noise covers the form key in capitals only the call has", recorded: `q=ada`, call: `q=ada&userId=1`, form: true, noise: map[string][]string{"userId": {}}},
 		{name: "noise covers the form key in capitals only the recording has", recorded: `q=ada&userId=1`, call: `q=ada`, form: true, noise: map[string][]string{"userId": {}}},
 		{name: "noise covers the form key the call escapes", recorded: `q=ada`, call: `q=ada&ad%6Din=1`, form: true, noise: map[string][]string{"admin": {}}},
-		{name: "a value alone differs", recorded: `{"name":"ada"}`, call: `{"name":"bob"}`},
-		{name: "a form value alone differs", recorded: `q=ada&n=1`, call: `q=bob&n=1`, form: true},
 		{name: "a form key written another way", recorded: `q=ada&ad%6Din=1`, call: `q=ada&admin=1`, form: true},
 		{name: "a form key written another way, by the call", recorded: `q=ada&admin=1`, call: `q=ada&ad%6Din=1`, form: true},
 	} {
@@ -130,22 +109,6 @@ func TestTheOneRecordingLeftIsTheCallsOwnWithNoFieldOnOneSide(t *testing.T) {
 				t.Fatalf("%s against the one recording %s got %d %q with answer reports %+v, want it served as its own with none", tc.call, tc.recorded, got.status, got.body, got.answers())
 			}
 		})
-	}
-}
-
-// A call of another id whose body also holds a field the one recording
-// lacks is reported once, as answered with another id's recording: the path
-// that differs is what the report names, as for every pass that serves
-// another id's recording.
-func TestAnotherIDsOneRecordingWithAFieldOnOneSideIsOtherID(t *testing.T) {
-	setProven(t, false)
-	h := newHTTP()
-	db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-		recordedAs(t, h, "mock-order-1", 1, orderOfID("1", "application/json", `{"name":"ada"}`), jsonAnswer(200, `{"order":1}`), nil)}}
-	got := serveReported(t, h, db, orderOfID("7", "application/json", `{"name":"ada","role":"admin"}`))
-	a := got.answers()
-	if got.status != 200 || len(a) != 1 || a[0].Answer != models.AnswerOtherID || !slices.Equal(a[0].Differs, []string{"url.path.1"}) {
-		t.Fatalf("the call got %d %q with answer reports %+v, want one %q at url.path.1", got.status, got.body, a, models.AnswerOtherID)
 	}
 }
 

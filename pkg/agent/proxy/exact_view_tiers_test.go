@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // tierSet stages, as keploy mock replay stages a whole recording, the open
@@ -163,7 +162,6 @@ func mainRead(mm *MockManager, r string) ([]*models.Mock, bool) {
 // number of mocks over a set of 300 and one of 3,000, in a pool view and in a
 // test's view, and gives what the walk of every value gives, mock for mock.
 func TestATierReadUnderExactServingCostsWhatTheViewShows(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	type cost struct{ narrowed, examined uint64 }
 	measure := func(n int) map[string]cost {
 		mm, owned, pool, workers := tierSet(t, n)
@@ -224,7 +222,6 @@ func freshMocks(t *testing.T, read func() ([]*models.Mock, error)) []*models.Moc
 // by identity, in the same order. The verify mode (on in this package) checks
 // each read's split under the tree's lock as well.
 func TestATierReadIsTheWalkOfEveryValueUnderRandomChanges(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	if !exactViewVerify.Load() {
 		t.Fatal("precondition: the rows run with the verify mode on")
 	}
@@ -386,7 +383,6 @@ func TestATierReadSkipsAnEntryRemovedAtTheSameGeneration(t *testing.T) {
 // refuses a name already spent, under the view's lock, should two consumes
 // reach it together.
 func TestRacingSpendsOfOneStagedMockAnswerOnce(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	owned := []*models.Mock{exactMock("own", time.Millisecond, models.LifetimePerTest)}
 	cfg := configMock("cfg", time.Second)
 	mm := stagedManager(t, owned, []*models.Mock{cfg})

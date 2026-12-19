@@ -4,7 +4,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // settledPrefix is how many of the buffer's first mocks the last pass over it
@@ -48,7 +47,7 @@ type settledPrefix struct {
 // last pass left them. Caller holds mu.
 func (m *SyncMockManager) settledLocked() int {
 	s := m.settled
-	if s.n <= 0 || s.n > len(m.buffer) || s.n != len(s.at) || m.buffer[s.n-1] != s.last || s.gen != m.windowsLocked().gen || s.proven != provenswitch.On() {
+	if s.n <= 0 || s.n > len(m.buffer) || s.n != len(s.at) || m.buffer[s.n-1] != s.last || s.gen != m.windowsLocked().gen || !s.proven {
 		return 0
 	}
 	return s.n
@@ -82,7 +81,7 @@ func (m *SyncMockManager) keepSettledLocked(n int, at []time.Time) {
 		return
 	}
 	clear(at[n:])
-	m.settled = settledPrefix{n: n, last: m.buffer[n-1], gen: m.windowsLocked().gen, proven: provenswitch.On(), at: at[:n]}
+	m.settled = settledPrefix{n: n, last: m.buffer[n-1], gen: m.windowsLocked().gen, proven: true, at: at[:n]}
 }
 
 // bufferPendingInLocked reports whether a mock in the buffer was requested

@@ -24,7 +24,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/agent/captureloss"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -503,9 +502,6 @@ var loadUnixConnFn = loadUnixConn
 // neither way gets one WARN, and no report: keploy cannot see such calls
 // there, and judges every test as it would without one.
 func (h *Hooks) startUnixConn(ctx context.Context) {
-	if !provenswitch.On() {
-		return
-	}
 	h.objectsMutex.RLock()
 	u, err := loadUnixConnFn(h.logger, &h.objects)
 	h.objectsMutex.RUnlock()

@@ -9,7 +9,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -231,7 +230,7 @@ func hasMixedEntropy(s string) bool {
 // call instead (models.MockVariable.Echo), from what changed between the
 // recording and its replay.
 func MaterializeCorrelations(logger *zap.Logger, m *models.Mock) {
-	if m == nil || len(m.Spec.Correlations) > 0 || provenswitch.On() {
+	if m == nil || len(m.Spec.Correlations) > 0 || true {
 		return
 	}
 	if c := CorrelationsFromMock(logger, m); len(c) > 0 {

@@ -738,7 +738,7 @@ type MockStats struct {
 	// InFlightCounted says this agent tracks in-flight outbound calls and
 	// populates InFlight on /agent/mock/stats. False when the proxy does not
 	// retain accepted connections for in-flight tracking (for example, default
-	// replay with KEPLOY_PROVEN unset and settle-reads off).
+	// replay unset and settle-reads off).
 	InFlightCounted bool `json:"inFlightCounted,omitempty"`
 	// SeriesCounted says the agent counts the calls in tests each series of
 	// a declared rule (ScopeTableReq.Series) answered past its recorded
@@ -1402,7 +1402,7 @@ const (
 // MockFilterParams.TolerateAbsentHeaderKeys (the Pass-1 guarded absent-header-key
 // fallback tier). It is a capability acknowledgement set on every accepted filter
 // ack — including filters that do not set the flag and agents running with
-// KEPLOY_PROVEN=1 (which forces tolerance off). Callers must treat it as
+// (which forces tolerance off). Callers must treat it as
 // "agent understands the field", never as "tolerance was applied".
 const (
 	TolerateAbsentHeaderKeysAckHeader = "X-Keploy-Tolerate-Absent-Header-Keys"

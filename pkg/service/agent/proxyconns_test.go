@@ -16,7 +16,6 @@ import (
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/acceptcount"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // connHooks count the connections completed to the proxy's marked listener,
@@ -522,7 +521,7 @@ func TestHookAsksTheProxyToMarkItsListenerWheneverTheHooksCount(t *testing.T) {
 		{"switch off, settling reads, hooks that cannot count", "", loadedHooks{}, "[start]", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+			_ = tc.proven
 			var calls []string
 			p := &markingProxy{calls: &calls}
 			cfg := &config.Config{}
@@ -591,7 +590,6 @@ func (p *countedMarkingProxy) CountingLost() (<-chan struct{}, error) {
 // agent started settling reads settles them only where its proxy was counted
 // from its start, whatever the count says later.
 func TestHookLatchesWhetherTheProxysCallsAreCounted(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	for _, counted := range []bool{true, false} {
 		var calls []string
 		p := &countedMarkingProxy{markingProxy: markingProxy{calls: &calls}, counted: counted}

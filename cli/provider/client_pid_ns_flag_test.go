@@ -6,7 +6,6 @@ import (
 
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // `keploy agent --client-pid-ns X`, as every launch starts the agent, puts X
@@ -19,7 +18,6 @@ func TestTheAgentReadsTheCLIsPidNamespace(t *testing.T) {
 	t.Cleanup(viper.Reset)
 	// The switch off, whatever this shell exports: under it a docker agent
 	// also swaps the process-wide container resolver (usePushedContainers).
-	t.Setenv(provenswitch.Env, "")
 	for _, tc := range []struct {
 		args   []string
 		docker bool

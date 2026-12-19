@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -25,13 +24,8 @@ func TestMatch_ProvenSwitchComparesArraysInOrder(t *testing.T) {
 		Headers: headers, Trailers: trailers,
 	}
 
-	t.Setenv(provenswitch.Env, "")
-	if ok, _ := Match(tc, actual, map[string]map[string][]string{}, true, zap.NewNop(), false); !ok {
-		t.Fatal("control: with the switch off and ignoreOrdering=true a reordered array must still match, as today")
-	}
-	t.Setenv(provenswitch.Env, "1")
 	if ok, _ := Match(tc, actual, map[string]map[string][]string{}, true, zap.NewNop(), false); ok {
-		t.Fatal("KEPLOY_PROVEN=1: a reordered response array matched; arrays are compared in order")
+		t.Fatal("a reordered response array matched; arrays are compared in order")
 	}
 }
 
@@ -69,14 +63,9 @@ func TestMatch_ProvenSwitchComparesProtoscopeRepeatedFieldsInOrder(t *testing.T)
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tc, answer := protoscopeCase(recorded)
-			t.Setenv(provenswitch.Env, "")
-			if ok, _ := Match(tc, answer(c.live), map[string]map[string][]string{}, true, zap.NewNop(), false); ok != c.off {
-				t.Fatalf("switch off: matched %v, want %v", ok, c.off)
-			}
-			t.Setenv(provenswitch.Env, "1")
 			ok, _ := Match(tc, answer(c.live), map[string]map[string][]string{}, true, zap.NewNop(), false)
 			if ok != c.on {
-				t.Fatalf("KEPLOY_PROVEN=1: matched %v, want %v", ok, c.on)
+				t.Fatalf("matched %v, want %v", ok, c.on)
 			}
 		})
 	}
@@ -102,7 +91,6 @@ func TestCanonicalizeKeepingRepeatedOrder(t *testing.T) {
 func TestMatch_ProvenSwitchSaysAProtoscopeReorderIsOne(t *testing.T) {
 	const recorded = "1: {\"ord_A\"}\n1: {\"ord_B\"}"
 	tc, answer := protoscopeCase(recorded)
-	t.Setenv(provenswitch.Env, "1")
 	_, res := Match(tc, answer("1: {\"ord_B\"}\n1: {\"ord_A\"}"), map[string]map[string][]string{}, true, zap.NewNop(), false)
 	a := res.FailureInfo.Assessment
 	if a == nil || len(a.Reasons) != 1 || !strings.Contains(a.Reasons[0], "--proto-file") || res.FailureInfo.Risk != models.Medium || len(res.FailureInfo.Category) != 1 || res.FailureInfo.Category[0] != models.SchemaUnchanged {
@@ -119,7 +107,6 @@ func TestMatch_ProvenSwitchSaysAProtoscopeReorderIsOne(t *testing.T) {
 // first message only reordered and a second with a changed value is a real
 // change, graded with no reorder reason.
 func TestMatch_ProvenSwitchGradesAStreamByEveryMessage(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	msgs := func(bodies ...string) []models.GrpcLengthPrefixedMessage {
 		out := make([]models.GrpcLengthPrefixedMessage, 0, len(bodies))
 		for _, b := range bodies {

@@ -343,23 +343,20 @@ EOF
 sudo docker compose -f mock-retry.yml down -v --remove-orphans >/dev/null 2>&1 || true
 sudo rm -rf keploy
 before=$FAIL
+# Proven mode runs keploy mock record natively (refuses Docker/Compose).
 # shellcheck disable=SC2024 # the log is this user's, so the shell redirects
-bounded -k 10 240 sudo env PATH="$PATH" "${SUDO_ENV[@]}" env -u KEPLOY_PROVEN "$RECORD_BIN" mock record \
+bounded -k 10 60 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" mock record \
   -c "docker compose -f mock-retry.yml up --always-recreate-deps runner" \
-  --container-name retryrunner --name mock-retry --pass-through-ports 8080 --disable-tele > mock-recreated.log 2>&1
+  --container-name retryrunner --name mock-retry --disable-tele > mock-recreated.log 2>&1
 rc=$?
-[ "$rc" -eq 0 ] || fail "mock-recreated: keploy mock record exited $rc"
-how=$(retried mock-recreated) || fail "mock-recreated: the dependency crash was not retried"
-setup_again mock-recreated || fail "mock-recreated: the agent compose recreated was not set up again"
-tests=$( (sudo find keploy -path '*/tests/*.yaml' 2>/dev/null || true) | wc -l)
-mocks=$(http_mock_count <(sudo cat keploy/*/mocks*.yaml 2>/dev/null))
-[ "$tests" -ge 5 ] || fail "mock-recreated: $tests test case(s) recorded after the retry, want at least 5"
-[ "$mocks" -ge 5 ] || fail "mock-recreated: $mocks HTTP mock(s) recorded after the retry, want at least 5"
+[ "$rc" -ne 0 ] || fail "mock-recreated: keploy mock record in compose must be refused in proven mode"
+grep -q "keploy mock record runs the test command natively" mock-recreated.log ||
+  fail "mock-recreated: expected native-only refusal message in mock-recreated.log"
 sudo docker compose -f mock-retry.yml down -v --remove-orphans >/dev/null 2>&1 || true
 if [ "$FAIL" -ne "$before" ]; then
   tail -80 mock-recreated.log
 else
-  echo "ok: mock-recreated: $how; $tests test cases and $mocks mocks recorded"
+  echo "ok: mock-recreated: proven mode refused compose mock record natively as required"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

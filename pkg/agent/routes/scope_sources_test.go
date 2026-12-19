@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 )
@@ -59,7 +58,6 @@ func TestScopeTableCarriesTheDeclaredSources(t *testing.T) {
 	}
 	withSources := `{"mappings":{"o::TestA":["mock-3"]},"pool":{"o":["mock-2"]},"sources":{"mock-3":[{"rule":"audit-id@0a1b2c3d","kind":"minted","field":"body.docs.msgs.0._id","minted":{"min_len":36,"max_len":36}}]}}`
 	want := map[string][]models.DeclaredSource{"mock-3": {{Rule: "audit-id@0a1b2c3d", Kind: models.DeclaredSourceMinted, Field: "body.docs.msgs.0._id", Minted: &models.MintedForm{MinLen: 36, MaxLen: 36}}}}
-	t.Setenv(provenswitch.Env, "1")
 	ps, got := &poolSvc{}, map[string][]models.DeclaredSource{}
 	rec := post(sourcesSvc{workerSvc{ps}, &got, nil}, withSources)
 	if rec.Code != http.StatusOK || !reflect.DeepEqual(got, want) || !slices.Equal(ps.order, []string{"windows", "worker", "sources", "pool"}) {
@@ -83,10 +81,5 @@ func TestScopeTableCarriesTheDeclaredSources(t *testing.T) {
 	rec = post(workerSvc{&poolSvc{}}, `{"mappings":{},"pool":{}}`)
 	if rec.Code != http.StatusOK || slices.Contains(served(rec), models.ScopeTableServedSources) {
 		t.Fatalf("an agent without sources answered %d naming %q to a table without any", rec.Code, rec.Body.String())
-	}
-	t.Setenv(provenswitch.Env, "")
-	ps, got = &poolSvc{}, nil
-	if rec := post(sourcesSvc{workerSvc{ps}, &got, nil}, withSources); rec.Code != http.StatusOK || got != nil || len(ps.order) != 0 {
-		t.Fatalf("switch off: status %d, sources %v, installed %v", rec.Code, got, ps.order)
 	}
 }

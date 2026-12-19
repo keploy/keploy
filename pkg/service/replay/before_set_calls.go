@@ -9,7 +9,6 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -427,17 +426,17 @@ func (r *Replayer) logSetCalls(testSetID string, calls []models.UnmatchedCall) {
 			continue
 		}
 		if c.OutsideEveryTest() {
-			msg := "test-set failed: the application made a call between two tests that no mock answered; it is outside every test, so it fails the set and no test (" + provenswitch.Env + "=1)"
+			msg := "test-set failed: the application made a call between two tests that no mock answered; it is outside every test, so it fails the set and no test"
 			if !c.Between {
-				msg = "test-set failed: the application made a call in a test that no mock answered, and keploy decided it only after that test ended; it is charged to no test, so it fails the set and no test (" + provenswitch.Env + "=1)"
+				msg = "test-set failed: the application made a call in a test that no mock answered, and keploy decided it only after that test ended; it is charged to no test, so it fails the set and no test"
 			}
 			r.logger.Error(msg, r.outsideFields(testSetID, c.MadeIn, c)...)
 			continue
 		}
-		msg := "test-set failed: the application made a call before its first test that no mock answered (KEPLOY_PROVEN=1)"
+		msg := "test-set failed: the application made a call before its first test that no mock answered"
 		next := "a call the application makes before the set's first test (as it starts, or while it waits for the set) is no test's; it changed or is new since the recording: fix the application, or re-record if the change is intended"
 		if c.Held {
-			msg = "test-set failed: keploy held a call of the application for a later test's recording, and no test of the set answered it (KEPLOY_PROVEN=1)"
+			msg = "test-set failed: keploy held a call of the application for a later test's recording, and no test of the set answered it"
 			next = "a call held for a later test (a consumer's poll whose recorded answer came in a later test) found no recording there: the application's calls changed since the recording; fix the application, or re-record if the change is intended"
 		}
 		r.logger.Error(msg,

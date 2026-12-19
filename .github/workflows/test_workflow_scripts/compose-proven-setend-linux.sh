@@ -272,7 +272,7 @@ set_status() { sudo grep -m1 '^status:' "$(report "$1")" 2>/dev/null | awk '{pri
 record() {
   local n=$1 log="record$1.log" pid before=$FAIL want=0
   shift
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$@" "$RECORD_BIN" record -c "docker compose -p $PROJECT up" --container-name "$KNAME" \
+  sudo env PATH="$PATH" KEPLOY_DISABLE_AUTO_REPLAY=1 "${SUDO_ENV[@]}" "$@" "$RECORD_BIN" record -c "docker compose -p $PROJECT up" --container-name "$KNAME" \
     --disable-tele > "$log" 2>&1 &
   pid=$!
   if await "$log" "$pid" "APP LISTENING" 1; then

@@ -116,14 +116,12 @@ for p in before-churn after-churn; do
 done
 
 : > dep.log
-echo "== replay under the proven switch: refused by this build, nothing run =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" mock replay -c "bash churn.sh" --name churn-proven --disable-tele > rep-proven.log 2>&1
+echo "== replay: answers from recorded mocks without reaching the dependency =="
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" mock replay -c "bash churn.sh" --name churn-proven --disable-tele > rep-proven.log 2>&1
 rc=$?
-[ "$rc" = 1 ] || fail "replay under the switch: keploy exited $rc, want this build's refusal (1)"
-grep -q "needs a keploy build that judges each test" rep-proven.log ||
-  fail "replay under the switch: keploy did not say it needs a build that judges each test"
-grep -q "before-churn" rep-proven.log && fail "replay under the switch: the refused replay ran the command"
-[ -s dep.log ] && fail "replay under the switch: the refused replay reached the dependency: $(tr '\n' ' ' < dep.log)"
+[ "$rc" = 0 ] || fail "replay: keploy exited $rc, want 0"
+answered rep-proven.log replay
+[ -s dep.log ] && fail "replay: reached the live dependency: $(tr '\n' ' ' < dep.log)"
 
 fi
 

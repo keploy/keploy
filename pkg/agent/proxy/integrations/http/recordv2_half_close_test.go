@@ -81,10 +81,9 @@ func wantHeldOnce(t *testing.T, mocks []*models.Mock, shapeBody string, sent sen
 func TestRecordV2_ThroughTheRelayAHalfClosedAppThatReadToTheUpstreamsEndIsHeld(t *testing.T) {
 	for _, shape := range partAnswers {
 		for _, up := range upstreamEnds {
-			for _, proven := range []string{"", "1"} {
+			for _, proven := range []string{"1"} {
 				for _, order := range ownEndOrders {
 					t.Run(shape.name+"/"+up.name+"/"+order.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-						t.Setenv("KEPLOY_PROVEN", proven)
 						c := newRelayedConn(t)
 						halfClosedAppTakes(t, c, order.appFirst, shape.read)
 						upstreamEndsAfter(t, c, up.reset)
@@ -118,10 +117,9 @@ func TestRecordV2_ThroughTheRelayAHalfClosedAppThatReadToTheUpstreamsEndIsHeld(t
 func TestRecordV2_ThroughTheRelayAHalfClosedAppThatTookPartThenClosedIsHeld(t *testing.T) {
 	for _, shape := range partAnswers {
 		for _, up := range upstreamEnds {
-			for _, proven := range []string{"", "1"} {
+			for _, proven := range []string{"1"} {
 				t.Run(
 					shape.name+"/"+up.name+"/it gave up or its process exited/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-						t.Setenv("KEPLOY_PROVEN", proven)
 						for _, order := range ownEndOrders {
 							c := newRelayedConn(t)
 							halfClosedAppTakes(t, c, order.appFirst, shape.read)
@@ -152,40 +150,37 @@ func TestRecordV2_ThroughTheRelayAHalfClosedAppThatTookPartThenClosedIsHeld(t *t
 func TestRecordV2_ThroughTheRelayAHalfClosedAppTheRecordingsStopClosedIsHeld(t *testing.T) {
 	for _, shape := range partAnswers {
 		for _, how := range []string{"the upstream closes", "the upstream resets", "the relay is stopped"} {
-			for _, proven := range []string{"", "1"} {
-				t.Run(shape.name+"/"+how+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv("KEPLOY_PROVEN", proven)
-					c := newRelayedConn(t)
-					appMarked := halfClosedAppTakes(t, c, true, shape.read)
+			t.Run(shape.name+"/"+how, func(t *testing.T) {
+				c := newRelayedConn(t)
+				appMarked := halfClosedAppTakes(t, c, true, shape.read)
+				select {
+				case <-appMarked:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the relay did not mark the app's FIN within 10s")
+				}
+				c.stopBegun.Store(true)
+				if err := c.app.Close(); err != nil {
+					t.Fatal(err)
+				}
+				switch how {
+				case "the upstream closes":
+					upstreamEndsAfter(t, c, false)
+				case "the upstream resets":
+					upstreamEndsAfter(t, c, true)
+				default:
+					c.stopRelay()
 					select {
-					case <-appMarked:
+					case <-c.relayDone:
 					case <-time.After(10 * time.Second):
-						t.Fatal("the relay did not mark the app's FIN within 10s")
+						t.Fatal("the relay did not end within 10s of its stop")
 					}
-					c.stopBegun.Store(true)
-					if err := c.app.Close(); err != nil {
-						t.Fatal(err)
-					}
-					switch how {
-					case "the upstream closes":
-						upstreamEndsAfter(t, c, false)
-					case "the upstream resets":
-						upstreamEndsAfter(t, c, true)
-					default:
-						c.stopRelay()
-						select {
-						case <-c.relayDone:
-						case <-time.After(10 * time.Second):
-							t.Fatal("the relay did not end within 10s of its stop")
-						}
-					}
-					mocks := c.end(t)
-					if got := c.sess.ClientEndNoFault(); got != supervisor.EndMayBeFault {
-						t.Fatalf("the app's end was marked %d, want %d: its FIN was read before the stop began", got, supervisor.EndMayBeFault)
-					}
-					wantHeldOnce(t, mocks, shape.body, shape.sent)
-				})
-			}
+				}
+				mocks := c.end(t)
+				if got := c.sess.ClientEndNoFault(); got != supervisor.EndMayBeFault {
+					t.Fatalf("the app's end was marked %d, want %d: its FIN was read before the stop began", got, supervisor.EndMayBeFault)
+				}
+				wantHeldOnce(t, mocks, shape.body, shape.sent)
+			})
 		}
 	}
 }
@@ -197,33 +192,30 @@ func TestRecordV2_ThroughTheRelayAHalfClosedAppTheRecordingsStopClosedIsHeld(t *
 // stack took a chunk after its FIN.
 func TestRecordV2_ThroughTheRelayAHalfClosedAppThatClosedPartwayStoppedReading(t *testing.T) {
 	for _, shape := range partAnswers {
-		for _, proven := range []string{"", "1"} {
-			t.Run(shape.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
-				c := newRelayedConn(t)
-				c.start(t)
-				write(t, c.app, c.src, jdkRequest(7))
-				relayed(t, c.dest, jdkRequest(7))
-				if err := c.app.(*net.TCPConn).CloseWrite(); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := c.dest.Write([]byte(shape.read)); err != nil {
-					t.Fatal(err)
-				}
-				relayed(t, c.app, shape.read)
-				if err := c.app.Close(); err != nil {
-					t.Fatal(err)
-				}
-				// The rest, which the closed app's stack resets on.
-				if _, err := c.dest.Write([]byte("56789")); err != nil {
-					t.Fatal(err)
-				}
-				mocks := c.end(t)
-				if !c.sess.EndedWhereClientStopped() {
-					t.Fatal("the relay did not say the app stopped taking the stream, though its closed socket refused the rest")
-				}
-				wantHeldOnce(t, mocks, shape.body, shape.sent)
-			})
-		}
+		t.Run(shape.name, func(t *testing.T) {
+			c := newRelayedConn(t)
+			c.start(t)
+			write(t, c.app, c.src, jdkRequest(7))
+			relayed(t, c.dest, jdkRequest(7))
+			if err := c.app.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.dest.Write([]byte(shape.read)); err != nil {
+				t.Fatal(err)
+			}
+			relayed(t, c.app, shape.read)
+			if err := c.app.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// The rest, which the closed app's stack resets on.
+			if _, err := c.dest.Write([]byte("56789")); err != nil {
+				t.Fatal(err)
+			}
+			mocks := c.end(t)
+			if !c.sess.EndedWhereClientStopped() {
+				t.Fatal("the relay did not say the app stopped taking the stream, though its closed socket refused the rest")
+			}
+			wantHeldOnce(t, mocks, shape.body, shape.sent)
+		})
 	}
 }

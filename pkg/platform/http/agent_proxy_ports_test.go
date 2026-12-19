@@ -21,7 +21,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -84,7 +83,6 @@ func TestEveryAgentIsHandedTheConfiguredPortsUnchecked(t *testing.T) {
 // the agent bound (including when the agent moved off a taken default port).
 func TestWaitForAgentRecordsBoundProxyAndDNSPortsFromHealth(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set(provenswitch.HealthHeader, provenswitch.State())
 		w.Header().Set(models.AgentProxyPortHeader, "61401")
 		w.Header().Set(models.AgentDNSPortHeader, "61402")
 		w.WriteHeader(http.StatusOK)

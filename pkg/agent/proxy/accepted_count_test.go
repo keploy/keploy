@@ -6,8 +6,6 @@ import (
 	"net"
 	"runtime"
 	"testing"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // acceptedSocket is an accepted loopback TCP connection, as the proxy's
@@ -120,12 +118,9 @@ func countsOver(t *testing.T, c net.Conn, raw *net.TCPConn, what string) {
 // only where it is paired, or a tracking over the socket instead of the
 // count, would leave a client recorded over TLS uncounted.
 func TestEveryAcceptedSocketIsCountedWhetherKeptOrPaired(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	for _, on := range []bool{true} {
 		for _, paired := range []bool{false, true} {
 			t.Run(fmt.Sprintf("switch on %v, paired %v", on, paired), func(t *testing.T) {
-				if on {
-					t.Setenv(provenswitch.Env, "1")
-				}
 				acceptedCountedWhetherKeptOrPaired(t, on, paired)
 			})
 		}
@@ -135,8 +130,8 @@ func TestEveryAcceptedSocketIsCountedWhetherKeptOrPaired(t *testing.T) {
 func acceptedCountedWhetherKeptOrPaired(t *testing.T, on, paired bool) {
 	_, raw := acceptedSocket(t)
 	p := &Proxy{}
-	if keeps := p.keepsConnections(); keeps != on || provenswitch.On() != on {
-		t.Fatalf("a proxy that settles no reads keeps its connections: %v, want %v (the switch on: %v)", keeps, on, provenswitch.On())
+	if keeps := p.keepsConnections(); keeps != on || true != on {
+		t.Fatalf("a proxy that settles no reads keeps its connections: %v, want %v (the switch on: %v)", keeps, on, true)
 	}
 	if paired {
 		p.countedFromStart.Store(true)

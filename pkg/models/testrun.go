@@ -92,7 +92,7 @@ type TestReport struct {
 	// application made after that read is not judged (P101-c). The set's
 	// verdict is what the read found.
 	AppNotStopped string `json:"appNotStopped,omitempty" yaml:"app_not_stopped,omitempty"`
-	// Proven says the set was run under the proven switch (KEPLOY_PROVEN=1),
+	// Proven says the set was run under the proven switch,
 	// so its results carry the proven model's evidence: a report renders it
 	// from this, not from the switch of the process rendering it. Set on
 	// every report a set run under the switch writes; absent for a set run
@@ -385,7 +385,7 @@ type FailureInfo struct {
 	// fault): it has no verdict, and its test set is not judged. Set only
 	// under the proven switch.
 	VariablesUnchecked string `json:"variables_unchecked,omitempty" yaml:"variables_unchecked,omitempty"`
-	// UnconsumedMocks are, under KEPLOY_PROVEN=1, the test mocks this test
+	// UnconsumedMocks are,, the test mocks this test
 	// did not consume: the mocks of its recorded mapping its per-test
 	// assertion owns (data-plane mocks; connection failures and
 	// protocol-phase mocks are not owned) that it made no call for, each of
@@ -394,7 +394,7 @@ type FailureInfo struct {
 	// Empty with the switch off, and for a test that owned none or whose
 	// consumption was not read (TestMocksUnread).
 	UnconsumedMocks []UnconsumedMock `json:"unconsumed_mocks,omitempty" yaml:"unconsumed_mocks,omitempty"`
-	// CaptureIncomplete is, under KEPLOY_PROVEN=1, what keploy's agent could
+	// CaptureIncomplete is,, what keploy's agent could
 	// not capture that is charged to this test, each of which fails it:
 	//   - an agent-life kind (pid_map_refused, app_subtree_untracked, and any
 	//     other kind): what the agent lost since the test set began, as this
@@ -417,12 +417,12 @@ type FailureInfo struct {
 	//     connection, so no later test's calls escape capture through it.
 	// Empty with the switch off.
 	CaptureIncomplete CaptureLosses `json:"capture_incomplete,omitempty" yaml:"capture_incomplete,omitempty"`
-	// CaptureUnread says, under KEPLOY_PROVEN=1, that keploy could not read
+	// CaptureUnread says,, that keploy could not read
 	// whether its agent captured every call while this test ran (the count
 	// could not be read, at the test's end or at its set's mark): the test
 	// has no verdict, and its set is not judged.
 	CaptureUnread bool `json:"capture_unread,omitempty" yaml:"capture_unread,omitempty"`
-	// CannotCapture is, under KEPLOY_PROVEN=1, what keploy cannot capture at
+	// CannotCapture is,, what keploy cannot capture at
 	// all that the application did while this test or one before it ran
 	// (decision 20: a call over a Unix socket, or Unix sockets keploy cannot
 	// see), and every other loss that leaves a test without a verdict
@@ -430,7 +430,7 @@ type FailureInfo struct {
 	// application ran on, agent_started_again, among them): the test has no
 	// verdict, and its set is not judged. Never a failure.
 	CannotCapture CaptureLosses `json:"cannot_capture,omitempty" yaml:"cannot_capture,omitempty"`
-	// StreamHeldOpen says, under KEPLOY_PROVEN=1, why the app's stream was
+	// StreamHeldOpen says,, why the app's stream was
 	// not read to its end: the app kept it open on keepalives, past its
 	// recording (every recorded frame, or message, came, then a keepalive
 	// beyond the recorded ones), or short of it (two keepalives in a row
@@ -438,7 +438,7 @@ type FailureInfo struct {
 	// verdict, and its set is not judged. Never a pass, and a failure only
 	// on what came.
 	StreamHeldOpen string `json:"stream_held_open,omitempty" yaml:"stream_held_open,omitempty"`
-	// AnswerStalled says, under KEPLOY_PROVEN=1 with no apiTimeout of the
+	// AnswerStalled says, with no apiTimeout of the
 	// user's, what the stall rule waited for when it ended the test's
 	// exchange before the app's answer began, or part-way through an answer
 	// that is not streamed: the app took none of the request, or not all of
@@ -456,7 +456,7 @@ type FailureInfo struct {
 	// was (false-pass row 0). Set with the proven switch off, the only place
 	// a wrong answer is demoted.
 	MappingStale string `json:"mapping_stale,omitempty" yaml:"mapping_stale,omitempty"`
-	// LearningNotKept says, under KEPLOY_PROVEN=1 in record's full round, why
+	// LearningNotKept says, in record's full round, why
 	// keploy did not keep what its agent learned on the mocks this test
 	// consumed, and what it did not keep: the agent did not say it read the
 	// test case's request (an agent older than keploy), so a value the
@@ -1487,12 +1487,12 @@ const (
 	// FAILED/OBSOLETE tests so a passing test never grows a failure label.
 	DependencyMissing FailureCategory = "DEPENDENCY_MISSING"
 	// CallUnmatched: a call the test made got no recorded answer (a miss),
-	// which fails it under KEPLOY_PROVEN=1. The calls are in
+	// which fails it. The calls are in
 	// FailureInfo.UnmatchedCalls.
 	CallUnmatched FailureCategory = "UNMATCHED_CALL"
 	// CaptureIncompleteCategory: keploy's agent could not capture every call
 	// while this test or one before it in its test set ran, which fails it
-	// under KEPLOY_PROVEN=1. The losses are in FailureInfo.CaptureIncomplete.
+	//. The losses are in FailureInfo.CaptureIncomplete.
 	CaptureIncompleteCategory FailureCategory = "CAPTURE_INCOMPLETE"
 	// TemplateVariable means a template variable place of the expected
 	// response was not satisfied by the answer (a {{capture ...}} that found

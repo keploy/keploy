@@ -10,7 +10,6 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -40,16 +39,24 @@ var (
 	// deleted are the rows nothing reads (U18 "Read by nothing in a path
 	// here", §1 rule 4); keploy's enterprise build adds its own
 	// (RegisterDeletedSettings). The other rows are their own changes'.
-	deleted = []DeletedSetting{{
-		Row:     "read by nothing",
-		Flags:   []string{"fallBack-on-miss", "in-ci"},
-		Keys:    []string{"test.fallBackOnMiss", "inCi"},
-		Instead: "nothing reads it: remove it",
-		Ignore: func(cfg *config.Config) {
-			cfg.Test.FallBackOnMiss = false
-			cfg.InCi = false
+	deleted = []DeletedSetting{
+		{
+			Row:     "read by nothing",
+			Flags:   []string{"fallBack-on-miss", "in-ci"},
+			Keys:    []string{"test.fallBackOnMiss", "inCi"},
+			Instead: "nothing reads it: remove it",
+			Ignore: func(cfg *config.Config) {
+				cfg.Test.FallBackOnMiss = false
+				cfg.InCi = false
+			},
 		},
-	}}
+		{
+			Row:     "proven-default flip",
+			Flags:   []string{"must-pass", "max-fail-attempts", "flaky-check-retry", "mock-noise-detection", "schema-noise-detection", "health-poll-timeout", "proven"},
+			Keys:    []string{"test.mustPass", "mustPass", "test.maxFailAttempts", "maxFailAttempts", "test.maxFlakyChecks", "maxFlakyChecks", "test.mockNoiseDetection", "mockNoiseDetection", "test.schemaNoiseDetection", "schemaNoiseDetection", "test.healthPollTimeout", "healthPollTimeout", "proven", "test.proven"},
+			Instead: "exact serving with post-record learning is now the sole default mode; remove this deprecated key from keploy.yml",
+		},
+	}
 )
 
 // RegisterDeletedSettings adds rows to the deleted settings every command
@@ -73,14 +80,11 @@ func deletedSettings() []DeletedSetting {
 // nothing: an older keploy wrote its whole default config into keploy.yml,
 // these keys among it, so that one is not said. Nothing without the switch.
 func (c *CmdConfigurator) checkDeletedSettings(cmd *cobra.Command) error {
-	if !provenswitch.On() {
-		return nil
-	}
 	rows := deletedSettings()
 	for _, row := range rows {
 		for _, name := range row.Flags {
 			if f := cmd.Flags().Lookup(name); f != nil && f.Changed {
-				return fmt.Errorf("unknown flag: --%s: it is deleted under %s (U18: %s); %s", name, provenswitch.Env, row.Row, row.Instead)
+				return fmt.Errorf("unknown flag: --%s: %s (%s)", name, row.Instead, row.Row)
 			}
 		}
 	}
@@ -96,14 +100,14 @@ func (c *CmdConfigurator) checkDeletedSettings(cmd *cobra.Command) error {
 			if inEnv {
 				from = "the environment's " + env
 			}
-			ignored = append(ignored, fmt.Sprintf("%s, from %s (U18: %s; %s)", key, from, row.Row, row.Instead))
+			ignored = append(ignored, fmt.Sprintf("%s, from %s (%s; %s)", key, from, row.Row, row.Instead))
 		}
 		if row.Ignore != nil {
 			row.Ignore(c.cfg)
 		}
 	}
 	if len(ignored) > 0 {
-		c.logger.Warn(fmt.Sprintf("settings keploy deletes are ignored under %s (U18)", provenswitch.Env),
+		c.logger.Warn("deleted settings are ignored",
 			zap.Strings("ignored", ignored),
 			zap.String("next_step", "remove them from keploy.yml, or unset them in the environment"))
 	}

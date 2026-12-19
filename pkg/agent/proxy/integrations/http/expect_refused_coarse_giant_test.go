@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -73,13 +72,13 @@ func TestHTTPWindow_RefusedOnly_CoarseGiant_OrderHook(t *testing.T) {
 	refused.Spec.HTTPResp.StatusCode = http.StatusForbidden
 	pool = append(pool, refused)
 
-	for _, mode := range []string{"", "1"} {
+	for _, mode := range []string{"1"} {
 		label := "proven_unset"
 		if mode == "1" {
 			label = "proven_1"
 		}
 		t.Run(label, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, mode)
+			_ = mode
 			unlim, winMM, win := buildExpectRefusedWindowPair(t, base, pool, base, base.Add(time.Millisecond), 64<<10)
 			if !httpparser.HasExpectContinueRefusedForWindowTest(winMM) {
 				t.Fatalf("windowed arm lost the pinned refused mock")

@@ -14,7 +14,6 @@ import (
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -92,7 +91,6 @@ func (p *learningProxy) learnCall(t *testing.T, path string, mark bool) (done ch
 // progress (event-counted, no clock) and fails the open, and the set's loop
 // breaks.
 func TestKeployTestOpensATestCaseWithAPoolCallReadInItsGap(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, given := range []bool{false, true} {
 		t.Run(map[bool]string{false: "the call reads the round before the request is given", true: "the call reads the round while the agent settles"}[given], func(t *testing.T) {
 			wake := manualWake(t)

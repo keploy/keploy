@@ -2,7 +2,6 @@ package report
 
 import (
 	"encoding/xml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"strings"
 	"testing"
 	"time"
@@ -337,11 +336,6 @@ func TestBuildFailureNamesTheProvenEvidence(t *testing.T) {
 			UnconsumedMocks: []models.UnconsumedMock{{Name: "mock-7", Kind: "Http", ConsumedBy: "test-2"}},
 		},
 	}
-	t.Setenv(provenswitch.Env, "")
-	if body := buildFailure(r).Text; strings.Contains(body, "no recorded answer") || strings.Contains(body, "mock-7") {
-		t.Fatalf("switch off: the body changed:\n%s", body)
-	}
-	t.Setenv(provenswitch.Env, "1")
 	body := buildFailure(r).Text
 	for _, want := range []string{"call with no recorded answer: HTTP POST /charges (to pay:443)", "recorded call not made: mock mock-7 (Http); test-2 consumed it"} {
 		if !strings.Contains(body, want) {
@@ -358,7 +352,6 @@ func TestBuildFailureNamesTheProvenEvidence(t *testing.T) {
 // email or token of a URL that its look or a variable's place marks, no query
 // value, and no SQL literal reaches the CI artifact.
 func TestBuildFailureNamesACallByItsShape(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	r := models.TestResult{
 		Kind:   models.HTTP,
 		Status: models.TestStatusFailed,
@@ -398,12 +391,7 @@ func TestBuildFailureNamesACallByItsShape(t *testing.T) {
 func TestBuildFailureSaysWhyAGRPCBodyFailedUnderTheSwitch(t *testing.T) {
 	const reason = "decoded data mismatch: a repeated field's elements came back in another order (KEPLOY_PROVEN=1 compares them in order); if the field is a map, configure --proto-file or --proto-dir so it is compared as a map"
 	res := models.TestResult{Kind: models.GRPC_EXPORT, Status: models.TestStatusFailed, FailureInfo: models.FailureInfo{Assessment: &models.FailureAssessment{Reasons: []string{reason}}}}
-	for _, on := range []bool{false, true} {
-		if on {
-			t.Setenv(provenswitch.Env, "1")
-		} else {
-			t.Setenv(provenswitch.Env, "")
-		}
+	for _, on := range []bool{true} {
 		if got := strings.Contains(buildFailure(res).Text, "--proto-file"); got != on {
 			t.Fatalf("switch %v: the body names the proto-files way out %v, want %v", on, got, on)
 		}

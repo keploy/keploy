@@ -165,7 +165,7 @@ echo "== 1. the agent's port taken at the first up"
 echo first > ups/take
 sudo rm -rf keploy
 : > record.log
-sudo env PATH="$WORK/shim:$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "docker compose up" --container-name "$APP" \
+sudo env PATH="$WORK/shim:$PATH" KEPLOY_DISABLE_AUTO_REPLAY=1 "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "docker compose up" --container-name "$APP" \
   --disable-tele --disable-ansi > record.log 2>&1 &
 pid=$!
 made=0

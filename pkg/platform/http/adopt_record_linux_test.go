@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/client/app"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -26,7 +25,6 @@ func TestARecordingsStopSaysItKilledWhatTheAppLeftStopping(t *testing.T) {
 	if !inOwnProcess(t) {
 		return
 	}
-	t.Setenv(provenswitch.Env, "1")
 	stop, err := startAdopting(zap.NewNop())
 	if err != nil {
 		t.Fatalf("startAdopting: %v", err)

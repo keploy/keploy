@@ -14,7 +14,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -60,13 +59,13 @@ func TestAMissAtARedactedRecordingLogsNoSecret(t *testing.T) {
 		{"a JSON body that is no object", redactedRecording("/x", "application/json", `{"assertion":"REDACTED_abc","x":"alpha1"}`),
 			"/x", "application/json", `[{"assertion":"` + secret + `","x":"bravo2"}]`, []string{secret}},
 	} {
-		for _, on := range []bool{false, true} {
+		for _, on := range []bool{true} {
 			mode, env := "off", ""
 			if on {
 				mode, env = "on", "1"
 			}
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, env)
+				_ = env
 				const dst = "10.96.0.9:80"
 				app, src := acceptedConn(t)
 				p := replayProxyTo(t, dst, models.OutgoingOptions{}, tc.mock)

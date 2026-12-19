@@ -12,7 +12,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -112,9 +111,8 @@ func TestHTTP_RealMockManager_HardDeniesProtectListInBothModes(t *testing.T) {
 		"X-Client-Secret",
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 
 			for _, hdr := range protectedHeaders {

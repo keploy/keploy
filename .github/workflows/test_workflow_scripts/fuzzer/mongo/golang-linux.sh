@@ -243,7 +243,7 @@ endsec
 # --- Recording Phase ---
 section "Start Recording Server"
 # The command includes the fuzzer binary and its specific arguments
-GOTRACEBACK=all "$RECORD_KEPLOY_BIN" record -c "$MONGO_FUZZER_BIN" 2>&1 | tee record.txt &
+KEPLOY_DISABLE_AUTO_REPLAY=1 GOTRACEBACK=all "$RECORD_KEPLOY_BIN" record -c "$MONGO_FUZZER_BIN" 2>&1 | tee record.txt &
 KEPLOY_PID=$!
 rec_keploy=$(jobs -p %%) # the pipeline's keploy: the one to signal
 echo "Keploy record process started with PID: $KEPLOY_PID"
@@ -282,7 +282,7 @@ fi
 
 if json_pass_supported; then
     section "Start Recording (json)"
-    GOTRACEBACK=all "$RECORD_KEPLOY_BIN" record --storage-format json -c "$MONGO_FUZZER_BIN" 2>&1 | tee record_json.txt &
+    KEPLOY_DISABLE_AUTO_REPLAY=1 GOTRACEBACK=all "$RECORD_KEPLOY_BIN" record --storage-format json -c "$MONGO_FUZZER_BIN" 2>&1 | tee record_json.txt &
     KEPLOY_PID=$!
     rec_keploy=$(jobs -p %%) # the pipeline's keploy: the one to signal
     endsec

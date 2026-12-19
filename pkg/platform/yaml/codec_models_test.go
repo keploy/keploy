@@ -10,7 +10,6 @@ import (
 	"go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	"go.keploy.io/server/v3/pkg/platform/yaml/testdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -79,7 +78,6 @@ func roundTrip(t *testing.T, format yaml.Format, doc *yaml.NetworkTrafficDoc) *y
 // real: list comes back from both; the JSON codec dropped it, so a test case
 // stored as JSON lost the destinations its replay must reach.
 func TestTestCaseReadsTheSameFromEitherCodec(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1") // a test case's real: is read only under it
 	logger := zap.NewNop()
 	for _, kind := range []models.Kind{models.HTTP, models.GRPC_EXPORT} {
 		t.Run(string(kind), func(t *testing.T) {

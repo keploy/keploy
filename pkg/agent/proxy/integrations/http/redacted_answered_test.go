@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // answeredStore is a store whose pool is its mockMemDb's, that tells the
@@ -50,7 +49,6 @@ func answeredRedacting() *models.Mock {
 // report built at store, whose pool is pool.
 func answeredMiss(t *testing.T, mode string, store integrations.MockMemDb, pool []*models.Mock) *models.MockMismatchReport {
 	t.Helper()
-	t.Setenv(provenswitch.Env, map[string]string{"on": "1"}[mode])
 	path, body := "/x/"+pathSecret, `{"assertion":"`+liveSecret+`","x":"alpha1"}`
 	in := sent(path, map[string]string{"Content-Type": "application/json"}, body)
 	request, _ := http.NewRequest("POST", "http://api.example"+path, strings.NewReader(body))
@@ -143,7 +141,6 @@ func TestTheSchemaPassLogsThePathByItsShape(t *testing.T) {
 	for _, complete := range []bool{true, false} {
 		name := map[bool]string{true: "every answered kept", false: "not every answered kept"}[complete]
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
 			core, logs := observer.New(zap.DebugLevel)
 			h := newHTTP()
 			h.Logger = zap.New(core)
@@ -157,8 +154,9 @@ func TestTheSchemaPassLogsThePathByItsShape(t *testing.T) {
 				answered = []*models.Mock{answeredRedacting()}
 			}
 			store := answeredStore{mockMemDb: &mockMemDb{mocks: pool}, answered: answered, complete: complete}
-			if ok, _, _, err := h.match(context.Background(), in, store, nil, nil, nil, true, false, true, true, true); err != nil || ok {
-				t.Fatalf("served the call (%v)", err)
+			ctx := context.WithValue(context.Background(), storeKey{}, store)
+			if got, err := h.SchemaMatch(ctx, in, pool, nil, nil, false); err != nil || len(got) != 0 {
+				t.Fatalf("matched the call (%d, %v)", len(got), err)
 			}
 			lines := logs.FilterMessageSnippet("The url path of mock and request aren't the same").All()
 			if len(lines) == 0 {

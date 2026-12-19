@@ -18,7 +18,6 @@ import (
 
 	syncmgr "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.uber.org/zap"
@@ -916,9 +915,8 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 // off the line is as it was: no answer names the process then.
 func serverStartFields(addr string) []zap.Field {
 	fields := []zap.Field{zap.String("addr", addr)}
-	if provenswitch.On() {
-		fields = append(fields, zap.String("agent process", processInstance), zap.Int("pid", os.Getpid()))
-	}
+	fields = append(fields, zap.String("agent process", processInstance), zap.Int("pid", os.Getpid()))
+
 	return fields
 }
 

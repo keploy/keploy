@@ -22,7 +22,6 @@ import (
 // examining a few keyed entries and never walking the per-test tier whole,
 // in a set of 4000.
 func TestAProvenCallWithNoExactViewReadsOnlyItsRecordings(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	const n = 4000
 	at := time.Unix(1_700_000_000, 0)
 	h := httpint.New(zap.NewNop())
@@ -130,7 +129,6 @@ func strictCorpusMock(r *rand.Rand, i int, at time.Time, reqs *[][3]string) (*mo
 // session read fails: with no url noise, under url noise that relates paths
 // (tok1 and tok22), and under a bare pattern that masks every digit run.
 func TestAKeyedStrictReadAnswersAsTheWholeRead(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	defer exactViewVerify.Store(exactViewVerify.Load())
 	exactViewVerify.Store(false) // the verify mode reads the whole set on every call: counted alone
 	noises := map[string][]string{"none": nil, "token": {"/s/tok[0-9]+"}, "digits": {"[0-9]+"}}
@@ -218,7 +216,6 @@ func TestAKeyedStrictReadAnswersAsTheWholeRead(t *testing.T) {
 // body contains a reordered JSON array still runs orderMiss and reports
 // models.MissUnstableOrder (pinning decode.go's '[' guard).
 func TestAProvenReplayMissStillDetectsUnstableArrayOrder(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	at := time.Unix(1_700_000_000, 0)
 	m := &models.Mock{
 		Version: models.GetVersion(),

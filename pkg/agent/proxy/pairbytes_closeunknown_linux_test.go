@@ -16,7 +16,6 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // closeUnknownLines is p's log from now on, where wantCloseUnknown finds the
@@ -145,7 +144,7 @@ func TestEachCloseThatCannotTellIsALossOfItsOwnConnection(t *testing.T) {
 			level = zapcore.DebugLevel
 		}
 		t.Run(level.String(), func(t *testing.T) {
-			if !settle && provenswitch.On() {
+			if !settle && true {
 				t.Skip("under the proven switch every proxy holds the paired bytes")
 			}
 			p := &Proxy{logger: zap.NewNop(), settleReads: settle}

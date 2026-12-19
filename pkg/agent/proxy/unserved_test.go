@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -49,9 +48,9 @@ func hasUnserved(t *testing.T, mm *MockManager, kind models.Kind, name string) b
 // it answered, though the disk still holds it. Another recording of the set,
 // or one of another kind, is never it.
 func TestALaterTestsRecordingOnDiskIsUnservedUntilItAnswers(t *testing.T) {
-	for _, sw := range []string{"0", "1"} {
+	for _, sw := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+sw, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, sw)
+			_ = sw
 			aLaterTestsRecordingOnDiskIsUnservedUntilItAnswers(t)
 		})
 	}
@@ -175,18 +174,5 @@ func TestTheUnservedFinderReadsTheDiskOnceAndSaysWhyItCannot(t *testing.T) {
 	mm.SetRecordedOfKind(func(models.Kind, func(string, func() (*models.Mock, error)) bool) error { return broken })
 	if _, err := mm.HasUnservedRecording(models.HTTP, named("mock-2")); !errors.Is(err, broken) {
 		t.Fatalf("a disk that cannot be read gave %v, want its error", err)
-	}
-}
-
-// Without the switch the on-disk store lists by kind only the kinds a parser
-// holds calls of (models.AnswerPlacedKind): a name per on-disk mock of every
-// other kind would be kept for no reader.
-func TestWithoutTheSwitchTheDiskListsOnlyAHeldKindByKind(t *testing.T) {
-	t.Setenv(provenswitch.Env, "0")
-	t0 := time.Date(2026, 11, 4, 9, 0, 0, 0, time.UTC)
-	disk := diskOf(t, keyedRecording("mock-1", models.HTTP, 1, "/a", t0))
-	visited := 0
-	if err := disk.RangeKind(models.HTTP, func(string, func() (*models.Mock, error)) bool { visited++; return true }); err != nil || visited != 0 {
-		t.Fatalf("a kind no parser holds calls of was listed: %d visited (%v)", visited, err)
 	}
 }

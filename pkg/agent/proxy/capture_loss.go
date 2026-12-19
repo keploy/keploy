@@ -17,7 +17,6 @@ import (
 	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // CaptureLosses counts, by kind, the calls the proxy intercepted and could not
@@ -257,7 +256,7 @@ const (
 // unknown (0: no process, which no call makes trusted), and without the
 // switch, as before, whatever the process sent.
 func (t *caTrust) hangUp(tgid uint32, scope testScope, dstLog, what string, hosts models.LossHosts) hangUpVerdict {
-	if tgid == 0 || !provenswitch.On() {
+	if tgid == 0 {
 		return hangUpCharged
 	}
 	t.mu.Lock()

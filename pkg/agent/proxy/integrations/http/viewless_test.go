@@ -7,6 +7,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
+	keployLog "go.keploy.io/server/v3/utils/log"
 )
 
 // A miss whose view a test's begin or end replaced before keploy finished
@@ -19,6 +20,7 @@ import (
 // miss's at its phase (record again). The call's own summary, rendering,
 // phase and candidate count stay.
 func TestAViewlessMissKeepsNothingItReadOfARecording(t *testing.T) {
+	t.Setenv(keployLog.ContentEnv, "1")
 	r := mismatch.NewReport(mismatch.ProtocolHTTP, "GET /orders").
 		WithDestination("deps.example").
 		WithComparedDestinations([]string{"other.example"}).

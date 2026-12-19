@@ -271,7 +271,7 @@ record_scenario() {
     wait_listen "$DEP" "$DEP_PID" || { fail "$label: dep did not start"; return 1; }
 
     # shellcheck disable=SC2024
-    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$app_cmd" \
+    sudo env PATH="$PATH" KEPLOY_DISABLE_AUTO_REPLAY=1 "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$app_cmd" \
         --generateGithubActions=false --disable-tele --debug >record.log 2>&1 </dev/null &
     REC_PID=$!
     if ! wait_listen "$APP" "$REC_PID"; then

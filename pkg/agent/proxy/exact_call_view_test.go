@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -16,7 +15,6 @@ import (
 // first call answered: test-0's view lists own as answered.
 func callViewRun(t *testing.T) (*MockManager, *models.Mock) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
 	own := ownRepeatExchange("mock-own-ping", "PING sk9LIVEsecret77", "OWN1", start.Add(100*time.Millisecond))
@@ -264,7 +262,6 @@ func TestASnapshotMarkedCallsMissReadsOnlyTheViewItsSnapshotRead(t *testing.T) {
 			for _, when := range []string{"never", "test-1 ends before its hold", "test-2 begins before its hold", "test-1 ends after its hold", "test-2 begins after its hold"} {
 				name := map[bool]string{false: "the manager", true: "a scoped view"}[scoped] + "/" + map[bool]string{false: "of the store's test", true: "the tracker ahead"}[ahead] + "/" + when
 				t.Run(name, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, "1")
 					now := time.Now()
 					pool := r3Mock("mock-pool", now.Add(100*time.Millisecond), "POST", "/orders", `{"item":"apple"}`, `{"order":0}`)
 					own1 := r3Mock("mock-own1", now.Add(700*time.Millisecond), "POST", "/orders", `{"item":"pear"}`, `{"order":1}`)
@@ -383,7 +380,6 @@ func TestASnapshotMarkedCallsMissWalkStopsWhereItsViewWasReplaced(t *testing.T) 
 	for _, scoped := range []bool{false, true} {
 		for _, walk := range []string{"per-test walk", "keyed per-test walk"} {
 			t.Run(map[bool]string{false: "the manager", true: "a scoped view"}[scoped]+"/"+walk, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "1")
 				now := time.Now()
 				pool := r3Mock("mock-pool", now.Add(100*time.Millisecond), "POST", "/orders", `{"item":"apple"}`, `{"order":0}`)
 				own1 := r3Mock("mock-own1", now.Add(700*time.Millisecond), "POST", "/orders", `{"item":"pear"}`, `{"order":1}`)

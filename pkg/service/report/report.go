@@ -21,7 +21,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	matcherUtils "go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/log"
 	"go.uber.org/zap"
@@ -886,14 +885,8 @@ func (r *Report) processLegacySummary(tests []models.TestResult) error {
 	for _, t := range tests {
 		switch t.Status {
 		case models.TestStatusIgnored:
-			// Under the proven switch a skipped test is counted as skipped:
-			// it did not pass. With the switch off it is counted as passed,
-			// as before.
-			if provenswitch.On() {
-				ignored++
-				continue
-			}
-			pass++
+			ignored++
+			continue
 		case models.TestStatusFailed:
 			fail++
 			label := t.TestCaseID

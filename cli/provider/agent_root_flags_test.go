@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/agentargs"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/log"
 	"go.uber.org/zap"
 )
@@ -33,13 +32,7 @@ func rootSettingsIn(c *config.Config) rootSettingsOf {
 // well as true, over the keploy.yml the native agent reads too (--config-path)
 // saying the opposite.
 func TestTheAgentTakesTheForwardedRootSettings(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	t.Cleanup(viper.Reset)
-	// The agent's ValidateFlags pins the proven switch for the rest of the
-	// process; keep the real one out of this test (newAgentCmdForTest).
-	prev := pinProvenSwitch
-	pinProvenSwitch = func(bool) {}
-	t.Cleanup(func() { pinProvenSwitch = prev })
 	settings := []struct {
 		yml string
 		set func(*config.Config, bool)

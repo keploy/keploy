@@ -59,7 +59,6 @@ func TestAVariablePlaceNamesTheLeafItsReplayReads(t *testing.T) {
 // recording holds as written keeps the noise of the field its name begins
 // with.
 func TestMergeLearnedDropsNoiseAtAWordVariablesField(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	noise := func() models.MockState {
 		return models.MockState{ReqBodyNoise: map[string][]string{"body.data.note": nil, "body.a": nil, "body.a#0": nil, "url.path.1": nil}}
 	}
@@ -100,7 +99,6 @@ func TestMergeLearnedDropsNoiseAtAWordVariablesField(t *testing.T) {
 // A word of the header itself is placed by the whole header, so noise there
 // is dropped, as at a whole variable's header.
 func TestMergeLearnedKeepsHeaderNoiseBesideACookieReadByName(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	for place, kept := range map[string]bool{
 		"header.Cookie|cookie.uid":   true,
 		"header.Cookie|cookie.uid#0": true,

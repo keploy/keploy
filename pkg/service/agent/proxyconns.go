@@ -2,12 +2,10 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // proxyConnSides are the two counters ProxyConns compares: the hooks' kernel
@@ -199,9 +197,6 @@ func (a *Agent) markProxyListener() {
 	h, ok := a.Hooks.(coreAgent.ProxyConnsReporter)
 	p, ok2 := a.Proxy.(coreAgent.ListenerCountTaker)
 	if !ok || !ok2 {
-		if !provenswitch.On() {
-			a.noteReadsUnsettled()
-		}
 		return
 	}
 	p.SetListenerCounter(h)
@@ -220,74 +215,13 @@ func (a *Agent) latchCounting() {
 	}
 }
 
-// noteReadsUnsettled says, for an agent started settling reads whose hooks
-// cannot count the calls waiting for its proxy (the macOS and Windows agents'),
-// that it reads each test's misses at once, as before. That is what these
-// hooks are, nothing to fix: an Info, not a warning.
-func (a *Agent) noteReadsUnsettled() {
-	if a.logger == nil || !a.startedSettlingReads() {
-		return
-	}
-	a.logger.Info("keploy's hooks here do not count the calls waiting for its proxy, so it reads each test's misses at once, as before: a miss it decides after the application answered its test may be read with a later test")
-}
-
-// lostSinceLastRead is, for a read settled with the switch off, why it cannot
-// vouch for every miss when the agent has had capture losses since the last
-// such read (CaptureLosses: the proxy's, the hooks', the PID maps'): calls it
-// could not capture, record or answer, such as an application connection
-// lost before the proxy got it, a client's TLS
-// handshake that failed, a parser that panicked, bytes the application wrote
-// that never reached the proxy. Their misses are in no read. Under the switch
-// they are charged to their test instead (markCaptureLosses). Counts that
-// cannot be read are a read that cannot vouch; hooks that count no losses at
-// all leave the read as it is, as the switch does.
-func (a *Agent) lostSinceLastRead(ctx context.Context) error {
-	losses, err := a.captureCounts(ctx)
-	if errors.Is(err, models.ErrCaptureLossesUnsupported) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("keploy could not read what it failed to capture: %w", err)
-	}
-	var n uint64
-	for _, l := range losses {
-		n += l.Count
-	}
-	if prev := a.readLosses.Swap(n); n > prev {
-		return fmt.Errorf("keploy could not capture, record or answer %d of the calls it intercepted since the last read (%v)", n-prev, losses)
-	}
-	return nil
-}
-
 // countingLost is why, with the switch off, the run's calls stopped being
 // counted after the agent's start (a NAT'd connection: the proxy's
 // CountingLost), nil while they are, and always nil under the switch, which
 // refuses such a connection instead.
-func (a *Agent) countingLost() error {
-	if provenswitch.On() {
-		return nil
-	}
-	cr, ok := a.Proxy.(coreAgent.CountingReporter)
-	if !ok {
-		return nil
-	}
-	_, err := cr.CountingLost()
-	return err
-}
+func (a *Agent) countingLost() error { return nil }
 
-// countingLostSignal is a channel closed once countingLost says why (never,
-// under the switch or for a proxy that does not say).
-func (a *Agent) countingLostSignal() <-chan struct{} {
-	if provenswitch.On() {
-		return nil
-	}
-	cr, ok := a.Proxy.(coreAgent.CountingReporter)
-	if !ok {
-		return nil
-	}
-	ch, _ := cr.CountingLost()
-	return ch
-}
+func (a *Agent) countingLostSignal() <-chan struct{} { return nil }
 
 // startedSettlingReads reports whether this agent was started for a run that
 // learns noise from its misses (models.SetupOptions.SettleReads,

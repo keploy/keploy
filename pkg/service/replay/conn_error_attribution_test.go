@@ -16,7 +16,6 @@ import (
 	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
@@ -141,14 +140,13 @@ func TestRunTestSetHoldsPruneAndMappingsOnSendAborted(t *testing.T) {
 		{"agent_reset", &pkg.SendAbortedError{Err: fmt.Errorf("agent disarm reset: %w", syscall.ECONNRESET)}},
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "unset"
 		if proven == "1" {
 			mode = "1"
 		}
 		for _, sh := range shapes {
 			t.Run("proven="+mode+"/"+sh.name, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
 				h, set, _, _ := noAnswerHoldRun(t, "yaml")
 				// Simulate a set with no existing mappings.yaml so the create-if-absent
 				// mappings.yaml write path is exercised alongside whole-set pruning.
@@ -205,12 +203,6 @@ func TestCreateFailedTestResultReportsAGRPCTestWithNoAnswerAsNoStatus(t *testing
 	tc.GrpcResp.Trailers = models.GrpcHeaders{OrdinaryHeaders: map[string]string{"grpc-status": "0"}}
 	noAnswer := errors.New("the app sent no answer")
 
-	t.Setenv(provenswitch.Env, "")
-	off := failedWith(tc, noAnswer)
-	assert.Equal(t, models.IntResult{Normal: true, Expected: 0, Actual: 0}, off.Result.StatusCode, "switch off: unchanged")
-	assert.NotContains(t, off.FailureInfo.Category, models.StatusCodeChanged, "switch off: unchanged")
-
-	t.Setenv(provenswitch.Env, "1")
 	on := failedWith(tc, noAnswer)
 	assert.Equal(t, models.IntResult{Normal: false, Expected: 0, Actual: -1}, on.Result.StatusCode, "KEPLOY_PROVEN=1: no answer is no status")
 	assert.Contains(t, on.FailureInfo.Category, models.StatusCodeChanged, "KEPLOY_PROVEN=1")

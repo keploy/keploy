@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // AnswerProblem names the variable and answer place a replay cannot write
@@ -15,7 +14,6 @@ import (
 // another value than the variable's recorded one there. A held place, a
 // mock with no answer place and one with no variables have none.
 func TestAnswerProblemIsTheReplaysRefusal(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	echo := func(answer string) models.MockVariables {
 		return models.MockVariables{"key": {Recorded: "k-1", Bind: "body.key", Answer: []string{answer}, Echo: true}}
 	}

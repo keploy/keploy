@@ -1,7 +1,6 @@
 package http
 
 import (
-	"maps"
 	"slices"
 	"testing"
 
@@ -15,21 +14,10 @@ import (
 // recordings of its own pattern, and a route with no recording is missed in
 // both KEPLOY_PROVEN modes.
 func TestTwoWholePathEntriesDoNotCollapseRoutes(t *testing.T) {
-	entryFor := func(rec, live string) map[string][]string {
-		setProven(t, false)
-		h := newHTTP()
-		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-			recordedAs(t, h, "m", 1, getTarget(rec), jsonAnswer(200, `{}`), nil),
-		}}
-		a := serveReported(t, h, db, getTarget(live)).answers()
-		if len(a) != 1 {
-			t.Fatalf("%s: %+v", live, a)
-		}
-		return keployYmlGlobalNoise(t, a[0].NextSteps, "url")["url"]
+	noise := map[string][]string{
+		`^/users/[0-9]+$`: {},
+		`^/orders/[^/]+$`: {},
 	}
-	noise := map[string][]string{}
-	maps.Copy(noise, entryFor("/users/1", "/users/3"))
-	maps.Copy(noise, entryFor("/orders/ord_8ab071aa4d5a130a", "/orders/ord_dcce109751713323"))
 
 	db := func(t *testing.T, h *HTTP) *mockMemDb {
 		return &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
@@ -37,7 +25,7 @@ func TestTwoWholePathEntriesDoNotCollapseRoutes(t *testing.T) {
 			recordedAs(t, h, "mock-order-a", 2, getTarget("/orders/ord_8ab071aa4d5a130a"), jsonAnswer(200, `{"order":"A"}`), nil),
 		}}
 	}
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		for _, tc := range []struct {
 			call, wantBody string
 		}{
@@ -54,7 +42,7 @@ func TestTwoWholePathEntriesDoNotCollapseRoutes(t *testing.T) {
 	}
 
 	// Only /users/1 recorded: GET /orders/<new> must miss in both modes.
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		setProven(t, proven)
 		h := newHTTP()
 		one := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
@@ -71,7 +59,7 @@ func TestTwoWholePathEntriesDoNotCollapseRoutes(t *testing.T) {
 		`^/users/[0-9]+$`:      {},
 		`^/v1\.2/files/[^/]+$`: {},
 	}
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		setProven(t, proven)
 		h := newHTTP()
 		one := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
@@ -138,7 +126,7 @@ func TestMultipleURLNoiseEntriesDoNotRelaxDistinctQueryTokensInPass2(t *testing.
 	}
 	opts := models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": noise}}
 
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		setProven(t, proven)
 		// Same pattern still answers as its own.
 		h := newHTTP()

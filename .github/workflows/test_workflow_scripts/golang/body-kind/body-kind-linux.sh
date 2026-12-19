@@ -223,33 +223,24 @@ expect_body_fail() {
         fail "$1: the report does not show keploy's no-mock answer as the actual body"
 }
 
-PROVEN="" replay off-recorded
-expect_pass "1 (switch off, the recording as it is)"
-expect_upgrade_pass "1"
-expect_connect_pass "1"
-
 cp keploy/test-set-0/mocks.yaml mocks.yaml.saved
 : >keploy/test-set-0/mocks.yaml
-PROVEN="" replay off-no-mocks
-expect_body_fail "2 (switch off, no mocks: keploy's plain-text answer in place of the JSON)"
-[ "$(text_test .status)" = PASSED ] ||
-    fail "2: GET /t's text body of the recorded kind must stay uncompared with the switch off, as documented (status $(text_test .status))"
 PROVEN=1 replay proven-no-mocks
-expect_body_fail "3 (KEPLOY_PROVEN=1, no mocks)"
+expect_body_fail "1 (no mocks)"
 [ "$(text_test .status)" = FAILED ] && [ "$(text_test '.result.body_result[0].normal')" = false ] ||
-    fail "3: under the switch GET /t's text body that changed must fail on its body (status $(text_test .status))"
+    fail "1: GET /t's text body that changed must fail on its body (status $(text_test .status))"
 [ "$(text_test '[.result.headers_result[] | select(.expected.key == "Content-Length")][0].normal')" = false ] ||
-    fail "3: under the switch GET /t's Content-Length (keploy's text in place of the recorded text) was excused"
+    fail "1: GET /t's Content-Length (keploy's text in place of the recorded text) was excused"
 cp mocks.yaml.saved keploy/test-set-0/mocks.yaml
 PROVEN=1 replay proven-recorded
-expect_pass "4 (KEPLOY_PROVEN=1, the recording as it is: a text body compared byte for byte)"
-expect_upgrade_pass "4"
-expect_connect_pass "4"
+expect_pass "2 (the recording as it is: a text body compared byte for byte)"
+expect_upgrade_pass "2"
+expect_connect_pass "2"
 
 if [ "$FAIL" -eq 0 ]; then
     echo "body-kind e2e passed"
 else
     echo "body-kind e2e FAILED ($FAIL)"
-    for f in off-recorded off-no-mocks proven-no-mocks proven-recorded; do echo "== $f"; grep -aE 'status|no matching|PASSED|FAILED' "$f.log" | tail -5; done
+    for f in proven-no-mocks proven-recorded; do echo "== $f"; grep -aE 'status|no matching|PASSED|FAILED' "$f.log" | tail -5; done
 fi
 exit "$FAIL"

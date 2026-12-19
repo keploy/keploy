@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -94,7 +93,7 @@ var ErrNoRealTestClock = errors.New("this keploy agent freezes the run's clock b
 // replay session, like the scope table; a new session clears them
 // (resetScopeState).
 func (a *Agent) SetTestBegins(_ context.Context, begins map[string]time.Time, real map[string][]string) error {
-	if provenswitch.On() && TimeFile() != "" {
+	if TimeFile() != "" {
 		if _, ok := ActiveHooks.(TestClock); !ok {
 			return ErrNoTestClock
 		}
@@ -174,9 +173,6 @@ func anyReal(real map[string][]string) bool {
 // replay takes more than one test worker (clockWorkersRefusal), and no test
 // is refused for another holding it (beginTestClock).
 func testClock() (TestClock, bool) {
-	if !provenswitch.On() {
-		return nil, false
-	}
 	c, ok := ActiveHooks.(TestClock)
 	if !ok {
 		return nil, false

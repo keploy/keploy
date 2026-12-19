@@ -2,8 +2,6 @@ package learn
 
 import (
 	"testing"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // TestSentWhereNamesWhereTheRunSentAPlace: a reason names a place the set's
@@ -31,8 +29,8 @@ func TestSentWhereNamesWhereTheRunSentAPlace(t *testing.T) {
 // variable at a call that sent the value whole where the call is the test's
 // own, or the run's under the proven switch; a mock of the pool, never.
 func TestCallBindsIsTheTestsOwnCallOrTheRunsUnderTheSwitch(t *testing.T) {
-	for _, sw := range []string{"1", ""} {
-		t.Setenv(provenswitch.Env, sw)
+	for _, sw := range []string{"1"} {
+		_ = sw
 		for _, c := range []struct {
 			from Place
 			want bool

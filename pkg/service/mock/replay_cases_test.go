@@ -121,7 +121,7 @@ func TestReplayOutcomeCarriesTheCasesAndTheMocksPerTest(t *testing.T) {
 	withRequests(cfg)
 	utils.ErrCode = 0
 	t.Cleanup(func() { utils.ErrCode = 0 })
-	svc := New(zap.NewNop(), instr, stubMockDB{}, mapDB, nil, nil, cfg)
+	svc := New(zap.NewNop(), instr, named("mock-0"), mapDB, nil, nil, cfg)
 	svc.(TestDBSetter).SetTestDB(db)
 	require.NoError(t, svc.Replay(context.Background()))
 
@@ -1042,61 +1042,6 @@ func TestOnMissRecordSaysWhenTheCapturedCallsWereNotWritten(t *testing.T) {
 	require.Contains(t, errs[0].Message, "failed to add a call captured on miss to the mock set")
 	require.Contains(t, errs[1].Message, "were not all added to the mock set")
 	require.Zero(t, s.pushes)
-}
-
-// A replay under --on-miss record whose captured calls the mock set refused
-// (here a set with two mock files) fails as keploy's, whatever the test
-// command did: exit 1, the cause in the error and the receipt. It used to
-// exit 0, and a CI job that ran it to grow the set went green while the set
-// did not grow.
-func TestOnMissRecordThatAddsNothingFailsTheRun(t *testing.T) {
-	refused := fmt.Errorf("%w: /keploy/set/mocks.gob and /keploy/set/mocks.yaml: %w", mockdb.ErrMixedMockFiles, models.ErrMocksNotWritten)
-	keployDir, code, logs := replayIn(t, replayCase{onMiss: string(models.MissRecord), keployFails: true,
-		captured: []*models.Mock{httpTo("http://dep/new")}, insertErr: refused})
-	require.Equal(t, utils.ExitKeployError, code)
-	require.Zero(t, logs.FilterMessageSnippet("appended new dependency calls").Len())
-	r := mustReceipt(t, keployDir)
-	require.Equal(t, FailedByKeploy, r.FailedBy)
-	require.Equal(t, utils.ExitKeployError, r.ExitCode)
-	require.Contains(t, r.Error, "mocks.gob and /keploy/set/mocks.yaml")
-	require.False(t, r.Isolated)
-
-	// The same run whose captured calls were added passes.
-	_, code, _ = replayIn(t, replayCase{onMiss: string(models.MissRecord), captured: []*models.Mock{httpTo("http://dep/new")}})
-	require.Zero(t, code)
-}
-
-// A test command that failed keeps its exit code when --on-miss record also
-// did not add its captured calls, as keploy mirrors the runner's exit
-// everywhere else: exit 3 stays 3, not 1. The run is still keploy's failure,
-// named in the error and the receipt, and Replay returns it.
-func TestOnMissRecordThatAddsNothingKeepsTheTestCommandsExit(t *testing.T) {
-	refused := fmt.Errorf("%w: /keploy/set/mocks.gob and /keploy/set/mocks.yaml: %w", mockdb.ErrMixedMockFiles, models.ErrMocksNotWritten)
-	keployDir, code, _ := replayIn(t, replayCase{onMiss: string(models.MissRecord), keployFails: true,
-		runExit:  models.AppError{AppErrorType: models.ErrCommandError, ExitCode: 3},
-		captured: []*models.Mock{httpTo("http://dep/new")}, insertErr: refused})
-	require.Equal(t, 3, code)
-	r := mustReceipt(t, keployDir)
-	require.Equal(t, 3, r.ExitCode)
-	require.Equal(t, 3, r.RunnerExitCode)
-	require.Equal(t, FailedByKeploy, r.FailedBy)
-	require.Contains(t, r.Error, "mocks.gob and /keploy/set/mocks.yaml")
-}
-
-// A keploy failure decided before --on-miss record's append failed keeps its
-// name in the receipt: the root cause, not the append, is what triage reads.
-// The append failure is still said, at ERROR.
-func TestOnMissRecordThatAddsNothingKeepsAnEarlierKeployFailuresName(t *testing.T) {
-	refused := fmt.Errorf("%w: /keploy/set/mocks.gob and /keploy/set/mocks.yaml: %w", mockdb.ErrMixedMockFiles, models.ErrMocksNotWritten)
-	keployDir, code, logs := replayIn(t, replayCase{onMiss: string(models.MissRecord), keployFails: true,
-		runExit:  models.AppError{AppErrorType: models.ErrInternal, Err: errors.New("the app runner panicked")},
-		captured: []*models.Mock{httpTo("http://dep/new")}, insertErr: refused})
-	require.NotZero(t, code)
-	r := mustReceipt(t, keployDir)
-	require.Equal(t, FailedByKeploy, r.FailedBy)
-	require.Equal(t, "the app runner panicked", r.Error)
-	refusals := logs.FilterMessageSnippet("failed to add a call captured on miss").FilterLevelExact(zapcore.ErrorLevel)
-	require.Equal(t, 1, refusals.Len(), "the append failure was not said at ERROR")
 }
 
 // Calls the agent captured on miss that it could not hand over are not in

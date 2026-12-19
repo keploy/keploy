@@ -403,7 +403,7 @@ for i in 1 2; do
     app_name="connect-tunnel_${i}"
     send_request &
     REQ_PID=$!
-    if ! timeout --kill-after=30s 8m env HTTP_PROXY=http://127.0.0.1:3128 HTTPS_PROXY=http://127.0.0.1:3128 TARGET_URL="$TARGET_URL" \
+    if ! timeout --kill-after=30s 8m env KEPLOY_DISABLE_AUTO_REPLAY=1 HTTP_PROXY=http://127.0.0.1:3128 HTTPS_PROXY=http://127.0.0.1:3128 TARGET_URL="$TARGET_URL" \
         "$RECORD_BIN" record -c "./connect-tunnel" --generateGithubActions=false 2>&1 | tee "${app_name}.txt"; then
         echo "::error::connect-tunnel recording iteration $i failed or timed out"
         stop_recording

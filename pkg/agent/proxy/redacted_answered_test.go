@@ -16,7 +16,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -87,7 +86,7 @@ func TestARepeatOfACallAnAnsweredRedactingRecordingServedStaysRedacted(t *testin
 		}},
 	}
 	for _, sc := range scenarios {
-		for _, on := range []bool{false, true} {
+		for _, on := range []bool{true} {
 			if sc.exact && !on {
 				continue
 			}
@@ -96,7 +95,7 @@ func TestARepeatOfACallAnAnsweredRedactingRecordingServedStaysRedacted(t *testin
 				mode, env = "on", "1"
 			}
 			t.Run(sc.name+"/"+mode, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, env)
+				_ = env
 				const dst = "10.96.0.9:80"
 				p := replayProxyTo(t, dst, models.OutgoingOptions{})
 				mm := NewMockManager(nil, nil, zap.NewNop())
@@ -210,7 +209,6 @@ func TestARepeatOfTheNextSetsSameNamedRedactingRecordingStaysRedacted(t *testing
 			for _, identical := range []bool{false, true} {
 				name := mode + map[bool]string{false: "/no-set-start", true: "/set-start"}[fenced] + map[bool]string{false: "/another-field", true: "/identical"}[identical]
 				t.Run(name, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, map[string]string{"off": "", "on": "1"}[mode])
 					const dst = "10.96.0.9:80"
 					p := replayProxyTo(t, dst, models.OutgoingOptions{})
 					mm := NewMockManager(nil, nil, zap.NewNop())

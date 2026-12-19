@@ -10,7 +10,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -50,7 +49,6 @@ func beatAt(t *testing.T, mm *MockManager, at string) string {
 // written, and the learning is the set's only: the learn step taking up
 // again (the next set's staging) takes it off.
 func TestARetryCyclesStagedRecordingIsMatchedWithWhatTheFirstCycleLearned(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	kept := learn.NewKeptLearning([]models.MockState{{Name: "beat", ReqBodyNoise: map[string][]string{"body.at": {}}}})
 	const answered = `200 {"ok":true}`
 	for _, tc := range []struct {
@@ -115,7 +113,6 @@ func TestARetryCyclesStagedRecordingIsMatchedWithWhatTheFirstCycleLearned(t *tes
 // learning, or other learning of this one. Otherwise a retry cycle answers a
 // call through learning the round never writes: a false green.
 func TestARetryCycleIsNotServedWhatTheFirstCycleFiledOnATreesRecording(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const answered = `200 {"ok":true}`
 	for _, tc := range []struct {
 		name string
@@ -176,7 +173,6 @@ func TestARetryCycleIsNotServedWhatTheFirstCycleFiledOnATreesRecording(t *testin
 // set's recording, with the noise and variables that set recorded on it: a
 // call only those answer would be answered through them (a false green).
 func TestARetryCycleIsNotServedWhatAnEarlierStagingFiled(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const answered = `200 {"ok":true}`
 	// The set before's recording of beat ignores "at" (recorded noise).
 	before := beatMock("beat")
@@ -224,7 +220,6 @@ func TestARetryCycleIsNotServedWhatAnEarlierStagingFiled(t *testing.T) {
 // list, a connection's own. The next set's generation drops the learning
 // (dropPreviousSetConsumes), and so does a nil one.
 func TestKeptLearningIsOneCopyPerStagedRecordingAndTheSetsOnly(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	beat := beatMock("beat")
 	other := beatMock("other")
 	conn := beatMock("conn")
@@ -290,7 +285,6 @@ func TestKeptLearningIsOneCopyPerStagedRecordingAndTheSetsOnly(t *testing.T) {
 // (agent.KeptLearningSetter); with no mock manager there is nothing to put
 // it on, and learning to put is refused, never dropped.
 func TestTheProxyPutsTheKeptLearningOnItsMockManager(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	kept := learn.NewKeptLearning([]models.MockState{{Name: "beat", ReqBodyNoise: map[string][]string{"body.at": {}}}})
 	p := &Proxy{logger: zap.NewNop()}
 	if err := p.SetKeptLearning(kept); err == nil {
@@ -321,7 +315,6 @@ func TestTheProxyPutsTheKeptLearningOnItsMockManager(t *testing.T) {
 // step runs, does not; and within one drain a later clean consume does not
 // hide an earlier one that learned.
 func TestAConsumeThatLearnsAfterTheLearnStepEndedSaysSo(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	kept := learn.NewKeptLearning([]models.MockState{{Name: "beat", ReqBodyNoise: map[string][]string{"body.at": {}}}})
 	read := func(mm *MockManager) *models.Mock {
 		un, _ := mm.GetUnFilteredMocks()
@@ -437,18 +430,8 @@ func TestAConsumeCarriesItsClockReadsAndSaysWhenTheyComeAfterTheLearnStep(t *tes
 		t.Fatal("beat's consume is not reported")
 		return models.MockState{}
 	}
-	t.Run("switch off", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		mm := stagedManager(t, nil, []*models.Mock{beatMock("beat")})
-		mm.ServeExactPool("-", []string{"beat"})
-		file(mm, map[string]models.ClockOffset{"body.at": plain})
-		if got := state(mm).Clocks; got != nil {
-			t.Fatalf("switch off: the consume carries clock reads %+v", got)
-		}
-	})
 	for _, order := range [][]models.ClockOffset{{plain, ttl}, {ttl, plain}} {
 		t.Run("met "+order[0].String()+" first", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			mm := stagedManager(t, nil, []*models.Mock{beatMock("beat")})
 			mm.ServeExactPool("-", []string{"beat"})
 			file(mm, map[string]models.ClockOffset{"body.at": order[0], "body.only": plain})
@@ -473,7 +456,6 @@ func TestAConsumeCarriesItsClockReadsAndSaysWhenTheyComeAfterTheLearnStep(t *tes
 		{"a clock read at another place", map[string]models.ClockOffset{"body.at": ttl, "body.key": plain}, true},
 	} {
 		t.Run("ended, "+tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			mm := stagedManager(t, nil, []*models.Mock{beatMock("beat")})
 			mm.SetLearnEnded(true)
 			mm.SetKeptLearning(kept)
@@ -498,7 +480,6 @@ func TestAConsumeCarriesItsClockReadsAndSaysWhenTheyComeAfterTheLearnStep(t *tes
 // noise, so a copy that carries only that is not flagged, and a copy that
 // learned a noise path is. None says so while the learn step runs.
 func TestEveryConsumeDoorSaysWhenItLearnedAfterTheLearnStepEnded(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	// Each staging's manager logs to lg, which each case sets: a door whose
 	// recording the staging holds says nothing of one it does not.
 	var lg *zap.Logger
@@ -705,7 +686,6 @@ func TestEveryConsumeDoorSaysWhenItLearnedAfterTheLearnStepEnded(t *testing.T) {
 // so the base the retry cycle restores is the second staging's own: the row
 // fails when an earlier staging's base survives the staging's move.
 func TestASecondStagingsFilingIsNotServedInItsRetryCycle(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	beatAnswering := func(resp string) *models.Mock {
 		m := beatMock("beat")
 		m.Spec.HTTPResp.Body = resp
@@ -760,41 +740,6 @@ func TestASecondStagingsFilingIsNotServedInItsRetryCycle(t *testing.T) {
 	}
 }
 
-// A reusable mock read more than once through the pool-copy door
-// (MarkMockAsUsed) keeps the request-body noise an earlier read learned when a
-// later, clean read carries none — the two states' noise is merged, not
-// overwritten. Unlike variables/clocks/binds this holds with the proven switch
-// off, because HTTP/2 and gRPC reach this door on every reusable-stream replay
-// (Mongo avoids the loss by writing noise through UpdateUnFilteredMock first).
-// Without the merge the second read's empty noise overwrites the entry and
-// body.at is never saved, so the next replay run false-fails on a drifting field.
-func TestAReusableMockKeepsLearnedNoiseAcrossConsumesWithTheSwitchOff(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	state := func(mm *MockManager) models.MockState {
-		for _, st := range mm.GetConsumedMocks() {
-			if st.Name == "beat" {
-				return st
-			}
-		}
-		t.Fatal("beat's consume is not reported")
-		return models.MockState{}
-	}
-	mm := stagedManager(t, nil, []*models.Mock{beatMock("beat")})
-
-	// A first read learns body.at as noise; a later clean read carries none.
-	learned := beatMock("beat")
-	learned.Spec.ReqBodyNoise = map[string][]string{"body.at": {}}
-	if !mm.MarkMockAsUsed(*learned) {
-		t.Fatal("precondition: the first read was not consumed")
-	}
-	if !mm.MarkMockAsUsed(*beatMock("beat")) {
-		t.Fatal("precondition: the second read was not consumed")
-	}
-	if _, ok := state(mm).ReqBodyNoise["body.at"]; !ok {
-		t.Fatalf("a later clean read dropped the noise an earlier read learned: %v", state(mm).ReqBodyNoise)
-	}
-}
-
 // asStaged gives a matcher's copy the staged recording's clock reads, never
 // the ones the learn step learned on the copy, as it does noise and
 // variables.
@@ -812,7 +757,6 @@ func TestAStagedCopyHoldsTheRecordingsClockReadsNotTheCopys(t *testing.T) {
 // on its consume, as it carries noise and variables: the per-test tree's,
 // the pool's and the start-up tier's, without exact serving.
 func TestEveryDeleteDoorCarriesTheCopysClockReads(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	clocks := map[string]models.ClockOffset{"body.at": {Res: time.Millisecond}}
 	consumed := func(t *testing.T, mm *MockManager) map[string]models.ClockOffset {
 		t.Helper()
@@ -882,7 +826,6 @@ func TestEveryDeleteDoorCarriesTheCopysClockReads(t *testing.T) {
 // it when kept learning is overlaid onto the served copy (KeptLearning.Onto),
 // alongside any learned variables from the first cycle.
 func TestKeptLearningOntoPreservesDeclaredVariables(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	declAuth := models.MockVariable{
 		Recorded: "Bearer rec.jwt",
 		Use:      []string{"header.Authorization"},

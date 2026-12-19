@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -168,12 +167,7 @@ func psCase(recBody, liveBody string, recHeader, liveHeader map[string]string, s
 // eachSwitch runs a row with the proven switch off and on: the grammar is the
 // same under both.
 func eachSwitch(t *testing.T, row func(t *testing.T)) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			row(t)
-		})
-	}
+	row(t)
 }
 
 func psMatch(tc *models.TestCase, live *models.HTTPResp) bool {

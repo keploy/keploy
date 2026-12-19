@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -145,15 +144,10 @@ func TestAMongoMockOfAnotherShapeHasNoCorrelation(t *testing.T) {
 	}
 }
 
-// switchOff pins the proven switch off: these rows read correlations the way
-// the agent materializes them, which it does only with the switch off.
-func switchOff(t *testing.T) { t.Setenv(provenswitch.Env, "") }
-
 func claimServed(t *testing.T, liveReq string) (served, recorded *models.MongoOpMessage) {
 	t.Helper()
-	switchOff(t)
 	m := mongoMock(claimRequest(recKeyID), claimAnswer(recKeyID))
-	MaterializeCorrelations(zap.NewNop(), m)
+	materializeEchoForTest(zap.NewNop(), m)
 	if len(m.Spec.Correlations) != 1 {
 		t.Fatalf("materialized correlations = %+v, want one", m.Spec.Correlations)
 	}
@@ -181,7 +175,6 @@ func TestARecordedUpsertAnswersWithTheKeyTheLiveRequestWrote(t *testing.T) {
 // every place the recording wrote it, the answer is served as recorded, as it
 // was before correlations.
 func TestARecordedUpsertIsServedAsRecordedWhenTheLiveWriteDoesNotBind(t *testing.T) {
-	switchOff(t)
 	for name, live := range map[string]string{
 		"the same key":                  claimRequest(recKeyID),
 		"no key written":                strings.Replace(claimRequest(recKeyID), `"key_id":"`+recKeyID+`",`, "", 1),
@@ -196,7 +189,7 @@ func TestARecordedUpsertIsServedAsRecordedWhenTheLiveWriteDoesNotBind(t *testing
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := mongoMock(claimRequest(recKeyID), claimAnswer(recKeyID))
-			MaterializeCorrelations(zap.NewNop(), m)
+			materializeEchoForTest(zap.NewNop(), m)
 			recorded := m.Spec.MongoResponses[0].Message.(*models.MongoOpMessage)
 			sections := []string{mongoMsg(live)}
 			if live == "" {
@@ -212,12 +205,11 @@ func TestARecordedUpsertIsServedAsRecordedWhenTheLiveWriteDoesNotBind(t *testing
 // A recorded value written at two places binds only when the live request
 // writes one value at both.
 func TestARecordedValueWrittenTwiceBindsOnlyOneLiveValue(t *testing.T) {
-	switchOff(t)
 	two := func(a, b string) string {
 		return `{"findAndModify":"t","query":{"_id":"k"},"update":{"$set":{"key_id":"` + a + `","alias":"` + b + `"}},"upsert":true,"new":true}`
 	}
 	m := mongoMock(two(recKeyID, recKeyID), `{"value":{"key_id":"`+recKeyID+`"},"ok":1}`)
-	MaterializeCorrelations(zap.NewNop(), m)
+	materializeEchoForTest(zap.NewNop(), m)
 	if len(m.Spec.Correlations) != 2 {
 		t.Fatalf("correlations = %+v, want two", m.Spec.Correlations)
 	}
@@ -239,7 +231,6 @@ func TestARecordedValueWrittenTwiceBindsOnlyOneLiveValue(t *testing.T) {
 // Under the proven switch what a value looks like decides nothing: a Mongo
 // mock gets no correlation at ingest, and its answer is served as recorded.
 func TestAMongoEchoIsNotDetectedUnderTheProvenSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	m := mongoMock(claimRequest(recKeyID), claimAnswer(recKeyID))
 	MaterializeCorrelations(zap.NewNop(), m)
 	if len(m.Spec.Correlations) != 0 {
@@ -273,7 +264,6 @@ func TestAMongoSectionNotFramedAsABodyIsNotRead(t *testing.T) {
 // live request: here a document with text after it, whose document alone
 // would correlate.
 func TestAMongoSectionThatIsNotValidJSONIsNotRead(t *testing.T) {
-	switchOff(t)
 	if got := CorrelationsFromMock(zap.NewNop(), mongoMock(claimRequest(recKeyID)+` x`, claimAnswer(recKeyID))); len(got) != 0 {
 		t.Errorf("a request that is not JSON: correlations = %+v, want none", got)
 	}
@@ -289,9 +279,8 @@ func TestAMongoSectionThatIsNotValidJSONIsNotRead(t *testing.T) {
 // section's index and, inside it, the path of a place a write sets. A place
 // named any other way, and a filter's place, are served as recorded.
 func TestARecordedUpsertBindsOnlyAtAWrittenPlaceOfASection(t *testing.T) {
-	switchOff(t)
 	m := mongoMock(claimRequest(recKeyID), claimAnswer(recKeyID))
-	MaterializeCorrelations(zap.NewNop(), m)
+	materializeEchoForTest(zap.NewNop(), m)
 	if len(m.Spec.Correlations) != 1 {
 		t.Fatalf("correlations = %+v, want the claim's one", m.Spec.Correlations)
 	}
@@ -318,9 +307,8 @@ func TestARecordedUpsertBindsOnlyAtAWrittenPlaceOfASection(t *testing.T) {
 // with no recorded value, a place it cannot parse, a section the live
 // request does not have) leaves the answer as recorded.
 func TestARecordedUpsertIsServedAsRecordedForACorrelationItCannotPlace(t *testing.T) {
-	switchOff(t)
 	m := mongoMock(claimRequest(recKeyID), claimAnswer(recKeyID))
-	MaterializeCorrelations(zap.NewNop(), m)
+	materializeEchoForTest(zap.NewNop(), m)
 	recorded := m.Spec.MongoResponses[0].Message.(*models.MongoOpMessage)
 	live := []string{mongoMsg(claimRequest(liveKeyID))}
 	if len(m.Spec.Correlations) != 1 {
@@ -364,9 +352,8 @@ func writeTwice(keyID, alias string) string {
 // the place cannot be read. Each is checked with the refused place read both
 // before and after the place that binds.
 func TestARecordedValueRefusedAtOnePlaceIsNotBoundAtAnother(t *testing.T) {
-	switchOff(t)
 	m := mongoMock(writeTwice(recKeyID, `"`+recKeyID+`"`), `{"value":{"key_id":"`+recKeyID+`"},"ok":1}`)
-	MaterializeCorrelations(zap.NewNop(), m)
+	materializeEchoForTest(zap.NewNop(), m)
 	if len(m.Spec.Correlations) != 2 || m.Spec.Correlations[0].RequestPath != "section.0.update.$set.alias" {
 		t.Fatalf("correlations = %+v, want alias and key_id", m.Spec.Correlations)
 	}
@@ -402,13 +389,12 @@ func TestARecordedValueRefusedAtOnePlaceIsNotBoundAtAnother(t *testing.T) {
 // A minted key of each class binds: a hex token and a letters-and-digits
 // nonce are answered with the live key as a uuid is.
 func TestAMintedHexOrNonceKeyIsAnsweredWithTheLiveKey(t *testing.T) {
-	switchOff(t)
 	for class, keys := range map[string][2]string{
 		"hex":   {"0123456789abcdef0123", "fedcba9876543210fedc"},
 		"nonce": {"AbC123dEf456GhI789jKl0", "ZyX987wVu654TsR321qPo0"},
 	} {
 		m := mongoMock(claimRequest(keys[0]), claimAnswer(keys[0]))
-		MaterializeCorrelations(zap.NewNop(), m)
+		materializeEchoForTest(zap.NewNop(), m)
 		if len(m.Spec.Correlations) != 1 || m.Spec.Correlations[0].ValueClass != class {
 			t.Fatalf("%s: correlations = %+v, want one of class %s", class, m.Spec.Correlations, class)
 		}
@@ -607,11 +593,10 @@ func TestAKeyAnsweredInALaterSectionIsACorrelation(t *testing.T) {
 
 // A key answered in a later section is rendered there, not only found there.
 func TestAKeyAnsweredInALaterSectionIsRendered(t *testing.T) {
-	switchOff(t)
 	m := mongoMock(claimRequest(recKeyID), "")
 	recorded := &models.MongoOpMessage{Sections: []string{mongoMsg(`{"ok":1}`), mongoMsg(claimAnswer(recKeyID))}}
 	m.Spec.MongoResponses[0].Message = recorded
-	MaterializeCorrelations(zap.NewNop(), m)
+	materializeEchoForTest(zap.NewNop(), m)
 	served := RenderMongoEchoes(m.Spec.Correlations, []string{mongoMsg(claimRequest(liveKeyID))}, recorded)
 	if want := []string{mongoMsg(`{"ok":1}`), mongoMsg(claimAnswer(liveKeyID))}; !reflect.DeepEqual(served.Sections, want) {
 		t.Fatalf("served %q, want %q", served.Sections, want)
@@ -621,11 +606,10 @@ func TestAKeyAnsweredInALaterSectionIsRendered(t *testing.T) {
 // A key written in a later section of the request is named by that section's
 // index, and only the live request's same section binds it.
 func TestAKeyWrittenInALaterRequestSectionBindsOnlyThere(t *testing.T) {
-	switchOff(t)
 	first := mongoMsg(`{"ok":1}`)
 	m := mongoMock(claimRequest(recKeyID), claimAnswer(recKeyID))
 	m.Spec.MongoRequests[0].Message = &models.MongoOpMessage{Sections: []string{first, mongoMsg(claimRequest(recKeyID))}}
-	MaterializeCorrelations(zap.NewNop(), m)
+	materializeEchoForTest(zap.NewNop(), m)
 	if len(m.Spec.Correlations) != 1 || m.Spec.Correlations[0].RequestPath != "section.1.update.$set.key_id" {
 		t.Fatalf("correlations = %+v, want the key at section.1.update.$set.key_id", m.Spec.Correlations)
 	}
@@ -643,7 +627,6 @@ func TestAKeyWrittenInALaterRequestSectionBindsOnlyThere(t *testing.T) {
 // string or a key is not that value and stays, so the answer stays a document
 // the parser can encode; so does a section the detector does not read.
 func TestAnEchoIsRenderedOnlyWhereItIsAWholeStringScalar(t *testing.T) {
-	switchOff(t)
 	const rec, live = "234567890123456789e1", "abcdef0123456789abcd"
 	req := func(k string) string {
 		return `{"findAndModify":"t","query":{"_id":"k"},"update":{"$set":{"n":1234567890123456789e10,"k":"` + k + `"}},"new":true}`
@@ -655,7 +638,7 @@ func TestAnEchoIsRenderedOnlyWhereItIsAWholeStringScalar(t *testing.T) {
 	invalid := mongoMsg(`{"k":"` + rec + `"`)
 	m := mongoMock(req(rec), "")
 	m.Spec.MongoResponses[0].Message = &models.MongoOpMessage{Sections: []string{mongoMsg(answer(rec)), unframed, invalid}}
-	MaterializeCorrelations(zap.NewNop(), m)
+	materializeEchoForTest(zap.NewNop(), m)
 	if len(m.Spec.Correlations) != 1 {
 		t.Fatalf("correlations = %+v, want one", m.Spec.Correlations)
 	}
@@ -676,7 +659,6 @@ func TestAnEchoIsRenderedOnlyWhereItIsAWholeStringScalar(t *testing.T) {
 // these 2,000 places would cost 64 MB each time. Its answer is still rendered
 // at every place, and a place that writes another live value still refuses it.
 func TestAValueWrittenAndAnsweredAtManyPlacesIsListedOnce(t *testing.T) {
-	switchOff(t)
 	const n = 2000
 	fields := func(k string) string {
 		var b strings.Builder
@@ -776,7 +758,6 @@ func TestAMockKeepsNoMoreThanTheBound(t *testing.T) {
 	if raceDetector {
 		t.Skip("allocation bounds do not hold under the race detector")
 	}
-	switchOff(t)
 	key := func(int) string { return recKeyID }
 	array := func(name string, n int) string {
 		return `{"value":{"_id":"k","key_id":"` + recKeyID + `","` + name + `":[` + strings.TrimSuffix(strings.Repeat(`"`+recKeyID+`",`, n), ",") + `]},"ok":1}`
@@ -827,7 +808,6 @@ func TestAMockKeepsNoMoreThanTheBound(t *testing.T) {
 // live request writes there otherwise. It says so in one line, and it is served
 // as recorded, as if it echoed nothing.
 func TestAMockOverTheBoundIsServedAsRecordedAndSaysSoOnce(t *testing.T) {
-	switchOff(t)
 	const n = 400
 	name := strings.Repeat("n", 32<<10) // 400 places under it cost 13 MB: one side fits, two do not
 	keys, live := keyFields(n, mintedKey), keyFields(n, func(i int) string { return mintedKey(i + n) })
@@ -842,7 +822,7 @@ func TestAMockOverTheBoundIsServedAsRecordedAndSaysSoOnce(t *testing.T) {
 			answerUnder("a", `"b":"`+recKeyID+`"`)),
 	} {
 		core, logs := observer.New(zap.WarnLevel)
-		MaterializeCorrelations(zap.New(core), m)
+		materializeEchoForTest(zap.New(core), m)
 		if len(m.Spec.Correlations) != 0 {
 			t.Errorf("%s: %d correlations, want none", desc, len(m.Spec.Correlations))
 		}
@@ -863,7 +843,6 @@ func TestAMockOverTheBoundIsServedAsRecordedAndSaysSoOnce(t *testing.T) {
 // besides its path, up to its last byte: a mock that spends all of it keeps its
 // correlations, and one byte more loses them all.
 func TestTheBoundFallsBetweenTwoBytes(t *testing.T) {
-	switchOff(t)
 	name := strings.Repeat("n", 4<<10)
 	written := len("update.$set."+name+".00000000") + mongoPlaceCost
 	answered := len("value.") + mongoPlaceCost
@@ -913,7 +892,6 @@ func correlateMeasured(req, resp string) (corrs int, kept int64, lines int) {
 // booleans or nulls), under long names or at many places, keeps its
 // correlation and logs nothing.
 func TestPlainWrittenValuesAreNotChargedToTheBound(t *testing.T) {
-	switchOff(t)
 	name := strings.Repeat("n", 32<<10)
 	for _, lit := range []string{`"ACTIVE"`, "7", "true", "null", "1.5e3"} {
 		var plain []string
@@ -945,7 +923,6 @@ func TestShortPlacesAtTheBoundKeepUnderTheCeiling(t *testing.T) {
 	if raceDetector {
 		t.Skip("allocation bounds do not hold under the race detector")
 	}
-	switchOff(t)
 	key := func(int) string { return recKeyID }
 	build := func(n int) (string, string) {
 		return setUnder("a", keyFields(n, key)), answerUnder("a", keyFields(n, key))
@@ -983,7 +960,6 @@ func TestOneValueAtTheWorstRoundingKeepsUnderTheCeiling(t *testing.T) {
 	if raceDetector {
 		t.Skip("allocation bounds do not hold under the race detector")
 	}
-	switchOff(t)
 	name := strings.Repeat("n", 32769-len("section.0.update.$set.")-len(".00000000"))
 	key := func(int) string { return recKeyID }
 	build := func(n int) (string, string) {
@@ -1012,5 +988,14 @@ func TestOneValueAtTheWorstRoundingKeepsUnderTheCeiling(t *testing.T) {
 	}
 	if c, _, lines := correlateMeasured(build(lo + 1)); c != 0 || lines != 1 {
 		t.Fatalf("one value at %d places under a path of 32,769 bytes: corrs=%d lines=%d, want 0 and 1", lo+1, c, lines)
+	}
+}
+
+func materializeEchoForTest(logger *zap.Logger, m *models.Mock) {
+	if m == nil || len(m.Spec.Correlations) > 0 {
+		return
+	}
+	if c := CorrelationsFromMock(logger, m); len(c) > 0 {
+		m.Spec.Correlations = c
 	}
 }

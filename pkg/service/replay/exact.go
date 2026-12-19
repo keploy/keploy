@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -361,7 +360,7 @@ func (p *exactPlan) unansweredWorkerOf(consumed map[string]models.MockState, sto
 // exactServing reports whether this replay serves each test case exactly
 // its own mocks: under the proven switch, with an agent to serve them.
 func (r *Replayer) exactServing() bool {
-	return provenswitch.On() && r.instrument && !r.noAgent
+	return r.instrument && !r.noAgent
 }
 
 // provenMappings reads what each test case of testSetID owns, under the
@@ -437,7 +436,7 @@ func (r *Replayer) s12Serves(testSetID string, recordedWith []string) bool {
 	if S12Serving() {
 		return true
 	}
-	r.logger.Info("this test set was recorded under proven routing (mappings.yaml recordedWith: "+models.RecordedWithS12Routing+"), which this keploy does not enable: its worker scope and pool are served as a set recorded without proven routing, every recorded background call answered exactly and required by the set's end ("+provenswitch.Env+"=1)",
+	r.logger.Info("this test set was recorded under proven routing (mappings.yaml recordedWith: "+models.RecordedWithS12Routing+"), which this keploy does not enable: its worker scope and pool are served as a set recorded without proven routing, every recorded background call answered exactly and required by the set's end",
 		zap.String("testSetID", testSetID),
 		zap.String("next_step", "replay it with the keploy build that recorded it (keploy enterprise), whose judging proven routing rests on"))
 	return false
@@ -453,13 +452,13 @@ func (r *Replayer) s12Serves(testSetID string, recordedWith []string) bool {
 // from its recording is refused; and how to correct it: record the set again
 // so that they are.
 func (r *Replayer) sayRecordedWithoutRouting(testSetID string, recordedWith []string) {
-	fix := "record the test set again with " + provenswitch.Env + "=1"
+	fix := "record the test set again"
 	next := fix + ", without --sync and with mapping on: that recording learns its varying fields, routes its background calls and marks its mappings.yaml recordedWith: " + models.RecordedWithS12Routing
 	if !S12Serving() {
 		fix += " using keploy enterprise"
 		next = fix + ", whose judging learns a set's varying fields and routes its background calls: this keploy build marks no set it records"
 	}
-	r.logger.Info("this test set was recorded without proven routing (its mappings.yaml does not carry recordedWith: "+models.RecordedWithS12Routing+"): under "+provenswitch.Env+"=1 its calls are matched exactly, every recorded background call required by the set's end, and its varying fields (those that vary between runs) were never learned, so a call whose value of one differs from its recording is refused; to correct it, "+fix+" to learn them",
+	r.logger.Info("this test set was recorded without proven routing (its mappings.yaml does not carry recordedWith: "+models.RecordedWithS12Routing+"): its calls are matched exactly, every recorded background call required by the set's end, and its varying fields (those that vary between runs) were never learned, so a call whose value of one differs from its recording is refused; to correct it, "+fix+" to learn them",
 		zap.String("testSetID", testSetID),
 		zap.Strings("recordedWith", recordedWith),
 		zap.String("next_step", next))
@@ -483,10 +482,10 @@ func (r *Replayer) confirmBackground(asked string) {
 		return
 	}
 	r.exact.background = false
-	r.logger.Warn("keploy's agent does not serve this test set by the proven routing it was recorded under: the set is judged as one recorded without proven routing, every recorded background call answered exactly and required by its end ("+provenswitch.Env+"=1)",
+	r.logger.Warn("keploy's agent does not serve this test set by the proven routing it was recorded under: the set is judged as one recorded without proven routing, every recorded background call answered exactly and required by its end",
 		zap.String("asked", asked),
 		zap.String("served", served),
-		zap.String("next_step", "run the keploy agent of this keploy build, with "+provenswitch.Env+"=1"))
+		zap.String("next_step", "run the keploy agent of this keploy build"))
 }
 
 // returnStaleMoves gives each drift move whose owner this run runs back to
@@ -642,7 +641,7 @@ func (r *Replayer) logReturnedMoves(testSetID string, returned map[string]string
 			cause = "this keploy build reads no verdicts.yaml (it has no judging: keploy enterprise's does), so it runs every test, " + owner + " among them"
 			next = "replay the test set with the keploy build that recorded and judged it, which skips " + owner + " while its quarantine applies; or record it again"
 		}
-		r.logger.Warn("a recording record's judging moved to the test set's background is its test's own again: the move rested on "+owner+"'s quarantine (keploy/unseparable_write), and this run runs "+owner+", so that quarantine no longer applies ("+provenswitch.Env+"=1)",
+		r.logger.Warn("a recording record's judging moved to the test set's background is its test's own again: the move rested on "+owner+"'s quarantine (keploy/unseparable_write), and this run runs "+owner+", so that quarantine no longer applies",
 			zap.String("testSetID", testSetID),
 			zap.String("mock", n),
 			zap.String("owner", owner),
@@ -728,20 +727,20 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 			atStop++
 		}
 	}
-	r.logger.Info("under KEPLOY_PROVEN each test case of this test set owns the calls recorded inside its own window, as keploy record maps a recording made under the switch",
+	r.logger.Info("each test case of this test set owns the calls recorded inside its own window, as keploy record maps it",
 		zap.String("testSetID", testSetID),
 		zap.String("reason", why),
 		zap.Int("numTests", len(out)),
 		zap.Int("ownedMocks", mapped),
 		zap.Int("workerMocks", len(derived.Worker)),
 		zap.Int("workerMocksAfterTheLastTest", atStop),
-		zap.String("next_step", "record the test set again under KEPLOY_PROVEN for a mappings.yaml keploy record writes"))
+		zap.String("next_step", "record the test set again for a mappings.yaml keploy record writes"))
 	if n := len(derived.Concurrent); n > 0 {
 		r.logger.Warn("some tests of this test set were recorded while another test's request was still open: a call recorded while two tests were open is owned by the test whose request came first, which may not be the test that made it",
 			zap.String("testSetID", testSetID),
 			zap.Int("count", n),
 			zap.Strings("tests", derived.Concurrent[:min(n, 20)]),
-			zap.String("next_step", "if one of these tests fails with a call it did not make or a call no recorded mock answered, record the test set again under KEPLOY_PROVEN, one request at a time"))
+			zap.String("next_step", "if one of these tests fails with a call it did not make or a call no recorded mock answered, record the test set again, one request at a time"))
 	}
 	return out, derived.Worker, concurrencyOf(derived.Groups, out, nil)
 }
@@ -1165,11 +1164,8 @@ func (r *Replayer) statefulMocksDisabled() bool {
 	if !r.config.Test.DisableStatefulMocks {
 		return false
 	}
-	if provenswitch.On() {
-		r.noteIgnored("disableStatefulMocks", "a test's own mocks answer once each, in recorded order")
-		return false
-	}
-	return true
+	r.noteIgnored("disableStatefulMocks", "a test's own mocks answer once each, in recorded order")
+	return false
 }
 
 // removeUnusedMocks is test.removeUnusedMocks, ignored under the switch: a
@@ -1179,11 +1175,8 @@ func (r *Replayer) removeUnusedMocks() bool {
 	if !r.config.Test.RemoveUnusedMocks {
 		return false
 	}
-	if provenswitch.On() {
-		r.noteIgnored("removeUnusedMocks (--remove-unused-mocks)", "a passing test leaves none of its mocks unconsumed, and the pool's are other runs' too")
-		return false
-	}
-	return true
+	r.noteIgnored("removeUnusedMocks (--remove-unused-mocks)", "a passing test leaves none of its mocks unconsumed, and the pool's are other runs' too")
+	return false
 }
 
 // noteIgnored says once per run that setting does not apply under the switch.
@@ -1191,7 +1184,7 @@ func (r *Replayer) noteIgnored(setting, why string) {
 	if _, said := r.ignoredSaid.LoadOrStore(setting, true); said {
 		return
 	}
-	r.logger.Warn(setting+" is ignored under KEPLOY_PROVEN: "+why,
+	r.logger.Warn(setting+" is ignored: "+why,
 		zap.String("next_step", "remove it from the configuration or the command line"))
 }
 
@@ -1202,7 +1195,7 @@ func (r *Replayer) noteOwnsNothing(testSetID string) {
 	if r.exact == nil || r.exact.ownsTestMocks {
 		return
 	}
-	r.logger.Warn("under KEPLOY_PROVEN no test case of this test set owns a recorded call: its mappings.yaml, or with none its test windows, list no data-plane mock the agent holds, so every call a test case makes to a dependency misses",
+	r.logger.Warn("no test case of this test set owns a recorded call: its mappings.yaml, or with none its test windows, list no data-plane mock the agent holds, so every call a test case makes to a dependency misses",
 		zap.String("testSetID", testSetID),
 		zap.String("next_step", "record the test set again with this keploy (keploy record writes mappings.yaml)"))
 }
@@ -1272,7 +1265,7 @@ func (r *Replayer) awaitWorkerScope(ctx context.Context, plan *exactPlan, consum
 	if len(missing) == 0 {
 		return nil, nil
 	}
-	r.logger.Info("waiting for the test set's worker scope: the calls the application makes on its own that no test owns, which its recording made by the set's end ("+provenswitch.Env+"=1)",
+	r.logger.Info("waiting for the test set's worker scope: the calls the application makes on its own that no test owns, which its recording made by the set's end",
 		zap.Int("calls", len(missing)), zap.Strings("mocks", missing[:min(len(missing), 20)]))
 	next, stop := workerWake(ctx)
 	defer stop()

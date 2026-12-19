@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/internal/logleak"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -56,7 +55,6 @@ func record3(t *testing.T, instr Instrumentation) (*captureWatch, bool, *observe
 // Under the proven switch the test case being recorded at a loss and every
 // later one are named, and the recording fails; the one before is not.
 func TestARecordingThatLostACaptureNamesTheTestCasesFromTheLossOn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	instr := &countingInstr{answers: []models.CaptureLosses{pid(1), pid(1), pid(4)}}
 	w, failed, logs := record3(t, instr)
 	if !failed || w.String() != "tainted=[test-2,test-3] unverified=[]" {
@@ -75,7 +73,6 @@ func TestARecordingThatLostACaptureNamesTheTestCasesFromTheLossOn(t *testing.T) 
 // happened in, not a taint of every later one: only the test cases recorded
 // while one happened are named. It named every test case from the first on.
 func TestARecordingNamesOnlyTheTestCasesATLSRejectionHappenedIn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	tls := func(n uint64) models.CaptureLosses {
 		return models.CaptureLosses{{Kind: models.CaptureLossTLSAbort, Count: n, What: "to 10.0.0.1:443"}}
 	}
@@ -91,7 +88,6 @@ func TestARecordingNamesOnlyTheTestCasesATLSRejectionHappenedIn(t *testing.T) {
 // tainted test case's own: test-1's failed handshake is still why the
 // recording is incomplete when test-3 is named for a PID-map refusal.
 func TestARecordingsReasonNamesEveryLossNotOnlyTheLast(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	tls := models.CaptureLoss{Kind: models.CaptureLossTLSAbort, Count: 1, What: "to 10.0.0.1:443", HostsListed: true}
 	both := models.CaptureLosses{pid(1)[0], tls}
 	instr := &countingInstr{answers: []models.CaptureLosses{nil, {tls}, {tls}, both}}
@@ -112,7 +108,6 @@ func TestARecordingsReasonNamesEveryLossNotOnlyTheLast(t *testing.T) {
 // already saw: two test cases' own failed handshakes are both charged, so
 // nothing is left over for "after the last test case".
 func TestARecordingsFinalReadCountsEachTestCasesOwnHandshakes(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	tls := func(n uint64) models.CaptureLosses {
 		return models.CaptureLosses{{Kind: models.CaptureLossTLSAbort, Count: n, What: "to 10.0.0.1:443"}}
 	}
@@ -136,7 +131,6 @@ func TestARecordingsFinalReadCountsEachTestCasesOwnHandshakes(t *testing.T) {
 // case it happened in, never a failure, and a later test case is not named
 // for it; one after the last test case is said too, charged to none.
 func TestARecordingSaysAnAbandonedHandshakeAndKeepsIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ab := func(n uint64) models.CaptureLosses {
 		return models.CaptureLosses{{Kind: models.CaptureLossTLSAbandoned, Count: n, What: "to 10.0.0.1:443"}}
 	}
@@ -170,7 +164,6 @@ func TestARecordingSaysAnAbandonedHandshakeAndKeepsIt(t *testing.T) {
 // some sent after the last test case is said too, charged to none, as such,
 // and not as an abandoned TLS handshake.
 func TestARecordingSaysAServerFirstProtocolItPassedThrough(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	sf := func(n uint64) models.CaptureLosses {
 		return models.CaptureLosses{{Kind: models.CaptureLossServerFirst, Count: n, What: "to 10.0.0.9:25"}}
 	}
@@ -198,7 +191,6 @@ func TestARecordingSaysAServerFirstProtocolItPassedThrough(t *testing.T) {
 }
 
 func TestARecordingWhoseCountCannotBeReadIsNotVerified(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name  string
 		instr *countingInstr
@@ -220,7 +212,6 @@ func TestARecordingWhoseCountCannotBeReadIsNotVerified(t *testing.T) {
 }
 
 func TestARecordingThatLostNothingPasses(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	// Refusals of either map from before capture began: a process outside
 	// the application refused an exclusion lives on, but one an earlier
 	// recording of this agent counted is not this one's.
@@ -233,49 +224,10 @@ func TestARecordingThatLostNothingPasses(t *testing.T) {
 	}
 }
 
-// With the switch off nothing fails: clean runs log nothing, and judged
-// capture losses (such as failed TLS handshakes or PID-map refusals) emit a
-// WARN at finish without failing the recording; with an agent that cannot
-// count, nothing fails.
-func TestTheCaptureWatchIsOffWithoutTheSwitchOrACount(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	clean := &countingInstr{answers: []models.CaptureLosses{nil, nil}}
-	core, logs := observer.New(zapcore.WarnLevel)
-	w := watchCaptureLosses(context.Background(), zap.New(core), clean)
-	for _, n := range []string{"test-1", "test-2", "test-3"} {
-		w.afterTestCase(context.Background(), n)
-		settle(w) // each read made before the next test case is saved
-	}
-	if failed := w.finish("test-set-0", false); failed || logs.Len() != 0 || clean.reads != 4 {
-		t.Fatalf("switch off clean: failed %v, logged %v, after %d reads; want no failure, no WARN, and 4 reads", failed, logs.All(), clean.reads)
-	}
-	off := &countingInstr{answers: []models.CaptureLosses{nil, pid(9)}}
-	core, logs = observer.New(zapcore.WarnLevel)
-	w = watchCaptureLosses(context.Background(), zap.New(core), off)
-	for _, n := range []string{"test-1", "test-2", "test-3"} {
-		w.afterTestCase(context.Background(), n)
-		settle(w) // each read made before the next test case is saved
-	}
-	if failed := w.finish("test-set-0", false); failed || logs.Len() != 1 || off.reads != 4 ||
-		fmt.Sprint(logs.All()[0].ContextMap()["kinds"]) != "[pid_map_refused]" || logs.All()[0].ContextMap()["count"] != uint64(9) {
-		t.Fatalf("switch off with PID map loss: failed %v, logged %v, after %d reads; want no failure, one WARN for pid_map_refused count 9, and 4 reads", failed, logs.All(), off.reads)
-	}
-	t.Setenv(provenswitch.Env, "1")
-	unsupported := &countingInstr{answers: []models.CaptureLosses{nil}, errAt: map[int]error{1: models.ErrCaptureLossesUnsupported}}
-	if _, failed, _ := record3(t, unsupported); failed || unsupported.reads != 1 {
-		t.Fatalf("an agent that cannot count: failed %v after %d reads; want one read and no failure", failed, unsupported.reads)
-	}
-	type plain struct{ Instrumentation }
-	if _, failed, _ := record3(t, plain{}); failed {
-		t.Fatal("an instrumentation without the count failed the recording")
-	}
-}
-
 // Decision 20: test cases recorded while or after the application called what
 // keploy cannot capture at all (a Unix socket) are named at WARN; the
 // recording does not fail for it.
 func TestARecordingThatCalledWhatKeployCannotCaptureWarnsAndDoesNotFail(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	db := models.CaptureLosses{{Kind: models.CaptureLossUnixSocket, Count: 1, What: "/var/run/postgresql/.s.PGSQL.5432"}}
 	core, logs := observer.New(zapcore.WarnLevel)
 	w := watchCaptureLosses(context.Background(), zap.New(core), &countingInstr{answers: []models.CaptureLosses{nil, nil, db}})
@@ -326,7 +278,6 @@ func (w *watchingInstr) WatchAgentInstance() models.AgentInstanceWatch {
 // verified, and fails. One process answering for all of it passes, and the
 // watch is begun once and ended.
 func TestARecordingWhoseAgentWasStartedAgainIsNotVerified(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, replaced := range []bool{false, true} {
 		t.Run(fmt.Sprintf("replaced=%v", replaced), func(t *testing.T) {
 			instr := &watchingInstr{countingInstr: &countingInstr{answers: []models.CaptureLosses{nil}}, watch: &fakeAgentWatch{replaced: replaced}}
@@ -342,12 +293,6 @@ func TestARecordingWhoseAgentWasStartedAgainIsNotVerified(t *testing.T) {
 			}
 		})
 	}
-	// With the switch off nothing is watched.
-	t.Setenv(provenswitch.Env, "")
-	off := &watchingInstr{countingInstr: &countingInstr{answers: []models.CaptureLosses{nil}}, watch: &fakeAgentWatch{replaced: true}}
-	if _, failed, _ := record3(t, off); failed || off.watched != 0 {
-		t.Fatalf("switch off: failed %v, watched %d time(s); want neither", failed, off.watched)
-	}
 }
 
 // A mock stamped after its test case was checked (its hold let the test case
@@ -358,7 +303,6 @@ func TestARecordingWhoseAgentWasStartedAgainIsNotVerified(t *testing.T) {
 // after test-1's check), and a marked mock no test case holds is said apart.
 // Nothing fails the recording.
 func TestARecordingChargesAContainerTheDaemonDidNotAnswerToItsMocksOwnTestCase(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	unread := func(n uint64) models.CaptureLosses {
 		return models.CaptureLosses{{Kind: models.CaptureLossContainerUnread, Count: n, What: "container pg (postgres:16)"}}
 	}
@@ -402,7 +346,6 @@ func TestARecordingChargesAContainerTheDaemonDidNotAnswerToItsMocksOwnTestCase(t
 // last test case is said as that, charged to no test case, never as an
 // abandoned TLS handshake with its CA remedy.
 func TestARecordingSaysAKernelSkipAfterItsLastTestCase(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	sk := func(n uint64) models.CaptureLosses {
 		return models.CaptureLosses{{Kind: models.CaptureLossKernelSkipCall, Count: n, What: "keploy_tcp_recvmsg_exit"}}
 	}
@@ -429,7 +372,6 @@ func TestARecordingSaysAKernelSkipAfterItsLastTestCase(t *testing.T) {
 // On a kernel without the count (5.10) the same recording ends the same,
 // without the WARN.
 func TestARecordingSaysAKernelSkipAsEvidence(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	sk := func(n uint64) models.CaptureLosses {
 		return models.CaptureLosses{{Kind: models.CaptureLossKernelSkip, Count: n, What: "keploy_tcp_connect"}}
 	}
@@ -472,7 +414,6 @@ func judgeLater(t *testing.T) *[]RecordedLosses {
 // loss is said at WARN, never ERROR, and handed over as evidence on the test
 // case whose window it fell in. That pass keeps the test cases that replay.
 func TestARecordJudgedLaterKeepsItsLossesAsEvidence(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	got := judgeLater(t)
 	// Test case 2 loses a call; test case 3 is recorded after it (a taint,
 	// so 3 carries it too).
@@ -511,7 +452,6 @@ func TestARecordJudgedLaterKeepsItsLossesAsEvidence(t *testing.T) {
 // destination neither captured nor relayed, are the set's: handed over, and
 // failing the set if the later pass judges none of it.
 func TestARecordJudgedLaterHandsOverWhatNoTestCaseHolds(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	got := judgeLater(t)
 	instr := &countingInstr{answers: []models.CaptureLosses{nil, nil, pid(2)}}
 	w := watchCaptureLosses(context.Background(), zap.NewNop(), instr)
@@ -530,7 +470,6 @@ func TestARecordJudgedLaterHandsOverWhatNoTestCaseHolds(t *testing.T) {
 // record judges its own losses as it always did: the recording fails, and
 // mock.real connections neither captured nor relayed fail it too.
 func TestARecordNoPassJudgesFailsOnItsLosses(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	undo := JudgeLossesLater(func(RecordedLosses) { t.Fatal("handed over with the pass undone") })
 	undo()
 	instr := &countingInstr{answers: []models.CaptureLosses{nil, pid(1), pid(1)}}
@@ -546,40 +485,6 @@ func TestARecordNoPassJudgesFailsOnItsLosses(t *testing.T) {
 	}
 }
 
-// With the switch off only the CA WARN runs, as without a later pass,
-// judged later or not: nothing fails, nothing is handed over, and the WARN
-// is said the same.
-func TestARecordWithTheSwitchOffIsAsBefore(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	got := judgeLater(t)
-	w := watchCaptureLosses(context.Background(), zap.NewNop(), &countingInstr{answers: []models.CaptureLosses{pid(1)}})
-	w.afterTestCase(context.Background(), "test-1")
-	if w.finish("test-set-0", false) || len(*got) != 0 {
-		t.Fatalf("with the switch off: failed or handed over %v", *got)
-	}
-	said := func() string {
-		instr := &countingInstr{answers: []models.CaptureLosses{nil, tlsFailed(1, "to api.example:443"), tlsFailed(2, "to pay.example:443")}}
-		failed, logs := recordOff(t, instr, "test-1")
-		if failed {
-			t.Fatal("the recording failed with the switch off")
-		}
-		var lines []string
-		for _, e := range logs.All() {
-			lines = append(lines, e.Level.String()+" "+e.Message+" "+fmt.Sprint(e.ContextMap()))
-		}
-		return strings.Join(lines, "\n")
-	}
-	later := said()
-	if !strings.Contains(later, caWarn) || len(*got) != 0 {
-		t.Fatalf("judged later, switch off: said %q, handed %v; want the CA WARN, nothing handed", later, *got)
-	}
-	undo := JudgeLossesLater(func(RecordedLosses) {})
-	undo()
-	if alone := said(); alone != later {
-		t.Fatalf("the CA WARN judged later %q, without a later pass %q: want them the same", later, alone)
-	}
-}
-
 // Where a later pass judges the test cases, what fails nothing either way is
 // said exactly as without it, each at WARN with its remedy: a test case
 // recorded while a TLS client abandoned its handshake, a handshake abandoned
@@ -587,7 +492,6 @@ func TestARecordWithTheSwitchOffIsAsBefore(t *testing.T) {
 // it, a run of a call program the kernel skipped after it, and a mock whose
 // container the Docker daemon did not name that no test case holds.
 func TestARecordJudgedLaterSaysWhatFailsNothingAsBefore(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	abandoned := func(n uint64) models.CaptureLosses {
 		return models.CaptureLosses{{Kind: models.CaptureLossTLSAbandoned, Count: n, What: "to db:5432"}}
 	}
@@ -623,7 +527,6 @@ func TestARecordJudgedLaterSaysWhatFailsNothingAsBefore(t *testing.T) {
 // A loss that taints every later test case is in each of them, counted from
 // the set's start: the account says it once, not once per test case.
 func TestARecordedLossThatTaintsLaterTestCasesIsCountedOnce(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	got := judgeLater(t)
 	w := watchCaptureLosses(context.Background(), zap.NewNop(), &countingInstr{answers: []models.CaptureLosses{nil, nil, pid(1), pid(1), pid(1)}})
 	for _, n := range []string{"test-1", "test-2", "test-3"} {
@@ -667,7 +570,6 @@ func TestWhatFailsARecordingJudgedOnItsOwn(t *testing.T) {
 // Handed to a later pass, an agent started again while it recorded is what
 // could not be verified, and the watch of it ends as it does without one.
 func TestARecordJudgedLaterHandsOverAnAgentStartedAgain(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	got := judgeLater(t)
 	instr := &watchingInstr{countingInstr: &countingInstr{answers: []models.CaptureLosses{nil}}, watch: &fakeAgentWatch{replaced: true}}
 	core, logs := observer.New(zapcore.ErrorLevel)
@@ -691,7 +593,6 @@ func TestARecordJudgedLaterHandsOverAnAgentStartedAgain(t *testing.T) {
 // mock.real connections neither captured nor relayed, which the later pass
 // takes too: the recording fails on neither.
 func TestARecordJudgedLaterWithAnAgentThatCannotCount(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	got := judgeLater(t)
 	unsupported := &countingInstr{errAt: map[int]error{1: models.ErrCaptureLossesUnsupported}, answers: []models.CaptureLosses{nil}}
 	w := watchCaptureLosses(context.Background(), zap.NewNop(), unsupported)
@@ -707,7 +608,6 @@ func TestARecordJudgedLaterWithAnAgentThatCannotCount(t *testing.T) {
 // incomplete all the same (the session's telemetry says so); one with
 // nothing that would fail it is neither.
 func TestARecordJudgedLaterIsIncompleteNotFailed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	judgeLater(t)
 	w := watchCaptureLosses(context.Background(), zap.NewNop(), &countingInstr{answers: []models.CaptureLosses{nil, pid(1)}})
 	w.afterTestCase(context.Background(), "test-1")
@@ -726,7 +626,6 @@ func TestARecordJudgedLaterIsIncompleteNotFailed(t *testing.T) {
 // A failed read of the mock.real connections is handed over as that, not as
 // connections lost, and fails the recording judged on its own.
 func TestARecordHandsOverAFailedReadOfMockReal(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	unread := "keploy could not read from its agent which mock.real connections it could not capture: agent gone"
 	w := watchCaptureLosses(context.Background(), zap.NewNop(), &countingInstr{answers: []models.CaptureLosses{nil}})
 	if fail, _ := w.finishRun("test-set-0", false, unread); !fail {
@@ -746,7 +645,6 @@ func TestARecordHandsOverAFailedReadOfMockReal(t *testing.T) {
 // the test cases it covers, never as what fails a recording: the pass keeps
 // a test case that replays, and names the skip on one that does not.
 func TestARecordJudgedLaterHandsOverAKernelSkipAsEvidence(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	got := judgeLater(t)
 	sk := models.CaptureLosses{{Kind: models.CaptureLossKernelSkip, Count: 3, What: "keploy_tcp_connect"}}
 	w := watchCaptureLosses(context.Background(), zap.NewNop(), &countingInstr{answers: []models.CaptureLosses{nil, nil, sk, sk, sk}})
@@ -779,7 +677,6 @@ func TestARecordJudgedLaterHandsOverAKernelSkipAsEvidence(t *testing.T) {
 // tag, an address whole. Their reason quoted the What whole, at ERROR and
 // WARN. The loss's text names it whole beside the same tag.
 func TestARecordingsLossLinesNameNoHost(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	host := strings.ToLower(logleak.Canary) + ".tenant.example"
 	agent := models.NewLogKeySession()
 	jw := agent.LossText().Say("to ").Host(host + ":443").Say(": the client does not trust keploy's CA")
@@ -828,7 +725,6 @@ func (f *finalFlagInstr) GetCaptureLosses(ctx context.Context) (models.CaptureLo
 }
 
 func TestCaptureWatchMarksOnlyFinalReadAsFinal(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	instr := &finalFlagInstr{}
 	w := watchCaptureLosses(context.Background(), zap.NewNop(), instr)
 	w.afterTestCase(context.Background(), "test-1")

@@ -2,7 +2,6 @@ package replay
 
 import (
 	matcherUtils "go.keploy.io/server/v3/pkg/matcher"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // strictFailure is the veto of the OBSOLETE demotion: a test whose response
@@ -11,7 +10,7 @@ import (
 // on under the proven switch, where a response that differs fails its test
 // whatever the mocks did.
 func (r *Replayer) strictFailure() bool {
-	return r.config.Test.StrictFailure || provenswitch.On()
+	return r.config.Test.StrictFailure || true
 }
 
 // additiveAutoPassOff reports whether a response that only gained fields is
@@ -19,7 +18,7 @@ func (r *Replayer) strictFailure() bool {
 // auto-replay, which replays the very build it recorded, and under the proven
 // switch, which asserts every response field.
 func (r *Replayer) additiveAutoPassOff() bool {
-	return r.config.Test.AutoReplay || provenswitch.On()
+	return r.config.Test.AutoReplay || true
 }
 
 // responseIgnoreOrdering is the ignoreOrdering the response comparison runs

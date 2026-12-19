@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -170,9 +169,6 @@ func TestLearnElsewhereIsOffOutsideTheLearnStep(t *testing.T) {
 	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
 	mm.ServeExactTest("T1", []*models.Mock{ms["own"]})
 	equalNames(t, "precondition: the candidates once the set's background is named", mm.LearnElsewhereCandidates(models.HTTP, nil), "other")
-	t.Setenv(provenswitch.Env, "")
-	mm.SetPairing(true)
-	off("the switch off")
 	if got := mm.LearnedElsewhere(); len(got) != 0 {
 		t.Fatalf("learning kept outside the learn step: %v", learnedNames(got))
 	}
@@ -384,7 +380,6 @@ func TestAPollBetweenTestsTeachesAnIdleAnswerNoCallConsumed(t *testing.T) {
 // names none: keploy no longer knows its window, so whatever undoes a
 // window's learning reads it as any window's.
 func TestLearnElsewhereNamesTheWindowThatTaughtIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ms := map[string]*models.Mock{"own": httpCall("own", 0, "/own")}
 	all := []*models.Mock{ms["own"]}
 	for i, name := range []string{"o1", "o2", "o3", "o4"} {

@@ -16,7 +16,6 @@ import (
 	keployPkg "go.keploy.io/server/v3/pkg"
 	httpMatcher "go.keploy.io/server/v3/pkg/matcher/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )
@@ -436,7 +435,6 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 		outOpts.MongoPassword = r.config.Test.MongoPassword
 		outOpts.SQLDelay = time.Duration(r.config.Test.Delay) * time.Second
 		outOpts.DisableAutoHeaderNoise = r.config.Test.DisableAutoHeaderNoise
-		outOpts.MockNoiseDetection = r.config.Test.NoiseDetection()
 		outOpts.MockNoiseStrict = r.config.Test.NoiseStrict()
 		outOpts.DisableStatefulMocks = r.config.Test.DisableStatefulMocks
 		outOpts.DisableMockCorrelation = r.config.Test.DisableMockCorrelation
@@ -565,9 +563,6 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 	}
 
 	if err := r.instrumentation.MakeAgentReadyForDockerCompose(gCtx); err != nil {
-		if errors.Is(err, provenswitch.ErrAgentSwitch) {
-			return nil, err
-		}
 		r.logger.Debug("failed to mark agent ready", zap.Error(err))
 	}
 
@@ -682,7 +677,7 @@ func (r *Runner) workerRuleNames(ctx context.Context, testSetID string) []string
 // disabled, and none from a store that cannot read the whole mapping or on read
 // error (which costs those mocks, not the run).
 func (r *Runner) workerScopeNames(ctx context.Context, testSetID string) (workerRule, curated []string) {
-	if r.mappingDB == nil || provenswitch.On() || (r.config != nil && r.config.DisableMapping) {
+	if r.mappingDB == nil || true || (r.config != nil && r.config.DisableMapping) {
 		return nil, nil
 	}
 	mr, ok := r.mappingDB.(interface {

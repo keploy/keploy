@@ -111,7 +111,7 @@ drive_requests() {
 echo "=== record ==="
 drive_requests > driver_logs.txt 2>&1 &
 driver_pid=$!
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$RUN_CMD" --container-name "$NAME" \
+sudo env PATH="$PATH" KEPLOY_DISABLE_AUTO_REPLAY=1 "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$RUN_CMD" --container-name "$NAME" \
     --generateGithubActions=false --disable-ansi > record_logs.txt 2>&1
 echo "record exit status: $?"
 if ! wait "$driver_pid"; then
@@ -243,7 +243,7 @@ REMAP_RECORD_CMD="docker run -p 18095:8095 --rm --name $NAME $IMAGE"
 REMAP_TEST_CMD="docker run -p 18095:8095 -e PUBLIC_START_DELAY=25 --rm --name $NAME $IMAGE"
 drive_requests 18095 > remap_driver_logs.txt 2>&1 &
 driver_pid=$!
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$REMAP_RECORD_CMD" --container-name "$NAME" --path "$REMAP_DIR" \
+sudo env PATH="$PATH" KEPLOY_DISABLE_AUTO_REPLAY=1 "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$REMAP_RECORD_CMD" --container-name "$NAME" --path "$REMAP_DIR" \
     --generateGithubActions=false --disable-ansi > remap_record_logs.txt 2>&1
 echo "record exit status: $?"
 if ! wait "$driver_pid"; then

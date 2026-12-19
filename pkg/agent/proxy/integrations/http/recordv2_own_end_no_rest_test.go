@@ -115,39 +115,36 @@ func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesAnAnswerTheUpstreamEndsOnIts
 	for _, shape := range partAnswers {
 		for _, up := range upstreamEnds {
 			for _, end := range ownEnds {
-				for _, proven := range []string{"", "1"} {
-					t.Run(shape.name+"/"+up.name+"/"+end.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-						t.Setenv("KEPLOY_PROVEN", proven)
-						var first string
-						for _, order := range ownEndOrders {
-							c := newRelayedConn(t)
-							c.clientEnd.Store(uint32(end.client))
-							mocks := endsWithNothingAfterTheAppsFIN(t, c, order.appFirst, end.atStop, shape.read, up.reset)
-							if end.leftOut != "" {
-								if len(mocks) != 0 {
-									t.Fatalf("%s: recorded %d mocks (fault %+v), want none: the app's own end records no fault, and what it read is no whole answer",
-										order.name, len(mocks), mocks[0].Spec.Fault)
-								}
-								if got := c.leftOut(end.leftOut); len(got) != 1 {
-									t.Fatalf("%s: said %d times that the exchange was left out under %q, want once", order.name, len(got), end.leftOut)
-								}
-								continue
+				t.Run(shape.name+"/"+up.name+"/"+end.name, func(t *testing.T) {
+					var first string
+					for _, order := range ownEndOrders {
+						c := newRelayedConn(t)
+						c.clientEnd.Store(uint32(end.client))
+						mocks := endsWithNothingAfterTheAppsFIN(t, c, order.appFirst, end.atStop, shape.read, up.reset)
+						if end.leftOut != "" {
+							if len(mocks) != 0 {
+								t.Fatalf("%s: recorded %d mocks (fault %+v), want none: the app's own end records no fault, and what it read is no whole answer",
+									order.name, len(mocks), mocks[0].Spec.Fault)
 							}
-							if len(mocks) != 1 {
-								t.Fatalf("%s: recorded %d mocks, want the one exchange, as far as the app read it", order.name, len(mocks))
+							if got := c.leftOut(end.leftOut); len(got) != 1 {
+								t.Fatalf("%s: said %d times that the exchange was left out under %q, want once", order.name, len(got), end.leftOut)
 							}
-							wantStoppedReading(t, mocks[0], shape.body, shape.sent)
-							got := mockShape(t, mocks[0])
-							if first == "" {
-								first = got
-								continue
-							}
-							if got != first {
-								t.Fatalf("%s: recorded\n%s\nwant the mock recorded with the app's end read first:\n%s", order.name, got, first)
-							}
+							continue
 						}
-					})
-				}
+						if len(mocks) != 1 {
+							t.Fatalf("%s: recorded %d mocks, want the one exchange, as far as the app read it", order.name, len(mocks))
+						}
+						wantStoppedReading(t, mocks[0], shape.body, shape.sent)
+						got := mockShape(t, mocks[0])
+						if first == "" {
+							first = got
+							continue
+						}
+						if got != first {
+							t.Fatalf("%s: recorded\n%s\nwant the mock recorded with the app's end read first:\n%s", order.name, got, first)
+						}
+					}
+				})
 			}
 		}
 	}
@@ -161,24 +158,21 @@ func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesAnAnswerTheUpstreamEndsOnIts
 func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesACallTheUpstreamEndsUnansweredWhicheverEndIsReadFirst(t *testing.T) {
 	for _, up := range upstreamEnds {
 		for _, end := range ownEnds {
-			for _, proven := range []string{"", "1"} {
-				t.Run(up.name+"/"+end.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv("KEPLOY_PROVEN", proven)
-					for _, order := range ownEndOrders {
-						c := newRelayedConn(t)
-						c.clientEnd.Store(uint32(end.client))
-						mocks := endsWithNothingAfterTheAppsFIN(t, c, order.appFirst, end.atStop, "", up.reset)
-						if len(mocks) != 1 {
-							t.Fatalf("%s: recorded %d mocks, want 1", order.name, len(mocks))
-						}
-						if end.leftOut != "" {
-							wantFault(t, mocks[0], models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
-							continue
-						}
-						wantFault(t, mocks[0], models.Fault{Kind: models.FaultTimeout, AppEndedFirst: true})
+			t.Run(up.name+"/"+end.name, func(t *testing.T) {
+				for _, order := range ownEndOrders {
+					c := newRelayedConn(t)
+					c.clientEnd.Store(uint32(end.client))
+					mocks := endsWithNothingAfterTheAppsFIN(t, c, order.appFirst, end.atStop, "", up.reset)
+					if len(mocks) != 1 {
+						t.Fatalf("%s: recorded %d mocks, want 1", order.name, len(mocks))
 					}
-				})
-			}
+					if end.leftOut != "" {
+						wantFault(t, mocks[0], models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
+						continue
+					}
+					wantFault(t, mocks[0], models.Fault{Kind: models.FaultTimeout, AppEndedFirst: true})
+				}
+			})
 		}
 	}
 }
@@ -233,64 +227,61 @@ func TestRecordV2_ThroughTheRelayAnAppThatClosedBeforeTheUpstreamsEndReachedItJu
 		if end.atStop {
 			continue // the stop's end records no fault on either side
 		}
-		for _, proven := range []string{"", "1"} {
-			t.Run(end.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
-				for _, o := range ownEndOrders {
-					for _, reset := range []bool{false, true} {
-						order := o
-						if reset {
-							order.name += ", the upstream resets"
-						}
-						c := newRelayedConn(t)
-						c.clientEnd.Store(uint32(end.client))
-						destRead := holdTheUpstreamsEnd(c, order.appFirst)
-						c.start(t)
-						write(t, c.app, c.src, jdkRequest(7))
-						relayed(t, c.dest, jdkRequest(7))
-						if _, err := c.dest.Write([]byte(shape.read)); err != nil {
-							t.Fatal(err)
-						}
-						relayed(t, c.app, shape.read)
-						if reset {
-							resetConn(t, c.dest)
-						} else if err := c.dest.Close(); err != nil {
-							t.Fatal(err)
-						}
-						select {
-						case <-destRead:
-						case <-time.After(10 * time.Second):
-							t.Fatal("the relay did not read the upstream's end within 10s")
-						}
-						if err := c.app.Close(); err != nil {
-							t.Fatal(err)
-						}
-						mocks := c.end(t)
-						want := fakeconn.FromDest
-						if order.appFirst {
-							want = fakeconn.FromClient
-						}
-						if first, ok := c.sess.FirstPeerEnded(); !ok || first != want {
-							t.Fatalf("%s: the relay marked side %d's end first (%v), want side %d's", order.name, first, ok, want)
-						}
-						if end.leftOut != "" {
-							if len(mocks) != 0 {
-								t.Fatalf("%s: recorded %d mocks (fault %+v), want none: the app's own end records no fault",
-									order.name, len(mocks), mocks[0].Spec.Fault)
-							}
-							if got := c.leftOut(end.leftOut); len(got) != 1 {
-								t.Fatalf("%s: said %d times that the exchange was left out under %q, want once", order.name, len(got), end.leftOut)
-							}
-							continue
-						}
-						if len(mocks) != 1 {
-							t.Fatalf("%s: recorded %d mocks, want the one exchange, as far as the app read it", order.name, len(mocks))
-						}
-						wantStoppedReading(t, mocks[0], shape.body, shape.sent)
+		t.Run(end.name, func(t *testing.T) {
+			for _, o := range ownEndOrders {
+				for _, reset := range []bool{false, true} {
+					order := o
+					if reset {
+						order.name += ", the upstream resets"
 					}
+					c := newRelayedConn(t)
+					c.clientEnd.Store(uint32(end.client))
+					destRead := holdTheUpstreamsEnd(c, order.appFirst)
+					c.start(t)
+					write(t, c.app, c.src, jdkRequest(7))
+					relayed(t, c.dest, jdkRequest(7))
+					if _, err := c.dest.Write([]byte(shape.read)); err != nil {
+						t.Fatal(err)
+					}
+					relayed(t, c.app, shape.read)
+					if reset {
+						resetConn(t, c.dest)
+					} else if err := c.dest.Close(); err != nil {
+						t.Fatal(err)
+					}
+					select {
+					case <-destRead:
+					case <-time.After(10 * time.Second):
+						t.Fatal("the relay did not read the upstream's end within 10s")
+					}
+					if err := c.app.Close(); err != nil {
+						t.Fatal(err)
+					}
+					mocks := c.end(t)
+					want := fakeconn.FromDest
+					if order.appFirst {
+						want = fakeconn.FromClient
+					}
+					if first, ok := c.sess.FirstPeerEnded(); !ok || first != want {
+						t.Fatalf("%s: the relay marked side %d's end first (%v), want side %d's", order.name, first, ok, want)
+					}
+					if end.leftOut != "" {
+						if len(mocks) != 0 {
+							t.Fatalf("%s: recorded %d mocks (fault %+v), want none: the app's own end records no fault",
+								order.name, len(mocks), mocks[0].Spec.Fault)
+						}
+						if got := c.leftOut(end.leftOut); len(got) != 1 {
+							t.Fatalf("%s: said %d times that the exchange was left out under %q, want once", order.name, len(got), end.leftOut)
+						}
+						continue
+					}
+					if len(mocks) != 1 {
+						t.Fatalf("%s: recorded %d mocks, want the one exchange, as far as the app read it", order.name, len(mocks))
+					}
+					wantStoppedReading(t, mocks[0], shape.body, shape.sent)
 				}
-			})
-		}
+			}
+		})
 	}
 }
 
@@ -308,55 +299,52 @@ func TestRecordV2_ThroughTheRelayAnAppThatClosedOnceItHadTheUpstreamsEndIsJudged
 				if end.atStop {
 					continue
 				}
-				for _, proven := range []string{"", "1"} {
-					t.Run(shape.name+"/"+up.name+"/"+end.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-						t.Setenv("KEPLOY_PROVEN", proven)
-						c := newRelayedConn(t)
-						c.clientEnd.Store(uint32(end.client))
-						c.start(t)
-						write(t, c.app, c.src, jdkRequest(7))
-						relayed(t, c.dest, jdkRequest(7))
-						if _, err := c.dest.Write([]byte(shape.read)); err != nil {
-							t.Fatal(err)
+				t.Run(shape.name+"/"+up.name+"/"+end.name, func(t *testing.T) {
+					c := newRelayedConn(t)
+					c.clientEnd.Store(uint32(end.client))
+					c.start(t)
+					write(t, c.app, c.src, jdkRequest(7))
+					relayed(t, c.dest, jdkRequest(7))
+					if _, err := c.dest.Write([]byte(shape.read)); err != nil {
+						t.Fatal(err)
+					}
+					relayed(t, c.app, shape.read)
+					if up.reset {
+						resetConn(t, c.dest)
+					} else if err := c.dest.Close(); err != nil {
+						t.Fatal(err)
+					}
+					_ = c.app.SetReadDeadline(time.Now().Add(10 * time.Second))
+					n, err := c.app.Read(make([]byte, 1))
+					if wantEOF := !up.reset; n != 0 || wantEOF && !errors.Is(err, io.EOF) || !wantEOF && !neterr.IsConnReset(err) {
+						t.Fatalf("the app read %d byte(s), %v, after the upstream's end; want its end (io.EOF for a close, ECONNRESET for a reset)", n, err)
+					}
+					if err := c.app.Close(); err != nil {
+						t.Fatal(err)
+					}
+					mocks := c.end(t)
+					if c.sess.ClientEndedBeforeDest() {
+						t.Fatal("the relay said the app had ended its side before the upstream's end reached it, though the app read that end first")
+					}
+					if len(mocks) != 1 {
+						t.Fatalf("recorded %d mocks, want the call the upstream cut", len(mocks))
+					}
+					f := mocks[0].Spec.Fault
+					switch {
+					case up.reset:
+						if f == nil || f.Kind != models.FaultReset {
+							t.Fatalf("recorded fault %+v, want the upstream's reset", f)
 						}
-						relayed(t, c.app, shape.read)
-						if up.reset {
-							resetConn(t, c.dest)
-						} else if err := c.dest.Close(); err != nil {
-							t.Fatal(err)
+					case shape.sent == sentByClose:
+						if f != nil || mocks[0].Spec.HTTPResp.Body != shape.body {
+							t.Fatalf("recorded fault %+v and body %q, want the whole answer its close framed, %q, with no fault", f, mocks[0].Spec.HTTPResp.Body, shape.body)
 						}
-						_ = c.app.SetReadDeadline(time.Now().Add(10 * time.Second))
-						n, err := c.app.Read(make([]byte, 1))
-						if wantEOF := !up.reset; n != 0 || wantEOF && !errors.Is(err, io.EOF) || !wantEOF && !neterr.IsConnReset(err) {
-							t.Fatalf("the app read %d byte(s), %v, after the upstream's end; want its end (io.EOF for a close, ECONNRESET for a reset)", n, err)
+					default:
+						if f == nil || f.Kind != models.FaultTruncate {
+							t.Fatalf("recorded fault %+v, want the upstream's truncate", f)
 						}
-						if err := c.app.Close(); err != nil {
-							t.Fatal(err)
-						}
-						mocks := c.end(t)
-						if c.sess.ClientEndedBeforeDest() {
-							t.Fatal("the relay said the app had ended its side before the upstream's end reached it, though the app read that end first")
-						}
-						if len(mocks) != 1 {
-							t.Fatalf("recorded %d mocks, want the call the upstream cut", len(mocks))
-						}
-						f := mocks[0].Spec.Fault
-						switch {
-						case up.reset:
-							if f == nil || f.Kind != models.FaultReset {
-								t.Fatalf("recorded fault %+v, want the upstream's reset", f)
-							}
-						case shape.sent == sentByClose:
-							if f != nil || mocks[0].Spec.HTTPResp.Body != shape.body {
-								t.Fatalf("recorded fault %+v and body %q, want the whole answer its close framed, %q, with no fault", f, mocks[0].Spec.HTTPResp.Body, shape.body)
-							}
-						default:
-							if f == nil || f.Kind != models.FaultTruncate {
-								t.Fatalf("recorded fault %+v, want the upstream's truncate", f)
-							}
-						}
-					})
-				}
+					}
+				})
 			}
 		}
 	}

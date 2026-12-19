@@ -44,7 +44,7 @@ func TestRunTestSet_ASetWhoseEveryTestIsIgnoredIsIgnored(t *testing.T) {
 			h.replayer.hookImpl = verdictHooks{prHooks: prHooks{wrongBody: map[string]bool{"test-1": true}}, set: everyRow(models.TestStatusIgnored)}
 		}, models.TestSetStatusFailed},
 	} {
-		for _, on := range []bool{false, true} {
+		for _, on := range []bool{true} {
 			t.Run(tc.name+"/"+switchName(on), func(t *testing.T) {
 				setSwitch(t, on)
 				h := newPartialRunHarness(t, 2, 0)
@@ -206,7 +206,7 @@ func TestEveryTestIgnored(t *testing.T) {
 		{models.TestSetStatusInternalErr, 0, 0, 0, 2, false},
 		{models.TestSetStatusUserAbort, 0, 0, 0, 2, false},
 	} {
-		for _, on := range []bool{false, true} {
+		for _, on := range []bool{true} {
 			setSwitch(t, on)
 			want := tc.want && on
 			if got := everyTestIgnored(tc.status, tc.passed, tc.failed, tc.obsolete, tc.ignored); got != want {

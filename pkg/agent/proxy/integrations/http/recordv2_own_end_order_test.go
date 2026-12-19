@@ -150,39 +150,36 @@ func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesAnAnswerItStoppedTakingWhich
 			rest: "56789abcdefghij", body: "01234", sent: sentByClose},
 	} {
 		for _, end := range ownEnds {
-			for _, proven := range []string{"", "1"} {
-				t.Run(shape.name+"/"+end.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv("KEPLOY_PROVEN", proven)
-					var first string
-					for _, order := range ownEndOrders {
-						c := newRelayedConn(t)
-						c.clientEnd.Store(uint32(end.client))
-						mocks := endsAfterTheAppsFIN(t, c, order.appFirst, end.atStop, shape.read, shape.rest)
-						if end.leftOut != "" {
-							if len(mocks) != 0 {
-								t.Fatalf("%s: recorded %d mocks (fault %+v), want none: the app's own end records no fault, and what it read is no whole answer",
-									order.name, len(mocks), mocks[0].Spec.Fault)
-							}
-							if got := c.leftOut(end.leftOut); len(got) != 1 {
-								t.Fatalf("%s: said %d times that the exchange was left out under %q, want once", order.name, len(got), end.leftOut)
-							}
-							continue
+			t.Run(shape.name+"/"+end.name, func(t *testing.T) {
+				var first string
+				for _, order := range ownEndOrders {
+					c := newRelayedConn(t)
+					c.clientEnd.Store(uint32(end.client))
+					mocks := endsAfterTheAppsFIN(t, c, order.appFirst, end.atStop, shape.read, shape.rest)
+					if end.leftOut != "" {
+						if len(mocks) != 0 {
+							t.Fatalf("%s: recorded %d mocks (fault %+v), want none: the app's own end records no fault, and what it read is no whole answer",
+								order.name, len(mocks), mocks[0].Spec.Fault)
 						}
-						if len(mocks) != 1 {
-							t.Fatalf("%s: recorded %d mocks, want the one exchange, as far as the app read it", order.name, len(mocks))
+						if got := c.leftOut(end.leftOut); len(got) != 1 {
+							t.Fatalf("%s: said %d times that the exchange was left out under %q, want once", order.name, len(got), end.leftOut)
 						}
-						wantStoppedReading(t, mocks[0], shape.body, shape.sent)
-						got := mockShape(t, mocks[0])
-						if first == "" {
-							first = got
-							continue
-						}
-						if got != first {
-							t.Fatalf("%s: recorded\n%s\nwant the mock recorded with the app's end read first:\n%s", order.name, got, first)
-						}
+						continue
 					}
-				})
-			}
+					if len(mocks) != 1 {
+						t.Fatalf("%s: recorded %d mocks, want the one exchange, as far as the app read it", order.name, len(mocks))
+					}
+					wantStoppedReading(t, mocks[0], shape.body, shape.sent)
+					got := mockShape(t, mocks[0])
+					if first == "" {
+						first = got
+						continue
+					}
+					if got != first {
+						t.Fatalf("%s: recorded\n%s\nwant the mock recorded with the app's end read first:\n%s", order.name, got, first)
+					}
+				}
+			})
 		}
 	}
 }
@@ -195,24 +192,21 @@ func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesAnAnswerItStoppedTakingWhich
 // closed, records OpenAtStop, either order.
 func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesACallItClosedUnansweredWhicheverEndIsReadFirst(t *testing.T) {
 	for _, end := range ownEnds {
-		for _, proven := range []string{"", "1"} {
-			t.Run(end.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
-				for _, order := range ownEndOrders {
-					c := newRelayedConn(t)
-					c.clientEnd.Store(uint32(end.client))
-					mocks := endsAfterTheAppsFIN(t, c, order.appFirst, end.atStop, "",
-						"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello")
-					if len(mocks) != 1 {
-						t.Fatalf("%s: recorded %d mocks, want 1", order.name, len(mocks))
-					}
-					if end.leftOut != "" {
-						wantFault(t, mocks[0], models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
-						continue
-					}
-					wantFault(t, mocks[0], models.Fault{Kind: models.FaultTimeout, AppEndedFirst: true})
+		t.Run(end.name, func(t *testing.T) {
+			for _, order := range ownEndOrders {
+				c := newRelayedConn(t)
+				c.clientEnd.Store(uint32(end.client))
+				mocks := endsAfterTheAppsFIN(t, c, order.appFirst, end.atStop, "",
+					"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello")
+				if len(mocks) != 1 {
+					t.Fatalf("%s: recorded %d mocks, want 1", order.name, len(mocks))
 				}
-			})
-		}
+				if end.leftOut != "" {
+					wantFault(t, mocks[0], models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
+					continue
+				}
+				wantFault(t, mocks[0], models.Fault{Kind: models.FaultTimeout, AppEndedFirst: true})
+			}
+		})
 	}
 }

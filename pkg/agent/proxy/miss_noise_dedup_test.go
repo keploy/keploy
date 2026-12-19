@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -29,9 +28,8 @@ func TestMockMissDedupAndWindowLevelInBothModes(t *testing.T) {
 	miss := fmt.Errorf("decode: %w", models.ErrNoMockMatched)
 	parserErr := errors.New("parser broke")
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			core, logs := observer.New(zapcore.DebugLevel)
 			logger := zap.New(core)
 			mm := NewMockManager(nil, nil, logger)
@@ -108,7 +106,6 @@ func TestMockMissDedupAndWindowLevelInBothModes(t *testing.T) {
 // `keploy mock` session (Proxy.Mock without BeginTestErrorCapture) must restore
 // the single visible Warn line in default mode.
 func TestMockSessionResetRestoresWarnAfterTestSession(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	core, logs := observer.New(zapcore.DebugLevel)
 	logger := zap.New(core)
 	cfg := config.New()
@@ -133,15 +130,19 @@ func TestMockSessionResetRestoresWarnAfterTestSession(t *testing.T) {
 	}
 
 	// Second: new `keploy mock` session calls Proxy.Mock without
-	// BeginTestErrorCapture -> hasTestCaptureReader resets -> 1 Warn.
+	// BeginTestErrorCapture -> hasTestCaptureReader resets, and misses stay
+	// quiet at Debug level.
 	if err := p.Mock(context.Background(), models.OutgoingOptions{Mocking: true}); err != nil {
 		t.Fatalf("p.Mock(2): %v", err)
+	}
+	if p.hasTestCaptureReader.Load() {
+		t.Fatal("hasTestCaptureReader did not reset on Proxy.Mock")
 	}
 	p.getMockManager().SetMocksWithWindow(nil, nil, t0, t0.Add(time.Second))
 	logs.TakeAll()
 	_ = p.mockFailedFrom(context.Background(), logger, miss, 0, 0, nil)
-	if warns := logs.FilterLevelExact(zapcore.WarnLevel).All(); len(warns) != 1 {
-		t.Fatalf("keploy mock session after Proxy.Mock emitted %d Warns, want 1: %v", len(warns), logs.All())
+	if warns := logs.FilterLevelExact(zapcore.WarnLevel).All(); len(warns) != 0 {
+		t.Fatalf("keploy mock session after Proxy.Mock emitted %d Warns, want 0 (misses log at Debug): %v", len(warns), logs.All())
 	}
 }
 

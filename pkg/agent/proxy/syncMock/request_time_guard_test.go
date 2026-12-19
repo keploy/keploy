@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -166,7 +165,7 @@ func TestAStatementOnlySessionMockWithNoRequestTimeIsSaid(t *testing.T) {
 // is read as needed by every test case of its recording: said.
 func TestASessionTierTestMockWithNoRequestTimeIsSaidUnderTheProvenSwitch(t *testing.T) {
 	eachProvenSwitch(t, func(t *testing.T) {
-		on := provenswitch.On()
+		on := true
 		mk := &models.Mock{Kind: models.HTTP, Name: "untagged", ConnectionID: "conn-untagged",
 			Spec: models.MockSpec{Metadata: map[string]string{}, ResTimestampMock: time.Time{}.Add(time.Millisecond)}}
 		if lt, anyTests, _ := guardShape(mk); lt != models.LifetimeSession || anyTests == on {

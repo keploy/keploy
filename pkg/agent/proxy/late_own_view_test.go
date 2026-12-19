@@ -6,7 +6,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // keploy can decide a call after the replay began the next test: the
@@ -23,7 +22,6 @@ import (
 // reads, once.
 func lateOwnRun(t *testing.T, next []*models.Mock, pool ...*models.Mock) (db *viewMovedAtMark, mm *MockManager, own *models.Mock) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	own = workerProbe("mock-own-x", 4*time.Second, "/x", "own")
 	var poolNames []string
 	for _, mk := range pool {
@@ -141,7 +139,6 @@ func TestALateCallOneMoreThanRecordedIsHiddenFromTheBackgroundAsItsTestEnds(t *t
 			name = "the reached worker scope, under today's rules"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			own := workerProbe("mock-own-x", 4*time.Second, "/x", "own")
 			copyOf := workerProbe("mock-bg-x", time.Second, "/x", "bg")
 			mm := stagedManager(t, []*models.Mock{own}, []*models.Mock{copyOf})

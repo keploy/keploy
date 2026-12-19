@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/config"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -42,9 +41,9 @@ func TestARecordingWhoseAgentDroppedMocksSaysSoInItsConfig(t *testing.T) {
 	}
 	pressure := models.MockDropSummary{ByPressure: 1, Named: []string{"Http2 mock of connection 7, asked at 2026-11-16T07:29:25Z: its request was made while the memory guard had paused recording"}}
 	output := models.MockDropSummary{Capacity: 2}
-	for _, switchOn := range []string{"", "1"} {
+	for _, switchOn := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+switchOn, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", switchOn)
+			_ = switchOn
 			for _, d := range []models.MockDropSummary{pressure, output} {
 				core, logs := observer.New(zapcore.WarnLevel)
 				store := &updatingConf{&updatingStore{confStore{conf: recorded()}}}
@@ -150,9 +149,9 @@ func (w *writtenConfs) Write(_ context.Context, id string, c *models.TestSet) er
 // taken before it would find nothing and leave the test-set unmarked.
 func TestARecordingsStopMarksItsTestSetWithTheAgentsDrops(t *testing.T) {
 	d := models.MockDropSummary{ByPressure: 1, Named: []string{"Http2 mock of connection 7"}}
-	for _, switchOn := range []string{"", "1"} {
+	for _, switchOn := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+switchOn, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", switchOn)
+			_ = switchOn
 			keepExitCode(t)
 			f := &fakeInstr{
 				mappings: make(chan models.TestMockMapping),
@@ -200,7 +199,6 @@ func (*failingWriteConf) Write(context.Context, string, *models.TestSet) error {
 // the agent's drops and for the stop's kill alike (they share the write): a
 // drop or a kill the recording could not mark never vanishes silently.
 func TestAMarkTheConfigStoreFailsToWriteIsSaid(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const (
 		dropNotMarked = "keploy could not mark the test-set's recording as missing the mocks the agent dropped; a replay that needs one fails without naming the drop"
 		killNotMarked = "keploy could not mark the test-set's recording as cut by its stop's kill; a replay may fail it for a call the recording lacks"
@@ -239,9 +237,9 @@ func (i *staleSummaryInstr) IncomingEndSummary() (models.StreamEndSummary, bool)
 // another recording's, and this test-set holds no capture to miss.
 func TestARecordingThatNeverStartedMarksNoTestSetWithDrops(t *testing.T) {
 	d := models.MockDropSummary{ByPressure: 1, Named: []string{"Http2 mock of connection 7"}}
-	for _, switchOn := range []string{"", "1"} {
+	for _, switchOn := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+switchOn, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", switchOn)
+			_ = switchOn
 			keepExitCode(t)
 			f := &fakeInstr{
 				mappings: make(chan models.TestMockMapping),

@@ -6,10 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -28,21 +26,8 @@ type PIDMapReader interface {
 	GetPIDMapRefusals(ctx context.Context) (models.PIDMapRefusals, error)
 }
 
-// pidMapReadTimeout bounds each read of the agent's refusals while the proven
-// switch is off, as before it. Under the switch a read has no deadline of any
-// length (design rule 15): the agent's answer, the connection's close or the
-// run's own context ends it, so a slow agent is never taken for a lost count.
-const pidMapReadTimeout = 10 * time.Second
-
-// readPIDMapRefusals reads the agent's count. With the switch off it outlives
-// the run's context (a stopped run still reports what was refused) under
-// pidMapReadTimeout; with it on, it waits on the run's context alone.
+// readPIDMapRefusals reads the agent's count, waiting on the run's context.
 func readPIDMapRefusals(ctx context.Context, reader PIDMapReader) (models.PIDMapRefusals, error) {
-	if !provenswitch.On() {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), pidMapReadTimeout)
-		defer cancel()
-	}
 	return reader.GetPIDMapRefusals(ctx)
 }
 
@@ -198,7 +183,7 @@ func (r *Replayer) pidMapReadFailed(err error, established bool) error {
 // distinct nameservers" whenever the bounded per-nameserver slot pool fails
 // closed.
 func (r *Replayer) dnsSlotOverflowNotice(ctx context.Context, testSetID string) string {
-	if provenswitch.On() || !r.mocksDependencies() || r.noAgent {
+	if true || !r.mocksDependencies() || r.noAgent {
 		return ""
 	}
 	reader, ok := r.instrumentation.(CaptureLossReader)
@@ -277,7 +262,7 @@ type CaptureLossDrainer interface {
 // lost cannot be told, and the set is not judged on it.
 func (r *Replayer) drainCaptureLosses(ctx context.Context) error {
 	d, ok := r.instrumentation.(CaptureLossDrainer)
-	if !ok || r.noAgent || !provenswitch.On() {
+	if !ok || r.noAgent {
 		return nil
 	}
 	err := d.DrainCaptureLosses(ctx)
@@ -295,7 +280,7 @@ func (r *Replayer) drainCaptureLosses(ctx context.Context) error {
 // loss.
 func (r *Replayer) takeOwnedLosses(ctx context.Context) {
 	t, ok := r.instrumentation.(OwnedLossTaker)
-	if !ok || r.noAgent || !provenswitch.On() {
+	if !ok || r.noAgent {
 		return
 	}
 	owned, err := t.TakeOwnedCaptureLosses(ctx)
@@ -452,7 +437,7 @@ func (r *Replayer) noteLossAgent(agent string) {
 // a compose stack the set brings up afresh (serveTest false): its own agent
 // is not up yet, and the set marks its counts once it is (markPIDMaps).
 func (r *Replayer) markAgentChange(ctx context.Context, serveTest bool) {
-	if !provenswitch.On() || !r.lossMark.known || r.lossMark.agent == "" {
+	if !r.lossMark.known || r.lossMark.agent == "" {
 		return
 	}
 	if utils.CmdType(r.config.CommandType) == utils.DockerCompose && !serveTest {
@@ -480,7 +465,7 @@ func (r *Replayer) markCaptureLosses(ctx context.Context) {
 	// design: nothing is lost, and nothing is checked (as for the PID maps).
 	// Nor does a run with no agent to ask (a --base-path run): nothing of
 	// its is captured.
-	if !provenswitch.On() || !r.mocksDependencies() || r.noAgent {
+	if !r.mocksDependencies() || r.noAgent {
 		r.lossMark.err = models.ErrCaptureLossesUnsupported
 		return
 	}
@@ -574,7 +559,7 @@ type agentsStartedBeforeApp interface {
 // read from an agent started again is charged as such.
 func (r *Replayer) agentStartedBeforeApp(ctx context.Context, agentWatch models.AgentInstanceWatch) {
 	retry, ok := r.instrumentation.(agentsStartedBeforeApp)
-	if !provenswitch.On() || !ok {
+	if !ok {
 		return
 	}
 	if agentWatch != nil {
@@ -722,7 +707,7 @@ func (r *Replayer) testCaptureLosses(ctx context.Context) (models.CaptureLosses,
 // (testCaptureLosses), so every test a --retry-passing-test cycle ran again
 // would be charged that loss, the tests that ran clean before it included.
 func (r *Replayer) captureTaintsTheSet() bool {
-	if !provenswitch.On() || !r.lossMark.known || !r.lossLastRead {
+	if !r.lossMark.known || !r.lossLastRead {
 		return false
 	}
 	bases, restarted := r.lossBasesAt(r.lossLastAgent)
@@ -745,7 +730,7 @@ func (r *Replayer) captureTaintsTheSet() bool {
 // process with it. nil where there was none, and where the reads cannot be
 // compared (an agent started again: its tests are not judged).
 func (r *Replayer) appLossesCarriedIn() models.CaptureLosses {
-	if !provenswitch.On() || !r.lossMark.known || !r.lossLastRead {
+	if !r.lossMark.known || !r.lossLastRead {
 		return nil
 	}
 	if _, restarted := r.lossBasesAt(r.lossLastAgent); restarted != nil {
@@ -788,7 +773,7 @@ func (r *Replayer) endCaptureLosses(ctx context.Context) (models.CaptureLosses, 
 	reader, ok := r.instrumentation.(CaptureLossReader)
 	mark, last, lastRead, lastAgent := r.lossMark, r.lossLast, r.lossLastRead, r.lossLastAgent
 	r.lossLast, r.lossLastRead, r.lossLastAgent = nil, false, ""
-	if !provenswitch.On() || !ok || !r.mocksDependencies() || r.noAgent || errors.Is(mark.err, models.ErrCaptureLossesUnsupported) {
+	if !ok || !r.mocksDependencies() || r.noAgent || errors.Is(mark.err, models.ErrCaptureLossesUnsupported) {
 		r.markCaptureLosses(ctx)
 		return nil, nil
 	}

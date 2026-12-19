@@ -15,9 +15,9 @@ import (
 // whatever it is), and their absence writes nothing (omitempty): a file
 // without them is written as before.
 func TestRecordedWithAndAMovesOwnerRoundTrip(t *testing.T) {
-	for _, on := range []string{"", "1"} {
+	for _, on := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", on)
+			_ = on
 			m := Mapping{Version: "v1", Kind: MappingKind, TestSetID: "test-set-0",
 				RecordedWith: []string{RecordedWithS12Routing},
 				TestCases:    []MappedTestCase{{ID: "post-url-1", Mocks: []MockEntry{{Name: "mock-7", Kind: "Mongo"}}}},
@@ -85,9 +85,9 @@ func TestRecordedWithRealClockRoundTrip(t *testing.T) {
 		t.Fatalf("RecordedWithRealClock = %q, want %q", RecordedWithRealClock, "real-clock")
 	}
 
-	for _, on := range []string{"", "1"} {
+	for _, on := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", on)
+			_ = on
 			m := Mapping{
 				Version:      "v1",
 				Kind:         MappingKind,

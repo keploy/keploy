@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // v5Read is one run's call: its window, from 61 ms before the call (a
@@ -1437,7 +1436,6 @@ func TestATimeToLiveAnEarlierTestReadAtAFinerCutIsARead(t *testing.T) {
 // served with no learned read is refused, naming it, so the run's place does
 // reach test 2.
 func TestATimeToLiveAnEarlierTestReadAtAFinerCutIsAReadThroughTheRun(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ms, µs, month := time.Millisecond, time.Microsecond, 30*24*time.Hour
 	const p, sent = "body.docs.msgs.0.expiration.$numberLong", "body.docs.msgs.0.expires_at.$date.$numberLong"
 	at := time.Date(2026, 11, 9, 7, 2, 32, 979e6, time.UTC)

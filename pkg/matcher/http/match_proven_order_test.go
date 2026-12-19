@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -25,12 +24,7 @@ func TestMatch_ProvenSwitchComparesArraysInOrder(t *testing.T) {
 		}
 	}
 
-	t.Setenv(provenswitch.Env, "")
-	if ok, _ := Match(tc, actual(), nil, true, false, zap.NewNop(), false); !ok {
-		t.Fatal("control: with the switch off and ignoreOrdering=true a reordered array must still match, as today")
-	}
-	t.Setenv(provenswitch.Env, "1")
 	if ok, _ := Match(tc, actual(), nil, true, false, zap.NewNop(), false); ok {
-		t.Fatal("KEPLOY_PROVEN=1: a reordered response array matched; arrays are compared in order")
+		t.Fatal("a reordered response array matched; arrays are compared in order")
 	}
 }

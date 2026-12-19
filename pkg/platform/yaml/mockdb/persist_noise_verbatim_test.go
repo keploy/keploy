@@ -20,7 +20,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -74,11 +73,10 @@ func allFileDocs(t *testing.T, format yaml.Format, content string) map[string]st
 // KEPLOY_PROVEN="" (default) and KEPLOY_PROVEN="1", for both YAML and NDJSON,
 // while re-encoding only the documents that received learned noise.
 func TestPersistMockNoise_CopiesUnchangedVerbatimInAllModes(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		for _, e := range learnedFileEdits("mock-1") {
 			name := fmt.Sprintf("proven=%q/%s", proven, e.format)
 			t.Run(name, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
 				ys := NewWithFormat(zap.NewNop(), t.TempDir(), "mocks", e.format)
 				set := "test-set-0"
 				path, _, _ := learnedFileWithEdit(t, ys, set, e)
@@ -147,7 +145,6 @@ func TestPersistMockNoise_CopiesUnchangedVerbatimInAllModes(t *testing.T) {
 func TestPersistMockNoise_SkipsDecodingUnchangedStandardDocs(t *testing.T) {
 	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
 		t.Run(string(format), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
 			clearRegistry(t)
 			mapperKind := models.Kind("CustomBroker")
 			mapperDecodes := 0
@@ -261,7 +258,6 @@ func TestPersistMockNoise_SkipsDecodingUnchangedStandardDocs(t *testing.T) {
 // instead of taking the header-peek fast path.
 func TestPersistMockNoise_FastPathFallbacks(t *testing.T) {
 	t.Run("yaml_name_after_spec_and_quoted_name", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		dir := t.TempDir()
 		set := "test-set-0"
 		ys := NewWithFormat(zap.NewNop(), dir, "mocks", yaml.FormatYAML)
@@ -302,7 +298,6 @@ func TestPersistMockNoise_FastPathFallbacks(t *testing.T) {
 	})
 
 	t.Run("yaml_post_spec_duplicate_name_falls_back_and_fails", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		dir := t.TempDir()
 		set := "test-set-0"
 		ys := NewWithFormat(zap.NewNop(), dir, "mocks", yaml.FormatYAML)
@@ -337,7 +332,6 @@ func TestPersistMockNoise_FastPathFallbacks(t *testing.T) {
 	})
 
 	t.Run("json_duplicate_case_and_post_spec_name", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		dir := t.TempDir()
 		set := "test-set-0"
 		ys := NewWithFormat(zap.NewNop(), dir, "mocks", yaml.FormatJSON)
@@ -381,7 +375,6 @@ func TestPersistMockNoise_FastPathFallbacks(t *testing.T) {
 	})
 
 	t.Run("json_corrupted_non_last_line_still_fails", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		dir := t.TempDir()
 		set := "test-set-0"
 		ys := NewWithFormat(zap.NewNop(), dir, "mocks", yaml.FormatJSON)
@@ -416,7 +409,6 @@ func TestPersistMockNoise_FastPathFallbacks(t *testing.T) {
 	t.Run("fault_in_standard_kind_keeps_debug_log_and_total_count", func(t *testing.T) {
 		for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
 			t.Run(string(format), func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "")
 				dir := t.TempDir()
 				set := "test-set-0"
 				core, logs := observer.New(zapcore.DebugLevel)
@@ -472,7 +464,6 @@ func TestPersistMockNoise_FastPathFallbacks(t *testing.T) {
 	})
 
 	t.Run("binds_only_target_persists_with_fast_path", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		dir := t.TempDir()
 		set := "test-set-0"
 		ys := NewWithFormat(zap.NewNop(), dir, "mocks", yaml.FormatYAML)
@@ -622,9 +613,6 @@ func TestPersistMockNoise_LargeSetScale(t *testing.T) {
 		}
 		mysqlRows = n
 	}
-	provenVal := os.Getenv("KEPLOY_PERSIST_SCALE_PROVEN")
-	t.Setenv(provenswitch.Env, provenVal)
-
 	mysqlSample := pruneMySQLMock(0, mysqlRows)
 	mysqlBytes, err := encodeTemplateYAML(mysqlSample)
 	if err != nil {
@@ -747,8 +735,8 @@ func TestPersistMockNoise_LargeSetScale(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Logf("SCALE_METRIC mocks=%d rows=%d changed=%d proven=%q before_bytes=%d after_bytes=%d elapsed_ms=%d elapsed=%s total_alloc_mb=%.1f heap_inuse_mb=%.1f num_gc=%d",
-		totalMocks, mysqlRows, len(changedSet), provenVal,
+	t.Logf("SCALE_METRIC mocks=%d rows=%d changed=%d before_bytes=%d after_bytes=%d elapsed_ms=%d elapsed=%s total_alloc_mb=%.1f heap_inuse_mb=%.1f num_gc=%d",
+		totalMocks, mysqlRows, len(changedSet),
 		beforeInfo.Size(), afterInfo.Size(),
 		elapsed.Milliseconds(), elapsed.Round(time.Millisecond),
 		float64(memAfter.TotalAlloc-memBefore.TotalAlloc)/(1024*1024),

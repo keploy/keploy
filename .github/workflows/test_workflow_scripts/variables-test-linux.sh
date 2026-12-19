@@ -370,10 +370,29 @@ if [ "$RECORD_BIN" = "$REPLAY_BIN" ]; then
 fi
 MOCKS=keploy/test-set-0/mocks.yaml
 [ "$(grep -c '^kind: Http$' "$MOCKS" 2>/dev/null)" -ge 9 ] || { fail "the nine dependency calls were not recorded as mocks"; tail -30 record.log; exit 1; }
+# Strip any auto-learned variables/noise/clocks written by record's post-record
+# learn round and mark the set as migrated so Step 2 exercises exact replay
+# without declared variables before Step 3 writes the explicit variables block.
+python3 - "$MOCKS" <<'PY'
+import sys
+p = sys.argv[1]
+out, skip = [], False
+for line in open(p, encoding="utf-8").read().splitlines(keepends=True):
+    if line.strip() == "---":
+        skip = False
+        out.append(line)
+        continue
+    if not line.startswith((" ", "\t")):
+        skip = line.startswith(("variables:", "noise:", "clocks:"))
+    if not skip:
+        out.append(line)
+open(p, "w", encoding="utf-8").write("".join(out))
+PY
+touch keploy/test-set-0/.proven-migrated
 cp -a keploy keploy.plain
 
-echo "== 2. KEPLOY_PROVEN=1 keploy test without the variables: the set fails =="
-replay plain "" KEPLOY_PROVEN=1
+echo "== 2. keploy test without the variables: the set fails =="
+replay plain ""
 expect_rc 1 "step 2"
 [ "$(set_status)" = FAILED ] || fail "without the variables the set must fail: the creates send new ids (status: $(set_status))"
 grep -q 'variable_mismatch' "$(REPORT)" && fail "step 2: a variable was reported in a set that declares none"
@@ -387,8 +406,8 @@ grep -q 'url: .*/users/{{string .id}}' "$UR" 2>/dev/null || fail "templatize did
 REC_ID="$(python3 declare.py "$MOCKS")" || fail "could not write the variables block: $REC_ID"
 cp "$MOCKS" mocks.declared.yaml
 
-echo "== 4. KEPLOY_PROVEN=1 keploy test: the set passes =="
-replay follow "" KEPLOY_PROVEN=1
+echo "== 4. keploy test with the variables: the set passes =="
+replay follow ""
 expect_rc 0 "step 4"
 [ "$(set_status)" = PASSED ] || { fail "with the variables the set must pass (status: $(set_status))"; grep -nE 'status:|match_phase|diff:|next_steps' "$(REPORT)" | head -40; tail -40 follow.log; }
 cmp -s "$MOCKS" mocks.declared.yaml || fail "keploy test rewrote the mocks"
@@ -397,7 +416,7 @@ grep -A6 '^ *variables:$' "$(REPORT)" | grep 'given: true' >/dev/null || fail "t
 grep -q ' ERROR ' follow.log && { fail "the passing run logged an ERROR"; grep ' ERROR ' follow.log | head; }
 
 echo "== 5. the app reads back another id: the set fails with the variable as evidence =="
-replay wrong wrong-read KEPLOY_PROVEN=1
+replay wrong wrong-read
 expect_rc 1 "step 5"
 expect_failed_with "step 5" 'match_phase: variable_mismatch'
 expect_failed_with "step 5" 'kind: variable'
@@ -405,113 +424,36 @@ expect_failed_with "step 5" 'orderId'
 expect_failed_with "step 5" 'url.path\[1\]'
 
 echo "== 6. the app reads back the recorded id: the set fails =="
-replay stale "stale-read:$REC_ID" KEPLOY_PROVEN=1
+replay stale "stale-read:$REC_ID"
 expect_rc 1 "step 6"
 expect_failed_with "step 6" "actual: $REC_ID"
 
 echo "== 7. the app reads back without creating: the set fails, used before bound =="
-replay nocreate no-create KEPLOY_PROVEN=1
+replay nocreate no-create
 expect_rc 1 "step 7"
 expect_failed_with "step 7" 'before the call that binds it'
 
 echo "== 8. the app sends the id as a number: the set fails, another JSON type =="
-replay numberid number-id KEPLOY_PROVEN=1
+replay numberid number-id
 expect_rc 1 "step 8"
 expect_failed_with "step 8" 'another JSON type'
 
 UCN="$(basename "$UC" .yaml)"; URN="$(basename "$UR" .yaml)"
 echo "== 8b. the user create answers another id than it stored: the create fails =="
-replay useranswer user-answer-other KEPLOY_PROVEN=1
+replay useranswer user-answer-other
 expect_rc 1 "step 8b"
 [ "$(test_status "$UCN")" = FAILED ] || fail "step 8b: the user create must fail (status: $(test_status "$UCN"))"
 grep -q 'as id to its dependency' "$(REPORT)" || { fail "step 8b: the report does not say the app answered another id than it sent its dependency"; grep -n -A3 'template_failures' "$(REPORT)" | head; }
 sed 's/\x1b\[[0-9;]*m//g' useranswer.log | grep "\"testcase id\": \"$UCN\".*\"passed\": \"false\"" >/dev/null || fail "step 8b: the log does not say the create failed"
 
 echo "== 8c. the user read-back asks its dependency for another id: the read-back fails =="
-replay userread user-wrong-read KEPLOY_PROVEN=1
+replay userread user-wrong-read
 expect_rc 1 "step 8c"
 [ "$(test_status "$URN")" = FAILED ] || fail "step 8c: the read-back must fail (status: $(test_status "$URN"))"
 grep -q "taken at test case $URN request" "$(REPORT)" || { fail "step 8c: the report does not say the id was taken at the test case's request"; grep -nE 'diff:' "$(REPORT)" | head; }
 
-echo "== 9. switch off: the block is not read =="
-replay off ""
-OFF="$(case_statuses)"
-[ "$(echo "$OFF" | grep -c .)" -eq 5 ] || fail "switch off: the report holds $(echo "$OFF" | grep -c .) test cases, want 5"
-grep -q 'variable_mismatch\|kind: variable\|^ *variables:$' "$(REPORT)" && fail "switch off: a report mentions a variable"
-FTN="$(basename "$FORM_TC" .yaml)"
-python3 - "$(REPORT)" "$FTN" <<'PY' || fail "switch off: $FTN body diff was not limited to code_matched (form bytes corrupted?)"
-import json, re, sys
-
-text = open(sys.argv[1], encoding="utf-8").read()
-tc_id = sys.argv[2]
-# Split report entries at each test entry ("- kind: ...") using stdlib only.
-blocks = re.split(r"(?m)^(?=[ \t]*- kind:)", text)
-tc_block = next((b for b in blocks if re.search(rf"(?m)^\s*test_case_id:\s*['\"]?{re.escape(tc_id)}['\"]?\s*$", b)), None)
-assert tc_block is not None, f"missing {tc_id} in report"
-
-def yaml_section(block, key):
-    lines = block.splitlines()
-    for i, line in enumerate(lines):
-        m = re.match(rf"^([ \t]*){re.escape(key)}:[ \t]*$", line)
-        if not m:
-            continue
-        base = len(m.group(1))
-        out = []
-        for sub in lines[i + 1 :]:
-            if not sub.strip():
-                out.append(sub)
-                continue
-            if len(sub) - len(sub.lstrip(" \t")) <= base:
-                break
-            out.append(sub)
-        return "\n".join(out)
-    return None
-
-sc_sec = yaml_section(tc_block, "status_code")
-if sc_sec is not None:
-    assert "normal: false" not in sc_sec, f"status_code diff in {tc_id}: {sc_sec}"
-body_sec = yaml_section(tc_block, "body_result")
-assert body_sec is not None, f"missing body_result in {tc_id}"
-assert "normal: false" in body_sec, "expected code_matched body diff with KEPLOY_PROVEN unset"
-
-def extract_json_field(sec, key):
-    # YAML may serialize the JSON string as single-quoted, double-quoted, bare, or block scalar (| / |-).
-    lines = sec.splitlines()
-    for i, line in enumerate(lines):
-        m = re.match(rf"^([ \t]*)(?:-\s+)?{re.escape(key)}:[ \t]*(.*)$", line)
-        if not m:
-            continue
-        base = len(m.group(1))
-        raw = m.group(2).strip()
-        if raw in ("|", "|-", "|+", ">", ">-", ">+"):
-            chunk = []
-            for sub in lines[i + 1 :]:
-                if not sub.strip():
-                    continue
-                if len(sub) - len(sub.lstrip(" \t")) <= base:
-                    break
-                chunk.append(sub.strip())
-            raw = "".join(chunk)
-        elif raw.startswith("'") and raw.endswith("'"):
-            raw = raw[1:-1].replace("''", "'")
-        elif raw.startswith('"') and raw.endswith('"'):
-            raw = json.loads(raw)
-        return json.loads(raw)
-    raise AssertionError(f"missing {key} in body_result: {sec}")
-
-exp = extract_json_field(body_sec, "expected")
-act = extract_json_field(body_sec, "actual")
-assert exp["note"] == act["note"], f"note drifted: {exp} vs {act}"
-assert exp["tag"] == act["tag"], f"tag drifted: {exp} vs {act}"
-assert exp["code_matched"] is True and act["code_matched"] is False, f"unexpected code_matched: {exp} vs {act}"
-PY
-cp keploy.plain/test-set-0/mocks.yaml "$MOCKS"
-replay offplain ""
-OFFPLAIN="$(case_statuses)"
-[ "$OFF" = "$OFFPLAIN" ] || fail "switch off: the verdicts with the block ($OFF) differ from those without it ($OFFPLAIN)"
-
-echo "== 10. no data race =="
-for f in record.log plain.log follow.log wrong.log stale.log nocreate.log numberid.log useranswer.log userread.log off.log offplain.log; do
+echo "== 9. no data race =="
+for f in record.log plain.log follow.log wrong.log stale.log nocreate.log numberid.log useranswer.log userread.log; do
   grep -q 'WARNING: DATA RACE' "$f" 2>/dev/null && fail "data race in $f"
 done
 

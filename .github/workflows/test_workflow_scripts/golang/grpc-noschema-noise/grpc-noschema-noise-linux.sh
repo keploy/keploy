@@ -210,8 +210,10 @@ expect "5 (a list reordered)" "FAILED MEDIUM SCHEMA_UNCHANGED"
     fail "5 (a list reordered): the learner did not refuse field 11 alone, as UNSTABLE_ORDER"
 
 # 6. A packed list in another order, read with its .proto.
+#    In proven mode response repeated fields are always compared in order
+#    (ResponseIgnoreOrdering is always false).
 replay permuted-ignored permuted "" --proto-dir "$WORK/src/proto" --ignore-ordering=true
-expect "6 (a packed list in another order, order ignored)" "PASSED - -"
+expect "6 (a packed list in another order, order ignored)" "FAILED MEDIUM SCHEMA_UNCHANGED"
 replay permuted-kept permuted "" --proto-dir "$WORK/src/proto"
 expect "6 (a packed list in another order, order kept)" "FAILED MEDIUM SCHEMA_UNCHANGED"
 

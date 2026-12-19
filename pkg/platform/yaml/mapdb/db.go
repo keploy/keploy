@@ -12,7 +12,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/pathsafe"
 	"go.uber.org/zap"
@@ -747,7 +746,7 @@ func placeWorker(mapping *models.Mapping, mv models.MockEntry) bool {
 	switch {
 	case mv.Owner != "":
 		entry.Owner = mv.Owner
-	case provenswitch.On():
+	case true:
 		entry.Owner = owner
 	}
 	mapping.Worker = append(mapping.Worker, *entry)

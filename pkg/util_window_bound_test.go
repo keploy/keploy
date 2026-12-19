@@ -79,7 +79,7 @@ func TestWindowBoundMocksAreServedOnlyInTheirOwnWindow(t *testing.T) {
 		{"no timestamps", time.Time{}, func(m *models.Mock) { m.Spec.ResTimestampMock = time.Time{} }, false, dropped, window},
 		{"response before request", after.Add(time.Second), func(m *models.Mock) {
 			m.Spec.ResTimestampMock = m.Spec.ReqTimestampMock.Add(-time.Millisecond)
-		}, false, dropped, dropped},
+		}, false, dropped, window},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// filterByTimeStampTierAware (through its exported entry) puts the

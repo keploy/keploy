@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -18,7 +17,6 @@ import (
 // no longer pair with, drops them; a write of the test's mocks, and one for a
 // test that did not run, keeps them.
 func TestUpsertCasesKeepsEachTestsCaseVariables(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Date(2026, 11, 9, 9, 0, 0, 0, time.UTC)
 	name := models.MockVariables{"name": {Recorded: "app-1", Bind: models.CaseBind("post-apps-1", "body.name")}}
 	suite := models.MockVariables{"suite": {Recorded: "suite-2", Bind: models.CaseBind("post-suites-2", "body.name")}}
