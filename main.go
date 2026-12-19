@@ -23,6 +23,7 @@ import (
 	"go.keploy.io/server/v3/cli/provider"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
+	"go.keploy.io/server/v3/pkg/client/app"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/utils"
@@ -85,10 +86,17 @@ var newLogger = runLogger
 // runLogger is log.New, less the log file for a run whose stdout is a document
 // (provider.WantsMachineOutput: --json, `report --format json`): such a run
 // names no log, so it creates none, and one killed before its flags are
-// checked leaves nothing in the temp directory.
+// checked leaves nothing in the temp directory. Its console sink moves
+// to stderr here, at logger creation, not only when ValidateFlags later
+// redirects again: startup code below (HEAP_PROFILE, GOMEMLIMIT_MB,
+// pprof) logs before cobra parses anything, and one such line on stdout
+// corrupts the document (config schema JSON included).
 func runLogger() (*zap.Logger, *os.File, error) {
 	if provider.WantsMachineOutput(os.Args) {
-		logger, err := log.NewWithoutFile()
+		if _, err := log.NewWithoutFile(); err != nil {
+			return nil, nil, err
+		}
+		logger, err := log.RedirectToStderr()
 		return logger, nil, err
 	}
 	return log.New()
@@ -271,15 +279,18 @@ func start(ctx context.Context) {
 		}()
 	}
 
+	// Compose-temp cleanup: removes only paths this process
+	// registered at creation time whose bytes still match that
+	// registration (pkg/client/app.DeleteCreatedComposeTmps). A
+	// pathname alone cannot prove ownership — a concurrent run
+	// truncates the same docker-compose-tmp.yaml in place — and
+	// absence-at-startup snapshots have the same flaw, while
+	// read-only commands register nothing.
 	defer func() {
-		if os.Getenv("KEPLOY_INDOCKER") != "true" {
-			_ = utils.DeleteFileIfExists(logger, "docker-compose-tmp.yaml")
-			if extras, err := filepath.Glob("docker-compose-tmp-[0-9]*.yaml"); err == nil {
-				for _, f := range extras {
-					_ = utils.DeleteFileIfExists(logger, f)
-				}
-			}
+		if os.Getenv("KEPLOY_INDOCKER") == "true" {
+			return
 		}
+		app.DeleteCreatedComposeTmps(logger)
 	}()
 	defer utils.Recover(logger)
 

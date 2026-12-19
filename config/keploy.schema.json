@@ -1,0 +1,1267 @@
+{
+  "$defs": {
+    "Agent": {
+      "additionalProperties": false,
+      "properties": {
+        "agentPort": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "agentURI": {
+          "type": "string"
+        },
+        "allowEgress": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "appDNS": {
+          "$ref": "#/$defs/AppDNS"
+        },
+        "appExtraHosts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "appNetworks": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "appPorts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "buildDelay": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cAJavaHome": {
+          "type": "string"
+        },
+        "capturePackets": {
+          "type": "boolean"
+        },
+        "channelBindingShim": {
+          "type": "boolean"
+        },
+        "clientNSPID": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "clientPIDNS": {
+          "type": "string"
+        },
+        "commandType": {
+          "type": "string"
+        },
+        "configPath": {
+          "type": "string"
+        },
+        "container": {
+          "type": "string"
+        },
+        "disableHandshakeHold": {
+          "type": "boolean"
+        },
+        "dnsPort": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dockerDelay": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enableIPv6Redirect": {
+          "type": "boolean"
+        },
+        "enableSampling": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "enableTesting": {
+          "type": "boolean"
+        },
+        "extraArgs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "fromContainer": {
+          "type": "string"
+        },
+        "fromContainerWasRunning": {
+          "type": "boolean"
+        },
+        "globalPassthrough": {
+          "type": "boolean"
+        },
+        "hostGateway": {
+          "type": "boolean"
+        },
+        "inMemoryCompose": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "incomingProxyPort": {
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "isDocker": {
+          "type": "boolean"
+        },
+        "keployContainer": {
+          "type": "string"
+        },
+        "memoryLimit": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mockMode": {
+          "type": "boolean"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "networkAliases": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        },
+        "opportunisticTLSIntercept": {
+          "type": "boolean"
+        },
+        "passThroughPorts": {
+          "items": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "proxyPort": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "recordBufferConsumerStallGrace": {
+          "anyOf": [
+            {
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
+              "type": "string"
+            },
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            }
+          ]
+        },
+        "recordBufferHalfCloseGrace": {
+          "anyOf": [
+            {
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
+              "type": "string"
+            },
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            }
+          ]
+        },
+        "recordBufferMaxMemoryPerConn": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "recordBufferQueueSize": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "recordRequests": {
+          "type": "boolean"
+        },
+        "settleReads": {
+          "type": "boolean"
+        },
+        "synchronous": {
+          "type": "boolean"
+        },
+        "upstreamTLSCACert": {
+          "type": "string"
+        },
+        "upstreamTLSVerify": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "AppDNS": {
+      "additionalProperties": false,
+      "properties": {
+        "options": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "search": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "servers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Async": {
+      "additionalProperties": false,
+      "properties": {
+        "lanes": {
+          "items": {
+            "$ref": "#/$defs/AsyncLane"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "AsyncLane": {
+      "additionalProperties": false,
+      "properties": {
+        "match": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "matchQuery": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "name": {
+          "type": "string"
+        },
+        "throttleMs": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "type": {
+          "type": "string"
+        },
+        "volatileParams": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "BypassRule": {
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "port": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "Contract": {
+      "additionalProperties": false,
+      "properties": {
+        "download": {
+          "type": "boolean"
+        },
+        "driven": {
+          "type": "string"
+        },
+        "generate": {
+          "type": "boolean"
+        },
+        "mappings": {
+          "$ref": "#/$defs/Mappings"
+        },
+        "path": {
+          "type": "string"
+        },
+        "services": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tests": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "EndpointNoise": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        },
+        "header": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        },
+        "method": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "Filter": {
+      "additionalProperties": false,
+      "properties": {
+        "filterPolicy": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "host": {
+          "type": "string"
+        },
+        "matchType": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "port": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "urlMethods": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Globalnoise": {
+      "additionalProperties": false,
+      "properties": {
+        "endpoints": {
+          "items": {
+            "$ref": "#/$defs/EndpointNoise"
+          },
+          "type": "array"
+        },
+        "global": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "type": "object"
+        },
+        "test-sets": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": "object"
+            },
+            "type": "object"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "Mappings": {
+      "additionalProperties": false,
+      "properties": {
+        "self": {
+          "type": "string"
+        },
+        "servicesMapping": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "MockCmd": {
+      "additionalProperties": false,
+      "properties": {
+        "coverageReport": {
+          "type": "string"
+        },
+        "emitMockEvents": {
+          "type": "boolean"
+        },
+        "local": {
+          "type": "boolean"
+        },
+        "minCoverage": {
+          "type": "number"
+        },
+        "name": {
+          "type": "string"
+        },
+        "onMiss": {
+          "type": "string"
+        },
+        "real": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "recordRequests": {
+          "type": "boolean"
+        },
+        "recordTimer": {
+          "anyOf": [
+            {
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
+              "type": "string"
+            },
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            }
+          ]
+        },
+        "runOnly": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "strict": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "PassThroughRule": {
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "pathPrefix": {
+          "type": "boolean"
+        },
+        "port": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queryKeys": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ProtocolSettings": {
+      "additionalProperties": false,
+      "properties": {
+        "port": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "Record": {
+      "additionalProperties": false,
+      "properties": {
+        "basePath": {
+          "type": "string"
+        },
+        "capturePackets": {
+          "type": "boolean"
+        },
+        "channelBindingShim": {
+          "type": "boolean"
+        },
+        "disableHandshakeHold": {
+          "type": "boolean"
+        },
+        "enableSampling": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "filters": {
+          "items": {
+            "$ref": "#/$defs/Filter"
+          },
+          "type": "array"
+        },
+        "globalPassthrough": {
+          "type": "boolean"
+        },
+        "ignoreStaticAssets": {
+          "type": "boolean"
+        },
+        "memoryLimit": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "metadata": {
+          "type": "string"
+        },
+        "mockFormat": {
+          "type": "string"
+        },
+        "opportunisticTlsIntercept": {
+          "type": "boolean"
+        },
+        "passThroughHosts": {
+          "items": {
+            "$ref": "#/$defs/PassThroughRule"
+          },
+          "type": "array"
+        },
+        "passThroughPorts": {
+          "items": {
+            "$ref": "#/$defs/PassThroughRule"
+          },
+          "type": "array"
+        },
+        "recordBuffer": {
+          "$ref": "#/$defs/RecordBuffer"
+        },
+        "recordTimer": {
+          "anyOf": [
+            {
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
+              "type": "string"
+            },
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            }
+          ]
+        },
+        "sync": {
+          "type": "boolean"
+        },
+        "testCaseNaming": {
+          "type": "string"
+        },
+        "tlsPrivateKeyPath": {
+          "type": "string"
+        },
+        "upstreamTls": {
+          "$ref": "#/$defs/UpstreamTLS"
+        },
+        "workerMocks": {
+          "items": {
+            "$ref": "#/$defs/WorkerMockRule"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "RecordBuffer": {
+      "additionalProperties": false,
+      "properties": {
+        "consumerStallGrace": {
+          "anyOf": [
+            {
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
+              "type": "string"
+            },
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            }
+          ]
+        },
+        "halfCloseGrace": {
+          "anyOf": [
+            {
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
+              "type": "string"
+            },
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            }
+          ]
+        },
+        "maxMemoryPerConnection": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queueSize": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "RedisConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "drawn": {
+          "items": {
+            "$ref": "#/$defs/RedisDrawnPlace"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "RedisDrawnPlace": {
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ReplaceWith": {
+      "additionalProperties": false,
+      "properties": {
+        "global": {
+          "$ref": "#/$defs/ReplaceWithMap"
+        },
+        "test-sets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ReplaceWithMap"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "ReplaceWithMap": {
+      "additionalProperties": false,
+      "properties": {
+        "port": {
+          "additionalProperties": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "propertyNames": {
+            "pattern": "^(0[xX]_?[0-9a-fA-F]+(_[0-9a-fA-F]+)*|0[oO]_?[0-7]+(_[0-7]+)*|0[bB]_?[01]+(_[01]+)*|0(_[0-7]+|[0-7]+(_[0-7]+)*)?|[1-9][0-9]*(_[0-9]+)*)$"
+          },
+          "type": "object"
+        },
+        "url": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "Report": {
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "type": "string"
+        },
+        "reportPath": {
+          "type": "string"
+        },
+        "selectedTestSets": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        },
+        "showFullBody": {
+          "type": "boolean"
+        },
+        "summary": {
+          "type": "boolean"
+        },
+        "testCaseIDs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "SessionCallRule": {
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "pathPrefix": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "Templatize": {
+      "additionalProperties": false,
+      "properties": {
+        "testSets": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Test": {
+      "additionalProperties": false,
+      "properties": {
+        "allowEgress": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "apiTimeout": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "appReadyProbeAddr": {
+          "type": "string"
+        },
+        "assertDependencies": {
+          "type": "boolean"
+        },
+        "autoReplay": {
+          "type": "boolean"
+        },
+        "basePath": {
+          "type": "string"
+        },
+        "compareAll": {
+          "type": "boolean"
+        },
+        "connectionPoolIdleRetention": {
+          "anyOf": [
+            {
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
+              "type": "string"
+            },
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            }
+          ]
+        },
+        "coverageReportPath": {
+          "type": "string"
+        },
+        "delay": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "disableAppReadyProbe": {
+          "type": "boolean"
+        },
+        "disableAutoHeaderNoise": {
+          "type": "boolean"
+        },
+        "disableLineCoverage": {
+          "type": "boolean"
+        },
+        "disableMockCorrelation": {
+          "type": "boolean"
+        },
+        "disableStatefulMocks": {
+          "type": "boolean"
+        },
+        "fallBackOnMiss": {
+          "type": "boolean"
+        },
+        "globalNoise": {
+          "$ref": "#/$defs/Globalnoise"
+        },
+        "grpcPort": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "healthPath": {
+          "type": "string"
+        },
+        "healthPollTimeout": {
+          "anyOf": [
+            {
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
+              "type": "string"
+            },
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            }
+          ]
+        },
+        "healthScheme": {
+          "type": "string"
+        },
+        "healthUrl": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "ignoreOrdering": {
+          "type": "boolean"
+        },
+        "ignoredTests": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        },
+        "jacocoAgentPath": {
+          "type": "string"
+        },
+        "keepAppAlive": {
+          "type": "boolean"
+        },
+        "language": {
+          "type": "string"
+        },
+        "maxFailAttempts": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxFlakyChecks": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mockNoiseDetection": {
+          "type": "boolean"
+        },
+        "mockNoiseStrict": {
+          "type": "boolean"
+        },
+        "mocking": {
+          "type": "boolean"
+        },
+        "mongoPassword": {
+          "type": "string"
+        },
+        "mustPass": {
+          "type": "boolean"
+        },
+        "neverExcuseHeaders": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "port": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "preserveFailedMocks": {
+          "type": "boolean"
+        },
+        "protoDir": {
+          "type": "string"
+        },
+        "protoFile": {
+          "type": "string"
+        },
+        "protoInclude": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "protocol": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ProtocolSettings"
+          },
+          "type": "object"
+        },
+        "removeUnusedMocks": {
+          "type": "boolean"
+        },
+        "replaceWith": {
+          "$ref": "#/$defs/ReplaceWith"
+        },
+        "schemaMatch": {
+          "type": "boolean"
+        },
+        "schemaNoiseDetection": {
+          "type": "boolean"
+        },
+        "schemaNoiseStrict": {
+          "type": "boolean"
+        },
+        "selectedTests": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        },
+        "skipCoverage": {
+          "type": "boolean"
+        },
+        "ssePort": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "strictFailure": {
+          "type": "boolean"
+        },
+        "strictMockWindow": {
+          "type": "boolean"
+        },
+        "updateTemplate": {
+          "type": "boolean"
+        },
+        "updateTestMapping": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "UpstreamTLS": {
+      "additionalProperties": false,
+      "properties": {
+        "caCert": {
+          "type": "string"
+        },
+        "verify": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "WorkerMockRule": {
+      "additionalProperties": false,
+      "properties": {
+        "createdAt": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "createdBy": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "match": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "note": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "timeFields": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "agent": {
+      "$ref": "#/$defs/Agent"
+    },
+    "appId": {
+      "maximum": 18446744073709551615,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "appName": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "async": {
+      "$ref": "#/$defs/Async"
+    },
+    "buildDelay": {
+      "maximum": 18446744073709551615,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "bypassRules": {
+      "items": {
+        "$ref": "#/$defs/BypassRule"
+      },
+      "type": "array"
+    },
+    "cmdType": {
+      "type": "string"
+    },
+    "command": {
+      "type": "string"
+    },
+    "configPath": {
+      "type": "string"
+    },
+    "containerName": {
+      "type": "string"
+    },
+    "contract": {
+      "$ref": "#/$defs/Contract"
+    },
+    "debug": {
+      "type": "boolean"
+    },
+    "disableANSI": {
+      "type": "boolean"
+    },
+    "disableMapping": {
+      "type": "boolean"
+    },
+    "disableMysqlAutoDetect": {
+      "type": "boolean"
+    },
+    "disableMysqlEndpointDrift": {
+      "type": "boolean"
+    },
+    "disablePgTimeSliceCohort": {
+      "type": "boolean"
+    },
+    "disableTele": {
+      "type": "boolean"
+    },
+    "dnsPort": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "e2e": {
+      "type": "boolean"
+    },
+    "fromContainer": {
+      "type": "string"
+    },
+    "generateGithubActions": {
+      "type": "boolean"
+    },
+    "inCi": {
+      "type": "boolean"
+    },
+    "incomingProxyPort": {
+      "maximum": 65535,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "jsonOutput": {
+      "type": "boolean"
+    },
+    "keployContainer": {
+      "type": "string"
+    },
+    "keployNetwork": {
+      "type": "string"
+    },
+    "mock": {
+      "$ref": "#/$defs/MockCmd"
+    },
+    "mysqlPorts": {
+      "items": {
+        "maximum": 4294967295,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": "array"
+    },
+    "networkName": {
+      "type": "string"
+    },
+    "path": {
+      "type": "string"
+    },
+    "port": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "proxyPort": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "record": {
+      "$ref": "#/$defs/Record"
+    },
+    "redis": {
+      "$ref": "#/$defs/RedisConfig"
+    },
+    "report": {
+      "$ref": "#/$defs/Report"
+    },
+    "retryPassing": {
+      "type": "boolean"
+    },
+    "serverPort": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "sessionCalls": {
+      "items": {
+        "$ref": "#/$defs/SessionCallRule"
+      },
+      "type": "array"
+    },
+    "storageFormat": {
+      "type": "string"
+    },
+    "templatize": {
+      "$ref": "#/$defs/Templatize"
+    },
+    "test": {
+      "$ref": "#/$defs/Test"
+    }
+  },
+  "title": "keploy.yml",
+  "type": "object"
+}
