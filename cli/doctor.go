@@ -38,7 +38,14 @@ func Doctor(ctx context.Context, _ *zap.Logger, _ *config.Config, _ ServiceFacto
 			"would block or degrade a recording, with a remediation for each " +
 			"non-pass check. Changes nothing on the host. Exits non-zero only " +
 			"when a required check fails (missing privileges on Linux). " +
-			"Use --json for a machine-readable result.",
+			"Use --json for a machine-readable result.\n\n" +
+			"JSON output is a single document: {\"checks\": [...], \"summary\": {...}}. " +
+			"Each check has name (string), status (\"pass\", \"warn\", \"fail\" or \"skip\"), " +
+			"detail (what was found), remediation (advice for non-pass checks; omitted " +
+			"when empty) and required (true only for checks that gate the exit status). " +
+			"summary counts checks by status: {\"pass\": N, \"warn\": N, \"fail\": N, " +
+			"\"skip\": N}. Only a required check with status \"fail\" makes the command " +
+			"exit non-zero.",
 		Example:      "keploy doctor\nkeploy doctor --json | jq .summary",
 		SilenceUsage: true,
 		// Validate resolves --json (above); AddFlags below registers the
