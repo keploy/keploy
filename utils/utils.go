@@ -2975,11 +2975,11 @@ func dockerLongFlagValue(cmd string, names ...string) string {
 	}
 	for i, part := range parts {
 		for _, name := range names {
-			if part == name && i+1 < len(parts) {
+			// An empty value, "--flag=" or "--flag \"\"", is not a value: keep
+			// scanning, so it cannot swallow a real occurrence later in the command.
+			if part == name && i+1 < len(parts) && parts[i+1] != "" {
 				return parts[i+1]
 			}
-			// An empty "--flag=" is not a value: keep scanning, so it cannot
-			// swallow a real occurrence later in the command.
 			if value, ok := strings.CutPrefix(part, name+"="); ok && value != "" {
 				return value
 			}
