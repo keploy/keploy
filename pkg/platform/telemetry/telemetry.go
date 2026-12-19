@@ -2,9 +2,7 @@
 package telemetry
 
 import (
-	"bytes"
 	"context"
-	"io"
 	"net/http"
 	"os"
 	"runtime"
@@ -53,6 +51,17 @@ type Telemetry struct {
 	flushOnce     sync.Once
 	flushDone     chan struct{} // closed when flush loop exits; initialized in NewTelemetry
 	closeCh       chan struct{} // signals the flush loop to stop
+
+	// Retry configuration hooks (zero values use defaults; settable in unit tests).
+	retryBaseDelay time.Duration
+	retryMaxDelay  time.Duration
+	sleepFn        func(ctx context.Context, d time.Duration) bool
+	nowFn          func() time.Time
+
+	// dispatchCtx is passed to in-flight postEvent calls and canceled when
+	// Shutdown finishes waiting so retries abort promptly past shutdown.
+	dispatchCtx    context.Context
+	dispatchCancel context.CancelFunc
 }
 
 type Options struct {
@@ -72,6 +81,7 @@ func NewTelemetry(logger *zap.Logger, opt Options) *Telemetry {
 	if edition == "" {
 		edition = utils.CurrentEdition()
 	}
+	dispatchCtx, dispatchCancel := context.WithCancel(context.Background())
 	return &Telemetry{
 		Enabled:        opt.Enabled,
 		logger:         logger,
@@ -79,9 +89,11 @@ func NewTelemetry(logger *zap.Logger, opt Options) *Telemetry {
 		Edition:        edition,
 		GlobalMap:      gm,
 		InstallationID: opt.InstallationID,
-		client:         &http.Client{Timeout: 2 * time.Second}, // matches Shutdown drain timeout
+		client:         defaultHTTPClient(), // matches Shutdown drain timeout
 		flushDone:      make(chan struct{}),
 		closeCh:        make(chan struct{}),
+		dispatchCtx:    dispatchCtx,
+		dispatchCancel: dispatchCancel,
 	}
 }
 
@@ -417,30 +429,19 @@ func (tel *Telemetry) dispatchEvent(targetURL, eventType string, tracked bool, o
 		}()
 
 		event.SentAt = currentNow().UTC().Format(time.RFC3339)
-
-		bin, err := marshalEvent(event)
-		if err != nil {
-			return
+		ctx := tel.dispatchCtx
+		if ctx == nil {
+			ctx = context.Background()
 		}
-
-		req, err := http.NewRequest(http.MethodPost, targetURL, bytes.NewBuffer(bin))
-		if err != nil {
-			return
-		}
-		req.Header.Set("Content-Type", "application/json; charset=utf-8")
-		utils.SetClientVersionHeadersFor(req.Header, event.KeployVersion, event.Edition)
-
-		resp, err := tel.client.Do(req)
-		if err != nil {
-			return
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
+		tel.postEvent(ctx, targetURL, event)
 	}()
 }
 
 func (tel *Telemetry) Shutdown() {
 	if !tel.Enabled {
+		if tel.dispatchCancel != nil {
+			tel.dispatchCancel()
+		}
 		return
 	}
 
@@ -454,6 +455,10 @@ func (tel *Telemetry) Shutdown() {
 		return
 	}
 	tel.mu.Unlock()
+
+	if tel.dispatchCancel != nil {
+		defer tel.dispatchCancel()
+	}
 
 	// Signal the flush loop and any Ping ticker goroutines to exit.
 	close(tel.closeCh)
