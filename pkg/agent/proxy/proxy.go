@@ -132,6 +132,9 @@ type Proxy struct {
 	// portMover, set before StartProxy (SetPortMover), lets the proxy and its
 	// DNS server move off a taken port, and is told where they listen.
 	portMover func(proxyPort, dnsPort uint32) error
+	// onDialWhileHeld, nil in production, lets unit tests count held-handshake
+	// dial attempts without altering behavior.
+	onDialWhileHeld func()
 	// agentPort is the port the agent's server binds once the proxy has
 	// started (--port): a move never takes it (bindOrMove).
 	agentPort uint32
@@ -211,6 +214,10 @@ type Proxy struct {
 	// session, it cannot record: a server-first protocol it relays
 	// (relayServerFirst).
 	serverFirstSaid saidOnce
+	// metadataBlockSaid rate-limits the replay warning logged once per
+	// destination when a live-egress option is skipped for a cloud metadata
+	// endpoint.
+	metadataBlockSaid saidOnce
 	// serverFirstDests is the destinations found to speak a server-first
 	// protocol: a later record connection to one, its port learned not to
 	// be MySQL, is probed again rather than skipped (probeMysql), so it is
@@ -3743,14 +3750,22 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		return err
 	}
 
+	if rule.Mode == models.MODE_TEST {
+		ctx = util.WithBlockMetadataDials(ctx)
+		parserCtx = util.WithBlockMetadataDials(parserCtx)
+	}
+
 	// A mock.real destination (proven switch only) is decided here, before
 	// the MySQL probe or anything else reads the connection, and relayed to
 	// the real thing (design v14 §4). Anything else continues below, reading
 	// any bytes keploy read to name the connection from the returned conn.
-	if handled, conn, err := p.serveReal(parserCtx, srcConn, dstAddr, containerRepo, clientConnID, realOrigin(destInfo), predialed); handled {
+	handledReal, metadataBlocked, conn, err := p.serveRealChecked(parserCtx, rule.Mode, srcConn, dstAddr, containerRepo, clientConnID, realOrigin(destInfo), predialed)
+	if handledReal {
 		return err
-	} else {
-		srcConn = conn
+	}
+	srcConn = conn
+	allowConnBypass := func(host string) bool {
+		return !metadataBlocked && allowReplayBypass(rule.Mode, dstAddr, host)
 	}
 
 	// Opportunistic TLS intercept: a separate passthrough variant
@@ -3765,35 +3780,49 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// From the session's snapshot, as the handshake hold decides it: the
 	// proxy field is rewritten by Record while connections are handled.
 	if outgoingOpts.OpportunisticTLSIntercept {
-		if err := p.opportunisticTLSIntercept(parserCtx, rule.Mode, srcConn, dstAddr, predialed, rule.Backdate, outgoingOpts); err != nil {
-			utils.LogError(p.logger, err, "opportunistic TLS intercept failed",
-				zap.String("server address", dstAddr))
-			return err
+		if allowConnBypass("") {
+			if err := p.opportunisticTLSIntercept(parserCtx, rule.Mode, srcConn, dstAddr, predialed, rule.Backdate, outgoingOpts); err != nil {
+				if errors.Is(err, util.ErrMetadataDialBlocked) {
+					p.warnMetadataReplayBlockedOnce(dstAddr)
+					return nil
+				}
+				utils.LogError(p.logger, err, "opportunistic TLS intercept failed",
+					zap.String("server address", dstAddr))
+				return err
+			}
+			return nil
 		}
-		return nil
+		p.warnMetadataReplayBlockedOnce(dstAddr)
 	}
 
 	//check for global passthrough in test mode
 	if p.GlobalPassthrough || (!rule.Mocking && (rule.Mode == models.MODE_TEST)) {
-		dstConn, err = util.DialDestination(parserCtx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: predialed})
-		if err != nil {
-			utils.LogError(p.logger, err, "failed to dial the conn to destination server", zap.Uint32("proxy port", p.Port), zap.String("server address", dstAddr), zap.String("next_step", util.NextStepDialDestination))
-			return err
-		}
+		if allowConnBypass("") {
+			dstConn, err = util.DialDestination(parserCtx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: predialed})
+			if err != nil {
+				if errors.Is(err, util.ErrMetadataDialBlocked) {
+					p.warnMetadataReplayBlockedOnce(dstAddr)
+					return nil
+				}
+				utils.LogError(p.logger, err, "failed to dial the conn to destination server", zap.Uint32("proxy port", p.Port), zap.String("server address", dstAddr), zap.String("next_step", util.NextStepDialDestination))
+				return err
+			}
 
-		err = p.globalPassThrough(parserCtx, srcConn, dstConn)
-		if err != nil {
-			utils.LogError(p.logger, err, "failed to handle the global pass through")
-			return err
+			err = p.globalPassThrough(parserCtx, srcConn, dstConn)
+			if err != nil {
+				utils.LogError(p.logger, err, "failed to handle the global pass through")
+				return err
+			}
+			return nil
 		}
-		return nil
+		p.warnMetadataReplayBlockedOnce(dstAddr)
 	}
 	// keploy test of a connection to a port a bypassRule with a host or a
 	// path names: one whose server speaks first, which shows keploy no host
 	// and which keploy record passed through, is passed through before its
 	// client's bytes are read (lookUndecidedReplay). Not listed mocked.
 	looked := false
-	if rule.Mode == models.MODE_TEST {
+	if rule.Mode == models.MODE_TEST && allowConnBypass("") {
 		look, err := p.lookUndecidedReplay(parserCtx, p.logger, srcConn, dstAddr, predialed, uint(destInfo.Port), outgoingOpts.Rules)
 		srcConn = look.Src
 		if look.Predialed != nil {
@@ -3806,6 +3835,9 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		}
 		if err != nil {
 			switch {
+			case errors.Is(err, util.ErrMetadataDialBlocked):
+				p.warnMetadataReplayBlockedOnce(dstAddr)
+				return nil
 			case refusedLocally(err):
 				p.logger.Debug("nothing is listening at the destination yet; the caller sees the connection refused", zap.String("server address", dstAddr))
 			case errors.Is(err, errLookIncomplete):
@@ -3874,9 +3906,12 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	serverFirst := probe.Reason == reasonServerFirst || probe.Reason == reasonRefusedAtAccept
 	if serverFirst || probe.IsMySQL {
 		if undecided := bypassRulesUndecided(p.logger, outgoingOpts.Rules, uint(destInfo.Port), "", false); len(undecided) > 0 {
-			return p.passBypassRulesUndecided(parserCtx, p.logger, srcConn, &dstConn, func() (net.Conn, error) {
-				return util.DialDestination(parserCtx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: predialed})
-			}, undecided, dstAddr, "")
+			if allowConnBypass("") {
+				return p.passBypassRulesUndecided(parserCtx, p.logger, srcConn, &dstConn, func() (net.Conn, error) {
+					return util.DialDestination(parserCtx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: predialed})
+				}, undecided, dstAddr, "")
+			}
+			p.warnMetadataReplayBlockedOnce(dstAddr)
 		}
 	}
 	if rule.Mode != models.MODE_TEST && serverFirst {
@@ -4215,11 +4250,18 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		}
 		hosts.add(name)
 		if bypassRule, ok := bypassByServerName(p.logger, outgoingOpts.Rules, name, uint(destInfo.Port)); ok && helloErr == nil {
-			p.logger.Debug("a bypassRule names the TLS server the client asks for; passing the connection through before keploy's TLS",
-				zap.String("serverName", models.HostLogName(parserCtx, name)), zap.String("ruleHost", bypassRule.Host), zap.Uint("rulePort", bypassRule.Port))
-			return p.passBypassRulesUndecided(parserCtx, p.logger, srcConn, &dstConn, func() (net.Conn, error) {
-				return util.DialDestination(parserCtx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: predialed})
-			}, nil, dstAddr, name)
+			if allowConnBypass(name) {
+				p.logger.Debug("a bypassRule names the TLS server the client asks for; passing the connection through before keploy's TLS",
+					zap.String("serverName", models.HostLogName(parserCtx, name)), zap.String("ruleHost", bypassRule.Host), zap.Uint("rulePort", bypassRule.Port))
+				return p.passBypassRulesUndecided(parserCtx, p.logger, srcConn, &dstConn, func() (net.Conn, error) {
+					return util.DialDestination(parserCtx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: predialed})
+				}, nil, dstAddr, name)
+			}
+			target := name
+			if target == "" {
+				target = dstAddr
+			}
+			p.warnMetadataReplayBlockedOnce(target)
 		}
 	}
 
@@ -4675,11 +4717,21 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// before. An HTTP call in a plain tunnel is the HTTP parser's to decide.
 	if serverName != "" && (isTLS || !httpParsed) {
 		if _, ok := bypassByServerName(logger, outgoingOpts.Rules, serverName, uint(destInfo.Port)); ok {
-			return p.passBypassRulesUndecided(parserCtx, logger, srcConn, &dstConn, dialServer, nil, dstAddr, serverName)
+			if allowConnBypass(serverName) {
+				return p.passBypassRulesUndecided(parserCtx, logger, srcConn, &dstConn, dialServer, nil, dstAddr, serverName)
+			}
+			p.warnMetadataReplayBlockedOnce(serverName)
 		}
 	}
 	if undecided := bypassRulesUndecided(logger, outgoingOpts.Rules, uint(destInfo.Port), serverName, httpParsed); len(undecided) > 0 {
-		return p.passBypassRulesUndecided(parserCtx, logger, srcConn, &dstConn, dialServer, undecided, dstAddr, serverName)
+		if allowConnBypass(serverName) {
+			return p.passBypassRulesUndecided(parserCtx, logger, srcConn, &dstConn, dialServer, undecided, dstAddr, serverName)
+		}
+		target := serverName
+		if target == "" {
+			target = dstAddr
+		}
+		p.warnMetadataReplayBlockedOnce(target)
 	}
 	if looked {
 		// Nothing below dials with it in keploy test: a call a bypassRule
@@ -4818,6 +4870,10 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			}
 			err := matchedParser.MockOutgoing(testCtx, srcConn, dstCfg, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
 			p.countParserPanic(testCtx, err, parserType, dstAddr)
+			if errors.Is(err, util.ErrMetadataDialBlocked) {
+				p.warnMetadataReplayBlockedOnce(dstAddr)
+				return nil
+			}
 			if err != nil && err != io.EOF && !errors.Is(err, context.Canceled) && !isNetworkClosedErr(err) {
 				// Send specific error type to error channel for external monitoring
 				return p.mockFailedFrom(parserCtx, logger, err, srcPid, srcInst, dstCfg)
