@@ -34,6 +34,19 @@ const quietWindow = 10 * time.Millisecond
 // without bound.
 const readOnLimit = 64 * pUtil.ReadChunkSize
 
+// maxStreamExtendBytes caps how many bytes an actively streaming request (full
+// reads or unread socket data) may slide the read deadline past its initial
+// window before falling back to the normal window end, so an unbounded
+// firehose still terminates.
+var maxStreamExtendBytes int64 = 256 << 20
+
+// bulkStreamThreshold is the bytes already read in the current request above
+// which a mid-transfer read timeout with unread bytes still queued in the
+// socket (for example a container CFS throttle pause during a multi-MiB write)
+// continues sliding the deadline up to maxStreamExtendBytes instead of
+// latching readOnLimit (2 MiB).
+const bulkStreamThreshold int64 = 1 << 20
+
 // decodeGeneric answers the client's requests from the mocks, on a goroutine,
 // and returns only once that goroutine has returned, ctx's end included: then
 // its read or write of clientConn is ended (pUtil.InterruptOnDone), and it is
@@ -91,6 +104,10 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 			// readOn: what the reads past the look returned.
 			looked, left, drained, readOn := false, int64(0), false, 0
 			var lookTotal int64
+			var totalRead int64
+			for _, b := range genericRequests {
+				totalRead += int64(len(b))
+			}
 
 			// To read the stream of request packets from the client. The
 			// connection's end is its EOF, which ReadBytes returns at the
@@ -129,6 +146,7 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 						release, holding = integrations.HoldRequest(ctx), true
 					}
 					genericRequests = append(genericRequests, buffer)
+					totalRead += int64(len(buffer))
 					if first.IsZero() {
 						first = time.Now()
 					}
@@ -137,6 +155,24 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 					logger.Debug("the client closed the generic connection")
 					ended = true
 					break
+				}
+				// A multi-MiB generic request (for example under container CPU
+				// limits) can take longer than quietWindow to stream through
+				// the socket even when the client never pauses. While full
+				// reads (or unread socket bytes) keep arriving before any
+				// timeout, slide the deadline forward lazily when under half a
+				// window remains so active bulk writes are not cut mid-stream.
+				// Small trickle reads (< 4 KiB with an empty socket) never
+				// slide the deadline, keeping trickle streams bounded.
+				if !looked && !timeout && len(buffer) > 0 && totalRead < maxStreamExtendBytes {
+					now := time.Now()
+					if rem := deadline.Sub(now); rem > 0 && rem < quietWindow/2 && (len(buffer) >= 4096 || pUtil.UnreadBytes(clientConn) > 0) {
+						deadline = now.Add(quietWindow)
+						if err := clientConn.SetReadDeadline(deadline); err != nil {
+							utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+							return
+						}
+					}
 				}
 				if looked {
 					if readOn += len(buffer); int64(readOn) >= lookTotal+readOnLimit {
@@ -206,6 +242,20 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 				// beyond what the socket held at the look.
 				if timeout && !first.IsZero() {
 					if unread := pUtil.UnreadBytes(clientConn); unread > 0 {
+						// Mid-stream stall (such as container CFS quota
+						// throttling) during an active multi-MiB transfer:
+						// while unread bytes remain queued in the socket and
+						// totalRead is under maxStreamExtendBytes, resume the
+						// sliding window rather than cutting the write at
+						// readOnLimit (2 MiB).
+						if !looked && totalRead >= bulkStreamThreshold && totalRead < maxStreamExtendBytes {
+							deadline = time.Now().Add(quietWindow)
+							if err := clientConn.SetReadDeadline(deadline); err != nil {
+								utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+								return
+							}
+							continue
+						}
 						if !looked {
 							looked, left, lookTotal = true, unread, unread
 						}
