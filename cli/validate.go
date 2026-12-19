@@ -23,7 +23,7 @@ func init() {
 // or the agent, and changes nothing on disk. It exits non-zero when
 // any error-severity finding exists. --path may point at the project
 // root (containing keploy/) or at the keploy folder itself.
-func ValidateCmd(ctx context.Context, _ *zap.Logger, _ *config.Config, _ ServiceFactory, cmdConfigurator CmdConfigurator) *cobra.Command {
+func ValidateCmd(ctx context.Context, logger *zap.Logger, _ *config.Config, _ ServiceFactory, cmdConfigurator CmdConfigurator) *cobra.Command {
 	var path string
 	cmd := &cobra.Command{
 		Use:   "validate",
@@ -62,6 +62,7 @@ func ValidateCmd(ctx context.Context, _ *zap.Logger, _ *config.Config, _ Service
 	cmd.Flags().StringVarP(&path, "path", "p", ".", "Project root containing the keploy folder, or the keploy folder itself")
 
 	if err := cmdConfigurator.AddFlags(cmd); err != nil {
+		utils.LogError(logger, err, "failed to add validate flags")
 		return nil
 	}
 	return cmd
@@ -78,6 +79,13 @@ func resolveKeployDir(path string) string {
 	return path
 }
 
+// isKeployDir recognizes a keploy folder by the layout the recorder
+// always writes: test-set-* subdirectories (the same discovery
+// validate.Validate and replay use). Custom-named sets are not a
+// layout keploy produces, so a folder without them is not mistaken
+// for a recording root here — and if neither candidate matches,
+// Validate reports "no test-set-* folders found" as an error
+// finding (exit non-zero) rather than silently passing.
 func isKeployDir(dir string) bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
