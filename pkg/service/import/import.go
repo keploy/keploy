@@ -165,7 +165,7 @@ func (pi *PostmanImporter) sendRequest(req models.HTTPReq, basePath string) (mod
 		}
 	}
 
-	httpReq, err := http.NewRequest(string(req.Method), req.URL, strings.NewReader(req.Body))
+	httpReq, err := http.NewRequestWithContext(pi.ctx, string(req.Method), req.URL, strings.NewReader(req.Body))
 	if err != nil {
 		pi.logger.Error("failed to create HTTP request", zap.Error(utils.WithholdInput(err)))
 		return models.HTTPResp{}, err
@@ -187,7 +187,7 @@ func (pi *PostmanImporter) sendRequest(req models.HTTPReq, basePath string) (mod
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		pi.logger.Error("failed to send HTTP request", zap.Error(utils.WithholdInput(err)))
+		utils.LogError(pi.logger, err, "failed to send HTTP request")
 		return models.HTTPResp{}, err
 	}
 
@@ -199,7 +199,7 @@ func (pi *PostmanImporter) sendRequest(req models.HTTPReq, basePath string) (mod
 
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		pi.logger.Error("failed to read response body", zap.Error(err))
+		utils.LogError(pi.logger, err, "failed to read response body")
 		return models.HTTPResp{}, err
 	}
 
