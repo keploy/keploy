@@ -47,6 +47,11 @@ type RefusedError struct{ msg string }
 
 func (e RefusedError) Error() string { return e.msg }
 
+// NewRefusedError constructs a RefusedError with the given message.
+func NewRefusedError(msg string) error {
+	return RefusedError{msg: msg}
+}
+
 // IsRefused reports whether err is (or wraps) a RefusedError.
 func IsRefused(err error) bool {
 	var r RefusedError
@@ -68,20 +73,35 @@ func ReadFile(p string, limit int64) ([]byte, error) {
 	return readAll(f, info.Size())
 }
 
+// OpenFileIn opens name inside root as a regular file without blocking,
+// verifying both before and after open (fstat). When limit > 0, a file larger
+// than limit is closed and refused with RefusedError before a byte is read.
+func OpenFileIn(root *os.Root, name string, limit int64) (*os.File, int64, error) {
+	f, info, err := openWith(root.Stat, root.OpenFile, name, false)
+	if err != nil {
+		return nil, 0, err
+	}
+	if limit > 0 && info.Size() > limit {
+		_ = f.Close()
+		return nil, 0, RefusedError{fmt.Sprintf("larger than the %s keploy reads", byteSize(limit))}
+	}
+	return f, info.Size(), nil
+}
+
 // ReadFileIn is ReadFile for name, a path inside root, read only inside it
 // (os.Root): a name, or a link, that leads out of root is refused with why. It
 // is for a file of a recording, whose folder a cloned repository fills: its
 // receipts are read this way.
 func ReadFileIn(root *os.Root, name string, limit int64) ([]byte, error) {
-	f, info, err := openWith(root.Stat, root.OpenFile, name, false)
+	f, size, err := OpenFileIn(root, name, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	if info.Size() > limit {
+	if size > limit {
 		return nil, RefusedError{fmt.Sprintf("larger than the %s keploy reads", byteSize(limit))}
 	}
-	return readAll(f, info.Size())
+	return readAll(f, size)
 }
 
 // readAll reads f, which reported size bytes when it was opened, requiring it

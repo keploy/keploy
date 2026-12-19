@@ -9531,8 +9531,20 @@ func (r *Replayer) showAppLogs(appLogs string) {
 	_ = w.Flush()
 }
 
+type reportHeadReader interface {
+	GetReportHead(ctx context.Context, testRunID string, testSetID string) (*models.TestReport, error)
+}
+
 func (r *Replayer) GetTestSetStatus(ctx context.Context, testRunID string, testSetID string) (models.TestSetStatus, error) {
-	testReport, err := r.reportDB.GetReport(ctx, testRunID, testSetID)
+	var (
+		testReport *models.TestReport
+		err        error
+	)
+	if hr, ok := r.reportDB.(reportHeadReader); ok {
+		testReport, err = hr.GetReportHead(ctx, testRunID, testSetID)
+	} else {
+		testReport, err = r.reportDB.GetReport(ctx, testRunID, testSetID)
+	}
 	if err != nil {
 		return models.TestSetStatusFailed, fmt.Errorf("failed to get report: %w", err)
 	}
