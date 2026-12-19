@@ -146,9 +146,23 @@ func (pi *PostmanImporter) extractGlobalVariables(variables []map[string]interfa
 		globalVariables[key] = value
 	}
 
-	// Resolve variable dependencies
-	for key, value := range globalVariables {
-		globalVariables[key] = replaceTemplateVars(value, globalVariables)
+	// Resolve variables that refer to other variables. Each pass reads the
+	// previous pass, so the result does not depend on map iteration order. A
+	// chain needs at most len(globalVariables) passes; variables that refer to
+	// each other in a cycle never settle, so the loop is bounded.
+	for range len(globalVariables) {
+		next := make(map[string]string, len(globalVariables))
+		changed := false
+		for key, value := range globalVariables {
+			next[key] = replaceTemplateVars(value, globalVariables)
+			if next[key] != value {
+				changed = true
+			}
+		}
+		globalVariables = next
+		if !changed {
+			break
+		}
 	}
 
 	return globalVariables
