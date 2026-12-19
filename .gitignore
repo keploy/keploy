@@ -103,6 +103,10 @@ testdata
 # each: a zone file of another release than keploy's must read as its zone.
 !pkg/matcher/learn/testdata/
 !pkg/matcher/learn/testdata/**
+# Captured curl wire streams (corpus/ + fuzz/ seeds) for the HTTP
+# framing fuzzers: real client framing the oracle rows cannot prove.
+!pkg/agent/proxy/integrations/http/testdata/
+!pkg/agent/proxy/integrations/http/testdata/**
 
 #Ignore the c and header files
 *.c

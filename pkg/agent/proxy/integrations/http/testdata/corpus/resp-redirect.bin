@@ -1,0 +1,8 @@
+HTTP/1.1 302 Found
+Content-Type: text/html; charset=utf-8
+Location: /chunked
+Date: Sat, 19 Dec 2026 09:03:41 GMT
+Content-Length: 31
+
+<a href="/chunked">Found</a>.
+
