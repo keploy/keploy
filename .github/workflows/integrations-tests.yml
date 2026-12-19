@@ -147,20 +147,83 @@ jobs:
       # Defense in depth: integrations-tests.sh binds keploy/integrations via a
       # local replace directive so it should never enter ~/go/pkg/mod. Before
       # saving the module cache to refs/heads/main (which fork PRs can restore),
-      # purge any unexpected keploy/integrations entry and fail loudly.
+      # verify GOMODCACHE/GOCACHE have not been redirected into ~/go/pkg/mod,
+      # no build-cache entries or unexpected cache subdirs exist, and neither
+      # paths, cache/vcs/*.info metadata, nor file contents mention
+      # keploy/integrations. Any hit or find/grep error fails this step, and
+      # Save the Go module cache immediately below is gated on
+      # steps.verify_modcache.outcome == 'success' so nothing is saved on error.
       - name: Verify Go module cache contains no private modules
+        id: verify_modcache
         if: ${{ !cancelled() && steps.cache.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
         run: |
-          found="$(find ~/go/pkg/mod -maxdepth 5 -path '*keploy/integrations*' 2>/dev/null || true)"
+          set -euo pipefail
+          moddir="$(realpath -m "$HOME/go/pkg/mod")"
+          gocache="$(realpath -m "$(go env GOCACHE)")"
+          gomodcache="$(realpath -m "$(go env GOMODCACHE)")"
+          if [ "$gomodcache" != "$moddir" ]; then
+            echo "::error::GOMODCACHE ($gomodcache) does not match $moddir; refusing to save Go module cache"
+            exit 1
+          fi
+          case "$gocache" in
+            "$moddir"|"$moddir"/*)
+              echo "::error::GOCACHE ($gocache) is inside $moddir; refusing to save Go module cache"
+              exit 1
+              ;;
+          esac
+          if [ ! -d "$moddir" ]; then
+            exit 0
+          fi
+          if [ -d "$moddir/cache" ]; then
+            unexpected_cache="$(find "$moddir/cache" -mindepth 1 -maxdepth 1 ! -name download ! -name vcs ! \( -name lock -type f \))"
+            if [ -n "$unexpected_cache" ]; then
+              echo "::error::unexpected entries under $moddir/cache; refusing to save Go module cache:"
+              printf '%s\n' "$unexpected_cache"
+              exit 1
+            fi
+          fi
+          found_build_cache="$(find "$moddir" -type f \( -name '*-d' -o -name '*-a' \) -path '*/[0-9a-f][0-9a-f]/*')"
+          if [ -n "$found_build_cache" ]; then
+            echo "::error::Go build-cache files found inside $moddir; refusing to save Go module cache:"
+            printf '%s\n' "$found_build_cache" | head -n 20
+            exit 1
+          fi
+          found="$(find "$moddir" -ipath '*keploy/integrations*')"
           if [ -n "$found" ]; then
-            echo "::error::private keploy/integrations found in ~/go/pkg/mod before cache save; purging and failing:"
+            echo "::error::private keploy/integrations found in $moddir; refusing to save Go module cache:"
             printf '%s\n' "$found"
-            rm -rf ~/go/pkg/mod/github.com/keploy/integrations* ~/go/pkg/mod/cache/download/github.com/keploy/integrations*
+            exit 1
+          fi
+          if [ -d "$moddir/cache/vcs" ]; then
+            vcs_infos="$(find "$moddir/cache/vcs" -name '*.info' -type f)"
+            if [ -n "$vcs_infos" ]; then
+              while IFS= read -r info; do
+                [ -n "$info" ] || continue
+                rc=0
+                grep -qiE 'keploy/integrations|keploy:integrations' "$info" || rc=$?
+                if [ "$rc" -eq 0 ]; then
+                  echo "::error::private keploy/integrations VCS metadata found in $info; refusing to save Go module cache"
+                  exit 1
+                elif [ "$rc" -ne 1 ]; then
+                  echo "::error::failed to inspect $info (grep exit $rc); refusing to save Go module cache"
+                  exit 1
+                fi
+              done <<< "$vcs_infos"
+            fi
+          fi
+          rc=0
+          content_hits="$(LC_ALL=C grep -r -a -i -l -E 'keploy[/:]integrations' "$moddir")" || rc=$?
+          if [ "$rc" -eq 0 ] && [ -n "$content_hits" ]; then
+            echo "::error::private keploy/integrations content found in $moddir; refusing to save Go module cache:"
+            printf '%s\n' "$content_hits" | head -n 20
+            exit 1
+          elif [ "$rc" -gt 1 ]; then
+            echo "::error::failed to scan $moddir content (grep exit $rc); refusing to save Go module cache"
             exit 1
           fi
 
       - name: Save the Go module cache
-        if: ${{ !cancelled() && steps.cache.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' && steps.verify_modcache.outcome == 'success' && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v4
         with:
           path: ~/go/pkg/mod

@@ -85,9 +85,8 @@ runs:
         path: |
           ${{ runner.os == 'Windows' && steps.go-cache-win.outputs.gomodcache || steps.go-cache-unix.outputs.gomodcache }}
           ${{ runner.os == 'Windows' && steps.go-cache-win.outputs.gocache || steps.go-cache-unix.outputs.gocache }}
-        key: ${{ runner.os == 'Windows' && steps.go-cache-win.outputs.prefix || steps.go-cache-unix.outputs.prefix }}${{ hashFiles('**/go.sum') }}
+        key: ${{ runner.os == 'Windows' && steps.go-cache-win.outputs.prefix || steps.go-cache-unix.outputs.prefix }}${{ hashFiles('go.sum') }}
         restore-keys: |
-          ${{ runner.os == 'Windows' && steps.go-cache-win.outputs.prefix || steps.go-cache-unix.outputs.prefix }}${{ hashFiles('go.sum') }}
           ${{ runner.os == 'Windows' && steps.go-cache-win.outputs.prefix || steps.go-cache-unix.outputs.prefix }}
 
     # --- Add Known Hosts (all OSes) ---
