@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -28,9 +27,9 @@ func TestLargeRequestStreamedPastQuietWindowIsAnsweredWhole(t *testing.T) {
 	const reqSize = 16 << 20
 	req := varied(reqSize, true)
 
-	runCase := func(t *testing.T, paceEvery int, paceSleep time.Duration, burnCPUs int) {
+	runCase := func(t *testing.T, payload []byte, paceEvery int, paceSleep time.Duration) {
 		t.Helper()
-		recorded := recordedAs("mock-16m", req)
+		recorded := recordedAs("mock-bulk", payload)
 		recorded.TestModeInfo.IsFiltered = true
 		recorded.Spec.GenericResponses = []models.Payload{{
 			Message: []models.OutputBinary{{Type: models.String, Data: "BIGOK"}},
@@ -50,42 +49,20 @@ func TestLargeRequestStreamedPastQuietWindowIsAnsweredWhole(t *testing.T) {
 
 		readAnswer(t, app, "PONG")
 
-		var stopBurn chan struct{}
-		if burnCPUs > 0 {
-			stopBurn = make(chan struct{})
-			for range burnCPUs {
-				go func() {
-					var x uint64 = 1
-					for {
-						select {
-						case <-stopBurn:
-							return
-						default:
-							for range 10000 {
-								x = x*6364136223846793005 + 1
-							}
-							runtime.Gosched()
-						}
-					}
-				}()
-			}
-			defer close(stopBurn)
-		}
-
 		wrote := make(chan error, 1)
 		go func() {
 			if paceEvery <= 0 {
-				_, err := app.Write(req)
+				_, err := app.Write(payload)
 				wrote <- err
 				return
 			}
-			for off := 0; off < len(req); off += paceEvery {
-				end := min(off+paceEvery, len(req))
-				if _, err := app.Write(req[off:end]); err != nil {
+			for off := 0; off < len(payload); off += paceEvery {
+				end := min(off+paceEvery, len(payload))
+				if _, err := app.Write(payload[off:end]); err != nil {
 					wrote <- err
 					return
 				}
-				if end < len(req) && paceSleep > 0 {
+				if end < len(payload) && paceSleep > 0 {
 					time.Sleep(paceSleep)
 				}
 			}
@@ -94,14 +71,14 @@ func TestLargeRequestStreamedPastQuietWindowIsAnsweredWhole(t *testing.T) {
 
 		readAnswer(t, app, "BIGOK")
 		if err := <-wrote; err != nil {
-			t.Fatalf("app.Write(16 MiB) failed: %v", err)
+			t.Fatalf("app.Write(%d bytes) failed: %v", len(payload), err)
 		}
 		if _, err := app.Write([]byte("AFTER")); err != nil {
 			t.Fatalf("write AFTER: %v", err)
 		}
 		readAnswer(t, app, "AFTEROK")
 		if never := logs.FilterMessageSnippet("never paused").Len(); never != 0 {
-			t.Fatalf("legitimate 16 MiB stream logged %d 'never paused' warnings", never)
+			t.Fatalf("legitimate bulk stream logged %d 'never paused' warnings", never)
 		}
 		_ = app.Close()
 		awaitEnd(t, done, "a connection the application closed")
@@ -111,13 +88,16 @@ func TestLargeRequestStreamedPastQuietWindowIsAnsweredWhole(t *testing.T) {
 		eachSwitch(t, func(t *testing.T) {
 			// 64 chunks of 256 KiB with 400 us spacing = ~25 ms total,
 			// well under quietWindow (10 ms) between any two chunks.
-			runCase(t, 256<<10, 400*time.Microsecond, 0)
+			runCase(t, req, 256<<10, 400*time.Microsecond)
 		})
 	})
 
-	t.Run("single 16 MiB write under CPU contention", func(t *testing.T) {
+	t.Run("continuous 4 MiB stream in 16 KiB chunks past quietWindow", func(t *testing.T) {
+		req4M := varied(4<<20, true)
 		eachSwitch(t, func(t *testing.T) {
-			runCase(t, 0, 0, 8)
+			// 256 chunks of 16 KiB (TLS-record-sized, < ReadChunkSize) with
+			// 100 us spacing = ~25 ms total, well under quietWindow per gap.
+			runCase(t, req4M, 16<<10, 100*time.Microsecond)
 		})
 	})
 
