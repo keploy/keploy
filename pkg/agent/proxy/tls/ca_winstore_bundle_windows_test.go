@@ -412,12 +412,15 @@ func TestWindowsStoreDotnetDevCertsTrusted(t *testing.T) {
 	t.Setenv(envSSLCertFile, "")
 	t.Setenv(envSSLCertDir, "")
 
-	// Cause of the prior 30s hang on run 49051147662 is not yet known (0/10
-	// reproduced with image defaults and 0/10 with these vars on run
-	// 49056496641); --verbose and a live dotnet process/thread dump are
-	// captured on timeout so any future recurrence fails loudly with evidence.
+	// Cold .NET SDK startup on a fresh GitHub-hosted Windows runner can finish
+	// dotnet dev-certs generation just past 30s (observed at ~31.8s with clean
+	// completion on run 50419049081); disable first-time experience/logo, give
+	// gen/export a 90s budget, and keep --verbose + process/thread dump on
+	// timeout so any real hang still fails loudly with evidence.
 	dotnetEnv := append(os.Environ(),
 		"DOTNET_CLI_TELEMETRY_OPTOUT=1",
+		"DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1",
+		"DOTNET_NOLOGO=1",
 		"DOTNET_GENERATE_ASPNET_CERTIFICATE=false",
 		"DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1",
 	)
@@ -470,10 +473,10 @@ foreach ($p in $procs) {
 	}
 
 	t.Cleanup(func() {
-		_, _, _ = runDotnetCmd("clean", 20*time.Second, "dev-certs", "https", "--clean")
+		_, _, _ = runDotnetCmd("clean", 30*time.Second, "dev-certs", "https", "--clean")
 	})
 
-	genOut, genElapsed, err := runDotnetCmd("gen", 30*time.Second, "dev-certs", "https", "--verbose")
+	genOut, genElapsed, err := runDotnetCmd("gen", 90*time.Second, "dev-certs", "https", "--verbose")
 	if err != nil {
 		t.Fatalf("dotnet dev-certs https --verbose failed after %v (err=%v):\n%s", genElapsed, err, genOut)
 	}
@@ -481,7 +484,7 @@ foreach ($p in $procs) {
 	tmpDir := t.TempDir()
 	devCertPath := filepath.Join(tmpDir, "devcert.crt")
 	devKeyPath := filepath.Join(tmpDir, "devcert.key")
-	expOut, expElapsed, err := runDotnetCmd("export", 30*time.Second, "dev-certs", "https", "-ep", devCertPath, "--format", "PEM", "--no-password", "--verbose")
+	expOut, expElapsed, err := runDotnetCmd("export", 90*time.Second, "dev-certs", "https", "-ep", devCertPath, "--format", "PEM", "--no-password", "--verbose")
 	if err != nil {
 		t.Fatalf("dotnet dev-certs https export --verbose failed after %v (err=%v):\n%s", expElapsed, err, expOut)
 	}
