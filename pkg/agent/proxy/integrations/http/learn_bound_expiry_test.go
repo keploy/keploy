@@ -25,7 +25,6 @@ import (
 func TestAnExpiryBoundToAnotherTestsExpiryIsCheckedByItsForm(t *testing.T) {
 	// The bound place is another test's call: the run's variable, carried
 	// only under the proven switch.
-	t.Setenv("KEPLOY_PROVEN", "1")
 	const field, bound = "body.data.expiresAt", "body.data.expiresAt"
 	const year = 365 * 24 * time.Hour
 	recAt := time.Date(2026, 11, 12, 2, 13, 32, 412_000_000, time.UTC)

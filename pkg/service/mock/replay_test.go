@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -108,7 +109,7 @@ func TestAReplayTriesAStalledStartAgain(t *testing.T) {
 			cfg.Mock.OnMiss = "fail"
 			utils.ErrCode = 0
 			t.Cleanup(func() { utils.ErrCode = 0 })
-			err := New(zap.NewNop(), instr, stubMockDB{}, nil, nil, nil, cfg).Replay(context.Background())
+			err := New(zap.NewNop(), instr, stubMockDB{}, mapdb.New(zap.NewNop(), keployDir, ""), nil, nil, cfg).Replay(context.Background())
 			if n := instr.setups.Load(); n != tc.starts {
 				t.Fatalf("%d starts, want %d (error %v)", n, tc.starts, err)
 			}

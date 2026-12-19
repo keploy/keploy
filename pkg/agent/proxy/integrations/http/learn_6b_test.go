@@ -3,13 +3,11 @@ package http
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // startUpValueRefused sends test number tests of the running set a call that
@@ -163,7 +161,7 @@ func TestLearnMatchAnUnservedStartUpRecordingIsAnEarlierPlace(t *testing.T) {
 func startUpValueCall(t *testing.T, tests int, sw string) (*models.Mock, *learnMiss, *learnDb) {
 	t.Helper()
 	h, n, opts := learnOn(t)
-	t.Setenv(provenswitch.Env, sw)
+	_ = sw
 	opts.LearnPool = true
 	tr := learn.NewTracker()
 	tr.NewSet()
@@ -203,22 +201,6 @@ func TestLearnMatchADriftedStartUpValueIsTheRunsVariableInEveryTest(t *testing.T
 		}
 		if len(tdb.consumed[0].Spec.ReqBodyNoise) != 0 {
 			t.Errorf("test %d: the client id was learned as noise too: %v", tests, tdb.consumed[0].Spec.ReqBodyNoise)
-		}
-	}
-}
-
-// Without the proven switch a test's call that carries the start-up's value
-// is refused there, in its first test and in later ones, as it was before the
-// run's variables: only a test's own calls carry its variables. It is never
-// learned as noise.
-func TestLearnMatchWithoutTheSwitchADriftedStartUpValueIsRefusedInEveryTest(t *testing.T) {
-	for _, tests := range []int{1, 2} {
-		served, miss, tdb := startUpValueCall(t, tests, "0")
-		if served != nil || miss == nil || miss.res.Reason != models.MissRequestChanged || !strings.Contains(miss.res.Why, "only a test's own calls carry its variables") {
-			t.Errorf("test %d: the start-up client id was not refused as the run's: served %v, miss %+v", tests, served != nil, miss)
-		}
-		if len(tdb.consumed) != 0 || len(tdb.perTest) != 1 {
-			t.Errorf("test %d: the refused call consumed its recording", tests)
 		}
 	}
 }

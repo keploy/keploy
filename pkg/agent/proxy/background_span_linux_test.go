@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -51,10 +50,6 @@ func TestTheServeClockNotesEveryServeButAProtocolPhases(t *testing.T) {
 	}
 }
 
-// spanParser is a parser the test reaches through handleConnection: it
-// reports whether its connection's ctx tells a call's span for the
-// background check (learn.CallSpanOf), and a background call's spans
-// (learn.CallSpansOf), of a call arriving now.
 type spanParser struct{ saw, sawSpans chan bool }
 
 func (spanParser) MatchType(context.Context, []byte) bool { return true }
@@ -70,10 +65,6 @@ func (s spanParser) MockOutgoing(ctx context.Context, _ net.Conn, _ *models.Cond
 }
 func (spanParser) MockNoise() mocknoise.Adapter { return nil }
 
-// spanThrough hands a kept connection to handleConnection on a proxy whose
-// serve clock reads the real clock and noted a serve, after the session's
-// Mock, and returns the proxy, whether the parser's ctx told a call's span,
-// and whether it told a background call's spans.
 func spanThrough(t *testing.T) (*Proxy, bool, bool) {
 	t.Helper()
 	cfg := config.New()
@@ -100,33 +91,15 @@ func spanThrough(t *testing.T) (*Proxy, bool, bool) {
 	return p, ok, spans
 }
 
-// With the proven switch off the session's manager notes its serves to the
-// proxy's serve clock, and a parser reads a call's span for the background
-// check on it, through its connection's ctx; the session's Mock begins the
-// set on it, so a background call's spans start at the set's begin
-// (learn.ServeClock.SpansOf). Under the switch neither: the manager notes
-// nothing to it, and the parser reads the learn tracker's spans (none here:
-// the tracker was handed no clock). Mutation: begin no set on the serve
-// clock in Mock.
-func TestWithTheSwitchOffAParserReadsACallsSpanOnTheServeClock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
+// In proven mode the session's manager notes nothing to the serve clock and
+// the parser reads the learn tracker's spans (none here, since no clock was
+// handed to the tracker).
+func TestAParserUsesTrackerNotServeClockInProvenMode(t *testing.T) {
 	p, ok, spans := spanThrough(t)
-	if !ok {
-		t.Fatal("the switch off: the parser's ctx tells no span on the serve clock")
-	}
-	if !spans {
-		t.Fatal("the switch off: the parser's ctx tells no background call's spans: the session's Mock began no set on the serve clock")
-	}
-	if got := p.getMockManager().serveClock.Load(); got != p.serveClock {
-		t.Fatalf("the switch off: the session's manager notes its serves to %p; want the proxy's serve clock %p", got, p.serveClock)
-	}
-
-	t.Setenv(provenswitch.Env, "1")
-	p, ok, spans = spanThrough(t)
 	if ok || spans {
-		t.Fatalf("under the switch the parser's ctx told a span (%v) or spans (%v) on the serve clock; want the tracker's alone", ok, spans)
+		t.Fatalf("the parser's ctx told a span (%v) or spans (%v) on the serve clock; want the tracker's alone", ok, spans)
 	}
 	if got := p.getMockManager().serveClock.Load(); got != nil {
-		t.Fatal("under the switch the session's manager notes its serves to the serve clock")
+		t.Fatal("the session's manager notes its serves to the serve clock")
 	}
 }

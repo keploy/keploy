@@ -273,7 +273,6 @@ func stopOfWhatTheAppLeft(t *testing.T, held bool) {
 	if !inOwnProcess(t) {
 		return
 	}
-	t.Setenv("KEPLOY_PROVEN", "1")
 	stop, err := startAdopting(zap.NewNop())
 	if err != nil {
 		t.Fatalf("startAdopting: %v", err)
@@ -401,7 +400,6 @@ func TestAKilledDaemonHeldOffTheCPUIsWaitedForUntilGone(t *testing.T) {
 	if !inOwnProcess(t) {
 		return
 	}
-	t.Setenv("KEPLOY_PROVEN", "1")
 	stop, err := startAdopting(zap.NewNop())
 	if err != nil {
 		t.Fatalf("startAdopting: %v", err)
@@ -567,12 +565,6 @@ func threadsLeft(t *testing.T, pid int) bool {
 	return runs
 }
 
-// commIs reports whether process pid runs command comm.
-func commIs(pid int, comm string) bool {
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
-	return err == nil && strings.TrimSpace(string(b)) == comm
-}
-
 // When keploy's stop had to kill the application itself, the run says that
 // kill, not a later one of a daemon the application left: the first kill is
 // what cut the set's end.
@@ -580,7 +572,6 @@ func TestTheAppsKillIsSaidBeforeADaemonsStallKill(t *testing.T) {
 	if !inOwnProcess(t) {
 		return
 	}
-	t.Setenv("KEPLOY_PROVEN", "1")
 	stop, err := startAdopting(zap.NewNop())
 	if err != nil {
 		t.Fatalf("startAdopting: %v", err)
@@ -624,7 +615,6 @@ func TestAKillOfOneActingOnTheInterruptIsSaid(t *testing.T) {
 	if !inOwnProcess(t) {
 		return
 	}
-	t.Setenv("KEPLOY_PROVEN", "1")
 	stop, err := startAdopting(zap.NewNop())
 	if err != nil {
 		t.Fatalf("startAdopting: %v", err)
@@ -653,7 +643,6 @@ func TestAKillOfOneThatIgnoredTermOnlyOnItsWayOutIsSaid(t *testing.T) {
 	if !inOwnProcess(t) {
 		return
 	}
-	t.Setenv("KEPLOY_PROVEN", "1")
 	stop, err := startAdopting(zap.NewNop())
 	if err != nil {
 		t.Fatalf("startAdopting: %v", err)
@@ -689,7 +678,6 @@ func TestTheDaemonsStepsOutMoveTheTeardownOfTheRunThatRanTheApp(t *testing.T) {
 	if !inOwnProcess(t) {
 		return
 	}
-	t.Setenv("KEPLOY_PROVEN", "1")
 	stop, err := startAdopting(zap.NewNop())
 	if err != nil {
 		t.Fatalf("startAdopting: %v", err)

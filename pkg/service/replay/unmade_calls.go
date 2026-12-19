@@ -191,60 +191,6 @@ func filterTestDrivenUnconsumed(missing []models.UnconsumedMock, lookup map[stri
 	return out
 }
 
-// deriveRecordedWindowExpected derives per-test expected mocks from the
-// recorded test windows and loaded per-test mocks for unmapped / auto-replay
-// runs (where mappings.yaml does not exist yet). Only test-driven mocks
-// unambiguously inside a single non-overlapping test window are included.
-func deriveRecordedWindowExpected(
-	testCases []*models.TestCase,
-	mocks []*models.Mock,
-	backgroundExcluded []string,
-) map[string][]models.MockEntry {
-	if len(testCases) == 0 || len(mocks) == 0 {
-		return nil
-	}
-	excluded := make(map[string]bool, len(backgroundExcluded))
-	for _, n := range backgroundExcluded {
-		excluded[n] = true
-	}
-	windows := recordedTestWindows(testCases)
-	if len(windows) == 0 {
-		return nil
-	}
-	windowed := make([]models.WindowedMock, 0, len(mocks))
-	for _, m := range mocks {
-		if m == nil || m.Name == "" || excluded[m.Name] {
-			continue
-		}
-		if !isTestDrivenOutgoingMock(m) {
-			continue
-		}
-		wm := models.NewWindowedMock(m)
-		if wm.At.IsZero() {
-			continue
-		}
-		windowed = append(windowed, wm)
-	}
-	if len(windowed) == 0 {
-		return nil
-	}
-	derived := models.DeriveWindowMappings(windows, windowed)
-	out := make(map[string][]models.MockEntry, len(derived.Tests))
-	for _, tc := range derived.Tests {
-		var unambiguous []models.MockEntry
-		for _, e := range tc.Mocks {
-			if e.Group != "" {
-				continue
-			}
-			unambiguous = append(unambiguous, e)
-		}
-		if len(unambiguous) > 0 {
-			out[tc.ID] = unambiguous
-		}
-	}
-	return out
-}
-
 // buildUnmadeOutgoingCallRows builds TestFailure rows for recorded test-driven
 // outgoing calls that went unobserved during a passing test's window in
 // default mode.
@@ -530,19 +476,6 @@ func isUpperASCIIWord(s string) bool {
 		}
 	}
 	return true
-}
-
-// unmadeFromWindowExpected computes missing recorded outgoing calls for an
-// unmapped (auto-replay) passing test against its recorded-window expectations.
-// Kept in a helper so RunTestSet retains its single buildDepResults call site.
-func unmadeFromWindowExpected(
-	expected []models.MockEntry,
-	consumed []models.MockState,
-	reusable map[string]bool,
-	kindByName map[string]models.Kind,
-	lookup map[string]mockDisplayInfo,
-) []models.UnconsumedMock {
-	return buildDepResults(expected, consumed, true, reusable, kindByName, lookup).Missing
 }
 
 // filterUnmadeNotCoveredByDrifted drops any unmade outgoing-call row whose

@@ -12,7 +12,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -23,7 +22,6 @@ import (
 // with the pool between tests. extra is staged in the session tier too.
 func sharedPoolRun(t *testing.T, pool, tests, own int, extra ...*models.Mock) (*Proxy, *MockManager, []string) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -204,7 +202,6 @@ func sharedHTTPWalkSeeds() int64 {
 func walkSharedHTTP(t *testing.T, seed int64) {
 	const pool, tests, own, paths = 24, 8, 4, 6
 	rng := rand.New(rand.NewSource(seed))
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()

@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -499,20 +498,6 @@ func echoedAt(st models.MockState) []string {
 	return keysSorted(set)
 }
 
-// subset reports whether every element of a is in b.
-func subset(a, b []string) bool {
-	in := make(map[string]bool, len(b))
-	for _, x := range b {
-		in[x] = true
-	}
-	for _, x := range a {
-		if !in[x] {
-			return false
-		}
-	}
-	return true
-}
-
 // shareCharge is what the settlement charges a test with.
 type shareCharge struct {
 	calls      []models.UnmatchedCall
@@ -651,7 +636,7 @@ func (s *settlement) move(name, test, marker string) {
 // settled for the set's end hook (SetSharesHook). A no-op with the switch
 // off, and for a plan that does not share.
 func (p *exactPlan) settleShares(keys *models.LogKeySession, results []models.TestResult, consumers map[string][]string, complete bool, lookup map[string]mockDisplayInfo) []string {
-	if !provenswitch.On() || p == nil || p.share == nil || !p.share.sharing {
+	if p == nil || p.share == nil || !p.share.sharing {
 		return nil
 	}
 	sp := p.share
@@ -1105,7 +1090,7 @@ func (p *exactPlan) consumerOf() map[string]string {
 // settleShares charged as matched by no call of the tests it shared them
 // between say so already, and are left as they are.
 func (p *exactPlan) annotateConcurrent(keys *models.LogKeySession, results []models.TestResult, lookup map[string]mockDisplayInfo) []string {
-	if !provenswitch.On() || p == nil || p.share == nil {
+	if p == nil || p.share == nil {
 		return nil
 	}
 	sp := p.share
@@ -1391,7 +1376,7 @@ func (r *Replayer) logShares(testSetID string, charged []string) {
 			zap.String("testSetID", testSetID), zap.Int("pinned", len(s.Pins)), zap.Int("moved", len(s.Moves)))
 	}
 	if len(charged) > 0 {
-		r.logger.Error("tests failed: keploy cannot tell which of the tests recorded together made some of their calls ("+provenswitch.Env+"=1); the report says why under unmatched_calls and unconsumed_mocks",
+		r.logger.Error("tests failed: keploy cannot tell which of the tests recorded together made some of their calls; the report says why under unmatched_calls and unconsumed_mocks",
 			zap.String("testSetID", testSetID), zap.Strings("tests", charged))
 	}
 }

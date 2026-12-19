@@ -90,7 +90,6 @@ func instanceProxy(t *testing.T, byPort *agent.NetworkAddress, c agent.ListenerC
 // entry's. A proxy whose listener the kernel does not count takes the
 // instance with the destination its redirect entry holds.
 func TestEachConnectionsMocksCarryTheWorkerInstanceTheKernelStampedItWith(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	self := uint32(os.Getpid())
 	byPort := ipv4Dest(t, "127.0.0.1:50052")
 	byPort.KernelPid, byPort.Instance = self, 5
@@ -149,7 +148,6 @@ func TestEachConnectionsMocksCarryTheWorkerInstanceTheKernelStampedItWith(t *tes
 // two test workers' tests open, its send is in its worker's REAL row, and
 // nothing of it is the other worker's, or unattributed.
 func TestARelayedRealConnectionIsTheWorkerInstanceTheKernelStampedItWith(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	dst := realServer(t)
 	dest := ipv4Dest(t, dst)
 	dest.KernelPid, dest.Instance = uint32(os.Getpid()), 4

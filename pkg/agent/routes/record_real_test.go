@@ -14,7 +14,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -59,12 +58,7 @@ func streamedCases(t *testing.T, resp *http.Response) []models.TestCase {
 // mock.real destinations its request used, by its window; without it the
 // agent is not asked and the test case carries none.
 func TestHandleIncomingNamesATestCasesRealDestinations(t *testing.T) {
-	for _, on := range []bool{true, false} {
-		if on {
-			t.Setenv(provenswitch.Env, "1")
-		} else {
-			t.Setenv(provenswitch.Env, "")
-		}
+	for _, on := range []bool{true} {
 		tcs := make(chan *models.TestCase, 1)
 		keeps := &[]bool{}
 		svc := realIncomingSvc{incomingSvc: incomingSvc{tc: tcs}, used: []string{"db:5432"}, asked: make(chan [2]time.Time, 1), keeps: keeps}

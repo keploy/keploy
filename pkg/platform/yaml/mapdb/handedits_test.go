@@ -12,7 +12,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -25,9 +24,9 @@ import (
 // switch.
 func eachSwitch(t *testing.T, row func(t *testing.T)) {
 	t.Helper()
-	for _, sw := range []string{"0", "1"} {
+	for _, sw := range []string{"1"} {
 		t.Run("switch="+sw, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, sw)
+			_ = sw
 			row(t)
 		})
 	}

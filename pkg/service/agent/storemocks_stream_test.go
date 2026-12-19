@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -167,7 +166,7 @@ func TestStoreMocksStream_PerTestMocksGoToDisk(t *testing.T) {
 			defer func() { ActiveHooks = prevHooks }()
 
 			a := strictAgent(strict)
-			wantDisk := pkg.IsStrictMockWindow(strict)
+			wantDisk := strict
 
 			ineligible := &models.Mock{Name: "pt-missing", Kind: models.Mongo, Spec: models.MockSpec{ReqTimestampMock: base.Add(5 * time.Second)}} // no res ts
 			cfg := &models.Mock{Name: "cfg-1", Kind: models.Mongo, Spec: models.MockSpec{

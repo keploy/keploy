@@ -239,7 +239,7 @@ func TestOnWindowsASideTheApplicationResetIsNotTakenAsAFIN(t *testing.T) {
 // received what the call completed with. A wait that took what had completed
 // (nothing) would let the test end with the write still on its way.
 func TestOnWindowsAWaitHoldsWhileTheApplicationsSendIsPending(t *testing.T) {
-	p := &Proxy{logger: zap.NewNop(), settleReads: true}
+	p := &Proxy{logger: zap.NewNop()}
 	f := &fakeSends{}
 	p.listenerCounter = f
 	app, side := winPair(t)
@@ -285,7 +285,7 @@ func TestOnWindowsAWaitHoldsWhileTheApplicationsSendIsPending(t *testing.T) {
 // pending call ends having sent part of its bytes (a write deadline's cancel),
 // the wait wants what it completed with, and is reached with what arrived.
 func TestOnWindowsACancelledSendIsWaitedForUpToWhatItCompletedWith(t *testing.T) {
-	p := &Proxy{logger: zap.NewNop(), settleReads: true}
+	p := &Proxy{logger: zap.NewNop()}
 	f := &fakeSends{}
 	p.listenerCounter = f
 	app, side := winPair(t)
@@ -319,7 +319,7 @@ func TestOnWindowsACancelledSendIsWaitedForUpToWhatItCompletedWith(t *testing.T)
 // test moves (stall.ManualClock); each look is 3/4 of the wait's budget after
 // the last.
 func TestOnWindowsAWaitIsMovedByTheSendsTheShimSeesComplete(t *testing.T) {
-	p := &Proxy{logger: zap.NewNop(), settleReads: true}
+	p := &Proxy{logger: zap.NewNop()}
 	clk := &stall.ManualClock{}
 	p.paired.clk = clk
 	f := &fakeSends{}
@@ -369,7 +369,7 @@ func TestOnWindowsAWaitIsMovedByTheSendsTheShimSeesComplete(t *testing.T) {
 // comes after everything it wrote.
 func TestOnWindowsAWaitWithNoSendPendingNeedsNoCounts(t *testing.T) {
 	setup := func(t *testing.T) (*Proxy, *fakeSends, *pairTarget, *net.TCPConn, *net.TCPConn) {
-		p := &Proxy{logger: zap.NewNop(), settleReads: true}
+		p := &Proxy{logger: zap.NewNop()}
 		f := &fakeSends{}
 		p.listenerCounter = f
 		app, side := winPair(t)
@@ -424,7 +424,7 @@ func TestOnWindowsAWaitWithNoSendPendingNeedsNoCounts(t *testing.T) {
 // it), and the close reads what the application had written as it began:
 // what its calls completed with, or every byte handed to one still pending.
 func TestOnWindowsAConnectionTheProxyClosedNeedsNoCountsAndItsCloseReadsThem(t *testing.T) {
-	p := &Proxy{logger: zap.NewNop(), settleReads: true}
+	p := &Proxy{logger: zap.NewNop()}
 	f := &fakeSends{}
 	p.listenerCounter = f
 	app, side := winPair(t)
@@ -469,7 +469,7 @@ func TestOnWindowsAConnectionTheProxyClosedNeedsNoCountsAndItsCloseReadsThem(t *
 // that exited no longer has.
 func TestOnWindowsAWaitThatCannotTellIsUnknown(t *testing.T) {
 	setup := func(t *testing.T) (*Proxy, *fakeSends, *net.TCPConn, *net.TCPConn) {
-		p := &Proxy{logger: zap.NewNop(), settleReads: true}
+		p := &Proxy{logger: zap.NewNop()}
 		f := &fakeSends{}
 		p.listenerCounter = f
 		app, side := winPair(t)
@@ -511,7 +511,7 @@ func TestOnWindowsAWaitThatCannotTellIsUnknown(t *testing.T) {
 		}
 	})
 	t.Run("hooks count no send calls", func(t *testing.T) {
-		p := &Proxy{logger: zap.NewNop(), settleReads: true}
+		p := &Proxy{logger: zap.NewNop()}
 		p.listenerCounter = countsNone{}
 		if err := p.PairedBytesErr(); !errors.Is(err, models.ErrProxyConnsUnsupported) {
 			t.Fatalf("PairedBytesErr: %v; want unknown", err)
@@ -531,7 +531,7 @@ func TestOnWindowsAWaitThatCannotTellIsUnknown(t *testing.T) {
 // received what the application had written as the close began, or when the
 // close charged a loss; unknown otherwise.
 func TestOnWindowsAConnectionClosedShortIsSettledOnlyByWhatItsCloseRead(t *testing.T) {
-	p := &Proxy{logger: zap.NewNop(), settleReads: true}
+	p := &Proxy{logger: zap.NewNop()}
 	pc := &pairedConn{app: netip.MustParseAddrPort("127.0.0.1:50000")}
 	ps := proxySide{received: 100, counted: true, state: winTCPEstablished}
 	if _, err := p.closedReached(pc, ps); !errors.Is(err, models.ErrProxyConnsUnsupported) {
@@ -561,7 +561,7 @@ func TestOnWindowsAConnectionClosedShortIsSettledOnlyByWhatItsCloseRead(t *testi
 // never failed as a loss keploy saw; once the counts can be read again (that
 // process exited), a later wait on another connection is judged, not unknown.
 func TestOnWindowsACloseWhoseCountsCannotBeReadChargesThatConnectionAlone(t *testing.T) {
-	p := &Proxy{logger: zap.NewNop(), settleReads: true}
+	p := &Proxy{logger: zap.NewNop()}
 	f := &fakeSends{}
 	p.listenerCounter = f
 	app1, side1 := winPair(t)

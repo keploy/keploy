@@ -120,7 +120,6 @@ func startSetsLogged(t *testing.T, h *prRun, sets []string, arm func(cancel cont
 		h.replayer.config.Command = "./app"
 		h.replayer.config.CommandType = string(utils.Native)
 	}
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	core, logs := observer.New(zapcore.DebugLevel)
 	h.replayer.logger = zap.New(core)
 	saved := utils.ErrCode
@@ -583,75 +582,6 @@ func TestARefusedSetIsFailedWithNoError(t *testing.T) {
 			t.Errorf("exit code %d, want 1: the refused set failed, though no test case of it did", code)
 		}
 	})
-}
-
-// Under --keep-app-alive (the proven switch off) the first test set to reach
-// the wait for the application waits for it, and the sets after it skip the
-// wait. A set refused before it reached the wait does not count: the set
-// after it waits. The second set skipped the wait, as the set at index 1, and
-// fired at an application nobody had waited for.
-func TestTheFirstSetToReachTheKeptAppWaitsForIt(t *testing.T) {
-	for _, c := range []struct {
-		name    string
-		compose bool
-		refused []string
-		// waited is that an earlier Start of the replayer waited for its
-		// kept application.
-		waited bool
-		// ran is the sets the run runs, skipped those of them that skip the
-		// wait.
-		ran, skipped []string
-	}{
-		{"no set refused", false, nil, false, threeSets, []string{"test-set-1", "test-set-2"}},
-		{"the first set refused", false, []string{"test-set-0"}, false, threeSets, []string{"test-set-2"}},
-		{"the first two sets refused", false, []string{"test-set-0", "test-set-1"}, false, threeSets, nil},
-		{"after a Start that waited", false, nil, true, threeSets, []string{"test-set-1", "test-set-2"}},
-		{"docker compose, the first set refused", true, []string{"test-set-0"}, false, threeSets, []string{"test-set-2"}},
-		{"docker compose, no set refused", true, nil, false, threeSets, []string{"test-set-1", "test-set-2"}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", "")
-			h := newPartialRunHarness(t, 3, 0)
-			mocksPerSet(t, h, false)
-			if c.compose {
-				useCompose(t, h)
-			}
-			h.replayer.config.Test.KeepAppAlive = true
-			refuse := map[string]error{}
-			for _, set := range c.refused {
-				refuse[setMockURL(set)] = errSealed
-			}
-			h.replayer.hookImpl = refusingHooks{refuse: refuse}
-			h.replayer.keptAppWaited = c.waited
-
-			ran, reasons, _, logs := startSetsLogged(t, h, threeSets, nil)
-
-			if strings.Join(ran, ",") != strings.Join(c.ran, ",") {
-				t.Fatalf("the run ran the sets %v and stopped with %q, want %v", ran, reasons, c.ran)
-			}
-			if got := setsSkippingTheAppWait(logs); strings.Join(got, ",") != strings.Join(c.skipped, ",") {
-				t.Errorf("the sets %v skip the wait for the kept application, want %v: the first set to reach it waits", got, c.skipped)
-			}
-		})
-	}
-}
-
-// setsSkippingTheAppWait is the sets that skipped the wait for the
-// application --keep-app-alive keeps, each once, in the order they ran.
-func setsSkippingTheAppWait(logs *observer.ObservedLogs) []string {
-	var set string
-	var skipped []string
-	for _, e := range logs.All() {
-		switch {
-		case e.Message == "running":
-			if s, ok := e.ContextMap()["test-set"].(string); ok {
-				set = sgrCode.ReplaceAllString(s, "")
-			}
-		case strings.Contains(e.Message, "skipping waitForAppReady") && !slices.Contains(skipped, set):
-			skipped = append(skipped, set)
-		}
-	}
-	return skipped
 }
 
 func messages(logs *observer.ObservedLogs) []string {

@@ -257,19 +257,18 @@ no_project_started() {
 }
 
 if half on; then
-echo "== 0. under the proven switch, a compose record and replay are refused before anything starts =="
+echo "== 0. compose record and replay are refused natively before anything starts =="
 for verb in record replay; do
   BIN=$RECORD_BIN
   [ "$verb" = replay ] && BIN=$REPLAY_BIN
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$BIN" mock "$verb" \
+  sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$BIN" mock "$verb" \
     -c "docker compose up" --container-name mockc-runner --name e2e-proven --disable-tele > "proven-$verb.log" 2>&1
   RC=$?
-  echo "$verb under the switch exit=$RC"
-  [ "$RC" -eq 1 ] || { echo "FAIL: under the switch a compose $verb should be refused with exit 1, got $RC"; tail -20 "proven-$verb.log"; FAIL=1; }
-  WHY="keploy mock record with KEPLOY_PROVEN runs the test command natively in this release"
-  [ "$verb" = replay ] && WHY="keploy mock replay under KEPLOY_PROVEN needs a keploy build that judges each test (keploy enterprise)"
+  echo "$verb exit=$RC"
+  [ "$RC" -eq 1 ] || { echo "FAIL: compose $verb should be refused with exit 1, got $RC"; tail -20 "proven-$verb.log"; FAIL=1; }
+  WHY="keploy mock $verb runs the test command natively:"
   grep -qF "$WHY" "proven-$verb.log" || { echo "FAIL: the refused compose $verb does not say: $WHY"; FAIL=1; }
-  no_project_started "proven-$verb.log" "a compose $verb under the switch"
+  no_project_started "proven-$verb.log" "a compose $verb"
 done
 cleanup
 fi

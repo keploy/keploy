@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 type Proc interface {
@@ -276,10 +275,9 @@ func (r *Registry) Stamp(m *models.Mock) {
 	}
 	// The process its call came from (proven switch): the
 	// sync manager stamped it as its parser handed it over, else here.
-	if provenswitch.On() {
-		r.StampOrigin(m)
-		r.StampInstance(m)
-	}
+	r.StampOrigin(m)
+	r.StampInstance(m)
+
 	// The address its connection reached, for a mock no parser handed the
 	// sync manager, which stamps it as it is handed over (StampDest).
 	r.StampDest(m)

@@ -21,7 +21,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // The runs of keploy's kernel programs the kernel skipped.
@@ -430,9 +429,8 @@ func (w *skipWatch) logSkips(wp *watchedProgram, lead string) {
 		w.logger.Info(lead+" that "+wp.skip.does+": nothing is charged for it", fields...)
 	default:
 		consequence := "a skipped run may have been a call of the application's, or its connection, that keploy did not see"
-		if provenswitch.On() {
-			consequence += "; it is evidence, not a verdict: in a recording the tests from it on carry it, for the replay that judges them, and in a replay it judges nothing"
-		}
+		consequence += "; it is evidence, not a verdict: in a recording the tests from it on carry it, for the replay that judges them, and in a replay it judges nothing"
+
 		w.logger.Warn(lead+" that "+wp.skip.does+": "+consequence, append(fields, zap.String("next_step", models.KernelSkipRemedy))...)
 	}
 }
@@ -447,9 +445,6 @@ func (w *skipWatch) losses() models.CaptureLosses {
 	defer w.mu.Unlock()
 	if !w.closed {
 		w.read()
-	}
-	if !provenswitch.On() {
-		return nil
 	}
 	var out models.CaptureLosses
 	var total uint64
@@ -477,9 +472,6 @@ func (w *skipWatch) losses() models.CaptureLosses {
 func (w *skipWatch) err() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !provenswitch.On() {
-		return nil
-	}
 	return w.readErr
 }
 

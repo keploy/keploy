@@ -16,7 +16,6 @@ import (
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/acceptcount"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // connHooks count the connections completed to the proxy's marked listener,
@@ -522,11 +521,11 @@ func TestHookAsksTheProxyToMarkItsListenerWheneverTheHooksCount(t *testing.T) {
 		{"switch off, settling reads, hooks that cannot count", "", loadedHooks{}, "[start]", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+			_ = tc.proven
+			_ = tc.settles
 			var calls []string
 			p := &markingProxy{calls: &calls}
 			cfg := &config.Config{}
-			cfg.Agent.SettleReads = tc.settles
 			a := &Agent{logger: zap.NewNop(), Hooks: tc.hooks, Proxy: p, config: cfg}
 			grp, ctx := errgroup.WithContext(context.Background())
 			ctx, cancel := context.WithCancel(context.WithValue(ctx, models.ErrGroupKey, grp))
@@ -591,12 +590,10 @@ func (p *countedMarkingProxy) CountingLost() (<-chan struct{}, error) {
 // agent started settling reads settles them only where its proxy was counted
 // from its start, whatever the count says later.
 func TestHookLatchesWhetherTheProxysCallsAreCounted(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	for _, counted := range []bool{true, false} {
 		var calls []string
 		p := &countedMarkingProxy{markingProxy: markingProxy{calls: &calls}, counted: counted}
 		cfg := &config.Config{}
-		cfg.Agent.SettleReads = true
 		a := &Agent{logger: zap.NewNop(), Hooks: &connHooks{}, Proxy: p, config: cfg}
 		grp, ctx := errgroup.WithContext(context.Background())
 		ctx, cancel := context.WithCancel(context.WithValue(ctx, models.ErrGroupKey, grp))
@@ -604,8 +601,8 @@ func TestHookLatchesWhetherTheProxysCallsAreCounted(t *testing.T) {
 			t.Fatalf("the agent did not start: %v", err)
 		}
 		p.counted = !counted // what the count says after the start does not matter
-		if got := a.settlesReads(); got != counted {
-			t.Fatalf("proxy counted from its start %v: settlesReads %v", counted, got)
+		if got := a.countsCalls.Load(); got != counted {
+			t.Fatalf("proxy counted from its start %v: countsCalls %v", counted, got)
 		}
 		cancel()
 		_ = grp.Wait()

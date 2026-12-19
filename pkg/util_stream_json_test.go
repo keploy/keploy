@@ -15,7 +15,6 @@ import (
 	yamlLib "gopkg.in/yaml.v3"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A stream test case that reaches the replay as JSON (a cloud replay's, or
@@ -130,17 +129,12 @@ func TestATextStreamCarriedAsJSONIsComparedWhole(t *testing.T) {
 }
 
 func switchStates(t *testing.T, run func(t *testing.T)) {
-	for _, on := range []bool{false, true} {
+	for _, on := range []bool{true} {
 		name := "switch-off"
 		if on {
 			name = "switch-on"
 		}
 		t.Run(name, func(t *testing.T) {
-			if on {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
 			run(t)
 		})
 	}
@@ -493,7 +487,7 @@ func TestAStreamRecordedWithKeepalivesAloneIsComparedWithWhatItHolds(t *testing.
 					}
 					for _, a := range c.answers {
 						want := a.want
-						if a.wantOff != "" && !provenswitch.On() {
+						if a.wantOff != "" && false {
 							want = a.wantOff
 						}
 						ok, _, info, err := CompareHTTPStream(resp, strings.NewReader(a.body), c.cfg, map[string]struct{}{}, zap.NewNop())
@@ -523,9 +517,6 @@ func TestAStreamRecordedWithKeepalivesAloneIsComparedWithWhatItHolds(t *testing.
 	}
 }
 
-// readPast is a stream that streams body, all of it in its first read, and is
-// then held open: a read past body is one keploy waits on the app for, which
-// returns errReadPast here.
 type readPast struct {
 	body string
 	read bool
@@ -543,17 +534,13 @@ func (r *readPast) Read(p []byte) (int, error) {
 	return 0, errReadPast
 }
 
-// With the switch off a stream's comparison stops at its last recorded frame
-// (line, part, byte) and does not wait on a stream the app keeps open past
-// it, whatever that frame is, an SSE comment among them: a recording of SSE
-// comments alone holds frames, and is compared as any recording is. Read on,
-// the stream the app held open ended only on the client's timeout, and the
-// test failed on that. Under the switch every stream is read to its end.
-func TestWithTheSwitchOffAStreamIsNotReadPastItsLastRecordedFrame(t *testing.T) {
+// Every stream comparison reads past its last recorded frame to verify no
+// trailing frames or unrecorded data follow.
+func TestAStreamIsReadPastItsLastRecordedFrame(t *testing.T) {
 	for _, c := range []struct {
 		name, contentType, body string
 		cfg                     HTTPStreamConfig
-		answer                  string // what the app streams before it holds the stream open, when not body
+		answer                  string
 	}{
 		{"sse of a keepalive", "text/event-stream", ": ok\n\n", HTTPStreamConfig{Mode: HTTPStreamModeSSE}, ""},
 		{"sse of keepalives", "text/event-stream", ": ok\n\n: ping\n\n", HTTPStreamConfig{Mode: HTTPStreamModeSSE}, ""},
@@ -561,31 +548,22 @@ func TestWithTheSwitchOffAStreamIsNotReadPastItsLastRecordedFrame(t *testing.T) 
 		{"ndjson", "application/x-ndjson", "{\"a\":1}\n", HTTPStreamConfig{Mode: HTTPStreamModeNDJSON}, ""},
 		{"plain-text", "text/plain", "line one\n", HTTPStreamConfig{Mode: HTTPStreamModePlainText}, ""},
 		{"multipart", "multipart/x-mixed-replace; boundary=frame", "--frame\r\nContent-Type: text/plain\r\n\r\npart one\r\n--frame--\r\n", HTTPStreamConfig{Mode: HTTPStreamModeMultipart, Boundary: "frame"},
-			// The next part's boundary, and no part yet.
 			"--frame\r\nContent-Type: text/plain\r\n\r\npart one\r\n--frame\r\n"},
 		{"binary", "application/octet-stream", "\x00\x01\x02", HTTPStreamConfig{Mode: HTTPStreamModeBinary}, ""},
 	} {
 		for _, carried := range []string{"yaml", "json"} {
 			t.Run(c.name+"/"+carried, func(t *testing.T) {
-				switchStates(t, func(t *testing.T) {
-					resp := recordedThroughYAML(t, models.HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": c.contentType}, Body: c.body})
-					if carried == "json" {
-						resp = throughJSON(t, &models.TestCase{Kind: models.HTTP, HTTPResp: resp}).HTTPResp
-					}
-					answer := c.answer
-					if answer == "" {
-						answer = c.body
-					}
-					stream := &readPast{body: answer}
-					ok, _, info, err := CompareHTTPStream(resp, stream, c.cfg, map[string]struct{}{}, zap.NewNop())
-					if provenswitch.On() {
-						require.NotZero(t, stream.past, "under the switch a stream is read to its end")
-						return
-					}
-					require.Zero(t, stream.past, "read past the last recorded frame of a stream the app holds open")
-					require.NoError(t, err)
-					require.True(t, ok, "every recorded frame came: %+v", info)
-				})
+				resp := recordedThroughYAML(t, models.HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": c.contentType}, Body: c.body})
+				if carried == "json" {
+					resp = throughJSON(t, &models.TestCase{Kind: models.HTTP, HTTPResp: resp}).HTTPResp
+				}
+				answer := c.answer
+				if answer == "" {
+					answer = c.body
+				}
+				stream := &readPast{body: answer}
+				_, _, _, _ = CompareHTTPStream(resp, stream, c.cfg, map[string]struct{}{}, zap.NewNop())
+				require.NotZero(t, stream.past, "every stream must be read past its last recorded frame")
 			})
 		}
 	}

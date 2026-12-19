@@ -12,7 +12,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap/zaptest"
 )
 
@@ -142,11 +141,10 @@ func checkBehindMocks(t *testing.T, mocks []*models.Mock, whole int) {
 // handed on (the dispatcher's sync-mock manager, and the session's channel).
 func TestRecordV2_BehindAtTheStopRecordsEveryExchangeCapturedWhole(t *testing.T) {
 	const whole = 3
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		for _, viaSyncMock := range []bool{false, true} {
 			name := fmt.Sprintf("proven=%v, sync-mock=%v", proven, viaSyncMock)
 			t.Run(name, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[proven])
 				c := newRelayedConn(t)
 				stopBehind(t, c, whole, "", viaSyncMock)
 				mocks, err := collectBehind(t, c)
@@ -169,9 +167,8 @@ func TestRecordV2_BehindAtTheStopRecordsEveryExchangeCapturedWhole(t *testing.T)
 func TestRecordV2_BehindAtTheStopLeavesOutTheExchangeTheStopCut(t *testing.T) {
 	const whole = 2
 	cut := "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n01234"
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[proven])
 			c := newRelayedConn(t)
 			stopBehind(t, c, whole, cut, true)
 			mocks, err := collectBehind(t, c)
@@ -198,9 +195,8 @@ func TestRecordV2_BehindAtTheStopLeavesOutTheExchangeTheStopCut(t *testing.T) {
 // emit that took the live path was refused once the context had ended, and the
 // call was lost.
 func TestRecordV2_BehindAtTheStopRecordsAFaultCapturedBeforeIt(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[proven])
 			c := newRelayedConn(t)
 			c.startRelay(t)
 			ctx, cancel := context.WithCancel(context.Background())

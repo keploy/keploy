@@ -12,7 +12,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // orderOf is the test of each row, one per line, as the report lists them.
@@ -263,13 +262,8 @@ func (m *missOnRun) GetMockErrors(context.Context) ([]models.UnmatchedCall, erro
 // what reads a test's last row (lastResultOfEachTest, returnedMissed) reads
 // cycle 2's. Each cycle's row stays, and the set counts test-3 once.
 func TestRunTestSetRetryPassingWritesATestsRowsCycleByCycle(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	for _, on := range []bool{true} {
 		t.Run(fmt.Sprintf("proven=%v", on), func(t *testing.T) {
-			if on {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
 			h := newPartialRunHarness(t, 4, 0)
 			h.replayer.config.RetryPassing = true
 			run := &retryRun{calls: map[string]int{}}
@@ -366,13 +360,8 @@ func TestRunTestSetEveryAtOnceWriterOfALaterCycleWritesTheEarlierRowFirst(t *tes
 		}},
 	}
 	for _, p := range paths {
-		for _, on := range []bool{false, true} {
+		for _, on := range []bool{true} {
 			t.Run(fmt.Sprintf("%s/proven=%v", p.name, on), func(t *testing.T) {
-				if on {
-					t.Setenv(provenswitch.Env, "1")
-				} else {
-					t.Setenv(provenswitch.Env, "")
-				}
 				h := newPartialRunHarness(t, 4, 0)
 				if p.grpc {
 					for _, tc := range h.cases {
@@ -430,7 +419,6 @@ func (h renameHooks) BeforeTestResult(_ context.Context, _, _ string, results []
 // the test takes its place in the run, and the renamed row comes after every
 // test.
 func TestRunTestSetFloorPutsATestBackInItsPlace(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newPartialRunHarness(t, 5, 0)
 	h.replayer.hookImpl = renameHooks{from: "test-3", to: "test-3-renamed"}
 	_ = h.run(t)

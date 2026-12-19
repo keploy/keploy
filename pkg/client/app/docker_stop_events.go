@@ -12,7 +12,6 @@ import (
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/errdefs"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -50,18 +49,26 @@ func (a *App) stopDockerRunByEvents(cmd *exec.Cmd) (killed string, err error) {
 	clientGone, releaseClient := utils.ExitOf(client)
 	defer releaseClient()
 
-	w := a.watchContainer(ctx, a.container)
+	target := a.verifiedContainerID
+	if target == "" {
+		target = a.container
+	}
+	w := a.watchContainer(ctx, target)
 	defer w.release()
 	if w.seen && !w.running {
 		return "", nil
 	}
 	seen, readable, procs, mainGone := w.seen, w.readable, w.procs, w.mainGone
+	waitTarget := w.id
+	if waitTarget == "" {
+		waitTarget = target
+	}
 
 	stopped := make(chan struct{})
 	var daemonSaid <-chan container.WaitResponse
 	var waitErr <-chan error
 	if seen {
-		daemonSaid, waitErr = a.docker.ContainerWait(ctx, a.container, container.WaitConditionNotRunning)
+		daemonSaid, waitErr = a.docker.ContainerWait(ctx, waitTarget, container.WaitConditionNotRunning)
 	}
 	go func() {
 		// The client's exit is the container's stop only where nothing
@@ -103,6 +110,14 @@ func (a *App) stopDockerRunByEvents(cmd *exec.Cmd) (killed string, err error) {
 	stop, bound := utils.WaitExitByEvents(a.logger, stopped, procs, a.teardown.Load())
 	switch stop {
 	case utils.StopExited:
+		// Fail closed if keploy never verified the container on the daemon
+		// (e.g. a mismatched --container-name): the docker client exiting
+		// alone does not prove the container stopped.
+		if !seen && a.verifiedContainerID == "" && a.container != "" {
+			why = fmt.Sprintf("keploy could not verify its container %q on the docker daemon before stopping it: whether the app finished stopping is not known", a.container)
+			a.logger.Warn("keploy could not verify the app container it stopped: "+why, zap.String("container", a.container))
+			return why, nil
+		}
 		return "", nil
 	case utils.StopPressed:
 		why = "keploy killed its container at the press of Ctrl+C, before it had stopped"
@@ -122,7 +137,7 @@ func (a *App) stopDockerRunByEvents(cmd *exec.Cmd) (killed string, err error) {
 	a.logger.Warn("keploy is killing the app it stopped: "+why, zap.String("container", a.container))
 	if seen {
 		kctx, kcancel := context.WithTimeout(ctx, utils.StopStallBudget)
-		kerr := a.docker.ContainerKill(kctx, a.container, "SIGKILL")
+		kerr := a.docker.ContainerKill(kctx, waitTarget, "SIGKILL")
 		kcancel()
 		if kerr != nil && (errdefs.IsNotFound(kerr) || errdefs.IsConflict(kerr)) {
 			// It had stopped, or was gone, by the kill: no kill reached it.
@@ -145,6 +160,7 @@ func (a *App) stopDockerRunByEvents(cmd *exec.Cmd) (killed string, err error) {
 // as they run now, its main process's exit (mainGone; never, where it cannot
 // be read), and what releases that watch.
 type containerWatch struct {
+	id                      string
 	seen, running, readable bool
 	// restarting: the daemon is starting it again after an exit, by its
 	// restart policy, and calls it running meanwhile (running is set too).
@@ -173,6 +189,7 @@ func (a *App) watchContainer(ctx context.Context, id string) containerWatch {
 	icancel()
 	switch {
 	case ierr == nil && info.ContainerJSONBase != nil && info.State != nil:
+		w.id = info.ID
 		w.seen, w.running = true, info.State.Running
 		if info.Config != nil {
 			w.stopSignal = info.Config.StopSignal
@@ -215,8 +232,8 @@ func inContainer(pid int, id string) bool {
 }
 
 // stopsByEvents reports whether a stop that says its kills (a test set's or a
-// recording's end) waits on the app's exit event: under the proven switch,
-// on Linux, where the processes' progress can be read.
+// recording's end) waits on the app's exit event: on Linux, where the
+// processes' progress can be read.
 func stopsByEvents(says bool) bool {
-	return says && provenswitch.On() && runtime.GOOS == "linux"
+	return says && runtime.GOOS == "linux"
 }

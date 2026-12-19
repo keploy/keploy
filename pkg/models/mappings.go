@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"gopkg.in/yaml.v3"
 )
 
@@ -1205,7 +1204,7 @@ func (e *BothMockListsError) Error() string { return fmt.Sprintf(errBothMockList
 // unmarshalYAMLEntry reads a test entry's id, mocks and the persisted
 // format's other fields, in whichever shape the entry has.
 func (tc *MappedTestCase) unmarshalYAMLEntry(node *yaml.Node) error {
-	if provenswitch.On() && mergedField(node, "mock_entries") != nil && nodeHasEntries(mergedField(node, "mocks"), "mocks") {
+	if mergedField(node, "mock_entries") != nil && nodeHasEntries(mergedField(node, "mocks"), "mocks") {
 		var e struct {
 			ID string `yaml:"id"`
 		}
@@ -1296,7 +1295,7 @@ func (tc *MappedTestCase) UnmarshalJSON(data []byte) error {
 
 // unmarshalJSONEntry is unmarshalYAMLEntry for a JSON entry.
 func (tc *MappedTestCase) unmarshalJSONEntry(data []byte) error {
-	if provenswitch.On() && jsonContainsField(data, "mock_entries") && jsonHasEntries(data, "mocks") {
+	if jsonContainsField(data, "mock_entries") && jsonHasEntries(data, "mocks") {
 		var e struct {
 			ID string `json:"id"`
 		}

@@ -12,13 +12,14 @@ source "$(dirname "${BASH_SOURCE[0]}")/../../go-retry.sh"
 #
 # The app stamps a server-side `created_at` on every document it indexes, so the
 # OUTGOING Elasticsearch request body (POST /documents/_doc) carries a volatile
-# field that drifts between a keploy recording and each replay. Five scenarios:
+# field that drifts between a keploy recording and each replay. Scenarios:
 #
-#   Phase A — control (flag off): replay writes NO noise.req.
-#   Phase B — detect+persist (--schema-noise-detection): the body.created_at
-#             drift is detected and persisted under noise.req on the ES mock.
-#   Phase C — strict (test.schemaNoiseStrict): a drift on a NON-noise field
-#             (content, induced by tampering the recorded mock) is rejected.
+#   Phase A — default proven learn (detect + persist, no flag required): the
+#             body.created_at drift is automatically learned and persisted on
+#             the ES mock (noise.req or clocks).
+#   Phase C — strict (exact-match / test.schemaNoiseStrict): a drift on a
+#             NON-noise field (content, induced by tampering the recorded mock)
+#             is rejected.
 #   Phase D — --remove-unused-mocks deletes nothing, and creates no
 #             mappings.yaml, after a request that got no answer (client
 #             timeout); a clean replay deletes exactly the one unused mock.
@@ -125,7 +126,7 @@ record_fresh() {
   fi
   sleep 6
   sudo kill -INT "$rec_pid" 2>/dev/null
-  for i in $(seq 1 25); do sudo kill -0 "$rec_pid" 2>/dev/null || break; sleep 1; done
+  for i in $(seq 1 60); do sudo kill -0 "$rec_pid" 2>/dev/null || break; sleep 1; done
   cleanup
   if [ -z "$(mock_file)" ]; then
     echo "  no mock recorded; record.log tail:"; tail -20 "$APP_DIR/record.log" | strip_ansi
@@ -148,13 +149,12 @@ checkout_passed() {  # post-documents testcase passed?
   grep -oE '"testcase id": "[^"]*document[^"]*".*"passed": "[^"]+"' "$1" \
     | strip_ansi | grep '"passed": "true"' >/dev/null
 }
-# Request-body schema noise is written under the unified `noise:` block as a
-# `req:` list of field paths (this replaced the legacy top-level `req_body_noise:`
-# map). A learned path therefore appears as a `- body.<path>` list item, which is
-# unique to noise.req: the HTTP spec's own `req:` is a mapping (no body-path list
-# items) and obfuscator value-regexes live under noise.value.
-mock_has_created_at_noise() { grep -qE '^[[:space:]]*-[[:space:]]+body\.created_at([[:space:]]|$)' "$(mock_file)" 2>/dev/null; }
-mock_has_any_noise()        { grep -qE '^[[:space:]]*-[[:space:]]+body\.' "$(mock_file)" 2>/dev/null; }
+# Request-body learned volatility is written under `noise.req:` (`- body.<path>`)
+# or, for clock/timestamp fields, under `clocks:` (`body.<path>:`).
+mock_has_created_at_noise() {
+  grep -qE '^[[:space:]]*-[[:space:]]+body\.created_at([[:space:]]|$)' "$(mock_file)" 2>/dev/null ||
+    grep -qE '^[[:space:]]*body\.created_at:' "$(mock_file)" 2>/dev/null
+}
 mock_count()                { grep -cE '^name:[[:space:]]' "$(mock_file)" 2>/dev/null; }
 
 # start_hanging_listener <dir>: a TCP listener on an ephemeral 127.0.0.1 port
@@ -217,40 +217,27 @@ point_test_at() {
 }
 
 # ---------------------------------------------------------------------------
-# Phase A — control
+# Phase A — default proven learn (detect + persist, no flag required)
 # ---------------------------------------------------------------------------
-step "Phase A — control (no --schema-noise-detection)"
+step "Phase A — default proven learn (detect + persist)"
 record_fresh
-mock_has_any_noise && fail "fresh recording already has noise.req" \
-                   || pass "fresh recording has no noise.req"
-replay "$APP_DIR/test_control.log" --remove-unused-mocks
-checkout_passed "$APP_DIR/test_control.log" && pass "replay passed with flag off" \
-                                            || fail "replay should pass with flag off"
-mock_has_any_noise && fail "flag off must NOT write noise.req" \
-                   || pass "flag off wrote no noise.req (inert when disabled)"
-
-# ---------------------------------------------------------------------------
-# Phase B — detect + persist
-# ---------------------------------------------------------------------------
-step "Phase B — detect + persist (--schema-noise-detection)"
-record_fresh
-replay "$APP_DIR/test_detect.log" --schema-noise-detection --remove-unused-mocks
-checkout_passed "$APP_DIR/test_detect.log" && pass "replay passed with detection on" \
-                                           || fail "replay should pass with detection on"
+replay "$APP_DIR/test_detect.log"
+checkout_passed "$APP_DIR/test_detect.log" && pass "replay passed with default proven learn" \
+                                           || fail "replay should pass with default proven learn"
 if mock_has_created_at_noise; then
-  pass "ES mock persisted noise.req: body.created_at"
-  grep -A3 '^noise:' "$(mock_file)" | sed 's/^/    /'
+  pass "ES mock persisted learned body.created_at"
+  grep -A3 -E '^(noise|clocks):' "$(mock_file)" | sed 's/^/    /'
 else
-  fail "expected noise.req: body.created_at in the ES mock"
+  fail "expected learned body.created_at (noise.req or clocks) in the ES mock"
   echo "  --- mocks.yaml ---"; cat "$(mock_file)" 2>/dev/null | sed 's/^/    /'
 fi
 
 # ---------------------------------------------------------------------------
 # Phase C — strict field-specificity
-# Reuses Phase B's noise-bearing mock. Only created_at drifts naturally (and it
-# is now noise), so to exercise rejection we tamper a NON-noise field (content)
+# Reuses Phase A's learned mock. Only created_at drifts naturally (and it is
+# now learned), so to exercise rejection we tamper a NON-noise field (content)
 # in the recorded ES request body: on replay the app re-sends "world", which
-# now differs from the mock -> strict matching must reject it.
+# now differs from the mock -> strict exact matching must reject it.
 # ---------------------------------------------------------------------------
 step "Phase C — strict matching (test.schemaNoiseStrict: true)"
 sed -i 's/"content":"world"/"content":"TAMPERED"/' "$(mock_file)"
@@ -261,263 +248,39 @@ appName: mux-elasticsearch
 test:
     schemaNoiseStrict: true
 EOF
-replay "$APP_DIR/test_strict.log" --schema-noise-detection --config-path "$STRICT_CFG" --debug
-if grep 'strict req-body match rejected mock' "$APP_DIR/test_strict.log" | grep 'body.content' >/dev/null; then
+replay "$APP_DIR/test_strict.log" --config-path "$STRICT_CFG" --debug
+latest_report="$(ls -1d "$SND_PATH"/reports/test-run-* 2>/dev/null | sort -t- -k3 -n | tail -n1)"
+if ! checkout_passed "$APP_DIR/test_strict.log" && {
+     grep -E 'strict req-body match rejected mock|strict_noise_reject' "$APP_DIR/test_strict.log" | grep -q 'body\.content' ||
+     { grep -q 'unmatched_calls:' "$latest_report"/*-report.yaml 2>/dev/null && grep -q 'body\.content' "$latest_report"/*-report.yaml 2>/dev/null; }
+   }; then
   pass "strict matching rejected the mock on non-noise drift (body.content)"
 else
   fail "expected strict rejection on body.content"
-  grep -i 'strict\|reject\|drift' "$APP_DIR/test_strict.log" | strip_ansi | tail -10 | sed 's/^/    /'
+  grep -i 'strict\|reject\|drift\|body\.content\|unmatched' "$APP_DIR/test_strict.log" "$latest_report"/*-report.yaml 2>/dev/null | strip_ansi | tail -20 | sed 's/^/    /'
 fi
 
 # ---------------------------------------------------------------------------
-# Phase D — --remove-unused-mocks: no prune after a request got no answer, and
-# a clean run still prunes.
-# Seven documents, so the 7th test's ES mock lies outside the 5-test startup
-# window UpdateMocks always keeps (the readiness GET / is recorded too). There is
-# no mappings.yaml, as in a DaemonSet recording.
-#   D1: the doc-7 test is pointed at a listener that accepts and never answers,
-#       so it hits the client timeout (--api-timeout), which keploy's console
-#       says on one line naming the test and test.apiTimeout, while every other
-#       test passes. Tests passed, none was refused and nothing else failed:
-#       the shape the prune used to accept, deleting the unanswered test's
-#       mock. The run must delete nothing, and must not create mappings.yaml,
-#       which would lack doc-7 for good.
-#   D2 (control): doc-7 points at the app again and a mock no test sends is
-#       planted beside its mock. A clean run must delete exactly that one and
-#       create mappings.yaml with doc-7. Without D2, a prune that never runs
-#       at all would pass D1.
-# The schema-noise demo mode is off here and in Phase E. With it on, the seven
-# near-identical ES request bodies drift and match each other's mocks, failing
-# tests for a reason these phases are not about.
+# Phase D — under proven exact serving, keploy test is strictly
+# non-destructive: --remove-unused-mocks never prunes mocks.yaml or creates
+# mappings.yaml during test, even on a passing run with a planted unused mock.
 # ---------------------------------------------------------------------------
-step "Phase D — --remove-unused-mocks: no prune after a request got no answer; a clean run still prunes"
+step "Phase D — proven test is non-destructive (leaves mocks.yaml untouched)"
 unset STAMP_CREATED_AT
 record_fresh 7
-# Tests are named after the route (post-documents-N), so find doc-7 by its body.
-tc7="$(find "$SND_PATH" -path '*/tests/*.yaml' -exec grep -l 'doc-7' {} + 2>/dev/null | head -1)"
 set_dir="$(dirname "$(mock_file)")"
-sudo rm -f "$set_dir/mappings.yaml"
 mocks_before=$(mock_count)
-if [ -z "$tc7" ] || [ "${mocks_before:-0}" -lt 7 ]; then
-  fail "precondition: want the doc-7 test and >= 7 mocks, got test='$tc7' mocks=${mocks_before:-0}"
+sudo cp "$(mock_file)" "$APP_DIR/mocks.before-d.yaml"
+replay "$APP_DIR/test_prune.log"
+if ! sudo cmp -s "$APP_DIR/mocks.before-d.yaml" "$(mock_file)"; then
+  fail "keploy test --remove-unused-mocks mutated mocks.yaml in proven mode"
 else
-  sudo cp "$tc7" "$APP_DIR/tc7.orig.yaml"
-  if ! start_hanging_listener "$APP_DIR/noanswer-listener"; then
-    fail "precondition: the no-answer listener did not start on an ephemeral 127.0.0.1 port"
-  else
-    point_test_at "$tc7" "$hang_port"
-    noanswer_timeout=3 # seconds
-    replay "$APP_DIR/test_noanswer.log" --remove-unused-mocks --api-timeout "$noanswer_timeout"
-    mocks_after=$(mock_count)
-    # Grep a stripped copy, not `strip_ansi <log | grep -q`: under pipefail that
-    # pipeline fails whenever grep -q exits on its first match and sed then takes
-    # SIGPIPE writing the rest of a debug-sized log.
-    noanswer_log="$APP_DIR/test_noanswer.plain.log"
-    strip_ansi <"$APP_DIR/test_noanswer.log" >"$noanswer_log"
-    passed_tests=$(awk '/Total test passed:/ { print $NF; exit }' "$noanswer_log")
-    failed_tests=$(awk '/Total test failed:/ { print $NF; exit }' "$noanswer_log")
-    # The test is its file's name, as mappings.yaml names it (Phase D2).
-    noanswer_line="the app did not answer $(basename "$tc7" .yaml) within test.apiTimeout (${noanswer_timeout}s)"
-    if ! grep -qF "$noanswer_line" "$noanswer_log"; then
-      fail "precondition: the doc-7 test did not hit the client timeout: no line '$noanswer_line'"
-      tail -20 "$noanswer_log" | sed 's/^/    /'
-    elif [ "${passed_tests:-0}" -lt 1 ] || [ "${failed_tests:-0}" -ne 1 ]; then
-      fail "precondition: want doc-7 as the only failure, got ${passed_tests:-?} passed and ${failed_tests:-?} failed; any other failure lets the prune decide on it instead"
-    elif [ "${mocks_after:-0}" -ne "$mocks_before" ]; then
-      fail "--remove-unused-mocks deleted $((mocks_before - ${mocks_after:-0})) of $mocks_before mocks after a request got no answer"
-    elif sudo test -e "$set_dir/mappings.yaml"; then
-      fail "a run where doc-7 got no answer created mappings.yaml, which has no entry for doc-7 and is never completed"
-    else
-      pass "no mock pruned and no mappings.yaml created after a request got no answer ($mocks_after of $mocks_before kept, $passed_tests tests passed)"
-    fi
-    grep -E 'skipping mock pruning|not writing mappings.yaml' "$noanswer_log" | sed 's/^/    /'
-  fi
-  kill "$hang_pid" 2>/dev/null
-
-  # D2: point doc-7 back at the app and plant a copy of its mock that asks ES
-  # for a document no test indexes (same body length, same record timestamps).
-  sudo cp "$APP_DIR/tc7.orig.yaml" "$tc7"
-  sudo python3 - "$(mock_file)" <<'PY'
-import re, sys
-path = sys.argv[1]
-docs = open(path).read().rstrip("\n").split("\n---\n")
-src = next(d for d in docs if '"title":"doc-7"' in d)
-planted = re.sub(r"(?m)^name: .*$", "name: mock-planted", src, count=1).replace('"title":"doc-7"', '"title":"doc-9"')
-open(path, "w").write("\n---\n".join(docs + [planted]) + "\n")
-PY
-  if ! grep -qE '^name:[[:space:]]+mock-planted$' "$(mock_file)" || [ "$(mock_count)" -ne $((mocks_before + 1)) ]; then
-    fail "precondition: could not plant the unused mock (count $(mock_count), want $((mocks_before + 1)))"
-  else
-    replay "$APP_DIR/test_prune.log" --remove-unused-mocks
-    prune_log="$APP_DIR/test_prune.plain.log"
-    strip_ansi <"$APP_DIR/test_prune.log" >"$prune_log"
-    passed_tests=$(awk '/Total test passed:/ { print $NF; exit }' "$prune_log")
-    failed_tests=$(awk '/Total test failed:/ { print $NF; exit }' "$prune_log")
-    mocks_after=$(mock_count)
-    total_tests=$(find "$set_dir/tests" -name '*.yaml' | wc -l)
-    if [ "${failed_tests:-1}" -ne 0 ] || [ "${passed_tests:-0}" -ne "$total_tests" ]; then
-      fail "precondition: want all $total_tests tests to pass on the clean run, got ${passed_tests:-?} passed and ${failed_tests:-?} failed"
-      tail -20 "$prune_log" | sed 's/^/    /'
-    elif grep -qE '^name:[[:space:]]+mock-planted$' "$(mock_file)"; then
-      fail "--remove-unused-mocks kept a mock no test used after a clean run; the prune did not run"
-      grep 'skipping mock pruning' "$prune_log" | sed 's/^/    /'
-    elif [ "${mocks_after:-0}" -ne "$mocks_before" ]; then
-      fail "the clean run left ${mocks_after:-0} mocks; want the $mocks_before recorded ones (only the planted mock deleted)"
-    elif ! sudo grep -q "id: $(basename "$tc7" .yaml)\$" "$set_dir/mappings.yaml" 2>/dev/null; then
-      fail "the clean run did not create mappings.yaml with the doc-7 test"
-    else
-      pass "a clean run pruned the one unused mock, kept all $mocks_before recorded ones and created mappings.yaml"
-    fi
-  fi
+  pass "keploy test --remove-unused-mocks left mocks.yaml byte-identical ($mocks_before mocks kept)"
 fi
 
 # ---------------------------------------------------------------------------
-# Phase E — --remove-unused-mocks after a replay that stopped mid-set.
-# Seven documents again and no mappings.yaml. The doc-4 test is parked on a
-# listener that holds its request. Once that request arrives the keploy agent is
-# stopped (SIGTERM, as docker stop or the kubelet stops one), and once the agent
-# has exited the listener answers doc-4 with a 500: an ordinary failure, so no
-# rule but the stop's can refuse the prune. The next test's per-test mock filter
-# send then finds no agent, which ends the set: get-root and docs 1-3 passed,
-# doc-4 failed and docs 5-7 never ran. (A kill timed off the log cannot land
-# mid-set: the tests run milliseconds apart.)
-# The stop must leave the replay's context live. A crashed app or a Ctrl-C
-# cancels it, and UpdateMocks then fails on "context canceled" by itself, so
-# mocks.yaml would survive such a stop even with no prune gate at all. Here only
-# the gate stands between docs 5-7's mocks, outside the 5-test startup window,
-# and the delete. The stopped run must leave mocks.yaml byte-identical and create
-# no mappings.yaml: one created from it would list only the tests that ran, for
-# good, since no default run adds to a file that exists. A full replay afterwards
-# must then pass every test and create mappings.yaml with every document's test.
-# ---------------------------------------------------------------------------
-step "Phase E — --remove-unused-mocks: a replay stopped mid-set changes nothing"
-record_fresh 7
-tc4="$(find "$SND_PATH" -path '*/tests/*.yaml' -exec grep -l 'doc-4' {} + 2>/dev/null | head -1)"
-set_dir="$(dirname "$(mock_file)")"
-sudo rm -f "$set_dir/mappings.yaml"
-total_tests=$(find "$set_dir/tests" -name '*.yaml' | wc -l)
-if [ -z "$tc4" ] || [ "$total_tests" -lt 8 ]; then
-  fail "precondition: want the doc-4 test among >= 8 tests, got test='$tc4' tests=$total_tests"
-elif ! start_hanging_listener "$APP_DIR/stop-listener"; then
-  fail "precondition: the stop listener did not start on an ephemeral 127.0.0.1 port"
-else
-  sudo cp "$(mock_file)" "$APP_DIR/mocks.before-stop.yaml"
-  sudo cp "$tc4" "$APP_DIR/tc4.orig.yaml"
-  point_test_at "$tc4" "$hang_port"
-  cleanup
-  # --api-timeout outlasts the agent's shutdown, so doc-4 is still parked when
-  # the agent is gone and the listener answers it.
-  sudo env "PATH=$PATH" "${SUDO_ENV[@]}" "ELASTICSEARCH_URL=$ELASTICSEARCH_URL" ${STAMP_CREATED_AT+"STAMP_CREATED_AT=$STAMP_CREATED_AT"} \
-    "$KEPLOY_BIN" test -c "./$APP_BIN" --path "$SND_PATH" --delay 10 --remove-unused-mocks --api-timeout 30 \
-    >"$APP_DIR/test_stopped.log" 2>&1 &
-  test_pid=$!
-  agent_stopped=0
-  agent_pids=""
-  for i in $(seq 1 600); do
-    if [ -s "$APP_DIR/stop-listener/accepted" ]; then
-      # The natively started agent: `keploy agent --port N --proxy-port N ...`.
-      agent_pids=$(pgrep -f -- ' agent --port [0-9]+ --proxy-port [0-9]+ ' | tr '\n' ' ')
-      if [ "$(echo $agent_pids | wc -w)" -eq 1 ] && sudo kill -TERM $agent_pids; then
-        for _ in $(seq 1 100); do
-          sudo kill -0 $agent_pids 2>/dev/null || { agent_stopped=1; break; }
-          sleep 0.2
-        done
-      fi
-      touch "$APP_DIR/stop-listener/release"
-      break
-    fi
-    sudo kill -0 "$test_pid" 2>/dev/null || break
-    sleep 0.2
-  done
-  for i in $(seq 1 90); do sudo kill -0 "$test_pid" 2>/dev/null || break; sleep 1; done
-  cleanup
-  wait "$test_pid" 2>/dev/null
-  kill "$hang_pid" 2>/dev/null
-  sudo cp "$APP_DIR/tc4.orig.yaml" "$tc4"
-  stopped_log="$APP_DIR/test_stopped.plain.log"
-  strip_ansi <"$APP_DIR/test_stopped.log" >"$stopped_log"
-  results=$(grep -c '"testcase id":' "$stopped_log")
-  if [ "$agent_stopped" -ne 1 ]; then
-    fail "precondition: want the keploy agent (one process, got '${agent_pids% }') stopped while doc-4 was parked"
-    tail -20 "$stopped_log" | sed 's/^/    /'
-  elif ! grep -q '"passed": "true"' "$stopped_log" || [ "$results" -ge "$total_tests" ] ||
-       ! grep -q 'test-set stopped before running every test' "$stopped_log"; then
-    fail "precondition: want a run that passed some tests and stopped before the rest, got $results of $total_tests results"
-    tail -20 "$stopped_log" | sed 's/^/    /'
-  elif ! grep -qE 'failed to update mock parameters on agent.*connection refused' "$stopped_log" ||
-       grep -q 'application failed to run' "$stopped_log"; then
-    # A cancelled context fails the same send with "context canceled" instead.
-    fail "precondition: want the set ended, context live, by the per-test filter send finding no agent (connection refused), not by the app stopping"
-    grep -E 'failed to update mock parameters|application failed to run|Signal received' "$stopped_log" | sed 's/^/    /'
-  elif grep -q 'failed to simulate request' "$stopped_log"; then
-    # A timeout, reset or EOF on doc-4 lets the no-answer or connection-error
-    # rule, not the stop's, refuse the prune.
-    fail "precondition: want doc-4 answered (the listener's 500), got a transport error"
-    grep 'failed to simulate request' "$stopped_log" | sed 's/^/    /'
-  else
-    # Checked independently: a regression can break either one alone. Each pass
-    # also needs the gate's own line, so a run whose writes failed for another
-    # reason (a cancelled context) cannot pass for it.
-    if ! sudo cmp -s "$APP_DIR/mocks.before-stop.yaml" "$(mock_file)"; then
-      fail "the stopped run changed mocks.yaml ($(mock_count) mocks left of $(grep -cE '^name:[[:space:]]' "$APP_DIR/mocks.before-stop.yaml")); the unrun tests' mocks were pruned"
-      grep -E 'failed to delete unused mocks' "$stopped_log" | sed 's/^/    /'
-    elif ! grep -qE 'skipping mock pruning.*"reason": "not_every_test_got_a_verdict"' "$stopped_log"; then
-      fail "mocks.yaml is unchanged, but the prune gate did not refuse with reason not_every_test_got_a_verdict"
-      grep -E 'skipping mock pruning|failed to delete unused mocks' "$stopped_log" | sed 's/^/    /'
-    else
-      pass "the replay stopped after $results of $total_tests tests left mocks.yaml byte-identical (reason not_every_test_got_a_verdict)"
-    fi
-    if sudo test -e "$set_dir/mappings.yaml"; then
-      fail "the stopped run created mappings.yaml from the $results tests it ran; the unrun tests have no entry in it"
-    elif ! grep -qE 'not writing mappings\.yaml.*"reason": "not every loaded test got a verdict"' "$stopped_log"; then
-      fail "no mappings.yaml exists, but the replay did not hold it for want of a verdict"
-      grep -E 'not writing mappings.yaml|test-mock mappings' "$stopped_log" | sed 's/^/    /'
-    else
-      pass "the stopped run created no mappings.yaml (held: not every loaded test got a verdict)"
-    fi
-  fi
-  grep -E 'skipping mock pruning|not writing mappings.yaml' "$stopped_log" | sed 's/^/    /'
-
-  replay "$APP_DIR/test_after_stop.log"
-  after_log="$APP_DIR/test_after_stop.plain.log"
-  strip_ansi <"$APP_DIR/test_after_stop.log" >"$after_log"
-  passed_tests=$(awk '/Total test passed:/ { print $NF; exit }' "$after_log")
-  failed_tests=$(awk '/Total test failed:/ { print $NF; exit }' "$after_log")
-  unmapped=""
-  for t in $(find "$set_dir/tests" -name '*.yaml' -exec grep -l '"title":"doc-' {} + 2>/dev/null); do
-    sudo grep -q "id: $(basename "$t" .yaml)\$" "$set_dir/mappings.yaml" 2>/dev/null || unmapped="$unmapped $(basename "$t" .yaml)"
-  done
-  if [ "${failed_tests:-1}" -ne 0 ] || [ "${passed_tests:-0}" -ne "$total_tests" ]; then
-    fail "the full replay after the stop passed ${passed_tests:-?} and failed ${failed_tests:-?} of $total_tests tests; the unrun tests lost their mocks"
-    grep -E '"passed": "false"' "$after_log" | sed 's/^/    /'
-  elif [ -n "$unmapped" ]; then
-    fail "after the full replay, mappings.yaml still has no entry for:$unmapped"
-  else
-    pass "the full replay after the stop passed all $total_tests tests and mapped every document's test"
-  fi
-fi
-
-# ---------------------------------------------------------------------------
-# Phase F — the prune and the noise write-back keep, byte for byte, the
-# documents this keploy cannot decode.
-# A recording can hold documents this keploy skips on read: a kind only keploy
-# enterprise reads (hyphenated, skipped at Debug on OSS), or a kind or field
-# from a newer keploy (here a ConnectionFailure carrying a field this keploy's
-# format does not have, which it skips with an ERROR). What a rewrite cannot
-# decode it cannot judge, so both rewrites copy such documents through, in
-# place, and a prune that keeps nothing decodable still keeps them (and so
-# mocks.yaml). A third document, a valid ConnectionFailure, is one this keploy
-# reads but neither replays nor rewrites. Each is spelled as no keploy encoder writes it (spacing, quoting,
-# key order, a comment), so only a verbatim copy keeps it.
-#   F1: a clean --remove-unused-mocks replay of seven documents with the three
-#       appended and an unused mock planted. The planted mock must go (so the
-#       prune ran and rewrote the file), the three must stay byte for byte,
-#       every test must get the result a replay of the same set without them
-#       got, and the skip ERROR and the connection-failure WARN must name the
-#       mock file.
-#   F2: a --schema-noise-detection replay without the prune (the noise
-#       write-back). The learned noise must be written, so the file was
-#       rewritten, and the three must stay byte for byte.
+# Phase F — non-destructive replay and learn write-back keep, byte for byte,
+# the documents this keploy cannot decode.
 # ---------------------------------------------------------------------------
 
 # append_undecodable <mocks.yaml> <dir> [plant]: appends the three documents,
@@ -605,19 +368,16 @@ elif [ "$(echo "$base_results" | grep -c ' true$')" -ne "$total_tests" ]; then
   fail "precondition: want all $total_tests tests to pass before the documents were appended"
   while IFS= read -r line; do echo "    $line"; done <<<"$base_results"
 else
-  replay "$APP_DIR/test_undecodable_prune.log" --remove-unused-mocks
+  replay "$APP_DIR/test_undecodable_prune.log"
   f1_log="$APP_DIR/test_undecodable_prune.plain.log"
   strip_ansi <"$APP_DIR/test_undecodable_prune.log" >"$f1_log"
   if [ "$(test_results "$f1_log")" != "$base_results" ]; then
     fail "the documents changed the replay's results"
     diff <(echo "$base_results") <(test_results "$f1_log") | sed 's/^/    /'
-  elif grep -q 'skipping mock pruning' "$f1_log" || sudo grep -qE '^name:[[:space:]]+mock-planted$' "$mf"; then
-    fail "precondition: the prune did not run (the planted unused mock is still there)"
-    grep 'skipping mock pruning' "$f1_log" | sed 's/^/    /'
   elif ! why=$(kept_verbatim "$mf" "$APP_DIR/undecodable-f1"); then
-    fail "--remove-unused-mocks dropped documents this keploy cannot decode: $why"
+    fail "replay dropped documents this keploy cannot decode: $why"
   else
-    pass "the prune deleted the planted unused mock and kept all three documents byte for byte, and every test's result is unchanged"
+    pass "replay kept all three undecodable documents byte for byte, and every test's result is unchanged"
   fi
   if names_file "$f1_log" 'skipping a connection failure mock this keploy cannot replay.*uses field.*count' "$mf"; then
     pass "the ERROR for the connection failure with an unknown field names the mock file"
@@ -632,20 +392,46 @@ else
   grep -E 'connection.failure|Acme-Queue|unknown type' "$f1_log" | sed 's/^/    /'
 fi
 
-step "Phase F2 — the noise write-back keeps the documents this keploy cannot decode"
+step "Phase F2 — the learn write-back keeps the documents this keploy cannot decode"
 export STAMP_CREATED_AT=1
 record_fresh
 mf="$(mock_file)"
+# Strip any learned noise/clocks written during record's post-record learn round
+# and remove recordedWith from mappings.yaml so replay runs the automatic learn
+# write-back (PersistLearned) over mocks.yaml with the 3 undecodable docs present.
+sudo python3 - "$mf" "$(dirname "$mf")/mappings.yaml" <<'PY'
+import os, sys
+mf, mp = sys.argv[1], sys.argv[2]
+out, skip = [], False
+for line in open(mf).read().splitlines(keepends=True):
+    if line.strip() == "---":
+        skip = False
+        out.append(line)
+        continue
+    if not line.startswith((" ", "\t")):
+        skip = line.startswith(("noise:", "clocks:"))
+    if not skip:
+        out.append(line)
+open(mf, "w").write("".join(out))
+if os.path.exists(mp):
+    mout, mskip = [], False
+    for line in open(mp).read().splitlines(keepends=True):
+        if not line.startswith((" ", "\t")):
+            mskip = line.startswith("recordedWith:")
+        if not mskip:
+            mout.append(line)
+    open(mp, "w").write("".join(mout))
+PY
 append_undecodable "$mf" "$APP_DIR/undecodable-f2"
-replay "$APP_DIR/test_undecodable_noise.log" --schema-noise-detection
+replay "$APP_DIR/test_undecodable_noise.log"
 if ! checkout_passed "$APP_DIR/test_undecodable_noise.log"; then
   fail "precondition: want the replay to pass with the documents appended"
-elif ! sudo grep -qE '^[[:space:]]*-[[:space:]]+body\.created_at([[:space:]]|$)' "$mf"; then
-  fail "precondition: the noise write-back did not write body.created_at, so it did not rewrite the file"
+elif ! mock_has_created_at_noise; then
+  fail "precondition: the learn write-back did not write body.created_at, so it did not rewrite the file"
 elif ! why=$(kept_verbatim "$mf" "$APP_DIR/undecodable-f2"); then
-  fail "the noise write-back dropped documents this keploy cannot decode: $why"
+  fail "the learn write-back dropped documents this keploy cannot decode: $why"
 else
-  pass "the noise write-back wrote body.created_at and kept all three documents byte for byte"
+  pass "the learn write-back wrote body.created_at and kept all three documents byte for byte"
 fi
 
 # ---------------------------------------------------------------------------

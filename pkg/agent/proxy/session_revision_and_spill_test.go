@@ -9,7 +9,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -142,7 +141,7 @@ func TestSpilledCuratedBackgroundSessionMockServedUnderWorkerScope(t *testing.T)
 		{name: "proven", proven: "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+			_ = tc.proven
 
 			curatedMongo := &models.Mock{
 				Version: models.GetVersion(),

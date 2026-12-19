@@ -6,7 +6,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A value the open test gave binds in its scope, and a recording that uses it
@@ -15,7 +14,6 @@ import (
 // another test than the one served, or under a name already bound, is
 // refused.
 func TestAGivenIsCheckedInTheCallsThatCarryIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	own := varMockOf("own-1", "/apps", "app-1761609600123456789", true, models.LifetimePerTest)
 	v := own.Spec.Variables["key"]
 	own.Spec.Variables = models.MockVariables{"given:app": v}
@@ -69,7 +67,6 @@ func TestTheProxyHandsTheLearnStepTheTestsGivens(t *testing.T) {
 		return out
 	}
 
-	t.Setenv(provenswitch.Env, "1")
 	p := open(t)
 	if err := p.GiveExactTest("test-2", given); err == nil || len(gave(p)) != 0 {
 		t.Fatalf("a refused given (%v) is a place: %+v", err, gave(p))
@@ -79,11 +76,5 @@ func TestTheProxyHandsTheLearnStepTheTestsGivens(t *testing.T) {
 	}
 	if g := gave(p); len(g) != 1 || g[0].Mock != "test test-1" || g[0].Seen[0].Leaf.Path != "given:app" || g[0].Seen[0].Leaf.Value != "app-1" || g[0].Seen[0].Live != "app-2" {
 		t.Fatalf("the given's place %+v", g)
-	}
-
-	t.Setenv(provenswitch.Env, "0")
-	p = open(t)
-	if err := p.GiveExactTest("test-1", given); err != nil || len(gave(p)) != 0 {
-		t.Fatalf("with the switch off (%v) a given is a place: %+v", err, gave(p))
 	}
 }

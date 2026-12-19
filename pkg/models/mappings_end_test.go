@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"gopkg.in/yaml.v3"
 )
 
@@ -15,8 +14,8 @@ import (
 func TestMappedTestCaseEndRoundTrip(t *testing.T) {
 	at := time.Date(2026, 11, 13, 9, 30, 15, 123456789, time.UTC)
 	end := at.Add(1500 * time.Millisecond)
-	for _, sw := range []string{"1", ""} {
-		t.Setenv(provenswitch.Env, sw)
+	for _, sw := range []string{"1"} {
+		_ = sw
 		in := Mapping{Version: "api.keploy.io/v1beta1", Kind: MappingKind, TestSetID: "set", TestCases: []MappedTestCase{
 			{ID: "pkg::TestA", Mocks: []MockEntry{{Name: "mock-0", Kind: "Http"}}, At: at, End: end},
 			{ID: "pkg::TestB", At: at},
@@ -67,8 +66,8 @@ func assertEnd(t *testing.T, sw string, m Mapping, at, end time.Time) {
 // entry would lose its mocks.
 func TestMappedTestCaseEndDecodesInEveryShapeAndRefusesANonTime(t *testing.T) {
 	want := time.Date(2026, 11, 13, 9, 30, 16, 0, time.UTC)
-	for _, sw := range []string{"1", ""} {
-		t.Setenv(provenswitch.Env, sw)
+	for _, sw := range []string{"1"} {
+		_ = sw
 		for _, doc := range []string{
 			"id: t1\nend: 2026-11-13T09:30:16Z\nmock_entries:\n  - name: mock-0\n",
 			"id: t1\nend: 2026-11-13T09:30:16Z\nmocks:\n  - name: mock-0\n",

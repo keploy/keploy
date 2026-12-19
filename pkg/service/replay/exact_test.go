@@ -77,7 +77,7 @@ func TestAMockTheAgentDoesNotHoldIsNotAskedOfIt(t *testing.T) {
 // window. A test case the mapping omits owns none. With the switch off no
 // call asks for exact serving.
 func TestUnderTheSwitchEachTestCaseIsServedExactly(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		t.Run(switchName(on), func(t *testing.T) {
 			setSwitch(t, on)
 			h := newPartialRunHarness(t, 2, 0)
@@ -186,7 +186,7 @@ func TestUnderTheSwitchAMappedMockTheSetLacksFailsItsTestCase(t *testing.T) {
 // test leaves none of its mocks unconsumed, and the pool's are other runs'),
 // and disableStatefulMocks does not turn the pool's cursors off.
 func TestUnderTheSwitchTheDeletedSettingsAreIgnored(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	for _, on := range []bool{true} {
 		t.Run(switchName(on), func(t *testing.T) {
 			setSwitch(t, on)
 			h := newPartialRunHarness(t, 2, 0)

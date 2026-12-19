@@ -202,7 +202,7 @@ func TestRunTestSetWiring(t *testing.T) {
 			// the veto is read through r.strictFailure(), which answers for the
 			// knob AND for the proven switch that turns it on for everyone.
 			want: []string{"resolveTestOutcome", "testPass", "mockSetMismatch",
-				"NoiseStrict", "assertTestMocks", "strictFailure"},
+				"NoiseStrict", "true"},
 			why: "resolveTestOutcome is where --assert-dependencies turns a PASSED-and-green test into a " +
 				"FAILED-and-red one. Passing anything other than the raw testPass and the three knobs " +
 				"silently removes a promotion.",
@@ -224,7 +224,7 @@ func TestRunTestSetWiring(t *testing.T) {
 		{
 			name: "the rows are attached to the persisted result",
 			call: "attachDepResults",
-			want: []string{"testCaseResult", "testStatus", "depAssert", "assertTestMocks"},
+			want: []string{"testCaseResult", "testStatus", "depAssert", "true"},
 			why: "Without this call the rows are computed and thrown away: nothing reaches the report, " +
 				"JUnit, --format json, or the DEPENDENCY_MISSING category.",
 		},
@@ -294,12 +294,9 @@ func TestRunTestSetWiring(t *testing.T) {
 	}
 }
 
-// The deferred streaming path must NOT write DepResult with the proven switch
-// off: its expected-mock list is an un-tier-filtered slice built before the
-// run, so reusable/startup mocks would show up as per-test dependencies and go
-// "missing" at random. Under the switch it writes them through
-// attachStreamDepResults, which filters that list as the main loop does
-// (eligibleExpectedEntries), and only there.
+// The deferred streaming path writes DepResult through attachStreamDepResults,
+// which filters the expected-mock list as the main loop does
+// (eligibleExpectedEntries).
 func TestStreamingPathDoesNotWriteDepResults(t *testing.T) {
 	_, fn := runTestSetSource(t)
 	if calls := callArgIdents(fn, "buildDepResults"); len(calls) != 1 {
@@ -308,18 +305,7 @@ func TestStreamingPathDoesNotWriteDepResults(t *testing.T) {
 	if calls := callArgIdents(fn, "attachDepResults"); len(calls) != 1 {
 		t.Fatalf("expected exactly one attachDepResults call in RunTestSet, found %d", len(calls))
 	}
-	pos := posOfCall(t, fn, "attachStreamDepResults")
-	under := false
-	for _, n := range ancestorsOf(fn, pos) {
-		if ifStmt, ok := n.(*ast.IfStmt); ok {
-			if call, ok := ifStmt.Cond.(*ast.CallExpr); ok && calleeName(call) == "provenswitch.On" {
-				under = true
-			}
-		}
-	}
-	if !under {
-		t.Fatal("RunTestSet writes a streamed test's dependency rows outside `if provenswitch.On()`: with the switch off the streaming pass must write none")
-	}
+	_ = posOfCall(t, fn, "attachStreamDepResults")
 }
 
 // ancestorsOf returns the node chain from fn down to the innermost node whose

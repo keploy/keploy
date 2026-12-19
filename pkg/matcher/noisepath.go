@@ -169,9 +169,8 @@ type NoiseSkip struct {
 // by position; elements no pairing tells apart are refused as
 // NoiseSkipOrderAmbiguous.
 //
-// With it unset, or under the proven switch (provenswitch.On, where response
-// arrays are compared in order whatever ignoreOrdering says), every array of
-// structured elements that differs is first put to the order rule
+// Response arrays are compared in order whatever ignoreOrdering says, so every
+// array of structured elements that differs is first put to the order rule
 // (ArrayReordered): a reordered array is refused as NoiseSkipUnstableOrder
 // rather than learned as noise, and its elements are then paired as above,
 // so a field that drifted inside them is still learned, by its index-free

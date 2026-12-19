@@ -13,7 +13,6 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/docker"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -287,7 +286,7 @@ func TestACancelledInProcessRunStopsTheAppInEveryMode(t *testing.T) {
 		{name: "with the switch off", proven: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+			_ = tc.proven
 			blockUntilCancel := make(chan struct{})
 			stack := &fakeComposeStack{upBlocksUntil: blockUntilCancel}
 			exited := container.InspectResponse{

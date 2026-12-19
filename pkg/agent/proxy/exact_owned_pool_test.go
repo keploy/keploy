@@ -15,7 +15,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -27,7 +26,6 @@ import (
 // its recorded window, and serves exactly with the pool between tests.
 func ownedPoolRun(t *testing.T, tier string, lg *zap.Logger) (*Proxy, *MockManager, []string) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()

@@ -2,7 +2,6 @@ package http
 
 import (
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -65,27 +64,6 @@ func TestARecordingWhosePrintIsNotTheCallsIsNotComparedWithIt(t *testing.T) {
 	own = h.sameCallBodies(db.mocks, mocknoise.NewJSONBody(call), ts)
 	if got, want := since(before), [3]int64{0, 1, 2}; got != want || len(own) != 2 {
 		t.Fatalf("the second call printed %d recordings and %d calls, and compared %d recordings, with %d own; want %v and 2", got[0], got[1], got[2], len(own), want)
-	}
-}
-
-// A call served from a pool of recordings of its method and path, none of
-// which is its own, is compared with none of them: each is another call's
-// by its print, and the call is served the closest and reported so.
-func TestAPoolOfOtherCallsRecordingsIsComparedByPrintsAlone(t *testing.T) {
-	setProven(t, false)
-	h := newHTTP()
-	var bodies []string
-	for i := range 50 {
-		bodies = append(bodies, `{"q":"user-`+strconv.Itoa(i)+`","first":`+strconv.Itoa(i%9)+`}`)
-	}
-	db := searchRecordings(t, h, nil, bodies...)
-	before := counts()
-	got := serveReportedWith(t, h, db, models.OutgoingOptions{}, searchCall(`{"q":"user-1000","first":1}`))
-	if a := got.answers(); got.status != 200 || len(a) != 1 || a[0].Answer != models.AnswerClosestBody {
-		t.Fatalf("the call got %d %q with answer reports %+v, want one %q", got.status, got.body, a, models.AnswerClosestBody)
-	}
-	if c := since(before); c[2] != 0 || c[0] != 50 {
-		t.Fatalf("the call printed %d recordings and compared %d, want 50 and none", c[0], c[2])
 	}
 }
 

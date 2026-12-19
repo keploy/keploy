@@ -24,7 +24,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/routes"
 	"go.keploy.io/server/v3/pkg/models"
 	agentClient "go.keploy.io/server/v3/pkg/platform/http"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	agentsvc "go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -73,13 +72,12 @@ func (s *sendWindowTestInst) AfterSimulateWithLag(_ context.Context, _, _ string
 }
 
 func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		name := "proven=unset"
 		if proven == "1" {
 			name = "proven=1"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 
 			var hookRanBeforeHandler atomic.Bool
 			var hookCalled atomic.Int32
@@ -199,13 +197,12 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 func TestHooksBeforeSimulateReanchor_ForwardsWireResult(t *testing.T) {
 	at := time.Date(2026, 12, 8, 16, 10, 21, 667482000, time.UTC)
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 
 			cases := []struct {
 				name           string
@@ -343,249 +340,222 @@ func startComposedAgentServer(t *testing.T, hooks agentsvc.AgentHooks) *agentCli
 }
 
 func TestHooksSimulateRequest_ComposedRefusalKeepsLagOrigin(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		mode := "proven=unset"
-		if proven == "1" {
-			mode = "proven=1"
-		}
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(http.StatusOK)
-			}))
-			defer app.Close()
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer app.Close()
 
-			cfg := config.New()
-			cfg.Test.BasePath = app.URL
-			cfg.Test.APITimeout = 10
+	cfg := config.New()
+	cfg.Test.BasePath = app.URL
+	cfg.Test.APITimeout = 10
 
-			tc := &models.TestCase{
-				Name: "get-check-time-3",
-				Kind: models.HTTP,
-				HTTPReq: models.HTTPReq{
-					Method:     models.Method("GET"),
-					URL:        app.URL + "/check-time",
-					ProtoMajor: 1,
-					ProtoMinor: 1,
-					Timestamp:  time.Date(2026, 12, 8, 16, 10, 21, 0, time.UTC),
-				},
+	tc := &models.TestCase{
+		Name: "get-check-time-3",
+		Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("GET"),
+			URL:        app.URL + "/check-time",
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Timestamp:  time.Date(2026, 12, 8, 16, 10, 21, 0, time.UTC),
+		},
+	}
+
+	for _, refuse := range []bool{true, false} {
+		ah := &composedSendWindowAgentHooks{hold: 300 * time.Millisecond, refuse: refuse}
+		cli := startComposedAgentServer(t, ah)
+		h := newHooks(zap.NewNop(), cfg, &composedWireInst{cli: cli}, true)
+		h.SetBeforeRequestWrite(func(ctx context.Context, gotTC *models.TestCase, at *time.Time, set string, since time.Duration) (time.Time, bool, error) {
+			if since <= 50*time.Millisecond {
+				return time.Time{}, false, nil
 			}
-
-			for _, refuse := range []bool{true, false} {
-				ah := &composedSendWindowAgentHooks{hold: 300 * time.Millisecond, refuse: refuse}
-				cli := startComposedAgentServer(t, ah)
-				h := newHooks(zap.NewNop(), cfg, &composedWireInst{cli: cli}, true)
-				h.SetBeforeRequestWrite(func(ctx context.Context, gotTC *models.TestCase, at *time.Time, set string, since time.Duration) (time.Time, bool, error) {
-					if since <= 50*time.Millisecond {
-						return time.Time{}, false, nil
-					}
-					start := time.Now()
-					applied, err := h.BeforeSimulateReanchor(ctx, at, set, gotTC.Name)
-					if err != nil || !applied {
-						return time.Time{}, false, nil
-					}
-					return start, true, nil
-				})
-				_, err := h.SimulateRequest(context.Background(), tc, "test-set-3")
-				require.NoError(t, err)
-
-				ah.mu.Lock()
-				require.Equal(t, 1, ah.reanchors, "refuse=%v", refuse)
-				require.Len(t, ah.lags, 1, "refuse=%v", refuse)
-				lag := ah.lags[0]
-				ah.mu.Unlock()
-				if refuse {
-					require.GreaterOrEqual(t, lag, 280*time.Millisecond, "a refused re-anchor must not hide the 300ms stall")
-				} else {
-					require.Less(t, lag, 150*time.Millisecond, "an applied re-anchor resets the lag origin")
-				}
+			start := time.Now()
+			applied, err := h.BeforeSimulateReanchor(ctx, at, set, gotTC.Name)
+			if err != nil || !applied {
+				return time.Time{}, false, nil
 			}
+			return start, true, nil
 		})
+		_, err := h.SimulateRequest(context.Background(), tc, "test-set-3")
+		require.NoError(t, err)
+
+		ah.mu.Lock()
+		require.Equal(t, 1, ah.reanchors, "refuse=%v", refuse)
+		require.Len(t, ah.lags, 1, "refuse=%v", refuse)
+		lag := ah.lags[0]
+		ah.mu.Unlock()
+		if refuse {
+			require.GreaterOrEqual(t, lag, 280*time.Millisecond, "a refused re-anchor must not hide the 300ms stall")
+		} else {
+			require.Less(t, lag, 150*time.Millisecond, "an applied re-anchor resets the lag origin")
+		}
 	}
 }
 
 func TestHooksSimulateRequest_GRPCSendLagAndBeforeRequestWrite(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		mode := "proven=unset"
-		if proven == "1" {
-			mode = "proven=1"
-		}
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
-			srv := grpc.NewServer(
-				grpc.ForceServerCodec(bpRawCodec{}),
-				grpc.UnknownServiceHandler(func(_ interface{}, stream grpc.ServerStream) error {
-					var in []byte
-					for stream.RecvMsg(&in) == nil {
-					}
-					out := []byte{0x0a, 0x02, 'o', 'k'}
-					return stream.SendMsg(&out)
-				}),
-			)
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				_ = srv.Serve(ln)
-			}()
-			t.Cleanup(func() { srv.Stop(); _ = ln.Close(); <-done })
-
-			_, port, err := net.SplitHostPort(ln.Addr().String())
-			require.NoError(t, err)
-			pn, err := strconv.Atoi(port)
-			require.NoError(t, err)
-
-			cfg := config.New()
-			cfg.Test.Host = "127.0.0.1"
-			cfg.Test.GRPCPort = uint32(pn)
-			cfg.Test.APITimeout = 10
-
-			req := models.GrpcReq{
-				Headers: models.GrpcHeaders{
-					PseudoHeaders:   map[string]string{":authority": ln.Addr().String(), ":path": "/o.O/Get", ":method": "POST", ":scheme": "http"},
-					OrdinaryHeaders: map[string]string{"content-type": "application/grpc"},
-				},
-				Timestamp: time.Date(2026, 12, 8, 16, 10, 21, 0, time.UTC),
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := grpc.NewServer(
+		grpc.ForceServerCodec(bpRawCodec{}),
+		grpc.UnknownServiceHandler(func(_ interface{}, stream grpc.ServerStream) error {
+			var in []byte
+			for stream.RecvMsg(&in) == nil {
 			}
-			req.SetMessages([]models.GrpcLengthPrefixedMessage{{}})
-			tc := &models.TestCase{
-				Version: models.GetVersion(),
-				Kind:    models.GRPC_EXPORT,
-				Name:    "grpc-1",
-				AppPort: uint16(pn),
-				GrpcReq: req,
-			}
+			out := []byte{0x0a, 0x02, 'o', 'k'}
+			return stream.SendMsg(&out)
+		}),
+	)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ln)
+	}()
+	t.Cleanup(func() { srv.Stop(); _ = ln.Close(); <-done })
 
-			inst := &sendWindowTestInst{beforeDelay: 150 * time.Millisecond}
-			h := newHooks(zap.NewNop(), cfg, inst, true)
-			var hookCalls int
-			var seen time.Duration
-			h.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, since time.Duration) (time.Time, bool, error) {
-				hookCalls++
-				seen = since
-				return time.Time{}, false, nil
-			})
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+	pn, err := strconv.Atoi(port)
+	require.NoError(t, err)
 
-			_, err = h.SimulateRequest(context.Background(), tc, "test-set-0")
-			require.NoError(t, err)
-			require.Equal(t, 1, hookCalls, "gRPC BeforeRequestWrite must run once")
-			require.GreaterOrEqual(t, seen, 140*time.Millisecond)
-			inst.mu.Lock()
-			defer inst.mu.Unlock()
-			require.Len(t, inst.afterLags, 1, "gRPC send lag must be reported")
-			require.GreaterOrEqual(t, inst.afterLags[0], 140*time.Millisecond)
-		})
+	cfg := config.New()
+	cfg.Test.Host = "127.0.0.1"
+	cfg.Test.GRPCPort = uint32(pn)
+	cfg.Test.APITimeout = 10
+
+	req := models.GrpcReq{
+		Headers: models.GrpcHeaders{
+			PseudoHeaders:   map[string]string{":authority": ln.Addr().String(), ":path": "/o.O/Get", ":method": "POST", ":scheme": "http"},
+			OrdinaryHeaders: map[string]string{"content-type": "application/grpc"},
+		},
+		Timestamp: time.Date(2026, 12, 8, 16, 10, 21, 0, time.UTC),
 	}
+	req.SetMessages([]models.GrpcLengthPrefixedMessage{{}})
+	tc := &models.TestCase{
+		Version: models.GetVersion(),
+		Kind:    models.GRPC_EXPORT,
+		Name:    "grpc-1",
+		AppPort: uint16(pn),
+		GrpcReq: req,
+	}
+
+	inst := &sendWindowTestInst{beforeDelay: 150 * time.Millisecond}
+	h := newHooks(zap.NewNop(), cfg, inst, true)
+	var hookCalls int
+	var seen time.Duration
+	h.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, since time.Duration) (time.Time, bool, error) {
+		hookCalls++
+		seen = since
+		return time.Time{}, false, nil
+	})
+
+	_, err = h.SimulateRequest(context.Background(), tc, "test-set-0")
+	require.NoError(t, err)
+	require.Equal(t, 1, hookCalls, "gRPC BeforeRequestWrite must run once")
+	require.GreaterOrEqual(t, seen, 140*time.Millisecond)
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	require.Len(t, inst.afterLags, 1, "gRPC send lag must be reported")
+	require.GreaterOrEqual(t, inst.afterLags[0], 140*time.Millisecond)
 }
 
 func TestHooksSimulateRequest_BeforeRequestWriteErrorAbortsWithoutSending(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		mode := "proven=unset"
-		if proven == "1" {
-			mode = "proven=1"
-		}
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			wantErr := errors.New("agent clock disarm failed")
+	wantErr := errors.New("agent clock disarm failed")
 
-			t.Run("http", func(t *testing.T) {
-				var hits atomic.Int32
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					hits.Add(1)
-					w.WriteHeader(http.StatusOK)
-				}))
-				defer srv.Close()
+	t.Run("http", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
 
-				cfg := config.New()
-				cfg.Test.BasePath = srv.URL
-				cfg.Test.APITimeout = 5
-				inst := &sendWindowTestInst{}
-				h := newHooks(zap.NewNop(), cfg, inst, true)
-				h.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool, error) {
-					return time.Time{}, false, wantErr
-				})
-				tc := &models.TestCase{
-					Name: "http-abort",
-					Kind: models.HTTP,
-					HTTPReq: models.HTTPReq{
-						Method:     models.Method("GET"),
-						URL:        srv.URL + "/aborted",
-						ProtoMajor: 1,
-						ProtoMinor: 1,
-						Timestamp:  time.Date(2026, 12, 8, 16, 10, 21, 0, time.UTC),
-					},
-				}
-				_, err := h.SimulateRequest(context.Background(), tc, "test-set-3")
-				require.ErrorIs(t, err, wantErr)
-				require.Equal(t, int32(0), hits.Load(), "aborted HTTP test must never reach app")
-				inst.mu.Lock()
-				defer inst.mu.Unlock()
-				require.Empty(t, inst.afterLags, "aborted request must not report send lag")
-				require.Equal(t, 1, inst.afterPlain, "aborted request must still close out AfterSimulate")
-			})
-
-			t.Run("grpc", func(t *testing.T) {
-				ln, err := net.Listen("tcp", "127.0.0.1:0")
-				require.NoError(t, err)
-				var hits atomic.Int32
-				srv := grpc.NewServer(
-					grpc.ForceServerCodec(bpRawCodec{}),
-					grpc.UnknownServiceHandler(func(_ interface{}, stream grpc.ServerStream) error {
-						hits.Add(1)
-						var in []byte
-						for stream.RecvMsg(&in) == nil {
-						}
-						out := []byte{0x0a, 0x02, 'o', 'k'}
-						return stream.SendMsg(&out)
-					}),
-				)
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					_ = srv.Serve(ln)
-				}()
-				t.Cleanup(func() { srv.Stop(); _ = ln.Close(); <-done })
-
-				_, port, err := net.SplitHostPort(ln.Addr().String())
-				require.NoError(t, err)
-				pn, err := strconv.Atoi(port)
-				require.NoError(t, err)
-
-				cfg := config.New()
-				cfg.Test.Host = "127.0.0.1"
-				cfg.Test.GRPCPort = uint32(pn)
-				cfg.Test.APITimeout = 5
-				inst := &sendWindowTestInst{}
-				h := newHooks(zap.NewNop(), cfg, inst, true)
-				h.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool, error) {
-					return time.Time{}, false, wantErr
-				})
-				req := models.GrpcReq{
-					Headers: models.GrpcHeaders{
-						PseudoHeaders:   map[string]string{":authority": ln.Addr().String(), ":path": "/o.O/Abort", ":method": "POST", ":scheme": "http"},
-						OrdinaryHeaders: map[string]string{"content-type": "application/grpc"},
-					},
-					Timestamp: time.Date(2026, 12, 8, 16, 10, 21, 0, time.UTC),
-				}
-				req.SetMessages([]models.GrpcLengthPrefixedMessage{{}})
-				tc := &models.TestCase{
-					Version: models.GetVersion(),
-					Kind:    models.GRPC_EXPORT,
-					Name:    "grpc-abort",
-					AppPort: uint16(pn),
-					GrpcReq: req,
-				}
-				_, err = h.SimulateRequest(context.Background(), tc, "test-set-3")
-				require.ErrorIs(t, err, wantErr)
-				require.Equal(t, int32(0), hits.Load(), "aborted gRPC test must never reach app")
-				inst.mu.Lock()
-				defer inst.mu.Unlock()
-				require.Empty(t, inst.afterLags, "aborted gRPC request must not report send lag")
-				require.Equal(t, 1, inst.afterPlain, "aborted gRPC request must still close out AfterSimulate")
-			})
+		cfg := config.New()
+		cfg.Test.BasePath = srv.URL
+		cfg.Test.APITimeout = 5
+		inst := &sendWindowTestInst{}
+		h := newHooks(zap.NewNop(), cfg, inst, true)
+		h.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool, error) {
+			return time.Time{}, false, wantErr
 		})
-	}
+		tc := &models.TestCase{
+			Name: "http-abort",
+			Kind: models.HTTP,
+			HTTPReq: models.HTTPReq{
+				Method:     models.Method("GET"),
+				URL:        srv.URL + "/aborted",
+				ProtoMajor: 1,
+				ProtoMinor: 1,
+				Timestamp:  time.Date(2026, 12, 8, 16, 10, 21, 0, time.UTC),
+			},
+		}
+		_, err := h.SimulateRequest(context.Background(), tc, "test-set-3")
+		require.ErrorIs(t, err, wantErr)
+		require.Equal(t, int32(0), hits.Load(), "aborted HTTP test must never reach app")
+		inst.mu.Lock()
+		defer inst.mu.Unlock()
+		require.Empty(t, inst.afterLags, "aborted request must not report send lag")
+		require.Equal(t, 1, inst.afterPlain, "aborted request must still close out AfterSimulate")
+	})
+
+	t.Run("grpc", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		var hits atomic.Int32
+		srv := grpc.NewServer(
+			grpc.ForceServerCodec(bpRawCodec{}),
+			grpc.UnknownServiceHandler(func(_ interface{}, stream grpc.ServerStream) error {
+				hits.Add(1)
+				var in []byte
+				for stream.RecvMsg(&in) == nil {
+				}
+				out := []byte{0x0a, 0x02, 'o', 'k'}
+				return stream.SendMsg(&out)
+			}),
+		)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = srv.Serve(ln)
+		}()
+		t.Cleanup(func() { srv.Stop(); _ = ln.Close(); <-done })
+
+		_, port, err := net.SplitHostPort(ln.Addr().String())
+		require.NoError(t, err)
+		pn, err := strconv.Atoi(port)
+		require.NoError(t, err)
+
+		cfg := config.New()
+		cfg.Test.Host = "127.0.0.1"
+		cfg.Test.GRPCPort = uint32(pn)
+		cfg.Test.APITimeout = 5
+		inst := &sendWindowTestInst{}
+		h := newHooks(zap.NewNop(), cfg, inst, true)
+		h.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool, error) {
+			return time.Time{}, false, wantErr
+		})
+		req := models.GrpcReq{
+			Headers: models.GrpcHeaders{
+				PseudoHeaders:   map[string]string{":authority": ln.Addr().String(), ":path": "/o.O/Abort", ":method": "POST", ":scheme": "http"},
+				OrdinaryHeaders: map[string]string{"content-type": "application/grpc"},
+			},
+			Timestamp: time.Date(2026, 12, 8, 16, 10, 21, 0, time.UTC),
+		}
+		req.SetMessages([]models.GrpcLengthPrefixedMessage{{}})
+		tc := &models.TestCase{
+			Version: models.GetVersion(),
+			Kind:    models.GRPC_EXPORT,
+			Name:    "grpc-abort",
+			AppPort: uint16(pn),
+			GrpcReq: req,
+		}
+		_, err = h.SimulateRequest(context.Background(), tc, "test-set-3")
+		require.ErrorIs(t, err, wantErr)
+		require.Equal(t, int32(0), hits.Load(), "aborted gRPC test must never reach app")
+		inst.mu.Lock()
+		defer inst.mu.Unlock()
+		require.Empty(t, inst.afterLags, "aborted gRPC request must not report send lag")
+		require.Equal(t, 1, inst.afterPlain, "aborted gRPC request must still close out AfterSimulate")
+	})
 }
 
 type noRealSimTestInst struct {
@@ -593,7 +563,6 @@ type noRealSimTestInst struct {
 }
 
 func TestHooks_BeforeSimulateRealAgentErrorIsSendAborted(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	addr := testnet.RefusedAddr(t, "tcp")
 	c := &http.Client{Timeout: 2 * time.Second}
 	_, dialErr := c.Post("http://"+addr+"/agent/hooks/before-simulate", "application/json", strings.NewReader("{}"))

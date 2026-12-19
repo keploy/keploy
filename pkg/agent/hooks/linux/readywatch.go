@@ -25,7 +25,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/bindaddr"
 )
@@ -43,7 +42,7 @@ import (
 // container's main process and its descendants, of the containers in the
 // agent's network namespace, which the application shares, but the
 // agent's own: what an exec into a container starts (a docker exec, a
-// healthcheck) is no member. Only under KEPLOY_PROVEN: the agent then sets
+// healthcheck) is no member. Only: the agent then sets
 // FlagProvenReady and attaches the bind and connect programs and the fork,
 // exec and exit tracepoints, which today's users never run.
 
@@ -106,7 +105,7 @@ type readyWatch struct {
 // side on: the programs first, then the flag. With the switch off nothing is
 // attached and no flag is returned.
 func (h *Hooks) startProvenReady(cg string, docker bool, mode models.Mode) (uint32, error) {
-	if !provenswitch.On() || mode != models.MODE_TEST {
+	if mode != models.MODE_TEST {
 		// Only keploy test waits on it: elsewhere its fork and exec
 		// tracepoints would run on every process for no reader.
 		return 0, nil
@@ -723,7 +722,7 @@ func (h *Hooks) AppReadiness(since uint64) (models.AppReadiness, error) {
 	w := h.ready
 	h.readyMu.Unlock()
 	if w == nil {
-		return models.AppReadiness{}, fmt.Errorf("%w: this agent watches no application's readiness (%s is not set on it, or it does not run keploy test)", models.ErrReadinessUnsupported, provenswitch.Env)
+		return models.AppReadiness{}, fmt.Errorf("%w: this agent watches no application's readiness (it does not run keploy test)", models.ErrReadinessUnsupported)
 	}
 	if err := w.selfRegistered(); err != nil {
 		// Without the agent's container the kernel takes nothing for a

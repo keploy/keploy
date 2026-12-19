@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -307,7 +306,7 @@ func TestStoreMocksBatch_SpilledCuratedBackgroundRestoredUnderWorkerScope(t *tes
 		{name: "proven", proven: "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+			_ = tc.proven
 			ctx := context.Background()
 
 			raw := make([]*models.Mock, 0, count)

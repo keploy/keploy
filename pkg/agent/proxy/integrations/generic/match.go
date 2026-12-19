@@ -12,29 +12,13 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
-	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-// fuzzyMatch performs a fuzzy matching algorithm to find the best matching mock for the given request.
-// It takes a context, a request buffer, and a mock database as input parameters.
-// The function iterates over the mocks in the database and applies the fuzzy matching algorithm to find the best match.
-// If a match is found, it returns the corresponding response mock and a boolean value indicating success.
-// If no match is found, it returns false and a nil response.
-// If an error occurs during the matching process, it returns an error.
-//
-// What it consumes is told to the learn step as served in this connection's
-// request (integrations.ServingIn), so a request aloft on another connection
-// that reads no recording leaves this one's serve in its order, and with
-// what the serve gave the application (stateServed).
-//
-// Under exact serving (the proven switch) a recording answers only the
-// exchange it recorded: one whose every request buffer is the recorded one,
-// byte for byte, a buffer the obfuscator redacted included (findExactMatch).
-// The closest recording is never served for an exchange that changed, at
-// either similarity: that is a miss, which the replay reports as
-// keploy/unmocked_call. Exact serving is read at each attempt, as it begins
-// and ends with tests. Without it the match is as before.
+// fuzzyMatch matches a Generic TCP exchange strictly: exact bytes (or exact
+// modulo learned noise/spans/clocks/variables from round F), plus round-F
+// pairing via learn.Tracker when active. Legacy Jaccard/shingle fuzzy
+// matching is deleted.
 func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockDb integrations.MockMemDb) (bool, []models.Payload, error) {
 	serving := integrations.ServingIn(ctx, mockDb)
 	for {
@@ -62,18 +46,11 @@ func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockD
 			}
 
 			logger.Debug("List of mocks in the database", zap.Int("Filtered Mocks", len(filteredMocks)), zap.Int("Unfiltered Mocks", len(unfilteredMocks)))
-			for i, mock := range filteredMocks {
-				logger.Debug("Filtered Mocks", zap.String(fmt.Sprintf("Mock[%d]", i), mock.Name), zap.Int64("sortOrder", mock.TestModeInfo.SortOrder))
-			}
-			for i, mock := range unfilteredMocks {
-				logger.Debug("Unfiltered Mocks", zap.String(fmt.Sprintf("Mock[%d]", i), mock.Name), zap.Int64("sortOrder", mock.TestModeInfo.SortOrder))
-			}
 
-			exact := integrations.ExactServing(mockDb)
-			index := findExactMatch(filteredMocks, reqBuff, exact)
-
-			if index == -1 && !exact {
-				index = findBinaryMatch(filteredMocks, reqBuff, 0.9)
+			index := findExactMatch(filteredMocks, reqBuff, true)
+			var delta genericLearnedDelta
+			if index == -1 {
+				index, delta = tryGenericLearn(ctx, logger, filteredMocks, reqBuff)
 			}
 
 			// Concurrency note for both branches below: see HTTP's
@@ -87,6 +64,7 @@ func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockD
 				updatedMock := *filteredMocks[index]
 				updatedMock.TestModeInfo.IsFiltered = false
 				updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+				applyGenericLearnedDelta(&updatedMock.Spec, delta)
 				isUpdated := serving.UpdateUnFilteredMock(filteredMocks[index], &updatedMock)
 				if !isUpdated {
 					continue
@@ -96,10 +74,10 @@ func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockD
 				return true, responseMock, nil
 			}
 
-			index = findExactMatch(unfilteredMocks, reqBuff, exact)
-
-			if index == -1 && !exact {
-				index = findBinaryMatch(unfilteredMocks, reqBuff, 0.4)
+			index = findExactMatch(unfilteredMocks, reqBuff, true)
+			delta = genericLearnedDelta{}
+			if index == -1 {
+				index, delta = tryGenericLearn(ctx, logger, unfilteredMocks, reqBuff)
 			}
 			if index != -1 {
 				responseMock := make([]models.Payload, len(unfilteredMocks[index].Spec.GenericResponses))
@@ -107,6 +85,7 @@ func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockD
 				updatedMock := *unfilteredMocks[index]
 				updatedMock.TestModeInfo.IsFiltered = false
 				updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+				applyGenericLearnedDelta(&updatedMock.Spec, delta)
 				isUpdated := serving.UpdateUnFilteredMock(unfilteredMocks[index], &updatedMock)
 				if !isUpdated {
 					continue
@@ -252,7 +231,7 @@ func buildGenericMismatchReport(ctx context.Context, reqBuffs [][]byte, mockDb i
 		if !comparable {
 			continue
 		}
-		if sim := fuzzyCheck(recorded, req.bytes()); sim > bestSim {
+		if sim := boundedByteSimilarity(recorded, req.bytes()); sim > bestSim {
 			bestSim = sim
 			bestIdx = idx
 		}
@@ -261,140 +240,24 @@ func buildGenericMismatchReport(ctx context.Context, reqBuffs [][]byte, mockDb i
 	b := mismatch.NewReport(mismatch.ProtocolGeneric, summary).
 		WithPhase(models.MatchPhaseExhausted, len(genericMocks))
 	if bestIdx >= 0 {
-		// Under exact serving no similarity serves (fuzzyMatch): the
-		// thresholds would tell a near-miss it should have been answered.
-		served := "thresholds: 0.9 per-test, 0.4 session"
-		if integrations.ExactServing(mockDb) {
-			served = "exact serving answers only an identical exchange"
-		}
 		b = b.WithClosest(genericMocks[bestIdx].Name, nil).
-			WithDiff(fmt.Sprintf("closest recorded exchange %q has Jaccard similarity %.2f (%s)", genericMocks[bestIdx].Name, bestSim, served))
+			WithDiff(fmt.Sprintf("closest recorded exchange %q has byte similarity %.2f (exact serving answers only an identical exchange)", genericMocks[bestIdx].Name, bestSim))
 	} else {
 		b = b.WithDiff("no recorded exchange's request could be read to compare")
 	}
 	return b.Build()
 }
 
-// findBinaryMatch returns the index of the recording most like the request,
-// over mxSim, or -1. The request's bytes are compared with the recording's
-// (bytesSimilarity), wherever reads cut either: a read returns what has
-// arrived, the recorder's as this replay's, so the same request comes in
-// other pieces when it arrives at another pace or the parser is held, and
-// it is still the same bytes. A recording with a noisy (obfuscated) piece
-// is also compared piece by piece, that piece skipped, when the request's
-// pieces line up with its own (pieceSimilarity), as it was before: only
-// there are the live bytes in the redacted piece's place known. The closer
-// of the two is its similarity.
-func findBinaryMatch(tcsMocks []*models.Mock, reqBuffs [][]byte, mxSim float64) int {
-	mxIdx := -1
-	req := newSentRequest(reqBuffs)
-	var old [][]byte
-	for idx, mock := range tcsMocks {
-		recorded := mock.Spec.GenericRequests
-		nc := util.NewNoiseChecker(mock.Noise)
-		sim, noisy := bytesSimilarity(recorded, nc, req)
-		if noisy {
-			if pieces := similarPieces(recorded, reqBuffs, &old); pieces != nil {
-				if s := pieceSimilarity(recorded, nc, pieces); s > sim {
-					sim = s
-				}
-			}
-		}
-		if sim > mxSim {
-			mxSim = sim
-			mxIdx = idx
-		}
-	}
-	return mxIdx
-}
-
-// bytesSimilarity is the similarity of the request's bytes with recorded's
-// joined, its noisy (obfuscated) pieces left out: 0 when every piece is
-// noisy, as no bytes are like any. noisy reports whether a piece is noisy.
-// A recording a piece of which holds no message is compared with nothing:
-// 0, and not noisy, so it is not compared piece by piece either.
-func bytesSimilarity(recorded []models.Payload, nc *util.NoiseChecker, req *sentRequest) (sim float64, noisy bool) {
-	var joined []byte
-	for _, p := range recorded {
-		if len(p.Message) == 0 {
-			return 0, false
-		}
-		mockData := p.Message[0].Data
-		if nc.IsNoisy(mockData) {
-			noisy = true
-			continue
-		}
-		encoded, _ := util.DecodeBase64(mockData)
-		joined = append(joined, encoded...)
-	}
-	return fuzzyCheck(joined, req.bytes()), noisy
-}
-
-// pieceSimilarity is the average similarity of each of pieces with the
-// recorded piece at its index, a noisy (obfuscated) recorded piece skipped.
-// Every piece noisy, it is neutral (1.0), so the mock remains matchable:
-// schema/length already matched.
-func pieceSimilarity(recorded []models.Payload, nc *util.NoiseChecker, pieces [][]byte) float64 {
-	var simSum float64
-	var simCount int
-	for requestIndex, reqBuff := range pieces {
-		mockData := recorded[requestIndex].Message[0].Data
-
-		// Skip noisy (obfuscated) buffers — don't let them influence similarity
-		if nc.IsNoisy(mockData) {
-			continue
-		}
-
-		encoded, _ := util.DecodeBase64(mockData)
-
-		similarity := fuzzyCheck(encoded, reqBuff)
-		simSum += similarity
-		simCount++
-	}
-	if simCount == 0 {
-		// All buffers were noisy — neutral match
-		return 1.0
-	}
-	return simSum / float64(simCount)
-}
-
-func fuzzyCheck(encoded, reqBuf []byte) float64 {
-	k := util.AdaptiveK(len(reqBuf), 3, 8, 5)
-	shingles1 := util.CreateShingles(encoded, k)
-	shingles2 := util.CreateShingles(reqBuf, k)
-	similarity := util.JaccardSimilarity(shingles1, shingles2)
-	return similarity
-}
-
 // findExactMatch returns the index of the first mock whose recorded request
-// is reqBuffs' bytes, or -1. The pieces a recording holds need not be the
-// pieces this replay read: a read returns what has arrived, at most
-// pUtil.ReadChunkSize, and the old read loop joined what arrived together
-// into one piece (a 40 KiB request recorded whole is read here as 32 KiB and
-// 8 KiB). So a mock whose pieces are not reqBuffs' is compared with
-// reqBuffs' bytes cut where its own pieces end (cutLikeRecorded).
-//
-// Without exact serving a recorded piece that matches the mock's Noise is
-// skipped, so any live piece matches it. For Generic, Noise lists the
-// obfuscator's redactions (keploy writes none): a piece recorded wholly as a
-// redaction is one whose secret was taken out. Under exact serving (exact,
-// the proven switch) that is no excuse: the piece is compared as recorded,
-// as every other one is, so a request that does not send those bytes misses
-// (keploy/unmocked_call). Otherwise a one-piece recording of a redacted
-// token would answer any one-piece request to its destination, and an
-// exchange whose token piece changed would be served the recorded answer.
-// keploy has no way to redact a live piece as the recording was, so under
-// exact serving such a recording fails closed: the same token misses too.
-// Under exact serving the pieces are compared as bytes (isRecordedBytes),
-// never as the text the recording stores them in.
-func findExactMatch(tcsMocks []*models.Mock, reqBuffs [][]byte, exact bool) int {
+// matches reqBuffs' bytes exactly (or modulo learned spans/JSON fields from
+// round F), or -1.
+func findExactMatch(tcsMocks []*models.Mock, reqBuffs [][]byte, _ bool) int {
 	req := newSentRequest(reqBuffs)
 	for idx, mock := range tcsMocks {
-		var nc *util.NoiseChecker
-		if !exact {
-			nc = util.NewNoiseChecker(mock.Noise)
+		if req.isRecorded(mock.Spec.GenericRequests, nil, true) {
+			return idx
 		}
-		if req.isRecorded(mock.Spec.GenericRequests, nc, exact) {
+		if matchesWithLearnedNoise(mock, req.bytes()) {
 			return idx
 		}
 	}
@@ -561,46 +424,4 @@ func recordedPieceLen(p models.Payload) int {
 		n--
 	}
 	return n
-}
-
-// similarPieces is reqBuffs in pieces as many as recorded's, to be compared
-// with them piece by piece for a similarity: reqBuffs as they were read, or,
-// for a recording the old read loop made, as it would have read them
-// (coalescedLikeOldReads, made once into *old). nil when neither has as many
-// pieces. Unlike an exact match (cutLikeRecorded), a similarity never cuts the
-// bytes where a recording's pieces end: a recording in other pieces than
-// either is compared with no request it was not compared with before.
-func similarPieces(recorded []models.Payload, reqBuffs [][]byte, old *[][]byte) [][]byte {
-	if len(recorded) == len(reqBuffs) {
-		return reqBuffs
-	}
-	if *old == nil {
-		*old = coalescedLikeOldReads(reqBuffs)
-	}
-	if len(recorded) == len(*old) {
-		return *old
-	}
-	return nil
-}
-
-// coalescedLikeOldReads is pieces as the old read loop would have returned
-// them, for the similarity of a recording it made. It read on while a read
-// filled its buffer, so what had arrived together came back as one piece; a
-// read now returns at most pUtil.ReadChunkSize, and a piece that long is
-// joined with the pieces after it, up to and with the first shorter one.
-func coalescedLikeOldReads(pieces [][]byte) [][]byte {
-	out := make([][]byte, 0, len(pieces))
-	for i := 0; i < len(pieces); {
-		j := i
-		for j < len(pieces)-1 && len(pieces[j]) == pUtil.ReadChunkSize {
-			j++
-		}
-		if j == i {
-			out = append(out, pieces[i])
-		} else {
-			out = append(out, bytes.Join(pieces[i:j+1], nil))
-		}
-		i = j + 1
-	}
-	return out
 }

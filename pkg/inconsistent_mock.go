@@ -4,7 +4,6 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -65,19 +64,4 @@ func WarnAnsweredBeforeAsked(logger *zap.Logger, m *models.Mock) {
 		zap.Time("response", res),
 		zap.Duration("answeredBeforeAskedBy", req.Sub(res)),
 		zap.String("next_step", "a call this mock recorded is answered by another mock or by none in this replay; record the test set again with a keploy whose recorder for this kind stamps its requests when they were read, and report the kind if a new recording has the same"))
-}
-
-// LeaveOutAnsweredBeforeAsked reports whether the replay leaves m out because
-// its response is stamped before its request, and says so when it does
-// (WarnAnsweredBeforeAsked). Its caller has checked that m has both stamps.
-// Under the proven switch it never leaves one out: a test owns the mocks its
-// mapping lists whatever their recorded times say, and a pair of stamps in the
-// wrong order is a recorder's bug, not a reason to answer the call the mock
-// recorded with another mock or with none.
-func LeaveOutAnsweredBeforeAsked(logger *zap.Logger, m *models.Mock) bool {
-	if m == nil || !m.Spec.ResTimestampMock.Before(m.Spec.ReqTimestampMock) || provenswitch.On() {
-		return false
-	}
-	WarnAnsweredBeforeAsked(logger, m)
-	return true
 }

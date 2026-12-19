@@ -449,9 +449,9 @@ down
 
 echo "== 8. the run is stopped as a test waits for its answer =="
 up 127.0.0.1 "$APP_PORT" "$DEP_PORT" hold || exit 1
-# --must-pass, which deletes the tests a run reports as failed, and longer for
-# the app to answer than this leg takes, so that the stop is what ends the wait.
-hang_start -k 30 120 "$REPLAY_BIN" test --base-path "http://127.0.0.1:$APP_PORT" --must-pass --test-sets test-set-0 \
+# Longer for the app to answer than this leg takes, so that the stop is what
+# ends the wait.
+hang_start -k 30 120 "$REPLAY_BIN" test --base-path "http://127.0.0.1:$APP_PORT" --test-sets test-set-0 \
   --api-timeout 100 --generateGithubActions=false --disable-tele > stopped.log 2>&1 </dev/null
 KEPLOY=$HANG_PID
 for ((i = 0; i < 600; i++)); do
@@ -517,7 +517,7 @@ for stop in INT:130 TERM:143 HUP:129; do
   [ "$rc" -eq "$want" ] || fail "$name: exit code $rc, want $want: the run was stopped before any test got a verdict"
   got=$(report_of "$RUN" 2>/dev/null)
   [ "$got" = "USER_ABORT 0 0" ] || fail "$name: the report says '$got' (status, passed, failed), want 'USER_ABORT 0 0'"
-  said "$name" 1 'the run was stopped before any test got a verdict, so it tested nothing'
+  said "$name" 1 'the run was stopped before keploy judged it, so it has no verdict and does not pass'
   grep -q 'Now executing streaming tests' "$name.log" && fail "$name: the run went on to its streamed test"
   grep -q 'WARNING: DATA RACE' "$name.log" && fail "$name: data race"
   grep -q 'ERROR' "$name.log" && fail "$name: a stop logged an ERROR: $(grep -m1 'ERROR' "$name.log")"

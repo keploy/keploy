@@ -6,7 +6,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // recordedFrom is a mock stamped as the keyer stamps one of a container's
@@ -22,7 +21,6 @@ func recordedFromContainer(name string, kind models.Kind, key, inst, scope strin
 // either tier, through either path, a mock refused for its variables counted
 // too (it is still a recording of its container).
 func TestStoringASetsMocksTellsTheKeyerItsAmbiguousKeys(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t.Cleanup(func() { containerkey.Default.SetRecorded(&containerkey.RecordedTally{}) })
 	const key = "container:postgres:5432@0123456789ab"
 	set := func() ([]*models.Mock, []*models.Mock, *models.Mock) {

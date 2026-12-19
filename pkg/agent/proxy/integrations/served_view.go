@@ -5,7 +5,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // TellServed tells the learn step's tracker what F's serve of m, a
@@ -18,7 +17,7 @@ import (
 // once for each serve, after the consume that numbered it. Only under the
 // proven switch: with it off nothing is told, and see is not run.
 func TellServed(ctx context.Context, m *models.Mock, see func() (view func() (*models.Mock, error), key string, asRecorded bool)) {
-	if m == nil || !provenswitch.On() {
+	if m == nil {
 		return
 	}
 	t := learn.TrackerFrom(ctx)

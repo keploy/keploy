@@ -33,7 +33,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // Canonical protocol names. Parsers must use these so report consumers can
@@ -371,7 +370,7 @@ func (b *Builder) WithClosest(mockName string, diffs []models.MockFieldDiff) *Bu
 	b.diffs = diffs
 	if len(diffs) > maxFieldDiffs {
 		// A copy, so the report does not keep every diff alive.
-		diffs = slices.Clone(causesFirst(b.report.Protocol, diffs)[:maxFieldDiffs])
+		diffs = slices.Clone(diffs[:maxFieldDiffs])
 	}
 	b.report.FieldDiffs = diffs
 	return b
@@ -582,8 +581,8 @@ func RecordCommand() string {
 // it offers noise only when the report carries every cause: a remedy it
 // could not name whole would leave the call a miss.
 func defaultNextSteps(r *models.MockMismatchReport, all []models.MockFieldDiff, n noiseFacts) string {
-	diffs := causes(r.Protocol, all)
-	named := causes(r.Protocol, r.FieldDiffs)
+	diffs := all
+	named := r.FieldDiffs
 	more := len(diffs) - len(named)
 	onlyValueDrift := len(diffs) > 0
 	for _, d := range diffs {
@@ -706,49 +705,6 @@ func defaultNextSteps(r *models.MockMismatchReport, all []models.MockFieldDiff, 
 		}
 		return "Request structure changed since recording. Re-record the test set with '" + RecordCommand() + "', or, if you edited its mocks, remap it with --disable-mapping --update-test-mapping."
 	}
-}
-
-// causes are the field diffs, of a protocol's miss, that can be why its call
-// missed. Without the proven switch the HTTP matcher lets a call carry
-// headers its recording does not (HeadersContainKeys), so such a header is
-// reported and is no cause; under the switch every header is compared except
-// host, content-length and keploy* headers and those keploy's own or
-// keploy.yml's header noise names (the strict comparison's headerDiffs), so
-// one only the call carries is a cause.
-func causes(protocol string, diffs []models.MockFieldDiff) []models.MockFieldDiff {
-	if !carriedHeadersPass(protocol) {
-		return diffs
-	}
-	return slices.DeleteFunc(slices.Clone(diffs), carriedHeader)
-}
-
-// causesFirst is diffs with its causes ahead of the rest, each in its order,
-// so a report cut to maxFieldDiffs names why its call missed.
-func causesFirst(protocol string, diffs []models.MockFieldDiff) []models.MockFieldDiff {
-	if !carriedHeadersPass(protocol) {
-		return diffs
-	}
-	out := make([]models.MockFieldDiff, 0, len(diffs))
-	var carried []models.MockFieldDiff
-	for _, d := range diffs {
-		if carriedHeader(d) {
-			carried = append(carried, d)
-		} else {
-			out = append(out, d)
-		}
-	}
-	return append(out, carried...)
-}
-
-// carriedHeadersPass reports whether a protocol's matcher lets a call carry
-// headers its recording does not: HTTP's, without the proven switch.
-func carriedHeadersPass(protocol string) bool {
-	return protocol == ProtocolHTTP && !provenswitch.On()
-}
-
-// carriedHeader reports whether d is a header only the live call carries.
-func carriedHeader(d models.MockFieldDiff) bool {
-	return d.Kind == models.DiffKindMissingInMock && strings.HasPrefix(d.Path, "header.")
 }
 
 // matchingNoise is the keploy.yml noise that makes a call that differs in

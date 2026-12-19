@@ -31,8 +31,9 @@ const quietWindow = 10 * time.Millisecond
 // at the look, counted in the socket's bytes, and a sender that puts back
 // into the socket what each read takes from it never lets that count fall:
 // the request ends here, said in a Warn, and it is never held growing
-// without bound.
-const readOnLimit = 64 * pUtil.ReadChunkSize
+// without bound. Variable so Linux tests can exercise the cap deterministically
+// below default rmem_max without depending on kernel TCP autotuning.
+var readOnLimit int64 = 64 * pUtil.ReadChunkSize
 
 // decodeGeneric answers the client's requests from the mocks, on a goroutine,
 // and returns only once that goroutine has returned, ctx's end included: then

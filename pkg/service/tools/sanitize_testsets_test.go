@@ -9,7 +9,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/platform/yaml/testdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -52,9 +51,9 @@ func TestSanitizeReadsTheKeployFolderItWasGiven(t *testing.T) {
 // skipped with an error line, and the run exited 0, leaving the set the user
 // meant unsanitized.
 func TestSanitizeRefusesATestSetThatIsNotRecorded(t *testing.T) {
-	for _, switchOn := range []string{"", "1"} {
+	for _, switchOn := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+switchOn, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, switchOn)
+			_ = switchOn
 			keployDir, test := sanitizeSet(t)
 			tools := &Tools{logger: zap.NewNop(), testDB: testdb.New(zap.NewNop(), keployDir), config: &config.Config{Path: keployDir, Test: config.Test{
 				SelectedTests: map[string][]string{"test-set-0": nil, "test-set-9": nil},
@@ -77,7 +76,6 @@ func TestSanitizeRefusesATestSetThatIsNotRecorded(t *testing.T) {
 func TestSanitizeRefusesAFolderThatIsNoTestSet(t *testing.T) {
 	for _, name := range []string{"reports", "schema", ".", "../outside"} {
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
 			keployDir, _ := sanitizeSet(t)
 			for _, dir := range []string{"reports", "schema", "../outside/tests"} {
 				if err := os.MkdirAll(filepath.Join(keployDir, dir), 0o755); err != nil {

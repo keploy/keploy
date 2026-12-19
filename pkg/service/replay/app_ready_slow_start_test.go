@@ -84,7 +84,7 @@ func TestAHealthURLThatOutlastsItsPollTimeoutWaitsForTheAppToAccept(t *testing.T
 	cfg := &config.Config{}
 	cfg.Test.Delay = 0
 	cfg.Test.HealthURL = "http://" + app.addr() + "/healthz"
-	cfg.Test.HealthPollTimeout = 200 * time.Millisecond
+	setTestHealthPollTimeout(t, 200*time.Millisecond)
 
 	core, logs := observer.New(zap.InfoLevel)
 	probe := httpProbeTarget{scheme: "http", host: "127.0.0.1", port: app.port, ok: true}
@@ -119,7 +119,7 @@ func TestAHealthURLThatOutlastsItsPollTimeoutIsPolledOnWithTheAddressProbeDisabl
 	cfg := &config.Config{}
 	cfg.Test.Delay = 0
 	cfg.Test.HealthURL = "http://" + app.addr() + "/healthz"
-	cfg.Test.HealthPollTimeout = 200 * time.Millisecond
+	setTestHealthPollTimeout(t, 200*time.Millisecond)
 	cfg.Test.DisableAppReadyProbe = true
 
 	core, logs := observer.New(zap.InfoLevel)
@@ -139,7 +139,7 @@ func TestTheTestAddressGateWaitsPastItsCeilingForAnAppThatStartsSlowly(t *testin
 	app := newSlowApp(t)
 	cfg := &config.Config{}
 	cfg.Test.Delay = 0
-	cfg.Test.HealthPollTimeout = 200 * time.Millisecond
+	setTestHealthPollTimeout(t, 200*time.Millisecond)
 
 	probe := httpProbeTarget{scheme: "http", host: "127.0.0.1", port: app.port, ok: true}
 	done := slowWaitResult(context.Background(), zap.NewNop(), cfg, probe)
@@ -155,7 +155,7 @@ func TestTheProbeAddrGateWaitsPastItsCeilingForAnAppThatStartsSlowly(t *testing.
 	cfg := &config.Config{}
 	cfg.Test.Delay = 0
 	cfg.Test.AppReadyProbeAddr = app.addr()
-	cfg.Test.HealthPollTimeout = 200 * time.Millisecond
+	setTestHealthPollTimeout(t, 200*time.Millisecond)
 
 	done := slowWaitResult(context.Background(), zap.NewNop(), cfg, httpProbeTarget{})
 
@@ -172,7 +172,7 @@ func TestTheWaitForASlowAppEndsWhenTheAppExits(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Test.Delay = 0
 	cfg.Test.HealthURL = "http://" + app.addr() + "/healthz"
-	cfg.Test.HealthPollTimeout = 200 * time.Millisecond
+	setTestHealthPollTimeout(t, 200*time.Millisecond)
 
 	ctx, appExited := context.WithCancel(context.Background())
 	defer appExited()
@@ -208,7 +208,7 @@ func TestAHealthURLsAddressIsWaitedOnOnlyWhenNoOtherAddressIsKnown(t *testing.T)
 			cfg := &config.Config{}
 			cfg.Test.Delay = 0
 			cfg.Test.HealthURL = "http://" + refusing.addr() + "/healthz"
-			cfg.Test.HealthPollTimeout = 200 * time.Millisecond
+			setTestHealthPollTimeout(t, 200*time.Millisecond)
 			probe := httpProbeTarget{scheme: "http", host: "127.0.0.1", port: app.port, ok: true}
 			if viaProbeAddr {
 				cfg.Test.AppReadyProbeAddr = app.addr()
@@ -244,7 +244,7 @@ func TestAHealthURLWithNoHostWaitsForTheLocalAppToAccept(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Test.Delay = 0
 	cfg.Test.HealthURL = "http://:" + app.port + "/healthz"
-	cfg.Test.HealthPollTimeout = 200 * time.Millisecond
+	setTestHealthPollTimeout(t, 200*time.Millisecond)
 
 	done := slowWaitResult(context.Background(), zap.NewNop(), cfg, httpProbeTarget{})
 
@@ -277,6 +277,7 @@ func TestTheHealthURLsAddressIsTheOneItsRequestDials(t *testing.T) {
 
 // An unset --health-poll-timeout is the default, not zero.
 func TestAnUnsetHealthPollTimeoutIsItsDefault(t *testing.T) {
+	setTestHealthPollTimeout(t, 0)
 	// The health URL is polled for the default time, and the poll says so.
 	t.Run("the health URL's poll", func(t *testing.T) {
 		app := newSlowApp(t)

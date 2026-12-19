@@ -20,7 +20,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // poolMiss is the miss report of the live POST path with body at pool,
@@ -28,7 +27,6 @@ import (
 // ("on").
 func poolMiss(t *testing.T, h *HTTP, mode, path string, hdr map[string]string, body string, pool ...*models.Mock) *models.MockMismatchReport {
 	t.Helper()
-	t.Setenv(provenswitch.Env, map[string]string{"on": "1"}[mode])
 	in := sent(path, hdr, body)
 	request, _ := http.NewRequest("POST", "http://api.example"+path, strings.NewReader(body))
 	request.Header = in.header.Clone()
@@ -87,7 +85,7 @@ var costRun atomic.Int64
 func TestAPoolIsReadForItsPlacesOnceARecording(t *testing.T) {
 	const n, calls = 40, 5
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
-	for _, mode := range []string{"off", "on"} {
+	for _, mode := range []string{"on"} {
 		t.Run(mode, func(t *testing.T) {
 			// Patterns no other row, and no earlier run of this one, wrote.
 			run := costRun.Add(1)
@@ -107,15 +105,12 @@ func TestAPoolIsReadForItsPlacesOnceARecording(t *testing.T) {
 				m.Noise = []string{"^" + shared + "$"}
 				pool = append(pool, m)
 			}
-			core, logs := observer.New(zap.DebugLevel)
+			core, _ := observer.New(zap.DebugLevel)
 			h := &HTTP{Logger: zap.New(core)}
 			reads, compiles := placesReads.Load(), util.UnanchoredCompiles()
 			for c := 0; c < calls; c++ {
 				r := poolMiss(t, h, mode, "/x/"+liveSecret+"/z", jsonHdr, `{"a":"bravo2"}`, pool...)
 				carriesNo(t, r, liveSecret)
-			}
-			if mode == "off" && logs.FilterMessage("The url path of mock and request aren't the same").Len() == 0 {
-				t.Fatal("the row is of calls logged at debug: no path line was written")
 			}
 			if got := placesReads.Load() - reads; got != n+2 {
 				t.Errorf("%d calls at a pool of %d recordings with patterns read %d recordings for their places, want %d", calls, n+2, got, n+2)
@@ -160,7 +155,7 @@ func TestAPoolIsReadForItsPlacesOnceARecording(t *testing.T) {
 func TestATestsPoolOfCopiesIsReadOnceARun(t *testing.T) {
 	const n, tests, calls = 30, 2, 2
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
-	for _, mode := range []string{"off", "on"} {
+	for _, mode := range []string{"on"} {
 		t.Run(mode, func(t *testing.T) {
 			run := costRun.Add(1)
 			stored := make([]*models.Mock, 0, n+1)
@@ -171,7 +166,7 @@ func TestATestsPoolOfCopiesIsReadOnceARun(t *testing.T) {
 				stored = append(stored, m)
 			}
 			stored = append(stored, recorded("plain", "/x/q9P/y", jsonHdr, `{"a":"alpha1"}`))
-			core, logs := observer.New(zap.DebugLevel)
+			core, _ := observer.New(zap.DebugLevel)
 			h := &HTTP{Logger: zap.New(core)}
 			reads, compiles := placesReads.Load(), util.UnanchoredCompiles()
 			for test := 0; test < tests; test++ {
@@ -182,9 +177,6 @@ func TestATestsPoolOfCopiesIsReadOnceARun(t *testing.T) {
 				for c := 0; c < calls; c++ {
 					carriesNo(t, poolMiss(t, h, mode, "/x/"+liveSecret+"/z", jsonHdr, `{"a":"bravo2"}`, pool...), liveSecret)
 				}
-			}
-			if mode == "off" && logs.FilterMessage("The url path of mock and request aren't the same").Len() == 0 {
-				t.Fatal("the row is of calls logged at debug: no path line was written")
 			}
 			if got := placesReads.Load() - reads; got != n {
 				t.Errorf("%d tests' pools of copies of %d recordings with patterns read %d recordings for their places, want %d", tests, n, got, n)
@@ -297,7 +289,6 @@ func TestMissesAtOnceLeaveTheClosestRecordingsOwnPlacesAsTheyWere(t *testing.T) 
 	body := `{"item":"bravo2","note":"` + liveSecret + `","pw":"pw9Live"}`
 	for _, mode := range []string{"off", "on"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[string]string{"on": "1"}[mode])
 			closest, pool := ownPool()
 			var wg sync.WaitGroup
 			for g := 0; g < 8; g++ {

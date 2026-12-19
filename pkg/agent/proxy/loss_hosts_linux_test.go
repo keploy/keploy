@@ -56,7 +56,6 @@ func lossOf(p *Proxy, kind models.CaptureLossKind) models.CaptureLosses {
 //
 // Guessing hosts from the sentence kept all three whole.
 func TestEachLossTheAgentCountsNamesItsHostByItsShapeAndTag(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50213"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -90,7 +89,6 @@ func TestEachLossTheAgentCountsNamesItsHostByItsShapeAndTag(t *testing.T) {
 // words around it ("of test worker instance 2", "the worker ended") stay as
 // they are. Listed by name, each was tagged at keploy's words too.
 func TestEachLossNamesAHostThatIsOneOfKeploysWordsThereAlone(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50214"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

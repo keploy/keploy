@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sync/errgroup"
@@ -81,7 +80,6 @@ const noDaemonHost = "unix:///dev/null/no-daemon.sock"
 // when the session request goes. It asks each agent once whether it takes
 // one, and any client of this process gives the list to that agent.
 func TestPushContainersGivesATakingAgentItsList(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	uri, asked, got := standInContainersAgent(t, true)
 	t.Cleanup(func() { containerPushers.Delete(uri) })
 	a := New(zap.NewNop(), nil, &config.Config{Agent: config.Agent{AgentURI: uri}})
@@ -116,7 +114,6 @@ func TestPushContainersGivesATakingAgentItsList(t *testing.T) {
 // client is set up for another agent: that agent's own pusher, which leaves
 // that agent's own container out, gives it its lists.
 func TestAPusherGivesItsListsToItsOwnAgent(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	withNoDockerDaemon(t)
 	uri, _, got := standInContainersAgent(t, true)
 	t.Cleanup(func() { containerPushers.Delete(uri) })
@@ -140,7 +137,6 @@ func TestAPusherGivesItsListsToItsOwnAgent(t *testing.T) {
 // An agent that reads Docker itself is asked once and given nothing; without
 // the switch nothing is asked at all.
 func TestPushContainersLeavesOtherAgentsAlone(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	uri, asked, got := standInContainersAgent(t, false)
 	t.Cleanup(func() { containerPushers.Delete(uri) })
 	a := New(zap.NewNop(), nil, &config.Config{Agent: config.Agent{AgentURI: uri}})
@@ -148,14 +144,6 @@ func TestPushContainersLeavesOtherAgentsAlone(t *testing.T) {
 	a.pushContainers(t.Context())
 	if asked.Load() != 1 || len(got) != 0 {
 		t.Fatalf("an agent that reads Docker was asked %d times and given %d lists", asked.Load(), len(got))
-	}
-
-	t.Setenv(provenswitch.Env, "")
-	uri2, asked2, got2 := standInContainersAgent(t, true)
-	b := New(zap.NewNop(), nil, &config.Config{Agent: config.Agent{AgentURI: uri2}})
-	b.pushContainers(t.Context())
-	if asked2.Load() != 0 || len(got2) != 0 {
-		t.Fatal("without the switch an agent was asked about container lists")
 	}
 }
 
@@ -176,7 +164,6 @@ func TestPostContainersReportsARefusal(t *testing.T) {
 // (GetOutgoing), a replay's mock session (MockOutgoing), and the setting up of
 // an agent compose started again, before its session is made again.
 func TestEverySessionStartGivesTheListFirst(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	withNoDockerDaemon(t)
 	client, agent := newRestartingClient(t, true)
 	uri := client.conf.Agent.AgentURI
@@ -241,7 +228,6 @@ func TestEverySessionStartGivesTheListFirst(t *testing.T) {
 // A new agent set up at a URI is asked afresh whether it takes container
 // lists: what was kept for the last agent there is dropped.
 func TestASetUpAgentIsAskedAfresh(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	uri, asked, _ := standInContainersAgent(t, false)
 	t.Cleanup(func() { containerPushers.Delete(uri) })
 	a := New(zap.NewNop(), nil, &config.Config{Agent: config.Agent{AgentURI: uri}})
@@ -256,7 +242,6 @@ func TestASetUpAgentIsAskedAfresh(t *testing.T) {
 // An agent older than container keys has no /agent/containers: the run says
 // once, at Info, that it names container destinations by their address.
 func TestAnAgentOlderThanContainerKeysIsSaidOnce(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	srv := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(srv.Close)
 	uri := srv.URL + "/agent"

@@ -9,7 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	yamlLib "gopkg.in/yaml.v3"
 )
 
@@ -256,15 +255,13 @@ func TestHTTPResp_YAML_NonUTF8BodyRoundTrips(t *testing.T) {
 }
 
 // TestHTTPResp_YAML_TextStreamsStillChunk guards the other direction: the UTF-8
-// guard must not disable streaming for ordinary text bodies, which is the whole
-// point of the chunk encoder. An octet stream is kept as a frame with the
-// proven switch off (recordedFramesOf), and whole under it.
+// guard must not disable streaming for ordinary text streams, which is the
+// whole point of the chunk encoder.
 func TestHTTPResp_YAML_TextStreamsStillChunk(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	in := HTTPResp{
 		StatusCode: 200,
-		Header:     map[string]string{"Content-Type": "application/octet-stream"},
-		Body:       "hello world",
+		Header:     map[string]string{"Content-Type": "application/x-ndjson"},
+		Body:       `{"msg":"hello world"}`,
 		Timestamp:  time.Unix(1700000000, 0).UTC(),
 	}
 	out, err := yamlLib.Marshal(&in)
@@ -272,7 +269,7 @@ func TestHTTPResp_YAML_TextStreamsStillChunk(t *testing.T) {
 		t.Fatalf("marshal: %v", err)
 	}
 	if !strings.Contains(string(out), "raw") {
-		t.Fatalf("a valid-UTF-8 octet-stream body stopped being chunked; the guard must only "+
+		t.Fatalf("a valid-UTF-8 ndjson stream body stopped being chunked; the guard must only "+
 			"divert NON-UTF-8 bodies.\n---\n%s", out)
 	}
 	var got HTTPResp

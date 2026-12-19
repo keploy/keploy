@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy/relay"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A tee drop that loses captured bytes is a capture loss, and still marks the
@@ -73,8 +72,7 @@ func (stalledAt) FingerprintsOrStall(context.Context, string) (string, string, b
 func TestAUseOfAContainerWhoseReadStalledIsACaptureLoss(t *testing.T) {
 	saved := containerkey.Default
 	t.Cleanup(func() { containerkey.Default = saved })
-	for _, on := range []bool{false, true} {
-		t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[on])
+	for _, on := range []bool{true} {
 		containerkey.Default = containerkey.NewKeyer(stalledAt{containerAt{addr: "172.17.0.7:5432", c: containerkey.Container{ID: "pg", Image: "postgres:16", Port: 5432}}})
 		p := &Proxy{}
 		p.bindContainerKeys(context.Background()) // as StartProxy does

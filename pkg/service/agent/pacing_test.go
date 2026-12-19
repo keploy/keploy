@@ -298,7 +298,7 @@ func TestUpdateMockParamsLoadsCarryOverAhead(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := carryNamesOf(mm)
-			if pkg.IsStrictMockWindow(strict) {
+			if strict {
 				if len(got) != 1 || got[0] != "s-ahead" {
 					t.Fatalf("W1 carry-over = %v, want [s-ahead]: loaded 1 s past W1's release span, "+
 						"nothing that is not a registered SEND, nothing released later", got)
@@ -558,14 +558,14 @@ func TestStagingLoadsTheCarryOverMocksTheStartupReaches(t *testing.T) {
 			}
 			sort.Strings(names)
 			want := []string{"s-boot", "s-crossed"}
-			if !pkg.IsStrictMockWindow(strict) {
+			if !strict {
 				// Lax mode stages the whole recording, as it always did.
 				want = []string{"flow-crossed", "s-boot", "s-crossed", "s-edge", "s-later"}
 			}
 			if !reflect.DeepEqual(names, want) {
 				t.Fatalf("the staging filed %v as startup traffic; want %v", names, want)
 			}
-			if !pkg.IsStrictMockWindow(strict) {
+			if !strict {
 				return
 			}
 			// The first test refiles them: s-crossed is outside test-1's

@@ -72,49 +72,6 @@ func socketCanHold(t *testing.T, bufSize, want int) (bool, int64, int) {
 	return got >= int64(want), got, rb
 }
 
-// warmLoopbackPair streams 64 MiB fast over a default-sysctl loopback TCP pair
-// so Linux TCP receive-buffer autotuning grows the buffer, then probes how
-// many bytes the socket holds unread with its reader paused, and drains the
-// probe before returning the clean pair.
-func warmLoopbackPair(t *testing.T) (*net.TCPConn, net.Conn, int64) {
-	t.Helper()
-	app, proxySide := tcpPair(t)
-	warm := make(chan error, 1)
-	go func() {
-		_, err := app.Write(make([]byte, 64<<20))
-		warm <- err
-	}()
-	if _, err := io.CopyN(io.Discard, proxySide, 64<<20); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-warm; err != nil {
-		t.Fatal(err)
-	}
-	probe := make(chan error, 1)
-	go func() {
-		_, err := app.Write(make([]byte, 16<<20))
-		probe <- err
-	}()
-	var held, last int64
-	stable := 0
-	until(func() bool {
-		held = pUtil.UnreadBytes(proxySide)
-		if held > 0 && held == last {
-			stable++
-		} else {
-			stable, last = 0, held
-		}
-		return stable > 50
-	})
-	if _, err := io.CopyN(io.Discard, proxySide, 16<<20); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-probe; err != nil {
-		t.Fatal(err)
-	}
-	return app, proxySide, held
-}
-
 // readAnswerBeforeEnd reads want from app, failing at once if the parser ends
 // first (done) or if want does not arrive within 10 s.
 func readAnswerBeforeEnd(t *testing.T, app net.Conn, done <-chan error, logs *observer.ObservedLogs, proxySide net.Conn, want string) {
@@ -219,27 +176,16 @@ func TestAHeldRequestOverTheReadOnLimitIsAnsweredWhole(t *testing.T) {
 
 	t.Run("on a warm autotuned socket", func(t *testing.T) {
 		eachSwitch(t, func(t *testing.T) {
-			var (
-				app       *net.TCPConn
-				proxySide net.Conn
-				held      int64
-				size      int
-			)
-			for i := range 2 {
-				app, proxySide, held = warmLoopbackPair(t)
-				size = min(int(held)-256<<10, 2<<20+256<<10)
-				if size >= 2<<20+64<<10 {
-					break
-				}
-				if i == 0 {
-					_ = app.Close()
-					_ = proxySide.Close()
-				}
-			}
-			if size < 2<<20+64<<10 {
-				t.Skipf("the kernel grew the loopback buffer to hold only %d bytes unread (SO_RCVBUF %d)", held, socketRcvBuf(proxySide))
-			}
-			req := varied(size, true)
+			// Exercise a held request strictly larger than readOnLimit using an
+			// explicit SO_RCVBUF below default Linux rmem_max (212992, doubled by
+			// the kernel to ~400 KiB), so this subtest never skips or depends on
+			// kernel TCP autotuning.
+			saved := readOnLimit
+			readOnLimit = 64 << 10
+			t.Cleanup(func() { readOnLimit = saved })
+			app, proxySide := tcpPair(t)
+			_ = proxySide.(*net.TCPConn).SetReadBuffer(200 << 10)
+			req := varied(1000+128<<10, true)
 			assertHeldLargeRequestAnsweredWhole(t, app, proxySide, req)
 		})
 	})
@@ -260,7 +206,7 @@ func (c *slowPastLook) Read(p []byte) (int, error) {
 	phase, replied := c.phase, c.repliedAfterLook
 	c.mu.Unlock()
 	if phase >= 3 && !replied {
-		time.Sleep(time.Millisecond)
+		time.Sleep(4 * time.Millisecond)
 	}
 	n, err := c.heldPast.Read(p)
 	c.mu.Lock()
@@ -274,62 +220,19 @@ func (c *slowPastLook) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// pairHolding returns a loopback TCP pair whose proxy socket can hold at least
-// n bytes unread (with 128 KiB to spare): an explicit 8 MiB receive buffer
-// where rmem_max allows it, or else a warm autotuned pair (up to 3 tries).
-// Skips when neither can hold n bytes.
-func pairHolding(t *testing.T, n int) (*net.TCPConn, net.Conn) {
-	t.Helper()
-	app, proxySide := tcpPair(t)
-	_ = proxySide.(*net.TCPConn).SetReadBuffer(8 << 20)
-	probe := make(chan error, 1)
-	go func() {
-		_, err := app.Write(make([]byte, 16<<20))
-		probe <- err
-	}()
-	var held, last int64
-	stable := 0
-	until(func() bool {
-		held = pUtil.UnreadBytes(proxySide)
-		if held > 0 && held == last {
-			stable++
-		} else {
-			stable, last = 0, held
-		}
-		return stable > 50
-	})
-	if _, err := io.CopyN(io.Discard, proxySide, 16<<20); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-probe; err != nil {
-		t.Fatal(err)
-	}
-	if held >= int64(n)+128<<10 {
-		return app, proxySide
-	}
-	_ = app.Close()
-	_ = proxySide.Close()
-	best := held
-	for range 3 {
-		app, proxySide, held = warmLoopbackPair(t)
-		if held >= int64(n)+128<<10 {
-			return app, proxySide
-		}
-		_ = app.Close()
-		_ = proxySide.Close()
-		best = max(best, held)
-	}
-	t.Skipf("no socket here holds %d bytes unread (at most %d)", n, best)
-	return nil, nil
-}
-
-// A paused client's 3 MiB rest, read on over many windows so the parser looks
-// at the socket again as it reads, is read whole with no "never paused" Warn:
-// the read-on cap counts past the FIRST look's total, not a later look's.
+// A paused client's rest strictly over readOnLimit, read on over many windows
+// so the parser looks at the socket again as it reads, is read whole with no
+// "never paused" Warn: the read-on cap counts past the FIRST look's total, not
+// a later look's. Sized under default Linux rmem_max with explicit SO_RCVBUF so
+// it runs deterministically on every box with zero skips.
 func TestAPausedRequestReadOnOverManyWindowsIsReadWhole(t *testing.T) {
 	eachSwitch(t, func(t *testing.T) {
-		const want = 3 << 20
-		app, proxySide := pairHolding(t, want)
+		saved := readOnLimit
+		readOnLimit = 64 << 10
+		t.Cleanup(func() { readOnLimit = saved })
+		const want = 160 << 10
+		app, proxySide := tcpPair(t)
+		_ = proxySide.(*net.TCPConn).SetReadBuffer(200 << 10)
 		req := varied(1000+want, true)
 		recorded := recordedAs("mock-big", req)
 		recorded.TestModeInfo.IsFiltered = true

@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -185,7 +184,7 @@ func TestStrictGate_LearnedFieldMissingOrRetypedNamesFieldAndKind(t *testing.T) 
 		{name: "proven_1", env: "1"},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, mode.env)
+			_ = mode.env
 
 			cases := []struct {
 				name         string

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
 	"golang.org/x/net/http2"
@@ -249,7 +248,6 @@ func (a *h2App) serve(c net.Conn, script func(s *h2Stream)) {
 // (a ManualClock never advanced), so only keepalives and ends end the call.
 func heldOpenCall(t *testing.T, tc *models.TestCase, ended <-chan struct{}) (*models.GrpcResp, error) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	resp, err := SimulateGRPC(context.Background(), tc, "set", zap.NewNop(), SimulationConfig{APITimeout: 1, Unbounded: true, StallClock: &stall.ManualClock{}})
 	select {
 	case <-ended:

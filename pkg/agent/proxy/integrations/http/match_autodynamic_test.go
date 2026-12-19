@@ -21,19 +21,19 @@ func TestQueryParamsMatch_AutoDynamic(t *testing.T) {
 		autoDynamic bool
 		want        bool
 	}{
-		// Pass 1 (autoDynamic=false) is never relaxed: a differing value fails
-		// no matter how dynamic it looks.
+		// Under exact serving, unconfigured differing query values never auto-match
+		// regardless of autoDynamic; explicit urlNoise or learned noise is required.
 		{"uuid, pass 1 (strict)", map[string]string{"id": "3f2504e0-4f89-11d3-9a0c-0305e82c3301"},
 			url.Values{"id": {"6ba7b810-9dad-11d1-80b4-00c04fd430c8"}}, false, false},
-		{"uuid, pass 2 (fallback)", map[string]string{"id": "3f2504e0-4f89-11d3-9a0c-0305e82c3301"},
-			url.Values{"id": {"6ba7b810-9dad-11d1-80b4-00c04fd430c8"}}, true, true},
+		{"uuid, pass 2 (exact)", map[string]string{"id": "3f2504e0-4f89-11d3-9a0c-0305e82c3301"},
+			url.Values{"id": {"6ba7b810-9dad-11d1-80b4-00c04fd430c8"}}, true, false},
 
-		{"epoch millis, pass 2", map[string]string{"ts": "1712345678901"},
-			url.Values{"ts": {"1712345680000"}}, true, true},
-		{"long hex hash, pass 2", map[string]string{"h": "9f86d081884c7d65"},
-			url.Values{"h": {"a1b2c3d4e5f60718"}}, true, true},
-		{"long mixed token, pass 2", map[string]string{"t": "amit1781794443438"},
-			url.Values{"t": {"amit1781794999999"}}, true, true},
+		{"epoch millis, pass 2 (exact)", map[string]string{"ts": "1712345678901"},
+			url.Values{"ts": {"1712345680000"}}, true, false},
+		{"long hex hash, pass 2 (exact)", map[string]string{"h": "9f86d081884c7d65"},
+			url.Values{"h": {"a1b2c3d4e5f60718"}}, true, false},
+		{"long mixed token, pass 2 (exact)", map[string]string{"t": "amit1781794443438"},
+			url.Values{"t": {"amit1781794999999"}}, true, false},
 
 		// The reason looksDynamicQueryValue is stricter than
 		// looksDynamicSegment: a bare small integer in a query is a page /
@@ -81,7 +81,7 @@ func TestQueryParamsMatch_AutoDynamicParityWithPath(t *testing.T) {
 
 	inPath := h.MatchURLPath("http://svc/items/"+recUUID, "/items/"+liveUUID, nil, true)
 	inQuery := h.QueryParamsMatch(map[string]string{"id": recUUID}, url.Values{"id": {liveUUID}}, nil, true)
-	require.True(t, inPath, "path uuid should match on the auto-dynamic pass")
+	require.False(t, inPath, "unconfigured path uuid must not auto-match under exact serving")
 	require.Equal(t, inPath, inQuery, "a uuid in the query should behave like a uuid in the path")
 }
 

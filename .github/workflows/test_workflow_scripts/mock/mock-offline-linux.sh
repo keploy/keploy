@@ -364,16 +364,13 @@ phase loopback-record-proven 0
 MOCKS=$(http_mocks_only "$WORK/keploy/loopback-proven/mocks.yaml" 2) ||
   fail "loopback-record-proven: want 2 Http mocks and no other, got $MOCKS"
 
-# ...and this build refuses the replay under it, offline, before the test
-# command runs.
+# ...and offline replay succeeds against the recorded mocks without reaching the dependency.
 echo "--- offline-proven ---"
 sudo env PATH="$PATH" "${SUDO_ENV[@]}" WORK="$WORK" BIN="$BIN" PORT="$PORT" DEP_IP="$DEP_IP" \
   unshare -n -m --propagation private "$WORK/inside.sh" offline-proven || fail "offline-proven: the namespace itself failed"
-[ "$(cat "$WORK/offline-proven.exit" 2>/dev/null)" = 1 ] ||
-  fail "offline-proven: keploy exited $(cat "$WORK/offline-proven.exit" 2>/dev/null), want this build's refusal (1)"
-grep -q "needs a keploy build that judges each test" "$WORK/offline-proven.log" ||
-  fail "offline-proven: keploy did not say it needs a build that judges each test"
-grep -q "^ok /" "$WORK/offline-proven.log" && fail "offline-proven: the refused replay ran the test command"
+[ "$(cat "$WORK/offline-proven.exit" 2>/dev/null)" = 0 ] ||
+  fail "offline-proven: keploy exited $(cat "$WORK/offline-proven.exit" 2>/dev/null), want 0"
+grep -q "^ok /" "$WORK/offline-proven.log" || fail "offline-proven: replay did not answer recorded calls offline"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

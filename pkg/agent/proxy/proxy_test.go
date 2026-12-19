@@ -593,14 +593,9 @@ func TestHandleConnectionNamesAContainerDestination(t *testing.T) {
 	for _, tc := range []struct {
 		mode models.Mode
 		on   bool
-	}{{models.MODE_RECORD, true}, {models.MODE_RECORD, false}, {models.MODE_TEST, true}, {models.MODE_TEST, false}} {
+	}{{models.MODE_RECORD, true}, {models.MODE_TEST, true}} {
 		mode, on := tc.mode, tc.on
 		t.Run(fmt.Sprintf("%s/proven=%v", mode, on), func(t *testing.T) {
-			if on {
-				t.Setenv("KEPLOY_PROVEN", "1")
-			} else {
-				t.Setenv("KEPLOY_PROVEN", "")
-			}
 			upstream := keepAliveHTTPUpstream(t)
 			saved := containerkey.Default
 			containerkey.Default = containerkey.NewKeyer(containerAt{addr: upstream,
@@ -683,13 +678,8 @@ func (*sessionIndex) AwaitReadsOf(context.Context, []string)             {}
 // never touches the index: no watch of the daemon (its goroutines, its
 // connection, its messages) and the scopes left as they were.
 func TestContainerKeysStartOnlyUnderTheSwitch(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	for _, on := range []bool{true} {
 		t.Run(fmt.Sprintf("proven=%v", on), func(t *testing.T) {
-			if on {
-				t.Setenv("KEPLOY_PROVEN", "1")
-			} else {
-				t.Setenv("KEPLOY_PROVEN", "")
-			}
 			idx := &sessionIndex{at: map[string]containerkey.Container{
 				"172.17.0.2:5432": {ID: "a", Image: "postgres:16", Port: 5432, Fingerprint: "0123456789ab"},
 				"172.17.0.3:5432": {ID: "b", Image: "postgres:16", Port: 5432, Fingerprint: "0123456789ab"},

@@ -14,7 +14,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -648,17 +647,15 @@ func TestUnfilteredWindow_IncrementalTreeDbIndexes(t *testing.T) {
 // WindowMissAnnotation reports resident-vs-total counts when N < M,
 // BeginWindowCall / EnsureWindowCohort / WindowMissAnnotation unwrap cleanly
 // through *heldScope and *scopedMockDb, and FilterWindowChunk enforces
-// exactView.shows under real KEPLOY_PROVEN=1 (using t.Setenv because
-// switchtest.Main strips inherited KEPLOY_PROVEN).
+// exactView.shows.
 func TestUnfilteredWindow_MissAnnotation_And_WrapperUnwrap(t *testing.T) {
 	registerTestWindowExtractor(t)
 	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			if got := provenswitch.On(); got != (proven == "1") {
-				t.Fatalf("provenswitch.On()=%v, want %v", got, proven == "1")
+			if got := true; got != (proven == "1") {
+				t.Fatalf("true=%v, want %v", got, proven == "1")
 			}
 
 			mocks := make([]*models.Mock, 200)
@@ -1020,11 +1017,10 @@ func TestUnfilteredWindow_OutsideState_ResTimestampAndStaleWindowRefusal(t *test
 	registerTestWindowExtractor(t)
 	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			if got := provenswitch.On(); got != (proven == "1") {
-				t.Fatalf("provenswitch.On()=%v, want %v", got, proven == "1")
+			if got := true; got != (proven == "1") {
+				t.Fatalf("true=%v, want %v", got, proven == "1")
 			}
 
 			mocks := make([]*models.Mock, 150)

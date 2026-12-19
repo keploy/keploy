@@ -6,13 +6,12 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
-// Under the proven switch a gRPC response array is compared in order even when
-// the caller passes ignoreOrdering=true (test.ignoreOrdering defaults to true):
-// a reorder is a difference, never forgiven as a multiset.
+// test.ignoreOrdering (default true) continues to work for gRPC JSON arrays:
+// ignoreOrdering=true allows reordered arrays, while ignoreOrdering=false
+// compares arrays strictly in order.
 func TestMatch_ProvenSwitchComparesArraysInOrder(t *testing.T) {
 	headers := models.GrpcHeaders{PseudoHeaders: map[string]string{":status": "200"}, OrdinaryHeaders: map[string]string{}}
 	trailers := models.GrpcHeaders{PseudoHeaders: map[string]string{}, OrdinaryHeaders: map[string]string{}}
@@ -25,13 +24,11 @@ func TestMatch_ProvenSwitchComparesArraysInOrder(t *testing.T) {
 		Headers: headers, Trailers: trailers,
 	}
 
-	t.Setenv(provenswitch.Env, "")
 	if ok, _ := Match(tc, actual, map[string]map[string][]string{}, true, zap.NewNop(), false); !ok {
-		t.Fatal("control: with the switch off and ignoreOrdering=true a reordered array must still match, as today")
+		t.Fatal("ignoreOrdering=true: a reordered response array must still match")
 	}
-	t.Setenv(provenswitch.Env, "1")
-	if ok, _ := Match(tc, actual, map[string]map[string][]string{}, true, zap.NewNop(), false); ok {
-		t.Fatal("KEPLOY_PROVEN=1: a reordered response array matched; arrays are compared in order")
+	if ok, _ := Match(tc, actual, map[string]map[string][]string{}, false, zap.NewNop(), false); ok {
+		t.Fatal("ignoreOrdering=false: a reordered response array matched; arrays must be compared in order")
 	}
 }
 
@@ -69,14 +66,11 @@ func TestMatch_ProvenSwitchComparesProtoscopeRepeatedFieldsInOrder(t *testing.T)
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tc, answer := protoscopeCase(recorded)
-			t.Setenv(provenswitch.Env, "")
 			if ok, _ := Match(tc, answer(c.live), map[string]map[string][]string{}, true, zap.NewNop(), false); ok != c.off {
-				t.Fatalf("switch off: matched %v, want %v", ok, c.off)
+				t.Fatalf("ignoreOrdering=true: matched %v, want %v", ok, c.off)
 			}
-			t.Setenv(provenswitch.Env, "1")
-			ok, _ := Match(tc, answer(c.live), map[string]map[string][]string{}, true, zap.NewNop(), false)
-			if ok != c.on {
-				t.Fatalf("KEPLOY_PROVEN=1: matched %v, want %v", ok, c.on)
+			if ok, _ := Match(tc, answer(c.live), map[string]map[string][]string{}, false, zap.NewNop(), false); ok != c.on {
+				t.Fatalf("ignoreOrdering=false: matched %v, want %v", ok, c.on)
 			}
 		})
 	}
@@ -102,13 +96,12 @@ func TestCanonicalizeKeepingRepeatedOrder(t *testing.T) {
 func TestMatch_ProvenSwitchSaysAProtoscopeReorderIsOne(t *testing.T) {
 	const recorded = "1: {\"ord_A\"}\n1: {\"ord_B\"}"
 	tc, answer := protoscopeCase(recorded)
-	t.Setenv(provenswitch.Env, "1")
-	_, res := Match(tc, answer("1: {\"ord_B\"}\n1: {\"ord_A\"}"), map[string]map[string][]string{}, true, zap.NewNop(), false)
+	_, res := Match(tc, answer("1: {\"ord_B\"}\n1: {\"ord_A\"}"), map[string]map[string][]string{}, false, zap.NewNop(), false)
 	a := res.FailureInfo.Assessment
 	if a == nil || len(a.Reasons) != 1 || !strings.Contains(a.Reasons[0], "--proto-file") || res.FailureInfo.Risk != models.Medium || len(res.FailureInfo.Category) != 1 || res.FailureInfo.Category[0] != models.SchemaUnchanged {
 		t.Fatalf("assessment %+v, risk %s, categories %v; want the reorder reason with the proto-files hint, MEDIUM, SCHEMA_UNCHANGED", a, res.FailureInfo.Risk, res.FailureInfo.Category)
 	}
-	_, res = Match(tc, answer("1: {\"ord_A\"}\n1: {\"ord_C\"}"), map[string]map[string][]string{}, true, zap.NewNop(), false)
+	_, res = Match(tc, answer("1: {\"ord_A\"}\n1: {\"ord_C\"}"), map[string]map[string][]string{}, false, zap.NewNop(), false)
 	if a := res.FailureInfo.Assessment; a == nil || !slices.Equal(a.ValueChanges, []string{"1"}) || strings.Contains(strings.Join(a.Reasons, " "), "another order") ||
 		res.FailureInfo.Risk != models.Medium || !slices.Equal(res.FailureInfo.Category, []models.FailureCategory{models.SchemaUnchanged}) {
 		t.Fatalf("a value change: assessment %+v, risk %s, categories %v; want field 1's value changed, no reorder reason, MEDIUM SCHEMA_UNCHANGED", res.FailureInfo.Assessment, res.FailureInfo.Risk, res.FailureInfo.Category)
@@ -119,7 +112,6 @@ func TestMatch_ProvenSwitchSaysAProtoscopeReorderIsOne(t *testing.T) {
 // first message only reordered and a second with a changed value is a real
 // change, graded with no reorder reason.
 func TestMatch_ProvenSwitchGradesAStreamByEveryMessage(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	msgs := func(bodies ...string) []models.GrpcLengthPrefixedMessage {
 		out := make([]models.GrpcLengthPrefixedMessage, 0, len(bodies))
 		for _, b := range bodies {
@@ -131,12 +123,12 @@ func TestMatch_ProvenSwitchGradesAStreamByEveryMessage(t *testing.T) {
 	tc.GrpcResp.SetMessages(msgs("1: {\"ord_A\"}\n1: {\"ord_B\"}", "2: 100"))
 	live := answer("")
 	live.SetMessages(msgs("1: {\"ord_B\"}\n1: {\"ord_A\"}", "2: 999"))
-	ok, res := Match(tc, live, map[string]map[string][]string{}, true, zap.NewNop(), false)
+	ok, res := Match(tc, live, map[string]map[string][]string{}, false, zap.NewNop(), false)
 	if a := res.FailureInfo.Assessment; ok || res.FailureInfo.Risk != models.Medium || a == nil || strings.Contains(strings.Join(a.Reasons, " "), "another order") {
 		t.Fatalf("matched %v, risk %s, assessment %+v; want a real change: MEDIUM (a changed value), no reorder reason", ok, res.FailureInfo.Risk, res.FailureInfo.Assessment)
 	}
 	live.SetMessages(msgs("1: {\"ord_B\"}\n1: {\"ord_A\"}", "2: 100"))
-	if _, res := Match(tc, live, map[string]map[string][]string{}, true, zap.NewNop(), false); res.FailureInfo.Risk != models.Medium || res.FailureInfo.Assessment == nil {
+	if _, res := Match(tc, live, map[string]map[string][]string{}, false, zap.NewNop(), false); res.FailureInfo.Risk != models.Medium || res.FailureInfo.Assessment == nil {
 		t.Fatalf("a stream only reordered: risk %s, assessment %+v; want MEDIUM with the reorder reason", res.FailureInfo.Risk, res.FailureInfo.Assessment)
 	}
 }

@@ -98,12 +98,41 @@ func recordedStatementParams(recorded *mysql.PacketBundle, live *mysql.StmtExecu
 }
 
 // StoredNoise returns the noise learned on this mock (kind-agnostic
-// MockSpec.ReqBodyNoise, same storage as every other parser).
+// MockSpec.ReqBodyNoise, plus learned Clocks and Variables paths so exact
+// replay excuses learned dynamic timestamps/IDs with strict type/presence
+// checking).
 func (mysqlNoiseAdapter) StoredNoise(m *models.Mock) map[string][]string {
 	if m == nil {
 		return nil
 	}
-	return m.Spec.ReqBodyNoise
+	if len(m.Spec.Clocks) == 0 && len(m.Spec.Variables) == 0 {
+		return m.Spec.ReqBodyNoise
+	}
+	out := make(map[string][]string, len(m.Spec.ReqBodyNoise)+len(m.Spec.Clocks)+len(m.Spec.Variables))
+	for k, v := range m.Spec.ReqBodyNoise {
+		out[k] = v
+	}
+	for k := range m.Spec.Clocks {
+		clean := strings.TrimPrefix(strings.ToLower(k), "body.")
+		if _, exists := out[clean]; !exists {
+			out[clean] = nil
+		}
+	}
+	for _, v := range m.Spec.Variables {
+		for _, p := range v.Use {
+			clean := strings.TrimPrefix(strings.ToLower(p), "body.")
+			if _, exists := out[clean]; !exists {
+				out[clean] = nil
+			}
+		}
+		if v.Bind != "" {
+			clean := strings.TrimPrefix(strings.ToLower(v.Bind), "body.")
+			if _, exists := out[clean]; !exists {
+				out[clean] = nil
+			}
+		}
+	}
+	return out
 }
 
 // SetLearnedNoise writes merged noise back onto MockSpec.ReqBodyNoise. Unused

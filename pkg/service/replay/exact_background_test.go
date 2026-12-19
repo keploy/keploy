@@ -148,7 +148,6 @@ func TestUnderTheSwitchAnUnmarkedSetSaysOnceItsCallsAreMatchedExactlyAndItsVaryi
 		{"unmarked, registered off", true, nil, new(false), 1, "using keploy enterprise"},
 		{"marked and enabled", true, []string{models.RecordedWithS12Routing}, new(true), 0, ""},
 		{"marked, none registered", true, []string{models.RecordedWithS12Routing}, nil, 0, ""},
-		{"unmarked, without the switch", false, nil, new(true), 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setSwitch(t, tc.on)
@@ -176,7 +175,7 @@ func TestUnderTheSwitchAnUnmarkedSetSaysOnceItsCallsAreMatchedExactlyAndItsVaryi
 			}
 			// The line itself says how to correct it, as its next step does
 			// in full.
-			if fix := "to correct it, record the test set again with KEPLOY_PROVEN=1"; !strings.Contains(e.Message, fix) || strings.Contains(tc.next, "enterprise") != strings.Contains(e.Message, "using keploy enterprise to learn them") {
+			if fix := "to correct it, record the test set again"; !strings.Contains(e.Message, fix) || strings.Contains(tc.next, "enterprise") != strings.Contains(e.Message, "using keploy enterprise to learn them") {
 				t.Fatalf("the line does not say how to correct it (%q, %s): %q", fix, tc.next, e.Message)
 			}
 			fields := e.ContextMap()
@@ -188,8 +187,8 @@ func TestUnderTheSwitchAnUnmarkedSetSaysOnceItsCallsAreMatchedExactlyAndItsVaryi
 				t.Fatalf("the line says the set carries %v; want %v", fields["recordedWith"], tc.recordedWith)
 			}
 			next, _ := fields["next_step"].(string)
-			if !strings.Contains(next, "record the test set again with KEPLOY_PROVEN=1") || !strings.Contains(next, tc.next) || !strings.Contains(next, "learns") {
-				t.Fatalf("the line's next step %q does not say to record the set again under the switch %s, which learns its varying fields", next, tc.next)
+			if !strings.Contains(next, "record the test set again") || !strings.Contains(next, tc.next) || !strings.Contains(next, "learns") {
+				t.Fatalf("the line's next step %q does not say to record the set again %s, which learns its varying fields", next, tc.next)
 			}
 			if strings.Contains(e.Message+next, "today's rules") {
 				t.Fatalf("the line says the set is served by today's rules: %q (next step %q)", e.Message, next)

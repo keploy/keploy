@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -78,42 +77,37 @@ func TestCaptureWindow_RendezvousNoLoss(t *testing.T) {
 // models.MissOutsideTest), a DNS lookup's too, with the proven switch on or
 // off: with it off they were dropped, and nothing the run wrote named them.
 func TestCaptureWindow_BeginHandsTheStartupsMissesOverAsTheSets(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			core, logs := observer.New(zap.DebugLevel)
-			p := &Proxy{logger: zap.New(core), errChannel: make(chan error, 16)}
+	core, logs := observer.New(zap.DebugLevel)
+	p := &Proxy{logger: zap.New(core), errChannel: make(chan error, 16)}
 
-			dns := mockMiss("A db.internal.example.")
-			dns.MismatchReport.Protocol = "DNS"
-			p.pendingMockErrors.addBounded(dns, maxPendingMockErrors)
-			p.pendingMockErrors.addBounded(mockMiss("GET /config"), maxPendingMockErrors)
-			p.BeginTestErrorCapture()
-			p.errChannel <- mockMiss("POST /t1")
+	dns := mockMiss("A db.internal.example.")
+	dns.MismatchReport.Protocol = "DNS"
+	p.pendingMockErrors.addBounded(dns, maxPendingMockErrors)
+	p.pendingMockErrors.addBounded(mockMiss("GET /config"), maxPendingMockErrors)
+	p.BeginTestErrorCapture()
+	p.errChannel <- mockMiss("POST /t1")
 
-			got, err := p.GetMockErrors(context.Background())
-			if err != nil {
-				t.Fatalf("GetMockErrors: %v", err)
-			}
-			read := map[string]models.UnmatchedCall{}
-			for _, c := range got {
-				read[c.ActualSummary] = c
-			}
-			if len(got) != 3 || len(read) != 3 {
-				t.Fatalf("the set's first test read %+v; want the startup's two misses and its own", got)
-			}
-			for _, name := range []string{"A db.internal.example.", "GET /config"} {
-				if c := read[name]; !c.BeforeSet || c.Kind != models.MissOutsideTest {
-					t.Errorf("the startup's miss %q reads %+v; want it marked BeforeSet, %s", name, c, models.MissOutsideTest)
-				}
-			}
-			if c := read["POST /t1"]; c.BeforeSet {
-				t.Errorf("the test's own miss reads %+v; want it unmarked", c)
-			}
-			if n := logs.FilterMessageSnippet("not attributed to a test").Len(); n != 0 {
-				t.Errorf("the startup's misses were said to be dropped (%d)", n)
-			}
-		})
+	got, err := p.GetMockErrors(context.Background())
+	if err != nil {
+		t.Fatalf("GetMockErrors: %v", err)
+	}
+	read := map[string]models.UnmatchedCall{}
+	for _, c := range got {
+		read[c.ActualSummary] = c
+	}
+	if len(got) != 3 || len(read) != 3 {
+		t.Fatalf("the set's first test read %+v; want the startup's two misses and its own", got)
+	}
+	for _, name := range []string{"A db.internal.example.", "GET /config"} {
+		if c := read[name]; !c.BeforeSet || c.Kind != models.MissOutsideTest {
+			t.Errorf("the startup's miss %q reads %+v; want it marked BeforeSet, %s", name, c, models.MissOutsideTest)
+		}
+	}
+	if c := read["POST /t1"]; c.BeforeSet {
+		t.Errorf("the test's own miss reads %+v; want it unmarked", c)
+	}
+	if n := logs.FilterMessageSnippet("not attributed to a test").Len(); n != 0 {
+		t.Errorf("the startup's misses were said to be dropped (%d)", n)
 	}
 }
 
@@ -185,41 +179,32 @@ func TestCaptureWindow_ContinueCarriesTheGapsMisses(t *testing.T) {
 // the drain and the read said nothing, so a miss the drain had not routed yet
 // was read with the next test's as if it were that test's.
 func TestCaptureWindow_ContinueCarriesWhatAReadWindowGotLater(t *testing.T) {
-	for _, proven := range []bool{false, true} {
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			if proven {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
-			p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 16)}
-			p.errDrainDone = make(chan struct{}) // a drain that runs and never reaches the marker
+	p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 16)}
+	p.errDrainDone = make(chan struct{}) // a drain that runs and never reaches the marker
 
-			// The caller gives the read up: the event that ends it.
-			ctx, giveUp := context.WithCancel(context.Background())
-			giveUp()
-			p.BeginTestErrorCapture()
-			p.errDrainActive.Store(true)
-			p.activeTestErrors.Load().addBounded(mockMiss("POST /t1"), maxPendingMockErrors)
-			got, err := p.GetMockErrors(ctx)
-			if len(got) != 1 || got[0].ActualSummary != "POST /t1" {
-				t.Fatalf("test1 expected [POST /t1], got %+v", got)
-			}
-			if !errors.Is(err, models.ErrUnmatchedCallsUnread) {
-				t.Fatalf("test1's read error %v; a read that could not close its window says so", err)
-			}
-			acc := p.activeTestErrors.Load()
-			if acc == nil {
-				t.Fatal("premise: the degenerate path closed the window")
-			}
-			acc.addBounded(mockMiss("SEND after test1 was read"), maxPendingMockErrors)
+	// The caller gives the read up: the event that ends it.
+	ctx, giveUp := context.WithCancel(context.Background())
+	giveUp()
+	p.BeginTestErrorCapture()
+	p.errDrainActive.Store(true)
+	p.activeTestErrors.Load().addBounded(mockMiss("POST /t1"), maxPendingMockErrors)
+	got, err := p.GetMockErrors(ctx)
+	if len(got) != 1 || got[0].ActualSummary != "POST /t1" {
+		t.Fatalf("test1 expected [POST /t1], got %+v", got)
+	}
+	if !errors.Is(err, models.ErrUnmatchedCallsUnread) {
+		t.Fatalf("test1's read error %v; a read that could not close its window says so", err)
+	}
+	acc := p.activeTestErrors.Load()
+	if acc == nil {
+		t.Fatal("premise: the degenerate path closed the window")
+	}
+	acc.addBounded(mockMiss("SEND after test1 was read"), maxPendingMockErrors)
 
-			p.errDrainActive.Store(false) // the next open and read close the window normally
-			p.ContinueTestErrorCapture()
-			if got, _ := p.GetMockErrors(context.Background()); len(got) != 1 || got[0].ActualSummary != "SEND after test1 was read" {
-				t.Fatalf("test2 expected [SEND after test1 was read], got %+v", got)
-			}
-		})
+	p.errDrainActive.Store(false) // the next open and read close the window normally
+	p.ContinueTestErrorCapture()
+	if got, _ := p.GetMockErrors(context.Background()); len(got) != 1 || got[0].ActualSummary != "SEND after test1 was read" {
+		t.Fatalf("test2 expected [SEND after test1 was read], got %+v", got)
 	}
 }
 
@@ -230,7 +215,6 @@ func TestCaptureWindow_ContinueCarriesWhatAReadWindowGotLater(t *testing.T) {
 // with. It was dropped with a warning, and a set whose startup made a call
 // no mock answers passed. The next test does not read it again.
 func TestUnderTheSwitchAMissBeforeTheSetsFirstTestIsTheSets(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	core, logs := observer.New(zap.WarnLevel)
 	p := &Proxy{logger: zap.New(core), errChannel: make(chan error, 16)}
 
@@ -273,7 +257,7 @@ func TestUnderTheSwitchAMissBeforeTheSetsFirstTestIsTheSets(t *testing.T) {
 // Mock (a test's window, a re-stage within the set) cuts nothing: what was
 // missed between two tests is the next test's.
 func TestAMissBeforeASetsMocksAreStagedIsNotTheSets(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) { missBeforeASetsMocksAreStagedIsNotTheSets(t, proven) })
 	}
 }
@@ -281,8 +265,7 @@ func TestAMissBeforeASetsMocksAreStagedIsNotTheSets(t *testing.T) {
 // missBeforeASetsMocksAreStagedIsNotTheSets is
 // TestAMissBeforeASetsMocksAreStagedIsNotTheSets with the proven switch set
 // to proven.
-func missBeforeASetsMocksAreStagedIsNotTheSets(t *testing.T, proven string) {
-	t.Setenv(provenswitch.Env, proven)
+func missBeforeASetsMocksAreStagedIsNotTheSets(t *testing.T, _ string) {
 	isolateGlobalSyncMock(t)
 	core, logs := observer.New(zap.WarnLevel)
 	p := New(zap.New(core), fakeDestInfo{}, config.New())
@@ -351,7 +334,6 @@ func missBeforeASetsMocksAreStagedIsNotTheSets(t *testing.T, proven string) {
 // next window opens. None is dropped, and none is left with the test that
 // did not begin.
 func TestAWithdrawnCaptureWindowIsCarriedIntoTheNextTestsWhole(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	core, logs := observer.New(zap.WarnLevel)
 	p := &Proxy{logger: zap.New(core), errChannel: make(chan error, 16), learnTracker: learn.NewTracker()}
 	p.BeginTestErrorCapture()
@@ -403,7 +385,6 @@ func TestAWithdrawnCaptureWindowIsCarriedIntoTheNextTestsWhole(t *testing.T) {
 // agent opens the window before the view); the row drives that order
 // directly, as the store-led order LearnBoundary binds.
 func TestAWithdrawnWindowEndsTheTrackersTestInTheManagersRound(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	own := exactMock("own", 0, models.LifetimePerTest)
 	p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 4), learnTracker: learn.NewTracker()}
 	mm := stagedManager(t, []*models.Mock{own}, nil)
@@ -480,13 +461,8 @@ func kindedMiss(summary, kind string) models.ParserError {
 // marked Late, named under the test its mark names (MadeIn). With the switch
 // off every miss is carried unmarked.
 func TestUnderTheSwitchAMissBetweenTwoTestsIsTheSets(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		t.Run(fmt.Sprintf("switch=%v", on), func(t *testing.T) {
-			if on {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
 			p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 16)}
 
 			p.BeginTestErrorCapture()
@@ -550,20 +526,13 @@ func markedMiss(summary, kind, test string) models.ParserError {
 func TestATestsEndReadNamesAMissMarkedInAnEarlierTest(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		on     bool
 		ctx    context.Context
 		isLate bool
 	}{
-		{"switch on, keploy test's end read", true, models.WithTestEndRead(context.Background(), "t2"), true},
-		{"switch on, a read naming no test", true, context.Background(), false},
-		{"switch off", false, models.WithTestEndRead(context.Background(), "t2"), false},
+		{"switch on, keploy test's end read", models.WithTestEndRead(context.Background(), "t2"), true},
+		{"switch on, a read naming no test", context.Background(), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.on {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
 			p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 16)}
 			p.BeginTestErrorCapture()
 			if got, _ := p.GetMockErrors(models.WithTestEndRead(context.Background(), "t1")); len(got) != 0 {
@@ -601,7 +570,6 @@ func TestATestsEndReadNamesAMissMarkedInAnEarlierTest(t *testing.T) {
 // the set (BeforeSet), never Late, even when the read names another test:
 // the set's start keeps it as the set's.
 func TestASetsFirstReadKeepsAMarkedMissBeforeTheSetNotLate(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 16)}
 	p.pendingMockErrors.addBounded(markedMiss("GET /last-sets-test", models.MissInTest, "t9"), maxPendingMockErrors)
 	p.BeginTestErrorCapture()

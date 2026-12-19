@@ -7,7 +7,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A call's mark says when it holds every recording because the store could
@@ -22,7 +21,6 @@ import (
 // says it could, through the store's mark, a scoped view's and a round
 // snapshot's alike.
 func TestAMarkSaysWhenItHoldsEveryRecording(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	marks := map[string]func(mm *MockManager, tr *learn.Tracker) integrations.CallRound{
 		"the store's mark": func(mm *MockManager, _ *learn.Tracker) integrations.CallRound { return mm.MarkCallRound() },
 		"a scoped view's mark": func(mm *MockManager, _ *learn.Tracker) integrations.CallRound {
@@ -118,7 +116,6 @@ func TestAMarkSaysWhenItHoldsEveryRecording(t *testing.T) {
 // installed with no begin of its own: it reaches the state, so the check
 // above it can fail.
 func TestNoFlowShowsATestsViewWhileTheTrackerHasAnotherTestOpen(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	type step struct {
 		what string
 		do   func(mm *MockManager, tr *learn.Tracker, own map[string]*models.Mock)

@@ -20,7 +20,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/routes"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	agentsvc "go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 )
@@ -486,10 +485,9 @@ func TestStoreMocks_BatchedExactConcurrentHeader(t *testing.T) {
 	}{
 		{"proven on, serves", "1", true, true},
 		{"proven on, does not serve", "1", false, false},
-		{"proven off, serves", "", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+			_ = tc.proven
 			svc := &stagedConcSvc{
 				Agent:  agentsvc.New(zap.NewNop(), nil, nil, nil, nil, config.New()),
 				serves: tc.serves,

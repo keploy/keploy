@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/realdeps"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -36,7 +35,6 @@ func (f realRunInst) RealRun(context.Context) (models.RealRun, error) { return f
 // for a capture loss. A read that fails is said and fails the run too;
 // without the switch or a list nothing is asked.
 func TestReportRealRunSaysWhatKeployCouldNotCapture(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	why := "list the address in mock.real"
 	inc := models.CaptureIncomplete{Class: models.CaptureIncompleteRealName, Destination: "10.0.0.7:443", Why: why, HostsListed: true}
 	rec := func(inst Instrumentation, real ...string) (*observer.ObservedLogs, bool) {
@@ -66,10 +64,6 @@ func TestReportRealRunSaysWhatKeployCouldNotCapture(t *testing.T) {
 	logs, failed = rec(realRunInst{run: models.RealRun{Incomplete: []models.CaptureIncomplete{inc}}})
 	require.Zero(t, logs.Len(), "no list, nothing asked")
 	require.False(t, failed)
-	t.Setenv(provenswitch.Env, "")
-	logs, failed = rec(realRunInst{run: models.RealRun{Incomplete: []models.CaptureIncomplete{inc}}}, "db:5432")
-	require.Zero(t, logs.Len(), "no switch, nothing asked")
-	require.False(t, failed)
 }
 
 // Where a later pass judges each test case (JudgeLossesLater), what keploy
@@ -77,7 +71,6 @@ func TestReportRealRunSaysWhatKeployCouldNotCapture(t *testing.T) {
 // WARN, not an ERROR: the recording is kept, and they are handed over
 // (finish), the failed read as that, not as connections lost.
 func TestReportRealRunJudgedLaterIsAWarn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	judgeLater(t)
 	inc := models.CaptureIncomplete{Class: models.CaptureIncompleteRealName, Destination: "10.0.0.7:443", Why: "list the address in mock.real"}
 	for _, inst := range []realRunInst{{run: models.RealRun{Incomplete: []models.CaptureIncomplete{inc}}}, {err: errors.New("agent gone")}} {
@@ -101,7 +94,6 @@ func TestReportRealRunJudgedLaterIsAWarn(t *testing.T) {
 // failed read fails the recording judged on its own, and is handed, as that,
 // to a later pass, which fails nothing.
 func TestARecordingsEndTakesWhatMockRealFound(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	inc := models.CaptureIncomplete{Class: models.CaptureIncompleteRealName, Destination: "10.0.0.7:443", Why: "list the address in mock.real"}
 	for _, c := range []struct {
 		name string
@@ -171,7 +163,6 @@ func TestTheSessionsEndSaysWhyItIsIncomplete(t *testing.T) {
 // names whole for the report, is never logged whole, at ERROR or, judged
 // later, at WARN. An agent that lists no hosts sends the Why alone.
 func TestReportRealRunNeverLogsAnOlderAgentsOtherName(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	host := "canary7q.tenant.example"
 	why := "a mock.real connection to api.test:443 carried another name: a request with Host " + host + ", which mock.real does not list; keploy ended it (one connection carries one real name: list that name too, or let the client open a connection per name)"
 	inc := models.CaptureIncomplete{Class: models.CaptureIncompleteRealName, Destination: "127.0.0.1:443", Why: why}
@@ -201,7 +192,6 @@ func TestReportRealRunNeverLogsAnOlderAgentsOtherName(t *testing.T) {
 // by its shape and that tag, at ERROR and, judged later, at WARN, whatever
 // form the name takes, and keeps the rest of the next step.
 func TestReportRealRunLogsTheOtherNameByItsShapeAndTag(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	agent := models.NewLogKeySession()
 	for _, host := range []string{"canary7q.tenant.example", "orders-svc", "10-0-0-1.default.pod.cluster.local:443"} {
 		w := agent.LossText().Say("a mock.real connection to api.test:443 carried another name: a request with Host ").Host(host).
@@ -241,7 +231,6 @@ func TestReportRealRunLogsTheOtherNameByItsShapeAndTag(t *testing.T) {
 // (realdeps.ReadName, UnreadableWhy, Tracker.Pending): its why quoted the
 // line, and the line was logged whole.
 func TestReportRealRunNamesNoByteOfALineTheAgentCouldNotRead(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, line := range []string{
 		"VERSION-CONTROL /repo/secret.txt?token=s3cr3tQ7 HTTP/1.1\r\nHost: canary7q.tenant.example\r\n\r\n",
 		"GET http://canary7q.tenant.example/pay?token=s3cr3tQ7 HTTP/1.2\r\nHost: canary7q.tenant.example\r\n\r\n",

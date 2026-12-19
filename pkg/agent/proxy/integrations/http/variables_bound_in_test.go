@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -30,7 +29,6 @@ func boundInOf(t *testing.T, db *varDb, diag *matchDiag, method, rawURL string) 
 // recordings shaped the refusal beside the closest one. A given is the
 // test's own value, bound at no recording, and names none.
 func TestVariables_AVariableMissNamesWhereItsVariablesWereBound(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t.Run("another-value-than-the-run-bound", func(t *testing.T) {
 		h := newHTTP()
 		db := &varDb{perTest: createAndReadBack("ord-rec-1")}
@@ -98,7 +96,6 @@ func TestVarProblemBoundAtAddsEachNameOnce(t *testing.T) {
 // A bind the table refuses beside a binding the check read (the check and
 // the bind disagree, a keploy bug) names where that binding was bound.
 func TestVariables_ABindRefusedBesideABindingItReadNamesWhereThatWasBound(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	first := reusable(at(varMock("mock-1", "POST", "http://store/orders", `{"id":"a-rec"}`, 201, `{}`,
 		models.MockVariables{"first": bindV("a-rec", "body.id")}), 1))

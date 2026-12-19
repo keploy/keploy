@@ -11,7 +11,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -134,13 +133,12 @@ func TestHTTPBackgroundPollInsideTestWindowCountsAgainstNoTest(t *testing.T) {
 	mkHTTP := func(name, method, path, body, resp string, at time.Time) *models.Mock {
 		return r3Mock(name, at, method, path, body, resp)
 	}
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			p := startedDrainProxy(t, 32)
 			if proven == "1" {
 				p.learnTracker = learn.NewTracker()

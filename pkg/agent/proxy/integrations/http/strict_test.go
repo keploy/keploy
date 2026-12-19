@@ -46,7 +46,6 @@ func TestStrictMatchesOnlyARequestToTheRecordedHost(t *testing.T) {
 	a := onHost("on-a", "/v1/items", "a.example")
 	b := onHost("on-b", "/v1/items", "B.example") // the authority is compared case-insensitively
 
-	t.Setenv("KEPLOY_PROVEN", "1")
 	if got, _ := matchOnce(t, context.Background(), getTo("/v1/items", "b.example"), a, b); got == nil || got.Name != "on-b" {
 		t.Fatalf("served %v, want on-b", got)
 	}
@@ -60,18 +59,12 @@ func TestStrictMatchesOnlyARequestToTheRecordedHost(t *testing.T) {
 	if diag.live == nil || diag.live.host != "c.example" {
 		t.Fatalf("the miss does not name where the call went: %+v", diag.live)
 	}
-
-	t.Setenv("KEPLOY_PROVEN", "")
-	if got, _ := matchOnce(t, context.Background(), getTo("/v1/items", "c.example"), a, b); got == nil || got.Name != "on-a" {
-		t.Fatalf("without the switch served %v, want on-a (the host is not compared)", got)
-	}
 }
 
 // A recording that names no container instance (made without the switch, or
 // with the first key format, whose number could swap) is compared by its
 // authority, whatever key it carries.
 func TestStrictComparesALegacyKeyedRecordingByAuthority(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	keyed := func(m *models.Mock, key string) *models.Mock {
 		m.Spec.Metadata = map[string]string{"containerKey": key}
 		return m
@@ -89,7 +82,6 @@ func TestStrictComparesALegacyKeyedRecordingByAuthority(t *testing.T) {
 // The miss report names the destination that differs, and diffs against a
 // recorded request to the live destination when there is one.
 func TestStrictMissReportNamesTheHost(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	other := onHost("elsewhere", "/v1/items", "a.example")
 	got, diag := matchOnce(t, context.Background(), getTo("/v1/items", "c.example"), other)
 	if got != nil {
@@ -124,11 +116,6 @@ func TestStrictDropsTheAutoDynamicPass(t *testing.T) {
 	live := getTo("/users/456", "api.example")
 	live.url.RawQuery = "since=1700000099999"
 
-	t.Setenv("KEPLOY_PROVEN", "")
-	if got, _ := matchOnce(t, context.Background(), live, path); got == nil {
-		t.Fatal("without the switch the auto-dynamic pass did not answer")
-	}
-	t.Setenv("KEPLOY_PROVEN", "1")
 	if got, _ := matchOnce(t, context.Background(), live, path); got != nil {
 		t.Fatalf("under the switch an id-shaped segment was relaxed: served %s", got.Name)
 	}
@@ -138,7 +125,6 @@ func TestStrictDropsTheAutoDynamicPass(t *testing.T) {
 // turns: a call to one host never takes another host's recording, in the
 // strict pass (its pick: each recording's served mark).
 func TestStrictEachHostTakesItsOwnRecordingsInTurn(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	base := time.Unix(1_700_000_000, 0)
 	cm := func(name, host string, ts time.Time) *models.Mock {
 		m := onHost(name, "/counter", host)

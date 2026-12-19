@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/schemanoise"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
@@ -214,25 +215,35 @@ func TestMySQLNoiseAdapter_DetectExecParamDrift(t *testing.T) {
 // drifted is served leniently, rejected under strict, and served again under
 // strict once the drifting path is learned as req_body_noise.
 func TestMatchCommand_ExecStrict(t *testing.T) {
+	const stmtSQL = "SELECT * FROM items WHERE id = ?"
 	logger := zap.NewNop()
 	req := mysql.Request{PacketBundle: execBundle("replay-uuid")}
 
+	withStmt := func(m *models.Mock) *models.Mock {
+		m.Spec.MySQLRequests[0].SetStoredQuery(stmtSQL)
+		return m
+	}
+	stmtDecodeCtx := func() *wire.DecodeContext {
+		dctx := newDecodeCtx()
+		dctx.StmtIDToQuery[0] = stmtSQL
+		return dctx
+	}
 	newDb := func(m *models.Mock) *noiseCapturingDb {
-		return &noiseCapturingDb{fakeMockDb: &fakeMockDb{session: []*models.Mock{m}}}
+		return &noiseCapturingDb{fakeMockDb: &fakeMockDb{session: []*models.Mock{withStmt(m)}}}
 	}
 
 	t.Run("lenient serves the drifted candidate", func(t *testing.T) {
 		db := newDb(execMock("m1", "recorded-uuid"))
-		_, ok, _, err := matchCommand(context.Background(), logger, req, db, newDecodeCtx(), nil, nil)
+		_, ok, _, err := matchCommand(context.Background(), logger, req, db, stmtDecodeCtx(), nil, nil)
 		if err != nil || !ok {
-			t.Fatalf("lenient path must serve the score-based candidate (ok=%v err=%v)", ok, err)
+			t.Fatalf("lenient path must serve the query-exact candidate (ok=%v err=%v)", ok, err)
 		}
 	})
 
 	t.Run("strict rejects unmarked param drift", func(t *testing.T) {
 		db := newDb(execMock("m1", "recorded-uuid"))
 		eng := schemanoise.New(mysqlNoiseAdapter{}, false, true /*strict*/)
-		_, ok, miss, err := matchCommand(context.Background(), logger, req, db, newDecodeCtx(), eng, nil)
+		_, ok, miss, err := matchCommand(context.Background(), logger, req, db, stmtDecodeCtx(), eng, nil)
 		if err == nil && ok {
 			t.Fatal("strict must reject a candidate whose param drifted outside noise")
 		}
@@ -258,7 +269,7 @@ func TestMatchCommand_ExecStrict(t *testing.T) {
 		m.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
 		db := newDb(m)
 		eng := schemanoise.New(mysqlNoiseAdapter{}, false, true /*strict*/)
-		_, ok, _, err := matchCommand(context.Background(), logger, req, db, newDecodeCtx(), eng, nil)
+		_, ok, _, err := matchCommand(context.Background(), logger, req, db, stmtDecodeCtx(), eng, nil)
 		if err != nil || !ok {
 			t.Fatalf("strict must serve a candidate whose only drift is learned noise (ok=%v err=%v)", ok, err)
 		}
@@ -268,7 +279,7 @@ func TestMatchCommand_ExecStrict(t *testing.T) {
 		db := newDb(execMock("m1", "recorded-uuid"))
 		eng := schemanoise.New(mysqlNoiseAdapter{}, false, true /*strict*/)
 		user := map[string][]string{"parameters.0.value": {}}
-		_, ok, _, err := matchCommand(context.Background(), logger, req, db, newDecodeCtx(), eng, user)
+		_, ok, _, err := matchCommand(context.Background(), logger, req, db, stmtDecodeCtx(), eng, user)
 		if err != nil || !ok {
 			t.Fatalf("strict must honour user-configured request-body noise (ok=%v err=%v)", ok, err)
 		}
@@ -279,12 +290,17 @@ func TestMatchCommand_ExecStrict(t *testing.T) {
 // detection on, serving a param-drifted EXECUTE candidate must merge the
 // drifted path onto the mock copy handed to the mock DB.
 func TestMatchCommand_ExecDetectionLearns(t *testing.T) {
+	const stmtSQL = "SELECT * FROM items WHERE id = ?"
 	logger := zap.NewNop()
 	req := mysql.Request{PacketBundle: execBundle("replay-uuid")}
-	db := &noiseCapturingDb{fakeMockDb: &fakeMockDb{session: []*models.Mock{execMock("m1", "recorded-uuid")}}}
+	m := execMock("m1", "recorded-uuid")
+	m.Spec.MySQLRequests[0].SetStoredQuery(stmtSQL)
+	db := &noiseCapturingDb{fakeMockDb: &fakeMockDb{session: []*models.Mock{m}}}
 	eng := schemanoise.New(mysqlNoiseAdapter{}, true /*detection*/, false)
+	dctx := newDecodeCtx()
+	dctx.StmtIDToQuery[0] = stmtSQL
 
-	_, ok, _, err := matchCommand(context.Background(), logger, req, db, newDecodeCtx(), eng, nil)
+	_, ok, _, err := matchCommand(context.Background(), logger, req, db, dctx, eng, nil)
 	if err != nil || !ok {
 		t.Fatalf("detection replay must still serve leniently (ok=%v err=%v)", ok, err)
 	}

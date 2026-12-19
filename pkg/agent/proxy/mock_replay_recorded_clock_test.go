@@ -12,7 +12,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -83,7 +82,6 @@ func recordedHTTPCall(t *testing.T, name string, at time.Duration, clock fakecon
 // shapes (no other recording of its test told its run, or no test listed it),
 // and that endSessions missed outside every test.
 func TestUnderMockReplayANewerRunsRecordedHTTPCallBoundsOnlyItsRunsClock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	sBoot := exactMongo("s-boot", 100*time.Millisecond, models.LifetimePerTest)
 	s1 := exactMongo("s1", time.Second, models.LifetimePerTest)
 	sGap := exactMongo("s-gap", 1500*time.Millisecond, models.LifetimePerTest)

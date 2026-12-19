@@ -11,7 +11,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"go.keploy.io/server/v3/pkg/agent/routes"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -35,7 +34,6 @@ func (s *readsRequestSvc) ReadsTestRequest() bool { return s.reads }
 // that fails say no; and what a filter's answer said is its own, whatever
 // filters and stagings run beside it.
 func TestTheClientSaysARequestReadOnlyFromItsOwnAnswer(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ctx := context.Background()
 	opening := models.MockFilterParams{AfterTime: time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC),
 		TestRequest: &models.TestRequest{Test: "test-1", Parts: []models.TestRequestPart{{Name: "url", Recorded: "/a", Sent: "/a"}}}}
@@ -89,7 +87,6 @@ func TestTheClientSaysARequestReadOnlyFromItsOwnAnswer(t *testing.T) {
 // an answer, and none from an answer that names none, as an agent older than
 // this keploy does not.
 func TestTheClientKeepsTheVersionTheAgentNames(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	own := utils.Version
 	t.Cleanup(func() { utils.Version = own })
 	ctx := context.Background()

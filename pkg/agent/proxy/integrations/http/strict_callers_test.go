@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // The caller fixtures of keploy #4745 (dsmon F17), as S1's acceptance tests:
@@ -63,7 +62,6 @@ func authorizeDb() *mockMemDb {
 // decode-time static list, and returns what each was served ("" for a miss).
 func authorizeCalls(t *testing.T, db *mockMemDb, stateful bool, tokens ...string) []string {
 	t.Helper()
-	t.Setenv("KEPLOY_PROVEN", "1")
 	h := newHTTP()
 	var got []string
 	for _, tok := range tokens {
@@ -142,7 +140,6 @@ func TestStrictARotatedTokenMissesUnlessLearned(t *testing.T) {
 // recorded caller's recordings, while another caller's recording still
 // answers only its own token. (keploy #4745's caller fixtures, above.)
 func TestVariables_ABoundTokenAnswersARotatedCaller(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := authorizeDb()
 	a1, b1, a2 := db.mocks[0], db.mocks[1], db.mocks[2]

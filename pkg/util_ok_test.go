@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -85,24 +84,15 @@ func TestCompareHTTPStream_ProvenSwitchReadsTheStreamToItsEnd(t *testing.T) {
 				return ok, info
 			}
 
-			t.Setenv(provenswitch.Env, "")
-			if ok, _ := compare(tc.same); !ok {
-				t.Fatal("control: the recorded stream does not match without the switch")
-			}
-			if ok, _ := compare(tc.goesOn...); !ok {
-				t.Fatal("control: without the switch the comparison stops at the last recorded frame, as before")
-			}
-
-			t.Setenv(provenswitch.Env, "1")
 			if ok, info := compare(tc.same); !ok {
-				t.Fatalf("KEPLOY_PROVEN=1: the recorded stream did not match: %+v", info)
+				t.Fatalf("recorded stream did not match: %+v", info)
 			}
 			ok, info := compare(tc.goesOn...)
 			if ok {
-				t.Fatal("KEPLOY_PROVEN=1: a stream that went on after its recorded frames matched")
+				t.Fatal("a stream that went on after its recorded frames matched")
 			}
 			if info == nil {
-				t.Fatal("KEPLOY_PROVEN=1: the trailing frame is not named")
+				t.Fatal("the trailing frame is not named")
 			}
 		})
 	}
@@ -115,7 +105,6 @@ func TestCompareHTTPStream_ProvenSwitchReadsTheStreamToItsEnd(t *testing.T) {
 // whatever the app would have sent after it. An event after the recorded
 // frames still is a difference, a comment beside it or not.
 func TestCompareHTTPStream_ProvenSwitchEndsOnATrailingSSEKeepalive(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	expected := models.HTTPResp{StreamBody: frames("data", "a", "b")}
 	compare := func(body string) (bool, *StreamMismatchInfo, error) {
 		ok, _, info, err := CompareHTTPStream(expected, strings.NewReader(body), HTTPStreamConfig{Mode: HTTPStreamModeSSE}, map[string]struct{}{}, zap.NewNop())

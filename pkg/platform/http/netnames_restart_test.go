@@ -16,7 +16,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/netnames"
 	"go.keploy.io/server/v3/pkg/models"
 	kdocker "go.keploy.io/server/v3/pkg/platform/docker"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -169,7 +168,6 @@ func answered(store *netnames.Store, name string) bool {
 // itself, not docker's resolver: a false red, after a restart above all, the
 // stressed-infra case.
 func TestADockerModeAgentHoldsItsNetworkNamesAcrossARestart(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	ag, uri := newNameAgent(t)
 	t.Cleanup(func() { forgetNetworkNames(uri) })
 	docker := &liveNameDocker{}

@@ -3,6 +3,7 @@ package provider
 import (
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -157,45 +158,17 @@ func TestMockSetNameRespectsKeployYml(t *testing.T) {
 	}
 }
 
-// A run-only list committed in keploy.yml survives the flag's empty default;
-// an explicit flag still replaces it.
+// --run-only was removed in the proven-default flip: it must not be registered
+// on keploy mock replay and must be refused as an unknown flag.
 func TestMockRunOnlyFlagRespectsKeployYml(t *testing.T) {
 	t.Cleanup(viper.Reset)
-	for _, tc := range []struct {
-		name  string
-		file  []string
-		flags string
-		want  []string
-	}{
-		{name: "keploy.yml list survives the flag default", file: []string{"TestA", "TestB"}, want: []string{"TestA", "TestB"}},
-		{name: "an explicit flag overrides keploy.yml", file: []string{"TestA"}, flags: "TestC", want: []string{"TestC"}},
-		// A parametrized pytest name carries commas: it is one test.
-		{name: "a name with commas is one test", flags: "test_x[a,b]", want: []string{"test_x[a,b]"}},
-		{name: "neither runs every test", want: []string{}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			viper.Reset()
-			cmd, cfg, c := replayCmd(t)
-			if tc.file != nil {
-				viper.Set("mock.runOnly", tc.file)
-				cfg.Mock.RunOnly = tc.file
-			}
-			if tc.flags != "" {
-				if err := cmd.Flags().Set("run-only", tc.flags); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := c.readMockRunOnly(cmd); err != nil {
-				t.Fatal(err)
-			}
-			if len(cfg.Mock.RunOnly) != len(tc.want) {
-				t.Fatalf("run-only %v, want %v", cfg.Mock.RunOnly, tc.want)
-			}
-			for i := range tc.want {
-				if cfg.Mock.RunOnly[i] != tc.want[i] {
-					t.Fatalf("run-only %v, want %v", cfg.Mock.RunOnly, tc.want)
-				}
-			}
-		})
+	viper.Reset()
+	cmd, _, _ := replayCmd(t)
+	if cmd.Flags().Lookup("run-only") != nil {
+		t.Fatal("--run-only must not be registered on keploy mock replay")
+	}
+	err := cmd.ParseFlags([]string{"--run-only", "TestC"})
+	if err == nil || !strings.Contains(err.Error(), "unknown flag") {
+		t.Fatalf("ParseFlags(--run-only): got %v, want unknown flag error", err)
 	}
 }
