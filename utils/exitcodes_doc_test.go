@@ -1,8 +1,10 @@
 package utils
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -39,23 +41,54 @@ func TestExitCodesDocumented(t *testing.T) {
 	}
 
 	// The assigned inventory is derived from the constant declarations
-	// in exitcodes.go itself, not hand-listed here: a newly assigned
-	// constant that nobody documents fails this test by construction.
+	// in exitcodes.go itself, parsed with go/parser (not regex, which
+	// a trailing comment or explicit type would silently slip past):
+	// a newly assigned constant that nobody documents fails here by
+	// construction, and a declaration form this parser cannot read
+	// as a plain integer literal fails loudly instead of being
+	// skipped. The exact counted total is asserted so a missed
+	// match cannot go green — bump wantExitConstants deliberately
+	// when adding a code.
+	const wantExitConstants = 5
 	assigned := map[int]string{0: "success"}
-	constDecl := regexp.MustCompile(`(?m)^\s*(Exit\w+)\s*=\s*(\d+)\s*$`)
-	src, err := os.ReadFile("exitcodes.go")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "exitcodes.go", nil, 0)
 	if err != nil {
-		t.Fatalf("read exitcodes.go: %v", err)
+		t.Fatalf("parse exitcodes.go: %v", err)
 	}
-	for _, m := range constDecl.FindAllStringSubmatch(string(src), -1) {
-		code, err := strconv.Atoi(m[2])
-		if err != nil {
-			t.Fatalf("parse exit code for %s: %v", m[1], err)
+	parsed := 0
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
 		}
-		assigned[code] = m[1]
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if !strings.HasPrefix(name.Name, "Exit") {
+					continue
+				}
+				if i >= len(vs.Values) {
+					t.Fatalf("exit constant %s has no value to read", name.Name)
+				}
+				lit, ok := vs.Values[i].(*ast.BasicLit)
+				if !ok || lit.Kind != token.INT {
+					t.Fatalf("exit constant %s is not a plain integer literal (%T); teach this test to read it or restore the literal form", name.Name, vs.Values[i])
+				}
+				code, err := strconv.ParseInt(lit.Value, 0, 64)
+				if err != nil {
+					t.Fatalf("parse exit code for %s: %v", name.Name, err)
+				}
+				assigned[int(code)] = name.Name
+				parsed++
+			}
+		}
 	}
-	if len(assigned) < 2 {
-		t.Fatalf("parsed %d assigned exit codes from exitcodes.go, want the full constant set", len(assigned))
+	if parsed != wantExitConstants {
+		t.Fatalf("parsed %d exit constants from exitcodes.go, want exactly %d (bump wantExitConstants deliberately when adding a code)", parsed, wantExitConstants)
 	}
 	for code, name := range assigned {
 		if !documented[code] {
