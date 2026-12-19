@@ -143,7 +143,7 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/python/mysqlclient_mariadb/python-linux.sh"
 
   python_linux_private:
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ${{ inputs.runner }}
     strategy:
       fail-fast: false
