@@ -709,6 +709,21 @@ type PostmanRequest struct {
 	URL    interface{}              `json:"url"`
 }
 
+// UnmarshalJSON decodes a Postman request object or its URL-string shorthand for GET.
+func (r *PostmanRequest) UnmarshalJSON(data []byte) error {
+	if len(data) > 0 && data[0] == '"' {
+		var rawURL string
+		if err := json.Unmarshal(data, &rawURL); err != nil {
+			return err
+		}
+		*r = PostmanRequest{Method: http.MethodGet, URL: rawURL}
+		return nil
+	}
+
+	type requestObject PostmanRequest
+	return json.Unmarshal(data, (*requestObject)(r))
+}
+
 type PostmanRequestBody struct {
 	Mode       string                   `json:"mode"`
 	Raw        string                   `json:"raw"`
