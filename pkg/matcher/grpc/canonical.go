@@ -112,6 +112,18 @@ func canonicalizePair(expected, actual string, keepRepeatedOrder bool, ord canon
 	return canonicalizeWith(expected, keepRepeatedOrder, ord), canonicalizeWith(actual, keepRepeatedOrder, ord)
 }
 
+// canonicalizeSame is canonicalizePair(s, s, keepRepeatedOrder, ord)'s one
+// side, read once: both sides are the same text, so each leaves the same
+// packed lists as written (the maps canonicalizePair compares are equal) and
+// both canonicalize to this string.
+func canonicalizeSame(s string, keepRepeatedOrder bool, ord canonOrder) string {
+	if len(ord.packed) == 0 {
+		return canonicalizeWith(s, keepRepeatedOrder, ord)
+	}
+	ord.leftAsWritten = map[string]bool{}
+	return canonicalizeWith(s, keepRepeatedOrder, ord)
+}
+
 // canonicalizeWith is canonicalize with what a schema tells of order (ord).
 func canonicalizeWith(s string, keepRepeatedOrder bool, ord canonOrder) string {
 	if len(s) > maxCanonBytes {

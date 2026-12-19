@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/k0kubun/pp/v3"
 	"go.keploy.io/server/v3/pkg/envrewrite"
@@ -1220,7 +1221,11 @@ func compareGrpcMessage(
 	actualDecodedData := actMsg.DecodedData
 	var jsonComparisonResult matcher.JSONComparisonResult
 
-	if json.Valid([]byte(expectedDecodedData)) && json.Valid([]byte(actualDecodedData)) {
+	// Read once each, in place: []byte(s) copied the whole message for each
+	// of the four reads (here and in the Debug line below, whose arguments
+	// are built whether or not it logs).
+	expIsJSON, actIsJSON := validJSONText(expectedDecodedData), validJSONText(actualDecodedData)
+	if expIsJSON && actIsJSON {
 		// Their sizes, never the messages: they are the recorded and the
 		// app's answers.
 		logger.Debug("Both gRPC decoded data are valid JSON, using JSON comparison",
@@ -1249,8 +1254,8 @@ func compareGrpcMessage(
 	} else {
 		logger.Debug("At least one gRPC decoded data is not valid JSON, using canonicalization",
 			zap.Int("message_index", msgIdx),
-			zap.Bool("expectedIsJSON", json.Valid([]byte(expectedDecodedData))),
-			zap.Bool("actualIsJSON", json.Valid([]byte(actualDecodedData))))
+			zap.Bool("expectedIsJSON", expIsJSON),
+			zap.Bool("actualIsJSON", actIsJSON))
 
 		// Per-message only. Canonicalizing a whole stream would sort across
 		// message boundaries and let a reordered stream match.
@@ -1266,8 +1271,14 @@ func compareGrpcMessage(
 		// order is ignored. A reorder alone is then said as one.
 		keepOrder := !ignoreOrdering
 		var invalid []string
-		expectedDecodedData, invalid = stripProtoscopeNoise(expectedDecodedData, bodyNoise)
-		actualDecodedData, _ = stripProtoscopeNoise(actualDecodedData, bodyNoise)
+		if expectedDecodedData == actualDecodedData {
+			// The same text strips alike: once, one string for both.
+			expectedDecodedData, invalid = stripProtoscopeNoise(expectedDecodedData, bodyNoise)
+			actualDecodedData = expectedDecodedData
+		} else {
+			expectedDecodedData, invalid = stripProtoscopeNoise(expectedDecodedData, bodyNoise)
+			actualDecodedData, _ = stripProtoscopeNoise(actualDecodedData, bodyNoise)
+		}
 		if warnOnce == nil {
 			warnOnce = firstInvalidNoiseWarning
 		}
@@ -1275,7 +1286,17 @@ func compareGrpcMessage(
 			logger.Warn("these gRPC body noise entries have a pattern that does not compile, so they ignore nothing; fix the pattern",
 				zap.Strings("noise", invalid))
 		}
-		expCanon, actCanon := canonicalizePair(expectedDecodedData, actualDecodedData, keepOrder, ord)
+		var expCanon, actCanon string
+		if expectedDecodedData == actualDecodedData {
+			// Equal texts canonicalize to equal texts (canonicalizePair
+			// is a function of its two inputs): once, and the row's two
+			// sides share the one string, so a passing message holds one
+			// canonical copy, not two.
+			expCanon = canonicalizeSame(expectedDecodedData, keepOrder, ord)
+			actCanon = expCanon
+		} else {
+			expCanon, actCanon = canonicalizePair(expectedDecodedData, actualDecodedData, keepOrder, ord)
+		}
 		decodedDataNormal = expCanon == actCanon
 		if !decodedDataNormal && keepOrder && CanonicalizeTopLevelBlocks(expectedDecodedData) == CanonicalizeTopLevelBlocks(actualDecodedData) {
 			decodedMessage = reorderedRepeatedMessage
@@ -1323,6 +1344,12 @@ func compareGrpcMessage(
 		dataKey:       key("decoded_data"),
 		lengthKey:     key("message_length"),
 	}
+}
+
+// validJSONText is json.Valid on s read in place (json.Valid only reads its
+// input), as pkg/variables reads a JSON tail: []byte(s) copied it whole.
+func validJSONText(s string) bool {
+	return json.Valid(unsafe.Slice(unsafe.StringData(s), len(s)))
 }
 
 // schemaScale orders the schema categories from least to most severe: a
