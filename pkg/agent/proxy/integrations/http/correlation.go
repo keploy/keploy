@@ -150,7 +150,7 @@ func renderCorrelations(served *models.Mock, bindings map[string]string) *models
 		return served
 	}
 	out := served.ShallowCopy()
-	rc := *out.Spec.HTTPResp
+	rc := out.Spec.HTTPResp.Clone()
 	rc.Header = maps.Clone(rc.Header)
 	changed := false
 	for _, c := range out.Spec.Correlations {
@@ -158,7 +158,9 @@ func renderCorrelations(served *models.Mock, bindings map[string]string) *models
 		if !ok || c.RecordedValue == "" || live == "" || live == c.RecordedValue {
 			continue
 		}
-		rc.Body = strings.ReplaceAll(rc.Body, c.RecordedValue, live)
+		rc.VisitBody(func(body string) string {
+			return strings.ReplaceAll(body, c.RecordedValue, live)
+		})
 		for k, v := range rc.Header {
 			rc.Header[k] = strings.ReplaceAll(v, c.RecordedValue, live)
 		}
@@ -167,6 +169,6 @@ func renderCorrelations(served *models.Mock, bindings map[string]string) *models
 	if !changed {
 		return served
 	}
-	out.Spec.HTTPResp = &rc
+	out.Spec.HTTPResp = rc
 	return out
 }

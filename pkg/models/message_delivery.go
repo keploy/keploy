@@ -113,7 +113,7 @@ func isBuiltInMessageDelivery(m *Mock) (isDelivery bool, cacheable bool) {
 			m.Spec.HTTPReq.Header,
 			m.Spec.HTTPReq.Body,
 			m.Spec.HTTPResp.StatusCode,
-			m.Spec.HTTPResp.Body,
+			m.Spec.HTTPResp.BodyText(),
 		), true
 	case HTTP2:
 		if m.Spec.HTTP2Req == nil || m.Spec.HTTP2Resp == nil {

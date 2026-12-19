@@ -2969,7 +2969,7 @@ func expectedBinaryBytes(expectedResp models.HTTPResp) []byte {
 			return buf.Bytes()
 		}
 	}
-	return []byte(expectedResp.Body)
+	return []byte(expectedResp.BodyText())
 }
 
 // extractExpectedSSEQueue is the recorded SSE events an answer is compared
@@ -2982,7 +2982,7 @@ func extractExpectedSSEQueue(expectedResp models.HTTPResp) ([]expectedSSEFrame, 
 	if queue := sseQueueOf(expectedResp.StreamBody); len(queue) > 0 {
 		return queue, nil
 	}
-	return sseQueueOfBody(expectedResp.Body)
+	return sseQueueOfBody(expectedResp.BodyText())
 }
 
 // sseQueueOfBody is a recorded SSE body's events, read as compareSSEStream
@@ -3080,7 +3080,7 @@ func extractExpectedRawQueue(expectedResp models.HTTPResp, canonicalizer func(st
 	if queue := rawQueueOf(expectedResp.StreamBody, canonicalizer, ignoreEmpty); len(queue) > 0 {
 		return queue, nil
 	}
-	return rawQueueOfBody(expectedResp.Body, canonicalizer, ignoreEmpty)
+	return rawQueueOfBody(expectedResp.BodyText(), canonicalizer, ignoreEmpty)
 }
 
 // rawQueueOfBody is a recorded body's lines, read as compareNDJSONStream and
@@ -3338,7 +3338,7 @@ func compareMultipartStream(expectedResp models.HTTPResp, stream io.Reader, boun
 		return false, "", nil, fmt.Errorf("missing multipart boundary for stream comparison")
 	}
 
-	expectedBody := expectedResp.Body
+	expectedBody := expectedResp.BodyText()
 	// The recording is read by its own boundary, the answer by its own: a
 	// multipart writer picks a new boundary for each response (Go's does),
 	// and read by the answer's, the recorded body held no part to compare.

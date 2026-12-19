@@ -104,14 +104,11 @@ func (h HTTPResp) MarshalYAML() (interface{}, error) {
 			// chunked representation — encode the body as a plain string scalar
 			// (yaml.v3 auto-promotes an untagged non-UTF-8 scalar to !!binary).
 			//
-			// Reconstruct the flat body from the chunks when the chunk form was
-			// rejected and Body is empty: StreamBody travels independently of Body
-			// over the transport, so a producer that populated only the chunk form
-			// would otherwise have its entire body silently written as "".
-			body := h.Body
-			if body == "" && len(h.StreamBody) > 0 {
-				body = streamChunksToLegacyBody(h.StreamBody, detectStreamBodyKind(h.Header))
-			}
+			// The fallback body is the response's source: derived from the
+			// frames when it has them (a producer that populated only the chunk
+			// form would otherwise have its body silently written as ""), else
+			// Body.
+			body := h.storedBody()
 			if YAMLBlockScalarUnsafe(body) {
 				// Node.Encode writes it as a block scalar and parses that
 				// back, which fails (YAMLBlockScalarUnsafe): the mock was lost.
@@ -210,6 +207,13 @@ func (h *HTTPResp) UnmarshalYAML(node *yamlLib.Node) error {
 	}
 	h.Body = body
 	h.StreamBody = streamChunks
+	// The flat body is already the frames' (decodeStreamBody): keep it as
+	// their derivation, so the reads that follow do not make it again.
+	h.bodyCache = nil
+	if len(h.StreamBody) > 0 && !h.BodyUndecoded {
+		h.bodyCache = &respBodyCache{}
+		h.bodyCache.put(*h, h.Body)
+	}
 
 	return nil
 }
@@ -775,9 +779,9 @@ func normalizeModelLineEndings(value string) string {
 // getHeaderValueCaseInsensitiveModel looks up a header value by key, ignoring case.
 // Returns "" if the key is not found.
 func getHeaderValueCaseInsensitiveModel(headers map[string]string, key string) string {
-	key = strings.ToLower(strings.TrimSpace(key))
+	key = strings.TrimSpace(key)
 	for k, v := range headers {
-		if strings.ToLower(strings.TrimSpace(k)) == key {
+		if strings.EqualFold(strings.TrimSpace(k), key) {
 			return v
 		}
 	}

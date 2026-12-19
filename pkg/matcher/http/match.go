@@ -184,7 +184,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	// receivedBody is the body as it came, which the test case's assertions,
 	// when they judge it, read (below).
 	var bodySizeResult models.IntResult
-	receivedBody := actualResponse.Body
+	receivedBody := actualResponse.BodyText()
 	if tc.HTTPResp.BodySkipped {
 		actualBodySize := int64(len(actualResponse.EffectiveBodyBytes()))
 		bodySizeMatch := tc.HTTPResp.BodySize == actualBodySize
@@ -212,23 +212,25 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		}
 
 		// Clear actual body so body comparison below runs as empty vs empty
-		actualResponse.Body = ""
+		actualResponse.SetBody("")
 		actualResponse.BodyRaw = nil
 	}
 
+	expBody := tc.HTTPResp.BodyText()
+	actBody := actualResponse.BodyText()
 	undecodedBody := tc.HTTPResp.BodyUndecoded || actualResponse.BodyUndecoded
 	bodyType := models.Plain
 	if undecodedBody {
 		bodyType = models.Binary
-	} else if jsonValid234([]byte(actualResponse.Body)) {
+	} else if jsonValid234([]byte(actBody)) {
 		bodyType = models.JSON
 	}
 
-	expDisplay := tc.HTTPResp.Body
+	expDisplay := expBody
 	if tc.HTTPResp.BodyUndecoded {
 		expDisplay = base64.StdEncoding.EncodeToString(tc.HTTPResp.BodyRaw)
 	}
-	actDisplay := actualResponse.Body
+	actDisplay := actBody
 	if actualResponse.BodyUndecoded {
 		actDisplay = base64.StdEncoding.EncodeToString(actualResponse.BodyRaw)
 	}
@@ -284,7 +286,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	}
 
 	// stores the json body after removing the noise
-	cleanExp, cleanAct := tc.HTTPResp.Body, actualResponse.Body
+	cleanExp, cleanAct := expBody, actBody
 
 	// bodyActuallyCompared distinguishes "the body was compared and passed" from
 	// "the body comparison never ran". `pass` starts true and SEVERAL paths below
@@ -303,8 +305,8 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	// keploy's plain-text "no matching mock" in its place, or with no body at
 	// all. Only a non-JSON body of the recorded kind, with the switch off and
 	// no --compare-all, is still not compared, as before.
-	expectedJSON := jsonValid234([]byte(tc.HTTPResp.Body))
-	kindDiffers := expectedJSON != (bodyType == models.JSON) || (tc.HTTPResp.Body == "") != (actualResponse.Body == "")
+	expectedJSON := jsonValid234([]byte(expBody))
+	kindDiffers := expectedJSON != (bodyType == models.JSON) || (expBody == "") != (actBody == "")
 	compareNonJSON := compareAll || provenswitch.On() || kindDiffers
 
 	var jsonComparisonResult matcherUtils.JSONComparisonResult
@@ -346,7 +348,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 			bodyActuallyCompared = true
 			// A body that is a presigned URL is compared but for its
 			// signature and session token (matcher presigned.go).
-			if tc.HTTPResp.Body != actualResponse.Body && !matcherUtils.SamePresignedSigV4(tc.HTTPResp.Body, actualResponse.Body) {
+			if expBody != actBody && !matcherUtils.SamePresignedSigV4(expBody, actBody) {
 				pass = false
 			}
 		}
@@ -366,7 +368,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	// that field would emit a line per failing case and bury the real failures.
 	// Only the test case's own recorded noise is a claim about THIS response.
 	if !pass && !skipBody && bodyType == models.JSON {
-		matcherUtils.WarnUnmatchableBodyNoise(logger, tc.Name, tcBodyNoise, tc.HTTPResp.Body, actualResponse.Body)
+		matcherUtils.WarnUnmatchableBodyNoise(logger, tc.Name, tcBodyNoise, expBody, actBody)
 	}
 
 	// Test-response header comparison order:
@@ -565,7 +567,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		//   raw bytes differ      -- identical bytes with a differing digest means a
 		//     non-deterministic ETag, which is a real defect and must still fail.
 		if mo.autoHeaderNoise && bodyActuallyCompared &&
-			res.BodyResult[0].Normal && tc.HTTPResp.Body != actualResponse.Body {
+			res.BodyResult[0].Normal && expBody != actBody {
 			for i := range res.HeadersResult {
 				hr := &res.HeadersResult[i]
 				// Presence is still asserted, exactly as the block above does it: a
@@ -600,8 +602,8 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	// the answer no longer has on purpose. One that is a digest of the
 	// recorded body is asserted as that digest of the answer's body; any
 	// other is left as compared above, as written.
-	if mo.recordedBody != nil && *mo.recordedBody != tc.HTTPResp.Body {
-		assertRenderedDigests(res, *mo.recordedBody, actualResponse.Body, headerNoise, logger)
+	if mo.recordedBody != nil && *mo.recordedBody != expBody {
+		assertRenderedDigests(res, *mo.recordedBody, actBody, headerNoise, logger)
 	}
 
 	// Check if there are still any header mismatches after ignoring content-length
@@ -678,8 +680,8 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 			}
 		}
 
-		actRespBodyType := pkg.GuessContentType([]byte(actualResponse.Body))
-		expRespBodyType := pkg.GuessContentType([]byte(tc.HTTPResp.Body))
+		actRespBodyType := pkg.GuessContentType([]byte(actBody))
+		expRespBodyType := pkg.GuessContentType([]byte(expBody))
 
 		if !res.BodyResult[0].Normal {
 			if undecodedBody {
@@ -723,10 +725,10 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 						logDiffs.PushBodyDiff(fmtSprint234(op.OldValue), fmtSprint234(op.Value), bodyNoise)
 					}
 				default: // right now for every other type we would do a simple comparison, till we don't have dedicated logic for other types.
-					if tc.HTTPResp.Body != actualResponse.Body {
+					if expBody != actBody {
 						isBodyMismatch = true
 					}
-					logDiffs.PushBodyDiff(fmtSprint234(tc.HTTPResp.Body), fmtSprint234(actualResponse.Body), bodyNoise)
+					logDiffs.PushBodyDiff(fmtSprint234(expBody), fmtSprint234(actBody), bodyNoise)
 				}
 			}
 		}
@@ -844,9 +846,9 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		// does.
 		judged := actualResponse
 		if tc.HTTPResp.BodySkipped {
-			received := *actualResponse
-			received.Body = receivedBody
-			judged = &received
+			received := actualResponse.Clone()
+			received.SetBody(receivedBody)
+			judged = received
 		}
 		pass, res := AssertionMatch(tc, judged, zap.NewNop())
 		if emitFailureLogs {
@@ -857,7 +859,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 				AssertionMatch(tc, judged, logger)
 			}
 		}
-		res.BodyResult[0].Actual = actualResponse.Body
+		res.BodyResult[0].Actual = actBody
 		return pass, res
 	}
 
@@ -944,8 +946,8 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 		},
 		BodyResult: []models.BodyResult{{
 			Normal:   false,
-			Expected: tc.HTTPResp.Body,
-			Actual:   actualResponse.Body,
+			Expected: tc.HTTPResp.BodyText(),
+			Actual:   actualResponse.BodyText(),
 		}},
 	}
 
@@ -1138,8 +1140,8 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 					zap.Int64("recordedBodySize", tc.HTTPResp.BodySize))
 				continue
 			}
-			expJSON := tc.HTTPResp.Body
-			actJSON := actualResponse.Body
+			expJSON := tc.HTTPResp.BodyText()
+			actJSON := actualResponse.BodyText()
 			if expJSON != actJSON {
 				pass = false
 				logger.Error("json_equal assertion failed", zap.Int("expected_bytes", len(expJSON)), zap.Int("actual_bytes", len(actJSON)))
@@ -1152,7 +1154,7 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 				logUnreadableAssertion(logger, assertionName, value, "a JSON object, as a map or a string")
 				continue
 			}
-			if ok, _ := matcherUtils.JsonContains(actualResponse.Body, expectedMap); !ok {
+			if ok, _ := matcherUtils.JsonContains(actualResponse.BodyText(), expectedMap); !ok {
 				pass = false
 				logger.Error("json_contains assertion failed", zap.Strings("expected_keys", models.FieldShapes(slices.Sorted(maps.Keys(expectedMap)))))
 			}
