@@ -1432,6 +1432,14 @@ type ExactTestAnswerer interface {
 	AnswerAsRecordedAtOpen(test string, names []string) error
 }
 
+// SetMocksReleaser is an optional proxy capability: ReleaseSetMocks drops
+// what the proxy holds of the test set it last served that answers no call
+// once the set is over, which the agent asks for as the next set's mocks begin
+// to arrive (proxy.Proxy.ReleaseSetMocks).
+type SetMocksReleaser interface {
+	ReleaseSetMocks()
+}
+
 // AppClockSetter is an optional proxy capability: SetAppClock hands the
 // proxy how to read the app's clock at a real instant, as the agent's hooks
 // move it (a time-freeze; false where they cannot tell), so that the
