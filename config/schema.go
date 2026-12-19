@@ -145,8 +145,22 @@ func (g *schemaGen) schemaFor(t reflect.Type) (any, error) {
 		}
 		return map[string]any{"type": "array", "items": items}, nil
 	case reflect.Map:
-		if t.Key().Kind() != reflect.String {
-			// Non-string keys cannot appear in YAML mappings the
+		switch t.Key().Kind() {
+		case reflect.String:
+			// String keys validate as object properties below.
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			// Numeric-keyed maps (e.g. replaceWith port maps) reach
+			// validation with stringified keys (see
+			// normalizeYAMLKeys), so their VALUE schema still
+			// applies via additionalProperties.
+			elem, err := g.schemaFor(t.Elem())
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"type": "object", "additionalProperties": elem}, nil
+		default:
+			// Exotic key kinds cannot appear in YAML mappings the
 			// loader accepts here; stay permissive rather than fail.
 			return map[string]any{"type": "object"}, nil
 		}

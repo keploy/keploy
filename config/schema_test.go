@@ -81,4 +81,40 @@ func TestValidateConfigFile(t *testing.T) {
 		p := write(t, ":\n\t- [")
 		assert.Error(t, ValidateConfigFile(p))
 	})
+
+	// Numeric YAML keys decode as map[any]any; validation must
+	// normalize them to strings instead of rejecting the file,
+	// and the port map's value schema (integer) must apply.
+	t.Run("numeric-keyed port map passes", func(t *testing.T) {
+		p := write(t, "test:\n  replaceWith:\n    global:\n      port:\n        8080: 8081\n")
+		assert.NoError(t, ValidateConfigFile(p))
+	})
+
+	t.Run("numeric-keyed port map wrong value type fails", func(t *testing.T) {
+		p := write(t, "test:\n  replaceWith:\n    global:\n      port:\n        8080: soon\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "port")
+	})
+
+	t.Run("stringified key collision errors", func(t *testing.T) {
+		// int 8080 and string "8080" are distinct YAML keys but one
+		// JSON object key: yaml.v3 rejects the duplicate at parse;
+		// had it not, normalizeYAMLKeys' collision guard would.
+		// Either way the file errors — never a silent overwrite.
+		p := write(t, "test:\n  replaceWith:\n    global:\n      port:\n        8080: 8081\n        \"8080\": 8082\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.True(t,
+			strings.Contains(err.Error(), "collide") || strings.Contains(err.Error(), "already defined"),
+			"want a duplicate/collision error, got: %v", err)
+	})
+
+	// The read is bounded like the loader's: an oversize file is
+	// refused, not read into memory.
+	t.Run("oversize file refused", func(t *testing.T) {
+		p := write(t, strings.Repeat("# padding\n", (1<<20)/9+1))
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+	})
 }

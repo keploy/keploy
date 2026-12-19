@@ -679,6 +679,9 @@
       "additionalProperties": false,
       "properties": {
         "port": {
+          "additionalProperties": {
+            "type": "integer"
+          },
           "type": "object"
         },
         "url": {
