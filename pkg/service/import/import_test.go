@@ -14,6 +14,7 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestItemsContainerUnmarshal_DoesNotTreatFoldersAsRequests(t *testing.T) {
@@ -839,7 +840,7 @@ func TestConstructRequest_UrlencodedBodyReachesTheTestcaseEncoded(t *testing.T) 
 		},
 	}
 
-	got := constructRequest(req, nil)
+	got := constructRequest(zap.NewNop(), req, nil)
 
 	assert.Equal(t, "name=A%26B%2BC&email=dev%2Btest%40example.com", got.Body)
 	parsed, err := url.ParseQuery(got.Body)
@@ -911,7 +912,7 @@ func TestConstructRequestResolvesHyphenatedVariableInURLAndCurl(t *testing.T) {
 		URL:    map[string]interface{}{"raw": "{{base-url}}/users"},
 	}
 
-	got := constructRequest(req, map[string]string{"base-url": "https://example.test"})
+	got := constructRequest(zap.NewNop(), req, map[string]string{"base-url": "https://example.test"})
 
 	if got.URL != "https://example.test/users" {
 		t.Fatalf("URL = %q, want %q", got.URL, "https://example.test/users")
@@ -941,7 +942,7 @@ func TestConstructRequest_GraphQLBodyIsKept(t *testing.T) {
 	var req PostmanRequest
 	require.NoError(t, json.Unmarshal([]byte(collection), &req))
 
-	got := constructRequest(&req, nil)
+	got := constructRequest(zap.NewNop(), &req, nil)
 
 	assert.JSONEq(t, `{"query":"query User($id: ID!) { user(id: $id) { name } }","variables":{"id":"42"}}`, got.Body)
 	assert.Equal(t, "application/json", got.Header["Content-Type"])
@@ -960,9 +961,68 @@ func TestConstructRequest_GraphQLBodyWithoutVariables(t *testing.T) {
 		},
 	}
 
-	got := constructRequest(req, nil)
+	got := constructRequest(zap.NewNop(), req, nil)
 
 	assert.JSONEq(t, `{"query":"{ health }"}`, got.Body)
 	assert.Equal(t, "application/graphql+json", got.Header["content-type"])
 	assert.NotContains(t, got.Header, "Content-Type")
+}
+
+func TestConstructRequest_GraphQLPlaceholdersAreSubstituted(t *testing.T) {
+	req := &PostmanRequest{
+		Method: "POST",
+		URL:    "{{baseUrl}}/graphql",
+		Body: PostmanRequestBody{
+			Mode: "graphql",
+			GraphQL: &PostmanGraphQLBody{
+				Query:     "query { user(id: {{userId}}) { name } }",
+				Variables: json.RawMessage(`"{\"id\": {{userId}}, \"org\": \"{{org}}\"}"`),
+			},
+		},
+	}
+	vars := map[string]string{"baseUrl": "https://api.example.test", "userId": "42", "org": "acme"}
+
+	got := constructRequest(zap.NewNop(), req, vars)
+
+	assert.JSONEq(t, `{"query":"query { user(id: 42) { name } }","variables":{"id":42,"org":"acme"}}`, got.Body)
+}
+
+func TestConstructRequest_GraphQLUnresolvedVariablesAreDroppedWithWarning(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	req := &PostmanRequest{
+		Method: "POST",
+		URL:    "https://api.example.test/graphql",
+		Body: PostmanRequestBody{
+			Mode: "graphql",
+			GraphQL: &PostmanGraphQLBody{
+				Query:     "{ me { name } }",
+				Variables: json.RawMessage(`"{\"id\": {{missing}}}"`),
+			},
+		},
+	}
+
+	got := constructRequest(zap.New(core), req, nil)
+
+	assert.JSONEq(t, `{"query":"{ me { name } }"}`, got.Body)
+	assert.Equal(t, 1, logs.Len(), "expected one warning about the dropped variables")
+}
+
+func TestConstructRequest_GraphQLObjectVariables(t *testing.T) {
+	collection := `{
+		"method": "POST",
+		"url": "https://api.example.test/graphql",
+		"body": {
+			"mode": "graphql",
+			"graphql": {
+				"query": "query User($id: ID!) { user(id: $id) { name } }",
+				"variables": {"id": "{{userId}}"}
+			}
+		}
+	}`
+	var req PostmanRequest
+	require.NoError(t, json.Unmarshal([]byte(collection), &req))
+
+	got := constructRequest(zap.NewNop(), &req, map[string]string{"userId": "42"})
+
+	assert.JSONEq(t, `{"query":"query User($id: ID!) { user(id: $id) { name } }","variables":{"id":"42"}}`, got.Body)
 }
