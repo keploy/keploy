@@ -195,6 +195,11 @@ type Record struct {
 	ChannelBindingShim bool   `json:"channelBindingShim" yaml:"channelBindingShim" mapstructure:"channelBindingShim"`
 	MemoryLimit        uint64 `json:"memoryLimit" yaml:"memoryLimit" mapstructure:"memoryLimit"`
 	GlobalPassthrough  bool   `json:"globalPassthrough" yaml:"globalPassthrough" mapstructure:"globalPassthrough"`
+	// SkipTLSTrustEnv is a runtime-only flag set by embedders whose recording
+	// mode performs no TLS MITM (for example, proxyless / passive TLS capture)
+	// so Keploy does not inject MITM CA / trustStore env vars on the app
+	// container.
+	SkipTLSTrustEnv bool `json:"-" yaml:"-" mapstructure:"-"`
 	// DisableHandshakeHold: by default the proxy holds each connection's
 	// handshake until the real destination answers, so a refused or
 	// unreachable dependency fails the application's connect as it would

@@ -552,6 +552,11 @@ type SetupOptions struct {
 	// kernel's count before it listens. Forwarded as --settle-reads.
 	SettleReads       bool
 	GlobalPassthrough bool
+	// SkipTLSTrustEnv omits MITM CA / trust-store environment injection
+	// (JAVA_TOOL_OPTIONS trustStore, SSL_CERT_FILE, REQUESTS_CA_BUNDLE,
+	// CARGO_HTTP_CAINFO, NODE_EXTRA_CA_CERTS) on the app container when the
+	// run performs no TLS MITM (for example, proxyless / passive TLS capture).
+	SkipTLSTrustEnv bool
 	// AllowEgress mirrors config.Test.AllowEgress: what a replay may reach for
 	// real, by the entries models.NormalizeAllowEgress accepts. Forwarded to the
 	// agent as --allow-egress; record ignores it.
@@ -660,6 +665,15 @@ type SetupOptions struct {
 	// environment variables to disk. When non-nil, SetupCompose uses this content
 	// directly instead of reading from a file path extracted from the command.
 	InMemoryCompose []byte
+}
+
+// ShouldSkipTLSTrustEnv reports whether MITM CA / trust-store environment
+// injection should be omitted on the app container for this run.
+// GlobalPassthrough suppresses TLS MITM except when OpportunisticTLSIntercept
+// is enabled (which still intercepts TLS connections and requires the app to
+// trust Keploy's CA).
+func (o SetupOptions) ShouldSkipTLSTrustEnv() bool {
+	return o.SkipTLSTrustEnv || (o.GlobalPassthrough && !o.OpportunisticTLSIntercept)
 }
 
 type RunOptions struct {
