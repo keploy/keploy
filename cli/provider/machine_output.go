@@ -13,9 +13,9 @@ import (
 
 // WantsMachineOutput reports whether a keploy run with this command line
 // (os.Args) writes a document to stdout, as ValidateFlags will decide it
-// (isMachineReadableOutput): --json, or `keploy report` with --format json or
-// junit, on the command line or, without the flag, as report.format in the
-// config file. It is read before cobra parses anything, so that main can
+// (isMachineReadableOutput): --json, `keploy report` with --format json or
+// junit (on the command line or, without the flag, as report.format in the
+// config file), or `keploy config schema`. It is read before cobra parses anything, so that main can
 // build a logger that keeps no log file (log.NewWithoutFile) and a run killed
 // before its flags are checked leaves none behind: the `logs:` line that
 // would name one is PrintLogo's, which a document has no room for.
@@ -74,6 +74,13 @@ func WantsMachineOutput(args []string) bool {
 		}
 		if command == "" && !strings.HasPrefix(a, "-") {
 			command = a
+			continue
+		}
+		if command == "config" && a == "schema" {
+			// `keploy config schema` writes only the JSON document
+			// to stdout; a startup log line there (e.g. the
+			// GOMEMLIMIT notice) would corrupt it.
+			return true
 		}
 	}
 	if jsonOutput {

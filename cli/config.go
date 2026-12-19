@@ -303,7 +303,8 @@ repository and is kept byte-identical to this output by a test.`,
 				return err
 			}
 			if _, err := cmd.OutOrStdout().Write(schema); err != nil {
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: write schema to stdout: %v\n", err)
+				err = fmt.Errorf("write schema to stdout: %w", err)
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
 				return err
 			}
 			return nil
@@ -388,12 +389,12 @@ the directory the same way the other commands read it.`,
 				}
 			}
 			if err := config.ValidateConfigFile(file); err != nil {
-				utils.LogError(logger, err, "config validation failed")
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
 				return err
 			}
 			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "valid: %s\n", file); err != nil {
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: write result to stdout: %v\n", err)
+				err = fmt.Errorf("write result to stdout: %w", err)
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
 				return err
 			}
 			return nil

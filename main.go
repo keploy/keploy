@@ -23,6 +23,7 @@ import (
 	"go.keploy.io/server/v3/cli/provider"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
+	"go.keploy.io/server/v3/pkg/client/app"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/utils"
@@ -271,26 +272,20 @@ func start(ctx context.Context) {
 		}()
 	}
 
-	// Snapshot the compose-temp files that already exist before any
-	// command runs: the deferred cleanup below removes only files
-	// THIS invocation created. Read-only commands (config validate,
-	// report, …) skip cleanup entirely — absence at startup does not
-	// prove ownership when a concurrent process may create one
-	// mid-run — as do they never delete a user's pre-existing
-	// docker-compose-tmp.yaml from the working directory.
-	preExistingComposeTmp := map[string]bool{}
-	for _, pattern := range []string{"docker-compose-tmp.yaml", "docker-compose-tmp-[0-9]*.yaml"} {
-		if matches, err := filepath.Glob(pattern); err == nil {
-			for _, m := range matches {
-				preExistingComposeTmp[m] = true
-			}
+	// Compose-temp cleanup: removes only paths this process
+	// registered at creation time (pkg/client/app.CreatedComposeTmps).
+	// Absence-at-startup snapshots cannot prove ownership against a
+	// concurrent process creating a same-named file mid-run, and
+	// read-only commands register nothing — so both shapes are safe
+	// by construction here.
+	defer func() {
+		if os.Getenv("KEPLOY_INDOCKER") == "true" {
+			return
 		}
-	}
-	// The cleanup defer itself is registered after rootCmd exists
-	// (below), where Cobra resolves the actual command — argv
-	// cannot be read by eye for this (a root flag with a separate
-	// value would be mistaken for the command, as
-	// writesKeployFolder documents).
+		for _, f := range app.CreatedComposeTmps() {
+			_ = utils.DeleteFileIfExists(logger, f)
+		}
+	}()
 	defer utils.Recover(logger)
 
 	// Armed only: the crash-report client starts once the command has read
@@ -310,30 +305,6 @@ func start(ctx context.Context) {
 	svcProvider := provider.NewServiceProvider(logger, conf)
 	cmdConfigurator := provider.NewCmdConfigurator(logger, conf)
 	rootCmd := cli.Root(ctx, logger, svcProvider, cmdConfigurator)
-	// Compose-temp cleanup, decided on the Cobra-resolved command
-	// (see the snapshot above for why read-only commands skip it
-	// entirely and writing commands only remove their own files).
-	skipComposeCleanup := false
-	if found, _, ferr := rootCmd.Find(os.Args[1:]); ferr == nil && found != nil {
-		skipComposeCleanup = readOnlyCommands[found.Name()]
-	}
-	defer func() {
-		if skipComposeCleanup {
-			return
-		}
-		if os.Getenv("KEPLOY_INDOCKER") != "true" {
-			if !preExistingComposeTmp["docker-compose-tmp.yaml"] {
-				_ = utils.DeleteFileIfExists(logger, "docker-compose-tmp.yaml")
-			}
-			if extras, err := filepath.Glob("docker-compose-tmp-[0-9]*.yaml"); err == nil {
-				for _, f := range extras {
-					if !preExistingComposeTmp[f] {
-						_ = utils.DeleteFileIfExists(logger, f)
-					}
-				}
-			}
-		}
-	}()
 	// ExecuteC's command is the one cobra was running when it failed (the
 	// root at worst): a usage error points at its --help, so a flag record
 	// does not have points at `keploy record --help`, where record's flags
@@ -635,24 +606,4 @@ func exitCodeForCmdErr(err error, cmdPath string, w io.Writer) int {
 		return utils.ExitUsageError
 	}
 	return utils.ExitKeployError
-}
-
-// readOnlyCommands never create compose temp files, so the deferred
-// compose cleanup must not run for them at all: absence at startup
-// cannot prove ownership when another process may create a
-// docker-compose-tmp.yaml concurrently.
-var readOnlyCommands = map[string]bool{
-	"config":     true,
-	"validate":   true,
-	"schema":     true,
-	"defaults":   true,
-	"report":     true,
-	"doctor":     true,
-	"diff":       true,
-	"contract":   true,
-	"export":     true,
-	"import":     true,
-	"version":    true,
-	"help":       true,
-	"completion": true,
 }

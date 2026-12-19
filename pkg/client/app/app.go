@@ -396,6 +396,25 @@ func (a *App) modifyDockerRun(_ context.Context) error {
 	return nil
 }
 
+// createdComposeTmps is the set of compose temp files THIS process
+// wrote (SetupCompose below). main's exit cleanup deletes exactly
+// these paths — never a same-named file another process created
+// concurrently, which name-snapshot heuristics cannot tell apart
+// from our own.
+var createdComposeTmps []string
+
+// CreatedComposeTmps returns a copy of the compose temp paths this
+// process has written so far.
+func CreatedComposeTmps() []string {
+	out := make([]string, len(createdComposeTmps))
+	copy(out, createdComposeTmps)
+	return out
+}
+
+func registerComposeTmp(path string) {
+	createdComposeTmps = append(createdComposeTmps, path)
+}
+
 // SetupCompose readies a compose command. ctx is the run's, as for SetupDocker:
 // the before-setup hook does its work under it.
 func (a *App) SetupCompose(ctx context.Context, extraArgs []string) error {
@@ -464,6 +483,8 @@ func (a *App) SetupCompose(ctx context.Context, extraArgs []string) error {
 	err = a.docker.WriteComposeFile(compose, newPath)
 	if err != nil {
 		utils.LogError(a.logger, nil, "failed to write the compose file", zap.String("path", newPath))
+	} else {
+		registerComposeTmp(newPath)
 	}
 	var extraReplacements map[string]string
 	if len(serviceInfo.ExtraFiles) > 0 {
@@ -474,6 +495,7 @@ func (a *App) SetupCompose(ctx context.Context, extraArgs []string) error {
 				utils.LogError(a.logger, err, "failed to write stripped companion compose file", zap.String("path", extraPath))
 				return err
 			}
+			registerComposeTmp(extraPath)
 			extraReplacements[extra.Path] = extraPath
 		}
 	}

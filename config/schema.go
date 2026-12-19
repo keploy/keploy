@@ -213,10 +213,14 @@ func (g *schemaGen) schemaFor(t reflect.Type) (any, error) {
 			// 0x hex, 0o/leading-0 octal, 0b binary (underscores
 			// allowed between digits). The CLI width check remains
 			// the authority; this pattern is the editor/CI shape.
-			pattern := `^(0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|0[0-7_]*|[1-9][0-9_]*)$`
+			// Each branch requires at least one digit after any base
+			// prefix, with separators only between digits — "0x_"
+			// and trailing-underscore spellings the parser rejects
+			// must not pass here either.
+			pattern := `^(0[xX][0-9a-fA-F]+(_[0-9a-fA-F]+)*|0[oO][0-7]+(_[0-7]+)*|0[bB][01]+(_[01]+)*|0(_[0-7]+|[0-7]+(_[0-7]+)*)?|[1-9][0-9]*(_[0-9]+)*)$`
 			switch t.Key().Kind() {
 			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-				pattern = `^-?(0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|0[0-7_]*|[1-9][0-9_]*)$`
+				pattern = `^-?(0[xX][0-9a-fA-F]+(_[0-9a-fA-F]+)*|0[oO][0-7]+(_[0-7]+)*|0[bB][01]+(_[01]+)*|0(_[0-7]+|[0-7]+(_[0-7]+)*)?|[1-9][0-9]*(_[0-9]+)*)$`
 			}
 			return map[string]any{
 				"type":                 "object",
