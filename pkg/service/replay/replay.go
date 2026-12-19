@@ -1124,9 +1124,12 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				r.logger.Warn("failed to write test map", zap.Error(err))
 			}
 		}()
-		if r.config.Selection.ManifestPath != "" {
+		if manifest := r.config.Selection.ManifestPath; manifest != "" {
+			if !filepath.IsAbs(manifest) && r.config.Path != "" {
+				manifest = filepath.Join(r.config.Path, manifest)
+			}
 			endpoints, discoverErr := (testmap.ManifestDiscoverer{
-				File: r.config.Selection.ManifestPath,
+				File: manifest,
 			}).Discover("")
 			if discoverErr != nil {
 				r.logger.Warn("failed to load route manifest", zap.Error(discoverErr))
@@ -4277,6 +4280,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// deferred streaming pass does not run in the recorded order.
 	streamingOutOfOrder := false
 	for _, testCase := range testCases {
+		// Record every case, even ones the selection filter below skips, so the
+		// test map describes the whole suite.
 		if r.testMapEnabled() {
 			r.testMap.Add(testSetID, testCase)
 		}
