@@ -126,9 +126,11 @@ func PairCase(cases []ClientCase, used []bool, live *models.HTTPReq, body bool) 
 	// of any candidate marked RawFormBody, while taking unmarked legacy
 	// candidates as stored). For every other Content-Type, compare raw words.
 	exactForm := body && isExactFormCT(live.Header)
-	liveBody := live.Body
+	// A body kept as its bytes (BodyRaw) is compared by those bytes: its Body
+	// is empty on both sides, which would tie every upload to one URL.
+	liveBody := live.EffectiveBody()
 	if exactForm {
-		liveBody = queryUnescapePrefix(live.Body, pairWordsBytes)
+		liveBody = queryUnescapePrefix(liveBody, pairWordsBytes)
 	}
 	sent := map[string]bool{}
 	pairWordsBody(live, body, liveBody, func(w string) { sent[w] = true })
@@ -137,9 +139,9 @@ func PairCase(cases []ClientCase, used []bool, live *models.HTTPReq, body bool) 
 	var tied []int
 	for _, i := range left {
 		req := cases[i].Req
-		bodyText := req.Body
+		bodyText := req.EffectiveBody()
 		if exactForm && req.RawFormBody {
-			bodyText = queryUnescapePrefix(req.Body, pairWordsBytes)
+			bodyText = queryUnescapePrefix(bodyText, pairWordsBytes)
 		}
 		held := map[string]bool{}
 		pairWordsBody(req, body, bodyText, func(w string) {
@@ -283,7 +285,7 @@ const pairWordsBytes = 64 << 10
 // another run's value holds by chance, pairing the request with a
 // recording that is not its own.
 func pairWords(req *models.HTTPReq, body bool, each func(string)) {
-	pairWordsBody(req, body, req.Body, each)
+	pairWordsBody(req, body, req.EffectiveBody(), each)
 }
 
 func pairWordsBody(req *models.HTTPReq, body bool, bodyText string, each func(string)) {
@@ -379,7 +381,7 @@ func IncomingRequest(name string, rec, live *models.HTTPReq) *models.TestRequest
 	for _, k := range names {
 		add("header."+k, rec.Header[k], live.Header[k])
 	}
-	add("body", rec.Body, live.Body)
+	add("body", rec.EffectiveBody(), live.EffectiveBody())
 	if rec.Binary != "" || live.Binary != "" {
 		add("binary", rec.Binary, live.Binary)
 	}

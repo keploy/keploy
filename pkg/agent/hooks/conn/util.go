@@ -200,6 +200,9 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 
 	var reqBody []byte
 	var reqBodyUndecoded bool
+	// reqWire is the request body as it came, when a Content-Encoding was
+	// decoded from it: what a binary body is kept as (below).
+	var reqWire []byte
 	if req.Body != nil { // Read
 		var err error
 		reqBody, err = io.ReadAll(req.Body)
@@ -211,6 +214,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 
 		if enc := req.Header.Get("Content-Encoding"); enc != "" {
 			var undecoded bool
+			reqWire = reqBody
 			reqBody, undecoded, _, err = pkg.DecodeHTTPBodyReserving(logger, enc, reqBody, MaxTestCaseSize, decodes.reserve())
 			if err != nil {
 				if errors.Is(err, pkg.ErrDecodeRefused) {
@@ -332,6 +336,21 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 			hasBinaryFile = true
 			logger.Debug("Detected binary file in request form data", zap.String("key", fd.Key), zap.Int("files", len(fd.Paths)))
 			break
+		}
+	}
+
+	// A binary request body is kept as its exact bytes, as one whose
+	// Content-Encoding could not be decoded is (pkg.KeepBodyAsBytes): held as
+	// text, a gzip upload was replayed as a different, broken body. Kept the
+	// same way, too: as it came, still encoded when a Content-Encoding was
+	// decoded from it. BodyUndecoded means wire bytes, and the replay sends
+	// them as they are, under that header. A multipart body was emptied into
+	// its form above, so it is never taken for one. The response is left as
+	// it was: see pkg.KeepBodyAsBytes.
+	if !reqBodyUndecoded && pkg.KeepBodyAsBytes(req.Header.Get("Content-Type"), reqBody) {
+		reqBodyUndecoded = true
+		if reqWire != nil {
+			reqBody = reqWire
 		}
 	}
 
