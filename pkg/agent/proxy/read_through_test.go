@@ -596,11 +596,11 @@ func TestEndToEnd_SampledOutRecordToYAMLReloadToColdReplayExactFallback(t *testi
 	}
 }
 
-// TestReadThroughStore_PreservesAllServableMocksOver32MiB verifies that
-// readThroughStore never evicts or refuses servable read-through mocks by byte
-// size (even when total payload exceeds 32 MiB), while readThroughMemo bounds
-// its recomputable anchor cache at maxReadThroughMemoBytes.
-func TestReadThroughStore_PreservesAllServableMocksOver32MiB(t *testing.T) {
+// TestReadThroughStore_BoundsBytesAndEvictsOldestOver32MiB verifies that
+// readThroughStore enforces DefaultReadThroughMaxBytes with FIFO eviction so
+// servable read-through mocks cannot pin unbounded heap, while readThroughMemo
+// also stays bounded at maxReadThroughMemoBytes.
+func TestReadThroughStore_BoundsBytesAndEvictsOldestOver32MiB(t *testing.T) {
 	for _, proven := range []string{"", "1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
 			t.Setenv("KEPLOY_PROVEN", proven)
@@ -621,11 +621,33 @@ func TestReadThroughStore_PreservesAllServableMocksOver32MiB(t *testing.T) {
 
 			mm.SetMocksWithWindow(rts, nil, t0, t0.Add(time.Minute))
 
-			// Every staged read-through mock must remain servable.
-			for i := 0; i < 6; i++ {
+			mm.treesMu.RLock()
+			retainedEntries := len(mm.readThrough.byKey)
+			retainedOrder := len(mm.readThrough.order)
+			retainedBytes := mm.readThrough.bytes
+			mm.treesMu.RUnlock()
+			if retainedBytes > models.DefaultReadThroughMaxBytes {
+				t.Fatalf("readThrough.bytes = %d (> %d = DefaultReadThroughMaxBytes)",
+					retainedBytes, models.DefaultReadThroughMaxBytes)
+			}
+			if retainedEntries != retainedOrder {
+				t.Fatalf("readThrough.byKey len = %d, order len = %d; want equal", retainedEntries, retainedOrder)
+			}
+			if retainedEntries >= len(rts) {
+				t.Fatalf("readThrough.byKey len = %d, want FIFO eviction below %d entries over 32 MiB", retainedEntries, len(rts))
+			}
+
+			// Oldest entries are evicted; the newest entries remain servable.
+			for i := 0; i < 2; i++ {
+				live := mongoFindMock("live", fmt.Sprintf("svc-%d", i), 1, "owner.id", "o", t0)
+				if got, ok := mm.MatchReadThrough(live); ok || got != nil {
+					t.Fatalf("evicted read-through mock rt-%d still matched", i)
+				}
+			}
+			for i := 2; i < 6; i++ {
 				live := mongoFindMock("live", fmt.Sprintf("svc-%d", i), 1, "owner.id", "o", t0)
 				if got, ok := mm.MatchReadThrough(live); !ok || got == nil {
-					t.Fatalf("staged read-through mock rt-%d missed (must never be evicted)", i)
+					t.Fatalf("newest read-through mock rt-%d missed after byte-cap eviction", i)
 				}
 			}
 
@@ -689,13 +711,14 @@ func TestReadThroughMemo_EnforcesMaxBytesCapWithoutDroppingMocks(t *testing.T) {
 		mocks = append(mocks, mk)
 	}
 
-	mm.SetMocksWithWindow(mocks, nil, models.BaseTime, base.Add(time.Hour))
-
-	mm.treesMu.RLock()
-	retainedEntries := len(mm.readThrough.byKey)
-	mm.treesMu.RUnlock()
-	if retainedEntries != totalMocks {
-		t.Fatalf("readThrough.byKey len = %d, want all %d servable mocks preserved", retainedEntries, totalMocks)
+	// Exercise the memo cache directly: it must bound its anchored bytes even
+	// when the full set of mocks cannot fit in the store, without dropping any
+	// key computation.
+	for i, mk := range mocks {
+		key, digest, ok := mm.readThrough.memo.lookupOrCompute(mk)
+		if !ok || key == "" || digest == "" {
+			t.Fatalf("memo lookupOrCompute failed for mock %d", i)
+		}
 	}
 
 	mm.readThrough.memo.mu.Lock()
@@ -711,8 +734,20 @@ func TestReadThroughMemo_EnforcesMaxBytesCapWithoutDroppingMocks(t *testing.T) {
 			memoEntries, totalMocks)
 	}
 
-	// Both oldest (0) and newest (totalMocks-1) must remain servable.
-	for _, idx := range []int{0, totalMocks - 1} {
+	// Stage only the newest mocks that fit the store byte budget and verify the
+	// memo cap never prevented them from being staged and served.
+	const staged = 100 // 100 x 128 KiB = 12.5 MiB < 32 MiB
+	mm.SetMocksWithWindow(mocks[totalMocks-staged:], nil, models.BaseTime, base.Add(time.Hour))
+
+	mm.treesMu.RLock()
+	retainedEntries := len(mm.readThrough.byKey)
+	mm.treesMu.RUnlock()
+	if retainedEntries != staged {
+		t.Fatalf("readThrough.byKey len = %d, want all %d staged mocks preserved", retainedEntries, staged)
+	}
+
+	// Both oldest and newest staged mocks must remain servable.
+	for _, idx := range []int{totalMocks - staged, totalMocks - 1} {
 		live := &models.Mock{
 			Kind: models.HTTP,
 			Spec: models.MockSpec{
@@ -728,5 +763,89 @@ func TestReadThroughMemo_EnforcesMaxBytesCapWithoutDroppingMocks(t *testing.T) {
 		if !ok || served == nil || served.Spec.HTTPResp == nil || len(served.Spec.HTTPResp.Body) < bodyBytes {
 			t.Fatalf("expected entry %d to match cleanly, got ok=%v", idx, ok)
 		}
+	}
+}
+
+// TestReadThroughStore_ConflictDetectionSurvivesEviction proves that a key's
+// response digest is retained (digest-only, outside the byte budget) after
+// byte-cap eviction: re-staging the same key with a different response is
+// still marked conflicted, while a same-digest restage stages normally.
+func TestReadThroughStore_ConflictDetectionSurvivesEviction(t *testing.T) {
+	const (
+		rtCount  = 6
+		bodySize = 7 << 20 // 6 x ~7 MiB > 32 MiB budget forces FIFO evictions
+	)
+	// One shared body keeps the test cheap: mocks differ by request path, so
+	// their canonical keys differ even though the response string is shared.
+	bigBody := strings.Repeat("x", bodySize)
+	base := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	logger := zap.NewNop()
+
+	var s readThroughStore
+	stage := func(mk *models.Mock) string {
+		t.Helper()
+		key, ok := models.ReadThroughKey(mk)
+		if !ok {
+			t.Fatalf("ReadThroughKey failed for %s", mk.Name)
+		}
+		s.upsertKeyWithDigest(mk, key, models.ReadThroughResponseDigest(mk), models.DefaultReadThroughMaxEntries, logger)
+		return key
+	}
+
+	rts := make([]*models.Mock, 0, rtCount)
+	keys := make([]string, 0, rtCount)
+	for i := 0; i < rtCount; i++ {
+		mk := rtTestHTTPMock("", fmt.Sprintf("/v1/evict/%d", i), bigBody, base.Add(time.Duration(i)*time.Millisecond))
+		rts = append(rts, mk)
+		keys = append(keys, stage(mk))
+	}
+
+	evicted := rtCount - len(s.order)
+	if evicted < 2 || len(s.evictedDigest) != evicted {
+		t.Fatalf("retained digests = %d, evicted mocks = %d; want >= 2 and equal", len(s.evictedDigest), evicted)
+	}
+	kDiff, kSame := keys[0], keys[1]
+	for _, k := range []string{kDiff, kSame} {
+		if _, live := s.byKey[k]; live {
+			t.Fatalf("key %s unexpectedly still live after byte-cap eviction", k)
+		}
+		if _, retained := s.evictedDigest[k]; !retained {
+			t.Fatalf("key %s has no retained digest after eviction", k)
+		}
+	}
+
+	// Re-staging an evicted key with a DIFFERENT response must fail closed,
+	// exactly as if the old entry were still resident.
+	diff := rtTestHTTPMock("", "/v1/evict/0", `{"v":"different"}`, base.Add(time.Second))
+	diffKey, ok := models.ReadThroughKey(diff)
+	if !ok || diffKey != kDiff {
+		t.Fatalf("different-response key = (%q, %v), want %q", diffKey, ok, kDiff)
+	}
+	if models.ReadThroughResponseDigest(diff) == models.ReadThroughResponseDigest(rts[0]) {
+		t.Fatal("test fixture: restaged response digest must differ")
+	}
+	stage(diff)
+	if _, poisoned := s.conflicted[kDiff]; !poisoned {
+		t.Fatal("restaged evicted key with a different response was not marked conflicted")
+	}
+	if _, live := s.byKey[kDiff]; live {
+		t.Fatal("conflicting evicted key was stored as a fresh entry")
+	}
+	if _, retained := s.evictedDigest[kDiff]; retained {
+		t.Fatal("conflicted key kept its retained digest")
+	}
+
+	// Re-staging the other evicted key with the SAME response is not a conflict.
+	stage(rts[1])
+	if _, poisoned := s.conflicted[kSame]; poisoned {
+		t.Fatal("same-digest restage after eviction was wrongly marked conflicted")
+	}
+	if got := s.byKey[kSame]; got != rts[1] {
+		t.Fatalf("same-digest restage = %v, want %s staged", got, rts[1].Name)
+	}
+
+	// The digest-only table stays bounded independently of the byte budget.
+	if len(s.evictedDigest) > maxReadThroughRetainedDigests {
+		t.Fatalf("retained digests = %d (> %d)", len(s.evictedDigest), maxReadThroughRetainedDigests)
 	}
 }
