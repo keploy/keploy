@@ -3,6 +3,8 @@ package report
 import (
 	"bufio"
 	"fmt"
+	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -27,6 +29,65 @@ func estimateDuration(tests []models.TestResult) time.Duration {
 // parseTimeString parses time strings in formats like "1.5s", "2m30s", etc.
 func parseTimeString(timeStr string) (time.Duration, error) {
 	return time.ParseDuration(timeStr)
+}
+
+// timedTest is one test's parsed recorded duration, for the
+// slowest-tests ranking in the summary.
+type timedTest struct {
+	name   string
+	status models.TestStatus
+	dur    time.Duration
+}
+
+// slowestTests ranks tests by their recorded TimeTaken — the same
+// source estimateDuration totals a set from — descending, with
+// test-case ID ascending as the tie-break so output is
+// deterministic. It returns the top n (capped at the timed count;
+// n <= 0 yields no top list), the p95 latency over every timed
+// test (nearest-rank), and how many tests carried a parseable
+// TimeTaken. Tests with an empty or unparseable TimeTaken are
+// excluded from both the ranking and the percentile.
+func slowestTests(tests []models.TestResult, n int) (top []timedTest, p95 time.Duration, timed int) {
+	var all []timedTest
+	for _, t := range tests {
+		if t.TimeTaken == "" {
+			continue
+		}
+		d, err := parseTimeString(t.TimeTaken)
+		if err != nil {
+			continue
+		}
+		all = append(all, timedTest{name: t.TestCaseID, status: t.Status, dur: d})
+	}
+	timed = len(all)
+	if timed == 0 {
+		return nil, 0, 0
+	}
+	asc := append([]timedTest(nil), all...)
+	sort.Slice(asc, func(i, j int) bool {
+		if asc[i].dur != asc[j].dur {
+			return asc[i].dur < asc[j].dur
+		}
+		return asc[i].name < asc[j].name
+	})
+	rank := int(math.Ceil(0.95 * float64(timed)))
+	if rank < 1 {
+		rank = 1
+	}
+	p95 = asc[rank-1].dur
+	if n <= 0 {
+		return nil, p95, timed
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].dur != all[j].dur {
+			return all[i].dur > all[j].dur
+		}
+		return all[i].name < all[j].name
+	})
+	if n > len(all) {
+		n = len(all)
+	}
+	return all[:n], p95, timed
 }
 
 func fmtDuration(d time.Duration) string {
