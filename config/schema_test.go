@@ -74,7 +74,7 @@ func TestValidateConfigFile(t *testing.T) {
 		p := write(t, "appName: demo\nbogusKey: 1\n")
 		err := ValidateConfigFile(p)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "bogusKey")
+		assert.Contains(t, strings.ToLower(err.Error()), "boguskey")
 	})
 
 	t.Run("wrong type names the path", func(t *testing.T) {
@@ -157,7 +157,7 @@ func TestValidateConfigFile(t *testing.T) {
 		p := write(t, "incomingProxyPort: 65536\n")
 		err := ValidateConfigFile(p)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "incomingProxyPort")
+		assert.Contains(t, strings.ToLower(err.Error()), "incomingproxyport")
 	})
 
 	t.Run("second YAML document fails", func(t *testing.T) {

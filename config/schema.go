@@ -208,10 +208,15 @@ func (g *schemaGen) schemaFor(t reflect.Type) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			pattern := "^[0-9]+$"
+			// Base-0 spellings, matching the runtime decoder's
+			// strconv.ParseInt/Uint(s, 0, bits) key rules: decimal,
+			// 0x hex, 0o/leading-0 octal, 0b binary (underscores
+			// allowed between digits). The CLI width check remains
+			// the authority; this pattern is the editor/CI shape.
+			pattern := `^(0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|0[0-7_]*|[1-9][0-9_]*)$`
 			switch t.Key().Kind() {
 			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-				pattern = "^-?[0-9]+$"
+				pattern = `^-?(0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|0[0-7_]*|[1-9][0-9_]*)$`
 			}
 			return map[string]any{
 				"type":                 "object",

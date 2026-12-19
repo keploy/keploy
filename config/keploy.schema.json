@@ -747,7 +747,7 @@
             "type": "integer"
           },
           "propertyNames": {
-            "pattern": "^[0-9]+$"
+            "pattern": "^(0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|0[0-7_]*|[1-9][0-9_]*)$"
           },
           "type": "object"
         },

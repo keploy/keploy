@@ -274,7 +274,9 @@ func start(ctx context.Context) {
 	// Snapshot the compose-temp files that already exist before any
 	// command runs: the deferred cleanup below removes only files
 	// THIS invocation created. Read-only commands (config validate,
-	// report, …) must never delete a user's pre-existing
+	// report, …) skip cleanup entirely — absence at startup does not
+	// prove ownership when a concurrent process may create one
+	// mid-run — as do they never delete a user's pre-existing
 	// docker-compose-tmp.yaml from the working directory.
 	preExistingComposeTmp := map[string]bool{}
 	for _, pattern := range []string{"docker-compose-tmp.yaml", "docker-compose-tmp-[0-9]*.yaml"} {
@@ -284,7 +286,11 @@ func start(ctx context.Context) {
 			}
 		}
 	}
+	skipComposeCleanup := readOnlyCommands[firstPositionalArg(os.Args[1:])]
 	defer func() {
+		if skipComposeCleanup {
+			return
+		}
 		if os.Getenv("KEPLOY_INDOCKER") != "true" {
 			if !preExistingComposeTmp["docker-compose-tmp.yaml"] {
 				_ = utils.DeleteFileIfExists(logger, "docker-compose-tmp.yaml")
@@ -618,4 +624,46 @@ func exitCodeForCmdErr(err error, cmdPath string, w io.Writer) int {
 		return utils.ExitUsageError
 	}
 	return utils.ExitKeployError
+}
+
+// readOnlyCommands never create compose temp files, so the deferred
+// compose cleanup must not run for them at all: absence at startup
+// cannot prove ownership when another process may create a
+// docker-compose-tmp.yaml concurrently.
+var readOnlyCommands = map[string]bool{
+	"config":     true,
+	"report":     true,
+	"validate":   true,
+	"doctor":     true,
+	"diff":       true,
+	"contract":   true,
+	"export":     true,
+	"import":     true,
+	"version":    true,
+	"help":       true,
+	"completion": true,
+}
+
+// firstPositionalArg returns the first non-flag argument (the
+// subcommand name), skipping flags and the values of the known
+// string flags that precede it.
+func firstPositionalArg(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+			return ""
+		}
+		if strings.HasPrefix(a, "-") {
+			switch a {
+			case "-c", "--command", "--config-path", "--configPath", "--path":
+				i++ // consume the flag's value
+			}
+			continue
+		}
+		return a
+	}
+	return ""
 }

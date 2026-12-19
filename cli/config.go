@@ -366,6 +366,15 @@ read it.`,
 			}
 			file := target
 			if info, statErr := os.Stat(target); statErr == nil && info.IsDir() {
+				// Resolve symlinks in the positional directory
+				// before Find's lexical Join: stat follows links
+				// (link/.. stats the target's parent) while Join
+				// cleans lexically (link/.. → the working dir) —
+				// without resolution the two disagree on which
+				// directory's config is being validated.
+				if resolved, err := filepath.EvalSymlinks(target); err == nil {
+					target = resolved
+				}
 				file = loader.Find(target)
 				if file == "" {
 					err := fmt.Errorf("no keploy.yml or keploy.yaml found in %s", target)
