@@ -15,7 +15,6 @@ import (
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -702,7 +701,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 		Message:  "grpc-status mismatch",
 	}
 	statusNormal := expectedGrpcStatus == actualGrpcStatus
-	if provenswitch.On() {
+	{
 		// Under the proven switch an answer with no grpc-status is not an OK
 		// answer (provenGrpcStatusMatch).
 		expectedGrpcStatus, actualGrpcStatus = provenGrpcStatusCode(expectedStatusText), provenGrpcStatusCode(actualStatusText)
@@ -713,6 +712,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 				"record the test case again if its recorder lost the status (keploy before v3.6.148 did, for trailers split across CONTINUATION frames)",
 				zap.String("testcase", tc.Name))
 		}
+
 	}
 	result.StatusCode = models.IntResult{
 		Normal:   statusNormal,
@@ -781,7 +781,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 				} else if isMetadataDiffKey(path) {
 					// A custom trailer, or grpc-message.
 					logDiffs.PushHeaderDiff(diff.Expected, diff.Actual, path, headerNoise)
-				} else if strings.HasPrefix(path, "trailers.") && provenswitch.On() {
+				} else if strings.HasPrefix(path, "trailers.") {
 					// Under the proven switch a test that fails on its
 					// grpc-status alone shows it, not an empty diff.
 					logDiffs.PushHeaderDiff(diff.Expected, diff.Actual, path, nil)
@@ -1471,7 +1471,7 @@ func useIndexedKeys(expMsgs, actMsgs []models.GrpcLengthPrefixedMessage) bool {
 // text carries no schema, so a map field's entries are compared in order too,
 // unless the run's protos (local or uploaded for the release) name the field
 // a map (WithUnorderedFields).
-const reorderedRepeatedMessage = "decoded data mismatch: a repeated field's elements came back in another order (test.ignoreOrdering is off, or KEPLOY_PROVEN=1, so they are compared in order); a map field is compared in any order when the run has the service's protos (--proto-file or --proto-dir, or uploaded for the release), which say which fields are maps"
+const reorderedRepeatedMessage = "decoded data mismatch: a repeated field's elements came back in another order (repeated fields are compared in order); a map field is compared in any order when the run has the service's protos (--proto-file or --proto-dir, or uploaded for the release), which say which fields are maps"
 
 // invalidNoiseWarned remembers which invalid gRPC noise entries were already
 // reported, so a global entry is said once, not on every test case.

@@ -20,7 +20,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -1977,7 +1976,7 @@ func (m *MockManager) SetMocksWithWindow(filtered, unfiltered []*models.Mock, st
 // outside the variables' lock (OpenTestWithWindow), which a staging takes
 // after it.
 func (m *MockManager) keepRunOnlyForAnExactStartUp(start time.Time) {
-	if !provenswitch.On() || !start.Equal(models.BaseTime) {
+	if !start.Equal(models.BaseTime) {
 		return
 	}
 	if m.exactView() == nil {
@@ -2213,10 +2212,6 @@ func (m *MockManager) CloseActiveTestWindow() {
 // setMocksWithWindow is SetMocksWithWindow but for the run's (KeepNoRun).
 func (m *MockManager) setMocksWithWindow(filtered, unfiltered []*models.Mock, start, end time.Time) {
 	_ = m.setMocksWithWindowRetainingOptions(filtered, unfiltered, start, end, false, false)
-}
-
-func (m *MockManager) setMocksWithWindowRetaining(filtered, unfiltered []*models.Mock, start, end time.Time, retainUnfiltered bool) bool {
-	return m.setMocksWithWindowRetainingOptions(filtered, unfiltered, start, end, retainUnfiltered, false) == nil
 }
 
 func (m *MockManager) setMocksWithWindowRetainingOptions(filtered, unfiltered []*models.Mock, start, end time.Time, retainUnfiltered, retainStartup bool) error {
@@ -2564,10 +2559,6 @@ func bootPlaced(mk *models.Mock, cutoff time.Time) bool {
 // with the window, and every other staging closes one.
 func (m *MockManager) setMocksWithWindowLocked(filtered, unfiltered, explicitStartup []*models.Mock, start, end time.Time, scope bool) {
 	_ = m.setMocksWithWindowLockedRetainingOptions(filtered, unfiltered, explicitStartup, start, end, scope, false, false)
-}
-
-func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, explicitStartup []*models.Mock, start, end time.Time, scope, retainUnfiltered bool) bool {
-	return m.setMocksWithWindowLockedRetainingOptions(filtered, unfiltered, explicitStartup, start, end, scope, retainUnfiltered, false) == nil
 }
 
 func (m *MockManager) setMocksWithWindowLockedRetainingOptions(filtered, unfiltered, explicitStartup []*models.Mock, start, end time.Time, scope, retainUnfiltered, retainStartup bool) error {
@@ -4044,7 +4035,7 @@ func inRecordedWindow(mk *models.Mock, start, end, gapFrom time.Time, hasGap boo
 	if req.IsZero() || res.IsZero() {
 		return true
 	}
-	if res.Before(req) && !provenswitch.On() {
+	if res.Before(req) && false {
 		return false
 	}
 	if place := models.PlaceOf(mk); !place.Before(start) && !place.After(end) {
@@ -5264,7 +5255,7 @@ func (m *MockManager) SessionMockHitCounts() map[string]uint64 {
 // nothing. A nil per-kind tree means
 // no such mocks were set.
 //
-// Under exact serving (KEPLOY_PROVEN) it answers from what the open view
+// Under exact serving it answers from what the open view
 // shows, as every read does: the open test's own mocks that have not
 // answered, which the view alone serves, then the staged and carry-over
 // mocks the view shows; a staged mock the view hides (another test's) does
@@ -6082,7 +6073,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock) b
 	// Update legacy/global tree first (it keeps its window index right; see
 	// TreeDb.update)
 	updatedGlobal, replaced, replacedKey := globalTree.updateReplacingWithKey(old.TestModeInfo, new.TestModeInfo, new, *old)
-	if updatedGlobal && replaced != nil && provenswitch.On() && m.exactView() != nil {
+	if updatedGlobal && replaced != nil && m.exactView() != nil {
 		// What the staging put in the trees, before this staging's first
 		// filing of a copy of it: the base its retry cycles are served
 		// (keptOverlay.onto).
@@ -7002,7 +6993,7 @@ func (m *MockManager) BackgroundRecordingsIn(call integrations.CallRound, kind m
 		return in.of(kind)
 	}
 	in = in.at(call.Epoch())
-	if call.InTest() && provenswitch.On() && in != nil && len(in.startup) > 0 {
+	if call.InTest() && in != nil && len(in.startup) > 0 {
 		return in.ofLeavingOut(kind, in.startup)
 	}
 	return in.of(kind)
@@ -7373,7 +7364,7 @@ func (m *MockManager) markMockAsUsed(mock models.Mock, g *roundGuard) bool {
 	// What the tier reads of the staging (learnedAfterEndPrepared), prepared
 	// before the door: that takes swapMu, which nothing holding the round
 	// lock takes, and the tier may run holding it.
-	if provenswitch.On() && m.exact.learnEnded.Load() {
+	if m.exact.learnEnded.Load() {
 		m.prepareOutside()
 	}
 	return m.consumeValueAt(mock, false, g, true, m.markUsedTier)
@@ -8435,10 +8426,7 @@ func reqBodyNoiseOf(spec models.MockSpec) map[string][]string {
 // carries: the tree's copy's, as before the proven switch, and under it the
 // caller's (the copy the learn step attached what it learned to).
 func learnedNoiseOf(tree, caller models.MockSpec) map[string][]string {
-	if provenswitch.On() {
-		return caller.ReqBodyNoise
-	}
-	return tree.ReqBodyNoise
+	return caller.ReqBodyNoise
 }
 
 // variablesOf is what a consumed mock's state carries of its variables:
@@ -8446,9 +8434,6 @@ func learnedNoiseOf(tree, caller models.MockSpec) map[string][]string {
 // learn step learned on it (MockSpec.Learned), which record's full round
 // writes onto the recording. Without the switch nothing, as before it.
 func variablesOf(spec models.MockSpec) models.MockVariables {
-	if !provenswitch.On() {
-		return nil
-	}
 	out := spec.Variables.Clone()
 	for name, v := range spec.Learned().Clone() {
 		if out == nil {
@@ -8464,9 +8449,6 @@ func variablesOf(spec models.MockSpec) models.MockVariables {
 // under the proven switch its own, which record's full round writes onto the
 // recording. Without the switch nothing, as before it.
 func clocksOf(spec models.MockSpec) map[string]models.ClockOffset {
-	if !provenswitch.On() {
-		return nil
-	}
 	return maps.Clone(spec.Clocks)
 }
 
@@ -8475,7 +8457,7 @@ func clocksOf(spec models.MockSpec) map[string]models.ClockOffset {
 // (MockSpec.LearnedBinds): under the proven switch only.
 func bindsOf(spec models.MockSpec) map[string]models.MockVariables {
 	binds := spec.LearnedBinds()
-	if !provenswitch.On() || len(binds) == 0 {
+	if len(binds) == 0 {
 		return nil
 	}
 	out := make(map[string]models.MockVariables, len(binds))
@@ -8615,7 +8597,7 @@ func (m *MockManager) recordConsumeLocked(mock models.MockState, staged uint64, 
 	}
 	// Variables/clocks/binds stay proven-switch-gated: that is where record's
 	// full-round learning accumulates them across a reusable recording's pairings.
-	if provenswitch.On() && havePrev {
+	if havePrev {
 		mock.Variables = models.MergeVariables(prev.Variables, mock.Variables)
 		mock.Clocks = models.MergeClocks(prev.Clocks, mock.Clocks)
 		mock.Binds = models.MergeBinds(prev.Binds, mock.Binds)
@@ -8864,7 +8846,7 @@ func (m *MockManager) SetOpenTestAbsentHeaderRules(testID string, propagated, ho
 	hop := normalizeAbsentHeaderMap(hopMinted)
 	minted := normalizeAbsentHeaderKeys(mintedKeys)
 	excused := normalizeExcusedAbsentHeaderNames(excusedNames)
-	tolerate := tolerateAbsentKeys && !provenswitch.On()
+	tolerate := tolerateAbsentKeys && false
 	if testID != "" {
 		m.consumedMu.Lock()
 		delete(m.excusedAbsentNamesByTest, testID)
@@ -8888,14 +8870,7 @@ func (m *MockManager) SetOpenTestAbsentHeaderRules(testID string, propagated, ho
 // Pure read: returns true only when KEPLOY_PROVEN is off, the open test
 // snapshot opted into TolerateAbsentHeaderKeys, and a test window is active.
 func (m *MockManager) TolerateAbsentHeaderKeys() bool {
-	if provenswitch.On() {
-		return false
-	}
-	snap := m.openTestAbsent.Load()
-	if snap == nil || !snap.tolerateAbsentKeys {
-		return false
-	}
-	return m.IsTestWindowActive()
+	return false
 }
 
 var _ integrations.Pass1AbsentTolerator = (*MockManager)(nil)

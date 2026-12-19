@@ -15,7 +15,6 @@ import (
 	"github.com/docker/docker/api/types/events"
 	"github.com/docker/docker/errdefs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -59,10 +58,9 @@ services:
   flaky:
     image: flaky
 `
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-			what := fmt.Sprintf("%s=%q %s", provenswitch.Env, proven, mode)
+			what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", proven, mode)
 			ctx := context.Background()
 			t0 := time.Now().Add(-time.Hour)
 			d := newAbortDocker(t0)
@@ -112,8 +110,7 @@ services:
 // stack for a crash among it, which this run's retry would otherwise wait on
 // for good when that stop never ended. Both KEPLOY_PROVEN modes.
 func TestARunBeginsWithNothingAnEarlierRunKept(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
 		a := newAbortApp(newAbortDocker(time.Now()), "docker compose up --exit-code-from runner", nil)
 		never := make(chan struct{})
 		project := "proj"
@@ -131,11 +128,11 @@ func TestARunBeginsWithNothingAnEarlierRunKept(t *testing.T) {
 		if a.composeApp.halted.Load() != nil || a.composeApp.stopping.Load() || a.composeApp.agentStopping.Load() ||
 			a.composeApp.appKilledAt.Load() != 0 || a.composeApp.project.Load() != nil || a.composeApp.appStartedAt.Load() != 0 ||
 			a.composeApp.depCrash.Load() != nil || a.composeApp.upReturned.Load() != nil || a.composeApp.stackStop.Load() != nil {
-			t.Fatalf("%s=%q: a field an earlier run kept is still set after the run's begin", provenswitch.Env, proven)
+			t.Fatalf("%s=%q: a field an earlier run kept is still set after the run's begin", "KEPLOY_PROVEN", proven)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if !a.composeAwaitsTheStackStop(ctx) {
-			t.Fatalf("%s=%q: the run's retry waits on an earlier run's stop of the stack that never ended", provenswitch.Env, proven)
+			t.Fatalf("%s=%q: the run's retry waits on an earlier run's stop of the stack that never ended", "KEPLOY_PROVEN", proven)
 		}
 		cancel()
 	}
@@ -158,10 +155,9 @@ services:
   flaky:
     image: flaky
 `
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-			what := fmt.Sprintf("%s=%q %s", provenswitch.Env, proven, mode)
+			what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", proven, mode)
 			ctx := context.Background()
 			t0 := time.Now().Add(-time.Hour)
 			d := newAbortDocker(t0)
@@ -213,10 +209,9 @@ services:
   flaky:
     image: flaky
 `
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-			what := fmt.Sprintf("%s=%q %s", provenswitch.Env, proven, mode)
+			what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", proven, mode)
 			for i := 0; i < 20; i++ {
 				ctx := context.Background()
 				t0 := time.Now().Add(-time.Hour)
@@ -288,7 +283,7 @@ services:
   flaky:
     image: flaky
 `
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
 			t.Run("switch="+proven+"/"+string(mode), func(t *testing.T) {
 				t.Setenv("KEPLOY_STUB_UP_CODE", "1")

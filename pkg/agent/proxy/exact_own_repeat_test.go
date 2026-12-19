@@ -16,7 +16,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -75,7 +74,6 @@ func genericCall(t *testing.T, mm integrations.MockMemDb, req string) (string, *
 // the background's: between tests it answers the exchange. Answered by the
 // pool's copy, a test that sent a recorded write twice passed.
 func TestTheBackgroundNeverAnswersAGenericExchangeOneMoreThanTheTestRecorded(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
 	pool := ownRepeatExchange("mock-pool-ping", "PING", "POOL", now)
@@ -123,7 +121,6 @@ func TestTheBackgroundNeverAnswersAGenericExchangeOneMoreThanTheTestRecorded(t *
 // of it stays unspent. Without the view passing the decision on, the pool
 // answered the exchange on such a connection.
 func TestAScopedConnectionKeepsTheBackgroundOffAnExchangeOneMoreThanTheTestRecorded(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
 	pool := ownRepeatExchange("mock-pool-ping", "PING", "POOL", now)
@@ -215,7 +212,6 @@ func httpMissSend(t *testing.T, mm integrations.MockMemDb, raw string) (string, 
 // never recorded is still answered by the worker scope. Answered by the
 // worker scope's copy, a test that made its recorded call twice passed.
 func TestTheWorkerScopeNeverAnswersARequestOneMoreThanTheTestRecorded(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	worker := workerProbe("mock-worker-x", time.Second, "/x", "worker")
 	other := workerProbe("mock-worker-y", 2*time.Second, "/y", "why")
 	own := workerProbe("mock-own-x", 4*time.Second, "/x", "own")
@@ -259,7 +255,6 @@ func TestTheWorkerScopeNeverAnswersARequestOneMoreThanTheTestRecorded(t *testing
 // recorded once, and the worker scope's recording stays unspent: between
 // tests it answers the request.
 func TestALearnedNoiseRequestOneMoreThanTheTestRecordedIsNotTheWorkerScopes(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const recorded = `{"id":"rec","q":1}`
 	noisy := func(m *models.Mock) *models.Mock {
 		m.Spec.HTTPReq.Method = models.Method("POST")
@@ -304,7 +299,6 @@ func TestALearnedNoiseRequestOneMoreThanTheTestRecordedIsNotTheWorkerScopes(t *t
 // the background holds a copy of it. The worker scope's GET /x/2 is never
 // compared with the test's second GET /x.
 func TestARequestOneMoreThanTheTestRecordedIsDiagnosedWithTheBackgroundHidden(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	near := workerProbe("mock-worker-x2", time.Second, "/x/2", "worker")
 	own := workerProbe("mock-own-x", 4*time.Second, "/x", "own")
 	mm := stagedManager(t, nil, []*models.Mock{near, own})
@@ -343,7 +337,6 @@ func TestARequestOneMoreThanTheTestRecordedIsDiagnosedWithTheBackgroundHidden(t 
 // a caught-up Mongo find one more than its test recorded was answered by the
 // worker scope's copy of it.
 func TestASnapshotsCallRoundShowsTheWorkerScopeAsTheMarkDoes(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	worker := workerProbe("mock-worker-x", time.Second, "/x", "worker")
 	own := workerProbe("mock-own-x", 4*time.Second, "/x", "own")
 	for _, tc := range []struct {
@@ -389,7 +382,6 @@ func TestASnapshotsCallRoundShowsTheWorkerScopeAsTheMarkDoes(t *testing.T) {
 // set's start, so test-1 lists nothing. The view is between tests.
 func pairedRepeatRun(t *testing.T, baked bool) (*Proxy, *MockManager) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	start := time.Now().Add(time.Second)
@@ -520,7 +512,6 @@ func TestACallPairedInTheFullRoundOneMoreThanTheTestRecordedMissesInTheConfirmin
 func TestTwoIdenticalRequestsAtOnceOfARequestTheTestRecordedOnceAnswerOnlyOne(t *testing.T) {
 	for _, scope := range []string{"worker", "pool"} {
 		t.Run(scope, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			bg := workerProbe("mock-"+scope+"-x", time.Second, "/x", scope)
 			own := workerProbe("mock-own-x", 4*time.Second, "/x", "own")
 			mm := stagedManager(t, nil, []*models.Mock{bg, own})
@@ -577,7 +568,6 @@ func TestTwoIdenticalRequestsAtOnceOfARequestTheTestRecordedOnceAnswerOnlyOne(t 
 // other misses as one exchange more than the test recorded, and the pool's
 // recording stays unspent.
 func TestTwoIdenticalExchangesAtOnceOfAnExchangeTheTestRecordedOnceAnswerOnlyOne(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
 	pool := ownRepeatExchange("mock-pool-ping", "PING", "POOL", now)
@@ -638,7 +628,6 @@ func TestTwoIdenticalExchangesAtOnceOfAnExchangeTheTestRecordedOnceAnswerOnlyOne
 // reached worker scope (a recording a worker made inside the test's window,
 // in the per-test tier).
 func TestACallDecidedTheTestsOwnIsRefusedTheBackgroundAtEveryDoorAndWalk(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	type staged struct {
 		mm                *MockManager
 		own, pool, worker *models.Mock
@@ -777,7 +766,6 @@ func TestACallDecidedTheTestsOwnIsRefusedTheBackgroundAtEveryDoorAndWalk(t *test
 // background could answer a call one more than the test recorded, or be
 // compared with its miss.
 func TestAScopedViewHeldToACallPassesOnTheOwnCallDecision(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	worker := workerProbe("mock-worker-x", time.Second, "/x", "worker")
 	own := workerProbe("mock-own-x", 4*time.Second, "/x", "own")
 	mm := stagedManager(t, nil, []*models.Mock{worker, own})
@@ -825,7 +813,6 @@ func TestAScopedViewHeldToACallPassesOnTheOwnCallDecision(t *testing.T) {
 // holds a copy of it. The pool's PINGS, close to PING but not it, is never
 // compared with the test's second PING, and still answers its own exchange.
 func TestAnExchangeOneMoreThanTheTestRecordedIsDiagnosedWithTheBackgroundHidden(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
 	near := ownRepeatExchange("mock-pool-pings", "PINGS", "POOL", now)

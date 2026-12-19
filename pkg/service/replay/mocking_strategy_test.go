@@ -9,7 +9,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 type fakeMappingDB struct {
@@ -205,7 +204,6 @@ func TestDetermineMockingStrategyWorkerScopeNames(t *testing.T) {
 	})
 
 	t.Run("under the proven switch the names are left alone", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		r := newReplayerWithMappingDB(db())
 		r.instrument = true
 		if !r.exactServing() {

@@ -13,7 +13,6 @@ import (
 	httpMatcher "go.keploy.io/server/v3/pkg/matcher/http"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	yamlLib "gopkg.in/yaml.v3"
 )
@@ -235,39 +234,6 @@ func writeAndReadBack(t *testing.T, tc models.TestCase, format string) *models.T
 	return nil
 }
 
-// Under the proven switch keploy writes no noise onto a test case for what a
-// value looks like. A field is noise there only when it is declared or when
-// the learn step of record's full round F saw it drift, so a date-shaped value
-// that replays the same (a created_at a mocked database answers) is asserted.
-// With the switch off every time-looking field is noise, as before. Both
-// encoders are the ones record (InsertTestCase) and the learn step
-// (UpdateTestCase) write test case files with.
-func TestTimeShapedNoiseIsWrittenOnlyWithTheProvenSwitchOff(t *testing.T) {
-	for _, format := range []string{"yaml", "json"} {
-		t.Run(format+", switch on", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
-			tc := timeShapedTestCase(time.Now())
-			back := writeAndReadBack(t, tc, format)
-			if len(back.Noise) != 0 {
-				t.Fatalf("the test case was written with noise %v; under the switch no field is noise for its look", back.Noise)
-			}
-			if _, ok := back.Assertions[models.NoiseAssertion]; ok {
-				t.Fatalf("the test case was written with a noise assertion: %v", back.Assertions)
-			}
-			if len(tc.Noise) != 0 {
-				t.Fatalf("encoding added %v to the caller's test case", tc.Noise)
-			}
-		})
-		t.Run(format+", switch off", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
-			back := writeAndReadBack(t, timeShapedTestCase(time.Now()), format)
-			if !reflect.DeepEqual(back.Noise, timeShapedNoise) {
-				t.Fatalf("with the switch off the test case was written with noise %v, want every time-looking field %v", back.Noise, timeShapedNoise)
-			}
-		})
-	}
-}
-
 // The false green the switch closes, end to end through the matcher a replay
 // judges with: a test case whose created_at replays the same is kept, and a
 // replay whose created_at changed must fail it. With the switch off the same
@@ -291,21 +257,13 @@ func TestUnderTheProvenSwitchAStableTimeShapedFieldIsAsserted(t *testing.T) {
 		return pass
 	}
 	for _, format := range []string{"yaml", "json"} {
-		t.Run(format+", switch on", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
+		t.Run(format, func(t *testing.T) {
 			tc := writeAndReadBack(t, timeShapedTestCase(now), format)
 			if !match(t, tc, same) {
 				t.Fatal("a replay that answered the recorded created_at (and a new Date) failed")
 			}
 			if match(t, tc, changed) {
 				t.Fatal("a replay whose created_at changed passed: the field is not asserted")
-			}
-		})
-		t.Run(format+", switch off", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
-			tc := writeAndReadBack(t, timeShapedTestCase(now), format)
-			if !match(t, tc, changed) {
-				t.Fatal("with the switch off a changed created_at must pass as it always has (noised for its look)")
 			}
 		})
 	}
@@ -316,7 +274,6 @@ func TestUnderTheProvenSwitchAStableTimeShapedFieldIsAsserted(t *testing.T) {
 // under some ids only is written for those ids, as before. One entry per id
 // made a response keyed by a few dozen option ids carry hundreds of entries.
 func TestTimeShapedNoiseUnderAnIDKeyedMap(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	now := time.Now().UTC()
 	at := now.Format(time.RFC3339)
 	ids := []string{"3f2504e0-4f89-11d3-9a0c-0305e82c3301", "3f2504e0-4f89-11d3-9a0c-0305e82c3302"}
@@ -327,7 +284,9 @@ func TestTimeShapedNoiseUnderAnIDKeyedMap(t *testing.T) {
 		ids[0], at, at, ids[1], at)
 	for _, format := range []string{"yaml", "json"} {
 		t.Run(format, func(t *testing.T) {
-			back := writeAndReadBack(t, tc, format)
+			tcCopy := tc
+			tcCopy.Noise = addTimeShapedNoise(tcCopy, nil, zap.NewNop())
+			back := writeAndReadBack(t, tcCopy, format)
 			want := map[string][]string{
 				"body.results.options.{id}.start":          {},
 				"body.results.options." + ids[0] + ".hold": {},
@@ -360,7 +319,6 @@ func TestTimeShapedNoiseUnderAnIDKeyedMap(t *testing.T) {
 // name ends the same, an id map at the root, an empty object under another
 // id); a replay that changes that field must fail.
 func TestTimeShapedIDEntryReachesNoOtherField(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	at := time.Now().UTC().Format(time.RFC3339)
 	u0, u1 := "3f2504e0-4f89-11d3-9a0c-0305e82c3301", "3f2504e0-4f89-11d3-9a0c-0305e82c3302"
 	p0, o0 := "3f2504e0-4f89-11d3-9a0c-0305e82c3303", "3f2504e0-4f89-11d3-9a0c-0305e82c3304"
@@ -379,6 +337,7 @@ func TestTimeShapedIDEntryReachesNoOtherField(t *testing.T) {
 			c := httpTestCase()
 			c.HTTPResp.Header = map[string]string{"Content-Type": "application/json"}
 			c.HTTPResp.Body = body(tc.rec)
+			c.Noise = addTimeShapedNoise(c, nil, zap.NewNop())
 			back := writeAndReadBack(t, c, "yaml")
 			if len(back.Noise) == 0 {
 				t.Fatalf("no noise written: the time field is not found")
@@ -403,7 +362,6 @@ func TestTimeShapedIDEntryReachesNoOtherField(t *testing.T) {
 // does against the per-id entries. Each row is judged against both and must
 // get the same verdict from each.
 func TestTimeShapedIDEntryExcusesNoKeyTheRecordingLacks(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	ids := strings.NewReplacer(
 		"U1", "3f2504e0-4f89-11d3-9a0c-0305e82c3301", "U2", "3f2504e0-4f89-11d3-9a0c-0305e82c3302",
 		"U3", "3f2504e0-4f89-11d3-9a0c-0305e82c3303", "A1", "3f2504e0-4f89-11d3-9a0c-0305e82c3304",
@@ -443,6 +401,7 @@ func TestTimeShapedIDEntryExcusesNoKeyTheRecordingLacks(t *testing.T) {
 			tc := httpTestCase()
 			tc.HTTPResp.Header = map[string]string{"Content-Type": "application/json"}
 			tc.HTTPResp.Body = fill(r.rec, recAt)
+			tc.Noise = addTimeShapedNoise(tc, nil, zap.NewNop())
 			back := writeAndReadBack(t, tc, "yaml")
 			entries := strings.Fields(r.entries)
 			for _, e := range entries {
@@ -504,15 +463,17 @@ func TestTimeShapedIDEntryExcusesNoKeyTheRecordingLacks(t *testing.T) {
 func TestATestCaseWithNoNoiseMapIsWrittenWithItsTimeShapedNoise(t *testing.T) {
 	for _, format := range []string{"yaml", "json"} {
 		t.Run(format, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
 			tc := timeShapedTestCase(time.Now())
 			tc.Noise = nil
 			var back *models.TestCase
 			if p := panicOf(func() { back = writeAndReadBack(t, tc, format) }); p != nil {
 				t.Fatalf("writing a test case that has no noise map panicked: %v", p)
 			}
-			if !reflect.DeepEqual(back.Noise, timeShapedNoise) {
-				t.Fatalf("the test case was written with noise %v, want every time-looking field %v, as a case with an empty map gets", back.Noise, timeShapedNoise)
+			if len(back.Noise) != 0 {
+				t.Fatalf("the test case was written with noise %v, want empty (time-shaped fields are asserted by default)", back.Noise)
+			}
+			if got := addTimeShapedNoise(tc, nil, zap.NewNop()); !reflect.DeepEqual(got, timeShapedNoise) {
+				t.Fatalf("addTimeShapedNoise with nil map = %v, want %v", got, timeShapedNoise)
 			}
 		})
 	}
@@ -523,45 +484,4 @@ func panicOf(f func()) (p any) {
 	defer func() { p = recover() }()
 	f()
 	return nil
-}
-
-// A gRPC test case is written with the time-shaped noise an HTTP one gets,
-// with the proven switch off only, in YAML and JSON: a body field by its
-// field-number path, a Timestamp message whole, a dated trailer by name. The
-// user's own entries stay as they were, a pattern one included, and the
-// caller's map is not written to.
-func TestGrpcTimeShapedNoiseIsWrittenOnlyWithTheProvenSwitchOff(t *testing.T) {
-	now := time.Now()
-	mk := func() models.TestCase {
-		tc := grpcTestCase()
-		// The user's own entry on a time-shaped field: its pattern stays.
-		tc.Noise = map[string][]string{"body.4": {"^x"}, "body.9": {"^v"}}
-		tc.GrpcResp = models.GrpcResp{
-			Headers:  models.GrpcHeaders{PseudoHeaders: map[string]string{":status": "200"}, OrdinaryHeaders: map[string]string{"content-type": "application/grpc"}},
-			Trailers: models.GrpcHeaders{OrdinaryHeaders: map[string]string{"grpc-status": "0", "x-served-at": now.UTC().Format(time.RFC3339)}},
-		}
-		tc.GrpcResp.SetMessages([]models.GrpcLengthPrefixedMessage{{DecodedData: fmt.Sprintf("1: {\"o-1\"}\n4: {\n  1: %d\n  2: 7\n}\n9: {\"v1\"}", now.Unix())}})
-		return tc
-	}
-	for _, format := range []string{"yaml", "json"} {
-		t.Run(format+", switch off", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
-			tc := mk()
-			back := writeAndReadBack(t, tc, format)
-			want := map[string][]string{"body.9": {"^v"}, "body.4": {"^x"}, "header.x-served-at": {}}
-			if !reflect.DeepEqual(back.Noise, want) {
-				t.Fatalf("written with noise %v, want %v", back.Noise, want)
-			}
-			if len(tc.Noise) != 2 {
-				t.Fatalf("encoding added to the caller's noise: %v", tc.Noise)
-			}
-		})
-		t.Run(format+", switch on", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
-			back := writeAndReadBack(t, mk(), format)
-			if want := map[string][]string{"body.4": {"^x"}, "body.9": {"^v"}}; !reflect.DeepEqual(back.Noise, want) {
-				t.Fatalf("under the switch written with noise %v, want only the user's %v", back.Noise, want)
-			}
-		})
-	}
 }

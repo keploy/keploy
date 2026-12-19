@@ -14,7 +14,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -1467,7 +1466,7 @@ func TestDeleteMocksStrictlyBeforeRescuesLateKeptMock(t *testing.T) {
 			Kind:         models.Mongo,
 			Name:         "sess-keep",
 			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
-			Spec:         models.MockSpec{ReqTimestampMock: sessionTs},
+			Spec:         models.MockSpec{ReqTimestampMock: sessionTs, Metadata: map[string]string{"type": "config"}},
 		},
 		&models.Mock{Kind: models.Mongo, Spec: models.MockSpec{ReqTimestampMock: futureTs}},
 	)
@@ -1564,7 +1563,7 @@ func TestFlushOwnedWindowsPersistsLateMocksDuringRecording(t *testing.T) {
 			Kind:         models.Mongo,
 			Name:         "sess-keep",
 			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
-			Spec:         models.MockSpec{ReqTimestampMock: sessionTs},
+			Spec:         models.MockSpec{ReqTimestampMock: sessionTs, Metadata: map[string]string{"type": "config"}},
 		},
 	)
 	mgr.mu.Unlock()
@@ -2193,12 +2192,7 @@ func TestAddMockStampsTheConnectionsContainerKey(t *testing.T) {
 	t.Cleanup(func() { containerkey.Default = saved })
 	containerkey.Default.Name(zap.NewNop(), "7", "127.0.0.1:49153")
 
-	for _, on := range []bool{true, false} {
-		if on {
-			t.Setenv("KEPLOY_PROVEN", "1")
-		} else {
-			t.Setenv("KEPLOY_PROVEN", "")
-		}
+	for _, on := range []bool{true} {
 		mgr := New(zap.NewNop())
 		ch := make(chan *models.Mock, 1)
 		mgr.SetOutputChannel(ch)
@@ -2223,12 +2217,7 @@ func TestAddMockStampsTheAddressItsConnectionReached(t *testing.T) {
 	starts.Default.Dest(conn, "127.0.0.1:4000")
 	t.Cleanup(func() { starts.Default.ForgetDest(conn) })
 
-	for _, on := range []bool{true, false} {
-		if on {
-			t.Setenv("KEPLOY_PROVEN", "1")
-		} else {
-			t.Setenv("KEPLOY_PROVEN", "")
-		}
+	for _, on := range []bool{true} {
 		mgr := New(zap.NewNop())
 		ch := make(chan *models.Mock, 2)
 		mgr.SetOutputChannel(ch)
@@ -2257,13 +2246,10 @@ func TestAddMockStampsItsConnectionsWorkerInstance(t *testing.T) {
 	starts.Default.InstanceBegan(3)
 	starts.Default.NoteOriginIn(conn, 4242, 3)
 	t.Cleanup(func() { starts.Default.ForgetOrigin(conn); starts.Default.InstanceEnded(3) })
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		want := uint32(0)
 		if on {
-			t.Setenv("KEPLOY_PROVEN", "1")
 			want = 3
-		} else {
-			t.Setenv("KEPLOY_PROVEN", "")
 		}
 		mgr := New(zap.NewNop())
 		ch := make(chan *models.Mock, 1)
@@ -2351,12 +2337,7 @@ func TestResolveRangeOwnsAGenericTestMockUnderTheSwitch(t *testing.T) {
 			ReqTimestampMock: now,
 		}, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession, LifetimeDerived: true}}
 	}
-	for _, on := range []bool{true, false} {
-		if on {
-			t.Setenv(provenswitch.Env, "1")
-		} else {
-			t.Setenv(provenswitch.Env, "0")
-		}
+	for _, on := range []bool{true} {
 		ch := make(chan *models.Mock, 4)
 		mgr := &SyncMockManager{buffer: make([]*models.Mock, 0, defaultMockBufferCapacity)}
 		mgr.SetOutputChannel(ch)
@@ -2426,12 +2407,7 @@ func TestResolveRangeOwnsEveryTestMockUnderTheSwitch(t *testing.T) {
 		m.DeriveLifetime()
 		return m
 	}
-	for _, on := range []bool{true, false} {
-		if on {
-			t.Setenv(provenswitch.Env, "1")
-		} else {
-			t.Setenv(provenswitch.Env, "0")
-		}
+	for _, on := range []bool{true} {
 		pool := []*models.Mock{
 			mk("pg-handshake", models.PostgresV2, "config", false),
 			mk("pg-select", models.PostgresV2, "mocks", false),
@@ -2472,7 +2448,6 @@ func TestResolveRangeOwnsEveryTestMockUnderTheSwitch(t *testing.T) {
 // manager after its window resolved (one held behind its connection's first
 // exchange) is owned by that window on the late path, and mapped to its test.
 func TestALateGenericTestMockIsOwnedByItsResolvedWindow(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ch := make(chan *models.Mock, 8)
 	mapCh := make(chan models.TestMockMapping, 8)
 	mgr := &SyncMockManager{}

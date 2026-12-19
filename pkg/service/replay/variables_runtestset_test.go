@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.keploy.io/server/v3/pkg/variables"
 	"go.uber.org/zap"
@@ -62,9 +61,8 @@ func createThenRead(t *testing.T, answered string) (*tmplHarness, *prInstr) {
 // its request sends bound in the agent: the read-back's id, as sent. With the
 // switch off nothing is sent.
 func TestRunTestSet_ATestCaseSendsTheAgentTheVariablesItsRequestCarries(t *testing.T) {
-	for _, proven := range []string{"1", "0"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			h, instr := createThenRead(t, "u_live_0002")
 			vi := &varInstr{prInstr: instr, bound: func() ([]models.VariableBinding, error) { return nil, nil }}
 			h.r.instrumentation = vi
@@ -111,7 +109,6 @@ func TestRunTestSet_ATestCaseSendsTheAgentTheVariablesItsRequestCarries(t *testi
 // A capture of a key a dependency call bound must take the value the app sent
 // that dependency: an app that stores one id and answers another fails.
 func TestRunTestSet_ACaptureHoldsTheValueTheAppSentItsDependency(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name   string
 		stored string
@@ -163,7 +160,6 @@ func TestRunTestSet_ACaptureHoldsTheValueTheAppSentItsDependency(t *testing.T) {
 // (INTERNAL_ERR) and fails no test case; so does a keploy that cannot read
 // the agent's variables at all.
 func TestRunTestSet_AnUnreadableBindingLeavesTheSetNotJudged(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h, instr := createThenRead(t, "u_live_0002")
 	h.r.instrumentation = &varInstr{prInstr: instr, bound: func() ([]models.VariableBinding, error) {
 		return nil, errors.New("agent gone")
@@ -204,7 +200,6 @@ func TestRunTestSet_AnUnreadableBindingLeavesTheSetNotJudged(t *testing.T) {
 // passing test cases only, when one failed: the read-back answers another
 // id.
 func TestRunTestSet_AnUncheckedCaptureALaterCycleCheckedLeavesTheSetJudged(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	tmpl := map[string]interface{}{"id": "u_rec_0001"}
 	app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 		mux.HandleFunc("/users", func(w http.ResponseWriter, r *http.Request) {
@@ -246,7 +241,6 @@ func TestRunTestSet_AnUncheckedCaptureALaterCycleCheckedLeavesTheSetJudged(t *te
 
 // Without an agent (a base path) nothing is read and nothing fails.
 func TestRunTestSet_WithoutAnAgentNoVariableIsRead(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h, instr := createThenRead(t, "u_live_0002")
 	vi := &varInstr{prInstr: instr, bound: func() ([]models.VariableBinding, error) { return nil, errors.New("no agent") }}
 	h.r.instrumentation = vi
@@ -265,7 +259,6 @@ func TestRunTestSet_WithoutAnAgentNoVariableIsRead(t *testing.T) {
 // key's, whatever value it was recorded with (two counters both at 1 when
 // recorded are two values).
 func TestRunTestSet_ACaptureIsCheckedOnlyAgainstItsOwnVariable(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name  string
 		bound models.VariableBinding
@@ -296,7 +289,6 @@ func TestRunTestSet_ACaptureIsCheckedOnlyAgainstItsOwnVariable(t *testing.T) {
 // it: a string as written, so an app that stored "100" and answered "1e2" for
 // a string id fails; a number by its value, so 1.50 is the 1.5 it sent.
 func TestRunTestSet_ACaptureIsComparedAsItsPlaceholderTypesIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name, placeholder, answered string
 		tmpl                        interface{}
@@ -337,7 +329,6 @@ func TestRunTestSet_ACaptureIsComparedAsItsPlaceholderTypesIt(t *testing.T) {
 // A set that already failed is not judged when keploy could not check what a
 // test captured: its verdict is not one keploy can vouch for.
 func TestRunTestSet_AFailedSetWithUncheckedCapturesIsNotJudged(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	tmpl := map[string]interface{}{"id": "u_rec_0001"}
 	app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 		mux.HandleFunc("/users", func(w http.ResponseWriter, r *http.Request) {
@@ -365,7 +356,6 @@ func TestRunTestSet_AFailedSetWithUncheckedCapturesIsNotJudged(t *testing.T) {
 // A failed read is said once per set however many of its test cases capture
 // nothing, and the set's reason gives the first test's reason.
 func TestRunTestSet_AFailedReadIsSaidOncePerSet(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	tmpl := map[string]interface{}{"id": "u_rec_0001"}
 	app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 		mux.HandleFunc("/users", func(w http.ResponseWriter, r *http.Request) {
@@ -400,7 +390,6 @@ func TestRunTestSet_AFailedReadIsSaidOncePerSet(t *testing.T) {
 // A gRPC test case's request binds no value (keploy test sends the values of
 // HTTP test cases only, as the learn step's contract says).
 func TestRequestVariables_AGRPCTestCaseGivesNone(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	run := templates.NewRun(nil, map[string]interface{}{"id": "u_rec"}, nil)
 	tc := &models.TestCase{Kind: models.GRPC_EXPORT, Name: "test-1", HTTPReq: models.HTTPReq{URL: "http://h/users/{{string .id}}"}}
 	if got := requestVariables(run, tc); len(got) != 0 {
@@ -426,7 +415,7 @@ func (v *routeVarInstr) UpdateMockParams(ctx context.Context, params models.Mock
 	if err := v.prInstr.UpdateMockParams(ctx, params); err != nil {
 		return err
 	}
-	if provenswitch.On() && params.BeginsTestVariables() {
+	if true && params.BeginsTestVariables() {
 		v.tbl.Start(params.Variables)
 	}
 	return nil
@@ -441,7 +430,6 @@ func (v *routeVarInstr) TestVariables(context.Context) ([]models.VariableBinding
 // bound: that pool call must not forget them. An app that stores one id in
 // its dependency and answers another fails.
 func TestRunTestSet_ThePoolCallKeepsWhatTheTestCaseBound(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	tbl := &variables.Table{}
 	tmpl := map[string]interface{}{"id": "u_rec_0001"}
 	app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
@@ -483,9 +471,9 @@ func TestRunTestSet_TheFullRoundSendsEachTestCasesRequest(t *testing.T) {
 	for _, tc := range []struct {
 		proven string
 		learn  bool
-	}{{"1", true}, {"1", false}, {"0", true}} {
+	}{{"1", true}, {"1", false}} {
 		t.Run("KEPLOY_PROVEN="+tc.proven+",learn="+strconv.FormatBool(tc.learn), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+			_ = tc.proven
 			h, instr := createThenRead(t, "u_live_0002")
 			h.r.config.Test.Learn = tc.learn
 			h.r.instrumentation = &varInstr{prInstr: instr, bound: func() ([]models.VariableBinding, error) { return nil, nil }}

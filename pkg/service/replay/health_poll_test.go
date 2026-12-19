@@ -25,7 +25,11 @@ func newCfg(healthURL string, pollTimeout time.Duration) *config.Config {
 	cfg := &config.Config{}
 	cfg.Test.Delay = 1
 	cfg.Test.HealthURL = healthURL
-	cfg.Test.HealthPollTimeout = pollTimeout
+	if pollTimeout > 0 {
+		defaultHealthPollTimeout = pollTimeout
+	} else {
+		defaultHealthPollTimeout = config.DefaultHealthPollTimeout
+	}
 	return cfg
 }
 

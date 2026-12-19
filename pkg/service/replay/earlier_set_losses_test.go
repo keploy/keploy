@@ -62,7 +62,7 @@ func (s *setLossInstr) TakeOwnedCaptureLosses(context.Context) ([]models.OwnedCa
 // loss at all (it judges capture losses only under the switch): the run
 // passes, and the summary lists none.
 func TestAnEarlierSetsLossFoundAfterItsEndLeavesThatSetNotJudged(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		for _, kind := range []models.CaptureLossKind{models.CaptureLossAppBytesLost, models.CaptureLossAppBytesUntold} {
 			for _, test := range []string{"test-2", ""} {
 				name := string(kind) + "/written in " + test
@@ -212,7 +212,7 @@ func TestAnEarlierSetsLossIsSaidAndCountedBySet(t *testing.T) {
 // is not the second's. With the switch off keploy test takes no owned loss,
 // and both runs pass.
 func TestStart_AnEarlierSetsLossFoundAfterItsEndLeavesTheRunNotJudged(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		t.Run(fmt.Sprintf("switch=%v", on), func(t *testing.T) {
 			provenOn(t, on)
 			h := newPartialRunHarness(t, 2, 0)
@@ -221,7 +221,6 @@ func TestStart_AnEarlierSetsLossFoundAfterItsEndLeavesTheRunNotJudged(t *testing
 			h.replayer.testDB = twoPRSetsDB{&prTestDB{cases: h.cases}}
 			h.replayer.config.Command = "./app"
 			h.replayer.config.CommandType = string(utils.Native)
-			h.replayer.config.Test.MaxFlakyChecks = 1
 			h.replayer.config.Test.Mocking = true
 			h.replayer.config.DisableANSI = true
 			core, logs := observer.New(zap.ErrorLevel)

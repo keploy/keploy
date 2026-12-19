@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -766,14 +765,15 @@ func TestMixedFloat64AndJSONNumber_PreparedAndNoisePath(t *testing.T) {
 		t.Errorf("CountJSONFieldDiffs mixed types = %d, want 0", diffs)
 	}
 
-	// BodyNoiseFromJSONDiff with ignoreOrdering=true and differently spelled equal numbers in object arrays.
+	// BodyNoiseFromJSONDiff with differently spelled equal numbers in object arrays
+	// (order is always enforced, so reordered items report UNSTABLE_ORDER and no noise paths).
 	paths, skips := BodyNoiseFromJSONDiff(
 		`{"items": [{"id": 1}, {"id": 2}]}`,
 		`{"items": [{"id": 2.0}, {"id": 1.0}]}`,
 		nil, true,
 	)
-	if len(paths) != 0 || len(skips) != 0 {
-		t.Errorf("BodyNoiseFromJSONDiff reordered equal object array = (paths=%v, skips=%v), want empty", paths, skips)
+	if len(paths) != 0 || len(skips) != 1 || skips[0].Reason != NoiseSkipUnstableOrder {
+		t.Errorf("BodyNoiseFromJSONDiff reordered equal object array = (paths=%v, skips=%v), want empty paths and UNSTABLE_ORDER", paths, skips)
 	}
 
 	// NormalizeNestedJSONForNoise must preserve large integers > 2^53.
@@ -1113,7 +1113,6 @@ func TestLearnedIDKeyEntryIsExactUnderTheSwitch(t *testing.T) {
 	learned := "Options[]." + u + ".{ID}.T"
 	idx := buildNoiseIndex(map[string][]string{learned: {}}, nil)
 	idx.markTypeStrict(map[string]struct{}{learned: {}})
-	t.Setenv(provenswitch.Env, "1")
 	if _, noisy, strict := idx.matchKind("options[]." + v + "." + u + ".t"); !noisy || !strict {
 		t.Fatalf("the learned field under id keys: noisy=%v typeStrict=%v", noisy, strict)
 	}

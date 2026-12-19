@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -87,7 +86,6 @@ func (s *listEnder) CallViewMoved() bool { return integrations.CallViewMoved(s.M
 // view's places. Before, the report read the answered recordings of the view
 // in force alone, and showed the key the test's recording redacted.
 func TestMySQLAMissReadInATestsViewIsShownByItsAnsweredPlacesAfterTheTestEnds(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name         string
 		ahead, moves bool
@@ -172,7 +170,6 @@ func debugText(logs *observer.ObservedLogs) string {
 // a command held after T1 ended was taken as held in the view in force, its
 // view never moved: the miss and a debug line showed the key as sent.
 func TestMySQLAMissMovedOntoTheViewInForceByARefusedConsumeIsRedactedWhole(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name string
 		hold bool
@@ -235,7 +232,6 @@ func TestMySQLAMissMovedOntoTheViewInForceByARefusedConsumeIsRedactedWhole(t *te
 // it by the places of T1's answered recording: the key redacted, the org as
 // sent.
 func TestMySQLAMissReadingTheViewInForceIsRedactedWholeWhereverItMoved(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name         string
 		toT2, inList bool

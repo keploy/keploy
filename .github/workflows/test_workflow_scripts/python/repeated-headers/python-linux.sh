@@ -273,10 +273,6 @@ run_format() {
         stop_after=0
         format="${format}_${mode}"
     fi
-    if [ "$mode" = proven ]; then
-        proven_env=(KEPLOY_PROVEN=1)
-        format="${format}_${mode}"
-    fi
     if [ "$mode" = vhost ]; then
         upstream_host=auth.internal
         format="${format}_${mode}"
@@ -468,8 +464,6 @@ else
     echo "json pass skipped: a binary does not support --storage-format"
 fi
 echo "PASS: repeated headers replay on their recorded lines"
-run_format yaml proven || exit 1
-echo "PASS: under KEPLOY_PROVEN=1 the HTTP upstream on :${UPSTREAM_PORT} records, and replays as HTTP from a mock recorded inside its test"
 run_format yaml vhost || exit 1
 echo "PASS: the HTTP upstream on :${UPSTREAM_PORT}, called with a Host that names no port, replays as HTTP by the address keploy record stamped on its mock"
 run_format yaml lag || exit 1

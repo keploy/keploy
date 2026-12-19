@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -110,14 +109,14 @@ func TestSendError_NeverDropsAMiss(t *testing.T) {
 // eitherSwitch runs f with the proven switch on and with it off: a miss is
 // reported to its test alike either way.
 func eitherSwitch(t *testing.T, f func(t *testing.T)) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		name := "switch off"
 		v := ""
 		if on {
 			name, v = "switch on", "1"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, v)
+			_ = v
 			f(t)
 		})
 	}

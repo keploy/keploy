@@ -34,13 +34,8 @@ func (p envRewriteProbe) MockOutgoing(ctx context.Context, _ net.Conn, _ *models
 // ctx, and clears them on the next session without rewrites, in both
 // KEPLOY_PROVEN modes.
 func TestProxyMockCarriesEnvRewritesToParserCtx(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	for _, on := range []bool{true} {
 		t.Run(fmt.Sprintf("proven=%v", on), func(t *testing.T) {
-			if on {
-				t.Setenv("KEPLOY_PROVEN", "1")
-			} else {
-				t.Setenv("KEPLOY_PROVEN", "")
-			}
 			upstream := keepAliveHTTPUpstream(t)
 			cfg := config.New()
 			cfg.Agent.Mode = models.MODE_TEST

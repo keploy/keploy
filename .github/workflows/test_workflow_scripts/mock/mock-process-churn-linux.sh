@@ -105,7 +105,7 @@ answered() {
 
 if half on; then
 echo "== record under the proven switch: one call, $CHURN short-lived processes, another call =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" mock record -c "bash churn.sh" --name churn-proven --disable-tele > rec-proven.log 2>&1
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" mock record -c "bash churn.sh" --name churn-proven --disable-tele > rec-proven.log 2>&1
 rc=$?
 verify_ran 1 rec-proven.log || FAIL=1
 [ "$rc" = 0 ] || fail "record under the switch: keploy exited $rc, want 0"
@@ -116,41 +116,17 @@ for p in before-churn after-churn; do
 done
 
 : > dep.log
-echo "== replay under the proven switch: refused by this build, nothing run =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" mock replay -c "bash churn.sh" --name churn-proven --disable-tele > rep-proven.log 2>&1
-rc=$?
-[ "$rc" = 1 ] || fail "replay under the switch: keploy exited $rc, want this build's refusal (1)"
-grep -q "needs a keploy build that judges each test" rep-proven.log ||
-  fail "replay under the switch: keploy did not say it needs a build that judges each test"
-grep -q "before-churn" rep-proven.log && fail "replay under the switch: the refused replay ran the command"
-[ -s dep.log ] && fail "replay under the switch: the refused replay reached the dependency: $(tr '\n' ' ' < dep.log)"
-
-fi
-
-if half off; then
-echo "== record without the switch: the same =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= "$RECORD_BIN" mock record -c "bash churn.sh" --name churn --disable-tele > rec.log 2>&1
-rc=$?
-[ "$rc" = 0 ] || fail "record: keploy exited $rc, want 0"
-answered rec.log record
-for p in before-churn after-churn; do
-  sudo grep -q "url: /$p\$" keploy/churn/mocks.yaml 2>/dev/null ||
-    fail "record: the call to /$p was not recorded"
-done
-
-: > dep.log
-echo "== replay without the switch: the same command, the dependency up and logging =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= "$REPLAY_BIN" mock replay -c "bash churn.sh" --name churn --disable-tele > rep.log 2>&1
+echo "== replay: answers from recorded mocks without reaching the dependency =="
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" mock replay -c "bash churn.sh" --name churn-proven --disable-tele > rep-proven.log 2>&1
 rc=$?
 [ "$rc" = 0 ] || fail "replay: keploy exited $rc, want 0"
-answered rep.log replay
-if [ -s dep.log ]; then
-  fail "replay: these calls went to the real dependency instead of a mock: $(tr '\n' ' ' < dep.log)"
-fi
+answered rep-proven.log replay
+[ -s dep.log ] && fail "replay: reached the live dependency: $(tr '\n' ' ' < dep.log)"
+
 fi
 
 if [ "$FAIL" -ne 0 ]; then
-  for l in rec-proven rep-proven rec rep; do
+  for l in rec-proven rep-proven; do
     [ -f "$l.log" ] || continue
     echo "--- the last 40 lines of $l.log ---"
     tail -n 40 "$l.log"

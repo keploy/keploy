@@ -24,6 +24,7 @@ func Test(ctx context.Context, logger *zap.Logger, _ *config.Config, serviceFact
 			return cmdConfigurator.Validate(ctx, cmd)
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			replaySvc.EnsureS12ServingDefault()
 			// A failure before the replay starts arms a non-zero exit and
 			// returns nil, as the replay's own do (Replayer.Start): it is
 			// logged already, and a returned error would have cobra print

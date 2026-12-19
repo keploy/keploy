@@ -88,7 +88,7 @@ check_race() {
 # ---------------------------------------------------------------------------
 # 1. The recording: KEPLOY_PROVEN=1, no --sync.
 # ---------------------------------------------------------------------------
-KEPLOY_PROVEN=1 "$RECORD_BIN" record -c "./http-pokeapi" --generateGithubActions=false > record_logs.txt 2>&1 &
+"$RECORD_BIN" record -c "./http-pokeapi" --generateGithubActions=false > record_logs.txt 2>&1 &
 record_pid=$!
 
 # The first answered request is a test like the others; until the app is up
@@ -121,7 +121,7 @@ shopt -u nullglob
 [ ${#sets[@]} -eq 1 ] || fail "want one recorded test set, got ${#sets[@]}" record_logs.txt
 set_dir=${sets[0]}
 mappings="$set_dir/mappings.yaml"
-[ -f "$mappings" ] || fail "a recording made without --sync under KEPLOY_PROVEN=1 wrote no $mappings" record_logs.txt
+[ -f "$mappings" ] || fail "a recording made without --sync under wrote no $mappings" record_logs.txt
 grep -q "Saved the test-mock mappings derived from the test windows" record_logs.txt ||
     fail "keploy record did not say it saved the mappings derived from the test windows" record_logs.txt
 
@@ -180,12 +180,12 @@ cp ./keploy.yml ./unmapped-run/keploy.yml
 
 rm -rf ./keploy/reports
 test_rc=0
-KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "./http-pokeapi" --delay 7 --generateGithubActions=false > test_logs.txt 2>&1 || test_rc=$?
+"$REPLAY_BIN" test -c "./http-pokeapi" --delay 7 --generateGithubActions=false > test_logs.txt 2>&1 || test_rc=$?
 check_race test_logs.txt
 "$REPLAY_BIN" report --format json > ndjson.txt 2> ndjson_err.txt || true
 if [ "$test_rc" -ne 0 ] || ! jq -es 'length > 0 and all(.status == "PASSED")' ndjson.txt > /dev/null; then
     jq -s 'map({test_case_id, status, dependencies_checked})' ndjson.txt
-    fail "under KEPLOY_PROVEN=1 the recording must replay green (exit $test_rc)" test_logs.txt
+    fail "under the recording must replay green (exit $test_rc)" test_logs.txt
 fi
 for id in "${location_tests[@]}"; do
     if ! ID="$id" jq -es 'map(select(.test_case_id == env.ID)) | length == 1 and all(.dependencies_checked == true)' ndjson.txt > /dev/null; then
@@ -193,7 +193,7 @@ for id in "${location_tests[@]}"; do
         fail "$id owns its recorded call, so its dependencies must be checked: the recorded mapping is not in force" test_logs.txt
     fi
 done
-echo "✓ under KEPLOY_PROVEN=1 the recording replays green, each test against the calls it owns"
+echo "✓ under the recording replays green, each test against the calls it owns"
 
 # ---------------------------------------------------------------------------
 # 3. A removed call: /api/locations answers the recorded locations without
@@ -221,7 +221,7 @@ mv "$step3_bak" "$req"
 
 rm -rf ./keploy/reports
 removed_rc=0
-KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "./http-pokeapi-nocall" --delay 7 --generateGithubActions=false > removed_logs.txt 2>&1 || removed_rc=$?
+"$REPLAY_BIN" test -c "./http-pokeapi-nocall" --delay 7 --generateGithubActions=false > removed_logs.txt 2>&1 || removed_rc=$?
 check_race removed_logs.txt
 "$REPLAY_BIN" report --format json > ndjson_removed.txt 2> ndjson_removed_err.txt || true
 [ "$removed_rc" -ne 0 ] || fail "a test that no longer makes its recorded call must fail the run under KEPLOY_PROVEN=1" removed_logs.txt
@@ -241,7 +241,7 @@ for tc in "$set_dir"/tests/*.yaml; do
         [ "$status" = PASSED ] || fail "$id still makes its calls and is $status; want PASSED" removed_logs.txt
     fi
 done
-echo "✓ under KEPLOY_PROVEN=1 a test that no longer makes its recorded call fails with it named unconsumed, and nothing else does"
+echo "✓ under a test that no longer makes its recorded call fails with it named unconsumed, and nothing else does"
 
 # ---------------------------------------------------------------------------
 # 4. A recording without mappings.yaml (made before S3, or without the
@@ -253,12 +253,12 @@ echo "✓ under KEPLOY_PROVEN=1 a test that no longer makes its recorded call fa
 # with its dependencies checked against the call it owns; and the replay
 # creates no mappings.yaml: only record writes it.
 unmapped_rc=0
-KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "./http-pokeapi" --path ./unmapped-run --delay 7 --generateGithubActions=false > unmapped_logs.txt 2>&1 || unmapped_rc=$?
+"$REPLAY_BIN" test -c "./http-pokeapi" --path ./unmapped-run --delay 7 --generateGithubActions=false > unmapped_logs.txt 2>&1 || unmapped_rc=$?
 check_race unmapped_logs.txt
 "$REPLAY_BIN" report --format json --path ./unmapped-run > ndjson_unmapped.txt 2> ndjson_unmapped_err.txt || true
 if [ "$unmapped_rc" -ne 0 ] || ! jq -es 'length > 0 and all(.status == "PASSED")' ndjson_unmapped.txt > /dev/null; then
     jq -s 'map({test_case_id, status, dependencies_checked})' ndjson_unmapped.txt
-    fail "under KEPLOY_PROVEN=1 a set without mappings.yaml must replay green, each test owning the calls of its own window (exit $unmapped_rc)" unmapped_logs.txt
+    fail "under a set without mappings.yaml must replay green, each test owning the calls of its own window (exit $unmapped_rc)" unmapped_logs.txt
 fi
 for id in "${location_tests[@]}"; do
     if ! ID="$id" jq -es 'map(select(.test_case_id == env.ID)) | length == 1 and all(.dependencies_checked == true)' ndjson_unmapped.txt > /dev/null; then
@@ -271,8 +271,8 @@ grep -q "owns the calls recorded inside its own window" unmapped_logs.txt ||
 shopt -s nullglob
 created=( ./unmapped-run/keploy/test-set-*/mappings.yaml )
 shopt -u nullglob
-[ ${#created[@]} -eq 0 ] || fail "under KEPLOY_PROVEN=1 the replay created ${created[*]}; only record writes mappings.yaml" "${created[@]}"
-echo "✓ under KEPLOY_PROVEN=1 a set without mappings.yaml owns what its test windows held, replays green, and the replay writes no mappings.yaml"
+[ ${#created[@]} -eq 0 ] || fail "under the replay created ${created[*]}; only record writes mappings.yaml" "${created[@]}"
+echo "✓ under a set without mappings.yaml owns what its test windows held, replays green, and the replay writes no mappings.yaml"
 
 # ---------------------------------------------------------------------------
 # 5. A connection pool warmed at startup.

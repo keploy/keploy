@@ -494,14 +494,14 @@ check_no_race "E3b"
 # ---------------------------------------------------------------------------
 # E4: Replay E1's set under KEPLOY_PROVEN=1
 # ---------------------------------------------------------------------------
-echo "== E4: replay E1's set with KEPLOY_PROVEN=1 =="
+echo "== E4: replay E1's set with =="
 mkdir -p "$WORK/e4" && cd "$WORK/e4" || exit 1
 rm -rf keploy keploy.yml
 cp -a "$WORK/e1/keploy" ./keploy
 rm -rf keploy/reports
 
 before="$(newest_run)"
-bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" test \
+bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test \
     -c "$APP_BASE_CMD" --delay 3 --api-timeout 10 \
     --generateGithubActions=false --disable-tele >e4-replay.log 2>&1 </dev/null
 E4_RC=$?
@@ -511,7 +511,7 @@ if [ "$(newest_run)" = "$before" ] || [ ! -f "$(REPORT)" ]; then
     fail "E4: keploy test wrote no report (rc=$E4_RC)"
     tail -40 e4-replay.log
 elif [ "$E4_RC" -ne 0 ] || [ "$(set_status)" != PASSED ] || [ "$(set_success)" != 2 ] || [ "$(set_failure)" != 0 ]; then
-    fail "E4: KEPLOY_PROVEN=1 replay failed (rc=$E4_RC, status=$(set_status), success=$(set_success), failure=$(set_failure))"
+    fail "E4: replay failed (rc=$E4_RC, status=$(set_status), success=$(set_success), failure=$(set_failure))"
     tail -40 e4-replay.log
 elif grep -q 'FATAL:' e4-replay.log; then
     fail "E4: app logged FATAL under KEPLOY_PROVEN=1"
@@ -647,13 +647,13 @@ else
 fi
 check_no_race "E8"
 
-echo "== E8b: replay E8's set with KEPLOY_PROVEN=1 =="
+echo "== E8b: replay E8's set with =="
 mkdir -p "$WORK/e8-proven" && cd "$WORK/e8-proven" || exit 1
 rm -rf keploy keploy.yml
 cp -a "$WORK/e8/keploy" ./keploy
 rm -rf keploy/reports
 before="$(newest_run)"
-bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" test \
+bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test \
     -c "$APP_BASE_CMD" --delay 3 --api-timeout 10 \
     --generateGithubActions=false --disable-tele >e8-proven-replay.log 2>&1 </dev/null
 E8B_RC=$?
@@ -666,12 +666,12 @@ elif [ "$(newest_run)" = "$before" ] || [ ! -f "$(REPORT)" ]; then
     fail "E8b: keploy test wrote no report (rc=$E8B_RC)"
     tail -40 e8-proven-replay.log
 elif [ "$E8B_RC" -ne 0 ] || [ "$(set_status)" != PASSED ] || [ "$(set_success)" != 2 ] || [ "$(set_failure)" != 0 ]; then
-    fail "E8b: KEPLOY_PROVEN=1 replay failed (rc=$E8B_RC, status=$(set_status), success=$(set_success), failure=$(set_failure))"
+    fail "E8b: replay failed (rc=$E8B_RC, status=$(set_status), success=$(set_success), failure=$(set_failure))"
     tail -40 e8-proven-replay.log
 elif grep -q 'FATAL:' e8-proven-replay.log; then
     fail "E8b: app logged FATAL under KEPLOY_PROVEN=1"
 elif ! grep -qF "$E8_SUMMARY" e8-proven-replay.log; then
-    fail "E8b: KEPLOY_PROVEN=1 replay log missing after-head open-at-stop summary line: '$E8_SUMMARY'"
+    fail "E8b: replay log missing after-head open-at-stop summary line: '$E8_SUMMARY'"
     grep -nE 'fault|open when|served a mock' e8-proven-replay.log | tail -20
 else
     echo "E8b: PASS (KEPLOY_PROVEN=1 replay passed 2/2, after-head watch held)"
@@ -796,12 +796,10 @@ if [ "$E8_REC_FIXED" -eq 1 ] && [ "$E8_REP_FIXED" -eq 1 ]; then
     # is held: the same initial events are never delivered twice. In the
     # default mode (each test window stages copies of the set's mocks) and
     # with KEPLOY_PROVEN=1.
-    for e8e_mode in default proven; do
+    for e8e_mode in proven; do
         rm -rf keploy/reports
-        e8e_env=()
-        [ "$e8e_mode" = proven ] && e8e_env=(KEPLOY_PROVEN=1)
         before="$(newest_run)"
-        bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${e8e_env[@]}" "$REPLAY_BIN" test \
+        bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test \
             -c "$E8E_APP_CMD -rearm-on-hello" --delay 3 --api-timeout 10 \
             --generateGithubActions=false --disable-tele >"e8e-rearm-$e8e_mode.log" 2>&1 </dev/null
         e8e_rc=$?

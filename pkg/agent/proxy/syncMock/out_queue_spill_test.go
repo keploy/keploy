@@ -14,7 +14,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
 )
@@ -787,7 +786,6 @@ func TestOutQueueSpill_CorruptPeekFailsClosedWithFullMetadataAndAsyncReusable(t 
 	})
 
 	t.Run("proven_async_and_mysql_session_reusable_leave_out_later_tests", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		cases := []struct {
 			name string
 			make func(req time.Time) *models.Mock

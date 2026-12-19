@@ -97,7 +97,8 @@ func TestAnAppThatExitsBeforeItAcceptsFailsItsSetSayingSo(t *testing.T) {
 			var exit sync.Once
 			core, _ := observer.New(zapcore.InfoLevel)
 			h.replayer.logger = zap.New(core, zap.Hooks(func(e zapcore.Entry) error {
-				if strings.Contains(e.Message, "waiting for the application to accept a connection on "+refusing) {
+				if strings.Contains(e.Message, "waiting for the application to accept a connection on "+refusing) ||
+					strings.Contains(e.Message, "the first test's address taking a connect decides") {
 					exit.Do(func() { close(h.instr.appStopped) })
 				}
 				return nil
@@ -234,7 +235,6 @@ func TestTheKeptAppsPidIsTheOneEachSetsWaitsRead(t *testing.T) {
 	h.replayer.config.Command = "./app"
 	h.replayer.config.CommandType = string(utils.Native)
 	h.replayer.config.Test.KeepAppAlive = true
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	saved := utils.ErrCode
 	t.Cleanup(func() { utils.ErrCode = saved })
 	ctx, cancel := context.WithTimeout(context.Background(), prTimeout)

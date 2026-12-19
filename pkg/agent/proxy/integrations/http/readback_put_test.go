@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A client test that makes a service account's key record: its request names
@@ -67,13 +66,9 @@ func kpRunNoise(t *testing.T, proven string, urlNoise []string, mocks []*models.
 
 // kpRunWith is kpRun under keploy.yml's body noise bodyNoise and url noise
 // urlNoise.
-func kpRunWith(t *testing.T, proven string, bodyNoise map[string][]string, urlNoise []string, mocks []*models.Mock, calls []*req) (*learnDb, []*models.Mock) {
+func kpRunWith(t *testing.T, _ string, bodyNoise map[string][]string, urlNoise []string, mocks []*models.Mock, calls []*req) (*learnDb, []*models.Mock) {
 	t.Helper()
 	h, _, opts := learnOn(t)
-	t.Setenv(provenswitch.Env, proven)
-	if provenswitch.On() != (proven == "1") {
-		t.Fatalf("the proven switch reads %v under %s=%q", provenswitch.On(), provenswitch.Env, proven)
-	}
 	n := h.newLearnNoise(opts, bodyNoise, urlNoise)
 	recBegin := learnAt.Add(time.Second)
 	began := learnAt.Add(10 * time.Minute)
@@ -125,7 +120,7 @@ func kpMocks(getAnswer string) []*models.Mock {
 // (used at the PUT's email#1) and the name's word (the client test's word,
 // used at the PUT's name#6) as this run wrote them.
 func TestReadBackAnswersAGetWithWhatTheTestPut(t *testing.T) {
-	for _, proven := range []string{"1", "0"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
 			db, served := kpRun(t, proven, kpMocks(kpGetAnswer(kpRecKey, kpRecBy, kpRecNano)), []*req{
 				live("PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpLiveBy, kpLiveNano), kpVault),
@@ -178,7 +173,7 @@ func TestReadBackAnswersAGetWithWhatTheTestPut(t *testing.T) {
 func TestReadBackOfAPutFailsClosed(t *testing.T) {
 	const other = "8d2cc73e-0b5d-46b0-b576-fb5967f22915"
 	recordedAnswer := kpGetAnswer(kpRecKey, kpRecBy, kpRecNano)
-	for _, proven := range []string{"1", "0"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven+"/another-key", func(t *testing.T) {
 			mocks := kpMocks(kpGetAnswer(other, kpRecBy, kpRecNano))
 			mocks[1].Spec.HTTPReq.URL = kpPath(other)

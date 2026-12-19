@@ -12,7 +12,6 @@ import (
 
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -36,7 +35,6 @@ func BenchmarkOwnCallCheckInALongTest(b *testing.B) {
 	for _, shape := range shapes {
 		for _, calls := range []int{100, 500, 1000} {
 			b.Run(fmt.Sprintf("%s/calls=%d", shape.name, calls), func(b *testing.B) {
-				b.Setenv(provenswitch.Env, "1")
 				worker := workerProbe("mock-worker-w", time.Second, "/w", "worker")
 				own := make([]*models.Mock, calls)
 				mocks := []*models.Mock{worker}

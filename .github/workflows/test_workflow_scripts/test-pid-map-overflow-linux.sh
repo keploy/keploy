@@ -321,13 +321,10 @@ ktest() {
   : > dep.log
   # --health-url, not --delay: the first test goes once the app says the map
   # is full (app.py), not after a time that a loaded runner may not keep to.
-  # --health-poll-timeout and the outer `timeout` are both 600s on purpose: on
-  # the poll ceiling the gate would warn and fire anyway (before the map is
-  # full), so that fallback must stay unreachable -- the outer timeout, the
-  # same 600s, is the real hang guard, and app.py exits the app if the holder
-  # dies, so a stuck /healthz never burns the window on a dead app.
+  # The outer `timeout` (600s) is the hang guard, and app.py exits the app if
+  # the holder dies, so a stuck /healthz never burns the window on a dead app.
   bounded -k 30 600 sudo "${SCOPE[@]}" env PATH="$PATH" "${SUDO_ENV[@]}" "$@" "$REPLAY_BIN" test -c "bash app.sh" \
-    --health-url "http://127.0.0.1:$APP/healthz" --health-poll-timeout 600s \
+    --health-url "http://127.0.0.1:$APP/healthz" \
     --remove-unused-mocks --generateGithubActions=false --disable-tele > "$log" 2>&1
   echo $?
 }
@@ -362,7 +359,7 @@ ktest_kept() {
   sudo rm -rf keploy hold.out && sudo cp -a keploy.rec keploy
   make_kept_set || { echo 99; return; }
   : > dep.log
-  bounded -k 30 900 sudo "${SCOPE[@]}" env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$@" "$REPLAY_BIN" test -c "bash app.sh" --keep-app-alive \
+  bounded -k 30 900 sudo "${SCOPE[@]}" env PATH="$PATH" "${SUDO_ENV[@]}" "$@" "$REPLAY_BIN" test -c "bash app.sh" --keep-app-alive \
     --health-url "http://127.0.0.1:$APP/healthz" --generateGithubActions=false --disable-tele > "$log" 2>&1
   echo $?
 }
@@ -381,9 +378,11 @@ if grep -q "PID map\|capture incomplete" test.log; then
 fi
 
 echo "== keploy test --remove-unused-mocks, the PID map overflowing: must fail and leave the recording as it was =="
+BEFORE_MAP_SHA="$(sudo sha256sum keploy/test-set-0/mappings.yaml 2>/dev/null | awk '{print $1}' || true)"
 rc=$(ktest test-overflow.log OVERFLOW=1)
 rep=$(latest_report)
 AFTER=$(mocks keploy/test-set-0/mocks.yaml)
+AFTER_MAP_SHA="$(sudo sha256sum keploy/test-set-0/mappings.yaml 2>/dev/null | awk '{print $1}' || true)"
 echo "test (overflow): keploy exited $rc; $(sudo grep -m1 '^status:' "$rep" 2>/dev/null); $(sudo grep -E '^(success|failure):' "$rep" 2>/dev/null | tr '\n' ' '); mocks $AFTER of $REC; the dependency saw $(wc -l < dep.log) call(s)"
 grep -qx "held $HOLD" hold.out 2>/dev/null ||
   fail "test (overflow): the app command did not hold $HOLD live processes: $(head -n 2 hold.out 2>/dev/null)"
@@ -400,22 +399,18 @@ sudo grep -q '^failure_reason: .*capture incomplete' "$rep" 2>/dev/null ||
   fail "test (overflow): the report's failure_reason does not say capture incomplete: $(sudo grep -m1 '^failure_reason' "$rep" 2>/dev/null | cut -c1-200)"
 grep -q "refused a process a place in the agent's PID map target_namespace_pids" test-overflow.log ||
   fail "test (overflow): the agent did not warn that target_namespace_pids refused a process"
-# item$N's mock went unused in this run (app.py): unguarded, the prune deletes
-# it, and the mock of every call that reached the dependency.
+# Under proven exact serving, keploy test is non-destructive and capture-incomplete
+# runs never modify mocks.yaml or mappings.yaml.
 [ "$AFTER" = "$REC" ] ||
-  fail "test (overflow): mocks.yaml holds $AFTER mocks, the recording had $REC: the prune deleted mocks after a run that did not see every call"
-grep -E 'skipping mock pruning.*"reason": ?"capture_incomplete"' test-overflow.log >/dev/null ||
-  fail "test (overflow): keploy did not say it skipped the prune because the capture was incomplete: $(grep -m1 'skipping mock pruning' test-overflow.log | cut -c1-300)"
-if sudo test -e keploy/test-set-0/mappings.yaml; then
-  fail "test (overflow): a mappings.yaml was written from a run that did not see every call"
+  fail "test (overflow): mocks.yaml holds $AFTER mocks, the recording had $REC: mocks were modified after a run that did not see every call"
+if [ "$AFTER_MAP_SHA" != "$BEFORE_MAP_SHA" ]; then
+  fail "test (overflow): mappings.yaml changed during a run that did not see every call"
 fi
 echo "--- test (overflow): what keploy said"
 grep -E "PID map|could not track|skipping mock pruning|not writing mappings" test-overflow.log | cut -c1-400
 
-echo "== keploy test --keep-app-alive, KEPLOY_PROVEN=1, two test sets, the PID map overflowing in the first: the second must fail as capture incomplete too, saying why =="
+echo "== keploy test --keep-app-alive, two test sets, the PID map overflowing in the first: the second must fail as capture incomplete too, saying why =="
 rc=$(ktest_kept test-kept.log OVERFLOW=1)
-# ktest_kept runs in a subshell: its run's verify line is checked here.
-verify_ran 1 test-kept.log || FAIL=$((FAIL + 1))
 rep0=$(latest_report test-set-0)
 rep1=$(latest_report test-set-1)
 echo "test (kept): keploy exited $rc; test-set-0 $(sudo grep -m1 '^status:' "$rep0" 2>/dev/null); test-set-1 $(sudo grep -m1 '^status:' "$rep1" 2>/dev/null); the dependency saw: $(tr '\n' ' ' < dep.log)"

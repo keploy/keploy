@@ -58,7 +58,8 @@ sleep 5 # Allow time for recordings to flush
 # Stop Recording gracefully
 echo "Stopping record session (PID: $KEPLOY_PID)..."
 sudo kill $KEPLOY_PID || true
-sleep 5
+wait $KEPLOY_PID 2>/dev/null || true
+sleep 2
 
 echo "=== Recorded Data Structure ==="
 ls -R keploy/
@@ -83,14 +84,16 @@ echo "$OUTPUT"
 PASS_COUNT=$(echo "$OUTPUT" | grep -c "Testrun passed" || true)
 FAIL_COUNT=$(echo "$OUTPUT" | grep -c "Testrun failed" || true)
 
+# In proven mode additive response-schema changes are not auto-passed
+# (every response field is asserted), so 4 pass and 9 fail.
 echo "------------------------------------------------"
 echo "Results Summary: $PASS_COUNT PASSED, $FAIL_COUNT FAILED"
-echo "Expected Results: 8 PASSED, 5 FAILED"
+echo "Expected Results: 4 PASSED, 9 FAILED"
 echo "------------------------------------------------"
 
-if [ "$PASS_COUNT" -ne 8 ] || [ "$FAIL_COUNT" -ne 5 ]; then
+if [ "$PASS_COUNT" -ne 4 ] || [ "$FAIL_COUNT" -ne 9 ]; then
     echo "❌ FAILURE: Unexpected test results."
-    echo "Expected 8 PASSED and 5 FAILED, but got $PASS_COUNT PASSED and $FAIL_COUNT FAILED."
+    echo "Expected 4 PASSED and 9 FAILED, but got $PASS_COUNT PASSED and $FAIL_COUNT FAILED."
     exit 1
 fi
 echo "✅ SUCCESS: Schema match logic and side-by-side visualization verified."
@@ -114,16 +117,17 @@ if json_pass_supported; then
     python3 check-endpoints.py
     sleep 5
     sudo kill $KEPLOY_PID || true
-    sleep 5
+    wait $KEPLOY_PID 2>/dev/null || true
+    sleep 2
 
     set +e
     OUTPUT_JSON=$(sudo env "PATH=$PATH" "${SUDO_ENV[@]}" $REPLAY_BIN test --storage-format json --path ./keploy_json -c "python3 app-test.py" --schema-match --delay 10 2>&1)
     set -e
     PASS_COUNT_JSON=$(echo "$OUTPUT_JSON" | grep -c "Testrun passed" || true)
     FAIL_COUNT_JSON=$(echo "$OUTPUT_JSON" | grep -c "Testrun failed" || true)
-    echo "JSON results: $PASS_COUNT_JSON PASSED, $FAIL_COUNT_JSON FAILED (expected 8/5)"
-    if [ "$PASS_COUNT_JSON" -ne 8 ] || [ "$FAIL_COUNT_JSON" -ne 5 ]; then
-        echo "❌ FAILURE: json-format schema-match counts don't match yaml ($PASS_COUNT_JSON/$FAIL_COUNT_JSON vs 8/5)"
+    echo "JSON results: $PASS_COUNT_JSON PASSED, $FAIL_COUNT_JSON FAILED (expected 4/9)"
+    if [ "$PASS_COUNT_JSON" -ne 4 ] || [ "$FAIL_COUNT_JSON" -ne 9 ]; then
+        echo "❌ FAILURE: json-format schema-match counts don't match yaml ($PASS_COUNT_JSON/$FAIL_COUNT_JSON vs 4/9)"
         echo "$OUTPUT_JSON"
         exit 1
     fi

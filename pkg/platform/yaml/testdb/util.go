@@ -15,10 +15,8 @@ import (
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/matcher"
-	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	yamlLib "gopkg.in/yaml.v3"
@@ -32,9 +30,6 @@ import (
 // yaml.Node or produce any serialized bytes.
 func buildHTTPSchema(tc models.TestCase, logger *zap.Logger) models.HTTPSchema {
 	noise := tc.Noise
-	if !provenswitch.On() {
-		noise = addTimeShapedNoise(tc, noise, logger)
-	}
 
 	httpSchema := models.HTTPSchema{
 		Request:  tc.HTTPReq,
@@ -225,20 +220,6 @@ func readSpecMetadata(tc *models.TestCase, md map[string]string) {
 // gets none, for the reason addTimeShapedNoise gives.
 func buildGrpcSpec(tc models.TestCase) models.GrpcSpec {
 	noise := tc.Noise
-	if !provenswitch.On() {
-		if keys := grpcMatcher.TimeShapedNoise(tc.GrpcResp); len(keys) > 0 {
-			merged := make(map[string][]string, len(noise)+len(keys))
-			for k, v := range noise {
-				merged[k] = v
-			}
-			for _, k := range keys {
-				if _, set := merged[k]; !set {
-					merged[k] = []string{}
-				}
-			}
-			noise = merged
-		}
-	}
 	return models.GrpcSpec{
 		Metadata: specMetadata(tc),
 		GrpcReq:  tc.GrpcReq,
@@ -561,11 +542,9 @@ func Decode(yamlTestcase *yaml.NetworkTrafficDoc, logger *zap.Logger) (*models.T
 		// update) keeps it; only the proven switch uses it.
 		Origin: yamlTestcase.Origin,
 	}
-	if provenswitch.On() {
-		// The mock.real destinations the case's recording used (design v14
-		// §4): not read without the switch.
-		tc.Real = yamlTestcase.Real
-	}
+	// The mock.real destinations the case's recording used (design v14
+	// §4): not read without the switch.
+	tc.Real = yamlTestcase.Real
 
 	switch tc.Kind {
 	case models.HTTP:
@@ -670,9 +649,7 @@ func DecodeJSON(doc *yaml.NetworkTrafficDocJSON, logger *zap.Logger) (*models.Te
 		Assertions:  make(map[models.AssertionType]interface{}),
 		Origin:      doc.Origin, // as Decode reads it: whatever the switch
 	}
-	if provenswitch.On() {
-		tc.Real = doc.Real
-	}
+	tc.Real = doc.Real
 
 	switch tc.Kind {
 	case models.HTTP:

@@ -10,7 +10,6 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -69,7 +68,7 @@ type rekey struct {
 // re-keys nothing: an entry that named it goes stale, and the test runs.
 func (ts *TestYaml) beginRekey(set, test, path string) *rekey {
 	r := currentRekeyer()
-	if r == nil || !provenswitch.On() || rewriting(ts.TcsPath, set) {
+	if r == nil || rewriting(ts.TcsPath, set) {
 		return nil
 	}
 	info, err := os.Lstat(path)
@@ -117,7 +116,7 @@ func (k *rekey) done(logger *zap.Logger) {
 // format (TestCaseFile's). Any other file of the group (a set's config.yaml)
 // names no recording.
 func (ts *TestYaml) beginRekeys(files []yaml.File) []*rekey {
-	if currentRekeyer() == nil || !provenswitch.On() {
+	if currentRekeyer() == nil {
 		return nil
 	}
 	ext := "." + ts.Format.FileExtension()
@@ -201,7 +200,7 @@ func rewriting(keployDir, set string) bool {
 // names it would go stale without a word.
 func BeginSetRewrite(logger *zap.Logger, keployDir, set string) (*SetRewrite, error) {
 	r := currentRekeyer()
-	if r == nil || !provenswitch.On() || validateNameComponent("testSetID", set) != nil {
+	if r == nil || validateNameComponent("testSetID", set) != nil {
 		return nil, nil
 	}
 	key := rewriteKey(keployDir, set)

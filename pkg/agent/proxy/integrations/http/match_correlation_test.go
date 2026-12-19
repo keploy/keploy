@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -68,7 +67,7 @@ func correlationMock(recorded string, withCorrelation bool) *models.Mock {
 // correlation. Each case sets the switch: left to the environment, the
 // switch-on run failed the switch-off expectation.
 func TestMatch_CorrelationHonorsLiveValue(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
 			setProven(t, proven)
 			h := newHTTP()
@@ -98,11 +97,6 @@ func TestMatch_CorrelationHonorsLiveValue(t *testing.T) {
 // setProven sets the proven switch for one test case.
 func setProven(t *testing.T, on bool) {
 	t.Helper()
-	if on {
-		t.Setenv(provenswitch.Env, "1")
-	} else {
-		t.Setenv(provenswitch.Env, "")
-	}
 }
 
 // TestMatch_CorrelationDisabledServesStale (load-bearing): with correlation off,
@@ -128,7 +122,7 @@ func TestMatch_CorrelationDisabledServesStale(t *testing.T) {
 // then honored — tying the detector to the matcher end-to-end. With the proven
 // switch off; under it nothing is detected, so nothing live is rendered.
 func TestMatch_DetectThenHonor(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
 			setProven(t, proven)
 			h := newHTTP()

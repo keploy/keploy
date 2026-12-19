@@ -14,7 +14,6 @@ import (
 
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -283,41 +282,6 @@ func TestARequestWhoseRestComesAfterTheRoundsDeadlineIsAnsweredWhole(t *testing.
 					awaitEnd(t, done, "a connection the application closed")
 				})
 			})
-		}
-	}
-}
-
-// A long request that changed from its recording is read whole however the
-// parser is held, and, without exact serving, answered by its similarity
-// with the recording, whatever pieces its reads cut it in: the bytes are
-// compared, not the pieces. Cut 0 is the control: no hold.
-func TestAChangedLongRequestIsAnsweredWhateverItsReads(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	recorded := varied(40<<10, true)
-	for _, changedAt := range []int{5, 35000} {
-		live := append([]byte(nil), recorded...)
-		live[changedAt] ^= 0x01
-		for name, store := range bigExchanges(recorded) {
-			for _, cut := range []int{0, 1000, 32 << 10, 40<<10 - 1} {
-				t.Run(fmt.Sprintf("changed at %d, %s, cut at %d", changedAt, name, cut), func(t *testing.T) {
-					app, proxySide := tcpPair(t)
-					conn := net.Conn(arriving(proxySide, len(live)))
-					if cut > 0 {
-						conn = &faults{Conn: arriving(proxySide, len(live)), left: cut, expire: true}
-					}
-					done := make(chan error, 1)
-					go func() {
-						done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, store, models.OutgoingOptions{})
-					}()
-					readAnswer(t, app, "PONG")
-					if _, err := app.Write(live); err != nil {
-						t.Fatal(err)
-					}
-					readAnswer(t, app, "BIGOK")
-					_ = app.Close()
-					awaitEnd(t, done, "a connection the application closed")
-				})
-			}
 		}
 	}
 }

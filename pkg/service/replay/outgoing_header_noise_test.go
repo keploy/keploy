@@ -15,7 +15,6 @@ import (
 	httpMatcher "go.keploy.io/server/v3/pkg/matcher/http"
 	"go.keploy.io/server/v3/pkg/models"
 	agenthttp "go.keploy.io/server/v3/pkg/platform/http"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -40,62 +39,57 @@ func TestOpeningExcusedAbsentHeaderNamesForwardedInBothModes(t *testing.T) {
 	models.RegisterAbsentHeaderNamePolicy(func(name string, _ []string) bool {
 		return !models.IsProtectedHeader(name) && name != "x-access-key"
 	})
-	for _, proven := range []string{"0", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			hooks := &excusedNamesProviderHooks{names: []string{"x-apm-span", "x-vendor-trace"}}
-			instr := &recordingAckInstr{ack: pkg.FilterAck{AbsentPropagatedApplied: true, AbsentHeaderNames: true}}
-			r := &Replayer{
-				logger:          zap.NewNop(),
-				config:          config.New(),
-				hookImpl:        hooks,
-				instrumentation: instr,
-				instrument:      true,
-			}
-			tc := &models.TestCase{Name: "test-1"}
-			open := r.openingOf(nil, "test-set-0", tc)
-			if open.testID != "test-1" || !slices.Equal(open.excusedAbsentNames, []string{"x-apm-span", "x-vendor-trace"}) {
-				t.Fatalf("openingOf got testID=%q names=%v", open.testID, open.excusedAbsentNames)
-			}
+	hooks := &excusedNamesProviderHooks{names: []string{"x-apm-span", "x-vendor-trace"}}
+	instr := &recordingAckInstr{ack: pkg.FilterAck{AbsentPropagatedApplied: true, AbsentHeaderNames: true}}
+	r := &Replayer{
+		logger:          zap.NewNop(),
+		config:          config.New(),
+		hookImpl:        hooks,
+		instrumentation: instr,
+		instrument:      true,
+	}
+	tc := &models.TestCase{Name: "test-1"}
+	open := r.openingOf(nil, "test-set-0", tc)
+	if open.testID != "test-1" || !slices.Equal(open.excusedAbsentNames, []string{"x-apm-span", "x-vendor-trace"}) {
+		t.Fatalf("openingOf got testID=%q names=%v", open.testID, open.excusedAbsentNames)
+	}
 
-			// Staging carries neither OpenTestID nor ExcusedAbsentHeaderNames.
-			if err := r.SendMockFilterParamsToAgent(context.Background(), nil, models.BaseTime, time.Now(), nil, nil, false, recordedSetShape{}, nil); err != nil {
-				t.Fatal(err)
-			}
-			if len(instr.sent) != 1 || instr.sent[0].OpenTestID != "" || len(instr.sent[0].ExcusedAbsentHeaderNames) != 0 {
-				t.Fatalf("staging carried unexpected openTestId/excusedNames: %+v", instr.sent[0])
-			}
-			if r.absentHeaderNames.isUnsupported() {
-				t.Fatal("absentHeaderNamesUnsupported = true when ack advertised capability")
-			}
+	// Staging carries neither OpenTestID nor ExcusedAbsentHeaderNames.
+	if err := r.SendMockFilterParamsToAgent(context.Background(), nil, models.BaseTime, time.Now(), nil, nil, false, recordedSetShape{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(instr.sent) != 1 || instr.sent[0].OpenTestID != "" || len(instr.sent[0].ExcusedAbsentHeaderNames) != 0 {
+		t.Fatalf("staging carried unexpected openTestId/excusedNames: %+v", instr.sent[0])
+	}
+	if r.absentHeaderNames.isUnsupported() {
+		t.Fatal("absentHeaderNamesUnsupported = true when ack advertised capability")
+	}
 
-			// Non-proven per-test send copies both fields.
-			t1 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
-			if err := r.SendMockFilterParamsToAgent(context.Background(), []string{"m1"}, t1, t1.Add(time.Second), nil, nil, true, recordedSetShape{}, &open); err != nil {
-				t.Fatal(err)
-			}
-			if instr.sent[1].OpenTestID != "test-1" || !slices.Equal(instr.sent[1].ExcusedAbsentHeaderNames, []string{"x-apm-span", "x-vendor-trace"}) {
-				t.Fatalf("SendMockFilterParamsToAgent lost openTestId/excusedNames: %+v", instr.sent[1])
-			}
+	// Non-proven per-test send copies both fields.
+	t1 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
+	if err := r.SendMockFilterParamsToAgent(context.Background(), []string{"m1"}, t1, t1.Add(time.Second), nil, nil, true, recordedSetShape{}, &open); err != nil {
+		t.Fatal(err)
+	}
+	if instr.sent[1].OpenTestID != "test-1" || !slices.Equal(instr.sent[1].ExcusedAbsentHeaderNames, []string{"x-apm-span", "x-vendor-trace"}) {
+		t.Fatalf("SendMockFilterParamsToAgent lost openTestId/excusedNames: %+v", instr.sent[1])
+	}
 
-			// Proven serveExactTest copies both fields; serveExactPool sends neither.
-			plan := &exactPlan{
-				owned: map[string][]string{"test-1": {"m1"}},
-				ahead: map[string][]string{"test-2": {"m2"}},
-			}
-			if err := r.serveExactTest(context.Background(), plan, "test-1", open); err != nil {
-				t.Fatal(err)
-			}
-			if instr.sent[2].OpenTestID != "test-1" || !slices.Equal(instr.sent[2].ExcusedAbsentHeaderNames, []string{"x-apm-span", "x-vendor-trace"}) {
-				t.Fatalf("serveExactTest lost openTestId/excusedNames: %+v", instr.sent[2])
-			}
-			if err := r.serveExactPool(context.Background(), plan, "test-2"); err != nil {
-				t.Fatal(err)
-			}
-			if instr.sent[3].OpenTestID != "" || len(instr.sent[3].ExcusedAbsentHeaderNames) != 0 {
-				t.Fatalf("serveExactPool carried unexpected openTestId/excusedNames: %+v", instr.sent[3])
-			}
-		})
+	// Proven serveExactTest copies both fields; serveExactPool sends neither.
+	plan := &exactPlan{
+		owned: map[string][]string{"test-1": {"m1"}},
+		ahead: map[string][]string{"test-2": {"m2"}},
+	}
+	if err := r.serveExactTest(context.Background(), plan, "test-1", open); err != nil {
+		t.Fatal(err)
+	}
+	if instr.sent[2].OpenTestID != "test-1" || !slices.Equal(instr.sent[2].ExcusedAbsentHeaderNames, []string{"x-apm-span", "x-vendor-trace"}) {
+		t.Fatalf("serveExactTest lost openTestId/excusedNames: %+v", instr.sent[2])
+	}
+	if err := r.serveExactPool(context.Background(), plan, "test-2"); err != nil {
+		t.Fatal(err)
+	}
+	if instr.sent[3].OpenTestID != "" || len(instr.sent[3].ExcusedAbsentHeaderNames) != 0 {
+		t.Fatalf("serveExactPool carried unexpected openTestId/excusedNames: %+v", instr.sent[3])
 	}
 }
 
@@ -339,9 +333,8 @@ func (s stubTolerateOpeningHook) AbsentAgentHeaders(_ string, _ *models.TestCase
 func TestOpeningAbsentHeaders_TolerateAbsentHeaderKeys_ThreadingAndAck(t *testing.T) {
 	tc := &models.TestCase{Name: "test-1", Kind: models.HTTP}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 
 			// Default CLI (no provider): TolerateAbsentHeaderKeys is always false.
 			rDefault := &Replayer{logger: zap.NewNop(), config: config.New()}

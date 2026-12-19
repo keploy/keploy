@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -29,7 +28,6 @@ func wordedCreate() []*models.Mock {
 }
 
 func TestVariables_ABindAtAWordOfABodyFieldIsRead(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: wordedCreate()}
 
@@ -51,7 +49,6 @@ func TestVariables_ABindAtAWordOfABodyFieldIsRead(t *testing.T) {
 
 // The api-server shape: the word is its field's whole text.
 func TestVariables_ABindAtTheOneWordOfAFieldIsRead(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: []*models.Mock{
 		at(varMock("mock-1", "PUT", "http://store/secrets/app", `{"data":{"lastUsedAt":"1730000000","name":"app"}}`, 204, `{}`,
@@ -70,7 +67,6 @@ func TestVariables_ABindAtTheOneWordOfAFieldIsRead(t *testing.T) {
 // recorded. A call that is the recording but there misses with that field
 // named; one that differs elsewhere too is another call, of no evidence.
 func TestVariables_TheRestOfAWordedFieldIsCompared(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: wordedCreate()}
 	for _, note := range []string{"made by appLive9 at noon", "made by appLive9", "made-by appLive9 at boot", "made by app Live9 at boot"} {
@@ -91,7 +87,6 @@ func TestVariables_TheRestOfAWordedFieldIsCompared(t *testing.T) {
 }
 
 func TestVariables_TwoWordsOfOneFieldAreTwoPlaces(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: []*models.Mock{
 		at(varMock("mock-1", "POST", "http://store/links", `{"what":"from appRec7 to ordRec3"}`, 201, `{"link":"appRec7-ordRec3"}`,
@@ -117,7 +112,6 @@ func TestVariables_TwoWordsOfOneFieldAreTwoPlaces(t *testing.T) {
 // A word of a query value, a header value and a URL path segment, and one
 // under a decode step (a cookie's value); a step's value whole (a cookie's).
 func TestVariables_AWordOfAQueryHeaderSegmentOrCookie(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	rec := varMock("mock-2", "GET", "http://store/apps/app-appRec7?ref=v1.appRec7", "", 200, `{}`,
 		models.MockVariables{"appId": useV("appRec7", []string{"url.path[1]#1", "url.query.ref#1", "header.X-App#0", "header.Cookie|cookie.sid#1", "header.Cookie|cookie.uid"})})
@@ -153,7 +147,6 @@ func TestVariables_AWordOfAQueryHeaderSegmentOrCookie(t *testing.T) {
 // read before word addresses: a JSON key and a query name that end in
 // #<digits>.
 func TestVariables_APlaceTheRecordingHoldsAsWrittenIsWhole(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := varMock("mock-1", "POST", "http://store/tags?page%231=pgRec1", `{"tag#0":"tagRec5 x"}`, 201, `{"tag#0":"tagRec5 x"}`,
 		models.MockVariables{
@@ -185,7 +178,6 @@ func TestVariables_APlaceTheRecordingHoldsAsWrittenIsWhole(t *testing.T) {
 // same evidence as at a whole place (a variable_mismatch the miss report
 // shows), as Mongo's replay gives of both, and nothing is bound.
 func TestVariables_AWordOfAFieldOfAnotherTypeIsATypeChange(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	for _, bind := range []string{"body.data.lastUsedAt", "body.data.lastUsedAt#0"} {
 		db := &varDb{perTest: []*models.Mock{
@@ -212,7 +204,6 @@ func TestVariables_AWordOfAFieldOfAnotherTypeIsATypeChange(t *testing.T) {
 // A word place where the call sends a string with no such word is no type
 // change: the call is not the mock's (a plain miss), and nothing binds.
 func TestVariables_AStringWithNoWordThereIsAPlainMiss(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: []*models.Mock{
 		at(varMock("mock-1", "PUT", "http://store/secrets/app", `{"data":{"note":"made by appRec7 at boot"}}`, 204, `{}`,
@@ -232,7 +223,6 @@ func TestVariables_AStringWithNoWordThereIsAPlainMiss(t *testing.T) {
 // One word declared twice is refused as any place declared twice; two words
 // of one field are two places (above).
 func TestVariables_AWordDeclaredTwiceIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: []*models.Mock{
 		at(varMock("mock-1", "PUT", "http://store/secrets/app", `{"data":{"note":"made by appRec7 at boot"}}`, 204, `{}`,
@@ -245,7 +235,6 @@ func TestVariables_AWordDeclaredTwiceIsRefused(t *testing.T) {
 // A word of a header's value is answered, and a field a variable answers
 // whole holds the word another answers at it.
 func TestVariables_AnAnswerAtAWordOfAHeaderOrOfAWholeAnswer(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := varMock("mock-1", "POST", "http://store/apps", `{"note":"made by appRec7 at boot"}`, 201, `{"id":"appRec7","self":"appRec7"}`,
 		models.MockVariables{"appId": bindV("appRec7", "body.note#2", "header.Location#1", "body.self#0", "body.self", "body.id")})
@@ -268,7 +257,6 @@ func TestVariables_AnAnswerAtAWordOfAHeaderOrOfAWholeAnswer(t *testing.T) {
 // write back (a JWT claim: the signature would break), and on the route of
 // a word of a URL segment.
 func TestVariables_AWordKeployCannotFollowIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	const jwtRec = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhcHBSZWM3In0.c2ln"   // {"sub":"appRec7"}
 	const jwtLive = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhcHBMaXZlOSJ9.c2lo" // {"sub":"appLive9"}
@@ -295,7 +283,6 @@ func TestVariables_AWordKeployCannotFollowIsRefused(t *testing.T) {
 // The field diffs of a call that does not fit leave out only the variable's
 // word of a worded field: the rest of the field is diffed as it was sent.
 func TestVariables_TheDiffOfAWordedFieldKeepsTheRestAsSent(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	_, body := asRecordedForDiff(httpRequest("PUT", "/secrets/app"), []byte(`{"data":{"note":"made by appLive9 at noon"}}`), wordedCreate()[0])
 	if want := `{"data":{"note":"made by appRec7 at noon"}}`; string(body) != want {
 		t.Fatalf("diffed %s, want %s", body, want)
@@ -308,7 +295,6 @@ func TestVariables_TheDiffOfAWordedFieldKeepsTheRestAsSent(t *testing.T) {
 // header) holds another word there, a body value of another JSON type, and
 // a header recorded on more than one line.
 func TestVariables_AWordAnswerKeployCannotWriteIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	for _, c := range []struct {
 		name, rec, resp string
@@ -393,7 +379,6 @@ func TestVariables_TheLearnStepReadsAWordAtItsField(t *testing.T) {
 // noise. The rest of the field is compared: a call that changes another word
 // of it is not the mock's call; one that changes the word alone binds it.
 func TestVariables_NoiseAtAWordedFieldLeavesTheRestCompared(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := wordedCreate()[0]
 	m.Spec.ReqBodyNoise = map[string][]string{"body.data.note": nil}
@@ -418,7 +403,6 @@ func TestVariables_NoiseAtAWordedFieldLeavesTheRestCompared(t *testing.T) {
 // at word 3 of the Cookie header, and is not the mock's. A call that sends
 // the rest as recorded binds the word.
 func TestVariables_NoiseOverAWordedValueLeavesTheRestCompared(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct {
 		header, body map[string][]string
 		mock         func() *models.Mock
@@ -534,7 +518,6 @@ func TestVariables_TheRecordingHoldsWhatTheReplayReads(t *testing.T) {
 // A word answer whose live value is no one word is refused, never served
 // with the word dropped or the value split.
 func TestVariables_AWordAnswerOfAValueThatIsNoWordIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := varMock("mock-1", "POST", "http://store/apps", `{"a":"appRec7"}`, 201, `{"msg":"hello appRec7"}`,
 		models.MockVariables{"a": bindV("appRec7", "body.a", "body.msg#1")})
@@ -548,7 +531,6 @@ func TestVariables_AWordAnswerOfAValueThatIsNoWordIsRefused(t *testing.T) {
 
 // Words of two body strings are each written into their own string.
 func TestVariables_WordAnswersInTwoBodyStrings(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := varMock("mock-1", "POST", "http://store/apps", `{"a":"appRec7"}`, 201, `{"x":"hello appRec7","y":"bye appRec7"}`,
 		models.MockVariables{"a": bindV("appRec7", "body.a", "body.x#1", "body.y#1")})
@@ -565,7 +547,6 @@ func TestVariables_WordAnswersInTwoBodyStrings(t *testing.T) {
 // An echo bound at a word of a request text is the word the call sends, and
 // answers it.
 func TestVariables_AnEchoAtAWord(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	v := bindV("reqRec7", "body.note#1", "body.id")
 	v.Echo = true
@@ -583,7 +564,6 @@ func TestVariables_AnEchoAtAWord(t *testing.T) {
 // A digest header a variable's word is answered in holds that word: it is
 // not recomputed over the body (its note is dropped from the served copy).
 func TestVariables_ADigestHeaderAWordIsAnsweredInIsNotRecomputed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := at(varMock("mock-1", "POST", "http://store/orders", `{"tag":"tagRec7"}`, 201, `{"id":"r1"}`,
 		models.MockVariables{"tag": bindV("tagRec7", "body.tag", "header.ETag#1")}), 1)
@@ -609,7 +589,6 @@ func TestVariables_ADigestHeaderAWordIsAnsweredInIsNotRecomputed(t *testing.T) {
 // A word answer keeps every recorded byte of the text outside the word:
 // HTML characters as recorded (escaped or not) and non-ASCII letters.
 func TestVariables_AWordAnswerKeepsTheRestOfTheTextAsRecorded(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	esc := strings.NewReplacer("<", `\u003c`, ">", `\u003e`, "&", `\u0026`, "é", `\u00e9`)
 	for _, resp := range []string{`{"msg":"<b>hello appRec7</b> & café"}`, esc.Replace(`{"msg":"<b>hello appRec7</b> & café"}`)} {
@@ -629,7 +608,6 @@ func TestVariables_AWordAnswerKeepsTheRestOfTheTextAsRecorded(t *testing.T) {
 // A use at a word, before any call bound its variable, names the word the
 // call sent there, not the segment's whole text or "".
 func TestVariables_AnEarlyUseAtAWordNamesTheWordSent(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: []*models.Mock{
 		at(varMock("mock-1", "GET", "http://store/apps/app-appRec7", "", 200, `{}`,
@@ -645,7 +623,6 @@ func TestVariables_AnEarlyUseAtAWordNamesTheWordSent(t *testing.T) {
 // Of two type changes, the first place's is the evidence, at a word as at a
 // whole place; the diff is of the word's whole field, named by its path.
 func TestVariables_ATypeChangeAtAWordIsADiffOfItsField(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, word := range []string{"", "#0"} {
 		h := newHTTP()
 		db := &varDb{perTest: []*models.Mock{
@@ -671,7 +648,6 @@ func TestVariables_ATypeChangeAtAWordIsADiffOfItsField(t *testing.T) {
 // one written last would drop the other's value. Two words of one value
 // are two places.
 func TestVariables_TwoAnswersAtOneWordAreRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct {
 		a, b, recorded, header string
 		want                   string // the answer, or "" for the refusal
@@ -720,7 +696,6 @@ func TestVariables_TwoAnswersAtOneWordAreRefused(t *testing.T) {
 // written as "41" makes "%41%41", whose word 0 is "AA", and b's answer
 // would drop a's. The two are refused as overlapping places.
 func TestVariables_AWordInAnEscapeOverlapsTheWordsItDecodesTo(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := varMock("mock-1", "POST", "http://store/apps", `{"a":"2F","b":"A"}`, 201, `{}`,
 		models.MockVariables{"a": bindV("2F", "body.a", "header.X-Tok#0"), "b": bindV("A", "body.b", "header.X-Tok|pct#0")})
@@ -739,7 +714,6 @@ func TestVariables_AWordInAnEscapeOverlapsTheWordsItDecodesTo(t *testing.T) {
 // Only a header's name is read in any case: two cookies, or two claims,
 // whose names differ in case are two places.
 func TestVariables_CookieNamesInTwoCasesAreTwoPlaces(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := varMock("mock-1", "GET", "http://store/apps", "", 200, `{}`,
 		models.MockVariables{"a": bindV("appRec7", "header.Cookie|cookie.SID"), "b": bindV("appRec8", "header.Cookie|cookie.sid")})
@@ -772,7 +746,6 @@ func TestVariables_CookieNamesInTwoCasesAreTwoPlaces(t *testing.T) {
 // attribute. The two places are refused as overlapping, whatever the
 // values and in either order of the variables' names.
 func TestVariables_AWholeCookieAnswerMovesTheWordsAfterIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct{ header, liveA string }{
 		{"sid=appRec7; uid=appRec8", "app-LiveA"},
 		{"sid=appRec7; Path=/appRec8", "app-LiveA"},
@@ -802,7 +775,6 @@ func TestVariables_AWholeCookieAnswerMovesTheWordsAfterIt(t *testing.T) {
 // A word read through another cookie, by its name, stays where it is
 // whatever is written in this cookie's value.
 func TestVariables_AWholeCookieAnswerBesideAnotherCookie(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := varMock("mock-1", "POST", "http://store/apps", `{"a":"appRec7","b":"appRec8"}`, 201, `{}`,
 		models.MockVariables{"a": bindV("appRec7", "body.a", "header.Set-Cookie|cookie.sid"), "b": bindV("appRec8", "body.b", "header.Set-Cookie|cookie.uid#0")})
@@ -823,7 +795,6 @@ func TestVariables_AWholeCookieAnswerBesideAnotherCookie(t *testing.T) {
 // they are where the call's sid value is one word, and where the word's
 // place writes the header's name in another case.
 func TestVariables_AWholeCookieBindMovesTheWordsAfterIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, live := range []string{"sid=app-LiveA; uid=appLiveB", "sid=appLiveA; uid=appLiveB"} {
 		for _, word := range []string{"header.Cookie#3", "header.cookie#3"} {
 			h := newHTTP()
@@ -851,7 +822,6 @@ func TestVariables_AWholeCookieBindMovesTheWordsAfterIt(t *testing.T) {
 // word would be bound where the call did not send it. So it is where the
 // call sends the value with as many words as the recording.
 func TestVariables_AValueBoundWholeAndAtAWord(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct{ whole, word, header, live string }{
 		{"header.Cookie", "header.Cookie#3", "sid=appRec7; uid=appRec8", "sid=app-LiveA; uid=appLiveB"},
 		{"header.Cookie", "header.cookie#3", "sid=appRec7; uid=appRec8", "sid=appLiveA; uid=appLiveB"},
@@ -889,7 +859,6 @@ func TestVariables_AValueBoundWholeAndAtAWord(t *testing.T) {
 // Of three places of one value, two that are not side by side in the
 // order of binding are refused as overlapping too, before any is put back.
 func TestVariables_ThreeWordsOfOneValue(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := varMock("mock-1", "PUT", "http://store/notes/1", `{"note":"appRec7 x appRec8"}`, 204, `{}`,
 		models.MockVariables{"a": bindV("appRec7", "body.note#0"), "b": bindV("appRec8", "body.note#2"), "c": bindV("appRec7", "body.note|pct#0")})
@@ -903,7 +872,6 @@ func TestVariables_ThreeWordsOfOneValue(t *testing.T) {
 // word 0 "20b", and appRec8 put back there leaves "%ap", which a's pct
 // step cannot read.
 func TestVariables_APutBackThatMovesAnEarlierWord(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := varMock("mock-1", "GET", "http://store/apps", "", 200, `{}`,
 		models.MockVariables{"a": bindV("appRec7", "header.X-Q|pct#1"), "b": bindV("appRec8", "header.X-Q#0")})
@@ -919,7 +887,6 @@ func TestVariables_APutBackThatMovesAnEarlierWord(t *testing.T) {
 // at a value of another type, are refused for what the recording holds,
 // not as overlapping.
 func TestVariables_TwoWordsTheRecordingDoesNotHold(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct{ body, a, b, want string }{
 		{`{"note":"by appRec7"}`, "body.note#1", "body.note#4", "holds no single value at body.note#4"},
 		{`{"note":"by appRec7"}`, "body.note#4", "body.note#1", "holds no single value at body.note#4"},
@@ -971,7 +938,6 @@ func wantWorded(t *testing.T, diag *matchDiag, field, name string) *varProblem {
 // cookie's own value is a miss that names it. A word of the header itself
 // is placed by the whole header, which is compared whatever the noise.
 func TestVariables_ACookieReadByNameIsPlacedByItsOwnValue(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const rec = "sid=appRec7; uid=appRec8"
 	for _, c := range []struct {
 		place, rec, live string
@@ -1041,7 +1007,6 @@ func TestVariables_ACookieReadByNameIsPlacedByItsOwnValue(t *testing.T) {
 // cookie, its recorded and sent values, and a call that sends both in the
 // recorded shape, beside another cookie or in another order, binds both.
 func TestVariables_TwoCookiesReadByNameInOneHeader(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct {
 		live string
 		// a miss's evidence, or "" where the call is served
@@ -1094,7 +1059,6 @@ func TestVariables_TwoCookiesReadByNameInOneHeader(t *testing.T) {
 // before its word misses on the note, whatever its noise, and names it.
 // Where both are sent so, the miss names the first in the order of binding.
 func TestVariables_EachWordedValueIsCompared(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct{ xa, note, field, name string }{
 		{"id appLive5", "by app-Live9 at boot", "body.note", "c"},
 		{"i-d appLive5", "by app-Live9 at boot", "header.X-A", "b"},
@@ -1130,7 +1094,6 @@ func TestVariables_EachWordedValueIsCompared(t *testing.T) {
 // another shape misses with the type change as its evidence, as where that
 // is the call's one difference.
 func TestVariables_ATypeChangeIsTheEvidenceBeforeAWordedMiss(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := varMock("mock-1", "PUT", "http://store/notes/1", `{"x":"1730000000"}`, 200, `{"v":"appRec5"}`,
 		models.MockVariables{"a": bindV("1730000000", "body.x"), "b": bindV("appRec5", "header.X-A#1", "body.v")})
@@ -1150,7 +1113,6 @@ func TestVariables_ATypeChangeIsTheEvidenceBeforeAWordedMiss(t *testing.T) {
 // A value bound whole is refused beside a word of it whichever comes first
 // in the order of binding, with both places named.
 func TestVariables_AWordBoundBeforeItsValueWhole(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const rec = "sid=appRec7; uid=appRec8"
 	h := newHTTP()
 	m := varMock("mock-1", "GET", "http://store/apps", "", 200, `{"u":"appRec8"}`,
@@ -1172,7 +1134,6 @@ func TestVariables_AWordBoundBeforeItsValueWhole(t *testing.T) {
 // recorded binds it, and one that spells it otherwise misses, naming the
 // field.
 func TestVariables_AWholeTextUnderAStepIsComparedAsRecorded(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for live, want := range map[string]string{"app%2DLive7": "app-Live7", "app-Live7": ""} {
 		h := newHTTP()
 		m := varMock("mock-1", "GET", "http://store/apps", "", 200, `{"u":"app-Rec7"}`,

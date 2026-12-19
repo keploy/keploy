@@ -20,7 +20,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/bodydigest"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // mainBuildMockResponseBytes is buildMockResponseBytes as origin/main
@@ -227,10 +226,9 @@ func TestARowReadsItsOwnKeptAnswersWhateverTheProcesssHold(t *testing.T) {
 // share no state but the kept answers, which the agent's calls serve at once,
 // so each pool's are served in shards at once (inShards).
 func TestAnswersAreMainsAnswers(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		for _, n := range []int{100, 1_000, 10_000} {
 			t.Run(fmt.Sprintf("proven=%v/n=%d", proven, n), func(t *testing.T) {
-				t.Setenv(provenswitch.Env, map[bool]string{false: "0", true: "1"}[proven])
 				h := newHTTP()
 				pool := answerPool(t, n)
 				inShards(t, len(pool), func(t *testing.T, i int) {

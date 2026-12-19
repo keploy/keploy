@@ -14,7 +14,6 @@ import (
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -49,9 +48,8 @@ var (
 )
 
 func TestUpdateMockParams_ExcusedAbsentHeaderNames_RoutesAndCapabilityHeader(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
 			px := &absentNamesExactProxy{absentExactProxy: absentExactProxy{mm: mm}}
@@ -252,9 +250,8 @@ func TestUpdateMockParams_ExcusedAbsentHeaderNames_RoutesAndCapabilityHeader(t *
 }
 
 func TestUpdateMockParams_TolerateAbsentHeaderKeys_RoutesAndCapabilityHeader(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
 			px := &absentNamesExactProxy{absentExactProxy: absentExactProxy{mm: mm}}

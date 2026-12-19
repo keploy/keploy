@@ -6,9 +6,8 @@
 # as NAME=value for `sudo env`, what every such run names besides its own
 # variables: the switches a workflow sets for keploy (SUDO_SWITCHES), each only
 # while it is set, an empty value included.
-# - KEPLOY_EXACT_VIEW_VERIFY=1 runs the agent's exact view in verify mode under
-#   the proven switch; keploy reads it from its own environment
-#   (provenswitch.AgentArgs).
+# - KEPLOY_EXACT_VIEW_VERIFY=1 runs the agent's exact view in verify mode;
+#   keploy reads it from its own environment (proxy.ExactViewVerifyAgentArgs).
 # - KEPLOY_PG_V3_LOG_BIND_VALUES=1 puts the raw bind values in the Postgres
 #   replayer's miss lines.
 # - KEPLOY_INTERNAL=1, which every workflow sets, emits keploy_internal_env=true

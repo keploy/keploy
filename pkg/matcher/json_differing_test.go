@@ -89,9 +89,9 @@ var fieldsDifferingRows = []fieldsDifferingRow{
 	{name: "arrays of arrays in another order", exp: `{"m":[[1],[2]]}`, act: `{"m":[[2],[1]]}`, want: []string{"m[][]"}},
 	{name: "a field differs under a declared field's object", exp: `{"f":{"x":1,"y":1}}`, act: `{"f":{"x":1,"y":2}}`, known: map[string][]string{"f.x": {}}, want: []string{"f.y"}},
 	{name: "an entry naming the whole document", exp: `[1]`, act: `{"a":1}`, known: map[string][]string{"": {}}},
-	// With the proven switch off a learned entry names every path its key
-	// is in, "items[].identifier" too; on, only the paths it begins.
-	{name: "learned noise and a field whose name holds its key", exp: `{"items":[{"id":1,"identifier":"a"}]}`, act: `{"items":[{"id":2,"identifier":"b"}]}`, known: map[string][]string{"items[].id": {}}, learned: []string{"items[].id"}},
+	// A learned entry names only the field it begins, never a sibling field
+	// whose name merely contains its key ("items[].identifier").
+	{name: "learned noise and a field whose name holds its key", exp: `{"items":[{"id":1,"identifier":"a"}]}`, act: `{"items":[{"id":2,"identifier":"b"}]}`, known: map[string][]string{"items[].id": {}}, learned: []string{"items[].id"}, want: []string{"items[].identifier"}},
 }
 
 // DecodedJSONFieldsDiffering compares two documents both ways and whole, and

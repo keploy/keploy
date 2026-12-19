@@ -103,8 +103,8 @@ env:
   # Every run under the proven switch (KEPLOY_PROVEN=1) runs the agent's exact
   # view in verify mode: each read the view keeps materialised is recomputed,
   # and any difference fails that read (pkg/agent/proxy exact_view_verify.go).
-  # The client passes it to the agent as --exact-view-verify under the switch
-  # only (provenswitch.AgentArgs); a run without the switch is unchanged.
+  # The client passes it to the agent as --exact-view-verify
+  # (proxy.ExactViewVerifyAgentArgs).
   KEPLOY_EXACT_VIEW_VERIFY: '1'
 
 jobs:
@@ -113,10 +113,8 @@ jobs:
     runs-on: ${{ inputs.runner }}
     name: mock-mode (record_replay_build)
     timeout-minutes: 30
-    # The mock lanes' runs without the proven switch; mock_linux_proven runs
-    # their runs under it.
     env:
-      MOCK_LANE_SWITCH: 'off'
+      MOCK_LANE_SWITCH: 'on'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -320,32 +318,6 @@ jobs:
         run: |
           bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-config-guard-linux.sh"
 
-      # keploy.yml's request noise reaches `keploy mock replay`: calls
-      # recorded with a Referer, replayed with none, are served their mocks
-      # when keploy.yml declares Referer noise, and miss when it declares
-      # none; the miss's hint then names the Referer under
-      # test.globalNoise.global.header. Without the switch only: this build
-      # refuses a replay under it.
-      - name: Run mock-mode header-noise e2e
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-header-noise-linux.sh"
-
-      # A call the recording lacks whose path differs from a recorded one's
-      # only at an id (GET /users/3 against GET /users/1 and /users/2) is
-      # served that recording, and the replay says so: a WARN naming the
-      # recording and the segment, the summary's answered_as_another, and
-      # the receipt's answeredAsAnother, with the run not counted as
-      # isolated; --strict fails it. Without the switch only: under it the
-      # matcher serves only a call's own recording, and this build refuses
-      # a replay under it.
-      - name: Run mock-mode another-id e2e
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-another-id-linux.sh"
-
       # `keploy mock record` on a terminal that hangs up -- SIGHUP, then the
       # terminal closed, with and without a gap between the two -- must stop
       # as it does on SIGTERM: by itself, with SIGTERM's exit code, leaving
@@ -460,108 +432,6 @@ jobs:
           REPLAY_BIN: ${{ steps.record.outputs.path }}
         run: |
           bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/variables-test-linux.sh"
-
-  # The mock lanes' runs under the proven switch (KEPLOY_PROVEN=1), which the
-  # flip makes the default: each lane's record under the switch, and the
-  # refusals this build makes there (a replay, a docker command, a second test
-  # process or open test). A job of its own, beside mock_linux's runs without
-  # the switch.
-  mock_linux_proven:
-    if: ${{ inputs.jobs_to_run == 'all' }}
-    runs-on: ${{ inputs.runner }}
-    name: mock-mode (record_replay_build, KEPLOY_PROVEN)
-    timeout-minutes: 30
-    env:
-      MOCK_LANE_SWITCH: 'on'
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          repository: keploy/keploy
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - id: record
-        uses: ./.github/actions/download-binary
-        with:
-          src: build
-
-      - name: Run mock-mode e2e (KEPLOY_PROVEN)
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-          REPLAY_BIN: ${{ steps.record.outputs.path }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-linux.sh"
-
-      - name: Run mock-mode non-destructive-record e2e (KEPLOY_PROVEN)
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-nondestructive-linux.sh"
-
-      - name: Run mock CLI exit-codes e2e (KEPLOY_PROVEN)
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-cli-exit-codes-linux.sh"
-
-      # Until release 2: a second test process claiming the run, and a test
-      # begun while another is open, are refused (422
-      # one_test_process_at_a_time, one_test_at_a_time); the run does not pass.
-      - name: Run mock-mode parallel refusal e2e (KEPLOY_PROVEN)
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-          REPLAY_BIN: ${{ steps.record.outputs.path }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-parallel-linux.sh"
-
-      - name: Run mock-mode stateful-dependency e2e (KEPLOY_PROVEN)
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-          REPLAY_BIN: ${{ steps.record.outputs.path }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-stateful-linux.sh"
-
-      - name: Run mock-mode process-churn e2e (KEPLOY_PROVEN)
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-          REPLAY_BIN: ${{ steps.record.outputs.path }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-process-churn-linux.sh"
-
-      - name: Run mock-mode container-keys e2e (KEPLOY_PROVEN)
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-          REPLAY_BIN: ${{ steps.record.outputs.path }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-container-keys-linux.sh"
-
-      - name: Run mock-mode offline e2e (KEPLOY_PROVEN)
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-offline-linux.sh"
-
-      - name: Run mock-mode agent-cannot-start e2e (KEPLOY_PROVEN)
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-agent-cannot-start-linux.sh"
-
-      - name: Run mock-mode config-guard e2e (KEPLOY_PROVEN)
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-config-guard-linux.sh"
-
-      - name: Run mock-mode hang-up e2e (KEPLOY_PROVEN)
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-hangup-linux.sh"
 
   # Strict HTTP matching under the proven switch (row S1), on keploy #4686's
   # request-drift app: its response never shows where or what its dependency
@@ -757,17 +627,8 @@ jobs:
         run: |
           bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/agent-clean-stop-linux.sh"
 
-      # keploy record and keploy test take --pass-through-ports (both
-      # spellings) beside keploy.yml's record.passThroughPorts telemetry
-      # rules: from v3.6.13 the flag stopped keploy record at startup, bound
-      # to that key ("expected a map or struct, got uint").
-      - name: Run pass-through-ports e2e (the flag beside keploy.yml's telemetry rules)
-        if: ${{ !cancelled() }}
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-          REPLAY_BIN: ${{ steps.record.outputs.path }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/golang/pass_through_ports/pass-through-ports-linux.sh"
+      # --pass-through-ports and bypassRules are deleted in proven mode (replaced
+      # by keploy.yml mock.real, covered by the real-dependencies e2e above).
 
       # The name keploy record gives an app it was given no name for, in real
       # git checkouts: the origin remote's repository name at the top folder,

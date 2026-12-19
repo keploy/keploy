@@ -926,7 +926,7 @@ echo "✓ the knob changed the status, not the dependency data"
 #      NOT CHECKED without it; under it every test owns its pokeapi mock, did
 #      not consume it (the path was rewritten), reports the miss, and fails.
 rm -rf ./keploy/reports
-KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "./http-pokeapi" --delay 7 --generateGithubActions=false 2>&1 | tee proven_logs.txt
+"$REPLAY_BIN" test -c "./http-pokeapi" --delay 7 --generateGithubActions=false 2>&1 | tee proven_logs.txt
 proven_rc=${PIPESTATUS[0]}
 if grep "WARNING: DATA RACE" proven_logs.txt; then
     echo "::error::Race condition detected in the proven-switch run"
@@ -934,7 +934,7 @@ if grep "WARNING: DATA RACE" proven_logs.txt; then
 fi
 "$REPLAY_BIN" report --format json > ndjson_proven.txt 2> ndjson_proven_err.txt
 if ! jq -es 'length > 0 and all(.status == "FAILED" and .dependencies_checked == true and ((.effects // []) | map(select(.matched == false)) | length > 0))' ndjson_proven.txt > /dev/null; then
-    echo "::error::under KEPLOY_PROVEN=1 every test of the mutated recording must own its recorded pokeapi call (membership, not tier: no KEPLOY_STRICT_MOCK_WINDOW here), report it unconsumed, and fail. Step 2 showed the same recording NOT CHECKED without the switch."
+    echo "::error::under every test of the mutated recording must own its recorded pokeapi call (membership, not tier: no KEPLOY_STRICT_MOCK_WINDOW here), report it unconsumed, and fail. Step 2 showed the same recording NOT CHECKED without the switch."
     jq -s 'map({test_case_id, status, dependencies_checked, effects: (.effects // [] | length)})' ndjson_proven.txt
     exit 1
 fi
@@ -948,7 +948,7 @@ for rf in "${proven_reports[@]}"; do
     fi
 done
 if [ "$proven_misses" != true ] || [ "$proven_rc" -eq 0 ]; then
-    echo "::error::under KEPLOY_PROVEN=1 the run must report the calls that got no recorded answer (unmatched_calls) and exit non-zero; reported=$proven_misses exit=$proven_rc"
+    echo "::error::under the run must report the calls that got no recorded answer (unmatched_calls) and exit non-zero; reported=$proven_misses exit=$proven_rc"
     tail -40 proven_logs.txt
     exit 1
 fi
@@ -959,7 +959,7 @@ echo "✓ KEPLOY_PROVEN=1: every test owned its recorded call, the miss was repo
 #      and the run exits 0. This is what keeps 12a and 12c honest: DNS and
 #      protocol-phase mocks are not owned, and a consumed session-tier mock
 #      reads as consumed.
-KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "./http-pokeapi" --path ./pristine-run --delay 7 --generateGithubActions=false 2>&1 | tee proven_pristine_logs.txt
+"$REPLAY_BIN" test -c "./http-pokeapi" --path ./pristine-run --delay 7 --generateGithubActions=false 2>&1 | tee proven_pristine_logs.txt
 proven_pristine_rc=${PIPESTATUS[0]}
 if grep "WARNING: DATA RACE" proven_pristine_logs.txt; then
     echo "::error::Race condition detected in the proven-switch control run"
@@ -967,7 +967,7 @@ if grep "WARNING: DATA RACE" proven_pristine_logs.txt; then
 fi
 "$REPLAY_BIN" report --format json --path ./pristine-run > ndjson_proven_pristine.txt 2> ndjson_proven_pristine_err.txt
 if [ "$proven_pristine_rc" -ne 0 ] || ! jq -es 'length > 0 and all(.status == "PASSED")' ndjson_proven_pristine.txt > /dev/null; then
-    echo "::error::under KEPLOY_PROVEN=1 the unmutated recording must replay green (exit $proven_pristine_rc). A red test here is a false red: a mock its test did consume read as unconsumed, or a protocol-phase/DNS mock was required of a test."
+    echo "::error::under the unmutated recording must replay green (exit $proven_pristine_rc). A red test here is a false red: a mock its test did consume read as unconsumed, or a protocol-phase/DNS mock was required of a test."
     jq -s 'map({test_case_id, status, dependencies_checked, effects})' ndjson_proven_pristine.txt
     tail -40 proven_pristine_logs.txt
     exit 1
@@ -1005,46 +1005,32 @@ fi
 OWNER="$owner" LENDER="$lender" yq -i '(.tests[] | select(.id == strenv(OWNER)) | .mock_entries) += [(.tests[] | select(.id == strenv(LENDER)) | .mock_entries[] | select(.kind != "DNS"))]' "$uc_mappings"
 echo "made $owner own $lender's recorded call $lent_mock"
 
-for phase in off on; do
-    rm -rf ./unconsumed-run/keploy/reports
-    if [ "$phase" = on ]; then
-        KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "./http-pokeapi" --path ./unconsumed-run --delay 7 --generateGithubActions=false 2>&1 | tee "unconsumed_${phase}_logs.txt"
-    else
-        "$REPLAY_BIN" test -c "./http-pokeapi" --path ./unconsumed-run --delay 7 --generateGithubActions=false 2>&1 | tee "unconsumed_${phase}_logs.txt"
-    fi
-    uc_rc=${PIPESTATUS[0]}
-    if grep "WARNING: DATA RACE" "unconsumed_${phase}_logs.txt"; then
-        echo "::error::Race condition detected in the unconsumed-mock run (switch $phase)"
-        exit 1
-    fi
-    "$REPLAY_BIN" report --format json --path ./unconsumed-run > "ndjson_unconsumed_${phase}.txt" 2>/dev/null
-    if [ "$phase" = off ]; then
-        if [ "$uc_rc" -ne 0 ] || ! jq -es 'length > 0 and all(.status == "PASSED")' "ndjson_unconsumed_${phase}.txt" > /dev/null; then
-            echo "::error::control: without the switch the extra session-tier mock is not checked, so every test must pass (exit $uc_rc)"
-            jq -s 'map({test_case_id, status})' "ndjson_unconsumed_${phase}.txt"
-            exit 1
-        fi
-        continue
-    fi
-    if ! OWNER="$owner" jq -es 'length > 0 and all(if .test_case_id == env.OWNER then .status == "FAILED" and ((.effects // []) | map(select(.matched == false)) | length > 0) else .status == "PASSED" end)' "ndjson_unconsumed_${phase}.txt" > /dev/null; then
-        echo "::error::under KEPLOY_PROVEN=1, $owner, which owns a recorded call it never makes, must fail with that call reported unconsumed, and every other test must pass"
-        jq -s 'map({test_case_id, status, effects})' "ndjson_unconsumed_${phase}.txt"
-        exit 1
-    fi
-    if [ "$uc_rc" -eq 0 ]; then
-        echo "::error::under KEPLOY_PROVEN=1 a failed test must make the run exit non-zero"
-        exit 1
-    fi
-    # The evidence names the mock (failure_info.unconsumed_mocks), not only a
-    # display row: what a judge builds unconsumed_mock evidence from.
-    uc_report=$(ls -1t ./unconsumed-run/keploy/reports/test-run-*/test-set-*-report.yaml | head -n 1)
-    if ! OWNER="$owner" yq '.tests[] | select(.test_case_id == strenv(OWNER)) | .failure_info.unconsumed_mocks[].name' "$uc_report" | grep -qx "$lent_mock"; then
-        echo "::error::under KEPLOY_PROVEN=1 $owner's report row must name the recorded call it did not make ($lent_mock) under failure_info.unconsumed_mocks"
-        OWNER="$owner" yq '.tests[] | select(.test_case_id == strenv(OWNER)) | .failure_info' "$uc_report"
-        exit 1
-    fi
-done
-echo "✓ KEPLOY_PROVEN=1: a test that no longer makes a recorded call fails, with the call named, and nothing else does"
+rm -rf ./unconsumed-run/keploy/reports
+"$REPLAY_BIN" test -c "./http-pokeapi" --path ./unconsumed-run --delay 7 --generateGithubActions=false 2>&1 | tee "unconsumed_on_logs.txt"
+uc_rc=${PIPESTATUS[0]}
+if grep "WARNING: DATA RACE" "unconsumed_on_logs.txt"; then
+    echo "::error::Race condition detected in the unconsumed-mock run"
+    exit 1
+fi
+"$REPLAY_BIN" report --format json --path ./unconsumed-run > "ndjson_unconsumed_on.txt" 2>/dev/null
+if ! OWNER="$owner" jq -es 'length > 0 and all(if .test_case_id == env.OWNER then .status == "FAILED" and ((.effects // []) | map(select(.matched == false)) | length > 0) else .status == "PASSED" end)' "ndjson_unconsumed_on.txt" > /dev/null; then
+    echo "::error::$owner, which owns a recorded call it never makes, must fail with that call reported unconsumed, and every other test must pass"
+    jq -s 'map({test_case_id, status, effects})' "ndjson_unconsumed_on.txt"
+    exit 1
+fi
+if [ "$uc_rc" -eq 0 ]; then
+    echo "::error::a failed test must make the run exit non-zero"
+    exit 1
+fi
+# The evidence names the mock (failure_info.unconsumed_mocks), not only a
+# display row: what a judge builds unconsumed_mock evidence from.
+uc_report=$(ls -1t ./unconsumed-run/keploy/reports/test-run-*/test-set-*-report.yaml | head -n 1)
+if ! OWNER="$owner" yq '.tests[] | select(.test_case_id == strenv(OWNER)) | .failure_info.unconsumed_mocks[].name' "$uc_report" | grep -qx "$lent_mock"; then
+    echo "::error::$owner's report row must name the recorded call it did not make ($lent_mock) under failure_info.unconsumed_mocks"
+    OWNER="$owner" yq '.tests[] | select(.test_case_id == strenv(OWNER)) | .failure_info' "$uc_report"
+    exit 1
+fi
+echo "✓ a test that no longer makes a recorded call fails, with the call named, and nothing else does"
 
 # 13. STRICT FAILURE UNDER THE PROVEN SWITCH (KEPLOY_PROVEN=1, the proven
 #     model's staging gate). Step 9's run, unchanged except for the switch: no
@@ -1054,7 +1040,7 @@ echo "✓ KEPLOY_PROVEN=1: a test that no longer makes a recorded call fails, wi
 #     FAILED whatever its mocks did, and the run is red: the switch is the only
 #     difference, so it is the only reason.
 rm -rf ./keploy/reports
-KEPLOY_STRICT_MOCK_WINDOW=1 KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "./http-pokeapi" --delay 7 --generateGithubActions=false 2>&1 | tee proven_strict_logs.txt
+KEPLOY_STRICT_MOCK_WINDOW=1 "$REPLAY_BIN" test -c "./http-pokeapi" --delay 7 --generateGithubActions=false 2>&1 | tee proven_strict_logs.txt
 proven_strict_rc=${PIPESTATUS[0]}
 if grep "WARNING: DATA RACE" proven_strict_logs.txt; then
     echo "::error::Race condition detected in the proven-switch run"
@@ -1062,16 +1048,16 @@ if grep "WARNING: DATA RACE" proven_strict_logs.txt; then
 fi
 "$REPLAY_BIN" report --format json > ndjson_proven_strict.txt 2> ndjson_proven_strict_err.txt
 if ! jq -es 'length > 0 and all(.status == "FAILED")' ndjson_proven_strict.txt > /dev/null; then
-    echo "::error::under KEPLOY_PROVEN=1 a test whose response differs while its mock set diverged must be FAILED (strict failure is always on), not demoted to OBSOLETE as step 9's identical run without the switch demoted it."
+    echo "::error::under a test whose response differs while its mock set diverged must be FAILED (strict failure is always on), not demoted to OBSOLETE as step 9's identical run without the switch demoted it."
     jq -s 'map({test_case_id, status})' ndjson_proven_strict.txt
     exit 1
 fi
 if [ "$proven_strict_rc" -eq 0 ]; then
-    echo "::error::under KEPLOY_PROVEN=1 the run exited 0 with every test FAILED; step 9's identical run without the switch exited $strict_rc"
+    echo "::error::under the run exited 0 with every test FAILED; step 9's identical run without the switch exited $strict_rc"
     tail -40 proven_strict_logs.txt
     exit 1
 fi
-echo "✓ KEPLOY_PROVEN=1 vetoed the OBSOLETE demotion: every test FAILED and the run exited $proven_strict_rc (step 9 without the switch: OBSOLETE and not judged, exit $strict_rc)"
+echo "✓ vetoed the OBSOLETE demotion: every test FAILED and the run exited $proven_strict_rc (step 9 without the switch: OBSOLETE and not judged, exit $strict_rc)"
 
 # 14. STRICT HTTP MATCHING UNDER THE PROVEN SWITCH (design v14 row S1). Step
 #     12b is the control: the recording as recorded replays green under the
@@ -1102,41 +1088,27 @@ s1_case() {
         echo "::error::S1 case $name wrote '$written' on $changed of $http recorded HTTP calls"
         exit 1
     fi
-    for phase in off on; do
-        rm -rf "$dir/keploy/reports"
-        if [ "$phase" = on ]; then
-            KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "./http-pokeapi" --path "$dir" --delay 7 --generateGithubActions=false 2>&1 | tee "s1_${name}_${phase}_logs.txt"
-        else
-            "$REPLAY_BIN" test -c "./http-pokeapi" --path "$dir" --delay 7 --generateGithubActions=false 2>&1 | tee "s1_${name}_${phase}_logs.txt"
-        fi
-        rc=${PIPESTATUS[0]}
-        if grep "WARNING: DATA RACE" "s1_${name}_${phase}_logs.txt"; then
-            echo "::error::Race condition detected in S1 case $name (switch $phase)"
-            exit 1
-        fi
-        "$REPLAY_BIN" report --format json --path "$dir" > "ndjson_s1_${name}_${phase}.txt" 2>/dev/null
-        if [ "$phase" = off ]; then
-            if [ "$rc" -ne 0 ] || ! jq -es 'length > 0 and all(.status == "PASSED")' "ndjson_s1_${name}_${phase}.txt" > /dev/null; then
-                echo "::error::S1 case $name, control: without the switch the changed field is not compared, so every test must pass (exit $rc)"
-                jq -s 'map({test_case_id, status})' "ndjson_s1_${name}_${phase}.txt"
-                exit 1
-            fi
-            continue
-        fi
-        # Every test owns a pokeapi call (step 12a), so every test misses.
-        if [ "$rc" -eq 0 ] || ! jq -es 'length > 0 and all(.status == "FAILED")' "ndjson_s1_${name}_${phase}.txt" > /dev/null; then
-            echo "::error::S1 case $name: under KEPLOY_PROVEN=1 a call whose recorded $field differs must get no recorded answer and fail its test (exit $rc)"
-            jq -s 'map({test_case_id, status})' "ndjson_s1_${name}_${phase}.txt"
-            exit 1
-        fi
-        report=$(ls -1t "$dir"/keploy/reports/test-run-*/test-set-*-report.yaml | head -n 1)
-        if ! FIELD="$field" yq -e '[.tests[].failure_info.unmatched_calls[]?.field_diffs[]?.path] | any_c(. == strenv(FIELD))' "$report" > /dev/null; then
-            echo "::error::S1 case $name: under KEPLOY_PROVEN=1 the report must name $field as what differs in the call that got no recorded answer"
-            yq '.tests[].failure_info.unmatched_calls' "$report"
-            exit 1
-        fi
-    done
-    echo "✓ S1 $name: compared under KEPLOY_PROVEN=1 (the call missed, the report names $field), not compared without it"
+    rm -rf "$dir/keploy/reports"
+    "$REPLAY_BIN" test -c "./http-pokeapi" --path "$dir" --delay 7 --generateGithubActions=false 2>&1 | tee "s1_${name}_on_logs.txt"
+    rc=${PIPESTATUS[0]}
+    if grep "WARNING: DATA RACE" "s1_${name}_on_logs.txt"; then
+        echo "::error::Race condition detected in S1 case $name"
+        exit 1
+    fi
+    "$REPLAY_BIN" report --format json --path "$dir" > "ndjson_s1_${name}_on.txt" 2>/dev/null
+    # Every test owns a pokeapi call (step 12a), so every test misses.
+    if [ "$rc" -eq 0 ] || ! jq -es 'length > 0 and all(.status == "FAILED")' "ndjson_s1_${name}_on.txt" > /dev/null; then
+        echo "::error::S1 case $name: a call whose recorded $field differs must get no recorded answer and fail its test (exit $rc)"
+        jq -s 'map({test_case_id, status})' "ndjson_s1_${name}_on.txt"
+        exit 1
+    fi
+    report=$(ls -1t "$dir"/keploy/reports/test-run-*/test-set-*-report.yaml | head -n 1)
+    if ! FIELD="$field" yq -e '[.tests[].failure_info.unmatched_calls[]?.field_diffs[]?.path] | any_c(. == strenv(FIELD))' "$report" > /dev/null; then
+        echo "::error::S1 case $name: the report must name $field as what differs in the call that got no recorded answer"
+        yq '.tests[].failure_info.unmatched_calls' "$report"
+        exit 1
+    fi
+    echo "✓ S1 $name: compared in proven mode (the call missed, the report names $field)"
 }
 
 # 14a. The host: the same request to another authority is another dependency.
@@ -1166,7 +1138,7 @@ fi
 for phase in off on; do
     rm -rf ./s1-credential-run/keploy/reports
     if [ "$phase" = on ]; then
-        KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "./http-pokeapi" --path ./s1-credential-run --delay 7 --generateGithubActions=false 2>&1 | tee "s1_credential_${phase}_logs.txt"
+        "$REPLAY_BIN" test -c "./http-pokeapi" --path ./s1-credential-run --delay 7 --generateGithubActions=false 2>&1 | tee "s1_credential_${phase}_logs.txt"
     else
         "$REPLAY_BIN" test -c "./http-pokeapi" --path ./s1-credential-run --delay 7 --generateGithubActions=false 2>&1 | tee "s1_credential_${phase}_logs.txt"
     fi
@@ -1184,13 +1156,13 @@ for phase in off on; do
     if [ "$phase" = on ]; then
         cred_report=$(ls -1t ./s1-credential-run/keploy/reports/test-run-*/test-set-*-report.yaml | head -n 1)
         if ! FIELD="header.authorization" yq -e '[.tests[].failure_info.unmatched_calls[]?.field_diffs[]?.path] | any_c(. == strenv(FIELD))' "$cred_report" > /dev/null; then
-            echo "::error::S1 case credential: under KEPLOY_PROVEN=1 the report must name header.authorization as what differs in the call that got no recorded answer"
+            echo "::error::S1 case credential: under the report must name header.authorization as what differs in the call that got no recorded answer"
             yq '.tests[].failure_info.unmatched_calls' "$cred_report"
             exit 1
         fi
     fi
 done
-echo "✓ S1 credential: missing recorded Authorization failed both default mode and KEPLOY_PROVEN=1 (with header.authorization reported)"
+echo "✓ S1 credential: missing recorded Authorization failed both default mode and (with header.authorization reported)"
 
 # 14d. NOT a difference: the same client in another version. The User-Agent
 #      is compared by its first product token's name, so this recording still
@@ -1206,7 +1178,7 @@ if ! grep -q 'User-Agent: .*/99.0' ./s1-ua-version-run/keploy/test-set-*/mocks.y
     echo "::error::S1 case ua-version changed no recorded User-Agent"
     exit 1
 fi
-KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "./http-pokeapi" --path ./s1-ua-version-run --delay 7 --generateGithubActions=false 2>&1 | tee s1_ua_version_logs.txt
+"$REPLAY_BIN" test -c "./http-pokeapi" --path ./s1-ua-version-run --delay 7 --generateGithubActions=false 2>&1 | tee s1_ua_version_logs.txt
 ua_rc=${PIPESTATUS[0]}
 if grep "WARNING: DATA RACE" s1_ua_version_logs.txt; then
     echo "::error::Race condition detected in S1 case ua-version"
@@ -1214,7 +1186,7 @@ if grep "WARNING: DATA RACE" s1_ua_version_logs.txt; then
 fi
 "$REPLAY_BIN" report --format json --path ./s1-ua-version-run > ndjson_s1_ua_version.txt 2>/dev/null
 if [ "$ua_rc" -ne 0 ] || ! jq -es 'length > 0 and all(.status == "PASSED")' ndjson_s1_ua_version.txt > /dev/null; then
-    echo "::error::S1 case ua-version: under KEPLOY_PROVEN=1 a recording made by another version of the same client must still answer (exit $ua_rc)"
+    echo "::error::S1 case ua-version: under a recording made by another version of the same client must still answer (exit $ua_rc)"
     jq -s 'map({test_case_id, status})' ndjson_s1_ua_version.txt
     exit 1
 fi
@@ -1232,12 +1204,12 @@ echo "    the demoted wrong answers were not judged (OBSOLETE, verdict_unknown, 
 echo "    INTERNAL_ERR for the stale mapping, run red), and --assert-dependencies"
 echo "    moved them to FAILED (set FAILED), which no knob-independent label can"
 echo "    fake;"
-echo "  - under KEPLOY_PROVEN=1 a test owns every data-plane mock its mapping"
+echo "  - under a test owns every data-plane mock its mapping"
 echo "    lists: the unmutated recording replays green, and a test fails when it"
 echo "    does not make a call it recorded or a call got no recorded answer."
-echo "  - under KEPLOY_PROVEN=1 strict failure is on for everyone: the same run"
+echo "  - under strict failure is on for everyone: the same run"
 echo "    FAILED its tests instead of demoting them to OBSOLETE, and went red."
-echo "  - under KEPLOY_PROVEN=1 HTTP matching is strict (S1): a recorded call to"
+echo "  - under HTTP matching is strict (S1): a recorded call to"
 echo "    another host, from another client or with a credential the app does not"
 echo "    send answers nothing, and the report names the field; another version"
 echo "    of the same client still answers."

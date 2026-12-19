@@ -12,7 +12,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -88,7 +87,6 @@ func TestTheFullRoundsVariablePassNeverAnswersACallOneMoreThanTheTestRecorded(t 
 		for _, round := range []string{"replay", "full round"} {
 			for _, v := range []string{"plain", "traced", "body noise", "URL noise"} {
 				t.Run(rules+"/"+round+"/"+v, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, "1")
 					p := startedDrainProxy(t, 100)
 					p.learnTracker = learn.NewTracker()
 					start := time.Now().Add(time.Second)

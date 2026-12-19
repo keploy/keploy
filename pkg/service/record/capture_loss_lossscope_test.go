@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -37,7 +36,6 @@ const afterLast = "after the last test case was recorded, and no test case holds
 // fails (design v14 §7.5: evidence charged to no test). Before, nothing read
 // the count after the last test case, and such a recording passed.
 func TestARecordingThatLostACaptureAfterItsLastTestCaseFails(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 
 	// Nothing lost while the test cases ran; 2 after.
 	failed, logs := watchThenFinal(t, &countingInstr{answers: []models.CaptureLosses{pid(1), pid(1), pid(1), pid(3)}}, "test-1", "test-2", "")
@@ -74,7 +72,6 @@ func TestARecordingThatLostACaptureAfterItsLastTestCaseFails(t *testing.T) {
 // A final read that fails leaves what was lost after the last test case
 // unknown: the recording is not verified, and fails.
 func TestARecordingWhoseFinalCountCannotBeReadIsNotVerified(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	failed, logs := watchThenFinal(t, &countingInstr{answers: []models.CaptureLosses{pid(1)}, errAt: map[int]error{3: errors.New("connection reset")}}, "test-1", "")
 	if !failed || logs.FilterMessageSnippet("after the last test case was recorded").Len() != 1 {
 		t.Fatalf("failed %v; want the recording not verified for its final read", failed)

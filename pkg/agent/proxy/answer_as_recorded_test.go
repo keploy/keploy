@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // The variables the agent hands for a test to answer as recorded, before the
@@ -14,7 +13,6 @@ import (
 // cases, given after them, leave them as they are. A hand of none drops what
 // was handed before.
 func TestVariablesAnsweredAsRecordedAreLeftForTheirOwnTestsScopeOnly(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const slow = "run-appId0-13"
 	p, mm, _, open := caseBindsProxy(t)
 	answers := func() bool { return mm.vars.AnsweredAsRecorded(slow) }

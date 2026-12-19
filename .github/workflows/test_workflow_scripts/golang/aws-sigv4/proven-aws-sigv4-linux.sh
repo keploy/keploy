@@ -153,10 +153,10 @@ replay() {
     shift
     before="$(newest_run)"
     # shellcheck disable=SC2086
-    sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" ${PROVEN:+KEPLOY_PROVEN=1} "$REPLAY_BIN" test -c "env $ENVS $* ./aws-app" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "env $ENVS $* ./aws-app" \
         --delay 1 --health-path /healthz --generateGithubActions=false --disable-tele >"$name.log" 2>&1 </dev/null
     RC=$?
-    verify_ran "${PROVEN:+1}" "$name.log" || FAIL=$((FAIL + 1))
+    verify_ran 1 "$name.log" || FAIL=$((FAIL + 1))
     own
     if [ "$(newest_run)" = "$before" ] || [ ! -f "$(REPORT)" ]; then
         fail "$name: keploy test wrote no report (exit $RC)"
@@ -181,16 +181,14 @@ expect_miss() {
         fail "$1: the report's differs do not name $2"
 }
 
-PROVEN=1 replay proven-same
-expect_pass "1 (KEPLOY_PROVEN=1, unchanged)"
-PROVEN=1 replay proven-region AWS_REGION=eu-west-1
-expect_miss "2 (KEPLOY_PROVEN=1, another region)" header.authorization.region
-PROVEN=1 replay proven-keyid AWS_ACCESS_KEY_ID=other
-expect_pass "3 (KEPLOY_PROVEN=1, another access key id)"
-PROVEN=1 replay proven-session AWS_ACCESS_KEY_ID=ASIATEMPORARY AWS_SESSION_TOKEN=session-token-1
-expect_pass "4 (KEPLOY_PROVEN=1, temporary credentials)"
-PROVEN="" replay off-same
-expect_pass "5 (switch off)"
+replay proven-same
+expect_pass "1 (unchanged)"
+replay proven-region AWS_REGION=eu-west-1
+expect_miss "2 (another region)" header.authorization.region
+replay proven-keyid AWS_ACCESS_KEY_ID=other
+expect_pass "3 (another access key id)"
+replay proven-session AWS_ACCESS_KEY_ID=ASIATEMPORARY AWS_SESSION_TOKEN=session-token-1
+expect_pass "4 (temporary credentials)"
 
 if [ "$FAIL" -eq 0 ]; then
     echo "proven AWS SigV4 e2e passed"

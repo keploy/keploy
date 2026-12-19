@@ -205,24 +205,6 @@ func TestBackgroundOfReadsEachExactKeyInItsOwnRegistration(t *testing.T) {
 	}
 }
 
-// The background is settled by the background rules only under the proven switch: a
-// staging that names them reaching an agent without it (one run with the
-// switch off, whatever its client sent) settles none, and every worker-scope
-// recording keeps today's gating.
-func TestSettleBackgroundNeedsTheSwitch(t *testing.T) {
-	registerTestQueue(t)
-	a := &Agent{logger: zap.NewNop()}
-	ex := &models.ExactServing{Stage: true, Background: models.RecordedWithS12Routing}
-	t.Setenv("KEPLOY_PROVEN", "")
-	if bg := a.settleBackground(ex); bg != nil {
-		t.Fatalf("without the switch the background is settled: %+v", bg)
-	}
-	t.Setenv("KEPLOY_PROVEN", "1")
-	if bg := a.settleBackground(ex); bg == nil {
-		t.Fatal("under the switch a staging naming the background rules settles no background")
-	}
-}
-
 // A staging that names the background rules (models.ExactServing.Background) opens
 // under them, withdrawing the previous set's, before it installs any view, so
 // every view it installs reads the set as served by them (the view it serves
@@ -255,15 +237,8 @@ func TestTheS12StagingTellsTheProxyItsRulesAndReachesANoSiblingRecording(t *test
 		// then on are no staging's.
 		{"today's rules", true, "", []string{"stage:", "||"}, []string{"", ""}, []string{"w-delete"}},
 		{"the background rules, a proxy that cannot serve them", true, models.RecordedWithS12Routing, nil, nil, []string{"w-delete"}},
-		// Without the switch nothing is staged exactly: nothing is told.
-		{"the background rules named without the switch", false, models.RecordedWithS12Routing, nil, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.on {
-				t.Setenv("KEPLOY_PROVEN", "1")
-			} else {
-				t.Setenv("KEPLOY_PROVEN", "")
-			}
 			t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "1")
 			p := &backgroundExactProxy{}
 			var proxy coreAgent.Proxy = p

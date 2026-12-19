@@ -14,12 +14,12 @@ import (
 
 	"github.com/distribution/reference"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/agentargs"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/pkg/platform/telemetry"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -838,11 +838,9 @@ func clientPIDNSSuffix() string {
 	return ""
 }
 
-// provenSuffix carries the proven model's staging switch into the agent
-// container, which is not given KEPLOY_PROVEN: " --proven" when the switch is
-// on, "" otherwise, so the alias is byte-identical to before with it off.
+// provenSuffix forwards --exact-view-verify when KEPLOY_EXACT_VIEW_VERIFY=1.
 func provenSuffix() string {
-	args := provenswitch.AgentArgs()
+	args := proxy.ExactViewVerifyAgentArgs()
 	if len(args) == 0 {
 		return ""
 	}

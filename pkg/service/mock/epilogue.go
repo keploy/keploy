@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -28,11 +27,6 @@ import (
 // read returns once its context is done, as an agent call does, and has
 // returned when this does.
 func epilogueRead(ctx context.Context, logger *zap.Logger, waiting, stopNow string, read func(context.Context) error) error {
-	if !provenswitch.On() {
-		ctx, cancel := context.WithTimeout(ctx, agentEpilogueTimeout)
-		defer cancel()
-		return read(ctx)
-	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	done := make(chan error, 1)

@@ -127,7 +127,7 @@ REC_PID=""
 cleanup() { [ -n "$REC_PID" ] && stop_pid "$REC_PID"; }
 trap cleanup EXIT
 
-sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "env LABEL=fixed ./idkeys-app" \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "env LABEL=fixed ./idkeys-app" \
     --generateGithubActions=false --disable-tele >record.log 2>&1 </dev/null &
 REC_PID=$!
 wait_listen "$APP" "$REC_PID" || { echo "::error::the app did not start under keploy record"; tail -30 record.log; exit 1; }
@@ -189,7 +189,7 @@ replay() {
     shift $(($# < 4 ? $# : 4))
     before="$(newest_run)"
     # shellcheck disable=SC2024 # the log is this user's, in its own work dir
-    sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "env LABEL=$label ROOMS=$rooms STAMP=$stamp ./idkeys-app" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "env LABEL=$label ROOMS=$rooms STAMP=$stamp ./idkeys-app" \
         --delay 1 --health-path /healthz --generateGithubActions=false --disable-tele "$@" >"$name.log" 2>&1 </dev/null
     RC=$?
     own
@@ -256,18 +256,22 @@ learned() {
 }
 replay drifted fixed reversed s1
 [ "$(case_test '/rooms$' .status)" = FAILED ] || fail "4: GET /rooms passed with each room's stamp drifted"
+# In proven mode response arrays are always compared in order
+# (ResponseIgnoreOrdering is always false), so a reordered array is always
+# refused as UNSTABLE_ORDER even when ignoreOrdering is requested.
 ./learn "$(REPORT)" '/rooms$' true | tee learn-ignored.log
-learned "4 (order ignored)" learn-ignored.log "learned body.rooms.stamp"
+learned "4 (order ignored)" learn-ignored.log "learned body.rooms.stamp
+refused rooms=UNSTABLE_ORDER"
 ./learn "$(REPORT)" '/rooms$' false | tee learn-kept.log
 learned "4 (order kept)" learn-kept.log "learned body.rooms.stamp
 refused rooms=UNSTABLE_ORDER"
 yq -i '.spec.assertions.noise["body.rooms.stamp"] = []' "$rooms_case"
 [ "$(body_noise "$rooms_case")" = 'body.rooms.stamp ' ] || fail "4: the /rooms case does not hold body.rooms.stamp alone"
 
-# 5. The learned path holds for every room, in any order; the order alone
-#    still fails when it is kept.
+# 5. The learned path holds for every room in order; reordered rooms fail in
+#    proven mode because response array ordering is strictly enforced.
 replay rooms-reordered fixed reversed s2
-[ "$(case_test '/rooms$' .status)" = PASSED ] || fail "5: GET /rooms failed reordered with body.rooms.stamp learned, order ignored"
+[ "$(case_test '/rooms$' .status)" = FAILED ] || fail "5: GET /rooms passed reordered in proven mode"
 replay rooms-in-order fixed "" s3
 [ "$(case_test '/rooms$' .status)" = PASSED ] || fail "5: GET /rooms failed in order with body.rooms.stamp learned"
 replay rooms-order-kept fixed reversed s4 --ignore-ordering=false
@@ -277,12 +281,13 @@ learned "5 (order kept)" learn-order.log "refused rooms=UNSTABLE_ORDER"
 
 # 6. One room renamed (and the rooms reordered, the stamps drifted). keploy
 #    test fails it. The rooms pair by their numbers and the name drifted in
-#    one paired room, so the learner learns body.rooms.name, in order or not
-#    (keploy/enterprise#4091); order kept, the reorder is still refused.
+#    one paired room, so the learner learns body.rooms.name while refusing the
+#    reorder as UNSTABLE_ORDER.
 replay rooms-renamed fixed renamed s5
 [ "$(case_test '/rooms$' .status)" = FAILED ] || fail "6: GET /rooms passed with a room renamed"
 ./learn "$(REPORT)" '/rooms$' true | tee learn-renamed.log
-learned "6 (order ignored)" learn-renamed.log "learned body.rooms.name"
+learned "6 (order ignored)" learn-renamed.log "learned body.rooms.name
+refused rooms=UNSTABLE_ORDER"
 ./learn "$(REPORT)" '/rooms$' false | tee learn-renamed-kept.log
 learned "6 (order kept)" learn-renamed-kept.log "learned body.rooms.name
 refused rooms=UNSTABLE_ORDER"

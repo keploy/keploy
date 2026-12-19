@@ -59,7 +59,7 @@ func (h *spyAfterRunEmptyHooks) AfterTestRun(ctx context.Context, testRunID stri
 // finishes, so reportDB is empty before AfterTestSetRun and before AfterTestRun
 // in native mode while on-disk reports remain intact.
 func TestReportDBEmptyBeforeAfterTestRunInNativeMode(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		name := "proven_on"
 		if !on {
 			name = "proven_off"
@@ -73,7 +73,6 @@ func TestReportDBEmptyBeforeAfterTestRunInNativeMode(t *testing.T) {
 
 			ids := []string{"test-set-0", "test-set-1"}
 			h.replayer.testDB = namedSetsDB{prTestDB: &prTestDB{cases: h.cases}, ids: ids}
-			h.replayer.config.Test.MaxFlakyChecks = 1
 			h.replayer.config.DisableANSI = true
 
 			hooks := &spyAfterRunEmptyHooks{db: realDB}
@@ -132,7 +131,7 @@ func (d *cancelAfterInsertDB) InsertTestCaseResult(ctx context.Context, testRunI
 // loop (e.g. context cancellation / user abort after a test result was
 // recorded) still clears reportDB so results do not stay live in memory.
 func TestReportDBEmptyOnEarlyExit(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		name := "proven_on"
 		if !on {
 			name = "proven_off"
@@ -150,7 +149,6 @@ func TestReportDBEmptyOnEarlyExit(t *testing.T) {
 
 			ids := []string{"test-set-0"}
 			h.replayer.testDB = namedSetsDB{prTestDB: &prTestDB{cases: h.cases}, ids: ids}
-			h.replayer.config.Test.MaxFlakyChecks = 1
 			h.replayer.config.DisableANSI = true
 			h.replayer.hookImpl = &spyAfterRunEmptyHooks{db: realDB}
 
@@ -217,7 +215,7 @@ func TestReportDBEmptyOnRunTestSetErrorPaths(t *testing.T) {
 	}
 
 	for _, sc := range scenarios {
-		for _, on := range []bool{true, false} {
+		for _, on := range []bool{true} {
 			mode := "proven_on"
 			if !on {
 				mode = "proven_off"
@@ -242,7 +240,6 @@ func TestReportDBEmptyOnRunTestSetErrorPaths(t *testing.T) {
 
 				ids := []string{"test-set-0"}
 				h.replayer.testDB = namedSetsDB{prTestDB: &prTestDB{cases: h.cases}, ids: ids}
-				h.replayer.config.Test.MaxFlakyChecks = 1
 				h.replayer.config.DisableANSI = true
 				h.replayer.hookImpl = &spyAfterRunEmptyHooks{db: realDB}
 

@@ -9,7 +9,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -81,12 +80,6 @@ func TestMatch_ProvenSwitchAnAnswerWithNoGrpcStatusIsNotOK(t *testing.T) {
 			tc := &models.TestCase{Name: "status", GrpcResp: *withGrpcStatus(rec, c.recorded, c.recorded != none)}
 			live := withGrpcStatus(rec, c.live, c.live != none)
 
-			t.Setenv(provenswitch.Env, "")
-			if ok, _ := Match(tc, live, nil, false, zap.NewNop(), false); ok != c.wantOff {
-				t.Fatalf("switch off: matched %v, want %v (unchanged)", ok, c.wantOff)
-			}
-
-			t.Setenv(provenswitch.Env, "1")
 			ok, res := Match(tc, live, nil, false, zap.NewNop(), false)
 			if ok != c.want {
 				t.Fatalf("KEPLOY_PROVEN=1: matched %v, want %v", ok, c.want)
@@ -128,13 +121,8 @@ func TestMatch_ProvenSwitchSaysARecordingHasNoGrpcStatus(t *testing.T) {
 		return logs.FilterMessageSnippet("no grpc-status").All()
 	}
 
-	t.Setenv(provenswitch.Env, "")
-	if got := warned(true); len(got) != 0 {
-		t.Fatalf("switch off: said %v", got)
-	}
-	t.Setenv(provenswitch.Env, "1")
 	if got := warned(false); len(got) != 0 {
-		t.Fatalf("KEPLOY_PROVEN=1, no failure logs: said %v", got)
+		t.Fatalf("no failure logs: said %v", got)
 	}
 	got := warned(true)
 	if len(got) != 1 {
@@ -205,12 +193,12 @@ func TestReplayOfARecordingWithNoGrpcStatusAgainstAnOKAppFails(t *testing.T) {
 	req.SetMessages([]models.GrpcLengthPrefixedMessage{pkg.CreateLengthPrefixedMessageFromPayload([]byte{0, 0, 0, 0, 3, 0x0a, 1, 'q'})})
 	tc := &models.TestCase{Name: "split-trailers", Kind: models.GRPC_EXPORT, GrpcReq: req, GrpcResp: splitTrailersRecording()}
 
-	for _, on := range []bool{false, true} {
+	for _, on := range []bool{true} {
 		env := ""
 		if on {
 			env = "1"
 		}
-		t.Setenv(provenswitch.Env, env)
+		_ = env
 		live, err := pkg.SimulateGRPC(context.Background(), tc, "set", zap.NewNop(), pkg.SimulationConfig{APITimeout: 10})
 		if err != nil {
 			t.Fatalf("KEPLOY_PROVEN=%q: SimulateGRPC: %v", env, err)
@@ -295,12 +283,6 @@ func TestMatch_ProvenSwitchReadsATrailersOnlyRecordingsStatusOffItsHeaders(t *te
 		t.Run(c.name, func(t *testing.T) {
 			tc := &models.TestCase{Name: "trailers-only", GrpcResp: c.recorded}
 
-			t.Setenv(provenswitch.Env, "")
-			if ok, _ := Match(tc, c.live, nil, false, zap.NewNop(), false); ok != c.wantOff {
-				t.Fatalf("switch off: matched %v, want %v", ok, c.wantOff)
-			}
-
-			t.Setenv(provenswitch.Env, "1")
 			core, logs := observer.New(zapcore.WarnLevel)
 			ok, res := Match(tc, c.live, nil, false, zap.New(core), true)
 			if ok != c.want || res.StatusCode.Normal != c.want {
@@ -321,7 +303,6 @@ func TestMatch_ProvenSwitchReadsATrailersOnlyRecordingsStatusOffItsHeaders(t *te
 // an answer with one, and it is not a recording with no status anywhere, so
 // it is not told to be recorded again.
 func TestMatch_ProvenSwitchReadsTrailersThatLackTheStatusAsNone(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	rec := trailersOnlyRecording("0", "")
 	rec.Trailers.OrdinaryHeaders["x-done"] = "yes"
 	core, logs := observer.New(zapcore.WarnLevel)
@@ -331,54 +312,6 @@ func TestMatch_ProvenSwitchReadsTrailersThatLackTheStatusAsNone(t *testing.T) {
 	}
 	if got := logs.FilterMessageSnippet("no grpc-status").All(); len(got) != 0 {
 		t.Fatalf("said a recording with a status in its headers has none: %v", got)
-	}
-}
-
-// With the switch off a recording's status is read as it is under the
-// switch, as a gRPC client reads it (models.GrpcResp.TrailersAsRead): one
-// read on both paths. A Trailers-Only answer that enterprise's low-latency
-// recorder kept as its headers alone (before its fix) has its status in that
-// one block. Read off its empty trailers it was absent, which reads as 0
-// with the switch off: a recording of NOT_FOUND passed against an app now
-// answering OK, a false green on the default path, and failed against the
-// app answering NOT_FOUND as recorded. Trailers that carry anything are the
-// block a client reads, even when the headers beside them carry a status.
-func TestMatch_SwitchOffReadsARecordingsStatusAsAClientDoes(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	lacking := trailersOnlyRecording("5", "no such thing")
-	lacking.Trailers.OrdinaryHeaders["x-done"] = "yes"
-	// As keploy's own recorder keeps a Trailers-Only answer: the one block
-	// as its headers and its trailers.
-	both := trailersOnlyRecording("5", "no such thing")
-	both.Trailers = both.Headers
-	for _, c := range []struct {
-		name             string
-		recorded         models.GrpcResp
-		live             *models.GrpcResp
-		want             bool
-		wantExp, wantAct int
-	}{
-		{"Trailers-Only NOT_FOUND, live OK", trailersOnlyRecording("5", "no such thing"), liveAnswer("0", true), false, 5, 0},
-		{"Trailers-Only NOT_FOUND, live NOT_FOUND", trailersOnlyRecording("5", "no such thing"), liveAnswerSaying("5", "no such thing", nil), true, 5, 5},
-		{"Trailers-Only OK, live NOT_FOUND", trailersOnlyRecording("0", ""), liveAnswer("5", true), false, 0, 5},
-		{"Trailers-Only OK, live OK", trailersOnlyRecording("0", ""), liveAnswer("0", true), true, 0, 0},
-		{"trailers lacking the status, NOT_FOUND in the headers, live OK", lacking, liveAnswerSaying("0", "", map[string]string{"x-done": "yes"}), true, 0, 0},
-		{"trailers lacking the status, NOT_FOUND in the headers, live NOT_FOUND", lacking, liveAnswer("5", true), false, 0, 5},
-		{"kept as headers and trailers, NOT_FOUND, live OK", both, liveAnswer("0", true), false, 5, 0},
-		{"kept as headers and trailers, NOT_FOUND, live NOT_FOUND", both, liveAnswerSaying("5", "no such thing", nil), true, 5, 5},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			ok, res := Match(&models.TestCase{Name: "trailers-only", GrpcResp: c.recorded}, c.live, nil, false, zap.NewNop(), false)
-			if ok != c.want || res.StatusCode.Normal != c.want {
-				t.Fatalf("switch off: matched %v (status normal %v), want %v", ok, res.StatusCode.Normal, c.want)
-			}
-			if res.StatusCode.Expected != c.wantExp || res.StatusCode.Actual != c.wantAct {
-				t.Fatalf("switch off: StatusCode %d -> %d, want %d -> %d", res.StatusCode.Expected, res.StatusCode.Actual, c.wantExp, c.wantAct)
-			}
-			if !c.want && !hasCategory(res, models.StatusCodeChanged) {
-				t.Fatalf("switch off: a status difference not said as StatusCodeChanged: %v", res.FailureInfo.Category)
-			}
-		})
 	}
 }
 
@@ -426,12 +359,12 @@ func TestReplayOfATrailersOnlyRecordingIsJudgedOnItsStatus(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			missingNowOK.Store(c.missingNowOK)
-			for _, on := range []bool{false, true} {
+			for _, on := range []bool{true} {
 				env, want := "", c.wantOff
 				if on {
 					env, want = "1", c.want
 				}
-				t.Setenv(provenswitch.Env, env)
+				_ = env
 				live, err := pkg.SimulateGRPC(context.Background(), c.tc, "set", zap.NewNop(), pkg.SimulationConfig{APITimeout: 10})
 				if err != nil {
 					t.Fatalf("KEPLOY_PROVEN=%q: SimulateGRPC: %v", env, err)

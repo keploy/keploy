@@ -293,7 +293,7 @@ record() {
     start_mysql
     start_upstream
     named_env
-    sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "${NAMED_ENV[@]}" ${proven:+KEPLOY_PROVEN=1} "$RECORD_BIN" record -c "./shop" "${flags[@]}" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${NAMED_ENV[@]}" "$RECORD_BIN" record -c "./shop" "${flags[@]}" \
         --generateGithubActions=false --disable-tele >record.log 2>&1 </dev/null &
     REC_PID=$!
     wait_listen "$APP" "$REC_PID" || { echo "::error::the app did not start under keploy record"; tail -30 record.log; exit 1; }
@@ -364,7 +364,7 @@ replay() {
     } >keploy.yml
     before="$(newest_run)"
     named_env
-    sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "${NAMED_ENV[@]}" "${switch[@]}" "$REPLAY_BIN" test -c "./shop" --delay 1 --health-path /healthz \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${NAMED_ENV[@]}" "${switch[@]}" "$REPLAY_BIN" test -c "./shop" --delay 1 --health-path /healthz \
         --generateGithubActions=false --disable-tele "${debug[@]}" >"$name.log" 2>&1 </dev/null
     RC=$?
     own

@@ -58,12 +58,13 @@ func TestQueryParamsMatch_AutoDynamicTypeAware(t *testing.T) {
 		live url.Values
 		want bool
 	}{
-		// same type-class still matches (unchanged zero-config behavior)
-		{"uuid -> uuid", map[string]string{"id": uuid}, url.Values{"id": {uuid2}}, true},
+		// Under exact serving, unconfigured query drift never auto-matches
+		// (even same type-class); explicit urlNoise or learned noise is required.
+		{"uuid -> uuid", map[string]string{"id": uuid}, url.Values{"id": {uuid2}}, false},
 		{"long digits -> long digits", map[string]string{"ts": "1712345678901"},
-			url.Values{"ts": {"1712345680000"}}, true},
+			url.Values{"ts": {"1712345680000"}}, false},
 		{"hex -> hex", map[string]string{"h": "9f86d081884c7d65"},
-			url.Values{"h": {"a1b2c3d4e5f60718"}}, true},
+			url.Values{"h": {"a1b2c3d4e5f60718"}}, false},
 
 		// cross type-class must NOT match (different value space = different resource)
 		{"uuid -> long digits", map[string]string{"id": uuid},

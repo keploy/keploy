@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // sibRolesInsert is a recording of node-jwt's start-up INSERT of a role, on
@@ -276,7 +275,6 @@ func TestASiblingSetAsideTakesItsMomentsWithIt(t *testing.T) {
 // before the call that held the stamp whole where F saw another value):
 // the exemption covers siblings alone, and the reason names the leaf.
 func TestAnEqualStampBesideASiblingFHadNotServedIsAnEcho(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	first := time.Date(2026, 11, 2, 3, 52, 27, 62_000_000, time.UTC)
 	at := first.Add(5 * time.Millisecond)
 	const same, other = "2026-11-02 03:52:27.056 +00:00", "2026-11-02 03:52:27.051 +00:00"

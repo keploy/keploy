@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // MatchPassThrough is single-tier: host/port/path/method must all match, most
@@ -451,77 +449,71 @@ func TestMock_AnsweredByPassThrough(t *testing.T) {
 	}
 	disableAPM := []PassThroughRule{{ID: "elastic-apm-v2-events", Mode: PassThroughOff}}
 
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-
-			cases := []struct {
-				name      string
-				mock      *Mock
-				userHosts []PassThroughRule
-				want      bool
-			}{
-				{
-					name: "APM port 8200 full URL",
-					mock: httpMock("POST", "http://apm-server:8200/intake/v2/events", map[string]string{"Host": "apm-server:8200"}),
-					want: true,
-				},
-				{
-					name: "APM relative URL with Host port 8200",
-					mock: httpMock("POST", "/intake/v2/events", map[string]string{"Host": "apm-server:8200"}),
-					want: true,
-				},
-				{
-					name: "APM 443 with NDJSON content type",
-					mock: httpMock("POST", "https://apm.elastic.cloud/intake/v2/events", map[string]string{"content-type": "application/x-ndjson; charset=utf-8"}),
-					want: true,
-				},
-				{
-					name:      "APM disabled by ID stays asserted",
-					mock:      httpMock("POST", "http://apm-server:8200/intake/v2/events", map[string]string{"Content-Type": "application/x-ndjson"}),
-					userHosts: disableAPM,
-					want:      false,
-				},
-				{
-					name: "app JSON POST /intake/v2/events on 8080 stays asserted",
-					mock: httpMock("POST", "http://app:8080/intake/v2/events", map[string]string{"Content-Type": "application/json"}),
-					want: false,
-				},
-				{
-					name: "OpenBao POST on 8200 stays asserted",
-					mock: httpMock("POST", "http://openbao:8200/v1/transit/encrypt/k", map[string]string{"Content-Type": "application/json"}),
-					want: false,
-				},
-				{
-					name: "non-HTTP mock is false",
-					mock: &Mock{Name: "pg1", Kind: Postgres},
-					want: false,
-				},
-				{
-					name: "HTTP mock without HTTPReq is false",
-					mock: &Mock{Name: "bare", Kind: HTTP},
-					want: false,
-				},
+	cases := []struct {
+		name      string
+		mock      *Mock
+		userHosts []PassThroughRule
+		want      bool
+	}{
+		{
+			name: "APM port 8200 full URL",
+			mock: httpMock("POST", "http://apm-server:8200/intake/v2/events", map[string]string{"Host": "apm-server:8200"}),
+			want: true,
+		},
+		{
+			name: "APM relative URL with Host port 8200",
+			mock: httpMock("POST", "/intake/v2/events", map[string]string{"Host": "apm-server:8200"}),
+			want: true,
+		},
+		{
+			name: "APM 443 with NDJSON content type",
+			mock: httpMock("POST", "https://apm.elastic.cloud/intake/v2/events", map[string]string{"content-type": "application/x-ndjson; charset=utf-8"}),
+			want: true,
+		},
+		{
+			name:      "APM disabled by ID stays asserted",
+			mock:      httpMock("POST", "http://apm-server:8200/intake/v2/events", map[string]string{"Content-Type": "application/x-ndjson"}),
+			userHosts: disableAPM,
+			want:      false,
+		},
+		{
+			name: "app JSON POST /intake/v2/events on 8080 stays asserted",
+			mock: httpMock("POST", "http://app:8080/intake/v2/events", map[string]string{"Content-Type": "application/json"}),
+			want: false,
+		},
+		{
+			name: "OpenBao POST on 8200 stays asserted",
+			mock: httpMock("POST", "http://openbao:8200/v1/transit/encrypt/k", map[string]string{"Content-Type": "application/json"}),
+			want: false,
+		},
+		{
+			name: "non-HTTP mock is false",
+			mock: &Mock{Name: "pg1", Kind: Postgres},
+			want: false,
+		},
+		{
+			name: "HTTP mock without HTTPReq is false",
+			mock: &Mock{Name: "bare", Kind: HTTP},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.mock.AnsweredByPassThrough(nil, tc.userHosts); got != tc.want {
+				t.Fatalf("in-memory AnsweredByPassThrough = %v, want %v", got, tc.want)
 			}
-			for _, tc := range cases {
-				t.Run(tc.name, func(t *testing.T) {
-					if got := tc.mock.AnsweredByPassThrough(nil, tc.userHosts); got != tc.want {
-						t.Fatalf("in-memory AnsweredByPassThrough = %v, want %v", got, tc.want)
-					}
-					if tc.mock.Kind == HTTP && tc.mock.Spec.HTTPReq != nil {
-						onDisk := *tc.mock
-						onDisk.LeavePayloadOnDisk(noopPayloadSource{}, PayloadAt{Name: onDisk.Name})
-						if got := onDisk.AnsweredByPassThrough(nil, tc.userHosts); got != tc.want {
-							t.Fatalf("on-disk AnsweredByPassThrough = %v, want %v", got, tc.want)
-						}
-						if cached := onDisk.IndexEntryFrom(noopPayloadSource{}); cached == nil || cached.AnsweredByPassThrough(nil, tc.userHosts) != tc.want {
-							t.Fatalf("IndexEntryFrom AnsweredByPassThrough mismatch, want %v", tc.want)
-						}
-						if onDisk.IndexEntryBytes() <= 0 {
-							t.Fatal("IndexEntryBytes must be positive for on-disk HTTP mock")
-						}
-					}
-				})
+			if tc.mock.Kind == HTTP && tc.mock.Spec.HTTPReq != nil {
+				onDisk := *tc.mock
+				onDisk.LeavePayloadOnDisk(noopPayloadSource{}, PayloadAt{Name: onDisk.Name})
+				if got := onDisk.AnsweredByPassThrough(nil, tc.userHosts); got != tc.want {
+					t.Fatalf("on-disk AnsweredByPassThrough = %v, want %v", got, tc.want)
+				}
+				if cached := onDisk.IndexEntryFrom(noopPayloadSource{}); cached == nil || cached.AnsweredByPassThrough(nil, tc.userHosts) != tc.want {
+					t.Fatalf("IndexEntryFrom AnsweredByPassThrough mismatch, want %v", tc.want)
+				}
+				if onDisk.IndexEntryBytes() <= 0 {
+					t.Fatal("IndexEntryBytes must be positive for on-disk HTTP mock")
+				}
 			}
 		})
 	}

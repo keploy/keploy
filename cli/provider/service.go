@@ -28,6 +28,14 @@ func NewServiceProvider(logger *zap.Logger, cfg *config.Config) *ServiceProvider
 	}
 }
 
+// Config returns the live configuration validated for the active CLI command.
+func (n *ServiceProvider) Config() *config.Config {
+	if n == nil {
+		return nil
+	}
+	return n.cfg
+}
+
 func (n *ServiceProvider) ensureInstallationID(ctx context.Context) {
 	if n.cfg == nil || n.cfg.DisableTele || userDb.DoNotTrack() || strings.TrimSpace(n.cfg.InstallationID) != "" {
 		return

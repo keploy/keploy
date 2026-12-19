@@ -16,7 +16,6 @@ import (
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/replay"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -175,7 +174,6 @@ func parseKeployTestCLI(t *testing.T, yml string, args ...string) *config.Config
 	t.Helper()
 	viper.Reset()
 	t.Cleanup(viper.Reset)
-	t.Setenv(provenswitch.Env, "")
 
 	original := NativeCommandSupported
 	t.Cleanup(func() { NativeCommandSupported = original })

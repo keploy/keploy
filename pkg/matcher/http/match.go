@@ -24,7 +24,6 @@ import (
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	matcherUtils "go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -305,7 +304,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	// no --compare-all, is still not compared, as before.
 	expectedJSON := jsonValid234([]byte(tc.HTTPResp.Body))
 	kindDiffers := expectedJSON != (bodyType == models.JSON) || (tc.HTTPResp.Body == "") != (actualResponse.Body == "")
-	compareNonJSON := compareAll || provenswitch.On() || kindDiffers
+	compareNonJSON := compareAll || true || kindDiffers
 
 	var jsonComparisonResult matcherUtils.JSONComparisonResult
 	if undecodedBody {

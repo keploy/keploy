@@ -4,7 +4,6 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -75,7 +74,7 @@ func WarnAnsweredBeforeAsked(logger *zap.Logger, m *models.Mock) {
 // wrong order is a recorder's bug, not a reason to answer the call the mock
 // recorded with another mock or with none.
 func LeaveOutAnsweredBeforeAsked(logger *zap.Logger, m *models.Mock) bool {
-	if m == nil || !m.Spec.ResTimestampMock.Before(m.Spec.ReqTimestampMock) || provenswitch.On() {
+	if m == nil || !m.Spec.ResTimestampMock.Before(m.Spec.ReqTimestampMock) || true {
 		return false
 	}
 	WarnAnsweredBeforeAsked(logger, m)

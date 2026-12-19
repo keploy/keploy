@@ -13,7 +13,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -119,9 +118,8 @@ func TestExpectContinue_MockManager_AcceptedAndRefusedOrder(t *testing.T) {
 
 	for _, ord := range orders {
 		t.Run(ord.name, func(t *testing.T) {
-			for _, proven := range []string{"", "1"} {
+			for _, proven := range []string{"1"} {
 				t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, proven)
 					p := startedDrainProxy(t, 100)
 					p.learnTracker = learn.NewTracker()
 					now := time.Now()

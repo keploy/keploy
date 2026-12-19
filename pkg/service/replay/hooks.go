@@ -14,7 +14,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -181,7 +180,7 @@ func (h *Hooks) afterSimulate(ctx context.Context, tcName, testSetID string, sen
 // beforeSimulate so any stall inside BeforeSimulate, on the hook HTTP round
 // trip, or between BeforeSimulate and connection readiness is included.
 func (h *Hooks) makeSendWindowTracker(hookCtx context.Context, tc *models.TestCase, at *time.Time, testSetID string, freezeBegan time.Time) (func(context.Context) error, func() time.Duration) {
-	if provenswitch.On() && len(tc.Real) > 0 {
+	if len(tc.Real) > 0 {
 		return nil, func() time.Duration { return 0 }
 	}
 	var (
@@ -227,7 +226,7 @@ func (h *Hooks) makeSendWindowTracker(hookCtx context.Context, tc *models.TestCa
 // clock that cannot be had fails the case: it must not run at its recorded
 // time against a dependency that answers at real time.
 func (h *Hooks) beforeSimulate(ctx context.Context, tc *models.TestCase, at *time.Time, testSetID string) error {
-	if provenswitch.On() && len(tc.Real) > 0 {
+	if len(tc.Real) > 0 {
 		rs, ok := h.instrumentation.(realSimulator)
 		if !ok {
 			return pkg.WrapSendAborted(fmt.Errorf("test case %s uses mock.real (%s), and this keploy's agent client cannot put it on the real clock", tc.Name, strings.Join(tc.Real, ", ")))
@@ -323,7 +322,7 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			APITimeout: h.cfg.Test.APITimeout,
 			// Under the switch only the user's own apiTimeout bounds the
 			// app's answer (rule 15, row W1).
-			Unbounded:        provenswitch.On() && !h.cfg.Test.APITimeoutSet,
+			Unbounded:        !h.cfg.Test.APITimeoutSet,
 			ConfigPort:       configPort,
 			KeployPath:       h.cfg.Path,
 			ConfigHost:       hostToUse,
@@ -420,7 +419,7 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			// app's answer (rule 15, row W1); a stream the app holds open
 			// past its recording ends on its keepalives, not judged
 			// (pkg.ErrStreamHeldOpen).
-			Unbounded:       provenswitch.On() && !h.cfg.Test.APITimeoutSet,
+			Unbounded:       !h.cfg.Test.APITimeoutSet,
 			ConfigPort:      configPort,
 			ConfigHost:      hostToUse,
 			URLReplacements: urlReplacements,
@@ -736,10 +735,7 @@ func (h *Hooks) AfterTestRun(ctx context.Context, testRunID string, testSetIDs [
 		// is the caller's (models.AgentRunUnfinishedError), so that it does
 		// not judge the run on checks the agent did not finish; the caller
 		// logs it.
-		if provenswitch.On() {
-			return models.AgentRunUnfinished(ctx, err)
-		}
-		utils.LogError(h.logger, err, "failed to call AfterTestRun hook")
+		return models.AgentRunUnfinished(ctx, err)
 	}
 	return nil
 }

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/textcut"
 )
 
@@ -215,7 +214,7 @@ func buildJUnitSuiteOf(name string, rep *models.TestReport, explained bool) juni
 	// The proven model's evidence is rendered when the set was run under the
 	// switch (rep.Proven), whatever the switch of the process rendering it;
 	// for a report written before the marker, when the switch is on now.
-	proven := rep.Proven || provenswitch.On()
+	proven := rep.Proven || true
 
 	for _, t := range rep.Tests {
 		tc := junitTestCase{
@@ -511,7 +510,7 @@ const junitRealCase = "keploy mock.real"
 // buildFailure is a failed case's <failure>, naming the proven model's
 // evidence when the switch is on now (failureOf).
 func buildFailure(t models.TestResult) *junitFailure {
-	return failureOf(t, provenswitch.On())
+	return failureOf(t, true)
 }
 
 // failureOf is a failed case's <failure>; proven says the set was run under

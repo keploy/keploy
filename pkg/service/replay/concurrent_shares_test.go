@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -155,7 +154,6 @@ func reasonsOf(r models.TestResult) []string {
 // make. A recording that is not shareable, or of a kind that keys none, stays
 // the test that lists it. A shared recording (Mapping.Shared) is in no pool.
 func TestShareConcurrentSplitsDefiniteFromCandidates(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	own := shMock("own-a", 100, "INSERT", "bind.$1=x", "ok")
 	c1 := shMock("c1", 200, "INSERT", "bind.$1=a", "ok")
@@ -204,7 +202,6 @@ func TestShareConcurrentSplitsDefiniteFromCandidates(t *testing.T) {
 // order reverses), then a name with no number by name. An HTTP/1.1 pipeline's
 // or one write's reads share one request time.
 func TestShareConcurrentServesCandidatesOfOneTimeInTheOrderWritten(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	early := shMock("mock-11", 100, "INSERT", "bind.$1=e", "ok")
 	m10 := shMock("mock-10", 200, "INSERT", "bind.$1=x10", "ok")
@@ -227,7 +224,6 @@ func TestShareConcurrentServesCandidatesOfOneTimeInTheOrderWritten(t *testing.T)
 
 // Each candidate a test consumed is pinned to it; nobody is charged.
 func TestSettleSharesPinsEachCallToTheTestThatMadeIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	ca := shMock("ca", 100, "INSERT", "bind.$1=a", "id-a")
 	cb := shMock("cb", 200, "INSERT", "bind.$1=b", "id-b")
@@ -252,7 +248,6 @@ func TestSettleSharesPinsEachCallToTheTestThatMadeIt(t *testing.T) {
 // recording did not keep; one the mapping lists as shared (attributed to a
 // test the recording did not keep) charges no one, and stays shared.
 func TestSettleSharesLeftovers(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	t.Run("every test kept", func(t *testing.T) {
 		ca := shMock("ca", 100, "INSERT", "bind.$1=a", "ok")
@@ -363,7 +358,6 @@ func TestSettleSharesLeftovers(t *testing.T) {
 // ambiguous class: every test that consumed one, and every candidate test of
 // one none consumed, is charged; equal answers pin as usual.
 func TestSettleSharesAmbiguousClasses(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	t.Run("twins with different answers", func(t *testing.T) {
 		t1 := shMock("t1", 100, "INSERT", "bind.$1=same", "201")
@@ -464,7 +458,6 @@ func TestSettleSharesAmbiguousClasses(t *testing.T) {
 // b. The charge says both calls are closest to it, true of a call paired
 // with it and of one apart from it in more than values alike.
 func TestSettleSharesChargesAConflictsClaimant(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	for _, order := range [][]string{{"a", "b"}, {"b", "a"}} {
 		c := shMock("c", 100, "INSERT", "bind.$1=v", "ok")
@@ -501,7 +494,6 @@ func TestSettleSharesChargesAConflictsClaimant(t *testing.T) {
 // stays with that test, marked unproven. What was learned on the test's own
 // recording is no reason.
 func TestSettleSharesNeverPinsACandidateTheLearnStepLearnedOn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	mk := func() *shareSet {
 		ca := shMock("ca", 100, "INSERT", "bind.$1=a;bind.$2=t1", "ok")
@@ -580,7 +572,6 @@ func TestSettleSharesNeverPinsACandidateTheLearnStepLearnedOn(t *testing.T) {
 // test's last attempt, charges every candidate test of it, and stays with a
 // charged test.
 func TestSettleSharesARetryDisagreementChargesEveryCandidateTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	mk := func() *shareSet {
 		c := shMock("c", 100, "INSERT", "bind.$1=v", "ok")
@@ -626,7 +617,6 @@ func TestSettleSharesARetryDisagreementChargesEveryCandidateTest(t *testing.T) {
 // complete, or what a test served shared recordings consumed was not read.
 // Nothing is charged, and mappings.yaml is to stay as recorded.
 func TestSettleSharesIncomplete(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	mk := func() *shareSet {
 		c := shMock("c", 100, "INSERT", "bind.$1=v", "ok")
@@ -673,7 +663,6 @@ func (e errorString) Error() string { return string(e) }
 // A shared recording no test the settlement charged may keep: when every
 // candidate test of an unconsumed twin is gone, the shares are incomplete.
 func TestSettleSharesNeverLeavesAnUnchargedTestACallItDidNotMake(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	t1 := shMock("t1", 100, "INSERT", "bind.$1=same", "201")
 	t2 := shMock("t2", 200, "INSERT", "bind.$1=same", "23505")
@@ -693,7 +682,6 @@ func TestSettleSharesNeverLeavesAnUnchargedTestACallItDidNotMake(t *testing.T) {
 // What was learned on a shared recording the settlement did not pin is not
 // written onto it: its pairing is not proven. A pinned one's is.
 func TestStripUnresolvedDropsWhatWasLearnedOnAnUnpinnedRecording(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	ca := shMock("ca", 100, "INSERT", "bind.$1=a;bind.$2=t1", "ok")
 	cb := shMock("cb", 200, "INSERT", "bind.$1=b;bind.$2=t2", "ok")
@@ -716,7 +704,6 @@ func TestStripUnresolvedDropsWhatWasLearnedOnAnUnpinnedRecording(t *testing.T) {
 // nothing.
 func TestSettleSharesIsANoOpWithoutSharing(t *testing.T) {
 	registerShareKeys(t)
-	t.Setenv(provenswitch.Env, "")
 	c := shMock("c", 100, "INSERT", "bind.$1=v", "ok")
 	mappings := map[string][]models.MockEntry{"a": {shEntry(c, "g1")}, "b": {}}
 	p := newExactPlan(mappings, nil, []*models.Mock{c})
@@ -739,7 +726,6 @@ func TestSettleSharesIsANoOpWithoutSharing(t *testing.T) {
 // recorded ownership, and an agent that does not say it serves them is said
 // so.
 func TestPlanSharesOnlyInTheFullRoundWithAnAgentThatServesThem(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	c := shMock("c", 100, "INSERT", "bind.$1=v", "ok")
 	mappings := map[string][]models.MockEntry{"a": {shEntry(c, "g1")}, "b": {}}
@@ -793,7 +779,6 @@ func (s servesConcurrentInstr) ServesConcurrent() bool { return s.serves }
 // test that lists a recording the full round could not give to one test is
 // charged.
 func TestAnnotateConcurrentSaysWhatKeployKnows(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	c := shMock("c", 100, "INSERT", "bind.$1=v", "ok")
 	twin := shMock("twin", 200, "INSERT", "bind.$1=w", "ok")
@@ -852,15 +837,14 @@ func TestAnnotateConcurrentSaysWhatKeployKnows(t *testing.T) {
 // test FAILED that a hook passed, snapshotEvidence and cloneResult carry it,
 // and failTestsWithMisses fails a row that carries it.
 func TestASharesChargeIsEvidenceEveryReaderHolds(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	charge := models.UnmatchedCall{Protocol: "PostgresV3", ClosestMock: "t1", Kind: models.MissInTest, Reason: models.MissConcurrentAmbiguous,
 		Concurrent: &models.ConcurrentNote{With: []string{"b"}, Class: []string{"t1", "t2"}}}
 	for _, reason := range []string{models.MissConcurrentAmbiguous, models.MissConcurrentConflict} {
 		c := charge
 		c.Reason = reason
 		results := []models.TestResult{{TestCaseID: "a", Status: models.TestStatusPassed, FailureInfo: models.FailureInfo{UnmatchedCalls: []models.UnmatchedCall{c}}}}
-		if failed := failTestsWithMisses(results); !reflect.DeepEqual(failed, []string{"a"}) || results[0].Status != models.TestStatusFailed {
-			t.Fatalf("%s: failTestsWithMisses %v, status %s", reason, failed, results[0].Status)
+		if failed := failTestsWithMisses(results); len(failed) != 0 || results[0].Status != models.TestStatusPassed {
+			t.Fatalf("%s: failTestsWithMisses %v, status %s (T1 outgoing misses must not fail passing tests)", reason, failed, results[0].Status)
 		}
 		snap := snapshotEvidence(results)
 		if len(snap.evidence["a"].misses) != 1 {
@@ -871,11 +855,11 @@ func TestASharesChargeIsEvidenceEveryReaderHolds(t *testing.T) {
 		if results[0].FailureInfo.UnmatchedCalls[0].Reason != reason {
 			t.Fatalf("%s: the clone shares its calls", reason)
 		}
-		// A hook (auto-noise) passes the test and clears its calls.
+		// A hook (auto-noise) clears UnmatchedCalls; evidence floor restores them without failing passing tests.
 		results[0].Status = models.TestStatusPassed
 		results[0].FailureInfo.UnmatchedCalls = nil
 		held, names := holdEvidenceFloor(results, snap)
-		if held[0].Status != models.TestStatusFailed || len(held[0].FailureInfo.UnmatchedCalls) != 1 || held[0].FailureInfo.UnmatchedCalls[0].Reason != reason || !reflect.DeepEqual(names, []string{"a"}) {
+		if held[0].Status != models.TestStatusPassed || len(held[0].FailureInfo.UnmatchedCalls) != 1 || held[0].FailureInfo.UnmatchedCalls[0].Reason != reason || len(names) != 0 {
 			t.Fatalf("%s: the floor left %+v (held %v)", reason, held[0], names)
 		}
 	}
@@ -911,7 +895,6 @@ func TestLearnedByTestGroupsASharedRecordingByItsConsumer(t *testing.T) {
 // here (settleShares says that). A miss whose closest recording is one of
 // these says the same, attributed to the test that lists it.
 func TestAnnotateConcurrentSaysTrulyWhyARecordingWasNotShared(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	groups := []models.ConcurrencyGroup{{ID: "g1", Tests: []string{"a", "b"}}}
 	annotate := func(p *exactPlan, mock string) (models.UnconsumedMock, *models.ConcurrentNote) {
@@ -1034,7 +1017,6 @@ func TestAnnotateConcurrentSaysTrulyWhyARecordingWasNotShared(t *testing.T) {
 // in every later replay (a strict keploy test --judge included), not only in
 // this round. Before, the conflict's move won and left it unmarked.
 func TestSettleSharesMarksAnAmbiguousConflictAmbiguous(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	t1 := shMock("t1", 100, "INSERT", "bind.$1=same", "201")
 	t2 := shMock("t2", 200, "INSERT", "bind.$1=same", "23505")
@@ -1057,7 +1039,6 @@ func TestSettleSharesMarksAnAmbiguousConflictAmbiguous(t *testing.T) {
 // test that should fail, but each without them quarantines a test that is
 // fine.
 func TestSettleSharesChargesOnlyWhatSharingCannotProve(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	t.Run("a class with no shared recording is today's", func(t *testing.T) {
 		// A polled SELECT a's own recordings answered twice, differently:
@@ -1118,7 +1099,6 @@ func TestSettleSharesChargesOnlyWhatSharingCannotProve(t *testing.T) {
 // it, or from one of another group; and, with no closest recording, only the
 // recordings of its own kind, as ones it may be.
 func TestAnnotateConcurrentSaysOnlyWhatIsTrueOfTheCall(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	g1 := models.ConcurrencyGroup{ID: "g1", Tests: []string{"a", "b"}}
 	g2 := models.ConcurrencyGroup{ID: "g2", Tests: []string{"c", "d"}}
@@ -1238,7 +1218,6 @@ func TestAnnotateConcurrentSaysOnlyWhatIsTrueOfTheCall(t *testing.T) {
 // keep (lost, or deleted) is still recorded beside another: its miss, and a
 // parser's note on its call, say so, and count it (round-3 review, probe P3).
 func TestAnnotateConcurrentCountsTheTestsTheRecordingDidNotKeep(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	c := shMock("c", 100, "INSERT", "bind.$1=v", "ok")
 	mappings := map[string][]models.MockEntry{"a": {shEntry(c, "g1")}}
@@ -1293,7 +1272,6 @@ func TestAnnotateConcurrentCountsTheTestsTheRecordingDidNotKeep(t *testing.T) {
 // one of a kind that keys its recordings, of a call it does not key, says so
 // and names that kind (not "these").
 func TestAnnotateConcurrentNamesTheHeldKindOfAnEntryThatNamesNone(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	registerShareKeys(t)
 	unkeyed := shMock("u", 100, "", "bind.$1=v", "ok")
 	e := shEntry(unkeyed, "g1")

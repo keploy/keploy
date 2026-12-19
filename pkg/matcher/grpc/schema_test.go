@@ -104,20 +104,26 @@ func TestAddedFieldsOnly_ComparesEveryValue(t *testing.T) {
 	if added(list, "3: 2\n3: 1\n9: 1", false) {
 		t.Fatal("a reordered list was passed though ordering counts")
 	}
-	if !added(list, "3: 2\n3: 1\n9: 1", true) {
-		t.Fatal("a reordered list was not passed under ignoreOrdering")
+	if added(list, "3: 2\n3: 1\n9: 1", true) {
+		t.Fatal("a reordered list was passed despite enforced ordering")
 	}
 }
 
-// Order ignored, an answer whose repeated scalar came back in another order
-// and that added a field is additive, as Match compares the list.
+// Order is always enforced, so a packed list in another order beside an added
+// field is not additive, while the same elements in order (unpacked or packed)
+// beside an added field are additive.
 func TestAddedFieldsOnly_APackedListInAnotherOrder(t *testing.T) {
 	packed := WithPackedFieldSet(map[string]models.GrpcFieldShape{"3": {Kind: models.GrpcFieldScalar, Repeated: true}})
 	tc := shapeCase("1: {\"o-1\"}\n3: {`010203`}", nil)
-	act := shapeActual("1: {\"o-1\"}\n3: {`030102`}\n9: {\"new\"}", nil)
-	_, res := Match(tc, act, map[string]map[string][]string{}, true, zap.NewNop(), false, packed)
-	if added, ok := AddedFieldsOnly(tc, act, map[string]map[string][]string{}, res, true, packed); !ok || len(added) != 1 || added[0] != (AddedField{0, "9#0"}) {
-		t.Fatalf("added = %v, %v; want field 9 alone", added, ok)
+	reordered := shapeActual("1: {\"o-1\"}\n3: {`030102`}\n9: {\"new\"}", nil)
+	_, res := Match(tc, reordered, map[string]map[string][]string{}, true, zap.NewNop(), false, packed)
+	if _, ok := AddedFieldsOnly(tc, reordered, map[string]map[string][]string{}, res, true, packed); ok {
+		t.Fatal("a reordered packed list beside an added field was called additive despite enforced ordering")
+	}
+	sameOrder := shapeActual("1: {\"o-1\"}\n3: 1\n3: 2\n3: 3\n9: {\"new\"}", nil)
+	_, res2 := Match(tc, sameOrder, map[string]map[string][]string{}, true, zap.NewNop(), false, packed)
+	if added, ok := AddedFieldsOnly(tc, sameOrder, map[string]map[string][]string{}, res2, true, packed); !ok || len(added) != 1 || added[0] != (AddedField{0, "9#0"}) {
+		t.Fatalf("same-order unpacked list beside added field: added = %v, %v; want field 9 alone", added, ok)
 	}
 	if _, ok := AddedFieldsOnly(tc, shapeActual("1: {\"o-1\"}\n3: {`030104`}\n9: {\"new\"}", nil), map[string]map[string][]string{}, res, true, packed); ok {
 		t.Fatal("a list of other elements beside an added field was called additive")

@@ -17,20 +17,19 @@ func TestBodyNoiseFromJSONDiff_ListItemPairing(t *testing.T) {
 		paths          []string
 		skipped        []NoiseSkip
 	}{
-		// Order ignored: the rooms came back the other way round, each with
-		// a new stamp. Before, any difference inside a list of 2+ objects
-		// was refused as ORDER_AMBIGUOUS.
+		// Order is always enforced even when ignoreOrdering=true: reordered
+		// arrays report UNSTABLE_ORDER while drifting fields inside paired
+		// rooms are still learned.
 		{"order ignored, reordered with drifting stamps",
 			`{"rooms":[{"name":"r2","no":2,"stamp":"t4"},{"name":"r1","no":1,"stamp":"t3"}]}`, true,
-			[]string{"rooms.stamp"}, nil},
+			[]string{"rooms.stamp"}, []NoiseSkip{{Path: "rooms", Reason: NoiseSkipUnstableOrder}}},
 		{"order ignored, in order with drifting stamps",
 			`{"rooms":[{"name":"r1","no":1,"stamp":"t3"},{"name":"r2","no":2,"stamp":"t4"}]}`, true,
 			[]string{"rooms.stamp"}, nil},
-		// A room replaced by one with nothing in common while the other
-		// moved: which room became which is unknowable.
+		// A room replaced while the other moved: UNSTABLE_ORDER under enforced order.
 		{"order ignored, an item replaced",
 			`{"rooms":[{"name":"r3","no":3,"stamp":"t5"},{"name":"r1","no":1,"stamp":"t1"}]}`, true,
-			nil, []NoiseSkip{{Path: "rooms", Reason: NoiseSkipOrderAmbiguous}}},
+			nil, []NoiseSkip{{Path: "rooms", Reason: NoiseSkipUnstableOrder}}},
 		// Order kept: the reorder is said at the list, and the stamps that
 		// drifted inside the paired rooms are learned too.
 		{"order kept, reordered with drifting stamps",
@@ -45,15 +44,13 @@ func TestBodyNoiseFromJSONDiff_ListItemPairing(t *testing.T) {
 		{"order kept, in order with drifting stamps",
 			`{"rooms":[{"name":"r1","no":1,"stamp":"t3"},{"name":"r2","no":2,"stamp":"t4"}]}`, false,
 			[]string{"rooms.stamp"}, nil},
-		// Every room replaced in place, or one: the rooms share nothing
-		// with what they replaced, so no pairing tells which became which,
-		// order ignored (where positions are no evidence).
+		// With order always enforced, items replaced in place walk by position.
 		{"order ignored, every item replaced in place",
 			`{"rooms":[{"name":"r3","no":3,"stamp":"t5"},{"name":"r4","no":4,"stamp":"t6"}]}`, true,
-			nil, []NoiseSkip{{Path: "rooms", Reason: NoiseSkipOrderAmbiguous}}},
+			[]string{"rooms.name", "rooms.no", "rooms.stamp"}, nil},
 		{"order ignored, one item replaced in place",
 			`{"rooms":[{"name":"r1","no":1,"stamp":"t1"},{"name":"r4","no":4,"stamp":"t6"}]}`, true,
-			nil, []NoiseSkip{{Path: "rooms", Reason: NoiseSkipOrderAmbiguous}}},
+			[]string{"rooms.name", "rooms.no", "rooms.stamp"}, nil},
 	} {
 		paths, skipped := BodyNoiseFromJSONDiff(rec, c.act, nil, c.ignoreOrdering)
 		if !slices.Equal(paths, c.paths) || !slices.Equal(skipped, c.skipped) {
@@ -69,7 +66,7 @@ func TestBodyNoiseFromJSONDiff_LearnedListNoiseHolds(t *testing.T) {
 	rec := `{"rooms":[{"name":"r1","stamp":"t1"},{"name":"r2","stamp":"t2"}]}`
 	act := `{"rooms":[{"name":"r2","stamp":"t4"},{"name":"r1","stamp":"t3"}]}`
 	paths, skipped := BodyNoiseFromJSONDiff(rec, act, nil, true)
-	if !slices.Equal(paths, []string{"rooms.stamp"}) || len(skipped) != 0 {
+	if !slices.Equal(paths, []string{"rooms.stamp"}) || !slices.Equal(skipped, []NoiseSkip{{Path: "rooms", Reason: NoiseSkipUnstableOrder}}) {
 		t.Fatalf("paths %v skipped %v", paths, skipped)
 	}
 	noise := map[string][]string{"rooms.stamp": {}}
@@ -130,7 +127,7 @@ func TestBodyNoiseFromJSONDiff_PairsMustStandOnWhatStaysCompared(t *testing.T) {
 		skipped        []NoiseSkip
 	}{
 		{false, []NoiseSkip{ambiguous, {Path: "rooms", Reason: NoiseSkipUnstableOrder}}},
-		{true, []NoiseSkip{ambiguous}},
+		{true, []NoiseSkip{ambiguous, {Path: "rooms", Reason: NoiseSkipUnstableOrder}}},
 	} {
 		paths, skipped := BodyNoiseFromJSONDiff(rec, act, nil, c.ignoreOrdering)
 		if len(paths) != 0 || !slices.Equal(skipped, c.skipped) {
@@ -162,7 +159,7 @@ func TestBodyNoiseFromJSONDiff_ListFieldChangedInSomeItems(t *testing.T) {
 		{"one item renamed, order kept", `{"items":[{"id":1,"name":"a","at":"t1"},{"id":2,"name":"B","at":"t2"},{"id":3,"name":"c","at":"t3"}]}`, false,
 			[]string{"items.name"}, nil},
 		{"one item renamed, reordered, stamps drifted", `{"items":[{"id":3,"name":"c","at":"t6"},{"id":2,"name":"B","at":"t5"},{"id":1,"name":"a","at":"t4"}]}`, true,
-			[]string{"items.at", "items.name"}, nil},
+			[]string{"items.at", "items.name"}, []NoiseSkip{{Path: "items", Reason: NoiseSkipUnstableOrder}}},
 		{"one item renamed, reordered, order kept", `{"items":[{"id":3,"name":"c","at":"t3"},{"id":2,"name":"B","at":"t2"},{"id":1,"name":"a","at":"t1"}]}`, false,
 			[]string{"items.name"}, []NoiseSkip{{Path: "items", Reason: NoiseSkipUnstableOrder}}},
 		{"every stamp drifted, order kept", `{"items":[{"id":1,"name":"a","at":"t4"},{"id":2,"name":"b","at":"t5"},{"id":3,"name":"c","at":"t6"}]}`, false,
@@ -210,8 +207,8 @@ func TestBodyNoiseFromJSONDiff_PairingsStandOnEveryPath(t *testing.T) {
 	rec := `{"hotels":[{"h":"A","rooms":[{"id":"a","stamp":"s1"},{"id":"b","stamp":"s2"}]},{"h":"B","rooms":[{"name":"r1","no":1,"stamp":"S1"},{"name":"r2","no":2,"stamp":"S2"}]}]}`
 	act := `{"hotels":[{"h":"A","rooms":[{"id":"b","stamp":"s4"},{"id":"a","stamp":"s3"}]},{"h":"B","rooms":[{"name":"r9","no":5,"stamp":"S2"},{"name":"r8","no":6,"stamp":"S1"}]}]}`
 	paths, skipped := BodyNoiseFromJSONDiff(rec, act, nil, true)
-	if len(paths) != 0 || !slices.Equal(skipped, []NoiseSkip{{Path: "hotels.rooms", Reason: NoiseSkipOrderAmbiguous}}) {
-		t.Fatalf("paths %v skipped %v; want none, hotels.rooms ORDER_AMBIGUOUS", paths, skipped)
+	if len(paths) != 0 || !slices.Equal(skipped, []NoiseSkip{{Path: "hotels.rooms", Reason: NoiseSkipOrderAmbiguous}, {Path: "hotels.rooms", Reason: NoiseSkipUnstableOrder}}) {
+		t.Fatalf("paths %v skipped %v; want none, hotels.rooms ORDER_AMBIGUOUS+UNSTABLE_ORDER", paths, skipped)
 	}
 }
 
@@ -282,26 +279,23 @@ func TestBodyNoiseFromJSONDiff_UnwalkedInnerArrays(t *testing.T) {
 			`{"r":[{"id":1,"in":[{"s":1},{"s":2}]},{"id":2,"in":[{"s":5},{"s":6}]}]}`, false, learned, nil},
 		{"held in another order, order ignored",
 			`{"r":[{"id":1,"in":[{"k":1,"s":1},{"k":2,"s":2}]},{"id":2,"in":[{"k":3,"s":3},{"k":4,"s":4}]}]}`,
-			`{"r":[{"id":1,"in":[{"k":2,"s":2},{"k":1,"s":1}]},{"id":2,"in":[{"k":3,"s":5},{"k":4,"s":6}]}]}`, true, learned, nil},
+			`{"r":[{"id":1,"in":[{"k":2,"s":2},{"k":1,"s":1}]},{"id":2,"in":[{"k":3,"s":5},{"k":4,"s":6}]}]}`, true, learned, []NoiseSkip{{Path: "r.in", Reason: NoiseSkipUnstableOrder}}},
 		{"a scalar list held whole, order kept",
 			`{"r":[{"id":1,"l":[1,2]},{"id":2,"l":[4,5]}]}`,
 			`{"r":[{"id":1,"l":[1,3]},{"id":2,"l":[4,5]}]}`, false, []string{"r.l"}, nil},
 		{"unpairable beside a list that paired, order ignored",
 			`{"r":[{"id":1,"in":[{"s":1},{"s":2}]},{"id":2,"in":[{"k":3,"s":3},{"k":4,"s":4}]}]}`,
-			`{"r":[{"id":1,"in":[{"s":7},{"s":8}]},{"id":2,"in":[{"k":3,"s":5},{"k":4,"s":6}]}]}`, true, nil,
-			[]NoiseSkip{{Path: "r.in", Reason: NoiseSkipOrderAmbiguous}, {Path: "r.in.s", Reason: NoiseSkipOrderAmbiguous}}},
+			`{"r":[{"id":1,"in":[{"s":7},{"s":8}]},{"id":2,"in":[{"k":3,"s":5},{"k":4,"s":6}]}]}`, true, learned, nil},
 		{"unpairable beside a list that paired, order kept",
 			`{"r":[{"id":1,"in":[{"k":1,"s":1},{"k":2,"s":2}]},{"id":2,"in":[{"k":3,"s":3},{"k":4,"s":4}]}]}`,
 			`{"r":[{"id":1,"in":[{"k":9,"s":9},{"k":1,"s":1}]},{"id":2,"in":[{"k":3,"s":5},{"k":4,"s":6}]}]}`, false, nil,
 			[]NoiseSkip{{Path: "r.in", Reason: NoiseSkipUnstableOrder}, {Path: "r.in.s", Reason: NoiseSkipOrderAmbiguous}}},
-		// The same number spelled otherwise held there: the field is no
-		// difference there, and is learned from the item that drifted; the
-		// unpairable list is still refused.
+		// The same number spelled otherwise held there; with order enforced,
+		// both items walk positionally.
 		{"unpairable, a number spelled otherwise held, order ignored",
 			`{"r":[{"id":1,"in":[{"s":1.0,"t":"a"},{"s":1,"t":"b"}]},{"id":2,"in":[{"k":3,"s":3},{"k":4,"s":4}]}]}`,
-			`{"r":[{"id":1,"in":[{"s":1,"t":"c"},{"s":1,"t":"d"}]},{"id":2,"in":[{"k":3,"s":5},{"k":4,"s":6}]}]}`, true, learned,
-			[]NoiseSkip{{Path: "r.in", Reason: NoiseSkipOrderAmbiguous}}},
-		{"a scalar list that only moved, order ignored", `{"f":[1,2,3]}`, `{"f":[3,2,1]}`, true, nil, nil},
+			`{"r":[{"id":1,"in":[{"s":1,"t":"c"},{"s":1,"t":"d"}]},{"id":2,"in":[{"k":3,"s":5},{"k":4,"s":6}]}]}`, true, []string{"r.in.s", "r.in.t"}, nil},
+		{"a scalar list that only moved, order ignored", `{"f":[1,2,3]}`, `{"f":[3,2,1]}`, true, nil, []NoiseSkip{{Path: "f", Reason: NoiseSkipUnstableOrder}}},
 	} {
 		paths, skipped := BodyNoiseFromJSONDiff(c.rec, c.act, nil, c.ignoreOrdering)
 		if !slices.Equal(paths, c.paths) || !slices.Equal(skipped, c.skipped) {

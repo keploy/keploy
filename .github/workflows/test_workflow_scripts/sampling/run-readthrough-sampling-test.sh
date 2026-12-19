@@ -151,7 +151,7 @@ record:
     - path: /warm
 YAML
 
-sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" \
     PORT="$RT_APP_PORT" UPSTREAM_URL="http://127.0.0.1:${RT_UPSTREAM_PORT}" \
     "$KEPLOY_BIN" record \
         -c "env PORT=${RT_APP_PORT} UPSTREAM_URL=http://127.0.0.1:${RT_UPSTREAM_PORT} ./rt-app" \
@@ -338,28 +338,18 @@ run_cold_replay() {
     cmd="${cmd} ./rt-app"
 
     set +e
-    if [ -n "$proven" ]; then
-        sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN="$proven" \
-            "$KEPLOY_BIN" test -c "$cmd" \
-            --test-sets test-set-0 \
-            --delay 1 \
-            --health-path /health \
-            --generate-github-actions=false \
-            --disable-tele >"$log" 2>&1 </dev/null
-    else
-        sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" \
-            "$KEPLOY_BIN" test -c "$cmd" \
-            --test-sets test-set-0 \
-            --delay 1 \
-            --health-path /health \
-            --generate-github-actions=false \
-            --disable-tele >"$log" 2>&1 </dev/null
-    fi
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" \
+        "$KEPLOY_BIN" test -c "$cmd" \
+        --test-sets test-set-0 \
+        --delay 1 \
+        --health-path /health \
+        --generate-github-actions=false \
+        --disable-tele >"$log" 2>&1 </dev/null
     rc=$?
     set -e
     sudo chown -R "$(id -u):$(id -g)" "$WORK" 2>/dev/null || true
 
-    verify_ran "$proven" "$log" || exit 1
+    verify_ran 1 "$log" || exit 1
 
     if grep -E "panic:|WARNING: DATA RACE" "$log" >/dev/null 2>&1; then
         echo "::error::${label}: panic or data race detected in ${log}"
@@ -392,11 +382,9 @@ run_cold_replay() {
     fi
 }
 
-section "Cold replay positive (exact match) and negative (different entity miss) in both modes"
-run_cold_replay "positive-proven-unset" "" "" "PASS"
-run_cold_replay "positive-proven-1" "1" "" "PASS"
-run_cold_replay "negative-other-entity-proven-unset" "" "other-entity" "FAIL"
-run_cold_replay "negative-other-entity-proven-1" "1" "other-entity" "FAIL"
+section "Cold replay positive (exact match) and negative (different entity miss)"
+run_cold_replay "positive" "" "" "PASS"
+run_cold_replay "negative-other-entity" "" "other-entity" "FAIL"
 endsec
 
-echo "✅ sampled cache-warming read-through e2e passed (both KEPLOY_PROVEN='' and KEPLOY_PROVEN=1)"
+echo "✅ sampled cache-warming read-through e2e passed"

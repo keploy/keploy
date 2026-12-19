@@ -636,8 +636,14 @@ func (s *setDerived) driftOf(rec, live string, lead bool) *valueDrift {
 		return read(false)
 	}
 	// The lead and the value's two sides, the recorded one by its length:
-	// no two drifts share an id.
-	id := make([]byte, 0, len(rec)+len(live)+32)
+	// no two drifts share an id. Cap preallocation capacity so
+	// len(rec)+len(live)+32 cannot overflow int (CodeQL
+	// go/allocation-size-overflow).
+	var id []byte
+	const maxDriftIDPrealloc = 1 << 24
+	if len(rec) <= maxDriftIDPrealloc && len(live) <= maxDriftIDPrealloc {
+		id = make([]byte, 0, len(rec)+len(live)+32)
+	}
 	id = strconv.AppendBool(id, lead)
 	id = strconv.AppendInt(append(id, ' '), int64(len(rec)), 10)
 	id = append(append(append(id, ' '), rec...), live...)

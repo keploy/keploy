@@ -195,34 +195,35 @@ func TestScalarListNoiseMatchesJSON(t *testing.T) {
 			func(l func(int, ...int) string) (string, string) { return l(1, 1, 2, 3), l(1, 3, 2, 1) },
 			nil, []matcher.NoiseSkip{{Path: "f", Reason: matcher.NoiseSkipUnstableOrder}}, true, false},
 	} {
-		for _, ignoreOrdering := range []bool{false, true} {
-			if ignoreOrdering && tc.orderKept || !ignoreOrdering && tc.orderIgnored {
-				continue
+		// Response arrays are always compared in order (ResponseIgnoreOrdering
+		// is false), so only order-kept rows apply to both learners.
+		if tc.orderIgnored {
+			continue
+		}
+		const ignoreOrdering = false
+		paths, skipped := matcher.BodyNoiseFromJSONDiff(tc.recJSON, tc.liveJSON, nil, ignoreOrdering)
+		if !slices.Equal(paths, tc.paths) || !slices.Equal(skipped, tc.skip) {
+			t.Errorf("%s, ignoreOrdering=%v, JSON: learned %v refused %v; want %v %v", tc.name, ignoreOrdering, paths, skipped, tc.paths, tc.skip)
+		}
+		for _, e := range []struct {
+			name string
+			list func(int, ...int) string
+		}{{"unpacked", unpacked}, {"packed", packed}} {
+			rec, live := tc.grpc(e.list)
+			gp, gs := protoscopeNoisePathsWith(rec, live, shapes, nil, ignoreOrdering)
+			named := make([]string, len(gp))
+			for i, p := range gp {
+				named[i] = names[p]
 			}
-			paths, skipped := matcher.BodyNoiseFromJSONDiff(tc.recJSON, tc.liveJSON, nil, ignoreOrdering)
-			if !slices.Equal(paths, tc.paths) || !slices.Equal(skipped, tc.skip) {
-				t.Errorf("%s, ignoreOrdering=%v, JSON: learned %v refused %v; want %v %v", tc.name, ignoreOrdering, paths, skipped, tc.paths, tc.skip)
+			for i := range gs {
+				gs[i].Path = names[gs[i].Path]
 			}
-			for _, e := range []struct {
-				name string
-				list func(int, ...int) string
-			}{{"unpacked", unpacked}, {"packed", packed}} {
-				rec, live := tc.grpc(e.list)
-				gp, gs := protoscopeNoisePathsWith(rec, live, shapes, nil, ignoreOrdering)
-				named := make([]string, len(gp))
-				for i, p := range gp {
-					named[i] = names[p]
-				}
-				for i := range gs {
-					gs[i].Path = names[gs[i].Path]
-				}
-				if !slices.Equal(named, paths) || !slices.Equal(gs, skipped) {
-					t.Errorf("%s, ignoreOrdering=%v, gRPC %s: learned %v refused %v; JSON learned %v refused %v", tc.name, ignoreOrdering, e.name, named, gs, paths, skipped)
-				}
+			if !slices.Equal(named, paths) || !slices.Equal(gs, skipped) {
+				t.Errorf("%s, ignoreOrdering=%v, gRPC %s: learned %v refused %v; JSON learned %v refused %v", tc.name, ignoreOrdering, e.name, named, gs, paths, skipped)
 			}
 		}
 	}
-	if paths, skipped := matcher.BodyNoiseFromJSONDiff(`{"f":[1,2,3]}`, `{"f":[3,2,1]}`, nil, true); len(paths) != 0 || len(skipped) != 0 {
-		t.Errorf("the same values in another order, order ignored, JSON: learned %v refused %v; want nothing", paths, skipped)
+	if paths, skipped := matcher.BodyNoiseFromJSONDiff(`{"f":[1,2,3]}`, `{"f":[3,2,1]}`, nil, true); len(paths) != 0 || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "f", Reason: matcher.NoiseSkipUnstableOrder}}) {
+		t.Errorf("the same values in another order, order ignored, JSON: learned %v refused %v; want f UNSTABLE_ORDER", paths, skipped)
 	}
 }

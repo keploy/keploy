@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"gopkg.in/yaml.v3"
 )
 
@@ -176,7 +175,6 @@ func TestMappedTestCaseKeepsMocksWrittenBesideAFolder(t *testing.T) {
 // edit, or an undo followed to the letter) would be dropped without a word,
 // and the next rewrite would erase it. With the switch off it reads as before.
 func TestAnEntryWithBothMockListsIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name, doc string
 		json      bool
@@ -222,19 +220,6 @@ func TestAnEntryWithBothMockListsIsRefused(t *testing.T) {
 	}
 }
 
-// With the proven switch off an entry with both mock lists reads as it did
-// before keploy refused it: mock_entries alone.
-func TestAnEntryWithBothMockListsReadsAsBeforeWithoutTheSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	var got MappedTestCase
-	if err := yaml.Unmarshal([]byte("id: t\nmock_entries:\n  - name: m1\nmocks:\n  - name: mock-6\n"), &got); err != nil {
-		t.Fatal(err)
-	}
-	if got.ID != "t" || !reflect.DeepEqual(got.MockNames(), []string{"m1"}) {
-		t.Fatalf("came back as %+v; want t with m1 alone", got)
-	}
-}
-
 // MockPlaces says where each name is: a test's own list by its id, and each
 // set section by its key, in the file's order, once each.
 func TestMockPlaces(t *testing.T) {
@@ -260,8 +245,8 @@ func TestMockPlaces(t *testing.T) {
 // the both-lists refusal sees it, with the switch on or off: before, it read
 // with no mocks, and the next rewrite erased them.
 func TestAMergeKeyGivesATestEntryItsMocks(t *testing.T) {
-	for _, on := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, on)
+	for _, on := range []string{"1"} {
+		_ = on
 		var m Mapping
 		doc := "x-a: &a\n    mock_entries:\n        - name: mock-0\n        - name: mock-1\ntests:\n    - <<: *a\n      id: t2\n"
 		if err := yaml.Unmarshal([]byte(doc), &m); err != nil {

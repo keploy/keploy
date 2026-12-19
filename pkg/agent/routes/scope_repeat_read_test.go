@@ -12,7 +12,6 @@ import (
 	"go.uber.org/zap"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // repeatTableSvc takes the per-test table, the pool slices and each test's
@@ -43,7 +42,6 @@ func TestScopeTableCarriesEachTestsRepeatedReads(t *testing.T) {
 		a.HandleScopeTable(rec, httptest.NewRequest(http.MethodPost, "/agent/scope/table", strings.NewReader(body)))
 		return rec
 	}
-	t.Setenv(provenswitch.Env, "1")
 	svc := &repeatTableSvc{}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	rec := post(a, body)
@@ -63,9 +61,4 @@ func TestScopeTableCarriesEachTestsRepeatedReads(t *testing.T) {
 	require.Equal(t, http.StatusNotImplemented, rec.Code)
 	require.Contains(t, rec.Body.String(), "repeated read")
 	require.Equal(t, http.StatusOK, post(&Agent{logger: zap.NewNop(), svc: &poolSvc{}}, `{"mappings":{},"pool":{}}`).Code)
-
-	t.Setenv(provenswitch.Env, "")
-	svc = &repeatTableSvc{}
-	require.Equal(t, http.StatusOK, post(&Agent{logger: zap.NewNop(), svc: svc}, body).Code)
-	require.False(t, svc.set, "off the switch the repeated reads are not read")
 }

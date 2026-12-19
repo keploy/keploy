@@ -28,7 +28,6 @@ import (
 	syncmgr "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	httpclient "go.keploy.io/server/v3/pkg/platform/http"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/plaintcp/plaintcptest"
 	"go.uber.org/zap"
@@ -423,9 +422,8 @@ func TestABindToAPortStillHeldDoesNotFailTheStart(t *testing.T) {
 // matched to the agent's starts in its log. With the switch off the line is
 // as it was, its address alone.
 func TestTheServersStartLineNamesTheAgentProcessUnderTheSwitch(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run(provenswitch.Env+"="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
 			// A port held and a context already done: the server logs its
 			// start, finds the port taken and gives up at once, failing no
 			// start (the context ended it).

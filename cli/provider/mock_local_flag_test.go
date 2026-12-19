@@ -10,7 +10,6 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -19,7 +18,6 @@ import (
 // wins over it, also set false. The flag's default, read unguarded, dropped a
 // committed `mock.local: true`.
 func TestMockLocalRespectsKeployYml(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	original := NativeCommandSupported
 	t.Cleanup(func() { NativeCommandSupported = original })
 	RegisterNativeCommandSupport(func(string, string) bool { return true })
@@ -72,7 +70,6 @@ func TestMockLocalRespectsKeployYml(t *testing.T) {
 // `mock.strict: true` (a replay that missed its mocks still passed) and
 // `mock.onMiss: passthrough`.
 func TestMockReplayStrictAndOnMissRespectKeployYml(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	original := NativeCommandSupported
 	t.Cleanup(func() { NativeCommandSupported = original })
 	RegisterNativeCommandSupport(func(string, string) bool { return true })

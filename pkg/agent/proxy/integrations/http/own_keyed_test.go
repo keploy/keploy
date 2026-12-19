@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // ownKeysDb is a per-test tier (perTest) a store reads whole or by key
@@ -107,8 +106,7 @@ func ownRandomRecording(r *rand.Rand, i int) *models.Mock {
 func TestAKeyedOwnRecordingCheckAnswersAsTheWholeRead(t *testing.T) {
 	r := rand.New(rand.NewSource(7))
 	hits := map[bool]int{}
-	for _, proven := range []bool{false, true} {
-		t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[proven])
+	for _, proven := range []bool{true} {
 		for round := 0; round < 300; round++ {
 			d := &ownKeysDb{mockMemDb: &mockMemDb{}, spent: map[*models.Mock]bool{}}
 			others := map[*models.Mock]bool{}
@@ -165,8 +163,7 @@ func TestTheOwnKeyIndexFilesARecordingAsTheSwitchInForceReadsIt(t *testing.T) {
 	if keys := ownKeyIndexes[0].Keys(m); slices.Contains(keys, learned) || !slices.Contains(keys, exact) {
 		t.Fatalf("switch off: filed under %q, want the exact key %q and not the learned %q", keys, exact, learned)
 	}
-	for _, proven := range []bool{false, true} {
-		t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[proven])
+	for _, proven := range []bool{true} {
 		if got, want := recordedRequestKeys(m), ownKeyIndexes[map[bool]int{false: 0, true: 1}[proven]].Keys(m); !slices.Equal(got, want) {
 			t.Fatalf("proven %v: the recording's keys %q, its index's %q", proven, got, want)
 		}

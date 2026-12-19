@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // Through the relay on real sockets, under the proven switch: every call the
@@ -16,7 +15,6 @@ import (
 // a fault, with no answer or after the head of one, which is recorded with
 // the fault itself.
 func TestRecordV2_ThroughTheRelayACallNamesTheProxysClock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const head = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n"
 	for _, c := range []struct {
 		name   string

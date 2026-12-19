@@ -14,7 +14,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -57,7 +56,6 @@ func missOf(t *testing.T, input *req, db answeredDb) (matched, widened *matchDia
 // recording, and the miss names what differs from it, as it did before
 // exact serving (keploy S1). They are compared, never served.
 func TestAMissIsDiagnosedAgainstTheTestsAnsweredMocks(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	stock := onHost("stock", "/stock/book", answeredHost)
 	db := answeredDb{mockMemDb: &mockMemDb{}, answered: []*models.Mock{stock}}
 
@@ -82,7 +80,6 @@ func TestAMissIsDiagnosedAgainstTheTestsAnsweredMocks(t *testing.T) {
 // than a recording of another route the pool still holds; on a tie the
 // pool's stays closest, and the diagnosis is the match's own.
 func TestTheAnsweredMocksCompeteWithThePoolsClosest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	price := onHost("price", "/price/book", answeredHost)
 	reserved := onHost("reserved", "/reserve/book?n=1", answeredHost)
 	_, diag := missOf(t, getQuery("/reserve/book", "n=2"), answeredDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{price}}, answered: []*models.Mock{reserved}})
@@ -108,7 +105,6 @@ func TestTheAnsweredMocksLeaveOtherDiagnosesAlone(t *testing.T) {
 	stock := onHost("stock", "/stock/book", answeredHost)
 	db := answeredDb{mockMemDb: &mockMemDb{}, answered: []*models.Mock{stock}}
 
-	t.Setenv(provenswitch.Env, "1")
 	if matched, diag := missOf(t, getTo("/stock/book", answeredHost), db); diag != matched {
 		t.Fatalf("an exact repeat was diagnosed against the call it repeats: closest %v", diag.closest)
 	}
@@ -122,11 +118,6 @@ func TestTheAnsweredMocksLeaveOtherDiagnosesAlone(t *testing.T) {
 	variable := &matchDiag{phase: models.MatchPhaseVariable, variable: &varProblem{}}
 	if got := newHTTP().answeredDiag(context.Background(), getTo("/reserve/book", answeredHost), db, variable, nil, nil, nil); got != variable {
 		t.Fatalf("a variable miss was diagnosed again: %+v", got)
-	}
-
-	t.Setenv(provenswitch.Env, "")
-	if matched, diag := missOf(t, getTo("/reserve/book", answeredHost), db); diag != matched {
-		t.Fatalf("without the switch the diagnosis changed: %+v", diag)
 	}
 }
 
@@ -172,7 +163,6 @@ func (r *lateIndex) readCount() int {
 // key of the next test's own container, configured the same, which that
 // test called alone.
 func TestAMissIsDiagnosedWhereItsRequestCame(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const lateAddr, otherAddr = "127.0.0.1:50001", "127.0.0.1:50002"
 	idx := &lateIndex{containerIndex: containerIndex{
 		lateAddr:  localstack("late", ""),

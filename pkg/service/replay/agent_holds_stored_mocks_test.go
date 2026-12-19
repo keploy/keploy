@@ -23,7 +23,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/internal/logleak"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -347,7 +346,6 @@ func (f *rearmLossInstr) GetCaptureLossesAndAgent(context.Context) (models.Captu
 // it, wherever it was noticed: the bases stay its, and the test is charged
 // the agent started again, which leaves it without a verdict.
 func TestAgentStartedBeforeApp_CountsTheRetrysReplacementsLossesFromItsStart(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	// One of each base's kinds: the set's mark (a parser stall), the
 	// application's start (a refused process of the application's), the
 	// run's start (one that predates it) and what keploy cannot capture at
@@ -413,7 +411,6 @@ func TestAgentStartedBeforeApp_CountsTheRetrysReplacementsLossesFromItsStart(t *
 // set's tests', and the bases stay as they are. One of each base's kinds,
 // each counted before the mark.
 func TestAgentStartedBeforeApp_LeavesBasesReadFromTheRetrysReplacementAsTheyAre(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	before := models.CaptureLosses{
 		{Kind: models.CaptureLossParserStall, Count: 1, What: "to 10.0.0.9:5432"},
 		{Kind: models.CaptureLossPIDMap, Count: 1, What: "pid 41"},
@@ -446,7 +443,6 @@ func TestAgentStartedBeforeApp_LeavesBasesReadFromTheRetrysReplacementAsTheyAre(
 // application's and the run's bases were read from the agent before it. The
 // set is counted from the replacement's start either way.
 func TestAgentStartedBeforeApp_NamesTheAgentReplacedFromTheBasesWhenTheMarkDoesNot(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	lost := models.CaptureLosses{{Kind: models.CaptureLossPIDMap, Count: 1, What: "pid 41"}}
 	a1 := models.CaptureLosses{{Kind: models.CaptureLossPIDMap, Count: 1, What: "pid 7"}}
 	// lossAgent is what a real run holds by then: a mark read from b2 notes b2
@@ -558,7 +554,6 @@ func (f *replacedAtCheckInstr) StoreMocks(ctx context.Context, filtered, unfilte
 // its app ever ran, the replacement's counts are all the set's, and the set
 // is judged.
 func TestUnderTheSwitchAnAgentReplacedUnderAComposeAppThatRanLeavesTheSetUnjudged(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	lost := models.CaptureLosses{{Kind: models.CaptureLossPIDMap, Count: 1, What: "pid 41"}}
 	harness := func(t *testing.T, stopErr error) (*prRun, *composeInstr, *replacedAtCheckInstr) {
 		c := &composeInstr{stopErr: stopErr}
@@ -631,7 +626,6 @@ func TestUnderTheSwitchAnAgentReplacedUnderAComposeAppThatRanLeavesTheSetUnjudge
 // bring-up, before the run's app ran, holds all the set's evidence: the set
 // is judged on the replacement's counts.
 func TestUnderTheSwitchThroughStartTheRetrysAgentInTheFirstBringUpIsJudged(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	c := &composeInstr{}
 	h := composeHarness(t, c)
 	h.mocks.filtered = []*models.Mock{{Name: "mock-a", Kind: models.HTTP}}
@@ -641,7 +635,6 @@ func TestUnderTheSwitchThroughStartTheRetrysAgentInTheFirstBringUpIsJudged(t *te
 	h.replayer.config.Command = "docker compose up"
 	// What config/default.go sets, which the harness's bare config does not:
 	// Start runs each test set this many times at most.
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	// Start waits for the compose agent's /health before its first set.
 	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	defer agent.Close()
@@ -1201,21 +1194,16 @@ func TestAgentStartedBeforeApp_TheWatchKeepsToTheRetrysReplacement(t *testing.T)
 	ab := models.AgentReplacement{First: "a1", Next: "b2"}
 	for _, tc := range []struct {
 		name      string
-		off       bool
 		beforeApp string
 		replaced  bool
 		accepts   int
 	}{
-		{"replaced by the retry's", false, "b2", true, 1},
-		{"replaced by one the retry did not start", false, "", true, 0},
-		{"replaced by another than the retry's", false, "c3", true, 0},
-		{"not replaced", false, "b2", false, 0},
-		{"the switch off", true, "b2", true, 0},
+		{"replaced by the retry's", "b2", true, 1},
+		{"replaced by one the retry did not start", "", true, 0},
+		{"replaced by another than the retry's", "c3", true, 0},
+		{"not replaced", "b2", false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if !tc.off {
-				t.Setenv(provenswitch.Env, "1")
-			}
 			f := &rearmLossInstr{rearmInstr: &rearmInstr{storeTakesEffect: true}, agent: "b2", beforeApp: tc.beforeApp}
 			r := newRearmReplayer(f.rearmInstr)
 			r.instrumentation = f
@@ -1349,7 +1337,6 @@ var composeStacks = []struct {
 // is made ready), and the stored-mocks check finds the mocks held. The app
 // never ran against a1, and nothing was lost: the set is judged, and passes.
 func TestUnderTheSwitchTheRetrysAgentSetUpAgainLeavesTheSetJudged(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, stack := range composeStacks {
 		t.Run(stack.name, func(t *testing.T) {
 			h, f := retryHarness(t)
@@ -1381,7 +1368,6 @@ func TestUnderTheSwitchTheRetrysAgentSetUpAgainLeavesTheSetJudged(t *testing.T) 
 // from b2's start and is judged on it: it passes, no test charged a1's loss
 // or the agent started again. Set 1 is charged its own loss.
 func TestUnderTheSwitchASetsOwnComposeStackCountsFromItsAgentsStart(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h, f := retryHarness(t)
 	f.lost, f.lossAfterReady = models.CaptureLosses{{Kind: models.CaptureLossPIDMap, Count: 1, What: "pid 41"}}, true
 	if s, n := h.run(t), chargedWith(h, models.CaptureLossPIDMap); s != models.TestSetStatusFailed || n != 2 {
@@ -1409,7 +1395,6 @@ func TestUnderTheSwitchASetsOwnComposeStackCountsFromItsAgentsStart(t *testing.T
 // and the set is not judged, rather than passing on b2's empty counts.
 // Control: with no replacement the set fails, both tests charged the loss.
 func TestUnderTheSwitchAnAgentReplacedAfterTheAppStartedDoesNotForgetItsStartupLoss(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	lost := models.CaptureLosses{{Kind: models.CaptureLossPIDMap, Count: 1, What: "pid 41"}}
 	for _, replaced := range []bool{false, true} {
 		name := "not replaced"

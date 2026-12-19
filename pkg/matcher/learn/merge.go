@@ -9,7 +9,6 @@ import (
 	"sort"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // MergeReqBodyNoise returns a fresh map combining the existing on-disk
@@ -69,20 +68,6 @@ func MergeLearned(mock *models.Mock, st models.MockState, binds models.MockVaria
 		return nil
 	}
 	var added []string
-	if !provenswitch.On() {
-		// Without the switch nothing learns variables, and noise merges as
-		// it always has.
-		for k := range st.ReqBodyNoise {
-			if _, ok := mock.Spec.ReqBodyNoise[k]; !ok {
-				added = append(added, k+" (noise)")
-			}
-		}
-		if len(st.ReqBodyNoise) > 0 {
-			mock.Spec.ReqBodyNoise = MergeReqBodyNoise(mock.Spec.ReqBodyNoise, st.ReqBodyNoise)
-		}
-		sort.Strings(added)
-		return added
-	}
 	if len(st.Variables) > 0 || len(binds) > 0 {
 		// Keep in-memory declared variables already on mock (e.g. when
 		// KeptLearning.Onto overlays learning onto served mocks); disk

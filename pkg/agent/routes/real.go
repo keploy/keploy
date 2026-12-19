@@ -11,7 +11,6 @@ import (
 	"github.com/go-chi/render"
 	"go.keploy.io/server/v3/pkg/agent/realdeps"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // realDepsSetter is a service that relays the run's mock.real destinations
@@ -65,10 +64,6 @@ type realRunReader interface {
 // The route is the proven model's: with the switch off it answers 404, as it
 // did before it existed, to every method.
 func (a *Agent) HandleRealDeps(w http.ResponseWriter, r *http.Request) {
-	if !provenswitch.On() {
-		http.NotFound(w, r)
-		return
-	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
@@ -117,10 +112,6 @@ func (a *Agent) HandleRealDeps(w http.ResponseWriter, r *http.Request) {
 //
 // With the switch off it answers 404, as it did before it existed.
 func (a *Agent) HandleRealRun(w http.ResponseWriter, r *http.Request) {
-	if !provenswitch.On() {
-		http.NotFound(w, r)
-		return
-	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
@@ -147,10 +138,6 @@ func (a *Agent) HandleRealRun(w http.ResponseWriter, r *http.Request) {
 //
 // With the switch off it answers 404, as it did before it existed.
 func (a *Agent) HandleRealTest(w http.ResponseWriter, r *http.Request) {
-	if !provenswitch.On() {
-		http.NotFound(w, r)
-		return
-	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)

@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
+	keployLog "go.keploy.io/server/v3/utils/log"
 )
 
 func TestBuilder_RendersFieldDiffsAndDefaults(t *testing.T) {
@@ -78,6 +78,7 @@ func TestBuilder_FieldDiffCap(t *testing.T) {
 // the cut (TestTheHintStaysSmallHoweverManyValuesMiss: the hint still
 // offers the widen). Diffs of one path and two kinds are two.
 func TestBuilderFoldsTheDiffsOfOneName(t *testing.T) {
+	t.Setenv(keployLog.ContentEnv, "1")
 	drift := func(path, expected string) models.MockFieldDiff {
 		return models.MockFieldDiff{Path: path, Kind: models.DiffKindValueChanged, Expected: expected, Actual: "x"}
 	}
@@ -121,14 +122,12 @@ func TestBuilder_FieldDiffCapKeepsTheCausesFirst(t *testing.T) {
 	}
 	inOrder := paths(diffs[:maxFieldDiffs])
 	for _, c := range []struct {
-		name, protocol, proven string
-		want                   []string
+		name, protocol string
+		want           []string
 	}{
-		{"HTTP without the switch", ProtocolHTTP, "", slices.Concat([]string{"header.Referer", "header.Content-Type", "body.new"}, carried[:maxFieldDiffs-3])},
-		{"HTTP under the switch", ProtocolHTTP, "1", inOrder},
-		{"outside HTTP", ProtocolGeneric, "", inOrder},
+		{"HTTP", ProtocolHTTP, inOrder},
+		{"outside HTTP", ProtocolGeneric, inOrder},
 	} {
-		t.Setenv(provenswitch.Env, c.proven)
 		r := NewReport(c.protocol, "POST /x").WithClosest("m", diffs).Build()
 		if got := paths(r.FieldDiffs); !slices.Equal(got, c.want) {
 			t.Errorf("%s: the report carries %v; want %v", c.name, got, c.want)
@@ -168,8 +167,7 @@ func TestBuilder_HintNamesOnlyFieldsTheReportCarries(t *testing.T) {
 		{name: "25 body fields drifted", diffs: idDrifts(25), noise: true},
 		{name: "a dotted header name with an ID drifted", diffs: []models.MockFieldDiff{{Path: "header.X." + id(0), Kind: models.DiffKindValueChanged, Expected: "a", Actual: "b"}}},
 	} {
-		for _, proven := range []string{"", "1"} {
-			t.Setenv(provenswitch.Env, proven)
+		for _, proven := range []string{"1"} {
 			r := NewReport(ProtocolHTTP, "POST /x").WithClosest("m", c.diffs).Build()
 			if got := strings.Contains(r.NextSteps, "test.globalNoise"); got != c.noise {
 				t.Errorf("%s (switch %q): hint %q offers noise: %v; want %v", c.name, proven, r.NextSteps, got, c.noise)

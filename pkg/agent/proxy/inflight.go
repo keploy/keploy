@@ -16,7 +16,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // The proxy's share of a test's end count, under the proven switch, and of a
@@ -479,9 +478,6 @@ func (c *trackedConn) servedBy(t integrations.IntegrationType, parser any) {
 // flights is the learn step's tracker an accepted connection tells its
 // requests to (learn.Flight), under the proven switch; nil without it.
 func (p *Proxy) flights() *learn.Tracker {
-	if !provenswitch.On() {
-		return nil
-	}
 	return p.learnTracker
 }
 
@@ -1363,5 +1359,5 @@ var (
 // counted from the proxy's start (CountedFromStart). One whose calls cannot be
 // counted settles no read, so it keeps none, as before.
 func (p *Proxy) keepsConnections() bool {
-	return provenswitch.On() || p.settleReads && p.countedFromStart.Load()
+	return true || p.settleReads && p.countedFromStart.Load()
 }

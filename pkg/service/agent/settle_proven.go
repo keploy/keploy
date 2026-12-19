@@ -12,7 +12,6 @@ import (
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -238,7 +237,7 @@ func (a *Agent) waitProxyInFlight(ctx context.Context, ir coreAgent.InFlightRead
 }
 
 func (a *Agent) settleKeeping(ctx context.Context, answers bool, worker uint32, keep func(coreAgent.InFlightScope)) (models.ListenDrops, error) {
-	return a.settleInternal(ctx, answers, worker, keep, provenswitch.On())
+	return a.settleInternal(ctx, answers, worker, keep, true)
 }
 
 func (a *Agent) settleInternal(ctx context.Context, answers bool, worker uint32, keep func(coreAgent.InFlightScope), useScope bool) (models.ListenDrops, error) {
@@ -252,7 +251,7 @@ func (a *Agent) settleInternal(ctx context.Context, answers bool, worker uint32,
 		defer ps.PairedBytesSettled(worker)
 	}
 	cut := false
-	if keep != nil && provenswitch.On() {
+	if keep != nil {
 		defer func() {
 			if sr, ok := a.Proxy.(coreAgent.InFlightScoper); ok && !cut {
 				keep(inFlightScope(sr, worker))
@@ -270,7 +269,7 @@ func (a *Agent) settleInternal(ctx context.Context, answers bool, worker uint32,
 	// The scope, the give-up and the watchdog's own counts are the proven
 	// switch's: with it off, a settle (a read's, for an agent that settles
 	// its reads) waits as it always did.
-	proven := provenswitch.On()
+	proven := true
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	// With the switch off a NAT'd connection that drops the run to not
@@ -826,9 +825,6 @@ func (a *Agent) settledSince(ctx context.Context, answers bool, worker uint32, w
 // settles as it always did (settle). It returns the proxy listener's drops,
 // read once settled, which open the test's drops' window (markDrops).
 func (a *Agent) settleBegin(ctx context.Context, answers bool, worker uint32) (models.ListenDrops, error) {
-	if !provenswitch.On() {
-		return a.settle(ctx, answers)
-	}
 	ir, ok := a.Proxy.(coreAgent.InFlightReader)
 	if !ok || a.Proxy == nil {
 		return models.ListenDrops{}, errors.New("this keploy agent's proxy cannot tell which calls it still holds")
@@ -860,9 +856,6 @@ func (a *Agent) settleBegin(ctx context.Context, answers bool, worker uint32) (m
 // cannot keep workers apart cuts none for it, so its end waits for more,
 // never less.
 func (a *Agent) beginWindow(worker uint32) {
-	if !provenswitch.On() {
-		return
-	}
 	if w, ok := a.Proxy.(coreAgent.InFlightWorkerScoper); ok {
 		w.InFlightBeginWindowOf(worker)
 		return

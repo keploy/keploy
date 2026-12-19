@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // sigJWTBody is a store call's body holding a JWT: an HS256 header (alg
@@ -28,7 +27,6 @@ const (
 // miss: the signature is checked by its form, nothing else in the token
 // is loosened.
 func TestVariables_AJWTSignatureBoundAtItsStepIsReadWhole(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const claims = `{"sub":"u1","tokenType":"refresh"}`
 	mocks := func() []*models.Mock {
 		return []*models.Mock{at(varMock("mock-1", "PUT", "http://store/tokens", sigJWTBody("HS256", claims, httpSigRec), 204, `{}`,

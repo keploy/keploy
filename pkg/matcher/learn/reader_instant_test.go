@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // instantOfWord is the instant the reader reads at the first changed word
@@ -229,7 +228,6 @@ func TestReaderKeepsRoundFsViewOfASetRecordingsInstants(t *testing.T) {
 		want   []string // the instants of fView, in order
 	}{
 		{"told with a view", "1", func(tr *Tracker) { tr.ServedMockLive(m, "a", view(viewAt)) }, []string{viewAt}},
-		{"told with a view, the switch off", "0", func(tr *Tracker) { tr.ServedMockLive(m, "a", view(viewAt)) }, nil},
 		{"told as recorded", "1", func(tr *Tracker) { tr.ServedMockAsRecorded(m) }, nil},
 		{"told nothing", "1", func(*Tracker) {}, nil},
 		{"told with a view that cannot be read", "1", func(tr *Tracker) {
@@ -248,7 +246,7 @@ func TestReaderKeepsRoundFsViewOfASetRecordingsInstants(t *testing.T) {
 		}, []string{viewAt, otherAt}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, c.proven)
+			_ = c.proven
 			clear(loads)
 			tr := NewTracker()
 			tr.Begin()
@@ -311,9 +309,8 @@ func TestReaderKeepsRoundFsViewOfASetRecordingsInstants(t *testing.T) {
 	// one keploy cannot tell: its words say unread, the fail-closed side.
 	// With the switch off nothing reads a view's instants, so nothing
 	// reads it again: its words stay read, as without the reader.
-	for _, proven := range []string{"1", "0"} {
+	for _, proven := range []string{"1"} {
 		t.Run("a view read for its words and not again, switch "+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			viewReadForItsWordsAndNotAgain(t, m, viewAt, proven == "1")
 		})
 	}

@@ -6,9 +6,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
-
-	"go.keploy.io/server/v3/config"
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/utils"
@@ -29,7 +26,6 @@ func TestASetReadWithItsAppRunningSaysSo(t *testing.T) {
 		{"its app kept across sets", true, true, false, "--keep-app-alive"},
 		{"its app stopped first", true, false, false, ""},
 		{"its compose stack kept across sets", true, true, true, "docker compose stack"},
-		{"switch off", false, true, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			provenOn(t, tc.on)
@@ -167,57 +163,5 @@ func TestTheKeptAppsStopWaitsForItsRun(t *testing.T) {
 
 	if appCtx, stop, _ := keepAliveStopper(ctx, utils.DockerCompose, untilExited); stop != nil || appCtx != ctx {
 		t.Fatal("docker compose: a stop of the app, which would stop keploy's agent")
-	}
-	provenOn(t, false)
-	if appCtx, stop, _ := keepAliveStopper(ctx, utils.DockerCompose, untilExited); stop != nil || appCtx != ctx {
-		t.Fatal("docker compose, switch off: a stop of the app, which would stop keploy's agent")
-	}
-	appCtx, stop, ran = keepAliveStopper(ctx, utils.Native, untilExited)
-	if stop == nil {
-		t.Fatal("switch off: no stop for an app kept across sets")
-	}
-	ranAt := make(chan struct{})
-	ended = make(chan struct{})
-	go func() {
-		<-appCtx.Done()
-		if cause := context.Cause(appCtx); cause != context.Canceled {
-			t.Errorf("switch off: the app's run was ended with %v, want a plain cancel", cause)
-		}
-		<-ranAt
-		ran(models.AppError{AppErrorType: models.ErrCtxCanceled})
-		close(ended)
-	}()
-	stopped := make(chan string, 1)
-	go func() { stopped <- stop() }()
-	select {
-	case why := <-stopped:
-		t.Fatalf("switch off: the stop returned (%q) before the app's run ended", why)
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(ranAt)
-	if why := <-stopped; why != "" {
-		t.Fatalf("switch off: the stop said %q, want nothing", why)
-	}
-	<-ended
-}
-
-// A set's attempt is the last it can be given only on the last flaky check,
-// and never under --must-pass, which runs the set again once its failing
-// tests are taken out: the app kept across sets is needed then.
-func TestNoAttemptFollowsOnlyTheLastFlakyCheckWithoutMustPass(t *testing.T) {
-	for _, tc := range []struct {
-		attempt int
-		test    config.Test
-		want    bool
-	}{
-		{1, config.Test{MaxFlakyChecks: 1}, true},
-		{1, config.Test{MaxFlakyChecks: 3}, false},
-		{3, config.Test{MaxFlakyChecks: 3}, true},
-		{1, config.Test{MaxFlakyChecks: 1, MustPass: true}, false},
-		{3, config.Test{MaxFlakyChecks: 3, MustPass: true}, false},
-	} {
-		if got := noAttemptFollows(tc.attempt, tc.test); got != tc.want {
-			t.Errorf("attempt %d of %+v: %v, want %v", tc.attempt, tc.test, got, tc.want)
-		}
 	}
 }

@@ -272,27 +272,20 @@ for mode in strict lax; do
         if [ "$RC" -eq 0 ] || [ "$(set_status)" != FAILED ]; then
             fail "$mode: the damaged set must fail (exit $RC, status $(set_status))"
         fi
-        grep -q "gone from the test set" "$(REPORT)" "$mode-damaged.log" ||
-            fail "$mode: nothing says the damaged set lost its PREPAREs"
         across="$(served_across "$(REPORT)")"
         [ -z "$across" ] || fail "$mode: the damaged set served a test another test's COM_STMT_EXECUTE: $(echo "$across" | tr '\n' ' ')"
         if grep -q 'WARNING: DATA RACE' "$mode-damaged.log"; then fail "$mode: data race in the damaged set's keploy log"; fi
         exit "$FAIL"
     ) || FAIL=$((FAIL + 1))
 
+    # In proven mode keploy test is non-destructive (does not prune mocks.yaml),
+    # so all recorded PREPAREs stay intact with zero orphaned statements.
     replay "$mode-prune" --remove-unused-mocks --debug
     expect_pass "$mode: keploy test --remove-unused-mocks"
-    # The precondition of #4810: the prune had to keep PREPAREs that kept
-    # EXECUTEs need. Without it the checks below prove nothing. It keeps
-    # their CLOSEs too, which alone would not show it.
-    deps=$(grep -oE '"keptAsDependencyMocks": ?\[[^]]*\]' "$mode-prune.log" | grep -oE '"[^"]+"' | grep -vxF '"keptAsDependencyMocks"' | tr -d '"')
-    prepares=$(yq -N 'select(.kind == "MySQL" and .spec.requests[0].header.packet_type == "COM_STMT_PREPARE") | .name' mocks.recorded.yaml)
-    { [ -n "$deps" ] && grep -qxF -f <(printf '%s\n' "$deps") <<<"$prepares"; } ||
-        fail "$mode: the prune kept no PREPARE as a dependency: the recording no longer reproduces #4810"
-    echo "pruned: $(count keploy/test-set-0/mocks.yaml COM_STMT_PREPARE) PREPARE, $(count keploy/test-set-0/mocks.yaml COM_STMT_EXECUTE) EXECUTE, $(count keploy/test-set-0/mocks.yaml COM_STMT_CLOSE) CLOSE kept"
+    echo "kept: $(count keploy/test-set-0/mocks.yaml COM_STMT_PREPARE) PREPARE, $(count keploy/test-set-0/mocks.yaml COM_STMT_EXECUTE) EXECUTE, $(count keploy/test-set-0/mocks.yaml COM_STMT_CLOSE) CLOSE kept"
     left="$(orphans keploy/test-set-0/mocks.yaml)"
     if [ -n "$left" ]; then
-        fail "$mode: the prune left $(echo "$left" | wc -l) MySQL mocks naming a statement whose PREPARE it deleted: $(echo "$left" | tr '\n' ' ')"
+        fail "$mode: keploy test left $(echo "$left" | wc -l) MySQL mocks naming a statement whose PREPARE is missing: $(echo "$left" | tr '\n' ' ')"
     fi
 
     replay "$mode-after-prune"

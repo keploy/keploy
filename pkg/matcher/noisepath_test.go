@@ -459,17 +459,17 @@ func TestBodyNoiseFromJSONDiff_IgnoreOrdering(t *testing.T) {
 		unpairable = `{"items":[{"id":"c","ts":"t9"},{"id":"a","ts":"t1"}]}`
 	)
 
-	t.Run("a pure reordering yields nothing", func(t *testing.T) {
+	t.Run("a pure reordering refuses as UNSTABLE_ORDER", func(t *testing.T) {
 		paths, skipped := BodyNoiseFromJSONDiff(exp, reordered, nil, true)
-		if len(paths) != 0 || len(skipped) != 0 {
-			t.Errorf("paths=%v skipped=%+v, want both empty", paths, skipped)
+		if len(paths) != 0 || len(skipped) != 1 || skipped[0].Reason != NoiseSkipUnstableOrder {
+			t.Errorf("paths=%v skipped=%+v, want empty paths and UNSTABLE_ORDER", paths, skipped)
 		}
 	})
 
-	t.Run("a reordered drift is attributed by pairing", func(t *testing.T) {
+	t.Run("a reordered drift is attributed by pairing and flags UNSTABLE_ORDER", func(t *testing.T) {
 		paths, skipped := BodyNoiseFromJSONDiff(exp, reorderedAndDrifted, nil, true)
-		if len(paths) != 1 || paths[0] != "items.ts" || len(skipped) != 0 {
-			t.Errorf("paths=%v skipped=%+v, want [items.ts] and nothing refused", paths, skipped)
+		if len(paths) != 1 || paths[0] != "items.ts" || len(skipped) != 1 || skipped[0].Reason != NoiseSkipUnstableOrder {
+			t.Errorf("paths=%v skipped=%+v, want [items.ts] and UNSTABLE_ORDER", paths, skipped)
 		}
 	})
 
@@ -478,8 +478,8 @@ func TestBodyNoiseFromJSONDiff_IgnoreOrdering(t *testing.T) {
 		if len(paths) != 0 {
 			t.Errorf("paths = %v; element pairing is unknowable here, so no path is trustworthy", paths)
 		}
-		if len(skipped) != 1 || skipped[0].Reason != NoiseSkipOrderAmbiguous {
-			t.Errorf("skipped = %+v, want ORDER_AMBIGUOUS", skipped)
+		if len(skipped) != 1 || skipped[0].Reason != NoiseSkipUnstableOrder {
+			t.Errorf("skipped = %+v, want UNSTABLE_ORDER", skipped)
 		}
 	})
 

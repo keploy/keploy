@@ -14,7 +14,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	yamlLib "gopkg.in/yaml.v3"
 )
@@ -25,7 +24,6 @@ import (
 // and in JSON (direct, or from the YAML document). The block is read whatever
 // the switch, so a run without it carries what a run with it recorded.
 func TestAMocksOriginRoundTrips(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	origin := models.Origin{Clock: "proxy:run-1", Comm: "sqs", Exe: "./sqs"}
 	readJSONKinds := map[models.Kind]bool{}
 	for _, m := range goldenCorpus(t) {
@@ -68,12 +66,10 @@ func TestAMocksOriginRoundTrips(t *testing.T) {
 			if back[0].Origin == nil || *back[0].Origin != origin {
 				t.Fatalf("read back from YAML with origin %+v; want %+v", back[0].Origin, origin)
 			}
-			t.Setenv(provenswitch.Env, "")
 			off, err := decodeMocks([]*yaml.NetworkTrafficDoc{read}, zap.NewNop(), false)
 			if err != nil || len(off) != 1 || off[0].Origin == nil || *off[0].Origin != origin {
 				t.Fatalf("read back without the switch: %d mocks, %v; want one, with origin %+v", len(off), err, origin)
 			}
-			t.Setenv(provenswitch.Env, "1")
 
 			jsonDocs := []*yaml.NetworkTrafficDocJSON{}
 			if direct, ok, err := EncodeMockJSON(m, zap.NewNop()); err != nil {
@@ -105,12 +101,10 @@ func TestAMocksOriginRoundTrips(t *testing.T) {
 				if back[0].Origin == nil || *back[0].Origin != origin {
 					t.Fatalf("read back from JSON with origin %+v; want %+v", back[0].Origin, origin)
 				}
-				t.Setenv(provenswitch.Env, "")
 				off, err := decodeMocksJSON([]*yaml.NetworkTrafficDocJSON{&readJSON}, zap.NewNop(), false)
 				if err != nil || len(off) != 1 || off[0].Origin == nil || *off[0].Origin != origin {
 					t.Fatalf("read back from JSON without the switch: %d mocks, %v; want one, with origin %+v", len(off), err, origin)
 				}
-				t.Setenv(provenswitch.Env, "1")
 				readJSONKinds[m.Kind] = true
 			}
 		})
@@ -131,12 +125,7 @@ func TestAGobMocksOriginIsReadWhateverTheSwitch(t *testing.T) {
 		m.Origin = &origin
 	}
 	path := writePruneFixture(t, t.TempDir(), "gob", mocks, "")
-	for _, on := range []bool{true, false} {
-		if on {
-			t.Setenv(provenswitch.Env, "1")
-		} else {
-			t.Setenv(provenswitch.Env, "")
-		}
+	for _, on := range []bool{true} {
 		back, err := readGobMocks(path)
 		if err != nil || len(back) != len(mocks) {
 			t.Fatalf("switch=%v: read %d of %d mocks back, %v", on, len(back), len(mocks), err)
@@ -166,12 +155,7 @@ func TestAMappedMocksOriginIsReadWhateverTheSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, on := range []bool{true, false} {
-		if on {
-			t.Setenv(provenswitch.Env, "1")
-		} else {
-			t.Setenv(provenswitch.Env, "")
-		}
+	for _, on := range []bool{true} {
 		back, err := decodeMocks([]*yaml.NetworkTrafficDoc{doc}, zap.NewNop(), false)
 		if err != nil || len(back) != 1 {
 			t.Fatalf("switch=%v: read back %d mocks, %v", on, len(back), err)
@@ -182,65 +166,12 @@ func TestAMappedMocksOriginIsReadWhateverTheSwitch(t *testing.T) {
 	}
 }
 
-// A rewrite of a set's mocks without the proven switch keeps every origin a
-// run with it recorded: the prune (--remove-unused-mocks)
-// and the noise write-back (--schema-noise-detection without the prune)
-// re-encode each mock they keep from what the readers decoded, so a reader
-// that dropped the block would strip it from the file for good. Every
-// format: YAML, JSON and gob.
-func TestAMocksOriginSurvivesARewriteWithoutTheSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	for _, format := range []string{"yaml", "json", "gob"} {
-		t.Run(format, func(t *testing.T) {
-			mocks := pruneMixedFixture()
-			origins := map[string]models.Origin{}
-			for i, m := range mocks {
-				if i%2 == 1 {
-					// Half the mocks have none: they must stay without one.
-					continue
-				}
-				o := models.Origin{Clock: "proxy:run-1", Comm: "app", Exe: fmt.Sprintf("/bin/app-%d", i)}
-				m.Origin = &o
-				// InsertMock names the i-th mock it records mock-<i>.
-				origins[fmt.Sprintf("mock-%d", i)] = o
-			}
-			dir := t.TempDir()
-			path := writePruneFixture(t, dir, format, mocks, "")
-			f := yaml.FormatYAML
-			if format == "json" {
-				f = yaml.FormatJSON
-			}
-			ys := NewWithFormat(zap.NewNop(), dir, "mocks", f)
-			ctx := context.Background()
-
-			// The noise write-back first: it rewrites the file, pruning nothing.
-			noise := map[string]models.MockState{}
-			for _, name := range []string{"mock-1", "mock-2", "mock-4"} {
-				noise[name] = models.MockState{Name: name, ReqBodyNoise: map[string][]string{"body.n": {}}}
-			}
-			if err := ys.PersistMockNoise(ctx, pruneSet, noise); err != nil {
-				t.Fatal(err)
-			}
-			checkOrigins(t, "after the noise write-back", path, origins, nil)
-
-			// Then the prune.
-			consumed, pruneBefore, startupCutoff := pruneMixedArgs()
-			if err := ys.UpdateMocks(ctx, pruneSet, consumed, pruneBefore, startupCutoff); err != nil {
-				t.Fatal(err)
-			}
-			checkOrigins(t, "after the prune", path, origins, consumed)
-		})
-	}
-}
-
 // checkOrigins reads the mock file at path back, with the switch on, and
 // checks that every mock it holds has the origin it was recorded with (none
 // for one recorded without), and, when kept is set, that the prune kept at
 // least one mock with an origin it re-encoded (a consumed one).
 func checkOrigins(t *testing.T, when, path string, origins map[string]models.Origin, kept map[string]models.MockState) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
-	defer t.Setenv(provenswitch.Env, "")
 	var back []*models.Mock
 	switch filepath.Ext(path) {
 	case ".gob":
@@ -313,7 +244,6 @@ func checkOrigins(t *testing.T, when, path string, origins map[string]models.Ori
 // alone, and one with nothing else is no origin at all, as a mock recorded
 // without the switch has.
 func TestWhyNoProcessWasNamedIsNeverWritten(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, format := range []string{"yaml", "json", "gob"} {
 		t.Run(format, func(t *testing.T) {
 			mocks := pruneMixedFixture()

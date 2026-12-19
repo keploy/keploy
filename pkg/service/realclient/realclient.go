@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/realdeps"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -25,9 +24,6 @@ type Agent interface {
 // Check refuses, before anything runs, a mock.real keploy cannot read (proven
 // switch only; without it the key is not read).
 func Check(real []string) error {
-	if !provenswitch.On() {
-		return nil
-	}
 	if _, err := realdeps.Parse(real); err != nil {
 		return fmt.Errorf("keploy.yml mock.real: %w", err)
 	}
@@ -41,9 +37,6 @@ func Check(real []string) error {
 // An agent without the route (another build) has nothing to clear when the
 // list is empty.
 func Push(ctx context.Context, logger *zap.Logger, inst any, real []string) error {
-	if !provenswitch.On() {
-		return nil
-	}
 	empty := len(real) == 0
 	a, ok := inst.(Agent)
 	if !ok {
@@ -74,9 +67,6 @@ type keeper interface {
 // and one that holds another, or none, installs it afresh. A client that
 // cannot keep pushes afresh.
 func Keep(ctx context.Context, logger *zap.Logger, inst any, real []string) error {
-	if !provenswitch.On() {
-		return nil
-	}
 	if k, ok := inst.(keeper); ok {
 		if err := k.KeepRealDeps(ctx, real); err != nil && !(len(real) == 0 && errors.Is(err, models.ErrNoRealRoute)) {
 			return err
@@ -92,7 +82,7 @@ func Keep(ctx context.Context, logger *zap.Logger, inst any, real []string) erro
 // connection keploy could not capture outside every test, must not go
 // unsaid.
 func Run(ctx context.Context, inst any, real []string) (*models.RealRun, error) {
-	if !provenswitch.On() || len(real) == 0 {
+	if len(real) == 0 {
 		return nil, nil
 	}
 	a, ok := inst.(Agent)

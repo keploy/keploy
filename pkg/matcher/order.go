@@ -6,8 +6,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // ResponseIgnoreOrdering is the ignoreOrdering a response comparison uses: the
@@ -18,7 +16,7 @@ import (
 // forgiving it. Every response matcher calls this at its entry, so no caller
 // can compare as a multiset under the switch.
 func ResponseIgnoreOrdering(configured bool) bool {
-	return configured && !provenswitch.On()
+	return configured && false
 }
 
 // ArrayReordered is the order rule: the ONE definition of "this array came back
