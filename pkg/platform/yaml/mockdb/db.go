@@ -336,6 +336,15 @@ var replaceFile = yaml.ReplaceFileInRecording
 // test consumes it. The caller (replay) computes it from the per-test-case
 // request timestamps; a zero value disables the exemption.
 func (ys *MockYaml) UpdateMocks(ctx context.Context, testSetID string, mockNames map[string]models.MockState, pruneBefore time.Time, startupCutoffTime time.Time) error {
+	return ys.UpdateMocksInWindows(ctx, testSetID, mockNames, pruneBefore, startupCutoffTime, nil)
+}
+
+// UpdateMocksInWindows also prunes unused Generic per-test config exchanges
+// contained in a recorded test window. Without windows they stay on disk.
+func (ys *MockYaml) UpdateMocksInWindows(ctx context.Context, testSetID string, mockNames map[string]models.MockState, pruneBefore, startupCutoffTime time.Time, windows *models.WindowSchedule) error {
+	verdict := &pruneVerdict{keeps: func(m *models.Mock) bool {
+		return pruneKeeps(m, mockNames, pruneBefore, startupCutoffTime, windows)
+	}}
 	mockFileName := "mocks"
 	if ys.MockName != "" {
 		mockFileName = ys.MockName
@@ -345,19 +354,19 @@ func (ys *MockYaml) UpdateMocks(ctx context.Context, testSetID string, mockNames
 	// and while it puts its result in place (see live_pass.go): a recording
 	// that a round prunes while it records goes on appending meanwhile.
 	return withRewriteLock(path, mockFileName, func() error {
-		return ys.updateMocks(ctx, testSetID, path, mockFileName, mockNames, pruneBefore, startupCutoffTime)
+		return ys.updateMocks(ctx, testSetID, path, mockFileName, mockNames, pruneBefore, verdict)
 	})
 }
 
 // updateMocks is UpdateMocks, under the file's rewrite lock.
-func (ys *MockYaml) updateMocks(ctx context.Context, testSetID, path, mockFileName string, mockNames map[string]models.MockState, pruneBefore time.Time, startupCutoffTime time.Time) error {
+func (ys *MockYaml) updateMocks(ctx context.Context, testSetID, path, mockFileName string, mockNames map[string]models.MockState, pruneBefore time.Time, verdict *pruneVerdict) error {
 	// gob is recorded as a single mocks.gob blob (orthogonal to the yaml/json
 	// StorageFormat axis). If we find one on disk, the read/prune path stays
 	// in gob land regardless of what ys.Format says; otherwise we fall through
 	// to the format-detection logic below for yaml/json.
 	gobPath := filepath.Join(path, mockFileName+".gob")
 	if _, err := os.Stat(gobPath); err == nil {
-		return ys.updateMocksGob(ctx, testSetID, gobPath, mockNames, pruneBefore, startupCutoffTime)
+		return ys.updateMocksGob(ctx, testSetID, gobPath, mockNames, pruneBefore, verdict)
 	}
 
 	// Detect the format the mocks file is actually stored in (may differ
@@ -385,9 +394,6 @@ func (ys *MockYaml) updateMocks(ctx context.Context, testSetID, path, mockFileNa
 	// back in the format read, so a prune never migrates the file's format.
 	// A second pass keeps what a kept mock requires, and the async epochs a
 	// replay serves (see prune_deps.go).
-	verdict := &pruneVerdict{keeps: func(m *models.Mock) bool {
-		return pruneKeeps(m, mockNames, pruneBefore, startupCutoffTime)
-	}}
 	// The second pass reads what the first did: the file up to where the
 	// first was pinned.
 	st, pinned, err := ys.prunePass(ctx, nil, path, mockFileName, detectedFormat, verdict)
@@ -529,15 +535,13 @@ func (ys *MockYaml) prunePass(ctx context.Context, at os.FileInfo, path, mockFil
 }
 
 // updateMocksGob implements RemoveUnusedMocks for mocks.gob. The
-// filter decision matches the YAML path exactly (keep config mocks,
-// mocks named in mockNames, post-replay mocks, and startup mocks
-// recorded before startupCutoffTime — prune everything else). The
+// filter decision uses the same verdict as the YAML path. The
 // rewrite rules are different because gob doesn't support append: the
 // kept mocks are streamed into a fresh single-encoder stream with the magic
 // header, which replaces the file once complete. An existing gob writer
 // on this MockYaml must be quiesced before we touch the file so a
 // concurrent InsertMock doesn't race the truncate-and-rewrite.
-func (ys *MockYaml) updateMocksGob(ctx context.Context, testSetID, gobPath string, mockNames map[string]models.MockState, pruneBefore, startupCutoffTime time.Time) error {
+func (ys *MockYaml) updateMocksGob(ctx context.Context, testSetID, gobPath string, mockNames map[string]models.MockState, pruneBefore time.Time, verdict *pruneVerdict) error {
 	ys.Logger.Debug("pruning unused mocks (gob)",
 		zap.Any("consumedMocks", mockNames),
 		zap.String("testSetID", testSetID),
@@ -568,9 +572,6 @@ func (ys *MockYaml) updateMocksGob(ctx context.Context, testSetID, gobPath strin
 
 	// A second pass keeps what a kept mock requires, and the async epochs a
 	// replay serves (see prune_deps.go).
-	verdict := &pruneVerdict{keeps: func(m *models.Mock) bool {
-		return pruneKeeps(m, mockNames, pruneBefore, startupCutoffTime)
-	}}
 	st, err := ys.prunePassGob(ctx, gobPath, verdict)
 	if err == nil && st.again {
 		st, err = ys.prunePassGob(ctx, gobPath, verdict)

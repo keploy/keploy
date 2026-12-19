@@ -517,10 +517,7 @@ func copiedVerbatim(mocks []*models.Mock) bool {
 
 // pruneKeeps reports whether the prune keeps mock. A kept, consumed mock
 // also takes the request-body noise the replay learned for it.
-func pruneKeeps(mock *models.Mock, mockNames map[string]models.MockState, pruneBefore, startupCutoffTime time.Time) bool {
-	if mock.Spec.Metadata["type"] == "config" {
-		return true
-	}
+func pruneKeeps(mock *models.Mock, mockNames map[string]models.MockState, pruneBefore, startupCutoffTime time.Time, windows *models.WindowSchedule) bool {
 	// The prune drops what no test consumed. Nothing consumes a connection
 	// failure at replay yet, so "not consumed" says nothing about whether one
 	// is needed, and pruning it would delete it from a recording made by a
@@ -545,6 +542,21 @@ func pruneKeeps(mock *models.Mock, mockNames map[string]models.MockState, pruneB
 		// PersistLearned, before any prune.
 		mergeLearned(mock, st, nil)
 		return true
+	}
+	// Check config after merging learned noise. Generic marks even heartbeats
+	// between tests as per-test, so only prune an exchange inside one test.
+	if mock.Spec.Metadata["type"] == "config" {
+		if !models.IsGenericPerTest(mock) {
+			return true
+		}
+		// OwnerOfSpan treats a missing or inverted end as a point.
+		req, res := mock.Spec.ReqTimestampMock, mock.Spec.ResTimestampMock
+		if res.IsZero() || models.IsInvertedWindow(req, res) {
+			return true
+		}
+		if _, owned := windows.OwnerOfSpan(req, res); !owned {
+			return true
+		}
 	}
 	// Session read-through mocks (deduplicated read-only cache-warming calls)
 	// may not be consumed in every batch or subset replay, so RemoveUnusedMocks
