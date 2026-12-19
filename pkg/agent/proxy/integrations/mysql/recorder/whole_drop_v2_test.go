@@ -1622,7 +1622,7 @@ func TestRecordV2_OverlapHold_ContextCancelNotFramingFault(t *testing.T) {
 			xs[1].reply = nil
 			client, server := onTheWire(xs, 16384)
 
-			core, logs := observer.New(zapcore.WarnLevel)
+			core, logs := observer.New(zapcore.DebugLevel)
 			logger := zap.New(core)
 			h := newV2Harness(t)
 			h.logger, h.sess.Logger = logger, logger
@@ -2872,7 +2872,11 @@ func TestClientHasCommandBefore_OrderDeliveredBetweenPeekAndCheck(t *testing.T) 
 		return int64(len(payload)), true, nil
 	}
 	// Pass settle=0 so only the Session.Order re-peek path can observe the chunk.
-	if !clientHasCommandBefore(h.sess, 20, 0) {
+	got, err := clientHasCommandBefore(context.Background(), h.sess, 20, 0)
+	if err != nil {
+		t.Fatalf("clientHasCommandBefore returned unexpected err: %v", err)
+	}
+	if !got {
 		t.Fatal("clientHasCommandBefore returned false when chunk landed between initial peek and Order ok")
 	}
 }
@@ -2967,5 +2971,601 @@ func TestRecordV2_OverlapHold_ClientDeadlineDoesNotFlushHeldChain(t *testing.T) 
 	}
 	if q := queryMocks(got); q != 0 {
 		t.Fatalf("queryMocks = %d after cancelled ClientStream close, want 0 (cancelled client end must not flush held overlap chain)", q)
+	}
+}
+
+// TestOverlapOrderCheckFailsClosedOnInterruption verifies that when a whole
+// response is dropped, the next client command is still in flight (so
+// ClientStream has a ConnSeq gap before the next response), and the overlap
+// order check is interrupted (ClientStream closed with fakeconn.ErrClosed,
+// clean io.EOF with Consumed() < end, Session.Order refusing with changed=nil,
+// or Session.Order flagging a new capture loss), the recorder fails closed
+// with zero mis-paired mocks and records a named loss rather than returning
+// false from clientHasCommandBefore and pairing q1 with r2.
+func TestOverlapOrderCheckFailsClosedOnInterruption(t *testing.T) {
+	t.Parallel()
+
+	runScenario := func(t *testing.T, mode string) {
+		t.Helper()
+		xs, checkWrong := selectOnlyTraffic(t, 3)
+		core, logs := observer.New(zapcore.DebugLevel)
+		logger := zap.New(core)
+		h := newV2Harness(t)
+		h.logger, h.sess.Logger = logger, logger
+		mocksCh := make(chan *models.Mock, 32)
+		h.sess.Mocks = mocksCh
+		orphans := &orphanSpans{}
+		h.sess.Orphans = orphans
+		h.sess.Mgr = syncMock.New(nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		h.sess.Ctx = ctx
+
+		greetingBuf := cannedHandshakeV10(t)
+		greeting, err := connphase.DecodeHandshakeV10(ctx, logger, greetingBuf[4:])
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Seq layout:
+		//   1: greeting, 2: handshake resp, 3: ok
+		//   4: q0, 5: r0 (healthy exchange)
+		//   6: q1, (r1 dropped whole!), 7: q2 in-flight (never lands), 8: r2
+		const (
+			seqGreeting = 1
+			seqHSResp   = 2
+			seqOK       = 3
+			seqQ0       = 4
+			seqR0       = 5
+			seqQ1       = 6
+			seqR2       = 8 // gap past seqQ1 (simulating dropped r1 + in-flight q2 at seq 7)
+		)
+
+		orderWaiting := make(chan struct{})
+		orderChanged := make(chan struct{})
+		var waitingOnce sync.Once
+		var orderCalls atomic.Int32
+		h.sess.Order = func(dir fakeconn.Direction, seq uint32) (int64, bool, <-chan struct{}) {
+			if dir != fakeconn.FromClient {
+				return 0, true, nil
+			}
+			if seq < seqR2 {
+				return h.sess.ClientStream.Consumed(), true, nil
+			}
+			switch mode {
+			case "clean_eof_order_flags_loss":
+				// Mirrors onClosedTarget / Order observing a CloseInFlight
+				// tombstone after ClientStream already reached io.EOF.
+				h.sess.MarkCaptureLoss()
+				return h.sess.ClientStream.Consumed(), true, nil
+			case "clean_eof_consumed_less_than_end":
+				// Order confirms an in-flight chunk was captured before seqR2
+				// (end > Consumed()), so clean io.EOF before end is incomplete.
+				return h.sess.ClientStream.Consumed() + int64(len(xs[2].command)), true, nil
+			case "order_refuses_with_nil_changed":
+				// Order cannot confirm and supplies no wake channel.
+				return 0, false, nil
+			case "order_flags_loss_mid_wait":
+				if orderCalls.Add(1) > 1 {
+					h.sess.MarkCaptureLoss()
+					return h.sess.ClientStream.Consumed(), true, nil
+				}
+			}
+			waitingOnce.Do(func() { close(orderWaiting) })
+			return 0, false, orderChanged
+		}
+
+		done := make(chan error, 1)
+		go func() { done <- recordV2NoPanic(t, ctx, logger, h.sess) }()
+
+		now := time.Now()
+		h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: seqGreeting, Bytes: greetingBuf, ReadAt: now}
+		h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: seqHSResp, Bytes: cannedHandshakeResponse41(t, 1, false), ReadAt: now.Add(time.Microsecond)}
+		h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: seqOK, Bytes: cannedOK(t, 2, greeting.CapabilityFlags), ReadAt: now.Add(2 * time.Microsecond)}
+
+		// Exchange 0: q0 -> r0 (healthy, must be recorded).
+		h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: seqQ0, Bytes: xs[0].command, ReadAt: now.Add(time.Millisecond)}
+		h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: seqR0, Bytes: bytes.Join(xs[0].reply, nil), ReadAt: now.Add(2 * time.Millisecond)}
+
+		// Exchange 1: q1 sent, r1 dropped whole, q2 in-flight, r2 arrives at seqR2.
+		h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: seqQ1, Bytes: xs[1].command, ReadAt: now.Add(3 * time.Millisecond)}
+		clientClosed := false
+		switch mode {
+		case "client_closed_without_ctx_cancel":
+			h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: seqR2, Bytes: bytes.Join(xs[2].reply, nil), ReadAt: now.Add(4 * time.Millisecond)}
+			select {
+			case <-orderWaiting:
+			case <-time.After(3 * time.Second):
+				t.Fatal("recorder never entered Session.Order wait for seqR2")
+			}
+			dl := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dl) {
+				if w, _ := h.sess.ClientStream.Waiting(); w {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			// Close ClientStream without cancelling ctx (non-EOF stream error).
+			_ = h.sess.ClientStream.Close()
+		case "clean_eof_order_flags_loss", "clean_eof_consumed_less_than_end":
+			q1Consumed := int64(len(cannedHandshakeResponse41(t, 1, false)) + len(xs[0].command) + len(xs[1].command))
+			dl := time.Now().Add(3 * time.Second)
+			for h.sess.ClientStream.Consumed() < q1Consumed && time.Now().Before(dl) {
+				time.Sleep(time.Millisecond)
+			}
+			if h.sess.ClientStream.Consumed() < q1Consumed {
+				t.Fatalf("q1 not consumed before timeout: consumed=%d want>=%d", h.sess.ClientStream.Consumed(), q1Consumed)
+			}
+			close(h.clientCh)
+			clientClosed = true
+			h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: seqR2, Bytes: bytes.Join(xs[2].reply, nil), ReadAt: now.Add(4 * time.Millisecond)}
+		case "order_refuses_with_nil_changed":
+			h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: seqR2, Bytes: bytes.Join(xs[2].reply, nil), ReadAt: now.Add(4 * time.Millisecond)}
+		case "client_closed_before_peek":
+			// Wait until q1 has been consumed, then cancel+close ClientStream
+			// before delivering r2 so the initial non-blocking PeekOrStop hits ErrClosed.
+			q1Consumed := int64(len(cannedHandshakeResponse41(t, 1, false)) + len(xs[0].command) + len(xs[1].command))
+			dl := time.Now().Add(3 * time.Second)
+			for h.sess.ClientStream.Consumed() < q1Consumed && time.Now().Before(dl) {
+				time.Sleep(time.Millisecond)
+			}
+			if h.sess.ClientStream.Consumed() < q1Consumed {
+				t.Fatalf("q1 not consumed before timeout: consumed=%d want>=%d", h.sess.ClientStream.Consumed(), q1Consumed)
+			}
+			cancel()
+			_ = h.sess.ClientStream.Close()
+			h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: seqR2, Bytes: bytes.Join(xs[2].reply, nil), ReadAt: now.Add(4 * time.Millisecond)}
+		case "order_flags_loss_mid_wait":
+			h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: seqR2, Bytes: bytes.Join(xs[2].reply, nil), ReadAt: now.Add(4 * time.Millisecond)}
+			select {
+			case <-orderWaiting:
+			case <-time.After(3 * time.Second):
+				t.Fatal("recorder never entered Session.Order wait for seqR2")
+			}
+			dl := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dl) {
+				if w, _ := h.sess.ClientStream.Waiting(); w {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			close(orderChanged)
+		default:
+			h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: seqR2, Bytes: bytes.Join(xs[2].reply, nil), ReadAt: now.Add(4 * time.Millisecond)}
+			select {
+			case <-orderWaiting:
+			case <-time.After(3 * time.Second):
+				t.Fatal("recorder never entered Session.Order wait for seqR2")
+			}
+			// Let clientHasCommandBefore enter PeekOrStop(orderChanged).
+			dl := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dl) {
+				if w, _ := h.sess.ClientStream.Waiting(); w {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			// Close ClientStream while waiting on orderChanged (ErrClosed).
+			cancel()
+			_ = h.sess.ClientStream.Close()
+		}
+
+		var recErr error
+		select {
+		case recErr = <-done:
+		case <-time.After(5 * time.Second):
+			if clientClosed {
+				close(h.destCh)
+			} else {
+				h.closeStreams()
+			}
+			err := <-done
+			t.Fatalf("RecordV2 did not exit after interruption (err=%v)", err)
+		}
+		if clientClosed {
+			close(h.destCh)
+		} else {
+			h.closeStreams()
+		}
+		close(mocksCh)
+
+		var got []*models.Mock
+		for m := range mocksCh {
+			got = append(got, m)
+		}
+		if bad := checkWrong(got); len(bad) > 0 {
+			t.Fatalf("emitted %d wrong mock(s) (%v); first: %s", len(bad), mode, bad[0])
+		}
+		if q := queryMocks(got); q != 1 {
+			t.Fatalf("queryMocks = %d, want 1 (only healthy q0->r0 before drop)", q)
+		}
+		switch mode {
+		case "client_closed_without_ctx_cancel", "clean_eof_order_flags_loss",
+			"clean_eof_consumed_less_than_end", "order_refuses_with_nil_changed",
+			"order_flags_loss_mid_wait":
+			if !errors.Is(recErr, ErrFramingLost) {
+				t.Fatalf("RecordV2 err = %v, want wrapping ErrFramingLost when ctx is still active", recErr)
+			}
+		default:
+			if recErr != nil && !errors.Is(recErr, ErrFramingLost) {
+				t.Fatalf("RecordV2 err = %v, want nil (ctx cancelled) or ErrFramingLost", recErr)
+			}
+		}
+		if !h.sess.HasCaptureLoss() {
+			t.Fatal("expected sess.HasCaptureLoss() == true on interrupted overlap order check")
+		}
+		if orphans.count() == 0 {
+			t.Fatal("expected named left-out orphan window recorded via ReportStoppedOn")
+		}
+		sawIncompleteMark := false
+		for _, entry := range logs.All() {
+			for _, f := range entry.Context {
+				if f.Key == "reason" && strings.Contains(f.String, "mysql_overlap_order_interrupted") {
+					sawIncompleteMark = true
+				}
+			}
+		}
+		if !sawIncompleteMark {
+			t.Fatalf("expected ReportLeftOut reason carrying MarkMockIncomplete(\"mysql_overlap_order_interrupted\"); logs=%v", logs.All())
+		}
+	}
+
+	for _, mode := range []string{
+		"ctx_cancel_client_close_while_order_waits",
+		"client_closed_before_peek",
+		"client_closed_without_ctx_cancel",
+		"clean_eof_order_flags_loss",
+		"clean_eof_consumed_less_than_end",
+		"order_refuses_with_nil_changed",
+		"order_flags_loss_mid_wait",
+	} {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			runScenario(t, mode)
+		})
+	}
+
+	// Unordered settle path (Session.Order == nil): cancelled-ctx ErrClosed,
+	// read deadline, and ErrUnnumbered during settle must return non-nil errors
+	// instead of being swallowed as clean stream ends.
+	t.Run("unordered_settle_errors_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		t.Run("cancelled_ctx_close", func(t *testing.T) {
+			t.Parallel()
+			h := newV2Harness(t)
+			h.sess.Order = nil
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := clientHasCommandBefore(ctx, h.sess, 10, 2*time.Second)
+				done <- err
+			}()
+			dl := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dl) {
+				if w, _ := h.sess.ClientStream.Waiting(); w {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			cancel()
+			_ = h.sess.ClientStream.Close()
+			if err := <-done; err == nil {
+				t.Fatal("clientHasCommandBefore swallowed cancelled-ctx ErrClosed during settle wait, want error")
+			}
+		})
+		t.Run("read_deadline", func(t *testing.T) {
+			t.Parallel()
+			h := newV2Harness(t)
+			h.sess.Order = nil
+			_ = h.sess.ClientStream.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+			_, err := clientHasCommandBefore(context.Background(), h.sess, 10, 2*time.Second)
+			if err == nil {
+				t.Fatal("clientHasCommandBefore swallowed read deadline during settle wait, want error")
+			}
+		})
+		t.Run("live_ctx_close_stays_clean", func(t *testing.T) {
+			t.Parallel()
+			h := newV2Harness(t)
+			h.sess.Order = nil
+			done := make(chan error, 1)
+			go func() {
+				_, err := clientHasCommandBefore(context.Background(), h.sess, 10, 2*time.Second)
+				done <- err
+			}()
+			dl := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dl) {
+				if w, _ := h.sess.ClientStream.Waiting(); w {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			_ = h.sess.ClientStream.Close()
+			if err := <-done; err != nil {
+				t.Fatalf("live-ctx ErrClosed with Order==nil returned %v, want nil", err)
+			}
+		})
+	})
+
+	// Control: a healthy single exchange whose response spans two server chunks
+	// (creating a ConnSeq gap between cmdLast and respEnd) followed by a clean
+	// client io.EOF with an active context must still record cleanly with zero loss.
+	t.Run("healthy_multi_chunk_response_clean_eof", func(t *testing.T) {
+		t.Parallel()
+		xs, checkWrong := selectOnlyTraffic(t, 1)
+		h := newV2Harness(t)
+		mocksCh := make(chan *models.Mock, 16)
+		h.sess.Mocks = mocksCh
+		h.sess.Orphans = &orphanSpans{}
+		h.sess.Mgr = syncMock.New(nil)
+		ctx := context.Background()
+		h.sess.Ctx = ctx
+		h.sess.Order = func(dir fakeconn.Direction, seq uint32) (int64, bool, <-chan struct{}) {
+			return h.sess.ClientStream.Consumed(), true, nil
+		}
+
+		greetingBuf := cannedHandshakeV10(t)
+		greeting, err := connphase.DecodeHandshakeV10(ctx, zap.NewNop(), greetingBuf[4:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- recordV2NoPanic(t, ctx, zap.NewNop(), h.sess) }()
+
+		now := time.Now()
+		r0Raw := bytes.Join(xs[0].reply, nil)
+		mid := len(r0Raw) / 2
+		h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 1, Bytes: greetingBuf, ReadAt: now}
+		h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: 2, Bytes: cannedHandshakeResponse41(t, 1, false), ReadAt: now.Add(time.Microsecond)}
+		h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 3, Bytes: cannedOK(t, 2, greeting.CapabilityFlags), ReadAt: now.Add(2 * time.Microsecond)}
+		h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: 4, Bytes: xs[0].command, ReadAt: now.Add(time.Millisecond)}
+		h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 5, Bytes: r0Raw[:mid], ReadAt: now.Add(2 * time.Millisecond)}
+		h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 6, Bytes: r0Raw[mid:], ReadAt: now.Add(3 * time.Millisecond)}
+		h.closeStreams()
+
+		recErr := <-done
+		close(mocksCh)
+		var got []*models.Mock
+		for m := range mocksCh {
+			got = append(got, m)
+		}
+		if recErr != nil && !errors.Is(recErr, io.EOF) {
+			t.Fatalf("healthy multi-chunk exchange returned unexpected err: %v", recErr)
+		}
+		if bad := checkWrong(got); len(bad) > 0 {
+			t.Fatalf("wrong mocks on healthy exchange: %v", bad)
+		}
+		if q := queryMocks(got); q != 1 {
+			t.Fatalf("queryMocks = %d, want 1", q)
+		}
+		if h.sess.HasCaptureLoss() {
+			t.Fatal("unexpected HasCaptureLoss on healthy multi-chunk response with clean EOF")
+		}
+	})
+
+	// Second call site (record_v2.go StmtPrepareOkPacket with leavesFramingOpen
+	// == true via mid-stream join): an interrupted overlap order check on a held
+	// PREPARE must also fail closed without emitting a mis-paired PREPARE mock.
+	t.Run("prepare_order_interrupted_on_ctx_cancel", func(t *testing.T) {
+		t.Parallel()
+		def := columnPayload(t, &mysql.ColumnDefinition41{
+			Catalog: "def", Name: "?", OrgName: "?", FixedLength: 0x0c,
+			CharacterSet: 0x3f, ColumnLength: 20, Type: byte(mysql.FieldTypeLongLong),
+		})
+		prepCmd := wrapPacket(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT id FROM t WHERE a = ?"...), 0)
+		prepReply := prepareOK(false, [][]byte{def}, nil) // PREPARE_OK + param def + EOF
+
+		core, logs := observer.New(zapcore.DebugLevel)
+		logger := zap.New(core)
+		j := newJoinedMidStream(t)
+		j.h.logger, j.h.sess.Logger = logger, logger
+		j.h.sess.Mgr = syncMock.New(nil)
+		orphans := &orphanSpans{}
+		j.h.sess.Orphans = orphans
+		ctx, cancel := context.WithCancel(j.ctx)
+		defer cancel()
+		j.ctx = ctx
+		j.h.sess.Ctx = ctx
+
+		orderWaiting := make(chan struct{})
+		orderChanged := make(chan struct{})
+		var waitingOnce sync.Once
+		j.h.sess.Order = func(dir fakeconn.Direction, seq uint32) (int64, bool, <-chan struct{}) {
+			if dir != fakeconn.FromClient || seq < 3 {
+				return j.h.sess.ClientStream.Consumed(), true, nil
+			}
+			waitingOnce.Do(func() { close(orderWaiting) })
+			return 0, false, orderChanged
+		}
+
+		done := make(chan error, 1)
+		go func() { done <- recordV2NoPanic(t, ctx, logger, j.h.sess) }()
+
+		now := time.Now()
+		j.h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: 1, Bytes: prepCmd, ReadAt: now}
+		// Deliver PREPARE_OK + param def as ConnSeq 3 (leaving a gap past 1
+		// before the held-PREPARE overlap check).
+		j.h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 3, Bytes: bytes.Join(prepReply[:len(prepReply)-1], nil), ReadAt: now.Add(time.Millisecond)}
+
+		select {
+		case <-orderWaiting:
+		case <-time.After(3 * time.Second):
+			j.h.closeStreams()
+			err := <-done
+			t.Fatalf("recorder never entered Session.Order wait for held PREPARE (err=%v)", err)
+		}
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			if w, _ := j.h.sess.ClientStream.Waiting(); w {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		cancel()
+		_ = j.h.sess.ClientStream.Close()
+
+		select {
+		case recErr := <-done:
+			if recErr != nil && !errors.Is(recErr, ErrFramingLost) {
+				t.Fatalf("RecordV2 err = %v, want nil (ctx cancelled) or ErrFramingLost", recErr)
+			}
+		case <-time.After(5 * time.Second):
+			j.h.closeStreams()
+			err := <-done
+			t.Fatalf("RecordV2 did not exit after cancelled PREPARE order wait (err=%v)", err)
+		}
+		j.h.closeStreams()
+		for len(j.h.mocks) > 0 {
+			m := <-j.h.mocks
+			if m != nil && m.Name != "config" {
+				t.Fatalf("unexpected non-config mock emitted after interrupted PREPARE order check: %s", m.Name)
+			}
+		}
+		sawPrepIncomplete := false
+		for _, entry := range logs.All() {
+			for _, f := range entry.Context {
+				if f.Key == "reason" && strings.Contains(f.String, "mysql_overlap_order_interrupted") {
+					sawPrepIncomplete = true
+				}
+			}
+		}
+		if !sawPrepIncomplete {
+			t.Fatalf("expected ReportLeftOut reason carrying MarkMockIncomplete(\"mysql_overlap_order_interrupted\") on interrupted PREPARE; logs=%v", logs.All())
+		}
+		if !j.h.sess.HasCaptureLoss() || orphans.count() == 0 || logs.Len() == 0 {
+			t.Fatalf("expected named loss on interrupted PREPARE: loss=%v orphans=%d logs=%d",
+				j.h.sess.HasCaptureLoss(), orphans.count(), logs.Len())
+		}
+	})
+}
+
+// TestNormalStopPipelinedInFlightRecordsWithZeroLoss verifies that a normal
+// recording stop (ctx cancel) while a pipelined client command is still in the
+// relay forwarder's hand records every exchange with zero false loss once
+// Session.Order wakes changed and delivers the chunk before clean io.EOF.
+func TestNormalStopPipelinedInFlightRecordsWithZeroLoss(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"no_stop", "stop_during_wait", "stopped_before_start"} {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			xs, checkWrong := selectOnlyTraffic(t, 2)
+			h := newV2Harness(t)
+			h.logger, h.sess.Logger = zap.NewNop(), zap.NewNop()
+			mocksCh := make(chan *models.Mock, 32)
+			h.sess.Mocks = mocksCh
+			orphans := &orphanSpans{}
+			h.sess.Orphans = orphans
+			mgr := syncMock.New(nil)
+			h.sess.Mgr = mgr
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if mode == "stopped_before_start" {
+				cancel()
+			}
+			h.sess.Ctx = ctx
+			h.sess.RecordingDone = ctx.Done()
+
+			greetingBuf := cannedHandshakeV10(t)
+			greeting, err := connphase.DecodeHandshakeV10(context.Background(), zap.NewNop(), greetingBuf[4:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			hsResp := cannedHandshakeResponse41(t, 1, false)
+			const (
+				seqGreeting = 1
+				seqHSResp   = 2
+				seqOK       = 3
+				seqQ0       = 4
+				seqQ1       = 5 // pipelined: numbered before r0 ends
+				seqR0       = 6
+				seqR1       = 7
+			)
+			throughQ0 := int64(len(hsResp) + len(xs[0].command))
+			throughQ1 := throughQ0 + int64(len(xs[1].command))
+
+			var queued atomic.Bool
+			changed := make(chan struct{})
+			waiting := make(chan struct{})
+			var waitOnce sync.Once
+			h.sess.Order = func(dir fakeconn.Direction, seq uint32) (int64, bool, <-chan struct{}) {
+				if dir != fakeconn.FromClient {
+					return 0, true, nil
+				}
+				if seq <= seqQ1 {
+					return h.sess.ClientStream.Consumed(), true, nil
+				}
+				if !queued.Load() {
+					waitOnce.Do(func() { close(waiting) })
+					return 0, false, changed
+				}
+				return throughQ1, true, nil
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- recordV2NoPanic(t, ctx, zap.NewNop(), h.sess) }()
+
+			now := time.Now()
+			h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: seqGreeting, Bytes: greetingBuf, ReadAt: now}
+			h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: seqHSResp, Bytes: hsResp, ReadAt: now.Add(time.Microsecond)}
+			h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: seqOK, Bytes: cannedOK(t, 2, greeting.CapabilityFlags), ReadAt: now.Add(2 * time.Microsecond)}
+			h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: seqQ0, Bytes: xs[0].command, ReadAt: now.Add(time.Millisecond)}
+			h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: seqR0, Bytes: bytes.Join(xs[0].reply, nil), ReadAt: now.Add(3 * time.Millisecond)}
+
+			select {
+			case <-waiting:
+			case <-time.After(5 * time.Second):
+				h.closeStreams()
+				err := <-done
+				t.Fatalf("recorder never waited on Session.Order for the in-hand pipelined q1 (err=%v)", err)
+			}
+			dl := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dl) {
+				if w, _ := h.sess.ClientStream.Waiting(); w {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if mode == "stop_during_wait" {
+				cancel()
+				time.Sleep(10 * time.Millisecond)
+			}
+			// Forwarder queues q1: StreamedBefore turns ok and wakes changed;
+			// drain hands q1 to ClientStream shortly afterward.
+			queued.Store(true)
+			close(changed)
+			time.Sleep(20 * time.Millisecond)
+			h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: seqQ1, Bytes: xs[1].command, ReadAt: now.Add(2 * time.Millisecond)}
+			h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: seqR1, Bytes: bytes.Join(xs[1].reply, nil), ReadAt: now.Add(4 * time.Millisecond)}
+			h.closeStreams()
+
+			var recErr error
+			select {
+			case recErr = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("RecordV2 did not return after the streams ended")
+			}
+			close(mocksCh)
+			var got []*models.Mock
+			for m := range mocksCh {
+				got = append(got, m)
+			}
+			if bad := checkWrong(got); len(bad) > 0 {
+				t.Fatalf("wrong mocks: %v", bad)
+			}
+			if q := queryMocks(got); q != 2 {
+				t.Errorf("queryMocks = %d, want 2 (both exchanges captured whole) err=%v", q, recErr)
+			}
+			if h.sess.HasCaptureLoss() {
+				t.Errorf("HasCaptureLoss = true on a normal stop with every byte captured (err=%v)", recErr)
+			}
+			if n := orphans.count(); n != 0 {
+				t.Errorf("orphan windows = %d, want 0 (err=%v)", n, recErr)
+			}
+			if n := mgr.MocksLeftOut(); n != 0 {
+				t.Errorf("mocks left out = %d, want 0", n)
+			}
+		})
 	}
 }
