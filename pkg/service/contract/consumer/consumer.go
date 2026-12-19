@@ -4,6 +4,7 @@ package consumer
 import (
 	"fmt"
 	"os"
+	"sort"
 
 	"github.com/fatih/color"
 	"github.com/olekukonko/tablewriter"
@@ -86,11 +87,17 @@ func (s *consumer) scoresForMocks(mocks []*models.OpenAPI, mockSet map[string]mo
 			Data:  *mock, // Store the mock data here.
 		}
 
-		// Loop through each test set (testSetID) in the testsMapping.
-		// testsMapping maps test set IDs to test case titles.
-		for testSetID, tests := range testsMapping {
-			// Loop through each test in the current test set.
-			for _, test := range tests {
+		// Loop through each test set (testSetID) in the testsMapping, in sorted
+		// order. Map iteration order is randomized, and the gate below keeps
+		// the first candidate at the best score: two tests tied on score used
+		// to pick a different winner from run to run, so the failure could
+		// name a different test each time. testsMapping maps test set IDs to
+		// test case titles.
+		for _, testSetID := range sortedKeys(testsMapping) {
+			tests := testsMapping[testSetID]
+			// Loop through each test in the current test set, also sorted.
+			for _, testName := range sortedKeys(tests) {
+				test := tests[testName]
 				// Call 'match2' to compare the mock with the current test.
 				// This function returns a candidateScore (how well the mock matches the test) and a pass boolean.
 				candidateScore, pass, err := schemaMatcher.Match(*mock, *test, testSetID, mockSetID, s.logger, models.IdentifyMode)
@@ -116,6 +123,17 @@ func (s *consumer) scoresForMocks(mocks []*models.OpenAPI, mockSet map[string]mo
 			}
 		}
 	}
+}
+
+// sortedKeys returns m's keys in ascending order so callers that need a
+// deterministic walk over a map can have one.
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // ValidateMockAgainstTests compares mock results with test cases and generates a summary report
