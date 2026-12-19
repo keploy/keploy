@@ -1304,8 +1304,12 @@ func sameRoute(live, rec reqView, m *models.Mock) bool {
 			}
 		}
 	}
+	red := newRedactedURLLiterals(m.Noise)
 	for i := range live.segments {
 		if !declared[i] && live.segments[i] != rec.segments[i] {
+			if live.segments[i] != "" && red.has(rec.segments[i]) {
+				continue
+			}
 			return false
 		}
 	}

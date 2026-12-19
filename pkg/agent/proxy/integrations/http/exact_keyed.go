@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/maphash"
+	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
@@ -97,6 +98,25 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	}
 	sr, ok := mockDb.(integrations.SessionKeyReader)
 	if !ok {
+		return hit, nil
+	}
+	// If any unspent recording for this method and segment count carries a
+	// secret-redacted URL path segment, defer to matchCascade/keyedLaxRead so
+	// redacted-path tiering, pool ordering within the redacted tier, and
+	// open-at-stop rearm all observe it consistently.
+	redKey := redactedPathKey(input.method, strings.Count(input.url.Path, "/"))
+	var redactedKeyed []*models.Mock
+	addRedacted := func(mk *models.Mock) bool {
+		redactedKeyed = append(redactedKeyed, mk)
+		return true
+	}
+	if err := pr.RangePerTestMocksWithKey(pathIndex, redKey, addRedacted); err != nil {
+		return hit, nil
+	}
+	if err := sr.RangeSessionMocksWithKey(pathIndex, redKey, addRedacted); err != nil {
+		return hit, nil
+	}
+	if len(integrations.WithoutSpent(mockDb, redactedKeyed)) > 0 {
 		return hit, nil
 	}
 	key := requestKey(input.method, input.url.Path, maphash.Bytes(requestSeed, input.body))

@@ -143,7 +143,7 @@ func TestAnOwnedIndexedLearnedGroupIsTheOneAReadGives(t *testing.T) {
 			case 0:
 				m.Spec.ReqBodyNoise = map[string][]string{"url.path.2": {}}
 			case 1:
-				m.Noise = []string{`^[0-9]$`}
+				m.Noise = []string{`^1$`, `^2$`, `^7$`}
 			case 2:
 				m.Spec.Variables = models.MockVariables{"x": {}}
 			}

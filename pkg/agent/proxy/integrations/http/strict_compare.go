@@ -308,9 +308,10 @@ func valueShape(v interface{}, ok bool) string {
 
 // strictKnown is what a comparison with one mock excuses.
 type strictKnown struct {
-	n       strictNoise
-	learned map[string][]string
-	values  *util.NoiseChecker
+	n           strictNoise
+	learned     map[string][]string
+	values      *util.NoiseChecker
+	urlLiterals redactedURLLiterals
 	// clocks are the places the learn step learned as reads of the
 	// application's clock (clocksOf): the walk lets their value change, and
 	// clockDiffs checks it.
@@ -601,14 +602,15 @@ func fieldDiffs(fields []strictField) []models.MockFieldDiff {
 // with optional exact leaf places in but excused as learned noise.
 func newStrictKnown(m *models.Mock, n strictNoise, but map[string]bool) strictKnown {
 	return strictKnown{
-		n:        n,
-		learned:  m.Spec.ReqBodyNoise,
-		values:   util.NewNoiseChecker(m.Noise),
-		clocks:   clocksWith(m, n.declaredRules),
-		declared: declaredClockFields(m, n.declaredRules),
-		mock:     m.Name,
-		but:      but,
-		mockMeta: m.Spec.Metadata,
+		n:           n,
+		learned:     m.Spec.ReqBodyNoise,
+		values:      util.NewNoiseChecker(m.Noise),
+		urlLiterals: newRedactedURLLiterals(m.Noise),
+		clocks:      clocksWith(m, n.declaredRules),
+		declared:    declaredClockFields(m, n.declaredRules),
+		mock:        m.Name,
+		but:         but,
+		mockMeta:    m.Spec.Metadata,
 	}
 }
 
@@ -712,7 +714,7 @@ func strictDiffOffRoute(ctx context.Context, input *req, live destination, liveP
 	if limit > 0 && len(out) >= limit {
 		return nil, false
 	}
-	k := strictKnown{n: n, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules), envCtx: ctx, mockMeta: m.Spec.Metadata}
+	k := strictKnown{n: n, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), urlLiterals: newRedactedURLLiterals(m.Noise), clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules), envCtx: ctx, mockMeta: m.Spec.Metadata}
 	recPath, recQuery := recordedStrictURL(m)
 	out = append(out, k.pathDiffs(recPath, livePath)...)
 	if limit > 0 && len(out) >= limit {
@@ -1164,13 +1166,18 @@ func (k strictKnown) pathDiffsInternal(rec, live string, collect bool) ([]strict
 	return []strictField{field(valueDiff("path", rec, live))}, nil
 }
 
+func (k strictKnown) urlRedacted(v string) bool {
+	return k.urlLiterals.has(v)
+}
+
 // segmentMayDiffer reports whether the path segment at i may differ from its
-// recording's: the mock learned it as noise, or as a read of the
-// application's clock and, in the reading clockDiffs checks (rec and live
-// are the two paths, urlPath.at, clockReadAt), keploy.yml's url noise
-// covers the read in both, where clockDiffs checks none, or the call's
-// segment is a value of that read's form (learn.ReadsAsClockRead), whose
-// instant clockDiffs checks. A segment of no such form ("me" where an
+// recording's: the recorded segment equals a quoted-literal redaction in
+// Mock.Noise (with a non-empty live segment), the mock learned it as noise, or
+// it was learned as a read of the application's clock and, in the reading
+// clockDiffs checks (rec and live are the two paths, urlPath.at, clockReadAt),
+// keploy.yml's url noise covers the read in both, where clockDiffs checks none,
+// or the call's segment is a value of that read's form (learn.ReadsAsClockRead),
+// whose instant clockDiffs checks. A segment of no such form ("me" where an
 // instant was) is no read of any clock: it differs as one with nothing
 // learned does, and its recording is of another route. Where the recording
 // says the learn step read the place at the path's own segment i (read,
@@ -1178,6 +1185,20 @@ func (k strictKnown) pathDiffsInternal(rec, live string, collect bool) ([]strict
 // segment than the place's: it may differ only where it is, whole, the own
 // segment of a place read as sent, which clockDiffs checks (ownClockAt).
 func (k strictKnown) segmentMayDiffer(i int, rec, live urlPath, read pathReadings) bool {
+	if i < len(live.segs) && live.segs[i] != "" {
+		liveOwnEmpty := !live.joined() && i < len(live.own) && live.own[i] == ""
+		if lj := live.ownIndexOf(i); lj >= 0 && live.own[lj] == "" {
+			liveOwnEmpty = true
+		}
+		if !liveOwnEmpty {
+			if !rec.joined() && i < len(rec.own) && k.urlRedacted(rec.own[i]) {
+				return true
+			}
+			if j := rec.ownIndexOf(i); j >= 0 && k.urlRedacted(rec.own[j]) {
+				return true
+			}
+		}
+	}
 	place := "url.path." + strconv.Itoa(i)
 	if k.learnedNoiseAt(place, "") {
 		return true
@@ -1482,6 +1503,9 @@ func (k strictKnown) queryDiffsInternal(rec, live url.Values, collect bool) ([]s
 			}
 		}
 		if len(rv) == 1 && len(lv) == 1 && k.learnedAt("url.query."+name, "") {
+			continue
+		}
+		if len(rv) == len(lv) && len(k.urlLiterals) > 0 && queryValuesMatchModuloRedacted(rv, lv, k.n.url, k.urlLiterals) {
 			continue
 		}
 		out = append(out, shaped(path, shape, models.DiffKindValueChanged, strings.Join(rv, ", "), strings.Join(lv, ", ")))
