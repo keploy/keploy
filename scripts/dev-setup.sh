@@ -14,8 +14,7 @@
 #
 # Exit status: non-zero only when Go is missing/too old or the build
 # smoke fails — the two things that mean nothing here will compile.
-# Everything else is advisory. The `keploy doctor` command reports
-# the same host prerequisites from inside keploy itself.
+# Everything else is advisory.
 
 set -u
 
@@ -109,8 +108,8 @@ Linux)
 	fi
 	# Root identity alone does not confer capture privileges: an
 	# ordinary container starts UID 0 with none of the required
-	# capabilities. Probe the effective set — the same rule
-	# `keploy doctor` applies: CAP_SYS_ADMIN, or
+	# capabilities. Probe the effective set — the rule keploy's
+	# capture path applies: CAP_SYS_ADMIN, or
 	# CAP_BPF+CAP_PERFMON+CAP_NET_ADMIN.
 	if [ "$(id -u)" = "0" ]; then
 		cap_eff="$(awk '$1 == "CapEff:" { print $2; exit }' /proc/self/status 2>/dev/null || true)"
