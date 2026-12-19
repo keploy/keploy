@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -36,6 +38,35 @@ func TestDoctorJSONOutput(t *testing.T) {
 	require.NotEmpty(t, result.Checks)
 	assert.Equal(t, "os", result.Checks[0].Name)
 	assert.Contains(t, result.Summary, "pass")
+}
+
+// TestDoctorIgnoresMalformedConfig pins the skip-load design:
+// doctor calls ValidateFlags only, never the config-loading stage,
+// so a malformed keploy.yml in the working directory cannot stop
+// the probes (and no config is created or read on its behalf).
+func TestDoctorIgnoresMalformedConfig(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "keploy.yml"), []byte("{invalid: ["), 0o644))
+	t.Chdir(dir)
+
+	root := newRealRoot()
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"--json", "doctor"})
+	err := root.Execute()
+	if err != nil {
+		require.Contains(t, err.Error(), "required check")
+	}
+
+	var result struct {
+		Checks []struct {
+			Name string `json:"name"`
+		} `json:"checks"`
+	}
+	require.NoError(t, json.Unmarshal(out.Bytes(), &result), "stdout must be pure JSON despite the malformed config:\n%s", out.String())
+	require.NotEmpty(t, result.Checks)
+	assert.Equal(t, "os", result.Checks[0].Name)
 }
 
 // TestDoctorHumanOutput runs without --json: one line per check plus

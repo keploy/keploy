@@ -776,15 +776,8 @@ func (c *CmdConfigurator) Validate(ctx context.Context, cmd *cobra.Command) erro
 }
 
 func (c *CmdConfigurator) validate(ctx context.Context, cmd *cobra.Command) error {
-	// Doctor diagnoses the host, so the recording startup gate must
-	// not run before it: on a kernel too old for eBPF, `keploy
-	// doctor` is exactly the command that has to explain why. Its
-	// kernel check reports the incompatibility in the result
-	// instead of this gate rejecting the diagnostic outright.
-	if cmd.Name() != "doctor" {
-		if err := isCompatible(c.logger); err != nil {
-			return err
-		}
+	if err := isCompatible(c.logger); err != nil {
+		return err
 	}
 	defaultCfg := *c.cfg
 	err := c.PreProcessFlags(cmd)
@@ -840,12 +833,8 @@ func (c *CmdConfigurator) validate(ctx context.Context, cmd *cobra.Command) erro
 	// filesystem and the call fails with a misleading ENOENT
 	// "failed to write config file" ERROR (kafka-ecommerce CI
 	// run 2541/10). Skip the create-on-missing branch for the
-	// agent subcommand specifically. `doctor` is skipped for the
-	// same shape of reason: it is a read-only host diagnostic whose
-	// contract is to change nothing — creating keploy.yml would
-	// break it, and on a read-only directory the write failure
-	// would stop the probes from running at all.
-	if !IsConfigFileFound && cmd.Name() != "agent" && cmd.Name() != "doctor" {
+	// agent subcommand specifically.
+	if !IsConfigFileFound && cmd.Name() != "agent" {
 		err := c.CreateConfigFile(ctx, defaultCfg)
 		if err != nil {
 			c.logger.Error("failed to create config file", zap.Error(err))
@@ -1009,24 +998,12 @@ func (c *CmdConfigurator) PreProcessFlags(cmd *cobra.Command) error {
 		// repo decides: files.Read is viper's read of it, bounded -- a FIFO,
 		// a link to /dev/zero or a file past keploy's limits is refused, where
 		// viper.ReadInConfig blocked for good or ran out of memory.
-		readFailed := false
 		if err := files.Read(configFile); err != nil {
-			if cmd.Name() == "doctor" {
-				// Doctor diagnoses the host, not the app config: a
-				// malformed keploy.yml must not stop the probes.
-				// Continue flags-only (the override merge below is
-				// skipped with the base read) and say so.
-				c.logger.Warn("doctor: ignoring unreadable config file and continuing with defaults",
-					zap.String("file", configFile), zap.Error(err))
-				readFailed = true
-				IsConfigFileFound = false
-			} else {
-				errMsg := "failed to read config file"
-				utils.LogError(c.logger, err, errMsg, zap.String("file", configFile))
-				return errors.New(errMsg)
-			}
+			errMsg := "failed to read config file"
+			utils.LogError(c.logger, err, errMsg, zap.String("file", configFile))
+			return errors.New(errMsg)
 		}
-		if !readFailed {
+		{
 			// 6) Base exists → try merging <last-dir>.keploy.yml (override) from the application folder (current working directory)
 			lastDir, err := utils.GetLastDirectory()
 			if err != nil {
@@ -1051,23 +1028,12 @@ func (c *CmdConfigurator) PreProcessFlags(cmd *cobra.Command) error {
 				// appName, or a given --app-name or KEPLOY_APPNAME, which no
 				// file overrides.
 				named := viper.GetString("appName")
-				merged := true
 				if err := files.Merge(overridePath); err != nil {
-					if cmd.Name() == "doctor" {
-						// Same fallback as the unreadable base
-						// file above: a malformed override must
-						// not stop the probes. Explicit flags
-						// still win over every file layer.
-						c.logger.Warn("doctor: ignoring unreadable override config file and continuing with defaults",
-							zap.String("file", overridePath), zap.Error(err))
-						merged = false
-					} else {
-						errMsg := fmt.Sprintf("failed to merge override config file: %s", overridePath)
-						utils.LogError(c.logger, err, errMsg)
-						return errors.New(errMsg)
-					}
+					errMsg := fmt.Sprintf("failed to merge override config file: %s", overridePath)
+					utils.LogError(c.logger, err, errMsg)
+					return errors.New(errMsg)
 				}
-				if merged {
+				{
 					// A blank or null appName in the override names no app, so it
 					// is no choice, as a blank --app-name is none: keploy.yml's
 					// appName names the run, not the folder with a warning that
@@ -1078,14 +1044,9 @@ func (c *CmdConfigurator) PreProcessFlags(cmd *cobra.Command) error {
 					c.logger.Info("merged override config file", zap.String("file", overridePath))
 				}
 			} else if !errors.Is(statErr, os.ErrNotExist) {
-				if cmd.Name() == "doctor" {
-					c.logger.Warn("doctor: ignoring unstatable override config file and continuing with defaults",
-						zap.String("file", overridePath), zap.Error(statErr))
-				} else {
-					errMsg := fmt.Sprintf("failed to stat override config file: %s", overridePath)
-					utils.LogError(c.logger, statErr, errMsg)
-					return errors.New(errMsg)
-				}
+				errMsg := fmt.Sprintf("failed to stat override config file: %s", overridePath)
+				utils.LogError(c.logger, statErr, errMsg)
+				return errors.New(errMsg)
 			}
 			IsConfigFileFound = true
 		}
@@ -1093,19 +1054,9 @@ func (c *CmdConfigurator) PreProcessFlags(cmd *cobra.Command) error {
 
 	// 7) Unmarshal, with test.globalNoise as the files write it
 	if err := files.Unmarshal(c.cfg); err != nil {
-		if cmd.Name() == "doctor" {
-			// A base file whose fields have the wrong types
-			// reads fine as raw YAML and only fails here, at
-			// typed decoding. Doctor ignores the app config:
-			// warn and continue flags-only (whatever decoding
-			// managed to fill stays unused by the probes)
-			// rather than stopping the diagnosis.
-			c.logger.Warn("doctor: ignoring undecodable config and continuing with defaults", zap.Error(err))
-		} else {
-			errMsg := "failed to unmarshal the config"
-			utils.LogError(c.logger, err, errMsg)
-			return errors.New(errMsg)
-		}
+		errMsg := "failed to unmarshal the config"
+		utils.LogError(c.logger, err, errMsg)
+		return errors.New(errMsg)
 	}
 
 	// 8) Persist the path used

@@ -27,11 +27,17 @@ func Doctor(ctx context.Context, _ *zap.Logger, _ *config.Config, _ ServiceFacto
 	cmd := &cobra.Command{
 		Use:   "doctor",
 		Short: "Check that this host can run keploy record",
-		// Validate resolves the global --json flag into cfg.JSONOutput
-		// (and redirects logs/logo off stdout for machine output), which
-		// the JSON branch below depends on.
+		// ValidateFlags only (not the full Validate): doctor skips
+		// config loading entirely, like update/export/import — its
+		// probes never read the app config, a malformed keploy.yml
+		// must not stop the diagnosis, the recording startup gate
+		// (isCompatible) must not reject the command that explains
+		// incompatibility, and nothing may be created on disk.
+		// ValidateFlags still resolves --json into cfg.JSONOutput
+		// and redirects logs/logo off stdout for machine output,
+		// which the JSON branch below depends on.
 		PreRunE: func(cmd *cobra.Command, _ []string) error {
-			return cmdConfigurator.Validate(ctx, cmd)
+			return cmdConfigurator.ValidateFlags(ctx, cmd)
 		},
 		Long: "Run read-only probes (OS, kernel/BTF/cgroup on Linux, privileges, " +
 			"Docker daemon, file-descriptor limit, tool versions) and report what " +
