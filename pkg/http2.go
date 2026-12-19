@@ -1183,7 +1183,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 		authority,
 		grpc.WithContextDialer(dialer),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.ForceCodec(passthroughCodec{})),
+		grpc.WithDefaultCallOptions(grpc.ForceCodec(passthroughCodec{}), grpc.MaxCallRecvMsgSize(grpcRecvLimit(tc.GrpcResp))),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gRPC client connection: %w", err)
@@ -1923,6 +1923,38 @@ func recordedMessagesComplete(resp models.GrpcResp) int {
 // no APITimeout. It exists so the response drain can never hang a test set on
 // a stream the server holds open; it is not a latency target.
 const defaultGrpcCallTimeout = 30 * time.Second
+
+// grpcDefaultMaxRecvMsgSize is grpc-go's client default receive limit
+// (grpc.defaultClientMaxReceiveMessageSize): 4 MiB per message.
+const grpcDefaultMaxRecvMsgSize = 4 << 20
+
+// grpcMaxRecvMsgSize is the single upper cap for a single gRPC response
+// message accepted by SimulateGRPC (placeholder behind one constant).
+const grpcMaxRecvMsgSize = 64 << 20
+
+// grpcRecvLimit is the largest answer message SimulateGRPC takes from the
+// app: gRPC's per-message max receive size, which the protocol offers to
+// bound what a client buffers, set from the recording. grpc-go's client
+// default (4 MiB) refused every answer message over 4 MiB with
+// RESOURCE_EXHAUSTED, a test failure no app change caused, though the
+// recorders keep a side of up to 5 MiB (MaxGrpcInflateBytes) and a test case
+// written by hand or a tool may hold more. A recording with a larger message
+// raises it to twice that message plus 64 KiB, capped at grpcMaxRecvMsgSize:
+// an answer that much larger than its recording differs from it whatever it
+// holds, and is refused by the limit (its status RESOURCE_EXHAUSTED, a
+// failure) rather than read whole. A message's size is the larger of its
+// recorded length and its decoded text, so a hand-edited length cannot shrink
+// the limit below the message.
+func grpcRecvLimit(resp models.GrpcResp) int {
+	largest := 0
+	for _, m := range resp.AllMessages() {
+		largest = max(largest, int(m.MessageLength), len(m.DecodedData))
+	}
+	if largest > (grpcMaxRecvMsgSize-64<<10)/2 {
+		return grpcMaxRecvMsgSize
+	}
+	return max(grpcDefaultMaxRecvMsgSize, 2*largest+64<<10)
+}
 
 // CreateLengthPrefixedMessageFromPayload creates a GrpcLengthPrefixedMessage
 // from the FIRST length-prefixed message in data.
