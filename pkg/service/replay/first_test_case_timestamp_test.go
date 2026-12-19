@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -11,19 +12,19 @@ func TestFirstTestCaseTimestamp(t *testing.T) {
 	httpTS := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
 	grpcTS := time.Date(2025, 6, 7, 8, 9, 10, 0, time.UTC)
 
-	cases := []struct {
-		name string
-		tcs  []*models.TestCase
-		want time.Time
+	tests := []struct {
+		name      string
+		testCases []*models.TestCase
+		want      time.Time
 	}{
-		{"empty", nil, time.Time{}},
-		{"nil first", []*models.TestCase{nil}, time.Time{}},
-		{"http first", []*models.TestCase{{Kind: models.HTTP, HTTPReq: models.HTTPReq{Timestamp: httpTS}}}, httpTS},
-		{"grpc first", []*models.TestCase{{Kind: models.GRPC_EXPORT, GrpcReq: models.GrpcReq{Timestamp: grpcTS}}}, grpcTS},
+		{name: "empty", testCases: nil, want: time.Time{}},
+		{name: "nil first test case", testCases: []*models.TestCase{nil}, want: time.Time{}},
+		{name: "http first", testCases: []*models.TestCase{{Kind: models.HTTP, HTTPReq: models.HTTPReq{Timestamp: httpTS}}}, want: httpTS},
+		{name: "grpc first", testCases: []*models.TestCase{{Kind: models.GRPC_EXPORT, GrpcReq: models.GrpcReq{Timestamp: grpcTS}}}, want: grpcTS},
 	}
-	for _, c := range cases {
-		if got := firstTestCaseTimestamp(c.tcs); !got.Equal(c.want) {
-			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.True(t, tt.want.Equal(firstTestCaseTimestamp(tt.testCases)))
+		})
 	}
 }
