@@ -925,3 +925,62 @@ func TestConstructRequestResolvesHyphenatedVariableInURLAndCurl(t *testing.T) {
 		t.Fatalf("curl command does not carry the resolved url: %q", curl)
 	}
 }
+
+func TestConstructRequestResolvesVariablesInHeadersAndBodies(t *testing.T) {
+	variables := map[string]string{"token": "abc123", "name": "a b&c", "id": "42"}
+	req := &PostmanRequest{
+		Method: "POST",
+		URL:    map[string]interface{}{"raw": "https://example.test/users"},
+		Header: []map[string]interface{}{
+			{"key": "Authorization", "value": "Bearer {{token}}"},
+			{"key": "X-Missing", "value": "{{undefined}}"},
+		},
+	}
+
+	t.Run("headers", func(t *testing.T) {
+		got := constructRequest(req, variables)
+		if got.Header["Authorization"] != "Bearer abc123" {
+			t.Fatalf("Authorization = %q, want %q", got.Header["Authorization"], "Bearer abc123")
+		}
+		if got.Header["X-Missing"] != "{{undefined}}" {
+			t.Fatalf("an unknown variable must stay as written, got %q", got.Header["X-Missing"])
+		}
+	})
+
+	t.Run("raw body", func(t *testing.T) {
+		r := *req
+		r.Body.Mode = "raw"
+		r.Body.Raw = `{"id": {{id}}, "token": "{{token}}"}`
+		got := constructRequest(&r, variables)
+		if want := `{"id": 42, "token": "abc123"}`; got.Body != want {
+			t.Fatalf("Body = %q, want %q", got.Body, want)
+		}
+	})
+
+	t.Run("urlencoded body is resolved before it is encoded", func(t *testing.T) {
+		r := *req
+		r.Body.Mode = "urlencoded"
+		r.Body.Urlencoded = []map[string]interface{}{{"key": "name", "value": "{{name}}"}}
+		got := constructRequest(&r, variables)
+		if want := "name=a+b%26c"; got.Body != want {
+			t.Fatalf("Body = %q, want %q", got.Body, want)
+		}
+	})
+
+	t.Run("form-data text values", func(t *testing.T) {
+		r := *req
+		r.Body.Mode = "formdata"
+		src := []map[string]interface{}{
+			{"key": "name", "value": "{{name}}"},
+			{"key": "ids", "values": []interface{}{"{{id}}", "7"}},
+		}
+		r.Body.Formdata = src
+		got := constructRequest(&r, variables)
+		if len(got.Form) != 2 || got.Form[0].Values[0] != "a b&c" || got.Form[1].Values[0] != "42" || got.Form[1].Values[1] != "7" {
+			t.Fatalf("Form = %+v", got.Form)
+		}
+		if src[0]["value"] != "{{name}}" {
+			t.Fatalf("the collection's own item was modified: %v", src[0]["value"])
+		}
+	})
+}
