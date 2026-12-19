@@ -267,6 +267,10 @@ func hintUnder(t *testing.T, said []string, reason, prefix string) string {
 		}
 		for _, next := range said[i+1:] {
 			if hint, ok := strings.CutPrefix(strings.TrimSpace(next), prefix); ok {
+				// The logger appends its structured context (command, and mode
+				// when it differs) after the message; the hint is the text
+				// before that JSON context.
+				hint, _, _ = strings.Cut(hint, "\t{")
 				return hint
 			}
 		}
