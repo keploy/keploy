@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("\x03CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY, v VARCHAR(50))")
