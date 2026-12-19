@@ -63,23 +63,21 @@ func sseDataDispatched(body string) []string {
 	}
 }
 
-// A mock of an SSE answer, written to mocks.yaml and read back, is served so
-// the application's client reads the events it read at record. One whose
-// stream ended inside its last event (a close-delimited body the upstream
-// closed mid-event, a server that never ended its last event) is served as
-// its bytes, and the client drops that event as it did at record, never gets
-// it ended; one whose stream ended its last event is kept as its frames and
-// served from them, with every event ended. Under either switch.
+// A mock of an SSE answer, written to mocks.yaml and read back, is served with
+// the exact bytes the upstream sent at record — whether the stream ended inside
+// its last event (so the client drops the unfinished event as at record) or
+// ended its last event with a blank line (preserving optional spaces after ':',
+// comments, and line endings verbatim). Under either switch.
 func TestReplay_AnSSEAnswerIsServedAsItsClientReadItAtRecord(t *testing.T) {
 	for _, c := range []struct {
 		name, wire string
 		events     []string
-		served     string // the body served: the recorded bytes, or the frames read back
+		served     string // the body served: the recorded bytes verbatim
 	}{
 		{"cut inside its last event", "data: a\n\ndata: b", []string{"a"}, "data: a\n\ndata: b"},
 		{"cut after its last event's line", "data: a\n\ndata: b\n", []string{"a"}, "data: a\n\ndata: b\n"},
 		{"cut before its [DONE] ended", "data: a\n\ndata: [DONE]", []string{"a"}, "data: a\n\ndata: [DONE]"},
-		{"its last event ended", "data: a\n\ndata: [DONE]\n\n", []string{"a", "[DONE]"}, "data:a\n\ndata:[DONE]\n\n"},
+		{"its last event ended", "data: a\n\ndata: [DONE]\n\n", []string{"a", "[DONE]"}, "data: a\n\ndata: [DONE]\n\n"},
 	} {
 		eitherSwitch(t, c.name, func(t *testing.T) {
 			if got := sseDataDispatched(c.wire); !reflect.DeepEqual(got, c.events) {

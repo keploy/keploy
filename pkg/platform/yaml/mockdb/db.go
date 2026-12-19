@@ -2580,6 +2580,7 @@ func (ys *MockYaml) GetHTTPMocks(ctx context.Context, testSetID string, mockPath
 		httpMock.Name = mock.Name
 		httpMock.Spec.Request = *mock.Spec.HTTPReq
 		httpMock.Spec.Response = *mock.Spec.HTTPResp
+		httpMock.Spec.Response.KeepWireBody()
 		httpMock.Spec.Metadata = mock.Spec.Metadata
 		httpMock.Version = string(mock.Version)
 		httpMocks = append(httpMocks, &httpMock)
