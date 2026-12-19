@@ -478,18 +478,19 @@ func ChangedDecodedJSONFieldPaths(exp, act interface{}, known map[string][]strin
 		})
 		return out
 	})
-	// recordedAt is the recorded scalar a path's change comes from: for a
-	// path an array folded several scalars into, the last observation that
-	// differs from the live side's (so a redacted earlier element is seen
-	// even when the last element agrees); elsewhere its single value.
-	recordedAt := func(path string) (string, bool) {
+	// recordedAt is the recorded scalars a path's change comes from: for a
+	// path an array folded several scalars into, every observation that
+	// differs from the live side's, in order; elsewhere its single value.
+	// Collecting all of them (not only the last) keeps a non-redacted change
+	// in an earlier element from being hidden by a redacted later one.
+	recordedAt := func(path string) ([]string, bool) {
 		v, ok := expMaps.values[path]
 		if !ok {
-			return "", false
+			return nil, false
 		}
 		if _, folded := expMaps.observed[path]; !folded {
 			if _, foldedLive := actMaps.observed[path]; !foldedLive {
-				return v, true
+				return []string{v}, true
 			}
 		}
 		seqE, seqA := scalarObsAt(expMaps, path), scalarObsAt(actMaps, path)
@@ -497,25 +498,36 @@ func ChangedDecodedJSONFieldPaths(exp, act interface{}, known map[string][]strin
 		if len(seqA) > n {
 			n = len(seqA)
 		}
-		for i := n - 1; i >= 0; i-- {
+		var out []string
+		for i := 0; i < n; i++ {
 			if i >= len(seqE) {
 				continue
 			}
 			if i >= len(seqA) || !obsEqual(seqE[i], seqA[i], true) {
-				return seqE[i].val, true
+				out = append(out, seqE[i].val)
 			}
 		}
-		return v, true
+		if len(out) == 0 {
+			out = []string{v}
+		}
+		return out, true
 	}
 	keep := func(path string) bool {
 		if excludeRecordedValue == nil {
 			return true
 		}
-		v, ok := recordedAt(path)
-		if !ok || !excludeRecordedValue(v) {
+		vals, ok := recordedAt(path)
+		if !ok {
 			return true
 		}
-		// The obfuscator redacted the recorded value, so it is not
+		// Keep the path as soon as one differing recorded value is not
+		// excluded: a redacted element excuses only itself.
+		for _, v := range vals {
+			if !excludeRecordedValue(v) {
+				return true
+			}
+		}
+		// Every differing recorded value was redacted, so none is
 		// compared. Where an entry with patterns guards the path, the live
 		// value alone is held to them, and so is every recorded value
 		// there it did not redact: one outside them, or none, is a change.
