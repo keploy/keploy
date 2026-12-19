@@ -130,15 +130,67 @@ func TestValidateConfigFile(t *testing.T) {
 	})
 
 	// The read is bounded like the loader's: the SAME valid document
-	// padded past the limit must fail at the read step (an
-	// all-comments fixture would fail schema validation anyway and
-	// prove nothing about the bound).
+	// padded past the limit must fail AT THE READ STEP with the
+	// size refusal (an all-comments fixture would fail schema
+	// validation anyway and prove nothing about the bound; the
+	// unpadded control discriminates parser errors from the limit).
 	t.Run("oversize file refused", func(t *testing.T) {
 		valid := "appName: demo\n"
 		require.NoError(t, ValidateConfigFile(write(t, valid)), "unpadded control must pass")
 		padded := valid + strings.Repeat("# padding comment padding comment\n", (1<<20)/33+1)
 		err := ValidateConfigFile(write(t, padded))
 		require.Error(t, err, "same document over the byte limit must be refused at read")
+		assert.Contains(t, strings.ToLower(err.Error()), "larger than", "failure must be the safeyaml size refusal, got: %v", err)
+	})
+
+	// A recursive YAML alias must error promptly, not hang or
+	// overflow the stack in any walk.
+	t.Run("recursive alias errors instead of hanging", func(t *testing.T) {
+		p := write(t, "appName: demo\ntest:\n  replaceWith: &rw\n    global: *rw\n")
+		assert.Error(t, ValidateConfigFile(p))
+	})
+
+	// A float spelling that rounds to a different integer must not
+	// pass an integer destination (65535.000000000001 -> 65535).
+	t.Run("fractional spelling rounding into range fails", func(t *testing.T) {
+		p := write(t, "incomingProxyPort: 65535.000000000001\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "incomingProxyPort")
+	})
+
+	t.Run("exact float spelling for integer destination passes", func(t *testing.T) {
+		p := write(t, "incomingProxyPort: 65535.0\n")
+		assert.NoError(t, ValidateConfigFile(p))
+	})
+
+	t.Run("fractional duration rounds into range fails", func(t *testing.T) {
+		p := write(t, "test:\n  healthPollTimeout: 9007199254740993.0\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "healthPollTimeout")
+	})
+
+	// Dotted keys inside sequences are leaf map keys viper does not
+	// split (filters is one leaf), so they validate.
+	t.Run("dotted key inside sequence passes", func(t *testing.T) {
+		p := write(t, "record:\n  filters:\n    - filterPolicy: ignore\n      headers:\n        X.Trace: abc\n")
+		assert.NoError(t, ValidateConfigFile(p))
+	})
+
+	// test.globalNoise user keys keep dots and case (the loader's
+	// verbatim subtree), including dotted field paths.
+	t.Run("globalNoise dotted keys pass", func(t *testing.T) {
+		p := write(t, "test:\n  globalNoise:\n    global:\n      body:\n        data.id:\n          - x\n        Data.Name:\n          - y\n")
+		assert.NoError(t, ValidateConfigFile(p))
+	})
+
+	// Struct field spellings resolve within their own struct:
+	// Record's opportunisticTlsIntercept vs Agent's
+	// opportunisticTLSIntercept are different fields.
+	t.Run("per-struct field spellings resolve", func(t *testing.T) {
+		p := write(t, "agent:\n  opportunisticTLSIntercept: true\nrecord:\n  opportunisticTlsIntercept: true\n")
+		assert.NoError(t, ValidateConfigFile(p))
 	})
 
 	t.Run("invalid duration string fails", func(t *testing.T) {

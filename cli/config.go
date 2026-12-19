@@ -328,10 +328,11 @@ and exit non-zero, which makes this usable as a CI gate on config
 changes. The runtime loader itself tolerates unknown keys; this
 command is the strict, static check.
 
-With no argument it validates ./keploy.yml (or keploy.yaml); pass a
-file to validate that file, or a directory to find the config in it.
---config-path selects the directory the same way the other commands
-read it.`,
+With no argument it validates ./keploy.yml (or keploy.yaml);
+keploy.yaml takes precedence when both exist (the loader's lookup
+order) — pass the file explicitly to check the other one. A
+directory argument is scanned the same way. --config-path selects
+the directory the same way the other commands read it.`,
 		Example: `  keploy config validate
   keploy config validate ./svc
   keploy config validate --config-path ./svc`,
@@ -371,9 +372,13 @@ read it.`,
 				// (link/.. stats the target's parent) while Join
 				// cleans lexically (link/.. → the working dir) —
 				// without resolution the two disagree on which
-				// directory's config is being validated.
-				if resolved, err := filepath.EvalSymlinks(target); err == nil {
-					target = resolved
+				// directory's config is being validated. Positional
+				// only: the --config-path flag keeps the runtime's
+				// lexical normalization (GetAbsPath above).
+				if len(args) == 1 {
+					if resolved, err := filepath.EvalSymlinks(target); err == nil {
+						target = resolved
+					}
 				}
 				file = loader.Find(target)
 				if file == "" {

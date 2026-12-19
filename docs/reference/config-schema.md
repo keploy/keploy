@@ -35,6 +35,10 @@ keploy config validate path/to/keploy.yml
 keploy config validate --config-path ./svc
 ```
 
+With no argument (or a directory), `keploy.yaml` takes precedence
+over `keploy.yml` when both exist — the runtime loader's lookup
+order. Pass the file explicitly to check the other one.
+
 Exit 0 prints `valid: <file>`; unknown keys and type mismatches
 exit non-zero with their YAML paths, e.g.:
 

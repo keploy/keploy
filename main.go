@@ -286,24 +286,11 @@ func start(ctx context.Context) {
 			}
 		}
 	}
-	skipComposeCleanup := readOnlyCommands[firstPositionalArg(os.Args[1:])]
-	defer func() {
-		if skipComposeCleanup {
-			return
-		}
-		if os.Getenv("KEPLOY_INDOCKER") != "true" {
-			if !preExistingComposeTmp["docker-compose-tmp.yaml"] {
-				_ = utils.DeleteFileIfExists(logger, "docker-compose-tmp.yaml")
-			}
-			if extras, err := filepath.Glob("docker-compose-tmp-[0-9]*.yaml"); err == nil {
-				for _, f := range extras {
-					if !preExistingComposeTmp[f] {
-						_ = utils.DeleteFileIfExists(logger, f)
-					}
-				}
-			}
-		}
-	}()
+	// The cleanup defer itself is registered after rootCmd exists
+	// (below), where Cobra resolves the actual command — argv
+	// cannot be read by eye for this (a root flag with a separate
+	// value would be mistaken for the command, as
+	// writesKeployFolder documents).
 	defer utils.Recover(logger)
 
 	// Armed only: the crash-report client starts once the command has read
@@ -323,6 +310,30 @@ func start(ctx context.Context) {
 	svcProvider := provider.NewServiceProvider(logger, conf)
 	cmdConfigurator := provider.NewCmdConfigurator(logger, conf)
 	rootCmd := cli.Root(ctx, logger, svcProvider, cmdConfigurator)
+	// Compose-temp cleanup, decided on the Cobra-resolved command
+	// (see the snapshot above for why read-only commands skip it
+	// entirely and writing commands only remove their own files).
+	skipComposeCleanup := false
+	if found, _, ferr := rootCmd.Find(os.Args[1:]); ferr == nil && found != nil {
+		skipComposeCleanup = readOnlyCommands[found.Name()]
+	}
+	defer func() {
+		if skipComposeCleanup {
+			return
+		}
+		if os.Getenv("KEPLOY_INDOCKER") != "true" {
+			if !preExistingComposeTmp["docker-compose-tmp.yaml"] {
+				_ = utils.DeleteFileIfExists(logger, "docker-compose-tmp.yaml")
+			}
+			if extras, err := filepath.Glob("docker-compose-tmp-[0-9]*.yaml"); err == nil {
+				for _, f := range extras {
+					if !preExistingComposeTmp[f] {
+						_ = utils.DeleteFileIfExists(logger, f)
+					}
+				}
+			}
+		}
+	}()
 	// ExecuteC's command is the one cobra was running when it failed (the
 	// root at worst): a usage error points at its --help, so a flag record
 	// does not have points at `keploy record --help`, where record's flags
@@ -632,8 +643,10 @@ func exitCodeForCmdErr(err error, cmdPath string, w io.Writer) int {
 // docker-compose-tmp.yaml concurrently.
 var readOnlyCommands = map[string]bool{
 	"config":     true,
-	"report":     true,
 	"validate":   true,
+	"schema":     true,
+	"defaults":   true,
+	"report":     true,
 	"doctor":     true,
 	"diff":       true,
 	"contract":   true,
@@ -642,28 +655,4 @@ var readOnlyCommands = map[string]bool{
 	"version":    true,
 	"help":       true,
 	"completion": true,
-}
-
-// firstPositionalArg returns the first non-flag argument (the
-// subcommand name), skipping flags and the values of the known
-// string flags that precede it.
-func firstPositionalArg(args []string) string {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			if i+1 < len(args) {
-				return args[i+1]
-			}
-			return ""
-		}
-		if strings.HasPrefix(a, "-") {
-			switch a {
-			case "-c", "--command", "--config-path", "--configPath", "--path":
-				i++ // consume the flag's value
-			}
-			continue
-		}
-		return a
-	}
-	return ""
 }
