@@ -28,7 +28,7 @@ const benchJSONBodyReplay = `{"id":2002,"name":"widget","enabled":true,"price":1
 
 func BenchmarkMatch(b *testing.B) {
 	logger := zap.NewNop()
-	tc := absTestCase(benchJSONBody, map[string][]string{"body": []string{"id"}})
+	tc := absTestCase(benchJSONBody, map[string][]string{"body": {"id"}})
 	actual := &models.HTTPResp{
 		StatusCode: 200,
 		Header:     map[string]string{"Content-Type": "application/json"},
@@ -46,8 +46,8 @@ func BenchmarkMatch(b *testing.B) {
 
 func BenchmarkCompareHTTPResp(b *testing.B) {
 	logger := zap.NewNop()
-	recorded := absTestCase(benchJSONBody, map[string][]string{"body": []string{"id"}})
-	actual := absTestCase(benchJSONBodyReplay, map[string][]string{"body": []string{"id"}})
+	recorded := absTestCase(benchJSONBody, map[string][]string{"body": {"id"}})
+	actual := absTestCase(benchJSONBodyReplay, map[string][]string{"body": {"id"}})
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -59,8 +59,8 @@ func BenchmarkCompareHTTPResp(b *testing.B) {
 
 func BenchmarkAbsMatch(b *testing.B) {
 	logger := zap.NewNop()
-	recorded := absTestCase(benchJSONBody, map[string][]string{"body": []string{"id"}})
-	actual := absTestCase(benchJSONBodyReplay, map[string][]string{"body": []string{"id"}})
+	recorded := absTestCase(benchJSONBody, map[string][]string{"body": {"id"}})
+	actual := absTestCase(benchJSONBodyReplay, map[string][]string{"body": {"id"}})
 	// AbsMatch stamps its dummy test-id headers into the recorded
 	// case's request headers; real recordings always carry the map.
 	recorded.HTTPReq.Header = map[string]string{"Accept": "application/json"}

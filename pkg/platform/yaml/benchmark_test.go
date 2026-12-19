@@ -3,23 +3,29 @@ package yaml
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 )
 
 // Replay-startup hot-path benchmark (PERF-03): loading a mock set
-// reads the whole mocks file through ReadFileAnyBounded before any
-// test runs. This pins the read+decode-adjacent cost for a
-// representative 200-mock YAML set (multi-document, the on-disk
-// shape mockdb writes). Run with:
+// streams the mocks file through MockReader and decodes every
+// document before any test runs — the decode, not the file read, is
+// most of that cost, so the loop decodes the way mockdb's read does
+// (its reader + per-document decode; mockdb's own DecodeMocks
+// conversion/routing sits above this package and is out of scope
+// here). Representative 200-mock YAML set (multi-document, the
+// on-disk shape mockdb writes). Run with:
 //
 //	go test ./pkg/platform/yaml/ -run '^$' -bench . -benchmem
 
-var benchReadSink []byte
+var benchDocSink *NetworkTrafficDoc
 
 func writeBenchMocks(b *testing.B, dir string, mocks int) {
 	b.Helper()
@@ -65,13 +71,26 @@ func BenchmarkReadMockSet(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		data, format, err := ReadFileAnyBounded(ctx, dir, "mocks", FormatYAML, 64<<20)
+		reader, err := NewRecordingMockReaderAny(ctx, zap.NewNop(), dir, dir, "mocks", FormatYAML)
 		if err != nil {
 			b.Fatal(err)
 		}
-		if format != FormatYAML {
-			b.Fatalf("format = %q, want yaml", format)
+		docs := 0
+		for {
+			doc, err := reader.ReadNextDoc()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				_ = reader.Close()
+				b.Fatal(err)
+			}
+			benchDocSink = doc
+			docs++
 		}
-		benchReadSink = data
+		_ = reader.Close()
+		if docs != 200 {
+			b.Fatalf("decoded %d documents, want the 200 written", docs)
+		}
 	}
 }
