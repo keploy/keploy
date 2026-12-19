@@ -4,8 +4,9 @@
 Keploy is one product spread over public and private repositories;
 this page maps the split so a fix lands where it can actually be
 reviewed and shipped. For the code layout inside this repository,
-see [`architecture.md`](architecture.md); for build and commit
-mechanics, see `AGENTS.md` in the repository root and
+see the architecture guide (`architecture.md` in this folder, landing
+separately in #5706); for build and commit mechanics, see `AGENTS.md`
+in the repository root and
 `.github/CONTRIBUTING.md`.
 
 ## The repositories
@@ -19,7 +20,45 @@ mechanics, see `AGENTS.md` in the repository root and
 | `keploy/samples-go`, `samples-python`, `samples-typescript`, `samples-java` | Minimal sample applications per language, used by this repository's CI matrix for end-to-end record/replay.                                                                                             | Yes — new samples and fixes welcome; a behaviour change without sample coverage is hard to verify (see below).                                                                   |
 | `keploy/go-sdk`, `java-sdk`, `typescript-sdk`, `python-sdk`                 | Test-framework integrations shipped per ecosystem (for example the Go `keploytest` helpers).                                                                                                            | Yes, per repository. Version pins in docs must match a released SDK version.                                                                                                     |
 
-## Editions: why the same command behaves differently
+## Where verification lives
+
+- Pure logic (matchers, decoders, codecs, config resolution):
+  table-driven unit tests next to the code.
+- Anything crossing a process/network boundary: the sample apps and
+  the scripts in `.github/workflows/test_workflow_scripts/`. CI
+  records with one binary and replays with another in both
+  directions, so a mock-format change must stay compatible with the
+  last released binary or be gated — see the CI section of
+  `AGENTS.md` before changing on-disk formats.
+- Fuzz targets live beside their decoders (`Fuzz*` tests); crashes
+  from untrusted input are security reports first — follow
+  `SECURITY.md`, do not open a public issue with a reproducer.
+
+
+## Before you open the PR
+
+- `git commit -s` on every commit (DCO sign-off for your real name
+  and email), Conventional Commits with a body paragraph — the
+  hook enforces this locally, CI's DCO check enforces it remotely.
+- Search open PRs and issues for the same symptom first: this
+  codebase attracts parallel attempts at popular fixes, and a
+  duplicate PR helps no one. If an open PR exists and is stuck,
+  comment with what you verified instead of opening a rival.
+- One concern per PR. Maintainers merge in waves; small, fully
+  tested PRs land, large bundled ones wait for the split.
+- Not sure where a change belongs? Ask on Slack (linked from
+  `.github/CONTRIBUTING.md`) before writing it — a two-line answer
+  there beats a refactor in the wrong repository.
+
+## Private builds, editions, and paired CI
+
+The sections below describe distributions and CI plumbing that
+contributors cannot run directly. They are reference for reviewers
+and for anyone wondering why CI behaved a certain way; the
+maintainer-facing details there can change independently of the
+contributor guidance above.
+
+### Editions: why the same command behaves differently
 
 One codebase, several distributions. The binary reports its edition
 in the version string (`3.x.y+oss` in this build, tagged from
@@ -42,7 +81,7 @@ build:
   clean clone compiles and tests green without them. If a protocol
   misbehaves only in maintainer CI, suspect the private side first.
 
-## Cross-repository changes
+### Cross-repository changes
 
 Most work is single-repository. When a public change needs a private
 counterpart (a new hook in `keploy`, its implementation in
@@ -86,31 +125,3 @@ counterpart (a new hook in `keploy`, its implementation in
    scrub any recorded traffic (see `.github/CONTRIBUTING.md` and the
    `keploy-pr-workflow` notes in `AGENTS.md`).
 
-## Where verification lives
-
-- Pure logic (matchers, decoders, codecs, config resolution):
-  table-driven unit tests next to the code.
-- Anything crossing a process/network boundary: the sample apps and
-  the scripts in `.github/workflows/test_workflow_scripts/`. CI
-  records with one binary and replays with another in both
-  directions, so a mock-format change must stay compatible with the
-  last released binary or be gated — see the CI section of
-  `AGENTS.md` before changing on-disk formats.
-- Fuzz targets live beside their decoders (`Fuzz*` tests); crashes
-  from untrusted input are security reports first — follow
-  `SECURITY.md`, do not open a public issue with a reproducer.
-
-## Before you open the PR
-
-- `git commit -s` on every commit (DCO sign-off for your real name
-  and email), Conventional Commits with a body paragraph — the
-  hook enforces this locally, CI's DCO check enforces it remotely.
-- Search open PRs and issues for the same symptom first: this
-  codebase attracts parallel attempts at popular fixes, and a
-  duplicate PR helps no one. If an open PR exists and is stuck,
-  comment with what you verified instead of opening a rival.
-- One concern per PR. Maintainers merge in waves; small, fully
-  tested PRs land, large bundled ones wait for the split.
-- Not sure where a change belongs? Ask on Slack (linked from
-  `.github/CONTRIBUTING.md`) before writing it — a two-line answer
-  there beats a refactor in the wrong repository.
