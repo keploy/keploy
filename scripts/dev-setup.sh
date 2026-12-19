@@ -72,21 +72,28 @@ else
 fi
 
 # --- Docker (containerised apps/deps paths only) --------------------
-# Probe with a bounded wait, detecting the timeout tool first: on a
-# host without `timeout` (stock macOS ships none), invoking it would
-# fail with the error swallowed and misreport a missing binary as a
-# dead daemon.
+# Probe with a bounded wait when a GNU timeout is available,
+# detecting the tool first: on a host without `timeout` (stock
+# macOS ships none), invoking it would fail with the error
+# swallowed and misreport a missing binary as a dead daemon. With
+# no timeout tool, fall back to a plain `docker info` probe (a
+# stopped daemon still fails fast with connection refused).
 timeout_cmd=()
 if command -v timeout >/dev/null 2>&1; then
 	timeout_cmd=(timeout 10)
 elif command -v gtimeout >/dev/null 2>&1; then
 	timeout_cmd=(gtimeout 10)
 fi
+docker_daemon_reachable() {
+	if [ "${#timeout_cmd[@]}" -gt 0 ]; then
+		"${timeout_cmd[@]}" docker info --format '{{.ServerVersion}}' >/dev/null 2>&1
+	else
+		docker info --format '{{.ServerVersion}}' >/dev/null 2>&1
+	fi
+}
 if ! command -v docker >/dev/null 2>&1; then
 	warn "docker CLI not found (only needed for Docker-based record/test paths, not unit tests)"
-elif [ "${#timeout_cmd[@]}" -eq 0 ]; then
-	warn "cannot probe the docker daemon (no timeout/gtimeout command found); check manually with: docker info (only needed for Docker-based record/test paths, not unit tests)"
-elif "${timeout_cmd[@]}" docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
+elif docker_daemon_reachable; then
 	pass "docker daemon reachable"
 else
 	warn "docker daemon not reachable (only needed for Docker-based record/test paths, not unit tests)"
