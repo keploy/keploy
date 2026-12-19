@@ -265,8 +265,8 @@ func TestConPTYOutputWriter_RedactsBeforeAnySinkAndStripsTeeVT(t *testing.T) {
 
 		gotConsole := consoleBuf.String()
 		gotTee := teeBuf.String()
-		if !strings.Contains(gotConsole, "\x1b[36m") {
-			t.Fatalf("console sink dropped SGR colour: %q", gotConsole)
+		if gotConsole != raw {
+			t.Fatalf("console sink altered under TTY-aware persisted redactor:\ngot:  %q\nwant: %q", gotConsole, raw)
 		}
 		if strings.ContainsRune(gotTee, 0x1b) {
 			t.Fatalf("persisted tee leaked ANSI escape: %q", gotTee)
@@ -411,10 +411,10 @@ func TestVTFilter_CursorExpansionBounded(t *testing.T) {
 	gotPartial0 := runVTFilter(partialFlood, true, 0)
 	gotPartial1 := runVTFilter(partialFlood, true, 1)
 	if gotPartial0 != gotPartial1 {
-		t.Fatalf("partial-update flood chunk invariance failed: len0=%d len1=%d", len(gotPartial0), len(gotPartial1))
+		t.Fatalf("same-row CHA flood chunk invariance failed: len0=%d len1=%d", len(gotPartial0), len(gotPartial1))
 	}
 	if len(gotPartial0) > 4*len(partialFlood) {
-		t.Fatalf("partial-update flood expanded %d -> %d bytes (%.1fx), want <= 4x", len(partialFlood), len(gotPartial0), float64(len(gotPartial0))/float64(len(partialFlood)))
+		t.Fatalf("same-row CHA flood expanded %d -> %d bytes (%.1fx), want <= 4x", len(partialFlood), len(gotPartial0), float64(len(gotPartial0))/float64(len(partialFlood)))
 	}
 }
 
@@ -640,7 +640,10 @@ func (r *maxWriteRecorder) Write(p []byte) (int, error) {
 
 func TestVTFilter_LiteralSpacesWriteSizeBounded(t *testing.T) {
 	const chunkSize = 4096
-	raw := "a" + strings.Repeat(" ", 128*1024) + "b"
+	// Prefix with clear-screen so spaces enter bufferNonConsoleSpaces and
+	// verify the 2048-byte pending-space cap bounds single dst.Write calls.
+	raw := "\x1b[2J\x1b[Ha" + strings.Repeat(" ", 128*1024) + "b"
+	want := "a" + strings.Repeat(" ", 128*1024) + "b"
 	rec := &maxWriteRecorder{}
 	w := newVTFilterWriter(rec, false)
 	data := []byte(raw)
@@ -656,8 +659,8 @@ func TestVTFilter_LiteralSpacesWriteSizeBounded(t *testing.T) {
 	if err := w.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
-	if rec.buf.String() != raw {
-		t.Fatalf("literal spaces altered: got len=%d, want len=%d", rec.buf.Len(), len(raw))
+	if rec.buf.String() != want {
+		t.Fatalf("literal spaces altered: got len=%d, want len=%d", rec.buf.Len(), len(want))
 	}
 	maxAllowed := chunkSize + maxVTPendingSpaces + 16
 	if rec.maxWrite > maxAllowed {
@@ -849,6 +852,9 @@ func TestConPTYOutputWriter_PromptShownBeforeLineEnd(t *testing.T) {
 		{"Enter value>", "Enter value>"},
 		{"\x1b[32mPassword:\x1b[0m", "Password:"},
 		{"build 10%\rbuild 50%", "build 50%"},
+		{"Name> ", "Name> "},
+		{"\x1b[1mName \x1b[0m> ", "Name > "},
+		{"line1\r\nprompt$ ", "prompt$ "},
 	} {
 		for _, keep := range []bool{true, false} {
 			var c bytes.Buffer
@@ -860,6 +866,92 @@ func TestConPTYOutputWriter_PromptShownBeforeLineEnd(t *testing.T) {
 				t.Fatalf("keep=%v raw=%q: console before line end = %q, want %q", keep, tc.raw, got, tc.want)
 			}
 		}
+	}
+}
+
+func TestVTFilter_SGRBeforeCRLFPreservedAcrossLines(t *testing.T) {
+	// Windows ConPTY emits ASP.NET Core SimpleConsoleFormatter's foreground/
+	// background SGR for the next line right before CRLF. Deferring opening SGR
+	// until the next content byte keeps every line's "info" green without
+	// leaving an unclosed SGR on the preceding line.
+	in := "\x1b[32m\x1b[40minfo\x1b[m: Microsoft.Hosting.Lifetime[0]" +
+		"\x1b[32m\x1b[40m\r\ninfo\x1b[m: Now listening on: http://localhost:5000" +
+		"\x1b[32m\x1b[40m\r\ninfo\x1b[m: Application started.\r\n"
+	wantTTY := "\x1b[32m\x1b[40minfo\x1b[m: Microsoft.Hosting.Lifetime[0]\r\n" +
+		"\x1b[32m\x1b[40minfo\x1b[m: Now listening on: http://localhost:5000\r\n" +
+		"\x1b[32m\x1b[40minfo\x1b[m: Application started.\r\n"
+	wantPipe := "info: Microsoft.Hosting.Lifetime[0]\r\n" +
+		"info: Now listening on: http://localhost:5000\r\n" +
+		"info: Application started.\r\n"
+
+	for _, chunk := range []int{0, 1, 2, 3, 7} {
+		if got := runVTFilter(in, true, chunk); got != wantTTY {
+			t.Fatalf("keepSGR=true chunk=%d:\ngot:  %q\nwant: %q", chunk, got, wantTTY)
+		}
+		if got := runVTFilter(in, false, chunk); got != wantPipe {
+			t.Fatalf("keepSGR=false chunk=%d:\ngot:  %q\nwant: %q", chunk, got, wantPipe)
+		}
+	}
+
+	// Idempotent across the two-stage conptyOutputWriter when no redactor cuts console.
+	keployLog.SetRedactor(nil)
+	c, tee := runConPTYWriter(in, true, makeChunkCuts(len(in), 3))
+	if c != wantTTY {
+		t.Fatalf("conptyOutputWriter console (no redactor):\ngot:  %q\nwant: %q", c, wantTTY)
+	}
+	if tee != wantPipe {
+		t.Fatalf("conptyOutputWriter tee:\ngot:  %q\nwant: %q", tee, wantPipe)
+	}
+
+	// Open SGR that ALREADY coloured text on line 1 must still auto-close before '\n'.
+	if got := runVTFilter("\x1b[32mgreen\r\nnext\n", true, 1); got != "\x1b[32mgreen\r\x1b[0m\nnext\n" {
+		t.Fatalf("open SGR with text on line 1 = %q, want auto-close before LF", got)
+	}
+
+	// Dangling SGR at EOF with no following content must not leave colour open.
+	if got := runVTFilter("hello\x1b[32m\r\n", true, 1); got != "hello\r\n" {
+		t.Fatalf("dangling SGR at EOF = %q, want %q", got, "hello\r\n")
+	}
+
+	// Oversized SGR flood stays strictly bounded and chunk-invariant.
+	sgrFlood := strings.Repeat("\x1b[32m", 100) + "hi\n"
+	gotFlood0 := runVTFilter(sgrFlood, true, 0)
+	gotFlood1 := runVTFilter(sgrFlood, true, 1)
+	if gotFlood0 != gotFlood1 {
+		t.Fatalf("SGR flood chunk invariance failed: len0=%d len1=%d", len(gotFlood0), len(gotFlood1))
+	}
+	if len(gotFlood0) > len(sgrFlood)+16 {
+		t.Fatalf("SGR flood grew %d -> %d", len(sgrFlood), len(gotFlood0))
+	}
+
+	// When an active redactor cuts console output, SGR before CRLF must never
+	// emit ESC bytes or interfere with redaction.
+	keployLog.SetRedactor(consoleAndPersistedRedactor{})
+	t.Cleanup(func() { keployLog.SetRedactor(nil) })
+	secIn := "\x1b[32m\x1b[40minfo\x1b[m: " + testSecretToken +
+		"\x1b[32m\x1b[40m\r\ninfo\x1b[m: TOP_\x1b[1mSECRET\x1b[0m_TOKEN\r\n"
+	for _, chunk := range []int{0, 1, 5} {
+		gotC, gotT := runConPTYWriter(secIn, true, makeChunkCuts(len(secIn), chunk))
+		wantRed := "info: [REDACTED]\r\ninfo: [REDACTED]\r\n"
+		if gotC != wantRed || gotT != wantRed {
+			t.Fatalf("cutting redactor chunk=%d:\nconsole=%q\ntee=%q\nwant=%q", chunk, gotC, gotT, wantRed)
+		}
+	}
+
+	// Mid-stream false -> true redactor transition while opening SGR is pending
+	// must drop pendingSGR rather than emitting it into the cutting redactor.
+	keployLog.SetRedactor(nil)
+	var flipC, flipT bytes.Buffer
+	fw := newConPTYOutputWriter(&flipC, &flipT, true)
+	_, _ = fw.Write([]byte("head\x1b[32m\x1b[40m\r\n"))
+	keployLog.SetRedactor(consoleAndPersistedRedactor{})
+	_, _ = fw.Write([]byte("info: " + testSecretToken + "\r\n"))
+	_ = fw.Flush()
+	if strings.ContainsRune(flipC.String(), 0x1b) {
+		t.Fatalf("mid-stream flip leaked pending SGR into cutting console: %q", flipC.String())
+	}
+	if findSecretFragment(flipC.String()) != "" || findSecretFragment(flipT.String()) != "" {
+		t.Fatalf("mid-stream flip leaked secret: console=%q tee=%q", flipC.String(), flipT.String())
 	}
 }
 
