@@ -162,6 +162,11 @@ func TestChangedJSONFieldPaths_RedactedEarlierElement(t *testing.T) {
 	if got := ChangedJSONFieldPaths(`{"t":["<REDACTED>","pub"]}`, `{"t":["secret","other"]}`, nil, nil, false, redacted); !slices.Equal(got, []string{"t[]"}) {
 		t.Fatalf("changed %v; want [t[]]", got)
 	}
+	// A redacted later element must not hide an unredacted change in an
+	// earlier one: a -> b is a real change, t[] stays.
+	if got := ChangedJSONFieldPaths(`{"t":["a","<REDACTED>"]}`, `{"t":["b","secret"]}`, nil, nil, false, redacted); !slices.Equal(got, []string{"t[]"}) {
+		t.Fatalf("changed %v; want [t[]]", got)
+	}
 }
 
 // A folded path with no element on one side says so instead of showing an
