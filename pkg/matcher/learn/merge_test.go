@@ -437,12 +437,35 @@ func TestMergeVariableKeepsMintedShapeWithItsBind(t *testing.T) {
 	if got.Bind != mintedBind.Bind || got.Minted == nil || *got.Minted != *minted {
 		t.Fatalf("MergeVariable lost the minted bind metadata: %+v", got)
 	}
-	if got.Use[0] != learnedUse.Use[0] {
+	if len(got.Use) != 1 || got.Use[0] != learnedUse.Use[0] {
 		t.Fatalf("MergeVariable lost the later use: %+v", got)
 	}
 
 	got.Minted.MinLen = 99
 	if minted.MinLen == 99 || mintedBind.Minted.MinLen == 99 {
 		t.Fatal("MergeVariable shares the minted shape with an input")
+	}
+}
+
+func TestFoldLearnedKeepsMintedBind(t *testing.T) {
+	minted := &models.MintedShape{
+		Rule:       "service-account-id",
+		MintedForm: models.MintedForm{MinLen: 32, MaxLen: 32},
+	}
+	states := map[string]models.MockState{
+		"find-1": {
+			Name: "find-1",
+			Binds: map[string]models.MockVariables{
+				"insert-1": {
+					"v1": {Recorded: "a1b2", Bind: "body.docs[0]._id", Minted: minted},
+				},
+			},
+		},
+	}
+
+	_, binds := FoldLearned(states)
+	got := binds["insert-1"]["v1"].Minted
+	if got == nil || *got != *minted {
+		t.Fatalf("FoldLearned dropped the minted shape: %+v", binds["insert-1"]["v1"])
 	}
 }
