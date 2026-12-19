@@ -2,6 +2,9 @@ package proxy
 
 import (
 	"fmt"
+	"runtime"
+	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -168,5 +171,148 @@ func TestUnfilteredWindowSlideNeverShowsEmptyTier(t *testing.T) {
 	if short.Load() > 0 {
 		t.Fatalf("concurrent reader observed a partial unfiltered tree during slide: %d of %d reads held fewer than %d mocks",
 			short.Load(), reads.Load(), want)
+	}
+}
+
+// The exact-serving read path (shownOf, and the keyed walk through
+// rangeShownKeyed) resolves a tier's split through TreeDb.rlockPart: it holds
+// the tree's view read lock across that read. A multi-step writer (a window
+// slide, a retained-tier restore, a mapping delta) holds the view write lock
+// while it swaps entries, so a reader that does not take it can read the tree
+// between two steps and miss a mock that was never gone.
+func TestExactServingReadTakesViewLock(t *testing.T) {
+	db := NewTreeDb(customComparator)
+	info := models.TestModeInfo{ID: 1, SortOrder: 1}
+	db.insert(info, &models.Mock{
+		Name: "cfg-1",
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "config"},
+		},
+		TestModeInfo: info,
+	})
+	v := &exactView{}
+
+	db.lockViewWrite()
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			db.unlockViewWrite()
+		}
+	}
+	defer release()
+
+	started := make(chan struct{})
+	done := make(chan int, 1)
+	go func() {
+		close(started)
+		done <- len(v.shownOf(db, models.HTTP))
+	}()
+	<-started
+	select {
+	case n := <-done:
+		release()
+		t.Fatalf("shownOf read the tree while its view write lock was held (read %d mocks)", n)
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	select {
+	case n := <-done:
+		if n != 1 {
+			t.Fatalf("shownOf after the view lock was released read %d mocks, want 1", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shownOf did not finish after the view lock was released")
+	}
+}
+
+// BenchmarkBoundaryStagingPeakHeap measures the heap held while a set
+// boundary staging builds the next set's startup and unfiltered trees. The
+// previous set's trees stay readable until the replacements are published
+// (setMocksWithWindowLockedRetainingOptionsMapping), so both generations are
+// resident at the peak. GC is off across the staging, so HeapAlloc right after
+// it counts everything staging left behind rather than what a collection
+// happened to reclaim: an upper bound on the peak.
+//
+//	go test ./pkg/agent/proxy -run '^$' -bench BoundaryStagingPeakHeap -benchtime 1x
+func BenchmarkBoundaryStagingPeakHeap(b *testing.B) {
+	const (
+		sessionMocks = 20000
+		startupMocks = 2000
+		bodySize     = 1 << 10
+	)
+	body := strings.Repeat("x", bodySize)
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	end := base.Add(2 * time.Hour)
+	makeSet := func(tag string) (boot, unf []*models.Mock) {
+		boot = make([]*models.Mock, 0, startupMocks)
+		for i := 0; i < startupMocks; i++ {
+			ts := base.Add(-time.Hour + time.Duration(i)*time.Millisecond)
+			boot = append(boot, &models.Mock{
+				Version: models.GetVersion(),
+				Name:    fmt.Sprintf("%s-boot-%d", tag, i),
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "config"},
+					HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://boot.internal/%s/%d", tag, i)},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: body},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true, IsFiltered: true},
+			})
+		}
+		unf = make([]*models.Mock, 0, sessionMocks)
+		for i := 0; i < sessionMocks; i++ {
+			ts := base.Add(-time.Hour + time.Duration(i)*time.Millisecond)
+			unf = append(unf, &models.Mock{
+				Version: models.GetVersion(),
+				Name:    fmt.Sprintf("%s-sess-%d", tag, i),
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks"},
+					HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://cfg.internal/%s/%d", tag, i)},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: body},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession, LifetimeDerived: true},
+			})
+		}
+		return boot, unf
+	}
+	bootA, unfA := makeSet("a")
+	bootB, unfB := makeSet("b")
+
+	var emptyHeap, oldSet, peakBoth uint64
+	for i := 0; i < b.N; i++ {
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		emptyHeap = ms.HeapAlloc
+
+		mm.SetMocksWithWindow(bootA, unfA, models.BaseTime, end)
+		runtime.GC()
+		runtime.ReadMemStats(&ms)
+		oldSet = ms.HeapAlloc - emptyHeap
+
+		func() {
+			prev := debug.SetGCPercent(-1)
+			defer debug.SetGCPercent(prev)
+			mm.ResetForReplaySession()
+			mm.SetMocksWithWindow(bootB, unfB, models.BaseTime, end)
+			runtime.ReadMemStats(&ms)
+		}()
+		peakBoth = ms.HeapAlloc - emptyHeap
+
+		mm.Close()
+		runtime.GC()
+	}
+	b.ReportMetric(float64(oldSet>>20), "MiB-old-set")
+	b.ReportMetric(float64(peakBoth>>20), "MiB-peak-both")
+	if peakBoth > oldSet {
+		b.ReportMetric(float64((peakBoth-oldSet)>>20), "MiB-over-old-code-peak")
 	}
 }
