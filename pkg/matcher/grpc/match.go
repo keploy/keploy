@@ -2,20 +2,19 @@
 package grpc
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"unsafe"
 
 	"github.com/k0kubun/pp/v3"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.keploy.io/server/v3/pkg/variables"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -1224,7 +1223,7 @@ func compareGrpcMessage(
 	// Read once each, in place: []byte(s) copied the whole message for each
 	// of the four reads (here and in the Debug line below, whose arguments
 	// are built whether or not it logs).
-	expIsJSON, actIsJSON := validJSONText(expectedDecodedData), validJSONText(actualDecodedData)
+	expIsJSON, actIsJSON := variables.IsJSONDoc(expectedDecodedData), variables.IsJSONDoc(actualDecodedData)
 	if expIsJSON && actIsJSON {
 		// Their sizes, never the messages: they are the recorded and the
 		// app's answers.
@@ -1346,12 +1345,6 @@ func compareGrpcMessage(
 	}
 }
 
-// validJSONText is json.Valid on s read in place (json.Valid only reads its
-// input), as pkg/variables reads a JSON tail: []byte(s) copied it whole.
-func validJSONText(s string) bool {
-	return json.Valid(unsafe.Slice(unsafe.StringData(s), len(s)))
-}
-
 // schemaScale orders the schema categories from least to most severe: a
 // response's schema is unchanged, added to, or broken -- one of them.
 var schemaScale = []models.FailureCategory{models.SchemaUnchanged, models.SchemaAdded, models.SchemaBroken}
@@ -1402,12 +1395,12 @@ func gradeMessageBody(exp, act string, reorderedOnly bool, decode func(expected,
 	// the mark as the field's value (a 0, or a field of the wrong wire type),
 	// so it is graded by field number below, where the mark is what it is.
 	marked := strings.Contains(exp, noiseMark) || strings.Contains(act, noiseMark)
-	if decode != nil && !reorderedOnly && !marked && (!json.Valid([]byte(exp)) || !json.Valid([]byte(act))) {
+	if decode != nil && !reorderedOnly && !marked && (!variables.IsJSONDoc(exp) || !variables.IsJSONDoc(act)) {
 		if e, a, ok := decode(exp, act); ok {
 			exp, act = e, a
 		}
 	}
-	if json.Valid([]byte(exp)) && json.Valid([]byte(act)) {
+	if variables.IsJSONDoc(exp) && variables.IsJSONDoc(act) {
 		assess, err := matcher.ComputeFailureAssessmentJSON(exp, act, bodyNoise, ignoreOrdering)
 		if err != nil || assess == nil {
 			return nil, []models.FailureCategory{models.InternalFailure}
