@@ -744,6 +744,13 @@ type Report struct {
 	// invalid value passed on --format IS an error — the user asked for
 	// something keploy cannot produce.
 	Format string `json:"format" yaml:"format" mapstructure:"format"`
+	// Slowest is `keploy report --slowest`: when > 0, the text
+	// summary also lists the N slowest tests per test set (by each
+	// test's recorded TimeTaken) with the set's p95 test latency.
+	// 0 (the default) prints nothing extra. A negative value is a
+	// validation error. An explicitly passed --slowest always wins
+	// over this value; see cli/provider's report validation.
+	Slowest int `json:"slowest,omitempty" yaml:"slowest,omitempty" mapstructure:"slowest"`
 }
 
 type Globalnoise struct {

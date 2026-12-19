@@ -397,6 +397,7 @@ func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 		cmd.Flags().StringP("report-path", "r", "", "Absolute path to a report file")
 		cmd.Flags().Bool("full", false, "Show full diffs (colorized for JSON) instead of compact table diff")
 		cmd.Flags().Bool("summary", false, "Print only the summary of the test run (optionally restrict with --test-sets)")
+		cmd.Flags().Int("slowest", c.cfg.Report.Slowest, "In the summary, also list the N slowest tests per test set with each set's p95 test latency (0 = off)")
 		cmd.Flags().StringSlice("test-case", nil, "Filter to specific test case IDs (repeat or comma-separated). Alias: --tc")
 		cmd.Flags().String("format", "text", "Output format for test report: text (default), junit, or json. json emits NDJSON — one JSON object per test result, machine-readable, with a stable schema_version. junit and json write their document to stdout and every log line to stderr, so `keploy report --format json | jq` parses. Also settable as `report.format` in keploy.yml (this flag wins); an invalid value in the config is warned about and falls back to text, an invalid value on this flag is an error. Distinct from the global --json (whole-report blob) and from --storage-format (on-disk serialization).")
 	case "diff":
@@ -1766,6 +1767,22 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			return errors.New("failed to get the summary flag")
 		}
 		c.cfg.Report.Summary = summary
+
+		slowest, err := cmd.Flags().GetInt("slowest")
+		if err != nil {
+			errMsg := "failed to get the slowest flag"
+			utils.LogError(c.logger, err, errMsg)
+			return errors.New(errMsg)
+		}
+		// Flag wins over keploy.yml when explicitly passed (the
+		// format resolver's contract); otherwise the loaded value
+		// (file or default 0) stands.
+		if cmd.Flags().Changed("slowest") {
+			c.cfg.Report.Slowest = slowest
+		}
+		if c.cfg.Report.Slowest < 0 {
+			return errors.New("report.slowest must be 0 or greater (0 disables the slowest-tests section)")
+		}
 
 		tcIDs, err := cmd.Flags().GetStringSlice("test-case")
 		if err != nil {

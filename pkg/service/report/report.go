@@ -429,6 +429,27 @@ func (r *Report) printSummary(reports map[string]*models.TestReport) error {
 	}
 	_ = w.Flush()
 
+	// Slowest-N per test set (opt-in --slowest > 0): ranked by each
+	// test's recorded TimeTaken, with the set's p95 latency over
+	// its timed tests. Sets with no timed tests print nothing.
+	if r.config != nil && r.config.Report.Slowest > 0 {
+		fmt.Fprintln(r.out, "\nSLOWEST TESTS:")
+		for _, rrow := range rows {
+			rep := reports[rrow.name]
+			if rep == nil {
+				continue
+			}
+			top, p95, timed := slowestTests(rep.Tests, r.config.Report.Slowest)
+			if timed == 0 {
+				continue
+			}
+			fmt.Fprintf(r.out, "\t%s (p95 test latency %s over %d timed test(s)):\n", rrow.name, fmtDuration(p95), timed)
+			for i, tt := range top {
+				fmt.Fprintf(r.out, "\t  %d. %s - %s (%s)\n", i+1, tt.name, fmtDuration(tt.dur), tt.status)
+			}
+		}
+	}
+
 	fmt.Fprintln(r.out, "\nFAILED TEST CASES:")
 	if failed == 0 {
 		fmt.Fprintln(r.out, "\t(none)")
