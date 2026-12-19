@@ -4,11 +4,19 @@ package utils
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
 
 	"go.uber.org/zap"
+)
+
+const (
+	sec12ChildEnv   = "KEPLOY_SEC12_PERM_CHILD"
+	sec12FixtureEnv = "KEPLOY_SEC12_PERM_FIXTURE"
+	sec12TestUser   = 1000
+	sec12Nobody     = 65534
 )
 
 // The permission probe must not follow symlinks out of the keploy
@@ -17,24 +25,29 @@ import (
 // part of the tree.
 //
 // The probe only fires for files NOT owned by the caller, and root
-// can open anything — so this needs foreign-owned fixtures checked
-// as a non-root user: create them as root, drop privileges, then
-// assert. Runs only under root (CI's non-root runners skip it; the
-// JS-coverage sibling test covers the same skip shape unprivileged).
+// can open anything — so the assertions run as an unprivileged
+// user. That happens in a CHILD process (this same test binary,
+// re-exec'd with an exec credential): dropping uid/gid in-process
+// would change credentials for every later test and for cleanup
+// (-count=2 would skip its second run). The parent stays root,
+// owns fixture setup and cleanup. Runs only under root (CI's
+// non-root runners skip it; the JS-coverage sibling test covers
+// the same skip shape unprivileged).
 func TestCheckKeployFolderPermissionsSkipsSymlinks(t *testing.T) {
+	if os.Getenv(sec12ChildEnv) == "1" {
+		sec12AssertProbeSkipsSymlink(t, os.Getenv(sec12FixtureEnv))
+		return
+	}
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to chown fixtures to a foreign uid")
 	}
-	const nobody = 65534
-	const testUser = 1000
 
-	// Fixtures live directly under /tmp (not t.TempDir, whose
-	// root-owned 0700 parent chain the dropped user cannot
-	// traverse). The directories belong to the unprivileged user:
-	// the probe must pass over them (no error, no skipped subtree)
-	// and the dropped-privilege cleanup must remove the tree.
-	// Only the fixture files are foreign-owned.
-	root, err := os.MkdirTemp("", "sec12fix-*")
+	// Fixtures live under an explicit /tmp parent (not "" — that
+	// honors $TMPDIR, whose ancestors the dropped user may not be
+	// able to traverse). Only the fixture FILES are foreign-owned;
+	// the directories belong to the unprivileged user so the probe
+	// passes over them and cleanup can remove the tree.
+	root, err := os.MkdirTemp("/tmp", "sec12fix-*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,17 +60,17 @@ func TestCheckKeployFolderPermissionsSkipsSymlinks(t *testing.T) {
 		if err := os.Chmod(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chown(dir, testUser, testUser); err != nil {
+		if err := os.Chown(dir, sec12TestUser, sec12TestUser); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// A real other-owned file: as testUser the probe's write-open is
-	// denied and the file is reported.
+	// A real other-owned file: as the unprivileged user the probe's
+	// write-open is denied and the file is reported.
 	real := filepath.Join(keployPath, "real.txt")
 	if err := os.WriteFile(real, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chown(real, nobody, nobody); err != nil {
+	if err := os.Chown(real, sec12Nobody, sec12Nobody); err != nil {
 		t.Fatal(err)
 	}
 	// A symlink (also other-owned) to an unreadable other-owned file
@@ -67,25 +80,36 @@ func TestCheckKeployFolderPermissionsSkipsSymlinks(t *testing.T) {
 	if err := os.WriteFile(outside, []byte("secret"), 0o000); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chown(outside, nobody, nobody); err != nil {
+	if err := os.Chown(outside, sec12Nobody, sec12Nobody); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(keployPath, "link-out")
 	if err := os.Symlink(outside, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Lchown(link, nobody, nobody); err != nil {
+	if err := os.Lchown(link, sec12Nobody, sec12Nobody); err != nil {
 		t.Skipf("cannot lchown the symlink to a foreign uid: %v", err)
 	}
 
-	// Drop to the unprivileged user the probe is meant to serve.
-	// Setgid first: after Setuid the egid can no longer be changed.
-	if err := syscall.Setgid(testUser); err != nil {
-		t.Fatalf("setgid: %v", err)
+	cmd := exec.Command(os.Args[0], "-test.run", "^TestCheckKeployFolderPermissionsSkipsSymlinks$", "-test.v")
+	cmd.Env = append(os.Environ(), sec12ChildEnv+"=1", sec12FixtureEnv+"="+root)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: sec12TestUser, Gid: sec12TestUser}}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("unprivileged assertion run failed: %v\n%s", err, out)
 	}
-	if err := syscall.Setuid(testUser); err != nil {
-		t.Fatalf("setuid: %v", err)
+}
+
+// sec12AssertProbeSkipsSymlink is the child-process phase: already
+// running as the unprivileged user (exec credential), fixtures at root.
+func sec12AssertProbeSkipsSymlink(t *testing.T, root string) {
+	t.Helper()
+	if root == "" {
+		t.Fatal("fixture dir env missing")
 	}
+	keployPath := filepath.Join(root, "keploy")
+	real := filepath.Join(keployPath, "real.txt")
+	link := filepath.Join(keployPath, "link-out")
 
 	permErrors, err := CheckKeployFolderPermissions(zap.NewNop(), keployPath)
 	if err != nil {
