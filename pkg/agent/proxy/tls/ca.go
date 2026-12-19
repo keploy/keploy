@@ -497,7 +497,12 @@ var (
 func setupJavaTrustStoreEnvAt(logger *zap.Logger, certPEM []byte, jksPath string) error {
 	b := loadSystemCABundleFn(logger)
 	systemBundle, srcPath := b.pem, b.source
-	merged := mergeCABundle(systemBundle, certPEM)
+	var merged []byte
+	if localJDK := loadLocalJDKCacertsPEM(); len(localJDK) > 0 {
+		merged = mergeCABundle(filterExternalTrustBundles(localJDK, systemBundle), certPEM)
+	} else {
+		merged = mergeCABundle(systemBundle, certPEM)
+	}
 
 	mergedPEM, err := os.CreateTemp("", "keploy-java-cas-*.pem")
 	if err != nil {
@@ -1107,29 +1112,25 @@ func setupSharedVolume(ctx context.Context, logger *zap.Logger, exportPath strin
 		return fmt.Errorf("failed to chmod export dir: %w", err)
 	}
 
-	// Load the trust roots the apps need besides keploy's CA: the operator's
-	// SSL_CERT_FILE / SSL_CERT_DIR, the OS bundle, or — on an image that ships
-	// none — the Mozilla roots built into keploy.
-	b := loadSystemCABundleFn(logger)
-	systemBundle, sourcePath := b.pem, b.source
+	// Load the trust roots the apps need besides keploy's CA: always load the
+	// agent's system/operator roots so public roots and operator-mounted
+	// SSL_CERT_FILE/SSL_CERT_DIR CAs survive even when an app image is not yet
+	// built locally (e.g. additive bind-mounted SSL_CERT_DIR), and merge any
+	// staged app bundles from EnvAppTLSDir on top.
+	appTLSDir := strings.TrimSpace(os.Getenv(EnvAppTLSDir))
+	appPEM := loadAppTrustBundle(logger, appTLSDir, AppCAPEMFile)
+	appJavaPEM := loadAppTrustBundle(logger, appTLSDir, AppJavaCAPEMFile)
+	appNodePEM := loadAppTrustBundle(logger, appTLSDir, AppNodeCAPEMFile)
 
-	// Build the merged PEM bundle that goes into <exportPath>/ca.crt.
-	//
-	// This is the file the k8s-proxy admission webhook wires into the app
-	// container via REQUESTS_CA_BUNDLE, SSL_CERT_FILE, CARGO_HTTP_CAINFO
-	// (which REPLACE their respective runtime's default trust store) and —
-	// with different routing — NODE_EXTRA_CA_CERTS (which is ADDED to
-	// Node.js's default trust store rather than replacing it; see the
-	// separate keploy-ca.crt write below for where Node is sent). So for
-	// the replacement-style consumers, writing only the Keploy MITM CA
-	// (the previous behaviour) makes every non-proxied HTTPS call
-	// (internal cluster services, public endpoints Keploy isn't proxying,
-	// DoH, ...) fail with CERTIFICATE_VERIFY_FAILED.
-	//
-	// Concatenating PEM blocks with a separating newline is the standard way
-	// to merge trust anchors — OpenSSL, BoringSSL, NSS, Go's crypto/x509,
-	// and every language runtime that honours these env vars parses
-	// multi-cert PEM bundles by walking successive BEGIN/END blocks.
+	agentSys := loadSystemCABundleFn(logger)
+	systemBundle, sourcePath := agentSys.pem, agentSys.source
+	if len(appPEM) > 0 {
+		systemBundle = filterExternalTrustBundles(appPEM, agentSys.pem)
+		sourcePath = filepath.Join(appTLSDir, AppCAPEMFile)
+		if agentSys.source != "" {
+			sourcePath += "+" + agentSys.source
+		}
+	}
 	merged := mergeCABundle(systemBundle, ca.certPEM)
 
 	crtPath := filepath.Join(exportPath, "ca.crt")
@@ -1137,15 +1138,21 @@ func setupSharedVolume(ctx context.Context, logger *zap.Logger, exportPath strin
 		return fmt.Errorf("failed to write ca.crt to shared volume: %w", err)
 	}
 
-	// Also write the Keploy MITM CA alone to keploy-ca.crt. This file is for
-	// consumers that ADD to the system trust store rather than REPLACE it —
-	// notably Node.js's NODE_EXTRA_CA_CERTS, which is merged with the default
-	// bundle at startup. Pointing NODE_EXTRA_CA_CERTS at the merged file
-	// would double-trust the system roots (harmless but wasteful); pointing
-	// it at keploy-ca.crt is the minimal correct input.
+	// Also write the Keploy MITM CA alone to keploy-ca.crt, and write
+	// node-extra-ca.crt (the app's NODE_EXTRA_CA_CERTS merged with Keploy's
+	// CA, or Keploy's CA alone when the app set none) for Node.js's additive
+	// NODE_EXTRA_CA_CERTS env var.
 	keployOnlyPath := filepath.Join(exportPath, "keploy-ca.crt")
 	if err := writePublicCertFileAtomically(keployOnlyPath, ca.certPEM); err != nil {
 		return fmt.Errorf("failed to write keploy-ca.crt to shared volume: %w", err)
+	}
+	nodeExtraData := ca.certPEM
+	if len(appNodePEM) > 0 {
+		nodeExtraData = mergeCABundle(appNodePEM, ca.certPEM)
+	}
+	nodeExtraPath := filepath.Join(exportPath, NodeExtraCAFile)
+	if err := writePublicCertFileAtomically(nodeExtraPath, nodeExtraData); err != nil {
+		return fmt.Errorf("failed to write %s to shared volume: %w", NodeExtraCAFile, err)
 	}
 
 	if len(systemBundle) > 0 {
@@ -1173,18 +1180,36 @@ func setupSharedVolume(ctx context.Context, logger *zap.Logger, exportPath strin
 		return err
 	}
 
-	// Generate Java Truststore from the MERGED bundle (system roots +
-	// Keploy MITM CA). Java's -Djavax.net.ssl.trustStore= REPLACES the
-	// default $JAVA_HOME/lib/security/cacerts keystore wholesale, so
-	// building the JKS from the Keploy CA alone would leave Java apps
-	// unable to validate any non-Keploy-proxied HTTPS (AWS STS,
-	// Snowflake, Maven Central, …). generateTrustStore iterates every
-	// CERTIFICATE PEM block in crtPath and adds each as a trusted entry
-	// — the Keploy root keeps its stable "keploy-root" alias, every
-	// system root gets a "system-<sha>" alias so the bundle survives
-	// rebuilds deterministically.
+	// Generate Java Truststore from the app's Java roots (when staged from
+	// the app container's cacerts or -Djavax.net.ssl.trustStore) merged with
+	// Keploy's MITM CA, falling back to crtPath (app PEM roots or agent system
+	// roots + Keploy's CA). Java's -Djavax.net.ssl.trustStore= REPLACES the
+	// default $JAVA_HOME/lib/security/cacerts keystore wholesale, so keeping
+	// the app's own Java trust store ensures private/corporate CAs imported
+	// into the app image remain trusted alongside Keploy's CA.
 	jksPath := filepath.Join(exportPath, "truststore.jks")
-	if err := generateTrustStore(crtPath, jksPath, ca.der); err != nil {
+	javaPEMSource := crtPath
+	if len(appJavaPEM) > 0 {
+		javaMerged := mergeCABundle(filterExternalTrustBundles(appJavaPEM, agentSys.pem), ca.certPEM)
+		tmpJavaPEM, err := os.CreateTemp(exportPath, ".keploy-java-ca-*.pem")
+		if err != nil {
+			logger.Error("Failed to create temp Java CA bundle", zap.Error(err))
+			return err
+		}
+		tmpJavaPath := tmpJavaPEM.Name()
+		defer func() { _ = os.Remove(tmpJavaPath) }()
+		if _, err := tmpJavaPEM.Write(javaMerged); err != nil {
+			_ = tmpJavaPEM.Close()
+			logger.Error("Failed to write temp Java CA bundle", zap.Error(err))
+			return err
+		}
+		if err := tmpJavaPEM.Close(); err != nil {
+			logger.Error("Failed to close temp Java CA bundle", zap.Error(err))
+			return err
+		}
+		javaPEMSource = tmpJavaPath
+	}
+	if err := generateTrustStore(javaPEMSource, jksPath, ca.der); err != nil {
 		logger.Error("Failed to generate Java truststore", zap.Error(err))
 		return err
 	}

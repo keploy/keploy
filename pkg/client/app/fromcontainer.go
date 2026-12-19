@@ -99,7 +99,7 @@ func (a *App) SetupFromContainer(ctx context.Context) error {
 	a.sourceTTY = src.Config.Tty
 	a.container = a.sourceContainer + replacementSuffix
 
-	cfg, hostCfg := replicaConfig(src, a.keployContainer)
+	cfg, hostCfg := replicaConfigWithOptions(src, a.keployContainer, a.opts.SkipTLSTrustEnv || a.opts.GlobalPassthrough)
 
 	// A replacement left behind by a previous run holds the name.
 	if err := a.removeStaleReplacement(ctx); err != nil {
@@ -137,6 +137,10 @@ func (a *App) SetupFromContainer(ctx context.Context) error {
 // the daemon then copies its own Domainname over anyway. Everything else is
 // carried.
 func replicaConfig(src container.InspectResponse, agentContainer string) (*container.Config, *container.HostConfig) {
+	return replicaConfigWithOptions(src, agentContainer, false)
+}
+
+func replicaConfigWithOptions(src container.InspectResponse, agentContainer string, skipTLSTrust bool) (*container.Config, *container.HostConfig) {
 	cfg := *src.Config
 
 	// Hostname is rejected outright under a shared network namespace; Domainname
@@ -171,7 +175,9 @@ func replicaConfig(src container.InspectResponse, agentContainer string) (*conta
 	if src.Image != "" {
 		cfg.Image = src.Image
 	}
-	cfg.Env = withTLSEnv(cfg.Env)
+	if !skipTLSTrust {
+		cfg.Env = withTLSEnv(cfg.Env)
+	}
 
 	hostCfg := *src.HostConfig
 	hostCfg.PidMode = container.PidMode("container:" + agentContainer)
@@ -334,7 +340,7 @@ func nonNetSysctls(in map[string]string) map[string]string {
 func withTLSEnv(env []string) []string {
 	certPath := docker.KeployTLSMountPath + "/ca.crt"
 	want := [][2]string{
-		{"NODE_EXTRA_CA_CERTS", certPath},
+		{"NODE_EXTRA_CA_CERTS", docker.KeployTLSMountPath + "/keploy-ca.crt"},
 		{"REQUESTS_CA_BUNDLE", certPath},
 		{"SSL_CERT_FILE", certPath},
 		{"CARGO_HTTP_CAINFO", certPath},
