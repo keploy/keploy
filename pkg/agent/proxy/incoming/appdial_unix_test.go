@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"runtime"
 	"strconv"
 	"strings"
@@ -77,7 +78,7 @@ func TestARefusedCallWhoseClientHasGoneDoesNotWait(t *testing.T) {
 			t.Fatal("precondition: the client's close never reached its socket")
 		}
 	}
-	if _, err := pm.dialApp(context.Background(), addr, proxied); !errors.Is(err, errClientLeft) {
+	if _, _, err := pm.dialApp(context.Background(), addr, proxied); !errors.Is(err, errClientLeft) {
 		t.Fatalf("a refused call whose client had gone: %v, want errClientLeft", err)
 	}
 	if _, waits := waitersAt(pm, addr); waits != 0 {
@@ -445,7 +446,7 @@ func TestTheLastCallToLeaveItsWaitReturnsOnlyOnceThePollDialsNoMore(t *testing.T
 			caller := make(chan string, 1) // the call's goroutine, as its stack names it
 			go func() {
 				caller <- thisGoroutine()
-				c, err := pm.dialApp(ctx, addr, nil)
+				c, _, err := pm.dialApp(ctx, addr, nil)
 				ch <- dialed{c, err}
 			}()
 			g := <-caller
@@ -565,7 +566,7 @@ func TestAConnectionHandedToACallThatHasEndedIsClosed(t *testing.T) {
 	w := &appWaiter{done: make(chan struct{})}
 	wait.callers[w] = struct{}{}
 	pm.waitsMu.Lock()
-	endWaiterLocked(wait, w, conn, addr, nil)
+	endWaiterLocked(wait, w, conn, netip.AddrPort{}, addr, nil)
 	pm.waitsMu.Unlock()
 
 	pm.leaveWait(wait, w)
