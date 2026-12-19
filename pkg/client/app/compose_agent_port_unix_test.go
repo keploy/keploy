@@ -372,6 +372,12 @@ func TestSetupComposeWrapperPassesComposeFileOnlyToChildProcess(t *testing.T) {
 	wantGenerated, err := filepath.Abs("docker-compose-tmp.yaml")
 	require.NoError(t, err)
 	require.Equal(t, wantGenerated, runSet(16789, out1), "test set 1 child must see keploy's generated COMPOSE_FILE")
-	require.Equal(t, wantGenerated, runSet(16792, out2), "test set 2 child must see keploy's generated COMPOSE_FILE")
+	// The first set's claimed temp file still exists in this process,
+	// so the second set claims a run-unique sibling instead of
+	// rewriting the first set's file.
+	secondGenerated := runSet(16792, out2)
+	require.NotEqual(t, wantGenerated, secondGenerated, "test set 2 must not reuse test set 1's claimed compose file")
+	require.True(t, strings.HasPrefix(filepath.Base(secondGenerated), "docker-compose-tmp-"), "test set 2 COMPOSE_FILE = %q, want a unique docker-compose-tmp sibling", secondGenerated)
+	require.FileExists(t, secondGenerated)
 	require.Equal(t, userCompose, os.Getenv("COMPOSE_FILE"), "keploy's process env must keep user COMPOSE_FILE")
 }

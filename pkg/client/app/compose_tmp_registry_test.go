@@ -3,6 +3,7 @@ package app
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"go.uber.org/zap"
@@ -29,8 +30,8 @@ func TestCreatedComposeTmpsRegistry(t *testing.T) {
 	writeRegistryFile(t, companion, "services: companion\n")
 
 	before := len(CreatedComposeTmps())
-	registerComposeTmp(ours)
-	registerComposeTmp(companion)
+	registerComposeTmp(ours, []byte("services: ours\n"))
+	registerComposeTmp(companion, []byte("services: companion\n"))
 
 	got := CreatedComposeTmps()
 	if len(got) != before+2 {
@@ -56,5 +57,31 @@ func TestCreatedComposeTmpsRegistry(t *testing.T) {
 	}
 	if _, err := os.Stat(companion); !os.IsNotExist(err) {
 		t.Fatalf("cleanup left our untouched companion file (stat err = %v)", err)
+	}
+}
+
+// Claiming is exclusive: the canonical name when free (the common
+// single-run case, which existing command shapes rely on), a
+// run-unique sibling when another run already holds it — never the
+// same path twice.
+func TestClaimComposeTmpPathExclusive(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Join(dir, "docker-compose-tmp.yaml")
+
+	first := claimComposeTmpPath(base)
+	if first != base {
+		t.Fatalf("first claim = %q, want the free canonical %q", first, base)
+	}
+	second := claimComposeTmpPath(base)
+	if second == base {
+		t.Fatalf("second claim returned the held canonical path %q", second)
+	}
+	if !strings.HasPrefix(filepath.Base(second), "docker-compose-tmp-") || !strings.HasSuffix(second, ".yaml") {
+		t.Fatalf("unique claim = %q, want a docker-compose-tmp-<suffix>.yaml sibling", second)
+	}
+	for _, p := range []string{first, second} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("claimed path %s not created: %v", p, err)
+		}
 	}
 }

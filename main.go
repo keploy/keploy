@@ -86,10 +86,17 @@ var newLogger = runLogger
 // runLogger is log.New, less the log file for a run whose stdout is a document
 // (provider.WantsMachineOutput: --json, `report --format json`): such a run
 // names no log, so it creates none, and one killed before its flags are
-// checked leaves nothing in the temp directory.
+// checked leaves nothing in the temp directory. Its console sink moves
+// to stderr here, at logger creation, not only when ValidateFlags later
+// redirects again: startup code below (HEAP_PROFILE, GOMEMLIMIT_MB,
+// pprof) logs before cobra parses anything, and one such line on stdout
+// corrupts the document (config schema JSON included).
 func runLogger() (*zap.Logger, *os.File, error) {
 	if provider.WantsMachineOutput(os.Args) {
-		logger, err := log.NewWithoutFile()
+		if _, err := log.NewWithoutFile(); err != nil {
+			return nil, nil, err
+		}
+		logger, err := log.RedirectToStderr()
 		return logger, nil, err
 	}
 	return log.New()
@@ -175,21 +182,13 @@ func start(ctx context.Context) {
 	// This makes Go's GC more aggressive when approaching the limit,
 	// reducing peak memory during load without affecting normal operation.
 	if memLimitMB := os.Getenv("GOMEMLIMIT_MB"); memLimitMB != "" {
-		// A machine-output run's stdout is a document (config
-		// schema JSON, report JSON): the console logger would
-		// corrupt it with these lines, so they only log otherwise.
-		machineOutput := provider.WantsMachineOutput(os.Args)
 		mb, err := strconv.ParseInt(memLimitMB, 10, 64)
 		if err != nil || mb <= 0 {
-			if !machineOutput {
-				logger.Info("invalid GOMEMLIMIT_MB value, ignoring; expected a positive integer (e.g. GOMEMLIMIT_MB=150)",
-					zap.String("value", memLimitMB))
-			}
+			logger.Info("invalid GOMEMLIMIT_MB value, ignoring; expected a positive integer (e.g. GOMEMLIMIT_MB=150)",
+				zap.String("value", memLimitMB))
 		} else {
 			debug.SetMemoryLimit(mb * 1024 * 1024)
-			if !machineOutput {
-				logger.Info("GOMEMLIMIT set", zap.Int64("MB", mb))
-			}
+			logger.Info("GOMEMLIMIT set", zap.Int64("MB", mb))
 		}
 	}
 

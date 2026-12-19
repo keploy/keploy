@@ -17,9 +17,9 @@ import (
 // keploy on PATH may predate the struct change, and a shell
 // redirect truncates the tracked file before the command runs):
 //
-//	go build -tags=viper_bind_struct -o /tmp/keploy . && \
-//	  /tmp/keploy config schema > /tmp/schema.json && \
-//	  mv /tmp/schema.json config/keploy.schema.json
+//	tmp=$(mktemp -d) && go build -tags=viper_bind_struct -o $tmp/keploy . && \
+//	  $tmp/keploy config schema > $tmp/schema.json && \
+//	  mv $tmp/schema.json config/keploy.schema.json
 func TestCommittedSchemaMatchesGenerator(t *testing.T) {
 	want, err := GenerateSchema()
 	require.NoError(t, err)
@@ -309,6 +309,49 @@ func TestValidateConfigFile(t *testing.T) {
 	// exact integers.
 	t.Run("exact MinInt64 float duration passes", func(t *testing.T) {
 		p := write(t, "test:\n  healthPollTimeout: -9223372036854775808.0\n")
+		assert.NoError(t, ValidateConfigFile(p))
+	})
+
+	// A key written once as an anchored scalar and once as its
+	// alias resolves to the same key twice; the decoder's own
+	// duplicate check (kind + written value) misses the pair.
+	t.Run("alias-written duplicate key fails", func(t *testing.T) {
+		p := write(t, "test:\n  replaceWith:\n    global:\n      port:\n        &k 8080: 8081\n        *k: 8082\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "duplicate")
+	})
+
+	// Float precision is judged at the destination it feeds: the
+	// same rounding spelling the integer check rejects for a port
+	// is exactly what the runtime accepts for a float64 field.
+	t.Run("rounding spelling at float destination passes", func(t *testing.T) {
+		p := write(t, "mock:\n  minCoverage: 99.999999999999999\n")
+		assert.NoError(t, ValidateConfigFile(p))
+	})
+
+	// Anchored at a float destination (skipped there), the same
+	// scalar aliased into an integer field is judged there.
+	t.Run("alias into integer destination still fails precision", func(t *testing.T) {
+		p := write(t, "mock:\n  minCoverage: &mc 99.999999999999999\nincomingProxyPort: *mc\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "incomingProxyPort")
+	})
+
+	// Exponent extremes must not overflow the shift arithmetic
+	// into a bogus slice index: a nonzero value underflowing to
+	// float64 zero is a precision failure, an all-zero mantissa
+	// is exact zero.
+	t.Run("underflowing exponent fails precision instead of panicking", func(t *testing.T) {
+		p := write(t, "incomingProxyPort: 1e-999999999999999999\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "incomingProxyPort")
+	})
+
+	t.Run("zero mantissa with huge exponent is exact zero", func(t *testing.T) {
+		p := write(t, "incomingProxyPort: 0e999999999999999999\n")
 		assert.NoError(t, ValidateConfigFile(p))
 	})
 }

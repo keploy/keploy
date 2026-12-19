@@ -61,7 +61,7 @@ regenerate with a binary built from the changed checkout (the
 redirect would truncate the tracked file before running):
 
 ```bash
-go build -tags=viper_bind_struct -o /tmp/keploy . && /tmp/keploy config schema > /tmp/schema.json && mv /tmp/schema.json config/keploy.schema.json
+tmp=$(mktemp -d) && go build -tags=viper_bind_struct -o $tmp/keploy . && $tmp/keploy config schema > $tmp/schema.json && mv $tmp/schema.json config/keploy.schema.json
 ```
 
 `TestCommittedSchemaMatchesGenerator` (in `config/schema_test.go`)

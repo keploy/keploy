@@ -73,7 +73,7 @@ func ValidateConfigFile(path string) error {
 	if err := checkDuplicateKeys(node, "", &mappingBudget); err != nil {
 		return fmt.Errorf("invalid %s: %w", path, err)
 	}
-	if err := checkFloatPrecision(node, ""); err != nil {
+	if err := checkFloatPrecision(node, reflect.TypeOf(Config{}), "", map[*yaml.Node]struct{}{}); err != nil {
 		return fmt.Errorf("invalid %s: %w", path, err)
 	}
 	var instance any
@@ -189,15 +189,23 @@ func checkDuplicateKeys(n *yaml.Node, path string, budget *int) error {
 				return fmt.Errorf("%s: too many mapping entries (over %d); refusing to decode further", path, maxValidateMappingEntries)
 			}
 			kn, vn := n.Content[i], n.Content[i+1]
-			if kn.Tag != "!!merge" && kn.Kind == yaml.ScalarNode {
-				// Only scalar keys are decoded for resolution:
-				// decoding a mapping/sequence key subtree here
-				// is the quadratic work the budget refuses, and
-				// complex keys cannot stringify anyway. Their
-				// pairs are still budget-counted by the
-				// recursion below.
+			// Only scalar keys are decoded for resolution:
+			// decoding a mapping/sequence key subtree here
+			// is the quadratic work the budget refuses, and
+			// complex keys cannot stringify anyway. Their
+			// pairs are still budget-counted by the
+			// recursion below. An alias key resolves to its
+			// scalar target for comparison — the pinned
+			// decoder's own duplicate check compares kind and
+			// written value, so it misses an anchored scalar
+			// re-used as a key beside its alias.
+			effKey := kn
+			if kn.Kind == yaml.AliasNode && kn.Alias != nil {
+				effKey = kn.Alias
+			}
+			if kn.Tag != "!!merge" && effKey.Kind == yaml.ScalarNode {
 				var kv any
-				if err := kn.Decode(&kv); err == nil {
+				if err := effKey.Decode(&kv); err == nil {
 					if ks, serr := stringifyYAMLKey(kv); serr == nil {
 						if first, dup := seen[ks]; dup {
 							return fmt.Errorf("%s: duplicate key %q (lines %d and %d)", path, ks, first, kn.Line)
@@ -228,14 +236,27 @@ func checkDuplicateKeys(n *yaml.Node, path string, budget *int) error {
 	return nil
 }
 
+// keyString renders a mapping key for diagnostic paths. Only
+// scalar keys (including aliases to scalars) are decoded —
+// decoding a complex key here, before the instance decode, would
+// expand its subtree through the decoder's quadratic duplicate
+// check repeatedly and defeat the mapping-entry budget. Complex
+// keys get a fixed label instead; paths are diagnostics, not data.
 func keyString(n *yaml.Node) string {
+	eff := n
+	if n.Kind == yaml.AliasNode && n.Alias != nil {
+		eff = n.Alias
+	}
+	if eff.Kind != yaml.ScalarNode {
+		return "<complex key>"
+	}
 	var kv any
-	if err := n.Decode(&kv); err == nil {
+	if err := eff.Decode(&kv); err == nil {
 		if ks, err := stringifyYAMLKey(kv); err == nil {
 			return ks
 		}
 	}
-	return n.Value
+	return eff.Value
 }
 
 func joinPath(path, key string) string {
@@ -246,35 +267,59 @@ func joinPath(path, key string) string {
 }
 
 // checkFloatPrecision rejects float spellings that YAML decoding
-// rounds to a DIFFERENT integer: 65535.000000000001 decodes to the
-// float64 65535, which then passes integer bounds it should fail.
-// The written scalar text is compared EXACTLY (string arithmetic
-// in exactDecimalInteger — any fixed-precision big.Float rounds
-// the long-fraction spellings this check exists for) against its
-// float64 rounding; non-integral floats (80.5, 0.1) are untouched.
-// Anchored/merged scalars are checked where they are written,
-// which rejects the file regardless of destination.
-func checkFloatPrecision(n *yaml.Node, path string) error {
+// rounds to a DIFFERENT integer at integer destinations:
+// 65535.000000000001 decodes to the float64 65535, which then
+// passes integer bounds it should fail. At float destinations the
+// same rounding is exactly what the runtime accepts
+// (mock.minCoverage: 99.999999999999999 rounds to 100 and loads
+// fine), so those are untouched. The written scalar text is
+// compared EXACTLY (string arithmetic in exactDecimalInteger —
+// any fixed-precision big.Float rounds the long-fraction
+// spellings this check exists for) against its float64 rounding;
+// non-integral floats (80.5, 0.1) are untouched. The walk carries
+// destination types alongside nodes — struct fields by YAML name,
+// map/slice elements by element type, aliases resolved to their
+// target (cycle-guarded), merge keys recursed with the enclosing
+// type — so a spelling is judged at the destination it actually
+// feeds, however it is supplied. Unknown destinations keep the
+// strict check.
+func checkFloatPrecision(n *yaml.Node, t reflect.Type, path string, resolving map[*yaml.Node]struct{}) error {
 	switch n.Kind {
 	case yaml.DocumentNode:
 		for _, c := range n.Content {
-			if err := checkFloatPrecision(c, path); err != nil {
+			if err := checkFloatPrecision(c, t, path, resolving); err != nil {
 				return err
 			}
 		}
+	case yaml.AliasNode:
+		target := n.Alias
+		if target == nil {
+			return nil
+		}
+		if _, seen := resolving[target]; seen {
+			return nil // recursive alias: the instance walks error on the cycle later
+		}
+		resolving[target] = struct{}{}
+		defer delete(resolving, target)
+		return checkFloatPrecision(target, t, path, resolving)
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(n.Content); i += 2 {
-			if err := checkFloatPrecision(n.Content[i+1], joinPath(path, keyString(n.Content[i]))); err != nil {
+			kn, vn := n.Content[i], n.Content[i+1]
+			if err := checkFloatPrecision(vn, precisionChildType(t, kn), joinPath(path, keyString(kn)), resolving); err != nil {
 				return err
 			}
 		}
 	case yaml.SequenceNode:
+		elem := precisionElemType(t)
 		for i, c := range n.Content {
-			if err := checkFloatPrecision(c, fmt.Sprintf("%s/%d", path, i)); err != nil {
+			if err := checkFloatPrecision(c, elem, fmt.Sprintf("%s/%d", path, i), resolving); err != nil {
 				return err
 			}
 		}
 	case yaml.ScalarNode:
+		if !integerDestination(t) {
+			return nil
+		}
 		if n.Tag != "!!float" {
 			return nil
 		}
@@ -295,6 +340,68 @@ func checkFloatPrecision(n *yaml.Node, path string) error {
 		}
 	}
 	return nil
+}
+
+// precisionChildType resolves the destination type of a mapping
+// value for checkFloatPrecision: struct fields by YAML name (the
+// same index canonicalizeKeys uses), map elements by element
+// type, merge-key values by the enclosing type (merged fields
+// belong to it). Nil means unknown — the strict check applies.
+func precisionChildType(t reflect.Type, kn *yaml.Node) reflect.Type {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil {
+		return nil
+	}
+	if kn.Tag == "!!merge" {
+		return t
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		if f, ok := structFieldIndex(t)[strings.ToLower(keyString(kn))]; ok {
+			return f.typ
+		}
+		return nil
+	case reflect.Map:
+		return t.Elem()
+	}
+	return nil
+}
+
+// precisionElemType is the element type a sequence feeds at
+// checkFloatPrecision, or nil (strict) for non-sequence types.
+func precisionElemType(t reflect.Type) reflect.Type {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil {
+		return nil
+	}
+	if t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
+		return t.Elem()
+	}
+	return nil
+}
+
+// integerDestination reports whether a float spelling at t feeds
+// an integer destination (including time.Duration, an int64): the
+// only destinations where float64 rounding can smuggle a value
+// past bounds. Float destinations accept the rounded value at
+// runtime, so they are exempt; unknown destinations (nil) keep
+// the strict check.
+func integerDestination(t reflect.Type) bool {
+	if t == nil || t == durationType {
+		return true
+	}
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.Float32, reflect.Float64:
+		return false
+	}
+	return true
 }
 
 // floatIntegralString renders an integral float64's exact integer
@@ -342,6 +449,26 @@ func exactDecimalInteger(text string) (intStr string, integral, ok bool) {
 		if r < '0' || r > '9' {
 			return "", false, false
 		}
+	}
+	// Bound the exponent before any shift arithmetic: Atoi accepts
+	// the full int range, and at the MinInt edge both
+	// `exp - len(fracPart)` (underflow) and negating the shift
+	// would overflow into a bogus slice index. Mantissa lengths
+	// here are bounded by the input length, so an exponent past
+	// 1<<62 can only mean: all-zero mantissa (exact zero), a value
+	// far beyond any finite float64 integer (overflow marker), or
+	// a nonzero fraction far below 1 (non-integral).
+	if exp > (1 << 62) {
+		if strings.Trim(digits, "0") == "" {
+			return "0", true, true
+		}
+		return "overflow", true, true
+	}
+	if exp < -(1 << 62) {
+		if strings.Trim(digits, "0") == "" {
+			return "0", true, true
+		}
+		return "", false, true
 	}
 	shift := exp - len(fracPart)
 	if shift >= 0 {
