@@ -75,7 +75,7 @@ func setVersion() {
 		version = utils.DevVersion
 	}
 	utils.Version = version
-	utils.VersionIdentifier = "version"
+	utils.VersionIdentifier = "Version"
 }
 
 // newLogger is runLogger; a test swaps in one that fails. log.New itself does
