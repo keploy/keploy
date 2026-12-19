@@ -330,6 +330,12 @@ type HTTPResp struct {
 	// it as they came, never split into frames (streamChunksForYAML).
 	bodyOnWire bool
 
+	// bodyCache is the flat body derived from StreamBody, shared by copies
+	// of this response: HTTPResp is copied by value, so a cache field of
+	// its own would not be seen by them (http_body_source.go). Not
+	// serialised.
+	bodyCache *respBodyCache
+
 	// Marks: when each part of a mock's answer reached the application
 	// (HTTPAnswerMarks). Replay writes each part at its recorded place. Nil
 	// in a recording older than the marks, whose answer is written at once.
@@ -610,6 +616,7 @@ func (h *HTTPResp) UnmarshalBSON(data []byte) error {
 	// Body beside StreamBody) reads the frames as the source, even if Body is
 	// stale; a recording with only Body keeps it.
 	if len(raw.StreamBody) > 0 && !raw.BodyUndecoded {
+		h.bodyCache = &respBodyCache{}
 		h.Body = h.bodyFromFrames()
 	}
 	if h.Marks, err = raw.Marks.marks(); err != nil {

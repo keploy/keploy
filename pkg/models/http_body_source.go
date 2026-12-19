@@ -1,6 +1,9 @@
 package models
 
-import "time"
+import (
+	"sync/atomic"
+	"time"
+)
 
 // A response's body has one source: its stream frames (StreamBody) when it
 // has them, since only they keep each piece's time and boundaries, and the
@@ -9,18 +12,92 @@ import "time"
 // through BodyText (or EffectiveBody), and edits through SetBody, VisitBody or
 // TransformBody so both forms stay in step.
 
+// respBodyCache is the flat body derived from a response's stream frames. A
+// response is copied by value everywhere it goes (a mock's spec holds one, a
+// matcher reads a copy), so the cache sits behind a pointer its copies share:
+// one derivation serves them all. A copy that mutates its frames gives itself
+// a fresh cache (resetBodyCache), so copies still holding the old frames keep
+// the body that matches them.
+type respBodyCache struct {
+	derived atomic.Pointer[derivedBody]
+}
+
+// derivedBody is one derivation: the body, and what it was derived from (the
+// number of frames and the content type that reads them). They are kept
+// together, behind one pointer, so a reader sees a whole entry however many
+// copies derive at once.
+type derivedBody struct {
+	body        string
+	contentType string
+	frames      int
+}
+
+// get is the body derived from h, from c, if c holds one derived from h's
+// frames and content type. A nil c holds none.
+func (c *respBodyCache) get(h HTTPResp) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	d := c.derived.Load()
+	if d == nil || d.frames != len(h.StreamBody) || d.contentType != getHeaderValueCaseInsensitiveModel(h.Header, "Content-Type") {
+		return "", false
+	}
+	return d.body, true
+}
+
+// put records body as the derivation of h's frames and content type. A nil c
+// records nothing.
+func (c *respBodyCache) put(h HTTPResp, body string) {
+	if c == nil {
+		return
+	}
+	c.derived.Store(&derivedBody{
+		body:        body,
+		contentType: getHeaderValueCaseInsensitiveModel(h.Header, "Content-Type"),
+		frames:      len(h.StreamBody),
+	})
+}
+
+// clone is c's own copy: no pointer shared with it.
+func (c *respBodyCache) clone() *respBodyCache {
+	if c == nil {
+		return nil
+	}
+	out := &respBodyCache{}
+	if d := c.derived.Load(); d != nil {
+		dd := *d
+		out.derived.Store(&dd)
+	}
+	return out
+}
+
+// resetBodyCache gives h a fresh cache when it has one, or frames to cache: a
+// copy that still holds the old cache keeps the body derived from the frames
+// it holds. Call it after mutating h's frames, before deriving them again.
+func (h *HTTPResp) resetBodyCache() {
+	if h.bodyCache != nil || len(h.StreamBody) > 0 {
+		h.bodyCache = &respBodyCache{}
+	}
+}
+
 // HasFrames reports whether h's body is held as stream frames.
 func (h HTTPResp) HasFrames() bool {
 	return len(h.StreamBody) > 0
 }
 
 // bodyFromFrames reconstructs h.Body from its frames. It returns h.Body when
-// h has no frames.
+// h has no frames. A derivation is cached on the response's shared cache, so
+// reading the same response's body again costs a load.
 func (h HTTPResp) bodyFromFrames() string {
 	if len(h.StreamBody) == 0 {
 		return h.Body
 	}
-	return streamChunksToLegacyBody(h.StreamBody, detectStreamBodyKind(h.Header))
+	if body, ok := h.bodyCache.get(h); ok {
+		return body
+	}
+	body := streamChunksToLegacyBody(h.StreamBody, detectStreamBodyKind(h.Header))
+	h.bodyCache.put(h, body)
+	return body
 }
 
 // storedBody is the body written outside YAML: h.Body, or the flat form of
@@ -51,6 +128,7 @@ func (h *HTTPResp) SyncBody() {
 	if h.BodyUndecoded || len(h.StreamBody) == 0 {
 		return
 	}
+	h.resetBodyCache()
 	h.Body = h.bodyFromFrames()
 }
 
@@ -67,6 +145,7 @@ func (h *HTTPResp) SetBody(body string) {
 		return
 	}
 	h.StreamBody = h.reframeBody(body)
+	h.resetBodyCache()
 	h.Body = h.bodyFromFrames()
 }
 
@@ -137,11 +216,21 @@ func (h *HTTPResp) VisitBody(visit func(string) string) {
 		return
 	}
 	if len(h.StreamBody) > 0 {
-		for i := range h.StreamBody {
-			for j := range h.StreamBody[i].Data {
-				h.StreamBody[i].Data[j].Value = visit(h.StreamBody[i].Data[j].Value)
+		// On a copy of the frames: a copy of h still holds the old ones (and
+		// the body derived from them), as after SetBody.
+		frames := make([]HTTPStreamChunk, len(h.StreamBody))
+		for i, chunk := range h.StreamBody {
+			frames[i].TS = chunk.TS
+			if len(chunk.Data) == 0 {
+				continue
+			}
+			frames[i].Data = make([]HTTPStreamDataField, len(chunk.Data))
+			for j, field := range chunk.Data {
+				frames[i].Data[j] = HTTPStreamDataField{Key: field.Key, Value: visit(field.Value)}
 			}
 		}
+		h.StreamBody = frames
+		h.resetBodyCache()
 		h.Body = h.bodyFromFrames()
 		return
 	}

@@ -187,3 +187,105 @@ func TestCloneOwnsItsFrames(t *testing.T) {
 	assert.Equal(t, `{"n":1}`, resp.StreamBody[0].Data[0].Value)
 	assert.Equal(t, "changed", c.StreamBody[0].Data[0].Value)
 }
+
+// yamlRoundTrip is resp as a recording stores it and reads it back: with the
+// flat body derived from its frames, and a cache of that derivation.
+func yamlRoundTrip(t *testing.T, resp HTTPResp) HTTPResp {
+	t.Helper()
+	out, err := yamlLib.Marshal(resp)
+	require.NoError(t, err)
+	var back HTTPResp
+	require.NoError(t, yamlLib.Unmarshal(out, &back))
+	return back
+}
+
+// Repeated reads of a streamed response's body return the one derivation,
+// shared by every copy of it, instead of building it again.
+func TestBodyTextDerivesOnceAndSharesIt(t *testing.T) {
+	resp := yamlRoundTrip(t, framesOnlyResp())
+	require.NotNil(t, resp.bodyCache)
+	first := resp.bodyCache.derived.Load()
+	require.NotNil(t, first, "the decode kept no cache of the body it derived")
+
+	assert.Equal(t, "{\"n\":1}\n{\"n\":2}", resp.BodyText())
+	assert.Same(t, first, resp.bodyCache.derived.Load(), "the read derived the body again")
+	assert.Equal(t, "{\"n\":1}\n{\"n\":2}", resp.BodyText())
+
+	copied := resp
+	assert.Equal(t, "{\"n\":1}\n{\"n\":2}", copied.BodyText())
+	assert.Same(t, first, copied.bodyCache.derived.Load(), "a copy did not share the derivation")
+}
+
+// A literal response has no cache to fill: BodyText is a value receiver, so it
+// cannot install one on the caller's copy. It still reads the frames.
+func TestBodyTextOfALiteralResponse(t *testing.T) {
+	resp := framesOnlyResp()
+	assert.Nil(t, resp.bodyCache)
+	assert.Equal(t, "{\"n\":1}\n{\"n\":2}", resp.BodyText())
+	assert.Nil(t, resp.bodyCache)
+}
+
+// A mutation of the body's source gives the mutated response a cache of its
+// own: the entry it held is left to the copies that still hold the old frames,
+// and the next read derives the new body.
+func TestBodyMutationReplacesTheCache(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*HTTPResp)
+		want   string
+	}{
+		{"SetBody", func(h *HTTPResp) { h.SetBody(`{"n":3}`) }, `{"n":3}`},
+		{"TransformBody", func(h *HTTPResp) {
+			h.TransformBody(func(s string) string { return strings.ReplaceAll(s, `"n":2`, `"n":20`) })
+		}, "{\"n\":1}\n{\"n\":20}"},
+		{"VisitBody", func(h *HTTPResp) {
+			h.VisitBody(func(s string) string { return strings.ReplaceAll(s, `"n":2`, `"n":21`) })
+		}, "{\"n\":1}\n{\"n\":21}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := yamlRoundTrip(t, framesOnlyResp())
+			before := resp
+			oldCache := resp.bodyCache
+			oldEntry := oldCache.derived.Load()
+			require.NotNil(t, oldEntry)
+
+			tc.mutate(&resp)
+			assert.NotSame(t, oldCache, resp.bodyCache)
+			assert.Equal(t, tc.want, resp.BodyText())
+
+			// The copy taken before the mutation still holds the old frames,
+			// and the entry derived from them.
+			assert.Equal(t, "{\"n\":1}\n{\"n\":2}", before.BodyText())
+			assert.Same(t, oldEntry, before.bodyCache.derived.Load())
+		})
+	}
+}
+
+// SyncBody re-derives the flat body from the frames as they are now: a body
+// set by hand is replaced, and the cache holds the frames' body again.
+func TestSyncBodyDerivesTheFramesAsTheyAre(t *testing.T) {
+	resp := yamlRoundTrip(t, framesOnlyResp())
+	resp.Body = "stale"
+	resp.SyncBody()
+	assert.Equal(t, "{\"n\":1}\n{\"n\":2}", resp.Body)
+	assert.Equal(t, "{\"n\":1}\n{\"n\":2}", resp.BodyText())
+}
+
+// Frames replaced outside the body methods are still caught: a derivation
+// says what it read, and a body of another length is derived again.
+func TestBodyTextNoticesAppendedFrames(t *testing.T) {
+	resp := yamlRoundTrip(t, framesOnlyResp())
+	assert.Equal(t, "{\"n\":1}\n{\"n\":2}", resp.BodyText())
+	resp.StreamBody = append(resp.StreamBody, HTTPStreamChunk{Data: []HTTPStreamDataField{{Key: "raw", Value: `{"n":3}`}}})
+	assert.Equal(t, "{\"n\":1}\n{\"n\":2}\n{\"n\":3}", resp.BodyText())
+}
+
+func TestCloneOwnsItsBodyCache(t *testing.T) {
+	resp := yamlRoundTrip(t, framesOnlyResp())
+	c := resp.Clone()
+	require.NotNil(t, c.bodyCache)
+	assert.NotSame(t, resp.bodyCache, c.bodyCache)
+	c.SetBody(`{"n":9}`)
+	assert.Equal(t, "{\"n\":1}\n{\"n\":2}", resp.BodyText())
+	assert.Equal(t, `{"n":9}`, c.BodyText())
+}

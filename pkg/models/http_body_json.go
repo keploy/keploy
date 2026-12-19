@@ -117,6 +117,7 @@ func (h *HTTPResp) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	h.StreamBody = nil
+	h.bodyCache = nil
 	return nil
 }
 

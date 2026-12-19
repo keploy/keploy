@@ -207,6 +207,13 @@ func (h *HTTPResp) UnmarshalYAML(node *yamlLib.Node) error {
 	}
 	h.Body = body
 	h.StreamBody = streamChunks
+	// The flat body is already the frames' (decodeStreamBody): keep it as
+	// their derivation, so the reads that follow do not make it again.
+	h.bodyCache = nil
+	if len(h.StreamBody) > 0 && !h.BodyUndecoded {
+		h.bodyCache = &respBodyCache{}
+		h.bodyCache.put(*h, h.Body)
+	}
 
 	return nil
 }
@@ -772,9 +779,9 @@ func normalizeModelLineEndings(value string) string {
 // getHeaderValueCaseInsensitiveModel looks up a header value by key, ignoring case.
 // Returns "" if the key is not found.
 func getHeaderValueCaseInsensitiveModel(headers map[string]string, key string) string {
-	key = strings.ToLower(strings.TrimSpace(key))
+	key = strings.TrimSpace(key)
 	for k, v := range headers {
-		if strings.ToLower(strings.TrimSpace(k)) == key {
+		if strings.EqualFold(strings.TrimSpace(k), key) {
 			return v
 		}
 	}
