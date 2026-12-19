@@ -80,6 +80,66 @@ func New(logger *zap.Logger, cfg *config.Config, reportDB ReportDB, testDB TestD
 	return r
 }
 
+type reportStreamer interface {
+	StreamReport(ctx context.Context, testRunID string, testSetID string, onTest func(*models.TestResult) error) (*models.TestReport, error)
+}
+
+// summaryTestResult retains only the lightweight per-test fields needed by
+// printSummary, dropping request/response/body diff payloads during streaming.
+func summaryTestResult(tc *models.TestResult) models.TestResult {
+	return models.TestResult{
+		TestCaseID: tc.TestCaseID,
+		Status:     tc.Status,
+		TimeTaken:  tc.TimeTaken,
+		SkipKind:   tc.SkipKind,
+		SkipReason: tc.SkipReason,
+		FailureInfo: models.FailureInfo{
+			Risk:     tc.FailureInfo.Risk,
+			Category: tc.FailureInfo.Category,
+		},
+		Result: models.Result{
+			DepResult: tc.Result.DepResult,
+		},
+	}
+}
+
+// collectSummaryReports loads test-set reports for --summary, streaming each
+// report when supported so request/response bodies are discarded per test.
+func (r *Report) collectSummaryReports(ctx context.Context, runID string, testSetIDs []string) (map[string]*models.TestReport, error) {
+	sr, canStream := r.reportDB.(reportStreamer)
+	if !canStream {
+		return r.collectReports(ctx, runID, testSetIDs)
+	}
+	res := make(map[string]*models.TestReport, len(testSetIDs))
+	for _, ts := range testSetIDs {
+		select {
+		case <-ctx.Done():
+			r.logger.Info("Report generation cancelled by user")
+			return nil, ctx.Err()
+		default:
+		}
+
+		clean := strings.TrimSuffix(ts, ReportSuffix)
+		var slim []models.TestResult
+		head, err := sr.StreamReport(ctx, runID, clean, func(tc *models.TestResult) error {
+			slim = append(slim, summaryTestResult(tc))
+			return nil
+		})
+		if err != nil {
+			r.logger.Error("failed to get report for test-set", zap.String("test_set_id", clean), zap.Error(err))
+			continue
+		}
+		if head != nil {
+			head.Tests = slim
+			res[clean] = head
+		}
+	}
+	if len(res) == 0 {
+		return nil, fmt.Errorf("no reports found for summary")
+	}
+	return res, nil
+}
+
 // collectReports loads whole test-set reports for summary.
 func (r *Report) collectReports(ctx context.Context, runID string, testSetIDs []string) (map[string]*models.TestReport, error) {
 	res := make(map[string]*models.TestReport, len(testSetIDs))
@@ -110,6 +170,11 @@ func (r *Report) collectReports(ctx context.Context, runID string, testSetIDs []
 
 // print only selected test-cases (failed => with diff, passed => compact notice)
 func (r *Report) printSpecificTestCases(ctx context.Context, runID string, testSetIDs []string, ids []string) error {
+	sr, canStream := r.reportDB.(reportStreamer)
+	idSet := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		idSet[strings.TrimSpace(id)] = struct{}{}
+	}
 	any := false
 	for _, ts := range testSetIDs {
 		// Check for context cancellation
@@ -121,14 +186,30 @@ func (r *Report) printSpecificTestCases(ctx context.Context, runID string, testS
 		}
 
 		clean := strings.TrimSuffix(ts, ReportSuffix)
-		rep, err := r.reportDB.GetReport(ctx, runID, clean)
-		if err != nil || rep == nil {
-			if err != nil {
-				r.logger.Error("failed to get report for test-set", zap.String("test_set_id", clean), zap.Error(err))
+		var sel []models.TestResult
+		if canStream {
+			head, err := sr.StreamReport(ctx, runID, clean, func(tc *models.TestResult) error {
+				if _, ok := idSet[tc.TestCaseID]; ok {
+					sel = append(sel, *tc)
+				}
+				return nil
+			})
+			if err != nil || head == nil {
+				if err != nil {
+					r.logger.Error("failed to get report for test-set", zap.String("test_set_id", clean), zap.Error(err))
+				}
+				continue
 			}
-			continue
+		} else {
+			rep, err := r.reportDB.GetReport(ctx, runID, clean)
+			if err != nil || rep == nil {
+				if err != nil {
+					r.logger.Error("failed to get report for test-set", zap.String("test_set_id", clean), zap.Error(err))
+				}
+				continue
+			}
+			sel = r.filterTestsByIDs(rep.Tests, ids)
 		}
-		sel := r.filterTestsByIDs(rep.Tests, ids)
 		if len(sel) == 0 {
 			continue
 		}
@@ -748,7 +829,7 @@ func (r *Report) GenerateReport(ctx context.Context) error {
 	}
 
 	if r.config.Report.Summary {
-		reports, err := r.collectReports(ctx, latestRunID, testSetIDs)
+		reports, err := r.collectSummaryReports(ctx, latestRunID, testSetIDs)
 		if err != nil {
 			return fmt.Errorf("failed to collect reports for summary: %w", err)
 		}
@@ -970,6 +1051,7 @@ func (r *Report) getLatestTestRunID(ctx context.Context) (string, error) {
 // collectFailedTests gathers all failed tests from the specified test sets
 func (r *Report) collectFailedTests(ctx context.Context, runID string, testSetIDs []string) ([]models.TestResult, error) {
 	var failedTests []models.TestResult
+	sr, canStream := r.reportDB.(reportStreamer)
 
 	for _, testSetID := range testSetIDs {
 		// Check for context cancellation
@@ -981,6 +1063,27 @@ func (r *Report) collectFailedTests(ctx context.Context, runID string, testSetID
 		}
 
 		cleanTestSetID := strings.TrimSuffix(testSetID, ReportSuffix)
+
+		if canStream {
+			var setFailed []models.TestResult
+			head, err := sr.StreamReport(ctx, runID, cleanTestSetID, func(tc *models.TestResult) error {
+				if shouldRenderDiff(*tc) {
+					setFailed = append(setFailed, *tc)
+				}
+				return nil
+			})
+			if err != nil {
+				r.logger.Error("failed to get test case results for test set",
+					zap.String("test_set_id", cleanTestSetID), zap.Error(err))
+				continue
+			}
+			if head == nil {
+				r.logger.Debug("no results found for test set", zap.String("test_set_id", cleanTestSetID))
+				continue
+			}
+			failedTests = append(failedTests, setFailed...)
+			continue
+		}
 
 		results, err := r.reportDB.GetReport(ctx, runID, cleanTestSetID)
 		if err != nil {
