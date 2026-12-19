@@ -555,7 +555,11 @@ func (b *bpRun) said(level zapcore.Level, msg string) []observer.LoggedEntry {
 func (b *bpRun) failureOf(name string) string {
 	b.report.mu.Lock()
 	defer b.report.mu.Unlock()
-	for _, r := range b.report.results {
+	rows := b.report.results
+	if len(rows) == 0 && b.report.report != nil {
+		rows = b.report.report.Tests
+	}
+	for _, r := range rows {
 		if r.TestCaseID == name && r.Status == models.TestStatusFailed {
 			return r.Res.Body
 		}
@@ -739,7 +743,7 @@ func TestBasePathRunItsUserStopsGoesNoFurther(t *testing.T) {
 				t.Fatalf("report: status %s, passed %d, failed %d; want USER_ABORT with %d passed and none failed",
 					rep.Status, rep.Success, rep.Failure, tc.wantPassed)
 			}
-			for _, res := range run.report.results {
+			for _, res := range rep.Tests {
 				if res.Status == models.TestStatusFailed {
 					t.Fatalf("%s is reported FAILED (%s); a test the stop cut short did not fail", res.TestCaseID, res.Res.Body)
 				}
