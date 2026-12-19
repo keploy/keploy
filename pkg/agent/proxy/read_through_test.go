@@ -765,3 +765,87 @@ func TestReadThroughMemo_EnforcesMaxBytesCapWithoutDroppingMocks(t *testing.T) {
 		}
 	}
 }
+
+// TestReadThroughStore_ConflictDetectionSurvivesEviction proves that a key's
+// response digest is retained (digest-only, outside the byte budget) after
+// byte-cap eviction: re-staging the same key with a different response is
+// still marked conflicted, while a same-digest restage stages normally.
+func TestReadThroughStore_ConflictDetectionSurvivesEviction(t *testing.T) {
+	const (
+		rtCount  = 6
+		bodySize = 7 << 20 // 6 x ~7 MiB > 32 MiB budget forces FIFO evictions
+	)
+	// One shared body keeps the test cheap: mocks differ by request path, so
+	// their canonical keys differ even though the response string is shared.
+	bigBody := strings.Repeat("x", bodySize)
+	base := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	logger := zap.NewNop()
+
+	var s readThroughStore
+	stage := func(mk *models.Mock) string {
+		t.Helper()
+		key, ok := models.ReadThroughKey(mk)
+		if !ok {
+			t.Fatalf("ReadThroughKey failed for %s", mk.Name)
+		}
+		s.upsertKeyWithDigest(mk, key, models.ReadThroughResponseDigest(mk), models.DefaultReadThroughMaxEntries, logger)
+		return key
+	}
+
+	rts := make([]*models.Mock, 0, rtCount)
+	keys := make([]string, 0, rtCount)
+	for i := 0; i < rtCount; i++ {
+		mk := rtTestHTTPMock("", fmt.Sprintf("/v1/evict/%d", i), bigBody, base.Add(time.Duration(i)*time.Millisecond))
+		rts = append(rts, mk)
+		keys = append(keys, stage(mk))
+	}
+
+	evicted := rtCount - len(s.order)
+	if evicted < 2 || len(s.evictedDigest) != evicted {
+		t.Fatalf("retained digests = %d, evicted mocks = %d; want >= 2 and equal", len(s.evictedDigest), evicted)
+	}
+	kDiff, kSame := keys[0], keys[1]
+	for _, k := range []string{kDiff, kSame} {
+		if _, live := s.byKey[k]; live {
+			t.Fatalf("key %s unexpectedly still live after byte-cap eviction", k)
+		}
+		if _, retained := s.evictedDigest[k]; !retained {
+			t.Fatalf("key %s has no retained digest after eviction", k)
+		}
+	}
+
+	// Re-staging an evicted key with a DIFFERENT response must fail closed,
+	// exactly as if the old entry were still resident.
+	diff := rtTestHTTPMock("", "/v1/evict/0", `{"v":"different"}`, base.Add(time.Second))
+	diffKey, ok := models.ReadThroughKey(diff)
+	if !ok || diffKey != kDiff {
+		t.Fatalf("different-response key = (%q, %v), want %q", diffKey, ok, kDiff)
+	}
+	if models.ReadThroughResponseDigest(diff) == models.ReadThroughResponseDigest(rts[0]) {
+		t.Fatal("test fixture: restaged response digest must differ")
+	}
+	stage(diff)
+	if _, poisoned := s.conflicted[kDiff]; !poisoned {
+		t.Fatal("restaged evicted key with a different response was not marked conflicted")
+	}
+	if _, live := s.byKey[kDiff]; live {
+		t.Fatal("conflicting evicted key was stored as a fresh entry")
+	}
+	if _, retained := s.evictedDigest[kDiff]; retained {
+		t.Fatal("conflicted key kept its retained digest")
+	}
+
+	// Re-staging the other evicted key with the SAME response is not a conflict.
+	stage(rts[1])
+	if _, poisoned := s.conflicted[kSame]; poisoned {
+		t.Fatal("same-digest restage after eviction was wrongly marked conflicted")
+	}
+	if got := s.byKey[kSame]; got != rts[1] {
+		t.Fatalf("same-digest restage = %v, want %s staged", got, rts[1].Name)
+	}
+
+	// The digest-only table stays bounded independently of the byte budget.
+	if len(s.evictedDigest) > maxReadThroughRetainedDigests {
+		t.Fatalf("retained digests = %d (> %d)", len(s.evictedDigest), maxReadThroughRetainedDigests)
+	}
+}
