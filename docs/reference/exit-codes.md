@@ -56,6 +56,12 @@ and failed", then read the run's report
 (`keploy/reports/test-run-*/`) to tell a failing suite from an
 infrastructure failure.
 
+Two read-only inspection commands follow the same rule without
+propagating any runner code: `keploy validate` exits `1` when any
+error-severity finding exists and `0` otherwise (warnings never
+fail it), and `keploy doctor` exits `1` only when a required check
+fails.
+
 For wrapped commands (`keploy record`, `keploy test`,
 `keploy mock`), the exit code alone cannot distinguish the two
 sources: a wrapped command exiting `3`, `4`, `6`, `8`, or `1` itself
