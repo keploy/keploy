@@ -271,12 +271,29 @@ func start(ctx context.Context) {
 		}()
 	}
 
+	// Snapshot the compose-temp files that already exist before any
+	// command runs: the deferred cleanup below removes only files
+	// THIS invocation created. Read-only commands (config validate,
+	// report, …) must never delete a user's pre-existing
+	// docker-compose-tmp.yaml from the working directory.
+	preExistingComposeTmp := map[string]bool{}
+	for _, pattern := range []string{"docker-compose-tmp.yaml", "docker-compose-tmp-[0-9]*.yaml"} {
+		if matches, err := filepath.Glob(pattern); err == nil {
+			for _, m := range matches {
+				preExistingComposeTmp[m] = true
+			}
+		}
+	}
 	defer func() {
 		if os.Getenv("KEPLOY_INDOCKER") != "true" {
-			_ = utils.DeleteFileIfExists(logger, "docker-compose-tmp.yaml")
+			if !preExistingComposeTmp["docker-compose-tmp.yaml"] {
+				_ = utils.DeleteFileIfExists(logger, "docker-compose-tmp.yaml")
+			}
 			if extras, err := filepath.Glob("docker-compose-tmp-[0-9]*.yaml"); err == nil {
 				for _, f := range extras {
-					_ = utils.DeleteFileIfExists(logger, f)
+					if !preExistingComposeTmp[f] {
+						_ = utils.DeleteFileIfExists(logger, f)
+					}
 				}
 			}
 		}

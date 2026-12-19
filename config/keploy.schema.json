@@ -169,10 +169,12 @@
         "recordBufferConsumerStallGrace": {
           "anyOf": [
             {
-              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
               "type": "integer"
             }
           ]
@@ -180,10 +182,12 @@
         "recordBufferHalfCloseGrace": {
           "anyOf": [
             {
-              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
               "type": "integer"
             }
           ]
@@ -492,10 +496,12 @@
         "recordTimer": {
           "anyOf": [
             {
-              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
               "type": "integer"
             }
           ]
@@ -622,10 +628,12 @@
         "recordTimer": {
           "anyOf": [
             {
-              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
               "type": "integer"
             }
           ]
@@ -657,10 +665,12 @@
         "consumerStallGrace": {
           "anyOf": [
             {
-              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
               "type": "integer"
             }
           ]
@@ -668,10 +678,12 @@
         "halfCloseGrace": {
           "anyOf": [
             {
-              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
               "type": "integer"
             }
           ]
@@ -843,10 +855,12 @@
         "connectionPoolIdleRetention": {
           "anyOf": [
             {
-              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
               "type": "integer"
             }
           ]
@@ -891,10 +905,12 @@
         "healthPollTimeout": {
           "anyOf": [
             {
-              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
+              "pattern": "^[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
               "type": "integer"
             }
           ]
@@ -1096,7 +1112,14 @@
       "type": "integer"
     },
     "appName": {
-      "type": "string"
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "async": {
       "$ref": "#/$defs/Async"

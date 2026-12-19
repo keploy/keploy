@@ -316,6 +316,7 @@ repository and is kept byte-identical to this output by a test.`,
 // against the generated schema — unknown keys and type mismatches
 // are errors. It changes nothing and needs no recording to exist.
 func configValidate(logger *zap.Logger) *cobra.Command {
+	var configPath string
 	cmd := &cobra.Command{
 		Use:   "validate [file-or-directory]",
 		Short: "Validate a keploy.yml against the config schema",
@@ -342,9 +343,15 @@ read it.`,
 			fromFlag := false
 			if len(args) == 1 {
 				target = args[0]
-			} else if cp, err := cmd.Flags().GetString("config-path"); err == nil && cp != "" {
-				target = cp
-				fromFlag = cmd.Flags().Changed("config-path")
+			} else if configPath != "" {
+				target = configPath
+				fromFlag = cmd.Flags().Changed("config-path") || cmd.Flags().Changed("configPath")
+				// Normalize like every other command (GetAbsPath):
+				// lexical cleaning means missing/../svc resolves
+				// without the intermediate directory existing.
+				if abs, err := utils.GetAbsPath(target); err == nil {
+					target = abs
+				}
 			}
 			// --config-path names a directory everywhere else in the
 			// CLI (loader.Find reads keploy.yml inside it); a file
@@ -378,6 +385,11 @@ read it.`,
 			return nil
 		},
 	}
-	cmd.Flags().String("config-path", "", "directory holding keploy.yml (used when no file-or-directory argument is given)")
+	// Both spellings, one variable: every other command registers
+	// --config-path and its --configPath alias (cli/provider), so
+	// validate accepts the same pair instead of failing on the
+	// camelCase spelling its siblings honor.
+	cmd.Flags().StringVar(&configPath, "config-path", "", "directory holding keploy.yml (used when no file-or-directory argument is given)")
+	cmd.Flags().StringVar(&configPath, "configPath", "", "alias of --config-path")
 	return cmd
 }

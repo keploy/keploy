@@ -259,9 +259,24 @@ func stringifyYAMLKey(k any) (string, error) {
 // schema already accepted structurally (it no-ops on mismatches).
 func checkValueAgainstType(t reflect.Type, v any, path string) error {
 	if t == durationType {
-		if s, ok := v.(string); ok {
-			if _, err := time.ParseDuration(s); err != nil {
-				return fmt.Errorf("%s: invalid duration %q: %w", path, s, err)
+		switch val := v.(type) {
+		case string:
+			if _, err := time.ParseDuration(val); err != nil {
+				return fmt.Errorf("%s: invalid duration %q: %w", path, val, err)
+			}
+		case uint64:
+			// The runtime converts through int64 nanoseconds; a
+			// larger positive wraps negative there.
+			if val > math.MaxInt64 {
+				return fmt.Errorf("%s: integer duration %d overflows time.Duration (int64 nanoseconds)", path, val)
+			}
+		case float64:
+			// YAML non-integer numerics land here; the schema
+			// pass rejects them for integer duration fields, but
+			// a float that overflowed int64 range must not slip
+			// the walk either.
+			if val > math.MaxInt64 || val < math.MinInt64 {
+				return fmt.Errorf("%s: duration %v overflows time.Duration (int64 nanoseconds)", path, val)
 			}
 		}
 		return nil
@@ -349,21 +364,34 @@ func checkStructFields(t reflect.Type, m map[string]any, path string) error {
 }
 
 // checkNumericKeys verifies every key of a numeric-keyed map
-// parses at the destination key type's width ("4294967296" does
-// not fit a uint32 port key even though it matches ^[0-9]+$).
+// parses at the destination key type's width — with the runtime
+// decoder's rules, not decimal ones: keys parse base 0 (so
+// "0x1f90" is 8080, octal-looking "010" is 8, and "080" is an
+// error), and two spellings converting to the same key collide.
 func checkNumericKeys(keyType reflect.Type, m map[string]any, path string) error {
 	var bits int
+	signed := false
 	switch keyType.Kind() {
-	case reflect.Int8, reflect.Uint8:
+	case reflect.Int8:
+		bits, signed = 8, true
+	case reflect.Uint8:
 		bits = 8
-	case reflect.Int16, reflect.Uint16:
+	case reflect.Int16:
+		bits, signed = 16, true
+	case reflect.Uint16:
 		bits = 16
-	case reflect.Int32, reflect.Uint32:
+	case reflect.Int32:
+		bits, signed = 32, true
+	case reflect.Uint32:
 		bits = 32
-	case reflect.Int64, reflect.Uint64:
+	case reflect.Int64:
+		bits, signed = 64, true
+	case reflect.Uint64:
 		bits = 64
-	case reflect.Int, reflect.Uint:
-		bits = 0 // arch-sized: strconv default
+	case reflect.Int:
+		bits, signed = 0, true // arch-sized: strconv default
+	case reflect.Uint:
+		bits = 0
 	default:
 		return nil
 	}
@@ -372,19 +400,36 @@ func checkNumericKeys(keyType reflect.Type, m map[string]any, path string) error
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	seen := map[string]string{}
 	for _, k := range keys {
-		var err error
-		switch keyType.Kind() {
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			_, err = strconv.ParseInt(k, 10, bits)
-		default:
-			_, err = strconv.ParseUint(k, 10, bits)
-		}
+		canonical, err := parseNumericKey(k, signed, bits)
 		if err != nil {
 			return fmt.Errorf("%s: key %q does not fit %s", path, k, keyType)
 		}
+		if prev, dup := seen[canonical]; dup {
+			return fmt.Errorf("%s: keys %q and %q convert to the same %s key %s", path, prev, k, keyType, canonical)
+		}
+		seen[canonical] = k
 	}
 	return nil
+}
+
+// parseNumericKey converts a stringified YAML key back to its
+// numeric value under the runtime decoder's base-0 rules,
+// returning the canonical decimal spelling for collision checks.
+func parseNumericKey(k string, signed bool, bits int) (string, error) {
+	if signed {
+		v, err := strconv.ParseInt(k, 0, bits)
+		if err != nil {
+			return "", err
+		}
+		return strconv.FormatInt(v, 10), nil
+	}
+	v, err := strconv.ParseUint(k, 0, bits)
+	if err != nil {
+		return "", err
+	}
+	return strconv.FormatUint(v, 10), nil
 }
 
 func indentLines(s string) string {

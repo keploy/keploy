@@ -39,7 +39,11 @@ func TestGenerateSchemaDeterministicAndStrict(t *testing.T) {
 	require.NoError(t, json.Unmarshal(a, &doc))
 	assert.Equal(t, false, doc["additionalProperties"], "root must forbid unknown keys")
 	props := doc["properties"].(map[string]any)
-	assert.Equal(t, map[string]any{"type": "string"}, props["appName"])
+	// appName alone is nullable (YAML null reads as no name at runtime).
+	assert.Equal(t, map[string]any{"anyOf": []any{
+		map[string]any{"type": "string"},
+		map[string]any{"type": "null"},
+	}}, props["appName"])
 
 	defs := doc["$defs"].(map[string]any)
 	testDef := defs["Test"].(map[string]any)
@@ -175,5 +179,46 @@ func TestValidateConfigFile(t *testing.T) {
 		err := ValidateConfigFile(p)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "non-finite")
+	})
+
+	// time.ParseDuration accepts a leading + and a bare fraction;
+	// the schema pattern and the runtime walk must too.
+	t.Run("signed and fractional durations pass", func(t *testing.T) {
+		for _, v := range []string{"+3m", ".5s", "1.s"} {
+			p := write(t, "test:\n  healthPollTimeout: "+v+"\n")
+			assert.NoError(t, ValidateConfigFile(p), "duration %q", v)
+		}
+	})
+
+	// An integer duration past int64 wraps negative in the runtime
+	// conversion; validate must reject it, not wave it through.
+	t.Run("overflowing integer duration fails", func(t *testing.T) {
+		p := write(t, "test:\n  healthPollTimeout: 9223372036854775808\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "healthPollTimeout")
+	})
+
+	// appName: (YAML null) is a supported no-name spelling at
+	// runtime; only appName gets the null allowance.
+	t.Run("null appName passes", func(t *testing.T) {
+		p := write(t, "appName:\ntest:\n  delay: 5\n")
+		assert.NoError(t, ValidateConfigFile(p))
+	})
+
+	// Quoted keys parse base-0 at runtime: "080" is invalid octal
+	// there, and "010" + "8" are the same key after conversion.
+	t.Run("octal-invalid quoted port key fails", func(t *testing.T) {
+		p := write(t, "test:\n  replaceWith:\n    global:\n      port:\n        \"080\": 8081\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "port")
+	})
+
+	t.Run("base-0 colliding port keys fail", func(t *testing.T) {
+		p := write(t, "test:\n  replaceWith:\n    global:\n      port:\n        \"010\": 8081\n        \"8\": 8082\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "port")
 	})
 }

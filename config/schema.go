@@ -110,6 +110,13 @@ func (g *schemaGen) collectFields(t reflect.Type, props map[string]any, root boo
 		if err != nil {
 			return fmt.Errorf("field %s.%s: %w", t.Name(), f.Name, err)
 		}
+		// appName is the one string field the runtime accepts as
+		// YAML null ("appName:" with no value reads as no name —
+		// see dropBlankAppName/AppName). Allow null for exactly
+		// that field instead of rejecting supported configs.
+		if root && f.Name == "AppName" {
+			s = map[string]any{"anyOf": []any{s, map[string]any{"type": "null"}}}
+		}
 		props[name] = s
 	}
 	return nil
@@ -118,11 +125,13 @@ func (g *schemaGen) collectFields(t reflect.Type, props map[string]any, root boo
 var durationType = reflect.TypeOf(time.Duration(0))
 
 // durationPattern matches time.ParseDuration's grammar: an optional
-// sign, then either a bare 0 or one or more <decimal><unit> groups
-// (units ns, us, µs, μs, ms, s, m, h). The schema layer checks
-// shape; magnitude overflow is caught by the runtime parse in
-// ValidateConfigFile's duration walk.
-const durationPattern = `^-?(0|([0-9]+(\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$`
+// sign (either), then either a bare 0 or one or more
+// <decimal><unit> groups where the decimal may omit the leading
+// digit (".5s") or trailing fraction digits ("1.s") — units ns, us,
+// µs, μs, ms, s, m, h. The schema layer checks shape; magnitude
+// overflow is caught by the runtime parse in ValidateConfigFile's
+// duration walk.
+const durationPattern = `^[+-]?(0|(([0-9]+(\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$`
 
 // intBounds returns the exact minimum/maximum for an integer kind
 // at its reflected width, as json.Number so large uint64 bounds
@@ -152,10 +161,12 @@ func intBounds(kind reflect.Kind) (min, max json.Number) {
 func (g *schemaGen) schemaFor(t reflect.Type) (any, error) {
 	if t == durationType {
 		// keploy.yml writes durations as strings ("30s"); a bare
-		// integer (nanoseconds) is also accepted by the loader.
+		// integer (nanoseconds) is also accepted by the loader, but
+		// only within int64 range — the runtime converts through
+		// int64, so an out-of-range positive wraps negative.
 		return map[string]any{"anyOf": []any{
 			map[string]any{"type": "string", "pattern": durationPattern},
-			map[string]any{"type": "integer"},
+			map[string]any{"type": "integer", "minimum": json.Number("-9223372036854775808"), "maximum": json.Number("9223372036854775807")},
 		}}, nil
 	}
 	switch t.Kind() {
