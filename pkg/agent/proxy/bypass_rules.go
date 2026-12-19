@@ -185,6 +185,14 @@ func (p *Proxy) passBypassRulesUndecided(ctx context.Context, logger *zap.Logger
 	if *dst == nil {
 		conn, err := dial()
 		if err != nil {
+			if errors.Is(err, util.ErrMetadataDialBlocked) {
+				target := host
+				if target == "" {
+					target = dstAddr
+				}
+				p.warnMetadataReplayBlockedOnce(ctx, target)
+				return nil
+			}
 			// A dial of a CONNECT target names its host: by its shape.
 			err = models.HostsInError(ctx, err, dstAddr, host)
 			if refusedLocally(err) {
@@ -209,6 +217,36 @@ type replayLook struct {
 	Predialed *util.Predialed
 	Dst       net.Conn
 	Undecided []models.BypassRule
+}
+
+// allowReplayBypass reports whether a connection may bypass mocking and dial
+// its upstream directly. During replay (MODE_TEST), cloud instance and
+// workload metadata endpoints are never passed through (replay answers them
+// from mocks), except port 53 so explicit DNS pass-through still reaches
+// link-local resolvers (e.g. 169.254.169.253, 169.254.20.10, 169.254.169.254).
+func allowReplayBypass(mode models.Mode, dstAddr, host string) bool {
+	if mode != models.MODE_TEST {
+		return true
+	}
+	if _, port, err := net.SplitHostPort(dstAddr); err == nil && port == "53" {
+		return true
+	}
+	return !utils.IsCloudMetadataEndpoint(dstAddr) && !utils.IsCloudMetadataEndpoint(host)
+}
+
+// warnMetadataReplayBlockedOnce logs one warning per destination when a replay
+// live-egress setting is skipped because the target is a cloud metadata
+// endpoint.
+func (p *Proxy) warnMetadataReplayBlockedOnce(ctx context.Context, dest string) {
+	if p == nil || p.logger == nil || dest == "" {
+		return
+	}
+	if !p.metadataBlockSaid.first(dest) {
+		return
+	}
+	p.logger.Warn("cloud metadata endpoint is not passed through during replay",
+		zap.String("destination", models.HostLogName(ctx, dest)),
+		zap.String("next_step", "metadata endpoints are answered from mocks during replay; record the credential fetch"))
 }
 
 // lookUndecidedReplay looks, in keploy test, at a connection to a port that a
@@ -245,6 +283,9 @@ type replayLook struct {
 // the look's that did not complete; Src is still the client's connection.
 func (p *Proxy) lookUndecidedReplay(ctx context.Context, logger *zap.Logger, srcConn net.Conn, dstAddr string, pre *util.Predialed, port uint, rules []models.BypassRule) (replayLook, error) {
 	look := replayLook{Src: srcConn}
+	if !allowReplayBypass(models.MODE_TEST, dstAddr, "") {
+		return look, nil
+	}
 	// A rule whose host does not compile is said so where the connection is
 	// decided (bypassRulesUndecided), not here as well.
 	undecided := bypassRulesUndecided(zap.NewNop(), rules, port, "", false)

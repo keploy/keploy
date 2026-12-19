@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -83,6 +84,13 @@ func noSessionActionFor(agentMode models.Mode, globalPassthrough bool) noSession
 // returns, on every path; this function closes what it dials.
 func (p *Proxy) serveWithoutSession(ctx context.Context, srcConn net.Conn, dstAddr string, pre *util.Predialed) error {
 	action := noSessionActionFor(p.agentMode, p.GlobalPassthrough)
+	if p.agentMode != models.MODE_RECORD {
+		ctx = util.WithBlockMetadataDials(ctx)
+		if action == noSessionPassThrough && !allowReplayBypass(models.MODE_TEST, dstAddr, "") {
+			action = noSessionClose
+			p.warnMetadataReplayBlockedOnce(ctx, dstAddr)
+		}
+	}
 	p.logNoSession(action, dstAddr)
 	if action != noSessionPassThrough {
 		return nil
@@ -90,6 +98,10 @@ func (p *Proxy) serveWithoutSession(ctx context.Context, srcConn net.Conn, dstAd
 
 	dstConn, err := util.DialDestination(ctx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: pre})
 	if err != nil {
+		if errors.Is(err, util.ErrMetadataDialBlocked) {
+			p.warnMetadataReplayBlockedOnce(ctx, dstAddr)
+			return nil
+		}
 		// %w keeps the dial's own error classifiable (refusedLocally) by the
 		// accept loop, which logs it.
 		return fmt.Errorf("no session: passing the connection through to %s: %w", dstAddr, err)
