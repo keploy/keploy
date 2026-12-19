@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -146,12 +147,88 @@ func (pi *PostmanImporter) extractGlobalVariables(variables []map[string]interfa
 		globalVariables[key] = value
 	}
 
-	// Resolve variable dependencies
-	for key, value := range globalVariables {
-		globalVariables[key] = replaceTemplateVars(value, globalVariables)
+	return resolveGlobalVariables(globalVariables)
+}
+
+// resolveGlobalVariables expands {{name}} references until the values stop
+// changing. One pass is not enough: a chain a -> b -> c -> d resolves fully
+// only when the map happens to be walked in dependency order, and Go
+// randomises that order, so the same collection imported to different tests
+// from one run to the next.
+//
+// Each pass reads the values left by the previous one, so the result does not
+// depend on iteration order. A cycle never reaches a fixed point; the loop is
+// bounded by the number of variables and stops with the reference left as
+// written instead of spinning.
+// resolveGlobalVariables expands every {{name}} so a chain a -> b -> c -> d
+// resolves fully. Each variable is expanded once from its recorded value and
+// memoised, walking into the variables it references depth-first, which makes
+// the result independent of map iteration order.
+//
+// A reference that closes a cycle does not get expanded: every variable on the
+// cycle keeps its recorded text. So a = "{{a}}{{a}}" stays "{{a}}{{a}}" and
+// a = "{{b}}", b = "{{a}}" stay as written, instead of the value growing on
+// every pass or being swapped depending on how many passes run.
+func resolveGlobalVariables(vars map[string]string) map[string]string {
+	resolved := make(map[string]string, len(vars))
+	stack := make([]string, 0, len(vars))
+	onStack := make(map[string]int, len(vars))
+
+	var resolve func(key string) string
+	resolve = func(key string) string {
+		if value, ok := resolved[key]; ok {
+			return value
+		}
+		if pos, ok := onStack[key]; ok {
+			// Cycle: the variables from the first visit of key to the top of
+			// the stack keep their recorded text as-is.
+			for _, member := range stack[pos:] {
+				resolved[member] = vars[member]
+			}
+			return vars[key]
+		}
+
+		onStack[key] = len(stack)
+		stack = append(stack, key)
+		expanded := replaceTemplateVarsFunc(vars[key], func(name string) (string, bool) {
+			if _, ok := vars[name]; !ok {
+				return "", false
+			}
+			return resolve(name), true
+		})
+		stack = stack[:len(stack)-1]
+		delete(onStack, key)
+		if _, done := resolved[key]; !done {
+			resolved[key] = expanded
+		}
+		return resolved[key]
 	}
 
-	return globalVariables
+	keys := make([]string, 0, len(vars))
+	for key := range vars {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		resolve(key)
+	}
+	return resolved
+}
+
+// replaceTemplateVarsFunc expands each {{name}} with lookUp's result. A
+// reference lookUp declines is left exactly as written.
+func replaceTemplateVarsFunc(input string, lookUp func(string) (string, bool)) string {
+	re := regexp.MustCompile(`\{\{\s*([\w.-]+)\s*\}\}`)
+
+	return re.ReplaceAllStringFunc(input, func(match string) string {
+		submatches := re.FindStringSubmatch(match)
+		if len(submatches) > 1 {
+			if replacement, ok := lookUp(submatches[1]); ok {
+				return replacement
+			}
+		}
+		return match
+	})
 }
 
 func (pi *PostmanImporter) sendRequest(req models.HTTPReq, basePath string) (models.HTTPResp, error) {
