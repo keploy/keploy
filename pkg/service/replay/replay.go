@@ -1676,6 +1676,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 					// connection, or as its tests ran), and its hooks are
 					// told so, and why, as those of a set that ends the
 					// run on its status are. A user's stop is no halt.
+					r.reportDB.ClearTestCaseResults(ctx, testRunID, testSet)
 					if exit := keptAppExit(ctx); exit != (models.AppError{}) {
 						if hookErr := r.hookImpl.AfterTestSetRun(WithSetHaltAppLogs(WithSetHalt(ctx, stopReason), exit.AppLogs), testSet, false); hookErr != nil {
 							utils.LogError(r.logger, hookErr, "failed to execute after test set run hook", zap.String("testSet", testSet))
@@ -1709,6 +1710,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				}
 				stopReason = fmt.Sprintf("failed to run test set: %v", err)
 				utils.LogError(r.logger, err, stopReason)
+				r.reportDB.ClearTestCaseResults(ctx, testRunID, testSet)
 				// Wrapped, not rebuilt from stopReason: a caller tells an
 				// agent too old for the mock stream by its cause
 				// (models.ErrAgentPredatesMockStream).
@@ -1750,6 +1752,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				// verdict tested nothing, and exits 128+N, and under the
 				// switch so does any run stopped before its verdict
 				// (armStoppedRunExitCode).
+				r.reportDB.ClearTestCaseResults(ctx, testRunID, testSet)
 				return nil
 			case models.TestSetStatusFailed:
 				testSetResult = false
@@ -1907,6 +1910,12 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			r.config.Test.MaxFailAttempts--
 			attempt = 0
 		}
+
+		// The set's report is already written to disk and flaky / --must-pass
+		// checks are done; drop the in-memory TestResult slice so the next set
+		// and end-of-run hooks (AfterTestRun in native mode) do not keep every
+		// test body live in reportDB.
+		r.reportDB.ClearTestCaseResults(ctx, testRunID, testSet)
 
 		// A set the run's stop names (setStops: its application exited, or
 		// its internal error stopped the run) has its hooks told it halted,

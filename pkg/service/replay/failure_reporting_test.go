@@ -304,9 +304,11 @@ func TestFailureBlameWholeSetLookupAndDerivedNextStep(t *testing.T) {
 			_ = h.replayer.Start(ctx)
 
 			var tc2Result *models.TestResult
-			for i := range h.report.results {
-				if h.report.results[i].TestCaseID == "post-events-2" {
-					tc2Result = &h.report.results[i]
+			if h.report.report != nil {
+				for i := range h.report.report.Tests {
+					if h.report.report.Tests[i].TestCaseID == "post-events-2" {
+						tc2Result = &h.report.report.Tests[i]
+					}
 				}
 			}
 			if tc2Result == nil || len(tc2Result.FailureInfo.UnmatchedCalls) == 0 {
@@ -895,10 +897,10 @@ func TestK8sPlatformReplayUIGateWiring(t *testing.T) {
 							defer cancel()
 							_ = h.replayer.Start(ctx)
 
-							if len(h.report.results) == 0 || len(h.report.results[0].FailureInfo.UnmatchedCalls) == 0 {
-								t.Fatalf("missing UnmatchedCalls on tc-1 result: %+v", h.report.results)
+							if h.report.report == nil || len(h.report.report.Tests) == 0 || len(h.report.report.Tests[0].FailureInfo.UnmatchedCalls) == 0 {
+								t.Fatalf("missing UnmatchedCalls on tc-1 result: %+v", h.report.report)
 							}
-							perCall := h.report.results[0].FailureInfo.UnmatchedCalls[0].NextSteps
+							perCall := h.report.report.Tests[0].FailureInfo.UnmatchedCalls[0].NextSteps
 							hasPerCallUI := strings.Contains(perCall, "Recordings page") && strings.Contains(perCall, "'Mark as worker mock'")
 							if hasPerCallUI != mode.wantUI {
 								t.Errorf("per-call NextSteps UI=%v, want %v; got %q", hasPerCallUI, mode.wantUI, perCall)

@@ -445,6 +445,43 @@ func (ts *TestYaml) testCaseFiles(testSetID string) (dir string, refs []testCase
 	return TestPath, refs, true, nil
 }
 
+// CountTestCases counts the non-empty regular test case files in testSetID
+// without reading or decoding their contents. It returns (0, nil) when the set
+// has no tests directory or only empty files, and returns an error when the
+// tests directory or any candidate file cannot be inspected inside the
+// recording (matching GetTestCases's failure semantics).
+func (ts *TestYaml) CountTestCases(ctx context.Context, testSetID string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	TestPath, refs, ok, err := ts.testCaseFiles(testSetID)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, nil
+	}
+	count := 0
+	for _, ref := range refs {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		filePath := filepath.Join(TestPath, ref.name+"."+ref.format.FileExtension())
+		fi, err := yaml.StatInRecording(ts.TcsPath, filePath)
+		if err != nil {
+			return 0, err
+		}
+		if !fi.Mode().IsRegular() {
+			return 0, fmt.Errorf("test case %q is not a regular file", ref.name)
+		}
+		if fi.Size() == 0 {
+			continue
+		}
+		count++
+	}
+	return count, nil
+}
+
 // TestCaseFiles returns the test case files of a test set as they are
 // stored: every file GetTestCases reads and no other (an empty one left out,
 // as it leaves it out), by test case number, then name. It fails as
