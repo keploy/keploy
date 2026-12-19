@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -264,7 +263,6 @@ func TestListedAndDetectionOffPortsArePinned(t *testing.T) {
 // application's request to a client-speaks-first service is relayed and
 // answered. It used to go to the MySQL path and get no answer.
 func TestHandleConnectionRelaysAClientFirstServiceOnAMysqlPort(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	addr, conns, accepted := acceptingServer(t, silentUntilAsked)
 
 	cfg := config.New()

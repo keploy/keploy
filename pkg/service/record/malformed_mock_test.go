@@ -21,9 +21,9 @@ import (
 // owning test is revoked rather than recorded with a short mock pool, and valid
 // mocks and tests continue recording cleanly across all formats and both modes.
 func TestRecorderRefusesMalformedMockWithCountedWarning(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			for _, fmtCase := range []struct {
 				name   string
 				format yaml.Format
@@ -237,9 +237,9 @@ func TestRecorderRefusesMalformedMockWithCountedWarning(t *testing.T) {
 // must still be classified as malformed in MalformedMockCount, teardown
 // summary logs, and telemetry rather than counted only as a generic shutdown drop.
 func TestRecorderCountsMalformedMockArrivingDuringShutdown(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			t.Setenv("KEPLOY_MOCK_FORMAT", "yaml")
 			keepExitCode(t)
 

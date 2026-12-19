@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // MatchPassThrough is single-tier: host/port/path/method must all match, most
@@ -451,9 +449,9 @@ func TestMock_AnsweredByPassThrough(t *testing.T) {
 	}
 	disableAPM := []PassThroughRule{{ID: "elastic-apm-v2-events", Mode: PassThroughOff}}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			cases := []struct {
 				name      string

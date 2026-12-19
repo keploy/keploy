@@ -7,7 +7,6 @@ import (
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -135,9 +134,9 @@ func TestMatch_ResponseEnvRewriteSeamHardDeniesProtectedMetadata_BothModes(t *te
 		{"x-amz-date_emptied", "x-amz-date", "sess-pod-a", "", true},
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			for _, isTrailer := range []bool{false, true} {
 				loc := "ordinary_header"
@@ -406,9 +405,9 @@ func TestMatch_ExactHeaderNoiseKey_PerTestCase_BothModes(t *testing.T) {
 		}
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			for _, isTrailer := range []bool{false, true} {
 				loc := "ordinary_header"
@@ -494,9 +493,9 @@ func TestMatch_ExactHeaderNoiseKey_DottedMetadata_BothModes(t *testing.T) {
 		matcher.ExactHeaderNoiseKey("x.request.id"): {uuidPat},
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			for _, isTrailer := range []bool{false, true} {
 				loc := "ordinary_header"

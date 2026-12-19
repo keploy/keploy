@@ -20,9 +20,9 @@ import (
 // is reported left out and counted, never delivered downstream.
 func TestEmitV2RefusesMalformedHTTPMock(t *testing.T) {
 	at := time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC)
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			for _, tc := range []struct {
 				name string
 				mock *models.Mock
@@ -137,9 +137,9 @@ func TestRecordV2NeverEmitsMalformedHTTPMockOnTruncatedOrOpenAtStopStreams(t *te
 		},
 	}
 
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
 					var seq atomic.Uint64

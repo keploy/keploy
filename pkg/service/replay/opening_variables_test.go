@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -97,7 +96,6 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 	}
 
 	t.Run("KEPLOY_PROVEN=1_collision_and_provider_dup_both_warn", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		core, logs := observer.New(zap.WarnLevel)
 		prov := &openingProviderHooks{
 			provided: map[string][]models.VariableBinding{
@@ -124,7 +122,6 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 	})
 
 	t.Run("KEPLOY_PROVEN=1_no_collision_no_warning", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		core, logs := observer.New(zap.WarnLevel)
 		prov := &openingProviderHooks{
 			provided: map[string][]models.VariableBinding{
@@ -142,7 +139,6 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 	})
 
 	t.Run("KEPLOY_PROVEN=1_learning_skips_provider", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		prov := &openingProviderHooks{
 			provided: map[string][]models.VariableBinding{
 				"test-set-0/test-1": {declaredAuth},
@@ -167,7 +163,6 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 	})
 
 	t.Run("KEPLOY_PROVEN=1_forces_given_and_sensitive", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		prov := &openingProviderHooks{
 			provided: map[string][]models.VariableBinding{
 				"test-set-0/test-1": {
@@ -193,26 +188,12 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 			t.Fatalf("provider binding was not forced Given=true, Sensitive=true: %+v", got)
 		}
 	})
-
-	t.Run("KEPLOY_PROVEN=0", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		prov := &openingProviderHooks{
-			provided: map[string][]models.VariableBinding{
-				"test-set-0/test-1": {declaredAuth},
-			},
-		}
-		r := &Replayer{config: &config.Config{}, logger: zap.NewNop(), hookImpl: prov}
-		open := r.openingOf(tmplRun, "test-set-0", tc)
-		if len(open.vars) != 0 {
-			t.Fatalf("switch off: openingOf().vars = %+v, want empty", open.vars)
-		}
-	})
 }
 
 func TestRunTestSet_OpeningVariablesProviderBothCallSites(t *testing.T) {
-	for _, proven := range []string{"1", "0"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			tmpl := map[string]interface{}{"id": "u_rec_0001"}
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
@@ -313,7 +294,6 @@ func TestRunTestSet_OpeningVariablesProviderBothCallSites(t *testing.T) {
 }
 
 func TestRunTestSet_SensitiveOpeningVariablesRedactedInReport(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 
 	const liveJWT = "Bearer eyJhbGciOiJIUzI1NiJ9.live-payload.live-sig"
 	const recJWT = "Bearer eyJhbGciOiJIUzI1NiJ9.rec-payload.rec-sig"
@@ -474,9 +454,9 @@ func TestReplayer_SetAndGetReportDB(t *testing.T) {
 }
 
 func TestRunTestSet_BeforeTestCaseRunRefusalFailsUnsent(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			var mu sync.Mutex
 			hits := map[string]int{}
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {

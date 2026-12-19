@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -85,7 +84,7 @@ func (r *Replayer) sayMocksDroppedBesideMisses(d *models.MockDropSummary, testSe
 	if d == nil || !d.Dropped() {
 		return
 	}
-	proven := provenswitch.On()
+	proven := true
 	if proven && (len(missedTests) > 0 || setFailing > 0) {
 		return
 	}

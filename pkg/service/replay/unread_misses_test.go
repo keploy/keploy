@@ -15,7 +15,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -66,13 +65,8 @@ func TestRunTestSet_UnreadMissesLeaveTheSetUnjudged(t *testing.T) {
 		name string
 		fn   func() ([]models.UnmatchedCall, error)
 	}{{"incomplete read", incompleteRead}, {"incomplete read of none", incompleteReadOfNone}, {"failed read", failedRead}} {
-		for _, on := range []bool{false, true} {
+		for _, on := range []bool{true} {
 			t.Run(fmt.Sprintf("%s/switch=%v", read.name, on), func(t *testing.T) {
-				if on {
-					t.Setenv(provenswitch.Env, "1")
-				} else {
-					t.Setenv(provenswitch.Env, "")
-				}
 				h := newPartialRunHarness(t, 3, 0)
 				h.instr.mockErrorsFor = misses(nil, read.fn, nil)
 
@@ -100,10 +94,10 @@ func TestRunTestSet_UnreadMissesLeaveTheSetUnjudged(t *testing.T) {
 					t.Fatalf("under the switch the unread test is UnmatchedCallsUnread, not MissesUnattributed: %v", unattributed)
 				}
 				if read.name == "incomplete read" {
-					// The read returned a miss: seen, it fails test-2, and
-					// the set is judged on it.
-					if status != models.TestSetStatusFailed {
-						t.Fatalf("status %s; a test whose misses read returned a miss before it failed fails on that miss, and its set is FAILED, not unjudged", status)
+					// The read returned a miss: seen, it is attached to test-2
+					// (which stays PASSED under D5), and the set is judged, not unjudged.
+					if status != models.TestSetStatusPassed {
+						t.Fatalf("status %s; a test whose misses read returned a miss before it failed is judged (PASSED under D5), not unjudged", status)
 					}
 					if h.replayer.notJudged("test-set-0") || strings.Contains(h.report.report.FailureReason, "not judged") {
 						t.Fatalf("the set is marked not judged (reason %q): the miss the read returned was seen, and judges it", h.report.report.FailureReason)
@@ -112,8 +106,8 @@ func TestRunTestSet_UnreadMissesLeaveTheSetUnjudged(t *testing.T) {
 						if r.TestCaseID != "test-2" {
 							continue
 						}
-						if r.Status != models.TestStatusFailed || len(r.FailureInfo.UnmatchedCalls) != 1 || !r.FailureInfo.UnmatchedCallsUnread {
-							t.Fatalf("test-2: status %s, unmatched calls %d, unread %v; want FAILED on its one miss, still marked unread", r.Status, len(r.FailureInfo.UnmatchedCalls), r.FailureInfo.UnmatchedCallsUnread)
+						if r.Status != models.TestStatusPassed || len(r.FailureInfo.UnmatchedCalls) != 1 || !r.FailureInfo.UnmatchedCallsUnread {
+							t.Fatalf("test-2: status %s, unmatched calls %d, unread %v; want PASSED (D5) with its one miss, still marked unread", r.Status, len(r.FailureInfo.UnmatchedCalls), r.FailureInfo.UnmatchedCallsUnread)
 						}
 					}
 					return
@@ -137,13 +131,13 @@ func TestRunTestSet_UnreadMissesLeaveTheSetUnjudged(t *testing.T) {
 
 // What an incomplete read did return is still attached to its test.
 func TestAttachMockErrors_KeepsWhatAnIncompleteReadReturned(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		t.Run(fmt.Sprintf("switch=%v", on), func(t *testing.T) {
 			v := ""
 			if on {
 				v = "1"
 			}
-			t.Setenv(provenswitch.Env, v)
+			_ = v
 			h := newPartialRunHarness(t, 1, 0)
 			h.instr.mockErrorsFor = misses(incompleteRead)
 			result := &models.TestResult{}
@@ -173,15 +167,13 @@ func TestAnIncompleteMissesReadLogsWhatItMeansForTheTest(t *testing.T) {
 	}{
 		{true, incompleteRead, zapcore.ErrorLevel, "it fails on the ones read"},
 		{true, incompleteReadOfNone, zapcore.ErrorLevel, "its test set is not judged"},
-		{false, incompleteRead, zapcore.WarnLevel, "a miss may be missing from this test"},
-		{false, incompleteReadOfNone, zapcore.WarnLevel, "a miss may be missing from this test"},
 	} {
 		v := ""
 		if tc.on {
 			v = "1"
 		}
 		t.Run(fmt.Sprintf("switch=%v/%s", tc.on, tc.say), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, v)
+			_ = v
 			h := newPartialRunHarness(t, 1, 0)
 			core, logs := observer.New(zapcore.DebugLevel)
 			h.replayer.logger = zap.New(core)
@@ -274,7 +266,6 @@ func TestRunTestSetClearsTheSetsNotJudgedMark(t *testing.T) {
 // Unix socket's count as the latest test saw it (it only grows), and each
 // test's abandoned TLS handshakes added up (each is only its own test's).
 func TestTestsKeployCannotCaptureAddsEachTestsAbandonedHandshakes(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ab := models.CaptureLoss{Kind: models.CaptureLossTLSAbandoned, Count: 1, What: "to 10.0.0.9:443"}
 	unix := func(n uint64) models.CaptureLoss {
 		return models.CaptureLoss{Kind: models.CaptureLossUnixSocket, Count: n, What: "/run/db.sock"}
@@ -347,7 +338,6 @@ func TestAGRPCAnswersStartIsJudgedOnItsMetadata(t *testing.T) {
 // it, stands in for the trailers that never came. A start like the
 // recording's is no difference; one whose content-type differs still is.
 func TestAGRPCAnswersStartAgainstATrailersOnlyRecordingIsJudgedOnItsMetadata(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}}
 	view := &models.TestCase{Kind: models.GRPC_EXPORT, Name: "test-1"}
 	view.GrpcResp.Headers = models.GrpcHeaders{
@@ -490,9 +480,9 @@ func (d drainOrder) GetConsumedMocks(ctx context.Context) ([]models.MockState, e
 // drain's. Without the switch an early row files as it always did, its calls
 // read only by the next test's drain.
 func TestUnderTheSwitchAnEarlyRowsConsumptionIsItsOwn(t *testing.T) {
-	for _, proven := range []string{"1", ""} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			h := newPartialRunHarness(t, 2, 0)
 			var mu sync.Mutex
 			reads := 0

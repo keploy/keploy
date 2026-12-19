@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 type noopReqMatcher struct{}
@@ -299,9 +298,9 @@ func TestBuildFieldExcusalReport_MergeSortDedupeAndNoValues(t *testing.T) {
 		t.Fatalf("expected nil report for blank-only inputs, got %+v", r)
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			r := envrewrite.BuildFieldExcusalReport("gRPC", "POST /svc.Orders/Create", "orders.local", "mock-orders-1",
 				[]envrewrite.HeaderExcusal{

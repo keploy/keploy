@@ -17,7 +17,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -156,7 +155,7 @@ func callOn(t *testing.T, tracker *learn.Tracker, recs []*models.Mock, served *m
 		mm.SetMocksWithWindow(recs, nil, models.BaseTime, time.Now().Add(time.Hour))
 		// The agent opens exact serving only under the proven switch
 		// (service/agent exact_proven.go).
-		if provenswitch.On() {
+		if true {
 			mm.ServeExactTest("T", recs)
 		}
 	} else {
@@ -164,7 +163,7 @@ func callOn(t *testing.T, tracker *learn.Tracker, recs []*models.Mock, served *m
 		mm.SetMocksWithWindow(nil, recs, models.BaseTime, time.Now().Add(time.Hour))
 		// Under the proven switch the agent installs the pool's exact view
 		// whenever no test is open (service/agent exact_proven.go).
-		if provenswitch.On() {
+		if true {
 			names := make([]string, 0, len(recs))
 			for _, m := range recs {
 				names = append(names, m.Name)
@@ -266,7 +265,6 @@ func binLookup() string {
 // answer. The view such a serve would state without an exact view
 // (servedView) is TestAGenericServesViewIsTheRequestAsSentAndTheRecordedAnswer's.
 func TestEveryGenericServeStatesTheViewItGave(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	const (
 		unstated = "where its adapter did not say what it gave the application there"
 		path     = "body.ref"
@@ -327,35 +325,6 @@ func TestEveryGenericServeStatesTheViewItGave(t *testing.T) {
 // recorded piece included (TestEveryGenericServeStatesTheViewItGave's
 // first-exchange misses, which only exact serving refuses), and the
 // recording read as a serve no adapter stated (which no learn step reads
-// with the switch off). With the switch off serving keeps every generic
-// exchange session (DeriveLifetime, models/protocol_phase.go), so these
-// rows are the switch-off control for the later-exchange misses too: the
-// same requests. This harness does not serve a test's own exchange without
-// an exact view.
-func TestAGenericServeStatesNothingWithTheSwitchOff(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "0")
-	at := servedBase.Add(time.Millisecond)
-	bin := binLookup()
-	for _, tc := range []struct {
-		rec, live string
-		noisy     bool // the recording's piece is obfuscated
-	}{
-		{lookup + "1\r\n", lookup + "1\r\n", false},
-		{"\xff\x01" + lookup + "1\r\n", "\xff\x01" + lookup + "1\r\n", false},
-		{bin + "1\r\n", bin + "4242\r\n", false},
-		{lookup + "1\r\n", lookup + "4242\r\n", true},
-	} {
-		served := exchange("mocks-lookup", at, false, "+balance=17 currency=EUR\r\n", tc.rec)
-		if tc.noisy {
-			served.Noise = []string{regexp.QuoteMeta(served.Spec.GenericRequests[0].Message[0].Data)}
-		}
-		r := servedOn(t, learn.NewTracker(), []*models.Mock{served}, served, tc.live)
-		if r.AsRecorded() || r.Live() {
-			t.Fatalf("with the switch off %s read as recorded %v, with a view %v; want neither: nothing stated", served.Name, r.AsRecorded(), r.Live())
-		}
-	}
-}
-
 // A serve the store refused to consume (another connection consumed the
 // recording first) gave nothing: the parser states nothing of it, reads the
 // store again, and states the recording it then serves. The other
@@ -368,7 +337,6 @@ func TestAGenericServeStatesNothingWithTheSwitchOff(t *testing.T) {
 // (ServeExactTest), which the parser reads among the filtered recordings
 // (the view marks its own so).
 func TestAGenericRecordingTheStoreDidNotConsumeStatesNothing(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	for _, perTest := range []bool{false, true} {
 		t.Run(fmt.Sprintf("per-test %v", perTest), func(t *testing.T) {
 			refusedConsumeStatesNothing(t, perTest)

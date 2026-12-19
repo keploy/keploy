@@ -2,14 +2,9 @@ package replay
 
 import (
 	"context"
-	"fmt"
 	"testing"
 
-	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
 )
 
 // optsInstr is an agent whose Setup notes the options it is started with.
@@ -55,51 +50,5 @@ func TestARunThatLearnsNoiseStartsItsAgentSettlingReads(t *testing.T) {
 				t.Fatalf("SettleReads %v, want %v", got, tc.learnsNoise)
 			}
 		})
-	}
-}
-
-// With the switch off, a test whose misses keploy could not all read is marked
-// MissesUnattributed, and the run's end names its test set, once, with every
-// other set so read: nothing may learn noise from them.
-func TestTheRunsEndNamesTheTestSetsReadUnattributed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	core, logs := observer.New(zap.WarnLevel)
-	r := &Replayer{logger: zap.New(core), config: &config.Config{}}
-	r.config.Test.LearnsNoise = true
-	unread := testMisses{asked: true, err: fmt.Errorf("%w: a NAT'd connection", models.ErrUnmatchedCallsUnread)}
-	for _, tc := range []struct{ set, name string }{{"set-b", "t1"}, {"set-a", "t2"}, {"set-b", "t3"}} {
-		var result models.TestResult
-		r.attachReadMockErrors(unread, tc.set, tc.name, &result)
-		if !result.FailureInfo.MissesUnattributed {
-			t.Fatalf("%s/%s is not marked MissesUnattributed", tc.set, tc.name)
-		}
-	}
-	r.attachReadMockErrors(unread, "set-c", "t4", nil) // a result not kept is still its set's
-	r.attachReadMockErrors(testMisses{asked: true}, "set-d", "t5", &models.TestResult{})
-	r.sayUnattributed()
-	said := logs.FilterMessageSnippet("could not attribute every miss of these test sets to its test, so no noise is learned from them").All()
-	if len(said) != 1 {
-		t.Fatalf("%d run-end WARNs, want 1", len(said))
-	}
-	ids, _ := said[0].ContextMap()["ids"].([]interface{})
-	got := fmt.Sprint(ids)
-	if got != "[set-a set-b set-c]" {
-		t.Fatalf("the run's end named %s, want [set-a set-b set-c]", got)
-	}
-}
-
-// A run that learns no noise names the same sets, without saying noise is not
-// learned: it learns none either way.
-func TestTheRunsEndNamesTheSetsOfARunThatLearnsNoNoise(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	core, logs := observer.New(zap.WarnLevel)
-	r := &Replayer{logger: zap.New(core), config: &config.Config{}}
-	r.attachReadMockErrors(testMisses{asked: true, err: fmt.Errorf("%w: lost", models.ErrUnmatchedCallsUnread)}, "set-a", "t1", &models.TestResult{})
-	r.sayUnattributed()
-	if n := logs.FilterMessageSnippet("so no noise is learned").Len(); n != 0 {
-		t.Fatalf("a run that learns no noise said %d times that no noise is learned", n)
-	}
-	if n := logs.FilterMessageSnippet("a miss may be missing from one of their tests").Len(); n != 1 {
-		t.Fatalf("%d run-end WARNs naming the sets, want 1", n)
 	}
 }

@@ -11,7 +11,6 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -108,8 +107,8 @@ func TestAnExitIsDecidedByTheDaemonsInstantsAndADependencysCrashRetriesTheBringU
 	)
 	t0 := time.Now().Add(-time.Hour)
 	before, at, after := t0.Add(-time.Second), t0, t0.Add(time.Second)
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
+		_ = proven
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
 			for _, c := range []struct {
 				name, cmd, service string
@@ -166,7 +165,7 @@ func TestAnExitIsDecidedByTheDaemonsInstantsAndADependencysCrashRetriesTheBringU
 						d.add("runner-other", "runner", container.State{Status: "created"}).labels[composeProjectLabelKey] = "other"
 					}},
 			} {
-				what := fmt.Sprintf("%s=%q %s: %s", provenswitch.Env, proven, mode, c.name)
+				what := fmt.Sprintf("%s=%q %s: %s", "KEPLOY_PROVEN", proven, mode, c.name)
 				d := newAbortDocker(before)
 				d.containers["app-id"].state = container.State{Status: "created"}
 				if c.app != nil {
@@ -244,10 +243,10 @@ services:
   flaky:
     image: flaky
 `
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
+		_ = proven
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-			what := fmt.Sprintf("%s=%q %s", provenswitch.Env, proven, mode)
+			what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", proven, mode)
 			ctx := context.Background()
 			t0 := time.Now().Add(-time.Hour)
 			d := newAbortDocker(t0)
@@ -292,9 +291,9 @@ services:
 // down, so its exit, keploy not holding the stack stopped, ends nothing. Once
 // the up has returned, nothing more is stopped. Both KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackStopsALateStarterUntilTheUpReturns(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			d := newAbortDocker(time.Now().Add(-time.Minute))
 			a := newAbortApp(d, "docker compose up --abort-on-container-exit", nil)
 			returned := a.composeUpRunning()
@@ -345,9 +344,9 @@ func TestKeploysStopOfTheStackStopsALateStarterUntilTheUpReturns(t *testing.T) {
 // nothing.
 func TestALateStarterKeployCannotStopIsSaidAtDebugUnlessItIsGone(t *testing.T) {
 	const said = "could not stop a late-started container of the application's compose project"
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			d := newAbortDocker(time.Now().Add(-time.Minute))
 			a := newAbortApp(d, "docker compose up --abort-on-container-exit", nil)
 			core, logs := observer.New(zap.DebugLevel)

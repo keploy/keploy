@@ -10,7 +10,6 @@ import (
 
 	"go.uber.org/zap"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 )
 
@@ -36,9 +35,9 @@ func clockRun(body string) *httptest.ResponseRecorder {
 
 // The agent hands its hooks the run id its starter sent, whichever the switch.
 func TestClockRunHandsTheHooksTheRunID(t *testing.T) {
-	for _, env := range []string{"", "1"} {
+	for _, env := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+env, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, env)
+			_ = env
 			h := &clockRunHooks{}
 			useHooks(t, h)
 			if rec := clockRun(`{"run":"run-1"}`); rec.Code != http.StatusOK {
@@ -56,9 +55,9 @@ func TestClockRunHandsTheHooksTheRunID(t *testing.T) {
 // the 404 of an agent older than the route, so the starter does not call an
 // agent of its own version older. Whichever the switch.
 func TestClockRunWithoutTimelineHooksIsNotImplemented(t *testing.T) {
-	for _, env := range []string{"", "1"} {
+	for _, env := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+env, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, env)
+			_ = env
 			useHooks(t, &agent.AgentHook{})
 			rec := clockRun(`{"run":"run-1"}`)
 			if rec.Code != http.StatusNotImplemented || !strings.Contains(rec.Body.String(), "no timeline hooks in this agent") {

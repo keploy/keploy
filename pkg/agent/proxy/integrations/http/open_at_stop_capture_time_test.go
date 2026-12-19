@@ -19,9 +19,9 @@ func TestPreStopAnswerDeliveredAfterWakeIsAnswered(t *testing.T) {
 	watchReq := []byte("GET /v1/buckets/app?watch=true HTTP/1.1\r\nHost: cfg.example\r\nX-Config-Bucket-Version: 1\r\n\r\n")
 	answer := []byte("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"version\":2}")
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			h := &HTTP{Logger: zaptest.NewLogger(t)}
 			sess, sendReq, closeReq, sendResp, closeResp, mocks := newTestSession(t)
 			mgr := syncMock.New(nil)
@@ -85,9 +85,9 @@ func TestPostStopAnswerDeliveredAfterWakeIsOpenAtStopOnly(t *testing.T) {
 	watchReq := []byte("GET /v1/buckets/app?watch=true HTTP/1.1\r\nHost: cfg.example\r\nX-Config-Bucket-Version: 1\r\n\r\n")
 	answer := []byte("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"version\":2}")
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			h := &HTTP{Logger: zaptest.NewLogger(t)}
 			sess, sendReq, closeReq, sendResp, closeResp, mocks := newTestSession(t)
 			mgr := syncMock.New(nil)
@@ -151,9 +151,9 @@ func TestPostStopAnswerDeliveredAfterWakeIsOpenAtStopOnly(t *testing.T) {
 func TestOpenAtStopCaptureWatermarkWaitsBehindAndEmitsPastStop(t *testing.T) {
 	watchReq := []byte("GET /v1/buckets/app?watch=true HTTP/1.1\r\nHost: cfg.example\r\n\r\n")
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			h := &HTTP{Logger: zaptest.NewLogger(t)}
 			sess, sendReq, closeReq, _, closeResp, mocks := newTestSession(t)
 			mgr := syncMock.New(nil)

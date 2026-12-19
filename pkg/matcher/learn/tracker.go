@@ -10,7 +10,6 @@ import (
 	"unsafe"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // Tracker keeps, for the test that is running, the mocks F has served in it
@@ -615,9 +614,8 @@ func (t *Tracker) BeginAwaitingAt(at time.Time) {
 func (t *Tracker) beginAt(at time.Time) func() {
 	say := t.closeUnread()
 	t.epoch++
-	if provenswitch.On() {
-		t.keepRun(ranCalls(t.served, t.orderLocked()))
-	}
+	t.keepRun(ranCalls(t.served, t.orderLocked()))
+
 	t.served = nil
 	t.before, t.mocks, t.kept, t.httpPuts = t.mocks, nil, nil, nil
 	t.answered = nil
@@ -1813,7 +1811,7 @@ func (t *Tracker) Served(n uint64, e Earlier) {
 		// the one its test's end saw. A later call's copy rule then cannot
 		// tell where F served it among other served sources, and refuses
 		// (servedOrder).
-		if n > t.setEpoch && provenswitch.On() {
+		if n > t.setEpoch {
 			t.keepRun(ranCalls([]Earlier{e}, Order{}))
 		}
 	case e.StartUp && e.Own:

@@ -217,9 +217,9 @@ func runScaleMeasure(t *testing.T, rtCount, startupCount, rtPad, startupPad, num
 //  2. Doubling readThrough & startup counts (120 -> 240) stays under 1 MiB/UMP
 //     (vs ~41.5 MiB/UMP on main).
 func TestPR0_ScaleInvariance_ReadThroughAndStartupCache(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			const numTests = 12
 			allocSmall := runScaleMeasure(t, 120, 120, 4096, 2048, numTests)
 			allocLarge := runScaleMeasure(t, 120, 120, 16384, 8192, numTests)
@@ -244,9 +244,9 @@ func TestPR0_ScaleInvariance_ReadThroughAndStartupCache(t *testing.T) {
 // peak(k) <= peak(2) + 8 MiB for k = 3..60 (no monotonic heap growth across
 // tests).
 func TestPR0_PeakHeapFlatAcross60UMPs(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			prevHooks := ActiveHooks
 			ActiveHooks = &captureHook{}
 			t.Cleanup(func() { ActiveHooks = prevHooks })
@@ -394,9 +394,9 @@ func TestPR0_PeakHeapFlatAcross60UMPs(t *testing.T) {
 // an uncached reference agent (SetStartupCacheBudget(0)), asserting identical
 // staged startup/per-test mock names and read-through answers at every step.
 func TestPR0_DifferentialEquivalence_AllStagingTransitions(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			prevHooks := ActiveHooks
 			ActiveHooks = &captureHook{}
 			t.Cleanup(func() { ActiveHooks = prevHooks })

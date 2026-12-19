@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func makeOpenAtStopHTTP1Mock(name string, reqAt time.Time) *models.Mock {
@@ -87,9 +86,9 @@ func drainMocksFromChan(ch <-chan *models.Mock, want int, timeout time.Duration)
 // after StartupMockTestCaseWindow (5) kept test windows have resolved, in both
 // KEPLOY_PROVEN modes.
 func TestOpenAtStopMocksFlushPastStartupWindow(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			outCh := make(chan *models.Mock, 32)
 			mgr := New(nil)
@@ -136,9 +135,9 @@ func TestOpenAtStopMocksFlushPastStartupWindow(t *testing.T) {
 // per-test reapers (duplicate keep=false ResolveRange and
 // DeleteMocksStrictlyBefore) flush OpenAtStop mocks instead of pruning them.
 func TestOpenAtStopMocksSurviveDuplicateWindowAndDeleteBefore(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			outCh := make(chan *models.Mock, 32)
 			mgr := New(nil)
@@ -206,9 +205,9 @@ func TestOpenAtStopMockDropDoesNotLeaveOutTests(t *testing.T) {
 // finishes, in both KEPLOY_PROVEN modes.
 func TestOpenAtStopBootWatchReachesStreamPastStartupWindow(t *testing.T) {
 	for _, where := range []string{"boot", "between-tests"} {
-		for _, proven := range []string{"", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run(where+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
+				_ = proven
 				m := New(nil)
 				out := make(chan *models.Mock, 256)
 				m.SetOutputChannel(out)
@@ -288,9 +287,9 @@ func TestOpenAtStopMocksUnboundReapersAndPressure(t *testing.T) {
 		}
 	}
 
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			t.Run("unbound-duplicate-ResolveRange", func(t *testing.T) {
 				mgr := New(nil)

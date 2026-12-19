@@ -8,7 +8,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -174,13 +173,14 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 	if err != nil {
 		return err
 	}
-	if provenswitch.On() {
+	{
 		if learnNewSet != nil {
 			if err := learnNewSet(); err != nil {
 				return err
 			}
 		}
 		m.NewVariableSet()
+
 	}
 	m.keepRunOnlyForAnExactStartUp(models.BaseTime)
 	if m.testHookRearm != nil {

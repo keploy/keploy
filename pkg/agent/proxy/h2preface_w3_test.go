@@ -19,7 +19,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/net/http2"
@@ -351,11 +350,6 @@ type h2Replay struct {
 // without it, on a connection whose HTTP/2 parser is a probe.
 func startH2Replay(t *testing.T, proven bool) *h2Replay {
 	t.Helper()
-	if proven {
-		t.Setenv(provenswitch.Env, "1")
-	} else {
-		t.Setenv(provenswitch.Env, "")
-	}
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_TEST
 	core, logs := observer.New(zap.DebugLevel)

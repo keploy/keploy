@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // TestTwoValues_TimeByFormAllowsCoincidenceOnlyWhenBothAreProvenTimes pins that
@@ -14,13 +13,13 @@ import (
 // strict/unmarked variables, mixed time+non-time pairs, and minted variables
 // are still refused in both KEPLOY_PROVEN modes.
 func TestTwoValues_TimeByFormAllowsCoincidenceOnlyWhenBothAreProvenTimes(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven_off"
 		if proven == "1" {
 			mode = "proven_on"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			const live = "1764900000"
 			t1 := Binding{Name: "created_at", Value: live, Recorded: "1764886801", Mock: "mock-3319", Place: "body.docs.msgs.0.created_at.$numberLong", TimeByForm: true}
 			t2NextSec := Binding{Name: "created_at-2", Value: live, Recorded: "1764886802", Mock: "mock-3404", Place: "body.docs.msgs.0.created_at.$numberLong", TimeByForm: true}

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // TestOpaqueHexTokensLearnedAsNoise verifies that opaque random hex tokens
@@ -94,13 +93,13 @@ func TestOpaqueHexTokensLearnedAsNoise(t *testing.T) {
 		},
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven_unset"
 		if proven == "1" {
 			mode = "proven_1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			for _, tc := range noiseCases {
 				t.Run(tc.name, func(t *testing.T) {
 					dc := NewDriftCache()

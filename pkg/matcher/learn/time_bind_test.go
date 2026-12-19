@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func TestTimeBindByForm(t *testing.T) {
@@ -33,13 +32,13 @@ func TestTimeBindByForm(t *testing.T) {
 	uuid1 := Leaf{Path: "body.item_id", Type: String, Value: "c232ab00-9414-11ec-b3c8-9f6bdeced846"}
 	nonInstant := Leaf{Path: "body.label", Type: String, Value: "cluster-alpha"}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven_off"
 		if proven == "1" {
 			mode = "proven_on"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			cases := []struct {
 				name          string
 				place         string

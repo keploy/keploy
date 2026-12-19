@@ -1049,27 +1049,20 @@ func TestATestCasesNumberKeyInAnyCaseKeepsItsField(t *testing.T) {
 	}
 }
 
-// A packed repeated scalar (flags, one field holding every element) compares
-// as its elements with protos, as its JSON array does, as test.ignoreOrdering
-// says (keploy/enterprise#4091: the user's ordering contract holds with
-// protos as without): order ignored, in any order; order kept, a permutation
-// fails, and the learner, told the replay's ignoreOrdering as auto-replay
-// tells it, says the order changed and learns nothing. The same list
-// written one element per line (unpacked), as a parser reads it, is no
-// difference either way.
-func TestAPackedListPermutedPassesIgnoringOrderWithProtos(t *testing.T) {
+// In proven mode response repeated fields are compared in order even when
+// test.ignoreOrdering is set: a permuted packed repeated scalar fails with
+// UNSTABLE_ORDER, while the same list unpacked in the same order passes.
+func TestAPackedListPermutedFailsInProvenModeWithProtos(t *testing.T) {
 	const rec, live = "1: {\"o-1\"}\n5: {`010001`}", "1: {\"o-1\"}\n5: {`000101`}"
 	for _, ignoreOrdering := range []bool{true, false} {
 		r := protoReplayer(t)
 		r.config.Test.IgnoreOrdering = ignoreOrdering
 		pass, res := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live))
-		if pass != ignoreOrdering {
-			t.Errorf("ignoring order %v: passed %v", ignoreOrdering, pass)
+		if pass {
+			t.Errorf("ignoring order %v: permuted packed list passed in proven mode", ignoreOrdering)
 		}
-		if !ignoreOrdering {
-			if paths, skipped, why, _ := grpcMatcher.NoiseFieldPaths(*res, ignoreOrdering); why != "" || len(paths) != 0 || len(skipped) != 1 || skipped[0].Path != "5" || skipped[0].Reason != "UNSTABLE_ORDER" {
-				t.Errorf("order kept: learned %v refused %+v why %q; want 5 UNSTABLE_ORDER alone", paths, skipped, why)
-			}
+		if paths, skipped, why, _ := grpcMatcher.NoiseFieldPaths(*res, false); why != "" || len(paths) != 0 || len(skipped) != 1 || skipped[0].Path != "5" || skipped[0].Reason != "UNSTABLE_ORDER" {
+			t.Errorf("ignoring order %v: learned %v refused %+v why %q; want 5 UNSTABLE_ORDER alone", ignoreOrdering, paths, skipped, why)
 		}
 		if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n5: 1\n5: 0\n5: 1")); !pass {
 			t.Errorf("ignoring order %v: the same list unpacked failed", ignoreOrdering)
@@ -1083,11 +1076,9 @@ func TestAPackedListPermutedPassesIgnoringOrderWithProtos(t *testing.T) {
 	}
 }
 
-// A repeated scalar inside a map's value, where no name path reaches, is
-// compared as its elements in any order too when order is ignored, and in
-// its order when order is kept; the map's entries compare in any order
-// either way.
-func TestAPackedListInAMapValuePermutedPassesIgnoringOrder(t *testing.T) {
+// A map's entries compare in any order, while a repeated scalar inside a map's
+// value is compared in order in proven mode even when ignoreOrdering is set.
+func TestAPackedListInAMapValueComparesInOrderInProvenMode(t *testing.T) {
 	dir := t.TempDir()
 	const proto = `syntax = "proto3";
 package demo;
@@ -1112,8 +1103,8 @@ message Order {
 		if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n"+entry("b", "04")+"\n"+entry("a", "010203"))); !pass {
 			t.Errorf("ignoring order %v: a map's entries in another order failed", ignoreOrdering)
 		}
-		if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n"+entry("a", "030102")+"\n"+entry("b", "04"))); pass != ignoreOrdering {
-			t.Errorf("ignoring order %v: a map value's list in another order passed %v", ignoreOrdering, pass)
+		if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n"+entry("a", "030102")+"\n"+entry("b", "04"))); pass {
+			t.Errorf("ignoring order %v: a map value's list in another order passed in proven mode", ignoreOrdering)
 		}
 		if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n"+entry("a", "030104")+"\n"+entry("b", "04"))); pass {
 			t.Errorf("ignoring order %v: a map value's list of other elements passed", ignoreOrdering)
@@ -1165,11 +1156,15 @@ message G { string id = 1; }
 			t.Errorf("%s: a list sorted by the run's protos passed", name)
 		}
 	}
-	// The recorded release's own schema sorts it.
+	// In proven mode response repeated lists are compared in order even with
+	// the recorded release's schema, while unpacking the same order still matches.
 	r := protoReplayer(t)
 	r.config.Test.IgnoreOrdering = true
 	r.SetGrpcSchemaSource(&fakeSchemas{recorded: map[string]*protoschema.Schema{"set-1": ordersSchema(t, ordersProto)}, recordedLabel: "release:app:v1"})
-	if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live)); !pass {
-		t.Error("with the recorded release's schema, a list in another order failed")
+	if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live)); pass {
+		t.Error("in proven mode, a permuted packed list passed")
+	}
+	if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n5: 1\n5: 0\n5: 1")); !pass {
+		t.Error("with the recorded release's schema, the same list unpacked in order failed")
 	}
 }

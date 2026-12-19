@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -52,7 +51,6 @@ var keyAtName = models.ClientCaseBind{Name: "key", Recorded: "app-1", Place: "bo
 // and nothing is warned: a call that uses it before its request came misses
 // with that reason, and one after binds.
 func TestAClientTestsRequestBindsTheVariableBoundAtItsTestCase(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	at := time.Date(2026, 11, 9, 7, 1, 42, 0, time.UTC)
 	p, mm, logs, open := caseBindsProxy(t)
 	p.TakeClientCases("test-1", []models.ClientCase{appsCase("post-apps-1", keyAtName)})
@@ -96,7 +94,6 @@ func TestAClientTestsRequestBindsTheVariableBoundAtItsTestCase(t *testing.T) {
 // opening, with none given again, is noted nothing either. Cases given with
 // no variable bound at them leave none, and drop what was left.
 func TestACaseBindsNoteIsLeftForItsOwnTestsScopeOnly(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p, mm, logs, open := caseBindsProxy(t)
 	p.TakeClientCases("test-1", []models.ClientCase{appsCase("post-apps-1", keyAtName)})
 	mm.OpenExactTest("test-2", nil, nil)
@@ -123,7 +120,6 @@ func TestACaseBindsNoteIsLeftForItsOwnTestsScopeOnly(t *testing.T) {
 // the variable unbound, noted with why, so every call that uses it misses.
 // The n-th request of a key pairs with the n-th recorded one.
 func TestAClientTestsRequestBindsNothingItCannotShow(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	at := time.Date(2026, 11, 9, 7, 1, 42, 0, time.UTC)
 	for _, tc := range []struct {
 		name   string
@@ -181,27 +177,7 @@ func TestAClientTestsRequestBindsNothingItCannotShow(t *testing.T) {
 // no replay pairs the requests all the same, and binds nothing.
 func TestAClientTestsRequestsAreTakenOnlyWhereTheyBind(t *testing.T) {
 	at := time.Date(2026, 11, 9, 7, 1, 42, 0, time.UTC)
-	t.Setenv(provenswitch.Env, "")
-	p, mm, _, open := caseBindsProxy(t)
-	p.TakeClientCases("test-1", []models.ClientCase{appsCase("post-apps-1", keyAtName)})
-	open()
-	p.TakeIncoming(liveApps(`{"name":"app-2"}`), "", nil, at)
-	if _, ok := mm.vars.Lookup("key"); ok || p.WantsIncoming() || mm.vars.Unbound("key") != "" {
-		t.Fatal("the switch off: a client test's request bound or noted its variable, or the proxy asks for requests")
-	}
-
-	t.Setenv(provenswitch.Env, "1")
-	p, mm, _, open = caseBindsProxy(t)
-	p.TakeClientCases("test-1", []models.ClientCase{appsCase("post-apps-1", keyAtName)})
-	open()
-	t.Setenv(provenswitch.Env, "")
-	p.TakeIncoming(liveApps(`{"name":"app-2"}`), "", nil, at)
-	t.Setenv(provenswitch.Env, "1")
-	if _, ok := mm.vars.Lookup("key"); ok || !p.WantsIncoming() {
-		t.Fatal("a request taken with the switch off bound its test's variable, or was paired")
-	}
-
-	p, _, _, _ = caseBindsProxy(t)
+	p, _, _, _ := caseBindsProxy(t)
 	p.TakeClientCases("test-1", []models.ClientCase{appsCase("post-apps-1")})
 	if p.WantsIncoming() {
 		t.Fatal("no variable is bound at the test's requests: the proxy asks for them")
@@ -253,7 +229,6 @@ func TestAClientTestsRequestsAreTakenOnlyWhereTheyBind(t *testing.T) {
 // before then misses. One whose body did not come whole binds nothing and
 // notes why.
 func TestAComingRequestBindsItsVariableOnceItsBodyEnded(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	at := time.Date(2026, 11, 9, 7, 1, 42, 0, time.UTC)
 	p, mm, _, open := caseBindsProxy(t)
 	p.learnTracker.Begin()
@@ -291,16 +266,6 @@ func TestAComingRequestBindsItsVariableOnceItsBodyEnded(t *testing.T) {
 		t.Fatalf("the learn step placed %+v once its body ended", got)
 	}
 
-	// Under the switch off it takes nothing.
-	p, _, _, open = caseBindsProxy(t)
-	p.TakeClientCases("test-1", []models.ClientCase{appsCase("post-apps-1", keyAtName)})
-	open()
-	t.Setenv(provenswitch.Env, "0")
-	if done, words := p.TakeComing(liveApps(""), at, nil); done != nil || words {
-		t.Fatal("the switch off took a coming request")
-	}
-	t.Setenv(provenswitch.Env, "1")
-
 	p, mm, _, open = caseBindsProxy(t)
 	p.TakeClientCases("test-1", []models.ClientCase{appsCase("post-apps-1", keyAtName)})
 	open()
@@ -326,7 +291,6 @@ func TestAComingRequestBindsItsVariableOnceItsBodyEnded(t *testing.T) {
 // the variable stays as bound, bound once; one bound in the body binds
 // then, and not where keploy could not read the body.
 func TestAComingRequestBindsAVariableOfItsHeadersAsItArrives(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	at := time.Date(2026, 11, 9, 7, 1, 42, 0, time.UTC)
 	keyAtHeader := models.ClientCaseBind{Name: "key", Recorded: "app-1", Place: "header.X-App"}
 	idAtPath := models.ClientCaseBind{Name: "id", Recorded: "apps", Place: "url.path[0]"}
@@ -409,7 +373,6 @@ func TestAComingRequestBindsAVariableOfItsHeadersAsItArrives(t *testing.T) {
 // holds its word, though it came first, and the other request leaves it. A
 // request keploy could not read pairs by order, as the learn step's does.
 func TestSwappedRequestsOfOneCallBindAtTheirOwnTestCase(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	at := time.Date(2026, 11, 9, 7, 1, 42, 0, time.UTC)
 	cases := func() []models.ClientCase {
 		first, second := appsCase("post-apps-1"), appsCase("post-apps-2", keyAtName)
@@ -456,7 +419,6 @@ func TestSwappedRequestsOfOneCallBindAtTheirOwnTestCase(t *testing.T) {
 // application took the second, the call misses (fail closed), and where it
 // sends one value again, the call is answered.
 func TestAValueSentAgainBindsAtItsFirstSendAndMissesWhereTheSecondDiffers(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	at := time.Date(2026, 11, 9, 7, 1, 42, 0, time.UTC)
 	for _, tc := range []struct {
 		name, first, second, answered, missed string
@@ -491,7 +453,6 @@ func TestAValueSentAgainBindsAtItsFirstSendAndMissesWhereTheSecondDiffers(t *tes
 // Under KEPLOY_PROVEN, the per-call MISS note must state that this agent has
 // no request taker rather than blaming the test for not sending a request.
 func TestCaseBindsNotesMissingRequestTakerInsteadOfBlamingTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p, mm, logs, open := caseBindsProxy(t)
 	wired := false
 	p.SetRequestTakerCheck(func() bool { return wired })

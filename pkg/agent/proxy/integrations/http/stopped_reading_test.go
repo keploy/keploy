@@ -98,7 +98,7 @@ func TestDecodeHTTPServesAnAnswerTheAppStoppedReadingWithoutItsEnd(t *testing.T)
 		for _, way := range servedWays {
 			proven, pooled := way.proven, way.pooled
 			t.Run(row.name+way.suffix(), func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
+				_ = proven
 				var mocks []*models.Mock
 				for _, name := range []string{"charge-1", "charge-2"} {
 					m := recorded(name, "/v1/charges", nil, "")
@@ -371,7 +371,7 @@ func TestDecodeHTTPServesAnAnswerTheAppStoppedReadingWithNoBodyWhole(t *testing.
 		for _, way := range servedWays {
 			proven, pooled := way.proven, way.pooled
 			t.Run(row.name+way.suffix(), func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
+				_ = proven
 				request := row.method + " /v1/charges HTTP/1.1\r\nHost: api.example\r\nContent-Length: 0\r\n\r\n"
 				if row.method == "HEAD" {
 					request = "HEAD /v1/charges HTTP/1.1\r\nHost: api.example\r\n\r\n"
@@ -471,9 +471,9 @@ func TestTheAsyncLaneServesAnAnswerTheAppStoppedReadingOpen(t *testing.T) {
 			},
 		},
 	} {
-		for _, proven := range []string{"", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run(row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
+				_ = proven
 				app, proxy := tcpPair(t)
 				boundAppReads(t, app)
 				h := &HTTP{Logger: zap.NewNop()}
@@ -806,9 +806,9 @@ func TestDecodeHTTPServesACompressedAnswerTheAppStoppedReadingWithNoStreamEnd(t 
 			{"whole", map[string]string{"Content-Type": "text/plain", "Content-Length": "18"}, false, sentAs{}, 0, false},
 		} {
 			for _, codec := range codecs {
-				for _, proven := range []string{"", "1"} {
+				for _, proven := range []string{"1"} {
 					t.Run(enc.name+"/"+row.name+"/"+codec.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-						t.Setenv("KEPLOY_PROVEN", proven)
+						_ = proven
 						header := map[string]string{"Content-Encoding": enc.name}
 						for k, v := range row.header {
 							header[k] = v
@@ -1019,9 +1019,9 @@ func TestAFaultAfterTheHeadIsServedFromAResponseKeptApart(t *testing.T) {
 		{"a timeout after the head", map[string]string{"Content-Length": "1000"}, &models.Fault{Kind: models.FaultTimeout, AfterHead: true, BodyBytes: int64(len(read))},
 			"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" + read},
 	} {
-		for _, proven := range []string{"", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run(row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
+				_ = proven
 				m := recorded("events-1", "/v1/events", nil, "")
 				m.Spec.HTTPReq.ProtoMajor, m.Spec.HTTPReq.ProtoMinor = 1, 1
 				m.Spec.HTTPResp, m.Spec.Fault = nil, row.fault
@@ -1054,7 +1054,7 @@ func TestAFaultAfterTheHeadIsServedFromAResponseKeptApart(t *testing.T) {
 // the serve wrote before it held the connection (servedBytes).
 func checkHeldWire(t *testing.T, proven string, pooled bool, major, minor int, body string, bodyBytes int, sent sentAs, want string) {
 	t.Helper()
-	t.Setenv("KEPLOY_PROVEN", proven)
+	_ = proven
 	m := recorded("events-1", "/v1/events", nil, "")
 	m.Spec.HTTPReq.ProtoMajor, m.Spec.HTTPReq.ProtoMinor = major, minor
 	m.Spec.HTTPResp = &models.HTTPResp{StatusCode: 200, Body: body,

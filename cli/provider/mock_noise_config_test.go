@@ -9,7 +9,6 @@ import (
 
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // keploy.yml's test.globalNoise reaches the config of keploy mock replay, the
@@ -22,7 +21,6 @@ import (
 // case, and a dotted key decodes only in a build with the viper_bind_struct
 // tag, as keploy's release is and a plain go test is not.
 func TestMockReplayReadsKeployYmlNoise(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	original := NativeCommandSupported
 	t.Cleanup(func() { NativeCommandSupported = original })
 	RegisterNativeCommandSupport(func(string, string) bool { return true })

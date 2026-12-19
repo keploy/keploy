@@ -23,7 +23,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/export"
 	postmanimport "go.keploy.io/server/v3/pkg/service/import"
 	"go.keploy.io/server/v3/utils"
@@ -854,7 +853,7 @@ func (t *Tools) Templatize(ctx context.Context) error {
 		}
 	}
 	if len(unknown) > 0 {
-		if provenswitch.On() || t.config.Templatize.TestSetsFromCommandLine {
+		if true || t.config.Templatize.TestSetsFromCommandLine {
 			err := fmt.Errorf("the test set(s) %s named for keploy templatize are not recorded", strings.Join(unknown, ", "))
 			utils.LogError(t.logger, err, "keploy templatize names a test set that is not recorded, so it templatizes none",
 				zap.Strings("notRecorded", unknown),
@@ -865,7 +864,7 @@ func (t *Tools) Templatize(ctx context.Context) error {
 		t.logger.Warn("keploy.yml's templatize.testSets names a test set that is not recorded, so keploy templatize leaves it out",
 			zap.Strings("notRecorded", unknown),
 			zap.Strings("recorded", all),
-			zap.String("next_step", "remove the set from templatize.testSets in keploy.yml, or record it with keploy record; named with -t, or with the proven switch on, a set that is not recorded fails the run"))
+			zap.String("next_step", "remove the set from templatize.testSets in keploy.yml, or record it with keploy record; a set that is not recorded fails the run"))
 		testSets = known
 	}
 

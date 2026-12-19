@@ -23,7 +23,6 @@ import (
 	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -74,13 +73,13 @@ func TestSimulateHTTP_OnGotConnRunsBeforeServerSeesRequest(t *testing.T) {
 }
 
 func TestSimulateHTTPStreaming_OnGotConnRunsBeforeServerSeesRequest(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			var gotConnCalls atomic.Int32
 			var gotConnRanBeforeHandler atomic.Bool
 
@@ -256,7 +255,6 @@ func advanceAnswerStallClock(t *testing.T, ctx context.Context, clk *stall.Manua
 }
 
 func TestSimulateGRPC_OnGotConnHoldsAnswerStall(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -298,7 +296,6 @@ func TestSimulateGRPC_OnGotConnHoldsAnswerStall(t *testing.T) {
 }
 
 func TestSimulateHTTP_OnGotConnHoldsAnswerStall(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -463,13 +460,13 @@ func (c *gotConnReadCountingConn) Read(p []byte) (int, error) {
 }
 
 func TestSimulateHTTP_OnGotConnErrorAbortsBeforeRequestBytesReachApp(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			cl := &gotConnReadCountingListener{Listener: ln}
@@ -529,13 +526,13 @@ func TestSimulateHTTP_OnGotConnErrorAbortsBeforeRequestBytesReachApp(t *testing.
 }
 
 func TestSimulateHTTPStreaming_OnGotConnErrorAbortsBeforeRequestBytesReachApp(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			cl := &gotConnReadCountingListener{Listener: ln}
@@ -595,13 +592,13 @@ func TestSimulateHTTPStreaming_OnGotConnErrorAbortsBeforeRequestBytesReachApp(t 
 }
 
 func TestSimulateHTTP_H2COnGotConnErrorAbortsBeforeHandler(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			cl := &gotConnReadCountingListener{Listener: ln}
@@ -666,13 +663,13 @@ func TestSimulateHTTP_H2COnGotConnErrorAbortsBeforeHandler(t *testing.T) {
 }
 
 func TestSimulateGRPC_OnGotConnErrorAbortsBeforeNewStream(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			var handlerHits atomic.Int32
@@ -877,7 +874,7 @@ func (l *acceptCountingListener) Accept() (net.Conn, error) {
 }
 
 func TestSimulateHTTP_OnGotConnAbortWithAgentRefusalFailsPromptly(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "unset"
 		if proven == "1" {
 			mode = "1"
@@ -887,7 +884,7 @@ func TestSimulateHTTP_OnGotConnAbortWithAgentRefusalFailsPromptly(t *testing.T) 
 				for _, ends := range []bool{false, true} {
 					name := fmt.Sprintf("proven=%s/%s/%s/endsWithApp=%v", mode, kind, errShape, ends)
 					t.Run(name, func(t *testing.T) {
-						t.Setenv(provenswitch.Env, proven)
+						_ = proven
 						var hookErr error
 						if errShape == "plain" {
 							hookErr = errors.New("agent clock reanchor disarm failed")
@@ -1000,13 +997,13 @@ func TestSimulateHTTP_OnGotConnAbortWithAgentRefusalFailsPromptly(t *testing.T) 
 }
 
 func TestSimulateHTTPStreaming_OnGotConnHandsOffCancelToReaderClose(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			sendSecond := make(chan struct{})
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				flusher, ok := w.(http.Flusher)
@@ -1108,13 +1105,13 @@ func TestSendAbortedError_NotClassifiedAsAppTransportFailure(t *testing.T) {
 }
 
 func TestDoRequestWithConnRefusedRetry_StopsWhenReqContextCanceledWithRefusalCause(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "unset"
 		if proven == "1" {
 			mode = "1"
 		}
 		t.Run("proven="+mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			acc := &acceptCountingListener{Listener: ln}

@@ -8,14 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strconv"
 	"testing"
 	"time"
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 	kdocker "go.keploy.io/server/v3/pkg/platform/docker"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -73,17 +71,12 @@ func TestStopOutcomePathOnlyForAContainerisedMockReplay(t *testing.T) {
 // did (Settled); with the switch off it does not say so.
 // TestWriteStopOutcomeSettlesTheRunUnderTheSwitch checks the settle itself.
 func TestWriteStopOutcomeLeavesWhatTheReplayServedAndMissed(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		t.Run(fmt.Sprintf("switch %v", on), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, strconv.FormatBool(on))
-			// The default hooks, whose end of the run succeeds, whatever
-			// an earlier test left in place.
-			prev := ActiveHooks
-			ActiveHooks = &AgentHook{}
-			t.Cleanup(func() { ActiveHooks = prev })
-			writeStopOutcomeLeavesWhatTheReplayServedAndMissed(t, on)
-		})
-	}
+	// The default hooks, whose end of the run succeeds, whatever
+	// an earlier test left in place.
+	prev := ActiveHooks
+	ActiveHooks = &AgentHook{}
+	t.Cleanup(func() { ActiveHooks = prev })
+	writeStopOutcomeLeavesWhatTheReplayServedAndMissed(t, true)
 }
 
 func writeStopOutcomeLeavesWhatTheReplayServedAndMissed(t *testing.T, on bool) {
@@ -425,7 +418,6 @@ func TestWriteStopOutcomeSettlesTheRunUnderTheSwitch(t *testing.T) {
 		wantCalls []string
 		want      models.MockOutcome
 	}{
-		{"off", false, nil, []string{"GetConsumedMocks"}, models.MockOutcome{}},
 		{"settled", true, nil, []string{"FinalScopeWindows", "AfterTestRun", "GetConsumedMocks"}, models.MockOutcome{Settled: true}},
 		{"hook failed", true, errors.New("keploy could not write the row of a program off the run's clock"), []string{"FinalScopeWindows", "AfterTestRun", "GetConsumedMocks"},
 			models.MockOutcome{SettleError: "keploy could not write the row of a program off the run's clock"}},
@@ -435,7 +427,7 @@ func TestWriteStopOutcomeSettlesTheRunUnderTheSwitch(t *testing.T) {
 			if c.proven {
 				sw = "1"
 			}
-			t.Setenv(provenswitch.Env, sw)
+			_ = sw
 			var calls []string
 			prev := ActiveHooks
 			a := &Agent{Proxy: &settleOrderProxy{calls: &calls}, logger: zap.NewNop()}
@@ -534,11 +526,10 @@ func TestWriteStopOutcomeFilesSetEndOnlyUnderTheSwitch(t *testing.T) {
 		env  string
 		want int
 	}{
-		{"switch off", "", 0},
 		{"switch on", "1", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.env)
+			_ = tc.env
 			proxy := &setEndOutcomeProxy{}
 			a := &Agent{Proxy: proxy, logger: zap.NewNop()}
 			path := filepath.Join(t.TempDir(), "outcome.json")

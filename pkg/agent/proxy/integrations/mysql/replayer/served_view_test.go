@@ -83,7 +83,6 @@ func statementCtx(id uint32, query string) *wire.DecodeContext {
 // there"): one MySQL query anywhere earlier in a set refused every learned
 // value after it.
 func TestEveryMySQLCommandServeStatesTheViewItGave(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	const (
 		unstated = "where its adapter did not say what it gave the application there"
 		path     = "body.ref"
@@ -170,23 +169,6 @@ func longDataReq(id uint32, data string) mysql.Request {
 	}}
 }
 
-// With the proven switch off the command phase states nothing, and serves
-// as it did: the same answer, and the recording read as a serve no adapter
-// stated (which no learn step reads with the switch off).
-func TestAMySQLServeStatesNothingWithTheSwitchOff(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "0")
-	const query = "SELECT v FROM kv WHERE id = ?"
-	at := diffBase.Add(time.Millisecond)
-	served := diffPrepareMock("prep", "c1", query, 1, at)
-	r, resp := servedOn(t, learn.NewTracker(), []*models.Mock{served}, served, prepareReq(query), statementCtx(4241, query))
-	if r.AsRecorded() || r.Live() {
-		t.Fatalf("%s read as recorded %v, with a view %v; want nothing stated with the switch off", served.Name, r.AsRecorded(), r.Live())
-	}
-	if ok, _ := resp.Message.(*mysql.StmtPrepareOkPacket); ok == nil || ok.StatementID != 4242 {
-		t.Fatalf("the PREPARE was answered with %+v; want this connection's next statement id, 4242", resp.Message)
-	}
-}
-
 // A poller on Go's database/sql over go-sql-driver/mysql, with
 // interpolateParams off (its default), prepares its query anew on every call
 // that has arguments, executes it and closes it, all on one connection. F
@@ -200,7 +182,6 @@ func TestAMySQLServeStatesNothingWithTheSwitchOff(t *testing.T) {
 // refused every changed value as one that may stand where keploy could not
 // read what it gave the application.
 func TestADatabaseSQLPollerPreparingOneStatementAnewIsOneView(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	const (
 		polls      = 16
 		path       = "body.ref"

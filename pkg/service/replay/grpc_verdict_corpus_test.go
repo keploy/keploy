@@ -429,9 +429,13 @@ func grpcVariants(recorded, live string, names map[string]string) []grpcVariant 
 				expect: func(v grpcVerdict, schema bool) bool {
 					return failedAs(v, "MEDIUM", "SCHEMA_UNCHANGED") && notLearned(v)
 				}},
-			grpcVariant{name: "list-reordered", rule: "a list in another order passes when ordering is ignored (the default), read with the recorded schema or not (keploy/enterprise#4091: the user's ordering contract holds with protos as without)",
-				live:   strings.Join(swapped, "\n"),
-				expect: func(v grpcVerdict, _ bool) bool { return v.Status == "passed" }},
+			grpcVariant{name: "list-reordered", rule: "in proven mode response repeated fields are compared in order even when ignoreOrdering is set, so a reordered list fails and is never learned",
+				live: strings.Join(swapped, "\n"),
+				schemaChange: func(before, now grpcVerdict) bool {
+					return before.Status == "passed" && failedAs(now, "MEDIUM", "SCHEMA_UNCHANGED") && notLearned(now)
+				},
+				schemaWhy: "in proven mode response repeated fields are compared in order, so a reordered list fails and is never learned",
+				expect:    func(v grpcVerdict, _ bool) bool { return failedAs(v, "MEDIUM", "SCHEMA_UNCHANGED") && notLearned(v) }},
 			grpcVariant{name: "list-reordered-order-kept", rule: "a list in another order, ordering kept, fails and is never learned",
 				live: strings.Join(swapped, "\n"), keepOrder: true,
 				schemaChange: func(before, now grpcVerdict) bool {

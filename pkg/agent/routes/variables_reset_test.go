@@ -19,7 +19,6 @@ import (
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 )
@@ -79,10 +78,9 @@ func TestAMockFilterStartsATestsVariables(t *testing.T) {
 		want   string
 	}{
 		{"1", "filter reset bind:id=u1"},
-		{"0", "filter"},
 	} {
 		t.Run("KEPLOY_PROVEN="+tc.proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+			_ = tc.proven
 			var events []string
 			a := &Agent{logger: zap.NewNop(), svc: paramsSvc{events: &events}}
 			rec := httptest.NewRecorder()
@@ -97,7 +95,6 @@ func TestAMockFilterStartsATestsVariables(t *testing.T) {
 // A filter that fails swapped no pool in, and begins no test: the variables
 // stay with the pool they were bound against.
 func TestAFailedMockFilterBeginsNoTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	var events []string
 	a := &Agent{logger: zap.NewNop(), svc: paramsSvc{events: &events, failFilter: true}}
 	rec := httptest.NewRecorder()
@@ -110,7 +107,6 @@ func TestAFailedMockFilterBeginsNoTest(t *testing.T) {
 // An agent that cannot begin the test's variables fails the filter, after it
 // applied, so keploy test does not run the test case as if they were bound.
 func TestAMockFilterWhoseVariablesCannotBeginFails(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	var events []string
 	a := &Agent{logger: zap.NewNop(), svc: paramsSvc{events: &events}}
 	rec := httptest.NewRecorder()
@@ -125,14 +121,7 @@ func TestAMockFilterWhoseVariablesCannotBeginFails(t *testing.T) {
 func TestHandleTestVariables(t *testing.T) {
 	var events []string
 	a := &Agent{logger: zap.NewNop(), svc: paramsSvc{events: &events}}
-	t.Setenv(provenswitch.Env, "0")
 	rec := httptest.NewRecorder()
-	a.HandleTestVariables(rec, httptest.NewRequest(http.MethodGet, "/agent/variables", nil))
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("switch off: status %d, want 404", rec.Code)
-	}
-	t.Setenv(provenswitch.Env, "1")
-	rec = httptest.NewRecorder()
 	a.HandleTestVariables(rec, httptest.NewRequest(http.MethodGet, "/agent/variables", nil))
 	var got models.TestVariablesResp
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil || len(got.Variables) != 1 || got.Variables[0].Mock != "mock-1" {
@@ -172,7 +161,6 @@ func (s plainSvc) UpdateMockParams(context.Context, models.MockFilterParams) err
 // them: every call that uses one would fail the app for keploy's fault. Each
 // refusal comes before the filter applies.
 func TestAnAgentThatCannotBindRefusesGivenValues(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const given = `{"filterParams":{"variables":[{"name":"id","value":"u1","recorded":"u0","mock":"test case t","place":"request"}]}}`
 	for _, tc := range []struct {
 		name   string
@@ -209,7 +197,6 @@ func TestAnAgentThatCannotBindRefusesGivenValues(t *testing.T) {
 // applies: they would be bound nowhere. Without exact serving a set's staging
 // (from BaseTime, no test's mapping) begins none either.
 func TestExactServingsPoolCallKeepsTheTestCasesVariables(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name   string
 		body   string
@@ -262,10 +249,9 @@ func TestATestCasesFilterOpensTheTestInOneStep(t *testing.T) {
 		{"a test case's window", "1", `{"filterParams":{"afterTime":"2026-01-01T00:00:00Z","variables":[{"name":"id","value":"u1"}]}}`, "open bind:id=u1"},
 		{"the staging", "1", `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","exact":{"stage":true}}}`, "filter"},
 		{"the pool call", "1", `{"filterParams":{"exact":{}}}`, "filter"},
-		{"a test case's window, switch off", "0", `{"filterParams":{"afterTime":"2026-01-01T00:00:00Z"}}`, "filter"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+			_ = tc.proven
 			var events []string
 			a := &Agent{logger: zap.NewNop(), svc: openerSvc{paramsSvc{events: &events}}}
 			rec := httptest.NewRecorder()
@@ -375,7 +361,6 @@ func postKey(t *testing.T, mm *proxyPkg.MockManager, path, key string) string {
 // landed in the run's, which every later test of the set reads, and the next
 // test case's call was answered with this one's value: a false pass.
 func TestATestCasesOwnBindAsItsWindowGoesLiveIsTheTestsNeverTheRuns(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
@@ -449,7 +434,6 @@ func (s readingSvc) ReadsTestRequest() bool { return s.reads }
 // no test case (a set's staging), says nothing, and the replay keeps none of
 // what the agent learned as noise for the test.
 func TestTheOpeningFilterSaysTheLearnStepReadItsRequest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	opening := `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","testRequest":{"test":"test-1","parts":[{"name":"url","recorded":"/a","sent":"/a"}]}}}`
 	staging := `{"filterParams":{"exact":{"stage":true}}}`
 	for _, tc := range []struct {

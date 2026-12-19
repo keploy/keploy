@@ -85,9 +85,9 @@ func newHTTPReadThroughMock(name, method, rawURL, body string, headers map[strin
 }
 
 func TestHTTPReadThrough_FallbackExactWriteExclusionPrecedenceAndRegressionGuards(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 
 			h := &HTTP{Logger: zap.NewNop()}
 			t0 := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)

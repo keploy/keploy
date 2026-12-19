@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"slices"
 	"testing"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A retry cycle (--retry-passing-test) runs the passing test cases again
@@ -17,13 +15,8 @@ import (
 // pass and test-1 was not delivered again what its recording delivered it
 // once per pass (an in-answer notification, MockManager.ClaimOnce).
 func TestRunTestSetRetryCycleFiltersCarryTheRewindsInBothSwitches(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	for _, on := range []bool{true} {
 		t.Run(fmt.Sprintf("proven=%v", on), func(t *testing.T) {
-			if on {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
 			h := newPartialRunHarness(t, 2, 0)
 			h.replayer.config.RetryPassing = true
 			h.replayer.hookImpl = prHooks{wrongBody: map[string]bool{"test-2": true}}

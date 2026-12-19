@@ -249,13 +249,11 @@ else
     echo "REPLAY_BIN ($REPLAY_BIN) is not a build or build-no-race artifact; skipping the strict mock-window replay"
 fi
 
-# Response arrays in order under the proven switch (KEPLOY_PROVEN=1, the
-# proven model's staging gate). /api/locations answers {"location":[...]}; the
-# recorded order of that array is reversed in a copy of the recordings, so the
-# app's live answer has the recorded elements in another order. With the switch
-# off, test.ignoreOrdering (on by default) compares arrays as multisets and the
-# set passes: that replay is the control. With it on, arrays are compared in
-# order, so exactly the edited tests fail and every other test still passes.
+# Response arrays in order (proven-by-default). /api/locations answers
+# {"location":[...]}; the recorded order of that array is reversed in a copy of
+# the recordings, so the app's live answer has the recorded elements in another
+# order. Arrays are compared in order, so exactly the edited tests fail and
+# every other test still passes.
 if [ "$strict_phase" = true ]; then
     reordered_tests=()
     shopt -s nullglob
@@ -278,43 +276,35 @@ if [ "$strict_phase" = true ]; then
     fi
     echo "reversed the recorded location array of: ${reordered_tests[*]}"
 
-    for phase in off on; do
-        rm -rf ./proven-order-run/keploy/reports
-        if [ "$phase" = on ]; then
-            KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "./http-pokeapi" --path ./proven-order-run --delay 7 --generateGithubActions=false 2>&1 | tee "test_logs_order_${phase}.txt"
-        else
-            "$REPLAY_BIN" test -c "./http-pokeapi" --path ./proven-order-run --delay 7 --generateGithubActions=false 2>&1 | tee "test_logs_order_${phase}.txt"
-        fi
-        if grep "WARNING: DATA RACE" "test_logs_order_${phase}.txt"; then
-            echo "::error::Race condition detected in the in-order replay (switch ${phase})"
-            exit 1
-        fi
-        shopt -s nullglob
-        order_reports=( ./proven-order-run/keploy/reports/test-run-0/test-set-*-report.yaml )
-        shopt -u nullglob
-        if [ ${#order_reports[@]} -eq 0 ]; then
-            echo "::error::the in-order replay (switch ${phase}) wrote no yaml test-set report"
-            cat "test_logs_order_${phase}.txt"
-            exit 1
-        fi
-        for report_file in "${order_reports[@]}"; do
-            set_id=$(basename "$report_file" -report.yaml)
-            while IFS=$'\t' read -r tcid status; do
-                want=PASSED
-                if [ "$phase" = on ]; then
-                    for r in "${reordered_tests[@]}"; do
-                        [ "$r" = "$set_id/$tcid" ] && want=FAILED
-                    done
-                fi
-                if [ "$status" != "$want" ]; then
-                    echo "::error::$(basename "$report_file"): $tcid is $status with KEPLOY_PROVEN ${phase}; want $want. Reversed: ${reordered_tests[*]}. With the switch off test.ignoreOrdering forgives the reorder; with it on response arrays are compared in order."
-                    cat "test_logs_order_${phase}.txt"
-                    exit 1
-                fi
-            done < <(yq -r '.tests[] | [.test_case_id, .status] | @tsv' "$report_file")
-        done
-        echo "✓ in-order phase, switch ${phase}: every test has the expected verdict"
+    rm -rf ./proven-order-run/keploy/reports
+    "$REPLAY_BIN" test -c "./http-pokeapi" --path ./proven-order-run --delay 7 --generateGithubActions=false 2>&1 | tee "test_logs_order.txt"
+    if grep "WARNING: DATA RACE" "test_logs_order.txt"; then
+        echo "::error::Race condition detected in the in-order replay"
+        exit 1
+    fi
+    shopt -s nullglob
+    order_reports=( ./proven-order-run/keploy/reports/test-run-0/test-set-*-report.yaml )
+    shopt -u nullglob
+    if [ ${#order_reports[@]} -eq 0 ]; then
+        echo "::error::the in-order replay wrote no yaml test-set report"
+        cat "test_logs_order.txt"
+        exit 1
+    fi
+    for report_file in "${order_reports[@]}"; do
+        set_id=$(basename "$report_file" -report.yaml)
+        while IFS=$'\t' read -r tcid status; do
+            want=PASSED
+            for r in "${reordered_tests[@]}"; do
+                [ "$r" = "$set_id/$tcid" ] && want=FAILED
+            done
+            if [ "$status" != "$want" ]; then
+                echo "::error::$(basename "$report_file"): $tcid is $status; want $want. Reversed: ${reordered_tests[*]}. Response arrays are compared in order."
+                cat "test_logs_order.txt"
+                exit 1
+            fi
+        done < <(yq -r '.tests[] | [.test_case_id, .status] | @tsv' "$report_file")
     done
+    echo "✓ in-order phase: every test has the expected verdict"
 fi
 
 if json_pass_supported; then

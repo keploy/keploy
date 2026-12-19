@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -47,9 +46,9 @@ func makeBootEpochHTTPMock(name, rawURL string, status int, epoch int, ts time.T
 func TestStartupBootEpoch_PrefersLastRecordedBootAndFallsBack(t *testing.T) {
 	base := time.Date(2026, 12, 9, 11, 17, 0, 0, time.UTC)
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			boot0Err := makeBootEpochHTTPMock("mock-boot0-500", "http://config-service.internal/v1/bootstrap-config", 500, 0, base.Add(1*time.Second), true)
 			boot0Only := makeBootEpochHTTPMock("mock-boot0-only", "http://config-service.internal/cold-init", 200, 0, base.Add(2*time.Second), true)
@@ -299,7 +298,6 @@ func TestStartupBootEpoch_PostCutoffSessionTailPreservesChronologyOnMidTestResta
 // post-cutoff higher-epoch mock jump ahead of pre-cutoff startup mocks or
 // reverse post-cutoff chronology.
 func TestStartupBootEpoch_ExactBackgroundOrderGuardsPostCutoffByStartupCutoff(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	base := time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC)
 	cutoff := base.Add(2 * time.Minute)
 

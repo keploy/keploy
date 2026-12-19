@@ -115,9 +115,9 @@ func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesAnAnswerTheUpstreamEndsOnIts
 	for _, shape := range partAnswers {
 		for _, up := range upstreamEnds {
 			for _, end := range ownEnds {
-				for _, proven := range []string{"", "1"} {
+				for _, proven := range []string{"1"} {
 					t.Run(shape.name+"/"+up.name+"/"+end.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-						t.Setenv("KEPLOY_PROVEN", proven)
+						_ = proven
 						var first string
 						for _, order := range ownEndOrders {
 							c := newRelayedConn(t)
@@ -161,9 +161,9 @@ func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesAnAnswerTheUpstreamEndsOnIts
 func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesACallTheUpstreamEndsUnansweredWhicheverEndIsReadFirst(t *testing.T) {
 	for _, up := range upstreamEnds {
 		for _, end := range ownEnds {
-			for _, proven := range []string{"", "1"} {
+			for _, proven := range []string{"1"} {
 				t.Run(up.name+"/"+end.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv("KEPLOY_PROVEN", proven)
+					_ = proven
 					for _, order := range ownEndOrders {
 						c := newRelayedConn(t)
 						c.clientEnd.Store(uint32(end.client))
@@ -233,9 +233,9 @@ func TestRecordV2_ThroughTheRelayAnAppThatClosedBeforeTheUpstreamsEndReachedItJu
 		if end.atStop {
 			continue // the stop's end records no fault on either side
 		}
-		for _, proven := range []string{"", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run(end.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
+				_ = proven
 				for _, o := range ownEndOrders {
 					for _, reset := range []bool{false, true} {
 						order := o
@@ -308,9 +308,9 @@ func TestRecordV2_ThroughTheRelayAnAppThatClosedOnceItHadTheUpstreamsEndIsJudged
 				if end.atStop {
 					continue
 				}
-				for _, proven := range []string{"", "1"} {
+				for _, proven := range []string{"1"} {
 					t.Run(shape.name+"/"+up.name+"/"+end.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-						t.Setenv("KEPLOY_PROVEN", proven)
+						_ = proven
 						c := newRelayedConn(t)
 						c.clientEnd.Store(uint32(end.client))
 						c.start(t)

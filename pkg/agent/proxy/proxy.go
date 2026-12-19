@@ -49,7 +49,6 @@ import (
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
@@ -2581,7 +2580,7 @@ func hostPortFromAuthority(authority, scheme string) (string, int) {
 // goroutine since MockManager owns a per-instance ticker that only
 // stops on Close().
 func (p *Proxy) setMockManager(m *MockManager) {
-	if provenswitch.On() && m != nil {
+	if m != nil {
 		// Every mock served in a test is an earlier place of its recording
 		// for the learn step (package matcher/learn), and each test's view
 		// carries the tracker's open test as it is installed.
@@ -2598,7 +2597,7 @@ func (p *Proxy) setMockManager(m *MockManager) {
 		// Where no test's view is in force m says it cannot tell, and a
 		// call's span then carries its test's begin as LiveSpan's does.
 		p.learnTracker.SetServeOwnerOf(m.ServeOwnerOf)
-	} else if provenswitch.On() {
+	} else if true {
 		// No manager serves: the tracker keeps no hold on the one it drops.
 		p.learnTracker.SetServeOwnerOf(nil)
 	} else if m != nil {
@@ -2651,20 +2650,18 @@ func (p *Proxy) InitIntegrations(_ context.Context) error {
 // (countUnreadContainers). Only under the proven switch: without it the
 // agent never reads Docker.
 func (p *Proxy) bindContainerKeys(ctx context.Context) {
-	if provenswitch.On() {
-		containerkey.Default.Bind(ctx)
-		p.countUnreadContainers()
-	}
+	containerkey.Default.Bind(ctx)
+	p.countUnreadContainers()
+
 }
 
 // startContainerKeys starts a session's container keys under the proven
 // switch: fresh scopes, and the local daemon's containers indexed before the
 // app runs (containerkey). Without the switch it does nothing.
 func (p *Proxy) startContainerKeys(ctx context.Context) {
-	if provenswitch.On() {
-		containerkey.Default.Reset()
-		containerkey.Default.Watch(ctx, p.logger)
-	}
+	containerkey.Default.Reset()
+	containerkey.Default.Watch(ctx, p.logger)
+
 }
 
 // logSetupCAFailure logs that the CA's install failed with err. Terminal: the
@@ -3479,14 +3476,6 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// which another connection may share (accepts.go).
 	var err error
 	destInfo, counted := p.pairedDest(srcConn)
-	if counted && destInfo == nil && !provenswitch.On() && p.dropCounting(srcConn) {
-		// With the switch off a connection the kernel tied to none of the
-		// application's (a NAT between them) is routed by its source port,
-		// as it always was: the run is no longer counted, and every later
-		// read of its misses is unread (CountingLost). Every other
-		// connection keeps its own pairing.
-		counted = false
-	}
 	if counted {
 		if destInfo == nil {
 			p.refuseUnpaired(srcConn)
@@ -3565,7 +3554,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// on Docker. The entry goes when this function returns, after the cleanup
 	// below has waited for the parsers, so every mock they record is stamped
 	// first.
-	proven := provenswitch.On()
+	proven := true
 	// ctrKey is the connection's container key, or its label while its
 	// configuration is unread (topology's MOCKED rows); containerRepo the
 	// image repository of the container it reaches, which a mock.real
@@ -4397,7 +4386,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// after the rest (a cold JVM), or send it only once it has the server's
 	// SETTINGS (a gRPC client).
 	//
-	// Nothing is decided from a silence, with KEPLOY_PROVEN or without it:
+	// Nothing is decided from a silence, or without it:
 	// deciding from one short read sent plain HTTP/2 calls whose client wrote
 	// in pieces to the gRPC mock server, which answered them 415 with an empty
 	// body. The rest of a partial preface is read before anything is decided
@@ -5379,18 +5368,13 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// its first test's read hands it over as the set's (beforeSetMiss).
 	p.missCutPending.Store(true)
 	p.hasTestCaptureReader.Store(false)
-	if provenswitch.On() {
-		// A new test set: what the previous set served is no earlier place
-		// of this one's, whose mocks reuse its names (package matcher/learn).
-		// A fresh agent holds no manager yet, so its first set begins on the
-		// tracker alone; the set's staging reads the tracker's set itself
-		// (MockManager.SetTrackerSetAt).
-		p.learnBoundary(func(t *learn.Tracker) { t.NewSet() })
-	} else {
-		// With the switch off the background check bounds a call's read of
-		// the app's clock by the set's begin (learn.ServeClock.SpansOf).
-		p.serveClock.NewSet()
-	}
+	// A new test set: what the previous set served is no earlier place
+	// of this one's, whose mocks reuse its names (package matcher/learn).
+	// A fresh agent holds no manager yet, so its first set begins on the
+	// tracker alone; the set's staging reads the tracker's set itself
+	// (MockManager.SetTrackerSetAt).
+	p.learnBoundary(func(t *learn.Tracker) { t.NewSet() })
+
 	if mm := p.getMockManager(); mm == nil {
 		p.setMockManager(p.shareWindows(NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), p.logger)))
 	} else {
@@ -5411,48 +5395,46 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// Whether this session's client reads its sets' ends, on the run's
 	// manager alone: no set's end read asks a test worker's (AtSetEnd).
 	p.getMockManager().SetReadsSetEnds(opts.ReadsSetEnds)
-	if provenswitch.On() {
-		// A new test set, as for the learn step above: its variables begin
-		// with none bound, the previous set's run's neither (its mocks
-		// reuse the names), and what its start-up binds before its first
-		// test is the run's, which each of its tests reads.
-		//
-		// The replay's re-registration of a set's mocks with an agent it
-		// took for replaced mid bring-up (ensureAgentHoldsStoredMocks)
-		// reaches Mock too, without StartsTestSet. Where the agent was not
-		// in fact replaced, what the start-up bound so far is forgotten
-		// here, as the learn step's tracker forgets what it served (above),
-		// so the two stay one set: a start-up call made again binds anew,
-		// and a test's use of a value bound before the repair is a miss,
-		// never an answer from a binding the learn step no longer knows.
-		//
-		// Neither is skipped for a call without StartsTestSet. The flag says
-		// a set begins; its absence does not say the set goes on: a CLI from
-		// before the flag (2026-10-17) sends none at any set. Kept across a
-		// set that does begin, the previous set's exchanges and run names,
-		// under the mock names the next set numbers afresh, would explain
-		// and answer the next set's calls as another mock's: a false pass,
-		// where forgetting at a repair is a false fail.
-		p.getMockManager().NewVariableSet()
-		// Record's full round pairs a call nothing answered with a recording
-		// another test owns: only its session sets Learn.
-		p.getMockManager().SetPairing(opts.Learn)
-		// A test's repeated read is proved by its recordings compared as
-		// the session's matcher compares the set's calls: with the set's
-		// header noise (SetRepeatReadNoise). Staged, so every test
-		// worker's manager, served now or later, proves under it too.
-		p.stage(p.getMockManager(), "repeat-read-noise", func(m *MockManager) {
-			m.SetRepeatReadNoise(opts)
-		})
-		// A session's learn step begins anew: what ends it is a filter of
-		// a set's later cycle (SetLearnEnded).
-		p.getMockManager().SetLearnEnded(false)
-		p.learnTracker.SetLearnEnded(false)
-		// Nor is it held: a test that held it belongs to the previous
-		// session (SetLearnHeld).
-		p.getMockManager().SetLearnHeld(false)
-		p.learnTracker.SetLearnHeld(false)
-	}
+	// A new test set, as for the learn step above: its variables begin
+	// with none bound, the previous set's run's neither (its mocks
+	// reuse the names), and what its start-up binds before its first
+	// test is the run's, which each of its tests reads.
+	//
+	// The replay's re-registration of a set's mocks with an agent it
+	// took for replaced mid bring-up (ensureAgentHoldsStoredMocks)
+	// reaches Mock too, without StartsTestSet. Where the agent was not
+	// in fact replaced, what the start-up bound so far is forgotten
+	// here, as the learn step's tracker forgets what it served (above),
+	// so the two stay one set: a start-up call made again binds anew,
+	// and a test's use of a value bound before the repair is a miss,
+	// never an answer from a binding the learn step no longer knows.
+	//
+	// Neither is skipped for a call without StartsTestSet. The flag says
+	// a set begins; its absence does not say the set goes on: a CLI from
+	// before the flag (2026-10-17) sends none at any set. Kept across a
+	// set that does begin, the previous set's exchanges and run names,
+	// under the mock names the next set numbers afresh, would explain
+	// and answer the next set's calls as another mock's: a false pass,
+	// where forgetting at a repair is a false fail.
+	p.getMockManager().NewVariableSet()
+	// Record's full round pairs a call nothing answered with a recording
+	// another test owns: only its session sets Learn.
+	p.getMockManager().SetPairing(opts.Learn)
+	// A test's repeated read is proved by its recordings compared as
+	// the session's matcher compares the set's calls: with the set's
+	// header noise (SetRepeatReadNoise). Staged, so every test
+	// worker's manager, served now or later, proves under it too.
+	p.stage(p.getMockManager(), "repeat-read-noise", func(m *MockManager) {
+		m.SetRepeatReadNoise(opts)
+	})
+	// A session's learn step begins anew: what ends it is a filter of
+	// a set's later cycle (SetLearnEnded).
+	p.getMockManager().SetLearnEnded(false)
+	p.learnTracker.SetLearnEnded(false)
+	// Nor is it held: a test that held it belongs to the previous
+	// session (SetLearnHeld).
+	p.getMockManager().SetLearnHeld(false)
+	p.learnTracker.SetLearnHeld(false)
 
 	// Drop any per-worker scopes from a prior session so a crashed worker that
 	// never sent /agent/scope/end cannot leak an allowlist that mis-scopes a
@@ -6038,9 +6020,8 @@ func (p *Proxy) giveExactOn(m *MockManager, test string, b models.VariableBindin
 	if err := m.GiveExactTest(test, b); err != nil {
 		return err
 	}
-	if provenswitch.On() {
-		p.learnTracker.GiveValue(learn.TestGiven(b.Mock, b.Name, b.Recorded, b.Value))
-	}
+	p.learnTracker.GiveValue(learn.TestGiven(b.Mock, b.Name, b.Recorded, b.Value))
+
 	return nil
 }
 
@@ -6182,9 +6163,8 @@ func (p *Proxy) learnBoundary(step func(*learn.Tracker)) {
 // (learn.Tracker.GiveRequest), so a call the request releases reads its
 // window with it.
 func (p *Proxy) TakeTestRequest(req *models.TestRequest) {
-	if provenswitch.On() {
-		p.learnTracker.GiveRequest(req)
-	}
+	p.learnTracker.GiveRequest(req)
+
 }
 
 // BeginTestCaseCapture is BeginTestErrorCapture of a test keploy test opens
@@ -6222,9 +6202,6 @@ var _ agent.ClientTestsReader = (*Proxy)(nil)
 // learn.Tracker.SetCases), and the test's variables bound at them
 // (caseBinds), under the proven switch.
 func (p *Proxy) TakeClientCases(test string, cases []models.ClientCase) {
-	if !provenswitch.On() {
-		return
-	}
 	cs := make([]learn.ClientCase, 0, len(cases))
 	for i := range cases {
 		cs = append(cs, learn.ClientCase{Name: cases[i].Name, Req: &cases[i].Req})
@@ -6240,7 +6217,7 @@ var _ agent.ClientCasesTaker = (*Proxy)(nil)
 // or a variable of the test is bound at one not yet paired (caseBinds), under
 // the proven switch.
 func (p *Proxy) WantsIncoming() bool {
-	return provenswitch.On() && (p.learnTracker.WantsIncoming() || p.caseBinds.wants())
+	return (p.learnTracker.WantsIncoming() || p.caseBinds.wants())
 }
 
 // TakeIncoming gives the learn step a request of the running client test
@@ -6251,10 +6228,9 @@ func (p *Proxy) WantsIncoming() bool {
 // unread says why keploy could not read it, "" where it could, and words
 // are the words of what it could not read (learn.Tracker.IncomingWords).
 func (p *Proxy) TakeIncoming(req *models.HTTPReq, unread string, words *learn.RequestWords, at time.Time) {
-	if provenswitch.On() {
-		p.learnTracker.IncomingWords(req, unread, words, at)
-		p.bindCase(req, unread, at)
-	}
+	p.learnTracker.IncomingWords(req, unread, words, at)
+	p.bindCase(req, unread, at)
+
 }
 
 // TakeComing gives the learn step a request of the running client test
@@ -6270,9 +6246,6 @@ func (p *Proxy) TakeIncoming(req *models.HTTPReq, unread string, words *learn.Re
 // it; words says whether the learn step took it, which alone reads a
 // body's words.
 func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *learn.RequestWords) (done func(*models.HTTPReq, string, *learn.RequestWords), words bool) {
-	if !provenswitch.On() {
-		return nil, false
-	}
 	learned, bind := p.learnTracker.IncomingComing(req, at, passed), p.pairCase(req, learn.ComingUnread)
 	if learned == nil && bind == nil {
 		return nil, false
@@ -6298,9 +6271,8 @@ func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *lea
 // in its recording (agent.RecordedBeginTaker; learn.Tracker.RecordedBegin),
 // under the proven switch.
 func (p *Proxy) TakeRecordedBegin(at time.Time) {
-	if provenswitch.On() {
-		p.learnTracker.RecordedBegin(at)
-	}
+	p.learnTracker.RecordedBegin(at)
+
 }
 
 var _ agent.RecordedBeginTaker = (*Proxy)(nil)
@@ -6526,7 +6498,7 @@ func (p *Proxy) warmLearnSet() (<-chan learn.SetUse, error) {
 	if m == nil {
 		return nil, errNoMockManager
 	}
-	if !provenswitch.On() || !m.learns() {
+	if !m.learns() {
 		return nil, nil
 	}
 	return p.learnTracker.WarmSet(func(visit func(*models.Mock) bool) error {
@@ -7436,7 +7408,7 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 				zap.String("reason", reason))
 		}
 	}
-	if provenswitch.On() && w == &p.missWindow {
+	if w == &p.missWindow {
 		// The learn step's earlier places are the running test's.
 		p.learnBoundary(func(t *learn.Tracker) {
 			if awaits {
@@ -7473,9 +7445,7 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 	// What was missed before the set's mocks were staged was cut there
 	// (cutMissesAtSetStart).
 	if carry {
-		closedAfter := ""
 		if w == &p.missWindow {
-			closedAfter = p.nonExactClosedTest
 			p.nonExactClosedTest = ""
 		}
 		for _, err := range between {
@@ -7498,24 +7468,16 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 			case isBefore, isEarlier:
 			case w.markedBeforeFirstTest(err):
 				err = asBeforeSet(err)
-			case provenswitch.On() && madeOutsideEveryTest(err):
+			case madeOutsideEveryTest(err):
 				if isCarryOver {
 					err = carryOver.error
 				}
 				err = betweenTestsMiss{err}
-			case provenswitch.On() && madeInATestView(err):
+			case madeInATestView(err):
 				if isCarryOver {
 					err = carryOver.error
 				}
 				err = lateInTestMiss{err}
-			case !provenswitch.On() && closedAfter != "":
-				if isCarryOver {
-					err = carryOver.error
-				} else if madeInATestView(err) {
-					err = lateInTestMiss{err}
-				} else {
-					err = betweenTestsMiss{err}
-				}
 			}
 			if !acc.addBounded(err, maxPendingMockErrors) {
 				p.missDroppedForRoom(err)
@@ -7630,7 +7592,7 @@ func (p *Proxy) WithdrawTestErrorCapture() { p.withdrawCaptureOn(&p.missWindow) 
 // withdrawCaptureOn is WithdrawTestErrorCapture on the misses window w
 // (openCaptureOn).
 func (p *Proxy) withdrawCaptureOn(w *missWindow) {
-	if provenswitch.On() && w == &p.missWindow {
+	if w == &p.missWindow {
 		p.learnBoundary(func(t *learn.Tracker) { t.End() })
 	}
 	p.captureMu.Lock()
@@ -7642,9 +7604,8 @@ func (p *Proxy) withdrawCaptureOn(w *missWindow) {
 
 // EndTestErrorCapture stops collecting errors and returns all accumulated errors.
 func (p *Proxy) EndTestErrorCapture() []error {
-	if provenswitch.On() {
-		p.learnBoundary(func(t *learn.Tracker) { t.End() })
-	}
+	p.learnBoundary(func(t *learn.Tracker) { t.End() })
+
 	acc := p.activeTestErrors.Swap(nil)
 	p.testWindows.Add(1)
 	if acc != nil {
@@ -7785,7 +7746,7 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 			rawErrs = append(rawErrs, acc.drain()...)
 		}
 		p.testWindows.Add(1)
-		if provenswitch.On() && w == &p.missWindow {
+		if w == &p.missWindow {
 			// The test is over: no test is open until the next one begins.
 			p.learnBoundary(func(t *learn.Tracker) { t.End() })
 		}
@@ -7970,7 +7931,7 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 		// decided it only after that test's end was read. It is the set's
 		// too, never the reading test's. An earlier set's test's call
 		// (earlierSetMiss) is no call of this set's.
-		madeElsewhere := !isBefore && !isEarlier && endRead && (provenswitch.On() || p.nonExactWindowClosing.Load())
+		madeElsewhere := !isBefore && !isEarlier && endRead && (true || p.nonExactWindowClosing.Load())
 		for i := first; i < len(errs); i++ {
 			if isLate || (madeElsewhere && errs[i].Marked.Test != "" && errs[i].Marked.Test != endOf) {
 				errs[i].Late = true
@@ -8136,7 +8097,7 @@ func (p *Proxy) missInOpenTestWindow(inst uint32, r *models.MockMismatchReport) 
 // failure blocks report each miss once). Keep Warn only for sessions with no
 // end-of-run replay reader (agent-only or `keploy mock` flows).
 func (p *Proxy) mismatchLog(inOpenWindow bool) func(string, ...zap.Field) {
-	if provenswitch.On() || !inOpenWindow || p.hasTestCaptureReader.Load() {
+	if true || !inOpenWindow || p.hasTestCaptureReader.Load() {
 		return p.logger.Debug
 	}
 	return p.logger.Warn
@@ -8222,7 +8183,7 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	// line, redacted; where keploy runs in a PID namespace of its own, no
 	// name, why, and its kernel pid (starts.Registry.SourceOf). A copy, as
 	// above.
-	if r := proxyErr.MismatchReport; r != nil && r.Source == nil && pid != 0 && provenswitch.On() {
+	if r := proxyErr.MismatchReport; r != nil && r.Source == nil && pid != 0 {
 		if src := starts.Default.SourceOf(pid); src != nil {
 			stamped := *r
 			stamped.Source = src
@@ -8402,8 +8363,6 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	if m != nil {
 		if w := p.missWindowOf(inst); w != nil && w.setStaged.Load() > 0 && !m.HasAnyTestOrScopeFired() {
 			toSend = asBeforeSet(proxyErr)
-		} else if !provenswitch.On() && m.isCarryOverCandidate(proxyErr.MismatchReport) {
-			toSend = carryOverMiss{proxyErr}
 		}
 	}
 	p.SendError(toSend)
@@ -8708,7 +8667,7 @@ func (p *Proxy) serveTreeListener(ctx context.Context, srcConn net.Conn, dest *a
 	// listener the tree owns is always the run's own and always live, and
 	// any other local listener is a dependency, recorded and mocked, and
 	// listed (design v14 §3.1).
-	proven := provenswitch.On()
+	proven := true
 	if owner == 0 || !descends(owner, int(p.appPID)) {
 		p.logger.Debug("the destination is not a process the test command started", zap.String("destination", dstAddr), zap.Int("owner", owner), zap.Bool("listening", listening))
 		if proven && (listening || recorded.has(dest.Port)) {

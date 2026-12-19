@@ -14,7 +14,6 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -43,9 +42,9 @@ func TestTheRunsRetryOfTheBringUpOnACrashKeployStoppedTheStackOn(t *testing.T) {
 	earlyCrashed := func() []composeServiceState {
 		return []composeServiceState{{Service: "app", State: "created"}, {Service: "early", State: "exited", ExitCode: 3}}
 	}
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			crashed := func() *App {
 				a := newAbortApp(newAbortDocker(time.Now()), "docker compose up --abort-on-container-exit", nil)
 				c := crash
@@ -121,8 +120,8 @@ func TestTheRunsRetryOfTheBringUpOnACrashKeployStoppedTheStackOn(t *testing.T) {
 // halt, before the app), and no retry is kept for it. Record and test, both
 // KEPLOY_PROVEN modes.
 func TestAnUpThatReturnedOnADependencysCrashEndsTheRunOnIt(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
+		_ = proven
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
 			d := newAbortDocker(time.Now().Add(-time.Minute))
 			d.containers["app-id"].state = container.State{Status: "created"}
@@ -134,7 +133,7 @@ func TestAnUpThatReturnedOnADependencysCrashEndsTheRunOnIt(t *testing.T) {
 			h := a.composeAppHalt()
 			if !ended || h == nil || h.service != "flaky" || h.serviceCode != 1 || !h.beforeApp || h.bringUps != 0 || a.composeApp.depCrash.Load() != nil {
 				t.Fatalf("%s=%q %s: ended %v, halt %+v, crash kept %+v; want the run ended on flaky's crash before the app, no retry kept",
-					provenswitch.Env, proven, mode, ended, h, a.composeApp.depCrash.Load())
+					"KEPLOY_PROVEN", proven, mode, ended, h, a.composeApp.depCrash.Load())
 			}
 		}
 	}
@@ -164,9 +163,9 @@ func (d *startsAfterTheUpDocker) Events(ctx context.Context, _ events.ListOption
 // ready cases its select takes. Many rounds, as the select takes either at
 // random. Both KEPLOY_PROVEN modes.
 func TestAStartDeliveredOnceTheUpReturnedIsNeverStopped(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			for round := 0; round < 64; round++ {
 				d := &startsAfterTheUpDocker{abortDocker: newAbortDocker(time.Now().Add(-time.Minute)), ended: make(chan (<-chan struct{}), 1)}
 				d.add("next-id", "app", runningState(time.Now()))
@@ -201,9 +200,9 @@ func TestAStartDeliveredOnceTheUpReturnedIsNeverStopped(t *testing.T) {
 // Both KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheComposeAppKeepsItsFirstStart(t *testing.T) {
 	stallBudget(t, 300*time.Millisecond)
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			d := newComposeDocker(true, true)
 			first := time.Now().Add(-time.Minute)
 			d.mu.Lock()
@@ -230,9 +229,9 @@ func TestKeploysStopOfTheComposeAppKeepsItsFirstStart(t *testing.T) {
 // once with no stop, until a stop under way ends, and no longer than the run
 // (its context's end, false). Both KEPLOY_PROVEN modes.
 func TestTheRetryWaitsForKeploysStopOfTheStack(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			a := newAbortApp(newAbortDocker(time.Now()), "docker compose up --abort-on-container-exit", nil)
 			if !a.composeAwaitsTheStackStop(context.Background()) {
 				t.Fatal("no stop of the stack under way: the wait said the run ended")
@@ -273,7 +272,7 @@ func TestTheRetryWaitsForKeploysStopOfTheStack(t *testing.T) {
 // up runs, so that up starts it afresh instead of reusing a run keploy then
 // takes down. Both KEPLOY_PROVEN modes.
 func TestTheRetryOfTheBringUpBeginsOnceKeploysStopOfTheStackHasEnded(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
 			t.Setenv("KEPLOY_STUB_UP_CODE", "1")
 			release := make(chan struct{})
@@ -325,7 +324,7 @@ services:
 // listing (compose's up starting a service whose wait the stop met), so the
 // up returns and the run does not hang on it. Both KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackStopsALateStarterOfTheRunsUpInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
 			t.Setenv("KEPLOY_STUB_UP_CODE", "1")
 			var late atomic.Bool
@@ -382,7 +381,7 @@ services:
 // mid-run (137), so the retry recorded one test of six and the run never
 // ended. Both KEPLOY_PROVEN modes.
 func TestTheRetryOfTheBringUpWaitsForTheStopOfALateStarter(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
 			t.Setenv("KEPLOY_STUB_UP_CODE", "1")
 			release := make(chan struct{})

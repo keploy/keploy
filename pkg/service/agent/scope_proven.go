@@ -21,7 +21,6 @@ import (
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/realdeps"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -563,10 +562,9 @@ func (a *Agent) resetSession(ctx context.Context) error {
 	}
 	// The previous session's workers are no workers of this one.
 	a.endInstances(workers)
-	if provenswitch.On() {
-		// The listener's drops are counted from here too (openDrops).
-		a.openDrops()
-	}
+	// The listener's drops are counted from here too (openDrops).
+	a.openDrops()
+
 	// A mock its stamp could not name the container of is its own test's
 	// in a record, whenever it is stamped (unreadMock).
 	containerkey.Default.OnUnreadMock(a.unreadMock)
@@ -1371,9 +1369,6 @@ func (a *Agent) recordedStart(id string, starts map[string]time.Time) (start tim
 // unless a test is open: its end serves it. In a run of test workers, each
 // served worker none of whose tests is open is served its own key's slice.
 func (a *Agent) applyPool(ctx context.Context) error {
-	if !provenswitch.On() {
-		return a.serveUnsetBackground(ctx)
-	}
 	a.provenMu.Lock()
 	var serve []uint32
 	if ids := a.workerIDs(); len(ids) == 0 {

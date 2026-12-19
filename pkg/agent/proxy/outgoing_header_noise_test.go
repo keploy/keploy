@@ -14,7 +14,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -80,9 +79,9 @@ func TestHTTP_ExcusedAbsentHeaderNames_PerTestAndBucket(t *testing.T) {
 	installTestAbsentHeaderNamePolicy(t, allowNonProtectedExceptAccessKey)
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			t.Run("flag_off_refuses_missing_header", func(t *testing.T) {
 				p := startedDrainProxy(t, 10)
@@ -341,83 +340,12 @@ func TestHTTP_ExcusedAbsentHeaderNames_PerTestAndBucket(t *testing.T) {
 }
 
 // TestMockManager_ReusableMockAttributionAndServedWithHeaderExcusal proves:
-//  1. Attribution keyed by open test ID survives a reusable mock shared by an
-//     excused test and a strict test without bleeding across tests.
-//  2. ServedWithHeaderExcusal prevents learning any new req_body_noise from
-//     that serve while preserving req_body_noise from prior strict serves.
+// ServedWithHeaderExcusal prevents learning any new req_body_noise from
+// that serve while preserving req_body_noise from prior strict serves, and
+// stays sticky within a drain without outliving it.
 func TestMockManager_ReusableMockAttributionAndServedWithHeaderExcusal(t *testing.T) {
-	installTestAbsentHeaderNamePolicy(t, allowNonProtectedExceptAccessKey)
-	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
-	t.Setenv(provenswitch.Env, "")
-
-	p := startedDrainProxy(t, 10)
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
-	p.setMockManager(mm)
-	t.Cleanup(func() { p.setMockManager(nil) })
-
-	reusable := makeHTTPTestMock("m-session", "cfg.local", "/v1/cfg",
-		map[string]string{"X-Vendor-Span": "span-1"},
-		`{"ts":1,"req_id":"r1"}`,
-		map[string]string{"type": "config"},
-		models.LifetimeSession, t0)
-	mm.SetMocksWithWindow(nil, []*models.Mock{reusable}, t0.Add(-time.Second), t0.Add(time.Second))
-	p.ContinueTestErrorCapture()
-
-	h := httpint.New(zap.NewNop())
-
-	// Test 1 (strict serve with body drift on ts): learns req_body_noise for ts,
-	// records NO header excusals.
-	mm.SetOpenTestAbsentHeaderNames("test-strict", nil, nil, nil, nil)
-	bodyStrict := `{"ts":2,"req_id":"r1"}`
-	reqStrict := fmt.Sprintf("POST /v1/cfg HTTP/1.1\r\nHost: cfg.local\r\nContent-Type: application/json\r\nX-Vendor-Span: span-1\r\nContent-Length: %d\r\n\r\n%s", len(bodyStrict), bodyStrict)
-	if code, _ := r3SendVia(t, context.Background(), h, p, mm, models.OutgoingOptions{DisableAutoHeaderNoise: true, MockNoiseDetection: true}, reqStrict); code != http.StatusOK {
-		t.Fatalf("strict serve got %d, want 200", code)
-	}
-	if exc := mm.DrainExcusedAbsentHeaderNames("test-strict"); len(exc) != 0 {
-		t.Fatalf("strict test got unexpected excusals: %+v", exc)
-	}
-	consumed1 := mm.GetConsumedMocks()
-	if len(consumed1) != 1 || consumed1[0].ServedWithHeaderExcusal {
-		t.Fatalf("strict serve consumed = %+v, want 1 mock with ServedWithHeaderExcusal=false", consumed1)
-	}
-	if _, hasTS := consumed1[0].ReqBodyNoise["body.ts"]; !hasTS {
-		t.Fatalf("strict serve should have learned body.ts noise, got %+v", consumed1[0].ReqBodyNoise)
-	}
-
-	// Test 2 (excused serve on the SAME reusable mock with new body drift on req_id):
-	// MUST attribute excusal ONLY to test-excused, set ServedWithHeaderExcusal=true,
-	// and MUST NOT learn body.req_id while keeping prior body.ts.
-	mm.SetOpenTestAbsentHeaderNames("test-excused", nil, nil, nil, []string{"x-vendor-span"})
-	bodyExcused := `{"ts":2,"req_id":"r2"}`
-	reqExcused := fmt.Sprintf("POST /v1/cfg HTTP/1.1\r\nHost: cfg.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(bodyExcused), bodyExcused)
-	if code, _ := r3SendVia(t, context.Background(), h, p, mm, models.OutgoingOptions{DisableAutoHeaderNoise: true, MockNoiseDetection: true}, reqExcused); code != http.StatusOK {
-		t.Fatalf("excused serve got %d, want 200", code)
-	}
-	exc2 := mm.DrainExcusedAbsentHeaderNames("test-excused")
-	want2 := []models.ExcusedAbsentHeader{{Name: "x-vendor-span", Source: models.ExcusedAbsentHeaderSourceList, Host: "cfg.local"}}
-	if !slices.Equal(exc2, want2) {
-		t.Fatalf("DrainExcusedAbsentHeaderNames(test-excused) = %+v, want %+v", exc2, want2)
-	}
-	consumed2 := mm.GetConsumedMocks()
-	if len(consumed2) != 1 || !consumed2[0].ServedWithHeaderExcusal {
-		t.Fatalf("excused serve consumed = %+v, want ServedWithHeaderExcusal=true", consumed2)
-	}
-	if _, learnedReqID := consumed2[0].ReqBodyNoise["body.req_id"]; learnedReqID {
-		t.Fatalf("ServedWithHeaderExcusal must stop req_body_noise learning, but body.req_id was learned: %+v", consumed2[0].ReqBodyNoise)
-	}
-	if _, keptTS := consumed2[0].ReqBodyNoise["body.ts"]; !keptTS {
-		t.Fatalf("prior strict serve's body.ts should be preserved, got %+v", consumed2[0].ReqBodyNoise)
-	}
-
-	// Test 3 (strict serve again on the SAME reusable mock): must NOT inherit test-excused's attribution.
-	mm.SetOpenTestAbsentHeaderNames("test-pass-after", nil, nil, nil, nil)
-	if code, _ := r3SendVia(t, context.Background(), h, p, mm, models.OutgoingOptions{DisableAutoHeaderNoise: true}, reqStrict); code != http.StatusOK {
-		t.Fatalf("post-excusal strict serve got %d, want 200", code)
-	}
-	if exc3 := mm.DrainExcusedAbsentHeaderNames("test-pass-after"); len(exc3) != 0 {
-		t.Fatalf("strict test after excused test on same reusable mock leaked excusals: %+v", exc3)
-	}
 
 	// Direct MockState merge check (for protocols that set ServedWithHeaderExcusal
 	// directly on the consumed MockState, e.g. HTTP/2 or gRPC): prior strict
@@ -515,9 +443,9 @@ func TestMockManager_ReusableMockAttributionAndServedWithHeaderExcusal(t *testin
 func TestHTTP_ExcusalFlagEndsWithItsDrain(t *testing.T) {
 	installTestAbsentHeaderNamePolicy(t, allowNonProtectedExceptAccessKey)
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			p := startedDrainProxy(t, 10)
 			mm := NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
@@ -602,129 +530,6 @@ func (g *giantCohortTestDB) HoldToRound(call integrations.CallRound) (integratio
 	return g, moved
 }
 
-// TestHTTP_ExcusedServeTeachesTheRecordingNoNoise verifies across all four lax
-// request-body noise detection sites (normal single-body, normal multi-candidate
-// fuzzy, giant single-body, and giant multi-candidate fuzzy) that a
-// header-excused serve teaches the recording no req_body_noise.
-func TestHTTP_ExcusedServeTeachesTheRecordingNoNoise(t *testing.T) {
-	installTestAbsentHeaderNamePolicy(t, allowNonProtectedExceptAccessKey)
-	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
-
-	assertNoBodyNoiseLearned := func(t *testing.T, mm *MockManager, db integrations.MockMemDb, p *Proxy, targetName string) {
-		t.Helper()
-		h := httpint.New(zap.NewNop())
-		opts := models.OutgoingOptions{DisableAutoHeaderNoise: true, MockNoiseDetection: true}
-
-		mm.SetOpenTestAbsentHeaderNames("test-excused", nil, nil, nil, []string{"x-vendor-span"})
-		b := `{"ts":1,"req_id":"r2","tag":"alpha"}`
-		req := fmt.Sprintf("POST /v1/cfg HTTP/1.1\r\nHost: cfg.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(b), b)
-		if code, _ := r3SendVia(t, context.Background(), h, p, db, opts, req); code != http.StatusOK {
-			t.Fatalf("excused serve got %d, want 200", code)
-		}
-		for _, st := range mm.GetConsumedMocks() {
-			if st.Name == targetName {
-				if _, learned := st.ReqBodyNoise["body.req_id"]; learned {
-					t.Fatalf("excused serve immediately recorded body.req_id noise on %s: %+v", targetName, st.ReqBodyNoise)
-				}
-			}
-		}
-
-		mm.SetOpenTestAbsentHeaderNames("test-strict-after", nil, nil, nil, nil)
-		b2 := `{"ts":1,"req_id":"r1","tag":"alpha"}`
-		req2 := fmt.Sprintf("POST /v1/cfg HTTP/1.1\r\nHost: cfg.local\r\nContent-Type: application/json\r\nX-Vendor-Span: span-1\r\nContent-Length: %d\r\n\r\n%s", len(b2), b2)
-		if code, _ := r3SendVia(t, context.Background(), h, p, db, models.OutgoingOptions{DisableAutoHeaderNoise: true}, req2); code != http.StatusOK {
-			t.Fatalf("strict serve after got %d, want 200", code)
-		}
-		for _, st := range mm.GetConsumedMocks() {
-			if st.Name == targetName {
-				if _, learned := st.ReqBodyNoise["body.req_id"]; learned {
-					t.Fatalf("header-excused serve taught %s body.req_id; later strict serve carries it: %+v", targetName, st.ReqBodyNoise)
-				}
-				return
-			}
-		}
-		t.Fatalf("%s not consumed by the strict serve", targetName)
-	}
-
-	t.Run("lax_single_body_match", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		p := startedDrainProxy(t, 10)
-		mm := NewMockManager(nil, nil, zap.NewNop())
-		t.Cleanup(mm.Close)
-		p.setMockManager(mm)
-		t.Cleanup(func() { p.setMockManager(nil) })
-
-		m1 := makeHTTPTestMock("m-session", "cfg.local", "/v1/cfg",
-			map[string]string{"X-Vendor-Span": "span-1"}, `{"ts":1,"req_id":"r1","tag":"alpha"}`,
-			map[string]string{"type": "config"}, models.LifetimeSession, t0)
-		mm.SetMocksWithWindow(nil, []*models.Mock{m1}, t0.Add(-time.Second), t0.Add(time.Second))
-		p.ContinueTestErrorCapture()
-		assertNoBodyNoiseLearned(t, mm, mm, p, "m-session")
-	})
-
-	t.Run("lax_multi_candidate_fuzzy_match", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		p := startedDrainProxy(t, 10)
-		mm := NewMockManager(nil, nil, zap.NewNop())
-		t.Cleanup(mm.Close)
-		p.setMockManager(mm)
-		t.Cleanup(func() { p.setMockManager(nil) })
-
-		m1 := makeHTTPTestMock("m-fuzzy-win", "cfg.local", "/v1/cfg",
-			map[string]string{"X-Vendor-Span": "span-1"}, `{"ts":1,"req_id":"r1","tag":"alpha"}`,
-			map[string]string{"type": "config"}, models.LifetimeSession, t0)
-		m2 := makeHTTPTestMock("m-fuzzy-other", "cfg.local", "/v1/cfg",
-			map[string]string{"X-Vendor-Span": "span-1"}, `{"ts":999,"req_id":"zzzz","tag":"omega"}`,
-			map[string]string{"type": "config"}, models.LifetimeSession, t0.Add(time.Millisecond))
-		mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, t0.Add(-time.Second), t0.Add(time.Second))
-		p.ContinueTestErrorCapture()
-		assertNoBodyNoiseLearned(t, mm, mm, p, "m-fuzzy-win")
-	})
-
-	t.Run("giant_lax_single_body_match", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		p := startedDrainProxy(t, 10)
-		mm := NewMockManager(nil, nil, zap.NewNop())
-		t.Cleanup(mm.Close)
-		p.setMockManager(mm)
-		t.Cleanup(func() { p.setMockManager(nil) })
-
-		m1 := makeHTTPTestMock("m-giant-single", "cfg.local", "/v1/cfg",
-			map[string]string{"X-Vendor-Span": "span-1"}, `{"ts":1,"req_id":"r1","tag":"alpha"}`,
-			map[string]string{"type": "config"}, models.LifetimeSession, t0)
-		mm.SetMocksWithWindow(nil, []*models.Mock{m1}, t0.Add(-time.Second), t0.Add(time.Second))
-		p.ContinueTestErrorCapture()
-		gdb := &giantCohortTestDB{MockManager: mm}
-		assertNoBodyNoiseLearned(t, mm, gdb, p, "m-giant-single")
-		if gdb.streamCalls.Load() == 0 {
-			t.Fatal("giant_lax_single_body_match did not route through matchGiantLax")
-		}
-	})
-
-	t.Run("giant_lax_multi_candidate_fuzzy_match", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		p := startedDrainProxy(t, 10)
-		mm := NewMockManager(nil, nil, zap.NewNop())
-		t.Cleanup(mm.Close)
-		p.setMockManager(mm)
-		t.Cleanup(func() { p.setMockManager(nil) })
-
-		m1 := makeHTTPTestMock("m-giant-win", "cfg.local", "/v1/cfg",
-			map[string]string{"X-Vendor-Span": "span-1"}, `{"ts":1,"req_id":"r1","tag":"alpha"}`,
-			map[string]string{"type": "config"}, models.LifetimeSession, t0)
-		m2 := makeHTTPTestMock("m-giant-other", "cfg.local", "/v1/cfg",
-			map[string]string{"X-Vendor-Span": "span-1"}, `{"ts":999,"req_id":"zzzz","tag":"omega"}`,
-			map[string]string{"type": "config"}, models.LifetimeSession, t0.Add(time.Millisecond))
-		mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, t0.Add(-time.Second), t0.Add(time.Second))
-		p.ContinueTestErrorCapture()
-		gdb := &giantCohortTestDB{MockManager: mm}
-		assertNoBodyNoiseLearned(t, mm, gdb, p, "m-giant-win")
-		if gdb.streamCalls.Load() == 0 {
-			t.Fatal("giant_lax_multi_candidate_fuzzy_match did not route through matchGiantLax")
-		}
-	})
-}
-
 // TestPerTestListRefusesGRPCTraceBin verifies grpc-trace-bin remains protected
 // at all layers (IsProtectedHeader, ValidateAbsentAgentHeaders, AbsentNameOK,
 // and live HTTP matching).
@@ -736,9 +541,9 @@ func TestPerTestListRefusesGRPCTraceBin(t *testing.T) {
 	if err := (models.MockFilterParams{OpenTestID: "t-1", ExcusedAbsentHeaderNames: []string{"grpc-trace-bin"}}).ValidateAbsentAgentHeaders(); err == nil {
 		t.Fatal("ValidateAbsentAgentHeaders must refuse grpc-trace-bin")
 	}
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			p := startedDrainProxy(t, 10)
 			mm := NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
@@ -781,9 +586,9 @@ func TestHTTP_RequestHeaderBucketPolicyHookAndFailClosed(t *testing.T) {
 	b := `{"a":1}`
 	liveReq := fmt.Sprintf("POST /v1/x HTTP/1.1\r\nHost: svc.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(b), b)
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			t.Run("unregistered_policy_refuses_all_fail_closed", func(t *testing.T) {
 				installTestAbsentHeaderNamePolicy(t, nil)
@@ -1001,9 +806,9 @@ func TestMockManager_ExcusedAbsentHeaderNames_ClearedByStagingPoolAndWindowClose
 	installTestAbsentHeaderNamePolicy(t, allowNonProtectedExceptAccessKey)
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			body := `{"ok":true}`
 			missingHdrReq := fmt.Sprintf("POST /v1/cfg HTTP/1.1\r\nHost: cfg.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
@@ -1082,9 +887,9 @@ func TestMockManager_ExcusedAbsentHeaderNames_ClearedByStagingPoolAndWindowClose
 // SetOpenTestAbsentHeaderNames (normalizeAbsentHeaderKeys) and AbsentNameOK.
 func TestMockManager_ProtectedHeadersRefusedInExcusedAbsentHeaderNames(t *testing.T) {
 	disallowed := []string{"authorization", "cookie", "x-api-key", "x-access-key", "x-csrf-token"}
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			mm := NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
 
@@ -1203,9 +1008,9 @@ func TestHeldScopeAndScopedMockDbForwardAbsentCapabilities(t *testing.T) {
 // and that OutsideTestMissesOf preserves them.
 func TestBootScopeMissCarriesClosestMockAndFieldDiffs(t *testing.T) {
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			p := startedDrainProxy(t, 10)
 			mm := NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
@@ -1304,9 +1109,9 @@ func TestProductionStoreAbsentNamesFastPath(t *testing.T) {
 func TestHTTP_GiantStrictBucketAttribution(t *testing.T) {
 	installTestAbsentHeaderNamePolicy(t, allowNonProtectedExceptAccessKey)
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			p := startedDrainProxy(t, 10)
 			mm := NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
@@ -1356,7 +1161,7 @@ func TestShippedRulesStillExcuseHeadersEndingInKey(t *testing.T) {
 
 	runCall := func(t *testing.T, proven, hdr, val string, meta map[string]string, rewrites []models.EnvRewrite, open func(*MockManager)) int {
 		t.Helper()
-		t.Setenv(provenswitch.Env, proven)
+		_ = proven
 		t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 		p := startedDrainProxy(t, 10)
 		mm := NewMockManager(nil, nil, zap.NewNop())
@@ -1380,7 +1185,7 @@ func TestShippedRulesStillExcuseHeadersEndingInKey(t *testing.T) {
 		return code
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		for _, hdr := range []string{"X-Config-Env-Status-Flag", "X-Config-Env-Status-Key"} {
 			lh := strings.ToLower(hdr)
 			t.Run("proven="+proven+"/rule2_emptied/"+hdr, func(t *testing.T) {
@@ -1426,9 +1231,9 @@ func TestHTTP_RequestHeaderBucketPolicyReRegistrationAfterStart(t *testing.T) {
 	allow := func(name string, _ []string) bool { return name == "x-vendor-span" }
 	deny := func(string, []string) bool { return false }
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			sendBucket := func() int {
 				p := startedDrainProxy(t, 10)
 				mm := NewMockManager(nil, nil, zap.NewNop())

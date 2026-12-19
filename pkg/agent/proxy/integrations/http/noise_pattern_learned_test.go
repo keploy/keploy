@@ -10,7 +10,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -333,7 +332,6 @@ func TestAWholeFieldEntryKeepsLearnedTypeEnforcement(t *testing.T) {
 // header, even where noise was learned. Before, the learned noise put the
 // recorded value back there and the call was served.
 func TestTheVariablePassHoldsKeployYmlPatternsOverLearnedNoise(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const recBody = `{"id":"ord-rec","ts":"t1","o":{"ts":"t1"},"items":[{"ts":"t1"}]}`
 	call := func(ts, ots, its, rq string) *req {
 		r := liveReq("POST", "/orders", `{"id":"ord-live","ts":"`+ts+`","o":{"ts":"`+ots+`"},"items":[{"ts":"`+its+`"}]}`)

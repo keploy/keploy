@@ -62,9 +62,9 @@ func rtTestHTTPMock(name, path, body string, ts time.Time) *models.Mock {
 // payloads across filtered/unfiltered/explicitStartup must NEVER fail open,
 // either on the first staging or on a later staging.
 func TestReadThroughMemo_CrossListDuplicateAndConflictPoisoning(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 
 			t.Run("first staging filtered vs unfiltered same name different response", func(t *testing.T) {
@@ -139,9 +139,9 @@ func TestReadThroughMemo_CrossListDuplicateAndConflictPoisoning(t *testing.T) {
 // poisoned across UMPs 2..60, while ResetForReplaySession clears the memo and
 // allows a clean next set.
 func TestReadThroughMemo_ConflictSentinelPairAcross60UMPs(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 			mm := NewMockManager(nil, nil, zap.NewNop())
 
@@ -197,9 +197,9 @@ func TestReadThroughMemo_ConflictSentinelPairAcross60UMPs(t *testing.T) {
 // with the old onLoad under the new loadGen, and every LoadBefore after
 // SetOnLoad returns must observe the new onLoad.
 func TestDiskMocks_LoadBefore_SetOnLoadRace(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			disk, err := NewDiskMocks(zap.NewNop())
 			if err != nil {
 				t.Fatalf("NewDiskMocks: %v", err)
@@ -370,9 +370,9 @@ func TestDiskMocks_LoadBefore_BudgetCap(t *testing.T) {
 // TestModeInfo/timestamp re-stamp) produces identical answers to an uncached
 // DiskMocks store (SetStartupCacheBudget(0)) while decoding only once.
 func TestDiskMocks_LoadBefore_ShallowCopyIsolationMongoHTTP1HTTP2(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 			bigBody := string(make([]byte, 12<<10)) // >= 8 KiB -> response spills to disk
 

@@ -94,7 +94,6 @@ import (
 	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -1003,7 +1002,7 @@ func (p *Proxy) probeMysqlRecord(
 		// ends the client's connection there.
 		return &mysqlProbe{IsMySQL: true, SrcConn: src, DstConn: replayConn(dstConn, greeting, logger), Reason: hint}, nil
 
-	case len(greeting) > 0 && provenswitch.On() && refusalAtAccept(greeting):
+	case len(greeting) > 0 && refusalAtAccept(greeting):
 		// The destination refused the connection at accept: relayed, so
 		// the client gets the refusal, and the port learns nothing (it
 		// speaks its own protocol once the destination accepts).

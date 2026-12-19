@@ -19,7 +19,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 )
@@ -168,9 +167,9 @@ func TestExpectContinue_BodySentAfterKeepAliveRefusal_RecordAndReplay(t *testing
 				t.Fatalf("mock[1] corrupted by post-refusal body: method=%q url=%q", ms[1].Spec.HTTPReq.Method, ms[1].Spec.HTTPReq.URL)
 			}
 
-			for _, proven := range []string{"", "1"} {
+			for _, proven := range []string{"1"} {
 				t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, proven)
+					_ = proven
 					s1, b1, s2, b2, rerr := runRawKeepAliveReplay(t, ms, tc.head, tc.body+string(reqNext))
 					if rerr != nil || s1 != 413 || b1 != `{"e":"413"}` || s2 != 200 || b2 != "ok" {
 						t.Fatalf("replay mismatch: s1=%d b1=%q s2=%d b2=%q err=%v", s1, b1, s2, b2, rerr)
@@ -201,9 +200,9 @@ func TestExpectContinue_SplitMethodChunkAfterRefusal(t *testing.T) {
 	if err != nil || len(ms) != 2 || ms[1].Spec.HTTPReq.Method != models.Method(http.MethodGet) || !strings.HasSuffix(ms[1].Spec.HTTPReq.URL, "/next") {
 		t.Fatalf("split-method keep-alive failed: err=%v len=%d", err, len(ms))
 	}
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			db := &mockMemDb{mocks: ms, updateUnFilteredReturn: true, deleteFilteredReturn: true}
 			_, addr := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
 			conn, derr := net.DialTimeout("tcp", addr, 2*time.Second)
@@ -265,9 +264,9 @@ func TestExpectContinue_417KeepAliveRetryWithoutExpect(t *testing.T) {
 	if err != nil || len(ms) != 2 || ms[1].Spec.HTTPReq.Body != "0123456789abcdef" {
 		t.Fatalf("417 retry record failed: err=%v len=%d", err, len(ms))
 	}
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			s1, _, s2, b2, rerr := runRawKeepAliveReplay(t, ms, head, retryReq)
 			if rerr != nil || s1 != 417 || s2 != 200 || b2 != "ok" {
 				t.Fatalf("417 retry replay failed: s1=%d s2=%d b2=%q err=%v", s1, s2, b2, rerr)
@@ -330,9 +329,9 @@ func TestExpectContinue_AcceptedThenRefusedSameHead_PreservesOrder(t *testing.T)
 	}
 	ms[0].Name = "mock-accepted-1"
 	ms[1].Name = "mock-refused-2"
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			db := &consumingPerTestMemDb{
 				mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
 				perTest:   []*models.Mock{ms[0], ms[1]},
@@ -390,9 +389,9 @@ func TestExpectContinue_EarlierAcceptedDifferentHeader_DoesNotPreemptRefusal(t *
 	refused.Spec.HTTPResp.StatusCode = 403
 	refused.Spec.HTTPResp.StatusMessage = "Forbidden"
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			db := &mockMemDb{mocks: []*models.Mock{accepted, refused}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
 			cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
 			poison := &poisonBodyReader{}
@@ -477,9 +476,9 @@ func TestExpectContinue_RefusedMockDoesNotShadowPostBodyMatch(t *testing.T) {
 			},
 		},
 	}
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			// Only refused mock (CL 65536) in store: a 16-byte Expect POST misses
 			// the pre-continue framing probe, reads its body, and must NOT match
 			// the refused mock in post-body primary matching.
@@ -524,9 +523,9 @@ func TestExpectContinue_LegacyRefusedMockWithoutMetadataHeuristic(t *testing.T) 
 	if !isExpectContinueRefused(legacyRefused) {
 		t.Fatal("expected compat heuristic to recognize legacy refused mock without metadata")
 	}
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			db := &mockMemDb{mocks: []*models.Mock{legacyRefused}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
 			cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
 			poison := &poisonBodyReader{}
@@ -592,9 +591,9 @@ func TestExpectContinue_AcceptedThenRefused_JSONAndChunked_PreservesOrder(t *tes
 		}
 		ms[0].Name = "mock-json-acc"
 		ms[1].Name = "mock-json-ref"
-		for _, proven := range []string{"", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
+				_ = proven
 				db := &consumingPerTestMemDb{
 					mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
 					perTest:   []*models.Mock{ms[0], ms[1]},
@@ -639,9 +638,9 @@ func TestExpectContinue_AcceptedThenRefused_JSONAndChunked_PreservesOrder(t *tes
 		}
 		ms[0].Name = "mock-ch-acc"
 		ms[1].Name = "mock-ch-ref"
-		for _, proven := range []string{"", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
+				_ = proven
 				db := &consumingPerTestMemDb{
 					mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
 					perTest:   []*models.Mock{ms[0], ms[1]},
@@ -674,7 +673,6 @@ func TestExpectContinue_AcceptedThenRefused_JSONAndChunked_PreservesOrder(t *tes
 // X-Amz-Content-Sha256 header match refused mocks before the body is read and
 // preserve accepted-then-refused order.
 func TestExpectContinue_SigV4PayloadHash_ProvenMode(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	body := []byte("0123456789abcdef")
 	sum := sha256.Sum256(body)
 	payloadHash := hex.EncodeToString(sum[:])
@@ -993,7 +991,7 @@ func (db *onceChainMockDb) OnceLink(mock string) (integrations.OnceLink, bool) {
 
 func TestDecodeHTTP_ExpectContinueRefused_CarriesOnceChainToNextCall(t *testing.T) {
 	t.Parallel()
-	if !provenswitch.On() {
+	if false {
 		// OnceChainOnConn forwarding runs under KEPLOY_PROVEN=1.
 		return
 	}
@@ -1129,7 +1127,7 @@ func (db *backgroundExpectMockDb) BackgroundCursor() (integrations.MockCursor, b
 
 func TestExpectContinueRefused_S12BackgroundYieldsToEarlierPrimaryAccepted(t *testing.T) {
 	t.Parallel()
-	if provenswitch.On() {
+	if true {
 		// S12Background fallback runs only when KEPLOY_PROVEN is unset.
 		return
 	}
@@ -1298,7 +1296,7 @@ func TestExpectContinueRefused_StrictOrderingHookRequiresExactHeaderMatch(t *tes
 		t.Fatalf("useStrict=false hook expected to defer laterRefused when earlier accepted mock matches lax schema")
 	}
 
-	if provenswitch.On() {
+	if true {
 		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false, false, false, false, false)
 		if err != nil {
 			t.Fatalf("match error in proven mode: %v", err)

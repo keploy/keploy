@@ -10,7 +10,6 @@ import (
 
 	"github.com/go-chi/render"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 )
 
@@ -41,10 +40,6 @@ type testCasesSetter interface {
 // The route is the proven model's: with the switch off it answers 404, as it
 // did before it existed, to every method.
 func (a *Agent) HandleTestBegins(w http.ResponseWriter, r *http.Request) {
-	if !provenswitch.On() {
-		http.NotFound(w, r)
-		return
-	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)

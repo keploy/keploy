@@ -8,7 +8,6 @@ import (
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -103,9 +102,9 @@ func TestMatch_CombinedEnvNoiseAndAbsentResponseHeaders_BothModes(t *testing.T) 
 		{Key: "HOP_EMPTIED", Recorded: "hop-empty-val", Replayed: "", Kind: models.EnvRewriteKindEnv},
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			t.Run("combined_env_noise_absent_header_and_learned_pattern_passes", func(t *testing.T) {
 				tc := &models.TestCase{
@@ -415,9 +414,9 @@ func TestMatch_ResponseEnvRewriteSeamHardDeniesProtectedHeaders_BothModes(t *tes
 		{"X-Session-Id_emptied", "X-Session-Id", "sess-pod-a", "", true},
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			for _, c := range protectedCases {
 				t.Run(c.name, func(t *testing.T) {
@@ -652,9 +651,9 @@ func TestMatch_UserNoiseUnchangedAndExactKeyIsolates_BothModes(t *testing.T) {
 		},
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			for _, c := range userCases {
 				for _, scope := range []string{"global", "testcase"} {

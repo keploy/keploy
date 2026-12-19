@@ -18,7 +18,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -37,7 +36,6 @@ func roundPost(body string) string {
 // learn tracker's boundaries reach it.
 func roundOrders(t *testing.T, atA, atB time.Duration, ahead ...string) (*Proxy, *MockManager) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -132,7 +130,6 @@ func TestALearnStepCountsAnAheadAnswerCarriedIntoItsTestAsSpent(t *testing.T) {
 func TestALearnStepPairsNothingAsTheEndedTestsOwnInTheGapAtItsEnd(t *testing.T) {
 	for _, gap := range []string{"the store moved, the tracker not yet", "both moved"} {
 		t.Run(gap, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			p := startedDrainProxy(t, 100)
 			p.learnTracker = learn.NewTracker()
 			now := time.Now()
@@ -206,7 +203,6 @@ func TestALearnStepCountsAVoidedAheadAnswerAsSpent(t *testing.T) {
 // stood at the claim, the call was answered from mock-pool with its item
 // learned as noise, in the test.
 func TestALearnStepsClaimLandsOnlyInTheRoundItWasReadIn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -250,7 +246,6 @@ func TestALearnStepsClaimLandsOnlyInTheRoundItWasReadIn(t *testing.T) {
 // serves the start-up.
 func s12Orders(t *testing.T) (*Proxy, *MockManager) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -672,7 +667,6 @@ func heldOrdersLogging(t *testing.T, routed bool, logger *zap.Logger) (*Proxy, *
 // after (more may be nil).
 func heldOrdersWith(t *testing.T, routed bool, logger *zap.Logger, more func(now time.Time) []*models.Mock) (*Proxy, *MockManager) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxyLogging(t, 100, logger)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -1534,7 +1528,6 @@ func TestALearnStepCaughtUpWithTheStoreMarksTheCallInTheTestItOpened(t *testing.
 	status := "GET /status HTTP/1.1\r\nHost: deps.example\r\nContent-Type: application/json\r\n\r\n"
 	staged := func(t *testing.T, routed bool) (*Proxy, *MockManager) {
 		t.Helper()
-		t.Setenv(provenswitch.Env, "1")
 		p := startedDrainProxy(t, 100)
 		p.learnTracker = learn.NewTracker()
 		now := time.Now()
@@ -1766,7 +1759,6 @@ func TestAPairingPairsNothingOnceTheReplayStagedAgainUnderTheCall(t *testing.T) 
 		{"the next set", set("set2-own", "set2-y", `{"order":"from set 2"}`), "set2-y"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			p := startedDrainProxy(t, 100)
 			p.learnTracker = learn.NewTracker()
 			mm := NewMockManager(nil, nil, zap.NewNop())
@@ -2056,7 +2048,6 @@ func TestACallAfterTheTrackersNewSetIsStagedIsTheNewSets(t *testing.T) {
 func TestAFreshAgentsFirstTestSetIsTheSetItsStagingStaged(t *testing.T) {
 	for name, starts := range map[string]bool{"a test set's start": true, "a replacement agent's repair": false} {
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			p := New(zap.NewNop(), nil, &config.Config{})
 			p.nsswitchData = []byte("preseeded-by-test") // Mock leaves the host's DNS alone
 			ctx, cancel := context.WithCancel(context.Background())
@@ -2342,7 +2333,6 @@ func TestKeployTestsSetsLastTestsLateCallReachesTheNextSetNamingItsTest(t *testi
 // alone, a wrap the read unwraps: the read returns it, naming its test, not
 // as made before the next set.
 func TestABeforeSetCallOfATestIsKeptAtTheNextSetsStartAsAnEarlierSetsAlone(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := heldOrdersLogging(t, true, zap.NewNop())
 	p.dnsCache = newDNSCache()
 	m := mockMiss("POST /orders test-1's call")
@@ -2368,7 +2358,6 @@ func TestABeforeSetCallOfATestIsKeptAtTheNextSetsStartAsAnEarlierSetsAlone(t *te
 // window, which is then taken back and opened again as the set's first, is
 // read once, as the set's: the second opening does not wrap it again.
 func TestABeforeSetCallIsReadOnceAfterTheFirstWindowIsTakenBack(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := heldOrdersLogging(t, true, zap.NewNop())
 	p.dnsCache = newDNSCache()
 	p.SendError(mockMiss("POST /startup"))
@@ -2389,7 +2378,6 @@ func TestABeforeSetCallIsReadOnceAfterTheFirstWindowIsTakenBack(t *testing.T) {
 // read between) is read once, naming its test: the second start does not wrap
 // it again.
 func TestAnEarlierSetsTestsCallKeptByTwoSetStartsIsReadOnce(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := heldOrdersLogging(t, true, zap.NewNop())
 	p.dnsCache = newDNSCache()
 	m := mockMiss("POST /orders test-1's call")
@@ -2416,7 +2404,6 @@ func TestAnEarlierSetsTestsCallKeptByTwoSetStartsIsReadOnce(t *testing.T) {
 // naming that test, neither between this set's tests nor late in one of
 // them, so it fails the run and no set of this run.
 func TestALastWindowsLateOrBetweenCallIsKeptAtTheSetsStartAsAnEarlierSetsAlone(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	for name, wrap := range map[string]func(error) error{
 		"late":    func(e error) error { return lateInTestMiss{e} },
 		"between": func(e error) error { return betweenTestsMiss{e} },
@@ -2454,7 +2441,6 @@ func TestALastWindowsLateOrBetweenCallIsKeptAtTheSetsStartAsAnEarlierSetsAlone(t
 // set with a call it did not make, and not read whole as a call of no
 // protocol.
 func TestAnEarlierSetsTestsCallFiledAfterTheFirstReadKeepsItsWrap(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := heldOrdersLogging(t, true, zap.NewNop())
 	p.dnsCache = newDNSCache()
 	p.BeginTestErrorCapture()
@@ -2579,7 +2565,6 @@ func TestABetweenTestsCallThatIsExactlyARecordingElsewhereLearnsNothingOntoThePo
 // keeps on disk).
 func elsewhereOrders(t *testing.T, routed bool, trees func(pool, own1, own2 *models.Mock) []*models.Mock, src func(own2 *models.Mock) RecordingSource) (*Proxy, *MockManager) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxyLogging(t, 100, zap.NewNop())
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -2943,7 +2928,6 @@ func TestAScopedViewRangesTheStoresStagedRecordings(t *testing.T) {
 func TestARetryCyclesLateCallKeepsNoPairingWithTheTestsOwnRecordingAndLearnsNothing(t *testing.T) {
 	for _, ended := range []bool{false, true} {
 		t.Run("learn step ended "+strconv.FormatBool(ended), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			p := New(zap.NewNop(), nil, &config.Config{})
 			p.nsswitchData = []byte("preseeded-by-test") // Mock leaves the host's DNS alone
 			ctx, cancel := context.WithCancel(context.Background())

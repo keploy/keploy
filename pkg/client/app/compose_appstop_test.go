@@ -18,7 +18,6 @@ import (
 	"github.com/docker/docker/errdefs"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/docker"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -733,8 +732,8 @@ func TestAComposeHaltIsTheAppsExit(t *testing.T) {
 // the user's own too, the rest of the command as written, with the proven
 // switch on or off: keploy watches the app's container itself.
 func TestComposeRunsWithoutItsAbortFlagsInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
+		_ = proven
 		for in, want := range map[string]string{
 			"docker compose up": "docker compose -f - up",
 			"docker compose up --abort-on-container-exit --exit-code-from app":       "docker compose -f - up",
@@ -743,11 +742,11 @@ func TestComposeRunsWithoutItsAbortFlagsInEveryMode(t *testing.T) {
 			"docker compose -p abort-on-container-exit up --abort-on-container-exit": "docker compose -p abort-on-container-exit -f - up",
 		} {
 			if got := ensureInMemoryComposeFlags(in); got != want {
-				t.Errorf("%s=%q: %q: %q, want %q", provenswitch.Env, proven, in, got, want)
+				t.Errorf("%s=%q: %q: %q, want %q", "KEPLOY_PROVEN", proven, in, got, want)
 			}
 		}
 		if got := modifyDockerComposeCommand("docker compose up --abort-on-container-failure", "c.yaml", "docker-compose.yml"); got != "docker compose -f ./c.yaml up" {
-			t.Errorf("%s=%q: an on-disk file's command: %q", provenswitch.Env, proven, got)
+			t.Errorf("%s=%q: an on-disk file's command: %q", "KEPLOY_PROVEN", proven, got)
 		}
 	}
 }
@@ -776,7 +775,6 @@ func TestAHaltStopsTheProjectAsComposesAbortDid(t *testing.T) {
 // keploy record's stop of a compose app, under the switch, says a kill in the
 // recording, as for any app it records (P101-b-k); a replay's does not.
 func TestAComposeRecordingsStopSaysItsKill(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	stallBudget(t, 300*time.Millisecond)
 	for _, tc := range []struct {
 		mode models.Mode
@@ -859,7 +857,6 @@ func TestComposeAwaitTeardownHoldsTheRunAfterKeploysStop(t *testing.T) {
 func TestRunHoldsTheProjectAfterKeploysStopOfAnAppAttachedAlone(t *testing.T) {
 	for _, end := range []string{"keploy's teardown", "a halt of the app keploy started again", "the app's own exit, before the watch takes it"} {
 		t.Run(end, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			argvLog := stubDockerCLI(t, "", 0)
 			upEnds := filepath.Join(t.TempDir(), "app-stopped")
 			t.Setenv("KEPLOY_STUB_UP_WAIT_FILE", upEnds)
@@ -1287,17 +1284,6 @@ func (d *daemonModel) restarted(c *modelContainer) {
 	c.restarting, c.running = false, true
 	c.restarts++
 	d.emit(c, events.ActionStart, nil)
-}
-
-// finishRestart ends a held restart of the container named name: it runs
-// again, unless a kill cancelled the restart meanwhile.
-func (d *daemonModel) finishRestart(name string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	c, _ := d.lookup(name)
-	if c.restarting {
-		d.restarted(c)
-	}
 }
 
 // exitOnItsOwn ends the container named name's process with code, as an app

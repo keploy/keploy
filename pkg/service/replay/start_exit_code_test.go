@@ -96,7 +96,6 @@ func TestStartInterruptedBeforeAnyTestExits128PlusN(t *testing.T) {
 		{"a cancel that is no signal's", 0, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			setSwitch(t, false)
 			t.Cleanup(utils.SetInterruptSignalForTest(0))
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -269,7 +268,6 @@ func TestStartKeepsTheCauseOfAFailedTestSet(t *testing.T) {
 	h.replayer.instrumentation = &tooOldAgentInstr{composeInstr: c}
 	h.replayer.config.Test.Mocking = true
 	h.replayer.config.Command = "docker compose up"
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	saved := utils.ErrCode
 	t.Cleanup(func() { utils.ErrCode = saved })
 	utils.ErrCode = 0

@@ -14,7 +14,6 @@ import (
 	"go.keploy.io/server/v3/internal/logleak"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -115,7 +114,7 @@ func TestNoLogLineNamesTheReplayTargetsHostWhole(t *testing.T) {
 	}{
 		{"the gate on an address that never accepts treats the app as not ready", func(t *testing.T, logger *zap.Logger, logs *observer.ObservedLogs) {
 			cfg := &config.Config{}
-			cfg.Test.HealthPollTimeout = time.Second
+			setTestHealthPollTimeout(t, time.Second)
 			if gateOnAppAddress(context.Background(), logger, cfg, canaryHost, "8080", "app-ready-probe-addr", httpProbeTarget{}) {
 				t.Fatal("precondition: the gate treated a never-accepting address as ready")
 			}
@@ -131,7 +130,7 @@ func TestNoLogLineNamesTheReplayTargetsHostWhole(t *testing.T) {
 			probeReachRecheckFirst, probeReachRecheckMax = time.Millisecond, time.Millisecond
 			host, port := acceptingAddr(t)
 			cfg := &config.Config{}
-			cfg.Test.HealthPollTimeout = 20 * time.Second
+			setTestHealthPollTimeout(t, 20*time.Second)
 			src := &probeTargetSource{logger: logger, reach: unpublished{}, seen: map[string]bool{}}
 			gateOnAppAddress(context.Background(), logger, cfg, host, port, "docker-published-port",
 				httpProbeTarget{scheme: "http", host: canaryHost, port: "8080", appPort: 8080, ok: true, src: src})
@@ -140,7 +139,7 @@ func TestNoLogLineNamesTheReplayTargetsHostWhole(t *testing.T) {
 		{"the gate's HTTP stage that never completes a round-trip warns", func(t *testing.T, logger *zap.Logger, logs *observer.ObservedLogs) {
 			host, port := acceptingAddr(t)
 			cfg := &config.Config{}
-			cfg.Test.HealthPollTimeout = time.Second
+			setTestHealthPollTimeout(t, time.Second)
 			gateOnAppAddress(context.Background(), logger, cfg, host, port, "docker-published-port",
 				httpProbeTarget{scheme: "http", host: canaryHost, port: "8080", ok: true})
 			said(t, logs, "app accepted TCP but never completed an HTTP round-trip")
@@ -160,7 +159,7 @@ func TestNoLogLineNamesTheReplayTargetsHostWhole(t *testing.T) {
 		{"a health URL that never answers 2xx is polled, then the fixed delay and its address", func(t *testing.T, logger *zap.Logger, logs *observer.ObservedLogs) {
 			cfg := &config.Config{}
 			cfg.Test.HealthURL = "http://" + target + "/health"
-			cfg.Test.HealthPollTimeout = time.Second
+			setTestHealthPollTimeout(t, time.Second)
 			waitForAppReady(context.Background(), logger, cfg, httpProbeTarget{})
 			said(t, logs, "polling application health endpoint before firing tests")
 			said(t, logs, "health probe timed out, falling back to fixed delay")
@@ -179,7 +178,7 @@ func TestNoLogLineNamesTheReplayTargetsHostWhole(t *testing.T) {
 		{"a health URL that never answers 2xx, then the wait for its address to accept", func(t *testing.T, logger *zap.Logger, logs *observer.ObservedLogs) {
 			cfg := &config.Config{}
 			cfg.Test.HealthURL = "http://" + target + "/health"
-			cfg.Test.HealthPollTimeout = time.Second
+			setTestHealthPollTimeout(t, time.Second)
 			untilLine(t, pkg.EndsWithApp(context.Background()), logs, "waiting for the application to accept a connection on", func(ctx context.Context) {
 				waitForAppReady(ctx, logger, cfg, httpProbeTarget{})
 			})
@@ -197,7 +196,7 @@ func TestNoLogLineNamesTheReplayTargetsHostWhole(t *testing.T) {
 			}
 			cfg := &config.Config{}
 			cfg.Test.HealthURL = "http://" + target + "/health"
-			cfg.Test.HealthPollTimeout = time.Second
+			setTestHealthPollTimeout(t, time.Second)
 			cfg.Test.DisableAppReadyProbe = true
 			untilLine(t, pkg.EndsWithApp(context.Background()), logs, "still waiting for the application to answer 2xx at", func(ctx context.Context) {
 				waitForAppReady(ctx, logger, cfg, httpProbeTarget{})
@@ -266,7 +265,6 @@ func TestNoLogLineNamesTheReplayTargetsHostWhole(t *testing.T) {
 			}
 		}},
 		{"the proven wait of a keploy that cannot ask its agent", func(t *testing.T, logger *zap.Logger, logs *observer.ObservedLogs) {
-			t.Setenv(provenswitch.Env, "1")
 			manualWake(t)
 			cfg := testCfg()
 			cfg.Test.Host = canaryHost
@@ -318,9 +316,9 @@ func TestNoLogLineNamesTheReplayTargetsHostWhole(t *testing.T) {
 // not resolve), with the proven switch off and on. The report keeps the
 // test's request whole.
 func TestABasePathRunNamesTheTargetsHostByItsShapeOnly(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			recorded := net.JoinHostPort(canaryRecordedHost, strconv.Itoa(int(closedLocalPort(t))))
 			tc := bpRequest("test-1", 8080, "/orders")
 			tc.HTTPReq.URL = "http://" + recorded + "/orders"
@@ -341,7 +339,6 @@ func TestABasePathRunNamesTheTargetsHostByItsShapeOnly(t *testing.T) {
 // its ERROR line, as every other line of the run, names the host by its shape
 // and tag.
 func TestASetNeverReadyAtAHealthURLsHostNamesItByItsShapeOnly(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	wake := manualWake(t)
 	stallLimit(t, 2)
 	app := newBPApp(t)

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -104,9 +103,9 @@ func TestAsyncLanePreservedAcrossStaleHorizon(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	bootBase := now.Add(-2 * time.Minute)
 
-	for _, proven := range []string{"", "1"} {
-		t.Run(provenswitch.Env+"="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			_ = proven
 
 			t.Run("without_matcher_drops_stale_watch", func(t *testing.T) {
 				core, logs := observer.New(zapcore.DebugLevel)
@@ -193,9 +192,9 @@ func TestAsyncLanePreservedAcrossStaticDedup(t *testing.T) {
 	dupEnd := now.Add(-1 * time.Second)
 	reqAt := now.Add(-2 * time.Second)
 
-	for _, proven := range []string{"", "1"} {
-		t.Run(provenswitch.Env+"="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			_ = proven
 
 			t.Run("resolve_keep_false_without_matcher_drops", func(t *testing.T) {
 				core, logs := observer.New(zapcore.DebugLevel)
@@ -325,9 +324,9 @@ func TestNonMatchingHTTPMockStillPrunedWithAsyncMatcher(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	bootBase := now.Add(-2 * time.Minute)
 
-	for _, proven := range []string{"", "1"} {
-		t.Run(provenswitch.Env+"="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			_ = proven
 
 			t.Run("stale_horizon", func(t *testing.T) {
 				core, logs := observer.New(zapcore.DebugLevel)
@@ -472,9 +471,9 @@ func (l *gobClearingSpillLane) Detach() OutQueueSpillLane {
 // later tests nor tests whose window overlapped the watch's request time —
 // matching the recorder's fateExcluded policy for async mocks.
 func TestDroppedAsyncLaneMockLeavesOutNoTests(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run(provenswitch.Env+"="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			_ = proven
 
 			t.Run("output_full_past_startup", func(t *testing.T) {
 				now := time.Now()
@@ -722,9 +721,9 @@ func TestDroppedAsyncLaneMockLeavesOutNoTests(t *testing.T) {
 // isAsyncPreserved without being classified as attributedReusable.
 func TestAsyncLaneNotAttributedReusable(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	for _, proven := range []string{"", "1"} {
-		t.Run(provenswitch.Env+"="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			_ = proven
 
 			mgr := New(zap.NewNop())
 			mgr.SetAsyncMatcher(isWatchLaneMock)

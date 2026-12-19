@@ -5,7 +5,6 @@ import (
 
 	"go.keploy.io/server/v3/internal/logleak"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A second value given under a name the open test has bound already is
@@ -14,7 +13,6 @@ import (
 // holds what the app sent or was sent (a session's token). It quoted the
 // value bound.
 func TestARefusedGivenNamesNeitherValue(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	own := varMockOf("own-1", "/apps", "app-1761609600123456789", true, models.LifetimePerTest)
 	v := own.Spec.Variables["key"]
 	own.Spec.Variables = models.MockVariables{"given:app": v}

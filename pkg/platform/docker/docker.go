@@ -16,12 +16,12 @@ import (
 	"github.com/docker/docker/api/types/filters"
 	nativeDockerClient "github.com/docker/docker/client"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/agentargs"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/pkg/platform/telemetry"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
@@ -1159,9 +1159,7 @@ func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Nod
 	if opts.SettleReads {
 		command = append(command, "--settle-reads")
 	}
-	// The proven model's staging switch: the agent container is not given
-	// KEPLOY_PROVEN, so it travels as a flag.
-	command = append(command, provenswitch.AgentArgs()...)
+	command = append(command, proxy.ExactViewVerifyAgentArgs()...)
 	if idc.conf.Record.Synchronous {
 		command = append(command, "--sync")
 	}

@@ -9,7 +9,6 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
 	"github.com/docker/docker/errdefs"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // heldStopDocker holds keploy's stop of a container in held until its
@@ -53,9 +52,9 @@ func isClosed(ch <-chan struct{}, wait time.Duration) bool {
 // in its grace has ended, whether or not the project's listing answered.
 // Both KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackSaysWhenItsLateStartersStopsHaveEnded(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			newApp := func(listFails bool) (*App, *heldStopDocker) {
 				d := &heldStopDocker{abortDocker: newAbortDocker(time.Now().Add(-time.Minute)),
 					held: map[string]chan struct{}{}, asked: make(chan string, 1), listFails: listFails}

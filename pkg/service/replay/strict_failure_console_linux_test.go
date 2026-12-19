@@ -24,7 +24,6 @@ func TestRunTestSet_AStrictFailureTestPrintsItsDiff(t *testing.T) {
 	const body = `{"orders":[{"id":"ord_LIT","status":"paid"}]}`
 	for _, path := range []string{"HTTP", "streamed"} {
 		t.Run(path, func(t *testing.T) {
-			setSwitch(t, false)
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 				mux.HandleFunc("/orders", func(w http.ResponseWriter, r *http.Request) {
 					a.record(r)

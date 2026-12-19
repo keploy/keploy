@@ -14,7 +14,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	agenthttp "go.keploy.io/server/v3/pkg/platform/http"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -58,9 +57,9 @@ func (r *recordingAckInstr) AgentVersion() string {
 // SendMockFilterParamsToAgent and serveExactTest forward it while set staging
 // and serveExactPool send nil.
 func TestOpeningAbsentPropagatedHeadersForwardedInBothModes(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			hooks := &absentProviderHooks{headers: map[string]string{"x-tenant-id": "tenant-a"}}
 			instr := &recordingAckInstr{ack: pkg.FilterAck{AbsentPropagatedApplied: true}}
 			cfg := config.New()
@@ -223,9 +222,9 @@ func (h *agentHeadersProviderHooks) AbsentResponseHeaders(_ string, tc *models.T
 }
 
 func TestOpeningAbsentAgentHeadersProviderAndLegacyFallbackInBothModes(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			t.Run("rich_provider_forwards_all_three_and_records_reasons", func(t *testing.T) {
 				hooks := &agentHeadersProviderHooks{
@@ -330,9 +329,9 @@ func TestOpeningAbsentAgentHeadersProviderAndLegacyFallbackInBothModes(t *testin
 }
 
 func TestTestResponseAbsentHeadersProviderAndAggregationInBothModes(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			hooks := &agentHeadersProviderHooks{
 				opening: OpeningAbsentHeaders{

@@ -6,7 +6,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -31,7 +30,6 @@ func recordedCall(path, host, destAddr string) *models.Mock {
 // decided.
 func TestARecordedMocksDestinationIsDecidedByItsConnection(t *testing.T) {
 	p := &Proxy{logger: zap.NewNop()}
-	t.Setenv(provenswitch.Env, "1")
 	https := recordedCall("/token", "auth.example.com", "93.184.216.34:443")
 	_, ok := p.RealDestination(https)
 	require.False(t, ok, "no list")
@@ -51,7 +49,4 @@ func TestARecordedMocksDestinationIsDecidedByItsConnection(t *testing.T) {
 		require.Equal(t, tc.want != "", ok, "%+v %v", tc.mock.Spec.HTTPReq, tc.mock.Spec.Metadata)
 		require.Equal(t, tc.want, got)
 	}
-	t.Setenv(provenswitch.Env, "")
-	_, ok = p.RealDestination(https)
-	require.False(t, ok, "without the switch nothing is decided")
 }

@@ -25,9 +25,9 @@ func TestEncodeMockValidatesFaultsAndTagsInvalidKinds(t *testing.T) {
 		return m
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			// Exercise without a gRPC/HTTP2 enactor registered, matching api-server,
 			// k8s-proxy, and plain OSS builds.
 			withoutGRPCEnactor(t)

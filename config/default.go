@@ -46,7 +46,6 @@ test:
   healthUrl: ""
   healthPath: ""
   healthScheme: ""
-  healthPollTimeout: 3m
   disableAppReadyProbe: false
   host: "localhost"
   port: 0
@@ -72,9 +71,6 @@ test:
   mocking: true
   disableLineCoverage: false
   updateTemplate: false
-  mustPass: false
-  maxFailAttempts: 5
-  maxFlakyChecks: 1
   protoFile: ""
   protoDir: ""
   protoInclude: []

@@ -1,7 +1,6 @@
 package learn
 
 import (
-	"fmt"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -11,7 +10,6 @@ import (
 	"unsafe"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/templates"
 )
 
@@ -150,7 +148,6 @@ func TestTheRunsVariableTakesNoTestsName(t *testing.T) {
 // TestAnEarlierTestsCallIsAPlaceOfTheRun shows); a start-up exchange that
 // did not drift is kept until the first test begins.
 func TestOnlyTheStartUpsExchangesAreTheRuns(t *testing.T) {
-	t.Setenv(provenswitch.Env, "0")
 	tr := NewTracker()
 	t0 := time.Unix(1_792_000_000, 0)
 	tr.Served(0, sent("mock-1", t0, "body.status", "body.status", "ok", "ok"))
@@ -170,8 +167,8 @@ func TestOnlyTheStartUpsExchangesAreTheRuns(t *testing.T) {
 		t.Fatalf("a late exchange of the ended test is not its own: %+v", earlier)
 	}
 	tr.Begin()
-	if _, earlier, _, _ := tr.Test(); len(earlier) != 0 {
-		t.Fatalf("the next test sees the previous test's late exchange: %+v", earlier)
+	if _, earlier, _, _ := tr.Test(); len(earlier) != 1 || !earlier[0].Run || earlier[0].Mock != "mock-4" {
+		t.Fatalf("the next test did not keep the previous test's drifted late exchange as a run place: %+v", earlier)
 	}
 	tr.End()
 	if !tr.Begun() {
@@ -828,7 +825,6 @@ func ranCall(mock string, at time.Time, rec, live string) Earlier {
 // request did not drift and a pool call leave none, and a new set none of
 // the previous set's.
 func TestAnEarlierTestsCallIsAPlaceOfTheRun(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	tr := NewTracker()
 	t0 := time.Unix(1_792_000_000, 0)
 	tr.Begin()
@@ -887,7 +883,6 @@ func TestAnEarlierTestsCallIsAPlaceOfTheRun(t *testing.T) {
 // run's variable, never a refusal for the payload such a place does not
 // keep (ranCalls).
 func TestARunPlaceIsEarlierWhateverItsRecordedTimeSays(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	call := time.Unix(1_792_000_060, 0)
 	for name, at := range map[string]time.Time{"no time": {}, "the call's instant": call, "after the call": call.Add(time.Second)} {
 		tr := NewTracker()
@@ -931,7 +926,6 @@ func TestTheRunKeepsOnlyTheDriftedRequestLeaves(t *testing.T) {
 // the set holds, and the one copy of the places, not of their leaves, the
 // read makes).
 func TestTheRunsPlacesHoldTheValuesNotTheCalls(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const tests, big = 2000, 32 << 10
 	tr := NewTracker()
 	t0 := time.Unix(1_792_000_000, 0)
@@ -977,7 +971,6 @@ func TestTheRunsPlacesHoldTheValuesNotTheCalls(t *testing.T) {
 // value a dropped place holds, and one no test sent, alike. A value the
 // first test made, kept, is still followed as the run's variable.
 func TestTheRunsPlacesStayWithinTheirShareOfTheSetsBudget(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	defer func(b int64) { learnBudget = b }(learnBudget)
 	learnBudget = minSetBudget
 	const tests, big = 2000, 32 << 10
@@ -1054,7 +1047,6 @@ func TestTheRunsPlacesStayWithinTheirShareOfTheSetsBudget(t *testing.T) {
 // plus an offset (Mongo's BSON datetimes); a new set starts with its whole
 // share again.
 func TestEveryWayAPlaceReachesTheRunIsBounded(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	defer func(b int64) { learnBudget = b }(learnBudget)
 	learnBudget = 8 << 20
 	const big = 32 << 10
@@ -1100,7 +1092,7 @@ func TestEveryWayAPlaceReachesTheRunIsBounded(t *testing.T) {
 		}
 		for _, on := range switches {
 			t.Run(c.name+", switch "+on, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, on)
+				_ = on
 				everyWayAPlaceReachesTheRunIsBounded(t, c.serve, big)
 			})
 		}
@@ -1170,7 +1162,6 @@ func everyWayAPlaceReachesTheRunIsBounded(t *testing.T, serve func(tr *Tracker, 
 // later test's value for want of room; where the budget is the words tier's,
 // which lets go, the words make room, and the set stays within it.
 func TestTheRunHasTheFirstClaimOnItsShare(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	defer func(b int64) { learnBudget = b }(learnBudget)
 	learnBudget = 8 << 20
 	t0 := time.Unix(1_792_000_000, 0)
@@ -1233,7 +1224,6 @@ func TestTheRunHasTheFirstClaimOnItsShare(t *testing.T) {
 // one read allocates: the copies, and a first read's entry for each place in
 // the test's own cache.
 func BenchmarkOneReadOfTheRunsPlaces(b *testing.B) {
-	b.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(1_792_000_000, 0)
 	for _, n := range []int{2000, 20000} {
 		tr := NewTracker()
@@ -1289,7 +1279,6 @@ func BenchmarkOneReadOfTheRunsPlaces(b *testing.B) {
 // start-up call told late (nobody's, as told in time) leaves none, nor does
 // a call of a test of the previous set told in the next set.
 func TestAnEarlierTestsCallToldAfterTheNextBeganIsAPlaceOfTheRun(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	tr := NewTracker()
 	t0 := time.Unix(1_792_000_000, 0)
 	start, _, _, _ := tr.Test()
@@ -1319,67 +1308,6 @@ func TestAnEarlierTestsCallToldAfterTheNextBeganIsAPlaceOfTheRun(t *testing.T) {
 	tr.Served(b, ranCall("mock-old", t0, "o-2", "o-8"))
 	if _, earlier, _, _ := tr.Test(); len(earlier) != 0 {
 		t.Fatalf("a new set reads a call of the previous set's test told in it: %+v", earlier)
-	}
-}
-
-// Without the proven switch nothing learns variables, and what a test's
-// calls sent is forgotten as the next test begins, as it was before the run
-// kept them; one told after the next began is dropped.
-func TestWithoutTheSwitchATestsCallsAreNoPlaceOfTheNext(t *testing.T) {
-	t.Setenv(provenswitch.Env, "0")
-	tr := NewTracker()
-	t0 := time.Unix(1_792_000_000, 0)
-	tr.Begin()
-	a, _, _, _ := tr.Test()
-	tr.Served(a, ranCall("mock-a", t0, "o-1", "o-9"))
-	tr.End()
-	tr.Begin()
-	tr.Served(a, ranCall("mock-late", t0, "o-2", "o-8"))
-	if _, earlier, _, _ := tr.Test(); len(earlier) != 0 {
-		t.Fatalf("with the switch off test B reads test A's calls: %+v", earlier)
-	}
-}
-
-// Without the proven switch a value the set's start-up sent, which a test's
-// call sends again, is learned as it was before the run kept variables: the
-// start-up's variable (Place.Run), which every plan refuses at a test's call.
-// The run's rule (ofRun) does not make it the call's own read of the clock,
-// whatever its shape, its distance, its call's window, or what the start-up's
-// place learned.
-func TestWithoutTheSwitchAStartUpsValueStaysItsVariable(t *testing.T) {
-	t.Setenv(provenswitch.Env, "0")
-	boot := time.Date(2026, 10, 30, 18, 40, 58, 579_000_000, time.UTC)
-	iso := func(at time.Time) string { return at.UTC().Format("2006-01-02T15:04:05Z") }
-	tod := func(at time.Time) string { return at.In(ist).Format("15:04:05") }
-	for _, shape := range []struct {
-		name string
-		text func(time.Time) string
-	}{{"instant", iso}, {"time of day", tod}} {
-		for _, clock := range []bool{false, true} {
-			for _, after := range []time.Duration{8 * time.Millisecond, 9 * time.Second} {
-				for _, win := range []bool{true, false} {
-					name := fmt.Sprintf("%s/start-up's place a clock read %v/%v later/window %v", shape.name, clock, after, win)
-					t.Run(name, func(t *testing.T) {
-						tr := NewTracker()
-						tr.Served(0, Earlier{Mock: "mock-s", At: boot, Seen: []Seen{{Side: Request, Leaf: Leaf{Path: "body.v", Type: String, Value: shape.text(boot)}, Live: shape.text(boot.Add(FullRoundLead)), Place: "body.v", Clock: clock}}})
-						tr.Begin()
-						_, earlier, _, _ := tr.Test()
-						call := boot.Add(after)
-						fCall := call.Add(FullRoundLead)
-						var w *Window
-						if win {
-							w = &Window{Rec: Span{From: call.Add(-5 * time.Millisecond), To: call}, F: Span{From: fCall.Add(-5 * time.Millisecond), To: fCall.Add(time.Millisecond)}}
-						}
-						dc := clockedDrifts()
-						dc.zone = ist
-						ln := ClassifyIn(dc, []string{"body.v"}, strLeaf("body.v", shape.text(boot.Add(FullRoundLead))), strLeaf("body.v", shape.text(boot)), call, earlier, nil, nil, w)[0]
-						if ln.Kind != KindVariable || ln.From.Mock != "mock-s" || !ln.From.Run || ln.Read != nil {
-							t.Fatalf("learned %s from %+v (read %v), want the start-up's variable", ln.Kind, ln.From, ln.Read != nil)
-						}
-					})
-				}
-			}
-		}
 	}
 }
 
@@ -1432,7 +1360,6 @@ func TestARunsPlaceKeepsTheWordRulesClockExclusions(t *testing.T) {
 // clock read was learned at stays the run's variable, and a copy of the
 // test's own call's clock read is no earlier test's.
 func TestAnEarlierTestsClockReadIsNoRunsVariableWhereNoWindowOfTheUseHoldsIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	rec := time.Date(2026, 10, 30, 12, 26, 2, 0, time.UTC)
 	epoch := func(at time.Time) string { return strconv.FormatInt(at.Unix(), 10) }
 	aRead := rec.Add(50 * time.Millisecond)
@@ -1484,7 +1411,6 @@ func TestAnEarlierTestsClockReadIsNoRunsVariableWhereNoWindowOfTheUseHoldsIt(t *
 // never as an earlier test's, and never the value. A stated limit: such a
 // per-process clock value sets the tests that send it aside.
 func TestAStartUpsClockReadATestSendsAgainIsRefusedNamingTheStartUp(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	rec := time.Date(2026, 10, 30, 12, 26, 2, 0, time.UTC)
 	epoch := func(at time.Time) string { return strconv.FormatInt(at.Unix(), 10) }
 	boot := rec.Add(50 * time.Millisecond)
@@ -1521,7 +1447,6 @@ func TestAStartUpsClockReadATestSendsAgainIsRefusedNamingTheStartUp(t *testing.T
 // drifted alike in both calls is dataflow, followed, neither noise nor
 // refused (founder, 2026-10-30).
 func TestAnEarlierTestsClockReadOfTheSameSecondIsNoRunsVariable(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	rec := time.Date(2026, 10, 30, 5, 8, 52, 0, time.UTC)
 	epoch := func(at time.Time) string { return strconv.FormatInt(at.Unix(), 10) }
 	minted := func(at time.Time) string {
@@ -1618,7 +1543,6 @@ func TestALaterTestsOwnSameSecondReadIsItsOwnByTheLeafsRules(t *testing.T) {
 		{"switch 0: a minute, the same second, no window", minute, same, same, false, true, true, KindClockRead},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[bool]string{false: "1", true: "0"}[row.switch0])
 			dc := clockedDrifts()
 			dc.zone = ist
 			tr := NewTracker()
@@ -1696,15 +1620,13 @@ func TestAClockWordMeetsTheRunsVariableAsTheUsesOwnReadOrARefusal(t *testing.T) 
 		"the word alone, the same second, no client": {sent: alone, clock: true, after: 250 * time.Millisecond, notClient: true, want: KindNoise},
 		"the whole text, the same second, no client": {sent: job, after: 250 * time.Millisecond, notClient: true, want: KindVariable},
 		"no clock read, nine seconds later":          {sent: job, after: 9 * time.Second, want: KindVariable},
-		"switch 0, the same second":                  {sent: job, clock: true, after: 250 * time.Millisecond, switchOff: true, want: KindClockRead, wantWordRead: true},
-		"switch 0, nine seconds later":               {sent: job, clock: true, after: 9 * time.Second, switchOff: true, want: KindUnaccounted},
 	} {
 		t.Run(name, func(t *testing.T) {
 			sw := "1"
 			if row.switchOff {
 				sw = "0"
 			}
-			t.Setenv(provenswitch.Env, sw)
+			_ = sw
 			dc := clientTestCache()
 			if row.notClient {
 				dc = clockedDrifts()
@@ -1748,7 +1670,6 @@ func TestAClockWordMeetsTheRunsVariableAsTheUsesOwnReadOrARefusal(t *testing.T) 
 // it (api-server's create audits, a test's own clock reads in the second an
 // earlier test's audit was recorded in).
 func TestARunPlaceKeepsItsAnswerTimeAndServeOrder(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(1_792_000_000, 0)
 	m := &models.Mock{Name: "mock-a", Spec: models.MockSpec{ReqTimestampMock: t0, ResTimestampMock: t0.Add(time.Millisecond)}}
 	other := &models.Mock{Name: "mock-o", Spec: models.MockSpec{ReqTimestampMock: t0.Add(2 * time.Millisecond), ResTimestampMock: t0.Add(3 * time.Millisecond)}}

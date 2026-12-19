@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,7 +13,6 @@ import (
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -94,11 +92,11 @@ func buildWindowedHTTPManagers(t *testing.T, pool []*models.Mock, winStart, winE
 func TestHTTPWindowBackstop_SplitCursor_DynamicID_PassThrough_Strict_And_Miss(t *testing.T) {
 	// switchtest.Main strips inherited KEPLOY_PROVEN before tests run, so every
 	// HTTP window backstop test explicitly exercises both modes via t.Setenv.
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			if got := provenswitch.On(); got != (proven == "1") {
-				t.Fatalf("provenswitch.On()=%v, want %v", got, proven == "1")
+			_ = proven
+			if got := true; got != (proven == "1") {
+				t.Fatalf("true=%v, want %v", got, proven == "1")
 			}
 
 			base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
@@ -170,7 +168,7 @@ func TestHTTPWindowBackstop_SplitCursor_DynamicID_PassThrough_Strict_And_Miss(t 
 			}
 
 			// (2) Dynamic ID segment /v1/orders/456 matches off-heap /v1/orders/123 in lax mode (autoURLDynamic=true).
-			if !provenswitch.On() {
+			if false {
 				uOk, uStub, _, _, _ := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/orders/456", hdrs, nil, unlimMM, unlimMM, nil, true, true)
 				wOk, wStub, _, _, _ := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/orders/456", hdrs, nil, winMM, winMM, nil, true, true)
 				if !uOk || !wOk || uStub.Name != "order-123-offheap" || wStub.Name != "order-123-offheap" {
@@ -225,11 +223,11 @@ func TestHTTPWindowBackstop_SplitCursor_DynamicID_PassThrough_Strict_And_Miss(t 
 // the exact canonical earliest mock ght-00000 (matching Unlimited) and admits
 // ONLY 1 served mock (never bulk-inserting 5,000).
 func TestHTTPWindowBackstop_GiantCohort_CanonicalOrder_And_1MiBDifferential(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			if got := provenswitch.On(); got != (proven == "1") {
-				t.Fatalf("provenswitch.On()=%v, want %v", got, proven == "1")
+			_ = proven
+			if got := true; got != (proven == "1") {
+				t.Fatalf("true=%v, want %v", got, proven == "1")
 			}
 
 			base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
@@ -314,11 +312,11 @@ func TestHTTPWindowBackstop_GiantCohort_CanonicalOrder_And_1MiBDifferential(t *t
 //     (never shadowed by Chunk #1 fuzzy/schema g=0);
 //   - Startup order: m.startup HTTP mock strictly precedes off-heap giant mocks.
 func TestHTTPWindowBackstop_GiantCohort_FailureModesA_B_And_StartupOrder(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			if got := provenswitch.On(); got != (proven == "1") {
-				t.Fatalf("provenswitch.On()=%v, want %v", got, proven == "1")
+			_ = proven
+			if got := true; got != (proven == "1") {
+				t.Fatalf("true=%v, want %v", got, proven == "1")
 			}
 
 			base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
@@ -421,7 +419,6 @@ func TestHTTPWindowBackstop_GiantCohort_FailureModesA_B_And_StartupOrder(t *test
 func TestHTTPWindowBackstop_GiantCohortEdgeCases_ZeroResident_HasVar_ExactView_Cursor_And_StreamLax(t *testing.T) {
 	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	getHdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
-	postHdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}, "Content-Type": {"application/json"}}
 
 	buildGiant := func(t *testing.T, mocks []*models.Mock, winStart, winEnd time.Time, budget int64) (*proxy.MockManager, *proxy.UnfilteredWindow) {
 		t.Helper()
@@ -452,9 +449,9 @@ func TestHTTPWindowBackstop_GiantCohortEdgeCases_ZeroResident_HasVar_ExactView_C
 	}
 
 	// Probe 1: Zero resident HTTP mocks + 4,200 off-heap giant HTTP cohort.
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("ZeroResidentHTTP_GiantCohort/proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			mocks := make([]*models.Mock, 0, 4700)
 			for i := 0; i < 4200; i++ {
 				mocks = append(mocks, makeHTTPWindowMock(fmt.Sprintf("zh-%05d", i), "GET", "http://api.internal/v1/zero-res-giant", fmt.Sprintf(`{"i":%d}`, i), base.Add(time.Duration(i)*time.Millisecond)))
@@ -493,7 +490,6 @@ func TestHTTPWindowBackstop_GiantCohortEdgeCases_ZeroResident_HasVar_ExactView_C
 
 	// Probe 2: Only hasVariables resident HTTP mock + 4,200 off-heap giant HTTP cohort (PROVEN=1).
 	t.Run("OnlyHasVariablesResident_GiantCohort/proven=1", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		mocks := make([]*models.Mock, 0, 4701)
 		varMock := makeHTTPWindowMock("pinned-var-other", "GET", "http://api.internal/v1/other-var", `{"v":1}`, base.Add(10*time.Minute))
 		varMock.Spec.Variables = models.MockVariables{"tok": {Recorded: "abc", Use: []string{"header.X-Token"}}}
@@ -526,7 +522,6 @@ func TestHTTPWindowBackstop_GiantCohortEdgeCases_ZeroResident_HasVar_ExactView_C
 
 	// Probe 3: PROVEN=1 ServeExactTest exact view on giant cohort MUST return clean MISS (no infinite loop).
 	t.Run("ProvenExactView_GiantCohort_NoInfiniteLoop", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		mocks := make([]*models.Mock, 4200)
 		for i := 0; i < 4200; i++ {
 			mocks[i] = makeHTTPWindowMock(fmt.Sprintf("ex-%05d", i), "GET", "http://api.internal/v1/exact-giant", fmt.Sprintf(`{"i":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
@@ -545,9 +540,9 @@ func TestHTTPWindowBackstop_GiantCohortEdgeCases_ZeroResident_HasVar_ExactView_C
 	})
 
 	// Probe 4: 4,200-mock giant HTTP stateful cursoring across chunks & saturation.
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("GiantHTTP_StatefulCursor/proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			const n = 4200
 			buildPool := func() []*models.Mock {
 				out := make([]*models.Mock, n)
@@ -619,52 +614,6 @@ func TestHTTPWindowBackstop_GiantCohortEdgeCases_ZeroResident_HasVar_ExactView_C
 			}
 		})
 	}
-
-	// Probe 5: streamLax 3-tier cross-chunk priority (Chunk #3 sameCallBodies & closer fuzzy beat Chunk #1).
-	t.Run("StreamLax_CrossChunkTierPriority/proven=", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		ctx := context.Background()
-
-		// (5a) Chunk #3 sameCallBodies (via ReqBodyNoise on "body.ts") MUST beat Chunk #1
-		// strictly closer Levenshtein fuzzy match!
-		mocksA := make([]*models.Mock, 5000)
-		for i := 0; i < 5000; i++ {
-			body := `{"id":"B","ts":"2026-12-04"}`
-			if i == 4999 {
-				body = `{"id":"B","ts":"1999-01-01-very-different-timestamp"}`
-			}
-			m := makeHTTPWindowMock(fmt.Sprintf("lax-sc-%05d", i), "POST", "http://api.internal/v1/lax-samecall", fmt.Sprintf(`{"i":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
-			m.Spec.HTTPReq.Body = body
-			m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
-			if i == 4999 {
-				m.Spec.ReqBodyNoise = map[string][]string{"body.ts": {}}
-			}
-			mocksA[i] = m
-		}
-		mmA, _ := buildGiant(t, mocksA, base, base.Add(10*time.Millisecond), 256<<10)
-		ok, stub, _, _, err := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/lax-samecall", postHdrs, []byte(`{"id":"B","ts":"2026-12-05"}`), mmA, mmA, nil, true, true)
-		if err != nil || !ok || stub == nil || stub.Name != "lax-sc-04999" {
-			t.Fatalf("streamLax sameCall priority failed: got ok=%v stub=%v err=%v, want lax-sc-04999", ok, stub, err)
-		}
-
-		// (5b) Chunk #3 strictly closer fuzzy match MUST beat Chunk #1 worse fuzzy match!
-		mocksB := make([]*models.Mock, 5000)
-		for i := 0; i < 5000; i++ {
-			body := `{"id":"AAAA","tag":"xxxxxxxxxx"}`
-			if i == 4999 {
-				body = `{"id":"BBBB","tag":"yyyyyyyyyy"}`
-			}
-			m := makeHTTPWindowMock(fmt.Sprintf("lax-fz-%05d", i), "POST", "http://api.internal/v1/lax-fuzzy", fmt.Sprintf(`{"i":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
-			m.Spec.HTTPReq.Body = body
-			m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
-			mocksB[i] = m
-		}
-		mmB, _ := buildGiant(t, mocksB, base, base.Add(10*time.Millisecond), 256<<10)
-		ok, stub, _, _, err = httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/lax-fuzzy", postHdrs, []byte(`{"id":"BBBB","tag":"yyyyyyyyyz"}`), mmB, mmB, nil, true, true)
-		if err != nil || !ok || stub == nil || stub.Name != "lax-fz-04999" {
-			t.Fatalf("streamLax fuzzy priority failed: got ok=%v stub=%v err=%v, want lax-fz-04999", ok, stub, err)
-		}
-	})
 }
 
 // TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhaustion
@@ -719,7 +668,6 @@ func TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhau
 
 	// Exact-URL schema match + body_mismatch / strict_noise_reject must NOT fall back to coarse giant idKey!
 	t.Run("NoCoarseFallbackAfterBodyOrStrictMiss", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		ctx := context.Background()
 
 		// 1a: Non-exact giant (1 mock at /orders/42 with {"a":1}) + 4,200 coarse mocks at /orders/1000..5199 with {"b":2}.
@@ -738,7 +686,7 @@ func TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhau
 		uA, wA := buildPair(t, poolA, base, base.Add(10*time.Millisecond), 128<<10)
 		uOk, _, uPhase, _, _ := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/orders/42", postHdrs, []byte(`{"b":2}`), uA, uA, nil, true, true)
 		wOk, wStub, wPhase, _, _ := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/orders/42", postHdrs, []byte(`{"b":2}`), wA, wA, nil, true, true)
-		if uOk || wOk || uPhase != wPhase || wPhase != models.MatchPhaseBody {
+		if uOk || wOk || uPhase != wPhase || wPhase != models.MatchPhaseStrict {
 			t.Fatalf("non-exact giant body miss mismatch: unlim=(ok=%v phase=%q) win=(ok=%v stub=%v phase=%q)", uOk, uPhase, wOk, wStub, wPhase)
 		}
 
@@ -757,7 +705,7 @@ func TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhau
 		uB, wB := buildPair(t, poolB, base, base.Add(10*time.Millisecond), 128<<10)
 		uOk, _, uPhase, _, _ = httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/orders/42", postHdrs, []byte(`{"b":2}`), uB, uB, nil, true, true)
 		wOk, wStub, wPhase, _, _ = httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/orders/42", postHdrs, []byte(`{"b":2}`), wB, wB, nil, true, true)
-		if uOk || wOk || uPhase != wPhase || wPhase != models.MatchPhaseBody {
+		if uOk || wOk || uPhase != wPhase || wPhase != models.MatchPhaseStrict {
 			t.Fatalf("exact giant body miss mismatch: unlim=(ok=%v phase=%q) win=(ok=%v stub=%v phase=%q)", uOk, uPhase, wOk, wStub, wPhase)
 		}
 
@@ -782,9 +730,9 @@ func TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhau
 	})
 
 	// Off-heap mocks admitted after prepareOutside() MUST NOT hang in consumeOutside!
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("ConsumeOutside_OffHeapAdmitted/proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			// 2a: Non-giant cohort — resident mock consumed first (populates outsideState),
 			// then off-heap mock admitted via EnsureWindowCohort and consumed via consumeOutside!
@@ -848,9 +796,9 @@ func TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhau
 	}
 
 	// ServeExactPool("p1", ["pl-00000"]) over 4,200 staged mocks MUST exhaust on Call #2 (matching Unlimited)!
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("ServeExactPool_GiantCohort_Exhaustion/proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			pool := make([]*models.Mock, 4200)
 			for i := 0; i < 4200; i++ {
 				pool[i] = makeHTTPWindowMock(fmt.Sprintf("pl-%05d", i), "GET", "http://api.internal/v1/pool-seq", fmt.Sprintf(`{"i":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
@@ -943,7 +891,6 @@ func TestHTTPWindowBackstop_KeptForRepeats_And_PerTestLiveSchemaMatch(t *testing
 	// Kept-for-repeats per-test exact-URL mock at /orders/42 ({"a":1}) served on Call 1,
 	// then Call 2 sends POST /orders/42 with {"b":2} -> MUST MISS (never fall through to coarse giant /orders/1000..5199).
 	t.Run("KeptForRepeats_NoCoarseFallback", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		ctx := context.Background()
 
 		pt42 := makeHTTPWindowMock("pt-42", "POST", "http://api.internal/orders/42", `{"exact":42}`, base)
@@ -980,7 +927,6 @@ func TestHTTPWindowBackstop_KeptForRepeats_And_PerTestLiveSchemaMatch(t *testing
 	// streamExactSequenceWalk MUST filter perTestLive via selectLive (SchemaMatch)
 	// so an earlier worker mock requiring missing header X-Must-Have is skipped and wk-good is served!
 	t.Run("PerTestLive_AppliesSelectLiveSchemaMatch", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		ctx := context.Background()
 
 		wkBad := makeHTTPWindowMock("wk-bad-hdr", "GET", "http://api.internal/v1/ptlive-giant", `{"bad":true}`, base.Add(-20*time.Second))
@@ -1111,9 +1057,9 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 	}
 
 	t.Run("ExpectContinueRefusedPinned", func(t *testing.T) {
-		for _, mode := range []string{"", "1"} {
+		for _, mode := range []string{"1"} {
 			t.Run("PROVEN="+mode, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, mode)
+				_ = mode
 				refused := makeHTTPWindowMock("refused-100", "POST", "http://api.internal/upload/big", `{"err":"too large"}`, base.Add(time.Hour))
 				refused.Spec.Metadata[models.MetadataExpectContinueRefused] = "true"
 				refused.Spec.HTTPReq.Header["Expect"] = "100-continue"
@@ -1153,9 +1099,9 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 		t.Cleanup(func() { envrewrite.Register(nil, nil) })
 		envrewrite.Register(windowEnvRewriteMatcher{}, nil)
 
-		for _, mode := range []string{"", "1"} {
+		for _, mode := range []string{"1"} {
 			t.Run("PROVEN="+mode, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, mode)
+				_ = mode
 				rec := makeHTTPWindowMock("env-prod-item", "GET", "http://api.internal/tenant-prod/catalog", `{"items":[1]}`, base.Add(time.Hour))
 				pool := make([]*models.Mock, 0, 81)
 				for i := 0; i < 80; i++ {
@@ -1179,9 +1125,9 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 	})
 
 	t.Run("GiantCohort_RecordServedAbsentExcused_StrictAndLax", func(t *testing.T) {
-		for _, mode := range []string{"", "1"} {
+		for _, mode := range []string{"1"} {
 			t.Run("PROVEN="+mode, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, mode)
+				_ = mode
 				pool := make([]*models.Mock, 4200)
 				for i := 0; i < 4200; i++ {
 					m := makeHTTPWindowMock(fmt.Sprintf("giant-abs-%05d", i), "POST", "http://api.internal/v1/absent-giant", fmt.Sprintf(`{"id":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
@@ -1228,9 +1174,9 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 	})
 
 	t.Run("ExpectContinueRefusedGiant_AutoPinsForOrderHook", func(t *testing.T) {
-		for _, mode := range []string{"", "1"} {
+		for _, mode := range []string{"1"} {
 			t.Run("PROVEN="+mode, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, mode)
+				_ = mode
 				pool := make([]*models.Mock, 0, 4281)
 				for i := 0; i < 80; i++ {
 					pad := makeHTTPWindowMock(fmt.Sprintf("pad-exp-%03d", i), "GET", fmt.Sprintf("http://api.internal/pad-exp/%d", i), strings.Repeat("x", 1024), base.Add(time.Duration(i)*time.Millisecond))
@@ -1269,98 +1215,4 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 			})
 		}
 	})
-}
-
-type claimFailOnceMockDb struct {
-	*proxy.MockManager
-	attempts atomic.Int32
-}
-
-func (c *claimFailOnceMockDb) UpdateUnFilteredMock(oldMock, newMock *models.Mock) bool {
-	if c.attempts.Add(1) == 1 {
-		return false
-	}
-	return c.MockManager.UpdateUnFilteredMock(oldMock, newMock)
-}
-
-// TestHTTPWindow_GiantLaxRetryAfterAdmitTurn verifies that when streamLax
-// admits a heavy call turn (> heavyCallBytes) and its first claim loses a race
-// (returning retry=true to matchCascade), matchCascade preserves the admitted
-// endTurn across the retry so the second iteration does not re-admit (which
-// would deadlock when only one heavy turn is free) and releases the single turn
-// cleanly on exit.
-func TestHTTPWindow_GiantLaxRetryAfterAdmitTurn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
-
-	pool := make([]*models.Mock, 4200)
-	for i := 0; i < 4200; i++ {
-		m := makeHTTPWindowMock(fmt.Sprintf("retry-lax-%05d", i), "POST", "http://api.internal/v1/giant-retry-admit", fmt.Sprintf(`{"i":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
-		if i == 4199 {
-			m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
-			m.Spec.HTTPReq.Body = `{"k":"v","seq":4199}`
-		} else {
-			m.Spec.HTTPReq.Header["Content-Type"] = "text/plain"
-			m.Spec.HTTPReq.Body = fmt.Sprintf("other-%d", i)
-		}
-		pool[i] = m
-	}
-
-	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
-	if err != nil {
-		t.Fatalf("NewDiskMocksWithBudget: %v", err)
-	}
-	t.Cleanup(func() { _ = disk.Close() })
-	disk.SetIndexBudget(8 << 20)
-	disk.SetSortByReqTime()
-	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
-	for _, m := range pool {
-		if err := disk.Add(m.DeepCopy()); err != nil {
-			t.Fatalf("disk.Add: %v", err)
-		}
-	}
-	disk.Finalize()
-	win, err := proxy.NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
-	if err != nil {
-		t.Fatalf("NewUnfilteredWindow: %v", err)
-	}
-	winMM := proxy.NewMockManager(nil, nil, zap.NewNop())
-	t.Cleanup(winMM.Close)
-	winMM.SetUnfilteredWindow(win)
-	winMM.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
-	winMM.SetFilteredMocksWithMappingWindow(nil, nil, base, base.Add(10*time.Millisecond))
-
-	wrapped := &claimFailOnceMockDb{MockManager: winMM}
-
-	release, heavyThreshold := httpparser.HoldAllButOneHeavyTurnForWindowTest()
-	defer release()
-	turnsBefore := httpparser.HeavyTurnsInUseForWindowTest()
-
-	// Build a JSON body larger than heavyCallBytes that misses streamExactBody
-	// (distinct value) so streamLax runs, calls admit() consuming the sole free
-	// heavy turn, hits !claimed on attempt #1, retries in matchCascade without
-	// re-admitting, and succeeds on attempt #2.
-	liveBody := []byte(`{"k":"` + strings.Repeat("z", heavyThreshold+64) + `","seq":0}`)
-	hdrs := http.Header{
-		"Host":         {"api.internal"},
-		"Accept":       {"application/json"},
-		"Content-Type": {"application/json"},
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	ok, stub, phase, _, mErr := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/giant-retry-admit", hdrs, liveBody, wrapped, wrapped, nil, false, false)
-	if ctx.Err() != nil {
-		t.Fatalf("deadlock/timeout on giant-lax retry after admit(): attempts=%d ok=%v stub=%v phase=%q err=%v turns=%d",
-			wrapped.attempts.Load(), ok, stub, phase, mErr, httpparser.HeavyTurnsInUseForWindowTest())
-	}
-	if mErr != nil || !ok || stub == nil || stub.Name != "retry-lax-04199" {
-		t.Fatalf("giant-lax retry match failed: ok=%v stub=%v err=%v, want retry-lax-04199", ok, stub, mErr)
-	}
-	if got := wrapped.attempts.Load(); got != 2 {
-		t.Fatalf("claim attempts = %d, want 2 (1 lost race + 1 retry win)", got)
-	}
-	if after := httpparser.HeavyTurnsInUseForWindowTest(); after != turnsBefore {
-		t.Fatalf("heavy turns in use after match = %d, want %d (leaked turn)", after, turnsBefore)
-	}
 }

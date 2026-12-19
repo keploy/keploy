@@ -150,9 +150,9 @@ func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesAnAnswerItStoppedTakingWhich
 			rest: "56789abcdefghij", body: "01234", sent: sentByClose},
 	} {
 		for _, end := range ownEnds {
-			for _, proven := range []string{"", "1"} {
+			for _, proven := range []string{"1"} {
 				t.Run(shape.name+"/"+end.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv("KEPLOY_PROVEN", proven)
+					_ = proven
 					var first string
 					for _, order := range ownEndOrders {
 						c := newRelayedConn(t)
@@ -195,9 +195,9 @@ func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesAnAnswerItStoppedTakingWhich
 // closed, records OpenAtStop, either order.
 func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesACallItClosedUnansweredWhicheverEndIsReadFirst(t *testing.T) {
 	for _, end := range ownEnds {
-		for _, proven := range []string{"", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run(end.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
+				_ = proven
 				for _, order := range ownEndOrders {
 					c := newRelayedConn(t)
 					c.clientEnd.Store(uint32(end.client))

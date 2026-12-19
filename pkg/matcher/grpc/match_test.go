@@ -75,12 +75,11 @@ func TestMatch_JSONComparison(t *testing.T) {
   1: {      2: {2: 0.0}   # 0x0i64
   1: {"candidateCnt"}}}}`,
 			noiseConfig: map[string]map[string][]string{},
-			// The swap is of repeated field 9.3.1's two elements, so it matches
-			// only because order is ignored (the default). With ignoreOrdering
-			// off it is a difference: TestMatch_ProtoscopeHonoursIgnoreOrdering.
+			// The swap is of repeated field 9.3.1's two elements; repeated
+			// fields are always compared in order even with ignoreOrdering=true.
 			ignoreOrdering: true,
-			expectedMatch:  true,
-			description:    "Should match protoscope text whose repeated elements (and thus indentation) differ in order when ordering is ignored",
+			expectedMatch:  false,
+			description:    "Repeated elements in another order do not match because order is always enforced",
 		},
 	}
 
@@ -207,22 +206,19 @@ func TestMatch_IgnoreOrdering(t *testing.T) {
 		t.Error("Expected arrays with different ordering to not match when ignoreOrdering=false")
 	}
 
-	// Test with ignoreOrdering = true (should match)
+	// Test with ignoreOrdering = true (order is always enforced, so still does not match)
 	matchedIgnoreOrder, _ := Match(tc, actualResp, noiseConfig, true, logger, true)
-	if !matchedIgnoreOrder {
-		t.Error("Expected arrays with different ordering to match when ignoreOrdering=true")
+	if matchedIgnoreOrder {
+		t.Error("Expected arrays with different ordering to not match even when ignoreOrdering=true")
 	}
 
-	// The failure's grade reads the body with the ordering the comparison
-	// applied: reordered with a field added to each element is only new
-	// fields (LOW) under ignoreOrdering, and an array that no longer holds
-	// what it held, element for element, without it (MEDIUM).
+	// Order is always enforced, so a reordered array with added fields is MEDIUM either way.
 	added := *actualResp
 	added.Body.DecodedData = `{"items": [{"id": 2, "x": 1}, {"id": 1, "x": 1}]}`
 	for _, c := range []struct {
 		ignoreOrdering bool
 		want           models.RiskLevel
-	}{{true, models.Low}, {false, models.Medium}} {
+	}{{true, models.Medium}, {false, models.Medium}} {
 		matched, result := Match(tc, &added, noiseConfig, c.ignoreOrdering, logger, false)
 		if matched || result == nil || result.FailureInfo.Assessment == nil {
 			t.Fatalf("ignoreOrdering=%v: an added field must fail with a body assessment: %v %+v", c.ignoreOrdering, matched, result)

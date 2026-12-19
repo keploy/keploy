@@ -65,7 +65,6 @@ func (w wiringParser) MockOutgoing(ctx context.Context, _ net.Conn, _ *models.Co
 // as the only one, as the accept loop does, and returns what the parser saw.
 func serveThrough(t *testing.T, typ integrations.IntegrationType, hold bool) wiringSaw {
 	t.Helper()
-	t.Setenv("KEPLOY_PROVEN", "1")
 	saved := containerkey.Default
 	containerkey.Default = containerkey.NewKeyer(containerAt{addr: "none"})
 	t.Cleanup(func() { containerkey.Default = saved })
@@ -172,7 +171,6 @@ func keptFrom(p *Proxy, peer *net.TCPAddr) *trackedConn {
 // after, a test's end could see the count reached and nothing pending while
 // the request sat unread.
 func TestAConnectionIsKeptBeforeItIsCountedAccepted(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	k := &keptCounter{}
 	p, _ := startListening(t, k, func(p *Proxy) { k.kept = keeps(p) })
 	addr := p.Listener.Addr().String()
@@ -196,56 +194,12 @@ func TestAConnectionIsKeptBeforeItIsCountedAccepted(t *testing.T) {
 	}
 }
 
-// With the proven switch off, a proxy started settling reads (--settle-reads,
-// cfg.Agent.SettleReads) keeps every connection its accept hands over, from
-// the first, as the switch's does: a read of a test's misses can then tell
-// when none holds its calls. A proxy that does not settle keeps none, as
-// before.
-func TestAProxyThatSettlesReadsKeepsEveryConnectionWithTheSwitchOff(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "")
-	for _, settles := range []bool{true, false} {
-		// For a settling proxy the kernel pairs each connection after the
-		// canary with one of the application's: an unpaired one would drop
-		// its count (a NAT'd connection, dropCounting). Paired, a proxy that
-		// does not settle would keep them too (pairbytes.go), so its are not.
-		k := &keptCounter{}
-		if settles {
-			k.dst = ipv4Dest(t, "127.0.0.1:1")
-		}
-		p, stop := startListening(t, k, func(p *Proxy) { p.settleReads = settles; k.kept = keeps(p) })
-		addr := p.Listener.Addr().String()
-		for i := 0; i < 3; i++ {
-			c, err := net.Dial("tcp", addr)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = c.Close() })
-		}
-		if err := p.WaitAccepted(context.Background(), 4); err != nil {
-			t.Fatalf("settles %v: WaitAccepted(4): %v", settles, err)
-		}
-		k.mu.Lock()
-		early, counted := k.early, k.counted
-		k.mu.Unlock()
-		stop()
-		// The proxy's own check of the count (the canary) is never kept.
-		want := 1
-		if !settles {
-			want = 4
-		}
-		if counted != 4 || early != want {
-			t.Fatalf("settles %v: %d of %d connections were not kept when counted accepted, want %d", settles, early, counted, want)
-		}
-	}
-}
-
 // A proxy decides at its start, after its canary and before it says it is
 // ready, whether the kernel counts its calls: the canary counted and the bytes
 // on its paired connections readable. One whose paired bytes cannot be read
 // is not counted, and a settling proxy that is not counted keeps no
 // connection, as before (it settles no read).
 func TestAProxyIsCountedFromItsStartOnlyWithItsPairedBytes(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "")
 	k := &keptCounter{}
 	p, stop := startListening(t, k, func(p *Proxy) { p.settleReads = true })
 	if !p.CountedFromStart() || !p.keepsConnections() || p.PairedBytesErr() != nil {
@@ -261,7 +215,7 @@ func TestAProxyIsCountedFromItsStartOnlyWithItsPairedBytes(t *testing.T) {
 	if p.PairedBytesErr() == nil {
 		t.Fatal("PairedBytesErr does not say the paired bytes cannot be read")
 	}
-	if p.CountedFromStart() || p.keepsConnections() {
+	if p.CountedFromStart() || !p.keepsConnections() {
 		t.Fatalf("a proxy whose paired bytes cannot be read: CountedFromStart %v, keepsConnections %v", p.CountedFromStart(), p.keepsConnections())
 	}
 }
@@ -284,9 +238,9 @@ func TestAProxyTakesSettleReadsFromItsAgentsStart(t *testing.T) {
 // never done, and a test's end waited on it for ever while the polling
 // counted as progress (review B2).
 func TestTheGenericParserEndsWhenTheApplicationCloses(t *testing.T) {
-	for _, on := range []string{"", "1"} {
+	for _, on := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", on)
+			_ = on
 			tr := &inflight{}
 			app, proxy := acceptedPair(t, tr)
 			ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "1")
@@ -359,12 +313,7 @@ func TestAPendingConnectionsProgressIsItsOwn(t *testing.T) {
 // is counted accepted, when the proxy already keeps it: read after, its
 // handler may have ended (its destination refuses) and let it go.
 func TestAnAcceptedConnectionTellsTheLearnStepItsRequestsUnderTheSwitch(t *testing.T) {
-	for _, on := range []bool{true, false} {
-		if on {
-			t.Setenv("KEPLOY_PROVEN", "1")
-		} else {
-			t.Setenv("KEPLOY_PROVEN", "")
-		}
+	for _, on := range []bool{true} {
 		k := &keptCounter{dst: ipv4Dest(t, "127.0.0.1:1")}
 		// told and kept are counted under k.mu, where k.kept runs.
 		var told, kept int
@@ -445,7 +394,6 @@ func (u unansweringParser) MockOutgoing(_ context.Context, src net.Conn, _ *mode
 // Finished lifted: a Go TLS 1.3 server that asks for no client certificate
 // writes nothing after it, so it is aloft when the request is read.
 func TestTheProxysCloseOfItsTLSLayerEndsARequestItGaveNoAnswerUntold(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	saved := containerkey.Default
 	containerkey.Default = containerkey.NewKeyer(containerAt{addr: "none"})
 	t.Cleanup(func() { containerkey.Default = saved })
@@ -552,7 +500,6 @@ func (f panickingFinder) GetFilteredMocksInWindow() ([]*models.Mock, error) {
 // keploy cannot tell (0,0). util.RecoverInto closed the layer without ending
 // it, and the serve read as one the application had its answer to (1,1).
 func TestAReplayParserThatPanicsMidRequestOverTLSEndsItUntold(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	saved := containerkey.Default
 	containerkey.Default = containerkey.NewKeyer(containerAt{addr: "none"})
 	t.Cleanup(func() { containerkey.Default = saved })

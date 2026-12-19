@@ -19,7 +19,6 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	yamlLib "gopkg.in/yaml.v3"
 )
@@ -33,7 +32,7 @@ func (h *HTTP) mainSchemaMatch(ctx context.Context, input *req, unfilteredMocks 
 
 	reqQuery := input.url.Query()
 
-	proven := provenswitch.On()
+	proven := true
 	var live destination
 	if proven {
 		live = liveDestination(ctx, input)
@@ -276,9 +275,8 @@ func sameSchemaMatch(t *testing.T, label string, pool []*models.Mock, calls []sc
 	ctx := context.Background()
 	headerNoise := map[string][]string{"x-trace": {}}
 	var picked atomic.Int64
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		t.Run(fmt.Sprintf("%s proven=%v", label, proven), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[bool]string{false: "0", true: "1"}[proven])
 			inShards(t, len(calls), func(t *testing.T, i int) {
 				c := calls[i]
 				for _, urlNoise := range [][]string{nil, {"/item/[0-9]+", "/a%20b"}} {
@@ -405,7 +403,6 @@ func resetRecordedPaths() {
 // a run of calls over one pool parses each distinct recorded URL once, in
 // both passes, not once per mock per call.
 func TestSchemaMatchParsesEachRecordedPathOnce(t *testing.T) {
-	t.Setenv(provenswitch.Env, "0")
 	pool := schemaPool(7, 1000)
 	distinct := map[string]bool{}
 	for _, m := range pool {
@@ -525,7 +522,6 @@ func TestSchemaMatchAllocationsDoNotGrowWithThePool(t *testing.T) {
 	if raceOn {
 		t.Skip("allocation counts vary under -race")
 	}
-	t.Setenv(provenswitch.Env, "0")
 	h := newHTTP()
 	for _, method := range []string{"GET", "POST"} {
 		other := map[string]string{"GET": "POST", "POST": "GET"}[method]

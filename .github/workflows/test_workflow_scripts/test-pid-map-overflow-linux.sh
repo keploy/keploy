@@ -321,13 +321,10 @@ ktest() {
   : > dep.log
   # --health-url, not --delay: the first test goes once the app says the map
   # is full (app.py), not after a time that a loaded runner may not keep to.
-  # --health-poll-timeout and the outer `timeout` are both 600s on purpose: on
-  # the poll ceiling the gate would warn and fire anyway (before the map is
-  # full), so that fallback must stay unreachable -- the outer timeout, the
-  # same 600s, is the real hang guard, and app.py exits the app if the holder
-  # dies, so a stuck /healthz never burns the window on a dead app.
+  # The outer `timeout` (600s) is the hang guard, and app.py exits the app if
+  # the holder dies, so a stuck /healthz never burns the window on a dead app.
   bounded -k 30 600 sudo "${SCOPE[@]}" env PATH="$PATH" "${SUDO_ENV[@]}" "$@" "$REPLAY_BIN" test -c "bash app.sh" \
-    --health-url "http://127.0.0.1:$APP/healthz" --health-poll-timeout 600s \
+    --health-url "http://127.0.0.1:$APP/healthz" \
     --remove-unused-mocks --generateGithubActions=false --disable-tele > "$log" 2>&1
   echo $?
 }

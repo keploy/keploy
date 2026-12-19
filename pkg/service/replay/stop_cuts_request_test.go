@@ -137,17 +137,9 @@ func TestAStopThatCutsATestShortGivesItNoVerdict(t *testing.T) {
 		{name: "switch on, a streamed test's request", on: true, stream: true, want: 130},
 		{name: "switch on, a streamed test's read", on: true, stream: true, read: true, want: 130},
 		{name: "switch on, the set's last test", on: true, cut: "test-3", want: 130},
-		{name: "switch off, run per set", want: 1},
-		{name: "switch off, kept alive", kept: true, want: 1},
-		{name: "switch off, a streamed test's request", stream: true, want: 1},
 		{name: "switch on, a streamed test's request, another streamed after it", on: true, stream: true, streamNext: true, want: 130},
-		{name: "switch off, a streamed test's request, another streamed after it", stream: true, streamNext: true, want: 1},
-		{name: "switch off, the set's last test", cut: "test-3", want: 1},
-		{name: "switch off, kept alive, the set's last test", kept: true, cut: "test-3", want: 1},
-		// Every test answered, then the stop: the set has no verdict under
-		// the switch, and with the switch off a stop is no failure.
+		// Every test answered, then the stop: the set has no verdict.
 		{name: "switch on, after the last test's answer", on: true, cut: "test-3", answered: true, want: 130},
-		{name: "switch off, after the last test's answer", cut: "test-3", answered: true, want: 0},
 	} {
 		for _, procs := range []int{1, 0} {
 			name := c.name + ", GOMAXPROCS default"
@@ -236,7 +228,6 @@ func TestAnAppExitThatCutsARequestShortIsNoUserStop(t *testing.T) {
 				h := newPartialRunHarness(t, 3, 0)
 				h.replayer.config.Command = "./app"
 				h.replayer.config.CommandType = string(utils.Native)
-				h.replayer.config.Test.MaxFlakyChecks = 1
 				h.replayer.config.Test.KeepAppAlive = c.kept
 				sent := &sendLog{stopAt: -1}
 				var once sync.Once
@@ -291,15 +282,10 @@ func TestAnAppExitBeforeItsUserStopKeepsTheSetHalted(t *testing.T) {
 		exit models.AppErrorType
 		want models.TestSetStatus
 	}{
-		{name: "switch off, run per set, a command error", cut: "test-2", exit: models.ErrCommandError, want: models.TestSetStatusFaultUserApp},
 		{name: "switch on, run per set, a command error", on: true, cut: "test-2", exit: models.ErrCommandError, want: models.TestSetStatusFaultUserApp},
-		{name: "switch off, run per set, keploy's error", cut: "test-2", exit: models.ErrInternal, want: models.TestSetStatusInternalErr},
 		{name: "switch on, run per set, keploy's error", on: true, cut: "test-2", exit: models.ErrInternal, want: models.TestSetStatusInternalErr},
-		{name: "switch off, run per set", cut: "test-2"},
 		{name: "switch on, run per set", on: true, cut: "test-2"},
-		{name: "switch off, run per set, the set's last test", cut: "test-3"},
 		{name: "switch on, run per set, the set's last test", on: true, cut: "test-3"},
-		{name: "switch off, kept alive", kept: true, cut: "test-2"},
 		{name: "switch on, kept alive", on: true, kept: true, cut: "test-2"},
 	} {
 		for _, procs := range []int{1, 0} {
@@ -322,7 +308,6 @@ func TestAnAppExitBeforeItsUserStopKeepsTheSetHalted(t *testing.T) {
 				sent := &sendLog{stopAt: -1}
 				h.replayer.config.Command = "./app"
 				h.replayer.config.CommandType = string(utils.Native)
-				h.replayer.config.Test.MaxFlakyChecks = 1
 				saved := utils.ErrCode
 				t.Cleanup(func() { utils.ErrCode = saved })
 				utils.ErrCode = 0
@@ -388,13 +373,9 @@ func TestAnErrorWritingResultsBeforeTheStreamedTestsKeepsTheSetInternalErr(t *te
 		// exit.
 		stop bool
 	}{
-		{name: "switch off, run per set, the application's exit"},
 		{name: "switch on, run per set, the application's exit", on: true},
-		{name: "switch off, run per set, the user's stop", stop: true},
 		{name: "switch on, run per set, the user's stop", on: true, stop: true},
-		{name: "switch off, kept alive, the application's exit", kept: true},
 		{name: "switch on, kept alive, the application's exit", on: true, kept: true},
-		{name: "switch off, kept alive, the user's stop", kept: true, stop: true},
 		{name: "switch on, kept alive, the user's stop", on: true, kept: true, stop: true},
 	} {
 		for _, procs := range []int{1, 0} {
@@ -412,7 +393,6 @@ func TestAnErrorWritingResultsBeforeTheStreamedTestsKeepsTheSetInternalErr(t *te
 				h.replayer.config.Test.KeepAppAlive = c.kept
 				h.replayer.config.Command = "./app"
 				h.replayer.config.CommandType = string(utils.Native)
-				h.replayer.config.Test.MaxFlakyChecks = 1
 				saved := utils.ErrCode
 				t.Cleanup(func() { utils.ErrCode = saved })
 				utils.ErrCode = 0
@@ -514,9 +494,7 @@ func TestAComposeStackSeenDownKeepsTheSetHaltedPastALaterUserStop(t *testing.T) 
 		name     string
 		on, kept bool
 	}{
-		{name: "switch off, run per set"},
 		{name: "switch on, run per set", on: true},
-		{name: "switch off, kept alive", kept: true},
 		{name: "switch on, kept alive", on: true, kept: true},
 	} {
 		for _, procs := range []int{1, 0} {
@@ -530,7 +508,6 @@ func TestAComposeStackSeenDownKeepsTheSetHaltedPastALaterUserStop(t *testing.T) 
 				}
 				setSwitch(t, c.on)
 				h, _ := composeRetried(t, 3)
-				h.replayer.config.Test.MaxFlakyChecks = 1
 				h.replayer.config.Test.KeepAppAlive = c.kept
 				t.Cleanup(utils.SetInterruptSignalForTest(0))
 				bound, cancel := context.WithTimeout(context.Background(), prTimeout)

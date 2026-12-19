@@ -217,13 +217,13 @@ func TestTheMismatchReportCopiesTheBoundPlacesOfTheMiss(t *testing.T) {
 // block with (occurred x5), never leaking live document values and never
 // altering MissShape.
 func TestPrintFailuresTableRows_ZeroRecordingMatchBodyFoldsIntoSingleBlock(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=off"
 		if proven == "1" {
 			mode = "proven=on"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			s := NewTestFailureStore()
 			rows := make([]TestFailure, 0, 5)
 			for i := 0; i < 5; i++ {

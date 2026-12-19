@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -16,18 +15,12 @@ import (
 
 func TestStrictFailureIsAlwaysOnUnderTheProvenSwitch(t *testing.T) {
 	r := &Replayer{config: &config.Config{}}
-	t.Setenv(provenswitch.Env, "")
-	if r.strictFailure() {
-		t.Fatal("switch off and test.strictFailure unset: the OBSOLETE demotion must stay as it is")
+	if !r.strictFailure() {
+		t.Fatal("strict failure must be on by default, whatever keploy.yml says")
 	}
 	r.config.Test.StrictFailure = true
 	if !r.strictFailure() {
-		t.Fatal("test.strictFailure must still turn the veto on")
-	}
-	r.config.Test.StrictFailure = false
-	t.Setenv(provenswitch.Env, "1")
-	if !r.strictFailure() {
-		t.Fatal("KEPLOY_PROVEN=1: strict failure must be on for everyone, whatever keploy.yml says")
+		t.Fatal("test.strictFailure must keep the veto on")
 	}
 }
 
@@ -36,7 +29,6 @@ func TestStrictFailureIsAlwaysOnUnderTheProvenSwitch(t *testing.T) {
 // other difference.
 func TestAdditiveAutoPassIsOffUnderTheProvenSwitch(t *testing.T) {
 	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}}
-	t.Setenv(provenswitch.Env, "1")
 	if r.autoPassHTTPResponseSchemaAddition(&models.TestCase{Name: "t"}, &models.HTTPResp{}, "set", nil, additiveResult()) {
 		t.Fatal("KEPLOY_PROVEN=1: a response that gained a field was auto-passed")
 	}
@@ -48,20 +40,14 @@ func TestCompareHTTPRespForReplay_ProvenSwitchFailsAnAdditiveChange(t *testing.T
 	core, logs := observer.New(zapcore.InfoLevel)
 	r := &Replayer{logger: zap.New(core), config: &config.Config{}}
 
-	t.Setenv(provenswitch.Env, "")
-	if pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", true); !pass {
-		t.Fatal("control: with the switch off an additive change still auto-passes")
-	}
-
-	t.Setenv(provenswitch.Env, "1")
 	pass, result := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", true)
 	if pass {
-		t.Fatal("KEPLOY_PROVEN=1: an additive response-schema change passed")
+		t.Fatal("an additive response-schema change passed")
 	}
 	if !qualifiesForHTTPResponseSchemaAdditionPass(result) {
 		t.Fatalf("fixture must be an additive Low-risk diff, else this proves nothing: %+v", result.FailureInfo)
 	}
-	const msg = "not auto-passing an additive response-schema change: every response field is asserted (KEPLOY_PROVEN=1)"
+	const msg = "not auto-passing an additive response-schema change: every response field is asserted"
 	if got := logs.FilterMessage(msg).Len(); got != 1 {
 		t.Fatalf("the refusal must be logged exactly once per test case, got %d", got)
 	}
@@ -74,17 +60,12 @@ func TestCompareHTTPRespForReplay_ProvenSwitchFailsAnAdditiveChange(t *testing.T
 // that decision, so both are driven.
 func TestProvenSwitchVetoesTheObsoleteDemotion(t *testing.T) {
 	for _, phase := range []string{"main loop", "streaming pass"} {
-		for _, on := range []bool{false, true} {
+		for _, on := range []bool{true} {
 			name := phase + "/switch off"
 			if on {
 				name = phase + "/switch on"
 			}
 			t.Run(name, func(t *testing.T) {
-				if on {
-					t.Setenv(provenswitch.Env, "1")
-				} else {
-					t.Setenv(provenswitch.Env, "")
-				}
 				h := newPartialRunHarness(t, 1, 0)
 				h.mappings.onDisk = map[string][]models.MockEntry{"test-1": {{Name: "mock-recorded", Kind: string(models.HTTP)}}}
 				hooks := prHooks{wrongBody: map[string]bool{"test-1": true}}
@@ -114,13 +95,13 @@ func TestProvenSwitchVetoesTheObsoleteDemotion(t *testing.T) {
 				if !on {
 					return
 				}
-				// What is said is the verdict, and the switch is named as
-				// what keeps the test FAILED, not a flag never passed. (The
-				// streamed test here also left its recorded call unconsumed,
-				// which O-2 names as the reason; either way it is the switch.)
+				wantKept := "exact serving"
+				if phase == "streaming pass" {
+					wantKept = vetoUnconsumedTestMock
+				}
 				said := logs.FilterMessageSnippet("mock mapping diverged (kept FAILED)").All()
-				if len(said) != 1 || !strings.Contains(fmt.Sprint(said[0].ContextMap()["kept_failed_by"]), provenswitch.Env+"=1") || strings.Contains(fmt.Sprint(said[0].ContextMap()["kept_failed_by"]), "--strict-failure") {
-					t.Errorf("the mismatch was said %+v; want once, kept FAILED, with %s=1 as kept_failed_by", said, provenswitch.Env)
+				if len(said) != 1 || fmt.Sprint(said[0].ContextMap()["kept_failed_by"]) != wantKept || strings.Contains(fmt.Sprint(said[0].ContextMap()["kept_failed_by"]), "--strict-failure") {
+					t.Errorf("the mismatch was said %+v; want once, kept FAILED, with %q as kept_failed_by", said, wantKept)
 				}
 			})
 		}
@@ -134,17 +115,12 @@ func TestProvenSwitchVetoesTheObsoleteDemotion(t *testing.T) {
 // the switch, ignoreOrdering on refuses it (which element it takes cannot be
 // decided).
 func TestRunTestSet_ProvenSwitchCapturesInAnArrayAtItsIndex(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	for _, on := range []bool{true} {
 		name := "switch off"
 		if on {
 			name = "switch on"
 		}
 		t.Run(name, func(t *testing.T) {
-			if on {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 				mux.HandleFunc("/orders", func(w http.ResponseWriter, r *http.Request) {
 					a.record(r)
@@ -174,68 +150,5 @@ func TestRunTestSet_ProvenSwitchCapturesInAnArrayAtItsIndex(t *testing.T) {
 				t.Errorf("the next request was sent with the captured value %d time(s), want once", len(got))
 			}
 		})
-	}
-}
-
-// With the switch off a test whose answer failed and whose mock set diverged
-// is demoted to OBSOLETE, which leaves its set not judged (INTERNAL_ERR),
-// unless a call it made got no recorded answer: the miss explains the failure,
-// not an out-of-date recording, so the test stays FAILED and its set fails, in
-// the main loop and the streaming pass. A DNS miss is not a data-plane call and
-// keeps the demotion; so does a test with no miss.
-func TestAMissVetoesTheObsoleteDemotionWithTheSwitchOff(t *testing.T) {
-	miss := func(protocol, summary string) func() ([]models.UnmatchedCall, error) {
-		return func() ([]models.UnmatchedCall, error) {
-			return []models.UnmatchedCall{{Protocol: protocol, ActualSummary: summary}}, nil
-		}
-	}
-	for _, phase := range []string{"main loop", "streaming pass"} {
-		for _, c := range []struct {
-			name    string
-			miss    func() ([]models.UnmatchedCall, error)
-			want    models.TestStatus
-			wantSet models.TestSetStatus
-		}{
-			{"no miss", nil, models.TestStatusObsolete, models.TestSetStatusInternalErr},
-			{"a DNS miss", miss("DNS", "A auth.internal"), models.TestStatusObsolete, models.TestSetStatusInternalErr},
-			{"an HTTP miss", miss("HTTP", "POST /oauth/token"), models.TestStatusFailed, models.TestSetStatusFailed},
-		} {
-			t.Run(phase+"/"+c.name, func(t *testing.T) {
-				setSwitch(t, false)
-				h := newPartialRunHarness(t, 1, 0)
-				h.mappings.onDisk = map[string][]models.MockEntry{"test-1": {{Name: "mock-recorded", Kind: string(models.HTTP)}}}
-				hooks := prHooks{wrongBody: map[string]bool{"test-1": true}}
-				if phase == "streaming pass" {
-					h.streaming("test-1")
-					hooks.consumed = []models.MockState{{Name: "mock-other", Kind: models.HTTP}}
-				}
-				h.replayer.hookImpl = hooks
-				if c.miss != nil {
-					h.instr.mockErrorsFor = missesByTest(c.miss)
-				}
-				core, logs := observer.New(zap.InfoLevel)
-				h.replayer.logger = zap.New(core)
-
-				status := h.run(t)
-
-				got := resultOf(t, h, "test-1")
-				if got.Status != c.want || status != c.wantSet {
-					t.Fatalf("test %s, set %s; want test %s, set %s", got.Status, status, c.want, c.wantSet)
-				}
-				if c.miss != nil && len(got.FailureInfo.UnmatchedCalls) != 1 {
-					t.Fatalf("unmatched calls %+v; want the one miss attached to the test", got.FailureInfo.UnmatchedCalls)
-				}
-				if c.want != models.TestStatusFailed {
-					return
-				}
-				said := logs.FilterMessageSnippet("mock mapping diverged (kept FAILED)").All()
-				if len(said) != 1 || said[0].ContextMap()["kept_failed_by"] != vetoUnmatchedCallSwitchOff {
-					t.Fatalf("the mismatch was said %+v; want once, kept FAILED, for the miss", said)
-				}
-				if n := len(logs.FilterMessageSnippet("obsolete").All()) - len(logs.FilterMessageSnippet("not obsolete").All()); n != 0 {
-					t.Fatalf("the test was also said obsolete (%d lines)", n)
-				}
-			})
-		}
 	}
 }

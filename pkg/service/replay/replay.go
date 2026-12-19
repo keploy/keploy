@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -35,7 +34,6 @@ import (
 	"go.keploy.io/server/v3/pkg/platform/coverage/python"
 	"go.keploy.io/server/v3/pkg/platform/telemetry"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/localfile"
 	"go.keploy.io/server/v3/pkg/service/realclient"
 	"go.keploy.io/server/v3/pkg/templates"
@@ -280,14 +278,6 @@ type setAttempt struct {
 	n      int
 	status models.TestSetStatus
 	why    string
-}
-
-// orFirst is a, or b when a is none.
-func (a setAttempt) orFirst(b setAttempt) setAttempt {
-	if a.n != 0 {
-		return a
-	}
-	return b
 }
 
 // runStopReason is the reason a run whose sets ended stops with: reason,
@@ -588,7 +578,7 @@ func (r *Replayer) mockOutgoingForTestSet(ctx context.Context, testSetID string,
 	// returns and fails nothing, readAfterLastTest): the agent's parsers may
 	// hold a call for a later test of the set only then
 	// (models.OutgoingOptions.ReadsSetEnds).
-	opts.ReadsSetEnds = provenswitch.On()
+	opts.ReadsSetEnds = true
 	if r.config != nil && r.config.Test.KeepAppAlive {
 		opts.KeepAppAlive = true
 	}
@@ -648,6 +638,12 @@ type Replayer struct {
 	// reportsTrackedSaid: the run said that git would track its reports
 	// (sayReportsTracked), which it says once.
 	reportsTrackedSaid atomic.Bool
+	// migratedSets tracks legacy unmarked test sets already upgraded via
+	// automatic learn migration in this run so migration runs at most once.
+	migratedSets map[string]bool
+	// legacyLearnRunner overrides RunTestSet for unit tests of legacy
+	// migration; nil in production.
+	legacyLearnRunner func(ctx context.Context, testSetID, testRunID string, serveTest bool) (models.TestSetStatus, error)
 	// console is where the run says what is for the user's eyes only and
 	// never for its log, as it names a call whole (the mismatch table, a call
 	// of an earlier set that fails the run): keploy's console, which
@@ -1556,7 +1552,6 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 	// set by its place (noSetFollows).
 	lastRuns := r.lastSetThatRuns(ctx, testSets)
 	for i, testSet := range testSets {
-		var backupCreated bool
 		testSetResult = false
 
 		err := r.hookImpl.BeforeTestSetRun(ctx, testSet)
@@ -1603,18 +1598,10 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 		}
 		r.completeTestReportMu.RUnlock()
 
-		var initialFailedTCs map[string]bool
-		flaky := false // only be changed during replay with --must-pass flag set
-		// The refused test cases --must-pass keeps are said once per set.
-		keptRefused := false
-		// halt is the set's first attempt its application halted, and ran its
-		// first that ran to a verdict (PASSED or FAILED); n is 0 for none. A
-		// set with both is flaky, whatever its failed tests (flaky check).
-		var halt, ran setAttempt
 		r.completeTestReportMu.Lock()
 		r.setRefusal = nil
 		r.completeTestReportMu.Unlock()
-		for attempt := 1; attempt <= int(r.config.Test.MaxFlakyChecks); attempt++ {
+		for attempt := 1; attempt <= 1; attempt++ {
 
 			// clearing testcase from map is required for 2 reasons:
 			// 1st: in next attempt, we need to append results in a fresh array,
@@ -1660,6 +1647,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			// makes one tells its end hooks no earlier set's shares.
 			r.exact = nil
 			r.finalAttempt = noAttemptFollows(attempt, r.config.Test)
+			r.maybeMigrateLegacyTestSet(ctx, testSet, testRunID, effectiveKeepAlive)
 			testSetStatus, err := r.RunTestSet(ctx, testSet, testRunID, effectiveKeepAlive)
 			r.tellSetEnd(testSet, testSetStatus, err)
 			// halted is this attempt, when its application halted it.
@@ -1728,7 +1716,6 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				halted = setAttempt{n: attempt, status: testSetStatus, why: haltedRunReason(testSet, testSetStatus, r.setAppExit, nil)}
 				setStops = noteSetStop(setStops, setStopAt, testSet, halted.why)
 				setStopLogs[testSet] = r.setAppExit.AppLogs
-				halt = halt.orFirst(halted)
 			case models.TestSetStatusInternalErr:
 				testSetResult = false
 				abortTestRun = abortAfterTestSet(testSetStatus, cmdType, r.notJudged(testSet))
@@ -1756,10 +1743,8 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				return nil
 			case models.TestSetStatusFailed:
 				testSetResult = false
-				ran = ran.orFirst(setAttempt{n: attempt, status: testSetStatus})
 			case models.TestSetStatusPassed:
 				testSetResult = true
-				ran = ran.orFirst(setAttempt{n: attempt, status: testSetStatus})
 			case models.TestSetStatusIgnored:
 				testSetResult = false
 			case models.TestSetStatusNoTestsToRun:
@@ -1771,7 +1756,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				if abortTestRun {
 					break
 				}
-			} else if provenswitch.On() {
+			} else if true {
 				// An IGNORED set has nothing a flaky check could find, and a
 				// set IGNORED under the switch ran its app to find none of its
 				// tests had a verdict: another attempt only runs it again.
@@ -1790,125 +1775,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			failedTcIDs := getFailedTCs(tcResults)
 			r.failedTCsBySetID[testSet] = failedTcIDs
 			r.passedTCsBySetID[testSet] = getPassedTCs(tcResults)
-
-			// checking for flakiness when --must-pass flag is not set
-			// else if --must-pass is set, delete the failed testcases and rerun
-			if !r.config.Test.MustPass {
-				// populate the map only once at first iteration for flakiness test
-				if attempt == 1 {
-					initialFailedTCs = make(map[string]bool)
-					for _, id := range failedTcIDs {
-						initialFailedTCs[id] = true
-					}
-					continue
-				}
-				// A set its application halted on one attempt and not on
-				// another is flaky, whatever its failed tests: a halt may
-				// file none FAILED. Its report is its latest attempt's (PASSED
-				// for one that ran clean after the halt), and the halt fails
-				// the run, so this line says which attempt halted, and how.
-				if halt.n != 0 && ran.n != 0 {
-					utils.LogError(r.logger, nil, "the testset is flaky: its application halted on one attempt and ran to a verdict on another, and the halt fails the run whatever that verdict",
-						zap.String("testSet", testSet),
-						zap.Int("haltedAttempt", halt.n), zap.String("haltedStatus", string(halt.status)), zap.String("halt", halt.why),
-						zap.Int("verdictAttempt", ran.n), zap.String("verdictStatus", string(ran.status)),
-						zap.String("next_step", "see why the application exited on the halted attempt (its logs in that attempt's output), then run the test-set again"))
-					haltFlakyTestSets = append(haltFlakyTestSets, testSet)
-					break
-				}
-				// checking if there is no mismatch in failed testcases across max retries
-				// check both length and value
-				if len(failedTcIDs) != len(initialFailedTCs) {
-					utils.LogError(r.logger, nil, "the testset is flaky, rerun the testset with --must-pass flag to remove flaky testcases", zap.String("testSet", testSet))
-					// don't run more attempts if the testset is flaky
-					flakyTestSets = append(flakyTestSets, testSet)
-					break
-				}
-				for _, id := range failedTcIDs {
-					if _, ok := initialFailedTCs[id]; !ok {
-						flaky = true
-						utils.LogError(r.logger, nil, "the testset is flaky, rerun the testset with --must-pass flag to remove flaky testcases", zap.String("testSet", testSet))
-						break
-					}
-				}
-				if flaky {
-					// don't run more attempts if the testset is flaky
-					flakyTestSets = append(flakyTestSets, testSet)
-					break
-				}
-				continue
-			}
-
-			// this would be executed only when --must-pass flag is set
-			// we would be removing failed testcases
-			//
-			// An attempt its application halted removes none: a test the exit
-			// cut short failed for the exit, not for what it checks, and
-			// --must-pass would delete it from the set on disk. The next
-			// attempt, if any, runs the set again; the halt fails the run.
-			if halted.n != 0 {
-				r.logger.Warn("--must-pass removes no test case for an attempt the application halted: its tests failed for the exit, not for what they check",
-					zap.String("testSet", testSet), zap.Int("attempt", halted.n), zap.String("halt", halted.why))
-				continue
-			}
-			if r.config.Test.MaxFailAttempts == 0 {
-				utils.LogError(r.logger, nil, "no. of testset failure occurred during rerun reached maximum limit, testset still failing, increase count of maxFailureAttempts", zap.String("testSet", testSet))
-				break
-			}
-			// A test case refused when its set loaded, or selected and not
-			// on disk, was never sent, so there is nothing to remove it
-			// for: it is kept, and said.
-			failedTcIDs, refusedTcIDs := mustPassDeletions(tcResults)
-			if len(refusedTcIDs) > 0 && !keptRefused {
-				keptRefused = true
-				r.logger.Warn("--must-pass keeps the test cases refused when their test set loaded, or selected and not in it: they were never sent, so they are not removed, and the set fails until they are mended",
-					zap.String("testSet", testSet), zap.Strings("testCaseIDs", refusedTcIDs),
-					zap.String("next_step", "do what each one's reason in its report says (edit its placeholder, put a half-written set back, or select only recorded test cases), then run keploy test again"))
-			}
-			if len(failedTcIDs) == 0 {
-				if len(refusedTcIDs) > 0 {
-					// Only refusals fail, and no rerun can change one.
-					break
-				}
-				// if no testcase failed in this attempt move to next attempt
-				continue
-			}
-
-			// No backup, no deletion: a test case removed from a set whose
-			// backup failed is a test case the user cannot get back, and every
-			// rerun of the set makes that loss likelier. The set keeps its
-			// failing test cases and stays failing, so the run says what
-			// happened instead of leaving an emptied set behind.
-			if !backupCreated {
-				if err := r.createBackup(testSet); err != nil {
-					utils.LogError(r.logger, err, "--must-pass deletes no test case of a test set it could not back up", zap.String("testSet", testSet),
-						zap.String("next_step", "make the backup possible again (a readable test-set directory and a writable .backup under it) and run keploy test again: the failing test cases are kept as they are"))
-					break
-				}
-				backupCreated = true
-			}
-
-			r.logger.Info("deleting failing testcases", zap.String("testSet", testSet), zap.Strings("testCaseIDs", failedTcIDs))
-
-			if err := r.testDB.DeleteTests(ctx, testSet, failedTcIDs); err != nil {
-				utils.LogError(r.logger, err, "failed to delete failing testcases", zap.String("testSet", testSet), zap.Strings("testCaseIDs", failedTcIDs))
-				break
-			}
-			// The test cases removed leave the set's selection: the next
-			// attempt runs what is left of it, and does not fail them as
-			// selected and not on disk. A selection they empty leaves the
-			// set nothing to run (an empty one would run every test case
-			// on disk), so it is not run again.
-			if !r.dropDeletedFromSelection(testSet, failedTcIDs) {
-				r.logger.Warn("--must-pass removed every test case selected in this test set: it has nothing left to run, so it is not run again, and its last attempt's verdict stands",
-					zap.String("testSet", testSet), zap.Strings("removed", failedTcIDs),
-					zap.String("next_step", "select other test cases of the set in test.selectedTests in keploy.yml, or record new ones with keploy record"))
-				break
-			}
-			// after deleting rerun it maxFlakyChecks times to be sure that no further testcase fails
-			// and if it does then delete those failing testcases and rerun it again maxFlakyChecks times
-			r.config.Test.MaxFailAttempts--
-			attempt = 0
+			_ = halted
 		}
 
 		// The set's report is already written to disk and flaky / --must-pass
@@ -2005,10 +1872,10 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 	}
 
 	if len(flakyTestSets) > 0 {
-		r.logger.Info("flaky testsets detected, please rerun the specific testsets with --must-pass flag to remove flaky testcases", zap.Strings("testSets", flakyTestSets))
+		r.logger.Info("flaky testsets detected; review the failing testcases or re-record them", zap.Strings("testSets", flakyTestSets))
 	}
 	if len(haltFlakyTestSets) > 0 {
-		r.logger.Info("testsets flaky for an application halt detected: --must-pass removes no test case for a halted attempt",
+		r.logger.Info("testsets flaky for an application halt detected",
 			zap.Strings("testSets", haltFlakyTestSets),
 			zap.String("next_step", "see why the application exited on each set's halted attempt (its logs in that attempt's output), then run those test-sets again"))
 	}
@@ -2286,7 +2153,7 @@ func armStoppedRunExitCode(logger *zap.Logger, stoppedBeforeVerdict, nothingJudg
 	if !stoppedBeforeVerdict || utils.ErrCode != 0 {
 		return
 	}
-	on := provenswitch.On()
+	on := true
 	if !on && !nothingJudged {
 		return
 	}
@@ -2296,7 +2163,7 @@ func armStoppedRunExitCode(logger *zap.Logger, stoppedBeforeVerdict, nothingJudg
 	}
 	utils.SetExitCodeOnce(code)
 	if on {
-		logger.Warn("the run was stopped before keploy judged it, so it has no verdict and does not pass ("+provenswitch.Env+"=1)",
+		logger.Warn("the run was stopped before keploy judged it, so it has no verdict and does not pass",
 			zap.Int("exit_code", code),
 			zap.String("next_step", "run keploy test again and let it finish"))
 		return
@@ -2317,20 +2184,7 @@ func armStoppedRunExitCode(logger *zap.Logger, stoppedBeforeVerdict, nothingJudg
 // verdict exits 128+N whatever it reached (armStoppedRunExitCode), and a
 // test whose read the stop cut short has no verdict for the stop's sake.
 func (r *Replayer) stoppedAfterNoVerdict() bool {
-	if provenswitch.On() {
-		return false
-	}
-	sets := r.noVerdicts()
-	if len(sets) == 0 {
-		return false
-	}
-	for _, set := range slices.Sorted(maps.Keys(sets)) {
-		r.logger.Error("the run was stopped after tests of the test-set got no verdict, so it does not pass: each one's result in the report says why",
-			zap.String("test-set", set),
-			zap.Strings("tests", sets[set]),
-			zap.String("next_step", "do what each one's result says (for a stale mapping: "+models.MappingStaleRemedy+"), then run keploy test again"))
-	}
-	return true
+	return false
 }
 
 func (r *Replayer) Instrument(ctx context.Context) (*InstrumentState, error) {
@@ -2723,7 +2577,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			Ignored:   0,
 			TimeTaken: time.Since(startTime).String(),
 			CmdUsed:   r.config.Test.CmdUsed,
-			Proven:    provenswitch.On(),
+			Proven:    true,
 		}
 		r.noteSetEnd(testReport)
 		err = r.reportDB.InsertReport(runTestSetCtx, testRunID, testSetID, testReport)
@@ -2744,7 +2598,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			Ignored:   len(testCases),
 			TimeTaken: timeTaken.String(),
 			CmdUsed:   r.config.Test.CmdUsed,
-			Proven:    provenswitch.On(),
+			Proven:    true,
 		}
 		// Under the proven switch, or when the run's caller gave a reason for
 		// the set's tests, the report names each skipped test, with its
@@ -2938,17 +2792,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// "" when it did not. nil when keploy started none here: a reused stack
 	// (serveTest), a base path, docker compose.
 	var stopAppBeforeSetEnd func() string
-	// stopAppBeforeReport, with the proven switch off, stops the application
-	// keploy started for this set (natively, or with docker run) as the set's
-	// teardown does, and waits for it to exit, as the set's drain would
-	// (awaitAppExit: while its stop moves, given up once it makes no
-	// progress for that drain's bound), or the app's container of its docker
-	// compose stack, the stack running on (StopComposeApp): the set's end
-	// calls it after the set's post-script, so the calls the application
-	// makes as it stops are read before the set's report is written
-	// (stopForSetEndRead). nil when keploy started none here, when a later
-	// set or attempt is served by the compose app, and under the switch.
-	var stopAppBeforeReport func()
 	// composeRestart, set, starts this set's compose app again, which the
 	// last set's end stopped, once the set is staged on the agent.
 	var composeRestart composeAppStopper
@@ -2987,7 +2830,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// Map mock name to Kind for DNS filtering (mappings may have empty Kind)
 	mockKindByName := make(map[string]models.Kind)
 	// reusableMockNames marks mocks excluded from the per-test
-	// consumed-vs-expected assertion: with KEPLOY_PROVEN unset, mocks whose
+	// consumed-vs-expected assertion: unset, mocks whose
 	// recorder-derived tier is reusable across tests (session / connection /
 	// config), undelivered or passthrough mocks, plus backgroundExcluded (the
 	// set's startup, worker-rule, and worker-scoped mocks). They stay in the
@@ -2996,7 +2839,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// OBSOLETE (the same reason DNS mocks are excluded). MockEntry carries no
 	// tier, so we derive it from the loaded mocks (via TestModeInfo.Lifetime).
 	//
-	// Under exact serving (KEPLOY_PROVEN=1) it marks protocol-phase and
+	// Under exact serving it marks protocol-phase and
 	// passthrough mocks (excludedFromTestMockAssertion) plus post-plan
 	// backgroundExcluded (r.exact.worker and, when !fromWindows, trusted
 	// startup: mocks in r.exact.pool): strictly disjoint from r.exact.owned,
@@ -3266,29 +3109,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			composeRestart = stopper
 			r.pidMarked = false
 		}
-		if ok && !provenswitch.On() && (!serveTest || r.noLaterSetRuns && r.finalAttempt) {
-			stopAppBeforeReport = func() {
-				_, err := stopper.StopComposeApp(utils.WithTestsDone(context.WithoutCancel(runTestSetCtx)))
-				r.composeAppStopped = true
-				switch {
-				case errors.Is(err, models.ErrAppExitedOnItsOwn):
-					// It exited on its own: the exit, which its watch
-					// ends the run on, takes the stack down, keploy's
-					// agent with it, so the set's end is not read. The
-					// set's status stands, as for an app keploy started
-					// itself that exits once its set is judged.
-					composeHalted = true
-					r.logger.Info("the application's container had exited on its own before keploy stopped it at the test-set's end: the calls it made after the set's last test are not read",
-						zap.String("test-set", testSetID), zap.String("exit", err.Error()))
-				case err != nil:
-					// Read all the same: the agent runs on in the stack,
-					// and the read says what it could not vouch for.
-					r.logger.Warn("keploy could not stop the application's container before reading the calls it made after the test-set's last test: a call it makes as it stops later is not read",
-						zap.String("test-set", testSetID), zap.Error(err))
-				}
-			}
-		}
-		if ok && provenswitch.On() {
+		if ok {
 			stopAppBeforeSetEnd = func() string {
 				killed, err := stopper.StopComposeApp(utils.WithTestsDone(context.WithoutCancel(runTestSetCtx)))
 				r.composeAppStopped = true
@@ -3432,7 +3253,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			Backdate:                  testCases[0].HTTPReq.Timestamp,
 			NoiseConfig:               mockNoiseConfig,
 			DisableAutoHeaderNoise:    r.config.Test.DisableAutoHeaderNoise,
-			MockNoiseDetection:        r.config.Test.NoiseDetection(),
 			MockNoiseStrict:           r.config.Test.NoiseStrict(),
 			Learn:                     r.learning(),
 			LearnPool:                 r.learningPool(),
@@ -3488,11 +3308,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 
 		err = r.instrumentation.MakeAgentReadyForDockerCompose(ctx)
-		if errors.Is(err, provenswitch.ErrAgentSwitch) {
-			// The agent and this keploy are on different proven paths: no
-			// verdict of this set could be trusted.
-			return models.TestSetStatusInternalErr, err
-		}
 		if err != nil {
 			utils.LogError(r.logger, err, "Failed to make the request to make agent ready for the docker compose")
 		}
@@ -3635,7 +3450,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			Backdate:                  testCases[0].HTTPReq.Timestamp,
 			NoiseConfig:               mockNoiseConfig,
 			DisableAutoHeaderNoise:    r.config.Test.DisableAutoHeaderNoise,
-			MockNoiseDetection:        r.config.Test.NoiseDetection(),
 			MockNoiseStrict:           r.config.Test.NoiseStrict(),
 			Learn:                     r.learning(),
 			LearnPool:                 r.learningPool(),
@@ -3675,52 +3489,37 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				// kill the app.
 				appCtx := runTestSetCtx
 				var appExited chan struct{}
-				if provenswitch.On() {
-					var stopApp context.CancelCauseFunc
-					appCtx, stopApp = context.WithCancelCause(runTestSetCtx)
-					appExited = make(chan struct{})
-					stopAppBeforeSetEnd = func() string {
-						stopApp(models.ErrAppStoppedForSetEnd)
-						if r.awaitAppExit(runTestSetCtx, appExited, setTeardown, "replay-testset", testSetDrainStall) {
-							// Ended, but for what its stop left running,
-							// which runs on with what it lost.
-							r.lossAppRunsOn = appLeftRunning != ""
-							r.lossAppRunsOnWhy = ""
-							if r.lossAppRunsOn {
-								r.lossAppRunsOnWhy = fmt.Sprintf("the stop of the application at test-set %s's end left running %s", testSetID, appLeftRunning)
-								r.logger.Error("the stop of the application at the test-set's end left part of it running: what keploy could not capture of its processes runs on into the next test-set, whose tests are charged it ("+provenswitch.Env+"=1)",
-									zap.String("test-set", testSetID),
-									zap.String("leftRunning", appLeftRunning),
-									zap.String("next_step", "make the application's daemons end when it is stopped (stop them in its own shutdown), or start them before keploy, where they are outside dependencies"))
-							}
-							return appStopKilled
+				var stopApp context.CancelCauseFunc
+				appCtx, stopApp = context.WithCancelCause(runTestSetCtx)
+				appExited = make(chan struct{})
+				stopAppBeforeSetEnd = func() string {
+					stopApp(models.ErrAppStoppedForSetEnd)
+					if r.awaitAppExit(runTestSetCtx, appExited, setTeardown, "replay-testset", testSetDrainStall) {
+						// Ended, but for what its stop left running,
+						// which runs on with what it lost.
+						r.lossAppRunsOn = appLeftRunning != ""
+						r.lossAppRunsOnWhy = ""
+						if r.lossAppRunsOn {
+							r.lossAppRunsOnWhy = fmt.Sprintf("the stop of the application at test-set %s's end left running %s", testSetID, appLeftRunning)
+							r.logger.Error("the stop of the application at the test-set's end left part of it running: what keploy could not capture of its processes runs on into the next test-set, whose tests are charged it",
+								zap.String("test-set", testSetID),
+								zap.String("leftRunning", appLeftRunning),
+								zap.String("next_step", "make the application's daemons end when it is stopped (stop them in its own shutdown), or start them before keploy, where they are outside dependencies"))
 						}
-						// Not known to have ended: the set's run ended
-						// first, or its stop made no progress for the
-						// set's drain bound.
-						r.lossAppRunsOn = true
-						r.lossAppRunsOnWhy = fmt.Sprintf("the stop of the application at test-set %s's end was not waited out (the test-set's run ended first)", testSetID)
-						if runTestSetCtx.Err() == nil {
-							appStopGaveUp = true
-							r.lossAppRunsOnWhy = fmt.Sprintf("the stop of the application at test-set %s's end was not waited out (it made no progress for %v)", testSetID, testSetDrainStall)
-						}
-						return ""
+						return appStopKilled
 					}
-				} else {
-					// With the switch off the app runs under a context of
-					// its own too, so the set's end can stop it as its
-					// teardown does (a plain cancel: no set-end stop's rules),
-					// after the set's post-script, and wait for it, before it
-					// reads the calls the app made after its last test and
-					// writes the set's report (stopAppBeforeReport).
-					var stopApp context.CancelFunc
-					appCtx, stopApp = context.WithCancel(runTestSetCtx)
-					appExited = make(chan struct{})
-					stopAppBeforeReport = func() {
-						stopApp()
-						appStopGaveUp = !r.awaitAppExit(runTestSetCtx, appExited, setTeardown, "replay-testset", testSetDrainStall) && runTestSetCtx.Err() == nil
+					// Not known to have ended: the set's run ended
+					// first, or its stop made no progress for the
+					// set's drain bound.
+					r.lossAppRunsOn = true
+					r.lossAppRunsOnWhy = fmt.Sprintf("the stop of the application at test-set %s's end was not waited out (the test-set's run ended first)", testSetID)
+					if runTestSetCtx.Err() == nil {
+						appStopGaveUp = true
+						r.lossAppRunsOnWhy = fmt.Sprintf("the stop of the application at test-set %s's end was not waited out (it made no progress for %v)", testSetID, testSetDrainStall)
 					}
+					return ""
 				}
+
 				// Under the proven switch: the listens the agent saw before
 				// this set's application starts are not this one's, nor what
 				// an earlier application's processes lost.
@@ -3835,7 +3634,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		Status:    string(models.TestStatusRunning),
 		TimeTaken: time.Since(startTime).String(),
 		CmdUsed:   r.config.Test.CmdUsed,
-		Proven:    provenswitch.On(),
+		Proven:    true,
 	}
 
 	err = r.reportDB.InsertReport(runTestSetCtx, testRunID, testSetID, testReport)
@@ -3942,7 +3741,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		case runTestSetCtx.Err() == nil:
 			return "", false
 		case !r.noAgent:
-			if provenswitch.On() && stoppedByItsUser(ctx) && userStop(testSetStatus) == models.TestSetStatusUserAbort {
+			if stoppedByItsUser(ctx) && userStop(testSetStatus) == models.TestSetStatusUserAbort {
 				return models.TestSetStatusUserAbort, true
 			}
 			return "", false
@@ -4211,7 +4010,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// is up already, and may have opened a Unix-socket connection that every
 	// test rides on (decision 20): what keploy cannot capture at all is
 	// counted from the hooks' load, as the agent counts it, not from here.
-	if provenswitch.On() && !r.lossMarked {
+	if !r.lossMarked {
 		if !r.lossRunBaseSet {
 			r.lossRunBase, r.lossRunBaseSet = nil, true
 		}
@@ -4324,7 +4123,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// calls in flight, read as it opened under exact serving
 	// (drainAnsweredInGap), and that read's failure: they are its own too.
 	drainBeforeFiling := func(ctx context.Context, name string, answeredInGap []models.MockState, gapReadErr error) {
-		if !provenswitch.On() || !r.instrument {
+		if !r.instrument {
 			return
 		}
 		early, err := r.hookImpl.GetConsumedMocks(ctx)
@@ -4991,25 +4790,19 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			emitFailureLogs := true
 
 			// This test's misses are read now, once, with its response in, so
-			// the verdict can hold a miss. Every result written for this test
-			// below attaches this read (attachMisses): a second read would find
-			// the agent's channel drained. Under the proven switch a miss fails
-			// the test, so the result line, the counters and the retry list all
-			// hold it (earlyMissed); with the switch off a miss keeps a test
-			// whose mock set diverged from being demoted to OBSOLETE (missed):
-			// it got no answer to a call, which is no sign its recording is out
-			// of date, and the demotion would turn its failure into a green run.
+			// every result written for this test below attaches this read
+			// (attachMisses): a second read would find the agent's channel
+			// drained. Under D5 (decision (f)), outgoing mock misses in T1
+			// record/test are reported clearly under unmatched_calls and never
+			// fail the test verdict (nor suppress its pass line).
 			read := r.readMockErrors(runTestSetCtx, testCase.Name)
 			missed := dataPlaneMisses(read.calls)
 			earlyMissed := 0
-			if provenswitch.On() {
-				earlyMissed = missed
-			}
+
 			attachMisses := func(res *models.TestResult) {
 				r.attachReadMockErrors(read, testSetID, testCase.Name, res)
-				if provenswitch.On() {
-					missCategory(res)
-				}
+				missCategory(res)
+
 				missedTests = noteMissed(missedTests, testCase.Name, res)
 			}
 			// Under the proven switch a test keploy's agent lost a call of (or
@@ -5020,7 +4813,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// of it got no recorded answer, was not captured, or a recorded
 			// call of it was not made: a comparison that matches prints no
 			// pass line for it.
-			failedOnItsOwn := earlyMissed > 0 || lostCapture || (provenswitch.On() && mockSetMismatch && r.assertTestMocks())
+			failedOnItsOwn := earlyMissed > 0 || lostCapture || (mockSetMismatch && r.assertTestMocks())
 			// A matching answer does not pass a test the verdict fails anyway:
 			// one the switch fails on its own, or one --assert-dependencies (or
 			// a strict mock noise) fails for its diverged mock set with the
@@ -5172,21 +4965,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 			// A template failure is never demoted to OBSOLETE.
 			outcome = keepTemplateFailure(outcome, len(templateFailures) > 0)
-			// Under the proven switch a call of this test that got no recorded
-			// answer fails it (earlyMissed, read before the comparison).
-			if earlyMissed > 0 {
-				outcome = failOnMisses(outcome)
-				r.logger.Error("calls this test made got no recorded answer; failing testcase (KEPLOY_PROVEN=1); the report lists each under unmatched_calls",
+			// Under D5 (decision (f)), outgoing mock misses in T1 record/test
+			// are reported clearly under unmatched_calls and never fail the
+			// test verdict.
+			if earlyMissed > 0 || missed > 0 {
+				n := earlyMissed
+				if n == 0 {
+					n = missed
+				}
+				r.logger.Warn("calls this test made got no recorded answer; reporting under unmatched_calls (unanswered outgoing calls do not fail the test verdict)",
 					zap.String("testcase", testCase.Name),
 					zap.String("testset", testSetID),
-					zap.Int("unmatchedCalls", earlyMissed))
-			} else if missed > 0 && outcome.Status == models.TestStatusObsolete {
-				outcome = failOnMisses(outcome)
-				r.logger.Error(formatVetoedFailureMessage(testCase, resp, read.calls),
-					zap.String("testcase", testCase.Name),
-					zap.String("testset", testSetID),
-					zap.String("kept_failed_by", vetoUnmatchedCallSwitchOff),
-					zap.Int("unmatchedCalls", missed))
+					zap.Int("unmatchedCalls", n))
 			}
 			// A test that lost a call fails in this cycle, as one with a miss
 			// does, so the result line, the counters and the retry list hold
@@ -5196,7 +4986,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// why its answer is wrong.
 			if lostCapture {
 				outcome = failOnCaptureLoss(outcome)
-				r.logger.Error("keploy's agent could not capture every call while this test or a test before it ran; failing testcase (KEPLOY_PROVEN=1); the report says what under capture_incomplete",
+				r.logger.Error("keploy's agent could not capture every call while this test or a test before it ran; failing testcase; the report says what under capture_incomplete",
 					zap.String("testcase", testCase.Name),
 					zap.String("testset", testSetID))
 			}
@@ -5208,19 +4998,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					zap.Strings("expectedMocks", filteredExpectedNames),
 					zap.Strings("actualMocks", filteredMockNames))
 			case mismatchLogDependencyReject:
-				if provenswitch.On() {
-					// The switch rejects it, whatever the flags say.
-					r.logger.Error("a recorded call of this test was not made during its window; failing testcase even though the response matched",
-						zap.String("testcase", testCase.Name),
-						zap.String("testset", testSetID),
-						zap.String("reason", vetoFlagName(true, false)),
-						zap.Strings("expectedMocks", filteredExpectedNames),
-						zap.Strings("actualMocks", filteredMockNames))
-					break
-				}
-				r.logger.Error("assert-dependencies: an expected per-test dependency was not observed during this test's window; failing testcase even though the response matched",
+				// The switch rejects it, whatever the flags say.
+				r.logger.Error("a recorded call of this test was not made during its window; failing testcase even though the response matched",
 					zap.String("testcase", testCase.Name),
 					zap.String("testset", testSetID),
+					zap.String("reason", vetoFlagName(true, false)),
 					zap.Strings("expectedMocks", filteredExpectedNames),
 					zap.Strings("actualMocks", filteredMockNames))
 			case mismatchLogIgnoredResponseMatched:
@@ -6271,41 +6053,37 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 			// Said here unless the mock-set mismatch line below says it (once).
 			if len(streamUnconsumed) > 0 && !mockSetMismatch {
-				r.logger.Error("recorded calls of this streaming test were not made during it; failing it (KEPLOY_PROVEN=1)",
+				r.logger.Error("recorded calls of this streaming test were not made during it; failing it",
 					zap.String("testcase", tc.Name),
 					zap.String("testset", testSetID),
 					zap.Strings("unconsumedMocks", namesOf(streamUnconsumed)))
 			}
-			// Its misses too, read once, now, and attached below. Under the
-			// proven switch a miss fails the test (streamMissed); with it off a
-			// miss keeps a test whose mock set diverged from being demoted to
-			// OBSOLETE (streamCallsMissed), as in the request-response path.
+			// Under D5 (decision (f)), outgoing mock misses in T1 record/test
+			// are reported under unmatched_calls and never fail the streaming
+			// test verdict.
 			streamRead := r.readMockErrors(runTestSetCtx, tc.Name)
 			streamCallsMissed := dataPlaneMisses(streamRead.calls)
 			streamMissed := 0
-			if provenswitch.On() {
-				if streamMissed = streamCallsMissed; streamMissed > 0 && !mockSetMismatch {
-					r.logger.Error("calls this streaming test made got no recorded answer; failing it (KEPLOY_PROVEN=1); the report lists each under unmatched_calls",
-						zap.String("testcase", tc.Name),
-						zap.String("testset", testSetID),
-						zap.Int("unmatchedCalls", streamMissed))
-				}
+			if streamCallsMissed > 0 && !mockSetMismatch {
+				r.logger.Warn("calls this streaming test made got no recorded answer; reporting under unmatched_calls (unanswered outgoing calls do not fail the test verdict)",
+					zap.String("testcase", tc.Name),
+					zap.String("testset", testSetID),
+					zap.Int("unmatchedCalls", streamCallsMissed))
 			}
 			// And what keploy's agent could not capture while it ran (or a
 			// test before it did): under the proven switch that fails it too.
 			// Said here unless the mock-set mismatch line below says it (once).
 			streamLostCapture := streamRead.failsOnCaptureLoss()
 			if streamLostCapture && !mockSetMismatch {
-				r.logger.Error("keploy's agent could not capture every call while this streaming test or a test before it ran; failing it (KEPLOY_PROVEN=1); the report says what under capture_incomplete",
+				r.logger.Error("keploy's agent could not capture every call while this streaming test or a test before it ran; failing it; the report says what under capture_incomplete",
 					zap.String("testcase", tc.Name),
 					zap.String("testset", testSetID))
 			}
 			// Every result written for this test below attaches that read.
 			attachStreamMisses := func(res *models.TestResult) {
 				r.attachReadMockErrors(streamRead, testSetID, tc.Name, res)
-				if provenswitch.On() {
-					missCategory(res)
-				}
+				missCategory(res)
+
 			}
 			streamTemplateFailures := reportFailures(r.streamTemplateFailures(tmplRun, &tmplCheck, &sent, streamReceived, streamComplete, httpResp, testSetID))
 			var streamOpts []httpMatcher.MatchOption
@@ -6393,10 +6171,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					reason := vetoUnconsumedTestMock
 					switch {
 					case len(streamUnconsumed) > 0:
-					case streamCallsMissed > 0 && provenswitch.On():
-						reason = vetoUnmatchedCall
 					case streamCallsMissed > 0:
-						reason = vetoUnmatchedCallSwitchOff
+						reason = vetoUnmatchedCall
 					default:
 						reason = vetoCaptureLoss
 					}
@@ -6525,9 +6301,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				if testStatus == models.TestStatusObsolete {
 					testCaseResult.FailureInfo.MappingStale = mappingStaleReason
 				}
-				if provenswitch.On() {
-					attachStreamDepResults(testCaseResult, testStatus, expectedTestMockMappings[tc.Name], consumedMocks, streamArmed && streamConsumedErr == nil, reusableMockNames, mockKindByName, mockLookup)
-				}
+				attachStreamDepResults(testCaseResult, testStatus, expectedTestMockMappings[tc.Name], consumedMocks, streamArmed && streamConsumedErr == nil, reusableMockNames, mockKindByName, mockLookup)
 
 				// Finalize the capture window now - AFTER CompareHTTPStream and the
 				// post-stream consumed-mock drain above, so in-stream mock misses
@@ -6643,7 +6417,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	sharesComplete := resultsComplete && (testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed)
 	r.logShares(testSetID, r.exact.settleShares(models.LogKeys(ctx), testCaseResults, consumers, sharesComplete, mockLookup))
 	if charged := r.exact.annotateConcurrent(models.LogKeys(ctx), testCaseResults, mockLookup); len(charged) > 0 {
-		r.logger.Error("tests failed: they list a call keploy record's full round could not give to one of the tests recorded beside them ("+provenswitch.Env+"=1); the report says why under unmatched_calls",
+		r.logger.Error("tests failed: they list a call keploy record's full round could not give to one of the tests recorded beside them; the report says why under unmatched_calls",
 			zap.String("test-set", testSetID), zap.Strings("tests", charged),
 			zap.String("next_step", "record these tests one request at a time"))
 	}
@@ -6651,7 +6425,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// Under the proven switch an unconsumed test mock a sibling consumed is
 	// named with that sibling.
 	if pairs := markConsumedBy(testCaseResults, consumers); len(pairs) > 0 {
-		r.logger.Warn("tests failed for a recorded call that a sibling test made instead: the order the shared mock pool served them in can decide this until each test's consumption is exact (KEPLOY_PROVEN=1); each is named under unconsumed_mocks.consumed_by",
+		r.logger.Warn("tests failed for a recorded call that a sibling test made instead: the order the shared mock pool served them in can decide this until each test's consumption is exact; each is named under unconsumed_mocks.consumed_by",
 			zap.String("test-set", testSetID),
 			zap.Strings("tests", pairs))
 	}
@@ -6660,7 +6434,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// recorded, such as a later exchange of a connection it opened (a
 	// Generic connection's handshake is recorded in the test that opened it).
 	if named := markRecordedIn(testCaseResults, r.exact.ownersOf()); len(named) > 0 {
-		r.logger.Warn("tests made a call that another test recorded: likely, at record time that test made it on a connection it opened, whose handshake was recorded there (KEPLOY_PROVEN=1); each is named under unmatched_calls.recorded_in",
+		r.logger.Warn("tests made a call that another test recorded: likely, at record time that test made it on a connection it opened, whose handshake was recorded there; each is named under unmatched_calls.recorded_in",
 			zap.String("test-set", testSetID),
 			zap.Strings("calls", named[:min(len(named), 20)]),
 			zap.String("next_step", "record the test set again so each test opens the connections it uses, or keep the application's connection reuse as it was when recording"))
@@ -6674,7 +6448,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// A call no mock answered whose closest recording was given back to its
 	// owner (returnStaleMoves): the owner's quarantine no longer applies.
 	if back := r.exact.returnedMissed(testCaseResults); len(back) > 0 {
-		r.logger.Error("tests made a call that a recording moved to the background answered at record's judging, now its owner's own again: the move rested on the owner's quarantine, which no longer applies (KEPLOY_PROVEN=1)",
+		r.logger.Error("tests made a call that a recording moved to the background answered at record's judging, now its owner's own again: the move rested on the owner's quarantine, which no longer applies",
 			zap.String("test-set", testSetID),
 			zap.Strings("calls", back[:min(len(back), 20)]),
 			zap.String("next_step", "record the test set again: a recording re-derives what each test owns, and its judging what moves"))
@@ -6717,7 +6491,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// failed each already (earlyMissed, streamMissed); this finds one only if a
 	// path wrote a result without that verdict.
 	if missed := failTestsWithMisses(testCaseResults); len(missed) > 0 {
-		r.logger.Error("tests failed: a call they made got no recorded answer (KEPLOY_PROVEN=1); the report lists each call under unmatched_calls",
+		r.logger.Error("tests failed: a call they made got no recorded answer; the report lists each call under unmatched_calls",
 			zap.String("test-set", testSetID),
 			zap.Strings("tests", missed))
 	}
@@ -6728,7 +6502,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// without that verdict, and adds CAPTURE_INCOMPLETE to each.
 	testsLostCapture := anyTestLostCapture(testCaseResults)
 	if tainted := failTestsWithCaptureLoss(testCaseResults); len(tainted) > 0 {
-		r.logger.Error("tests failed: keploy's agent could not capture every call while they or a test before them ran (KEPLOY_PROVEN=1); the report says what under capture_incomplete",
+		r.logger.Error("tests failed: keploy's agent could not capture every call while they or a test before them ran; the report says what under capture_incomplete",
 			zap.String("test-set", testSetID),
 			zap.Strings("tests", tainted))
 	}
@@ -6797,7 +6571,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// appNotStopped is why the set's end was read with its app still running
 	// (P101-c), "" when keploy stopped it first.
 	appNotStopped := ""
-	if provenswitch.On() {
+	{
 		var held []string
 		scored := len(testCaseResults)
 		testCaseResults, held = holdEvidenceFloor(testCaseResults, evidence)
@@ -6812,7 +6586,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// run again, and a row the hook renamed goes after every test.
 		runOrder.sort(testCaseResults)
 		if len(held) > 0 {
-			r.logger.Error("a before-test-result hook passed, relabelled or removed tests with evidence against them, or cleared that evidence; they stay FAILED (KEPLOY_PROVEN=1)",
+			r.logger.Error("a before-test-result hook passed, relabelled or removed tests with evidence against them, or cleared that evidence; they stay FAILED",
 				zap.String("test-set", testSetID),
 				zap.Strings("tests", held))
 		}
@@ -6916,12 +6690,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if checkWorker && workerUnread == nil {
 			workerMissing = r.exact.unansweredWorker(totalConsumedMocks.Map(), stopDrained)
 			if unjudged := r.exact.unjudgedAtStop(totalConsumedMocks.Map(), stopDrained); len(unjudged) > 0 {
-				r.logger.Warn("worker calls of this test set recorded after its last test ended went unjudged: the set has no mappings.yaml keploy record wrote to say whether the application makes them on its own or only as it is stopped, so each counts as one its stop makes, and keploy read nothing the application consumed as it stopped, so the set's end does not require them ("+provenswitch.Env+"=1)",
+				r.logger.Warn("worker calls of this test set recorded after its last test ended went unjudged: the set has no mappings.yaml keploy record wrote to say whether the application makes them on its own or only as it is stopped, so each counts as one its stop makes, and keploy read nothing the application consumed as it stopped, so the set's end does not require them",
 					zap.String("test-set", testSetID),
 					zap.String("reason", whyStopNotRead(cmdType, serveTest, composeHalted)),
 					zap.Int("count", len(unjudged)),
 					zap.Strings("mocks", unjudged[:min(len(unjudged), 20)]),
-					zap.String("next_step", "record the test set again with "+provenswitch.Env+"=1, without --sync and with mapping on: keploy record's mappings.yaml marks the calls the application makes as it is stopped, and the set's end then requires the others"))
+					zap.String("next_step", "record the test set again, without --sync and with mapping on: keploy record's mappings.yaml marks the calls the application makes as it is stopped, and the set's end then requires the others"))
 			}
 		}
 		// Under background serving what today's rule would require is said, not
@@ -6935,7 +6709,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			trailing := r.exact.trailingWrites()
 			unanswered := slices.DeleteFunc(r.exact.unansweredWorkerOf(totalConsumedMocks.Map(), stopDrained), func(n string) bool { return trailing[n] })
 			if len(unanswered) > 0 {
-				r.logger.Info("background recordings of this test set that its end had not read answered: proven routing neither requires nor waits for them, so a background call the application stopped making is not caught ("+provenswitch.Env+"=1)",
+				r.logger.Info("background recordings of this test set that its end had not read answered: proven routing neither requires nor waits for them, so a background call the application stopped making is not caught",
 					zap.String("test-set", testSetID),
 					zap.Int("count", len(unanswered)),
 					zap.Strings("mocks", unanswered[:min(len(unanswered), 20)]),
@@ -7019,14 +6793,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if captureOpened && !stoppedBefore && (testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed) {
 			if stopAppBeforeSetEnd == nil {
 				appNotStopped = whyAppNotStopped(cmdType, serveTest)
-				r.logger.Warn("keploy reads the set's end with its application still running: a call it makes after this read is not judged ("+provenswitch.Env+"=1)",
+				r.logger.Warn("keploy reads the set's end with its application still running: a call it makes after this read is not judged",
 					zap.String("test-set", testSetID), zap.String("reason", appNotStopped))
 			}
 			calls, answeredAfter, unclaimedErr := r.unclaimedCalls(runTestSetCtx)
 			setAnswers = append(r.setCalls.answers(), answeredAfter...)
 			if workerUnread != nil {
 				notJudged = alsoNotJudged(notJudged, "keploy could not read what the test set's worker scope (the calls no test owns) answered: "+workerUnread.Error())
-				r.logger.Error("test-set is not judged: keploy could not read from its agent what the calls no test owns answered; the run goes on to the next test-set ("+provenswitch.Env+"=1)",
+				r.logger.Error("test-set is not judged: keploy could not read from its agent what the calls no test owns answered; the run goes on to the next test-set",
 					zap.String("test-set", testSetID), zap.Error(workerUnread))
 				testSetStatus = models.TestSetStatusInternalErr
 				r.markNotJudged(testSetID)
@@ -7036,9 +6810,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				ownWhy = unclaimedReason
 				next := "if the application no longer makes these calls on its own, record the test set again"
 				if derivedWhy != "" {
-					next = "record the test set again with " + provenswitch.Env + "=1, without --sync and with mapping on: keploy record's mappings.yaml marks the calls the application makes as it is stopped, and the set's end then waits for the others"
+					next = "record the test set again, without --sync and with mapping on: keploy record's mappings.yaml marks the calls the application makes as it is stopped, and the set's end then waits for the others"
 				}
-				r.logger.Error("test-set failed: "+unclaimedReason+" ("+provenswitch.Env+"=1)",
+				r.logger.Error("test-set failed: "+unclaimedReason+"",
 					zap.String("test-set", testSetID), zap.Strings("mocks", workerMissing),
 					zap.String("next_step", next))
 				if testSetStatus == models.TestSetStatusPassed {
@@ -7075,7 +6849,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					// it stopped is not in the recording, so such a call
 					// may be one the recording lacks (P101-b-k).
 					notJudged = alsoNotJudged(notJudged, "not judged: "+unclaimedReason+"; the recording's stop had to kill the application ("+conf.RecordStopKilled+"), so what it did as it stopped is not in the recording")
-					r.logger.Error("test-set is not judged: its application made calls after the set's last test that no mock answered, and its recording lacks what the application did as it stopped (the recording's stop had to kill it); the run goes on to the next test-set ("+provenswitch.Env+"=1)",
+					r.logger.Error("test-set is not judged: its application made calls after the set's last test that no mock answered, and its recording lacks what the application did as it stopped (the recording's stop had to kill it); the run goes on to the next test-set",
 						zap.String("test-set", testSetID), zap.String("recording", conf.RecordStopKilled),
 						zap.String("next_step", "make the application exit promptly on SIGINT, then record the test-set again"))
 					testSetStatus = models.TestSetStatusInternalErr
@@ -7123,7 +6897,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				r.logger.Warn(why, zap.String("test-set", testSetID), zap.String("next_step", mocksDroppedNext))
 			case !stopped:
 				notJudged = "not judged: " + why
-				r.logger.Error("test-set is not judged: "+why+"; the run goes on to the next test-set ("+provenswitch.Env+"=1)",
+				r.logger.Error("test-set is not judged: "+why+"; the run goes on to the next test-set",
 					zap.String("test-set", testSetID), zap.String("next_step", mocksDroppedNext))
 				testSetStatus = models.TestSetStatusInternalErr
 				r.markNotJudged(testSetID)
@@ -7136,7 +6910,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// it stopped is not known, so neither is the set's verdict.
 		if stopKilled != "" && (testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed || notJudged != "") {
 			notJudged = alsoNotJudged(notJudged, "not judged: "+stopKilled+", and what it would have done as it stopped is not known")
-			r.logger.Error("test-set is not judged: keploy had to kill the application it stopped at the set's end; the run goes on to the next test-set ("+provenswitch.Env+"=1)",
+			r.logger.Error("test-set is not judged: keploy had to kill the application it stopped at the set's end; the run goes on to the next test-set",
 				zap.String("test-set", testSetID), zap.String("reason", stopKilled),
 				zap.String("next_step", "make the application exit promptly on SIGINT (a shutdown that waits on something slow or that never comes, a handler that ignores it), then run the test-set again"))
 			testSetStatus = models.TestSetStatusInternalErr
@@ -7149,7 +6923,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if _, stopped := resolveTestSetStatus(cmdType, testSetStatus, getErrStatus(), nil); consumedAtStopUnread != nil && !stopped && !stoppedByUser() &&
 			(testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed || notJudged != "") {
 			notJudged = alsoNotJudged(notJudged, "not judged: keploy could not read from its agent what the application consumed as the set's end stopped it: "+consumedAtStopUnread.Error())
-			r.logger.Error("test-set is not judged: keploy could not read what its application consumed as it was stopped at the set's end; the run goes on to the next test-set ("+provenswitch.Env+"=1)",
+			r.logger.Error("test-set is not judged: keploy could not read what its application consumed as it was stopped at the set's end; the run goes on to the next test-set",
 				zap.String("test-set", testSetID), zap.Error(consumedAtStopUnread),
 				zap.String("next_step", "check the agent's log for why the read failed, then run the test-set again"))
 			testSetStatus = models.TestSetStatusInternalErr
@@ -7163,59 +6937,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			testSetStatus = models.TestSetStatusInternalErr
 			r.markNotJudged(testSetID)
 		}
-	}
-	// With the proven switch off nothing else reads what the application
-	// consumed after the set's last read: the last test's publish made after
-	// it answered (its own by the release rule), or what a last test that got
-	// no answer consumed (drainBeforeFiling reads only under the switch), an
-	// earlier test's carry-over among it. Read now, before the prune and the
-	// mapping, as the set's own, as the switch's stop drain is read: counted
-	// as consumed (so the prune keeps what was consumed, and a flagged mock
-	// whatever the verdict, keepWhateverTheVerdict), and its flagged mocks
-	// given to their owners by the release rule (mapDrained), so no such owner
-	// is taken for a test that consumed nothing. A read that fails leaves no
-	// test an empty entry (the mapping write). The next set's setup drain no
-	// longer reads this set's tail as its own.
-	if !provenswitch.On() && r.instrument && r.mocksDependencies() {
-		drainCtx, cancelDrain := context.WithTimeout(ctx, setEndDrainBudget)
-		// Marked as the set's end read: the agent first moves the run's
-		// place to the set's end, so an answer recorded after the set's last
-		// test that ran is written now, not at the next set's staging
-		// (models.WithSetEndRead). It is the switch-off run's last read of
-		// the set; under the switch unclaimedCalls makes that read.
-		late, lateErr := r.hookImpl.GetConsumedMocks(models.WithSetEndRead(drainCtx))
-		cancelDrain()
-		if lateErr != nil {
-			if unreadDrain == "" {
-				unreadDrain = "what the application consumed after the set's last read"
-			}
-		} else {
-			for _, m := range late {
-				totalConsumedMocks.Set(m)
-				allConsumedAcrossCycles[m.Name] = m
-			}
-			carryAttr.keepWhateverTheVerdict(passingTotalConsumedMocks, "", late)
-			carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, late)
-		}
-	}
-	// With the proven switch off nothing read either what the application
-	// missed after the set's last test: it is read for the set's report
-	// alone (readAfterLastTest), since none of it fails the set; after the
-	// read above, at which the agent writes the answers held for the set's
-	// end, so it takes the calls they make. Only once a test of it opened its
-	// window, as under the switch: before that, what the agent holds is the
-	// application's start-up, which no test's read took. An application
-	// keploy stops before the set's report (stopForSetEndRead) is stopped
-	// after the set's post-script, which runs with it up, and the read waits
-	// for that stop, so it takes the calls the application makes as it
-	// stops: it is made just before the report, below. One keploy stops only
-	// later (one --keep-app-alive keeps for a later set, one keploy did not
-	// start) is read here, with it running.
-	stopForRead := r.stopForSetEndRead(stopAppBeforeReport)
-	if !provenswitch.On() && captureOpened && stopForRead == nil {
-		readCtx, cancelRead := context.WithTimeout(ctx, setEndDrainBudget)
-		r.readAfterLastTest(readCtx, testSetID)
-		cancelRead()
+
 	}
 	if conf.PostScript != "" {
 		//Execute the Post-script after each test-set if provided
@@ -7276,7 +6998,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	if uncapturable, lost := testsKeployCannotCapture(testCaseResults); len(uncapturable) > 0 && (testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed || notJudged != "") {
 		what := lost.NotJudgedText()
 		notJudged = alsoNotJudged(notJudged, notCapturableReason(uncapturable, what))
-		r.logger.Error("test-set is not judged: while some of its tests ran, the application called what keploy cannot capture, a TLS client abandoned its handshake, the kernel dropped connection attempts at keploy's proxy listener, the Docker daemon did not answer keploy's read of a container a call reached, or keploy's agent had been started again under the running application ("+provenswitch.Env+"=1)",
+		r.logger.Error("test-set is not judged: while some of its tests ran, the application called what keploy cannot capture, a TLS client abandoned its handshake, the kernel dropped connection attempts at keploy's proxy listener, the Docker daemon did not answer keploy's read of a container a call reached, or keploy's agent had been started again under the running application",
 			zap.String("test-set", testSetID),
 			zap.Strings("tests", uncapturable),
 			zap.String("reason", lost.NotJudgedLogText()),
@@ -7340,7 +7062,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	uncheckedFirst := ""
 	switch {
 	case unchecked == "":
-	case provenswitch.On() && (testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed || notJudged != "" || notReady != ""):
+	case (testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed || notJudged != "" || notReady != ""):
 		notJudged = alsoNotJudged(notJudged, "not judged: "+unchecked)
 		r.logger.Error("test-set is not judged: keploy could not read all its tests read, so it could not check them; the run goes on to the next test-set",
 			zap.String("test-set", testSetID),
@@ -7364,9 +7086,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			notJudged = "not judged: " + notReady + "; " + notJudged
 		}
 		msg := "test-set is not judged: its application never got ready, so keploy fired none of its tests; the run goes on to the next test-set"
-		if provenswitch.On() {
-			msg += " (" + provenswitch.Env + "=1)"
-		}
+		msg += ""
+
 		r.logger.Error(msg,
 			zap.String("test-set", testSetID),
 			zap.String("reason", models.HostsInText(ctx, notReady, r.readyHostsOf(testSetID)...)),
@@ -7513,7 +7234,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	var carriedIn string
 	if carried := r.appLossesCarriedIn(); len(carried) > 0 {
 		carriedIn = appLossesCarriedInReason(carried, r.lossAppKept)
-		r.logger.Error("test-set failed: a process of the application's that keploy could not capture before this test-set began runs on in it, and taints its tests ("+provenswitch.Env+"=1)",
+		r.logger.Error("test-set failed: a process of the application's that keploy could not capture before this test-set began runs on in it, and taints its tests",
 			zap.String("test-set", testSetID),
 			zap.String("lost", carried.LogText()),
 			zap.String("why", r.lossAppKept),
@@ -7681,7 +7402,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	if agentWatch != nil && (testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed || notJudged != "") {
 		if rep, replaced := agentWatch.Replacement(); replaced {
 			notJudged = alsoNotJudged(notJudged, agentReplacedReason(rep))
-			r.logger.Error("test-set is not judged: keploy's agent was started again while the test-set ran, and what the agent before saw is lost; the run goes on to the next test-set ("+provenswitch.Env+"=1)",
+			r.logger.Error("test-set is not judged: keploy's agent was started again while the test-set ran, and what the agent before saw is lost; the run goes on to the next test-set",
 				zap.String("test-set", testSetID),
 				zap.String("agentProcess", rep.First),
 				zap.String("startedAgainAs", rep.Next),
@@ -7697,11 +7418,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// unverifiedNotJudged: the set is INTERNAL_ERR for this alone, which the
 	// prune below names as capture_unverified, not as keploy's own loss.
 	unverifiedNotJudged := false
-	if captureUnverified != "" && provenswitch.On() &&
-		(testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed || notJudged != "") {
+	if captureUnverified != "" && (testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed || notJudged != "") {
 		unverifiedNotJudged = testSetStatus != models.TestSetStatusInternalErr
 		notJudged = alsoNotJudged(notJudged, captureUnverified)
-		r.logger.Error("test-set is not judged: keploy could not read whether its agent captured every call the application made; the run goes on to the next test-set ("+provenswitch.Env+"=1)",
+		r.logger.Error("test-set is not judged: keploy could not read whether its agent captured every call the application made; the run goes on to the next test-set",
 			zap.String("test-set", testSetID), zap.String("reason", captureUnverifiedLog),
 			zap.String("next_step", "check the agent's log for why its count could not be read, then run the test-set again"))
 		testSetStatus = models.TestSetStatusInternalErr
@@ -7722,14 +7442,25 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// (pruneKeeps). A round that could not keep it did not complete: its
 	// verdict would be about recordings that lack what it served.
 	//
-	// A round a hook says could not read all its tests read (UncheckedHook)
-	// learned on what it served unread: nothing of it is kept, and the
-	// recording stays as recorded for a round that can.
+	// A round a hook says could not read all its tests read (UncheckedHook),
+	// or whose set was not cleanly judged (notJudged, captureIncomplete,
+	// captureUnverified, INTERNAL_ERR, APP_HALTED, USER_ABORT), keeps nothing
+	// it learned so unverified/incomplete evidence never widens recorded mocks.
+	learnRefuseReason := learnPersistRefusal(unchecked, notJudged, captureIncomplete, captureUnverified, testSetStatus)
+	if learnRefuseReason != "" {
+		learnKeeps = false
+	}
 	if r.learning() && r.instrument {
 		if !learnKeeps {
-			r.logger.Warn("keploy did not keep what this full round of the record learned: it could not read all the set's tests read, so what it learned may be about values it could not read",
-				zap.String("testSetID", testSetID),
-				zap.String("reason", unchecked))
+			if unchecked != "" {
+				r.logger.Warn("keploy did not keep what this full round of the record learned: it could not read all the set's tests read, so what it learned may be about values it could not read",
+					zap.String("testSetID", testSetID),
+					zap.String("reason", unchecked))
+			} else {
+				r.logger.Warn("keploy did not keep what this full round of the record learned: the test-set was not cleanly judged, so what it learned is not persisted",
+					zap.String("testSetID", testSetID),
+					zap.String("reason", learnRefuseReason))
+			}
 		} else if err := r.persistLearned(runTestSetCtx, testSetID, learnedKept, r.learnedElsewhere(runTestSetCtx, testSetID), ownerOf(expectedTestMockMappings), actualTestMockMappings, r.exact.consumerOf()); err != nil {
 			utils.LogError(r.logger, err, "keploy did not complete the full round of this record: what its learn step learned was not kept", zap.String("testSetID", testSetID))
 			internalFailure = fmt.Errorf("what the learn step learned was not kept: %w", err)
@@ -7742,7 +7473,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// whole is, not PASSED. Last, so a status that says more (FAILED, not
 	// judged, a partial run) keeps its place.
 	if everyTestIgnored(testSetStatus, success, failure, obsolete, ignored) {
-		r.logger.Warn("nothing in the test-set was verified: no test of it got a verdict (passed, failed or obsolete), and the ignored count says how many were ignored; it is reported IGNORED, not PASSED ("+provenswitch.Env+"=1)",
+		r.logger.Warn("nothing in the test-set was verified: no test of it got a verdict (passed, failed or obsolete), and the ignored count says how many were ignored; it is reported IGNORED, not PASSED",
 			zap.String("test-set", testSetID),
 			zap.Int("ignored", ignored),
 			zap.String("next_step", "its tests were skipped by the run's ignore list or set IGNORED by a before-test-result hook; the set is verified only when at least one of its tests runs and is not ignored"))
@@ -7778,27 +7509,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// leaves the set INTERNAL_ERR is noted past this point (a failed report
 	// write returns it).
 	r.setInternalErr = internalFailure
-	// With the switch off the application keploy stops before the set's
-	// report is stopped now, with its post-script run and its logs taken
-	// (above), and the calls it made after the set's last test, as it
-	// stopped among them, are read for the report (stopForSetEndRead).
-	// Neither the stop nor what the read returns changes the status, but a
-	// read the run's user cut short by stopping the run is the stop's, as a
-	// stop before this point is (runEnded): a judged set is USER_ABORT
-	// (cutReadStatus).
-	// A docker compose app that had exited on its own before the stop
-	// (composeHalted) took keploy's agent down with its stack: nothing is
-	// read.
-	if !provenswitch.On() && captureOpened && stopForRead != nil {
-		r.stopBeforeSetEndRead(stopForRead)
-		if !composeHalted {
-			readCtx, cancelRead := context.WithTimeout(ctx, setEndDrainBudget)
-			if r.readAfterLastTest(readCtx, testSetID) {
-				testSetStatus = cutReadStatus(testSetStatus)
-			}
-			cancelRead()
-		}
-	}
 	// The calls the set's application made outside every test that no mock
 	// answered and that fail nothing: named in its report, said, and
 	// written whole in its misses file, since nothing else names them
@@ -7841,7 +7551,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		OutsideTestMisses:            outsideTest,
 		OutsideOnly:                  outsideOnly,
 		AppNotStopped:                appNotStopped,
-		Proven:                       provenswitch.On(),
+		Proven:                       true,
 		SetAnswers:                   setAnswers,
 		ExcusedAbsentHeaders:         r.absentExcused.summarize(allConsumedAcrossCycles),
 		AbsentHeadersNotApplied:      r.absentNotApplied.reason(),
@@ -8085,26 +7795,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if err != nil {
 			utils.LogError(r.logger, err, "failed to delete unused mocks")
 		}
-	} else if r.config.Test.NoiseDetection() && r.instrument && !provenswitch.On() {
-		// (Under the proven switch only record's full round writes what was
-		// learned, above: a replay in CI writes no recording.)
-		// --schema-noise-detection without --remove-unused-mocks: the learned
-		// req_body_noise used to ride only inside UpdateMocks (the pruning
-		// path), so detection alone learned noise and threw it away at exit.
-		// Persist it through the prune-free path instead. We persist noise
-		// from ALL consumed mocks (not just passing tests): the mock matched,
-		// so the request-side drift it learned is valid even when the test
-		// later failed on its response.
-		type mockNoisePersister interface {
-			PersistMockNoise(ctx context.Context, testSetID string, mockStates map[string]models.MockState) error
-		}
-		if p, ok := r.mockDB.(mockNoisePersister); ok {
-			if err := p.PersistMockNoise(runTestSetCtx, testSetID, allConsumedAcrossCycles); err != nil {
-				utils.LogError(r.logger, err, "failed to persist learned request-body noise onto mocks")
-			}
-		} else {
-			r.logger.Debug("mockDB implementation does not support prune-free noise persistence; learned req_body_noise not persisted")
-		}
 	}
 
 	// Test-mode mapping write semantics:
@@ -8274,17 +7964,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		mappingDoc.Startup = nil
 	}
 	mappingExists := sync.OnceValues(func() (bool, error) { return r.mappingDB.Exists(ctx, testSetID) })
-	// Named where a write may put their entries: under the flag, or into a
-	// file the run may create (the proven switch writes none).
-	if n := len(carryOverUnattributed); n > 0 && !provenswitch.On() && r.mappingDB != nil {
-		exists, existsErr := mappingExists()
-		if r.config.Test.UpdateTestMapping || existsErr != nil || !exists {
-			r.logger.Info("gave no entry to passing tests whose recording holds a carry-over mock this run attributed to no one (its publish may come after every read): a mappings.yaml that exists keeps their recorded entries, and one this run creates leaves them out",
-				zap.String("testSetID", testSetID),
-				zap.Int("count", n),
-				zap.Strings("tests", carryOverUnattributed[:min(n, 20)]))
-		}
-	}
 	holdMappings := ""
 	// holdQuietly: a hold that is the expected outcome, logged at Debug.
 	holdQuietly := false
@@ -8302,10 +7981,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		len(actualTestMockMappings.TestCases) > 0 || len(actualTestMockMappings.Startup) > 0)
 	switch {
 	case !wouldWrite:
-	case provenswitch.On():
+	case true:
 		// Under the proven switch only record writes mappings.yaml (design
 		// v14 §5.2): a replay never changes what a test owns.
-		holdMappings, holdQuietly = "under KEPLOY_PROVEN only a record writes mappings.yaml", true
+		holdMappings, holdQuietly = "only a record writes mappings.yaml", true
 		if r.config.Test.UpdateTestMapping {
 			r.noteIgnored("updateTestMapping (--update-test-mapping)", "only a record writes mappings.yaml")
 		}
@@ -9001,7 +8680,7 @@ func (r *Replayer) backgroundMockNames(ctx context.Context, testSetID string) []
 // startup, background, or worker traffic rather than to a single test case, so
 // leaving one unconsumed during a test never triggers a per-test
 // mockSetMismatch, OBSOLETE demotion, or missing-dependency failure:
-//   - Under exact serving (KEPLOY_PROVEN=1): post-plan r.exact.worker (which
+//   - Under exact serving: post-plan r.exact.worker (which
 //     already excludes worker-rule entries, returned drift moves, and any
 //     mock owned by a test in r.exact.owned) plus, when !fromWindows (i.e.
 //     mappings.yaml was not rejected as source: keploy-test), startupMockNames
@@ -9113,9 +8792,6 @@ func (r *Replayer) backgroundAndWorkerMocksOf(ctx context.Context, testSetID str
 		worker = r.exact.worker
 	}
 	all = (&models.Mapping{Worker: worker, Startup: startupEntries}).BackgroundMockNames()
-	if !provenswitch.On() {
-		return all, nil, workerRule, derive
-	}
 	covered := map[string]bool{}
 	for _, list := range [][]models.MockEntry{fileWorker, worker} {
 		for _, e := range list {
@@ -9223,9 +8899,6 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 		params.AbsentHopMintedHeaders = open.absentHopMinted
 		params.AbsentMintedAgentKeys = open.absentMintedKeys
 		params.ExcusedAbsentHeaderNames = open.excusedAbsentNames
-		if !provenswitch.On() {
-			params.TolerateAbsentHeaderKeys = open.tolerateAbsentHeaderKeys
-		}
 	}
 	// Under the proven switch the set's staging call (no mapping, from
 	// BaseTime) stages the set once, and the agent then serves its pool
@@ -9421,7 +9094,7 @@ func (r *Replayer) ensureAgentHoldsStoredMocks(ctx context.Context, testRunID, t
 	r.realPushed.Store(true)
 	// The set's reads are its, as the set's own session said
 	// (mockOutgoingForTestSet).
-	outgoingOpts.ReadsSetEnds = provenswitch.On()
+	outgoingOpts.ReadsSetEnds = true
 	if err := r.instrumentation.MockOutgoing(r.withTestSetSession(ctx, testSetID), outgoingOpts); err != nil {
 		if exitErr := r.appExitFailure(ctx, testSetID, err); exitErr != nil {
 			return exitErr
@@ -9446,9 +9119,6 @@ func (r *Replayer) ensureAgentHoldsStoredMocks(ctx context.Context, testRunID, t
 	// does not stop the run (the compose healthchecks only gate app startup).
 	// A proven-switch refusal does stop it, as it does there.
 	if err := r.instrumentation.MakeAgentReadyForDockerCompose(ctx); err != nil {
-		if errors.Is(err, provenswitch.ErrAgentSwitch) {
-			return fmt.Errorf("keploy-agent was replaced during the docker compose bring-up and the new one cannot be run against: %w", err)
-		}
 		utils.LogError(r.logger, err, "Failed to make the request to make agent ready for the docker compose")
 	}
 	confirmed, err := r.probeMockStats(ctx)
@@ -9557,11 +9227,8 @@ func (r *Replayer) schemaMatch() bool {
 	if !r.config.Test.SchemaMatch {
 		return false
 	}
-	if provenswitch.On() {
-		r.noteIgnored("schemaMatch (--schema-match)", "every response body is compared, value by value")
-		return false
-	}
-	return true
+	r.noteIgnored("schemaMatch (--schema-match)", "every response body is compared, value by value")
+	return false
 }
 
 // SetEnvRewrites sets the admission-rewritten environment variable pairs for
@@ -9818,49 +9485,12 @@ func (r *Replayer) autoPassHTTPResponseSchemaAddition(tc *models.TestCase, actua
 	}
 	// The proven model asserts every response field: a response that gained a
 	// field is a difference like any other, and the test fails on it.
-	if provenswitch.On() {
-		if qualifiesForHTTPResponseSchemaAdditionPass(result) {
-			r.logger.Info("not auto-passing an additive response-schema change: every response field is asserted (KEPLOY_PROVEN=1)",
-				zap.String("testcase", tc.Name),
-				zap.String("testset", testSetID))
-		}
-		return false
+	if qualifiesForHTTPResponseSchemaAdditionPass(result) {
+		r.logger.Info("not auto-passing an additive response-schema change: every response field is asserted",
+			zap.String("testcase", tc.Name),
+			zap.String("testset", testSetID))
 	}
-	if !qualifiesForHTTPResponseSchemaAdditionPass(result) {
-		return false
-	}
-
-	assessment, assessmentErr := matcherUtils.ComputeFailureAssessmentJSON(
-		tc.HTTPResp.Body,
-		actualResponse.Body,
-		bodyNoiseForTestCase(tc.Noise, noiseConfig),
-		r.config.Test.IgnoreOrdering,
-	)
-
-	fields := []zap.Field{
-		zap.String("protocol", "http"),
-		zap.String("testcase", tc.Name),
-		zap.String("testset", testSetID),
-	}
-	if assessment != nil {
-		if len(assessment.AddedFields) > 0 {
-			fields = append(fields, zap.Strings("added_fields", models.FieldShapes(assessment.AddedFields)))
-		}
-		if len(assessment.Reasons) > 0 {
-			fields = append(fields, zap.Strings("assessment_reasons", assessment.Reasons))
-		}
-	}
-	if assessmentErr != nil {
-		fields = append(fields, zap.NamedError("assessment_error", assessmentErr))
-	}
-
-	r.logger.Info(
-		"Additive response schema change detected. Passing testcase by default because only new response fields were added. Verify downstream consumers are not affected by the schema expansion.",
-		fields...,
-	)
-
-	normalizePassingHTTPResult(result)
-	return true
+	return false
 }
 
 func qualifiesForHTTPResponseSchemaAdditionPass(result *models.Result) bool {
@@ -10151,7 +9781,7 @@ func (r *Replayer) printSummary(_ context.Context, _ bool) {
 					args = append(args, report.obsolete)
 				}
 
-				if totalTestIgnoredSnapshot > 0 && !r.config.Test.MustPass {
+				if totalTestIgnoredSnapshot > 0 {
 					format.WriteString("\t\t%s")
 					args = append(args, report.ignored)
 				}
@@ -10159,7 +9789,7 @@ func (r *Replayer) printSummary(_ context.Context, _ bool) {
 				format.WriteString("\t\t%s") // Time Taken
 				args = append(args, testSetTimeTakenStr)
 
-				if totalTestFailedSnapshot > 0 && !r.config.Test.MustPass {
+				if totalTestFailedSnapshot > 0 {
 					failedCasesStr := "-"
 					if failedCases, ok := r.failedTCsBySetID[testSuiteName]; ok && len(failedCases) > 0 {
 						failedCasesStr = strings.Join(failedCases, ", ")
@@ -10221,7 +9851,7 @@ func (r *Replayer) printSummary(_ context.Context, _ bool) {
 					args = append(args, report.obsolete)
 				}
 
-				if totalTestIgnoredSnapshot > 0 && !r.config.Test.MustPass {
+				if totalTestIgnoredSnapshot > 0 {
 					format.WriteString("\t\t%d")
 					args = append(args, report.ignored)
 				}
@@ -10229,7 +9859,7 @@ func (r *Replayer) printSummary(_ context.Context, _ bool) {
 				format.WriteString("\t\t%s") // Time Taken
 				args = append(args, testSetTimeTakenStr)
 
-				if totalTestFailedSnapshot > 0 && !r.config.Test.MustPass {
+				if totalTestFailedSnapshot > 0 {
 					failedCasesStr := "-"
 					if failedCases, ok := r.failedTCsBySetID[testSuiteName]; ok && len(failedCases) > 0 {
 						failedCasesStr = strings.Join(failedCases, ", ")
@@ -10634,21 +10264,6 @@ func (r *Replayer) replaceHostInTestCase(testCase *models.TestCase, newHost, log
 	return nil
 }
 
-func (r *Replayer) replacePortInTestCase(testCase *models.TestCase, newPort string) error {
-	var err error
-	switch testCase.Kind {
-	case models.HTTP:
-		testCase.HTTPReq.URL, err = utils.ReplacePort(testCase.HTTPReq.URL, newPort)
-	case models.GRPC_EXPORT:
-		testCase.GrpcReq.Headers.PseudoHeaders[":authority"], err = utils.ReplaceGrpcPort(testCase.GrpcReq.Headers.PseudoHeaders[":authority"], newPort)
-	}
-	if err != nil {
-		utils.LogError(r.logger, err, "failed to replace port")
-		return err
-	}
-	return nil
-}
-
 func (r *Replayer) GetSelectedTestSets(ctx context.Context) ([]string, error) {
 	// get all the testset ids
 	testSetIDs, err := r.testDB.GetAllTestSetIDs(ctx)
@@ -10712,7 +10327,7 @@ func (r *Replayer) selectTestSets(testSetIDs []string) ([]string, error) {
 		natsort.Sort(unknown)
 		known := slices.Clone(testSetIDs)
 		natsort.Sort(known)
-		if provenswitch.On() || r.config.Test.SelectedFromCommandLine {
+		if true || r.config.Test.SelectedFromCommandLine {
 			err := fmt.Errorf("the test set(s) %s named for this run are not recorded", strings.Join(unknown, ", "))
 			utils.LogError(r.logger, err, "the run names a test set that is not recorded, so it replays none",
 				zap.Strings("notRecorded", unknown),
@@ -10727,7 +10342,7 @@ func (r *Replayer) selectTestSets(testSetIDs []string) ([]string, error) {
 		r.logger.Warn("keploy.yml's test.selectedTests names a test set that is not recorded, so this run leaves it out: "+left,
 			zap.Strings("notRecorded", unknown),
 			zap.Strings("recorded", known),
-			zap.String("next_step", "remove the set from test.selectedTests in keploy.yml, or record it with keploy record; named with -t, or with the proven switch on, a set that is not recorded fails the run"))
+			zap.String("next_step", "remove the set from test.selectedTests in keploy.yml, or record it with keploy record; a set that is not recorded fails the run"))
 	}
 	if len(selected) > 0 {
 		r.config.Test.SelectedTests = keyed
@@ -11290,10 +10905,9 @@ func (r *Replayer) readMockErrors(ctx context.Context, test string) testMisses {
 	calls, answers := splitAnswers(calls)
 	r.wholeSetIdx.enrichCalls(calls, test) //nolint:contextcheck // models.OnDiskView.Summary does not take a context
 	read := testMisses{calls: calls, answers: answers, err: err, asked: true}
-	if provenswitch.On() {
-		read.lost, read.lostErr = r.testCaptureLosses(ctx)
-		r.takeOwnedLosses(ctx)
-	}
+	read.lost, read.lostErr = r.testCaptureLosses(ctx)
+	r.takeOwnedLosses(ctx)
+
 	r.readRealTest(ctx, &read)
 	return read
 }
@@ -11318,14 +10932,8 @@ func (r *Replayer) attachReadMockErrors(read testMisses, testSetID, testCaseName
 		// with another test's, so nothing may take a failed difference of its
 		// set for noise (enterprise's auto-noise reads the mark). It was
 		// dropped at Debug, and a miss that went unread was then masked.
-		if provenswitch.On() {
-			markUnmatchedCallsUnread(result)
-		} else {
-			if result != nil {
-				result.FailureInfo.MissesUnattributed = true
-			}
-			r.noteUnattributed(testSetID)
-		}
+		markUnmatchedCallsUnread(result)
+
 		fields := []zap.Field{
 			zap.String("testSetID", testSetID),
 			zap.String("testCaseID", testCaseName),
@@ -11333,9 +10941,9 @@ func (r *Replayer) attachReadMockErrors(read testMisses, testSetID, testCaseName
 			zap.Error(err),
 		}
 		switch {
-		case provenswitch.On() && len(mockErrors) > 0:
+		case len(mockErrors) > 0:
 			r.logger.Error("could not read every call this test made that no mock answered; it fails on the ones read", fields...)
-		case provenswitch.On():
+		case true:
 			r.logger.Error("could not read every call this test made that no mock answered; its test set is not judged", fields...)
 		default:
 			r.logger.Warn("could not read every call this test made that no mock answered; a miss may be missing from this test, or have been read with another test's", fields...)

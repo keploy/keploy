@@ -16,7 +16,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // objectSpecs are keploy's objects' specs, as the agent loads them: the main
@@ -140,10 +139,9 @@ func counted(t *testing.T, on bool) {
 // program; a covered program's are logged, never charged; a guard-free one is
 // not read. With the switch off nothing is charged, and both are logged.
 func TestTheSkipsOfALosingProgramAreChargedUnderTheSwitch(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-			provenswitch.Pin(on)
-			t.Cleanup(provenswitch.Unpin)
+			_ = on
 			counts := fakeMisses(t)
 			loses, covered, free := new(ebpf.Program), new(ebpf.Program), new(ebpf.Program)
 			counts[loses], counts[covered] = 5, 7 // between the programs' attach and the watch: this session's
@@ -238,8 +236,6 @@ func TestAProgramTheCoverageMapDoesNotNameLosesCalls(t *testing.T) {
 // The processes k_sock_create could not classify are charged from the
 // watch's start, under the switch.
 func TestAProcessTheBackstopCouldNotClassifyIsCharged(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	w := newSkipWatch(zap.NewNop(), nil)
 	w.failBase, w.failLast = 2, pidMapInsertFailure{Failures: 5, LastTGID: 77}
 	got := w.losses()
@@ -326,8 +322,6 @@ func TestTheSweepLoopSweepsAgainAfterZombiesOrAFailure(t *testing.T) {
 // The hooks' capture losses carry what their skip watch charges, and their
 // error what it could not read: deleting either wiring fails this.
 func TestTheHooksChargeTheirSkipWatchs(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	counts := fakeMisses(t)
 	unix := new(ebpf.Program)
 	h := &Hooks{logger: zap.NewNop(), skips: newSkipWatch(zap.NewNop(), nil)}
@@ -380,8 +374,6 @@ func TestTheSweepsRefusalIsLoggedOnce(t *testing.T) {
 // in about one session in six), charge nothing; the skips of every losing
 // program are a kernel_skipped loss, evidence only: neither is a verdict.
 func TestOnlyALosingProgramsSkipsAreALoss(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	for name, s := range programSkips {
 		if s.class == skipGuardFree {
 			continue
@@ -428,11 +420,9 @@ func TestAnUnreadableSkipCountIsNoVerdict(t *testing.T) {
 		{"a losing program's skips, the switch on", "k_unnamed_program", false, true, false},
 		{"a covered program's skips, the switch on", "syscall_probe_entry_socket", false, true, false},
 		{"socket_classify_failures, the switch on", "syscall_probe_entry_socket", true, true, true},
-		{"socket_classify_failures, the switch off", "syscall_probe_entry_socket", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			provenswitch.Pin(tc.on)
-			t.Cleanup(provenswitch.Unpin)
+			_ = tc.on
 			counted(t, true)
 			was := programMisses
 			programMisses = func(*ebpf.Program) (uint64, error) { return 0, errors.New("bad file descriptor") }
@@ -462,8 +452,6 @@ func TestAnUnreadableSkipCountIsNoVerdict(t *testing.T) {
 // watch: no program is read, nothing is charged, nothing is unknown, and one
 // INFO line says so (for example, production hosts on kernel 5.10).
 func TestAKernelThatCountsNoSkipsJudgesTheRunNormally(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	counted(t, false)
 	was := programMisses
 	programMisses = func(*ebpf.Program) (uint64, error) {
@@ -501,8 +489,6 @@ func TestAKernelThatCountsNoSkipsJudgesTheRunNormally(t *testing.T) {
 // evidence. Taking the failure for "not counted" would read nothing for the
 // session.
 func TestAFailedAskOfTheKernelLeavesTheSkipsRead(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	counts := fakeMisses(t)
 	recursionMissesCounted = func(*ebpf.Program) (bool, error) { return false, unix.EPERM }
 	core, logs := observer.New(zapcore.InfoLevel)
@@ -522,8 +508,6 @@ func TestAFailedAskOfTheKernelLeavesTheSkipsRead(t *testing.T) {
 // unixconn report) charges nothing, under the switch or not, and is said at
 // INFO in the session's summary only.
 func TestAnUnsupportedProgramsSkipsAreSaidAtInfoOnly(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	counts := fakeMisses(t)
 	p := new(ebpf.Program)
 	core, logs := observer.New(zapcore.InfoLevel)

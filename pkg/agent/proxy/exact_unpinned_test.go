@@ -6,7 +6,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -79,7 +78,6 @@ func (s backgroundStaging) openTest(t *testing.T) {
 // nothing), and the store's check that a test is open before it counts the
 // reached worker scope under today's rules.
 func TestTheStoreAndItsSnapshotTellTheBackgroundAlike(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	type want struct{ pool, worker bool }
 	cases := []struct {
 		name             string
@@ -165,7 +163,6 @@ func hiddenBy(t *testing.T, held integrations.MockMemDb, mks ...*models.Mock) (s
 // consume would refuse again at every re-match. Neither the pool's nor the
 // worker's recording is spent in the manager: the hide is the call's alone.
 func TestEachSpentReadOfAHeldCallHidesTheBackgroundAlone(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	s := stageBackground(t, true, true)
 	s.betweenTests(t)
 	s.openTest(t)
@@ -199,7 +196,6 @@ func TestEachSpentReadOfAHeldCallHidesTheBackgroundAlone(t *testing.T) {
 // view in force, between tests, and a call one more than its test recorded
 // was answered by the background's copy once the test ended under it.
 func TestAHeldCallHidesTheBackgroundOnlyWhileATestIsOpen(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, shape := range []string{"held between tests", "held in a test, read after it"} {
 		t.Run(shape, func(t *testing.T) {
 			s := stageBackground(t, true, true)
@@ -238,7 +234,6 @@ func TestAHeldCallHidesTheBackgroundOnlyWhileATestIsOpen(t *testing.T) {
 // recording of the same bytes made the call one more than the test recorded,
 // and the exchange missed though the test never recorded it.
 func TestAnExchangeTheTestRecordedOnlyAsAnotherProtocolIsNotOneOfItsOwn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
 	pool := ownRepeatExchange("mock-pool-ping", "PING", "POOL", now)

@@ -25,7 +25,6 @@ import (
 	"github.com/protocolbuffers/protoscope"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
@@ -1171,11 +1170,10 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	defer answer.waiting()()
 	ctx = answer.bind(ctx)
 	answer.closeOnCut(conn)
-	if provenswitch.On() {
-		pings = newPingWatch(conn)
-		pings.answer = answer
-		dialed = pings
-	}
+	pings = newPingWatch(conn)
+	pings.answer = answer
+	dialed = pings
+
 	dialer := func(context.Context, string) (net.Conn, error) { return dialed, nil }
 
 	clientConn, err := grpc.DialContext(

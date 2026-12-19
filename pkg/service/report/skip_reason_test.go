@@ -13,7 +13,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 )
@@ -125,12 +124,7 @@ func TestProcessLegacySummaryCountsIgnored(t *testing.T) {
 	ansiWas := models.IsAnsiDisabled
 	models.IsAnsiDisabled = true
 	t.Cleanup(func() { models.IsAnsiDisabled = ansiWas })
-	for _, on := range []bool{false, true} {
-		if on {
-			t.Setenv(provenswitch.Env, "1")
-		} else {
-			t.Setenv(provenswitch.Env, "")
-		}
+	for _, on := range []bool{true} {
 		r := New(zap.NewNop(), &config.Config{DisableANSI: true}, nil, nil)
 		var buf bytes.Buffer
 		r.out = bufio.NewWriter(&buf)

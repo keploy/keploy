@@ -75,9 +75,9 @@ func mongoWriteMock(name, cmd string, ts time.Time) *models.Mock {
 }
 
 func TestMockManager_ReadThroughTierExactReusableAndWriteExcludedBothProvenModes(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			logger := zap.NewNop()
 			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), logger)
 
@@ -362,9 +362,9 @@ func TestMockManager_ReadThroughTierExactReusableAndWriteExcludedBothProvenModes
 }
 
 func TestEndToEnd_SampledOutRecordToYAMLReloadToColdReplayExactFallback(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			ctx := context.Background()
 			logger := zap.NewNop()
 
@@ -601,9 +601,9 @@ func TestEndToEnd_SampledOutRecordToYAMLReloadToColdReplayExactFallback(t *testi
 // size (even when total payload exceeds 32 MiB), while readThroughMemo bounds
 // its recomputable anchor cache at maxReadThroughMemoBytes.
 func TestReadThroughStore_PreservesAllServableMocksOver32MiB(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
 			defer mm.Close()
 

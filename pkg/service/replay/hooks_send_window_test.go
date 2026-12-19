@@ -24,7 +24,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/routes"
 	"go.keploy.io/server/v3/pkg/models"
 	agentClient "go.keploy.io/server/v3/pkg/platform/http"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	agentsvc "go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -73,13 +72,13 @@ func (s *sendWindowTestInst) AfterSimulateWithLag(_ context.Context, _, _ string
 }
 
 func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		name := "proven=unset"
 		if proven == "1" {
 			name = "proven=1"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			var hookRanBeforeHandler atomic.Bool
 			var hookCalled atomic.Int32
@@ -199,13 +198,13 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 func TestHooksBeforeSimulateReanchor_ForwardsWireResult(t *testing.T) {
 	at := time.Date(2026, 12, 8, 16, 10, 21, 667482000, time.UTC)
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			cases := []struct {
 				name           string
@@ -343,13 +342,13 @@ func startComposedAgentServer(t *testing.T, hooks agentsvc.AgentHooks) *agentCli
 }
 
 func TestHooksSimulateRequest_ComposedRefusalKeepsLagOrigin(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusOK)
 			}))
@@ -405,13 +404,13 @@ func TestHooksSimulateRequest_ComposedRefusalKeepsLagOrigin(t *testing.T) {
 }
 
 func TestHooksSimulateRequest_GRPCSendLagAndBeforeRequestWrite(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			srv := grpc.NewServer(
@@ -480,13 +479,13 @@ func TestHooksSimulateRequest_GRPCSendLagAndBeforeRequestWrite(t *testing.T) {
 }
 
 func TestHooksSimulateRequest_BeforeRequestWriteErrorAbortsWithoutSending(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			wantErr := errors.New("agent clock disarm failed")
 
 			t.Run("http", func(t *testing.T) {
@@ -593,7 +592,6 @@ type noRealSimTestInst struct {
 }
 
 func TestHooks_BeforeSimulateRealAgentErrorIsSendAborted(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	addr := testnet.RefusedAddr(t, "tcp")
 	c := &http.Client{Timeout: 2 * time.Second}
 	_, dialErr := c.Post("http://"+addr+"/agent/hooks/before-simulate", "application/json", strings.NewReader("{}"))

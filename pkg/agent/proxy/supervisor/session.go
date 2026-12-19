@@ -2246,7 +2246,7 @@ func (s *Session) countClampedOut(m *models.Mock, raisedFrom time.Time) {
 }
 
 // ClampedOutMsg is the warning ReportClampedOut logs.
-const ClampedOutMsg = "keeping this connection's requests in order left mocks answered before they were asked: a replay without KEPLOY_PROVEN leaves them out"
+const ClampedOutMsg = "keeping this connection's requests in order left mocks answered before they were asked: a replay leaves them out"
 
 // ReportClampedOut says, once for the session, how many of its mocks the
 // request clamp left answered before they were asked (countClampedOut), and
@@ -2275,7 +2275,7 @@ func (s *Session) ReportClampedOut() {
 		zap.String("firstMock", first),
 		zap.Duration("mostAnsweredBeforeAskedBy", most),
 		zap.String("next_step", "the parser emitted these mocks out of their requests' order, and raising each one's request stamp "+
-			"to keep the order put it after its response; a replay with KEPLOY_PROVEN=1 keeps them. Report the kind with this line"))
+			"to keep the order put it after its response; a replay keeps them. Report the kind with this line"))
 }
 
 // AnsweredBeforeAskedMsg is the warning EmitMock logs for a mock its parser
@@ -2317,7 +2317,7 @@ func (s *Session) warnAnsweredBeforeAsked(m *models.Mock) {
 		fields = append(fields, zap.Uint64("sameWarningsHeldBack", held))
 	}
 	s.Logger.Warn(AnsweredBeforeAskedMsg, append(fields, zap.String("next_step",
-		"this kind's recorder stamped the request after its answer, a keploy bug: report it with this line. A replay without KEPLOY_PROVEN leaves a per-test mock like this out, and answers the call it recorded with another mock or with none"))...)
+		"this kind's recorder stamped the request after its answer, a keploy bug: report it with this line. A replay leaves a per-test mock like this out, and answers the call it recorded with another mock or with none"))...)
 }
 
 // debugMonotonic, when true, causes enforceReqMonotonic to panic on

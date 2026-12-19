@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/stall"
 )
@@ -334,7 +333,7 @@ type answerWatch struct {
 // request's path tag under. nil when the switch is off or the user's own
 // bound applies (cfg.Unbounded false).
 func newAnswerWatch(ctx context.Context, cfg SimulationConfig) *answerWatch {
-	if !cfg.Unbounded || !provenswitch.On() {
+	if !cfg.Unbounded {
 		return nil
 	}
 	grace := cfg.StallGrace

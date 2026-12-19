@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -70,9 +69,9 @@ func asUser(sid string) string {
 // calls, each recorded once. Neither is a repeated read, even named one: a
 // test that never makes the second is charged for it.
 func TestTwoCallsAHeaderValueTellsApartAreNotOneRead(t *testing.T) {
-	for _, on := range []string{"", "1"} {
+	for _, on := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
+			_ = on
 			for _, named := range []bool{false, true} {
 				mapping := usersReads(fmt.Sprintf("n%v", named))
 				if !named {
@@ -95,9 +94,9 @@ func TestTwoCallsAHeaderValueTellsApartAreNotOneRead(t *testing.T) {
 // User a's call recorded once and user b's once, one answer, named one read:
 // a second call as user a is one more than recorded, and misses.
 func TestACallRecordedOnceIsNotAnsweredOnceMoreForASiblingsHeader(t *testing.T) {
-	for _, on := range []string{"", "1"} {
+	for _, on := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
+			_ = on
 			missed, _ := headerRun(t, usersReads("u"), models.OutgoingOptions{}, &models.OutgoingOptions{}, nil, []string{asUser("a"), asUser("b"), asUser("a")})
 			if !reflect.DeepEqual(missed, []int{2}) {
 				t.Errorf("user a's second call, recorded once: missed %v; want [2]", missed)
@@ -132,9 +131,9 @@ func fromPage(page string) string {
 // the read keeps its exact count; with the noise, a fourth call more misses.
 func TestARepeatedReadIsProvedUnderTheSessionsHeaderNoise(t *testing.T) {
 	referer := models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"header": {"Referer": {}}}}
-	for _, on := range []string{"", "1"} {
+	for _, on := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
+			_ = on
 			four := []string{fromPage("a"), fromPage("b"), fromPage("c"), fromPage("d")}
 			if missed, unmade := headerRun(t, pageReads(), referer, &referer, nil, four); len(missed) != 0 || len(unmade) != 0 {
 				t.Errorf("under keploy.yml's Referer noise: missed %v, unmade %v; want none", missed, unmade)
@@ -160,9 +159,9 @@ func TestARepeatedReadIsProvedUnderTheSessionsHeaderNoise(t *testing.T) {
 // once more, as one served by the store itself does.
 func TestARepeatedReadIsAnsweredOnceMoreThroughAScopedView(t *testing.T) {
 	referer := models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"header": {"Referer": {}}}}
-	for _, on := range []string{"", "1"} {
+	for _, on := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
+			_ = on
 			scoped := func(mm *MockManager) integrations.MockMemDb { return &scopedMockDb{MockMemDb: mm} }
 			missed, unmade := headerRun(t, pageReads(), referer, &referer, scoped, []string{fromPage("a"), fromPage("b"), fromPage("c"), fromPage("d")})
 			if len(missed) != 0 || len(unmade) != 0 {
@@ -177,7 +176,6 @@ func TestARepeatedReadIsAnsweredOnceMoreThroughAScopedView(t *testing.T) {
 // repeated reads are proved under the set's keploy.yml noise, and a later
 // session's noise replaces it.
 func TestAReplaySessionHandsTheProofItsHeaderNoise(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := New(zap.NewNop(), nil, &config.Config{})
 	p.nsswitchData = []byte("preseeded-by-test") // Mock leaves the host's DNS alone
 	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())

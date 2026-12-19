@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -269,7 +268,6 @@ func TestAPoolExchangeTheGenericParserServesAnswersOnce(t *testing.T) {
 			name = "in a test"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			now := time.Now()
 			start := now.Add(time.Second)
 			perTest := func() map[string]string {

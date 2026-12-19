@@ -11,7 +11,6 @@ import (
 
 	httpParser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -23,9 +22,9 @@ import (
 // instead of returning 502.
 func TestHTTPDecodeOpenAtStopThroughRealMockManager(t *testing.T) {
 	for _, tier := range []string{"per-test", "session"} {
-		for _, proven := range []string{"0", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run(tier+"/proven="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
+				_ = proven
 				now := time.Now()
 				openMock := &models.Mock{
 					Version: models.GetVersion(),

@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/proxy/relay"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/bindaddr"
 )
 
@@ -212,56 +211,6 @@ func (p *Proxy) CountingLost() (<-chan struct{}, error) {
 		return p.countingLostCh, *e
 	}
 	return p.countingLostCh, nil
-}
-
-// dropCounting is, with the switch off, a counted proxy's answer to a
-// connection the kernel tied to none of the application's (a NAT between
-// them): it cannot be paired, and the application's connection it is the
-// proxy's side of will never settle. The proxy routes that connection by its
-// source port, as it always did, so the application's call goes on working;
-// every other connection still goes where its own pairing says (usesPairing).
-// The run is counted no more, and an agent that settles reads answers every
-// later read unread (CountingLost). The first such connection is said once,
-// a WARN where a read waits for the run's calls and an INFO otherwise; each
-// later one at DEBUG. It reports whether the connection is routed by its
-// source port (false for a proxy that was not counting).
-func (p *Proxy) dropCounting(conn net.Conn) bool {
-	// The count before the reason: the caller that drops it sets the reason
-	// first and clears the count after, so a count read as cleared here has
-	// its reason set by the time it is read below.
-	counted := p.countedFromStart.Load()
-	if p.countingLost.Load() != nil {
-		p.logger.Debug("keploy routes a connection to its proxy that the kernel could not tie to one of the application's by its source port",
-			zap.String("from", conn.RemoteAddr().String()))
-		return true
-	}
-	if !counted {
-		return false
-	}
-	// The reason first, and by one caller only: a connection that drops the
-	// count beside this one finds it set, and is routed too; and
-	// CountedFromStart (so usesPairing), which reads either, never sees
-	// neither.
-	err := fmt.Errorf("%w: keploy found a connection to its proxy, from %s, that the kernel could not tie to one of the application's (a NAT between them?), so it cannot attribute this run's calls to its tests", models.ErrProxyConnsUnsupported, conn.RemoteAddr())
-	if !p.countingLost.CompareAndSwap(nil, &err) {
-		return true
-	}
-	p.countedFromStart.Store(false)
-	if p.countingLostCh != nil {
-		close(p.countingLostCh)
-	}
-	if !p.holdsPairedBytes() {
-		// No read of this run's waits for its calls: nothing it learns
-		// depends on the count.
-		p.logger.Info("keploy found a connection to its proxy that the kernel could not tie to one of the application's (a NAT between them?): it routes each such connection by its source port, as before, and every other one by its own pairing",
-			zap.String("from", conn.RemoteAddr().String()),
-			zap.String("next_step", "keploy's proxy must see the application's own addresses: check for a NAT between the application and the agent"))
-		return true
-	}
-	p.logger.Warn("keploy found a NAT'd connection it cannot attribute: it routes each such connection by its source port, as before, and every other one by its own pairing, but every later read of a test's misses is unread, so no noise is learned for the test sets read after it",
-		zap.String("from", conn.RemoteAddr().String()),
-		zap.String("next_step", "keploy's proxy must see the application's own addresses: check for a NAT between the application and the agent"))
-	return true
 }
 
 func (p *Proxy) warnUncounted(err error) {
@@ -490,7 +439,7 @@ func pairKey(conn net.Conn) net.Conn {
 // source port. Which paired connections it holds for the bytes on them is
 // keepsConnections'.
 func (p *Proxy) usesPairing() bool {
-	return provenswitch.On() || p.CountedFromStart()
+	return true || p.CountedFromStart()
 }
 
 // holdsPairedBytes reports whether the proxy is one whose reads wait for the
@@ -499,7 +448,7 @@ func (p *Proxy) usesPairing() bool {
 // that settles reads (settleReads). Any other proxy uses the pairing only to
 // route.
 func (p *Proxy) holdsPairedBytes() bool {
-	return provenswitch.On() || p.settleReads
+	return true || p.settleReads
 }
 
 // pairedDest is where an accepted connection of the counted listener is

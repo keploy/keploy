@@ -14,7 +14,6 @@ import (
 	"github.com/docker/docker/api/types/events"
 	"github.com/docker/docker/errdefs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -187,7 +186,7 @@ type stackRun struct {
 // containers. The test's cleanup ends the up and the run.
 func startStackRun(t *testing.T, proven string, upReturns func(d *stackDaemon) bool, prep ...func(a *App)) *stackRun {
 	t.Helper()
-	t.Setenv(provenswitch.Env, proven)
+	_ = proven
 	log := stubDockerCLI(t, "", 0)
 	ends := filepath.Join(t.TempDir(), "up-ends")
 	t.Setenv("KEPLOY_STUB_UP_WAIT_FILE", ends)
@@ -263,7 +262,7 @@ func trailAt(trail []string, prefix string) int {
 // stops gracefully (its own shutdown, its coverage flush), and only then
 // takes the stack down (docker compose down), with the switch on and off.
 func TestACancelledComposeRunStopsTheAppBeforeTheDownInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
 			r := startStackRun(t, proven, nil)
 			r.cancel()
@@ -285,7 +284,7 @@ func TestACancelledComposeRunStopsTheAppBeforeTheDownInEveryMode(t *testing.T) {
 // keploy's agent in it, up: the set's end is read from the agent after the
 // stop. Taken down then, the read found no agent.
 func TestAnUpThatKeploysStopReturnedIsHeldUntilTheTeardownInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
 			r := startStackRun(t, proven, func(d *stackDaemon) bool { return !d.running(runAppName) })
 			if _, err := r.a.StopComposeApp(context.Background()); err != nil {
@@ -322,7 +321,7 @@ func TestAnUpThatKeploysStopReturnedIsHeldUntilTheTeardownInEveryMode(t *testing
 // up while keploy's agent runs), stops the project, and the run ends with
 // the app's exit code.
 func TestTheAppsOwnExitEndsAComposeRunWithItsCodeInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
 			r := startStackRun(t, proven, func(d *stackDaemon) bool { return !d.running(runAppName) && !d.running(runAgentName) })
 			stream := r.watchStream(t)
@@ -348,7 +347,7 @@ func TestTheAppsOwnExitEndsAComposeRunWithItsCodeInEveryMode(t *testing.T) {
 // (the app waited on the agent's health), and the run takes no retry of that
 // up. Left to compose's up, which runs without the flag, the run never ended.
 func TestAnExitBeforeTheAppStartedEndsAComposeRunWithItsCodeInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
 			t.Run("switch="+proven+"/"+string(mode), func(t *testing.T) {
 				t.Setenv("KEPLOY_STUB_UP_CODE", "1")
@@ -384,7 +383,7 @@ func TestAnExitBeforeTheAppStartedEndsAComposeRunWithItsCodeInEveryMode(t *testi
 // the run ends with the app's 3, not the code keploy's stop of the stack gave
 // the runner, in both modes.
 func TestTheAppsOwnExitUnderExitCodeFromKeepsItsCodeInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
 			r := startStackRun(t, proven, func(d *stackDaemon) bool {
 				return !d.running(runAppName) && !d.running(runAgentName) && !d.running("runner-1")
@@ -417,7 +416,7 @@ func TestTheAppsOwnExitUnderExitCodeFromKeepsItsCodeInEveryMode(t *testing.T) {
 // started the app again, the worker's own crash still halts and ends the run
 // with its code. In both modes.
 func TestAnExitWhileKeployHoldsTheAppStoppedIsKeploysOwnInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
 			core, logs := observer.New(zap.InfoLevel)
 			r := startStackRun(t, proven, func(d *stackDaemon) bool {
@@ -527,7 +526,7 @@ func runAgentDie(code string) events.Message {
 // setup's failure: ComposeDownOnSetupFailure) stops keploy's agent: its exit
 // in the down is keploy's own, not a halt, with the switch off and on.
 func TestTheAgentsExitInKeploysDownOfALiveRunIsNoHaltInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
 			t.Setenv("KEPLOY_STUB_DOWN_TENTHS", "30")
 			r := startStackRun(t, proven, nil)
@@ -559,7 +558,7 @@ func TestTheAgentsExitInKeploysDownOfALiveRunIsNoHaltInEveryMode(t *testing.T) {
 // replay's between sets) marked: each run starts with no stop of the agent
 // keploy's own.
 func TestARunTakesTheAgentsExitAfterAnEarlierRunsDownInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
 			r := startStackRun(t, proven, func(d *stackDaemon) bool { return !d.running(runAppName) && !d.running(runAgentName) },
 				func(a *App) { a.composeApp.agentStopping.Store(true) })
@@ -583,7 +582,7 @@ func TestARunTakesTheAgentsExitAfterAnEarlierRunsDownInEveryMode(t *testing.T) {
 // the flag; the run does not end on flaky's crash. Record and test, both
 // modes.
 func TestADependencysCrashBeforeTheAppStartedRetriesTheBringUpInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
 			t.Run("switch="+proven+"/"+string(mode), func(t *testing.T) {
 				t.Setenv("KEPLOY_STUB_UP_CODE", "1")

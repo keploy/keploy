@@ -12,13 +12,14 @@ source "$(dirname "${BASH_SOURCE[0]}")/../../go-retry.sh"
 #
 # The app stamps a server-side `created_at` on every document it indexes, so the
 # OUTGOING Elasticsearch request body (POST /documents/_doc) carries a volatile
-# field that drifts between a keploy recording and each replay. Five scenarios:
+# field that drifts between a keploy recording and each replay. Scenarios:
 #
-#   Phase A — control (flag off): replay writes NO noise.req.
-#   Phase B — detect+persist (--schema-noise-detection): the body.created_at
-#             drift is detected and persisted under noise.req on the ES mock.
-#   Phase C — strict (test.schemaNoiseStrict): a drift on a NON-noise field
-#             (content, induced by tampering the recorded mock) is rejected.
+#   Phase A — default proven learn (detect + persist, no flag required): the
+#             body.created_at drift is automatically learned and persisted on
+#             the ES mock (noise.req or clocks).
+#   Phase C — strict (exact-match / test.schemaNoiseStrict): a drift on a
+#             NON-noise field (content, induced by tampering the recorded mock)
+#             is rejected.
 #   Phase D — --remove-unused-mocks deletes nothing, and creates no
 #             mappings.yaml, after a request that got no answer (client
 #             timeout); a clean replay deletes exactly the one unused mock.
@@ -125,7 +126,7 @@ record_fresh() {
   fi
   sleep 6
   sudo kill -INT "$rec_pid" 2>/dev/null
-  for i in $(seq 1 25); do sudo kill -0 "$rec_pid" 2>/dev/null || break; sleep 1; done
+  for i in $(seq 1 60); do sudo kill -0 "$rec_pid" 2>/dev/null || break; sleep 1; done
   cleanup
   if [ -z "$(mock_file)" ]; then
     echo "  no mock recorded; record.log tail:"; tail -20 "$APP_DIR/record.log" | strip_ansi
@@ -148,13 +149,12 @@ checkout_passed() {  # post-documents testcase passed?
   grep -oE '"testcase id": "[^"]*document[^"]*".*"passed": "[^"]+"' "$1" \
     | strip_ansi | grep '"passed": "true"' >/dev/null
 }
-# Request-body schema noise is written under the unified `noise:` block as a
-# `req:` list of field paths (this replaced the legacy top-level `req_body_noise:`
-# map). A learned path therefore appears as a `- body.<path>` list item, which is
-# unique to noise.req: the HTTP spec's own `req:` is a mapping (no body-path list
-# items) and obfuscator value-regexes live under noise.value.
-mock_has_created_at_noise() { grep -qE '^[[:space:]]*-[[:space:]]+body\.created_at([[:space:]]|$)' "$(mock_file)" 2>/dev/null; }
-mock_has_any_noise()        { grep -qE '^[[:space:]]*-[[:space:]]+body\.' "$(mock_file)" 2>/dev/null; }
+# Request-body learned volatility is written under `noise.req:` (`- body.<path>`)
+# or, for clock/timestamp fields, under `clocks:` (`body.<path>:`).
+mock_has_created_at_noise() {
+  grep -qE '^[[:space:]]*-[[:space:]]+body\.created_at([[:space:]]|$)' "$(mock_file)" 2>/dev/null ||
+    grep -qE '^[[:space:]]*body\.created_at:' "$(mock_file)" 2>/dev/null
+}
 mock_count()                { grep -cE '^name:[[:space:]]' "$(mock_file)" 2>/dev/null; }
 
 # start_hanging_listener <dir>: a TCP listener on an ephemeral 127.0.0.1 port
@@ -217,40 +217,27 @@ point_test_at() {
 }
 
 # ---------------------------------------------------------------------------
-# Phase A — control
+# Phase A — default proven learn (detect + persist, no flag required)
 # ---------------------------------------------------------------------------
-step "Phase A — control (no --schema-noise-detection)"
+step "Phase A — default proven learn (detect + persist)"
 record_fresh
-mock_has_any_noise && fail "fresh recording already has noise.req" \
-                   || pass "fresh recording has no noise.req"
-replay "$APP_DIR/test_control.log" --remove-unused-mocks
-checkout_passed "$APP_DIR/test_control.log" && pass "replay passed with flag off" \
-                                            || fail "replay should pass with flag off"
-mock_has_any_noise && fail "flag off must NOT write noise.req" \
-                   || pass "flag off wrote no noise.req (inert when disabled)"
-
-# ---------------------------------------------------------------------------
-# Phase B — detect + persist
-# ---------------------------------------------------------------------------
-step "Phase B — detect + persist (--schema-noise-detection)"
-record_fresh
-replay "$APP_DIR/test_detect.log" --schema-noise-detection --remove-unused-mocks
-checkout_passed "$APP_DIR/test_detect.log" && pass "replay passed with detection on" \
-                                           || fail "replay should pass with detection on"
+replay "$APP_DIR/test_detect.log" --remove-unused-mocks
+checkout_passed "$APP_DIR/test_detect.log" && pass "replay passed with default proven learn" \
+                                           || fail "replay should pass with default proven learn"
 if mock_has_created_at_noise; then
-  pass "ES mock persisted noise.req: body.created_at"
-  grep -A3 '^noise:' "$(mock_file)" | sed 's/^/    /'
+  pass "ES mock persisted learned body.created_at"
+  grep -A3 -E '^(noise|clocks):' "$(mock_file)" | sed 's/^/    /'
 else
-  fail "expected noise.req: body.created_at in the ES mock"
+  fail "expected learned body.created_at (noise.req or clocks) in the ES mock"
   echo "  --- mocks.yaml ---"; cat "$(mock_file)" 2>/dev/null | sed 's/^/    /'
 fi
 
 # ---------------------------------------------------------------------------
 # Phase C — strict field-specificity
-# Reuses Phase B's noise-bearing mock. Only created_at drifts naturally (and it
-# is now noise), so to exercise rejection we tamper a NON-noise field (content)
+# Reuses Phase A's learned mock. Only created_at drifts naturally (and it is
+# now learned), so to exercise rejection we tamper a NON-noise field (content)
 # in the recorded ES request body: on replay the app re-sends "world", which
-# now differs from the mock -> strict matching must reject it.
+# now differs from the mock -> strict exact matching must reject it.
 # ---------------------------------------------------------------------------
 step "Phase C — strict matching (test.schemaNoiseStrict: true)"
 sed -i 's/"content":"world"/"content":"TAMPERED"/' "$(mock_file)"
@@ -261,12 +248,16 @@ appName: mux-elasticsearch
 test:
     schemaNoiseStrict: true
 EOF
-replay "$APP_DIR/test_strict.log" --schema-noise-detection --config-path "$STRICT_CFG" --debug
-if grep 'strict req-body match rejected mock' "$APP_DIR/test_strict.log" | grep 'body.content' >/dev/null; then
+replay "$APP_DIR/test_strict.log" --config-path "$STRICT_CFG" --debug
+latest_report="$(ls -1d "$SND_PATH"/reports/test-run-* 2>/dev/null | sort -t- -k3 -n | tail -n1)"
+if ! checkout_passed "$APP_DIR/test_strict.log" && {
+     grep 'strict req-body match rejected mock' "$APP_DIR/test_strict.log" | grep -q 'body\.content' ||
+     { grep -q 'unmatched_calls:' "$latest_report"/*-report.yaml 2>/dev/null && grep -q 'body\.content' "$latest_report"/*-report.yaml 2>/dev/null; }
+   }; then
   pass "strict matching rejected the mock on non-noise drift (body.content)"
 else
   fail "expected strict rejection on body.content"
-  grep -i 'strict\|reject\|drift' "$APP_DIR/test_strict.log" | strip_ansi | tail -10 | sed 's/^/    /'
+  grep -i 'strict\|reject\|drift\|body\.content\|unmatched' "$APP_DIR/test_strict.log" "$latest_report"/*-report.yaml 2>/dev/null | strip_ansi | tail -20 | sed 's/^/    /'
 fi
 
 # ---------------------------------------------------------------------------
@@ -515,9 +506,9 @@ fi
 #       every test must get the result a replay of the same set without them
 #       got, and the skip ERROR and the connection-failure WARN must name the
 #       mock file.
-#   F2: a --schema-noise-detection replay without the prune (the noise
-#       write-back). The learned noise must be written, so the file was
-#       rewritten, and the three must stay byte for byte.
+#   F2: a learn write-back replay without the prune. The learned field must be
+#       written, so the file was rewritten, and the three must stay byte for
+#       byte.
 # ---------------------------------------------------------------------------
 
 # append_undecodable <mocks.yaml> <dir> [plant]: appends the three documents,
@@ -632,20 +623,46 @@ else
   grep -E 'connection.failure|Acme-Queue|unknown type' "$f1_log" | sed 's/^/    /'
 fi
 
-step "Phase F2 — the noise write-back keeps the documents this keploy cannot decode"
+step "Phase F2 — the learn write-back keeps the documents this keploy cannot decode"
 export STAMP_CREATED_AT=1
 record_fresh
 mf="$(mock_file)"
+# Strip any learned noise/clocks written during record's post-record learn round
+# and remove recordedWith from mappings.yaml so replay runs the automatic learn
+# write-back (PersistLearned) over mocks.yaml with the 3 undecodable docs present.
+sudo python3 - "$mf" "$(dirname "$mf")/mappings.yaml" <<'PY'
+import os, sys
+mf, mp = sys.argv[1], sys.argv[2]
+out, skip = [], False
+for line in open(mf).read().splitlines(keepends=True):
+    if line.strip() == "---":
+        skip = False
+        out.append(line)
+        continue
+    if not line.startswith((" ", "\t")):
+        skip = line.startswith(("noise:", "clocks:"))
+    if not skip:
+        out.append(line)
+open(mf, "w").write("".join(out))
+if os.path.exists(mp):
+    mout, mskip = [], False
+    for line in open(mp).read().splitlines(keepends=True):
+        if not line.startswith((" ", "\t")):
+            mskip = line.startswith("recordedWith:")
+        if not mskip:
+            mout.append(line)
+    open(mp, "w").write("".join(mout))
+PY
 append_undecodable "$mf" "$APP_DIR/undecodable-f2"
-replay "$APP_DIR/test_undecodable_noise.log" --schema-noise-detection
+replay "$APP_DIR/test_undecodable_noise.log"
 if ! checkout_passed "$APP_DIR/test_undecodable_noise.log"; then
   fail "precondition: want the replay to pass with the documents appended"
-elif ! sudo grep -qE '^[[:space:]]*-[[:space:]]+body\.created_at([[:space:]]|$)' "$mf"; then
-  fail "precondition: the noise write-back did not write body.created_at, so it did not rewrite the file"
+elif ! mock_has_created_at_noise; then
+  fail "precondition: the learn write-back did not write body.created_at, so it did not rewrite the file"
 elif ! why=$(kept_verbatim "$mf" "$APP_DIR/undecodable-f2"); then
-  fail "the noise write-back dropped documents this keploy cannot decode: $why"
+  fail "the learn write-back dropped documents this keploy cannot decode: $why"
 else
-  pass "the noise write-back wrote body.created_at and kept all three documents byte for byte"
+  pass "the learn write-back wrote body.created_at and kept all three documents byte for byte"
 fi
 
 # ---------------------------------------------------------------------------

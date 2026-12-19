@@ -15,7 +15,6 @@ import (
 	httpMatcher "go.keploy.io/server/v3/pkg/matcher/http"
 	"go.keploy.io/server/v3/pkg/models"
 	agenthttp "go.keploy.io/server/v3/pkg/platform/http"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -40,9 +39,9 @@ func TestOpeningExcusedAbsentHeaderNamesForwardedInBothModes(t *testing.T) {
 	models.RegisterAbsentHeaderNamePolicy(func(name string, _ []string) bool {
 		return !models.IsProtectedHeader(name) && name != "x-access-key"
 	})
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			hooks := &excusedNamesProviderHooks{names: []string{"x-apm-span", "x-vendor-trace"}}
 			instr := &recordingAckInstr{ack: pkg.FilterAck{AbsentPropagatedApplied: true, AbsentHeaderNames: true}}
 			r := &Replayer{
@@ -339,9 +338,9 @@ func (s stubTolerateOpeningHook) AbsentAgentHeaders(_ string, _ *models.TestCase
 func TestOpeningAbsentHeaders_TolerateAbsentHeaderKeys_ThreadingAndAck(t *testing.T) {
 	tc := &models.TestCase{Name: "test-1", Kind: models.HTTP}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			// Default CLI (no provider): TolerateAbsentHeaderKeys is always false.
 			rDefault := &Replayer{logger: zap.NewNop(), config: config.New()}

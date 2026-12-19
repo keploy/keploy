@@ -49,7 +49,7 @@ func TestWaitForAppReady_ProbeAddrGate_DeadAddrWaitsUntilTheAppExits(t *testing.
 	cfg := &config.Config{}
 	cfg.Test.Delay = 0
 	cfg.Test.AppReadyProbeAddr = addr
-	cfg.Test.HealthPollTimeout = 200 * time.Millisecond // no ceiling on the accept
+	setTestHealthPollTimeout(t, 200*time.Millisecond) // no ceiling on the accept
 
 	// The app's exit cancels its run's context: only that ends the wait.
 	ctx, cancel := context.WithTimeout(pkg.EndsWithApp(context.Background()), 1500*time.Millisecond)
@@ -71,7 +71,7 @@ func TestWaitForAppReady_ProbeAddrGate_CtxCancel(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Test.Delay = 0
 	cfg.Test.AppReadyProbeAddr = addr
-	cfg.Test.HealthPollTimeout = 30 * time.Second
+	setTestHealthPollTimeout(t, 30*time.Second)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
@@ -142,7 +142,7 @@ func TestWaitForAppReady_ProbeAddrGate_IsTheOnlyAddressGate(t *testing.T) {
 	cfg.Test.Delay = 0
 	cfg.Test.AppReadyProbeAddr = ln.Addr().String()
 	// The HTTP check after the accept is the user's bound; keep it short.
-	cfg.Test.HealthPollTimeout = 300 * time.Millisecond
+	setTestHealthPollTimeout(t, 300*time.Millisecond)
 	host, port, _ := net.SplitHostPort(testnet.RefusedAddr(t, "tcp"))
 	probe := httpProbeTarget{scheme: "http", host: host, port: port, ok: true}
 

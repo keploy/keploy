@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -46,7 +45,6 @@ func (c composeElsewhereInstr) ComposeAgentOutcome() (models.MockOutcome, error)
 // that read only what was consumed would write the timer's recording with
 // nothing learned, every row of the learning still green.
 func TestARoundsEndWritesWhatCallsInOtherWindowsTaughtFromTheAgent(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	minute := models.ClockOffset{Min: -time.Minute, Max: -time.Minute, Res: time.Millisecond}
 	learned := []models.MockState{{
 		Name:     "mock-9",

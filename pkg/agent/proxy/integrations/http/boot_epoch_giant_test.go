@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,7 +14,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -75,9 +73,9 @@ func TestStartupBootEpoch_GiantCohortPrefersLatestBoot(t *testing.T) {
 	boot1.Spec.HTTPReq.Body = `{"target":"bootstrap"}`
 	pool = append(pool, boot1)
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
 			if err != nil {
 				t.Fatalf("NewDiskMocksWithBudget: %v", err)
@@ -199,9 +197,9 @@ func TestStartupBootEpoch_GiantCohortSingleBootFastPathStopsAtFirstChunk(t *test
 		))
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
 			if err != nil {
 				t.Fatal(err)
@@ -260,152 +258,6 @@ func TestStartupBootEpoch_GiantCohortSingleBootFastPathStopsAtFirstChunk(t *test
 			}
 		})
 	}
-}
-
-// TestStartupBootEpoch_GiantMultiBootTieKeepsFirstAndLaxCursorExcludesBoot0
-// verifies two multi-boot giant-cohort invariants:
-//  1. When chunk 1 and chunk 2 contain equal-epoch (boot 1) candidates while
-//     maxBootEpoch=2 forces scanning past chunk 1, betterStartupBootCandidate
-//     keeps the earlier chunk-1 fit on ties (never replacing with chunk 2).
-//  2. Under KEPLOY_PROVEN="" with a stateful CursorSaturate call inside a giant
-//     off-heap cohort, resolveGiantLaxCursor excludes boot 0's 500 and advances
-//     through boot 1's 200 and post-cutoff session recordings.
-func TestStartupBootEpoch_GiantMultiBootTieKeepsFirstAndLaxCursorExcludesBoot0(t *testing.T) {
-	base := time.Date(2026, 12, 9, 11, 35, 0, 0, time.UTC)
-	gb := base.Add(time.Minute)
-	cutoff := gb.Add(10 * time.Second)
-	hdrs := http.Header{
-		"Host":         {"config-service.internal"},
-		"Accept":       {"application/json"},
-		"Content-Type": {"application/json"},
-	}
-	ctx := context.Background()
-
-	t.Run("tie_keeps_first_fit", func(t *testing.T) {
-		for _, proven := range []string{"", "1"} {
-			t.Run("proven="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
-				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = disk.Close() })
-				disk.SetIndexBudget(8 << 20)
-				disk.SetSortByReqTime()
-				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
-
-				for i := 0; i < 4400; i++ {
-					m := makeGiantPollMock(
-						fmt.Sprintf("pad-%05d", i), "POST", "http://config-service.internal/v1/tie",
-						200, fmt.Sprintf(`{"n":%d}`, i), fmt.Sprintf(`{"q":"pad-%d"}`, i),
-						gb.Add(time.Duration(i)*time.Millisecond+time.Microsecond),
-					)
-					if i == 4399 {
-						// Unrelated endpoint/body with epoch 2 raises maxBootEpoch=2 so
-						// matching /v1/tie with boot-1 candidates scans chunk 2 as well.
-						m.Spec.Metadata[models.BootEpochMetadataKey] = "2"
-					}
-					if err := disk.Add(m); err != nil {
-						t.Fatal(err)
-					}
-				}
-				firstBoot1 := makeGiantPollMock("tie-boot1-first", "POST", "http://config-service.internal/v1/tie", 200, `{"v":"first"}`, `{"q":"tie"}`, gb.Add(100*time.Millisecond))
-				firstBoot1.Spec.Metadata[models.BootEpochMetadataKey] = "1"
-				secondBoot1 := makeGiantPollMock("tie-boot1-second", "POST", "http://config-service.internal/v1/tie", 200, `{"v":"second"}`, `{"q":"tie"}`, gb.Add(3000*time.Millisecond))
-				secondBoot1.Spec.Metadata[models.BootEpochMetadataKey] = "1"
-				if err := disk.Add(firstBoot1); err != nil {
-					t.Fatal(err)
-				}
-				if err := disk.Add(secondBoot1); err != nil {
-					t.Fatal(err)
-				}
-				disk.Finalize()
-
-				win, err := proxy.NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
-				if err != nil {
-					t.Fatal(err)
-				}
-				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-				t.Cleanup(mm.Close)
-				mm.SetUnfilteredWindow(win)
-				mm.SeedStartupCutoff(cutoff)
-				mm.SetMocksWithWindow(nil, nil, models.BaseTime, cutoff.Add(time.Hour))
-
-				ok, got, _, _, mErr := httpparser.MatchForWindowTest(ctx, "POST", "http://config-service.internal/v1/tie", hdrs, []byte(`{"q":"tie"}`), mm, mm, nil, true, true)
-				if mErr != nil || !ok || got == nil {
-					t.Fatalf("tie match failed: ok=%v got=%v err=%v", ok, got, mErr)
-				}
-				if got.Name != "tie-boot1-first" {
-					t.Fatalf("equal-epoch giant tie got %s, want tie-boot1-first", got.Name)
-				}
-			})
-		}
-	})
-
-	t.Run("giant_lax_cursor_multiboot", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		mk := func(name string, status int, body string, epoch int, ts time.Time) *models.Mock {
-			m := makeGiantPollMock(name, "POST", "http://config-service.internal/v1/poll", status, body, `{"q":"boot"}`, ts)
-			m.Spec.Metadata[models.BootEpochMetadataKey] = strconv.Itoa(epoch)
-			m.TestModeInfo.Consume = models.ConsumeCursorSaturate
-			return m
-		}
-		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = disk.Close() })
-		disk.SetIndexBudget(8 << 20)
-		disk.SetSortByReqTime()
-		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
-		for i := 0; i < 4300; i++ {
-			if err := disk.Add(makeGiantPollMock(
-				fmt.Sprintf("pad-%05d", i), "POST", "http://config-service.internal/v1/poll",
-				200, fmt.Sprintf(`{"n":%d}`, i), fmt.Sprintf(`{"q":"pad-%d"}`, i),
-				gb.Add(time.Duration(i)*time.Millisecond+time.Microsecond),
-			)); err != nil {
-				t.Fatal(err)
-			}
-		}
-		for _, m := range []*models.Mock{
-			mk("boot0-500", 500, `{"err":"boot0"}`, 0, gb.Add(1*time.Second)),
-			mk("boot1-200", 200, `{"ok":"boot1"}`, 1, gb.Add(5*time.Second)),
-			mk("post-s1", 200, `{"ok":"s1"}`, 1, cutoff.Add(2*time.Second)),
-			mk("post-s2", 200, `{"ok":"s2"}`, 1, cutoff.Add(4*time.Second)),
-		} {
-			if err := disk.Add(m); err != nil {
-				t.Fatal(err)
-			}
-		}
-		disk.Finalize()
-
-		win, err := proxy.NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
-		if err != nil {
-			t.Fatal(err)
-		}
-		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-		t.Cleanup(mm.Close)
-		mm.SetUnfilteredWindow(win)
-		mm.SeedStartupCutoff(cutoff)
-		mm.SetMocksWithWindow(nil, nil, models.BaseTime, cutoff.Add(time.Hour))
-
-		call := func() string {
-			ok, got, _, _, mErr := httpparser.MatchForWindowTest(ctx, "POST", "http://config-service.internal/v1/poll", hdrs, []byte(`{"q":"boot"}`), mm, mm, nil, true, true)
-			if mErr != nil || !ok || got == nil {
-				t.Fatalf("giant lax cursor call failed: ok=%v got=%v err=%v", ok, got, mErr)
-			}
-			return got.Name
-		}
-		wantSeq := []string{"boot1-200", "post-s1", "post-s2", "post-s2"}
-		gotSeq := []string{call(), call()}
-		mm.SetMocksWithWindow(nil, nil, cutoff, cutoff.Add(time.Hour))
-		gotSeq = append(gotSeq, call(), call())
-		for i, want := range wantSeq {
-			if gotSeq[i] != want {
-				t.Fatalf("giant lax cursor call %d got %q, want %q (full seq=%v)", i+1, gotSeq[i], want, gotSeq)
-			}
-		}
-	})
 }
 
 // TestStartupBootEpoch_GiantCohortIgnoresPostCutoffAndUnrelatedEpochs verifies
@@ -507,9 +359,9 @@ func TestStartupBootEpoch_GiantCohortIgnoresPostCutoffAndUnrelatedEpochs(t *test
 	}
 
 	for _, sc := range scenarios {
-		for _, proven := range []string{"", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run(fmt.Sprintf("%s/proven=%s", sc.name, proven), func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
+				_ = proven
 				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
 				if err != nil {
 					t.Fatal(err)
@@ -593,9 +445,9 @@ func TestStartupBootEpoch_GiantMultiBootEarlyStopAndCorrelationFastPath(t *testi
 	ctx := context.Background()
 
 	t.Run("multiboot_early_stop_at_max_epoch", func(t *testing.T) {
-		for _, proven := range []string{"", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run("proven="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
+				_ = proven
 				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
 				if err != nil {
 					t.Fatal(err)
@@ -660,63 +512,7 @@ func TestStartupBootEpoch_GiantMultiBootEarlyStopAndCorrelationFastPath(t *testi
 		}
 	})
 
-	t.Run("single_boot_tier2_fast_path_preserves_later_correlation", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = disk.Close() })
-		disk.SetIndexBudget(8 << 20)
-		disk.SetSortByReqTime()
-		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
-
-		for i := 0; i < 4400; i++ {
-			m := makeGiantPollMock(
-				fmt.Sprintf("corr-pad-%05d", i), "POST", "http://config-service.internal/v1/corr",
-				200, fmt.Sprintf(`{"n":%d}`, i), fmt.Sprintf(`{"pad":%d}`, i),
-				gb.Add(time.Duration(i)*time.Millisecond+time.Microsecond),
-			)
-			if err := disk.Add(m); err != nil {
-				t.Fatal(err)
-			}
-		}
-		// Chunk 1: non-correlated sameCallBodies candidate (different nonce, excused as noise).
-		tier2 := makeGiantPollMock("corr-tier2-chunk1", "POST", "http://config-service.internal/v1/corr", 200, `{"winner":"tier2"}`, `{"kind":"order","nonce":"rec-1","status":"same"}`, gb.Add(100*time.Millisecond))
-		tier2.Spec.ReqBodyNoise = map[string][]string{"body.nonce": nil}
-		if err := disk.Add(tier2); err != nil {
-			t.Fatal(err)
-		}
-		// Chunk 2: Tier-1 correlated candidate on body.nonce.
-		tier1 := makeGiantPollMock("corr-tier1-chunk2", "POST", "http://config-service.internal/v1/corr", 200, `{"winner":"tier1","nonce":"rec-2"}`, `{"kind":"order","nonce":"rec-2","status":"same"}`, gb.Add(3000*time.Millisecond))
-		tier1.Spec.Correlations = []models.FieldCorrelation{{RequestPath: "body.nonce", ResponsePaths: []string{"body.nonce"}}}
-		if err := disk.Add(tier1); err != nil {
-			t.Fatal(err)
-		}
-		disk.Finalize()
-
-		win, err := proxy.NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
-		if err != nil {
-			t.Fatal(err)
-		}
-		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-		t.Cleanup(mm.Close)
-		mm.SetUnfilteredWindow(win)
-		mm.SeedStartupCutoff(cutoff)
-		mm.SetMocksWithWindow(nil, nil, models.BaseTime, cutoff.Add(time.Hour))
-
-		liveBody := []byte(`{"kind":"order","nonce":"live-99","status":"same"}`)
-		ok, got, _, _, mErr := httpparser.MatchWithCorrelationForWindowTest(ctx, "POST", "http://config-service.internal/v1/corr", hdrs, liveBody, mm, mm, nil, true, true)
-		if mErr != nil || !ok || got == nil {
-			t.Fatalf("correlation giant match failed: ok=%v got=%v err=%v", ok, got, mErr)
-		}
-		if got.Name != "corr-tier1-chunk2" {
-			t.Fatalf("correlation giant match got %s, want corr-tier1-chunk2 (Tier-1 correlation in chunk 2 must beat Tier-2 in chunk 1)", got.Name)
-		}
-	})
-
 	t.Run("unkeyed_config_http_epoch_forces_scan_in_strict", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
 		if err != nil {
 			t.Fatal(err)

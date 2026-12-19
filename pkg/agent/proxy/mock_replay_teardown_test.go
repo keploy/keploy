@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -168,7 +167,6 @@ func TestUnderMockReplayTheRecordedWindowsKeepEachTestProcessesTeardown(t *testi
 func TestUnderMockReplayTheTeardownBoundReadsTheRecordingOnDisk(t *testing.T) {
 	// The store notes protocol-phase recordings under the proven switch,
 	// keploy mock replay's.
-	t.Setenv(provenswitch.Env, "1")
 	early := exactMongo("owned-early", 100*time.Millisecond, models.LifetimePerTest)
 	boot := exactMongo("boot", 200*time.Millisecond, models.LifetimePerTest)
 	owned := exactMongo("owned", time.Second, models.LifetimePerTest)
@@ -275,7 +273,6 @@ func onDisk(t *testing.T, ms ...*models.Mock) *DiskMocks {
 // teardown, recorded before b's tests, is a's, and b's is b's; neither is
 // the other's.
 func TestUnderMockReplayEachProcessesTeardownIsBoundedByItsOwnTestsOnDisk(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	aBoot := exactMongo("a-boot", 100*time.Millisecond, models.LifetimePerTest)
 	a1 := exactMongo("a1", time.Second, models.LifetimePerTest)
 	aEnd := exactMongo("a-end", 2*time.Second, models.LifetimePerTest)
@@ -309,7 +306,6 @@ func TestUnderMockReplayEachProcessesTeardownIsBoundedByItsOwnTestsOnDisk(t *tes
 // one sent before a poll placed at its answer was answered. Read from the
 // store on disk and from the trees alike.
 func TestUnderMockReplayTheTeardownIsAfterTheTestsLastPlaceOnDisk(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t.Cleanup(models.RegisterAnswerPlaced(models.Mongo, func(m *models.Mock) bool { return m.Name == "poll" }))
 	before := exactMongo("before", 500*time.Millisecond, models.LifetimePerTest)
 	owned := exactMongo("owned", time.Second, models.LifetimePerTest)
@@ -373,7 +369,6 @@ func onClock(clock string, mks ...*models.Mock) {
 // clock still bounds every one (an untrusted time fails closed), and a pool
 // call on no clock is still bounded by every recording.
 func TestUnderMockReplayAnOlderRunsTeardownIsBoundedByItsOwnClock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const s, l = "proxy:5555", "proxy:1111"
 	sBoot := exactMongo("s-boot", 100*time.Millisecond, models.LifetimePerTest)
 	s1 := exactMongo("s1", time.Second, models.LifetimePerTest)
@@ -492,7 +487,6 @@ func TestUnderMockReplayAnOlderRunsTeardownIsBoundedByItsOwnClock(t *testing.T) 
 // only a test whose recordings are on no clock lists, still bounds every
 // clock (fail closed), and one that tests of two runs list bounds both.
 func TestUnderMockReplayATestsRecordingOnNoClockBoundsOnlyItsRunsClock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const s, l = "proxy:5555", "proxy:1111"
 	sBoot := exactMongo("s-boot", 100*time.Millisecond, models.LifetimePerTest)
 	s1 := exactMongo("s1", time.Second, models.LifetimePerTest)
@@ -657,7 +651,6 @@ func TestUnderMockReplayATestsRecordingOnNoClockBoundsOnlyItsRunsClock(t *testin
 // same with the clocks read as without them, every recording of the set
 // bounding every pool call, as before the bound was per clock.
 func TestUnderMockReplayOneRunsTeardownIsTheSameWithItsClock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	mks := func() []*models.Mock {
 		return []*models.Mock{
 			exactMongo("boot", 100*time.Millisecond, models.LifetimePerTest),
@@ -709,7 +702,6 @@ func TestUnderMockReplayOneRunsTeardownIsTheSameWithItsClock(t *testing.T) {
 // pool call, the application's boot among them, read as the teardown, while
 // the trees told none.
 func TestUnderMockReplayARecordingWithNoPlaceBoundsNoTeardown(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	boot := exactMongo("boot", 100*time.Millisecond, models.LifetimePerTest)
 	end := exactMongo("end", 3*time.Second, models.LifetimePerTest)
 	unplaced := exactMongo("unplaced", time.Second, models.LifetimePerTest)
@@ -755,7 +747,6 @@ func TestUnderMockReplayARecordingWithNoPlaceBoundsNoTeardown(t *testing.T) {
 // Bounded by the late answer instead, it was no teardown, the call missed
 // outside every test, and the record failed with every test passing.
 func TestUnderMockReplayAnAnswerStampedAfterTheNextCallKeepsTheTeardown(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	at := func(nsec int) time.Time { return time.Date(2026, 11, 2, 21, 56, 15, nsec, time.UTC) }
 	boot := exactMongo("boot", 0, models.LifetimePerTest)
 	boot.Spec.ReqTimestampMock, boot.Spec.ResTimestampMock = at(300000000), at(301000000)

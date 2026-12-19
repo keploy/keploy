@@ -17,7 +17,6 @@ import (
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -308,7 +307,6 @@ func (o outcomeInstr) GetMockErrors(context.Context) ([]models.UnmatchedCall, er
 // the round did not complete (learnErr), so no test passes on what it did not
 // keep.
 func TestARoundsEndKeepsWhatWasLearnedOnlyFromAClientTestsReader(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	consumed := []models.MockState{{Name: "mock-1", ReqBodyNoise: map[string][]string{"body.ts": {}}}}
 	for _, reads := range []bool{true, false} {
 		t.Run(map[bool]string{true: "an agent that reads client tests", false: "an agent that does not"}[reads], func(t *testing.T) {
@@ -428,7 +426,6 @@ func TestAComposeReplayIsJudgedOnlyOnAnAccountTheAgentSettled(t *testing.T) {
 		wantConsumed int
 		wantSettle   string
 	}{
-		{"off, unsettled", false, models.MockOutcome{Consumed: served}, nil, 1, ""},
 		{"settled", true, models.MockOutcome{Consumed: served, Settled: true}, nil, 1, ""},
 		{"hook failed", true, models.MockOutcome{Consumed: served, SettleError: "keploy could not write the row of a program off the run's clock"}, nil, -1,
 			"keploy's agent did not finish checking the run's tests as it stopped: keploy could not write the row of a program off the run's clock"},
@@ -441,7 +438,7 @@ func TestAComposeReplayIsJudgedOnlyOnAnAccountTheAgentSettled(t *testing.T) {
 			if c.proven {
 				sw = "1"
 			}
-			t.Setenv(provenswitch.Env, sw)
+			_ = sw
 			var calls []string
 			cfg := &config.Config{CommandType: string(utils.DockerCompose)}
 			cfg.Mock.Name = "s"
@@ -481,7 +478,6 @@ func TestTheReplaysEndSettlesTheAgentBeforeItReadsTheOutcome(t *testing.T) {
 		err    error
 		want   []string
 	}{
-		{false, nil, []string{"GetConsumedMocks"}},
 		{true, nil, []string{"AfterTestRun s", "GetConsumedMocks"}},
 		{true, errors.New("agent gone"), []string{"AfterTestRun s"}},
 	} {
@@ -490,7 +486,7 @@ func TestTheReplaysEndSettlesTheAgentBeforeItReadsTheOutcome(t *testing.T) {
 			if c.proven {
 				sw = "1"
 			}
-			t.Setenv(provenswitch.Env, sw)
+			_ = sw
 			var calls []string
 			cfg := &config.Config{}
 			cfg.Mock.Name = "s"
@@ -537,13 +533,10 @@ func TestMockReplayHandsTheAgentTheTestsItLearnsOnto(t *testing.T) {
 		{"learning onto no test", true, true, map[string]bool{}, map[string]bool{}, true},
 		{"learning onto every test", true, true, nil, nil, true},
 		{"not learning", true, false, map[string]bool{"o::TestA": true}, nil, false},
-		{"without the switch", false, true, map[string]bool{"o::TestA": true}, nil, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if c.sw {
 				provenOn(t)
-			} else {
-				t.Setenv(provenswitch.Env, "")
 			}
 			instr := &outgoingInstr{runnerInstr: newRunnerInstr(t)}
 			repo := t.TempDir()
@@ -609,7 +602,6 @@ func (s *mergingStore) PersistLearned(_ context.Context, _ string, states map[st
 // consumed keeps what that pairing learned alone: what another
 // window taught it is voided, and the record says which evidence won.
 func TestKeployMockWritesWhatACallInAnotherWindowTaughtOntoTheRecording(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	minute := models.ClockOffset{Min: -time.Minute, Max: -time.Minute, Res: time.Millisecond}
 	consumed := []models.MockState{{Name: "mock-1", ReqBodyNoise: map[string][]string{"body.ts": {}}, Clocks: map[string]models.ClockOffset{"lease_at": minute}}}
 	began := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
@@ -728,7 +720,6 @@ func TestKeployMockWritesWhatACallInAnotherWindowTaughtOntoTheRecording(t *testi
 // said as one: every clock read either taught, with both windows. None of
 // it is said as the set's start-up and pool's.
 func TestKeployMockSaysEveryTeachingOfARecordingAcrossWindows(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	minute := models.ClockOffset{Min: -time.Minute, Max: -time.Minute, Res: time.Millisecond}
 	began := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
 	elsewhere := []models.MockState{
@@ -754,7 +745,6 @@ func TestKeployMockSaysEveryTeachingOfARecordingAcrossWindows(t *testing.T) {
 // pool's (unknownBesideTests) and so names no worker scope. The receipt names
 // no owner test for it either.
 func TestKeployMockSaysARecordingNoTestOwnsAsTheSetsStartUpAndPools(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	minute := models.ClockOffset{Min: -time.Minute, Max: -time.Minute, Res: time.Millisecond}
 	inA := []models.TeachingWindow{{Test: "o::A", At: time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)}}
 	mp := &models.Mapping{

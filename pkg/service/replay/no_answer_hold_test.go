@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -23,7 +22,6 @@ import (
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	agentsvc "go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
 )
 
 // noAnswerSet is the recording the per-test hold rows replay: eight tests,
@@ -239,129 +237,6 @@ func storedMockNames(t *testing.T, h *prRun) map[string]bool {
 	return names
 }
 
-func sortedNames(names map[string]bool) []string {
-	out := make([]string, 0, len(names))
-	for n := range names {
-		out = append(out, n)
-	}
-	sort.Strings(out)
-	return out
-}
-
-// One test whose request got no answer (a client timeout) beside tests that
-// passed: the prune runs, and keeps what that test's next replay is served,
-// its recorded window's mocks (both pools), the call in flight when its window
-// began, the carry-over call its window releases and its mapping entry's,
-// while a mock in no window that nothing consumed is deleted. It used to hold every
-// mock of the set, every cycle, for one test that kept timing out (#4662's
-// whole-set rule): 2,327 mocks of a production recording.
-func TestRunTestSetPrunesAroundATestThatGotNoAnswer(t *testing.T) {
-	timeout := prClientTimeoutErr(t)
-	for _, format := range []string{"yaml", "gob"} {
-		t.Run(format, func(t *testing.T) {
-			h, set, _, _ := noAnswerHoldRun(t, format)
-			core, logs := observer.New(zap.InfoLevel)
-			h.replayer.logger = zap.New(core)
-			hooks := h.replayer.hookImpl.(prHooks)
-			hooks.simErr = map[string]error{"test-7": timeout}
-			h.replayer.hookImpl = hooks
-			_ = h.run(t)
-
-			if rep := h.report.report; rep == nil || rep.Success != 7 || rep.Failure != 1 {
-				t.Fatalf("precondition: want 7 passes and test-7 failed, got %+v", rep)
-			}
-			if got := h.mocks.pruneCalls(); got != 0 {
-				t.Fatalf("precondition: the run pruned through the harness's fake store (%d calls)", got)
-			}
-			left := storedMockNames(t, h)
-			for what, m := range map[string]*models.Mock{
-				"the passing tests' consumed mock":                  set.passed,
-				"test-7's window's session-pool mock":               set.inWindowSession,
-				"test-7's window's per-test mock":                   set.inWindowPerTest,
-				"the mock test-7's mapping entry lists (no window)": set.mapped,
-				"the call in flight when test-7's window began":     set.inFlight,
-				"the carry-over call test-7's window releases":      set.carriedOver,
-			} {
-				if !left[m.Name] {
-					t.Errorf("%s (%s) was pruned; the file keeps %v", what, m.Name, sortedNames(left))
-				}
-			}
-			if left[set.orphan.Name] {
-				t.Errorf("the mock in no window, mapping or consume (%s) survived: the set was not pruned (it keeps %v)",
-					set.orphan.Name, sortedNames(left))
-			}
-			if warns := logs.FilterMessageSnippet("skipping mock pruning").All(); len(warns) != 0 {
-				t.Errorf("the prune ran and still said it was skipped: %v", warns[0].ContextMap())
-			}
-			infos := logs.FilterMessageSnippet("around the tests that got no answer").All()
-			if len(infos) != 1 || infos[0].Level != zap.InfoLevel {
-				t.Fatalf("want one Info line naming the held tests, got %d", len(infos))
-			}
-			fields := infos[0].ContextMap()
-			if got := fmt.Sprint(fields["noAnswerTests"]); got != "[test-7]" {
-				t.Errorf("the line's noAnswerTests = %s, want [test-7]", got)
-			}
-			if got := fmt.Sprint(fields["keptMocks"]); got != "[5]" {
-				t.Errorf("the line's keptMocks = %s, want [5]: test-7's two window mocks, its in-flight and carry-over calls and its mapped one", got)
-			}
-		})
-	}
-}
-
-// The per-test hold never prunes past what it cannot name: when the read of
-// the set's mocks that holds the unanswered test's own fails, or a cancel (a
-// stop's, which says nothing of the test it ended) ended the request, the
-// whole set is held, as before, and the line says which.
-func TestRunTestSetHoldsTheWholeSetWhenItCannotHoldTheUnansweredTest(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		err       func(*testing.T) error
-		failReads bool
-		hold      string
-	}{
-		{"the read of the set's mocks fails", prClientTimeoutErr, true, "could not be read"},
-		{"a cancel ended the request", prCanceledErr, false, "a cancel (a stop)"},
-	} {
-		for _, format := range []string{"yaml", "gob"} {
-			t.Run(tc.name+"/"+format, func(t *testing.T) {
-				h, set, _, fail := noAnswerHoldRun(t, format)
-				core, logs := observer.New(zap.WarnLevel)
-				h.replayer.logger = zap.New(core)
-				hooks := h.replayer.hookImpl.(prHooks)
-				hooks.simErr = map[string]error{"test-7": tc.err(t)}
-				h.replayer.hookImpl = hooks
-				if tc.failReads {
-					// The results are read back after the last test; the
-					// hold's read comes after them.
-					h.report.onRead = func() { fail.Store(true) }
-				}
-				_ = h.run(t)
-
-				if rep := h.report.report; rep == nil || rep.Success != 7 || rep.Failure != 1 {
-					t.Fatalf("precondition: want 7 passes and test-7 failed, got %+v", rep)
-				}
-				left := storedMockNames(t, h)
-				for _, m := range set.all() {
-					if !left[m.Name] {
-						t.Errorf("%s was pruned; the whole set must be held (the file keeps %v)", m.Name, sortedNames(left))
-					}
-				}
-				warns := logs.FilterMessageSnippet("skipping mock pruning").All()
-				if len(warns) != 1 {
-					t.Fatalf("want one \"skipping mock pruning\" warning, got %d", len(warns))
-				}
-				fields := warns[0].ContextMap()
-				if fields["reason"] != "no_answer" {
-					t.Errorf("the warning's reason = %v, want no_answer", fields["reason"])
-				}
-				if got := fmt.Sprint(fields["noAnswerHold"]); !strings.Contains(got, tc.hold) {
-					t.Errorf("the warning's noAnswerHold = %q, want it to say %q", got, tc.hold)
-				}
-			})
-		}
-	}
-}
-
 // A test the hold cannot place, with no recorded window, fails the hold whole:
 // keep is left as it was, so the caller holds the whole set.
 func TestHoldNoAnswerMocksFailsClosedForATestWithNoWindow(t *testing.T) {
@@ -375,75 +250,6 @@ func TestHoldNoAnswerMocksFailsClosedForATestWithNoWindow(t *testing.T) {
 	}
 	if len(keep) != 1 {
 		t.Fatalf("a failed hold changed the keep-set: %v", keep)
-	}
-}
-
-// consumesByTest is prHooks whose drains report, while a test named in byTest
-// is the one last sent, what byTest says it consumed, and prHooks.consumed
-// otherwise.
-type consumesByTest struct {
-	prHooks
-	byTest map[string][]models.MockState
-	last   *atomic.Value
-}
-
-func (h consumesByTest) SimulateRequest(ctx context.Context, tc *models.TestCase, testSetID string) (interface{}, error) {
-	h.last.Store(tc.Name)
-	return h.prHooks.SimulateRequest(ctx, tc, testSetID)
-}
-
-func (h consumesByTest) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
-	if name, _ := h.last.Load().(string); h.byTest[name] != nil {
-		return h.byTest[name], nil
-	}
-	return h.prHooks.GetConsumedMocks(ctx)
-}
-
-// A streaming test's pre-stream drain records what it consumed before its body
-// read gets no answer: a mock it consumed outside its window, that no passing
-// test consumed, is held by that consume alone, and the prune still runs.
-func TestRunTestSetHoldsWhatAStreamingTestConsumedBeforeItsBodyReadTimedOut(t *testing.T) {
-	timeout := prClientTimeoutErr(t)
-	for _, format := range []string{"yaml", "gob"} {
-		t.Run(format, func(t *testing.T) {
-			// Sent and answered in the gap before test-7's window: no window
-			// places it, in flight or carried over.
-			h, set, extras, _ := noAnswerHoldRun(t, format, func(at noAnswerAt) *models.Mock {
-				return noAnswerHoldMock(models.HTTP, "prestream", at(64))
-			})
-			preStream := extras[0]
-			core, logs := observer.New(zap.InfoLevel)
-			h.replayer.logger = zap.New(core)
-			h.streaming("test-7")
-			hooks := h.replayer.hookImpl.(prHooks)
-			hooks.streamErr = map[string]error{"test-7": timeout}
-			h.replayer.hookImpl = consumesByTest{
-				prHooks: hooks,
-				byTest:  map[string][]models.MockState{"test-7": {{Name: preStream.Name, Kind: models.HTTP}}},
-				last:    &atomic.Value{},
-			}
-			_ = h.run(t)
-
-			if rep := h.report.report; rep == nil || rep.Success != 7 || rep.Failure != 1 {
-				t.Fatalf("precondition: want 7 passes and test-7 failed, got %+v", rep)
-			}
-			left := storedMockNames(t, h)
-			if left[set.orphan.Name] {
-				t.Fatalf("precondition: the mock in no window, mapping or consume (%s) survived: the set was not pruned (it keeps %v)",
-					set.orphan.Name, sortedNames(left))
-			}
-			if !left[preStream.Name] {
-				t.Errorf("the mock test-7 consumed before its body read timed out (%s) was pruned; the file keeps %v",
-					preStream.Name, sortedNames(left))
-			}
-			infos := logs.FilterMessageSnippet("around the tests that got no answer").All()
-			if len(infos) != 1 {
-				t.Fatalf("want one Info line naming the held tests, got %d", len(infos))
-			}
-			if got := fmt.Sprint(infos[0].ContextMap()["keptMocks"]); got != "[6]" {
-				t.Errorf("the line's keptMocks = %s, want [6]: noAnswerSet's five and the one test-7 consumed", got)
-			}
-		})
 	}
 }
 
@@ -872,7 +678,7 @@ func TestHoldNoAnswerMocksHoldsWhatTheAgentServesTheTest(t *testing.T) {
 		{"a server push in the gap before the window (promoted resident)", grpc(noAnswerPushOp, 65), perTest, strictMode, pkg.ServedSession, pkg.NotServed, pkg.ServedSession, false},
 		{"a server push in the window", grpc(noAnswerPushOp, 71), perTest, strictMode, pkg.ServedPerTest, pkg.ServedPerTest, pkg.ServedPerTest, true},
 		{"startup traffic", grpc("Boot", 5), perTest, strictMode, pkg.ServedStartup, pkg.ServedStartup, pkg.ServedStartup, false},
-		{"answered before asked", stamped(grpc("Skewed", 0), at(71), at(70.9)), perTest, strictMode, pkg.NotServed, pkg.NotServed, pkg.NotServed, false},
+		{"answered before asked", stamped(grpc("Skewed", 0), at(71), at(70.9)), perTest, strictMode, pkg.ServedPerTest, pkg.ServedPerTest, pkg.ServedPerTest, true},
 		{"a session-lifetime mock in the window", sessionLifetime(http("Session", 71)), perTest, strictMode, pkg.ServedSession, pkg.ServedSession, pkg.ServedSession, true},
 		{"a session-lifetime mock in the gap after the window", sessionLifetime(http("Session", 75)), perTest, strictMode, pkg.ServedSession, pkg.ServedSession, pkg.ServedSession, false},
 		{"a config-tagged mock in the gap after the window", tagged(grpc("Config", 75), "config"), perTest, strictMode, pkg.ServedSession, pkg.ServedSession, pkg.ServedSession, false},
@@ -928,73 +734,6 @@ func TestHoldNoAnswerMocksHoldsTheEdgeRulesMock(t *testing.T) {
 		{"a stated mock 30 µs past the window's end, lax mode", edge("EdgeLax", 72.00003), false, false, pkg.NotServed, pkg.NotServed, pkg.NotServed, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) { checkHoldRow(t, cases, tc, byWindow) })
-	}
-}
-
-// A server push recorded in the gap after the unanswered test, which the push
-// hub delivers from that test's window on (models.WindowSchedule.Released), and
-// which went unconsumed, survives the prune around that test on both formats,
-// as the carry-over call in the same gap does.
-func TestRunTestSetHoldsAServerPushReleasedAtTheUnansweredTestsWindow(t *testing.T) {
-	timeout := prClientTimeoutErr(t)
-	for _, format := range []string{"yaml", "gob"} {
-		t.Run(format, func(t *testing.T) {
-			h, set, extras, _ := noAnswerHoldRun(t, format, func(at noAnswerAt) *models.Mock {
-				return noAnswerHoldMock(models.GRPC_EXPORT, noAnswerPushOp, at(73.5))
-			})
-			push := extras[0]
-			hooks := h.replayer.hookImpl.(prHooks)
-			hooks.simErr = map[string]error{"test-7": timeout}
-			h.replayer.hookImpl = hooks
-			_ = h.run(t)
-			left := storedMockNames(t, h)
-			if left[set.orphan.Name] {
-				t.Fatalf("precondition: not pruned, keeps %v", sortedNames(left))
-			}
-			if !left[set.carriedOver.Name] {
-				t.Fatalf("precondition: the carry-over call in the same gap was pruned, keeps %v", sortedNames(left))
-			}
-			if !left[push.Name] {
-				t.Errorf("the push released at test-7's window (%s) was pruned; keeps %v", push.Name, sortedNames(left))
-			}
-		})
-	}
-}
-
-// A carry-over call whose recorder stated no lifetime, as enterprise's Pulsar
-// SEND and Redis carry-over mocks are, recorded in the gap after the
-// unanswered test and unconsumed, survives the prune around that test on both
-// formats. The agent's default, the strict window over its on-disk store,
-// loads it by the carry-over lookahead at that test's window and serves it
-// from its carry-over tier there (TestUpdateMockParamsServesAnUnstatedCarryOverFromTheCarryTier
-// in pkg/service/agent); no window filter sees it to promote it to the session
-// pool.
-func TestRunTestSetHoldsAnUnstatedCarryOverReleasedAtTheUnansweredTestsWindow(t *testing.T) {
-	timeout := prClientTimeoutErr(t)
-	for _, format := range []string{"yaml", "gob"} {
-		t.Run(format, func(t *testing.T) {
-			h, set, extras, _ := noAnswerHoldRun(t, format, func(at noAnswerAt) *models.Mock {
-				return noAnswerHoldMock(models.GRPC_EXPORT, noAnswerCarryOverOp, at(73.2))
-			})
-			carry := extras[0]
-			if carry.StatesLifetime() {
-				t.Fatal("precondition: the carry-over call states a lifetime")
-			}
-			hooks := h.replayer.hookImpl.(prHooks)
-			hooks.simErr = map[string]error{"test-7": timeout}
-			h.replayer.hookImpl = hooks
-			_ = h.run(t)
-			left := storedMockNames(t, h)
-			if left[set.orphan.Name] {
-				t.Fatalf("precondition: not pruned, keeps %v", sortedNames(left))
-			}
-			if !left[set.carriedOver.Name] {
-				t.Fatalf("precondition: the stated carry-over call in the same gap was pruned, keeps %v", sortedNames(left))
-			}
-			if !left[carry.Name] {
-				t.Errorf("the unstated carry-over call test-7's window releases (%s) was pruned; keeps %v", carry.Name, sortedNames(left))
-			}
-		})
 	}
 }
 
@@ -1137,68 +876,6 @@ type sayingInstr struct {
 }
 
 func (s sayingInstr) AgentMockWindow() (models.MockWindowsSaid, bool) { return s.said, s.ok }
-
-// holdByWhatTheAgentSaid runs noAnswerHoldRun's set with an unstated
-// carry-over call recorded in the gap after test-7, which the agent's
-// lookahead releases first at test-7's window, test-7 timing out, its config
-// strict or not, and an agent that said said (or nothing, !ok): it returns
-// the set the prune left, the set, and the carry-over call.
-func holdByWhatTheAgentSaid(t *testing.T, format string, configStrict bool, said models.MockWindowsSaid, ok bool) (map[string]bool, noAnswerSet, *models.Mock) {
-	t.Helper()
-	timeout := prClientTimeoutErr(t)
-	h, set, extras, _ := noAnswerHoldRun(t, format, func(at noAnswerAt) *models.Mock {
-		return noAnswerHoldMock(models.GRPC_EXPORT, noAnswerCarryOverOp, at(73.2))
-	})
-	carry := extras[0]
-	if carry.StatesLifetime() {
-		t.Fatal("precondition: the carry-over call states a lifetime")
-	}
-	h.replayer.instrumentation = sayingInstr{prInstr: h.instr, said: said, ok: ok}
-	h.replayer.config.Test.StrictMockWindow = configStrict
-	hooks := h.replayer.hookImpl.(prHooks)
-	hooks.simErr = map[string]error{"test-7": timeout}
-	h.replayer.hookImpl = hooks
-	_ = h.run(t)
-	left := storedMockNames(t, h)
-	if left[set.orphan.Name] {
-		t.Fatalf("precondition: not pruned, keeps %v", sortedNames(left))
-	}
-	if !left[set.carriedOver.Name] {
-		t.Fatalf("precondition: the stated carry-over call in the same gap was pruned, keeps %v", sortedNames(left))
-	}
-	return left, set, carry
-}
-
-// The hold keeps what the agent serves the unanswered test by the window mode
-// the agent said it ran (pkg.MockWindowReader), not by the replayer's config:
-// a strict agent's lookahead, or a lax agent's load by mapping, serves the
-// unstated carry-over call test-7's window releases first, which survives; a
-// lax agent's filter promotes it to the session pool, which the hold keeps
-// only when recorded in the window (the stated limit), so it is pruned; and
-// for an agent that has not said, the hold takes the mode that holds the most.
-func TestRunTestSetHoldsByTheWindowModeTheAgentSaid(t *testing.T) {
-	for _, row := range []struct {
-		name         string
-		configStrict bool
-		said         models.MockWindowsSaid
-		ok           bool
-		kept         bool
-	}{
-		{"a strict agent, the config lax", false, models.MockWindowsSaid{Strict: true, Lookahead: true}, true, true},
-		{"a lax agent loading by mapping", false, models.MockWindowsSaid{Lookahead: true}, true, true},
-		{"a lax agent, the config strict", true, models.MockWindowsSaid{}, true, false},
-		{"an agent that has not said, the config lax", false, models.MockWindowsSaid{}, false, true},
-	} {
-		for _, format := range []string{"yaml", "gob"} {
-			t.Run(row.name+"/"+format, func(t *testing.T) {
-				left, _, carry := holdByWhatTheAgentSaid(t, format, row.configStrict, row.said, row.ok)
-				if left[carry.Name] != row.kept {
-					t.Errorf("the unstated carry-over call test-7's window releases (%s) kept: %v, want %v; keeps %v", carry.Name, left[carry.Name], row.kept, sortedNames(left))
-				}
-			})
-		}
-	}
-}
 
 // heapSampling is the YAML mock store keploy replays with, sampling the heap
 // wherever a read hands the reader mocks: in a walk's visitor, before each

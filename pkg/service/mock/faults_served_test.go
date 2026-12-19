@@ -10,7 +10,7 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -70,7 +70,6 @@ func TestTheReplaySummaryNamesEachFaultServed(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			if c.proven {
-				t.Setenv(provenswitch.Env, "1")
 			}
 			core, logs := observer.New(zap.InfoLevel)
 			m := &mockService{config: &config.Config{}, logger: zap.New(core), instrumentation: c.inst}
@@ -122,9 +121,10 @@ func TestAReplayNamesTheFaultsItServedFromTheSetItLoaded(t *testing.T) {
 	instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
 	instr.consumedMocks = []models.MockState{{Name: "mock-0", Timestamp: 1}, {Name: "mock-1", Timestamp: 2}, {Name: "mock-2", Timestamp: 3}}
 	cfg := instrConfig(instr, utils.Native, "pytest -q")
+	cfg.Path = t.TempDir()
 	utils.ErrCode = 0
 	t.Cleanup(func() { utils.ErrCode = 0 })
-	if err := New(zap.New(core), instr, faultSetDB{}, nil, nil, nil, cfg).Replay(context.Background()); err != nil {
+	if err := New(zap.New(core), instr, faultSetDB{}, mapdb.New(zap.NewNop(), cfg.Path, ""), nil, nil, cfg).Replay(context.Background()); err != nil {
 		t.Fatalf("Replay: %v", err)
 	}
 	var got []string

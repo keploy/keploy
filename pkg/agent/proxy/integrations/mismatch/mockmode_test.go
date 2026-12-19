@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // Every report shape whose hint tells the user to record again.
@@ -506,8 +505,7 @@ func TestHintNamesTheNoiseBucket(t *testing.T) {
 		false: "Request structure changed since recording. Re-record the test set with 'keploy record', or, if you edited its mocks, remap it with --disable-mapping --update-test-mapping.",
 		true:  "Request structure changed since recording. Re-record the mock set with 'keploy mock record'.",
 	}
-	for _, on := range []bool{false, true} {
-		t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[on])
+	for _, on := range []bool{true} {
 		for _, mock := range []bool{false, true} {
 			SetMockMode(mock)
 			t.Cleanup(func() { SetMockMode(false) })

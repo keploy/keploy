@@ -100,18 +100,12 @@ check_report_for_risk_profiles() {
     # the auto-pass whatever REPLAY_BIN is.
     local mode="${1:-}"
 
-    # Detect whether the replay binary supports SCHEMA_ADDED auto-pass by
-    # checking if the binary is a local build or by probing the test report
-    # after replay. Local builds (*/build/keploy) always have this feature.
-    # For the latest release binary, we run a quick probe: replay produces 11
-    # failures when schema-addition auto-pass is active, 12 otherwise. We
-    # check the actual report to decide rather than hard-coding.
+    # Proven-by-default never auto-passes additive response-schema changes, so
+    # local builds (*/build/keploy) always expect 12 failures (1 low-risk).
+    # For pre-flip release binaries, probe the actual report to decide.
     local replay_supports_schema_addition_autopass=false
     case "${mode}:${REPLAY_BIN:-}" in
-        no-autopass:*)
-            ;;
-        *:*/build/keploy)
-            replay_supports_schema_addition_autopass="true"
+        no-autopass:*|*:*/build/keploy|*:*/build-no-race/keploy)
             ;;
         *)
             # For non-build binaries, detect from the actual test report.

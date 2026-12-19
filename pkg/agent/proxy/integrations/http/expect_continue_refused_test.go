@@ -19,7 +19,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap/zaptest"
 )
 
@@ -469,9 +468,9 @@ func runDecodeHTTPClientServer(t *testing.T, db integrations.MockMemDb, opts mod
 // if Read() is ever called, plus httptrace.Got100Continue asserting 100 Continue
 // is NEVER written before serving the recorded 413 mock.
 func TestDecodeHTTP_ExpectContinueRefused413_EndToEnd(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			m := newRefused413Mock("mock-413-169", "http://127.0.0.1:9101/early?i=169", 65536, `{"early":"169"}`, true)
 			db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
 			cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
@@ -514,7 +513,6 @@ func TestDecodeHTTP_ExpectContinueRefused413_EndToEnd(t *testing.T) {
 // receives 100 Continue and 200 while the large request receives 413 without
 // 100 Continue.
 func TestDecodeHTTP_ExpectContinueMixedAcceptedAndRefusedSamePath(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	accepted := &models.Mock{
 		Version: models.GetVersion(),
 		Name:    "mock-small-200",
@@ -523,9 +521,15 @@ func TestDecodeHTTP_ExpectContinueMixedAcceptedAndRefusedSamePath(t *testing.T) 
 			Metadata: map[string]string{"type": "Http"},
 			HTTPReq: &models.HTTPReq{
 				Method: models.Method(http.MethodPost), ProtoMajor: 1, ProtoMinor: 1,
-				URL:    "http://127.0.0.1:9101/upload",
-				Header: map[string]string{"Host": "127.0.0.1:9101", "Expect": "100-continue", "Content-Length": "16"},
-				Body:   "small-valid-body",
+				URL: "http://127.0.0.1:9101/upload",
+				Header: map[string]string{
+					"Host":            "127.0.0.1:9101",
+					"Expect":          "100-continue",
+					"Content-Length":  "16",
+					"User-Agent":      "Go-http-client/1.1",
+					"Accept-Encoding": "gzip",
+				},
+				Body: "small-valid-body",
 			},
 			HTTPResp: &models.HTTPResp{
 				StatusCode: 200, StatusMessage: "OK", ProtoMajor: 1, ProtoMinor: 1,
@@ -581,7 +585,6 @@ func TestDecodeHTTP_ExpectContinueMixedAcceptedAndRefusedSamePath(t *testing.T) 
 // while a refused 413 without Connection: close keeps the connection alive so
 // a subsequent GET on the same TCP socket succeeds.
 func TestDecodeHTTP_ExpectContinueRefused_KeepAliveVsClose(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 
 	t.Run("keep-alive stays open for next GET", func(t *testing.T) {
 		refused := newRefused413Mock("mock-413-ka", "http://127.0.0.1:9101/early", 65536, `{"early":"ka"}`, false)
@@ -676,7 +679,6 @@ func TestDecodeHTTP_ExpectContinueRefused_KeepAliveVsClose(t *testing.T) {
 // refused with 413 replays without sending 100 Continue and without reading
 // any chunked body.
 func TestDecodeHTTP_ExpectContinueRefused_Chunked(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	m := &models.Mock{
 		Version: models.GetVersion(),
 		Name:    "mock-chunked-413",
@@ -767,9 +769,9 @@ func TestRecordAndReplay_ExpectContinueRefused_RoundTrip(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		for _, proven := range []string{"", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run(tc.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
+				_ = proven
 				now := time.Now()
 				respWire := fmt.Sprintf("HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", len(tc.respBody), tc.respBody)
 				recorded := runRecordV2ForExpectTest(t, func(
@@ -829,7 +831,6 @@ func TestRecordAndReplay_ExpectContinueRefused_RoundTrip(t *testing.T) {
 	}
 
 	t.Run("keyed_index_fast_path_and_learn_mode", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		refused := newRefused413Mock("mock-keyed-413", "http://127.0.0.1:9101/early?i=169", 65536, `{"early":"keyed"}`, true)
 		accepted := &models.Mock{
 			Version: models.GetVersion(),

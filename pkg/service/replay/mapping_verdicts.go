@@ -98,7 +98,7 @@ import (
 //     passed on. Like the OBSOLETE shape it needs a mapping in force, so a run
 //     that creates the file maps it.
 //   - PASSED whose misses could not all be read (UnmatchedCallsUnread, set only
-//     under KEPLOY_PROVEN): not passing. Under the switch that row has no
+//    ): not passing. Under the switch that row has no
 //     verdict whatever its status says, and its set is not judged
 //     (INTERNAL_ERR).
 //   - PASSED whose consumption could not be read (the read of what it consumed

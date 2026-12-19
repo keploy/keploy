@@ -14,7 +14,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -82,7 +81,6 @@ func answered(m *models.Mock, at time.Duration, status int, body string) *models
 // over; a poll (an SQS ReceiveMessage), the open test's own recording and a
 // store that offers nothing never pair.
 func TestHTTPPairsExactlyWithAnotherTestsRecording(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const host = "localhost:50001"
 	h := newHTTP()
 	n := h.newStrictNoise(nil, nil, nil)
@@ -283,7 +281,6 @@ var _ integrations.RoundReader = (*roundPairingDb)(nil)
 // once. A claim the round moved under reads the round again and pairs in
 // the round as it is now.
 func TestHTTPPairsExactlyWithAnotherTestsRecordingInOneReadOfTheRound(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const host = "localhost:50001"
 	h := newHTTP()
 	n := h.newStrictNoise(nil, nil, nil)
@@ -332,7 +329,6 @@ func TestHTTPPairsExactlyWithAnotherTestsRecordingInOneReadOfTheRound(t *testing
 // background. The recording stays its owner's: it is claimed, not consumed.
 // Outside record's full round (no Learn) nothing pairs: the call misses.
 func TestAPairedHTTPCallIsAnsweredAndReported(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const addr, host = "127.0.0.1:50001", "localhost:50001"
 	var tracker *learn.Tracker
 	serve := func(t *testing.T, learnOn bool) (int, string, []error, *pairingDb) {
@@ -468,7 +464,6 @@ func pairedRateReport(t *testing.T, db integrations.MockMemDb, addr, host string
 // is answered with the other test's recording, which stays its closest. A
 // call no earlier answer is identical to carries none.
 func TestAPairedRepeatedCallCarriesTheRepeatNote(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const addr, host = "127.0.0.1:50002", "localhost:50002"
 	rec := time.Date(2026, 10, 26, 8, 0, 0, 0, time.UTC)
 	pair := func(t *testing.T, earlierPath string) *models.MockMismatchReport {
@@ -543,7 +538,6 @@ var (
 // the next set after the call's claim, and the store's log is that set's):
 // the pairing carries no note.
 func TestAPairedCallsRepeatNoteIsReadOfTheCallsHold(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const addr, host = "127.0.0.1:50003", "localhost:50003"
 	rec := time.Date(2026, 10, 26, 8, 0, 0, 0, time.UTC)
 	for _, inHold := range []bool{true, false} {
@@ -588,7 +582,6 @@ func (d *pacedPairingDb) StagingEpoch() uint64           { return d.epoch }
 // the replay staged again, or with a store that cannot say its staging, it
 // pairs with nothing and claims nothing. A call of no read pairs as before.
 func TestAPairingFromAStoreOfNoSnapshotPairsOnlyInTheCallsStaging(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const host = "localhost:50001"
 	h := newHTTP()
 	n := h.newStrictNoise(nil, nil, nil)

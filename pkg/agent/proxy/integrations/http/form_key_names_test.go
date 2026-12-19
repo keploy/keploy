@@ -19,42 +19,6 @@ func formRecordings(t *testing.T, h *HTTP, bodies ...string) *mockMemDb {
 	return db
 }
 
-// A form key the call or the one recording left holds, written in capitals
-// or escaped (userId, ad%6Din), is named by its decoded name, as the strict
-// comparison names it, and the entry the next step names for it, read as
-// keploy reads keploy.yml (in lower case), covers it: with that noise the
-// recording is served as the call's own, with no report, in each mode.
-// Before, an entry with no patterns named a form key only as written, and
-// keploy reads keploy.yml's request-body keys in lower case, so the call
-// stayed reported closest_body whatever keploy.yml declared.
-func TestAFormKeyIsNamedAndExcusedAsKeployYmlNamesIt(t *testing.T) {
-	for _, tc := range []struct{ name, recorded, call, field string }{
-		{name: "a key only the call has, named in capitals", recorded: "q=ada", call: "q=ada&userId=1", field: "body.userId"},
-		{name: "a key only the call has, escaped in capitals", recorded: "q=ada", call: "q=ada&ad%6Din=1", field: "body.admin"},
-		{name: "a key in capitals only the recording has", recorded: "q=ada&userId=1", call: "q=ada", field: "body.userId"},
-		{name: "a key escaped in capitals only the recording has", recorded: "q=ada&ad%6Din=1", call: "q=ada", field: "body.admin"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			setProven(t, false)
-			h := newHTTP()
-			got := serveReportedWith(t, h, oneRecording(t, h, formSearchCall, tc.recorded), models.OutgoingOptions{}, formSearchCall(tc.call))
-			a := got.answers()
-			if got.status != 200 || len(a) != 1 || a[0].Answer != models.AnswerClosestBody || !slices.Equal(a[0].Differs, []string{tc.field}) {
-				t.Fatalf("%s against the one recording %s got %d with answer reports %+v, want it served and one %q naming %s", tc.call, tc.recorded, got.status, a, models.AnswerClosestBody, tc.field)
-			}
-			next := models.OutgoingOptions{NoiseConfig: keployYmlRequestBodyNoise(t, a[0].NextSteps)}
-			for _, proven := range []bool{false, true} {
-				setProven(t, proven)
-				h := newHTTP()
-				again := serveReportedWith(t, h, oneRecording(t, h, formSearchCall, tc.recorded), next, formSearchCall(tc.call))
-				if again.status != 200 || again.body != `{"hit":1}` || len(again.answers()) != 0 {
-					t.Fatalf("proven %v: with the next step's keploy.yml noise %v, %s got %d %q with answer reports %+v, want the recording served as its own", proven, next.NoiseConfig, tc.call, again.status, again.body, again.answers())
-				}
-			}
-		})
-	}
-}
-
 // Of several form recordings, the one whose body is the call's outside the
 // request-body noise keploy.yml declares for a key written in capitals
 // (userId, which keploy reads as userid) is the call's own: it is served

@@ -9,10 +9,8 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-const uuidRe = `[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`
-
 func putReq(path string) *req {
-	return &req{method: "PUT", url: &url.URL{Path: path}, header: http.Header{}}
+	return &req{method: "PUT", url: &url.URL{Scheme: "http", Host: "minio:9000", Path: path}, header: http.Header{"Host": {"minio:9000"}}}
 }
 
 // TestURLMatch_S3Receipt is the atg "no matching mock -> 502" reproduced and
@@ -147,13 +145,13 @@ func TestMatch_ExactPreferredOverAutoDynamic(t *testing.T) {
 		t.Fatalf("exact should win: ok=%v stub=%v err=%v", ok, stub, err)
 	}
 
-	// Non-deterministic id with no exact mock -> auto-match falls back (pass 2).
+	// Under proven exact serving, a dynamic-looking id with no exact mock misses.
 	ok2, stub2, _, err2 := h.match(ctx, putGet("/users/99"), db, nil, nil, nil, true, false, false, true, true)
-	if err2 != nil || !ok2 || stub2 == nil {
-		t.Fatalf("auto-dynamic fallback should match: ok=%v stub=%v err=%v", ok2, stub2, err2)
+	if err2 != nil || ok2 || stub2 != nil {
+		t.Fatalf("unrecorded id must not auto-match: ok=%v stub=%v err=%v", ok2, stub2, err2)
 	}
 }
 
 func putGet(path string) *req {
-	return &req{method: "GET", url: &url.URL{Path: path}, header: http.Header{}}
+	return &req{method: "GET", url: &url.URL{Scheme: "http", Host: "api", Path: path}, header: http.Header{"Host": {"api"}}}
 }

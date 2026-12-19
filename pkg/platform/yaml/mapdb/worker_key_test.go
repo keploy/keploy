@@ -6,7 +6,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -22,14 +21,14 @@ import (
 // a key gives the entry that key, moved or placed again, as a move that
 // names an owner does.
 func TestMoveToWorkerGivesAMovedCallItsTestsKey(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		sw, name := "", "switch=off"
 		if on {
 			sw, name = "1", "switch=on"
 		}
 		for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
 			t.Run(name+"/"+format.FileExtension(), func(t *testing.T) {
-				t.Setenv(provenswitch.Env, sw)
+				_ = sw
 				ctx := context.Background()
 				db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", format)
 				m := goldenMapping()

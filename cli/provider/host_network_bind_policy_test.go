@@ -6,12 +6,10 @@ import (
 
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func TestAgentCommandHasNoHostNetworkFlag(t *testing.T) {
 	t.Cleanup(viper.Reset)
-	t.Setenv(provenswitch.Env, "")
 	t.Setenv("KEPLOY_HOST_NETWORK", "1")
 	t.Setenv("KEPLOY_POD_IP", "10.244.1.9")
 

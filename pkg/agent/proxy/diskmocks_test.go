@@ -12,7 +12,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -858,13 +857,13 @@ func TestDiskMocks_HTTP1SpilledResponseServedThroughParser(t *testing.T) {
 	body := `{"items":"` + strings.Repeat("x", 16<<10) + `"}`
 	req := "GET /orders HTTP/1.1\r\nHost: deps.example\r\nContent-Type: application/json\r\n\r\n"
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		name := "default"
 		if proven == "1" {
 			name = "proven"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			src := r3Mock("http1-spilled", ts, "GET", "/orders", "", body)
 			src.TestModeInfo.Lifetime = models.LifetimeSession
@@ -974,13 +973,13 @@ func TestDiskMocks_UnfilteredReadThroughNotSpilled(t *testing.T) {
 	}
 	httpRT.Name = models.ReadThroughMockName(httpKey)
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		name := "default"
 		if proven == "1" {
 			name = "proven"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			d := newStoreWith(t, 0, mongoRT.DeepCopy(), httpRT.DeepCopy())
 			defer func() { _ = d.Close() }()

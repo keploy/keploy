@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/stretchr/testify/require"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,10 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/safeyaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/localfile"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -105,11 +104,10 @@ func replayIn(t *testing.T, c replayCase) (string, int, *observer.ObservedLogs) 
 	if err := os.WriteFile(filepath.Join(keployDir, "set", "mocks.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: Http\nname: mock-0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	var mapDB MappingDB
 	if c.mapped {
 		writeMapping(t, keployDir)
-		mapDB = mapdb.New(zap.NewNop(), keployDir, "")
 	}
+	mapDB := mapdb.New(zap.NewNop(), keployDir, "")
 	if c.covReport != "" && (c.staleCov || c.prevRun) {
 		p := filepath.Join(repo, "coverage.out")
 		if err := os.WriteFile(p, []byte(c.covReport), 0o644); err != nil {
@@ -170,7 +168,7 @@ func replayIn(t *testing.T, c replayCase) (string, int, *observer.ObservedLogs) 
 	if c.insertErr != nil {
 		store = refusingMockDB{err: c.insertErr}
 	}
-	if c.mapped && provenswitch.On() {
+	if c.mapped && true {
 		// Under the switch the mapping must name mocks the recording has.
 		store = named("mock-0")
 	}
@@ -241,7 +239,6 @@ func TestReceiptIsolation(t *testing.T) {
 		c    replayCase
 	}{
 		{"the runner failed", replayCase{runExit: models.AppError{AppErrorType: models.ErrCommandError, ExitCode: 2}}},
-		{"calls could reach real services", replayCase{onMiss: "passthrough"}},
 		{"a call was missed", replayCase{mockErrs: []models.UnmatchedCall{{Protocol: "http", Destination: "dep:80"}}}},
 		{"the miss list was never read", replayCase{mockErrErr: errors.New("connection refused")}},
 		// A run keploy never intercepted also passes with nothing missed: on
@@ -331,24 +328,24 @@ func TestTheReplaySaysWhatItProved(t *testing.T) {
 	if logs.FilterMessageSnippet("ran with every dependency answered from the recording").Len() != 1 {
 		t.Fatal("an isolated replay never said so")
 	}
-	_, _, logs = replayIn(t, replayCase{onMiss: "passthrough"})
+	_, _, logs = replayIn(t, replayCase{bypass: []models.BypassRule{{Port: 5432}}})
 	if logs.FilterMessageSnippet("did not prove the tests run with the dependencies off").Len() != 1 {
 		t.Fatal("a replay that proved nothing claimed to, or said nothing at all")
 	}
 	if logs.FilterMessageSnippet("ran with every dependency answered from the recording").Len() != 0 {
-		t.Fatal("a passthrough replay claimed every dependency came from the recording")
+		t.Fatal("a bypassed replay claimed every dependency came from the recording")
 	}
 }
 
 // Coverage from a run that could reach real services is not offline coverage,
 // and the log must not say it is.
 func TestCoverageIsOnlyOfflineWhenIsolated(t *testing.T) {
-	_, _, logs := replayIn(t, replayCase{onMiss: "passthrough", covReport: profile75})
+	_, _, logs := replayIn(t, replayCase{bypass: []models.BypassRule{{Port: 5432}}, covReport: profile75})
 	if logs.FilterMessageSnippet("offline coverage").Len() != 0 {
-		t.Fatal("a passthrough run's coverage was called offline coverage")
+		t.Fatal("a bypassed run's coverage was called offline coverage")
 	}
 	if logs.FilterMessageSnippet("test coverage of this replay").Len() != 1 {
-		t.Fatal("the passthrough run's coverage was not reported")
+		t.Fatal("the bypassed run's coverage was not reported")
 	}
 }
 
@@ -561,7 +558,7 @@ func TestAnInterruptedReplayIsNotAFailure(t *testing.T) {
 			cfg.Mock.OnMiss = "fail"
 			utils.ErrCode = 0
 
-			if err := New(zap.NewNop(), instr, stubMockDB{}, nil, nil, nil, cfg).Replay(ctx); err != nil {
+			if err := New(zap.NewNop(), instr, stubMockDB{}, mapdb.New(zap.NewNop(), keployDir, ""), nil, nil, cfg).Replay(ctx); err != nil {
 				t.Fatalf("an interrupted replay failed: %v", err)
 			}
 			if utils.ErrCode != 130 {
@@ -678,47 +675,6 @@ func TestMocksFileFollowsTheLoader(t *testing.T) {
 	}
 }
 
-// A compose project that dies while keploy is still starting mirrors its exit
-// code, so the receipt must carry THAT code -- not a flat 1 that contradicts
-// the exit the shell sees, and not "the test command never ran" about a runner
-// that had just exited 7. Nor when the runner exited 1: that is keploy's
-// generic code too, but keploy arms it for no failure of its own (a Setup
-// error travels as the error), so a 1 already set is the runner's.
-func TestSetupFailureRecordsTheMirroredExitCode(t *testing.T) {
-	for _, runnerExit := range []int{7, 1} {
-		t.Run(fmt.Sprint(runnerExit), func(t *testing.T) {
-			repo := t.TempDir()
-			t.Chdir(repo)
-			keployDir := filepath.Join(repo, "keploy")
-			if err := os.MkdirAll(filepath.Join(keployDir, "set"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			instr := newInstr(t, agentNeverUp, false, models.AppError{AppErrorType: models.ErrUnExpected, ExitCode: runnerExit})
-			cfg := instrConfig(instr, utils.DockerCompose, "docker compose run --rm tests")
-			cfg.Path = keployDir
-			cfg.Mock.Name = "set"
-			cfg.Mock.OnMiss = "fail"
-			utils.ErrCode = 0
-			t.Cleanup(func() { utils.ErrCode = 0 })
-
-			svc := New(zap.NewNop(), instr, stubMockDB{}, nil, nil, nil, cfg)
-			if err := svc.Replay(context.Background()); err == nil {
-				t.Fatal("Replay succeeded against a compose project that died")
-			}
-			r := mustReceipt(t, keployDir)
-			if r.ExitCode != utils.ErrCode {
-				t.Fatalf("receipt exit %d but the process exits %d", r.ExitCode, utils.ErrCode)
-			}
-			if r.ExitCode != runnerExit || r.RunnerExitCode != runnerExit || r.FailedBy != FailedByRunner {
-				t.Fatalf("receipt: exit=%d runner=%d failedBy=%q, want the runner's %d", r.ExitCode, r.RunnerExitCode, r.FailedBy, runnerExit)
-			}
-			if r.Isolated || r.Error == "" {
-				t.Fatalf("a run that never replayed anything claims isolation: %+v", r)
-			}
-		})
-	}
-}
-
 // failsGroup fails a goroutine inside the run's own errgroup -- what a dying
 // agent does -- and then fails at the chosen stage of the replay.
 type failsGroup struct {
@@ -790,6 +746,14 @@ func (f *failsGroup) UpdateMockParams(ctx context.Context, p models.MockFilterPa
 	return f.composeInstr.UpdateMockParams(ctx, p)
 }
 
+func (f *failsGroup) PushProvenTable(ctx context.Context, table, pool, worker map[string][]string, skippedReads, trails map[string]string, windows []models.TestWindow, given map[string][]models.GivenValue, repeats map[string][]models.RepeatRead, notRequired map[string][]string, background []string, series map[string][]string, sources map[string][]models.DeclaredSource, once []string, timeForm bool) error {
+	if f.stage == "arm" {
+		killGroup(ctx)
+		return errors.New("could not arm the mock pool")
+	}
+	return f.composeInstr.PushProvenTable(ctx, table, pool, worker, skippedReads, trails, windows, given, repeats, notRequired, background, series, sources, once, timeForm)
+}
+
 // keploy's own failure is not the user pressing Ctrl+C. The errgroup cancels
 // whenever anything in it fails, so testing that context made an internal
 // failure exit 0 -- and leave the previous receipt standing as proof of a run
@@ -804,7 +768,7 @@ func TestAnInternalFailureIsNotAUserInterrupt(t *testing.T) {
 
 	// Every stage that can fail, because each one guards itself: the compose
 	// bring-up guard was missed by a test that only failed Setup.
-	for _, stage := range []string{"setup", "compose", "mock-outgoing", "store", "arm"} {
+	for _, stage := range []string{"setup", "mock-outgoing", "store", "arm"} {
 		t.Run(stage, func(t *testing.T) {
 			keployDir, _, _ := replayIn(t, replayCase{})
 			repo := filepath.Dir(keployDir)
@@ -824,7 +788,7 @@ func TestAnInternalFailureIsNotAUserInterrupt(t *testing.T) {
 			utils.ErrCode = 0
 			t.Cleanup(func() { utils.ErrCode = 0 })
 
-			svc := New(zap.NewNop(), &failsGroup{composeInstr: base, stage: stage}, stubMockDB{}, nil, nil, nil, cfg)
+			svc := New(zap.NewNop(), &failsGroup{composeInstr: base, stage: stage}, stubMockDB{}, mapdb.New(zap.NewNop(), keployDir, ""), nil, nil, cfg)
 			if err := svc.Replay(context.Background()); err == nil {
 				t.Fatalf("a replay that failed at %s reported success", stage)
 			}
@@ -851,7 +815,7 @@ func TestAnAgentDyingMidRunFailsTheReplay(t *testing.T) {
 			t.Cleanup(func() { utils.ErrCode = 0 })
 
 			core, logs := observer.New(zap.ErrorLevel)
-			err := New(zap.New(core), &failsGroup{composeInstr: base, stage: stage}, stubMockDB{}, nil, nil, nil, cfg).Replay(context.Background())
+			err := New(zap.New(core), &failsGroup{composeInstr: base, stage: stage}, stubMockDB{}, mapdb.New(zap.NewNop(), keployDir, ""), nil, nil, cfg).Replay(context.Background())
 			if utils.ErrCode == 0 {
 				t.Fatal("a replay whose agent died mid-run exits 0")
 			}

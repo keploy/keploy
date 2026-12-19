@@ -14,7 +14,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 )
@@ -25,17 +24,12 @@ const (
 )
 
 func forEachSwitchMode(t *testing.T, f func(t *testing.T)) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		name := "switch off"
 		if on {
 			name = "switch on"
 		}
 		t.Run(name, func(t *testing.T) {
-			if on {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
 			f(t)
 		})
 	}

@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -128,10 +127,7 @@ func rbRegister(t *testing.T, s models.HTTPStoreReader) {
 func rbRun(t *testing.T, proven string, mocks []*models.Mock, calls []*req) (*learnDb, []*models.Mock) {
 	t.Helper()
 	h, _, opts := learnOn(t)
-	t.Setenv(provenswitch.Env, proven)
-	if provenswitch.On() != (proven == "1") {
-		t.Fatalf("the proven switch reads %v under %s=%q", provenswitch.On(), provenswitch.Env, proven)
-	}
+	_ = proven
 	n := h.newLearnNoise(opts, nil, nil)
 	tr := learn.NewTracker()
 	tr.Begin()
@@ -155,7 +151,7 @@ func rbRun(t *testing.T, proven string, mocks []*models.Mock, calls []*req) (*le
 // PutItem: a variable F binds there and answers at the read, under the
 // proven switch and without it.
 func TestReadBackAnswersAnExactReadWithWhatTheTestWrote(t *testing.T) {
-	for _, proven := range []string{"1", "0"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
 			rbRegister(t, rbStore{})
 			db, served := rbRun(t, proven, []*models.Mock{
@@ -189,7 +185,7 @@ func TestReadBackAnswersAnExactReadWithWhatTheTestWrote(t *testing.T) {
 // key is the variable bound at the PutItem's Id, and the name it reads is
 // read back from the PutItem as well.
 func TestReadBackAnswersAPairedReadWithWhatTheTestWrote(t *testing.T) {
-	for _, proven := range []string{"1", "0"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
 			rbRegister(t, rbStore{})
 			db, served := rbRun(t, proven, []*models.Mock{

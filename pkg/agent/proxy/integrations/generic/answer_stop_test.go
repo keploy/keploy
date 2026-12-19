@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -57,9 +56,9 @@ func spannedFromTo(t *testing.T, spans *syncMock.Spans, what string, from, to ti
 // is recorded with it, never cut from it. Both are ready at that look, so
 // the parser's select may take either first: the row runs it many times.
 func TestV2_TheStopTakesTheAnswerChunksReadyBeforeItDecides(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			const runs = 60
 			cut := 0
 			for i := 0; i < runs; i++ {
@@ -122,9 +121,9 @@ func TestV2_TheStopTakesTheAnswerChunksReadyBeforeItDecides(t *testing.T) {
 // stop wait for an answer chunk that never comes, to the streams' end. Under
 // both switches.
 func TestV2_TheStopDecidesAnAnswerTeedAheadOfItsRequestAtOnce(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			t0 := time.Unix(8000, 0)
 			const answer = "an answer longer than its request"
 			destCh := make(chan fakeconn.Chunk, 1)
@@ -213,7 +212,7 @@ func TestV2_TheStopWaitsForAnAnswerChunkItsReaderTookBeforeItDecides(t *testing.
 	plan := []fakeconn.Chunk{req, head, unsaid, tail}
 	for _, c := range switchesAndDeliveries {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, c.proven)
+			_ = c.proven
 			r := startRecording(t, plan, c.viaSyncMock)
 			r.put(req)
 			r.put(head)
@@ -246,9 +245,9 @@ func TestV2_TheStopWaitsForAnAnswerChunkItsReaderTookBeforeItDecides(t *testing.
 // stop, which then finds nothing pending, cannot let a test case over it be
 // checked before its span exists.
 func TestV2_TheRestOfAnAnswerTheStopCutIsSpannedAsTheParserTakesIt(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			t0 := time.Unix(6000, 0)
 			stop := t0.Add(10 * time.Second)
 			mgr := syncMock.New(zap.NewNop())
@@ -394,9 +393,9 @@ func (r *directRun) end(t *testing.T) {
 // three chunks read as three exchanges lost in the recording's summary and
 // its WARNs. The rest of the next answer the stop cuts is one more.
 func TestV2_TheRestOfAnAnswerTheStopCutIsOneExchangeLeftOut(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			t0 := time.Unix(6000, 0)
 			r := startDirect(t)
 			r.events <- stopChunk(fakeconn.FromClient, "GET big", 1, t0)
@@ -445,9 +444,9 @@ func TestV2_TheRestOfAnAnswerTheStopCutIsOneExchangeLeftOut(t *testing.T) {
 // recording's cut answer, it was dropped, and the request, with no answer,
 // was recorded nowhere.
 func TestV2_ARecordingAfterTheStopThatDecidedAnAnswerPairsItsAnswersAsAny(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			t0 := time.Unix(6000, 0)
 			r := startDirect(t)
 			r.events <- stopChunk(fakeconn.FromClient, "GET one", 1, t0)
@@ -484,9 +483,9 @@ func TestV2_ARecordingAfterTheStopThatDecidedAnAnswerPairsItsAnswersAsAny(t *tes
 // (leaveOutTail). Spanned, it would leave out test cases that did not wait on
 // the exchange.
 func TestV2_TheRestOfAnAnswerLeftOutAtTheStopIsCountedWithIt(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			t0 := time.Unix(6000, 0)
 			r := startDirect(t)
 			r.events <- stopChunk(fakeconn.FromClient, "GET big", 1, t0)
@@ -534,9 +533,9 @@ func TestV2_TheRestOfAnAnswerLeftOutAtTheStopIsCountedWithIt(t *testing.T) {
 // and never counted there, and the request, with no answer, was recorded
 // nowhere.
 func TestV2_ARecordingAfterTheStopThatDecidedAnAnswerHoldsItsFirstAnswer(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			t0 := time.Unix(6000, 0)
 			r := startDirect(t)
 			r.events <- stopChunk(fakeconn.FromClient, "GET one", 1, t0)
@@ -573,9 +572,9 @@ func TestV2_ARecordingAfterTheStopThatDecidedAnAnswerHoldsItsFirstAnswer(t *test
 // mock was on its way to the manager, and end without it. Under both
 // switches.
 func TestV2_TheStopFindsTheAnswerItDecidedWithTheManagerOnceNothingIsPending(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			t0 := time.Unix(6000, 0)
 			stop := t0.Add(10 * time.Second)
 			entered, release := make(chan struct{}), make(chan struct{})
@@ -648,9 +647,9 @@ func TestV2_TheStopFindsTheAnswerItDecidedWithTheManagerOnceNothingIsPending(t *
 // recording, it was taken for the rest of the answer cut: counted and spanned
 // in the re-record, and its request, with no answer, recorded nowhere.
 func TestV2_ARecordingThatBeginsBeforeTheLastStopDecidesHoldsItsFirstAnswer(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			t0 := time.Unix(6000, 0)
 			destCh := make(chan fakeconn.Chunk, 1)
 			dest := fakeconn.New(destCh, nil, nil)

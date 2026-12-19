@@ -12,7 +12,6 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
 	"github.com/docker/docker/api/types/filters"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // projectDaemon is a compose daemon (abortDocker's containers, by project
@@ -180,9 +179,9 @@ func projectDaemonApp(d *projectDaemon) *App {
 // late, never returned. late is stopped, and the stops are said ended only
 // once the up has returned. Both KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackStopsALateStarterThatStartsDuringItsListedStops(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			d := newProjectDaemon(time.Now().Add(-time.Minute))
 			d.add("holder-id", "holder", runningState(time.Now().Add(-time.Minute)))
 			d.onStop["holder-id"] = func() { d.start("late-id", "late", "proj") }
@@ -211,9 +210,9 @@ func TestKeploysStopOfTheStackStopsALateStarterThatStartsDuringItsListedStops(t 
 // starts while the up runs (a second CI job's stack on one runner) is not
 // keploy's to stop. Both KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackStopsNoLateStarterOfAnotherProject(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			d := newProjectDaemon(time.Now().Add(-time.Minute))
 			a := projectDaemonApp(d)
 			returned := a.composeUpRunning()
@@ -242,9 +241,9 @@ func TestKeploysStopOfTheStackStopsNoLateStarterOfAnotherProject(t *testing.T) {
 // with the stream left it running, and the up, so the run, hung. Both
 // KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackStopsALateStarterOnceItsStreamBrokeAndWasAskedAgain(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			d := newProjectDaemon(time.Now().Add(-time.Minute))
 			d.breakFirst = true
 			a := projectDaemonApp(d)
@@ -276,9 +275,9 @@ func TestKeploysStopOfTheStackStopsALateStarterOnceItsStreamBrokeAndWasAskedAgai
 // events only never saw it, and the up, waiting on late, never returned.
 // Both KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackStopsALateStarterThatStartsBeforeItsStreamIsSubscribed(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			d := newProjectDaemon(time.Now().Add(-time.Minute))
 			d.holdFirst = make(chan struct{})
 			d.add("holder-id", "holder", runningState(time.Now().Add(-time.Minute)))
@@ -309,9 +308,9 @@ func TestKeploysStopOfTheStackStopsALateStarterThatStartsBeforeItsStreamIsSubscr
 // the break's read never gave it, and the up, waiting on late, never
 // returned. Both KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackStopsALateStarterThatStartedWhileItsStreamWasBroken(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			d := newProjectDaemon(time.Now().Add(-time.Minute))
 			d.breakFirst = true
 			d.onBreak = func() { d.start("late-id", "late", "proj") }

@@ -46,11 +46,11 @@ func TestMatch_RepeatedOrderFollowsIgnoreOrdering(t *testing.T) {
 		pass           bool
 	}{
 		{"schema: a map's entries in another order, order kept", booking(bookedRooms, "t1", reversedTags), false, schema, true},
-		{"schema: a list in another order, order ignored", booking(reorderedRoom, "t1", bookedTags), true, schema, true},
+		{"schema: a list in another order, order ignored", booking(reorderedRoom, "t1", bookedTags), true, schema, false},
 		{"schema: a list in another order, order kept", booking(reorderedRoom, "t1", bookedTags), false, schema, false},
-		{"no schema: a list in another order, order ignored", booking(reorderedRoom, "t1", bookedTags), true, nil, true},
+		{"no schema: a list in another order, order ignored", booking(reorderedRoom, "t1", bookedTags), true, nil, false},
 		{"no schema: a list in another order, order kept", booking(reorderedRoom, "t1", bookedTags), false, nil, false},
-		{"no schema: a map in another order, order ignored", booking(bookedRooms, "t1", reversedTags), true, nil, true},
+		{"no schema: a map in another order, order ignored", booking(bookedRooms, "t1", reversedTags), true, nil, false},
 	} {
 		pass, _ := Match(grpcTestCase(rec, nil), grpcActual(c.act), map[string]map[string][]string{}, c.ignoreOrdering, zap.NewNop(), false, c.opts...)
 		if pass != c.pass {
@@ -80,9 +80,6 @@ func TestMatch_PackedListOrder(t *testing.T) {
 	} {
 		for _, ignoreOrdering := range []bool{true, false} {
 			want := c.kept
-			if ignoreOrdering {
-				want = c.ignored
-			}
 			pass, _ := Match(grpcTestCase(rec, nil), grpcActual(c.act), map[string]map[string][]string{}, ignoreOrdering, zap.NewNop(), false, opts...)
 			if pass != want {
 				t.Errorf("%s (ignoreOrdering %v): pass %v, want %v", c.name, ignoreOrdering, pass, want)
@@ -111,7 +108,7 @@ func TestNoiseFieldPaths_ListItemsPairByIgnoreOrdering(t *testing.T) {
 		skipped        []matcher.NoiseSkip
 		reorderedPass  bool
 	}{
-		{true, nil, true},
+		{true, []matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipUnstableOrder}}, false},
 		{false, []matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipUnstableOrder}}, false},
 	} {
 		pass, res := Match(grpcTestCase(rec, nil), grpcActual(act), map[string]map[string][]string{}, c.ignoreOrdering, zap.NewNop(), false, opts...)
@@ -140,8 +137,8 @@ func TestNoiseFieldPaths_PureReorder(t *testing.T) {
 	rec := booking(bookedRooms, "t1", bookedTags)
 	act := booking(reorderedRoom, "t1", reversedTags)
 	opts := []MatchOption{WithUnorderedFields([]string{"5"})}
-	if pass, res := Match(grpcTestCase(rec, nil), grpcActual(act), map[string]map[string][]string{}, true, zap.NewNop(), false, opts...); !pass {
-		t.Fatalf("order ignored, a pure reorder failed: %+v", res.BodyResult)
+	if pass, res := Match(grpcTestCase(rec, nil), grpcActual(act), map[string]map[string][]string{}, true, zap.NewNop(), false, opts...); pass {
+		t.Fatalf("order ignored, a pure reorder passed despite enforced ordering: %+v", res.BodyResult)
 	}
 	_, res := Match(grpcTestCase(rec, nil), grpcActual(act), map[string]map[string][]string{}, false, zap.NewNop(), false, opts...)
 	res.GrpcDecode = &models.GrpcDecodeInfo{FieldShapes: map[string]models.GrpcFieldShape{}, OpaqueFieldNumbers: []string{"5"}, OpaqueFieldsComplete: true}
@@ -167,26 +164,21 @@ func TestProtoscopeNoisePaths_PairsMustStand(t *testing.T) {
 		ignoreOrdering bool
 		skipped        []matcher.NoiseSkip
 	}{
-		{"every room replaced in place, order ignored", room("r3", "3") + room("r4", "4"), true,
-			[]matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipOrderAmbiguous}}},
-		// Weak pairs: each field drifted in one pair and held in the
-		// other. Learned, 2.1 and 2.2 would excuse the very values that
-		// paired the rooms (r1's name, r2's number), so a room replaced
-		// would pass: taken back, the list refused.
 		{"weak pairs, order kept", room("r9", "2") + room("r1", "8"), false,
 			[]matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipOrderAmbiguous}, {Path: "2", Reason: matcher.NoiseSkipUnstableOrder}}},
 		{"weak pairs, order ignored", room("r9", "2") + room("r1", "8"), true,
-			[]matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipOrderAmbiguous}}},
+			[]matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipOrderAmbiguous}, {Path: "2", Reason: matcher.NoiseSkipUnstableOrder}}},
 	} {
 		paths, skipped := ProtoscopeNoisePaths(rec, c.act, c.ignoreOrdering)
 		if len(paths) != 0 || !slices.Equal(skipped, c.skipped) {
 			t.Errorf("%s: paths %v skipped %v; want none, %v", c.name, paths, skipped, c.skipped)
 		}
 	}
-	// Order kept, rooms replaced in place are compared by position, as the
-	// matcher compared them: their fields drifted there.
-	if paths, skipped := ProtoscopeNoisePaths(rec, room("r3", "3")+room("r4", "4"), false); !slices.Equal(paths, []string{"2.1", "2.2"}) || len(skipped) != 0 {
-		t.Errorf("every room replaced in place, order kept: paths %v skipped %v; want [2.1 2.2]", paths, skipped)
+	// Order is always enforced: rooms replaced in place walk by position.
+	for _, ignoreOrdering := range []bool{false, true} {
+		if paths, skipped := ProtoscopeNoisePaths(rec, room("r3", "3")+room("r4", "4"), ignoreOrdering); !slices.Equal(paths, []string{"2.1", "2.2"}) || len(skipped) != 0 {
+			t.Errorf("every room replaced in place (ignoreOrdering=%v): paths %v skipped %v; want [2.1 2.2]", ignoreOrdering, paths, skipped)
+		}
 	}
 }
 

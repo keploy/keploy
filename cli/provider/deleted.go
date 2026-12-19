@@ -10,7 +10,6 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -73,14 +72,11 @@ func deletedSettings() []DeletedSetting {
 // nothing: an older keploy wrote its whole default config into keploy.yml,
 // these keys among it, so that one is not said. Nothing without the switch.
 func (c *CmdConfigurator) checkDeletedSettings(cmd *cobra.Command) error {
-	if !provenswitch.On() {
-		return nil
-	}
 	rows := deletedSettings()
 	for _, row := range rows {
 		for _, name := range row.Flags {
 			if f := cmd.Flags().Lookup(name); f != nil && f.Changed {
-				return fmt.Errorf("unknown flag: --%s: it is deleted under %s (U18: %s); %s", name, provenswitch.Env, row.Row, row.Instead)
+				return fmt.Errorf("unknown flag: --%s: %s (%s)", name, row.Instead, row.Row)
 			}
 		}
 	}
@@ -96,14 +92,14 @@ func (c *CmdConfigurator) checkDeletedSettings(cmd *cobra.Command) error {
 			if inEnv {
 				from = "the environment's " + env
 			}
-			ignored = append(ignored, fmt.Sprintf("%s, from %s (U18: %s; %s)", key, from, row.Row, row.Instead))
+			ignored = append(ignored, fmt.Sprintf("%s, from %s (%s; %s)", key, from, row.Row, row.Instead))
 		}
 		if row.Ignore != nil {
 			row.Ignore(c.cfg)
 		}
 	}
 	if len(ignored) > 0 {
-		c.logger.Warn(fmt.Sprintf("settings keploy deletes are ignored under %s (U18)", provenswitch.Env),
+		c.logger.Warn("deleted settings are ignored",
 			zap.Strings("ignored", ignored),
 			zap.String("next_step", "remove them from keploy.yml, or unset them in the environment"))
 	}

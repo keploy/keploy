@@ -156,11 +156,4 @@ func TestAComposeAppsStopThatKilledOrFailedLeavesTheSetUnjudged(t *testing.T) {
 	if status != models.TestSetStatusAppHalted || err == nil || c.stops != 0 {
 		t.Fatalf("an app that could not be started again: status %s (%v) after %d stops; want APP_HALTED with its error, no stop", status, err, c.stops)
 	}
-
-	provenOn(t, false)
-	off := &composeInstr{}
-	h = composeHarness(t, off)
-	if status := h.runServing(t); status != models.TestSetStatusPassed || off.stops != 0 || off.starts != 0 {
-		t.Fatalf("switch off: status %s, %d stops, %d starts; want PASSED, none", status, off.stops, off.starts)
-	}
 }

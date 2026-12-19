@@ -14,7 +14,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -371,10 +370,9 @@ func HandleTLSConnection(ctx context.Context, logger *zap.Logger, conn net.Conn,
 	// (SilentSinceHandshake); without it, as before.
 	var records *recordConn
 	under := conn
-	if provenswitch.On() {
-		records = newRecordConn(conn)
-		under = records
-	}
+	records = newRecordConn(conn)
+	under = records
+
 	tlsConn := tls.Server(under, config)
 
 	// Perform the handshake

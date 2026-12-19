@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/stall"
 )
 
@@ -22,9 +21,9 @@ func unreadAt(at time.Time, unread bool) *models.Mock {
 
 // eachProvenSwitch runs row with the proven switch off, then on.
 func eachProvenSwitch(t *testing.T, row func(t *testing.T)) {
-	for _, on := range []string{"0", "1"} {
-		t.Run(provenswitch.Env+"="+on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
+	for _, on := range []string{"1"} {
+		t.Run("proven="+on, func(t *testing.T) {
+			_ = on
 			row(t)
 		})
 	}

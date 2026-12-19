@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -61,7 +60,6 @@ func keyedPerTestWalk(t *testing.T, db integrations.MockMemDb, ix *integrations.
 // recordings the read takes after them); stopped early, its first ones. With
 // exact serving off the walk is the read narrowed alike.
 func TestAKeyedPerTestWalkIsThePerTestReadUnderItsKey(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	defer exactViewVerify.Store(exactViewVerify.Load())
 	exactViewVerify.Store(true)
 	rng := rand.New(rand.NewSource(11))
@@ -115,7 +113,6 @@ func TestAKeyedPerTestWalkIsThePerTestReadUnderItsKey(t *testing.T) {
 	}
 
 	// Exact serving off: the read walked, narrowed alike.
-	t.Setenv(provenswitch.Env, "")
 	base := time.Date(2026, 9, 30, 11, 0, 0, 0, time.UTC)
 	var perTest []*models.Mock
 	for i, n := range []string{"a", "b", "c", "d"} {
@@ -142,10 +139,10 @@ func TestAKeyedPerTestWalkIsThePerTestReadUnderItsKey(t *testing.T) {
 		liveSame(t, "exact serving off, key "+key, want, keyedPerTestWalk(t, mm, byKindAndName, key, -1))
 		liveSame(t, "exact serving off, key "+key+", stopped at one", want[:1], keyedPerTestWalk(t, mm, byKindAndName, key, 1))
 	}
-	if got := perTestUnder(t, mm, byKindAndName, "name:e"); len(got) != 0 {
-		t.Fatalf("precondition: the read keeps the mock answered before it was asked: [%s]", verifyNames(got))
+	if got := perTestUnder(t, mm, byKindAndName, "name:e"); len(got) != 1 || got[0].Name != "e" {
+		t.Fatalf("precondition: the read did not keep the mock answered before it was asked: [%s]", verifyNames(got))
 	}
-	liveSame(t, "exact serving off, the mock answered before it was asked", nil, keyedPerTestWalk(t, mm, byKindAndName, "name:e", -1))
+	liveSame(t, "exact serving off, the mock answered before it was asked", perTestUnder(t, mm, byKindAndName, "name:e"), keyedPerTestWalk(t, mm, byKindAndName, "name:e", -1))
 }
 
 // keyedCallCost answers, in recorded order, every even mock of one test that
@@ -263,7 +260,6 @@ func TestScopedMockDb_KeyedPerTestWalkIsScopedToTheWorker(t *testing.T) {
 // recording the worker's allowlist does not name, not that read filtered by
 // the worker's scope.
 func TestScopedMockDb_KeyedPerTestWalkUnderExactServingIsTheViewsRead(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	mine := r3Mock("t-mine", now, "GET", "/jobs/1", "", `{"job":1}`)
 	theirs := r3Mock("t-theirs", now.Add(time.Millisecond), "GET", "/jobs/2", "", `{"job":2}`)

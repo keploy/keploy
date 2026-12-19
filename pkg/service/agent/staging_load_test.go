@@ -229,7 +229,6 @@ func TestStoringASetSeedsItsStatementCatalogOnce(t *testing.T) {
 // them unstaged, and every such call missed. What tests own is still read
 // only as each test opens.
 func TestTheExactStagingStagesThePoolsMocksFromDisk(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "1")
 	p := &exactProxy{}
 	a := diskAgent(t, p,
@@ -313,7 +312,6 @@ func (p *workerExactProxy) SetRecordingSource(src func(kind models.Kind, keys []
 // staging lands, the previous set's worker scope is withdrawn: names are
 // unique only within a set.
 func TestTheExactStagingStagesTheWorkerScopesMocksFromDisk(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "1")
 	defer models.RegisterRequestKeys(models.HTTP, func(m *models.Mock) []string {
 		if m.Name == "test-a" {
@@ -557,7 +555,6 @@ func TestAStoreSeedsTheProxyWithItsRecordedDestinations(t *testing.T) {
 // before any staging, and one it never reached is not. A store with no
 // on-disk store seeds none, replacing the previous store's.
 func TestAStoreSeedsTheProxyWithThePortsItsRecordingReached(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	at := func(name, addr string, d time.Duration, startedByTests bool) *models.Mock {
 		m := stageMock(name, "/q", stageT0.Add(d))
 		m.Spec.Metadata["destAddr"] = addr
@@ -628,7 +625,6 @@ func (p *ofKindProxy) SetRecordedOfKind(src func(kind models.Kind, visit func(na
 // and the source still ranges the whole set, those of the other tests and of
 // the startup band included.
 func TestEveryStagingHandsTheProxyTheSetAsRecorded(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "0")
 	diskListed(t, models.HTTP)
 	a, rp, _ := stagingStore(t)
 	p := &ofKindProxy{recordingProxy: rp}
@@ -678,9 +674,9 @@ func (p *recordedSetProxy) SetRecordedOfKind(src func(kind models.Kind, visit fu
 // set as the client sent it (models.TestModeInfo.LoadSeq), whichever tier
 // holds it, so a parser orders frames of one time as recorded.
 func TestEveryMockKeepsItsPlaceInTheSetWhicheverTierHoldsIt(t *testing.T) {
-	for _, sw := range []string{"0", "1"} {
+	for _, sw := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+sw, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", sw)
+			_ = sw
 			t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "1")
 			diskListed(t, models.HTTP)
 			var filtered []*models.Mock
@@ -746,9 +742,9 @@ func TestEveryMockKeepsItsPlaceInTheSetWhicheverTierHoldsIt(t *testing.T) {
 // Resident mock stores (no on-disk store) seed BOTH recorded HTTP/2 and HTTP/1
 // destinations onto the proxy when published, and an empty store clears them.
 func TestResidentStoreSeedsH2AndHTTP1Destinations(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			h2 := &models.Mock{
 				Name: "in-test-h2",
 				Kind: models.HTTP2,
@@ -842,9 +838,9 @@ func serveBootHTTP(t *testing.T, mm *proxyPkg.MockManager, host, path string) (i
 // on every test without pulling in exact-cutoff or other tests' post-cutoff
 // mocks, in both strict and lax mock-window modes.
 func TestBootTimeReadsStayInStartupTierAndExcludePostCutoffMocks(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "1")
 			boot1 := stageMock("boot-items", "/v1/items", stageT0.Add(-20*time.Second))
 			boot1.Spec.Metadata[models.MetadataLifetimeKey] = "per-test"
@@ -944,9 +940,9 @@ func TestBootTimeReadsStayInStartupTierAndExcludePostCutoffMocks(t *testing.T) {
 // excluding both exact-cutoff mocks (place == cutoff) and other tests'
 // post-cutoff mocks from startup, per-test, and session tiers.
 func TestMappedWindowLaxModeExcludesCutoffAndPostCutoffMocksFromAllTiers(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "0")
 			boot1 := stageMock("boot-items", "/v1/items", stageT0.Add(-20*time.Second))
 			boot2 := stageMock("boot-settings", "/v1/settings", stageT0.Add(-5*time.Second))

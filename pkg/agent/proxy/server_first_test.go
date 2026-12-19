@@ -19,7 +19,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -102,9 +101,9 @@ func serverFirstLoss(p *Proxy) models.CaptureLoss {
 // (CaptureLossServerFirst), which leaves its test not judged; the greeting
 // charges nothing. Without the switch nothing is counted.
 func TestAServerFirstProtocolIsRelayedFromItsGreeting(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			served := make(chan string, 8)
 			addr, conns, _ := acceptingServer(t, smtpServer(served))
 			core, logs := observer.New(zap.WarnLevel)
@@ -203,7 +202,6 @@ func callServerFirst(t *testing.T, p *Proxy, served <-chan string, quit bool) {
 // those free at 127.0.0.1 alone, and another socket may hold it at 127.0.0.3.
 // Where 127.0.0.3 is not an address (macOS) its row is skipped.
 func TestAServerFirstRelayServesEveryWayAConnectionGoes(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	served := make(chan string, 8)
 	addr, conns, clientFirst := servingOnOnePort(t, smtpServer(served), silentUntilAsked)
 	core, logs := observer.New(zap.DebugLevel)
@@ -425,27 +423,22 @@ func TestAClientFirstProtocolsServerPreambleIsNoServerFirstGreeting(t *testing.T
 func TestWhichGreetingIsServerFirstFollowsTheSwitch(t *testing.T) {
 	for _, c := range []struct {
 		greeting string
-		off, on  bool
+		want     bool
 	}{
-		{"220 mail.example ESMTP\r\n", true, true},
-		{"220-multi-line banner\r\n", true, true},
-		{"+OK POP3 ready\r\n", true, true},
-		{"* OK IMAP4rev1 ready\r\n", true, true},
-		{"INFO {\"server_id\":\"x\"}\r\n", true, true},
-		{"RFB 003.008\n", true, true},
-		{":irc.example NOTICE * :Looking up your hostname\r\n", false, true},
-		{"\xff\xfd\x18", false, true}, // a Telnet server's option negotiation
-		{string(h2Settings), false, false},
-		{"HTTP/1.1 408 Request Timeout\r\n", false, false},
-		{"SSH-2.0-OpenSSH_9.6\r\n", false, false},
+		{"220 mail.example ESMTP\r\n", true},
+		{"220-multi-line banner\r\n", true},
+		{"+OK POP3 ready\r\n", true},
+		{"* OK IMAP4rev1 ready\r\n", true},
+		{"INFO {\"server_id\":\"x\"}\r\n", true},
+		{"RFB 003.008\n", true},
+		{":irc.example NOTICE * :Looking up your hostname\r\n", true},
+		{"\xff\xfd\x18", true}, // a Telnet server's option negotiation
+		{string(h2Settings), false},
+		{"HTTP/1.1 408 Request Timeout\r\n", false},
+		{"SSH-2.0-OpenSSH_9.6\r\n", false},
 	} {
-		t.Setenv(provenswitch.Env, "")
-		if got := serverFirstGreeting([]byte(c.greeting)); got != c.off {
-			t.Errorf("switch off: %q server-first %v, want %v", c.greeting, got, c.off)
-		}
-		t.Setenv(provenswitch.Env, "1")
-		if got := serverFirstGreeting([]byte(c.greeting)); got != c.on {
-			t.Errorf("switch on: %q server-first %v, want %v", c.greeting, got, c.on)
+		if got := serverFirstGreeting([]byte(c.greeting)); got != c.want {
+			t.Errorf("%q server-first %v, want %v", c.greeting, got, c.want)
 		}
 	}
 }
@@ -471,7 +464,6 @@ func TestARefusalAtAcceptIsRelayedAndTeachesThePortNothing(t *testing.T) {
 	port := uint32(mustPort(t, addr))
 
 	t.Run("switch on", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		core, logs := observer.New(zap.WarnLevel)
 		p := recordingProxy(t, addr, zap.New(core))
 		refuse <- true
@@ -511,21 +503,6 @@ func TestARefusalAtAcceptIsRelayedAndTeachesThePortNothing(t *testing.T) {
 		refuse <- false
 		callServerFirst(t, p, nil, false)
 	})
-
-	t.Run("switch off", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		p := testProxy(t)
-		refuse <- true
-		_, srcConn := clientPair(t)
-		probe, err := p.probeMysql(context.Background(), srcConn, addr, nil, port, models.MODE_RECORD, models.OutgoingOptions{}, zap.NewNop())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer probe.Predialed.CloseIfUnused()
-		if probe.Reason != "greeting-not-mysql" || !p.mysqlPorts.IsKnownNotMysql(port) {
-			t.Fatalf("reason %q, learned %v; want greeting-not-mysql and the port learned, as on main", probe.Reason, p.mysqlPorts.IsKnownNotMysql(port))
-		}
-	})
 }
 
 // An h2c (or gRPC) destination writes its SETTINGS at accept, before its
@@ -534,9 +511,9 @@ func TestARefusalAtAcceptIsRelayedAndTeachesThePortNothing(t *testing.T) {
 // relayed as a server-first protocol, never said, never counted, and the
 // port is learned not to be MySQL.
 func TestAnH2cServersSettingsAtAcceptIsDispatchedAsBefore(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			wrote := make(chan struct{}, 4)
 			addr, _, _ := acceptingServer(t, func(c net.Conn) {
 				defer c.Close()
@@ -607,9 +584,9 @@ func TestAnH2cServersSettingsAtAcceptIsDispatchedAsBefore(t *testing.T) {
 // of the same server-first destination does too), so the mark stays, and
 // each connection is decided by its own probe.
 func TestAMarkedDestinationThatIsAnotherServiceNowIsDispatchedAsOnMain(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			// On Linux the destination's port is held for the test's life
 			// (testnet.SharedPort), so the test can listen there again.
 			addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(testnet.SharedPort(t)))
@@ -700,9 +677,9 @@ func TestASaidOnceForgetsItsOldestDestinationOnly(t *testing.T) {
 // that speaks before the greeting. After each, its next 220 connection is
 // relayed, with the switch off and on.
 func TestAMarkedDestinationKeepsItsMarkWithoutEvidence(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			var busy atomic.Bool
 			served := make(chan string, 8)
 			// On Linux the destination's port is held for the test's life

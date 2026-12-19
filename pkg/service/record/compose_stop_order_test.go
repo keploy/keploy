@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -59,9 +58,9 @@ func (s *stopCallComposeInstr) Run(ctx context.Context, _ models.RunOptions) mod
 // mode, so a recording that drained first (as default-mode compose did) left
 // that call out, and every replay named it a miss after the last test.
 func TestStart_AComposeRecordingKeepsTheCallTheAppMakesAsItStops(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			f := &fakeInstr{
 				mappings: make(chan models.TestMockMapping),
 				incoming: make(chan *models.TestCase),

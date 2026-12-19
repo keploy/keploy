@@ -5,14 +5,13 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
 func TestWithAbsentResponseHeaders_ExcusesAbsentOnlyInBothModes(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			t.Run("absent_allowed_key_excused", func(t *testing.T) {
 				tc := &models.TestCase{
@@ -176,9 +175,9 @@ func TestWithAbsentResponseHeaders_ProtectedHeadersFailClosed(t *testing.T) {
 		"Idempotency-Key",
 		"Www-Authenticate",
 	}
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			for _, hdr := range protected {
 				t.Run(hdr, func(t *testing.T) {
 					expectedHdrs := map[string]string{
@@ -225,9 +224,9 @@ func TestWithAbsentResponseHeaders_ProtectedHeadersFailClosed(t *testing.T) {
 // WithAbsentResponseHeaders.
 func TestMatch_InnerLoopProtectedAbsentResponseHeaderGuard(t *testing.T) {
 	protected := []string{"X-Api-Key", "X-Auth-Token", "X-Session-Token", "X-Client-Secret", "Authorization", "Set-Cookie"}
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			for _, hdr := range protected {
 				t.Run(hdr, func(t *testing.T) {
 					tc := &models.TestCase{

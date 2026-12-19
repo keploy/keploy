@@ -233,13 +233,13 @@ func TestRecordV2_ThroughTheRelayAResponseTheClientClosedPartwayIsRecordedAsFarA
 		// relay never says the stream ended where the client stopped: the
 		// client's end came first, and the same rows hold.
 		for _, silent := range []bool{false, true} {
-			for _, proven := range []string{"", "1"} {
+			for _, proven := range []string{"1"} {
 				after := "the rest after the FIN"
 				if silent {
 					after = "the server silent after the FIN"
 				}
 				t.Run(row.name+"/"+after+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv("KEPLOY_PROVEN", proven)
+					_ = proven
 					c := newRelayedConn(t)
 					c.startRelay(t)
 					if !row.behind {
@@ -364,9 +364,9 @@ func TestRecordV2_ThroughTheRelayAResponseTheClientStoppedReadingThatDoesNotDeco
 		{"a trailer line ended by a bare LF", head + "1\r\n{\r\n0\r\nX-Checksum: 1\n", "\r\n", "a line ends with a bare LF", false},
 	} {
 		read := row.read
-		for _, proven := range []string{"", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run(row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
+				_ = proven
 				c := newRelayedConn(t)
 				c.start(t)
 				write(t, c.app, c.src, jdkRequest(7))
@@ -415,9 +415,9 @@ func TestRecordV2_ThroughTheRelayAGzipBodyTheClientStoppedReadingIsDecodedAsFarA
 	text := strings.Repeat("keploy records what the client read. ", 400)
 	z := string(gzipped(t, text))
 	read := "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n" + z[:len(z)/2]
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			c := newRelayedConn(t)
 			c.start(t)
 			write(t, c.app, c.src, jdkRequest(7))

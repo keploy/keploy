@@ -406,8 +406,8 @@ func TestMatchDiagCarriesTheComparedPool(t *testing.T) {
 				body: []byte(`{"unrelated":"live"}`),
 				raw:  []byte("POST /api/orders HTTP/1.1\r\nHost: 192.0.2.20\r\n\r\n{\"unrelated\":\"live\"}"),
 			},
-			wantPhase: models.MatchPhaseBody,
-			wantSurv:  true,
+			wantPhase: models.MatchPhaseSchema,
+			wantSurv:  false,
 		},
 	}
 

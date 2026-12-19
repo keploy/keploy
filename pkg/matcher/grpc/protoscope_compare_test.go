@@ -80,10 +80,10 @@ func TestMatch_ProtoscopeHonoursIgnoreOrdering(t *testing.T) {
 		}
 	})
 
-	t.Run("ignoreOrdering true: a reordered repeated field matches", func(t *testing.T) {
+	t.Run("ignoreOrdering true: a reordered repeated field still differs", func(t *testing.T) {
 		_, res := Match(grpcTestCase(rec, nil), grpcActual(act), map[string]map[string][]string{}, true, zap.NewNop(), false)
-		if !decodedDataNormal(res) {
-			t.Fatalf("ignoreOrdering is true; got a mismatch for a reorder alone")
+		if decodedDataNormal(res) {
+			t.Fatalf("order is always enforced; got a match for a reordered repeated field")
 		}
 	})
 
@@ -274,17 +274,17 @@ func TestMatch_PackedListIgnoringOrder(t *testing.T) {
 		pass           bool
 		noise          map[string][]string
 	}{
-		{"varints permuted", "3: {`010203`}", "3: {`030102`}", map[string]models.GrpcFieldShape{"3": varints}, true, true, nil},
-		{"varints permuted, nested", nested("010203"), nested("030102"), map[string]models.GrpcFieldShape{"4.3": varints}, true, true, nil},
-		{"varints of several bytes permuted", "3: {`ac0201`}", "3: {`01ac02`}", map[string]models.GrpcFieldShape{"3": varints}, true, true, nil},
-		{"fixed32s permuted", "3: {`0100000002000000`}", "3: {`0200000001000000`}", map[string]models.GrpcFieldShape{"3": fixed32s}, true, true, nil},
-		{"written as a message, then as hex", written(vs(8, 1)), written(vs(1, 8)), map[string]models.GrpcFieldShape{"3": varints}, true, true, nil},
-		{"written as a string", written(vs(0x41, 0x42, 0x43)), written(vs(0x43, 0x41, 0x42)), map[string]models.GrpcFieldShape{"3": varints}, true, true, nil},
-		{"varints written as a float with its remark after the braces", written(vs(9, 0, 0, 0, 0, 0, 0, 8184)), written(vs(0, 0, 0, 9, 0, 0, 0, 8184)), map[string]models.GrpcFieldShape{"3": varints}, true, true, nil},
-		{"fixed32s written as a message", written(cat(e1, e2, e3)), written(cat(e3, e1, e2)), map[string]models.GrpcFieldShape{"3": fixed32s}, true, true, nil},
-		{"split across records", written(vs(1, 2), vs(3)), written(vs(3, 1), vs(2)), map[string]models.GrpcFieldShape{"3": varints}, true, true, nil},
-		{"one element per line", "1: {\"o-1\"}\n3: 1\n3: 2\n3: 3", "1: {\"o-1\"}\n3: {`0301`}\n3: 2", map[string]models.GrpcFieldShape{"3": varints}, true, true, nil},
-		{"varints written in more bytes than they need, permuted", "3: {`810002`}", "3: {`028100`}", map[string]models.GrpcFieldShape{"3": varints}, true, true, nil},
+		{"varints permuted", "3: {`010203`}", "3: {`030102`}", map[string]models.GrpcFieldShape{"3": varints}, true, false, nil},
+		{"varints permuted, nested", nested("010203"), nested("030102"), map[string]models.GrpcFieldShape{"4.3": varints}, true, false, nil},
+		{"varints of several bytes permuted", "3: {`ac0201`}", "3: {`01ac02`}", map[string]models.GrpcFieldShape{"3": varints}, true, false, nil},
+		{"fixed32s permuted", "3: {`0100000002000000`}", "3: {`0200000001000000`}", map[string]models.GrpcFieldShape{"3": fixed32s}, true, false, nil},
+		{"written as a message, then as hex", written(vs(8, 1)), written(vs(1, 8)), map[string]models.GrpcFieldShape{"3": varints}, true, false, nil},
+		{"written as a string", written(vs(0x41, 0x42, 0x43)), written(vs(0x43, 0x41, 0x42)), map[string]models.GrpcFieldShape{"3": varints}, true, false, nil},
+		{"varints written as a float with its remark after the braces", written(vs(9, 0, 0, 0, 0, 0, 0, 8184)), written(vs(0, 0, 0, 9, 0, 0, 0, 8184)), map[string]models.GrpcFieldShape{"3": varints}, true, false, nil},
+		{"fixed32s written as a message", written(cat(e1, e2, e3)), written(cat(e3, e1, e2)), map[string]models.GrpcFieldShape{"3": fixed32s}, true, false, nil},
+		{"split across records", written(vs(1, 2), vs(3)), written(vs(3, 1), vs(2)), map[string]models.GrpcFieldShape{"3": varints}, true, false, nil},
+		{"one element per line", "1: {\"o-1\"}\n3: 1\n3: 2\n3: 3", "1: {\"o-1\"}\n3: {`0301`}\n3: 2", map[string]models.GrpcFieldShape{"3": varints}, true, false, nil},
+		{"varints written in more bytes than they need, permuted", "3: {`810002`}", "3: {`028100`}", map[string]models.GrpcFieldShape{"3": varints}, true, false, nil},
 		// Only order is ignored: an element's bytes compare as with order
 		// kept.
 		{"a bool written as 2", "3: {`0200`}", "3: {`0001`}", map[string]models.GrpcFieldShape{"3": bools}, true, false, nil},
@@ -367,8 +367,8 @@ func TestMatch_APackedListUnderARepeatedMessage(t *testing.T) {
 	noise := map[string][]string{"body.4.3": {"^7$"}}
 	rec := "4: {\n  1: 1\n  3: {`010203`}\n}\n4: {\n  1: 2\n  3: 7\n  3: {`0102`}\n}"
 	live := "4: {\n  1: 1\n  3: {`030102`}\n}\n4: {\n  1: 2\n  3: 7\n  3: {`0102`}\n}"
-	if _, res := Match(grpcTestCase(rec, noise), grpcActual(live), map[string]map[string][]string{}, true, zap.NewNop(), false, packed); !decodedDataNormal(res) {
-		t.Error("a list permuted beside an element holding the same allowed value failed")
+	if _, res := Match(grpcTestCase(rec, noise), grpcActual(live), map[string]map[string][]string{}, true, zap.NewNop(), false, packed); decodedDataNormal(res) {
+		t.Error("a list permuted beside an element holding the same allowed value passed despite enforced ordering")
 	}
 	live = "4: {\n  1: 1\n  3: {`030102`}\n}\n4: {\n  1: 2\n  3: 8\n  3: {`0102`}\n}"
 	_, res := Match(grpcTestCase(rec, noise), grpcActual(live), map[string]map[string][]string{}, true, zap.NewNop(), false, packed)

@@ -390,7 +390,6 @@ func claimWithLines(keyID string, n int) (req, answer string) {
 // and only the key's places are kept. A parse of these 1.3 MB sections costs
 // a million allocations and over 100 MB.
 func TestAnEchoedWriteIsReadInAboutACopyOfItsText(t *testing.T) {
-	switchOff(t)
 	req, answer := claimWithLines(recKeyID, 20000)
 	m := mongoMock(req, answer)
 	allocs, bytes, got := ingestCost(m)

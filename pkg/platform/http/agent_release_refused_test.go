@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 var errRestartedSetup = errors.New("failed to set keploy's restarted agent up again (store-mocks): 500")
@@ -31,9 +29,9 @@ func awaitNoAsk(t *testing.T, ag *handoverAgent, d time.Duration, what string) {
 // settings: so does every release this run asks for until it ends. The next
 // run's release goes on. Both KEPLOY_PROVEN modes.
 func TestAFailedSetupEndsEveryReleaseOfTheRunWithNoRequestInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			ag := newHandoverAgent(t, "ok", nil)
 			resume := ag.s.holdReleases(context.Background())
 
@@ -83,9 +81,9 @@ func TestAFailedSetupEndsEveryReleaseOfTheRunWithNoRequestInEveryMode(t *testing
 // A failed setup ends a held release at once, even while another hold is
 // still on: it is never held for good. Both KEPLOY_PROVEN modes.
 func TestAFailedSetupEndsAReleaseAnotherHoldStillHoldsInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			ag := newHandoverAgent(t, "ok", nil)
 			first := ag.s.holdReleases(context.Background())
 			second := ag.s.holdReleases(context.Background())
@@ -116,9 +114,9 @@ func TestAFailedSetupEndsAReleaseAnotherHoldStillHoldsInEveryMode(t *testing.T) 
 // A release the run asks for later ends at once too, asking the agent
 // nothing at all. Both KEPLOY_PROVEN modes.
 func TestAFailedSetupWithNoHoldCutsAReleaseWhoseRequestIsOutInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			ag := newHandoverAgent(t, "ok", make(chan struct{}))
 
 			released := make(chan error, 1)
@@ -175,9 +173,9 @@ func (r answeredThenRefused) RoundTrip(req *http.Request) (*http.Response, error
 // that failure, not as released: refuseRun comes once the agent's answer is
 // in hand and before the release has read it. Both KEPLOY_PROVEN modes.
 func TestAFailedSetupWithNoHoldEndsAReleaseTheAgentAnsweredInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			ag := newHandoverAgent(t, "ok", nil)
 			base := ag.a.client.Transport
 			if base == nil {
@@ -202,9 +200,9 @@ func TestAFailedSetupWithNoHoldEndsAReleaseTheAgentAnsweredInEveryMode(t *testin
 // whatever net/http does with a request whose context is cut, and the
 // release's context carries the failure. Both KEPLOY_PROVEN modes.
 func TestARefusedReleaseIsNotLetPostWithNoHoldInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			ag := newHandoverAgent(t, "ok", nil)
 			ctx, cut := context.WithCancelCause(context.Background())
 			defer cut(nil)

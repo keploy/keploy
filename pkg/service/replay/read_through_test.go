@@ -10,9 +10,9 @@ import (
 
 func TestReadThroughMockState_ExcludedFromTestOwnershipAndPerTestAssertion(t *testing.T) {
 	t0 := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 
 			rtState := models.MockState{
 				Name:        "mock-rt-0123456789abcdef",

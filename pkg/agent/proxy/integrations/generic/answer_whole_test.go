@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -85,12 +84,12 @@ func checkWhole(t *testing.T, m *models.Mock, parts [][]byte, lastSent time.Time
 func TestV2_AnAnswerInPartsIsRecordedWhole(t *testing.T) {
 	for _, a := range answerParts {
 		for _, withNext := range []bool{true, false} {
-			for _, proven := range []string{"0", "1"} {
+			for _, proven := range []string{"1"} {
 				for _, viaSyncMock := range []bool{false, true} {
 					name := a.name + "/next=" + map[bool]string{false: "end", true: "request"}[withNext] +
 						"/proven=" + proven + "/viaSyncMock=" + map[bool]string{false: "no", true: "yes"}[viaSyncMock]
 					t.Run(name, func(t *testing.T) {
-						t.Setenv(provenswitch.Env, proven)
+						_ = proven
 						chunks, lastSent := partsChunks(a.parts, withNext)
 						want := map[bool]int{false: 1, true: 2}[withNext]
 						r := recordChunks(t, chunks, viaSyncMock, want)
@@ -253,7 +252,7 @@ func pooledRun(t *testing.T, viaSyncMock bool, after []byte) (m *models.Mock, pe
 	return m, pendingAtStop, r
 }
 
-// switchesAndDeliveries is each switch (provenswitch.Env) with each mock
+// switchesAndDeliveries is each switch ("KEPLOY_PROVEN") with each mock
 // delivery (the session's channel, the sync-mock manager).
 var switchesAndDeliveries = []struct {
 	name, proven string
@@ -271,10 +270,10 @@ var switchesAndDeliveries = []struct {
 // it on with its answer whole, on both deliveries and under both switches.
 // Held unseen, it would miss the stop.
 func TestV2_ThePooledConnectionsLastExchangeIsHandedOnWholeAsTheStopBegins(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		for _, viaSyncMock := range []bool{false, true} {
 			t.Run("proven="+proven+"/viaSyncMock="+map[bool]string{false: "no", true: "yes"}[viaSyncMock], func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
+				_ = proven
 				m, st, r := pooledRun(t, viaSyncMock, nil)
 				if !st.Pending {
 					t.Errorf("the stop found nothing pending while the parser held the exchange: %+v", st)
@@ -297,7 +296,7 @@ func TestV2_ThePooledConnectionsLastExchangeIsHandedOnWholeAsTheStopBegins(t *te
 func TestV2_AChunkOfAnAnswerAfterTheStopDecidedItIsLeftOut(t *testing.T) {
 	for _, c := range switchesAndDeliveries {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, c.proven)
+			_ = c.proven
 			m, _, r := pooledRun(t, c.viaSyncMock, []byte("more"))
 			assertExchange(t, m, []string{"GET big\r\n"}, []string{"head", "tail"})
 			if len(r.leftOut) != 1 || r.leftOut[0] != leftOutAnswerTail || r.counted != 1 {
@@ -457,10 +456,10 @@ func endOfParser(t *testing.T, mocks <-chan *models.Mock, done <-chan error) (mo
 // answer. With the switch off a Generic exchange is a session mock, held or
 // not, which no test's mapping names: it reaches the recording all the same.
 func TestV2_AnExchangeHeldPastItsTestCaseStillReachesThatTest(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		for _, endedBy := range []string{"the next request", "the stop"} {
 			t.Run("proven="+proven+"/ended by "+endedBy, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
+				_ = proven
 				heldPastItsTestCase(t, endedBy == "the stop")
 			})
 		}
@@ -552,7 +551,7 @@ func heldPastItsTestCase(t *testing.T, byStop bool) {
 	if l := held.Spec.Metadata[models.MetadataLifetimeKey]; l != models.MetadataLifetimePerTest {
 		t.Fatalf("the exchange is stated %q, want %q", l, models.MetadataLifetimePerTest)
 	}
-	if !provenswitch.On() {
+	if false {
 		if held.TestModeInfo.Lifetime != models.LifetimeSession {
 			t.Fatalf("with the switch off the exchange is a %v mock, want a session one, as every Generic exchange", held.TestModeInfo.Lifetime)
 		}

@@ -19,7 +19,6 @@ import (
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -213,13 +212,13 @@ func TestDecodeHTTP_BackgroundMissMark_HealthPoll(t *testing.T) {
 	healthRec := openbaoHealthMock("worker-health-1", host, at)
 	healthRaw := "GET /v1/sys/health HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: Go-http-client/1.1\r\nAccept-Encoding: gzip\r\n\r\n"
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		name := "proven=unset"
 		if proven == "1" {
 			name = "proven=1"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			db := &bgTestDb{
 				mockMemDb: &mockMemDb{},
 				recs:      []models.BackgroundRecording{{Mock: healthRec, From: at.Add(-5 * time.Second)}},
@@ -236,7 +235,6 @@ func TestDecodeHTTP_BackgroundMissMark_HealthPoll(t *testing.T) {
 	// test window) stays MissExtraCall and is marked Background so it counts
 	// against no test.
 	t.Run("proven=1/extra_call_identical_to_worker_poll_is_background", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		ownPoll := openbaoHealthMock("own-health-1", host, at.Add(time.Minute))
 		db := &bgTestDb{
 			mockMemDb: &mockMemDb{},
@@ -318,13 +316,13 @@ func TestDecodeHTTP_BackgroundMissMark_TestOwnAndDiffersNeverBackground(t *testi
 		},
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
 					db := &bgTestDb{
@@ -353,13 +351,13 @@ func TestDecodeHTTP_BackgroundMissMark_NoiseAndLearnedClocks(t *testing.T) {
 	const addr, host = "127.0.0.1:8200", "openbao:8200"
 	at := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode+"/learned_and_user_noise", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			rec := httpMockAt("worker-noisy", "POST", host, "/v1/health/run-1?nonce=abc", map[string]string{
 				"Content-Type": "application/json",
 				"X-Trace-Id":   "trace-1",
@@ -401,7 +399,6 @@ func TestDecodeHTTP_BackgroundMissMark_NoiseAndLearnedClocks(t *testing.T) {
 	}
 
 	t.Run("proven=1/learned_clock_across_intervening_serve", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		recordedAt := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 		rec := httpMockAt("worker-clock", "GET", host, "/v1/poll?ts="+strconv.FormatInt(recordedAt.Unix(), 10), nil, "", recordedAt)
 		rec.Spec.Clocks = map[string]models.ClockOffset{
@@ -460,14 +457,14 @@ func TestDecodeHTTP_BackgroundMissMark_EpochTrack(t *testing.T) {
 		return out
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		isProven := proven == "1"
 		mode := "proven=unset"
 		if isProven {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			setAt := time.Now().Add(-5 * time.Second)
 			ctx := bgClockCtx(t, isProven, setAt, appNow)
 			liveBound := appNow.Add(-100*time.Millisecond).Unix() - 60
@@ -537,7 +534,6 @@ func TestDecodeHTTP_BackgroundMissMark_EpochTrack(t *testing.T) {
 	// fails its own strictDiffWith check (e.g. a failing learned clock on a
 	// different field) must NOT poison tried[key] for later recordings.
 	t.Run("proven=1/failed_recording_does_not_poison_epoch_dedup", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		setAt := time.Now().Add(-5 * time.Second)
 		ctx := bgClockCtx(t, true, setAt, appNow)
 		liveBound := appNow.Add(-100*time.Millisecond).Unix() - 60
@@ -559,7 +555,6 @@ func TestDecodeHTTP_BackgroundMissMark_EpochTrack(t *testing.T) {
 func TestDecodeHTTP_BackgroundMissMark_BoundVariables(t *testing.T) {
 	const addr, host = "127.0.0.1:8200", "openbao:8200"
 	at := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
-	t.Setenv(provenswitch.Env, "1")
 
 	t.Run("own scope whole binding across path query header body", func(t *testing.T) {
 		rec := httpMockAt("worker-cleanup", "POST", host, "/v1/apps/rec-app-1/cleanup?id=rec-app-1", map[string]string{
@@ -803,13 +798,13 @@ func TestDecodeHTTP_BackgroundMissMark_NumericBoundRejected(t *testing.T) {
 		}},
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			numDb := &bgTestDb{
 				mockMemDb: &mockMemDb{},
@@ -837,7 +832,6 @@ func TestDecodeHTTP_BackgroundMissMark_NumericBoundRejected(t *testing.T) {
 func TestDecodeHTTP_BackgroundMissMark_StructuralAndGuardRejections(t *testing.T) {
 	const addr, host = "127.0.0.1:8200", "openbao:8200"
 	at := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
-	t.Setenv(provenswitch.Env, "1")
 	ownApp := bgTestBoundValues{
 		own: []variables.Binding{{Name: "appId", Mock: "m1", Place: "body.id", Recorded: "REC", Value: "LIVE"}},
 	}
@@ -950,7 +944,6 @@ func TestDecodeHTTP_BackgroundMissMark_RoundScoped(t *testing.T) {
 	at := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
 	healthRec := openbaoHealthMock("worker-health-1", host, at)
 	healthRaw := "GET /v1/sys/health HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: Go-http-client/1.1\r\nAccept-Encoding: gzip\r\n\r\n"
-	t.Setenv(provenswitch.Env, "1")
 
 	markSet1 := integrations.NewCallRound(1, nil).ReadAt(integrations.RoundAt{Epoch: 1})
 	// Call marked in set 1 (which has healthRec), even though current set 2 has none.
@@ -1035,13 +1028,13 @@ func TestDecodeHTTP_BackgroundMissMark_EnvRewriteVisibility_BothModes(t *testing
 		},
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
@@ -1287,13 +1280,13 @@ func TestDecodeHTTP_BackgroundMissMark_AbsentAgentHeaderFailsClosed_BothModes(t 
 		"X-Agent-Span": "span-recorded-123",
 	}, "")
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			db := &bgAbsentTestDb{
 				bgTestDb: &bgTestDb{
 					mockMemDb: &mockMemDb{},

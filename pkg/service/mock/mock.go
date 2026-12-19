@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/ids"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/record"
 	"go.keploy.io/server/v3/utils"
 	stallclock "go.keploy.io/server/v3/utils/stall"
@@ -215,11 +214,11 @@ const agentEpilogueTimeout = 10 * time.Second
 // project, before a record can read what each test did: a run that could
 // only end unjudged is refused up front instead.
 func (m *mockService) refuseProvenDocker(verb string) error {
-	if !provenswitch.On() || !utils.IsDockerCmd(utils.CmdType(m.config.CommandType)) {
+	if !utils.IsDockerCmd(utils.CmdType(m.config.CommandType)) {
 		return nil
 	}
-	return fmt.Errorf("keploy mock %[1]s with %[2]s runs the test command natively in this release: inside a container keploy cannot tell which process runs the tests, or read what each of them did. "+
-		"Run the test command itself through keploy (keploy mock %[1]s -c \"go test -p 1 -json ./...\"), or unset %[2]s", verb, provenswitch.Env)
+	return fmt.Errorf("keploy mock %[1]s runs the test command natively: inside a container keploy cannot tell which process runs the tests, or read what each of them did. "+
+		"Run the test command itself through keploy (keploy mock %[1]s -c \"go test -p 1 -json ./...\")", verb)
 }
 
 // isDockerCompose reports whether the wrapped command is a compose project.

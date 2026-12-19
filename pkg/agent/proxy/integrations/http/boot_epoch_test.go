@@ -10,7 +10,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -106,9 +105,9 @@ func TestStartupBootEpoch_HTTPBothInstancesGetLastBoot200(t *testing.T) {
 		},
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			for _, v := range variants {
 				t.Run(v.name, func(t *testing.T) {
 					mm := proxy.NewMockManager(nil, nil, zap.NewNop())
@@ -182,9 +181,9 @@ func TestStartupBootEpoch_StatefulCursorStaysWithinLastBoot(t *testing.T) {
 	hdrs := http.Header{"Host": {"config-service.internal"}, "Accept": {"application/json"}}
 	ctx := context.Background()
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(func() { mm.Close() })
@@ -224,9 +223,9 @@ func TestStartupBootEpoch_CrossTierReclassedSessionBeatsPerTestBoot0(t *testing.
 	hdrs := http.Header{"Host": {"config-service.internal"}, "Accept": {"application/json"}}
 	ctx := context.Background()
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(func() { mm.Close() })
@@ -379,9 +378,9 @@ func TestStartupBootEpoch_StatedPerTestCursorBothBootsAndRearm(t *testing.T) {
 	hdrs := http.Header{"Host": {"config-service.internal"}, "Accept": {"application/json"}}
 	ctx := context.Background()
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 
 			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(func() { mm.Close() })
@@ -427,7 +426,6 @@ func TestStartupBootEpoch_StatedPerTestCursorBothBootsAndRearm(t *testing.T) {
 // under KEPLOY_PROVEN=1, startup HTTP mocks carrying Spec.Variables still
 // prefer boot 1's reclassed session 200 over boot 0's per-test 500.
 func TestStartupBootEpoch_ProvenVariableStartupMockPrefersLatestBoot(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	base := time.Date(2026, 12, 9, 11, 20, 0, 0, time.UTC)
 	cutoff := base.Add(5 * time.Minute)
 	ctx := context.Background()
@@ -473,9 +471,9 @@ func TestStartupBootEpoch_PostCutoffSessionCursorReachableAfterLatestBoot(t *tes
 	hdrs := http.Header{"Host": {"config-service.internal"}, "Accept": {"application/json"}}
 	ctx := context.Background()
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(func() { mm.Close() })
 			mm.SeedStartupCutoff(cutoff)
@@ -525,7 +523,6 @@ func TestStartupBootEpoch_PostCutoffSessionCursorReachableAfterLatestBoot(t *tes
 // sequence spanning a container restart (epoch 0 -> epoch 1) serves both owned
 // recordings in order.
 func TestStartupBootEpoch_OwnedOpenTestCursorSpansRestartWithoutS12(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	base := time.Date(2026, 12, 9, 11, 28, 0, 0, time.UTC)
 	hdrs := http.Header{"Host": {"config-service.internal"}, "Accept": {"application/json"}}
 	ctx := context.Background()
@@ -563,55 +560,6 @@ func TestStartupBootEpoch_OwnedOpenTestCursorSpansRestartWithoutS12(t *testing.T
 	}
 }
 
-// TestStartupBootEpoch_LaxPassesPreferLatestBoot exercises laxPasses under
-// KEPLOY_PROVEN="" (where JSON body key-order differs from the recorded raw
-// bytes so keyedExactBody misses and laxPasses must run) and verifies boot 1's
-// 200 still beats boot 0's 500 across tiers.
-func TestStartupBootEpoch_LaxPassesPreferLatestBoot(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	base := time.Date(2026, 12, 9, 11, 30, 0, 0, time.UTC)
-	cutoff := base.Add(5 * time.Minute)
-	hdrs := http.Header{
-		"Host":         {"config-service.internal"},
-		"Accept":       {"application/json"},
-		"Content-Type": {"application/json"},
-	}
-	ctx := context.Background()
-
-	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-	t.Cleanup(func() { mm.Close() })
-	mm.SeedStartupCutoff(cutoff)
-
-	boot0 := makeStartupBootMock(
-		"lax-boot0-500", "POST", "http://config-service.internal/v1/lax-boot",
-		500, `{"err":"boot0"}`, 0, base, models.LifetimePerTest, models.ConsumeReuse,
-	)
-	boot0.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
-	boot0.Spec.HTTPReq.Header["Content-Type"] = "application/json"
-	boot0.Spec.HTTPReq.Body = `{"a":1,"b":2}`
-
-	boot1 := makeStartupBootMock(
-		"lax-boot1-200", "POST", "http://config-service.internal/v1/lax-boot",
-		200, `{"ok":"boot1"}`, 1, base.Add(time.Minute), models.LifetimeSession, models.ConsumeReuse,
-	)
-	boot1.Spec.HTTPReq.Header["Content-Type"] = "application/json"
-	boot1.Spec.HTTPReq.Body = `{"a":1,"b":2}`
-
-	// Stage into test-open state so boot0 lives in m.startup while boot1 lives
-	// in m.unfiltered; send semantically identical JSON with reordered keys so
-	// keyedExactBody misses and laxPasses must rank schemaMatched.
-	mm.SetMocksWithWindow([]*models.Mock{boot0}, []*models.Mock{boot1}, models.BaseTime, cutoff.Add(time.Hour))
-	mm.SetMocksWithWindow([]*models.Mock{boot0}, []*models.Mock{boot1}, cutoff, cutoff.Add(time.Minute))
-
-	ok, got, _, _, err := httpparser.MatchForWindowTest(ctx, "POST", "http://config-service.internal/v1/lax-boot", hdrs, []byte(`{"b":2,"a":1}`), mm, mm, nil, true, true)
-	if err != nil || !ok || got == nil {
-		t.Fatalf("laxPasses match failed: ok=%v got=%v err=%v", ok, got, err)
-	}
-	if got.Name != "lax-boot1-200" || got.Spec.HTTPResp.StatusCode != 200 {
-		t.Fatalf("laxPasses got %s (HTTP %d), want lax-boot1-200 (200)", got.Name, got.Spec.HTTPResp.StatusCode)
-	}
-}
-
 // TestStartupBootEpoch_S12BackgroundCursorPrefersLatestBoot verifies that under
 // S12 background serving (ServeExactBackground), non-owned background cursor
 // selection excludes boot 0's pre-cutoff 500 and serves boot 1's 200.
@@ -621,9 +569,9 @@ func TestStartupBootEpoch_S12BackgroundCursorPrefersLatestBoot(t *testing.T) {
 	hdrs := http.Header{"Host": {"config-service.internal"}, "Accept": {"application/json"}}
 	ctx := context.Background()
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(func() { mm.Close() })
 
@@ -667,9 +615,9 @@ func TestStartupBootEpoch_ZeroCutoffStillPrefersLatestBootCrossTier(t *testing.T
 	hdrs := http.Header{"Host": {"config-service.internal"}, "Accept": {"application/json"}}
 	ctx := context.Background()
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(func() { mm.Close() })
 
@@ -709,9 +657,9 @@ func TestStartupBootEpoch_PreCutoffLatestBootBeatsPostCutoffNonCursor(t *testing
 	hdrs := http.Header{"Host": {"config-service.internal"}, "Accept": {"application/json"}}
 	ctx := context.Background()
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
 			mm.SeedStartupCutoff(cutoff)

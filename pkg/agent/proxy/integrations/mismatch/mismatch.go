@@ -33,7 +33,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
+	keployLog "go.keploy.io/server/v3/utils/log"
 )
 
 // Canonical protocol names. Parsers must use these so report consumers can
@@ -489,6 +489,20 @@ func (b *Builder) Build() *models.MockMismatchReport {
 	if r.MatchPhase != models.MatchPhaseNoMocks {
 		r.DestinationScope = destinationScope(r.Destination, b.comparedDests)
 	}
+	if !keployLog.ContentEnabled() {
+		r.ClosestMockReq = keployLog.SummarizeContent(r.ClosestMockReq)
+		r.ReceivedReq = keployLog.SummarizeContent(r.ReceivedReq)
+		if len(r.FieldDiffs) > 0 {
+			redacted := make([]models.MockFieldDiff, len(r.FieldDiffs))
+			for i, d := range r.FieldDiffs {
+				isType := d.Kind == models.DiffKindTypeChanged
+				d.Expected = redactContentDiffValue(d.Expected, isType)
+				d.Actual = redactContentDiffValue(d.Actual, isType)
+				redacted[i] = d
+			}
+			r.FieldDiffs = redacted
+		}
+	}
 	if r.Diff == "" {
 		r.Diff = RenderFieldDiffs(r.FieldDiffs)
 	}
@@ -496,6 +510,24 @@ func (b *Builder) Build() *models.MockMismatchReport {
 		r.NextSteps = defaultNextSteps(&r, b.diffs, b.noise)
 	}
 	return &r
+}
+
+// redactContentDiffValue strips raw customer values from a field diff side
+// when KEPLOY_LOG_CONTENT is disabled, preserving absent-side empty strings
+// and JSON type prefixes on type_changed diffs.
+func redactContentDiffValue(v string, isTypeChanged bool) string {
+	if v == "" || v == ValueRedacted {
+		return v
+	}
+	if isTypeChanged {
+		if prefix, _, ok := SplitTypedDiffValue(v); ok {
+			return prefix + ValueRedacted
+		}
+		if v == "object" || v == "array" {
+			return v
+		}
+	}
+	return ValueRedacted
 }
 
 // RenderFieldDiffs renders field diffs as a compact single-string summary for
@@ -741,9 +773,9 @@ func causesFirst(protocol string, diffs []models.MockFieldDiff) []models.MockFie
 }
 
 // carriedHeadersPass reports whether a protocol's matcher lets a call carry
-// headers its recording does not: HTTP's, without the proven switch.
+// headers its recording does not. Under exact serving every header is compared.
 func carriedHeadersPass(protocol string) bool {
-	return protocol == ProtocolHTTP && !provenswitch.On()
+	return false
 }
 
 // carriedHeader reports whether d is a header only the live call carries.

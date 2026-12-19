@@ -449,9 +449,9 @@ down
 
 echo "== 8. the run is stopped as a test waits for its answer =="
 up 127.0.0.1 "$APP_PORT" "$DEP_PORT" hold || exit 1
-# --must-pass, which deletes the tests a run reports as failed, and longer for
-# the app to answer than this leg takes, so that the stop is what ends the wait.
-hang_start -k 30 120 "$REPLAY_BIN" test --base-path "http://127.0.0.1:$APP_PORT" --must-pass --test-sets test-set-0 \
+# Longer for the app to answer than this leg takes, so that the stop is what
+# ends the wait.
+hang_start -k 30 120 "$REPLAY_BIN" test --base-path "http://127.0.0.1:$APP_PORT" --test-sets test-set-0 \
   --api-timeout 100 --generateGithubActions=false --disable-tele > stopped.log 2>&1 </dev/null
 KEPLOY=$HANG_PID
 for ((i = 0; i < 600; i++)); do

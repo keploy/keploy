@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func TestUseTokenSteps(t *testing.T) {
@@ -205,7 +204,6 @@ func TestUseTokenSteps(t *testing.T) {
 }
 
 func TestAppearedInUseStepsRankingAndGuards(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	recID := "da553fcf-ce8e-4034-88a7-9d7717ec83ee"
 	liveID := "11111111-2222-3333-4444-555555555555"
 	recPrefix := "cc/" + recID + "/"

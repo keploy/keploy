@@ -4,7 +4,6 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -128,7 +127,7 @@ func (r *Replayer) tellSetEnd(testSetID string, status models.TestSetStatus, err
 		}
 		h.SetCalls(testSetID, calls)
 	}
-	if h, ok := r.hookImpl.(SetAnswersHook); ok && provenswitch.On() {
+	if h, ok := r.hookImpl.(SetAnswersHook); ok {
 		var answers []models.UnmatchedCall
 		if noted := r.setEnd; noted != nil && noted.Status == status {
 			answers = append(answers, r.setEndAnswers...)

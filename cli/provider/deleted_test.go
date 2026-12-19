@@ -10,7 +10,6 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -67,22 +66,15 @@ func deletedRunKeepingViper(t *testing.T, read bool, args ...string) (*config.Co
 func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.T) {
 	for _, args := range [][]string{{"--in-ci"}, {"--inCi"}, {"--fallBack-on-miss"}, {"--fallBackOnMiss"}} {
 		t.Run(args[0], func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			_, _, err := deletedRun(t, "", args...)
-			if err == nil || !strings.Contains(err.Error(), "unknown flag") || !strings.Contains(err.Error(), "U18") {
+			if err == nil || !strings.Contains(err.Error(), "unknown flag") {
 				t.Fatalf("ValidateFlags: %v; want the deleted flag refused as unknown", err)
-			}
-
-			t.Setenv(provenswitch.Env, "")
-			if _, _, err := deletedRun(t, "", args...); err != nil {
-				t.Fatalf("without the switch: %v", err)
 			}
 		})
 	}
 
 	yml := "inCi: true\ntest:\n  fallBackOnMiss: true\n  delay: 7\n"
 	t.Run("keploy.yml", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		cfg, logs, err := deletedRun(t, yml)
 		if err != nil {
 			t.Fatalf("ValidateFlags: %v", err)
@@ -90,36 +82,26 @@ func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.
 		if cfg.InCi || cfg.Test.FallBackOnMiss {
 			t.Fatalf("a deleted key was kept: inCi %v, fallBackOnMiss %v", cfg.InCi, cfg.Test.FallBackOnMiss)
 		}
-		said := logs.FilterMessageSnippet("settings keploy deletes are ignored").All()
+		said := logs.FilterMessageSnippet("deleted settings are ignored").All()
 		if len(said) != 1 {
 			t.Fatalf("said %d times, want once", len(said))
 		}
 		ignored := said[0].ContextMap()["ignored"]
-		for _, key := range []string{"inCi, from keploy.yml (U18: read by nothing", "test.fallBackOnMiss, from keploy.yml (U18: read by nothing"} {
+		for _, key := range []string{"inCi, from keploy.yml (read by nothing", "test.fallBackOnMiss, from keploy.yml (read by nothing"} {
 			if !strings.Contains(strings.Join(toStrings(ignored), "\n"), key) {
 				t.Fatalf("the notice does not name %q: %v", key, ignored)
 			}
-		}
-
-		t.Setenv(provenswitch.Env, "")
-		cfg, logs, err = deletedRun(t, yml)
-		if err != nil || !cfg.InCi || !cfg.Test.FallBackOnMiss {
-			t.Fatalf("without the switch: %v, inCi %v, fallBackOnMiss %v", err, cfg.InCi, cfg.Test.FallBackOnMiss)
-		}
-		if n := len(logs.FilterMessageSnippet("settings keploy deletes are ignored").All()); n != 0 {
-			t.Fatalf("without the switch the notice was said %d times", n)
 		}
 	})
 
 	// A key at its zero value sets nothing: an older keploy wrote its whole
 	// default config, these keys among it, so it is not said.
 	t.Run("keploy.yml at the zero values", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		_, logs, err := deletedRun(t, "inCi: false\ntest:\n  fallBackOnMiss: false\n")
 		if err != nil {
 			t.Fatalf("ValidateFlags: %v", err)
 		}
-		if n := len(logs.FilterMessageSnippet("settings keploy deletes are ignored").All()); n != 0 {
+		if n := len(logs.FilterMessageSnippet("deleted settings are ignored").All()); n != 0 {
 			t.Fatalf("keys at their zero values were said %d times", n)
 		}
 	})
@@ -127,7 +109,6 @@ func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.
 	// The environment sets a key as keploy.yml does (viper's AutomaticEnv):
 	// it is ignored, cleared and said the same way.
 	t.Run("the environment", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		t.Setenv("KEPLOY_INCI", "true")
 		original := NativeCommandSupported
 		t.Cleanup(func() { NativeCommandSupported = original })
@@ -142,7 +123,7 @@ func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.
 		if cfg.InCi {
 			t.Fatal("inCi from the environment was kept")
 		}
-		said := logs.FilterMessageSnippet("settings keploy deletes are ignored").All()
+		said := logs.FilterMessageSnippet("deleted settings are ignored").All()
 		if len(said) != 1 || !strings.Contains(strings.Join(toStrings(said[0].ContextMap()["ignored"]), "\n"), "inCi, from the environment's KEPLOY_INCI") {
 			t.Fatalf("the notice %v does not name the environment's KEPLOY_INCI", said)
 		}
@@ -150,7 +131,6 @@ func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.
 
 	// A row keploy's enterprise build registers is checked the same way.
 	t.Run("a registered row", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		saved := deletedSettings()
 		t.Cleanup(func() {
 			deletedMu.Lock()
@@ -162,7 +142,7 @@ func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.
 		if err != nil {
 			t.Fatalf("ValidateFlags: %v", err)
 		}
-		said := logs.FilterMessageSnippet("settings keploy deletes are ignored").All()
+		said := logs.FilterMessageSnippet("deleted settings are ignored").All()
 		if len(said) != 1 || !strings.Contains(strings.Join(toStrings(said[0].ContextMap()["ignored"]), "\n"), "test.fuzzyMatch") {
 			t.Fatalf("the notice %v does not name test.fuzzyMatch", said)
 		}
@@ -181,4 +161,44 @@ func toStrings(v interface{}) []string {
 		return out
 	}
 	return nil
+}
+
+// TestDeletedFlagsRefusedAsUnknown verifies that deprecated flags removed in
+// the proven-default flip are refused directly by Cobra as unknown flags with
+// no compatibility shim.
+func TestDeletedFlagsRefusedAsUnknown(t *testing.T) {
+	removedTestFlags := []string{
+		"--must-pass",
+		"--max-fail-attempts=2",
+		"--flaky-check-retry=2",
+		"--mock-noise-detection",
+		"--schema-noise-detection",
+		"--health-poll-timeout=30s",
+	}
+	for _, flag := range removedTestFlags {
+		t.Run("test/"+flag, func(t *testing.T) {
+			cfg := config.New()
+			c := NewCmdConfigurator(zap.NewNop(), cfg)
+			cmd := &cobra.Command{Use: "test"}
+			if err := c.AddFlags(cmd); err != nil {
+				t.Fatalf("AddFlags: %v", err)
+			}
+			err := cmd.ParseFlags([]string{flag})
+			if err == nil || !strings.Contains(err.Error(), "unknown flag") {
+				t.Fatalf("ParseFlags(%q) = %v; want unknown flag error", flag, err)
+			}
+		})
+	}
+	t.Run("agent/--proven", func(t *testing.T) {
+		cfg := config.New()
+		c := NewCmdConfigurator(zap.NewNop(), cfg)
+		cmd := &cobra.Command{Use: "agent"}
+		if err := c.AddFlags(cmd); err != nil {
+			t.Fatalf("AddFlags: %v", err)
+		}
+		err := cmd.ParseFlags([]string{"--proven"})
+		if err == nil || !strings.Contains(err.Error(), "unknown flag") {
+			t.Fatalf("ParseFlags(--proven) = %v; want unknown flag error", err)
+		}
+	})
 }

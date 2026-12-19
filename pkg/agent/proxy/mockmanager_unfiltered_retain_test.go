@@ -475,9 +475,9 @@ func TestMockManager_DNSUpdatePreservesUnfilteredRetentionAndRollsBack(t *testin
 // per-test SetMocksWithWindow stagings swap startup and unfiltered trees
 // atomically under treesMu so concurrent readers never observe empty tiers.
 func TestMockManager_PerTestRestageNeverShowsEmptyTiers(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			mm := NewMockManager(nil, nil, zap.NewNop())
 			defer mm.Close()
 
@@ -579,9 +579,9 @@ func TestMockManager_PerTestRestageNeverShowsEmptyTiers(t *testing.T) {
 // permanently consumed across 130 retained tests while a reusable startup mock
 // consumed during a test is restored for the next test.
 func TestMockManager_SingleConsumeStartupStaysConsumedAcrossRetainedTests(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			mm := NewMockManager(nil, nil, zap.NewNop())
 			defer mm.Close()
 

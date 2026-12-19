@@ -19,9 +19,9 @@ func TestRecordV2_ThroughTheRelayOpenAtStopWithLateEmpty200(t *testing.T) {
 	const watchReq = "GET /v1/buckets/app?watch=true HTTP/1.1\r\nHost: cfg.example\r\n\r\n"
 	const lateEmpty200 = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			c := newRelayedConn(t)
 			c.start(t)
 
@@ -161,9 +161,9 @@ func TestNoAnsweredTwinAfterOpenAtStopEmit(t *testing.T) {
 	const watchReq = "GET /v1/buckets/app?watch=true HTTP/1.1\r\nHost: cfg.example\r\n\r\n"
 	const lateResp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			c := newRelayedConn(t)
 			c.start(t)
 			write(t, c.app, c.src, watchReq)

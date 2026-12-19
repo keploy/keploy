@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // strictRejectAsBefore is StrictRejectRecordedJSONBody as it was before it
@@ -109,8 +108,8 @@ func TestARecordingWithNoLearnedNoiseIsComparedUnderTheCallersOwnNoise(t *testin
 		{"header.x-trace": {}, "url.query.at": {}},
 		{"body.tags": {}, "header.x-trace": {}},
 	}
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
+		_ = proven
 		for _, strict := range []bool{false, true} {
 			for _, viaBodies := range []bool{false, true} {
 				for si, stored := range storeds {

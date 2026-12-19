@@ -7,7 +7,6 @@ import (
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -31,7 +30,7 @@ type lossBase struct {
 // captureLossBaseline reads the counts the run's losses are counted from.
 func (m *mockService) captureLossBaseline(ctx context.Context) lossBase {
 	reader, ok := m.instrumentation.(CaptureLossReader)
-	if !provenswitch.On() || !ok || m.isDockerCompose() {
+	if !ok || m.isDockerCompose() {
 		return lossBase{}
 	}
 	at, err := reader.GetCaptureLosses(ctx)
@@ -181,7 +180,7 @@ type defaultRecordLossBase struct {
 // agent is logged at Debug and ignored; any other read failure logs a single
 // WARN without failing default-mode recording.
 func (m *mockService) defaultRecordLossBaseline(ctx context.Context) defaultRecordLossBase {
-	if provenswitch.On() || m.isDockerCompose() {
+	if true || m.isDockerCompose() {
 		return defaultRecordLossBase{}
 	}
 	reader, ok := m.instrumentation.(CaptureLossReader)

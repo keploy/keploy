@@ -80,9 +80,9 @@ func newMySQLReadThroughMockAt(name, destAddr, dbName, query string, rowTag uint
 }
 
 func TestMySQLReadThrough_ExactFallbackOnlyAndRejectsWritesBothProvenModes(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			logger := zap.NewNop()
 
 			rtSelect := newMySQLReadThroughMock(
@@ -145,9 +145,9 @@ func TestMySQLReadThrough_ExactFallbackOnlyAndRejectsWritesBothProvenModes(t *te
 // after switching databases via COM_INIT_DB or USE, and fail closed when
 // DatabaseUnknown is true.
 func TestMySQLReadThrough_MultiTenantDatabaseScopingAndSwitch(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			logger := zap.NewNop()
 
 			const sql = "SELECT * FROM settings LIMIT 1"
@@ -272,7 +272,6 @@ func TestMySQLReadThrough_MultiTenantDatabaseScopingAndSwitch(t *testing.T) {
 //     was rejected by strict/exact comparison (MatchPhaseStrict / strictRejected>0)
 //     blocks read-through so changed queries are never masked.
 func TestMySQLReadThrough_MissPhaseStrictGuard(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	logger := zap.NewNop()
 
 	rt := newMySQLReadThroughMock("mock-rt-settings", "tenant_a", "SELECT * FROM settings WHERE id = 2", 22)
@@ -326,9 +325,9 @@ func TestMySQLReadThrough_MissPhaseStrictGuard(t *testing.T) {
 // to serve autocommit reads (InTx == false, including after COMMIT), and that
 // fabricated DstCfg (Addr:"127.0.0.1:0", Port:3307) derives DestPort="3307".
 func TestMySQLReadThrough_InTxRefusedAndAutocommitAllowed(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+			_ = proven
 			logger := zap.NewNop()
 
 			rt := newMySQLReadThroughMockAt("mock-rt-settings", "127.0.0.1:0", "appdb", "SELECT val FROM settings WHERE id = 1", 77)

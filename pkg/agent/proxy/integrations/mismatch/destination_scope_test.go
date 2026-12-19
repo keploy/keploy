@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
+	keployLog "go.keploy.io/server/v3/utils/log"
 )
 
 // destinationScope is the safety gate for the whole feature: it may only
@@ -473,6 +474,7 @@ func TestRenderOutOfScopeDestinationCauses(t *testing.T) {
 // (candidate count, closest mock, field diffs, the cascade phase) or override
 // a hint the parser set explicitly.
 func TestBuilder_OutOfScopeDestinationPreservesEvidence(t *testing.T) {
+	t.Setenv(keployLog.ContentEnv, "1")
 	diffs := []models.MockFieldDiff{
 		{Path: "path", Kind: models.DiffKindValueChanged, Expected: "/api/orders", Actual: "/v1/metrics"},
 	}

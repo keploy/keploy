@@ -39,7 +39,6 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
@@ -2103,10 +2102,8 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 
 	statusMessage := http.StatusText(httpResp.StatusCode)
 	streamCfg := DetectHTTPStreamConfig(tc, httpResp)
-	if provenswitch.On() {
-		streamCfg.Target = prepared.Request.Method + " " + prepared.Request.URL.RequestURI()
-		streamCfg.logKeys = models.LogKeys(ctx)
-	}
+	streamCfg.Target = prepared.Request.Method + " " + prepared.Request.URL.RequestURI()
+	streamCfg.logKeys = models.LogKeys(ctx)
 
 	logger.Debug("detected HTTP streaming response",
 		zap.String("testcase", tc.Name),
@@ -2559,7 +2556,7 @@ type expectedSSEFrame struct {
 }
 
 func compareSSEStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoiseKeys map[string]struct{}, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
+	readToEnd := true
 	expectedQueue, err := extractExpectedSSEQueue(expectedResp)
 	if err != nil {
 		return false, "", nil, err
@@ -2672,7 +2669,7 @@ func sseBodyOf(frames []string) string {
 }
 
 func compareNDJSONStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoiseKeys map[string]struct{}, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
+	readToEnd := true
 	expectedQueue, err := extractExpectedRawQueue(expectedResp, canonicalizeNDJSONLine, true)
 	if err != nil {
 		return false, "", nil, err
@@ -2781,7 +2778,7 @@ func compareNDJSONStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoi
 }
 
 func comparePlainTextStream(expectedResp models.HTTPResp, stream io.Reader, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
+	readToEnd := true
 	expectedQueue, err := extractExpectedRawQueue(expectedResp, canonicalizePlainTextLine, false)
 	if err != nil {
 		return false, "", nil, err
@@ -2857,7 +2854,7 @@ func comparePlainTextStream(expectedResp models.HTTPResp, stream io.Reader, logg
 }
 
 func compareBinaryStream(expectedResp models.HTTPResp, stream io.Reader, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
+	readToEnd := true
 	expectedBytes := expectedBinaryBytes(expectedResp)
 	if len(expectedBytes) == 0 {
 		// No byte: an empty stream's. The answer's first byte ends the
@@ -3333,7 +3330,7 @@ func removeGlobalNoiseKeys(node any, jsonNoiseKeys map[string]struct{}) any {
 }
 
 func compareMultipartStream(expectedResp models.HTTPResp, stream io.Reader, boundary string, jsonNoiseKeys map[string]struct{}, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
+	readToEnd := true
 	if strings.TrimSpace(boundary) == "" {
 		return false, "", nil, fmt.Errorf("missing multipart boundary for stream comparison")
 	}
@@ -4468,7 +4465,7 @@ type TestCaseFilterSender interface {
 // FilterAck reports per-call response acknowledgements from an agent's
 // /updatemockparams response headers. TolerateAbsentHeaderKeys is a capability
 // flag meaning the agent understands MockFilterParams.TolerateAbsentHeaderKeys
-// (not that tolerance was applied for that call — e.g. KEPLOY_PROVEN=1 forces
+// (not that tolerance was applied for that call — e.g. forces
 // tolerance off).
 type FilterAck struct {
 	TestRequestRead          bool

@@ -211,9 +211,9 @@ func TestReplay_AHalfClosedAppsHeldAnswerIsHeldPastItsFIN(t *testing.T) {
 			for _, finFirst := range []bool{true, false} {
 				order := map[bool]string{true: "its FIN before the answer", false: "its FIN after the answer"}[finFirst]
 				for _, end := range []string{"the app resets", "the run ends"} {
-					for _, proven := range []string{"", "1"} {
+					for _, proven := range []string{"1"} {
 						t.Run(shape.name+"/"+atRecord+"/"+order+"/"+end+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-							t.Setenv("KEPLOY_PROVEN", proven)
+							_ = proven
 							m := throughDisk(t, halfClosedAtRecord(t, shape.read, readOn))
 							if !m.Spec.Fault.AppEndedFirst {
 								t.Fatalf("recorded %+v, want it marked as an app that ended its side first", *m.Spec.Fault)
@@ -261,9 +261,9 @@ func TestReplay_ATimeoutServedToAHalfClosedAppIsHeldPastItsFIN(t *testing.T) {
 			okHead("0123456789", map[string]string{"Content-Length": "10"}),
 			"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n01234"},
 	} {
-		for _, proven := range []string{"", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run(row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
+				_ = proven
 				r := replayTo(t, throughDisk(t, faultMock(row.fault, row.resp)), faultReq, true, nil)
 				r.held(t)
 				if s := appGivesUp(t, r.app); s != (seen{row.want, "its own timeout"}) {
@@ -297,9 +297,9 @@ func TestReplay_AFINAfterTheHeldAnswerEndsTheHold(t *testing.T) {
 				okHead("0123456789", map[string]string{"Content-Length": "10"}))
 		}},
 	} {
-		for _, proven := range []string{"", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run(row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
+				_ = proven
 				r := replayTo(t, row.mock(t), row.request, false, nil)
 				readsUntilItsTimeout(t, r.app, row.body)
 				if err := r.app.(*net.TCPConn).CloseWrite(); err != nil {
@@ -405,9 +405,9 @@ func TestReplay_AnUnmarkedServeAsksTheSocketBeforeItWrites(t *testing.T) {
 		{"stopped_reading", &models.Fault{Kind: models.FaultStoppedReading, AfterHead: true, BodyBytes: 5, ContentLength: 10}, faultReq},
 		{"a timeout after the head", &models.Fault{Kind: models.FaultTimeout, AfterHead: true, BodyBytes: 5}, faultReq},
 	} {
-		for _, proven := range []string{"", "1"} {
+		for _, proven := range []string{"1"} {
 			t.Run(row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
+				_ = proven
 				m := faultMock(row.fault, okHead("0123456789", map[string]string{"Content-Length": "10"}))
 				r := replayTo(t, m, row.request, false, func(c net.Conn) net.Conn { return &finAfterWriteConn{Conn: c} })
 				const want = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n01234"

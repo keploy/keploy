@@ -12,7 +12,6 @@ import (
 
 	"github.com/docker/docker/api/types/events"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -82,9 +81,9 @@ func (s *setupFailApp) end() {
 // resume carries it), none reaching an agent with none of the run's mocks or
 // settings, and never held for good. Both KEPLOY_PROVEN modes.
 func TestAFailedSetupOfTheRestartedAgentEndsTheRunWithNoReleaseInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			s := newSetupFailApp(t, func(context.Context) error { return errRestartedAgentSetup })
 			s.d.set("keploy-v3-test", "agent-1", "t1", false)
 			s.d.set("app", "app-1", "", false)
@@ -126,9 +125,9 @@ func TestAFailedSetupOfTheRestartedAgentEndsTheRunWithNoReleaseInEveryMode(t *te
 // decides, as before. No halt is kept, the run is not ended, and the hold is
 // let go with no failure. Both KEPLOY_PROVEN modes.
 func TestASetupCutByTheUpsEndKeepsNoHaltInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			began := make(chan struct{})
 			s := newSetupFailApp(t, func(ctx context.Context) error {
 				close(began)
@@ -161,9 +160,9 @@ func TestASetupCutByTheUpsEndKeepsNoHaltInEveryMode(t *testing.T) {
 // is under way: the failed setup does not replace it, nor end the run again.
 // The releases still end with the failure. Both KEPLOY_PROVEN modes.
 func TestAFailedSetupLeavesAHaltKeptBeforeStandingInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			s := newSetupFailApp(t, func(context.Context) error { return errRestartedAgentSetup })
 			s.d.set("keploy-v3-test", "agent-1", "t1", false)
 			s.d.set("app", "app-1", "", false)
@@ -201,7 +200,7 @@ services:
   flaky:
     image: flaky
 `
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
 			t.Run("switch="+proven+"/"+string(mode), func(t *testing.T) {
 				t.Setenv("KEPLOY_STUB_UP_CODE", "1")
@@ -299,7 +298,7 @@ services:
 // succeeds refuses nothing, and an App no agent client gave a refusal still
 // ends the run. Both KEPLOY_PROVEN modes.
 func TestAFailedSetupWithNoHoldStillRefusesEveryReleaseInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		for _, c := range []struct {
 			name      string
 			setUp     error
@@ -326,7 +325,7 @@ func TestAFailedSetupWithNoHoldStillRefusesEveryReleaseInEveryMode(t *testing.T)
 				restart: func(d *restartingDocker) { d.set("keploy-v3-test", "agent-2", "t3", true) }},
 		} {
 			t.Run("switch="+proven+"/"+c.name, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
+				_ = proven
 				setUp, tried := c.setUp, make(chan struct{})
 				s := newSetupFailApp(t, func(context.Context) error { close(tried); return setUp })
 				var refused []error

@@ -21,7 +21,6 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	yamlPkg "go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -260,9 +259,9 @@ func TestCorruptGzipRequestBodyRecordedAsBinaryIsServedAtReplay(t *testing.T) {
 	require.True(t, mock.Spec.HTTPReq.BodyUndecoded)
 	require.Equal(t, models.BinaryBytes(corruptGzip), mock.Spec.HTTPReq.BodyRaw)
 
-	for _, proven := range []string{"0", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			app, proxy := tcpPair(t)
 			t.Cleanup(func() { _ = app.Close() })
 			ctx, cancel := context.WithCancel(context.Background())
@@ -291,7 +290,6 @@ func TestCorruptGzipRequestBodyRecordedAsBinaryIsServedAtReplay(t *testing.T) {
 
 	// Negative check under KEPLOY_PROVEN=1: different raw bytes must NOT match the recorded BodyRaw.
 	t.Run("KEPLOY_PROVEN=1_different_raw_bytes_miss", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		otherCorrupt := []byte{0x1f, 0x8b, 0x08, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
 		otherReqRaw := append([]byte(fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/octet-stream\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n", len(otherCorrupt))), otherCorrupt...)
 		app, proxy := tcpPair(t)
@@ -393,9 +391,9 @@ func TestMisusedContentEncodingUTF8JSONMockMatchesWithRequestBodyNoise(t *testin
 			liveReqRaw := []byte(fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/json\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n%s", enc, len(liveBody), liveBody))
 
 			// Replay with declared global request-body noise in both KEPLOY_PROVEN=0 and =1.
-			for _, proven := range []string{"0", "1"} {
+			for _, proven := range []string{"1"} {
 				t.Run("globalNoise/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, proven)
+					_ = proven
 					opts := models.OutgoingOptions{
 						NoiseConfig: map[string]map[string][]string{
 							"requestbody": {"id": {}},
@@ -413,7 +411,6 @@ func TestMisusedContentEncodingUTF8JSONMockMatchesWithRequestBodyNoise(t *testin
 
 			// Replay with learned ReqBodyNoise on mockA under KEPLOY_PROVEN=1.
 			t.Run("ReqBodyNoise/KEPLOY_PROVEN=1", func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "1")
 				mA := mockA.DeepCopy()
 				mA.Spec.ReqBodyNoise = map[string][]string{"body.id": {}}
 				mB := mockB.DeepCopy()
@@ -513,7 +510,6 @@ func TestUndecodedBodyRaw_RecordedBodyPlainPrintAndStrictOwnedIndex(t *testing.T
 		{"ownedIndex", true},
 	} {
 		t.Run("KEPLOY_PROVEN=1/"+mode.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			mocks := make([]*models.Mock, len(baseMocks))
 			for i, m := range baseMocks {
 				mocks[i] = m.DeepCopy()

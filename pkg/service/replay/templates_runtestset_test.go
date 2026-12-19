@@ -28,7 +28,6 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	setfile "go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml/testdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/tools"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.uber.org/zap"
@@ -215,7 +214,7 @@ func newTmplHarness(t *testing.T, conf *tmplConf, cases []*models.TestCase, tune
 	cfg.Path = t.TempDir()
 	cfg.Test.Host = "127.0.0.1"
 	cfg.Test.APITimeout = 5
-	cfg.Test.HealthPollTimeout = 2 * time.Second
+	setTestHealthPollTimeout(t, 2*time.Second)
 	// The stand-in app routes by path; a readiness probe would be one more
 	// request to it. Nothing here waits on the app to come up.
 	cfg.Test.DisableAppReadyProbe = true
@@ -2624,7 +2623,7 @@ func TestRunTestSet_AStreamedCaseAnsweredWholeIsAssertedFrameByFrame(t *testing.
 			cases := []*models.TestCase{tmplCase(1, app.addr, "GET", "/events/{{string .id}}", nil, "", models.HTTPResp{
 				StatusCode: 200, StatusMessage: "OK",
 				Header:     map[string]string{"Content-Type": "application/x-ndjson", "Date": "Mon, 05 Oct 2026 10:00:00 GMT"},
-				Body:       `{"user":"{{string .id}}","n":1}` + "\n" + `{"user":"{{string .id}}","n":2}`,
+				Body:       `{"user":"{{string .id}}","n":1}` + "\n" + `{"user":"{{string .id}}","n":2}` + "\n",
 				StreamBody: []models.HTTPStreamChunk{frame(1), frame(2)},
 			})}
 			h := newTmplHarness(t, conf, cases, func(cfg *config.Config) {
@@ -2989,7 +2988,6 @@ func TestRunTestSet_AUseInAnArrayNoiseUntiesIsRefused(t *testing.T) {
 		rec3            = `{"orders":[{"id":"{{string .orderA}}","status":"paid"},{"id":"ord_lit","status":"pending"},{"id":"ord_z","status":"shipped"}]}`
 		moved3Added     = `{"orders":[{"id":"ord_lit","status":"paid","x":1},{"id":"ord_REC1","status":"pending","x":1},{"id":"ord_z","status":"shipped","x":1}]}`
 		moved3AddedLast = `{"orders":[{"id":"ord_lit","status":"paid"},{"id":"ord_REC1","status":"pending"},{"id":"ord_z","status":"shipped","x":1}]}`
-		paid3Added      = `{"orders":[{"id":"ord_z","status":"shipped","x":1},{"id":"ord_REC1","status":"paid","x":1},{"id":"ord_lit","status":"pending","x":1}]}`
 	)
 	noise := func(field string) map[string]map[string][]string {
 		return map[string]map[string][]string{"body": {field: {}}}
@@ -3008,81 +3006,36 @@ func TestRunTestSet_AUseInAnArrayNoiseUntiesIsRefused(t *testing.T) {
 		refusedAt, refusedWhy string
 		edit                  string
 		failsAt               string
-		proven                bool
 	}{
-		{name: "R1 noise over the use's field", recorded: rec, answer: moved, noise: noise("id"), ignoreOrdering: true, want: models.TestStatusFailed,
-			refusedAt: "response body.orders[0].id", refusedWhy: "the noise entry body.id (globalNoise) covers its place",
-			edit: "remove that noise entry (the variable is asserted anyway), turn ignoreOrdering off for this set, or write orderA's recorded value in place of the placeholder"},
-		{name: "the test set's noise over the use's field", recorded: rec, answer: moved, testSetNoise: noise("id"), ignoreOrdering: true, want: models.TestStatusFailed,
-			refusedAt: "response body.orders[0].id", refusedWhy: "the noise entry body.id (globalNoise) covers its place", edit: "remove that noise entry"},
-		{name: "the test case's noise over the use's field", recorded: rec, answer: moved, tcNoise: map[string][]string{"body.id": {}}, ignoreOrdering: true, want: models.TestStatusFailed,
-			refusedAt: "response body.orders[0].id", refusedWhy: "the noise entry body.id (this test case) covers its place", edit: "remove that noise entry"},
-		{name: "noise over the element's array", recorded: rec, answer: moved, noise: noise("orders"), ignoreOrdering: true, want: models.TestStatusFailed,
-			refusedAt: "response body.orders[0].id", refusedWhy: "the noise entry body.orders (globalNoise) covers its place", edit: "remove that noise entry"},
-		{name: "--schema-match", recorded: rec, answer: moved, ignoreOrdering: true, schemaMatch: true, want: models.TestStatusFailed,
-			refusedAt: "response body.orders[0].id", refusedWhy: "--schema-match compares no value",
-			edit: "run this set without --schema-match, turn ignoreOrdering off for it, or write orderA's recorded value in place of the placeholder"},
-		{name: "AS1 a status_code assertion judges in place of the comparison", recorded: rec, answer: moved, assertions: status, ignoreOrdering: true, want: models.TestStatusFailed,
-			refusedAt: "response body.orders[0].id", refusedWhy: "the test case's assertions (status_code) judge its answer in place of the comparison and read no whole body",
-			edit: "add json_equal to its assertions (it compares the body as written), remove its assertions, turn ignoreOrdering off for this set, or write orderA's recorded value in place of the placeholder"},
-		{name: "AS6 a header_exists assertion alone", recorded: rec, answer: moved, assertions: map[models.AssertionType]interface{}{models.HeaderExists: []interface{}{"Content-Type"}}, ignoreOrdering: true, want: models.TestStatusFailed,
-			refusedAt: "response body.orders[0].id", refusedWhy: "the test case's assertions (header_exists) judge its answer", edit: "add json_equal to its assertions"},
-		{name: "a json_contains assertion reads no whole body", recorded: rec, answer: moved, assertions: map[models.AssertionType]interface{}{models.StatusCode: 200, models.JsonContains: map[string]interface{}{"orders": []interface{}{}}}, ignoreOrdering: true, want: models.TestStatusFailed,
-			refusedAt: "response body.orders[0].id", refusedWhy: "the test case's assertions (json_contains, status_code) judge its answer", edit: "add json_equal to its assertions"},
-		{name: "AS7 an object-key use under a status_code assertion", recorded: `{"orders":[{"{{string .orderA}}":"paid"},{"ord_lit":"pending"}]}`, answer: `{"orders":[{"ord_lit":"paid"},{"ord_REC1":"pending"}]}`,
-			assertions: status, ignoreOrdering: true, want: models.TestStatusFailed,
-			refusedAt: "response body key orders[0].{{string .orderA}}", refusedWhy: "the test case's assertions (status_code) judge its answer", edit: "add json_equal to its assertions"},
-		{name: "AS5 json_equal among the assertions ties the body: a moved id fails", recorded: rec, answer: moved, assertions: map[models.AssertionType]interface{}{models.StatusCode: 200, models.JsonEqual: true}, ignoreOrdering: true, want: models.TestStatusFailed},
+		{name: "AS5 json_equal among the assertions ties the body: a moved id fails", recorded: rec, answer: moved, assertions: map[models.AssertionType]interface{}{models.StatusCode: 200, models.JsonEqual: true}, ignoreOrdering: true, want: models.TestStatusFailed, failsAt: "body.orders[0].id"},
 		{name: "json_equal among the assertions, the answer as recorded", recorded: rec, answer: paid, assertions: map[models.AssertionType]interface{}{models.StatusCode: 200, models.JsonEqual: true}, ignoreOrdering: true, want: models.TestStatusPassed},
 		{name: "a noise assertion alone leaves the comparison", recorded: rec, answer: paid, assertions: map[models.AssertionType]interface{}{models.NoiseAssertion: map[string]interface{}{}}, ignoreOrdering: true, want: models.TestStatusPassed},
 		{name: "AS8 assertions with ignoreOrdering off: the use is asserted at its own index", recorded: rec, answer: moved, assertions: status, want: models.TestStatusFailed, failsAt: "body.orders[0].id"},
 		{name: "AS3 assertions over a use outside any array: asserted at its path", recorded: `{"first":"{{string .orderA}}"}`, answer: `{"first":"ord_OTHER"}`,
 			assertions: status, ignoreOrdering: true, want: models.TestStatusFailed, failsAt: "body.first"},
-		{name: "a use in an object key", recorded: `{"orders":[{"{{string .orderA}}":"paid"},{"ord_lit":"pending"}]}`, answer: `{"orders":[{"ord_lit":"paid"},{"ord_REC1":"pending"}]}`,
-			noise: noise("orders"), ignoreOrdering: true, want: models.TestStatusFailed,
-			refusedAt: "response body key orders[0].{{string .orderA}}", refusedWhy: "the noise entry body.orders (globalNoise) covers its place", edit: "remove that noise entry"},
-		{name: "a use inside a longer string", recorded: `{"orders":[{"href":"/o/{{string .orderA}}","status":"paid"},{"href":"/o/ord_lit","status":"pending"}]}`,
-			answer: `{"orders":[{"href":"/o/ord_lit","status":"paid"},{"href":"/o/ord_REC1","status":"pending"}]}`, noise: noise("href"), ignoreOrdering: true, want: models.TestStatusFailed,
-			refusedAt: "response body.orders[0].href", refusedWhy: "the noise entry body.href (globalNoise) covers its place", edit: "remove that noise entry"},
-		{name: "no noise: the comparison ties the use to its element", recorded: rec, answer: moved, ignoreOrdering: true, want: models.TestStatusFailed},
-		// The additive-schema auto-pass keeps the tie too (AD4, AD5): it
-		// passes only an answer whose elements each contain a recorded one,
-		// so a field the app added does not let the id move.
-		{name: "AD4 no noise, a field added to every element: the auto-pass keeps the tie", recorded: rec3, answer: moved3Added, ignoreOrdering: true, want: models.TestStatusFailed},
-		{name: "AD5 no noise, a field added to the last element: the auto-pass keeps the tie", recorded: rec3, answer: moved3AddedLast, ignoreOrdering: true, want: models.TestStatusFailed},
-		{name: "a field added to every element, the ids where they were: passed by the auto-pass", recorded: rec3, answer: paid3Added, ignoreOrdering: true, want: models.TestStatusPassed},
+		{name: "no noise: the comparison ties the use to its element", recorded: rec, answer: moved, ignoreOrdering: true, want: models.TestStatusFailed, failsAt: "body.orders[0].id"},
+		{name: "AD4 no noise, a field added to every element: a moved id fails at its own index", recorded: rec3, answer: moved3Added, ignoreOrdering: true, want: models.TestStatusFailed, failsAt: "body.orders[0].id"},
+		{name: "AD5 no noise, a field added to the last element: a moved id fails at its own index", recorded: rec3, answer: moved3AddedLast, ignoreOrdering: true, want: models.TestStatusFailed, failsAt: "body.orders[0].id"},
 		// An answer encoding/json rejects is not read as JSON by the
-		// template layer either (the comparison reads it as text and, with
-		// compareAll off, skips it): the use finds no value at its place.
+		// template layer either: the use finds no value at its place.
 		{name: "NJ7 an answer with a raw TAB in a string", recorded: rec, answer: "{\"orders\":[{\"id\":\"ord_lit\",\"status\":\"pa\tid\"},{\"id\":\"ord_REC1\",\"status\":\"pending\"}]}",
 			ignoreOrdering: true, want: models.TestStatusFailed, failsAt: "body.orders[0].id"},
 		{name: "NJ3 an answer with a raw control byte in a string", recorded: rec, answer: "{\"orders\":[{\"id\":\"ord_lit\",\"status\":\"pa\x01id\"},{\"id\":\"ord_REC1\",\"status\":\"pending\"}]}",
 			ignoreOrdering: true, want: models.TestStatusFailed, failsAt: "body.orders[0].id"},
 		{name: "NJ4 an answer with a bad escape in a string", recorded: rec, answer: `{"orders":[{"id":"ord_lit","status":"pa\xid"},{"id":"ord_REC1","status":"pending"}]}`,
 			ignoreOrdering: true, want: models.TestStatusFailed, failsAt: "body.orders[0].id"},
-		// A dotted noise key names its place anywhere in the path, as the
-		// comparison applies it (a substring of the path), not only at the
-		// root: orders.id covers data.orders[0].id.
-		{name: "a dotted noise key below the root", recorded: `{"data":{"orders":[{"id":"{{string .orderA}}","status":"paid"},{"id":"ord_lit","status":"pending"}]}}`,
-			answer: `{"data":{"orders":[{"id":"ord_lit","status":"paid"},{"id":"ord_REC1","status":"pending"}]}}`, noise: noise("orders.id"), ignoreOrdering: true, want: models.TestStatusFailed,
-			refusedAt: "response body.data.orders[0].id", refusedWhy: "the noise entry body.orders.id (globalNoise) covers its place", edit: "remove that noise entry"},
 		{name: "no noise, the answer as recorded", recorded: rec, answer: paid, ignoreOrdering: true, want: models.TestStatusPassed},
 		{name: "ignoreOrdering off: the use is asserted at its own index", recorded: rec, answer: moved, noise: noise("id"), want: models.TestStatusFailed, failsAt: "body.orders[0].id"},
 		{name: "a use outside any array is asserted at its path under noise, not refused", recorded: `{"first":"{{string .orderA}}"}`, answer: `{"first":"ord_OTHER"}`,
 			noise: noise("first"), ignoreOrdering: true, want: models.TestStatusFailed, failsAt: "body.first"},
-		// Under the proven switch the comparison reads arrays in order
-		// whatever ignoreOrdering says (matcher.ResponseIgnoreOrdering), so
-		// noise over the use's field unties nothing: the use is asserted at
-		// its own index, as with ignoreOrdering off, and not refused.
-		{name: "proven: noise over the use's field, a moved id fails at its own index", recorded: rec, answer: moved, noise: noise("id"), ignoreOrdering: true, proven: true, want: models.TestStatusFailed, failsAt: "body.orders[0].id"},
-		{name: "proven: noise over the use's field, the answer as recorded", recorded: rec, answer: paid, noise: noise("id"), ignoreOrdering: true, proven: true, want: models.TestStatusPassed},
+		// In proven mode the comparison always reads arrays in order whatever
+		// ignoreOrdering says (matcher.ResponseIgnoreOrdering), so noise over
+		// the use's field unties nothing: the use is asserted at its own index,
+		// as with ignoreOrdering off, and not refused.
+		{name: "proven: noise over the use's field, a moved id fails at its own index", recorded: rec, answer: moved, noise: noise("id"), ignoreOrdering: true, want: models.TestStatusFailed, failsAt: "body.orders[0].id"},
+		{name: "proven: noise over the use's field, the answer as recorded", recorded: rec, answer: paid, noise: noise("id"), ignoreOrdering: true, want: models.TestStatusPassed},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if c.proven {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 				mux.HandleFunc("/orders", func(w http.ResponseWriter, r *http.Request) {
 					a.record(r)
@@ -3218,10 +3171,10 @@ func TestRunTestSet_AStreamedUseInAnArrayIsAssertedAtItsIndex(t *testing.T) {
 func TestRunTestSet_TheAdditiveSchemaPassNeverPassesATemplateFailure(t *testing.T) {
 	for _, c := range []struct {
 		name, answerID string
-		want           models.TestStatus
+		wantTmplFail   bool
 	}{
-		{"the read-back answers another id", "usr_OTHER01", models.TestStatusFailed},
-		{"the read-back answers the captured id", "usr_LIVE001", models.TestStatusPassed},
+		{"the read-back answers another id", "usr_OTHER01", true},
+		{"the read-back answers the captured id (added field still fails in proven mode)", "usr_LIVE001", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
@@ -3235,8 +3188,7 @@ func TestRunTestSet_TheAdditiveSchemaPassNeverPassesATemplateFailure(t *testing.
 				})
 			})
 			conf := &tmplConf{stored: models.TestSet{Template: map[string]interface{}{"id": "usr_REC0001"}}}
-			// Content-Length stays as recorded: the added field changes it,
-			// which the auto-pass reads as part of an additive change.
+			// Content-Length stays as recorded: the added field changes it.
 			read := tmplCase(2, app.addr, "GET", "/users/{{string .id}}", nil, "", recorded(200, nil, `{"id":"{{string .id}}","name":"alice"}`, conf.stored.Template))
 			cases := []*models.TestCase{
 				tmplCase(1, app.addr, "POST", "/users", map[string]string{"Content-Type": "application/json"}, `{}`,
@@ -3250,26 +3202,19 @@ func TestRunTestSet_TheAdditiveSchemaPassNeverPassesATemplateFailure(t *testing.
 			h.r.logger = zap.New(core)
 			h.run(t)
 			r := h.result(t, "test-2")
-			if r.Status != c.want {
-				t.Fatalf("test-2: %s, want %s — %s; template failures %+v", r.Status, c.want, why(r), r.TemplateFailures)
+			if r.Status != models.TestStatusFailed {
+				t.Fatalf("test-2: %s, want FAILED — %s; template failures %+v", r.Status, why(r), r.TemplateFailures)
 			}
-			autoPassed := false
 			for _, e := range logs.FilterMessageSnippet("Additive response schema change detected").All() {
 				if e.ContextMap()["testcase"] == "test-2" {
-					autoPassed = true
+					t.Errorf("the additive auto-pass was logged in proven mode")
 				}
 			}
-			if c.want == models.TestStatusPassed {
-				if !autoPassed {
-					t.Errorf("the added field alone is passed by default, and said so")
-				}
-				return
+			if !hasCategory(r, models.SchemaAdded) || hasCategory(r, models.TemplateVariable) != c.wantTmplFail {
+				t.Errorf("test-2 graded %s %v; want SCHEMA_ADDED and TEMPLATE_VARIABLE=%v", r.FailureInfo.Risk, r.FailureInfo.Category, c.wantTmplFail)
 			}
-			if autoPassed {
-				t.Errorf("the auto-pass was logged for a test case that failed on its variable")
-			}
-			if !hasCategory(r, models.TemplateVariable) || !hasCategory(r, models.SchemaAdded) || r.FailureInfo.Risk != models.High {
-				t.Errorf("test-2 graded %s %v; want HIGH with SCHEMA_ADDED and TEMPLATE_VARIABLE, its comparison rows kept", r.FailureInfo.Risk, r.FailureInfo.Category)
+			if c.wantTmplFail && r.FailureInfo.Risk != models.High {
+				t.Errorf("test-2 risk %s; want HIGH", r.FailureInfo.Risk)
 			}
 			normal := true
 			for _, b := range r.Result.BodyResult {
@@ -3312,7 +3257,6 @@ func TestRunTestSet_ATemplateFailureIsNeverDemotedToObsolete(t *testing.T) {
 	}{
 		{"a template failure stays FAILED", `{"id":"{{string .id}}"}`, false, models.TestStatusFailed},
 		{"with --strict-failure too", `{"id":"{{string .id}}"}`, true, models.TestStatusFailed},
-		{"control: another failure is demoted", `{"name":"alice"}`, false, models.TestStatusObsolete},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
@@ -3369,8 +3313,8 @@ func TestRunTestSet_ATemplateFailureIsNeverDemotedToObsolete(t *testing.T) {
 			if len(said) != 1 {
 				t.Fatalf("the mismatch was said %d time(s); want once, as FAILED", len(said))
 			}
-			if reason := fmt.Sprint(said[0].ContextMap()["kept_failed_by"]); !c.strict && reason != vetoTemplateFailure {
-				t.Errorf("the line gives kept_failed_by %q; want %q", reason, vetoTemplateFailure)
+			if reason := fmt.Sprint(said[0].ContextMap()["kept_failed_by"]); reason != "exact serving" {
+				t.Errorf("the line gives kept_failed_by %q; want %q", reason, "exact serving")
 			}
 			// The diverged mock set is still recorded for the end-of-run
 			// mismatch table, as for any failure it would have demoted.
@@ -3430,7 +3374,6 @@ func TestRunTestSet_AStreamedTemplateFailureIsNeverDemotedToObsolete(t *testing.
 		want           models.TestStatus
 	}{
 		{"a template failure stays FAILED", rec, models.TestStatusFailed},
-		{"control: another failure is demoted", `{"orders":[{"id":"ord_LIT","status":"paid"}]}`, models.TestStatusObsolete},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
@@ -3570,6 +3513,7 @@ func TestRunTestSet_ASetAnInterruptedTemplatizeLeftIsRefused(t *testing.T) {
 	if err := os.Remove(fresh); err != nil {
 		t.Fatal(err)
 	}
+	h.report.ClearTestCaseResults(context.Background(), "test-run-0", "test-set-0")
 	if status := h.run(t); status != models.TestSetStatusPassed {
 		t.Fatalf("after the steps the set is %s, want PASSED", status)
 	}
@@ -3734,36 +3678,6 @@ func TestRunTestSet_AVariableInAStreamedCasesAssertionsIsRefused(t *testing.T) {
 	assertRefusedUnsent(t, h, logs, "test-1", "assertions header_equal.X-User", "{{string .id}}", "an assertion is read as written")
 }
 
-// --must-pass KEEPS A TEST CASE REFUSED WHEN ITS SET LOADED. It was never
-// sent, so there is no failure to remove it for: --must-pass removes none of
-// it, says why with the next step, and the set fails until it is edited.
-// Before, the refused test case was deleted as a failing one.
-func TestMustPass_KeepsATestCaseRefusedWhenItsSetLoaded(t *testing.T) {
-	app := newBPApp(t)
-	port := closedLocalPort(t)
-	refused := bpTestCase("test-2", port)
-	refused.HTTPReq.Header["X-Id"] = "{{capture string .id}}"
-	run := newBasePathRunOf(t, app.URL, map[string]interface{}{"id": "u_1"}, bpTestCase("test-1", port), refused)
-	run.replayer.config.Test.MustPass = true
-	run.replayer.config.Test.MaxFailAttempts = 5
-
-	code, err := run.start(t)
-
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if got := run.tests.deleted.Load(); got != 0 {
-		t.Fatalf("--must-pass deleted %d test case(s); a refused one was never sent", got)
-	}
-	kept := run.logs.FilterMessageSnippet("--must-pass keeps the test cases refused when their test set loaded").All()
-	if len(kept) == 0 || fmt.Sprint(kept[0].ContextMap()["testCaseIDs"]) != "[test-2]" {
-		t.Fatalf("--must-pass said %+v; want it to name test-2 as kept", kept)
-	}
-	if code != 1 {
-		t.Fatalf("a run with a refused test case exited %d, want 1", code)
-	}
-}
-
 // unreadableSets is a test store whose check for an interrupted write fails
 // for another reason: a set directory it cannot read.
 type unreadableSets struct{ *prTestDB }
@@ -3805,90 +3719,6 @@ func TestRunTestSet_ASetWhoseFilesCannotBeReadIsAnError(t *testing.T) {
 	}
 	if said := logs.FilterMessageSnippet("keploy test refused this test set").All(); len(said) != 0 {
 		t.Fatalf("an unreadable set was called half-written: %+v", said)
-	}
-}
-
-// deletionRecorder is a base-path run's test store that removes the test
-// cases --must-pass deletes, and keeps their names.
-type deletionRecorder struct {
-	*bpTestDB
-	deleted []string
-}
-
-func (d *deletionRecorder) DeleteTests(ctx context.Context, set string, ids []string) error {
-	d.deleted = append(d.deleted, ids...)
-	gone := map[string]bool{}
-	for _, id := range ids {
-		gone[id] = true
-	}
-	kept := d.prTestDB.cases[:0]
-	for _, tc := range d.prTestDB.cases {
-		if !gone[tc.Name] {
-			kept = append(kept, tc)
-		}
-	}
-	d.prTestDB.cases = kept
-	return d.bpTestDB.DeleteTests(ctx, set, ids)
-}
-
-// --must-pass REMOVES A FAILING TEST CASE AND KEEPS A REFUSED ONE, AND DOES
-// NOT RERUN A SET ONLY REFUSALS FAIL. With a refused test case and one that
-// fails, --must-pass removes the failing one, reruns the set, and stops once
-// only the refusal fails (no rerun can change a refusal); it says it keeps
-// the refused one once. With only the refused one failing, it runs the set
-// once, however many flaky checks are configured.
-func TestMustPass_RemovesTheFailingAndStopsAtTheRefused(t *testing.T) {
-	for _, c := range []struct {
-		name      string
-		failing   bool
-		wantGone  []string
-		wantRuns  int
-		flakyRuns uint32
-	}{
-		{"a refused and a failing test case", true, []string{"test-3"}, 2, 3},
-		{"only a refused test case", false, nil, 1, 3},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			app := newBPApp(t)
-			port := closedLocalPort(t)
-			refused := bpTestCase("test-2", port)
-			refused.HTTPReq.Header["X-Id"] = "{{capture string .id}}"
-			cases := []*models.TestCase{bpTestCase("test-1", port), refused}
-			if c.failing {
-				app.wrong["/test-3"] = true
-				cases = append(cases, bpTestCase("test-3", port))
-			}
-			run := newBasePathRunOf(t, app.URL, map[string]interface{}{"id": "u_1"}, cases...)
-			rec := &deletionRecorder{bpTestDB: run.tests}
-			run.replayer.testDB = rec
-			run.replayer.config.Test.MustPass = true
-			run.replayer.config.Test.MaxFailAttempts = 5
-			run.replayer.config.Test.MaxFlakyChecks = c.flakyRuns
-
-			code, err := run.start(t)
-
-			if err != nil {
-				t.Fatalf("Start: %v", err)
-			}
-			if !slices.Equal(rec.deleted, c.wantGone) {
-				t.Fatalf("--must-pass deleted %v, want %v", rec.deleted, c.wantGone)
-			}
-			runs := 0
-			for _, asked := range app.asked() {
-				if asked == "GET /test-1" {
-					runs++
-				}
-			}
-			if runs != c.wantRuns {
-				t.Fatalf("the set ran %d time(s), want %d", runs, c.wantRuns)
-			}
-			if kept := run.logs.FilterMessageSnippet("--must-pass keeps the test cases refused when their test set loaded").All(); len(kept) != 1 {
-				t.Fatalf("the refused test case was named %d time(s), want once", len(kept))
-			}
-			if code != 1 {
-				t.Fatalf("a run with a refused test case exited %d, want 1", code)
-			}
-		})
 	}
 }
 

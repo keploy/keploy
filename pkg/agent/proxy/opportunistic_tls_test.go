@@ -12,7 +12,6 @@ import (
 	"go.uber.org/zap"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // TestOpportunisticTLSIntercept_NonTLS_ReturnsBoundedWhenPeerIdle reproduces
@@ -619,7 +618,6 @@ func TestWaitForOther_DrainsResultPublishedBeforeGoroutineExit(t *testing.T) {
 // libcurl and Node.js under TLS 1.2 do when they reject keploy's
 // certificate (tls_handshake_abandoned).
 func TestAnOpportunisticClientSilentSinceItsHandshakeAbandonedIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	// The dependency ends its side once keploy passes the client's end on,
 	// as a server does: the upgrade's relay then ends at once.
 	upstream, _ := newTLSTestServer(t, nil, func(c *tls.Conn) {

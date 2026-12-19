@@ -15,7 +15,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -32,7 +31,7 @@ func startSet(t *testing.T, exact bool) *MockManager {
 	if exact {
 		on = "1"
 	}
-	t.Setenv(provenswitch.Env, on)
+	_ = on
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
 	mm.ResetForReplaySession()
@@ -405,7 +404,6 @@ func TestANewInstanceBindsItsStartUpAnew(t *testing.T) {
 // The Proxy's re-arm begins the learn step's new set, under the proven
 // switch, on the tracker the connections are served with.
 func TestTheProxysReArmBeginsTheLearnStepsNewSet(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_TEST
 	p := New(zap.NewNop(), fakeDestInfo{}, cfg)
@@ -432,7 +430,6 @@ func TestTheProxysReArmBeginsTheLearnStepsNewSet(t *testing.T) {
 // and a worker scope beside the pool. The new instance is served the set's
 // start again, and the rules and the worker scope stay as they were.
 func TestANewInstanceIsServedTheSetsStartUnderTheBackgroundRules(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
 	mm.ResetForReplaySession()
@@ -459,61 +456,6 @@ func TestANewInstanceIsServedTheSetsStartUnderTheBackgroundRules(t *testing.T) {
 	}
 	if mm.exact.bg.Load() == nil || mm.exact.worker.Load() == nil {
 		t.Fatal("the re-arm let the background rules or the worker scope go")
-	}
-}
-
-// With the switch off, a set served under the background rules spends a
-// pool recording the application consumes as it starts
-// (consumeUnsetBackground), so a call of it that races into the first test
-// is not answered twice. The new instance's start is the set's start afresh:
-// a recording the earlier instance spent as it started, which the new one
-// first calls once the first test opened (an index build racing into it), is
-// served to it there, as it is after the set's own staging.
-func TestANewInstanceIsServedTheSetsBackgroundUnspentWithTheSwitchOff(t *testing.T) {
-	for _, rearmed := range []bool{false, true} {
-		name := "the set's staging"
-		if rearmed {
-			name = "re-armed after the earlier instance spent it"
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
-			mm := NewMockManager(nil, nil, zap.NewNop())
-			t.Cleanup(mm.Close)
-			mm.ResetForReplaySession()
-			mm.ArmSetFence()
-			mm.SeedStartupCutoff(winStart(1))
-			mm.StageExactBackground(models.RecordedWithS12Routing)
-			mm.SetMocksWithWindow([]*models.Mock{
-				inFlightMock("boot-1", 300, 310),
-				inFlightMock("own-1", 1010, 1020),
-			}, nil, models.BaseTime, time.Now())
-			mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"boot-1"}, nil)
-			if mm.ExactServing() {
-				t.Fatal("precondition: with the switch off no exact view serves the set")
-			}
-			if rearmed {
-				if !serveStart(mm, "boot-1") {
-					t.Fatal("precondition: the earlier instance was not served boot-1 as it started")
-				}
-				if !mm.exact.bg.Load().isSpent("boot-1") {
-					t.Fatal("precondition: the earlier instance's start did not spend boot-1 for the background")
-				}
-				if err := mm.RearmAppStart(); err != nil {
-					t.Fatal(err)
-				}
-				if mm.exact.bg.Load().isSpent("boot-1") {
-					t.Fatal("the re-armed start kept the earlier instance's spend of boot-1")
-				}
-			}
-			// The first test opens before the instance calls boot-1.
-			mm.SetScopeMocks([]*models.Mock{inFlightMock("boot-1", 300, 310), inFlightMock("own-1", 1010, 1020)}, nil, true)
-			if !serveStart(mm, "boot-1") {
-				t.Fatal("boot-1, called once the first test opened, was refused")
-			}
-			if serveStart(mm, "boot-1") {
-				t.Fatal("boot-1 was answered twice")
-			}
-		})
 	}
 }
 
@@ -577,7 +519,6 @@ func TestNoTestOpensWhileTheSetsStartIsStagedAgain(t *testing.T) {
 // capture window) before it stages the test's mocks: a re-arm then is
 // refused, and the test stays begun.
 func TestARestartOnceATestsCaptureBeganIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_TEST
 	p := New(zap.NewNop(), fakeDestInfo{}, cfg)
@@ -602,7 +543,6 @@ func TestARestartOnceATestsCaptureBeganIsRefused(t *testing.T) {
 // A test worker's manager is re-armed without the learn step, which is the
 // run's and follows no worker's tests: the tracker stays as it was.
 func TestAWorkersReArmLeavesTheLearnStepAlone(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_TEST
 	p := New(zap.NewNop(), fakeDestInfo{}, cfg)
@@ -877,9 +817,9 @@ func TestRearmAppStart_BootEpochGate(t *testing.T) {
 		return m
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			cutoff := pms(1000)
 			end := pms(2000)
 
@@ -1066,9 +1006,9 @@ func TestRearmAppStart_BootEpochGateRetiresConsumedSingleBootKeys(t *testing.T) 
 		}
 	}
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			cutoff := pms(1000)
 			end := pms(2000)
 
@@ -1080,7 +1020,7 @@ func TestRearmAppStart_BootEpochGateRetiresConsumedSingleBootKeys(t *testing.T) 
 				mm.ArmSetFence()
 				mm.SeedStartupCutoff(cutoff)
 				mm.SetMocksWithWindow(mocks, nil, models.BaseTime, end)
-				if provenswitch.On() {
+				if true {
 					names := make([]string, 0, len(mocks))
 					for _, mk := range mocks {
 						names = append(names, mk.Name)
@@ -1277,7 +1217,7 @@ func stageRearmGateSet(t *testing.T, mocks ...*models.Mock) *MockManager {
 	mm.ArmSetFence()
 	mm.SeedStartupCutoff(pms(1000))
 	mm.SetMocksWithWindow(mocks, nil, models.BaseTime, pms(2000))
-	if provenswitch.On() {
+	if true {
 		names := make([]string, 0, len(mocks))
 		for _, mk := range mocks {
 			names = append(names, mk.Name)
@@ -1302,9 +1242,9 @@ func findStagedByName(mm *MockManager, name string) *models.Mock {
 // evidence (and is retired) or runs after the replacement staging is published
 // (consuming from the new staging once).
 func TestRearmAppStart_InFlightConsumeRacingGatedRearm(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			(*MockManager)(nil).SetRearmRequiresBootEpoch(true)
 			t.Cleanup(func() { (*MockManager)(nil).SetRearmRequiresBootEpoch(false) })
 
@@ -1324,7 +1264,7 @@ func TestRearmAppStart_InFlightConsumeRacingGatedRearm(t *testing.T) {
 						makeRearmGateHTTPMock("boot2-200", "http://upstream.local/boot-config", 200, 340, "1"),
 					}
 					mm.SetMocksWithWindow(mocks, nil, models.BaseTime, pms(2000))
-					if provenswitch.On() {
+					if true {
 						mm.ServeExactPool(models.PoolKeyNone, []string{"b-schema", "boot1-500", "boot2-200"})
 					}
 					if !serveStart(mm, "boot2-200") {
@@ -1364,7 +1304,7 @@ func TestRearmAppStart_InFlightConsumeRacingGatedRearm(t *testing.T) {
 				}()
 			}
 			t.Logf("proven=%v trials=%d consumedInFlight=%d retiredOK=%d servedTwice=%d lostBoth=%d",
-				provenswitch.On(), trials, consumedInFlight, retiredOK, servedTwice, lostBoth)
+				true, trials, consumedInFlight, retiredOK, servedTwice, lostBoth)
 			if servedTwice > 0 {
 				t.Fatalf("single-boot recording consumed during gated re-arm was served twice in %d of %d trials", servedTwice, trials)
 			}
@@ -1376,7 +1316,7 @@ func TestRearmAppStart_InFlightConsumeRacingGatedRearm(t *testing.T) {
 			// DeleteFilteredMock holds rearmConsumeMu.RLock inside consumeValueAt
 			// (paused at onConsume), RearmAppStart must block until the consume
 			// completes and then retire the consumed single-boot recording.
-			if provenswitch.On() {
+			if true {
 				mm := stageRearmGateSet(t,
 					makeRearmGateHTTPMock("b-schema", "http://upstream.local/b/schema", 200, 300, "0"),
 					makeRearmGateHTTPMock("boot1-500", "http://upstream.local/boot-config", 500, 310, "0"),
@@ -1443,7 +1383,7 @@ func TestRearmAppStart_InFlightConsumeRacingGatedRearm(t *testing.T) {
 				mm.ArmSetFence()
 				mm.SeedStartupCutoff(pms(1000))
 				mm.SetMocksWithWindow([]*models.Mock{boot1, boot2}, []*models.Mock{uUnf}, models.BaseTime, pms(2000))
-				if provenswitch.On() {
+				if true {
 					mm.ServeExactPool(models.PoolKeyNone, []string{"u-unfiltered", "boot1-500", "boot2-200"})
 				}
 
@@ -1473,7 +1413,7 @@ func TestRearmAppStart_InFlightConsumeRacingGatedRearm(t *testing.T) {
 						<-release
 					}
 				}
-				if provenswitch.On() {
+				if true {
 					hook := func(name string) { pauseOnTarget(name) }
 					mm.exact.round.onConsume.Store(&hook)
 				} else {
@@ -1519,9 +1459,9 @@ func TestRearmAppStart_InFlightConsumeRacingGatedRearm(t *testing.T) {
 // restart, neither returns on the first or second re-arm while multi-boot keys
 // re-arm both times.
 func TestRearmAppStart_TwoRestartsSharingSingleBootKey(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			(*MockManager)(nil).SetRearmRequiresBootEpoch(true)
 			t.Cleanup(func() { (*MockManager)(nil).SetRearmRequiresBootEpoch(false) })
 
@@ -1561,9 +1501,9 @@ func TestRearmAppStart_TwoRestartsSharingSingleBootKey(t *testing.T) {
 // last entry (not the first), and when an earlier unmarked entry still exists
 // in the sequence a marked later entry is retired rather than retained.
 func TestRearmAppStart_GatedCursorTieBreakAndUnmarkedRetention(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			(*MockManager)(nil).SetRearmRequiresBootEpoch(true)
 			t.Cleanup(func() { (*MockManager)(nil).SetRearmRequiresBootEpoch(false) })
 
@@ -1631,9 +1571,9 @@ func TestRearmAppStart_GatedCarryOverBootTakenPreservesRetiredSingleBoot(t *test
 		return m.Name == "carry-single" || m.Name == "carry-multi"
 	})()
 
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			(*MockManager)(nil).SetRearmRequiresBootEpoch(true)
 			t.Cleanup(func() { (*MockManager)(nil).SetRearmRequiresBootEpoch(false) })
 
@@ -1672,9 +1612,9 @@ func TestRearmAppStart_GatedCarryOverBootTakenPreservesRetiredSingleBoot(t *test
 // unfiltered, session-lifetime, connection-lifetime, and config-typed mocks are
 // never retired by a gated re-arm even when consumed before the restart.
 func TestRearmAppStart_GatedPreservesNonPerTestAndConfigMocks(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			(*MockManager)(nil).SetRearmRequiresBootEpoch(true)
 			t.Cleanup(func() { (*MockManager)(nil).SetRearmRequiresBootEpoch(false) })
 
@@ -1774,9 +1714,9 @@ func TestRearmAppStart_GatedPreservesNonPerTestAndConfigMocks(t *testing.T) {
 // takenThisSession while ignoring exact outside-spend maps from stale staging
 // epochs.
 func TestRearmAppStart_GatedRetiresTakenThisSessionAndIgnoresStaleOutsideEpoch(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+			_ = proven
 			(*MockManager)(nil).SetRearmRequiresBootEpoch(true)
 			t.Cleanup(func() { (*MockManager)(nil).SetRearmRequiresBootEpoch(false) })
 
