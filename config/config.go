@@ -12,6 +12,7 @@ import (
 
 type Config struct {
 	Path              string     `json:"path" yaml:"path" mapstructure:"path"`
+	Selection         Selection  `json:"selection" yaml:"selection" mapstructure:"selection"`
 	StorageFormat     string     `json:"storageFormat" yaml:"storageFormat" mapstructure:"storageFormat"` // serialization format for testcases/mocks/reports: "yaml" (default) or "json"
 	AppName           string     `json:"appName" yaml:"appName" mapstructure:"appName"`
 	AppID             uint64     `json:"appId" yaml:"appId" mapstructure:"appId"` // deprecated field
@@ -129,6 +130,15 @@ type Config struct {
 	// sensitive environment variables (secrets, tokens) to disk. When set, the
 	// compose command uses "-f -" and pipes this content via stdin.
 	InMemoryCompose []byte `json:"-" yaml:"-" mapstructure:"-"`
+}
+
+// Selection configures metadata used by change-aware test selection.
+type Selection struct {
+	Enabled     bool   `json:"enabled" yaml:"enabled" mapstructure:"enabled"`
+	TestMapPath string `json:"testMapPath" yaml:"testMapPath" mapstructure:"testMapPath"`
+	// ManifestPath is an optional YAML mapping "METHOD /path" to handler source files.
+	ManifestPath     string   `json:"manifestPath" yaml:"manifestPath" mapstructure:"manifestPath"`
+	ForceFullOnGlobs []string `json:"forceFullOnGlobs" yaml:"forceFullOnGlobs" mapstructure:"forceFullOnGlobs"`
 }
 
 type Agent struct {
