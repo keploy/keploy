@@ -461,7 +461,7 @@ func constructRequest(req *PostmanRequest, variables map[string]string) models.H
 		return models.HTTPReq{}
 	}
 
-	headers := extractHeaders(req.Header)
+	headers := extractHeaders(dropDisabled(req.Header))
 	url := extractURL(req.URL)
 
 	requestSchema := models.HTTPReq{
@@ -475,12 +475,25 @@ func constructRequest(req *PostmanRequest, variables map[string]string) models.H
 	case "raw":
 		requestSchema.Body = req.Body.Raw
 	case "urlencoded":
-		requestSchema.Body = processUrlencodedBody(req.Body.Urlencoded)
+		requestSchema.Body = processUrlencodedBody(dropDisabled(req.Body.Urlencoded))
 	case "formdata":
 		requestSchema.Form = processFormdataBody(req.Body.Formdata)
 	}
 
 	return requestSchema
+}
+
+// dropDisabled removes the entries Postman marks as switched off. Only a
+// boolean true counts, matching Postman's export.
+func dropDisabled(entries []map[string]interface{}) []map[string]interface{} {
+	enabled := make([]map[string]interface{}, 0, len(entries))
+	for _, entry := range entries {
+		if disabled, ok := entry["disabled"].(bool); ok && disabled {
+			continue
+		}
+		enabled = append(enabled, entry)
+	}
+	return enabled
 }
 
 func extractHeaders(headers []map[string]interface{}) map[string]string {
