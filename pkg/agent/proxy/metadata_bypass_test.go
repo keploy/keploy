@@ -251,6 +251,8 @@ func TestServeReal_BlocksCloudMetadataInReplayAllowsRecord(t *testing.T) {
 func TestDecideHandshake_BlocksCloudMetadataInReplay(t *testing.T) {
 	t.Run("global_passthrough_imds_not_predialed", func(t *testing.T) {
 		p := &Proxy{logger: zap.NewNop(), GlobalPassthrough: true}
+		var dialAttempts atomic.Int32
+		p.onDialWhileHeld = func() { dialAttempts.Add(1) }
 		p.setSession(&agent.Session{
 			Mode: models.MODE_TEST,
 		})
@@ -262,6 +264,24 @@ func TestDecideHandshake_BlocksCloudMetadataInReplay(t *testing.T) {
 		}
 		if d.Outcome != synhold.Accept || d.Keep != nil {
 			t.Fatalf("decideHandshake returned %+v, want plain Accept without pre-dial", d)
+		}
+		if got := dialAttempts.Load(); got != 0 {
+			t.Fatalf("decideHandshake called dialWhileHeld %d times for global-passthrough literal metadata 169.254.169.254:80, want 0", got)
+		}
+	})
+
+	t.Run("mock_real_literal_imds_not_predialed", func(t *testing.T) {
+		p := realProxy(t, []string{"169.254.169.254:80"}, nil)
+		var dialAttempts atomic.Int32
+		p.onDialWhileHeld = func() { dialAttempts.Add(1) }
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		d := p.decideHandshake(fakeHandshakeDest{dest: ipv4Dest(t, "169.254.169.254:80")})(ctx, appEnd, proxyEnd)
+		if d.Outcome != synhold.Accept || d.Keep != nil {
+			t.Fatalf("decideHandshake returned %+v, want plain Accept without pre-dial", d)
+		}
+		if got := dialAttempts.Load(); got != 0 {
+			t.Fatalf("decideHandshake called dialWhileHeld %d times for literal metadata 169.254.169.254:80, want 0", got)
 		}
 	})
 

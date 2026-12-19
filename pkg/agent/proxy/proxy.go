@@ -132,6 +132,9 @@ type Proxy struct {
 	// portMover, set before StartProxy (SetPortMover), lets the proxy and its
 	// DNS server move off a taken port, and is told where they listen.
 	portMover func(proxyPort, dnsPort uint32) error
+	// onDialWhileHeld, nil in production, lets unit tests count held-handshake
+	// dial attempts without altering behavior.
+	onDialWhileHeld func()
 	// agentPort is the port the agent's server binds once the proxy has
 	// started (--port): a move never takes it (bindOrMove).
 	agentPort uint32

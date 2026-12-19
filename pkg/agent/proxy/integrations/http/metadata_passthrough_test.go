@@ -6,9 +6,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -170,5 +172,52 @@ func TestDecodeHTTP_BlocksCloudMetadataPassThroughAndOnMiss(t *testing.T) {
 				t.Fatalf("%s: unexpected live/200 response for metadata endpoint: %q", tc.name, resp)
 			}
 		})
+	}
+}
+
+func TestIsCloudMetadataReplayTargetResolved_CachesLookupPerHost(t *testing.T) {
+	resetMetadataHostCacheForTest()
+	origLookup := lookupMetadataIPAddr
+	t.Cleanup(func() {
+		lookupMetadataIPAddr = origLookup
+		resetMetadataHostCacheForTest()
+	})
+
+	var mu sync.Mutex
+	calls := make(map[string]int)
+	lookupMetadataIPAddr = func(_ context.Context, host string) ([]netip.Addr, error) {
+		mu.Lock()
+		calls[host]++
+		mu.Unlock()
+		switch host {
+		case "api.example.com":
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		case "imds-alias.example.com":
+			return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+		default:
+			return nil, net.UnknownNetworkError("not found")
+		}
+	}
+
+	dst := &models.ConditionalDstCfg{Addr: "127.0.0.1:8080", Port: 8080}
+	apiReq := &http.Request{Host: "api.example.com", URL: &url.URL{Host: "api.example.com", Path: "/v1"}}
+	metaReq := &http.Request{Host: "imds-alias.example.com", URL: &url.URL{Host: "imds-alias.example.com", Path: "/latest/meta-data/"}}
+
+	for i := 0; i < 10; i++ {
+		if isCloudMetadataReplayTargetResolved(context.Background(), apiReq, dst) {
+			t.Fatalf("call %d: api.example.com unexpectedly flagged as metadata", i)
+		}
+		if !isCloudMetadataReplayTargetResolved(context.Background(), metaReq, dst) {
+			t.Fatalf("call %d: imds-alias.example.com was not flagged as metadata", i)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if calls["api.example.com"] != 1 {
+		t.Fatalf("api.example.com lookups = %d, want 1 (cached across repeated calls)", calls["api.example.com"])
+	}
+	if calls["imds-alias.example.com"] != 1 {
+		t.Fatalf("imds-alias.example.com lookups = %d, want 1 (cached across repeated calls)", calls["imds-alias.example.com"])
 	}
 }

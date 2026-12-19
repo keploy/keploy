@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -1819,6 +1820,68 @@ func isCloudMetadataReplayTarget(req *http.Request, dstCfg *models.ConditionalDs
 // header routed through a forward proxy) and that host is a non-IP name, it
 // resolves the name with a bounded timeout and refuses pass-through if any
 // resolved address is a cloud metadata endpoint.
+type metadataHostCacheEntry struct {
+	isMetadata bool
+	expires    time.Time
+}
+
+const (
+	metadataHostCacheTTL        = 30 * time.Second
+	metadataHostCacheMaxEntries = 512
+)
+
+var (
+	lookupMetadataIPAddr = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	}
+	metadataHostCacheMu sync.RWMutex
+	metadataHostCache   = make(map[string]metadataHostCacheEntry)
+)
+
+func resetMetadataHostCacheForTest() {
+	metadataHostCacheMu.Lock()
+	clear(metadataHostCache)
+	metadataHostCacheMu.Unlock()
+}
+
+func resolveHostIsCloudMetadata(ctx context.Context, host string) bool {
+	now := time.Now()
+	metadataHostCacheMu.RLock()
+	entry, ok := metadataHostCache[host]
+	metadataHostCacheMu.RUnlock()
+	if ok && now.Before(entry.expires) {
+		return entry.isMetadata
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	addrs, err := lookupMetadataIPAddr(lctx, host)
+	cancel()
+	if err != nil {
+		return false
+	}
+	isMeta := false
+	for _, ip := range addrs {
+		if utils.IsCloudMetadataEndpoint(ip.String()) {
+			isMeta = true
+			break
+		}
+	}
+
+	metadataHostCacheMu.Lock()
+	if len(metadataHostCache) >= metadataHostCacheMaxEntries {
+		clear(metadataHostCache)
+	}
+	metadataHostCache[host] = metadataHostCacheEntry{
+		isMetadata: isMeta,
+		expires:    time.Now().Add(metadataHostCacheTTL),
+	}
+	metadataHostCacheMu.Unlock()
+	return isMeta
+}
+
 func isCloudMetadataReplayTargetResolved(ctx context.Context, req *http.Request, dstCfg *models.ConditionalDstCfg) bool {
 	if isCloudMetadataReplayTarget(req, dstCfg) {
 		return true
@@ -1852,19 +1915,8 @@ func isCloudMetadataReplayTargetResolved(ctx context.Context, req *http.Request,
 		}
 		checked[nChecked] = host
 		nChecked++
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		addrs, err := net.DefaultResolver.LookupNetIP(lctx, "ip", host)
-		cancel()
-		if err != nil {
-			continue
-		}
-		for _, ip := range addrs {
-			if utils.IsCloudMetadataEndpoint(ip.String()) {
-				return true
-			}
+		if resolveHostIsCloudMetadata(ctx, host) {
+			return true
 		}
 	}
 	return false

@@ -348,6 +348,9 @@ var errHandshakeAbandoned = errors.New("the application closed the connecting so
 // leave a dial — and a held SYN — running for that whole time; so the dial
 // is abandoned as soon as the application's connecting socket is gone.
 func (p *Proxy) dialWhileHeld(ctx context.Context, lookup agent.HandshakeDestInfo, client, proxy netip.AddrPort, addr string) (*connseq.Upstream, error) {
+	if p.onDialWhileHeld != nil {
+		p.onDialWhileHeld()
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type result struct {
