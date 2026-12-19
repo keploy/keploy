@@ -229,6 +229,9 @@ func (p *Proxy) decideHandshake(lookup agent.HandshakeDestInfo) synhold.Decide {
 		if rule == nil {
 			return synhold.Decision{Outcome: synhold.Accept}
 		}
+		if rule.Mode == models.MODE_TEST {
+			ctx = util.WithBlockMetadataDials(ctx)
+		}
 		if !p.dialsUpstream(rule) {
 			// A replay serves its calls from mocks, so nothing is dialled at
 			// the handshake: except, under the proven switch, a mock.real
@@ -242,7 +245,11 @@ func (p *Proxy) decideHandshake(lookup agent.HandshakeDestInfo) synhold.Decide {
 			if err != nil {
 				return synhold.Decision{Outcome: synhold.Accept}
 			}
-			if label, ok := p.realAtHandshake(dest); ok {
+			label, isReal, metadataBlocked := p.realAtHandshakeChecked(rule.Mode, dest)
+			if metadataBlocked {
+				return synhold.Decision{Outcome: synhold.Accept}
+			}
+			if isReal {
 				return p.dialHeld(ctx, lookup, client, proxy, dest, label)
 			}
 			if !p.refusesLocal() || !unowned(dest) {
@@ -260,7 +267,10 @@ func (p *Proxy) decideHandshake(lookup agent.HandshakeDestInfo) synhold.Decide {
 				zap.String("client", client.String()), zap.Error(err))
 			return synhold.Decision{Outcome: synhold.Accept}
 		}
-		label, _ := p.realAtHandshake(dest)
+		label, _, metadataBlocked := p.realAtHandshakeChecked(rule.Mode, dest)
+		if metadataBlocked {
+			return synhold.Decision{Outcome: synhold.Accept}
+		}
 		return p.dialHeld(ctx, lookup, client, proxy, dest, label)
 	}
 }
