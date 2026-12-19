@@ -42,12 +42,13 @@ func arrayRootDoc(title string, itemProps map[string]string) *models.OpenAPI {
 // TestScoresForMocks_ArrayRootMockIsRecorded is the end-to-end assertion for the
 // NaN score, at the layer that actually swallowed it.
 //
-// scoresForMocks seeds every mock at 0.0 and only overwrites that when
-// `pass && candidateScore > current`. A NaN loses that comparison, so an
-// array-root mock kept its seeded 0.0 and ValidateMockAgainstTests printed it
-// as MISSED - with no test set and no test name attached, because the branch
-// that records them never ran. A unit test on the score alone cannot catch a
-// regression here; only going through this gate can.
+// scoresForMocks seeds every mock at the matcher's NOTCANDIDATE sentinel
+// (previously 0.0) and only overwrites it when `pass && candidateScore >
+// current`. A NaN loses that comparison, so an array-root mock keeps the seed
+// and ValidateMockAgainstTests prints it as MISSED - with no test set and no
+// test name attached, because the branch that records them never ran. A unit
+// test on the score alone cannot catch a regression here; only going through
+// this gate can.
 func TestScoresForMocks_ArrayRootMockIsRecorded(t *testing.T) {
 	s := &consumer{logger: zap.NewNop(), config: &config.Config{}}
 
@@ -256,6 +257,62 @@ func TestValidateMockAgainstTests_NoCandidateIsMissed(t *testing.T) {
 	got := summary.ServicesSummary[0]
 	if got.MissedCount != 1 || got.FailedCount != 0 {
 		t.Errorf("counts: missed = %d, failed = %d; want missed = 1, failed = 0", got.MissedCount, got.FailedCount)
+	}
+}
+
+// TestValidateMockAgainstTests_MissingTestKeepsFailedVerdict covers the
+// CompareMode re-run that only exists to render the diff. The verdict (FAILED,
+// counted and listed) is recorded before that re-run, so a test document that
+// cannot be found or is nil must leave the verdict and the rest of the summary
+// intact instead of aborting with an empty summary or a nil dereference.
+func TestValidateMockAgainstTests_MissingTestKeepsFailedVerdict(t *testing.T) {
+	s := &consumer{logger: zap.NewNop(), config: &config.Config{}}
+	s.config.Contract.Mappings.Self = "my-service"
+
+	tests := map[string]map[string]*models.OpenAPI{
+		"test-set-0": {
+			"test-users": objectRootDoc("test-users", "/users", map[string]string{"id": "string"}),
+			"test-nil":   nil,
+		},
+	}
+	scores := map[string]map[string]map[string]models.SchemaInfo{
+		"provider-svc": {
+			"mock-set-0": {
+				"mock-missing": {
+					Score:     0,
+					TestSetID: "test-set-0",
+					Name:      "test-gone",
+					Data:      *objectRootDoc("mock-missing", "/users", map[string]string{"id": "integer"}),
+				},
+				"mock-nil": {
+					Score:     0,
+					TestSetID: "test-set-0",
+					Name:      "test-nil",
+					Data:      *objectRootDoc("mock-nil", "/users", map[string]string{"id": "integer"}),
+				},
+				"mock-users": {
+					Score:     0,
+					TestSetID: "test-set-0",
+					Name:      "test-users",
+					Data:      *objectRootDoc("mock-users", "/users", map[string]string{"id": "integer"}),
+				},
+			},
+		},
+	}
+
+	summary, err := s.ValidateMockAgainstTests(scores, tests)
+	if err != nil {
+		t.Fatalf("ValidateMockAgainstTests returned an error: %v", err)
+	}
+	if len(summary.ServicesSummary) != 1 {
+		t.Fatalf("services summarized = %d, want 1", len(summary.ServicesSummary))
+	}
+	got := summary.ServicesSummary[0]
+	if got.FailedCount != 3 || got.MissedCount != 0 {
+		t.Errorf("counts: failed = %d, missed = %d; want failed = 3, missed = 0", got.FailedCount, got.MissedCount)
+	}
+	if status := got.TestSets["mock-set-0"]; len(status.Failed) != 3 || len(status.Missed) != 0 {
+		t.Errorf("status = %+v; want all three mocks listed as failed and none as missed", status)
 	}
 }
 

@@ -215,11 +215,20 @@ func (s *consumer) ValidateMockAgainstTests(scores map[string]map[string]map[str
 					fmt.Printf("                                    Current %s   ||   Consumer %s\n", serviceColor(s.config.Contract.Mappings.Self), serviceColor(service))
 
 					// Perform comparison between the mock and test case again
-					_, _, err := schemaMatcher.Match(mockInfo.Data, *testsMapping[mockInfo.TestSetID][mockInfo.Name], mockInfo.TestSetID, mockSetID, s.logger, models.CompareMode)
-					if err != nil {
-						// If an error occurs during comparison, return it
+					test, ok := testsMapping[mockInfo.TestSetID][mockInfo.Name]
+					if !ok || test == nil {
+						// The verdict is already recorded above; only the diff
+						// needs the test. Keep the mock FAILED rather than
+						// dereferencing a missing test or dropping the report.
+						utils.LogError(s.logger, fmt.Errorf("test %q not found in test set %q", mockInfo.Name, mockInfo.TestSetID), "Error in matching the two models")
+						continue
+					}
+					if _, _, err := schemaMatcher.Match(mockInfo.Data, *test, mockInfo.TestSetID, mockSetID, s.logger, models.CompareMode); err != nil {
+						// The mock is already counted as FAILED; the re-run only
+						// renders the diff that explains it. A diff-render error
+						// must not discard the summary for every other service,
+						// so log it and keep the FAILED verdict without a diff.
 						utils.LogError(s.logger, err, "Error in matching the two models")
-						return models.Summary{}, err
 					}
 
 					// Case 3: A score below 0 is the matcher's "not a candidate"
