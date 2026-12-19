@@ -32,7 +32,10 @@
 // [Config.HalfCloseGrace]). That shuts only the write half and leaves
 // the conn readable and closable, so full ownership still sits with the
 // caller — but "only reads and writes them" is no longer the whole
-// story.
+// story. When it is the destination that ended, the client has no reply
+// left to wait for: the client's direction drains what it is still
+// sending and ends at its first quiet read (Config.destEndDrain) instead
+// of parking for the grace.
 //
 // What the destination sends after the client's FIN is still forwarded,
 // as soon as it comes, but on Linux the parser is given it only if the

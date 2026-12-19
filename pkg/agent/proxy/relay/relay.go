@@ -104,6 +104,14 @@ type Relay struct {
 	// never be cut off mid-body.
 	forwarded atomic.Uint64
 
+	// destEnded: the destination's forwarder read the destination's end
+	// (FIN) and forwarded it to the client. Nothing the client sends can be
+	// answered after that, so the client's forwarder does not park in Read
+	// for it: it drains what the client is still sending, re-arming
+	// Config.destEndDrain on every chunk, and ends once the client has been
+	// quiet for it (wakeClientAfterDestEnd, armDestEndDrain).
+	destEnded atomic.Bool
+
 	// seqC2D and seqD2C are the per-direction monotonic Chunk sequence
 	// numbers, scoped to this connection.
 	seqC2D atomic.Uint64
@@ -691,6 +699,15 @@ func (r *Relay) run(ctx context.Context) error {
 		if c := writeSide.Load(); clientFIN && c != nil {
 			r.noteClientFINSent(c)
 		}
+		if toClient {
+			// The client now knows the destination will answer nothing
+			// more. Wake its forwarder so it drains what the client is
+			// still sending and then ends, rather than parking in Read
+			// until the client gives up (issue #4173): the destination
+			// has ended, so no request the client sends can get an
+			// answer, and waiting for one only holds the connection.
+			r.wakeClientAfterDestEnd()
+		}
 		if log := r.cfg.Logger; log != nil {
 			// over: the FIN was not forwarded, the other side's connection
 			// being over already; nil where it was.
@@ -910,6 +927,13 @@ func (r *Relay) forward(
 		}
 
 		src := srcPtr.Load()
+		// The destination has ended: nothing the client sends can be
+		// answered, so drain it rather than park in Read for it. The
+		// deadline is re-armed on every chunk read, and the timeout below
+		// ends the forwarder once the client has been quiet for it.
+		if dir == fakeconn.FromClient && r.destEnded.Load() {
+			r.armDestEndDrain(src)
+		}
 		n, err := src.Read(buf)
 		// The chunk the Read returned, made once, here, and teed as it is by
 		// whichever path below takes the bytes (written on, stashed, held):
@@ -1279,6 +1303,15 @@ func (r *Relay) forward(
 			// re-arm. Continuing the loop is the right thing in
 			// either case.
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				// The destination has ended and the client has been quiet
+				// for the drain window: end the forwarder rather than park
+				// in Read for a request that cannot be answered. Not while
+				// a pause is up: its deadline, not this drain's, woke the
+				// Read, and the forwarder must park on it (the pause lifts
+				// it and the drain is armed again).
+				if dir == fakeconn.FromClient && r.destEnded.Load() && r.endDestEndDrain(src) {
+					return nil
+				}
 				continue
 			}
 			return err
@@ -1874,6 +1907,50 @@ func clearDeadline(c *trackedPeerConn) {
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
+}
+
+// wakeClientAfterDestEnd is called by the destination's forwarder once it
+// has forwarded the destination's end (FIN) to the client. It marks the
+// destination ended and wakes the client's forwarder out of its blocked
+// Read: from here the client's direction only drains, and ends at its first
+// quiet read (Config.destEndDrain), instead of parking until the client
+// itself gives up. That is the tail issue #4173 describes: an idle pooled
+// connection whose upstream has closed, with the application's own
+// read_timeout (60s for botocore) as the only bound before it.
+func (r *Relay) wakeClientAfterDestEnd() {
+	r.destEnded.Store(true)
+	r.armDestEndDrain(r.src.Load())
+}
+
+// armDestEndDrain re-arms the read deadline that bounds the client's drain
+// after the destination has ended. It takes pauseMu so it cannot override a
+// pause's own deadline (beginPause nudges the socket, endPause clears it):
+// while a pause is up the forwarder is parked or about to park, and it
+// re-arms this once the pause lifts.
+func (r *Relay) armDestEndDrain(c *trackedPeerConn) {
+	if c == nil || c.Conn == nil {
+		return
+	}
+	r.pauseMu.Lock()
+	defer r.pauseMu.Unlock()
+	if r.pauseCh != nil {
+		return
+	}
+	_ = c.SetReadDeadline(time.Now().Add(r.cfg.destEndDrain))
+}
+
+// endDestEndDrain clears the drain deadline and reports whether the client's
+// forwarder may end: only when no pause owns the socket's deadline. Under
+// pauseMu, as armDestEndDrain is, so a pause installing its nudge and this
+// clearing it cannot interleave.
+func (r *Relay) endDestEndDrain(c *trackedPeerConn) bool {
+	r.pauseMu.Lock()
+	defer r.pauseMu.Unlock()
+	if r.pauseCh != nil {
+		return false
+	}
+	clearDeadline(c)
+	return true
 }
 
 // stashInflightFromPause is called by the forwarder when its post-Read
