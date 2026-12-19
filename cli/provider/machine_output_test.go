@@ -83,6 +83,7 @@ func TestIsMachineReadableOutput(t *testing.T) {
 		{name: "text format", cmd: "report", args: []string{"--format", "text"}, want: false},
 		{name: "json format", cmd: "report", args: []string{"--format", "json"}, want: true},
 		{name: "junit format", cmd: "report", args: []string{"--format", "junit"}, want: true},
+		{name: "github format is not machine output", cmd: "report", args: []string{"--format", "github"}, want: false},
 		{name: "case and padding normalised", cmd: "report", args: []string{"--format", " JUnit "}, want: true},
 		{name: "an invalid value is not machine output", cmd: "report", args: []string{"--format", "xml"}, want: false},
 		{name: "the global --json flag alone", cmd: "test", jsonOutput: true, want: true},

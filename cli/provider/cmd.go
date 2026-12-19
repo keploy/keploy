@@ -398,7 +398,7 @@ func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 		cmd.Flags().Bool("full", false, "Show full diffs (colorized for JSON) instead of compact table diff")
 		cmd.Flags().Bool("summary", false, "Print only the summary of the test run (optionally restrict with --test-sets)")
 		cmd.Flags().StringSlice("test-case", nil, "Filter to specific test case IDs (repeat or comma-separated). Alias: --tc")
-		cmd.Flags().String("format", "text", "Output format for test report: text (default), junit, or json. json emits NDJSON — one JSON object per test result, machine-readable, with a stable schema_version. junit and json write their document to stdout and every log line to stderr, so `keploy report --format json | jq` parses. Also settable as `report.format` in keploy.yml (this flag wins); an invalid value in the config is warned about and falls back to text, an invalid value on this flag is an error. Distinct from the global --json (whole-report blob) and from --storage-format (on-disk serialization).")
+		cmd.Flags().String("format", "text", "Output format for test report: text (default), junit, json, or github. json emits NDJSON — one JSON object per test result, machine-readable, with a stable schema_version. junit and json write their document to stdout and every log line to stderr, so `keploy report --format json | jq` parses. github writes a Markdown summary to $GITHUB_STEP_SUMMARY (stdout when unset) and ::error/::warning annotations for failed and not-judged tests. Also settable as `report.format` in keploy.yml (this flag wins); an invalid value in the config is warned about and falls back to text, an invalid value on this flag is an error. Distinct from the global --json (whole-report blob) and from --storage-format (on-disk serialization).")
 	case "diff":
 		cmd.Flags().String("run1", "", "First test run ID to compare")
 		cmd.Flags().String("run2", "", "Second test run ID to compare")
@@ -1384,18 +1384,23 @@ func (c *CmdConfigurator) validateReportFormat(cmd *cobra.Command) error {
 		format = config.ReportFormatText
 	}
 	switch format {
-	case config.ReportFormatText, config.ReportFormatJUnit, config.ReportFormatJSON:
+	case config.ReportFormatText, config.ReportFormatJUnit, config.ReportFormatJSON, config.ReportFormatGitHub:
 		c.cfg.Report.Format = format
+		if format == config.ReportFormatGitHub {
+			// Threaded through config: pkg/service must not read the
+			// environment itself (see config.Report.GitHubSummaryPath).
+			c.cfg.Report.GitHubSummaryPath = os.Getenv("GITHUB_STEP_SUMMARY")
+		}
 		return nil
 	}
 	if source == reportFormatFromConfig {
 		c.logger.Warn("ignoring invalid report.format in the keploy config file; falling back to text",
 			zap.String("value", format),
-			zap.String("allowed", "text, junit, json"))
+			zap.String("allowed", "text, junit, json, github"))
 		c.cfg.Report.Format = config.ReportFormatText
 		return nil
 	}
-	return fmt.Errorf("invalid --format value %q: allowed values are 'text', 'junit' and 'json'", format)
+	return fmt.Errorf("invalid --format value %q: allowed values are 'text', 'junit', 'json' and 'github'", format)
 }
 
 // isMachineReadableOutput reports whether this invocation's STDOUT is a

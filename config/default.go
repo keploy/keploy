@@ -232,8 +232,9 @@ contract:
   generate: false
 inCi: false
 report:
-  # format is how "keploy report" prints a test report: "text", or "junit" for
-  # a CI system that consumes JUnit XML. --format overrides it per run.
+  # format is how "keploy report" prints a test report: "text", "junit" for
+  # a CI system that consumes JUnit XML, "json" (NDJSON), or "github" for a
+  # GitHub Actions job summary plus annotations. --format overrides it per run.
   format: "text"
 `, models.DefaultIncomingProxyPort)
 

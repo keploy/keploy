@@ -701,6 +701,13 @@ const (
 	ReportFormatText  = "text"
 	ReportFormatJUnit = "junit"
 	ReportFormatJSON  = "json"
+	// ReportFormatGitHub renders a GitHub Actions job summary (Markdown
+	// to $GITHUB_STEP_SUMMARY, or stdout when unset) plus
+	// ::error/::warning annotations. Deliberately NOT a machine format:
+	// its stdout lines are runner workflow commands, not a document a
+	// tool parses, so the logo/logging suppression machine formats
+	// need does not apply.
+	ReportFormatGitHub = "github"
 )
 
 // IsMachineReportFormat reports whether a --format value makes stdout a
@@ -721,8 +728,8 @@ type Report struct {
 	ReportPath       string              `json:"reportPath" yaml:"reportPath" mapstructure:"reportPath"`
 	Summary          bool                `json:"summary" yaml:"summary" mapstructure:"summary"`
 	TestCaseIDs      []string            `json:"testCaseIDs" yaml:"testCaseIDs" mapstructure:"testCaseIDs"`
-	// Format is `keploy report --format`: "text" (default), "junit" or
-	// "json" (NDJSON).
+	// Format is `keploy report --format`: "text" (default), "junit",
+	// "json" (NDJSON) or "github" (Actions summary + annotations).
 	//
 	// BEHAVIOUR CHANGE, slice 4 (keploy-consumer-design-v2.md §7): this key is
 	// HONOURED as of this release. Before it, ValidateFlags overwrote whatever
@@ -744,6 +751,12 @@ type Report struct {
 	// invalid value passed on --format IS an error — the user asked for
 	// something keploy cannot produce.
 	Format string `json:"format" yaml:"format" mapstructure:"format"`
+	// GitHubSummaryPath is $GITHUB_STEP_SUMMARY as read by the CLI layer
+	// (cli/provider) for --format github; the report service consumes it
+	// from config and never reads the environment itself. Empty means
+	// no step summary is configured and the Markdown summary goes to
+	// stdout instead. Not a config-file key: the runner owns the path.
+	GitHubSummaryPath string `json:"-" yaml:"-" mapstructure:"-"`
 }
 
 type Globalnoise struct {

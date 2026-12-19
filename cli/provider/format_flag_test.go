@@ -45,6 +45,7 @@ func TestReportFormatFlag_Validation(t *testing.T) {
 		{name: "text", args: []string{"--format", "text"}, wantFormat: "text"},
 		{name: "junit", args: []string{"--format", "junit"}, wantFormat: "junit"},
 		{name: "json is accepted", args: []string{"--format", "json"}, wantFormat: "json"},
+		{name: "github is accepted", args: []string{"--format", "github"}, wantFormat: "github"},
 		{name: "case and padding are normalised", args: []string{"--format", "  JSON "}, wantFormat: "json"},
 		{name: "explicitly empty falls back to text", args: []string{"--format", ""}, wantFormat: "text"},
 		{
