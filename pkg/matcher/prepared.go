@@ -289,7 +289,19 @@ func CollectJSONFields(doc interface{}, known map[string][]string) JSONFields {
 func hashFields(pm pathMaps) JSONFields {
 	out := JSONFields{fields: make([]fieldHash, 0, len(pm.types))}
 	for p, typ := range pm.types {
-		out.fields = append(out.fields, fieldHash{path: fnv64a(p), value: fnv64a(typ, canonicalFieldValue(typ, pm.values[p]))})
+		value := fnv64a(typ, canonicalFieldValue(typ, pm.values[p]))
+		if seq := pm.observed[p]; len(seq) > 0 {
+			parts := make([]string, 0, 2*len(seq))
+			_, hasValues := pm.values[p]
+			for _, o := range seq {
+				parts = append(parts, o.typ)
+				if hasValues {
+					parts = append(parts, canonicalFieldValue(o.typ, o.val))
+				}
+			}
+			value = fnv64a(parts...)
+		}
+		out.fields = append(out.fields, fieldHash{path: fnv64a(p), value: value})
 	}
 	sortFieldHashes(out.fields)
 	for p, typ := range pm.coveredTypes {
@@ -356,7 +368,7 @@ func CountJSONFieldDiffs(exp, act JSONFields) int {
 	if exp.together != nil && act.together != nil {
 		// Under noise naming id keys: read together, as JSONFieldDiffs does.
 		e, a := collectBoth(exp.together.doc, act.together.doc, exp.together.ni)
-		added, removed, typeChanges, valueChanges := diffMaps(e, a)
+		added, removed, typeChanges, valueChanges := diffMaps(e, a, false)
 		return len(added) + len(removed) + len(typeChanges) + len(valueChanges)
 	}
 	exp, act = exp.alone(), act.alone()
