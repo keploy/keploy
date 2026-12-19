@@ -97,7 +97,7 @@ func runLogger() (*zap.Logger, *os.File, error) {
 func start(ctx context.Context) {
 	logger, logFile, err := newLogger()
 	if err != nil {
-		fmt.Println("Failed to start the logger for the CLI", err)
+		fmt.Fprintf(os.Stderr, "failed to initialize logger: %v\n", err)
 		utils.ErrCode = 1
 		return
 	}
