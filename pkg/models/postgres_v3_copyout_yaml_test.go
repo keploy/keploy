@@ -157,7 +157,7 @@ data:
 		}
 	})
 
-	t.Run("yaml_alias_chunk", func(t *testing.T) {
+	t.Run("yaml_alias_chunk_and_null_alias", func(t *testing.T) {
 		const aliasYAML = `overallFormat: 0
 data:
   - &c0 !!binary YWJj
@@ -169,6 +169,21 @@ data:
 		}
 		if len(got.Data) != 2 || !bytes.Equal(got.Data[0], []byte("abc")) || !bytes.Equal(got.Data[1], []byte("abc")) {
 			t.Fatalf("unexpected alias decode: %#v", got.Data)
+		}
+
+		const nullAliasYAML = `anchor: &nilval null
+payload:
+  overallFormat: 0
+  data: *nilval
+`
+		var wrapper struct {
+			Payload PostgresV3CopyOutPayload `yaml:"payload"`
+		}
+		if err := yamlLib.Unmarshal([]byte(nullAliasYAML), &wrapper); err != nil {
+			t.Fatalf("Unmarshal alias-to-null YAML: %v", err)
+		}
+		if wrapper.Payload.Data != nil {
+			t.Fatalf("expected nil Data on alias-to-null, got %#v", wrapper.Payload.Data)
 		}
 	})
 

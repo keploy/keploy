@@ -35,12 +35,16 @@ func (c copyOutChunks) MarshalYAML() (any, error) {
 }
 
 func (c *copyOutChunks) UnmarshalYAML(value *yamlLib.Node) error {
-	if value == nil || value.Tag == "!!null" {
+	if value == nil {
 		*c = nil
 		return nil
 	}
 	for value.Kind == yamlLib.AliasNode && value.Alias != nil {
 		value = value.Alias
+	}
+	if value.Tag == "!!null" {
+		*c = nil
+		return nil
 	}
 	if value.Kind != yamlLib.SequenceNode {
 		return fmt.Errorf("postgres v3 copyOut data: expected YAML sequence, got kind %d", value.Kind)
@@ -95,7 +99,14 @@ func (p PostgresV3CopyOutPayload) MarshalYAML() (any, error) {
 // UnmarshalYAML decodes PostgresV3CopyOutPayload from either the !!binary
 // scalar form or the legacy integer-sequence form for Data chunks.
 func (p *PostgresV3CopyOutPayload) UnmarshalYAML(value *yamlLib.Node) error {
-	if value == nil || value.Tag == "!!null" {
+	if value == nil {
+		*p = PostgresV3CopyOutPayload{}
+		return nil
+	}
+	for value.Kind == yamlLib.AliasNode && value.Alias != nil {
+		value = value.Alias
+	}
+	if value.Tag == "!!null" {
 		*p = PostgresV3CopyOutPayload{}
 		return nil
 	}
