@@ -333,7 +333,9 @@ func firstNonUTF8Body(tc models.TestCase) (string, bool) {
 	if !utf8.ValidString(tc.HTTPReq.Body) {
 		return "the request body", false
 	}
-	if !utf8.ValidString(tc.HTTPResp.BodyText()) {
+	// An undecoded body is stored in BodyRaw (base64 in JSON), not in the text
+	// body; BodyText reports its raw bytes, which are not meant to be UTF-8.
+	if !tc.HTTPResp.BodyUndecoded && !utf8.ValidString(tc.HTTPResp.BodyText()) {
 		return "the response body", false
 	}
 	return "", true

@@ -42,6 +42,7 @@ func (r *HTTPResp) clone() *HTTPResp {
 	}
 	c.HeaderLineLengths = r.HeaderLineLengths.clone()
 	c.Marks = r.Marks.clone()
+	c.bodyCache = r.bodyCache.clone()
 	return &c
 }
 
