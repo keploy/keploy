@@ -2,6 +2,11 @@ package heapbound
 
 import (
 	"fmt"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -25,6 +30,10 @@ func TestSampleAndTrackerDetectRetainedAndReleasedHeap(t *testing.T) {
 	before := tr.Base()
 	if before.LiveBytes == 0 {
 		t.Fatalf("expected non-zero baseline LiveBytes, got %+v", before)
+	}
+	if before.LiveBytes != before.HeapObjectsBytes {
+		t.Fatalf("expected LiveBytes (%d) == HeapObjectsBytes (%d) (exact /memory/classes/heap/objects:bytes metric)",
+			before.LiveBytes, before.HeapObjectsBytes)
 	}
 	if before.LargeLiveBytes >= before.LiveBytes {
 		t.Fatalf("expected LargeLiveBytes (%s) < LiveBytes (%s) because small objects exist on heap",
@@ -135,5 +144,54 @@ func TestDeltaAndAssertDeltaBounds(t *testing.T) {
 	AssertDelta(failSpy, "over-bound", 100, 201, 100)
 	if !strings.Contains(failSpy.fatalMsg, "over-bound") {
 		t.Fatalf("AssertDelta did not fail when over bound: %q", failSpy.fatalMsg)
+	}
+}
+
+// TestHeapboundOnlyImportedByTests ensures pkg/testutil/heapbound (exported
+// under pkg/ so downstream modules can import it across Go module boundaries
+// once pinned) is never imported by any non-test production Go file.
+func TestHeapboundOnlyImportedByTests(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+		t.Fatalf("expected go.mod at %s: %v", root, err)
+	}
+	fset := token.NewFileSet()
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "vendor", "node_modules", ".ci":
+				return filepath.SkipDir
+			}
+			// Legitimate test-only helpers under pkg/testutil/ may compose
+			// heapbound without exposing it to production packages.
+			if rel, relErr := filepath.Rel(root, path); relErr == nil &&
+				(rel == filepath.Join("pkg", "testutil") || strings.HasPrefix(rel, filepath.Join("pkg", "testutil")+string(os.PathSeparator))) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		f, parseErr := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if parseErr != nil {
+			t.Errorf("parse %s: %v", path, parseErr)
+		} else {
+			for _, imp := range f.Imports {
+				if strings.Contains(imp.Path.Value, "pkg/testutil/heapbound") {
+					t.Errorf("non-test file %s imports %s", path, imp.Path.Value)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk repo: %v", err)
 	}
 }
