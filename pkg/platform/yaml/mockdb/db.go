@@ -336,6 +336,12 @@ var replaceFile = yaml.ReplaceFileInRecording
 // test consumes it. The caller (replay) computes it from the per-test-case
 // request timestamps; a zero value disables the exemption.
 func (ys *MockYaml) UpdateMocks(ctx context.Context, testSetID string, mockNames map[string]models.MockState, pruneBefore time.Time, startupCutoffTime time.Time) error {
+	// A test-set ID is one folder under MockPath: refuse anything
+	// that would resolve outside it before touching the filesystem
+	// (same rule DeleteMocksForSet enforces on the delete side).
+	if err := pathsafe.ValidateSingleSegment(testSetID, false); err != nil {
+		return fmt.Errorf("rejecting UpdateMocks: testSetID %q must be a non-empty single-segment name (no separators, no drive/volume prefix, not '.' or '..') under the mocks output directory: %w", testSetID, err)
+	}
 	mockFileName := "mocks"
 	if ys.MockName != "" {
 		mockFileName = ys.MockName
@@ -682,6 +688,9 @@ func mergedOnto(mock *models.Mock, st models.MockState, binds models.MockVariabl
 }
 
 func (ys *MockYaml) persistLearned(ctx context.Context, testSetID string, mockStates map[string]models.MockState) (map[string][]string, error) {
+	if err := pathsafe.ValidateSingleSegment(testSetID, false); err != nil {
+		return nil, fmt.Errorf("rejecting persistLearned: testSetID %q must be a non-empty single-segment name (no separators, no drive/volume prefix, not '.' or '..') under the mocks output directory: %w", testSetID, err)
+	}
 	// Only mocks that carry learned noise or variables matter, and the
 	// earlier mocks other mocks' variables are bound at (Binds).
 	withNoise, binds := learn.FoldLearned(mockStates)
@@ -984,6 +993,13 @@ func (ys *MockYaml) PrepareMock(ctx context.Context, mock *models.Mock, testSetI
 		mock.Name = fmt.Sprint("mock-", ys.getNextID())
 	}
 	p := &PreparedMock{mock: mock, mockPath: filepath.Join(ys.MockPath, testSetID), mockFileName: ys.MockName, logger: ys.Logger}
+	// The set must be one folder under MockPath (see
+	// DeleteMocksForSet): refuse before any write can follow the
+	// joined path outside the mocks directory.
+	if err := pathsafe.ValidateSingleSegment(testSetID, false); err != nil {
+		p.err = fmt.Errorf("invalid testSetID %q: must be a non-empty single-segment name (no separators, no drive/volume prefix, not '.' or '..') under the mocks output directory: %w", testSetID, err)
+		return p
+	}
 	if p.mockFileName == "" {
 		p.mockFileName = "mocks"
 	}
@@ -2218,6 +2234,12 @@ func (ys *MockYaml) readMockPools(ctx context.Context, testSetID string, afterTi
 // nothing: what the replay's own read of the file logs is not logged again
 // (WalkTestSetMocks), and a read or decode error is returned to its caller.
 func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string, afterTime time.Time, beforeTime time.Time, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool, want mockPools, visit func(m *models.Mock, perTest, session bool)) (models.TestSetMocks, error) {
+	// Every filtered/unfiltered/indexed read funnels through here:
+	// one guard keeps a traversal-shaped ID from reading mocks
+	// outside MockPath (the write-side twin is PrepareMock).
+	if err := pathsafe.ValidateSingleSegment(testSetID, false); err != nil {
+		return models.TestSetMocks{}, fmt.Errorf("rejecting mock read: testSetID %q must be a non-empty single-segment name (no separators, no drive/volume prefix, not '.' or '..') under the mocks output directory: %w", testSetID, err)
+	}
 	var out models.TestSetMocks
 	r := &mockRouter{
 		want:                  want,
