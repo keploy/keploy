@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/config/loader"
 
 	toolsSvc "go.keploy.io/server/v3/pkg/service/tools"
 	"go.keploy.io/server/v3/utils"
@@ -32,7 +33,9 @@ func Config(ctx context.Context, logger *zap.Logger, cfg *config.Config, service
   keploy config --generate --path ./svc     # ...somewhere else
   keploy config --generate --force          # ...over one that already exists
   keploy config defaults                    # print every setting and its default
-  keploy config defaults -o defaults.yml    # save them all, to read or edit`,
+  keploy config defaults -o defaults.yml    # save them all, to read or edit
+  keploy config schema                      # print the JSON Schema for keploy.yml
+  keploy config validate                    # check ./keploy.yml against the schema`,
 		PreRunE: func(cmd *cobra.Command, _ []string) error {
 			return cmdConfigurator.ValidateFlags(ctx, cmd)
 		},
@@ -141,7 +144,7 @@ func Config(ctx context.Context, logger *zap.Logger, cfg *config.Config, service
 			return err
 		},
 	}
-	cmd.AddCommand(configDefaults(logger))
+	cmd.AddCommand(configDefaults(logger), configSchema(), configValidate(logger))
 
 	if err := cmdConfigurator.AddFlags(cmd); err != nil {
 		utils.LogError(logger, err, "failed to add flags")
@@ -265,5 +268,97 @@ complete file by hand.`,
 	}
 	cmd.Flags().StringP("output", "o", "", "write to this file instead of standard output")
 	cmd.Flags().Bool("force", false, "overwrite the output file if it already exists")
+	return cmd
+}
+
+// configSchema builds `keploy config schema`: print the JSON Schema
+// for keploy.yml (generated from the Config struct — see
+// config.GenerateSchema), for editor autocomplete/validation:
+//
+//	keploy config schema > keploy.schema.json
+func configSchema() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "schema",
+		Short: "Print the JSON Schema for keploy.yml",
+		Long: `Print the JSON Schema describing every keploy.yml key, generated from
+Keploy's own configuration struct.
+
+Point your editor at it for autocomplete and inline validation:
+
+  keploy config schema > keploy.schema.json
+  # then, in .vscode/settings.json:
+  #   "yaml.schemas": { "./keploy.schema.json": "keploy.yml" }
+
+The committed copy lives at config/keploy.schema.json in the
+repository and is kept byte-identical to this output by a test.`,
+		Example: `  keploy config schema
+  keploy config schema > keploy.schema.json`,
+		Args:          cobra.NoArgs,
+		SilenceUsage:  true,
+		SilenceErrors: false,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			schema, err := config.GenerateSchema()
+			if err != nil {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
+				return err
+			}
+			_, err = cmd.OutOrStdout().Write(schema)
+			return err
+		},
+	}
+	return cmd
+}
+
+// configValidate builds `keploy config validate`: check a keploy.yml
+// against the generated schema — unknown keys and type mismatches
+// are errors. It changes nothing and needs no recording to exist.
+func configValidate(logger *zap.Logger) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "validate [file-or-directory]",
+		Short: "Validate a keploy.yml against the config schema",
+		Long: `Check a keploy.yml against the JSON Schema generated from Keploy's
+configuration struct (see 'keploy config schema').
+
+Unknown keys and wrong-typed values are reported with their paths
+and exit non-zero, which makes this usable as a CI gate on config
+changes. The runtime loader itself tolerates unknown keys; this
+command is the strict, static check.
+
+With no argument it validates ./keploy.yml (or keploy.yaml); pass a
+file to validate that file, or a directory to find the config in it.
+--config-path selects the directory the same way the other commands
+read it.`,
+		Example: `  keploy config validate
+  keploy config validate ./svc
+  keploy config validate --config-path ./svc`,
+		Args:          cobra.MaximumNArgs(1),
+		SilenceUsage:  true,
+		SilenceErrors: false,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			target := "."
+			if len(args) == 1 {
+				target = args[0]
+			} else if cp, err := cmd.Flags().GetString("config-path"); err == nil && cp != "" {
+				target = cp
+			}
+			file := target
+			if info, statErr := os.Stat(target); statErr == nil && info.IsDir() {
+				file = loader.Find(target)
+				if file == "" {
+					err := fmt.Errorf("no keploy.yml or keploy.yaml found in %s", target)
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
+					return err
+				}
+			}
+			if err := config.ValidateConfigFile(file); err != nil {
+				utils.LogError(logger, err, "config validation failed")
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
+				return err
+			}
+			_, err := fmt.Fprintf(cmd.OutOrStdout(), "valid: %s\n", file)
+			return err
+		},
+	}
+	cmd.Flags().String("config-path", "", "directory holding keploy.yml (used when no file-or-directory argument is given)")
 	return cmd
 }
