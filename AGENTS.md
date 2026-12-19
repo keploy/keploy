@@ -146,6 +146,7 @@ committed fixtures.
 | `keploy export` / `import`   | `cli/export.go`, `cli/import.go` | Move test-sets between repos                                                     |
 | `keploy update`              | `cli/update.go`                  | Self-update the binary                                                           |
 | `keploy ca clean`            | `cli/ca.go`                      | Remove the retired static MITM CA (matched by fingerprint) from this host's trust store |
+| `keploy validate`            | `cli/validate.go`, `pkg/service/validate` | Read-only check of recorded tests/mocks/mappings before replay         |
 | `keploy agent`               | `cli/agent.go`                   | Internal — used by the Docker image entrypoint                                   |
 
 Note: `keploy gen` (`pkg/service/utgen`, LLM unit-test generation) has its CLI
