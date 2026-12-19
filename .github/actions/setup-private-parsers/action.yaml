@@ -30,7 +30,7 @@ runs:
   steps:
     - name: Set up Go
       id: go
-      uses: actions/setup-go@v6
+      uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
       with:
         go-version-file: go.mod
         # SECURITY: never enable actions/setup-go's built-in cache in this
@@ -80,7 +80,7 @@ runs:
 
     - name: Restore public Go cache (read-only)
       if: inputs.go-cache == 'true'
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: |
           ${{ runner.os == 'Windows' && steps.go-cache-win.outputs.gomodcache || steps.go-cache-unix.outputs.gomodcache }}
@@ -124,7 +124,7 @@ runs:
 
     # --- SSH Agent (Common) ---
     - name: Load Private SSH Key
-      uses: webfactory/ssh-agent@v0.10.0
+      uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
       with:
         ssh-private-key: ${{ inputs.ssh-private-key }}
 

@@ -40,6 +40,9 @@ env:
   # unchanged. Called workflows set it themselves: they do not inherit this.
   KEPLOY_EXACT_VIEW_VERIFY: '1'
 
+permissions:
+  contents: read
+
 jobs:
   # -------------------------------------------------------------------
   # Binary builds
@@ -58,7 +61,7 @@ jobs:
     # native-linux test path that uses `build`).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Add Private Parsers
         if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
@@ -81,7 +84,7 @@ jobs:
         run: |
           mkdir -p out/build-no-race
           go build -tags=viper_bind_struct -o out/build-no-race/keploy
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build-no-race
           path: out/build-no-race/keploy
@@ -92,7 +95,7 @@ jobs:
         run: |
           mkdir -p out/build
           go build -race -tags=viper_bind_struct -o out/build/keploy
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build
           path: out/build/keploy
@@ -119,7 +122,7 @@ jobs:
     if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Add Private Parsers
         uses: ./.github/actions/setup-private-parsers
@@ -138,7 +141,7 @@ jobs:
         run: |
           mkdir -p out/build-no-race-linux-arm64
           go build -tags=viper_bind_struct -o out/build-no-race-linux-arm64/keploy
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build-no-race-linux-arm64
           path: out/build-no-race-linux-arm64/keploy
@@ -160,7 +163,7 @@ jobs:
     if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Add Private Parsers
         uses: ./.github/actions/setup-private-parsers
@@ -177,7 +180,7 @@ jobs:
         # defaults to 1 on native builds.
         run: |
           go build -tags=viper_bind_struct -ldflags="-X main.version=${{ github.sha }}" -o keploy
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build-darwin
           path: keploy
@@ -502,7 +505,7 @@ jobs:
           exit 0
 
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -590,7 +593,7 @@ jobs:
           @($out)[-1] | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Upload build artifact (Windows CLI)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build-windows
           path: keploy.exe
@@ -628,7 +631,7 @@ jobs:
           fi
           tar -xzf keploy.tar.gz
           chmod +x keploy
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: latest, path: keploy }
 
   # -------------------------------------------------------------------
@@ -652,7 +655,7 @@ jobs:
     needs: [build-and-upload]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Use the non-race amd64 binary: see build-linux-arm64's
       # header comment for the rationale. go-memory-load and
@@ -665,7 +668,7 @@ jobs:
           path: dist/keploy-linux-amd64
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Build image (linux/amd64)
         run: |
@@ -678,7 +681,7 @@ jobs:
             -t keploy/keploy:ci \
             .
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: docker-image-linux-amd64
           path: image.tar
@@ -695,7 +698,7 @@ jobs:
     if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download linux/arm64 binary
         uses: ./.github/actions/download-artifact-retry
@@ -704,7 +707,7 @@ jobs:
           path: dist/keploy-linux-arm64
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Build image (linux/arm64)
         run: |
@@ -717,7 +720,7 @@ jobs:
             -t keploy/keploy:ci \
             .
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: docker-image-linux-arm64
           path: image.tar
@@ -932,7 +935,7 @@ jobs:
           git config --global --unset-all core.sshCommand 2>/dev/null || true
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # reap-stale-containers.sh decides which containers on this machine's
       # one Docker daemon are leftovers, and a wrong decision there does not
@@ -1031,7 +1034,7 @@ jobs:
       - name: Checkout repository
         id: checkout
         continue-on-error: true
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Removes the containers no live job can own: those whose last lifecycle
       # event is older than any job on these runners can be. The script says
@@ -1217,7 +1220,7 @@ jobs:
           exit 0
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup per-job git isolation
         shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
@@ -1401,7 +1404,7 @@ jobs:
           exit 0
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup per-job git isolation
         shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'

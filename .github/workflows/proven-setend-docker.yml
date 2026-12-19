@@ -27,6 +27,9 @@ env:
   # only (provenswitch.AgentArgs); a run without the switch is unchanged.
   KEPLOY_EXACT_VIEW_VERIFY: '1'
 
+permissions:
+  contents: read
+
 jobs:
   proven_setend_docker:
     # The PR's agent image is only built for non-fork runs.
@@ -36,10 +39,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: .github/workflows/test_workflow_scripts/golang/fire-and-forget/go.mod
 
@@ -64,7 +67,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: proven-setend-docker-logs
           path: ${{ runner.temp }}/proven-setend-docker/

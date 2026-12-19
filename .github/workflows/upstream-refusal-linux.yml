@@ -32,6 +32,9 @@ on:
 env:
   KEPLOY_INTERNAL: "1"
 
+permissions:
+  contents: read
+
 jobs:
   hold_primitive:
     if: ${{ inputs.legs == 'core' }}
@@ -45,9 +48,9 @@ jobs:
     env:
       CGO_ENABLED: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
           cache: false
@@ -90,9 +93,9 @@ jobs:
     runs-on: ubuntu-latest
     name: upstream-refusal native (record_with_build)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: .github/workflows/test_workflow_scripts/golang/upstream_refusal/probe/go.mod
           cache: false
@@ -144,7 +147,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: upstream-refusal-native-logs
           path: |
@@ -159,9 +162,9 @@ jobs:
     runs-on: ubuntu-24.04-arm
     name: upstream-refusal native (record_with_build_arm64)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: .github/workflows/test_workflow_scripts/golang/upstream_refusal/probe/go.mod
           cache: false
@@ -184,7 +187,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: upstream-refusal-native-arm64-logs
           path: .github/workflows/test_workflow_scripts/golang/upstream_refusal/record_logs.txt
@@ -197,9 +200,9 @@ jobs:
     runs-on: ubuntu-latest
     name: upstream-refusal docker
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: .github/workflows/test_workflow_scripts/golang/upstream_refusal/probe/go.mod
           cache: false
@@ -224,7 +227,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: upstream-refusal-docker-logs
           path: .github/workflows/test_workflow_scripts/golang/upstream_refusal/record_docker_logs.txt
