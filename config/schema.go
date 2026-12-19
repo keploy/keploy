@@ -216,11 +216,13 @@ func (g *schemaGen) schemaFor(t reflect.Type) (any, error) {
 			// Each branch requires at least one digit after any base
 			// prefix, with separators only between digits — "0x_"
 			// and trailing-underscore spellings the parser rejects
-			// must not pass here either.
-			pattern := `^(0[xX][0-9a-fA-F]+(_[0-9a-fA-F]+)*|0[oO][0-7]+(_[0-7]+)*|0[bB][01]+(_[01]+)*|0(_[0-7]+|[0-7]+(_[0-7]+)*)?|[1-9][0-9]*(_[0-9]+)*)$`
+			// must not pass here either. One separator may also
+			// follow the prefix itself ("0x_1f90"), which base-0
+			// parsing accepts.
+			pattern := `^(0[xX]_?[0-9a-fA-F]+(_[0-9a-fA-F]+)*|0[oO]_?[0-7]+(_[0-7]+)*|0[bB]_?[01]+(_[01]+)*|0(_[0-7]+|[0-7]+(_[0-7]+)*)?|[1-9][0-9]*(_[0-9]+)*)$`
 			switch t.Key().Kind() {
 			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-				pattern = `^-?(0[xX][0-9a-fA-F]+(_[0-9a-fA-F]+)*|0[oO][0-7]+(_[0-7]+)*|0[bB][01]+(_[01]+)*|0(_[0-7]+|[0-7]+(_[0-7]+)*)?|[1-9][0-9]*(_[0-9]+)*)$`
+				pattern = `^-?(0[xX]_?[0-9a-fA-F]+(_[0-9a-fA-F]+)*|0[oO]_?[0-7]+(_[0-7]+)*|0[bB]_?[01]+(_[01]+)*|0(_[0-7]+|[0-7]+(_[0-7]+)*)?|[1-9][0-9]*(_[0-9]+)*)$`
 			}
 			return map[string]any{
 				"type":                 "object",

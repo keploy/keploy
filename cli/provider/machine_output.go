@@ -32,6 +32,7 @@ import (
 func WantsMachineOutput(args []string) bool {
 	jsonOutput := false
 	command := ""
+	awaitingConfigSub := false
 	format, formatSet := "", false
 	configPath := "."
 	for i := 1; i < len(args); i++ {
@@ -74,13 +75,21 @@ func WantsMachineOutput(args []string) bool {
 		}
 		if command == "" && !strings.HasPrefix(a, "-") {
 			command = a
+			awaitingConfigSub = a == "config"
 			continue
 		}
-		if command == "config" && a == "schema" {
-			// `keploy config schema` writes only the JSON document
-			// to stdout; a startup log line there (e.g. the
-			// GOMEMLIMIT notice) would corrupt it.
-			return true
+		if awaitingConfigSub && !strings.HasPrefix(a, "-") {
+			// Only the FIRST positional after `config` is its
+			// subcommand: `keploy config validate schema`
+			// validates a file named schema and must not be
+			// classified as the schema document.
+			awaitingConfigSub = false
+			if a == "schema" {
+				// `keploy config schema` writes only the JSON
+				// document to stdout; a startup log line there
+				// (e.g. the GOMEMLIMIT notice) would corrupt it.
+				return true
+			}
 		}
 	}
 	if jsonOutput {

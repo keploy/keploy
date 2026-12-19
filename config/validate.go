@@ -62,16 +62,23 @@ func ValidateConfigFile(path string) error {
 	// are caught on RESOLVED values (8080 and 0x1f90 are the same
 	// key though yaml.v3's own duplicate check compares written
 	// spellings) before any map collapsing can hide them.
-	node, instance, err := decodeSingleDocument(data)
+	node, err := decodeSingleDocument(data)
 	if err != nil {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
+	// The mapping budget runs on the node tree BEFORE the instance
+	// decode below: node.Decode into Go maps is the quadratic step
+	// the budget exists to refuse first.
 	mappingBudget := maxValidateMappingEntries
 	if err := checkDuplicateKeys(node, "", &mappingBudget); err != nil {
 		return fmt.Errorf("invalid %s: %w", path, err)
 	}
 	if err := checkFloatPrecision(node, ""); err != nil {
 		return fmt.Errorf("invalid %s: %w", path, err)
+	}
+	var instance any
+	if err := node.Decode(&instance); err != nil {
+		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	// Canonicalize keys against the destination types (struct
 	// field spellings resolved within their own struct; viper-style
@@ -88,6 +95,13 @@ func ValidateConfigFile(path string) error {
 	if err := checkValueAgainstType(reflect.TypeOf(Config{}), instance, "", false, false, 0); err != nil {
 		return fmt.Errorf("invalid %s: %w", path, err)
 	}
+	// Hand the schema checker exact integers, not float64s: it
+	// reparses a float's %v spelling as an exact rational, and
+	// -9223372036854775808.0 prints as -9.223372036854776e+18,
+	// which reads back below the int64 minimum the same value
+	// satisfies. Integral floats at integer destinations (already
+	// precision-checked above) become int64/uint64 here.
+	instance = schemaIntegralFloats(reflect.TypeOf(Config{}), instance, 0)
 	schema, err := compileConfigSchema()
 	if err != nil {
 		return err
@@ -125,28 +139,28 @@ func compileConfigSchema() (*jsonschema.Schema, error) {
 	return sch, nil
 }
 
-// decodeSingleDocument decodes exactly one YAML document: a second
-// document (even a junk one the first-document-only Unmarshal would
-// never look at) is an error, as is any trailing parse failure.
-// Trailing comments/blank lines are fine (EOF).
-func decodeSingleDocument(data []byte) (*yaml.Node, any, error) {
+// decodeSingleDocument parses exactly one YAML document into its
+// node tree: a second document (even a junk one the
+// first-document-only Unmarshal would never look at) is an error,
+// as is any trailing parse failure. Trailing comments/blank lines
+// are fine (EOF). The tree is NOT decoded into Go values here —
+// callers run the linear node walks (mapping budget, duplicate
+// keys) first, because yaml.v3's map decode compares every key
+// pair in a mapping (quadratic) and must not run unbounded.
+func decodeSingleDocument(data []byte) (*yaml.Node, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	var node yaml.Node
 	if err := dec.Decode(&node); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var extra yaml.Node
 	if err := dec.Decode(&extra); err != io.EOF {
 		if err == nil {
-			return nil, nil, fmt.Errorf("multiple YAML documents (only the first is keploy.yml)")
+			return nil, fmt.Errorf("multiple YAML documents (only the first is keploy.yml)")
 		}
-		return nil, nil, err
+		return nil, err
 	}
-	var instance any
-	if err := node.Decode(&instance); err != nil {
-		return nil, nil, err
-	}
-	return &node, instance, nil
+	return &node, nil
 }
 
 // checkDuplicateKeys walks the PHYSICAL YAML tree rejecting
@@ -175,7 +189,13 @@ func checkDuplicateKeys(n *yaml.Node, path string, budget *int) error {
 				return fmt.Errorf("%s: too many mapping entries (over %d); refusing to decode further", path, maxValidateMappingEntries)
 			}
 			kn, vn := n.Content[i], n.Content[i+1]
-			if kn.Tag != "!!merge" {
+			if kn.Tag != "!!merge" && kn.Kind == yaml.ScalarNode {
+				// Only scalar keys are decoded for resolution:
+				// decoding a mapping/sequence key subtree here
+				// is the quadratic work the budget refuses, and
+				// complex keys cannot stringify anyway. Their
+				// pairs are still budget-counted by the
+				// recursion below.
 				var kv any
 				if err := kn.Decode(&kv); err == nil {
 					if ks, serr := stringifyYAMLKey(kv); serr == nil {
@@ -184,6 +204,11 @@ func checkDuplicateKeys(n *yaml.Node, path string, budget *int) error {
 						}
 						seen[ks] = kn.Line
 					}
+				}
+			}
+			if kn.Kind == yaml.MappingNode || kn.Kind == yaml.SequenceNode {
+				if err := checkDuplicateKeys(kn, path+"/<key>", budget); err != nil {
+					return err
 				}
 			}
 			if err := checkDuplicateKeys(vn, joinPath(path, keyString(kn)), budget); err != nil {
@@ -223,11 +248,12 @@ func joinPath(path, key string) string {
 // checkFloatPrecision rejects float spellings that YAML decoding
 // rounds to a DIFFERENT integer: 65535.000000000001 decodes to the
 // float64 65535, which then passes integer bounds it should fail.
-// The written scalar text is compared exactly (big.Float at high
-// precision, digit separators stripped — the decoder removes them
-// too) against its float64 rounding; non-integral floats (80.5, 0.1)
-// are untouched. Anchored/merged scalars are checked where they
-// are written, which rejects the file regardless of destination.
+// The written scalar text is compared EXACTLY (string arithmetic
+// in exactDecimalInteger — any fixed-precision big.Float rounds
+// the long-fraction spellings this check exists for) against its
+// float64 rounding; non-integral floats (80.5, 0.1) are untouched.
+// Anchored/merged scalars are checked where they are written,
+// which rejects the file regardless of destination.
 func checkFloatPrecision(n *yaml.Node, path string) error {
 	switch n.Kind {
 	case yaml.DocumentNode:
@@ -253,19 +279,108 @@ func checkFloatPrecision(n *yaml.Node, path string) error {
 			return nil
 		}
 		text := strings.ReplaceAll(n.Value, "_", "")
-		bf, _, err := big.ParseFloat(text, 10, 256, big.ToNearestEven)
-		if err != nil || bf == nil {
+		fv, err := strconv.ParseFloat(text, 64)
+		if err != nil {
 			return nil // schema/type pass owns unparseable spellings (.nan/.inf are rejected in normalize)
 		}
-		fv, _ := bf.Float64()
 		if fv != math.Trunc(fv) || math.IsInf(fv, 0) || math.IsNaN(fv) {
 			return nil
 		}
-		if new(big.Float).SetPrec(256).SetFloat64(fv).Cmp(bf) != 0 {
+		intStr, integral, ok := exactDecimalInteger(text)
+		if !ok {
+			return nil // not a plain decimal spelling (e.g. hex float); schema pass owns it
+		}
+		if !integral || intStr != floatIntegralString(fv) {
 			return fmt.Errorf("%s: numeric value %s rounds to %v as a float64; write the exact value", path, n.Value, fv)
 		}
 	}
 	return nil
+}
+
+// floatIntegralString renders an integral float64's exact integer
+// value as a decimal string (float64 values are binary-exact, so
+// the conversion loses nothing).
+func floatIntegralString(fv float64) string {
+	bi, _ := new(big.Float).SetFloat64(fv).Int(nil)
+	return bi.String()
+}
+
+// exactDecimalInteger evaluates a plain decimal float spelling
+// (optional sign, digits with at most one '.', optional e/E
+// exponent) using string arithmetic only, returning its exact
+// integer decimal string when the value is integral. ok=false
+// means the spelling is not a plain decimal (hex forms, empty
+// mantissa, unparsable exponent) and the caller must not judge it.
+// Work is linear in the spelling length; the exponent only ever
+// shifts the digit boundary, never materializes that many zeros.
+func exactDecimalInteger(text string) (intStr string, integral, ok bool) {
+	s := text
+	neg := false
+	if strings.HasPrefix(s, "-") {
+		neg = true
+		s = s[1:]
+	} else if strings.HasPrefix(s, "+") {
+		s = s[1:]
+	}
+	exp := 0
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		e, err := strconv.Atoi(s[i+1:])
+		if err != nil {
+			return "", false, false
+		}
+		exp, s = e, s[:i]
+	}
+	intPart, fracPart := s, ""
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		intPart, fracPart = s[:i], s[i+1:]
+	}
+	digits := intPart + fracPart
+	if digits == "" {
+		return "", false, false
+	}
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return "", false, false
+		}
+	}
+	shift := exp - len(fracPart)
+	if shift >= 0 {
+		trimmed := strings.TrimLeft(digits, "0")
+		if trimmed == "" {
+			return "0", true, true
+		}
+		if shift > 400 {
+			// Far more integer digits than any finite float64
+			// has (≤309): a marker that never equals the
+			// float's exact string, without building the
+			// enormous decimal expansion.
+			return "overflow", true, true
+		}
+		out := strings.TrimLeft(digits, "0") + strings.Repeat("0", shift)
+		if neg {
+			out = "-" + out
+		}
+		return out, true, true
+	}
+	// Fractions beyond the digit boundary must all be zero.
+	k := -shift
+	if k >= len(digits) {
+		if strings.Trim(digits, "0") != "" {
+			return "", false, true
+		}
+		return "0", true, true
+	}
+	if strings.Trim(digits[len(digits)-k:], "0") != "" {
+		return "", false, true
+	}
+	out := strings.TrimLeft(digits[:len(digits)-k], "0")
+	if out == "" {
+		return "0", true, true
+	}
+	if neg {
+		out = "-" + out
+	}
+	return out, true, true
 }
 
 // canonicalizeKeys renames instance mapping keys against the
@@ -392,6 +507,14 @@ func canonicalizeUntyped(v any, path string, inGlobalNoise bool, depth int) (any
 				ck := ks
 				if !inGlobalNoise {
 					ck = strings.ToLower(ks)
+				}
+				// Same collision guard as the string-map
+				// branches: lowercasing "0X1F90" onto an
+				// existing "0x1f90" must error here, not
+				// silently overwrite — normalizeYAMLKeys
+				// never sees the lost entry.
+				if _, dup := out[ck]; dup {
+					return nil, fmt.Errorf("%s: keys collide after normalization: %q", path, ck)
 				}
 				normalized, err := canonicalizeUntyped(elem, joinPath(path, ck), inGlobalNoise, depth+1)
 				if err != nil {
@@ -674,6 +797,117 @@ func checkStructFields(t reflect.Type, m map[string]any, path string, inGlobalNo
 		}
 	}
 	return nil
+}
+
+// schemaIntegralFloats rewrites integral float64 values at
+// integer destinations (including time.Duration, an int64) into
+// exact int64/uint64 values for the schema pass, leaving every
+// other value — fractional floats, mismatches the schema pass
+// owns, out-of-width integers — untouched. It mirrors
+// checkValueAgainstType's traversal (struct fields by their
+// canonical names, map elements, slice elements) and mutates
+// containers in place. Depth-bounded like the other walks;
+// cycles have already errored there, so the bound is inert here.
+func schemaIntegralFloats(t reflect.Type, v any, depth int) any {
+	if depth > maxValidateDepth || t == nil {
+		return v
+	}
+	if t == durationType {
+		return integralFloatValue(v, 64, true)
+	}
+	for t.Kind() == reflect.Pointer {
+		if v == nil {
+			return v
+		}
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		m, ok := v.(map[string]any)
+		if !ok {
+			return v
+		}
+		fields := structFieldIndex(t)
+		for k, elem := range m {
+			if f, found := fields[strings.ToLower(k)]; found {
+				m[k] = schemaIntegralFloats(f.typ, elem, depth+1)
+			}
+		}
+		return m
+	case reflect.Map:
+		m, ok := v.(map[string]any)
+		if !ok {
+			return v
+		}
+		for k, elem := range m {
+			m[k] = schemaIntegralFloats(t.Elem(), elem, depth+1)
+		}
+		return m
+	case reflect.Slice, reflect.Array:
+		items, ok := v.([]any)
+		if !ok {
+			return v
+		}
+		for i, elem := range items {
+			items[i] = schemaIntegralFloats(t.Elem(), elem, depth+1)
+		}
+		return items
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return integralFloatValue(v, intKindBits(t.Kind()), true)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return integralFloatValue(v, intKindBits(t.Kind()), false)
+	}
+	return v
+}
+
+func intKindBits(k reflect.Kind) int {
+	switch k {
+	case reflect.Int8, reflect.Uint8:
+		return 8
+	case reflect.Int16, reflect.Uint16:
+		return 16
+	case reflect.Int32, reflect.Uint32:
+		return 32
+	case reflect.Int64, reflect.Uint64:
+		return 64
+	default: // Int, Uint: arch-sized
+		return strconv.IntSize
+	}
+}
+
+// integralFloatValue converts an integral float64 that fits the
+// destination width to int64 (signed) or uint64 (unsigned),
+// preserving the float's exact binary value. Anything else —
+// non-float, fractional, non-finite, out of width — passes
+// through unchanged for later passes to judge.
+func integralFloatValue(v any, bits int, signed bool) any {
+	fv, ok := v.(float64)
+	if !ok || fv != math.Trunc(fv) || math.IsInf(fv, 0) || math.IsNaN(fv) {
+		return v
+	}
+	bi, _ := new(big.Float).SetFloat64(fv).Int(nil)
+	if signed {
+		if !bi.IsInt64() {
+			return v
+		}
+		iv := bi.Int64()
+		if bits < 64 {
+			min := -(int64(1) << (bits - 1))
+			max := (int64(1) << (bits - 1)) - 1
+			if iv < min || iv > max {
+				return v
+			}
+		}
+		return iv
+	}
+	if bi.Sign() < 0 || !bi.IsUint64() {
+		return v
+	}
+	uv := bi.Uint64()
+	if bits < 64 && uv >= (uint64(1)<<bits) {
+		return v
+	}
+	return uv
 }
 
 // checkDottedKeys rejects user map keys containing '.': viper

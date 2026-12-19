@@ -125,7 +125,8 @@ func TestValidateConfigFile(t *testing.T) {
 		err := ValidateConfigFile(p)
 		require.Error(t, err)
 		assert.True(t,
-			strings.Contains(err.Error(), "collide") || strings.Contains(err.Error(), "already defined"),
+			strings.Contains(err.Error(), "collide") || strings.Contains(err.Error(), "already defined") ||
+				strings.Contains(err.Error(), "duplicate"),
 			"want a duplicate/collision error, got: %v", err)
 	})
 
@@ -272,5 +273,42 @@ func TestValidateConfigFile(t *testing.T) {
 		err := ValidateConfigFile(p)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "port")
+	})
+
+	// Base-0 parsing accepts one separator right after the prefix
+	// ("0x_1f90" is 8080 in strconv base 0); the schema pattern
+	// must accept the same quoted spelling the CLI check accepts.
+	t.Run("base-prefix separator port key passes", func(t *testing.T) {
+		p := write(t, "test:\n  replaceWith:\n    global:\n      port:\n        \"0x_1f90\": 8081\n")
+		assert.NoError(t, ValidateConfigFile(p))
+	})
+
+	// In a mixed-key mapping (quoted spellings beside an unquoted
+	// int), lowercasing must not silently overwrite a case-variant
+	// key before the numeric collision check can see both.
+	t.Run("mixed-key case collision fails", func(t *testing.T) {
+		p := write(t, "test:\n  replaceWith:\n    global:\n      port:\n        \"0x1f90\": 8081\n        \"0X1F90\": 8082\n        1234: 8083\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "collide")
+	})
+
+	// A fraction far past fixed float precision (100 zeros then a
+	// 1) still rounds to 65535 as float64; the exact-spelling
+	// comparison must catch what a 256-bit parse rounds away.
+	t.Run("long fraction rounding into range fails", func(t *testing.T) {
+		p := write(t, "incomingProxyPort: 65535."+strings.Repeat("0", 100)+"1\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "incomingProxyPort")
+	})
+
+	// -9223372036854775808.0 is exactly MinInt64 as a float64, but
+	// its %v spelling (-9.223372036854776e+18) reparses below the
+	// schema minimum; integral floats reach the schema checker as
+	// exact integers.
+	t.Run("exact MinInt64 float duration passes", func(t *testing.T) {
+		p := write(t, "test:\n  healthPollTimeout: -9223372036854775808.0\n")
+		assert.NoError(t, ValidateConfigFile(p))
 	})
 }

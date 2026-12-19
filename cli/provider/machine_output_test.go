@@ -507,6 +507,8 @@ func TestWantsMachineOutput(t *testing.T) {
 		{name: "config schema is a document", args: []string{"config", "schema"}, want: true},
 		{name: "config schema after a root flag value", args: []string{"--storage-format", "json", "config", "schema"}, want: true},
 		{name: "config validate is not a document", args: []string{"config", "validate"}},
+		{name: "a file named schema after validate", args: []string{"config", "validate", "schema"}},
+		{name: "config schema after a root flag between", args: []string{"config", "--storage-format", "json", "schema"}, want: true},
 		{name: "a root flag's value is not the command", args: []string{"--storage-format", "report", "test", "--format", "json"}},
 		{name: "past --", args: []string{"record", "-c", "app", "--", "--json"}},
 		{name: "report.format json in keploy.yml", args: []string{"report"}, keployYml: "report:\n  format: json\n", want: true},

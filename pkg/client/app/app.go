@@ -4,6 +4,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -396,23 +397,66 @@ func (a *App) modifyDockerRun(_ context.Context) error {
 	return nil
 }
 
+// composeTmpRegistration identifies one compose temp file this
+// process wrote by the bytes and metadata it had at registration.
+// SetupCompose's WriteComposeFile truncates in place, so a
+// concurrent keploy run reusing docker-compose-tmp.yaml keeps the
+// pathname (and inode) but replaces the bytes: content identity,
+// not the path alone, is what tells our file from theirs when the
+// exit cleanup runs.
+type composeTmpRegistration struct {
+	path    string
+	sum     [sha256.Size]byte
+	size    int64
+	modTime time.Time
+}
+
 // createdComposeTmps is the set of compose temp files THIS process
-// wrote (SetupCompose below). main's exit cleanup deletes exactly
-// these paths — never a same-named file another process created
-// concurrently, which name-snapshot heuristics cannot tell apart
-// from our own.
-var createdComposeTmps []string
+// wrote (SetupCompose below), with their registration identities.
+var createdComposeTmps []composeTmpRegistration
 
 // CreatedComposeTmps returns a copy of the compose temp paths this
 // process has written so far.
 func CreatedComposeTmps() []string {
 	out := make([]string, len(createdComposeTmps))
-	copy(out, createdComposeTmps)
+	for i, reg := range createdComposeTmps {
+		out[i] = reg.path
+	}
 	return out
 }
 
 func registerComposeTmp(path string) {
-	createdComposeTmps = append(createdComposeTmps, path)
+	reg := composeTmpRegistration{path: path}
+	if data, err := os.ReadFile(path); err == nil {
+		reg.sum = sha256.Sum256(data)
+		reg.size = int64(len(data))
+	}
+	if fi, err := os.Stat(path); err == nil {
+		reg.modTime = fi.ModTime()
+	}
+	createdComposeTmps = append(createdComposeTmps, reg)
+}
+
+// DeleteCreatedComposeTmps removes the compose temp files this
+// process wrote, skipping any whose current bytes or metadata no
+// longer match their registration (a concurrent run rewrote the
+// shared pathname) or that cannot be identified at all — when in
+// doubt, leave the file.
+func DeleteCreatedComposeTmps(logger *zap.Logger) {
+	for _, reg := range createdComposeTmps {
+		if reg.modTime.IsZero() {
+			continue
+		}
+		data, err := os.ReadFile(reg.path)
+		if err != nil || int64(len(data)) != reg.size || sha256.Sum256(data) != reg.sum {
+			continue
+		}
+		fi, err := os.Stat(reg.path)
+		if err != nil || !fi.ModTime().Equal(reg.modTime) {
+			continue
+		}
+		_ = utils.DeleteFileIfExists(logger, reg.path)
+	}
 }
 
 // SetupCompose readies a compose command. ctx is the run's, as for SetupDocker:

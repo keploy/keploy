@@ -175,13 +175,21 @@ func start(ctx context.Context) {
 	// This makes Go's GC more aggressive when approaching the limit,
 	// reducing peak memory during load without affecting normal operation.
 	if memLimitMB := os.Getenv("GOMEMLIMIT_MB"); memLimitMB != "" {
+		// A machine-output run's stdout is a document (config
+		// schema JSON, report JSON): the console logger would
+		// corrupt it with these lines, so they only log otherwise.
+		machineOutput := provider.WantsMachineOutput(os.Args)
 		mb, err := strconv.ParseInt(memLimitMB, 10, 64)
 		if err != nil || mb <= 0 {
-			logger.Info("invalid GOMEMLIMIT_MB value, ignoring; expected a positive integer (e.g. GOMEMLIMIT_MB=150)",
-				zap.String("value", memLimitMB))
+			if !machineOutput {
+				logger.Info("invalid GOMEMLIMIT_MB value, ignoring; expected a positive integer (e.g. GOMEMLIMIT_MB=150)",
+					zap.String("value", memLimitMB))
+			}
 		} else {
 			debug.SetMemoryLimit(mb * 1024 * 1024)
-			logger.Info("GOMEMLIMIT set", zap.Int64("MB", mb))
+			if !machineOutput {
+				logger.Info("GOMEMLIMIT set", zap.Int64("MB", mb))
+			}
 		}
 	}
 
@@ -273,18 +281,17 @@ func start(ctx context.Context) {
 	}
 
 	// Compose-temp cleanup: removes only paths this process
-	// registered at creation time (pkg/client/app.CreatedComposeTmps).
-	// Absence-at-startup snapshots cannot prove ownership against a
-	// concurrent process creating a same-named file mid-run, and
-	// read-only commands register nothing — so both shapes are safe
-	// by construction here.
+	// registered at creation time whose bytes still match that
+	// registration (pkg/client/app.DeleteCreatedComposeTmps). A
+	// pathname alone cannot prove ownership — a concurrent run
+	// truncates the same docker-compose-tmp.yaml in place — and
+	// absence-at-startup snapshots have the same flaw, while
+	// read-only commands register nothing.
 	defer func() {
 		if os.Getenv("KEPLOY_INDOCKER") == "true" {
 			return
 		}
-		for _, f := range app.CreatedComposeTmps() {
-			_ = utils.DeleteFileIfExists(logger, f)
-		}
+		app.DeleteCreatedComposeTmps(logger)
 	}()
 	defer utils.Recover(logger)
 
