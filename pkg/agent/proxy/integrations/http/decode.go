@@ -10,9 +10,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -181,14 +183,20 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// passes it to its server, and the server's answer back, unmocked.
 			// Only port-only rules reach the kernel, so the proxy applies the
 			// rest, here in keploy test as the recorder does in keploy record.
-			if dstCfg != nil && utils.IsPassThrough(h.Logger, request, dstCfg.Port, opts) {
+			// Cloud metadata endpoints matched by utils.IsCloudMetadataEndpoint
+			// are never passed through during replay.
+			if dstCfg != nil && utils.IsPassThrough(h.Logger, request, dstCfg.Port, opts) && !isCloudMetadataReplayTargetResolved(ctx, request, dstCfg) {
 				h.Logger.Debug("a bypassRule names this call; passing it through to its server", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 				ended, perr := passOneCallThrough(ctx, h.Logger, clientConn, dstCfg, reqBuf, request.Method)
 				if perr != nil {
 					if ctx.Err() != nil {
 						return
 					}
-					utils.LogError(h.Logger, perr, "failed to pass a call a bypassRule names through to its server", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+					if errors.Is(perr, pUtil.ErrMetadataDialBlocked) {
+						h.Logger.Debug("bypassRule passthrough: refused cloud metadata dial during replay", zap.Error(perr))
+					} else {
+						utils.LogError(h.Logger, perr, "failed to pass a call a bypassRule names through to its server", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+					}
 					errCh <- perr
 					return
 				}
@@ -321,7 +329,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			if dstCfg != nil {
 				ptPort = uint32(dstCfg.Port)
 			}
-			if rule, matched := passThroughEgressDecision(opts, ptHost, ptPort, input.method, input.url, request.Header); matched {
+			if rule, matched := passThroughEgressDecision(opts, ptHost, ptPort, input.method, input.url, request.Header); matched && !isCloudMetadataReplayTargetResolved(ctx, request, dstCfg) {
 				mode := rule.Mode
 				out := []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
 				served := "synthetic-200"
@@ -1219,7 +1227,7 @@ func (h *HTTP) tryServeExpectContinueRefused(
 	if len(request.TransferEncoding) > 0 {
 		request.Header.Set("Transfer-Encoding", strings.Join(request.TransferEncoding, ", "))
 	}
-	if dstCfg != nil && utils.IsPassThrough(h.Logger, request, dstCfg.Port, opts) {
+	if dstCfg != nil && !isCloudMetadataReplayTarget(request, dstCfg) && utils.IsPassThrough(h.Logger, request, dstCfg.Port, opts) {
 		return "", call, false, false, nil
 	}
 
@@ -1785,6 +1793,155 @@ func mockNameOf(m *models.Mock) string {
 	return m.Name
 }
 
+// isCloudMetadataReplayTarget reports whether the HTTP request or its
+// destination config names a cloud metadata endpoint that replay must answer
+// from mocks rather than passing through to the live network.
+func isCloudMetadataReplayTarget(req *http.Request, dstCfg *models.ConditionalDstCfg) bool {
+	if dstCfg != nil {
+		if utils.IsCloudMetadataEndpoint(dstCfg.Addr) || utils.IsCloudMetadataEndpoint(tlsServerName(dstCfg)) {
+			return true
+		}
+	}
+	if req != nil {
+		if utils.IsCloudMetadataEndpoint(req.Host) {
+			return true
+		}
+		if req.URL != nil && utils.IsCloudMetadataEndpoint(req.URL.Host) {
+			return true
+		}
+	}
+	return false
+}
+
+type metadataHostCacheEntry struct {
+	isMetadata bool
+	expires    time.Time
+}
+
+const (
+	metadataHostCacheTTL        = 30 * time.Second
+	metadataHostCacheMaxEntries = 512
+)
+
+var (
+	lookupMetadataIPAddr = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	}
+	metadataHostCacheMu sync.RWMutex
+	metadataHostCache   = make(map[string]metadataHostCacheEntry)
+)
+
+func resetMetadataHostCacheForTest() {
+	metadataHostCacheMu.Lock()
+	clear(metadataHostCache)
+	metadataHostCacheMu.Unlock()
+}
+
+func resolveHostIsCloudMetadata(ctx context.Context, host string) bool {
+	now := time.Now()
+	metadataHostCacheMu.RLock()
+	entry, ok := metadataHostCache[host]
+	metadataHostCacheMu.RUnlock()
+	if ok && now.Before(entry.expires) {
+		return entry.isMetadata
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	addrs, err := lookupMetadataIPAddr(lctx, host)
+	cancel()
+	if err != nil {
+		return false
+	}
+	isMeta := false
+	for _, ip := range addrs {
+		if utils.IsCloudMetadataEndpoint(ip.String()) {
+			isMeta = true
+			break
+		}
+	}
+
+	metadataHostCacheMu.Lock()
+	if len(metadataHostCache) >= metadataHostCacheMaxEntries {
+		clear(metadataHostCache)
+	}
+	metadataHostCache[host] = metadataHostCacheEntry{
+		isMetadata: isMeta,
+		expires:    time.Now().Add(metadataHostCacheTTL),
+	}
+	metadataHostCacheMu.Unlock()
+	return isMeta
+}
+
+// isCloudMetadataReplayTargetResolved extends isCloudMetadataReplayTarget for
+// replay pass-through branches (called only after a rule or OnMiss matched, so
+// normal mocked calls pay zero extra work). When an HTTP request names a host
+// distinct from the dialed address (for example an absolute-form URL or Host
+// header routed through a forward proxy) and that host is a non-IP name, it
+// resolves the name with a bounded timeout (cached per host) and refuses
+// pass-through if any resolved address is a cloud metadata endpoint.
+func isCloudMetadataReplayTargetResolved(ctx context.Context, req *http.Request, dstCfg *models.ConditionalDstCfg) bool {
+	if isCloudMetadataReplayTarget(req, dstCfg) {
+		return true
+	}
+	if req == nil {
+		return false
+	}
+	var dialHost string
+	if dstCfg != nil {
+		dialHost = normalizedHostOnly(dstCfg.Addr)
+	}
+	var checked [2]string
+	nChecked := 0
+	for _, raw := range [2]string{reqURLHost(req), req.Host} {
+		host := normalizedHostOnly(raw)
+		if host == "" || host == dialHost {
+			continue
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			continue // IP literals were already checked by isCloudMetadataReplayTarget
+		}
+		dup := false
+		for i := 0; i < nChecked; i++ {
+			if checked[i] == host {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		checked[nChecked] = host
+		nChecked++
+		if resolveHostIsCloudMetadata(ctx, host) {
+			return true
+		}
+	}
+	return false
+}
+
+func reqURLHost(req *http.Request) string {
+	if req == nil || req.URL == nil {
+		return ""
+	}
+	return req.URL.Host
+}
+
+func normalizedHostOnly(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	} else if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		s = s[1 : len(s)-1]
+	}
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
+}
+
 // passOneCallThrough sends one HTTP call, raw as the client sent it, to its
 // server (dstCfg: its address, and its TLS config when the call came over TLS),
 // and streams the server's answer to the client. The server's connection is
@@ -1802,6 +1959,10 @@ func passOneCallThrough(ctx context.Context, logger *zap.Logger, clientConn net.
 	if dstCfg.Addr == "" {
 		return false, errors.New("the call has no destination address to pass it through to")
 	}
+	if isCloudMetadataReplayTarget(nil, dstCfg) {
+		return false, fmt.Errorf("refusing to pass cloud metadata call through to %s during replay", dstCfg.Addr)
+	}
+	ctx = pUtil.WithBlockMetadataDials(ctx)
 	defer func() { err = models.HostsInError(ctx, err, dstCfg.Addr, tlsServerName(dstCfg)) }()
 	target := pUtil.DialTarget{Addr: dstCfg.Addr, Fabricated: dstCfg.AddrFabricated}
 	var conn net.Conn

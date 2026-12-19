@@ -14,8 +14,8 @@ type egressKnob struct {
 	dest string
 }
 
-// allDestinations is what a knob that relays every connection opens.
-const allDestinations = "every destination; each connection goes to its real destination and nothing is served from mocks"
+// allDestinations is what a knob that relays non-metadata connections opens.
+const allDestinations = "every destination except cloud metadata endpoints (answered from mocks); each other connection goes to its real destination"
 
 // agentEgressKnobs names what the agent's own flags open in a replay, before
 // and during every session: handleConnection and serveWithoutSession dial the
@@ -36,7 +36,7 @@ func agentEgressKnobs(agentMode models.Mode, globalPassthrough bool) []egressKno
 func sessionEgressKnobs(opts models.OutgoingOptions) []egressKnob {
 	var ks []egressKnob
 	if opts.OpportunisticTLSIntercept {
-		ks = append(ks, egressKnob{knob: "opportunisticTLSIntercept", dest: "every destination; each connection is relayed to its real destination, its TLS intercepted"})
+		ks = append(ks, egressKnob{knob: "opportunisticTLSIntercept", dest: "every destination except cloud metadata endpoints (answered from mocks); each other connection is relayed to its real destination, its TLS intercepted"})
 	}
 	if !opts.Mocking {
 		ks = append(ks, egressKnob{knob: "test.mocking: false (--mocking=false)", dest: allDestinations})

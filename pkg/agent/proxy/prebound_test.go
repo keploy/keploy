@@ -688,16 +688,26 @@ func TestProxyBindDNSRejectsUncoveredPreBoundTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pc4, err := bindaddr.ListenPacket(context.Background(), v4, 0)
-	if err != nil {
-		t.Fatal(err)
+	var pc4 net.PacketConn
+	var ln4 net.Listener
+	var port uint16
+	for attempt := 0; attempt < 32; attempt++ {
+		pc, perr := bindaddr.ListenPacket(context.Background(), v4, 0)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		p := uint16(pc.LocalAddr().(*net.UDPAddr).Port)
+		ln, lerr := bindaddr.ListenTCP(context.Background(), v4, p)
+		if lerr == nil {
+			pc4, ln4, port = pc, ln, p
+			break
+		}
+		_ = pc.Close()
+	}
+	if pc4 == nil || ln4 == nil {
+		t.Fatal("could not reserve a loopback port free on both UDP and TCP")
 	}
 	defer func() { _ = pc4.Close() }()
-	port := uint16(pc4.LocalAddr().(*net.UDPAddr).Port)
-	ln4, err := bindaddr.ListenTCP(context.Background(), v4, port)
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer func() { _ = ln4.Close() }()
 
 	p := &Proxy{

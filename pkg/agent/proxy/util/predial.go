@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/connseq"
+	"go.keploy.io/server/v3/utils"
 )
 
 // Predialed is the upstream connection the proxy opened for an application's
@@ -307,6 +309,49 @@ func (p *Predialed) Return(taken, replay net.Conn) bool {
 	return true
 }
 
+// ErrMetadataDialBlocked is returned by DialUpstream and dialRaw when
+// WithBlockMetadataDials is set on ctx and the resolved or pre-dialed remote
+// address is a cloud metadata endpoint.
+var ErrMetadataDialBlocked = errors.New("cloud metadata dial blocked during replay")
+
+type blockMetadataDialsKey struct{}
+
+// WithBlockMetadataDials returns a context under which DialUpstream, DialRaw,
+// and DialTLS refuse connections whose resolved remote address is a cloud
+// metadata endpoint (utils.IsCloudMetadataEndpoint). Used during MODE_TEST so
+// DNS aliases, CNAMEs, search-domain short names, or pre-dialed connections
+// cannot reach metadata endpoints during replay.
+func WithBlockMetadataDials(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if BlockMetadataDials(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, blockMetadataDialsKey{}, true)
+}
+
+// BlockMetadataDials reports whether ctx refuses upstream dials whose resolved
+// address is a cloud metadata endpoint.
+func BlockMetadataDials(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(blockMetadataDialsKey{}).(bool)
+	return v
+}
+
+// isMetadataBlockedAddr reports whether addr targets a cloud metadata
+// endpoint that must not be dialed during replay. Port 53 is exempt so
+// explicit DNS pass-through still reaches link-local resolvers (AWS
+// 169.254.169.253, NodeLocal DNSCache 169.254.20.10, GCE 169.254.169.254).
+func isMetadataBlockedAddr(addr string) bool {
+	if _, port, err := net.SplitHostPort(addr); err == nil && port == "53" {
+		return false
+	}
+	return utils.IsCloudMetadataEndpoint(addr)
+}
+
 // DialUpstream dials addr: every connection to a destination is opened here,
 // the pre-dialled ones too, and read through the connseq.Upstream it returns,
 // under any TLS, so the relay can number what the connection carries by what
@@ -314,6 +359,25 @@ func (p *Predialed) Return(taken, replay net.Conn) bool {
 func DialUpstream(ctx context.Context, d *net.Dialer, network, addr string) (*connseq.Upstream, error) {
 	if d == nil {
 		d = &net.Dialer{}
+	}
+	if BlockMetadataDials(ctx) {
+		dc := *d
+		prevCtrlCtx := dc.ControlContext
+		prevCtrl := dc.Control
+		dc.Control = nil
+		dc.ControlContext = func(cctx context.Context, netw, resolvedAddr string, rc syscall.RawConn) error {
+			if isMetadataBlockedAddr(resolvedAddr) {
+				return fmt.Errorf("%w: %s", ErrMetadataDialBlocked, resolvedAddr)
+			}
+			if prevCtrlCtx != nil {
+				return prevCtrlCtx(cctx, netw, resolvedAddr, rc)
+			}
+			if prevCtrl != nil {
+				return prevCtrl(netw, resolvedAddr, rc)
+			}
+			return nil
+		}
+		d = &dc
 	}
 	c, err := d.DialContext(ctx, network, addr)
 	if err != nil {
@@ -351,6 +415,10 @@ func dialRaw(ctx context.Context, d *net.Dialer, network, addr string, pre *Pred
 		return nil, false, err
 	}
 	if c != nil {
+		if BlockMetadataDials(ctx) && c.RemoteAddr() != nil && isMetadataBlockedAddr(c.RemoteAddr().String()) {
+			_ = c.Close()
+			return nil, false, fmt.Errorf("%w (pre-dialed): %s", ErrMetadataDialBlocked, c.RemoteAddr().String())
+		}
 		return c, true, nil
 	}
 	u, err := DialUpstream(ctx, d, network, addr)
