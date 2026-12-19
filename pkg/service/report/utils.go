@@ -24,6 +24,37 @@ func estimateDuration(tests []models.TestResult) time.Duration {
 	return sum
 }
 
+// countTestOutcomes recounts a suite's tests verdict-aware: a
+// not-judged row (TestResult.VerdictUnknown — keploy could not
+// judge it, whatever its status reads) counts in notJudged and in
+// NONE of the four outcome counters. The persisted suite counters
+// include a not-judged PASSED row in Success, which would report
+// outcomes the run never earned. This is the one counting rule
+// every machine format shares — JUnit's failures/errors/skipped,
+// the GitHub summary, and the --json blob's filtered counters —
+// so the counts cannot drift between formats. (Legacy text
+// rendering keeps its own historical counting in
+// processLegacySummary.)
+func countTestOutcomes(tests []models.TestResult) (passed, failed, obsolete, ignored, notJudged int) {
+	for _, t := range tests {
+		if len(t.VerdictUnknown()) > 0 {
+			notJudged++
+			continue
+		}
+		switch t.Status {
+		case models.TestStatusPassed:
+			passed++
+		case models.TestStatusFailed:
+			failed++
+		case models.TestStatusObsolete:
+			obsolete++
+		case models.TestStatusIgnored:
+			ignored++
+		}
+	}
+	return passed, failed, obsolete, ignored, notJudged
+}
+
 // parseTimeString parses time strings in formats like "1.5s", "2m30s", etc.
 func parseTimeString(timeStr string) (time.Duration, error) {
 	return time.ParseDuration(timeStr)

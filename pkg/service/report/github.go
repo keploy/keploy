@@ -90,32 +90,13 @@ func (r *Report) resolveTestCaseFile(t models.TestResult) string {
 }
 
 // gitHubSuiteCounts recounts a suite verdict-aware from its tests
-// when they are present: a not-judged row (VerdictUnknown) counts in
-// NONE of passed/failed/obsolete/ignored, however its status reads —
-// the persisted counters include a not-judged PASSED row in Success,
-// which would report a success rate the run never earned. Suites
-// without inline tests keep their persisted counters.
+// when they are present (countTestOutcomes — the shared counting
+// rule). Suites without inline tests keep their persisted counters.
 func gitHubSuiteCounts(rep *models.TestReport) (passed, failed, obsolete, ignored, notJudged int) {
 	if len(rep.Tests) == 0 {
 		return rep.Success, rep.Failure, rep.Obsolete, rep.Ignored, 0
 	}
-	for _, t := range rep.Tests {
-		if len(t.VerdictUnknown()) > 0 {
-			notJudged++
-			continue
-		}
-		switch t.Status {
-		case models.TestStatusPassed:
-			passed++
-		case models.TestStatusFailed:
-			failed++
-		case models.TestStatusObsolete:
-			obsolete++
-		case models.TestStatusIgnored:
-			ignored++
-		}
-	}
-	return passed, failed, obsolete, ignored, notJudged
+	return countTestOutcomes(rep.Tests)
 }
 
 func gitHubFirstLine(s string) string {

@@ -211,7 +211,6 @@ func buildJUnitSuite(name string, rep *models.TestReport) junitTestSuite {
 // has no verdict among all its cases, shown or not (--test-case).
 func buildJUnitSuiteOf(name string, rep *models.TestReport, explained bool) junitTestSuite {
 	cases := make([]junitTestCase, 0, len(rep.Tests))
-	var failures, errs, skipped int
 	// The proven model's evidence is rendered when the set was run under the
 	// switch (rep.Proven), whatever the switch of the process rendering it;
 	// for a report written before the marker, when the switch is on now.
@@ -232,7 +231,6 @@ func buildJUnitSuiteOf(name string, rep *models.TestReport, explained bool) juni
 		// not read green. Its dependency detail is kept, as a passing
 		// case's is.
 		if why := t.VerdictUnknown(); len(why) > 0 {
-			errs++
 			tc.Error = &junitError{Message: notJudgedMessage, Type: "NotJudged", Text: strings.Join(why, "\n")}
 			tc.SystemOut = depNonFailureBody(t.Result.DepResult)
 			cases = append(cases, tc)
@@ -241,16 +239,13 @@ func buildJUnitSuiteOf(name string, rep *models.TestReport, explained bool) juni
 
 		switch t.Status {
 		case models.TestStatusFailed:
-			failures++
 			tc.Failure = failureOf(t, proven)
 		case models.TestStatusObsolete:
-			skipped++
 			tc.Skipped = &junitSkipped{
 				Message: obsoleteSkipMessage,
 				Text:    depNonFailureBody(t.Result.DepResult),
 			}
 		case models.TestStatusIgnored:
-			skipped++
 			tc.Skipped = ignoredSkip(t)
 		default:
 			// PASSED (and anything else that is neither failed nor skipped).
@@ -264,6 +259,14 @@ func buildJUnitSuiteOf(name string, rep *models.TestReport, explained bool) juni
 
 		cases = append(cases, tc)
 	}
+
+	// Suite counters come from the shared verdict-aware counting
+	// rule, not from the rendering branches above (which decide
+	// only how each case is drawn): a not-judged row rendered as an
+	// <error> is counted as an error and nowhere else, obsolete and
+	// ignored both skip.
+	_, failures, obsoleteCount, ignoredCount, errs := countTestOutcomes(rep.Tests)
+	skipped := obsoleteCount + ignoredCount
 
 	var suiteDur time.Duration
 	if dur, err := parseTimeString(rep.TimeTaken); err == nil {
