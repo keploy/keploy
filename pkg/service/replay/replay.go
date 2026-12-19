@@ -71,18 +71,6 @@ const applicationFailedToRunLogMessage = "application failed to run; check the a
 // UpdateMocks' post-replay-write rule. Returns the zero time when no test case
 // carries a usable timestamp and recordedFirst is zero, which disables the
 // exemption (matching the prior behaviour for timestamp-less sets).
-// firstTestCaseTimestamp returns the request timestamp of the first test case,
-// reading GrpcReq for gRPC test cases whose HTTPReq is empty.
-func firstTestCaseTimestamp(testCases []*models.TestCase) time.Time {
-	if len(testCases) == 0 || testCases[0] == nil {
-		return time.Time{}
-	}
-	if ts := testCases[0].HTTPReq.Timestamp; !ts.IsZero() {
-		return ts
-	}
-	return testCases[0].GrpcReq.Timestamp
-}
-
 func startupMockCutoff(testCases []*models.TestCase, keepAll, recordedFirst time.Time) time.Time {
 	tcTimes := make([]time.Time, 0, len(testCases))
 	for _, tc := range testCases {
@@ -3432,7 +3420,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			MongoPassword:             r.config.Test.MongoPassword,
 			SQLDelay:                  time.Duration(r.config.Test.Delay) * time.Second,
 			Mocking:                   r.config.Test.Mocking,
-			Backdate:                  firstTestCaseTimestamp(testCases),
+			Backdate:                  firstRecordedTestStart(testCases),
 			NoiseConfig:               mockNoiseConfig,
 			DisableAutoHeaderNoise:    r.config.Test.DisableAutoHeaderNoise,
 			MockNoiseDetection:        r.config.Test.NoiseDetection(),
@@ -3635,7 +3623,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			MongoPassword:             r.config.Test.MongoPassword,
 			SQLDelay:                  time.Duration(r.config.Test.Delay) * time.Second,
 			Mocking:                   r.config.Test.Mocking,
-			Backdate:                  firstTestCaseTimestamp(testCases),
+			Backdate:                  firstRecordedTestStart(testCases),
 			NoiseConfig:               mockNoiseConfig,
 			DisableAutoHeaderNoise:    r.config.Test.DisableAutoHeaderNoise,
 			MockNoiseDetection:        r.config.Test.NoiseDetection(),
