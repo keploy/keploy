@@ -1178,12 +1178,13 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	}
 	dialer := func(context.Context, string) (net.Conn, error) { return dialed, nil }
 
+	recvLimit := grpcRecvLimit(tc.GrpcResp)
 	clientConn, err := grpc.DialContext(
 		ctx,
 		authority,
 		grpc.WithContextDialer(dialer),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.ForceCodec(passthroughCodec{}), grpc.MaxCallRecvMsgSize(grpcRecvLimit(tc.GrpcResp))),
+		grpc.WithDefaultCallOptions(grpc.ForceCodec(passthroughCodec{}), grpc.MaxCallRecvMsgSize(recvLimit)),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gRPC client connection: %w", err)
@@ -1482,6 +1483,16 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	// error is what makes a mid-stream failure visible.
 	if drainErr != nil {
 		if st, ok := status.FromError(drainErr); ok {
+			if receivedBytes, hitLimit := parseCLIGRPCRecvLimitRefusal(st, recvLimit); hitLimit {
+				fields := []zap.Field{
+					zap.String("method", path),
+					zap.Int("recv_limit_bytes", recvLimit),
+				}
+				if receivedBytes > 0 {
+					fields = append(fields, zap.Int("received_bytes", receivedBytes))
+				}
+				logger.Warn("gRPC response exceeded CLI recording-derived receive limit", fields...)
+			}
 			grpcResp.Trailers.OrdinaryHeaders["grpc-status"] = strconv.Itoa(int(st.Code()))
 			if msg := st.Message(); msg != "" {
 				grpcResp.Trailers.OrdinaryHeaders["grpc-message"] = msg
@@ -1928,8 +1939,70 @@ const defaultGrpcCallTimeout = 30 * time.Second
 // (grpc.defaultClientMaxReceiveMessageSize): 4 MiB per message.
 const grpcDefaultMaxRecvMsgSize = 4 << 20
 
+// parseStrictNonNegInt parses a non-empty ASCII decimal string with no sign,
+// whitespace, or trailing characters.
+func parseStrictNonNegInt(s string) (int, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// parseCLIGRPCRecvLimitRefusal reports whether st matches grpc-go's exact
+// client-side MaxCallRecvMsgSize refusal for recvLimit (anchored on both ends
+// with no prefix/suffix so wrapped or different-limit app errors are not
+// misattributed, and returning only parsed integers so raw server text is
+// never logged).
+func parseCLIGRPCRecvLimitRefusal(st *status.Status, recvLimit int) (receivedBytes int, matched bool) {
+	if st == nil || st.Code() != codes.ResourceExhausted || recvLimit <= 0 {
+		return 0, false
+	}
+	msg := st.Message()
+	for _, prefix := range []string{
+		"grpc: received message larger than max (",
+		"grpc: message after decompression larger than max (",
+	} {
+		if rest, ok := strings.CutPrefix(msg, prefix); ok {
+			body, ok := strings.CutSuffix(rest, ")")
+			if !ok {
+				return 0, false
+			}
+			gotStr, limStr, ok := strings.Cut(body, " vs. ")
+			if !ok {
+				return 0, false
+			}
+			got, ok1 := parseStrictNonNegInt(gotStr)
+			lim, ok2 := parseStrictNonNegInt(limStr)
+			if ok1 && ok2 && lim == recvLimit && got > recvLimit {
+				return got, true
+			}
+			return 0, false
+		}
+	}
+	if limStr, ok := strings.CutPrefix(msg, "grpc: received message after decompression larger than max "); ok {
+		lim, ok := parseStrictNonNegInt(limStr)
+		if ok && lim == recvLimit {
+			return 0, true
+		}
+	}
+	return 0, false
+}
+
 // grpcMaxRecvMsgSize is the single upper cap for a single gRPC response
-// message accepted by SimulateGRPC (placeholder behind one constant).
+// message accepted by SimulateGRPC (CLI test-driver client receiving responses
+// from the app under test). It is intentionally distinct from
+// github.com/keploy/integrations/pkg/grpcV2.DefaultMaxRecvMsgSize (the agent
+// mock server's default cap on incoming app requests during replay, currently
+// 16 MiB): the two caps govern opposite directions and need not match.
 const grpcMaxRecvMsgSize = 64 << 20
 
 // grpcRecvLimit is the largest answer message SimulateGRPC takes from the
