@@ -1238,10 +1238,12 @@ type PostgresV3FunctionCall struct {
 
 // PostgresV3CopyOutPayload captures a full server-side CopyOut burst:
 // the CopyOutResponse header plus the ordered list of CopyData chunks
-// the backend produced, terminated by an implicit CopyDone. The raw
-// bytes are stored as []byte slices — yaml.v3 base64-encodes byte
-// slices automatically, so non-printable bytes and NULs round-trip
-// without sentinel games. Each element of Data is exactly one wire
+// the backend produced, terminated by an implicit CopyDone. Custom YAML
+// marshaling (see postgres_v3_copyout_yaml.go) stores each chunk as a
+// !!binary base64 scalar instead of yaml.v3's default integer sequence
+// (which expands raw bytes ~31x on disk), while UnmarshalYAML accepts
+// both !!binary scalars and legacy integer sequences so older recordings
+// keep loading unchanged. Each element of Data is exactly one wire
 // CopyData ('d') packet's body, preserved in arrival order, because
 // clients observe packet boundaries when streaming the output.
 type PostgresV3CopyOutPayload struct {
