@@ -13,8 +13,13 @@ import (
 
 // The committed schema is generated, never hand-edited: if the
 // Config struct changes, this test fails until keploy.schema.json
-// is regenerated (go run the generator in schema.go's doc —
-// `keploy config schema > config/keploy.schema.json`).
+// is regenerated from a binary built out of THIS checkout (the
+// keploy on PATH may predate the struct change, and a shell
+// redirect truncates the tracked file before the command runs):
+//
+//	go build -tags=viper_bind_struct -o /tmp/keploy . && \
+//	  /tmp/keploy config schema > /tmp/schema.json && \
+//	  mv /tmp/schema.json config/keploy.schema.json
 func TestCommittedSchemaMatchesGenerator(t *testing.T) {
 	want, err := GenerateSchema()
 	require.NoError(t, err)
@@ -40,7 +45,10 @@ func TestGenerateSchemaDeterministicAndStrict(t *testing.T) {
 	testDef := defs["Test"].(map[string]any)
 	assert.Equal(t, false, testDef["additionalProperties"], "nested objects must forbid unknown keys too")
 	testProps := testDef["properties"].(map[string]any)
-	assert.Equal(t, map[string]any{"type": "integer"}, testProps["delay"])
+	delaySchema := testProps["delay"].(map[string]any)
+	assert.Equal(t, "integer", delaySchema["type"])
+	assert.Contains(t, delaySchema, "minimum", "integer fields carry exact destination bounds")
+	assert.Contains(t, delaySchema, "maximum", "integer fields carry exact destination bounds")
 	// Durations accept the string form keploy.yml writes.
 	assert.Contains(t, testProps, "healthPollTimeout")
 }
@@ -117,11 +125,55 @@ func TestValidateConfigFile(t *testing.T) {
 			"want a duplicate/collision error, got: %v", err)
 	})
 
-	// The read is bounded like the loader's: an oversize file is
-	// refused, not read into memory.
+	// The read is bounded like the loader's: the SAME valid document
+	// padded past the limit must fail at the read step (an
+	// all-comments fixture would fail schema validation anyway and
+	// prove nothing about the bound).
 	t.Run("oversize file refused", func(t *testing.T) {
-		p := write(t, strings.Repeat("# padding\n", (1<<20)/9+1))
+		valid := "appName: demo\n"
+		require.NoError(t, ValidateConfigFile(write(t, valid)), "unpadded control must pass")
+		padded := valid + strings.Repeat("# padding comment padding comment\n", (1<<20)/33+1)
+		err := ValidateConfigFile(write(t, padded))
+		require.Error(t, err, "same document over the byte limit must be refused at read")
+	})
+
+	t.Run("invalid duration string fails", func(t *testing.T) {
+		p := write(t, "test:\n  healthPollTimeout: soon\n")
 		err := ValidateConfigFile(p)
 		require.Error(t, err)
+		assert.Contains(t, err.Error(), "healthPollTimeout")
+	})
+
+	t.Run("valid duration string passes", func(t *testing.T) {
+		p := write(t, "test:\n  healthPollTimeout: 3m\n")
+		assert.NoError(t, ValidateConfigFile(p))
+	})
+
+	t.Run("integer beyond destination width fails", func(t *testing.T) {
+		p := write(t, "incomingProxyPort: 65536\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "incomingProxyPort")
+	})
+
+	t.Run("second YAML document fails", func(t *testing.T) {
+		p := write(t, "appName: demo\n---\nbogusKey: 1\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "multiple")
+	})
+
+	t.Run("same key spelled twice fails", func(t *testing.T) {
+		p := write(t, "test:\n  replaceWith:\n    global:\n      port:\n        8080: 8081\n        0x1f90: 8082\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "duplicate")
+	})
+
+	t.Run("non-finite number fails", func(t *testing.T) {
+		p := write(t, "mock:\n  minCoverage: .nan\n")
+		err := ValidateConfigFile(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "non-finite")
 	})
 }

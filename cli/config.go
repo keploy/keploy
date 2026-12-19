@@ -302,8 +302,11 @@ repository and is kept byte-identical to this output by a test.`,
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
 				return err
 			}
-			_, err = cmd.OutOrStdout().Write(schema)
-			return err
+			if _, err := cmd.OutOrStdout().Write(schema); err != nil {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: write schema to stdout: %v\n", err)
+				return err
+			}
+			return nil
 		},
 	}
 	return cmd
@@ -336,10 +339,23 @@ read it.`,
 		SilenceErrors: false,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			target := "."
+			fromFlag := false
 			if len(args) == 1 {
 				target = args[0]
 			} else if cp, err := cmd.Flags().GetString("config-path"); err == nil && cp != "" {
 				target = cp
+				fromFlag = cmd.Flags().Changed("config-path")
+			}
+			// --config-path names a directory everywhere else in the
+			// CLI (loader.Find reads keploy.yml inside it); a file
+			// there would validate a config no run ever loads.
+			// Positional file arguments stay valid.
+			if fromFlag {
+				if info, statErr := os.Stat(target); statErr == nil && !info.IsDir() {
+					err := fmt.Errorf("--config-path must name a directory, not %s (pass the file as a positional argument to validate it directly)", target)
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
+					return err
+				}
 			}
 			file := target
 			if info, statErr := os.Stat(target); statErr == nil && info.IsDir() {
@@ -355,8 +371,11 @@ read it.`,
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
 				return err
 			}
-			_, err := fmt.Fprintf(cmd.OutOrStdout(), "valid: %s\n", file)
-			return err
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "valid: %s\n", file); err != nil {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: write result to stdout: %v\n", err)
+				return err
+			}
+			return nil
 		},
 	}
 	cmd.Flags().String("config-path", "", "directory holding keploy.yml (used when no file-or-directory argument is given)")

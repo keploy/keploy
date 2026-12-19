@@ -19,8 +19,12 @@ Then point your YAML language server at it, e.g. VS Code
 "yaml.schemas": { "./keploy.schema.json": "keploy.yml" }
 ```
 
-Every object in the schema forbids additional properties, so a
+Objects generated from structs forbid additional properties, so a
 misspelled or renamed key is flagged before Keploy ever runs.
+Maps with user-defined keys (`test.selectedTests`, port
+replacements) instead allow any key and validate the values —
+including numeric-key constraints where the destination type
+requires them.
 
 ## Validate in CI
 
@@ -47,10 +51,13 @@ before.
 
 ## Regenerating
 
-Never hand-edit the schema. After changing `config.Config`:
+Never hand-edit the schema. After changing `config.Config`,
+regenerate with a binary built from the changed checkout (the
+`keploy` on your PATH may predate the struct change, and a shell
+redirect would truncate the tracked file before running):
 
 ```bash
-keploy config schema > config/keploy.schema.json
+go build -tags=viper_bind_struct -o /tmp/keploy . && /tmp/keploy config schema > /tmp/schema.json && mv /tmp/schema.json config/keploy.schema.json
 ```
 
 `TestCommittedSchemaMatchesGenerator` (in `config/schema_test.go`)

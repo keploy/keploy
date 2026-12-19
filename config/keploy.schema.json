@@ -4,6 +4,8 @@
       "additionalProperties": false,
       "properties": {
         "agentPort": {
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "agentURI": {
@@ -37,6 +39,8 @@
           "type": "array"
         },
         "buildDelay": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "cAJavaHome": {
@@ -49,6 +53,8 @@
           "type": "boolean"
         },
         "clientNSPID": {
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "clientPIDNS": {
@@ -67,15 +73,21 @@
           "type": "boolean"
         },
         "dnsPort": {
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "dockerDelay": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "enableIPv6Redirect": {
           "type": "boolean"
         },
         "enableSampling": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "enableTesting": {
@@ -101,11 +113,15 @@
         },
         "inMemoryCompose": {
           "items": {
+            "maximum": 255,
+            "minimum": 0,
             "type": "integer"
           },
           "type": "array"
         },
         "incomingProxyPort": {
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         },
         "isDocker": {
@@ -115,6 +131,8 @@
           "type": "string"
         },
         "memoryLimit": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "mockMode": {
@@ -137,16 +155,21 @@
         },
         "passThroughPorts": {
           "items": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
             "type": "integer"
           },
           "type": "array"
         },
         "proxyPort": {
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "recordBufferConsumerStallGrace": {
           "anyOf": [
             {
+              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
@@ -157,6 +180,7 @@
         "recordBufferHalfCloseGrace": {
           "anyOf": [
             {
+              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
@@ -165,9 +189,13 @@
           ]
         },
         "recordBufferMaxMemoryPerConn": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "recordBufferQueueSize": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "recordRequests": {
@@ -243,6 +271,8 @@
           "type": "string"
         },
         "throttleMs": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "type": {
@@ -267,6 +297,8 @@
           "type": "string"
         },
         "port": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -357,6 +389,8 @@
           "type": "string"
         },
         "port": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "urlMethods": {
@@ -458,6 +492,7 @@
         "recordTimer": {
           "anyOf": [
             {
+              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
@@ -499,6 +534,8 @@
           "type": "boolean"
         },
         "port": {
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "queryKeys": {
@@ -514,6 +551,8 @@
       "additionalProperties": false,
       "properties": {
         "port": {
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -535,6 +574,8 @@
           "type": "boolean"
         },
         "enableSampling": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "filters": {
@@ -550,6 +591,8 @@
           "type": "boolean"
         },
         "memoryLimit": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "metadata": {
@@ -579,6 +622,7 @@
         "recordTimer": {
           "anyOf": [
             {
+              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
@@ -613,6 +657,7 @@
         "consumerStallGrace": {
           "anyOf": [
             {
+              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
@@ -623,6 +668,7 @@
         "halfCloseGrace": {
           "anyOf": [
             {
+              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
@@ -631,9 +677,13 @@
           ]
         },
         "maxMemoryPerConnection": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "queueSize": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         }
       },
@@ -680,6 +730,8 @@
       "properties": {
         "port": {
           "additionalProperties": {
+            "maximum": 4294967295,
+            "minimum": 0,
             "type": "integer"
           },
           "propertyNames": {
@@ -769,6 +821,8 @@
           "type": "array"
         },
         "apiTimeout": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "appReadyProbeAddr": {
@@ -789,6 +843,7 @@
         "connectionPoolIdleRetention": {
           "anyOf": [
             {
+              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
@@ -800,6 +855,8 @@
           "type": "string"
         },
         "delay": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "disableAppReadyProbe": {
@@ -824,6 +881,8 @@
           "$ref": "#/$defs/Globalnoise"
         },
         "grpcPort": {
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "healthPath": {
@@ -832,6 +891,7 @@
         "healthPollTimeout": {
           "anyOf": [
             {
+              "pattern": "^-?(0|([0-9]+(\\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$",
               "type": "string"
             },
             {
@@ -870,9 +930,13 @@
           "type": "string"
         },
         "maxFailAttempts": {
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "maxFlakyChecks": {
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "mockNoiseDetection": {
@@ -897,6 +961,8 @@
           "type": "array"
         },
         "port": {
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "preserveFailedMocks": {
@@ -948,6 +1014,8 @@
           "type": "boolean"
         },
         "ssePort": {
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "strictFailure": {
@@ -981,6 +1049,8 @@
       "additionalProperties": false,
       "properties": {
         "createdAt": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "createdBy": {
@@ -1021,6 +1091,8 @@
       "$ref": "#/$defs/Agent"
     },
     "appId": {
+      "maximum": 18446744073709551615,
+      "minimum": 0,
       "type": "integer"
     },
     "appName": {
@@ -1030,6 +1102,8 @@
       "$ref": "#/$defs/Async"
     },
     "buildDelay": {
+      "maximum": 18446744073709551615,
+      "minimum": 0,
       "type": "integer"
     },
     "bypassRules": {
@@ -1075,6 +1149,8 @@
       "type": "boolean"
     },
     "dnsPort": {
+      "maximum": 4294967295,
+      "minimum": 0,
       "type": "integer"
     },
     "e2e": {
@@ -1090,6 +1166,8 @@
       "type": "boolean"
     },
     "incomingProxyPort": {
+      "maximum": 65535,
+      "minimum": 0,
       "type": "integer"
     },
     "jsonOutput": {
@@ -1106,6 +1184,8 @@
     },
     "mysqlPorts": {
       "items": {
+        "maximum": 4294967295,
+        "minimum": 0,
         "type": "integer"
       },
       "type": "array"
@@ -1117,9 +1197,13 @@
       "type": "string"
     },
     "port": {
+      "maximum": 4294967295,
+      "minimum": 0,
       "type": "integer"
     },
     "proxyPort": {
+      "maximum": 4294967295,
+      "minimum": 0,
       "type": "integer"
     },
     "record": {
@@ -1135,6 +1219,8 @@
       "type": "boolean"
     },
     "serverPort": {
+      "maximum": 4294967295,
+      "minimum": 0,
       "type": "integer"
     },
     "sessionCalls": {

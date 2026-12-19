@@ -117,12 +117,44 @@ func (g *schemaGen) collectFields(t reflect.Type, props map[string]any, root boo
 
 var durationType = reflect.TypeOf(time.Duration(0))
 
+// durationPattern matches time.ParseDuration's grammar: an optional
+// sign, then either a bare 0 or one or more <decimal><unit> groups
+// (units ns, us, µs, μs, ms, s, m, h). The schema layer checks
+// shape; magnitude overflow is caught by the runtime parse in
+// ValidateConfigFile's duration walk.
+const durationPattern = `^-?(0|([0-9]+(\.[0-9]*)?(ns|us|µs|μs|ms|s|m|h))+)$`
+
+// intBounds returns the exact minimum/maximum for an integer kind
+// at its reflected width, as json.Number so large uint64 bounds
+// marshal without float64 rounding.
+func intBounds(kind reflect.Kind) (min, max json.Number) {
+	switch kind {
+	case reflect.Int8:
+		return "-128", "127"
+	case reflect.Int16:
+		return "-32768", "32767"
+	case reflect.Int32:
+		return "-2147483648", "2147483647"
+	case reflect.Int, reflect.Int64:
+		return "-9223372036854775808", "9223372036854775807"
+	case reflect.Uint8:
+		return "0", "255"
+	case reflect.Uint16:
+		return "0", "65535"
+	case reflect.Uint32:
+		return "0", "4294967295"
+	case reflect.Uint, reflect.Uint64:
+		return "0", "18446744073709551615"
+	}
+	return "0", "0"
+}
+
 func (g *schemaGen) schemaFor(t reflect.Type) (any, error) {
 	if t == durationType {
 		// keploy.yml writes durations as strings ("30s"); a bare
 		// integer (nanoseconds) is also accepted by the loader.
 		return map[string]any{"anyOf": []any{
-			map[string]any{"type": "string"},
+			map[string]any{"type": "string", "pattern": durationPattern},
 			map[string]any{"type": "integer"},
 		}}, nil
 	}
@@ -135,7 +167,12 @@ func (g *schemaGen) schemaFor(t reflect.Type) (any, error) {
 		return map[string]any{"type": "boolean"}, nil
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return map[string]any{"type": "integer"}, nil
+		// Exact destination bounds: the runtime decoder truncates
+		// out-of-range values into the field width (65536 into a
+		// uint16 port becomes 0), so the schema must forbid what
+		// the field cannot represent.
+		min, max := intBounds(t.Kind())
+		return map[string]any{"type": "integer", "minimum": min, "maximum": max}, nil
 	case reflect.Float32, reflect.Float64:
 		return map[string]any{"type": "number"}, nil
 	case reflect.Slice, reflect.Array:
