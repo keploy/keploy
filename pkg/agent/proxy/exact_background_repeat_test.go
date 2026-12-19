@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A recording of the set's background answers at most one call in a
@@ -22,7 +21,6 @@ import (
 // nothing ("no_mocks, candidates 0"), and the test whose window the call
 // landed in failed on a call it never made at record.
 func TestABackgroundRecordingsLaterIdenticalMissNamesIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct {
 		name  string
 		scope string
@@ -81,7 +79,6 @@ func TestABackgroundRecordingsLaterIdenticalMissNamesIt(t *testing.T) {
 // that extra call, with no note, whatever background recording answered
 // before: the call repeats the test's own, so it stays the test's.
 func TestABackgroundNoteNeverNamesATestsOwnRecordingOrItsExtraCall(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	bg := workerProbe("mock-bg-x", time.Second, "/x", "background")
 	ownA := workerProbe("mock-own-a", 2*time.Second, "/y", "own-a")
 	ownB := workerProbe("mock-own-b", 4*time.Second, "/x", "own-b")

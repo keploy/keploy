@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A binder of a recorded api-server set binds each app id twice at one
@@ -19,9 +18,9 @@ import (
 // not bind its own appIdN at the earlier app's id (a copy of the run twin,
 // recorded with another value).
 func TestTable_ABinderOfAVariableAndItsRunTwinAtOnePlace(t *testing.T) {
-	for _, sw := range []string{"1", ""} {
+	for _, sw := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+sw, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, sw)
+			_ = sw
 			var tb Table
 			tb.KeepRun()
 			tb.KeepEnded()

@@ -14,7 +14,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	agenthttp "go.keploy.io/server/v3/pkg/platform/http"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -58,72 +57,67 @@ func (r *recordingAckInstr) AgentVersion() string {
 // SendMockFilterParamsToAgent and serveExactTest forward it while set staging
 // and serveExactPool send nil.
 func TestOpeningAbsentPropagatedHeadersForwardedInBothModes(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			hooks := &absentProviderHooks{headers: map[string]string{"x-tenant-id": "tenant-a"}}
-			instr := &recordingAckInstr{ack: pkg.FilterAck{AbsentPropagatedApplied: true}}
-			cfg := config.New()
-			r := &Replayer{
-				logger:          zap.NewNop(),
-				config:          cfg,
-				hookImpl:        hooks,
-				instrumentation: instr,
-				instrument:      true,
-			}
-			tc := &models.TestCase{
-				Name: "test-1",
-				HTTPReq: models.HTTPReq{
-					Header: map[string]string{"X-Tenant-Id": "tenant-a"},
-				},
-			}
-			open := r.openingOf(nil, "test-set-0", tc)
-			if hooks.calls != 1 {
-				t.Fatalf("provider calls = %d, want 1", hooks.calls)
-			}
-			if open.absentPropagated["x-tenant-id"] != "tenant-a" {
-				t.Fatalf("opening absentPropagated = %+v, want x-tenant-id=tenant-a", open.absentPropagated)
-			}
+	hooks := &absentProviderHooks{headers: map[string]string{"x-tenant-id": "tenant-a"}}
+	instr := &recordingAckInstr{ack: pkg.FilterAck{AbsentPropagatedApplied: true}}
+	cfg := config.New()
+	r := &Replayer{
+		logger:          zap.NewNop(),
+		config:          cfg,
+		hookImpl:        hooks,
+		instrumentation: instr,
+		instrument:      true,
+	}
+	tc := &models.TestCase{
+		Name: "test-1",
+		HTTPReq: models.HTTPReq{
+			Header: map[string]string{"X-Tenant-Id": "tenant-a"},
+		},
+	}
+	open := r.openingOf(nil, "test-set-0", tc)
+	if hooks.calls != 1 {
+		t.Fatalf("provider calls = %d, want 1", hooks.calls)
+	}
+	if open.absentPropagated["x-tenant-id"] != "tenant-a" {
+		t.Fatalf("opening absentPropagated = %+v, want x-tenant-id=tenant-a", open.absentPropagated)
+	}
 
-			// Staging (open == nil) must NOT carry AbsentPropagatedHeaders.
-			if err := r.SendMockFilterParamsToAgent(context.Background(), nil, models.BaseTime, time.Now(), nil, nil, false, recordedSetShape{}, nil); err != nil {
-				t.Fatal(err)
-			}
-			if len(instr.sent) != 1 || len(instr.sent[0].AbsentPropagatedHeaders) != 0 {
-				t.Fatalf("staging call carried absent headers: %+v", instr.sent)
-			}
+	// Staging (open == nil) must NOT carry AbsentPropagatedHeaders.
+	if err := r.SendMockFilterParamsToAgent(context.Background(), nil, models.BaseTime, time.Now(), nil, nil, false, recordedSetShape{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(instr.sent) != 1 || len(instr.sent[0].AbsentPropagatedHeaders) != 0 {
+		t.Fatalf("staging call carried absent headers: %+v", instr.sent)
+	}
 
-			// Non-proven per-test call forwards open.absentPropagated.
-			t1 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
-			if err := r.SendMockFilterParamsToAgent(context.Background(), []string{"m1"}, t1, t1.Add(time.Second), nil, nil, true, recordedSetShape{}, &open); err != nil {
-				t.Fatal(err)
-			}
-			if instr.sent[1].AbsentPropagatedHeaders["x-tenant-id"] != "tenant-a" {
-				t.Fatalf("per-test SendMockFilterParamsToAgent lost absent headers: %+v", instr.sent[1].AbsentPropagatedHeaders)
-			}
+	// Non-proven per-test call forwards open.absentPropagated.
+	t1 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
+	if err := r.SendMockFilterParamsToAgent(context.Background(), []string{"m1"}, t1, t1.Add(time.Second), nil, nil, true, recordedSetShape{}, &open); err != nil {
+		t.Fatal(err)
+	}
+	if instr.sent[1].AbsentPropagatedHeaders["x-tenant-id"] != "tenant-a" {
+		t.Fatalf("per-test SendMockFilterParamsToAgent lost absent headers: %+v", instr.sent[1].AbsentPropagatedHeaders)
+	}
 
-			// Proven serveExactTest forwards open.absentPropagated, and
-			// serveExactPool sends nil.
-			plan := &exactPlan{
-				owned: map[string][]string{"test-1": {"m1"}},
-				ahead: map[string][]string{"test-2": {"m2"}},
-			}
-			if err := r.serveExactTest(context.Background(), plan, "test-1", open); err != nil {
-				t.Fatal(err)
-			}
-			if instr.sent[2].AbsentPropagatedHeaders["x-tenant-id"] != "tenant-a" {
-				t.Fatalf("serveExactTest lost absent headers: %+v", instr.sent[2].AbsentPropagatedHeaders)
-			}
-			if err := r.serveExactPool(context.Background(), plan, "test-2"); err != nil {
-				t.Fatal(err)
-			}
-			if len(instr.sent[3].AbsentPropagatedHeaders) != 0 {
-				t.Fatalf("serveExactPool must not send absent headers: %+v", instr.sent[3].AbsentPropagatedHeaders)
-			}
-			if r.absentNotApplied.reason() != "" {
-				t.Fatalf("acked agent should have empty not-applied reason, got %q", r.absentNotApplied.reason())
-			}
-		})
+	// Proven serveExactTest forwards open.absentPropagated, and
+	// serveExactPool sends nil.
+	plan := &exactPlan{
+		owned: map[string][]string{"test-1": {"m1"}},
+		ahead: map[string][]string{"test-2": {"m2"}},
+	}
+	if err := r.serveExactTest(context.Background(), plan, "test-1", open); err != nil {
+		t.Fatal(err)
+	}
+	if instr.sent[2].AbsentPropagatedHeaders["x-tenant-id"] != "tenant-a" {
+		t.Fatalf("serveExactTest lost absent headers: %+v", instr.sent[2].AbsentPropagatedHeaders)
+	}
+	if err := r.serveExactPool(context.Background(), plan, "test-2"); err != nil {
+		t.Fatal(err)
+	}
+	if len(instr.sent[3].AbsentPropagatedHeaders) != 0 {
+		t.Fatalf("serveExactPool must not send absent headers: %+v", instr.sent[3].AbsentPropagatedHeaders)
+	}
+	if r.absentNotApplied.reason() != "" {
+		t.Fatalf("acked agent should have empty not-applied reason, got %q", r.absentNotApplied.reason())
 	}
 }
 
@@ -223,242 +217,232 @@ func (h *agentHeadersProviderHooks) AbsentResponseHeaders(_ string, tc *models.T
 }
 
 func TestOpeningAbsentAgentHeadersProviderAndLegacyFallbackInBothModes(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 
-			t.Run("rich_provider_forwards_all_three_and_records_reasons", func(t *testing.T) {
-				hooks := &agentHeadersProviderHooks{
-					opening: OpeningAbsentHeaders{
-						Propagated: map[string]string{"x-tenant-id": "tenant-a"},
-						HopMinted:  map[string]string{"x-route-chain": "route-east"},
-						MintedKeys: []string{"elastic-apm-traceparent", "x-sampled"},
-						Reasons: map[string]AbsentHeaderReason{
-							"x-tenant-id":             {Rule: "agent_headers_propagated", Reason: "propagated from incoming request"},
-							"x-route-chain":           {Rule: "agent_headers_hop_minted", Reason: "hop-minted from test response"},
-							"elastic-apm-traceparent": {Rule: "agent_headers_minted_catalog", Reason: "minted by dropped agent"},
-							"x-sampled":               {Rule: "agent_headers_universal", Reason: "present on every recorded outgoing call"},
-						},
-					},
-				}
-				instr := &recordingAckInstr{ack: pkg.FilterAck{AbsentPropagatedApplied: true}}
-				r := &Replayer{
-					logger:          zap.NewNop(),
-					config:          config.New(),
-					hookImpl:        hooks,
-					instrumentation: instr,
-					instrument:      true,
-				}
-				tc := &models.TestCase{Name: "test-1"}
-				open := r.openingOf(nil, "test-set-0", tc)
-				if hooks.calls != 1 {
-					t.Fatalf("provider calls = %d, want 1", hooks.calls)
-				}
-				if open.absentPropagated["x-tenant-id"] != "tenant-a" ||
-					open.absentHopMinted["x-route-chain"] != "route-east" ||
-					!slices.Equal(open.absentMintedKeys, []string{"elastic-apm-traceparent", "x-sampled"}) {
-					t.Fatalf("unexpected opening: %+v", open)
-				}
+	t.Run("rich_provider_forwards_all_three_and_records_reasons", func(t *testing.T) {
+		hooks := &agentHeadersProviderHooks{
+			opening: OpeningAbsentHeaders{
+				Propagated: map[string]string{"x-tenant-id": "tenant-a"},
+				HopMinted:  map[string]string{"x-route-chain": "route-east"},
+				MintedKeys: []string{"elastic-apm-traceparent", "x-sampled"},
+				Reasons: map[string]AbsentHeaderReason{
+					"x-tenant-id":             {Rule: "agent_headers_propagated", Reason: "propagated from incoming request"},
+					"x-route-chain":           {Rule: "agent_headers_hop_minted", Reason: "hop-minted from test response"},
+					"elastic-apm-traceparent": {Rule: "agent_headers_minted_catalog", Reason: "minted by dropped agent"},
+					"x-sampled":               {Rule: "agent_headers_universal", Reason: "present on every recorded outgoing call"},
+				},
+			},
+		}
+		instr := &recordingAckInstr{ack: pkg.FilterAck{AbsentPropagatedApplied: true}}
+		r := &Replayer{
+			logger:          zap.NewNop(),
+			config:          config.New(),
+			hookImpl:        hooks,
+			instrumentation: instr,
+			instrument:      true,
+		}
+		tc := &models.TestCase{Name: "test-1"}
+		open := r.openingOf(nil, "test-set-0", tc)
+		if hooks.calls != 1 {
+			t.Fatalf("provider calls = %d, want 1", hooks.calls)
+		}
+		if open.absentPropagated["x-tenant-id"] != "tenant-a" ||
+			open.absentHopMinted["x-route-chain"] != "route-east" ||
+			!slices.Equal(open.absentMintedKeys, []string{"elastic-apm-traceparent", "x-sampled"}) {
+			t.Fatalf("unexpected opening: %+v", open)
+		}
 
-				// Non-proven per-test call forwards all three.
-				t1 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
-				if err := r.SendMockFilterParamsToAgent(context.Background(), []string{"m1"}, t1, t1.Add(time.Second), nil, nil, true, recordedSetShape{}, &open); err != nil {
-					t.Fatal(err)
-				}
-				p := instr.sent[0]
-				if p.AbsentPropagatedHeaders["x-tenant-id"] != "tenant-a" ||
-					p.AbsentHopMintedHeaders["x-route-chain"] != "route-east" ||
-					!slices.Equal(p.AbsentMintedAgentKeys, []string{"elastic-apm-traceparent", "x-sampled"}) {
-					t.Fatalf("SendMockFilterParamsToAgent lost fields: %+v", p)
-				}
+		// Non-proven per-test call forwards all three.
+		t1 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
+		if err := r.SendMockFilterParamsToAgent(context.Background(), []string{"m1"}, t1, t1.Add(time.Second), nil, nil, true, recordedSetShape{}, &open); err != nil {
+			t.Fatal(err)
+		}
+		p := instr.sent[0]
+		if p.AbsentPropagatedHeaders["x-tenant-id"] != "tenant-a" ||
+			p.AbsentHopMintedHeaders["x-route-chain"] != "route-east" ||
+			!slices.Equal(p.AbsentMintedAgentKeys, []string{"elastic-apm-traceparent", "x-sampled"}) {
+			t.Fatalf("SendMockFilterParamsToAgent lost fields: %+v", p)
+		}
 
-				// Proven serveExactTest forwards all three; serveExactPool sends none.
-				plan := &exactPlan{
-					owned: map[string][]string{"test-1": {"m1"}},
-					ahead: map[string][]string{"test-2": {"m2"}},
-				}
-				if err := r.serveExactTest(context.Background(), plan, "test-1", open); err != nil {
-					t.Fatal(err)
-				}
-				pe := instr.sent[1]
-				if pe.AbsentPropagatedHeaders["x-tenant-id"] != "tenant-a" ||
-					pe.AbsentHopMintedHeaders["x-route-chain"] != "route-east" ||
-					!slices.Equal(pe.AbsentMintedAgentKeys, []string{"elastic-apm-traceparent", "x-sampled"}) {
-					t.Fatalf("serveExactTest lost fields: %+v", pe)
-				}
-				if err := r.serveExactPool(context.Background(), plan, "test-2"); err != nil {
-					t.Fatal(err)
-				}
-				if instr.sent[2].HasAbsentAgentHeaders() {
-					t.Fatalf("serveExactPool must not send absent agent headers: %+v", instr.sent[2])
-				}
+		// Proven serveExactTest forwards all three; serveExactPool sends none.
+		plan := &exactPlan{
+			owned: map[string][]string{"test-1": {"m1"}},
+			ahead: map[string][]string{"test-2": {"m2"}},
+		}
+		if err := r.serveExactTest(context.Background(), plan, "test-1", open); err != nil {
+			t.Fatal(err)
+		}
+		pe := instr.sent[1]
+		if pe.AbsentPropagatedHeaders["x-tenant-id"] != "tenant-a" ||
+			pe.AbsentHopMintedHeaders["x-route-chain"] != "route-east" ||
+			!slices.Equal(pe.AbsentMintedAgentKeys, []string{"elastic-apm-traceparent", "x-sampled"}) {
+			t.Fatalf("serveExactTest lost fields: %+v", pe)
+		}
+		if err := r.serveExactPool(context.Background(), plan, "test-2"); err != nil {
+			t.Fatal(err)
+		}
+		if instr.sent[2].HasAbsentAgentHeaders() {
+			t.Fatalf("serveExactPool must not send absent agent headers: %+v", instr.sent[2])
+		}
 
-				// Summarize attaches Rule and Reason from opening provider.
-				summary := r.absentExcused.summarize(map[string]models.MockState{
-					"m1": {Name: "m1", ExcusedAbsentHeaders: []string{"x-tenant-id", "x-route-chain", "x-sampled"}},
-				})
-				want := []models.ExcusedAbsentHeaderSummary{
-					{Name: "x-route-chain", Calls: 1, Rule: "agent_headers_hop_minted", Reason: "hop-minted from test response"},
-					{Name: "x-sampled", Calls: 1, Rule: "agent_headers_universal", Reason: "present on every recorded outgoing call"},
-					{Name: "x-tenant-id", Calls: 1, Rule: "agent_headers_propagated", Reason: "propagated from incoming request"},
-				}
-				if !slices.Equal(summary, want) {
-					t.Fatalf("summary = %+v, want %+v", summary, want)
-				}
-			})
-
-			t.Run("legacy_provider_defaults_rule_and_reason", func(t *testing.T) {
-				hooks := &absentProviderHooks{headers: map[string]string{"X-Tenant-Id": "tenant-a"}}
-				r := &Replayer{
-					logger:   zap.NewNop(),
-					config:   config.New(),
-					hookImpl: hooks,
-				}
-				_ = r.openingOf(nil, "test-set-0", &models.TestCase{Name: "test-1"})
-				summary := r.absentExcused.summarize(map[string]models.MockState{
-					"m1": {Name: "m1", ExcusedAbsentHeaders: []string{"x-tenant-id"}},
-				})
-				want := []models.ExcusedAbsentHeaderSummary{
-					{Name: "x-tenant-id", Calls: 1, Rule: "agent_headers", Reason: "propagated from incoming request"},
-				}
-				if !slices.Equal(summary, want) {
-					t.Fatalf("legacy fallback summary = %+v, want %+v", summary, want)
-				}
-			})
+		// Summarize attaches Rule and Reason from opening provider.
+		summary := r.absentExcused.summarize(map[string]models.MockState{
+			"m1": {Name: "m1", ExcusedAbsentHeaders: []string{"x-tenant-id", "x-route-chain", "x-sampled"}},
 		})
-	}
+		want := []models.ExcusedAbsentHeaderSummary{
+			{Name: "x-route-chain", Calls: 1, Rule: "agent_headers_hop_minted", Reason: "hop-minted from test response"},
+			{Name: "x-sampled", Calls: 1, Rule: "agent_headers_universal", Reason: "present on every recorded outgoing call"},
+			{Name: "x-tenant-id", Calls: 1, Rule: "agent_headers_propagated", Reason: "propagated from incoming request"},
+		}
+		if !slices.Equal(summary, want) {
+			t.Fatalf("summary = %+v, want %+v", summary, want)
+		}
+	})
+
+	t.Run("legacy_provider_defaults_rule_and_reason", func(t *testing.T) {
+		hooks := &absentProviderHooks{headers: map[string]string{"X-Tenant-Id": "tenant-a"}}
+		r := &Replayer{
+			logger:   zap.NewNop(),
+			config:   config.New(),
+			hookImpl: hooks,
+		}
+		_ = r.openingOf(nil, "test-set-0", &models.TestCase{Name: "test-1"})
+		summary := r.absentExcused.summarize(map[string]models.MockState{
+			"m1": {Name: "m1", ExcusedAbsentHeaders: []string{"x-tenant-id"}},
+		})
+		want := []models.ExcusedAbsentHeaderSummary{
+			{Name: "x-tenant-id", Calls: 1, Rule: "agent_headers", Reason: "propagated from incoming request"},
+		}
+		if !slices.Equal(summary, want) {
+			t.Fatalf("legacy fallback summary = %+v, want %+v", summary, want)
+		}
+	})
 }
 
 func TestTestResponseAbsentHeadersProviderAndAggregationInBothModes(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 
-			hooks := &agentHeadersProviderHooks{
-				opening: OpeningAbsentHeaders{
-					HopMinted: map[string]string{"x-route-chain": "route-east"},
-					Reasons: map[string]AbsentHeaderReason{
-						"x-route-chain": {Rule: "agent_headers_hop_minted", Reason: "hop-minted from test response"},
-					},
-				},
-				respHdrs: map[string]AbsentHeaderReason{
-					"X-Route-Chain": {Rule: "agent_headers_hop_minted", Reason: "hop-minted from test response"},
-				},
-			}
-			r := &Replayer{
-				logger:   zap.NewNop(),
-				config:   config.New(),
-				hookImpl: hooks,
-			}
+	hooks := &agentHeadersProviderHooks{
+		opening: OpeningAbsentHeaders{
+			HopMinted: map[string]string{"x-route-chain": "route-east"},
+			Reasons: map[string]AbsentHeaderReason{
+				"x-route-chain": {Rule: "agent_headers_hop_minted", Reason: "hop-minted from test response"},
+			},
+		},
+		respHdrs: map[string]AbsentHeaderReason{
+			"X-Route-Chain": {Rule: "agent_headers_hop_minted", Reason: "hop-minted from test response"},
+		},
+	}
+	r := &Replayer{
+		logger:   zap.NewNop(),
+		config:   config.New(),
+		hookImpl: hooks,
+	}
 
-			tc := &models.TestCase{
-				Name: "test-1",
-				HTTPResp: models.HTTPResp{
-					StatusCode: 200,
-					Header: map[string]string{
-						"Content-Type":  "application/json",
-						"X-Route-Chain": "route-east",
-					},
-					Body: `{"ok":true}`,
-				},
-			}
-			_ = r.openingOf(nil, "test-set-0", tc)
+	tc := &models.TestCase{
+		Name: "test-1",
+		HTTPResp: models.HTTPResp{
+			StatusCode: 200,
+			Header: map[string]string{
+				"Content-Type":  "application/json",
+				"X-Route-Chain": "route-east",
+			},
+			Body: `{"ok":true}`,
+		},
+	}
+	_ = r.openingOf(nil, "test-set-0", tc)
 
-			// 1. Absent response header in provider map is excused (passes) and counted once.
-			pass, _ := r.compareHTTPRespForReplay(tc, &models.HTTPResp{
-				StatusCode: 200,
-				Header:     map[string]string{"Content-Type": "application/json"},
-				Body:       `{"ok":true}`,
-			}, "test-set-0", true)
-			if !pass {
-				t.Fatal("expected absent hop-minted response header to be excused")
-			}
+	// 1. Absent response header in provider map is excused (passes) and counted once.
+	pass, _ := r.compareHTTPRespForReplay(tc, &models.HTTPResp{
+		StatusCode: 200,
+		Header:     map[string]string{"Content-Type": "application/json"},
+		Body:       `{"ok":true}`,
+	}, "test-set-0", true)
+	if !pass {
+		t.Fatal("expected absent hop-minted response header to be excused")
+	}
 
-			// 2. Present-but-different value MUST still fail.
-			tcDiff := &models.TestCase{
-				Name: "test-1-diff",
-				HTTPResp: models.HTTPResp{
-					StatusCode: 200,
-					Header: map[string]string{
-						"Content-Type":  "application/json",
-						"X-Route-Chain": "route-east",
-					},
-					Body: `{"ok":true}`,
-				},
-			}
-			passDiff, _ := r.compareHTTPRespForReplay(tcDiff, &models.HTTPResp{
-				StatusCode: 200,
-				Header:     map[string]string{"Content-Type": "application/json", "X-Route-Chain": "route-west"},
-				Body:       `{"ok":true}`,
-			}, "test-set-0", false)
-			if passDiff {
-				t.Fatal("expected present-but-different response header to FAIL")
-			}
+	// 2. Present-but-different value MUST still fail.
+	tcDiff := &models.TestCase{
+		Name: "test-1-diff",
+		HTTPResp: models.HTTPResp{
+			StatusCode: 200,
+			Header: map[string]string{
+				"Content-Type":  "application/json",
+				"X-Route-Chain": "route-east",
+			},
+			Body: `{"ok":true}`,
+		},
+	}
+	passDiff, _ := r.compareHTTPRespForReplay(tcDiff, &models.HTTPResp{
+		StatusCode: 200,
+		Header:     map[string]string{"Content-Type": "application/json", "X-Route-Chain": "route-west"},
+		Body:       `{"ok":true}`,
+	}, "test-set-0", false)
+	if passDiff {
+		t.Fatal("expected present-but-different response header to FAIL")
+	}
 
-			// 3. Extra live header absent in recording MUST still fail.
-			tcNoRoute := &models.TestCase{
-				Name: "test-2",
-				HTTPResp: models.HTTPResp{
-					StatusCode: 200,
-					Header:     map[string]string{"Content-Type": "application/json"},
-					Body:       `{"ok":true}`,
-				},
-			}
-			passExtra, _ := r.compareHTTPRespForReplay(tcNoRoute, &models.HTTPResp{
-				StatusCode: 200,
-				Header:     map[string]string{"Content-Type": "application/json", "X-Route-Chain": "route-east"},
-				Body:       `{"ok":true}`,
-			}, "test-set-0", false)
-			if passExtra {
-				t.Fatal("expected extra live response header absent in recording to FAIL")
-			}
+	// 3. Extra live header absent in recording MUST still fail.
+	tcNoRoute := &models.TestCase{
+		Name: "test-2",
+		HTTPResp: models.HTTPResp{
+			StatusCode: 200,
+			Header:     map[string]string{"Content-Type": "application/json"},
+			Body:       `{"ok":true}`,
+		},
+	}
+	passExtra, _ := r.compareHTTPRespForReplay(tcNoRoute, &models.HTTPResp{
+		StatusCode: 200,
+		Header:     map[string]string{"Content-Type": "application/json", "X-Route-Chain": "route-east"},
+		Body:       `{"ok":true}`,
+	}, "test-set-0", false)
+	if passExtra {
+		t.Fatal("expected extra live response header absent in recording to FAIL")
+	}
 
-			// 4. Aggregated TestReport.ExcusedAbsentHeaders combines served mock excusal + response excusal with Rule & Reason.
-			summary := r.absentExcused.summarize(map[string]models.MockState{
-				"m1": {Name: "m1", ExcusedAbsentHeaders: []string{"x-route-chain"}},
-			})
-			want := []models.ExcusedAbsentHeaderSummary{
-				{Name: "x-route-chain", Calls: 2, Rule: "agent_headers_hop_minted", Reason: "hop-minted from test response"},
-			}
-			if !slices.Equal(summary, want) {
-				t.Fatalf("aggregated summary = %+v, want %+v", summary, want)
-			}
+	// 4. Aggregated TestReport.ExcusedAbsentHeaders combines served mock excusal + response excusal with Rule & Reason.
+	summary := r.absentExcused.summarize(map[string]models.MockState{
+		"m1": {Name: "m1", ExcusedAbsentHeaders: []string{"x-route-chain"}},
+	})
+	want := []models.ExcusedAbsentHeaderSummary{
+		{Name: "x-route-chain", Calls: 2, Rule: "agent_headers_hop_minted", Reason: "hop-minted from test response"},
+	}
+	if !slices.Equal(summary, want) {
+		t.Fatalf("aggregated summary = %+v, want %+v", summary, want)
+	}
 
-			// 5. Retry cycle where test-1 no longer excuses any response header clears
-			// test-1's stale response entry while preserving other tests' entries.
-			tcOther := &models.TestCase{
-				Name: "test-other",
-				HTTPResp: models.HTTPResp{
-					StatusCode: 200,
-					Header: map[string]string{
-						"Content-Type":  "application/json",
-						"X-Route-Chain": "route-east",
-					},
-					Body: `{"ok":true}`,
-				},
-			}
-			if passOther, _ := r.compareHTTPRespForReplay(tcOther, &models.HTTPResp{
-				StatusCode: 200,
-				Header:     map[string]string{"Content-Type": "application/json"},
-				Body:       `{"ok":true}`,
-			}, "test-set-0", false); !passOther {
-				t.Fatal("expected test-other absent response header to be excused")
-			}
-			if passRetry, _ := r.compareHTTPRespForReplay(tc, &models.HTTPResp{
-				StatusCode: 200,
-				Header:     map[string]string{"Content-Type": "application/json", "X-Route-Chain": "route-east"},
-				Body:       `{"ok":true}`,
-			}, "test-set-0", false); !passRetry {
-				t.Fatal("expected retry of test-1 with present header to pass")
-			}
-			summaryAfterRetry := r.absentExcused.summarize(nil)
-			wantAfterRetry := []models.ExcusedAbsentHeaderSummary{
-				{Name: "x-route-chain", Calls: 1, Rule: "agent_headers_hop_minted", Reason: "hop-minted from test response"},
-			}
-			if !slices.Equal(summaryAfterRetry, wantAfterRetry) {
-				t.Fatalf("summary after retry = %+v, want %+v (test-1 cleared, test-other preserved)", summaryAfterRetry, wantAfterRetry)
-			}
-		})
+	// 5. Retry cycle where test-1 no longer excuses any response header clears
+	// test-1's stale response entry while preserving other tests' entries.
+	tcOther := &models.TestCase{
+		Name: "test-other",
+		HTTPResp: models.HTTPResp{
+			StatusCode: 200,
+			Header: map[string]string{
+				"Content-Type":  "application/json",
+				"X-Route-Chain": "route-east",
+			},
+			Body: `{"ok":true}`,
+		},
+	}
+	if passOther, _ := r.compareHTTPRespForReplay(tcOther, &models.HTTPResp{
+		StatusCode: 200,
+		Header:     map[string]string{"Content-Type": "application/json"},
+		Body:       `{"ok":true}`,
+	}, "test-set-0", false); !passOther {
+		t.Fatal("expected test-other absent response header to be excused")
+	}
+	if passRetry, _ := r.compareHTTPRespForReplay(tc, &models.HTTPResp{
+		StatusCode: 200,
+		Header:     map[string]string{"Content-Type": "application/json", "X-Route-Chain": "route-east"},
+		Body:       `{"ok":true}`,
+	}, "test-set-0", false); !passRetry {
+		t.Fatal("expected retry of test-1 with present header to pass")
+	}
+	summaryAfterRetry := r.absentExcused.summarize(nil)
+	wantAfterRetry := []models.ExcusedAbsentHeaderSummary{
+		{Name: "x-route-chain", Calls: 1, Rule: "agent_headers_hop_minted", Reason: "hop-minted from test response"},
+	}
+	if !slices.Equal(summaryAfterRetry, wantAfterRetry) {
+		t.Fatalf("summary after retry = %+v, want %+v (test-1 cleared, test-other preserved)", summaryAfterRetry, wantAfterRetry)
 	}
 }
 

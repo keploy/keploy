@@ -16,7 +16,6 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"go.keploy.io/server/v3/pkg/agent/ids"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -259,7 +258,7 @@ func (a *Agent) StoreMocks(w http.ResponseWriter, r *http.Request) {
 	// Under the proven switch, an agent that serves a test the recordings it
 	// shares with the tests that ran beside it says so (a header, which a
 	// client that predates it never reads): the client sends them only then.
-	if s, ok := a.svc.(interface{ ServesExactConcurrent() bool }); ok && provenswitch.On() && s.ServesExactConcurrent() {
+	if s, ok := a.svc.(interface{ ServesExactConcurrent() bool }); ok && s.ServesExactConcurrent() {
 		w.Header().Set(models.ExactConcurrentHeader, models.ExactConcurrentServes)
 	}
 	w.WriteHeader(http.StatusOK)
@@ -289,7 +288,7 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 
 	// A test set's staging and exact serving's pool call begin no test
 	// (BeginsTestVariables below): values they gave would be bound nowhere.
-	if provenswitch.On() && !updateParamsReq.FilterParams.BeginsTestVariables() && len(updateParamsReq.FilterParams.Variables) > 0 {
+	if !updateParamsReq.FilterParams.BeginsTestVariables() && len(updateParamsReq.FilterParams.Variables) > 0 {
 		respondAgent(w, r, http.StatusUnprocessableEntity, errors.New("a filter that stages a test set or serves the pool between test cases begins no test, and gives no values to bind"))
 		return
 	}
@@ -332,7 +331,7 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 	// set's variables began at its Mock, and what its start-up binds after
 	// the staging is the run's, which every test of the set reads
 	// (MockFilterParams.BeginsTestVariables).
-	opens := provenswitch.On() && updateParamsReq.FilterParams.BeginsTestVariables()
+	opens := updateParamsReq.FilterParams.BeginsTestVariables()
 	opener, oneStep := a.svc.(testCaseOpener)
 	if opens && !oneStep {
 		// An agent that cannot open a test case in one step opens none whose
@@ -468,7 +467,7 @@ func refuseOpen(w http.ResponseWriter, r *http.Request, logger *zap.Logger, err 
 // before the switch existed).
 func (a *Agent) HandleTestVariables(w http.ResponseWriter, r *http.Request) {
 	s, ok := a.svc.(testVariables)
-	if !provenswitch.On() || !ok {
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}

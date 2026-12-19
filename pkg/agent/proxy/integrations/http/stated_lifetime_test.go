@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap/zaptest"
 )
 
@@ -97,33 +96,22 @@ func TestMissOnAStatedRecordingTellsHowToShareACall(t *testing.T) {
 		// recording: what the mock db says of the set's recording
 		// (integrations.LifetimeStater), when it says anything.
 		recording *bool
-		proven    bool
 		rules     []models.SessionCallRule
 		want      string
 	}{
-		{"stated recording", []*models.Mock{stated}, nil, false, nil, off},
-		{"stated recording, proven switch on", []*models.Mock{stated}, nil, true, nil, on},
-		{"stated recording, call declared", []*models.Mock{stated}, nil, false, decl, off},
-		{"stated recording, call declared exactly", []*models.Mock{stated}, nil, false, exact, off},
-		{"stated recording, call declared by a path prefix, proven switch on", []*models.Mock{stated}, nil, true, decl, prefix},
-		{"stated recording, call declared exactly, proven switch on", []*models.Mock{stated}, nil, true, exact, declared},
-		{"stated recording, call's path declared for any method, proven switch on", []*models.Mock{stated}, nil, true, anyMethod, prefix},
-		{"stated recording, another call declared, proven switch on", []*models.Mock{stated}, nil, true,
+		{"stated recording, proven switch on", []*models.Mock{stated}, nil, nil, on},
+		{"stated recording, call declared by a path prefix, proven switch on", []*models.Mock{stated}, nil, decl, prefix},
+		{"stated recording, call declared exactly, proven switch on", []*models.Mock{stated}, nil, exact, declared},
+		{"stated recording, call's path declared for any method, proven switch on", []*models.Mock{stated}, nil, anyMethod, prefix},
+		{"stated recording, another call declared, proven switch on", []*models.Mock{stated}, nil,
 			[]models.SessionCallRule{{Host: "auth.example.com", Method: "GET"}}, on},
-		{"recording made before", []*models.Mock{legacy}, nil, false, nil, none},
-		{"recording made before, proven switch on", []*models.Mock{legacy}, nil, true, decl, none},
+		{"recording made before, proven switch on", []*models.Mock{legacy}, nil, decl, none},
 		// The test's own calls are consumed, and it holds no other HTTP mock:
 		// the mock db knows the set's recording states its lifetimes.
-		{"stated recording, nothing left to the test", nil, ptrTo(true), false, nil, off},
-		{"stated recording, nothing left to the test, proven switch on", nil, ptrTo(true), true, nil, on},
-		{"recording made before, nothing left to the test", nil, ptrTo(false), false, nil, none},
+		{"stated recording, nothing left to the test, proven switch on", nil, ptrTo(true), nil, on},
+		{"recording made before, nothing left to the test", nil, ptrTo(false), nil, none},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.proven {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "0")
-			}
 			models.SetSessionCalls(tc.rules)
 			t.Cleanup(func() { models.SetSessionCalls(nil) })
 			var db integrations.MockMemDb = &mockMemDb{mocks: tc.pool}

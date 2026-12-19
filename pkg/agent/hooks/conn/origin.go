@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // windowClockCtxKey carries, through the capture context, the clock the
@@ -40,7 +39,7 @@ func WindowClockFromContext(ctx context.Context) string {
 // start routes nothing. Every capture path that builds a test
 // case from an exchange an ingress stamped calls it.
 func StampOrigin(ctx context.Context, tc *models.TestCase) {
-	if tc == nil || !provenswitch.On() {
+	if tc == nil {
 		return
 	}
 	if clock := WindowClockFromContext(ctx); clock != "" {

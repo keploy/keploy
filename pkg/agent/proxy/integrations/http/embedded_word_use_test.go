@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -73,7 +72,6 @@ func TestLearnAndReplayEmbeddedWordFromCrossProtocolBind(t *testing.T) {
 		}
 
 		// Replay with a fresh third ObjectID bound to varName: exact surrounding bytes pass.
-		t.Setenv(provenswitch.Env, "1")
 		replayMock := learnRecorded("mock-pat-put", time.Second, "PUT", "/v1/secret/data/keploy/personal-access-tokens/keploy.io/k1", recBody, nil, `{"data":{"version":1}}`)
 		replayMock.Spec.Variables = learned
 		vdb := &varDb{perTest: []*models.Mock{replayMock}}
@@ -148,7 +146,6 @@ func TestLearnAndReplayEmbeddedWordFromCrossProtocolBind(t *testing.T) {
 		}
 
 		// Replay both with a third ObjectID.
-		t.Setenv(provenswitch.Env, "1")
 		replayGet := learnRecorded("mock-pat-user-meta", time.Second, "GET", "/v1/secret/metadata/keploy/personal-access-tokens/_user/keploy.io/"+recOID, "", nil, `{"data":{"keys":[]}}`)
 		replayGet.Spec.Variables = pathVars
 		replayQuery := learnRecorded("mock-prefix-list", 2*time.Second, "GET", "/v1/objects?prefix=keploy.io%2F"+recOID+"-keys%2F", "", nil, `{"items":[]}`)
@@ -264,7 +261,6 @@ func TestLearnAndReplayEmbeddedWordFromCrossProtocolBind(t *testing.T) {
 		}
 
 		// Replay with fresh third values passes; mutated prefix/suffix/uuid fails closed.
-		t.Setenv(provenswitch.Env, "1")
 		replayMock := learnRecorded("mock-pat-put", 2*time.Second, "PUT", "/v1/secret/data/keploy/personal-access-tokens/keploy.io/k1", recBody, nil, `{"data":{"version":1}}`)
 		replayMock.Spec.Variables = learned
 		vdb := &varDb{perTest: []*models.Mock{replayMock}}
@@ -345,7 +341,6 @@ func TestLearnAndReplayEmbeddedWordFromCrossProtocolBind(t *testing.T) {
 		tr.End()
 
 		// Round C replay: PUT cK1, PUT cK2, then two flipped passes must match strictly in order.
-		t.Setenv(provenswitch.Env, "1")
 		learnedMocks := learnedOnto(recs(), db.consumed)
 		vdb := &varDb{perTest: learnedMocks}
 		if ok, _, diag := matchVarWithFlakyHeaders(t, newHTTP(), vdb, live("PUT", "/v1/secret/data/keploy/personal-access-tokens/keploy.io/"+cK1, `{"data":{"_id":"`+cK1+`","name":"k1"}}`, nil)); !ok {

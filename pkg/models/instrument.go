@@ -173,7 +173,6 @@ type OutgoingOptions struct {
 	Backdate               time.Time                      // used to set backdate in cacert request
 	NoiseConfig            map[string]map[string][]string // noise configuration for mock matching (body, header, etc.)
 	DisableAutoHeaderNoise bool                           // when true, skip injecting default flaky headers (e.g. AWS SigV4) into noise
-	DisableAutoURLDynamic  bool                           // when true, do NOT auto-wildcard machine-id-looking URL path segments (numeric/uuid/hex/token) on the no-exact-match fallback; URL matching stays exact + url-noise only
 	// DisableStatefulMocks turns OFF cursor-consumption of stateful data-plane
 	// mocks. Default (false) = ON: repeated identical dependency requests are
 	// served successive recorded responses in record order (then saturate on the

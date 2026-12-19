@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -68,19 +67,20 @@ func TestCorrelationsFromMock(t *testing.T) {
 
 // TestMaterializeCorrelations pins the replay-ingest helper: it populates an
 // echo mock's Correlations, leaves a no-echo mock empty, and never clobbers a
-// mock that already carries correlations.
-//
-// With the proven switch off, which this test sets: under it nothing is
-// detected (TestMaterializeCorrelations_NothingUnderTheProvenSwitch), and left
-// to the environment the switch-on run failed this test.
+// TestMaterializeCorrelations pins that MaterializeCorrelations is a no-op
+// (proven mode learns echoes via variables, never from value shapes) while
+// leaving pre-populated correlations untouched and CorrelationsFromMock
+// working when invoked directly.
 func TestMaterializeCorrelations(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	const id = "550e8400-e29b-41d4-a716-446655440000"
 
 	echo := mockWithBodies(`{"idempotencyKey":"`+id+`"}`, `{"ok":true,"idempotencyKey":"`+id+`"}`)
 	MaterializeCorrelations(zap.NewNop(), echo)
-	if len(echo.Spec.Correlations) != 1 || echo.Spec.Correlations[0].RequestPath != "body.idempotencyKey" {
-		t.Fatalf("materialize should populate the echo correlation, got %+v", echo.Spec.Correlations)
+	if len(echo.Spec.Correlations) != 0 {
+		t.Fatalf("MaterializeCorrelations must not auto-populate correlations, got %+v", echo.Spec.Correlations)
+	}
+	if c := CorrelationsFromMock(zap.NewNop(), echo); len(c) != 1 || c[0].RequestPath != "body.idempotencyKey" {
+		t.Fatalf("CorrelationsFromMock should detect the echo correlation, got %+v", c)
 	}
 
 	none := mockWithBodies(`{"amount":10}`, `{"ok":true}`)
@@ -97,21 +97,15 @@ func TestMaterializeCorrelations(t *testing.T) {
 	}
 }
 
-// Under the proven switch nothing is detected from what a value looks like: an
-// echo is a variable of its call, written by the learn step.
+// Nothing is detected from what a value looks like: an echo is a variable of
+// its call, written by the learn step.
 func TestMaterializeCorrelations_NothingUnderTheProvenSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	m := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{
 		HTTPReq:  &models.HTTPReq{Body: `{"key":"550e8400-e29b-41d4-a716-446655440000"}`},
 		HTTPResp: &models.HTTPResp{Body: `{"key":"550e8400-e29b-41d4-a716-446655440000"}`},
 	}}
 	MaterializeCorrelations(zap.NewNop(), m)
 	if len(m.Spec.Correlations) != 0 {
-		t.Fatalf("a correlation was detected under the switch: %+v", m.Spec.Correlations)
-	}
-	t.Setenv(provenswitch.Env, "0")
-	MaterializeCorrelations(zap.NewNop(), m)
-	if len(m.Spec.Correlations) != 1 {
-		t.Fatalf("switch off: %d correlations, want 1 as before", len(m.Spec.Correlations))
+		t.Fatalf("a correlation was detected: %+v", m.Spec.Correlations)
 	}
 }

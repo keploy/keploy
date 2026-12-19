@@ -2,15 +2,8 @@ package mapdb
 
 import (
 	"context"
-	"os"
-	"path/filepath"
-	"sort"
-	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
-	"go.uber.org/zap"
 )
 
 // writerFixtures are mappings files each writer rewrites: none, an empty
@@ -211,54 +204,5 @@ func fileWriters() map[string]func(*MappingDb) error {
 		"UpsertConcurrency": func(db *MappingDb) error {
 			return db.UpsertConcurrency(ctx, "s", []models.ConcurrencyGroup{{ID: "g", Tests: []string{"o::TestA"}}}, []models.MockEntry{{Name: "mock-7"}})
 		},
-	}
-}
-
-// Without the proven switch every writer writes, over each file no person
-// edited, byte for byte the file keploy wrote before it kept hand edits with
-// the switch off too: keploy's line is where each writer always put it (on
-// every write, on a file it creates, or never), and the rest is the
-// encoding. The goldens of those files were written by main before that
-// change and are unchanged by it. The handedited golden is not: what a hand
-// edit added (its comments, reviewed_by, ticket and note here) is kept
-// whatever the switch, as every field keploy writes that a writer did not
-// touch is (the fixture's dir: o;
-// TestEachWriterKeepsEachTestsFieldsWithoutTheSwitch has the rest). A file
-// whose entries use a YAML merge key (<<) is not among them: keploy reads
-// what the merge key brings now, a declared fix
-// (models.TestAMergeKeyGivesATestEntryItsMocks).
-func TestEachWriterWritesAsBeforeWithoutTheSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	writers := fileWriters()
-	names := make([]string, 0, len(writers))
-	for name := range writers {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for fixture, body := range writerFixtures {
-		t.Run(fixture, func(t *testing.T) {
-			var got []byte
-			for _, name := range names {
-				dir := t.TempDir()
-				must(t, os.MkdirAll(filepath.Join(dir, "s"), 0o755))
-				if body != "" {
-					file := []byte(body)
-					if body == "\x00" {
-						file = nil
-					}
-					must(t, os.WriteFile(filepath.Join(dir, "s", "mappings.yaml"), file, 0o644))
-				}
-				got = append(got, "### "+name+"\n"...)
-				if err := writers[name](NewWithFormat(zap.NewNop(), dir, "mappings", yaml.FormatYAML)); err != nil {
-					got = append(got, "ERR: "+err.Error()+"\n"...)
-				}
-				if written, err := os.ReadFile(filepath.Join(dir, "s", "mappings.yaml")); err == nil {
-					got = append(got, written...)
-				} else {
-					got = append(got, "NOFILE\n"...)
-				}
-			}
-			checkSwitchOffGolden(t, "writers-"+fixture+".golden", got)
-		})
 	}
 }

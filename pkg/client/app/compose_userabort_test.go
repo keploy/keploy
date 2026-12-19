@@ -15,7 +15,6 @@ import (
 	"github.com/docker/docker/errdefs"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/docker"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -245,8 +244,7 @@ services:
 // on the watch's stream; a 0 is the clean end compose's abort gave, any other
 // code an unexpected one that names the service and the flag.
 func TestTheUsersExitCodeFromEndsTheRunOnItsServicesExit(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
 			for _, code := range []int{0, 3} {
 				started := time.Now().Add(-time.Minute)
@@ -262,7 +260,7 @@ func TestTheUsersExitCodeFromEndsTheRunOnItsServicesExit(t *testing.T) {
 				select {
 				case <-ended:
 				case <-time.After(time.Minute):
-					t.Fatalf("%s=%q %s: the runner's exit (%d) did not end the run", provenswitch.Env, proven, mode, code)
+					t.Fatalf("%s=%q %s: the runner's exit (%d) did not end the run", "KEPLOY_PROVEN", proven, mode, code)
 				}
 				stop()
 				// The halt is --exit-code-from's own service's: its code is
@@ -270,18 +268,18 @@ func TestTheUsersExitCodeFromEndsTheRunOnItsServicesExit(t *testing.T) {
 				a.composeHaltCodeFrom(context.Background())
 				h := a.composeAppHalt()
 				if h == nil || h.service != "runner" || h.exitCode != code || h.serviceCode != code || h.agent != "" || h.codeFrom != "" {
-					t.Fatalf("%s=%q %s: halt %+v; want the runner's, code %d", provenswitch.Env, proven, mode, h, code)
+					t.Fatalf("%s=%q %s: halt %+v; want the runner's, code %d", "KEPLOY_PROVEN", proven, mode, h, code)
 				}
 				e := h.appError("")
 				if e.Err != nil && strings.Contains(e.Err.Error(), "the run's exit code is that of") {
-					t.Fatalf("%s=%q %s: %q names the runner's code as another's", provenswitch.Env, proven, mode, e.Err)
+					t.Fatalf("%s=%q %s: %q names the runner's code as another's", "KEPLOY_PROVEN", proven, mode, e.Err)
 				}
 				switch {
 				case code == 0 && (e.AppErrorType != models.ErrAppStopped || e.ExitCode != 0):
-					t.Fatalf("%s=%q %s: the run's end %+v; want the clean end", provenswitch.Env, proven, mode, e)
+					t.Fatalf("%s=%q %s: the run's end %+v; want the clean end", "KEPLOY_PROVEN", proven, mode, e)
 				case code != 0 && (e.AppErrorType != models.ErrUnExpected || e.ExitCode != code || e.Err == nil ||
 					!strings.Contains(e.Err.Error(), `compose service "runner" exited with code 3`) || !strings.Contains(e.Err.Error(), "--exit-code-from runner ends the run")):
-					t.Fatalf("%s=%q %s: the run's end %+v; want an unexpected one naming the runner and the flag", provenswitch.Env, proven, mode, e)
+					t.Fatalf("%s=%q %s: the run's end %+v; want an unexpected one naming the runner and the flag", "KEPLOY_PROVEN", proven, mode, e)
 				}
 			}
 		}
@@ -296,8 +294,7 @@ func TestTheUsersExitCodeFromEndsTheRunOnItsServicesExit(t *testing.T) {
 // TestAnExitBeforeTheAppStartedEndsTheRunUnlessComposesUpWaitsOnIt). A
 // failure under --abort-on-container-failure ends the run with its code.
 func TestAnExitTheUsersFlagsDoNotEndTheRunOnEndsNothing(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
 		ctx := context.Background()
 		started := time.Now().Add(-time.Minute)
 		// rowCtx is the context the row's watch reads in; a setup may end it.
@@ -313,7 +310,7 @@ func TestAnExitTheUsersFlagsDoNotEndTheRunOnEndsNothing(t *testing.T) {
 			}
 			before := a.composeAppHalt()
 			if a.composeDied(rowCtx, m) || a.composeAppHalt() != before {
-				t.Fatalf("%s=%q: %s ended the run: %+v", provenswitch.Env, proven, name, a.composeAppHalt())
+				t.Fatalf("%s=%q: %s ended the run: %+v", "KEPLOY_PROVEN", proven, name, a.composeAppHalt())
 			}
 		}
 		exit := "docker compose up --abort-on-container-exit"
@@ -374,26 +371,26 @@ func TestAnExitTheUsersFlagsDoNotEndTheRunOnEndsNothing(t *testing.T) {
 		d.add("worker-id", "worker", exitedAt(2, started))
 		a := newAbortApp(d, "docker compose up --abort-on-container-failure", nil)
 		if !a.composeDied(ctx, serviceDie("worker-id", "worker", "2", nil)) {
-			t.Fatalf("%s=%q: a failure under --abort-on-container-failure did not end the run", provenswitch.Env, proven)
+			t.Fatalf("%s=%q: a failure under --abort-on-container-failure did not end the run", "KEPLOY_PROVEN", proven)
 		}
 		if h := a.composeAppHalt(); h == nil || h.service != "worker" || h.exitCode != 2 {
-			t.Fatalf("%s=%q: halt %+v; want the worker's, code 2", provenswitch.Env, proven, h)
+			t.Fatalf("%s=%q: halt %+v; want the worker's, code 2", "KEPLOY_PROVEN", proven, h)
 		}
 		// An unread container's exit is the event's code.
 		d = newAbortDocker(started)
 		a = newAbortApp(d, exit, nil)
 		if !a.composeDied(ctx, serviceDie("gone-id", "worker", "5", nil)) || a.composeAppHalt().exitCode != 5 {
-			t.Fatalf("%s=%q: a removed container's exit 5: halt %+v", provenswitch.Env, proven, a.composeAppHalt())
+			t.Fatalf("%s=%q: a removed container's exit 5: halt %+v", "KEPLOY_PROVEN", proven, a.composeAppHalt())
 		}
 		// The app's own exit is the app's halt, whatever the flags say.
 		d = newAbortDocker(started)
 		d.containers["app-id"].state = exitedAt(4, started)
 		a = newAbortApp(d, "docker compose up --exit-code-from runner", nil)
 		if !a.composeDied(ctx, serviceDie("app-id", "app", "4", nil)) {
-			t.Fatalf("%s=%q: the app's exit did not end the run", provenswitch.Env, proven)
+			t.Fatalf("%s=%q: the app's exit did not end the run", "KEPLOY_PROVEN", proven)
 		}
 		if h := a.composeAppHalt(); h == nil || h.service != "" || h.exitCode != 4 {
-			t.Fatalf("%s=%q: halt %+v; want the app's own, code 4", provenswitch.Env, proven, h)
+			t.Fatalf("%s=%q: halt %+v; want the app's own, code 4", "KEPLOY_PROVEN", proven, h)
 		}
 	}
 }
@@ -406,8 +403,7 @@ func TestAnExitTheUsersFlagsDoNotEndTheRunOnEndsNothing(t *testing.T) {
 // names the worker's code and the runner's apart. A runner that never ran
 // (only made) and a one-off of the runner give no code.
 func TestTheRunsCodeIsTheExitCodeFromServicesOnceTheStackIsStopped(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
 		for _, failure := range []bool{false, true} {
 			ctx := context.Background()
 			started := time.Now().Add(-time.Minute)
@@ -420,24 +416,24 @@ func TestTheRunsCodeIsTheExitCodeFromServicesOnceTheStackIsStopped(t *testing.T)
 			}
 			a := newAbortApp(d, cmd, nil)
 			if !a.composeDied(ctx, serviceDie("worker-id", "worker", "1", nil)) {
-				t.Fatalf("%s=%q failure=%v: the worker's exit did not end the run", provenswitch.Env, proven, failure)
+				t.Fatalf("%s=%q failure=%v: the worker's exit did not end the run", "KEPLOY_PROVEN", proven, failure)
 			}
 			halt := make(chan struct{})
 			downs := 0
 			a.composeHaltEnd(ctx, halt, func() { downs++ })()
 			if downs != 0 || len(d.stops) == 0 {
-				t.Fatalf("%s=%q failure=%v: the halt's end stopped %v and took the project down %d times", provenswitch.Env, proven, failure, d.stops, downs)
+				t.Fatalf("%s=%q failure=%v: the halt's end stopped %v and took the project down %d times", "KEPLOY_PROVEN", proven, failure, d.stops, downs)
 			}
 			h := a.composeAppHalt()
 			if h == nil || h.service != "worker" || h.serviceCode != 1 || h.exitCode != 137 {
-				t.Fatalf("%s=%q failure=%v: halt %+v; want the worker's exit, the run's code the runner's 137", provenswitch.Env, proven, failure, h)
+				t.Fatalf("%s=%q failure=%v: halt %+v; want the worker's exit, the run's code the runner's 137", "KEPLOY_PROVEN", proven, failure, h)
 			}
 			e := h.appError("")
 			if e.ExitCode != 137 || e.Err == nil || !strings.Contains(e.Err.Error(), `compose service "worker" exited with code 1 after the application started`) {
-				t.Fatalf("%s=%q failure=%v: the run's end %+v", provenswitch.Env, proven, failure, e)
+				t.Fatalf("%s=%q failure=%v: the run's end %+v", "KEPLOY_PROVEN", proven, failure, e)
 			}
 			if !strings.Contains(e.Err.Error(), `the run's exit code is that of service "runner", 137`) {
-				t.Fatalf("%s=%q failure=%v: %q", provenswitch.Env, proven, failure, e.Err)
+				t.Fatalf("%s=%q failure=%v: %q", "KEPLOY_PROVEN", proven, failure, e.Err)
 			}
 		}
 
@@ -457,11 +453,11 @@ func TestTheRunsCodeIsTheExitCodeFromServicesOnceTheStackIsStopped(t *testing.T)
 			d.add("worker-id", "worker", exitedAt(1, time.Now().Add(-time.Minute)))
 			a := newAbortApp(d, "docker compose up --exit-code-from runner", nil)
 			if !a.composeDied(ctx, serviceDie("worker-id", "worker", "1", nil)) {
-				t.Fatalf("%s=%q %s: the worker's exit did not end the run", provenswitch.Env, proven, name)
+				t.Fatalf("%s=%q %s: the worker's exit did not end the run", "KEPLOY_PROVEN", proven, name)
 			}
 			a.composeHaltEnd(ctx, make(chan struct{}), func() {})()
 			if h := a.composeAppHalt(); h == nil || h.service != "worker" || h.exitCode != 1 || h.codeFrom != "" {
-				t.Fatalf("%s=%q %s: halt %+v; want the worker's code 1", provenswitch.Env, proven, name, h)
+				t.Fatalf("%s=%q %s: halt %+v; want the worker's code 1", "KEPLOY_PROVEN", proven, name, h)
 			}
 		}
 
@@ -474,11 +470,11 @@ func TestTheRunsCodeIsTheExitCodeFromServicesOnceTheStackIsStopped(t *testing.T)
 		d.add("worker-id", "worker", exitedAt(1, started))
 		a := newAbortApp(d, "docker compose up --exit-code-from runner", nil)
 		if !a.composeDied(ctx, serviceDie("worker-id", "worker", "1", nil)) {
-			t.Fatalf("%s=%q: the worker's exit did not end the run", provenswitch.Env, proven)
+			t.Fatalf("%s=%q: the worker's exit did not end the run", "KEPLOY_PROVEN", proven)
 		}
 		a.composeHaltEnd(ctx, make(chan struct{}), func() {})()
 		if h := a.composeAppHalt(); h == nil || h.service != "worker" || h.exitCode != 1 || h.codeFrom != "" {
-			t.Fatalf("%s=%q: halt %+v; want the worker's code 1, a running runner's read as none", provenswitch.Env, proven, h)
+			t.Fatalf("%s=%q: halt %+v; want the worker's code 1, a running runner's read as none", "KEPLOY_PROVEN", proven, h)
 		}
 
 		// A runner the daemon holds dead (its exit's cleanup failed) ran and
@@ -490,11 +486,11 @@ func TestTheRunsCodeIsTheExitCodeFromServicesOnceTheStackIsStopped(t *testing.T)
 		d.add("worker-id", "worker", exitedAt(1, started))
 		a = newAbortApp(d, "docker compose up --exit-code-from runner", nil)
 		if !a.composeDied(ctx, serviceDie("worker-id", "worker", "1", nil)) {
-			t.Fatalf("%s=%q: the worker's exit did not end the run beside a dead runner", provenswitch.Env, proven)
+			t.Fatalf("%s=%q: the worker's exit did not end the run beside a dead runner", "KEPLOY_PROVEN", proven)
 		}
 		a.composeHaltEnd(ctx, make(chan struct{}), func() {})()
 		if h := a.composeAppHalt(); h == nil || h.service != "worker" || h.exitCode != 9 || h.codeFrom != "runner" {
-			t.Fatalf("%s=%q: halt %+v; want the dead runner's code 9", provenswitch.Env, proven, h)
+			t.Fatalf("%s=%q: halt %+v; want the dead runner's code 9", "KEPLOY_PROVEN", proven, h)
 		}
 
 		// A service's SIGKILL (137) with keploy's agent's container down is
@@ -505,11 +501,11 @@ func TestTheRunsCodeIsTheExitCodeFromServicesOnceTheStackIsStopped(t *testing.T)
 		d.add("worker-id", "worker", exitedAt(137, started))
 		a = newAbortApp(d, "docker compose up --abort-on-container-exit", nil)
 		if !a.composeDied(ctx, serviceDie("worker-id", "worker", "137", nil)) {
-			t.Fatalf("%s=%q: the worker's 137 did not end the run", provenswitch.Env, proven)
+			t.Fatalf("%s=%q: the worker's 137 did not end the run", "KEPLOY_PROVEN", proven)
 		}
 		a.composeHaltEnd(ctx, make(chan struct{}), func() {})()
 		if h := a.composeAppHalt(); h == nil || h.service != "worker" || h.agent != "" || h.exitCode != 137 {
-			t.Fatalf("%s=%q: halt %+v; want the worker's 137", provenswitch.Env, proven, h)
+			t.Fatalf("%s=%q: halt %+v; want the worker's 137", "KEPLOY_PROVEN", proven, h)
 		}
 	}
 }
@@ -522,8 +518,7 @@ func TestTheRunsCodeIsTheExitCodeFromServicesOnceTheStackIsStopped(t *testing.T)
 // docker cannot read, a clean exit under --abort-on-container-failure. With no
 // abort flag, or no service of the app known, the up's end stands as before.
 func TestAnUpOfTheUsersServicesAloneEndsOnTheirExit(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
 		for _, c := range []struct {
 			cmd, want string
 			code      int
@@ -563,15 +558,15 @@ func TestAnUpOfTheUsersServicesAloneEndsOnTheirExit(t *testing.T) {
 			got := a.composeAwaitTeardown(ctx, make(chan struct{}), func() { ends++ })
 			if c.want == "" {
 				if got != composeNoWait || ends != 0 || a.composeAppHalt() != nil {
-					t.Fatalf("%s=%q %q: %v, %d ends, halt %+v; want the up's own end", provenswitch.Env, proven, c.cmd, got, ends, a.composeAppHalt())
+					t.Fatalf("%s=%q %q: %v, %d ends, halt %+v; want the up's own end", "KEPLOY_PROVEN", proven, c.cmd, got, ends, a.composeAppHalt())
 				}
 				continue
 			}
 			if got != composeHaltCame || ends != 1 {
-				t.Fatalf("%s=%q %q: %v after %d ends; want the halt, ended once", provenswitch.Env, proven, c.cmd, got, ends)
+				t.Fatalf("%s=%q %q: %v after %d ends; want the halt, ended once", "KEPLOY_PROVEN", proven, c.cmd, got, ends)
 			}
 			if h := a.composeAppHalt(); h == nil || h.service != c.want || h.exitCode != c.code {
-				t.Fatalf("%s=%q %q: halt %+v; want %s's, code %d", provenswitch.Env, proven, c.cmd, h, c.want, c.code)
+				t.Fatalf("%s=%q %q: halt %+v; want %s's, code %d", "KEPLOY_PROVEN", proven, c.cmd, h, c.want, c.code)
 			}
 		}
 	}
@@ -722,8 +717,7 @@ services:
   prime: {image: prime}
 `
 	const exit, failure = "docker compose up --abort-on-container-exit", "docker compose up --abort-on-container-failure"
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
 			for _, c := range []struct {
 				name, cmd, service string
@@ -780,7 +774,7 @@ services:
 						d.add("worker-id", "worker", container.State{Status: "created"})
 					}},
 			} {
-				what := fmt.Sprintf("%s=%q %s: %s", provenswitch.Env, proven, mode, c.name)
+				what := fmt.Sprintf("%s=%q %s: %s", "KEPLOY_PROVEN", proven, mode, c.name)
 				started := time.Now().Add(-time.Minute)
 				d := newAbortDocker(started)
 				d.containers["app-id"].state = container.State{Status: "created"}

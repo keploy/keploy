@@ -16,7 +16,6 @@ import (
 	keployPkg "go.keploy.io/server/v3/pkg"
 	httpMatcher "go.keploy.io/server/v3/pkg/matcher/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )
@@ -436,7 +435,6 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 		outOpts.MongoPassword = r.config.Test.MongoPassword
 		outOpts.SQLDelay = time.Duration(r.config.Test.Delay) * time.Second
 		outOpts.DisableAutoHeaderNoise = r.config.Test.DisableAutoHeaderNoise
-		outOpts.MockNoiseDetection = r.config.Test.NoiseDetection()
 		outOpts.MockNoiseStrict = r.config.Test.NoiseStrict()
 		outOpts.DisableStatefulMocks = r.config.Test.DisableStatefulMocks
 		outOpts.DisableMockCorrelation = r.config.Test.DisableMockCorrelation
@@ -565,9 +563,6 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 	}
 
 	if err := r.instrumentation.MakeAgentReadyForDockerCompose(gCtx); err != nil {
-		if errors.Is(err, provenswitch.ErrAgentSwitch) {
-			return nil, err
-		}
 		r.logger.Debug("failed to mark agent ready", zap.Error(err))
 	}
 
@@ -614,14 +609,9 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 	}, nil
 }
 
-// strictMockWindow resolves the strict-window flag. cfg==nil
-// (embedders) follows the shipped default of true; the agent-side env
-// override KEPLOY_STRICT_MOCK_WINDOW=0 still wins.
+// strictMockWindow is always true in proven exact serving.
 func (r *Runner) strictMockWindow() bool {
-	if r.config == nil {
-		return true
-	}
-	return r.config.Test.StrictMockWindow
+	return true
 }
 
 // loadMocks returns the test set's per-test and session pools over the widest
@@ -675,29 +665,10 @@ func (r *Runner) workerRuleNames(ctx context.Context, testSetID string) []string
 	return out
 }
 
-// workerScopeNames returns the set's user worker-rule mock names and two-pass
-// curated-background mock names separately: none under the proven switch, which
-// serves the worker scope on its own rules (the runner always serves through an
-// agent, so the switch alone is keploy test's exact serving), none with mapping
-// disabled, and none from a store that cannot read the whole mapping or on read
-// error (which costs those mocks, not the run).
-func (r *Runner) workerScopeNames(ctx context.Context, testSetID string) (workerRule, curated []string) {
-	if r.mappingDB == nil || provenswitch.On() || (r.config != nil && r.config.DisableMapping) {
-		return nil, nil
-	}
-	mr, ok := r.mappingDB.(interface {
-		GetMapping(ctx context.Context, testSetID string) (*models.Mapping, error)
-	})
-	if !ok {
-		return nil, nil
-	}
-	m, err := mr.GetMapping(ctx, testSetID)
-	if err != nil {
-		r.logger.Debug("failed to read the worker mocks from mappings; continuing without them",
-			zap.String("testSetID", testSetID), zap.Error(err))
-		return nil, nil
-	}
-	return m.WorkerRuleMockNames(), m.CuratedBackgroundMockNames()
+// workerScopeNames returns nil in proven exact serving, which serves the
+// worker scope on its own rules.
+func (r *Runner) workerScopeNames(_ context.Context, _ string) (workerRule, curated []string) {
+	return nil, nil
 }
 
 // loadMappingsForSet returns the full per-test-case mapping and the

@@ -1,63 +1,10 @@
 package reportdb
 
 import (
-	"bytes"
-	"encoding/json"
-	"os"
-	"path/filepath"
-	"strings"
-	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
-
-// Without the proven switch, a test report, and the calls no mock answered as
-// the agent hands them to keploy test, are written byte for byte as the
-// goldens hold them: a report with no answered calls writes
-// what keploy wrote before reports could hold them.
-//
-// To regenerate: KEPLOY_GOLDEN_OUT=<dir> go test -run
-// TestReportsAreUnchangedWithoutTheSwitch ./pkg/platform/yaml/reportdb/, then
-// copy <dir> to testdata/switchoff_golden. To check a change that must leave
-// these files alone, generate them on a checkout from before the change, with
-// this file added to it, and run this test after the change.
-const goldenSwitchOffDir = "testdata/switchoff_golden"
-
-func checkSwitchOffGolden(t *testing.T, name string, got []byte) {
-	t.Helper()
-	if out := os.Getenv("KEPLOY_GOLDEN_OUT"); out != "" {
-		if err := os.MkdirAll(out, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(out, name), got, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		return
-	}
-	want, err := os.ReadFile(filepath.Join(goldenSwitchOffDir, name))
-	if err != nil {
-		t.Fatalf("read golden %s: %v", name, err)
-	}
-	if bytes.Equal(got, want) {
-		return
-	}
-	gl, wl := strings.Split(string(got), "\n"), strings.Split(string(want), "\n")
-	for i := 0; i < len(gl) || i < len(wl); i++ {
-		var g, w string
-		if i < len(gl) {
-			g = gl[i]
-		}
-		if i < len(wl) {
-			w = wl[i]
-		}
-		if g != w {
-			t.Fatalf("%s differs from the golden without the proven switch, first at line %d:\n got: %q\nwant: %q", name, i+1, g, w)
-		}
-	}
-}
 
 // goldenMisses are calls no mock answered, as the agent reports them.
 func goldenMisses() []models.UnmatchedCall {
@@ -87,26 +34,4 @@ func goldenReport() models.TestReport {
 		},
 		UnclaimedCalls: misses[1:],
 	}
-}
-
-func TestReportsAreUnchangedWithoutTheSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
-		ext := format.FileExtension()
-		t.Run(ext, func(t *testing.T) {
-			report := sanitizeReportForYAML(goldenReport())
-			got, err := yaml.MarshalGeneric(format, &report)
-			if err != nil {
-				t.Fatal(err)
-			}
-			checkSwitchOffGolden(t, "report."+ext, got)
-		})
-	}
-	// What the agent's /mockerrors answers, and keploy test reads: the calls
-	// as JSON.
-	got, err := json.Marshal(goldenMisses())
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkSwitchOffGolden(t, "unmatched_calls.json", got)
 }

@@ -5,15 +5,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -53,130 +50,9 @@ var nonCredentialPresenceFlakyHeaders = []string{
 	"Sentry-Trace",
 }
 
-func TestDefaultMode_MissingFlakyCredentialHeaderFailsPresenceCheck(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	lastRequestNoise.Store(nil)
-
-	for _, hdr := range credentialValueOnlyHeaders {
-		t.Run(hdr, func(t *testing.T) {
-			h := newHTTP()
-			opts := models.OutgoingOptions{}
-			noise := NewRequestNoise(zap.NewNop(), opts)
-
-			rec := recorded("mock-"+strings.ToLower(hdr), "/v1/orders", map[string]string{
-				"Content-Type": "application/json",
-				hdr:            "Bearer rec-token-12345",
-			}, `{"order":"1"}`)
-
-			// 1. Live request OMITS the credential/signature header: must MISS.
-			liveMissing := sent("/v1/orders", map[string]string{
-				"Content-Type": "application/json",
-			}, `{"order":"1"}`)
-			dbMissing := &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}
-			ok, stub, diag, err := h.match(context.Background(), liveMissing, dbMissing, noise.Header, noise.Body, noise.URL, true, false, false, true, true)
-			if err != nil {
-				t.Fatalf("match missing %s: %v", hdr, err)
-			}
-			if ok || stub != nil {
-				t.Fatalf("default mode matched mock when %s was absent from live request (stub=%v)", hdr, stub)
-			}
-
-			// Closest-mock mismatch report must surface header.<hdr> missing_in_live.
-			reqMissing, _ := http.NewRequest("POST", "http://api.example/v1/orders", strings.NewReader(`{"order":"1"}`))
-			reqMissing.Header.Set("Content-Type", "application/json")
-			reqMissing.Header.Set("Host", "api.example")
-			report := h.buildHTTPMismatchReport(context.Background(), reqMissing, []byte(`{"order":"1"}`), dbMissing, nil, noise.Header, noise.Body, diag)
-			if report == nil {
-				t.Fatalf("missing %s: expected mismatch report", hdr)
-			}
-			wantPath := "header." + hdr
-			if !slices.ContainsFunc(report.FieldDiffs, func(d models.MockFieldDiff) bool {
-				return strings.EqualFold(d.Path, wantPath) && d.Kind == models.DiffKindMissingInLive
-			}) {
-				t.Fatalf("missing %s: mismatch report FieldDiffs=%+v, want %s (%s)", hdr, report.FieldDiffs, wantPath, models.DiffKindMissingInLive)
-			}
-
-			// 2. Live request INCLUDES the header with a rotated value: must MATCH.
-			liveRotated := sent("/v1/orders", map[string]string{
-				"Content-Type": "application/json",
-				hdr:            "Bearer live-rotated-99999",
-			}, `{"order":"1"}`)
-			dbRotated := &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}
-			ok, stub, diag, err = h.match(context.Background(), liveRotated, dbRotated, noise.Header, noise.Body, noise.URL, true, false, false, true, true)
-			if err != nil {
-				t.Fatalf("match rotated %s: %v", hdr, err)
-			}
-			if !ok || stub == nil {
-				t.Fatalf("default mode failed to match when %s was present with rotated value (diag=%+v)", hdr, diag)
-			}
-		})
-	}
-}
-
-func TestDecodeHTTP_DefaultMode_AuthorizationPresenceRequiredAndValueIgnored(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	lastRequestNoise.Store(nil)
-	h := newHTTP()
-	opts := models.OutgoingOptions{}
-
-	recRaw := "POST /v1/orders HTTP/1.1\r\n" +
-		"Host: orders.local\r\n" +
-		"Content-Type: application/json\r\n" +
-		"Authorization: Bearer rec-secret-token\r\n" +
-		"X-Request-Id: rec-req-id\r\n" +
-		"Content-Length: 13\r\n\r\n" +
-		`{"order":"1"}`
-
-	t.Run("missing_authorization_returns_502", func(t *testing.T) {
-		m := recordedAs(t, h, "mock-auth", 1, recRaw, jsonAnswer(200, `{"ok":true}`), nil)
-		db := &learnDb{perTest: []*models.Mock{m}}
-		liveMissing := "POST /v1/orders HTTP/1.1\r\n" +
-			"Host: orders.local\r\n" +
-			"Content-Type: application/json\r\n" +
-			"Content-Length: 13\r\n\r\n" +
-			`{"order":"1"}`
-		if got := serveOne(t, h, db, opts, liveMissing); got != 502 {
-			t.Fatalf("decodeHTTP default mode with missing Authorization = %d, want 502", got)
-		}
-	})
-
-	t.Run("present_rotated_authorization_and_absent_x_request_id_returns_200", func(t *testing.T) {
-		m := recordedAs(t, h, "mock-auth", 1, recRaw, jsonAnswer(200, `{"ok":true}`), nil)
-		db := &learnDb{perTest: []*models.Mock{m}}
-		liveRotated := "POST /v1/orders HTTP/1.1\r\n" +
-			"Host: orders.local\r\n" +
-			"Content-Type: application/json\r\n" +
-			"Authorization: Bearer live-rotated-token\r\n" +
-			"Content-Length: 13\r\n\r\n" +
-			`{"order":"1"}`
-		if got := serveOne(t, h, db, opts, liveRotated); got != 200 {
-			t.Fatalf("decodeHTTP default mode with rotated Authorization (and absent X-Request-Id) = %d, want 200", got)
-		}
-	})
-
-	t.Run("explicit_user_header_noise_still_excuses_missing_authorization", func(t *testing.T) {
-		m := recordedAs(t, h, "mock-auth", 1, recRaw, jsonAnswer(200, `{"ok":true}`), nil)
-		db := &learnDb{perTest: []*models.Mock{m}}
-		userOpts := models.OutgoingOptions{
-			NoiseConfig: map[string]map[string][]string{
-				"header": {"authorization": {}},
-			},
-		}
-		liveMissing := "POST /v1/orders HTTP/1.1\r\n" +
-			"Host: orders.local\r\n" +
-			"Content-Type: application/json\r\n" +
-			"Content-Length: 13\r\n\r\n" +
-			`{"order":"1"}`
-		if got := serveOne(t, h, db, userOpts, liveMissing); got != 200 {
-			t.Fatalf("decodeHTTP with explicit user authorization noise = %d, want 200", got)
-		}
-	})
-}
-
 func TestAsyncMatchRequestShape_CredentialHeaderPresenceRequired(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			h := newHTTP()
 			lane := models.AsyncLane{Name: "poll"}
 
@@ -232,7 +108,6 @@ func TestAsyncMatchRequestShape_CredentialHeaderPresenceRequired(t *testing.T) {
 }
 
 func TestStrictMode_WebhookSignatureValueOnlyNotPresenceExcused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	lastRequestNoise.Store(nil)
 	h := newHTTP()
 	opts := models.OutgoingOptions{}
@@ -285,9 +160,8 @@ func TestStrictMode_WebhookSignatureValueOnlyNotPresenceExcused(t *testing.T) {
 }
 
 func TestNonCredentialFlakyHeaders_PreservePresenceExcusal(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	for _, proven := range []string{"1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			lastRequestNoise.Store(nil)
 			h := newHTTP()
 			opts := models.OutgoingOptions{}
@@ -338,50 +212,6 @@ func TestHeadersContainKeys_FlakyPresenceExcusedHeaderNoise_SplitsCredentialsFro
 	}
 }
 
-func TestBackgroundCall_DefaultMode_AuthorizationValueOnlyNotPresenceExcused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	lastRequestNoise.Store(nil)
-	h := newHTTP()
-	opts := models.OutgoingOptions{}
-	noise := NewRequestNoise(zap.NewNop(), opts)
-	ctx := withHeaderValueOnly(context.Background(), noise.HeaderValueOnly)
-
-	bgRec := recorded("worker-poll", "/v1/health", map[string]string{
-		"Content-Type":  "application/json",
-		"Authorization": "Bearer rec-worker-token",
-	}, "")
-	bgRec.Spec.HTTPReq.Method = "GET"
-	db := &bgTestDb{
-		mockMemDb: &mockMemDb{},
-		recs:      []models.BackgroundRecording{{Mock: bgRec}},
-	}
-
-	u, _ := url.Parse("/v1/health")
-	liveMissing := &req{
-		method: "GET",
-		url:    u,
-		header: http.Header{"Host": {"api.example"}, "Content-Type": {"application/json"}},
-	}
-	// Missing Authorization must NOT match background recording.
-	if ok, _, _ := h.backgroundCall(ctx, liveMissing, db, db, integrations.CallRound{}, false, noise.Header, noise.Body, noise.URL); ok {
-		t.Fatal("backgroundCall matched when Authorization was absent in default mode")
-	}
-
-	liveRotated := &req{
-		method: "GET",
-		url:    u,
-		header: http.Header{
-			"Host":          {"api.example"},
-			"Content-Type":  {"application/json"},
-			"Authorization": {"Bearer live-rotated-worker-token"},
-		},
-	}
-	// Present Authorization with rotated token MUST still match in default mode.
-	if ok, _, _ := h.backgroundCall(ctx, liveRotated, db, db, integrations.CallRound{}, false, noise.Header, noise.Body, noise.URL); !ok {
-		t.Fatal("backgroundCall rejected rotated Authorization when present on both sides in default mode")
-	}
-}
-
 func TestRepeatReadOf_WebhookSignaturePresencePreservedAndValueIgnored(t *testing.T) {
 	n := NewRepeatReadNoise(models.OutgoingOptions{})
 	m1 := repeatReadMock(func(m *models.Mock) {
@@ -407,77 +237,81 @@ func TestRepeatReadOf_WebhookSignaturePresencePreservedAndValueIgnored(t *testin
 }
 
 func TestNonNoiseHeaderMismatches_ValueOnlyIgnoresRotatedValueButCountsAbsence(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	noise := NewRequestNoise(zap.NewNop(), models.OutgoingOptions{})
 
 	rec := map[string]string{
-		"Content-Type":  "application/json",
-		"Authorization": "Bearer rec-tok",
+		"Content-Type":     "application/json",
+		"Stripe-Signature": "t=1,v1=rec-sig",
 	}
 	liveRotated := http.Header{
-		"Content-Type":  {"application/json"},
-		"Authorization": {"Bearer live-tok"},
+		"Content-Type":     {"application/json"},
+		"Stripe-Signature": {"t=2,v1=live-sig"},
 	}
 	liveMissing := http.Header{
 		"Content-Type": {"application/json"},
 	}
 
 	if got := nonNoiseHeaderMismatches(liveRotated, rec, noise.Header, noise.HeaderValueOnly); got != 0 {
-		t.Errorf("nonNoiseHeaderMismatches(rotated Authorization) = %d, want 0", got)
+		t.Errorf("nonNoiseHeaderMismatches(rotated Stripe-Signature) = %d, want 0", got)
 	}
 	if got := nonNoiseHeaderMismatches(liveMissing, rec, noise.Header, noise.HeaderValueOnly); got != 1 {
-		t.Errorf("nonNoiseHeaderMismatches(missing Authorization) = %d, want 1", got)
+		t.Errorf("nonNoiseHeaderMismatches(missing Stripe-Signature) = %d, want 1", got)
+	}
+
+	// Authorization is a CredentialHeader and is compared strictly by both presence and value.
+	recAuth := map[string]string{"Content-Type": "application/json", "Authorization": "Bearer rec-tok"}
+	liveAuthRotated := http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer live-tok"}}
+	if got := nonNoiseHeaderMismatches(liveAuthRotated, recAuth, noise.Header, noise.HeaderValueOnly); got != 1 {
+		t.Errorf("nonNoiseHeaderMismatches(rotated Authorization) = %d, want 1", got)
 	}
 }
 
 func TestShouldHoldOpenAtStopRearmFrom_ValueOnlyCredentialPresenceVsRotation(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	noise := NewRequestNoise(zap.NewNop(), models.OutgoingOptions{})
 
 	openRec := recorded("open-watch", "/v1/watch", map[string]string{
-		"Authorization": "Bearer open-tok",
+		"Stripe-Signature": "t=1,v1=open-sig",
 	}, "")
 	openRec.Spec.HTTPReq.Method = "GET"
 	openRec.Spec.Fault = &models.Fault{OpenAtStop: true}
 
-	ansSameAuth := recorded("ans-watch", "/v1/watch", map[string]string{
-		"Authorization": "Bearer ans-tok",
+	ansSameSig := recorded("ans-watch", "/v1/watch", map[string]string{
+		"Stripe-Signature": "t=1,v1=ans-sig",
 	}, "")
-	ansSameAuth.Spec.HTTPReq.Method = "GET"
+	ansSameSig.Spec.HTTPReq.Method = "GET"
 
-	ansNoAuth := recorded("ans-no-auth", "/v1/watch", map[string]string{}, "")
-	ansNoAuth.Spec.HTTPReq.Method = "GET"
+	ansNoSig := recorded("ans-no-sig", "/v1/watch", map[string]string{}, "")
+	ansNoSig.Spec.HTTPReq.Method = "GET"
 
 	u, _ := url.Parse("/v1/watch")
-	liveAuth := &req{
+	liveSig := &req{
 		method: "GET",
 		url:    u,
-		header: http.Header{"Host": {"api.example"}, "Authorization": {"Bearer live-tok"}},
+		header: http.Header{"Host": {"api.example"}, "Stripe-Signature": {"t=2,v1=live-sig"}},
 	}
 
-	// Both open and answered carry Authorization (only rotated values differ):
-	// open must NOT spuriously outrank answered on a rotated credential value.
-	if shouldHoldOpenAtStopRearmFrom(liveAuth, []*models.Mock{openRec, ansSameAuth}, noise.Header) {
-		t.Error("open-at-stop spuriously outranked answered mock on rotated Authorization value")
+	// Both open and answered carry Stripe-Signature (only rotated values differ):
+	// open must NOT spuriously outrank answered on a rotated signature value.
+	if shouldHoldOpenAtStopRearmFrom(liveSig, []*models.Mock{openRec, ansSameSig}, noise.Header) {
+		t.Error("open-at-stop spuriously outranked answered mock on rotated Stripe-Signature value")
 	}
 
-	// Open carries Authorization, answered omits it, and live carries Authorization:
+	// Open carries Stripe-Signature, answered omits it, and live carries Stripe-Signature:
 	// presence difference is real, so open MUST outrank answered.
-	if !shouldHoldOpenAtStopRearmFrom(liveAuth, []*models.Mock{openRec, ansNoAuth}, noise.Header) {
-		t.Error("open-at-stop failed to outrank answered mock when Authorization presence differed")
+	if !shouldHoldOpenAtStopRearmFrom(liveSig, []*models.Mock{openRec, ansNoSig}, noise.Header) {
+		t.Error("open-at-stop failed to outrank answered mock when Stripe-Signature presence differed")
 	}
 }
 
 func TestTryServeExpectContinueRefused_ValueOnlyHeaderWiring(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
-	t.Run("default_mode_rotated_authorization_does_not_let_earlier_accepted_preempt_refusal", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
+	t.Run("default_mode_rotated_signature_does_not_let_earlier_accepted_preempt_refusal", func(t *testing.T) {
 		lastRequestNoise.Store(nil)
 		h := newHTTP()
 
 		// Earlier accepted mock carries a DIFFERENT X-Key (1 real mismatch)
-		// and happens to carry the live Authorization value.
+		// and happens to carry the live Stripe-Signature value.
 		earlierAccepted := &models.Mock{
 			Name: "acc-earlier",
 			Kind: models.HTTP,
@@ -488,11 +322,11 @@ func TestTryServeExpectContinueRefused_ValueOnlyHeaderWiring(t *testing.T) {
 					ProtoMinor: 1,
 					URL:        "http://127.0.0.1:9104/upload",
 					Header: map[string]string{
-						"Host":           "127.0.0.1:9104",
-						"Content-Length": "13",
-						"Expect":         "100-continue",
-						"X-Key":          "k-other",
-						"Authorization":  "Bearer live-tok",
+						"Host":             "127.0.0.1:9104",
+						"Content-Length":   "13",
+						"Expect":           "100-continue",
+						"X-Key":            "k-other",
+						"Stripe-Signature": "t=2,v1=live-sig",
 					},
 					Body: `{"payload":1}`,
 				},
@@ -510,7 +344,7 @@ func TestTryServeExpectContinueRefused_ValueOnlyHeaderWiring(t *testing.T) {
 		}
 
 		// Later refused 413 mock matches X-Key exactly and carries a rotated
-		// Authorization value. Because Authorization is value-only, the refused
+		// Stripe-Signature value. Because Stripe-Signature is value-only, the refused
 		// mock has 0 mismatches vs earlierAccepted's 1 mismatch, so
 		// tryServeExpectContinueRefused MUST serve ref-later (413).
 		laterRefused := &models.Mock{
@@ -526,11 +360,11 @@ func TestTryServeExpectContinueRefused_ValueOnlyHeaderWiring(t *testing.T) {
 					ProtoMinor: 1,
 					URL:        "http://127.0.0.1:9104/upload",
 					Header: map[string]string{
-						"Host":           "127.0.0.1:9104",
-						"Content-Length": "13",
-						"Expect":         "100-continue",
-						"X-Key":          "k-want",
-						"Authorization":  "Bearer recorded-tok",
+						"Host":             "127.0.0.1:9104",
+						"Content-Length":   "13",
+						"Expect":           "100-continue",
+						"X-Key":            "k-want",
+						"Stripe-Signature": "t=1,v1=recorded-sig",
 					},
 				},
 				HTTPResp: &models.HTTPResp{
@@ -551,7 +385,7 @@ func TestTryServeExpectContinueRefused_ValueOnlyHeaderWiring(t *testing.T) {
 			"Content-Length: 13\r\n" +
 			"Expect: 100-continue\r\n" +
 			"X-Key: k-want\r\n" +
-			"Authorization: Bearer live-tok\r\n\r\n")
+			"Stripe-Signature: t=2,v1=live-sig\r\n\r\n")
 
 		db := &mockMemDb{
 			mocks:                  []*models.Mock{earlierAccepted, laterRefused},
@@ -592,7 +426,6 @@ func TestTryServeExpectContinueRefused_ValueOnlyHeaderWiring(t *testing.T) {
 	})
 
 	t.Run("proven_mode_rotated_webhook_signature_serves_refusal_and_absent_fails_closed", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		lastRequestNoise.Store(nil)
 		h := newHTTP()
 
@@ -741,7 +574,6 @@ func TestLearn_WebhookSignatureValueOnlyNotPresenceExcused(t *testing.T) {
 	})
 
 	t.Run("explicit_user_header_noise_and_pattern_guards_override_value_only", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		h := newHTTP()
 
 		// Full-ignore user noise excuses absent Stripe-Signature.
@@ -807,24 +639,12 @@ func TestExtraSignatureInLiveOnly_ProvenRefusesAndDefaultAllows(t *testing.T) {
 		`{"evt":"ok"}`
 
 	t.Run("proven_refuses_extra_signature_in_live_with_502", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		lastRequestNoise.Store(nil)
 		h := newHTTP()
 		m := recordedAs(t, h, "mock-stripe-extra-proven", 1, recRaw, jsonAnswer(200, `{"ok":true}`), nil)
 		db := &learnDb{perTest: []*models.Mock{m}}
 		if got := serveOne(t, h, db, models.OutgoingOptions{}, liveExtra); got != 502 {
-			t.Fatalf("KEPLOY_PROVEN=1 stripe-extra-live = %d, want 502", got)
-		}
-	})
-
-	t.Run("default_allows_extra_signature_in_live_with_200", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		lastRequestNoise.Store(nil)
-		h := newHTTP()
-		m := recordedAs(t, h, "mock-stripe-extra-default", 1, recRaw, jsonAnswer(200, `{"ok":true}`), nil)
-		db := &learnDb{perTest: []*models.Mock{m}}
-		if got := serveOne(t, h, db, models.OutgoingOptions{}, liveExtra); got != 200 {
-			t.Fatalf("KEPLOY_PROVEN=\"\" stripe-extra-live = %d, want 200", got)
+			t.Fatalf("proven mode stripe-extra-live = %d, want 502", got)
 		}
 	})
 }
@@ -837,7 +657,6 @@ func TestShopifyHmacHeader_ProtectedAndRedactedInStrictMismatchReport(t *testing
 		t.Fatal("mismatch.IsSensitiveKey(X-Shopify-Hmac-Sha256) = false, want true")
 	}
 
-	t.Setenv(provenswitch.Env, "1")
 	lastRequestNoise.Store(nil)
 	h := newHTTP()
 	noise := NewRequestNoise(zap.NewNop(), models.OutgoingOptions{})
@@ -885,7 +704,6 @@ func TestShopifyHmacHeader_ProtectedAndRedactedInStrictMismatchReport(t *testing
 }
 
 func TestVariableMatch_And_StrictFits_ValueOnlySignature(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	lastRequestNoise.Store(nil)
 	h := newHTTP()
 	noise := NewRequestNoise(zap.NewNop(), models.OutgoingOptions{})

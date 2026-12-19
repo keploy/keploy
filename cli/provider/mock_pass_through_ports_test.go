@@ -4,13 +4,11 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -71,20 +69,22 @@ func TestMockRecordPassThroughPortsLoadWithARulesConfig(t *testing.T) {
 	}
 }
 
-// keploy mock refuses at start, as record and test do, a bypassRule with a
-// host or a path on a mysqlPorts port, naming it and the port-only rule; a
-// port-only rule on that port is taken.
-func TestMockRecordRefusesAHostRuleOnAMysqlPort(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
+// keploy mock drops deprecated bypassRules from keploy.yml (mock.real replaces
+// them) while keeping its own --pass-through-ports flag for the app's port.
+func TestMockRecordDropsDeprecatedBypassRules(t *testing.T) {
 	original := NativeCommandSupported
 	t.Cleanup(func() { NativeCommandSupported = original })
 	RegisterNativeCommandSupport(func(string, string) bool { return true })
 	t.Cleanup(viper.Reset)
 	for _, tc := range []struct {
-		name, rule, refused string
+		name string
+		rule string
+		args []string
+		want []uint
 	}{
-		{"a host rule", "  - host: db.internal\n    port: 3307\n", `{host: "db.internal", path: "", port: 3307}`},
-		{"a port-only rule", "  - port: 3307\n", ""},
+		{"a host rule is dropped", "  - host: db.internal\n    port: 3307\n", nil, nil},
+		{"a port-only rule is dropped", "  - port: 3307\n", nil, nil},
+		{"flag reaches kernel ports", "  - port: 3307\n", []string{"--pass-through-ports", "8080"}, []uint{8080}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			viper.Reset()
@@ -95,24 +95,24 @@ func TestMockRecordRefusesAHostRuleOnAMysqlPort(t *testing.T) {
 				t.Fatal(err)
 			}
 			cmd, cfg, c := mockRecordCmd(t, dir)
-			if err := cmd.ParseFlags([]string{"-c", "python app.py", "-p", dir}); err != nil {
+			args := append([]string{"-c", "python app.py", "-p", dir}, tc.args...)
+			if err := cmd.ParseFlags(args); err != nil {
 				t.Fatal(err)
 			}
 			if err := c.PreProcessFlags(cmd); err != nil {
 				t.Fatalf("PreProcessFlags: %v", err)
 			}
-			err := c.ValidateFlags(context.Background(), cmd)
-			if tc.refused != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.refused) || !strings.Contains(err.Error(), "{port: N}") {
-					t.Fatalf("ValidateFlags = %v, want a refusal naming %s and the port-only rule", err, tc.refused)
+			if err := c.ValidateFlags(context.Background(), cmd); err != nil {
+				t.Fatalf("ValidateFlags = %v, want nil", err)
+			}
+			got := config.GetByPassPorts(cfg)
+			if len(got) != len(tc.want) {
+				t.Fatalf("the kernel's ports = %v, want %v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("the kernel's ports = %v, want %v", got, tc.want)
 				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("ValidateFlags = %v, want a port-only rule on a mysql port taken", err)
-			}
-			if got := config.GetByPassPorts(cfg); len(got) != 1 || got[0] != 3307 {
-				t.Fatalf("the kernel's ports = %v, want [3307]", got)
 			}
 		})
 	}

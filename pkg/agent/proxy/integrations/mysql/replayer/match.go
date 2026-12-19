@@ -20,6 +20,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	mysqlutils "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
+
 	// vitesslog must load before any vitess code logs: see that package.
 	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/vitesslog"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
@@ -2615,20 +2616,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		}
 		if chosenMock != nil {
 			if debugOn {
-				if scored := fallbacks.scorePick(); scored != chosenMock {
-					name := "<none>"
-					if scored != nil {
-						name = scored.Name
-					}
-					logger.Debug("COM_STMT_EXECUTE FIFO fallback selected next unconsumed mock in recorded order",
-						zap.String("mock_name", chosenMock.Name),
-						zap.Bool("in_window", inWindow),
-						zap.String("score_based_mock", name))
-				}
+				logger.Debug("COM_STMT_EXECUTE FIFO fallback selected next unconsumed mock in recorded order",
+					zap.String("mock_name", chosenMock.Name),
+					zap.Bool("in_window", inWindow))
 			}
 			matchedResp, matchedMock = chosenResp, chosenMock
-		} else if matchedMock = fallbacks.scorePick(); matchedMock != nil {
-			matchedResp = recordedResponse(matchedMock)
 		} else {
 			// A miss: its report reads the gate's diagnostics as the walk
 			// gave them.
@@ -2668,6 +2660,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			*opts.probed = matchedMock
 		}
 		return nil, false, nil, nil
+	}
+
+	var learnedDelta mysqlLearnedDelta
+	if matchedResp == nil && opts.probed == nil {
+		if lMock, lResp, delta := tryMySQLLearn(ctx, logger, mockDb, pool, req, decodeCtx, userBodyNoise, testsOwn); lMock != nil && lResp != nil {
+			matchedMock, matchedResp, learnedDelta = lMock, lResp, delta
+		}
 	}
 
 	if matchedResp == nil {
@@ -3092,7 +3091,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// (utility commands). The learn is carried out on fresh copies inside
 	// updateMock, never on the shared pooled mock.
 	var detectedNoise map[string][]string
-	if noiseEngine.DetectionEnabled() && gate.hasLiveBody() {
+	if len(learnedDelta.noise) > 0 {
+		detectedNoise = learnedDelta.noise
+	} else if noiseEngine.DetectionEnabled() && gate.hasLiveBody() {
 		if body, ok := gate.bodyFor(matchedMock); ok {
 			// The recording as strict compares it (strictGate.recordedBody),
 			// so what is learned is what a strict replay then excuses.
@@ -3118,7 +3119,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if len(mysqlWinKeys) > 0 {
 			_ = integrations.AdmitWindowMock(mockDb, matchedMock)
 		}
-		if okk := updateMock(ctx, logger, matchedMock, mockDb, detectedNoise); !okk {
+		if okk := updateMockWithLearned(ctx, logger, matchedMock, mockDb, detectedNoise, learnedDelta); !okk {
 			logger.Debug("failed to update the matched mock")
 			return nil, false, nil, &refusedConsume{mock: matchedMock}
 		}
@@ -4105,25 +4106,6 @@ func paramValueEqual(a, b interface{}, nc *util.NoiseChecker) bool {
 }
 
 // matching for utility commands
-func matchQuitPacket(_ context.Context, _ *zap.Logger, expected, actual mysql.PacketBundle) int {
-	matchCount := 0
-	// Match the type and return zero if the types are not equal
-	if expected.Header.Type != actual.Header.Type {
-		return 0
-	}
-	// Match the header
-	if matchHeader(*expected.Header.Header, *actual.Header.Header) {
-		matchCount += 2
-	}
-	expectedMessage, _ := expected.Message.(*mysql.QuitPacket)
-	actualMessage, _ := actual.Message.(*mysql.QuitPacket)
-	// Match the command for quit packet
-	if expectedMessage.Command == actualMessage.Command {
-		matchCount++
-	}
-	return matchCount
-}
-
 func matchInitDbPacket(_ context.Context, _ *zap.Logger, expected, actual mysql.PacketBundle) int {
 	matchCount := 0
 	// Match the type and return zero if the types are not equal
@@ -4254,6 +4236,10 @@ func matchResetConnectionPacket(_ context.Context, _ *zap.Logger, expected, actu
 // request (integrations.ServingIn), so a request aloft on another connection
 // that reads no recording leaves this one's serve in its order.
 func updateMock(ctx context.Context, logger *zap.Logger, matchedMock *models.Mock, mockDb integrations.MockMemDb, detectedNoise map[string][]string) bool {
+	return updateMockWithLearned(ctx, logger, matchedMock, mockDb, detectedNoise, mysqlLearnedDelta{})
+}
+
+func updateMockWithLearned(ctx context.Context, logger *zap.Logger, matchedMock *models.Mock, mockDb integrations.MockMemDb, detectedNoise map[string][]string, learned mysqlLearnedDelta) bool {
 	mockDb = integrations.ServingIn(ctx, mockDb)
 	updatedMock := *matchedMock
 	updatedMock.TestModeInfo.IsFiltered = false
@@ -4261,6 +4247,7 @@ func updateMock(ctx context.Context, logger *zap.Logger, matchedMock *models.Moc
 	if len(detectedNoise) > 0 {
 		updatedMock.Spec.ReqBodyNoise = schemanoise.MergeLearned(updatedMock.Spec.ReqBodyNoise, detectedNoise)
 	}
+	applyMySQLLearnedDelta(&updatedMock.Spec, learned)
 
 	lifetime := updatedMock.TestModeInfo.Lifetime
 	rawConfig := false
@@ -4286,6 +4273,7 @@ func updateMock(ctx context.Context, logger *zap.Logger, matchedMock *models.Moc
 		if len(detectedNoise) > 0 {
 			used.Spec.ReqBodyNoise = schemanoise.MergeLearned(used.Spec.ReqBodyNoise, detectedNoise)
 		}
+		applyMySQLLearnedDelta(&used.Spec, learned)
 		return mockDb.MarkMockAsUsed(used)
 	}
 
@@ -4314,6 +4302,7 @@ func updateMock(ctx context.Context, logger *zap.Logger, matchedMock *models.Moc
 	if len(detectedNoise) > 0 {
 		deleteMock.Spec.ReqBodyNoise = schemanoise.MergeLearned(deleteMock.Spec.ReqBodyNoise, detectedNoise)
 	}
+	applyMySQLLearnedDelta(&deleteMock.Spec, learned)
 	// Once taken out it is in no later read of the pool: a miss of the
 	// test redacts what it redacted all the same (answeredPlaces). It is
 	// noted before it is taken out, so a miss whose pool read no longer

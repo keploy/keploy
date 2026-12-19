@@ -168,7 +168,8 @@ func TestReportFormatFlagHelpListsJSON(t *testing.T) {
 	}
 }
 
-// The dependency-assertion knob must exist, default to false, and say so.
+// --assert-dependencies was removed in the proven-default flip (dependency
+// assertions are always on). Passing it must be refused as an unknown flag.
 func TestAssertDependenciesFlag(t *testing.T) {
 	cfg := config.New()
 	c := NewCmdConfigurator(zap.NewNop(), cfg)
@@ -176,46 +177,10 @@ func TestAssertDependenciesFlag(t *testing.T) {
 	if err := c.AddFlags(cmd); err != nil {
 		t.Fatalf("AddFlags: %v", err)
 	}
-
-	flag := cmd.Flags().Lookup("assert-dependencies")
-	if flag == nil {
-		t.Fatal("assert-dependencies flag is not registered on `keploy test`")
+	if flag := cmd.Flags().Lookup("assert-dependencies"); flag != nil {
+		t.Fatal("assert-dependencies flag must not be registered on `keploy test` after the proven-default flip")
 	}
-	if flag.DefValue != "false" {
-		t.Errorf("assert-dependencies default = %q, want \"false\" (backward compatibility)", flag.DefValue)
-	}
-	// The default is the whole point of the flag's contract; the help text has
-	// to state it, and has to distinguish itself from --strict-failure.
-	//
-	// The eligibility caveat is pinned for a product reason, not a cosmetic
-	// one: under default settings NO tag value makes an HTTP / Postgres /
-	// MySQL / Generic mock per-test tier (DeriveLifetime's kind fallback and
-	// its lax-mode promotion between them cover every tag), so for the majority
-	// of recordings this flag cannot fail anything and every test reports
-	// dependencies_checked=false. A user who turns it on in CI expecting a gate
-	// and is never told that is the support thread this line exists to prevent.
-	for _, want := range []string{
-		"Default false",
-		"--strict-failure",
-		"per-test-tier",
-		"dependencies_checked=false",
-		"NOT CHECKED",
-	} {
-		if !strings.Contains(flag.Usage, want) {
-			t.Errorf("help text %q does not mention %q", flag.Usage, want)
-		}
-	}
-	// ...and it must stay readable at a terminal. cobra does not wrap flag
-	// usage, so an unbounded string pushes every later flag off screen. This
-	// grew to 2087 characters once, which rendered as one line in a 94-line
-	// help output. The cap is a budget, not a style rule: the full contract
-	// lives in the config.Test.AssertDependencies doc comment and in the
-	// runtime WARN, both of which a user reaches when it matters.
-	if len(flag.Usage) > 1000 {
-		t.Errorf("assert-dependencies help is %d characters; keep it under 1000 and put the "+
-			"reasoning in the config doc comment instead", len(flag.Usage))
-	}
-	if cfg.Test.AssertDependencies {
-		t.Error("config default for Test.AssertDependencies must be false")
+	if err := cmd.ParseFlags([]string{"--assert-dependencies"}); err == nil || !strings.Contains(err.Error(), "unknown flag") {
+		t.Fatalf("ParseFlags(--assert-dependencies) = %v; want unknown flag error", err)
 	}
 }

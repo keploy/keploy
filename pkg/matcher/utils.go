@@ -29,7 +29,6 @@ import (
 	"github.com/olekukonko/tablewriter/tw"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/textcut"
 	"go.uber.org/zap"
@@ -260,7 +259,7 @@ func (ni noiseIndex) lookup(keyLower string, idKeys bool) (regs []*regexp.Regexp
 			}
 			continue
 		}
-		if e.typeStrict && provenswitch.On() {
+		if e.typeStrict {
 			// Under the proven switch a learned entry names exactly the field
 			// that drifted and its subtree (the learn step writes it so,
 			// package matcher/learn). As a substring it would also excuse a

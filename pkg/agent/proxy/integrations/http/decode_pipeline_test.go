@@ -20,7 +20,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/async"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -278,7 +277,6 @@ func keepAlivePaths(depAddr string, depPort uint) []keepAlivePath {
 			dst:    &models.ConditionalDstCfg{Addr: "127.0.0.1:9999", Port: 9999},
 			opts:   models.OutgoingOptions{PassThroughPorts: []models.PassThroughRule{{Port: 9999, Mode: models.PassThroughSkip}}},
 			setup: func(t *testing.T, _ *HTTP) {
-				t.Setenv(provenswitch.Env, "1") // the switch reads the user's rules
 			},
 		},
 		{

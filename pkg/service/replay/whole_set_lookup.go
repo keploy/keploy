@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // runFailedReason is the stop reason when every test set ran to completion
@@ -326,54 +325,6 @@ func (idx *wholeSetMockIndex) extraRepeatedPollHint(c models.UnmatchedCall) stri
 	return idx.repeatedPollHint(c)
 }
 
-// literalSessionCallPathPrefix returns a literal segment-boundary pathPrefix
-// suitable for models.SessionCallRule (which compares PathPrefix literally and
-// never treats "{}" as a wildcard): it keeps leading literal segments of
-// cleanPath up to the first redacted or variable/ID-like segment (as
-// models.PathShape identifies them). When a variable segment is encountered
-// after at least one literal segment, the returned prefix ends with "/" so
-// SessionCallRule covers every path under it. When cleanPath is empty, "/", or
-// its first segment is variable/redacted, isRootOnly is true so callers never
-// emit pathPrefix: "/".
-func literalSessionCallPathPrefix(cleanPath string) (prefix string, isRootOnly bool) {
-	if cleanPath == "" || cleanPath == "/" {
-		return "", true
-	}
-	shape := models.PathShape(cleanPath)
-	if shape == "" || shape == "/" {
-		return "", true
-	}
-	rawSegs := strings.Split(cleanPath, "/")
-	shapeSegs := strings.Split(shape, "/")
-	kept := make([]string, 0, len(rawSegs))
-	cut := false
-	for i := 0; i < len(rawSegs) && i < len(shapeSegs); i++ {
-		seg := rawSegs[i]
-		if i == 0 {
-			kept = append(kept, seg)
-			continue
-		}
-		if seg != shapeSegs[i] ||
-			strings.ContainsAny(seg, "{}<>") ||
-			strings.Contains(strings.ToLower(seg), "redacted") {
-			cut = true
-			break
-		}
-		kept = append(kept, seg)
-	}
-	if len(kept) <= 1 {
-		return "", true
-	}
-	joined := strings.Join(kept, "/")
-	if strings.Trim(joined, "/") == "" {
-		return "", true
-	}
-	if cut && !strings.HasSuffix(joined, "/") {
-		joined += "/"
-	}
-	return joined, false
-}
-
 // repeatedPollNextStep formats redaction-safe guidance pointing to the
 // Recordings page 'Mark as worker mock' action and (when KEPLOY_PROVEN is off)
 // a literal pathPrefix under sessionCalls in keploy.yaml (query stripped, root
@@ -416,42 +367,17 @@ func repeatedPollUIOnlyHint(c models.UnmatchedCall) string {
 }
 
 func repeatedPollNextStepFor(c models.UnmatchedCall, includeUI bool) string {
-	callLabel, method, host, cleanPath, ok := callHintLabel(c)
+	callLabel, _, _, _, ok := callHintLabel(c)
 	if !ok {
 		return ""
 	}
 
-	if provenswitch.On() {
-		if includeUI {
-			return fmt.Sprintf("If %s is a repeated background poll or shared call recorded per-test, %s; otherwise re-record with 'keploy record' so this test captures every call it makes.",
-				callLabel, workerMockUIAction)
-		}
-		return fmt.Sprintf("If %s is a repeated background poll or shared call recorded per-test, re-record with 'keploy record' so this test captures every call it makes.",
-			callLabel)
-	}
-
-	prefix, isRootOnly := literalSessionCallPathPrefix(cleanPath)
-	if isRootOnly {
-		if includeUI {
-			return fmt.Sprintf("If %s is a repeated background poll or shared call, %s, or configure a specific pathPrefix under sessionCalls in keploy.yaml (do not use \"/\" as a prefix).",
-				callLabel, workerMockUIAction)
-		}
-		return fmt.Sprintf("If %s is a repeated background poll or shared call, configure a specific pathPrefix under sessionCalls in keploy.yaml (do not use \"/\" as a prefix).",
-			callLabel)
-	}
-
-	var sessionClause string
-	if host != "" {
-		sessionClause = fmt.Sprintf("declare it under sessionCalls in keploy.yaml (sessionCalls: [{host: %q, method: %q, pathPrefix: %q}])", host, method, prefix)
-	} else {
-		sessionClause = fmt.Sprintf("declare it under sessionCalls in keploy.yaml (method: %q, pathPrefix: %q)", method, prefix)
-	}
 	if includeUI {
-		return fmt.Sprintf("If %s is a repeated background poll or shared call recorded per-test, %s, or %s.",
-			callLabel, workerMockUIAction, sessionClause)
+		return fmt.Sprintf("If %s is a repeated background poll or shared call recorded per-test, %s; otherwise re-record with 'keploy record' so this test captures every call it makes.",
+			callLabel, workerMockUIAction)
 	}
-	return fmt.Sprintf("If %s is a repeated background poll or shared call recorded per-test, %s.",
-		callLabel, sessionClause)
+	return fmt.Sprintf("If %s is a repeated background poll or shared call recorded per-test, re-record with 'keploy record' so this test captures every call it makes.",
+		callLabel)
 }
 
 func (idx *wholeSetMockIndex) repeatedPollHint(c models.UnmatchedCall) string {

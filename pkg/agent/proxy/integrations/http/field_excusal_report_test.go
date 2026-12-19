@@ -159,7 +159,7 @@ func TestHTTP_NonHeaderFieldExcusalReporting_BothModes(t *testing.T) {
 		"hint-rec-empty-33",
 	}
 
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		mode := "proven_off"
 		if proven {
 			mode = "proven_on"

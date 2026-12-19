@@ -1,0 +1,392 @@
+package replay
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+type markerMappingDB struct {
+	*shMappingDB
+	markedSet     string
+	markedFeature string
+	markCalls     int
+}
+
+func (m *markerMappingDB) MarkRecordedWith(_ context.Context, testSetID, feature string) error {
+	m.markCalls++
+	m.markedSet = testSetID
+	m.markedFeature = feature
+	return nil
+}
+
+func TestMaybeMigrateLegacyTestSet_InvokesHookForUnmarkedOnly(t *testing.T) {
+	var called []string
+	unreg := RegisterLegacyMigrationHook(func(_ context.Context, testSetID string) error {
+		called = append(called, testSetID)
+		return nil
+	})
+	defer unreg()
+
+	t.Run("unmarked_triggers_hook_once", func(t *testing.T) {
+		called = nil
+		db := &shMappingDB{prMappingDB: &prMappingDB{}, mapping: &models.Mapping{}}
+		r := &Replayer{logger: zap.NewNop(), config: config.New(), mappingDB: db}
+		r.maybeMigrateLegacyTestSet(context.Background(), "test-set-0", "run-1", false)
+		r.maybeMigrateLegacyTestSet(context.Background(), "test-set-0", "run-1", false)
+		if len(called) != 1 || called[0] != "test-set-0" {
+			t.Fatalf("called = %v, want [test-set-0] once", called)
+		}
+	})
+
+	t.Run("marked_skips_hook", func(t *testing.T) {
+		called = nil
+		db := &shMappingDB{prMappingDB: &prMappingDB{}, mapping: &models.Mapping{
+			RecordedWith: []string{models.RecordedWithS12Routing},
+		}}
+		r := &Replayer{logger: zap.NewNop(), config: config.New(), mappingDB: db}
+		r.maybeMigrateLegacyTestSet(context.Background(), "test-set-1", "run-1", false)
+		if len(called) != 0 {
+			t.Fatalf("marked set must not invoke migration hook, got %v", called)
+		}
+	})
+
+	t.Run("already_learning_skips_hook", func(t *testing.T) {
+		called = nil
+		cfg := config.New()
+		cfg.Test.Learn = true
+		db := &shMappingDB{prMappingDB: &prMappingDB{}, mapping: &models.Mapping{}}
+		r := &Replayer{logger: zap.NewNop(), config: cfg, mappingDB: db}
+		r.maybeMigrateLegacyTestSet(context.Background(), "test-set-2", "run-1", false)
+		if len(called) != 0 {
+			t.Fatalf("learn round must not invoke migration hook, got %v", called)
+		}
+	})
+
+	t.Run("auto_replay_skips_nested_migration", func(t *testing.T) {
+		called = nil
+		cfg := config.New()
+		cfg.Test.AutoReplay = true
+		db := &shMappingDB{prMappingDB: &prMappingDB{}, mapping: &models.Mapping{}}
+		r := &Replayer{logger: zap.NewNop(), config: cfg, mappingDB: db}
+		r.maybeMigrateLegacyTestSet(context.Background(), "test-set-3", "run-1", false)
+		if len(called) != 0 {
+			t.Fatalf("auto-replay orchestrates its own migration and must not trigger nested OSS migration, got %v", called)
+		}
+	})
+
+	t.Run("nil_mapping_skips_migration", func(t *testing.T) {
+		called = nil
+		db := &shMappingDB{prMappingDB: &prMappingDB{}, mapping: nil}
+		r := &Replayer{logger: zap.NewNop(), config: config.New(), mappingDB: db}
+		r.maybeMigrateLegacyTestSet(context.Background(), "test-set-4", "run-1", false)
+		if len(called) != 0 {
+			t.Fatalf("missing mappings.yaml must not trigger nested migration, got %v", called)
+		}
+	})
+
+	t.Run("nil_mapping_with_on_disk_mocks_migrates_when_instrumented", func(t *testing.T) {
+		keployDir := t.TempDir()
+		setDir := filepath.Join(keployDir, "test-set-5")
+		if err := os.MkdirAll(setDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(setDir, "mocks.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: Http\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.New()
+		cfg.Path = keployDir
+		db := &shMappingDB{prMappingDB: &prMappingDB{}, mapping: nil}
+
+		// Failing hook must NOT write .proven-migrated marker.
+		failCalled := 0
+		unregFail := RegisterLegacyMigrationHook(func(_ context.Context, _ string) error {
+			failCalled++
+			return os.ErrPermission
+		})
+		rFail := &Replayer{logger: zap.NewNop(), config: cfg, mappingDB: db, instrument: true}
+		rFail.maybeMigrateLegacyTestSet(context.Background(), "test-set-5", "run-0", false)
+		unregFail()
+		if failCalled != 1 {
+			t.Fatalf("failing hook calls = %d, want 1", failCalled)
+		}
+		if hasLegacyMigrationMarker(keployDir, "test-set-5") {
+			t.Fatal("failing hook must not write .proven-migrated marker")
+		}
+
+		// Succeeding hook on a still-mappingless set writes .proven-migrated.
+		called = nil
+		unregOK := RegisterLegacyMigrationHook(func(_ context.Context, testSetID string) error {
+			called = append(called, testSetID)
+			return nil
+		})
+		defer unregOK()
+		r1 := &Replayer{logger: zap.NewNop(), config: cfg, mappingDB: db, instrument: true}
+		r1.maybeMigrateLegacyTestSet(context.Background(), "test-set-5", "run-1", false)
+		if len(called) != 1 || called[0] != "test-set-5" {
+			t.Fatalf("instrumented on-disk set without mappings.yaml must trigger migration once, got %v", called)
+		}
+		if !hasLegacyMigrationMarker(keployDir, "test-set-5") {
+			t.Fatal("succeeding hook on mappingless set must write .proven-migrated marker")
+		}
+
+		// Second Replayer process sees the marker and never re-invokes hook.
+		r2 := &Replayer{logger: zap.NewNop(), config: cfg, mappingDB: db, instrument: true}
+		r2.maybeMigrateLegacyTestSet(context.Background(), "test-set-5", "run-2", false)
+		if len(called) != 1 {
+			t.Fatalf("second Replayer process re-invoked migration hook: got %v, want 1 call total", called)
+		}
+	})
+}
+
+func TestMaybeMigrateLegacyTestSet_StampingGatedOnCleanLearnStatus(t *testing.T) {
+	cases := []struct {
+		name           string
+		status         models.TestSetStatus
+		learnErr       error
+		setInternalErr error
+		wantStamped    bool
+	}{
+		{name: "passed_stamps", status: models.TestSetStatusPassed, wantStamped: true},
+		{name: "failed_stamps", status: models.TestSetStatusFailed, wantStamped: true},
+		{name: "app_halted_does_not_stamp", status: models.TestSetStatusAppHalted, wantStamped: false},
+		{name: "fault_user_app_does_not_stamp", status: models.TestSetStatusFaultUserApp, wantStamped: false},
+		{name: "internal_err_status_does_not_stamp", status: models.TestSetStatusInternalErr, wantStamped: false},
+		{name: "user_abort_does_not_stamp", status: models.TestSetStatusUserAbort, wantStamped: false},
+		{name: "ignored_does_not_stamp", status: models.TestSetStatusIgnored, wantStamped: false},
+		{name: "learn_err_does_not_stamp", status: models.TestSetStatusPassed, learnErr: errors.New("boom"), wantStamped: false},
+		{name: "set_internal_err_does_not_stamp", status: models.TestSetStatusPassed, setInternalErr: errors.New("internal"), wantStamped: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &markerMappingDB{
+				shMappingDB: &shMappingDB{
+					prMappingDB: &prMappingDB{},
+					mapping:     &models.Mapping{TestSetID: "test-set-0"},
+				},
+			}
+			r := &Replayer{
+				logger:    zap.NewNop(),
+				config:    config.New(),
+				mappingDB: db,
+			}
+			r.legacyLearnRunner = func(_ context.Context, _, _ string, _ bool) (models.TestSetStatus, error) {
+				r.setInternalErr = tc.setInternalErr
+				return tc.status, tc.learnErr
+			}
+
+			r.maybeMigrateLegacyTestSet(context.Background(), "test-set-0", "test-run-0", false)
+
+			if tc.wantStamped {
+				if db.markCalls != 1 || db.markedSet != "test-set-0" || db.markedFeature != models.RecordedWithS12Routing {
+					t.Fatalf("MarkRecordedWith = (%d, %q, %q), want (1, %q, %q)", db.markCalls, db.markedSet, db.markedFeature, "test-set-0", models.RecordedWithS12Routing)
+				}
+				if db.insertCalls() != 0 {
+					t.Fatalf("expected MarkRecordedWith to avoid Insert fallback, got %d Insert calls", db.insertCalls())
+				}
+			} else {
+				if db.markCalls != 0 || db.insertCalls() != 0 {
+					t.Fatalf("non-clean learn pass must not stamp RecordedWith: markCalls=%d insertCalls=%d", db.markCalls, db.insertCalls())
+				}
+			}
+			if r.setInternalErr != nil {
+				t.Fatalf("r.setInternalErr leaked after migration: %v", r.setInternalErr)
+			}
+		})
+	}
+
+	t.Run("insert_fallback_when_mark_recorded_with_unavailable", func(t *testing.T) {
+		db := &shMappingDB{
+			prMappingDB: &prMappingDB{},
+			mapping:     &models.Mapping{},
+		}
+		r := &Replayer{
+			logger:    zap.NewNop(),
+			config:    config.New(),
+			mappingDB: db,
+		}
+		r.legacyLearnRunner = func(_ context.Context, _, _ string, _ bool) (models.TestSetStatus, error) {
+			return models.TestSetStatusPassed, nil
+		}
+		r.maybeMigrateLegacyTestSet(context.Background(), "test-set-fallback", "test-run-0", false)
+		if db.insertCalls() != 1 || db.last == nil || !slices.Contains(db.last.RecordedWith, models.RecordedWithS12Routing) {
+			t.Fatalf("Insert fallback did not stamp RecordedWith: inserts=%d last=%+v", db.insertCalls(), db.last)
+		}
+	})
+}
+
+func TestMaybeMigrateLegacyTestSet_PreservesFinalAttemptAndResetsState(t *testing.T) {
+	keployDir := t.TempDir()
+	cfg := config.New()
+	cfg.Path = keployDir
+
+	repDB := &prReportDB{}
+	db := &markerMappingDB{
+		shMappingDB: &shMappingDB{
+			prMappingDB: &prMappingDB{},
+			mapping:     &models.Mapping{TestSetID: "test-set-0"},
+		},
+	}
+
+	r := &Replayer{
+		logger:            zap.NewNop(),
+		config:            cfg,
+		mappingDB:         db,
+		reportDB:          repDB,
+		finalAttempt:      true,
+		totalTests:        2,
+		totalTestPassed:   2,
+		consumedMockNames: map[string]struct{}{"mock-prior": {}},
+	}
+
+	var observedFinalAttempt bool
+	var observedLearn, observedPool bool
+	var observedRunID string
+
+	r.legacyLearnRunner = func(ctx context.Context, testSetID, testRunID string, _ bool) (models.TestSetStatus, error) {
+		observedFinalAttempt = r.finalAttempt
+		observedLearn = r.config.Test.Learn
+		observedPool = r.config.Test.LearnPool
+		observedRunID = testRunID
+
+		// Simulate state mutated during RunTestSet, including an on-disk
+		// ephemeral report directory and in-memory test results.
+		r.exact = &exactPlan{}
+		r.setEnd = &models.SetEnd{Status: models.TestSetStatusPassed}
+		r.setEndCalls = []models.UnmatchedCall{{Protocol: "HTTP"}}
+		r.setEndAnswers = []models.UnmatchedCall{{Protocol: "HTTP"}}
+		r.setAppExit = models.AppError{AppErrorType: models.ErrAppStopped}
+		r.consumedMockNames["mock-learn-only"] = struct{}{}
+		r.totalTests += 5
+		r.totalTestPassed += 5
+		_ = repDB.InsertTestCaseResult(ctx, testRunID, testSetID, &models.TestResult{TestCaseID: "test-1"})
+		ephemeralDir := filepath.Join(keployDir, "reports", testRunID)
+		if err := os.MkdirAll(ephemeralDir, 0o755); err != nil {
+			t.Fatalf("mkdir ephemeral report dir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ephemeralDir, "test-set-0-report.yaml"), []byte("status: PASSED\n"), 0o644); err != nil {
+			t.Fatalf("write ephemeral report: %v", err)
+		}
+		return models.TestSetStatusPassed, nil
+	}
+
+	r.maybeMigrateLegacyTestSet(context.Background(), "test-set-0", "test-run-0", true)
+
+	if observedFinalAttempt {
+		t.Fatal("r.finalAttempt must be false during the learn pass so --keep-app-alive does not stop the app prematurely")
+	}
+	if !r.finalAttempt {
+		t.Fatal("r.finalAttempt must be restored to true after the learn pass")
+	}
+	if !observedLearn || !observedPool {
+		t.Fatalf("learn flags during learn pass = (%v, %v), want (true, true)", observedLearn, observedPool)
+	}
+	if r.config.Test.Learn || r.config.Test.LearnPool || r.config.Test.LearnsNoise || r.config.Test.SkipCoverage || r.config.Test.DisableLineCoverage {
+		t.Fatalf("learn/coverage flags after learn pass = (learn=%v, pool=%v, learnsNoise=%v, skipCov=%v, disableLineCov=%v), want all false",
+			r.config.Test.Learn, r.config.Test.LearnPool, r.config.Test.LearnsNoise, r.config.Test.SkipCoverage, r.config.Test.DisableLineCoverage)
+	}
+	if observedRunID != "test-run-0-migrate-learn" {
+		t.Fatalf("learn pass run ID = %q, want %q", observedRunID, "test-run-0-migrate-learn")
+	}
+	if r.exact != nil || r.setEnd != nil || len(r.setEndCalls) != 0 || len(r.setEndAnswers) != 0 || r.setAppExit != (models.AppError{}) || r.setInternalErr != nil {
+		t.Fatalf("per-set mutable state not reset after migration: exact=%v setEnd=%v setAppExit=%+v setInternalErr=%v", r.exact, r.setEnd, r.setAppExit, r.setInternalErr)
+	}
+	if _, leaked := r.consumedMockNames["mock-learn-only"]; leaked {
+		t.Fatalf("learn-pass consumed mock leaked into r.consumedMockNames: %+v", r.consumedMockNames)
+	}
+	if _, kept := r.consumedMockNames["mock-prior"]; !kept {
+		t.Fatalf("prior consumed mock lost from r.consumedMockNames: %+v", r.consumedMockNames)
+	}
+	if r.totalTests != 2 || r.totalTestPassed != 2 {
+		t.Fatalf("totals after migration = (%d, %d), want (2, 2)", r.totalTests, r.totalTestPassed)
+	}
+	if _, err := os.Stat(filepath.Join(keployDir, "reports", observedRunID)); !os.IsNotExist(err) {
+		t.Fatalf("ephemeral migration report dir should be removed, stat err = %v", err)
+	}
+	if res, _ := repDB.GetTestCaseResults(context.Background(), observedRunID, "test-set-0"); len(res) != 0 {
+		t.Fatalf("in-memory learn-pass test results should be cleared, got %d", len(res))
+	}
+}
+
+func TestMaybeMigrateLegacyTestSet_MappinglessMigratesAtMostOnceAcrossProcesses(t *testing.T) {
+	keployDir := t.TempDir()
+	setDir := filepath.Join(keployDir, "test-set-0")
+	if err := os.MkdirAll(setDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(setDir, "mocks.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: Http\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Failed/aborted learn pass must NOT write the migration marker.
+	cfg0 := config.New()
+	cfg0.Path = keployDir
+	r0 := &Replayer{
+		logger:     zap.NewNop(),
+		config:     cfg0,
+		mappingDB:  &shMappingDB{prMappingDB: &prMappingDB{}, mapping: nil},
+		instrument: true,
+	}
+	r0Calls := 0
+	r0.legacyLearnRunner = func(context.Context, string, string, bool) (models.TestSetStatus, error) {
+		r0Calls++
+		return models.TestSetStatusAppHalted, nil
+	}
+	r0.maybeMigrateLegacyTestSet(context.Background(), "test-set-0", "run-0", false)
+	if r0Calls != 1 {
+		t.Fatalf("r0 learn calls = %d, want 1", r0Calls)
+	}
+	if hasLegacyMigrationMarker(keployDir, "test-set-0") {
+		t.Fatal("failed learn pass must not write .proven-migrated marker")
+	}
+
+	// Clean learn pass on Replayer 1 runs once and writes the durable marker.
+	cfg1 := config.New()
+	cfg1.Path = keployDir
+	r1 := &Replayer{
+		logger:     zap.NewNop(),
+		config:     cfg1,
+		mappingDB:  &shMappingDB{prMappingDB: &prMappingDB{}, mapping: nil},
+		instrument: true,
+	}
+	r1Calls := 0
+	r1.legacyLearnRunner = func(context.Context, string, string, bool) (models.TestSetStatus, error) {
+		r1Calls++
+		return models.TestSetStatusPassed, nil
+	}
+	r1.maybeMigrateLegacyTestSet(context.Background(), "test-set-0", "run-1", false)
+	if r1Calls != 1 {
+		t.Fatalf("r1 learn calls = %d, want 1", r1Calls)
+	}
+	if !hasLegacyMigrationMarker(keployDir, "test-set-0") {
+		t.Fatal("clean learn pass must write .proven-migrated marker for mappingless set")
+	}
+
+	// Subsequent process (brand-new Replayer 2) sees the durable marker and
+	// never re-runs Learn mode.
+	cfg2 := config.New()
+	cfg2.Path = keployDir
+	r2 := &Replayer{
+		logger:     zap.NewNop(),
+		config:     cfg2,
+		mappingDB:  &shMappingDB{prMappingDB: &prMappingDB{}, mapping: nil},
+		instrument: true,
+	}
+	r2Calls := 0
+	r2.legacyLearnRunner = func(context.Context, string, string, bool) (models.TestSetStatus, error) {
+		r2Calls++
+		return models.TestSetStatusPassed, nil
+	}
+	r2.maybeMigrateLegacyTestSet(context.Background(), "test-set-0", "run-2", false)
+	if r2Calls != 0 {
+		t.Fatalf("second Replayer process re-ran learn migration (%d calls), want 0", r2Calls)
+	}
+}

@@ -342,14 +342,12 @@ func TestWindowsServeTreeListenerRoutesChildAppToLiveHandler(t *testing.T) {
 	self := os.Getpid()
 	addr := fmt.Sprintf("127.0.0.1:%d", h.port)
 
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		t.Run("proven="+strconv.FormatBool(proven), func(t *testing.T) {
 			recorded.forget()
 			t.Cleanup(recorded.forget)
 			if proven {
-				t.Setenv("KEPLOY_PROVEN", "1")
 			} else {
-				t.Setenv("KEPLOY_PROVEN", "")
 			}
 			var liveCalls atomic.Int64
 			p := &Proxy{
@@ -412,7 +410,6 @@ func TestWindowsServeTreeListenerRoutesChildAppToLiveHandler(t *testing.T) {
 	t.Run("unnamed_caller_warns_and_counts", func(t *testing.T) {
 		recorded.forget()
 		t.Cleanup(recorded.forget)
-		t.Setenv("KEPLOY_PROVEN", "1")
 		core, logs := observer.New(zapcore.WarnLevel)
 		var liveCalls atomic.Int64
 		p := &Proxy{
@@ -472,7 +469,6 @@ func TestWindowsServeTreeListenerRoutesChildAppToLiveHandler(t *testing.T) {
 	t.Run("outside_tree_listener_stays_on_mock_path", func(t *testing.T) {
 		recorded.forget()
 		t.Cleanup(recorded.forget)
-		t.Setenv("KEPLOY_PROVEN", "1")
 		ln, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)

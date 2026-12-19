@@ -518,6 +518,7 @@ func TestStatefulCursor_ADifferentCallConsumesTheRecordingItTakes(t *testing.T) 
 		m := counterMock(name, at)
 		m.Spec.HTTPReq = &models.HTTPReq{Method: "POST", URL: "http://api/events", ProtoMajor: 1, ProtoMinor: 1,
 			Header: map[string]string{"Content-Type": "application/json"}, Body: `{"id":"` + id + `"}`}
+		m.Spec.ReqBodyNoise = map[string][]string{"body.id": {}}
 		m.Spec.Metadata = map[string]string{"type": "HTTP_CLIENT", models.MetadataLifetimeKey: models.MetadataLifetimePerTest}
 		m.TestModeInfo = models.TestModeInfo{}
 		m.DeriveLifetime()
@@ -580,6 +581,17 @@ func searchMock(name, body string, at time.Time, stated bool) *models.Mock {
 	return m
 }
 
+func noisySearchMock(name, body string, at time.Time, stated bool, fields ...string) *models.Mock {
+	m := searchMock(name, body, at, stated)
+	if len(fields) > 0 {
+		m.Spec.ReqBodyNoise = make(map[string][]string, len(fields))
+		for _, f := range fields {
+			m.Spec.ReqBodyNoise[f] = nil
+		}
+	}
+	return m
+}
+
 // postOrMiss sends POST /search with each body through the real HTTP
 // integration and returns the recording served for each, MISS for none.
 func postOrMiss(t *testing.T, db integrations.MockMemDb, bodies ...string) string {
@@ -613,16 +625,23 @@ func TestStatefulCursor_NoTestOpenServesEveryRecordingAsReusable(t *testing.T) {
 		want  string
 	}{
 		{"a different call, the recorded one, and the different one again",
-			func(stated bool) []*models.Mock { return []*models.Mock{searchMock("r1", exact, base, stated)} },
+			func(stated bool) []*models.Mock {
+				return []*models.Mock{noisySearchMock("r1", exact, base, stated, "body.p")}
+			},
 			[]string{other, exact, other}, "r1,r1,r1"},
 		{"the recorded call, then a different one",
-			func(stated bool) []*models.Mock { return []*models.Mock{searchMock("r1", exact, base, stated)} },
+			func(stated bool) []*models.Mock {
+				return []*models.Mock{noisySearchMock("r1", exact, base, stated, "body.p")}
+			},
 			[]string{exact, other}, "r1,r1"},
 		{"more calls with fresh ids than recordings",
 			func(stated bool) []*models.Mock {
-				return []*models.Mock{searchMock("e1", `{"id":"aaaa1111"}`, base, stated), searchMock("e2", `{"id":"bbbb2222"}`, base.Add(time.Second), stated)}
+				return []*models.Mock{
+					noisySearchMock("e1", `{"id":"aaaa1111"}`, base, stated, "body.id"),
+					noisySearchMock("e2", `{"id":"bbbb2222"}`, base.Add(time.Second), stated, "body.id"),
+				}
 			},
-			[]string{`{"id":"cccc3333"}`, `{"id":"dddd4444"}`, `{"id":"eeee5555"}`, `{"id":"ffff6666"}`}, "e1,e1,e1,e1"},
+			[]string{`{"id":"cccc3333"}`, `{"id":"dddd4444"}`, `{"id":"eeee5555"}`, `{"id":"ffff6666"}`}, "e1,e2,e2,e2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, stated := range []bool{false, true} {
@@ -642,10 +661,13 @@ func TestStatefulCursor_NoTestOpenServesEveryRecordingAsReusable(t *testing.T) {
 	// per-test pool is every recording again, and none is a test's own.
 	t.Run("a window cleared", func(t *testing.T) {
 		mgr := newCursorManager(t)
-		pool := []*models.Mock{searchMock("e1", `{"id":"aaaa1111"}`, base, true), searchMock("e2", `{"id":"bbbb2222"}`, base.Add(time.Second), true)}
+		pool := []*models.Mock{
+			noisySearchMock("e1", `{"id":"aaaa1111"}`, base, true, "body.id"),
+			noisySearchMock("e2", `{"id":"bbbb2222"}`, base.Add(time.Second), true, "body.id"),
+		}
 		mgr.SetMocksWithWindow(pool, nil, base.Add(-time.Second), base.Add(10*time.Second))
 		mgr.SetCurrentTestWindow(time.Time{}, time.Time{})
-		if got, want := postOrMiss(t, mgr, `{"id":"cccc3333"}`, `{"id":"dddd4444"}`, `{"id":"eeee5555"}`), "e1,e1,e1"; got != want {
+		if got, want := postOrMiss(t, mgr, `{"id":"cccc3333"}`, `{"id":"dddd4444"}`, `{"id":"eeee5555"}`), "e1,e2,e2"; got != want {
 			t.Errorf("served %s, want %s", got, want)
 		}
 	})
@@ -688,8 +710,8 @@ func TestStatefulCursor_AScopedTestOwnsItsMappedRecordingsOnly(t *testing.T) {
 func TestStatefulCursor_AScopedTestRunAgainIsServedItsRecordingsAgain(t *testing.T) {
 	base := time.Now().Add(-time.Hour)
 	pool := []*models.Mock{
-		searchMock("a1", `{"id":"aaaa1111"}`, base, true),
-		searchMock("a2", `{"id":"aaaa2222"}`, base.Add(time.Second), true),
+		noisySearchMock("a1", `{"id":"aaaa1111"}`, base, true, "body.id"),
+		noisySearchMock("a2", `{"id":"aaaa2222"}`, base.Add(time.Second), true, "body.id"),
 	}
 	mgr := newCursorManager(t)
 	mgr.SetMocksWithWindow(pool, nil, models.BaseTime, time.Now())
@@ -731,8 +753,8 @@ func TestStatefulCursor_ALiveTestRunAgainIsServedItsRecordingsAgain(t *testing.T
 	base := time.Now().Add(-time.Hour)
 	mgr := newCursorManager(t)
 	mgr.SetMocksWithWindow([]*models.Mock{
-		searchMock("a1", `{"id":"aaaa1111"}`, base, true),
-		searchMock("a2", `{"id":"aaaa2222"}`, base.Add(time.Second), true),
+		noisySearchMock("a1", `{"id":"aaaa1111"}`, base, true, "body.id"),
+		noisySearchMock("a2", `{"id":"aaaa2222"}`, base.Add(time.Second), true, "body.id"),
 	}, nil, models.BaseTime, time.Now())
 	starts.Default.SetTable("", liveSets())
 	t.Cleanup(starts.Default.Reset)
@@ -758,7 +780,7 @@ func TestStatefulCursor_ALiveTestRunAgainIsServedItsRecordingsAgain(t *testing.T
 func TestStatefulCursor_TheStartupRecordingInsideATestIsNotConsumed(t *testing.T) {
 	base := time.Now().Add(-time.Hour)
 	pool := []*models.Mock{
-		searchMock("boot", `{"id":"0000boot"}`, base.Add(-time.Minute), true),
+		noisySearchMock("boot", `{"id":"0000boot"}`, base.Add(-time.Minute), true, "body.id"),
 		searchMock("a1", `{"id":"aaaa1111"}`, base, true),
 	}
 	mgr := newCursorManager(t)
@@ -778,7 +800,7 @@ func TestStatefulCursor_APidlessTestOwnsItsStagedPoolOnly(t *testing.T) {
 	mgr := newCursorManager(t)
 	mgr.SetMocksWithWindow(nil, nil, models.BaseTime, time.Now())
 	mgr.SetScopeMocks([]*models.Mock{searchMock("a1", `{"id":"aaaa1111"}`, base, true)},
-		[]*models.Mock{searchMock("boot", `{"id":"0000boot"}`, base.Add(-time.Minute), true)}, true)
+		[]*models.Mock{noisySearchMock("boot", `{"id":"0000boot"}`, base.Add(-time.Minute), true, "body.id")}, true)
 	if got, want := postOrMiss(t, mgr, `{"id":"0000boot"}`, `{"id":"1111boot"}`), "boot,boot"; got != want {
 		t.Fatalf("the unmapped call in the test was served %s, want %s", got, want)
 	}

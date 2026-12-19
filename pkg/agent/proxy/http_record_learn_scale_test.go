@@ -25,7 +25,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -199,7 +198,6 @@ func BenchmarkHTTPRecordLearnPerCall(b *testing.B) {
 	for _, mode := range modes {
 		for _, n := range []int{1000, 10000} {
 			b.Run(mode.name+"/n="+strconv.Itoa(n), func(b *testing.B) {
-				b.Setenv(provenswitch.Env, "1")
 				const per = 256
 				at := time.Unix(1_700_000_000, 0)
 				h := httpint.New(zap.NewNop())
@@ -291,7 +289,6 @@ func BenchmarkHTTPRecordLearnFullSet(b *testing.B) {
 	b.Cleanup(func() { exactViewVerify.Store(verify) })
 	for _, n := range []int{1000, 10000} {
 		b.Run("view=test/n="+strconv.Itoa(n), func(b *testing.B) {
-			b.Setenv(provenswitch.Env, "1")
 			at := time.Unix(1_700_000_000, 0)
 			h := httpint.New(zap.NewNop())
 			mm := NewMockManager(nil, nil, zap.NewNop())
@@ -334,7 +331,6 @@ func TestHTTPRecordLearnPerCallAllocsStayConstant(t *testing.T) {
 	verify := exactViewVerify.Load()
 	exactViewVerify.Store(false)
 	t.Cleanup(func() { exactViewVerify.Store(verify) })
-	t.Setenv(provenswitch.Env, "1")
 
 	measure := func(view, shape, variant string, n int) (allocs, bytes float64) {
 		at := time.Unix(1_700_000_000, 0)
@@ -542,74 +538,69 @@ func TestHTTPRecordLearnFullRoundByteIdentical(t *testing.T) {
 	// Extra call (spent-exact miss).
 	calls = append(calls, callSpec{"GET", "/item/0", ""})
 
-	for _, proven := range []string{"1", ""} {
-		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			run := func(useFast bool) ([]string, []string, []bool, []models.MockState) {
-				mocks := buildMocks()
-				mm := NewMockManager(nil, nil, zap.NewNop())
-				defer mm.Close()
-				tr := learn.NewTracker()
-				mm.SetServedObserver(tr.ServedMock)
-				mm.SetTrackerSetAt(tr.SetAt)
-				start, end := at.Add(-time.Second), at.Add(time.Minute)
-				mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.NewSet() })
-				mm.SetMocksWithWindow(mocks, nil, start, end)
-				mm.bumpStagingEpoch()
-				mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "T1", Start: start, End: end}})
-				mm.ServeExactPool(models.PoolKeyNone, nil)
-				mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.Begin() })
-				mm.ServeExactTest("T1", mm.StagedMocks())
+	run := func(useFast bool) ([]string, []string, []bool, []models.MockState) {
+		mocks := buildMocks()
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		tr := learn.NewTracker()
+		mm.SetServedObserver(tr.ServedMock)
+		mm.SetTrackerSetAt(tr.SetAt)
+		start, end := at.Add(-time.Second), at.Add(time.Minute)
+		mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.NewSet() })
+		mm.SetMocksWithWindow(mocks, nil, start, end)
+		mm.bumpStagingEpoch()
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "T1", Start: start, End: end}})
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.Begin() })
+		mm.ServeExactTest("T1", mm.StagedMocks())
 
-				if !useFast {
-					disableRoundMeta(mm)
-				}
-				h := httpint.New(zap.NewNop())
-				opts := models.OutgoingOptions{Learn: true}
-				out := make([]string, len(calls))
-				reports := make([]string, len(calls))
-				errs := make([]bool, len(calls))
-				for i, c := range calls {
-					body, rep, err := serveDiffCallWithReport(h, mm, tr, makeRaw(c.method, c.path, c.body), opts)
-					if i < len(calls)-1 && err != nil {
-						t.Fatalf("useFast=%v call %d (%s %s): %v", useFast, i, c.method, c.path, err)
-					}
-					out[i] = body
-					reports[i] = rep
-					errs[i] = err != nil
-				}
-				states := comparableStates(mm.GetConsumedMocks())
-				return out, reports, errs, states
+		if !useFast {
+			disableRoundMeta(mm)
+		}
+		h := httpint.New(zap.NewNop())
+		opts := models.OutgoingOptions{Learn: true}
+		out := make([]string, len(calls))
+		reports := make([]string, len(calls))
+		errs := make([]bool, len(calls))
+		for i, c := range calls {
+			body, rep, err := serveDiffCallWithReport(h, mm, tr, makeRaw(c.method, c.path, c.body), opts)
+			if i < len(calls)-1 && err != nil {
+				t.Fatalf("useFast=%v call %d (%s %s): %v", useFast, i, c.method, c.path, err)
 			}
+			out[i] = body
+			reports[i] = rep
+			errs[i] = err != nil
+		}
+		states := comparableStates(mm.GetConsumedMocks())
+		return out, reports, errs, states
+	}
 
-			fastResps, fastReps, fastErrs, fastStates := run(true)
-			refResps, refReps, refErrs, refStates := run(false)
-			if !reflect.DeepEqual(fastErrs, refErrs) {
-				t.Fatalf("call error presence differs:\nfast: %v\nref:  %v", fastErrs, refErrs)
+	fastResps, fastReps, fastErrs, fastStates := run(true)
+	refResps, refReps, refErrs, refStates := run(false)
+	if !reflect.DeepEqual(fastErrs, refErrs) {
+		t.Fatalf("call error presence differs:\nfast: %v\nref:  %v", fastErrs, refErrs)
+	}
+	if !reflect.DeepEqual(fastResps, refResps) {
+		for i := range fastResps {
+			if fastResps[i] != refResps[i] {
+				t.Fatalf("call %d response mismatch:\nfast: %q\nref:  %q", i, fastResps[i], refResps[i])
 			}
-			if !reflect.DeepEqual(fastResps, refResps) {
-				for i := range fastResps {
-					if fastResps[i] != refResps[i] {
-						t.Fatalf("call %d response mismatch:\nfast: %q\nref:  %q", i, fastResps[i], refResps[i])
-					}
-				}
-			}
-			missReports := 0
-			for i := range fastReps {
-				if fastReps[i] != "" {
-					missReports++
-				}
-				if fastReps[i] != refReps[i] {
-					t.Fatalf("call %d miss report mismatch:\nfast: %s\nref:  %s", i, fastReps[i], refReps[i])
-				}
-			}
-			if missReports == 0 {
-				t.Fatal("expected at least one captured miss report on spent-exact miss")
-			}
-			if !reflect.DeepEqual(fastStates, refStates) {
-				t.Fatalf("consumed MockStates differ:\nfast: %+v\nref:  %+v", fastStates, refStates)
-			}
-		})
+		}
+	}
+	missReports := 0
+	for i := range fastReps {
+		if fastReps[i] != "" {
+			missReports++
+		}
+		if fastReps[i] != refReps[i] {
+			t.Fatalf("call %d miss report mismatch:\nfast: %s\nref:  %s", i, fastReps[i], refReps[i])
+		}
+	}
+	if missReports == 0 {
+		t.Fatal("expected at least one captured miss report on spent-exact miss")
+	}
+	if !reflect.DeepEqual(fastStates, refStates) {
+		t.Fatalf("consumed MockStates differ:\nfast: %+v\nref:  %+v", fastStates, refStates)
 	}
 }
 
@@ -986,7 +977,7 @@ func TestHTTPRecordLearnDifferentialCorpus(t *testing.T) {
 	}
 	for _, m := range modes {
 		t.Run(m.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, m.proven)
+			_ = m.proven
 			was := integrations.ExactViewVerify.Load()
 			integrations.ExactViewVerify.Store(m.verify)
 			t.Cleanup(func() { integrations.ExactViewVerify.Store(was) })
@@ -1077,10 +1068,9 @@ func TestHTTPRecordLearnMovedUnderClaimRealStore(t *testing.T) {
 		{"worker-vars", false, true, true, true, true},
 		{"cands+worker-vars", true, true, true, true, true},
 	}
-	for _, proven := range []string{"1", ""} {
+	for _, proven := range []string{"1"} {
 		for _, vr := range variants {
 			t.Run("proven="+proven+"/"+vr.name, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
 				run := func(fast bool) ([]string, []string, []models.MockState) {
 					t1done := makeMovedClaimMock("t1-done", ms(1), "GET", "/item/0", models.LifetimePerTest)
 					t1get := makeMovedClaimMock("t1-get", ms(2), "GET", "/item/1", models.LifetimePerTest)
@@ -1221,12 +1211,11 @@ func TestHTTPRecordLearnMovedUnderClaimRealStore(t *testing.T) {
 func TestHTTPRecordLearnMovedUnderClaimPoolView(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0)
 	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
-	for _, proven := range []string{"1", ""} {
+	for _, proven := range []string{"1"} {
 		for _, learnPool := range []bool{true, false} {
 			for _, consumed := range []bool{false, true} {
 				name := fmt.Sprintf("proven=%s/learnPool=%v/consumedFirst=%v", proven, learnPool, consumed)
 				t.Run(name, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, proven)
 					run := func(fast bool) ([]string, []string, []models.MockState) {
 						t1get := makeMovedClaimMock("t1-get", ms(2), "GET", "/item/1", models.LifetimePerTest)
 						t1b := makeMovedClaimMock("t1-b", ms(3), "GET", "/item/3", models.LifetimePerTest)
@@ -1337,7 +1326,6 @@ func TestHTTPRecordLearnMovedUnderClaimPoolView(t *testing.T) {
 // calls than the open test recorded, verifying each recording answers exactly
 // once with zero skips or double claims on both fast and reference paths.
 func TestHTTPRecordLearnConcurrentIdenticalOwn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, fast := range []bool{true, false} {
 		for rep := 0; rep < 20; rep++ {
 			const k = 12
@@ -1632,7 +1620,6 @@ func TestRoundMetaMatchesRoundSnapshot(t *testing.T) {
 // path, then restored by RestartExactKey, must be served again on the very
 // next call (never skipped by the old pool index's advanced cursor).
 func TestHTTPRecordLearnRestartExactKeyRekeysPoolCursor(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	base := time.Unix(1_700_000_000, 0)
 	p0 := makeMovedClaimMock("p-0", base.Add(-3*time.Millisecond), "GET", "/item/1", models.LifetimePerTest)
 	p1 := makeMovedClaimMock("p-1", base.Add(-2*time.Millisecond), "GET", "/item/1", models.LifetimePerTest)

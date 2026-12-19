@@ -117,34 +117,6 @@ func TestAnApplicationThatRunsOnIsNotToldAnew(t *testing.T) {
 	}
 }
 
-// With the switch off, keploy still tells the agent when a native set starts
-// its application anew, so a new process does not inherit an earlier set's
-// wall-clock timeline (while an application that runs on is still not told).
-func TestANativeSetTellsTheAgentItsApplicationStartsAnewWithTheSwitchOff(t *testing.T) {
-	provenOn(t, false)
-	h := newPartialRunHarness(t, 2, 0)
-	recordedAt(h, setLater, setEarlier)
-	n := &appNotices{}
-	h.replayer.instrumentation = &noticedInstr{prInstr: h.instr, appNotices: n}
-	if status := h.run(t); status != models.TestSetStatusPassed {
-		t.Fatalf("status %s, want PASSED", status)
-	}
-	got := n.notices()
-	if len(got) != 1 || got[0].set != "test-set-0" || !got[0].first.Equal(setEarlier) {
-		t.Fatalf("notices %v, want one for test-set-0 at %v with the switch off", got, setEarlier)
-	}
-
-	hRunsOn := newPartialRunHarness(t, 2, 0)
-	nRunsOn := &appNotices{}
-	hRunsOn.replayer.instrumentation = &noticedInstr{prInstr: hRunsOn.instr, appNotices: nRunsOn}
-	hRunsOn.replayer.lossAppRunsOn = true
-	hRunsOn.replayer.lossAppRunsOnWhy = "the stop was not waited out"
-	hRunsOn.run(t)
-	if got := nRunsOn.notices(); len(got) != 0 {
-		t.Fatalf("notices %v, want none for an application that runs on with the switch off", got)
-	}
-}
-
 // A compose stack the set brings up starts its app anew, and so does a kept
 // stack's app the last set's stop ended; one found running, or not read, does
 // not.

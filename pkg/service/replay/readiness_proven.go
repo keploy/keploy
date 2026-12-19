@@ -23,7 +23,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/engine"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
@@ -621,7 +620,7 @@ func (p provenReadiness) sayStillWaiting(health, lastProbe, lastErr string, st m
 	if lastErr != "" {
 		fields = append(fields, zap.String("lastReadError", lastErr))
 	}
-	p.logger.Info("still waiting for the application before the set's first test (KEPLOY_PROVEN=1)", fields...)
+	p.logger.Info("still waiting for the application before the set's first test", fields...)
 }
 
 // reachable says a listen of the application's is where keploy's requests
@@ -1154,7 +1153,7 @@ func composeMappings(cmd, containerName string) []portMapping {
 // (--keep-app-alive past the first), whose listens are all its own and whose
 // stall, nothing moved since, is the same stall.
 func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, testSetID string, started, warm bool) (bool, string) {
-	if !provenswitch.On() {
+	if strings.TrimSpace(r.config.Test.AppReadyProbeAddr) != "" || r.config.Test.DisableAppReadyProbe {
 		if !started {
 			return true, ""
 		}
@@ -1263,9 +1262,6 @@ func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, t
 // unable to tell its application's listens from an earlier one's.
 func (r *Replayer) markReadiness(ctx context.Context) {
 	r.readySince, r.readySinceErr = nil, ""
-	if !provenswitch.On() {
-		return
-	}
 	var st models.AppReadiness
 	var err error
 	if m, ok := r.instrumentation.(readinessMarker); ok {
@@ -1292,8 +1288,8 @@ func (r *Replayer) markReadiness(ctx context.Context) {
 // since, is not judged at once); with it off, not a kept-alive application's
 // after the first set (--keep-app-alive: the app is warm, and
 // waitForAppReady's --delay would be dead time per set).
-func waitsForApp(serveTest, firstSet bool) bool {
-	return !serveTest || firstSet || provenswitch.On()
+func waitsForApp(_, _ bool) bool {
+	return true
 }
 
 // waitForKeptOrFreshApp runs the readiness gate for testSetID across both the
@@ -1304,7 +1300,7 @@ func waitsForApp(serveTest, firstSet bool) bool {
 // honor Stage 2 HTTP/gRPC checks), and otherwise return the stored not-ready
 // reason immediately without re-paying the full ceiling.
 func (r *Replayer) waitForKeptOrFreshApp(ctx context.Context, testCases []*models.TestCase, testSetID string, serveTest, warm bool) (bool, string) {
-	if !waitsForApp(serveTest, r.isFirstTestSet) {
+	if warm || !waitsForApp(serveTest, r.isFirstTestSet) {
 		if why, addr := r.keptAppNeverReady(); why != "" {
 			if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
 				r.readyHosts.Store(testSetID, []string{host})
@@ -1318,6 +1314,8 @@ func (r *Replayer) waitForKeptOrFreshApp(ctx context.Context, testCases []*model
 			}
 			return false, why
 		}
+	}
+	if !waitsForApp(serveTest, r.isFirstTestSet) {
 		r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
 		return true, ""
 	}

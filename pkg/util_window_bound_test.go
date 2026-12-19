@@ -15,12 +15,6 @@ import (
 // every other case, in strict mode and lax. Each case below is a rule that
 // hands an ordinary per-test mock to tests it was not recorded in.
 func TestWindowBoundMocksAreServedOnlyInTheirOwnWindow(t *testing.T) {
-	prevOverride, prevExplicitOff := strictWindowEnvOverride, strictWindowEnvExplicitOff
-	strictWindowEnvOverride, strictWindowEnvExplicitOff = false, false
-	t.Cleanup(func() {
-		strictWindowEnvOverride, strictWindowEnvExplicitOff = prevOverride, prevExplicitOff
-	})
-
 	first := time.Date(2026, 10, 8, 10, 0, 10, 0, time.UTC) // the first test window starts
 	after := first.Add(10 * time.Second)                    // this test's window
 	before := after.Add(2 * time.Second)
@@ -65,8 +59,8 @@ func TestWindowBoundMocksAreServedOnlyInTheirOwnWindow(t *testing.T) {
 	}{
 		{"in its window", after.Add(time.Second), nil, false, window, window},
 		{"recorded at boot", first.Add(-time.Second), nil, false, startup, window},
-		{"from an earlier test, lax", first.Add(time.Second), nil, false, dropped, session},
-		{"from a later test, lax", before.Add(time.Second), nil, false, dropped, session},
+		{"from an earlier test, strict=false still enforces strict", first.Add(time.Second), nil, false, dropped, dropped},
+		{"from a later test, strict=false still enforces strict", before.Add(time.Second), nil, false, dropped, dropped},
 		{"from an earlier test, strict", first.Add(time.Second), nil, true, dropped, dropped},
 		{"tagged config, in its window", after.Add(time.Second), tag("config"), false, window, session},
 		{"tagged connection, in its window", after.Add(time.Second), func(m *models.Mock) {
@@ -79,7 +73,7 @@ func TestWindowBoundMocksAreServedOnlyInTheirOwnWindow(t *testing.T) {
 		{"no timestamps", time.Time{}, func(m *models.Mock) { m.Spec.ResTimestampMock = time.Time{} }, false, dropped, window},
 		{"response before request", after.Add(time.Second), func(m *models.Mock) {
 			m.Spec.ResTimestampMock = m.Spec.ReqTimestampMock.Add(-time.Millisecond)
-		}, false, dropped, dropped},
+		}, false, dropped, window},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// filterByTimeStampTierAware (through its exported entry) puts the

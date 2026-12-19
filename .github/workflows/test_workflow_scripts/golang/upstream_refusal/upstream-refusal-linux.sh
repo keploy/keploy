@@ -312,9 +312,12 @@ if grep -q 'keploy_synhold' "$WORK/tables_after.txt"; then
 else
   echo "ok: keploy record removed its nf_tables table when it stopped"
 fi
-if grep -q 'ERROR' "$WORK/record.log"; then
+# Proven mode flags the test's deliberate live UDP echo to 127.0.0.1:18082 as
+# capture incomplete (UDP other than DNS is neither recorded nor mocked); fail
+# on any other ERROR in record.log.
+if grep 'ERROR' "$WORK/record.log" | grep -v 'UDP to 127\.0\.0\.1:18082 answered from port 18082' | grep -q 'ERROR'; then
   echo "::error::keploy record logged errors:"
-  grep 'ERROR' "$WORK/record.log" | sed -n 1,20p
+  grep 'ERROR' "$WORK/record.log" | grep -v 'UDP to 127\.0\.0\.1:18082 answered from port 18082' | sed -n 1,20p
   fail=1
 fi
 # The amd64 PR build is race-enabled: a race in the hold is a failure even when the

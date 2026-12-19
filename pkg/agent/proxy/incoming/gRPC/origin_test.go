@@ -7,16 +7,14 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A gRPC call the ingress records is a test case whose origin names the
 // proxy's clock, the clock the ingress stamped its request on before it wrote
 // it on to the app, under the proven switch only.
 func TestRecordIncoming_ATestCaseNamesItsWindowsClock(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[bool]string{true: "1", false: ""}[on])
 			g := startGRPCIngress(t)
 			g.call(t)
 			var tc *models.TestCase

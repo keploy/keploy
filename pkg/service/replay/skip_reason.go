@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -82,10 +81,7 @@ func (r *Replayer) forgetQuarantined() {
 func skipWords(kind models.SkipKind) (said, heading string) {
 	switch kind {
 	case models.SkipQuarantined:
-		if provenswitch.On() {
-			return "skipping a quarantined test (" + provenswitch.Env + "=1)", "Quarantined tests, skipped by keploy (" + provenswitch.Env + "=1)"
-		}
-		return "skipping a test for a reason", "Tests skipped by keploy for a reason"
+		return "skipping a quarantined test", "Quarantined tests, skipped by keploy"
 	case models.SkipThisRunOnly:
 		return "skipping a test for this run only", "Tests skipped by keploy for this run only, not quarantined"
 	case models.SkipUntilRerecorded:
@@ -145,7 +141,7 @@ func writeSkipLines(b *strings.Builder, keys [][2]string, reasons map[[2]string]
 // ignoredKind is the Kind of an IGNORED result: the test's own under the proven
 // switch, and HTTP, whatever the test is, with it off, as before.
 func ignoredKind(tc *models.TestCase) models.Kind {
-	if provenswitch.On() && tc != nil {
+	if tc != nil {
 		return tc.Kind
 	}
 	return models.HTTP
@@ -163,9 +159,6 @@ func ignoredKind(tc *models.TestCase) models.Kind {
 // With the switch off and no reason for the set it returns nil, and the set's
 // report is what it was.
 func (r *Replayer) ignoredSetResults(testSetID string, testCases []*models.TestCase) []models.TestResult {
-	if !provenswitch.On() && len(r.config.Test.SkipReasons[testSetID]) == 0 {
-		return nil
-	}
 	selected := r.config.Test.SelectedTests[testSetID]
 	isSelected := make(map[string]bool, len(selected))
 	for _, name := range selected {

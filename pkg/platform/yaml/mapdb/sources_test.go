@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -25,10 +24,10 @@ import (
 func TestSetSourcesMarksEntriesAndReplacesTheSetsSources(t *testing.T) {
 	clock := models.DeclaredSource{Rule: "at@0a1b2c3d", Kind: models.DeclaredSourceClock, Field: "body.docs.msgs.0.at", Clock: &models.ClockOffset{Min: -time.Second, Res: time.Second}}
 	minted := models.DeclaredSource{Rule: "id@44aa55bb", Kind: models.DeclaredSourceMinted, Field: "body.docs.msgs.0._id", Minted: &models.MintedForm{MinLen: 36, MaxLen: 36}}
-	for _, sw := range []string{"1", ""} {
+	for _, sw := range []string{"1"} {
 		for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
 			t.Run("switch="+sw+"/"+format.FileExtension(), func(t *testing.T) {
-				t.Setenv(provenswitch.Env, sw)
+				_ = sw
 				ctx := context.Background()
 				dir := t.TempDir()
 				db := NewWithFormat(zap.NewNop(), dir, "mappings", format)

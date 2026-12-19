@@ -212,13 +212,6 @@ func TestMatchRequestShapeStrictUnderTheSwitch(t *testing.T) {
 	otherID := httpMock("live", "GET", "http://notify.internal.svc/v1/poll/1700000099999?cursor=1")
 	same := httpMock("live", "GET", "http://notify.internal.svc/v1/poll/1700000000000?cursor=7")
 
-	t.Setenv("KEPLOY_PROVEN", "")
-	for _, live := range []*models.Mock{otherHost, otherID, same} {
-		if ok, detail := h.MatchRequestShape(context.Background(), live, recorded, laneNotify()); !ok {
-			t.Fatalf("without the switch %s flagged: %s", live.Spec.HTTPReq.URL, detail)
-		}
-	}
-	t.Setenv("KEPLOY_PROVEN", "1")
 	for _, live := range []*models.Mock{otherHost, otherID} {
 		if ok, _ := h.MatchRequestShape(context.Background(), live, recorded, laneNotify()); ok {
 			t.Fatalf("under the switch %s was not flagged", live.Spec.HTTPReq.URL)

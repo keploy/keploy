@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // kpStamped is the key record with its stamps read of the application's
@@ -25,10 +24,9 @@ func kpStamped(by, nano string, at time.Time) string {
 // rules at the PUT's createdAt and updatedAt (api-server's), under the time
 // default: recorded, the record is stamped 120 ms into the test; in this
 // run, ten minutes later, at the same point of the test.
-func kpStampRun(t *testing.T, proven string) *learnDb {
+func kpStampRun(t *testing.T, _ string) *learnDb {
 	t.Helper()
 	h, _, opts := learnOn(t)
-	t.Setenv(provenswitch.Env, proven)
 	n := h.newLearnNoise(opts, nil, nil)
 	n.sources = func(mock string) []models.DeclaredSource {
 		if mock != "mock-0" {
@@ -93,7 +91,7 @@ func kpStampRun(t *testing.T, proven string) *learnDb {
 // every later replay. No variable is bound at a place the PUT checks as a
 // clock, and those checks stay.
 func TestReadBackLeavesAPutsClockStampsToTheirCheck(t *testing.T) {
-	for _, proven := range []string{"1", "0"} {
+	for _, proven := range []string{"1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
 			db := kpStampRun(t, proven)
 			put, get := db.consumed[0], db.consumed[1]

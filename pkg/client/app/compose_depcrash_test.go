@@ -11,7 +11,6 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -108,8 +107,7 @@ func TestAnExitIsDecidedByTheDaemonsInstantsAndADependencysCrashRetriesTheBringU
 	)
 	t0 := time.Now().Add(-time.Hour)
 	before, at, after := t0.Add(-time.Second), t0, t0.Add(time.Second)
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
 			for _, c := range []struct {
 				name, cmd, service string
@@ -166,7 +164,7 @@ func TestAnExitIsDecidedByTheDaemonsInstantsAndADependencysCrashRetriesTheBringU
 						d.add("runner-other", "runner", container.State{Status: "created"}).labels[composeProjectLabelKey] = "other"
 					}},
 			} {
-				what := fmt.Sprintf("%s=%q %s: %s", provenswitch.Env, proven, mode, c.name)
+				what := fmt.Sprintf("%s=%q %s: %s", "KEPLOY_PROVEN", proven, mode, c.name)
 				d := newAbortDocker(before)
 				d.containers["app-id"].state = container.State{Status: "created"}
 				if c.app != nil {
@@ -244,10 +242,9 @@ services:
   flaky:
     image: flaky
 `
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	for _, proven := range []string{"1"} {
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-			what := fmt.Sprintf("%s=%q %s", provenswitch.Env, proven, mode)
+			what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", proven, mode)
 			ctx := context.Background()
 			t0 := time.Now().Add(-time.Hour)
 			d := newAbortDocker(t0)
@@ -292,50 +289,45 @@ services:
 // down, so its exit, keploy not holding the stack stopped, ends nothing. Once
 // the up has returned, nothing more is stopped. Both KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackStopsALateStarterUntilTheUpReturns(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			d := newAbortDocker(time.Now().Add(-time.Minute))
-			a := newAbortApp(d, "docker compose up --abort-on-container-exit", nil)
-			returned := a.composeUpRunning()
-			defer returned()
-			if !a.stopComposeProject(context.Background()) {
-				t.Fatal("the stack's stop could not tell the project")
-			}
-			if !slices.Contains(d.stops, "agent-id") || !slices.Contains(d.stops, "app-id") {
-				t.Fatalf("stops %v; want the running app and agent stopped", d.stops)
-			}
-			var stream chan events.Message
-			select {
-			case stream = <-d.streams:
-			case <-time.After(time.Minute):
-				t.Fatal("keploy's stop did not watch the project's starts")
-			}
-			d.add("runner-id", "runner", runningState(time.Now()))
-			stream <- events.Message{Type: events.ContainerEventType, Action: events.ActionStart, TimeNano: time.Now().UnixNano(),
-				Actor: events.Actor{ID: "runner-id", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "runner"}}}
-			eventually(t, "the late starter is stopped", func() bool {
-				d.mu.Lock()
-				defer d.mu.Unlock()
-				return slices.Contains(d.stops, "runner-id")
-			})
-			if a.composeDied(context.Background(), serviceDie("runner-id", "runner", "143", nil)) || a.composeAppHalt() != nil {
-				t.Fatalf("the late starter's exit from keploy's stop ended the run (halt %+v); want keploy's own stop", a.composeAppHalt())
-			}
-			returned()
-			d.add("late-id", "late", runningState(time.Now()))
-			select {
-			case stream <- events.Message{Type: events.ContainerEventType, Action: events.ActionStart, TimeNano: time.Now().UnixNano(),
-				Actor: events.Actor{ID: "late-id", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "late"}}}:
-			default:
-			}
-			time.Sleep(200 * time.Millisecond)
-			d.mu.Lock()
-			defer d.mu.Unlock()
-			if slices.Contains(d.stops, "late-id") {
-				t.Fatalf("stops %v; want nothing stopped once the up has returned", d.stops)
-			}
-		})
+	d := newAbortDocker(time.Now().Add(-time.Minute))
+	a := newAbortApp(d, "docker compose up --abort-on-container-exit", nil)
+	returned := a.composeUpRunning()
+	defer returned()
+	if !a.stopComposeProject(context.Background()) {
+		t.Fatal("the stack's stop could not tell the project")
+	}
+	if !slices.Contains(d.stops, "agent-id") || !slices.Contains(d.stops, "app-id") {
+		t.Fatalf("stops %v; want the running app and agent stopped", d.stops)
+	}
+	var stream chan events.Message
+	select {
+	case stream = <-d.streams:
+	case <-time.After(time.Minute):
+		t.Fatal("keploy's stop did not watch the project's starts")
+	}
+	d.add("runner-id", "runner", runningState(time.Now()))
+	stream <- events.Message{Type: events.ContainerEventType, Action: events.ActionStart, TimeNano: time.Now().UnixNano(),
+		Actor: events.Actor{ID: "runner-id", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "runner"}}}
+	eventually(t, "the late starter is stopped", func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return slices.Contains(d.stops, "runner-id")
+	})
+	if a.composeDied(context.Background(), serviceDie("runner-id", "runner", "143", nil)) || a.composeAppHalt() != nil {
+		t.Fatalf("the late starter's exit from keploy's stop ended the run (halt %+v); want keploy's own stop", a.composeAppHalt())
+	}
+	returned()
+	d.add("late-id", "late", runningState(time.Now()))
+	select {
+	case stream <- events.Message{Type: events.ContainerEventType, Action: events.ActionStart, TimeNano: time.Now().UnixNano(),
+		Actor: events.Actor{ID: "late-id", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "late"}}}:
+	default:
+	}
+	time.Sleep(200 * time.Millisecond)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if slices.Contains(d.stops, "late-id") {
+		t.Fatalf("stops %v; want nothing stopped once the up has returned", d.stops)
 	}
 }
 
@@ -345,51 +337,46 @@ func TestKeploysStopOfTheStackStopsALateStarterUntilTheUpReturns(t *testing.T) {
 // nothing.
 func TestALateStarterKeployCannotStopIsSaidAtDebugUnlessItIsGone(t *testing.T) {
 	const said = "could not stop a late-started container of the application's compose project"
-	for _, proven := range []string{"", "1"} {
-		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			d := newAbortDocker(time.Now().Add(-time.Minute))
-			a := newAbortApp(d, "docker compose up --abort-on-container-exit", nil)
-			core, logs := observer.New(zap.DebugLevel)
-			a.logger = zap.New(core)
-			returned := a.composeUpRunning()
-			defer returned()
-			if !a.stopComposeProject(context.Background()) {
-				t.Fatal("the stack's stop could not tell the project")
-			}
-			var stream chan events.Message
-			select {
-			case stream = <-d.streams:
-			case <-time.After(time.Minute):
-				t.Fatal("keploy's stop did not watch the project's starts")
-			}
-			d.add("refused-id", "refused", runningState(time.Now()))
-			d.add("runner-id", "runner", runningState(time.Now()))
-			d.mu.Lock()
-			d.stopFails = map[string]error{"refused-id": errors.New("the daemon refuses the stop")}
-			d.mu.Unlock()
-			// gone-id started and was removed before keploy's stop reached it.
-			for _, s := range []struct{ id, service string }{{"gone-id", "gone"}, {"refused-id", "refused"}, {"runner-id", "runner"}} {
-				stream <- events.Message{Type: events.ContainerEventType, Action: events.ActionStart, TimeNano: time.Now().UnixNano(),
-					Actor: events.Actor{ID: s.id, Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: s.service}}}
-			}
-			eventually(t, "keploy asked to stop each late starter", func() bool {
-				d.mu.Lock()
-				defer d.mu.Unlock()
-				return slices.Contains(d.stopAsks, "gone-id") && slices.Contains(d.stopAsks, "refused-id") && slices.Contains(d.stopAsks, "runner-id")
-			})
-			eventually(t, "the refused stop is said at Debug", func() bool {
-				return logs.FilterMessage(said).FilterField(zap.String("container", "refused-id")).Len() == 1
-			})
-			time.Sleep(200 * time.Millisecond)
-			for _, e := range logs.FilterMessage(said).All() {
-				if c := e.ContextMap()["container"]; c != "refused-id" {
-					t.Fatalf("keploy said %q for %v; want it said only for the stop the daemon refused", said, c)
-				}
-			}
-			if e := logs.FilterMessage(said).All()[0]; e.Level != zap.DebugLevel {
-				t.Fatalf("the refused stop is said at %v; want Debug", e.Level)
-			}
-		})
+	d := newAbortDocker(time.Now().Add(-time.Minute))
+	a := newAbortApp(d, "docker compose up --abort-on-container-exit", nil)
+	core, logs := observer.New(zap.DebugLevel)
+	a.logger = zap.New(core)
+	returned := a.composeUpRunning()
+	defer returned()
+	if !a.stopComposeProject(context.Background()) {
+		t.Fatal("the stack's stop could not tell the project")
+	}
+	var stream chan events.Message
+	select {
+	case stream = <-d.streams:
+	case <-time.After(time.Minute):
+		t.Fatal("keploy's stop did not watch the project's starts")
+	}
+	d.add("refused-id", "refused", runningState(time.Now()))
+	d.add("runner-id", "runner", runningState(time.Now()))
+	d.mu.Lock()
+	d.stopFails = map[string]error{"refused-id": errors.New("the daemon refuses the stop")}
+	d.mu.Unlock()
+	// gone-id started and was removed before keploy's stop reached it.
+	for _, s := range []struct{ id, service string }{{"gone-id", "gone"}, {"refused-id", "refused"}, {"runner-id", "runner"}} {
+		stream <- events.Message{Type: events.ContainerEventType, Action: events.ActionStart, TimeNano: time.Now().UnixNano(),
+			Actor: events.Actor{ID: s.id, Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: s.service}}}
+	}
+	eventually(t, "keploy asked to stop each late starter", func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return slices.Contains(d.stopAsks, "gone-id") && slices.Contains(d.stopAsks, "refused-id") && slices.Contains(d.stopAsks, "runner-id")
+	})
+	eventually(t, "the refused stop is said at Debug", func() bool {
+		return logs.FilterMessage(said).FilterField(zap.String("container", "refused-id")).Len() == 1
+	})
+	time.Sleep(200 * time.Millisecond)
+	for _, e := range logs.FilterMessage(said).All() {
+		if c := e.ContextMap()["container"]; c != "refused-id" {
+			t.Fatalf("keploy said %q for %v; want it said only for the stop the daemon refused", said, c)
+		}
+	}
+	if e := logs.FilterMessage(said).All()[0]; e.Level != zap.DebugLevel {
+		t.Fatalf("the refused stop is said at %v; want Debug", e.Level)
 	}
 }

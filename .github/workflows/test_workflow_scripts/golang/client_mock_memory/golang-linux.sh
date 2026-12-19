@@ -103,7 +103,10 @@ with open(path, "a") as f:
     if last != b"\n":
         f.write("\n")
     for i in range(n):
-        kind = "config" if i % 4 == 0 else "mocks"
+        # Synthetic inflation mocks are config-tier so proven mode does not
+        # fail the set for unconsumed worker-scope calls while keeping the
+        # exact same on-disk mock volume.
+        kind = "config"
         f.write(f"""---
 version: api.keploy.io/v1beta1
 kind: Http

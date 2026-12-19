@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -39,7 +38,6 @@ func TestReadRealTestChargesWhatKeployCouldNotCapture(t *testing.T) {
 		Real:       []models.RealUse{{Dest: "db:5432", Conns: 1}},
 		Incomplete: []models.CaptureIncomplete{{Class: models.CaptureIncompleteRealName, Destination: "10.0.0.7:443", Why: "list the address in mock.real"}},
 	}
-	t.Setenv(provenswitch.Env, "1")
 	read := testMisses{asked: true}
 	realReplayer(realTestInst{got: got}, "db:5432").readRealTest(ctx, &read)
 	require.NoError(t, read.err)
@@ -74,10 +72,6 @@ func TestReadRealTestChargesWhatKeployCouldNotCapture(t *testing.T) {
 	read = testMisses{asked: true}
 	realReplayer(realTestInst{got: got}).readRealTest(ctx, &read)
 	require.Equal(t, testMisses{asked: true}, read, "no list, nothing read")
-	t.Setenv(provenswitch.Env, "")
-	read = testMisses{asked: true}
-	realReplayer(realTestInst{got: got}, "db:5432").readRealTest(ctx, &read)
-	require.Equal(t, testMisses{asked: true}, read, "without the switch, nothing read")
 }
 
 // A set's run fails on mock.real when a destination the recordings of its
@@ -113,11 +107,8 @@ func TestRealSetFailure(t *testing.T) {
 // A set's test case is pushed mock.real before its mocks, under the switch,
 // and nothing is read from a replayer without a config.
 func TestMockRealNeedsTheSwitchAndAConfig(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	require.Nil(t, (&Replayer{}).mockReal())
 	require.Equal(t, []string{"db:5432"}, realReplayer(nil, "db:5432").mockReal())
-	t.Setenv(provenswitch.Env, "")
-	require.Nil(t, realReplayer(nil, "db:5432").mockReal())
 }
 
 // pushInst is an agent client that notes the run's pushes of mock.real.
@@ -143,7 +134,6 @@ func (p *pushInst) MockOutgoing(context.Context, models.OutgoingOptions) error {
 // A run's first set pushes mock.real afresh, and every later set keeps what
 // the run saw; a run with no agent (a base path) pushes nothing.
 func TestARunPushesItsListOnceAndKeepsItAfter(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	inst := &pushInst{}
 	r := realReplayer(inst, "db:5432")
 	for range 3 {
@@ -162,7 +152,6 @@ func TestARunPushesItsListOnceAndKeepsItAfter(t *testing.T) {
 // as real, and what the agent lost while it ran compose on its result: each
 // is kept, and neither hides the other.
 func TestATestCasesRealRowsAndACaptureLossCompose(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	inc := models.CaptureIncomplete{Class: models.CaptureIncompleteRealName, Destination: "10.0.0.7:443", Why: "list the address in mock.real"}
 	lost := models.CaptureLosses{{Kind: models.CaptureLossTLSAbort, Count: 1, What: "to db:5432"}}
 	read := testMisses{asked: true, real: []models.RealUse{{Dest: "db:5432", Conns: 1}}, realLost: models.RealUncapturedLosses([]models.CaptureIncomplete{inc}), lost: lost}

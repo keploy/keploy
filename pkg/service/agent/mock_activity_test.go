@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -131,11 +130,10 @@ func TestAgentBeginAndContinueCapturePassContext(t *testing.T) {
 		proven string
 		want   []string
 	}{
-		{"", []string{"begin-ctx", "continue-ctx"}},
 		{"1", []string{"begin-case-ctx", "continue-case-ctx"}},
 	} {
 		t.Run("KEPLOY_PROVEN="+tc.proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+			_ = tc.proven
 			p := &activityStubProxy{}
 			a := &Agent{logger: zap.NewNop(), Proxy: p}
 			beginCtx := context.WithValue(context.Background(), ctxMarkerKey{}, "begin-token")
@@ -156,7 +154,6 @@ func TestAgentBeginAndContinueCapturePassContext(t *testing.T) {
 	}
 
 	t.Run("legacy proxy fallback without Ctx methods", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		p := &legacyCaptureStubProxy{}
 		a := &Agent{logger: zap.NewNop(), Proxy: p}
 		if err := a.BeginTestErrorCapture(context.Background()); err != nil {

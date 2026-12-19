@@ -16,7 +16,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -336,8 +335,6 @@ func TestExactReadConsumeParityAcrossMidEpochRestaging(t *testing.T) {
 	})
 
 	t.Run("learn_ended_mark_used_after_mid_epoch_set_unfiltered", func(t *testing.T) {
-		provenswitch.Pin(true)
-		t.Cleanup(provenswitch.Unpin)
 		u0 := mkAt("u-0", base.Add(-time.Hour), models.LifetimeSession, false)
 		u1 := mkAt("u-1", base.Add(-59*time.Minute), models.LifetimeSession, false)
 
@@ -593,8 +590,6 @@ func TestExactReadConsumeParityAcrossMidEpochRestaging(t *testing.T) {
 	})
 
 	t.Run("learn_ended_mid_epoch_race_refuses_once_then_succeeds_and_served_as_named_retries", func(t *testing.T) {
-		provenswitch.Pin(true)
-		t.Cleanup(provenswitch.Unpin)
 
 		u0 := mkAt("u-0", base.Add(-time.Hour), models.LifetimeSession, false)
 		u0.Spec.ReqBodyNoise = map[string][]string{"body.id": {}}
@@ -649,8 +644,6 @@ func TestExactReadConsumeParityAcrossMidEpochRestaging(t *testing.T) {
 	})
 
 	t.Run("unfiltered_window_slide_and_admit_mid_epoch_parity", func(t *testing.T) {
-		provenswitch.Pin(true)
-		t.Cleanup(provenswitch.Unpin)
 
 		disk, err := NewDiskMocks(zap.NewNop())
 		if err != nil {
@@ -871,8 +864,6 @@ func TestExactReadConsumeParityAcrossMidEpochRestaging(t *testing.T) {
 	})
 
 	t.Run("between_series_restart_close_window_spend_by_kind_and_swapmu_ordering", func(t *testing.T) {
-		provenswitch.Pin(true)
-		t.Cleanup(provenswitch.Unpin)
 
 		f0 := mkAt("f-0", base.Add(time.Second), models.LifetimePerTest, true)
 		s1 := mkAt("ser-1", base.Add(-58*time.Minute), models.LifetimeSession, false)
@@ -1224,8 +1215,6 @@ func TestExactReadConsumeParityAcrossMidEpochRestaging(t *testing.T) {
 	// serving is OFF (ExactServing()==false) under proven+learnEnded, avoiding
 	// false unstaged warnings and false LearnedAfterEnd=true verdict loss.
 	t.Run("exact_off_learn_ended_mid_epoch_served_as_in", func(t *testing.T) {
-		provenswitch.Pin(true)
-		t.Cleanup(provenswitch.Unpin)
 
 		u0 := mkAt("u-0", base.Add(-time.Hour), models.LifetimeSession, false)
 		u0.Spec.ReqBodyNoise = map[string][]string{"body.id": {}}
@@ -1864,8 +1853,6 @@ func TestExactReadConsumeParityAcrossMidEpochRestaging(t *testing.T) {
 	// is never enabled (proven switch on, post-learn path), so key-miss live
 	// lookups against the startup tier still resolve by name.
 	t.Run("prepare_outside_arms_tier_name_indexes_without_exact_serving", func(t *testing.T) {
-		provenswitch.Pin(true)
-		t.Cleanup(provenswitch.Unpin)
 
 		f0 := mkAt("f-noexact", win0Start.Add(time.Second), models.LifetimePerTest, true)
 		u0 := mkAt("u-noexact", base.Add(-time.Hour), models.LifetimeSession, false)

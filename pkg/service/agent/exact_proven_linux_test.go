@@ -1889,7 +1889,6 @@ func stagedNamed(t *testing.T, mm *proxyPkg.MockManager, name string) *models.Mo
 // is served. A proxy that cannot put it on its staged recordings is refused
 // before anything is loaded.
 func TestARetryCycleIsServedTheRecordingsWithWhatTheFirstCycleLearned(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	ctx := context.Background()
 	learned := []models.MockState{
 		{Name: "mock-1", ReqBodyNoise: map[string][]string{"body.at": {}}},

@@ -40,15 +40,6 @@ func TestStartupBandIsPreservedInBothStrictAndLaxModes(t *testing.T) {
 		}
 	}
 
-	// strictWindowEnabled ORs in a process-wide env override, so strict=false is
-	// not lax on a machine or lane with KEPLOY_STRICT_MOCK_WINDOW=1 set — the lax
-	// subtest would silently pass even with the bug restored. Pin both knobs off.
-	prevOverride, prevExplicitOff := strictWindowEnvOverride, strictWindowEnvExplicitOff
-	strictWindowEnvOverride, strictWindowEnvExplicitOff = false, false
-	t.Cleanup(func() {
-		strictWindowEnvOverride, strictWindowEnvExplicitOff = prevOverride, prevExplicitOff
-	})
-
 	for _, strict := range []bool{true, false} {
 		name := "lax"
 		if strict {
@@ -101,11 +92,6 @@ func TestAMockInFlightWhenTheWindowBeganIsKeptPerTest(t *testing.T) {
 		}
 		return m
 	}
-	prevOverride, prevExplicitOff := strictWindowEnvOverride, strictWindowEnvExplicitOff
-	strictWindowEnvOverride, strictWindowEnvExplicitOff = false, false
-	t.Cleanup(func() {
-		strictWindowEnvOverride, strictWindowEnvExplicitOff = prevOverride, prevExplicitOff
-	})
 	namesOf := func(ms []*models.Mock) []string {
 		names := []string{}
 		for _, m := range ms {
@@ -134,16 +120,10 @@ func TestAMockInFlightWhenTheWindowBeganIsKeptPerTest(t *testing.T) {
 					mk("before-gap", 50*time.Millisecond, 1050*time.Millisecond, stated),
 					failure, session, carry,
 				}, after, before, strict, first, from, strictWindow)
-				kept := !from.IsZero() && (strictWindow || stated)
+				kept := !from.IsZero()
 				wantKept, wantPromoted := []string{}, []string{"session"}
 				if kept {
 					wantKept = []string{"in-flight"}
-				}
-				if !strict && !stated {
-					wantPromoted = []string{"at-gap-start", "before-gap", "carry", "gap-only", "session"}
-					if !kept {
-						wantPromoted = []string{"at-gap-start", "before-gap", "carry", "gap-only", "in-flight", "session"}
-					}
 				}
 				if got := namesOf(filtered); !reflect.DeepEqual(got, wantKept) {
 					t.Fatalf("strict=%v strictWindow=%v stated=%v inFlightFrom=%v: per-test slice %v, want %v", strict, strictWindow, stated, from, got, wantKept)
@@ -174,11 +154,6 @@ func TestAPollPlacedAtItsAnswerIsFilteredByItsAnswer(t *testing.T) {
 				ReqTimestampMock: first.Add(req), ResTimestampMock: first.Add(res)},
 			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true}}
 	}
-	prevOverride, prevExplicitOff := strictWindowEnvOverride, strictWindowEnvExplicitOff
-	strictWindowEnvOverride, strictWindowEnvExplicitOff = false, false
-	t.Cleanup(func() {
-		strictWindowEnvOverride, strictWindowEnvExplicitOff = prevOverride, prevExplicitOff
-	})
 	namesOf := func(ms []*models.Mock) []string {
 		names := []string{}
 		for _, m := range ms {
@@ -198,9 +173,6 @@ func TestAPollPlacedAtItsAnswerIsFilteredByItsAnswer(t *testing.T) {
 			t.Fatalf("strict=%v: per-test slice %v, want %v", strict, got, want)
 		}
 		wantPromoted := []string{}
-		if !strict {
-			wantPromoted = []string{"boot-poll-later", "poll-later"}
-		}
 		if got := namesOf(promoted); !reflect.DeepEqual(got, wantPromoted) {
 			t.Fatalf("strict=%v: session pool %v, want %v", strict, got, wantPromoted)
 		}

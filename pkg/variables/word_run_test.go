@@ -6,8 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // uuidBinds is the bindings one call makes at each word of id, a UUID at
@@ -140,7 +138,6 @@ func TestWordRuns_ConsecutiveWordsOfOneTextAreOneRun(t *testing.T) {
 // word is checked alone, and the group equal by chance is refused, as main
 // refuses it.
 func TestTable_AGroupTwoFreshUUIDsShareByChanceBinds(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	rng := rand.New(rand.NewSource(20261103))
 	uuid := func(version string) string {
 		return fmt.Sprintf("%08x-%04x-%s-%04x-%012x", rng.Uint32(), rng.Intn(1<<16), version, 0x8000|rng.Intn(1<<14), rng.Int63n(1<<48))
@@ -229,23 +226,11 @@ func TestTwoValues_WordRuns(t *testing.T) {
 		{"aligned at the shared word, not at the first", word("c0", "41a3", "4c89", "41a3-w", "4c89-b", 0), word("k4", "41a3", "4011", "p-q-r-x-41a3-y", "e-f-g-c-4011-d", 4), false},
 		{"the one neighbour, before the shared word, differs", word("a1", "41a3", "4011", "z-41a3", "a-4011", 1), word("b1", "41a3", "4c89", "x-41a3", "c-4c89", 1), false},
 	}
-	t.Run("switch on", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
-		for _, c := range cases {
-			if got := TwoValues(c.held, c.b); got != c.refused {
-				t.Errorf("%s: TwoValues = %v, want %v", c.name, got, c.refused)
-			}
+	for _, c := range cases {
+		if got := TwoValues(c.held, c.b); got != c.refused {
+			t.Errorf("%s: TwoValues = %v, want %v", c.name, got, c.refused)
 		}
-	})
-	t.Run("switch off: main's word by word check", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		for _, c := range cases {
-			main := !c.held.Given && c.held.Name != c.b.Name && c.held.Value == c.b.Value && c.held.Recorded != c.b.Recorded
-			if got := TwoValues(c.held, c.b); got != main {
-				t.Errorf("%s: TwoValues = %v, want main's %v", c.name, got, main)
-			}
-		}
-	})
+	}
 }
 
 // textBindsHeld is one call's bindings at every word of each text's value,
@@ -292,7 +277,6 @@ func textBindsNamed(t *testing.T, elsewhere func(string) bool, of func(string, i
 // (each UUID then one value by its form, held whole elsewhere or not), and
 // are refused, as main refuses them, where learning names no value.
 func TestTable_OneUUIDWhereTwoWereRecordedBesideAnAdjacentBoundUUIDIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const (
 		recA  = "6f9619ff-8b86-4011-b42d-00c04fc964ff"
 		recB  = "c9bf9e57-1685-4c89-bafb-ff5af830be8a"
@@ -373,13 +357,6 @@ func TestTable_OneUUIDWhereTwoWereRecordedBesideAnAdjacentBoundUUIDIsRefused(t *
 			var tb Table
 			if bad, with, _, ok := tb.BindAll(tb.Gen(), chance()); !ok {
 				t.Fatalf("%s/%s beside %s (group 41a3 equal by chance) did not bind: %+v beside %+v", liveX, liveY, liveZ, bad, with)
-			}
-		})
-		t.Run("switch off: the group equal by chance is refused, as main", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
-			var tb Table
-			if _, with, _, ok := tb.BindAll(tb.Gen(), chance()); ok || with.Name == "" {
-				t.Fatalf("with the switch off, %s/%s beside %s bound; main refuses one live word of two recorded", liveX, liveY, liveZ)
 			}
 		})
 	}
@@ -530,7 +507,6 @@ func TestWordRuns_AStretchItsMockHoldsElsewhereIsAValueOfItsOwn(t *testing.T) {
 // group of the appIds equal by chance, still bind; named no learned value,
 // they are refused, as main refuses them.
 func TestTable_OneWordBesideAnotherHeldValueIsItsOwnValue(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const (
 		recA  = "6f9619ff-8b86-4011-b42d-00c04fc964ff"
 		recB  = "c9bf9e57-1685-4c89-bafb-ff5af830be8a"
@@ -614,7 +590,6 @@ func TestTable_OneWordBesideAnotherHeldValueIsItsOwnValue(t *testing.T) {
 // count, and the recording does not say which. The control holds the cid
 // and the appId too, and the last row names "<B>/3" one learned value.
 func TestTable_OneWordWhereTwoWereRecordedBesideOtherValuesIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const (
 		recA  = "6f9619ff-8b86-4011-b42d-00c04fc964ff"
 		recB  = "c9bf9e57-1685-4c89-bafb-ff5af830be8a"

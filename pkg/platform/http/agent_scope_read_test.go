@@ -14,7 +14,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -41,27 +40,17 @@ func TestAgentClient_GetScopeWindowsIsTheFinalRead(t *testing.T) {
 	a := &AgentClient{logger: zap.NewNop(), client: http.Client{}, conf: &config.Config{Agent: config.Agent{AgentURI: srv.URL}}}
 	ctx := context.Background()
 
-	t.Setenv(provenswitch.Env, "1")
 	got, err := a.GetScopeWindows(ctx)
 	if err != nil || len(got) != 1 || got[0].Name != "TestA" {
 		t.Fatalf("got %+v, %v", got, err)
 	}
-	t.Setenv(provenswitch.Env, "")
-	if got, err := a.GetScopeWindows(ctx); err != nil || len(got) != 1 {
-		t.Fatalf("switch off: got %+v, %v", got, err)
-	}
-	if len(queries) != 2 || queries[0] != "final=1" || queries[1] != "" {
-		t.Fatalf("queries %q, want final=1 under the switch, then the plain read with it off", queries)
+	if len(queries) != 1 || queries[0] != "final=1" {
+		t.Fatalf("queries %q, want [final=1]", queries)
 	}
 
 	status = http.StatusNotFound
-	t.Setenv(provenswitch.Env, "")
-	if got, err := a.GetScopeWindows(ctx); err != nil || got != nil {
-		t.Fatalf("switch off, an older agent: got %+v, %v, want no windows and no error", got, err)
-	}
-	t.Setenv(provenswitch.Env, "1")
 	if _, err := a.GetScopeWindows(ctx); err == nil {
-		t.Fatal("switch on, an agent without the read: want an error")
+		t.Fatal("an agent without the read: want an error")
 	}
 }
 
@@ -71,7 +60,6 @@ func TestAgentClient_GetScopeWindowsIsTheFinalRead(t *testing.T) {
 func TestAgentClient_PushProvenTable(t *testing.T) {
 	// The bodies below carry no declared session calls, which the table
 	// carries under the switch (TestTheScopeTableCarriesTheDeclaredSessionCalls).
-	t.Setenv(provenswitch.Env, "")
 	var bodies []string
 	status := http.StatusOK
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -124,15 +112,15 @@ func TestAgentClient_PushProvenTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		`{"mappings":{"o::TestA":["mock-3"]},"pool":{"o":["mock-1","mock-2"]},"worker":{"o":["mock-2"]}}`,
-		`{"mappings":{"o::TestA":[]},"pool":{}}`,
-		`{"mappings":{"o::TestA":[]},"pool":{},"windows":[{"testCase":"o::TestA","start":"2026-01-02T03:04:05Z","end":"2026-01-02T03:04:06Z"}]}`,
-		`{"mappings":{"o::TestA":["mock-3"]},"pool":{},"given":{"o::TestA":[{"name":"given:nonce","value":"1761","source":"a_test.go:9"}]}}`,
-		`{"mappings":{"o::TestA":["mock-3","mock-4"]},"pool":{},"repeatReads":{"o::TestA":[{"name":"onboarding","mocks":["mock-3","mock-4"]}]}}`,
-		`{"mappings":{"o::TestA":["mock-3"],"o::TestB":[]},"pool":{"o":["mock-2"]},"worker":{"o":["mock-2"]},"trails":{"mock-2":"o::TestA"}}`,
-		`{"mappings":{"o::TestA":["mock-3"]},"pool":{},"notRequired":{"o::TestA":["mock-3"]}}`,
-		`{"mappings":{"o::TestA":[]},"pool":{"o":["mock-2"]},"worker":{"o":["mock-2"]},"skippedReads":{"mock-2":"o::TestCRUD"}}`,
-		`{"mappings":{"o::TestA":[]},"pool":{},"timeForm":true}`,
+		`{"mappings":{"o::TestA":["mock-3"]},"sessionCalls":{"rules":null},"pool":{"o":["mock-1","mock-2"]},"worker":{"o":["mock-2"]}}`,
+		`{"mappings":{"o::TestA":[]},"sessionCalls":{"rules":null},"pool":{}}`,
+		`{"mappings":{"o::TestA":[]},"sessionCalls":{"rules":null},"pool":{},"windows":[{"testCase":"o::TestA","start":"2026-01-02T03:04:05Z","end":"2026-01-02T03:04:06Z"}]}`,
+		`{"mappings":{"o::TestA":["mock-3"]},"sessionCalls":{"rules":null},"pool":{},"given":{"o::TestA":[{"name":"given:nonce","value":"1761","source":"a_test.go:9"}]}}`,
+		`{"mappings":{"o::TestA":["mock-3","mock-4"]},"sessionCalls":{"rules":null},"pool":{},"repeatReads":{"o::TestA":[{"name":"onboarding","mocks":["mock-3","mock-4"]}]}}`,
+		`{"mappings":{"o::TestA":["mock-3"],"o::TestB":[]},"sessionCalls":{"rules":null},"pool":{"o":["mock-2"]},"worker":{"o":["mock-2"]},"trails":{"mock-2":"o::TestA"}}`,
+		`{"mappings":{"o::TestA":["mock-3"]},"sessionCalls":{"rules":null},"pool":{},"notRequired":{"o::TestA":["mock-3"]}}`,
+		`{"mappings":{"o::TestA":[]},"sessionCalls":{"rules":null},"pool":{"o":["mock-2"]},"worker":{"o":["mock-2"]},"skippedReads":{"mock-2":"o::TestCRUD"}}`,
+		`{"mappings":{"o::TestA":[]},"sessionCalls":{"rules":null},"pool":{},"timeForm":true}`,
 	}
 	if !slices.Equal(bodies, want) {
 		t.Fatalf("posted %q, want %q", bodies, want)
@@ -157,7 +145,6 @@ func TestAgentClient_PushProvenTable(t *testing.T) {
 func TestAgentClient_PushProvenTableIsReappliedWithItsWindows(t *testing.T) {
 	// The body below carries no declared session calls, which the table
 	// carries under the switch (TestTheScopeTableCarriesTheDeclaredSessionCalls).
-	t.Setenv(provenswitch.Env, "")
 	var bodies []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/scope/table" {
@@ -193,7 +180,7 @@ func TestAgentClient_PushProvenTableIsReappliedWithItsWindows(t *testing.T) {
 	if err := a.session().reapply(context.Background(), zap.NewNop()); err != nil {
 		t.Fatal(err)
 	}
-	want := `{"mappings":{"o::TestA":["mock-3"]},"pool":{"o":["mock-1"]},"windows":[{"testCase":"o::TestA","start":"2026-01-02T03:04:05Z","end":"2026-01-02T03:04:06Z"}],"given":{"o::TestA":[{"name":"given:nonce","value":"1761","source":"a_test.go:9"}]},"worker":{"o":["mock-1"]},"trails":{"mock-1":"o::TestA"},"timeForm":true,"repeatReads":{"o::TestA":[{"name":"onboarding","mocks":["mock-3","mock-3"]}]},"notRequired":{"o::TestA":["mock-3"]},"skippedReads":{"mock-1":"o::TestCRUD"},"background":["mock-1"]}`
+	want := `{"mappings":{"o::TestA":["mock-3"]},"sessionCalls":{"rules":null},"pool":{"o":["mock-1"]},"windows":[{"testCase":"o::TestA","start":"2026-01-02T03:04:05Z","end":"2026-01-02T03:04:06Z"}],"given":{"o::TestA":[{"name":"given:nonce","value":"1761","source":"a_test.go:9"}]},"worker":{"o":["mock-1"]},"trails":{"mock-1":"o::TestA"},"timeForm":true,"repeatReads":{"o::TestA":[{"name":"onboarding","mocks":["mock-3","mock-3"]}]},"notRequired":{"o::TestA":["mock-3"]},"skippedReads":{"mock-1":"o::TestCRUD"},"background":["mock-1"]}`
 	if !slices.Equal(bodies, []string{want, want}) {
 		t.Fatalf("posted %q, want the table, its windows, its givens, its worker scope, its trails, its repeated reads, its not-required marks, its skipped reads, its background recordings and its time default twice: %q", bodies, want)
 	}
@@ -225,7 +212,6 @@ func TestTheScopeTableCarriesTheDeclaredSessionCalls(t *testing.T) {
 		return a.PushProvenTable(context.Background(), map[string][]string{"o::TestA": {}}, map[string][]string{"o": {}}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, false)
 	}
 	rule := models.SessionCallRule{Host: "rates.example.com", Method: "GET", PathPrefix: "/rates"}
-	t.Setenv(provenswitch.Env, "1")
 	models.SetSessionCalls([]models.SessionCallRule{rule})
 	answer = `{"status":"ok","served":["sessionCalls"]}`
 	if err := push(); err != nil {
@@ -244,14 +230,6 @@ func TestTheScopeTableCarriesTheDeclaredSessionCalls(t *testing.T) {
 	}
 	if posted.SessionCalls == nil || len(posted.SessionCalls.Rules) != 0 {
 		t.Fatalf("none declared: the table carried %+v; want an empty declaration", posted.SessionCalls)
-	}
-	t.Setenv(provenswitch.Env, "")
-	models.SetSessionCalls([]models.SessionCallRule{rule})
-	if err := push(); err != nil {
-		t.Fatal(err)
-	}
-	if posted.SessionCalls != nil {
-		t.Fatalf("off the switch the table carried %+v", posted.SessionCalls)
 	}
 }
 

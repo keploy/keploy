@@ -300,9 +300,7 @@ func TestMissingDepLogNamesAndUnmadeRowsNeverLeakSecrets(t *testing.T) {
 
 func TestReplayRunDepLogsWriteNoSecretAtAnyLevel(t *testing.T) {
 	cases := adversarialCredCases()
-	// The package's TestMain clears KEPLOY_PROVEN, so each row sets the
-	// switch: under it the per-test line is the Error line whatever the flag.
-	for _, row := range []struct{ proven, assertDeps bool }{{false, false}, {false, true}, {true, false}} {
+	for _, row := range []struct{ proven, assertDeps bool }{{true, false}, {true, true}} {
 		proven, assertDeps := row.proven, row.assertDeps
 		errorLine := assertDeps || proven
 		mode := "debug_reported_only"
@@ -329,7 +327,6 @@ func TestReplayRunDepLogsWriteNoSecretAtAnyLevel(t *testing.T) {
 				pinWindows(h)
 				h.replayer.config.Command = "./app"
 				h.replayer.config.CommandType = string(utils.Native)
-				h.replayer.config.Test.MaxFlakyChecks = 1
 				h.replayer.config.Test.AssertDependencies = assertDeps
 
 				var mocks []*models.Mock

@@ -12,7 +12,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	yamlLib "go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -87,7 +86,6 @@ func hashOf(t *testing.T, r *fakeRekeyer, keployDir, path string) string {
 func TestAWriteThatRewritesARecordingReKeysIt(t *testing.T) {
 	for _, format := range []yamlLib.Format{yamlLib.FormatYAML, yamlLib.FormatJSON} {
 		t.Run(string(format), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			dir := t.TempDir()
 			ts := NewWithFormat(zap.NewNop(), dir, format)
 			r := &fakeRekeyer{}
@@ -131,14 +129,6 @@ func TestAWriteThatRewritesARecordingReKeysIt(t *testing.T) {
 			if got := r.told(); len(got) != 2 || got[1] != "set-1/t1 "+old+" -> "+hashOf(t, r, dir, path) {
 				t.Fatalf("re-keyed %v after InsertTestCase over t1", got)
 			}
-
-			t.Setenv(provenswitch.Env, "")
-			if err := ts.UpdateTestCase(t.Context(), namedTC("t1", "http://api.test/d"), "set-1", false); err != nil {
-				t.Fatal(err)
-			}
-			if got := r.told(); len(got) != 2 {
-				t.Fatalf("without the switch a write was re-keyed: %v", got)
-			}
 		})
 	}
 }
@@ -147,7 +137,6 @@ func TestAWriteThatRewritesARecordingReKeysIt(t *testing.T) {
 // replaces: a request body keploy keeps beside the test case is rewritten
 // before the test case file, which itself may not change at all.
 func TestTheOldHashIsTakenBeforeTheAssetsAreReplaced(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	dir := t.TempDir()
 	ts := New(zap.NewNop(), dir)
 	r := &fakeRekeyer{}
@@ -177,7 +166,6 @@ func TestTheOldHashIsTakenBeforeTheAssetsAreReplaced(t *testing.T) {
 // group is in place, and the config names no recording. A group that could
 // not be stored re-keys nothing.
 func TestAGroupOfFilesReKeysEachTestCaseItRewrites(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	dir := t.TempDir()
 	ts := New(zap.NewNop(), dir)
 	for _, name := range []string{"t1", "t2"} {
@@ -228,7 +216,6 @@ func TestAGroupOfFilesReKeysEachTestCaseItRewrites(t *testing.T) {
 // is said: the write stands, the entry that named the recording goes stale,
 // and the test runs. Neither fails the write.
 func TestAReKeyThatCannotBeDoneIsSaidAndTheWriteStands(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name string
 		r    *fakeRekeyer
@@ -263,7 +250,6 @@ func TestAReKeyThatCannotBeDoneIsSaidAndTheWriteStands(t *testing.T) {
 // the recording's assets: the entry stays on what it named, and goes stale
 // if that is no longer on disk.
 func TestAFailedWriteReKeysNothing(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	dir := t.TempDir()
 	ts := New(zap.NewNop(), dir)
 	big := func(c string) *models.TestCase {
@@ -290,7 +276,6 @@ func TestAFailedWriteReKeysNothing(t *testing.T) {
 // test case of it: the group is refused, with why, the file is left as it
 // was, and nothing is re-keyed.
 func TestAGroupFileOutsideTheStoreIsNotReKeyed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	dir, other := t.TempDir(), t.TempDir()
 	ts, elsewhere := New(zap.NewNop(), dir), New(zap.NewNop(), other)
 	if err := elsewhere.UpdateTestCase(t.Context(), namedTC("t1", "http://api.test/a"), "set-1", false); err != nil {
@@ -323,7 +308,6 @@ func TestAGroupFileOutsideTheStoreIsNotReKeyed(t *testing.T) {
 // write in between re-keys nothing, and a rewrite of the set inside it is
 // its own. Nothing without the switch.
 func TestASetRewriteReKeysEachRecordingOnceWhenItIsDone(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	dir := t.TempDir()
 	ts := New(zap.NewNop(), dir)
 	for _, name := range []string{"t1", "t2", "t3"} {
@@ -374,10 +358,5 @@ func TestASetRewriteReKeysEachRecordingOnceWhenItIsDone(t *testing.T) {
 	}
 	if got := r.told(); len(got) != 3 {
 		t.Fatalf("a write after the rewrite re-keyed %v", got)
-	}
-
-	t.Setenv(provenswitch.Env, "")
-	if w, err := BeginSetRewrite(zap.NewNop(), dir, "set-1"); w != nil || err != nil {
-		t.Fatalf("a rewrite without the switch: %v, %v", w, err)
 	}
 }

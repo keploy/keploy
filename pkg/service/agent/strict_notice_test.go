@@ -42,9 +42,8 @@ func sendKeployTestCalls(t *testing.T, a *Agent, strict, exactStaging bool) {
 }
 
 func TestStrictMockWindowIsNotAnInfoNotice(t *testing.T) {
-	if pkg.IsStrictMockWindow(false) || !pkg.IsStrictMockWindow(true) {
-		t.Fatal("KEPLOY_STRICT_MOCK_WINDOW is set in this test's environment, which decides strict mode " +
-			"for the whole process: unset it to run this test")
+	if !pkg.IsStrictMockWindow(false) || !pkg.IsStrictMockWindow(true) {
+		t.Fatal("strict mock window containment must always be enabled")
 	}
 	cases := []struct {
 		name         string
@@ -55,7 +54,7 @@ func TestStrictMockWindowIsNotAnInfoNotice(t *testing.T) {
 	}{
 		{name: "strict on, the default", strict: true, wantOn: 1, wantPerTest: 3},
 		{name: "strict on, keploy mock replay's staging", strict: true, exactStaging: true},
-		{name: "strict off", strict: false},
+		{name: "strict=false still enforces strict containment", strict: false, wantOn: 1, wantPerTest: 3},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,16 +81,6 @@ func TestStrictMockWindowIsNotAnInfoNotice(t *testing.T) {
 			for _, e := range on {
 				if e.Level != zapcore.DebugLevel {
 					t.Errorf("%q logged at %s, want debug", strictOnMsg, e.Level)
-				}
-				if got := e.ContextMap()["opt_out_config"]; got != "test.strictMockWindow: false" {
-					t.Errorf("%q opt_out_config = %v, want the config key", strictOnMsg, got)
-				}
-				// Strict came from the per-call flag; the env var is unset.
-				if got := e.ContextMap()["viaPerCallFlag"]; got != true {
-					t.Errorf("%q viaPerCallFlag = %v, want true", strictOnMsg, got)
-				}
-				if got := e.ContextMap()["viaEnvOverride"]; got != false {
-					t.Errorf("%q viaEnvOverride = %v, want false", strictOnMsg, got)
 				}
 			}
 			if got := logs.FilterMessage(strictPerTestMsg).FilterLevelExact(zapcore.DebugLevel).Len(); got != tc.wantPerTest {

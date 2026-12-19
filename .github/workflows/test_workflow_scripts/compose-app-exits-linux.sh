@@ -156,7 +156,7 @@ record() {
   local name=$1 proven=$2 flags=${3:-} log="$1.log" pid rc i before=$FAIL failed=0
   sudo rm -rf keploy
   : > "$log"
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN="$proven" "$RECORD_BIN" record -c "docker compose ${flags:+$flags }up" --container-name "cae-app-$ID" \
+  sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "docker compose ${flags:+$flags }up" --container-name "cae-app-$ID" \
     --disable-tele --debug > "$log" 2>&1 &
   pid=$!
   if await "$log" "$pid" "APP LISTENING" 1; then
@@ -232,20 +232,14 @@ ended_at_markers() {
   fi
 }
 
-echo "== 1. a compose app that exits on its own, the switch off =="
-record exits-off ""
-saved_all exits-off
-ended_at_markers exits-off
+echo "== 1. a compose app that exits on its own =="
+record exits 1
+saved_all exits
+ended_at_markers exits
 cleanup
 
-echo "== 2. a compose app that exits on its own, under the proven switch =="
-record exits-on 1
-saved_all exits-on
-ended_at_markers exits-on
-cleanup
-
-echo "== 3. a compose command naming its project (-p), the switch off =="
-record exits-project "" "-p $PROJECT"
+echo "== 2. a compose command naming its project (-p) =="
+record exits-project 1 "-p $PROJECT"
 saved_all exits-project
 ended_at_markers exits-project
 cleanup

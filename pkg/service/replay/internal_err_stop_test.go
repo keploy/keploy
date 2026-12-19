@@ -24,7 +24,6 @@ func startTwoSets(t *testing.T, h *prRun) ([]string, string, int) {
 	h.replayer.testDB = twoPRSetsDB{h.replayer.testDB.(*prTestDB)}
 	h.replayer.config.Command = "./app"
 	h.replayer.config.CommandType = string(utils.Native)
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	core, logs := observer.New(zapcore.DebugLevel)
 	h.replayer.logger = zap.New(core)
 	saved := utils.ErrCode

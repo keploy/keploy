@@ -2,8 +2,6 @@ package models
 
 import (
 	"slices"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // DeclaredSessionCalls hands an agent, over its control plane, the session
@@ -30,9 +28,6 @@ type DeclaredSessionCalls struct {
 // Rules; nil with the switch off, which leaves the agent's as they are, as
 // before.
 func DeclaredSessionCallsToHand() *DeclaredSessionCalls {
-	if !provenswitch.On() {
-		return nil
-	}
 	d := &DeclaredSessionCalls{}
 	if rules := sessionCalls.Load(); rules != nil {
 		d.Rules = slices.Clone(*rules)

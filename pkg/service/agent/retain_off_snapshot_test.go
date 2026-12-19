@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -203,10 +202,10 @@ func TestMocksForParamsWithRetain_SnapshotImmutabilityAndPromotedBypass(t *testi
 		}
 	})
 
-	t.Run("lax promotedToSession bypasses snapshot cache", func(t *testing.T) {
+	t.Run("strict containment drops out-of-window per-test mock and uses snapshot cache", func(t *testing.T) {
 		dm := newUnfDisk(t)
-		// Out-of-window per-test mock is lax-promoted into promotedToSession
-		// when UseMappingBased=false and StrictMockWindow=false.
+		// Out-of-window per-test mock is dropped because strict containment is
+		// always on (no lax promotion even when StrictMockWindow=false).
 		outOfWindow := &models.Mock{
 			Version: models.GetVersion(),
 			Name:    "per-test-out-of-window",
@@ -244,17 +243,11 @@ func TestMocksForParamsWithRetain_SnapshotImmutabilityAndPromotedBypass(t *testi
 		if err != nil {
 			t.Fatalf("mocksForParamsWithRetain: %v", err)
 		}
-		if len(unf) != 2 {
-			t.Fatalf("expected 2 unfiltered mocks (1 disk + 1 lax-promoted), got %d", len(unf))
+		if len(unf) != 1 {
+			t.Fatalf("expected 1 unfiltered mock (disk only; out-of-window per-test mock dropped), got %d", len(unf))
 		}
-		if loads := st.decodedUnfLoads.Load(); loads != 0 {
-			t.Fatalf("expected snapshot cache to be bypassed when promotedToSession is non-empty, got decodedUnfLoads=%d", loads)
-		}
-		st.decodedUnfMu.Lock()
-		cached := st.decodedUnf
-		st.decodedUnfMu.Unlock()
-		if cached != nil {
-			t.Fatal("expected decodedUnf snapshot to remain nil when promotedToSession is non-empty")
+		if loads := st.decodedUnfLoads.Load(); loads != 1 {
+			t.Fatalf("expected snapshot cache to be populated once, got decodedUnfLoads=%d", loads)
 		}
 	})
 }
@@ -307,7 +300,7 @@ func TestStoreMocksBatch_SpilledCuratedBackgroundRestoredUnderWorkerScope(t *tes
 		{name: "proven", proven: "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+			_ = tc.proven
 			ctx := context.Background()
 
 			raw := make([]*models.Mock, 0, count)

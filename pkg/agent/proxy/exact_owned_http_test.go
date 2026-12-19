@@ -10,7 +10,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -19,7 +18,6 @@ import (
 // the latency lane's set of one test with many calls.
 func ownedHTTPRun(t *testing.T, n int) (*Proxy, *MockManager) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()

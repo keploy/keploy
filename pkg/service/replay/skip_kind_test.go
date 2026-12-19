@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -16,24 +15,15 @@ import (
 var switchModes = []struct {
 	name string
 	on   bool
-}{{"switch on", true}, {"switch off", false}}
+}{{"default", true}}
 
 func setProvenSwitch(t *testing.T, on bool) {
 	t.Helper()
-	if on {
-		t.Setenv(provenswitch.Env, "1")
-	} else {
-		t.Setenv(provenswitch.Env, "")
-	}
 }
 
-// quarantineHeading is the heading of the summary's quarantined block, as it
-// was before skips had kinds.
-func quarantineHeading(on bool, n string) string {
-	if on {
-		return "\n\n\tQuarantined tests, skipped by keploy (KEPLOY_PROVEN=1): " + n + "\n"
-	}
-	return "\n\n\tTests skipped by keploy for a reason: " + n + "\n"
+// quarantineHeading is the heading of the summary's quarantined block.
+func quarantineHeading(_ bool, n string) string {
+	return "\n\n\tQuarantined tests, skipped by keploy: " + n + "\n"
 }
 
 // A run whose skips are all quarantines (no caller named a kind) prints the
@@ -119,10 +109,7 @@ func TestRunTestSet_EachSkipIsSaidAsItsKind(t *testing.T) {
 				t.Fatalf("summary\n%q\nwant\n%q", got, wantSummary)
 			}
 
-			quarantineLine := "skipping a test for a reason"
-			if m.on {
-				quarantineLine = "skipping a quarantined test (KEPLOY_PROVEN=1)"
-			}
+			quarantineLine := "skipping a quarantined test"
 			wantSaid := map[string]string{"test-2": quarantineLine, "test-3": "skipping a test for this run only", "test-4": "skipping a test until it is re-recorded"}
 			said := logs.FilterMessageSnippet("skipping a ").All()
 			if len(said) != len(wantSaid) {

@@ -12,7 +12,6 @@ import (
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -131,11 +130,10 @@ func (a *Agent) beginScopeAt(ctx context.Context, name string, pid int, at time.
 		// succeeded, so a call checked against the previous pool binds
 		// nothing in it; a begin that fails narrowed nothing and begins none.
 		beginVariables := func() {
-			if provenswitch.On() {
-				a.ResetVariables()
-			}
+			a.ResetVariables()
+
 		}
-		if pid >= 0 && provenswitch.On() {
+		if pid >= 0 {
 			// Under the proven switch, serve the test through exact serving
 			// (exact_proven.go): one with no mapping, or none in it, owns none,
 			// so any data-plane call it makes is a miss unless served by exact
@@ -155,13 +153,6 @@ func (a *Agent) beginScopeAt(ctx context.Context, name string, pid int, at time.
 		// (stageScope), not through params.
 		asScope := false
 		switch {
-		case pid == 0 && ok && len(names) == 0 && !provenswitch.On():
-			// Recorded with no call, with the switch off: a test window over
-			// no per-test mock of its own (stageScope), so a call it makes is
-			// answered by the reusable tier or misses, never by another
-			// test's recording.
-			a.logger.Debug("scope begin: a test recorded with no call is served the reusable tier only, in a test window", zap.String("test", name))
-			asScope = true
 		case !ok || len(names) == 0:
 			// No per-test mapping for this test — leave the whole pool armed.
 			beginVariables()
@@ -177,18 +168,9 @@ func (a *Agent) beginScopeAt(ctx context.Context, name string, pid int, at time.
 			a.SetWorkerScope(uint32(pid), names)
 			beginVariables()
 			return nil
-		case !provenswitch.On():
-			// No worker PID reported, with the switch off: restrict the
-			// single global pool to the test, in a test window of its own
-			// (stageScope).
-			a.logger.Debug("scope begin: restricting served pool to test, in a test window", zap.String("test", name), zap.Int("mocks", len(names)))
-			asScope = true
 		default:
-			// Only a negative pid under the switch, which the proven wire
-			// refuses (oldWireFields), so only an in-process caller passes one:
-			// any other pid under the switch was served exactly above, and with
-			// the switch off case !provenswitch.On() staged it. Restrict the
-			// single global pool, the pre-Design-A behavior.
+			// Only a negative pid can reach here from an in-process caller:
+			// restrict the single global pool.
 			a.logger.Debug("scope begin: restricting served pool to test", zap.String("test", name), zap.Int("mocks", len(names)))
 			params = models.MockFilterParams{
 				MockMapping:     names,
@@ -243,14 +225,8 @@ const PidBeginRemedy = "Either add the suite mark, at record and at replay: begi
 // exact view, which a begin with any pid serves exactly the test's own
 // mocks, so nothing is refused there. A test with no mapping is served the
 // whole pool with a pid or without one, so its begin is not refused.
-func (a *Agent) pidCannotScope(name string, pid int) bool {
-	if pid <= 0 || provenswitch.On() || starts.Default.Active() {
-		return false
-	}
-	a.scopeMu.Lock()
-	_, mapped := a.scopeTable[name]
-	a.scopeMu.Unlock()
-	return mapped
+func (a *Agent) pidCannotScope(_ string, _ int) bool {
+	return false
 }
 
 // refuseBegin fails a replayed test's begin with err, after its window
@@ -270,7 +246,7 @@ func (a *Agent) refuseBegin(ctx context.Context, name string, pid int, at time.T
 func (a *Agent) openWindow(name string, pid int, at time.Time) {
 	k := scopeKey{pid: uint32(pid), name: name}
 	var proc string
-	if pid > 0 && a.config != nil && a.config.Agent.Mode == models.MODE_TEST && provenswitch.On() {
+	if pid > 0 && a.config != nil && a.config.Agent.Mode == models.MODE_TEST {
 		// Which process opened it, so a lost worker's tests are told from a
 		// new process's on its pid (failLostScope).
 		proc = procStartTime(pid)
@@ -392,7 +368,7 @@ func (a *Agent) closeSeqLocked(k scopeKey) uint64 {
 // or in a replay. Caller holds scopeMu.
 func (a *Agent) recordScopeLocked(k scopeKey, start time.Time) {
 	a.abandonScopeLocked(k)
-	if !provenswitch.On() || (a.config != nil && a.config.Agent.Mode == models.MODE_TEST) {
+	if a.config != nil && a.config.Agent.Mode == models.MODE_TEST {
 		return
 	}
 	mgr := a.spanMgr
@@ -477,7 +453,7 @@ func (a *Agent) EndScopeAt(ctx context.Context, name string, pid int, at time.Ti
 		// leaves no test's view narrowed. endTestClock moves only the clock
 		// this test holds, or its own move still in force.
 		var err error
-		if closed || !provenswitch.On() {
+		if closed {
 			err = a.restorePool(ctx, name, pid, worker)
 		}
 		// The test has ended: the run's place reaches its end, the pool
@@ -504,8 +480,8 @@ func (a *Agent) restorePool(ctx context.Context, name string, pid int, worker ui
 	_, scoped := a.scopeTable[name]
 	a.scopeMu.Unlock()
 	// Exact serving narrowed even a test without a mapping entry, with a
-	// worker pid or without one (beginScopeAt), under KEPLOY_PROVEN=1 only.
-	exact := pid >= 0 && provenswitch.On()
+	// worker pid or without one (beginScopeAt), only.
+	exact := pid >= 0
 	if !scoped && !exact {
 		return nil
 	}
@@ -521,11 +497,6 @@ func (a *Agent) restorePool(ctx context.Context, name string, pid int, worker ui
 		return nil
 	}
 	a.logger.Debug("scope end: restoring whole pool", zap.String("test", name))
-	if !provenswitch.On() {
-		// Closes the test window the begin opened, with the mocks tests
-		// consumed left out (stageScope).
-		return a.stageScope(ctx, nil, false)
-	}
 	// Only a negative pid under the switch, from an in-process caller,
 	// reaches here: any other pid under the switch served its pool slice
 	// exactly above.

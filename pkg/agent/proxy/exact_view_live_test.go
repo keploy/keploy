@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -99,7 +98,6 @@ func liveMock(name string, kind models.Kind, at time.Time, session bool) *models
 // and the manager's walk, which reads the staged tier after the test's own,
 // gives what its whole read gives.
 func TestPerTestReadsGiveTheWalksAnswerOverRandomConsumesAndClaims(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	defer exactViewVerify.Store(exactViewVerify.Load())
 	exactViewVerify.Store(true)
 	rng := rand.New(rand.NewSource(7))
@@ -334,7 +332,6 @@ func TestScopedMockDb_PerTestWalkIsScopedToTheWorker(t *testing.T) {
 func TestAPerTestWalkOfAHeldStoreStopsWhereTheStagingMoved(t *testing.T) {
 	for _, keyed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "per-test walk", true: "keyed per-test walk"}[keyed], func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			now := time.Now()
 			first := r3Mock("t-jobs-1", now, "GET", "/jobs/1", "", `{"job":1}`)
 			second := r3Mock("t-jobs-2", now.Add(time.Millisecond), "GET", "/jobs/2", "", `{"job":2}`)

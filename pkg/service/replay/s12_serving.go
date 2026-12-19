@@ -1,6 +1,9 @@
 package replay
 
-import "sync"
+import (
+	"context"
+	"sync"
+)
 
 // WHO MAY TURN ON THE LOOSER BACKGROUND SERVING (the compatibility
 // audit's B3 and C2).
@@ -57,6 +60,61 @@ func S12Serving() bool {
 	reg := s12Serving.reg
 	s12Serving.mu.RUnlock()
 	return reg != nil && reg.enabled()
+}
+
+// EnsureS12ServingDefault enables S12 background serving by default when no
+// build-specific hook (such as enterprise's RegisterS12Serving) has been
+// registered. Safe to call repeatedly from CLI entrypoints.
+func EnsureS12ServingDefault() {
+	s12Serving.mu.Lock()
+	defer s12Serving.mu.Unlock()
+	if s12Serving.reg == nil {
+		s12Serving.reg = &s12Registration{enabled: func() bool { return true }}
+	}
+}
+
+// LegacyMigrationHook runs an automatic learn/re-record migration pass for
+// unmarked legacy recordings (mappings.yaml lacking RecordedWithS12Routing)
+// before exact replay so existing recordings continue working without a
+// manual re-record.
+type LegacyMigrationHook func(ctx context.Context, testSetID string) error
+
+type legacyMigrationReg struct {
+	fn LegacyMigrationHook
+}
+
+var legacyMigration struct {
+	mu  sync.RWMutex
+	reg *legacyMigrationReg
+}
+
+// RegisterLegacyMigrationHook registers a custom migration hook for unmarked
+// legacy recordings. Returns an unregister func for tests.
+func RegisterLegacyMigrationHook(fn LegacyMigrationHook) (unregister func()) {
+	if fn == nil {
+		panic("replay.RegisterLegacyMigrationHook: a nil func")
+	}
+	legacyMigration.mu.Lock()
+	defer legacyMigration.mu.Unlock()
+	reg := &legacyMigrationReg{fn: fn}
+	legacyMigration.reg = reg
+	return func() {
+		legacyMigration.mu.Lock()
+		defer legacyMigration.mu.Unlock()
+		if legacyMigration.reg == reg {
+			legacyMigration.reg = nil
+		}
+	}
+}
+
+func registeredLegacyMigrationHook() LegacyMigrationHook {
+	legacyMigration.mu.RLock()
+	reg := legacyMigration.reg
+	legacyMigration.mu.RUnlock()
+	if reg == nil {
+		return nil
+	}
+	return reg.fn
 }
 
 // s12Registration is one RegisterS12Serving call's.

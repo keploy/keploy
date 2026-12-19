@@ -14,7 +14,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -401,10 +400,9 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	if d.compact != nil {
 		var meta compactAddMeta
 		meta.listedKind = diskListsKind(m.Kind)
-		if provenswitch.On() {
-			meta.protocolPhase = m.IsProtocolPhase()
-			meta.clockID, meta.hasClock = d.internClockLocked(mockClock(m))
-		}
+		meta.protocolPhase = m.IsProtocolPhase()
+		meta.clockID, meta.hasClock = d.internClockLocked(mockClock(m))
+
 		if reqKeys := models.RequestKeys(m); len(reqKeys) > 0 {
 			meta.requestKeys = make([]string, 0, len(reqKeys))
 			for _, k := range reqKeys {
@@ -438,17 +436,16 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 		}
 		// The teardown bound reads which are protocol-phase (RangeTimes), under
 		// the proven switch only.
-		if provenswitch.On() {
-			if m.IsProtocolPhase() {
-				if d.phase == nil {
-					d.phase = make(map[string]bool)
-				}
-				d.phase[m.Name] = true
-			} else {
-				delete(d.phase, m.Name)
+		if m.IsProtocolPhase() {
+			if d.phase == nil {
+				d.phase = make(map[string]bool)
 			}
-			d.noteClockLocked(m.Name, mockClock(m))
+			d.phase[m.Name] = true
+		} else {
+			delete(d.phase, m.Name)
 		}
+		d.noteClockLocked(m.Name, mockClock(m))
+
 		for _, k := range models.RequestKeys(m) {
 			if d.byKey == nil {
 				d.byKey = make(map[string][]string)
@@ -489,9 +486,8 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	// keploy mock replay reads (recordedPorts.seed): its staging reads only
 	// what was recorded before the set's first test.
 	keys := []string{destinationKey(m)}
-	if provenswitch.On() {
-		keys = append(keys, reachedPortKey(m))
-	}
+	keys = append(keys, reachedPortKey(m))
+
 	for _, k := range keys {
 		if k == "" {
 			continue
@@ -1483,8 +1479,8 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 // (MockManager.RangeRecordedSet) tells a whole set only for a kind this
 // names, so a kind the disk does not list is never told whole with its
 // on-disk recordings missing.
-func diskListsKind(kind models.Kind) bool {
-	return provenswitch.On() || models.AnswerPlacedKind(kind)
+func diskListsKind(_ models.Kind) bool {
+	return true
 }
 
 // RangeKind calls visit, in recorded order (request time), with each on-disk

@@ -539,7 +539,7 @@ type TestModeInfo struct {
 	IsStartup bool `json:"-" bson:"-"`
 
 	// Concurrent is, on a copy exact serving serves an open test
-	// (KEPLOY_PROVEN), set for a recording the test shares with the tests whose
+	//, set for a recording the test shares with the tests whose
 	// requests were open beside its own at record time
 	// (ExactServing.Concurrent): a candidate, answered at most once in the
 	// staging by whichever of them makes its call, never required of the
@@ -575,7 +575,7 @@ type TestModeInfo struct {
 	IsAsyncLane bool `json:"-" yaml:"-" bson:"-"`
 
 	// ServedIn is, on a copy exact serving serves an open test
-	// (KEPLOY_PROVEN), the number of that test's view; zero on every other mock. A
+	//, the number of that test's view; zero on every other mock. A
 	// consume of a copy an earlier view served (a previous attempt of the
 	// same test) is refused. Runtime-only, like the fields above.
 	ServedIn uint64 `json:"-" bson:"-"`
@@ -588,7 +588,7 @@ type TestModeInfo struct {
 	StagedSet uint64 `json:"-" bson:"-"`
 
 	// RepeatRead is, on a test's own recording under exact serving
-	// (KEPLOY_PROVEN), the repeated read the replay named it in
+	//, the repeated read the replay named it in
 	// (ScopeTableReq.RepeatReads, MarkRepeatReads): the test recorded that
 	// read at least twice, every time with one answer. Exact serving
 	// answers such a read once more than recorded, and does not charge one

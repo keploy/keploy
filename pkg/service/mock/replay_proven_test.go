@@ -17,7 +17,6 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -46,9 +45,9 @@ func (s *skipPusher) PushScopeSkips(_ context.Context, skip map[string]string, n
 // enterprise is.
 func provenOn(t *testing.T) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
+	prev := replaysJudged.Load()
 	JudgeReplays()
-	t.Cleanup(func() { replaysJudged.Store(false) })
+	t.Cleanup(func() { replaysJudged.Store(prev) })
 }
 
 func TestPushScopeSkips(t *testing.T) {
@@ -126,20 +125,6 @@ func TestPushScopeSkipsRefuses(t *testing.T) {
 		return nil, map[string][]models.ScopeNeed{"s::B": {{Test: "s::A", Reason: "r"}}}, nil
 	})
 	require.Error(t, m.pushScopeSkips(context.Background(), "s", ""))
-}
-
-// With the switch off the source is never read.
-func TestPushScopeSkipsNeedsTheSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	p := &skipPusher{}
-	m := &mockService{logger: zap.NewNop(), instrumentation: p, config: &config.Config{}}
-	RegisterScopeSkipSource(func(context.Context, ScopeGateRequest) (map[string]string, map[string][]models.ScopeNeed, error) {
-		t.Fatal("read with the switch off")
-		return nil, nil, nil
-	})
-	t.Cleanup(func() { RegisterScopeSkipSource(nil) })
-	require.NoError(t, m.pushScopeSkips(context.Background(), "s", ""))
-	require.False(t, p.pushed)
 }
 
 // Each test's receipt line carries the evidence its windows were failed with;
@@ -256,57 +241,6 @@ func TestWithEvidence(t *testing.T) {
 	require.False(t, read.Tests[1].Evidence.Unread)
 }
 
-// The receipt counts the run's misses that count against a test
-// (models.UnmatchedCall.CountsAgainstTest) under the proven switch only: a
-// receipt written with the switch off is what it was before the switch.
-func TestTheReceiptCountsDataMissesUnderTheSwitchOnly(t *testing.T) {
-	misses := []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x"}, {Protocol: "DNS", ActualSummary: "A x"},
-		{Protocol: "MySQL", Destination: "10.9.9.9:13306", MatchPhase: models.MatchPhaseNoRequest}}
-	t.Setenv(provenswitch.Env, "")
-	dir, _, _ := replayIn(t, replayCase{mockErrs: misses})
-	require.Nil(t, mustReceipt(t, dir).MissedData, "absent with the switch off")
-	require.Nil(t, mustReceipt(t, dir).UnchargedMisses, "absent with the switch off")
-	raw, err := os.ReadFile(filepath.Join(dir, "set", ReceiptFile))
-	require.NoError(t, err)
-	require.NotContains(t, string(raw), "missedData")
-
-	provenOn(t)
-	dir, _, _ = replayIn(t, replayCase{mockErrs: misses, mapped: true})
-	r := mustReceipt(t, dir)
-	require.NotNil(t, r.MissedData)
-	require.Equal(t, 1, *r.MissedData, "a DNS lookup is protocol-phase, and a connection that sent nothing made no call")
-	require.Len(t, r.UnchargedMisses, 1, "the call no test was charged with is named, not only counted")
-	require.Equal(t, "GET /x", r.UnchargedMisses[0].ActualSummary)
-}
-
-// Under the proven switch the receipt lists the run's background misses no
-// test's evidence lists (Receipt.BackgroundMisses), each call once with how
-// many times the run made it, naming the keploy.yml rule that classified it;
-// with the switch off it lists none. They count against no test, so
-// MissedData and UnchargedMisses never hold them (enterprise#3702).
-// Mutations: drop reportOutcome's backgroundMisses, or its switch gate.
-func TestTheReceiptListsBackgroundMissesUnderTheSwitchOnly(t *testing.T) {
-	refresh := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /bg/refresh", Destination: "127.0.0.1:18094",
-		MatchPhase: models.MatchPhaseNoMocks, Kind: models.MissOutsideTest, Background: true, BackgroundRule: "cache-refresh"}
-	again := refresh
-	again.At = refresh.At.Add(time.Second)
-	misses := []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x"}, refresh, again}
-	t.Setenv(provenswitch.Env, "")
-	dir, _, _ := replayIn(t, replayCase{mockErrs: misses})
-	require.Nil(t, mustReceipt(t, dir).BackgroundMisses, "absent with the switch off")
-
-	provenOn(t)
-	dir, _, _ = replayIn(t, replayCase{mockErrs: misses, mapped: true})
-	r := mustReceipt(t, dir)
-	require.Equal(t, 1, *r.MissedData, "a background miss counts against no test")
-	require.Len(t, r.UnchargedMisses, 1)
-	require.Len(t, r.BackgroundMisses, 1, "one call, made twice")
-	b := r.BackgroundMisses[0]
-	require.Equal(t, "GET /bg/refresh", b.ActualSummary)
-	require.Equal(t, "cache-refresh", b.BackgroundRule)
-	require.Equal(t, 2, b.Count)
-}
-
 // Under the switch the receipt names each call MissedData counts that no
 // test was charged with: as evidence keeps a miss (no value the app sent),
 // with the process that made it (its pid, comm and command line, which only
@@ -398,40 +332,6 @@ func TestTheReceiptNamesTheCallsChargedToNoTest(t *testing.T) {
 	}
 }
 
-// Without the proven switch the tests receipt (last-replay-tests.yaml, what
-// keploy mock status reads) is what it was before: no test's line says when
-// it began, in the file or in its JSON form.
-func TestWithTheSwitchOffTheTestsReceiptSaysNoBegin(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	repo := t.TempDir()
-	t.Chdir(repo)
-	keployDir := filepath.Join(repo, "keploy")
-	require.NoError(t, os.MkdirAll(filepath.Join(keployDir, "set"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(keployDir, "set", "mocks.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: Http\nname: mock-0\n"), 0o644))
-	instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
-	instr.consumedMocks = []models.MockState{{Name: "mock-0"}}
-	t0 := time.Date(2026, 10, 26, 9, 0, 0, 0, time.UTC)
-	instr.windows = []models.ScopeWindow{
-		{Name: "o::TestA", Start: t0, End: t0.Add(time.Second), Outcome: models.ScopeOutcomePassed},
-	}
-	cfg := instrConfig(instr, utils.Native, "go test -p 1 -json ./...")
-	cfg.Path = keployDir
-	utils.ErrCode = 0
-	t.Cleanup(func() { utils.ErrCode = 0 })
-	_ = New(zap.NewNop(), instr, named("mock-0"), mapdb.New(zap.NewNop(), keployDir, ""), nil, nil, cfg).Replay(context.Background())
-	raw, err := os.ReadFile(filepath.Join(keployDir, "set", TestsReceiptFile))
-	require.NoError(t, err)
-	require.Contains(t, string(raw), "o::TestA", "the test's line is written")
-	require.NotContains(t, string(raw), "began", "without the switch no test's line says when it began")
-	tests, err := ReadTestsReceipt(keployDir, "set")
-	require.NoError(t, err)
-	require.Len(t, tests.Tests, 1)
-	require.True(t, tests.Tests[0].Began.IsZero(), "began %v", tests.Tests[0].Began)
-	js, err := json.Marshal(tests)
-	require.NoError(t, err)
-	require.NotContains(t, string(js), "began")
-}
-
 // Under the switch a run list conflicts with the deny list: --run-only is
 // refused before anything runs.
 func TestRunOnlyIsRefusedUnderTheSwitch(t *testing.T) {
@@ -442,14 +342,15 @@ func TestRunOnlyIsRefusedUnderTheSwitch(t *testing.T) {
 	cfg.Mock.OnMiss = "fail"
 	cfg.Mock.RunOnly = []string{"TestA"}
 	err := New(zap.NewNop(), instr, stubMockDB{}, nil, nil, nil, cfg).Replay(context.Background())
-	require.ErrorContains(t, err, "--run-only is not used with KEPLOY_PROVEN")
+	require.ErrorContains(t, err, "--run-only is not used")
 }
 
-// A build that does not judge a replay refuses one under the switch: its
+// A build that does not judge a replay refuses one: its
 // exit code would be the test command's alone.
 func TestAReplayUnderTheSwitchNeedsAJudgingBuild(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
+	prev := replaysJudged.Load()
 	replaysJudged.Store(false)
+	t.Cleanup(func() { replaysJudged.Store(prev) })
 	instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
 	cfg := instrConfig(instr, utils.Native, "go test ./...")
 	cfg.Path = t.TempDir()
@@ -533,13 +434,10 @@ func TestAReplayWhoseAgentDidNotFinishItsEndIsKeploysFailure(t *testing.T) {
 		{true, false, models.AppError{AppErrorType: models.ErrAppStopped}, utils.ExitKeployError, 0},
 		{true, false, models.AppError{AppErrorType: models.ErrCommandError, ExitCode: 3}, 3, 3},
 		{true, true, models.AppError{AppErrorType: models.ErrCommandError, ExitCode: 3}, 3, 3},
-		{false, false, models.AppError{AppErrorType: models.ErrAppStopped}, 0, 0},
 	} {
 		t.Run(fmt.Sprintf("proven=%v learn=%v runner=%d", c.proven, c.learn, c.wantRunner), func(t *testing.T) {
 			if c.proven {
 				provenOn(t)
-			} else {
-				t.Setenv(provenswitch.Env, "")
 			}
 			instr := newInstr(t, agentUpFromSetup, false, c.runner)
 			settler := &settlingInstr{composeInstr: instr, err: cause}
@@ -604,39 +502,35 @@ func TestComposeIsRefusedUnderTheSwitch(t *testing.T) {
 	provenOn(t)
 	instr := newInstr(t, agentUpAfterRun, false, models.AppError{AppErrorType: models.ErrAppStopped})
 	err := replayErr(t, instr, utils.DockerCompose)
-	require.ErrorContains(t, err, "keploy mock replay with KEPLOY_PROVEN runs the test command natively")
+	require.ErrorContains(t, err, "keploy mock replay runs the test command natively")
 	runs, hits := instr.counts()
 	require.Zero(t, runs, "the compose project was started")
 	require.Zero(t, hits, "the agent was waited for")
 
 	rec := &runnerInstr{composeInstr: newInstr(t, agentUpAfterRun, false, models.AppError{AppErrorType: models.ErrAppStopped})}
 	err = recordSet(t, rec, nil, func(c *config.Config) { c.CommandType = string(utils.DockerCompose) })
-	require.ErrorContains(t, err, "keploy mock record with KEPLOY_PROVEN runs the test command natively")
+	require.ErrorContains(t, err, "keploy mock record runs the test command natively")
 	opts, _ := rec.setup()
 	require.Zero(t, opts.Mode, "the agent was set up")
 }
 
-// Under the switch an instrumentation that cannot read the windows at all is
-// an error, never "no tests".
+// An instrumentation that cannot read the windows at all is an error, never
+// "no tests".
 func TestReadWindowsWithoutAReaderIsAnErrorUnderTheSwitch(t *testing.T) {
-	m := &mockService{logger: zap.NewNop(), instrumentation: &skipPusher{}}
-	t.Setenv(provenswitch.Env, "")
-	w, err := m.readWindows(context.Background())
-	require.NoError(t, err)
-	require.Nil(t, w)
 	provenOn(t)
-	_, err = m.readWindows(context.Background())
+	m := &mockService{logger: zap.NewNop(), instrumentation: &skipPusher{}}
+	_, err := m.readWindows(context.Background())
 	require.Error(t, err)
 }
 
-// Under the switch a call served live is not judged, so --on-miss
-// passthrough and record are refused before anything runs.
+// A call served live is not judged, so --on-miss passthrough and record are
+// refused before anything runs.
 func TestOnMissOtherThanFailIsRefusedUnderTheSwitch(t *testing.T) {
 	provenOn(t)
 	for _, policy := range []string{"passthrough", "record"} {
 		instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
 		err := replayErrOnMiss(t, instr, utils.Native, policy)
-		require.ErrorContains(t, err, "--on-miss "+policy+" is not used with KEPLOY_PROVEN")
+		require.ErrorContains(t, err, "--on-miss "+policy+" is not supported")
 		runs, _ := instr.counts()
 		require.Zero(t, runs)
 	}
@@ -817,37 +711,23 @@ func TestASetOfTestsWithoutCallsIsJudgedUnderTheSwitch(t *testing.T) {
 	require.Equal(t, 1, runs)
 }
 
-// The nothing-verified gate (a replay that served no recorded call fails)
-// is the switch-off rule; under the switch the verdict's first rule (no test
-// ran) takes its place, since a test recorded with no call serves nothing
-// and passes.
-func TestNothingVerifiedIsTheSwitchOffRule(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		t.Run(fmt.Sprintf("switch=%v", on), func(t *testing.T) {
-			if on {
-				provenOn(t)
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
-			repo := t.TempDir()
-			t.Chdir(repo)
-			keployDir := filepath.Join(repo, "keploy")
-			require.NoError(t, os.MkdirAll(filepath.Join(keployDir, "set"), 0o755))
-			require.NoError(t, os.WriteFile(filepath.Join(keployDir, "set", "mocks.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: Http\nname: mock-0\n"), 0o644))
-			require.NoError(t, os.WriteFile(filepath.Join(keployDir, "set", "mappings.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: TestMocksMapping\ntest_set_id: set\ntests:\n    - id: o::TestPure\n      dir: o\n"), 0o644))
-			instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
-			cfg := instrConfig(instr, utils.Native, "go test -p 1 -json ./...")
-			cfg.Path, cfg.Mock.OnMiss = keployDir, "fail"
-			utils.ErrCode = 0
-			t.Cleanup(func() { utils.ErrCode = 0 })
-			require.NoError(t, New(zap.NewNop(), instr, loadedMockDB{n: 1}, mapdb.New(zap.NewNop(), keployDir, ""), nil, nil, cfg).Replay(context.Background()))
-			want := 1
-			if on {
-				want = 0
-			}
-			require.Equal(t, want, utils.ErrCode)
-		})
-	}
+// Under proven mode, a passing pure-unit test suite that consumed no mocks
+// exits 0 rather than failing the legacy "nothing verified" switch-off rule.
+func TestNothingVerifiedDoesNotFailPureUnitTests(t *testing.T) {
+	provenOn(t)
+	repo := t.TempDir()
+	t.Chdir(repo)
+	keployDir := filepath.Join(repo, "keploy")
+	require.NoError(t, os.MkdirAll(filepath.Join(keployDir, "set"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(keployDir, "set", "mocks.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: Http\nname: mock-0\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(keployDir, "set", "mappings.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: TestMocksMapping\ntest_set_id: set\ntests:\n    - id: o::TestPure\n      dir: o\n"), 0o644))
+	instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
+	cfg := instrConfig(instr, utils.Native, "go test -p 1 -json ./...")
+	cfg.Path, cfg.Mock.OnMiss = keployDir, "fail"
+	utils.ErrCode = 0
+	t.Cleanup(func() { utils.ErrCode = 0 })
+	require.NoError(t, New(zap.NewNop(), instr, loadedMockDB{n: 1}, mapdb.New(zap.NewNop(), keployDir, ""), nil, nil, cfg).Replay(context.Background()))
+	require.Equal(t, 0, utils.ErrCode)
 }
 
 // --strict's miss check is the verdict's second rule under the switch.
@@ -859,17 +739,13 @@ func TestStrictIsRefusedUnderTheSwitch(t *testing.T) {
 	cfg.Mock.OnMiss = "fail"
 	cfg.Mock.Strict = true
 	err := New(zap.NewNop(), instr, stubMockDB{}, nil, nil, nil, cfg).Replay(context.Background())
-	require.ErrorContains(t, err, "--strict is not used with KEPLOY_PROVEN")
+	require.ErrorContains(t, err, "--strict is not used")
 }
 
-// A record that captured no call names keploy's Go integration under the
-// switch, and keeps its advice with the switch off.
+// A record that captured no call names keploy's Go integration.
 func TestNothingCapturedNext(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	require.Contains(t, nothingCapturedNext(), "defer keploytest.T(t)()")
 	require.NotContains(t, nothingCapturedNext(), "docker")
-	t.Setenv(provenswitch.Env, "")
-	require.Equal(t, "confirm the test command actually calls an external dependency (HTTP, MySQL, ...), and on macOS run it via a docker command", nothingCapturedNext())
 }
 
 // Under the switch the replay hands the agent each key's pool slice from the
@@ -1042,50 +918,15 @@ func TestTheReplayPushesTheRecordedTestWindows(t *testing.T) {
 	}, instr.recordedWindows)
 }
 
-// With the switch off the replay hands the agent the same windows with its
-// per-test table, for the run's place alone (an answer recorded in a later
-// window than its call is written once the replay reaches it): derived from
-// every recording the set decoded, the ones the agent never holds included.
-// A test's recorded begin (at:) is read only under the switch, so each
-// window starts at its test's first recording.
-func TestTheReplayPushesTheRecordedTestWindowsWithTheSwitchOff(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "")
-	repo := t.TempDir()
-	t.Chdir(repo)
-	keployDir := filepath.Join(repo, "keploy")
-	require.NoError(t, os.MkdirAll(filepath.Join(keployDir, "set"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(keployDir, "set", "mappings.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: TestMocksMapping\ntest_set_id: set\ntests:\n    - id: o::TestA\n      dir: o\n      mocks:\n        - name: mock-1\n      at: 2026-01-02T03:04:10Z\n    - id: o::TestB\n      dir: o\n      mocks:\n        - name: mock-2\n        - name: mock-3\n      at: 2026-01-02T03:04:20Z\n"), 0o644))
-	instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
-	instr.consumedMocks = []models.MockState{{Name: "mock-1"}, {Name: "mock-2"}}
-	cfg := instrConfig(instr, utils.Native, "go test -p 1 -json ./...")
-	cfg.Path = keployDir
-	utils.ErrCode = 0
-	t.Cleanup(func() { utils.ErrCode = 0 })
-	t0 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	db := named("mock-0", "mock-1", "mock-2", "mock-3")
-	for i, span := range [][2]int{{1, 2}, {11, 12}, {21, 23}, {25, 26}} {
-		db.mocks[i].Spec.ReqTimestampMock = t0.Add(time.Duration(span[0]) * time.Second)
-		db.mocks[i].Spec.ResTimestampMock = t0.Add(time.Duration(span[1]) * time.Second)
-	}
-	db.mocks[3].Kind = models.ConnectionFailure
-	require.NoError(t, New(zap.NewNop(), instr, db, mapdb.New(zap.NewNop(), keployDir, ""), nil, nil, cfg).Replay(context.Background()))
-	require.Equal(t, []models.TestWindow{
-		{TestCase: "o::TestA", Start: t0.Add(11 * time.Second), End: t0.Add(11 * time.Second)},
-		{TestCase: "o::TestB", Start: t0.Add(21 * time.Second), End: t0.Add(25 * time.Second)},
-	}, instr.scopeWindows)
-}
-
 // Under the switch the replay never arms the whole pool before its run: the
 // table push armed the slice of calls made before any claim, and arming the
 // whole pool would let any test's mock answer them. With the switch off it
 // stages the whole pool, as before.
 func TestTheWholePoolIsNotArmedBeforeTheRunUnderTheSwitch(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	for _, on := range []bool{true} {
 		t.Run(fmt.Sprintf("switch=%v", on), func(t *testing.T) {
 			if on {
 				provenOn(t)
-			} else {
-				t.Setenv(provenswitch.Env, "")
 			}
 			repo := t.TempDir()
 			t.Chdir(repo)
@@ -1178,15 +1019,6 @@ func TestTheRunsWindowsAreSplitOnEveryPath(t *testing.T) {
 		require.Equal(t, []models.LiveRow{live}, m.live)
 		require.Equal(t, []models.MockedRow{mocked}, m.mocked)
 	}
-	t.Run("compose", func(t *testing.T) {
-		instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
-		instr.leftOutcome = models.MockOutcome{Windows: append([]models.ScopeWindow(nil), all...)}
-		cfg := instrConfig(instr, utils.DockerCompose, "docker compose up")
-		m := &mockService{logger: zap.NewNop(), instrumentation: instr, config: cfg}
-		got, err := m.replayWindows(context.Background())
-		require.NoError(t, err)
-		check(t, m, got)
-	})
 	t.Run("agent", func(t *testing.T) {
 		provenOn(t)
 		instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
@@ -1448,4 +1280,48 @@ func TestARefusalDoesNotCallANameAbsentWhenTheMocksFileCannotBeReadAgain(t *test
 	for _, wrong := range []string{"does not have", "correct those names"} {
 		require.NotContains(t, err.Error(), wrong)
 	}
+}
+
+// The receipt counts the run's misses that count against a test
+// (models.UnmatchedCall.CountsAgainstTest): protocol-phase DNS lookups and
+// zero-request connections are excluded, while uncharged data misses are both
+// counted in MissedData and named in UnchargedMisses.
+func TestTheReceiptCountsDataMisses(t *testing.T) {
+	provenOn(t)
+	misses := []models.UnmatchedCall{
+		{Protocol: "HTTP", ActualSummary: "GET /x"},
+		{Protocol: "DNS", ActualSummary: "A x"},
+		{Protocol: "MySQL", Destination: "10.9.9.9:13306", MatchPhase: models.MatchPhaseNoRequest},
+	}
+	dir, _, _ := replayIn(t, replayCase{mockErrs: misses, mapped: true})
+	r := mustReceipt(t, dir)
+	require.NotNil(t, r.MissedData)
+	require.Equal(t, 1, *r.MissedData, "a DNS lookup is protocol-phase, and a connection that sent nothing made no call")
+	require.Len(t, r.UnchargedMisses, 1, "the call no test was charged with is named, not only counted")
+	require.Equal(t, "GET /x", r.UnchargedMisses[0].ActualSummary)
+}
+
+// The receipt lists the run's background misses no test's evidence lists
+// (Receipt.BackgroundMisses), each call once with how many times the run made
+// it, naming the keploy.yml rule that classified it; they count against no
+// test, so MissedData and UnchargedMisses never hold them.
+func TestTheReceiptListsBackgroundMisses(t *testing.T) {
+	provenOn(t)
+	refresh := models.UnmatchedCall{
+		Protocol: "HTTP", ActualSummary: "GET /bg/refresh", Destination: "127.0.0.1:18094",
+		MatchPhase: models.MatchPhaseNoMocks, Kind: models.MissOutsideTest, Background: true, BackgroundRule: "cache-refresh",
+	}
+	again := refresh
+	again.At = refresh.At.Add(time.Second)
+	misses := []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x"}, refresh, again}
+	dir, _, _ := replayIn(t, replayCase{mockErrs: misses, mapped: true})
+	r := mustReceipt(t, dir)
+	require.NotNil(t, r.MissedData)
+	require.Equal(t, 1, *r.MissedData, "a background miss counts against no test")
+	require.Len(t, r.UnchargedMisses, 1)
+	require.Len(t, r.BackgroundMisses, 1, "one call, made twice")
+	b := r.BackgroundMisses[0]
+	require.Equal(t, "GET /bg/refresh", b.ActualSummary)
+	require.Equal(t, "cache-refresh", b.BackgroundRule)
+	require.Equal(t, 2, b.Count)
 }

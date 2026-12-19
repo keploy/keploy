@@ -9,10 +9,8 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-const uuidRe = `[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`
-
 func putReq(path string) *req {
-	return &req{method: "PUT", url: &url.URL{Path: path}, header: http.Header{}}
+	return &req{method: "PUT", url: &url.URL{Scheme: "http", Host: "minio:9000", Path: path}, header: http.Header{"Host": {"minio:9000"}}}
 }
 
 // TestURLMatch_S3Receipt is the atg "no matching mock -> 502" reproduced and
@@ -25,15 +23,17 @@ func TestURLMatch_S3Receipt(t *testing.T) {
 		"http://minio:9000/order-receipts/receipts/amit_1781794443438_47ona3/2d0fca4a-4739-c436-3352-da4a97dcb1b1.txt")
 	replay := putReq("/order-receipts/receipts/zara_1781999999999_q9zzz1/9f7c1e22-0000-1111-2222-aaaabbbbcccc.txt")
 
-	// autoDynamic OFF (old behaviour / DisableAutoURLDynamic): exact mismatch ->
-	// 0 candidates -> the 502.
+	// Exact serving: without explicit urlNoise, differing machine-id segments
+	// never auto-match (even when autoDynamic=true is passed).
 	if got, _ := h.SchemaMatch(ctx, replay, []*models.Mock{recorded}, nil, nil, false); len(got) != 0 {
 		t.Fatalf("autoDynamic=false: expected 0 candidates, got %d", len(got))
 	}
-	// DEFAULT (auto-detect): the <user> token and <uuid>.txt segments are
-	// recognised as machine ids and the mock matches with ZERO config.
-	if got, _ := h.SchemaMatch(ctx, replay, []*models.Mock{recorded}, nil, nil, true); len(got) != 1 {
-		t.Fatalf("autoDynamic=true: expected the mock to auto-match, got %d candidates", len(got))
+	if got, _ := h.SchemaMatch(ctx, replay, []*models.Mock{recorded}, nil, nil, true); len(got) != 0 {
+		t.Fatalf("autoDynamic=true must not lax-match under exact serving: expected 0 candidates, got %d", len(got))
+	}
+	// With explicit urlNoise patterns, the dynamic segments match cleanly.
+	if got, _ := h.SchemaMatch(ctx, replay, []*models.Mock{recorded}, nil, []string{`[a-z]+_[0-9]+_[a-z0-9]+`, `[0-9a-f-]{36}\.txt`}, false); len(got) != 1 {
+		t.Fatalf("explicit urlNoise: expected 1 candidate, got %d", len(got))
 	}
 }
 
@@ -71,12 +71,13 @@ func TestLooksDynamicSegment(t *testing.T) {
 func TestAutoDynamic_DefaultAndCorners(t *testing.T) {
 	h := newHTTP()
 
-	// DEFAULT covers numeric and uuid ids with no config:
-	if !h.MatchURLPath("http://api/users/55/profile", "/users/56/profile", nil, true) {
-		t.Fatal("numeric id should auto-match")
+	// Under exact serving, unconfigured numeric and uuid ids do NOT auto-match;
+	// explicit url noise is required.
+	if h.MatchURLPath("http://api/users/55/profile", "/users/56/profile", nil, true) {
+		t.Fatal("numeric id must not auto-match under exact serving")
 	}
-	if !h.MatchURLPath("http://api/items/2d0fca4a-4739-c436-3352-da4a97dcb1b1", "/items/9f7c1e22-0000-1111-2222-aaaabbbbcccc", nil, true) {
-		t.Fatal("uuid should auto-match")
+	if h.MatchURLPath("http://api/items/2d0fca4a-4739-c436-3352-da4a97dcb1b1", "/items/9f7c1e22-0000-1111-2222-aaaabbbbcccc", nil, true) {
+		t.Fatal("uuid must not auto-match under exact serving")
 	}
 
 	// CORNER CASE: a word-like variable slug is ambiguous with a static segment,
@@ -147,13 +148,13 @@ func TestMatch_ExactPreferredOverAutoDynamic(t *testing.T) {
 		t.Fatalf("exact should win: ok=%v stub=%v err=%v", ok, stub, err)
 	}
 
-	// Non-deterministic id with no exact mock -> auto-match falls back (pass 2).
+	// Under proven exact serving, a dynamic-looking id with no exact mock misses.
 	ok2, stub2, _, err2 := h.match(ctx, putGet("/users/99"), db, nil, nil, nil, true, false, false, true, true)
-	if err2 != nil || !ok2 || stub2 == nil {
-		t.Fatalf("auto-dynamic fallback should match: ok=%v stub=%v err=%v", ok2, stub2, err2)
+	if err2 != nil || ok2 || stub2 != nil {
+		t.Fatalf("unrecorded id must not auto-match: ok=%v stub=%v err=%v", ok2, stub2, err2)
 	}
 }
 
 func putGet(path string) *req {
-	return &req{method: "GET", url: &url.URL{Path: path}, header: http.Header{}}
+	return &req{method: "GET", url: &url.URL{Scheme: "http", Host: "api", Path: path}, header: http.Header{"Host": {"api"}}}
 }

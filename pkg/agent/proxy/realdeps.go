@@ -20,13 +20,12 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/realdeps"
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
-// SetRealDepsErrNoSwitch refuses mock.real to an agent without the switch.
-var SetRealDepsErrNoSwitch = errors.New("mock.real is the proven model's, and this keploy agent runs without " + provenswitch.Env)
+// ErrSetRealDepsNoSwitch refuses mock.real to an agent without the switch.
+var ErrSetRealDepsNoSwitch = errors.New("mock.real is not supported by this keploy agent")
 
 // realState is a run's mock.real as the proxy decides connections by it: the
 // list, and the run's name book.
@@ -72,9 +71,6 @@ func (st *realState) listedName(qname string) (string, bool) {
 //
 // A list keploy cannot read is an error, and nothing is installed.
 func (p *Proxy) SetRealDeps(ctx context.Context, raw []string) error {
-	if !provenswitch.On() {
-		return SetRealDepsErrNoSwitch
-	}
 	if p.GlobalPassthrough {
 		// Every connection would be live: a call mock.real does not list
 		// would reach its destination instead of being recorded or failing
@@ -114,9 +110,6 @@ func (p *Proxy) SetRealDeps(ctx context.Context, raw []string) error {
 // what the run saw of it, its bookkeeping and its names; one that holds
 // another list, or none, installs raw afresh (SetRealDeps).
 func (p *Proxy) KeepRealDeps(ctx context.Context, raw []string) error {
-	if !provenswitch.On() {
-		return SetRealDepsErrNoSwitch
-	}
 	list, err := realdeps.Parse(raw)
 	if err != nil {
 		return err
@@ -195,9 +188,6 @@ func realUseOrigin(from realdeps.Origin) realdeps.Origin {
 
 // realList is the run's list when one is installed and the switch is on.
 func (p *Proxy) realList() *realState {
-	if !provenswitch.On() {
-		return nil
-	}
 	return p.real.Load()
 }
 

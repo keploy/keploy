@@ -9,7 +9,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -230,11 +229,8 @@ func hasMixedEntropy(s string) bool {
 // decides nothing there. The learn step writes an echo as a variable of its
 // call instead (models.MockVariable.Echo), from what changed between the
 // recording and its replay.
-func MaterializeCorrelations(logger *zap.Logger, m *models.Mock) {
-	if m == nil || len(m.Spec.Correlations) > 0 || provenswitch.On() {
-		return
-	}
-	if c := CorrelationsFromMock(logger, m); len(c) > 0 {
-		m.Spec.Correlations = c
-	}
+// MaterializeCorrelations is a no-op in proven exact serving: the learn step
+// writes echoes as call variables (models.MockVariable.Echo) from what changed
+// between the recording and its replay, rather than guessing by value shape.
+func MaterializeCorrelations(_ *zap.Logger, _ *models.Mock) {
 }

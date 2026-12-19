@@ -46,7 +46,6 @@ test:
   healthUrl: ""
   healthPath: ""
   healthScheme: ""
-  healthPollTimeout: 3m
   disableAppReadyProbe: false
   host: "localhost"
   port: 0
@@ -65,34 +64,16 @@ test:
   ignoreOrdering: true
   mongoPassword: ""
   language: ""
-  removeUnusedMocks: false
-  fallBackOnMiss: false
   jacocoAgentPath: ""
   basePath: ""
   mocking: true
   disableLineCoverage: false
   updateTemplate: false
-  mustPass: false
-  maxFailAttempts: 5
-  maxFlakyChecks: 1
   protoFile: ""
   protoDir: ""
   protoInclude: []
-  compareAll: false
   updateTestMapping: false
   disableAutoHeaderNoise: false
-  # strictMockWindow enforces cross-test bleed prevention. Per-test
-  # (LifetimePerTest) mocks whose request timestamp falls outside the
-  # outer test window are dropped rather than promoted across tests.
-  #
-  # Default TRUE now that every stateful-protocol recorder classifies
-  # mocks finely enough (per-connection data mocks, session vs per-test
-  # distinction for connection-alive commands) that legitimate cross-
-  # test sharing is encoded as session/connection lifetime rather than
-  # implicit out-of-window reuse. If an older recording relies on the
-  # legacy lax behaviour, opt out with strictMockWindow: false here or
-  # export KEPLOY_STRICT_MOCK_WINDOW=0 — the env var wins.
-  strictMockWindow: true
   # allowEgress names what a replay may reach on the real network. A
   # replay's DNS query that no mock answers gets keploy's own answer. Only a
   # name the replay's own network owns goes to that network's resolver: in
@@ -230,7 +211,6 @@ contract:
   path: ""
   download: false
   generate: false
-inCi: false
 report:
   # format is how "keploy report" prints a test report: "text", or "junit" for
   # a CI system that consumes JUnit XML. --format overrides it per run.

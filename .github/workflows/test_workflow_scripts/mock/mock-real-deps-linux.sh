@@ -116,8 +116,7 @@ def _post(p,b):
     return json.loads(urllib.request.urlopen(r).read() or b"{}")
 @pytest.fixture(autouse=True, scope="session")
 def keploy_claim():
-    if os.environ.get("KEPLOY_PROVEN")=="1":
-        _post("/agent/instance",{"key":".","dir":os.getcwd()})
+    _post("/agent/instance",{"key":".","dir":os.getcwd()})
     yield
 @pytest.fixture(autouse=True)
 def keploy_scope(request, keploy_claim):
@@ -159,12 +158,7 @@ def test_unnamed():
     except ConnectionResetError:
         got = b""
     s.close()
-    if os.environ.get("KEPLOY_PROVEN") == "1":
-        assert got == b""
-    else:
-        # The server answers garbage (how depends on its python: a 400, or
-        # an HTTP/0.9-style bare body).
-        assert got != b""
+    assert got == b""
 PY
 
 CMD="python3 -m pytest -q -p no:cacheprovider test_real_deps.py"
@@ -172,7 +166,7 @@ CMD="python3 -m pytest -q -p no:cacheprovider test_real_deps.py"
 # record NAME LOG PROVEN: records the set, the agent's debug lines included.
 record() {
   local name="$1" log="$2" proven="$3"
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" PYTHONPATH="$PYPATH" KEPLOY_PROVEN="$proven" REAL_PORT="$REAL_PORT" NAMED_PORT="$NAMED_PORT" DEP_PORT="$DEP_PORT" NAME="$NAME" OTHER="$OTHER" \
+  sudo env PATH="$PATH" "${SUDO_ENV[@]}" PYTHONPATH="$PYPATH" REAL_PORT="$REAL_PORT" NAMED_PORT="$NAMED_PORT" DEP_PORT="$DEP_PORT" NAME="$NAME" OTHER="$OTHER" \
     "$RECORD_BIN" mock record -c "$CMD" --name "$name" --disable-tele --debug > "$log" 2>&1
   local rc=$?
   grep -E "[0-9]+ (passed|failed|error)" "$log" | tail -3
@@ -252,21 +246,6 @@ grep -q "keploy relays these destinations to the real thing" rec.log ||
 for who in real named dep; do
   [ -s "hits.$who" ] || { echo "FAIL: the $who server was never reached while recording"; FAIL=1; }
 done
-
-echo "== 2. without the switch the list is not read =="
-rm -f hits.*
-record rd-off rec-off.log ""
-grep -q "4 passed" rec-off.log || { echo "FAIL: pytest did not pass every test recording without the switch"; FAIL=1; }
-paths_of rd-off > paths-off.txt
-cat paths-off.txt
-expect paths-off.txt "without the switch a call was not recorded" "/d1" "/o1" "/r1" "/r2"
-real_of rd-off > real-off.txt
-expect real-off.txt "a recording made without the switch lists a REAL destination" ""
-# keploy's own lines only: a failing test's traceback echoes its source.
-if grep -aE "Keploy.*(mock\.real|capture_incomplete)" rec-off.log; then
-  echo "FAIL: an agent without the switch acted on mock.real"
-  FAIL=1
-fi
 
 # A race build reports a data race and carries on: fail on one in any leg.
 if grep -l "WARNING: DATA RACE" ./*.log; then

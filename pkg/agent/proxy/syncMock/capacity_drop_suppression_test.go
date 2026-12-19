@@ -305,7 +305,7 @@ func TestResolveRangeSessionCarveOutRecordsNothing(t *testing.T) {
 	// carve-out fires before any window match). Seeded directly so the
 	// Lifetime we set survives (bypassing AddMock's DeriveLifetime).
 	sessionMock := &models.Mock{
-		Spec: models.MockSpec{ReqTimestampMock: now.Add(-time.Second)},
+		Spec: models.MockSpec{ReqTimestampMock: now.Add(-time.Second), Metadata: map[string]string{"type": "config"}},
 	}
 	sessionMock.TestModeInfo.Lifetime = models.LifetimeSession
 	mgr.mu.Lock()
@@ -463,7 +463,7 @@ func TestDeleteMocksStrictlyBeforeSessionCarveOutRecordsNothing(t *testing.T) {
 		Spec: models.MockSpec{ReqTimestampMock: now.Add(-2 * time.Second)},
 	}
 	sessionMock.TestModeInfo.Lifetime = models.LifetimeConnection
-	sessionMock.Spec.Metadata = map[string]string{"connID": "c-1"}
+	sessionMock.Spec.Metadata = map[string]string{"connID": "c-1", "type": "config"}
 	mgr.mu.Lock()
 	mgr.buffer = append(mgr.buffer, sessionMock)
 	mgr.mu.Unlock()

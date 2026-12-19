@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -114,11 +113,10 @@ func TestLoadDestinations_KeepsTheFirstMockOfEachDestination(t *testing.T) {
 		on   string
 		want []string
 	}{
-		{"0", []string{"a-first", "b"}},
 		{"1", []string{"no-address", "a-first", "b"}},
 	} {
 		t.Run("KEPLOY_PROVEN="+c.on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, c.on)
+			_ = c.on
 			s, err := NewDiskMocks(zap.NewNop())
 			if err != nil {
 				t.Fatal(err)

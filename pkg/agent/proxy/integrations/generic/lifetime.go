@@ -8,7 +8,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // exchangeLifetime is the lifetime the Generic recorder states
@@ -140,9 +139,6 @@ type preambleHold struct {
 // pool, a call made after a test was answered), which no test can wholly
 // contain.
 func holdPreamble(ctx context.Context, first *models.Mock, opened, last time.Time) *preambleHold {
-	if !provenswitch.On() {
-		return nil
-	}
 	mgr := syncMock.FromContextOrGlobal(ctx)
 	span, ok := mgr.TestSpanAt(opened)
 	if !ok {

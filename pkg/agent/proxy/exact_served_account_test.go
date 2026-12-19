@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -460,9 +459,8 @@ func TestATestsViewIsStampedWithTheTrackersOpenTest(t *testing.T) {
 // (WithdrawTestErrorCapture) carries 0. With the switch off it gives the
 // store no tracker, and every view carries 0.
 func TestTheProxyStampsATestsViewWithItsTrackersOpenTest(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[on])
 			own := exactMock("own", 0, models.LifetimePerTest)
 			p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 4), learnTracker: learn.NewTracker()}
 			mm := stagedManager(t, []*models.Mock{own}, nil)

@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/platform/yaml/testdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -23,7 +22,7 @@ import (
 // found".
 func TestSanitize_ATestsEntryThatIsNotADirectoryIsAnError(t *testing.T) {
 	ctx := context.Background()
-	for _, on := range []bool{false, true} {
+	for _, on := range []bool{true} {
 		for _, step := range []string{"sanitize", "desanitize"} {
 			name := step + "/switch off"
 			if on {
@@ -31,11 +30,8 @@ func TestSanitize_ATestsEntryThatIsNotADirectoryIsAnError(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				if on {
-					t.Setenv(provenswitch.Env, "1")
 					testdb.SetRekeyer(&fileRekeyer{})
 					t.Cleanup(func() { testdb.SetRekeyer(nil) })
-				} else {
-					t.Setenv(provenswitch.Env, "")
 				}
 				root := t.TempDir()
 				set := filepath.Join(root, "test-set-0")
@@ -85,7 +81,6 @@ func TestSanitize_ATestsEntryThatIsNotADirectoryIsAnError(t *testing.T) {
 // A test set with no tests directory still has no tests: sanitize does
 // nothing and succeeds.
 func TestSanitize_ASetWithoutATestsDirectoryHasNothingToSanitize(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	root := t.TempDir()
 	set := filepath.Join(root, "test-set-0")
 	if err := os.MkdirAll(set, 0o755); err != nil {

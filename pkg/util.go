@@ -39,7 +39,6 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
@@ -2103,10 +2102,8 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 
 	statusMessage := http.StatusText(httpResp.StatusCode)
 	streamCfg := DetectHTTPStreamConfig(tc, httpResp)
-	if provenswitch.On() {
-		streamCfg.Target = prepared.Request.Method + " " + prepared.Request.URL.RequestURI()
-		streamCfg.logKeys = models.LogKeys(ctx)
-	}
+	streamCfg.Target = prepared.Request.Method + " " + prepared.Request.URL.RequestURI()
+	streamCfg.logKeys = models.LogKeys(ctx)
 
 	logger.Debug("detected HTTP streaming response",
 		zap.String("testcase", tc.Name),
@@ -2559,7 +2556,7 @@ type expectedSSEFrame struct {
 }
 
 func compareSSEStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoiseKeys map[string]struct{}, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
+	readToEnd := true
 	expectedQueue, err := extractExpectedSSEQueue(expectedResp)
 	if err != nil {
 		return false, "", nil, err
@@ -2672,7 +2669,7 @@ func sseBodyOf(frames []string) string {
 }
 
 func compareNDJSONStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoiseKeys map[string]struct{}, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
+	readToEnd := true
 	expectedQueue, err := extractExpectedRawQueue(expectedResp, canonicalizeNDJSONLine, true)
 	if err != nil {
 		return false, "", nil, err
@@ -2781,7 +2778,7 @@ func compareNDJSONStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoi
 }
 
 func comparePlainTextStream(expectedResp models.HTTPResp, stream io.Reader, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
+	readToEnd := true
 	expectedQueue, err := extractExpectedRawQueue(expectedResp, canonicalizePlainTextLine, false)
 	if err != nil {
 		return false, "", nil, err
@@ -2857,7 +2854,7 @@ func comparePlainTextStream(expectedResp models.HTTPResp, stream io.Reader, logg
 }
 
 func compareBinaryStream(expectedResp models.HTTPResp, stream io.Reader, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
+	readToEnd := true
 	expectedBytes := expectedBinaryBytes(expectedResp)
 	if len(expectedBytes) == 0 {
 		// No byte: an empty stream's. The answer's first byte ends the
@@ -3333,7 +3330,7 @@ func removeGlobalNoiseKeys(node any, jsonNoiseKeys map[string]struct{}) any {
 }
 
 func compareMultipartStream(expectedResp models.HTTPResp, stream io.Reader, boundary string, jsonNoiseKeys map[string]struct{}, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
+	readToEnd := true
 	if strings.TrimSpace(boundary) == "" {
 		return false, "", nil, fmt.Errorf("missing multipart boundary for stream comparison")
 	}
@@ -4468,7 +4465,7 @@ type TestCaseFilterSender interface {
 // FilterAck reports per-call response acknowledgements from an agent's
 // /updatemockparams response headers. TolerateAbsentHeaderKeys is a capability
 // flag meaning the agent understands MockFilterParams.TolerateAbsentHeaderKeys
-// (not that tolerance was applied for that call — e.g. KEPLOY_PROVEN=1 forces
+// (not that tolerance was applied for that call — e.g. forces
 // tolerance off).
 type FilterAck struct {
 	TestRequestRead          bool
@@ -4878,99 +4875,18 @@ func filterConfigMocksMappingMode(_ context.Context, logger *zap.Logger, m []*mo
 	return pool
 }
 
-// strictWindowEnvOverride holds the result of one-time env-var parsing
-// at process start. Env var KEPLOY_STRICT_MOCK_WINDOW=1|true|yes|on
-// enables strict containment process-wide, overriding the per-call
-// flag plumbed via MockFilterParams (both routes OR together).
-// KEPLOY_STRICT_MOCK_WINDOW=0|false|no|off explicitly disables it,
-// overriding the per-call flag too — this is the escape hatch for
-// users who need to turn off strict mode after the Phase 2.5 default
-// flip (see config.Test.StrictMockWindow in config.go) without
-// editing keploy.yaml.
-//
-// Evaluated ONCE at package init — changing the env var later in the
-// same process has no effect. Tests that need to exercise the env
-// path must set the variable before the binary starts; in-process
-// tests should drive the per-call bool instead, which is both
-// simpler and deterministic.
-var strictWindowEnvOverride = func() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("KEPLOY_STRICT_MOCK_WINDOW")))
-	switch v {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
-}()
-
-// strictWindowEnvExplicitOff reports whether the env var was set to a
-// disabling value. Used so KEPLOY_STRICT_MOCK_WINDOW=0 can force
-// strict off even when the per-call flag says true or the config
-// default has flipped.
-var strictWindowEnvExplicitOff = func() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("KEPLOY_STRICT_MOCK_WINDOW")))
-	switch v {
-	case "0", "false", "no", "off":
-		return true
-	}
-	return false
-}()
-
 // IsStrictMockWindow reports whether strict mock-window containment is
-// effectively enabled — either via the per-call flag (from
-// config.Test.StrictMockWindow / MockFilterParams.StrictMockWindow) or the
-// process-wide KEPLOY_STRICT_MOCK_WINDOW env override. Exposed so the
-// agent's UpdateMockParams can log the effective state (covering both
-// opt-in routes) without duplicating the env-parsing logic.
-func IsStrictMockWindow(perCall bool) bool {
-	return strictWindowEnabled(perCall)
+// effectively enabled. Strict mock-window containment is always enabled in
+// proven exact serving (the legacy lax opt-out and KEPLOY_STRICT_MOCK_WINDOW=0
+// escape hatch have been removed).
+func IsStrictMockWindow(_ bool) bool {
+	return true
 }
 
-// strictWindowEnabled returns true when strict containment should apply.
-//
-// Strict mode ships ON by default (config/default.go
-// StrictMockWindow: true) now that every stateful-protocol recorder
-// classifies mocks finely enough for legitimate cross-test sharing
-// to be encoded as session/connection lifetime. Opting out is
-// available via config.Test.StrictMockWindow: false or the
-// KEPLOY_STRICT_MOCK_WINDOW=0 env override for older recordings
-// that still rely on the legacy lax behaviour.
-//
-// Precedence implemented here (perCall is the already-resolved
-// effective call-site decision — config.Test.StrictMockWindow has
-// already been OR-ed in by the caller):
-//   - If the env var is explicitly set to a disabling value
-//     (KEPLOY_STRICT_MOCK_WINDOW=0), strict is DISABLED unconditionally.
-//     This wins over the per-call/config decision so users who hit
-//     problems with new recordings can opt out instantly without
-//     editing config or redeploying callers.
-//   - Otherwise, strict follows perCall; an enabling env var can also
-//     force it on even if perCall was false.
-//
-// In practice, opting out of strict mode is done either by:
-//   - setting KEPLOY_STRICT_MOCK_WINDOW=0 in env, or
-//   - setting test.strictMockWindow: false in keploy.yaml (which
-//     flows through perCall).
-//
-// When strict:
-//   - per-test (LifetimePerTest) mocks must have their request
-//     timestamp inside the outer test's [req,res] window
-//   - out-of-window per-test mocks are DROPPED instead of promoted to
-//     the cross-test pool (stops the cross-test bleed bug)
-//   - session (LifetimeSession) and connection (LifetimeConnection)
-//     mocks are NEVER dropped — their visibility is bounded by
-//     test-set / connID lifetime rather than the per-test window.
-//
-// Lax (opt-out) preserves pre-unification behaviour: out-of-window
-// per-test mocks remain visible via the unfiltered pool so
-// scoring-based matchers can still pick them up.
-func strictWindowEnabled(perCall bool) bool {
-	// Explicit env-var disable wins over everything else — escape
-	// hatch for users whose recordings predate full Phase 2
-	// classification coverage.
-	if strictWindowEnvExplicitOff {
-		return false
-	}
-	return perCall || strictWindowEnvOverride
+// strictWindowEnabled returns true unconditionally: strict mock-window
+// containment is always enabled (no legacy lax fallback).
+func strictWindowEnabled(_ bool) bool {
+	return true
 }
 
 func filterByTimeStamp(_ context.Context, logger *zap.Logger, m []*models.Mock, afterTime time.Time, beforeTime time.Time, strictPerCall bool) ([]*models.Mock, []*models.Mock) {

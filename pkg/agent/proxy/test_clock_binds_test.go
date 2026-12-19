@@ -7,11 +7,9 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func TestCaseBindsSetsClockFormOnlyForPatchedTestClockReads(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 
 	recBegan := time.Date(2026, 11, 28, 16, 23, 41, 100_000_000, time.UTC)
 	recReqAt := recBegan.Add(50 * time.Millisecond)

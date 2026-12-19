@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // drainInstr is a run's instrumentation whose agent drains (CaptureLossDrainer):
@@ -51,7 +50,6 @@ func (d *drainInstr) TakeOwnedCaptureLosses(context.Context) ([]models.OwnedCapt
 // neither passed nor failed: what the stop's closes lost cannot be told. An
 // agent that does not drain leaves the set's reads as they were.
 func TestASetsEndCountsTheClosesItsApplicationsStopMade(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	lost := models.CaptureLoss{Kind: models.CaptureLossAppBytesLost, Count: 1,
 		What: "from [::ffff:127.0.0.1]:50914, written as the application stopped"}
 	run := func(t *testing.T, stopLoss *models.OwnedCaptureLoss, err error) (*prRun, *drainInstr, models.TestSetStatus) {
@@ -127,11 +125,10 @@ func TestASetsEndDrainsOnlyUnderTheSwitchWithAnAgent(t *testing.T) {
 		want    error
 	}{
 		{name: "the switch on, an agent", env: "1", want: failed},
-		{name: "the switch off", env: "0"},
 		{name: "no agent", env: "1", noAgent: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, c.env)
+			_ = c.env
 			instr := &drainInstr{prLossInstr: &prLossInstr{prInstr: &prInstr{}}, err: failed}
 			r := &Replayer{instrumentation: instr, noAgent: c.noAgent}
 			if err := r.drainCaptureLosses(context.Background()); !errors.Is(err, c.want) || (c.want == nil) != (err == nil) {

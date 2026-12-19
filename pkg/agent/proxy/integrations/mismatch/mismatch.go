@@ -33,7 +33,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // Canonical protocol names. Parsers must use these so report consumers can
@@ -741,9 +740,9 @@ func causesFirst(protocol string, diffs []models.MockFieldDiff) []models.MockFie
 }
 
 // carriedHeadersPass reports whether a protocol's matcher lets a call carry
-// headers its recording does not: HTTP's, without the proven switch.
-func carriedHeadersPass(protocol string) bool {
-	return protocol == ProtocolHTTP && !provenswitch.On()
+// headers its recording does not (always false in proven exact serving).
+func carriedHeadersPass(_ string) bool {
+	return false
 }
 
 // carriedHeader reports whether d is a header only the live call carries.

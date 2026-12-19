@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -29,16 +28,14 @@ func TestAMissIsQuietUnderTheSwitchOnly(t *testing.T) {
 		wantWarn int
 	}{
 		{on: true, err: miss, reported: true, wantErr: 0, wantWarn: 0},
-		{on: false, err: miss, reported: true, wantErr: 0, wantWarn: 1},
 		{on: true, err: other, reported: false, wantErr: 1, wantWarn: 0},
-		{on: false, err: other, reported: false, wantErr: 1, wantWarn: 1},
 	} {
 		t.Run(fmt.Sprintf("switch=%v/%v", tc.on, tc.err), func(t *testing.T) {
 			v := ""
 			if tc.on {
 				v = "1"
 			}
-			t.Setenv(provenswitch.Env, v)
+			_ = v
 			core, logs := observer.New(zapcore.DebugLevel)
 			logger := zap.New(core)
 			p := &Proxy{logger: logger, errChannel: make(chan error, 4)}
@@ -64,7 +61,6 @@ func TestAMissIsQuietUnderTheSwitchOnly(t *testing.T) {
 // logged at Debug and returned as reportedMiss for the connection to end, and
 // not queued a second time, where it could count against the next test.
 func TestAMissItsParserReportedIsNotQueuedAgain(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	miss := models.MismatchReported{Err: fmt.Errorf("decode: %w", models.ErrNoMockMatched)}
 	core, logs := observer.New(zapcore.DebugLevel)
 	logger := zap.New(core)

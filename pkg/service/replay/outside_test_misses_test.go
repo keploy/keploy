@@ -138,7 +138,7 @@ func TestEachOutsideTestMissIsSaidWithItsNextStep(t *testing.T) {
 // path. In both switch modes: neither call counts against a test. A later run
 // of the set with no such call removes the file.
 func TestAStartupLookupOnlyInTheReplayIsWholeInTheMissesFileAndShapedInTheReport(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
 			provenOn(t, proven)
 			repo := t.TempDir()
@@ -244,7 +244,7 @@ func TestAStartupLookupOnlyInTheReplayIsWholeInTheMissesFileAndShapedInTheReport
 // misses file of the set is left byte for byte, by the removal at the set's
 // start and by the write at its end.
 func TestRunTestSet_AStartupLookupLeavesMockReplaysMissesFileAsItWas(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
 			provenOn(t, proven)
 			h := newPartialRunHarness(t, 2, 0)

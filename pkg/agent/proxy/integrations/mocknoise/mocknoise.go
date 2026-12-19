@@ -39,7 +39,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // Adapter is the per-protocol contract for plugging into the shared mock-noise
@@ -643,14 +642,12 @@ func StripBodyPrefix(in map[string][]string) map[string][]string {
 	if len(in) == 0 {
 		return nil
 	}
-	proven := provenswitch.On()
 	out := make(map[string][]string, len(in))
 	for k, v := range in {
-		// Under the proven switch the learn step also learns noise in a
-		// request's other parts (header.<name>, url.query.<name>,
-		// url.path.<i>; package matcher/learn), in the same store. None
-		// of them is a body path.
-		if proven && learnedOutsideBody(k) {
+		// The learn step also learns noise in a request's other parts
+		// (header.<name>, url.query.<name>, url.path.<i>; package
+		// matcher/learn), in the same store. None of them is a body path.
+		if learnedOutsideBody(k) {
 			continue
 		}
 		out[strings.TrimPrefix(k, "body.")] = v

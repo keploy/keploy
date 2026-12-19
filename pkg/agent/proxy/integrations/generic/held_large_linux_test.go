@@ -72,27 +72,45 @@ func socketCanHold(t *testing.T, bufSize, want int) (bool, int64, int) {
 	return got >= int64(want), got, rb
 }
 
-// warmLoopbackPair streams 64 MiB fast over a default-sysctl loopback TCP pair
-// so Linux TCP receive-buffer autotuning grows the buffer, then probes how
-// many bytes the socket holds unread with its reader paused, and drains the
-// probe before returning the clean pair.
+// warmLoopbackPair streams bursts over a default-sysctl loopback TCP pair so
+// Linux TCP receive-buffer autotuning deterministically reaches its tcp_rmem
+// ceiling (paced briefly between bursts so tcp_rcv_space_adjust runs across
+// multiple jiffies instead of finishing inside one), then probes how many bytes
+// the socket holds unread with its reader paused, and drains the probe before
+// returning the clean pair.
 func warmLoopbackPair(t *testing.T) (*net.TCPConn, net.Conn, int64) {
 	t.Helper()
 	app, proxySide := tcpPair(t)
-	warm := make(chan error, 1)
-	go func() {
-		_, err := app.Write(make([]byte, 64<<20))
-		warm <- err
-	}()
-	if _, err := io.CopyN(io.Discard, proxySide, 64<<20); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-warm; err != nil {
-		t.Fatal(err)
+	const (
+		burst       = 8 << 20
+		targetRB    = 5 << 20
+		maxBursts   = 16
+		probeVolume = 16 << 20
+	)
+	chunk := make([]byte, burst)
+	for i := 0; i < maxBursts; i++ {
+		if i > 0 && socketRcvBuf(proxySide) >= targetRB {
+			break
+		}
+		warm := make(chan error, 1)
+		go func() {
+			_, err := app.Write(chunk)
+			warm <- err
+		}()
+		if _, err := io.CopyN(io.Discard, proxySide, burst); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-warm; err != nil {
+			t.Fatal(err)
+		}
+		if socketRcvBuf(proxySide) >= targetRB {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 	probe := make(chan error, 1)
 	go func() {
-		_, err := app.Write(make([]byte, 16<<20))
+		_, err := app.Write(make([]byte, probeVolume))
 		probe <- err
 	}()
 	var held, last int64
@@ -104,9 +122,9 @@ func warmLoopbackPair(t *testing.T) (*net.TCPConn, net.Conn, int64) {
 		} else {
 			stable, last = 0, held
 		}
-		return stable > 50
+		return stable > 100
 	})
-	if _, err := io.CopyN(io.Discard, proxySide, 16<<20); err != nil {
+	if _, err := io.CopyN(io.Discard, proxySide, probeVolume); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-probe; err != nil {
@@ -219,24 +237,18 @@ func TestAHeldRequestOverTheReadOnLimitIsAnsweredWhole(t *testing.T) {
 
 	t.Run("on a warm autotuned socket", func(t *testing.T) {
 		eachSwitch(t, func(t *testing.T) {
-			var (
-				app       *net.TCPConn
-				proxySide net.Conn
-				held      int64
-				size      int
-			)
-			for i := range 2 {
-				app, proxySide, held = warmLoopbackPair(t)
-				size = min(int(held)-256<<10, 2<<20+256<<10)
-				if size >= 2<<20+64<<10 {
-					break
-				}
-				if i == 0 {
-					_ = app.Close()
-					_ = proxySide.Close()
-				}
+			const want = 2<<20 + 256<<10
+			if ok, _, _ := socketCanHold(t, 8<<20, want); ok {
+				app, proxySide := tcpPair(t)
+				_ = proxySide.(*net.TCPConn).SetReadBuffer(8 << 20)
+				assertHeldLargeRequestAnsweredWhole(t, app, proxySide, varied(want, true))
+				return
 			}
+			app, proxySide, held := warmLoopbackPair(t)
+			size := min(int(held)-256<<10, want)
 			if size < 2<<20+64<<10 {
+				_ = app.Close()
+				_ = proxySide.Close()
 				t.Skipf("the kernel grew the loopback buffer to hold only %d bytes unread (SO_RCVBUF %d)", held, socketRcvBuf(proxySide))
 			}
 			req := varied(size, true)

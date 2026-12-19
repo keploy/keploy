@@ -13,7 +13,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -161,19 +160,17 @@ func managerOf(db integrations.MockMemDb) *MockManager {
 // test's default window is read as recorded in both switch modes.
 func TestTheOnDiskSetIsReadByKindInEitherSwitchMode(t *testing.T) {
 	diskListed(t, models.HTTP)
-	for _, on := range []bool{false, true} {
-		provenswitch.Pin(on)
+	for _, on := range []bool{true} {
+		_ = on
 		now := time.Now()
 		early := r3Mock("t-early", now, "GET", "/a", "", `{"a":1}`)
 		late := r3Mock("t-late", now.Add(time.Minute), "GET", "/b", "", `{"b":1}`)
 		disk, err := NewDiskMocks(zap.NewNop())
 		if err != nil {
-			provenswitch.Unpin()
 			t.Fatal(err)
 		}
 		for _, m := range []*models.Mock{early, late} {
 			if err := disk.Add(m); err != nil {
-				provenswitch.Unpin()
 				t.Fatal(err)
 			}
 		}
@@ -184,7 +181,6 @@ func TestTheOnDiskSetIsReadByKindInEitherSwitchMode(t *testing.T) {
 		got, whole := rangedNames(t, mm)
 		mm.Close()
 		_ = disk.Close()
-		provenswitch.Unpin()
 		if want := []string{"t-early", "t-late"}; !whole || !reflect.DeepEqual(got, want) {
 			t.Fatalf("switch %v: the range told whole %v and visited %v; want the whole set %v", on, whole, got, want)
 		}
@@ -198,10 +194,9 @@ func TestTheOnDiskSetIsReadByKindInEitherSwitchMode(t *testing.T) {
 // decides from its reads. Under the switch the disk lists every kind, and
 // the same set is whole.
 func TestAKindTheDiskDoesNotListIsToldNoWholeSet(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	for _, on := range []bool{true} {
 		got, whole := func() ([]string, bool) {
-			provenswitch.Pin(on)
-			defer provenswitch.Unpin()
+			_ = on
 			now := time.Now()
 			early := r3Mock("t-early", now, "GET", "/a", "", `{"a":1}`)
 			late := r3Mock("t-late", now.Add(time.Minute), "GET", "/b", "", `{"b":1}`)

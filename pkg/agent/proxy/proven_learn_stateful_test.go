@@ -14,7 +14,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -69,7 +68,6 @@ func learnRead(t *testing.T, db integrations.MockMemDb, ctx context.Context, opt
 // learn step's doors, as through the matcher: identical calls get a1, a2, a3,
 // b1, b2, then b2 again.
 func TestALearnStepServesAReusableStatefulSequenceInOrder(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	base := time.Now().Add(-time.Hour)
 	pool := func(noise bool) []*models.Mock {
 		ms := append(perTestCounterPool(base, "a1", "a2", "a3"), perTestCounterPool(base.Add(time.Minute), "b1", "b2")...)
@@ -118,7 +116,6 @@ func TestALearnStepServesAReusableStatefulSequenceInOrder(t *testing.T) {
 func TestALearnStepReusedStatedMockKeepsEveryEchoItWasServedWith(t *testing.T) {
 	for _, tier := range []string{"perTest", "unfiltered"} {
 		t.Run(tier, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			p := startedDrainProxy(t, 100)
 			p.learnTracker = learn.NewTracker()
 			now := time.Now()

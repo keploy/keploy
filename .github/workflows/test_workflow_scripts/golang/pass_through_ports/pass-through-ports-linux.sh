@@ -206,7 +206,7 @@ record() {
     [ -n "$DEP_PID" ] || { start_srv dep "$DEP"; DEP_PID=$SRV_PID; }
     [ -n "$TEL_PID" ] || { start_srv tel "$TEL"; TEL_PID=$SRV_PID; }
     # shellcheck disable=SC2024 # the log is the runner's file, opened by this shell
-    sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$APP_CMD" "$@" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$APP_CMD" "$@" \
         --generateGithubActions=false --disable-tele >"record-$name.log" 2>&1 </dev/null &
     REC_PID=$!
     if ! wait_listen "$APP" "$REC_PID"; then
@@ -235,7 +235,7 @@ replay() {
     shift
     before="$(newest_run)"
     # shellcheck disable=SC2024 # the log is the runner's file, opened by this shell
-    sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "$APP_CMD" "$@" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "$APP_CMD" "$@" \
         --delay 1 --health-path /healthz --generateGithubActions=false --disable-tele >"test-$name.log" 2>&1 </dev/null
     RC=$?
     own
@@ -275,7 +275,7 @@ fi
 # recorded.
 rm -rf keploy
 # shellcheck disable=SC2024 # the log is the runner's file, opened by this shell
-sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$APP_CMD" --pass-through-ports "$NINE,9010,$DEP" \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$APP_CMD" --pass-through-ports "$NINE,9010,$DEP" \
     --generateGithubActions=false --disable-tele >record-eleven.log 2>&1 </dev/null &
 REC_PID=$!
 if wait_listen "$APP" "$REC_PID"; then
@@ -342,7 +342,7 @@ bypassRules:
 YML
 rm -rf keploy
 # shellcheck disable=SC2024 # the log is the runner's file, opened by this shell
-sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$APP_CMD" \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$APP_CMD" \
     --generateGithubActions=false --disable-tele >record-mysqlhost.log 2>&1 </dev/null &
 REC_PID=$!
 if wait_listen "$APP" "$REC_PID"; then
@@ -484,7 +484,7 @@ bypassRules:
 YML
 rm -rf keploy
 # shellcheck disable=SC2024 # the log is the runner's file, opened by this shell
-sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$APP_CMD" \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$APP_CMD" \
     --generateGithubActions=false --disable-tele >record-badregex.log 2>&1 </dev/null &
 REC_PID=$!
 if wait_listen "$APP" "$REC_PID"; then
@@ -521,7 +521,7 @@ if record control; then
     # destination is checked.
     before="$(newest_run)"
     # shellcheck disable=SC2024 # the log is the runner's file, opened by this shell
-    sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "env HTTP10_ADDR=127.0.0.1:$HOSTLESS $APP_CMD_BASE" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "env HTTP10_ADDR=127.0.0.1:$HOSTLESS $APP_CMD_BASE" \
         --delay 1 --health-path /healthz --generateGithubActions=false --disable-tele >test-hostless.log 2>&1 </dev/null
     rc=$?
     own

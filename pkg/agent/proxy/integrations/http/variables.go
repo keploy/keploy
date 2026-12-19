@@ -18,7 +18,6 @@ import (
 	"go.keploy.io/server/v3/pkg/bodydigest"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.keploy.io/server/v3/pkg/variables"
 	"go.uber.org/zap"
@@ -965,7 +964,7 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 		return nil, &varProblem{mock: m.Name, why: "this keploy's mock store keeps no variables, so it cannot follow them", next: "run the keploy agent of this keploy version"}
 	}
 	var declared map[string]bool
-	if user.timeForm && m != nil && user.sources != nil && provenswitch.On() {
+	if user.timeForm && m != nil && user.sources != nil {
 		declared = learn.WholeDeclaredClockFields(user.sources(m.Name))
 	}
 	return holdVariables(m, decls, liveAt, table, user.timeForm, declared, refuse)
@@ -2003,7 +2002,7 @@ func variableMismatchReport(request *http.Request, liveBody []byte, dest string,
 // (models.MissShape). A place of the closest mock off its route only writes
 // more {}. With the switch off, r is as built.
 func withRoutePlaces(r *models.MockMismatchReport, request *http.Request, closest *models.Mock, pool []*models.Mock, table *variables.Table, places redactedPlaces) *models.MockMismatchReport {
-	if !provenswitch.On() || r == nil || request.URL == nil {
+	if r == nil || request.URL == nil {
 		return r
 	}
 	if route := routePathPlaces(request, closest, pool, table); len(route) > 0 {

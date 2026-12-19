@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // setDriftValues are drifted values of each kind the source search reads at
@@ -281,7 +279,6 @@ func TestAPiecesWordsSayWhatItsTextSays(t *testing.T) {
 // places and at 20000; the set keeps at most its budget; and the learning is
 // the one a cache of no set's reads.
 func TestOneReadOfTheRunsPlacesAllocatesABoundPerPlace(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(1_792_000_000, 0)
 	call := t0.Add(time.Hour)
 	// perPlace is one place's copies (the learn step's, in time order) and

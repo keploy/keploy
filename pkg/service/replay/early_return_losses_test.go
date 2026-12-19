@@ -116,7 +116,7 @@ func unreportedBy(logs *observer.ObservedLogs, set string) int {
 // has no set between. With the switch off keploy test takes no owned loss at
 // all.
 func TestASetThatReturnsBeforeItsSessionLeavesAnEarlierSetsLateLossToTheNext(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		for _, kind := range []models.CaptureLossKind{models.CaptureLossAppBytesLost, models.CaptureLossAppBytesUntold} {
 			for _, between := range []string{"", "ignored", "empty", "unbegun"} {
 				name := string(kind) + "/no set between"
@@ -272,7 +272,7 @@ func (k *keptStopInstr) Run(ctx context.Context, opts models.RunOptions) models.
 // report's read of the calls the application made after its last test, and
 // nothing drains or takes: the set passes.
 func TestTheKeptApplicationStopsAtTheEndOfTheLastSetThatRuns(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	for _, on := range []bool{true} {
 		for _, last := range []string{"ignored", "empty"} {
 			name := "the last set " + last
 			if !on {
@@ -291,7 +291,6 @@ func TestTheKeptApplicationStopsAtTheEndOfTheLastSetThatRuns(t *testing.T) {
 				h.replayer.config.Command = "./app"
 				h.replayer.config.CommandType = string(utils.Native)
 				h.replayer.config.Test.KeepAppAlive = true
-				h.replayer.config.Test.MaxFlakyChecks = 1
 				h.replayer.config.Test.Mocking = true
 				h.replayer.config.DisableANSI = true
 				lost := models.CaptureLoss{Kind: models.CaptureLossAppBytesLost, Count: 1,

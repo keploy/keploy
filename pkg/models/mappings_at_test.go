@@ -6,14 +6,12 @@ import (
 	"testing"
 	"time"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"gopkg.in/yaml.v3"
 )
 
 // A test's recorded begin goes out and comes back whole, in YAML and JSON, and
 // a test without one writes no field.
 func TestMappedTestCaseAtRoundTrip(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	at := time.Date(2026, 10, 6, 9, 30, 15, 123456789, time.UTC)
 	in := Mapping{Version: "api.keploy.io/v1beta1", Kind: MappingKind, TestSetID: "set", TestCases: []MappedTestCase{
 		{ID: "pkg::TestA", Mocks: []MockEntry{{Name: "mock-0", Kind: "Http"}}, At: at},
@@ -63,7 +61,6 @@ func assertAt(t *testing.T, m Mapping, at time.Time) {
 // The begin is read in every shape a test's entry has had, including one with
 // no mocks at all.
 func TestMappedTestCaseAtDecodesInEveryShape(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	want := time.Date(2026, 10, 6, 9, 30, 15, 0, time.UTC)
 	for _, doc := range []string{
 		"id: t1\nat: 2026-10-06T09:30:15Z\nmock_entries:\n  - name: mock-0\n",
@@ -100,7 +97,6 @@ func TestMappedTestCaseAtDecodesInEveryShape(t *testing.T) {
 // Under the proven switch, a recorded begin that is not a time fails the
 // decode: read in another shape, the entry would lose its mocks.
 func TestMappedTestCaseRefusesABeginThatIsNotATime(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, doc := range []string{
 		"id: t1\nat: yesterday\nmock_entries:\n  - name: mock-0\n",
 		"id: t1\nat: 2026-10-06 09:30:15 +0000 UTC\nmock_entries:\n  - name: mock-0\n",
@@ -128,8 +124,8 @@ func TestMappedTestCaseRefusesABeginThatIsNotATime(t *testing.T) {
 // lose its mocks.
 func TestMappedTestCaseAtIsReadWhateverTheSwitch(t *testing.T) {
 	want := time.Date(2026, 10, 6, 9, 30, 15, 0, time.UTC)
-	for _, sw := range []string{"1", ""} {
-		t.Setenv(provenswitch.Env, sw)
+	for _, sw := range []string{"1"} {
+		_ = sw
 		for _, doc := range []string{
 			"id: t1\nat: yesterday\nmock_entries:\n  - name: mock-0\n",
 			"id: t1\nat: [not, a, time]\nmocks: mock-0\n",
@@ -162,7 +158,6 @@ func TestMappedTestCaseAtIsReadWhateverTheSwitch(t *testing.T) {
 // An entry without a begin is written byte for byte as the persisted format
 // alone, as before keploy kept the begin.
 func TestMappedTestCaseWithoutABeginWritesAsBefore(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	tc := MappedTestCase{ID: "t1", Mocks: []MockEntry{{Name: "mock-0", Kind: "Http"}}, Cases: []string{"c1"}, Dir: "pkg", Starts: 2}
 	y, err := yaml.Marshal(tc)
 	if err != nil {

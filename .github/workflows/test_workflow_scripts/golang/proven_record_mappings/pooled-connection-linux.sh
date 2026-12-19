@@ -96,7 +96,7 @@ record() {
     before=$(curl -fsS "http://$BROKER/conns") || fail "$name: the dependency did not answer /conns" broker.log
 
     # --debug: the probe's verdict on each connection is a debug line.
-    KEPLOY_PROVEN=1 "$RECORD_BIN" record -c "./pooled -app :$APP_PORT -to $BROKER" --path "$dir" \
+    "$RECORD_BIN" record -c "./pooled -app :$APP_PORT -to $BROKER" --path "$dir" \
         --debug --generateGithubActions=false "$@" > "$log" 2>&1 &
     record_pid=$!
     until curl -fsS "http://localhost:$APP_PORT/ping" > /dev/null 2>&1; do
@@ -169,13 +169,13 @@ replay() {
     local name=$1
     local log="$WORK/pooled_${name}_test_logs.txt"
     local test_rc=0
-    KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "./pooled -app :$APP_PORT -to $BROKER" --path "$WORK/$name" --delay 3 \
+    "$REPLAY_BIN" test -c "./pooled -app :$APP_PORT -to $BROKER" --path "$WORK/$name" --delay 3 \
         --generateGithubActions=false > "$log" 2>&1 || test_rc=$?
     check_race "$log"
     "$REPLAY_BIN" report --format json --path "$WORK/$name" > "ndjson_$name.txt" 2> "ndjson_${name}_err.txt" || true
     if [ "$test_rc" -ne 0 ] || ! jq -es 'length > 0 and all(.status == "PASSED")' "ndjson_$name.txt" > /dev/null; then
         jq -s 'map({test_case_id, status})' "ndjson_$name.txt" || true
-        fail "$name: the recording must replay green under KEPLOY_PROVEN=1 (exit $test_rc)" "$log"
+        fail "$name: the recording must replay green under (exit $test_rc)" "$log"
     fi
     echo "✓ $name: the pooled-connection recording replays green"
 }

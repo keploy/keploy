@@ -60,8 +60,8 @@ func TestTheClientHoldsByHowTheAgentSaidItServedTheWindows(t *testing.T) {
 		want  models.MockWindowsSaid
 	}{
 		{"strict, by window", []models.MockFilterParams{staging(true, false), window(true, false)}, models.MockWindowsSaid{Strict: true, Lookahead: true}},
-		{"lax, by window", []models.MockFilterParams{staging(false, false), window(false, false)}, models.MockWindowsSaid{}},
-		{"lax, by mapping", []models.MockFilterParams{staging(false, true), window(false, true)}, models.MockWindowsSaid{Lookahead: true}},
+		{"strict=false still strict, by window", []models.MockFilterParams{staging(false, false), window(false, false)}, models.MockWindowsSaid{Strict: true, Lookahead: true}},
+		{"strict=false still strict, by mapping", []models.MockFilterParams{staging(false, true), window(false, true)}, models.MockWindowsSaid{Strict: true, Lookahead: true}},
 		// A later answer that says less takes back nothing an earlier one
 		// said: a test served by its mapping, then one lax with none.
 		{"answers that differ", []models.MockFilterParams{staging(true, false), window(false, true), window(false, false)}, models.MockWindowsSaid{Strict: true, Lookahead: true}},

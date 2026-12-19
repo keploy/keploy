@@ -4,7 +4,6 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -74,10 +73,6 @@ func WarnAnsweredBeforeAsked(logger *zap.Logger, m *models.Mock) {
 // mapping lists whatever their recorded times say, and a pair of stamps in the
 // wrong order is a recorder's bug, not a reason to answer the call the mock
 // recorded with another mock or with none.
-func LeaveOutAnsweredBeforeAsked(logger *zap.Logger, m *models.Mock) bool {
-	if m == nil || !m.Spec.ResTimestampMock.Before(m.Spec.ReqTimestampMock) || provenswitch.On() {
-		return false
-	}
-	WarnAnsweredBeforeAsked(logger, m)
-	return true
+func LeaveOutAnsweredBeforeAsked(_ *zap.Logger, _ *models.Mock) bool {
+	return false
 }

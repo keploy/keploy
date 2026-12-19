@@ -114,7 +114,6 @@ func TestAConnectionsCallsAreLearnedInTheZoneOfTheProcessThatMadeIt(t *testing.T
 	if err != nil {
 		t.Skipf("no host zone files: %v", err)
 	}
-	t.Setenv("KEPLOY_PROVEN", "1")
 	t.Setenv("TZ", "UTC")
 	proc := t.TempDir()
 	write := func(p string, data []byte) {
@@ -174,7 +173,6 @@ func TestADockerModeAgentLearnsAConnectionInItsAppContainersZone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("KEPLOY_PROVEN", "1")
 	t.Setenv("TZ", "UTC")
 	// keploy in a PID namespace of its own (utils.KernelPidsLocalIn).
 	proc := t.TempDir()

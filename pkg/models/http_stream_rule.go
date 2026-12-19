@@ -5,8 +5,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // HTTPStreamFormat is how a streamed HTTP response frames its body: by SSE
@@ -99,9 +97,8 @@ func streamFormatOfMediaType(mediaType string) HTTPStreamFormat {
 	case "application/stream+json":
 		// NDJSON by its older name (Spring WebFlux): a stream under the
 		// proven switch, and read whole without it, as it always has been.
-		if provenswitch.On() {
-			return HTTPStreamNDJSON
-		}
+		return HTTPStreamNDJSON
+
 	case "multipart/x-mixed-replace", "multipart/mixed":
 		return HTTPStreamMultipart
 	case "text/plain":
@@ -167,8 +164,6 @@ func recordedFramesOf(contentType string) HTTPStreamFormat {
 	case mediaType == "application/stream+json":
 		return HTTPStreamNone
 	case f == HTTPStreamSSE, f == HTTPStreamNDJSON:
-		return f
-	case f == HTTPStreamBinary && !provenswitch.On():
 		return f
 	}
 	return HTTPStreamNone

@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"go.keploy.io/server/v3/internal/testnet"
@@ -50,7 +53,6 @@ func startTwoSetsLogged(t *testing.T, h *prRun) ([]string, string, *observer.Obs
 	h.replayer.testDB = twoPRSetsDB{h.replayer.testDB.(*prTestDB)}
 	h.replayer.config.Command = "./app"
 	h.replayer.config.CommandType = string(utils.Native)
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	core, logs := observer.New(zapcore.DebugLevel)
 	h.replayer.logger = zap.New(core)
 	saved := utils.ErrCode
@@ -201,7 +203,6 @@ func TestAComposeSetThatHaltsWhileTheRunGoesOnTellsItsHooksItHalted(t *testing.T
 		t.Run(c.name, func(t *testing.T) {
 			h, logs := composeRetried(t, 2)
 			h.replayer.testDB = twoPRSetsDB{h.replayer.testDB.(*prTestDB)}
-			h.replayer.config.Test.MaxFlakyChecks = 1
 			if c.both {
 				h.instr.stopAppAfterNUpdates = 2
 				h.instr.stopErrs = []models.AppErrorType{models.ErrAppStopped, models.ErrCommandError}
@@ -240,64 +241,6 @@ func TestAComposeSetThatHaltsWhileTheRunGoesOnTellsItsHooksItHalted(t *testing.T
 	}
 }
 
-// A set whose application halts on its first attempt and runs clean on the
-// next (a flaky check's; docker compose, a stack per attempt) has its hooks
-// told it halted, and why, with the status of its last attempt: the halt
-// fails the run whatever that verdict, and the run's stop names it.
-func TestASetThatHaltsThenRunsCleanIsToldItHaltedWithItsLastStatus(t *testing.T) {
-	h, logs := composeRetried(t, 2)
-	h.instr.stopAppAfterNUpdates = 2
-	h.replayer.instrumentation = &haltOnceInstr{prInstr: h.instr, again: func() {}}
-	hooks := &setEndHooks{}
-	h.replayer.hookImpl = hooks
-	startRetried(t, h)
-	if ran := setsRan(logs); len(ran) != 2 {
-		t.Fatalf("the run ran %v, the case needs test-set-0 run twice", ran)
-	}
-	parts := stopParts(t, logs)
-	if len(parts) != 1 || !strings.Contains(parts[0], "exited during test-set test-set-0") {
-		t.Fatalf("the run stops with %q, the case needs it to name the first attempt's halt", parts)
-	}
-	want := setEnd{set: "test-set-0", status: true, halted: true, reason: parts[0], appLogs: prExitLogs}
-	if got := hooks.got(); len(got) != 1 || got[0] != want {
-		t.Fatalf("AfterTestSetRun calls %+v, want [%+v]", got, want)
-	}
-	if utils.ErrCode != 1 {
-		t.Errorf("exit code %d, want 1: the halt fails the run", utils.ErrCode)
-	}
-}
-
-// A set whose application halts on its first attempt and whose next attempt
-// ends in an internal error of keploy's, which stops the run, is told it
-// halted for that error, and with none of the lines the first exit came
-// with: no line of the app's explains keploy's own error.
-func TestASetThatHaltsThenStopsTheRunOnAnInternalErrorHasNoAppLines(t *testing.T) {
-	h, logs := composeRetried(t, 2)
-	// The first attempt's application exits part-way through the set. As
-	// the next attempt's starts, test-1's result can no longer be written:
-	// that attempt ends INTERNAL_ERR.
-	h.instr.stopAppAfterNUpdates = 2
-	h.replayer.instrumentation = &haltOnceInstr{prInstr: h.instr, again: func() {
-		h.report.mu.Lock()
-		h.report.failInsertOf = map[string]error{"test-1": errors.New("report store is unwritable")}
-		h.report.mu.Unlock()
-	}}
-	hooks := &setEndHooks{}
-	h.replayer.hookImpl = hooks
-	startRetried(t, h)
-	if ran := setsRan(logs); len(ran) != 2 {
-		t.Fatalf("the run ran %v, the case needs test-set-0 run twice", ran)
-	}
-	parts := stopParts(t, logs)
-	if len(parts) != 1 || !strings.Contains(parts[0], string(models.TestSetStatusInternalErr)) {
-		t.Fatalf("the run stops with %q, the case needs it to name the second attempt's internal error", parts)
-	}
-	want := setEnd{set: "test-set-0", halted: true, reason: parts[0]}
-	if got := hooks.got(); len(got) != 1 || got[0] != want {
-		t.Fatalf("AfterTestSetRun calls %+v, want [%+v]", got, want)
-	}
-}
-
 // An application --keep-app-alive keeps across the run's sets (the stack
 // docker compose keeps for an in-Pod replay) that exits before it accepts a
 // connection ends the run as the first set waits for it: that set halted,
@@ -328,7 +271,6 @@ func TestAKeptAppThatExitsBeforeItAcceptsTellsTheSetsHooksItHalted(t *testing.T)
 			h.replayer.config.Command = "./app"
 			h.replayer.config.CommandType = string(utils.Native)
 			h.replayer.config.Test.KeepAppAlive = true
-			h.replayer.config.Test.MaxFlakyChecks = 1
 			hooks := &setEndHooks{err: c.hookErr}
 			h.replayer.hookImpl = hooks
 			ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
@@ -338,7 +280,8 @@ func TestAKeptAppThatExitsBeforeItAcceptsTellsTheSetsHooksItHalted(t *testing.T)
 			var once sync.Once
 			core, logs := observer.New(zapcore.DebugLevel)
 			h.replayer.logger = zap.New(core, zap.Hooks(func(e zapcore.Entry) error {
-				if strings.Contains(e.Message, "waiting for the application to accept a connection on "+refusing) {
+				if strings.Contains(e.Message, "waiting for the application to accept a connection on "+refusing) ||
+					strings.Contains(e.Message, "the first test's address taking a connect decides") {
 					once.Do(func() {
 						if c.exits {
 							close(h.instr.appStopped)
@@ -390,4 +333,49 @@ func TestAKeptAppThatExitsBeforeItAcceptsTellsTheSetsHooksItHalted(t *testing.T)
 			}
 		})
 	}
+}
+
+func composeRetried(t *testing.T, n int) (*prRun, *observer.ObservedLogs) {
+	t.Helper()
+	h := newPartialRunHarness(t, n, 0)
+	h.replayer.config.Command = "docker compose up"
+	h.replayer.config.CommandType = string(utils.DockerCompose)
+	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	t.Cleanup(agent.Close)
+	h.replayer.config.Agent.AgentURI = agent.URL
+	core, logs := observer.New(zapcore.DebugLevel)
+	h.replayer.logger = zap.New(core)
+	saved := utils.ErrCode
+	utils.ErrCode = 0
+	t.Cleanup(func() { utils.ErrCode = saved })
+	return h, logs
+}
+
+func startRetried(t *testing.T, h *prRun) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
+	defer cancel()
+	if err := h.replayer.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		t.Logf("Start: %v", err)
+	}
+}
+
+type haltOnInstr struct {
+	*prInstr
+	on           int32
+	afterUpdates int
+	runs         atomic.Int32
+}
+
+func (f *haltOnInstr) Run(ctx context.Context, opts models.RunOptions) models.AppError {
+	if n := f.runs.Add(1); f.on != 0 && n != f.on {
+		<-ctx.Done()
+		return models.AppError{AppErrorType: models.ErrCtxCanceled, ExitCode: -1}
+	}
+	f.mu.Lock()
+	// A run's exit of its own: an earlier run's has closed the last one.
+	f.appStopped = make(chan struct{})
+	f.stopAppAfterNUpdates = f.updateCalls + f.afterUpdates
+	f.mu.Unlock()
+	return f.prInstr.Run(ctx, opts)
 }

@@ -16,7 +16,6 @@ import (
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -187,13 +186,9 @@ func TestAMissOnAnExchangeTheTestDoesNotOwnIsNamed(t *testing.T) {
 			staged("mock-ping", "PING", models.MetadataLifetimePerTest),
 		},
 	}
-	// A binary request one byte off mock-frame's: within the per-test
-	// similarity, and another call.
+	// A binary request one byte off mock-frame's is another call.
 	like := append([]byte(nil), frame...)
 	like[len(like)-1] ^= 0x01
-	if findBinaryMatch(store.staged[3:], [][]byte{like}, 0.9) != 0 {
-		t.Fatal("the fixture's near request is not within the per-test similarity of mock-frame")
-	}
 	// frame's base64 sent as text is other bytes than frame, and 3c 83 46
 	// other bytes than the text PING, its base64: neither is named.
 	for req, want := range map[string]string{"AUTH step2": "mock-auth-x", string(frame): "mock-frame", string(like): "", util.EncodeBase64(frame): "", "PING": "mock-ping", "\x3c\x83\x46": "", "GET y": "", "HELLO": "", "SET z": ""} {
@@ -239,7 +234,6 @@ func TestAMissOnAnExchangeTheTestDoesNotOwnIsNamed(t *testing.T) {
 // keploy mock record knows by its harness's begin and end (a test scope: it
 // opens no window) is decided as a window's test case is.
 func TestV2AConnectionWhollyInsideATestIsThatTestsWhole(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(5000, 0)
 	at := func(i int) time.Time { return t0.Add(time.Duration(i+1) * time.Second) }
 	for _, tc := range []struct {
@@ -359,7 +353,6 @@ func TestV2AConnectionWhollyInsideATestIsThatTestsWhole(t *testing.T) {
 // test's end still makes the connection outlive it; one with no read time
 // does not.
 func TestV2AnAnswerWrittenOnAfterItsTestEndedIsStillThatTestsWhole(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(7000, 0)
 	ms := func(f float64) time.Time { return t0.Add(time.Duration(f * float64(time.Millisecond))) }
 	for _, tc := range []struct {
@@ -452,7 +445,6 @@ func TestV2AnAnswerWrittenOnAfterItsTestEndedIsStillThatTestsWhole(t *testing.T)
 // stops first leaves it the preamble. Released, the held exchanges keep their
 // order.
 func TestAPreambleHoldIsDecidedByRecordedTimes(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(5000, 0)
 	sec := func(f float64) time.Time { return t0.Add(time.Duration(f * float64(time.Second))) }
 	first := func(at time.Time) *models.Mock {
@@ -557,7 +549,6 @@ func TestAPreambleHoldIsDecidedByRecordedTimes(t *testing.T) {
 // through an idle spell (a connection left open after its test) is taken for
 // a hung parser, which the supervisor aborts.
 func TestV2HoldingAnExchangeClearsThePendingWork(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(5000, 0)
 	mgr := syncMock.New(zap.NewNop())
 	w := mgr.OpenWindow(t0, nil)
@@ -610,7 +601,6 @@ func (neverBehind) PendingBefore(time.Time) bool             { return false }
 // manager has it, the stop finds it pending, so its streams do not end
 // without it.
 func TestV2AHeldIdleConnectionIsHandedOnAsTheStopBegins(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(5000, 0)
 	stop := t0.Add(10 * time.Second)
 	mgr := syncMock.New(zap.NewNop())
@@ -678,7 +668,6 @@ func TestV2ARecorderThatLeavesHoldingReportsItsExchangesLeftOut(t *testing.T) {
 		{"in the preamble hold", 2, true, "the Generic recorder stopped while it held this exchange"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			t0 := time.Unix(5000, 0)
 			mgr := syncMock.New(zap.NewNop())
 			mgr.SetWatermark(neverBehind{})
@@ -744,7 +733,6 @@ func TestV2ARecorderThatLeavesHoldingReportsItsExchangesLeftOut(t *testing.T) {
 // pending: the answer's hold left on the stop's count would keep the stop
 // waiting to its stall bound, and end the recording as a capture lost.
 func TestV2AnAnswerHeldIntoThePreambleHoldIsOffTheStopsCount(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(5000, 0)
 	at := func(i int) time.Time { return t0.Add(time.Duration(i+1) * time.Second) }
 	answer := t0.Add(10 * time.Second)
@@ -781,57 +769,11 @@ func TestV2AnAnswerHeldIntoThePreambleHoldIsOffTheStopsCount(t *testing.T) {
 	}
 }
 
-// With the switch off the recorder holds no preamble: each exchange is handed
-// on once its answer has ended (the connection's next request here), the
-// first session whatever the windows, as before, though the window its
-// request lies in is still open.
-func TestV2WithTheSwitchOffTheFirstExchangeIsEmittedAtOnce(t *testing.T) {
-	t.Setenv(provenswitch.Env, "0")
-	mgr := syncMock.New(zap.NewNop())
-	w := mgr.OpenWindow(time.Unix(4000, 0), nil)
-	t.Cleanup(w.Close)
-	clientCh := make(chan fakeconn.Chunk, 2)
-	destCh := make(chan fakeconn.Chunk, 2)
-	sess, mocks := newV2Session(t, clientCh, destCh)
-	sess.Ctx = syncMock.NewContext(context.Background(), mgr)
-	order := newCaptureOrder(nil)
-	for _, c := range []fakeconn.Chunk{
-		{Dir: fakeconn.FromClient, Bytes: []byte("hello"), ConnSeq: 1, ReadAt: time.Unix(5000, 0)},
-		{Dir: fakeconn.FromDest, Bytes: []byte("hi"), ConnSeq: 2, WrittenAt: time.Unix(5001, 0)},
-		{Dir: fakeconn.FromClient, Bytes: []byte("bye"), ConnSeq: 3, ReadAt: time.Unix(5002, 0)},
-	} {
-		if c.Dir == fakeconn.FromClient {
-			clientCh <- c
-		} else {
-			destCh <- c
-		}
-		order.put[dirIndex(c.Dir)] += int64(len(c.Bytes))
-	}
-	sess.Order = order.StreamedBefore
-	go func() {
-		// The first exchange is out before the connection ends.
-		defer close(destCh)
-		defer close(clientCh)
-		select {
-		case m := <-mocks:
-			if m.Spec.Metadata[models.MetadataLifetimeKey] != models.MetadataLifetimeSession {
-				t.Errorf("stated %q, want session", m.Spec.Metadata[models.MetadataLifetimeKey])
-			}
-		case <-time.After(10 * time.Second):
-			t.Error("the first exchange was not handed on at the next request, with the connection open")
-		}
-	}()
-	if err := dispatch(t, sess); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // The legacy recorder holds a connection's first exchange the same way under
 // the proven switch: inside a test it is stated per-test with the rest, the
 // connection's end waiting for the test's answer, and owned by its test on the
 // late path; with no window it is the session preamble.
 func TestLegacyAConnectionWhollyInsideATestIsThatTestsWhole(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, inWindow := range []bool{true, false} {
 		out := make(chan *models.Mock, 4)
 		mgr := syncMock.New(zap.NewNop())
@@ -899,7 +841,6 @@ var heldRuns atomic.Uint64
 // instance, though handed over after its end; the one read after the end
 // (a process the worker left) carries it as ended.
 func TestV2AHeldExchangeIsItsWorkersByWhenItsRequestWasRead(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	a := coreAgent.InstanceValue(1, 0)
 	// Each run its own connection: a closed one's origin is kept, with its
 	// end mark, for its late mocks (starts.Registry.ForgetOrigin).

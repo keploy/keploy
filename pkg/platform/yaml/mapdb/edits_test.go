@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -44,7 +43,7 @@ func readSet(t *testing.T, dir string) string {
 // leaves it out, as before; a head a person wrote is kept
 // (TestARewriteKeepsWhatAHandEditAdded).
 func TestEachWriterPutsKeploysLineWhereItAlwaysDid(t *testing.T) {
-	for _, sw := range []string{"", "1"} {
+	for _, sw := range []string{"1"} {
 		for name, c := range map[string]struct {
 			write func(*MappingDb) error
 			head  bool // on a new file
@@ -61,7 +60,7 @@ func TestEachWriterPutsKeploysLineWhereItAlwaysDid(t *testing.T) {
 			}, false, false},
 		} {
 			t.Run("switch="+sw+"/"+name, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, sw)
+				_ = sw
 				dir := writeSet(t, "")
 				must(t, c.write(NewWithFormat(zap.NewNop(), dir, "mappings", yaml.FormatYAML)))
 				if got := strings.HasPrefix(readSet(t, dir), utils.GetVersionAsComment()); got != c.head {
