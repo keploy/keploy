@@ -31,6 +31,13 @@ func getCoverageFilePathsJavascript(path string) ([]string, error) {
 		if info.IsDir() || strings.HasSuffix(path, "index.json") {
 			return nil
 		}
+		// A symlink is not read: following it would pull process-info
+		// files from outside the coverage directory the caller named.
+		// (Walk does not descend symlinked dirs; this keeps symlinked
+		// files out too.)
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
 		fileData, err := os.ReadFile(path)
 		if err != nil {
 			return nil // skip the unreadable entries
