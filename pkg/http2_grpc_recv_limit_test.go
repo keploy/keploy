@@ -3,14 +3,19 @@ package pkg
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/protocolbuffers/protoscope"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // bytesMsg is a message of field 1 (bytes) holding n deterministic bytes.
@@ -62,20 +67,124 @@ func TestSimulateGRPC_AnswerOverFourMiBReplays(t *testing.T) {
 
 // TestSimulateGRPC_AnswerFarPastItsRecordingIsRefused pins the bound: an
 // answer message more than twice its recording (and over 4 MiB) is refused by
-// gRPC's own max receive size, not read whole: the test fails on its status.
+// gRPC's own max receive size, not read whole: the test fails on its status
+// and logs the CLI's recording-derived receive limit so it is not confused with
+// an application-returned RESOURCE_EXHAUSTED.
 func TestSimulateGRPC_AnswerFarPastItsRecordingIsRefused(t *testing.T) {
-	addr := startStreamingServer(t, &streamingServer{respond: [][]byte{bytesMsg(4<<20 + 512<<10)}})
+	oversized := bytesMsg(4<<20 + 512<<10)
+	addr := startStreamingServer(t, &streamingServer{respond: [][]byte{oversized}})
 	tc := grpcTestCase(addr, []models.GrpcLengthPrefixedMessage{{}})
 	recordedAnswer(tc, bytesMsg(1<<20))
 
+	core, logs := observer.New(zapcore.WarnLevel)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	resp, err := SimulateGRPC(ctx, tc, "set", zap.NewNop(), SimulationConfig{APITimeout: 30})
+	resp, err := SimulateGRPC(ctx, tc, "set", zap.New(core), SimulationConfig{APITimeout: 30})
 	if err != nil {
 		t.Fatalf("SimulateGRPC: %v", err)
 	}
 	if got, want := resp.Trailers.OrdinaryHeaders["grpc-status"], strconv.Itoa(int(codes.ResourceExhausted)); got != want {
 		t.Fatalf("grpc-status = %q, want %s (RESOURCE_EXHAUSTED): a 4.5 MiB answer to a 1 MiB recording must hit the limit", got, want)
+	}
+	entries := logs.FilterMessage("gRPC response exceeded CLI recording-derived receive limit").All()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 CLI receive-limit warning log, got %d (%v)", len(entries), logs.All())
+	}
+	ctxMap := entries[0].ContextMap()
+	wantLimit := int64(grpcRecvLimit(tc.GrpcResp))
+	if got := ctxMap["recv_limit_bytes"]; got != wantLimit {
+		t.Fatalf("logged recv_limit_bytes = %v, want %d", got, wantLimit)
+	}
+	if got := ctxMap["received_bytes"]; got != int64(len(oversized)) {
+		t.Fatalf("logged received_bytes = %v, want %d", got, len(oversized))
+	}
+	if _, present := ctxMap["grpc_message"]; present {
+		t.Fatalf("CLI receive-limit warning must not log raw grpc_message: %v", ctxMap)
+	}
+}
+
+// TestSimulateGRPC_AppResourceExhaustedDoesNotLogCLIRecvLimit verifies that
+// application-returned errors (plain RESOURCE_EXHAUSTED, wrapped upstream
+// limit text, trailing-suffix limit text, a server's own different-limit
+// error, or non-RESOURCE_EXHAUSTED carrying the same text) do not emit the
+// CLI receive-limit warning and never write raw server status text into logs.
+func TestSimulateGRPC_AppResourceExhaustedDoesNotLogCLIRecvLimit(t *testing.T) {
+	for _, tcCase := range []struct {
+		name     string
+		rawMsg   string
+		wantCode codes.Code
+	}{
+		{"plain_quota_exhausted", "quota exceeded for tenant-alpha", codes.ResourceExhausted},
+		{"wrapped_upstream_limit", "upstream internal-host: grpc: received message larger than max (5000000 vs. 4194304)", codes.ResourceExhausted},
+		{"trailing_suffix_limit", "grpc: received message larger than max (5000000 vs. 4194304) extra-detail", codes.ResourceExhausted},
+		{"server_different_limit", "grpc: received message larger than max (5242880 vs. 1048576)", codes.ResourceExhausted},
+		{"wrong_code_with_limit_text", "grpc: received message larger than max (5000000 vs. 4194304)", codes.Internal},
+	} {
+		t.Run(tcCase.name, func(t *testing.T) {
+			addr := startStreamingServer(t, &streamingServer{st: status.Error(tcCase.wantCode, tcCase.rawMsg)})
+			tc := grpcTestCase(addr, []models.GrpcLengthPrefixedMessage{{}})
+			recordedAnswer(tc, bytesMsg(1<<10))
+
+			core, logs := observer.New(zapcore.DebugLevel)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			resp, err := SimulateGRPC(ctx, tc, "set", zap.New(core), SimulationConfig{APITimeout: 30})
+			if err != nil {
+				t.Fatalf("SimulateGRPC: %v", err)
+			}
+			if got, want := resp.Trailers.OrdinaryHeaders["grpc-status"], strconv.Itoa(int(tcCase.wantCode)); got != want {
+				t.Fatalf("grpc-status = %q, want %s", got, want)
+			}
+			if entries := logs.FilterMessage("gRPC response exceeded CLI recording-derived receive limit").All(); len(entries) != 0 {
+				t.Fatalf("unexpected CLI receive-limit warning for %s: %v", tcCase.name, entries)
+			}
+			for _, entry := range logs.All() {
+				if strings.Contains(entry.Message, tcCase.rawMsg) {
+					t.Fatalf("log message unexpectedly contained raw server status text %q: %q", tcCase.rawMsg, entry.Message)
+				}
+				for _, field := range entry.Context {
+					val := field.String
+					if field.Interface != nil {
+						val = fmt.Sprint(field.Interface)
+					}
+					if strings.Contains(val, tcCase.rawMsg) {
+						t.Fatalf("log field %q unexpectedly contained raw server status text %q: %q", field.Key, tcCase.rawMsg, val)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestParseCLIGRPCRecvLimitRefusal(t *testing.T) {
+	const lim = 4 << 20
+	for _, c := range []struct {
+		name      string
+		st        *status.Status
+		limit     int
+		wantBytes int
+		wantMatch bool
+	}{
+		{"uncompressed_exact", status.New(codes.ResourceExhausted, "grpc: received message larger than max (4718597 vs. 4194304)"), lim, 4718597, true},
+		{"decompressed_pair_exact", status.New(codes.ResourceExhausted, "grpc: message after decompression larger than max (5242880 vs. 4194304)"), lim, 5242880, true},
+		{"decompressed_max_only", status.New(codes.ResourceExhausted, "grpc: received message after decompression larger than max 4194304"), lim, 0, true},
+		{"mismatched_limit", status.New(codes.ResourceExhausted, "grpc: received message larger than max (4718597 vs. 1048576)"), lim, 0, false},
+		{"wrapped_prefix", status.New(codes.ResourceExhausted, "upstream: grpc: received message larger than max (4718597 vs. 4194304)"), lim, 0, false},
+		{"trailing_suffix_pair", status.New(codes.ResourceExhausted, "grpc: received message larger than max (4718597 vs. 4194304) trailing"), lim, 0, false},
+		{"trailing_suffix_decomp", status.New(codes.ResourceExhausted, "grpc: received message after decompression larger than max 4194304 trailing"), lim, 0, false},
+		{"received_equal_limit", status.New(codes.ResourceExhausted, "grpc: received message larger than max (4194304 vs. 4194304)"), lim, 0, false},
+		{"received_less_than_limit", status.New(codes.ResourceExhausted, "grpc: received message larger than max (1024 vs. 4194304)"), lim, 0, false},
+		{"signed_number_rejected", status.New(codes.ResourceExhausted, "grpc: received message larger than max (+4718597 vs. 4194304)"), lim, 0, false},
+		{"wrong_code", status.New(codes.Internal, "grpc: received message larger than max (4718597 vs. 4194304)"), lim, 0, false},
+		{"nil_status", nil, lim, 0, false},
+		{"non_positive_limit", status.New(codes.ResourceExhausted, "grpc: received message larger than max (4718597 vs. 4194304)"), 0, 0, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			gotBytes, gotMatch := parseCLIGRPCRecvLimitRefusal(c.st, c.limit)
+			if gotMatch != c.wantMatch || gotBytes != c.wantBytes {
+				t.Fatalf("parseCLIGRPCRecvLimitRefusal = (%d, %v), want (%d, %v)", gotBytes, gotMatch, c.wantBytes, c.wantMatch)
+			}
+		})
 	}
 }
 
