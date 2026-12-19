@@ -359,15 +359,17 @@ func (a *App) modifyDockerRun(_ context.Context) error {
 	}
 	a.cmd = utils.NewAppCommand(cmd)
 	tlsFlags += runVolumeFlags
-	tlsFlags += fmt.Sprintf("-e NODE_EXTRA_CA_CERTS=%s ", certPath)
-	tlsFlags += fmt.Sprintf("-e REQUESTS_CA_BUNDLE=%s ", certPath)
-	tlsFlags += fmt.Sprintf("-e SSL_CERT_FILE=%s ", certPath)
-	tlsFlags += fmt.Sprintf("-e CARGO_HTTP_CAINFO=%s ", certPath)
-	// For Java, we append to existing options if possible, or just set it.
-	// In CLI args, setting it blindly is usually safe as it overrides or adds.
-	// Ideally we would check if -e JAVA_TOOL_OPTIONS exists, but for now:
-	javaOpts := fmt.Sprintf("-Djavax.net.ssl.trustStore=%s -Djavax.net.ssl.trustStorePassword=changeit", trustStorePath)
-	tlsFlags += fmt.Sprintf("-e JAVA_TOOL_OPTIONS='%s' ", javaOpts)
+	if !a.opts.SkipTLSTrustEnv && !a.opts.GlobalPassthrough {
+		tlsFlags += fmt.Sprintf("-e NODE_EXTRA_CA_CERTS=%s/keploy-ca.crt ", keployTLSMountPath)
+		tlsFlags += fmt.Sprintf("-e REQUESTS_CA_BUNDLE=%s ", certPath)
+		tlsFlags += fmt.Sprintf("-e SSL_CERT_FILE=%s ", certPath)
+		tlsFlags += fmt.Sprintf("-e CARGO_HTTP_CAINFO=%s ", certPath)
+		// For Java, we append to existing options if possible, or just set it.
+		// In CLI args, setting it blindly is usually safe as it overrides or adds.
+		// Ideally we would check if -e JAVA_TOOL_OPTIONS exists, but for now:
+		javaOpts := fmt.Sprintf("-Djavax.net.ssl.trustStore=%s -Djavax.net.ssl.trustStorePassword=changeit", trustStorePath)
+		tlsFlags += fmt.Sprintf("-e JAVA_TOOL_OPTIONS='%s' ", javaOpts)
+	}
 
 	if a.opts.MockMode && a.opts.AgentPort != 0 {
 		// The app shares the agent's network namespace, so a test can mark its own start and end here.
@@ -1111,6 +1113,10 @@ func (a *App) ComposeDown() {
 	if !downSucceeded {
 		a.sweepProjectNetworks(project)
 	}
+
+	if a.composeDoc != nil {
+		a.composeDoc.CleanupAppTLSDir()
+	}
 }
 
 // composeDownStall is how long, in keploy's runnable time, a compose down may
@@ -1436,6 +1442,9 @@ func (a *App) sweepProjectNetworks(project string) {
 // It must be called AFTER ModifyComposeForAgent so the injected agent service
 // is in the set; the sweep is allowed to remove that one.
 func (a *App) setComposeSource(file string, content []byte, compose *docker.Compose, allFiles ...string) {
+	if a.composeDoc != nil && a.composeDoc != compose {
+		a.composeDoc.CleanupAppTLSDir()
+	}
 	a.composeFile = file
 	a.composeFiles = allFiles
 	a.composeContent = content

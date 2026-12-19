@@ -552,6 +552,11 @@ type SetupOptions struct {
 	// kernel's count before it listens. Forwarded as --settle-reads.
 	SettleReads       bool
 	GlobalPassthrough bool
+	// SkipTLSTrustEnv omits MITM CA / trust-store environment injection
+	// (JAVA_TOOL_OPTIONS trustStore, SSL_CERT_FILE, REQUESTS_CA_BUNDLE,
+	// CARGO_HTTP_CAINFO, NODE_EXTRA_CA_CERTS) on the app container when the
+	// run performs no TLS MITM (for example, proxyless / passive TLS capture).
+	SkipTLSTrustEnv bool
 	// AllowEgress mirrors config.Test.AllowEgress: what a replay may reach for
 	// real, by the entries models.NormalizeAllowEgress accepts. Forwarded to the
 	// agent as --allow-egress; record ignores it.
