@@ -37,6 +37,7 @@ type Telemetry struct {
 	InstallationID string
 	KeployVersion  string
 	Edition        string
+	Producer       string
 	GlobalMap      *sync.Map
 	client         *http.Client
 	mu             sync.Mutex // guards closed + inflight.Add + pingWg.Add to prevent Add/Wait race
@@ -59,8 +60,48 @@ type Options struct {
 	Enabled        bool
 	Version        string
 	Edition        string
+	Producer       string
 	GlobalMap      *sync.Map
 	InstallationID string
+}
+
+const (
+	ProducerCLI         = "cli"
+	ProducerKeployAgent = "keploy_agent"
+	ProducerK8sAgent    = "k8s_agent"
+)
+
+func normalizeProducer(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ProducerCLI:
+		return ProducerCLI
+	case ProducerKeployAgent:
+		return ProducerKeployAgent
+	case ProducerK8sAgent:
+		return ProducerK8sAgent
+	default:
+		return ""
+	}
+}
+
+// ResolveProducer derives the closed-set OSS telemetry producer tag for cmd
+// from process signals already present (no user-settable env override):
+//   - When cmd == "agent": "k8s_agent" iff KEPLOY_DAEMONSET_ENABLED == "true"
+//     (exact) or (isDocker && KUBERNETES_SERVICE_HOST != ""), matching
+//     pkg/agent/routes/auth.go (inClusterAgent) so a native agent started as
+//     root inside a generic Kubernetes CI pod is not misclassified as a
+//     k8s-proxy agent; otherwise "keploy_agent".
+//   - For all other commands: "cli" (including VS Code-launched CLIs, which
+//     report their launcher via KEPLOY_INVOKER rather than meta.producer).
+func ResolveProducer(cmd string, isDocker bool) string {
+	if strings.EqualFold(strings.TrimSpace(cmd), "agent") {
+		if os.Getenv("KEPLOY_DAEMONSET_ENABLED") == "true" ||
+			(isDocker && os.Getenv("KUBERNETES_SERVICE_HOST") != "") {
+			return ProducerK8sAgent
+		}
+		return ProducerKeployAgent
+	}
+	return ProducerCLI
 }
 
 func NewTelemetry(logger *zap.Logger, opt Options) *Telemetry {
@@ -77,6 +118,7 @@ func NewTelemetry(logger *zap.Logger, opt Options) *Telemetry {
 		logger:         logger,
 		KeployVersion:  opt.Version,
 		Edition:        edition,
+		Producer:       normalizeProducer(opt.Producer),
 		GlobalMap:      gm,
 		InstallationID: opt.InstallationID,
 		client:         &http.Client{Timeout: 2 * time.Second}, // matches Shutdown drain timeout
@@ -396,6 +438,11 @@ func (tel *Telemetry) dispatchEvent(targetURL, eventType string, tracked bool, o
 	event.KeployVersion = tel.KeployVersion
 	event.Edition = edition
 	meta["edition"] = edition
+	producer := normalizeProducer(tel.Producer)
+	if producer == "" {
+		producer = ProducerCLI
+	}
+	meta["producer"] = producer
 	event.Meta = meta
 	event.Arch = runtime.GOARCH
 
