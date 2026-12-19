@@ -99,8 +99,8 @@ func acceptedAuthorizationSeeds() []string {
 	return []string{
 		"AWS4-HMAC-SHA256 Credential=AKIAOLD/20261124/us-east-1/sqs/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-target, Signature=" + sig,
 		"AWS4-HMAC-SHA256 Credential=AKIANEW/20261125/us-east-1/sqs/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target, Signature=" + strings.Repeat("b", 64),
-		"AWS4-HMAC-SHA256 SignedHeaders=host, Credential=AKIA/20261124/us-east-1/s3/aws4_request, Signature=" + sig,     // any order
-		"AWS4-HMAC-SHA256  Credential=AKIA/20261124/us-east-1/s3/aws4_request ,  SignedHeaders=host , Signature=" + sig, // spaces around parts
+		"AWS4-HMAC-SHA256 SignedHeaders=host, Credential=AKIA/20261124/us-east-1/s3/aws4_request, Signature=" + sig,                       // any order
+		"AWS4-HMAC-SHA256  Credential=AKIA/20261124/us-east-1/s3/aws4_request ,  SignedHeaders=host , Signature=" + sig,                   // spaces around parts
 		"AWS4-HMAC-SHA256 Credential=AKIA/20261124/us-east-1/s3/aws4_request, SignedHeaders=host ;x-amz-security-token, Signature=" + sig, // space before the token separator
 	}
 }
