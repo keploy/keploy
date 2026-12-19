@@ -173,13 +173,17 @@ spec:
 `
 	)
 
-	t.Run("cancelling mid-loop persists secret.yaml and leaves rewritten file with placeholders", func(t *testing.T) {
+	t.Run("cancelling the first of two sets preserves recovery guidance and secrets", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		setDir := filepath.Join(tmpDir, "test-set-0")
 		testsDir := filepath.Join(setDir, "tests")
 		require.NoError(t, os.MkdirAll(testsDir, 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(testsDir, "test-1.yaml"), []byte(file1Content), 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(testsDir, "test-2.yaml"), []byte(file2Content), 0o644))
+		secondTestsDir := filepath.Join(tmpDir, "test-set-1", "tests")
+		require.NoError(t, os.MkdirAll(secondTestsDir, 0o755))
+		secondSetFile := filepath.Join(secondTestsDir, "test-1.yaml")
+		require.NoError(t, os.WriteFile(secondSetFile, []byte(file1Content), 0o644))
 
 		// One set check, then cancel before the second file.
 		ctx := newCancelOnNthCheckContext(3)
@@ -190,6 +194,9 @@ spec:
 		assert.Contains(t, err.Error(), "1 test file(s) could not be sanitized")
 		assert.Contains(t, err.Error(), filepath.Join(testsDir, "test-2.yaml"))
 		assert.Contains(t, err.Error(), "keploy normalize")
+		untouched, err := os.ReadFile(secondSetFile)
+		require.NoError(t, err)
+		assert.Equal(t, file1Content, string(untouched))
 		require.ErrorContains(t, tools.Sanitize(context.Background()), "incomplete sanitization")
 
 		// test-1.yaml must be rewritten with placeholders (no raw secret)
@@ -229,6 +236,22 @@ spec:
 
 	})
 
+	t.Run("failed secret write does not leave an incomplete marker", func(t *testing.T) {
+		setDir := filepath.Join(t.TempDir(), "test-set-0")
+		testsDir := filepath.Join(setDir, "tests")
+		require.NoError(t, os.MkdirAll(testsDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(testsDir, "test-1.yaml"), []byte(file1Content), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(testsDir, "test-2.yaml"), []byte(file2Content), 0o644))
+		require.NoError(t, os.Mkdir(filepath.Join(setDir, secretsFile), 0o755))
+
+		tools := &Tools{logger: zap.NewNop()}
+		err := tools.SanitizeTestSetDir(newCancelOnNthCheckContext(2), setDir)
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorContains(t, err, "write secret.yaml")
+		_, err = os.Lstat(filepath.Join(setDir, sanitizeIncompleteFile))
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
 	t.Run("cancelling before any file is sanitized does not create secret.yaml", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		setDir := filepath.Join(tmpDir, "test-set-0")
@@ -252,6 +275,22 @@ spec:
 		_, err = os.Stat(filepath.Join(setDir, "secret.yaml"))
 		assert.True(t, os.IsNotExist(err), "secret.yaml should not be created when no secrets are sanitized")
 	})
+}
+
+func TestDesanitizeTestSetRemovesMarkerWithoutSecrets(t *testing.T) {
+	root := t.TempDir()
+	const testSetID = "test-set-0"
+	setDir := filepath.Join(root, testSetID)
+	require.NoError(t, os.Mkdir(setDir, 0o755))
+	markerPath := filepath.Join(setDir, sanitizeIncompleteFile)
+	require.NoError(t, os.WriteFile(markerPath, nil, 0o600))
+
+	tools := &Tools{logger: zap.NewNop()}
+	restored, err := tools.DesanitizeTestSet(testSetID, root)
+	require.NoError(t, err)
+	require.False(t, restored)
+	_, err = os.Lstat(markerPath)
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestDesanitizeFileInPlace_A4Restoration(t *testing.T) {

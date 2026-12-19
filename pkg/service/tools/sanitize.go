@@ -57,12 +57,20 @@ func (t *Tools) Sanitize(ctx context.Context) error {
 
 	var failed []string
 	var failures []error
+testSetLoop:
 	for _, testSetID := range testSets {
 		// Check for context cancellation
 		select {
 		case <-ctx.Done():
 			t.logger.Info("Sanitize process cancelled by context")
-			return ctx.Err()
+			cancelErr := ctx.Err()
+			if len(failed) == 0 {
+				return cancelErr
+			}
+			if !slices.ContainsFunc(failures, func(err error) bool { return errors.Is(err, cancelErr) }) {
+				failures = append(failures, cancelErr)
+			}
+			break testSetLoop
 		default:
 		}
 
@@ -209,14 +217,14 @@ func (t *Tools) sanitizeTestSetDir(ctx context.Context, testSetDir string) (retE
 		if len(aggSecrets) == 0 {
 			return
 		}
+		if err := writeSecretsIn(set, secretsFile, aggSecrets); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("write secret.yaml: %w", err))
+			return
+		}
 		if retErr != nil {
 			if err := writeTestSetFile(set, sanitizeIncompleteFile, []byte("Run keploy normalize before sanitizing again.\n"), secretsFileMode, true); err != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("mark incomplete sanitization: %w", err))
 			}
-		}
-		if err := writeSecretsIn(set, secretsFile, aggSecrets); err != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("write secret.yaml: %w", err))
-			return
 		}
 		t.logger.Info("Wrote secret.yaml", zap.String("path", secretPath))
 	}()
@@ -1451,6 +1459,9 @@ func (t *Tools) desanitizeTestSet(testSetID string, path string) (bool, error) {
 	// Check if secret.yaml exists (a symlink there exists too, and is refused
 	// by the read below rather than taken for "not sanitized")
 	if _, err := set.Lstat(secretsFile); errors.Is(err, fs.ErrNotExist) {
+		if err := set.Remove(sanitizeIncompleteFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return false, fmt.Errorf("remove incomplete sanitization marker: %w", err)
+		}
 		return false, nil
 	}
 
