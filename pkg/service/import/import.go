@@ -478,6 +478,11 @@ func constructRequest(req *PostmanRequest, variables map[string]string) models.H
 		requestSchema.Body = processUrlencodedBody(req.Body.Urlencoded)
 	case "formdata":
 		requestSchema.Form = processFormdataBody(req.Body.Formdata)
+	case "graphql":
+		requestSchema.Body = processGraphQLBody(req.Body.GraphQL)
+		if !hasHeader(headers, "Content-Type") {
+			headers["Content-Type"] = "application/json"
+		}
 	}
 
 	return requestSchema
@@ -507,6 +512,39 @@ func extractURL(url interface{}) string {
 	default:
 		return ""
 	}
+}
+
+// processGraphQLBody builds the JSON body Postman sends for a request in
+// graphql mode. Postman stores the variables as a JSON string; they are
+// left out when empty or not valid JSON.
+func processGraphQLBody(body *PostmanGraphQLBody) string {
+	if body == nil {
+		return ""
+	}
+
+	payload := struct {
+		Query     string          `json:"query"`
+		Variables json.RawMessage `json:"variables,omitempty"`
+	}{Query: body.Query}
+
+	if vars := strings.TrimSpace(body.Variables); vars != "" && json.Valid([]byte(vars)) {
+		payload.Variables = json.RawMessage(vars)
+	}
+
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	return string(out)
+}
+
+func hasHeader(headers map[string]string, name string) bool {
+	for key := range headers {
+		if strings.EqualFold(key, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func processUrlencodedBody(body []map[string]interface{}) string {
@@ -714,7 +752,13 @@ type PostmanRequestBody struct {
 	Raw        string                   `json:"raw"`
 	Urlencoded []map[string]interface{} `json:"urlencoded"`
 	Formdata   []map[string]interface{} `json:"formdata"`
+	GraphQL    *PostmanGraphQLBody      `json:"graphql"`
 	Options    map[string]interface{}   `json:"options"`
+}
+
+type PostmanGraphQLBody struct {
+	Query     string `json:"query"`
+	Variables string `json:"variables"`
 }
 
 type PostmanResponse struct {
