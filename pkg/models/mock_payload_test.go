@@ -401,6 +401,37 @@ func TestPayloadOnDiskHTTPDepsFollowTheMocksState(t *testing.T) {
 		t.Fatalf("re-classed reusable: on disk DepsOf = %+v, whole %+v, want both none", got, want)
 	}
 
+	// The other way: a type: config mock is no cursor recording when read,
+	// and curation's re-class (ReclassAsBackgroundConfig: tag "mocks", then
+	// derive again) makes it one under the lax kind fallback. On disk it
+	// answers as the mock whole.
+	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "")
+	cfg := recorded["http-counter"]()
+	cfg.Spec.Metadata["type"] = "config"
+	cfg.DeriveLifetime()
+	if _, ok := StatefulSequenceKey(cfg); ok {
+		t.Fatal("a type: config mock read as a cursor recording")
+	}
+	cfg.LeavePayloadOnDisk(src, PayloadAt{Name: "http-counter"})
+	onDisk, wholeCfg := cfg.DeepCopy(), recorded["http-counter"]()
+	wholeCfg.Spec.Metadata["type"] = "config"
+	for _, c := range []*Mock{onDisk, wholeCfg} {
+		c.Spec.Metadata["type"] = "mocks"
+		c.TestModeInfo.LifetimeDerived = false
+		c.DeriveLifetime()
+	}
+	gk, gok := StatefulSequenceKey(onDisk)
+	wk, wok := StatefulSequenceKey(wholeCfg)
+	if !wok {
+		t.Fatal("the re-classed whole mock is no cursor recording: the case this checks did not arise")
+	}
+	if gk != wk || gok != wok {
+		t.Fatalf("re-classed config: on disk StatefulSequenceKey = (%q, %v), whole (%q, %v)", gk, gok, wk, wok)
+	}
+	if got, want := DepsOf(onDisk), DepsOf(wholeCfg); !reflect.DeepEqual(got, want) {
+		t.Fatalf("re-classed config: on disk DepsOf = %+v, whole %+v", got, want)
+	}
+
 	// What DepsOf returns is the caller's: changing it leaves the kept
 	// answer as it was.
 	p := recorded["mysql-prepared-stmt"]()

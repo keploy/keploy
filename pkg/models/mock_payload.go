@@ -174,13 +174,13 @@ type payloadOnDisk struct {
 	// method, path, and fingerprint headers only) needed to run
 	// AnsweredByPassThrough after Spec.HTTPReq is dropped.
 	httpPassThrough *httpPassThroughMeta
-	// httpSequence is HTTPSequenceKey of an HTTP cursor recording's request
-	// (method, URL, body hash): the part of StatefulSequenceKey the payload
-	// gives. The rest (whether the mock is still a cursor recording, and its
-	// lifetime class) is worked out from the mock's state when it is asked
-	// for, as a replay can change that state (a curation re-classing a mock as
-	// background config). hasHTTPSequence is false for a mock that was no
-	// cursor recording when its payload was left on disk.
+	// httpSequence is HTTPSequenceKey of an HTTP mock's request (method,
+	// URL, body hash): the part of StatefulSequenceKey the payload gives. The
+	// rest (whether the mock is a cursor recording, and its lifetime class)
+	// is worked out from the mock's state when it is asked for, as a replay
+	// can change that state either way (curation re-classing a mock as
+	// background config). hasHTTPSequence is false for a mock with no HTTP
+	// request.
 	httpSequence    string
 	hasHTTPSequence bool
 	// consumerLoop is ConsumerLoopOf's: a registered predicate (Kafka's
@@ -230,16 +230,15 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 	d.replaces = m.Spec.Authored.replaces()
 	d.httpPassThrough = extractHTTPPassThrough(m)
 	d.consumerLoop = consumerLoopHooks.lookup(m)
-	if m.Kind == HTTP {
-		// Only a cursor recording has a sequence (StatefulSequenceKey), so
-		// only its body is hashed: the read of a large file is not slowed by
-		// hashing every body. A replay that later makes a mock a cursor
-		// recording (none does: ReclassAsBackgroundConfig in enterprise's
-		// replayengine makes one reusable) finds no key.
-		if key, ok := StatefulSequenceKey(m); ok {
-			d.httpSequence = strings.TrimPrefix(key, perTestSequencePrefix)
-			d.hasHTTPSequence = true
-		}
+	if m.Kind == HTTP && m.Spec.HTTPReq != nil {
+		// Kept for every HTTP mock, not only a cursor recording: a replay can
+		// make a mock one later (curation's ReclassAsBackgroundConfig turns a
+		// type: config mock into a "mocks" one and derives its lifetime
+		// again, which the lax kind fallback makes a cursor recording), and
+		// it must then answer StatefulSequenceKey and DepsOf as the mock
+		// whole does. The cost is one body hash per HTTP mock on read.
+		d.httpSequence = HTTPSequenceKey(string(m.Spec.HTTPReq.Method), m.Spec.HTTPReq.URL, m.Spec.HTTPReq.Body)
+		d.hasHTTPSequence = true
 	} else if fn := mockDepsFuncOf(m.Kind); fn != nil {
 		d.deps = fn(m)
 	}
