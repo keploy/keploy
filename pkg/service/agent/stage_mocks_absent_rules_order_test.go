@@ -14,8 +14,8 @@ import (
 
 type absentRulesOrderProxy struct {
 	coreAgent.Proxy
-	events          []string
-	swapErr         error
+	events         []string
+	swapErr        error
 	lastTestID     string
 	lastPropagated map[string]string
 	lastExcused    []string
