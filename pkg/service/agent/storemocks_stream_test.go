@@ -225,23 +225,25 @@ func TestStoreMocksStream_PerTestMocksGoToDisk(t *testing.T) {
 					t.Fatalf("unfilteredDisk should reconstruct cfg-1, got %v", sigs(unfGot))
 				}
 			} else {
-				// Per-test mocks always spill to the on-disk store regardless of
-				// StrictMockWindow; small unfiltered pools stay resident when
-				// StrictMockWindow is false.
+				// Per-test and unfiltered mocks always spill to the on-disk stores
+				// regardless of StrictMockWindow.
 				if st.diskMocks == nil {
 					t.Fatal("expected on-disk per-test mock store even with StrictMockWindow=false")
 				}
 				if got := st.diskMocks.Len(); got != 2 {
 					t.Fatalf("expected 2 on-disk eligible per-test mocks, got %d", got)
 				}
-				if st.unfilteredDisk != nil {
-					t.Fatal("lax mode (small pool): on-disk unfiltered store must NOT engage")
+				if st.unfilteredDisk == nil {
+					t.Fatal("expected on-disk unfiltered store even with StrictMockWindow=false")
+				}
+				if got := st.unfilteredDisk.Len(); got != 1 {
+					t.Fatalf("expected 1 on-disk unfiltered mock, got %d", got)
 				}
 				if len(st.filtered) != 1 || st.filtered[0].Name != "pt-missing" {
 					t.Fatalf("resident filtered should be just the ineligible mock, got %v", sigs(st.filtered))
 				}
-				if len(st.unfiltered) != 1 || st.unfiltered[0].Name != "cfg-1" {
-					t.Fatalf("lax mode (small pool): config should be resident in unfiltered, got %v", sigs(st.unfiltered))
+				if len(st.unfiltered) != 0 {
+					t.Fatalf("unfiltered mocks should spill to disk, got resident %v", sigs(st.unfiltered))
 				}
 			}
 			// freeze anchor = earliest request timestamp (pt-1 @ base+1s) in both
