@@ -19,45 +19,40 @@ func TestRecordV2_ThroughTheRelayOpenAtStopWithLateEmpty200(t *testing.T) {
 	const watchReq = "GET /v1/buckets/app?watch=true HTTP/1.1\r\nHost: cfg.example\r\n\r\n"
 	const lateEmpty200 = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
 
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
-			c := newRelayedConn(t)
-			c.start(t)
+	c := newRelayedConn(t)
+	c.start(t)
 
-			write(t, c.app, c.src, watchReq)
-			relayed(t, c.dest, watchReq)
+	write(t, c.app, c.src, watchReq)
+	relayed(t, c.dest, watchReq)
 
-			c.stopBegun.Store(true)
-			if err := c.app.Close(); err != nil {
-				t.Fatal(err)
-			}
-			awaitFIN(t, c.dest)
+	c.stopBegun.Store(true)
+	if err := c.app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	awaitFIN(t, c.dest)
 
-			if _, err := c.dest.Write([]byte(lateEmpty200)); err != nil {
-				t.Fatal(err)
-			}
-			deadline := time.Now().Add(10 * time.Second)
-			for !c.sess.EndedWhereClientStopped() && time.Now().Before(deadline) {
-				time.Sleep(time.Millisecond)
-			}
-			if !c.sess.EndedWhereClientStopped() {
-				t.Fatal("the relay did not mark EndedWhereClientStopped for the late empty 200")
-			}
+	if _, err := c.dest.Write([]byte(lateEmpty200)); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !c.sess.EndedWhereClientStopped() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !c.sess.EndedWhereClientStopped() {
+		t.Fatal("the relay did not mark EndedWhereClientStopped for the late empty 200")
+	}
 
-			mocks := c.end(t)
-			if len(mocks) != 1 {
-				t.Fatalf("recorded %d mocks, want 1 open-at-stop watch mock", len(mocks))
-			}
-			m := mocks[0]
-			wantFault(t, m, models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
-			if m.Spec.HTTPReq == nil || m.Spec.HTTPReq.Method != "GET" || !strings.HasSuffix(m.Spec.HTTPReq.URL, "/v1/buckets/app?watch=true") {
-				t.Fatalf("recorded request = %+v, want GET /v1/buckets/app?watch=true", m.Spec.HTTPReq)
-			}
-			if m.Spec.HTTPResp != nil && (m.Spec.HTTPResp.StatusCode != 0 || m.Spec.HTTPResp.Body != "") {
-				t.Fatalf("recorded response = %+v, want no response for open-at-stop mock", m.Spec.HTTPResp)
-			}
-		})
+	mocks := c.end(t)
+	if len(mocks) != 1 {
+		t.Fatalf("recorded %d mocks, want 1 open-at-stop watch mock", len(mocks))
+	}
+	m := mocks[0]
+	wantFault(t, m, models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
+	if m.Spec.HTTPReq == nil || m.Spec.HTTPReq.Method != "GET" || !strings.HasSuffix(m.Spec.HTTPReq.URL, "/v1/buckets/app?watch=true") {
+		t.Fatalf("recorded request = %+v, want GET /v1/buckets/app?watch=true", m.Spec.HTTPReq)
+	}
+	if m.Spec.HTTPResp != nil && (m.Spec.HTTPResp.StatusCode != 0 || m.Spec.HTTPResp.Body != "") {
+		t.Fatalf("recorded response = %+v, want no response for open-at-stop mock", m.Spec.HTTPResp)
 	}
 }
 
@@ -161,41 +156,36 @@ func TestNoAnsweredTwinAfterOpenAtStopEmit(t *testing.T) {
 	const watchReq = "GET /v1/buckets/app?watch=true HTTP/1.1\r\nHost: cfg.example\r\n\r\n"
 	const lateResp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
 
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
-			c := newRelayedConn(t)
-			c.start(t)
-			write(t, c.app, c.src, watchReq)
-			relayed(t, c.dest, watchReq)
-			c.mgr.NoteStop(time.Now())
+	c := newRelayedConn(t)
+	c.start(t)
+	write(t, c.app, c.src, watchReq)
+	relayed(t, c.dest, watchReq)
+	c.mgr.NoteStop(time.Now())
 
-			var all []*models.Mock
-			select {
-			case m := <-c.mocks:
-				wantFault(t, m, models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
-				all = append(all, m)
-			case <-time.After(5 * time.Second):
-				t.Fatal("no OpenAtStop mock on NoteStop")
-			}
+	var all []*models.Mock
+	select {
+	case m := <-c.mocks:
+		wantFault(t, m, models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
+		all = append(all, m)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no OpenAtStop mock on NoteStop")
+	}
 
-			write(t, c.dest, c.dst, lateResp)
-			relayed(t, c.app, lateResp)
-			all = append(all, c.end(t)...)
+	write(t, c.dest, c.dst, lateResp)
+	relayed(t, c.app, lateResp)
+	all = append(all, c.end(t)...)
 
-			var watch, answered int
-			for _, m := range all {
-				if m.Spec.HTTPReq != nil && strings.HasSuffix(m.Spec.HTTPReq.URL, "?watch=true") {
-					watch++
-					if m.Spec.Fault == nil || !m.Spec.Fault.OpenAtStop {
-						answered++
-					}
-				}
+	var watch, answered int
+	for _, m := range all {
+		if m.Spec.HTTPReq != nil && strings.HasSuffix(m.Spec.HTTPReq.URL, "?watch=true") {
+			watch++
+			if m.Spec.Fault == nil || !m.Spec.Fault.OpenAtStop {
+				answered++
 			}
-			if watch != 1 || answered != 0 {
-				t.Fatalf("watch request recorded %d times (%d answered twins), want once open-at-stop", watch, answered)
-			}
-		})
+		}
+	}
+	if watch != 1 || answered != 0 {
+		t.Fatalf("watch request recorded %d times (%d answered twins), want once open-at-stop", watch, answered)
 	}
 }
 

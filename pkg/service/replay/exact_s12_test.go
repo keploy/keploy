@@ -161,23 +161,21 @@ func TestUnderTheSwitchAMappingKeployTestWroteIsNotTrusted(t *testing.T) {
 	mocks := func() []*models.Mock { return []*models.Mock{httpAt("mock-a", 1010), httpAt("mock-b", 1020)} }
 	made := map[string][]models.MockState{"test-1": {mongoAt("mock-a", 1010)}}
 
-	setSwitch(t, false)
-	off := newPartialRunHarness(t, 1, 0)
-	pinWindows(off)
-	off.mocks.filtered = mocks()
-	db := mappingFile(t, off, nil)
-	off.replayer.hookImpl = prHooks{consumedFor: consumedByWindow(off, made)}
-	_ = off.run(t)
-	if on := mappedOnDisk(t, db); !reflect.DeepEqual(on, map[string][]string{"test-1": {"mock-a"}}) {
-		t.Fatalf("the replay with the switch off wrote %v, want test-1: mock-a", on)
+	setSwitch(t, true)
+	on := newPartialRunHarness(t, 1, 0)
+	pinWindows(on)
+	db := mappingFile(t, on, nil)
+	if err := db.Insert(context.Background(), &models.Mapping{
+		TestSetID: "test-set-0",
+		Source:    models.MappingSourceKeployTest,
+		TestCases: []models.MappedTestCase{{ID: "test-1", Mocks: []models.MockEntry{{Name: "mock-a", Kind: string(models.HTTP)}}}},
+	}); err != nil {
+		t.Fatalf("writing keploy-test mapping: %v", err)
 	}
 	if src, err := db.GetSource(context.Background(), "test-set-0"); err != nil || src != models.MappingSourceKeployTest {
 		t.Fatalf("the file's source is %q (%v), want %q", src, err, models.MappingSourceKeployTest)
 	}
 
-	setSwitch(t, true)
-	on := newPartialRunHarness(t, 1, 0)
-	pinWindows(on)
 	core, logs := observer.New(zap.InfoLevel)
 	on.replayer.logger = zap.New(core)
 	on.mocks.filtered = mocks()
@@ -566,63 +564,6 @@ func TestUnderTheSwitchAShutdownCallIsJudgedOnceTheAppIsStopped(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-// With the switch off nothing of that applies: a set with no mappings.yaml
-// requires none of the calls its recording made after its last test (they
-// are served, not required), and its end waits for none of them. Made or
-// never made, the set passes, naming none.
-func TestWithTheSwitchOffACallAfterTheLastTestIsServedNotRequired(t *testing.T) {
-	for _, made := range []bool{false, true} {
-		t.Run(fmt.Sprintf("made %v", made), func(t *testing.T) {
-			setSwitch(t, false)
-			fastWorkerWait(t)
-			waits := 0
-			wake := workerWake
-			workerWake = func(ctx context.Context) (func() <-chan time.Time, func()) {
-				waits++
-				return wake(ctx)
-			}
-			h := newPartialRunHarness(t, 1, 0)
-			pinWindows(h)
-			h.replayer.config.Command = "./app"
-			stopped := make(chan struct{})
-			h.instr.stopped = stopped
-			core, logs := observer.New(zap.InfoLevel)
-			h.replayer.logger = zap.New(core)
-			h.mocks.filtered = []*models.Mock{httpAt("mock-a", 1010), httpAt("mock-deregister", 3000)}
-			db := mappingFile(t, h, map[string][]models.MockEntry{"test-1": mongoEntries("mock-a")})
-			if err := db.Delete(context.Background(), "test-set-0"); err != nil {
-				t.Fatal(err)
-			}
-			inner := consumedByWindow(h, map[string][]models.MockState{"test-1": {mongoAt("mock-a", 1010)}})
-			drained := false
-			h.replayer.hookImpl = prHooks{consumedFor: func() []models.MockState {
-				select {
-				case <-stopped:
-					if made && !drained {
-						drained = true
-						return []models.MockState{mongoAt("mock-deregister", 3000)}
-					}
-					return nil
-				default:
-					return inner()
-				}
-			}}
-			if got := h.run(t); got != models.TestSetStatusPassed {
-				t.Fatalf("set %s, want PASSED (missing named %d time(s))", got, workerNamed(logs))
-			}
-			if n := workerNamed(logs); n != 0 {
-				t.Fatalf("missing named %d time(s), want none", n)
-			}
-			if waited := len(logs.FilterMessageSnippet("waiting for the test set's worker scope").All()); waited != 0 || waits != 0 {
-				t.Fatalf("the set's end waited (%d line(s), %d wait(s))", waited, waits)
-			}
-			if said := len(logs.FilterMessageSnippet("without waiting for them").All()); said != 0 {
-				t.Fatalf("the set said %d time(s) it required a call after its last test, want none", said)
-			}
-		})
 	}
 }
 

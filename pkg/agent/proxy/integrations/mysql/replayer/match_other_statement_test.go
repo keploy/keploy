@@ -145,8 +145,8 @@ func TestAnExecuteOfAStatementNoRecordingRanIsAMiss(t *testing.T) {
 	runOtherStatementCases(t, all, []*models.Mock{own}, []otherStatementCase{
 		{name: "another statement", stmts: stmts(otherQuery), req: executeReq(2, "5"), nearest: "exec-small-7", noDriftAdvice: true},
 		{name: "another statement with the recording's parameters", stmts: stmts(otherQuery), req: executeReq(2, "7"), nearest: "exec-small-7", noDriftAdvice: true},
-		{name: "another statement of the same shape", stmts: stmts(otherShapeTwin), req: executeReq(2, "5"), notExact: "exec-small-7", nearest: "exec-small-7", noDriftAdvice: true},
-		{name: "a statement the connection did not prepare", stmts: stmts(otherQuery), req: executeReq(3, "5"), notExact: "exec-small-7", noDriftAdvice: true},
+		{name: "another statement of the same shape", stmts: stmts(otherShapeTwin), req: executeReq(2, "5"), nearest: "exec-small-7", noDriftAdvice: true},
+		{name: "a statement the connection did not prepare", stmts: stmts(otherQuery), req: executeReq(3, "5"), noDriftAdvice: true},
 		// The rule's other side: the statement's own recording answers.
 		{name: "its own statement", stmts: stmts(otherQuery), req: executeReq(1, "7"), exact: "exec-small-7", notExact: "exec-small-7"},
 		{name: "its own statement with other parameters", stmts: stmts(otherQuery), req: executeReq(1, "5"), notExact: "exec-small-7", nearest: "exec-small-7"},
@@ -155,7 +155,7 @@ func TestAnExecuteOfAStatementNoRecordingRanIsAMiss(t *testing.T) {
 	})
 	t.Run("a recording whose statement is lost", func(t *testing.T) {
 		runOtherStatementCases(t, []*models.Mock{lost}, []*models.Mock{lost}, []otherStatementCase{
-			{name: "other parameters", stmts: stmts(otherQuery), req: executeReq(2, "5"), notExact: "exec-lost-8"},
+			{name: "other parameters", stmts: stmts(otherQuery), req: executeReq(2, "5")},
 			{name: "its parameters", stmts: stmts(otherQuery), req: executeReq(2, "8"), notExact: "exec-lost-8", nearest: "exec-lost-8"},
 			{name: "its parameters, the command's statement unknown too", stmts: stmts(otherQuery), req: executeReq(3, "8"), exact: "exec-lost-8", notExact: "exec-lost-8"},
 		})

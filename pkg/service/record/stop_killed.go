@@ -6,7 +6,6 @@ import (
 	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -43,10 +42,7 @@ type configForUpdate interface {
 // markStopKilled writes why keploy's stop of the app at the recording's end
 // had to kill it into testSetID's config (RecordStopKilled), and says so.
 func (r *Recorder) markStopKilled(ctx context.Context, testSetID, why string) {
-	if !provenswitch.On() {
-		return
-	}
-	r.logger.Warn("the recording's stop had to kill the application: what it would have done as it stopped is not in the recording, so a replay of this test-set does not judge a call the application makes after the set's last test ("+provenswitch.Env+"=1)",
+	r.logger.Warn("the recording's stop had to kill the application: what it would have done as it stopped is not in the recording, so a replay of this test-set does not judge a call the application makes after the set's last test",
 		zap.String("testSet", testSetID), zap.String("reason", why),
 		zap.String("next_step", "make the application exit promptly on SIGINT, then record the test-set again"))
 	if err := r.updateTestSetConf(ctx, testSetID, func(conf *models.TestSet) { conf.RecordStopKilled = why }); err != nil {
@@ -91,7 +87,6 @@ type composeAppStopper interface {
 // the first reason, which the test-set's config then carries
 // (markStopKilled).
 func (r *Recorder) noteEndCut(why string) {
-	if provenswitch.On() {
-		r.endCut.CompareAndSwap(nil, &why)
-	}
+	r.endCut.CompareAndSwap(nil, &why)
+
 }

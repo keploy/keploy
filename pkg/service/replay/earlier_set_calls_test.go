@@ -293,7 +293,6 @@ func TestStart_AnEarlierSetsTestsLateCallFailsTheRunWithEverySetPassed(t *testin
 			h.replayer.testDB = twoPRSetsDB{&prTestDB{cases: h.cases}}
 			h.replayer.config.Command = "./app"
 			h.replayer.config.CommandType = string(utils.Native)
-			h.replayer.config.Test.MaxFlakyChecks = 1
 			core, logs := observer.New(zap.ErrorLevel)
 			h.replayer.logger = zap.New(core)
 			// The first read of test-set-1 returns test-set-0's test-2's call.
@@ -482,7 +481,6 @@ func TestStart_EachRunTagsPathsUnderAKeyOfItsOwn(t *testing.T) {
 	h.replayer.testDB = twoPRSetsDB{&prTestDB{cases: h.cases}}
 	h.replayer.config.Command = "./app"
 	h.replayer.config.CommandType = string(utils.Native)
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	h.replayer.logger = zap.NewNop()
 	var mu sync.Mutex
 	var seen []string

@@ -325,7 +325,7 @@ func FormatDepResults(deps []DepResult) string {
 const DepNoticePrefix = "DEPENDENCY NOT EXERCISED:"
 
 // DepNoticeHint names the knob that turns the notice into a verdict.
-const DepNoticeHint = "reported only — run with --assert-dependencies to fail on this"
+const DepNoticeHint = "reported only — recorded dependency was not observed during this test's window"
 
 // FormatDepNotice renders the COMPACT one-line notice for a test that did not
 // fail but lost a recorded outgoing call.

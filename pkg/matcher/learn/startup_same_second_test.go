@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/wiremessage"
 )
 
@@ -31,7 +30,6 @@ import (
 // read, checked in its call's window at every replay, and the reason names
 // the recording set aside.
 func TestAStartUpReadOfTheClockIsNotFollowedFromASiblingFHadNotServed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const path = "body.cmd.query.createdAt.$lt.$numberLong"
 	at := eRecAt
 	recT := strconv.FormatInt(at.Unix(), 10)
@@ -134,10 +132,9 @@ func TestAStartUpReadOfTheClockStaysFollowedWhereTheUnservedRuleDoesNotReach(t *
 		{"F served the find before the call, no view stated", "1", mongo("mock-17", sent(recT), "").ServedAs(1), w},
 		{"the find's answer gave the application the instant", "1", mongo("mock-17", ping, `{"expires_at":{"$numberLong":"`+recT+`"}}`), w},
 		{"the find's recorded text holds F's second too", "1", mongo("mock-17", sent(recT), `{"n":{"$numberLong":"`+liveT+`"}}`), w},
-		{"the proven switch off", "", mongo("mock-17", sent(recT), ""), w},
 	} {
 		t.Run(g.what, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, g.switchV)
+			_ = g.switchV
 			for _, dc := range []func() *DriftCache{clientTestCache, clockedDrifts} {
 				got := ClassifyFollowing(dc(), []string{path}, str(liveT), str(recT), at, nil, []Raw{g.raw}, nil, g.w, nil)[0]
 				if got.Kind != KindVariable || got.From.Mock != "mock-17" {
@@ -155,7 +152,6 @@ func TestAStartUpReadOfTheClockStaysFollowedWhereTheUnservedRuleDoesNotReach(t *
 	// mock-17 here, a variable of a recording F had not served, which every
 	// adapter refuses: a false red, never a false green. The row guards the
 	// rule's own verdict.)
-	t.Setenv(provenswitch.Env, "1")
 	far := mongo("mock-17", sent(recT), "")
 	if got := ClassifyFollowing(clientTestCache(), []string{path}, str(liveT), str(recT), at, nil, []Raw{far}, nil, elsewhere, nil)[0]; got.Kind != KindVariable || got.From.Mock != "mock-17" {
 		t.Errorf("client test, the call's window an hour from F's second: %s from %q (%q); want the variable of mock-17, as before", got.Kind, got.From.Mock, got.Why)
@@ -275,7 +271,6 @@ func TestALaterCallsWindowStartsAtTheLatestArrivalServedBeforeIt(t *testing.T) {
 // application nothing by the arrival either: the instant its request sent is
 // no source of the call's read (Order.landedAfter, read by follows.notServed).
 func TestASiblingFServedOnlyAfterTheCallArrivedIsNoSourceOfItsStartUpRead(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const path = "body.cmd.query.createdAt.$lt.$numberLong"
 	at := eRecAt
 	recT := strconv.FormatInt(at.Unix(), 10)

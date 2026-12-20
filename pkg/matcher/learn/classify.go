@@ -16,7 +16,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -2260,10 +2259,9 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 	//
 	// Without the proven switch the run's rule is not applied: a value the
 	// set's start-up sent stays its variable, which every plan refuses at a
-	// test's call (only a test's own calls carry its variables), as before
-	// the run's variables (provenswitch).
+	// test's call (only a test's own calls carry its variables).
 	ofRun := func(ln Learned, r, l Leaf, w *Window) Learned {
-		if ln.Kind != KindVariable || !ln.From.Run || !provenswitch.On() {
+		if ln.Kind != KindVariable || !ln.From.Run {
 			return ln
 		}
 		for i, ow := range append([]*Window{w}, w.oneRunSinceBegin()...) {
@@ -2311,7 +2309,7 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 	// as ofRun is not.
 	ofSentBefore := func(ln Learned, r, l Leaf, w *Window) Learned {
 		from := ln.From
-		if ln.Kind != KindVariable || from.sentBefore.IsZero() || w == nil || !from.sentBefore.Before(w.Rec.Began) || !provenswitch.On() {
+		if ln.Kind != KindVariable || from.sentBefore.IsZero() || w == nil || !from.sentBefore.Before(w.Rec.Began) {
 			return ln
 		}
 		if own := leaf(r, l, w, skipBoth); own.Kind == KindClockRead {
@@ -3826,9 +3824,19 @@ func unescapedAt(s string) (string, []int) {
 func unescapedBy(s string, track bool) (string, []int) {
 	var at []int
 	if track {
-		at = make([]int, len(s)+1)
-		for i := range at {
-			at[i] = i
+		// Guard against int overflow in len(s)+1 before allocating (CodeQL
+		// go/allocation-size-overflow); strings beyond 64 MiB fall back to
+		// overflow-safe append.
+		const maxUnescapeTrackPrealloc = 1 << 26
+		if len(s) <= maxUnescapeTrackPrealloc {
+			at = make([]int, len(s)+1)
+			for i := range at {
+				at[i] = i
+			}
+		} else {
+			for i := 0; i <= len(s); i++ {
+				at = append(at, i)
+			}
 		}
 	}
 	// Each escape on its own (a stray '%' leaves the others to decode), and
@@ -4843,7 +4851,7 @@ const (
 // (Client) is no call: its test case binds there (BindAt).
 func (p Place) CallBinds() bool { return callBinds(p.Own, p.Run) }
 
-func callBinds(own, run bool) bool { return own || run && provenswitch.On() }
+func callBinds(own, run bool) bool { return own || run }
 
 // SentWhere says where in the run from's place was sent, as a reason names
 // it: in the test set's start-up (InStartUp), in an earlier test of the set
@@ -6024,14 +6032,13 @@ func (d *valueDrift) pruneRandomTokenSubWords() {
 }
 
 // insideAnotherID reports whether t, a word of value v (recorded, or as it
-// stands now) found in x, an earlier recording record's full round never
-// served, is no source of v there: t stands in v only inside ids that
-// changed whole (idParts), and x's searched texts hold it only inside other
-// ids (heldAsID): ids that hold no other word of v's id around it. An id
-// that changed in every word was made or copied as one; F gave no view of x
-// to show the word was copied from there (a served one's view decides it:
-// follows), and a word inside an id that shares no other word with v's is
-// not v's id. Where x holds the word as an id of its own, or inside an id
+// stands now) found in x, an earlier recording (served or unserved), is no
+// source of v there: t stands in v only inside ids that changed whole
+// (idParts), and x's searched texts hold it only inside other ids
+// (heldAsID): ids that hold no other word of v's id around it. An id that
+// changed in every word was made or copied as one, so a colliding sub-word
+// (such as a 4-hex group of a random v4 UUID) inside an unrelated id is no
+// source of v. Where x holds the word as an id of its own, or inside an id
 // that holds another word of v's id (v's id whole, or a part of it), or
 // v's id kept a word, x stays a candidate source.
 func insideAnotherID(v *valueDrift, x Raw, texts [2]string, t string, recorded bool) bool {
@@ -6040,10 +6047,25 @@ func insideAnotherID(v *valueDrift, x Raw, texts [2]string, t string, recorded b
 		side = 0
 	}
 	others, ok := v.idParts[side][t]
-	if x.served || !ok {
+	if !ok {
 		return false
 	}
 	return !heldAsID(texts[0], t, others) && !heldAsID(texts[1], t, others)
+}
+
+// wordInsideAnotherID reports whether w, a changed word of d (on side
+// recorded), stands in d only inside ids that changed whole (idParts) and
+// text holds w only inside unrelated ids (!heldAsID).
+func (d *valueDrift) wordInsideAnotherID(text, w string, recorded bool) bool {
+	side := 1
+	if recorded {
+		side = 0
+	}
+	others, ok := d.idParts[side][w]
+	if !ok {
+		return false
+	}
+	return !heldAsID(text, w, others)
 }
 
 // heldAsID reports whether s holds the word t as an id of its own, or

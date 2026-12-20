@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -60,7 +59,7 @@ func TestRunPlace_OpenTestRecordingsKeepWhatACallTook(t *testing.T) {
 		if proven {
 			sw = "1"
 		}
-		t.Setenv(provenswitch.Env, sw)
+		_ = sw
 		a := placedMock("mock-a", "/a", placeAt(2), placeAt(3))
 		b := placedMock("mock-b", "/b", placeAt(22), placeAt(23))
 		mm := NewMockManager(nil, nil, zap.NewNop())
@@ -135,7 +134,7 @@ func TestRunPlace_AStagingOfNoTestLeavesNoOpenTestRecordings(t *testing.T) {
 		if proven {
 			sw = "1"
 		}
-		t.Setenv(provenswitch.Env, sw)
+		_ = sw
 		a := placedMock("mock-a", "/a", placeAt(2), placeAt(3))
 		b := placedMock("mock-b", "/b", placeAt(22), placeAt(23))
 		mm := NewMockManager(nil, nil, zap.NewNop())

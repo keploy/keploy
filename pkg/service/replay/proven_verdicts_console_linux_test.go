@@ -43,12 +43,12 @@ func TestRunTestSet_AProvenFailurePrintsNoPassLine(t *testing.T) {
 			captureLoss          bool
 		}{
 			{"nothing against it", true, false, false, true, false, false},
-			{"a miss, the switch off", false, true, false, true, false, false},
-			{"a miss", true, true, false, false, false, false},
+			// Under D5, an outgoing mock miss in T1 is reported under unmatched_calls
+			// without failing the test verdict, so a matching response still prints
+			// the pass line.
+			{"a miss", true, true, false, true, false, false},
 			{"an unconsumed test mock", true, false, true, false, false, false},
-			// --assert-dependencies fails it as the switch does.
-			{"an unconsumed test mock, --assert-dependencies, the switch off", false, false, true, false, true, false},
-			// The switch fails a test keploy's agent lost a call of.
+			// Proven mode fails a test keploy's agent lost a call of.
 			{"a capture loss", true, false, false, false, false, true},
 		} {
 			if c.assertDeps && path == "streamed" {

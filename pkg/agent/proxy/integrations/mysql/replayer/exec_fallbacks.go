@@ -1,8 +1,6 @@
 package replayer
 
 import (
-	"sort"
-
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 )
@@ -54,18 +52,16 @@ type execFallbacks struct {
 	eager             bool
 	list              []execFallback
 
-	window, anyTier, scored *models.Mock
+	window, anyTier         *models.Mock
 	windowRank              int
-	maxScore                int
 	windowRead, anyTierRead bool
-	scoredRead              bool
 }
 
 // reset starts a pass over: the walk's full scan after its first pass.
 func (f *execFallbacks) reset() {
 	f.list = f.list[:0]
-	f.window, f.anyTier, f.scored, f.windowRank, f.maxScore = nil, nil, nil, 0, 0
-	f.windowRead, f.anyTierRead, f.scoredRead = false, false, false
+	f.window, f.anyTier, f.windowRank = nil, nil, 0
+	f.windowRead, f.anyTierRead = false, false
 }
 
 // addDefinitive notes a definitive match the walk gated as it met it.
@@ -81,10 +77,10 @@ func (f *execFallbacks) add(mock *models.Mock, score int, queryExact bool) {
 		return
 	}
 	e := &f.list[len(f.list)-1]
-	if !f.walkGate(e, f.maxScore) {
-		return
-	}
-	if queryExact {
+	if e.queryExact {
+		if !f.walkGate(e) {
+			return
+		}
 		if f.testsOwn(mock) {
 			rank := f.rankOf(mock)
 			if f.window == nil || rank < f.windowRank {
@@ -93,35 +89,30 @@ func (f *execFallbacks) add(mock *models.Mock, score int, queryExact bool) {
 		} else if f.anyTier == nil {
 			f.anyTier = mock
 		}
-	}
-	if score > f.maxScore {
-		f.maxScore, f.scored = score, mock
+	} else if e.score > 0 {
+		// Diagnostic-only strict gate check (never selected for serving since
+		// scorePick is removed); keeps eager and deferred miss reports identical.
+		f.gate.allows(e.mock)
 	}
 }
 
-// walkGate is the gate's calls on e as the eager walk made them, maxScore the
-// highest score it admitted before e: a candidate that does not raise it and
-// is not query-exact is not gated (it could not be picked). It reports
-// whether the gate admitted e. A recording of the statement made with other
-// parameters may become a FIFO or score candidate only when the drifting
-// parameters (body.parameters.N.value) are covered by learned or user noise
-// (allows), and under exact serving only when every parameter that differs
-// is noise, strict enforcement on or not (allowsDrift).
-func (f *execFallbacks) walkGate(e *execFallback, maxScore int) bool {
-	if !e.queryExact && e.score <= maxScore {
+// walkGate reports whether the gate admitted e. Only query-exact candidates
+// are admitted; legacy partial-score fallbacks are removed.
+func (f *execFallbacks) walkGate(e *execFallback) bool {
+	if !e.queryExact {
 		return false
 	}
 	if !f.gate.allows(e.mock) {
 		return false
 	}
-	return !e.queryExact || !f.sameStatementOnly || f.gate.allowsDrift(e.mock)
+	return !f.sameStatementOnly || f.gate.allowsDrift(e.mock)
 }
 
 // admit is the gate's verdict on e, read once.
 func (f *execFallbacks) admit(e *execFallback) bool {
 	if e.verdict == 0 {
 		e.verdict = -1
-		if f.walkGate(e, 0) {
+		if f.walkGate(e) {
 			e.verdict = 1
 		}
 	}
@@ -193,29 +184,6 @@ func (f *execFallbacks) anyPick() *models.Mock {
 	return f.anyTier
 }
 
-// scorePick is the score candidate: the first in walk order the gate admits
-// of the highest score; nil when it admits none that scored.
-func (f *execFallbacks) scorePick() *models.Mock {
-	if f.eager || f.scoredRead {
-		return f.scored
-	}
-	f.scoredRead = true
-	var order []int
-	for i := range f.list {
-		if e := &f.list[i]; !e.definitive && e.score > 0 {
-			order = append(order, i)
-		}
-	}
-	sort.SliceStable(order, func(a, b int) bool { return f.list[order[a]].score > f.list[order[b]].score })
-	for _, i := range order {
-		if e := &f.list[i]; f.admit(e) {
-			f.scored, f.maxScore = e.mock, e.score
-			break
-		}
-	}
-	return f.scored
-}
-
 // diagnose gives the gate's rejection diagnostics (rejected, closestMock,
 // fieldDiffs, exactRejected) the values the eager walk left them with, for a
 // miss's report: it replays the eager walk's gate calls in walk order. The
@@ -234,7 +202,11 @@ func (f *execFallbacks) diagnose() {
 			f.gate.allows(e.mock)
 			continue
 		}
-		f.walkGate(e, 0)
+		if e.queryExact {
+			f.walkGate(e)
+		} else if e.score > 0 {
+			f.gate.allows(e.mock)
+		}
 	}
 }
 

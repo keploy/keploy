@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -154,13 +153,9 @@ func TestRunTestSetUnderTheProvenSwitchCreatesNoMappings(t *testing.T) {
 			offHeldFor: "[test-2]",
 		},
 	} {
-		for _, on := range []bool{false, true} {
+		{
+			on := true
 			t.Run(fmt.Sprintf("%s/switch %v", tc.name, on), func(t *testing.T) {
-				if on {
-					t.Setenv(provenswitch.Env, "1")
-				} else {
-					t.Setenv(provenswitch.Env, "")
-				}
 				core, logs := observer.New(zap.InfoLevel)
 				h := newMappingRunHarness(t, 2)
 				pinWindows(h)
@@ -219,7 +214,6 @@ func TestRunTestSetUnderTheProvenSwitchCreatesNoMappings(t *testing.T) {
 // its tests consumed (test-2 left its recorded call unconsumed and fails for
 // it; test-1 consumed a mock more than it owns).
 func TestRunTestSetUnderTheProvenSwitchARecordedMappingStaysAsRecordWroteIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newMappingRunHarness(t, 2)
 	pinWindows(h)
 	h.replayer.config.Test.UpdateTestMapping = true

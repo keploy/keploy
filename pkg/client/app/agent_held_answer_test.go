@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -126,8 +125,8 @@ func TestAHeldReleaseAnswerCALatchedEndsTheRunAtOnce(t *testing.T) {
 // =1, record and test.
 func TestAHeldReleaseAnswerOfAnotherSwitchEndsTheRunAsTheSetupDoes(t *testing.T) {
 	everyRunMode(t, func(t *testing.T, mode models.Mode) {
-		other := fmt.Errorf("%w: the switch is on in this keploy (%s) and its agent reports none, so the agent predates it; run the agent of this keploy version",
-			provenswitch.ErrAgentSwitch, provenswitch.Env)
+		errAgentRefusal := errors.New("agent refused setup")
+		other := fmt.Errorf("%w: incompatible agent", errAgentRefusal)
 		setup := newHeldAnswerRun(t, mode, func(context.Context) error { return other },
 			func(*heldAnswerRun, int32) error { return nil })
 		held := newHeldAnswerRun(t, mode, func(context.Context) error { return nil },
@@ -137,16 +136,16 @@ func TestAHeldReleaseAnswerOfAnotherSwitchEndsTheRunAsTheSetupDoes(t *testing.T)
 			r           *heldAnswerRun
 		}{{"the setup", "hold,up,setup,resume-failed,end", setup}, {"the held release", "hold,up,setup,release,resume-failed,end", held}} {
 			if !c.r.run(t) {
-				t.Fatalf("%s answered with another proven switch, and the run did not end within 10 s (retry did %s)", c.name, c.r.trail())
+				t.Fatalf("%s answered with an agent refusal, and the run did not end within 10 s (retry did %s)", c.name, c.r.trail())
 			}
 			if g := c.r.trail(); !strings.HasPrefix(g, c.trail) {
-				t.Fatalf("%s answered with another proven switch, and the retry did %s; want %s", c.name, g, c.trail)
+				t.Fatalf("%s answered with an agent refusal, and the retry did %s; want %s", c.name, g, c.trail)
 			}
-			if len(c.r.resume) == 0 || !errors.Is(c.r.resume[0], provenswitch.ErrAgentSwitch) {
-				t.Fatalf("%s answered with another proven switch, and the hold was let go with %v; want the switch's error", c.name, c.r.resume)
+			if len(c.r.resume) == 0 || !errors.Is(c.r.resume[0], errAgentRefusal) {
+				t.Fatalf("%s answered with an agent refusal, and the hold was let go with %v; want the refusal error", c.name, c.r.resume)
 			}
-			if h := c.r.a.composeAppHalt(); h == nil || !errors.Is(h.agentSetup, provenswitch.ErrAgentSwitch) {
-				t.Fatalf("%s answered with another proven switch, and the halt is %+v; want the switch's error", c.name, h)
+			if h := c.r.a.composeAppHalt(); h == nil || !errors.Is(h.agentSetup, errAgentRefusal) {
+				t.Fatalf("%s answered with an agent refusal, and the halt is %+v; want the refusal error", c.name, h)
 			}
 		}
 		hs, hh := setup.a.composeAppHalt(), held.a.composeAppHalt()

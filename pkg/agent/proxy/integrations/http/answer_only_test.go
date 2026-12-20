@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -18,7 +17,6 @@ import (
 // a word of a longer value, misses while it is not bound, however the scope
 // began; and a call that binds it binds it, and is answered its live value.
 func TestVariables_AnAnswerOnlyRunVariableIsAnsweredAsRecordedOnlyWhereTheScopeSaysSo(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const slow, made = "run-appId0-13", "run-appId0-7"
 	list := func() *models.Mock {
 		return at(varMock("audits", "GET", "http://store/audits", "", 200, `{"apps":[{"id":"appRec13"},{"id":"appRec7"}]}`,

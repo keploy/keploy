@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -46,9 +45,9 @@ func wantStartupLines(t *testing.T, logs *observer.ObservedLogs, want ...string)
 // A recording that answers five calls is five calls answered, not five
 // recorded ones.
 func TestStartupServeSummary_CountsCallsNotRecordings(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			core, logs := observer.New(zap.InfoLevel)
 			mm := NewMockManager(nil, nil, zap.New(core))
 			defer mm.Close()
@@ -82,7 +81,6 @@ func TestStartupServeSummary_MockReplayTestsAreNotStartup(t *testing.T) {
 		{"no_harness", "keploy was told of no test: 302 calls were answered from the recording [served=302]"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "0")
 			core, logs := observer.New(zap.InfoLevel)
 			mm := NewMockManager(nil, nil, zap.New(core))
 			p := &Proxy{logger: zap.New(core), mockManager: mm, errChannel: make(chan error, 1)}
@@ -131,9 +129,9 @@ func TestStartupServeSummary_MockReplayTestsAreNotStartup(t *testing.T) {
 // Calls answered while the first test opens count in the phase's one line or
 // in none, never in a second line at the end of the run.
 func TestStartupServeSummary_OneLineWhileServingRacesTheFirstTest(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			for run := 0; run < 10; run++ {
 				core, logs := observer.New(zap.InfoLevel)
 				mm := NewMockManager(nil, nil, zap.New(core))
@@ -219,13 +217,13 @@ func (c *heldLockCore) Write(zapcore.Entry, []zapcore.Field) error {
 }
 
 func TestStartupServeSummary_WrittenUnderNoStagingLock(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		for _, end := range []string{"test", "scope", "rearm", "close"} {
 			if end == "scope" && proven == "1" {
 				continue // SetScopeMocks stages keploy mock replay's tests with the switch off
 			}
 			t.Run(end+"/proven="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
 				base, _ := observer.New(zap.InfoLevel)
 				core := &heldLockCore{Core: base}
 				mm := NewMockManager(nil, nil, zap.New(core))
@@ -265,9 +263,9 @@ func TestStartupServeSummary_WrittenUnderNoStagingLock(t *testing.T) {
 // whose answer is still being written as the first test opens, count in no
 // startup line.
 func TestStartupServeSummary_HTTP1AnswersOfATestAreNotStartup(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			core, logs := observer.New(zap.InfoLevel)
 			mm := NewMockManager(nil, nil, zap.New(core))
 			boot := summaryMock("mock-0", map[string]string{"type": "config"}, summaryT0)

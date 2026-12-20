@@ -163,7 +163,7 @@ func TestTheWaitBeforeTheFirstTestOfAnAppKeployDoesNotRunIsBounded(t *testing.T)
 		core, logs := observer.New(zapcore.InfoLevel)
 		cfg := &config.Config{}
 		cfg.Test.AppReadyProbeAddr = refusing
-		cfg.Test.HealthPollTimeout = 500 * time.Millisecond
+		setTestHealthPollTimeout(t, 500*time.Millisecond)
 		if waitForAppReadyBounded(t, context.Background(), zap.New(core), cfg) {
 			t.Fatal("ready on a refusing port past the ceiling, want not ready so tests are not fired early")
 		}
@@ -175,7 +175,7 @@ func TestTheWaitBeforeTheFirstTestOfAnAppKeployDoesNotRunIsBounded(t *testing.T)
 		core, logs := observer.New(zapcore.InfoLevel)
 		cfg := &config.Config{}
 		cfg.Test.HealthURL = "http://" + refusing + "/health"
-		cfg.Test.HealthPollTimeout = 500 * time.Millisecond
+		setTestHealthPollTimeout(t, 500*time.Millisecond)
 		if !waitForAppReadyBounded(t, context.Background(), zap.New(core), cfg) {
 			t.Fatal("not ready, want the tests fired after the fixed delay")
 		}
@@ -215,7 +215,7 @@ func TestAHealthURLWaitWithProbingDisabledSaysItStillWaits(t *testing.T) {
 	defer srv.Close()
 	cfg := &config.Config{}
 	cfg.Test.HealthURL = srv.URL + "/health"
-	cfg.Test.HealthPollTimeout = 100 * time.Millisecond
+	setTestHealthPollTimeout(t, 100*time.Millisecond)
 	cfg.Test.DisableAppReadyProbe = true
 	ctx, cancel := context.WithCancel(pkg.EndsWithApp(context.Background()))
 	defer cancel()
@@ -307,7 +307,7 @@ func TestAHealthURLWaitStopsItsLineWhenTheURLAnswers2xx(t *testing.T) {
 	defer srv.Close()
 	cfg := &config.Config{}
 	cfg.Test.HealthURL = srv.URL + "/health"
-	cfg.Test.HealthPollTimeout = 100 * time.Millisecond
+	setTestHealthPollTimeout(t, 100*time.Millisecond)
 	cfg.Test.DisableAppReadyProbe = true
 	ctx, cancel := context.WithCancel(pkg.EndsWithApp(context.Background()))
 	defer cancel()

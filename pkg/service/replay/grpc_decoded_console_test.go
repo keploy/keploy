@@ -76,7 +76,7 @@ func TestCompareGRPCWithSchemasPrintsTheDecodedDiffOnlyForAFailedMessage(t *test
 			var out bytes.Buffer
 			r := protoReplayer(t)
 			r.console = &out
-			pass, res := r.compareGRPCWithSchemas(c.tc, c.actual, "set-1", c.logs, false, false)
+			pass, res := r.compareGRPCWithSchemas(c.tc, c.actual, "set-1", c.logs, false)
 			if c.name != "a pass" && pass {
 				t.Fatalf("the row passed: %+v", res)
 			}

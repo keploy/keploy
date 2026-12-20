@@ -100,18 +100,12 @@ check_report_for_risk_profiles() {
     # the auto-pass whatever REPLAY_BIN is.
     local mode="${1:-}"
 
-    # Detect whether the replay binary supports SCHEMA_ADDED auto-pass by
-    # checking if the binary is a local build or by probing the test report
-    # after replay. Local builds (*/build/keploy) always have this feature.
-    # For the latest release binary, we run a quick probe: replay produces 11
-    # failures when schema-addition auto-pass is active, 12 otherwise. We
-    # check the actual report to decide rather than hard-coding.
+    # Proven-by-default never auto-passes additive response-schema changes, so
+    # local builds (*/build/keploy) always expect 12 failures (1 low-risk).
+    # For pre-flip release binaries, probe the actual report to decide.
     local replay_supports_schema_addition_autopass=false
     case "${mode}:${REPLAY_BIN:-}" in
-        no-autopass:*)
-            ;;
-        *:*/build/keploy)
-            replay_supports_schema_addition_autopass="true"
+        no-autopass:*|*:*/build/keploy|*:*/build-no-race/keploy)
             ;;
         *)
             # For non-build binaries, detect from the actual test report.
@@ -436,7 +430,7 @@ section "Run Keploy Tests"
 echo "Running tests with risk profile analysis..."
 git checkout origin/risk-profile-v2
 go_retry build -o my-app
-$REPLAY_BIN test -c "./my-app" --skip-coverage=false 2>&1 --compare-all | tee test.log || true
+$REPLAY_BIN test -c "./my-app" --skip-coverage=false 2>&1 | tee test.log || true
 check_for_errors "test.log"
 check_report_for_risk_profiles
 endsec
@@ -450,12 +444,12 @@ endsec
 case "${REPLAY_BIN:-}" in
     */build/keploy|*/build-no-race/keploy)
         section "Run Keploy Tests under the proven switch (no additive auto-pass)"
-        KEPLOY_PROVEN=1 $REPLAY_BIN test -c "./my-app" --skip-coverage=false 2>&1 --compare-all | tee test_proven.log || true
+        $REPLAY_BIN test -c "./my-app" --skip-coverage=false 2>&1 | tee test_proven.log || true
         check_for_errors "test_proven.log"
         check_report_for_risk_profiles no-autopass
         proven_run_dir=$(ls -td ./keploy/reports/test-run-* | head -n 1)
         rm -rf "$proven_run_dir"
-        echo "✅ Under KEPLOY_PROVEN=1 the additive change fails like any other difference."
+        echo "✅ Under the additive change fails like any other difference."
         endsec
         ;;
 esac
@@ -497,7 +491,7 @@ fi
 
 section "Run Final Validation Test"
 echo "Running final test run to confirm all tests now pass..."
-$REPLAY_BIN test -c "./my-app" --skip-coverage=false 2>&1 --compare-all | tee final_test.log || true
+$REPLAY_BIN test -c "./my-app" --skip-coverage=false 2>&1 | tee final_test.log || true
 check_for_errors "final_test.log"
 endsec
 
@@ -505,7 +499,7 @@ check_test_report
 
 if json_pass_supported; then
     section "Run Keploy Tests (json)"
-    $REPLAY_BIN test --storage-format json -c "./my-app" --skip-coverage=false 2>&1 --compare-all | tee final_test_json.log || true
+    $REPLAY_BIN test --storage-format json -c "./my-app" --skip-coverage=false 2>&1 | tee final_test_json.log || true
     check_for_errors "final_test_json.log"
     if ! json_scan_reports; then
         cat final_test_json.log

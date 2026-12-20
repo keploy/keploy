@@ -15,7 +15,7 @@ import (
 // declaring it in keploy.yaml (sessionCalls) serves it to every test,
 // without recording again.
 //
-// Under the proven switch (KEPLOY_PROVEN) a test is served, of the calls a
+// Under the proven switch a test is served, of the calls a
 // rule declares, only a recording made outside every test (in TestMain or at
 // start-up), and only of a call the rule names exactly: Method set and
 // Path or PathPrefix the call's whole path (names). Another test's recording

@@ -13,7 +13,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // strictDiffsOf is how many recordings strictDiff compared while f ran.
@@ -39,7 +38,6 @@ func verifyOff(t *testing.T) {
 // a recording was the call). A miss on a recorded route compares only that
 // route's recordings for the closest, never the rest of the pool.
 func TestAStrictCallComparesOnlyTheRecordingsThatMayBeIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	const host = "localhost:50001"
 	ctx := context.Background()
@@ -94,7 +92,6 @@ func TestAStrictCallComparesOnlyTheRecordingsThatMayBeIt(t *testing.T) {
 // off-route misses, tie-breaking by pool order, differing hosts, queries,
 // headers, JSON bodies, url noise, learned URL places, and nil HTTPReq.
 func TestStrictClosestIsWhatEveryRecordingComparedFinds(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	ctx := context.Background()
 	h := newHTTP()
@@ -175,7 +172,6 @@ func TestStrictClosestIsWhatEveryRecordingComparedFinds(t *testing.T) {
 // percent-encoded slash, keploy.yml's url noise, and recordings that learned
 // a URL place (url.path.<i>, url.path, url) or something else.
 func TestStrictFitsAreWhatEveryRecordingComparedFinds(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	const host = "localhost:50001"
 	ctx := context.Background()
@@ -255,7 +251,6 @@ func TestVerifyModeCatchesAStaleStrictURL(t *testing.T) {
 // it over as a path that is not the call's), one carrying another instant is
 // refused naming the path.
 func TestAClockReadInAPathSegmentIsComparedThoughThePathDiffers(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	base := time.Date(2026, 10, 26, 15, 50, 35, 0, time.UTC)
 	now, old := base.Add(time.Second).Format(time.RFC3339), time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC).Format(time.RFC3339)
 	mk := func() *models.Mock {

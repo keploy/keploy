@@ -109,7 +109,8 @@ func (s stoppingAppInstr) Run(ctx context.Context, _ models.RunOptions) models.A
 // out, as before: the set's end stops waiting, and the drain waits while the
 // stop moves.
 func TestATestSetsDrainWaitsWhileItsTeardownMoves(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	{
+		proven := true
 		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
 			start := func(t *testing.T, userStops bool) (*teardowntest.Stop, *stall.ManualClock, *observer.ObservedLogs, <-chan struct{}) {
 				provenOn(t, proven)

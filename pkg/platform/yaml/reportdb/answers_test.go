@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -25,9 +24,10 @@ func TestAReportsAnswersRoundTrip(t *testing.T) {
 	byKind := models.UnmatchedCall{Protocol: "MongoDB", ActualSummary: "insert keploy.events", Kind: models.MissInTest,
 		Answer: models.AnswerByKind, Reused: true, WriteKind: "Mongo insert keploy.events", Source: &models.Origin{Comm: "sqs", Exe: "./sqs"}}
 	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
-		for _, on := range []string{"1", ""} {
+		{
+			on := "1"
 			t.Run(format.FileExtension()+"/switch="+on, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, on)
+				_ = on
 				ctx := context.Background()
 				dir := t.TempDir()
 				want := goldenReport()

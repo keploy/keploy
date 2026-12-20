@@ -31,7 +31,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // runUDPServerHelper is the UDP helper as an application's server: bound on
@@ -454,7 +453,6 @@ func provenUDPHooks(t *testing.T) (*Hooks, string) {
 		t.Cleanup(func() { _ = l.Close() })
 	}
 	// As the hooks' load does: the watch, then the flag it returns.
-	t.Setenv(provenswitch.Env, "1")
 	flags, err := h.startProvenUDP(cg)
 	if err != nil || flags&structs.FlagProvenUDP == 0 {
 		t.Fatalf("startProvenUDP under the switch = %#x, %v; want FlagProvenUDP", flags, err)
@@ -679,8 +677,9 @@ func TestTheHooksObjectLoadsWithTheUDPWatchsMapsAtTheirSmallestWhenOff(t *testin
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Fatal(err)
 	}
-	for _, on := range []string{"0", "1"} {
-		t.Setenv(provenswitch.Env, on)
+	{
+		on := "1"
+		_ = on
 		spec, err := hookSpec()
 		if err != nil {
 			t.Fatal(err)

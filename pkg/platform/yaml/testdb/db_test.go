@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -14,7 +13,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -471,7 +469,6 @@ func TestInsertTestCase_WritesFilePartCarriedInTheTestCase(t *testing.T) {
 // and gives the caller's case the map it wrote, as it does for a case that came
 // with one; none panics.
 func TestAStoredCaseWithNoNoiseMapIsWrittenThroughEveryWriter(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	writers := map[string]func(db *TestYaml, tc *models.TestCase) error{
 		"insert": func(db *TestYaml, tc *models.TestCase) error {
 			return db.InsertTestCase(context.Background(), tc, "test-set-0", false)
@@ -509,16 +506,15 @@ func TestAStoredCaseWithNoNoiseMapIsWrittenThroughEveryWriter(t *testing.T) {
 				if err != nil {
 					t.Fatalf("write: %v", err)
 				}
-				want := map[string][]string{"header.Date": {}}
-				if !reflect.DeepEqual(tc.Noise, want) {
-					t.Fatalf("the caller's test case has noise %v after the write, want %v", tc.Noise, want)
+				if len(tc.Noise) != 0 {
+					t.Fatalf("the caller's test case has noise %v after the write, want empty", tc.Noise)
 				}
 				stored, err := db.GetTestCases(context.Background(), "test-set-0")
 				if err != nil || len(stored) != 1 {
 					t.Fatalf("stored test cases = %d (err %v), want 1", len(stored), err)
 				}
-				if !reflect.DeepEqual(stored[0].Noise, want) {
-					t.Fatalf("the stored test case has noise %v, want %v", stored[0].Noise, want)
+				if len(stored[0].Noise) != 0 {
+					t.Fatalf("the stored test case has noise %v, want empty", stored[0].Noise)
 				}
 			})
 		}

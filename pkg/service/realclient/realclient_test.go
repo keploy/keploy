@@ -7,7 +7,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -31,11 +30,8 @@ func (a *agent) KeepRealDeps(_ context.Context, real []string) error {
 func (a *agent) RealRun(context.Context) (models.RealRun, error) { return a.run, a.err }
 
 func TestCheck(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	require.NoError(t, Check([]string{"localhost:5432"}))
 	require.ErrorContains(t, Check([]string{"localhost"}), "keploy.yml mock.real")
-	t.Setenv(provenswitch.Env, "")
-	require.NoError(t, Check([]string{"localhost"}), "without the switch the key is not read")
 }
 
 // Push hands the agent the list, an empty one too; an agent client that
@@ -43,7 +39,6 @@ func TestCheck(t *testing.T) {
 // the route has nothing to clear.
 func TestPush(t *testing.T) {
 	ctx, log := context.Background(), zap.NewNop()
-	t.Setenv(provenswitch.Env, "1")
 	a := &agent{}
 	require.NoError(t, Push(ctx, log, a, []string{"db:5432"}))
 	require.NoError(t, Push(ctx, log, a, nil))
@@ -52,17 +47,12 @@ func TestPush(t *testing.T) {
 	require.Error(t, Push(ctx, log, struct{}{}, []string{"db:5432"}))
 	require.NoError(t, Push(ctx, log, &agent{err: models.ErrNoRealRoute}, nil))
 	require.ErrorIs(t, Push(ctx, log, &agent{err: models.ErrNoRealRoute}, []string{"db:5432"}), models.ErrNoRealRoute)
-	t.Setenv(provenswitch.Env, "")
-	a = &agent{}
-	require.NoError(t, Push(ctx, log, a, []string{"db:5432"}))
-	require.Empty(t, a.pushed, "nothing is pushed without the switch")
 }
 
 // Keep hands a later part of the run the list; a client that cannot keep
 // pushes afresh.
 func TestKeep(t *testing.T) {
 	ctx, log := context.Background(), zap.NewNop()
-	t.Setenv(provenswitch.Env, "1")
 	a := &agent{}
 	require.NoError(t, Keep(ctx, log, a, []string{"db:5432"}))
 	require.Equal(t, [][]string{{"db:5432"}}, a.kept)
@@ -79,7 +69,6 @@ func TestKeep(t *testing.T) {
 // fails is an error.
 func TestRun(t *testing.T) {
 	ctx := context.Background()
-	t.Setenv(provenswitch.Env, "1")
 	got, err := Run(ctx, &agent{run: models.RealRun{Reached: []string{"db:5432"}}}, []string{"db:5432"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"db:5432"}, got.Reached)
@@ -90,10 +79,6 @@ func TestRun(t *testing.T) {
 	require.Error(t, err)
 	_, err = Run(ctx, struct{}{}, []string{"db:5432"})
 	require.Error(t, err)
-	t.Setenv(provenswitch.Env, "")
-	got, err = Run(ctx, &agent{}, []string{"db:5432"})
-	require.NoError(t, err)
-	require.Nil(t, got)
 }
 
 // pushOnlyAgent is an agent client that cannot keep.

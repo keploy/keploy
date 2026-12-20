@@ -8,7 +8,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // repeatOfAnswered is, for a request no mock answered, the per-test recording
@@ -78,9 +77,8 @@ func ownRecordingUnder(mockDb integrations.MockMemDb, keys []string) bool {
 		return ownRecordingInRead(mockDb, keys)
 	}
 	ix := ownKeyIndexes[0]
-	if provenswitch.On() {
-		ix = ownKeyIndexes[1]
-	}
+	ix = ownKeyIndexes[1]
+
 	// What the whole read keeps (ownRecordingInRead): not spent, and the
 	// open test's own; in a store that does not tell, every recording of
 	// its per-test read is (openTestOwner).
@@ -200,7 +198,7 @@ func markRepeat(report *models.MockMismatchReport, a integrations.AnsweredCall, 
 // recording as it is between tests, so the note's word on why it was not
 // (models.RepeatNote.OutsideTests) would not hold.
 func madeOutsideTests(db integrations.MockMemDb, a integrations.AnsweredCall) bool {
-	if a.Mock == nil || !provenswitch.On() {
+	if a.Mock == nil {
 		return false
 	}
 	pool, known := integrations.InPool(db, a.Mock)

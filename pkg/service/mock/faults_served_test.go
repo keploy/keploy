@@ -10,7 +10,7 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -50,9 +50,6 @@ func TestTheReplaySummaryNamesEachFaultServed(t *testing.T) {
 	type read struct {
 		inst Instrumentation
 		wait []models.MockState
-		// proven runs it under the switch, where the agent first finishes
-		// its end of the run (settleRun).
-		proven bool
 	}
 	var calls []string
 	for name, c := range map[string]read{
@@ -66,12 +63,9 @@ func TestTheReplaySummaryNamesEachFaultServed(t *testing.T) {
 		"the wait and the end both read two": {inst: outcomeInstr{consumed: consumed}, wait: consumed[1:]},
 		// The agent did not finish its end of the run: nothing more is
 		// read, and what the wait read was still served.
-		"the wait read all, the end did not finish": {inst: settleInstr{outcomeInstr: outcomeInstr{consumed: consumed}, calls: &calls, err: errors.New("agent gone")}, wait: consumed, proven: true},
+		"the wait read all, the end did not finish": {inst: settleInstr{outcomeInstr: outcomeInstr{consumed: consumed}, calls: &calls, err: errors.New("agent gone")}, wait: consumed},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if c.proven {
-				t.Setenv(provenswitch.Env, "1")
-			}
 			core, logs := observer.New(zap.InfoLevel)
 			m := &mockService{config: &config.Config{}, logger: zap.New(core), instrumentation: c.inst}
 			m.consumed.add(c.wait)
@@ -122,9 +116,10 @@ func TestAReplayNamesTheFaultsItServedFromTheSetItLoaded(t *testing.T) {
 	instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
 	instr.consumedMocks = []models.MockState{{Name: "mock-0", Timestamp: 1}, {Name: "mock-1", Timestamp: 2}, {Name: "mock-2", Timestamp: 3}}
 	cfg := instrConfig(instr, utils.Native, "pytest -q")
+	cfg.Path = t.TempDir()
 	utils.ErrCode = 0
 	t.Cleanup(func() { utils.ErrCode = 0 })
-	if err := New(zap.New(core), instr, faultSetDB{}, nil, nil, nil, cfg).Replay(context.Background()); err != nil {
+	if err := New(zap.New(core), instr, faultSetDB{}, mapdb.New(zap.NewNop(), cfg.Path, ""), nil, nil, cfg).Replay(context.Background()); err != nil {
 		t.Fatalf("Replay: %v", err)
 	}
 	var got []string

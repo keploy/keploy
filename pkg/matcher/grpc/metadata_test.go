@@ -282,8 +282,14 @@ func TestMatch_ARecordingThatLostItsTrailersComparesOnlyTheStatus(t *testing.T) 
 	tc := grpcTestCase(`1: {"o-1"}`, nil)
 	tc.GrpcResp.Trailers = models.GrpcHeaders{} // no grpc-status anywhere
 	actual := metaActual(nil, map[string]string{"x-checksum": "abc", "grpc-message": ""})
-	if pass, res := Match(tc, actual, map[string]map[string][]string{}, false, zap.NewNop(), false); !pass {
-		t.Fatalf("a recording with no trailers failed on the answer's trailers: %+v", res.TrailerResult)
+	pass, res := Match(tc, actual, map[string]map[string][]string{}, false, zap.NewNop(), false)
+	if pass || res.StatusCode.Normal {
+		t.Fatalf("a recording with no grpc-status must fail on status: pass=%v status=%+v", pass, res.StatusCode)
+	}
+	for _, tr := range res.TrailerResult {
+		if !tr.Normal {
+			t.Fatalf("a recording with no trailers failed on the answer's trailers: %+v", res.TrailerResult)
+		}
 	}
 }
 

@@ -62,13 +62,11 @@ func liveCounter(p *Proxy) *atomic.Int64 {
 // process or none in its /proc, so the call never descended from the caller
 // and every test case of the run was lost, with the switch off and on.
 func TestATestsCallToTheAppItStartedIsLiveByItsNumberInTheAgentsPIDNamespace(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	{
+		proven := true
 		t.Run("proven="+strconv.FormatBool(proven), func(t *testing.T) {
 			recorded.forget()
 			t.Cleanup(recorded.forget)
-			if proven {
-				t.Setenv("KEPLOY_PROVEN", "1")
-			}
 			p := selfCallProxy()
 			lives := liveCounter(p)
 			port := pingServer(t)

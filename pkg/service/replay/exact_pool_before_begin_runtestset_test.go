@@ -681,33 +681,6 @@ func TestACaptureCallTheUsersStopCutsShortIsTheStop(t *testing.T) {
 	}
 }
 
-// Without the switch the capture window stays best-effort: one the agent
-// does not open degrades to the old behaviour, every test case still opens
-// its own (begin, then continue), and the set runs on.
-func TestACaptureWindowTheAgentDoesNotOpenIsBestEffortWithoutTheSwitch(t *testing.T) {
-	setSwitch(t, false)
-	h := newPartialRunHarness(t, 3, 0)
-	vi := &viewInstr{prInstr: h.instr, failOpen: func(int) bool { return true }}
-	h.replayer.instrumentation = vi
-	status := h.run(t)
-	events := vi.trace()
-	if status != models.TestSetStatusPassed {
-		t.Errorf("the set reported %q; want %q: %v", status, models.TestSetStatusPassed, events)
-	}
-	if got := len(h.report.results); got != 3 {
-		t.Errorf("recorded %d test results; want 3: %v", got, events)
-	}
-	var opens []string
-	for _, e := range events {
-		if strings.HasSuffix(e, "-failed") {
-			opens = append(opens, e)
-		}
-	}
-	if want := []string{"begin-failed", "continue-failed", "continue-failed"}; strings.Join(opens, " ") != strings.Join(want, " ") {
-		t.Errorf("the capture calls were %v; want %v: %v", opens, want, events)
-	}
-}
-
 // appliedThenFailed is an agent that installs test-1's own view and then
 // fails the call all the same, as a call that failed may have reached the
 // agent (exactPlan.testView).

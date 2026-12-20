@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -35,7 +34,6 @@ import (
 // (own_repeat.go). Counted as the test's own, the miss said the test recorded
 // the CLOSE twice.
 func TestACloseOneMoreThanTheTestRecordedCountsOnlyTheTestsOwnClose(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	s1, _ := diffWindow(1)
 	prep := diffPrepareMock("conn-prep-a", "c1", diffQueryA, 7, diffBase.Add(-time.Millisecond))
 	closeOf := func(name string, at time.Time) *models.Mock {
@@ -83,7 +81,6 @@ func TestACloseOneMoreThanTheTestRecordedCountsOnlyTheTestsOwnClose(t *testing.T
 func TestACloseOfAStatementThePoolClosedIsThePoolsThoughTheTestOwnsAnotherClose(t *testing.T) {
 	for _, ownsCloseA := range []bool{true, false} {
 		t.Run(fmt.Sprintf("test owns a CLOSE of A: %v", ownsCloseA), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			s1, _ := diffWindow(1)
 			prepA := diffPrepareMock("conn-prep-a", "c1", diffQueryA, 7, diffBase.Add(-2*time.Millisecond))
 			prepB := diffPrepareMock("conn-prep-b", "c1", diffQueryB, 8, diffBase.Add(-time.Millisecond))

@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // Every report shape whose hint tells the user to record again.
@@ -506,25 +505,22 @@ func TestHintNamesTheNoiseBucket(t *testing.T) {
 		false: "Request structure changed since recording. Re-record the test set with 'keploy record', or, if you edited its mocks, remap it with --disable-mapping --update-test-mapping.",
 		true:  "Request structure changed since recording. Re-record the mock set with 'keploy mock record'.",
 	}
-	for _, on := range []bool{false, true} {
-		t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[on])
-		for _, mock := range []bool{false, true} {
-			SetMockMode(mock)
-			t.Cleanup(func() { SetMockMode(false) })
-			for _, c := range cases {
-				r := NewReport(c.protocol, "GET /a").WithClosest("mock-1", c.diffs).WithGuarded(c.guarded...).WithPatternMisses(c.misses...).WithoutNoise(c.unreachable...).Build()
-				want := fmt.Sprintf(c.want, rerecord(mock, c.protocol))
-				switch {
-				case on && c.onStructural:
-					want = structure[mock]
-				case on && c.on != "":
-					want = fmt.Sprintf(c.on, rerecord(mock, c.protocol))
-				case c.structural:
-					want = structure[mock]
-				}
-				if r.NextSteps != want {
-					t.Errorf("%s (switch %v, mock mode %v):\n got  %q\n want %q", c.name, on, mock, r.NextSteps, want)
-				}
+	for _, mock := range []bool{false, true} {
+		SetMockMode(mock)
+		t.Cleanup(func() { SetMockMode(false) })
+		for _, c := range cases {
+			r := NewReport(c.protocol, "GET /a").WithClosest("mock-1", c.diffs).WithGuarded(c.guarded...).WithPatternMisses(c.misses...).WithoutNoise(c.unreachable...).Build()
+			want := fmt.Sprintf(c.want, rerecord(mock, c.protocol))
+			switch {
+			case c.onStructural:
+				want = structure[mock]
+			case c.on != "":
+				want = fmt.Sprintf(c.on, rerecord(mock, c.protocol))
+			case c.structural:
+				want = structure[mock]
+			}
+			if r.NextSteps != want {
+				t.Errorf("%s (mock mode %v):\n got  %q\n want %q", c.name, mock, r.NextSteps, want)
 			}
 		}
 	}

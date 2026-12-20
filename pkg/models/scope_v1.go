@@ -7,8 +7,7 @@ import "strings"
 // integration claims an instance for its test process, then opens and closes
 // each test with /agent/scope/begin and /agent/scope/end. Every answer carries
 // V, so an integration fails loudly against an agent that does not speak the
-// protocol instead of going inert. It is served only under the proven switch
-// (pkg/provenswitch); with the switch off the scope API answers as before.
+// protocol instead of going inert.
 
 // ScopeProtocolVersion is the V every answer of the wire carries.
 const ScopeProtocolVersion = 1

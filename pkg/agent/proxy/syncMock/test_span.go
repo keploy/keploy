@@ -3,8 +3,6 @@ package manager
 import (
 	"slices"
 	"time"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // testSpan is a test case's span, [its request, its answer], in Unix
@@ -119,7 +117,7 @@ func (m *SyncMockManager) TestSpanAt(t time.Time) (TestSpan, bool) {
 // ends. A window that has left the open ones (given up, or ended) is no
 // test's here (TestSpanAt). Nil-safe.
 func (w *Window) Tested(start, end time.Time) {
-	if w == nil || !provenswitch.On() {
+	if w == nil {
 		return
 	}
 	m := w.m
@@ -135,7 +133,7 @@ func (w *Window) Tested(start, end time.Time) {
 // or has no end, ends where it starts, as models.DeriveWindowMappings takes
 // it. Caller holds mu.
 func (m *SyncMockManager) noteTestSpanLocked(start, end time.Time) {
-	if !provenswitch.On() || start.IsZero() {
+	if start.IsZero() {
 		return
 	}
 	s := testSpan{start: start.UnixNano(), end: start.UnixNano()}
@@ -179,7 +177,7 @@ type TestScope struct {
 // began at start (TestScope). nil with the switch off, a zero start, or a nil
 // manager: nothing waits on it, and its End notes nothing.
 func (m *SyncMockManager) BeginTestScope(start time.Time) *TestScope {
-	if m == nil || start.IsZero() || !provenswitch.On() {
+	if m == nil || start.IsZero() {
 		return nil
 	}
 	s := &TestScope{m: m, start: start}

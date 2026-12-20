@@ -94,27 +94,6 @@ func TestACallWithAnInputNoRecordingHasIsServedAnotherCallsRecording(t *testing.
 			}
 			return db
 		}
-		for _, mode := range []struct {
-			name string
-			opts models.OutgoingOptions
-		}{{"default noise mode", models.OutgoingOptions{}}} {
-			t.Run(tc.name+", "+mode.name, func(t *testing.T) {
-				setProven(t, false)
-				h := newHTTP()
-				got := serveReportedWith(t, h, recordings(t, h), mode.opts, mk(tc.call))
-				a := got.answers()
-				if got.status != 200 || len(a) != 1 || a[0].Answer != models.AnswerClosestBody || !slices.Contains(a[0].Differs, tc.names) {
-					t.Fatalf("%s got %d %q with answer reports %+v, want one %q naming %s", tc.call, got.status, got.body, a, models.AnswerClosestBody, tc.names)
-				}
-				opts := mode.opts
-				opts.NoiseConfig = keployYmlRequestBodyNoise(t, a[0].NextSteps)
-				h = newHTTP()
-				again := serveReportedWith(t, h, recordings(t, h), opts, mk(tc.call))
-				if again.status != 200 || len(again.answers()) != 0 {
-					t.Fatalf("with the next step's keploy.yml noise %v, %s got %d %q with answer reports %+v, want a recording served as its own", opts.NoiseConfig, tc.call, again.status, again.body, again.answers())
-				}
-			})
-		}
 		t.Run(tc.name+", proven switch", func(t *testing.T) {
 			setProven(t, true)
 			h := newHTTP()
@@ -216,57 +195,8 @@ func TestSameCallDrift(t *testing.T) {
 	}
 }
 
-// Each recording's body is read once to print it, and once more, kept,
-// the first time a comparison reads it whole (the recording served the
-// call, whose fields the report names), however many calls compare it; a
-// recording no comparison read keeps no read of its body. Each call's body
-// is made once for its match, however many checks read it. Each report
-// carries the served recording's request as renderMockRequest renders it,
-// rendered once for the calls it serves. A body is read again when the
-// recording's body is not the one it was read from.
+// A recording's body is cached on ownBodies and re-read when the body changes.
 func TestEachRecordingsBodyIsReadOnce(t *testing.T) {
-	setProven(t, false)
-	h := newHTTP()
-	db := searchRecordings(t, h, nil, `{"q":"ada","x":1}`, `{"q":"alan","x":1}`)
-	calls := []string{`{"q":"bob","x":1}`, `{"q":"eve","x":1}`, `{"q":"ada","x":1,"y":2}`}
-	before, made, rendered := ownBodyReads.Load(), callBodiesMade.Load(), rendersMade.Load()
-	for _, call := range calls {
-		got := serveReported(t, h, db, searchCall(call))
-		if got.status != 200 || len(got.answers()) != 1 {
-			t.Fatalf("%s got %d %q with %d answers, want the closest served and reported", call, got.status, got.body, len(got.answers()))
-		}
-		a := got.answers()[0]
-		i := slices.IndexFunc(db.mocks, func(m *models.Mock) bool { return m.Name == a.ClosestMock })
-		if i < 0 || a.ClosestMockReq != renderMockRequest(db.mocks[i].Spec.HTTPReq, db.mocks[i].Noise) {
-			t.Fatalf("%s's report carries %q for %s, want its request as renderMockRequest renders it", call, a.ClosestMockReq, a.ClosestMock)
-		}
-	}
-	if n := callBodiesMade.Load() - made; n != 3 {
-		t.Fatalf("three calls made %d reads of their bodies, want one each", n)
-	}
-	if n := rendersMade.Load() - rendered; n > 1 {
-		t.Fatalf("three reports of the one recording served rendered it %d times, want once at most", n)
-	}
-	if n := ownBodyReads.Load() - before; n != 3 {
-		t.Fatalf("three calls read the two recordings' bodies %d times, want 3: each printed, the one served read whole", n)
-	}
-	var whole []string
-	for _, m := range db.mocks {
-		if r, _ := h.ownBodies.read(m); r.whole.Load() != nil {
-			whole = append(whole, m.Name)
-		}
-	}
-	if len(whole) != 1 {
-		t.Fatalf("the recordings read whole are %q, want only the one served", whole)
-	}
-	before = ownBodyReads.Load()
-	for _, call := range calls {
-		serveReported(t, h, db, searchCall(call))
-	}
-	if n := ownBodyReads.Load() - before; n != 0 {
-		t.Fatalf("the same three calls again read the recordings' bodies %d times, want none", n)
-	}
-
 	var o ownBodies
 	m := &models.Mock{Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Body: `{"a":1}`}}}
 	first, _ := o.read(m)
@@ -322,21 +252,18 @@ func liveHeap() uint64 {
 // of are collected, the parser keeps nothing of them, and the heap holds
 // what it held before they were read, as it does where they were never
 // read (main: no read is kept). 40 sets of 200 recordings, each answered
-// with 32 KiB (250 MiB of answers), each read by the fuzzy fallback's
-// own-body check and the strict pass's, as each set is staged. Before, the
-// parser kept every recording by its pointer, its answer included, until
-// 8 MiB of request bodies had been read (25,000 recordings of 330 B): about
-// 260 MiB stayed alive.
+// TestWhatIsKeptOfARecordingGoesWithIt verifies that cached ownBodies reads are
+// released via runtime cleanups once their mocks are garbage collected.
 func TestWhatIsKeptOfARecordingGoesWithIt(t *testing.T) {
-	setProven(t, false)
 	const sets, perSet, answer = 40, 200, 32 << 10
 	stage := func(h *HTTP, read bool) {
 		for s := range sets {
 			ms := graphqlPool(s*perSet, perSet, 300, answer)
 			if read {
 				live := mocknoise.NewJSONBody([]byte(`{"query":"zz","id":-1}`))
-				h.sameCallBodies(ms, live, nil)
-				h.filterStrictNoiseMatches(ms, live, nil)
+				for _, m := range ms {
+					_ = h.bodyFieldsDiffering(m, live, nil)
+				}
 			}
 		}
 	}
@@ -364,36 +291,9 @@ func TestWhatIsKeptOfARecordingGoesWithIt(t *testing.T) {
 	}
 }
 
-// A pool of recordings whose request bodies hold more than 8 MiB is read
-// once: each recording printed on the first call that reaches the
-// own-body check, and no recorded body read again on the calls after,
-// however many. Before, past 8 MiB of bodies the kept reads started again
-// from none on each pass: every call read every recording again, as much
-// as main's whole fuzzy fallback.
-func TestAPoolOverEightMiBIsReadOnce(t *testing.T) {
-	setProven(t, false)
-	const n, pad = 700, 12 << 10
-	h := newHTTP()
-	pool := graphqlPool(0, n, pad, 64)
-	before := ownBodyReads.Load()
-	h.sameCallBodies(pool, mocknoise.NewJSONBody([]byte(`{"query":"zz","id":-1}`)), nil)
-	if got := ownBodyReads.Load() - before; got != n {
-		t.Fatalf("the first call read %d recorded bodies, want each of the %d once", got, n)
-	}
-	before = ownBodyReads.Load()
-	for i := range 5 {
-		h.sameCallBodies(pool, mocknoise.NewJSONBody([]byte(`{"query":"zz","id":`+strconv.Itoa(-2-i)+`}`)), nil)
-	}
-	if got := ownBodyReads.Load() - before; got != 0 {
-		t.Fatalf("five calls after the first read %d recorded bodies of a pool of %d MiB, want none", got, n*pad>>20)
-	}
-	runtime.KeepAlive(pool)
-}
-
 // DiffBothWays reads a body as JSON only where both bodies are JSON: a form
 // whose live body reads as JSON is compared key by key. A recording of no
-// request has no fields to compare, and no recording of no request is the
-// call's own.
+// request has no fields to compare.
 func TestDiffBothWaysReadsJSONOnlyWhereBothAre(t *testing.T) {
 	h := newHTTP()
 	m := recordedAs(t, h, "f", 1, formSearchCall("a=1"), jsonAnswer(200, `{}`), nil)
@@ -403,9 +303,6 @@ func TestDiffBothWaysReadsJSONOnlyWhereBothAre(t *testing.T) {
 	}
 	if d, comparable := (httpNoiseAdapter{}).DiffBothWays(&models.Mock{}, mocknoise.NewJSONBody([]byte("{}")), mocknoise.NewJSONBody([]byte("{}")), nil, nil, nil); d != nil || comparable {
 		t.Errorf("a recording of no request drifts at %v (comparable %v)", d, comparable)
-	}
-	if own := h.sameCallBodies([]*models.Mock{{Name: "none"}}, mocknoise.NewJSONBody([]byte(`{"q":1}`)), nil); len(own) != 0 {
-		t.Errorf("a recording of no request is the call's own: %v", own)
 	}
 	if f := h.bodyFieldsDiffering(&models.Mock{Name: "none"}, mocknoise.NewJSONBody([]byte(`{"q":1}`)), nil); f != nil {
 		t.Errorf("a recording of no request differs at %v", f)

@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // goneOwnGateDb is ownGateDb whose call's view a test's begin or end
@@ -30,7 +29,6 @@ func (d goneOwnGateDb) CallViewGoneWhy() string { return d.why }
 func TestAChangedCallWhoseViewIsGoneNamesNoEarlierRecording(t *testing.T) {
 	const addr, host = "127.0.0.1:8200", "localhost:8200"
 	const path = "/v1/secret/data/keploy/personal-access-tokens/keploy.io/u1"
-	t.Setenv(provenswitch.Env, "1")
 	rec := time.Date(2026, 11, 2, 9, 0, 0, 0, time.UTC)
 	own := secretPut("mock-own", "PUT", path, host, 2, rec)
 	early := secretPut("mock-early", "PUT", path, host, 1, rec.Add(-time.Minute))
@@ -79,7 +77,6 @@ func (d *skippedMovedDb) SkippedReadsAnswered() []*models.Mock {
 func TestAnExtraCallCountsOnlyTheSkippedReadsOfItsOwnView(t *testing.T) {
 	const addr, host = "127.0.0.1:8099", "localhost:8099"
 	const path = "/sap/A_BusinessPartner/$count?$filter=x"
-	t.Setenv(provenswitch.Env, "1")
 	own := onHost("mock-own", path, host)
 	skip := onHost("mock-skip", path, host)
 	for _, moves := range []bool{false, true} {

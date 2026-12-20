@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -71,7 +70,6 @@ var heldGenerationSamplers = map[string]func(integrations.MockMemDb) uint64{
 // start.
 func heldGenerationStore(t *testing.T, view bool) (store integrations.MockMemDb, stage func(), want []string) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	first := r3Mock("t-jobs-1", now, "GET", "/jobs/1", "", `{"job":1}`)
 	second := r3Mock("t-jobs-2", now.Add(time.Millisecond), "GET", "/jobs/2", "", `{"job":2}`)

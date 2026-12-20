@@ -7,10 +7,8 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
 )
 
 func recordedSets(context.Context) ([]string, error) {
@@ -25,18 +23,11 @@ func recordedSets(context.Context) ([]string, error) {
 func TestATestSetThatIsNotRecordedIsRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
-		switchOn        bool
 		fromCommandLine bool
 	}{
-		{"switch on, -t", true, true},
-		{"switch on, keploy.yml", true, false},
-		{"switch off, -t", false, true},
+		{"-t", true},
+		{"keploy.yml", false},
 	} {
-		if tc.switchOn {
-			t.Setenv(provenswitch.Env, "1")
-		} else {
-			t.Setenv(provenswitch.Env, "")
-		}
 		for _, selected := range [][]string{{"test-set-1", "test-set-3"}, {"test-set-3"}} {
 			conf := &config.Config{}
 			config.SetSelectedTests(conf, selected)
@@ -55,37 +46,6 @@ func TestATestSetThatIsNotRecordedIsRefused(t *testing.T) {
 			if utils.ErrCode != 1 {
 				t.Fatalf("%s, %q: exit code %d, want 1", tc.name, selected, utils.ErrCode)
 			}
-		}
-	}
-}
-
-// With the switch off, a name keploy.yml's test.selectedTests inherited that
-// is not recorded is left out, with a Warn naming it, so a stale keploy.yml
-// does not turn a run that passed red on upgrade: the rest of the selection is
-// replayed, and every recorded set when it names none.
-func TestAStaleKeployYmlSelectionIsWarnedAndLeftOut(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	for _, tc := range []struct {
-		selected []string
-		want     []string
-	}{
-		{[]string{"test-set-1", "test-set-3"}, []string{"test-set-1"}},
-		{[]string{"test-set-3"}, []string{"test-set-1", "test-set-2", "test-set-10"}},
-	} {
-		core, logs := observer.New(zap.WarnLevel)
-		conf := &config.Config{}
-		conf.Test.SelectedTests = map[string][]string{}
-		for _, name := range tc.selected {
-			conf.Test.SelectedTests[name] = nil
-		}
-		r := NewReplayer(zap.New(core), startTestDB{list: recordedSets}, nil, nil, nil, nil, startTelemetry{}, startInstrumentation{}, nil, conf).(*Replayer)
-		got, err := r.GetSelectedTestSets(context.Background())
-		if err != nil || !slices.Equal(got, tc.want) {
-			t.Fatalf("keploy.yml %q: %q, %v; want %q", tc.selected, got, err, tc.want)
-		}
-		warned := logs.FilterMessageSnippet("not recorded").All()
-		if len(warned) != 1 || !slices.Equal(warned[0].ContextMap()["notRecorded"].([]interface{}), []interface{}{"test-set-3"}) {
-			t.Fatalf("keploy.yml %q: warned %v, want one Warn naming test-set-3", tc.selected, logs.All())
 		}
 	}
 }

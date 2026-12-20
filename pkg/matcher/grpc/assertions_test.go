@@ -407,7 +407,6 @@ func TestMatch_Assertions_ConflictingStatusRulesKeepNormalFalse(t *testing.T) {
 }
 
 func TestMatch_Assertions_ProvenSwitchAbsentStatusFailsClosed(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 
 	respWithoutStatus := newTestGrpcResp(`{}`, "")
 	for _, wantCode := range []int{0, -1} {

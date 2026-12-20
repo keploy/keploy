@@ -28,7 +28,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // unixHelperEnv makes a re-executed test binary an AF_UNIX helper: "listen
@@ -116,7 +115,6 @@ func TestAnAppConnectToAUnixSocketNoMemberOwnsIsACaptureLoss(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	// The report runs under the proven switch only.
-	t.Setenv(provenswitch.Env, "1")
 	bpfsafety.AllowShortGraceForTest(t)
 	bpfsafety.ResetShutdownForTest(t)
 	h.startUnixConn(ctx)
@@ -229,7 +227,6 @@ func TestAReadWaitsForTheUnixReportsTheKernelMadeBeforeIt(t *testing.T) {
 	outside := filepath.Join(testnet.SocketDir(t), "outside.sock")
 	startUnixHelper(t, "listen "+outside) // before the agent: never a member
 	h := unixReportAgent(t)
-	t.Setenv(provenswitch.Env, "1")
 	u, err := loadUnixConn(h.logger, &h.objects)
 	if err != nil {
 		t.Fatalf("the AF_UNIX report did not load: %v", err)
@@ -291,7 +288,6 @@ func TestUnixConnNoHostBPFFSEntersHonestUnprotectedMode(t *testing.T) {
 	// Point host bpffs at a non-bpffs temp dir so bpfsafety.Init degrades honestly.
 	t.Setenv(bpfsafety.EnvHostBPFFS, t.TempDir())
 	t.Setenv(bpfsafety.EnvAllowUnprotectedTrampolines, "")
-	t.Setenv(provenswitch.Env, "1")
 	bpfsafety.AllowShortGraceForTest(t)
 	bpfsafety.ResetShutdownForTest(t)
 

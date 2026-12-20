@@ -14,7 +14,7 @@ import (
 
 // Record's full-round exact-match fast path (learnMatchIn).
 //
-// In record's full round (opts.Learn under KEPLOY_PROVEN=1), every call is
+// In record's full round (opts.Learn), every call is
 // decided by learnMatchIn. Without an index, each call took a full
 // RoundSnapshot (copying every recording and tracker slice), sorted all
 // recordings in recorded order, built learn.Shape (decoding JSON bodies) for
@@ -401,7 +401,7 @@ func (h *HTTP) tryExactLearnMatch(
 
 	claimDb := integrations.WithinRound(mockDb, meta.At)
 	ownerFn := func(m *models.Mock) bool { return m == picked && firstOwn }
-	out, claimed, err := h.claim(context.WithValue(ctx, ownedKey{}, ownerFn), picked, claimDb, nil, nil)
+	out, claimed, err := h.claim(context.WithValue(ctx, ownedKey{}, ownerFn), picked, claimDb)
 	if err != nil || !claimed {
 		if firstOwn {
 			tracker.Unanswer(meta.Learn.Number, picked.Name)

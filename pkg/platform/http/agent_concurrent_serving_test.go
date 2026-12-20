@@ -16,7 +16,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"go.keploy.io/server/v3/pkg/agent/routes"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -41,7 +40,6 @@ func TestTheConcurrentServingCapabilityComesFromStoreMocks(t *testing.T) {
 	ctx := context.Background()
 	f, u := fixtures()
 	t.Run("an agent that serves them says so under the switch", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		c := newClient(t, serveConc(t, &concSvc{serves: true}).URL+"/agent")
 		if c.ServesConcurrent() {
 			t.Fatal("believed before any store")
@@ -54,24 +52,12 @@ func TestTheConcurrentServingCapabilityComesFromStoreMocks(t *testing.T) {
 		}
 	})
 	t.Run("an agent whose proxy does not serve them says nothing", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		c := newClient(t, serveConc(t, &concSvc{serves: false}).URL+"/agent")
 		if err := c.StoreMocks(ctx, f, u); err != nil {
 			t.Fatal(err)
 		}
 		if c.ServesConcurrent() {
 			t.Fatal("an agent that cannot serve shared recordings was believed to")
-		}
-	})
-	t.Run("with the switch off the wire is unchanged", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		srv := serveConc(t, &concSvc{serves: true})
-		c := newClient(t, srv.URL+"/agent")
-		if err := c.StoreMocks(ctx, f, u); err != nil {
-			t.Fatal(err)
-		}
-		if c.ServesConcurrent() {
-			t.Fatal("believed with the switch off")
 		}
 	})
 	t.Run("each store starts afresh", func(t *testing.T) {

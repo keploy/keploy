@@ -4,7 +4,6 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // ONE CALL MORE THAN THE OPEN TEST RECORDED, AND THE BACKGROUND (under the
@@ -155,7 +154,7 @@ func OwnsStartup(db MockMemDb, call CallRound, name string) bool {
 // test's own, so they are never in the owned list and stay readable to the
 // call either way.
 func OwnRepeatRead(db MockMemDb, call CallRound, owns func() bool) MockMemDb {
-	if (!provenswitch.On() && !S12Background(db)) || !ShowsBackgroundIn(call, db) {
+	if !ShowsBackgroundIn(call, db) {
 		return db
 	}
 	h, ok := db.(BackgroundHider)

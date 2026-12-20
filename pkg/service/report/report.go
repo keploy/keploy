@@ -21,7 +21,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	matcherUtils "go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/log"
 	"go.uber.org/zap"
@@ -428,7 +427,6 @@ func (r *Report) printSummary(reports map[string]*models.TestReport) error {
 			// so an outgoing call the app makes AFTER writing its response is
 			// attributed to the next test. The data supports the weaker claim.
 			fmt.Fprintf(r.out, "\t\t%d of them PASSED — the response matched, but a recorded outgoing call was not observed during the test's own window.\n", depPassed)
-			fmt.Fprintln(r.out, "\t\tRun `keploy test --assert-dependencies` to fail on this.")
 		}
 	}
 
@@ -967,14 +965,8 @@ func (r *Report) processLegacySummary(tests []models.TestResult) error {
 	for _, t := range tests {
 		switch t.Status {
 		case models.TestStatusIgnored:
-			// Under the proven switch a skipped test is counted as skipped:
-			// it did not pass. With the switch off it is counted as passed,
-			// as before.
-			if provenswitch.On() {
-				ignored++
-				continue
-			}
-			pass++
+			ignored++
+			continue
 		case models.TestStatusFailed:
 			fail++
 			label := t.TestCaseID

@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -28,7 +27,6 @@ import (
 // none. Mutation: drop the folder's copy into the test's entry, or name it as
 // the window gives it (absolute), and every row fails.
 func TestARecordNamesEachClaimedTestsFolderFromTheRepositorysTop(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	judgedBuild(t)
 	at := func(ms int) time.Time { return runnerT0.Add(time.Duration(ms) * time.Millisecond) }
 	for _, nested := range []bool{false, true} {

@@ -23,7 +23,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/telemetry"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/realclient"
 
 	"go.keploy.io/server/v3/utils"
@@ -1541,13 +1540,7 @@ func (d *droppedMockSet) addAt(tempID string, at time.Time) bool {
 	return true
 }
 
-// take reports whether tempID is in the set, and removes it.
-func (d *droppedMockSet) take(tempID string) bool {
-	_, ok := d.takeAt(tempID)
-	return ok
-}
-
-// takeAt is take, with the mock's request time addAt was given.
+// takeAt reports whether tempID is in the set, removes it, and returns the mock's request time addAt was given.
 func (d *droppedMockSet) takeAt(tempID string) (time.Time, bool) {
 	v, ok := d.ids.LoadAndDelete(tempID)
 	if !ok {
@@ -2141,9 +2134,14 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 	// shutdown begins: what it records from then on is the shutdown's
 	// (MockEntry.AtStop).
 	if windowMaps != nil {
+		stopNoteDone := make(chan struct{})
+		defer close(stopNoteDone)
 		go func() {
-			<-ctx.Done()
-			roll.noteStop(time.Now())
+			select {
+			case <-ctx.Done():
+				roll.noteStop(time.Now())
+			case <-stopNoteDone:
+			}
 		}()
 	}
 
@@ -2196,7 +2194,6 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 					capWatch.afterTestCases(ctx)
 				}
 				joined := drainFrames()
-				capWatch.waitForReads() // while the agent is up
 				if e, ok := r.instrumentation.(composeAgentEnder); ok {
 					// A drain given up on a stall may hold its stream open,
 					// and the agent waits for that stream: it is told to go.
@@ -2208,7 +2205,6 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 			if recordingStarted {
 				r.reportRealRun(ctx)
 				capWatch.afterTestCases(ctx)
-				capWatch.waitForReads() // before the stack, and the agent with it, goes
 			}
 		})
 	}
@@ -2300,7 +2296,6 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 				capWatch.afterTestCases(ctx)
 			}
 			drainFrames()
-			capWatch.waitForReads() // before the agent stops
 		}
 		// The stop had to kill the app, or the agent went before it had
 		// handed over what it captured: the recording's end is cut, and the
@@ -3120,14 +3115,12 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 		r.logger.Debug("Making keploy-agent ready for docker compose...")
 
 		err := r.instrumentation.MakeAgentReadyForDockerCompose(ctx)
-		if errors.Is(err, provenswitch.ErrAgentSwitch) {
-			// The agent and this keploy are on different proven paths:
-			// recording against it would capture under the wrong rules.
-			stopReason = "keploy's agent does not have this keploy's proven switch"
-			return err
-		}
 		if err != nil {
 			utils.LogError(r.logger, err, "Failed to make the request to make agent ready for the docker compose")
+			if ctx.Err() == nil {
+				stopReason = "failed to make agent ready for docker compose"
+				return err
+			}
 		}
 	}
 

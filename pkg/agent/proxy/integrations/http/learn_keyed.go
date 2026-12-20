@@ -151,7 +151,7 @@ func keyedLearnEntries(db integrations.MockMemDb, n learnNoise, method, masked s
 	url := learnNoise{url: n.url}
 	var out []learnEntry
 	for t, tier := range tiers {
-		for _, m := range inRecordedOrder(tier) {
+		for _, m := range inRecordedOrder(integrations.WithoutSpent(db, tier)) {
 			out = append(out, learnEntry{m: m, perTest: t == 0, masked: url.maskedPath(recordedParts(m).path)})
 		}
 	}

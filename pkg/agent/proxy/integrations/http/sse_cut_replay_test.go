@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -22,13 +21,14 @@ import (
 func eitherSwitch(t *testing.T, name string, run func(t *testing.T)) {
 	t.Helper()
 	t.Run(name, func(t *testing.T) {
-		for _, env := range []string{"", "1"} {
+		{
+			env := "1"
 			mode := "switch-off"
 			if env != "" {
 				mode = "switch-on"
 			}
 			t.Run(mode, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, env)
+				_ = env
 				run(t)
 			})
 		}

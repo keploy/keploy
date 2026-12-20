@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -593,59 +592,6 @@ func TestBootDeliveryConsumedFromFilteredTreeDirectly(t *testing.T) {
 	inWin, _ := mm.GetPerTestMocksInWindow()
 	if poolNames(inWin)[deliv.Name] {
 		t.Fatalf("boot delivery consumed via deleteFilteredTier leaked into test-1 window: %v", poolNames(inWin))
-	}
-}
-
-// Under background rules with the proven switch off (consumeUnsetBackground),
-// a pre-test broker message delivery in the worker background scope is marked
-// spent in exact.bg when consumed at boot, whereas a non-delivery empty poll
-// in the same worker scope is not spent.
-func TestBootMessageDelivery_ConsumeUnsetBackgroundSpendsDeliveryOnce(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	t1Start := time.Date(2026, 11, 27, 17, 11, 20, 0, time.UTC)
-	deliv := bootSQSJSONDelivery("sqs-unset-bg-boot", t1Start.Add(-3*time.Second), t1Start.Add(-2990*time.Millisecond), `{"Messages":[{"MessageId":"m-bg","Body":"unset-bg"}]}`)
-	nonDeliv := bootSQSJSONDelivery("http-unset-bg-non-deliv", t1Start.Add(-2*time.Second), t1Start.Add(-1990*time.Millisecond), `{}`)
-	nonDeliv.Spec.HTTPReq.Header = map[string]string{"X-Amz-Target": "AmazonSQS.ReceiveMessage"}
-
-	mm := NewMockManager(nil, nil, zap.NewNop())
-	t.Cleanup(mm.Close)
-	mm.ResetForReplaySession()
-	mm.ArmSetFence()
-	mm.SeedStartupCutoff(t1Start)
-	mm.StageExactBackground(models.RecordedWithS12Routing)
-	mm.SetMocksWithWindow([]*models.Mock{deliv.DeepCopy(), nonDeliv.DeepCopy()}, nil, models.BaseTime, time.Now())
-	mm.ServeExactBackground(models.RecordedWithS12Routing, nil, []string{deliv.Name, nonDeliv.Name})
-	if mm.ExactServing() {
-		t.Fatal("precondition: switch-off unset background should not install an exact view")
-	}
-
-	stp, err := mm.GetStartupMocks()
-	if err != nil {
-		t.Fatalf("GetStartupMocks: %v", err)
-	}
-	var gotDeliv, gotEmpty *models.Mock
-	for _, mk := range stp {
-		switch mk.Name {
-		case deliv.Name:
-			gotDeliv = mk
-		case nonDeliv.Name:
-			gotEmpty = mk
-		}
-	}
-	if gotDeliv == nil || gotEmpty == nil {
-		t.Fatalf("expected both startup mocks, got %v", poolNames(stp))
-	}
-	if !mm.DeleteFilteredMock(*gotDeliv) {
-		t.Fatal("expected DeleteFilteredMock on boot delivery to succeed")
-	}
-	if !mm.exact.bg.Load().isSpent(deliv.Name) {
-		t.Fatal("consumeUnsetBackground did not mark worker-scope boot message delivery spent in exact.bg")
-	}
-	if !mm.DeleteFilteredMock(*gotEmpty) {
-		t.Fatal("expected DeleteFilteredMock on empty poll to succeed")
-	}
-	if mm.exact.bg.Load().isSpent(nonDeliv.Name) {
-		t.Fatal("consumeUnsetBackground must not spend non-delivery worker-scope empty poll in exact.bg")
 	}
 }
 

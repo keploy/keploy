@@ -92,7 +92,8 @@ func TestTheLastTestCaseHeaderGoesOnTheLastTestCaseTheSetSends(t *testing.T) {
 			},
 			want: []string{"test-set-1/test-3", "test-set-1/test-2"}},
 	}
-	for _, on := range []bool{true, false} {
+	{
+		on := true
 		for _, s := range shapes {
 			name := s.name
 			if !on {
@@ -107,7 +108,6 @@ func TestTheLastTestCaseHeaderGoesOnTheLastTestCaseTheSetSends(t *testing.T) {
 				lastSetShape{ids: []string{"test-set-0", "test-set-1"}}.apply(h)
 				h.replayer.config.Command = "./app"
 				h.replayer.config.CommandType = string(utils.Native)
-				h.replayer.config.Test.MaxFlakyChecks = 1
 				h.replayer.config.DisableANSI = true
 				h.replayer.hookImpl = &lastCaseHooks{}
 				s.setup(t, h)

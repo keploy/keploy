@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -109,9 +108,10 @@ func runStuckInFlightBoundaryScenario(t *testing.T, windowed, stuck bool, twinAt
 // restore of dirty served mocks: the next test MUST serve identical results to
 // the unlimited retain path in both KEPLOY_PROVEN modes.
 func TestPass2Window_StuckInFlightBoundarySameResults(t *testing.T) {
-	for _, mode := range []string{"", "1"} {
+	{
+		mode := "1"
 		t.Run("PROVEN="+mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, mode)
+			_ = mode
 			for _, twinAt := range []time.Duration{10 * time.Second, 30 * time.Second, 200 * time.Second} {
 				for _, stuck := range []bool{false, true} {
 					u := runStuckInFlightBoundaryScenario(t, false, stuck, twinAt)

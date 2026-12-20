@@ -119,7 +119,8 @@ const afterLastReadFailed = "could not read every call the application made afte
 // switch it fails the set: TestRunTestSet_ACallAfterTheLastTestThatNoMock
 // AnsweredFailsTheSet).
 func TestRunTestSet_CallsAfterTheLastTestAreNamedInEitherMode(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	{
+		proven := true
 		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
 			provenOn(t, proven)
 			h := newPartialRunHarness(t, 2, 0)
@@ -168,203 +169,6 @@ func TestRunTestSet_CallsAfterTheLastTestAreNamedInEitherMode(t *testing.T) {
 	}
 }
 
-// With the switch off a set's end read that cannot vouch for every call made
-// after the set's last test leaves the set's verdict as it is: the set
-// passes, the report names what the read returned, and a warning says the
-// report may not name each.
-func TestRunTestSet_ASetEndReadThatFailsWithTheSwitchOffLeavesTheVerdict(t *testing.T) {
-	provenOn(t, false)
-	h := newPartialRunHarness(t, 2, 0)
-	logs := observeWarnings(h)
-	h.instr.mockErrorsFor = misses(nil, nil, func() ([]models.UnmatchedCall, error) {
-		return []models.UnmatchedCall{{Protocol: "DNS", ActualSummary: "A metrics.staging.internal."}},
-			fmt.Errorf("%w (agent: keploy's error drain stopped)", models.ErrUnmatchedCallsUnread)
-	})
-
-	if status := h.run(t); status != models.TestSetStatusPassed {
-		t.Fatalf("status %s (reason %q); with the switch off a set's end read fails nothing", status, h.report.report.FailureReason)
-	}
-	if h.replayer.notJudged("test-set-0") {
-		t.Fatal("the set is marked not judged; with the switch off its end read judges nothing")
-	}
-	if got, want := calledShaped(h.report.report.OutsideTestMisses), "DNS A {}.{}.{}. @after_last_test;"; got != want {
-		t.Fatalf("the report names %s outside every test, want %s", got, want)
-	}
-	if said := logs.FilterMessageSnippet(afterLastReadFailed).All(); len(said) != 1 || said[0].ContextMap()["test-set"] != "test-set-0" {
-		t.Fatalf("the failed read is said as %+v, want once, naming the set", said)
-	}
-}
-
-// With the switch off a set one of whose tests fails has its end read as a
-// set that passes has: it fails for that test alone, and the call its
-// application made after its last test that no mock answered is named as
-// made then, by its shape in its report and whole in keploy test's misses
-// file. It is no unclaimed call: with the switch off none fails a set.
-func TestRunTestSet_ACallAfterTheLastTestIsNamedOnASetThatFailedWithTheSwitchOff(t *testing.T) {
-	provenOn(t, false)
-	h := newPartialRunHarness(t, 2, 0)
-	withSetDir(t, h)
-	h.replayer.hookImpl = prHooks{wrongBody: map[string]bool{"test-1": true}} // test-1's answer differs
-	agent := readAsAnAgentIs(h)
-	agent.atEnd = func() ([]models.UnmatchedCall, error) {
-		return []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /v1/flush", Destination: "10.20.30.42:9099"}}, nil
-	}
-
-	if status := h.run(t); status != models.TestSetStatusFailed {
-		t.Fatalf("status %s (reason %q), want FAILED for test-1", status, h.report.report.FailureReason)
-	}
-	rep := h.report.report
-	for _, r := range rep.Tests {
-		if want := models.TestStatusPassed; r.TestCaseID != "test-1" && r.Status != want {
-			t.Fatalf("test %s is %s, want %s: only test-1's answer differs", r.TestCaseID, r.Status, want)
-		} else if r.TestCaseID == "test-1" && r.Status != models.TestStatusFailed {
-			t.Fatalf("test-1 is %s, want FAILED: its answer differs", r.Status)
-		}
-	}
-	if len(rep.UnclaimedCalls) != 0 || strings.Contains(rep.FailureReason, "flush") {
-		t.Fatalf("unclaimed calls %+v, reason %q; with the switch off the call fails nothing", rep.UnclaimedCalls, rep.FailureReason)
-	}
-	if n := agent.ends.Load(); n != 1 {
-		t.Fatalf("%d reads of the set's end, want 1", n)
-	}
-	if got, want := calledShaped(rep.OutsideTestMisses), "HTTP POST /{}/{} @after_last_test;"; got != want {
-		t.Fatalf("the report names %s outside every test, want %s", got, want)
-	}
-	if got, want := calledWhole(readTestMisses(t, h)), "HTTP POST /v1/flush 10.20.30.42:9099;"; got != want {
-		t.Fatalf("the misses file names %s, want %s", got, want)
-	}
-}
-
-// With the switch off a set whose application exited on its own before the
-// set's end (APP_HALTED) has its end read too, as one that ran to its end
-// has: the agent still holds what the application missed before it exited,
-// and the set's report names it as made after its last test (it fails
-// nothing, and the set's status is its halt's).
-func TestRunTestSet_ASetWhoseAppHaltedHasItsEndReadWithTheSwitchOff(t *testing.T) {
-	provenOn(t, false)
-	h := newPartialRunHarness(t, 2, 0)
-	withSetDir(t, h)
-	h.instr.stopAppAfterNUpdates = 2
-	agent := readAsAnAgentIs(h)
-	agent.atEnd = func() ([]models.UnmatchedCall, error) {
-		return []models.UnmatchedCall{{Protocol: "DNS", ActualSummary: "A metrics.staging.internal.", HostTag: "#cd34"}}, nil
-	}
-
-	if status := h.run(t); status != models.TestSetStatusAppHalted {
-		t.Fatalf("status %s, want APP_HALTED: the case needs a set whose application exited before its end", status)
-	}
-	if n := agent.ends.Load(); n != 1 {
-		t.Fatalf("%d reads of the set's end, want 1: the agent holds what the application missed before it exited", n)
-	}
-	if got, want := calledShaped(h.report.report.OutsideTestMisses), "DNS A {}.{}.{}. @after_last_test;"; got != want {
-		t.Fatalf("the report names %s outside every test, want %s", got, want)
-	}
-	if got, want := calledWhole(readTestMisses(t, h)), "DNS A metrics.staging.internal. ;"; got != want {
-		t.Fatalf("the misses file names %s, want %s", got, want)
-	}
-}
-
-// With the switch off a set's end read that the run's user cut short, by
-// stopping the run as it was made, is the stop's, as under the switch
-// (TestRunTestSet_AStopThatCutsTheSetEndReadShortIsTheStops): the set is
-// USER_ABORT, whether its tests passed or one failed, it is not marked not
-// judged, and the cut read is said at Debug, never at WARN, since the stop is
-// the set's status. The read is made after the set's status is final, with
-// its application stopped (stopForSetEndRead), so it is the read that makes
-// the set the stop's (cutReadStatus).
-func TestRunTestSet_AStopThatCutsTheSwitchOffSetEndReadIsTheStops(t *testing.T) {
-	for _, failing := range []bool{false, true} {
-		t.Run(fmt.Sprintf("test-1-fails=%v", failing), func(t *testing.T) {
-			provenOn(t, false)
-			h := newPartialRunHarness(t, 2, 0)
-			if failing {
-				h.replayer.hookImpl = prHooks{wrongBody: map[string]bool{"test-1": true}} // test-1's answer differs
-			}
-			core, logs := observer.New(zapcore.DebugLevel)
-			h.replayer.logger = zap.New(core)
-			instr := &stopsAtSetEnd{prInstr: h.instr, at: 3} // a read per test, then the set's
-			instr.stop = func() { h.cancel() }
-			h.replayer.instrumentation = instr
-
-			status := h.run(t)
-			if n := instr.reads.Load(); n != 3 {
-				t.Fatalf("fixture: %d reads of the agent's misses, want 3", n)
-			}
-			if status != models.TestSetStatusUserAbort {
-				t.Fatalf("status %s, want USER_ABORT: the user stopped the run as the set's end was read", status)
-			}
-			if got := h.report.report.Status; got != string(models.TestSetStatusUserAbort) {
-				t.Fatalf("the set's report says %s, want USER_ABORT", got)
-			}
-			if h.replayer.notJudged("test-set-0") {
-				t.Fatal("a set the user stopped is marked not judged")
-			}
-			if said := logs.FilterMessageSnippet(afterLastReadFailed).FilterLevelExact(zapcore.WarnLevel).Len(); said != 0 {
-				t.Fatalf("the read the user's stop cut short is said at WARN %d times, want none", said)
-			}
-			if said := logs.FilterMessageSnippet("cut short by the run's stop").FilterLevelExact(zapcore.DebugLevel).All(); len(said) != 1 || said[0].ContextMap()["test-set"] != "test-set-0" {
-				t.Fatalf("the read the user's stop cut short is said at Debug as %+v, want once, naming the set", said)
-			}
-		})
-	}
-}
-
-// A set-end read the run's user cut short makes a judged set (PASSED or
-// FAILED) the stop's, USER_ABORT; any other status stands: a set not judged,
-// one an end of its own ended first, one whose every test was ignored.
-func TestACutSetEndReadMakesOnlyAJudgedSetTheStops(t *testing.T) {
-	for _, c := range []struct{ had, want models.TestSetStatus }{
-		{models.TestSetStatusPassed, models.TestSetStatusUserAbort},
-		{models.TestSetStatusFailed, models.TestSetStatusUserAbort},
-		{models.TestSetStatusAppHalted, models.TestSetStatusAppHalted},
-		{models.TestSetStatusFaultUserApp, models.TestSetStatusFaultUserApp},
-		{models.TestSetStatusInternalErr, models.TestSetStatusInternalErr},
-		{models.TestSetStatusFaultScript, models.TestSetStatusFaultScript},
-		{models.TestSetStatusIgnored, models.TestSetStatusIgnored},
-		{models.TestSetStatusUserAbort, models.TestSetStatusUserAbort},
-	} {
-		if got := cutReadStatus(c.had); got != c.want {
-			t.Errorf("a %s set whose end read the user's stop cut is %s, want %s", c.had, got, c.want)
-		}
-	}
-}
-
-// blocksAtSetEnd is the stand-in agent whose read of the set's end answers
-// only once that read's context is done, with its error: an agent that does
-// not answer within the read's budget.
-type blocksAtSetEnd struct{ *prInstr }
-
-func (f *blocksAtSetEnd) GetMockErrors(ctx context.Context) ([]models.UnmatchedCall, error) {
-	if models.SetEndRead(ctx) {
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}
-	return f.prInstr.GetMockErrors(ctx)
-}
-
-// With the switch off a set-end read whose budget runs out is no user's stop:
-// it is said at WARN, naming the set, and the set's verdict stands.
-func TestRunTestSet_ASwitchOffSetEndReadWhoseBudgetRunsOutIsSaidAtWarn(t *testing.T) {
-	provenOn(t, false)
-	was := setEndDrainBudget
-	setEndDrainBudget = 100 * time.Millisecond
-	t.Cleanup(func() { setEndDrainBudget = was })
-	h := newPartialRunHarness(t, 2, 0)
-	core, logs := observer.New(zapcore.DebugLevel)
-	h.replayer.logger = zap.New(core)
-	h.replayer.instrumentation = &blocksAtSetEnd{h.instr}
-
-	if status := h.run(t); status != models.TestSetStatusPassed {
-		t.Fatalf("status %s (reason %q); with the switch off a set's end read fails nothing", status, h.report.report.FailureReason)
-	}
-	if said := logs.FilterMessageSnippet(afterLastReadFailed).FilterLevelExact(zapcore.WarnLevel).All(); len(said) != 1 || said[0].ContextMap()["test-set"] != "test-set-0" {
-		t.Fatalf("the read whose budget ran out is said at WARN as %+v, want once, naming the set", said)
-	}
-	if said := logs.FilterMessageSnippet("cut short by the run's stop").Len(); said != 0 {
-		t.Fatalf("the read whose budget ran out is said %d times as cut short by the run's stop; no one stopped the run", said)
-	}
-}
-
 // A set whose application looked a name up and fetched its configuration as
 // it started, neither answered by a mock: with the switch off neither fails
 // anything, so the set passes and both are named outside every test, in its
@@ -372,7 +176,8 @@ func TestRunTestSet_ASwitchOffSetEndReadWhoseBudgetRunsOutIsSaidAtWarn(t *testin
 // test and fails the set (UnclaimedCalls), and only the lookup is named
 // outside every test. A call is in one list, never both.
 func TestRunTestSet_AStartupFetchIsNamedOutsideEveryTestOnlyWhereItFailsNothing(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	{
+		proven := true
 		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
 			provenOn(t, proven)
 			h := newPartialRunHarness(t, 2, 0)
@@ -419,7 +224,8 @@ func TestRunTestSet_AStartupFetchIsNamedOutsideEveryTestOnlyWhereItFailsNothing(
 // stops before the set's report (one it started for the set) and for one it
 // reads running (one --keep-app-alive keeps for a later set).
 func TestRunTestSet_ASetNoTestOfWhichOpenedItsWindowReadsNoSetEnd(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	{
+		proven := true
 		for _, kept := range []bool{false, true} {
 			t.Run(fmt.Sprintf("proven=%v,kept=%v", proven, kept), func(t *testing.T) {
 				provenOn(t, proven)
@@ -457,7 +263,8 @@ func TestRunTestSet_ASetNoTestOfWhichOpenedItsWindowReadsNoSetEnd(t *testing.T) 
 // set's start removed keploy test's, and keploy mock replay's is byte for
 // byte as it was.
 func TestRunTestSet_ASetThatEndsBeforeItsReportLeavesNoEarlierRunsMissesFile(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	{
+		proven := true
 		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
 			provenOn(t, proven)
 			h := newPartialRunHarness(t, 2, 0)
@@ -500,20 +307,80 @@ func (c postScriptTouches) Read(context.Context, string) (*models.TestSet, error
 	return &models.TestSet{PostScript: "touch '" + c.path + "'"}, nil
 }
 
-// stopsAfterPost is a stand-in agent whose application, as it is stopped,
-// says whether the set's post-script had run (its file was there).
+// stopLookup is the call the stand-in application makes only as it stops.
+var stopLookup = models.UnmatchedCall{Protocol: "DNS", ActualSummary: "A shutdown-audit.staging.internal.", HostTag: "#ab12"}
+
+// The application --keep-app-alive keeps across the sets is stopped before a
+// set's end read only on the run's last set that runs (the last by place, or
+// one after which every set is wholly ignored or has no test case:
+// noLaterSetRuns), on an attempt no other follows: that read then takes the
+// calls it made as it stopped. On any other set it is read running and not
+// stopped; so is an application keploy does not stop at all (a docker compose
+// stack's).
+func TestRunTestSet_TheKeptAppIsStoppedBeforeTheReadOnlyAtTheRunsEnd(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		final    bool
+		noStop   bool
+		wantStop bool
+		// noLater: no later set runs (noLaterSetRuns): the run's last set
+		// that runs.
+		noLater bool
+	}{
+		{"the run's last set that runs, final attempt", true, false, true, true},
+		{"an earlier set", true, false, false, false},
+		{"the last set that runs, an attempt that others follow", false, false, false, true},
+		{"the last set that runs, final attempt, an app keploy does not stop", true, true, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newPartialRunHarness(t, 2, 0)
+			withSetDir(t, h)
+			agent := readAsAnAgentIs(h)
+			var stops atomic.Int32
+			if !c.noStop {
+				h.replayer.keepAliveStop = func() string { stops.Add(1); return "" }
+			}
+			h.replayer.noLaterSetRuns, h.replayer.finalAttempt = c.noLater, c.final
+			post := filepath.Join(t.TempDir(), "post-ran")
+			h.replayer.testSetConf = postScriptTouches{path: post}
+			agent.atEnd = func() ([]models.UnmatchedCall, error) {
+				if stops.Load() == 0 {
+					return nil, nil
+				}
+				return []models.UnmatchedCall{stopLookup}, nil
+			}
+
+			if status := h.runServing(t); status != models.TestSetStatusPassed {
+				t.Fatalf("status %s (reason %q)", status, h.report.report.FailureReason)
+			}
+			want, wantShaped := int32(0), ""
+			if c.wantStop {
+				want, wantShaped = 1, "DNS A {}.{}.{}. @after_last_test;"
+			}
+			if n := stops.Load(); n != want {
+				t.Fatalf("the kept application was stopped %d times, want %d", n, want)
+			}
+			if ends := agent.ends.Load(); ends != 1 {
+				t.Fatalf("%d set-end reads, want one", ends)
+			}
+			if _, err := os.Stat(post); err != nil {
+				t.Fatalf("the set's post-script did not run: %v", err)
+			}
+			if got := calledShaped(h.report.report.OutsideTestMisses); got != wantShaped {
+				t.Fatalf("the report names %q outside every test, want %q", got, wantShaped)
+			}
+		})
+	}
+}
+
 type stopsAfterPost struct {
 	*readsAsAnAgentDoes
 	post     string
 	postRan  atomic.Bool
 	stoppedN atomic.Int32
-	// exited: the application has exited, a moment after its stop began.
-	exited atomic.Bool
-	// told is what the agent was told of and what the application saw,
-	// in order: "notify" for each notice of the shutdown, "stop" for the
-	// application's stop.
-	toldMu sync.Mutex
-	told   []string
+	exited   atomic.Bool
+	toldMu   sync.Mutex
+	told     []string
 }
 
 func (f *stopsAfterPost) note(what string) {
@@ -534,134 +401,8 @@ func (f *stopsAfterPost) Run(ctx context.Context, opts models.RunOptions) models
 		_, statErr := os.Stat(f.post)
 		f.postRan.Store(statErr == nil)
 		f.stoppedN.Add(1)
-		// Its shutdown takes a moment: a read that does not wait for its
-		// exit is made before it.
 		time.Sleep(100 * time.Millisecond)
 		f.exited.Store(true)
 	}
 	return err
-}
-
-// stopLookup is the call the stand-in application makes only as it stops.
-var stopLookup = models.UnmatchedCall{Protocol: "DNS", ActualSummary: "A shutdown-audit.staging.internal.", HostTag: "#ab12"}
-
-// With the switch off the set's end stops the application keploy started for
-// it after the set's post-script, which runs with it up, then reads the calls
-// it made after its last test, as it stopped among them, and then writes the
-// set's report: the report names the lookup the application made only as it
-// stopped as made after the last test, by its shape, the misses file names it
-// whole, and the set passes (it fails nothing). The agent is told of the
-// shutdown before the stop, as the set's teardown tells it, so it says the
-// application's shutdown errors as such.
-func TestRunTestSet_ACallTheAppMakesAsItStopsIsNamedWithTheSwitchOff(t *testing.T) {
-	provenOn(t, false)
-	h := newPartialRunHarness(t, 2, 0)
-	withSetDir(t, h)
-	agent := readAsAnAgentIs(h)
-	app := &stopsAfterPost{readsAsAnAgentDoes: agent, post: filepath.Join(t.TempDir(), "post-ran")}
-	h.replayer.instrumentation = app
-	h.replayer.testSetConf = postScriptTouches{path: app.post}
-	agent.atEnd = func() ([]models.UnmatchedCall, error) {
-		if !app.exited.Load() {
-			// Still running: its stop's lookup is made only as it stops.
-			return nil, nil
-		}
-		return []models.UnmatchedCall{stopLookup}, nil
-	}
-
-	if status := h.run(t); status != models.TestSetStatusPassed {
-		t.Fatalf("status %s (reason %q); a lookup the application makes as it stops fails nothing", status, h.report.report.FailureReason)
-	}
-	if n := app.stoppedN.Load(); n != 1 {
-		t.Fatalf("the application was stopped %d times, want once", n)
-	}
-	if !app.postRan.Load() {
-		t.Fatal("the application was stopped before the set's post-script ran; the post-script runs with it up")
-	}
-	app.toldMu.Lock()
-	told := strings.Join(app.told, ",")
-	app.toldMu.Unlock()
-	if !strings.HasPrefix(told, "notify,stop") {
-		t.Fatalf("the agent was told and the application saw %q; want the shutdown's notice before the stop", told)
-	}
-	if ends := agent.ends.Load(); ends != 1 {
-		t.Fatalf("%d set-end reads, want one, after the application's stop", ends)
-	}
-	if got, want := calledShaped(h.report.report.OutsideTestMisses), "DNS A {}.{}.{}. @after_last_test;"; got != want {
-		t.Fatalf("the report names %s outside every test, want %s (the lookup made as the application stopped)", got, want)
-	}
-	if got, want := calledWhole(readTestMisses(t, h)), "DNS A shutdown-audit.staging.internal. ;"; got != want {
-		t.Fatalf("the misses file names %s, want %s", got, want)
-	}
-}
-
-// With the switch off the application --keep-app-alive keeps across the sets
-// is stopped before a set's end read only on the run's last set that runs
-// (the last by place, or one after which every set is wholly ignored or has
-// no test case: noLaterSetRuns), on an attempt no other follows: that read,
-// after the set's post-script, then takes the calls it made as it stopped.
-// On any other set it is read running, before the set's post-script, as
-// before, and not stopped; so is an application keploy does not stop at all
-// (a docker compose stack's).
-func TestRunTestSet_TheKeptAppIsStoppedBeforeTheReadOnlyAtTheRunsEnd(t *testing.T) {
-	for _, c := range []struct {
-		name     string
-		final    bool
-		noStop   bool
-		wantStop bool
-		// noLater: no later set runs (noLaterSetRuns): the run's last set
-		// that runs.
-		noLater bool
-	}{
-		{"the run's last set that runs, final attempt", true, false, true, true},
-		{"an earlier set", true, false, false, false},
-		{"the last set that runs, an attempt that others follow", false, false, false, true},
-		{"the last set that runs, final attempt, an app keploy does not stop", true, true, false, true},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			provenOn(t, false)
-			h := newPartialRunHarness(t, 2, 0)
-			withSetDir(t, h)
-			agent := readAsAnAgentIs(h)
-			var stops atomic.Int32
-			if !c.noStop {
-				h.replayer.keepAliveStop = func() string { stops.Add(1); return "" }
-			}
-			h.replayer.noLaterSetRuns, h.replayer.finalAttempt = c.noLater, c.final
-			post := filepath.Join(t.TempDir(), "post-ran")
-			h.replayer.testSetConf = postScriptTouches{path: post}
-			var postAtRead atomic.Bool
-			agent.atEnd = func() ([]models.UnmatchedCall, error) {
-				_, err := os.Stat(post)
-				postAtRead.Store(err == nil)
-				if stops.Load() == 0 {
-					return nil, nil
-				}
-				return []models.UnmatchedCall{stopLookup}, nil
-			}
-
-			if status := h.runServing(t); status != models.TestSetStatusPassed {
-				t.Fatalf("status %s (reason %q)", status, h.report.report.FailureReason)
-			}
-			want, wantShaped := int32(0), ""
-			if c.wantStop {
-				want, wantShaped = 1, "DNS A {}.{}.{}. @after_last_test;"
-			}
-			if n := stops.Load(); n != want {
-				t.Fatalf("the kept application was stopped %d times, want %d", n, want)
-			}
-			if ends := agent.ends.Load(); ends != 1 {
-				t.Fatalf("%d set-end reads, want one", ends)
-			}
-			if postAtRead.Load() != c.wantStop {
-				t.Fatalf("the set-end read came after the post-script: %v, want %v (after it only when the read waits for the application's stop)", postAtRead.Load(), c.wantStop)
-			}
-			if _, err := os.Stat(post); err != nil {
-				t.Fatalf("the set's post-script did not run: %v", err)
-			}
-			if got := calledShaped(h.report.report.OutsideTestMisses); got != wantShaped {
-				t.Fatalf("the report names %q outside every test, want %q", got, wantShaped)
-			}
-		})
-	}
 }

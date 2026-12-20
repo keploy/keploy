@@ -26,7 +26,6 @@ import (
 	mysqlconn "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire/phase/conn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -606,14 +605,15 @@ func TestPass2Window_AgentEndToEndDifferential_TinyVsMidVsOff(t *testing.T) {
 	}
 
 	printGoldens := os.Getenv("KEPLOY_PRINT_DIFF_GOLDENS") == "1"
-	for _, mode := range []string{"", "1"} {
+	{
+		mode := "1"
 		for _, v := range variants {
 			key := fmt.Sprintf("p%s/%s", mode, v.name)
 			if mode == "" {
 				key = fmt.Sprintf("p0/%s", v.name)
 			}
 			t.Run(fmt.Sprintf("PROVEN=%s/%s", mode, v.name), func(t *testing.T) {
-				t.Setenv(provenswitch.Env, mode)
+				_ = mode
 
 				// Arm 1: window off (full-pool baseline).
 				t.Setenv(proxyPkg.EnvMockWindow, "off")
@@ -691,7 +691,7 @@ func TestPass2Window_GiantMySQLTimestampModeOrder(t *testing.T) {
 
 	runArm := func(t *testing.T, mode, winEnv, budgetEnv string) (bool, string, bool, int) {
 		t.Helper()
-		t.Setenv(provenswitch.Env, mode)
+		_ = mode
 		t.Setenv(proxyPkg.EnvMockWindow, winEnv)
 		t.Setenv(proxyPkg.EnvMockResidentBudget, budgetEnv)
 
@@ -743,7 +743,8 @@ func TestPass2Window_GiantMySQLTimestampModeOrder(t *testing.T) {
 		return ok, name, winActive, residentCount
 	}
 
-	for _, mode := range []string{"", "1"} {
+	{
+		mode := "1"
 		t.Run(fmt.Sprintf("PROVEN=%s", mode), func(t *testing.T) {
 			offOK, offName, offWin, _ := runArm(t, mode, "off", "")
 			winOK, winName, winActive, winRes := runArm(t, mode, "", "1MiB")

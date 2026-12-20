@@ -37,9 +37,6 @@ const (
 	// keepsHistory keeps the history between filters (models.ConsumedSync),
 	// and reads it for its per-test mocks only.
 	keepsHistory consumedAgentKind = iota
-	// saysScopeOnly reads the history for its per-test mocks only
-	// (models.ConsumedScopeHeader) and keeps none.
-	saysScopeOnly
 	// saysNothing is an agent from v3.0.0-beta1 through v3.3.22.
 	saysNothing
 )
@@ -230,163 +227,72 @@ func changedSince(before, now map[string]models.MockState) int {
 // and the agent's service is still handed exactly the CLI's whole history at
 // every filter, under the proven switch and without it.
 func TestRunTestSetSendsAnAgentThatKeepsTheHistoryOnlyWhatChanged(t *testing.T) {
-	for _, proven := range []bool{false, true} {
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			setSwitch(t, proven)
-			const tests = 40
-			tr := consumedRun(t, tests, keepsHistory, false, nil)
-			if tr.status != models.TestSetStatusPassed {
-				t.Fatalf("precondition: the set reported %q; want PASSED", tr.status)
-			}
-			var held map[string]models.MockState
-			synced := 0
-			for i, req := range tr.wire {
-				if !sameConsumed(tr.handed[i], tr.cli[i]) {
-					t.Fatalf("filter %d: the service was handed %d consumed entries; the CLI's history had %d", i, len(tr.handed[i]), len(tr.cli[i]))
-				}
-				if tr.cli[i] == nil {
-					continue // a filter that carries no history (exact serving's per-test call)
-				}
-				if req.sync == nil {
-					t.Fatalf("filter %d carried the history with no ConsumedSync: the agent cannot keep it", i)
-				}
-				if synced == 0 {
-					if !req.sync.Full {
-						t.Fatalf("filter %d is the history's first send and built on nothing: %+v", i, req.sync)
-					}
-				} else {
-					if req.sync.Full {
-						t.Fatalf("filter %d sent the whole history (%d entries) to an agent that holds it", i, req.entries)
-					}
-					if want := changedSince(held, tr.cli[i]); req.entries != want {
-						t.Fatalf("filter %d carried %d entries; %d changed since the filter before it", i, req.entries, want)
-					}
-					// One test's consumption: five session mocks, and the
-					// first test's three per-test ones.
-					if req.entries > 8 {
-						t.Fatalf("filter %d carried %d entries; no test consumed more than 8", i, req.entries)
-					}
-				}
-				held = tr.cli[i]
-				synced++
-			}
-			// Under the proven switch a test's own filter carries no history
-			// (exact serving): the set's staging is the only one that does.
-			if !proven && synced < 2 {
-				t.Fatalf("precondition: %d filters carried the history; nothing was sent built on an earlier one", synced)
-			}
-		})
+	const tests = 40
+	tr := consumedRun(t, tests, keepsHistory, false, nil)
+	if tr.status != models.TestSetStatusPassed {
+		t.Fatalf("precondition: the set reported %q; want PASSED", tr.status)
 	}
-}
-
-// A retry cycle starts again from the set's baseline. The agent keeps the
-// history it was sent, and entries are only ever added to it, so the rewound
-// history must reach it as a new one, whole: the per-test mocks the first
-// cycle consumed are servable again.
-func TestRunTestSetSendsARetryCycleItsBaselineWhole(t *testing.T) {
-	setSwitch(t, false)
-	const tests = 6
-	tr := consumedRun(t, tests, keepsHistory, true, map[string]bool{fmt.Sprintf("test-%d", tests): true})
-	if tr.status != models.TestSetStatusFailed {
-		t.Fatalf("precondition: the set reported %q; want FAILED (test-%d answers wrong, so a retry cycle runs)", tr.status, tests)
-	}
-	consumedPerTest := false
-	rewound := false
+	var held map[string]models.MockState
+	synced := 0
 	for i, req := range tr.wire {
 		if !sameConsumed(tr.handed[i], tr.cli[i]) {
 			t.Fatalf("filter %d: the service was handed %d consumed entries; the CLI's history had %d", i, len(tr.handed[i]), len(tr.cli[i]))
 		}
-		_, perTest := tr.handed[i]["per-test-0"]
-		consumedPerTest = consumedPerTest || perTest
-		if consumedPerTest && !perTest && req.sync != nil && req.sync.Full {
-			rewound = true
+		if tr.cli[i] == nil {
+			continue // a filter that carries no history (exact serving's per-test call)
 		}
-	}
-	if !consumedPerTest {
-		t.Fatal("precondition: no filter carried the per-test mocks the first test consumed")
-	}
-	if !rewound {
-		t.Fatal("no filter after the first cycle sent the agent the rewound history whole; the retry " +
-			"cycle's tests are filtered against what the first cycle consumed and fail with match_phase=no_mocks")
-	}
-}
-
-// An agent that says it reads the history for its per-test mocks only, and
-// keeps none, is sent the per-test entries alone with every filter, as before.
-func TestRunTestSetSendsAnAgentThatSaysItsScopeOnlyThePerTestEntries(t *testing.T) {
-	setSwitch(t, false)
-	const tests = 30
-	tr := consumedRun(t, tests, saysScopeOnly, false, nil)
-	// The first filter follows the store, before the agent has answered
-	// anything: the whole history, which is empty or nearly so then. From the
-	// second test on, the three consumed per-test entries, however many
-	// session mocks the tests before it consumed.
-	for i := range tr.wire[2:] {
-		i += 2
-		if got := len(tr.handed[i]); got != 3 {
-			t.Fatalf("filter %d carried %d consumed entries; want the 3 per-test ones", i, got)
+		if req.sync == nil {
+			t.Fatalf("filter %d carried the history with no ConsumedSync: the agent cannot keep it", i)
 		}
-		for name, st := range tr.handed[i] {
-			if want, ok := tr.cli[i][name]; !ok || !reflect.DeepEqual(st, want) {
-				t.Fatalf("filter %d carried %q as %+v; the CLI holds %+v", i, name, st, want)
+		if synced == 0 {
+			if !req.sync.Full {
+				t.Fatalf("filter %d is the history's first send and built on nothing: %+v", i, req.sync)
+			}
+		} else {
+			if req.sync.Full {
+				t.Fatalf("filter %d sent the whole history (%d entries) to an agent that holds it", i, req.entries)
+			}
+			if want := changedSince(held, tr.cli[i]); req.entries != want {
+				t.Fatalf("filter %d carried %d entries; %d changed since the filter before it", i, req.entries, want)
+			}
+			// One test's consumption: five session mocks, and the
+			// first test's three per-test ones.
+			if req.entries > 8 {
+				t.Fatalf("filter %d carried %d entries; no test consumed more than 8", i, req.entries)
 			}
 		}
-		if tr.wire[i].sync != nil && !tr.wire[i].sync.Full {
-			t.Fatalf("filter %d built on a state of the history an agent that keeps none never held: %+v", i, tr.wire[i].sync)
-		}
-	}
-}
-
-// An agent that has not said how it reads the history gets all of it with
-// every filter, exactly as before: agents from v3.0.0-beta1 through v3.3.22
-// also applied it to the session pool.
-func TestRunTestSetSendsTheWholeConsumedHistoryToAnAgentThatDoesNotSayItsScope(t *testing.T) {
-	setSwitch(t, false)
-	const tests = 12
-	tr := consumedRun(t, tests, saysNothing, false, nil)
-	for i := range tr.wire {
-		if !sameConsumed(tr.handed[i], tr.cli[i]) || tr.wire[i].entries != len(tr.cli[i]) {
-			t.Fatalf("filter %d carried %d entries; the CLI's history had %d", i, tr.wire[i].entries, len(tr.cli[i]))
-		}
-	}
-	if last := tr.cli[len(tr.cli)-1]; len(last) < 5*(tests-1) {
-		t.Fatalf("the last filter carried %d entries; the whole history by then holds at least %d", len(last), 5*(tests-1))
+		held = tr.cli[i]
+		synced++
 	}
 }
 
 // What a test's verdict is does not depend on how the history reached the
 // agent: the same set, against an agent that keeps it and one that is sent
-// all of it every time, gets the same verdicts, with the proven switch on and
-// off.
+// all of it every time, gets the same verdicts.
 func TestRunTestSetVerdictsDoNotDependOnHowTheHistoryIsSent(t *testing.T) {
-	for _, proven := range []bool{false, true} {
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			setSwitch(t, proven)
-			const tests = 8
-			wrong := map[string]bool{"test-3": true}
-			kept := consumedRun(t, tests, keepsHistory, true, wrong)
-			whole := consumedRun(t, tests, saysNothing, true, wrong)
-			if kept.status != whole.status {
-				t.Fatalf("the set reported %q against an agent that keeps the history, %q against one sent all of it", kept.status, whole.status)
-			}
-			verdicts := func(tr consumedTrace) map[string]models.TestStatus {
-				out := map[string]models.TestStatus{}
-				for _, r := range tr.h.report.report.Tests {
-					out[r.TestCaseID] = r.Status
-				}
-				return out
-			}
-			if a, b := verdicts(kept), verdicts(whole); len(a) != tests || !reflect.DeepEqual(a, b) {
-				t.Fatalf("verdicts against an agent that keeps the history %v; against one sent all of it %v", a, b)
-			}
-			if len(kept.cli) != len(whole.cli) {
-				t.Fatalf("%d filters against an agent that keeps the history, %d against one sent all of it", len(kept.cli), len(whole.cli))
-			}
-			for i := range kept.cli {
-				if !sameConsumed(kept.handed[i], whole.handed[i]) {
-					t.Fatalf("filter %d: the service was handed %d entries by deltas, %d whole", i, len(kept.handed[i]), len(whole.handed[i]))
-				}
-			}
-		})
+	const tests = 8
+	wrong := map[string]bool{"test-3": true}
+	kept := consumedRun(t, tests, keepsHistory, true, wrong)
+	whole := consumedRun(t, tests, saysNothing, true, wrong)
+	if kept.status != whole.status {
+		t.Fatalf("the set reported %q against an agent that keeps the history, %q against one sent all of it", kept.status, whole.status)
+	}
+	verdicts := func(tr consumedTrace) map[string]models.TestStatus {
+		out := map[string]models.TestStatus{}
+		for _, r := range tr.h.report.report.Tests {
+			out[r.TestCaseID] = r.Status
+		}
+		return out
+	}
+	if a, b := verdicts(kept), verdicts(whole); len(a) != tests || !reflect.DeepEqual(a, b) {
+		t.Fatalf("verdicts against an agent that keeps the history %v; against one sent all of it %v", a, b)
+	}
+	if len(kept.cli) != len(whole.cli) {
+		t.Fatalf("%d filters against an agent that keeps the history, %d against one sent all of it", len(kept.cli), len(whole.cli))
+	}
+	for i := range kept.cli {
+		if !sameConsumed(kept.handed[i], whole.handed[i]) {
+			t.Fatalf("filter %d: the service was handed %d entries by deltas, %d whole", i, len(kept.handed[i]), len(whole.handed[i]))
+		}
 	}
 }

@@ -173,7 +173,6 @@ func provenTreeProxy(t *testing.T) (*Proxy, *rowSink) {
 	t.Helper()
 	recorded.forget()
 	t.Cleanup(recorded.forget)
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p := selfCallProxy()
 	s := &rowSink{}
 	p.SetTopologySink(s)
@@ -539,13 +538,6 @@ func TestUnderTheSwitchAppMarkingDoesNotMakeATreeListenerADependency(t *testing.
 	}
 	port := pingServer(t)
 
-	recorded.forget()
-	t.Cleanup(recorded.forget)
-	t.Setenv("KEPLOY_PROVEN", "")
-	if served, _, _ := callTree(t, selfCallProxy(), port, uint32(os.Getppid())); served {
-		t.Fatal("with the switch off a dependency by app marking stays on the mock path")
-	}
-
 	p, _ := provenTreeProxy(t)
 	served, got, _ := callTree(t, p, port, uint32(os.Getppid()))
 	if !served || got != "pong" {
@@ -810,29 +802,6 @@ func TestUnderTheSwitchACallToAnAppTheCallerStartedIsLiveThroughTheLiveHandler(t
 	}
 }
 
-// With the switch off nothing is told, whatever the call.
-func TestOffTheSwitchNoRowIsTold(t *testing.T) {
-	recorded.forget()
-	t.Cleanup(recorded.forget)
-	t.Setenv("KEPLOY_PROVEN", "")
-	s := &rowSink{}
-	p := selfCallProxy()
-	p.SetTopologySink(s)
-	port := pingServer(t)
-	if served, got, _ := callTree(t, p, port, uint32(os.Getppid())); !served || got != "pong" {
-		t.Fatalf("a self-call must be relayed: served=%v answer=%q", served, got)
-	}
-	outside := selfCallProxy()
-	outside.SetTopologySink(s)
-	outside.appPID = uint32(hold(t).Process.Pid)
-	if served, _, row := callTree(t, outside, port, uint32(os.Getpid())); served || row != nil {
-		t.Fatalf("a listener outside the run's tree must stay on the mock path with no row: served=%v row=%+v", served, row)
-	}
-	if live, mocked := s.rows(); len(live) != 0 || len(mocked) != 0 {
-		t.Fatalf("with the switch off no row is told, got live=%+v mocked=%+v", live, mocked)
-	}
-}
-
 // chanSink is a TopologySink that hands each mocked row to a channel.
 type chanSink struct{ mocked chan models.MockedRow }
 
@@ -864,7 +833,6 @@ func TestHandleConnectionListsAMockedLocalDestinationOnlyWhenItIsMocked(t *testi
 		t.Run(fmt.Sprintf("%s/passthrough=%v/container=%v/unread=%v", tc.mode, tc.passthrough, tc.container, tc.unread), func(t *testing.T) {
 			recorded.forget()
 			t.Cleanup(recorded.forget)
-			t.Setenv("KEPLOY_PROVEN", "1")
 			upstream, _, _ := echoUpstream(t)
 			saved := containerkey.Default
 			t.Cleanup(func() { containerkey.Default = saved })
@@ -957,7 +925,6 @@ func TestHandleConnectionNeverListsARealDestinationMocked(t *testing.T) {
 		t.Run(fmt.Sprintf("%s/container=%v", tc.mode, tc.container), func(t *testing.T) {
 			recorded.forget()
 			t.Cleanup(recorded.forget)
-			t.Setenv("KEPLOY_PROVEN", "1")
 			upstream, _, _ := echoUpstream(t)
 			saved := containerkey.Default
 			t.Cleanup(func() { containerkey.Default = saved })
@@ -1047,7 +1014,6 @@ func TestHandleConnectionNeverListsADestinationABypassRulePassesThroughMocked(t 
 			recorded.forget()
 			t.Cleanup(recorded.forget)
 			resetBypassRulesWarned(t)
-			t.Setenv("KEPLOY_PROVEN", "1")
 			var wrap func(net.Listener) net.Listener
 			if tc.kind == overTLS {
 				wrap = tlsWrap
@@ -1519,7 +1485,6 @@ func bypassRecordProxyLogging(t *testing.T, addr string) (*Proxy, *observer.Obse
 	recorded.reset()
 	t.Cleanup(recorded.reset)
 	resetBypassRulesWarned(t)
-	t.Setenv("KEPLOY_PROVEN", "1")
 	_, portText, _ := net.SplitHostPort(addr)
 	port, _ := strconv.Atoi(portText)
 	saved := containerkey.Default
@@ -1636,7 +1601,6 @@ func TestHandleConnectionListsAnHTTPConnectionABypassRulePassesThroughOnlyForACa
 			recorded.forget()
 			t.Cleanup(recorded.forget)
 			resetBypassRulesWarned(t)
-			t.Setenv("KEPLOY_PROVEN", "1")
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.WriteString(w, "real:"+r.URL.Path)
 			}))

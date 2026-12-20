@@ -16,7 +16,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/netnames"
 	"go.keploy.io/server/v3/pkg/models"
 	kdocker "go.keploy.io/server/v3/pkg/platform/docker"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -44,7 +43,6 @@ func (d nameDocker) NetworkInspect(ctx context.Context, id string, o network.Ins
 // (here "db") itself instead of forwarding it to docker's resolver. A
 // native-mode client gives none: it has no network of its own to list.
 func TestAgentReadyGivesADockerModeAgentItsNetworkNames(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	inspect := fakeNameInspector{
 		containers: map[string]container.InspectResponse{
 			"keploy-v3-agent": onNetworks(map[string]*network.EndpointSettings{"stack_default": {}}),

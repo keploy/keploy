@@ -12,7 +12,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -135,7 +134,6 @@ func TestAReplayTheUserStopsBeforeItIsJudgedExits128PlusN(t *testing.T) {
 		{"while keploy reads what each test did, proven", true, signalAtWindows, false},
 		{"while keploy reads the run's mock.real, proven", true, signalAtReal, false},
 		{"while keploy judges", false, signalAtCounts, false},
-		{"while keploy judges, --strict", false, signalAtCounts, true},
 		{"while keploy judges, proven", true, signalAtCounts, false},
 		{"while the agent finishes the run's end, proven", true, signalAtSettle, false},
 	}
@@ -143,8 +141,6 @@ func TestAReplayTheUserStopsBeforeItIsJudgedExits128PlusN(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.proven {
 				provenOn(t)
-			} else {
-				t.Setenv(provenswitch.Env, "")
 			}
 			utils.ClearInterrupted()
 			t.Cleanup(utils.ClearInterrupted)

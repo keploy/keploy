@@ -212,7 +212,7 @@ func TestHTTPPassThroughServesAResponseTheDiskStoreKeptApart(t *testing.T) {
 	at := time.Date(2026, 9, 30, 11, 0, 0, 0, time.UTC)
 	_, mm, window := stageSpilled(t, at, spilledHTTPMock("traces", "POST", "/v1/traces", at))
 
-	resp, body, err := serveOne(t, httpint.New(zap.NewNop()), mm, "POST /v1/traces HTTP/1.1\r\nHost: upstream\r\nContent-Length: 2\r\n\r\n{}")
+	resp, body, err := serveOne(t, httpint.New(zap.NewNop()), mm, "POST /v1/traces HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/x-protobuf\r\nContent-Length: 2\r\n\r\n{}")
 	if resp == nil {
 		t.Fatalf("no response for the pass-through call; the integration returned %v", err)
 	}
@@ -259,7 +259,7 @@ func TestHTTPPassThroughWarnsOnceWhenAResponseCannotBeLoaded(t *testing.T) {
 	core, logs := observer.New(zapcore.InfoLevel)
 	h := httpint.New(zap.New(core))
 	for i := 0; i < 2; i++ {
-		resp, _, err := serveOne(t, h, mm, "POST /v1/traces HTTP/1.1\r\nHost: upstream\r\nContent-Length: 2\r\n\r\n{}")
+		resp, _, err := serveOne(t, h, mm, "POST /v1/traces HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/x-protobuf\r\nContent-Length: 2\r\n\r\n{}")
 		if resp == nil || resp.StatusCode != 200 {
 			t.Fatalf("call %d: no synthetic 200 (%v)", i, err)
 		}

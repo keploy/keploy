@@ -128,6 +128,7 @@ func MockReplay(ctx context.Context, logger *zap.Logger, serviceFactory ServiceF
 		},
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			mockSvc.JudgeReplays()
 			svc, err := serviceFactory.GetService(ctx, "mock-replay")
 			if err != nil {
 				utils.LogError(logger, err, "failed to get service")

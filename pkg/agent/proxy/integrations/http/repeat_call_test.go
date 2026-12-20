@@ -15,7 +15,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // earlierDb is a mockMemDb whose reads show nothing, that remembers the
@@ -167,7 +166,7 @@ func TestAMissOnARepeatedCallNamesTheEarlierRecording(t *testing.T) {
 		{"1", models.OutgoingOptions{Learn: true}, models.MissUnmockedCall},
 	} {
 		on := row.on
-		t.Setenv(provenswitch.Env, on)
+		_ = on
 		if row.opts.Learn {
 			on += "+learn"
 		}
@@ -196,8 +195,9 @@ func TestAMissOnARepeatedCallNamesTheEarlierRecording(t *testing.T) {
 	// changed, so the miss names it as its closest, with the query's diff,
 	// and gets no note, with the switch on or off. An own recording of
 	// another endpoint leaves the note.
-	for _, on := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, on)
+	{
+		on := "1"
+		_ = on
 		own = []*models.Mock{onHost("mock-own", "/sap/A_BusinessPartner/$count?$filter=y", host)}
 		r := miss(t, "/sap/A_BusinessPartner/$count?$filter=x", models.OutgoingOptions{})
 		if r.Repeat != nil || r.ClosestMock != "mock-own" || len(r.FieldDiffs) == 0 || strings.Contains(r.NextSteps, "identical to") {
@@ -213,7 +213,6 @@ func TestAMissOnARepeatedCallNamesTheEarlierRecording(t *testing.T) {
 	// In record's full round a learn step that names a recorded call the
 	// request changed from keeps its reason and closest: the note joins only
 	// a call the test recorded nothing like (unmocked_call).
-	t.Setenv(provenswitch.Env, "1")
 	changed := onHost("mock-own", "/sap/A_BusinessPartner/$count?$filter=x&$top=1", host)
 	r := miss(t, "/sap/A_BusinessPartner/$count?$filter=x", models.OutgoingOptions{Learn: true, LearnPool: true}, changed)
 	if r.Reason == models.MissUnmockedCall || r.Reason == "" || r.Repeat != nil || r.ClosestMock == "mock-7" {
@@ -368,7 +367,6 @@ func (restagedHeld) FindStagedNotOwned(models.Kind, integrations.CallRound, func
 // restaged.
 func TestARepeatNoteIsAskedOfTheStoreHeldToTheCallsRound(t *testing.T) {
 	const addr, host = "127.0.0.1:8099", "localhost:8099"
-	t.Setenv(provenswitch.Env, "1")
 	other := sapCount("mock-7", host, time.Date(2026, 10, 24, 10, 0, 0, 0, time.UTC))
 	db := restagedDb{earlierDb{mockMemDb: &mockMemDb{}, answered: []integrations.AnsweredCall{{
 		Mock: other, AnsweredAt: time.Now().Add(-time.Minute),
@@ -398,7 +396,6 @@ func TestARepeatNoteIsAskedOfTheStoreHeldToTheCallsRound(t *testing.T) {
 func TestARepeatNoteJoinsANotOwnedMissAndLeavesAnExtraCall(t *testing.T) {
 	const addr, host = "127.0.0.1:8099", "localhost:8099"
 	const path = "/sap/A_BusinessPartner/$count?$filter=x"
-	t.Setenv(provenswitch.Env, "1")
 	rec := time.Date(2026, 10, 24, 9, 0, 0, 0, time.UTC)
 	earlier := earlierDb{mockMemDb: &mockMemDb{}, answered: []integrations.AnsweredCall{{
 		Mock: sapCount("mock-7", host, rec), AnsweredAt: time.Now().Add(-time.Hour),
@@ -470,7 +467,6 @@ func TestARepeatNoteJoinsANotOwnedMissAndLeavesAnExtraCall(t *testing.T) {
 func TestAnExtraCallNamesTheEarlierTestsRecordingItMovedFrom(t *testing.T) {
 	const addr, host = "127.0.0.1:8099", "localhost:8099"
 	const path = "/sap/A_BusinessPartner/$count?$filter=x"
-	t.Setenv(provenswitch.Env, "1")
 	rec := time.Date(2026, 10, 24, 9, 0, 0, 0, time.UTC)
 	own := sapCount("mock-own", host, rec)
 	early := sapCount("mock-early", host, rec.Add(-time.Minute))

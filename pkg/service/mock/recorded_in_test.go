@@ -28,7 +28,8 @@ import (
 // per-test table is pushed and the receipt names none, whatever the agent's
 // windows say.
 func TestTheTestsReceiptNamesTheTestThatRecordedAMiss(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	{
+		on := true
 		t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
 			if on {
 				provenOn(t)

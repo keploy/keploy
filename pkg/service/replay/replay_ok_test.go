@@ -9,7 +9,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // Under the proven switch --schema-match does not loosen the comparison:
@@ -38,24 +37,17 @@ func TestSchemaMatchIsIgnoredUnderTheProvenSwitch(t *testing.T) {
 				return &models.HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": "application/json"}, Body: tc.body}
 			}
 
-			t.Setenv(provenswitch.Env, "")
-			r := &Replayer{logger: zap.NewNop(), config: cfg}
-			if pass, _ := r.compareHTTPResp(expected(), actual(), "set", false); !pass {
-				t.Fatal("control: without the switch --schema-match passes it, as before")
-			}
-
-			t.Setenv(provenswitch.Env, "1")
 			core, logs := observer.New(zapcore.WarnLevel)
-			r = &Replayer{logger: zap.New(core), config: cfg}
+			r := &Replayer{logger: zap.New(core), config: cfg}
 			for _, compare := range []func() bool{
 				func() bool { pass, _ := r.compareHTTPResp(expected(), actual(), "set", false); return pass },
 				func() bool { pass, _ := r.compareHTTPRespForReplay(expected(), actual(), "set", true); return pass },
 			} {
 				if compare() {
-					t.Fatal("KEPLOY_PROVEN=1: --schema-match passed a response that differs")
+					t.Fatal("--schema-match passed a response that differs")
 				}
 			}
-			if n := logs.FilterMessage("schemaMatch (--schema-match) is ignored under KEPLOY_PROVEN: every response body is compared, value by value").Len(); n != 1 {
+			if n := logs.FilterMessage("schemaMatch (--schema-match) is ignored: every response body is compared, value by value").Len(); n != 1 {
 				t.Fatalf("the ignored setting was said %d times, want once", n)
 			}
 		})

@@ -12,7 +12,6 @@ import (
 
 	"github.com/docker/docker/api/types/events"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -82,43 +81,38 @@ func (s *setupFailApp) end() {
 // resume carries it), none reaching an agent with none of the run's mocks or
 // settings, and never held for good. Both KEPLOY_PROVEN modes.
 func TestAFailedSetupOfTheRestartedAgentEndsTheRunWithNoReleaseInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			s := newSetupFailApp(t, func(context.Context) error { return errRestartedAgentSetup })
-			s.d.set("keploy-v3-test", "agent-1", "t1", false)
-			s.d.set("app", "app-1", "", false)
-			s.a.retryComposeUp(context.Background(), s.end, func() utils.CmdError {
-				s.note("up")
-				s.d.set("keploy-v3-test", "agent-1", "t3", true)
-				select {
-				case <-s.ended:
-				case <-time.After(30 * time.Second):
-					t.Error("the run did not end within 30 s of the restarted agent's failed setup; the up ran on")
-				}
-				return utils.CmdError{}
-			})
-			if g := s.trail(); !strings.HasPrefix(g, "hold,up,setup,resume-failed,end") {
-				t.Fatalf("the retry did %s; want the releases held before its up, ended with the setup's failure, then the run ended", g)
-			}
-			if len(s.resume) == 0 || !errors.Is(s.resume[0], errRestartedAgentSetup) {
-				t.Fatalf("the hold was let go with %v; want it to end the releases with the failed setup", s.resume)
-			}
-			h := s.a.composeAppHalt()
-			if h == nil || !errors.Is(h.agentSetup, errRestartedAgentSetup) {
-				t.Fatalf("halt %+v; want the restarted agent's failed setup", h)
-			}
-			msg := h.Error()
-			for _, want := range []string{`keploy's agent container "keploy-v3-test"`, "could not be set up again", errRestartedAgentSetup.Error(),
-				"keploy does not release the application to it", "Next step: read keploy's log above for why the setup failed"} {
-				if !strings.Contains(msg, want) {
-					t.Fatalf("the halt says %q; want it to say %q", msg, want)
-				}
-			}
-			if e := h.appError(""); e.AppErrorType != models.ErrUnExpected || e.ExitCode != -1 || !errors.Is(e.Err, models.ErrAppExitedOnItsOwn) {
-				t.Fatalf("the run ends %+v; want an unexpected end with no exit code of the app's", e)
-			}
-		})
+	s := newSetupFailApp(t, func(context.Context) error { return errRestartedAgentSetup })
+	s.d.set("keploy-v3-test", "agent-1", "t1", false)
+	s.d.set("app", "app-1", "", false)
+	s.a.retryComposeUp(context.Background(), s.end, func() utils.CmdError {
+		s.note("up")
+		s.d.set("keploy-v3-test", "agent-1", "t3", true)
+		select {
+		case <-s.ended:
+		case <-time.After(30 * time.Second):
+			t.Error("the run did not end within 30 s of the restarted agent's failed setup; the up ran on")
+		}
+		return utils.CmdError{}
+	})
+	if g := s.trail(); !strings.HasPrefix(g, "hold,up,setup,resume-failed,end") {
+		t.Fatalf("the retry did %s; want the releases held before its up, ended with the setup's failure, then the run ended", g)
+	}
+	if len(s.resume) == 0 || !errors.Is(s.resume[0], errRestartedAgentSetup) {
+		t.Fatalf("the hold was let go with %v; want it to end the releases with the failed setup", s.resume)
+	}
+	h := s.a.composeAppHalt()
+	if h == nil || !errors.Is(h.agentSetup, errRestartedAgentSetup) {
+		t.Fatalf("halt %+v; want the restarted agent's failed setup", h)
+	}
+	msg := h.Error()
+	for _, want := range []string{`keploy's agent container "keploy-v3-test"`, "could not be set up again", errRestartedAgentSetup.Error(),
+		"keploy does not release the application to it", "Next step: read keploy's log above for why the setup failed"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("the halt says %q; want it to say %q", msg, want)
+		}
+	}
+	if e := h.appError(""); e.AppErrorType != models.ErrUnExpected || e.ExitCode != -1 || !errors.Is(e.Err, models.ErrAppExitedOnItsOwn) {
+		t.Fatalf("the run ends %+v; want an unexpected end with no exit code of the app's", e)
 	}
 }
 
@@ -126,34 +120,29 @@ func TestAFailedSetupOfTheRestartedAgentEndsTheRunWithNoReleaseInEveryMode(t *te
 // decides, as before. No halt is kept, the run is not ended, and the hold is
 // let go with no failure. Both KEPLOY_PROVEN modes.
 func TestASetupCutByTheUpsEndKeepsNoHaltInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			began := make(chan struct{})
-			s := newSetupFailApp(t, func(ctx context.Context) error {
-				close(began)
-				<-ctx.Done()
-				return ctx.Err()
-			})
-			s.d.set("keploy-v3-test", "agent-1", "t1", false)
-			s.d.set("app", "app-1", "", false)
-			s.a.retryComposeUp(context.Background(), s.end, func() utils.CmdError {
-				s.note("up")
-				s.d.set("keploy-v3-test", "agent-1", "t3", true)
-				select {
-				case <-began:
-				case <-time.After(30 * time.Second):
-					t.Error("the agent compose started again was never set up")
-				}
-				return utils.CmdError{}
-			})
-			if g := s.trail(); g != "hold,up,setup,resume" {
-				t.Fatalf("the retry did %s; want the hold let go with no failure once its up ended", g)
-			}
-			if h := s.a.composeAppHalt(); h != nil {
-				t.Fatalf("halt %+v kept for a setup the up's end cut; want none", h)
-			}
-		})
+	began := make(chan struct{})
+	s := newSetupFailApp(t, func(ctx context.Context) error {
+		close(began)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	s.d.set("keploy-v3-test", "agent-1", "t1", false)
+	s.d.set("app", "app-1", "", false)
+	s.a.retryComposeUp(context.Background(), s.end, func() utils.CmdError {
+		s.note("up")
+		s.d.set("keploy-v3-test", "agent-1", "t3", true)
+		select {
+		case <-began:
+		case <-time.After(30 * time.Second):
+			t.Error("the agent compose started again was never set up")
+		}
+		return utils.CmdError{}
+	})
+	if g := s.trail(); g != "hold,up,setup,resume" {
+		t.Fatalf("the retry did %s; want the hold let go with no failure once its up ended", g)
+	}
+	if h := s.a.composeAppHalt(); h != nil {
+		t.Fatalf("halt %+v kept for a setup the up's end cut; want none", h)
 	}
 }
 
@@ -161,23 +150,18 @@ func TestASetupCutByTheUpsEndKeepsNoHaltInEveryMode(t *testing.T) {
 // is under way: the failed setup does not replace it, nor end the run again.
 // The releases still end with the failure. Both KEPLOY_PROVEN modes.
 func TestAFailedSetupLeavesAHaltKeptBeforeStandingInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			s := newSetupFailApp(t, func(context.Context) error { return errRestartedAgentSetup })
-			s.d.set("keploy-v3-test", "agent-1", "t1", false)
-			s.d.set("app", "app-1", "", false)
-			before := &composeHalt{exitCode: 3}
-			s.a.composeApp.halted.Store(before)
-			retried := up(func() { s.d.set("keploy-v3-test", "agent-1", "t3", true) }, func() {}, func() {})
-			s.a.retryComposeUp(context.Background(), s.end, func() utils.CmdError { s.note("up"); return retried() })
-			if g := s.trail(); g != "hold,up,setup,resume-failed,resume" {
-				t.Fatalf("the retry did %s; want the releases ended with the failure, and no second end of the run", g)
-			}
-			if h := s.a.composeAppHalt(); h != before {
-				t.Fatalf("halt %+v; want the one kept before the failed setup", h)
-			}
-		})
+	s := newSetupFailApp(t, func(context.Context) error { return errRestartedAgentSetup })
+	s.d.set("keploy-v3-test", "agent-1", "t1", false)
+	s.d.set("app", "app-1", "", false)
+	before := &composeHalt{exitCode: 3}
+	s.a.composeApp.halted.Store(before)
+	retried := up(func() { s.d.set("keploy-v3-test", "agent-1", "t3", true) }, func() {}, func() {})
+	s.a.retryComposeUp(context.Background(), s.end, func() utils.CmdError { s.note("up"); return retried() })
+	if g := s.trail(); g != "hold,up,setup,resume-failed,resume" {
+		t.Fatalf("the retry did %s; want the releases ended with the failure, and no second end of the run", g)
+	}
+	if h := s.a.composeAppHalt(); h != before {
+		t.Fatalf("halt %+v; want the one kept before the failed setup", h)
 	}
 }
 
@@ -201,7 +185,8 @@ services:
   flaky:
     image: flaky
 `
-	for _, proven := range []string{"", "1"} {
+	{
+		proven := "1"
 		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
 			t.Run("switch="+proven+"/"+string(mode), func(t *testing.T) {
 				t.Setenv("KEPLOY_STUB_UP_CODE", "1")
@@ -299,7 +284,8 @@ services:
 // succeeds refuses nothing, and an App no agent client gave a refusal still
 // ends the run. Both KEPLOY_PROVEN modes.
 func TestAFailedSetupWithNoHoldStillRefusesEveryReleaseInEveryMode(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	{
+		proven := "1"
 		for _, c := range []struct {
 			name      string
 			setUp     error
@@ -326,7 +312,6 @@ func TestAFailedSetupWithNoHoldStillRefusesEveryReleaseInEveryMode(t *testing.T)
 				restart: func(d *restartingDocker) { d.set("keploy-v3-test", "agent-2", "t3", true) }},
 		} {
 			t.Run("switch="+proven+"/"+c.name, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
 				setUp, tried := c.setUp, make(chan struct{})
 				s := newSetupFailApp(t, func(context.Context) error { close(tried); return setUp })
 				var refused []error

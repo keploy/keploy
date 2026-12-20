@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -85,12 +84,11 @@ func (r *Replayer) sayMocksDroppedBesideMisses(d *models.MockDropSummary, testSe
 	if d == nil || !d.Dropped() {
 		return
 	}
-	proven := provenswitch.On()
-	if proven && (len(missedTests) > 0 || setFailing > 0) {
+	if len(missedTests) > 0 || setFailing > 0 {
 		return
 	}
-	outside := len(r.setCalls.outside(proven))
-	if len(missedTests) == 0 && outside == 0 {
+	outside := len(r.setCalls.outside(true))
+	if outside == 0 {
 		return
 	}
 	r.logger.Warn(mocksDroppedWhy(d, missedTests, outside), zap.String("test-set", testSetID), zap.String("next_step", mocksDroppedNext))

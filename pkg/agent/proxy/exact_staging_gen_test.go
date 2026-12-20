@@ -9,7 +9,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // genCache is a parser's index of one read, kept as a parser that adopts
@@ -69,7 +68,6 @@ func freshNames(t *testing.T, read func() ([]*models.Mock, error)) []string {
 // after each consume; keyed on Revision it would be built 41 times. The next
 // view, and a store into a tree, move the generation.
 func TestAnIndexKeyedOnTheStagingGenerationIsBuiltOncePerView(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const n = 40
 	owned := make([]*models.Mock, n)
 	for i := range owned {
@@ -142,7 +140,6 @@ func TestAnIndexKeyedOnTheStagingGenerationIsBuiltOncePerView(t *testing.T) {
 // by MockSpent reads what the store reads, in the same order, after every
 // step. Consumes build nothing again.
 func TestAStagingGenerationIndexIsTheReadUnderRandomChanges(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	rng := rand.New(rand.NewSource(20261027))
 	const tests, perTest = 4, 4
 	var staged []*models.Mock

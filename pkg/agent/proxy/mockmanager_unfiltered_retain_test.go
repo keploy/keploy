@@ -475,9 +475,9 @@ func TestMockManager_DNSUpdatePreservesUnfilteredRetentionAndRollsBack(t *testin
 // per-test SetMocksWithWindow stagings swap startup and unfiltered trees
 // atomically under treesMu so concurrent readers never observe empty tiers.
 func TestMockManager_PerTestRestageNeverShowsEmptyTiers(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
 			mm := NewMockManager(nil, nil, zap.NewNop())
 			defer mm.Close()
 
@@ -579,103 +579,98 @@ func TestMockManager_PerTestRestageNeverShowsEmptyTiers(t *testing.T) {
 // permanently consumed across 130 retained tests while a reusable startup mock
 // consumed during a test is restored for the next test.
 func TestMockManager_SingleConsumeStartupStaysConsumedAcrossRetainedTests(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
-			mm := NewMockManager(nil, nil, zap.NewNop())
-			defer mm.Close()
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
 
-			base := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
-			boot := make([]*models.Mock, 0, 50)
-			for i := 0; i < 50; i++ {
-				ts := base.Add(-30*time.Minute + time.Duration(i)*time.Millisecond)
-				boot = append(boot, &models.Mock{
-					Version: models.GetVersion(),
-					Name:    fmt.Sprintf("boot-%d", i),
-					Kind:    models.HTTP,
-					Spec: models.MockSpec{
-						Metadata:         map[string]string{"type": "mocks"},
-						HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://boot.internal/v1/b%d", i)},
-						HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"boot":true}`},
-						ReqTimestampMock: ts,
-						ResTimestampMock: ts.Add(time.Millisecond),
-					},
-					TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true, IsFiltered: true},
-				})
-			}
-			single := boot[7]
-			single.MarkMessageDelivery()
-			if !models.IsMessageDelivery(single) {
-				t.Fatal("fixture: boot-7 is not a message delivery")
-			}
-			reusable := boot[3]
-
-			mm.SeedStartupCutoff(base)
-			mm.SetMocksWithWindow(boot, nil, models.BaseTime, base.Add(time.Hour))
-
-			has := func(name string) bool {
-				st, _ := mm.GetStartupMocks()
-				for _, m := range st {
-					if m.Name == name {
-						return true
-					}
-				}
-				return false
-			}
-
-			retained, declined := 0, 0
-			stage := func(i int) {
-				start := base.Add(time.Duration(i) * 10 * time.Second)
-				end := start.Add(5 * time.Second)
-				if mm.CanRetainStartup(base, true, nil) {
-					if err := mm.SetMocksWithWindowRetainingStartup(nil, nil, start, end, false); err == nil {
-						retained++
-						return
-					}
-				}
-				declined++
-				mm.SetMocksWithWindow(boot, nil, start, end)
-			}
-
-			stage(0)
-			if !has(single.Name) || !has(reusable.Name) {
-				t.Fatalf("test 0: startup tier lacks fixtures (single=%v reusable=%v)", has(single.Name), has(reusable.Name))
-			}
-
-			var sm, rm *models.Mock
-			st, _ := mm.GetStartupMocks()
-			for _, m := range st {
-				switch m.Name {
-				case single.Name:
-					sm = m
-				case reusable.Name:
-					rm = m
-				}
-			}
-			if !mm.DeleteStartupMock(*sm) {
-				t.Fatal("consume single-consume startup mock refused")
-			}
-
-			for i := 1; i <= 130; i++ {
-				stage(i)
-				if has(single.Name) {
-					t.Fatalf("test %d: single-consume startup mock %s returned after consume", i, single.Name)
-				}
-				if !has(reusable.Name) {
-					t.Fatalf("test %d: reusable startup mock %s not restored", i, reusable.Name)
-				}
-				if i%10 == 0 {
-					if !mm.DeleteStartupMock(*rm) {
-						t.Fatalf("test %d: consume reusable refused", i)
-					}
-					if has(reusable.Name) {
-						t.Fatalf("test %d: reusable still listed after consume", i)
-					}
-				}
-			}
-			if retained != 131 || declined != 0 {
-				t.Fatalf("startup retention counts: retained=%d declined=%d, want 131, 0", retained, declined)
-			}
+	base := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
+	boot := make([]*models.Mock, 0, 50)
+	for i := 0; i < 50; i++ {
+		ts := base.Add(-30*time.Minute + time.Duration(i)*time.Millisecond)
+		boot = append(boot, &models.Mock{
+			Version: models.GetVersion(),
+			Name:    fmt.Sprintf("boot-%d", i),
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://boot.internal/v1/b%d", i)},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"boot":true}`},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true, IsFiltered: true},
 		})
+	}
+	single := boot[7]
+	single.MarkMessageDelivery()
+	if !models.IsMessageDelivery(single) {
+		t.Fatal("fixture: boot-7 is not a message delivery")
+	}
+	reusable := boot[3]
+
+	mm.SeedStartupCutoff(base)
+	mm.SetMocksWithWindow(boot, nil, models.BaseTime, base.Add(time.Hour))
+
+	has := func(name string) bool {
+		st, _ := mm.GetStartupMocks()
+		for _, m := range st {
+			if m.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	retained, declined := 0, 0
+	stage := func(i int) {
+		start := base.Add(time.Duration(i) * 10 * time.Second)
+		end := start.Add(5 * time.Second)
+		if mm.CanRetainStartup(base, true, nil) {
+			if err := mm.SetMocksWithWindowRetainingStartup(nil, nil, start, end, false); err == nil {
+				retained++
+				return
+			}
+		}
+		declined++
+		mm.SetMocksWithWindow(boot, nil, start, end)
+	}
+
+	stage(0)
+	if !has(single.Name) || !has(reusable.Name) {
+		t.Fatalf("test 0: startup tier lacks fixtures (single=%v reusable=%v)", has(single.Name), has(reusable.Name))
+	}
+
+	var sm, rm *models.Mock
+	st, _ := mm.GetStartupMocks()
+	for _, m := range st {
+		switch m.Name {
+		case single.Name:
+			sm = m
+		case reusable.Name:
+			rm = m
+		}
+	}
+	if !mm.DeleteStartupMock(*sm) {
+		t.Fatal("consume single-consume startup mock refused")
+	}
+
+	for i := 1; i <= 130; i++ {
+		stage(i)
+		if has(single.Name) {
+			t.Fatalf("test %d: single-consume startup mock %s returned after consume", i, single.Name)
+		}
+		if !has(reusable.Name) {
+			t.Fatalf("test %d: reusable startup mock %s not restored", i, reusable.Name)
+		}
+		if i%10 == 0 {
+			if !mm.DeleteStartupMock(*rm) {
+				t.Fatalf("test %d: consume reusable refused", i)
+			}
+			if has(reusable.Name) {
+				t.Fatalf("test %d: reusable still listed after consume", i)
+			}
+		}
+	}
+	if retained != 131 || declined != 0 {
+		t.Fatalf("startup retention counts: retained=%d declined=%d, want 131, 0", retained, declined)
 	}
 }

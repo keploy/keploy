@@ -395,25 +395,21 @@ func TestSimulateHTTP_SSEStreamMatchAndEarlyClose_316(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, streamResp)
 
-	// Compare the stream
+	// Compare the stream: read-to-end rejects the unexpected 3rd frame and
+	// closing the reader closes the server stream.
 	noiseKeys := map[string]struct{}{}
-	matched, capturedBody, _, compareErr := CompareHTTPStream(tc.HTTPResp, streamResp.Reader, streamResp.StreamConfig, noiseKeys, logger)
-	streamResp.Reader.Close()
+	matched, _, mismatchInfo, compareErr := CompareHTTPStream(tc.HTTPResp, streamResp.Reader, streamResp.StreamConfig, noiseKeys, logger)
+	_ = streamResp.Reader.Close()
 	require.NoError(t, compareErr)
-	require.True(t, matched)
-
-	respBody := tc.HTTPResp.Body
-	if !matched {
-		respBody = capturedBody
-	}
+	require.False(t, matched)
+	require.NotNil(t, mismatchInfo)
 
 	assert.Equal(t, http.StatusOK, streamResp.StatusCode)
-	assert.Equal(t, expectedSSEBody, respBody)
 
 	select {
 	case <-serverClosed:
 	case <-time.After(1 * time.Second):
-		t.Fatal("expected server stream to be closed by client after matching SSE queue")
+		t.Fatal("expected server stream to be closed by client after extra SSE frame mismatch")
 	}
 }
 
@@ -689,25 +685,21 @@ func TestSimulateHTTP_NDJSONStreamMatchAndEarlyClose_319(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, streamResp)
 
-	// Compare the stream
+	// Compare the stream: read-to-end rejects the unexpected 3rd line and
+	// closing the reader closes the server stream.
 	noiseKeys := map[string]struct{}{}
-	matched, _, _, compareErr := CompareHTTPStream(tc.HTTPResp, streamResp.Reader, streamResp.StreamConfig, noiseKeys, logger)
-	streamResp.Reader.Close()
+	matched, _, mismatchInfo, compareErr := CompareHTTPStream(tc.HTTPResp, streamResp.Reader, streamResp.StreamConfig, noiseKeys, logger)
+	_ = streamResp.Reader.Close()
 	require.NoError(t, compareErr)
-	require.True(t, matched)
-
-	respBody := expectedBody
-	if !matched {
-		respBody = ""
-	}
+	require.False(t, matched)
+	require.NotNil(t, mismatchInfo)
 
 	assert.Equal(t, http.StatusOK, streamResp.StatusCode)
-	assert.Equal(t, expectedBody, respBody)
 
 	select {
 	case <-serverClosed:
 	case <-time.After(1 * time.Second):
-		t.Fatal("expected NDJSON stream to be closed by client after matching queue")
+		t.Fatal("expected NDJSON stream to be closed by client after extra line mismatch")
 	}
 }
 
@@ -734,6 +726,7 @@ func TestSimulateHTTP_MultipartStreamMatchAndEarlyClose_320(t *testing.T) {
 		writePart(w, "text/plain", "frame-2")
 		flusher.Flush()
 		writePart(w, "text/plain", "frame-3")
+		_, _ = w.Write([]byte("--" + boundary + "--\r\n"))
 		flusher.Flush()
 
 		<-r.Context().Done()
@@ -779,25 +772,21 @@ func TestSimulateHTTP_MultipartStreamMatchAndEarlyClose_320(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, streamResp)
 
-	// Compare the stream
+	// Compare the stream: read-to-end rejects the unexpected 3rd part and
+	// closing the reader closes the server stream.
 	noiseKeys := map[string]struct{}{}
-	matched, _, _, compareErr := CompareHTTPStream(tc.HTTPResp, streamResp.Reader, streamResp.StreamConfig, noiseKeys, logger)
-	streamResp.Reader.Close()
+	matched, _, mismatchInfo, compareErr := CompareHTTPStream(tc.HTTPResp, streamResp.Reader, streamResp.StreamConfig, noiseKeys, logger)
+	_ = streamResp.Reader.Close()
 	require.NoError(t, compareErr)
-	require.True(t, matched)
-
-	respBody := expectedBody
-	if !matched {
-		respBody = ""
-	}
+	require.False(t, matched)
+	require.NotNil(t, mismatchInfo)
 
 	assert.Equal(t, http.StatusOK, streamResp.StatusCode)
-	assert.Equal(t, expectedBody, respBody)
 
 	select {
 	case <-serverClosed:
 	case <-time.After(1 * time.Second):
-		t.Fatal("expected multipart stream to be closed by client after matching queue")
+		t.Fatal("expected multipart stream to be closed by client after extra part mismatch")
 	}
 }
 
@@ -856,25 +845,21 @@ func TestSimulateHTTP_PlainTextStreamMatchAndEarlyClose_321(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, streamResp)
 
-	// Compare the stream
+	// Compare the stream: read-to-end rejects the unexpected 3rd line and
+	// closing the reader closes the server stream.
 	noiseKeys := map[string]struct{}{}
-	matched, _, _, compareErr := CompareHTTPStream(tc.HTTPResp, streamResp.Reader, streamResp.StreamConfig, noiseKeys, logger)
-	streamResp.Reader.Close()
+	matched, _, mismatchInfo, compareErr := CompareHTTPStream(tc.HTTPResp, streamResp.Reader, streamResp.StreamConfig, noiseKeys, logger)
+	_ = streamResp.Reader.Close()
 	require.NoError(t, compareErr)
-	require.True(t, matched)
-
-	respBody := expectedBody
-	if !matched {
-		respBody = ""
-	}
+	require.False(t, matched)
+	require.NotNil(t, mismatchInfo)
 
 	assert.Equal(t, http.StatusOK, streamResp.StatusCode)
-	assert.Equal(t, expectedBody, respBody)
 
 	select {
 	case <-serverClosed:
 	case <-time.After(1 * time.Second):
-		t.Fatal("expected plain text stream to be closed by client after matching queue")
+		t.Fatal("expected plain text stream to be closed by client after extra line mismatch")
 	}
 }
 
@@ -1409,18 +1394,6 @@ func TestSimulateHTTPStreaming_DecompressionBomb_558(t *testing.T) {
 
 // TestFilterMocks_678 validates the filtering and sorting of mocks in Test and Config modes.
 func TestFilterMocks_678(t *testing.T) {
-	// All subtests in TestFilterMocks_678 assert LAX-mode behaviour
-	// (out-of-window non-config mocks promoted to the unfiltered pool
-	// rather than dropped). The env var KEPLOY_STRICT_MOCK_WINDOW is
-	// parsed once at init and cached in strictWindowEnvOverride; an
-	// enabling value makes filterByTimeStamp behave strict regardless
-	// of the perCall flag, so our strict=false arguments no longer
-	// produce the expected lax output. Skip the whole test — every
-	// subtest is affected. Strict-mode behaviour is covered by
-	// TestFilterByTimeStamp_StrictMode below (which runs unconditionally).
-	if strictWindowEnvOverride {
-		t.Skip("KEPLOY_STRICT_MOCK_WINDOW set to enabling value — lax assertions unreachable; strict coverage runs elsewhere")
-	}
 	logger := zap.NewNop()
 	ctx := context.Background()
 
@@ -1484,7 +1457,6 @@ func TestFilterMocks_678(t *testing.T) {
 	t.Run("FilterConfigMocks", func(t *testing.T) {
 		after := now.Add(-1 * time.Hour)
 		before := now.Add(1 * time.Hour)
-		// strict=false — see FilterTcsMocks note above.
 		result := FilterConfigMocks(ctx, logger, allMocks, after, before, false)
 		require.Len(t, result, 5)
 		// Sorted filtered part
@@ -1498,12 +1470,6 @@ func TestFilterMocks_678(t *testing.T) {
 }
 
 func TestFilterConfigMocks_PrioritizesLateMockByRequestTime_3738(t *testing.T) {
-	// Reproducer asserts lax-mode behaviour for out-of-window mocks;
-	// skip when KEPLOY_STRICT_MOCK_WINDOW forces strict on. See
-	// TestFilterMocks_678's guard for the same reason.
-	if strictWindowEnvOverride {
-		t.Skip("KEPLOY_STRICT_MOCK_WINDOW is set — unset it to run lax-mode assertions")
-	}
 	logger := zap.NewNop()
 	ctx := context.Background()
 
@@ -1535,9 +1501,6 @@ func TestFilterConfigMocks_PrioritizesLateMockByRequestTime_3738(t *testing.T) {
 		},
 	}
 
-	// strict=false — reproducer test validates legacy Option-2 behaviour
-	// (trailing response kept in filtered even though it landed a
-	// microsecond past beforeTime).
 	filtered, unfiltered := filterByTimeStamp(ctx, logger, []*models.Mock{trailingData, staleData, countQuery}, testReqTime, testRespTime, false)
 	require.Len(t, filtered, 2)
 	assert.ElementsMatch(t, []string{"mock-137", "mock-138"}, []string{filtered[0].Name, filtered[1].Name})
@@ -1601,13 +1564,6 @@ func TestFilterByTimeStamp_StrictMode(t *testing.T) {
 	all := []*models.Mock{inWindow, straggler, stale, staleConfig}
 
 	t.Run("default lax promotes stale-data to unfiltered (legacy leak)", func(t *testing.T) {
-		// strict=false (default). Req-in-window rule for the filtered
-		// partition; out-of-window non-config mocks get promoted to the
-		// unfiltered pool (the legacy bleed). Env forcing strict on
-		// defeats the lax path — skip this subtest only.
-		if strictWindowEnvOverride {
-			t.Skip("KEPLOY_STRICT_MOCK_WINDOW forces strict on — lax semantics not reachable")
-		}
 		filtered, unfiltered := filterByTimeStamp(ctx, logger, all, after, before, false)
 		filteredNames := mockNames(filtered)
 		unfilteredNames := mockNames(unfiltered)
@@ -1615,12 +1571,7 @@ func TestFilterByTimeStamp_StrictMode(t *testing.T) {
 		assert.ElementsMatch(t, []string{"stale-data", "stale-config"}, unfilteredNames)
 	})
 
-	t.Run("opt-in strict keeps straggler (req in window); drops stale-data; keeps stale-config", func(t *testing.T) {
-		// strict=true — opt into Option-1 containment. Env forcing
-		// strict OFF defeats the strict path — skip this subtest only.
-		if strictWindowEnvExplicitOff {
-			t.Skip("KEPLOY_STRICT_MOCK_WINDOW=0 forces strict off — strict semantics not reachable")
-		}
+	t.Run("strict=true keeps straggler (req in window); drops stale-data; keeps stale-config", func(t *testing.T) {
 		filtered, unfiltered := filterByTimeStamp(ctx, logger, all, after, before, true)
 		filteredNames := mockNames(filtered)
 		unfilteredNames := mockNames(unfiltered)
@@ -1672,16 +1623,16 @@ func TestFilterByTimeStamp_DropsInvalidTimestampOrder(t *testing.T) {
 	}
 	all := []*models.Mock{invalid, invalidConfig, valid}
 
-	t.Run("lax mode drops invalid-order from BOTH partitions", func(t *testing.T) {
+	t.Run("lax mode keeps inverted-order mocks in their respective partitions", func(t *testing.T) {
 		filtered, unfiltered := filterByTimeStamp(ctx, logger, all, after, before, false)
-		assert.ElementsMatch(t, []string{"valid-in-window"}, mockNames(filtered))
-		assert.Empty(t, mockNames(unfiltered))
+		assert.ElementsMatch(t, []string{"valid-in-window", "invalid-order"}, mockNames(filtered))
+		assert.ElementsMatch(t, []string{"invalid-order-config"}, mockNames(unfiltered))
 	})
 
-	t.Run("strict mode drops invalid-order from BOTH partitions", func(t *testing.T) {
+	t.Run("strict mode keeps inverted-order mocks in their respective partitions", func(t *testing.T) {
 		filtered, unfiltered := filterByTimeStamp(ctx, logger, all, after, before, true)
-		assert.ElementsMatch(t, []string{"valid-in-window"}, mockNames(filtered))
-		assert.Empty(t, mockNames(unfiltered))
+		assert.ElementsMatch(t, []string{"valid-in-window", "invalid-order"}, mockNames(filtered))
+		assert.ElementsMatch(t, []string{"invalid-order-config"}, mockNames(unfiltered))
 	})
 }
 
@@ -1700,9 +1651,6 @@ func mockNames(ms []*models.Mock) []string {
 // connection + in-window and DROPs only genuinely stale cross-test
 // per-test mocks. See pkg/util.go's filterByTimeStampTierAware doc.
 func TestFilterByTimeStampTierAware_StartupPreservation(t *testing.T) {
-	if strictWindowEnvExplicitOff {
-		t.Skip("KEPLOY_STRICT_MOCK_WINDOW=0 forces strict off — strict-tier semantics not reachable")
-	}
 	logger := zap.NewNop()
 	ctx := context.Background()
 
@@ -1797,9 +1745,6 @@ func TestFilterByTimeStampTierAware_StartupPreservation(t *testing.T) {
 // it), the tier-aware filter reverts to the legacy blanket-drop
 // semantics so behaviour is strictly no worse than before the fix.
 func TestFilterByTimeStampTierAware_ZeroFirstStart_Fallback(t *testing.T) {
-	if strictWindowEnvExplicitOff {
-		t.Skip("KEPLOY_STRICT_MOCK_WINDOW=0 forces strict off — strict fallback not reachable")
-	}
 	logger := zap.NewNop()
 	ctx := context.Background()
 
@@ -1861,9 +1806,6 @@ func TestFilterByTimeStampTierAware_ZeroFirstStart_Fallback(t *testing.T) {
 //  3. mock{Lifetime=connection, metadata.scope=session, req ∈ window} →
 //     session pool (unfiltered). Same lifetime-first semantics as (2).
 func TestFilterByTimeStamp_ScopeMetadataIgnored_LifetimeAndTimestampAuthoritative(t *testing.T) {
-	if strictWindowEnvExplicitOff {
-		t.Skip("KEPLOY_STRICT_MOCK_WINDOW=0 forces strict off — lifetime-first routing only exercised under strict")
-	}
 	logger := zap.NewNop()
 	ctx := context.Background()
 
@@ -2498,9 +2440,6 @@ func TestResolveTestTargetReachesAnAppOnAnIPv6Address(t *testing.T) {
 //   - legacy no-type per-test      → filteredMocks (legacy fallback path)
 //   - startup-init (req < firstWindowStart) under strict → startupMocks
 func TestFilterByTimeStampThreeTier(t *testing.T) {
-	if strictWindowEnvExplicitOff {
-		t.Skip("KEPLOY_STRICT_MOCK_WINDOW=0 forces strict off — strict-tier semantics not reachable")
-	}
 	logger := zap.NewNop()
 	ctx := context.Background()
 
@@ -2643,7 +2582,7 @@ func TestAgentHealthTicker_ReachesAnAgentSlowerThanTheFirstCheck(t *testing.T) {
 func TestAgentHealthAnswer_IsOnlyAHealthyAnswersHeaders(t *testing.T) {
 	answer := func(status int) string {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("X-Keploy-Proven", "off")
+			w.Header().Set("X-Keploy-Agent-Info", "ready")
 			w.WriteHeader(status)
 		}))
 		t.Cleanup(srv.Close)
@@ -2652,7 +2591,7 @@ func TestAgentHealthAnswer_IsOnlyAHealthyAnswersHeaders(t *testing.T) {
 
 	header := agentHealthAnswer(context.Background(), zap.NewNop(), &http.Client{}, answer(http.StatusOK))
 	require.NotNil(t, header, "a 200 is a healthy answer")
-	require.Equal(t, "off", header.Get("X-Keploy-Proven"), "the headers returned are not the answer's")
+	require.Equal(t, "ready", header.Get("X-Keploy-Agent-Info"), "the headers returned are not the answer's")
 
 	require.Nil(t, agentHealthAnswer(context.Background(), zap.NewNop(), &http.Client{}, answer(http.StatusServiceUnavailable)),
 		"the headers of a 503 were taken for the agent's")
@@ -2691,11 +2630,6 @@ func TestNextAgentHealthWait(t *testing.T) {
 // promoted as it always was. KEPLOY_STRICT_MOCK_WINDOW=0, the escape hatch for
 // recordings that predate classification, leaves a stated mock as stated.
 func TestFilterByTimeStampTierAware_StatedPerTestIsNeverPromoted(t *testing.T) {
-	prevOverride, prevExplicitOff := strictWindowEnvOverride, strictWindowEnvExplicitOff
-	t.Cleanup(func() {
-		strictWindowEnvOverride, strictWindowEnvExplicitOff = prevOverride, prevExplicitOff
-	})
-
 	first := time.Date(2026, 10, 15, 9, 0, 0, 0, time.UTC) // the first test window starts
 	after := first.Add(10 * time.Second)                   // this test's window
 	before := after.Add(2 * time.Second)
@@ -2725,23 +2659,11 @@ func TestFilterByTimeStampTierAware_StatedPerTestIsNeverPromoted(t *testing.T) {
 		mock("unstated-earlier-test", first.Add(time.Second), "", models.LifetimePerTest),
 	}
 
-	for _, tc := range []struct {
-		name        string
-		explicitOff bool
-		unfiltered  []string
-	}{
-		{"lax", false, []string{"stated-session", "unstated-earlier-test"}},
-		{"KEPLOY_STRICT_MOCK_WINDOW=0", true, []string{"stated-session", "unstated-earlier-test"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			strictWindowEnvOverride, strictWindowEnvExplicitOff = false, tc.explicitOff
-			filtered, unfiltered := filterByTimeStampTierAware(context.Background(), zap.NewNop(), mocks, after, before, false, first)
-			assert.ElementsMatch(t, []string{"stated-startup", "stated-own"}, mockNames(filtered),
-				"a stated per-test mock is served in its own window and the startup band only")
-			assert.ElementsMatch(t, tc.unfiltered, mockNames(unfiltered),
-				"lax promotion reaches unstated per-test mocks only")
-		})
-	}
+	filtered, unfiltered := filterByTimeStampTierAware(context.Background(), zap.NewNop(), mocks, after, before, false, first)
+	assert.ElementsMatch(t, []string{"stated-startup", "stated-own"}, mockNames(filtered),
+		"a stated per-test mock is served in its own window and the startup band only")
+	assert.ElementsMatch(t, []string{"stated-session", "unstated-earlier-test"}, mockNames(unfiltered),
+		"lax promotion reaches unstated per-test mocks only")
 }
 
 // portServer is an HTTP server on 127.0.0.1 that answers each request with

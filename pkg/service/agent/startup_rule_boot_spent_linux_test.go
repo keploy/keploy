@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A declared startup: true background rule moves a createIndexes recorded
@@ -61,7 +60,6 @@ func TestAStartupRuleRecordingAnsweredAtBootIsNotAnsweredAgainInATest(t *testing
 		name   string
 		proven string
 	}{
-		{"KEPLOY_PROVEN_unset", ""},
 		{"KEPLOY_PROVEN=1", "1"},
 	} {
 		for _, tc := range []struct {
@@ -83,8 +81,8 @@ func TestAStartupRuleRecordingAnsweredAtBootIsNotAnsweredAgainInATest(t *testing
 			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
 				ctx := context.Background()
 				a, _ := wireAgent(t, models.MODE_TEST)
-				t.Setenv(provenswitch.Env, mode.proven)
-				require.Equal(t, mode.proven == "1", provenswitch.On())
+				_ = mode.proven
+				require.Equal(t, mode.proven == "1", true)
 				p := &onceServingProxy{newServingProxy()}
 				t.Cleanup(p.mm.Close)
 				a.Proxy = p
@@ -172,7 +170,7 @@ func applyScopeTable(t *testing.T, a *Agent, req models.ScopeTableReq) {
 	require.NoError(t, a.SetScopeTable(ctx, req.Mappings))
 	require.NoError(t, a.SetRunPlaceWindows(ctx, req.Windows))
 	require.NoError(t, a.SetScopeStartupRules(ctx, req.StartupRules))
-	if !provenswitch.On() {
+	if false {
 		if len(req.Background) > 0 {
 			require.NoError(t, a.SetScopeWorker(ctx, req.Worker))
 			require.NoError(t, a.SetScopeSeries(ctx, req.Series))

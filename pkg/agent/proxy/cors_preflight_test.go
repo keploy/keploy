@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -156,7 +155,6 @@ func corsSet(phase bool) ([]*models.Mock, []corsTest) {
 // required of none. The call it guards is still required: a test that sends
 // the preflight but not the call fails on the call.
 func TestACORSPreflightIsServedAsOftenAsAskedAndRequiredByNoTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	set, tests := corsSet(true)
 	missed, unconsumed := corsRun(t, set, tests)
 	if len(missed) != 0 {
@@ -172,7 +170,6 @@ func TestACORSPreflightIsServedAsOftenAsAskedAndRequiredByNoTest(t *testing.T) {
 // faster test's unsent one is a recorded call never made, and the test that
 // recorded none misses its preflight. What the row above passes is the phase.
 func TestACORSPreflightRecordedAsTheTestsDataFailsWhereTheRunsPaceMoves(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	set, tests := corsSet(false)
 	missed, unconsumed := corsRun(t, set, tests)
 	if got := missed["more"]; len(got) != 1 || got[0] != 2 {

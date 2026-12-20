@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -38,24 +37,21 @@ func TestMatch_ABodyOfAnotherKindIsCompared(t *testing.T) {
 		{"nothing answered with plain text", resp("", ""), resp(noMock, "text/plain; charset=utf-8")},
 		{"plain text answered with nothing", resp("ok", "text/plain"), resp("", "text/plain")},
 	} {
-		for _, proven := range []string{"", "1"} {
-			t.Run(tc.name+"/proven="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
-				exp, act := tc.expected, tc.actual
-				ok, res := Match(&models.TestCase{Name: tc.name, HTTPResp: exp}, &act, nil, true, false, zap.NewNop(), false)
-				if ok {
-					t.Fatal("the test passed")
+		t.Run(tc.name, func(t *testing.T) {
+			exp, act := tc.expected, tc.actual
+			ok, res := Match(&models.TestCase{Name: tc.name, HTTPResp: exp}, &act, nil, true, false, zap.NewNop(), false)
+			if ok {
+				t.Fatal("the test passed")
+			}
+			if res.BodyResult[0].Normal {
+				t.Fatal("the body is reported as matching")
+			}
+			for _, h := range res.HeadersResult {
+				if h.Expected.Key == "Content-Length" && h.Normal {
+					t.Fatal("a Content-Length that differs was excused as the length of a matching body")
 				}
-				if res.BodyResult[0].Normal {
-					t.Fatal("the body is reported as matching")
-				}
-				for _, h := range res.HeadersResult {
-					if h.Expected.Key == "Content-Length" && h.Normal {
-						t.Fatal("a Content-Length that differs was excused as the length of a matching body")
-					}
-				}
-			})
-		}
+			}
+		})
 	}
 }
 
@@ -71,28 +67,22 @@ func TestMatch_ProvenSwitchComparesANonJSONBody(t *testing.T) {
 		return ok
 	}
 
-	t.Setenv(provenswitch.Env, "1")
 	if match(other, false) {
-		t.Fatal("KEPLOY_PROVEN=1: a non-JSON body that differs matched")
+		t.Fatal("a non-JSON body that differs matched")
 	}
 	if !match(same, false) {
-		t.Fatal("KEPLOY_PROVEN=1: the recorded non-JSON body did not match")
-	}
-
-	t.Setenv(provenswitch.Env, "")
-	if !match(other, false) {
-		t.Fatal("control: with the switch off and no --compare-all a non-JSON body is not compared, as before")
+		t.Fatal("the recorded non-JSON body did not match")
 	}
 	if match(other, true) {
-		t.Fatal("control: with --compare-all a non-JSON body that differs must fail, as before")
+		t.Fatal("with --compare-all a non-JSON body that differs must fail")
 	}
 }
 
 // A body the test case's noise excludes whole is not compared, whatever its
 // kind: the user's own exclusion.
 func TestMatch_ANoisedBodyStaysExcludedWhateverItsKind(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	{
+		proven := "1"
 		exp := resp(`{"n":7}`, "application/json")
 		exp.Header["Content-Length"] = ""
 		act := resp(noMock, "application/json")
@@ -126,22 +116,16 @@ func TestMatch_ATextBodyThatChangedFailsOnlyUnderTheSwitch(t *testing.T) {
 		return false
 	}
 
-	t.Setenv(provenswitch.Env, "")
-	if ok, res := match(&models.TestCase{Name: "text", HTTPResp: exp}); !ok || !contentLengthNormal(res) {
-		t.Fatalf("switch off: a text body of the recorded kind must stay uncompared with its length excused, as today: %+v", res)
-	}
-
-	t.Setenv(provenswitch.Env, "1")
 	ok, res := match(&models.TestCase{Name: "text", HTTPResp: exp})
 	if ok || res.BodyResult[0].Normal {
-		t.Fatal("KEPLOY_PROVEN=1: a text body that changed passed")
+		t.Fatal("a text body that changed passed")
 	}
 	if contentLengthNormal(res) {
 		t.Fatal("KEPLOY_PROVEN=1: the Content-Length of a text body that changed was excused")
 	}
 
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
+	{
+		proven := "1"
 		noised := &models.TestCase{Name: "noised", HTTPResp: exp, Noise: map[string][]string{"body": {}}}
 		if ok, res := match(noised); !ok {
 			t.Fatalf("proven=%q: a body the test case noised whole did not excuse its Content-Length: %+v", proven, res.HeadersResult)

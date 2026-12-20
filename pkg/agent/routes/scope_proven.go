@@ -11,7 +11,6 @@ import (
 	"github.com/go-chi/render"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // The proven model's single-worker integration wire (models.ScopeProtocolVersion,
@@ -71,9 +70,6 @@ func (a *Agent) HandleRefusal(w http.ResponseWriter, r *http.Request) {
 
 // proven returns the service's wire when the proven switch is on.
 func (a *Agent) proven() (provenScope, bool) {
-	if !provenswitch.On() {
-		return nil, false
-	}
 	p, ok := a.svc.(provenScope)
 	return p, ok
 }

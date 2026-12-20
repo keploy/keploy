@@ -62,7 +62,8 @@ func TestRunTestSet_OnlyTheSetsEndReadIsMarked(t *testing.T) {
 // switch, where it makes that read (unclaimedCalls): an agent's parsers hold
 // a call for a later test of the set only then.
 func TestTheSessionSaysItReadsSetEndsOnlyUnderTheSwitch(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	{
+		on := true
 		provenOn(t, on)
 		f := &latchInstr{}
 		r := &Replayer{logger: zap.NewNop(), instrumentation: f}

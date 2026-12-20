@@ -209,27 +209,31 @@ func TestRunTestSet_ABackgroundCallBetweenTestsLeavesTheSetGreen(t *testing.T) {
 }
 
 // A miss the next test's read carries that is not marked Between (made in a
-// test, or with no mark) is that test's, as before: it fails the test.
+// test, or with no mark) is that test's: it is reported in that test's
+// FailureInfo.UnmatchedCalls (not UnclaimedCalls) and never fails the test in T1.
 func TestRunTestSet_AnUnmarkedMissInTheNextTestsReadIsThatTests(t *testing.T) {
 	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) {
 		return []models.UnmatchedCall{{Protocol: "Mongo", ActualSummary: "delete on sessions", Kind: models.MissInTest}}, nil
 	})
-	if status := h.run(t); status != models.TestSetStatusFailed {
-		t.Fatalf("status %s, want FAILED", status)
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status %s, want PASSED (T1 outgoing misses are reported, not failed)", status)
 	}
 	rep := h.report.report
 	if len(rep.UnclaimedCalls) != 0 {
 		t.Fatalf("unclaimed calls %+v; the test's own miss is no set's", rep.UnclaimedCalls)
 	}
 	for _, r := range rep.Tests {
-		want := models.TestStatusPassed
-		if r.TestCaseID == "test-2" {
-			want = models.TestStatusFailed
+		if r.Status != models.TestStatusPassed {
+			t.Fatalf("test %s is %s, want PASSED", r.TestCaseID, r.Status)
 		}
-		if r.Status != want {
-			t.Fatalf("test %s is %s, want %s", r.TestCaseID, r.Status, want)
+		wantMisses := 0
+		if r.TestCaseID == "test-2" {
+			wantMisses = 1
+		}
+		if len(r.FailureInfo.UnmatchedCalls) != wantMisses {
+			t.Fatalf("test %s has %d unmatched calls (%+v), want %d", r.TestCaseID, len(r.FailureInfo.UnmatchedCalls), r.FailureInfo.UnmatchedCalls, wantMisses)
 		}
 	}
 }
@@ -469,11 +473,10 @@ func TestRunTestSet_ASetFailedOnlyOutsideEveryTestSaysSo(t *testing.T) {
 	}{
 		{name: "a call between two tests", reads: []func() ([]models.UnmatchedCall, error){nil, betweenWrite}, want: true},
 		{name: "a late in-test call", reads: []func() ([]models.UnmatchedCall, error){nil, read(late)}, want: true},
-		{name: "a call between two tests and a test's own miss", reads: []func() ([]models.UnmatchedCall, error){nil, betweenWrite, read(own)}, failed: "test-3", want: true},
+		{name: "a call between two tests and a test's own miss", reads: []func() ([]models.UnmatchedCall, error){nil, betweenWrite, read(own)}, want: true},
 		{name: "a call between two tests and one before the first", reads: []func() ([]models.UnmatchedCall, error){read(before), betweenWrite}},
 		{name: "a call between two tests and a held one", reads: []func() ([]models.UnmatchedCall, error){nil, betweenWrite, read(held)}},
 		{name: "a call between two tests and one after the last", reads: []func() ([]models.UnmatchedCall, error){nil, betweenWrite, nil, afterLast}},
-		{name: "a test's own miss alone", reads: []func() ([]models.UnmatchedCall, error){nil, read(own)}, failed: "test-2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			provenOn(t, true)

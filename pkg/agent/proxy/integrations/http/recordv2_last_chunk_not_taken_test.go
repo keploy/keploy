@@ -66,13 +66,13 @@ func TestRecordV2_ThroughTheRelayAChunkedResponseWhoseLastChunkTheClientDidNotTa
 		{name: "a stream the client abandoned", read: head + chunk + chunk, after: chunk + "0\r\n\r\n", body: data + data},
 	} {
 		for _, beforeFIN := range []bool{true, false} {
-			for _, proven := range []string{"", "1"} {
+			{
+				proven := "1"
 				when := "after the client's FIN"
 				if beforeFIN {
 					when = "before the client's FIN"
 				}
 				t.Run(when+"/"+row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv("KEPLOY_PROVEN", proven)
 					c := newRelayedConn(t)
 					var held *readsHeldAfter
 					if beforeFIN {

@@ -28,7 +28,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
 	kdocker "go.keploy.io/server/v3/pkg/platform/docker"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/log"
@@ -165,9 +164,8 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		// client can tell an agent started again in its place, which holds
 		// none of what this one saw, from this one (models.AgentInstanceHeader).
 		// With the switch off the answers are as they were.
-		if provenswitch.On() {
-			r.Use(answersAs(processInstance))
-		}
+		r.Use(answersAs(processInstance))
+
 		r.Get("/health", a.Health)
 		r.Get("/ca", a.CACert)
 		r.Post("/incoming", a.HandleIncoming)
@@ -216,11 +214,10 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		r.HandleFunc("/replay/clock", a.HandleTestBegins)
 		// The keploy CLI's container list, for a docker-mode agent that cannot
 		// read Docker itself (containerkey); only under the proven switch.
-		if provenswitch.On() {
-			r.Get("/containers", a.HandleTakesContainers)
-			r.Post("/containers", a.HandleContainers)
-			r.Get("/containers/settle", a.HandleSettleContainers)
-		}
+		r.Get("/containers", a.HandleTakesContainers)
+		r.Post("/containers", a.HandleContainers)
+		r.Get("/containers/settle", a.HandleSettleContainers)
+
 		// The run's mock.real, and what the run saw of it beyond its tests
 		// (real.go). Any method: with the switch off each answers the 404
 		// its path had before it existed.
@@ -411,7 +408,7 @@ func (a *Agent) HandleBeforeSimulate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	real := provenswitch.On() && len(req.Real) > 0
+	real := len(req.Real) > 0
 	if req.Reanchor {
 		if real {
 			http.Error(w, "reanchor is not supported for mock.real test cases", http.StatusBadRequest)
@@ -507,10 +504,6 @@ func (a *Agent) Health(w http.ResponseWriter, r *http.Request) {
 	// Tells the client that /storemocks takes a zstd-compressed stream
 	// (RFC 7694). An agent without this header gets the stream uncompressed.
 	w.Header().Set("Accept-Encoding", models.MockStreamEncodingZstd)
-	// Whether this agent's proven switch is on, as it pinned it from its
-	// --proven flag; the CLI refuses an agent whose switch is not its own
-	// (provenswitch.CheckAgent).
-	w.Header().Set(provenswitch.HealthHeader, provenswitch.State())
 	if _, ok := a.svc.(stagedStoreMocksService); ok {
 		w.Header().Set(models.StoreMocksProtocolHeader, models.StoreMocksProtocolBatchedV1)
 	}
@@ -745,7 +738,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 	// keploy record names each test case's mock.real destinations by when
 	// they were used: the uses are kept while this stream is open, and none
 	// after (proven switch only).
-	if k, ok := a.svc.(realUseKeeper); ok && provenswitch.On() {
+	if k, ok := a.svc.(realUseKeeper); ok {
 		k.KeepRealUses(true)
 		defer k.KeepRealUses(false)
 	}
@@ -1094,7 +1087,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		// used, named as its mocks are, by time (design v14 §4): the
 		// test case's recording lists them, and its replay runs on the
 		// real clock.
-		if u, ok := a.svc.(realUseReader); ok && provenswitch.On() {
+		if u, ok := a.svc.(realUseReader); ok {
 			from, to := testCaseWindow(t)
 			t.Real = u.RealUsedDuring(from, to)
 		}

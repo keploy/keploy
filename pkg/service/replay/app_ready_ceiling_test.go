@@ -47,7 +47,7 @@ func TestGateOnAppAddress_RefusingPortAtCeilingTreatsAppAsNotReady(t *testing.T)
 	core, logs := observer.New(zapcore.InfoLevel)
 	cfg := &config.Config{}
 	cfg.Test.AppReadyProbeAddr = refusing
-	cfg.Test.HealthPollTimeout = 150 * time.Millisecond
+	setTestHealthPollTimeout(t, 150*time.Millisecond)
 
 	if gateOnAppAddress(context.Background(), zap.New(core), cfg, host, port, "app-ready-probe-addr", httpProbeTarget{}) {
 		t.Fatal("gateOnAppAddress returned true on a refusing port after ceiling expired; must treat app as not ready")
@@ -70,7 +70,7 @@ func TestRunTestSet_AppNeverListeningAtCeilingFiresZeroTestsAndReportsReason(t *
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.config.Command = "replay"
 	h.replayer.config.Test.AppReadyProbeAddr = refusing
-	h.replayer.config.Test.HealthPollTimeout = 150 * time.Millisecond
+	setTestHealthPollTimeout(t, 150*time.Millisecond)
 	h.replayer.instrumentation = embedderInstr{h.instr}
 	spy := &ceilingSpyHooks{}
 	h.replayer.hookImpl = spy
@@ -109,7 +109,7 @@ func TestRunTestSet_AppListeningBeforeCeilingRunsTests(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.config.Command = "replay"
 	h.replayer.config.Test.AppReadyProbeAddr = addr
-	h.replayer.config.Test.HealthPollTimeout = 2 * time.Second
+	setTestHealthPollTimeout(t, 2*time.Second)
 	h.replayer.instrumentation = embedderInstr{h.instr}
 	spy := &ceilingSpyHooks{}
 	h.replayer.hookImpl = spy
@@ -139,7 +139,7 @@ func TestGateOnAppAddressStatus_ContextCancellationReturnsNoCeilingReason(t *tes
 
 	cfg := &config.Config{}
 	cfg.Test.AppReadyProbeAddr = refusing
-	cfg.Test.HealthPollTimeout = 5 * time.Second
+	setTestHealthPollTimeout(t, 5*time.Second)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(40*time.Millisecond, cancel)
@@ -163,7 +163,7 @@ func TestRunTestSet_KeptAliveSecondSetDoesNotFireIntoNeverReadyApp(t *testing.T)
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.config.Command = "replay"
 	h.replayer.config.Test.AppReadyProbeAddr = refusing
-	h.replayer.config.Test.HealthPollTimeout = 200 * time.Millisecond
+	setTestHealthPollTimeout(t, 200*time.Millisecond)
 	h.replayer.instrumentation = embedderInstr{h.instr}
 	spy := &ceilingSpyHooks{}
 	h.replayer.hookImpl = spy
@@ -184,7 +184,7 @@ func TestRunTestSet_KeptAliveSecondSetDoesNotFireIntoNeverReadyApp(t *testing.T)
 	// Set 2: app is STILL refusing; must NOT fire tests and must fail fast
 	// without spending another full ceiling.
 	h.replayer.isFirstTestSet = false
-	h.replayer.config.Test.HealthPollTimeout = 5 * time.Second
+	setTestHealthPollTimeout(t, 5*time.Second)
 	start2 := time.Now()
 	status2, err := h.replayer.RunTestSet(ctx, "test-set-1", "test-run-0", true)
 	elapsed2 := time.Since(start2)
@@ -219,7 +219,7 @@ func TestRunTestSet_KeptAliveSecondSetRecoversWhenAppStartsListening(t *testing.
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.config.Command = "replay"
 	h.replayer.config.Test.AppReadyProbeAddr = addr
-	h.replayer.config.Test.HealthPollTimeout = 150 * time.Millisecond
+	setTestHealthPollTimeout(t, 150*time.Millisecond)
 	h.replayer.instrumentation = embedderInstr{h.instr}
 	spy := &ceilingSpyHooks{}
 	h.replayer.hookImpl = spy
@@ -251,7 +251,7 @@ func TestRunTestSet_KeptAliveSecondSetRecoversWhenAppStartsListening(t *testing.
 	defer srv.Close()
 
 	h.replayer.isFirstTestSet = false
-	h.replayer.config.Test.HealthPollTimeout = 2 * time.Second
+	setTestHealthPollTimeout(t, 2*time.Second)
 	status2, err := h.replayer.RunTestSet(ctx, "test-set-1", "test-run-0", true)
 	if err != nil {
 		t.Fatalf("set 2 RunTestSet: %v", err)
@@ -278,7 +278,7 @@ func TestRunTestSet_NotReadyRedactsTargetHostnameAcrossSets(t *testing.T) {
 	h.replayer.logger = zap.New(core)
 	h.replayer.config.Command = "replay"
 	h.replayer.config.Test.AppReadyProbeAddr = target
-	h.replayer.config.Test.HealthPollTimeout = 150 * time.Millisecond
+	setTestHealthPollTimeout(t, 150*time.Millisecond)
 	h.replayer.instrumentation = embedderInstr{h.instr}
 
 	ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
@@ -314,7 +314,7 @@ func TestStart_NotReadySetPassesSetHaltReasonToAfterTestSetRun(t *testing.T) {
 	refusing := net.JoinHostPort("127.0.0.1", strconv.Itoa(testnet.SharedPort(t)))
 	h := newPartialRunHarness(t, 1, 0)
 	h.replayer.config.Test.AppReadyProbeAddr = refusing
-	h.replayer.config.Test.HealthPollTimeout = 150 * time.Millisecond
+	setTestHealthPollTimeout(t, 150*time.Millisecond)
 	h.replayer.instrumentation = embedderInstr{h.instr}
 	ends := &setEndHooks{}
 	h.replayer.hookImpl = ends
@@ -348,7 +348,7 @@ func TestRunTestSet_DockerComposeEmbedderNeverReadyFiresZeroTestsAcrossSets(t *t
 	h.replayer.config.CommandType = string(utils.DockerCompose)
 	h.replayer.config.Agent.AgentURI = agentSrv.URL + "/agent"
 	h.replayer.config.Test.AppReadyProbeAddr = refusing
-	h.replayer.config.Test.HealthPollTimeout = 150 * time.Millisecond
+	setTestHealthPollTimeout(t, 150*time.Millisecond)
 	h.replayer.instrumentation = embedderInstr{h.instr}
 	spy := &ceilingSpyHooks{}
 	h.replayer.hookImpl = spy
@@ -366,7 +366,7 @@ func TestRunTestSet_DockerComposeEmbedderNeverReadyFiresZeroTestsAcrossSets(t *t
 	}
 
 	h.replayer.isFirstTestSet = false
-	h.replayer.config.Test.HealthPollTimeout = 5 * time.Second
+	setTestHealthPollTimeout(t, 5*time.Second)
 	status2, err := h.replayer.RunTestSet(ctx, "test-set-1", "test-run-0", true)
 	if err != nil {
 		t.Fatalf("compose set 2 RunTestSet: %v", err)
@@ -414,7 +414,7 @@ func TestGateOnAppAddressStatus_PreCancelledContextOnListeningPortReturnsFalse(t
 	host, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
 
 	cfg := &config.Config{}
-	cfg.Test.HealthPollTimeout = time.Second
+	setTestHealthPollTimeout(t, time.Second)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -446,7 +446,7 @@ func TestWaitForKeptOrFreshApp_RecoveryStillRunsAppReadyHealthCheck(t *testing.T
 	h := newPartialRunHarness(t, 1, 0)
 	h.replayer.config.Test.AppReadyProbeAddr = addr
 	h.replayer.config.Test.HealthURL = srv.URL
-	h.replayer.config.Test.HealthPollTimeout = 2 * time.Second
+	setTestHealthPollTimeout(t, 2*time.Second)
 	h.replayer.isFirstTestSet = false
 	h.replayer.setKeptAppNeverReady("app address "+addr+" did not accept a connection within 150ms", addr)
 
@@ -503,7 +503,6 @@ func TestStart_ClearsPriorRunKeptAppNeverReadyState(t *testing.T) {
 	h := newPartialRunHarness(t, 1, 0)
 	h.replayer.instrument = false
 	h.replayer.config.Command = ""
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	h.replayer.instrumentation = embedderInstr{h.instr}
 	spy := &startClearSpyHooks{replayer: h.replayer}
 	h.replayer.hookImpl = spy

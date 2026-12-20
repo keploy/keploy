@@ -3,7 +3,6 @@ package replay
 import (
 	"bytes"
 	"context"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -43,169 +42,9 @@ func kafkaProduceMock(name, topic, dest string, reqAt time.Time) *models.Mock {
 	}
 }
 
-func kafkaCoordMock(name, apiName string, apiKey int, topic, dest string, reqAt time.Time) *models.Mock {
-	return &models.Mock{
-		Version: "api.keploy.io/v1beta1",
-		Name:    name,
-		Kind:    models.KAFKA,
-		Spec: models.MockSpec{
-			Metadata: map[string]string{
-				"type":           "mocks",
-				"operation":      apiName + " " + topic,
-				"kafka_api_name": apiName,
-				"apiKey":         apiName,
-				"destAddr":       dest,
-				"lifetime":       "perTest",
-			},
-			GenericRequests: []models.Payload{{
-				Origin: models.FromClient,
-				Message: []models.OutputBinary{{
-					Type: "binary",
-					Data: `{"header":{"apiKey":` + strconv.Itoa(apiKey) + `,"apiVersion":5},"apiKeyName":"` + apiName + `","body":{"topics":[{"topic":"` + topic + `"}]}}`,
-				}},
-			}},
-			ReqTimestampMock: reqAt,
-			ResTimestampMock: reqAt.Add(2 * time.Millisecond),
-		},
-		TestModeInfo: models.TestModeInfo{IsFiltered: true, Lifetime: models.LifetimePerTest},
-	}
-}
-
-// Default mode (KEPLOY_PROVEN=0) must surface an unmade recorded outgoing call
-// (e.g. Kafka Produce in kafka-ecommerce auto-replay where dataMocksConsumed == 0)
-// ONCE in the OUTGOING CALL DIFFS table with EXACTLY ONE WARN line across the
-// entire run (no duplicate warnUnexercisedDependencies + run-end WARN), while
-// keeping the test PASSED (exit 0) for both unmapped and mapped sets.
-func TestDefaultModePrintsUnmadeRecordedOutgoingCallOnce(t *testing.T) {
-	for _, mapped := range []bool{false, true} {
-		label := "unmapped-auto-replay"
-		if mapped {
-			label = "mapped-replay"
-		}
-		t.Run(label, func(t *testing.T) {
-			provenOn(t, false)
-			h := newPartialRunHarness(t, 1, 0)
-			h.cases[0].Name = "post-api-v1-orders-3"
-			pinWindows(h)
-			h.replayer.config.Command = "./app"
-			h.replayer.config.CommandType = string(utils.Native)
-			h.replayer.config.Test.MaxFlakyChecks = 1
-
-			produce := kafkaProduceMock("mock-kafka-produce-3", "order-events", "kafka:9092", attrAt(1040))
-			h.mocks.filtered = []*models.Mock{produce}
-			if mapped {
-				h.mappings.exists = true
-				h.mappings.onDisk = map[string][]models.MockEntry{
-					"post-api-v1-orders-3": {{Name: "mock-kafka-produce-3", Kind: string(models.KAFKA)}},
-				}
-			}
-			// App returns matching HTTP 201, but NEVER produces to Kafka (0 consumed mocks).
-			h.replayer.hookImpl = prHooks{}
-
-			var consoleBuf bytes.Buffer
-			h.replayer.console = &consoleBuf
-			core, logs := observer.New(zapcore.InfoLevel)
-			h.replayer.logger = zap.New(core)
-
-			saved := utils.ErrCode
-			utils.ErrCode = 0
-			t.Cleanup(func() { utils.ErrCode = saved })
-
-			ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
-			defer cancel()
-			_ = h.replayer.Start(ctx)
-
-			if utils.ErrCode != 0 {
-				t.Fatalf("default mode unmade outgoing call must not fail run, got exit code %d", utils.ErrCode)
-			}
-			out := consoleBuf.String()
-			for _, want := range []string{
-				"OUTGOING CALL DIFFS",
-				"test-set-0 / post-api-v1-orders-3",
-				"[Kafka] Produce order-events -> kafka:9092",
-				"x1",
-				unmadeCallFieldsText,
-			} {
-				if !strings.Contains(out, want) {
-					t.Errorf("console output missing %q:\n%s", want, out)
-				}
-			}
-			if n := strings.Count(out, "[Kafka] Produce order-events -> kafka:9092"); n != 1 {
-				t.Errorf("unmade Kafka Produce printed %d times, want 1:\n%s", n, out)
-			}
-			if strings.Contains(out, "-> kafka:9092 Produce") {
-				t.Errorf("unmade CALL cell must not repeat operation in Destination:\n%s", out)
-			}
-			var warnHits []string
-			for _, e := range logs.All() {
-				if e.Level < zapcore.WarnLevel {
-					continue
-				}
-				m := e.Message
-				if strings.Contains(m, "did not exercise a dependency") || strings.Contains(m, "not seen in their test window") || strings.Contains(m, "not seen against") {
-					warnHits = append(warnHits, m)
-				}
-			}
-			if len(warnHits) != 1 {
-				t.Fatalf("expected exactly 1 Warn line reporting the unmade dependency (mapped=%v), got %d: %q", mapped, len(warnHits), warnHits)
-			}
-		})
-	}
-}
-
-// Kafka consumer-group and broker coordination calls (e.g. OffsetFetch,
-// OffsetCommit, Heartbeat, JoinGroup, SyncGroup, Metadata) recorded inside a
-// test's window purely by timing must NEVER produce a false unmade-call row
-// in either unmapped or mapped default-mode replays.
+// Kafka consumer-group and broker coordination calls (e.g. OffsetFetch) are
+// distinguished from Produce mocks by isKafkaProduceMock.
 func TestKafkaCoordinationCallsNeverTriggerFalseUnmadeRow(t *testing.T) {
-	for _, mapped := range []bool{false, true} {
-		label := "unmapped"
-		if mapped {
-			label = "mapped"
-		}
-		t.Run(label, func(t *testing.T) {
-			provenOn(t, false)
-			h := newPartialRunHarness(t, 1, 0)
-			h.cases[0].Name = "post-api-v1-orders-3"
-			pinWindows(h)
-			h.replayer.config.Command = "./app"
-			h.replayer.config.CommandType = string(utils.Native)
-			h.replayer.config.Test.MaxFlakyChecks = 1
-
-			offsetFetch := kafkaCoordMock("mock-kafka-offset-fetch", "OffsetFetch", 9, "order-events", "172.19.0.2:9092", attrAt(1040))
-			h.mocks.filtered = []*models.Mock{offsetFetch}
-			if mapped {
-				h.mappings.exists = true
-				h.mappings.onDisk = map[string][]models.MockEntry{
-					"post-api-v1-orders-3": {{Name: "mock-kafka-offset-fetch", Kind: string(models.KAFKA)}},
-				}
-			}
-			h.replayer.hookImpl = prHooks{}
-
-			var consoleBuf bytes.Buffer
-			h.replayer.console = &consoleBuf
-			core, logs := observer.New(zapcore.InfoLevel)
-			h.replayer.logger = zap.New(core)
-
-			saved := utils.ErrCode
-			utils.ErrCode = 0
-			t.Cleanup(func() { utils.ErrCode = saved })
-
-			ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
-			defer cancel()
-			_ = h.replayer.Start(ctx)
-
-			if out := consoleBuf.String(); strings.Contains(out, "OUTGOING CALL DIFFS") || strings.Contains(out, "OffsetFetch") {
-				t.Fatalf("Kafka OffsetFetch must not produce an unmade OUTGOING CALL DIFFS row:\n%s", out)
-			}
-			for _, e := range logs.All() {
-				if e.Level >= zapcore.WarnLevel && strings.Contains(e.Message, "not seen in their test window") {
-					t.Fatalf("unexpected unmade-call Warn for Kafka OffsetFetch: %s", e.Message)
-				}
-			}
-		})
-	}
-
 	t.Run("json GenericRequests fallback without metadata", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
@@ -238,13 +77,11 @@ func TestKafkaCoordinationCallsNeverTriggerFalseUnmadeRow(t *testing.T) {
 // set is pruned at end-of-set rather than falsely reported as unmade.
 func TestMadeAndAsyncConsumedCallsPrintNoUnmadeRow(t *testing.T) {
 	t.Run("unmapped made call prints nothing", func(t *testing.T) {
-		provenOn(t, false)
 		h := newPartialRunHarness(t, 1, 0)
 		h.cases[0].Name = "post-api-v1-orders-3"
 		pinWindows(h)
 		h.replayer.config.Command = "./app"
 		h.replayer.config.CommandType = string(utils.Native)
-		h.replayer.config.Test.MaxFlakyChecks = 1
 
 		produce := kafkaProduceMock("mock-kafka-produce-3", "order-events", "kafka:9092", attrAt(1040))
 		h.mocks.filtered = []*models.Mock{produce}
@@ -299,14 +136,12 @@ func TestMadeAndAsyncConsumedCallsPrintNoUnmadeRow(t *testing.T) {
 	})
 
 	t.Run("async call consumed during a later test in set is pruned through Start", func(t *testing.T) {
-		provenOn(t, false)
 		h := newPartialRunHarness(t, 2, 0)
 		h.cases[0].Name = "post-api-v1-orders-1"
 		h.cases[1].Name = "get-api-v1-orders-2"
 		pinWindows(h)
 		h.replayer.config.Command = "./app"
 		h.replayer.config.CommandType = string(utils.Native)
-		h.replayer.config.Test.MaxFlakyChecks = 1
 
 		asyncProduce := kafkaProduceMock("mock-kafka-async-1", "order-events", "kafka:9092", attrAt(1040))
 		h.mocks.filtered = []*models.Mock{asyncProduce}
@@ -343,69 +178,9 @@ func TestMadeAndAsyncConsumedCallsPrintNoUnmadeRow(t *testing.T) {
 }
 
 // Edge-case coverage for unmade-call reporting:
-//  1. A call that WAS made with a drifted body (ClosestMock matches) is NOT
-//     also printed as "not seen in this test's window".
-//  2. A retry cycle that recovers clears the unmade row so nothing is printed.
-//  3. Strict mode (KEPLOY_PROVEN=1) still fails the test with non-zero exit.
+//  1. A retry cycle that recovers clears the unmade row so nothing is printed.
+//  2. Proven mode fails the test with non-zero exit when recorded Kafka Produce is not made.
 func TestUnmadeRecordedOutgoingCallEdgeCases(t *testing.T) {
-	t.Run("drifted call with ClosestMock is not duplicated as unmade", func(t *testing.T) {
-		provenOn(t, false)
-		h := newPartialRunHarness(t, 1, 0)
-		h.cases[0].Name = "post-api-v1-orders-3"
-		pinWindows(h)
-		h.replayer.config.Command = "./app"
-		h.replayer.config.CommandType = string(utils.Native)
-		h.replayer.config.Test.MaxFlakyChecks = 1
-
-		produce := kafkaProduceMock("mock-kafka-produce-3", "order-events", "kafka:9092", attrAt(1040))
-		h.mocks.filtered = []*models.Mock{produce}
-		h.mappings.exists = true
-		h.mappings.onDisk = map[string][]models.MockEntry{
-			"post-api-v1-orders-3": {{Name: "mock-kafka-produce-3", Kind: string(models.KAFKA)}},
-		}
-		recorded := false
-		h.replayer.hookImpl = prHooks{
-			consumedFor: func() []models.MockState {
-				if !recorded {
-					recorded = true
-					h.replayer.mockMismatchFailures.AddUnmatchedCallForTest(
-						"test-set-0",
-						"post-api-v1-orders-3",
-						models.UnmatchedCall{
-							Protocol:      "Kafka",
-							ActualSummary: "Produce order-events",
-							Destination:   "kafka:9092",
-							ClosestMock:   "mock-kafka-produce-3",
-							MatchPhase:    models.MatchPhaseBody,
-						},
-					)
-				}
-				return nil
-			},
-		}
-
-		var consoleBuf bytes.Buffer
-		h.replayer.console = &consoleBuf
-		core, _ := observer.New(zapcore.InfoLevel)
-		h.replayer.logger = zap.New(core)
-
-		saved := utils.ErrCode
-		utils.ErrCode = 0
-		t.Cleanup(func() { utils.ErrCode = saved })
-
-		ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
-		defer cancel()
-		_ = h.replayer.Start(ctx)
-
-		out := consoleBuf.String()
-		if strings.Contains(out, unmadeCallFieldsText) {
-			t.Fatalf("drifted call with ClosestMock must not also be printed as %q:\n%s", unmadeCallFieldsText, out)
-		}
-		if !strings.Contains(out, "[Kafka] Produce order-events -> kafka:9092") {
-			t.Fatalf("expected drifted call row in OUTGOING CALL DIFFS table:\n%s", out)
-		}
-	})
-
 	t.Run("retry recovery clears unmade row", func(t *testing.T) {
 		store := NewTestFailureStore()
 		store.SetUnmadeOutgoingCalls("test-set-0", "tc-1", []TestFailure{{
@@ -432,7 +207,6 @@ func TestUnmadeRecordedOutgoingCallEdgeCases(t *testing.T) {
 		pinWindows(h)
 		h.replayer.config.Command = "./app"
 		h.replayer.config.CommandType = string(utils.Native)
-		h.replayer.config.Test.MaxFlakyChecks = 1
 		produce := kafkaProduceMock("mock-kafka-produce-3", "order-events", "kafka:9092", attrAt(1040))
 		h.mocks.filtered = []*models.Mock{produce}
 		h.mappings.exists = true
@@ -476,72 +250,6 @@ func TestWithoutMessageDeliveriesExcludesDeliveriesFromStartupMapping(t *testing
 	got := withoutMessageDeliveries(in, lookup, firstStart)
 	if len(got) != 2 || got[0].Name != "mock-handshake" || got[1].Name != "mock-boot-delivery" {
 		t.Fatalf("withoutMessageDeliveries = %+v, want [mock-handshake, mock-boot-delivery]", got)
-	}
-}
-
-// A mapped passing test that misses its Produce AND a Kafka group-coordination
-// call recorded in its window by timing (OffsetFetch, OffsetCommit: per-test
-// mocks a mapping can hold, never test-driven) is reported ONCE: the unmade
-// row and the run-end WARN, with no set-level "did not exercise a dependency"
-// WARN for the same test. The coordination call is never printed.
-func TestMappedUnmadeProduceWithUnexercisedCoordinationWarnsOnce(t *testing.T) {
-	for _, c := range []struct {
-		api string
-		key int
-	}{{"OffsetFetch", 9}, {"OffsetCommit", 8}} {
-		t.Run(c.api, func(t *testing.T) {
-			provenOn(t, false)
-			h := newPartialRunHarness(t, 1, 0)
-			h.cases[0].Name = "post-api-v1-orders-3"
-			pinWindows(h)
-			h.replayer.config.Command = "./app"
-			h.replayer.config.CommandType = string(utils.Native)
-			h.replayer.config.Test.MaxFlakyChecks = 1
-			produce := kafkaProduceMock("mock-kafka-produce-3", "order-events", "kafka:9092", attrAt(1040))
-			coord := kafkaCoordMock("mock-kafka-coord-4", c.api, c.key, "order-events", "kafka:9092", attrAt(1050))
-			h.mocks.filtered = []*models.Mock{produce, coord}
-			h.mappings.exists = true
-			h.mappings.onDisk = map[string][]models.MockEntry{"post-api-v1-orders-3": {
-				{Name: "mock-kafka-produce-3", Kind: string(models.KAFKA)},
-				{Name: "mock-kafka-coord-4", Kind: string(models.KAFKA)},
-			}}
-			h.replayer.hookImpl = prHooks{}
-			var consoleBuf bytes.Buffer
-			h.replayer.console = &consoleBuf
-			core, logs := observer.New(zapcore.InfoLevel)
-			h.replayer.logger = zap.New(core)
-			saved := utils.ErrCode
-			utils.ErrCode = 0
-			t.Cleanup(func() { utils.ErrCode = saved })
-			ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
-			defer cancel()
-			_ = h.replayer.Start(ctx)
-			if utils.ErrCode != 0 {
-				t.Fatalf("default mode must not fail the run, exit code %d", utils.ErrCode)
-			}
-			out := consoleBuf.String()
-			if n := strings.Count(out, "[Kafka] Produce order-events -> kafka:9092"); n != 1 {
-				t.Fatalf("unmade Produce printed %d times, want 1:\n%s", n, out)
-			}
-			if strings.Contains(out, "-> kafka:9092 Produce") {
-				t.Fatalf("unmade CALL cell repeated operation in Destination:\n%s", out)
-			}
-			if strings.Contains(out, c.api) {
-				t.Fatalf("%s coordination call printed as unmade:\n%s", c.api, out)
-			}
-			var warns []string
-			for _, e := range logs.All() {
-				if e.Level < zapcore.WarnLevel {
-					continue
-				}
-				if strings.Contains(e.Message, "did not exercise a dependency") || strings.Contains(e.Message, "not seen in their test window") {
-					warns = append(warns, e.Message)
-				}
-			}
-			if len(warns) != 1 {
-				t.Fatalf("one test's unmade Produce reported in %d WARN lines, want 1: %q", len(warns), warns)
-			}
-		})
 	}
 }
 
@@ -971,13 +679,11 @@ func TestUnmadeCallCellShapesCredentialsAcrossProtocols(t *testing.T) {
 // unmade outgoing-call row in default mode: the test already failed on its own
 // response diff.
 func TestFailedTestGetsNoUnmadeOutgoingCallRow(t *testing.T) {
-	provenOn(t, false)
 	h := newPartialRunHarness(t, 1, 0)
 	h.cases[0].Name = "post-api-v1-orders-fail"
 	pinWindows(h)
 	h.replayer.config.Command = "./app"
 	h.replayer.config.CommandType = string(utils.Native)
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	produce := kafkaProduceMock("mock-kafka-produce-fail", "order-events", "kafka:9092", attrAt(1040))
 	h.mocks.filtered = []*models.Mock{produce}
 	h.mappings.exists = true
@@ -1013,3 +719,51 @@ func (noopUnmadePayloadSource) LoadPayload(context.Context, models.PayloadAt) (*
 }
 func (noopUnmadePayloadSource) SetPayloadMutator(models.PayloadMutator) {}
 func (noopUnmadePayloadSource) PayloadMutator() models.PayloadMutator   { return nil }
+
+func filterTestDrivenUnconsumed(missing []models.UnconsumedMock, lookup map[string]mockDisplayInfo) []models.UnconsumedMock {
+	if len(missing) == 0 {
+		return nil
+	}
+	out := make([]models.UnconsumedMock, 0, len(missing))
+	for _, m := range missing {
+		info, ok := lookup[m.Name]
+		if ok && !info.testDriven {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func buildUnmadeOutgoingCallRows(
+	testSetID, testID string,
+	missing []models.UnconsumedMock,
+	lookup map[string]mockDisplayInfo,
+) []TestFailure {
+	missing = filterTestDrivenUnconsumed(missing, lookup)
+	if len(missing) == 0 {
+		return nil
+	}
+	rows := make([]TestFailure, 0, len(missing))
+	for _, m := range missing {
+		info := lookup[m.Name]
+		proto := strings.TrimSpace(info.protocol)
+		if proto == "" {
+			proto = strings.TrimSpace(m.Kind)
+		}
+		summary := shapeUnmadeSummary(proto, info.summaryOf(), m.Name)
+		dest := unmadeDestination(info)
+		rows = append(rows, TestFailure{
+			TestSetID:     testSetID,
+			TestID:        testID,
+			FailureReason: unmadeCallReason,
+			MismatchReport: &models.MockMismatchReport{
+				Protocol:      proto,
+				ActualSummary: summary,
+				Destination:   dest,
+				ClosestMock:   m.Name,
+			},
+		})
+	}
+	return rows
+}

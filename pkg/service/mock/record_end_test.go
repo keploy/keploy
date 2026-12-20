@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -19,12 +18,11 @@ import (
 // the recording has each test's recorded duration; without the switch it
 // writes neither, as before.
 func TestARecordKeepsEachTestsBeginAndEnd(t *testing.T) {
-	for _, proven := range []bool{true, false} {
+	{
+		proven := true
 		t.Run(map[bool]string{true: "proven", false: "switch off"}[proven], func(t *testing.T) {
 			if proven {
 				provenOn(t)
-			} else {
-				t.Setenv(provenswitch.Env, "")
 			}
 			dir := t.TempDir()
 			a := mark("orders::TestA", 0, 10*time.Millisecond)

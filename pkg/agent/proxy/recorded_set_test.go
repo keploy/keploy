@@ -13,7 +13,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -161,19 +160,18 @@ func managerOf(db integrations.MockMemDb) *MockManager {
 // test's default window is read as recorded in both switch modes.
 func TestTheOnDiskSetIsReadByKindInEitherSwitchMode(t *testing.T) {
 	diskListed(t, models.HTTP)
-	for _, on := range []bool{false, true} {
-		provenswitch.Pin(on)
+	{
+		on := true
+		_ = on
 		now := time.Now()
 		early := r3Mock("t-early", now, "GET", "/a", "", `{"a":1}`)
 		late := r3Mock("t-late", now.Add(time.Minute), "GET", "/b", "", `{"b":1}`)
 		disk, err := NewDiskMocks(zap.NewNop())
 		if err != nil {
-			provenswitch.Unpin()
 			t.Fatal(err)
 		}
 		for _, m := range []*models.Mock{early, late} {
 			if err := disk.Add(m); err != nil {
-				provenswitch.Unpin()
 				t.Fatal(err)
 			}
 		}
@@ -184,7 +182,6 @@ func TestTheOnDiskSetIsReadByKindInEitherSwitchMode(t *testing.T) {
 		got, whole := rangedNames(t, mm)
 		mm.Close()
 		_ = disk.Close()
-		provenswitch.Unpin()
 		if want := []string{"t-early", "t-late"}; !whole || !reflect.DeepEqual(got, want) {
 			t.Fatalf("switch %v: the range told whole %v and visited %v; want the whole set %v", on, whole, got, want)
 		}
@@ -198,39 +195,29 @@ func TestTheOnDiskSetIsReadByKindInEitherSwitchMode(t *testing.T) {
 // decides from its reads. Under the switch the disk lists every kind, and
 // the same set is whole.
 func TestAKindTheDiskDoesNotListIsToldNoWholeSet(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		got, whole := func() ([]string, bool) {
-			provenswitch.Pin(on)
-			defer provenswitch.Unpin()
-			now := time.Now()
-			early := r3Mock("t-early", now, "GET", "/a", "", `{"a":1}`)
-			late := r3Mock("t-late", now.Add(time.Minute), "GET", "/b", "", `{"b":1}`)
-			disk, err := NewDiskMocks(zap.NewNop())
-			if err != nil {
+	got, whole := func() ([]string, bool) {
+		now := time.Now()
+		early := r3Mock("t-early", now, "GET", "/a", "", `{"a":1}`)
+		late := r3Mock("t-late", now.Add(time.Minute), "GET", "/b", "", `{"b":1}`)
+		disk, err := NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = disk.Close() }()
+		for _, m := range []*models.Mock{early, late} {
+			if err := disk.Add(m); err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = disk.Close() }()
-			for _, m := range []*models.Mock{early, late} {
-				if err := disk.Add(m); err != nil {
-					t.Fatal(err)
-				}
-			}
-			disk.Finalize()
-			mm := NewMockManager(nil, nil, zap.NewNop())
-			defer mm.Close()
-			mm.SetRecordedOfKind(disk.RangeKind)
-			mm.SetMocksWithWindow([]*models.Mock{early}, nil, now.Add(-time.Second), now.Add(time.Second))
-			return rangedNames(t, mm)
-		}()
-		if on {
-			if want := []string{"t-early", "t-late"}; !whole || !reflect.DeepEqual(got, want) {
-				t.Fatalf("switch on: the range told whole %v and visited %v; want the whole set %v", whole, got, want)
-			}
-			continue
 		}
-		if whole || got != nil {
-			t.Fatalf("switch off, a kind the disk does not list: the range told whole %v and visited %v; want neither", whole, got)
-		}
+		disk.Finalize()
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetMocksWithWindow([]*models.Mock{early}, nil, now.Add(-time.Second), now.Add(time.Second))
+		return rangedNames(t, mm)
+	}()
+	if want := []string{"t-early", "t-late"}; !whole || !reflect.DeepEqual(got, want) {
+		t.Fatalf("the range told whole %v and visited %v; want the whole set %v", whole, got, want)
 	}
 }
 

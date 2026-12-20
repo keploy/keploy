@@ -14,7 +14,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // postItem is the recording name of a POST /item whose request body is body
@@ -71,7 +70,6 @@ func postStore(view, declares bool, mocks []*models.Mock) integrations.MockMemDb
 // declare a source of a recording, which may let a body field change, the
 // call compares the whole bucket, as before.
 func TestAStrictPOSTLooksOnlyAtTheRecordingsOfItsBody(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	for _, size := range []int{100, 2000} {
 		for _, c := range []struct{ view, declares bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
@@ -118,7 +116,6 @@ func TestAStrictPOSTLooksOnlyAtTheRecordingsOfItsBody(t *testing.T) {
 // A call of a path no recording has files no bucket by its bodies, of a
 // staging generation and of an open test's own alike.
 func TestAStrictCallOfAnUnrecordedPathFilesNoBodies(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	for _, view := range []bool{false, true} {
 		t.Run(fmt.Sprintf("view=%v", view), func(t *testing.T) {
@@ -150,7 +147,6 @@ func otherCall(i int) *req {
 // test's own alike, and files nothing: the next call files the bucket and is
 // served.
 func TestAStrictCallLeavesWhenItsContextEndsBeforeItsBucketIsFiled(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	for _, view := range []bool{false, true} {
 		t.Run(fmt.Sprintf("view=%v", view), func(t *testing.T) {
@@ -267,7 +263,6 @@ func TestABodyFilingLeavesWhenItsContextEndsAndFilesOnce(t *testing.T) {
 // comparison holds the same (members in another order, a number written
 // another way, -0 for 0), is served that recording through the index.
 func TestAStrictPOSTIsServedTheRecordingOfItsBodyInAnotherForm(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	for _, c := range []struct{ rec, live string }{
 		{`{"a":1.50,"b":[1,2],"c":{"x":null,"y":true}}`, `{"c":{"y":true,"x":null},"b":[1, 2],"a":1.5}`},
@@ -295,7 +290,6 @@ func TestAStrictPOSTIsServedTheRecordingOfItsBodyInAnotherForm(t *testing.T) {
 // of recordings of other bodies, from its path's bucket: it reads no
 // recording of another path, as a read of the store would.
 func TestAStrictPOSTOfARecordingThatComparesItsBodyOtherwiseIsServed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	learned := postItem("it", "application/json", `{"id":"x1","t":1}`, 9*time.Millisecond)
 	learned.Spec.ReqBodyNoise = map[string][]string{"body.id": {}}
@@ -348,7 +342,6 @@ func TestAStrictPOSTOfARecordingThatComparesItsBodyOtherwiseIsServed(t *testing.
 // index, as a read serves it: the bucket's recordings of the call's print and
 // the others are read in the pool's order.
 func TestAStrictPOSTFitsBothFiledAndUnfiledRecordingsInThePoolsOrder(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	learned := postItem("learned", "application/json", `{"id":"x1","t":1}`, 0)
 	learned.Spec.ReqBodyNoise = map[string][]string{"body.id": {}}

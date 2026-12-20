@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -23,8 +22,6 @@ func mockServingOptions(t *testing.T, sw bool, edit func(*config.Config)) models
 	t.Helper()
 	if sw {
 		provenOn(t)
-	} else {
-		t.Setenv(provenswitch.Env, "")
 	}
 	instr := &outgoingInstr{runnerInstr: newRunnerInstr(t)}
 	repo := t.TempDir()
@@ -61,7 +58,8 @@ var switchName = map[bool]string{false: "switch off/", true: "switch on/"}
 // is the same to the matchers as one not handed, so the rows compare the
 // buckets that have entries.
 func TestMockReplayHandsTheAgentKeployYmlRequestNoise(t *testing.T) {
-	for _, sw := range []bool{false, true} {
+	{
+		sw := true
 		for _, c := range []struct {
 			name   string
 			global map[string]map[string][]string
@@ -140,8 +138,9 @@ func TestMockReplayHandsTheAgentKeployYmlRequestNoise(t *testing.T) {
 // schemaNoiseStrict), each whatever the others are set to. A keploy.yml that
 // sets none hands none.
 func TestMockReplayHandsTheAgentKeployYmlMatchingSettings(t *testing.T) {
-	type handed struct{ disableAutoHeaderNoise, detection, strict bool }
-	for _, sw := range []bool{false, true} {
+	type handed struct{ disableAutoHeaderNoise, strict bool }
+	{
+		sw := true
 		for _, c := range []struct {
 			name string
 			edit func(*config.Test)
@@ -149,16 +148,13 @@ func TestMockReplayHandsTheAgentKeployYmlMatchingSettings(t *testing.T) {
 		}{
 			{"none set", func(*config.Test) {}, handed{}},
 			{"disableAutoHeaderNoise", func(ct *config.Test) { ct.DisableAutoHeaderNoise = true }, handed{disableAutoHeaderNoise: true}},
-			{"mockNoiseDetection", func(ct *config.Test) { ct.MockNoiseDetection = true }, handed{detection: true}},
 			{"mockNoiseStrict", func(ct *config.Test) { ct.MockNoiseStrict = true }, handed{strict: true}},
-			{"schemaNoiseDetection, the pre-rename spelling", func(ct *config.Test) { ct.SchemaNoiseDetection = true }, handed{detection: true}}, //nolint:staticcheck // SA1019: the pre-rename spelling is what this row sets.
-			{"schemaNoiseStrict, the pre-rename spelling", func(ct *config.Test) { ct.SchemaNoiseStrict = true }, handed{strict: true}},          //nolint:staticcheck // SA1019: the pre-rename spelling is what this row sets.
-			{"mockNoiseDetection and mockNoiseStrict together", func(ct *config.Test) { ct.MockNoiseDetection, ct.MockNoiseStrict = true, true }, handed{detection: true, strict: true}},
+			{"schemaNoiseStrict, the pre-rename spelling", func(ct *config.Test) { ct.SchemaNoiseStrict = true }, handed{strict: true}}, //nolint:staticcheck // SA1019: the pre-rename spelling is what this row sets.
 		} {
 			t.Run(switchName[sw]+c.name, func(t *testing.T) {
 				got := mockServingOptions(t, sw, func(cfg *config.Config) { c.edit(&cfg.Test) })
-				require.Equal(t, c.want, handed{got.DisableAutoHeaderNoise, got.NoiseDetection(), got.NoiseStrict()},
-					"settings handed to the agent (disableAutoHeaderNoise, detection, strict)")
+				require.Equal(t, c.want, handed{got.DisableAutoHeaderNoise, got.NoiseStrict()},
+					"settings handed to the agent (disableAutoHeaderNoise, strict)")
 			})
 		}
 	}

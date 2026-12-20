@@ -6,7 +6,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -16,10 +15,11 @@ import (
 // trail is only ever the last proof's. An entry no move names keeps its
 // own.
 func TestMoveToWorkerWritesEachMovesTrail(t *testing.T) {
-	for _, sw := range []string{"1", ""} {
+	{
+		sw := "1"
 		for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
 			t.Run("switch="+sw+"/"+format.FileExtension(), func(t *testing.T) {
-				t.Setenv(provenswitch.Env, sw)
+				_ = sw
 				ctx := context.Background()
 				db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", format)
 				m := goldenMapping()
@@ -53,48 +53,5 @@ func TestMoveToWorkerWritesEachMovesTrail(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-// A rewrite of mappings.yaml without the proven switch keeps the trail a
-// run with it wrote, as it keeps every field of an entry: each write
-// decodes the file whole and encodes it back.
-func TestATrailSurvivesARewriteWithoutTheSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
-		t.Run(format.FileExtension(), func(t *testing.T) {
-			ctx := context.Background()
-			db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", format)
-			m := goldenMapping()
-			m.Worker[1].Trails = "post-url-0"
-			if err := db.Insert(ctx, m); err != nil {
-				t.Fatal(err)
-			}
-			if err := db.UpsertBatch(ctx, "test-set-0", map[string][]models.MockEntry{
-				"post-url-1": {{Name: "mock-8", Kind: "Mongo"}},
-				"post-url-2": {{Name: "mock-9", Kind: "Mongo"}},
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := db.UpsertBoots(ctx, "test-set-0", []models.BootSpec{{Key: "app", Mocks: []models.MockEntry{}}}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.MoveToWorker(ctx, "test-set-0", []models.MockEntry{{Name: "mock-3"}}); err != nil {
-				t.Fatal(err)
-			}
-			got, err := db.GetMapping(ctx, "test-set-0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, e := range got.Worker {
-				want := ""
-				if e.Name == m.Worker[1].Name {
-					want = "post-url-0"
-				}
-				if e.Trails != want {
-					t.Errorf("worker entry %s has the trail %q after the rewrites; want %q", e.Name, e.Trails, want)
-				}
-			}
-		})
 	}
 }

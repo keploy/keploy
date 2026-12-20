@@ -1225,7 +1225,6 @@ func TestOutcomeASetRecordingRoundFReadCountsBesideAnUnknownOwnPlace(t *testing.
 // for its instants is one keploy does not read: the recording counts for
 // no run's making its piece (givenWords.fRead), as for a view never read.
 func TestGivenPlacesAViewReadOnceOnlyIsNotRead(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	m := receiveOf("mock-31", "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", oAt.Add(-time.Minute))
 	m.Spec.ResTimestampMock = oAt.Add(-time.Minute + time.Second)
 	view := receiveOf("mock-31", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829", oAt.Add(-time.Minute))

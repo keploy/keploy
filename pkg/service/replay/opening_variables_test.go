@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -97,7 +96,6 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 	}
 
 	t.Run("KEPLOY_PROVEN=1_collision_and_provider_dup_both_warn", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		core, logs := observer.New(zap.WarnLevel)
 		prov := &openingProviderHooks{
 			provided: map[string][]models.VariableBinding{
@@ -124,7 +122,6 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 	})
 
 	t.Run("KEPLOY_PROVEN=1_no_collision_no_warning", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		core, logs := observer.New(zap.WarnLevel)
 		prov := &openingProviderHooks{
 			provided: map[string][]models.VariableBinding{
@@ -142,7 +139,6 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 	})
 
 	t.Run("KEPLOY_PROVEN=1_learning_skips_provider", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		prov := &openingProviderHooks{
 			provided: map[string][]models.VariableBinding{
 				"test-set-0/test-1": {declaredAuth},
@@ -167,7 +163,6 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 	})
 
 	t.Run("KEPLOY_PROVEN=1_forces_given_and_sensitive", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		prov := &openingProviderHooks{
 			provided: map[string][]models.VariableBinding{
 				"test-set-0/test-1": {
@@ -193,26 +188,12 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 			t.Fatalf("provider binding was not forced Given=true, Sensitive=true: %+v", got)
 		}
 	})
-
-	t.Run("KEPLOY_PROVEN=0", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		prov := &openingProviderHooks{
-			provided: map[string][]models.VariableBinding{
-				"test-set-0/test-1": {declaredAuth},
-			},
-		}
-		r := &Replayer{config: &config.Config{}, logger: zap.NewNop(), hookImpl: prov}
-		open := r.openingOf(tmplRun, "test-set-0", tc)
-		if len(open.vars) != 0 {
-			t.Fatalf("switch off: openingOf().vars = %+v, want empty", open.vars)
-		}
-	})
 }
 
 func TestRunTestSet_OpeningVariablesProviderBothCallSites(t *testing.T) {
-	for _, proven := range []string{"1", "0"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 
 			tmpl := map[string]interface{}{"id": "u_rec_0001"}
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
@@ -313,7 +294,6 @@ func TestRunTestSet_OpeningVariablesProviderBothCallSites(t *testing.T) {
 }
 
 func TestRunTestSet_SensitiveOpeningVariablesRedactedInReport(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 
 	const liveJWT = "Bearer eyJhbGciOiJIUzI1NiJ9.live-payload.live-sig"
 	const recJWT = "Bearer eyJhbGciOiJIUzI1NiJ9.rec-payload.rec-sig"
@@ -474,120 +454,115 @@ func TestReplayer_SetAndGetReportDB(t *testing.T) {
 }
 
 func TestRunTestSet_BeforeTestCaseRunRefusalFailsUnsent(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			var mu sync.Mutex
-			hits := map[string]int{}
-			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
-				mux.HandleFunc("/refused-normal", func(w http.ResponseWriter, r *http.Request) {
-					mu.Lock()
-					hits["refused-normal"]++
-					mu.Unlock()
-					writeJSON(w, http.StatusOK, `{"ok":true}`)
-				})
-				mux.HandleFunc("/non-refusal-normal", func(w http.ResponseWriter, r *http.Request) {
-					mu.Lock()
-					hits["non-refusal-normal"]++
-					mu.Unlock()
-					writeJSON(w, http.StatusOK, `{"ok":true}`)
-				})
-				mux.HandleFunc("/refused-stream", func(w http.ResponseWriter, r *http.Request) {
-					mu.Lock()
-					hits["refused-stream"]++
-					mu.Unlock()
-					w.Header()["Date"] = nil
-					w.Header().Set("Content-Type", "text/event-stream")
-					w.WriteHeader(http.StatusOK)
-					_, _ = w.Write([]byte("data: ok\n\n"))
-				})
-				mux.HandleFunc("/ok-stream", func(w http.ResponseWriter, r *http.Request) {
-					mu.Lock()
-					hits["ok-stream"]++
-					mu.Unlock()
-					w.Header()["Date"] = nil
-					w.Header().Set("Content-Type", "text/event-stream")
-					w.WriteHeader(http.StatusOK)
-					_, _ = w.Write([]byte("data: ok\n\n"))
-				})
-			})
-
-			refusedNormal := tmplCase(1, app.addr, "GET", "/refused-normal", nil, "", recorded(200, nil, `{"ok":true}`, nil))
-			nonRefusalNormal := tmplCase(2, app.addr, "GET", "/non-refusal-normal", nil, "", recorded(200, nil, `{"ok":true}`, nil))
-			refusedStream := tmplCase(3, app.addr, "GET", "/refused-stream", nil, "", models.HTTPResp{
-				StatusCode: 200,
-				Header:     map[string]string{"Content-Type": "text/event-stream"},
-				Body:       "data: ok\n\n",
-			})
-			okStream := tmplCase(4, app.addr, "GET", "/ok-stream", nil, "", models.HTTPResp{
-				StatusCode: 200,
-				Header:     map[string]string{"Content-Type": "text/event-stream"},
-				Body:       "data: ok\n\n",
-			})
-
-			h := newTmplHarness(t, &tmplConf{}, []*models.TestCase{refusedNormal, nonRefusalNormal, refusedStream, okStream}, nil)
-			instr := h.r.instrumentation.(*prInstr)
-			h.r.instrumentation = &varInstr{prInstr: instr, bound: func() ([]models.VariableBinding, error) { return nil, nil }}
-			h.r.hookImpl = &openingProviderHooks{
-				TestHooks: h.r.hookImpl,
-				beforeErr: func(_ string, tc *models.TestCase) error {
-					switch tc.Name {
-					case "test-1":
-						return &models.TestCaseRefusal{TestCase: tc.Name, Err: errors.New("REFUSE_FROZEN_TIME_SHIFT: normal")}
-					case "test-2":
-						return errors.New("transient non-refusal error")
-					case "test-3":
-						return &models.TestCaseRefusal{TestCase: tc.Name, Err: errors.New("REFUSE_FROZEN_TIME_SHIFT: stream")}
-					default:
-						return nil
-					}
-				},
-			}
-
-			status := h.run(t)
-			if status != models.TestSetStatusFailed {
-				t.Fatalf("RunTestSet status = %s, want FAILED", status)
-			}
-
+	var mu sync.Mutex
+	hits := map[string]int{}
+	app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+		mux.HandleFunc("/refused-normal", func(w http.ResponseWriter, r *http.Request) {
 			mu.Lock()
-			gotRefusedNormal := hits["refused-normal"]
-			gotNonRefusal := hits["non-refusal-normal"]
-			gotRefusedStream := hits["refused-stream"]
-			gotOKStream := hits["ok-stream"]
+			hits["refused-normal"]++
 			mu.Unlock()
-
-			if gotRefusedNormal != 0 {
-				t.Fatalf("refused normal test was sent %d times, want 0", gotRefusedNormal)
-			}
-			if gotRefusedStream != 0 {
-				t.Fatalf("refused streaming test was sent %d times, want 0", gotRefusedStream)
-			}
-			if gotNonRefusal != 1 {
-				t.Fatalf("non-refusal error test hits = %d, want 1 (existing log-and-continue behavior)", gotNonRefusal)
-			}
-			if gotOKStream != 1 {
-				t.Fatalf("subsequent streaming test hits = %d, want 1", gotOKStream)
-			}
-
-			for _, name := range []string{"test-1", "test-3"} {
-				r := h.result(t, name)
-				if r.Status != models.TestStatusFailed {
-					t.Fatalf("%s status = %s, want FAILED", name, r.Status)
-				}
-				if len(r.TemplateFailures) != 1 || !r.TemplateFailures[0].Refused || !strings.Contains(r.TemplateFailures[0].Why, "REFUSE_FROZEN_TIME_SHIFT") {
-					t.Fatalf("%s TemplateFailures = %+v, want Refused=true with REFUSE_FROZEN_TIME_SHIFT", name, r.TemplateFailures)
-				}
-				wantCats := []models.FailureCategory{models.TestCaseRefused}
-				if !reflect.DeepEqual(r.FailureInfo.Category, wantCats) || !reflect.DeepEqual(r.Result.FailureInfo.Category, wantCats) {
-					t.Fatalf("%s categories = (%v, %v), want %v (not TEST_SET_REFUSED)", name, r.FailureInfo.Category, r.Result.FailureInfo.Category, wantCats)
-				}
-			}
-			if r := h.result(t, "test-2"); r.Status != models.TestStatusPassed {
-				t.Fatalf("test-2 (non-refusal) status = %s, want PASSED", r.Status)
-			}
-			if r := h.result(t, "test-4"); r.Status != models.TestStatusPassed {
-				t.Fatalf("test-4 (subsequent stream) status = %s, want PASSED", r.Status)
-			}
+			writeJSON(w, http.StatusOK, `{"ok":true}`)
 		})
+		mux.HandleFunc("/non-refusal-normal", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hits["non-refusal-normal"]++
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, `{"ok":true}`)
+		})
+		mux.HandleFunc("/refused-stream", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hits["refused-stream"]++
+			mu.Unlock()
+			w.Header()["Date"] = nil
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: ok\n\n"))
+		})
+		mux.HandleFunc("/ok-stream", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hits["ok-stream"]++
+			mu.Unlock()
+			w.Header()["Date"] = nil
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: ok\n\n"))
+		})
+	})
+
+	refusedNormal := tmplCase(1, app.addr, "GET", "/refused-normal", nil, "", recorded(200, nil, `{"ok":true}`, nil))
+	nonRefusalNormal := tmplCase(2, app.addr, "GET", "/non-refusal-normal", nil, "", recorded(200, nil, `{"ok":true}`, nil))
+	refusedStream := tmplCase(3, app.addr, "GET", "/refused-stream", nil, "", models.HTTPResp{
+		StatusCode: 200,
+		Header:     map[string]string{"Content-Type": "text/event-stream"},
+		Body:       "data: ok\n\n",
+	})
+	okStream := tmplCase(4, app.addr, "GET", "/ok-stream", nil, "", models.HTTPResp{
+		StatusCode: 200,
+		Header:     map[string]string{"Content-Type": "text/event-stream"},
+		Body:       "data: ok\n\n",
+	})
+
+	h := newTmplHarness(t, &tmplConf{}, []*models.TestCase{refusedNormal, nonRefusalNormal, refusedStream, okStream}, nil)
+	instr := h.r.instrumentation.(*prInstr)
+	h.r.instrumentation = &varInstr{prInstr: instr, bound: func() ([]models.VariableBinding, error) { return nil, nil }}
+	h.r.hookImpl = &openingProviderHooks{
+		TestHooks: h.r.hookImpl,
+		beforeErr: func(_ string, tc *models.TestCase) error {
+			switch tc.Name {
+			case "test-1":
+				return &models.TestCaseRefusal{TestCase: tc.Name, Err: errors.New("REFUSE_FROZEN_TIME_SHIFT: normal")}
+			case "test-2":
+				return errors.New("transient non-refusal error")
+			case "test-3":
+				return &models.TestCaseRefusal{TestCase: tc.Name, Err: errors.New("REFUSE_FROZEN_TIME_SHIFT: stream")}
+			default:
+				return nil
+			}
+		},
+	}
+
+	status := h.run(t)
+	if status != models.TestSetStatusFailed {
+		t.Fatalf("RunTestSet status = %s, want FAILED", status)
+	}
+
+	mu.Lock()
+	gotRefusedNormal := hits["refused-normal"]
+	gotNonRefusal := hits["non-refusal-normal"]
+	gotRefusedStream := hits["refused-stream"]
+	gotOKStream := hits["ok-stream"]
+	mu.Unlock()
+
+	if gotRefusedNormal != 0 {
+		t.Fatalf("refused normal test was sent %d times, want 0", gotRefusedNormal)
+	}
+	if gotRefusedStream != 0 {
+		t.Fatalf("refused streaming test was sent %d times, want 0", gotRefusedStream)
+	}
+	if gotNonRefusal != 1 {
+		t.Fatalf("non-refusal error test hits = %d, want 1 (existing log-and-continue behavior)", gotNonRefusal)
+	}
+	if gotOKStream != 1 {
+		t.Fatalf("subsequent streaming test hits = %d, want 1", gotOKStream)
+	}
+
+	for _, name := range []string{"test-1", "test-3"} {
+		r := h.result(t, name)
+		if r.Status != models.TestStatusFailed {
+			t.Fatalf("%s status = %s, want FAILED", name, r.Status)
+		}
+		if len(r.TemplateFailures) != 1 || !r.TemplateFailures[0].Refused || !strings.Contains(r.TemplateFailures[0].Why, "REFUSE_FROZEN_TIME_SHIFT") {
+			t.Fatalf("%s TemplateFailures = %+v, want Refused=true with REFUSE_FROZEN_TIME_SHIFT", name, r.TemplateFailures)
+		}
+		wantCats := []models.FailureCategory{models.TestCaseRefused}
+		if !reflect.DeepEqual(r.FailureInfo.Category, wantCats) || !reflect.DeepEqual(r.Result.FailureInfo.Category, wantCats) {
+			t.Fatalf("%s categories = (%v, %v), want %v (not TEST_SET_REFUSED)", name, r.FailureInfo.Category, r.Result.FailureInfo.Category, wantCats)
+		}
+	}
+	if r := h.result(t, "test-2"); r.Status != models.TestStatusPassed {
+		t.Fatalf("test-2 (non-refusal) status = %s, want PASSED", r.Status)
+	}
+	if r := h.result(t, "test-4"); r.Status != models.TestStatusPassed {
+		t.Fatalf("test-4 (subsequent stream) status = %s, want PASSED", r.Status)
 	}
 }

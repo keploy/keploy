@@ -17,7 +17,6 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/errdefs"
 	"go.keploy.io/server/v3/pkg/platform/docker"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
@@ -32,13 +31,15 @@ type eventDocker struct {
 	gone bool // removed by the wait (--rm): the wait says no such container
 	// inspectErr, set: the daemon does not describe the container (a
 	// starved daemon's inspect runs out), though it has it.
-	inspectErr error
-	id         string
-	pid        int
-	stop       chan struct{}
-	once       sync.Once
-	mu         sync.Mutex
-	kills      []string
+	inspectErr  error
+	id          string
+	pid         int
+	stop        chan struct{}
+	once        sync.Once
+	mu          sync.Mutex
+	kills       []string
+	waitTargets []string
+	killTargets []string
 }
 
 func (d *eventDocker) halt() { d.once.Do(func() { close(d.stop) }) }
@@ -53,7 +54,10 @@ func (d *eventDocker) ContainerInspect(context.Context, string) (container.Inspe
 	return container.InspectResponse{ContainerJSONBase: &container.ContainerJSONBase{ID: d.id, State: &container.State{Running: true, Pid: d.pid}}}, nil
 }
 
-func (d *eventDocker) ContainerWait(ctx context.Context, _ string, _ container.WaitCondition) (<-chan container.WaitResponse, <-chan error) {
+func (d *eventDocker) ContainerWait(ctx context.Context, target string, _ container.WaitCondition) (<-chan container.WaitResponse, <-chan error) {
+	d.mu.Lock()
+	d.waitTargets = append(d.waitTargets, target)
+	d.mu.Unlock()
 	out, errs := make(chan container.WaitResponse, 1), make(chan error, 1)
 	if !d.seen {
 		errs <- errdefs.NotFound(errors.New("no such container"))
@@ -74,9 +78,10 @@ func (d *eventDocker) ContainerWait(ctx context.Context, _ string, _ container.W
 	return out, errs
 }
 
-func (d *eventDocker) ContainerKill(_ context.Context, _ string, signal string) error {
+func (d *eventDocker) ContainerKill(_ context.Context, target string, signal string) error {
 	d.mu.Lock()
 	d.kills = append(d.kills, signal)
+	d.killTargets = append(d.killTargets, target)
 	d.mu.Unlock()
 	if signal == "SIGKILL" {
 		d.halt()
@@ -398,27 +403,41 @@ func TestADockerRunStopWaitsForTheContainersStopEvent(t *testing.T) {
 			t.Fatal("the stop still holds the drains once it is over")
 		}
 	})
-	t.Run("a container keploy never saw", func(t *testing.T) {
+	t.Run("a container keploy never saw fails closed", func(t *testing.T) {
 		d := &eventDocker{seen: false, stop: make(chan struct{})}
 		client := started(t, "sh", "-c", "sleep 1")
+		a := &App{logger: zap.NewNop(), docker: d, container: "wrong-name"}
+		killed, _ := a.stopDockerRunByEvents(client)
+		if !strings.Contains(killed, "could not verify its container") || len(d.kills) != 0 {
+			t.Fatalf("said %q after kills %v; want fail-closed unverified container notice", killed, d.kills)
+		}
+	})
+	t.Run("a container verified by id uses its id for wait and kill", func(t *testing.T) {
+		shortStall(t, 300*time.Millisecond)
+		const cid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		d := &eventDocker{seen: true, id: cid, pid: 0, stop: make(chan struct{})}
+		client := started(t, "sleep", "600")
 		a := &App{logger: zap.NewNop(), docker: d, container: "app"}
 		killed, _ := a.stopDockerRunByEvents(client)
+		if killed == "" || len(d.waitTargets) != 1 || d.waitTargets[0] != cid || len(d.killTargets) != 1 || d.killTargets[0] != cid {
+			t.Fatalf("killed=%q waitTargets=%v killTargets=%v; want verified id %q", killed, d.waitTargets, d.killTargets, cid)
+		}
+	})
+	t.Run("a container verified before stop then removed (--rm)", func(t *testing.T) {
+		d := &eventDocker{seen: false, stop: make(chan struct{})}
+		client := started(t, "sh", "-c", "sleep 1")
+		a := &App{logger: zap.NewNop(), docker: d, container: "app", verifiedContainerID: "deadbeef"}
+		killed, _ := a.stopDockerRunByEvents(client)
 		if killed != "" || len(d.kills) != 0 {
-			t.Fatalf("said %q after kills %v; want the docker client's exit waited for", killed, d.kills)
+			t.Fatalf("said %q after kills %v; want verified --rm container to finish cleanly", killed, d.kills)
 		}
 	})
 }
 
 // Only a stop that says its kills (a set's end, a recording's end) waits on
-// the app's exit event, and only under the switch: with it off, the stop is
-// as it was.
-func TestOnlyASwitchedStopThatSaysItsKillsWaitsOnTheExitEvent(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	if stopsByEvents(true) {
-		t.Fatal("with the switch off, a set's end stop waits on events")
-	}
-	t.Setenv(provenswitch.Env, "1")
+// the app's exit event.
+func TestOnlyAStopThatSaysItsKillsWaitsOnTheExitEvent(t *testing.T) {
 	if !stopsByEvents(true) || stopsByEvents(false) {
-		t.Fatalf("under the switch: a set's end stop by events %v, another %v; want true, false", stopsByEvents(true), stopsByEvents(false))
+		t.Fatalf("a set's end stop by events %v, another %v; want true, false", stopsByEvents(true), stopsByEvents(false))
 	}
 }
