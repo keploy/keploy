@@ -24,12 +24,14 @@ const (
 	// under the per-item byte cap.
 	yamlNodeMemOverhead = 256
 
-	maxTrackedItemAnchors = 4096
+	maxTrackedItemAnchors     = 4096
+	maxTrackedItemAnchorBytes = 4 << 20 // 4 MiB total across tracked item anchor names
 )
 
 type itemAnchorTracker struct {
-	seen     map[string]struct{}
-	overflow bool
+	seen      map[string]struct{}
+	nameBytes int64
+	overflow  bool
 }
 
 func newItemAnchorTracker() *itemAnchorTracker {
@@ -43,8 +45,9 @@ func (t *itemAnchorTracker) record(name string) {
 	if _, ok := t.seen[name]; ok {
 		return
 	}
-	if len(t.seen) < maxTrackedItemAnchors {
+	if len(t.seen) < maxTrackedItemAnchors && t.nameBytes+int64(len(name)) <= maxTrackedItemAnchorBytes {
 		t.seen[name] = struct{}{}
+		t.nameBytes += int64(len(name))
 		return
 	}
 	t.overflow = true
