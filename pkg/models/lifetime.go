@@ -1,7 +1,6 @@
 package models
 
 import (
-	"strings"
 	"sync"
 	"sync/atomic"
 )
