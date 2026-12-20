@@ -2023,7 +2023,7 @@ func (ys *MockYaml) WalkTestSetMocks(ctx context.Context, testSetID string, visi
 	if visit == nil {
 		return nil
 	}
-	_, err := ys.readMockPoolsVisiting(ctx, testSetID, time.Time{}, time.Time{}, nil, nil, poolAllPerTest|poolAllSession, visit)
+	_, err := ys.readMockPoolsVisiting(ctx, testSetID, time.Time{}, time.Time{}, nil, nil, poolAllPerTest|poolAllSession, visit, nil)
 	return err
 }
 
@@ -2229,7 +2229,7 @@ func (r *mockRouter) sessionPools(ctx context.Context, logger *zap.Logger, after
 // The mapping prune drops a mock that is mapped to a specific test this run
 // does not need; Filtered and Unfiltered apply it.
 func (ys *MockYaml) readMockPools(ctx context.Context, testSetID string, afterTime time.Time, beforeTime time.Time, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool, want mockPools) (models.TestSetMocks, error) {
-	return ys.readMockPoolsVisiting(ctx, testSetID, afterTime, beforeTime, mocksThatHaveMappings, mocksWeNeed, want, nil)
+	return ys.readMockPoolsVisiting(ctx, testSetID, afterTime, beforeTime, mocksThatHaveMappings, mocksWeNeed, want, nil, nil)
 }
 
 // readMockPoolsVisiting is readMockPools that, given visit, hands it each mock
@@ -2237,7 +2237,7 @@ func (ys *MockYaml) readMockPools(ctx context.Context, testSetID string, afterTi
 // lists only the documents the decoders skipped. A visiting read logs
 // nothing: what the replay's own read of the file logs is not logged again
 // (WalkTestSetMocks), and a read or decode error is returned to its caller.
-func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string, afterTime time.Time, beforeTime time.Time, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool, want mockPools, visit func(m *models.Mock, perTest, session bool), observe ...func(*models.Mock)) (models.TestSetMocks, error) {
+func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string, afterTime time.Time, beforeTime time.Time, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool, want mockPools, visit func(m *models.Mock, perTest, session bool), observe func(*models.Mock)) (models.TestSetMocks, error) {
 	var out models.TestSetMocks
 	r := &mockRouter{
 		want:                  want,
@@ -2250,9 +2250,7 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 	if visit != nil {
 		want &^= payloadsOnDisk
 	}
-	if len(observe) > 0 {
-		r.observe = observe[0]
-	}
+	r.observe = observe
 	seeWhole := r.observe
 
 	mockFileName := "mocks"
