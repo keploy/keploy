@@ -19,6 +19,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/safeyaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
+	"go.keploy.io/server/v3/pkg/platform/yaml/reportdb/internal/yamlstream"
 	"go.keploy.io/server/v3/pkg/testutil/heapbound"
 	"go.uber.org/zap"
 	yamlLib "gopkg.in/yaml.v3"
@@ -1153,6 +1154,121 @@ func TestBoundedCommentsAnchorsTagsAndNodeCost(t *testing.T) {
 				t.Fatalf("block_base_plus_newlines_run read %d bytes before refusing (cap=%d); baseLen not counted in block breaks", cr.n, blockCap)
 			}
 		})
+		t.Run("oversized_first_token_refused_early", func(t *testing.T) {
+			const firstCap = 64 << 10
+			const bigRun = 512 << 10
+			for _, tc := range []struct {
+				name string
+				doc  string
+			}{
+				{"first_key_space_run", "k" + strings.Repeat(" ", bigRun) + "x: 1\n"},
+				{"root_scalar_long", `"` + strings.Repeat("a", bigRun) + `"` + "\n"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					cr := &countingReader{r: strings.NewReader(tc.doc)}
+					if _, _, err := streamYAMLReport(ctx, cr, firstCap, func(*models.TestResult) error { return nil }); !errors.Is(err, ErrItemTooLarge) {
+						t.Fatalf("%s err = %v, want ErrItemTooLarge", tc.name, err)
+					}
+					if cr.n > firstCap+(64<<10) {
+						t.Fatalf("%s read %d bytes before refusing (cap=%d); initial token was not bounded", tc.name, cr.n, firstCap)
+					}
+				})
+			}
+		})
+		t.Run("block_leading_break_cap", func(t *testing.T) {
+			// Scalar payload equals cap exactly, then the trailing line break
+			// pushes len(s)+len(leading_break) past cap under strip chomping (|-).
+			const blockCap = 4 << 10
+			doc := "|-\n  " + strings.Repeat("a", blockCap) + "\n"
+			cr := &countingReader{r: strings.NewReader(doc)}
+			sp := yamlstream.NewParser(cr)
+			defer sp.Close()
+			sp.SetMaxScalarBytes(blockCap)
+			var gotErr error
+			for {
+				ev, err := sp.NextEvent()
+				if err != nil {
+					gotErr = err
+					break
+				}
+				if ev.Type == yamlstream.StreamEndEvent {
+					break
+				}
+			}
+			if !errors.Is(gotErr, yamlstream.ErrScalarTooLarge) {
+				t.Fatalf("block_leading_break_cap err = %v, want ErrScalarTooLarge", gotErr)
+			}
+			if cr.n > blockCap+(16<<10) {
+				t.Fatalf("block_leading_break_cap read %d bytes (cap=%d)", cr.n, blockCap)
+			}
+		})
+	})
+
+	t.Run("json_head_value_arm_after_leading_spaces", func(t *testing.T) {
+		const capBytes = 4 << 10
+		// 5500 spaces before "k" fits in key budget (4 KiB + 2 KiB chunk = 6 KiB),
+		// then decoding the 2 KiB value crosses 6 KiB from key-start unless armItem
+		// re-arms at the value offset.
+		raw := `{"status":"PASSED",` + strings.Repeat(" ", 5500) + `"k":"` + strings.Repeat("v", 2000) + `","tests":[]}`
+		head, _, err := streamJSONReport(ctx, strings.NewReader(raw), capBytes, func(*models.TestResult) error { return nil })
+		if err != nil {
+			t.Fatalf("json_head_value_arm_after_leading_spaces unexpected err: %v", err)
+		}
+		if head.Status != "PASSED" {
+			t.Fatalf("Status = %q, want PASSED", head.Status)
+		}
+	})
+
+	t.Run("item_anchor_byte_budget_overflow", func(t *testing.T) {
+		// 100 items with 50 KiB anchor names (~5 MiB > 4 MiB byte budget) must
+		// trigger itemAnchorTracker overflow even though count < 4096.
+		pad := strings.Repeat("a", 50<<10)
+		tracker := newItemAnchorTracker()
+		for i := 0; i < 100; i++ {
+			tracker.record(fmt.Sprintf("%s_%03d", pad, i))
+		}
+		if !tracker.overflow {
+			t.Fatalf("100 x 50 KiB anchor names must trip byte-budget overflow")
+		}
+		if tracker.nameBytes > maxTrackedItemAnchorBytes {
+			t.Fatalf("tracker.nameBytes = %d exceeds budget %d", tracker.nameBytes, maxTrackedItemAnchorBytes)
+		}
+		if !tracker.mayHaveSeen("unrecorded-after-overflow") {
+			t.Fatalf("overflow tracker must conservatively report mayHaveSeen=true")
+		}
+
+		var sb strings.Builder
+		sb.WriteString("status: PASSED\ntests:\n")
+		for i := 0; i < 100; i++ {
+			fmt.Fprintf(&sb, "  - test_case_id: &%s_%03d t%d\n    status: PASSED\n", pad, i, i)
+		}
+		fmt.Fprintf(&sb, "  - test_case_id: last\n    name: *%s_099\n", pad)
+		doc := sb.String()
+
+		root := t.TempDir()
+		runDir := filepath.Join(root, "run-0")
+		if err := os.MkdirAll(runDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(runDir, "set-0-report.yaml"), []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rdb := New(zap.NewNop(), root)
+		var got []models.TestResult
+		if _, err := rdb.StreamReport(ctx, "run-0", "set-0", func(tr *models.TestResult) error {
+			got = append(got, *tr)
+			return nil
+		}); err != nil {
+			t.Fatalf("StreamReport with byte-budget anchor overflow fallback err: %v", err)
+		}
+		if len(got) != 101 || got[100].Name != "t99" {
+			t.Fatalf("got len=%d last.Name=%q, want 101 / t99", len(got), got[len(got)-1].Name)
+		}
+
+		if _, _, errNoFB := streamYAMLReport(ctx, strings.NewReader(doc), DefaultMaxItemBytes, func(*models.TestResult) error { return nil }); !errors.Is(errNoFB, errCrossItemAnchor) {
+			t.Fatalf("streamYAMLReport without fallback err = %v, want errCrossItemAnchor", errNoFB)
+		}
 	})
 
 	t.Run("yaml_item_span_only_cap_via_comments", func(t *testing.T) {
@@ -1170,6 +1286,33 @@ func TestBoundedCommentsAnchorsTagsAndNodeCost(t *testing.T) {
 		raw := fmt.Sprintf(`{"k1":"%s","k2":"%s","k3":"%s","tests":[]}`, chunk, chunk, chunk)
 		if _, _, err := streamJSONReport(ctx, strings.NewReader(raw), capBytes, func(*models.TestResult) error { return nil }); !errors.Is(err, ErrItemTooLarge) {
 			t.Fatalf("json head total cap err = %v, want ErrItemTooLarge", err)
+		}
+
+		// Escaped control-char key expands 6x when serialized to headBuf and
+		// must be charged accurately by the precheck.
+		escKey := strings.Repeat(`\u0001`, 700) // raw decoded len=700, escaped JSON len=4202 > 4096
+		escDoc := fmt.Sprintf(`{"%s":"v","tests":[]}`, escKey)
+		if _, _, err := streamJSONReport(ctx, strings.NewReader(escDoc), capBytes, func(*models.TestResult) error { return nil }); !errors.Is(err, ErrItemTooLarge) {
+			t.Fatalf("json escaped head key cap err = %v, want ErrItemTooLarge", err)
+		}
+
+		// Early refusal: a 512 KiB stream of small header keys must be refused
+		// as soon as headBuf reaches capBytes without scanning the whole input.
+		var sb strings.Builder
+		sb.WriteByte('{')
+		for i := 0; i < 4000; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, `"k%04d":"%s"`, i, strings.Repeat("x", 120))
+		}
+		sb.WriteString(`,"tests":[]}`)
+		cr := &countingReader{r: strings.NewReader(sb.String())}
+		if _, _, err := streamJSONReport(ctx, cr, capBytes, func(*models.TestResult) error { return nil }); !errors.Is(err, ErrItemTooLarge) {
+			t.Fatalf("json head early refusal err = %v, want ErrItemTooLarge", err)
+		}
+		if cr.n > capBytes+(32<<10) {
+			t.Fatalf("json head early refusal read %d bytes (cap=%d)", cr.n, capBytes)
 		}
 	})
 

@@ -158,19 +158,24 @@ func streamJSONReport(
 		if dec.InputOffset()-startOff > maxItem {
 			return nil, meta, fmt.Errorf("%w: exceeds %s per-item limit", ErrItemTooLarge, formatByteSize(maxItem))
 		}
-		if int64(headBuf.Len())+int64(len(key))+int64(len(raw))+4 > maxItem {
+		var keyBuf bytes.Buffer
+		writeJSONQuotedString(&keyBuf, key)
+		comma := int64(0)
+		if headEntries > 0 {
+			comma = 1
+		}
+		// Include the separator comma (if any), ':', raw value, and the
+		// closing '}' appended by decodeJSONHeadBuf.
+		if int64(headBuf.Len())+comma+int64(keyBuf.Len())+1+int64(len(raw))+1 > maxItem {
 			return nil, meta, fmt.Errorf("%w: report head exceeds %s limit", ErrItemTooLarge, formatByteSize(maxItem))
 		}
 		if headEntries > 0 {
 			headBuf.WriteByte(',')
 		}
-		writeJSONQuotedString(&headBuf, key)
+		headBuf.Write(keyBuf.Bytes())
 		headBuf.WriteByte(':')
 		headBuf.Write(raw)
 		headEntries++
-		if int64(headBuf.Len()) > maxItem {
-			return nil, meta, fmt.Errorf("%w: report head exceeds %s limit", ErrItemTooLarge, formatByteSize(maxItem))
-		}
 	}
 
 	br.armItem(dec.InputOffset())
