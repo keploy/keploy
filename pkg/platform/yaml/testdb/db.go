@@ -613,6 +613,19 @@ func (ts *TestYaml) ReplaceFiles(ctx context.Context, files []yaml.File) error {
 }
 
 func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*models.TestCase, error) {
+	return ts.GetTestCasesKept(ctx, testSetID, nil)
+}
+
+// GetTestCasesKept is GetTestCases keeping, of each test case, what keep
+// returns for it as it is decoded: a reader that needs a few fields of every
+// case (names and times) holds those, not every recorded request and
+// response at once. keep must leave the fields the cases are ordered by:
+// Kind, Name, and HTTPReq, HTTPResp, GrpcReq and GrpcResp's Timestamp. A nil
+// keep keeps each case whole; a nil result drops the case.
+func (ts *TestYaml) GetTestCasesKept(ctx context.Context, testSetID string, keep func(*models.TestCase) *models.TestCase) ([]*models.TestCase, error) {
+	if keep == nil {
+		keep = func(tc *models.TestCase) *models.TestCase { return tc }
+	}
 	tcs := []*models.TestCase{}
 	TestPath, refs, ok, err := ts.testCaseFiles(testSetID)
 	if err != nil {
@@ -648,7 +661,9 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 				utils.LogError(ts.logger, err, "failed to decode json testcase", zap.String("testcase name", name))
 				return nil, err
 			}
-			tcs = append(tcs, tc)
+			if kept := keep(tc); kept != nil {
+				tcs = append(tcs, kept)
+			}
 			continue
 		}
 
@@ -668,7 +683,9 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 			utils.LogError(ts.logger, err, "failed to decode the testcase")
 			return nil, err
 		}
-		tcs = append(tcs, tc)
+		if kept := keep(tc); kept != nil {
+			tcs = append(tcs, kept)
+		}
 	}
 
 	// Sort test cases by request timestamp, response timestamp, then test name numerically
