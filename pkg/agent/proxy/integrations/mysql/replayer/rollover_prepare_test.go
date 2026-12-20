@@ -174,10 +174,13 @@ func TestARolledOverSetAloneAnswersAPrepareMadeBeforeItsCut(t *testing.T) {
 
 	sets := roller.rolled()
 	setN := sets[1]
-	mocks, err := mockdb.New(logger, dir, "mocks").GetUnFilteredMocks(ctx, setN, time.Time{}, time.Time{}, nil, nil)
+	// Both pools: the PREPARE is a connection mock (session pool), the
+	// EXECUTE a per-test one (#4818 no longer promotes MySQL data mocks).
+	pools, err := mockdb.New(logger, dir, "mocks").GetTestSetMocks(ctx, setN, time.Time{}, time.Time{}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	mocks := append(append([]*models.Mock(nil), pools.Unfiltered...), pools.Filtered...)
 	m, _, err := mapdb.New(logger, dir, "mappings").Get(ctx, setN)
 	if err != nil {
 		t.Fatal(err)
