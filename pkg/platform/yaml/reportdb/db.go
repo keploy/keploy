@@ -23,15 +23,6 @@ import (
 	yamlLib "gopkg.in/yaml.v3"
 )
 
-// reportBytes bounds the size of a test-set report keploy reads back: a
-// regular file past it is refused ("larger than the 512 MiB keploy reads"), as
-// a report that is not a regular file is whatever its size. keploy's writer
-// does not keep this bound -- a report holds every test's bodies, with no cap
-// on how many tests a set has -- so a large enough run can write a report its
-// own reads refuse. The largest report keploy wrote on the development
-// machine is 19 MB.
-const reportBytes = 512 << 20
-
 type TestReport struct {
 	tests  map[string]map[string][]models.TestResult
 	m      sync.Mutex
@@ -43,6 +34,10 @@ type TestReport struct {
 	Path   string
 	Name   string
 	Format yaml.Format
+	// MaxItemBytes optionally overrides the per-item byte cap when streaming a
+	// report from disk. Zero falls back to DefaultMaxItemBytes (128 MiB).
+	// Env var KEPLOY_REPORT_MAX_ITEM_BYTES takes precedence when set.
+	MaxItemBytes int64
 }
 
 func New(logger *zap.Logger, reportPath string) *TestReport {
@@ -125,36 +120,34 @@ func (fe *TestReport) GetTestCaseResults(_ context.Context, testRunID string, te
 	return testSetResults, nil
 }
 
+// GetReport reads a test-set report from disk by streaming it item-by-item,
+// with no 512 MiB whole-file size cap. Regular-file, recording-containment,
+// size-stability, and per-item bounds are still enforced.
 func (fe *TestReport) GetReport(ctx context.Context, testRunID string, testSetID string) (*models.TestReport, error) {
-	return fe.readReport(ctx, testRunID, testSetID, reportBytes)
+	return fe.readReport(ctx, testRunID, testSetID, 0)
 }
 
-// readReport is GetReport, reading a report of at most limit bytes.
+// readReport is GetReport, optionally bounded to at most limit bytes when
+// limit > 0. When limit <= 0, the report is streamed item-by-item with no
+// whole-file size cap.
 func (fe *TestReport) readReport(ctx context.Context, testRunID string, testSetID string, limit int64) (*models.TestReport, error) {
-	path := filepath.Join(fe.Path, testRunID)
-	reportName := testSetID + "-report"
-	// Auto-detect the report format — `keploy report` keeps working for
-	// reports written by a differently-configured prior run. The report is a
-	// file of the repository keploy runs in, so it is read as a regular file
-	// of at most limit bytes: a cloned repo could otherwise point it at
-	// /dev/zero or a FIFO.
-	data, detected, err := yaml.ReadRecordingFileAnyBounded(ctx, fe.recording(), path, reportName, fe.Format, limit)
+	var tests []models.TestResult
+	head, meta, err := fe.streamReportWithLimit(ctx, testRunID, testSetID, limit, fe.effectiveMaxItemBytes(), func(tc *models.TestResult) error {
+		tests = append(tests, *tc)
+		return nil
+	})
 	if err != nil {
-		utils.LogError(fe.Logger, err, "failed to read the test-set report", zap.String("reportName", reportName), zap.String("session", filepath.Base(path)))
-		return nil, err
+		if head == nil {
+			return nil, err
+		}
+		return head, err
 	}
-
-	var doc models.TestReport
-	if detected == yaml.FormatJSON {
-		err = yaml.UnmarshalGeneric(yaml.FormatJSON, data, &doc)
-	} else {
-		decoder := yamlLib.NewDecoder(bytes.NewReader(data))
-		err = decoder.Decode(&doc)
+	if len(tests) > 0 {
+		head.Tests = tests
+	} else if meta.nonNilEmpty {
+		head.Tests = []models.TestResult{}
 	}
-	if err != nil {
-		return &models.TestReport{}, fmt.Errorf("%s failed to decode the report file. error: %w", utils.Emoji, err)
-	}
-	return &doc, nil
+	return head, nil
 }
 
 func (fe *TestReport) InsertReport(ctx context.Context, testRunID string, testSetID string, testReport *models.TestReport) error {

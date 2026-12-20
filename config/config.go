@@ -744,6 +744,10 @@ type Report struct {
 	// invalid value passed on --format IS an error — the user asked for
 	// something keploy cannot produce.
 	Format string `json:"format" yaml:"format" mapstructure:"format"`
+	// MaxItemBytes caps a single streamed test-result item read from a report
+	// file in bytes. Zero falls through to the built-in default (128 MiB).
+	// Env var KEPLOY_REPORT_MAX_ITEM_BYTES overrides this value when set.
+	MaxItemBytes int64 `json:"maxItemBytes" yaml:"maxItemBytes" mapstructure:"maxItemBytes"`
 }
 
 type Globalnoise struct {

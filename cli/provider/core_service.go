@@ -230,6 +230,7 @@ func GetCommonServices(ctx context.Context, c *config.Config, logger *zap.Logger
 	mapDB := mapdb.NewWithFormat(logger, c.Path, "", format)
 	openAPIdb := openapidb.New(logger, filepath.Join(c.Path, "schema"))
 	reportDB := reportdb.NewWithFormat(logger, c.Path+"/reports", format)
+	reportDB.MaxItemBytes = c.Report.MaxItemBytes
 	testSetDb := testset.NewWithFormat[*models.TestSet](logger, c.Path, format)
 	storage := storage.New(c.APIServerURL, logger)
 	return &CommonInternalService{
