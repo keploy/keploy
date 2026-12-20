@@ -16,6 +16,10 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
+// filteredBinaryMatchThreshold is the Jaccard shingle similarity floor used
+// by findBinaryMatch for filtered (per-test) generic mocks.
+const filteredBinaryMatchThreshold = 0.9
+
 // fuzzyMatch performs a fuzzy matching algorithm to find the best matching mock for the given request.
 // It takes a context, a request buffer, and a mock database as input parameters.
 // The function iterates over the mocks in the database and applies the fuzzy matching algorithm to find the best match.
@@ -73,7 +77,7 @@ func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockD
 			index := findExactMatch(filteredMocks, reqBuff, exact)
 
 			if index == -1 && !exact {
-				index = findBinaryMatch(filteredMocks, reqBuff, 0.9)
+				index = findBinaryMatch(filteredMocks, reqBuff, filteredBinaryMatchThreshold)
 			}
 
 			// Concurrency note for both branches below: see HTTP's
