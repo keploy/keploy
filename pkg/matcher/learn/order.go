@@ -894,7 +894,10 @@ func stdGroups(rec, live string) bool {
 // R and round F's whole in F (a client_id of base64url parts whose '-' and '_'
 // fall elsewhere in each run, or a UUID of any version whose coinciding hex
 // group would otherwise stay literal or whose time-ordered instant span would
-// hit cannot-check). Word by word replay could never write it back; whole, it
+// hit cannot-check). A leaf of a longer text that names its place holds a
+// UUID whole inside it (holdsUUID) at a token or uuid step, as the field's
+// own leaf does; the bind address names that step, so all 36 bytes are bound,
+// the coinciding group too. Word by word replay could never write it back; whole, it
 // is that leaf's value in each run, bound at the earliest such leaf of the
 // call's scope placed before it, as a word one place shows in both runs is
 // (wordBy). Any non-UUID text that holds an instant is left to the instant's
@@ -914,7 +917,7 @@ func (dc *decider) wholeCopy(path string, bare variables.Address, rec, live stri
 	}
 	var src []evPlace
 	for _, p := range dc.ps {
-		if p.state == stateBefore && (dc.allScope || !p.otherTest) && p.rec == rec && p.live == live {
+		if p.state == stateBefore && (dc.allScope || !p.otherTest) && (p.rec == rec && p.live == live || p.leaf.Path != "" && holdsUUID(p.rec, p.live, rec, live)) {
 			src = append(src, p)
 		}
 	}
@@ -922,6 +925,19 @@ func (dc *decider) wholeCopy(path string, bare variables.Address, rec, live stri
 		return Decision{}, false
 	}
 	return dc.bound(path, bare, -1, changedInstant{r: rec, l: live, rec: rec}, src, ", the earliest place before the call that holds it whole in both runs"), true
+}
+
+// holdsUUID reports whether rec and live, two runs of a longer text, hold v
+// and f whole at one step, as fromAt reads them there: a token of either cut
+// (tokenStepAt: a URL's path, a key after "Bearer "), or a UUID (uuidStepAt: a
+// UUID glued to hyphenated text no token cut holds alone). v and f are the
+// UUID's text in each run.
+func holdsUUID(rec, live, v, f string) bool {
+	if _, ok := tokenStepAt(rec, live, v, f); ok {
+		return true
+	}
+	_, ok := uuidStepAt(rec, live, v, f)
+	return ok
 }
 
 // wholeCopyUUID reports whether rec and live are both UUIDs (uuidForm, any
@@ -4231,6 +4247,12 @@ func (dc *decider) fromAt(p evPlace, v, f string) variables.Address {
 	}
 	if byToken {
 		a.Steps, a.Word = append(slices.Clip(a.Steps), steps...), -1
+		return a
+	}
+	if uuid, ok := uuidStepAt(rec, live, v, f); ok {
+		// A UUID glued inside a longer text ("ci-api-<uuid>-<hash>"): read
+		// whole at its uuid step, all 36 bytes, whatever groups coincide.
+		a.Steps, a.Word = append(slices.Clip(a.Steps), uuid...), -1
 		return a
 	}
 	if !dc.isClient(p.mock) {
