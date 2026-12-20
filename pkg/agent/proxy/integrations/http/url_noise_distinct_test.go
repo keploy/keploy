@@ -59,11 +59,11 @@ func TestTwoWholePathEntriesDoNotCollapseRoutes(t *testing.T) {
 	}
 	proven = true
 	setProven(t, proven)
-	h := newHTTP()
-	one := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+	h = newHTTP()
+	one = &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
 		recordedAs(t, h, "mock-user-1", 1, getTarget("/users/1"), jsonAnswer(200, `{"user":1}`), nil),
 	}}
-	got := serveReportedWith(t, h, one, models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": corpusNoise}}, getTarget("/v1.2/files/b"))
+	got = serveReportedWith(t, h, one, models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": corpusNoise}}, getTarget("/v1.2/files/b"))
 	if got.status == 200 {
 		t.Errorf("proven=%v: corpus pair answered GET /v1.2/files/b with GET /users/1 (%d %q)", proven, got.status, got.body)
 	}
