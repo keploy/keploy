@@ -428,7 +428,7 @@ func TestTheServersStartLineNamesTheAgentProcessUnderTheSwitch(t *testing.T) {
 		// start, finds the port taken and gives up at once, failing no
 		// start (the context ended it).
 		holder, port, _ := grabPort(t)
-		defer holder.Close()
+		defer func() { _ = holder.Close() }()
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		core, logs := observer.New(zap.InfoLevel)

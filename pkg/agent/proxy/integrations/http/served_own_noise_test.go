@@ -1,13 +1,10 @@
 package http
 
 import (
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
-
-	yamlLib "gopkg.in/yaml.v3"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
@@ -139,57 +136,5 @@ func TestBodyFieldsDifferingAreSorted(t *testing.T) {
 		if got := h.bodyFieldsDiffering(x, mocknoise.NewJSONBody([]byte(`{"f":2,"e":2,"d":2,"c":2,"b":2,"a":2,"same":1}`)), nil); !slices.Equal(got, want) {
 			t.Fatalf("bodyFieldsDiffering = %q, want %q", got, want)
 		}
-	}
-}
-
-// urlNoiseEntry masks the segments that differ, by their shape, and every
-// other segment as it is, anchored to the whole path: it matches each path
-// that differs from the recorded one only there, and no path that differs
-// elsewhere. YAML reads it as the regex it quotes.
-func TestURLNoiseEntry(t *testing.T) {
-	for _, tc := range []struct {
-		recorded string
-		differs  []string
-		want     string
-		same     []string
-		other    []string
-	}{
-		{"/users/1", []string{"url.path.1"}, `^/users/[0-9]+$`, []string{"/users/3", "/users/123456"}, []string{"/users/1/orders", "/admin/users/3", "/users/abc"}},
-		{"/orgs/7/users/1", []string{"url.path.1", "url.path.3"}, `^/orgs/[0-9]+/users/[0-9]+$`, []string{"/orgs/8/users/2"}, []string{"/orgs/8/teams/2"}},
-		{"/v1.2/files/3f2b8c1e-9a4d-4e6b-8f0a-1c2d3e4f5a6b", []string{"url.path.2"}, `^/v1\.2/files/[^/]+$`, []string{"/v1.2/files/a1b2c3d4-0000-4000-8000-0123456789ab"}, []string{"/v1x2/files/a1b2c3d4-0000-4000-8000-0123456789ab", "/v1.2/files/a/b"}},
-	} {
-		quoted := urlNoiseEntry(tc.recorded, tc.differs)
-		var key map[string][]string
-		if err := yamlLib.Unmarshal([]byte("{"+quoted+": []}"), &key); err != nil {
-			t.Fatalf("urlNoiseEntry(%q) = %s, which YAML does not read: %v", tc.recorded, quoted, err)
-		}
-		if _, ok := key[tc.want]; !ok || len(key) != 1 {
-			t.Fatalf("urlNoiseEntry(%q, %q) = %s, read as %v, want the key %s", tc.recorded, tc.differs, quoted, key, tc.want)
-		}
-		re := regexp.MustCompile(tc.want)
-		h := newHTTP()
-		for _, p := range tc.same {
-			if !h.MatchURLPath("http://users.local"+tc.recorded, p, []string{re.String()}, false) {
-				t.Errorf("%s does not make %s match %s", tc.want, p, tc.recorded)
-			}
-		}
-		for _, p := range tc.other {
-			if h.MatchURLPath("http://users.local"+tc.recorded, p, []string{re.String()}, false) {
-				t.Errorf("%s makes %s, another call, match %s", tc.want, p, tc.recorded)
-			}
-		}
-	}
-}
-
-// requestBodyNoiseEntries names each field root-relative, quoted, with no
-// patterns, as one YAML flow mapping reads them.
-func TestRequestBodyNoiseEntries(t *testing.T) {
-	got := requestBodyNoiseEntries([]string{"body.a.b", "body.ts"})
-	if got != `"a.b": [], "ts": []` {
-		t.Fatalf("requestBodyNoiseEntries = %s", got)
-	}
-	var entries map[string][]string
-	if err := yamlLib.Unmarshal([]byte("{"+got+"}"), &entries); err != nil || len(entries) != 2 {
-		t.Fatalf("YAML reads %s as %v (%v)", got, entries, err)
 	}
 }

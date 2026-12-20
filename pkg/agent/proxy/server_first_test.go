@@ -230,7 +230,7 @@ func TestAServerFirstRelayServesEveryWayAConnectionGoes(t *testing.T) {
 			t.Fatalf("the server got %q", got)
 		}
 		_ = app.Close()
-		awaitEvent(t, done, "the handling ending")
+		_ = awaitEvent(t, done, "the handling ending")
 		if n := conns.Load() - before; n != 1 {
 			t.Fatalf("the destination got %d connections; want the held one alone", n)
 		}
@@ -318,7 +318,7 @@ func TestAServerFirstRelayServesEveryWayAConnectionGoes(t *testing.T) {
 			t.Fatalf("the client-first destination's answer %q, %v; want it dispatched as before", got, err)
 		}
 		_ = app.Close()
-		awaitEvent(t, done, "the handling ending")
+		_ = awaitEvent(t, done, "the handling ending")
 		var verdicts []any
 		for _, e := range logs.FilterMessage("mysql probe result").All()[before:] {
 			verdicts = append(verdicts, e.ContextMap()["reason"])
@@ -480,7 +480,7 @@ func TestARefusalAtAcceptIsRelayedAndTeachesThePortNothing(t *testing.T) {
 			t.Fatalf("after the refusal the application got %q, %v; want the close", rest, err)
 		}
 		_ = app.Close()
-		awaitEvent(t, done, "the handling ending")
+		_ = awaitEvent(t, done, "the handling ending")
 		if p.mysqlPorts.IsKnownNotMysql(port) {
 			t.Fatal("a refusal taught the port it is not MySQL")
 		}
@@ -626,7 +626,7 @@ func TestAMarkedDestinationThatIsAnotherServiceNowIsDispatchedAsOnMain(t *testin
 			t.Fatalf("the client-first service's answer %q, %v", got, err)
 		}
 		_ = app.Close()
-		awaitEvent(t, done, "the handling ending")
+		_ = awaitEvent(t, done, "the handling ending")
 		if n := logs.FilterMessage("keploy cannot record " + addr + notRecorded).Len(); n != 1 {
 			t.Fatalf("said %d times it cannot record %s; the client-first service must not be said so", n, addr)
 		}
