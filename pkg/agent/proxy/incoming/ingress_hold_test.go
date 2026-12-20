@@ -937,3 +937,52 @@ func TestAppListenPortIsTheHeldMoveBeforeTheForwarderListens(t *testing.T) {
 		t.Fatalf("forwarded, the bind event without the new port: got %d, %v; want the hold's 41000", port, ok)
 	}
 }
+
+// A call is resolved to a moved port only while keploy's ingress actually
+// serves the original one. Before the bind event is read, or while the
+// forwarder starts, the hold may know the move, but keploy holds nothing yet;
+// once a forwarder yielded the port to another listener, keploy does not hold
+// it any more, and a call to it is that listener's, as without keploy.
+func TestRelocatedPortAnswersOnlyWhileKeployHoldsThePort(t *testing.T) {
+	hook := gatedIngressHook{entered: make(chan uint16, 1), release: make(chan struct{})}
+	pm := &IngressProxyManager{logger: zap.NewNop(), active: make(map[uint16]proxyStop), ingressHook: hook,
+		portHolder: &fakePortHolder{held: true, moved: map[uint16]uint16{8096: 45629}}}
+
+	if port, ok := pm.RelocatedPort(8096); ok {
+		t.Fatalf("before its bind event is read: got %d; want no answer, keploy serves nothing there yet", port)
+	}
+
+	started := make(chan struct{})
+	go func() {
+		defer close(started)
+		pm.StartIngressProxy(context.Background(), 8096, 45629)
+	}()
+	if orig := <-hook.entered; orig != 8096 {
+		t.Fatalf("the forwarder started for %d, want 8096", orig)
+	}
+	if port, ok := pm.RelocatedPort(8096); ok {
+		t.Fatalf("while its forwarder starts: got %d; want no answer until it listens", port)
+	}
+
+	close(hook.release)
+	<-started
+	if port, ok := pm.RelocatedPort(8096); !ok || port != 45629 {
+		t.Fatalf("forwarded: got %d, %v; want the moved bind 45629", port, ok)
+	}
+
+	// The recording ends (or the forwarder yielded the port): the original is
+	// no longer keploy's, so nothing is resolved.
+	pm.StopAll()
+	if port, ok := pm.RelocatedPort(8096); ok {
+		t.Fatalf("after the hold ended: got %d; want no answer", port)
+	}
+
+	// While the hooks steer, the application keeps its port: there is no move
+	// to resolve to.
+	steering := &IngressProxyManager{logger: zap.NewNop(), active: make(map[uint16]proxyStop),
+		portHolder: &fakePortHolder{held: true, steers: true, moved: map[uint16]uint16{8096: 45629}}}
+	steering.StartIngressProxy(context.Background(), 8096, 45629)
+	if port, ok := steering.RelocatedPort(8096); ok {
+		t.Fatalf("steering: got %d; want no answer, the application keeps its port", port)
+	}
+}

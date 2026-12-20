@@ -239,6 +239,13 @@ type Proxy struct {
 	// Docker host's names in /etc/hosts (tests).
 	readDockerHostNames func() map[netip.Addr]string
 
+	// relocatedPort, when set (SetRelocatedPort), says where keploy's ingress
+	// moved a port the application bound: the port its listener was moved to
+	// while keploy's forwarder holds the original. A dial the proxy makes for
+	// the application to a loopback address on such a port goes there
+	// (util.WithRelocatedPorts), not to keploy's own ingress forwarder.
+	relocatedPort func(uint16) (uint16, bool)
+
 	// missWindow is the run's misses window: a test worker's is its own
 	// (instanceServing.misses).
 	missWindow
@@ -3405,6 +3412,10 @@ func (h *connHosts) inError(err error) error {
 // serveConnection is handleConnection, noting in hosts each host name the
 // connection names, and its session.
 func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *connHosts) error {
+	// Where the application's bound ports were moved, for every dial this
+	// connection makes for it: a call to a same-pod sidecar (or to itself)
+	// reaches the real listener, not keploy's ingress forwarder on its port.
+	ctx = p.withRelocatedPorts(ctx)
 	// tracked is the connection as the accept kept it (inflight.go:
 	// keepsConnections): srcConn is wrapped again below (a peek's reader, a
 	// prefix, TLS), and what a test's end reads of it goes to this one.
@@ -4491,13 +4502,28 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		// matches by its Host and path, or a connection keploy cannot
 		// decide (bypassRulesUndecided).
 		scopedRules := len(outgoingOpts.Rules) > 0
+		// mtlsUnprepared: the application presented a client certificate but
+		// keploy has no private key to present it with, so the destination
+		// decides the call.
+		mtlsUnprepared := false
 		if isMTLS && (rule.Mode != models.MODE_TEST || scopedRules) && clientPeerCert != nil {
-			err = p.applyMTLSClientCert(cfg, clientPeerCert, outgoingOpts.TLSPrivateKey)
-			if err != nil && rule.Mode != models.MODE_TEST {
-				return err
-			}
-			if err != nil {
-				logger.Debug("no client certificate for a call a bypassRule may pass through", zap.Error(err))
+			if cerr := p.applyMTLSClientCert(cfg, clientPeerCert, outgoingOpts.TLSPrivateKey); cerr != nil {
+				mtlsUnprepared = true
+				if rule.Mode != models.MODE_TEST {
+					// The application's private key never leaves it, so
+					// keploy cannot prove it holds the certificate the
+					// application sent. The call is still attempted: a
+					// destination that requests a client certificate but
+					// does not require one answers it, and one that
+					// requires it refuses with its own TLS alert, which is
+					// a diagnosable answer. Killing the connection here
+					// gave the application a bare EOF (issue #4592).
+					logger.Warn("keploy cannot present the application's mTLS client certificate to the destination: it has no private key for it, so a destination that REQUIRES one refuses this call; the call is attempted without it",
+						zap.String("server address", dstAddr), zap.Error(cerr),
+						zap.String("next_step", "set record.tlsPrivateKeyPath (--tls-private-key-path) to the key of the client certificate if the destination requires mTLS; a call whose handshake fails is not recorded"))
+				} else {
+					logger.Debug("no client certificate for a call a bypassRule may pass through", zap.Error(cerr))
+				}
 			}
 		}
 
@@ -4572,7 +4598,11 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 					probeDial(p.logger, "synchronous-tls", clientConnID, addrLog, time.Since(dialStart).Nanoseconds(), zap.Error(err))
 				}
 				if err != nil {
-					utils.LogError(logger, err, "failed to dial the conn to destination server", zap.Uint32("proxy port", p.Port), zap.String("server address", addrLog), zap.String("next_step", util.NextStepDialDestination))
+					nextStep := util.NextStepDialDestination
+					if mtlsUnprepared {
+						nextStep = "the destination asked for a client certificate and keploy had no private key to present one: set record.tlsPrivateKeyPath (--tls-private-key-path) to the key of the client certificate, or use a destination that does not require mTLS"
+					}
+					utils.LogError(logger, err, "failed to dial the conn to destination server", zap.Uint32("proxy port", p.Port), zap.String("server address", addrLog), zap.String("next_step", nextStep))
 					return err
 				}
 
@@ -5066,23 +5096,27 @@ func (p *Proxy) StopProxyServer(ctx context.Context) {
 	}
 }
 
+// applyMTLSClientCert puts the application's client certificate, with the
+// operator's private key, on cfg: what the proxy presents to a destination that
+// asks for one while it MITMs the application's TLS. The application's private
+// key never leaves it, so without a configured key the certificate cannot be
+// presented: the returned error says so, and the caller decides whether the
+// destination may still answer the call (a server that requests a client
+// certificate but does not require one does). It logs nothing itself: one
+// event gets one line, at the caller, which knows the destination.
 func (p *Proxy) applyMTLSClientCert(cfg *tls.Config, clientPeerCert *x509.Certificate, tlsPrivateKey string) error {
 	if cfg == nil || clientPeerCert == nil {
 		return nil
 	}
 
 	if tlsPrivateKey == "" {
-		err := errors.New("failed to read private key from outgoing options")
-		utils.LogError(p.logger, err, "failed to apply mTLS client cert")
-		return err
+		return errors.New("no private key is configured for the application's client certificate (record.tlsPrivateKeyPath / --tls-private-key-path)")
 	}
 
 	keyBytes := []byte(tlsPrivateKey)
 	block, _ := pem.Decode(keyBytes)
 	if block == nil {
-		err := errors.New("failed to decode PEM block containing private key")
-		utils.LogError(p.logger, err, "failed to apply mTLS client cert")
-		return err
+		return errors.New("the configured private key is not a PEM block")
 	}
 
 	var privKey any
@@ -5095,9 +5129,7 @@ func (p *Proxy) applyMTLSClientCert(cfg *tls.Config, clientPeerCert *x509.Certif
 	}
 
 	if privKey == nil {
-		err := errors.New("failed to parse private key from PEM")
-		utils.LogError(p.logger, err, "failed to apply mTLS client cert")
-		return err
+		return errors.New("the configured private key is not a PKCS#1, PKCS#8 or EC private key")
 	}
 
 	cfg.Certificates = []tls.Certificate{{
