@@ -103,9 +103,6 @@ func TestURLNoisePlaceholdersAreDistinctAndNeverClassAsIDs(t *testing.T) {
 			t.Fatalf("placeholder collision between %d and %d: %q", prev, i, p)
 		}
 		seen[p] = i
-		if cls := queryValueTypeClass(p); cls != "" {
-			t.Fatalf("index %d placeholder %q classified as query class %q, want \"\"", i, p, cls)
-		}
 		if cls := urlSegmentTypeClass(p); cls != "" {
 			t.Fatalf("index %d placeholder %q classified as path class %q, want \"\"", i, p, cls)
 		}

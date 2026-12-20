@@ -96,7 +96,7 @@ func TestRunTestSetComparesAStreamTestCarriedAsJSONByItsBody(t *testing.T) {
 			if pass := got.Status == models.TestStatusPassed; pass != wantPass {
 				t.Errorf("status %s; want passed=%v (result body %q)", got.Status, wantPass, got.Res.Body)
 			}
-			if !(wantPass && c.passesSwitchOff) && !strings.Contains(got.Res.Body, c.wantBody) {
+			if (!wantPass || !c.passesSwitchOff) && !strings.Contains(got.Res.Body, c.wantBody) {
 				t.Errorf("result body %q; want it to hold %q", got.Res.Body, c.wantBody)
 			}
 			if unread := read.Load() == 0; c.wantUnread && !unread {

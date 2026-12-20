@@ -2276,41 +2276,6 @@ func (h *HTTP) headersContainKeysWithAbsentCtx(ctx context.Context, expected map
 	return true, excusals
 }
 
-// queryValueTypeClass classifies a query-param VALUE into the dynamic
-// type-class it belongs to ("digits" / "uuid" / "hex" / "token"), or "" when it
-// is not machine-generated enough to treat as dynamic. It mirrors the path
-// classifier urlSegmentTypeClass but is deliberately STRICTER about bare
-// integers: in a path, position gives a number its meaning (/users/55 is
-// unmistakably an id), whereas a bare small integer in a query is overwhelmingly
-// a page / limit / offset / count, and collapsing ?page=2 onto ?page=3 would
-// re-open the very "wrong recorded response" bug this gate exists to close. So a
-// digit run counts as dynamic ("digits") only when it is LONG (epoch
-// seconds/millis, snowflake ids and the like); a short one is static ("").
-//
-// The class is what makes the auto-dynamic query relaxation TYPE-AWARE: a
-// differing value is tolerated only when both sides share the same class, so a
-// rotating ?id=<uuid> no longer collapses onto a numeric ?id=<10-digit> (a
-// different value space, hence a different resource).
-const minDynamicQueryDigits = 10
-
-func queryValueTypeClass(s string) string {
-	if reSegAllDigits.MatchString(s) {
-		if len(s) >= minDynamicQueryDigits {
-			return "digits"
-		}
-		return "" // short bare integer: page / limit / offset — never dynamic
-	}
-	return urlSegmentTypeClass(s)
-}
-
-// looksDynamicQueryValue reports whether a query-param VALUE looks like a
-// machine-generated token that legitimately varies between record and replay.
-// It is the boolean view of queryValueTypeClass and stays byte-for-byte
-// equivalent to "class != \"\"".
-func looksDynamicQueryValue(s string) bool {
-	return queryValueTypeClass(s) != ""
-}
-
 // maskAndSort applies url noise to every member and sorts the result, so two
 // value sets can be compared order-independently.
 func maskAndSort(vals []string, noiseRes []*regexp.Regexp) []string {

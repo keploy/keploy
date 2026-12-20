@@ -7,39 +7,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestQueryValueTypeClass pins the query-value classifier behind type-aware
-// auto-dynamic query matching, and confirms looksDynamicQueryValue stays
-// byte-for-byte equivalent to "class != \"\"". The key query-specific rule is
-// that a SHORT bare integer (page / limit / offset) is never dynamic.
-func TestQueryValueTypeClass(t *testing.T) {
-	cases := []struct {
-		in    string
-		class string
-	}{
-		{"2", ""},                   // page number
-		{"7", ""},                   // short id
-		{"50", ""},                  // limit
-		{"123456789", ""},           // 9 digits, below the long-run threshold
-		{"1234567890", "digits"},    // 10 digits = long run (epoch/snowflake)
-		{"1712345678901", "digits"}, // epoch millis
-		{"3f2504e0-4f89-11d3-9a0c-0305e82c3301", "uuid"},
-		{"9f86d081884c7d65", "hex"},         // 16 hex chars
-		{"amit1781794443438", "token"},      // >=16 mixed letters+digits, not all-hex
-		{"507f1f77bcf86cd799439011", "hex"}, // mongo ObjectId (24 hex)
-		{"active", ""},                      // word value
-		{"prod", ""},                        // short slug
-		{"", ""},
-	}
-	for _, c := range cases {
-		if got := queryValueTypeClass(c.in); got != c.class {
-			t.Errorf("queryValueTypeClass(%q) = %q, want %q", c.in, got, c.class)
-		}
-		if gotBool, wantBool := looksDynamicQueryValue(c.in), c.class != ""; gotBool != wantBool {
-			t.Errorf("looksDynamicQueryValue(%q) = %v, inconsistent with class %q", c.in, gotBool, c.class)
-		}
-	}
-}
-
 // TestQueryParamsMatch_AutoDynamicTypeAware pins the type-aware tightening of the
 // zero-config dynamic-query fallback: a differing value is relaxed only when both
 // sides share the SAME dynamic type-class. Same-class drift still matches (the
