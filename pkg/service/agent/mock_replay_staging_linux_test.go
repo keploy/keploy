@@ -299,9 +299,8 @@ func TestMockReplayHoldsAsMuchWithTheStrictWindowOff(t *testing.T) {
 	t.Run("config", func(t *testing.T) {
 		replaysOneTestsRecordingsAtATime(t, false)
 	})
-	// Only keploy mock replay's agent under the switch keeps the store with
-	// the strict window off: keploy test's lax filter reads every per-test
-	// mock for each test, and with the switch off the agent is main's.
+	// Under unconditional proven mode every agent keeps the on-disk per-test
+	// mock store regardless of StrictMockWindow, MockMode, or Mode.
 	t.Run("only mock replay's agent", func(t *testing.T) {
 		for _, c := range []struct {
 			name     string
@@ -310,8 +309,8 @@ func TestMockReplayHoldsAsMuchWithTheStrictWindowOff(t *testing.T) {
 			wantDisk bool
 		}{
 			{"mock replay", true, models.MODE_TEST, true},
-			{"keploy test", false, models.MODE_TEST, false},
-			{"mock record", true, models.MODE_RECORD, false},
+			{"keploy test", false, models.MODE_TEST, true},
+			{"mock record", true, models.MODE_RECORD, true},
 		} {
 			t.Run(c.name, func(t *testing.T) {
 				a := strictAgent(false)
