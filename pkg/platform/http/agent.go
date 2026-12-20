@@ -5896,6 +5896,9 @@ func (a *AgentClient) NotifyGracefulShutdown(ctx context.Context) error {
 		a.logger.Debug("failed to create graceful shutdown request", zap.Error(err))
 		return err
 	}
+	if models.IsRecordHandoff(ctx) {
+		req.Header.Set(models.RecordHandoffHeader, "true")
+	}
 
 	resp, err := doAgent(&a.client, req)
 	if err != nil {
