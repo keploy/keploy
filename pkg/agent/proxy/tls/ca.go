@@ -1645,8 +1645,30 @@ func removeJavaAlias(ctx context.Context, logger *zap.Logger, keytool, cacerts, 
 	logger.Debug("deleted this run's CA from a JDK keystore", zap.String("alias", alias), zap.String("cacerts", cacerts))
 }
 
-// generateTrustStore creates a JKS file from every CERTIFICATE PEM block
-// found in certPath, using pure Go (no 'keytool' dependency).
+// looksLikeCertificate reports whether der is structurally an X.509 certificate
+// — a SEQUENCE of { tbsCertificate, signatureAlgorithm, signatureValue } — using
+// only the shape, not Go's strict field validation (which is what rejected the
+// certificate in the first place, e.g. a negative serial number inside the TBS).
+func looksLikeCertificate(der []byte) bool {
+	var shape struct {
+		TBS      asn1.RawValue
+		SigAlg   asn1.RawValue
+		SigValue asn1.BitString
+	}
+	rest, err := asn1.Unmarshal(der, &shape)
+	return err == nil && len(rest) == 0
+}
+
+// trustStoreStageHook, when non-nil in tests, runs synchronously at each
+// staging step of generateTrustStore ("created", "stored", "chmod", "renamed")
+// so tests can inspect exact on-disk file modes without goroutine races.
+var trustStoreStageHook func(stage, path string)
+
+// generateTrustStore builds a JKS from every CERTIFICATE PEM block in certPath,
+// using pure Go (no 'keytool' dependency). keployDER is the DER of this run's
+// MITM CA, used to give it the stable "keploy-root" alias; a nil keployDER just
+// means every entry gets the generic "system-<sha>" alias (degraded naming,
+// still correct).
 //
 // The input file MAY contain multiple concatenated PEM blocks — e.g. the
 // merged system-CA-bundle + Keploy MITM CA that setupSharedVolume writes
@@ -1675,29 +1697,6 @@ func removeJavaAlias(ctx context.Context, logger *zap.Logger, keytool, cacerts, 
 // the trailing unparsed bytes is likewise treated as a fatal error
 // (otherwise pem.Decode's nil-on-malformed return would let the last
 // certificate in a corrupted bundle disappear from the JKS silently).
-// looksLikeCertificate reports whether der is structurally an X.509 certificate
-// — a SEQUENCE of { tbsCertificate, signatureAlgorithm, signatureValue } — using
-// only the shape, not Go's strict field validation (which is what rejected the
-// certificate in the first place, e.g. a negative serial number inside the TBS).
-func looksLikeCertificate(der []byte) bool {
-	var shape struct {
-		TBS      asn1.RawValue
-		SigAlg   asn1.RawValue
-		SigValue asn1.BitString
-	}
-	rest, err := asn1.Unmarshal(der, &shape)
-	return err == nil && len(rest) == 0
-}
-
-// generateTrustStore builds a JKS from every CERTIFICATE in certPath. keployDER
-// is the DER of this run's MITM CA, used to give it the stable "keploy-root"
-// alias; a nil keployDER just means every entry gets the generic "system-<sha>"
-// alias (degraded naming, still correct).
-// trustStoreStageHook, when non-nil in tests, runs synchronously at each
-// staging step of generateTrustStore ("created", "stored", "chmod", "renamed")
-// so tests can inspect exact on-disk file modes without goroutine races.
-var trustStoreStageHook func(stage, path string)
-
 func generateTrustStore(certPath, jksPath string, keployDER []byte) error {
 	pemBytes, err := os.ReadFile(certPath)
 	if err != nil {
