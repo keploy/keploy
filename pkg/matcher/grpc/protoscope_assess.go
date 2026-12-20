@@ -1176,3 +1176,21 @@ func sortedKeys(set map[string]bool) []string {
 	sort.Strings(out)
 	return out
 }
+
+// nestedMessage is the inside of a block's braces when they hold a message,
+// not a string (protoscope writes a string as quoted pieces in braces).
+func nestedMessage(block string) (string, bool) {
+	open := indexFirstOpenBrace(block)
+	if open < 0 {
+		return "", false
+	}
+	closeIdx := findMatchingCloseBrace(block, open)
+	if closeIdx <= open {
+		return "", false
+	}
+	inner := block[open+1 : closeIdx]
+	if _, isString := joinQuotedPieces(strings.TrimSpace(inner)); isString {
+		return "", false
+	}
+	return inner, true
+}
