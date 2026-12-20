@@ -192,18 +192,6 @@ func (m *mockService) setName() string {
 // them is fired at an agent that is dying in that instant. (The replay's
 // outcome is the exception: the agent leaves it as it stops, and it is read
 // back from the stopped container instead -- ComposeOutcomeReader.) The agent client
-// holds a zero-value http.Client with no timeout of its own
-// (pkg/platform/http/agent.go), and a SIGTERM'd server that still accepts but
-// never answers would hang the run. (Its reads of capture losses alone carry a
-// bound of their own: an agent that made no answer while keploy had
-// stall.HangBudget of its own runnable time, or the interrupt that gives a
-// stop's waits up, ends them; AgentClient.GetCaptureLosses.)
-//
-// With the switch off these are all best-effort epilogue reads — losing one
-// costs a summary line or a mappings file, never a recorded mock — so a short
-// bound is the right trade.
-const agentEpilogueTimeout = 10 * time.Second
-
 // refuseProvenDocker refuses a docker command (docker compose, docker run,
 // docker start) under the proven switch, before anything starts. Inside a
 // container keploy cannot tell which process runs the tests (a test

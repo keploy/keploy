@@ -2186,20 +2186,6 @@ type ScopeGateRequest struct {
 	Path string
 }
 
-// ScopeGateSource names the tests a replay should run, and why the rest
-// should not; run == nil runs every test. A wrapping build (enterprise)
-// installs one from init(), for instance to run only the tests an earlier
-// replay of the same recording proved pass with every dependency mocked. OSS
-// installs none, so every test runs.
-type ScopeGateSource func(ctx context.Context, req ScopeGateRequest) (run []string, reason string)
-
-var scopeGateSource ScopeGateSource
-
-// RegisterScopeGateSource installs the gate source. A nil fn removes it.
-func RegisterScopeGateSource(fn ScopeGateSource) {
-	scopeGateSource = fn
-}
-
 // ScopeSkipSource is the proven model's gate (design v14 §6.1): the tests a
 // replay skips, by ID, each with the reason its harness skips it with, and
 // the tests each test needs to have begun before it
