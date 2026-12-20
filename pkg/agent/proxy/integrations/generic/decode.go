@@ -2,11 +2,13 @@
 package generic
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,6 +35,85 @@ const quietWindow = 10 * time.Millisecond
 // the request ends here, said in a Warn, and it is never held growing
 // without bound.
 const readOnLimit = 64 * pUtil.ReadChunkSize
+
+type recordedGenericSpec struct {
+	mock   *models.Mock
+	length int64
+}
+
+// exactMatchChunks compares a recorded Generic mock's wire bytes against chunks
+// streaming via streamGenericMockBytes without allocating decoded buffers. When
+// exactLen is true, the recording must end at totalRead; when false, the
+// recording's first totalRead bytes must equal chunks.
+func exactMatchChunks(m *models.Mock, chunks [][]byte, totalRead int64, exactLen bool) bool {
+	ci, co := 0, 0
+	var matched int64
+	ok := true
+	limit := int64(-1)
+	if !exactLen {
+		limit = totalRead
+	}
+	streamGenericMockBytes(m, false, limit, func(rec []byte) bool {
+		for len(rec) > 0 {
+			for ci < len(chunks) && co >= len(chunks[ci]) {
+				ci++
+				co = 0
+			}
+			if ci >= len(chunks) {
+				ok = false
+				return false
+			}
+			n := min(len(rec), len(chunks[ci])-co)
+			if !bytes.Equal(rec[:n], chunks[ci][co:co+n]) {
+				ok = false
+				return false
+			}
+			rec = rec[n:]
+			co += n
+			matched += int64(n)
+		}
+		return true
+	})
+	return ok && matched == totalRead
+}
+
+// recordedGenericRequestSpecs returns the largest decoded request byte length
+// and per-mock byte lengths among Generic mocks currently in the session store,
+// reusing recordedPieceLen without allocating decoded payload buffers.
+func recordedGenericRequestSpecs(mockDb integrations.MockMemDb) (int64, []recordedGenericSpec) {
+	if mockDb == nil {
+		return 0, nil
+	}
+	//nolint:staticcheck // SA1019: the generic parser reads its pool through GetSessionMocks, matching match.go.
+	mocks, err := mockDb.GetSessionMocks()
+	if err != nil {
+		return 0, nil
+	}
+	var maxBytes int64
+	var specs []recordedGenericSpec
+	for _, m := range mocks {
+		if m == nil || m.Kind != models.GENERIC {
+			continue
+		}
+		var total int64
+		valid := len(m.Spec.GenericRequests) > 0
+		for _, p := range m.Spec.GenericRequests {
+			n := recordedPieceLen(p)
+			if n < 0 {
+				valid = false
+				break
+			}
+			total += int64(n)
+		}
+		if valid && total > 0 {
+			specs = append(specs, recordedGenericSpec{mock: m, length: total})
+			if total > maxBytes {
+				maxBytes = total
+			}
+		}
+	}
+	return maxBytes, specs
+}
 
 // decodeGeneric answers the client's requests from the mocks, on a goroutine,
 // and returns only once that goroutine has returned, ctx's end included: then
@@ -90,7 +171,183 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 			// without waiting, what a layer above the socket still holds.
 			// readOn: what the reads past the look returned.
 			looked, left, drained, readOn := false, int64(0), false, 0
+			extended := false
+			lastReadFull := false
+			var socketProgressLeft int64
+			var justifiedMocks *allowedMockSet
 			var lookTotal int64
+			var totalRead int64
+			for _, b := range genericRequests {
+				totalRead += int64(len(b))
+			}
+			lastProgress := first
+			var maxRecorded int64
+			var recordedSpecs []recordedGenericSpec
+			recordedLoaded := false
+			ensureRecorded := func() (int64, []recordedGenericSpec) {
+				if !recordedLoaded {
+					maxRecorded, recordedSpecs = recordedGenericRequestSpecs(mockDb)
+					recordedLoaded = true
+				}
+				return maxRecorded, recordedSpecs
+			}
+			hasExactFullMatch := func() bool {
+				_, specs := ensureRecorded()
+				for _, s := range specs {
+					if s.length == totalRead && exactMatchChunks(s.mock, genericRequests, totalRead, true) {
+						return true
+					}
+				}
+				return false
+			}
+			hasExactPrefixCovering := func(targetLen int64) bool {
+				_, specs := ensureRecorded()
+				for _, s := range specs {
+					if s.length >= targetLen && exactMatchChunks(s.mock, genericRequests, totalRead, false) {
+						return true
+					}
+				}
+				return false
+			}
+			recordJustifying := func(just []*models.Mock) bool {
+				if len(just) == 0 {
+					return false
+				}
+				if justifiedMocks == nil {
+					justifiedMocks = newAllowedMockSet(just)
+					return true
+				}
+				return justifiedMocks.intersect(just)
+			}
+			nextExtendedReadCap := func() int64 {
+				if !extended || looked {
+					return 0
+				}
+				_, specs := ensureRecorded()
+				var minNeed int64
+				for _, s := range specs {
+					if s.length <= totalRead {
+						continue
+					}
+					if justifiedMocks != nil && !justifiedMocks.contains(s.mock) {
+						continue
+					}
+					need := s.length - totalRead
+					if minNeed == 0 || need < minNeed {
+						minNeed = need
+					}
+				}
+				if minNeed > 0 && minNeed < pUtil.ReadChunkSize {
+					return minNeed
+				}
+				return 0
+			}
+			var unreadBeforeSketch int64
+			var sampledUnreadBeforeSketch bool
+			canExtend := func() (bool, []*models.Mock) {
+				maxB, specs := ensureRecorded()
+				if totalRead >= maxB {
+					return false, nil
+				}
+				if integrations.ExactServing(mockDb) {
+					var justifying []*models.Mock
+					for _, s := range specs {
+						if s.length == totalRead && exactMatchChunks(s.mock, genericRequests, totalRead, true) {
+							return false, nil
+						}
+						if s.length > totalRead && exactMatchChunks(s.mock, genericRequests, totalRead, false) {
+							justifying = append(justifying, s.mock)
+						}
+					}
+					return len(justifying) > 0, justifying
+				}
+				// Default fuzzy serving: a whole match (exact equal-length OR
+				// findBinaryMatch plain-Jaccard whole match at
+				// binaryMatchThreshold(mock), 0.9 filtered / 0.4 unfiltered,
+				// zero length weighting) ALWAYS stops before any prefix
+				// extension. Only recordings whose prefix justifies extending
+				// are returned so an extended request can never be answered by
+				// an unrelated pipelined recording.
+				var exactLonger []*models.Mock
+				hasAnyBinary := false
+				for _, s := range specs {
+					if s.length == totalRead && exactMatchChunks(s.mock, genericRequests, totalRead, true) {
+						return false, nil
+					}
+					if s.length > totalRead && exactMatchChunks(s.mock, genericRequests, totalRead, false) {
+						exactLonger = append(exactLonger, s.mock)
+					}
+					if !hasAnyBinary && mockHasBinaryRequest(s.mock) {
+						hasAnyBinary = true
+					}
+				}
+				if totalRead < 3 || !hasAnyBinary {
+					if len(exactLonger) > 0 {
+						return true, exactLonger
+					}
+					return false, nil
+				}
+				// Evaluate binary mocks in ascending |s.length - totalRead|
+				// order so matching-size mocks short-circuit before distant
+				// huge mocks, without any length-ratio gate or heuristic.
+				order := make([]int, 0, len(specs))
+				for i, s := range specs {
+					if mockHasBinaryRequest(s.mock) {
+						order = append(order, i)
+					}
+				}
+				slices.SortFunc(order, func(a, b int) int {
+					da := specs[a].length - totalRead
+					if da < 0 {
+						da = -da
+					}
+					db := specs[b].length - totalRead
+					if db < 0 {
+						db = -db
+					}
+					if da < db {
+						return -1
+					}
+					if da > db {
+						return 1
+					}
+					return a - b
+				})
+				k := util.AdaptiveK(int(totalRead), 3, 8, 5)
+				liveSketch := newShingleSketch(k)
+				for _, chunk := range genericRequests {
+					liveSketch.write(chunk)
+				}
+				liveSketch.compact()
+				mSketch := newShingleSketch(k)
+				bestWhole := 0.0
+				bestLongerPrefix := 0.0
+				var prefixJustifying []*models.Mock
+				for _, idx := range order {
+					s := specs[idx]
+					needPrefix := s.length > totalRead
+					matchedWhole, wholeSim, prefixSim := evaluateBinaryMatchWholeAndPrefix(s.mock, liveSketch, mSketch, totalRead, needPrefix)
+					if matchedWhole {
+						return false, nil
+					}
+					if wholeSim > bestWhole {
+						bestWhole = wholeSim
+					}
+					if needPrefix && prefixSim > binaryMatchThreshold(s.mock) {
+						prefixJustifying = append(prefixJustifying, s.mock)
+						if prefixSim > bestLongerPrefix {
+							bestLongerPrefix = prefixSim
+						}
+					}
+				}
+				if len(exactLonger) > 0 {
+					return true, exactLonger
+				}
+				if bestLongerPrefix > bestWhole {
+					return true, prefixJustifying
+				}
+				return false, nil
+			}
 
 			// To read the stream of request packets from the client. The
 			// connection's end is its EOF, which ReadBytes returns at the
@@ -110,7 +367,11 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 				if looked {
 					before = pUtil.UnreadBytes(clientConn)
 				}
-				buffer, err := pUtil.ReadBytes(ctx, logger, clientConn)
+				var reader io.Reader = clientConn
+				if capBytes := nextExtendedReadCap(); capBytes > 0 {
+					reader = io.LimitReader(clientConn, capBytes)
+				}
+				buffer, err := pUtil.ReadBytes(ctx, logger, reader)
 				netErr, isNet := err.(net.Error)
 				timeout := isNet && netErr.Timeout()
 				atEOF := errors.Is(err, io.EOF) || (err != nil && err.Error() == "EOF")
@@ -125,12 +386,18 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 				// buffer's next read) with its EOF. Any other error has
 				// returned above.
 				if len(buffer) > 0 {
+					now := time.Now()
 					if !holding {
 						release, holding = integrations.HoldRequest(ctx), true
 					}
 					genericRequests = append(genericRequests, buffer)
+					totalRead += int64(len(buffer))
+					lastReadFull = len(buffer) == pUtil.ReadChunkSize
 					if first.IsZero() {
-						first = time.Now()
+						first = now
+						lastProgress = now
+					} else if !looked && !timeout {
+						lastProgress = now
 					}
 				}
 				if atEOF {
@@ -138,8 +405,73 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 					ended = true
 					break
 				}
+				// Once extended past the initial quiet window, stop
+				// immediately on the read that reaches an exact recorded
+				// request length so a pipelined next request arriving shortly
+				// after is never merged into this request.
+				if len(buffer) > 0 && extended && hasExactFullMatch() {
+					break
+				}
+				if len(buffer) > 0 && socketProgressLeft > 0 {
+					socketProgressLeft -= int64(len(buffer))
+					if socketProgressLeft > 0 && len(buffer) < pUtil.ReadChunkSize {
+						// Short read (e.g. TLS record or final TCP tail): check
+						// whether the socket already emptied so TLS record
+						// framing overhead never stalls on an empty socket.
+						if pUtil.UnreadBytes(clientConn) == 0 {
+							socketProgressLeft = 0
+						} else {
+							// Reset deadline to clear any test NetConn hook
+							// before the next Read while continuing the drain.
+							if err := clientConn.SetReadDeadline(deadline); err != nil {
+								utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+								return
+							}
+						}
+					}
+					if socketProgressLeft <= 0 {
+						socketProgressLeft = 0
+						maxB, _ := ensureRecorded()
+						if totalRead >= maxB {
+							break
+						}
+						if unread := pUtil.UnreadBytes(clientConn); unread > 0 {
+							socketProgressLeft = unread
+							now := time.Now()
+							lastProgress = now
+							deadline = now.Add(quietWindow)
+							if err := clientConn.SetReadDeadline(deadline); err != nil {
+								utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+								return
+							}
+						} else {
+							if ok, just := canExtend(); ok && recordJustifying(just) {
+								extended = true
+								now := time.Now()
+								lastProgress = now
+								deadline = now.Add(quietWindow)
+								if err := clientConn.SetReadDeadline(deadline); err != nil {
+									utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+									return
+								}
+							} else {
+								// The socket holds nothing unread now and
+								// content does not justify extending; drain
+								// any bytes held in layers above the socket
+								// (TLS / buffered reader) without waiting,
+								// then stop on drained timeout.
+								drained = true
+								if err := clientConn.SetReadDeadline(time.Unix(1, 0)); err != nil {
+									utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+									return
+								}
+							}
+						}
+					}
+				}
 				if looked {
-					if readOn += len(buffer); int64(readOn) >= lookTotal+readOnLimit {
+					maxB, _ := ensureRecorded()
+					if readOn += len(buffer); int64(readOn) >= lookTotal+readOnLimit && totalRead > maxB {
 						logger.Warn("a generic request's bytes never paused once its window had passed: the client wrote into the connection as fast as the proxy read it, so the request ends here, after the most the proxy reads past its window, and is matched as read",
 							zap.Any("client", clientConn.RemoteAddr()),
 							zap.Int("bytesReadPastWindow", readOn))
@@ -152,6 +484,39 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 				// the socket times out at once.
 				if drained {
 					if timeout {
+						maxB, _ := ensureRecorded()
+						if totalRead < maxB && !hasExactFullMatch() {
+							if unread := pUtil.UnreadBytes(clientConn); unread > 0 {
+								// Sender refilled the socket while we drained
+								// left: keep draining what is already queued
+								// on the socket.
+								drained, looked, left = false, true, unread
+								deadline = time.Now().Add(quietWindow)
+								if err := clientConn.SetReadDeadline(deadline); err != nil {
+									utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+									return
+								}
+								continue
+							}
+							if ok, just := canExtend(); ok && recordJustifying(just) {
+								// The socket emptied while all bytes read so
+								// far still match a longer recording's prefix
+								// without matching any recording whole (e.g. a
+								// mid-transfer pause on a multi-MiB write);
+								// resume normal window reading bounded to the
+								// justifying recordings.
+								extended = true
+								drained, looked, left, lookTotal, readOn = false, false, 0, 0, 0
+								now := time.Now()
+								lastProgress = now
+								deadline = now.Add(quietWindow)
+								if err := clientConn.SetReadDeadline(deadline); err != nil {
+									utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+									return
+								}
+								continue
+							}
+						}
 						break
 					}
 					continue
@@ -172,43 +537,104 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 						continue
 					}
 				}
-				// A deadline that passed before the request's window did
-				// (one window from its first bytes, as the parser read
-				// them) is not the request's end: the bytes came late in
-				// the round, or the parser was held past the deadline
-				// while the rest sat in the socket, and a read whose
-				// deadline passed returns its timeout without reading what
-				// the socket holds. The parser reads on to the window's
-				// end.
-				if timeout && deadline.Before(first.Add(quietWindow)) {
-					deadline = first.Add(quietWindow)
-					if err := clientConn.SetReadDeadline(deadline); err != nil {
-						utils.LogError(logger, err, "failed to set the read deadline for the client conn")
-						return
-					}
-					continue
-				}
-				// Past the window, the bytes the socket holds unread came
-				// before the parser looked: a parser held past the window's
-				// deadline too, between two reads, would have cut the
-				// request there. They are the request's: the parser reads
-				// on until the socket has given as many bytes as it held at
-				// its first look, each read with a deadline one window from
-				// when it is set, so a read held past one reads on while the
-				// socket still holds some, and one that finds the socket
-				// empty at its deadline ends the request. A read times out
-				// only once no layer above the socket holds anything whole
-				// to give, so what the socket holds is all there is to read.
-				// It looks once, so a request whose bytes never pause still
-				// ends: once the socket has given what it held then (less
-				// what arrived as each read took), or, for a sender that
-				// refills the socket as each read takes, at readOnLimit
-				// beyond what the socket held at the look.
+				// A deadline that passed before the request's quiet window did
+				// (one window from its first bytes, or from its latest read
+				// progress while the socket still has unread bytes or live
+				// bytes justify a longer recording's prefix without matching
+				// any recording whole) is not the request's end.
 				if timeout && !first.IsZero() {
-					if unread := pUtil.UnreadBytes(clientConn); unread > 0 {
-						if !looked {
-							looked, left, lookTotal = true, unread, unread
+					if !looked {
+						if wantDeadline := first.Add(quietWindow); deadline.Before(wantDeadline) {
+							deadline = wantDeadline
+							if err := clientConn.SetReadDeadline(deadline); err != nil {
+								utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+								return
+							}
+							continue
 						}
+						unreadBeforeSketch, sampledUnreadBeforeSketch = 0, false
+						if deadline.Before(lastProgress.Add(quietWindow)) {
+							maxB, _ := ensureRecorded()
+							if extended && totalRead < maxB && !hasExactFullMatch() {
+								// Already extending toward a justified longer
+								// recording and bytes arrived less than
+								// quietWindow ago: wait out the remaining
+								// quietWindow from lastProgress so a paced
+								// stream is not cut off mid-flight while still
+								// stopping after one full quietWindow of
+								// silence.
+								deadline = lastProgress.Add(quietWindow)
+								if err := clientConn.SetReadDeadline(deadline); err != nil {
+									utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+									return
+								}
+								continue
+							}
+							if lastReadFull && totalRead < maxB && !hasExactFullMatch() {
+								// Active bulk stream saturating full read
+								// chunks: if bytes are already queued on the
+								// socket right now, continue draining on
+								// socket progress without entering look mode
+								// or content-based cutoffs.
+								if unread := pUtil.UnreadBytes(clientConn); unread > 0 {
+									socketProgressLeft = unread
+									deadline = time.Now().Add(quietWindow)
+									if err := clientConn.SetReadDeadline(deadline); err != nil {
+										utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+										return
+									}
+									continue
+								}
+								// Socket is empty now; pin unreadBeforeSketch=0
+								// so pipelined bytes arriving while canExtend
+								// sketches are never mistaken for pre-existing
+								// socket backlog.
+								unreadBeforeSketch, sampledUnreadBeforeSketch = 0, true
+							}
+							if ok, just := canExtend(); ok && recordJustifying(just) {
+								extended = true
+								deadline = time.Now().Add(quietWindow)
+								if err := clientConn.SetReadDeadline(deadline); err != nil {
+									utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+									return
+								}
+								continue
+							}
+							if !lastReadFull && (totalRead < maxB || hasExactFullMatch()) {
+								// Short/discrete reads whose content either
+								// already matches a recorded request whole or
+								// does not match any longer recording's prefix:
+								// only fall through to look mode if an
+								// exact-prefix longer recording can still
+								// absorb what is already unread in TCP (e.g. a
+								// parser held past its window at N-1 bytes);
+								// otherwise stop here rather than merging a
+								// pipelined next request.
+								if hasExactFullMatch() {
+									break
+								}
+								unreadNow := pUtil.UnreadBytes(clientConn)
+								if unreadNow <= 0 || !hasExactPrefixCovering(totalRead+unreadNow) {
+									break
+								}
+								unreadBeforeSketch, sampledUnreadBeforeSketch = unreadNow, true
+							}
+						}
+						unread := unreadBeforeSketch
+						if !sampledUnreadBeforeSketch || unreadBeforeSketch > 0 {
+							unread = pUtil.UnreadBytes(clientConn)
+						}
+						if unread > 0 {
+							looked, left, lookTotal = true, unread, unread
+							socketProgressLeft = 0
+							deadline = time.Now().Add(quietWindow)
+							if err := clientConn.SetReadDeadline(deadline); err != nil {
+								utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+								return
+							}
+							continue
+						}
+					} else if unread := pUtil.UnreadBytes(clientConn); unread > 0 {
 						deadline = time.Now().Add(quietWindow)
 						if err := clientConn.SetReadDeadline(deadline); err != nil {
 							utils.LogError(logger, err, "failed to set the read deadline for the client conn")
@@ -254,7 +680,12 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 			})
 			// bestMatchedIndx := 0
 			// fuzzy match gives the index for the best matched generic mock
-			matched, genericResponses, err := fuzzyMatch(ctx, logger, genericRequests, db)
+			// (restricted to justifiedMocks if prefix-based extension occurred).
+			allowedForMatch := justifiedMocks
+			if extended && allowedForMatch == nil {
+				allowedForMatch = &allowedMockSet{}
+			}
+			matched, genericResponses, err := fuzzyMatchAllowed(ctx, logger, genericRequests, db, allowedForMatch)
 			if err != nil {
 				utils.LogError(logger, err, "error while matching generic mocks")
 			}
