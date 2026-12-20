@@ -4,6 +4,7 @@ package recorder
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -168,6 +169,14 @@ func RecordV2(ctx context.Context, logger *zap.Logger, sess *supervisor.Session)
 		return err
 	}
 
+	// A connection joined mid-stream, whose first captured client packet was a
+	// command: its hold is released (handleInitialHandshakeV2), and nothing of
+	// it is recorded. Past this point there is no handshake to decode and no
+	// config mock for replay to match the connection by.
+	if handshake.joinedCommand {
+		return nil
+	}
+
 	if !handshake.skipConfigMock {
 		emitMockV2(ctx, sess, handshake.req, handshake.resp, "config", handshake.requestOperation, handshake.responseOperation, handshake.reqTimestamp, handshake.resTimestamp)
 	}
@@ -222,6 +231,15 @@ type v2HandshakeResult struct {
 	// must stop after the handshake, recording nothing: past the SSLRequest
 	// the capture holds TLS records only.
 	notUpgraded bool
+	// joinedCommand is set when the client's first captured packet was a
+	// command (sequence id 0) rather than a handshake response: the
+	// connection was authenticated before the capture began (a pooled
+	// connection joined mid-stream). Its client write hold was released,
+	// and the caller must stop after the handshake, recording nothing: the
+	// upstream this proxy dialled is a new connection that never
+	// authenticated the client, so there is no handshake to record and no
+	// config mock for replay to match the connection by.
+	joinedCommand bool
 	// firstCmd carries a command-phase packet that the post-TLS handshake
 	// (handlePostTLSHandshakeV2) had to read off ClientStream to distinguish a
 	// fresh connection (HandshakeResponse41, seq>=1) from a pre-warmed pool
@@ -240,6 +258,25 @@ type v2HandshakeResult struct {
 	firstCmdAt time.Time
 }
 
+// joinedMidStreamWarn is said once (rate-limited, through warnLimited) for a
+// connection joined mid-stream whose first captured client packet is a
+// command: it was authenticated before the capture began, so this recording
+// cannot hold its handshake.
+const joinedMidStreamWarn = "skipping MySQL connection joined mid-stream: its first captured client packet is a command (sequence id 0), not a handshake response, so it was authenticated before recording started (e.g. a pre-warmed connection pool)"
+
+// wantsClientTLS reports whether pkt, a client packet read whole (header
+// included), is a MySQL SSLRequest: the short form, a 32-byte body, with
+// CLIENT_SSL set. That is the shape the handshake decoder turns into
+// mysql.SSLRequestPacket (DecodeHandshakeResponse), and the only client packet
+// the relay's client write hold is for: it is followed, with no server turn, by
+// a TLS ClientHello that must not reach the server.
+func wantsClientTLS(pkt []byte) bool {
+	if len(pkt) != 4+32 {
+		return false
+	}
+	return binary.LittleEndian.Uint32(pkt[4:8])&mysql.CLIENT_SSL != 0
+}
+
 // handleInitialHandshakeV2 walks the MySQL connection phase on the V2
 // path: server greeting → client response (possibly SSLRequest) →
 // optional TLS upgrade via directive → re-sent HandshakeResponse41 →
@@ -252,6 +289,59 @@ func handleInitialHandshakeV2(ctx context.Context, logger *zap.Logger, sess *sup
 	}
 
 	clientKey := *clientKeyPtr
+
+	// A relay that holds the client's writes (Session.ClientWritesHeld) does
+	// not let the server see the client's bytes until this parser releases
+	// them. Read the client's first packet before the greeting then: on a
+	// connection that was authenticated before the capture began (a
+	// pre-warmed pool's, joined mid-stream) that packet is the next COMMAND,
+	// not a handshake response, and the greeting it would wait for was sent
+	// long before the capture started. Waiting for that greeting while the
+	// command is held deadlocks the application: it waits for the answer, the
+	// server never gets the command, and the pooled connection stays checked
+	// out until the supervisor retires the parser (the hang budget) or the
+	// pool gives up on it (HikariCP's "Connection is not available").
+	//
+	// A command is told from a handshake response by its sequence id:
+	// HandshakeResponse41 and SSLRequest answer the greeting (sequence 0)
+	// with sequence 1, while every command starts at 0. A held command is
+	// released to the server and the connection's recording ends here, as a
+	// connection joined mid-stream's does when no greeting was captured: the
+	// upstream this proxy dialled is a new connection that never
+	// authenticated the client, so there is no handshake to record and no
+	// config mock to replay it with.
+	var clientFirst []byte
+	holdReleased := false
+	if sess.ClientWritesHeld {
+		var err error
+		clientFirst, err = readPacket(logger, sess.ClientStream)
+		if err != nil {
+			return res, fmt.Errorf("read client handshake response: %w", err)
+		}
+		if len(clientFirst) >= 4 && clientFirst[3] == 0 {
+			if err := releaseClientHoldV2(ctx, logger, sess); err != nil {
+				return res, err
+			}
+			warnLimited(logger, sess, joinedMidStreamWarn, nil,
+				"the client's bytes were released to the server, so user traffic is unaffected, and this connection's queries are not recorded. To capture it, restart the application after starting the recording so its connections are re-established and captured from the greeting")
+			res.skipConfigMock = true
+			res.joinedCommand = true
+			return res, nil
+		}
+		// The hold is only for the CLIENT_SSL handshake: an SSLRequest and
+		// the ClientHello behind it, which keploy terminates itself. A client
+		// whose first packet is anything else is not starting TLS here, so
+		// its bytes may go to the server now, before the greeting is read:
+		// otherwise a connection whose greeting the capture missed (joined
+		// mid-handshake) keeps the application waiting behind a hold that
+		// nothing releases until the parser is retired.
+		if !wantsClientTLS(clientFirst) {
+			if err := releaseClientHoldV2(ctx, logger, sess); err != nil {
+				return res, err
+			}
+			holdReleased = true
+		}
+	}
 
 	// Read HandshakeV10 from DestStream.
 	handshake, err := readPacket(logger, sess.DestStream)
@@ -290,10 +380,13 @@ func handleInitialHandshakeV2(ctx context.Context, logger *zap.Logger, sess *sup
 	res.resp = append(res.resp, mysql.Response{PacketBundle: *handshakePkt})
 
 	// Read the client's first response: HandshakeResponse41 OR
-	// SSLRequest (short form).
-	clientFirst, err := readPacket(logger, sess.ClientStream)
-	if err != nil {
-		return res, fmt.Errorf("read client handshake response: %w", err)
+	// SSLRequest (short form). On a held connection it was read before the
+	// greeting (see above), to tell a joined connection's command from it.
+	if clientFirst == nil {
+		clientFirst, err = readPacket(logger, sess.ClientStream)
+		if err != nil {
+			return res, fmt.Errorf("read client handshake response: %w", err)
+		}
 	}
 	clientFirstPkt, err := wire.DecodePayload(ctx, logger, clientFirst, clientKey, decodeCtx)
 	if err != nil {
@@ -392,7 +485,7 @@ func handleInitialHandshakeV2(ctx context.Context, logger *zap.Logger, sess *sup
 		}
 		decodeCtx.ClientCaps = decodeCtx.ClientCapabilities
 		res.req = append(res.req, mysql.Request{PacketBundle: *hr41Pkt})
-	} else if sess.ClientWritesHeld {
+	} else if sess.ClientWritesHeld && !holdReleased {
 		// No TLS: the client authenticated in cleartext, so the hold
 		// the relay armed for this connection has to come off before
 		// anything else can happen. Nothing we have read so far has
