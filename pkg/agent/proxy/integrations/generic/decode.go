@@ -34,6 +34,53 @@ const quietWindow = 10 * time.Millisecond
 // without bound.
 const readOnLimit = 64 * pUtil.ReadChunkSize
 
+// maxRecordedGenericRequestBytes returns the largest decoded request byte
+// length among Generic mocks currently in the session store, without
+// allocating decoded buffers. A live request that has already reached or
+// exceeded this length cannot match any recording in the session.
+func maxRecordedGenericRequestBytes(mockDb integrations.MockMemDb) int64 {
+	if mockDb == nil {
+		return 0
+	}
+	mocks, err := mockDb.GetSessionMocks()
+	if err != nil {
+		return 0
+	}
+	var maxBytes int64
+	for _, m := range mocks {
+		if m == nil || m.Kind != models.GENERIC {
+			continue
+		}
+		var total int64
+		for _, p := range m.Spec.GenericRequests {
+			for _, msg := range p.Message {
+				if msg.Type == models.String {
+					total += int64(len(msg.Data))
+					continue
+				}
+				n := len(msg.Data)
+				dec := (n / 4) * 3
+				if rem := n % 4; rem > 1 {
+					dec += rem - 1
+				}
+				if n >= 1 && msg.Data[n-1] == '=' {
+					dec--
+					if n >= 2 && msg.Data[n-2] == '=' {
+						dec--
+					}
+				}
+				if dec > 0 {
+					total += int64(dec)
+				}
+			}
+		}
+		if total > maxBytes {
+			maxBytes = total
+		}
+	}
+	return maxBytes
+}
+
 // decodeGeneric answers the client's requests from the mocks, on a goroutine,
 // and returns only once that goroutine has returned, ctx's end included: then
 // its read or write of clientConn is ended (pUtil.InterruptOnDone), and it is
@@ -91,6 +138,20 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 			// readOn: what the reads past the look returned.
 			looked, left, drained, readOn := false, int64(0), false, 0
 			var lookTotal int64
+			var totalRead int64
+			for _, b := range genericRequests {
+				totalRead += int64(len(b))
+			}
+			lastProgress := first
+			var maxRecorded int64
+			maxRecordedLoaded := false
+			ensureMaxRecorded := func() int64 {
+				if !maxRecordedLoaded {
+					maxRecorded = maxRecordedGenericRequestBytes(mockDb)
+					maxRecordedLoaded = true
+				}
+				return maxRecorded
+			}
 
 			// To read the stream of request packets from the client. The
 			// connection's end is its EOF, which ReadBytes returns at the
@@ -129,8 +190,13 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 						release, holding = integrations.HoldRequest(ctx), true
 					}
 					genericRequests = append(genericRequests, buffer)
+					totalRead += int64(len(buffer))
+					now := time.Now()
 					if first.IsZero() {
-						first = time.Now()
+						first = now
+						lastProgress = now
+					} else if !looked && !timeout && totalRead < ensureMaxRecorded() {
+						lastProgress = now
 					}
 				}
 				if atEOF {
@@ -139,7 +205,7 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 					break
 				}
 				if looked {
-					if readOn += len(buffer); int64(readOn) >= lookTotal+readOnLimit {
+					if readOn += len(buffer); int64(readOn) >= lookTotal+readOnLimit && totalRead > ensureMaxRecorded() {
 						logger.Warn("a generic request's bytes never paused once its window had passed: the client wrote into the connection as fast as the proxy read it, so the request ends here, after the most the proxy reads past its window, and is matched as read",
 							zap.Any("client", clientConn.RemoteAddr()),
 							zap.Int("bytesReadPastWindow", readOn))
@@ -152,6 +218,21 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 				// the socket times out at once.
 				if drained {
 					if timeout {
+						if totalRead < ensureMaxRecorded() {
+							// The socket emptied below the largest recorded
+							// request (e.g. a mid-transfer CFS pause on a
+							// multi-MiB write); resume normal window reading so
+							// remaining bytes still in flight are not cut off.
+							drained, looked, left, lookTotal, readOn = false, false, 0, 0, 0
+							now := time.Now()
+							lastProgress = now
+							deadline = now.Add(quietWindow)
+							if err := clientConn.SetReadDeadline(deadline); err != nil {
+								utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+								return
+							}
+							continue
+						}
 						break
 					}
 					continue
@@ -172,16 +253,16 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 						continue
 					}
 				}
-				// A deadline that passed before the request's window did
-				// (one window from its first bytes, as the parser read
-				// them) is not the request's end: the bytes came late in
-				// the round, or the parser was held past the deadline
-				// while the rest sat in the socket, and a read whose
-				// deadline passed returns its timeout without reading what
-				// the socket holds. The parser reads on to the window's
-				// end.
-				if timeout && deadline.Before(first.Add(quietWindow)) {
-					deadline = first.Add(quietWindow)
+				// A deadline that passed before the request's quiet window did
+				// (one window from its first bytes, or from its latest read
+				// progress while still under the session's largest recorded
+				// Generic request) is not the request's end: the bytes came
+				// late in the round, the request spans more than one window
+				// (e.g. multi-MiB write under CPU limits), or the parser was
+				// held past the deadline while the rest sat in the socket.
+				// Extend to the window's end.
+				if timeout && !first.IsZero() && deadline.Before(lastProgress.Add(quietWindow)) {
+					deadline = lastProgress.Add(quietWindow)
 					if err := clientConn.SetReadDeadline(deadline); err != nil {
 						utils.LogError(logger, err, "failed to set the read deadline for the client conn")
 						return
@@ -203,7 +284,8 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 				// ends: once the socket has given what it held then (less
 				// what arrived as each read took), or, for a sender that
 				// refills the socket as each read takes, at readOnLimit
-				// beyond what the socket held at the look.
+				// beyond what the socket held at the look (once past the
+				// session's largest recorded Generic request).
 				if timeout && !first.IsZero() {
 					if unread := pUtil.UnreadBytes(clientConn); unread > 0 {
 						if !looked {
