@@ -2,7 +2,9 @@
 package generic
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +35,94 @@ const quietWindow = 10 * time.Millisecond
 // the request ends here, said in a Warn, and it is never held growing
 // without bound.
 const readOnLimit = 64 * pUtil.ReadChunkSize
+
+const genericPrefixBytes = 16
+
+type recordedGenericEntry struct {
+	length    int64
+	prefix    [genericPrefixBytes]byte
+	prefixLen int
+}
+
+func (e recordedGenericEntry) matchesPrefix(live []byte) bool {
+	n := min(len(live), e.prefixLen)
+	return bytes.Equal(live[:n], e.prefix[:n])
+}
+
+// recordedGenericRequestSpecs returns the largest decoded request byte length
+// and per-mock length + leading-byte prefixes among Generic mocks currently in
+// the session store, without allocating decoded payload buffers. A live request
+// stops extending its quiet window once it reaches the length of a matching
+// recorded Generic request, exceeds the largest recorded length, or (under
+// exact serving) can no longer be a prefix of any longer recording.
+func recordedGenericRequestSpecs(mockDb integrations.MockMemDb) (int64, []recordedGenericEntry) {
+	if mockDb == nil {
+		return 0, nil
+	}
+	mocks, err := mockDb.GetSessionMocks()
+	if err != nil {
+		return 0, nil
+	}
+	var maxBytes int64
+	var entries []recordedGenericEntry
+	for _, m := range mocks {
+		if m == nil || m.Kind != models.GENERIC {
+			continue
+		}
+		var total int64
+		var entry recordedGenericEntry
+		for _, p := range m.Spec.GenericRequests {
+			for _, msg := range p.Message {
+				if msg.Type == models.String {
+					if entry.prefixLen < genericPrefixBytes && len(msg.Data) > 0 {
+						entry.prefixLen += copy(entry.prefix[entry.prefixLen:], msg.Data)
+					}
+					total += int64(len(msg.Data))
+					continue
+				}
+				n := len(msg.Data)
+				if entry.prefixLen < genericPrefixBytes && n > 0 {
+					// Decode only enough base64 characters to fill the 16-byte
+					// prefix on the stack (at most 24 chars -> 18 bytes).
+					needBytes := genericPrefixBytes - entry.prefixLen
+					take := ((needBytes + 2) / 3) * 4
+					if take > n {
+						take = n
+					}
+					var decBuf [24]byte
+					enc := base64.StdEncoding
+					if take%4 != 0 {
+						enc = base64.RawStdEncoding
+					}
+					if dn, derr := enc.Decode(decBuf[:], []byte(msg.Data[:take])); derr == nil && dn > 0 {
+						entry.prefixLen += copy(entry.prefix[entry.prefixLen:], decBuf[:dn])
+					}
+				}
+				dec := (n / 4) * 3
+				if rem := n % 4; rem > 1 {
+					dec += rem - 1
+				}
+				if n >= 1 && msg.Data[n-1] == '=' {
+					dec--
+					if n >= 2 && msg.Data[n-2] == '=' {
+						dec--
+					}
+				}
+				if dec > 0 {
+					total += int64(dec)
+				}
+			}
+		}
+		if total > 0 {
+			entry.length = total
+			entries = append(entries, entry)
+			if total > maxBytes {
+				maxBytes = total
+			}
+		}
+	}
+	return maxBytes, entries
+}
 
 // decodeGeneric answers the client's requests from the mocks, on a goroutine,
 // and returns only once that goroutine has returned, ctx's end included: then
@@ -91,6 +181,46 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 			// readOn: what the reads past the look returned.
 			looked, left, drained, readOn := false, int64(0), false, 0
 			var lookTotal int64
+			var totalRead int64
+			var livePrefix [genericPrefixBytes]byte
+			livePrefixLen := 0
+			for _, b := range genericRequests {
+				if livePrefixLen < genericPrefixBytes && len(b) > 0 {
+					livePrefixLen += copy(livePrefix[livePrefixLen:], b)
+				}
+				totalRead += int64(len(b))
+			}
+			lastProgress := first
+			var maxRecorded int64
+			var recordedSpecs []recordedGenericEntry
+			recordedLoaded := false
+			ensureRecorded := func() (int64, []recordedGenericEntry) {
+				if !recordedLoaded {
+					maxRecorded, recordedSpecs = recordedGenericRequestSpecs(mockDb)
+					recordedLoaded = true
+				}
+				return maxRecorded, recordedSpecs
+			}
+			canExtend := func(n int64) bool {
+				maxB, specs := ensureRecorded()
+				if n >= maxB {
+					return false
+				}
+				live := livePrefix[:livePrefixLen]
+				hasLongerPrefix := false
+				for _, e := range specs {
+					if e.length == n && e.matchesPrefix(live) {
+						return false
+					}
+					if e.length > n && e.matchesPrefix(live) {
+						hasLongerPrefix = true
+					}
+				}
+				if integrations.ExactServing(mockDb) && !hasLongerPrefix {
+					return false
+				}
+				return true
+			}
 
 			// To read the stream of request packets from the client. The
 			// connection's end is its EOF, which ReadBytes returns at the
@@ -129,8 +259,16 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 						release, holding = integrations.HoldRequest(ctx), true
 					}
 					genericRequests = append(genericRequests, buffer)
+					if livePrefixLen < genericPrefixBytes {
+						livePrefixLen += copy(livePrefix[livePrefixLen:], buffer)
+					}
+					totalRead += int64(len(buffer))
+					now := time.Now()
 					if first.IsZero() {
-						first = time.Now()
+						first = now
+						lastProgress = now
+					} else if !looked && !timeout {
+						lastProgress = now
 					}
 				}
 				if atEOF {
@@ -139,7 +277,8 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 					break
 				}
 				if looked {
-					if readOn += len(buffer); int64(readOn) >= lookTotal+readOnLimit {
+					maxB, _ := ensureRecorded()
+					if readOn += len(buffer); int64(readOn) >= lookTotal+readOnLimit && totalRead > maxB {
 						logger.Warn("a generic request's bytes never paused once its window had passed: the client wrote into the connection as fast as the proxy read it, so the request ends here, after the most the proxy reads past its window, and is matched as read",
 							zap.Any("client", clientConn.RemoteAddr()),
 							zap.Int("bytesReadPastWindow", readOn))
@@ -152,6 +291,22 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 				// the socket times out at once.
 				if drained {
 					if timeout {
+						if canExtend(totalRead) {
+							// The socket emptied below the largest recorded
+							// request (and not at an exact recorded length,
+							// e.g. a mid-transfer CFS pause on a multi-MiB
+							// write); resume normal window reading so
+							// remaining bytes still in flight are not cut off.
+							drained, looked, left, lookTotal, readOn = false, false, 0, 0, 0
+							now := time.Now()
+							lastProgress = now
+							deadline = now.Add(quietWindow)
+							if err := clientConn.SetReadDeadline(deadline); err != nil {
+								utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+								return
+							}
+							continue
+						}
 						break
 					}
 					continue
@@ -172,21 +327,28 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 						continue
 					}
 				}
-				// A deadline that passed before the request's window did
-				// (one window from its first bytes, as the parser read
-				// them) is not the request's end: the bytes came late in
-				// the round, or the parser was held past the deadline
-				// while the rest sat in the socket, and a read whose
-				// deadline passed returns its timeout without reading what
-				// the socket holds. The parser reads on to the window's
-				// end.
-				if timeout && deadline.Before(first.Add(quietWindow)) {
-					deadline = first.Add(quietWindow)
-					if err := clientConn.SetReadDeadline(deadline); err != nil {
-						utils.LogError(logger, err, "failed to set the read deadline for the client conn")
-						return
+				// A deadline that passed before the request's quiet window did
+				// (one window from its first bytes, or from its latest read
+				// progress while totalRead can still extend toward a larger
+				// recorded Generic request and has not reached an exact
+				// recorded length) is not the request's end: the bytes came
+				// late in the round, the request spans more than one window
+				// (e.g. multi-MiB write under CPU limits), or the parser was
+				// held past the deadline while the rest sat in the socket.
+				// Extend to the window's end.
+				if timeout && !first.IsZero() {
+					wantDeadline := first.Add(quietWindow)
+					if canExtend(totalRead) {
+						wantDeadline = lastProgress.Add(quietWindow)
 					}
-					continue
+					if deadline.Before(wantDeadline) {
+						deadline = wantDeadline
+						if err := clientConn.SetReadDeadline(deadline); err != nil {
+							utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+							return
+						}
+						continue
+					}
 				}
 				// Past the window, the bytes the socket holds unread came
 				// before the parser looked: a parser held past the window's
@@ -203,7 +365,8 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 				// ends: once the socket has given what it held then (less
 				// what arrived as each read took), or, for a sender that
 				// refills the socket as each read takes, at readOnLimit
-				// beyond what the socket held at the look.
+				// beyond what the socket held at the look (once past the
+				// session's largest recorded Generic request).
 				if timeout && !first.IsZero() {
 					if unread := pUtil.UnreadBytes(clientConn); unread > 0 {
 						if !looked {
