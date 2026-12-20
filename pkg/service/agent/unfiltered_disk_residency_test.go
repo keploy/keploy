@@ -14,7 +14,6 @@ import (
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -272,7 +271,7 @@ func TestStoreMocksStreamAndUpdateMockParams_UnfilteredMemoryCeiling(t *testing.
 			allocPerTest := (afterLoop.TotalAlloc - beforeLoop.TotalAlloc) / uint64(numTests-1)
 
 			t.Logf("KEPLOY_PROVEN=%v case=%s: residentUnfiltered=%d postStoreHeapDelta=%.1fMiB postStageHeapDelta=%.1fMiB peakHeapDelta=%.1fMiB allocPerTest=%.2fMiB",
-				provenswitch.On(), tc.name, len(st.unfiltered),
+				true, tc.name, len(st.unfiltered),
 				float64(postStoreDelta)/(1<<20),
 				float64(postStageDelta)/(1<<20),
 				float64(peakHeapDelta)/(1<<20),
@@ -948,7 +947,7 @@ func TestUpdateMockParams_UnfilteredRetentionSemanticsAndInvalidation(t *testing
 				if rk == nil {
 					t.Fatal("diskRecordedOfKind() = nil, want non-nil")
 				}
-				if provenswitch.On() {
+				if true {
 					sawUnfKind := false
 					if err := rk(models.HTTP, func(name string, _ func() (*models.Mock, error)) bool {
 						if name == "unf-disk-0" {

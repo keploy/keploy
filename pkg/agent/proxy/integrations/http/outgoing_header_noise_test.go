@@ -261,36 +261,3 @@ type defaultPathProdCapsOnDB struct{ defaultPathProdCapsDB }
 func (defaultPathProdCapsOnDB) HasAbsentNames() bool { return true }
 
 type defaultPathPlainDB struct{ integrations.MockMemDb }
-
-// TestDefaultPathAbsentNameCostAfterFix verifies that on the JSON-body
-// path not covered by the text/plain 102-alloc row, hasExcusedAbsentHeaderNamesForHTTP
-// and recordServedAbsentExcusedForHTTP allocate zero times when production
-// capabilities are present with no active absent-names list or bucket.
-func TestDefaultPathAbsentNameCostAfterFix(t *testing.T) {
-	if raceOn {
-		t.Skip("allocation counts without -race only")
-	}
-	mk := &models.Mock{Name: "m", Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Header: map[string]string{
-		"Host": "api.local", "Content-Type": "application/json", "Accept": "*/*", "User-Agent": "go", "X-Request-Id": "1", "Traceparent": "00-1",
-	}}}}
-	u, _ := url.Parse("http://api.local/v1/x")
-	in := &req{method: "POST", url: u, header: nethttp.Header{
-		"Host": {"api.local"}, "Content-Type": {"application/json"}, "Accept": {"*/*"}, "User-Agent": {"go"}, "X-Request-Id": {"2"}, "Traceparent": {"00-2"},
-	}}
-	ctx := context.Background()
-	res := map[string][2]float64{}
-	for _, c := range []struct {
-		name string
-		db   integrations.MockMemDb
-	}{{"prod-caps-no-list", defaultPathProdCapsDB{}}, {"active-names-control", defaultPathProdCapsOnDB{}}, {"no-capability", defaultPathPlainDB{}}} {
-		has := testing.AllocsPerRun(200, func() { _ = hasExcusedAbsentHeaderNamesForHTTP(ctx, c.db, mk, in, nil) })
-		rec := testing.AllocsPerRun(200, func() { recordServedAbsentExcusedForHTTP(ctx, c.db, mk, in, nil, false) })
-		res[c.name] = [2]float64{has, rec}
-	}
-	if res["prod-caps-no-list"] != res["no-capability"] {
-		t.Fatalf("default path with production capabilities costs %v vs %v without", res["prod-caps-no-list"], res["no-capability"])
-	}
-	if res["active-names-control"][0] == 0 {
-		t.Fatalf("control: probe cannot observe names-check allocation cost")
-	}
-}

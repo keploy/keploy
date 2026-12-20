@@ -139,16 +139,26 @@ func newOverTheWire(t *testing.T, h *prRun, missedIn, restartAt int) *overTheWir
 }
 
 // The control: the agent that saw the app's call no mock answered is the one
-// keploy reads it from, and the call fails its test.
+// keploy reads it from, and the call is reported on its test (D5: T1 outgoing
+// misses are reported in FailureInfo.UnmatchedCalls without failing the verdict).
 func TestRunTestSet_AMissReadFromTheAgentThatSawItFailsItsTest(t *testing.T) {
 	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	newOverTheWire(t, h, 1, 0)
-	if status := h.run(t); status != models.TestSetStatusFailed {
-		t.Fatalf("status %s; the call no mock answered during test-1 must fail the set", status)
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status %s; want PASSED under D5 (T1 outgoing misses are reported without failing the verdict)", status)
 	}
 	if h.replayer.notJudged("test-set-0") {
 		t.Fatal("the set is marked not judged; one agent process answered for all of it")
+	}
+	var gotMisses int
+	for _, r := range h.report.report.Tests {
+		if r.TestCaseID == "test-1" {
+			gotMisses = len(r.FailureInfo.UnmatchedCalls)
+		}
+	}
+	if gotMisses == 0 {
+		t.Fatal("test-1 did not report the call no mock answered under FailureInfo.UnmatchedCalls")
 	}
 }
 
@@ -218,18 +228,5 @@ func TestRunTestSet_AnAgentStartedAgainBeforeTheSetJudgesIt(t *testing.T) {
 	o.agent.restart()
 	if status := h.run(t); status != models.TestSetStatusPassed {
 		t.Fatalf("status %s, want PASSED: the agent was started again before the set, and answered for all of it", status)
-	}
-}
-
-// With the switch off the set is what it was: no watch, no verdict changed.
-func TestRunTestSet_AnAgentStartedAgainWithTheSwitchOffIsAsBefore(t *testing.T) {
-	provenOn(t, false)
-	h := newPartialRunHarness(t, 2, 0)
-	newOverTheWire(t, h, 1, 1)
-	if status := h.run(t); status != models.TestSetStatusPassed {
-		t.Fatalf("status %s, want PASSED as before: with the switch off a miss does not fail a test", status)
-	}
-	if h.replayer.notJudged("test-set-0") {
-		t.Fatal("switch off: the set is marked not judged")
 	}
 }

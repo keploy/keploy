@@ -6,8 +6,6 @@ import (
 	"net"
 	"runtime"
 	"testing"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // acceptedSocket is an accepted loopback TCP connection, as the proxy's
@@ -47,7 +45,7 @@ func TestTheAcceptedSocketIsFoundUnderTheCountOfWrites(t *testing.T) {
 	_, raw := acceptedSocket(t)
 	// A proxy that keeps its connections, in either mode of the switch, and
 	// that the kernel paired this one with an application connection.
-	p := &Proxy{settleReads: true}
+	p := &Proxy{}
 	p.countedFromStart.Store(true)
 	p.paired.add(raw, 1, 0)
 	conn, tracked := p.acceptedConn(context.Background(), raw)
@@ -120,39 +118,26 @@ func countsOver(t *testing.T, c net.Conn, raw *net.TCPConn, what string) {
 // only where it is paired, or a tracking over the socket instead of the
 // count, would leave a client recorded over TLS uncounted.
 func TestEveryAcceptedSocketIsCountedWhetherKeptOrPaired(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	{
+		on := true
 		for _, paired := range []bool{false, true} {
 			t.Run(fmt.Sprintf("switch on %v, paired %v", on, paired), func(t *testing.T) {
-				if on {
-					t.Setenv(provenswitch.Env, "1")
-				}
 				acceptedCountedWhetherKeptOrPaired(t, on, paired)
 			})
 		}
 	}
 }
 
-func acceptedCountedWhetherKeptOrPaired(t *testing.T, on, paired bool) {
+func acceptedCountedWhetherKeptOrPaired(t *testing.T, _, paired bool) {
 	_, raw := acceptedSocket(t)
 	p := &Proxy{}
-	if keeps := p.keepsConnections(); keeps != on || provenswitch.On() != on {
-		t.Fatalf("a proxy that settles no reads keeps its connections: %v, want %v (the switch on: %v)", keeps, on, provenswitch.On())
-	}
 	if paired {
 		p.countedFromStart.Store(true)
 		p.paired.add(raw, 1, 0)
 	}
-	kept := p.keepsConnections()
 	conn, tracked := p.acceptedConn(context.Background(), raw)
-	if !kept && !paired {
-		if tracked != nil {
-			t.Fatal("a connection the proxy neither keeps nor pairs is tracked")
-		}
-		countsOver(t, conn, raw, "the accept")
-		return
-	}
 	if tracked == nil || conn != net.Conn(tracked) {
-		t.Fatalf("a connection the proxy keeps (%v) or pairs (%v) is handed on as %T, not its tracking", kept, paired, conn)
+		t.Fatalf("an accepted connection (paired=%v) is handed on as %T, not its tracking", paired, conn)
 	}
 	t.Cleanup(func() { p.inflight.forget(tracked) })
 	if paired && tracked.beforeClose == nil {

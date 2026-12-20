@@ -2,11 +2,28 @@ package proxy
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
 )
+
+const (
+	ExactViewVerifyEnv  = "KEPLOY_EXACT_VIEW_VERIFY"
+	ExactViewVerifyFlag = "exact-view-verify"
+)
+
+// ExactViewVerifyAgentArgs returns the hidden agent flag when
+// KEPLOY_EXACT_VIEW_VERIFY=1 is set in the client process environment.
+func ExactViewVerifyAgentArgs() []string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(ExactViewVerifyEnv))) {
+	case "1", "true", "yes", "on":
+		return []string{"--" + ExactViewVerifyFlag}
+	default:
+		return nil
+	}
+}
 
 // exactViewVerify turns on the exact view's verify mode: each read the view
 // keeps materialised (an index it built once instead of on every call) is
@@ -22,10 +39,9 @@ import (
 var exactViewVerify = &integrations.ExactViewVerify
 
 // SetExactViewVerify turns the verify mode on or off for this process. The
-// agent calls it from its --exact-view-verify flag (provenswitch.VerifyFlag):
+// agent calls it from its --exact-view-verify flag (ExactViewVerifyFlag):
 // an agent inherits no environment from the keploy that starts it (sudo drops
-// it, its container is not given it), so the flag is how CI's lanes under the
-// proven switch reach it.
+// it, its container is not given it), so the flag is how CI lanes reach it.
 func SetExactViewVerify(on bool) { exactViewVerify.Store(on) }
 
 // verifyExactRead panics when got, a materialised read of the exact view, is

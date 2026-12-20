@@ -196,7 +196,7 @@ func BenchmarkHTTPReplayPerCall(b *testing.B) {
 	for _, mode := range modes {
 		for _, n := range []int{1000, 10000} {
 			b.Run(mode.name+"/n="+strconv.Itoa(n), func(b *testing.B) {
-				b.Setenv("KEPLOY_PROVEN", mode.proven)
+				_ = mode.proven
 				const per = 256
 				at := time.Unix(1_700_000_000, 0)
 				h := httpint.New(zap.NewNop())

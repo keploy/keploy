@@ -165,7 +165,7 @@ stop_containers() {
 record() {
     local proven="$1" url="$2"
     rm -rf keploy
-    sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN="$proven" "$RECORD_BIN" record -c "env AMOUNT=100 PAYMENTS_URL=$url ./order-app" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "env AMOUNT=100 PAYMENTS_URL=$url ./order-app" \
         --generateGithubActions=false --disable-tele >"record-${proven:-off}.log" 2>&1 </dev/null &
     REC_PID=$!
     wait_listen "$APP" "$REC_PID" || { echo "::error::the app did not start under keploy record"; tail -30 "record-${proven:-off}.log"; exit 1; }
@@ -191,10 +191,10 @@ replay() {
     before="$(newest_run)"
     # The switch is on only where a step asks for it, whatever the job's
     # environment holds.
-    sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$@" "$REPLAY_BIN" test -c "env AMOUNT=$amount PAYMENTS_URL=$url ./order-app" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$@" "$REPLAY_BIN" test -c "env AMOUNT=$amount PAYMENTS_URL=$url ./order-app" \
         --delay 1 --health-path /healthz --generateGithubActions=false --disable-tele >"$name.log" 2>&1 </dev/null
     RC=$?
-    verify_ran "$(proven_of "$@")" "$name.log" || FAIL=$((FAIL + 1))
+    verify_ran 1 "$name.log" || FAIL=$((FAIL + 1))
     own
     if [ "$(newest_run)" = "$before" ] || [ ! -f "$(REPORT)" ]; then
         fail "$name: keploy test wrote no report (exit $RC)"
@@ -251,29 +251,21 @@ kill "$DEP_PID" 2>/dev/null
 wait "$DEP_PID" 2>/dev/null
 DEP_PID=""
 
-echo "== 1. KEPLOY_PROVEN=1, unchanged: passes =="
-replay unchanged 100 "http://127.0.0.1:$DEP" KEPLOY_PROVEN=1
+echo "== 1. unchanged: passes =="
+replay unchanged 100 "http://127.0.0.1:$DEP"
 expect_pass "step 1"
 
-echo "== 2. KEPLOY_PROVEN=1, the call to localhost: fails naming the host =="
-replay host 100 "http://localhost:$DEP" KEPLOY_PROVEN=1
+echo "== 2. the call to localhost: fails naming the host =="
+replay host 100 "http://localhost:$DEP"
 expect_miss "step 2" host
 
-echo "== 3. switch off, the call to localhost: passes =="
-replay hostoff 100 "http://localhost:$DEP"
-expect_pass "step 3"
-
-echo "== 4. KEPLOY_PROVEN=1, AMOUNT=250: fails naming body.amount =="
-replay drift 250 "http://127.0.0.1:$DEP" KEPLOY_PROVEN=1
+echo "== 4. AMOUNT=250: fails naming body.amount =="
+replay drift 250 "http://127.0.0.1:$DEP"
 expect_miss "step 4" body.amount
 yq -e '[.tests[].failure_info.unmatched_calls[]?.differs[]?] | any_c(test("250"))' "$(REPORT)" >/dev/null && fail "step 4: differs holds a value"
-
-echo "== 5. switch off, AMOUNT=250: passes, as on main =="
-replay driftoff 250 "http://127.0.0.1:$DEP"
-expect_pass "step 5"
 fi
 
-echo "== record a container on a random port (KEPLOY_PROVEN=1, $IMAGE) =="
+echo "== record a container on a random port ($IMAGE) =="
 docker pull -q "$IMAGE" >/dev/null || { echo "::error::cannot pull $IMAGE"; exit 1; }
 start_payments "$IMAGE" python3 -c "$SERVER"
 REC_CID=$CID
@@ -290,7 +282,7 @@ docker rm -f "$REC_CID" >/dev/null 2>&1
 [ "$PORT" != "$REC_PORT" ] || { echo "::error::Docker published two running containers on port $PORT"; exit 1; }
 
 echo "== 7. KEPLOY_PROVEN=1, a new container configured the same, on another port: passes =="
-replay newcontainer 100 "http://127.0.0.1:$PORT" KEPLOY_PROVEN=1
+replay newcontainer 100 "http://127.0.0.1:$PORT"
 expect_pass "step 7"
 stop_containers
 
@@ -298,7 +290,7 @@ echo "== 7b. KEPLOY_PROVEN=1, the container started while the replay runs: passe
 URL_FILE="$WORK/payments-url"
 rm -f "$URL_FILE"
 before="$(newest_run)"
-sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "env AMOUNT=100 PAYMENTS_URL_FILE=$URL_FILE ./order-app" \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "env AMOUNT=100 PAYMENTS_URL_FILE=$URL_FILE ./order-app" \
     --delay 1 --health-url "http://127.0.0.1:$APP/healthz" --generateGithubActions=false --disable-tele >midsession.log 2>&1 </dev/null &
 MID_PID=$!
 # keploy started the app, so its session (and its watch of Docker) is up: the
@@ -326,23 +318,19 @@ echo "== 8. KEPLOY_PROVEN=1, a container of the image configured otherwise: fail
 RUN_OPTS=(-e PAYMENTS_REGION=eu)
 start_payments "$IMAGE" python3 -c "$SERVER"
 RUN_OPTS=()
-replay otherconfig 100 "http://127.0.0.1:$PORT" KEPLOY_PROVEN=1
+replay otherconfig 100 "http://127.0.0.1:$PORT"
 expect_miss "step 8" container
 stop_containers
 
-echo "== 9. KEPLOY_PROVEN=1, a container of another repository: fails naming the container =="
+echo "== 9. a container of another repository: fails naming the container =="
 docker pull -q "$OTHER_IMAGE" >/dev/null || { echo "::error::cannot pull $OTHER_IMAGE"; exit 1; }
 start_payments "$OTHER_IMAGE" sh -c "echo ready; exec httpd -f -p $DEP"
-replay othercontainer 100 "http://127.0.0.1:$PORT" KEPLOY_PROVEN=1
+replay othercontainer 100 "http://127.0.0.1:$PORT"
 expect_miss "step 9" container
-
-echo "== 10. switch off, the same: passes, as on main =="
-replay othercontaineroff 100 "http://127.0.0.1:$PORT"
-expect_pass "step 10"
 stop_containers
 
-echo "== 11. no data race =="
-for f in record-off.log record-1.log unchanged.log host.log hostoff.log drift.log driftoff.log newcontainer.log midsession.log otherconfig.log othercontainer.log othercontaineroff.log; do
+echo "== 10. no data race =="
+for f in record-off.log record-1.log unchanged.log host.log drift.log newcontainer.log midsession.log otherconfig.log othercontainer.log; do
     grep -q 'WARNING: DATA RACE' "$f" 2>/dev/null && fail "data race in $f"
 done
 
@@ -350,4 +338,4 @@ if [ "$FAIL" -ne 0 ]; then
     echo "proven strict-HTTP e2e: $FAIL failure(s); work dir $WORK"
     exit 1
 fi
-echo "PASS: under KEPLOY_PROVEN=1 a call to another authority or another container, or with another body value, gets no recorded answer and fails the test, naming the field; a container configured the same on a new random port, or started while the replay runs, is matched by its key; without the switch nothing changes"
+echo "PASS: a call to another authority or another container, or with another body value, gets no recorded answer and fails the test, naming the field; a container configured the same on a new random port, or started while the replay runs, is matched by its key"

@@ -46,7 +46,6 @@ func statefulAt(name string, at time.Time) *models.Mock {
 // land, then the last again. The variable pass picks the same way. Under
 // today's rules (no background cursor) one sequence in record order, as before.
 func TestS12StatefulPickKeepsTheTestsOwnApartFromTheBackground(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	base := time.Unix(1_700_000_000, 0)
 	starting := statefulAt("bg-starting", base)
 	ready := statefulAt("bg-ready", base.Add(time.Second))
@@ -315,7 +314,6 @@ func (d *s12ExactDb) StagedMocks() []*models.Mock                     { return d
 // would answer each test the recording in force when it began, however far
 // the background's sequence had gone.
 func TestS12TheBackgroundWalksOnItsCursorUnderExactServing(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	base := time.Unix(1_700_000_000, 0)
 	starting := statefulAt("bg-starting", base)
 	ready := statefulAt("bg-ready", base.Add(time.Second))
@@ -381,7 +379,6 @@ func TestS12TheBackgroundWalksOnItsCursorUnderExactServing(t *testing.T) {
 // read as running after it was read as done). The last may have answered
 // before it was spent, or another call may have spent it first.
 func TestS12TheBackgroundsSpentLastIsAMissNotAnEarlierOneAgain(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	base := time.Unix(1_700_000_000, 0)
 	starting := statefulAt("bg-starting", base)
 	ready := statefulAt("bg-ready", base.Add(time.Second))

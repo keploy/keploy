@@ -75,9 +75,9 @@ func mongoWriteMock(name, cmd string, ts time.Time) *models.Mock {
 }
 
 func TestMockManager_ReadThroughTierExactReusableAndWriteExcludedBothProvenModes(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
 			logger := zap.NewNop()
 			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), logger)
 
@@ -362,9 +362,9 @@ func TestMockManager_ReadThroughTierExactReusableAndWriteExcludedBothProvenModes
 }
 
 func TestEndToEnd_SampledOutRecordToYAMLReloadToColdReplayExactFallback(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
 			ctx := context.Background()
 			logger := zap.NewNop()
 
@@ -601,47 +601,42 @@ func TestEndToEnd_SampledOutRecordToYAMLReloadToColdReplayExactFallback(t *testi
 // size (even when total payload exceeds 32 MiB), while readThroughMemo bounds
 // its recomputable anchor cache at maxReadThroughMemoBytes.
 func TestReadThroughStore_PreservesAllServableMocksOver32MiB(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
-			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
-			defer mm.Close()
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	defer mm.Close()
 
-			t0 := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
-			big := strings.Repeat("x", 7<<20) // 6 x 7 MiB = 42 MiB > 32 MiB
-			var rts []*models.Mock
-			for i := 0; i < 6; i++ {
-				mk := mongoFindMock(fmt.Sprintf("rt-%d", i), fmt.Sprintf("svc-%d", i), 1, "owner.id", "o", t0.Add(-time.Duration(30-i)*time.Second))
-				mk.Spec.MongoResponses[0].Message.(*models.MongoOpMessage).Sections[0] = `{ SectionSingle msg: {"cursor":{"firstBatch":[{"_id":"` + big + `"}],"id":{"$numberLong":"0"},"ns":"appdb.service_configs"},"ok":{"$numberDouble":"1.0"}} }`
-				if !models.MarkReadThrough(mk) {
-					t.Fatalf("MarkReadThrough failed for rt-%d", i)
-				}
-				rts = append(rts, mk)
-			}
+	t0 := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	big := strings.Repeat("x", 7<<20) // 6 x 7 MiB = 42 MiB > 32 MiB
+	var rts []*models.Mock
+	for i := 0; i < 6; i++ {
+		mk := mongoFindMock(fmt.Sprintf("rt-%d", i), fmt.Sprintf("svc-%d", i), 1, "owner.id", "o", t0.Add(-time.Duration(30-i)*time.Second))
+		mk.Spec.MongoResponses[0].Message.(*models.MongoOpMessage).Sections[0] = `{ SectionSingle msg: {"cursor":{"firstBatch":[{"_id":"` + big + `"}],"id":{"$numberLong":"0"},"ns":"appdb.service_configs"},"ok":{"$numberDouble":"1.0"}} }`
+		if !models.MarkReadThrough(mk) {
+			t.Fatalf("MarkReadThrough failed for rt-%d", i)
+		}
+		rts = append(rts, mk)
+	}
 
-			mm.SetMocksWithWindow(rts, nil, t0, t0.Add(time.Minute))
+	mm.SetMocksWithWindow(rts, nil, t0, t0.Add(time.Minute))
 
-			// Every staged read-through mock must remain servable.
-			for i := 0; i < 6; i++ {
-				live := mongoFindMock("live", fmt.Sprintf("svc-%d", i), 1, "owner.id", "o", t0)
-				if got, ok := mm.MatchReadThrough(live); !ok || got == nil {
-					t.Fatalf("staged read-through mock rt-%d missed (must never be evicted)", i)
-				}
-			}
+	// Every staged read-through mock must remain servable.
+	for i := 0; i < 6; i++ {
+		live := mongoFindMock("live", fmt.Sprintf("svc-%d", i), 1, "owner.id", "o", t0)
+		if got, ok := mm.MatchReadThrough(live); !ok || got == nil {
+			t.Fatalf("staged read-through mock rt-%d missed (must never be evicted)", i)
+		}
+	}
 
-			// The derived memo cache stays bounded at <= maxReadThroughMemoBytes.
-			mm.readThrough.memo.mu.Lock()
-			memoBytes := mm.readThrough.memo.totalBytes
-			memoEntries := len(mm.readThrough.memo.entries)
-			mm.readThrough.memo.mu.Unlock()
-			if memoBytes > maxReadThroughMemoBytes {
-				t.Fatalf("readThrough.memo.totalBytes = %d (> %d = maxReadThroughMemoBytes)",
-					memoBytes, maxReadThroughMemoBytes)
-			}
-			if memoEntries >= 6 {
-				t.Fatalf("readThrough.memo pinned %d entries of 7 MiB each; expected FIFO memo eviction under 32 MiB cap", memoEntries)
-			}
-		})
+	// The derived memo cache stays bounded at <= maxReadThroughMemoBytes.
+	mm.readThrough.memo.mu.Lock()
+	memoBytes := mm.readThrough.memo.totalBytes
+	memoEntries := len(mm.readThrough.memo.entries)
+	mm.readThrough.memo.mu.Unlock()
+	if memoBytes > maxReadThroughMemoBytes {
+		t.Fatalf("readThrough.memo.totalBytes = %d (> %d = maxReadThroughMemoBytes)",
+			memoBytes, maxReadThroughMemoBytes)
+	}
+	if memoEntries >= 6 {
+		t.Fatalf("readThrough.memo pinned %d entries of 7 MiB each; expected FIFO memo eviction under 32 MiB cap", memoEntries)
 	}
 }
 

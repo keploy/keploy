@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // The api-server's create flow under keploy record's carry: each test's
@@ -247,9 +246,10 @@ func TestTable_AGroupOfTwoMintedUUIDsEqualByChanceBinds(t *testing.T) {
 			{"T's id named no learned value", true, id(formTLive, nil, ""), false, false},
 		}
 	}
-	for _, sw := range []string{"1", ""} {
+	{
+		sw := "1"
 		t.Run("KEPLOY_PROVEN="+sw, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, sw)
+			_ = sw
 			for _, r := range rows(t) {
 				t.Run(r.name, func(t *testing.T) {
 					tb := carriedTable(t, r.carried)
@@ -286,7 +286,6 @@ func TestTable_AGroupOfTwoMintedUUIDsEqualByChanceBinds(t *testing.T) {
 // or not: "<P>/7" and "<Q>/7" where "<B>/3" and "<D>/5" were recorded, each
 // UUID one value by its form, leave "7" its own value, refused.
 func TestTable_AWordBesideAUUIDByItsFormIsItsOwnValue(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const (
 		recB  = "c9bf9e57-1685-4c89-bafb-ff5af830be8a"
 		recD  = "aabbccdd-eeff-4a11-9b22-334455667788"
@@ -314,7 +313,6 @@ func TestTable_AWordBesideAUUIDByItsFormIsItsOwnValue(t *testing.T) {
 // Clock reads bound at words of a time stamp, as today: a shared word of two
 // reads made an hour apart is refused, of two made in one second it binds.
 func TestTable_ClockWordsBesideTheUUIDForm(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	at := time.Date(2026, 11, 11, 1, 2, 3, 0, time.UTC)
 	read := func(d time.Duration) []models.ClockRead {
 		return []models.ClockRead{{At: at.Add(d), Res: time.Second}}

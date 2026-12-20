@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -90,11 +89,9 @@ func replayConfig() *config.Config {
 // app port published on one other host port is probed there, as the tests
 // will be sent there, not at the recorded port nothing answers.
 func TestTheReadinessGateProbesWhereTheTestsGo(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	{
+		proven := true
 		t.Run(map[bool]string{false: "switch off", true: "switch on"}[proven], func(t *testing.T) {
-			if proven {
-				t.Setenv(provenswitch.Env, "1")
-			}
 			app := newPublishedApp(t)
 			r := &Replayer{logger: zap.NewNop(), config: replayConfig(), instrumentation: app.instrumentation()}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

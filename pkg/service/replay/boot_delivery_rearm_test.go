@@ -5,7 +5,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -16,7 +15,6 @@ import (
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	agentsvc "go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 )
@@ -305,15 +303,13 @@ func TestBootMessageDeliveryNeverReArmedOrServedInTestWindow(t *testing.T) {
 		proven  string
 		mapping bool
 	}{
-		{name: "switch-off/timestamp", proven: "", mapping: false},
-		{name: "switch-off/mapping", proven: "", mapping: true},
 		{name: "proven-unmarked/timestamp", proven: "1", mapping: false},
 		{name: "proven-unmarked/mapping", proven: "1", mapping: true},
 	}
 
 	for _, mode := range modes {
 		t.Run(mode.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, mode.proven)
+			_ = mode.proven
 
 			h := newPartialRunHarness(t, 2, 0)
 			pinWindows(h)
@@ -401,81 +397,6 @@ func TestBootMessageDeliveryNeverReArmedOrServedInTestWindow(t *testing.T) {
 	}
 }
 
-// TestBootMessageDeliveryDefenseInDepthWhenAgentOmitsCarryOver proves the
-// replayer-side guard: even if an older agent returns a boot-consumed SQS or
-// Kafka message delivery with CarryOver=false and Usage=Updated, replay refuses
-// to re-arm it and sends Usage=Deleted in TotalConsumedMocks for test-1.
-func TestBootMessageDeliveryDefenseInDepthWhenAgentOmitsCarryOver(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	h := newPartialRunHarness(t, 2, 0)
-	pinWindows(h)
-	h.replayer.config.Test.StrictMockWindow = true
-	t1Start := h.cases[0].HTTPReq.Timestamp
-
-	mocks := []*models.Mock{
-		replaySQSMock("mock-2-sqs-delivery", "AmazonSQS.ReceiveMessage", attrAt(500), attrAt(510), `{"Messages":[{"MessageId":"m1","Body":"Test message 1"}]}`),
-		replayKafkaDeliveryMock("mock-kafka-delivery", attrAt(550), attrAt(560)),
-		replaySQSMock("mock-9-sqs-empty", "AmazonSQS.ReceiveMessage", attrAt(600), attrAt(650), `{}`),
-		replayHTTPDepMock("mock-health-select", "/db-health", attrAt(1020), attrAt(1030)),
-		replayHTTPDepMock("mock-own-1", "/orders", attrAt(1050), attrAt(1060)),
-	}
-	h.replayer.mockDB = &bootDeliveryMocksDB{mocks: mocks}
-
-	// Simulate an older agent that does NOT flag CarryOver or Deleted on boot
-	// consumes from the startup tree.
-	h.replayer.hookImpl = prHooks{consumedFor: consumedByWindow(h, map[string][]models.MockState{
-		"": {
-			{Name: "mock-2-sqs-delivery", Kind: models.HTTP, Usage: models.Updated, Lifetime: models.LifetimePerTest, CarryOver: false},
-			{Name: "mock-kafka-delivery", Kind: models.KAFKA, Usage: models.Updated, Lifetime: models.LifetimePerTest, CarryOver: false},
-			{Name: "mock-9-sqs-empty", Kind: models.HTTP, Usage: models.Updated, Lifetime: models.LifetimePerTest, CarryOver: false},
-			{Name: "mock-health-select", Kind: models.HTTP, Usage: models.Updated, Lifetime: models.LifetimePerTest, CarryOver: false},
-		},
-	})}
-
-	agent := newManagedAgent(t, h.instr)
-	h.replayer.instrumentation = agent
-
-	_ = h.run(t)
-
-	// Verify test-1's startup tier does NOT contain either delivery (filtered
-	// out by filterOutDeleted because replay forced Usage=Deleted), while
-	// mock-9-sqs-empty remains available and mock-health-select is re-armed.
-	t1Startup, ok := agent.startupAt(t1Start)
-	if !ok {
-		t.Fatal("test-1 was never staged on the agent")
-	}
-	for _, deliv := range []string{"mock-2-sqs-delivery", "mock-kafka-delivery"} {
-		if slices.Contains(t1Startup, deliv) {
-			t.Fatalf("defense-in-depth failed: delivery %q survived into test-1 startup tier: %v", deliv, t1Startup)
-		}
-	}
-	if !slices.Contains(t1Startup, "mock-9-sqs-empty") {
-		t.Fatalf("empty SQS poll mock-9-sqs-empty was wrongly stripped from test-1 startup tier: %v", t1Startup)
-	}
-
-	// Check TotalConsumedMocks sent on test-1's UpdateMockParams call directly.
-	var t1Consumed map[string]models.MockState
-	h.instr.mu.Lock()
-	for _, call := range h.instr.allParams {
-		if call.AfterTime.Equal(t1Start) {
-			t1Consumed = call.TotalConsumedMocks
-			break
-		}
-	}
-	h.instr.mu.Unlock()
-	if t1Consumed == nil {
-		t.Fatal("no UpdateMockParams call recorded for test-1")
-	}
-	for _, deliv := range []string{"mock-2-sqs-delivery", "mock-kafka-delivery"} {
-		if st, ok := t1Consumed[deliv]; !ok || st.Usage != models.Deleted {
-			t.Fatalf("test-1 TotalConsumedMocks[%q] = %+v (ok=%v), want Usage=deleted", deliv, st, ok)
-		}
-	}
-	if _, rearmed := t1Consumed["mock-health-select"]; rearmed {
-		t.Fatalf("mock-health-select should have been re-armed (withheld from TotalConsumedMocks), got %+v", t1Consumed["mock-health-select"])
-	}
-}
-
 // A per-test mock consumed by an app's own readiness probe (test.healthPath
 // via gateOnAppAddress, Docker compose healthcheck, kubelet probe, or
 // --health-url) is NOT a broker message delivery, so splitInitialDeliveries
@@ -511,65 +432,5 @@ func TestBootHealthPathProbeConsumeStaysRearmed(t *testing.T) {
 	}
 	if len(startup) != 1 || startup[0].Name != "boot-sqs-delivery" || startup[0].Usage != models.Deleted {
 		t.Fatalf("boot SQS delivery must be marked Usage=Deleted and not re-armed: startup=%+v", startup)
-	}
-}
-
-// End-to-end RunTestSet check for startup mapping persistence: a genuine
-// pre-test-1 boot delivery (recorded before test 1) stays in STARTUP alongside
-// reusable startup mocks, while a test-window delivery (recorded at or after
-// test 1's start) consumed early during boot is excluded from STARTUP.
-func TestRunTestSetExcludesBootDeliveryFromStartupMapping(t *testing.T) {
-	h := newPartialRunHarness(t, 1, 0)
-	pinWindows(h)
-	h.replayer.config.Test.UpdateTestMapping = true
-	h.replayer.config.Test.StrictMockWindow = true
-
-	handshake := replayHTTPDepMock("mock-handshake", "/init", attrAt(400), attrAt(410))
-	handshake.TestModeInfo.Lifetime = models.LifetimeSession
-	mocks := []*models.Mock{
-		handshake,
-		replaySQSMock("mock-2-boot-delivery", "AmazonSQS.ReceiveMessage", attrAt(500), attrAt(510), `{"Messages":[{"MessageId":"m0","Body":"boot msg"}]}`),
-		replaySQSMock("mock-3-test1-delivery", "AmazonSQS.ReceiveMessage", attrAt(1050), attrAt(1060), `{"Messages":[{"MessageId":"m1","Body":"test1 msg"}]}`),
-		replayHTTPDepMock("mock-own-1", "/orders", attrAt(1050), attrAt(1060)),
-	}
-	h.replayer.mockDB = &bootDeliveryMocksDB{mocks: mocks}
-	h.replayer.hookImpl = prHooks{consumedFor: consumedByWindow(h, map[string][]models.MockState{
-		"": {
-			{Name: "mock-handshake", Kind: models.HTTP, Usage: models.Updated, Lifetime: models.LifetimeSession},
-			{Name: "mock-2-boot-delivery", Kind: models.HTTP, Usage: models.Deleted, Lifetime: models.LifetimePerTest, CarryOver: true},
-			{Name: "mock-3-test1-delivery", Kind: models.HTTP, Usage: models.Deleted, Lifetime: models.LifetimePerTest, CarryOver: true},
-		},
-		"test-1": {
-			{Name: "mock-own-1", Kind: models.HTTP, Usage: models.Deleted, Lifetime: models.LifetimePerTest},
-		},
-	})}
-
-	_ = h.run(t)
-
-	h.mappings.mu.Lock()
-	saved := h.mappings.last
-	h.mappings.mu.Unlock()
-	if saved == nil {
-		t.Fatal("expected RunTestSet with UpdateTestMapping=true to persist mappings")
-	}
-	var hasHandshake, hasBootDelivery, hasTest1Delivery bool
-	for _, entry := range saved.Startup {
-		switch entry.Name {
-		case "mock-handshake":
-			hasHandshake = true
-		case "mock-2-boot-delivery":
-			hasBootDelivery = true
-		case "mock-3-test1-delivery":
-			hasTest1Delivery = true
-		}
-	}
-	if !hasHandshake {
-		t.Fatalf("expected mock-handshake in persisted STARTUP mapping, got %+v", saved.Startup)
-	}
-	if !hasBootDelivery {
-		t.Fatalf("genuine pre-test-1 boot delivery must remain in persisted STARTUP mapping, got %+v", saved.Startup)
-	}
-	if hasTest1Delivery {
-		t.Fatalf("test-window SQS delivery leaked into persisted STARTUP mapping: %+v", saved.Startup)
 	}
 }

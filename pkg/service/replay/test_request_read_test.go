@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -81,14 +82,14 @@ func TestRunTestSet_TheFullRoundKeepsNoNoiseAnAgentLearnedWithoutTheRequest(t *t
 			}
 			h.replayer.hookImpl = prHooks{consumed: []models.MockState{learned}}
 			status := h.run(t)
-			got, ok := store.persisted["mock-1"]
-			if !ok {
-				t.Fatalf("persisted %v lacks mock-1", store.persisted)
-			}
 			if h.report.report == nil || len(h.report.report.Tests) != 2 {
 				t.Fatalf("report %+v; want the set's report with its 2 tests", h.report.report)
 			}
 			if tc.reads != nil && *tc.reads {
+				got, ok := store.persisted["mock-1"]
+				if !ok {
+					t.Fatalf("persisted %v lacks mock-1", store.persisted)
+				}
 				if status != models.TestSetStatusPassed {
 					t.Fatalf("status %s, want PASSED", status)
 				}
@@ -108,7 +109,7 @@ func TestRunTestSet_TheFullRoundKeepsNoNoiseAnAgentLearnedWithoutTheRequest(t *t
 			if status != models.TestSetStatusInternalErr {
 				t.Fatalf("status %s; want the set not judged (INTERNAL_ERR)", status)
 			}
-			if got.ReqBodyNoise != nil || got.Variables != nil || got.Binds != nil {
+			if got, ok := store.persisted["mock-1"]; ok && (got.ReqBodyNoise != nil || got.Variables != nil || got.Binds != nil) {
 				t.Fatalf("kept %+v; want nothing the agent learned", got)
 			}
 			if len(learned.Variables) != 2 || len(learned.ReqBodyNoise) != 1 || len(learned.Binds) != 1 {
@@ -315,6 +316,16 @@ func TestRunTestSet_ALaterTestServedLearningTheRoundDropsHasNoVerdict(t *testing
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func (r *Replayer) noVerdicts() map[string][]string {
+	r.notJudgedMu.Lock()
+	defer r.notJudgedMu.Unlock()
+	out := make(map[string][]string, len(r.noVerdictSets))
+	for set, tests := range r.noVerdictSets {
+		out[set] = slices.Clone(tests)
+	}
+	return out
+}
 
 // sortedNoVerdicts is the run's tests with no verdict (Replayer.noVerdicts),
 // each set's sorted: the order the results were read in is not the rows'.

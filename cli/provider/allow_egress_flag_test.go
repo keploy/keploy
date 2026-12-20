@@ -10,7 +10,6 @@ import (
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -28,7 +27,6 @@ func newTestCmdForTest(t *testing.T, cfg *config.Config) *cobra.Command {
 // before anything starts.
 func TestKeployTestReadsAllowEgress(t *testing.T) {
 	t.Cleanup(viper.Reset)
-	t.Setenv(provenswitch.Env, "")
 	for _, tc := range []struct {
 		name    string
 		yml     string
@@ -74,7 +72,6 @@ func TestKeployTestReadsAllowEgress(t *testing.T) {
 // would have refused.
 func TestTheAgentReadsAllowEgress(t *testing.T) {
 	t.Cleanup(viper.Reset)
-	t.Setenv(provenswitch.Env, "")
 	for _, tc := range []struct {
 		args    []string
 		want    []string
@@ -115,7 +112,6 @@ func TestTheAgentReadsAllowEgress(t *testing.T) {
 // act on before anything starts.
 func TestKeployMockReplayReadsAllowEgress(t *testing.T) {
 	t.Cleanup(viper.Reset)
-	t.Setenv(provenswitch.Env, "")
 	for _, tc := range []struct {
 		name    string
 		yml     string

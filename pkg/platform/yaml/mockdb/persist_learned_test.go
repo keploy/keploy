@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -19,7 +18,6 @@ import (
 // variable's bind and drops the noise learned at the place before it was
 // known to flow on.
 func TestPersistLearnedWritesNoiseAndVariables(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, f := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
 		t.Run(string(f), func(t *testing.T) {
 			dir := t.TempDir()
@@ -93,7 +91,6 @@ func TestPersistLearnedWritesNoiseAndVariables(t *testing.T) {
 // a replay compares them to let two reads made in one second share a live
 // value (FD-3).
 func TestPersistLearnedKeepsAClockVariablesReads(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	reads := []models.ClockRead{
 		{At: time.Date(2026, 10, 14, 10, 0, 0, 250e6, time.UTC), Res: time.Millisecond},
 		{At: time.Date(0, 1, 1, 10, 0, 41, 0, time.UTC), Res: time.Second, Day: true},
@@ -168,48 +165,5 @@ func TestMergeVariable(t *testing.T) {
 	}
 	if got := mergeVariable(models.MockVariable{Recorded: "v", Bind: "body.at"}, models.MockVariable{Recorded: "v", Use: []string{"url.query.since"}, Clock: at}); got.Clock != nil {
 		t.Fatal("a use's mark made a bind a clock read")
-	}
-}
-
-// With the switch off the noise writers are what they were: a mock that
-// carries a variables block keeps every noise path learned, and the noise it
-// had (the round-3 reviewer's repro).
-func TestPersistMockNoiseSwitchOffKeepsNoiseAtAVariablePlace(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	dir := t.TempDir()
-	ys := New(zap.NewNop(), dir, "")
-	ctx := context.Background()
-	set := "test-set-0"
-	m := noiseTestMock(`{"key":"k-1","other":"o"}`)
-	m.Name = "mock-0"
-	m.Spec.Variables = models.MockVariables{"key": {Recorded: "k-1", Bind: "body.key"}}
-	m.Spec.ReqBodyNoise = map[string][]string{"body.key": {}}
-	if err := ys.InsertMock(ctx, m, set); err != nil {
-		t.Fatal(err)
-	}
-	if err := ys.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := ys.PersistMockNoise(ctx, set, map[string]models.MockState{
-		"mock-0": {Name: "mock-0", ReqBodyNoise: map[string][]string{"body.other": {}}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	mocks, err := ys.GetUnFilteredMocks(ctx, set, models.BaseTime, models.BaseTime.AddDate(100, 0, 0), nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	filtered, err := ys.GetFilteredMocks(ctx, set, models.BaseTime, models.BaseTime.AddDate(100, 0, 0), nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got map[string][]string
-	for _, mk := range append(mocks, filtered...) {
-		if mk.Name == "mock-0" {
-			got = mk.Spec.ReqBodyNoise
-		}
-	}
-	if want := map[string][]string{"body.key": {}, "body.other": {}}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("switch off: noise written %v, want %v", got, want)
 	}
 }

@@ -24,7 +24,6 @@ import (
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	"go.keploy.io/server/v3/pkg/platform/yaml/testdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -1309,10 +1308,9 @@ func (g *gateBlockingInstr) Run(ctx context.Context, _ models.RunOptions) models
 	return models.AppError{AppErrorType: models.ErrCtxCanceled}
 }
 
-// MakeAgentReadyForDockerCompose refuses, as an agent without this keploy's
-// proven switch does.
+// MakeAgentReadyForDockerCompose refuses, simulating an agent setup failure.
 func (g *gateBlockingInstr) MakeAgentReadyForDockerCompose(context.Context) error {
-	return provenswitch.ErrAgentSwitch
+	return errors.New("agent setup refused")
 }
 
 /*

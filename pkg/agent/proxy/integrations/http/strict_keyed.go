@@ -239,6 +239,7 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 			fits = append(fits, ordered...)
 		}
 	}
+	fits = filterKeptForRepeats(mockDb, input.body, fits)
 	if len(fits) == 0 {
 		return nil, false, nil
 	}

@@ -126,7 +126,6 @@ func TestAClientsWatchReadsTheAgentsContainerThroughItsOwnEngineAPIClient(t *tes
 // container, ends the wait, with no `docker` (or sudo) run.
 func TestTheDockerRunWaitReadsTheAgentsContainerThroughItsEngineAPIClient(t *testing.T) {
 	lookEvery(t)
-	t.Setenv("KEPLOY_PROVEN", "")
 	ran := engineCLIRecorder(t, "running")
 	api := &fakeContainerAPI{state: &container.State{Status: "running"}, report: []byte(`{"seq":2,"beat":3}`)}
 	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

@@ -133,7 +133,7 @@ func TestAHiddenApplicationSocketIsUnknownNotGoneOnDarwin(t *testing.T) {
 					t.Fatalf("PairedBytesErr = %v after the close, want nil: every later wait would end with it", err)
 				}
 				want := uint64(0)
-				if tc.unknown && p.holdsPairedBytes() {
+				if tc.unknown {
 					want = 1
 				}
 				if l := lossesOf(p, models.CaptureLossAppBytesUntold); l != want {

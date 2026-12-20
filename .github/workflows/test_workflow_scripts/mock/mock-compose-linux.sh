@@ -256,100 +256,19 @@ no_project_started() {
   grep -q "RUNNER PASSED 3\|AGENT REFUSED" "$1" && { echo "FAIL: $2 ran the runner"; FAIL=1; }
 }
 
-if half on; then
-echo "== 0. under the proven switch, a compose record and replay are refused before anything starts =="
+echo "== 0. compose record and replay are refused natively before anything starts =="
 for verb in record replay; do
   BIN=$RECORD_BIN
   [ "$verb" = replay ] && BIN=$REPLAY_BIN
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$BIN" mock "$verb" \
+  sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$BIN" mock "$verb" \
     -c "docker compose up" --container-name mockc-runner --name e2e-proven --disable-tele > "proven-$verb.log" 2>&1
   RC=$?
-  echo "$verb under the switch exit=$RC"
-  [ "$RC" -eq 1 ] || { echo "FAIL: under the switch a compose $verb should be refused with exit 1, got $RC"; tail -20 "proven-$verb.log"; FAIL=1; }
-  WHY="keploy mock record with KEPLOY_PROVEN runs the test command natively in this release"
-  [ "$verb" = replay ] && WHY="keploy mock replay under KEPLOY_PROVEN needs a keploy build that judges each test (keploy enterprise)"
+  echo "$verb exit=$RC"
+  [ "$RC" -eq 1 ] || { echo "FAIL: compose $verb should be refused with exit 1, got $RC"; tail -20 "proven-$verb.log"; FAIL=1; }
+  WHY="keploy mock $verb runs the test command natively:"
   grep -qF "$WHY" "proven-$verb.log" || { echo "FAIL: the refused compose $verb does not say: $WHY"; FAIL=1; }
-  no_project_started "proven-$verb.log" "a compose $verb under the switch"
+  no_project_started "proven-$verb.log" "a compose $verb"
 done
-cleanup
-fi
-
-if half off; then
-echo "== 1. record a compose project =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" mock record \
-  -c "docker compose up" --container-name mockc-runner --name e2e --disable-tele 2>&1 | tee rec.log
-grep -q "RUNNER PASSED 3" rec.log || { echo "FAIL: the runner never completed under record"; FAIL=1; }
-assert_agent_guarded rec.log
-MOCKS=$(priced_mocks)
-echo "recorded /price/ mocks: $MOCKS"
-[ "$MOCKS" -eq 3 ] || { echo "FAIL: expected 3 recorded /price/ calls, got $MOCKS — the app was released before the proxy was armed"; FAIL=1; }
-# Compose stops the agent with the project, and it closes its mock stream
-# without a word that it handed over every mock: the recording is saved, and
-# keploy says it cannot confirm it whole, naming the set.
-grep "keploy cannot confirm this recording holds them all" rec.log | grep '"mock-set": "e2e"' >/dev/null ||
-  { echo "FAIL: a compose recording whose agent closed its stream unconfirmed was saved without saying so"; FAIL=1; }
-cleanup
-
-# Step 2 runs the form keploy's docs give, `sudo docker compose up`. keploy is
-# root here, as it is for every compose command on its Linux command line (main
-# re-executes it under sudo first), so that sudo elevates nothing: keploy drops
-# it, and compose gets the agent's token straight from keploy. Running it
-# instead would lose the token through a sudo-rs before 0.2.7, and a
-# pass-through stand-in would never start compose at all. This `sudo`, first on
-# keploy's own PATH, fails loudly if keploy runs one; assert_agent_guarded then
-# proves the token still got to the agent.
-TRIPWIRE="$(mktemp -d)"
-printf '#!/bin/sh\necho "keploy ran sudo as root: sudo $*" >&2\nexit 97\n' > "$TRIPWIRE/sudo"
-chmod +x "$TRIPWIRE/sudo"
-
-echo "== 2. replay with the dependency service DELETED (must serve from mocks), under sudo docker compose =="
-sudo env PATH="$TRIPWIRE:$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" mock replay \
-  -c "sudo docker compose -f docker-compose.nodep.yml up" --container-name mockc-runner --name e2e --disable-tele 2>&1 | tee rep.log
-RC=${PIPESTATUS[0]}
-echo "replay exit=$RC"
-[ "$RC" -eq 0 ] || { echo "FAIL: replay should pass entirely from mocks (exit 0), got $RC"; FAIL=1; }
-grep -q "RUNNER PASSED 3" rep.log || { echo "FAIL: the runner did not get all 3 answers from the mock set"; FAIL=1; }
-grep -q "keploy ran sudo as root" rep.log && { echo "FAIL: keploy, as root, ran the sudo in front of docker compose instead of dropping it"; FAIL=1; }
-assert_agent_guarded rep.log
-# --abort-on-container-exit stops the agent with the app, so the agent is gone
-# before keploy can ask it what it served. It leaves that account as it is
-# stopped, and keploy reads it out of the stopped container: the outcome must be
-# known, and this run -- every answer from the recording -- must be PROVEN.
-grep -q 'mock replay summary.*"missed": 0' rep.log || { echo "FAIL: the replay's outcome was not read back from the stopped agent (consumed/missed unknown)"; FAIL=1; }
-grep -q 'mock replay summary.*"consumed": [1-9]' rep.log || { echo "FAIL: the replay served every answer from the recording, and its outcome says it served none"; FAIL=1; }
-grep -qF 'mock replay summary (incomplete' rep.log && { echo "FAIL: the replay summary is incomplete under compose"; FAIL=1; }
-sudo grep -q '^isolated: true' keploy/e2e/last-replay.yaml || { echo "FAIL: the receipt does not prove the run isolated:"; sudo cat keploy/e2e/last-replay.yaml; FAIL=1; }
-# The test's verdict and window reached the CLI from the stopped agent.
-sudo grep -A1 -x '    - name: compose_test' keploy/e2e/last-replay-tests.yaml | grep -x '      outcome: passed' >/dev/null || { echo "FAIL: the replay does not know the scoped test passed under compose:"; sudo cat keploy/e2e/last-replay-tests.yaml; FAIL=1; }
-cleanup
-
-echo "== 3. --strict passes a compose replay it can now verify =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" mock replay \
-  -c "docker compose -f docker-compose.nodep.yml up" --container-name mockc-runner --name e2e --disable-tele --strict 2>&1 | tee strict.log
-RC=${PIPESTATUS[0]}
-echo "strict replay exit=$RC"
-grep -q "RUNNER PASSED 3" strict.log || { echo "FAIL: the runner did not complete under --strict"; FAIL=1; }
-[ "$RC" -eq 0 ] || { echo "FAIL: --strict failed a compose replay that missed nothing (exit $RC)"; FAIL=1; }
-grep -q "could not be proven" strict.log && { echo "FAIL: --strict could not read the miss list under compose"; FAIL=1; }
-cleanup
-
-echo "== 3b. --strict fails on a call the recording lacks, read back from the stopped agent =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" mock replay \
-  -c "docker compose -f docker-compose.miss.yml up" --container-name mockc-runner --name e2e --disable-tele --strict 2>&1 | tee miss.log
-RC=${PIPESTATUS[0]}
-echo "strict replay with an unrecorded call exit=$RC"
-grep -q "RUNNER PASSED 3" miss.log || { echo "FAIL: the runner did not complete"; FAIL=1; }
-[ "$RC" -eq 1 ] || { echo "FAIL: --strict must fail a replay that missed a call (exit 1), got $RC"; FAIL=1; }
-grep -q 'mock replay summary.*"missed": 1' miss.log || { echo "FAIL: the missed call was not read back from the stopped agent"; FAIL=1; }
-sudo grep -q '^failedBy: strict' keploy/e2e/last-replay.yaml || { echo "FAIL: the receipt does not blame --strict:"; sudo cat keploy/e2e/last-replay.yaml; FAIL=1; }
-cleanup
-
-echo "== 4. exit-code propagation: a failing runner must fail keploy =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" mock replay \
-  -c "docker compose -f docker-compose.fail.yml up" --container-name mockc-runner --name e2e --disable-tele 2>&1 | tee fail.log
-RC=${PIPESTATUS[0]}
-echo "failing-runner replay exit=$RC"
-[ "$RC" -eq 7 ] || { echo "FAIL: keploy must mirror the runner's exit code 7, got $RC"; FAIL=1; }
 cleanup
 
 # when_runner_passed <log> <done> <cmd...>: a case's background helper. Once
@@ -365,33 +284,6 @@ when_runner_passed() {
   [ -e "$done" ] && return 0
   "$@" || touch release
 }
-
-echo "== 5. an agent that dies mid-run is keploy's failure, not the runner's =="
-# The agent is a service in the project: when it dies, compose aborts the
-# project and stops the runner, whose exit is then compose's stop (137/143),
-# not its verdict. keploy must say its agent died and exit with its own 1.
-( when_runner_passed agentdies.log agentdies.done sh -c 'agent=$(sudo docker ps --format "{{.Names}}" | grep "^keploy-v3-" | head -1)
-  echo "killing the agent container ${agent:-<none found>}"
-  [ -n "$agent" ] && sudo docker kill "$agent" >/dev/null' ) &
-KILLER=$!
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" mock replay \
-  -c "docker compose -f docker-compose.linger.yml up" --container-name mockc-runner --name e2e --disable-tele 2>&1 | tee agentdies.log
-RC=${PIPESTATUS[0]}
-touch agentdies.done
-wait "$KILLER"
-echo "replay whose agent was killed exit=$RC"
-grep -q "RUNNER PASSED 3" agentdies.log || { echo "FAIL: the runner never got as far as the kill"; FAIL=1; }
-[ "$RC" -eq 1 ] || { echo "FAIL: keploy must exit its own 1 when its agent dies, got $RC (compose stopping the runner, mirrored as the runner's own exit)"; FAIL=1; }
-grep -q "the keploy agent stopped while the app was running" agentdies.log || { echo "FAIL: keploy did not say its agent died"; FAIL=1; }
-sudo grep -q '^failedBy: keploy' keploy/e2e/last-replay.yaml || { echo "FAIL: the receipt does not blame keploy:"; sudo cat keploy/e2e/last-replay.yaml; FAIL=1; }
-sudo grep -q '^runnerExitCode: -1' keploy/e2e/last-replay.yaml || { echo "FAIL: the receipt gives the runner an exit of its own:"; sudo cat keploy/e2e/last-replay.yaml; FAIL=1; }
-# Killed, the agent left no account of what it served: what it served and
-# missed is unknown, and must read so. Read as 0 and 0, it proves a run nobody
-# saw -- --strict passes it, and it is metered as zero.
-grep -q 'mock replay summary.*"missed": "unknown"' agentdies.log || { echo "FAIL: the replay summary gives a killed agent's outcome as known"; FAIL=1; }
-sudo grep -q '^missed: -1' keploy/e2e/last-replay.yaml || { echo "FAIL: the receipt gives a killed agent's misses as known:"; sudo cat keploy/e2e/last-replay.yaml; FAIL=1; }
-
-cleanup
 
 echo "== 6. keploy record: an agent that crashes after it was ready fails the recording (#4772) =="
 # keploy record records the project's runner. A Go crash of the agent
@@ -430,45 +322,6 @@ grep -q "RUNNER PASSED 3" recstop.log || { echo "FAIL: the runner never got as f
 grep -q '"app_exit_code": 143' recstop.log || { echo "FAIL: keploy record did not take the app's SIGTERM for a stop"; FAIL=1; }
 grep -q "failed to record" recstop.log && { echo "FAIL: keploy record says a stopped recording failed"; FAIL=1; }
 cleanup
-
-echo "== 8. keploy mock record: a test command compose never started fails the run =="
-# dep exits 0 before it is ever healthy, so compose stops the project and
-# never starts the runner, and dep did not crash, so keploy has no retry to
-# make. Compose then exits 1 or 0 by a race: v5.1.3, on GitHub's runners, stops
-# the project in a goroutine that overwrites the failed start's error. Either
-# way nothing ran, so the run must fail and the recording of step 1 must stand.
-cat > docker-compose.neverran.yml <<'YML'
-services:
-  runner:
-    image: python:3.11-slim
-    container_name: mockc-runner
-    working_dir: /w
-    volumes: [".:/w"]
-    command: ["sh", "-c", "touch /w/runner-ran"]
-    environment:
-      - KEPLOY_MOCK_AGENT
-    depends_on:
-      dep: {condition: service_healthy}
-  dep:
-    image: python:3.11-slim
-    container_name: mockc-dep
-    command: ["sh", "-c", "sleep 6; exit 0"]
-    healthcheck:
-      test: ["CMD", "false"]
-      interval: 1s
-      timeout: 3s
-      retries: 60
-YML
-SET_BEFORE=$(sudo cat keploy/e2e/mocks.yaml | md5sum)
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" mock record \
-  -c "docker compose -f docker-compose.neverran.yml up" --container-name mockc-runner --name e2e --disable-tele 2>&1 | tee neverran.log
-RC=${PIPESTATUS[0]}
-echo "mock record of a test command compose never started exit=$RC"
-[ ! -e runner-ran ] || { echo "FAIL: the case is void: compose started the runner"; FAIL=1; }
-[ "$RC" -ne 0 ] || { echo "FAIL: keploy mock record must fail a run whose test command never ran, got exit 0"; FAIL=1; }
-grep -q "test command finished successfully" neverran.log && { echo "FAIL: keploy says a test command it never ran finished successfully"; FAIL=1; }
-[ "$(sudo cat keploy/e2e/mocks.yaml | md5sum)" = "$SET_BEFORE" ] || { echo "FAIL: a run that ran nothing changed the mock set"; FAIL=1; }
-fi
 
 if [ "$FAIL" -eq 0 ]; then echo "MOCK COMPOSE E2E: PASSED"; else echo "MOCK COMPOSE E2E: FAILED"; fi
 exit "$FAIL"

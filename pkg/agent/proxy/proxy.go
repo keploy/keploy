@@ -49,7 +49,6 @@ import (
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
@@ -145,13 +144,6 @@ type Proxy struct {
 	// variables of the test bound at them, which its requests bind as they
 	// reach the application (TakeClientCases, bindCase).
 	caseBinds caseBinds
-	// serveClock tells, with the proven switch off, a call's span on the
-	// application's clock for the background check alone (learn.
-	// CallSpanOf, learn.CallSpansOf): the managers note their serves to it,
-	// Mock notes each test set's begin to it, and the parsers find it on
-	// their connection's context. The learn tracker, which tells
-	// it under the switch, is fed nothing with it off.
-	serveClock *learn.ServeClock
 	// procZones reads the zone each application process writes a wall
 	// clock of no zone in, from /proc, by the connection's origin PID
 	// (learn.WithProcZone): its calls are learned and checked in it.
@@ -414,14 +406,9 @@ type Proxy struct {
 
 	Listener net.Listener
 
-	// inflight keeps, under the proven switch or for an agent that settles
-	// its reads (settleReads), every accepted connection, so a test's end, or
-	// a read of its misses, can tell when none holds its calls (inflight.go).
+	// inflight keeps every accepted connection, so a test's end, or a read of
+	// its misses, can tell when none holds its calls (inflight.go).
 	inflight inflight
-	// settleReads is the agent's --settle-reads (models.SetupOptions.
-	// SettleReads), set at its start: a run that learns noise has its reads of
-	// a test's misses settle the test's calls first, with the switch off too.
-	settleReads bool
 	// countedFromStart: once the canary had run, before the proxy said it
 	// was ready, the kernel counted the connections to its listener and, for
 	// a proxy that holds its paired connections for their bytes, those bytes
@@ -430,11 +417,6 @@ type Proxy struct {
 	// application's (dropCounting); the proxy still routes every other
 	// connection by its pairing (usesPairing reads CountedFromStart).
 	countedFromStart atomic.Bool
-	// countingLost is why, with the switch off, the run's calls stopped
-	// being counted (dropCounting); nil while they are. countingLostCh is
-	// closed then.
-	countingLost   atomic.Pointer[error]
-	countingLostCh chan struct{}
 
 	// nodataRelayLogged dedupes the "relayed NODATA" Info log to once per
 	// (name,qtype): glibc fires A+AAAA for essentially every hostname and every
@@ -1462,14 +1444,11 @@ func New(logger *zap.Logger, info agent.DestInfo, opts *config.Config) *Proxy {
 	proxy := &Proxy{
 		logger:                    logger,
 		learnTracker:              learn.NewTracker(),
-		serveClock:                &learn.ServeClock{},
 		Port:                      opts.ProxyPort,
 		agentPort:                 opts.Agent.AgentPort,
 		IncomingProxyPort:         opts.IncomingProxyPort,
 		DNSPort:                   opts.DNSPort, // default: 26789
 		synchronous:               opts.Agent.Synchronous,
-		settleReads:               opts.Agent.SettleReads,
-		countingLostCh:            make(chan struct{}),
 		IP4:                       "127.0.0.1", // default: "127.0.0.1" <-> (2130706433)
 		IP6:                       "::1",       //default: "::1" <-> ([4]uint32{0000, 0000, 0000, 0001})
 		ipMutex:                   &sync.Mutex{},
@@ -2581,7 +2560,7 @@ func hostPortFromAuthority(authority, scheme string) (string, int) {
 // goroutine since MockManager owns a per-instance ticker that only
 // stops on Close().
 func (p *Proxy) setMockManager(m *MockManager) {
-	if provenswitch.On() && m != nil {
+	if m != nil {
 		// Every mock served in a test is an earlier place of its recording
 		// for the learn step (package matcher/learn), and each test's view
 		// carries the tracker's open test as it is installed.
@@ -2598,13 +2577,9 @@ func (p *Proxy) setMockManager(m *MockManager) {
 		// Where no test's view is in force m says it cannot tell, and a
 		// call's span then carries its test's begin as LiveSpan's does.
 		p.learnTracker.SetServeOwnerOf(m.ServeOwnerOf)
-	} else if provenswitch.On() {
+	} else {
 		// No manager serves: the tracker keeps no hold on the one it drops.
 		p.learnTracker.SetServeOwnerOf(nil)
-	} else if m != nil {
-		// With the switch off every serve is noted to the serve clock
-		// alone: a call's span for the background check.
-		m.SetServeClock(p.serveClock)
 	}
 	p.sessionMu.Lock()
 	prev := p.mockManager
@@ -2651,20 +2626,18 @@ func (p *Proxy) InitIntegrations(_ context.Context) error {
 // (countUnreadContainers). Only under the proven switch: without it the
 // agent never reads Docker.
 func (p *Proxy) bindContainerKeys(ctx context.Context) {
-	if provenswitch.On() {
-		containerkey.Default.Bind(ctx)
-		p.countUnreadContainers()
-	}
+	containerkey.Default.Bind(ctx)
+	p.countUnreadContainers()
+
 }
 
 // startContainerKeys starts a session's container keys under the proven
 // switch: fresh scopes, and the local daemon's containers indexed before the
 // app runs (containerkey). Without the switch it does nothing.
 func (p *Proxy) startContainerKeys(ctx context.Context) {
-	if provenswitch.On() {
-		containerkey.Default.Reset()
-		containerkey.Default.Watch(ctx, p.logger)
-	}
+	containerkey.Default.Reset()
+	containerkey.Default.Watch(ctx, p.logger)
+
 }
 
 // logSetupCAFailure logs that the CA's install failed with err. Terminal: the
@@ -3322,22 +3295,14 @@ func (p *Proxy) acceptedConn(ctx context.Context, raw net.Conn) (clientConn net.
 	// the listener gave, for what keys or reads it (countAccept,
 	// pairKey, the paired bytes).
 	clientConn = relay.CountClientWrites(raw)
-	if p.keepsConnections() {
-		tracked = p.inflight.trackTold(clientConn, p.flights())
-		clientConn = tracked
-	}
+	tracked = p.inflight.trackTold(clientConn, p.flights())
+	clientConn = tracked
 	// Its sequence number is taken before anything else is done
 	// with it: the agent waits on the numbers the kernel gave the
 	// connections completed to this listener (accepts.go).
 	p.countAccept(raw)
-	// A paired connection is kept too, whatever the switch says
-	// (only a counted listener pairs one): its close is read
-	// before it happens (pairbytes.go).
+	// A paired connection's close is read before it happens (pairbytes.go).
 	if p.paired.holds(raw) {
-		if tracked == nil {
-			tracked = p.inflight.trackTold(clientConn, p.flights())
-			clientConn = tracked
-		}
 		tracked.beforeClose = func() { p.pairClosing(ctx, raw, tracked) }
 		tracked.pairUse, tracked.pairRead = p.paired.useOf(raw), p.paired.readOf(raw)
 		tracked.pairHoldPastFIN = p.paired.holdPastFINOf(raw)
@@ -3479,14 +3444,6 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// which another connection may share (accepts.go).
 	var err error
 	destInfo, counted := p.pairedDest(srcConn)
-	if counted && destInfo == nil && !provenswitch.On() && p.dropCounting(srcConn) {
-		// With the switch off a connection the kernel tied to none of the
-		// application's (a NAT between them) is routed by its source port,
-		// as it always was: the run is no longer counted, and every later
-		// read of its misses is unread (CountingLost). Every other
-		// connection keeps its own pairing.
-		counted = false
-	}
 	if counted {
 		if destInfo == nil {
 			p.refuseUnpaired(srcConn)
@@ -3565,29 +3522,26 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// on Docker. The entry goes when this function returns, after the cleanup
 	// below has waited for the parsers, so every mock they record is stamped
 	// first.
-	proven := provenswitch.On()
 	// ctrKey is the connection's container key, or its label while its
 	// configuration is unread (topology's MOCKED rows); containerRepo the
 	// image repository of the container it reaches, which a mock.real
 	// container: entry names (realdeps.go).
 	var ctrKey, containerRepo string
-	if proven {
-		connID := fmt.Sprint(clientConnID)
-		// The process the connection came from, which each mock its parsers
-		// record names (starts.Registry.StampOrigin), and the test worker's
-		// instance the kernel stamped it with (StampInstance): kept
-		// until they are done, as the container key is.
-		starts.Default.NoteOriginIn(connID, destInfo.KernelPid, destInfo.Instance)
-		defer starts.Default.ForgetOrigin(connID)
-		if c, _, isContainer := containerkey.Default.Name(p.logger, connID, dstAddr); isContainer {
-			// Its key, or, while its configuration is unread, its
-			// repository and port: a container either way, never a host
-			// listener (containerkey.Label).
-			ctrKey = containerkey.Label(c)
-			containerRepo = containerkey.Repository(c.Image)
-		}
-		defer containerkey.Default.Forget(connID)
+	connID := fmt.Sprint(clientConnID)
+	// The process the connection came from, which each mock its parsers
+	// record names (starts.Registry.StampOrigin), and the test worker's
+	// instance the kernel stamped it with (StampInstance): kept
+	// until they are done, as the container key is.
+	starts.Default.NoteOriginIn(connID, destInfo.KernelPid, destInfo.Instance)
+	defer starts.Default.ForgetOrigin(connID)
+	if c, _, isContainer := containerkey.Default.Name(p.logger, connID, dstAddr); isContainer {
+		// Its key, or, while its configuration is unread, its
+		// repository and port: a container either way, never a host
+		// listener (containerkey.Label).
+		ctrKey = containerkey.Label(c)
+		containerRepo = containerkey.Repository(c.Image)
 	}
+	defer containerkey.Default.Forget(connID)
 
 	// Create a local copy of OutgoingOptions to avoid data race when multiple
 	// goroutines handle connections concurrently and modify DstCfg/Synchronous
@@ -3647,29 +3601,23 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	if tracked != nil {
 		parserCtx = integrations.WithRequestHolder(parserCtx, tracked)
 	}
-	if proven {
-		parserCtx = containerkey.WithConn(parserCtx, containerkey.Default, fmt.Sprint(clientConnID))
-		parserCtx = learn.WithTracker(parserCtx, p.learnTracker)
-		// The zone of the process that made the connection, by its origin
-		// PID: its calls' clock reads are learned and checked in it, never
-		// in the agent's (a zero zone where keploy cannot read it). A
-		// docker-mode agent, in a PID namespace of its own, reads none by
-		// a PID: it takes the zone keploy's CLI read of the app container
-		// that made the connection.
-		if p.procZones != nil {
-			z, zerr := p.procZones.Of(destInfo.KernelPid)
-			if errors.Is(zerr, learn.ErrPIDNamespace) && containerkey.TakesPushed() {
-				z, zerr = connZoneOf(ctx, appConn)
-			}
-			if zerr != nil {
-				p.logger.Debug(learn.ZoneUnreadLog+"; its calls are learned in the agent's zone, naming no zone, and a replay here checks a learned clock read in the zone its learn step named (one learned in the application's zone alone and checked at an hour or coarser must hold read in UTC too, and an hour is refused where that zone stands more than an hour from UTC), else in the agent's, refusing one cut to an hour or coarser that it learned in the application's zone alone (one learned in either zone is checked in UTC and the agent's)", zap.Uint32("pid", destInfo.KernelPid), zap.Error(zerr))
-			}
-			parserCtx = learn.WithProcZone(parserCtx, z)
+	parserCtx = containerkey.WithConn(parserCtx, containerkey.Default, fmt.Sprint(clientConnID))
+	parserCtx = learn.WithTracker(parserCtx, p.learnTracker)
+	// The zone of the process that made the connection, by its origin
+	// PID: its calls' clock reads are learned and checked in it, never
+	// in the agent's (a zero zone where keploy cannot read it). A
+	// docker-mode agent, in a PID namespace of its own, reads none by
+	// a PID: it takes the zone keploy's CLI read of the app container
+	// that made the connection.
+	if p.procZones != nil {
+		z, zerr := p.procZones.Of(destInfo.KernelPid)
+		if errors.Is(zerr, learn.ErrPIDNamespace) && containerkey.TakesPushed() {
+			z, zerr = connZoneOf(ctx, appConn)
 		}
-	} else {
-		// With the switch off a parser reads a call's span for the
-		// background check alone on the serve clock (learn.CallSpanOf).
-		parserCtx = learn.WithServeClock(parserCtx, p.serveClock)
+		if zerr != nil {
+			p.logger.Debug(learn.ZoneUnreadLog+"; its calls are learned in the agent's zone, naming no zone, and a replay here checks a learned clock read in the zone its learn step named (one learned in the application's zone alone and checked at an hour or coarser must hold read in UTC too, and an hour is refused where that zone stands more than an hour from UTC), else in the agent's, refusing one cut to an hour or coarser that it learned in the application's zone alone (one learned in either zone is checked in UTC and the agent's)", zap.Uint32("pid", destInfo.KernelPid), zap.Error(zerr))
+		}
+		parserCtx = learn.WithProcZone(parserCtx, z)
 	}
 	// A handshake made under parserCtx (a parser's STARTTLS upgrade, MySQL
 	// or Postgres; opportunistic TLS) names its leaf for the IP the client
@@ -3895,9 +3843,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		// is reached for real, so listing it would claim an isolation that
 		// did not happen. The other connections are listed below, past
 		// the last pass-through.
-		if proven {
-			p.noteMockedLocal(dstAddr, destInfo.Port, outside, ctrKey, destInfo.Instance)
-		}
+		p.noteMockedLocal(dstAddr, destInfo.Port, outside, ctrKey, destInfo.Instance)
 		if rule.Mode != models.MODE_TEST {
 			// probeMysql already dialed when it had to read the
 			// upstream greeting; dstConn then replays those bytes.
@@ -4397,7 +4343,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// after the rest (a cold JVM), or send it only once it has the server's
 	// SETTINGS (a gRPC client).
 	//
-	// Nothing is decided from a silence, with KEPLOY_PROVEN or without it:
+	// Nothing is decided from a silence, or without it:
 	// deciding from one short read sent plain HTTP/2 calls whose client wrote
 	// in pieces to the gRPC mock server, which answered them 415 with an empty
 	// body. The rest of a partial preface is read before anything is decided
@@ -4699,15 +4645,13 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// pass calls of through is listed at its first call the parser records
 	// or mocks (integrations.CallServed), so one whose every call the rule
 	// passes through is not listed.
-	if proven {
-		if httpParsed && callRulesAt(outgoingOpts.Rules, uint(destInfo.Port)) {
-			var listed sync.Once
-			parserCtx = integrations.WithCallServed(parserCtx, func() {
-				listed.Do(func() { p.noteMockedLocal(dstAddr, destInfo.Port, outside, ctrKey, destInfo.Instance) })
-			})
-		} else {
-			p.noteMockedLocal(dstAddr, destInfo.Port, outside, ctrKey, destInfo.Instance)
-		}
+	if httpParsed && callRulesAt(outgoingOpts.Rules, uint(destInfo.Port)) {
+		var listed sync.Once
+		parserCtx = integrations.WithCallServed(parserCtx, func() {
+			listed.Do(func() { p.noteMockedLocal(dstAddr, destInfo.Port, outside, ctrKey, destInfo.Instance) })
+		})
+	} else {
+		p.noteMockedLocal(dstAddr, destInfo.Port, outside, ctrKey, destInfo.Instance)
 	}
 
 	// Record-mode parsing kill switch: if record-time parsing has been
@@ -5379,18 +5323,13 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// its first test's read hands it over as the set's (beforeSetMiss).
 	p.missCutPending.Store(true)
 	p.hasTestCaptureReader.Store(false)
-	if provenswitch.On() {
-		// A new test set: what the previous set served is no earlier place
-		// of this one's, whose mocks reuse its names (package matcher/learn).
-		// A fresh agent holds no manager yet, so its first set begins on the
-		// tracker alone; the set's staging reads the tracker's set itself
-		// (MockManager.SetTrackerSetAt).
-		p.learnBoundary(func(t *learn.Tracker) { t.NewSet() })
-	} else {
-		// With the switch off the background check bounds a call's read of
-		// the app's clock by the set's begin (learn.ServeClock.SpansOf).
-		p.serveClock.NewSet()
-	}
+	// A new test set: what the previous set served is no earlier place
+	// of this one's, whose mocks reuse its names (package matcher/learn).
+	// A fresh agent holds no manager yet, so its first set begins on the
+	// tracker alone; the set's staging reads the tracker's set itself
+	// (MockManager.SetTrackerSetAt).
+	p.learnBoundary(func(t *learn.Tracker) { t.NewSet() })
+
 	if mm := p.getMockManager(); mm == nil {
 		p.setMockManager(p.shareWindows(NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), p.logger)))
 	} else {
@@ -5411,48 +5350,46 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// Whether this session's client reads its sets' ends, on the run's
 	// manager alone: no set's end read asks a test worker's (AtSetEnd).
 	p.getMockManager().SetReadsSetEnds(opts.ReadsSetEnds)
-	if provenswitch.On() {
-		// A new test set, as for the learn step above: its variables begin
-		// with none bound, the previous set's run's neither (its mocks
-		// reuse the names), and what its start-up binds before its first
-		// test is the run's, which each of its tests reads.
-		//
-		// The replay's re-registration of a set's mocks with an agent it
-		// took for replaced mid bring-up (ensureAgentHoldsStoredMocks)
-		// reaches Mock too, without StartsTestSet. Where the agent was not
-		// in fact replaced, what the start-up bound so far is forgotten
-		// here, as the learn step's tracker forgets what it served (above),
-		// so the two stay one set: a start-up call made again binds anew,
-		// and a test's use of a value bound before the repair is a miss,
-		// never an answer from a binding the learn step no longer knows.
-		//
-		// Neither is skipped for a call without StartsTestSet. The flag says
-		// a set begins; its absence does not say the set goes on: a CLI from
-		// before the flag (2026-10-17) sends none at any set. Kept across a
-		// set that does begin, the previous set's exchanges and run names,
-		// under the mock names the next set numbers afresh, would explain
-		// and answer the next set's calls as another mock's: a false pass,
-		// where forgetting at a repair is a false fail.
-		p.getMockManager().NewVariableSet()
-		// Record's full round pairs a call nothing answered with a recording
-		// another test owns: only its session sets Learn.
-		p.getMockManager().SetPairing(opts.Learn)
-		// A test's repeated read is proved by its recordings compared as
-		// the session's matcher compares the set's calls: with the set's
-		// header noise (SetRepeatReadNoise). Staged, so every test
-		// worker's manager, served now or later, proves under it too.
-		p.stage(p.getMockManager(), "repeat-read-noise", func(m *MockManager) {
-			m.SetRepeatReadNoise(opts)
-		})
-		// A session's learn step begins anew: what ends it is a filter of
-		// a set's later cycle (SetLearnEnded).
-		p.getMockManager().SetLearnEnded(false)
-		p.learnTracker.SetLearnEnded(false)
-		// Nor is it held: a test that held it belongs to the previous
-		// session (SetLearnHeld).
-		p.getMockManager().SetLearnHeld(false)
-		p.learnTracker.SetLearnHeld(false)
-	}
+	// A new test set, as for the learn step above: its variables begin
+	// with none bound, the previous set's run's neither (its mocks
+	// reuse the names), and what its start-up binds before its first
+	// test is the run's, which each of its tests reads.
+	//
+	// The replay's re-registration of a set's mocks with an agent it
+	// took for replaced mid bring-up (ensureAgentHoldsStoredMocks)
+	// reaches Mock too, without StartsTestSet. Where the agent was not
+	// in fact replaced, what the start-up bound so far is forgotten
+	// here, as the learn step's tracker forgets what it served (above),
+	// so the two stay one set: a start-up call made again binds anew,
+	// and a test's use of a value bound before the repair is a miss,
+	// never an answer from a binding the learn step no longer knows.
+	//
+	// Neither is skipped for a call without StartsTestSet. The flag says
+	// a set begins; its absence does not say the set goes on: a CLI from
+	// before the flag (2026-10-17) sends none at any set. Kept across a
+	// set that does begin, the previous set's exchanges and run names,
+	// under the mock names the next set numbers afresh, would explain
+	// and answer the next set's calls as another mock's: a false pass,
+	// where forgetting at a repair is a false fail.
+	p.getMockManager().NewVariableSet()
+	// Record's full round pairs a call nothing answered with a recording
+	// another test owns: only its session sets Learn.
+	p.getMockManager().SetPairing(opts.Learn)
+	// A test's repeated read is proved by its recordings compared as
+	// the session's matcher compares the set's calls: with the set's
+	// header noise (SetRepeatReadNoise). Staged, so every test
+	// worker's manager, served now or later, proves under it too.
+	p.stage(p.getMockManager(), "repeat-read-noise", func(m *MockManager) {
+		m.SetRepeatReadNoise(opts)
+	})
+	// A session's learn step begins anew: what ends it is a filter of
+	// a set's later cycle (SetLearnEnded).
+	p.getMockManager().SetLearnEnded(false)
+	p.learnTracker.SetLearnEnded(false)
+	// Nor is it held: a test that held it belongs to the previous
+	// session (SetLearnHeld).
+	p.getMockManager().SetLearnHeld(false)
+	p.learnTracker.SetLearnHeld(false)
 
 	// Drop any per-worker scopes from a prior session so a crashed worker that
 	// never sent /agent/scope/end cannot leak an allowlist that mis-scopes a
@@ -6038,9 +5975,8 @@ func (p *Proxy) giveExactOn(m *MockManager, test string, b models.VariableBindin
 	if err := m.GiveExactTest(test, b); err != nil {
 		return err
 	}
-	if provenswitch.On() {
-		p.learnTracker.GiveValue(learn.TestGiven(b.Mock, b.Name, b.Recorded, b.Value))
-	}
+	p.learnTracker.GiveValue(learn.TestGiven(b.Mock, b.Name, b.Recorded, b.Value))
+
 	return nil
 }
 
@@ -6182,9 +6118,8 @@ func (p *Proxy) learnBoundary(step func(*learn.Tracker)) {
 // (learn.Tracker.GiveRequest), so a call the request releases reads its
 // window with it.
 func (p *Proxy) TakeTestRequest(req *models.TestRequest) {
-	if provenswitch.On() {
-		p.learnTracker.GiveRequest(req)
-	}
+	p.learnTracker.GiveRequest(req)
+
 }
 
 // BeginTestCaseCapture is BeginTestErrorCapture of a test keploy test opens
@@ -6222,9 +6157,6 @@ var _ agent.ClientTestsReader = (*Proxy)(nil)
 // learn.Tracker.SetCases), and the test's variables bound at them
 // (caseBinds), under the proven switch.
 func (p *Proxy) TakeClientCases(test string, cases []models.ClientCase) {
-	if !provenswitch.On() {
-		return
-	}
 	cs := make([]learn.ClientCase, 0, len(cases))
 	for i := range cases {
 		cs = append(cs, learn.ClientCase{Name: cases[i].Name, Req: &cases[i].Req})
@@ -6240,7 +6172,7 @@ var _ agent.ClientCasesTaker = (*Proxy)(nil)
 // or a variable of the test is bound at one not yet paired (caseBinds), under
 // the proven switch.
 func (p *Proxy) WantsIncoming() bool {
-	return provenswitch.On() && (p.learnTracker.WantsIncoming() || p.caseBinds.wants())
+	return (p.learnTracker.WantsIncoming() || p.caseBinds.wants())
 }
 
 // TakeIncoming gives the learn step a request of the running client test
@@ -6251,10 +6183,9 @@ func (p *Proxy) WantsIncoming() bool {
 // unread says why keploy could not read it, "" where it could, and words
 // are the words of what it could not read (learn.Tracker.IncomingWords).
 func (p *Proxy) TakeIncoming(req *models.HTTPReq, unread string, words *learn.RequestWords, at time.Time) {
-	if provenswitch.On() {
-		p.learnTracker.IncomingWords(req, unread, words, at)
-		p.bindCase(req, unread, at)
-	}
+	p.learnTracker.IncomingWords(req, unread, words, at)
+	p.bindCase(req, unread, at)
+
 }
 
 // TakeComing gives the learn step a request of the running client test
@@ -6270,9 +6201,6 @@ func (p *Proxy) TakeIncoming(req *models.HTTPReq, unread string, words *learn.Re
 // it; words says whether the learn step took it, which alone reads a
 // body's words.
 func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *learn.RequestWords) (done func(*models.HTTPReq, string, *learn.RequestWords), words bool) {
-	if !provenswitch.On() {
-		return nil, false
-	}
 	learned, bind := p.learnTracker.IncomingComing(req, at, passed), p.pairCase(req, learn.ComingUnread)
 	if learned == nil && bind == nil {
 		return nil, false
@@ -6298,9 +6226,8 @@ func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *lea
 // in its recording (agent.RecordedBeginTaker; learn.Tracker.RecordedBegin),
 // under the proven switch.
 func (p *Proxy) TakeRecordedBegin(at time.Time) {
-	if provenswitch.On() {
-		p.learnTracker.RecordedBegin(at)
-	}
+	p.learnTracker.RecordedBegin(at)
+
 }
 
 var _ agent.RecordedBeginTaker = (*Proxy)(nil)
@@ -6312,15 +6239,6 @@ func (p *Proxy) SetAppClock(f func(real time.Time) (time.Time, bool)) {
 }
 
 var _ agent.AppClockSetter = (*Proxy)(nil)
-
-// SetBackgroundClock makes the background check read, with the proven
-// switch off, the app's clock through f (agent.BackgroundClockSetter): the
-// serve clock's (learn.ServeClock.SetClock). The learn step reads none.
-func (p *Proxy) SetBackgroundClock(f func(real time.Time) (time.Time, bool)) {
-	p.serveClock.SetClock(f)
-}
-
-var _ agent.BackgroundClockSetter = (*Proxy)(nil)
 
 // SetAppClockRun makes the learn step read, through f, where the app's
 // clock's run to a real instant began (agent.AppClockRunSetter).
@@ -6526,7 +6444,7 @@ func (p *Proxy) warmLearnSet() (<-chan learn.SetUse, error) {
 	if m == nil {
 		return nil, errNoMockManager
 	}
-	if !provenswitch.On() || !m.learns() {
+	if !m.learns() {
 		return nil, nil
 	}
 	return p.learnTracker.WarmSet(func(visit func(*models.Mock) bool) error {
@@ -7365,21 +7283,6 @@ func (p *Proxy) SetOpenTestAbsentHeaderNames(testID string, propagated, hopMinte
 	}
 }
 
-// SetOpenTestAbsentHeaderRules atomically installs or clears the open test ID,
-// Rule 1 absent agent-header sets, per-test ExcusedAbsentHeaderNames, and
-// TolerateAbsentHeaderKeys on the proxy's mock manager.
-func (p *Proxy) SetOpenTestAbsentHeaderRules(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool) {
-	if m := p.getMockManager(); m != nil {
-		m.SetOpenTestAbsentHeaderRules(testID, propagated, hopMinted, mintedKeys, excusedNames, tolerateAbsentKeys)
-	}
-}
-
-// SetExplicitWorkerStartupMocks records the mock names explicitly listed in
-// Mapping.Worker and Mapping.Startup on the proxy's mock manager.
-func (p *Proxy) SetExplicitWorkerStartupMocks(names []string) {
-	_ = p.stageOn("explicitWorkerStartup", func(m *MockManager) { m.SetExplicitWorkerStartupMocks(names) })
-}
-
 // DrainExcusedAbsentHeaderNames returns and clears the absent-header-name
 // excusals recorded for testID on the proxy's mock manager.
 func (p *Proxy) DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader {
@@ -7436,7 +7339,7 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 				zap.String("reason", reason))
 		}
 	}
-	if provenswitch.On() && w == &p.missWindow {
+	if w == &p.missWindow {
 		// The learn step's earlier places are the running test's.
 		p.learnBoundary(func(t *learn.Tracker) {
 			if awaits {
@@ -7473,9 +7376,7 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 	// What was missed before the set's mocks were staged was cut there
 	// (cutMissesAtSetStart).
 	if carry {
-		closedAfter := ""
 		if w == &p.missWindow {
-			closedAfter = p.nonExactClosedTest
 			p.nonExactClosedTest = ""
 		}
 		for _, err := range between {
@@ -7498,24 +7399,16 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 			case isBefore, isEarlier:
 			case w.markedBeforeFirstTest(err):
 				err = asBeforeSet(err)
-			case provenswitch.On() && madeOutsideEveryTest(err):
+			case madeOutsideEveryTest(err):
 				if isCarryOver {
 					err = carryOver.error
 				}
 				err = betweenTestsMiss{err}
-			case provenswitch.On() && madeInATestView(err):
+			case madeInATestView(err):
 				if isCarryOver {
 					err = carryOver.error
 				}
 				err = lateInTestMiss{err}
-			case !provenswitch.On() && closedAfter != "":
-				if isCarryOver {
-					err = carryOver.error
-				} else if madeInATestView(err) {
-					err = lateInTestMiss{err}
-				} else {
-					err = betweenTestsMiss{err}
-				}
 			}
 			if !acc.addBounded(err, maxPendingMockErrors) {
 				p.missDroppedForRoom(err)
@@ -7630,7 +7523,7 @@ func (p *Proxy) WithdrawTestErrorCapture() { p.withdrawCaptureOn(&p.missWindow) 
 // withdrawCaptureOn is WithdrawTestErrorCapture on the misses window w
 // (openCaptureOn).
 func (p *Proxy) withdrawCaptureOn(w *missWindow) {
-	if provenswitch.On() && w == &p.missWindow {
+	if w == &p.missWindow {
 		p.learnBoundary(func(t *learn.Tracker) { t.End() })
 	}
 	p.captureMu.Lock()
@@ -7642,9 +7535,8 @@ func (p *Proxy) withdrawCaptureOn(w *missWindow) {
 
 // EndTestErrorCapture stops collecting errors and returns all accumulated errors.
 func (p *Proxy) EndTestErrorCapture() []error {
-	if provenswitch.On() {
-		p.learnBoundary(func(t *learn.Tracker) { t.End() })
-	}
+	p.learnBoundary(func(t *learn.Tracker) { t.End() })
+
 	acc := p.activeTestErrors.Swap(nil)
 	p.testWindows.Add(1)
 	if acc != nil {
@@ -7785,7 +7677,7 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 			rawErrs = append(rawErrs, acc.drain()...)
 		}
 		p.testWindows.Add(1)
-		if provenswitch.On() && w == &p.missWindow {
+		if w == &p.missWindow {
 			// The test is over: no test is open until the next one begins.
 			p.learnBoundary(func(t *learn.Tracker) { t.End() })
 		}
@@ -7970,7 +7862,7 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 		// decided it only after that test's end was read. It is the set's
 		// too, never the reading test's. An earlier set's test's call
 		// (earlierSetMiss) is no call of this set's.
-		madeElsewhere := !isBefore && !isEarlier && endRead && (provenswitch.On() || p.nonExactWindowClosing.Load())
+		madeElsewhere := !isBefore && !isEarlier && endRead
 		for i := first; i < len(errs); i++ {
 			if isLate || (madeElsewhere && errs[i].Marked.Test != "" && errs[i].Marked.Test != endOf) {
 				errs[i].Late = true
@@ -8115,33 +8007,6 @@ func (p *Proxy) mockFailedFrom(ctx context.Context, logger *zap.Logger, err erro
 	return err
 }
 
-// missInOpenTestWindow reports whether a miss for worker inst occurred while a
-// test window was open. Misses with no open test window are summarized once at
-// the end of the test set, so the agent logs them at Debug rather than Warn.
-func (p *Proxy) missInOpenTestWindow(inst uint32, r *models.MockMismatchReport) bool {
-	if r != nil && r.Mark != models.RoundUnmarked {
-		return r.MarkedInTest
-	}
-	m := p.missManager(inst)
-	if m == nil {
-		return true
-	}
-	return m.WindowSnapshot().Active
-}
-
-// mismatchLog is how the mock-mismatch line is logged: Debug under the proven
-// switch, for misses outside any open test window (which the test-set summary
-// reports once), and under keploy test sessions with an end-of-run replay
-// reader (hasTestCaptureReader, where the end-of-run outgoing-diff table or
-// failure blocks report each miss once). Keep Warn only for sessions with no
-// end-of-run replay reader (agent-only or `keploy mock` flows).
-func (p *Proxy) mismatchLog(inOpenWindow bool) func(string, ...zap.Field) {
-	if provenswitch.On() || !inOpenWindow || p.hasTestCaptureReader.Load() {
-		return p.logger.Debug
-	}
-	return p.logger.Warn
-}
-
 // sendMockNotFoundErrorFrom builds a ParserError from a mock-miss error,
 // extracting the MismatchReport if the error carries one, for a call from
 // process pid (0 when the redirect gave none) of test worker inst (0: none):
@@ -8222,7 +8087,7 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	// line, redacted; where keploy runs in a PID namespace of its own, no
 	// name, why, and its kernel pid (starts.Registry.SourceOf). A copy, as
 	// above.
-	if r := proxyErr.MismatchReport; r != nil && r.Source == nil && pid != 0 && provenswitch.On() {
+	if r := proxyErr.MismatchReport; r != nil && r.Source == nil && pid != 0 {
 		if src := starts.Default.SourceOf(pid); src != nil {
 			stamped := *r
 			stamped.Source = src
@@ -8388,11 +8253,11 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 		if r.BackgroundRule != "" {
 			fields = append(fields, zap.String("background_rule", r.BackgroundRule))
 		}
-		p.mismatchLog(p.missInOpenTestWindow(inst, r))("mock mismatch: no matching mock for outgoing call", fields...)
+		p.logger.Debug("mock mismatch: no matching mock for outgoing call", fields...)
 	} else {
 		// The error's kind and size, never its text: a parser that built
 		// no report may have written the call into it, quoted or not.
-		p.mismatchLog(p.missInOpenTestWindow(inst, nil))("mock mismatch: no matching mock for outgoing call (no structured report)",
+		p.logger.Debug("mock mismatch: no matching mock for outgoing call (no structured report)",
 			zap.String("error_type", fmt.Sprintf("%T", err)), zap.Int("error_bytes", len(err.Error())), zap.Bool("no_mock_matched", errors.Is(err, models.ErrNoMockMatched)))
 	}
 	if r := proxyErr.MismatchReport; (r != nil && r.Answer == "") || (r == nil && errors.Is(err, models.ErrNoMockMatched)) {
@@ -8402,8 +8267,6 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	if m != nil {
 		if w := p.missWindowOf(inst); w != nil && w.setStaged.Load() > 0 && !m.HasAnyTestOrScopeFired() {
 			toSend = asBeforeSet(proxyErr)
-		} else if !provenswitch.On() && m.isCarryOverCandidate(proxyErr.MismatchReport) {
-			toSend = carryOverMiss{proxyErr}
 		}
 	}
 	p.SendError(toSend)
@@ -8417,10 +8280,8 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 func (p *Proxy) MockActivity() (consumed, missed, inFlight int, inFlightCounted bool) {
 	consumed = p.totalConsumed()
 	missed = int(p.totalMissed.Load())
-	if p.keepsConnections() {
-		inFlight, _ = p.InFlightState(true)
-		inFlightCounted = true
-	}
+	inFlight, _ = p.InFlightState(true)
+	inFlightCounted = true
 	return consumed, missed, inFlight, inFlightCounted
 }
 
@@ -8556,20 +8417,6 @@ func pidToUint32(pid int) uint32 {
 		return 0
 	}
 	return uint32(pid)
-}
-
-func (p *Proxy) trackTree(conn net.Conn, owner int) func() {
-	p.treeMu.Lock()
-	if p.tree == nil {
-		p.tree = map[net.Conn]int{}
-	}
-	p.tree[conn] = owner
-	p.treeMu.Unlock()
-	return func() {
-		p.treeMu.Lock()
-		delete(p.tree, conn)
-		p.treeMu.Unlock()
-	}
 }
 
 // logSelfCalls logs how many self-calls the run passed through, and how many
@@ -8708,10 +8555,9 @@ func (p *Proxy) serveTreeListener(ctx context.Context, srcConn net.Conn, dest *a
 	// listener the tree owns is always the run's own and always live, and
 	// any other local listener is a dependency, recorded and mocked, and
 	// listed (design v14 §3.1).
-	proven := provenswitch.On()
 	if owner == 0 || !descends(owner, int(p.appPID)) {
 		p.logger.Debug("the destination is not a process the test command started", zap.String("destination", dstAddr), zap.Int("owner", owner), zap.Bool("listening", listening))
-		if proven && (listening || recorded.has(dest.Port)) {
+		if listening || recorded.has(dest.Port) {
 			// Listed whether or not anything listens there now: a
 			// recorded local dependency that is not running (CI) is
 			// mocked all the same, and may be the app under test. A call
@@ -8722,43 +8568,21 @@ func (p *Proxy) serveTreeListener(ctx context.Context, srcConn net.Conn, dest *a
 		return false, outside, nil
 	}
 	seeProcess(Process{Pid: pidToUint32(owner)})
-	if !proven && starts.Default.Dependency(pidToUint32(owner)) {
-		p.logger.Debug("the destination is a dependency the tests started; recording and serving it as mocks", zap.String("destination", dstAddr), zap.Int("owner", owner))
-		starts.Default.Child(conn)
-		return false, nil, nil
-	}
-	// A port the recording called as a (non-child) outside dependency stays on
-	// the mock path even when something in the run's tree now listens there:
-	// those recorded responses are the dependency's, and serving the live
-	// listener would skip the mock the test set is built on. A genuine
-	// self-call is unaffected — an app's own ingress port is never a recorded
-	// dependency destination. Not under the proven switch: there a listener
-	// of the run's tree is live whatever a recording says (design v14 §3.1),
-	// and a recording that mocked it leaves its mocks unconsumed (U11).
-	if !proven && ip.IsLoopback() && RecordedPort(dest.Port) {
-		p.logger.Debug("the destination is a port the recording called as an outside dependency; serving it as mocks", zap.String("destination", dstAddr), zap.Int("owner", owner))
-		return false, nil, nil
-	}
 	caller, unnamed := callerOf(dest)
-	// A mock.real destination (proven switch only) that the tree's listener
-	// serves is reached through it: counted as a relay to the destination
-	// would be (treeRealConn), or the run, whose recordings list it, fails
-	// as never reaching it.
+	// A mock.real destination that the tree's listener serves is reached
+	// through it: counted as a relay to the destination would be
+	// (treeRealConn), or the run, whose recordings list it, fails as never
+	// reaching it.
 	realLabel, isReal := p.realLabelAt(dstAddr)
 	var realID int64
 	if isReal {
 		realID, _ = strconv.ParseInt(conn, 10, 64)
 	}
-	if proven {
-		// A call to a listener another process of the tree owns is LIVE,
-		// listed per test; one a process makes to its own listener (an
-		// in-process test server) is not.
-		if caller != owner {
-			srcConn = p.liveConn(srcConn, owner, dest.Port, dest.Instance)
-		}
-	} else {
-		// Only app marking closes these (closeDependencyConns).
-		defer p.trackTree(srcConn, owner)()
+	// A call to a listener another process of the tree owns is LIVE,
+	// listed per test; one a process makes to its own listener (an
+	// in-process test server) is not.
+	if caller != owner {
+		srcConn = p.liveConn(srcConn, owner, dest.Port, dest.Instance)
 	}
 	// A self-call: the destination is a listener owned by the run's own process
 	// tree, so it is passed through to the real handler instead of served from a

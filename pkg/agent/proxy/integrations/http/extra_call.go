@@ -6,7 +6,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -158,7 +157,7 @@ func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integration
 // that is what each reports. The caller leaves an extra call's diagnosis as
 // the match found it.
 func (h *HTTP) answeredDiag(ctx context.Context, input *req, mockDb integrations.MockMemDb, diag *matchDiag, headerNoise, bodyNoise map[string][]string, urlNoise []string) *matchDiag {
-	if !provenswitch.On() || (diag != nil && (diag.variable != nil || diag.answered != nil)) {
+	if diag != nil && (diag.variable != nil || diag.answered != nil) {
 		return diag
 	}
 	consumed, _ := integrations.ConsumedInCallView(mockDb)
@@ -248,20 +247,10 @@ func (a answeredOnly) AbsentNameOK(key string) bool {
 // a no-op so dry matching on answeredOnly never mutates per-test attribution.
 func (answeredOnly) RecordExcusedAbsentHeaderNames(*models.Mock, []models.ExcusedAbsentHeader) {}
 
-// TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator as
-// fail-closed false so dry matching on answeredOnly never enters the Pass-1
-// lenient absent-header-key fallback tier.
-func (answeredOnly) TolerateAbsentHeaderKeys() bool { return false }
-
-// IsExplicitWorkerOrStartup implements integrations.Pass1AbsentTolerator as
-// fail-closed false on answeredOnly.
-func (answeredOnly) IsExplicitWorkerOrStartup(string) bool { return false }
-
 var (
 	_ integrations.AbsentPropagatedMatcher = answeredOnly{}
 	_ integrations.AbsentVerdictMatcher    = answeredOnly{}
 	_ integrations.AbsentNamesMatcher      = answeredOnly{}
-	_ integrations.Pass1AbsentTolerator    = answeredOnly{}
 )
 
 func (a answeredOnly) GetPerTestMocksInWindow() ([]*models.Mock, error) { return a.mocks, nil }

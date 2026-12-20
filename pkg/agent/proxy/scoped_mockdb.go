@@ -554,7 +554,6 @@ var (
 	_ integrations.AbsentPropagatedMatcher = (*scopedMockDb)(nil)
 	_ integrations.AbsentVerdictMatcher    = (*scopedMockDb)(nil)
 	_ integrations.AbsentNamesMatcher      = (*scopedMockDb)(nil)
-	_ integrations.Pass1AbsentTolerator    = (*scopedMockDb)(nil)
 )
 
 // AbsentOK forwards integrations.AbsentPropagatedMatcher through scopedMockDb.
@@ -598,18 +597,6 @@ func (s *scopedMockDb) AbsentNameOK(key string) bool {
 // through scopedMockDb.
 func (s *scopedMockDb) RecordExcusedAbsentHeaderNames(mk *models.Mock, excusals []models.ExcusedAbsentHeader) {
 	integrations.RecordExcusedAbsentHeaderNames(s.MockMemDb, mk, excusals)
-}
-
-// TolerateAbsentHeaderKeys forwards integrations.Pass1AbsentTolerator through
-// scopedMockDb.
-func (s *scopedMockDb) TolerateAbsentHeaderKeys() bool {
-	return integrations.TolerateAbsentHeaderKeysFor(s.MockMemDb)
-}
-
-// IsExplicitWorkerOrStartup forwards integrations.Pass1AbsentTolerator through
-// scopedMockDb.
-func (s *scopedMockDb) IsExplicitWorkerOrStartup(name string) bool {
-	return integrations.IsExplicitWorkerOrStartupFor(s.MockMemDb, name)
 }
 
 // passThrough reports whether this view passes every read and consume

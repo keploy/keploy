@@ -87,7 +87,8 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 		{Key: "AUTH_EMPTY", Recorded: "Bearer tok-emptied-secret", Replayed: "", Kind: models.EnvRewriteKindEnv},
 	}
 
-	for _, proven := range []bool{false, true} {
+	{
+		proven := true
 		mode := "proven_off"
 		if proven {
 			mode = "proven_on"

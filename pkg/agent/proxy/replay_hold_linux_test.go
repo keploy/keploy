@@ -56,67 +56,61 @@ func TestReplay_ThroughTheProxyAMarkedHoldOutlastsTheAppsFIN(t *testing.T) {
 			{"not marked/the app closes after the answer", false, false},
 		} {
 			for _, tracked := range []bool{false, true} {
-				for _, proven := range []string{"", "1"} {
-					name := kind + "/" + row.name + map[bool]string{true: "/tracked", false: ""}[tracked] + "/KEPLOY_PROVEN=" + proven
-					t.Run(name, func(t *testing.T) {
-						t.Setenv("KEPLOY_PROVEN", proven)
-						app, src := acceptedConn(t)
-						p := replayProxyTo(t, "10.96.0.9:80", models.OutgoingOptions{}, heldMock(kind, row.marked))
-						p.errChannel = make(chan error, 8)
-						p.Integrations = map[integrations.IntegrationType]integrations.Integrations{integrations.HTTP: httpint.New(zap.NewNop())}
-						p.integrationsPriority = []ParserPriority{{Priority: 1, ParserType: integrations.HTTP}}
-						var conn net.Conn = src
-						if tracked {
-							conn = (&inflight{}).track(src.Conn)
-						}
-						ctx, cancel := context.WithCancel(context.Background())
-						t.Cleanup(cancel)
-						done := make(chan error, 1)
-						go func() { done <- p.handleConnection(ctx, conn) }()
-						if _, err := io.WriteString(app, request); err != nil {
-							t.Fatal(err)
-						}
-						if row.halfClose {
-							if err := app.CloseWrite(); err != nil {
-								t.Fatal(err)
-							}
-						}
-						got := make([]byte, len(want))
-						_ = app.SetReadDeadline(time.Now().Add(10 * time.Second)) // turns a hang into a failure
-						if _, err := io.ReadFull(app, got); err != nil || string(got) != want {
-							t.Fatalf("the app read %q (%v); want %q", got, err, want)
-						}
-						// The app's own timeout: nothing more, and no end, comes.
-						_ = app.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-						if n, err := app.Read(make([]byte, 1)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
-							t.Fatalf("after the answer the app read %d byte(s), %v; want nothing until its own timeout", n, err)
-						}
-						if !row.halfClose {
-							if err := app.CloseWrite(); err != nil {
-								t.Fatal(err)
-							}
-						}
-						if !row.marked {
-							select {
-							case <-done:
-							case <-time.After(10 * time.Second): // turns a hang into a failure
-								t.Fatal("handleConnection did not return at the app's FIN after the answer")
-							}
-							return
-						}
-						select {
-						case err := <-done:
-							t.Fatalf("handleConnection returned %v past the app's FIN, "+
-								"before the run's end; want the connection held", err)
-						case <-time.After(200 * time.Millisecond):
-						}
-						cancel()
-						select {
-						case <-done:
-						case <-time.After(10 * time.Second): // turns a hang into a failure
-							t.Fatal("handleConnection did not return at the run's end")
-						}
-					})
+				app, src := acceptedConn(t)
+				p := replayProxyTo(t, "10.96.0.9:80", models.OutgoingOptions{}, heldMock(kind, row.marked))
+				p.errChannel = make(chan error, 8)
+				p.Integrations = map[integrations.IntegrationType]integrations.Integrations{integrations.HTTP: httpint.New(zap.NewNop())}
+				p.integrationsPriority = []ParserPriority{{Priority: 1, ParserType: integrations.HTTP}}
+				var conn net.Conn = src
+				if tracked {
+					conn = (&inflight{}).track(src.Conn)
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				t.Cleanup(cancel)
+				done := make(chan error, 1)
+				go func() { done <- p.handleConnection(ctx, conn) }()
+				if _, err := io.WriteString(app, request); err != nil {
+					t.Fatal(err)
+				}
+				if row.halfClose {
+					if err := app.CloseWrite(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				got := make([]byte, len(want))
+				_ = app.SetReadDeadline(time.Now().Add(10 * time.Second)) // turns a hang into a failure
+				if _, err := io.ReadFull(app, got); err != nil || string(got) != want {
+					t.Fatalf("the app read %q (%v); want %q", got, err, want)
+				}
+				// The app's own timeout: nothing more, and no end, comes.
+				_ = app.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+				if n, err := app.Read(make([]byte, 1)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("after the answer the app read %d byte(s), %v; want nothing until its own timeout", n, err)
+				}
+				if !row.halfClose {
+					if err := app.CloseWrite(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !row.marked {
+					select {
+					case <-done:
+					case <-time.After(10 * time.Second): // turns a hang into a failure
+						t.Fatal("handleConnection did not return at the app's FIN after the answer")
+					}
+					return
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("handleConnection returned %v past the app's FIN, "+
+						"before the run's end; want the connection held", err)
+				case <-time.After(200 * time.Millisecond):
+				}
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second): // turns a hang into a failure
+					t.Fatal("handleConnection did not return at the run's end")
 				}
 			}
 		}

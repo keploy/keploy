@@ -30,7 +30,8 @@ func dropLines(logs *observer.ObservedLogs) []observer.LoggedEntry {
 // is judged as without the mark (such a call fails nothing). A set whose
 // recording dropped none says nothing of a drop.
 func TestRunTestSet_ACallOutsideEveryTestInASetWhoseRecordingDroppedMocksIsNamedBesideTheDrop(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	{
+		proven := true
 		for _, tc := range []struct {
 			name    string
 			reads   func() ([]models.UnmatchedCall, error)
@@ -87,7 +88,8 @@ func TestRunTestSet_ACallOutsideEveryTestInASetWhoseRecordingDroppedMocksIsNamed
 // in the one WARN beside the drop. Under the switch the test's miss leaves
 // the set not judged, its reason naming the drop: nothing names it again.
 func TestRunTestSet_ATestsMissAndAStartupLookupNameTheDropOnce(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	{
+		proven := true
 		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
 			provenOn(t, proven)
 			reads := func() ([]models.UnmatchedCall, error) {
@@ -150,7 +152,6 @@ func (c droppedWithPostScript) Read(ctx context.Context, id string) (*models.Tes
 // after the set's post-script, is read just before the report: the drop is
 // named beside it too.
 func TestRunTestSet_ALookupTheAppMakesAsItStopsIsNamedBesideTheDropWithTheSwitchOff(t *testing.T) {
-	provenOn(t, false)
 	h := newPartialRunHarness(t, 2, 0)
 	withSetDir(t, h)
 	logs := observeWarnings(h)

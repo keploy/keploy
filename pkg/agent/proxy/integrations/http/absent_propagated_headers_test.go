@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // absentTestDb wraps mockMemDb with an in-memory AbsentPropagatedMatcher that
@@ -128,7 +127,6 @@ func markedRecorded(name, path string, headers map[string]string, body string, p
 
 func runHTTPMatch(t *testing.T, proven string, db integrations.MockMemDb, input *req, headerNoise map[string][]string) (*models.Mock, *matchDiag) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, proven)
 	hn := map[string][]string{}
 	if proven == "1" {
 		hn = models.ProvenFlakyHeaderNoise()
@@ -149,7 +147,8 @@ func runHTTPMatch(t *testing.T, proven string, db integrations.MockMemDb, input 
 // Marked propagated key absent live + open test incoming value matches
 // recorded value -> PASS in both non-proven and KEPLOY_PROVEN=1 modes.
 func TestAbsentPropagatedHeader_MarkedAbsentMatchingOpenTestPasses(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
 			m := markedRecorded("mock-a", "/orders", map[string]string{
 				"Content-Type": "application/json",
@@ -207,7 +206,8 @@ func TestAbsentPropagatedHeader_MarkedPresentLiveDifferentValueFails(t *testing.
 // non-proven & KEPLOY_PROVEN=1), and excused trail is recorded ONLY on served
 // mock A, never on rejected candidate B.
 func TestAbsentPropagatedHeader_TwoMocksDifferentTenantServesMatchingOnly(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
 			// Put mock-b FIRST to prove mock-b is evaluated and rejected before mock-a wins.
 			mockB := markedRecorded("mock-b", "/items", map[string]string{
@@ -240,7 +240,8 @@ func TestAbsentPropagatedHeader_TwoMocksDifferentTenantServesMatchingOnly(t *tes
 
 // Marked key absent live, open test lacks key or value differs -> FAIL.
 func TestAbsentPropagatedHeader_MissingOrMismatchedOpenTestValueFails(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		for _, tc := range []struct {
 			name string
 			open map[string]string
@@ -274,7 +275,8 @@ func TestAbsentPropagatedHeader_MissingOrMismatchedOpenTestValueFails(t *testing
 // header key(s) with a next_step pointing to globalNoise (and does NOT falsely
 // accuse already-excused marked headers).
 func TestAbsentPropagatedHeader_UnmarkedAbsentKeyFailsAndNamesHeaderInMissReport(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
 			m := markedRecorded("mock-a", "/checkout", map[string]string{
 				"Content-Type":    "application/json",
@@ -343,7 +345,8 @@ func TestAbsentPropagatedHeader_LiveAddsKeyAbsentFromRecordingFailsUnderExact(t 
 }
 
 func TestAbsentHopMintedAndMintedAgentKeys_HTTP1InBothModes(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
 			t.Run("hop_minted_matching_value_passes_and_records_trail", func(t *testing.T) {
 				m := recorded("mock-hop", "/route", map[string]string{
@@ -526,7 +529,6 @@ func (d *absentOwnRepeatDb) UpdateUnFilteredMock(old, next *models.Mock) bool {
 // RecordServedAbsentExcused) so an extra HTTP/1 repeat with a dropped agent
 // header is recognized by ownCall and extraCall and refuses a background mock.
 func TestAbsentAgentHeader_OwnCallAndExtraCallRefuseBackgroundUnderProven(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ownMock := markedRecorded("mock-own", "/orders", map[string]string{
 		"Content-Type": "application/json",
 		"X-Tenant-Id":  "tenant-a",
@@ -587,7 +589,6 @@ func TestAbsentAgentHeader_OwnCallAndExtraCallRefuseBackgroundUnderProven(t *tes
 // chainNext records excused absent headers on the served mock when a once-chain
 // serves a recording via strictDiff.
 func TestChainNextRecordsServedAbsentExcused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	m := markedRecorded("mock-chain", "/touch", map[string]string{
 		"Content-Type": "application/json",
 		"X-Tenant-Id":  "tenant-a",

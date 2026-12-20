@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // ratesRule declares GET http://deps/echo/rates a session call exactly, by its
@@ -34,7 +33,7 @@ func provenName(mode string) string {
 // 6s; neither recorded the call. It installs no view.
 func holderSet(t *testing.T, mode string, otherAt time.Duration, rules ...models.SessionCallRule) *MockManager {
 	t.Helper()
-	t.Setenv(provenswitch.Env, mode)
+	_ = mode
 	declareSessionCalls(t, rules...)
 	startup := startUpCall("mock-0", 0, "/echo/rates", "R0")
 	other := startUpCall("mock-1", otherAt, "/echo/rates", "R1")
@@ -154,7 +153,7 @@ const (
 // what T1's n calls to GET /echo/rates were answered, "miss" for a miss.
 func t1Answers(t *testing.T, mode string, bg, noWindow bool, rules []models.SessionCallRule, pool, worker []string, recs func() []*models.Mock, unoffered string, n int) []string {
 	t.Helper()
-	t.Setenv(provenswitch.Env, mode)
+	_ = mode
 	declareSessionCalls(t, rules...)
 	staged := recs()
 	var windows []models.TestWindow
@@ -317,7 +316,7 @@ func TestBetweenTestsADeclaredCallIsServedWhileAnotherTestHoldsIt(t *testing.T) 
 			ratesAnswered(t, mm, "R0", "the call between T1 and T2")
 		})
 		t.Run(provenName(mode)+"/an undeclared call beside a declared one", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, mode)
+			_ = mode
 			cfgRule := models.SessionCallRule{Host: "deps", Method: "GET", PathPrefix: "/echo/cfg"}
 			declareSessionCalls(t, cfgRule, models.SessionCallRule{Host: "deps", Method: "GET", PathPrefix: "/echo/r"})
 			rates := startUpCall("mock-0", 0, "/echo/rates", "R0")
@@ -338,7 +337,6 @@ func TestBetweenTestsADeclaredCallIsServedWhileAnotherTestHoldsIt(t *testing.T) 
 		})
 	}
 	t.Run("background rules", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		declareSessionCalls(t, ratesRule)
 		rates := startUpCall("mock-0", 0, "/echo/rates", "R0")
 		// mock-p states no lifetime (workerProbe), so no rule declares it,
@@ -454,7 +452,7 @@ func TestAWalkOfAnUndeclaredCallIsAsBeforeBesideADeclaredOne(t *testing.T) {
 	t.Run("worker scope", func(t *testing.T) {
 		for _, mode := range provenModes {
 			t.Run(provenName(mode), func(t *testing.T) {
-				t.Setenv(provenswitch.Env, mode)
+				_ = mode
 				declareSessionCalls(t, cfgRule)
 				cfg := startUpCall("mock-c", 0, "/echo/cfg", "C")
 				w := workerProbe("mock-w", 500*time.Millisecond, "/echo/rates", "W")
@@ -481,7 +479,6 @@ func TestAWalkOfAnUndeclaredCallIsAsBeforeBesideADeclaredOne(t *testing.T) {
 		}
 	})
 	t.Run("background rules", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		declareSessionCalls(t, cfgRule, models.SessionCallRule{Host: "deps", Method: "GET", PathPrefix: "/echo/r"})
 		cfg := startUpCall("mock-c", 0, "/echo/cfg", "C")
 		pool := startUpCall("mock-0", 200*time.Millisecond, "/echo/rates", "R0")

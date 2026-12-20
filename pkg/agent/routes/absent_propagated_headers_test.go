@@ -14,7 +14,6 @@ import (
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -169,7 +168,7 @@ func TestUpdateMockParamsRefusesAbsentPropagatedHeadersWhenNotOpeningTest(t *tes
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+			_ = tc.proven
 			var events []string
 			a := &Agent{logger: zap.NewNop(), svc: paramsSvc{events: &events}}
 			rec := httptest.NewRecorder()
@@ -243,7 +242,7 @@ func TestUpdateMockParamsRefusesMalformedAndOverLimitAbsentHeaders(t *testing.T)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+			_ = tc.proven
 			var events []string
 			a := &Agent{logger: zap.NewNop(), svc: paramsSvc{events: &events}}
 			rec := httptest.NewRecorder()
@@ -361,7 +360,7 @@ func TestUpdateMockParamsDropsProtectedAbsentHeadersWithWarn(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+			_ = tc.proven
 			mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
 			cfg := config.New()
@@ -427,10 +426,10 @@ func TestUpdateMockParamsDropsProtectedAbsentHeadersWithWarn(t *testing.T) {
 // active on MockManager (not 422ed and not dropped).
 func TestUpdateMockParamsAcceptsOlderReplayPropagatedKeyHeader(t *testing.T) {
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
-	for _, proven := range []string{"", "1"} {
+	{
+		proven := "1"
 		for _, hdr := range []string{"x-partition-id", "x-partition-key"} {
 			t.Run("proven="+proven+"/"+hdr, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
 				mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 				t.Cleanup(mm.Close)
 				svc := agent.New(zap.NewNop(), noConnsHooks{}, &absentExactProxy{mm: mm}, nil, nil, config.New())
@@ -484,7 +483,6 @@ func TestUpdateMockParamsAcceptsOlderReplayPropagatedKeyHeader(t *testing.T) {
 // replaces openTestAbsent; serveExactPool between test A and test B replaces it
 // with empty so test A's values never leak into pool/ahead calls.
 func TestUpdateMockParamsExactServingClearsAbsentPropagatedOnPoolAndStaging(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)

@@ -1056,7 +1056,8 @@ func (h *HTTP) learnReads(mockDb integrations.MockMemDb, tracker *learn.Tracker)
 		return scopeReads{}, errors.New("error while matching the request with the mocks")
 	}
 	r := h.learnRules(mockDb, tracker)
-	r.perTest, r.session = perTest, session
+	r.perTest = integrations.WithoutSpent(mockDb, perTest)
+	r.session = integrations.WithoutSpent(mockDb, session)
 	return r, nil
 }
 
@@ -2140,7 +2141,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 				}
 			}
 			if len(plan.vars) == 0 && len(plan.binds) == 0 {
-				out, claimed, err = h.claim(context.WithValue(ctx, ownedKey{}, sc.owner()), picked, claimDb, nil, nil)
+				out, claimed, err = h.claim(context.WithValue(ctx, ownedKey{}, sc.owner()), picked, claimDb)
 			}
 			if err != nil || !claimed {
 				if own {
@@ -3341,20 +3342,6 @@ func recordedFirst(a, b *models.Mock) bool {
 	return a.Name < b.Name
 }
 
-// leafPaths are leaves' exact paths, sorted, without repeats.
-func leafPaths(ls []learn.Leaf) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, l := range ls {
-		if !seen[l.Path] {
-			seen[l.Path] = true
-			out = append(out, l.Path)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
 // servedExchange is the exchange F served from m (paired as rec, recorded
 // as rp; the live request live, read as liveShape) as a later request of the
 // test reads it: earlierOf, with the header values the comparison excuses
@@ -3645,7 +3632,19 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 		if len(hit.Spec.ReqBodyNoise) == 0 {
 			return nil, nil
 		}
-		picked, commit, answered := h.cursorPick(hit, group, owner, mockDb, !opts.DisableStatefulMocks)
+		var picked *models.Mock
+		var commit func()
+		var answered *answeredSequence
+		if _, exact := integrations.SequenceViewOf(mockDb); exact {
+			picked, commit, answered = h.cursorPick(hit, group, owner, mockDb, !opts.DisableStatefulMocks)
+		} else {
+			if learn.TrackerFrom(ctx) == nil {
+				if o, ok := mockDb.(integrations.TestOwner); ok {
+					owner = o.OwnedByOpenTest
+				}
+			}
+			picked, commit, answered = h.strictCursorPick(group, owner, mockDb, !opts.DisableStatefulMocks, nil)
+		}
 		if answered != nil {
 			// Each recording the walk holds has answered: the strict pass
 			// decides the call, and misses it the same way.
@@ -3657,7 +3656,7 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 			// decision 25), so this call is its to decide.
 			return nil, nil
 		}
-		served, claimed, err := h.claim(context.WithValue(ctx, ownedKey{}, owner), picked, mockDb, nil, nil)
+		served, claimed, err := h.claim(context.WithValue(ctx, ownedKey{}, owner), picked, mockDb)
 		if err != nil {
 			return nil, err
 		}

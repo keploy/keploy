@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A test's end waits until its calls are settled: a call the application
@@ -918,8 +917,4 @@ func TestATestsWindowBeginsAtItsBeginOnly(t *testing.T) {
 	require.EqualValues(t, 1, k.windows.Load(), "keploy test's open begins the test case's window")
 	require.NoError(t, b.serveKeployTestExactly(ctx, models.MockFilterParams{Exact: &models.ExactServing{}}, nil))
 	require.EqualValues(t, 1, k.windows.Load(), "the test case's end begins none")
-
-	t.Setenv(provenswitch.Env, "0")
-	b.beginWindow(0)
-	require.EqualValues(t, 1, k.windows.Load(), "with the switch off no window begins")
 }

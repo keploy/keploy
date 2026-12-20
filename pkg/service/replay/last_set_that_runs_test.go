@@ -122,7 +122,8 @@ func (h *lastCaseHooks) seen() (last, afterRuns []string) {
 // a test case sent in the set's first phase and for one recorded as a stream,
 // which the set sends after the others, last.
 func TestOnlyTheLastSetThatRunsSendsTheLastTestCaseHeader(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	{
+		on := true
 		for _, shape := range lastSetShapes {
 			for _, streaming := range []bool{false, true} {
 				name := shape.name
@@ -143,7 +144,6 @@ func TestOnlyTheLastSetThatRunsSendsTheLastTestCaseHeader(t *testing.T) {
 					shape.apply(h)
 					h.replayer.config.Command = "./app"
 					h.replayer.config.CommandType = string(utils.Native)
-					h.replayer.config.Test.MaxFlakyChecks = 1
 					h.replayer.config.DisableANSI = true
 					hooks := &lastCaseHooks{}
 					h.replayer.hookImpl = hooks
@@ -172,7 +172,8 @@ func TestOnlyTheLastSetThatRunsSendsTheLastTestCaseHeader(t *testing.T) {
 // after the run, its call to the agent left out: never in the last set that
 // runs, before a later set has written its report.
 func TestAComposeRunCallsAfterTestRunInTheLastSetByItsPlace(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	{
+		on := true
 		for _, shape := range lastSetShapes {
 			name := shape.name
 			if !on {
@@ -187,7 +188,6 @@ func TestAComposeRunCallsAfterTestRunInTheLastSetByItsPlace(t *testing.T) {
 				h.replayer.config.Command = "docker compose up"
 				h.replayer.config.CommandType = string(utils.DockerCompose)
 				h.replayer.config.Test.Mocking = false
-				h.replayer.config.Test.MaxFlakyChecks = 1
 				h.replayer.config.DisableANSI = true
 				// A set that brings its stack up waits for the agent in it to
 				// answer /health first.
@@ -261,7 +261,8 @@ func (c *composeStopsInstr) StopComposeApp(ctx context.Context) (string, error) 
 // returned before it, and the app stopped only with the run, after every
 // read.
 func TestAReusedComposeStackStopsItsAppOnceAtTheLastSetThatRuns(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	{
+		on := true
 		for _, last := range []string{"ignored", "empty"} {
 			name := "the last set " + last
 			if on {
@@ -284,7 +285,6 @@ func TestAReusedComposeStackStopsItsAppOnceAtTheLastSetThatRuns(t *testing.T) {
 				h.replayer.config.Command = "docker compose up"
 				h.replayer.config.CommandType = string(utils.DockerCompose)
 				h.replayer.config.Test.Mocking = true
-				h.replayer.config.Test.MaxFlakyChecks = 1
 				h.replayer.config.DisableANSI = true
 				agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 				t.Cleanup(agent.Close)
@@ -343,7 +343,8 @@ func (h *reportsAtAfterRunHooks) AfterTestRun(ctx context.Context, testRunID str
 // writes its report as it returns, after the set before it: called in the
 // last set that runs, the hook found none for it.
 func TestAComposeRunsAfterTestRunFindsEverySetsReport(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	{
+		on := true
 		for _, mocking := range []bool{false, true} {
 			for _, last := range []string{"runs", "ignored", "empty"} {
 				name := "a stack per set"
@@ -370,7 +371,6 @@ func TestAComposeRunsAfterTestRunFindsEverySetsReport(t *testing.T) {
 					h.replayer.config.Command = "docker compose up"
 					h.replayer.config.CommandType = string(utils.DockerCompose)
 					h.replayer.config.Test.Mocking = mocking
-					h.replayer.config.Test.MaxFlakyChecks = 1
 					h.replayer.config.DisableANSI = true
 					agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 					t.Cleanup(agent.Close)
@@ -402,7 +402,8 @@ func TestAComposeRunsAfterTestRunFindsEverySetsReport(t *testing.T) {
 // writes no report. Looked for among every recorded set, test-set-1 would be
 // the last that runs, and no set the run runs would do either.
 func TestARunOfSelectedSetsEndsAtTheLastSelectedSetThatRuns(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	{
+		on := true
 		for _, compose := range []bool{false, true} {
 			name := "native"
 			if compose {
@@ -420,7 +421,6 @@ func TestARunOfSelectedSetsEndsAtTheLastSelectedSetThatRuns(t *testing.T) {
 				h.replayer.config.Test.SelectedTests = map[string][]string{"test-set-0": {}}
 				h.replayer.config.Command = "./app"
 				h.replayer.config.CommandType = string(utils.Native)
-				h.replayer.config.Test.MaxFlakyChecks = 1
 				h.replayer.config.DisableANSI = true
 				var c *composeStopsInstr
 				if compose {

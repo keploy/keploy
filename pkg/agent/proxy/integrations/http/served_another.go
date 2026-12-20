@@ -34,58 +34,6 @@ type servedAs struct {
 	toleratedAbsentKeys []string
 }
 
-// noteServedAs notes, in how when it is not nil, how matchCascade served
-// the call: with the recording of another path when idVaried (its second
-// pass, which lets id segments differ, found the recording), else of
-// another body when closest (the fuzzy fallback served the closest of
-// several recordings), else the call's own.
-func noteServedAs(how *servedAs, idVaried, closest bool) {
-	if how == nil {
-		return
-	}
-	switch {
-	case idVaried:
-		how.answer = models.AnswerOtherID
-	case closest:
-		how.answer = models.AnswerClosestBody
-	default:
-		how.answer = ""
-	}
-}
-
-// sameCallBodies are the candidates whose request body is the call's (body)
-// outside the noise keploy.yml declares (userBodyNoise) and the noise the
-// record learned on each (MockSpec.ReqBodyNoise), compared both ways and
-// whole (mocknoise.SameCallDrift, DiffBothWays), whichever noise mode the
-// replay runs in: a JSON body is the same document, so key order and
-// spacing are no difference while a field only one side holds, or an array
-// of other elements, is; a form holds the same keys and values; any other
-// body is the same bytes. Each is a recording of the very call. Each
-// recording's body is read once (ownBodies), the call's once per call.
-//
-// A JSON recording whose print differs from the call's (callPrints) is
-// another call's without the two being compared: the prints leave out at
-// least what the comparison does not compare, so only a recording whose
-// print is the call's, or says nothing, is compared (sameCallChecks counts
-// them). Each recording is printed once (ownRead.printOf), the call (live,
-// the match's read of it) once per noise the recordings were printed
-// under, and only a recording compared is read whole (ownRead.json).
-func (h *HTTP) sameCallBodies(candidates []*models.Mock, live *mocknoise.JSONBody, userBodyNoise map[string][]string) []*models.Mock {
-	prints := newCallPrints(live, userBodyNoise)
-	var own []*models.Mock
-	for _, m := range candidates {
-		recorded, ok := h.ownBodies.read(m)
-		if !ok || prints.another(m, recorded) {
-			continue
-		}
-		sameCallChecks.Add(1)
-		if len(mocknoise.SameCallDrift(httpNoiseAdapter{}, m, recorded.json(), true, live, userBodyNoise)) == 0 {
-			own = append(own, m)
-		}
-	}
-	return own
-}
-
 // bodyFieldsDiffering names, sorted, the request-body fields ("body.ts") at
 // which live, the call's body, differs from x's, as sameCallBodies compares
 // them, a field only the call holds among them: marking each as
@@ -108,39 +56,6 @@ func bodyFieldsOf(drift map[string][]string) []string {
 	}
 	slices.Sort(out)
 	return out
-}
-
-// noteFieldsOnOneSide notes, in how, a call served x, the one recording of
-// its method and path left to serve it (the body-keys pass's one match, the
-// fuzzy fallback's one candidate), that noteServedAs noted as served its own
-// recording, as answered with the closest body (models.AnswerClosestBody)
-// where a field only one of the two bodies holds, the call's or x's
-// (fieldsOnOneSide), is a field they differ at outside the noise keploy.yml
-// declares and the record learned (SameCallDrift, as sameCallBodies compares
-// them): the call sent an input x's call did not, or lacks one it sent, so x
-// is another call's recording. Its fields are then every field the two
-// differ at, as for the closest of several. Where only values differ, x is
-// still served as the call's own, with no report. Nothing is noted where how
-// is nil (a match that only diagnoses the call) or noted another answer.
-func (h *HTTP) noteFieldsOnOneSide(how *servedAs, x *models.Mock, live *mocknoise.JSONBody, userBodyNoise map[string][]string) {
-	if how == nil || how.answer != "" {
-		return
-	}
-	recorded, ok := h.ownBodies.read(x)
-	if !ok {
-		return
-	}
-	oneSide := fieldsOnOneSide(x, recorded.json(), live)
-	if len(oneSide) == 0 {
-		return
-	}
-	drift := mocknoise.SameCallDrift(httpNoiseAdapter{}, x, recorded.json(), true, live, userBodyNoise)
-	for p := range drift {
-		if oneSide[p] != 0 {
-			how.answer, how.fields = models.AnswerClosestBody, bodyFieldsOf(drift)
-			return
-		}
-	}
 }
 
 // urlNoiseEntry is the keploy.yml url-noise key (test.globalNoise.global.url,
@@ -887,38 +802,6 @@ func reportFieldExcusals(ctx context.Context, input *req, x *models.Mock, header
 		return
 	}
 	r.PathTag = models.URLPathTag(ctx, input.method, input.url)
-	integrations.StampMark(r, call)
-	models.ReportAnswer(ctx, r)
-}
-
-// reportHeaderAbsentTolerated emits an uncounted AnswerHeaderAbsentTolerated
-// report via models.ReportAnswer naming each tolerated absent recorded header
-// key as "header.<k>" (names only, never values), stamped with call.
-func reportHeaderAbsentTolerated(ctx context.Context, input *req, x *models.Mock, toleratedKeys []string, call integrations.CallRound) {
-	if len(toleratedKeys) == 0 || input == nil || x == nil || x.Spec.HTTPReq == nil {
-		return
-	}
-	path, dest := "/", input.header.Get("Host")
-	if input.url != nil {
-		if escaped := input.url.EscapedPath(); escaped != "" {
-			path = escaped
-		}
-		if dest == "" {
-			dest = input.url.Host
-		}
-	}
-	liveCall := placesOf(x).summary(input.method, path)
-	r := mismatch.NewReport(mismatch.ProtocolHTTP, liveCall).WithDestination(dest).Build()
-	r.Operation = models.HTTPOperationLabel(liveRequest(nil, input))
-	r.Answer = models.AnswerHeaderAbsentTolerated
-	r.ClosestMock = x.Name
-	r.PathTag = models.URLPathTag(ctx, input.method, input.url)
-	differs := make([]string, len(toleratedKeys))
-	for i, k := range toleratedKeys {
-		differs[i] = "header." + k
-	}
-	r.Differs = differs
-	r.Diff = liveCall + " was answered with " + x.Name + " by tolerating absent header keys (" + strings.Join(differs, ", ") + ")"
 	integrations.StampMark(r, call)
 	models.ReportAnswer(ctx, r)
 }

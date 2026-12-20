@@ -38,9 +38,8 @@ func TestAnAnswerTheClientNeverReadIsNoCallTheVerdictRequires(t *testing.T) {
 		on       bool
 		recorded bool
 	}{
-		{"switch on, mapped as record wrote it", true, true},
-		{"switch on, mapped from the windows", true, false},
-		{"switch off, --assert-dependencies", false, true},
+		{"mapped as record wrote it", true, true},
+		{"mapped from the windows", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setSwitch(t, tc.on)
@@ -129,7 +128,7 @@ func TestTheMismatchReportExpectsNoAnswerTheClientNeverRead(t *testing.T) {
 func TestAFailingStreamingTestsReportExpectsNoAnswerTheClientNeverRead(t *testing.T) {
 	for _, tc := range []struct {
 		on, right bool
-	}{{false, false}, {true, false}, {false, true}} {
+	}{{true, false}} {
 		t.Run(fmt.Sprintf("switch on %v, answered right %v", tc.on, tc.right), func(t *testing.T) {
 			setSwitch(t, tc.on)
 			fastWorkerWait(t)

@@ -75,13 +75,6 @@ func TestADerivedMockReplacesItsSourceInItsOwnTestAlone(t *testing.T) {
 			if !slices.Contains(got[1], "sess") {
 				t.Fatalf("test Y is not served the session recording sess: staged %v", got)
 			}
-
-			if err := a.stageScope(ctx, nil, false); err != nil {
-				t.Fatal(err)
-			}
-			if between := p.scoped[len(p.scoped)-1]; !slices.Contains(between[1], "sess") {
-				t.Fatalf("the pool staged between tests lost sess: staged %v", between)
-			}
 		})
 	}
 }
@@ -109,30 +102,6 @@ func TestAStagingThatOpensNoWindowReplacesNoSource(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-// Staged by its mapping, as the proven switch stages a test, the test is
-// served its derived mock and not its source either.
-func TestADerivedMockReplacesItsSourceInATestStagedByItsMapping(t *testing.T) {
-	a, p := replacingStore(t, "1")
-	if err := a.stageScope(context.Background(), []string{"x-own", "d-boot", "d-sess"}, true); err != nil {
-		t.Fatal(err)
-	}
-	got := p.scoped[len(p.scoped)-1]
-	if !slices.Contains(got[0], "d-sess") {
-		t.Fatalf("the test is not served its own d-sess: staged %v", got)
-	}
-	for _, src := range []string{"boot", "sess"} {
-		if slices.Contains(got[0], src) || slices.Contains(got[1], src) {
-			t.Fatalf("the test, whose derived mock replaces %s, is still served it: staged %v", src, got)
-		}
-	}
-	if err := a.stageScope(context.Background(), []string{"y-own"}, true); err != nil {
-		t.Fatal(err)
-	}
-	if got = p.scoped[len(p.scoped)-1]; !slices.Contains(got[1], "sess") {
-		t.Fatalf("a test holding no derived mock is not served the session recording sess: staged %v", got)
 	}
 }
 

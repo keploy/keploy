@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func s3Headers(auth, amzDate string) map[string]string {
@@ -258,7 +257,6 @@ func TestS3GetBucketLocationAcrossTestsInRoundF(t *testing.T) {
 	})
 
 	t.Run("proven=unset_replays_get_bucket_location", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		h := newHTTP()
 		m := s3Recorded("mock-1", 1*time.Second, target, sigV4("test", "20261205", "us-east-1", "s3", signedHdrs, sig(1)), "20261205T100001Z", 404, errXML)
 		db := &mockMemDb{mocks: []*models.Mock{m}, deleteFilteredReturn: true}
@@ -526,29 +524,6 @@ func TestS3ListObjectsV2PrefixWithAppID(t *testing.T) {
 		}
 		if ok, _, _ := matchVarWithFlakyHeaders(t, newHTTP(), negDB, live("GET", "/v1/me", "", map[string]string{"Authorization": "Bearer " + wrongTok})); ok {
 			t.Fatal("round C unexpectedly accepted wrong bearer token on /v1/me")
-		}
-	})
-
-	t.Run("proven=unset_replays_list_objects_v2", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		h := newHTTP()
-		m1 := s3Recorded("mock-s3-k8s", 2*time.Second, k8sURL(recAppID), sigV4("test", "20261205", "us-east-1", "s3", signedHdrs, sig(1)), "20261205T100002Z", 200, listXML)
-		m2 := s3Recorded("mock-s3-cc", 3*time.Second, ccURL(recAppID), sigV4("test", "20261205", "us-east-1", "s3", signedHdrs, sig(2)), "20261205T100003Z", 200, listXML)
-		db := &mockMemDb{mocks: []*models.Mock{m1, m2}, deleteFilteredReturn: true}
-
-		for _, tc := range []struct {
-			name string
-			url  string
-			want string
-		}{
-			{"k8s_mocks", k8sURL(cAppID), "mock-s3-k8s"},
-			{"code_coverage", ccURL(cAppID), "mock-s3-cc"},
-		} {
-			liveReq := s3Live(tc.url, sigV4("test", "20261205", "us-east-1", "s3", signedHdrs, sig(9)), "20261205T100200Z")
-			ok, matched, diag, err := h.match(context.Background(), liveReq, db, models.FlakyHeaderNoise(), nil, nil, true, false, false, false, false)
-			if err != nil || !ok || matched == nil || matched.Name != tc.want {
-				t.Errorf("%s: ok=%v matched=%v want=%s diag=%+v err=%v", tc.name, ok, matched, tc.want, diag, err)
-			}
 		}
 	})
 }

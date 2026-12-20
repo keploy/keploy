@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/testdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -58,7 +57,6 @@ func (f *fileRekeyer) movedTo(from string) (string, int) {
 // named a recording follows it to the recording now on disk (row 2d,
 // round 1), sanitize and desanitize each with one re-key per test.
 func TestSanitizeDesanitizeAndNormalizeOfASanitizedSetReKeyTheEntry(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ctx := context.Background()
 	for _, step := range []string{"sanitize", "desanitize", "normalize's steps"} {
 		t.Run(step, func(t *testing.T) {
@@ -155,7 +153,6 @@ func (r rekeyReportDB) GetReport(context.Context, string, string) (*models.TestR
 // it is done, from the sanitized recording the entry named to the sanitized
 // one now on disk: no entry ever names the desanitized recording between.
 func TestNormalizeOfASanitizedSetReKeysOnceFromTheSanitizedRecording(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ctx := context.Background()
 	r := &fileRekeyer{}
 	testdb.SetRekeyer(r)

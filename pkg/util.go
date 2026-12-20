@@ -39,7 +39,6 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
@@ -1523,18 +1522,6 @@ func isServerClosedIdle(err error) bool {
 	return inErrorTree(err, func(e error) bool { return e.Error() == netHTTPServerClosedIdle })
 }
 
-// isTimedOut reports whether err, or any error it wraps, says it timed out
-// (a Timeout method that returns true, as net.Error has): a context's deadline
-// (context.DeadlineExceeded); net/http's client timeout, awaiting the answer's
-// headers or reading its body; a deadline on the connection ("i/o timeout");
-// a dial, a TLS handshake or a name lookup that timed out.
-func isTimedOut(err error) bool {
-	return inErrorTree(err, func(e error) bool {
-		t, ok := e.(interface{ Timeout() bool })
-		return ok && t.Timeout()
-	})
-}
-
 // isAnswerCutShort reports whether err is the connection closing part-way
 // through the app's answer, by the answer's own framing: net/http reports that
 // as io.ErrUnexpectedEOF.
@@ -1662,49 +1649,6 @@ func IsAppConnectionError(err error) bool {
 		(errors.As(err, &dnsErr) && dnsErr.IsNotFound) ||
 		isConnDropped(err) ||
 		isGRPCConnectionLost(err)
-}
-
-// IsAppNoAnswer reports whether err says a test request got no complete
-// answer: none came in time (isTimedOut), the request was cancelled (a stop:
-// context.Canceled), or the connection closed part-way through the answer
-// (isAnswerCutShort), or a pre-send hook aborted the request before bytes
-// reached the app (IsSendAborted). grpc-go turns the end of a call's
-// context into a status and keeps no cause, so a gRPC call's is its code
-// (isGRPCNoAnswer). This is replay's no-answer mark, and replay asks only this
-// to set it. It holds off a new mappings.yaml. For ordinary app timeouts and
-// cut-short answers, the mocks prune runs past it, keeping each marked test's
-// own mocks, unless a cancel ended the request (IsNoAnswerCanceled) or those
-// mocks could not be read: then it holds the whole set. A pre-send abort
-// (IsSendAborted) holds the whole set via its own prune refusal reason
-// (send_aborted).
-//
-// It is not APP_CONNECTION_ERROR: a stop's cancel is not the app being down.
-// An answer that came back whole but does not decode (answerDoesNotDecode) is
-// an answer, so it is neither.
-func IsAppNoAnswer(err error) bool {
-	if err == nil {
-		return false
-	}
-	if IsSendAborted(err) {
-		return true
-	}
-	return isTimedOut(err) ||
-		errors.Is(err, context.Canceled) ||
-		isAnswerCutShort(err) ||
-		isGRPCNoAnswer(err) ||
-		errors.Is(err, ErrAnswerStalled)
-}
-
-// IsNoAnswerCanceled reports whether err is a no-answer (IsAppNoAnswer) that a
-// cancel ended: context.Canceled, or a gRPC call's Canceled code. That is a
-// stop's, the user's or the run's, and says nothing of the test whose request
-// it ended, so replay's mock prune holds the whole set for it, where it holds
-// only each test's own mocks for a test that got no answer of its own.
-func IsNoAnswerCanceled(err error) bool {
-	if err == nil {
-		return false
-	}
-	return errors.Is(err, context.Canceled) || isGRPCCanceled(err)
 }
 
 // IsTransportConnReset reports whether err is a transport-level connection
@@ -2103,10 +2047,8 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 
 	statusMessage := http.StatusText(httpResp.StatusCode)
 	streamCfg := DetectHTTPStreamConfig(tc, httpResp)
-	if provenswitch.On() {
-		streamCfg.Target = prepared.Request.Method + " " + prepared.Request.URL.RequestURI()
-		streamCfg.logKeys = models.LogKeys(ctx)
-	}
+	streamCfg.Target = prepared.Request.Method + " " + prepared.Request.URL.RequestURI()
+	streamCfg.logKeys = models.LogKeys(ctx)
 
 	logger.Debug("detected HTTP streaming response",
 		zap.String("testcase", tc.Name),
@@ -2559,7 +2501,6 @@ type expectedSSEFrame struct {
 }
 
 func compareSSEStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoiseKeys map[string]struct{}, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
 	expectedQueue, err := extractExpectedSSEQueue(expectedResp)
 	if err != nil {
 		return false, "", nil, err
@@ -2571,7 +2512,6 @@ func compareSSEStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoiseK
 		if err := streamRecordedWithNoFrame(expectedResp); err != nil {
 			return false, "", nil, err
 		}
-		readToEnd = true
 	}
 	actualQueue := make([]string, 0, len(expectedQueue))
 	nextExpected := 0
@@ -2584,27 +2524,22 @@ func compareSSEStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoiseK
 		}
 
 		if nextExpected >= len(expectedQueue) {
-			if readToEnd {
-				// A frame of comments alone (": ping") is a keepalive: it
-				// carries no event, so one after the recorded frames is no
-				// difference. It is one beyond the recorded keepalives,
-				// which are among the recorded frames: the app kept the
-				// stream open past its recording, and the read ends there
-				// (ErrStreamHeldOpen).
-				if sseCommentsOnly(parseSSEFrame(frame)) {
-					if nextExpected == 0 {
-						// A recording of no frame, and the app sent
-						// none: nothing of the answer to compare.
-						return false, sseBodyOf(actualQueue), nil, keptOpenWithKeepalivesOnly()
-					}
-					return true, sseBodyOf(actualQueue), nil, ErrStreamHeldOpen
+			// A frame of comments alone (": ping") is a keepalive: it
+			// carries no event, so one after the recorded frames is no
+			// difference. It is one beyond the recorded keepalives,
+			// which are among the recorded frames: the app kept the
+			// stream open past its recording, and the read ends there
+			// (ErrStreamHeldOpen).
+			if sseCommentsOnly(parseSSEFrame(frame)) {
+				if nextExpected == 0 {
+					// A recording of no frame, and the app sent
+					// none: nothing of the answer to compare.
+					return false, sseBodyOf(actualQueue), nil, keptOpenWithKeepalivesOnly()
 				}
-				actualQueue = append(actualQueue, frame)
-				return false, sseBodyOf(actualQueue), trailingFrame(len(expectedQueue), frame), nil
+				return true, sseBodyOf(actualQueue), nil, ErrStreamHeldOpen
 			}
-			logger.Debug("received additional SSE data after expected stream was fully matched; closing stream capture",
-				zap.Int("expected_frames", len(expectedQueue)))
-			break
+			actualQueue = append(actualQueue, frame)
+			return false, sseBodyOf(actualQueue), trailingFrame(len(expectedQueue), frame), nil
 		}
 
 		actualQueue = append(actualQueue, frame)
@@ -2628,11 +2563,6 @@ func compareSSEStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoiseK
 		}
 
 		nextExpected++
-		if nextExpected == len(expectedQueue) && !readToEnd {
-			logger.Debug("all expected SSE frames matched; closing stream capture early to avoid waiting for extra stream events",
-				zap.Int("matched_frames", nextExpected))
-			break
-		}
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -2672,7 +2602,6 @@ func sseBodyOf(frames []string) string {
 }
 
 func compareNDJSONStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoiseKeys map[string]struct{}, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
 	expectedQueue, err := extractExpectedRawQueue(expectedResp, canonicalizeNDJSONLine, true)
 	if err != nil {
 		return false, "", nil, err
@@ -2682,7 +2611,6 @@ func compareNDJSONStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoi
 		if err := streamRecordedWithNoFrame(expectedResp); err != nil {
 			return false, "", nil, err
 		}
-		readToEnd = true
 	}
 	actualQueue := make([]string, 0, len(expectedQueue))
 	nextExpected := 0
@@ -2703,14 +2631,14 @@ func compareNDJSONStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoi
 			// matched theirs.
 			// Either with no line come is nothing of the answer to
 			// compare: it fails closed, not judged (ErrAnswerStalled).
-			if readToEnd && nextExpected >= len(expectedQueue) {
+			if nextExpected >= len(expectedQueue) {
 				if nextExpected == 0 {
 					return false, strings.Join(actualQueue, "\n"), nil, keptOpenWithKeepalivesOnly()
 				}
 				return true, strings.Join(actualQueue, "\n"), nil, ErrStreamHeldOpen
 			}
 			keepalives++
-			if readToEnd && keepalives >= 2 {
+			if keepalives >= 2 {
 				if nextExpected == 0 {
 					return false, strings.Join(actualQueue, "\n"), nil, keptOpenWithKeepalivesOnly()
 				}
@@ -2721,13 +2649,8 @@ func compareNDJSONStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoi
 		keepalives = 0
 
 		if nextExpected >= len(expectedQueue) {
-			if readToEnd {
-				actualQueue = append(actualQueue, line)
-				return false, strings.Join(actualQueue, "\n"), trailingFrame(len(expectedQueue), line), nil
-			}
-			logger.Debug("received additional NDJSON data after expected stream was fully matched; closing stream capture",
-				zap.Int("expected_frames", len(expectedQueue)))
-			break
+			actualQueue = append(actualQueue, line)
+			return false, strings.Join(actualQueue, "\n"), trailingFrame(len(expectedQueue), line), nil
 		}
 
 		actualQueue = append(actualQueue, line)
@@ -2753,11 +2676,6 @@ func compareNDJSONStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoi
 		}
 
 		nextExpected++
-		if nextExpected == len(expectedQueue) && !readToEnd {
-			logger.Debug("all expected NDJSON frames matched; closing stream capture early to avoid waiting for extra stream events",
-				zap.Int("matched_frames", nextExpected))
-			break
-		}
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -2781,7 +2699,6 @@ func compareNDJSONStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoi
 }
 
 func comparePlainTextStream(expectedResp models.HTTPResp, stream io.Reader, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
 	expectedQueue, err := extractExpectedRawQueue(expectedResp, canonicalizePlainTextLine, false)
 	if err != nil {
 		return false, "", nil, err
@@ -2792,7 +2709,6 @@ func comparePlainTextStream(expectedResp models.HTTPResp, stream io.Reader, logg
 		if err := streamRecordedWithNoFrame(expectedResp); err != nil {
 			return false, "", nil, err
 		}
-		readToEnd = true
 	}
 	actualQueue := make([]string, 0, len(expectedQueue))
 	nextExpected := 0
@@ -2803,13 +2719,8 @@ func comparePlainTextStream(expectedResp models.HTTPResp, stream io.Reader, logg
 		line := canonicalizePlainTextLine(scanner.Text())
 
 		if nextExpected >= len(expectedQueue) {
-			if readToEnd {
-				actualQueue = append(actualQueue, line)
-				return false, strings.Join(actualQueue, "\n"), trailingFrame(len(expectedQueue), line), nil
-			}
-			logger.Debug("received additional plain-text stream data after expected stream was fully matched; closing stream capture",
-				zap.Int("expected_frames", len(expectedQueue)))
-			break
+			actualQueue = append(actualQueue, line)
+			return false, strings.Join(actualQueue, "\n"), trailingFrame(len(expectedQueue), line), nil
 		}
 
 		actualQueue = append(actualQueue, line)
@@ -2829,11 +2740,6 @@ func comparePlainTextStream(expectedResp models.HTTPResp, stream io.Reader, logg
 		}
 
 		nextExpected++
-		if nextExpected == len(expectedQueue) && !readToEnd {
-			logger.Debug("all expected plain-text frames matched; closing stream capture early to avoid waiting for extra stream events",
-				zap.Int("matched_frames", nextExpected))
-			break
-		}
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -2857,12 +2763,8 @@ func comparePlainTextStream(expectedResp models.HTTPResp, stream io.Reader, logg
 }
 
 func compareBinaryStream(expectedResp models.HTTPResp, stream io.Reader, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
 	expectedBytes := expectedBinaryBytes(expectedResp)
 	if len(expectedBytes) == 0 {
-		// No byte: an empty stream's. The answer's first byte ends the
-		// read and fails it under either switch (the size differs), and
-		// its end with none passes: readToEnd changes nothing here.
 		if err := streamRecordedWithNoFrame(expectedResp); err != nil {
 			return false, "", nil, err
 		}
@@ -2889,17 +2791,9 @@ func compareBinaryStream(expectedResp models.HTTPResp, stream io.Reader, logger 
 				}
 			}
 			actualSize += n
-			if readToEnd && actualSize > expectedSize {
+			if actualSize > expectedSize {
 				// Bytes beyond the recording: the stream differs, whether
 				// or not it goes on, so it is not read further.
-				break
-			}
-			if actualSize >= expectedSize && !readToEnd {
-				if actualSize > expectedSize {
-					logger.Debug("received additional binary stream data after expected size was matched; closing stream capture",
-						zap.Int("expected_size", expectedSize),
-						zap.Int("actual_size", actualSize))
-				}
 				break
 			}
 		}
@@ -3333,7 +3227,6 @@ func removeGlobalNoiseKeys(node any, jsonNoiseKeys map[string]struct{}) any {
 }
 
 func compareMultipartStream(expectedResp models.HTTPResp, stream io.Reader, boundary string, jsonNoiseKeys map[string]struct{}, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
-	readToEnd := provenswitch.On()
 	if strings.TrimSpace(boundary) == "" {
 		return false, "", nil, fmt.Errorf("missing multipart boundary for stream comparison")
 	}
@@ -3355,7 +3248,6 @@ func compareMultipartStream(expectedResp models.HTTPResp, stream io.Reader, boun
 		if err := streamRecordedWithNoFrame(expectedResp); err != nil {
 			return false, "", nil, err
 		}
-		readToEnd = true
 	}
 
 	actualQueue := make([]string, 0, len(expectedQueue))
@@ -3385,13 +3277,8 @@ func compareMultipartStream(expectedResp models.HTTPResp, stream io.Reader, boun
 		}
 
 		if nextExpected >= len(expectedQueue) {
-			if readToEnd {
-				actualQueue = append(actualQueue, actualPart.describe())
-				return false, strings.Join(actualQueue, "\n\n--PART--\n\n"), trailingFrame(len(expectedQueue), actualPart.describe()), nil
-			}
-			logger.Debug("received additional multipart stream data after expected stream was fully matched; closing stream capture",
-				zap.Int("expected_parts", len(expectedQueue)))
-			break
+			actualQueue = append(actualQueue, actualPart.describe())
+			return false, strings.Join(actualQueue, "\n\n--PART--\n\n"), trailingFrame(len(expectedQueue), actualPart.describe()), nil
 		}
 
 		expected := expectedQueue[nextExpected]
@@ -3413,11 +3300,6 @@ func compareMultipartStream(expectedResp models.HTTPResp, stream io.Reader, boun
 		}
 
 		nextExpected++
-		if nextExpected == len(expectedQueue) && !readToEnd {
-			logger.Debug("all expected multipart parts matched; closing stream capture early to avoid waiting for extra stream parts",
-				zap.Int("matched_parts", nextExpected))
-			break
-		}
 	}
 
 	if nextExpected < len(expectedQueue) {
@@ -4468,7 +4350,7 @@ type TestCaseFilterSender interface {
 // FilterAck reports per-call response acknowledgements from an agent's
 // /updatemockparams response headers. TolerateAbsentHeaderKeys is a capability
 // flag meaning the agent understands MockFilterParams.TolerateAbsentHeaderKeys
-// (not that tolerance was applied for that call — e.g. KEPLOY_PROVEN=1 forces
+// (not that tolerance was applied for that call — e.g. forces
 // tolerance off).
 type FilterAck struct {
 	TestRequestRead          bool
@@ -4878,101 +4760,6 @@ func filterConfigMocksMappingMode(_ context.Context, logger *zap.Logger, m []*mo
 	return pool
 }
 
-// strictWindowEnvOverride holds the result of one-time env-var parsing
-// at process start. Env var KEPLOY_STRICT_MOCK_WINDOW=1|true|yes|on
-// enables strict containment process-wide, overriding the per-call
-// flag plumbed via MockFilterParams (both routes OR together).
-// KEPLOY_STRICT_MOCK_WINDOW=0|false|no|off explicitly disables it,
-// overriding the per-call flag too — this is the escape hatch for
-// users who need to turn off strict mode after the Phase 2.5 default
-// flip (see config.Test.StrictMockWindow in config.go) without
-// editing keploy.yaml.
-//
-// Evaluated ONCE at package init — changing the env var later in the
-// same process has no effect. Tests that need to exercise the env
-// path must set the variable before the binary starts; in-process
-// tests should drive the per-call bool instead, which is both
-// simpler and deterministic.
-var strictWindowEnvOverride = func() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("KEPLOY_STRICT_MOCK_WINDOW")))
-	switch v {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
-}()
-
-// strictWindowEnvExplicitOff reports whether the env var was set to a
-// disabling value. Used so KEPLOY_STRICT_MOCK_WINDOW=0 can force
-// strict off even when the per-call flag says true or the config
-// default has flipped.
-var strictWindowEnvExplicitOff = func() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("KEPLOY_STRICT_MOCK_WINDOW")))
-	switch v {
-	case "0", "false", "no", "off":
-		return true
-	}
-	return false
-}()
-
-// IsStrictMockWindow reports whether strict mock-window containment is
-// effectively enabled — either via the per-call flag (from
-// config.Test.StrictMockWindow / MockFilterParams.StrictMockWindow) or the
-// process-wide KEPLOY_STRICT_MOCK_WINDOW env override. Exposed so the
-// agent's UpdateMockParams can log the effective state (covering both
-// opt-in routes) without duplicating the env-parsing logic.
-func IsStrictMockWindow(perCall bool) bool {
-	return strictWindowEnabled(perCall)
-}
-
-// strictWindowEnabled returns true when strict containment should apply.
-//
-// Strict mode ships ON by default (config/default.go
-// StrictMockWindow: true) now that every stateful-protocol recorder
-// classifies mocks finely enough for legitimate cross-test sharing
-// to be encoded as session/connection lifetime. Opting out is
-// available via config.Test.StrictMockWindow: false or the
-// KEPLOY_STRICT_MOCK_WINDOW=0 env override for older recordings
-// that still rely on the legacy lax behaviour.
-//
-// Precedence implemented here (perCall is the already-resolved
-// effective call-site decision — config.Test.StrictMockWindow has
-// already been OR-ed in by the caller):
-//   - If the env var is explicitly set to a disabling value
-//     (KEPLOY_STRICT_MOCK_WINDOW=0), strict is DISABLED unconditionally.
-//     This wins over the per-call/config decision so users who hit
-//     problems with new recordings can opt out instantly without
-//     editing config or redeploying callers.
-//   - Otherwise, strict follows perCall; an enabling env var can also
-//     force it on even if perCall was false.
-//
-// In practice, opting out of strict mode is done either by:
-//   - setting KEPLOY_STRICT_MOCK_WINDOW=0 in env, or
-//   - setting test.strictMockWindow: false in keploy.yaml (which
-//     flows through perCall).
-//
-// When strict:
-//   - per-test (LifetimePerTest) mocks must have their request
-//     timestamp inside the outer test's [req,res] window
-//   - out-of-window per-test mocks are DROPPED instead of promoted to
-//     the cross-test pool (stops the cross-test bleed bug)
-//   - session (LifetimeSession) and connection (LifetimeConnection)
-//     mocks are NEVER dropped — their visibility is bounded by
-//     test-set / connID lifetime rather than the per-test window.
-//
-// Lax (opt-out) preserves pre-unification behaviour: out-of-window
-// per-test mocks remain visible via the unfiltered pool so
-// scoring-based matchers can still pick them up.
-func strictWindowEnabled(perCall bool) bool {
-	// Explicit env-var disable wins over everything else — escape
-	// hatch for users whose recordings predate full Phase 2
-	// classification coverage.
-	if strictWindowEnvExplicitOff {
-		return false
-	}
-	return perCall || strictWindowEnvOverride
-}
-
 func filterByTimeStamp(_ context.Context, logger *zap.Logger, m []*models.Mock, afterTime time.Time, beforeTime time.Time, strictPerCall bool) ([]*models.Mock, []*models.Mock) {
 	return filterByTimeStampTierAware(nil, logger, m, afterTime, beforeTime, strictPerCall, time.Time{})
 }
@@ -5066,7 +4853,6 @@ func filterByTimeStampInFlightAwareMode(_ context.Context, logger *zap.Logger, m
 		return m, unfilteredMocks
 	}
 
-	strict := strictWindowEnabled(strictPerCall)
 	w := ServeWindow{Start: afterTime, End: beforeTime, FirstStart: firstWindowStart, InFlightFrom: inFlightFrom, StrictPerCall: strictPerCall, StrictWindow: strictWindow, Windows: windows}
 	isNonKeploy := false
 	var droppedOutOfWindow, droppedInvalidOrder, preservedStartup, droppedWindowBound int
@@ -5148,7 +4934,7 @@ func filterByTimeStampInFlightAwareMode(_ context.Context, logger *zap.Logger, m
 			filteredMocks = append(filteredMocks, p)
 		case ruleUntimed:
 			logger.Debug("request or response timestamp of mock is missing",
-				zap.String("mock", p.Name), zap.Bool("strict", strict))
+				zap.String("mock", p.Name), zap.Bool("strict", strictPerCall))
 			p.TestModeInfo.IsFiltered = true
 			filteredMocks = append(filteredMocks, p)
 		case ruleAnsweredBeforeAsked:
@@ -5182,11 +4968,7 @@ func filterByTimeStampInFlightAwareMode(_ context.Context, logger *zap.Logger, m
 			// Debug: every test's staging leaves out every other test's mocks,
 			// which is the design, not a regression.
 			if logger != nil {
-				log := logger.Info
-				if !strict {
-					log = logger.Debug
-				}
-				log("diag/strict-mode drop: per-test mock outside window",
+				logger.Info("diag/strict-mode drop: per-test mock outside window",
 					zap.String("mock", p.Name),
 					zap.String("kind", string(p.Kind)),
 					zap.String("connID", p.ConnectionID),
@@ -5201,13 +4983,13 @@ func filterByTimeStampInFlightAwareMode(_ context.Context, logger *zap.Logger, m
 			droppedOutOfWindow++
 		}
 	}
-	if (strict && droppedOutOfWindow > 0) || droppedInvalidOrder > 0 || preservedStartup > 0 || droppedWindowBound > 0 {
+	if (strictPerCall && droppedOutOfWindow > 0) || droppedInvalidOrder > 0 || preservedStartup > 0 || droppedWindowBound > 0 {
 		logger.Debug("filterByTimeStamp tier-aware outcome (see separate counts for reasons)",
 			zap.Int("dropped_out_of_window", droppedOutOfWindow),
 			zap.Int("dropped_invalid_timestamp_order", droppedInvalidOrder),
 			zap.Int("preserved_startup_pre_first_window", preservedStartup),
 			zap.Int("dropped_window_bound_outside_own_window", droppedWindowBound),
-			zap.Bool("strict", strict),
+			zap.Bool("strict", strictPerCall),
 			zap.Time("after", afterTime),
 			zap.Time("before", beforeTime),
 			zap.Time("firstWindowStart", firstWindowStart))
@@ -5292,7 +5074,6 @@ func FilterByTimeStampThreeTier(ctx context.Context, logger *zap.Logger, m []*mo
 		return filtered, unfiltered, startup
 	}
 
-	strict := strictWindowEnabled(strictPerCall)
 	var droppedOutOfWindow, droppedInvalidOrder, preservedStartup, droppedWindowBound int
 	isNonKeploy := false
 
@@ -5323,13 +5104,9 @@ func FilterByTimeStampThreeTier(ctx context.Context, logger *zap.Logger, m []*mo
 		}
 		if p.Spec.ReqTimestampMock.Equal(time.Time{}) || p.Spec.ResTimestampMock.Equal(time.Time{}) {
 			logger.Debug("request or response timestamp of mock is missing",
-				zap.String("mock", p.Name), zap.Bool("strict", strict))
+				zap.String("mock", p.Name), zap.Bool("strict", strictPerCall))
 			p.TestModeInfo.IsFiltered = true
 			filtered = append(filtered, p)
-			continue
-		}
-		if LeaveOutAnsweredBeforeAsked(logger, p) {
-			droppedInvalidOrder++
 			continue
 		}
 
@@ -5372,17 +5149,7 @@ func FilterByTimeStampThreeTier(ctx context.Context, logger *zap.Logger, m []*mo
 			continue
 		}
 
-		// Out-of-window per-test: strict drops, lax promotes to unfiltered.
-		// The startup-init band was already claimed above, in both modes. A
-		// per-test mock whose recorder stated its lifetime is dropped in both,
-		// as filterByTimeStampTierAware drops it.
-		if strict || p.StatesLifetime() {
-			// Per-mock diagnostic: emit hash + window deltas at Debug
-			// for the three-tier strict-drop path so a CI log can
-			// identify which postgres / mongo / etc. mock the per-test
-			// cohort lost. Mirrors the same diagnostic added to the
-			// two-tier filterByTimeStampTierAware so callers using
-			// either path get the visibility uniformly.
+		if strictPerCall || p.StatesLifetime() {
 			if logger != nil {
 				logger.Info("diag/strict-mode drop (3-tier): per-test mock outside window",
 					zap.String("mock", p.Name),
@@ -5403,7 +5170,7 @@ func FilterByTimeStampThreeTier(ctx context.Context, logger *zap.Logger, m []*mo
 		}
 	}
 
-	if (strict && droppedOutOfWindow > 0) || droppedInvalidOrder > 0 || preservedStartup > 0 || droppedWindowBound > 0 {
+	if (strictPerCall && droppedOutOfWindow > 0) || droppedInvalidOrder > 0 || preservedStartup > 0 || droppedWindowBound > 0 {
 		logger.Debug("FilterByTimeStampThreeTier outcome",
 			zap.Int("dropped_out_of_window", droppedOutOfWindow),
 			zap.Int("dropped_invalid_timestamp_order", droppedInvalidOrder),
@@ -5412,7 +5179,7 @@ func FilterByTimeStampThreeTier(ctx context.Context, logger *zap.Logger, m []*mo
 			zap.Int("perTest", len(filtered)),
 			zap.Int("session", len(unfiltered)),
 			zap.Int("startup", len(startup)),
-			zap.Bool("strict", strict),
+			zap.Bool("strict", strictPerCall),
 			zap.Time("after", afterTime),
 			zap.Time("before", beforeTime),
 			zap.Time("firstWindowStart", firstWindowStart))

@@ -4,8 +4,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func TestNoiseLookup(t *testing.T) {
@@ -79,12 +77,8 @@ func TestNoiseLookupEntry(t *testing.T) {
 func TestLearnedEntryIsExactUnderTheSwitch(t *testing.T) {
 	idx := buildNoiseIndex(map[string][]string{"items[].id": {}}, nil)
 	idx.markTypeStrict(map[string]struct{}{"items[].id": {}})
-	for _, on := range []bool{false, true} {
-		if on {
-			t.Setenv(provenswitch.Env, "1")
-		} else {
-			t.Setenv(provenswitch.Env, "")
-		}
+	{
+		on := true
 		if _, noisy, _ := idx.matchKind("items[].id"); !noisy {
 			t.Fatalf("switch %v: the field itself is excused", on)
 		}

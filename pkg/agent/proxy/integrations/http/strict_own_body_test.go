@@ -181,11 +181,11 @@ func TestStrictNoiseMissNamesAFieldOnOneSideByItsSide(t *testing.T) {
 		recorded string
 		call     string
 		path     string
-		kind     models.MockFieldDiffKind
+		kinds    []models.MockFieldDiffKind
 	}{
-		{name: "a learned field only the call has", learned: map[string][]string{"body.ts": {}}, recorded: `{"q":"ada"}`, call: `{"q":"ada","ts":7}`, path: "body.ts", kind: models.DiffKindMissingInMock},
-		{name: "a field only the recording's element before the last has", recorded: `{"items":[{"x":1},{"x":1}]}`, call: `{"items":[{"x":1},{"y":1}]}`, path: "body.items[].x", kind: models.DiffKindMissingInLive},
-		{name: "a field each side has in an element the other's lacks it in", recorded: `{"items":[{"x":1,"y":1},{"x":2}]}`, call: `{"items":[{"x":1},{"x":2,"y":1}]}`, path: "body.items[].y", kind: models.DiffKindValueChanged},
+		{name: "a learned field only the call has", learned: map[string][]string{"body.ts": {}}, recorded: `{"q":"ada"}`, call: `{"q":"ada","ts":7}`, path: "body.ts", kinds: []models.MockFieldDiffKind{models.DiffKindMissingInMock}},
+		{name: "a field only the recording's element before the last has", recorded: `{"items":[{"x":1},{"x":1}]}`, call: `{"items":[{"x":1},{"y":1}]}`, path: "body.items[].x", kinds: []models.MockFieldDiffKind{models.DiffKindMissingInLive}},
+		{name: "a field each side has in an element the other's lacks it in", recorded: `{"items":[{"x":1,"y":1},{"x":2}]}`, call: `{"items":[{"x":1},{"x":2,"y":1}]}`, path: "body.items[].y", kinds: []models.MockFieldDiffKind{models.DiffKindMissingInLive, models.DiffKindMissingInMock}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHTTP()
@@ -195,14 +195,19 @@ func TestStrictNoiseMissNamesAFieldOnOneSideByItsSide(t *testing.T) {
 			if len(m) != 1 {
 				t.Fatalf("%s against %s was reported %+v under strict noise, want one %q miss", tc.call, tc.recorded, got.reports, models.MatchPhaseStrict)
 			}
-			var named []models.MockFieldDiff
+			var named []models.MockFieldDiffKind
 			for _, d := range m[0].FieldDiffs {
 				if d.Path == tc.path {
-					named = append(named, d)
+					named = append(named, d.Kind)
 				}
 			}
-			if len(named) != 1 || named[0].Kind != tc.kind {
-				t.Fatalf("%s against %s: the miss names %s as %+v (all: %+v), want it once as %s", tc.call, tc.recorded, tc.path, named, m[0].FieldDiffs, tc.kind)
+			if len(named) != len(tc.kinds) {
+				t.Fatalf("%s against %s: the miss names %s as %+v (all: %+v), want %+v", tc.call, tc.recorded, tc.path, named, m[0].FieldDiffs, tc.kinds)
+			}
+			for i := range tc.kinds {
+				if named[i] != tc.kinds[i] {
+					t.Fatalf("%s against %s: the miss names %s as %+v (all: %+v), want %+v", tc.call, tc.recorded, tc.path, named, m[0].FieldDiffs, tc.kinds)
+				}
 			}
 		})
 	}

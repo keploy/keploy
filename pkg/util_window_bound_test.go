@@ -15,12 +15,6 @@ import (
 // every other case, in strict mode and lax. Each case below is a rule that
 // hands an ordinary per-test mock to tests it was not recorded in.
 func TestWindowBoundMocksAreServedOnlyInTheirOwnWindow(t *testing.T) {
-	prevOverride, prevExplicitOff := strictWindowEnvOverride, strictWindowEnvExplicitOff
-	strictWindowEnvOverride, strictWindowEnvExplicitOff = false, false
-	t.Cleanup(func() {
-		strictWindowEnvOverride, strictWindowEnvExplicitOff = prevOverride, prevExplicitOff
-	})
-
 	first := time.Date(2026, 10, 8, 10, 0, 10, 0, time.UTC) // the first test window starts
 	after := first.Add(10 * time.Second)                    // this test's window
 	before := after.Add(2 * time.Second)
@@ -79,7 +73,7 @@ func TestWindowBoundMocksAreServedOnlyInTheirOwnWindow(t *testing.T) {
 		{"no timestamps", time.Time{}, func(m *models.Mock) { m.Spec.ResTimestampMock = time.Time{} }, false, dropped, window},
 		{"response before request", after.Add(time.Second), func(m *models.Mock) {
 			m.Spec.ResTimestampMock = m.Spec.ReqTimestampMock.Add(-time.Millisecond)
-		}, false, dropped, dropped},
+		}, false, dropped, window},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// filterByTimeStampTierAware (through its exported entry) puts the

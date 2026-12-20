@@ -39,9 +39,9 @@ import (
 //     - GET /v1/item succeeds from the kept per-test pool;
 //     - Plaintext HTTP GET /v1/jwks and POST /v1/jwks both miss (502).
 func TestE2E_SampledOutHTTPSCacheWarmingRecordToColdReplay(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
 			logger := zap.NewNop()
 			ctx := context.Background()
 
@@ -264,9 +264,9 @@ func TestE2E_SampledOutHTTPSCacheWarmingRecordToColdReplay(t *testing.T) {
 //   - MySQL autocommit SELECT (verifying the EOF terminator status flags
 //     survive YAML round-trip and cold-replay MatchReadThrough).
 func TestSampledOutMongoAndMySQLReadThroughYAMLReloadToMatchReadThrough(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
 			logger := zap.NewNop()
 			ctx := context.Background()
 

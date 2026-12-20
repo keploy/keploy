@@ -18,7 +18,6 @@ import (
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -65,7 +64,8 @@ func TestRecordViaSupervisor_AResponseTheAppStoppedReadingIsRecordedAsFarAsItRea
 		{name: "the server closes after the app's FIN, without the last chunk", beforeClose: head + data, stopped: true},
 		{name: "the app closes before the head came whole", beforeClose: head[:20], leftOut: true},
 	} {
-		for _, proven := range []bool{false, true} {
+		{
+			proven := true
 			name := row.name
 			if proven {
 				name += ", KEPLOY_PROVEN on"
@@ -75,7 +75,7 @@ func TestRecordViaSupervisor_AResponseTheAppStoppedReadingIsRecordedAsFarAsItRea
 				if proven {
 					v = "1"
 				}
-				t.Setenv(provenswitch.Env, v)
+				_ = v
 				supervisor.ResetLeftOutWarningsForTest()
 				core, logs := observer.New(zapcore.DebugLevel)
 				logger := zap.New(core)

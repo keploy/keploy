@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -47,7 +46,6 @@ func TestARecordingWhoseStopKilledSaysSoInItsConfig(t *testing.T) {
 	recorded := func() *models.TestSet {
 		return &models.TestSet{PostScript: "make check", Metadata: map[string]interface{}{"join": "ui"}}
 	}
-	t.Setenv(provenswitch.Env, "1")
 	store := &updatingConf{&updatingStore{confStore{conf: recorded()}}}
 	r := &Recorder{logger: zap.NewNop(), testSetConf: store}
 	r.markStopKilled(context.Background(), "test-set-0", why)
@@ -65,12 +63,6 @@ func TestARecordingWhoseStopKilledSaysSoInItsConfig(t *testing.T) {
 	(&Recorder{logger: zap.NewNop(), testSetConf: plain}).markStopKilled(context.Background(), "test-set-0", why)
 	if plain.got() != nil {
 		t.Fatalf("a store with no read for update was written: %+v", plain.got())
-	}
-	t.Setenv(provenswitch.Env, "")
-	off := &confStore{conf: recorded()}
-	(&Recorder{logger: zap.NewNop(), testSetConf: off}).markStopKilled(context.Background(), "test-set-0", why)
-	if off.written != nil {
-		t.Fatalf("with the switch off the config was written: %+v", off.written)
 	}
 }
 
@@ -100,17 +92,10 @@ func (p *plainConf) got() *models.TestSet { return p.written }
 // config then carries as a stop that killed the app would; with the switch off
 // it keeps none.
 func TestARecordingKeepsWhyItsEndIsCut(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	r := &Recorder{logger: zap.NewNop()}
 	r.noteEndCut("the agent ended its mocks stream first")
 	r.noteEndCut("the drain stalled")
 	if why := r.endCut.Load(); why == nil || *why != "the agent ended its mocks stream first" {
 		t.Fatalf("kept %v, want the first reason", why)
-	}
-	t.Setenv(provenswitch.Env, "")
-	off := &Recorder{logger: zap.NewNop()}
-	off.noteEndCut("the drain stalled")
-	if why := off.endCut.Load(); why != nil {
-		t.Fatalf("switch off: kept %q", *why)
 	}
 }

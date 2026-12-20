@@ -134,7 +134,7 @@ def start(who):
     logs.wait()
     if not ready:
         raise RuntimeError("container %s exited before it listened" % who)
-    if os.environ.get("KEPLOY_PROVEN") == "1":
+    if os.environ.get("KEPLOY_LANE_LOG"):
         indexed(cid)
     out = subprocess.check_output(["docker", "port", cid, "8000/tcp"], text=True)
     port = [l for l in out.splitlines() if l.startswith("127.0.0.1:")][0].rsplit(":", 1)[1]
@@ -239,7 +239,7 @@ record() {
   shift 3
   start_suite
   : > "$log"
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" DEP_IMAGE="$IMAGE" KEPLOY_PROVEN="$proven" KEPLOY_LANE_LOG="$WORK/$log" "$RECORD_BIN" mock record -c "$CMD $*" --name "$name" --disable-tele --debug > "$log" 2>&1
+  sudo env PATH="$PATH" "${SUDO_ENV[@]}" DEP_IMAGE="$IMAGE" KEPLOY_LANE_LOG="$WORK/$log" "$RECORD_BIN" mock record -c "$CMD $*" --name "$name" --disable-tele --debug > "$log" 2>&1
   local rc=$?
   grep -E "[0-9]+ (passed|failed|error)" "$log" | tail -3
   if [ "$rc" -ne 0 ]; then
@@ -306,33 +306,13 @@ cat keys-two.txt
 expect keys-two.txt "test_two alone did not name its containers as the full run did" \
   "/boot $KA" "/two-a $KA" "/two-c $KC"
 
-echo "== 4. the switch's recording replays without the switch =="
+echo "== 4. replay passes both tests against recorded container keys =="
 start_suite
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" DEP_IMAGE="$IMAGE" KEPLOY_PROVEN= "$REPLAY_BIN" mock replay -c "$CMD" --name ck --disable-tele --debug > rep-off.log 2>&1
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" DEP_IMAGE="$IMAGE" "$REPLAY_BIN" mock replay -c "$CMD" --name ck --disable-tele > rep-on.log 2>&1
 RC=$?
-grep -E "[0-9]+ (passed|failed|error)" rep-off.log | tail -3
-[ "$RC" -eq 0 ] || { echo "FAIL: the replay without the switch exited $RC"; tail -40 rep-off.log; FAIL=1; }
-grep -q "2 passed" rep-off.log || { echo "FAIL: pytest did not pass both tests in the replay without the switch"; FAIL=1; }
-untouched rep-off.log "an agent without the switch read Docker for container keys in replay"
+[ "$RC" -eq 0 ] || { echo "FAIL: replay exited $RC, want 0"; tail -20 rep-on.log; FAIL=1; }
+grep -q "2 passed" rep-on.log || { echo "FAIL: pytest did not pass both tests in replay"; FAIL=1; }
 
-echo "== 4b. under the switch this build refuses the replay, the tests never run =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" DEP_IMAGE="$IMAGE" KEPLOY_PROVEN=1 "$REPLAY_BIN" mock replay -c "$CMD" --name ck --disable-tele > rep-on.log 2>&1
-RC=$?
-[ "$RC" -eq 1 ] || { echo "FAIL: under the switch this build should refuse the replay with exit 1, got $RC"; tail -20 rep-on.log; FAIL=1; }
-grep -q "needs a keploy build that judges each test" rep-on.log || { echo "FAIL: the refused replay does not say it needs a build that judges each test"; FAIL=1; }
-grep -qE "[0-9]+ (passed|failed|error)" rep-on.log && { echo "FAIL: under the switch the refused replay ran the tests"; FAIL=1; }
-
-fi
-
-if half off; then
-echo "== 5. without the switch nothing is keyed =="
-record ck-off rec-off.log ""
-grep -q "2 passed" rec-off.log || { echo "FAIL: pytest did not pass both tests recording without the switch"; FAIL=1; }
-untouched rec-off.log "an agent without the switch read Docker for container keys in record"
-keys_of ck-off | sort > keys-off.txt
-cat keys-off.txt
-expect keys-off.txt "a recording made without the switch carries container keys" \
-  "/boot -" "/one -" "/two-a -" "/two-c -"
 fi
 
 # A race build reports a data race and carries on: fail on one in any leg.

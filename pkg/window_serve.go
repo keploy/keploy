@@ -100,32 +100,6 @@ type ServeWindow struct {
 	split bool
 }
 
-// ServeInWindow is how the agent serves m, a mock of the set's per-test pool
-// (session false) or its session pool (session true), while w is open. It is
-// the agent's own decision: the window filter routes each mock by it
-// (filterByTimeStampInFlightAware, for both pools), the mock manager stages
-// what the filter hands it by it (StageInWindow), and the replayer's mock
-// prune asks it which mocks a test that got no answer is served.
-//
-// The session pool's mocks all go to the session pool, unless the filter
-// leaves one out; the per-test pool's go where the filter routes them.
-func ServeInWindow(m *models.Mock, session bool, w ServeWindow) WindowServe {
-	if m == nil {
-		return NotServed
-	}
-	if session {
-		// The agent filters its session pool with no call in flight, in the
-		// strict-window off mode, and hands both slices to the session pool
-		// (FilterConfigMocksTierAware).
-		w.InFlightFrom, w.StrictWindow, w.Recorded, w.Windows = time.Time{}, false, nil, nil
-		if serveRuleOf(nil, m, w).serve() == NotServed {
-			return NotServed
-		}
-		return ServedSession
-	}
-	return serveRuleOf(nil, m, w).serve()
-}
-
 // StageInWindow is how the mock manager stages m, a mock of the per-test slice
 // it is handed, as window w opens (MockManager.SetMocksWithWindow): the pool
 // ServeInWindow names, by the same rule (serveRuleOf), so that the manager
@@ -208,9 +182,6 @@ func serveRuleOf(logger *zap.Logger, p *models.Mock, w ServeWindow) serveRule {
 	if !w.split && (p.TestModeInfo.Lifetime == models.LifetimeSession || p.TestModeInfo.Lifetime == models.LifetimeConnection) {
 		return ruleSessionLifetime
 	}
-	if LeaveOutAnsweredBeforeAsked(logger, p) {
-		return ruleAnsweredBeforeAsked
-	}
 	if !w.split && p.Spec.Metadata != nil && !p.StatesLifetime() {
 		switch p.Spec.Metadata["type"] {
 		case "config":
@@ -225,7 +196,7 @@ func serveRuleOf(logger *zap.Logger, p *models.Mock, w ServeWindow) serveRule {
 	if !w.FirstStart.IsZero() && models.PlaceOf(p).Before(w.FirstStart) {
 		return ruleStartup
 	}
-	if !w.InFlightFrom.IsZero() && (w.enabled(w.StrictWindow) || p.StatesLifetime()) && models.InFlightEligible(p) &&
+	if !w.InFlightFrom.IsZero() && (w.StrictWindow || p.StatesLifetime()) && models.InFlightEligible(p) &&
 		models.SentInGapAnsweredBy(req, res, w.InFlightFrom, w.Start) {
 		return ruleInFlight
 	}
@@ -245,7 +216,7 @@ func serveRuleOf(logger *zap.Logger, p *models.Mock, w ServeWindow) serveRule {
 	// the filter is lax and handed it (lax mode, the resident store), it
 	// promotes it to the session pool instead, which the hold's caller asks
 	// apart (Lookahead false).
-	carry := w.enabled(w.StrictPerCall) || p.StatesLifetime()
+	carry := w.StrictPerCall || p.StatesLifetime()
 	if w.Recorded != nil && (carry || w.Lookahead) && models.IsCarryOver(p) && w.Recorded.CarryOverReachedFirstAt(req, w.Start) {
 		return ruleReleased
 	}
@@ -254,7 +225,7 @@ func serveRuleOf(logger *zap.Logger, p *models.Mock, w ServeWindow) serveRule {
 	// outside every window and nearest this window's edge, which no other rule
 	// places, stated lifetime or not: one unstated is the window's, never
 	// promoted to the session pool.
-	if w.enabled(w.StrictWindow) && edgeOwnedBy(p, w) {
+	if w.StrictWindow && edgeOwnedBy(p, w) {
 		return ruleEdge
 	}
 	if carry {
@@ -267,16 +238,6 @@ func serveRuleOf(logger *zap.Logger, p *models.Mock, w ServeWindow) serveRule {
 // (models.WindowSchedule.EdgeOwnedBy over w.Windows; false when nil).
 func edgeOwnedBy(p *models.Mock, w ServeWindow) bool {
 	return w.Windows.EdgeOwnedBy(p, w.Start, w.End)
-}
-
-// enabled is strict, one of w's strict flags, as the agent applies it: as it
-// is when w.Resolved, else with this process's KEPLOY_STRICT_MOCK_WINDOW
-// folded in.
-func (w ServeWindow) enabled(strict bool) bool {
-	if w.Resolved {
-		return strict
-	}
-	return strictWindowEnabled(strict)
 }
 
 // untimedMock reports whether p has no recorded request or response time,

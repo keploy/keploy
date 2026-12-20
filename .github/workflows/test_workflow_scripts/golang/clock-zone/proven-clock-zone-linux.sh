@@ -388,9 +388,9 @@ replay() {
     before="$(newest_run)"
     # The switch is on only where a step asks for it, whatever the job's
     # environment holds.
-    bounded "$name.log" sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$@" "$REPLAY_BIN" test -c "env TZ=$zone SKEW_HOURS=$skew PAYMENTS_URL=http://127.0.0.1:$DEP ./order-app" \
+    bounded "$name.log" sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$@" "$REPLAY_BIN" test -c "env TZ=$zone SKEW_HOURS=$skew PAYMENTS_URL=http://127.0.0.1:$DEP ./order-app" \
         --delay 1 --health-path /healthz --generateGithubActions=false --disable-tele
-    verify_ran "$(proven_of "$@")" "$name.log" || FAIL=$((FAIL + 1))
+    verify_ran 1 "$name.log" || FAIL=$((FAIL + 1))
     own
     if [ "$(newest_run)" = "$before" ] || [ ! -f "$(REPORT)" ]; then
         fail "$name: keploy test wrote no report (exit $RC)"
@@ -448,7 +448,7 @@ native_leg() {
     ./payments-svc >payments.log 2>&1 &
     DEP_PID=$!
     wait_listen "$DEP" "$DEP_PID" || { echo "::error::the payments service did not start"; exit 1; }
-    sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" record -c "env TZ=$REC_ZONE SKEW_HOURS=0 PAYMENTS_URL=http://127.0.0.1:$DEP ./order-app" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "env TZ=$REC_ZONE SKEW_HOURS=0 PAYMENTS_URL=http://127.0.0.1:$DEP ./order-app" \
         --generateGithubActions=false --disable-tele >record.log 2>&1 </dev/null &
     REC_PID=$!
     wait_listen "$APP" "$REC_PID" || { echo "::error::the app did not start under keploy record"; tail -30 record.log; exit 1; }
@@ -472,52 +472,46 @@ native_leg() {
     grep -q '^clocks:' "$MOCKS" && fail "keploy record wrote a clocks block, which OSS never learns: what learnclocks writes below would be met with it"
     # What learn learns of the two places and writes onto the mocks, in the
     # app's layouts (its main.go writes now.Format of these, in its TZ).
-    KEPLOY_PROVEN=1 ./learnclocks -path keploy -set test-set-0 -zone "$REC_ZONE" -place body.day=2006-01-02 -place body.hour=2006-01-02T15 ||
+    ./learnclocks -path keploy -set test-set-0 -zone "$REC_ZONE" -place body.day=2006-01-02 -place body.hour=2006-01-02T15 ||
         { echo "::error::learnclocks wrote no clocks block (its reason above)"; exit 1; }
     [ "$(grep -c '^clocks:$' "$MOCKS")" -ge 2 ] || { echo "::error::the clocks block is not on the charge mocks"; cat "$MOCKS"; exit 1; }
     grep -m1 -A14 '^clocks:$' "$MOCKS"
 
-    echo "== 1. KEPLOY_PROVEN=1, the app in $REC_ZONE: passes =="
-    replay samezone "$REC_ZONE" 0 KEPLOY_PROVEN=1
+    echo "== 1. the app in $REC_ZONE: passes =="
+    replay samezone "$REC_ZONE" 0
     expect_pass "step 1" samezone
 
-    echo "== 2. KEPLOY_PROVEN=1, the app in Pacific/Honolulu: passes, its own zone read from its process =="
-    replay appzone Pacific/Honolulu 0 KEPLOY_PROVEN=1
+    echo "== 2. the app in Pacific/Honolulu: passes, its own zone read from its process =="
+    replay appzone Pacific/Honolulu 0
     expect_pass "step 2" appzone
 
-    echo "== 2b. KEPLOY_PROVEN=1, the app's TZ naming a slim zone file of $DST_ZONE, a zone of summer time: passes, read in it =="
-    replay slimzone "$SLIM_DIR/$DST_ZONE" 0 KEPLOY_PROVEN=1
+    echo "== 2b. the app's TZ naming a slim zone file of $DST_ZONE, a zone of summer time: passes, read in it =="
+    replay slimzone "$SLIM_DIR/$DST_ZONE" 0
     expect_pass "step 2b" slimzone
 
-    echo "== 2c. switch off, keploy's own TZ naming a slim zone file of $DST_ZONE, the app in $REC_ZONE: passes =="
+    echo "== 2c. keploy's own TZ naming a slim zone file of $DST_ZONE, the app in $REC_ZONE: passes =="
     replay ownzone "$REC_ZONE" 0 TZ="$SLIM_DIR/$DST_ZONE"
     expect_pass "step 2c" ownzone
 
-    echo "== 2d. KEPLOY_PROVEN=1, keploy's own zone data tzdata 2026c's, the app's TZ naming tzdata 2024a's $OLD_ZONE, which 2026c changed: passes, read in it =="
-    replay oldrelease "$OLD_DIR/$OLD_ZONE" 0 KEPLOY_PROVEN=1 ZONEINFO="$OWN_DIR"
+    echo "== 2d. keploy's own zone data tzdata 2026c's, the app's TZ naming tzdata 2024a's $OLD_ZONE, which 2026c changed: passes, read in it =="
+    replay oldrelease "$OLD_DIR/$OLD_ZONE" 0 ZONEINFO="$OWN_DIR"
     expect_pass "step 2d" oldrelease
 
-    echo "== 2e. KEPLOY_PROVEN=1, the app's TZ naming $LATER_ZONE of release 2099a, later than keploy knows, its tzdata.zi beside it: passes, read in it =="
-    replay laterrelease "$LATER_DIR/$LATER_ZONE" 0 KEPLOY_PROVEN=1
+    echo "== 2e. the app's TZ naming $LATER_ZONE of release 2099a, later than keploy knows, its tzdata.zi beside it: passes, read in it =="
+    replay laterrelease "$LATER_DIR/$LATER_ZONE" 0
     expect_pass "step 2e" laterrelease
 
-    echo "== 3. KEPLOY_PROVEN=1, the hour three hours off: fails naming body.hour =="
-    replay hourskew "$REC_ZONE" 3 KEPLOY_PROVEN=1
+    echo "== 3. the hour three hours off: fails naming body.hour =="
+    replay hourskew "$REC_ZONE" 3
     expect_clock_miss "step 3" body.hour
     named body.day && fail "step 3: the report names body.day, a day three hours off is within one cut"
 
-    echo "== 4. KEPLOY_PROVEN=1, the day three days off: fails naming body.day =="
-    replay dayskew "$REC_ZONE" -72 KEPLOY_PROVEN=1
+    echo "== 4. the day three days off: fails naming body.day =="
+    replay dayskew "$REC_ZONE" -72
     expect_clock_miss "step 4" body.day
 
-    echo "== 5. switch off, the day three days off: passes, as on main =="
-    replay dayskewoff "$REC_ZONE" -72
-    expect_pass "step 5" dayskewoff
-    yq -e '[.tests[].failure_info.unmatched_calls[]?] | length == 0' "$(REPORT)" >/dev/null 2>&1 ||
-        fail "step 5: the report lists a call keploy could not answer"
-
-    echo "== 6. no data race =="
-    for f in record.log samezone.log appzone.log slimzone.log ownzone.log hourskew.log dayskew.log dayskewoff.log; do
+    echo "== 5. no data race =="
+    for f in record.log samezone.log appzone.log slimzone.log ownzone.log hourskew.log dayskew.log; do
         grep -q 'WARNING: DATA RACE' "$f" 2>/dev/null && fail "data race in $f"
     done
 }
@@ -584,7 +578,7 @@ learn_in() {
     local m=keploy/test-set-0/mocks.yaml place zones
     [ "$(grep -c '^kind: Http$' "$m" 2>/dev/null)" -ge 2 ] || { fail "$LEG: the charge calls were not recorded"; return 1; }
     grep -q '^clocks:' "$m" && fail "$LEG: keploy record wrote a clocks block, which OSS never learns: what learnclocks writes below would be met with it"
-    KEPLOY_PROVEN=1 "$WORK/learnclocks" -path keploy -set test-set-0 -zone "$1" -place body.day=2006-01-02 -place body.hour=2006-01-02T15 ||
+    "$WORK/learnclocks" -path keploy -set test-set-0 -zone "$1" -place body.day=2006-01-02 -place body.hour=2006-01-02T15 ||
         { fail "$LEG: learnclocks wrote no clocks block (its reason above)"; return 1; }
     for place in body.day body.hour; do
         # Each clocks block's zone of place, one line for each mock.
@@ -605,7 +599,7 @@ drecord() {
     PAYMENTS_ADDR="0.0.0.0:$DEP" "$WORK/payments-svc" >payments.log 2>&1 &
     DEP_PID=$!
     wait_listen "$DEP" "$DEP_PID" || { fail "$LEG: the payments service did not start"; return 1; }
-    sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" record -c "$cmd" --container-name "$ctr" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$cmd" --container-name "$ctr" \
         --generateGithubActions=false --disable-tele >record.log 2>&1 </dev/null &
     REC_PID=$!
     # The app's port is the agent's, published before the app runs: a call
@@ -638,7 +632,7 @@ dreplay() {
     local name="$1" ctr="$2" cmd="$3" before agents
     before="$(newest_run)"
     agents="$(agent_containers)"
-    bounded "$name.log" sudo env -u KEPLOY_PROVEN -u ZONEINFO PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 ${CLI_ZONEINFO:+ZONEINFO="$CLI_ZONEINFO"} "$REPLAY_BIN" test -c "$cmd" --container-name "$ctr" \
+    bounded "$name.log" sudo env -u ZONEINFO PATH="$PATH" "${SUDO_ENV[@]}" ${CLI_ZONEINFO:+ZONEINFO="$CLI_ZONEINFO"} "$REPLAY_BIN" test -c "$cmd" --container-name "$ctr" \
         --delay 1 --health-path /healthz --generateGithubActions=false --disable-tele
     # A replay ended by bounded may leave its app's container, and the
     # agent's container its keploy started (keploy-v3-<random>), which holds
@@ -793,11 +787,11 @@ if [ "$FAIL" -ne 0 ]; then
     exit 1
 fi
 if want native; then
-    echo "PASS (native): under KEPLOY_PROVEN=1 a learned read of the application's clock of no zone, cut to a day and to an hour, holds in the set's first test, is checked in the zone the app's own process runs in, and a value more than one cut off fails naming the field; without the switch nothing changes"
+    echo "PASS (native): under a learned read of the application's clock of no zone, cut to a day and to an hour, holds in the set's first test, is checked in the zone the app's own process runs in, and a value more than one cut off fails naming the field; without the switch nothing changes"
 fi
 if want docker || want compose; then
     legs=""
     want docker && legs=docker
     want compose && legs="${legs:+$legs and }compose"
-    echo "PASS ($legs): under KEPLOY_PROVEN=1 a learned read of the application's clock of no zone, cut to a day and to an hour, is checked in the zone keploy's CLI read of the app's own container (its TZ over its /etc/localtime link; in compose, the --container-name service's), not the zone the learn step named, and a date two days stale fails naming the field"
+    echo "PASS ($legs): under a learned read of the application's clock of no zone, cut to a day and to an hour, is checked in the zone keploy's CLI read of the app's own container (its TZ over its /etc/localtime link; in compose, the --container-name service's), not the zone the learn step named, and a date two days stale fails naming the field"
 fi

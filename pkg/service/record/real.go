@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/realclient"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -109,7 +108,7 @@ func sessionEnd(stopReason string, agentHeldBack, captureLossy, storeWrote, agen
 // mockReal is keploy.yml mock.real as the recorder reads it: only under the
 // proven switch, and none without a config.
 func (r *Recorder) mockReal() []string {
-	if !provenswitch.On() || r.config == nil {
+	if r.config == nil {
 		return nil
 	}
 	return r.config.Mock.Real

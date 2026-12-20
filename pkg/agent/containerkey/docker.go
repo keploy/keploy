@@ -24,7 +24,6 @@ import (
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/client"
 	"go.keploy.io/server/v3/pkg/platform/engine"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
 )
@@ -1759,9 +1758,6 @@ var contextEndpoint = func() string {
 // them at the default socket). Without the switch, nothing, so the argv is
 // what it was without container keys.
 func AgentArgs() []string {
-	if !provenswitch.On() {
-		return nil
-	}
 	host := os.Getenv("DOCKER_HOST")
 	if host == "" {
 		host = contextEndpoint()

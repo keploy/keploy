@@ -5,7 +5,6 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -27,12 +26,9 @@ const passthroughHint = "list the destinations keploy reaches for real in keploy
 // refusePassthroughFlags refuses, under the proven switch, a deleted
 // passthrough flag the user gave.
 func refusePassthroughFlags(cmd *cobra.Command, names ...string) error {
-	if !provenswitch.On() {
-		return nil
-	}
 	for _, n := range names {
 		if f := cmd.Flags().Lookup(n); f != nil && f.Changed {
-			return fmt.Errorf("--%s is not used with %s (U18): %s", n, provenswitch.Env, passthroughHint)
+			return fmt.Errorf("--%s is deleted: %s", n, passthroughHint)
 		}
 	}
 	return nil
@@ -42,9 +38,6 @@ func refusePassthroughFlags(cmd *cobra.Command, names ...string) error {
 // setting that made cmdName's calls live, and says once which it ignored.
 // keploy mock's own --pass-through-ports is the caller's to keep.
 func dropPassthroughKeys(logger *zap.Logger, cfg *config.Config, cmdName string) {
-	if !provenswitch.On() {
-		return
-	}
 	var ignored []string
 	if cfg.Record.GlobalPassthrough || cfg.Agent.GlobalPassthrough {
 		ignored = append(ignored, "globalPassthrough")
@@ -74,5 +67,5 @@ func dropPassthroughKeys(logger *zap.Logger, cfg *config.Config, cmdName string)
 		return
 	}
 	fields = append(fields, zap.Strings("ignored", ignored))
-	logger.Warn(fmt.Sprintf("keploy.yml settings that made calls live are ignored under %s (U18): %s", provenswitch.Env, passthroughHint), fields...)
+	logger.Warn(fmt.Sprintf("deprecated passthrough settings in keploy.yml are ignored: %s", passthroughHint), fields...)
 }

@@ -272,7 +272,7 @@ set_status() { sudo grep -m1 '^status:' "$(report "$1")" 2>/dev/null | awk '{pri
 record() {
   local n=$1 log="record$1.log" pid before=$FAIL want=0
   shift
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$@" "$RECORD_BIN" record -c "docker compose -p $PROJECT up" --container-name "$KNAME" \
+  sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$@" "$RECORD_BIN" record -c "docker compose -p $PROJECT up" --container-name "$KNAME" \
     --disable-tele > "$log" 2>&1 &
   pid=$!
   if await "$log" "$pid" "APP LISTENING" 1; then
@@ -314,7 +314,7 @@ replay() {
   local name=$1 before
   shift
   before="$(newest_run)"
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$@" "$REPLAY_BIN" test -c "docker compose -p $PROJECT up" --container-name "$KNAME" \
+  sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$@" "$REPLAY_BIN" test -c "docker compose -p $PROJECT up" --container-name "$KNAME" \
     --delay 5 --disable-tele > "$name.log" 2>&1 </dev/null
   RC=$?
   verify_ran 1 "$name.log" || FAIL=$((FAIL + 1))
@@ -359,7 +359,7 @@ replay halts HALT_AFTER=1
 [ "$(set_status test-set-1)" != PASSED ] || fail "3: test-set-1 passed after the app's halt; the halt must take its stack down"
 
 echo "== 4. keploy interrupted as it replays =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "docker compose -p $PROJECT up" --container-name "$APP" \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "docker compose -p $PROJECT up" --container-name "$APP" \
   --delay 5 --disable-tele > interrupted.log 2>&1 </dev/null &
 pid=$!
 if await interrupted.log "$pid" "starting test for" 1; then

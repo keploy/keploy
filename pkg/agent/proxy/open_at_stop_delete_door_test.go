@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -77,11 +76,11 @@ func TestDeleteDoorOpenAtStopReturnsAndDoesNotEvict(t *testing.T) {
 		{name: "reusable", perTest: false},
 		{name: "perTest", perTest: true},
 	}
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		for _, tier := range tiers {
 			for _, door := range doors {
 				t.Run("proven="+proven+"/"+tier.name+"/"+door, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, proven)
 					now := time.Now()
 					open := openAtStopPollMock(now, models.LifetimePerTest)
 					mm := NewMockManager(nil, nil, zap.NewNop())
@@ -203,7 +202,6 @@ func TestDeleteDoorOpenAtStopReturnsAndDoesNotEvict(t *testing.T) {
 // rather than re-entering the public deleteStartupMock -> consumeValueAt ->
 // exactConsumeAt -> lockRound path when invoked while round.mu is held.
 func TestDeleteFilteredTierFallbackDoesNotReenterRoundLock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	m := &models.Mock{
 		Version: models.GetVersion(),
@@ -269,7 +267,6 @@ func TestRoundLockReentryPanicsLoudly(t *testing.T) {
 func TestOpenAtStopEvictingDoorAfterLearnEnded(t *testing.T) {
 	for _, door := range []string{"DeleteFilteredMock", "DeleteUnFilteredMock", "DeleteStartupMock"} {
 		t.Run(door, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			now := time.Now()
 			open := openAtStopPollMock(now, models.LifetimePerTest)
 			open.TestModeInfo.IsFiltered = true
@@ -310,66 +307,6 @@ func TestOpenAtStopEvictingDoorAfterLearnEnded(t *testing.T) {
 			}
 			if !found {
 				t.Fatalf("%s did not record %q in GetConsumedMocks() after learnEnded", door, open.Name)
-			}
-		})
-	}
-}
-
-// TestUnsetScopedBackgroundStartupDeleteRemovesFromStartupTier pins the
-// narrowed switch-off behavior when background rules are armed and a
-// startup-tier background recording is consumed through DeleteFilteredMock:
-// calling deleteStartupTier directly removes the recording from m.startup
-// rather than stranding it when an open scope already spent it in bg.
-func TestUnsetScopedBackgroundStartupDeleteRemovesFromStartupTier(t *testing.T) {
-	t1Start := time.Date(2026, 11, 27, 17, 11, 20, 0, time.UTC)
-	for _, scopeOpen := range []bool{false, true} {
-		name := "scope=closed"
-		if scopeOpen {
-			name = "scope=open"
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
-			deliv := bootSQSJSONDelivery("sqs-bg-startup-del", t1Start.Add(-3*time.Second), t1Start.Add(-2990*time.Millisecond), `{"Messages":[{"MessageId":"m-bg","Body":"x"}]}`)
-			mm := NewMockManager(nil, nil, zap.NewNop())
-			t.Cleanup(mm.Close)
-			mm.ResetForReplaySession()
-			mm.ArmSetFence()
-			mm.SeedStartupCutoff(t1Start)
-			mm.StageExactBackground(models.RecordedWithS12Routing)
-			mm.SetMocksWithWindow([]*models.Mock{deliv.DeepCopy()}, nil, models.BaseTime, time.Now())
-			mm.ServeExactBackground(models.RecordedWithS12Routing, nil, []string{deliv.Name})
-			if scopeOpen {
-				mm.windowMu.Lock()
-				mm.scopeOpen = true
-				mm.windowMu.Unlock()
-			}
-			bg, exact := mm.servedBackground(nil)
-			if bg == nil || exact != scopeOpen {
-				t.Fatalf("premise: want armed background with exact=%v (bg=%v exact=%v)", scopeOpen, bg != nil, exact)
-			}
-			stp, _ := mm.GetStartupMocks()
-			var target *models.Mock
-			for _, mk := range stp {
-				if mk != nil && mk.Name == deliv.Name {
-					target = mk
-					break
-				}
-			}
-			if target == nil {
-				t.Fatal("premise: background delivery not staged in startup tier")
-			}
-
-			if !mm.DeleteFilteredMock(*target) {
-				t.Fatalf("DeleteFilteredMock returned false for startup-tier background mock (scopeOpen=%v)", scopeOpen)
-			}
-			stpAfter, _ := mm.GetStartupMocks()
-			for _, mk := range stpAfter {
-				if mk != nil && mk.Name == deliv.Name {
-					t.Fatalf("DeleteFilteredMock stranded startup-tier background mock %q in m.startup (scopeOpen=%v)", deliv.Name, scopeOpen)
-				}
-			}
-			if scopeOpen && !bg.isSpent(deliv.Name) {
-				t.Fatalf("expected background recording %q to be marked spent under open scope", deliv.Name)
 			}
 		})
 	}

@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // Binding is the value a variable has in a scope, and where it was taken:
@@ -554,7 +553,7 @@ func collides(inForce map[string]Binding, beside []Binding, b Binding, earlier [
 // BindAll and Bind refuse any other pair, and an adapter that checks a call
 // before it binds asks the same (http's and mongo's holdVariables).
 //
-// Under the proven switch (KEPLOY_PROVEN), two bindings at words of values
+// Under the proven switch, two bindings at words of values
 // (each with its WordRun, the value span its word is in: WordRuns) are set
 // side by side at the word they share, each span at its own word
 // (WordRunAt), and each pair of words they both hold there is read live and
@@ -583,7 +582,7 @@ func TwoValues(held, b Binding) bool {
 	if held.TimeByForm && b.TimeByForm && held.Minted == nil && b.Minted == nil {
 		return false
 	}
-	if held.WordRun != "" && b.WordRun != "" && provenswitch.On() {
+	if held.WordRun != "" && b.WordRun != "" {
 		return !chanceInRuns(held, b)
 	}
 	return true

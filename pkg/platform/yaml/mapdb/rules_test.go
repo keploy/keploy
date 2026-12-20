@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -25,10 +24,11 @@ import (
 // later rewrite of mappings.yaml keeps them, and the set's rules digest
 // (SetRules) with them.
 func TestMoveToWorkerWritesRuleAndSeries(t *testing.T) {
-	for _, sw := range []string{"1", ""} {
+	{
+		sw := "1"
 		for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
 			t.Run("switch="+sw+"/"+format.FileExtension(), func(t *testing.T) {
-				t.Setenv(provenswitch.Env, sw)
+				_ = sw
 				ctx := context.Background()
 				db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", format)
 				m := goldenMapping()
@@ -114,7 +114,6 @@ func TestMoveToWorkerWritesRuleAndSeries(t *testing.T) {
 // digest removes the key; the digest the file carries already writes
 // nothing; a set with no mapping file is refused for that, not created.
 func TestSetRulesKeepsHandEditsAndRefusesAMissingSet(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ctx := context.Background()
 	dir := t.TempDir()
 	db := NewWithFormat(zap.NewNop(), dir, "mappings", yaml.FormatYAML)

@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	yamlLib "gopkg.in/yaml.v3"
 )
@@ -179,7 +178,6 @@ func TestAnAuthoredFaultMockIsWrittenAsAFaultMock(t *testing.T) {
 // is: a reader of the set still tells the authored answer from a recorded
 // one, and why it is there.
 func TestEveryRewriteKeepsAnAuthoredBlock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	for _, f := range []string{string(yaml.FormatYAML), string(yaml.FormatJSON), mockFormatGob} {
 		t.Run(f, func(t *testing.T) {
 			dir := t.TempDir()

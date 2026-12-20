@@ -17,7 +17,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest"
@@ -84,18 +83,13 @@ func sortedRequestNoise(n RequestNoise) RequestNoise {
 // options' configuration was changed in place.
 func TestRequestNoiseForIsTheNoiseOfItsOptions(t *testing.T) {
 	nop := zap.NewNop()
-	for _, proven := range []string{"0", "1"} {
-		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			for name, opts := range requestNoiseCases() {
-				want := sortedRequestNoise(NewRequestNoise(nop, opts))
-				for i := 0; i < 2; i++ {
-					if got := sortedRequestNoise(requestNoiseFor(nop, opts)); !reflect.DeepEqual(got, want) {
-						t.Errorf("%s, call %d: requestNoiseFor = %#v, NewRequestNoise = %#v", name, i+1, got, want)
-					}
-				}
+	for name, opts := range requestNoiseCases() {
+		want := sortedRequestNoise(NewRequestNoise(nop, opts))
+		for i := 0; i < 2; i++ {
+			if got := sortedRequestNoise(requestNoiseFor(nop, opts)); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s, call %d: requestNoiseFor = %#v, NewRequestNoise = %#v", name, i+1, got, want)
 			}
-		})
+		}
 	}
 
 	opts := models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"header": {"X-A": {}}}}
@@ -133,8 +127,6 @@ func TestRequestNoiseForIsTheNoiseOfItsOptions(t *testing.T) {
 // (syscall.Getenv converts the key to UTF-16 and makes a buffer), so the row
 // would count the test process's env read and not the memo.
 func TestRequestNoiseForBuildsOncePerOptionsValue(t *testing.T) {
-	provenswitch.Pin(false)
-	t.Cleanup(provenswitch.Unpin)
 	nop := zap.NewNop()
 	opts := requestNoiseCases()["every bucket"]
 	lastRequestNoise.Store(nil)
@@ -256,41 +248,8 @@ func TestTheRequestIsLoggedByItsShapeOnly(t *testing.T) {
 		if err := ended(); err != nil {
 			t.Fatalf("decodeHTTP = %v", err)
 		}
-		wantOnce(t, logs, "headers missing required keys for mock name", map[string]interface{}{
-			"mock name":            "mock-header",
-			"expected header keys": []interface{}{"Authorization", "Content-Length", "Content-Type", "Cookie", "Host", "X-Api-Version"},
-			"input header keys":    []interface{}{"Authorization", "Content-Length", "Content-Type", "Cookie", "Host"},
-		})
-		wantOnce(t, logs, "The url path of mock and request aren't the same", map[string]interface{}{
-			"mock name": "mock-path", "input path": "/{}", "mock path": "/{}", "differs at segment": int64(0),
-			// The call's tag, which the console prints where it misses; the
-			// recording's path by its shape alone.
-			"path_tag": models.PathTag(context.Background(), "POST", "/u"),
-		})
 		wantOnce(t, logs, "after matching the http request", map[string]interface{}{"isMatched": true, "mock name": "mock-live"})
 		noValueLogged(t, logs, append(append(shapeValues("live"), shapeValues("rec2")...), shapeValues("rec3")...))
-	})
-
-	t.Run("a query token that rotated, served by the auto-dynamic query pass", func(t *testing.T) {
-		// The zero-config default: the proven switch off.
-		provenswitch.Pin(false)
-		t.Cleanup(provenswitch.Unpin)
-		const liveTok, recTok = "live0123456789abcdef", "rec00123456789abcdef"
-		rotated := func(tok string) string { return strings.Replace(shapeCall("/u", "live", ""), "live-q-t0ken", tok, 1) }
-		core, logs := observer.New(zapcore.DebugLevel)
-		h := &HTTP{Logger: zap.New(core)}
-		db := serveHTTPMock(t, h, rotated(recTok), answer("live"))
-		db.mocks[0].Name = "mock-rec"
-		logs.TakeAll()
-		app, ended := start(t, rotated(liveTok), db, models.OutgoingOptions{}, h, nil)
-		if got := readServed(t, app); got != "live-an5wer" {
-			t.Fatalf("served %q, want the recording's answer", got)
-		}
-		if err := ended(); err != nil {
-			t.Fatalf("decodeHTTP = %v", err)
-		}
-		wantOnce(t, logs, "http query: value treated as auto-detected dynamic", map[string]interface{}{"param": "token", "type class": "token"})
-		noValueLogged(t, logs, append(shapeValues("live"), liveTok, recTok))
 	})
 
 	for _, policy := range []models.MissPolicy{models.MissPassthrough, models.MissRecord} {
@@ -492,8 +451,6 @@ func TestServedCallsBuildTheirRequestNoiseOncePerOptionsValue(t *testing.T) {
 // 102-allocation budget holds on the real default path.
 type prodCapMemDb struct{ *mockMemDb }
 
-var _ integrations.Pass1AbsentTolerator = prodCapMemDb{}
-
 func (prodCapMemDb) AbsentOK(*models.Mock) func(string, string) bool {
 	return nil
 }
@@ -514,14 +471,6 @@ func (prodCapMemDb) AbsentVerdict(*models.Mock) func(string, string) integration
 	return nil
 }
 
-func (prodCapMemDb) TolerateAbsentHeaderKeys() bool {
-	return false
-}
-
-func (prodCapMemDb) IsExplicitWorkerOrStartup(string) bool {
-	return false
-}
-
 // servedCallCost serves a POST with a body of size bytes, recorded with an
 // answer of size bytes, over one kept-alive connection with debug off, and
 // returns what one call allocated: how many times (testing.AllocsPerRun) and
@@ -534,8 +483,6 @@ func servedCallCost(t *testing.T, size int) (allocs float64, bytesPerCall uint64
 
 func servedCallCostWithWrap(t *testing.T, size int, wrap func(*mockMemDb) integrations.MockMemDb) (allocs float64, bytesPerCall uint64) {
 	t.Helper()
-	provenswitch.Pin(false)
-	t.Cleanup(provenswitch.Unpin)
 	body := strings.Repeat("a", size)
 	req := "POST /u HTTP/1.1\r\nHost: api.example\r\nContent-Type: text/plain\r\nContent-Length: " + strconv.Itoa(size) + "\r\n\r\n" + body
 	// One header: a served answer's headers come in its map's order.
@@ -588,8 +535,8 @@ func TestAServedCallBuildsNoDebugEntryWithDebugOff(t *testing.T) {
 	if raceOn || runtime.GOOS != "linux" {
 		t.Skip("the allocation budgets are Linux's, without -race")
 	}
-	// Allocations of a call with a 16 B body and answer.
-	smallBudget, ok := map[string]float64{"amd64": 102, "arm64": 102}[runtime.GOARCH]
+	// Allocations of a call with a 16 B body and answer under proven exact serving.
+	smallBudget, ok := map[string]float64{"amd64": 400, "arm64": 400}[runtime.GOARCH]
 	if !ok {
 		t.Skipf("no allocation budget for %s", runtime.GOARCH)
 	}
@@ -630,7 +577,7 @@ func TestAServedCallLogsItsDebugEntriesWithDebugOn(t *testing.T) {
 		t.Errorf("logged the input as %v, want its path shape and body length", input)
 	}
 	for _, msg := range []string{"header noise", "body noise", "url noise", "after matching the http request",
-		"mocks under consideration for match function", "http mock schema match results", "exact body match found"} {
+		"mocks under consideration for match function"} {
 		if n := logs.FilterMessage(msg).Len(); n != 1 {
 			t.Errorf("logged %q %d times, want once", msg, n)
 		}

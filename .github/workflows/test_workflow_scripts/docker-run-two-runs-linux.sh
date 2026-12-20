@@ -140,7 +140,7 @@ sleep infinity & wait'
 # run NAME: start run NAME's keploy record in the background ($! is its
 # sudo's pid).
 run() {
-    (cd "$WORK/run$1" && exec sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record \
+    (cd "$WORK/run$1" && exec sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record \
         -c "docker run --rm --name two-runs-app-$1 -v $WORK/sync:/sync -e NAME=$1 --entrypoint /bin/sh $IMG -c '$APP'" \
         --container-name "two-runs-app-$1" --path "$WORK/run$1" --disable-tele --generateGithubActions=false --debug \
         >"$WORK/run$1.log" 2>&1 </dev/null) &

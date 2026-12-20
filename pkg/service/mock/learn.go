@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -22,7 +21,7 @@ import (
 // row L; package matcher/learn): `keploy mock record`'s full round, which the
 // record marks in memory (config.Test.Learn), under the proven switch.
 func (m *mockService) learning() bool {
-	return provenswitch.On() && m.config.Test.Learn
+	return m.config.Test.Learn
 }
 
 // learningPool reports whether the learn step may pair pool mocks too: only

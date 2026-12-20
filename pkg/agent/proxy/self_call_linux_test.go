@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -28,10 +27,8 @@ func recordedPlainDep(port uint32) *models.Mock {
 	}
 }
 
-// A port the recording called as an outside dependency stays on the mock path
-// even when a process in the run's own tree now listens on it — otherwise the
-// test set's recorded mock for that dependency would be skipped for whatever is
-// live there. (The hardening guard in serveTreeListener.)
+// A listener owned by the run's own process tree stays live even if the
+// recording listed its port as a dependency (design v14 §3.1).
 func TestServeTreeListenerKeepsRecordedDepOnMockPath(t *testing.T) {
 	recorded.forget()
 	t.Cleanup(recorded.forget)
@@ -43,6 +40,16 @@ func TestServeTreeListenerKeepsRecordedDepOnMockPath(t *testing.T) {
 	defer l.Close()
 	port := uint32(l.Addr().(*net.TCPAddr).Port)
 
+	const live = "LIVE-TREE"
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_, _ = c.Write([]byte(live))
+	}()
+
 	recorded.add([]*models.Mock{recordedPlainDep(port)})
 	if !RecordedPort(port) {
 		t.Fatalf("precondition: port %d should be a recorded outside dependency", port)
@@ -50,11 +57,27 @@ func TestServeTreeListenerKeepsRecordedDepOnMockPath(t *testing.T) {
 
 	p := selfCallProxy()
 	dest := &agent.NetworkAddress{Version: 4, Port: port, KernelPid: uint32(os.Getpid()), AgentNsPid: uint32(os.Getpid())}
-	_, srv := net.Pipe()
-	defer srv.Close()
-	served, _, err := p.serveTreeListener(context.Background(), srv, dest, fmt.Sprintf("127.0.0.1:%d", port), "1", nil, treeListener{})
-	if served || err != nil {
-		t.Fatalf("a recorded outside dependency must stay on the mock path (served=false), got served=%v err=%v", served, err)
+	cli, srv := net.Pipe()
+	defer func() { _ = cli.Close() }()
+	done := make(chan struct {
+		served bool
+		err    error
+	}, 1)
+	go func() {
+		served, _, err := p.serveTreeListener(context.Background(), srv, dest, fmt.Sprintf("127.0.0.1:%d", port), "1", nil, treeListener{})
+		done <- struct {
+			served bool
+			err    error
+		}{served, err}
+	}()
+	buf := make([]byte, len(live))
+	if _, err := io.ReadFull(cli, buf); err != nil || string(buf) != live {
+		t.Fatalf("expected tree listener to pass through live: got %q (%v)", string(buf), err)
+	}
+	_ = cli.Close()
+	res := <-done
+	if !res.served || res.err != nil {
+		t.Fatalf("a listener owned by the run's tree must be served live (served=true), got served=%v err=%v", res.served, res.err)
 	}
 }
 
@@ -79,14 +102,14 @@ func TestServeTreeListenerPassesSelfCallToRealHandler(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		_, _ = c.Write([]byte(live))
 	}()
 
 	p := selfCallProxy()
 	dest := &agent.NetworkAddress{Version: 4, Port: port, KernelPid: uint32(os.Getpid()), AgentNsPid: uint32(os.Getpid())}
 	cli, srv := net.Pipe()
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 
 	// Two events, in the order a pass-through has them: the real handler's
 	// response reaches the caller, then serveTreeListener returns once the
@@ -152,9 +175,10 @@ func TestServeTreeListenerClosesDownUnrecordedLocalPort(t *testing.T) {
 // command started reached, is still closed. Without the switch the store
 // seeds no port: what a set's stagings stage decides, as before.
 func TestServeTreeListenerListsAStoppedLocalPortTheStoreSeeds(t *testing.T) {
-	for _, on := range []string{"1", "0"} {
-		t.Run(provenswitch.Env+"="+on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
+	{
+		on := "1"
+		t.Run("proven="+on, func(t *testing.T) {
+			_ = on
 			plain, kid, never := testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp")
 			store := localPortsStore(t, plain, kid)
 			recorded.forget()
@@ -288,7 +312,6 @@ func TestServeTreeListenerTellsTheBuildTheOwner(t *testing.T) {
 	t.Cleanup(recorded.forget)
 	prev := OnProcess
 	t.Cleanup(func() { OnProcess = prev })
-	t.Setenv("KEPLOY_PROVEN", "1")
 	seen := make(chan Process, 4)
 	OnProcess = func(p Process) { seen <- p }
 
@@ -309,7 +332,7 @@ func TestServeTreeListenerTellsTheBuildTheOwner(t *testing.T) {
 	p := selfCallProxy()
 	dest := &agent.NetworkAddress{Version: 4, Port: port, KernelPid: uint32(os.Getpid()), AgentNsPid: uint32(os.Getpid())}
 	cli, srv := net.Pipe()
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 	done := make(chan struct{})
 	go func() {
 		_, _, _ = p.serveTreeListener(context.Background(), srv, dest, fmt.Sprintf("127.0.0.1:%d", port), "1", nil, treeListener{})

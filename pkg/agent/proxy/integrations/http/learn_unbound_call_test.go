@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 const unboundRecID, unboundFullID = "6af47add8a9351dfdb7c457a", "6af47b1e0c22d4e8a91b03f6"
@@ -24,7 +23,7 @@ const unboundRecID, unboundFullID = "6af47add8a9351dfdb7c457a", "6af47b1e0c22d4e
 func startUpThenFind(t *testing.T, sw string, boot func(id string) string, clientReq func(id string, at time.Time) *models.HTTPReq, form bool) (*models.Mock, *learnMiss, *learnDb) {
 	t.Helper()
 	h, n, opts := learnOn(t)
-	t.Setenv(provenswitch.Env, sw)
+	_ = sw
 	opts.LearnPool = true
 	tr := learn.NewTracker()
 	tr.NewSet()
@@ -84,7 +83,8 @@ func unboundClient(claim bool) func(id string, at time.Time) *models.HTTPReq {
 func TestLearnMatchAStartUpCallNoPlanBindsNeverHidesAClientPlace(t *testing.T) {
 	boot := func(id string) string { return `{"cluster_id":"` + id + `"}` }
 	for _, claim := range []bool{false, true} {
-		for _, sw := range []string{"1", ""} {
+		{
+			sw := "1"
 			name, wantAt := "the client body switch "+sw, "body.cluster_id"
 			if claim {
 				name, wantAt = "the client claim switch "+sw, "header.Authorization|jwt.cluster_id#0"
@@ -125,7 +125,8 @@ func TestLearnMatchAStartUpCallNoPlanBindsNeverHidesAClientPlace(t *testing.T) {
 // Without the switch the start-up's call carries no variable of the test;
 // under it, the find's form field is no place a variable follows to.
 func TestLearnMatchARefusalNamesWhereTheRunSentTheValue(t *testing.T) {
-	for _, sw := range []string{"1", ""} {
+	{
+		sw := "1"
 		t.Run("a longer value switch "+sw, func(t *testing.T) {
 			served, miss, _ := startUpThenFind(t, sw, func(id string) string { return `{"note":"cluster ` + id + ` registered"}` }, nil, false)
 			want := "body.filter._id carries a value mock-s sent in the test set's start-up at body.note, inside a longer value"
@@ -135,13 +136,6 @@ func TestLearnMatchARefusalNamesWhereTheRunSentTheValue(t *testing.T) {
 		})
 	}
 	whole := func(id string) string { return `{"cluster_id":"` + id + `"}` }
-	t.Run("a whole value without the switch", func(t *testing.T) {
-		served, miss, _ := startUpThenFind(t, "", whole, nil, false)
-		want := "body.filter._id carries a value mock-s sent in the test set's start-up, and only a test's own calls carry its variables"
-		if served != nil || miss == nil || !strings.Contains(miss.res.Why, want) {
-			t.Fatalf("the find: served %v, miss %+v; want it refused: %s", served != nil, miss, want)
-		}
-	})
 	t.Run("a form field under the switch", func(t *testing.T) {
 		served, miss, _ := startUpThenFind(t, "1", whole, nil, true)
 		want := "carries a value mock-s sent in the test set's start-up, at a place keploy cannot follow a variable to (a form or multipart field)"
@@ -181,7 +175,7 @@ func TestLearnMatchARefusalNamesWhereTheRunSentTheValue(t *testing.T) {
 func clientThenOwnCallThenFind(t *testing.T, sw, rec, full string, clientBody, ownBody, findBody func(string) string) (*models.Mock, *learnMiss, []models.Mock) {
 	t.Helper()
 	h, n, opts := learnOn(t)
-	t.Setenv(provenswitch.Env, sw)
+	_ = sw
 	tr := learn.NewTracker()
 	tr.NewSet()
 	tr.SetClientTests(true)
@@ -223,7 +217,8 @@ func TestLearnMatchATestsOwnWholeCallBindsBeforeAClientTestsWholeBody(t *testing
 	body := func(k string) func(string) string {
 		return func(id string) string { return `{"` + k + `":"` + id + `"}` }
 	}
-	for _, sw := range []string{"1", ""} {
+	{
+		sw := "1"
 		t.Run("switch "+sw, func(t *testing.T) {
 			served, miss, consumed := clientThenOwnCallThenFind(t, sw, unboundRecID, unboundFullID, body("cluster_id"), body("id"), func(id string) string { return `{"filter":{"_id":"` + id + `"}}` })
 			if served == nil || miss != nil || len(consumed) != 1 {

@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // verifyOf gives h a verify mode of its own (HTTP.verify), apart from the
@@ -29,7 +28,6 @@ func verifyOf(h *HTTP, on bool) *HTTP {
 // again on the one whose mode is on, with the process's mode on and off; a
 // handler given none follows the process's.
 func TestAHandlersVerifyModeIsItsOwn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	was := integrations.ExactViewVerify.Load()
 	t.Cleanup(func() { integrations.ExactViewVerify.Store(was) })
 	const host, n = "localhost:50001", 100

@@ -19,7 +19,6 @@ import (
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -74,9 +73,10 @@ func TestEveryRegisteredParsersRecorderStampsEachMocksRequestTime(t *testing.T) 
 				names = append(names, name)
 			}
 			sort.Strings(names)
-			for _, on := range []string{"0", "1"} {
-				t.Run(provenswitch.Env+"="+on, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, on)
+			{
+				on := "1"
+				t.Run("proven="+on, func(t *testing.T) {
+					_ = on
 					checkStamped(t, kind, rec, ex)
 					for _, name := range names {
 						t.Run(name, func(t *testing.T) { checkStamped(t, kind, rec, paths[name]) })

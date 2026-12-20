@@ -24,7 +24,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -53,7 +52,6 @@ func (l *countingListener) Accept() (net.Conn, error) {
 // TCP connection once the dial completes.
 func TestHandleConnectionDoesNotStarveClientTLSHandshakeBehindSlowProbeDial(t *testing.T) {
 	testnet.HoldFinalizers(t)
-	t.Setenv(provenswitch.Env, "")
 
 	rawLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -168,7 +166,6 @@ func TestHandleConnectionDoesNotStarveClientTLSHandshakeBehindSlowProbeDial(t *t
 // promptly so neither the dial goroutine nor an upstream socket leaks.
 func TestHandleConnectionCancelsPendingProbeDialWhenClientClosesDuringTLS(t *testing.T) {
 	testnet.HoldFinalizers(t)
-	t.Setenv(provenswitch.Env, "")
 
 	abandoned := make(chan struct{})
 	origDial := dialProbeUpstream
@@ -210,7 +207,6 @@ func TestHandleConnectionCancelsPendingProbeDialWhenClientClosesDuringTLS(t *tes
 // TLS handshake first and then sees an error reading its response.
 func TestHandleConnectionPendingDialFailureAfterHandoffEndsTheConnection(t *testing.T) {
 	testnet.HoldFinalizers(t)
-	t.Setenv(provenswitch.Env, "")
 
 	addr := testnet.RefusedAddr(t, "tcp")
 	releaseDial := make(chan struct{})

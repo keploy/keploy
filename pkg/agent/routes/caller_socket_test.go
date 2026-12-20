@@ -15,7 +15,6 @@ import (
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -61,7 +60,6 @@ func claimOver(t *testing.T, a *Agent) (*http.Response, string, netip.AddrPort, 
 // The hooks are asked about the owner the kernel's tables name, with the
 // connection's two ends, and a claim they vouch for is made.
 func TestAClaimTheHooksVouchForIsMadeWithItsEnds(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &socketSvc{}
 	resp, body, client, server := claimOver(t, &Agent{logger: zap.NewNop(), svc: svc})
 	if resp.StatusCode != http.StatusOK {
@@ -79,7 +77,6 @@ func TestAClaimTheHooksVouchForIsMadeWithItsEnds(t *testing.T) {
 // A claim over a socket the hooks say another process may hold is refused,
 // saying why, and no claim is made.
 func TestAClaimOverASocketHandedToAnotherProcessIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	why := "Windows names process 10, the one that created the socket, but process 20 connected it"
 	svc := &socketSvc{why: why}
 	resp, body, _, _ := claimOver(t, &Agent{logger: zap.NewNop(), svc: svc})

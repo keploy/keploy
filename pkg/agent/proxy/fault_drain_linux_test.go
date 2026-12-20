@@ -16,7 +16,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	ossHttp "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/stall"
 )
 
@@ -77,127 +76,124 @@ func TestADrainReleasesAFaultAnswerHeldPastTheApplicationsFIN(t *testing.T) {
 			fault:   models.Fault{Kind: models.FaultTimeout, AppEndedFirst: true},
 		},
 	} {
-		for _, proven := range []string{"", "1"} {
-			t.Run(tc.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
-				p, app, tracked := untoldPair(t)
-				served := proxyServed(t, p)
-				p.PairedBytesSession(1)
-				p.paired.destined(served, "[::1]:9324")
+		t.Run(tc.name, func(t *testing.T) {
+			p, app, tracked := untoldPair(t)
+			served := proxyServed(t, p)
+			p.PairedBytesSession(1)
+			p.paired.destined(served, "[::1]:9324")
 
-				f := tc.fault
-				stub := &models.Mock{
-					Name: "mock-1308",
-					Kind: models.HTTP,
-					Spec: models.MockSpec{
-						Metadata: map[string]string{"type": "config"},
-						HTTPReq: &models.HTTPReq{
-							Method:     "POST",
-							URL:        "http://localhost:9324/",
-							ProtoMajor: 1,
-							ProtoMinor: 1,
-							Header:     map[string]string{"Host": "localhost:9324", "Content-Length": "4"},
-							Body:       "ping",
-						},
-						HTTPResp: &models.HTTPResp{
-							StatusCode: 200,
-							Header:     map[string]string{"Content-Length": "10"},
-							Body:       "0123456789",
-						},
-						Fault: &f,
+			f := tc.fault
+			stub := &models.Mock{
+				Name: "mock-1308",
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"type": "config"},
+					HTTPReq: &models.HTTPReq{
+						Method:     "POST",
+						URL:        "http://localhost:9324/",
+						ProtoMajor: 1,
+						ProtoMinor: 1,
+						Header:     map[string]string{"Host": "localhost:9324", "Content-Length": "4"},
+						Body:       "ping",
 					},
-				}
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 200,
+						Header:     map[string]string{"Content-Length": "10"},
+						Body:       "0123456789",
+					},
+					Fault: &f,
+				},
+			}
 
-				if _, err := app.Write([]byte(req)); err != nil {
+			if _, err := app.Write([]byte(req)); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.viaHTTP {
+				if _, err := io.ReadFull(tracked, make([]byte, len(req))); err != nil {
 					t.Fatal(err)
 				}
-				if !tc.viaHTTP {
-					if _, err := io.ReadFull(tracked, make([]byte, len(req))); err != nil {
-						t.Fatal(err)
+			}
+
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			t.Cleanup(cancelRun)
+			handlerCtx := integrations.WithRequestHolder(runCtx, tracked)
+
+			h := ossHttp.New(zap.NewNop()).(*ossHttp.HTTP)
+			done := make(chan error, 1)
+			go func() {
+				defer p.paired.remove(served)
+				var err error
+				if tc.viaHTTP {
+					mm := NewMockManager(nil, nil, zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.SetMocksWithWindow(nil, []*models.Mock{stub}, models.BaseTime, time.Now().Add(time.Hour))
+					err = h.MockOutgoing(handlerCtx, tracked, &models.ConditionalDstCfg{Addr: "[::1]:9324", Port: 9324}, mm, models.OutgoingOptions{})
+				} else {
+					var over bool
+					over, err = h.EnactFault(handlerCtx, tracked, stub)
+					if err == nil && !over {
+						err = errors.New("EnactFault returned over=false, want true")
 					}
 				}
+				_ = tracked.Close()
+				done <- err
+			}()
 
-				runCtx, cancelRun := context.WithCancel(context.Background())
-				t.Cleanup(cancelRun)
-				handlerCtx := integrations.WithRequestHolder(runCtx, tracked)
+			if tc.wantRead != "" {
+				_ = app.SetReadDeadline(time.Now().Add(5 * time.Second))
+				got := make([]byte, len(tc.wantRead))
+				if _, err := io.ReadFull(app, got); err != nil {
+					t.Fatalf("app read partial answer: %v", err)
+				}
+				if string(got) != tc.wantRead {
+					t.Fatalf("app read %q, want %q", string(got), tc.wantRead)
+				}
+				_ = app.SetReadDeadline(time.Time{})
+			}
 
-				h := ossHttp.New(zap.NewNop()).(*ossHttp.HTTP)
-				done := make(chan error, 1)
-				go func() {
-					defer p.paired.remove(served)
-					var err error
-					if tc.viaHTTP {
-						mm := NewMockManager(nil, nil, zap.NewNop())
-						t.Cleanup(mm.Close)
-						mm.SetMocksWithWindow(nil, []*models.Mock{stub}, models.BaseTime, time.Now().Add(time.Hour))
-						err = h.MockOutgoing(handlerCtx, tracked, &models.ConditionalDstCfg{Addr: "[::1]:9324", Port: 9324}, mm, models.OutgoingOptions{})
-					} else {
-						var over bool
-						over, err = h.EnactFault(handlerCtx, tracked, stub)
-						if err == nil && !over {
-							err = errors.New("EnactFault returned over=false, want true")
-						}
-					}
-					_ = tracked.Close()
-					done <- err
-				}()
+			// Clean application shutdown (TCP FIN, no RST).
+			if err := app.Close(); err != nil {
+				t.Fatal(err)
+			}
+			awaitState(t, served.(*net.TCPConn), peerEnded, "the application's FIN")
+			awaitIdle(t, tracked, done)
 
-				if tc.wantRead != "" {
-					_ = app.SetReadDeadline(time.Now().Add(5 * time.Second))
-					got := make([]byte, len(tc.wantRead))
-					if _, err := io.ReadFull(app, got); err != nil {
-						t.Fatalf("app read partial answer: %v", err)
-					}
-					if string(got) != tc.wantRead {
-						t.Fatalf("app read %q, want %q", string(got), tc.wantRead)
-					}
-					_ = app.SetReadDeadline(time.Time{})
+			// Teardown drains paired connections BEFORE cancelling runCtx.
+			clk, got := drainAt(p)
+			select {
+			case err := <-got:
+				if err != nil {
+					t.Fatalf("PairedBytesDrain = %v, want nil", err)
 				}
+			case <-time.After(2 * time.Second):
+				// Show the exact give-up loss if the drain deadlocked.
+				clk.Advance(drainBudget)
+				_ = drainAnswers(t, got, "after advancing manual clock on deadlock")
+				owned := stuckLosses(t, p)
+				t.Fatalf("PairedBytesDrain deadlocked on past-FIN fault hold before runCtx ended; after drainBudget owned=%+v", owned)
+			}
 
-				// Clean application shutdown (TCP FIN, no RST).
-				if err := app.Close(); err != nil {
-					t.Fatal(err)
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("handler returned %v, want nil", err)
 				}
-				awaitState(t, served.(*net.TCPConn), peerEnded, "the application's FIN")
-				awaitIdle(t, tracked, done)
-
-				// Teardown drains paired connections BEFORE cancelling runCtx.
-				clk, got := drainAt(p)
-				select {
-				case err := <-got:
-					if err != nil {
-						t.Fatalf("PairedBytesDrain = %v, want nil", err)
-					}
-				case <-time.After(2 * time.Second):
-					// Show the exact give-up loss if the drain deadlocked.
-					clk.Advance(drainBudget)
-					_ = drainAnswers(t, got, "after advancing manual clock on deadlock")
-					owned := stuckLosses(t, p)
-					t.Fatalf("PairedBytesDrain deadlocked on past-FIN fault hold before runCtx ended; after drainBudget owned=%+v", owned)
-				}
-
-				select {
-				case err := <-done:
-					if err != nil {
-						t.Fatalf("handler returned %v, want nil", err)
-					}
-				case <-time.After(5 * time.Second):
-					t.Fatal("handler did not exit after PairedBytesDrain returned")
-				}
-				if tracked.idle.Load() != 0 {
-					t.Fatalf("idle mark count = %d after drain, want 0", tracked.idle.Load())
-				}
-				if owned := stuckLosses(t, p); len(owned) != 0 {
-					t.Fatalf("stuckLosses = %+v, want none", owned)
-				}
-				if lost := lossesOf(p, models.CaptureLossAppBytesLost); lost != 0 {
-					t.Fatalf("app_bytes_lost = %d, want 0", lost)
-				}
-				if untold := lossesOf(p, models.CaptureLossAppBytesUntold); untold != 0 {
-					t.Fatalf("app_bytes_untold = %d, want 0", untold)
-				}
-			})
-		}
+			case <-time.After(5 * time.Second):
+				t.Fatal("handler did not exit after PairedBytesDrain returned")
+			}
+			if tracked.idle.Load() != 0 {
+				t.Fatalf("idle mark count = %d after drain, want 0", tracked.idle.Load())
+			}
+			if owned := stuckLosses(t, p); len(owned) != 0 {
+				t.Fatalf("stuckLosses = %+v, want none", owned)
+			}
+			if lost := lossesOf(p, models.CaptureLossAppBytesLost); lost != 0 {
+				t.Fatalf("app_bytes_lost = %d, want 0", lost)
+			}
+			if untold := lossesOf(p, models.CaptureLossAppBytesUntold); untold != 0 {
+				t.Fatalf("app_bytes_untold = %d, want 0", untold)
+			}
+		})
 	}
 }
 

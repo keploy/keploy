@@ -39,7 +39,6 @@ import (
 func unheldPair(t *testing.T, proven bool) (p *Proxy, app *net.TCPConn, reader *trackedConn, logs *observer.ObservedLogs) {
 	t.Helper()
 	p, app, side, reader := heldPair(t)
-	p.settleReads = true
 	core, logs := observer.New(zapcore.WarnLevel)
 	p.logger = zap.New(core)
 	if _, err := app.Write([]byte("hello")); err != nil {
@@ -284,7 +283,6 @@ func TestACloseWaitsForTheFINOfASocketItsHolderClosedOnDarwin(t *testing.T) {
 // NOT JUDGED.
 func TestAnEndsWaitMarksTheConnectionsItAnswersForOnDarwin(t *testing.T) {
 	p, app, _, reader := darwinPair(t)
-	p.settleReads = true
 	pc := pairedConnOf(t, p, 1)
 	if !pc.usedSinceEnd() {
 		t.Fatal("premise: the open test used the connection")

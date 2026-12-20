@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // What a set's first cycle learned is put on a copy of each recording it was
@@ -14,7 +13,6 @@ import (
 // mock's own variables, and the variables other mocks bind at it. A
 // recording nothing was learned for is handed out as it is.
 func TestKeptLearningPutsWhatWasLearnedOnACopyOfTheRecording(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	kept := NewKeptLearning([]models.MockState{
 		{Name: "mock-1", ReqBodyNoise: map[string][]string{"body.at": nil}},
 		{Name: "mock-2", Binds: map[string]models.MockVariables{"mock-3": {"id": {Recorded: "42", Bind: "body.id"}}}},
@@ -65,7 +63,6 @@ func TestKeptLearningPutsWhatWasLearnedOnACopyOfTheRecording(t *testing.T) {
 // stays compared. Two states' clock reads for one place merge onto a
 // recording as their Meet in either order.
 func TestKeptLearningPutsAClockReadOnTheRecordingAndNoNoiseThere(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	ms := time.Millisecond
 	ttl := models.ClockOffset{Min: 30*time.Minute - 20*ms, Max: 30*time.Minute + 10*ms, Res: ms}
 	later := models.ClockOffset{Min: 30*time.Minute - 5*ms, Max: 30*time.Minute + 40*ms, Res: ms}
@@ -104,11 +101,6 @@ func TestKeptLearningPutsAClockReadOnTheRecordingAndNoNoiseThere(t *testing.T) {
 		if again := MergeLearned(m, models.MockState{Clocks: map[string]models.ClockOffset{"body.exp": order[0]}}, nil); len(again) != 0 {
 			t.Fatalf("a clock read already held is added again: %v", again)
 		}
-	}
-	t.Setenv("KEPLOY_PROVEN", "")
-	m := &models.Mock{Name: "m", Spec: models.MockSpec{Clocks: map[string]models.ClockOffset{"body.exp": ttl}}}
-	if added := MergeLearned(m, models.MockState{ReqBodyNoise: map[string][]string{"body.exp": nil}, Clocks: map[string]models.ClockOffset{"body.at": ttl}}, nil); !reflect.DeepEqual(added, []string{"body.exp (noise)"}) || !reflect.DeepEqual(m.Spec.Clocks, map[string]models.ClockOffset{"body.exp": ttl}) {
-		t.Fatalf("switch off: added %v, clocks %+v; want noise merged as always and the clock reads as they were", added, m.Spec.Clocks)
 	}
 }
 
@@ -195,7 +187,6 @@ func TestTheRunsVariableTakesTheEarlierTestsOwnPlace(t *testing.T) {
 // Two clock reads of one second are no variable at all (classifyRead), so
 // such a place binds nothing and keeps its read alone.
 func TestAClockReadAtAVariablesPlaceStays(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	read := models.ClockOffset{Res: time.Millisecond, Layout: "epoch-ms"}
 	ev := []models.ClockRead{{At: time.UnixMilli(1793336932123), Res: time.Millisecond}}
 	// Fresh maps per row: MergeLearned edits the mock it merges into, so a
@@ -258,8 +249,8 @@ func TestLearningIsNeverWrittenOntoAnAuthoredMock(t *testing.T) {
 			ReqBodyNoise: map[string][]string{"body.key": nil},
 		}}
 	}
-	for _, proven := range []string{"1", ""} {
-		t.Setenv("KEPLOY_PROVEN", proven)
+	{
+		proven := "1"
 		mk := authored()
 		if added := MergeLearned(mk, st, binds); len(added) != 0 {
 			t.Fatalf("KEPLOY_PROVEN=%q: learning was written onto an authored mock: %v", proven, added)
@@ -284,7 +275,6 @@ func TestLearningIsNeverWrittenOntoAnAuthoredMock(t *testing.T) {
 }
 
 func TestMergeLearnedSkipsIncomingDeclaredAndPreservesMockDeclared(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 
 	learnedExisting := models.MockVariable{Recorded: "o-1", Bind: "body.id"}
 	declaredExisting := models.MockVariable{

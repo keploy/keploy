@@ -139,7 +139,7 @@ case "${REPLAY_BIN:-}" in
         cp keploy.yml keploy.yml.before-ignore
         yq -i '.test.ignoredTests = {"test-set-0": []}' keploy.yml
         rm -rf ./keploy/reports
-        KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "./sse-preflight-server" --generateGithubActions=false 2>&1 | tee test_logs_ignored.txt
+        "$REPLAY_BIN" test -c "./sse-preflight-server" --generateGithubActions=false 2>&1 | tee test_logs_ignored.txt
         mv keploy.yml.before-ignore keploy.yml
         if grep "WARNING: DATA RACE" test_logs_ignored.txt; then
             echo "::error::Race condition detected in the ignored-set replay"
@@ -164,7 +164,7 @@ case "${REPLAY_BIN:-}" in
         fi
         rows=$(yq '[.tests[] | select(.status == "IGNORED")] | length' "$ignored_report")
         if [ "$rows" -ne "$recorded" ] || [ "$(yq '.tests | length' "$ignored_report")" -ne "$recorded" ]; then
-            echo "::error::under KEPLOY_PROVEN=1 the skipped set's report has $rows IGNORED rows for $recorded recorded tests; want one per test"
+            echo "::error::under the skipped set's report has $rows IGNORED rows for $recorded recorded tests; want one per test"
             cat "$ignored_report"
             exit 1
         fi
@@ -175,7 +175,7 @@ case "${REPLAY_BIN:-}" in
             cat junit_ignored.xml
             exit 1
         fi
-        echo "✓ under KEPLOY_PROVEN=1 the skipped set is reported test by test ($rows IGNORED rows, $junit_skipped JUnit <skipped> cases)"
+        echo "✓ under the skipped set is reported test by test ($rows IGNORED rows, $junit_skipped JUnit <skipped> cases)"
         ;;
 esac
 

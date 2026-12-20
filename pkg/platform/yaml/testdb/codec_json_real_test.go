@@ -9,7 +9,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -18,7 +17,6 @@ import (
 // and read back by the store's own JSON read keeps real: under the proven
 // switch.
 func TestJSONTestCaseWrittenThroughTheCodecKeepsReal(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	logger := zap.NewNop()
 	tc := models.TestCase{
 		Version: models.GetVersion(), Kind: models.HTTP, Name: "test-1",

@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -17,7 +16,6 @@ import (
 // record's begin takes its own end with it, none included, so no entry pairs
 // one record's begin with another's end.
 func TestUpsertCasesKeepsEachTestsEndWithItsBegin(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
 	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
 		t.Run(string(format), func(t *testing.T) {

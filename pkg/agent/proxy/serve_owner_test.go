@@ -6,7 +6,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // The store says a recording is the open test's own or the start-up's from
@@ -52,7 +51,6 @@ func TestTheStoreSaysARecordingIsTheOpenTestsOwnOrTheStartupsFromItsView(t *test
 	// Under proven routing the background's recordings (its pool, and its
 	// whole worker: scope, reached or not) are never the test's own, even
 	// where its view holds them.
-	t.Setenv(provenswitch.Env, "1")
 	pool := httpCall("pool-1", 3*time.Second, "/pool")
 	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool-1"}, []string{"w-tick"})
 	mm.ServeExactTest("T1", []*models.Mock{own, pool})
@@ -121,17 +119,13 @@ func TestTheStoreSaysWhoseARecordingIsOnlyWhereATestsViewIsInForce(t *testing.T)
 // against the worker: recording start at it. With the switch off nothing is
 // filed: every span is LiveSpan's.
 func TestTheProxyFilesAWorkerServeAsNotTheOpenTestsOwn(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	{
+		on := true
 		name := "switch off"
 		if on {
 			name = "switch on"
 		}
 		t.Run(name, func(t *testing.T) {
-			if on {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "0")
-			}
 			own := exactMock("own", 0, models.LifetimePerTest)
 			own2 := exactMock("own-2", time.Second, models.LifetimePerTest)
 			worker := httpCall("w-tick", 2*time.Second, "/tick")
@@ -212,7 +206,6 @@ func droppedStoreFilesNothing(t *testing.T, p *Proxy, tr *learn.Tracker, arrival
 // open, the store cannot say whose the worker: recording is, and its span
 // carries the test's begin as LiveSpan's does.
 func TestTheProxyTellsTheTrackerWhatItsStoreCannotSayOfARecording(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	own := exactMock("own", 0, models.LifetimePerTest)
 	own2 := exactMock("own-2", time.Second, models.LifetimePerTest)
 	worker := httpCall("w-tick", 2*time.Second, "/tick")

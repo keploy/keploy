@@ -10,7 +10,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/async"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -112,7 +111,7 @@ func (h *HTTP) MatchRequestShape(ctx context.Context, live, recorded *models.Moc
 	// verdict only counts a flag: the engine serves
 	// the recorded epoch either way (async.Engine.decideServe), as a lane the
 	// user declared asks.
-	matched, err := h.SchemaMatch(ctx, liveReq, []*models.Mock{rec}, flakyHeaderNoise(), nil, !provenswitch.On())
+	matched, err := h.SchemaMatch(ctx, liveReq, []*models.Mock{rec}, flakyHeaderNoise(), nil, false)
 	if err != nil {
 		return false, "schema match error: " + utils.WithholdInput(err).Error()
 	}
@@ -245,10 +244,7 @@ func liveReqToMock(input *req) *models.Mock {
 // assertion shares the underlying models list but not this function — it must
 // compare names exactly, not through a noise map.
 func flakyHeaderNoise() map[string][]string {
-	if provenswitch.On() {
-		return models.ProvenFlakyPresenceExcusedHeaderNoise()
-	}
-	return models.FlakyPresenceExcusedHeaderNoise()
+	return models.ProvenFlakyPresenceExcusedHeaderNoise()
 }
 
 // flakyValueOnlyHeaderNoise returns the value-only flaky-header list as a
@@ -257,8 +253,5 @@ func flakyHeaderNoise() map[string][]string {
 // models.CredentialHeaders leave this list as well so both their presence and
 // values are compared.
 func flakyValueOnlyHeaderNoise() map[string][]string {
-	if provenswitch.On() {
-		return models.ProvenFlakyValueOnlyHeaderNoise()
-	}
-	return models.FlakyValueOnlyHeaderNoise()
+	return models.ProvenFlakyValueOnlyHeaderNoise()
 }

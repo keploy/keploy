@@ -24,7 +24,6 @@ import (
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/bodydigest"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -3352,10 +3351,11 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 	// clock: an untrusted stamp never routes. Without the switch nothing is
 	// written. The origin is the mock's own: the agent adds the process that
 	// made the call to it, keeping its clock (starts.Registry.StampOrigin).
-	if provenswitch.On() {
+	{
 		if id := fakeconn.ClockID(m.ReqClock); id != "" {
 			mock.Origin = &models.Origin{Clock: id}
 		}
+
 	}
 	// recordOne dedup, committed only now that a mock is actually being emitted.
 	// It is m's (FinalHTTP.recordOne), given back if the recording loses the

@@ -4,9 +4,7 @@ import (
 	"context"
 	"time"
 
-	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.keploy.io/server/v3/utils"
 )
@@ -174,9 +172,8 @@ func keepAliveStopper(ctx context.Context, cmdType utils.CmdType, await func(ctx
 		return ctx, nil, func(models.AppError) {}
 	}
 	var cause error
-	if provenswitch.On() {
-		cause = models.ErrAppStoppedForSetEnd
-	}
+	cause = models.ErrAppStoppedForSetEnd
+
 	appCtx, cancel := context.WithCancelCause(ctx)
 	exited := make(chan struct{})
 	var killed string
@@ -192,13 +189,6 @@ func keepAliveStopper(ctx context.Context, cmdType utils.CmdType, await func(ctx
 		close(exited)
 	}
 	return appCtx, stop, ran
-}
-
-// noAttemptFollows reports whether attempt is the last a set can be given:
-// the last flaky check, and no --must-pass, which runs a set again after its
-// failing tests are taken out, however many attempts it has had.
-func noAttemptFollows(attempt int, test config.Test) bool {
-	return attempt == int(test.MaxFlakyChecks) && !test.MustPass
 }
 
 // composeAppStopper is an instrumentation that stops and starts the app's

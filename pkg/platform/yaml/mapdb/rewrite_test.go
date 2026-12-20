@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -80,10 +79,11 @@ func TestARewriteKeepsWhatAHandEditAdded(t *testing.T) {
 			writers[name] = write
 		}
 	}
-	for _, sw := range []string{"", "1"} {
+	{
+		sw := "1"
 		for name, write := range writers {
 			t.Run("switch="+sw+"/"+name, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, sw)
+				_ = sw
 				keepsHandEdits(t, write)
 			})
 		}
@@ -329,7 +329,6 @@ func TestUpsertWorkerKeepsAnEntrysFields(t *testing.T) {
 // mocks: list a merge key brings included) and in JSON: a reader that
 // checks a set names the entry from it.
 func TestBothMockListsIsATypedRefusalNamingTheTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for name, c := range map[string]struct {
 		format yaml.Format
 		doc    string

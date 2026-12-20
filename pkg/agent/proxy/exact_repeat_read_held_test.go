@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -145,7 +144,6 @@ func TestARestageAsAHeldCallGoesForTheRoundLockIsSeenByItsCheck(t *testing.T) {
 // staging it was marked in, with the test's answered recordings it read.
 func heldAfterARepeatedRead(t *testing.T) (*MockManager, integrations.MockMemDb, func() bool, []*models.Mock) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Date(2026, 11, 5, 9, 0, 0, 0, time.UTC)
 	r0 := readMock("r-0", t0, "GET", "/api/r", "", `{}`)
 	r1 := readMock("r-1", t0.Add(time.Second), "GET", "/api/r", "", `{}`)

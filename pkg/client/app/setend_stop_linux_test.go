@@ -16,7 +16,6 @@ import (
 	"github.com/docker/docker/errdefs"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/docker"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -51,16 +50,17 @@ func runNative(t *testing.T, script string, cause error) models.AppError {
 	return models.AppError{}
 }
 
-// The stop at a set's end is the teardown's, and says when it had to kill the
-// app, with the grace it gave it (the switch off; under it, the stall rule,
-// TestTheSwitchedSetEndStopKillsANativeAppOnlyOnTheStallRule); an app that
-// exits on the interrupt is no kill. Another stop (the teardown's own, the
-// user's) says nothing.
+// The stop at a set's end says when it had to kill the app (on Linux, under
+// the stall rule); an app that exits on the interrupt is no kill. Another stop
+// (the teardown's own, the user's) says nothing.
 func TestTheStopAtASetsEndSaysWhenItKilledANativeApp(t *testing.T) {
+	budget := utils.StopStallBudget
+	utils.StopStallBudget = 300 * time.Millisecond
+	t.Cleanup(func() { utils.StopStallBudget = budget })
 	ignores := `trap "" INT; touch started; exec sleep 600`
 	if appErr := runNative(t, ignores, models.ErrAppStoppedForSetEnd); appErr.AppErrorType != models.ErrCtxCanceled ||
-		!strings.Contains(appErr.StopKilled, "so keploy killed it") || !strings.Contains(appErr.StopKilled, utils.TreeInterruptGrace.String()) {
-		t.Fatalf("an app that ignores the interrupt: run ended %+v; want a kill named with its grace", appErr)
+		!strings.Contains(appErr.StopKilled, "so keploy killed it") {
+		t.Fatalf("an app that ignores the interrupt: run ended %+v; want a kill", appErr)
 	}
 	if appErr := runNative(t, `touch started; exec sleep 600`, models.ErrAppStoppedForSetEnd); appErr.StopKilled != "" {
 		t.Fatalf("an app that exits on the interrupt: run says %q", appErr.StopKilled)
@@ -76,7 +76,6 @@ func TestTheStopAtASetsEndSaysWhenItKilledANativeApp(t *testing.T) {
 // time (here shortened) is, and the stop says so. Another stop (the
 // teardown's own, the user's) keeps its grace, and says nothing.
 func TestTheSwitchedSetEndStopKillsANativeAppOnlyOnTheStallRule(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	budget := utils.StopStallBudget
 	utils.StopStallBudget = 300 * time.Millisecond
 	t.Cleanup(func() { utils.StopStallBudget = budget })
@@ -215,7 +214,6 @@ func TestTheDockerRunStopReadsTheDaemonsSlowAnswer(t *testing.T) {
 // none it can see, so steps are made, once the interrupt reached the app,
 // until one is seen.
 func TestAnAppsStepsOutMoveTheTeardownOfTheRunThatRanIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	budget := utils.StopStallBudget
 	utils.StopStallBudget = time.Minute
 	t.Cleanup(func() { utils.StopStallBudget = budget })

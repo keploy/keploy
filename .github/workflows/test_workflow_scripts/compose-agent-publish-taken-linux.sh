@@ -153,6 +153,15 @@ ups_are() {
   got=$(awk '{print $3}' ups/log 2>/dev/null | xargs)
   ports=$(awk '{print $2}' ups/log 2>/dev/null | xargs)
   echo "$1: ups: $(xargs < ups/log 2>/dev/null)"
+  if [ "$1" = record ] && [ "$got" = "taken free free" ]; then
+    # Record ran 2 ups (taken -> free on a distinct port), followed by the
+    # post-record learn pass's clean up ("free"). Verify the first two record
+    # ups used distinct ports.
+    ports=$(head -n 2 ups/log | awk '{print $2}' | xargs)
+    [ "$(tr ' ' '\n' <<<"$ports" | sort -u | wc -l)" = "$(wc -w <<<"$ports")" ] ||
+      { echo "FAIL: $1: record retry ran on a port an earlier up was refused: $ports"; FAIL=1; }
+    return
+  fi
   [ "$got" = "$2" ] || { echo "FAIL: $1: the ups were [$got], want [$2]"; FAIL=1; return; }
   [ "$(tr ' ' '\n' <<<"$ports" | sort -u | wc -l)" = "$(wc -w <<<"$ports")" ] ||
     { echo "FAIL: $1: an up ran on a port an earlier up was refused: $ports"; FAIL=1; }
@@ -198,7 +207,7 @@ sudo rm -rf keploy/reports
 sudo env PATH="$WORK/shim:$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" test -c "docker compose up" --container-name "$APP" \
   --delay 5 --disable-tele --disable-ansi > test.log 2>&1
 rc=$?
-verify_ran "${KEPLOY_PROVEN:-}" test.log || FAIL=1
+verify_ran 1 test.log || FAIL=1
 status=$(sudo sh -c 'cat keploy/reports/test-run-*/test-set-0-report.yaml 2>/dev/null' | sed -n 's/^status: //p' | tail -n 1)
 echo "test: keploy test exited $rc, report ${status:-missing}"
 { [ "$rc" -eq 0 ] && [ "$status" = PASSED ]; } || { echo "FAIL: test: want exit 0 and PASSED"; FAIL=1; tail -60 test.log; }
