@@ -56,15 +56,17 @@ func (j *Java) PreProcess(_ bool) (string, error) {
 		return j.cmd, err
 	}
 	// download jacoco cli
-	jacocoPath := jacocoCacheDir()
-	err = os.MkdirAll(jacocoPath, 0o755)
+	jacocoPath, isTemp, err := prepareJacocoCacheDir(j.logger)
 	if err != nil {
-		j.logger.Debug("failed to create jacoco directory", zap.Error(err))
+		j.logger.Warn("failed to prepare jacoco cache directory; skipping java coverage", zap.Error(err))
 		return j.cmd, err
 	}
-	err = downloadAndExtractJaCoCoCli(j.logger, "0.8.12", jacocoPath)
+	err = downloadAndExtractJaCoCoCli(j.ctx, j.logger, jacocoReleaseVersion, jacocoPath)
 	if err != nil {
-		j.logger.Debug("failed to download and extract jacoco binaries", zap.Error(err))
+		if isTemp {
+			cleanupTempJacocoCacheDir(jacocoPath)
+		}
+		j.logger.Warn("failed to prepare jacoco cli; skipping java coverage", zap.Error(err))
 		return j.cmd, err
 	}
 	return j.cmd, nil

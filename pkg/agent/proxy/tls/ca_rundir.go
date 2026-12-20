@@ -56,16 +56,12 @@ type runTrustDir struct {
 // at the next collection, and the next run would take its files.
 var liveRunDirs sync.Map // *runTrustDir -> struct{}
 
-// newRunTrustDir makes this run's directory and takes its lock.
+// newRunTrustDir makes this run's directory (mode 0700 from os.MkdirTemp) and
+// takes its lock. Call publish() once all trust files have been written so
+// other users (e.g. an app running under sudo) can read them.
 func newRunTrustDir() (*runTrustDir, error) {
 	dir, err := os.MkdirTemp(os.TempDir(), runDirPattern())
 	if err != nil {
-		return nil, err
-	}
-	// 0755: the app may run as another user than keploy (under sudo), and
-	// the directory holds public certificates only.
-	if err := os.Chmod(dir, 0o755); err != nil {
-		_ = os.RemoveAll(dir)
 		return nil, err
 	}
 	lock, err := holdRunLock(dir)
@@ -78,6 +74,13 @@ func newRunTrustDir() (*runTrustDir, error) {
 	return r, nil
 }
 
+// publish makes the run's directory traversable (0755) after its public
+// certificate files and truststore are in place, so an app running as another
+// user (e.g. under sudo) can read them.
+func (r *runTrustDir) publish() error {
+	return chmodDirNoFollow(r.dir, 0o755)
+}
+
 // write writes data to name in the run's directory, mode 0644 (public
 // certificates only), and returns its path.
 func (r *runTrustDir) write(name string, data []byte) (string, error) {
@@ -85,8 +88,8 @@ func (r *runTrustDir) write(name string, data []byte) (string, error) {
 	if err := os.WriteFile(p, data, 0o644); err != nil {
 		return "", err
 	}
-	// keploy runs with umask 0, a test with the user's: the mode is set, not
-	// left to the umask.
+	// Set explicit mode regardless of process umask so the app can read
+	// the public certificates even under a restrictive umask.
 	return p, os.Chmod(p, 0o644)
 }
 

@@ -96,9 +96,9 @@ func TestGetReportRefusesNonRegular(t *testing.T) {
 }
 
 // A report larger than its bound is refused by its size, before a byte of it
-// is read. The bound here is a MiB, not reportBytes: were the size not
-// checked, the test would read a MiB, not a GiB. (Sparse: the file costs the
-// test nothing.) Mutation: drop the size check.
+// is read. The bound here is 1 MiB so an unguarded read would read 1 MiB
+// rather than a GiB. (Sparse: the file costs the test nothing.) Mutation: drop
+// the size check.
 func TestGetReportRefusesOversized(t *testing.T) {
 	const limit = 1 << 20
 	dir := writeReport(t, "test-run-0", "test-set-0", "")
@@ -113,8 +113,8 @@ func TestGetReportRefusesOversized(t *testing.T) {
 
 // keploy reads back a large report of the shape it writes: one of 1,200 tests
 // with 20 KB JSON bodies, which the matcher records as expected and actual
-// too, comes to 75 MB, within reportBytes (512 MiB); a 64 MiB limit once
-// refused it. Mutation: bound reports at 64 MiB again.
+// too, comes to 75 MB; a 64 MiB limit once refused it. Mutation: bound reports
+// at 64 MiB again.
 func TestGetReportReadsALargeReportKeployWrites(t *testing.T) {
 	if raceEnabled {
 		t.Skip("too slow under the race runtime, and it races nothing")

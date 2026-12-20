@@ -126,6 +126,10 @@ func (t *Tools) addLastUpdatedToContext(ctx context.Context) context.Context {
 	})
 }
 
+type reportStreamer interface {
+	StreamReport(ctx context.Context, testRunID string, testSetID string, onTest func(*models.TestResult) error) (*models.TestReport, error)
+}
+
 func (t *Tools) NormalizeTestCases(ctx context.Context, testRun string, testSetID string, selectedTestCaseIDs []string, testCaseResults []models.TestResult) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -134,11 +138,32 @@ func (t *Tools) NormalizeTestCases(ctx context.Context, testRun string, testSetI
 	lastUpdated, hasLastUpdated := t.resolveLastUpdated(ctx)
 
 	if len(testCaseResults) == 0 {
-		testReport, err := t.reportDB.GetReport(ctx, testRun, testSetID)
-		if err != nil {
-			return fmt.Errorf("failed to get test report: %w", err)
+		if len(selectedTestCaseIDs) > 0 {
+			if sr, ok := t.reportDB.(reportStreamer); ok {
+				wanted := matcherUtils.ArrayToMap(selectedTestCaseIDs)
+				_, err := sr.StreamReport(ctx, testRun, testSetID, func(tc *models.TestResult) error {
+					if _, keep := wanted[tc.TestCaseID]; keep {
+						testCaseResults = append(testCaseResults, *tc)
+					}
+					return nil
+				})
+				if err != nil {
+					return fmt.Errorf("failed to get test report: %w", err)
+				}
+			} else {
+				testReport, err := t.reportDB.GetReport(ctx, testRun, testSetID)
+				if err != nil {
+					return fmt.Errorf("failed to get test report: %w", err)
+				}
+				testCaseResults = testReport.Tests
+			}
+		} else {
+			testReport, err := t.reportDB.GetReport(ctx, testRun, testSetID)
+			if err != nil {
+				return fmt.Errorf("failed to get test report: %w", err)
+			}
+			testCaseResults = testReport.Tests
 		}
-		testCaseResults = testReport.Tests
 	}
 
 	testCaseResultMap := make(map[string]models.TestResult)

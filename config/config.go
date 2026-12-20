@@ -195,6 +195,11 @@ type Record struct {
 	ChannelBindingShim bool   `json:"channelBindingShim" yaml:"channelBindingShim" mapstructure:"channelBindingShim"`
 	MemoryLimit        uint64 `json:"memoryLimit" yaml:"memoryLimit" mapstructure:"memoryLimit"`
 	GlobalPassthrough  bool   `json:"globalPassthrough" yaml:"globalPassthrough" mapstructure:"globalPassthrough"`
+	// SkipTLSTrustEnv is a runtime-only flag set by embedders whose recording
+	// mode performs no TLS MITM (for example, proxyless / passive TLS capture)
+	// so Keploy does not inject MITM CA / trustStore env vars on the app
+	// container.
+	SkipTLSTrustEnv bool `json:"-" yaml:"-" mapstructure:"-"`
 	// DisableHandshakeHold: by default the proxy holds each connection's
 	// handshake until the real destination answers, so a refused or
 	// unreachable dependency fails the application's connect as it would
@@ -744,6 +749,10 @@ type Report struct {
 	// invalid value passed on --format IS an error — the user asked for
 	// something keploy cannot produce.
 	Format string `json:"format" yaml:"format" mapstructure:"format"`
+	// MaxItemBytes caps a single streamed test-result item read from a report
+	// file in bytes. Zero falls through to the built-in default (128 MiB).
+	// Env var KEPLOY_REPORT_MAX_ITEM_BYTES overrides this value when set.
+	MaxItemBytes int64 `json:"maxItemBytes" yaml:"maxItemBytes" mapstructure:"maxItemBytes"`
 }
 
 type Globalnoise struct {
