@@ -1084,7 +1084,7 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 		t.Cleanup(func() { envrewrite.Register(nil, nil) })
 		envrewrite.Register(windowEnvRewriteMatcher{}, nil)
 
-		mode = "1"
+		mode := "1"
 		t.Run("PROVEN="+mode, func(t *testing.T) {
 			_ = mode
 			rec := makeHTTPWindowMock("env-prod-item", "GET", "http://api.internal/tenant-prod/catalog", `{"items":[1]}`, base.Add(time.Hour))
@@ -1109,7 +1109,7 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 	})
 
 	t.Run("GiantCohort_RecordServedAbsentExcused_StrictAndLax", func(t *testing.T) {
-		mode = "1"
+		mode := "1"
 		t.Run("PROVEN="+mode, func(t *testing.T) {
 			_ = mode
 			pool := make([]*models.Mock, 4200)
@@ -1157,7 +1157,7 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 	})
 
 	t.Run("ExpectContinueRefusedGiant_AutoPinsForOrderHook", func(t *testing.T) {
-		mode = "1"
+		mode := "1"
 		t.Run("PROVEN="+mode, func(t *testing.T) {
 			_ = mode
 			pool := make([]*models.Mock, 0, 4281)
