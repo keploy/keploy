@@ -32,8 +32,6 @@ func stepWindows(windows []models.ScopeWindow) []models.ScopeWindow {
 
 var ErrRecordRefused = errors.New("recording refused")
 
-type refusal struct{ msg string }
-
 func splitSuites(windows []models.ScopeWindow) ([]models.ScopeWindow, []models.SuiteSpan) {
 	var tests []models.ScopeWindow
 	var suites []models.SuiteSpan

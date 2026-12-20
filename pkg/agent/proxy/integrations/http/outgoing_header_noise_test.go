@@ -239,25 +239,3 @@ func TestBackgroundCall_DoesNotExcuseOpenTestAbsentVerdictOrNames(t *testing.T) 
 		}
 	})
 }
-
-type defaultPathProdCapsDB struct{ integrations.MockMemDb }
-
-func (defaultPathProdCapsDB) HasAbsentNames() bool {
-	return false
-}
-
-func (defaultPathProdCapsDB) AbsentNameOK(string) bool {
-	return false
-}
-
-func (defaultPathProdCapsDB) RecordExcusedAbsentHeaderNames(*models.Mock, []models.ExcusedAbsentHeader) {
-}
-func (defaultPathProdCapsDB) AbsentVerdict(*models.Mock) func(string, string) integrations.AbsentHeaderVerdict {
-	return nil
-}
-
-type defaultPathProdCapsOnDB struct{ defaultPathProdCapsDB }
-
-func (defaultPathProdCapsOnDB) HasAbsentNames() bool { return true }
-
-type defaultPathPlainDB struct{ integrations.MockMemDb }

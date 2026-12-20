@@ -420,13 +420,13 @@ func (r *Report) printSummary(reports map[string]*models.TestReport) error {
 	// worth surfacing is the one where the response still matched and the test
 	// is green — CI is otherwise silent about it.
 	if depTotal, depPassed := depNoticeCounts(reports); depTotal > 0 {
-		fmt.Fprintf(r.out, "\tDependencies not exercised: %d test(s)\n", depTotal)
+		_, _ = fmt.Fprintf(r.out, "\tDependencies not exercised: %d test(s)\n", depTotal)
 		if depPassed > 0 {
 			// "not observed during the test's own window" rather than "never
 			// made": consumed mocks are drained when the response comes back,
 			// so an outgoing call the app makes AFTER writing its response is
 			// attributed to the next test. The data supports the weaker claim.
-			fmt.Fprintf(r.out, "\t\t%d of them PASSED — the response matched, but a recorded outgoing call was not observed during the test's own window.\n", depPassed)
+			_, _ = fmt.Fprintf(r.out, "\t\t%d of them PASSED — the response matched, but a recorded outgoing call was not observed during the test's own window.\n", depPassed)
 		}
 	}
 

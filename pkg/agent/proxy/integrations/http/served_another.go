@@ -28,10 +28,8 @@ import (
 // body fields the call differs from that recording at
 // (bodyFieldsDiffering).
 type servedAs struct {
-	answer              string
-	fields              []string
-	strictBg            bool
-	toleratedAbsentKeys []string
+	answer string
+	fields []string
 }
 
 // bodyFieldsDiffering names, sorted, the request-body fields ("body.ts") at
