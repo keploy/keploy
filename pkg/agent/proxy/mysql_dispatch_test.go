@@ -24,7 +24,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
 	mysqlmodels "go.keploy.io/server/v3/pkg/models/mysql"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )
@@ -588,7 +587,7 @@ func mysqlReplayMissesOver(t *testing.T, session []*models.Mock, wrap func(net.C
 	// then sweeps the error channel itself, and reads whatever was queued by
 	// the time the connection is closed, with no clock involved.
 	p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 16)}
-	if provenswitch.On() {
+	if true {
 		p = startedDrainProxy(t, 16)
 	}
 	p.Integrations = map[integrations.IntegrationType]integrations.Integrations{integrations.MYSQL: mysqlparser.New(zap.NewNop())}
@@ -624,9 +623,10 @@ func mysqlReplayMissesOver(t *testing.T, session []*models.Mock, wrap func(net.C
 // eachSwitchState runs test with the proven switch off and on: a MySQL miss is
 // queued before its connection is closed either way.
 func eachSwitchState(t *testing.T, test func(t *testing.T)) {
-	for _, on := range []string{"", "1"} {
+	{
+		on := "1"
 		t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
+			_ = on
 			test(t)
 		})
 	}
@@ -900,7 +900,6 @@ func writeMySQLPacket(c net.Conn, seq uint8, payload []byte) error {
 // with caching_sha2_password, whose refusal comes at the end of a full
 // authentication. No miss is queued for any of them.
 func TestAMySQLLoginRefusedThenRetriedIsLetInOnEveryConnection(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	for _, tc := range []struct {
 		name      string
 		plugin    mysqlmodels.AuthPluginName
@@ -1005,7 +1004,6 @@ func TestAMySQLLoginRefusedThenRetriedIsLetInOnEveryConnection(t *testing.T) {
 // lost nothing. The replayer's handshake was charged nothing: a test whose
 // database connection keploy's certificate failed had no capture loss.
 func TestAMySQLClientsTLSHandshakeIsChargedAsAnyClientHandshake(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1") // the client is read a record at a time after its handshake
 	sslRequest := func(app net.Conn) error {
 		if _, err := readOneMySQLPacket(app); err != nil {
 			return fmt.Errorf("reading the greeting: %w", err)

@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -35,9 +34,6 @@ func markUnmatchedCallsUnread(result *models.TestResult) {
 // failed saw that miss: the test fails on it whatever the rest of the read
 // could not tell, and is not named. With the switch off it is always nil.
 func testsWithUnreadMisses(results []models.TestResult) []string {
-	if !provenswitch.On() {
-		return nil
-	}
 	var out []string
 	for _, r := range results {
 		if r.FailureInfo.UnmatchedCallsUnread && len(r.FailureInfo.UnmatchedCalls) == 0 {
@@ -203,27 +199,12 @@ func (r *Replayer) forgetNoVerdicts() {
 	r.noVerdictSets = nil
 }
 
-// noVerdicts is, per test set of this run, its tests with no verdict
-// (markNoVerdict), a copy.
-func (r *Replayer) noVerdicts() map[string][]string {
-	r.notJudgedMu.Lock()
-	defer r.notJudgedMu.Unlock()
-	out := make(map[string][]string, len(r.noVerdictSets))
-	for set, tests := range r.noVerdictSets {
-		out[set] = slices.Clone(tests)
-	}
-	return out
-}
-
 // testsWithUnreadCapture names the tests of a set whose capture could not be
 // told (FailureInfo.CaptureUnread: keploy could not read its agent's capture-
 // loss counts as the test ended, or at its set's mark), in result order. Under
 // the proven switch such a test has no verdict and neither has its set. With
 // the switch off it is always nil.
 func testsWithUnreadCapture(results []models.TestResult) []string {
-	if !provenswitch.On() {
-		return nil
-	}
 	var out []string
 	for _, r := range results {
 		if r.FailureInfo.CaptureUnread {
@@ -246,9 +227,6 @@ func unreadCaptureReason(tests []string) string {
 // came: they have no verdict, and the set is not judged. One whose frames
 // that came differed from the recording keeps its failure.
 func testsWithStreamsHeldOpen(results []models.TestResult) []string {
-	if !provenswitch.On() {
-		return nil
-	}
 	var out []string
 	for _, r := range results {
 		if r.FailureInfo.StreamHeldOpen != "" && len(r.VerdictUnknown()) > 0 {
@@ -476,9 +454,6 @@ func (r *Replayer) startFailedRow(run *templates.Run, sent, view *models.TestCas
 // (FailureInfo.AnswerStalled): they have no verdict, and the set is not
 // judged.
 func testsWithStalledAnswers(results []models.TestResult) []string {
-	if !provenswitch.On() {
-		return nil
-	}
 	var out []string
 	for _, r := range results {
 		if r.FailureInfo.AnswerStalled != "" {
@@ -533,9 +508,6 @@ const stalledAnswersRemedy = "find why the app does not answer, or does not read
 // a client abandoned its TLS handshake without a word, and says what: they
 // have no verdict, and the set is not judged. Never a failure.
 func testsKeployCannotCapture(results []models.TestResult) ([]string, models.CaptureLosses) {
-	if !provenswitch.On() {
-		return nil, nil
-	}
 	var out []string
 	var standing, own models.CaptureLosses
 	for _, r := range results {

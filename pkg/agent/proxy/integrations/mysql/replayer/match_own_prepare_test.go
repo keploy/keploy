@@ -7,7 +7,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -33,7 +32,6 @@ import (
 // such a mapping: a PREPARE listed under the test. The CLOSE has its own row
 // (TestACloseOneMoreThanTheTestRecordedCountsOnlyTheTestsOwnClose).
 func TestAConnectionsPrepareIsNotOneOfTheTestsOwnPrepares(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	s1, _ := diffWindow(1)
 	conn := diffPrepareMock("conn-prep-a", "c1", diffQueryA, 7, diffBase.Add(-time.Millisecond))
 	own := diffPrepareMock("t1-prep-b", "c1", diffQueryB, 11, s1.Add(time.Millisecond))

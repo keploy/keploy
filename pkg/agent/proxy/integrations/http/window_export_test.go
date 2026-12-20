@@ -48,16 +48,6 @@ func matchForWindowTestWith(ctx context.Context, method, rawURL string, headers 
 	if err != nil {
 		return false, nil, "", nil, err
 	}
-	if !ok && canRunAbsentHeaderFallback(diag, mockDb) {
-		fbCtx := context.WithValue(ctx, absentHeaderFallbackOnlyKey{}, true)
-		fbOK, fbStub, _, fbErr := h.matchOf(fbCtx, in, mockDb, base, nil, nil, urlNoise, false, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
-		if fbErr != nil {
-			return false, nil, "", nil, fbErr
-		}
-		if fbOK {
-			return true, fbStub, "", nil, nil
-		}
-	}
 	if ok {
 		return true, stub, "", nil, nil
 	}

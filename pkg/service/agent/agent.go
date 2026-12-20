@@ -26,14 +26,12 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	kdocker "go.keploy.io/server/v3/pkg/platform/docker"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -112,9 +110,6 @@ type Agent struct {
 	// (latchCounting): a count lost later is a read that cannot vouch for
 	// every miss, never a return to reads that do not settle.
 	countsCalls atomic.Bool
-	// readLosses is the agent's count of its capture losses at the last read
-	// of a test's misses settled with the switch off (lostSinceLastRead).
-	readLosses atomic.Uint64
 	// activeClients sync.Map
 	// New field for storing client-specific mocks
 	clientMocks sync.Map // map[uint64]*ClientMockStorage
@@ -1246,36 +1241,13 @@ func (a *Agent) GetMockErrors(ctx context.Context) ([]models.UnmatchedCall, erro
 	// decided after the app answered its test (its own client gave up first)
 	// would otherwise be read with the next test's.
 	var settleErr error
-	if (provenswitch.On() || a.settlesReads()) && a.replaying() {
-		if lost := a.countingLost(); lost != nil {
-			// With the switch off a NAT'd connection has dropped the run to
-			// not counted: no read of it can vouch for every miss, and none
-			// waits for calls that can never settle.
-			settleErr = lost
-		} else {
-			// The settle's own read of the listener's drops is not used:
-			// closeDropsGap, below, reads them after it.
-			_, settleErr = a.settle(ctx, true)
-			// A read whose watchdog gave up on connections it found stuck
-			// (only the proven switch's settle gives up per connection)
-			// says which, and what each held, as a test's end does: the
-			// read's caller reports its misses unknown and points to
-			// this log for why.
-			var g gaveUp
-			if errors.As(settleErr, &g) {
-				a.logger.Warn("keploy's agent made no progress settling the application's calls before reading the misses; it gave up on them, so this read cannot vouch for every miss", zap.Strings("connections", g.held))
-			}
-			if lost := a.countingLost(); settleErr == nil && lost != nil {
-				// Dropped while it settled: a call accepted since is not
-				// kept, so the settle could not have seen it.
-				settleErr = lost
-			}
-		}
-		if !provenswitch.On() {
-			// Counted whatever the settle said, so a loss is one read's.
-			if err := a.lostSinceLastRead(ctx); settleErr == nil {
-				settleErr = err
-			}
+	if a.replaying() {
+		// The settle's own read of the listener's drops is not used:
+		// closeDropsGap, below, reads them after it.
+		_, settleErr = a.settle(ctx, true)
+		var g gaveUp
+		if errors.As(settleErr, &g) {
+			a.logger.Warn("keploy's agent made no progress settling the application's calls before reading the misses; it gave up on them, so this read cannot vouch for every miss", zap.Strings("connections", g.held))
 		}
 	}
 	// What the listener dropped since the last test case's end, the settle
@@ -1341,22 +1313,16 @@ func (a *Agent) BeginTestErrorCapture(ctx context.Context) error {
 	// proxy whose learn step reads the test case's request opens the window
 	// with the learn step's test awaiting it, in one step
 	// (coreAgent.TestRequestTaker).
-	if provenswitch.On() {
-		if takerCtx, ok := a.Proxy.(interface{ BeginTestCaseCaptureCtx(context.Context) }); ok {
-			takerCtx.BeginTestCaseCaptureCtx(ctx)
-		} else if taker, ok := a.Proxy.(coreAgent.TestRequestTaker); ok {
-			taker.BeginTestCaseCapture()
-		} else if bCtx, ok := a.Proxy.(interface{ BeginTestErrorCaptureCtx(context.Context) }); ok {
-			bCtx.BeginTestErrorCaptureCtx(ctx)
-		} else if b, ok := a.Proxy.(interface{ BeginTestErrorCapture() }); ok {
-			b.BeginTestErrorCapture()
-		}
+	if takerCtx, ok := a.Proxy.(interface{ BeginTestCaseCaptureCtx(context.Context) }); ok {
+		takerCtx.BeginTestCaseCaptureCtx(ctx)
+	} else if taker, ok := a.Proxy.(coreAgent.TestRequestTaker); ok {
+		taker.BeginTestCaseCapture()
 	} else if bCtx, ok := a.Proxy.(interface{ BeginTestErrorCaptureCtx(context.Context) }); ok {
 		bCtx.BeginTestErrorCaptureCtx(ctx)
 	} else if b, ok := a.Proxy.(interface{ BeginTestErrorCapture() }); ok {
 		b.BeginTestErrorCapture()
 	}
-	if t := a.realTracker(); t != nil && provenswitch.On() {
+	if t := a.realTracker(); t != nil {
 		// A set's first test: what the REAL connections did before it (the
 		// app's start-up) touched no test and is the run's already; its own
 		// uses start here.
@@ -1373,8 +1339,6 @@ func (a *Agent) BeginTestErrorCapture(ctx context.Context) error {
 func (a *Agent) ContinueTestErrorCapture(ctx context.Context) error {
 	takerCtx, takesCtx := a.Proxy.(interface{ ContinueTestCaseCaptureCtx(context.Context) })
 	taker, takes := a.Proxy.(coreAgent.TestRequestTaker)
-	takesCtx = takesCtx && provenswitch.On()
-	takes = takes && provenswitch.On()
 	cCtx, carriesCtx := a.Proxy.(interface{ ContinueTestErrorCaptureCtx(context.Context) })
 	c, carries := a.Proxy.(interface{ ContinueTestErrorCapture() })
 	if !takesCtx && !takes && !carriesCtx && !carries {
@@ -1390,7 +1354,7 @@ func (a *Agent) ContinueTestErrorCapture(ctx context.Context) error {
 	default:
 		c.ContinueTestErrorCapture()
 	}
-	if t := a.realTracker(); t != nil && provenswitch.On() {
+	if t := a.realTracker(); t != nil {
 		// What was not captured while no test case ran is the run's
 		// (design v14 §3.2 as amended for class e); this one's starts
 		// here.
@@ -1424,7 +1388,7 @@ func (a *Agent) CloseActiveTestWindow(ctx context.Context, testName string) erro
 // non-exact test window's close (CloseActiveTestWindow): by the kernel's
 // connection counts where they count, else by what the proxy holds.
 func (a *Agent) settleBeforeWindowClose(ctx context.Context, testName string) {
-	if a.countsCalls.Load() && a.countingLost() == nil {
+	if a.countsCalls.Load() {
 		if _, err := a.settleWindowClose(ctx); err != nil {
 			a.logger.Debug("non-exact window close settle ended before all calls drained",
 				zap.String("test", testName), zap.Error(err))
@@ -1520,24 +1484,22 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 	// test window and the filters pass them through.
 	copy(storage.filtered, filtered)
 	copy(storage.unfiltered, unfiltered)
-	if provenswitch.On() {
-		// Which recorded container keys are ambiguous, and the destinations
-		// the recording names (read only by the proven paths), are read from
-		// the whole set, before any mock is refused or consumed.
-		var tally containerkey.RecordedTally
-		storage.dests = recordedDests{}
-		for _, m := range storage.filtered {
-			tally.Add(m)
-			storage.dests.add(m)
-		}
-		for _, m := range storage.unfiltered {
-			tally.Add(m)
-			storage.dests.add(m)
-		}
-		containerkey.Default.SetRecorded(&tally)
-		storage.filtered = a.refuseUnfollowable(storage.filtered, storage)
-		storage.unfiltered = a.refuseUnfollowable(storage.unfiltered, storage)
+	// Which recorded container keys are ambiguous, and the destinations
+	// the recording names, are read from the whole set before any mock is
+	// refused or consumed.
+	var tally containerkey.RecordedTally
+	storage.dests = recordedDests{}
+	for _, m := range storage.filtered {
+		tally.Add(m)
+		storage.dests.add(m)
 	}
+	for _, m := range storage.unfiltered {
+		tally.Add(m)
+		storage.dests.add(m)
+	}
+	containerkey.Default.SetRecorded(&tally)
+	storage.filtered = a.refuseUnfollowable(storage.filtered, storage)
+	storage.unfiltered = a.refuseUnfollowable(storage.unfiltered, storage)
 
 	// Derive Lifetime once per mock before they enter the runtime pool.
 	// Idempotent: DeriveLifetime short-circuits when the Lifetime
@@ -1547,13 +1509,11 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 	for _, m := range storage.filtered {
 		if m != nil {
 			m.DeriveLifetime()
-			mocknoise.MaterializeCorrelations(a.logger, m)
 		}
 	}
 	for _, m := range storage.unfiltered {
 		if m != nil {
 			m.DeriveLifetime()
-			mocknoise.MaterializeCorrelations(a.logger, m)
 			if isUnfilteredWindowSensitive(m) {
 				storage.unfilteredWindowSensitive = true
 			}
@@ -1649,21 +1609,7 @@ func (a *Agent) wireAppClock() {
 	}
 	r, reads := ActiveHooks.(AppClockReader)
 	_, own := ActiveHooks.(*AgentHook)
-	realClock := !reads && own && provenswitch.On()
-	// With the switch off the learn step reads no clock, and is handed none
-	// below, as before. The background check alone reads a call's span
-	// then (coreAgent.BackgroundClockSetter): on the real clock where the
-	// hooks say no clock is moved (BackgroundClockReader), or are this
-	// build's own, which move none; hooks that say neither hand it none.
-	if bs, ok := a.Proxy.(coreAgent.BackgroundClockSetter); ok && !provenswitch.On() {
-		var f func(time.Time) (time.Time, bool)
-		if br, tells := ActiveHooks.(BackgroundClockReader); tells {
-			f = br.BackgroundAppClock
-		} else if own {
-			f = realAppClock
-		}
-		bs.SetBackgroundClock(f)
-	}
+	realClock := !reads && own
 	if rs, ok := a.Proxy.(coreAgent.AppClockRunSetter); ok {
 		var run func(time.Time) (time.Time, bool)
 		if rr, tells := ActiveHooks.(AppClockRunReader); tells && reads {
@@ -1722,7 +1668,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	}
 	resBudget := proxyPkg.ResolveMockMemoryBudget(a.logger)
 	var disk *proxyPkg.DiskMocks
-	if pkg.IsStrictMockWindow(a.config != nil && a.config.Test.StrictMockWindow) || a.stagesMockReplay() {
+	if a.config != nil {
 		d, diskErr := proxyPkg.NewDiskMocksWithBudget(a.logger, diskStoreMemBudgetBytes(resBudget))
 		if diskErr != nil {
 			a.logger.Warn("on-disk mock store unavailable; keeping per-test mocks resident", zap.Error(diskErr))
@@ -1788,11 +1734,8 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	// is read from the whole set (containerkey.RecordedTally), and the
 	// destinations the recording names are noted (recordedDests), every mock
 	// counted as it is decoded, before any is refused or parked on disk.
-	proven := provenswitch.On()
 	var tally containerkey.RecordedTally
-	if proven {
-		storage.dests = recordedDests{}
-	}
+	storage.dests = recordedDests{}
 
 	for i := 0; i < total; i++ {
 		if i%1024 == 0 {
@@ -1812,12 +1755,9 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 		// (models.TestModeInfo.LoadSeq).
 		mock.TestModeInfo.LoadSeq = uint32(i + 1)
 		mock.DeriveLifetime()
-		mocknoise.MaterializeCorrelations(a.logger, mock)
-		if proven {
-			tally.Add(mock)
-			storage.dests.add(mock)
-		}
-		if proven && !a.followable(mock) {
+		tally.Add(mock)
+		storage.dests.add(mock)
+		if !a.followable(mock) {
 			storage.noteRefused(mock)
 			continue
 		}
@@ -1855,9 +1795,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 			}
 		}
 	}
-	if proven {
-		containerkey.Default.SetRecorded(&tally)
-	}
+	containerkey.Default.SetRecorded(&tally)
 	if unfilteredDisk != nil {
 		if err := unfilteredDisk.Flush(); err != nil {
 			return failStream(fmt.Errorf("storemocks stream: flush the unfiltered on-disk store: %w", err))
@@ -2683,7 +2621,7 @@ const (
 // test that got no answer by them, not by its own process's env, which the
 // agent's may not share.
 func (a *Agent) MockWindowOf(params models.MockFilterParams) models.MockWindowMode {
-	return models.MockWindowMode{Strict: pkg.IsStrictMockWindow(params.StrictMockWindow), Load: perTestLoadMode(params)}
+	return models.MockWindowMode{Strict: params.StrictMockWindow, Load: perTestLoadMode(params)}
 }
 
 // perTestLoadMode is which per-test mocks loadPerTestMocks reads from disk for
@@ -2707,17 +2645,10 @@ func perTestLoadMode(params models.MockFilterParams) string {
 	case params.UseMappingBased && (len(params.MockMapping) > 0 || params.ExactMapping):
 		// An exact empty mapping names no per-test mock: nothing is read.
 		return loadModeMapping
-	case (params.ExactStaging || pkg.IsStrictMockWindow(params.StrictMockWindow)) && !params.AfterTime.IsZero() && !params.BeforeTime.IsZero():
+	case (params.ExactStaging || params.StrictMockWindow) && !params.AfterTime.IsZero() && !params.BeforeTime.IsZero():
 		return loadModeStrictWindow
 	}
 	return loadModeLaxAll
-}
-
-// stagesMockReplay reports whether this agent serves keploy mock replay
-// under the proven switch, whose staging reads the on-disk store by what no
-// test owns (stageForExactServing), whatever the strict window says.
-func (a *Agent) stagesMockReplay() bool {
-	return provenswitch.On() && a.config != nil && a.config.Agent.MockMode && a.config.Agent.Mode == models.MODE_TEST
 }
 
 // loadCarryOverLookahead loads the carry-over mocks (models.IsCarryOver: a
@@ -2842,21 +2773,17 @@ func (a *Agent) TestVariables() ([]models.VariableBinding, bool) {
 // UpdateMockParams applies filtering parameters and updates the agent's mock manager
 func (a *Agent) UpdateMockParams(ctx context.Context, params models.MockFilterParams) error {
 	// keploy test's exact serving, under the proven switch (exact_proven.go).
-	if params.Exact != nil && provenswitch.On() {
+	if params.Exact != nil {
 		return a.serveKeployTestExactly(ctx, params, nil)
 	}
 	return a.stageMocks(ctx, params, nil, nil)
 }
 
 // setOpenTestAbsentHeaders atomically replaces the open test ID, all three
-// Rule 1 absent agent-header sets, per-test ExcusedAbsentHeaderNames, and
-// TolerateAbsentHeaderKeys on the proxy's mock manager. Passing empty testID,
-// all nil, and tolerateAbsentKeys=false clears the active snapshot.
-func (a *Agent) setOpenTestAbsentHeaders(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool) {
-	if s, ok := a.Proxy.(coreAgent.AbsentHeaderKeysToleratorSetter); ok {
-		s.SetOpenTestAbsentHeaderRules(testID, propagated, hopMinted, mintedKeys, excusedNames, tolerateAbsentKeys)
-		return
-	}
+// Rule 1 absent agent-header sets, and per-test ExcusedAbsentHeaderNames on
+// the proxy's mock manager. Passing empty testID and all nil clears the active
+// snapshot.
+func (a *Agent) setOpenTestAbsentHeaders(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string) {
 	if s, ok := a.Proxy.(coreAgent.AbsentHeaderNamesSetter); ok {
 		s.SetOpenTestAbsentHeaderNames(testID, propagated, hopMinted, mintedKeys, excusedNames)
 		return
@@ -2903,7 +2830,7 @@ type opening struct{ given []models.VariableBinding }
 // with (models.ClientTestsReadHeader).
 func (a *Agent) ReadsClientTests() bool {
 	c, ok := a.Proxy.(coreAgent.ClientTestsReader)
-	return ok && provenswitch.On() && c.ClientTests()
+	return ok && c.ClientTests()
 }
 
 // ReadsTestRequest reports whether OpenTestCase hands the learn step the
@@ -2912,7 +2839,7 @@ func (a *Agent) ReadsClientTests() bool {
 // (models.TestRequestReadHeader).
 func (a *Agent) ReadsTestRequest() bool {
 	_, ok := a.Proxy.(coreAgent.TestRequestTaker)
-	return ok && provenswitch.On()
+	return ok
 }
 
 // OpenTestCase applies a keploy test case's mock filter that opens a test
@@ -2927,7 +2854,7 @@ func (a *Agent) ReadsTestRequest() bool {
 // one only when it keeps no variables, and none were given
 // (opensWithoutVariables).
 func (a *Agent) OpenTestCase(ctx context.Context, params models.MockFilterParams) error {
-	if !provenswitch.On() || !params.BeginsTestVariables() {
+	if !params.BeginsTestVariables() {
 		return errors.New("this mock filter opens no test case, and begins no test's variables")
 	}
 	// The test case's own request, for the learn step: the replay sends the
@@ -3017,25 +2944,13 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 	// swapping the test window so no in-flight call on the outgoing window can
 	// observe the incoming test's tolerance. On a test-opening call, install
 	// the new rules only after the new window is live and staging succeeded.
-	a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
+	a.setOpenTestAbsentHeaders("", nil, nil, nil, nil)
 	if params.BeginsTestVariables() {
 		defer func() {
 			if retErr == nil {
-				a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, params.TolerateAbsentHeaderKeys)
+				a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames)
 			}
 		}()
-	}
-	if params.StagesSet() || params.ExactStaging {
-		if ew, ok := a.Proxy.(coreAgent.ExplicitWorkerStartupSetter); ok {
-			var explicit []string
-			if n := len(params.BackgroundMocks) + len(params.StartupMocks) + len(params.WorkerRuleMocks); n > 0 {
-				explicit = make([]string, 0, n)
-				explicit = append(explicit, params.BackgroundMocks...)
-				explicit = append(explicit, params.StartupMocks...)
-				explicit = append(explicit, params.WorkerRuleMocks...)
-			}
-			ew.SetExplicitWorkerStartupMocks(explicit)
-		}
 	}
 
 	// Atomically update mocks AND the active test window when the proxy
@@ -3204,17 +3119,6 @@ func (a *Agent) seedConsumedRewinds(params models.MockFilterParams) {
 	}
 }
 
-// mocksForParams is the pool UpdateMockParams stages for params: the per-test
-// and the session tier, filtered as params ask. It also applies what the
-// staging call carries beside the pool (the startup cutoff, the recorded
-// windows, the stateful cursors' reset), as UpdateMockParams always has.
-// alsoLoad names per-test mocks the on-disk store holds to read as well,
-// beside what params' own load reads.
-func (a *Agent) mocksForParams(ctx context.Context, params models.MockFilterParams, alsoLoad ...string) ([]*models.Mock, []*models.Mock, error) {
-	filtered, unfiltered, _, err := a.mocksForParamsWithRetain(ctx, params, false, false, false, alsoLoad...)
-	return filtered, unfiltered, err
-}
-
 func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.MockFilterParams, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup bool, alsoLoad ...string) ([]*models.Mock, []*models.Mock, stageRetainPlan, error) {
 	// Seed the startup-init cutoff from the set's earliest RECORDED test before
 	// anything else touches the window. Without it the cutoff follows whichever
@@ -3275,20 +3179,9 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	// keploy mock replay's own staging (params.ExactStaging) is no user's
 	// strict window: neither Debug line, both about keploy test's per-test
 	// windows, is logged for it.
-	if strictEnabled := pkg.IsStrictMockWindow(params.StrictMockWindow); strictEnabled && !params.ExactStaging {
-		// Strict is the default, so this is the normal state of every
-		// keploy test run, not something to act on: it is logged at Debug,
-		// once per agent process (sync.Once). An INFO paragraph here printed
-		// on every run, passing ones included, and sent readers of the
-		// output after missing mocks that were not there (keploy/enterprise
-		// #3683). test.strictMockWindow: false is the opt-out that reaches
-		// every agent: it travels in these params, while the env var does
-		// not reach an agent started through sudo.
+	if !params.ExactStaging {
 		a.strictLogOnce.Do(func() {
-			a.logger.Debug("strict mock-window containment is on",
-				zap.Bool("viaPerCallFlag", params.StrictMockWindow),
-				zap.Bool("viaEnvOverride", !params.StrictMockWindow && strictEnabled),
-				zap.String("opt_out_config", "test.strictMockWindow: false"))
+			a.logger.Debug("strict mock-window containment is on")
 		})
 		// Enterprise CI (python-postgres-tls) greps this line: keep its text.
 		a.logger.Debug("strict mock window active for test",

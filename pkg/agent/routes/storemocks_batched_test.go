@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 )
@@ -54,7 +53,7 @@ func TestStoreMocksBatchedRoutes_LifecycleAndStatusCodes(t *testing.T) {
 	r.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/agent/health", nil))
 	require.Equal(t, http.StatusOK, hRec.Code)
 	require.Equal(t, models.StoreMocksProtocolBatchedV1, hRec.Header().Get(models.StoreMocksProtocolHeader))
-	if provenswitch.On() {
+	if true {
 		require.Equal(t, processInstance, hRec.Header().Get(models.AgentInstanceHeader))
 	} else {
 		require.Empty(t, hRec.Header().Get(models.AgentInstanceHeader))
@@ -142,14 +141,14 @@ func TestStoreMocksBatchedRoutes_LifecycleAndStatusCodes(t *testing.T) {
 }
 
 // TestStoreMocksBatchedRoutes_AgentInstanceFollowsProvenSwitch guards the
-// provenswitch contract enforced by agent-restart-docker.sh: /agent/health and
+// proven mode contract enforced by agent-restart-docker.sh: /agent/health and
 // all /agent/storemocks/{begin,batch,commit,abort} responses must omit
 // X-Keploy-Agent-Instance when the proven switch is off and emit
 // processInstance (via answersAs middleware) when it is on.
 func TestStoreMocksBatchedRoutes_AgentInstanceFollowsProvenSwitch(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run(provenswitch.Env+"="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+	{
+		proven := "1"
+		t.Run("proven="+proven, func(t *testing.T) {
 			want := ""
 			if proven == "1" {
 				want = processInstance

@@ -4,7 +4,6 @@ import (
 	"context"
 	"time"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -86,7 +85,7 @@ func (m *mockService) awaitRequiredSeries(ctx context.Context, running func() bo
 	if len(owed) == 0 {
 		return
 	}
-	m.logger.Info("waiting for the series of declared rules the run owes: the application runs on after the test command exited, and makes them in its own time ("+provenswitch.Env+"=1)",
+	m.logger.Info("waiting for the series of declared rules the run owes: the application runs on after the test command exited, and makes them in its own time",
 		zap.Int("series", len(owed)), zap.Strings("owed", owed[:min(len(owed), 20)]))
 	next, stop := seriesWake(ctx)
 	defer stop()

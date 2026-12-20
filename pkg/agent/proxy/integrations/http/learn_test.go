@@ -29,7 +29,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 	"go.uber.org/zap/zaptest"
 )
@@ -146,7 +145,6 @@ func live(method, target, body string, header map[string]string) *req {
 
 func learnOn(t *testing.T) (*HTTP, learnNoise, models.OutgoingOptions) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	opts := models.OutgoingOptions{Learn: true}
 	return h, h.newLearnNoise(opts, nil, nil), opts
@@ -453,7 +451,6 @@ func TestOrderMissOutsideTheFullRound(t *testing.T) {
 // round: the '[' shortcut inspects the decoded body, the same bytes orderMiss
 // reads.
 func TestDecodeHTTPGzipJSONArrayMissKeepsUnstableOrder(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const host = "api.example"
 
 	gzipBody := func(t *testing.T, plain string) []byte {
@@ -1751,7 +1748,6 @@ func TestLearnMatchAPartOfAnEarlierValueIsRefused(t *testing.T) {
 // there, so the later call's body field that carries it is the variable
 // bound at that path segment, never noise.
 func TestLearnMatchAnIdInAURLNoisePlaceIsStillASource(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	opts := models.OutgoingOptions{Learn: true}
 	n := h.newLearnNoise(opts, nil, []string{`o-[0-9]+`})
@@ -2622,7 +2618,6 @@ func TestLearnMatchRefusesAnIdPickedFromAnEarlierAnswersHeaderNames(t *testing.T
 // signed headers to it, which compares those parts (founder decision 25);
 // another access key, as a CI's, is not compared (SF-3) and is served.
 func TestLearnedMatchLeavesASigV4CredentialToTheStrictMatcher(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	body := `{"id":"a-1"}`
 	for _, tc := range []struct {
 		name       string
@@ -2708,7 +2703,6 @@ func TestTheVariablePassLeavesASigV4CredentialToTheStrictMatcher(t *testing.T) {
 // X-Amz-Credential names another region to it; another key is not compared
 // (SF-3).
 func TestLearnedMatchLeavesAPresignedCredentialToTheStrictMatcher(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	q := func(cred, date, sig string) string {
 		return "/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=" + cred + "&X-Amz-Date=" + date + "&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=" + sig
 	}

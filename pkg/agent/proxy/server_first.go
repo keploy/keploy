@@ -10,7 +10,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/agent/realdeps"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -44,23 +43,7 @@ const reasonRefusedAtAccept = "refused-at-accept"
 //     greets first), so each test their data passes in is not judged
 //     (CaptureLossServerFirst).
 func serverFirstGreeting(greeting []byte) bool {
-	if !provenswitch.On() {
-		return knownServerFirstGreeting(greeting)
-	}
 	return !clientFirstPreamble(greeting)
-}
-
-// knownServerFirstGreeting reports whether greeting is the greeting of a
-// server-first protocol known to wait to be greeted: SMTP's and FTP's 220,
-// POP3's +OK, IMAP's * OK, NATS's INFO, VNC's RFB version. A greeting cut
-// short counts when what came is the start of one.
-func knownServerFirstGreeting(greeting []byte) bool {
-	for _, prefix := range []string{"220", "+OK", "* OK", "INFO {", "RFB "} {
-		if startsAs(greeting, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 // clientFirstPreamble reports whether greeting, what a destination sent at
@@ -244,14 +227,13 @@ func (p *Proxy) relayServerFirst(ctx context.Context, src net.Conn, dstAddr stri
 			zap.String("next_step", "check why "+dstAddr+" refuses the application's connections (its connection limit, or its protected mode)"))
 	case !refused && p.serverFirstSaid.first(dstAddr):
 		next := "list " + dstAddr + " in keploy.yml bypassRules to pass it through by design"
-		if provenswitch.On() {
-			next = "list " + dstAddr + " in keploy.yml mock.real to reach it for real by design"
-		}
+		next = "list " + dstAddr + " in keploy.yml mock.real to reach it for real by design"
+
 		logger.Warn("keploy cannot record "+dstAddr+": a server-first protocol; passed through, not recorded",
 			zap.String("next_step", next))
 	}
 	relay := &realdeps.Relay{Client: src, In: bufio.NewReader(src), Dest: dst}
-	if provenswitch.On() {
+	{
 		kind := models.CaptureLossServerFirst
 		if refused {
 			kind = models.CaptureLossRefusedAtAccept
@@ -262,6 +244,7 @@ func (p *Proxy) relayServerFirst(ctx context.Context, src net.Conn, dstAddr stri
 		what := models.NewLossText(ctx).Say("to ").Host(dstAddr)
 		text, hosts := what.String(), what.Hosts()
 		relay.Sent = func(int) { p.losses.Add(kind, text, hosts...) }
+
 	}
 	return relay.Run(ctx)
 }

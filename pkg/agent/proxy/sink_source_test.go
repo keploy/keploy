@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -58,12 +57,8 @@ func TestTheSinkNamesTheProcessOfEachCallUnderTheSwitchOnly(t *testing.T) {
 	}
 	self := uint32(os.Getpid())
 	want := selfSource(t)
-	for _, on := range []bool{true, false} {
-		if on {
-			t.Setenv(provenswitch.Env, "1")
-		} else {
-			t.Setenv(provenswitch.Env, "")
-		}
+	{
+		on := true
 		p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 8)}
 		p.BeginTestErrorCapture()
 		ctx := models.WithMockMismatchReporter(context.Background(), func(err error) { p.sendMockNotFoundErrorFrom(context.Background(), err, self, 0, nil) })

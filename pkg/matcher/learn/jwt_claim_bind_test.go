@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -575,8 +574,9 @@ func TestAStampAClientTestSentWholeBindsBeforeACallsLongerValue(t *testing.T) {
 			Header: map[string]string{"Content-Type": "application/json", "Host": "localhost:8083"}, Body: `{"at":"` + stamp + `","status":"active"}`}
 	}
 	audit := func(stamp string) string { return "status set at " + stamp + " by e2e" }
-	for _, sw := range []string{"1", ""} {
-		t.Setenv(provenswitch.Env, sw)
+	{
+		sw := "1"
+		_ = sw
 		for _, c := range []struct {
 			name     string
 			own, run bool
@@ -631,8 +631,9 @@ func TestPlaceRankNamesAClientTestsWholeRequestBeforeALongerValue(t *testing.T) 
 		name string
 		e    Earlier
 	}{{"the test's own", Earlier{Own: true}}, {"the run's", Earlier{Run: true}}, {"the pool's", Earlier{}}}
-	for _, sw := range []string{"1", ""} {
-		t.Setenv(provenswitch.Env, sw)
+	{
+		sw := "1"
+		_ = sw
 		for _, c := range calls {
 			// A call that sent the value whole where a plan binds it (the
 			// test's own; the run's under the switch) ranks before the client
@@ -757,13 +758,14 @@ func TestAWholeCallNoPlanBindsNeverHidesAClientPlace(t *testing.T) {
 		run, startUp bool
 	}{{"the pool's call", false, false}, {"the set's start-up call", true, true}, {"an earlier test's call", true, false}} {
 		for _, claim := range []bool{false, true} {
-			for _, sw := range []string{"1", ""} {
+			{
+				sw := "1"
 				name, recSig, liveSig, wantAt := c.name+" before the body", "", "", "body.cluster_id"
 				if claim {
 					name, recSig, liveSig, wantAt = c.name+" before the claim", "recorded-signature", "this-run-signature", "header.Authorization|jwt.cluster_id#0"
 				}
 				t.Run(name+" switch "+sw, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, sw)
+					_ = sw
 					sent := iSent("mock-0", rReq.Add(time.Millisecond), "body.id", String, rID, fID)
 					sent.Seen[0].Place = "body.id"
 					sent.Own, sent.Run, sent.StartUp = false, c.run, c.startUp

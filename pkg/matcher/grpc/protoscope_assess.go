@@ -98,6 +98,21 @@ func protoscopeFields(s string) (map[string]protoscopeField, bool) {
 	return out, protoscopeFieldsOf(s, "", 0, out) == walkOK
 }
 
+// allFields reports whether every non-comment top-level block in inner begins
+// with a field number.
+func allFields(inner string) bool {
+	for _, block := range splitTopLevelBlocks(strings.TrimSpace(inner)) {
+		block = strings.TrimSpace(block)
+		if block == "" || strings.HasPrefix(block, "#") {
+			continue
+		}
+		if blockFieldNumber(block) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // protoscopeFieldsOf walks s's fields into out: walkOK, walkInvalid (s is
 // not wholly fields) or walkLimit (s is too large or deep to walk, which no
 // reading of a field as bytes may hide).

@@ -55,7 +55,6 @@ func darwinPairOn(t *testing.T, p *Proxy, appSeq uint64) (app, proxySide *net.TC
 // open now, said in one line naming the connection, the read and its error.
 func TestACloseWhoseTableReadFailsIsUnknownOnDarwin(t *testing.T) {
 	p, app, proxySide, reader := darwinPair(t)
-	p.settleReads = true
 	core, logs := observer.New(zapcore.WarnLevel)
 	p.logger = zap.New(core)
 	was := readXNUTable
@@ -86,7 +85,6 @@ func TestACloseWhoseTableReadFailsIsUnknownOnDarwin(t *testing.T) {
 func TestACloseThatCannotTellLeavesLaterWaitsTheirOwnAnswerOnDarwin(t *testing.T) {
 	p, _, _, reader := darwinPair(t)
 	app2, proxySide2, reader2 := darwinPairOn(t, p, 2)
-	p.settleReads = true
 	core, logs := observer.New(zapcore.WarnLevel)
 	p.logger = zap.New(core)
 	was := readXNUTable

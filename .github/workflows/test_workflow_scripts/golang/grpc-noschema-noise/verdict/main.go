@@ -84,6 +84,7 @@ func learn(t models.TestResult, file string) {
 		fail(err.Error())
 	}
 	noise := mapAt(&doc, "spec", "assertions", "noise")
+	noise.Style = 0
 	for _, p := range paths {
 		key := "body." + p
 		if valueOf(noise, key) == nil {

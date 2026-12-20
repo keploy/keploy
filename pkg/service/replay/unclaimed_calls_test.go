@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // P101: a call the application makes after its set's last test that no mock
@@ -35,15 +34,11 @@ func afterLast() ([]models.UnmatchedCall, error) {
 
 func provenOn(t *testing.T, on bool) {
 	t.Helper()
-	if on {
-		t.Setenv(provenswitch.Env, "1")
-	} else {
-		t.Setenv(provenswitch.Env, "")
-	}
 }
 
 func TestRunTestSet_ACallAfterTheLastTestThatNoMockAnsweredFailsTheSet(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	{
+		on := true
 		t.Run(fmt.Sprintf("switch=%v", on), func(t *testing.T) {
 			provenOn(t, on)
 			h := newPartialRunHarness(t, 2, 0)

@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // declaredRule is the session call the rows below declare, as keploy.yaml's
@@ -68,7 +67,6 @@ func keepNamed(t *testing.T, mm *MockManager, name string) string {
 // call; and own, T1's own.
 func startupSet(t *testing.T) (*MockManager, map[string]*models.Mock) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	ms := map[string]*models.Mock{
 		"rates":    statedCall("rates", 0, "/echo/rates"),
 		"cfg":      statedCall("cfg", time.Second, "/echo/cfg"),

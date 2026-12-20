@@ -18,7 +18,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -74,7 +73,6 @@ func instanceMgrOf(t *testing.T, p *Proxy, inst uint32) *MockManager {
 // from their own manager: one worker's call uses up its own test's mock,
 // never the other worker's, and neither touches the run's manager.
 func TestEachTestWorkerIsServedFromAManagerOfItsOwn(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	dest := ipv4Dest(t, "127.0.0.1:50061")
 	dest.KernelPid = uint32(os.Getpid())
 	p, _ := storeProxy(t, dest)
@@ -169,7 +167,6 @@ func TestEachTestWorkerIsServedFromAManagerOfItsOwn(t *testing.T) {
 // after, and a new session's reset, in the order they came. Each manager
 // stages its own copies of the mocks.
 func TestATestWorkersManagerIsStagedAsTheRunsIs(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	dest := ipv4Dest(t, "127.0.0.1:50062")
 	p, _ := storeProxy(t, dest)
 	ctx := context.Background()
@@ -232,7 +229,6 @@ func TestATestWorkersManagerIsStagedAsTheRunsIs(t *testing.T) {
 // any parser is handed it, a MySQL one too; a served worker's goes to its
 // own manager. A stopped worker's tests can no longer be served.
 func TestACallNoServedWorkerMadeIsRefusedBeforeAnyMockAnswers(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	dest := ipv4Dest(t, "127.0.0.1:50063")
 	dest.KernelPid = uint32(os.Getpid())
 	p, sp := storeProxy(t, dest)
@@ -315,7 +311,6 @@ func TestACallNoServedWorkerMadeIsRefusedBeforeAnyMockAnswers(t *testing.T) {
 // one's destination and process, and the worker it was stamped with when
 // keploy does not serve that worker; a served worker's connection is not.
 func TestAConnectionKeployRefusedIsCountedACallItCannotAttribute(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	dest := ipv4Dest(t, "127.0.0.1:50064")
 	dest.KernelPid = uint32(os.Getpid())
 	p, sp := storeProxy(t, dest)
@@ -378,7 +373,6 @@ func TestAConnectionKeployRefusedIsCountedACallItCannotAttribute(t *testing.T) {
 // test lists (SetPoolTests, the teardown bound's run of a test): each
 // worker's manager holds the latest table, as the run's does.
 func TestEveryStagingOfTheSetReachesEachTestWorker(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50064"))
 	if _, err := p.ServeInstance(1); err != nil {
 		t.Fatal(err)
@@ -464,7 +458,6 @@ func TestEveryStagingOfTheSetReachesEachTestWorker(t *testing.T) {
 // refused, as it was before workers, and kept for no worker: a worker
 // served later begins from the run's stagings only.
 func TestASetStagingWithNoReplayIsRefusedAndKeptForNoWorker(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p := &Proxy{logger: zap.NewNop()}
 	if err := p.SetPoolNames([]string{"a"}, nil, nil); !errors.Is(err, errNoMockManager) {
 		t.Fatalf("SetPoolNames with no replay gave %v, want errNoMockManager", err)
@@ -479,7 +472,6 @@ func TestASetStagingWithNoReplayIsRefusedAndKeptForNoWorker(t *testing.T) {
 // answers no staged mock. One served while the run's does not serve
 // exactly is left as the run's is.
 func TestAWorkerServedUnderExactServingBeginsWithAnEmptyPool(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	dest := ipv4Dest(t, "127.0.0.1:50066")
 	p, _ := storeProxy(t, dest)
 	ctx := context.Background()
@@ -526,7 +518,6 @@ type workerMisses interface {
 // longer serves is no test's; and a set's start cuts each worker's tail with
 // the run's.
 func TestEachTestWorkersMissesAreReadByItsOwnTestsAlone(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50071"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -606,7 +597,6 @@ func TestEachTestWorkersMissesAreReadByItsOwnTestsAlone(t *testing.T) {
 // it, naming its process, and the run's window, which no worker's test
 // reads, does not hold it.
 func TestAWorkersMissAtAnUnlistedEndpointIsReadByItsOwnTest(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p := testProxy(t)
 	p.errChannel = make(chan error, 4)
 	p.mockManager = NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
@@ -718,11 +708,10 @@ func TestServeInstancePlainStartupServesOwnCallsIdenticallyToMain(t *testing.T) 
 		name   string
 		proven string
 	}{
-		{"KEPLOY_PROVEN_unset", ""},
 		{"KEPLOY_PROVEN_1", "1"},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, mode.proven)
+			_ = mode.proven
 			dest := ipv4Dest(t, "127.0.0.1:50061")
 			dest.KernelPid = uint32(os.Getpid())
 			p, _ := instanceProxy(t, dest, nil)

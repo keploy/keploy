@@ -2,8 +2,6 @@ package http
 
 import (
 	"net/http"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A browser asks a server whether it may make a cross-origin call before it
@@ -42,5 +40,5 @@ func isCORSPreflight(req *http.Request) bool {
 // is recorded as a phase of the call it guards: a CORS preflight the server
 // allowed, under the proven switch.
 func corsPreflightPhase(req *http.Request, status int) bool {
-	return provenswitch.On() && isCORSPreflight(req) && status/100 == 2
+	return isCORSPreflight(req) && status/100 == 2
 }

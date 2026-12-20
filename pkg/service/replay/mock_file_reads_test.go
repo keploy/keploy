@@ -325,9 +325,6 @@ func TestRunTestSetReportsTheFailedTestsPerTestMocks(t *testing.T) {
 				agentGot[m.Name] = m.Spec.Metadata["operation"]
 			}
 			wantAgent := map[string]string{"mock-0": ordersOp + mutated, "mock-1": chargeOp + mutated}
-			if tc.store == "a gob file" {
-				delete(wantAgent, "mock-1")
-			}
 			if !reflect.DeepEqual(agentGot, wantAgent) {
 				t.Fatalf("precondition: the agent's per-test pool is %v; want %v", agentGot, wantAgent)
 			}

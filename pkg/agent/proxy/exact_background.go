@@ -6,7 +6,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -192,7 +191,7 @@ func (m *MockManager) ServeExactBackground(rules string, pool, worker []string) 
 // full round's, OutgoingOptions.Learn under the proven switch. Proxy.Mock
 // sets it for each session.
 func (m *MockManager) SetPairing(on bool) {
-	m.exact.pairs.Store(on && provenswitch.On())
+	m.exact.pairs.Store(on)
 }
 
 // SetLearnEnded says whether the test set's learn step has ended
@@ -420,16 +419,10 @@ func (m *MockManager) servedBackground(v *exactView) (bg *backgroundState, exact
 	if bg == nil {
 		return nil, false
 	}
-	if provenswitch.On() {
-		if v == nil {
-			return nil, false
-		}
-		return bg, true
-	}
-	if v != nil || bg.settling || m.exactView() != nil {
+	if v == nil {
 		return nil, false
 	}
-	return bg, m.scopeIsOpen()
+	return bg, true
 }
 
 // consumeUnsetBackground settles a consume of a background recording (worker:

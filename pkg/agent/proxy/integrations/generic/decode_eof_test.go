@@ -11,20 +11,20 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
 // eachSwitch runs f with the proven switch off and on: the generic parser
 // reads its connection the same way under both.
 func eachSwitch(t *testing.T, f func(t *testing.T)) {
-	for _, on := range []string{"", "1"} {
+	{
+		on := "1"
 		name := "switch off"
 		if on != "" {
 			name = "switch on"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
+			_ = on
 			f(t)
 		})
 	}

@@ -73,24 +73,17 @@ func TestHandleContainers(t *testing.T) {
 	}
 }
 
-// The container routes exist only under the proven switch: without it the
-// agent answers as it did before them.
+// The container routes are always mounted on the agent router.
 func TestContainerRoutesOnlyUnderTheSwitch(t *testing.T) {
-	for _, tc := range []struct {
-		proven string
-		want   int
-	}{{"", http.StatusNotFound}, {"1", http.StatusConflict}} {
-		t.Setenv("KEPLOY_PROVEN", tc.proven)
-		r := chi.NewRouter()
-		DefaultRoutes{}.New(r, nil, zap.NewNop())
-		// The CLI's ask for settles too: the agent's Docker is its own here,
-		// so with the switch on it refuses at once.
-		for _, path := range []string{"/agent/containers", "/agent/containers/settle?after=0"} {
-			rec := httptest.NewRecorder()
-			r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
-			if rec.Code != tc.want {
-				t.Fatalf("KEPLOY_PROVEN=%q: GET %s answered %d, want %d", tc.proven, path, rec.Code, tc.want)
-			}
+	r := chi.NewRouter()
+	DefaultRoutes{}.New(r, nil, zap.NewNop())
+	// The CLI's ask for settles too: the agent's Docker is its own here,
+	// so it refuses at once with 409.
+	for _, path := range []string{"/agent/containers", "/agent/containers/settle?after=0"} {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("GET %s answered %d, want %d", path, rec.Code, http.StatusConflict)
 		}
 	}
 }

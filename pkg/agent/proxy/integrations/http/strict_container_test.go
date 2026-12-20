@@ -88,7 +88,6 @@ func useDefaultKeyer(t *testing.T, k *containerkey.Keyer, recorded ...*models.Mo
 // a recording of another container. A recording with no container instance
 // is compared by its authority.
 func TestStrictMatchesAContainerByItsKey(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	s := newSession(containerIndex{"127.0.0.1:50001": localstack("live", fpQueue)})
 	rec := recordedFrom("ls", "/queue", "localhost:49153", containerkey.Container{ID: "old", Image: "localstack/localstack:3.7", Port: 4566, Fingerprint: fpQueue}, "s1")
 	other := recordedFrom("events", "/queue", "localhost:49153", localstack("old2", fpEvents), "s1")
@@ -113,7 +112,6 @@ func TestStrictMatchesAContainerByItsKey(t *testing.T) {
 // A container Docker gave the recorded container's port this run is another
 // container, and misses its recordings: the port reuse keys exist for.
 func TestStrictAnotherContainerAtTheSameAddressMisses(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	s := newSession(containerIndex{"127.0.0.1:49153": localstack("live", fpEvents)})
 	rec := recordedFrom("ls", "/queue", "localhost:49153", localstack("old", fpQueue), "s1")
 	pg := recordedFrom("pg", "/queue", "localhost:49153", containerkey.Container{ID: "pg", Image: "postgres:16", Port: 4566, Fingerprint: fpEvents}, "s1")
@@ -135,7 +133,6 @@ func TestStrictAnotherContainerAtTheSameAddressMisses(t *testing.T) {
 // answers no call, and the miss says the container differs, not the host,
 // whatever the call reached: a container, or none at the very authority.
 func TestStrictARecordingOfAnUnnamedContainerMissesOnTheContainer(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	s := newSession(containerIndex{"127.0.0.1:50001": localstack("live", fpQueue)})
 	unnamed := onHost("unnamed", "/queue", "localhost:49153")
 	unnamed.Spec.Metadata = map[string]string{containerkey.InstanceKey: "inst-old", containerkey.ScopeKey: "s1"}
@@ -162,7 +159,6 @@ func TestStrictARecordingOfAnUnnamedContainerMissesOnTheContainer(t *testing.T) 
 // A name under .localhost is a virtual host like any other: a gateway on
 // this host (Traefik's whoami.localhost) routes by it.
 func TestStrictANameUnderLocalhostIsAVirtualHost(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	s := newSession(containerIndex{"127.0.0.1:50001": localstack("live", fpQueue)})
 	rec := recordedFrom("api", "/obj", "api.localhost:49153", localstack("old", fpQueue), "s1")
 	useDefaultKeyer(t, s.k, rec)
@@ -183,7 +179,6 @@ func TestStrictANameUnderLocalhostIsAVirtualHost(t *testing.T) {
 // random port still matches its recording by address, while a recording by
 // name answers no call by address.
 func TestStrictComparesTheVirtualHostBehindAContainer(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	s := newSession(containerIndex{"127.0.0.1:50001": localstack("live", fpQueue)})
 	byName := recordedFrom("bucket-a", "/obj", "bucket-a.s3.localhost.localstack.cloud:4566", localstack("old", fpQueue), "s1")
 	byAddr := recordedFrom("by-addr", "/obj", "localhost:49153", localstack("old", fpQueue), "s1")
@@ -211,7 +206,6 @@ func TestStrictComparesTheVirtualHostBehindAContainer(t *testing.T) {
 // takes the other's answer. A recording with no container is still compared
 // by its authority.
 func TestStrictContainersConfiguredTheSameMiss(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	s := newSession(containerIndex{"127.0.0.1:49153": localstack("live-a", fpQueue), "127.0.0.1:49154": localstack("live-b", fpQueue)})
 	rec := recordedFrom("a", "/queue", "localhost:49153", localstack("old-a", fpQueue), "s1")
 	useDefaultKeyer(t, s.k, rec)
@@ -259,7 +253,6 @@ func TestStrictContainersConfiguredTheSameMiss(t *testing.T) {
 // configured differently, each call gets its own container's recording;
 // configured the same, both miss. Never swapped (founder decision 19).
 func TestStrictConcurrentFirstUsesNeverSwap(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	base := time.Unix(1_700_000_000, 0)
 	for _, tc := range []struct {
 		name    string
@@ -324,7 +317,6 @@ func TestStrictConcurrentFirstUsesNeverSwap(t *testing.T) {
 // containers. Configured differently, each call gets its own container's
 // answer; configured the same, every call misses. Never swapped.
 func TestStrictContainersFromRecordToReplayNeverSwap(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	for _, tc := range []struct {
 		name     string
 		fpA, fpB string
@@ -388,7 +380,6 @@ func TestStrictContainersFromRecordToReplayNeverSwap(t *testing.T) {
 // misses, and the miss shows the live container by its current key, never
 // by the legacy one, which a secret's value moves.
 func TestStrictMatchesALegacyRecordingByTheLegacyKey(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	live := containerkey.Container{ID: "live", Image: "localstack/localstack:3.8", Port: 4566, Fingerprint: "s" + fpQueue, Legacy: "cccccccccccc"}
 	s := newSession(containerIndex{"127.0.0.1:50001": live})
 	legacy := func(name, legacyFP string) *models.Mock {

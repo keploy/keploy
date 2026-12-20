@@ -40,6 +40,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/agent/proxy"
 	ptls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
 	"go.keploy.io/server/v3/pkg/client/app"
 	"go.keploy.io/server/v3/pkg/models"
@@ -50,7 +51,6 @@ import (
 	agentUtils "go.keploy.io/server/v3/pkg/platform/http/utils"
 	"go.keploy.io/server/v3/pkg/platform/telemetry"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.keploy.io/server/v3/utils"
 	keployLog "go.keploy.io/server/v3/utils/log"
@@ -3228,12 +3228,7 @@ func (a *AgentClient) nativeAgentArgs(opts models.SetupOptions) ([]string, error
 	if opts.RecordRequests {
 		args = append(args, "--record-requests")
 	}
-	if opts.SettleReads {
-		args = append(args, "--settle-reads")
-	}
-	// The proven model's staging switch: sudo drops KEPLOY_PROVEN on the way to
-	// the agent, so it travels as a flag.
-	args = append(args, provenswitch.AgentArgs()...)
+	args = append(args, proxy.ExactViewVerifyAgentArgs()...)
 	// Forward explicit KEPLOY_INTERNAL across sudo as a flag without computing
 	// any client-side CI or build verdict (telemetry.AgentArgs).
 	args = append(args, telemetry.AgentArgs()...)
@@ -4010,8 +4005,7 @@ func agentStartRemedy(cause error, isDockerCmd bool, goos string) string {
 }
 
 // waitForAgent blocks until the agent started by startAgent answers its health
-// check (nil, or a refusal wrapping provenswitch.ErrAgentSwitch when that
-// answer reports a proven switch that is not this keploy's), its process ends
+// check, its process ends
 // (exited), it reports its start failed, its start stops making progress
 // (pkg.ErrAgentNotReady: agent_boot_watch.go), or ctx is cancelled. No clock
 // bounds the wait: a start that makes progress is waited for however slowly
@@ -4070,18 +4064,6 @@ func (a *AgentClient) waitForAgent(ctx context.Context, exited <-chan error, isD
 			// It answered: running (agentRun).
 			if run != nil {
 				run.ready.Store(true)
-			}
-			// The agent's proven switch must be this keploy's (provenswitch.
-			// CheckAgent), and it is taken from the very answer that found the
-			// agent ready, not from another request: nothing more is asked of
-			// the agent, so a run with the switch off asks it exactly what it
-			// always did, and an agent whose answer has been taken is not
-			// waited on again, whether it has since exited or stopped
-			// answering. A refusal names both sides; the agent is stopped
-			// rather than left running.
-			if err := provenswitch.CheckAgent(answer.Get(provenswitch.HealthHeader)); err != nil {
-				a.stopAgent()
-				return err
 			}
 			a.recordBoundProxyPorts(answer)
 			return nil
@@ -4156,27 +4138,6 @@ func (a *AgentClient) notifyAgentReady(ctx context.Context) {
 		return
 	}
 	n.AgentReady(ctx, a.conf.AgentURI())
-}
-
-// readAgentSwitch reads the agent's report of its proven switch from /health:
-// the provenswitch.HealthHeader value, "" when a healthy agent sends none. A
-// transport failure or a status other than 200 is an error: the header of
-// such an answer says nothing about the agent.
-func (a *AgentClient) readAgentSwitch(ctx context.Context) (string, error) {
-	req, err := newAgentRequest(ctx, http.MethodGet, fmt.Sprintf("%s/health", a.conf.AgentURI()), nil)
-	if err != nil {
-		return "", fmt.Errorf("failed to build the agent health request: %w", err)
-	}
-	res, err := doAgent(&a.client, req)
-	if err != nil {
-		return "", err
-	}
-	_, _ = io.Copy(io.Discard, res.Body)
-	_ = res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("the agent's health check answered %d", res.StatusCode)
-	}
-	return res.Header.Get(provenswitch.HealthHeader), nil
 }
 
 // perfEventParanoidPath is the kernel knob docker mode relaxes for its agent's
@@ -4656,7 +4617,7 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 
 	if opts.CommandType != string(utils.DockerCompose) { // in case of docker compose, we will run the application command (our agent will run along with it)
 		opts.ClientNSPID = uint32(os.Getpid())
-		if !isDockerCmd && provenswitch.On() {
+		if !isDockerCmd {
 			// The run's members are this process's descendants: keep a daemon
 			// the app starts among them (adopt_linux.go, P146).
 			adoptDaemons(a.logger)
@@ -4780,10 +4741,11 @@ func exportMockScopeEnv(logger *zap.Logger, opts models.SetupOptions, agentPort 
 	// helpers and never claim, and their tests would pass unjudged. Only
 	// the proven wire has claims; with the switch off the environment is
 	// left as it was.
-	if provenswitch.On() {
+	{
 		if err := os.Unsetenv(models.TestPIDEnv); err != nil {
 			logger.Debug("failed to remove "+models.TestPIDEnv, zap.Error(err))
 		}
+
 	}
 }
 
@@ -6121,34 +6083,6 @@ func (a *AgentClient) makeAgentReady(ctx context.Context, setup bool) (retErr er
 	url := fmt.Sprintf("%s/agent/ready", a.conf.AgentURI())
 
 	for {
-		// With the switch on, the agent's proven switch must be read and be
-		// this keploy's before the agent is told to release the app: a
-		// definite disagreement ends the wait, while an agent whose switch
-		// cannot be read yet is not released and the wait goes on. With it
-		// off nothing is read, and the agent is told to release the app
-		// exactly as before the switch existed. Nothing is lost by that: the
-		// agent compose starts is the one this keploy wrote into the file
-		// (AddKeployAgentToCompose, which refuses a compose file that already
-		// has a keploy-agent), and its command carries --proven only when the
-		// switch is on here (GenerateKeployAgentService, provenswitch.AgentArgs).
-		// The runner calls this for a native or docker-run agent too, whose
-		// switch its bring-up already checked, with the switch on or off
-		// (waitForAgent).
-		if provenswitch.On() {
-			reported, err := a.readAgentSwitch(ctx)
-			if err == nil {
-				if err := provenswitch.CheckAgent(reported); err != nil {
-					return err
-				}
-			} else {
-				a.logger.Debug("the agent's proven switch is not readable yet, retrying...", zap.Error(err))
-				if err := next(); err != nil {
-					return err
-				}
-				continue
-			}
-		}
-
 		req, err := newAgentRequest(ctx, "POST", url, nil)
 		if err != nil {
 			return err
@@ -6352,12 +6286,11 @@ func (a *AgentClient) copyPcapStream(resp *http.Response, shownURL, recording, p
 // closes the run: call it only once the test command has exited.
 func (a *AgentClient) GetScopeWindows(ctx context.Context) ([]models.ScopeWindow, error) {
 	url := fmt.Sprintf("%s/scope/windows", a.conf.AgentURI())
-	if provenswitch.On() {
-		// Every read the CLI makes is the run's last, once its command
-		// exited: the agent fails a test still open. With the switch off
-		// the read is the one keploy made before the switch.
-		url += "?final=1"
-	}
+	// Every read the CLI makes is the run's last, once its command
+	// exited: the agent fails a test still open. With the switch off
+	// the read is the one keploy made before the switch.
+	url += "?final=1"
+
 	req, err := newAgentRequest(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create scope-windows request: %w", err)
@@ -6374,10 +6307,7 @@ func (a *AgentClient) GetScopeWindows(ctx context.Context) ([]models.ScopeWindow
 		// An agent without the scope API. Under the proven switch what each
 		// test did is keploy's verdict, so an agent that cannot say is an
 		// error, never "no tests".
-		if provenswitch.On() {
-			return nil, errors.New("this keploy agent does not report what each test did (its scope windows answered 404); run the agent of this keploy version")
-		}
-		return nil, nil
+		return nil, errors.New("this keploy agent does not report what each test did (its scope windows answered 404); run the agent of this keploy version")
 	}
 	if res.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(res.Body)
@@ -6711,7 +6641,7 @@ func (a *AgentClient) PushScopeSkips(ctx context.Context, skip map[string]string
 	}
 	var ack models.ScopeGateResp
 	if err := json.Unmarshal(answer, &ack); err != nil || ack.V != models.ScopeProtocolVersion {
-		return fmt.Errorf("the agent did not acknowledge the tests to skip (answer %q): it predates keploy's scope protocol v1, or runs without KEPLOY_PROVEN=1", string(answer))
+		return fmt.Errorf("the agent did not acknowledge the tests to skip (answer %q): it predates keploy's scope protocol v1, or runs", string(answer))
 	}
 	if ack.Skips != len(skip) || ack.Needs != len(needs) {
 		return fmt.Errorf("the agent applies %d of the %d tests to skip, and the needs of %d of the %d tests that need another", ack.Skips, len(skip), ack.Needs, len(needs))

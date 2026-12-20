@@ -784,9 +784,6 @@ type PairedBytesChecker interface {
 // connection), nil while they are.
 type CountingReporter interface {
 	CountedFromStart() bool
-	// CountingLost is a channel closed once there is that reason, and the
-	// reason.
-	CountingLost() (<-chan struct{}, error)
 }
 
 type AuxiliaryProxyHook interface {
@@ -1112,24 +1109,6 @@ type AbsentHeaderNamesSetter interface {
 	SetOpenTestAbsentHeaderNames(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string)
 }
 
-// AbsentHeaderKeysToleratorSetter is the optional extension implemented by
-// proxies whose mock manager atomically installs the open test's absent-header
-// rules together with TolerateAbsentHeaderKeys (the Pass-1 guarded absent-key
-// fallback tier). Kept separate from AbsentHeaderNamesSetter so existing
-// proxies keep compiling without immediate changes.
-type AbsentHeaderKeysToleratorSetter interface {
-	SetOpenTestAbsentHeaderRules(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool)
-}
-
-// ExplicitWorkerStartupSetter is the optional extension implemented by proxies
-// whose mock manager records the mock names explicitly listed in
-// Mapping.Worker and Mapping.Startup on staging so the Pass-1 guarded
-// absent-header fallback tier can admit them while excluding unnamed
-// lifetime-less session mocks.
-type ExplicitWorkerStartupSetter interface {
-	SetExplicitWorkerStartupMocks(names []string)
-}
-
 // ExcusedAbsentHeaderNamesReader is the optional extension implemented by
 // proxies whose mock manager records per-test-ID absent-header-name excusals
 // (from the per-test list or the requestheader bucket) at excusal time.
@@ -1439,16 +1418,6 @@ type ExactTestAnswerer interface {
 // (learn.Tracker.CallWindow).
 type AppClockSetter interface {
 	SetAppClock(f func(real time.Time) (time.Time, bool))
-}
-
-// BackgroundClockSetter is an optional proxy capability: with the proven
-// switch off, SetBackgroundClock hands the proxy how to read the app's clock
-// at a real instant (false where the hooks cannot tell; nil for none), for
-// the check that a call no recording answered is one more run of the set's
-// background work alone (learn.CallSpanOf, learn.ServeClock). The learn
-// step reads no clock with the switch off, and is handed none here.
-type BackgroundClockSetter interface {
-	SetBackgroundClock(f func(real time.Time) (time.Time, bool))
 }
 
 // AppClockRunSetter is an optional proxy capability, beside AppClockSetter:

@@ -276,7 +276,7 @@ func TestResolveRange_InvertedStillSweepsStaleMocksAndFlushesSessionMocks(t *tes
 	// then outChan bound) should be flushed by the empty-window sweep.
 	m.mu.Lock()
 	sessMock := &models.Mock{
-		Kind:         models.HTTP,
+		Kind:         models.DNS,
 		Name:         "session-reusable",
 		Spec:         models.MockSpec{ReqTimestampMock: now.Add(-time.Second)},
 		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession, LifetimeDerived: true},

@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -362,7 +361,7 @@ func TestLegacyTimestampReplayMemoryCeiling(t *testing.T) {
 	beforeDecodes := st.diskMocks.BeforeDecodes()
 
 	t.Logf("KEPLOY_PROVEN=%v legacy-130-tests: unfilteredLoadAll=%d diskLoadBefore=%d beforeDecodes=%d fullStage=%d retainUnf=%d retainStartup=%d unfSpilled=%d diskSpilled=%d liveAfter2=%.1fMiB liveAfter130=%.1fMiB peakHeapAlloc=%.1fMiB peakHeapInuse=%.1fMiB totalAlloc130=%.1fMiB meanUMP=%v",
-		provenswitch.On(),
+		true,
 		unfLoadAll, diskLoadBefore, beforeDecodes,
 		p.fullStageCalls, p.retainCalls, p.retainStartupCalls,
 		st.unfilteredDisk.SpilledResponses(), st.diskMocks.SpilledResponses(),

@@ -1,18 +1,13 @@
 package proxy
 
 import (
-	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
-	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
-	"go.uber.org/zap"
 )
 
 // derivedFrom is an authored mock of name derived from the recording source
@@ -236,98 +231,6 @@ func TestADerivedMockReplacesADeclaredStartUpSourceInItsOwnTestAlone(t *testing.
 	g2, ok := mm.SharedGeneration(models.HTTP)
 	if !ok || g2.View == g1.View {
 		t.Fatalf("T2 SharedGeneration = %+v (ok=%v); want a View other than T1's %+v", g2, ok, g1)
-	}
-}
-
-func withHTTPResponse(m *models.Mock, status int, body string) *models.Mock {
-	m.Spec.HTTPReq.ProtoMajor, m.Spec.HTTPReq.ProtoMinor = 1, 1
-	m.Spec.HTTPReq.URL = "http://127.0.0.1:9000" + m.Spec.HTTPReq.URL
-	m.Spec.HTTPResp = &models.HTTPResp{
-		StatusCode: status,
-		ProtoMajor: 1,
-		ProtoMinor: 1,
-		Header:     map[string]string{"Content-Type": "text/plain", "Content-Length": strconv.Itoa(len(body))},
-		Body:       body,
-	}
-	return m
-}
-
-// With KEPLOY_PROVEN unset and @startup background serving active, a test
-// whose own mocks hold a derived mock replacing a seeded background recording
-// is answered by its derived mock and is not served the replaced recording
-// from the background engine (Background, SpentBackground, RoundSnapshot, or
-// DeleteFilteredMock), while ConsumeRefused still treats that refusal as
-// binding and the next test without a derived mock still gets the recording.
-func TestADerivedMockReplacesItsBackgroundSourceInUnsetMode(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
-	defer mm.Close()
-	boot := withHTTPResponse(statedCall("boot", 1*time.Second, "/echo/boot"), http.StatusOK, "boot")
-	own := statedCall("own", 5*time.Second, "/echo/own")
-	dBoot := withHTTPResponse(statedCall("d-boot", 6*time.Second, "/echo/boot"), http.StatusServiceUnavailable, "derived-boot")
-	dBoot.Spec.Authored = &models.Authored{How: models.AuthoredDerived, Reason: "declined card", Source: "startup:/boot"}
-
-	mm.SeedBackgroundRecordings([]models.BackgroundRecording{{Mock: boot}})
-	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"boot"}, nil)
-
-	// T1 holds d-boot replacing startup:/boot: boot must not appear in
-	// Background, SpentBackground, RoundSnapshot, or be consumable in T1,
-	// ConsumeRefused treats the refusal as binding, and a T1 HTTP call is
-	// answered by d-boot.
-	mm.SetScopeMocks([]*models.Mock{dBoot}, nil, true)
-	if bg := mm.Background(models.HTTP); mockSliceHas(bg, "boot") {
-		t.Fatalf("T1 Background(HTTP) includes replaced background source boot")
-	}
-	if bg := mm.SpentBackground(models.HTTP); mockSliceHas(bg, "boot") {
-		t.Fatalf("T1 SpentBackground(HTTP) includes replaced background source boot")
-	}
-	snap, ok := integrations.SnapshotRound(mm, integrations.RoundQuery{Kind: models.HTTP})
-	if !ok {
-		t.Fatal("T1 SnapshotRound returned ok=false")
-	}
-	if mockSliceHas(snap.BackgroundUnused, "boot") || mockSliceHas(snap.BackgroundSpent, "boot") {
-		t.Fatalf("T1 RoundSnapshot background includes replaced background source boot")
-	}
-	if mm.DeleteFilteredMock(*boot) {
-		t.Fatal("T1 DeleteFilteredMock(boot) succeeded while d-boot replaces it")
-	}
-	if !integrations.ConsumeRefused(mm, "boot") {
-		t.Fatal("T1 ConsumeRefused(boot) = false; want true so the refusal is binding")
-	}
-	h := httpint.New(zap.NewNop())
-	const bootReq = "GET /echo/boot HTTP/1.1\r\nHost: 127.0.0.1:9000\r\n\r\n"
-	resp, body, err := serveOne(t, h, mm, bootReq)
-	if err != nil || resp == nil {
-		t.Fatalf("T1 GET /echo/boot failed to serve derived mock: resp=%v err=%v", resp, err)
-	}
-	if resp.StatusCode != http.StatusServiceUnavailable || string(body) != "derived-boot" {
-		t.Fatalf("T1 GET /echo/boot served status=%d body=%q; want 503 %q (derived mock d-boot)", resp.StatusCode, string(body), "derived-boot")
-	}
-
-	// Between tests, then T2 without a derived mock (even if another test's
-	// derived carry-over mock is in filtered, SetScopeMocksWithReplaced uses
-	// T2's own replaced set, which is nil): boot is available again.
-	mm.SetScopeMocks(nil, nil, false)
-	mm.SetScopeMocksWithReplaced([]*models.Mock{own, dBoot}, nil, true, nil)
-	if bg := mm.Background(models.HTTP); !mockSliceHas(bg, "boot") {
-		t.Fatalf("T2 Background(HTTP) omits boot when only carry-over holds d-boot")
-	}
-	if !mm.DeleteFilteredMock(*boot) {
-		t.Fatal("T2 DeleteFilteredMock(boot) failed; want true")
-	}
-	// Once boot is spent, a later test replacing boot still omits it from
-	// SpentBackground and RoundSnapshot.BackgroundSpent.
-	mm.SetScopeMocks(nil, nil, false)
-	mm.SetScopeMocks([]*models.Mock{dBoot}, nil, true)
-	if bg := mm.SpentBackground(models.HTTP); mockSliceHas(bg, "boot") {
-		t.Fatalf("T3 SpentBackground(HTTP) includes spent replaced background source boot")
-	}
-	snap, ok = integrations.SnapshotRound(mm, integrations.RoundQuery{Kind: models.HTTP})
-	if !ok {
-		t.Fatal("T3 SnapshotRound returned ok=false")
-	}
-	if mockSliceHas(snap.BackgroundSpent, "boot") {
-		t.Fatalf("T3 RoundSnapshot.BackgroundSpent includes spent replaced background source boot")
 	}
 }
 

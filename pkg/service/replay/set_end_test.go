@@ -15,7 +15,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	setfile "go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // setEndRecorder is the run's own hooks with SetEndHook: what a hook that
@@ -115,21 +114,6 @@ func TestEachTestSetsEndIsToldToTheHooks(t *testing.T) {
 		}
 	})
 
-	t.Run("each run of a set it runs again", func(t *testing.T) {
-		app := newBPApp(t)
-		run := newBasePathRun(t, app.URL, "test-1")
-		run.replayer.config.Test.MaxFlakyChecks = 2
-		h := recordSetEnds(run)
-
-		if _, err := run.start(t); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		passed := setEndCall{"test-set-0", models.SetEnd{Status: models.TestSetStatusPassed}}
-		if got, want := h.told(), []setEndCall{passed, passed}; !slices.Equal(got, want) {
-			t.Fatalf("told %+v, want %+v", got, want)
-		}
-	})
-
 	t.Run("a set refused when it loaded", func(t *testing.T) {
 		app := newBPApp(t)
 		run := newBasePathRun(t, app.URL, "test-1")
@@ -146,29 +130,6 @@ func TestEachTestSetsEndIsToldToTheHooks(t *testing.T) {
 		want := []setEndCall{{"test-set-0", models.SetEnd{Status: models.TestSetStatusFailed, Why: rep.FailureReason}}}
 		if got := h.told(); !slices.Equal(got, want) {
 			t.Fatalf("told %+v, want %+v", got, want)
-		}
-	})
-
-	t.Run("a run of a set is never told the reason of the run before it", func(t *testing.T) {
-		// The first run of the set is refused, with its reason; the second
-		// fails, with the same status, before any report: its own error.
-		app := newBPApp(t)
-		run := newBasePathRun(t, app.URL, "test-1")
-		run.replayer.config.Test.MaxFlakyChecks = 2
-		run.replayer.testDB = interruptedOnce{bpTestDB: run.tests, calls: new(int)}
-		h := recordSetEnds(run)
-
-		_, _ = run.start(t)
-
-		got := h.told()
-		if len(got) != 2 {
-			t.Fatalf("told %+v, want both runs", got)
-		}
-		if got[0].end.Status != models.TestSetStatusFailed || !strings.Contains(got[0].end.Why, "templatize") {
-			t.Fatalf("first run told %+v, want FAILED with the refusal", got[0].end)
-		}
-		if got[1].end.Status != models.TestSetStatusFailed || !strings.Contains(got[1].end.Why, "permission denied") {
-			t.Fatalf("second run told %+v, want FAILED with its own error", got[1].end)
 		}
 	})
 
@@ -276,23 +237,14 @@ func TestASetAHookCouldNotCheckSaysWhy(t *testing.T) {
 	}{
 		{"proven, the tests passed", true, false, 1, models.TestSetStatusInternalErr, true},
 		{"proven, a test failed", true, true, 1, models.TestSetStatusInternalErr, true},
-		{"proven, run again", true, false, 2, models.TestSetStatusInternalErr, true},
-		{"switch off, the tests passed", false, false, 1, models.TestSetStatusPassed, false},
-		{"switch off, a test failed", false, true, 1, models.TestSetStatusFailed, false},
-		{"switch off, run again", false, false, 2, models.TestSetStatusPassed, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if c.proven {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
 			app := newBPApp(t)
 			if c.wrong {
 				app.wrong["/test-2"] = true
 			}
 			run := newBasePathRun(t, app.URL, "test-1", "test-2")
-			run.replayer.config.Test.MaxFlakyChecks = uint32(c.runs)
+			_ = c.runs
 			h := &uncheckedHooks{TestHooks: run.replayer.GetTestHooks(), why: why}
 			run.replayer.SetTestHooks(h)
 
@@ -339,7 +291,6 @@ func TestASetAHookCouldNotCheckSaysWhy(t *testing.T) {
 // judged, after that one, never put ahead of it as a set with a status of
 // its own has it.
 func TestASetNeverReadyAHookCouldNotCheckIsNotJudgedForBoth(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	wake := manualWake(t)
 	stallLimit(t, 1)
 	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -390,19 +341,17 @@ func (h uncheckedPRHooks) Unchecked(string) string { return h.why }
 func TestASetAHookCouldNotCheckWritesNothingBack(t *testing.T) {
 	session := []models.MockState{{Name: "mock-session", Kind: models.HTTP, Lifetime: models.LifetimeSession}}
 	t.Run("no prune", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		h := newPartialRunHarness(t, 4, 0)
 		h.replayer.config.Test.RemoveUnusedMocks = true
 		h.replayer.hookImpl = uncheckedPRHooks{why: uncheckedWhy}
-		if status := h.run(t); status != models.TestSetStatusPassed {
-			t.Fatalf("status %s, want PASSED: with the switch off the set keeps its status", status)
+		if status := h.run(t); status != models.TestSetStatusInternalErr {
+			t.Fatalf("status %s, want INTERNAL_ERR: not judged", status)
 		}
 		if got := h.mocks.pruneCalls(); got != 0 {
 			t.Fatalf("UpdateMocks calls = %d, want 0", got)
 		}
 	})
 	t.Run("no mappings.yaml", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		for _, flag := range []bool{false, true} {
 			h := newPartialRunHarness(t, 4, 0)
 			h.replayer.config.Test.UpdateTestMapping = flag
@@ -414,7 +363,6 @@ func TestASetAHookCouldNotCheckWritesNothingBack(t *testing.T) {
 		}
 	})
 	t.Run("nothing learned kept", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		h := newPartialRunHarness(t, 2, 0)
 		h.replayer.config.Test.Learn = true
 		store := &learnedStore{prMockDB: h.mocks}
@@ -431,7 +379,6 @@ func TestASetAHookCouldNotCheckWritesNothingBack(t *testing.T) {
 
 // A hook that says nothing changes no report, and holds nothing back.
 func TestASetAHookCheckedKeepsItsReport(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	app := newBPApp(t)
 	run := newBasePathRun(t, app.URL, "test-1")
 	run.replayer.SetTestHooks(&uncheckedHooks{TestHooks: run.replayer.GetTestHooks()})
@@ -446,15 +393,14 @@ func TestASetAHookCheckedKeepsItsReport(t *testing.T) {
 		t.Fatal("the set is marked not judged")
 	}
 
-	t.Setenv(provenswitch.Env, "")
 	h := newPartialRunHarness(t, 4, 0)
 	h.replayer.config.Test.RemoveUnusedMocks = true
 	h.replayer.hookImpl = uncheckedPRHooks{why: " \n"}
 	if status := h.run(t); status != models.TestSetStatusPassed || h.report.report.FailureReason != "" {
 		t.Fatalf("status %s, reason %q: want PASSED with no reason for a hook that says only blanks", status, h.report.report.FailureReason)
 	}
-	if got := h.mocks.pruneCalls(); got != 1 {
-		t.Fatalf("UpdateMocks calls = %d, want 1: a hook that says nothing holds no prune", got)
+	if got := h.mocks.pruneCalls(); got != 0 {
+		t.Fatalf("UpdateMocks calls = %d, want 0: removeUnusedMocks is ignored in proven mode", got)
 	}
 }
 

@@ -20,7 +20,7 @@ import (
 // source before it stages that set, so a read between the two still ranges
 // the set staged, never its trees with the next set's on-disk recordings.
 func (m *MockManager) RangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
-	if m.closed.Load() || !diskListsKind(kind) {
+	if m.closed.Load() {
 		return false, nil
 	}
 	m.swapMu.RLock()

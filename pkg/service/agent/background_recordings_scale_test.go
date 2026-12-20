@@ -17,7 +17,6 @@ import (
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -196,13 +195,13 @@ func TestDerivedBackgroundRecordings_BoundedMemoryAndSinglePass(t *testing.T) {
 		}
 	}
 
-	for _, proven := range []string{"", "1"} {
+	{
+		proven := "1"
 		mode := "proven=unset"
 		if proven == "1" {
 			mode = "proven=1"
 		}
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 
 			disk, err := proxyPkg.NewDiskMocks(zap.NewNop())
 			if err != nil {

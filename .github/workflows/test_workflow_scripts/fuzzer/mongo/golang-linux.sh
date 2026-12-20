@@ -234,6 +234,8 @@ chmod +x ./init_cluster.sh
 # test needs instead of editing what the generator happened to print.
 cat > ./keploy.yml <<'KEPLOY_CFG'
 test:
+    apiTimeout: 1000
+    mongoPassword: "password"
     globalNoise:
         global: {"body": {"duration_ms":[]}}
 KEPLOY_CFG

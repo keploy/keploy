@@ -17,7 +17,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -127,10 +126,11 @@ func TestEachManagerAProxyMakesServesUnderTheWindowsTheAgentHoldsOpen(t *testing
 		require.Empty(t, by["mock-out"].AnsweredIn)
 		require.NotZero(t, by["mock-out"].AnsweredOutsideAt, "the answer after window 1 closed is not read as outside every window")
 	}
-	for _, sw := range []string{"", "1"} {
+	{
+		sw := "1"
 		t.Run("switch="+sw, func(t *testing.T) {
 			t.Run("a replay session's manager", func(t *testing.T) {
-				t.Setenv(provenswitch.Env, sw)
+				_ = sw
 				p, ap := answeringProxy(t, ipv4Dest(t, "127.0.0.1:50071"))
 				// The window opens before the session makes its manager.
 				p.OpenTestWindow(1)
@@ -146,7 +146,7 @@ func TestEachManagerAProxyMakesServesUnderTheWindowsTheAgentHoldsOpen(t *testing
 				check(t, got)
 			})
 			t.Run("a recording session's manager a replay reuses", func(t *testing.T) {
-				t.Setenv(provenswitch.Env, sw)
+				_ = sw
 				isolateGlobalSyncMock(t)
 				p, ap := answeringProxy(t, ipv4Dest(t, "127.0.0.1:50072"))
 				require.Nil(t, p.getMockManager())
@@ -165,7 +165,7 @@ func TestEachManagerAProxyMakesServesUnderTheWindowsTheAgentHoldsOpen(t *testing
 				check(t, got)
 			})
 			t.Run("a test worker's manager", func(t *testing.T) {
-				t.Setenv(provenswitch.Env, sw)
+				_ = sw
 				dest := ipv4Dest(t, "127.0.0.1:50073")
 				dest.KernelPid, dest.Instance = uint32(os.Getpid()), 1
 				p, ap := answeringProxy(t, dest)

@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	yamlLib "gopkg.in/yaml.v3"
 )
 
@@ -13,7 +12,6 @@ import (
 // recording kept for a Content-Type keploy reads frames of, and never on how
 // the body's length was framed (which it is not even given).
 func TestHTTPStreamOf(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	for _, c := range []struct {
 		contentType string
 		framed      bool
@@ -39,10 +37,8 @@ func TestHTTPStreamOf(t *testing.T) {
 		{"application/octet-stream", true, HTTPStreamBinary},
 		{"application/json", false, HTTPStreamNone},
 		{"application/json", true, HTTPStreamNone},
-		// Without the proven switch stream+json is read whole, as it
-		// always has been, frames or not.
-		{"application/stream+json", false, HTTPStreamNone},
-		{"application/stream+json", true, HTTPStreamNone},
+		{"application/stream+json", false, HTTPStreamNDJSON},
+		{"application/stream+json", true, HTTPStreamNDJSON},
 		{"multipart/form-data; boundary=x", false, HTTPStreamNone},
 		{"", false, HTTPStreamNone},
 		{"", true, HTTPStreamNone},
@@ -54,7 +50,6 @@ func TestHTTPStreamOf(t *testing.T) {
 	// Under the switch stream+json is a stream by its Content-Type; an octet
 	// stream is a stream on the frame a recording made without the switch
 	// kept.
-	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct {
 		contentType string
 		framed      bool
@@ -120,20 +115,11 @@ func TestHTTPResp_MarshalYAML_TheProvenSwitchKeepsTheRuleWhole(t *testing.T) {
 	flux := map[string]string{"Content-Type": "application/stream+json"}
 	const fluxBody = "{\"n\":1}\r\n\r\n{\"n\":2}\r\n"
 
-	t.Setenv(provenswitch.Env, "")
-	if n := framesOf(octet, "hello world"); n != 1 {
-		t.Errorf("without the proven switch an octet stream is kept as %d frames; want 1, as before", n)
-	}
-	if n := framesOf(flux, fluxBody); n != 0 {
-		t.Errorf("without the proven switch application/stream+json is kept as %d frames; want whole, as before", n)
-	}
-
-	t.Setenv(provenswitch.Env, "1")
 	if n := framesOf(octet, "hello world"); n != 0 {
-		t.Errorf("under the proven switch an octet stream is kept as %d frames; want whole", n)
+		t.Errorf("an octet stream is kept as %d frames; want whole", n)
 	}
 	if n := framesOf(flux, fluxBody); n != 0 {
-		t.Errorf("under the proven switch application/stream+json is kept as %d frames; want whole, byte for byte", n)
+		t.Errorf("application/stream+json is kept as %d frames; want whole, byte for byte", n)
 	}
 }
 
@@ -179,7 +165,6 @@ func TestHTTPResp_YAML_AContentTypeSentTwice(t *testing.T) {
 // HEAD, its 204 or its 304 is recorded as any answer is). A text/plain or an
 // octet-stream answer is no stream, however it is sent.
 func TestIsHTTPStreamResponse(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	for _, c := range []struct {
 		method      string
 		status      int
@@ -199,7 +184,7 @@ func TestIsHTTPStreamResponse(t *testing.T) {
 		{http.MethodGet, 200, "text/plain", false},
 		{http.MethodGet, 200, "application/octet-stream", false},
 		{http.MethodGet, 200, "application/json", false},
-		{http.MethodGet, 200, "application/stream+json", false},
+		{http.MethodGet, 200, "application/stream+json", true},
 		{http.MethodGet, 200, "", false},
 	} {
 		resp := &http.Response{

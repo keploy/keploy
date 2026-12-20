@@ -84,14 +84,10 @@ func takeMocks(h *v2Harness, want int) []*models.Mock {
 // Under both switches, and both ways a mock is handed on (the session's
 // channel, and the sync-mock manager the proxy routes mocks through).
 func TestRecordV2_BehindAtTheStopRecordsEveryExchangeCapturedWhole(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	{
+		proven := true
 		for _, viaSyncMock := range []bool{false, true} {
 			t.Run(fmt.Sprintf("proven=%v, sync-mock=%v", proven, viaSyncMock), func(t *testing.T) {
-				if proven {
-					t.Setenv("KEPLOY_PROVEN", "1")
-				} else {
-					t.Setenv("KEPLOY_PROVEN", "")
-				}
 				const queries = 3
 				h := newV2Harness(t)
 				ctx, mgr := behindAtStop(t, h, queries, viaSyncMock)

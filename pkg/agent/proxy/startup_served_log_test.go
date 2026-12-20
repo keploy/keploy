@@ -21,7 +21,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -131,9 +130,9 @@ func sendHTTPThroughMockOutgoing(t *testing.T, logger *zap.Logger, db integratio
 }
 
 func TestStartupMockMatchedDebugLog_NonHTTPAndOncePerEpoch(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			core, logs := observer.New(zap.DebugLevel)
 			logger := zap.New(core)
 
@@ -631,7 +630,7 @@ func TestStartupWireLog_HTTP1_GzipCompressionAndWireIntegrity(t *testing.T) {
 	t.Cleanup(mm.Close)
 	mm.SeedStartupCutoff(tTest1)
 	mm.SetMocksWithWindow([]*models.Mock{gzipMock}, nil, models.BaseTime, tTest1.Add(time.Hour))
-	if provenswitch.On() {
+	if true {
 		mm.ServeExactPool("boot", []string{gzipMock.Name})
 	}
 
@@ -674,8 +673,6 @@ func TestStartupWireLog_HTTP1_GzipCompressionAndWireIntegrity(t *testing.T) {
 }
 
 func TestStartupWireLog_HTTP1_CorrelationRewrittenBody(t *testing.T) {
-	// Shape-detected correlations run with the proven switch off (see match_correlation_test.go).
-	t.Setenv(provenswitch.Env, "0")
 	core, logs := observer.New(zap.DebugLevel)
 	logger := zap.New(core)
 
@@ -684,6 +681,7 @@ func TestStartupWireLog_HTTP1_CorrelationRewrittenBody(t *testing.T) {
 	recUUID := "11111111-2222-4333-8444-555555555555"
 	liveUUID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 	pad := strings.Repeat("x", 1200)
+	recReqBody := fmt.Sprintf(`{"amount":10,"idempotencyKey":%q}`, recUUID)
 	recRespBody := fmt.Sprintf(`{"status":"ok","idempotencyKey":%q,"pad":%q}`, recUUID, pad)
 
 	corrMock := &models.Mock{
@@ -698,8 +696,12 @@ func TestStartupWireLog_HTTP1_CorrelationRewrittenBody(t *testing.T) {
 				ProtoMajor: 1,
 				ProtoMinor: 1,
 				URL:        "http://api.internal/v1/init",
-				Header:     map[string]string{"Host": "api.internal", "Content-Type": "application/json"},
-				Body:       fmt.Sprintf(`{"amount":10,"idempotencyKey":%q}`, recUUID),
+				Header: map[string]string{
+					"Host":           "api.internal",
+					"Content-Type":   "application/json",
+					"Content-Length": strconv.Itoa(len(recReqBody)),
+				},
+				Body: recReqBody,
 			},
 			HTTPResp: &models.HTTPResp{
 				StatusCode: 200,
@@ -711,12 +713,14 @@ func TestStartupWireLog_HTTP1_CorrelationRewrittenBody(t *testing.T) {
 				},
 				Body: recRespBody,
 			},
-			Correlations: []models.FieldCorrelation{{
-				RequestPath:   "body.idempotencyKey",
-				ResponsePaths: []string{"body.idempotencyKey"},
-				RecordedValue: recUUID,
-				ValueClass:    "uuid",
-			}},
+			Variables: models.MockVariables{
+				"idempotencyKey": {
+					Recorded: recUUID,
+					Bind:     "body.idempotencyKey",
+					Answer:   []string{"body.idempotencyKey"},
+					Echo:     true,
+				},
+			},
 		},
 	}
 	corrMock.DeriveLifetime()
@@ -725,6 +729,7 @@ func TestStartupWireLog_HTTP1_CorrelationRewrittenBody(t *testing.T) {
 	t.Cleanup(mm.Close)
 	mm.SeedStartupCutoff(tTest1)
 	mm.SetMocksWithWindow([]*models.Mock{corrMock}, nil, models.BaseTime, tTest1.Add(time.Hour))
+	mm.ServeExactPool("boot", []string{corrMock.Name})
 
 	reqBody := fmt.Sprintf(`{"amount":10,"idempotencyKey":%q}`, liveUUID)
 	rawReq := fmt.Sprintf("POST /v1/init HTTP/1.1\r\nHost: api.internal\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
@@ -797,7 +802,7 @@ func TestStartupWireLog_HTTP1_PartialWriteResetLogsCompleteFalse(t *testing.T) {
 			t.Cleanup(mm.Close)
 			mm.SeedStartupCutoff(tTest1)
 			mm.SetMocksWithWindow([]*models.Mock{m}, nil, models.BaseTime, tTest1.Add(time.Hour))
-			if provenswitch.On() {
+			if true {
 				mm.ServeExactPool("boot", []string{m.Name})
 			}
 
@@ -857,9 +862,9 @@ func TestStartupWireLog_HTTP1_PartialWriteResetLogsCompleteFalse(t *testing.T) {
 }
 
 func TestStartupWireLog_HTTP1_SmallBodyOmitsDigestAndOncePerEpochBothModes(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			core, logs := observer.New(zap.DebugLevel)
 			logger := zap.New(core)
 
@@ -1162,9 +1167,9 @@ func TestStartupWireLog_HTTP1_IncompleteDoesNotBurnEpochSlot(t *testing.T) {
 		return m
 	}
 
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 
 			t.Run("reset_then_good_retry_then_third_silent", func(t *testing.T) {
 				core, logs := observer.New(zap.DebugLevel)
@@ -1685,9 +1690,9 @@ func TestStartupServedLog_RetainStartupClearsBootPhase(t *testing.T) {
 }
 
 func TestStartupServeSummary_300MocksSingleInfoLineAndZeroClaimMap(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			core, logs := observer.New(zap.InfoLevel)
 			logger := zap.New(core)
 
@@ -1867,9 +1872,9 @@ func TestStartupServeSummary_300MocksSingleInfoLineAndZeroClaimMap(t *testing.T)
 }
 
 func TestStartupServeSummary_ZeroStartupCallsEmitsNoInfoLine(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			core, logs := observer.New(zap.InfoLevel)
 			logger := zap.New(core)
 
@@ -1909,10 +1914,10 @@ func TestStartupServeSummary_ZeroStartupCallsEmitsNoInfoLine(t *testing.T) {
 }
 
 func TestStartupServeSummary_RunEndsBeforeFirstTest(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		for _, endBy := range []string{"Close", "ResetForReplaySession", "SetGracefulShutdown", "StopProxyServer"} {
 			t.Run("proven="+proven+"/"+endBy, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
 				core, logs := observer.New(zap.InfoLevel)
 				logger := zap.New(core)
 
@@ -2004,9 +2009,9 @@ func TestStartupServeSummary_RunEndsBeforeFirstTest(t *testing.T) {
 }
 
 func TestStartupServeSummary_MultiSetRunAndMockTestScopedReplay(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("mock_test_scoped/proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			core, logs := observer.New(zap.InfoLevel)
 			logger := zap.New(core)
 
@@ -2084,7 +2089,6 @@ func TestStartupServeSummary_MultiSetRunAndMockTestScopedReplay(t *testing.T) {
 		})
 
 		t.Run("multi_set/proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			core, logs := observer.New(zap.InfoLevel)
 			logger := zap.New(core)
 
@@ -2172,9 +2176,9 @@ func TestStartupServeSummary_IncompleteWarnAtInfoAndCompleteStaysDebug(t *testin
 		rawReq = "GET /v1/cfg HTTP/1.1\r\nHost: cfg.internal\r\n\r\n"
 	)
 
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			core, logs := observer.New(zap.InfoLevel)
 			logger := zap.New(core)
 
@@ -2280,9 +2284,9 @@ func TestStartupServeSummary_CountsIdenticalBetweenInfoAndDebug(t *testing.T) {
 		rawReq = "GET /v1/ping HTTP/1.1\r\nHost: ping.internal\r\n\r\n"
 	)
 
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			run := func(lvl zap.AtomicLevel) (string, map[string]any, int, int) {
 				core, logs := observer.New(lvl.Level())
 				logger := zap.New(core)

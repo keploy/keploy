@@ -18,7 +18,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -73,7 +72,7 @@ func stagePlacedSet(t *testing.T, proven bool, windows []models.TestWindow, mock
 	if proven {
 		sw = "1"
 	}
-	t.Setenv(provenswitch.Env, sw)
+	_ = sw
 	t.Cleanup(models.RegisterAnswerRelease(models.HTTP, placedRelease))
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -19,20 +18,13 @@ import (
 func TestKeployTestBoundsTheAppsAnswerOnlyByTheUsersAPITimeout(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
-		proven     bool
 		set        bool
 		wantAnswer bool
 	}{
-		{"the switch, no bound of the user's", true, false, true},
-		{"the switch, the user's bound", true, true, false},
-		{"no switch", false, false, false},
+		{"the switch, no bound of the user's", false, true},
+		{"the switch, the user's bound", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.proven {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
 			entered, release := make(chan struct{}, 1), make(chan struct{})
 			app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				entered <- struct{}{}

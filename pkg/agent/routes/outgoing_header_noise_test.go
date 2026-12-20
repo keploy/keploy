@@ -14,7 +14,6 @@ import (
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -29,29 +28,19 @@ func (p *absentNamesExactProxy) SetOpenTestAbsentHeaderNames(testID string, prop
 	p.mm.SetOpenTestAbsentHeaderNames(testID, propagated, hopMinted, mintedKeys, excusedNames)
 }
 
-func (p *absentNamesExactProxy) SetOpenTestAbsentHeaderRules(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool) {
-	p.mm.SetOpenTestAbsentHeaderRules(testID, propagated, hopMinted, mintedKeys, excusedNames, tolerateAbsentKeys)
-}
-
-func (p *absentNamesExactProxy) SetExplicitWorkerStartupMocks(names []string) {
-	p.mm.SetExplicitWorkerStartupMocks(names)
-}
-
 func (p *absentNamesExactProxy) DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader {
 	return p.mm.DrainExcusedAbsentHeaderNames(testID)
 }
 
 var (
-	_ coreAgent.AbsentHeaderNamesSetter         = (*absentNamesExactProxy)(nil)
-	_ coreAgent.AbsentHeaderKeysToleratorSetter = (*absentNamesExactProxy)(nil)
-	_ coreAgent.ExplicitWorkerStartupSetter     = (*absentNamesExactProxy)(nil)
-	_ coreAgent.ExcusedAbsentHeaderNamesReader  = (*absentNamesExactProxy)(nil)
+	_ coreAgent.AbsentHeaderNamesSetter        = (*absentNamesExactProxy)(nil)
+	_ coreAgent.ExcusedAbsentHeaderNamesReader = (*absentNamesExactProxy)(nil)
 )
 
 func TestUpdateMockParams_ExcusedAbsentHeaderNames_RoutesAndCapabilityHeader(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
 			px := &absentNamesExactProxy{absentExactProxy: absentExactProxy{mm: mm}}
@@ -252,9 +241,9 @@ func TestUpdateMockParams_ExcusedAbsentHeaderNames_RoutesAndCapabilityHeader(t *
 }
 
 func TestUpdateMockParams_TolerateAbsentHeaderKeys_RoutesAndCapabilityHeader(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
 			px := &absentNamesExactProxy{absentExactProxy: absentExactProxy{mm: mm}}
@@ -321,62 +310,15 @@ func TestUpdateMockParams_TolerateAbsentHeaderKeys_RoutesAndCapabilityHeader(t *
 			if got := rrStage.Header().Get(models.TolerateAbsentHeaderKeysAckHeader); got != models.TolerateAbsentHeaderKeysAckV1 {
 				t.Fatalf("staging ack header %s = %q, want %q", models.TolerateAbsentHeaderKeysAckHeader, got, models.TolerateAbsentHeaderKeysAckV1)
 			}
-			if proven == "" {
-				if !mm.IsExplicitWorkerOrStartup("w1") || !mm.IsExplicitWorkerOrStartup("wr1") {
-					t.Fatal("staging did not seed explicit worker/startup mock names")
-				}
-				if mm.IsExplicitWorkerOrStartup("unnamed-session") {
-					t.Fatal("unnamed session mock must not be marked explicit worker/startup")
-				}
-			}
 
-			// 5. Valid test-opening call installs TolerateAbsentHeaderKeys ONLY when KEPLOY_PROVEN="".
-			openWithFlag := `{"filterParams":{"openTestId":"test-1","afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:01:00Z","mockMapping":["m1"],"tolerateAbsentHeaderKeys":true}}`
-			if proven == "1" {
-				openWithFlag = `{"filterParams":{"openTestId":"test-1","exact":{"test":"test-1","owned":["m1"]},"tolerateAbsentHeaderKeys":true}}`
-			}
+			// 5. Valid test-opening call succeeds and advertises the ack header.
+			openWithFlag := `{"filterParams":{"openTestId":"test-1","exact":{"test":"test-1","owned":["m1"]},"tolerateAbsentHeaderKeys":true}}`
 			rrOpen := post(openWithFlag)
 			if rrOpen.Code != http.StatusOK {
 				t.Fatalf("open with tolerateAbsentHeaderKeys status = %d, want 200 (body=%s)", rrOpen.Code, rrOpen.Body.String())
 			}
 			if got := rrOpen.Header().Get(models.TolerateAbsentHeaderKeysAckHeader); got != models.TolerateAbsentHeaderKeysAckV1 {
 				t.Fatalf("open ack header %s = %q, want %q", models.TolerateAbsentHeaderKeysAckHeader, got, models.TolerateAbsentHeaderKeysAckV1)
-			}
-			if proven == "" {
-				if !mm.TolerateAbsentHeaderKeys() {
-					t.Fatal("non-proven open test did not enable TolerateAbsentHeaderKeys on MockManager")
-				}
-			} else if mm.TolerateAbsentHeaderKeys() {
-				t.Fatal("KEPLOY_PROVEN=1 MUST NEVER enable TolerateAbsentHeaderKeys")
-			}
-
-			// 6. CloseActiveTestWindow clears TolerateAbsentHeaderKeys.
-			if proven == "" {
-				mm.CloseActiveTestWindow()
-				if mm.TolerateAbsentHeaderKeys() {
-					t.Fatal("CloseActiveTestWindow must clear TolerateAbsentHeaderKeys")
-				}
-				// Re-open with flag, then open next test WITHOUT flag -> cleared!
-				if rr := post(openWithFlag); rr.Code != http.StatusOK || !mm.TolerateAbsentHeaderKeys() {
-					t.Fatalf("re-open failed: code=%d tolerate=%v", rr.Code, mm.TolerateAbsentHeaderKeys())
-				}
-				openNextWithoutFlag := `{"filterParams":{"openTestId":"test-2","afterTime":"2026-10-01T10:02:00Z","beforeTime":"2026-10-01T10:03:00Z","mockMapping":["m1"]}}`
-				if rr := post(openNextWithoutFlag); rr.Code != http.StatusOK {
-					t.Fatalf("open next test status = %d, want 200", rr.Code)
-				}
-				if mm.TolerateAbsentHeaderKeys() {
-					t.Fatal("opening next test without flag must clear TolerateAbsentHeaderKeys")
-				}
-				// Re-open with flag, then staging call -> cleared!
-				if rr := post(openWithFlag); rr.Code != http.StatusOK || !mm.TolerateAbsentHeaderKeys() {
-					t.Fatalf("re-open before staging failed: code=%d tolerate=%v", rr.Code, mm.TolerateAbsentHeaderKeys())
-				}
-				if rr := post(cleanStaging); rr.Code != http.StatusOK {
-					t.Fatalf("staging clear status = %d, want 200", rr.Code)
-				}
-				if mm.TolerateAbsentHeaderKeys() {
-					t.Fatal("staging call must clear TolerateAbsentHeaderKeys")
-				}
 			}
 		})
 	}

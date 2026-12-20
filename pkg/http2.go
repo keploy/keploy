@@ -26,7 +26,6 @@ import (
 	"github.com/protocolbuffers/protoscope"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
@@ -941,24 +940,6 @@ func isGRPCConnectionLost(err error) bool {
 	return status.Code(err) == codes.Unavailable
 }
 
-// isGRPCNoAnswer reports whether err is a gRPC call that got no answer in time
-// or was cancelled. grpc-go turns the end of the call's context into
-// codes.DeadlineExceeded or codes.Canceled and keeps no cause, so the code is
-// all there is to know it by.
-func isGRPCNoAnswer(err error) bool {
-	switch status.Code(err) {
-	case codes.DeadlineExceeded, codes.Canceled:
-		return true
-	}
-	return false
-}
-
-// isGRPCCanceled reports whether err is a gRPC call cancelled under it, which
-// grpc-go reports as codes.Canceled with no cause (see isGRPCNoAnswer).
-func isGRPCCanceled(err error) bool {
-	return status.Code(err) == codes.Canceled
-}
-
 // isGRPCTimeout reports whether err is a gRPC call that exceeded its deadline.
 func isGRPCTimeout(err error) bool {
 	return status.Code(err) == codes.DeadlineExceeded
@@ -1173,11 +1154,10 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	defer answer.waiting()()
 	ctx = answer.bind(ctx)
 	answer.closeOnCut(conn)
-	if provenswitch.On() {
-		pings = newPingWatch(conn)
-		pings.answer = answer
-		dialed = pings
-	}
+	pings = newPingWatch(conn)
+	pings.answer = answer
+	dialed = pings
+
 	dialer := func(context.Context, string) (net.Conn, error) { return dialed, nil }
 
 	recvLimit := grpcRecvLimit(tc.GrpcResp)

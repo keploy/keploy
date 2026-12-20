@@ -2068,6 +2068,13 @@ func unaccounted(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, 
 					if fol.excusedSeen(e, ed, v, i, t, at, why, s.Leaf.Path) {
 						continue
 					}
+					srcText := s.Leaf.Value
+					if !recorded {
+						srcText = s.Live
+					}
+					if fol != nil && v.wordInsideAnotherID(srcText, t, recorded) {
+						continue
+					}
 					return why
 				}
 				if s.Undeclared && gluedIn(ed, t, recorded) {

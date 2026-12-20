@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // TestStrictNoiseLearnedFieldMissNamesFieldAndKind pins that when a recording
@@ -180,11 +179,10 @@ func TestStrictNoiseLearnedFieldMissNamesFieldAndKind(t *testing.T) {
 		name string
 		env  string
 	}{
-		{name: "proven_unset", env: ""},
 		{name: "proven_1", env: "1"},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, mode.env)
+			_ = mode.env
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
 					m := recorded("m-learned", "/search", jsonHdr, tc.rec)
@@ -245,11 +243,10 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 		name string
 		env  string
 	}{
-		{name: "proven_unset", env: ""},
 		{name: "proven_1", env: "1"},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, mode.env)
+			_ = mode.env
 
 			t.Run("same-type learned drift still matches", func(t *testing.T) {
 				for _, tc := range []struct {

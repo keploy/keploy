@@ -273,7 +273,6 @@ func TestAJWTsTimeClaimsLearnedByFormAreCheckedAtReplay(t *testing.T) {
 		{name: "times moved, a content type of another parameter", token: claimJWT(hs256Head, moved, liveSig), header: map[string]string{"Content-Type": "application/json; charset=utf-8"}, timeForm: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", "1")
 			rm := *m
 			body := notifyBody(c.token)
 			if c.body != "" {
@@ -447,7 +446,6 @@ func TestAJWTInAFormOrMultipartFieldIsCheckedByItsClaimTimes(t *testing.T) {
 				}
 				for _, c := range cases {
 					t.Run(c.name, func(t *testing.T) {
-						t.Setenv("KEPLOY_PROVEN", "1")
 						rm := *m
 						grant := jwtBearer
 						if c.grant != "" {
@@ -651,7 +649,6 @@ func TestAClockRuleBarredJSONFieldNamesItsRule(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", "1")
 			m, call := patTouch(recAt)
 			m.Spec.ReqBodyNoise = map[string][]string{"body.data.lastUsedAt": {}}
 			in := call(now, recAt)

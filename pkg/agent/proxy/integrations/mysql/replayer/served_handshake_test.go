@@ -189,7 +189,6 @@ func withPid(pid string) *mysql.HandshakeResponse41Packet {
 // MySQL connection opened anywhere earlier in a set refused every learned
 // value after it.
 func TestEveryMySQLHandshakeServeStatesTheViewItGave(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	const (
 		unstated = "where its adapter did not say what it gave the application there"
 		path     = "body.ref"
@@ -330,7 +329,6 @@ func recordedTLSLogin(t *testing.T, hr41 *mysql.HandshakeResponse41Packet) *mode
 // read after the upgrade could go unnoted, and a pid only the live client
 // sent there would be learned (a false green), or the view stated without it.
 func TestAMySQLHandshakeOverTLSStatesTheViewItGave(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	const (
 		unstated = "where its adapter did not say what it gave the application there"
 		path     = "body.ref"
@@ -383,24 +381,5 @@ func TestAMySQLHandshakeOverTLSStatesTheViewItGave(t *testing.T) {
 				t.Fatalf("%s read as recorded %v, with a view %v; want as recorded %v", served.Name, r.AsRecorded(), r.Live(), tc.asRecorded)
 			}
 		})
-	}
-}
-
-// With the proven switch off the connection phase states nothing, and serves
-// as it did: the recorded verdict, and the handshake read as a serve no
-// adapter stated (which no learn step reads with the switch off); over TLS
-// as well.
-func TestAMySQLHandshakeStatesNothingWithTheSwitchOff(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "0")
-	for _, overTLS := range []bool{false, true} {
-		served := recordedLogin(t, replayer.HandshakeMockForTest(), withPid("6801"))
-		hr41 := withPid("4242")
-		if overTLS {
-			served, hr41 = recordedTLSLogin(t, tlsClient("6801")), tlsClient("4242")
-		}
-		r := handshakeServedOver(t, learn.NewTracker(), []*models.Mock{served}, served, hr41, nil, overTLS)
-		if r.AsRecorded() || r.Live() {
-			t.Fatalf("%s (over TLS %v) read as recorded %v, with a view %v; want nothing stated with the switch off", served.Name, overTLS, r.AsRecorded(), r.Live())
-		}
 	}
 }

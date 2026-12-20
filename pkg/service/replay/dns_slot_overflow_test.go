@@ -6,13 +6,12 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func TestReplayReportCarriesDNSSlotOverflowNotice(t *testing.T) {
-	for _, proven := range []string{"0", "1"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			h := newPartialRunHarness(t, 1, 0)
 			h.replayer.config.Test.Mocking = true
 			dnsOverflow := models.CaptureLosses{{

@@ -23,7 +23,6 @@ import (
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/pathsafe"
 	"go.uber.org/zap"
@@ -678,10 +677,6 @@ func (ys *MockYaml) PersistLearned(ctx context.Context, testSetID string, mockSt
 // are compared. Without the switch what it adds decides, as before (noise
 // only merges, and only a new place changes it).
 func mergedOnto(mock *models.Mock, st models.MockState, binds models.MockVariables) ([]string, bool) {
-	if !provenswitch.On() {
-		a := mergeLearned(mock, st, binds)
-		return a, len(a) > 0
-	}
 	vars, noise := mock.Spec.Variables.Clone(), learn.MergeReqBodyNoise(nil, mock.Spec.ReqBodyNoise)
 	a := mergeLearned(mock, st, binds)
 	return a, len(a) > 0 || !reflect.DeepEqual(vars, mock.Spec.Variables.Clone()) ||
@@ -2329,19 +2324,16 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 		warnConnFailuresNotReplayed(logger, testSetID, connFailures)
 		warnUnmetRequirements(logger, testSetID, gobPath, deps.Unmet())
 		if want&poolPerTest != 0 {
-			if provenswitch.On() {
-				// Under the proven switch a test owns the mocks its mapping
-				// lists, whatever their recorded times say, so the per-test
-				// pool is read whole, as a yaml or json file's is, for the
-				// agent to serve by mapping. The window filter left out a mock
-				// whose response is stamped before its request (a recorder's
-				// bad stamp, not a bad answer) before the agent saw it: the
-				// test that owns it was judged for a recorded call it did not
-				// make, and its call to that dependency missed.
-				out.Filtered = r.perTest
-			} else {
-				out.Filtered = pkg.FilterTcsMocks(ctx, logger, r.perTest, afterTime, beforeTime, false)
-			}
+			// Under the proven switch a test owns the mocks its mapping
+			// lists, whatever their recorded times say, so the per-test
+			// pool is read whole, as a yaml or json file's is, for the
+			// agent to serve by mapping. The window filter left out a mock
+			// whose response is stamped before its request (a recorder's
+			// bad stamp, not a bad answer) before the agent saw it: the
+			// test that owns it was judged for a recorded call it did not
+			// make, and its call to that dependency missed.
+			out.Filtered = r.perTest
+
 		}
 		if err := r.separateSharedMocks(out.Filtered); err != nil {
 			return models.TestSetMocks{}, err

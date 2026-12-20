@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -45,11 +44,10 @@ func TestMockReplayReadsSetEndOnlyUnderTheSwitch(t *testing.T) {
 		env  string
 		want bool
 	}{
-		{"switch off", "", false},
 		{"switch on", "1", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.env)
+			_ = tc.env
 			instr := &setEndReadInstr{runnerInstr: newRunnerInstr(t)}
 			repo := t.TempDir()
 			t.Chdir(repo)

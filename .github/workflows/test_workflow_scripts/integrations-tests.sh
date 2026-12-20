@@ -7,8 +7,8 @@
 # breaks an integrations test passes both repos' CI, and is first seen when
 # integrations moves its pin or when a keploy release builds against
 # integrations main. This runs integrations' `go test ./...` with
-# go.keploy.io/server/v3 replaced by this tree, once with KEPLOY_PROVEN unset
-# and once with KEPLOY_PROVEN=1, and names every failing package and test.
+# go.keploy.io/server/v3 replaced by this tree (proven-by-default, single mode,
+# with KEPLOY_PROVEN unset), and names every failing package and test.
 #
 # Usage:
 #   integrations-tests.sh resolve INTEGRATIONS_DIR
@@ -50,12 +50,11 @@
 #
 # test
 #   Replaces go.keploy.io/server/v3 by KEPLOY_DIR in INTEGRATIONS_DIR's go.mod,
-#   tidies, and runs `go test -count=1 ./...` under each switch. Both switches
-#   run even when the first fails. Every failing package and test is named on
-#   stdout, as a GitHub error annotation, and in GITHUB_STEP_SUMMARY when it is
-#   set. INTEGRATIONS_DESC names the integrations ref in those lines. go runs
-#   with no GOFLAGS. Exit 0 only when both runs exit 0 and each ran a test in
-#   at least one package.
+#   tidies, and runs `go test -count=1 ./...` with KEPLOY_PROVEN unset. Every
+#   failing package and test is named on stdout, as a GitHub error annotation,
+#   and in GITHUB_STEP_SUMMARY when it is set. INTEGRATIONS_DESC names the
+#   integrations ref in those lines. go runs with no GOFLAGS. Exit 0 only when
+#   the run exits 0 and ran a test in at least one package.
 #
 # parsers
 #   Adds INTEGRATIONS_DIR's parsers to KEPLOY_DIR as setup-private-parsers adds
@@ -186,7 +185,7 @@ failures_of() {
 }
 
 run_tests() {
-  local keploy_dir integ_dir desc replaced mode rc failed=0 lines line ok_count flags
+  local keploy_dir integ_dir desc replaced rc failed=0 lines line ok_count flags
   keploy_dir="$(cd "$1" && pwd -P)" || die "no keploy tree at $1"
   integ_dir="$(cd "$2" && pwd -P)" || die "no keploy/integrations tree at $2"
   desc="${INTEGRATIONS_DESC:-keploy/integrations}"
@@ -221,24 +220,18 @@ run_tests() {
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     printf '### %s tests against this keploy tree\n\n' "$desc" >>"$GITHUB_STEP_SUMMARY"
   fi
-  for mode in "KEPLOY_PROVEN unset" "KEPLOY_PROVEN=1"; do
-    echo "::group::go test ./... in ${desc}, ${mode}"
-    if [ "$mode" = "KEPLOY_PROVEN=1" ]; then
-      if KEPLOY_PROVEN=1 go test -count=1 ./... 2>&1 | tee "$test_log"; then rc=0; else rc=$?; fi
-    else
-      if env -u KEPLOY_PROVEN go test -count=1 ./... 2>&1 | tee "$test_log"; then rc=0; else rc=$?; fi
+  echo "::group::go test ./... in ${desc}"
+  if env -u KEPLOY_PROVEN go test -count=1 ./... 2>&1 | tee "$test_log"; then rc=0; else rc=$?; fi
+  echo "::endgroup::"
+  lines="$(failures_of "$test_log")"
+  # A package whose tests ran, not one that ran none ("[no tests to run]").
+  ok_count="$(grep -E '^ok[[:space:]]' "$test_log" | grep -cvF '[no tests to run]' || true)"
+  if [ "$rc" -eq 0 ] && [ "$ok_count" -gt 0 ]; then
+    echo "PASS: ${desc}: ${ok_count} packages"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+      printf -- '- pass (%s packages)\n' "$ok_count" >>"$GITHUB_STEP_SUMMARY"
     fi
-    echo "::endgroup::"
-    lines="$(failures_of "$test_log")"
-    # A package whose tests ran, not one that ran none ("[no tests to run]").
-    ok_count="$(grep -E '^ok[[:space:]]' "$test_log" | grep -cvF '[no tests to run]' || true)"
-    if [ "$rc" -eq 0 ] && [ "$ok_count" -gt 0 ]; then
-      echo "PASS: ${desc}, ${mode}: ${ok_count} packages"
-      if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-        printf -- '- %s: pass (%s packages)\n' "$mode" "$ok_count" >>"$GITHUB_STEP_SUMMARY"
-      fi
-      continue
-    fi
+  else
     failed=1
     if [ "$rc" -eq 0 ]; then
       lines="go test ran no test in any package"
@@ -246,13 +239,13 @@ run_tests() {
       lines="go test exited ${rc} with no FAIL line; see its output in the group above"
     fi
     while IFS= read -r line; do
-      echo "FAIL: ${desc}, ${mode}: ${line}"
-      echo "::error title=keploy/integrations tests fail against this keploy tree (${mode})::${desc}: ${line}"
+      echo "FAIL: ${desc}: ${line}"
+      echo "::error title=keploy/integrations tests fail against this keploy tree::${desc}: ${line}"
       if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-        printf -- '- %s: FAIL %s\n' "$mode" "$line" >>"$GITHUB_STEP_SUMMARY"
+        printf -- '- FAIL %s\n' "$line" >>"$GITHUB_STEP_SUMMARY"
       fi
     done <<<"$lines"
-  done
+  fi
   if [ "$failed" -ne 0 ]; then
     echo "The tests named above are keploy/integrations' (${desc}), run with ${keploy_module} replaced by this keploy tree."
     echo "If the change is meant to, adapt integrations on a branch and name it in the PR body as 'Integration-Ref: <branch>'."

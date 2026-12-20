@@ -9,15 +9,43 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
-// learning reports whether this replay runs the learn step (design v14 §7.2,
-// row L; package matcher/learn): record's full round, which the record that
-// runs it marks in memory (config.Test.Learn), under the proven switch.
+// learning reports whether this replay runs the learn step (package
+// matcher/learn): record's full round, which the record that runs it marks
+// in memory (config.Test.Learn).
 func (r *Replayer) learning() bool {
-	return provenswitch.On() && r.config.Test.Learn
+	return r.config.Test.Learn
+}
+
+// learnPersistRefusal returns a non-empty refusal reason whenever a learn
+// round must NOT persist learned noise/variables/clocks onto recorded mocks
+// (unchecked hook, unjudged set, incomplete/unverified capture, or abnormal
+// set termination).
+func learnPersistRefusal(unchecked, notJudged, captureIncomplete, captureUnverified string, status models.TestSetStatus) string {
+	switch {
+	case unchecked != "":
+		return unchecked
+	case notJudged != "":
+		return notJudged
+	case captureIncomplete != "":
+		return captureIncomplete
+	case captureUnverified != "":
+		return captureUnverified
+	case status == models.TestSetStatusInternalErr:
+		return "test-set status is INTERNAL_ERR"
+	case status == models.TestSetStatusAppHalted:
+		return "test-set status is APP_HALTED"
+	case status == models.TestSetStatusUserAbort:
+		return "test-set status is USER_ABORT"
+	case status == models.TestSetStatusFaultUserApp:
+		return "test-set status is APP_FAULT"
+	case status == models.TestSetStatusFaultScript:
+		return "test-set status is SCRIPT_FAULT"
+	default:
+		return ""
+	}
 }
 
 // learningPool reports whether the learn step may pair the set's pool mocks

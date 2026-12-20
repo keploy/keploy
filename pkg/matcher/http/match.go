@@ -24,7 +24,6 @@ import (
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	matcherUtils "go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -304,8 +303,6 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	// all. Only a non-JSON body of the recorded kind, with the switch off and
 	// no --compare-all, is still not compared, as before.
 	expectedJSON := jsonValid234([]byte(tc.HTTPResp.Body))
-	kindDiffers := expectedJSON != (bodyType == models.JSON) || (tc.HTTPResp.Body == "") != (actualResponse.Body == "")
-	compareNonJSON := compareAll || provenswitch.On() || kindDiffers
 
 	var jsonComparisonResult matcherUtils.JSONComparisonResult
 	if undecodedBody {
@@ -336,19 +333,12 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		// Their sizes, never the bodies: they are the recorded and the
 		// app's answers.
 		logger.Debug("compared bodies", zap.Int("expected_bytes", len(cleanExp)), zap.Int("actual_bytes", len(cleanAct)))
-	} else {
-		// Skip the comparison of a non-JSON body of the recorded kind, with
-		// the switch off and no --compare-all (compareNonJSON above).
-		if !compareNonJSON && bodyType != models.JSON {
-			logger.Debug("Skipping body comparison for non-JSON response", zap.String("bodyType", string(bodyType)))
-			// Mark body as passing when compareAll is false and body is not JSON
-		} else if !skipBody {
-			bodyActuallyCompared = true
-			// A body that is a presigned URL is compared but for its
-			// signature and session token (matcher presigned.go).
-			if tc.HTTPResp.Body != actualResponse.Body && !matcherUtils.SamePresignedSigV4(tc.HTTPResp.Body, actualResponse.Body) {
-				pass = false
-			}
+	} else if !skipBody {
+		bodyActuallyCompared = true
+		// A body that is a presigned URL is compared but for its
+		// signature and session token (matcher presigned.go).
+		if tc.HTTPResp.Body != actualResponse.Body && !matcherUtils.SamePresignedSigV4(tc.HTTPResp.Body, actualResponse.Body) {
+			pass = false
 		}
 	}
 

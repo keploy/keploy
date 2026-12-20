@@ -19,7 +19,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -102,9 +101,9 @@ func serverFirstLoss(p *Proxy) models.CaptureLoss {
 // (CaptureLossServerFirst), which leaves its test not judged; the greeting
 // charges nothing. Without the switch nothing is counted.
 func TestAServerFirstProtocolIsRelayedFromItsGreeting(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			served := make(chan string, 8)
 			addr, conns, _ := acceptingServer(t, smtpServer(served))
 			core, logs := observer.New(zap.WarnLevel)
@@ -203,7 +202,6 @@ func callServerFirst(t *testing.T, p *Proxy, served <-chan string, quit bool) {
 // those free at 127.0.0.1 alone, and another socket may hold it at 127.0.0.3.
 // Where 127.0.0.3 is not an address (macOS) its row is skipped.
 func TestAServerFirstRelayServesEveryWayAConnectionGoes(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	served := make(chan string, 8)
 	addr, conns, clientFirst := servingOnOnePort(t, smtpServer(served), silentUntilAsked)
 	core, logs := observer.New(zap.DebugLevel)
@@ -425,27 +423,22 @@ func TestAClientFirstProtocolsServerPreambleIsNoServerFirstGreeting(t *testing.T
 func TestWhichGreetingIsServerFirstFollowsTheSwitch(t *testing.T) {
 	for _, c := range []struct {
 		greeting string
-		off, on  bool
+		want     bool
 	}{
-		{"220 mail.example ESMTP\r\n", true, true},
-		{"220-multi-line banner\r\n", true, true},
-		{"+OK POP3 ready\r\n", true, true},
-		{"* OK IMAP4rev1 ready\r\n", true, true},
-		{"INFO {\"server_id\":\"x\"}\r\n", true, true},
-		{"RFB 003.008\n", true, true},
-		{":irc.example NOTICE * :Looking up your hostname\r\n", false, true},
-		{"\xff\xfd\x18", false, true}, // a Telnet server's option negotiation
-		{string(h2Settings), false, false},
-		{"HTTP/1.1 408 Request Timeout\r\n", false, false},
-		{"SSH-2.0-OpenSSH_9.6\r\n", false, false},
+		{"220 mail.example ESMTP\r\n", true},
+		{"220-multi-line banner\r\n", true},
+		{"+OK POP3 ready\r\n", true},
+		{"* OK IMAP4rev1 ready\r\n", true},
+		{"INFO {\"server_id\":\"x\"}\r\n", true},
+		{"RFB 003.008\n", true},
+		{":irc.example NOTICE * :Looking up your hostname\r\n", true},
+		{"\xff\xfd\x18", true}, // a Telnet server's option negotiation
+		{string(h2Settings), false},
+		{"HTTP/1.1 408 Request Timeout\r\n", false},
+		{"SSH-2.0-OpenSSH_9.6\r\n", false},
 	} {
-		t.Setenv(provenswitch.Env, "")
-		if got := serverFirstGreeting([]byte(c.greeting)); got != c.off {
-			t.Errorf("switch off: %q server-first %v, want %v", c.greeting, got, c.off)
-		}
-		t.Setenv(provenswitch.Env, "1")
-		if got := serverFirstGreeting([]byte(c.greeting)); got != c.on {
-			t.Errorf("switch on: %q server-first %v, want %v", c.greeting, got, c.on)
+		if got := serverFirstGreeting([]byte(c.greeting)); got != c.want {
+			t.Errorf("%q server-first %v, want %v", c.greeting, got, c.want)
 		}
 	}
 }
@@ -459,7 +452,7 @@ func TestWhichGreetingIsServerFirstFollowsTheSwitch(t *testing.T) {
 func TestARefusalAtAcceptIsRelayedAndTeachesThePortNothing(t *testing.T) {
 	refuse := make(chan bool, 4)
 	addr, _, _ := acceptingServer(t, func(c net.Conn) {
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		if <-refuse {
 			_, _ = io.WriteString(c, "-ERR [SYS/TEMP] too busy\r\n")
 			// What the client says anyway, read before the close.
@@ -471,7 +464,6 @@ func TestARefusalAtAcceptIsRelayedAndTeachesThePortNothing(t *testing.T) {
 	port := uint32(mustPort(t, addr))
 
 	t.Run("switch on", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		core, logs := observer.New(zap.WarnLevel)
 		p := recordingProxy(t, addr, zap.New(core))
 		refuse <- true
@@ -511,21 +503,6 @@ func TestARefusalAtAcceptIsRelayedAndTeachesThePortNothing(t *testing.T) {
 		refuse <- false
 		callServerFirst(t, p, nil, false)
 	})
-
-	t.Run("switch off", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		p := testProxy(t)
-		refuse <- true
-		_, srcConn := clientPair(t)
-		probe, err := p.probeMysql(context.Background(), srcConn, addr, nil, port, models.MODE_RECORD, models.OutgoingOptions{}, zap.NewNop())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer probe.Predialed.CloseIfUnused()
-		if probe.Reason != "greeting-not-mysql" || !p.mysqlPorts.IsKnownNotMysql(port) {
-			t.Fatalf("reason %q, learned %v; want greeting-not-mysql and the port learned, as on main", probe.Reason, p.mysqlPorts.IsKnownNotMysql(port))
-		}
-	})
 }
 
 // An h2c (or gRPC) destination writes its SETTINGS at accept, before its
@@ -534,66 +511,61 @@ func TestARefusalAtAcceptIsRelayedAndTeachesThePortNothing(t *testing.T) {
 // relayed as a server-first protocol, never said, never counted, and the
 // port is learned not to be MySQL.
 func TestAnH2cServersSettingsAtAcceptIsDispatchedAsBefore(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			wrote := make(chan struct{}, 4)
-			addr, _, _ := acceptingServer(t, func(c net.Conn) {
-				defer c.Close()
-				if _, err := c.Write(h2Settings); err != nil {
-					return
-				}
-				wrote <- struct{}{}
-				_, _ = io.Copy(io.Discard, c)
-			})
-			p := testProxy(t)
-			_, srcConn := clientPair(t)
-			port := uint32(mustPort(t, addr))
-			probe, err := p.probeMysql(context.Background(), srcConn, addr, nil, port, models.MODE_RECORD, models.OutgoingOptions{}, zap.NewNop())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer probe.Predialed.CloseIfUnused()
-			if probe.Reason != "greeting-not-mysql" || !p.mysqlPorts.IsKnownNotMysql(port) {
-				t.Fatalf("reason %q, known not MySQL %v; want greeting-not-mysql and the port learned, as before", probe.Reason, p.mysqlPorts.IsKnownNotMysql(port))
-			}
-			<-wrote
+	wrote := make(chan struct{}, 4)
+	addr, _, _ := acceptingServer(t, func(c net.Conn) {
+		defer func() { _ = c.Close() }()
+		if _, err := c.Write(h2Settings); err != nil {
+			return
+		}
+		wrote <- struct{}{}
+		_, _ = io.Copy(io.Discard, c)
+	})
+	p := testProxy(t)
+	_, srcConn := clientPair(t)
+	port := uint32(mustPort(t, addr))
+	probe, err := p.probeMysql(context.Background(), srcConn, addr, nil, port, models.MODE_RECORD, models.OutgoingOptions{}, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Predialed.CloseIfUnused()
+	if probe.Reason != "greeting-not-mysql" || !p.mysqlPorts.IsKnownNotMysql(port) {
+		t.Fatalf("reason %q, known not MySQL %v; want greeting-not-mysql and the port learned, as before", probe.Reason, p.mysqlPorts.IsKnownNotMysql(port))
+	}
+	<-wrote
 
-			// Through handleConnection, the SETTINGS first: the held
-			// connection has them before the probe looks, and the client
-			// speaks only once the probe has decided (the port learned).
-			core, logs := observer.New(zap.WarnLevel)
-			rp := recordingProxy(t, addr, zap.New(core))
-			app, src := acceptedConn(t)
-			predialedTo(t, rp, src, addr)
-			awaitEvent(t, wrote, "the destination's SETTINGS on the held connection")
-			done := make(chan error, 1)
-			go func() { done <- rp.handleConnection(context.Background(), src) }()
-			decided := make(chan struct{})
-			go func() {
-				defer close(decided)
-				for !rp.mysqlPorts.IsKnownNotMysql(port) {
-					time.Sleep(time.Millisecond)
-				}
-			}()
-			awaitEvent(t, decided, "the probe deciding on the SETTINGS")
-			_ = app.SetDeadline(time.Now().Add(10 * time.Second))
-			if _, err := io.WriteString(app, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"); err != nil {
-				t.Fatal(err)
-			}
-			got := make([]byte, len(h2Settings))
-			if _, err := io.ReadFull(app, got); err != nil || string(got) != string(h2Settings) {
-				t.Fatalf("the application got %x, %v; want the server's SETTINGS", got, err)
-			}
-			_ = app.Close()
-			awaitEvent(t, done, "the handling ending")
-			if n := len(logs.FilterMessageSnippet(notRecorded).All()); n != 0 {
-				t.Fatalf("an h2c destination was said to be a server-first protocol %d time(s)", n)
-			}
-			if c := serverFirstLoss(rp); c.Count != 0 {
-				t.Fatalf("an h2c destination counted as a server-first loss: %+v", c)
-			}
-		})
+	// Through handleConnection, the SETTINGS first: the held
+	// connection has them before the probe looks, and the client
+	// speaks only once the probe has decided (the port learned).
+	core, logs := observer.New(zap.WarnLevel)
+	rp := recordingProxy(t, addr, zap.New(core))
+	app, src := acceptedConn(t)
+	predialedTo(t, rp, src, addr)
+	awaitEvent(t, wrote, "the destination's SETTINGS on the held connection")
+	done := make(chan error, 1)
+	go func() { done <- rp.handleConnection(context.Background(), src) }()
+	decided := make(chan struct{})
+	go func() {
+		defer close(decided)
+		for !rp.mysqlPorts.IsKnownNotMysql(port) {
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	awaitEvent(t, decided, "the probe deciding on the SETTINGS")
+	_ = app.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.WriteString(app, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(h2Settings))
+	if _, err := io.ReadFull(app, got); err != nil || string(got) != string(h2Settings) {
+		t.Fatalf("the application got %x, %v; want the server's SETTINGS", got, err)
+	}
+	_ = app.Close()
+	_ = awaitEvent(t, done, "the handling ending")
+	if n := len(logs.FilterMessageSnippet(notRecorded).All()); n != 0 {
+		t.Fatalf("an h2c destination was said to be a server-first protocol %d time(s)", n)
+	}
+	if c := serverFirstLoss(rp); c.Count != 0 {
+		t.Fatalf("an h2c destination counted as a server-first loss: %+v", c)
 	}
 }
 
@@ -607,9 +579,9 @@ func TestAnH2cServersSettingsAtAcceptIsDispatchedAsBefore(t *testing.T) {
 // of the same server-first destination does too), so the mark stays, and
 // each connection is decided by its own probe.
 func TestAMarkedDestinationThatIsAnotherServiceNowIsDispatchedAsOnMain(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
+	{
+		proven := "1"
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
 			// On Linux the destination's port is held for the test's life
 			// (testnet.SharedPort), so the test can listen there again.
 			addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(testnet.SharedPort(t)))
@@ -700,128 +672,123 @@ func TestASaidOnceForgetsItsOldestDestinationOnly(t *testing.T) {
 // that speaks before the greeting. After each, its next 220 connection is
 // relayed, with the switch off and on.
 func TestAMarkedDestinationKeepsItsMarkWithoutEvidence(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			var busy atomic.Bool
-			served := make(chan string, 8)
-			// On Linux the destination's port is held for the test's life
-			// (testnet.SharedPort), so it refuses the dial while nothing
-			// listens there, and the test can listen there again.
-			addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(testnet.SharedPort(t)))
-			listen := func() (net.Listener, <-chan struct{}) {
-				ln := testnet.ListenShared(t, "tcp4", addr)
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					for {
-						c, err := ln.Accept()
-						if err != nil {
-							return
-						}
-						if busy.Load() {
-							go func() {
-								_, _ = io.WriteString(c, "421 busy, try later\r\n")
-								_ = c.Close()
-							}()
-							continue
-						}
-						go smtpServer(served)(c)
-					}
-				}()
-				return ln, done
-			}
-			ln, stopped := listen()
-			core, logs := observer.New(zap.DebugLevel)
-			p := recordingProxy(t, addr, zap.New(core))
-			// decided waits for the probe's next verdict: a client that
-			// waits to be greeted speaks only after it.
-			decided := func(before int) {
-				t.Helper()
-				ch := make(chan struct{})
-				go func() {
-					defer close(ch)
-					for logs.FilterMessage("mysql probe result").Len() <= before {
-						time.Sleep(time.Millisecond)
-					}
-				}()
-				awaitEvent(t, ch, "the probe's verdict")
-			}
-			callServerFirst(t, p, served, false)
-			mustBeMarked := func(after string) {
-				t.Helper()
-				if !p.serverFirstDests.has(addr) {
-					t.Fatalf("the mark went after %s", after)
+	var busy atomic.Bool
+	served := make(chan string, 8)
+	// On Linux the destination's port is held for the test's life
+	// (testnet.SharedPort), so it refuses the dial while nothing
+	// listens there, and the test can listen there again.
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(testnet.SharedPort(t)))
+	listen := func() (net.Listener, <-chan struct{}) {
+		ln := testnet.ListenShared(t, "tcp4", addr)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
 				}
+				if busy.Load() {
+					go func() {
+						_, _ = io.WriteString(c, "421 busy, try later\r\n")
+						_ = c.Close()
+					}()
+					continue
+				}
+				go smtpServer(served)(c)
 			}
-			mustBeMarked("the first call")
-
-			// The application connects and closes before speaking. Close app
-			// before launching handleConnection so its FIN is already on src
-			// and the proxy cannot race to write the server's 220 greeting
-			// into app's unread receive buffer (which would turn app.Close
-			// into a TCP RST).
-			app, src := acceptedConn(t)
-			done := make(chan error, 1)
-			_ = app.Close()
-			go func() { done <- p.handleConnection(context.Background(), src) }()
-			awaitEvent(t, done, "the handling of a connection closed at once")
-			mustBeMarked("a connection the application closed at once")
-
-			// A 421, and the destination closes: the client, waiting to be
-			// greeted, speaks only once the probe has decided on the 421.
-			busy.Store(true)
-			before := logs.FilterMessage("mysql probe result").Len()
-			app, src = acceptedConn(t)
-			go func() { done <- p.handleConnection(context.Background(), src) }()
-			decided(before)
-			_ = app.SetDeadline(time.Now().Add(10 * time.Second))
-			_, _ = io.WriteString(app, "QUIT\r\n")
-			_, _ = io.ReadAll(app)
-			_ = app.Close()
-			awaitEvent(t, done, "the handling of a 421")
-			mustBeMarked("a 421")
-			busy.Store(false)
-
-			// An eager client, speaking before the greeting. Read both the
-			// server's 220 greeting and its 250 answer to EHLO before closing
-			// app: closing with unread bytes in the receive buffer triggers a
-			// TCP RST instead of a FIN, leaving the passthrough relay waiting
-			// on its idle drain window for the silent server side.
-			app, src = acceptedConn(t)
-			if _, err := io.WriteString(app, "EHLO eager\r\n"); err != nil {
-				t.Fatal(err)
-			}
-			go func() { done <- p.handleConnection(context.Background(), src) }()
-			_ = app.SetDeadline(time.Now().Add(10 * time.Second))
-			r := bufio.NewReader(app)
-			if greeting, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(greeting, "220 ") {
-				t.Fatalf("the eager client got %q, %v; want the server's greeting", greeting, err)
-			}
-			if answer, err := r.ReadString('\n'); err != nil || answer != "250 ok EHLO eager\r\n" {
-				t.Fatalf("the eager client got %q, %v; want the server's answer to EHLO eager", answer, err)
-			}
-			_ = app.Close()
-			awaitEvent(t, done, "the handling of an eager client")
-			if got := awaitEvent(t, served, "the eager EHLO reaching the destination"); got != "EHLO eager" {
-				t.Fatalf("the destination got %q; want the eager client's EHLO, dispatched to it", got)
-			}
-			mustBeMarked("a client that spoke first")
-
-			// The destination cannot be dialled for a while.
-			_ = ln.Close()
-			<-stopped
-			app, src = acceptedConn(t)
-			go func() { done <- p.handleConnection(context.Background(), src) }()
-			awaitEvent(t, done, "the handling of a connection that cannot be dialled")
-			_ = app.Close()
-			mustBeMarked("a failed dial")
-
-			listen()
-			callServerFirst(t, p, served, false)
-			mustBeMarked("the destination greeting again")
-		})
+		}()
+		return ln, done
 	}
+	ln, stopped := listen()
+	core, logs := observer.New(zap.DebugLevel)
+	p := recordingProxy(t, addr, zap.New(core))
+	// decided waits for the probe's next verdict: a client that
+	// waits to be greeted speaks only after it.
+	decided := func(before int) {
+		t.Helper()
+		ch := make(chan struct{})
+		go func() {
+			defer close(ch)
+			for logs.FilterMessage("mysql probe result").Len() <= before {
+				time.Sleep(time.Millisecond)
+			}
+		}()
+		awaitEvent(t, ch, "the probe's verdict")
+	}
+	callServerFirst(t, p, served, false)
+	mustBeMarked := func(after string) {
+		t.Helper()
+		if !p.serverFirstDests.has(addr) {
+			t.Fatalf("the mark went after %s", after)
+		}
+	}
+	mustBeMarked("the first call")
+
+	// The application connects and closes before speaking. Close app
+	// before launching handleConnection so its FIN is already on src
+	// and the proxy cannot race to write the server's 220 greeting
+	// into app's unread receive buffer (which would turn app.Close
+	// into a TCP RST).
+	app, src := acceptedConn(t)
+	done := make(chan error, 1)
+	_ = app.Close()
+	go func() { done <- p.handleConnection(context.Background(), src) }()
+	_ = awaitEvent(t, done, "the handling of a connection closed at once")
+	mustBeMarked("a connection the application closed at once")
+
+	// A 421, and the destination closes: the client, waiting to be
+	// greeted, speaks only once the probe has decided on the 421.
+	busy.Store(true)
+	before := logs.FilterMessage("mysql probe result").Len()
+	app, src = acceptedConn(t)
+	go func() { done <- p.handleConnection(context.Background(), src) }()
+	decided(before)
+	_ = app.SetDeadline(time.Now().Add(10 * time.Second))
+	_, _ = io.WriteString(app, "QUIT\r\n")
+	_, _ = io.ReadAll(app)
+	_ = app.Close()
+	_ = awaitEvent(t, done, "the handling of a 421")
+	mustBeMarked("a 421")
+	busy.Store(false)
+
+	// An eager client, speaking before the greeting. Read both the
+	// server's 220 greeting and its 250 answer to EHLO before closing
+	// app: closing with unread bytes in the receive buffer triggers a
+	// TCP RST instead of a FIN, leaving the passthrough relay waiting
+	// on its idle drain window for the silent server side.
+	app, src = acceptedConn(t)
+	if _, err := io.WriteString(app, "EHLO eager\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	go func() { done <- p.handleConnection(context.Background(), src) }()
+	_ = app.SetDeadline(time.Now().Add(10 * time.Second))
+	r := bufio.NewReader(app)
+	if greeting, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(greeting, "220 ") {
+		t.Fatalf("the eager client got %q, %v; want the server's greeting", greeting, err)
+	}
+	if answer, err := r.ReadString('\n'); err != nil || answer != "250 ok EHLO eager\r\n" {
+		t.Fatalf("the eager client got %q, %v; want the server's answer to EHLO eager", answer, err)
+	}
+	_ = app.Close()
+	_ = awaitEvent(t, done, "the handling of an eager client")
+	if got := awaitEvent(t, served, "the eager EHLO reaching the destination"); got != "EHLO eager" {
+		t.Fatalf("the destination got %q; want the eager client's EHLO, dispatched to it", got)
+	}
+	mustBeMarked("a client that spoke first")
+
+	// The destination cannot be dialled for a while.
+	_ = ln.Close()
+	<-stopped
+	app, src = acceptedConn(t)
+	go func() { done <- p.handleConnection(context.Background(), src) }()
+	_ = awaitEvent(t, done, "the handling of a connection that cannot be dialled")
+	_ = app.Close()
+	mustBeMarked("a failed dial")
+
+	listen()
+	callServerFirst(t, p, served, false)
+	mustBeMarked("the destination greeting again")
 }
 
 // A destination seen again is the last to be forgotten.

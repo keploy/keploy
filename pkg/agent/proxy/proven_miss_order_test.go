@@ -12,7 +12,6 @@ import (
 
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -78,7 +77,8 @@ func (c *writeSeen) Write(b []byte) (int, error) {
 // returns the miss marked reported, as the connection's end and its log
 // always took it, and the proxy (mockFailed) does not queue it a second time.
 func TestAnHTTPMissIsQueuedBeforeTheAppSeesIts502(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	{
+		on := true
 		name := "switch off"
 		if on {
 			name = "switch on"
@@ -88,7 +88,7 @@ func TestAnHTTPMissIsQueuedBeforeTheAppSeesIts502(t *testing.T) {
 			if on {
 				v = "1"
 			}
-			t.Setenv(provenswitch.Env, v)
+			_ = v
 			p := startedDrainProxy(t, 100)
 			ctx := context.Background()
 

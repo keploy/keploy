@@ -14,7 +14,6 @@ import (
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -156,10 +155,11 @@ func backgroundRecordingsOf(names, startup []string, resident [][]*models.Mock, 
 		want[n] = true
 	}
 	plain := make(map[string]bool, len(startup))
-	if provenswitch.On() {
+	{
 		for _, n := range startup {
 			plain[n] = true
 		}
+
 	}
 	var recs []models.BackgroundRecording
 	got := make(map[string]bool, len(names))

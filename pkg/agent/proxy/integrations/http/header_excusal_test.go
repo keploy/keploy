@@ -140,7 +140,8 @@ func TestHTTP_WinningMockHeaderExcusalTrail_BothModes(t *testing.T) {
 		{Key: "ROUTING_CELL", Recorded: "cell-prod", Replayed: "cell-replay", Kind: models.EnvRewriteKindEnv},
 	}
 
-	for _, proven := range []bool{false, true} {
+	{
+		proven := true
 		mode := "proven_off"
 		if proven {
 			mode = "proven_on"
@@ -355,7 +356,8 @@ func TestStrictHeaderDiffs_ReplayOnlyAndGuardedPatterns(t *testing.T) {
 // explicit keploy.yml headerPats regex guard is NEVER overridden by absentOK
 // (agent_headers) when the live header is absent, in both KEPLOY_PROVEN modes.
 func TestStrictHeaderDiffs_GuardedPatternBlocksAbsentOKInBothModes(t *testing.T) {
-	for _, proven := range []bool{false, true} {
+	{
+		proven := true
 		mode := "proven_off"
 		if proven {
 			mode = "proven_on"

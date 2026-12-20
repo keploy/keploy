@@ -29,7 +29,7 @@
 #   C0  the cluster is IPv6-only: a Pod has one IP, IPv6, and inside one no
 #       up interface has an IPv4 address; the Services are IPv6 only;
 #   A0  the recording agent starts (its hooks load) in such a Pod;
-#   A1  it runs with the driver's proven switch (KEPLOY_PROVEN, below);
+#   A1  the recording agent is healthy and running in exact-match mode;
 #   R1  each /greet the driver sends the application over IPv6 gets the
 #       dependency's answer;
 #   R2  the agent records a test case for each, and a mock of the
@@ -37,7 +37,7 @@
 #       agent's proxy, over the IPv6 redirect, and was captured;
 #   P0  with the dependency and its Service deleted, a replaying agent (in a
 #       new Pod of the application) starts;
-#   P1  it runs with the driver's proven switch;
+#   P1  the replaying agent is healthy and running in exact-match mode;
 #   P2  every recorded test case, sent to the application again, gets the
 #       recorded answer: its call to the dependency was answered from the
 #       mocks, its name too (no Service is left to answer it).
@@ -53,20 +53,14 @@
 # existing network as it is, and one an IPv4 cluster made earlier on the same
 # daemon may have no IPv6.
 #
-# THE PROVEN SWITCH. With KEPLOY_PROVEN=1 the run is under the proven
-# model's staging switch, as keploy runs it: the agents get --proven (and
-# --exact-view-verify with KEPLOY_EXACT_VIEW_VERIFY=1, as
-# provenswitch.AgentArgs passes them), and the driver, keploy's client,
-# both variables. The proven model tracks each connection between the
-# application and the agent's proxy, and on an IPv6-only Pod every one is
-# native IPv6 (on an IPv4 one each is IPv4), so CI runs this script with the
-# switch unset and with it on.
+# Exact-view verify mode: with KEPLOY_EXACT_VIEW_VERIFY=1 the agents get
+# --exact-view-verify (as proxy.ExactViewVerifyAgentArgs passes it). Exact
+# serving tracks each connection between the application and the agent's proxy,
+# and on an IPv6-only Pod every one is native IPv6 (on an IPv4 one each is IPv4).
 #
 # Env:
 #   KEPLOY_IMAGE (ghcr.io/keploy/keploy:v3-dev)  the agent image under test
-#   KEPLOY_PROVEN (unset)  1: the proven switch on; unset, empty or 0: off
-#   KEPLOY_EXACT_VIEW_VERIFY (unset)  1: under the switch, the agents' exact
-#                 view verify mode
+#   KEPLOY_EXACT_VIEW_VERIFY (unset)  1: the agents' exact view verify mode
 #   CLUSTER_NAME (keploy-ipv6only)  KEEP_CLUSTER (0)  KIND_NODE_IMAGE
 #   HARNESS_BIN   a prebuilt linux harness (else built here with go)
 #   ARTIFACTS     where the Pods' logs are kept (default: ./artifacts here)
@@ -89,16 +83,8 @@ N_CALLS="${N_CALLS:-3}"
 AGENT_WAIT="${AGENT_WAIT:-180}"
 DEBUG_ARG=""
 [ "${AGENT_DEBUG:-0}" != 1 ] || DEBUG_ARG=', "--debug"'
-case "${KEPLOY_PROVEN:-}" in
-  "" | 0) PROVEN=off ;;
-  1) PROVEN=on ;;
-  *) echo "FATAL: KEPLOY_PROVEN=$KEPLOY_PROVEN: set it to 1, or leave it unset" >&2; exit 1 ;;
-esac
 PROVEN_ARGS=""
-if [ "$PROVEN" = on ]; then
-  PROVEN_ARGS=', "--proven"'
-  [ "${KEPLOY_EXACT_VIEW_VERIFY:-}" != 1 ] || PROVEN_ARGS+=', "--exact-view-verify"'
-fi
+[ "${KEPLOY_EXACT_VIEW_VERIFY:-}" != 1 ] || PROVEN_ARGS=', "--exact-view-verify"'
 ARTIFACTS="${ARTIFACTS:-$SCRIPT_DIR/artifacts}"
 HARNESS_IMAGE=keploy-e2e-ipv6only-harness:local
 NS=v6
@@ -156,7 +142,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-say "agent image $AGENT_IMAGE; proven switch $PROVEN${PROVEN_ARGS:+ (agent args${PROVEN_ARGS#,})}"
+say "agent image $AGENT_IMAGE${PROVEN_ARGS:+ (agent args${PROVEN_ARGS#,})}"
 
 # ---- 1. the harness image ----------------------------------------------------
 mkdir -p "$WORK/img"
@@ -288,7 +274,6 @@ spec:
       env:
         - name: KEPLOY_AGENT_TOKEN
           valueFrom: {secretKeyRef: {name: agent-token, key: token}}
-        - {name: KEPLOY_PROVEN, value: "${KEPLOY_PROVEN:-}"}
         - {name: KEPLOY_EXACT_VIEW_VERIFY, value: "${KEPLOY_EXACT_VIEW_VERIFY:-}"}
       volumeMounts: [{name: work, mountPath: /work}]
   volumes: [{name: work, emptyDir: {}}]
@@ -353,10 +338,10 @@ rc=0
 $K -n "$NS" exec driver -- /harness record "$(agent_ip app-record)" "$APP_URL" "$N_CALLS" /work/rec.gob \
   > "$ARTIFACTS/record.txt" 2>&1 || rc=$?
 cat "$ARTIFACTS/record.txt"
-if grep -qx "proven $PROVEN" "$ARTIFACTS/record.txt"; then
-  pass "A1: the recording agent runs with the driver's proven switch ($PROVEN)"
+if grep -qx "proven on" "$ARTIFACTS/record.txt"; then
+  pass "A1: the recording agent is healthy and running in exact-match mode"
 else
-  fail "A1: the recording agent does not run with the driver's proven switch ($PROVEN)"
+  fail "A1: the recording agent did not report exact-match mode (expected 'proven on')"
 fi
 calls=0 tests=0 mocks=0
 for ((i = 1; i <= N_CALLS; i++)); do
@@ -396,10 +381,10 @@ rc=0
 $K -n "$NS" exec driver -- /harness replay "$(agent_ip app-replay)" "$APP_URL" /work/rec.gob \
   > "$ARTIFACTS/replay.txt" 2>&1 || rc=$?
 cat "$ARTIFACTS/replay.txt"
-if grep -qx "proven $PROVEN" "$ARTIFACTS/replay.txt"; then
-  pass "P1: the replaying agent runs with the driver's proven switch ($PROVEN)"
+if grep -qx "proven on" "$ARTIFACTS/replay.txt"; then
+  pass "P1: the replaying agent is healthy and running in exact-match mode"
 else
-  fail "P1: the replaying agent does not run with the driver's proven switch ($PROVEN)"
+  fail "P1: the replaying agent did not report exact-match mode (expected 'proven on')"
 fi
 passed=0
 for ((i = 1; i <= N_CALLS; i++)); do

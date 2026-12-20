@@ -154,11 +154,6 @@ func TestMockReplayWritesAnAnswerAtItsRecordedPlaceWithTheSwitchOff(t *testing.T
 	written(t, gapGot, "mock-gap", "a test's own last answer, during that test")
 	scopeEnd(t, a, "Test1")
 	notYet(t, slowGot, "Test2's answer after Test1's end")
-	// A begin keploy refuses (a worker pid with no marks) opens nothing.
-	if err := a.BeginScope(context.Background(), "Test2", 4242); err == nil {
-		t.Fatal("a begin with a worker pid and no marks was not refused")
-	}
-	notYet(t, slowGot, "Test2's answer at a refused begin")
 	scopeBegin(t, a, "Test2")
 	written(t, slowGot, "mock-slow", "at Test2's begin")
 

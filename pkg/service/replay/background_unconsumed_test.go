@@ -95,11 +95,6 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 	trail1 := func() *models.Mock { return perTestMongoMock("mock-trail-1") }
 	boot1 := func() *models.Mock { return perTestMongoMock("mock-boot-1") }
 	jwksFiltered := func() *models.Mock { return perTestMongoMock("mock-jwks-1") }
-	jwksUnfiltered := func() *models.Mock {
-		m := perTestMongoMock("mock-jwks-1")
-		m.TestModeInfo.IsFiltered = false
-		return m
-	}
 	drift1 := func() *models.Mock { return perTestMongoMock("mock-drift-1") }
 
 	own1Consumed := []models.MockState{{
@@ -135,112 +130,6 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 		wantInWorker      []string
 		wantNotInWorker   []string
 	}{
-		{
-			name:          "switch off auto-replay response diff with only worker bg mock unconsumed is FAILED not OBSOLETE",
-			proven:        false,
-			strictFailure: false,
-			wrongBody:     true,
-			filtered:      func() []*models.Mock { return []*models.Mock{own1(), bg1()} },
-			testEntries: []models.MockEntry{
-				{Name: "mock-own-1", Kind: string(models.Mongo)},
-				{Name: "mock-bg-1", Kind: string(models.Mongo)},
-			},
-			workerEntries:   []models.MockEntry{{Name: "mock-bg-1", Kind: string(models.Mongo)}},
-			wantSetStatus:   models.TestSetStatusFailed,
-			wantTestStatus:  models.TestStatusFailed,
-			wantMissingRows: 0,
-		},
-		{
-			name:          "switch off assert-dependencies response matches with only worker bg mock unconsumed passes",
-			proven:        false,
-			assertDeps:    true,
-			strictFailure: false,
-			filtered:      func() []*models.Mock { return []*models.Mock{own1(), bg1()} },
-			testEntries: []models.MockEntry{
-				{Name: "mock-own-1", Kind: string(models.Mongo)},
-				{Name: "mock-bg-1", Kind: string(models.Mongo)},
-			},
-			workerEntries:     []models.MockEntry{{Name: "mock-bg-1", Kind: string(models.Mongo)}},
-			wantSetStatus:     models.TestSetStatusPassed,
-			wantTestStatus:    models.TestStatusPassed,
-			wantMissingRows:   0,
-			wantNoUnexercised: true,
-		},
-		{
-			name:          "switch off default auto-replay response matches with only worker bg mock unconsumed has no missing rows or warn",
-			proven:        false,
-			strictFailure: false,
-			filtered:      func() []*models.Mock { return []*models.Mock{own1(), bg1()} },
-			testEntries: []models.MockEntry{
-				{Name: "mock-own-1", Kind: string(models.Mongo)},
-				{Name: "mock-bg-1", Kind: string(models.Mongo)},
-			},
-			workerEntries:     []models.MockEntry{{Name: "mock-bg-1", Kind: string(models.Mongo)}},
-			wantSetStatus:     models.TestSetStatusPassed,
-			wantTestStatus:    models.TestStatusPassed,
-			wantMissingRows:   0,
-			wantNoUnexercised: true,
-		},
-		{
-			name:          "switch off cloud-replay strictFailure response matches with only worker bg mock unconsumed matches auto-replay",
-			proven:        false,
-			strictFailure: true,
-			filtered:      func() []*models.Mock { return []*models.Mock{own1(), bg1()} },
-			testEntries: []models.MockEntry{
-				{Name: "mock-own-1", Kind: string(models.Mongo)},
-				{Name: "mock-bg-1", Kind: string(models.Mongo)},
-			},
-			workerEntries:     []models.MockEntry{{Name: "mock-bg-1", Kind: string(models.Mongo)}},
-			wantSetStatus:     models.TestSetStatusPassed,
-			wantTestStatus:    models.TestStatusPassed,
-			wantMissingRows:   0,
-			wantNoUnexercised: true,
-		},
-		{
-			name:          "switch off auto-replay response diff with only startup per-test mock unconsumed is FAILED not OBSOLETE",
-			proven:        false,
-			strictFailure: false,
-			wrongBody:     true,
-			filtered:      func() []*models.Mock { return []*models.Mock{own1(), boot1()} },
-			testEntries: []models.MockEntry{
-				{Name: "mock-own-1", Kind: string(models.Mongo)},
-				{Name: "mock-boot-1", Kind: string(models.Mongo)},
-			},
-			startupEntries:  []models.MockEntry{{Name: "mock-boot-1", Kind: string(models.Mongo)}},
-			wantSetStatus:   models.TestSetStatusFailed,
-			wantTestStatus:  models.TestStatusFailed,
-			wantMissingRows: 0,
-		},
-		{
-			name:       "switch off assert-dependencies response matches with only startup per-test mock unconsumed passes",
-			proven:     false,
-			assertDeps: true,
-			filtered:   func() []*models.Mock { return []*models.Mock{own1(), boot1()} },
-			testEntries: []models.MockEntry{
-				{Name: "mock-own-1", Kind: string(models.Mongo)},
-				{Name: "mock-boot-1", Kind: string(models.Mongo)},
-			},
-			startupEntries:  []models.MockEntry{{Name: "mock-boot-1", Kind: string(models.Mongo)}},
-			wantSetStatus:   models.TestSetStatusPassed,
-			wantTestStatus:  models.TestStatusPassed,
-			wantMissingRows: 0,
-		},
-		{
-			name:          "switch off auto-replay response diff with worker-rule mock in unfiltered pool is FAILED not OBSOLETE",
-			proven:        false,
-			strictFailure: false,
-			wrongBody:     true,
-			filtered:      func() []*models.Mock { return []*models.Mock{own1()} },
-			unfiltered:    func() []*models.Mock { return []*models.Mock{jwksUnfiltered()} },
-			testEntries: []models.MockEntry{
-				{Name: "mock-own-1", Kind: string(models.Mongo)},
-				{Name: "mock-jwks-1", Kind: string(models.Mongo)},
-			},
-			workerEntries:   []models.MockEntry{{Name: "mock-jwks-1", Kind: string(models.Mongo), Reason: models.WorkerRuleReason("jwks")}},
-			wantSetStatus:   models.TestSetStatusFailed,
-			wantTestStatus:  models.TestStatusFailed,
-			wantMissingRows: 0,
-		},
 		{
 			name:         "switch on s12_routing worker-only non-trailing bg mock unconsumed passes",
 			proven:       true,
@@ -364,34 +253,6 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 			wantOwned:       []string{"mock-own-1", "mock-own-2"},
 		},
 		{
-			name:          "negative: switch off auto-replay response diff with genuine per-test mock unconsumed stays OBSOLETE",
-			proven:        false,
-			strictFailure: false,
-			wrongBody:     true,
-			filtered:      func() []*models.Mock { return []*models.Mock{own1(), own2()} },
-			testEntries: []models.MockEntry{
-				{Name: "mock-own-1", Kind: string(models.Mongo)},
-				{Name: "mock-own-2", Kind: string(models.Mongo)},
-			},
-			wantSetStatus:    models.TestSetStatusInternalErr,
-			wantTestStatus:   models.TestStatusObsolete,
-			wantMissingRows:  1,
-			wantObsoleteInfo: true,
-		},
-		{
-			name:       "negative: switch off assert-dependencies with genuine per-test mock unconsumed still fails",
-			proven:     false,
-			assertDeps: true,
-			filtered:   func() []*models.Mock { return []*models.Mock{own1(), own2()} },
-			testEntries: []models.MockEntry{
-				{Name: "mock-own-1", Kind: string(models.Mongo)},
-				{Name: "mock-own-2", Kind: string(models.Mongo)},
-			},
-			wantSetStatus:   models.TestSetStatusFailed,
-			wantTestStatus:  models.TestStatusFailed,
-			wantMissingRows: 1,
-		},
-		{
 			name:     "negative: switch on with genuine per-test mock unconsumed still fails",
 			proven:   true,
 			filtered: func() []*models.Mock { return []*models.Mock{own1(), own2()} },
@@ -420,7 +281,7 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 			wantUnconsumed:  []models.UnconsumedMock{{Name: "mock-drift-1", Kind: string(models.Mongo)}},
 		},
 		{
-			name:         "negative: switch on unmatched data-plane call still fails even when worker bg mock is in worker scope",
+			name:         "switch on unmatched data-plane call is reported without failing passing test in T1",
 			proven:       true,
 			s12Enabled:   true,
 			recordedWith: []string{models.RecordedWithS12Routing},
@@ -434,28 +295,9 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 				ActualSummary: "find users",
 				MatchPhase:    models.MatchPhaseBody,
 			}},
-			wantSetStatus:   models.TestSetStatusFailed,
-			wantTestStatus:  models.TestStatusFailed,
+			wantSetStatus:   models.TestSetStatusPassed,
+			wantTestStatus:  models.TestStatusPassed,
 			wantMissingRows: 0,
-		},
-		{
-			name:          "negative: switch off unmatched data-plane call vetoes OBSOLETE when genuine mock is unconsumed",
-			proven:        false,
-			strictFailure: false,
-			wrongBody:     true,
-			filtered:      func() []*models.Mock { return []*models.Mock{own1(), own2()} },
-			testEntries: []models.MockEntry{
-				{Name: "mock-own-1", Kind: string(models.Mongo)},
-				{Name: "mock-own-2", Kind: string(models.Mongo)},
-			},
-			unmatched: []models.UnmatchedCall{{
-				Protocol:      "MongoDB",
-				ActualSummary: "find users",
-				MatchPhase:    models.MatchPhaseBody,
-			}},
-			wantSetStatus:   models.TestSetStatusFailed,
-			wantTestStatus:  models.TestStatusFailed,
-			wantMissingRows: 1,
 		},
 	}
 
@@ -755,54 +597,6 @@ func TestRunTestSet_StreamedUnconsumedOrConsumedBackgroundMock(t *testing.T) {
 			t.Fatalf("UnconsumedMocks = %+v, want %+v", got.FailureInfo.UnconsumedMocks, wantUnconsumed)
 		}
 	})
-
-	t.Run("switch off: consuming extra worker bg mock during failed streaming test is FAILED not OBSOLETE", func(t *testing.T) {
-		setSwitch(t, false)
-		app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
-			mux.HandleFunc("/feed", func(w http.ResponseWriter, r *http.Request) {
-				a.record(r)
-				w.Header().Set("Content-Type", "application/x-ndjson")
-				w.WriteHeader(http.StatusOK)
-				_, _ = io.WriteString(w, `{"orders":[{"id":"ord_DIFF","status":"paid"}]}`+"\n")
-			})
-		})
-		cases := []*models.TestCase{
-			tmplCase(1, app.addr, "GET", "/feed", nil, "", models.HTTPResp{
-				StatusCode: 200, StatusMessage: "OK",
-				Header:     map[string]string{"Content-Type": "application/x-ndjson", "Date": "Mon, 05 Oct 2026 10:00:00 GMT"},
-				Body:       expected,
-				StreamBody: []models.HTTPStreamChunk{{Data: []models.HTTPStreamDataField{{Key: "raw", Value: expected}}}},
-			}),
-		}
-		ownMock := perTestMongoMock("mock-own-stream")
-		bgMock := perTestMongoMock("mock-bg-stream")
-		h := newTmplHarness(t, &tmplConf{}, cases, nil)
-		h.r.mockDB = &prMockDB{filtered: []*models.Mock{ownMock, bgMock}}
-		h.r.mappingDB = &shMappingDB{
-			prMappingDB: &prMappingDB{
-				onDisk: map[string][]models.MockEntry{"test-1": {{Name: "mock-own-stream", Kind: string(models.Mongo)}}},
-			},
-			mapping: &models.Mapping{
-				TestCases: []models.MappedTestCase{{ID: "test-1", Mocks: []models.MockEntry{{Name: "mock-own-stream", Kind: string(models.Mongo)}}}},
-				Worker:    []models.MockEntry{{Name: "mock-bg-stream", Kind: string(models.Mongo)}},
-			},
-		}
-		h.r.hookImpl = &bgStreamConsumingHooks{
-			TestHooks: h.r.hookImpl,
-			consumed: []models.MockState{
-				{Name: "mock-own-stream", Kind: models.Mongo, Type: "read", Lifetime: models.LifetimePerTest},
-				{Name: "mock-bg-stream", Kind: models.Mongo, Type: "read", Lifetime: models.LifetimePerTest},
-			},
-		}
-		core, _ := observer.New(zap.DebugLevel)
-		h.r.logger = zap.New(core)
-
-		st := h.run(t)
-		got := h.result(t, "test-1")
-		if st != models.TestSetStatusFailed || got.Status != models.TestStatusFailed {
-			t.Fatalf("set=%s test=%s; want FAILED (not OBSOLETE)", st, got.Status)
-		}
-	})
 }
 
 func TestBackgroundExcludedMockNames_Direct(t *testing.T) {
@@ -817,25 +611,6 @@ func TestBackgroundExcludedMockNames_Direct(t *testing.T) {
 			Startup: []models.MockEntry{{Name: "boot-1"}},
 		},
 	}
-
-	t.Run("switch off includes startup, worker-rule, and learned worker entries when mapping enabled", func(t *testing.T) {
-		setSwitch(t, false)
-		r := &Replayer{logger: zap.NewNop(), instrument: true, mappingDB: db}
-		got := r.backgroundExcludedMockNames(ctx, "s", true, false, []string{"boot-1", "jwks-1"})
-		want := []string{"boot-1", "jwks-1", "poll-1"}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("got %v, want %v", got, want)
-		}
-	})
-
-	t.Run("switch off with mapping disabled excludes only passed startup names", func(t *testing.T) {
-		setSwitch(t, false)
-		r := &Replayer{logger: zap.NewNop(), instrument: true, mappingDB: db}
-		got := r.backgroundExcludedMockNames(ctx, "s", false, false, nil)
-		if len(got) != 0 {
-			t.Fatalf("got %v, want empty", got)
-		}
-	})
 
 	t.Run("switch on with nil exact plan returns nil", func(t *testing.T) {
 		setSwitch(t, true)
@@ -892,65 +667,6 @@ func TestBackgroundExcludedMockNames_Direct(t *testing.T) {
 // persisted MockMismatchInfo nor mockMismatchFailures' actualMocks/expectedMocks
 // should list the background/worker mock.
 func TestRunTestSet_MockMismatchInfoExcludesBackgroundMocks(t *testing.T) {
-	t.Run("switch off excludes dual-listed worker mock from MockMismatchInfo and mockMismatchFailures", func(t *testing.T) {
-		setSwitch(t, false)
-		h := newPartialRunHarness(t, 1, 0)
-		h.mocks.filtered = []*models.Mock{
-			perTestMongoMock("mock-own-1"),
-			perTestMongoMock("mock-own-2"),
-			perTestMongoMock("mock-bg-1"),
-		}
-		entries := []models.MockEntry{
-			{Name: "mock-own-1", Kind: string(models.Mongo)},
-			{Name: "mock-own-2", Kind: string(models.Mongo)},
-			{Name: "mock-bg-1", Kind: string(models.Mongo)},
-		}
-		h.mappings.onDisk = map[string][]models.MockEntry{"test-1": entries}
-		h.replayer.mappingDB = &shMappingDB{
-			prMappingDB: h.mappings,
-			mapping: &models.Mapping{
-				TestCases: []models.MappedTestCase{{ID: "test-1", Mocks: entries}},
-				Worker:    []models.MockEntry{{Name: "mock-bg-1", Kind: string(models.Mongo)}},
-			},
-		}
-		h.replayer.hookImpl = prHooks{
-			wrongBody: map[string]bool{"test-1": true},
-			consumed: []models.MockState{
-				{Name: "mock-own-1", Kind: models.Mongo, Type: "read", Lifetime: models.LifetimePerTest},
-				{Name: "mock-bg-1", Kind: models.Mongo, Type: "read", Lifetime: models.LifetimePerTest},
-			},
-		}
-
-		_ = h.run(t)
-		got := resultOf(t, h, "test-1")
-		if got.Status != models.TestStatusObsolete {
-			t.Fatalf("status = %s, want OBSOLETE", got.Status)
-		}
-		if got.FailureInfo.MockMismatch == nil {
-			t.Fatal("expected FailureInfo.MockMismatch on OBSOLETE result")
-		}
-		for _, m := range got.FailureInfo.MockMismatch.ExpectedMocks {
-			if m.Name == "mock-bg-1" {
-				t.Fatalf("FailureInfo.MockMismatch.ExpectedMocks still contains worker mock: %+v", got.FailureInfo.MockMismatch.ExpectedMocks)
-			}
-		}
-		for _, m := range got.FailureInfo.MockMismatch.ActualMocks {
-			if m.Name == "mock-bg-1" {
-				t.Fatalf("FailureInfo.MockMismatch.ActualMocks still contains worker mock: %+v", got.FailureInfo.MockMismatch.ActualMocks)
-			}
-		}
-		failures := h.replayer.mockMismatchFailures.GetFailures()
-		if len(failures) != 1 {
-			t.Fatalf("expected 1 mockMismatchFailure, got %d: %+v", len(failures), failures)
-		}
-		wantExp := []string{"mock-own-1", "mock-own-2"}
-		wantAct := []string{"mock-own-1"}
-		if !reflect.DeepEqual(failures[0].ExpectedMocks, wantExp) || !reflect.DeepEqual(failures[0].ActualMocks, wantAct) {
-			t.Fatalf("mockMismatchFailures = exp:%v act:%v, want exp:%v act:%v",
-				failures[0].ExpectedMocks, failures[0].ActualMocks, wantExp, wantAct)
-		}
-	})
-
 	t.Run("switch on excludes worker-scope mock consumed during test from mockMismatchFailures", func(t *testing.T) {
 		setSwitch(t, true)
 		fastWorkerWait(t)

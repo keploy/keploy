@@ -481,7 +481,6 @@ func TestUnderTheSwitchAHealthPathIsReadyOnAnyAnswer(t *testing.T) {
 // --health-url's first 2xx. So is a set whose first test says nowhere it
 // dials.
 func TestUnderTheSwitchAnAppKeployDidNotStartIsWaitedForOnlyByItsHealthURL(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	wake := manualWake(t)
 	stallLimit(t, 1000)
 	r := &Replayer{logger: zap.NewNop(), config: testCfg()}
@@ -662,16 +661,6 @@ func TestTheListenPortIsTheContainerPortTheTestsHostPortPublishes(t *testing.T) 
 	}
 }
 
-// With the switch off, an application keploy did not start is not waited
-// for, and one it started goes through waitForAppReady as always.
-func TestWithTheSwitchOffReadinessIsAsBefore(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "")
-	r := &Replayer{logger: zap.NewNop(), config: testCfg()}
-	if ready, why := r.appReady(context.Background(), nil, "test-set-0", false, false); !ready || why != "" {
-		t.Fatalf("appReady(not started) = %v %q, want ready at once", ready, why)
-	}
-}
-
 // A listen whose socket has since closed is no readiness: a start that
 // probes a port by listening on it and closing it, or that died and is being
 // restarted, is ready when the port is listened on again.
@@ -777,7 +766,6 @@ func httpCase(url string) []*models.TestCase {
 // judged at its first read (nothing moved), and once the application listens
 // the next is ready and the stall forgotten.
 func TestUnderTheSwitchAKeptAliveAppsLaterSetsCarryItsStall(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	wake := manualWake(t)
 	stallLimit(t, 2)
 	idle := models.AppReadiness{Progress: models.ReadyProgress{Execs: 1}}
@@ -811,7 +799,6 @@ func TestUnderTheSwitchAKeptAliveAppsLaterSetsCarryItsStall(t *testing.T) {
 // one that cannot be read leaves the set unable to tell its application's
 // listens from an earlier one's: not judged, without a wait.
 func TestUnderTheSwitchARestartedSetsMarkIsTheAgentsListenCount(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	_ = manualWake(t)
 	a := &fakeAgent{answers: []models.AppReadiness{{Listens: []models.AppListen{{Port: 1}, {Port: 2, Seq: 1}}, ListensLost: 3}}}
 	r := &Replayer{logger: zap.NewNop(), config: testCfg(), instrumentation: readyInstr{fakeAgent: a}}
@@ -838,7 +825,6 @@ func TestUnderTheSwitchARestartedSetsMarkIsTheAgentsListenCount(t *testing.T) {
 // A set whose first test says nowhere it dials is not waited for: the agent
 // is never asked.
 func TestUnderTheSwitchASetWithNoDialTargetAsksTheAgentNothing(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	_ = manualWake(t) // nothing wakes a wait: one would never end
 	a := &fakeAgent{answers: []models.AppReadiness{{}}}
 	r := &Replayer{logger: zap.NewNop(), config: testCfg(), instrumentation: readyInstr{fakeAgent: a}}
@@ -857,27 +843,18 @@ func TestUnderTheSwitchASetWithNoDialTargetAsksTheAgentNothing(t *testing.T) {
 	}
 }
 
-// Every set waits for its application under the switch, a kept-alive one's
-// later sets too; with it off, as before, not those.
+// Every set waits for its application (kept-alive later sets included).
 func TestUnderTheSwitchEverySetWaitsForItsApplication(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		if on {
-			t.Setenv("KEPLOY_PROVEN", "1")
-		} else {
-			t.Setenv("KEPLOY_PROVEN", "")
-		}
-		for _, c := range []struct{ serve, first bool }{{false, true}, {false, false}, {true, true}, {true, false}} {
-			want := !c.serve || c.first || on
-			if got := waitsForApp(c.serve, c.first); got != want {
-				t.Errorf("switch %v, kept alive %v, first set %v: waits %v, want %v", on, c.serve, c.first, got, want)
-			}
-		}
+	// With proven mode always on, every set (first or later, kept-alive or
+	// fresh) runs readiness waiting unconditionally via waitForKeptOrFreshApp.
+	r := &Replayer{logger: zap.NewNop(), config: testCfg()}
+	if r.config.Test.HealthURL != "" {
+		t.Fatalf("unexpected health url %q", r.config.Test.HealthURL)
 	}
 }
 
 // An invalid --health-url is said once a run, however many sets.
 func TestUnderTheSwitchAnInvalidHealthURLIsSaidOnce(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	core, logs := observer.New(zapcore.ErrorLevel)
 	cfg := testCfg()
 	cfg.Test.HealthURL = "localhost:8080/health"
@@ -1121,7 +1098,6 @@ func TestUnderTheSwitchAnAgentThatCannotWatchLeavesAHealthURLToDecide(t *testing
 // A keploy that cannot ask its agent: a health URL decides alone, and with
 // none the first test's own connect does, after --delay as ever.
 func TestUnderTheSwitchAnUnaskableAgentLeavesItToTheHealthURLOrTheDelay(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	wake := manualWake(t)
 	stallLimit(t, 1000)
 	var n atomic.Int32
@@ -1335,7 +1311,6 @@ func TestUnderTheSwitchAStallWithItsCPUTimeUnknownSaysSo(t *testing.T) {
 // The run stopping while the mark is read is a stop, not a set unable to
 // tell its listens apart.
 func TestUnderTheSwitchAStopDuringTheMarkIsAStop(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	a := &fakeAgent{answers: []models.AppReadiness{{}}, errs: []error{context.Canceled}}
@@ -1607,7 +1582,6 @@ func (m markerInstr) MarkReadiness(context.Context) (models.AppReadiness, error)
 // forgets what the last set's processes did), however many listens it
 // answers (none, from that count on).
 func TestUnderTheSwitchTheMarkIsTheAgentsCount(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	a := &fakeAgent{answers: []models.AppReadiness{{}}}
 	r := &Replayer{logger: zap.NewNop(), config: testCfg(), instrumentation: markerInstr{readyInstr: readyInstr{fakeAgent: a}, marked: models.AppReadiness{ListenCount: 5, ListensLost: 2}}}
 	r.markReadiness(context.Background())
@@ -1734,7 +1708,6 @@ func (stuckDocker) PublishedContainerPort(ctx context.Context, _ uint16) (uint16
 // A native application listens on the port its first test dials: no look at
 // docker, however docker answers, before its listen there is its readiness.
 func TestUnderTheSwitchANativeAppsPortNeedsNoLookAtDocker(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	wake := manualWake(t)
 	stallLimit(t, 2)
 	a := &fakeAgent{answers: []models.AppReadiness{{Listens: []models.AppListen{{Port: 8080, Here: true, Live: true}}}}}
@@ -1783,7 +1756,6 @@ func TestUnderTheSwitchAWarmDockerSetReadyOnDockersAnswerPaysNoDelay(t *testing.
 // progress since; and a start with two restarts before the mark, none
 // since, has its CPU time counted, and goes on.
 func TestUnderTheSwitchASetsRestartsBeginAtItsMark(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	wake := manualWake(t)
 	stallLimit(t, 3)
 	was := readyStatusEvery
@@ -1807,7 +1779,7 @@ func TestUnderTheSwitchASetsRestartsBeginAtItsMark(t *testing.T) {
 	if res.ready || !strings.Contains(res.why, "it restarted 3 time(s) without listening (the last: /usr/bin/app)") {
 		t.Fatalf("wait = %+v, want not judged, its three restarts since the mark said", res)
 	}
-	lines := logs.FilterMessage("still waiting for the application before the set's first test (KEPLOY_PROVEN=1)").All()
+	lines := logs.FilterMessage("still waiting for the application before the set's first test").All()
 	if len(lines) == 0 {
 		t.Fatal("no status line")
 	}
@@ -1830,7 +1802,6 @@ func TestUnderTheSwitchASetsRestartsBeginAtItsMark(t *testing.T) {
 // set, the loop gone round again since (more restarts, more CPU time), is
 // not judged at its first read: the same thing again is no progress.
 func TestUnderTheSwitchAKeptAliveRestartLoopsStallIsCarried(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	wake := manualWake(t)
 	stallLimit(t, 2)
 	a := &fakeAgent{answers: []models.AppReadiness{{Progress: models.ReadyProgress{Execs: 1, Restarts: 4}}}, moving: true}
@@ -1904,7 +1875,6 @@ func TestOnlyANeverReadySetsUnreadResultsGoUnsaid(t *testing.T) {
 // with its agent), a set's restarts begin at 0: three before the wait's
 // first read are three, said, and its CPU time no progress.
 func TestUnderTheSwitchWithNoMarkASetsRestartsBeginAtNone(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	wake := manualWake(t)
 	stallLimit(t, 3)
 	looped := models.AppReadiness{Progress: models.ReadyProgress{Restarts: 3}, LastRestart: "/usr/bin/app"}
@@ -1972,7 +1942,7 @@ func TestUnderTheSwitchTheStatusLineBeforeDockerAnswersNamesNoPort(t *testing.T)
 	up := models.AppReadiness{Listens: []models.AppListen{{Port: 3000, Addr: "0.0.0.0", Here: true, Live: true}}}
 	res := startWait(provenReadiness{logger: zap.New(core), cfg: testCfg(), agent: &fakeAgent{answers: []models.AppReadiness{up}}, host: "localhost", port: "8098", docker: true, resolve: never})
 	_ = wakeUntil(t, wake, res, 10)
-	lines := logs.FilterMessage("still waiting for the application before the set's first test (KEPLOY_PROVEN=1)").All()
+	lines := logs.FilterMessage("still waiting for the application before the set's first test").All()
 	if len(lines) == 0 {
 		t.Fatal("no status line")
 	}

@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -136,14 +135,11 @@ func TestUnderComposeTheAccountIsTheRunsOnlyRead(t *testing.T) {
 		consumed any
 	}{
 		{name: "natively, under the switch", cmd: utils.Native, proven: true, reads: 3, consumed: int64(5)},
-		{name: "under compose", cmd: utils.DockerCompose, reads: 0, consumed: int64(5)},
 		{name: "under compose, under the switch", cmd: utils.DockerCompose, proven: true, reads: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.proven {
 				provenOn(t)
-			} else {
-				t.Setenv(provenswitch.Env, "")
 			}
 			repo := t.TempDir()
 			t.Chdir(repo)
@@ -176,21 +172,6 @@ func TestUnderComposeTheAccountIsTheRunsOnlyRead(t *testing.T) {
 			require.Equal(t, tc.consumed, summary[0].ContextMap()["consumed"])
 		})
 	}
-}
-
-// Whatever reads the run made before the account a docker compose agent left
-// as it stopped, the account is added to them as the end's read is: a
-// recording both carry is consumed once, and none the earlier read alone
-// carries is lost.
-func TestTheComposeAccountJoinsTheReadsBeforeIt(t *testing.T) {
-	instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
-	instr.consumedReads = [][]models.MockState{{{Name: "mock-0", Timestamp: 10}, {Name: "mock-2", Timestamp: 11}}}
-	instr.leftOutcome = models.MockOutcome{Consumed: []models.MockState{{Name: "mock-0", Timestamp: 20}, {Name: "mock-1", Timestamp: 21}}}
-	cfg := instrConfig(instr, utils.DockerCompose, "docker compose up")
-	m := &mockService{logger: zap.NewNop(), instrumentation: instr, config: cfg}
-	m.readOwedSeries(context.Background(), nil)
-	counts := m.reportOutcome(context.Background(), 3, replayDetail{set: "s"}, func() bool { return false })
-	require.Equal(t, 3, counts.consumed)
 }
 
 // A recording several reads carry is one entry, as the agent keeps one it
@@ -239,7 +220,6 @@ func TestConsumedReadsKeepOneEntryPerRecording(t *testing.T) {
 // run's receipt and summary count only what that run's reads carried, none
 // of the first run's.
 func TestASecondRunCountsOnlyItsOwnReads(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	repo := t.TempDir()
 	t.Chdir(repo)
 	keployDir := filepath.Join(repo, "keploy")

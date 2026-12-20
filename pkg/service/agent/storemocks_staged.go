@@ -13,14 +13,11 @@ import (
 	"sync"
 	"time"
 
-	"go.keploy.io/server/v3/pkg"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -278,7 +275,7 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 
 	resBudget := proxyPkg.ResolveMockMemoryBudget(a.logger)
 	var disk *proxyPkg.DiskMocks
-	if pkg.IsStrictMockWindow(a.config != nil && a.config.Test.StrictMockWindow) || a.stagesMockReplay() {
+	if a.config != nil {
 		d, diskErr := proxyPkg.NewDiskMocksWithBudget(a.logger, diskStoreMemBudgetBytes(resBudget))
 		if diskErr != nil {
 			a.logger.Warn("on-disk mock store unavailable; keeping per-test mocks resident", zap.Error(diskErr))
@@ -317,10 +314,7 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 	if unfilteredDisk == nil {
 		storage.unfiltered = make([]*models.Mock, 0, presizeCap(req.UnfilteredCount))
 	}
-	proven := provenswitch.On()
-	if proven {
-		storage.dests = recordedDests{}
-	}
+	storage.dests = recordedDests{}
 
 	id := rand.Text()
 	st := &storeMocksStage{
@@ -331,7 +325,7 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 		disk:           disk,
 		unfilteredDisk: unfilteredDisk,
 		wantAsync:      a.wantsAsyncMocks(),
-		proven:         proven,
+		proven:         true,
 	}
 
 	ttl := a.stageTTL()
@@ -388,7 +382,6 @@ func (a *Agent) lookupStage(stagingID string) (*storeMocksStage, bool) {
 func (a *Agent) ingestStagedMockLocked(st *storeMocksStage, mock *models.Mock, idx int) {
 	mock.TestModeInfo.LoadSeq = uint32(idx + 1)
 	mock.DeriveLifetime()
-	mocknoise.MaterializeCorrelations(a.logger, mock)
 	if st.proven {
 		st.tally.Add(mock)
 		st.storage.dests.add(mock)

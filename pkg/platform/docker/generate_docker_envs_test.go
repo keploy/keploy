@@ -4,13 +4,11 @@ import (
 	"context"
 	"maps"
 	"runtime"
-	"strings"
 	"testing"
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/telemetry"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -61,19 +59,16 @@ func TestGetAlias_DeterministicWithMultipleAgentEnvs(t *testing.T) {
 		ClientNSPID:     4242,
 		Mode:            models.MODE_TEST,
 	}
-	flag := " --" + provenswitch.AgentFlag
 
-	t.Setenv(provenswitch.Env, "")
-	off, err := getAlias(context.Background(), zap.NewNop(), opts, &config.Config{})
+	first, err := getAlias(context.Background(), zap.NewNop(), opts, &config.Config{})
 	if err != nil {
-		t.Fatalf("getAlias (off): %v", err)
+		t.Fatalf("getAlias (first): %v", err)
 	}
-	t.Setenv(provenswitch.Env, "1")
-	on, err := getAlias(context.Background(), zap.NewNop(), opts, &config.Config{})
+	second, err := getAlias(context.Background(), zap.NewNop(), opts, &config.Config{})
 	if err != nil {
-		t.Fatalf("getAlias (on): %v", err)
+		t.Fatalf("getAlias (second): %v", err)
 	}
-	if strings.Replace(on, flag, "", 1) != off {
-		t.Fatalf("getAlias varied across calls beyond %q:\noff: %s\non:  %s", flag, off, on)
+	if first != second {
+		t.Fatalf("getAlias varied across calls:\nfirst:  %s\nsecond: %s", first, second)
 	}
 }

@@ -2,22 +2,18 @@ package mock
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"sync"
 	"time"
 
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/ids"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/record"
 	"go.keploy.io/server/v3/utils"
 	stallclock "go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
-	"golang.org/x/sync/errgroup"
 )
 
 // mockService implements Service for the `keploy mock record|replay` flow.
@@ -215,178 +211,11 @@ const agentEpilogueTimeout = 10 * time.Second
 // project, before a record can read what each test did: a run that could
 // only end unjudged is refused up front instead.
 func (m *mockService) refuseProvenDocker(verb string) error {
-	if !provenswitch.On() || !utils.IsDockerCmd(utils.CmdType(m.config.CommandType)) {
+	if !utils.IsDockerCmd(utils.CmdType(m.config.CommandType)) {
 		return nil
 	}
-	return fmt.Errorf("keploy mock %[1]s with %[2]s runs the test command natively in this release: inside a container keploy cannot tell which process runs the tests, or read what each of them did. "+
-		"Run the test command itself through keploy (keploy mock %[1]s -c \"go test -p 1 -json ./...\"), or unset %[2]s", verb, provenswitch.Env)
-}
-
-// isDockerCompose reports whether the wrapped command is a compose project.
-// Compose inverts the usual startup order — see startComposeApp.
-func (m *mockService) isDockerCompose() bool {
-	return utils.CmdType(m.config.CommandType) == utils.DockerCompose
-}
-
-// startComposeApp resolves the ordering circularity compose introduces. It
-// returns a non-nil channel — the one the project's eventual exit arrives on —
-// exactly when it returns a nil error and the command is a compose one; the
-// caller otherwise keeps the normal order and runs the app last.
-//
-// Under compose the keploy agent is itself a service in the compose project
-// keploy generates, so it does not exist until the wrapped `docker compose up`
-// runs. Yet arming the proxy needs a live agent, and natively the app is the
-// last thing started. So the project is brought up here, concurrently, and the
-// caller receives its exit off the returned channel where it would otherwise
-// have called Run.
-//
-// That would leave the app racing the proxy, which is what releaseComposeApp
-// exists to prevent: the app service is gated behind the agent service's
-// healthcheck, and that healthcheck only passes once keploy posts /agent/ready.
-// This function therefore waits only for the agent to become REACHABLE; the
-// app stays parked at its healthcheck until the caller has armed the proxy.
-//
-// stopNoticeFrom, for a recording, is the user's context (Record's parent):
-// the project then runs on runUntilStopNoted's context, so the user's stop is
-// told to the agent before the project is torn down, as the native command's
-// is. A replay passes nil: it records nothing, and the project runs on ctx.
-func (m *mockService) startComposeApp(ctx context.Context, errGrp *errgroup.Group, phase string, stopNoticeFrom context.Context) (chan models.AppError, error) {
-	if !m.isDockerCompose() {
-		return nil, nil
-	}
-
-	appExit := make(chan models.AppError, 1)
-	errGrp.Go(func() error {
-		// The receiver has no other way to learn this goroutine is done, so the
-		// send has to survive a panic in Run. Two things make it do so, and
-		// both are load-bearing:
-		//
-		// The send is DEFERRED, so a panic still delivers it on the way out —
-		// an inline send after Run is simply skipped, and the receiver then
-		// blocks for good, ahead of the deferred teardown that would otherwise
-		// unstick a Ctrl+C. (utils.Recover does cancel the root context on its
-		// way through, but a bare receive has no ctx arm to notice.)
-		//
-		// And the value it sends is SEEDED with a failure, because a panic
-		// leaves it untouched: a zero AppError would reach propagateExit as
-		// "nothing to report" and exit keploy cleanly on a crashed runner.
-		exit := models.AppError{AppErrorType: models.ErrInternal, Err: errors.New("the app runner panicked")}
-		defer utils.Recover(m.logger)
-		defer func() { appExit <- exit }()
-		if stopNoticeFrom != nil {
-			exit = m.runStopNoted(stopNoticeFrom, ctx)
-		} else {
-			exit = m.instrumentation.Run(ctx, models.RunOptions{AppCommand: m.config.Command})
-		}
-		return nil
-	})
-
-	m.logger.Info("waiting for the keploy-agent compose service to come up",
-		zap.String("agent-uri", pkg.ShownAgentURI(m.config.AgentURI())))
-
-	// The wait follows the agent container's BOOT, which is exactly what this
-	// waits on, as keploy record's same wait does: it lasts while the start
-	// makes progress (and while the engine has not run the container yet:
-	// compose starts it in its own time), and ends once the start fails or
-	// stops making progress (pkg.WatchAgentStart). It is NOT the compose
-	// ready-file healthcheck's budget; that has its own start_period
-	// (agentHealthcheckStartPeriod in pkg/platform/docker).
-	agentCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	agentReadyCh := make(chan bool, 1)
-	go pkg.AgentHealthTicker(agentCtx, m.logger, m.config.AgentURI, agentReadyCh)
-	agentStart := pkg.WatchAgentStart(agentCtx, m.instrumentation)
-
-	select {
-	case ready, ok := <-agentReadyCh:
-		if ok && ready {
-			return appExit, nil
-		}
-		// The ticker closes its channel unready only once ctx ends.
-		return nil, ctx.Err()
-	case err := <-agentStart:
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, fmt.Errorf("the keploy-agent docker compose started did not come up: %w", err)
-	case appErr := <-appExit:
-		// The agent first. It is a service in the project, and when it is the
-		// one that stopped -- it could not start: no tracefs on the machine
-		// Docker runs on, a kernel that refused it eBPF -- compose aborts the
-		// project over it ("dependency failed to start: container keploy-v3-…
-		// exited (6)"). That exit is compose's, not the test command's, which
-		// never ran: mirroring it as the runner's code told the user their
-		// tests failed and lost the agent's own reason with it.
-		if err := m.composeAgentFailure(); err != nil {
-			return nil, err
-		}
-		// Otherwise the project died on its own — a bad compose file, a failed
-		// build, a port already taken. Report that now rather than wait on for
-		// an agent that is never going to start.
-		//
-		// Mirror its exit code on the way out. `keploy mock` promises to
-		// propagate the wrapped runner's code, and that promise was kept only
-		// when the runner got as far as step 8: a project that died during
-		// agent bring-up reached the caller as a plain error, so keploy exited
-		// a generic 1 and the runner's own code was lost. Which of the two
-		// paths a dying project takes is a race — the same crash reported two
-		// different exit codes depending on whether the agent's health poll
-		// landed first.
-		m.propagateExit(appErr, phase)
-		if appErr.ExitCode > 0 {
-			return nil, fmt.Errorf("the compose project exited with code %d while keploy was waiting for the keploy-agent to come up", appErr.ExitCode)
-		}
-		return nil, fmt.Errorf("the compose project stopped while keploy was waiting for the keploy-agent to come up: %w", appErr)
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-// composeAgentFailure is the keploy-agent compose service having stopped while
-// the app still needed it, as keploy's own failure, or nil. See
-// ComposeAgentFailureReader.
-func (m *mockService) composeAgentFailure() error {
-	reader, ok := m.instrumentation.(ComposeAgentFailureReader)
-	if !ok || !m.isDockerCompose() {
-		return nil
-	}
-	return reader.ComposeAgentFailure()
-}
-
-// composeEnd is what ended a compose recording when the test command's own
-// end, appExit, does not stand, or nil. See ComposeEndReader.
-func (m *mockService) composeEnd(appExit int) error {
-	reader, ok := m.instrumentation.(ComposeEndReader)
-	if !ok || !m.isDockerCompose() {
-		return nil
-	}
-	return reader.ComposeEndAfterReady(appExit)
-}
-
-// releaseComposeApp releases the app service, which has been parked at its
-// healthcheck ever since startComposeApp brought the project up.
-//
-// POST /agent/ready is not a readiness probe: it writes the file the agent
-// service's compose healthcheck reads (pkg/agent/routes/record.go), and the
-// app service depends_on that health. So it must be posted only once the proxy
-// is armed — any earlier and the app's first dependency calls go out
-// unintercepted. All three other callers post it at that same point: after the
-// recorder is installed (Recorder.Start) or after the mocks are stored and
-// staged (Replayer.RunTestSet, Runner.setupTestSet). Only Recorder.Start also
-// gates it on the command type, as this does; the two replay-side callers post
-// it for every command type, where it writes a file nothing but the generated
-// compose healthcheck ever reads.
-func (m *mockService) releaseComposeApp(ctx context.Context) error {
-	if !m.isDockerCompose() {
-		return nil
-	}
-	m.logger.Debug("marking the keploy-agent ready; the compose app service is released now")
-	// The release follows the agent, not a clock: it ends at once on the
-	// latched CA-install failure the agent answers, and once the agent's
-	// container has exited or its start has stopped making progress
-	// (MakeAgentReadyForDockerCompose), so an agent that dies between the
-	// health check and this call does not stall the run.
-	return m.instrumentation.MakeAgentReadyForDockerCompose(ctx)
+	return fmt.Errorf("keploy mock %[1]s runs the test command natively: inside a container keploy cannot tell which process runs the tests, or read what each of them did. "+
+		"Run the test command itself through keploy (keploy mock %[1]s -c \"go test -p 1 -json ./...\")", verb)
 }
 
 // stopBeganNotifier is an Instrumentation that can tell the agent a

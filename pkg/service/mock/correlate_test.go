@@ -245,7 +245,10 @@ func TestMockRecordWritesTheKindItCaptured(t *testing.T) {
 	require.Equal(t, map[string][]models.MockEntry{"orders/e2e.TestA": {{Name: "mock-0", Kind: string(models.HTTP)}}}, got)
 	startup, err := mapDB.GetStartup(context.Background(), "set")
 	require.NoError(t, err)
-	require.Equal(t, []models.MockEntry{{Name: "mock-1", Kind: string(models.Postgres)}}, startup)
+	require.Empty(t, startup)
+	m, err := mapDB.GetMapping(context.Background(), "set")
+	require.NoError(t, err)
+	require.Equal(t, []models.MockEntry{{Name: "mock-1", Kind: string(models.Postgres)}}, m.Worker)
 }
 
 // Each test open at a call from no test worker's instance, in a run of

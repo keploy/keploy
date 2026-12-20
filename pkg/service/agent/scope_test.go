@@ -3,8 +3,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	"go.uber.org/zap/zapcore"
-	"go.uber.org/zap/zaptest/observer"
 	"testing"
 	"time"
 
@@ -13,8 +11,9 @@ import (
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // With config == nil, BeginScope/EndScope take the record branch (not MODE_TEST).
@@ -97,7 +96,6 @@ func TestARecordedTestsWindowIsATestSpanForTheRecorders(t *testing.T) {
 		return a
 	}
 	t.Run("ended", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		a := newAgent(t)
 		require.NoError(t, a.BeginScopeAt(ctx, "t", 0, start))
 		span, ok := a.spanMgr.TestSpanAt(mid)
@@ -119,7 +117,6 @@ func TestARecordedTestsWindowIsATestSpanForTheRecorders(t *testing.T) {
 		require.Empty(t, a.openScopes)
 	})
 	t.Run("withdrawn", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		a := newAgent(t)
 		require.NoError(t, a.BeginScopeAt(ctx, "t", 0, start))
 		a.withdrawWindow("t", 0)
@@ -131,7 +128,6 @@ func TestARecordedTestsWindowIsATestSpanForTheRecorders(t *testing.T) {
 		require.False(t, ok, "an abandoned test owns a call")
 	})
 	t.Run("reset", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		a := newAgent(t)
 		require.NoError(t, a.BeginScopeAt(ctx, "t", 0, start))
 		a.resetScopeState()
@@ -142,7 +138,6 @@ func TestARecordedTestsWindowIsATestSpanForTheRecorders(t *testing.T) {
 		require.False(t, ok)
 	})
 	t.Run("begun again", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		a := newAgent(t)
 		require.NoError(t, a.BeginScopeAt(ctx, "t", 0, start))
 		require.NoError(t, a.BeginScopeAt(ctx, "t", 0, mid))
@@ -153,25 +148,12 @@ func TestARecordedTestsWindowIsATestSpanForTheRecorders(t *testing.T) {
 		require.True(t, ok && span.Final() && span.Start.Equal(mid) && span.End.Equal(end))
 	})
 	t.Run("replay", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		cfg := &config.Config{}
 		cfg.Agent.Mode = models.MODE_TEST
 		a := &Agent{logger: zap.NewNop(), config: cfg, spanMgr: syncMock.New(zap.NewNop())}
 		a.openWindow("t", 0, start)
 		_, ok := a.spanMgr.TestSpanAt(mid)
 		require.False(t, ok, "a replayed test opened a recording's test scope")
-	})
-	t.Run("switch off", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		a := newAgent(t)
-		require.NoError(t, a.BeginScopeAt(ctx, "t", 0, start))
-		_, ok := a.spanMgr.TestSpanAt(mid)
-		require.False(t, ok)
-		require.NoError(t, a.EndScopeAt(ctx, "t", 0, end))
-		_, ok = a.spanMgr.TestSpanAt(mid)
-		require.False(t, ok, "a test span noted with the switch off")
-		require.Nil(t, a.openScopes)
-		require.Equal(t, []string{"t"}, windowNames(a), "the window itself is recorded as before")
 	})
 }
 
@@ -298,11 +280,9 @@ func TestNoteUngatableWarnsOncePerSession(t *testing.T) {
 // A harness that said it can skip, was told to, and ran the test anyway is
 // called out once per session.
 func TestEndOfAGatedTestWarnsOnce(t *testing.T) {
-	// The scope API without the proven switch: under it a begin is served
-	// exactly, from a loaded recording, whatever its pid.
-	t.Setenv(provenswitch.Env, "")
 	core, logs := observer.New(zapcore.WarnLevel)
 	a := newReplayAgent()
+	a.Proxy = &exactProxy{}
 	a.logger = zap.New(core)
 	ctx := context.Background()
 	a.NoteScopeGated("t1", 3, time.Time{})
@@ -321,7 +301,6 @@ func TestEndOfAGatedTestWarnsOnce(t *testing.T) {
 // of a gated test that says it ran still warns. The calls are the scope end
 // route's: the outcome (NoteScopeOutcome), then the end.
 func TestASkippedEndOfAGatedTestIsNotWarned(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	core, logs := observer.New(zapcore.DebugLevel)
 	a := newReplayAgent()
 	a.logger = zap.New(core)
@@ -351,7 +330,6 @@ func TestASkippedEndOfAGatedTestIsNotWarned(t *testing.T) {
 // confirmed skip, whatever outcome it says, though another test of the
 // session was gated.
 func TestAnEndOfATestNeverGatedIsNoGatedEnd(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	core, logs := observer.New(zapcore.DebugLevel)
 	a := newReplayAgent()
 	a.logger = zap.New(core)
@@ -370,9 +348,9 @@ func TestAnEndOfATestNeverGatedIsNoGatedEnd(t *testing.T) {
 // the gate lifted) is open: its end closes it as any test's does, neither
 // warned nor taken for a confirmed skip.
 func TestAnOpenTestIsNoGatedEnd(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	core, logs := observer.New(zapcore.DebugLevel)
 	a := newReplayAgent()
+	a.Proxy = &exactProxy{}
 	a.logger = zap.New(core)
 	ctx := context.Background()
 	a.NoteScopeGated("t1", 3, time.Time{})
@@ -465,7 +443,7 @@ func TestATestWindowsIdIsTheOneTheProxyServedUnder(t *testing.T) {
 // startupEnder is a proxy that is told the startup phase ended
 // (coreAgent.StartupPhaseEnder).
 type startupEnder struct {
-	coreAgent.Proxy
+	exactProxy
 	unlocked func() bool
 	ended    int
 }
@@ -480,7 +458,6 @@ func (e *startupEnder) EndStartupPhase() {
 // test with no mapping too, for which nothing is staged, and holds no lock of
 // the agent's as the proxy writes its startup line.
 func TestATestsBeginEndsTheStartupPhase(t *testing.T) {
-	t.Setenv(provenswitch.Env, "") // on, a begin needs a proxy that serves exactly
 	a := newReplayAgent()
 	e := &startupEnder{unlocked: func() bool {
 		if !a.scopeMu.TryLock() {

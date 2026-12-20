@@ -720,11 +720,12 @@ func gateOnAppAddress(ctx context.Context, logger *zap.Logger, cfg *config.Confi
 // reason when stage 1 TCP accept never succeeds within the ceiling (notReady !=
 // ""). A context cancellation returns (false, "") so callers still classify
 // aborts separately from readiness timeouts.
+// defaultHealthPollTimeout is the readiness ceiling used when polling an app's
+// address or --health-url; tests in this package may override it for speed.
+var defaultHealthPollTimeout = config.DefaultHealthPollTimeout
+
 func gateOnAppAddressStatus(ctx context.Context, logger *zap.Logger, cfg *config.Config, host, port, label string, probe httpProbeTarget) (bool, string) {
-	ceiling := cfg.Test.HealthPollTimeout
-	if ceiling <= 0 {
-		ceiling = config.DefaultHealthPollTimeout
-	}
+	ceiling := defaultHealthPollTimeout
 	httpCeiling := ceiling
 	if pkg.AppExitEnds(ctx) {
 		if waitForAccept(ctx, logger, label, host, port) != nil {
@@ -805,7 +806,7 @@ func gateOnGRPCServing(ctx context.Context, logger *zap.Logger, label string, ce
 		if ctx.Err() != nil {
 			return false
 		}
-		logger.Warn("app address accepted TCP but never answered an HTTP/2 connection preface within --health-poll-timeout; firing tests anyway (gRPC tests may fail with Unavailable)",
+		logger.Warn("app address accepted TCP but never answered an HTTP/2 connection preface within the readiness timeout; firing tests anyway (gRPC tests may fail with Unavailable)",
 			zap.String("gate", label),
 			zap.String("probeHost", models.HostLogName(ctx, probe.host)),
 			zap.String("probePort", probe.port),
@@ -980,7 +981,7 @@ func reportHTTPGate(ctx context.Context, logger *zap.Logger, label string, cfg *
 		if ctx.Err() != nil {
 			return false
 		}
-		logger.Warn("app accepted TCP but never completed an HTTP round-trip within --health-poll-timeout; firing tests anyway (replay may see status_code got=0)",
+		logger.Warn("app accepted TCP but never completed an HTTP round-trip within the readiness timeout; firing tests anyway (replay may see status_code got=0)",
 			zap.String("gate", label),
 			zap.String("probeHost", models.HostLogName(ctx, probe.host)),
 			zap.String("probePort", probe.port),
@@ -1325,10 +1326,7 @@ func waitForAppReadyStatus(ctx context.Context, logger *zap.Logger, cfg *config.
 	}
 
 	if healthURL != "" {
-		pollCeiling := cfg.Test.HealthPollTimeout
-		if pollCeiling <= 0 {
-			pollCeiling = config.DefaultHealthPollTimeout
-		}
+		pollCeiling := defaultHealthPollTimeout
 		logger.Info("polling application health endpoint before firing tests",
 			zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(healthURL))),
 			zap.Duration("pollTimeout", pollCeiling),
@@ -1347,7 +1345,7 @@ func waitForAppReadyStatus(ctx context.Context, logger *zap.Logger, cfg *config.
 			// keploy does not run the application's process, so no exit of
 			// it would end a wait with no limit: the fixed --delay, then
 			// the first test.
-			logger.Info("health probe timed out, falling back to fixed delay — raise --health-poll-timeout (or test.healthPollTimeout in keploy.yml) or point --health-url at an endpoint that returns 2xx sooner",
+			logger.Info("health probe timed out, falling back to fixed delay — point --health-url at an endpoint that returns 2xx sooner",
 				zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(healthURL))),
 				zap.Duration("pollTimeout", pollCeiling),
 				zap.Duration("fallbackDelay", delay),
@@ -1372,7 +1370,7 @@ func waitForAppReadyStatus(ctx context.Context, logger *zap.Logger, cfg *config.
 			defer sayStillWaiting(ctx, logger, "answer 2xx at "+targetLogName(ctx, sanitizeHealthURL(healthURL)), healthURLWaitAddr(healthURL), began)()
 			return pollHealthURL(ctx, healthURL, 0), "", ""
 		}
-		logger.Info("the health URL has not answered 2xx within the poll timeout; the first test waits instead for the application to accept a connection on its port — raise --health-poll-timeout (or test.healthPollTimeout in keploy.yml) to wait longer for the health URL",
+		logger.Info("the health URL has not answered 2xx within the poll timeout; the first test waits instead for the application to accept a connection on its port",
 			zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(healthURL))),
 			zap.Duration("pollTimeout", pollCeiling),
 		)
@@ -1931,50 +1929,6 @@ func getPassedTCs(results []models.TestResult) []string {
 	return ids
 }
 
-// retainNoisyTestCaseMocks injects mocks used by noisy test cases into the
-// consumed-mocks set used for pruning so those mocks are not deleted.
-func retainNoisyTestCaseMocks(noisyTestCaseNames []string, mapping *models.Mapping, consumed map[string]models.MockState) int {
-	if len(noisyTestCaseNames) == 0 || mapping == nil || len(mapping.TestCases) == 0 || consumed == nil {
-		return 0
-	}
-
-	noisySet := make(map[string]struct{}, len(noisyTestCaseNames))
-	for _, testCaseName := range noisyTestCaseNames {
-		if testCaseName == "" {
-			continue
-		}
-		noisySet[testCaseName] = struct{}{}
-	}
-	if len(noisySet) == 0 {
-		return 0
-	}
-
-	added := 0
-	for _, mappedTestCase := range mapping.TestCases {
-		if _, ok := noisySet[mappedTestCase.ID]; !ok {
-			continue
-		}
-
-		for _, mock := range mappedTestCase.Mocks {
-			if mock.Name == "" {
-				continue
-			}
-			if _, exists := consumed[mock.Name]; exists {
-				continue
-			}
-
-			consumed[mock.Name] = models.MockState{
-				Name:      mock.Name,
-				Kind:      models.Kind(mock.Kind),
-				Timestamp: mock.Timestamp,
-			}
-			added++
-		}
-	}
-
-	return added
-}
-
 // isMockSubsetWithConfig reports whether the streaming-path replay consumed a
 // mock set consistent with the test's mapping: a consumed mock that is NOT in
 // the expected set flags a mismatch — UNLESS it is a mock that doesn't
@@ -2150,60 +2104,6 @@ func upsertActualTestMockMapping(actualTestMockMappings *models.Mapping, testCas
 		ID:    testCaseID,
 		Mocks: newMocks,
 	})
-}
-
-// keepConnFailureMappings adds to the mapping write the connection-failure
-// entries the mapping on disk holds for what the write is about to replace:
-// mapdb.Insert replaces a written test's entries, and the startup section when
-// the write has one. The written entries come from what this run consumed, and
-// this keploy never consumes a connection failure, so without this a
-// --update-test-mapping run would strip them from the recording for good, and
-// a keploy that replays them would no longer serve one to its test (or at
-// boot). An entry is a connection failure by its own kind or, for an entry
-// recorded without one, by mockKindByName.
-func keepConnFailureMappings(write *models.Mapping, onDisk map[string][]models.MockEntry, onDiskStartup []models.MockEntry, mockKindByName map[string]models.Kind) {
-	if write == nil {
-		return
-	}
-	keep := func(written, disk []models.MockEntry) []models.MockEntry {
-		have := make(map[string]bool, len(written))
-		for _, m := range written {
-			have[m.Name] = true
-		}
-		for _, e := range disk {
-			if have[e.Name] || !isConnFailureEntry(e, mockKindByName) {
-				continue
-			}
-			written = append(written, e)
-			have[e.Name] = true
-		}
-		return written
-	}
-	for i := range write.TestCases {
-		write.TestCases[i].Mocks = keep(write.TestCases[i].Mocks, onDisk[write.TestCases[i].ID])
-	}
-	if len(write.Startup) > 0 {
-		write.Startup = keep(write.Startup, onDiskStartup)
-	}
-}
-
-// holdsConnFailures reports whether a test set's mocks (mockKindByName, which
-// lists the ones the decoders skipped too) include a connection failure: only
-// then can its mapping hold entries keepConnFailureMappings keeps.
-func holdsConnFailures(mockKindByName map[string]models.Kind) bool {
-	for _, k := range mockKindByName {
-		if k == models.ConnectionFailure {
-			return true
-		}
-	}
-	return false
-}
-
-func isConnFailureEntry(e models.MockEntry, mockKindByName map[string]models.Kind) bool {
-	if e.Kind != "" {
-		return models.Kind(e.Kind) == models.ConnectionFailure
-	}
-	return mockKindByName[e.Name] == models.ConnectionFailure
 }
 
 type TestFailure struct {

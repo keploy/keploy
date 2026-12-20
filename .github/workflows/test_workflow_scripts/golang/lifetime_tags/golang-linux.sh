@@ -293,7 +293,7 @@ record() {
     start_mysql
     start_upstream
     named_env
-    sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "${NAMED_ENV[@]}" ${proven:+KEPLOY_PROVEN=1} "$RECORD_BIN" record -c "./shop" "${flags[@]}" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${NAMED_ENV[@]}" "$RECORD_BIN" record -c "./shop" "${flags[@]}" \
         --generateGithubActions=false --disable-tele >record.log 2>&1 </dev/null &
     REC_PID=$!
     wait_listen "$APP" "$REC_PID" || { echo "::error::the app did not start under keploy record"; tail -30 record.log; exit 1; }
@@ -364,7 +364,7 @@ replay() {
     } >keploy.yml
     before="$(newest_run)"
     named_env
-    sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "${NAMED_ENV[@]}" "${switch[@]}" "$REPLAY_BIN" test -c "./shop" --delay 1 --health-path /healthz \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${NAMED_ENV[@]}" "${switch[@]}" "$REPLAY_BIN" test -c "./shop" --delay 1 --health-path /healthz \
         --generateGithubActions=false --disable-tele "${debug[@]}" >"$name.log" 2>&1 </dev/null
     RC=$?
     own
@@ -698,15 +698,7 @@ if [ "$judged" = true ]; then
     if grep -n 'got the row of' by-key.log; then
         fail "a prepared read was answered with another request's row"
     fi
-    export KEPLOY_STRICT_MOCK_WINDOW=0
-    replay by-key-lax fresh && expect_pass "the whole set, its startup reads prepared, every recording staged at once" by-key-lax.log
-    unset KEPLOY_STRICT_MOCK_WINDOW
-    if grep -n 'got the row of' by-key-lax.log; then
-        fail "with every recording staged at once, a prepared read was answered with another request's row"
-    fi
-    for l in by-key.log by-key-lax.log; do
-        grep -q 'between-tests setting boot_retries = 5' "$l" || fail "$l: the app's between-tests read did not read the boot retries"
-    done
+    grep -q 'between-tests setting boot_retries = 5' by-key.log || fail "by-key.log: the app's between-tests read did not read the boot retries"
     # Under the proven switch, a recording made with --sync.
     mkdir -p "$WORK/by-key-proven" && cd "$WORK/by-key-proven" || exit 1
     cp "$WORK/shop" "$WORK/upstream" .

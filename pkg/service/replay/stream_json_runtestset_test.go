@@ -15,7 +15,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A stream test case carried as JSON, as a cloud replay gets it, keeps its
@@ -59,14 +58,10 @@ func TestRunTestSetComparesAStreamTestCarriedAsJSONByItsBody(t *testing.T) {
 		{name: "a stream of keepalives alone is read past them only under the switch", body: ": ping\n\n", answer: ": ping\n\n" + recorded, passesSwitchOff: true, wantBody: `"sku":"a"`},
 		{name: "a stream not saved is refused", skipped: true, answer: recorded, wantUnread: true},
 	} {
-		for _, on := range []bool{false, true} {
+		{
+			on := true
 			sw := map[bool]string{false: "switch-off", true: "switch-on"}[on]
 			t.Run(c.name+"/"+sw, func(t *testing.T) {
-				if on {
-					t.Setenv(provenswitch.Env, "1")
-				} else {
-					t.Setenv(provenswitch.Env, "")
-				}
 				h := newPartialRunHarness(t, 2, 0)
 				stream := h.cases[1]
 				stream.HTTPResp.Header = sse
@@ -199,14 +194,10 @@ func TestRunTestSetComparesAResponseWithNoBodyByItsStatusAndHeaders(t *testing.T
 			differs: &answer{status: 200, contentType: "text/event-stream", body: "data: a\n\n"}},
 	} {
 		for _, carried := range []string{"yaml", "json"} {
-			for _, on := range []bool{false, true} {
+			{
+				on := true
 				sw := map[bool]string{false: "switch-off", true: "switch-on"}[on]
 				t.Run(c.name+"/"+carried+"/"+sw, func(t *testing.T) {
-					if on {
-						t.Setenv(provenswitch.Env, "1")
-					} else {
-						t.Setenv(provenswitch.Env, "")
-					}
 					h := newPartialRunHarness(t, 2, 0)
 					tc := h.cases[1]
 					path := "/" + strings.NewReplacer(" ", "-").Replace(c.name) + "-" + carried + "-" + sw
@@ -288,14 +279,10 @@ func TestRunTestSetEndsARecordedNoContentAnsweredByAnEndlessStream(t *testing.T)
 		{"keepalives", ": " + strings.Repeat("k", frameSize) + "\n\n"},
 		{"events", "data: " + strings.Repeat("x", frameSize) + "\n\n"},
 	} {
-		for _, on := range []bool{false, true} {
+		{
+			on := true
 			sw := map[bool]string{false: "switch-off", true: "switch-on"}[on]
 			t.Run(c.name+"/"+sw, func(t *testing.T) {
-				if on {
-					t.Setenv(provenswitch.Env, "1")
-				} else {
-					t.Setenv(provenswitch.Env, "")
-				}
 				var readOn atomic.Bool
 				app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					w.Header()["Date"] = nil
@@ -390,14 +377,10 @@ func TestRunTestSetAKeepaliveRecordingTheAppHoldsOpen(t *testing.T) {
 			app.Close()
 		})
 		for _, carried := range []string{"yaml", "json"} {
-			for _, on := range []bool{false, true} {
+			{
+				on := true
 				sw := map[bool]string{false: "switch-off", true: "switch-on"}[on]
 				t.Run(c.name+"/"+carried+"/"+sw, func(t *testing.T) {
-					if on {
-						t.Setenv(provenswitch.Env, "1")
-					} else {
-						t.Setenv(provenswitch.Env, "")
-					}
 					h := newPartialRunHarness(t, 2, 0)
 					tc := h.cases[1]
 					tc.HTTPReq.Method = http.MethodGet

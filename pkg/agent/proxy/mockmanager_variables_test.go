@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -48,7 +47,6 @@ func runSet(t *testing.T) (mm *MockManager, use1, fetch, use2 *models.Mock) {
 // it, and its start-up binds the run's anew. Without NewVariableSet each test
 // begins with nothing bound, as before.
 func TestARunsBindingIsEveryTestsUntilTheNextSet(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, newSet := range []bool{true, false} {
 		mm, use1, fetch, use2 := runSet(t)
 		if newSet {
@@ -113,7 +111,6 @@ func namedVar(m *models.Mock, name string) *models.Mock {
 // other bound as another variable recorded with another value is a miss: the
 // first test never begins with two variables at one live value.
 func TestTheStartUpAndTheFirstTestsCallInFlightKeepTheirValuesApart(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, aheadFirst := range []bool{true, false} {
 		boot := namedVar(varMockOf("boot", "/session", "s-rec", false, models.LifetimeSession), "run-session")
 		fetch := namedVar(varMockOf("fetch", "/order", "o-rec", false, models.LifetimePerTest), "order")
@@ -145,12 +142,8 @@ func TestTheStartUpAndTheFirstTestsCallInFlightKeepTheirValuesApart(t *testing.T
 // switch off Mock leaves the variables as they were, and a test begins with
 // nothing bound, as before.
 func TestMockBeginsTheSetsVariablesUnderTheSwitch(t *testing.T) {
-	for _, on := range []bool{true, false} {
-		if on {
-			t.Setenv(provenswitch.Env, "1")
-		} else {
-			t.Setenv(provenswitch.Env, "")
-		}
+	{
+		on := true
 		p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 		// Preseeded so Mock() leaves the host's /etc/nsswitch.conf alone (see
 		// testProxy).
@@ -187,7 +180,6 @@ func TestMockBeginsTheSetsVariablesUnderTheSwitch(t *testing.T) {
 // start-up binds after it is the run's, every test's of the set, and the
 // next set's Mock forgets it, its start-up binding the run's anew.
 func TestKeployTestsStartUpBindsForEveryTestOfItsSet(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 	// Preseeded so Mock() leaves the host's /etc/nsswitch.conf alone (see
 	// testProxy).
@@ -277,7 +269,6 @@ var testOpenings = []struct {
 // false pass. A call checked before the test opened binds stale once it did,
 // and is checked again.
 func TestATestsOwnBindAsItOpensIsTheTestsNeverTheRuns(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, o := range testOpenings {
 		t.Run(o.name, func(t *testing.T) {
 			own1 := varMock("own-1", "/own-1", false, models.LifetimePerTest)
@@ -328,7 +319,6 @@ func liveLine(msg string) (*zap.Logger, *atomic.Pointer[func()]) {
 // is on its way. Opened in two steps, the bind raced the variables' begin,
 // and landed in the run's whenever it got there first.
 func TestATestsMocksGoLiveInTheStepThatBeginsItsVariables(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name, line string
 		exact      bool
@@ -386,7 +376,6 @@ func TestATestsMocksGoLiveInTheStepThatBeginsItsVariables(t *testing.T) {
 // value its request gave winning over a carried one of its name; never what
 // a call it did not answer bound there.
 func TestATestOpensCarryingWhatItsCallsInFlightBound(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, given := range [][]models.VariableBinding{nil, {{Name: "g", Value: "given"}, {Name: "id", Value: "from-the-request"}}} {
 		fetch := exactMock("fetch", time.Second, models.LifetimePerTest)
 		own := exactMock("own-2", 2*time.Second, models.LifetimePerTest)
@@ -424,7 +413,6 @@ func TestATestOpensCarryingWhatItsCallsInFlightBound(t *testing.T) {
 // start-up is checked beside nothing that scope held, so it binds the run's
 // values freely.
 func TestANewSetBeginsTheScopeBegunEarlyAfresh(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	mm := stagedManager(t, nil, nil)
 	mm.NewVariableSet()
 	ahead := mm.AheadVariables()
@@ -454,7 +442,6 @@ func TestANewSetBeginsTheScopeBegunEarlyAfresh(t *testing.T) {
 // Under exact serving the start-up is served the pool alone, and its
 // bindings are the run's (TestKeployTestsStartUpBindsForEveryTestOfItsSet).
 func TestAStartUpServedEveryTestsRecordingsKeepsNoRuns(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	own1 := varMock("own-1", "/own-1", false, models.LifetimePerTest)
 	use2 := varMock("use-2", "/use-2", true, models.LifetimePerTest)
 	use2.Spec.ReqTimestampMock, use2.Spec.ResTimestampMock = exactT0.Add(5*time.Second), exactT0.Add(5*time.Second+time.Millisecond)
@@ -484,7 +471,6 @@ func TestAStartUpServedEveryTestsRecordingsKeepsNoRuns(t *testing.T) {
 // later test, whose call only uses the variable, misses. Once exact serving
 // serves the pool, the start-up's bindings are the run's again.
 func TestASetsMockAgainKeepsWhatItsStagingDecidedOfTheRuns(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, staging := range []string{"a staging", "a three-tier staging", "a test's window opened from BaseTime"} {
 		own1 := varMock("own-1", "/own-1", false, models.LifetimePerTest)
 		use2 := varMock("use-2", "/use-2", true, models.LifetimePerTest)
@@ -525,7 +511,6 @@ func TestASetsMockAgainKeepsWhatItsStagingDecidedOfTheRuns(t *testing.T) {
 // the run's again. Each set is begun in keploy test's order: Mock, exact
 // serving on, the staging, the pool.
 func TestGoingExactAfterAStartUpServedEveryTestsRecordingsKeepsNoRuns(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	own1 := varMock("own-1", "/own-1", false, models.LifetimePerTest)
 	use2 := varMock("use-2", "/use-2", true, models.LifetimePerTest)
 	use2.Spec.ReqTimestampMock, use2.Spec.ResTimestampMock = exactT0.Add(5*time.Second), exactT0.Add(5*time.Second+time.Millisecond)
@@ -576,7 +561,6 @@ func TestGoingExactAfterAStartUpServedEveryTestsRecordingsKeepsNoRuns(t *testing
 // With no mock manager there is nothing to open: a test given values is
 // refused, a window given none stages nothing, as SetMocksWithWindow.
 func TestTheProxyOpensATestWithItsVariables(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 	// Preseeded so Mock() leaves the host's /etc/nsswitch.conf alone (see
 	// testProxy).

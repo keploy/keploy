@@ -15,7 +15,6 @@ import (
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -155,7 +154,7 @@ func (a *Agent) mockBackgroundRules() string {
 // nil with the switch off: every background recording is then the
 // background's in a test's window too, as before. Caller holds a.provenMu.
 func plainStartupNames(background []string, worker map[string][]string) []string {
-	if !provenswitch.On() || len(background) == 0 {
+	if len(background) == 0 {
 		return nil
 	}
 	inWorker := map[string]bool{}
@@ -173,43 +172,6 @@ func plainStartupNames(background []string, worker map[string][]string) []string
 	return out
 }
 
-// serveUnsetBackground arms ONLY the shared ServeExactBackground engine (and
-// seeds the background recordings on the proxy) when KEPLOY_PROVEN is unset.
-// It never calls ServeExactPool or ServeExactTest, so m.exactView() stays nil
-// and a test's own calls continue to run through main's exact legacy scope
-// path (stageScope / SetScopeMocks / UpdateMockParams).
-func (a *Agent) serveUnsetBackground(_ context.Context) error {
-	es, err := a.exactServer()
-	if err != nil {
-		return nil
-	}
-	a.provenMu.Lock()
-	bgNames := slices.Clone(a.proven.background)
-	a.provenMu.Unlock()
-	if len(bgNames) == 0 {
-		return a.serveBackgroundExactly(es, "", nil, nil)
-	}
-	if err := a.stageBackgroundExactly(es, models.RecordedWithS12Routing); err != nil {
-		return err
-	}
-	if err := a.serveKeyBackground(es, models.PoolKeyNone); err != nil {
-		return err
-	}
-	if storageInterface, exists := a.clientMocks.Load(uint64(0)); exists {
-		storage := storageInterface.(*ClientMockStorage)
-		storage.mu.RLock()
-		residentFiltered := make([]*models.Mock, len(storage.filtered))
-		originalUnfiltered := make([]*models.Mock, len(storage.unfiltered))
-		copy(residentFiltered, storage.filtered)
-		copy(originalUnfiltered, storage.unfiltered)
-		disk := storage.diskMocks
-		unfDisk := storage.unfilteredDisk
-		storage.mu.RUnlock()
-		a.seedBackgroundRecordings(models.MockFilterParams{BackgroundMocks: bgNames}, [][]*models.Mock{residentFiltered, originalUnfiltered}, disk, unfDisk)
-	}
-	return nil
-}
-
 // hasDeclaredStartupRule reports whether the staged replay set carries a
 // declared kind: background rule with startup: true (SetScopeStartupRules).
 // Plain recorded startup: entries written by keploy mock record do NOT set
@@ -221,24 +183,10 @@ func (a *Agent) hasDeclaredStartupRule() bool {
 	return a.proven.startupRules
 }
 
-// backgroundKeysLocked returns the pool/worker keys to read for key. Under
-// KEPLOY_PROVEN=1 (or when a process key was claimed), it returns key and
-// models.PoolKeyNone while keeping other package keys isolated. In an
-// unclaimed KEPLOY_PROVEN-unset single-process run, it returns all keys in
-// sorted order so recordings captured under any key remain reachable.
+// backgroundKeysLocked returns the pool/worker keys to read for key: key and
+// models.PoolKeyNone while keeping other package keys isolated.
 // Caller holds a.provenMu.
 func (a *Agent) backgroundKeysLocked(key string) []string {
-	if !provenswitch.On() && a.proven.key == "" {
-		kset := make(map[string]struct{}, len(a.proven.pool)+len(a.proven.worker)+1)
-		kset[models.PoolKeyNone] = struct{}{}
-		for k := range a.proven.pool {
-			kset[k] = struct{}{}
-		}
-		for k := range a.proven.worker {
-			kset[k] = struct{}{}
-		}
-		return slices.Sorted(maps.Keys(kset))
-	}
 	keys := []string{key}
 	if key != models.PoolKeyNone {
 		keys = append(keys, models.PoolKeyNone)
@@ -786,7 +734,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 	a.seedConsumedRewinds(params)
 	switch {
 	case ex.Stage:
-		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
+		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil)
 		staging := params
 		staging.Exact = nil
 		// Exact serving goes on, with no pool, before the stage lands: no
@@ -895,7 +843,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if err := a.serveWorkerExactly(es); err != nil {
 			return err
 		}
-		a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, false)
+		a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames)
 		if len(ex.Concurrent) > 0 {
 			return a.serveTestConcurrently(es, ex, owned, open)
 		}
@@ -916,7 +864,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		// Exact serving's pool call begins no test: replace the active absent
 		// agent-header sets with nil before pool/ahead mocks go live so
 		// the previous test's values never leak into between-test calls.
-		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
+		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil)
 		if err := a.servePoolAhead(es, pool, ex.Ahead); err != nil {
 			return err
 		}
@@ -1542,7 +1490,7 @@ func reachableWorker(worker []models.MockEntry, reachedTest map[string]bool, rea
 // settles one (a staging that names them, under the proven switch), else
 // today's ("").
 func (a *Agent) stagingRules(ex *models.ExactServing) string {
-	if ex == nil || ex.Background != models.RecordedWithS12Routing || !provenswitch.On() {
+	if ex == nil || ex.Background != models.RecordedWithS12Routing {
 		return ""
 	}
 	return models.RecordedWithS12Routing
