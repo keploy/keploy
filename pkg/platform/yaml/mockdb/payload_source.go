@@ -1,7 +1,6 @@
 package mockdb
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -126,9 +125,11 @@ func (s *payloadSource) LoadDocument(ctx context.Context, at models.PayloadAt) (
 		}
 		return nil, fmt.Errorf("failed to read back mock %q from the mock file %s: %w", at.Name, s.path, err)
 	}
-	// The file is the one read (openVerified); a document that no longer
-	// names the mock means the file changed in place.
-	if !bytes.Contains(data, []byte(at.Name)) {
+	// The file is the one read (openVerified); a document at this place that
+	// is not named exactly the mock (its top-level name, not a substring:
+	// "mock-1" is also in "mock-10" and in bodies) means the file changed in
+	// place, as readAndDecodeAt finds by decoding it.
+	if name, _, ok := mockDocHeader(data, s.format); !ok || name != at.Name {
 		return nil, fmt.Errorf("the mock file %s changed in place after its mocks were read: mock %q is no longer where it was read from", s.path, at.Name)
 	}
 	return data, nil

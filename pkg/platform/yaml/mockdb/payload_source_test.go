@@ -355,3 +355,27 @@ func TestRecordedDocument(t *testing.T) {
 		t.Fatalf("a replaced file: %v, want ErrPayloadFileReplaced", err)
 	}
 }
+
+// RecordedDocument refuses a document changed in place to one whose name only
+// contains the mock's (mock-1 -> mock-10): the name is compared exactly, as
+// WithPayload's decode does, so another mock's bytes are never handed back.
+func TestRecordedDocumentComparesTheNameExactly(t *testing.T) {
+	ctx := context.Background()
+	content := grpcDoc("mock-1", "/a.A/One") + "---\n" + grpcDoc("mock-2", "/a.A/Two")
+	_, path, mocks := indexOne(t, yaml.FormatYAML, content)
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Replace(content, "name: mock-1\n", "name: mock-10\n", 1)
+	if _, err := f.WriteAt([]byte(changed), 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := mocks[0].WithPayload(ctx); err == nil {
+		t.Fatal("precondition: WithPayload read the changed document back")
+	}
+	if doc, _, ok, err := mocks[0].RecordedDocument(ctx); err == nil || ok {
+		t.Fatalf("RecordedDocument handed back %q (ok=%v), want the changed-in-place error", doc, ok)
+	}
+}
