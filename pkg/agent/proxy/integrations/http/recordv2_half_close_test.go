@@ -81,26 +81,24 @@ func wantHeldOnce(t *testing.T, mocks []*models.Mock, shapeBody string, sent sen
 func TestRecordV2_ThroughTheRelayAHalfClosedAppThatReadToTheUpstreamsEndIsHeld(t *testing.T) {
 	for _, shape := range partAnswers {
 		for _, up := range upstreamEnds {
-			{
-				proven := "1"
-				for _, order := range ownEndOrders {
-					t.Run(shape.name+"/"+up.name+"/"+order.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-						c := newRelayedConn(t)
-						halfClosedAppTakes(t, c, order.appFirst, shape.read)
-						upstreamEndsAfter(t, c, up.reset)
-						_ = c.app.SetReadDeadline(time.Now().Add(10 * time.Second))
-						n, err := c.app.Read(make([]byte, 1))
-						if n != 0 || !up.reset && !errors.Is(err, io.EOF) || up.reset && !neterr.IsConnReset(err) {
-							t.Fatalf("the half-closed app read %d byte(s), %v, "+
-								"after the answer; want the upstream's end (io.EOF for a close, ECONNRESET for a reset)", n, err)
-						}
-						mocks := c.end(t)
-						if c.sess.EndedWhereClientStopped() {
-							t.Fatal("the relay said the app stopped taking the stream, though it read all the upstream sent")
-						}
-						wantHeldOnce(t, mocks, shape.body, shape.sent)
-					})
-				}
+			proven := "1"
+			for _, order := range ownEndOrders {
+				t.Run(shape.name+"/"+up.name+"/"+order.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+					c := newRelayedConn(t)
+					halfClosedAppTakes(t, c, order.appFirst, shape.read)
+					upstreamEndsAfter(t, c, up.reset)
+					_ = c.app.SetReadDeadline(time.Now().Add(10 * time.Second))
+					n, err := c.app.Read(make([]byte, 1))
+					if n != 0 || !up.reset && !errors.Is(err, io.EOF) || up.reset && !neterr.IsConnReset(err) {
+						t.Fatalf("the half-closed app read %d byte(s), %v, "+
+							"after the answer; want the upstream's end (io.EOF for a close, ECONNRESET for a reset)", n, err)
+					}
+					mocks := c.end(t)
+					if c.sess.EndedWhereClientStopped() {
+						t.Fatal("the relay said the app stopped taking the stream, though it read all the upstream sent")
+					}
+					wantHeldOnce(t, mocks, shape.body, shape.sent)
+				})
 			}
 		}
 	}
@@ -118,26 +116,24 @@ func TestRecordV2_ThroughTheRelayAHalfClosedAppThatReadToTheUpstreamsEndIsHeld(t
 func TestRecordV2_ThroughTheRelayAHalfClosedAppThatTookPartThenClosedIsHeld(t *testing.T) {
 	for _, shape := range partAnswers {
 		for _, up := range upstreamEnds {
-			{
-				proven := "1"
-				t.Run(
-					shape.name+"/"+up.name+"/it gave up or its process exited/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-						for _, order := range ownEndOrders {
-							c := newRelayedConn(t)
-							halfClosedAppTakes(t, c, order.appFirst, shape.read)
-							c.clientEnd.Store(uint32(supervisor.EndMayBeFault))
-							if err := c.app.Close(); err != nil {
-								t.Fatal(err)
-							}
-							upstreamEndsAfter(t, c, up.reset)
-							mocks := c.end(t)
-							if !c.sess.ClientEndedBeforeDest() {
-								t.Fatalf("%s: the relay's look as it read the upstream's end did not find the app's FIN in", order.name)
-							}
-							wantHeldOnce(t, mocks, shape.body, shape.sent)
+			proven := "1"
+			t.Run(
+				shape.name+"/"+up.name+"/it gave up or its process exited/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+					for _, order := range ownEndOrders {
+						c := newRelayedConn(t)
+						halfClosedAppTakes(t, c, order.appFirst, shape.read)
+						c.clientEnd.Store(uint32(supervisor.EndMayBeFault))
+						if err := c.app.Close(); err != nil {
+							t.Fatal(err)
 						}
-					})
-			}
+						upstreamEndsAfter(t, c, up.reset)
+						mocks := c.end(t)
+						if !c.sess.ClientEndedBeforeDest() {
+							t.Fatalf("%s: the relay's look as it read the upstream's end did not find the app's FIN in", order.name)
+						}
+						wantHeldOnce(t, mocks, shape.body, shape.sent)
+					}
+				})
 		}
 	}
 }

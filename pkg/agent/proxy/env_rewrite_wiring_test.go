@@ -34,36 +34,34 @@ func (p envRewriteProbe) MockOutgoing(ctx context.Context, _ net.Conn, _ *models
 // ctx, and clears them on the next session without rewrites, in both
 // KEPLOY_PROVEN modes.
 func TestProxyMockCarriesEnvRewritesToParserCtx(t *testing.T) {
-	{
-		on := true
-		t.Run(fmt.Sprintf("proven=%v", on), func(t *testing.T) {
-			upstream := keepAliveHTTPUpstream(t)
-			cfg := config.New()
-			cfg.Agent.Mode = models.MODE_TEST
-			p := New(zap.NewNop(), fakeDestInfo{dest: ipv4Dest(t, upstream)}, cfg)
-			probe := envRewriteProbe{saw: make(chan []models.EnvRewrite, 1)}
-			p.Integrations = map[integrations.IntegrationType]integrations.Integrations{"probe": probe}
-			p.integrationsPriority = []ParserPriority{{Priority: 1, ParserType: "probe"}}
-			opts := models.OutgoingOptions{DisableMysqlAutoDetect: true, Mocking: true}
-			rw := []models.EnvRewrite{{Key: "CLOUD_VPC", Recorded: "vpc-prod", Replayed: "vpc-replay"}}
-			round := func(ctx context.Context) []models.EnvRewrite {
-				_ = p.Mock(ctx, opts)
-				app, src := acceptedConn(t)
-				done := make(chan error, 1)
-				go func() { done <- p.handleConnection(context.Background(), src) }()
-				if _, err := io.WriteString(app, "GET /q HTTP/1.1\r\nHost: dependency\r\n\r\n"); err != nil {
-					t.Fatal(err)
-				}
-				saw := awaitEvent(t, probe.saw, "parser handed the connection")
-				_ = awaitEvent(t, done, "handleConnection returning")
-				return saw
+	on := true
+	t.Run(fmt.Sprintf("proven=%v", on), func(t *testing.T) {
+		upstream := keepAliveHTTPUpstream(t)
+		cfg := config.New()
+		cfg.Agent.Mode = models.MODE_TEST
+		p := New(zap.NewNop(), fakeDestInfo{dest: ipv4Dest(t, upstream)}, cfg)
+		probe := envRewriteProbe{saw: make(chan []models.EnvRewrite, 1)}
+		p.Integrations = map[integrations.IntegrationType]integrations.Integrations{"probe": probe}
+		p.integrationsPriority = []ParserPriority{{Priority: 1, ParserType: "probe"}}
+		opts := models.OutgoingOptions{DisableMysqlAutoDetect: true, Mocking: true}
+		rw := []models.EnvRewrite{{Key: "CLOUD_VPC", Recorded: "vpc-prod", Replayed: "vpc-replay"}}
+		round := func(ctx context.Context) []models.EnvRewrite {
+			_ = p.Mock(ctx, opts)
+			app, src := acceptedConn(t)
+			done := make(chan error, 1)
+			go func() { done <- p.handleConnection(context.Background(), src) }()
+			if _, err := io.WriteString(app, "GET /q HTTP/1.1\r\nHost: dependency\r\n\r\n"); err != nil {
+				t.Fatal(err)
 			}
-			if got := round(models.WithEnvRewrites(context.Background(), rw)); !reflect.DeepEqual(got, rw) {
-				t.Fatalf("auto-replay session: parser ctx carried %v, want %v", got, rw)
-			}
-			if got := round(context.Background()); got != nil {
-				t.Fatalf("next session without rewrites: parser ctx still carried %v (leak)", got)
-			}
-		})
-	}
+			saw := awaitEvent(t, probe.saw, "parser handed the connection")
+			_ = awaitEvent(t, done, "handleConnection returning")
+			return saw
+		}
+		if got := round(models.WithEnvRewrites(context.Background(), rw)); !reflect.DeepEqual(got, rw) {
+			t.Fatalf("auto-replay session: parser ctx carried %v, want %v", got, rw)
+		}
+		if got := round(context.Background()); got != nil {
+			t.Fatalf("next session without rewrites: parser ctx still carried %v (leak)", got)
+		}
+	})
 }

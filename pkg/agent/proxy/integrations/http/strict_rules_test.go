@@ -15,7 +15,7 @@ import (
 // other.
 func matchWithURLNoise(t *testing.T, db *mockMemDb, r *req, urlNoise []string) (bool, *models.Mock, *matchDiag) {
 	t.Helper()
-	ok, stub, diag, err := newHTTP().match(context.Background(), r, db, nil, nil, urlNoise, true, false, false, true, true)
+	ok, stub, diag, err := newHTTP().match(context.Background(), r, db, nil, nil, urlNoise, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestVariables_URLNoiseWidensTheComparison(t *testing.T) {
 		models.MockVariables{"orderId": bindV("ord-rec", "body.id")}), 0)
 	db := &varDb{perTest: []*models.Mock{create, read}}
 	call := func(r *req) bool {
-		ok, _, _, err := h.match(context.Background(), r, db, nil, nil, []string{`ts=\d+`, `^\d{3}$`}, true, false, false, true, true)
+		ok, _, _, err := h.match(context.Background(), r, db, nil, nil, []string{`ts=\d+`, `^\d{3}$`}, true)
 		if err != nil {
 			t.Fatal(err)
 		}

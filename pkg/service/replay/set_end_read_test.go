@@ -62,29 +62,27 @@ func TestRunTestSet_OnlyTheSetsEndReadIsMarked(t *testing.T) {
 // switch, where it makes that read (unclaimedCalls): an agent's parsers hold
 // a call for a later test of the set only then.
 func TestTheSessionSaysItReadsSetEndsOnlyUnderTheSwitch(t *testing.T) {
-	{
-		on := true
-		provenOn(t, on)
-		f := &latchInstr{}
-		r := &Replayer{logger: zap.NewNop(), instrumentation: f}
-		if err := r.mockOutgoingForTestSet(context.Background(), "test-set-0", models.OutgoingOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		if f.opts.ReadsSetEnds != on {
-			t.Fatalf("switch %v: the set's session said ReadsSetEnds=%v", on, f.opts.ReadsSetEnds)
-		}
+	on := true
+	provenOn(t, on)
+	f := &latchInstr{}
+	r := &Replayer{logger: zap.NewNop(), instrumentation: f}
+	if err := r.mockOutgoingForTestSet(context.Background(), "test-set-0", models.OutgoingOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if f.opts.ReadsSetEnds != on {
+		t.Fatalf("switch %v: the set's session said ReadsSetEnds=%v", on, f.opts.ReadsSetEnds)
+	}
 
-		rf := &rearmInstr{storeTakesEffect: true}
-		filtered, unfiltered, consumed, cases := rearmSessionArgs()
-		if err := newRearmReplayer(rf).ensureAgentHoldsStoredMocks(context.Background(), "run-1", "test-set-0", models.OutgoingOptions{}, filtered, unfiltered, consumed, false, cases); err != nil {
-			t.Fatal(err)
-		}
-		rf.mu.Lock()
-		reads := rf.outgoingOpts.ReadsSetEnds
-		rf.mu.Unlock()
-		if reads != on {
-			t.Fatalf("switch %v: the repair's re-registration said ReadsSetEnds=%v", on, reads)
-		}
+	rf := &rearmInstr{storeTakesEffect: true}
+	filtered, unfiltered, consumed, cases := rearmSessionArgs()
+	if err := newRearmReplayer(rf).ensureAgentHoldsStoredMocks(context.Background(), "run-1", "test-set-0", models.OutgoingOptions{}, filtered, unfiltered, consumed, false, cases); err != nil {
+		t.Fatal(err)
+	}
+	rf.mu.Lock()
+	reads := rf.outgoingOpts.ReadsSetEnds
+	rf.mu.Unlock()
+	if reads != on {
+		t.Fatalf("switch %v: the repair's re-registration said ReadsSetEnds=%v", on, reads)
 	}
 }
 

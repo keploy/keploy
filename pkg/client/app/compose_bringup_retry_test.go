@@ -115,21 +115,19 @@ func TestTheRunsRetryOfTheBringUpOnACrashKeployStoppedTheStackOn(t *testing.T) {
 // halt, before the app), and no retry is kept for it. Record and test, both
 // KEPLOY_PROVEN modes.
 func TestAnUpThatReturnedOnADependencysCrashEndsTheRunOnIt(t *testing.T) {
-	{
-		proven := "1"
-		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-			d := newAbortDocker(time.Now().Add(-time.Minute))
-			d.containers["app-id"].state = container.State{Status: "created"}
-			at := time.Now().Add(-30 * time.Second)
-			d.add("flaky-id", "flaky", stateAt(at.Add(-time.Second), true, 1, at))
-			a := newAbortApp(d, "docker compose up --abort-on-container-exit", composeDoc(t, depCrashDoc))
-			a.Mode = mode
-			ended := a.composeAbortExited(context.Background())
-			h := a.composeAppHalt()
-			if !ended || h == nil || h.service != "flaky" || h.serviceCode != 1 || !h.beforeApp || h.bringUps != 0 || a.composeApp.depCrash.Load() != nil {
-				t.Fatalf("%s=%q %s: ended %v, halt %+v, crash kept %+v; want the run ended on flaky's crash before the app, no retry kept",
-					"KEPLOY_PROVEN", proven, mode, ended, h, a.composeApp.depCrash.Load())
-			}
+	proven := "1"
+	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
+		d := newAbortDocker(time.Now().Add(-time.Minute))
+		d.containers["app-id"].state = container.State{Status: "created"}
+		at := time.Now().Add(-30 * time.Second)
+		d.add("flaky-id", "flaky", stateAt(at.Add(-time.Second), true, 1, at))
+		a := newAbortApp(d, "docker compose up --abort-on-container-exit", composeDoc(t, depCrashDoc))
+		a.Mode = mode
+		ended := a.composeAbortExited(context.Background())
+		h := a.composeAppHalt()
+		if !ended || h == nil || h.service != "flaky" || h.serviceCode != 1 || !h.beforeApp || h.bringUps != 0 || a.composeApp.depCrash.Load() != nil {
+			t.Fatalf("%s=%q %s: ended %v, halt %+v, crash kept %+v; want the run ended on flaky's crash before the app, no retry kept",
+				"KEPLOY_PROVEN", proven, mode, ended, h, a.composeApp.depCrash.Load())
 		}
 	}
 }
@@ -252,14 +250,13 @@ func TestTheRetryWaitsForKeploysStopOfTheStack(t *testing.T) {
 // up runs, so that up starts it afresh instead of reusing a run keploy then
 // takes down. Both KEPLOY_PROVEN modes.
 func TestTheRetryOfTheBringUpBeginsOnceKeploysStopOfTheStackHasEnded(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_STUB_UP_CODE", "1")
-			release := make(chan struct{})
-			var released sync.Once
-			r := startStackRun(t, proven, func(d *stackDaemon) bool { return !d.running(runAgentName) }, func(a *App) {
-				a.setComposeUserAbort("docker compose up --exit-code-from runner", composeDoc(t, `
+	proven := "1"
+	t.Run("switch="+proven, func(t *testing.T) {
+		t.Setenv("KEPLOY_STUB_UP_CODE", "1")
+		release := make(chan struct{})
+		var released sync.Once
+		r := startStackRun(t, proven, func(d *stackDaemon) bool { return !d.running(runAgentName) }, func(a *App) {
+			a.setComposeUserAbort("docker compose up --exit-code-from runner", composeDoc(t, `
 services:
   app:
     image: app
@@ -269,35 +266,34 @@ services:
   flaky:
     image: flaky
 `))
-			})
-			// Before the run's own cleanup, which waits for run() to return.
-			t.Cleanup(func() { released.Do(func() { close(release) }) })
-			r.d.mu.Lock()
-			r.d.cs[runAppName].status = "created"
-			r.d.stopHeld = map[string]chan struct{}{"runner-1": release}
-			r.d.mu.Unlock()
-			r.d.add(&abortContainer{name: "flaky-1", service: "flaky", status: "running"},
-				&abortContainer{name: "runner-1", service: "runner", status: "running"})
-			stream := r.watchStream(t)
-			if err := r.d.exit("flaky-1", 1, "EXIT"); err != nil {
-				t.Fatal(err)
-			}
-			stream <- events.Message{Type: events.ContainerEventType, Action: events.ActionDie, TimeNano: time.Now().UnixNano(),
-				Actor: events.Actor{ID: "flaky-1", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "flaky", "exitCode": "1"}}}
-			eventually(t, "keploy's agent is stopped and the first up returns", func() bool { return trailAt(r.trail(t), "UP-DONE") >= 0 })
-			for end := time.Now().Add(2 * composeDepFailureBaseBackoff); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-				if trailAt(r.trail(t), "UP-RETRIED") >= 0 {
-					t.Fatalf("the retried up ran while keploy's stop of the stack was still taking runner-1 down:\n%s", strings.Join(r.trail(t), "\n"))
-				}
-			}
-			released.Do(func() { close(release) })
-			eventually(t, "the retried up runs once keploy's stop of the stack has ended", func() bool { return trailAt(r.trail(t), "UP-RETRIED") >= 0 })
-			trail := r.trail(t)
-			if stop, retried := trailAt(trail, "STOP runner-1"), trailAt(trail, "UP-RETRIED"); stop < 0 || retried < stop {
-				t.Fatalf("want runner-1 stopped, then the up retried:\n%s", strings.Join(trail, "\n"))
-			}
 		})
-	}
+		// Before the run's own cleanup, which waits for run() to return.
+		t.Cleanup(func() { released.Do(func() { close(release) }) })
+		r.d.mu.Lock()
+		r.d.cs[runAppName].status = "created"
+		r.d.stopHeld = map[string]chan struct{}{"runner-1": release}
+		r.d.mu.Unlock()
+		r.d.add(&abortContainer{name: "flaky-1", service: "flaky", status: "running"},
+			&abortContainer{name: "runner-1", service: "runner", status: "running"})
+		stream := r.watchStream(t)
+		if err := r.d.exit("flaky-1", 1, "EXIT"); err != nil {
+			t.Fatal(err)
+		}
+		stream <- events.Message{Type: events.ContainerEventType, Action: events.ActionDie, TimeNano: time.Now().UnixNano(),
+			Actor: events.Actor{ID: "flaky-1", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "flaky", "exitCode": "1"}}}
+		eventually(t, "keploy's agent is stopped and the first up returns", func() bool { return trailAt(r.trail(t), "UP-DONE") >= 0 })
+		for end := time.Now().Add(2 * composeDepFailureBaseBackoff); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if trailAt(r.trail(t), "UP-RETRIED") >= 0 {
+				t.Fatalf("the retried up ran while keploy's stop of the stack was still taking runner-1 down:\n%s", strings.Join(r.trail(t), "\n"))
+			}
+		}
+		released.Do(func() { close(release) })
+		eventually(t, "the retried up runs once keploy's stop of the stack has ended", func() bool { return trailAt(r.trail(t), "UP-RETRIED") >= 0 })
+		trail := r.trail(t)
+		if stop, retried := trailAt(trail, "STOP runner-1"), trailAt(trail, "UP-RETRIED"); stop < 0 || retried < stop {
+			t.Fatalf("want runner-1 stopped, then the up retried:\n%s", strings.Join(trail, "\n"))
+		}
+	})
 }
 
 // keploy's stop of the stack on a dependency's crash, while the run's up
@@ -305,17 +301,16 @@ services:
 // listing (compose's up starting a service whose wait the stop met), so the
 // up returns and the run does not hang on it. Both KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackStopsALateStarterOfTheRunsUpInEveryMode(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_STUB_UP_CODE", "1")
-			var late atomic.Bool
-			// compose's up returns once every container it attaches to is
-			// down: the late starter keeps it up until it is stopped.
-			r := startStackRun(t, proven, func(d *stackDaemon) bool {
-				return late.Load() && !d.running(runAgentName) && !d.running("runner-1")
-			}, func(a *App) {
-				a.setComposeUserAbort("docker compose up --exit-code-from runner", composeDoc(t, `
+	proven := "1"
+	t.Run("switch="+proven, func(t *testing.T) {
+		t.Setenv("KEPLOY_STUB_UP_CODE", "1")
+		var late atomic.Bool
+		// compose's up returns once every container it attaches to is
+		// down: the late starter keeps it up until it is stopped.
+		r := startStackRun(t, proven, func(d *stackDaemon) bool {
+			return late.Load() && !d.running(runAgentName) && !d.running("runner-1")
+		}, func(a *App) {
+			a.setComposeUserAbort("docker compose up --exit-code-from runner", composeDoc(t, `
 services:
   app:
     image: app
@@ -325,33 +320,32 @@ services:
   flaky:
     image: flaky
 `))
-			})
-			r.d.mu.Lock()
-			r.d.cs[runAppName].status = "created"
-			r.d.mu.Unlock()
-			r.d.add(&abortContainer{name: "flaky-1", service: "flaky", status: "running"})
-			stream := r.watchStream(t)
-			if err := r.d.exit("flaky-1", 1, "EXIT"); err != nil {
-				t.Fatal(err)
-			}
-			stream <- events.Message{Type: events.ContainerEventType, Action: events.ActionDie, TimeNano: time.Now().UnixNano(),
-				Actor: events.Actor{ID: "flaky-1", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "flaky", "exitCode": "1"}}}
-			var starts chan events.Message
-			select {
-			case starts = <-r.d.streams:
-			case <-time.After(30 * time.Second):
-				t.Fatal("keploy's stop of the stack did not watch the project's starts while the up ran")
-			}
-			r.d.add(&abortContainer{name: "runner-1", service: "runner", status: "running"})
-			late.Store(true)
-			starts <- events.Message{Type: events.ContainerEventType, Action: events.ActionStart, TimeNano: time.Now().UnixNano(),
-				Actor: events.Actor{ID: "runner-1", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "runner"}}}
-			eventually(t, "the late starter is stopped and the up returns", func() bool {
-				trail := r.trail(t)
-				return trailAt(trail, "STOP runner-1") >= 0 && trailAt(trail, "UP-DONE") >= 0
-			})
 		})
-	}
+		r.d.mu.Lock()
+		r.d.cs[runAppName].status = "created"
+		r.d.mu.Unlock()
+		r.d.add(&abortContainer{name: "flaky-1", service: "flaky", status: "running"})
+		stream := r.watchStream(t)
+		if err := r.d.exit("flaky-1", 1, "EXIT"); err != nil {
+			t.Fatal(err)
+		}
+		stream <- events.Message{Type: events.ContainerEventType, Action: events.ActionDie, TimeNano: time.Now().UnixNano(),
+			Actor: events.Actor{ID: "flaky-1", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "flaky", "exitCode": "1"}}}
+		var starts chan events.Message
+		select {
+		case starts = <-r.d.streams:
+		case <-time.After(30 * time.Second):
+			t.Fatal("keploy's stop of the stack did not watch the project's starts while the up ran")
+		}
+		r.d.add(&abortContainer{name: "runner-1", service: "runner", status: "running"})
+		late.Store(true)
+		starts <- events.Message{Type: events.ContainerEventType, Action: events.ActionStart, TimeNano: time.Now().UnixNano(),
+			Actor: events.Actor{ID: "runner-1", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "runner"}}}
+		eventually(t, "the late starter is stopped and the up returns", func() bool {
+			trail := r.trail(t)
+			return trailAt(trail, "STOP runner-1") >= 0 && trailAt(trail, "UP-DONE") >= 0
+		})
+	})
 }
 
 // keploy's stop of the stack for a dependency's crash ends, before the run's
@@ -363,14 +357,13 @@ services:
 // mid-run (137), so the retry recorded one test of six and the run never
 // ended. Both KEPLOY_PROVEN modes.
 func TestTheRetryOfTheBringUpWaitsForTheStopOfALateStarter(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_STUB_UP_CODE", "1")
-			release := make(chan struct{})
-			var released sync.Once
-			r := startStackRun(t, proven, nil, func(a *App) {
-				a.setComposeUserAbort("docker compose up --exit-code-from runner", composeDoc(t, `
+	proven := "1"
+	t.Run("switch="+proven, func(t *testing.T) {
+		t.Setenv("KEPLOY_STUB_UP_CODE", "1")
+		release := make(chan struct{})
+		var released sync.Once
+		r := startStackRun(t, proven, nil, func(a *App) {
+			a.setComposeUserAbort("docker compose up --exit-code-from runner", composeDoc(t, `
 services:
   app:
     image: app
@@ -380,50 +373,49 @@ services:
   flaky:
     image: flaky
 `))
-			})
-			// Before the run's own cleanup, which waits for run() to return.
-			t.Cleanup(func() { released.Do(func() { close(release) }) })
-			r.d.mu.Lock()
-			r.d.cs[runAppName].status = "created"
-			r.d.stopHeld = map[string]chan struct{}{"runner-1": release}
-			r.d.mu.Unlock()
-			r.d.add(&abortContainer{name: "flaky-1", service: "flaky", status: "running"})
-			stream := r.watchStream(t)
-			if err := r.d.exit("flaky-1", 1, "EXIT"); err != nil {
-				t.Fatal(err)
-			}
-			stream <- events.Message{Type: events.ContainerEventType, Action: events.ActionDie, TimeNano: time.Now().UnixNano(),
-				Actor: events.Actor{ID: "flaky-1", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "flaky", "exitCode": "1"}}}
-			var starts chan events.Message
-			select {
-			case starts = <-r.d.streams:
-			case <-time.After(30 * time.Second):
-				t.Fatal("keploy's stop of the stack did not watch the project's starts while the up ran")
-			}
-			r.d.add(&abortContainer{name: "runner-1", service: "runner", status: "running"})
-			starts <- events.Message{Type: events.ContainerEventType, Action: events.ActionStart, TimeNano: time.Now().UnixNano(),
-				Actor: events.Actor{ID: "runner-1", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "runner"}}}
-			eventually(t, "keploy's stop takes the agent and the late starter down", func() bool {
-				_, stopping := r.a.composeApp.stoppedRuns.Load("runner-1")
-				return stopping && !r.d.running(runAgentName)
-			})
-			// compose's up returns on the stopped agent (the app's dependency
-			// failed to start), the late starter still in its stop's grace.
-			if err := os.WriteFile(r.d.upEnds, nil, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			eventually(t, "the first up returns", func() bool { return trailAt(r.trail(t), "UP-DONE") >= 0 })
-			for end := time.Now().Add(2 * composeDepFailureBaseBackoff); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-				if trailAt(r.trail(t), "UP-RETRIED") >= 0 {
-					t.Fatalf("the retried up ran while keploy's stop of the stack was still taking the late starter runner-1 down:\n%s", strings.Join(r.trail(t), "\n"))
-				}
-			}
-			released.Do(func() { close(release) })
-			eventually(t, "the retried up runs once the late starter's stop has ended", func() bool { return trailAt(r.trail(t), "UP-RETRIED") >= 0 })
-			trail := r.trail(t)
-			if stop, retried := trailAt(trail, "STOP runner-1"), trailAt(trail, "UP-RETRIED"); stop < 0 || retried < stop {
-				t.Fatalf("want runner-1 stopped, then the up retried:\n%s", strings.Join(trail, "\n"))
-			}
 		})
-	}
+		// Before the run's own cleanup, which waits for run() to return.
+		t.Cleanup(func() { released.Do(func() { close(release) }) })
+		r.d.mu.Lock()
+		r.d.cs[runAppName].status = "created"
+		r.d.stopHeld = map[string]chan struct{}{"runner-1": release}
+		r.d.mu.Unlock()
+		r.d.add(&abortContainer{name: "flaky-1", service: "flaky", status: "running"})
+		stream := r.watchStream(t)
+		if err := r.d.exit("flaky-1", 1, "EXIT"); err != nil {
+			t.Fatal(err)
+		}
+		stream <- events.Message{Type: events.ContainerEventType, Action: events.ActionDie, TimeNano: time.Now().UnixNano(),
+			Actor: events.Actor{ID: "flaky-1", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "flaky", "exitCode": "1"}}}
+		var starts chan events.Message
+		select {
+		case starts = <-r.d.streams:
+		case <-time.After(30 * time.Second):
+			t.Fatal("keploy's stop of the stack did not watch the project's starts while the up ran")
+		}
+		r.d.add(&abortContainer{name: "runner-1", service: "runner", status: "running"})
+		starts <- events.Message{Type: events.ContainerEventType, Action: events.ActionStart, TimeNano: time.Now().UnixNano(),
+			Actor: events.Actor{ID: "runner-1", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "runner"}}}
+		eventually(t, "keploy's stop takes the agent and the late starter down", func() bool {
+			_, stopping := r.a.composeApp.stoppedRuns.Load("runner-1")
+			return stopping && !r.d.running(runAgentName)
+		})
+		// compose's up returns on the stopped agent (the app's dependency
+		// failed to start), the late starter still in its stop's grace.
+		if err := os.WriteFile(r.d.upEnds, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, "the first up returns", func() bool { return trailAt(r.trail(t), "UP-DONE") >= 0 })
+		for end := time.Now().Add(2 * composeDepFailureBaseBackoff); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if trailAt(r.trail(t), "UP-RETRIED") >= 0 {
+				t.Fatalf("the retried up ran while keploy's stop of the stack was still taking the late starter runner-1 down:\n%s", strings.Join(r.trail(t), "\n"))
+			}
+		}
+		released.Do(func() { close(release) })
+		eventually(t, "the retried up runs once the late starter's stop has ended", func() bool { return trailAt(r.trail(t), "UP-RETRIED") >= 0 })
+		trail := r.trail(t)
+		if stop, retried := trailAt(trail, "STOP runner-1"), trailAt(trail, "UP-RETRIED"); stop < 0 || retried < stop {
+			t.Fatalf("want runner-1 stopped, then the up retried:\n%s", strings.Join(trail, "\n"))
+		}
+	})
 }

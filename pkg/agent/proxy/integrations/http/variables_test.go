@@ -151,7 +151,7 @@ func matchVar(t *testing.T, h *HTTP, db *varDb, r *req) (bool, *models.Mock, *ma
 // matchVarIn is matchVar on a connection whose context is ctx.
 func matchVarIn(t *testing.T, ctx context.Context, h *HTTP, db *varDb, r *req) (bool, *models.Mock, *matchDiag) {
 	t.Helper()
-	ok, stub, diag, err := h.match(ctx, r, db, nil, nil, nil, true, false, false, true, true)
+	ok, stub, diag, err := h.match(ctx, r, db, nil, nil, nil, true)
 	if err != nil {
 		t.Fatalf("match: %v", err)
 	}
@@ -1023,7 +1023,7 @@ func TestVariables_ACorrelationIsNotHonouredUnderTheSwitch(t *testing.T) {
 	h := newHTTP()
 	db := &mockMemDb{mocks: []*models.Mock{correlationMock(recUUID, true)}, updateUnFilteredReturn: true}
 	live := jsonReq("POST", "/pay", `{"amount":10,"idempotencyKey":"`+newUUID+`"}`)
-	_, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true, false, false, true, true)
+	_, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1122,13 +1122,13 @@ func TestVariables_UserNoiseAndRedactedValuesAreKnownNoise(t *testing.T) {
 	m.Noise = []string{`^REDACTED_\d+$`}
 	db := &varDb{perTest: []*models.Mock{m}}
 	live := liveReq("POST", "/orders", `{"id":"l1","at":"t2","secret":"sk_live_9"}`)
-	ok, _, _, err := h.match(context.Background(), live, db, nil, map[string][]string{"at": {}}, nil, true, false, false, true, true)
+	ok, _, _, err := h.match(context.Background(), live, db, nil, map[string][]string{"at": {}}, nil, true)
 	if err != nil || !ok {
 		t.Fatalf("a drift under the user's noise and a redacted value should fit: ok=%v err=%v", ok, err)
 	}
 	db = &varDb{perTest: []*models.Mock{at(varMock("mock-1", "POST", "http://store/orders", `{"id":"r1","at":"t1","secret":"REDACTED_1"}`, 201, `{}`,
 		models.MockVariables{"id": bindV("r1", "body.id")}), 1)}}
-	if ok, _, _, _ := h.match(context.Background(), live, db, nil, map[string][]string{"at": {}}, nil, true, false, false, true, true); ok {
+	if ok, _, _, _ := h.match(context.Background(), live, db, nil, map[string][]string{"at": {}}, nil, true); ok {
 		t.Fatal("without the obfuscator's patterns the secret is compared")
 	}
 }
@@ -1302,7 +1302,7 @@ func TestVariables_ACallAfterTheScopeBeganIsAnswered(t *testing.T) {
 	// A safety net for a call that would be checked again forever.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	ok, _, _, err := h.match(ctx, liveReq("POST", "/orders", `{"id":"l1","item":"pen"}`), db, nil, nil, nil, true, false, false, true, true)
+	ok, _, _, err := h.match(ctx, liveReq("POST", "/orders", `{"id":"l1","item":"pen"}`), db, nil, nil, nil, true)
 	if err != nil || !ok {
 		t.Fatalf("ok=%v err=%v", ok, err)
 	}
@@ -1334,7 +1334,7 @@ func TestVariables_ACallOfThePreviousPoolBindsNothingInTheNextTest(t *testing.T)
 	db.perTest = createAndReadBack("ord-rec-1")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	ok, stub, _, err := h.match(ctx, liveReq("POST", "/orders", `{"id":"straggler","item":"pen"}`), db, nil, nil, nil, true, false, false, true, true)
+	ok, stub, _, err := h.match(ctx, liveReq("POST", "/orders", `{"id":"straggler","item":"pen"}`), db, nil, nil, nil, true)
 	if err != nil || ok {
 		t.Fatalf("the straggler: ok=%v stub=%v err=%v", ok, stub, err)
 	}
@@ -1415,7 +1415,7 @@ func TestVariables_AMissCheckedAcrossABeginIsCheckedAgain(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	ok, _, diag, err := h.match(ctx, liveReq("GET", "/orders/latest", ""), db, nil, nil, nil, true, false, false, true, true)
+	ok, _, diag, err := h.match(ctx, liveReq("GET", "/orders/latest", ""), db, nil, nil, nil, true)
 	if err != nil || ok {
 		t.Fatalf("ok=%v err=%v", ok, err)
 	}
@@ -1708,7 +1708,7 @@ func TestVariables_StatefulMocksOffServeTheFirstRecording(t *testing.T) {
 		pollAt("a-2", 2, "done", models.MockVariables{"token": useV("T", []string{"body.token"})}),
 	}}
 	for i := 0; i < 2; i++ {
-		ok, stub, _, err := h.match(context.Background(), liveReq("POST", "http://svc/poll", `{"token":"L"}`), db, nil, nil, nil, true, false, false, false, true)
+		ok, stub, _, err := h.match(context.Background(), liveReq("POST", "http://svc/poll", `{"token":"L"}`), db, nil, nil, nil, false)
 		if err != nil || !ok || stub.Name != "a-1" {
 			t.Fatalf("call %d: ok=%v stub=%v err=%v, want a-1", i+1, ok, stub, err)
 		}
@@ -1743,7 +1743,7 @@ func TestVariables_NoiseOverAUsePlaceDoesNotExcuseAnotherValue(t *testing.T) {
 	db := &varDb{perTest: []*models.Mock{create, confirm}}
 	noise := map[string][]string{"id": {}}
 	call := func(r *req) (bool, *matchDiag) {
-		ok, _, diag, err := h.match(context.Background(), r, db, nil, noise, nil, true, false, false, true, true)
+		ok, _, diag, err := h.match(context.Background(), r, db, nil, noise, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1859,7 +1859,7 @@ func TestVariables_EachCallerTakesItsOwnRecordingsInTurn(t *testing.T) {
 	call := func(tok string) string {
 		r := liveReq("POST", "http://api-server/v1/authorize", `{"resource":"c1"}`)
 		r.header.Set("Authorization", "Bearer "+tok)
-		ok, stub, diag, err := h.match(context.Background(), r, db, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+		ok, stub, diag, err := h.match(context.Background(), r, db, models.ProvenFlakyHeaderNoise(), nil, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1885,7 +1885,7 @@ func TestVariables_EachCallerTakesItsOwnRecordingsInTurn(t *testing.T) {
 func TestVariables_KeployYmlNoiseWidensTheComparison(t *testing.T) {
 	h := newHTTP()
 	call := func(db *varDb, r *req, headerNoise, bodyNoise map[string][]string) (bool, *models.Mock) {
-		ok, stub, _, err := h.match(context.Background(), r, db, headerNoise, bodyNoise, nil, true, false, false, true, true)
+		ok, stub, _, err := h.match(context.Background(), r, db, headerNoise, bodyNoise, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1958,7 +1958,7 @@ func TestVariables_RecordingsOfOneInstantTakeTurnsInRecordedOrder(t *testing.T) 
 		return pool
 	}
 	charge := func(h *HTTP, db *varDb, i int, stateful bool) string {
-		ok, stub, diag, err := h.match(context.Background(), liveReq("POST", "/charge", `{"key":"x-`+strconv.Itoa(i)+`"}`), db, nil, nil, nil, true, false, false, stateful, true)
+		ok, stub, diag, err := h.match(context.Background(), liveReq("POST", "/charge", `{"key":"x-`+strconv.Itoa(i)+`"}`), db, nil, nil, nil, stateful)
 		if err != nil || !ok {
 			t.Fatalf("charge %d: ok=%v err=%v diag=%+v", i+1, ok, err, diag)
 		}

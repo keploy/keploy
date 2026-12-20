@@ -1068,50 +1068,173 @@ func TestHTTPRecordLearnMovedUnderClaimRealStore(t *testing.T) {
 		{"worker-vars", false, true, true, true, true},
 		{"cands+worker-vars", true, true, true, true, true},
 	}
-	{
-		proven := "1"
-		for _, vr := range variants {
-			t.Run("proven="+proven+"/"+vr.name, func(t *testing.T) {
+	proven := "1"
+	for _, vr := range variants {
+		t.Run("proven="+proven+"/"+vr.name, func(t *testing.T) {
+			run := func(fast bool) ([]string, []string, []models.MockState) {
+				t1done := makeMovedClaimMock("t1-done", ms(1), "GET", "/item/0", models.LifetimePerTest)
+				t1get := makeMovedClaimMock("t1-get", ms(2), "GET", "/item/1", models.LifetimePerTest)
+				t1var := makeMovedClaimMock("t1-var", ms(3), "GET", "/item/2", models.LifetimePerTest)
+				if vr.vars {
+					t1var.Spec.Variables = models.MockVariables{"v": {Recorded: "2", Use: []string{"url.path[1]"}}}
+				}
+				t1late := makeMovedClaimMock("t1-late", ms(4), "GET", "/item/1", models.LifetimePerTest)
+				t2get := makeMovedClaimMock("t2-get", ms(12), "GET", "/item/1", models.LifetimePerTest)
+				t2sh0 := makeMovedClaimMock("t2-sh0", ms(13), "GET", "/shared/0", models.LifetimePerTest)
+				t2sh1 := makeMovedClaimMock("t2-sh1", ms(14), "GET", "/shared/1", models.LifetimePerTest)
+				pSess := makeMovedClaimMock("p-sess", ms(-5), "GET", "/item/1", models.LifetimeSession)
+				pPT := makeMovedClaimMock("p-pt", ms(-4), "GET", "/item/1", models.LifetimePerTest)
+				pOther := makeMovedClaimMock("p-other", ms(-3), "GET", "/pool/9", models.LifetimeSession)
+				owned := []*models.Mock{t1done, t1get, t1var, t1late, t2get, t2sh0, t2sh1}
+				pool := []*models.Mock{pSess, pPT, pOther}
+				poolNames := []string{"p-sess", "p-pt", "p-other"}
+				var workerNames []string
+				if vr.poolVars {
+					pv1 := makeMovedClaimMock("pv-pt", ms(-2), "GET", "/item/8", models.LifetimePerTest)
+					pv1.Spec.Variables = models.MockVariables{"v": {Recorded: "8", Use: []string{"url.path[1]"}}}
+					pv2 := makeMovedClaimMock("pv-sess", ms(-1), "GET", "/item/9", models.LifetimeSession)
+					pv2.Spec.Variables = models.MockVariables{"w": {Recorded: "9", Use: []string{"url.path[1]"}}}
+					if vr.workerVars {
+						// Stage pv-pt in filtered (per-test tree) and pv-sess in
+						// unfiltered (session tree), both exposed via worker scope
+						// so SharedMocks() populates both varPerTest and varSession.
+						owned = append(owned, pv1)
+						pool = append(pool, pv2)
+						poolNames = append(poolNames, "pv-pt", "pv-sess")
+						workerNames = append(workerNames, "pv-pt", "pv-sess")
+					} else {
+						pool = append(pool, pv1, pv2)
+						poolNames = append(poolNames, "pv-pt", "pv-sess")
+					}
+				}
+				windows := []models.TestWindow{
+					{TestCase: "T1", Start: ms(0).Add(-500 * time.Microsecond), End: ms(10)},
+					{TestCase: "T2", Start: ms(11), End: ms(20)},
+				}
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				defer mm.Close()
+				tr := learn.NewTracker()
+				mm.SetServedObserver(tr.ServedMock)
+				mm.SetTrackerSetAt(tr.SetAt)
+				mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.NewSet() })
+				mm.SetMocksWithWindow(owned, pool, base.Add(-time.Hour), base.Add(time.Hour))
+				mm.bumpStagingEpoch()
+				mm.SeedRecordedWindows(windows)
+				if len(workerNames) > 0 {
+					mm.ServeExactWorker(workerNames)
+				}
+				by := map[string]*models.Mock{}
+				for _, m := range mm.StagedMocks() {
+					by[m.Name] = m
+				}
+				mm.ServeExactPool(models.PoolKeyNone, poolNames)
+				mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.End() })
+				mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.Begin() })
+				var cands []*models.Mock
+				if vr.cands {
+					cands = []*models.Mock{by["t2-sh0"], by["t2-sh1"]}
+				}
+				mm.ServeExactTestConcurrent("T1", []*models.Mock{by["t1-done"], by["t1-get"], by["t1-var"], by["t1-late"]}, cands)
+				if !fast {
+					disableRoundMeta(mm)
+				}
+				h := httpint.New(zap.NewNop())
+				opts := models.OutgoingOptions{Learn: true, LearnPool: vr.learnPool}
+				var answers, reports []string
+				serve := func(method, path string) {
+					body, rep, err := serveDiffCallWithReport(h, mm, tr, diffCall{method: method, path: path}.raw(), opts)
+					if err != nil {
+						body = "ERR " + err.Error()
+					}
+					answers = append(answers, method+" "+path+" -> "+body)
+					reports = append(reports, rep)
+				}
+				serve("GET", "/item/0") // t1-done answered earlier in T1
+				if vr.cands {
+					serve("GET", "/shared/0") // t2-sh0 spent in T1
+				}
+				var once sync.Once
+				moved := false
+				mm.OnConsume(func(name string) {
+					if name != "t1-get" {
+						return
+					}
+					once.Do(func() {
+						moved = true
+						mm.ServeExactPool(models.PoolKeyNone, poolNames)
+						mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.End() })
+						mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.Begin() })
+						mm.ServeExactTestConcurrent("T2", []*models.Mock{by["t2-get"], by["t2-sh0"], by["t2-sh1"]}, nil)
+					})
+				})
+				serve("GET", "/item/1") // picks t1-get; round moves under its claim
+				mm.OnConsume(nil)
+				if !moved {
+					t.Fatalf("fast=%v: the claim of t1-get never ran (answers %v)", fast, answers)
+				}
+				serve("GET", "/item/1") // T2's own
+				serve("GET", "/shared/1")
+				states := comparableStates(mm.GetConsumedMocks())
+				sort.SliceStable(states, func(i, j int) bool { return states[i].Name < states[j].Name })
+				return answers, reports, states
+			}
+			fa, fr, fs := run(true)
+			ra, rr, rs := run(false)
+			if !reflect.DeepEqual(fa, ra) {
+				t.Errorf("answers differ:\nfast: %v\nref:  %v", fa, ra)
+			}
+			movedReports := 0
+			for i := range fr {
+				if fr[i] != "" {
+					movedReports++
+				}
+				if fr[i] != rr[i] {
+					t.Errorf("call %d (%s) miss report differs:\nfast: %s\nref:  %s", i, fa[i], fr[i], rr[i])
+				}
+			}
+			if proven == "1" && movedReports == 0 {
+				t.Fatalf("expected non-empty moved-miss report, got %v", fr)
+			}
+			if !reflect.DeepEqual(fs, rs) {
+				t.Errorf("consumed states differ:\nfast: %+v\nref:  %+v", fs, rs)
+			}
+		})
+	}
+}
+
+// TestHTTPRecordLearnMovedUnderClaimPoolView verifies moved-round miss
+// diagnostics on the REAL *MockManager in a pool view (between tests) when T1
+// opens under a pool recording's claim, including per-test and session variable
+// recordings in the pool view (pinning pool-view varPerTest and varSession
+// reconstruction).
+func TestHTTPRecordLearnMovedUnderClaimPoolView(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+	proven := "1"
+	for _, learnPool := range []bool{true, false} {
+		for _, consumed := range []bool{false, true} {
+			name := fmt.Sprintf("proven=%s/learnPool=%v/consumedFirst=%v", proven, learnPool, consumed)
+			t.Run(name, func(t *testing.T) {
 				run := func(fast bool) ([]string, []string, []models.MockState) {
-					t1done := makeMovedClaimMock("t1-done", ms(1), "GET", "/item/0", models.LifetimePerTest)
 					t1get := makeMovedClaimMock("t1-get", ms(2), "GET", "/item/1", models.LifetimePerTest)
-					t1var := makeMovedClaimMock("t1-var", ms(3), "GET", "/item/2", models.LifetimePerTest)
-					if vr.vars {
-						t1var.Spec.Variables = models.MockVariables{"v": {Recorded: "2", Use: []string{"url.path[1]"}}}
-					}
-					t1late := makeMovedClaimMock("t1-late", ms(4), "GET", "/item/1", models.LifetimePerTest)
-					t2get := makeMovedClaimMock("t2-get", ms(12), "GET", "/item/1", models.LifetimePerTest)
-					t2sh0 := makeMovedClaimMock("t2-sh0", ms(13), "GET", "/shared/0", models.LifetimePerTest)
-					t2sh1 := makeMovedClaimMock("t2-sh1", ms(14), "GET", "/shared/1", models.LifetimePerTest)
-					pSess := makeMovedClaimMock("p-sess", ms(-5), "GET", "/item/1", models.LifetimeSession)
-					pPT := makeMovedClaimMock("p-pt", ms(-4), "GET", "/item/1", models.LifetimePerTest)
-					pOther := makeMovedClaimMock("p-other", ms(-3), "GET", "/pool/9", models.LifetimeSession)
-					owned := []*models.Mock{t1done, t1get, t1var, t1late, t2get, t2sh0, t2sh1}
-					pool := []*models.Mock{pSess, pPT, pOther}
-					poolNames := []string{"p-sess", "p-pt", "p-other"}
-					var workerNames []string
-					if vr.poolVars {
-						pv1 := makeMovedClaimMock("pv-pt", ms(-2), "GET", "/item/8", models.LifetimePerTest)
-						pv1.Spec.Variables = models.MockVariables{"v": {Recorded: "8", Use: []string{"url.path[1]"}}}
-						pv2 := makeMovedClaimMock("pv-sess", ms(-1), "GET", "/item/9", models.LifetimeSession)
-						pv2.Spec.Variables = models.MockVariables{"w": {Recorded: "9", Use: []string{"url.path[1]"}}}
-						if vr.workerVars {
-							// Stage pv-pt in filtered (per-test tree) and pv-sess in
-							// unfiltered (session tree), both exposed via worker scope
-							// so SharedMocks() populates both varPerTest and varSession.
-							owned = append(owned, pv1)
-							pool = append(pool, pv2)
-							poolNames = append(poolNames, "pv-pt", "pv-sess")
-							workerNames = append(workerNames, "pv-pt", "pv-sess")
-						} else {
-							pool = append(pool, pv1, pv2)
-							poolNames = append(poolNames, "pv-pt", "pv-sess")
-						}
-					}
-					windows := []models.TestWindow{
-						{TestCase: "T1", Start: ms(0).Add(-500 * time.Microsecond), End: ms(10)},
-						{TestCase: "T2", Start: ms(11), End: ms(20)},
-					}
+					t1b := makeMovedClaimMock("t1-b", ms(3), "GET", "/item/3", models.LifetimePerTest)
+					// Staged in filtered and listed in poolNames so GetPerTestMocksInWindow
+					// returns a variable-bearing per-test mock in the pool view (pins varPerTest).
+					pVarPT := makeMovedClaimMock("p-var-pt", ms(-7), "GET", "/item/6", models.LifetimePerTest)
+					pVarPT.Spec.Variables = models.MockVariables{"vp": {Recorded: "6", Use: []string{"url.path[1]"}}}
+					pA := makeMovedClaimMock("p-a", ms(-6), "GET", "/item/1", models.LifetimePerTest)
+					pB := makeMovedClaimMock("p-b", ms(-5), "GET", "/item/1", models.LifetimePerTest)
+					pS := makeMovedClaimMock("p-s", ms(-4), "GET", "/item/1", models.LifetimeSession)
+					pVar := makeMovedClaimMock("p-var", ms(-3), "GET", "/item/7", models.LifetimePerTest)
+					pVar.Spec.Variables = models.MockVariables{"v": {Recorded: "7", Use: []string{"url.path[1]"}}}
+					// Two LifetimePerTest warmup recordings so serving them in the pool
+					// view does not bump StagingGen via updateUnFilteredTier, allowing
+					// poolIx's two-call build gate to fire for both consumedFirst modes.
+					pWarm1 := makeMovedClaimMock("p-warm-1", ms(-2), "GET", "/pool/9", models.LifetimePerTest)
+					pWarm2 := makeMovedClaimMock("p-warm-2", ms(-1), "GET", "/pool/9", models.LifetimePerTest)
+					owned := []*models.Mock{t1get, t1b, pVarPT}
+					pool := []*models.Mock{pA, pB, pS, pVar, pWarm1, pWarm2}
+					windows := []models.TestWindow{{TestCase: "T1", Start: ms(0).Add(-500 * time.Microsecond), End: ms(10)}}
 					mm := NewMockManager(nil, nil, zap.NewNop())
 					defer mm.Close()
 					tr := learn.NewTracker()
@@ -1121,26 +1244,18 @@ func TestHTTPRecordLearnMovedUnderClaimRealStore(t *testing.T) {
 					mm.SetMocksWithWindow(owned, pool, base.Add(-time.Hour), base.Add(time.Hour))
 					mm.bumpStagingEpoch()
 					mm.SeedRecordedWindows(windows)
-					if len(workerNames) > 0 {
-						mm.ServeExactWorker(workerNames)
-					}
 					by := map[string]*models.Mock{}
 					for _, m := range mm.StagedMocks() {
 						by[m.Name] = m
 					}
+					poolNames := []string{"p-var-pt", "p-a", "p-b", "p-s", "p-var", "p-warm-1", "p-warm-2"}
 					mm.ServeExactPool(models.PoolKeyNone, poolNames)
 					mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.End() })
-					mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.Begin() })
-					var cands []*models.Mock
-					if vr.cands {
-						cands = []*models.Mock{by["t2-sh0"], by["t2-sh1"]}
-					}
-					mm.ServeExactTestConcurrent("T1", []*models.Mock{by["t1-done"], by["t1-get"], by["t1-var"], by["t1-late"]}, cands)
 					if !fast {
 						disableRoundMeta(mm)
 					}
 					h := httpint.New(zap.NewNop())
-					opts := models.OutgoingOptions{Learn: true, LearnPool: vr.learnPool}
+					opts := models.OutgoingOptions{Learn: true, LearnPool: learnPool}
 					var answers, reports []string
 					serve := func(method, path string) {
 						body, rep, err := serveDiffCallWithReport(h, mm, tr, diffCall{method: method, path: path}.raw(), opts)
@@ -1150,31 +1265,32 @@ func TestHTTPRecordLearnMovedUnderClaimRealStore(t *testing.T) {
 						answers = append(answers, method+" "+path+" -> "+body)
 						reports = append(reports, rep)
 					}
-					serve("GET", "/item/0") // t1-done answered earlier in T1
-					if vr.cands {
-						serve("GET", "/shared/0") // t2-sh0 spent in T1
+					// Two calls of the pool view first: pool index builds on its
+					// second call at one generation.
+					serve("GET", "/pool/9")
+					serve("GET", "/pool/9")
+					if consumed {
+						serve("GET", "/item/1") // p-a spent in the pool view
 					}
 					var once sync.Once
 					moved := false
 					mm.OnConsume(func(name string) {
-						if name != "t1-get" {
+						if !strings.HasPrefix(name, "p-") || strings.HasPrefix(name, "p-warm-") {
 							return
 						}
 						once.Do(func() {
 							moved = true
-							mm.ServeExactPool(models.PoolKeyNone, poolNames)
-							mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.End() })
 							mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.Begin() })
-							mm.ServeExactTestConcurrent("T2", []*models.Mock{by["t2-get"], by["t2-sh0"], by["t2-sh1"]}, nil)
+							mm.ServeExactTest("T1", []*models.Mock{by["t1-get"], by["t1-b"]})
 						})
 					})
-					serve("GET", "/item/1") // picks t1-get; round moves under its claim
+					serve("GET", "/item/1") // a pool recording; T1 opens under its claim
 					mm.OnConsume(nil)
 					if !moved {
-						t.Fatalf("fast=%v: the claim of t1-get never ran (answers %v)", fast, answers)
+						t.Fatalf("fast=%v: no pool claim ran (answers %v)", fast, answers)
 					}
-					serve("GET", "/item/1") // T2's own
-					serve("GET", "/shared/1")
+					serve("GET", "/item/1")
+					serve("GET", "/item/3")
 					states := comparableStates(mm.GetConsumedMocks())
 					sort.SliceStable(states, func(i, j int) bool { return states[i].Name < states[j].Name })
 					return answers, reports, states
@@ -1200,126 +1316,6 @@ func TestHTTPRecordLearnMovedUnderClaimRealStore(t *testing.T) {
 					t.Errorf("consumed states differ:\nfast: %+v\nref:  %+v", fs, rs)
 				}
 			})
-		}
-	}
-}
-
-// TestHTTPRecordLearnMovedUnderClaimPoolView verifies moved-round miss
-// diagnostics on the REAL *MockManager in a pool view (between tests) when T1
-// opens under a pool recording's claim, including per-test and session variable
-// recordings in the pool view (pinning pool-view varPerTest and varSession
-// reconstruction).
-func TestHTTPRecordLearnMovedUnderClaimPoolView(t *testing.T) {
-	base := time.Unix(1_700_000_000, 0)
-	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
-	{
-		proven := "1"
-		for _, learnPool := range []bool{true, false} {
-			for _, consumed := range []bool{false, true} {
-				name := fmt.Sprintf("proven=%s/learnPool=%v/consumedFirst=%v", proven, learnPool, consumed)
-				t.Run(name, func(t *testing.T) {
-					run := func(fast bool) ([]string, []string, []models.MockState) {
-						t1get := makeMovedClaimMock("t1-get", ms(2), "GET", "/item/1", models.LifetimePerTest)
-						t1b := makeMovedClaimMock("t1-b", ms(3), "GET", "/item/3", models.LifetimePerTest)
-						// Staged in filtered and listed in poolNames so GetPerTestMocksInWindow
-						// returns a variable-bearing per-test mock in the pool view (pins varPerTest).
-						pVarPT := makeMovedClaimMock("p-var-pt", ms(-7), "GET", "/item/6", models.LifetimePerTest)
-						pVarPT.Spec.Variables = models.MockVariables{"vp": {Recorded: "6", Use: []string{"url.path[1]"}}}
-						pA := makeMovedClaimMock("p-a", ms(-6), "GET", "/item/1", models.LifetimePerTest)
-						pB := makeMovedClaimMock("p-b", ms(-5), "GET", "/item/1", models.LifetimePerTest)
-						pS := makeMovedClaimMock("p-s", ms(-4), "GET", "/item/1", models.LifetimeSession)
-						pVar := makeMovedClaimMock("p-var", ms(-3), "GET", "/item/7", models.LifetimePerTest)
-						pVar.Spec.Variables = models.MockVariables{"v": {Recorded: "7", Use: []string{"url.path[1]"}}}
-						// Two LifetimePerTest warmup recordings so serving them in the pool
-						// view does not bump StagingGen via updateUnFilteredTier, allowing
-						// poolIx's two-call build gate to fire for both consumedFirst modes.
-						pWarm1 := makeMovedClaimMock("p-warm-1", ms(-2), "GET", "/pool/9", models.LifetimePerTest)
-						pWarm2 := makeMovedClaimMock("p-warm-2", ms(-1), "GET", "/pool/9", models.LifetimePerTest)
-						owned := []*models.Mock{t1get, t1b, pVarPT}
-						pool := []*models.Mock{pA, pB, pS, pVar, pWarm1, pWarm2}
-						windows := []models.TestWindow{{TestCase: "T1", Start: ms(0).Add(-500 * time.Microsecond), End: ms(10)}}
-						mm := NewMockManager(nil, nil, zap.NewNop())
-						defer mm.Close()
-						tr := learn.NewTracker()
-						mm.SetServedObserver(tr.ServedMock)
-						mm.SetTrackerSetAt(tr.SetAt)
-						mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.NewSet() })
-						mm.SetMocksWithWindow(owned, pool, base.Add(-time.Hour), base.Add(time.Hour))
-						mm.bumpStagingEpoch()
-						mm.SeedRecordedWindows(windows)
-						by := map[string]*models.Mock{}
-						for _, m := range mm.StagedMocks() {
-							by[m.Name] = m
-						}
-						poolNames := []string{"p-var-pt", "p-a", "p-b", "p-s", "p-var", "p-warm-1", "p-warm-2"}
-						mm.ServeExactPool(models.PoolKeyNone, poolNames)
-						mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.End() })
-						if !fast {
-							disableRoundMeta(mm)
-						}
-						h := httpint.New(zap.NewNop())
-						opts := models.OutgoingOptions{Learn: true, LearnPool: learnPool}
-						var answers, reports []string
-						serve := func(method, path string) {
-							body, rep, err := serveDiffCallWithReport(h, mm, tr, diffCall{method: method, path: path}.raw(), opts)
-							if err != nil {
-								body = "ERR " + err.Error()
-							}
-							answers = append(answers, method+" "+path+" -> "+body)
-							reports = append(reports, rep)
-						}
-						// Two calls of the pool view first: pool index builds on its
-						// second call at one generation.
-						serve("GET", "/pool/9")
-						serve("GET", "/pool/9")
-						if consumed {
-							serve("GET", "/item/1") // p-a spent in the pool view
-						}
-						var once sync.Once
-						moved := false
-						mm.OnConsume(func(name string) {
-							if !strings.HasPrefix(name, "p-") || strings.HasPrefix(name, "p-warm-") {
-								return
-							}
-							once.Do(func() {
-								moved = true
-								mm.LearnBoundary(tr, func(lt *learn.Tracker) { lt.Begin() })
-								mm.ServeExactTest("T1", []*models.Mock{by["t1-get"], by["t1-b"]})
-							})
-						})
-						serve("GET", "/item/1") // a pool recording; T1 opens under its claim
-						mm.OnConsume(nil)
-						if !moved {
-							t.Fatalf("fast=%v: no pool claim ran (answers %v)", fast, answers)
-						}
-						serve("GET", "/item/1")
-						serve("GET", "/item/3")
-						states := comparableStates(mm.GetConsumedMocks())
-						sort.SliceStable(states, func(i, j int) bool { return states[i].Name < states[j].Name })
-						return answers, reports, states
-					}
-					fa, fr, fs := run(true)
-					ra, rr, rs := run(false)
-					if !reflect.DeepEqual(fa, ra) {
-						t.Errorf("answers differ:\nfast: %v\nref:  %v", fa, ra)
-					}
-					movedReports := 0
-					for i := range fr {
-						if fr[i] != "" {
-							movedReports++
-						}
-						if fr[i] != rr[i] {
-							t.Errorf("call %d (%s) miss report differs:\nfast: %s\nref:  %s", i, fa[i], fr[i], rr[i])
-						}
-					}
-					if proven == "1" && movedReports == 0 {
-						t.Fatalf("expected non-empty moved-miss report, got %v", fr)
-					}
-					if !reflect.DeepEqual(fs, rs) {
-						t.Errorf("consumed states differ:\nfast: %+v\nref:  %+v", fs, rs)
-					}
-				})
-			}
 		}
 	}
 }

@@ -497,9 +497,6 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// the staging moved since the call's first read; never
 				// elsewhere.
 				restaged = func() bool { return false }
-				// how records how matchServing answered the call (for
-				// reportServedAnother and strict background header excusals).
-				how servedAs
 			)
 			switch {
 			case opts.Learn && !integrations.LearnEnded(mockDb):
@@ -541,7 +538,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// stays one.
 					ownHeld := db
 					held := integrations.OwnRepeatRead(db, call, func() bool {
-						return h.ownCall(reqCtx, input, ownHeld, mockDb, headerNoise, bodyNoise, urlNoise, false, opts.NoiseStrict())
+						return h.ownCall(reqCtx, input, ownHeld, mockDb, headerNoise, bodyNoise, urlNoise)
 					})
 					vstub, vdiag, decided, verr := h.fullRoundVariables(reqCtx, input, held, headerNoise, bodyNoise, urlNoise, !opts.DisableStatefulMocks)
 					if decided {
@@ -561,7 +558,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// recording to the worker scope on its account. A call
 					// whose test recorded none of its kind still pairs; one
 					// whose view moved (-1) pairs nothing.
-					extra, extraAt, extraMatched = h.extraCallOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, false, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
+					extra, extraAt, extraMatched = h.extraCallOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise)
 					strict := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(mockDb)
 					if extra == 0 {
 						if answer, x := h.pairExactlyFrom(reqCtx, input, mockDb, strict, call); answer != nil {
@@ -600,7 +597,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				if followed != "" {
 					stub, err = h.chainNext(reqCtx, input, db, chainCall{next: followed, series: follow.Series, call: shapeSummary(request), tag: models.URLPathTag(ctx, request.Method, request.URL)},
 						h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), func() bool {
-							return h.ownCall(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, false, opts.NoiseStrict())
+							return h.ownCall(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise)
 						})
 					ok = stub != nil
 				}
@@ -615,7 +612,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// call the test's own recordings answer never asks.
 					held := db
 					db = integrations.OwnRepeatRead(db, call, func() bool {
-						return h.ownCall(reqCtx, input, held, mockDb, headerNoise, bodyNoise, urlNoise, false, opts.NoiseStrict())
+						return h.ownCall(reqCtx, input, held, mockDb, headerNoise, bodyNoise, urlNoise)
 					})
 					stub, err = h.learnedMatchOf(reqCtx, input, db, mockDb, h.newLearnNoise(opts, bodyNoise, urlNoise).withSources(mockDb), opts)
 					ok = stub != nil
@@ -624,9 +621,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// The learn step of record's full round is the sole
 					// request-noise learner, and learned correlations are
 					// always active.
-					how = servedAs{}
-					ok, stub, diag, err = h.matchServing(reqCtx, &how, input, db, mockDb, headerNoise, bodyNoise, urlNoise, false, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, true) // calling match function to match mocks
-					reportServedAnother(reqCtx, input, stub, how, call, urlNoise)
+					ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableStatefulMocks) // calling match function to match mocks
 					// A call that missed before the background could answer
 					// it asks now whether it is one of the open test's own
 					// (integrations.OwnRepeat): one is matched again as it
@@ -634,7 +629,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// miss is diagnosed as one call more than the test
 					// recorded, never against the background.
 					if !ok && err == nil && integrations.OwnRepeat(db) {
-						ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, false, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, true)
+						ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableStatefulMocks)
 					}
 				}
 			}
@@ -663,7 +658,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// again.
 			if !ok {
 				if extra < 0 {
-					extra, extraAt, extraMatched = h.extraCallOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, false, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
+					extra, extraAt, extraMatched = h.extraCallOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise)
 				}
 				if again, yes := integrations.AnswerRepeatRead(db, extraMatched); yes {
 					// One line per read a replay answers once more, as it
@@ -694,7 +689,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// normal matched path (answerFault -> serveFault -> hold).
 				if !ok && (lmiss == nil || !lmiss.moved) && h.hasOpenAtStopHTTPMocks(db) {
 					openCtx := context.WithValue(reqCtx, openAtStopOnlyKey{}, true)
-					oOK, oStub, _, oErr := h.matchOf(openCtx, input, db, nil, headerNoise, bodyNoise, urlNoise, false, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, true)
+					oOK, oStub, _, oErr := h.matchOf(openCtx, input, db, nil, headerNoise, bodyNoise, urlNoise, !opts.DisableStatefulMocks)
 					if errors.Is(oErr, errClientGone) {
 						h.Logger.Debug("the client left while its call was being matched", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 						errCh <- io.EOF
@@ -755,7 +750,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// view move sees it moved from then on.
 				n, nAt := extra, extraAt
 				if n < 0 {
-					n, nAt = h.extraCall(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, false, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
+					n, nAt = h.extraCall(reqCtx, input, db, headerNoise, bodyNoise, urlNoise)
 				}
 				if n == 0 && lmiss == nil {
 					// (A learn-step miss names the candidate it refused.)
@@ -765,13 +760,13 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				if noise.HasAbsentHeaderBucket() {
 					missCtx = withAbsentHeaderBucket(ctx, noise.absentBucket())
 				}
-				report, hint := h.buildHTTPMismatchReportHinted(missCtx, request, input.body, db, nil, headerNoise, bodyNoise, urlNoise, false, diag)
+				report, hint := h.buildHTTPMismatchReportHinted(missCtx, request, input.body, db, nil, headerNoise, bodyNoise, urlNoise, diag)
 				if hint != "" {
 					report.NextSteps = strings.TrimSpace(report.NextSteps + " " + hint)
 				}
 				if n > 0 && report != nil {
 					report.MissKind, report.Recorded = models.MissExtraCall, n
-					report.SkippedReads = h.skippedReadsOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, false, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
+					report.SkippedReads = h.skippedReadsOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise)
 				}
 				// The miss was decided where the request first read the
 				// round: whether that read found a staging is told from it.
@@ -1033,7 +1028,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// another of its test's recordings is the matcher's dry
 			// judgement, as an extra call's is (answeredMatch).
 			same := func(twins []*models.Mock) bool {
-				return h.answeredMatch(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, false, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)(twins)
+				return h.answeredMatch(reqCtx, input, db, headerNoise, bodyNoise, urlNoise)(twins)
 			}
 			if held, err := h.heldAnswerOf(stub, request, mockDb, repeat, same); err != nil {
 				wireTee.finish(false)
@@ -1183,7 +1178,7 @@ func (h *HTTP) tryServeExpectContinueRefused(
 	db, _ = integrations.HoldToRound(mockDb, call)
 
 	refusedCtx := context.WithValue(reqCtx, expectContinueRefusedOnlyKey{}, true)
-	ok, stub, _, merr := h.matchOf(refusedCtx, input, db, nil, headerNoise, bodyNoise, urlNoise, false, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, true)
+	ok, stub, _, merr := h.matchOf(refusedCtx, input, db, nil, headerNoise, bodyNoise, urlNoise, !opts.DisableStatefulMocks)
 	if errors.Is(merr, errClientGone) {
 		h.Logger.Debug("the client left while matching refused 100-continue mock", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 		return "", call, false, false, io.EOF

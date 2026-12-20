@@ -154,169 +154,167 @@ func TestDecodeHTTP_OpenAtStopFallbackNeverCompetesWithAnsweredMock(t *testing.T
 		}
 	}
 
-	{
-		proven := "1"
-		t.Run("answered wins over open-at-stop twin/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			openMock := makeOpenMock("mock-open-first", models.LifetimeSession)
-			answeredMock := makeAnsweredMock("mock-answered-second")
-			// OpenAtStop is deliberately placed FIRST to prove it never shadows
-			// the answered twin.
-			db := &mockMemDb{
-				mocks:                  []*models.Mock{openMock, answeredMock},
-				updateUnFilteredReturn: true,
-			}
+	proven := "1"
+	t.Run("answered wins over open-at-stop twin/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+		openMock := makeOpenMock("mock-open-first", models.LifetimeSession)
+		answeredMock := makeAnsweredMock("mock-answered-second")
+		// OpenAtStop is deliberately placed FIRST to prove it never shadows
+		// the answered twin.
+		db := &mockMemDb{
+			mocks:                  []*models.Mock{openMock, answeredMock},
+			updateUnFilteredReturn: true,
+		}
+
+		app, proxy := tcpPair(t)
+		t.Cleanup(func() { _ = app.Close() })
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		done := make(chan error, 1)
+		go func() {
+			err := (&HTTP{Logger: zap.NewNop()}).decodeHTTP(ctx, []byte(statusReq), proxy, nil, db, models.OutgoingOptions{})
+			_ = proxy.Close()
+			done <- err
+		}()
+
+		_ = app.SetReadDeadline(time.Now().Add(2 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(app), nil)
+		if err != nil {
+			t.Fatalf("failed to read answered response: %v", err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 || string(body) != "ok" {
+			t.Fatalf("got %d %q (%v), want 200 \"ok\"", resp.StatusCode, string(body), err)
+		}
+		if db.updateUnFilteredMockOld != answeredMock {
+			t.Fatalf("consumed mock = %v, want %s", db.updateUnFilteredMockOld, answeredMock.Name)
+		}
+		_ = app.Close()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("decodeHTTP did not return after client closed")
+		}
+	})
+
+	t.Run("only open-at-stop mock holds, marks consumed, and re-arms/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+		openMock := makeOpenMock("mock-open-only", models.LifetimeSession)
+		db := &mockMemDb{
+			mocks:                  []*models.Mock{openMock},
+			updateUnFilteredReturn: true,
+		}
+		h := &HTTP{Logger: zap.NewNop()}
+
+		// First attempt + re-arm on a fresh connection.
+		for attempt := 1; attempt <= 2; attempt++ {
+			db.updateUnFilteredMockOld = nil
+			core, logs := observer.New(zapcore.InfoLevel)
+			h.Logger = zap.New(core)
 
 			app, proxy := tcpPair(t)
-			t.Cleanup(func() { _ = app.Close() })
+			if _, err := app.Write([]byte(statusReq)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readFullConn(proxy, len(statusReq)); err != nil {
+				t.Fatal(err)
+			}
 			ctx, cancel := context.WithCancel(context.Background())
-			t.Cleanup(cancel)
-
 			done := make(chan error, 1)
 			go func() {
-				err := (&HTTP{Logger: zap.NewNop()}).decodeHTTP(ctx, []byte(statusReq), proxy, nil, db, models.OutgoingOptions{})
+				err := h.decodeHTTP(ctx, []byte(statusReq), proxy, nil, db, models.OutgoingOptions{})
 				_ = proxy.Close()
 				done <- err
 			}()
 
-			_ = app.SetReadDeadline(time.Now().Add(2 * time.Second))
-			resp, err := http.ReadResponse(bufio.NewReader(app), nil)
-			if err != nil {
-				t.Fatalf("failed to read answered response: %v", err)
+			got, err := readsThenNothing(app, "", 150*time.Millisecond)
+			if got != "" || !errors.Is(err, os.ErrDeadlineExceeded) {
+				cancel()
+				_ = app.Close()
+				t.Fatalf("attempt %d: app read %q, %v; want 0 bytes held", attempt, got, err)
 			}
-			body, err := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if err != nil || resp.StatusCode != 200 || string(body) != "ok" {
-				t.Fatalf("got %d %q (%v), want 200 \"ok\"", resp.StatusCode, string(body), err)
-			}
-			if db.updateUnFilteredMockOld != answeredMock {
-				t.Fatalf("consumed mock = %v, want %s", db.updateUnFilteredMockOld, answeredMock.Name)
+			awaitServed(t, logs)
+			if db.updateUnFilteredMockOld != openMock {
+				cancel()
+				_ = app.Close()
+				t.Fatalf("attempt %d: open-at-stop mock was not marked consumed (got %v)", attempt, db.updateUnFilteredMockOld)
 			}
 			_ = app.Close()
 			select {
-			case <-done:
+			case derr := <-done:
+				if derr != nil {
+					cancel()
+					t.Fatalf("attempt %d: decodeHTTP = %v, want nil", attempt, derr)
+				}
 			case <-time.After(time.Second):
-				t.Fatal("decodeHTTP did not return after client closed")
-			}
-		})
-
-		t.Run("only open-at-stop mock holds, marks consumed, and re-arms/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			openMock := makeOpenMock("mock-open-only", models.LifetimeSession)
-			db := &mockMemDb{
-				mocks:                  []*models.Mock{openMock},
-				updateUnFilteredReturn: true,
-			}
-			h := &HTTP{Logger: zap.NewNop()}
-
-			// First attempt + re-arm on a fresh connection.
-			for attempt := 1; attempt <= 2; attempt++ {
-				db.updateUnFilteredMockOld = nil
-				core, logs := observer.New(zapcore.InfoLevel)
-				h.Logger = zap.New(core)
-
-				app, proxy := tcpPair(t)
-				if _, err := app.Write([]byte(statusReq)); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := readFullConn(proxy, len(statusReq)); err != nil {
-					t.Fatal(err)
-				}
-				ctx, cancel := context.WithCancel(context.Background())
-				done := make(chan error, 1)
-				go func() {
-					err := h.decodeHTTP(ctx, []byte(statusReq), proxy, nil, db, models.OutgoingOptions{})
-					_ = proxy.Close()
-					done <- err
-				}()
-
-				got, err := readsThenNothing(app, "", 150*time.Millisecond)
-				if got != "" || !errors.Is(err, os.ErrDeadlineExceeded) {
-					cancel()
-					_ = app.Close()
-					t.Fatalf("attempt %d: app read %q, %v; want 0 bytes held", attempt, got, err)
-				}
-				awaitServed(t, logs)
-				if db.updateUnFilteredMockOld != openMock {
-					cancel()
-					_ = app.Close()
-					t.Fatalf("attempt %d: open-at-stop mock was not marked consumed (got %v)", attempt, db.updateUnFilteredMockOld)
-				}
-				_ = app.Close()
-				select {
-				case derr := <-done:
-					if derr != nil {
-						cancel()
-						t.Fatalf("attempt %d: decodeHTTP = %v, want nil", attempt, derr)
-					}
-				case <-time.After(time.Second):
-					cancel()
-					t.Fatalf("attempt %d: decodeHTTP did not return within 1s of client close", attempt)
-				}
 				cancel()
+				t.Fatalf("attempt %d: decodeHTTP did not return within 1s of client close", attempt)
 			}
-		})
+			cancel()
+		}
+	})
 
-		t.Run("per-test open-at-stop mock is marked consumed without eviction and re-arms/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			openMock := makeOpenMock("mock-open-per-test", models.LifetimePerTest)
-			db := &mockMemDb{
-				mocks:                  []*models.Mock{openMock},
-				updateUnFilteredReturn: true,
-				deleteFilteredReturn:   true,
-			}
+	t.Run("per-test open-at-stop mock is marked consumed without eviction and re-arms/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+		openMock := makeOpenMock("mock-open-per-test", models.LifetimePerTest)
+		db := &mockMemDb{
+			mocks:                  []*models.Mock{openMock},
+			updateUnFilteredReturn: true,
+			deleteFilteredReturn:   true,
+		}
 
-			for attempt := 1; attempt <= 2; attempt++ {
-				db.updateUnFilteredMockOld = nil
-				db.deletedFiltered = nil
-				app, proxy := tcpPair(t)
-				if _, err := app.Write([]byte(statusReq)); err != nil {
-					_ = app.Close()
-					t.Fatal(err)
-				}
-				if _, err := readFullConn(proxy, len(statusReq)); err != nil {
-					_ = app.Close()
-					t.Fatal(err)
-				}
-
-				core, logs := observer.New(zapcore.InfoLevel)
-				ctx, cancel := context.WithCancel(context.Background())
-				done := make(chan error, 1)
-				go func() {
-					err := (&HTTP{Logger: zap.New(core)}).decodeHTTP(ctx, []byte(statusReq), proxy, nil, db, models.OutgoingOptions{})
-					_ = proxy.Close()
-					done <- err
-				}()
-
-				got, err := readsThenNothing(app, "", 150*time.Millisecond)
-				if got != "" || !errors.Is(err, os.ErrDeadlineExceeded) {
-					cancel()
-					_ = app.Close()
-					t.Fatalf("attempt %d: app read %q, %v; want 0 bytes held", attempt, got, err)
-				}
-				awaitServed(t, logs)
-				if db.deletedFiltered != nil {
-					cancel()
-					_ = app.Close()
-					t.Fatalf("attempt %d: per-test open-at-stop mock was evicted via DeleteFilteredMock (re-arm would 502)", attempt)
-				}
-				if db.updateUnFilteredMockOld == nil || db.updateUnFilteredMockOld.Name != openMock.Name {
-					cancel()
-					_ = app.Close()
-					t.Fatalf("attempt %d: per-test open-at-stop mock was not marked consumed (got %+v)", attempt, db.updateUnFilteredMockOld)
-				}
+		for attempt := 1; attempt <= 2; attempt++ {
+			db.updateUnFilteredMockOld = nil
+			db.deletedFiltered = nil
+			app, proxy := tcpPair(t)
+			if _, err := app.Write([]byte(statusReq)); err != nil {
 				_ = app.Close()
-				select {
-				case derr := <-done:
-					if derr != nil {
-						cancel()
-						t.Fatalf("attempt %d: decodeHTTP = %v, want nil", attempt, derr)
-					}
-				case <-time.After(time.Second):
-					cancel()
-					t.Fatalf("attempt %d: decodeHTTP did not return within 1s of client close", attempt)
-				}
-				cancel()
+				t.Fatal(err)
 			}
-		})
-	}
+			if _, err := readFullConn(proxy, len(statusReq)); err != nil {
+				_ = app.Close()
+				t.Fatal(err)
+			}
+
+			core, logs := observer.New(zapcore.InfoLevel)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				err := (&HTTP{Logger: zap.New(core)}).decodeHTTP(ctx, []byte(statusReq), proxy, nil, db, models.OutgoingOptions{})
+				_ = proxy.Close()
+				done <- err
+			}()
+
+			got, err := readsThenNothing(app, "", 150*time.Millisecond)
+			if got != "" || !errors.Is(err, os.ErrDeadlineExceeded) {
+				cancel()
+				_ = app.Close()
+				t.Fatalf("attempt %d: app read %q, %v; want 0 bytes held", attempt, got, err)
+			}
+			awaitServed(t, logs)
+			if db.deletedFiltered != nil {
+				cancel()
+				_ = app.Close()
+				t.Fatalf("attempt %d: per-test open-at-stop mock was evicted via DeleteFilteredMock (re-arm would 502)", attempt)
+			}
+			if db.updateUnFilteredMockOld == nil || db.updateUnFilteredMockOld.Name != openMock.Name {
+				cancel()
+				_ = app.Close()
+				t.Fatalf("attempt %d: per-test open-at-stop mock was not marked consumed (got %+v)", attempt, db.updateUnFilteredMockOld)
+			}
+			_ = app.Close()
+			select {
+			case derr := <-done:
+				if derr != nil {
+					cancel()
+					t.Fatalf("attempt %d: decodeHTTP = %v, want nil", attempt, derr)
+				}
+			case <-time.After(time.Second):
+				cancel()
+				t.Fatalf("attempt %d: decodeHTTP did not return within 1s of client close", attempt)
+			}
+			cancel()
+		}
+	})
 }
 
 // TestDecodeHTTP_AsyncLaneNeverSynthesizes204AndFallsThrough verifies that the

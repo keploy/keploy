@@ -24,16 +24,14 @@ const (
 )
 
 func forEachSwitchMode(t *testing.T, f func(t *testing.T)) {
-	{
-		on := true
-		name := "switch off"
-		if on {
-			name = "switch on"
-		}
-		t.Run(name, func(t *testing.T) {
-			f(t)
-		})
+	on := true
+	name := "switch off"
+	if on {
+		name = "switch on"
 	}
+	t.Run(name, func(t *testing.T) {
+		f(t)
+	})
 }
 
 // aLaterKind is a kind of skip this keploy does not know, as a later keploy

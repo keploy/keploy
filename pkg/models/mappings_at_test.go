@@ -124,35 +124,33 @@ func TestMappedTestCaseRefusesABeginThatIsNotATime(t *testing.T) {
 // lose its mocks.
 func TestMappedTestCaseAtIsReadWhateverTheSwitch(t *testing.T) {
 	want := time.Date(2026, 10, 6, 9, 30, 15, 0, time.UTC)
-	{
-		sw := "1"
-		_ = sw
-		for _, doc := range []string{
-			"id: t1\nat: yesterday\nmock_entries:\n  - name: mock-0\n",
-			"id: t1\nat: [not, a, time]\nmocks: mock-0\n",
-		} {
-			var tc MappedTestCase
-			if err := yaml.Unmarshal([]byte(doc), &tc); err == nil || !strings.Contains(err.Error(), "not a time") {
-				t.Fatalf("switch=%q %q: want a not-a-time error, got %v (%+v)", sw, doc, err, tc)
-			}
+	sw := "1"
+	_ = sw
+	for _, doc := range []string{
+		"id: t1\nat: yesterday\nmock_entries:\n  - name: mock-0\n",
+		"id: t1\nat: [not, a, time]\nmocks: mock-0\n",
+	} {
+		var tc MappedTestCase
+		if err := yaml.Unmarshal([]byte(doc), &tc); err == nil || !strings.Contains(err.Error(), "not a time") {
+			t.Fatalf("switch=%q %q: want a not-a-time error, got %v (%+v)", sw, doc, err, tc)
 		}
-		for _, doc := range []string{
-			`{"id":"t1","at":"yesterday","mock_entries":[{"name":"mock-0"}]}`,
-			`{"id":"t1","at":42,"mocks":"mock-0"}`,
-		} {
-			var tc MappedTestCase
-			if err := json.Unmarshal([]byte(doc), &tc); err == nil || !strings.Contains(err.Error(), "not a time") {
-				t.Fatalf("switch=%q %s: want a not-a-time error, got %v (%+v)", sw, doc, err, tc)
-			}
+	}
+	for _, doc := range []string{
+		`{"id":"t1","at":"yesterday","mock_entries":[{"name":"mock-0"}]}`,
+		`{"id":"t1","at":42,"mocks":"mock-0"}`,
+	} {
+		var tc MappedTestCase
+		if err := json.Unmarshal([]byte(doc), &tc); err == nil || !strings.Contains(err.Error(), "not a time") {
+			t.Fatalf("switch=%q %s: want a not-a-time error, got %v (%+v)", sw, doc, err, tc)
 		}
-		var y MappedTestCase
-		if err := yaml.Unmarshal([]byte("id: t1\nat: 2026-10-06T09:30:15Z\nmock_entries:\n  - name: mock-0\n"), &y); err != nil || !y.At.Equal(want) || len(y.Mocks) != 1 || y.Mocks[0].Name != "mock-0" {
-			t.Fatalf("switch=%q: YAML decoded as %+v (%v)", sw, y, err)
-		}
-		var j MappedTestCase
-		if err := json.Unmarshal([]byte(`{"id":"t1","at":"2026-10-06T09:30:15Z","mock_entries":[{"name":"mock-0"}]}`), &j); err != nil || !j.At.Equal(want) || len(j.Mocks) != 1 || j.Mocks[0].Name != "mock-0" {
-			t.Fatalf("switch=%q: JSON decoded as %+v (%v)", sw, j, err)
-		}
+	}
+	var y MappedTestCase
+	if err := yaml.Unmarshal([]byte("id: t1\nat: 2026-10-06T09:30:15Z\nmock_entries:\n  - name: mock-0\n"), &y); err != nil || !y.At.Equal(want) || len(y.Mocks) != 1 || y.Mocks[0].Name != "mock-0" {
+		t.Fatalf("switch=%q: YAML decoded as %+v (%v)", sw, y, err)
+	}
+	var j MappedTestCase
+	if err := json.Unmarshal([]byte(`{"id":"t1","at":"2026-10-06T09:30:15Z","mock_entries":[{"name":"mock-0"}]}`), &j); err != nil || !j.At.Equal(want) || len(j.Mocks) != 1 || j.Mocks[0].Name != "mock-0" {
+		t.Fatalf("switch=%q: JSON decoded as %+v (%v)", sw, j, err)
 	}
 }
 

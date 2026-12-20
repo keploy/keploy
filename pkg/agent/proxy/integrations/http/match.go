@@ -130,25 +130,16 @@ type matchDiag struct {
 // test.globalNoise body bucket (root-relative dotted paths, lowercased) so
 // manual noise config participates in mock matching with the same vocabulary
 // as response assertions.
-func (h *HTTP) match(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
-	return h.matchOf(ctx, input, mockDb, nil, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, statefulMocks, mockCorrelation)
+func (h *HTTP) match(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool) (bool, *models.Mock, *matchDiag, error) {
+	return h.matchOf(ctx, input, mockDb, nil, headerNoise, userBodyNoise, urlNoise, statefulMocks)
 }
 
 // matchOf is match reading mockDb, held to the call from base
 // (integrations.HoldToRound), or base itself: the strict pass's index of a
 // staging generation is kept for base (strictIndexed). A nil base keeps none.
-func (h *HTTP) matchOf(ctx context.Context, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
-	return h.matchServing(ctx, nil, input, mockDb, base, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, statefulMocks, mockCorrelation)
-}
-
-// matchServing is matchOf for the match that serves the call (decodeHTTP's
-// replay), noting in how, when it is not nil, how matchCascade served it
-// (servedAs). The matcher's other reads of the store, which only diagnose a
-// call (ownCall, answeredMatch), pass none, so nothing they match is
-// reported as served.
-func (h *HTTP) matchServing(ctx context.Context, how *servedAs, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
+func (h *HTTP) matchOf(ctx context.Context, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool) (bool, *models.Mock, *matchDiag, error) {
 	ctx = context.WithValue(ctx, statefulMocksKey{}, statefulMocks)
-	ok, stub, diag, err := h.matchCascade(ctx, how, input, mockDb, base, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, statefulMocks, mockCorrelation)
+	ok, stub, diag, err := h.matchCascade(ctx, input, mockDb, base, headerNoise, userBodyNoise, urlNoise, statefulMocks)
 	if errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		// Only its client's end (admit) cancels a match its caller's
 		// context still runs.
@@ -783,8 +774,8 @@ func ownedBy(ctx context.Context) func(*models.Mock) bool {
 	return func(*models.Mock) bool { return true }
 }
 
-// matchCascade is match without its proven-switch report additions.
-func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
+// matchCascade runs the exact HTTP matching pipeline against mockDb.
+func (h *HTTP) matchCascade(ctx context.Context, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool) (bool, *models.Mock, *matchDiag, error) {
 	// Hold the in-flight window guard from before EnsureWindowCohort /
 	// pool read until the consume settles or misses.
 	defer integrations.BeginWindowCall(mockDb)()
@@ -805,11 +796,6 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	// Under exact serving no path segment or query value is relaxed for its
 	// shape: what may differ between record and replay is declared or learned,
 	// never guessed from how it looks.
-	_ = how
-	_ = autoURLDynamic
-	_ = schemaNoiseDetection
-	_ = schemaNoiseStrict
-	_ = mockCorrelation
 	strict := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 
 	// reread: a claim through the strict pass's index failed (another call
@@ -2026,11 +2012,11 @@ func recordedURLPath(mockURL string) (string, bool) {
 	return p.path, p.ok
 }
 
-func (h *HTTP) MatchURLPath(mockURL, reqPath string, urlNoise []string, autoDynamic bool) bool {
-	return h.matchURLPathCtx(context.Background(), mockURL, reqPath, urlNoise, autoDynamic)
+func (h *HTTP) MatchURLPath(mockURL, reqPath string, urlNoise []string, _ bool) bool {
+	return h.matchURLPathCtx(context.Background(), mockURL, reqPath, urlNoise)
 }
 
-func (h *HTTP) matchURLPathCtx(ctx context.Context, mockURL, reqPath string, urlNoise []string, autoDynamic bool) bool {
+func (h *HTTP) matchURLPathCtx(ctx context.Context, mockURL, reqPath string, urlNoise []string) bool {
 	mockPath, ok := recordedURLPath(mockURL)
 	if !ok {
 		return false
@@ -2368,11 +2354,11 @@ func maskAndSort(vals []string, noiseRes []*regexp.Regexp) []string {
 // ?tag=b&tag=a, which are the same request per HTTP) still matches, while a
 // genuinely different value does not. Single-value params (the common case) take
 // the exact fast path and are unaffected.
-func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Values, urlNoise []string, autoDynamic bool) bool {
-	return h.queryParamsMatchCtx(context.Background(), mockParams, reqQuery, urlNoise, autoDynamic)
+func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Values, urlNoise []string, _ bool) bool {
+	return h.queryParamsMatchCtx(context.Background(), mockParams, reqQuery, urlNoise)
 }
 
-func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise []string, autoDynamic bool) bool {
+func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise []string) bool {
 	shouldIgnore := func(key string) bool {
 		return strings.HasPrefix(strings.ToLower(key), "keploy")
 	}
@@ -2448,7 +2434,7 @@ func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]st
 	return true
 }
 
-func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*models.Mock, headerNoise map[string][]string, urlNoise []string, autoDynamic bool) ([]*models.Mock, error) {
+func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*models.Mock, headerNoise map[string][]string, urlNoise []string, _ bool) ([]*models.Mock, error) {
 	var schemaMatched []*models.Mock
 
 	// Parse the live query once, not once per candidate mock: url.Query()
@@ -2492,7 +2478,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		}
 
 		// URL path match
-		if !h.matchURLPathCtx(ctx, mock.Spec.HTTPReq.URL, input.url.Path, urlNoise, autoDynamic) {
+		if !h.matchURLPathCtx(ctx, mock.Spec.HTTPReq.URL, input.url.Path, urlNoise) {
 			if ce := h.Logger.Check(zap.DebugLevel, "The url path of mock and request aren't the same"); ce != nil {
 				// Both paths in their shape: a segment of either can hold
 				// a token, whatever a recording redacted.
@@ -2559,7 +2545,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		}
 
 		// Query parameter match (key set AND value; url noise aware)
-		if !h.queryParamsMatchCtx(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, autoDynamic) {
+		if !h.queryParamsMatchCtx(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise) {
 			if ce := h.Logger.Check(zap.DebugLevel, "The query params of mock and request aren't the same"); ce != nil {
 				ce.Write(zap.String("mock name", mock.Name))
 			}
@@ -3425,14 +3411,14 @@ func mergeReqBodyNoise(existing, detected map[string][]string) map[string][]stri
 // just the lowest-Levenshtein path. If httpMocks is nil, it fetches from
 // mockDb; otherwise it uses the pre-fetched slice to avoid a redundant read.
 func (h *HTTP) buildHTTPMismatchReport(ctx context.Context, request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, diag *matchDiag) *models.MockMismatchReport {
-	return h.buildHTTPMismatchReportRouted(ctx, request, liveBody, mockDb, httpMocks, headerNoise, userBodyNoise, nil, true, diag)
+	return h.buildHTTPMismatchReportRouted(ctx, request, liveBody, mockDb, httpMocks, headerNoise, userBodyNoise, nil, diag)
 }
 
 // buildHTTPMismatchReportRouted is buildHTTPMismatchReport with the url noise
-// and the auto-dynamic switch the call was matched under, by which the report
-// says whether its closest mock is on another route (ClosestOnAnotherRoute).
-func (h *HTTP) buildHTTPMismatchReportRouted(ctx context.Context, request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, diag *matchDiag) *models.MockMismatchReport {
-	r, hint := h.buildHTTPMismatchReportHinted(ctx, request, liveBody, mockDb, httpMocks, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, diag)
+// the call was matched under, by which the report says whether its closest
+// mock is on another route (ClosestOnAnotherRoute).
+func (h *HTTP) buildHTTPMismatchReportRouted(ctx context.Context, request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string, diag *matchDiag) *models.MockMismatchReport {
+	r, hint := h.buildHTTPMismatchReportHinted(ctx, request, liveBody, mockDb, httpMocks, headerNoise, userBodyNoise, urlNoise, diag)
 	if hint != "" {
 		r.NextSteps = strings.TrimSpace(r.NextSteps + " " + hint)
 	}
@@ -3444,8 +3430,8 @@ func (h *HTTP) buildHTTPMismatchReportRouted(ctx context.Context, request *http.
 // steps: "" when the recording does not state its HTTP mocks' lifetimes. A
 // repeat note keeps it (markRepeat), so the hint outlives the note's own
 // next step.
-func (h *HTTP) buildHTTPMismatchReportHinted(ctx context.Context, request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, diag *matchDiag) (*models.MockMismatchReport, string) {
-	r, places := h.buildHTTPMismatchReportOf(ctx, request, liveBody, mockDb, httpMocks, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, diag)
+func (h *HTTP) buildHTTPMismatchReportHinted(ctx context.Context, request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string, diag *matchDiag) (*models.MockMismatchReport, string) {
+	r, places := h.buildHTTPMismatchReportOf(ctx, request, liveBody, mockDb, httpMocks, headerNoise, userBodyNoise, urlNoise, diag)
 	if r != nil && request != nil {
 		// The call's path tag, of its method and the path it sent, in the
 		// session of ctx, the connection's: the summary may write a segment
@@ -3555,7 +3541,7 @@ func statesHTTPLifetimes(mockDb integrations.MockMemDb, compared []*models.Mock)
 // buildHTTPMismatchReport adds. When the pool cannot be read, the summary
 // names the call's path by its shape only (shapeSummary): keploy cannot tell
 // there which segment holds a secret.
-func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, diag *matchDiag) (r *models.MockMismatchReport, places redactedPlaces) {
+func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string, diag *matchDiag) (r *models.MockMismatchReport, places redactedPlaces) {
 	// Defensive: this diagnostic builder and its callees (pickClosestCandidate,
 	// renderLiveRequest) — plus decode.go's 502 error line — dereference
 	// request.URL throughout. http.ReadRequest always sets a non-nil URL on the

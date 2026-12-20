@@ -410,7 +410,7 @@ func TestResolvePassThroughWithHeader_ElasticAPMTightMatch(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			r, ok := ResolvePassThroughWithHeader(nil, nil, tc.host, tc.port, tc.method, tc.path, tc.header)
+			r, ok := ResolvePassThroughEgress(nil, nil, tc.host, tc.port, tc.method, tc.path, tc.header)
 			if tc.wantID == "" {
 				if ok {
 					t.Fatalf("matched %+v, want normal dependency", r)
@@ -423,7 +423,7 @@ func TestResolvePassThroughWithHeader_ElasticAPMTightMatch(t *testing.T) {
 		})
 	}
 	off := []PassThroughRule{{ID: "elastic-apm-v2-events", Mode: PassThroughOff}}
-	if r, ok := ResolvePassThroughWithHeader(nil, off, "apm-server", 8200, "POST", "/intake/v2/events", ndjson); ok {
+	if r, ok := ResolvePassThroughEgress(nil, off, "apm-server", 8200, "POST", "/intake/v2/events", ndjson); ok {
 		t.Fatalf("disable-by-ID must turn off elastic-apm-v2-events in default mode: %+v", r)
 	}
 }

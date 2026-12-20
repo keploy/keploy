@@ -1659,21 +1659,6 @@ func InterruptProcessTree(logger *zap.Logger, ppid int, sig syscall.Signal) erro
 	return err
 }
 
-// InterruptProcessTreeKilled is InterruptProcessTree, and says why it had to
-// kill, "" when it did not: a process group's leader had not exited
-// TreeInterruptGrace after sig, and the group was sent SIGKILL; or, on
-// Windows, the tree had not exited windowsInterruptGrace after its
-// CTRL_C, and was force-killed (taskkill /F). A stop that could not tell
-// that the tree had exited without a kill says so too: one whose signal could
-// not be sent, whose force-kill failed, or whose state it could not read. As
-// InterruptProcessTree, it waits for each group until no process of it runs
-// (groupRunning): a leader that has exited can leave processes in its group
-// that run on, and a group of zombies only has exited.
-func InterruptProcessTreeKilled(logger *zap.Logger, ppid int, sig syscall.Signal) (killed string, err error) {
-	killed, _, err = interruptProcessTree(logger, ppid, sig, nil, false, nil)
-	return killed, err
-}
-
 // Reached is a process that a signal sent to its process group reached: its
 // pid and its start time (in clock ticks after boot, as /proc/<pid>/stat
 // gives it), which together name it while it runs, and whether it ignored

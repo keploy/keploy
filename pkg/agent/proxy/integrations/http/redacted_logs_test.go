@@ -66,7 +66,7 @@ func TestTheVariableBoundLineIsRedactedByThePool(t *testing.T) {
 				db.perTest = append(db.perTest, login)
 				store = db
 			}
-			ok, _, _, err := h.match(context.Background(), liveReq("POST", "/orders", `{"id":"`+liveBound+`","item":"pencil"}`), store, nil, nil, nil, true, false, false, true, true)
+			ok, _, _, err := h.match(context.Background(), liveReq("POST", "/orders", `{"id":"`+liveBound+`","item":"pencil"}`), store, nil, nil, nil, true)
 			if err != nil || !ok {
 				t.Fatalf("the binding call should be served: %v, %v", ok, err)
 			}
@@ -127,7 +127,7 @@ func TestTheVariableBoundLineOfAnIndexedCallIsRedactedByTheStoresPool(t *testing
 		{"GET", "/ping", "", "ping"},
 		{"POST", "/orders", `{"id":"` + liveBound + `","item":"pen"}`, "bind"},
 	} {
-		ok, stub, _, err := h.matchOf(context.Background(), liveReq(c.method, c.path, c.body), db, db, nil, nil, nil, true, false, false, true, true)
+		ok, stub, _, err := h.matchOf(context.Background(), liveReq(c.method, c.path, c.body), db, db, nil, nil, nil, true)
 		if err != nil || !ok || stub.Name != c.want {
 			t.Fatalf("%s %s: served %v (ok %v, err %v); want %s", c.method, c.path, stub, ok, err, c.want)
 		}
@@ -305,7 +305,7 @@ func TestTheVariableBoundLineIsRedactedAtAPathSegmentAnotherRecordingRedacted(t 
 				db.perTest = append(db.perTest, other)
 				store = db
 			}
-			ok, _, _, err := h.match(context.Background(), liveReq("POST", "/orders/"+liveBound+"/confirm", `{"item":"pencil"}`), store, nil, nil, nil, true, false, false, true, true)
+			ok, _, _, err := h.match(context.Background(), liveReq("POST", "/orders/"+liveBound+"/confirm", `{"item":"pencil"}`), store, nil, nil, nil, true)
 			if err != nil || !ok {
 				t.Fatalf("the binding call should be served: %v, %v", ok, err)
 			}

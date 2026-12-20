@@ -23,17 +23,15 @@ import (
 // it or lacks it. The answer read beside it is spanned over its own times, as
 // every mock left out is. Under either switch.
 func TestATaggedAnswerARetiredSessionLeavesOutRecordsNoSpan(t *testing.T) {
-	{
-		on := "1"
-		t.Run("proven="+on, func(t *testing.T) {
-			_ = on
-			for _, unread := range []bool{true, false} {
-				for _, viaOrphans := range []bool{true, false} {
-					leftOutTaggedOrNot(t, unread, viaOrphans)
-				}
+	on := "1"
+	t.Run("proven="+on, func(t *testing.T) {
+		_ = on
+		for _, unread := range []bool{true, false} {
+			for _, viaOrphans := range []bool{true, false} {
+				leftOutTaggedOrNot(t, unread, viaOrphans)
 			}
-		})
-	}
+		}
+	})
 }
 
 func leftOutTaggedOrNot(t *testing.T, unread, viaOrphans bool) {

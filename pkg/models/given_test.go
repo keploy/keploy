@@ -125,22 +125,20 @@ func TestMappedTestCaseRefusesAGivenThatIsNotAList(t *testing.T) {
 // binds the givens under the switch only). One that is not a list of givens
 // fails the decode either way.
 func TestMappedTestCaseGivenIsReadWhateverTheSwitch(t *testing.T) {
-	{
-		sw := "1"
-		_ = sw
-		var bad MappedTestCase
-		require.ErrorContains(t, yaml.Unmarshal([]byte("id: t1\ngiven: {not: a list}\nmock_entries:\n  - name: mock-0\n"), &bad), "not a list", "switch=%q", sw)
-		require.ErrorContains(t, json.Unmarshal([]byte(`{"id":"t1","given":"x","mock_entries":[{"name":"mock-0"}]}`), &bad), "not a list", "switch=%q", sw)
-		want := []GivenValue{{Name: "given:a", Value: "v"}}
-		var y MappedTestCase
-		require.NoError(t, yaml.Unmarshal([]byte("id: t1\ngiven:\n  - name: given:a\n    value: v\nmock_entries:\n  - name: mock-0\n"), &y))
-		require.Equal(t, want, y.Given, "switch=%q", sw)
-		require.Equal(t, "mock-0", y.Mocks[0].Name)
-		var j MappedTestCase
-		require.NoError(t, json.Unmarshal([]byte(`{"id":"t1","given":[{"name":"given:a","value":"v"}],"mock_entries":[{"name":"mock-0"}]}`), &j))
-		require.Equal(t, want, j.Given, "switch=%q", sw)
-		require.Equal(t, "mock-0", j.Mocks[0].Name)
-	}
+	sw := "1"
+	_ = sw
+	var bad MappedTestCase
+	require.ErrorContains(t, yaml.Unmarshal([]byte("id: t1\ngiven: {not: a list}\nmock_entries:\n  - name: mock-0\n"), &bad), "not a list", "switch=%q", sw)
+	require.ErrorContains(t, json.Unmarshal([]byte(`{"id":"t1","given":"x","mock_entries":[{"name":"mock-0"}]}`), &bad), "not a list", "switch=%q", sw)
+	want := []GivenValue{{Name: "given:a", Value: "v"}}
+	var y MappedTestCase
+	require.NoError(t, yaml.Unmarshal([]byte("id: t1\ngiven:\n  - name: given:a\n    value: v\nmock_entries:\n  - name: mock-0\n"), &y))
+	require.Equal(t, want, y.Given, "switch=%q", sw)
+	require.Equal(t, "mock-0", y.Mocks[0].Name)
+	var j MappedTestCase
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"t1","given":[{"name":"given:a","value":"v"}],"mock_entries":[{"name":"mock-0"}]}`), &j))
+	require.Equal(t, want, j.Given, "switch=%q", sw)
+	require.Equal(t, "mock-0", j.Mocks[0].Name)
 }
 
 // A sanitized extra-call miss keeps the skipped tests' reads that answered

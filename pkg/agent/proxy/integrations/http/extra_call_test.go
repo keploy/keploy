@@ -41,7 +41,7 @@ func missOf(t *testing.T, input *req, db answeredDb) (matched, widened *matchDia
 	t.Helper()
 	ctx := context.Background()
 	h := newHTTP()
-	ok, _, diag, err := h.match(ctx, input, db, nil, nil, nil, true, false, false, true, true)
+	ok, _, diag, err := h.match(ctx, input, db, nil, nil, nil, true)
 	if err != nil || ok {
 		t.Fatalf("match: ok %v, err %v; want a miss", ok, err)
 	}

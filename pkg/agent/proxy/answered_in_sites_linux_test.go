@@ -126,63 +126,61 @@ func TestEachManagerAProxyMakesServesUnderTheWindowsTheAgentHoldsOpen(t *testing
 		require.Empty(t, by["mock-out"].AnsweredIn)
 		require.NotZero(t, by["mock-out"].AnsweredOutsideAt, "the answer after window 1 closed is not read as outside every window")
 	}
-	{
-		sw := "1"
-		t.Run("switch="+sw, func(t *testing.T) {
-			t.Run("a replay session's manager", func(t *testing.T) {
-				_ = sw
-				p, ap := answeringProxy(t, ipv4Dest(t, "127.0.0.1:50071"))
-				// The window opens before the session makes its manager.
-				p.OpenTestWindow(1)
-				require.NoError(t, p.Mock(ctx, opts))
-				stage(t, p)
-				run := p.getMockManager()
-				require.NotNil(t, run)
-				require.Equal(t, integrations.MockMemDb(run), ap.call(t, p, "mock-in"))
-				p.CloseTestWindow(1)
-				ap.call(t, p, "mock-out")
-				got, err := p.GetConsumedMocks(ctx)
-				require.NoError(t, err)
-				check(t, got)
-			})
-			t.Run("a recording session's manager a replay reuses", func(t *testing.T) {
-				_ = sw
-				isolateGlobalSyncMock(t)
-				p, ap := answeringProxy(t, ipv4Dest(t, "127.0.0.1:50072"))
-				require.Nil(t, p.getMockManager())
-				require.NoError(t, p.Record(ctx, make(chan *models.Mock, 16), opts))
-				made := p.getMockManager()
-				require.NotNil(t, made, "the recording session made no manager")
-				require.NoError(t, p.Mock(ctx, opts))
-				require.Same(t, made, p.getMockManager(), "the replay did not reuse the recording's manager")
-				stage(t, p)
-				p.OpenTestWindow(1)
-				require.Equal(t, integrations.MockMemDb(made), ap.call(t, p, "mock-in"))
-				p.CloseTestWindow(1)
-				ap.call(t, p, "mock-out")
-				got, err := p.GetConsumedMocks(ctx)
-				require.NoError(t, err)
-				check(t, got)
-			})
-			t.Run("a test worker's manager", func(t *testing.T) {
-				_ = sw
-				dest := ipv4Dest(t, "127.0.0.1:50073")
-				dest.KernelPid, dest.Instance = uint32(os.Getpid()), 1
-				p, ap := answeringProxy(t, dest)
-				require.NoError(t, p.Mock(ctx, opts))
-				stage(t, p)
-				p.OpenTestWindow(1)
-				_, err := p.ServeInstance(1)
-				require.NoError(t, err)
-				worker := instanceMgrOf(t, p, 1)
-				require.Equal(t, integrations.MockMemDb(worker), ap.call(t, p, "mock-in"))
-				p.CloseTestWindow(1)
-				ap.call(t, p, "mock-out")
-				check(t, worker.GetConsumedMocks())
-				got, err := p.GetConsumedMocks(ctx)
-				require.NoError(t, err)
-				require.Empty(t, got, "the worker's answers were the run's")
-			})
+	sw := "1"
+	t.Run("switch="+sw, func(t *testing.T) {
+		t.Run("a replay session's manager", func(t *testing.T) {
+			_ = sw
+			p, ap := answeringProxy(t, ipv4Dest(t, "127.0.0.1:50071"))
+			// The window opens before the session makes its manager.
+			p.OpenTestWindow(1)
+			require.NoError(t, p.Mock(ctx, opts))
+			stage(t, p)
+			run := p.getMockManager()
+			require.NotNil(t, run)
+			require.Equal(t, integrations.MockMemDb(run), ap.call(t, p, "mock-in"))
+			p.CloseTestWindow(1)
+			ap.call(t, p, "mock-out")
+			got, err := p.GetConsumedMocks(ctx)
+			require.NoError(t, err)
+			check(t, got)
 		})
-	}
+		t.Run("a recording session's manager a replay reuses", func(t *testing.T) {
+			_ = sw
+			isolateGlobalSyncMock(t)
+			p, ap := answeringProxy(t, ipv4Dest(t, "127.0.0.1:50072"))
+			require.Nil(t, p.getMockManager())
+			require.NoError(t, p.Record(ctx, make(chan *models.Mock, 16), opts))
+			made := p.getMockManager()
+			require.NotNil(t, made, "the recording session made no manager")
+			require.NoError(t, p.Mock(ctx, opts))
+			require.Same(t, made, p.getMockManager(), "the replay did not reuse the recording's manager")
+			stage(t, p)
+			p.OpenTestWindow(1)
+			require.Equal(t, integrations.MockMemDb(made), ap.call(t, p, "mock-in"))
+			p.CloseTestWindow(1)
+			ap.call(t, p, "mock-out")
+			got, err := p.GetConsumedMocks(ctx)
+			require.NoError(t, err)
+			check(t, got)
+		})
+		t.Run("a test worker's manager", func(t *testing.T) {
+			_ = sw
+			dest := ipv4Dest(t, "127.0.0.1:50073")
+			dest.KernelPid, dest.Instance = uint32(os.Getpid()), 1
+			p, ap := answeringProxy(t, dest)
+			require.NoError(t, p.Mock(ctx, opts))
+			stage(t, p)
+			p.OpenTestWindow(1)
+			_, err := p.ServeInstance(1)
+			require.NoError(t, err)
+			worker := instanceMgrOf(t, p, 1)
+			require.Equal(t, integrations.MockMemDb(worker), ap.call(t, p, "mock-in"))
+			p.CloseTestWindow(1)
+			ap.call(t, p, "mock-out")
+			check(t, worker.GetConsumedMocks())
+			got, err := p.GetConsumedMocks(ctx)
+			require.NoError(t, err)
+			require.Empty(t, got, "the worker's answers were the run's")
+		})
+	})
 }

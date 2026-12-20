@@ -24,13 +24,11 @@ import (
 // switch.
 func eachSwitch(t *testing.T, row func(t *testing.T)) {
 	t.Helper()
-	{
-		sw := "1"
-		t.Run("switch="+sw, func(t *testing.T) {
-			_ = sw
-			row(t)
-		})
-	}
+	sw := "1"
+	t.Run("switch="+sw, func(t *testing.T) {
+		_ = sw
+		row(t)
+	})
 }
 
 // textDroppedComments is how many of the comment lines old holds written

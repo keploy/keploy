@@ -2192,20 +2192,18 @@ func TestAddMockStampsTheConnectionsContainerKey(t *testing.T) {
 	t.Cleanup(func() { containerkey.Default = saved })
 	containerkey.Default.Name(zap.NewNop(), "7", "127.0.0.1:49153")
 
-	{
-		on := true
-		mgr := New(zap.NewNop())
-		ch := make(chan *models.Mock, 1)
-		mgr.SetOutputChannel(ch)
-		mgr.AddMock(&models.Mock{Kind: models.REDIS, ConnectionID: "7"})
-		got := (<-ch).Spec.Metadata[containerkey.MetadataKey]
-		want := ""
-		if on {
-			want = "container:redis:6379@0123456789ab"
-		}
-		if got != want {
-			t.Fatalf("proven=%v: the mock's container key = %q, want %q", on, got, want)
-		}
+	on := true
+	mgr := New(zap.NewNop())
+	ch := make(chan *models.Mock, 1)
+	mgr.SetOutputChannel(ch)
+	mgr.AddMock(&models.Mock{Kind: models.REDIS, ConnectionID: "7"})
+	got := (<-ch).Spec.Metadata[containerkey.MetadataKey]
+	want := ""
+	if on {
+		want = "container:redis:6379@0123456789ab"
+	}
+	if got != want {
+		t.Fatalf("proven=%v: the mock's container key = %q, want %q", on, got, want)
 	}
 }
 
@@ -2218,19 +2216,17 @@ func TestAddMockStampsTheAddressItsConnectionReached(t *testing.T) {
 	starts.Default.Dest(conn, "127.0.0.1:4000")
 	t.Cleanup(func() { starts.Default.ForgetDest(conn) })
 
-	{
-		on := true
-		mgr := New(zap.NewNop())
-		ch := make(chan *models.Mock, 2)
-		mgr.SetOutputChannel(ch)
-		mgr.AddMock(&models.Mock{Kind: models.HTTP, ConnectionID: conn})
-		if got := (<-ch).Spec.Metadata["destAddr"]; got != "127.0.0.1:4000" {
-			t.Fatalf("proven=%v: the HTTP mock's destAddr = %q, want 127.0.0.1:4000", on, got)
-		}
-		mgr.AddMock(&models.Mock{Kind: models.MySQL, ConnectionID: conn, Spec: models.MockSpec{Metadata: map[string]string{"destAddr": "db:3306"}}})
-		if got := (<-ch).Spec.Metadata["destAddr"]; got != "db:3306" {
-			t.Fatalf("proven=%v: a recorder's own destAddr = %q, want db:3306 kept", on, got)
-		}
+	on := true
+	mgr := New(zap.NewNop())
+	ch := make(chan *models.Mock, 2)
+	mgr.SetOutputChannel(ch)
+	mgr.AddMock(&models.Mock{Kind: models.HTTP, ConnectionID: conn})
+	if got := (<-ch).Spec.Metadata["destAddr"]; got != "127.0.0.1:4000" {
+		t.Fatalf("proven=%v: the HTTP mock's destAddr = %q, want 127.0.0.1:4000", on, got)
+	}
+	mgr.AddMock(&models.Mock{Kind: models.MySQL, ConnectionID: conn, Spec: models.MockSpec{Metadata: map[string]string{"destAddr": "db:3306"}}})
+	if got := (<-ch).Spec.Metadata["destAddr"]; got != "db:3306" {
+		t.Fatalf("proven=%v: a recorder's own destAddr = %q, want db:3306 kept", on, got)
 	}
 }
 
@@ -2248,19 +2244,17 @@ func TestAddMockStampsItsConnectionsWorkerInstance(t *testing.T) {
 	starts.Default.InstanceBegan(3)
 	starts.Default.NoteOriginIn(conn, 4242, 3)
 	t.Cleanup(func() { starts.Default.ForgetOrigin(conn); starts.Default.InstanceEnded(3) })
-	{
-		on := true
-		want := uint32(0)
-		if on {
-			want = 3
-		}
-		mgr := New(zap.NewNop())
-		ch := make(chan *models.Mock, 1)
-		mgr.SetOutputChannel(ch)
-		mgr.AddMock(&models.Mock{Kind: models.HTTP, ConnectionID: conn})
-		if got := (<-ch).Instance; got != want {
-			t.Fatalf("proven=%v: the mock's instance = %d, want %d", on, got, want)
-		}
+	on := true
+	want := uint32(0)
+	if on {
+		want = 3
+	}
+	mgr := New(zap.NewNop())
+	ch := make(chan *models.Mock, 1)
+	mgr.SetOutputChannel(ch)
+	mgr.AddMock(&models.Mock{Kind: models.HTTP, ConnectionID: conn})
+	if got := (<-ch).Instance; got != want {
+		t.Fatalf("proven=%v: the mock's instance = %d, want %d", on, got, want)
 	}
 }
 
@@ -2340,56 +2334,54 @@ func TestResolveRangeOwnsAGenericTestMockUnderTheSwitch(t *testing.T) {
 			ReqTimestampMock: now,
 		}, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession, LifetimeDerived: true}}
 	}
-	{
-		on := true
+	on := true
+	ch := make(chan *models.Mock, 4)
+	mgr := &SyncMockManager{buffer: make([]*models.Mock, 0, defaultMockBufferCapacity)}
+	mgr.SetOutputChannel(ch)
+	mgr.mu.Lock()
+	mgr.buffer = append(mgr.buffer, generic("hello", models.MetadataLifetimeSession), generic("get", models.MetadataLifetimePerTest))
+	mgr.mu.Unlock()
+	mgr.ResolveRange(now.Add(-time.Second), now.Add(time.Second), "test-1", true, false)
+	close(ch)
+	var names []string
+	for m := range ch {
+		names = append(names, m.Name)
+	}
+	switch {
+	case on && (len(names) != 2 || !contains(names, "hello") || !containsPrefix(names, "mock-")):
+		t.Fatalf("switch on: flushed %v; want the preamble as is and the exchange owned (renamed mock-...)", names)
+	case !on && (len(names) != 2 || !contains(names, "hello") || !contains(names, "get")):
+		t.Fatalf("switch off: flushed %v; want both reusable, as is", names)
+	}
+
+	// The other two sites read the same rule. A flush with no resolved
+	// window sends a reusable mock at once and keeps a test mock for its
+	// window; a duplicate's cleanup keeps a reusable mock and drops a test
+	// mock with the duplicate's.
+	flushed := func(run func(*SyncMockManager)) []string {
 		ch := make(chan *models.Mock, 4)
 		mgr := &SyncMockManager{buffer: make([]*models.Mock, 0, defaultMockBufferCapacity)}
 		mgr.SetOutputChannel(ch)
 		mgr.mu.Lock()
 		mgr.buffer = append(mgr.buffer, generic("hello", models.MetadataLifetimeSession), generic("get", models.MetadataLifetimePerTest))
 		mgr.mu.Unlock()
-		mgr.ResolveRange(now.Add(-time.Second), now.Add(time.Second), "test-1", true, false)
+		run(mgr)
 		close(ch)
-		var names []string
+		var out []string
 		for m := range ch {
-			names = append(names, m.Name)
+			out = append(out, m.Name)
 		}
-		switch {
-		case on && (len(names) != 2 || !contains(names, "hello") || !containsPrefix(names, "mock-")):
-			t.Fatalf("switch on: flushed %v; want the preamble as is and the exchange owned (renamed mock-...)", names)
-		case !on && (len(names) != 2 || !contains(names, "hello") || !contains(names, "get")):
-			t.Fatalf("switch off: flushed %v; want both reusable, as is", names)
-		}
-
-		// The other two sites read the same rule. A flush with no resolved
-		// window sends a reusable mock at once and keeps a test mock for its
-		// window; a duplicate's cleanup keeps a reusable mock and drops a test
-		// mock with the duplicate's.
-		flushed := func(run func(*SyncMockManager)) []string {
-			ch := make(chan *models.Mock, 4)
-			mgr := &SyncMockManager{buffer: make([]*models.Mock, 0, defaultMockBufferCapacity)}
-			mgr.SetOutputChannel(ch)
-			mgr.mu.Lock()
-			mgr.buffer = append(mgr.buffer, generic("hello", models.MetadataLifetimeSession), generic("get", models.MetadataLifetimePerTest))
-			mgr.mu.Unlock()
-			run(mgr)
-			close(ch)
-			var out []string
-			for m := range ch {
-				out = append(out, m.Name)
-			}
-			return out
-		}
-		want := []string{"hello", "get"}
-		if on {
-			want = []string{"hello"}
-		}
-		if got := flushed(func(m *SyncMockManager) { m.FlushOwnedWindows() }); !reflect.DeepEqual(got, want) {
-			t.Fatalf("switch %v: a flush with no window sent %v, want %v", on, got, want)
-		}
-		if got := flushed(func(m *SyncMockManager) { m.DeleteMocksStrictlyBefore(now.Add(time.Second)) }); !reflect.DeepEqual(got, want) {
-			t.Fatalf("switch %v: a duplicate's cleanup sent %v, want %v", on, got, want)
-		}
+		return out
+	}
+	want := []string{"hello", "get"}
+	if on {
+		want = []string{"hello"}
+	}
+	if got := flushed(func(m *SyncMockManager) { m.FlushOwnedWindows() }); !reflect.DeepEqual(got, want) {
+		t.Fatalf("switch %v: a flush with no window sent %v, want %v", on, got, want)
+	}
+	if got := flushed(func(m *SyncMockManager) { m.DeleteMocksStrictlyBefore(now.Add(time.Second)) }); !reflect.DeepEqual(got, want) {
+		t.Fatalf("switch %v: a duplicate's cleanup sent %v, want %v", on, got, want)
 	}
 }
 
@@ -2411,41 +2403,39 @@ func TestResolveRangeOwnsEveryTestMockUnderTheSwitch(t *testing.T) {
 		m.DeriveLifetime()
 		return m
 	}
-	{
-		on := true
-		pool := []*models.Mock{
-			mk("pg-handshake", models.PostgresV2, "config", false),
-			mk("pg-select", models.PostgresV2, "mocks", false),
-			mk("pg1-select", models.Postgres, "mocks", false),
-			mk("async", models.PostgresV2, "mocks", true),
+	on := true
+	pool := []*models.Mock{
+		mk("pg-handshake", models.PostgresV2, "config", false),
+		mk("pg-select", models.PostgresV2, "mocks", false),
+		mk("pg1-select", models.Postgres, "mocks", false),
+		mk("async", models.PostgresV2, "mocks", true),
+	}
+	if pool[1].TestModeInfo.Lifetime != models.LifetimeSession {
+		t.Skip("the lax kind fallback is off (KEPLOY_STRICT_MOCK_WINDOW): the data mocks are per-test already")
+	}
+	ch := make(chan *models.Mock, 8)
+	mgr := &SyncMockManager{buffer: make([]*models.Mock, 0, defaultMockBufferCapacity)}
+	mgr.SetOutputChannel(ch)
+	mgr.mu.Lock()
+	mgr.buffer = append(mgr.buffer, pool...)
+	mgr.mu.Unlock()
+	mgr.ResolveRange(now.Add(-time.Second), now.Add(time.Second), "test-1", true, false)
+	close(ch)
+	var names []string
+	for m := range ch {
+		names = append(names, m.Name)
+	}
+	owned := 0
+	for _, n := range names {
+		if strings.HasPrefix(n, "mock-") {
+			owned++
 		}
-		if pool[1].TestModeInfo.Lifetime != models.LifetimeSession {
-			t.Skip("the lax kind fallback is off (KEPLOY_STRICT_MOCK_WINDOW): the data mocks are per-test already")
-		}
-		ch := make(chan *models.Mock, 8)
-		mgr := &SyncMockManager{buffer: make([]*models.Mock, 0, defaultMockBufferCapacity)}
-		mgr.SetOutputChannel(ch)
-		mgr.mu.Lock()
-		mgr.buffer = append(mgr.buffer, pool...)
-		mgr.mu.Unlock()
-		mgr.ResolveRange(now.Add(-time.Second), now.Add(time.Second), "test-1", true, false)
-		close(ch)
-		var names []string
-		for m := range ch {
-			names = append(names, m.Name)
-		}
-		owned := 0
-		for _, n := range names {
-			if strings.HasPrefix(n, "mock-") {
-				owned++
-			}
-		}
-		switch {
-		case on && (len(names) != 4 || owned != 2 || !contains(names, "pg-handshake") || !contains(names, "async")):
-			t.Fatalf("switch on: flushed %v; want both data mocks owned (renamed mock-...), the handshake and the async mock as is", names)
-		case !on && (len(names) != 4 || owned != 0):
-			t.Fatalf("switch off: flushed %v; want all four reusable, as is", names)
-		}
+	}
+	switch {
+	case on && (len(names) != 4 || owned != 2 || !contains(names, "pg-handshake") || !contains(names, "async")):
+		t.Fatalf("switch on: flushed %v; want both data mocks owned (renamed mock-...), the handshake and the async mock as is", names)
+	case !on && (len(names) != 4 || owned != 0):
+		t.Fatalf("switch off: flushed %v; want all four reusable, as is", names)
 	}
 }
 

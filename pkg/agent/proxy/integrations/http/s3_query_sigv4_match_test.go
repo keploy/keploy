@@ -68,7 +68,7 @@ func s3Live(target, auth, amzDate string) *req {
 // that decodeHTTP injects under KEPLOY_PROVEN=1 (leaving Authorization compared).
 func matchVarWithFlakyHeaders(t *testing.T, h *HTTP, db *varDb, r *req) (bool, *models.Mock, *matchDiag) {
 	t.Helper()
-	ok, stub, diag, err := h.match(context.Background(), r, db, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+	ok, stub, diag, err := h.match(context.Background(), r, db, models.ProvenFlakyHeaderNoise(), nil, nil, true)
 	if err != nil {
 		t.Fatalf("match: %v", err)
 	}
@@ -261,7 +261,7 @@ func TestS3GetBucketLocationAcrossTestsInRoundF(t *testing.T) {
 		m := s3Recorded("mock-1", 1*time.Second, target, sigV4("test", "20261205", "us-east-1", "s3", signedHdrs, sig(1)), "20261205T100001Z", 404, errXML)
 		db := &mockMemDb{mocks: []*models.Mock{m}, deleteFilteredReturn: true}
 		liveReq := s3Live(target, sigV4("test", "20261205", "us-east-1", "s3", signedHdrs, sig(2)), "20261205T100101Z")
-		ok, matched, diag, err := h.match(context.Background(), liveReq, db, models.FlakyHeaderNoise(), nil, nil, true, false, false, false, false)
+		ok, matched, diag, err := h.match(context.Background(), liveReq, db, models.FlakyHeaderNoise(), nil, nil, false)
 		if err != nil || !ok || matched == nil {
 			t.Fatalf("proven=unset GET ?location= failed: ok=%v matched=%v diag=%+v err=%v", ok, matched, diag, err)
 		}

@@ -25,35 +25,31 @@ func TestTwoWholePathEntriesDoNotCollapseRoutes(t *testing.T) {
 			recordedAs(t, h, "mock-order-a", 2, getTarget("/orders/ord_8ab071aa4d5a130a"), jsonAnswer(200, `{"order":"A"}`), nil),
 		}}
 	}
-	{
-		proven := true
-		for _, tc := range []struct {
-			call, wantBody string
-		}{
-			{"/orders/ord_ffff109751713323", `{"order":"A"}`},
-			{"/users/9", `{"user":1}`},
-		} {
-			setProven(t, proven)
-			h := newHTTP()
-			got := serveReportedWith(t, h, db(t, h), models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": noise}}, getTarget(tc.call))
-			if got.status != 200 || got.body != tc.wantBody || len(got.reports) != 0 {
-				t.Errorf("proven=%v GET %s -> %d %q reports=%d; want 200 %q with no report", proven, tc.call, got.status, got.body, len(got.reports), tc.wantBody)
-			}
+	proven := true
+	for _, tc := range []struct {
+		call, wantBody string
+	}{
+		{"/orders/ord_ffff109751713323", `{"order":"A"}`},
+		{"/users/9", `{"user":1}`},
+	} {
+		setProven(t, proven)
+		h := newHTTP()
+		got := serveReportedWith(t, h, db(t, h), models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": noise}}, getTarget(tc.call))
+		if got.status != 200 || got.body != tc.wantBody || len(got.reports) != 0 {
+			t.Errorf("proven=%v GET %s -> %d %q reports=%d; want 200 %q with no report", proven, tc.call, got.status, got.body, len(got.reports), tc.wantBody)
 		}
 	}
 
 	// Only /users/1 recorded: GET /orders/<new> must miss in both modes.
-	{
-		proven := true
-		setProven(t, proven)
-		h := newHTTP()
-		one := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-			recordedAs(t, h, "mock-user-1", 1, getTarget("/users/1"), jsonAnswer(200, `{"user":1}`), nil),
-		}}
-		got := serveReportedWith(t, h, one, models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": noise}}, getTarget("/orders/ord_ffff109751713323"))
-		if got.status == 200 {
-			t.Errorf("proven=%v: only /users/1 recorded, GET /orders/<new> answered %d %q reports=%d; want miss", proven, got.status, got.body, len(got.reports))
-		}
+	proven = true
+	setProven(t, proven)
+	h := newHTTP()
+	one := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+		recordedAs(t, h, "mock-user-1", 1, getTarget("/users/1"), jsonAnswer(200, `{"user":1}`), nil),
+	}}
+	got := serveReportedWith(t, h, one, models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": noise}}, getTarget("/orders/ord_ffff109751713323"))
+	if got.status == 200 {
+		t.Errorf("proven=%v: only /users/1 recorded, GET /orders/<new> answered %d %q reports=%d; want miss", proven, got.status, got.body, len(got.reports))
 	}
 
 	// Corpus pair: ^/users/[0-9]+$ and ^/v1\.2/files/[^/]+$.
@@ -61,17 +57,15 @@ func TestTwoWholePathEntriesDoNotCollapseRoutes(t *testing.T) {
 		`^/users/[0-9]+$`:      {},
 		`^/v1\.2/files/[^/]+$`: {},
 	}
-	{
-		proven := true
-		setProven(t, proven)
-		h := newHTTP()
-		one := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-			recordedAs(t, h, "mock-user-1", 1, getTarget("/users/1"), jsonAnswer(200, `{"user":1}`), nil),
-		}}
-		got := serveReportedWith(t, h, one, models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": corpusNoise}}, getTarget("/v1.2/files/b"))
-		if got.status == 200 {
-			t.Errorf("proven=%v: corpus pair answered GET /v1.2/files/b with GET /users/1 (%d %q)", proven, got.status, got.body)
-		}
+	proven = true
+	setProven(t, proven)
+	h := newHTTP()
+	one := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+		recordedAs(t, h, "mock-user-1", 1, getTarget("/users/1"), jsonAnswer(200, `{"user":1}`), nil),
+	}}
+	got := serveReportedWith(t, h, one, models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": corpusNoise}}, getTarget("/v1.2/files/b"))
+	if got.status == 200 {
+		t.Errorf("proven=%v: corpus pair answered GET /v1.2/files/b with GET /users/1 (%d %q)", proven, got.status, got.body)
 	}
 }
 
@@ -129,33 +123,31 @@ func TestMultipleURLNoiseEntriesDoNotRelaxDistinctQueryTokensInPass2(t *testing.
 	}
 	opts := models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": noise}}
 
-	{
-		proven := true
-		setProven(t, proven)
-		// Same pattern still answers as its own.
-		h := newHTTP()
-		dbOwn := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-			recordedAs(t, h, "mock-ord", 1, getTarget("/orders?ref=ord_8ab071aa4d5a130a"), jsonAnswer(200, `{"order":"A"}`), nil),
-		}}
-		own := serveReportedWith(t, h, dbOwn, opts, getTarget("/orders?ref=ord_dcce109751713323"))
-		if own.status != 200 || len(own.reports) != 0 {
-			t.Errorf("proven=%v same pattern: got %d reports=%d; want 200 with no report", proven, own.status, len(own.reports))
-		}
+	proven := true
+	setProven(t, proven)
+	// Same pattern still answers as its own.
+	h := newHTTP()
+	dbOwn := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+		recordedAs(t, h, "mock-ord", 1, getTarget("/orders?ref=ord_8ab071aa4d5a130a"), jsonAnswer(200, `{"order":"A"}`), nil),
+	}}
+	own := serveReportedWith(t, h, dbOwn, opts, getTarget("/orders?ref=ord_dcce109751713323"))
+	if own.status != 200 || len(own.reports) != 0 {
+		t.Errorf("proven=%v same pattern: got %d reports=%d; want 200 with no report", proven, own.status, len(own.reports))
+	}
 
-		// Distinct patterns or masked vs unmasked token must miss (502) in both modes.
-		for _, tc := range []struct{ name, rec, live string }{
-			{"two distinct entries", "/orders?ref=ord_8ab071aa4d5a130a", "/orders?ref=inv_8ab071aa4d5a130a"},
-			{"masked recorded vs unmasked token", "/orders?ref=ord_8ab071aa4d5a130a", "/orders?ref=cus_NffrFeUfNV2Hib12"},
-			{"unmasked token vs masked live", "/orders?ref=cus_NffrFeUfNV2Hib12", "/orders?ref=ord_8ab071aa4d5a130a"},
-		} {
-			h := newHTTP()
-			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-				recordedAs(t, h, "mock-a", 1, getTarget(tc.rec), jsonAnswer(200, `{"order":"A"}`), nil),
-			}}
-			got := serveReportedWith(t, h, db, opts, getTarget(tc.live))
-			if got.status == 200 {
-				t.Errorf("proven=%v %s: got %d %q reports=%+v; want 502 miss", proven, tc.name, got.status, got.body, got.reports)
-			}
+	// Distinct patterns or masked vs unmasked token must miss (502) in both modes.
+	for _, tc := range []struct{ name, rec, live string }{
+		{"two distinct entries", "/orders?ref=ord_8ab071aa4d5a130a", "/orders?ref=inv_8ab071aa4d5a130a"},
+		{"masked recorded vs unmasked token", "/orders?ref=ord_8ab071aa4d5a130a", "/orders?ref=cus_NffrFeUfNV2Hib12"},
+		{"unmasked token vs masked live", "/orders?ref=cus_NffrFeUfNV2Hib12", "/orders?ref=ord_8ab071aa4d5a130a"},
+	} {
+		h := newHTTP()
+		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+			recordedAs(t, h, "mock-a", 1, getTarget(tc.rec), jsonAnswer(200, `{"order":"A"}`), nil),
+		}}
+		got := serveReportedWith(t, h, db, opts, getTarget(tc.live))
+		if got.status == 200 {
+			t.Errorf("proven=%v %s: got %d %q reports=%+v; want 502 miss", proven, tc.name, got.status, got.body, got.reports)
 		}
 	}
 }

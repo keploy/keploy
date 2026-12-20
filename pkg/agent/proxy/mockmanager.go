@@ -6634,7 +6634,7 @@ func (m *MockManager) deleteStartupMockFrom(tree *TreeDb, mock models.Mock) bool
 			ReqTimestampMock: models.FormatMockTimestamp(mk.Spec.ReqTimestampMock),
 			ResTimestampMock: models.FormatMockTimestamp(mk.Spec.ResTimestampMock),
 			AnswerPlaced:     models.IsAnswerPlaced(mk),
-			ReqBodyNoise:     learnedNoiseOf(mk.Spec, mock.Spec),
+			ReqBodyNoise:     learnedNoiseOf(mock.Spec),
 			Variables:        variablesOf(mock.Spec),
 			Clocks:           clocksOf(mock.Spec),
 			Binds:            bindsOf(mock.Spec),
@@ -8330,9 +8330,8 @@ func reqBodyNoiseOf(spec models.MockSpec) map[string][]string {
 }
 
 // learnedNoiseOf is the request noise a consumed start-up mock's state
-// carries: the tree's copy's, as before the proven switch, and under it the
-// caller's (the copy the learn step attached what it learned to).
-func learnedNoiseOf(tree, caller models.MockSpec) map[string][]string {
+// carries: the caller's copy (to which the learn step attached what it learned).
+func learnedNoiseOf(caller models.MockSpec) map[string][]string {
 	return caller.ReqBodyNoise
 }
 

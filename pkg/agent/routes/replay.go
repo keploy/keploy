@@ -401,7 +401,6 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set(models.AbsentPropagatedHeadersAckHeader, models.AbsentPropagatedHeadersAckApplied)
 	w.Header().Set(models.AbsentHeaderNamesAckHeader, models.AbsentHeaderNamesAckV1)
-	w.Header().Set(models.TolerateAbsentHeaderKeysAckHeader, models.TolerateAbsentHeaderKeysAckV1)
 	respondAgent(w, r, http.StatusOK, nil)
 }
 

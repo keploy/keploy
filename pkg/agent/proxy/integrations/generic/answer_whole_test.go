@@ -84,24 +84,22 @@ func checkWhole(t *testing.T, m *models.Mock, parts [][]byte, lastSent time.Time
 func TestV2_AnAnswerInPartsIsRecordedWhole(t *testing.T) {
 	for _, a := range answerParts {
 		for _, withNext := range []bool{true, false} {
-			{
-				proven := "1"
-				for _, viaSyncMock := range []bool{false, true} {
-					name := a.name + "/next=" + map[bool]string{false: "end", true: "request"}[withNext] +
-						"/proven=" + proven + "/viaSyncMock=" + map[bool]string{false: "no", true: "yes"}[viaSyncMock]
-					t.Run(name, func(t *testing.T) {
-						chunks, lastSent := partsChunks(a.parts, withNext)
-						want := map[bool]int{false: 1, true: 2}[withNext]
-						r := recordChunks(t, chunks, viaSyncMock, want)
-						if len(r.recorded) != want {
-							t.Fatalf("recorded %d mocks, want %d", len(r.recorded), want)
-						}
-						checkWhole(t, r.recorded[0], a.parts, lastSent, r)
-						if withNext {
-							assertExchange(t, r.recorded[1], []string{"GET small\r\n"}, []string{"+OK\r\n"})
-						}
-					})
-				}
+			proven := "1"
+			for _, viaSyncMock := range []bool{false, true} {
+				name := a.name + "/next=" + map[bool]string{false: "end", true: "request"}[withNext] +
+					"/proven=" + proven + "/viaSyncMock=" + map[bool]string{false: "no", true: "yes"}[viaSyncMock]
+				t.Run(name, func(t *testing.T) {
+					chunks, lastSent := partsChunks(a.parts, withNext)
+					want := map[bool]int{false: 1, true: 2}[withNext]
+					r := recordChunks(t, chunks, viaSyncMock, want)
+					if len(r.recorded) != want {
+						t.Fatalf("recorded %d mocks, want %d", len(r.recorded), want)
+					}
+					checkWhole(t, r.recorded[0], a.parts, lastSent, r)
+					if withNext {
+						assertExchange(t, r.recorded[1], []string{"GET small\r\n"}, []string{"+OK\r\n"})
+					}
+				})
 			}
 		}
 	}
@@ -270,20 +268,18 @@ var switchesAndDeliveries = []struct {
 // it on with its answer whole, on both deliveries and under both switches.
 // Held unseen, it would miss the stop.
 func TestV2_ThePooledConnectionsLastExchangeIsHandedOnWholeAsTheStopBegins(t *testing.T) {
-	{
-		proven := "1"
-		for _, viaSyncMock := range []bool{false, true} {
-			t.Run("proven="+proven+"/viaSyncMock="+map[bool]string{false: "no", true: "yes"}[viaSyncMock], func(t *testing.T) {
-				m, st, r := pooledRun(t, viaSyncMock, nil)
-				if !st.Pending {
-					t.Errorf("the stop found nothing pending while the parser held the exchange: %+v", st)
-				}
-				assertExchange(t, m, []string{"GET big\r\n"}, []string{"head", "tail"})
-				if len(r.leftOut) != 0 || r.counted != 0 {
-					t.Errorf("left out %q (the manager counts %d), want nothing", r.leftOut, r.counted)
-				}
-			})
-		}
+	proven := "1"
+	for _, viaSyncMock := range []bool{false, true} {
+		t.Run("proven="+proven+"/viaSyncMock="+map[bool]string{false: "no", true: "yes"}[viaSyncMock], func(t *testing.T) {
+			m, st, r := pooledRun(t, viaSyncMock, nil)
+			if !st.Pending {
+				t.Errorf("the stop found nothing pending while the parser held the exchange: %+v", st)
+			}
+			assertExchange(t, m, []string{"GET big\r\n"}, []string{"head", "tail"})
+			if len(r.leftOut) != 0 || r.counted != 0 {
+				t.Errorf("left out %q (the manager counts %d), want nothing", r.leftOut, r.counted)
+			}
+		})
 	}
 }
 
@@ -456,13 +452,11 @@ func endOfParser(t *testing.T, mocks <-chan *models.Mock, done <-chan error) (mo
 // answer. With the switch off a Generic exchange is a session mock, held or
 // not, which no test's mapping names: it reaches the recording all the same.
 func TestV2_AnExchangeHeldPastItsTestCaseStillReachesThatTest(t *testing.T) {
-	{
-		proven := "1"
-		for _, endedBy := range []string{"the next request", "the stop"} {
-			t.Run("proven="+proven+"/ended by "+endedBy, func(t *testing.T) {
-				heldPastItsTestCase(t, endedBy == "the stop")
-			})
-		}
+	proven := "1"
+	for _, endedBy := range []string{"the next request", "the stop"} {
+		t.Run("proven="+proven+"/ended by "+endedBy, func(t *testing.T) {
+			heldPastItsTestCase(t, endedBy == "the stop")
+		})
 	}
 }
 

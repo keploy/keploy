@@ -76,123 +76,121 @@ func TestDeleteDoorOpenAtStopReturnsAndDoesNotEvict(t *testing.T) {
 		{name: "reusable", perTest: false},
 		{name: "perTest", perTest: true},
 	}
-	{
-		proven := "1"
-		for _, tier := range tiers {
-			for _, door := range doors {
-				t.Run("proven="+proven+"/"+tier.name+"/"+door, func(t *testing.T) {
-					now := time.Now()
-					open := openAtStopPollMock(now, models.LifetimePerTest)
-					mm := NewMockManager(nil, nil, zap.NewNop())
-					t.Cleanup(mm.Close)
+	proven := "1"
+	for _, tier := range tiers {
+		for _, door := range doors {
+			t.Run("proven="+proven+"/"+tier.name+"/"+door, func(t *testing.T) {
+				now := time.Now()
+				open := openAtStopPollMock(now, models.LifetimePerTest)
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				if tier.perTest {
+					open.TestModeInfo.IsFiltered = true
+					mm.SetMocksWithWindow([]*models.Mock{open}, nil, now.Add(-time.Minute), now.Add(time.Minute))
+				} else {
+					mm.SetMocksWithWindow(nil, []*models.Mock{open}, models.BaseTime, now.Add(time.Hour))
+				}
+				if proven == "1" {
 					if tier.perTest {
-						open.TestModeInfo.IsFiltered = true
-						mm.SetMocksWithWindow([]*models.Mock{open}, nil, now.Add(-time.Minute), now.Add(time.Minute))
+						mm.ServeExactTest("test-1", []*models.Mock{open})
 					} else {
-						mm.SetMocksWithWindow(nil, []*models.Mock{open}, models.BaseTime, now.Add(time.Hour))
+						mm.ServeExactPool("-", []string{open.Name})
 					}
-					if proven == "1" {
-						if tier.perTest {
-							mm.ServeExactTest("test-1", []*models.Mock{open})
-						} else {
-							mm.ServeExactPool("-", []string{open.Name})
-						}
-					}
-					if !mockStillInView(mm, open.Name, tier.perTest) {
-						t.Fatalf("premise: open-at-stop mock %q not staged in %s tier (proven=%s)", open.Name, tier.name, proven)
-					}
+				}
+				if !mockStillInView(mm, open.Name, tier.perTest) {
+					t.Fatalf("premise: open-at-stop mock %q not staged in %s tier (proven=%s)", open.Name, tier.name, proven)
+				}
 
-					// Fetch the staged copy as a parser does before consuming it.
-					var target *models.Mock
-					if tier.perTest {
-						if ms, _ := mm.GetFilteredMocks(); len(ms) > 0 {
-							target = ms[0]
-						}
-					} else {
-						if ms, _ := mm.GetUnFilteredMocks(); len(ms) > 0 {
-							target = ms[0]
-						}
+				// Fetch the staged copy as a parser does before consuming it.
+				var target *models.Mock
+				if tier.perTest {
+					if ms, _ := mm.GetFilteredMocks(); len(ms) > 0 {
+						target = ms[0]
 					}
-					if target == nil {
-						target = open
+				} else {
+					if ms, _ := mm.GetUnFilteredMocks(); len(ms) > 0 {
+						target = ms[0]
 					}
+				}
+				if target == nil {
+					target = open
+				}
 
-					done := make(chan bool, 1)
+				done := make(chan bool, 1)
+				go func() {
+					switch door {
+					case "DeleteFilteredMock":
+						done <- mm.DeleteFilteredMock(*target)
+					case "DeleteUnFilteredMock":
+						done <- mm.DeleteUnFilteredMock(*target)
+					case "DeleteStartupMock":
+						done <- mm.DeleteStartupMock(*target)
+					case "MarkMockAsUsed":
+						done <- mm.MarkMockAsUsed(*target)
+					case "UpdateUnFilteredMock":
+						cp := *target
+						done <- mm.UpdateUnFilteredMock(target, &cp)
+					}
+				}()
+
+				select {
+				case ok := <-done:
+					// UpdateUnFilteredMock on a mock staged only in the filtered
+					// tier legitimately returns false when not in m.unfiltered;
+					// all other doors (including all three delete doors and
+					// MarkMockAsUsed) must succeed without evicting.
+					if door != "UpdateUnFilteredMock" && !ok {
+						t.Fatalf("%s returned false for open-at-stop mock (proven=%s tier=%s), want true", door, proven, tier.name)
+					}
+				case <-time.After(5 * time.Second):
+					buf := make([]byte, 1<<22)
+					buf = buf[:runtime.Stack(buf, true)]
+					for _, g := range strings.Split(string(buf), "\n\n") {
+						if strings.Contains(g, "open_at_stop_delete_door_test.go") && strings.Contains(g, "lockRound") {
+							t.Logf("stuck goroutine:\n%s", g)
+						}
+					}
+					t.Fatalf("%s of an open-at-stop recording did not return in 5s (proven=%s tier=%s): self-deadlock", door, proven, tier.name)
+				}
+
+				// Open-at-stop mock must remain in its tier after every door.
+				if !mockStillInView(mm, open.Name, tier.perTest) {
+					t.Fatalf("%s evicted open-at-stop mock %q from %s tier (proven=%s)", door, open.Name, tier.name, proven)
+				}
+
+				// Every succeeding door must record consumption as Updated (never Deleted)
+				// so --remove-unused-mocks keeps the mock and FaultsServed reports it.
+				if door != "UpdateUnFilteredMock" || !tier.perTest {
+					consumed := mm.GetConsumedMocks()
+					found := false
+					for _, st := range consumed {
+						if st.Name == open.Name {
+							found = true
+							if st.Usage != models.Updated {
+								t.Fatalf("%s recorded Usage=%v for open-at-stop mock %q, want %v", door, st.Usage, open.Name, models.Updated)
+							}
+						}
+					}
+					if !found {
+						t.Fatalf("%s did not record open-at-stop mock %q in GetConsumedMocks()", door, open.Name)
+					}
+				}
+
+				// Under exact serving, the round lock must remain free so the
+				// next view install returns immediately.
+				if proven == "1" {
+					installed := make(chan struct{})
 					go func() {
-						switch door {
-						case "DeleteFilteredMock":
-							done <- mm.DeleteFilteredMock(*target)
-						case "DeleteUnFilteredMock":
-							done <- mm.DeleteUnFilteredMock(*target)
-						case "DeleteStartupMock":
-							done <- mm.DeleteStartupMock(*target)
-						case "MarkMockAsUsed":
-							done <- mm.MarkMockAsUsed(*target)
-						case "UpdateUnFilteredMock":
-							cp := *target
-							done <- mm.UpdateUnFilteredMock(target, &cp)
-						}
+						mm.ServeExactPool("-", nil)
+						close(installed)
 					}()
-
 					select {
-					case ok := <-done:
-						// UpdateUnFilteredMock on a mock staged only in the filtered
-						// tier legitimately returns false when not in m.unfiltered;
-						// all other doors (including all three delete doors and
-						// MarkMockAsUsed) must succeed without evicting.
-						if door != "UpdateUnFilteredMock" && !ok {
-							t.Fatalf("%s returned false for open-at-stop mock (proven=%s tier=%s), want true", door, proven, tier.name)
-						}
-					case <-time.After(5 * time.Second):
-						buf := make([]byte, 1<<22)
-						buf = buf[:runtime.Stack(buf, true)]
-						for _, g := range strings.Split(string(buf), "\n\n") {
-							if strings.Contains(g, "open_at_stop_delete_door_test.go") && strings.Contains(g, "lockRound") {
-								t.Logf("stuck goroutine:\n%s", g)
-							}
-						}
-						t.Fatalf("%s of an open-at-stop recording did not return in 5s (proven=%s tier=%s): self-deadlock", door, proven, tier.name)
+					case <-installed:
+					case <-time.After(3 * time.Second):
+						t.Fatalf("ServeExactPool blocked after %s: round lock is wedged", door)
 					}
-
-					// Open-at-stop mock must remain in its tier after every door.
-					if !mockStillInView(mm, open.Name, tier.perTest) {
-						t.Fatalf("%s evicted open-at-stop mock %q from %s tier (proven=%s)", door, open.Name, tier.name, proven)
-					}
-
-					// Every succeeding door must record consumption as Updated (never Deleted)
-					// so --remove-unused-mocks keeps the mock and FaultsServed reports it.
-					if door != "UpdateUnFilteredMock" || !tier.perTest {
-						consumed := mm.GetConsumedMocks()
-						found := false
-						for _, st := range consumed {
-							if st.Name == open.Name {
-								found = true
-								if st.Usage != models.Updated {
-									t.Fatalf("%s recorded Usage=%v for open-at-stop mock %q, want %v", door, st.Usage, open.Name, models.Updated)
-								}
-							}
-						}
-						if !found {
-							t.Fatalf("%s did not record open-at-stop mock %q in GetConsumedMocks()", door, open.Name)
-						}
-					}
-
-					// Under exact serving, the round lock must remain free so the
-					// next view install returns immediately.
-					if proven == "1" {
-						installed := make(chan struct{})
-						go func() {
-							mm.ServeExactPool("-", nil)
-							close(installed)
-						}()
-						select {
-						case <-installed:
-						case <-time.After(3 * time.Second):
-							t.Fatalf("ServeExactPool blocked after %s: round lock is wedged", door)
-						}
-					}
-				})
-			}
+				}
+			})
 		}
 	}
 }

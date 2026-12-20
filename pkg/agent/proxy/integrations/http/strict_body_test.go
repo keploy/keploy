@@ -314,7 +314,7 @@ func TestAStrictPOSTOfARecordingThatComparesItsBodyOtherwiseIsServed(t *testing.
 				db := postStore(view, false, append(append(postItems(8), c.rec), strictItems("get", 200)...))
 				// The generation's second call builds its index.
 				for i := 0; i < 2; i++ {
-					if _, _, _, err := h.matchOf(context.Background(), postCall("application/json", postBody(i)), db, db, nil, c.bodyNoise, nil, true, false, false, true, true); err != nil {
+					if _, _, _, err := h.matchOf(context.Background(), postCall("application/json", postBody(i)), db, db, nil, c.bodyNoise, nil, true); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -322,7 +322,7 @@ func TestAStrictPOSTOfARecordingThatComparesItsBodyOtherwiseIsServed(t *testing.
 				var served *models.Mock
 				var err error
 				visits := strictVisitsOf(func() {
-					ok, served, _, err = h.matchOf(context.Background(), postCall(c.ct, c.live), db, db, nil, c.bodyNoise, nil, true, false, false, true, true)
+					ok, served, _, err = h.matchOf(context.Background(), postCall(c.ct, c.live), db, db, nil, c.bodyNoise, nil, true)
 				})
 				if err != nil || !ok || served.Name != "it" {
 					t.Fatalf("served %v (ok %v, err %v); want it", served, ok, err)

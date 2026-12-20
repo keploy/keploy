@@ -232,7 +232,7 @@ func TestVariables_TwoDistinctCreatedAtValuesCoincideUnderTimeDefault(t *testing
 			h := newHTTP()
 			db := timedSourcesVarDb{varDb: &varDb{perTest: []*models.Mock{m1, m2}}, timeForm: tc.timeForm, sources: tc.sources}
 			match := func(body string) (bool, *models.Mock, *matchDiag) {
-				ok, stub, diag, err := h.match(t.Context(), liveReq("POST", "/clusters", body), db, nil, nil, nil, true, false, false, true, true)
+				ok, stub, diag, err := h.match(t.Context(), liveReq("POST", "/clusters", body), db, nil, nil, nil, true)
 				if err != nil {
 					t.Fatalf("match: %v", err)
 				}

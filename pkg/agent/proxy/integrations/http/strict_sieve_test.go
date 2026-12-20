@@ -59,7 +59,7 @@ func TestAStrictCallComparesOnlyTheRecordingsThatMayBeIt(t *testing.T) {
 			var stub *models.Mock
 			var err error
 			got := strictDiffsOf(func() {
-				ok, stub, _, err = newHTTP().match(ctx, call, db, nil, nil, nil, true, false, false, true, true)
+				ok, stub, _, err = newHTTP().match(ctx, call, db, nil, nil, nil, true)
 			})
 			if err != nil || !ok || stub == nil || stub.Name != fmt.Sprintf("mock-%d", n/2) {
 				t.Fatalf("match: ok %v, stub %v, err %v; want mock-%d", ok, stub, err, n/2)
@@ -72,7 +72,7 @@ func TestAStrictCallComparesOnlyTheRecordingsThatMayBeIt(t *testing.T) {
 			miss.url.RawQuery = "size=large"
 			var diag *matchDiag
 			got = strictDiffsOf(func() {
-				ok, _, diag, err = newHTTP().match(ctx, miss, db, nil, nil, nil, true, false, false, true, true)
+				ok, _, diag, err = newHTTP().match(ctx, miss, db, nil, nil, nil, true)
 			})
 			if err != nil || ok {
 				t.Fatalf("miss: ok %v, err %v; want a miss", ok, err)

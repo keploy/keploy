@@ -1585,8 +1585,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			r.maybeMigrateLegacyTestSet(ctx, testSet, testRunID, effectiveKeepAlive)
 			testSetStatus, err := r.RunTestSet(ctx, testSet, testRunID, effectiveKeepAlive)
 			r.tellSetEnd(testSet, testSetStatus, err)
-			// halted is this attempt, when its application halted it.
-			var halted setAttempt
+			// Each attempt runs once.
 			if err != nil {
 				if ctx.Err() == context.Canceled {
 					// The user's stop ends parentCtx, and the defer names no
@@ -1648,8 +1647,8 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				// too, whose halted set the run otherwise goes on past on a
 				// stack of its own. Either way the run's stop names the halt.
 				abortTestRun = shouldAbortTestRun(testSetStatus, cmdType) || keptAppExit(ctx) != (models.AppError{})
-				halted = setAttempt{n: attempt, status: testSetStatus, why: haltedRunReason(testSet, testSetStatus, r.setAppExit, nil)}
-				setStops = noteSetStop(setStops, setStopAt, testSet, halted.why)
+				why := haltedRunReason(testSet, testSetStatus, r.setAppExit, nil)
+				setStops = noteSetStop(setStops, setStopAt, testSet, why)
 				setStopLogs[testSet] = r.setAppExit.AppLogs
 			case models.TestSetStatusInternalErr:
 				testSetResult = false
@@ -1706,7 +1705,6 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			failedTcIDs := getFailedTCs(tcResults)
 			r.failedTCsBySetID[testSet] = failedTcIDs
 			r.passedTCsBySetID[testSet] = getPassedTCs(tcResults)
-			_ = halted
 		}
 
 		// The set's report is already written to disk and flaky / --must-pass
@@ -3117,6 +3115,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// Kept in a variable rather than inlined so the post-bring-up
 		// re-registration repeats the exact same outgoing options. See
 		// ensureAgentHoldsStoredMocks.
+		r.warnIgnoredDisableStatefulMocks()
 		outgoingOpts := models.OutgoingOptions{
 			RedisDrawn:                r.config.Redis.DrawnKeys(),
 			KeepAppAlive:              r.config.Test.KeepAppAlive,
@@ -3130,7 +3129,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			MockNoiseStrict:           r.config.Test.NoiseStrict(),
 			Learn:                     r.learning(),
 			LearnPool:                 r.learningPool(),
-			DisableStatefulMocks:      r.statefulMocksDisabled(),
+			DisableStatefulMocks:      false,
 			DisableMockCorrelation:    r.config.Test.DisableMockCorrelation,
 			MysqlPorts:                r.config.MysqlPorts,
 			DisableMysqlAutoDetect:    r.config.DisableMysqlAutoDetect,
@@ -3314,6 +3313,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			})
 		}
 
+		r.warnIgnoredDisableStatefulMocks()
 		err = beginSession(runTestSetCtx, models.OutgoingOptions{
 			RedisDrawn:                r.config.Redis.DrawnKeys(),
 			KeepAppAlive:              r.config.Test.KeepAppAlive,
@@ -3327,7 +3327,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			MockNoiseStrict:           r.config.Test.NoiseStrict(),
 			Learn:                     r.learning(),
 			LearnPool:                 r.learningPool(),
-			DisableStatefulMocks:      r.statefulMocksDisabled(),
+			DisableStatefulMocks:      false,
 			DisableMockCorrelation:    r.config.Test.DisableMockCorrelation,
 			MysqlPorts:                r.config.MysqlPorts,
 			DisableMysqlAutoDetect:    r.config.DisableMysqlAutoDetect,
@@ -8382,17 +8382,13 @@ func (r *Replayer) CompareHTTPResp(tc *models.TestCase, actualResponse *models.H
 }
 
 // schemaMatch reports whether a response is compared by its body's schema
-// alone (test.schemaMatch, --schema-match). Never under the proven switch,
-// where every response body is compared (design v14 U18: the setting is
-// deleted at the flip): a schema match passes a value that changed, a field
-// that was added and a reorder of same-shaped elements, so a response that
-// differs would pass. The setting is then ignored, said once.
-func (r *Replayer) schemaMatch() bool {
+// warnIgnoredSchemaMatch warns once per run when test.schemaMatch is set:
+// every response body is compared value by value.
+func (r *Replayer) warnIgnoredSchemaMatch() {
 	if !r.config.Test.SchemaMatch {
-		return false
+		return
 	}
 	r.noteIgnored("schemaMatch (--schema-match)", "every response body is compared, value by value")
-	return false
 }
 
 // SetEnvRewrites sets the admission-rewritten environment variable pairs for
@@ -8434,11 +8430,7 @@ func (r *Replayer) compareHTTPResp(tc *models.TestCase, actualResponse *models.H
 	noiseConfig := r.httpNoiseConfig(testSetID, tc)
 	originalBodySize := originalHTTPRespBodySize(tc, actualResponse)
 
-	if r.schemaMatch() {
-		pass, result := httpMatcher.MatchSchema(tc, actualResponse, r.logger, opts...)
-		normalizeHTTPRespForReport(tc, actualResponse, originalBodySize)
-		return pass, result
-	}
+	r.warnIgnoredSchemaMatch()
 
 	pass, result := httpMatcher.Match(tc, actualResponse, noiseConfig, r.config.Test.IgnoreOrdering, r.config.Test.CompareAll, r.logger, emitFailureLogs, opts...)
 	normalizeHTTPRespForReport(tc, actualResponse, originalBodySize)
@@ -8460,16 +8452,12 @@ func (r *Replayer) compareHTTPRespForReplay(tc *models.TestCase, actualResponse 
 	noiseConfig := r.httpNoiseConfig(testSetID, tc)
 	originalBodySize := originalHTTPRespBodySize(tc, actualResponse)
 
-	if r.schemaMatch() {
-		pass, result := httpMatcher.MatchSchema(tc, actualResponse, r.logger, opts...)
-		normalizeHTTPRespForReport(tc, actualResponse, originalBodySize)
-		return pass, result
-	}
+	r.warnIgnoredSchemaMatch()
 
 	pass, result := httpMatcher.Match(tc, actualResponse, noiseConfig, r.config.Test.IgnoreOrdering, r.config.Test.CompareAll, r.logger, emitFailureLogs, opts...)
 	normalizeHTTPRespForReport(tc, actualResponse, originalBodySize)
-	if !pass && r.autoPassHTTPResponseSchemaAddition(tc, actualResponse, testSetID, noiseConfig, result) {
-		return true, result
+	if !pass {
+		r.logSkippedAdditiveSchemaPass(tc, testSetID, result)
 	}
 
 	return pass, result
@@ -8595,29 +8583,19 @@ func normalizeHTTPRespForReport(tc *models.TestCase, actualResponse *models.HTTP
 	actualResponse.BodyRaw = nil
 }
 
-func (r *Replayer) autoPassHTTPResponseSchemaAddition(tc *models.TestCase, actualResponse *models.HTTPResp, testSetID string, noiseConfig map[string]map[string][]string, result *models.Result) bool {
-	// Auto-replay never auto-passes an additive change. The pass is for a NEWER
-	// build that legitimately grew a response field; auto-replay runs the binary
-	// it just recorded, so it cannot have grown one. An addition here is
-	// nondeterminism or a mock served from the wrong window, and waving it
-	// through hides exactly the class of defect auto-replay exists to catch. Let
-	// it fall through to the normal verdict so the caller grades it instead.
-	if r.config.Test.AutoReplay {
-		if qualifiesForHTTPResponseSchemaAdditionPass(result) {
-			r.logger.Info("skipping additive response-schema auto-pass during auto-replay",
-				zap.String("testcase", tc.Name),
-				zap.String("testset", testSetID))
-		}
-		return false
+func (r *Replayer) logSkippedAdditiveSchemaPass(tc *models.TestCase, testSetID string, result *models.Result) {
+	if !qualifiesForHTTPResponseSchemaAdditionPass(result) {
+		return
 	}
-	// The proven model asserts every response field: a response that gained a
-	// field is a difference like any other, and the test fails on it.
-	if qualifiesForHTTPResponseSchemaAdditionPass(result) {
-		r.logger.Info("not auto-passing an additive response-schema change: every response field is asserted",
+	if r.config.Test.AutoReplay {
+		r.logger.Info("skipping additive response-schema auto-pass during auto-replay",
 			zap.String("testcase", tc.Name),
 			zap.String("testset", testSetID))
+		return
 	}
-	return false
+	r.logger.Info("not auto-passing an additive response-schema change: every response field is asserted",
+		zap.String("testcase", tc.Name),
+		zap.String("testset", testSetID))
 }
 
 func qualifiesForHTTPResponseSchemaAdditionPass(result *models.Result) bool {

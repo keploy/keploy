@@ -83,42 +83,40 @@ func notFound(t *testing.T, rows map[string]models.TestResult, name string) {
 func TestASelectedCaseNotOnDiskFailsTheSet(t *testing.T) {
 	// Each row sets the switch it runs under (the package's TestMain clears
 	// KEPLOY_PROVEN): off, then on, where the counts come from the rows.
-	{
-		on := true
-		t.Run(switchName(on), func(t *testing.T) {
-			setSwitch(t, on)
-			h := selectedRun(t, 4, "test-1", "test-9", "test-2")
-			status := h.run(t)
+	on := true
+	t.Run(switchName(on), func(t *testing.T) {
+		setSwitch(t, on)
+		h := selectedRun(t, 4, "test-1", "test-9", "test-2")
+		status := h.run(t)
 
-			if status != models.TestSetStatusFailed {
-				t.Fatalf("a set with a selected test case not on disk reported %q; want FAILED", status)
+		if status != models.TestSetStatusFailed {
+			t.Fatalf("a set with a selected test case not on disk reported %q; want FAILED", status)
+		}
+		rep := h.report.report
+		addsUp(t, rep)
+		if rep.Total != 3 || rep.Success != 2 || rep.Failure != 1 {
+			t.Fatalf("Total %d, passed %d, failed %d; want 3, 2 and 1", rep.Total, rep.Success, rep.Failure)
+		}
+		if rep.Status != string(models.TestSetStatusFailed) {
+			t.Fatalf("the report's status is %s; want FAILED", rep.Status)
+		}
+		if !strings.Contains(rep.FailureReason, "test case test-9 not found in test-set-0") {
+			t.Fatalf("the set's failure reason %q does not name the test case not on disk", rep.FailureReason)
+		}
+		if rep.HighRisk != 1 {
+			t.Fatalf("the set counts %d high-risk failures; want 1, the test case not on disk", rep.HighRisk)
+		}
+		rows := rowsOf(rep.Tests)
+		notFound(t, rows, "test-9")
+		for _, name := range []string{"test-1", "test-2"} {
+			if rows[name].Status != models.TestStatusPassed {
+				t.Fatalf("%s, selected and on disk, is %s; want PASSED", name, rows[name].Status)
 			}
-			rep := h.report.report
-			addsUp(t, rep)
-			if rep.Total != 3 || rep.Success != 2 || rep.Failure != 1 {
-				t.Fatalf("Total %d, passed %d, failed %d; want 3, 2 and 1", rep.Total, rep.Success, rep.Failure)
-			}
-			if rep.Status != string(models.TestSetStatusFailed) {
-				t.Fatalf("the report's status is %s; want FAILED", rep.Status)
-			}
-			if !strings.Contains(rep.FailureReason, "test case test-9 not found in test-set-0") {
-				t.Fatalf("the set's failure reason %q does not name the test case not on disk", rep.FailureReason)
-			}
-			if rep.HighRisk != 1 {
-				t.Fatalf("the set counts %d high-risk failures; want 1, the test case not on disk", rep.HighRisk)
-			}
-			rows := rowsOf(rep.Tests)
-			notFound(t, rows, "test-9")
-			for _, name := range []string{"test-1", "test-2"} {
-				if rows[name].Status != models.TestStatusPassed {
-					t.Fatalf("%s, selected and on disk, is %s; want PASSED", name, rows[name].Status)
-				}
-			}
-			if _, ran := rows["test-3"]; ran {
-				t.Fatal("test-3 was not selected, yet it has a row")
-			}
-		})
-	}
+		}
+		if _, ran := rows["test-3"]; ran {
+			t.Fatal("test-3 was not selected, yet it has a row")
+		}
+	})
 }
 
 // TestNoSelectedCaseOnDiskFailsTheSetUnrun: no name selected is on disk. The
@@ -127,39 +125,37 @@ func TestASelectedCaseNotOnDiskFailsTheSet(t *testing.T) {
 func TestNoSelectedCaseOnDiskFailsTheSetUnrun(t *testing.T) {
 	// Each row sets the switch it runs under (the package's TestMain clears
 	// KEPLOY_PROVEN): off, then on, where the counts come from the rows.
-	{
-		on := true
-		t.Run(switchName(on), func(t *testing.T) {
-			setSwitch(t, on)
-			h := selectedRun(t, 2, "test-8", "test-9", "test-8")
-			status := h.run(t)
+	on := true
+	t.Run(switchName(on), func(t *testing.T) {
+		setSwitch(t, on)
+		h := selectedRun(t, 2, "test-8", "test-9", "test-8")
+		status := h.run(t)
 
-			if status != models.TestSetStatusFailed {
-				t.Fatalf("a set none of whose selected test cases is on disk reported %q; want FAILED", status)
-			}
-			rep := h.report.report
-			addsUp(t, rep)
-			if rep.Total != 2 || rep.Failure != 2 {
-				t.Fatalf("Total %d, failed %d; want 2 and 2 (test-8 is selected twice, and counted once)", rep.Total, rep.Failure)
-			}
-			if want := "test cases test-8, test-9 not found in test-set-0"; rep.FailureReason != want {
-				t.Fatalf("the set's failure reason is %q; want %q", rep.FailureReason, want)
-			}
-			if rep.HighRisk != 2 {
-				t.Fatalf("the set counts %d high-risk failures; want 2", rep.HighRisk)
-			}
-			rows := rowsOf(rep.Tests)
-			notFound(t, rows, "test-8")
-			notFound(t, rows, "test-9")
-			if got := h.instr.runCalls(); got != 0 {
-				t.Fatalf("the application was started %d time(s) for a set with no selected test case on disk; want none", got)
-			}
-			verdict := h.replayer.completeTestReport["test-set-0"]
-			if verdict.status || verdict.total != 2 || verdict.failed != 2 {
-				t.Fatalf("the run's summary has the set as %+v; want it failed, with 2 of 2 failing", verdict)
-			}
-		})
-	}
+		if status != models.TestSetStatusFailed {
+			t.Fatalf("a set none of whose selected test cases is on disk reported %q; want FAILED", status)
+		}
+		rep := h.report.report
+		addsUp(t, rep)
+		if rep.Total != 2 || rep.Failure != 2 {
+			t.Fatalf("Total %d, failed %d; want 2 and 2 (test-8 is selected twice, and counted once)", rep.Total, rep.Failure)
+		}
+		if want := "test cases test-8, test-9 not found in test-set-0"; rep.FailureReason != want {
+			t.Fatalf("the set's failure reason is %q; want %q", rep.FailureReason, want)
+		}
+		if rep.HighRisk != 2 {
+			t.Fatalf("the set counts %d high-risk failures; want 2", rep.HighRisk)
+		}
+		rows := rowsOf(rep.Tests)
+		notFound(t, rows, "test-8")
+		notFound(t, rows, "test-9")
+		if got := h.instr.runCalls(); got != 0 {
+			t.Fatalf("the application was started %d time(s) for a set with no selected test case on disk; want none", got)
+		}
+		verdict := h.replayer.completeTestReport["test-set-0"]
+		if verdict.status || verdict.total != 2 || verdict.failed != 2 {
+			t.Fatalf("the run's summary has the set as %+v; want it failed, with 2 of 2 failing", verdict)
+		}
+	})
 }
 
 // TestEverySelectedCaseOnDiskRunsAsBefore is the control: a selection whose
@@ -168,26 +164,24 @@ func TestNoSelectedCaseOnDiskFailsTheSetUnrun(t *testing.T) {
 func TestEverySelectedCaseOnDiskRunsAsBefore(t *testing.T) {
 	// Each row sets the switch it runs under (the package's TestMain clears
 	// KEPLOY_PROVEN): off, then on, where the counts come from the rows.
-	{
-		on := true
-		t.Run(switchName(on), func(t *testing.T) {
-			setSwitch(t, on)
-			h := selectedRun(t, 4, "test-2", "test-4")
-			status := h.run(t)
+	on := true
+	t.Run(switchName(on), func(t *testing.T) {
+		setSwitch(t, on)
+		h := selectedRun(t, 4, "test-2", "test-4")
+		status := h.run(t)
 
-			if status != models.TestSetStatusPassed {
-				t.Fatalf("a set whose every selected test case is on disk reported %q; want PASSED", status)
-			}
-			rep := h.report.report
-			addsUp(t, rep)
-			if rep.Total != 2 || rep.Success != 2 {
-				t.Fatalf("Total %d, passed %d; want 2 and 2", rep.Total, rep.Success)
-			}
-			if rep.FailureReason != "" {
-				t.Fatalf("a passing set gives the failure reason %q", rep.FailureReason)
-			}
-		})
-	}
+		if status != models.TestSetStatusPassed {
+			t.Fatalf("a set whose every selected test case is on disk reported %q; want PASSED", status)
+		}
+		rep := h.report.report
+		addsUp(t, rep)
+		if rep.Total != 2 || rep.Success != 2 {
+			t.Fatalf("Total %d, passed %d; want 2 and 2", rep.Total, rep.Success)
+		}
+		if rep.FailureReason != "" {
+			t.Fatalf("a passing set gives the failure reason %q", rep.FailureReason)
+		}
+	})
 }
 
 // TestASelectedCaseNotOnDiskThatCannotBeWrittenStopsTheSet: the row of a

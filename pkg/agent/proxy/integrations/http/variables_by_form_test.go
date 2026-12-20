@@ -86,7 +86,7 @@ func TestVariables_ATimeWhoseBindDoesNotHoldInAReplayIsCheckedByItsForm(t *testi
 			h := newHTTP()
 			db := timedVarDb{varDb: &varDb{perTest: pool(tc.byForm, tc.clocks)}, timeForm: tc.timeForm}
 			match := func(r *req) (bool, *models.Mock, *matchDiag) {
-				ok, stub, diag, err := h.match(t.Context(), r, db, nil, nil, nil, true, false, false, true, true)
+				ok, stub, diag, err := h.match(t.Context(), r, db, nil, nil, nil, true)
 				if err != nil {
 					t.Fatalf("match: %v", err)
 				}
@@ -155,7 +155,7 @@ func TestVariables_ACheckByFormHoldsOnlyAtAWholeUseOfAnEarlierBind(t *testing.T)
 			h := newHTTP()
 			db := timedVarDb{varDb: &varDb{perTest: tc.pool}, timeForm: true}
 			match := func(r *req) (bool, *models.Mock, *matchDiag) {
-				ok, stub, diag, err := h.match(t.Context(), r, db, nil, nil, nil, true, false, false, true, true)
+				ok, stub, diag, err := h.match(t.Context(), r, db, nil, nil, nil, true)
 				if err != nil {
 					t.Fatalf("match: %v", err)
 				}

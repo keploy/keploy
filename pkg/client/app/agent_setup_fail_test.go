@@ -185,91 +185,89 @@ services:
   flaky:
     image: flaky
 `
-	{
-		proven := "1"
-		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-			t.Run("switch="+proven+"/"+string(mode), func(t *testing.T) {
-				t.Setenv("KEPLOY_STUB_UP_CODE", "1")
-				retryEnds := filepath.Join(t.TempDir(), "retry-ends")
-				t.Setenv("KEPLOY_STUB_UP_RETRY_WAIT_FILE", retryEnds)
-				var mu sync.Mutex
-				var resumed []error
-				r := startStackRun(t, proven, func(d *stackDaemon) bool {
-					if d.running(runAgentName) {
-						return false
+	proven := "1"
+	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
+		t.Run("switch="+proven+"/"+string(mode), func(t *testing.T) {
+			t.Setenv("KEPLOY_STUB_UP_CODE", "1")
+			retryEnds := filepath.Join(t.TempDir(), "retry-ends")
+			t.Setenv("KEPLOY_STUB_UP_RETRY_WAIT_FILE", retryEnds)
+			var mu sync.Mutex
+			var resumed []error
+			r := startStackRun(t, proven, func(d *stackDaemon) bool {
+				if d.running(runAgentName) {
+					return false
+				}
+				// The retried up returns once keploy has stopped the
+				// agent it started again.
+				if strings.Contains(recordedLog(t, d.log), "UP-RETRIED") {
+					_ = os.WriteFile(retryEnds, nil, 0o600)
+				}
+				return true
+			}, func(a *App) {
+				a.Mode, a.opts.Mode = mode, mode
+				a.setComposeUserAbort("docker compose up --exit-code-from runner", composeDoc(t, doc))
+				a.SetOnAgentRestart(func(context.Context) error { return errRestartedAgentSetup })
+				a.SetAgentReleaseHold(func(context.Context) func(error) {
+					return func(failed error) {
+						mu.Lock()
+						defer mu.Unlock()
+						resumed = append(resumed, failed)
 					}
-					// The retried up returns once keploy has stopped the
-					// agent it started again.
-					if strings.Contains(recordedLog(t, d.log), "UP-RETRIED") {
-						_ = os.WriteFile(retryEnds, nil, 0o600)
-					}
-					return true
-				}, func(a *App) {
-					a.Mode, a.opts.Mode = mode, mode
-					a.setComposeUserAbort("docker compose up --exit-code-from runner", composeDoc(t, doc))
-					a.SetOnAgentRestart(func(context.Context) error { return errRestartedAgentSetup })
-					a.SetAgentReleaseHold(func(context.Context) func(error) {
-						return func(failed error) {
-							mu.Lock()
-							defer mu.Unlock()
-							resumed = append(resumed, failed)
-						}
-					})
 				})
-				// Before the run's own cleanup, which waits for run() to return.
-				t.Cleanup(func() { _ = os.WriteFile(retryEnds, nil, 0o600) })
-				r.d.mu.Lock()
-				r.d.cs[runAppName].status = "created"
-				r.d.mu.Unlock()
-				r.d.add(&abortContainer{name: "flaky-1", service: "flaky", status: "running"},
-					&abortContainer{name: "runner-1", service: "runner", status: "running"})
-				stream := r.watchStream(t)
-				if err := r.d.exit("flaky-1", 1, "EXIT"); err != nil {
-					t.Fatal(err)
-				}
-				stream <- events.Message{Type: events.ContainerEventType, Action: events.ActionDie, TimeNano: time.Now().UnixNano(),
-					Actor: events.Actor{ID: "flaky-1", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "flaky", "exitCode": "1"}}}
-				eventually(t, "the bring-up is retried", func() bool { return trailAt(r.trail(t), "UP-RETRIED") >= 0 })
-				// compose's retried up starts keploy's agent again.
-				r.d.mu.Lock()
-				r.d.cs[runAgentName].status = "running"
-				r.d.mu.Unlock()
-				e := r.result(t, "the restarted agent's failed setup")
-				var h composeHalt
-				if !errors.As(e.Err, &h) || !errors.Is(h.agentSetup, errRestartedAgentSetup) {
-					t.Fatalf("run() ended %+v; want the halt of the restarted agent's failed setup", e)
-				}
-				if e.AppErrorType != models.ErrUnExpected || !strings.Contains(e.Err.Error(), "could not be set up again") || !strings.Contains(e.Err.Error(), "Next step:") {
-					t.Fatalf("run() ended %+v; want an unexpected end naming the failed setup and the next step", e)
-				}
-				mu.Lock()
-				first := append([]error(nil), resumed...)
-				mu.Unlock()
-				if len(first) == 0 || !errors.Is(first[0], errRestartedAgentSetup) {
-					t.Fatalf("the hold was let go with %v; want the releases ended with the failed setup", first)
-				}
-				trail := r.trail(t)
-				retried, stop, done := trailAt(trail, "UP-RETRIED"), -1, trailAt(trail, "UP-RETRY-DONE")
-				for i := retried + 1; i < len(trail); i++ {
-					if trail[i] == "STOP "+runAgentName {
-						stop = i
-						break
-					}
-				}
-				if stop < 0 || done < 0 || stop > done {
-					t.Fatalf("want the restarted agent stopped by keploy before the retried up returned:\n%s", strings.Join(trail, "\n"))
-				}
-				n := 0
-				for _, l := range trail {
-					if l == "UP-RETRIED" {
-						n++
-					}
-				}
-				if n != 1 {
-					t.Fatalf("the bring-up was retried %d times; want once, the run ending on the failed setup:\n%s", n, strings.Join(trail, "\n"))
-				}
 			})
-		}
+			// Before the run's own cleanup, which waits for run() to return.
+			t.Cleanup(func() { _ = os.WriteFile(retryEnds, nil, 0o600) })
+			r.d.mu.Lock()
+			r.d.cs[runAppName].status = "created"
+			r.d.mu.Unlock()
+			r.d.add(&abortContainer{name: "flaky-1", service: "flaky", status: "running"},
+				&abortContainer{name: "runner-1", service: "runner", status: "running"})
+			stream := r.watchStream(t)
+			if err := r.d.exit("flaky-1", 1, "EXIT"); err != nil {
+				t.Fatal(err)
+			}
+			stream <- events.Message{Type: events.ContainerEventType, Action: events.ActionDie, TimeNano: time.Now().UnixNano(),
+				Actor: events.Actor{ID: "flaky-1", Attributes: map[string]string{composeProjectLabelKey: "proj", composeServiceLabelKey: "flaky", "exitCode": "1"}}}
+			eventually(t, "the bring-up is retried", func() bool { return trailAt(r.trail(t), "UP-RETRIED") >= 0 })
+			// compose's retried up starts keploy's agent again.
+			r.d.mu.Lock()
+			r.d.cs[runAgentName].status = "running"
+			r.d.mu.Unlock()
+			e := r.result(t, "the restarted agent's failed setup")
+			var h composeHalt
+			if !errors.As(e.Err, &h) || !errors.Is(h.agentSetup, errRestartedAgentSetup) {
+				t.Fatalf("run() ended %+v; want the halt of the restarted agent's failed setup", e)
+			}
+			if e.AppErrorType != models.ErrUnExpected || !strings.Contains(e.Err.Error(), "could not be set up again") || !strings.Contains(e.Err.Error(), "Next step:") {
+				t.Fatalf("run() ended %+v; want an unexpected end naming the failed setup and the next step", e)
+			}
+			mu.Lock()
+			first := append([]error(nil), resumed...)
+			mu.Unlock()
+			if len(first) == 0 || !errors.Is(first[0], errRestartedAgentSetup) {
+				t.Fatalf("the hold was let go with %v; want the releases ended with the failed setup", first)
+			}
+			trail := r.trail(t)
+			retried, stop, done := trailAt(trail, "UP-RETRIED"), -1, trailAt(trail, "UP-RETRY-DONE")
+			for i := retried + 1; i < len(trail); i++ {
+				if trail[i] == "STOP "+runAgentName {
+					stop = i
+					break
+				}
+			}
+			if stop < 0 || done < 0 || stop > done {
+				t.Fatalf("want the restarted agent stopped by keploy before the retried up returned:\n%s", strings.Join(trail, "\n"))
+			}
+			n := 0
+			for _, l := range trail {
+				if l == "UP-RETRIED" {
+					n++
+				}
+			}
+			if n != 1 {
+				t.Fatalf("the bring-up was retried %d times; want once, the run ending on the failed setup:\n%s", n, strings.Join(trail, "\n"))
+			}
+		})
 	}
 }
 
@@ -284,88 +282,86 @@ services:
 // succeeds refuses nothing, and an App no agent client gave a refusal still
 // ends the run. Both KEPLOY_PROVEN modes.
 func TestAFailedSetupWithNoHoldStillRefusesEveryReleaseInEveryMode(t *testing.T) {
-	{
-		proven := "1"
-		for _, c := range []struct {
-			name      string
-			setUp     error
-			noRefusal bool
-			before    func(d *restartingDocker)
-			restart   func(d *restartingDocker)
-		}{
-			{name: "recreated", setUp: errRestartedAgentSetup,
-				before:  func(d *restartingDocker) { d.set("keploy-v3-test", "agent-1", "t1", true) },
-				restart: func(d *restartingDocker) { d.set("keploy-v3-test", "agent-2", "t3", true) }},
-			{name: "unknown", setUp: errRestartedAgentSetup,
-				before: func(d *restartingDocker) {
-					d.failing = agentBaselineTries
-					d.set("keploy-v3-test", "agent-1", "t1", false)
-				},
-				restart: func(d *restartingDocker) {
-					d.set("keploy-v3-test", "agent-1", time.Now().Add(time.Second).Format(time.RFC3339Nano), true)
-				}},
-			{name: "set up", setUp: nil,
-				before:  func(d *restartingDocker) { d.set("keploy-v3-test", "agent-1", "t1", true) },
-				restart: func(d *restartingDocker) { d.set("keploy-v3-test", "agent-2", "t3", true) }},
-			{name: "no refusal set", setUp: errRestartedAgentSetup, noRefusal: true,
-				before:  func(d *restartingDocker) { d.set("keploy-v3-test", "agent-1", "t1", true) },
-				restart: func(d *restartingDocker) { d.set("keploy-v3-test", "agent-2", "t3", true) }},
-		} {
-			t.Run("switch="+proven+"/"+c.name, func(t *testing.T) {
-				setUp, tried := c.setUp, make(chan struct{})
-				s := newSetupFailApp(t, func(context.Context) error { close(tried); return setUp })
-				var refused []error
-				if !c.noRefusal {
-					s.a.SetAgentReleaseRefusal(func(failed error) {
-						s.mu.Lock()
-						defer s.mu.Unlock()
-						refused = append(refused, failed)
-						s.got = append(s.got, "refuse")
-					})
-				}
-				c.before(s.d)
-				s.d.set("app", "app-1", "", false)
-				s.a.retryComposeUp(context.Background(), s.end, func() utils.CmdError {
-					s.note("up")
-					c.restart(s.d)
-					// A failed setup ends the run while the up runs; one that
-					// succeeds lets the up go on to its end.
-					over := s.ended
-					if setUp == nil {
-						over = tried
-					}
-					select {
-					case <-over:
-					case <-time.After(30 * time.Second):
-						t.Error("the agent compose started again was never set up, or its failed setup did not end the run")
-					}
-					return utils.CmdError{}
+	proven := "1"
+	for _, c := range []struct {
+		name      string
+		setUp     error
+		noRefusal bool
+		before    func(d *restartingDocker)
+		restart   func(d *restartingDocker)
+	}{
+		{name: "recreated", setUp: errRestartedAgentSetup,
+			before:  func(d *restartingDocker) { d.set("keploy-v3-test", "agent-1", "t1", true) },
+			restart: func(d *restartingDocker) { d.set("keploy-v3-test", "agent-2", "t3", true) }},
+		{name: "unknown", setUp: errRestartedAgentSetup,
+			before: func(d *restartingDocker) {
+				d.failing = agentBaselineTries
+				d.set("keploy-v3-test", "agent-1", "t1", false)
+			},
+			restart: func(d *restartingDocker) {
+				d.set("keploy-v3-test", "agent-1", time.Now().Add(time.Second).Format(time.RFC3339Nano), true)
+			}},
+		{name: "set up", setUp: nil,
+			before:  func(d *restartingDocker) { d.set("keploy-v3-test", "agent-1", "t1", true) },
+			restart: func(d *restartingDocker) { d.set("keploy-v3-test", "agent-2", "t3", true) }},
+		{name: "no refusal set", setUp: errRestartedAgentSetup, noRefusal: true,
+			before:  func(d *restartingDocker) { d.set("keploy-v3-test", "agent-1", "t1", true) },
+			restart: func(d *restartingDocker) { d.set("keploy-v3-test", "agent-2", "t3", true) }},
+	} {
+		t.Run("switch="+proven+"/"+c.name, func(t *testing.T) {
+			setUp, tried := c.setUp, make(chan struct{})
+			s := newSetupFailApp(t, func(context.Context) error { close(tried); return setUp })
+			var refused []error
+			if !c.noRefusal {
+				s.a.SetAgentReleaseRefusal(func(failed error) {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					refused = append(refused, failed)
+					s.got = append(s.got, "refuse")
 				})
-				s.mu.Lock()
-				got := append([]error(nil), refused...)
-				s.mu.Unlock()
-				if c.setUp == nil {
-					if g := s.trail(); g != "up,setup" {
-						t.Fatalf("the retry did %s; want the agent set up again, nothing held, nothing refused and the run not ended", g)
-					}
-					if h := s.a.composeAppHalt(); h != nil {
-						t.Fatalf("halt %+v kept for a setup that succeeded; want none", h)
-					}
-					return
+			}
+			c.before(s.d)
+			s.d.set("app", "app-1", "", false)
+			s.a.retryComposeUp(context.Background(), s.end, func() utils.CmdError {
+				s.note("up")
+				c.restart(s.d)
+				// A failed setup ends the run while the up runs; one that
+				// succeeds lets the up go on to its end.
+				over := s.ended
+				if setUp == nil {
+					over = tried
 				}
-				if c.noRefusal {
-					if g := s.trail(); g != "up,setup,end" {
-						t.Fatalf("the retry did %s with no refusal set; want the run ended on the failed setup", g)
-					}
-				} else if g := s.trail(); g != "up,setup,refuse,end" {
-					t.Fatalf("the retry did %s; want no hold, the releases refused with the setup's failure, then the run ended", g)
-				} else if len(got) != 1 || !errors.Is(got[0], errRestartedAgentSetup) {
-					t.Fatalf("the releases were refused with %v; want the failed setup, once", got)
+				select {
+				case <-over:
+				case <-time.After(30 * time.Second):
+					t.Error("the agent compose started again was never set up, or its failed setup did not end the run")
 				}
-				if h := s.a.composeAppHalt(); h == nil || !errors.Is(h.agentSetup, errRestartedAgentSetup) {
-					t.Fatalf("halt %+v; want the restarted agent's failed setup", h)
-				}
+				return utils.CmdError{}
 			})
-		}
+			s.mu.Lock()
+			got := append([]error(nil), refused...)
+			s.mu.Unlock()
+			if c.setUp == nil {
+				if g := s.trail(); g != "up,setup" {
+					t.Fatalf("the retry did %s; want the agent set up again, nothing held, nothing refused and the run not ended", g)
+				}
+				if h := s.a.composeAppHalt(); h != nil {
+					t.Fatalf("halt %+v kept for a setup that succeeded; want none", h)
+				}
+				return
+			}
+			if c.noRefusal {
+				if g := s.trail(); g != "up,setup,end" {
+					t.Fatalf("the retry did %s with no refusal set; want the run ended on the failed setup", g)
+				}
+			} else if g := s.trail(); g != "up,setup,refuse,end" {
+				t.Fatalf("the retry did %s; want no hold, the releases refused with the setup's failure, then the run ended", g)
+			} else if len(got) != 1 || !errors.Is(got[0], errRestartedAgentSetup) {
+				t.Fatalf("the releases were refused with %v; want the failed setup, once", got)
+			}
+			if h := s.a.composeAppHalt(); h == nil || !errors.Is(h.agentSetup, errRestartedAgentSetup) {
+				t.Fatalf("halt %+v; want the restarted agent's failed setup", h)
+			}
+		})
 	}
 }

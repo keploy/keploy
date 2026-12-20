@@ -351,43 +351,41 @@ func TestAKeployTestCaseHandsItsRequestToTheLearnStepFirst(t *testing.T) {
 // window's own step: no call reads the test's places between the two. With
 // the switch off it opens the window as before, and tells nothing.
 func TestKeployTestsCaptureWindowAwaitsTheTestCasesRequest(t *testing.T) {
-	{
-		on := "1"
-		t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-			_ = on
-			p := &requestProxy{}
-			a := newReplayAgent()
-			a.Proxy = p
-			if err := a.BeginTestErrorCapture(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			if err := a.ContinueTestErrorCapture(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			want := "begin awaiting, continue awaiting"
-			if on != "1" {
-				want = ""
-			}
-			if got := strings.Join(p.events, ", "); got != want {
-				t.Fatalf("events %q; want %q", got, want)
-			}
-			// A proxy that carries a window's misses into the next one
-			// (keploy test's path for every test after a set's first)
-			// awaits the request too, as the window opens.
-			c := &continuingRequestProxy{}
-			a.Proxy = c
-			if err := a.ContinueTestErrorCapture(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			want = "continue awaiting"
-			if on != "1" {
-				want = "continue"
-			}
-			if got := strings.Join(c.events, ", "); got != want {
-				t.Fatalf("continued: events %q; want %q", got, want)
-			}
-		})
-	}
+	on := "1"
+	t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
+		_ = on
+		p := &requestProxy{}
+		a := newReplayAgent()
+		a.Proxy = p
+		if err := a.BeginTestErrorCapture(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.ContinueTestErrorCapture(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		want := "begin awaiting, continue awaiting"
+		if on != "1" {
+			want = ""
+		}
+		if got := strings.Join(p.events, ", "); got != want {
+			t.Fatalf("events %q; want %q", got, want)
+		}
+		// A proxy that carries a window's misses into the next one
+		// (keploy test's path for every test after a set's first)
+		// awaits the request too, as the window opens.
+		c := &continuingRequestProxy{}
+		a.Proxy = c
+		if err := a.ContinueTestErrorCapture(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		want = "continue awaiting"
+		if on != "1" {
+			want = "continue"
+		}
+		if got := strings.Join(c.events, ", "); got != want {
+			t.Fatalf("continued: events %q; want %q", got, want)
+		}
+	})
 }
 
 // continuingRequestProxy is a requestProxy whose capture window carries the

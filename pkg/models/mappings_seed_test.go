@@ -42,21 +42,19 @@ func TestMappedTestCaseSeedRoundTrip(t *testing.T) {
 // fails the decode either way, never reads the entry without it (its replay
 // would draw other numbers than its recording).
 func TestMappedTestCaseSeedIsReadWhateverTheSwitch(t *testing.T) {
-	{
-		sw := "1"
-		_ = sw
-		var bad MappedTestCase
-		require.ErrorContains(t, yaml.Unmarshal([]byte("id: t1\nseed: [a]\nmock_entries:\n  - name: mock-0\n"), &bad), "browser seed", "switch=%q", sw)
-		require.ErrorContains(t, json.Unmarshal([]byte(`{"id":"t1","seed":{"a":1},"mock_entries":[{"name":"mock-0"}]}`), &bad), "browser seed", "switch=%q", sw)
-		var y MappedTestCase
-		require.NoError(t, yaml.Unmarshal([]byte("id: t1\nseed: 0123456789abcdef\nmock_entries:\n  - name: mock-0\n"), &y))
-		require.Equal(t, "0123456789abcdef", y.Seed, "switch=%q", sw)
-		require.Equal(t, "mock-0", y.Mocks[0].Name)
-		var j MappedTestCase
-		require.NoError(t, json.Unmarshal([]byte(`{"id":"t1","seed":"0123456789abcdef","mock_entries":[{"name":"mock-0"}]}`), &j))
-		require.Equal(t, "0123456789abcdef", j.Seed, "switch=%q", sw)
-		require.Equal(t, "mock-0", j.Mocks[0].Name)
-	}
+	sw := "1"
+	_ = sw
+	var bad MappedTestCase
+	require.ErrorContains(t, yaml.Unmarshal([]byte("id: t1\nseed: [a]\nmock_entries:\n  - name: mock-0\n"), &bad), "browser seed", "switch=%q", sw)
+	require.ErrorContains(t, json.Unmarshal([]byte(`{"id":"t1","seed":{"a":1},"mock_entries":[{"name":"mock-0"}]}`), &bad), "browser seed", "switch=%q", sw)
+	var y MappedTestCase
+	require.NoError(t, yaml.Unmarshal([]byte("id: t1\nseed: 0123456789abcdef\nmock_entries:\n  - name: mock-0\n"), &y))
+	require.Equal(t, "0123456789abcdef", y.Seed, "switch=%q", sw)
+	require.Equal(t, "mock-0", y.Mocks[0].Name)
+	var j MappedTestCase
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"t1","seed":"0123456789abcdef","mock_entries":[{"name":"mock-0"}]}`), &j))
+	require.Equal(t, "0123456789abcdef", j.Seed, "switch=%q", sw)
+	require.Equal(t, "mock-0", j.Mocks[0].Name)
 }
 
 // A begin's seed is kept in lower case when it is 8 to 64 hex digits, and

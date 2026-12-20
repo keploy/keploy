@@ -565,7 +565,7 @@ func (f *follows) tookElsewhere(v *valueDrift, t string) string {
 			for _, y := range []Raw{x, f.liveOf(x, recorded)} {
 				if y.isRead() && f.dc.searchedTokens(y, keep)[i][w] {
 					texts := f.dc.searched(y, keep)
-					if insideAnotherID(v, y, texts, w, recorded) {
+					if insideAnotherID(v, texts, w, recorded) {
 						continue
 					}
 					if fd, _ := f.dc.fieldOf(y, texts, w); fd != "" {

@@ -134,7 +134,7 @@ func sayAnsweredAsAnother(logger *zap.Logger, console io.Writer, calls []models.
 		if next == "" {
 			next = "record this call (keploy mock record) so it is answered with its own recording"
 		}
-		logger.Warn("an outgoing call was answered with the recording of another call, not its own: this replay is not counted as proven, and --strict fails it",
+		logger.Warn("an outgoing call was answered with the recording of another call, not its own: this replay is not counted as proven",
 			zap.String("protocol", c.Protocol),
 			zap.String("call", models.UnmatchedCallLogShape(c)),
 			utils.PathTagField(c.PathTag),

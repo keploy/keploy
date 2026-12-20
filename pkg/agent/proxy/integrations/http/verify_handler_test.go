@@ -44,7 +44,7 @@ func TestAHandlersVerifyModeIsItsOwn(t *testing.T) {
 		var stub *models.Mock
 		var err error
 		got := strictDiffsOf(func() {
-			ok, stub, _, err = h.match(ctx, getTo("/item/"+strconv.Itoa(n/2), host), db, nil, nil, nil, true, false, false, true, true)
+			ok, stub, _, err = h.match(ctx, getTo("/item/"+strconv.Itoa(n/2), host), db, nil, nil, nil, true)
 		})
 		if err != nil || !ok || stub == nil || stub.Name != fmt.Sprintf("mock-%d", n/2) {
 			t.Fatalf("match: ok %v, stub %v, err %v; want mock-%d", ok, stub, err, n/2)

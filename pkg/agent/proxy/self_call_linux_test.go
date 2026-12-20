@@ -175,48 +175,46 @@ func TestServeTreeListenerClosesDownUnrecordedLocalPort(t *testing.T) {
 // command started reached, is still closed. Without the switch the store
 // seeds no port: what a set's stagings stage decides, as before.
 func TestServeTreeListenerListsAStoppedLocalPortTheStoreSeeds(t *testing.T) {
-	{
-		on := "1"
-		t.Run("proven="+on, func(t *testing.T) {
-			_ = on
-			plain, kid, never := testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp")
-			store := localPortsStore(t, plain, kid)
-			recorded.forget()
-			t.Cleanup(recorded.forget)
-			p := selfCallProxy()
-			recorded.reset() // the session's Mock
-			seed, err := store.LoadDestinations()
+	on := "1"
+	t.Run("proven="+on, func(t *testing.T) {
+		_ = on
+		plain, kid, never := testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp")
+		store := localPortsStore(t, plain, kid)
+		recorded.forget()
+		t.Cleanup(recorded.forget)
+		p := selfCallProxy()
+		recorded.reset() // the session's Mock
+		seed, err := store.LoadDestinations()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.SeedRecordedDestinations(seed)
+		serve := func(addr string) (bool, *models.MockedRow) {
+			t.Helper()
+			port := uint32(mustPort(t, addr))
+			dest := &agent.NetworkAddress{Version: 4, Port: port, KernelPid: uint32(os.Getpid()), AgentNsPid: uint32(os.Getpid())}
+			_, srv := net.Pipe()
+			t.Cleanup(func() { _ = srv.Close() })
+			served, outside, err := p.serveTreeListener(context.Background(), srv, dest, addr, "1", nil, treeListener{})
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("%s: %v", addr, err)
 			}
-			p.SeedRecordedDestinations(seed)
-			serve := func(addr string) (bool, *models.MockedRow) {
-				t.Helper()
-				port := uint32(mustPort(t, addr))
-				dest := &agent.NetworkAddress{Version: 4, Port: port, KernelPid: uint32(os.Getpid()), AgentNsPid: uint32(os.Getpid())}
-				_, srv := net.Pipe()
-				t.Cleanup(func() { _ = srv.Close() })
-				served, outside, err := p.serveTreeListener(context.Background(), srv, dest, addr, "1", nil, treeListener{})
-				if err != nil {
-					t.Fatalf("%s: %v", addr, err)
-				}
-				return served, outside
+			return served, outside
+		}
+		served, outside := serve(plain)
+		if on == "1" {
+			if served || outside == nil || int(outside.Port) != mustPort(t, plain) {
+				t.Fatalf("a stopped local dependency the recording reached only inside a test: served=%v outside=%+v, want it left to the mock path and listed", served, outside)
 			}
-			served, outside := serve(plain)
-			if on == "1" {
-				if served || outside == nil || int(outside.Port) != mustPort(t, plain) {
-					t.Fatalf("a stopped local dependency the recording reached only inside a test: served=%v outside=%+v, want it left to the mock path and listed", served, outside)
-				}
-			} else if !served || outside != nil {
-				t.Fatalf("without the switch the store seeds no port: served=%v outside=%+v, want closed", served, outside)
+		} else if !served || outside != nil {
+			t.Fatalf("without the switch the store seeds no port: served=%v outside=%+v, want closed", served, outside)
+		}
+		for _, addr := range []string{never, kid} {
+			if served, outside := serve(addr); !served || outside != nil {
+				t.Fatalf("%s, a port no recording reached as an outside dependency: served=%v outside=%+v, want closed", addr, served, outside)
 			}
-			for _, addr := range []string{never, kid} {
-				if served, outside := serve(addr); !served || outside != nil {
-					t.Fatalf("%s, a port no recording reached as an outside dependency: served=%v outside=%+v, want closed", addr, served, outside)
-				}
-			}
-		})
-	}
+		}
+	})
 }
 
 // A runner that calls its own in-process server makes a self-call per

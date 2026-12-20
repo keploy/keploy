@@ -2664,7 +2664,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 
 	var learnedDelta mysqlLearnedDelta
 	if matchedResp == nil && opts.probed == nil {
-		if lMock, lResp, delta := tryMySQLLearn(ctx, logger, mockDb, pool, req, decodeCtx, userBodyNoise, testsOwn); lMock != nil && lResp != nil {
+		if lMock, lResp, delta := tryMySQLLearn(ctx, logger, pool, req, decodeCtx, userBodyNoise, testsOwn); lMock != nil && lResp != nil {
 			matchedMock, matchedResp, learnedDelta = lMock, lResp, delta
 		}
 	}

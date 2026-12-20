@@ -35,7 +35,7 @@ func missIn(t *testing.T, on, noAuto bool, cfg map[string]map[string][]string, r
 	t.Helper()
 	noise := NewRequestNoise(zap.NewNop(), models.OutgoingOptions{NoiseConfig: cfg, DisableAutoHeaderNoise: noAuto})
 	db := &mockMemDb{mocks: recs, updateUnFilteredReturn: true}
-	ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", liveHdr, liveBody), db, noise.Header, noise.Body, noise.URL, true, false, true, true, true)
+	ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", liveHdr, liveBody), db, noise.Header, noise.Body, noise.URL, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -827,27 +827,25 @@ func TestTheRunSummaryNamesAFewReasonsHoweverManyFieldsMiss(t *testing.T) {
 		rec = append(rec, `"`+key+`":{"id":"1"}`)
 		live = append(live, `"`+key+`":{"id":"22"}`)
 	}
-	{
-		on := true
-		t.Run(fmt.Sprintf("switch on %v", on), func(t *testing.T) {
-			served, r := missWith(t, on, false, cfg, recorded("m", "/x", jsonCT, "{"+strings.Join(rec, ",")+"}"), jsonCT, "{"+strings.Join(live, ",")+"}")
-			if served {
-				t.Fatal("served; want a miss")
-			}
-			fields := map[string]bool{}
-			for _, fr := range r.FieldReasons {
-				fields[fr.Field] = true
-			}
-			if len(r.FieldReasons) != 60 || len(fields) != 60 {
-				t.Fatalf("%d reasons of %d fields; want one for each of 60: %+v", len(r.FieldReasons), len(fields), r.FieldReasons)
-			}
-			next := models.UnmatchedCall{Protocol: "HTTP", NextSteps: r.NextSteps, FieldDiffs: r.FieldDiffs, FieldReasons: r.FieldReasons}.SanitizedNextStep()
-			want := " (" + r.FieldReasons[0].Why + "; " + r.FieldReasons[1].Why + "; " + r.FieldReasons[2].Why + "; and 57 more reasons)"
-			if !strings.HasSuffix(next, want) || len(next) > 2000 {
-				t.Errorf("the run summary's next step is %d bytes: %q; want at most 2000, ending %q", len(next), next, want)
-			}
-		})
-	}
+	on := true
+	t.Run(fmt.Sprintf("switch on %v", on), func(t *testing.T) {
+		served, r := missWith(t, on, false, cfg, recorded("m", "/x", jsonCT, "{"+strings.Join(rec, ",")+"}"), jsonCT, "{"+strings.Join(live, ",")+"}")
+		if served {
+			t.Fatal("served; want a miss")
+		}
+		fields := map[string]bool{}
+		for _, fr := range r.FieldReasons {
+			fields[fr.Field] = true
+		}
+		if len(r.FieldReasons) != 60 || len(fields) != 60 {
+			t.Fatalf("%d reasons of %d fields; want one for each of 60: %+v", len(r.FieldReasons), len(fields), r.FieldReasons)
+		}
+		next := models.UnmatchedCall{Protocol: "HTTP", NextSteps: r.NextSteps, FieldDiffs: r.FieldDiffs, FieldReasons: r.FieldReasons}.SanitizedNextStep()
+		want := " (" + r.FieldReasons[0].Why + "; " + r.FieldReasons[1].Why + "; " + r.FieldReasons[2].Why + "; and 57 more reasons)"
+		if !strings.HasSuffix(next, want) || len(next) > 2000 {
+			t.Errorf("the run summary's next step is %d bytes: %q; want at most 2000, ending %q", len(next), next, want)
+		}
+	})
 }
 
 // reasonsOf gives a field one reason: its refusals by one entry's patterns,
@@ -940,32 +938,30 @@ func TestAnIDEntrysHintServesTheCallAndItsSummaryNamesNoValue(t *testing.T) {
 			`{"sessions":{"` + u1 + `":{"token":"s1"}}}`, `{"sessions":{"` + u1 + `":{"token":"x2"}}}`,
 			u1 + ".token", []string{"x2"}, []string{u1}},
 	} {
-		{
-			on := true
-			t.Run(fmt.Sprintf("%s, switch on %v", c.name, on), func(t *testing.T) {
-				cfg := map[string]map[string][]string{"requestbody": c.cfg}
-				rec := func() *models.Mock { return recorded("m", "/x", nil, c.rec) }
-				served, r := missWith(t, on, false, cfg, rec(), nil, c.live)
-				if served {
-					t.Fatal("served; want a miss")
+		on := true
+		t.Run(fmt.Sprintf("%s, switch on %v", c.name, on), func(t *testing.T) {
+			cfg := map[string]map[string][]string{"requestbody": c.cfg}
+			rec := func() *models.Mock { return recorded("m", "/x", nil, c.rec) }
+			served, r := missWith(t, on, false, cfg, rec(), nil, c.live)
+			if served {
+				t.Fatal("served; want a miss")
+			}
+			if !strings.Contains(r.NextSteps, "entries for "+c.named+" (") {
+				t.Fatalf("hint %q; want it to name the entry %s", r.NextSteps, c.named)
+			}
+			remedy, offered := remedyOf(t, r.NextSteps, cfg, map[string]map[string][]string{c.named: {"live": c.values}})
+			if !offered {
+				t.Fatalf("hint %q offers no noise", r.NextSteps)
+			}
+			if served, r := missWith(t, on, false, remedy, rec(), nil, c.live); !served {
+				t.Errorf("declaring the remedy the hint names, %v, leaves a miss; its hint then %q", remedy, r.NextSteps)
+			}
+			next := models.UnmatchedCall{Protocol: "HTTP", NextSteps: r.NextSteps, FieldDiffs: r.FieldDiffs, FieldReasons: r.FieldReasons}.SanitizedNextStep()
+			for _, v := range c.hidden {
+				if strings.Contains(next, v) {
+					t.Errorf("the run summary's next step %q names %s, a value of the call", next, v)
 				}
-				if !strings.Contains(r.NextSteps, "entries for "+c.named+" (") {
-					t.Fatalf("hint %q; want it to name the entry %s", r.NextSteps, c.named)
-				}
-				remedy, offered := remedyOf(t, r.NextSteps, cfg, map[string]map[string][]string{c.named: {"live": c.values}})
-				if !offered {
-					t.Fatalf("hint %q offers no noise", r.NextSteps)
-				}
-				if served, r := missWith(t, on, false, remedy, rec(), nil, c.live); !served {
-					t.Errorf("declaring the remedy the hint names, %v, leaves a miss; its hint then %q", remedy, r.NextSteps)
-				}
-				next := models.UnmatchedCall{Protocol: "HTTP", NextSteps: r.NextSteps, FieldDiffs: r.FieldDiffs, FieldReasons: r.FieldReasons}.SanitizedNextStep()
-				for _, v := range c.hidden {
-					if strings.Contains(next, v) {
-						t.Errorf("the run summary's next step %q names %s, a value of the call", next, v)
-					}
-				}
-			})
-		}
+			}
+		})
 	}
 }

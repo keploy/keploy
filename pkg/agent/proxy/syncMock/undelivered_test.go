@@ -21,13 +21,11 @@ func unreadAt(at time.Time, unread bool) *models.Mock {
 
 // eachProvenSwitch runs row with the proven switch off, then on.
 func eachProvenSwitch(t *testing.T, row func(t *testing.T)) {
-	{
-		on := "1"
-		t.Run("proven="+on, func(t *testing.T) {
-			_ = on
-			row(t)
-		})
-	}
+	on := "1"
+	t.Run("proven="+on, func(t *testing.T) {
+		_ = on
+		row(t)
+	})
 }
 
 // A --sync recording lists no answer the client never read in a test's

@@ -108,11 +108,9 @@ func TestASharedStrictIndexThatLostAMatchPanicsInVerifyMode(t *testing.T) {
 	verifyOff(t)
 	db := newTierDb(nil, nil, poolGets(10))
 	h := newHTTP()
-	{
-		i := "1"
-		if got := strictMatchOf(t, h, liveReq("GET", "/things/"+i, ""), db, db, nil); got == nil || got.Name != "pool-"+i {
-			t.Fatalf("served %v; want pool-%s", got, i)
-		}
+	i := "1"
+	if got := strictMatchOf(t, h, liveReq("GET", "/things/"+i, ""), db, db, nil); got == nil || got.Name != "pool-"+i {
+		t.Fatalf("served %v; want pool-%s", got, i)
 	}
 	if !h.strictIx.shared.has {
 		t.Fatal("no index of the shared part was built")
@@ -139,11 +137,9 @@ func TestASharedLearnIndexThatLostAMatchPanicsInVerifyMode(t *testing.T) {
 	h, n, _ := learnOn(t)
 	verifyOff(t)
 	db := newTierDb(nil, nil, poolGets(10))
-	{
-		i := "1"
-		if _, err := h.learnedMatch(context.Background(), liveReq("GET", "/things/"+i, ""), db, n, models.OutgoingOptions{}); err != nil {
-			t.Fatal(err)
-		}
+	i := "1"
+	if _, err := h.learnedMatch(context.Background(), liveReq("GET", "/things/"+i, ""), db, n, models.OutgoingOptions{}); err != nil {
+		t.Fatal(err)
 	}
 	if !h.learnIx.shared.has {
 		t.Fatal("no learn index of the shared part was built")

@@ -1135,7 +1135,7 @@ func TestExpectContinueRefused_S12BackgroundYieldsToEarlierPrimaryAccepted(t *te
 			mockMemDb: &mockMemDb{deleteFilteredReturn: true},
 			bg:        []*models.Mock{makeBgRefused("bg-ref")},
 		}
-		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false, false, false, false, false)
+		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false)
 		if err != nil {
 			t.Fatalf("match error: %v", err)
 		}
@@ -1149,7 +1149,7 @@ func TestExpectContinueRefused_S12BackgroundYieldsToEarlierPrimaryAccepted(t *te
 			mockMemDb: &mockMemDb{mocks: []*models.Mock{makeAccepted("pri-acc")}, deleteFilteredReturn: true},
 			bg:        []*models.Mock{makeBgRefused("bg-ref")},
 		}
-		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false, false, false, false, false)
+		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false)
 		if err != nil {
 			t.Fatalf("match error: %v", err)
 		}
@@ -1168,7 +1168,7 @@ func TestExpectContinueRefused_S12BackgroundYieldsToEarlierPrimaryAccepted(t *te
 			mockMemDb: &mockMemDb{mocks: []*models.Mock{makeAccepted("pri-acc"), otherRef}, deleteFilteredReturn: true},
 			bg:        []*models.Mock{makeBgRefused("bg-ref")},
 		}
-		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false, false, false, false, false)
+		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false)
 		if err != nil {
 			t.Fatalf("match error: %v", err)
 		}
@@ -1252,7 +1252,7 @@ func TestExpectContinueRefused_StrictOrderingHookRequiresExactHeaderMatch(t *tes
 	}
 
 	if true {
-		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false, false, false, false, false)
+		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false)
 		if err != nil {
 			t.Fatalf("match error in proven mode: %v", err)
 		}

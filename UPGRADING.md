@@ -52,3 +52,5 @@ no effect — remove them from your `keploy.yml` and CI scripts:
 | *(no CLI flag)* | `test.strictMockWindow`, `strictMockWindow`, `KEPLOY_STRICT_MOCK_WINDOW` | Strict per-test mock window containment is always on; remove `strictMockWindow: false` and `KEPLOY_STRICT_MOCK_WINDOW=0`. |
 
 > **Note:** `--ignore-ordering` / `test.ignoreOrdering` (default `true`) is **kept** and continues to control array/repeated-field order-insensitive response comparison. Pass `--ignore-ordering=false` (or set `test.ignoreOrdering: false` in `keploy.yml`) to enforce strict response array ordering.
+>
+> **Note:** `test.disableMockCorrelation` only applies to MongoDB v2 learned same-call echo variables (`integrations/pkg/mongo/v2`); legacy `Spec.Correlations` was removed in this release, so `test.disableMockCorrelation` has no effect on HTTP/gRPC/SQL mocks.

@@ -342,69 +342,67 @@ func TestWindowsServeTreeListenerRoutesChildAppToLiveHandler(t *testing.T) {
 	self := os.Getpid()
 	addr := fmt.Sprintf("127.0.0.1:%d", h.port)
 
-	{
-		proven := true
-		t.Run("proven="+strconv.FormatBool(proven), func(t *testing.T) {
-			recorded.forget()
-			t.Cleanup(recorded.forget)
-			if proven {
-			} else {
+	proven := true
+	t.Run("proven="+strconv.FormatBool(proven), func(t *testing.T) {
+		recorded.forget()
+		t.Cleanup(recorded.forget)
+		if proven {
+		} else {
+		}
+		var liveCalls atomic.Int64
+		p := &Proxy{
+			logger:   zap.NewNop(),
+			mockMode: true,
+			appPID:   uint32(self),
+		}
+		p.SetLiveHandler(func(_ context.Context, conn net.Conn, upstream string, _ uint16) {
+			liveCalls.Add(1)
+			up, err := net.Dial("tcp", upstream)
+			if err != nil {
+				_ = conn.Close()
+				return
 			}
-			var liveCalls atomic.Int64
-			p := &Proxy{
-				logger:   zap.NewNop(),
-				mockMode: true,
-				appPID:   uint32(self),
-			}
-			p.SetLiveHandler(func(_ context.Context, conn net.Conn, upstream string, _ uint16) {
-				liveCalls.Add(1)
-				up, err := net.Dial("tcp", upstream)
-				if err != nil {
-					_ = conn.Close()
-					return
-				}
-				defer func() { _ = up.Close() }()
-				util.RelayRawPassthrough(conn, up)
-			})
-
-			client, srv := net.Pipe()
-			defer func() { _ = client.Close() }()
-			defer func() { _ = srv.Close() }()
-
-			type result struct {
-				served  bool
-				outside any
-				err     error
-			}
-			done := make(chan result, 1)
-			dest := &agent.NetworkAddress{Version: 4, Port: h.port, KernelPid: uint32(self)}
-			go func() {
-				served, outside, err := p.serveTreeListener(context.Background(), srv, dest, addr, "1", nil, treeListener{})
-				_ = srv.Close()
-				done <- result{served: served, outside: outside, err: err}
-			}()
-
-			if _, err := client.Write([]byte("ping")); err != nil {
-				t.Fatalf("write ping: %v", err)
-			}
-			reply := make([]byte, 4)
-			if _, err := io.ReadFull(client, reply); err != nil {
-				t.Fatalf("read pong: %v", err)
-			}
-			_ = client.Close()
-
-			res := <-done
-			if !res.served || res.err != nil {
-				t.Fatalf("serveTreeListener = (served=%v, outside=%v, err=%v), want (true, nil, nil)", res.served, res.outside, res.err)
-			}
-			if string(reply) != "pong" {
-				t.Fatalf("reply = %q, want pong", string(reply))
-			}
-			if got := liveCalls.Load(); got != 1 {
-				t.Fatalf("live handler called %d times, want 1", got)
-			}
+			defer func() { _ = up.Close() }()
+			util.RelayRawPassthrough(conn, up)
 		})
-	}
+
+		client, srv := net.Pipe()
+		defer func() { _ = client.Close() }()
+		defer func() { _ = srv.Close() }()
+
+		type result struct {
+			served  bool
+			outside any
+			err     error
+		}
+		done := make(chan result, 1)
+		dest := &agent.NetworkAddress{Version: 4, Port: h.port, KernelPid: uint32(self)}
+		go func() {
+			served, outside, err := p.serveTreeListener(context.Background(), srv, dest, addr, "1", nil, treeListener{})
+			_ = srv.Close()
+			done <- result{served: served, outside: outside, err: err}
+		}()
+
+		if _, err := client.Write([]byte("ping")); err != nil {
+			t.Fatalf("write ping: %v", err)
+		}
+		reply := make([]byte, 4)
+		if _, err := io.ReadFull(client, reply); err != nil {
+			t.Fatalf("read pong: %v", err)
+		}
+		_ = client.Close()
+
+		res := <-done
+		if !res.served || res.err != nil {
+			t.Fatalf("serveTreeListener = (served=%v, outside=%v, err=%v), want (true, nil, nil)", res.served, res.outside, res.err)
+		}
+		if string(reply) != "pong" {
+			t.Fatalf("reply = %q, want pong", string(reply))
+		}
+		if got := liveCalls.Load(); got != 1 {
+			t.Fatalf("live handler called %d times, want 1", got)
+		}
+	})
 
 	// When the shim supplies no sender PID (KernelPid=0), serveTreeListener
 	// must warn and count the unnamed caller rather than relaying silently.

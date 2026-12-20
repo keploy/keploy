@@ -307,87 +307,83 @@ func TestDecodeHTTP_BackgroundMissMark_TestOwnAndDiffersNeverBackground(t *testi
 		},
 	}
 
-	{
-		proven := "1"
-		mode := "proven=unset"
-		if proven == "1" {
-			mode = "proven=1"
-		}
-		t.Run(mode, func(t *testing.T) {
-			for _, tc := range cases {
-				t.Run(tc.name, func(t *testing.T) {
-					db := &bgTestDb{
-						mockMemDb: &mockMemDb{},
-						recs:      tc.recs,
-						staged:    tc.staged,
-						consumed:  tc.consumed,
-					}
-					r := missReportWithCtx(t, context.Background(), db, addr, tc.raw, models.OutgoingOptions{})
-					if r.Background || !r.CountsAgainstTest() {
-						t.Fatalf("%s (%s): got Background=%v CountsAgainstTest=%v; want Background=false CountsAgainstTest=true", tc.name, mode, r.Background, r.CountsAgainstTest())
-					}
-					if proven == "1" && tc.wantExtra && r.MissKind != models.MissExtraCall {
-						t.Fatalf("%s: expected MissExtraCall, got %q", tc.name, r.MissKind)
-					}
-					if proven == "1" && tc.wantNotOwned && !r.NotOwned {
-						t.Fatalf("%s: expected NotOwned=true, got false", tc.name)
-					}
-				})
-			}
-		})
+	proven := "1"
+	mode := "proven=unset"
+	if proven == "1" {
+		mode = "proven=1"
 	}
+	t.Run(mode, func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				db := &bgTestDb{
+					mockMemDb: &mockMemDb{},
+					recs:      tc.recs,
+					staged:    tc.staged,
+					consumed:  tc.consumed,
+				}
+				r := missReportWithCtx(t, context.Background(), db, addr, tc.raw, models.OutgoingOptions{})
+				if r.Background || !r.CountsAgainstTest() {
+					t.Fatalf("%s (%s): got Background=%v CountsAgainstTest=%v; want Background=false CountsAgainstTest=true", tc.name, mode, r.Background, r.CountsAgainstTest())
+				}
+				if proven == "1" && tc.wantExtra && r.MissKind != models.MissExtraCall {
+					t.Fatalf("%s: expected MissExtraCall, got %q", tc.name, r.MissKind)
+				}
+				if proven == "1" && tc.wantNotOwned && !r.NotOwned {
+					t.Fatalf("%s: expected NotOwned=true, got false", tc.name)
+				}
+			})
+		}
+	})
 }
 
 func TestDecodeHTTP_BackgroundMissMark_NoiseAndLearnedClocks(t *testing.T) {
 	const addr, host = "127.0.0.1:8200", "openbao:8200"
 	at := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
 
-	{
-		proven := "1"
-		mode := "proven=unset"
-		if proven == "1" {
-			mode = "proven=1"
-		}
-		t.Run(mode+"/learned_and_user_noise", func(t *testing.T) {
-			rec := httpMockAt("worker-noisy", "POST", host, "/v1/health/run-1?nonce=abc", map[string]string{
-				"Content-Type": "application/json",
-				"X-Trace-Id":   "trace-1",
-				"X-Custom-Tag": "v1",
-			}, `{"seq":"1","stable":"ok"}`, at)
-			rec.Spec.ReqBodyNoise = map[string][]string{
-				"header.x-trace-id": {},
-				"url.query.nonce":   {},
-				"body.seq":          {},
-			}
-			opts := models.OutgoingOptions{
-				NoiseConfig: map[string]map[string][]string{
-					"header": {"x-custom-tag": {`^v[0-9]+$`}},
-					"url":    {`run-[0-9]+`: {}},
-				},
-			}
-			db := &bgTestDb{mockMemDb: &mockMemDb{}, recs: []models.BackgroundRecording{{Mock: rec}}}
-
-			okRaw := rawHTTP("POST", host, "/v1/health/run-99?nonce=xyz", map[string]string{
-				"Content-Type": "application/json",
-				"X-Trace-Id":   "trace-99",
-				"X-Custom-Tag": "v42",
-			}, `{"seq":"99","stable":"ok"}`)
-			r := missReportWithCtx(t, context.Background(), db, addr, okRaw, opts)
-			if !r.Background || r.CountsAgainstTest() {
-				t.Fatalf("noise-covered poll got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
-			}
-
-			badPatRaw := rawHTTP("POST", host, "/v1/health/run-99?nonce=xyz", map[string]string{
-				"Content-Type": "application/json",
-				"X-Trace-Id":   "trace-99",
-				"X-Custom-Tag": "bad-tag",
-			}, `{"seq":"99","stable":"ok"}`)
-			r = missReportWithCtx(t, context.Background(), db, addr, badPatRaw, opts)
-			if r.Background || !r.CountsAgainstTest() {
-				t.Fatalf("pattern-refused poll got Background=%v CountsAgainstTest=%v; want false/true", r.Background, r.CountsAgainstTest())
-			}
-		})
+	proven := "1"
+	mode := "proven=unset"
+	if proven == "1" {
+		mode = "proven=1"
 	}
+	t.Run(mode+"/learned_and_user_noise", func(t *testing.T) {
+		rec := httpMockAt("worker-noisy", "POST", host, "/v1/health/run-1?nonce=abc", map[string]string{
+			"Content-Type": "application/json",
+			"X-Trace-Id":   "trace-1",
+			"X-Custom-Tag": "v1",
+		}, `{"seq":"1","stable":"ok"}`, at)
+		rec.Spec.ReqBodyNoise = map[string][]string{
+			"header.x-trace-id": {},
+			"url.query.nonce":   {},
+			"body.seq":          {},
+		}
+		opts := models.OutgoingOptions{
+			NoiseConfig: map[string]map[string][]string{
+				"header": {"x-custom-tag": {`^v[0-9]+$`}},
+				"url":    {`run-[0-9]+`: {}},
+			},
+		}
+		db := &bgTestDb{mockMemDb: &mockMemDb{}, recs: []models.BackgroundRecording{{Mock: rec}}}
+
+		okRaw := rawHTTP("POST", host, "/v1/health/run-99?nonce=xyz", map[string]string{
+			"Content-Type": "application/json",
+			"X-Trace-Id":   "trace-99",
+			"X-Custom-Tag": "v42",
+		}, `{"seq":"99","stable":"ok"}`)
+		r := missReportWithCtx(t, context.Background(), db, addr, okRaw, opts)
+		if !r.Background || r.CountsAgainstTest() {
+			t.Fatalf("noise-covered poll got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
+		}
+
+		badPatRaw := rawHTTP("POST", host, "/v1/health/run-99?nonce=xyz", map[string]string{
+			"Content-Type": "application/json",
+			"X-Trace-Id":   "trace-99",
+			"X-Custom-Tag": "bad-tag",
+		}, `{"seq":"99","stable":"ok"}`)
+		r = missReportWithCtx(t, context.Background(), db, addr, badPatRaw, opts)
+		if r.Background || !r.CountsAgainstTest() {
+			t.Fatalf("pattern-refused poll got Background=%v CountsAgainstTest=%v; want false/true", r.Background, r.CountsAgainstTest())
+		}
+	})
 
 	t.Run("proven=1/learned_clock_across_intervening_serve", func(t *testing.T) {
 		recordedAt := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
@@ -448,78 +444,76 @@ func TestDecodeHTTP_BackgroundMissMark_EpochTrack(t *testing.T) {
 		return out
 	}
 
-	{
-		proven := "1"
-		isProven := proven == "1"
-		mode := "proven=unset"
-		if isProven {
-			mode = "proven=1"
-		}
-		t.Run(mode, func(t *testing.T) {
-			setAt := time.Now().Add(-5 * time.Second)
-			ctx := bgClockCtx(t, isProven, setAt, appNow)
-			liveBound := appNow.Add(-100*time.Millisecond).Unix() - 60
-			staleBound := appNow.Add(-time.Hour).Unix() - 60
-
-			t.Run("query epoch tracks across worker polls", func(t *testing.T) {
-				recs := makeEpochRecs(3, func(i int, sent time.Time, bound int64) *models.Mock {
-					return httpMockAt("worker-q-"+strconv.Itoa(i), "GET", host, "/v1/poll?since="+strconv.FormatInt(bound, 10), nil, "", sent)
-				})
-				db := &bgTestDb{mockMemDb: &mockMemDb{}, recs: recs}
-				r := missReportWithCtx(t, ctx, db, addr, rawHTTP("GET", host, "/v1/poll?since="+strconv.FormatInt(liveBound, 10), nil, ""), models.OutgoingOptions{})
-				if !r.Background || r.CountsAgainstTest() {
-					t.Fatalf("epoch-tracked query poll got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
-				}
-
-				// Stale epoch fails closed.
-				r = missReportWithCtx(t, ctx, db, addr, rawHTTP("GET", host, "/v1/poll?since="+strconv.FormatInt(staleBound, 10), nil, ""), models.OutgoingOptions{})
-				if r.Background || !r.CountsAgainstTest() {
-					t.Fatalf("stale query epoch got Background=%v; want false", r.Background)
-				}
-
-				// 2 recordings: learn.EpochTrack requires learn.MinEpochReads (3).
-				twoDb := &bgTestDb{mockMemDb: &mockMemDb{}, recs: recs[:2]}
-				r = missReportWithCtx(t, ctx, twoDb, addr, rawHTTP("GET", host, "/v1/poll?since="+strconv.FormatInt(liveBound, 10), nil, ""), models.OutgoingOptions{})
-				if r.Background || !r.CountsAgainstTest() {
-					t.Fatalf("two-recording query epoch got Background=%v; want false", r.Background)
-				}
-
-				// No clock on ctx fails closed.
-				r = missReportWithCtx(t, context.Background(), db, addr, rawHTTP("GET", host, "/v1/poll?since="+strconv.FormatInt(liveBound, 10), nil, ""), models.OutgoingOptions{})
-				if r.Background || !r.CountsAgainstTest() {
-					t.Fatalf("no-clock query epoch got Background=%v; want false", r.Background)
-				}
-			})
-
-			t.Run("json body epoch tracks across worker polls", func(t *testing.T) {
-				recs := makeEpochRecs(3, func(i int, sent time.Time, bound int64) *models.Mock {
-					return httpMockAt("worker-b-"+strconv.Itoa(i), "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"dirty":true,"claimedBefore":%d}`, bound), sent)
-				})
-				db := &bgTestDb{mockMemDb: &mockMemDb{}, recs: recs}
-				r := missReportWithCtx(t, ctx, db, addr, rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"dirty":true,"claimedBefore":%d}`, liveBound)), models.OutgoingOptions{})
-				if !r.Background || r.CountsAgainstTest() {
-					t.Fatalf("epoch-tracked body poll got Background=%v; want true", r.Background)
-				}
-
-				// Extra body field difference must stay counted.
-				r = missReportWithCtx(t, ctx, db, addr, rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"dirty":false,"claimedBefore":%d}`, liveBound)), models.OutgoingOptions{})
-				if r.Background || !r.CountsAgainstTest() {
-					t.Fatalf("body poll with non-epoch diff got Background=%v; want false", r.Background)
-				}
-			})
-
-			t.Run("path and header epoch track across worker polls", func(t *testing.T) {
-				recs := makeEpochRecs(3, func(i int, sent time.Time, bound int64) *models.Mock {
-					return httpMockAt("worker-ph-"+strconv.Itoa(i), "GET", host, "/v1/poll/"+strconv.FormatInt(bound, 10), map[string]string{"X-Poll-Since": strconv.FormatInt(bound, 10)}, "", sent)
-				})
-				db := &bgTestDb{mockMemDb: &mockMemDb{}, recs: recs}
-				r := missReportWithCtx(t, ctx, db, addr, rawHTTP("GET", host, "/v1/poll/"+strconv.FormatInt(liveBound, 10), map[string]string{"X-Poll-Since": strconv.FormatInt(liveBound, 10)}, ""), models.OutgoingOptions{})
-				if !r.Background || r.CountsAgainstTest() {
-					t.Fatalf("epoch-tracked path+header poll got Background=%v; want true", r.Background)
-				}
-			})
-		})
+	proven := "1"
+	isProven := proven == "1"
+	mode := "proven=unset"
+	if isProven {
+		mode = "proven=1"
 	}
+	t.Run(mode, func(t *testing.T) {
+		setAt := time.Now().Add(-5 * time.Second)
+		ctx := bgClockCtx(t, isProven, setAt, appNow)
+		liveBound := appNow.Add(-100*time.Millisecond).Unix() - 60
+		staleBound := appNow.Add(-time.Hour).Unix() - 60
+
+		t.Run("query epoch tracks across worker polls", func(t *testing.T) {
+			recs := makeEpochRecs(3, func(i int, sent time.Time, bound int64) *models.Mock {
+				return httpMockAt("worker-q-"+strconv.Itoa(i), "GET", host, "/v1/poll?since="+strconv.FormatInt(bound, 10), nil, "", sent)
+			})
+			db := &bgTestDb{mockMemDb: &mockMemDb{}, recs: recs}
+			r := missReportWithCtx(t, ctx, db, addr, rawHTTP("GET", host, "/v1/poll?since="+strconv.FormatInt(liveBound, 10), nil, ""), models.OutgoingOptions{})
+			if !r.Background || r.CountsAgainstTest() {
+				t.Fatalf("epoch-tracked query poll got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
+			}
+
+			// Stale epoch fails closed.
+			r = missReportWithCtx(t, ctx, db, addr, rawHTTP("GET", host, "/v1/poll?since="+strconv.FormatInt(staleBound, 10), nil, ""), models.OutgoingOptions{})
+			if r.Background || !r.CountsAgainstTest() {
+				t.Fatalf("stale query epoch got Background=%v; want false", r.Background)
+			}
+
+			// 2 recordings: learn.EpochTrack requires learn.MinEpochReads (3).
+			twoDb := &bgTestDb{mockMemDb: &mockMemDb{}, recs: recs[:2]}
+			r = missReportWithCtx(t, ctx, twoDb, addr, rawHTTP("GET", host, "/v1/poll?since="+strconv.FormatInt(liveBound, 10), nil, ""), models.OutgoingOptions{})
+			if r.Background || !r.CountsAgainstTest() {
+				t.Fatalf("two-recording query epoch got Background=%v; want false", r.Background)
+			}
+
+			// No clock on ctx fails closed.
+			r = missReportWithCtx(t, context.Background(), db, addr, rawHTTP("GET", host, "/v1/poll?since="+strconv.FormatInt(liveBound, 10), nil, ""), models.OutgoingOptions{})
+			if r.Background || !r.CountsAgainstTest() {
+				t.Fatalf("no-clock query epoch got Background=%v; want false", r.Background)
+			}
+		})
+
+		t.Run("json body epoch tracks across worker polls", func(t *testing.T) {
+			recs := makeEpochRecs(3, func(i int, sent time.Time, bound int64) *models.Mock {
+				return httpMockAt("worker-b-"+strconv.Itoa(i), "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"dirty":true,"claimedBefore":%d}`, bound), sent)
+			})
+			db := &bgTestDb{mockMemDb: &mockMemDb{}, recs: recs}
+			r := missReportWithCtx(t, ctx, db, addr, rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"dirty":true,"claimedBefore":%d}`, liveBound)), models.OutgoingOptions{})
+			if !r.Background || r.CountsAgainstTest() {
+				t.Fatalf("epoch-tracked body poll got Background=%v; want true", r.Background)
+			}
+
+			// Extra body field difference must stay counted.
+			r = missReportWithCtx(t, ctx, db, addr, rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"dirty":false,"claimedBefore":%d}`, liveBound)), models.OutgoingOptions{})
+			if r.Background || !r.CountsAgainstTest() {
+				t.Fatalf("body poll with non-epoch diff got Background=%v; want false", r.Background)
+			}
+		})
+
+		t.Run("path and header epoch track across worker polls", func(t *testing.T) {
+			recs := makeEpochRecs(3, func(i int, sent time.Time, bound int64) *models.Mock {
+				return httpMockAt("worker-ph-"+strconv.Itoa(i), "GET", host, "/v1/poll/"+strconv.FormatInt(bound, 10), map[string]string{"X-Poll-Since": strconv.FormatInt(bound, 10)}, "", sent)
+			})
+			db := &bgTestDb{mockMemDb: &mockMemDb{}, recs: recs}
+			r := missReportWithCtx(t, ctx, db, addr, rawHTTP("GET", host, "/v1/poll/"+strconv.FormatInt(liveBound, 10), map[string]string{"X-Poll-Since": strconv.FormatInt(liveBound, 10)}, ""), models.OutgoingOptions{})
+			if !r.Background || r.CountsAgainstTest() {
+				t.Fatalf("epoch-tracked path+header poll got Background=%v; want true", r.Background)
+			}
+		})
+	})
 
 	// Dedup safety: a recording that shares the same differing place key but
 	// fails its own strictDiffWith check (e.g. a failing learned clock on a
@@ -789,35 +783,33 @@ func TestDecodeHTTP_BackgroundMissMark_NumericBoundRejected(t *testing.T) {
 		}},
 	}
 
-	{
-		proven := "1"
-		mode := "proven=unset"
-		if proven == "1" {
-			mode = "proven=1"
-		}
-		t.Run(mode, func(t *testing.T) {
-
-			numDb := &bgTestDb{
-				mockMemDb: &mockMemDb{},
-				recs:      []models.BackgroundRecording{{Mock: numRec}},
-				bound:     binding,
-			}
-			r := missReportWithCtx(t, context.Background(), numDb, addr, numRaw, models.OutgoingOptions{})
-			if r.Background || !r.CountsAgainstTest() || len(r.BackgroundBound) != 0 {
-				t.Fatalf("%s: regressed numeric bound-value call {batch:2} got Background=%v CountsAgainstTest=%v bound=%+v; want Background=false CountsAgainstTest=true bound=nil", mode, r.Background, r.CountsAgainstTest(), r.BackgroundBound)
-			}
-
-			textDb := &bgTestDb{
-				mockMemDb: &mockMemDb{},
-				recs:      []models.BackgroundRecording{{Mock: textRec}},
-				bound:     binding,
-			}
-			r = missReportWithCtx(t, context.Background(), textDb, addr, textRaw, models.OutgoingOptions{})
-			if !r.Background || r.CountsAgainstTest() || len(r.BackgroundBound) != 1 || r.BackgroundBound[0].Place != "body.batch" {
-				t.Fatalf("%s: text bound-value control {batch:\"2\"} got Background=%v CountsAgainstTest=%v bound=%+v; want Background=true CountsAgainstTest=false bound=[body.batch]", mode, r.Background, r.CountsAgainstTest(), r.BackgroundBound)
-			}
-		})
+	proven := "1"
+	mode := "proven=unset"
+	if proven == "1" {
+		mode = "proven=1"
 	}
+	t.Run(mode, func(t *testing.T) {
+
+		numDb := &bgTestDb{
+			mockMemDb: &mockMemDb{},
+			recs:      []models.BackgroundRecording{{Mock: numRec}},
+			bound:     binding,
+		}
+		r := missReportWithCtx(t, context.Background(), numDb, addr, numRaw, models.OutgoingOptions{})
+		if r.Background || !r.CountsAgainstTest() || len(r.BackgroundBound) != 0 {
+			t.Fatalf("%s: regressed numeric bound-value call {batch:2} got Background=%v CountsAgainstTest=%v bound=%+v; want Background=false CountsAgainstTest=true bound=nil", mode, r.Background, r.CountsAgainstTest(), r.BackgroundBound)
+		}
+
+		textDb := &bgTestDb{
+			mockMemDb: &mockMemDb{},
+			recs:      []models.BackgroundRecording{{Mock: textRec}},
+			bound:     binding,
+		}
+		r = missReportWithCtx(t, context.Background(), textDb, addr, textRaw, models.OutgoingOptions{})
+		if !r.Background || r.CountsAgainstTest() || len(r.BackgroundBound) != 1 || r.BackgroundBound[0].Place != "body.batch" {
+			t.Fatalf("%s: text bound-value control {batch:\"2\"} got Background=%v CountsAgainstTest=%v bound=%+v; want Background=true CountsAgainstTest=false bound=[body.batch]", mode, r.Background, r.CountsAgainstTest(), r.BackgroundBound)
+		}
+	})
 }
 
 func TestDecodeHTTP_BackgroundMissMark_StructuralAndGuardRejections(t *testing.T) {
@@ -1019,226 +1011,224 @@ func TestDecodeHTTP_BackgroundMissMark_EnvRewriteVisibility_BothModes(t *testing
 		},
 	}
 
-	{
-		proven := "1"
-		mode := "proven=unset"
-		if proven == "1" {
-			mode = "proven=1"
-		}
-		t.Run(mode, func(t *testing.T) {
+	proven := "1"
+	mode := "proven=unset"
+	if proven == "1" {
+		mode = "proven=1"
+	}
+	t.Run(mode, func(t *testing.T) {
 
-			for _, tc := range cases {
-				t.Run(tc.name, func(t *testing.T) {
-					db := &bgTestDb{
-						mockMemDb: &mockMemDb{},
-						recs:      []models.BackgroundRecording{{Mock: tc.rec, From: at.Add(-5 * time.Second)}},
-					}
-
-					// Without env rewrites: must NOT be marked Background and must count against the test.
-					noEnv := missReportWithCtx(t, context.Background(), db, addr, tc.liveRaw, models.OutgoingOptions{})
-					if noEnv.Background || !noEnv.CountsAgainstTest() {
-						t.Fatalf("without rewrites got Background=%v CountsAgainstTest=%v; want false/true", noEnv.Background, noEnv.CountsAgainstTest())
-					}
-
-					// With env rewrites: marked Background AND explicitly reports the env excusals.
-					envCtx := models.WithEnvRewrites(context.Background(), rewrites)
-					withEnv := missReportWithCtx(t, envCtx, db, addr, tc.liveRaw, models.OutgoingOptions{})
-					if !withEnv.Background || withEnv.CountsAgainstTest() {
-						t.Fatalf("with rewrites got Background=%v CountsAgainstTest=%v; want true/false", withEnv.Background, withEnv.CountsAgainstTest())
-					}
-					if withEnv.ClosestMock != tc.mockName {
-						t.Fatalf("ClosestMock = %q, want %q", withEnv.ClosestMock, tc.mockName)
-					}
-					if len(withEnv.FieldDiffs) != 0 {
-						t.Fatalf("FieldDiffs = %+v, want nil/empty", withEnv.FieldDiffs)
-					}
-					if !slices.Equal(withEnv.Differs, tc.wantDiffers) {
-						t.Fatalf("Differs = %v, want %v", withEnv.Differs, tc.wantDiffers)
-					}
-					reasons := fieldReasonMap(withEnv)
-					if why := reasons[tc.wantFieldKey]; !strings.Contains(why, "POD_NAME") {
-						t.Fatalf("FieldReasons[%q] = %q (all=%+v), want POD_NAME", tc.wantFieldKey, why, withEnv.FieldReasons)
-					}
-					if withEnv.Diff == "" {
-						t.Fatalf("Diff must be non-empty on env-rewrite background miss")
-					}
-					wantNext := "Matched background recording " + tc.mockName + " modulo env rewrites; counts against no test."
-					if withEnv.NextSteps != wantNext {
-						t.Fatalf("NextSteps = %q, want %q", withEnv.NextSteps, wantNext)
-					}
-					assertNoSecretValues(t, withEnv, secrets)
-				})
-			}
-
-			t.Run("byte_equal_preferred_over_env_equal", func(t *testing.T) {
-				envRec := httpMockAt("worker-poll-env", "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rec-zz"}`, at)
-				exactRec := httpMockAt("worker-poll-exact", "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rep-zz"}`, at.Add(time.Second))
-				liveRaw := rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rep-zz"}`)
-
-				// Put the env-equal candidate FIRST to prove the byte-equal candidate is preferred.
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
 				db := &bgTestDb{
 					mockMemDb: &mockMemDb{},
-					recs: []models.BackgroundRecording{
-						{Mock: envRec, From: at.Add(-5 * time.Second)},
-						{Mock: exactRec, From: at.Add(-4 * time.Second)},
-					},
-				}
-				envCtx := models.WithEnvRewrites(context.Background(), rewrites)
-				r := missReportWithCtx(t, envCtx, db, addr, liveRaw, models.OutgoingOptions{})
-				if !r.Background || r.CountsAgainstTest() {
-					t.Fatalf("got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
-				}
-				if r.ClosestMock != "" || len(r.Differs) != 0 || len(r.FieldReasons) != 0 || r.Diff != "" {
-					t.Fatalf("byte-equal background candidate MUST leave excusals empty, got ClosestMock=%q Differs=%v FieldReasons=%+v Diff=%q", r.ClosestMock, r.Differs, r.FieldReasons, r.Diff)
-				}
-			})
-
-			t.Run("clears_stale_field_diffs_and_handles_unnamed_mock", func(t *testing.T) {
-				otherMock := httpMockAt("unrelated-put", "PUT", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"completely-different"}`, at)
-				bgRec := httpMockAt("", "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rec-zz"}`, at)
-				liveRaw := rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rep-zz"}`)
-				db := &bgTestDb{
-					mockMemDb: &mockMemDb{mocks: []*models.Mock{otherMock}},
-					recs:      []models.BackgroundRecording{{Mock: bgRec, From: at.Add(-5 * time.Second)}},
-				}
-				envCtx := models.WithEnvRewrites(context.Background(), rewrites)
-				r := missReportWithCtx(t, envCtx, db, addr, liveRaw, models.OutgoingOptions{})
-				if !r.Background || r.CountsAgainstTest() {
-					t.Fatalf("got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
-				}
-				if len(r.FieldDiffs) != 0 {
-					t.Fatalf("stale FieldDiffs MUST be cleared on env background match, got %+v", r.FieldDiffs)
-				}
-				if !slices.Equal(r.Differs, []string{"body"}) {
-					t.Fatalf("Differs = %v, want [body]", r.Differs)
-				}
-				wantNext := "Matched a background recording modulo env rewrites; counts against no test."
-				if r.NextSteps != wantNext {
-					t.Fatalf("NextSteps = %q, want %q", r.NextSteps, wantNext)
-				}
-			})
-
-			t.Run("bound_variable_plus_env_rewrite", func(t *testing.T) {
-				rec := httpMockAt("worker-bound-env", "POST", host, "/v1/cleanup", map[string]string{
-					"Content-Type": "application/json",
-					"X-Pod-Name":   "pod-rec-zz",
-				}, `{"appId":"rec-app-1","keep":"same"}`, at)
-				liveRaw := rawHTTP("POST", host, "/v1/cleanup", map[string]string{
-					"Content-Type": "application/json",
-					"X-Pod-Name":   "pod-rep-zz",
-				}, `{"appId":"live-app-9","keep":"same"}`)
-				db := &bgTestDb{
-					mockMemDb: &mockMemDb{},
-					recs:      []models.BackgroundRecording{{Mock: rec, From: at.Add(-5 * time.Second)}},
-					bound: bgTestBoundValues{
-						own: []variables.Binding{{
-							Name:     "appId",
-							Mock:     "mock-create",
-							Place:    "body.id",
-							Recorded: "rec-app-1",
-							Value:    "live-app-9",
-						}},
-					},
+					recs:      []models.BackgroundRecording{{Mock: tc.rec, From: at.Add(-5 * time.Second)}},
 				}
 
-				// Without env rewrites: bound variable alone cannot explain X-Pod-Name drift -> counts against test.
-				noEnv := missReportWithCtx(t, context.Background(), db, addr, liveRaw, models.OutgoingOptions{})
+				// Without env rewrites: must NOT be marked Background and must count against the test.
+				noEnv := missReportWithCtx(t, context.Background(), db, addr, tc.liveRaw, models.OutgoingOptions{})
 				if noEnv.Background || !noEnv.CountsAgainstTest() {
-					t.Fatalf("without env rewrites got Background=%v CountsAgainstTest=%v; want false/true", noEnv.Background, noEnv.CountsAgainstTest())
-				}
-
-				// With env rewrites: marked Background with bound entry AND explicit env excusal reporting.
-				envCtx := models.WithEnvRewrites(context.Background(), rewrites)
-				r := missReportWithCtx(t, envCtx, db, addr, liveRaw, models.OutgoingOptions{})
-				if !r.Background || r.CountsAgainstTest() {
-					t.Fatalf("bound+env got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
-				}
-				if len(r.BackgroundBound) != 1 || r.BackgroundBound[0].Place != "body.appId" {
-					t.Fatalf("bound+env BackgroundBound = %+v, want 1 entry at body.appId", r.BackgroundBound)
-				}
-				if r.ClosestMock != "worker-bound-env" {
-					t.Fatalf("bound+env ClosestMock = %q, want %q", r.ClosestMock, "worker-bound-env")
-				}
-				if !slices.Equal(r.Differs, []string{"header.x-pod-name"}) {
-					t.Fatalf("bound+env Differs = %v, want [header.x-pod-name]", r.Differs)
-				}
-				reasons := fieldReasonMap(r)
-				if why := reasons["header.x-pod-name"]; !strings.Contains(why, "POD_NAME") {
-					t.Fatalf("bound+env FieldReasons[header.x-pod-name] = %q (all=%+v), want POD_NAME", why, r.FieldReasons)
-				}
-				if r.Diff == "" {
-					t.Fatalf("bound+env Diff must be non-empty")
-				}
-				wantNext := "Matched background recording worker-bound-env modulo env rewrites; counts against no test."
-				if r.NextSteps != wantNext {
-					t.Fatalf("bound+env NextSteps = %q, want %q", r.NextSteps, wantNext)
-				}
-				assertNoSecretValues(t, r, secrets)
-			})
-
-			t.Run("epoch_track_plus_env_rewrite", func(t *testing.T) {
-				recordedAt := time.Date(2026, 11, 20, 4, 10, 0, 500_000_000, time.UTC)
-				appNow := recordedAt.Add(48 * time.Hour)
-				recs := make([]models.BackgroundRecording, 0, 3)
-				for i := range 3 {
-					sent := recordedAt.Add(time.Duration(i) * 7 * time.Second)
-					bound := sent.Add(-100*time.Millisecond).Unix() - 60
-					m := httpMockAt(
-						"worker-epoch-env-"+strconv.Itoa(i),
-						"GET",
-						host,
-						"/v1/poll?since="+strconv.FormatInt(bound, 10),
-						map[string]string{"X-Pod-Name": "pod-rec-zz"},
-						"",
-						sent,
-					)
-					recs = append(recs, models.BackgroundRecording{Mock: m, From: sent.Add(-2 * time.Second)})
-				}
-				db := &bgTestDb{mockMemDb: &mockMemDb{}, recs: recs}
-				setAt := time.Now().Add(-5 * time.Second)
-				clockCtx := bgClockCtx(t, proven == "1", setAt, appNow)
-				liveBound := appNow.Add(-100*time.Millisecond).Unix() - 60
-				liveRaw := rawHTTP(
-					"GET",
-					host,
-					"/v1/poll?since="+strconv.FormatInt(liveBound, 10),
-					map[string]string{"X-Pod-Name": "pod-rep-zz"},
-					"",
-				)
-
-				// Without env rewrites: tracked epoch alone cannot explain X-Pod-Name drift -> counts against test.
-				noEnv := missReportWithCtx(t, clockCtx, db, addr, liveRaw, models.OutgoingOptions{})
-				if noEnv.Background || !noEnv.CountsAgainstTest() {
-					t.Fatalf("without env rewrites got Background=%v CountsAgainstTest=%v; want false/true", noEnv.Background, noEnv.CountsAgainstTest())
+					t.Fatalf("without rewrites got Background=%v CountsAgainstTest=%v; want false/true", noEnv.Background, noEnv.CountsAgainstTest())
 				}
 
 				// With env rewrites: marked Background AND explicitly reports the env excusals.
-				envCtx := models.WithEnvRewrites(clockCtx, rewrites)
-				r := missReportWithCtx(t, envCtx, db, addr, liveRaw, models.OutgoingOptions{})
-				if !r.Background || r.CountsAgainstTest() {
-					t.Fatalf("epoch+env got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
+				envCtx := models.WithEnvRewrites(context.Background(), rewrites)
+				withEnv := missReportWithCtx(t, envCtx, db, addr, tc.liveRaw, models.OutgoingOptions{})
+				if !withEnv.Background || withEnv.CountsAgainstTest() {
+					t.Fatalf("with rewrites got Background=%v CountsAgainstTest=%v; want true/false", withEnv.Background, withEnv.CountsAgainstTest())
 				}
-				if r.ClosestMock != "worker-epoch-env-0" {
-					t.Fatalf("epoch+env ClosestMock = %q, want %q", r.ClosestMock, "worker-epoch-env-0")
+				if withEnv.ClosestMock != tc.mockName {
+					t.Fatalf("ClosestMock = %q, want %q", withEnv.ClosestMock, tc.mockName)
 				}
-				if !slices.Equal(r.Differs, []string{"header.x-pod-name"}) {
-					t.Fatalf("epoch+env Differs = %v, want [header.x-pod-name]", r.Differs)
+				if len(withEnv.FieldDiffs) != 0 {
+					t.Fatalf("FieldDiffs = %+v, want nil/empty", withEnv.FieldDiffs)
 				}
-				reasons := fieldReasonMap(r)
-				if why := reasons["header.x-pod-name"]; !strings.Contains(why, "POD_NAME") {
-					t.Fatalf("epoch+env FieldReasons[header.x-pod-name] = %q (all=%+v), want POD_NAME", why, r.FieldReasons)
+				if !slices.Equal(withEnv.Differs, tc.wantDiffers) {
+					t.Fatalf("Differs = %v, want %v", withEnv.Differs, tc.wantDiffers)
 				}
-				if r.Diff == "" {
-					t.Fatalf("epoch+env Diff must be non-empty")
+				reasons := fieldReasonMap(withEnv)
+				if why := reasons[tc.wantFieldKey]; !strings.Contains(why, "POD_NAME") {
+					t.Fatalf("FieldReasons[%q] = %q (all=%+v), want POD_NAME", tc.wantFieldKey, why, withEnv.FieldReasons)
 				}
-				wantNext := "Matched background recording worker-epoch-env-0 modulo env rewrites; counts against no test."
-				if r.NextSteps != wantNext {
-					t.Fatalf("epoch+env NextSteps = %q, want %q", r.NextSteps, wantNext)
+				if withEnv.Diff == "" {
+					t.Fatalf("Diff must be non-empty on env-rewrite background miss")
 				}
-				assertNoSecretValues(t, r, secrets)
+				wantNext := "Matched background recording " + tc.mockName + " modulo env rewrites; counts against no test."
+				if withEnv.NextSteps != wantNext {
+					t.Fatalf("NextSteps = %q, want %q", withEnv.NextSteps, wantNext)
+				}
+				assertNoSecretValues(t, withEnv, secrets)
 			})
+		}
+
+		t.Run("byte_equal_preferred_over_env_equal", func(t *testing.T) {
+			envRec := httpMockAt("worker-poll-env", "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rec-zz"}`, at)
+			exactRec := httpMockAt("worker-poll-exact", "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rep-zz"}`, at.Add(time.Second))
+			liveRaw := rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rep-zz"}`)
+
+			// Put the env-equal candidate FIRST to prove the byte-equal candidate is preferred.
+			db := &bgTestDb{
+				mockMemDb: &mockMemDb{},
+				recs: []models.BackgroundRecording{
+					{Mock: envRec, From: at.Add(-5 * time.Second)},
+					{Mock: exactRec, From: at.Add(-4 * time.Second)},
+				},
+			}
+			envCtx := models.WithEnvRewrites(context.Background(), rewrites)
+			r := missReportWithCtx(t, envCtx, db, addr, liveRaw, models.OutgoingOptions{})
+			if !r.Background || r.CountsAgainstTest() {
+				t.Fatalf("got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
+			}
+			if r.ClosestMock != "" || len(r.Differs) != 0 || len(r.FieldReasons) != 0 || r.Diff != "" {
+				t.Fatalf("byte-equal background candidate MUST leave excusals empty, got ClosestMock=%q Differs=%v FieldReasons=%+v Diff=%q", r.ClosestMock, r.Differs, r.FieldReasons, r.Diff)
+			}
 		})
-	}
+
+		t.Run("clears_stale_field_diffs_and_handles_unnamed_mock", func(t *testing.T) {
+			otherMock := httpMockAt("unrelated-put", "PUT", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"completely-different"}`, at)
+			bgRec := httpMockAt("", "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rec-zz"}`, at)
+			liveRaw := rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rep-zz"}`)
+			db := &bgTestDb{
+				mockMemDb: &mockMemDb{mocks: []*models.Mock{otherMock}},
+				recs:      []models.BackgroundRecording{{Mock: bgRec, From: at.Add(-5 * time.Second)}},
+			}
+			envCtx := models.WithEnvRewrites(context.Background(), rewrites)
+			r := missReportWithCtx(t, envCtx, db, addr, liveRaw, models.OutgoingOptions{})
+			if !r.Background || r.CountsAgainstTest() {
+				t.Fatalf("got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
+			}
+			if len(r.FieldDiffs) != 0 {
+				t.Fatalf("stale FieldDiffs MUST be cleared on env background match, got %+v", r.FieldDiffs)
+			}
+			if !slices.Equal(r.Differs, []string{"body"}) {
+				t.Fatalf("Differs = %v, want [body]", r.Differs)
+			}
+			wantNext := "Matched a background recording modulo env rewrites; counts against no test."
+			if r.NextSteps != wantNext {
+				t.Fatalf("NextSteps = %q, want %q", r.NextSteps, wantNext)
+			}
+		})
+
+		t.Run("bound_variable_plus_env_rewrite", func(t *testing.T) {
+			rec := httpMockAt("worker-bound-env", "POST", host, "/v1/cleanup", map[string]string{
+				"Content-Type": "application/json",
+				"X-Pod-Name":   "pod-rec-zz",
+			}, `{"appId":"rec-app-1","keep":"same"}`, at)
+			liveRaw := rawHTTP("POST", host, "/v1/cleanup", map[string]string{
+				"Content-Type": "application/json",
+				"X-Pod-Name":   "pod-rep-zz",
+			}, `{"appId":"live-app-9","keep":"same"}`)
+			db := &bgTestDb{
+				mockMemDb: &mockMemDb{},
+				recs:      []models.BackgroundRecording{{Mock: rec, From: at.Add(-5 * time.Second)}},
+				bound: bgTestBoundValues{
+					own: []variables.Binding{{
+						Name:     "appId",
+						Mock:     "mock-create",
+						Place:    "body.id",
+						Recorded: "rec-app-1",
+						Value:    "live-app-9",
+					}},
+				},
+			}
+
+			// Without env rewrites: bound variable alone cannot explain X-Pod-Name drift -> counts against test.
+			noEnv := missReportWithCtx(t, context.Background(), db, addr, liveRaw, models.OutgoingOptions{})
+			if noEnv.Background || !noEnv.CountsAgainstTest() {
+				t.Fatalf("without env rewrites got Background=%v CountsAgainstTest=%v; want false/true", noEnv.Background, noEnv.CountsAgainstTest())
+			}
+
+			// With env rewrites: marked Background with bound entry AND explicit env excusal reporting.
+			envCtx := models.WithEnvRewrites(context.Background(), rewrites)
+			r := missReportWithCtx(t, envCtx, db, addr, liveRaw, models.OutgoingOptions{})
+			if !r.Background || r.CountsAgainstTest() {
+				t.Fatalf("bound+env got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
+			}
+			if len(r.BackgroundBound) != 1 || r.BackgroundBound[0].Place != "body.appId" {
+				t.Fatalf("bound+env BackgroundBound = %+v, want 1 entry at body.appId", r.BackgroundBound)
+			}
+			if r.ClosestMock != "worker-bound-env" {
+				t.Fatalf("bound+env ClosestMock = %q, want %q", r.ClosestMock, "worker-bound-env")
+			}
+			if !slices.Equal(r.Differs, []string{"header.x-pod-name"}) {
+				t.Fatalf("bound+env Differs = %v, want [header.x-pod-name]", r.Differs)
+			}
+			reasons := fieldReasonMap(r)
+			if why := reasons["header.x-pod-name"]; !strings.Contains(why, "POD_NAME") {
+				t.Fatalf("bound+env FieldReasons[header.x-pod-name] = %q (all=%+v), want POD_NAME", why, r.FieldReasons)
+			}
+			if r.Diff == "" {
+				t.Fatalf("bound+env Diff must be non-empty")
+			}
+			wantNext := "Matched background recording worker-bound-env modulo env rewrites; counts against no test."
+			if r.NextSteps != wantNext {
+				t.Fatalf("bound+env NextSteps = %q, want %q", r.NextSteps, wantNext)
+			}
+			assertNoSecretValues(t, r, secrets)
+		})
+
+		t.Run("epoch_track_plus_env_rewrite", func(t *testing.T) {
+			recordedAt := time.Date(2026, 11, 20, 4, 10, 0, 500_000_000, time.UTC)
+			appNow := recordedAt.Add(48 * time.Hour)
+			recs := make([]models.BackgroundRecording, 0, 3)
+			for i := range 3 {
+				sent := recordedAt.Add(time.Duration(i) * 7 * time.Second)
+				bound := sent.Add(-100*time.Millisecond).Unix() - 60
+				m := httpMockAt(
+					"worker-epoch-env-"+strconv.Itoa(i),
+					"GET",
+					host,
+					"/v1/poll?since="+strconv.FormatInt(bound, 10),
+					map[string]string{"X-Pod-Name": "pod-rec-zz"},
+					"",
+					sent,
+				)
+				recs = append(recs, models.BackgroundRecording{Mock: m, From: sent.Add(-2 * time.Second)})
+			}
+			db := &bgTestDb{mockMemDb: &mockMemDb{}, recs: recs}
+			setAt := time.Now().Add(-5 * time.Second)
+			clockCtx := bgClockCtx(t, proven == "1", setAt, appNow)
+			liveBound := appNow.Add(-100*time.Millisecond).Unix() - 60
+			liveRaw := rawHTTP(
+				"GET",
+				host,
+				"/v1/poll?since="+strconv.FormatInt(liveBound, 10),
+				map[string]string{"X-Pod-Name": "pod-rep-zz"},
+				"",
+			)
+
+			// Without env rewrites: tracked epoch alone cannot explain X-Pod-Name drift -> counts against test.
+			noEnv := missReportWithCtx(t, clockCtx, db, addr, liveRaw, models.OutgoingOptions{})
+			if noEnv.Background || !noEnv.CountsAgainstTest() {
+				t.Fatalf("without env rewrites got Background=%v CountsAgainstTest=%v; want false/true", noEnv.Background, noEnv.CountsAgainstTest())
+			}
+
+			// With env rewrites: marked Background AND explicitly reports the env excusals.
+			envCtx := models.WithEnvRewrites(clockCtx, rewrites)
+			r := missReportWithCtx(t, envCtx, db, addr, liveRaw, models.OutgoingOptions{})
+			if !r.Background || r.CountsAgainstTest() {
+				t.Fatalf("epoch+env got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
+			}
+			if r.ClosestMock != "worker-epoch-env-0" {
+				t.Fatalf("epoch+env ClosestMock = %q, want %q", r.ClosestMock, "worker-epoch-env-0")
+			}
+			if !slices.Equal(r.Differs, []string{"header.x-pod-name"}) {
+				t.Fatalf("epoch+env Differs = %v, want [header.x-pod-name]", r.Differs)
+			}
+			reasons := fieldReasonMap(r)
+			if why := reasons["header.x-pod-name"]; !strings.Contains(why, "POD_NAME") {
+				t.Fatalf("epoch+env FieldReasons[header.x-pod-name] = %q (all=%+v), want POD_NAME", why, r.FieldReasons)
+			}
+			if r.Diff == "" {
+				t.Fatalf("epoch+env Diff must be non-empty")
+			}
+			wantNext := "Matched background recording worker-epoch-env-0 modulo env rewrites; counts against no test."
+			if r.NextSteps != wantNext {
+				t.Fatalf("epoch+env NextSteps = %q, want %q", r.NextSteps, wantNext)
+			}
+			assertNoSecretValues(t, r, secrets)
+		})
+	})
 }
 
 type bgAbsentTestDb struct {

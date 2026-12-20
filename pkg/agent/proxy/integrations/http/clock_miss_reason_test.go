@@ -53,7 +53,7 @@ func clockMissWhere(t *testing.T, appClock bool, in *req, body map[string][]stri
 	core, logs := observer.New(zap.WarnLevel)
 	h := &HTTP{Logger: zap.New(core)}
 	db := &mockMemDb{mocks: mocks, updateUnFilteredReturn: true}
-	ok, _, diag, err := h.match(clockConn(appClock, base), in, db, models.ProvenFlakyHeaderNoise(), body, urlNoise, true, false, false, true, true)
+	ok, _, diag, err := h.match(clockConn(appClock, base), in, db, models.ProvenFlakyHeaderNoise(), body, urlNoise, true)
 	if err != nil || ok || diag == nil {
 		t.Fatalf("match ok=%v diag=%v err=%v; want a miss", ok, diag, err)
 	}
@@ -305,7 +305,7 @@ func TestARecordingOfAnotherRouteGivesNoNoisePatternReason(t *testing.T) {
 	core, logs := observer.New(zap.WarnLevel)
 	h := &HTTP{Logger: zap.New(core)}
 	db := &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}
-	ok, _, diag, err := h.match(context.Background(), in, db, models.ProvenFlakyHeaderNoise(), body, nil, true, false, false, true, true)
+	ok, _, diag, err := h.match(context.Background(), in, db, models.ProvenFlakyHeaderNoise(), body, nil, true)
 	if err != nil || ok || diag == nil {
 		t.Fatalf("match ok=%v diag=%v err=%v; want a miss", ok, diag, err)
 	}

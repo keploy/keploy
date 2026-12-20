@@ -142,7 +142,7 @@ func TestHTTPReadThrough_FallbackExactWriteExclusionPrecedenceAndRegressionGuard
 	})
 
 	// 1. Per-test precedence: primary match returns ownJWKS first.
-	ok, stub, diag1, err := h.match(context.Background(), liveJWKS, db, nil, nil, nil, false, false, false, false, false)
+	ok, stub, diag1, err := h.match(context.Background(), liveJWKS, db, nil, nil, nil, false)
 	if err != nil || !ok || stub == nil {
 		t.Fatalf("expected per-test match, got ok=%v stub=%v diag=%+v err=%v", ok, stub, diag1, err)
 	}
@@ -153,7 +153,7 @@ func TestHTTPReadThrough_FallbackExactWriteExclusionPrecedenceAndRegressionGuard
 	// 2. When per-test pool has no recording for this route (cold cache),
 	//    primary match misses and tryReadThrough serves exact match.
 	db.perTest = nil
-	ok, _, diag, err := h.match(context.Background(), liveJWKS, db, nil, nil, nil, false, false, false, false, false)
+	ok, _, diag, err := h.match(context.Background(), liveJWKS, db, nil, nil, nil, false)
 	if err != nil || ok {
 		t.Fatalf("expected primary miss with empty per-test pool, got ok=%v err=%v", ok, err)
 	}

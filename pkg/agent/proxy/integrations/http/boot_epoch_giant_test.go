@@ -349,70 +349,68 @@ func TestStartupBootEpoch_GiantCohortIgnoresPostCutoffAndUnrelatedEpochs(t *test
 	}
 
 	for _, sc := range scenarios {
-		{
-			proven := "1"
-			t.Run(fmt.Sprintf("%s/proven=%s", sc.name, proven), func(t *testing.T) {
-				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
-				if err != nil {
+		proven := "1"
+		t.Run(fmt.Sprintf("%s/proven=%s", sc.name, proven), func(t *testing.T) {
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(8 << 20)
+			disk.SetSortByReqTime()
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+			for _, m := range basePool {
+				if err := disk.Add(m.DeepCopy()); err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(func() { _ = disk.Close() })
-				disk.SetIndexBudget(8 << 20)
-				disk.SetSortByReqTime()
-				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
-				for _, m := range basePool {
-					if err := disk.Add(m.DeepCopy()); err != nil {
-						t.Fatal(err)
-					}
-				}
-				var memExtras []*models.Mock
-				if sc.inMemory {
-					memExtras = []*models.Mock{sc.extra()}
-				} else {
-					if err := disk.Add(sc.extra()); err != nil {
-						t.Fatal(err)
-					}
-				}
-				disk.Finalize()
-
-				win, err := proxy.NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
-				if err != nil {
+			}
+			var memExtras []*models.Mock
+			if sc.inMemory {
+				memExtras = []*models.Mock{sc.extra()}
+			} else {
+				if err := disk.Add(sc.extra()); err != nil {
 					t.Fatal(err)
 				}
-				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-				t.Cleanup(mm.Close)
-				mm.SetUnfilteredWindow(win)
-				if !sc.cutoff.IsZero() {
-					mm.SeedStartupCutoff(sc.cutoff)
-				}
-				mm.SetMocksWithWindow(memExtras, nil, models.BaseTime, gb.Add(time.Hour))
-				if win.Stats().ResidentMocks >= cohortSize {
-					t.Fatalf("expected giant cohort deferred off-heap, got resident=%d", win.Stats().ResidentMocks)
-				}
-				if maxEp, ok := integrations.MaxStartupBootEpochOf(mm, mm.StartupCutoff(), models.HTTP, pollKeys[0]); !ok || maxEp != 0 {
-					t.Fatalf("MaxStartupBootEpochOf = (%d, %v), want (0, true)", maxEp, ok)
-				}
+			}
+			disk.Finalize()
 
-				counting := &countingGiantMockDB{MockManager: mm}
-				for i := 0; i < calls; i++ {
-					ok, got, _, _, mErr := httpparser.MatchForWindowTest(ctx, "POST", "http://config-service.internal/v1/poll", hdrs, []byte(`{"q":"state"}`), counting, counting, nil, true, true)
-					if mErr != nil || !ok || got == nil {
-						t.Fatalf("call %d failed: ok=%v got=%v err=%v", i, ok, got, mErr)
-					}
-					want := fmt.Sprintf("poll-%05d", i)
-					if got.Name != want {
-						t.Fatalf("call %d got %s, want %s", i, got.Name, want)
-					}
+			win, err := proxy.NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetUnfilteredWindow(win)
+			if !sc.cutoff.IsZero() {
+				mm.SeedStartupCutoff(sc.cutoff)
+			}
+			mm.SetMocksWithWindow(memExtras, nil, models.BaseTime, gb.Add(time.Hour))
+			if win.Stats().ResidentMocks >= cohortSize {
+				t.Fatalf("expected giant cohort deferred off-heap, got resident=%d", win.Stats().ResidentMocks)
+			}
+			if maxEp, ok := integrations.MaxStartupBootEpochOf(mm, mm.StartupCutoff(), models.HTTP, pollKeys[0]); !ok || maxEp != 0 {
+				t.Fatalf("MaxStartupBootEpochOf = (%d, %v), want (0, true)", maxEp, ok)
+			}
+
+			counting := &countingGiantMockDB{MockManager: mm}
+			for i := 0; i < calls; i++ {
+				ok, got, _, _, mErr := httpparser.MatchForWindowTest(ctx, "POST", "http://config-service.internal/v1/poll", hdrs, []byte(`{"q":"state"}`), counting, counting, nil, true, true)
+				if mErr != nil || !ok || got == nil {
+					t.Fatalf("call %d failed: ok=%v got=%v err=%v", i, ok, got, mErr)
 				}
-				if counting.streamedChunks != calls {
-					t.Fatalf("%s streamed %d chunks across %d calls, want exactly %d (1 chunk/call)", sc.name, counting.streamedChunks, calls, calls)
+				want := fmt.Sprintf("poll-%05d", i)
+				if got.Name != want {
+					t.Fatalf("call %d got %s, want %s", i, got.Name, want)
 				}
-				perCall := counting.streamedMocks / calls
-				if perCall != 2048 {
-					t.Fatalf("%s streamed %d mocks/call, want 2048", sc.name, perCall)
-				}
-			})
-		}
+			}
+			if counting.streamedChunks != calls {
+				t.Fatalf("%s streamed %d chunks across %d calls, want exactly %d (1 chunk/call)", sc.name, counting.streamedChunks, calls, calls)
+			}
+			perCall := counting.streamedMocks / calls
+			if perCall != 2048 {
+				t.Fatalf("%s streamed %d mocks/call, want 2048", sc.name, perCall)
+			}
+		})
 	}
 }
 

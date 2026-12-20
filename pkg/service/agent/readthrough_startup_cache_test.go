@@ -217,26 +217,24 @@ func runScaleMeasure(t *testing.T, rtCount, startupCount, rtPad, startupPad, num
 //  2. Doubling readThrough & startup counts (120 -> 240) stays under 1 MiB/UMP
 //     (vs ~41.5 MiB/UMP on main).
 func TestPR0_ScaleInvariance_ReadThroughAndStartupCache(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			const numTests = 12
-			allocSmall := runScaleMeasure(t, 120, 120, 4096, 2048, numTests)
-			allocLarge := runScaleMeasure(t, 120, 120, 16384, 8192, numTests)
-			alloc2xCnt := runScaleMeasure(t, 240, 240, 8192, 4096, numTests)
-			payloadRatio := allocLarge / allocSmall
-			t.Logf("KEPLOY_PROVEN=%s per-UMP allocs: 1x-small=%.2f KiB, 1x-4xPayload=%.2f KiB (ratio=%.2fx), 2x-count=%.2f KiB",
-				proven, allocSmall/1024, allocLarge/1024, payloadRatio, alloc2xCnt/1024)
-			if payloadRatio > 1.25 {
-				t.Fatalf("per-UMP alloc grew %.2fx when payload quadrupled (want <= 1.25x; payload re-parse or re-decode leaked)", payloadRatio)
-			}
-			const maxPerUMPBytes = 1024 * 1024 // 1 MiB/UMP ceiling (main is ~41.5 MiB/UMP)
-			if alloc2xCnt > maxPerUMPBytes {
-				t.Fatalf("per-UMP alloc at 2x scale = %.2f MiB, exceeds %.2f MiB ceiling",
-					alloc2xCnt/(1024*1024), float64(maxPerUMPBytes)/(1024*1024))
-			}
-		})
-	}
+	proven := "1"
+	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+		const numTests = 12
+		allocSmall := runScaleMeasure(t, 120, 120, 4096, 2048, numTests)
+		allocLarge := runScaleMeasure(t, 120, 120, 16384, 8192, numTests)
+		alloc2xCnt := runScaleMeasure(t, 240, 240, 8192, 4096, numTests)
+		payloadRatio := allocLarge / allocSmall
+		t.Logf("KEPLOY_PROVEN=%s per-UMP allocs: 1x-small=%.2f KiB, 1x-4xPayload=%.2f KiB (ratio=%.2fx), 2x-count=%.2f KiB",
+			proven, allocSmall/1024, allocLarge/1024, payloadRatio, alloc2xCnt/1024)
+		if payloadRatio > 1.25 {
+			t.Fatalf("per-UMP alloc grew %.2fx when payload quadrupled (want <= 1.25x; payload re-parse or re-decode leaked)", payloadRatio)
+		}
+		const maxPerUMPBytes = 1024 * 1024 // 1 MiB/UMP ceiling (main is ~41.5 MiB/UMP)
+		if alloc2xCnt > maxPerUMPBytes {
+			t.Fatalf("per-UMP alloc at 2x scale = %.2f MiB, exceeds %.2f MiB ceiling",
+				alloc2xCnt/(1024*1024), float64(maxPerUMPBytes)/(1024*1024))
+		}
+	})
 }
 
 // TestPR0_PeakHeapFlatAcross60UMPs is row (b) from Plan Rev 4:
@@ -244,146 +242,144 @@ func TestPR0_ScaleInvariance_ReadThroughAndStartupCache(t *testing.T) {
 // peak(k) <= peak(2) + 8 MiB for k = 3..60 (no monotonic heap growth across
 // tests).
 func TestPR0_PeakHeapFlatAcross60UMPs(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			prevHooks := ActiveHooks
-			ActiveHooks = &captureHook{}
-			t.Cleanup(func() { ActiveHooks = prevHooks })
+	proven := "1"
+	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+		prevHooks := ActiveHooks
+		ActiveHooks = &captureHook{}
+		t.Cleanup(func() { ActiveHooks = prevHooks })
 
-			cfg := &config.Config{
-				Agent: config.Agent{Mode: models.MODE_TEST},
-				Test:  config.Test{StrictMockWindow: true},
-			}
-			realProxy := proxyPkg.New(zap.NewNop(), nil, cfg)
-			if err := realProxy.Record(context.Background(), make(chan *models.Mock, 1), models.OutgoingOptions{}); err != nil {
-				t.Fatalf("proxy.Record init: %v", err)
-			}
-			a := &Agent{
-				logger: zap.NewNop(),
-				Proxy:  realProxy,
-				config: cfg,
-			}
-			t.Cleanup(func() {
-				a.finalizeClientMocks(context.Background(), &ClientMockStorage{})
-			})
-
-			const (
-				startupCount = 150
-				rtCount      = 150
-				numTests     = 60
-			)
-			base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
-			streamMocksViaPipe(t, a, startupCount+rtCount+numTests*2, 0,
-				func(i int) *models.Mock {
-					if i < startupCount {
-						return makeSyntheticStartupMongo(i, 4096, base.Add(-10*time.Minute+time.Duration(i)*time.Millisecond))
-					}
-					i -= startupCount
-					if i < rtCount {
-						return makeSyntheticMongoRT(i, 8192, base.Add(-5*time.Minute+time.Duration(i)*time.Millisecond))
-					}
-					i -= rtCount
-					return makeSyntheticPerTestMongo(i/2, i%2, base.Add(time.Duration(i/2)*10*time.Second+time.Duration(i%2)*10*time.Millisecond))
-				},
-				func(i int) *models.Mock { return nil },
-			)
-
-			if err := a.UpdateMockParams(context.Background(), models.MockFilterParams{
-				AfterTime:              models.BaseTime,
-				BeforeTime:             base.Add(2 * time.Hour),
-				FirstRecordedTestStart: base,
-				StrictMockWindow:       true,
-			}); err != nil {
-				t.Fatalf("BaseTime UMP: %v", err)
-			}
-
-			// Flush garbage from earlier tests in this binary so GOGC=100 paces
-			// against this test's own live heap rather than a prior test's peak.
-			runtime.GC()
-			runtime.GC()
-
-			var curPeak atomic.Uint64
-			updateMax := func(v uint64) {
-				for {
-					old := curPeak.Load()
-					if v <= old || curPeak.CompareAndSwap(old, v) {
-						return
-					}
-				}
-			}
-			stop := make(chan struct{})
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				tk := time.NewTicker(time.Millisecond)
-				defer tk.Stop()
-				for {
-					select {
-					case <-stop:
-						return
-					case <-tk.C:
-						updateMax(readHeapObjectsBytes())
-					}
-				}
-			}()
-
-			peaks := make([]uint64, numTests+1)
-			var liveAfter2 uint64
-			for k := 1; k <= numTests; k++ {
-				curPeak.Store(readHeapObjectsBytes())
-				start := base.Add(time.Duration(k-1) * 10 * time.Second)
-				end := start.Add(5 * time.Second)
-				if err := a.UpdateMockParams(context.Background(), models.MockFilterParams{
-					AfterTime:        start,
-					BeforeTime:       end,
-					StrictMockWindow: true,
-				}); err != nil {
-					close(stop)
-					<-done
-					t.Fatalf("UMP %d: %v", k, err)
-				}
-				updateMax(readHeapObjectsBytes())
-				peaks[k] = curPeak.Load()
-				if k == 2 {
-					runtime.GC()
-					liveAfter2 = readHeapObjectsBytes()
-				}
-			}
-			close(stop)
-			<-done
-			runtime.GC()
-			liveAfter60 := readHeapObjectsBytes()
-
-			// Under GOGC=100, heap objects oscillate between 1x live and 2x live across
-			// GC cycles. Check BOTH:
-			// 1. Live heap after GC is flat (zero leak: live(60) <= live(2) + 2 MiB).
-			// 2. 1ms peak heap across UMPs 3..60 stays within the GOGC=100 envelope
-			//    (2 * live(2) + 8 MiB) with no unbounded spike.
-			const (
-				liveSlackBytes = 2 << 20
-				peakSlackBytes = 8 << 20
-			)
-			if liveAfter60 > liveAfter2+liveSlackBytes {
-				t.Fatalf("live heap grew across 60 UMPs: live(2)=%.2f MiB -> live(60)=%.2f MiB",
-					float64(liveAfter2)/(1024*1024), float64(liveAfter60)/(1024*1024))
-			}
-			limit := 2*liveAfter2 + peakSlackBytes
-			var maxAfter2 uint64
-			for k := 3; k <= numTests; k++ {
-				if peaks[k] > maxAfter2 {
-					maxAfter2 = peaks[k]
-				}
-				if peaks[k] > limit {
-					t.Fatalf("UMP %d peak heap objects = %.2f MiB exceeds 2*live(2)+8MiB (%.2f MiB)",
-						k, float64(peaks[k])/(1024*1024), float64(limit)/(1024*1024))
-				}
-			}
-			t.Logf("KEPLOY_PROVEN=%s live(2)=%.2f MiB live(60)=%.2f MiB maxPeak(3..60)=%.2f MiB (limit=%.2f MiB)",
-				proven, float64(liveAfter2)/(1024*1024), float64(liveAfter60)/(1024*1024),
-				float64(maxAfter2)/(1024*1024), float64(limit)/(1024*1024))
+		cfg := &config.Config{
+			Agent: config.Agent{Mode: models.MODE_TEST},
+			Test:  config.Test{StrictMockWindow: true},
+		}
+		realProxy := proxyPkg.New(zap.NewNop(), nil, cfg)
+		if err := realProxy.Record(context.Background(), make(chan *models.Mock, 1), models.OutgoingOptions{}); err != nil {
+			t.Fatalf("proxy.Record init: %v", err)
+		}
+		a := &Agent{
+			logger: zap.NewNop(),
+			Proxy:  realProxy,
+			config: cfg,
+		}
+		t.Cleanup(func() {
+			a.finalizeClientMocks(context.Background(), &ClientMockStorage{})
 		})
-	}
+
+		const (
+			startupCount = 150
+			rtCount      = 150
+			numTests     = 60
+		)
+		base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+		streamMocksViaPipe(t, a, startupCount+rtCount+numTests*2, 0,
+			func(i int) *models.Mock {
+				if i < startupCount {
+					return makeSyntheticStartupMongo(i, 4096, base.Add(-10*time.Minute+time.Duration(i)*time.Millisecond))
+				}
+				i -= startupCount
+				if i < rtCount {
+					return makeSyntheticMongoRT(i, 8192, base.Add(-5*time.Minute+time.Duration(i)*time.Millisecond))
+				}
+				i -= rtCount
+				return makeSyntheticPerTestMongo(i/2, i%2, base.Add(time.Duration(i/2)*10*time.Second+time.Duration(i%2)*10*time.Millisecond))
+			},
+			func(i int) *models.Mock { return nil },
+		)
+
+		if err := a.UpdateMockParams(context.Background(), models.MockFilterParams{
+			AfterTime:              models.BaseTime,
+			BeforeTime:             base.Add(2 * time.Hour),
+			FirstRecordedTestStart: base,
+			StrictMockWindow:       true,
+		}); err != nil {
+			t.Fatalf("BaseTime UMP: %v", err)
+		}
+
+		// Flush garbage from earlier tests in this binary so GOGC=100 paces
+		// against this test's own live heap rather than a prior test's peak.
+		runtime.GC()
+		runtime.GC()
+
+		var curPeak atomic.Uint64
+		updateMax := func(v uint64) {
+			for {
+				old := curPeak.Load()
+				if v <= old || curPeak.CompareAndSwap(old, v) {
+					return
+				}
+			}
+		}
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			tk := time.NewTicker(time.Millisecond)
+			defer tk.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-tk.C:
+					updateMax(readHeapObjectsBytes())
+				}
+			}
+		}()
+
+		peaks := make([]uint64, numTests+1)
+		var liveAfter2 uint64
+		for k := 1; k <= numTests; k++ {
+			curPeak.Store(readHeapObjectsBytes())
+			start := base.Add(time.Duration(k-1) * 10 * time.Second)
+			end := start.Add(5 * time.Second)
+			if err := a.UpdateMockParams(context.Background(), models.MockFilterParams{
+				AfterTime:        start,
+				BeforeTime:       end,
+				StrictMockWindow: true,
+			}); err != nil {
+				close(stop)
+				<-done
+				t.Fatalf("UMP %d: %v", k, err)
+			}
+			updateMax(readHeapObjectsBytes())
+			peaks[k] = curPeak.Load()
+			if k == 2 {
+				runtime.GC()
+				liveAfter2 = readHeapObjectsBytes()
+			}
+		}
+		close(stop)
+		<-done
+		runtime.GC()
+		liveAfter60 := readHeapObjectsBytes()
+
+		// Under GOGC=100, heap objects oscillate between 1x live and 2x live across
+		// GC cycles. Check BOTH:
+		// 1. Live heap after GC is flat (zero leak: live(60) <= live(2) + 2 MiB).
+		// 2. 1ms peak heap across UMPs 3..60 stays within the GOGC=100 envelope
+		//    (2 * live(2) + 8 MiB) with no unbounded spike.
+		const (
+			liveSlackBytes = 2 << 20
+			peakSlackBytes = 8 << 20
+		)
+		if liveAfter60 > liveAfter2+liveSlackBytes {
+			t.Fatalf("live heap grew across 60 UMPs: live(2)=%.2f MiB -> live(60)=%.2f MiB",
+				float64(liveAfter2)/(1024*1024), float64(liveAfter60)/(1024*1024))
+		}
+		limit := 2*liveAfter2 + peakSlackBytes
+		var maxAfter2 uint64
+		for k := 3; k <= numTests; k++ {
+			if peaks[k] > maxAfter2 {
+				maxAfter2 = peaks[k]
+			}
+			if peaks[k] > limit {
+				t.Fatalf("UMP %d peak heap objects = %.2f MiB exceeds 2*live(2)+8MiB (%.2f MiB)",
+					k, float64(peaks[k])/(1024*1024), float64(limit)/(1024*1024))
+			}
+		}
+		t.Logf("KEPLOY_PROVEN=%s live(2)=%.2f MiB live(60)=%.2f MiB maxPeak(3..60)=%.2f MiB (limit=%.2f MiB)",
+			proven, float64(liveAfter2)/(1024*1024), float64(liveAfter60)/(1024*1024),
+			float64(maxAfter2)/(1024*1024), float64(limit)/(1024*1024))
+	})
 }
 
 // TestPR0_DifferentialEquivalence_AllStagingTransitions is row (d) from Plan

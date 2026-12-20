@@ -226,39 +226,37 @@ func TestARowReadsItsOwnKeptAnswersWhateverTheProcesssHold(t *testing.T) {
 // share no state but the kept answers, which the agent's calls serve at once,
 // so each pool's are served in shards at once (inShards).
 func TestAnswersAreMainsAnswers(t *testing.T) {
-	{
-		proven := true
-		for _, n := range []int{100, 1_000, 10_000} {
-			t.Run(fmt.Sprintf("proven=%v/n=%d", proven, n), func(t *testing.T) {
-				h := newHTTP()
-				pool := answerPool(t, n)
-				inShards(t, len(pool), func(t *testing.T, i int) {
-					m := pool[i]
-					want, err := mainBuildMockResponseBytes(h, m)
+	proven := true
+	for _, n := range []int{100, 1_000, 10_000} {
+		t.Run(fmt.Sprintf("proven=%v/n=%d", proven, n), func(t *testing.T) {
+			h := newHTTP()
+			pool := answerPool(t, n)
+			inShards(t, len(pool), func(t *testing.T, i int) {
+				m := pool[i]
+				want, err := mainBuildMockResponseBytes(h, m)
+				if err != nil {
+					t.Fatalf("%s: main: %v", m.Name, err)
+				}
+				var kept []byte
+				for serve := range 3 {
+					got, err := h.buildMockResponseBytes(m)
 					if err != nil {
-						t.Fatalf("%s: main: %v", m.Name, err)
+						t.Fatalf("%s serve %d: %v", m.Name, serve, err)
 					}
-					var kept []byte
-					for serve := range 3 {
-						got, err := h.buildMockResponseBytes(m)
-						if err != nil {
-							t.Fatalf("%s serve %d: %v", m.Name, serve, err)
-						}
-						sameAnswer(t, fmt.Sprintf("%s serve %d", m.Name, serve), want, got)
-						if serve == 2 && len(got) <= answerKeepLimit && !bytes.Equal(got, kept) {
-							t.Fatalf("%s: third serve is not the bytes kept at the second", m.Name)
-						}
-						kept = got
+					sameAnswer(t, fmt.Sprintf("%s serve %d", m.Name, serve), want, got)
+					if serve == 2 && len(got) <= answerKeepLimit && !bytes.Equal(got, kept) {
+						t.Fatalf("%s: third serve is not the bytes kept at the second", m.Name)
 					}
-					// A copy of the pooled mock (not pooled) is built.
-					got, err := h.buildMockResponseBytes(m.ShallowCopy())
-					if err != nil {
-						t.Fatal(err)
-					}
-					sameAnswer(t, m.Name+" copy", want, got)
-				})
+					kept = got
+				}
+				// A copy of the pooled mock (not pooled) is built.
+				got, err := h.buildMockResponseBytes(m.ShallowCopy())
+				if err != nil {
+					t.Fatal(err)
+				}
+				sameAnswer(t, m.Name+" copy", want, got)
 			})
-		}
+		})
 	}
 }
 

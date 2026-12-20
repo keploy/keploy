@@ -128,57 +128,55 @@ func TestRunTestSetHoldsPruneAndMappingsOnSendAborted(t *testing.T) {
 		{"agent_reset", &pkg.SendAbortedError{Err: fmt.Errorf("agent disarm reset: %w", syscall.ECONNRESET)}},
 	}
 
-	{
-		proven := "1"
-		mode := "unset"
-		if proven == "1" {
-			mode = "1"
-		}
-		for _, sh := range shapes {
-			t.Run("proven="+mode+"/"+sh.name, func(t *testing.T) {
-				h, set, _, _ := noAnswerHoldRun(t, "yaml")
-				// Simulate a set with no existing mappings.yaml so the create-if-absent
-				// mappings.yaml write path is exercised alongside whole-set pruning.
-				h.mappings.exists = false
-				h.mappings.onDisk = nil
-				h.replayer.config.Test.PreserveFailedMocks = false
-				h.replayer.config.Test.RemoveUnusedMocks = true
-				h.replayer.instrumentation = sayingInstr{
-					prInstr: h.instr,
-					said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
-					ok:      true,
-				}
-				core, logs := observer.New(zap.InfoLevel)
-				h.replayer.logger = zap.New(core)
-				hooks := h.replayer.hookImpl.(prHooks)
-				hooks.simErr = map[string]error{"test-7": sh.err}
-				h.replayer.hookImpl = hooks
-				_ = h.run(t)
+	proven := "1"
+	mode := "unset"
+	if proven == "1" {
+		mode = "1"
+	}
+	for _, sh := range shapes {
+		t.Run("proven="+mode+"/"+sh.name, func(t *testing.T) {
+			h, set, _, _ := noAnswerHoldRun(t, "yaml")
+			// Simulate a set with no existing mappings.yaml so the create-if-absent
+			// mappings.yaml write path is exercised alongside whole-set pruning.
+			h.mappings.exists = false
+			h.mappings.onDisk = nil
+			h.replayer.config.Test.PreserveFailedMocks = false
+			h.replayer.config.Test.RemoveUnusedMocks = true
+			h.replayer.instrumentation = sayingInstr{
+				prInstr: h.instr,
+				said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
+				ok:      true,
+			}
+			core, logs := observer.New(zap.InfoLevel)
+			h.replayer.logger = zap.New(core)
+			hooks := h.replayer.hookImpl.(prHooks)
+			hooks.simErr = map[string]error{"test-7": sh.err}
+			h.replayer.hookImpl = hooks
+			_ = h.run(t)
 
-				if rep := h.report.report; rep == nil || rep.Success != 7 || rep.Failure != 1 {
-					t.Fatalf("precondition: want 7 passes and 1 send-aborted failure, got %+v", rep)
-				}
-				left := storedMockNames(t, h)
-				assert.True(t, left[set.orphan.Name],
-					"whole-set prune must be held when any test is send-aborted (orphan mock must survive)")
+			if rep := h.report.report; rep == nil || rep.Success != 7 || rep.Failure != 1 {
+				t.Fatalf("precondition: want 7 passes and 1 send-aborted failure, got %+v", rep)
+			}
+			left := storedMockNames(t, h)
+			assert.True(t, left[set.orphan.Name],
+				"whole-set prune must be held when any test is send-aborted (orphan mock must survive)")
 
-				h.mappings.mu.Lock()
-				inserts := h.mappings.inserts
-				h.mappings.mu.Unlock()
-				assert.Equal(t, 0, inserts,
-					"mappings.yaml must not be created from a run that hit a send abort")
-				if proven == "" {
-					skipEntries := logs.FilterMessageSnippet("skipping mock pruning").All()
-					if assert.NotEmpty(t, skipEntries,
-						"expected skipping mock pruning log on send-aborted run") {
-						assert.Equal(t, "send_aborted", skipEntries[0].ContextMap()["reason"],
-							"send-aborted run must refuse pruning with reason=send_aborted (not failed_unheld or app_unreachable)")
-					}
-					assert.NotEmpty(t, logs.FilterMessage("not writing mappings.yaml").All(),
-						"expected not writing mappings.yaml hold log when mappings.yaml is absent")
+			h.mappings.mu.Lock()
+			inserts := h.mappings.inserts
+			h.mappings.mu.Unlock()
+			assert.Equal(t, 0, inserts,
+				"mappings.yaml must not be created from a run that hit a send abort")
+			if proven == "" {
+				skipEntries := logs.FilterMessageSnippet("skipping mock pruning").All()
+				if assert.NotEmpty(t, skipEntries,
+					"expected skipping mock pruning log on send-aborted run") {
+					assert.Equal(t, "send_aborted", skipEntries[0].ContextMap()["reason"],
+						"send-aborted run must refuse pruning with reason=send_aborted (not failed_unheld or app_unreachable)")
 				}
-			})
-		}
+				assert.NotEmpty(t, logs.FilterMessage("not writing mappings.yaml").All(),
+					"expected not writing mappings.yaml hold log when mappings.yaml is absent")
+			}
+		})
 	}
 }
 

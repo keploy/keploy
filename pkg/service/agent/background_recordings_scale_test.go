@@ -195,236 +195,234 @@ func TestDerivedBackgroundRecordings_BoundedMemoryAndSinglePass(t *testing.T) {
 		}
 	}
 
-	{
-		proven := "1"
-		mode := "proven=unset"
-		if proven == "1" {
-			mode = "proven=1"
-		}
-		t.Run(mode, func(t *testing.T) {
-
-			disk, err := proxyPkg.NewDiskMocks(zap.NewNop())
-			if err != nil {
-				t.Fatalf("NewDiskMocks: %v", err)
-			}
-			t.Cleanup(func() { _ = disk.Close() })
-
-			base := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
-
-			// 1. Hour 0 boot call (must survive high-cardinality traffic).
-			bootInit := mkHTTP("boot-init", "/v1/sys/init", base.Add(1*time.Second), false)
-			bootInit.DeriveLifetime()
-			if err := disk.Add(bootInit); err != nil {
-				t.Fatalf("add boot-init: %v", err)
-			}
-
-			// 2. 19,999 outside-window mocks spanning Hours 0..10:
-			//    - periodic HTTP health polls (/v1/sys/health)
-			//    - periodic epoch-bearing HTTP polls (/v1/worker/poll?since=<epoch>)
-			//    - high-cardinality unique HTTP paths (/api/v1/orders/<id>)
-			//    - high-cardinality unique HTTP2 paths (/svc.Orders/Get/<id>)
-			//    - periodic Mongo background polls (findAndModify ptw_endpoints)
-			const mongoPoll = `{ SectionSingle msg: {"findAndModify":"ptw_endpoints","new":true,"query":{"dirtyAt":{"$gt":{"$numberLong":"0"}}}} }`
-			for i := 1; i < totalOutsideMocks; i++ {
-				at := base.Add(time.Duration(i+1) * time.Second)
-				var m *models.Mock
-				switch i % 5 {
-				case 0:
-					m = mkHTTP(fmt.Sprintf("health-%d", i), "/v1/sys/health", at, false)
-				case 1:
-					m = mkHTTP(fmt.Sprintf("epoch-poll-%d", i), fmt.Sprintf("/v1/worker/poll?since=%d", at.Unix()), at, false)
-				case 2:
-					m = mkHTTP(fmt.Sprintf("order-http-%d", i), fmt.Sprintf("/api/v1/orders/%d", i), at, true)
-				case 3:
-					m = mkHTTP2(fmt.Sprintf("order-h2-%d", i), fmt.Sprintf("/svc.Orders/Get/%d", i), at)
-				case 4:
-					m = mkMongo(fmt.Sprintf("mongo-poll-%d", i), mongoPoll, at)
-				}
-				m.DeriveLifetime()
-				if err := disk.Add(m); err != nil {
-					t.Fatalf("add mock %d: %v", i, err)
-				}
-			}
-
-			// 3. 11 late test windows in Hour 11, each with an in-window mock,
-			//    plus late between-test background polls of HTTP, HTTP2, Mongo.
-			hour11 := base.Add(11 * time.Hour)
-			windows := make([]models.TestWindow, 0, numLateTests)
-			inWindowNames := make(map[string]bool, numLateTests)
-			var test1MockAt, test3MockAt, test5MockAt time.Time
-			for i := 0; i < numLateTests; i++ {
-				wStart := hour11.Add(time.Duration(i*10) * time.Second)
-				wEnd := wStart.Add(4 * time.Second)
-				windows = append(windows, models.TestWindow{
-					TestCase: fmt.Sprintf("tc-%d", i+1),
-					Start:    wStart,
-					End:      wEnd,
-				})
-				name := fmt.Sprintf("in-test-%d", i+1)
-				inWindowNames[name] = true
-				at := wStart.Add(1 * time.Second)
-				switch i {
-				case 0:
-					test1MockAt = at
-				case 2:
-					test3MockAt = at
-				case 4:
-					test5MockAt = at
-				}
-				m := mkHTTP(name, fmt.Sprintf("/api/v1/test-%d", i+1), at, false)
-				m.DeriveLifetime()
-				if err := disk.Add(m); err != nil {
-					t.Fatalf("add in-test mock %d: %v", i+1, err)
-				}
-			}
-
-			lateHTTP := mkHTTP("late-http-poll", "/v1/late-poll", hour11.Add(6*time.Second), false)
-			lateHTTP2 := mkHTTP2("late-http2-poll", "/svc.Health/Check", hour11.Add(26*time.Second))
-			lateMongo := mkMongo("late-mongo-poll", mongoPoll, hour11.Add(46*time.Second))
-			for _, m := range []*models.Mock{lateHTTP, lateHTTP2, lateMongo} {
-				m.DeriveLifetime()
-				if err := disk.Add(m); err != nil {
-					t.Fatalf("add %s: %v", m.Name, err)
-				}
-			}
-			disk.Finalize()
-
-			mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
-			t.Cleanup(mm.Close)
-			// Stage an empty epoch so BackgroundRecordingsIn matches live misses.
-			mm.SetMocksWithWindow(nil, nil, models.BaseTime, hour11.Add(time.Hour))
-
-			p := &scaleBgProxy{mm: mm}
-			a := &Agent{logger: zap.NewNop(), Proxy: p}
-			a.clientMocks.Store(uint64(0), &ClientMockStorage{diskMocks: disk})
-
-			// Measure baseline live heap AFTER DiskMocks is populated.
-			runtime.GC()
-			runtime.GC()
-			var before runtime.MemStats
-			runtime.ReadMemStats(&before)
-
-			staging := models.MockFilterParams{
-				AfterTime:                   models.BaseTime,
-				BeforeTime:                  hour11.Add(time.Hour),
-				FirstRecordedTestStart:      windows[0].Start,
-				RecordedWindows:             windows,
-				DeriveBackgroundFromWindows: true,
-			}
-			if err := a.UpdateMockParams(context.Background(), staging); err != nil {
-				t.Fatalf("UpdateMockParams staging: %v", err)
-			}
-
-			runtime.GC()
-			runtime.GC()
-			var after runtime.MemStats
-			runtime.ReadMemStats(&after)
-			runtime.KeepAlive(mm)
-			runtime.KeepAlive(disk)
-
-			liveDelta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
-			httpRecs := mm.BackgroundRecordings(models.HTTP)
-			h2Recs := mm.BackgroundRecordings(models.HTTP2)
-			mongoRecs := mm.BackgroundRecordings(models.Mongo)
-			totalRetained := len(httpRecs) + len(h2Recs) + len(mongoRecs)
-			reads := disk.RecordedReads()
-
-			t.Logf("[%s] diskLen=%d recordedReads=%d retainedTotal=%d (http=%d http2=%d mongo=%d) beforeHeap=%d afterHeap=%d liveHeapDelta=%d (%.2f MiB)",
-				mode, disk.Len(), reads, totalRetained, len(httpRecs), len(h2Recs), len(mongoRecs),
-				before.HeapAlloc, after.HeapAlloc, liveDelta, float64(liveDelta)/(1<<20))
-
-			// 1. Single-pass invariant: must NOT double-scan DiskMocks.
-			if reads > int64(disk.Len()) {
-				t.Errorf("DiskMocks was scanned more than once: recordedReads=%d > diskLen=%d", reads, disk.Len())
-			}
-
-			// 2. Hard entry ceiling invariant: must NOT retain all 20k outside-window mocks.
-			if totalRetained > maxRetainedRecs {
-				t.Errorf("MockManager.background retained %d recordings across kinds; ceiling is %d", totalRetained, maxRetainedRecs)
-			}
-
-			// 3. Hard live-heap delta ceiling invariant.
-			if liveDelta > maxLiveHeapDelta {
-				t.Errorf("live heap grew by %d bytes (%.2f MiB); ceiling is %d bytes (%.2f MiB)",
-					liveDelta, float64(liveDelta)/(1<<20), maxLiveHeapDelta, float64(maxLiveHeapDelta)/(1<<20))
-			}
-
-			// 4. Semantic invariants:
-			//    - In-window mocks must NEVER appear in BackgroundRecordings.
-			//    - Hour-0 boot call, periodic health poll, epoch-tracked poll (>= MinEpochReads
-			//      distinct timestamps with non-zero From), and Hour-11 between-test polls
-			//      must all be present with exact From spans.
-			byName := make(map[string]models.BackgroundRecording, totalRetained)
-			var epochPollWithFrom int
-			epochSeen := make(map[int64]bool)
-			for _, list := range [][]models.BackgroundRecording{httpRecs, h2Recs, mongoRecs} {
-				for _, r := range list {
-					if r.Mock == nil {
-						t.Fatalf("nil mock in BackgroundRecordings")
-					}
-					if inWindowNames[r.Mock.Name] {
-						t.Errorf("in-window test mock %q leaked into BackgroundRecordings", r.Mock.Name)
-					}
-					byName[r.Mock.Name] = r
-					if strings.HasPrefix(r.Mock.Name, "epoch-poll-") && !r.From.IsZero() {
-						if !epochSeen[r.Mock.Spec.ReqTimestampMock.Unix()] {
-							epochSeen[r.Mock.Spec.ReqTimestampMock.Unix()] = true
-							epochPollWithFrom++
-						}
-					}
-				}
-			}
-
-			if _, ok := byName["boot-init"]; !ok {
-				t.Errorf("Hour-0 boot recording boot-init was evicted from BackgroundRecordings")
-			}
-			if epochPollWithFrom < learn.MinEpochReads {
-				t.Errorf("epoch-poll retained %d distinct-second samples with non-zero From; need >= %d for learn.EpochTrack",
-					epochPollWithFrom, learn.MinEpochReads)
-			}
-			for _, want := range []struct {
-				name string
-				from time.Time
-			}{
-				{"late-http-poll", test1MockAt},
-				{"late-http2-poll", test3MockAt},
-				{"late-mongo-poll", test5MockAt},
-			} {
-				r, ok := byName[want.name]
-				if !ok {
-					t.Errorf("late between-test background poll %q missing from BackgroundRecordings", want.name)
-					continue
-				}
-				if !r.From.Equal(want.from) {
-					t.Errorf("%q From = %v; want %v", want.name, r.From, want.from)
-				}
-			}
-
-			// 5. End-to-end HTTP background miss matching against the bounded MockManager.
-			for _, bgPath := range []string{"/v1/sys/init", "/v1/sys/health", "/v1/late-poll"} {
-				rep := probeHTTPMiss(t, mm, host, bgPath)
-				if !rep.Background || rep.CountsAgainstTest() {
-					t.Errorf("live miss for background path %s got Background=%v CountsAgainstTest=%v; want true/false",
-						bgPath, rep.Background, rep.CountsAgainstTest())
-				}
-			}
-			ownRep := probeHTTPMiss(t, mm, host, "/api/v1/test-1")
-			if ownRep.Background || !ownRep.CountsAgainstTest() {
-				t.Errorf("live miss for in-window test path /api/v1/test-1 got Background=%v CountsAgainstTest=%v; want false/true",
-					ownRep.Background, ownRep.CountsAgainstTest())
-			}
-
-			// 6. Live epoch-bearing background poll miss must still be recognized
-			//    via learn.EpochTrack from the bounded per-shape representatives.
-			liveNow := hour11.Add(2 * time.Hour)
-			clockCtx := scaleClockCtx(proven == "1", time.Now().Add(-5*time.Second), liveNow)
-			epochRep := probeHTTPMissWithCtx(t, clockCtx, mm, host, fmt.Sprintf("/v1/worker/poll?since=%d", liveNow.Unix()))
-			if !epochRep.Background || epochRep.CountsAgainstTest() {
-				t.Errorf("live epoch-bearing background poll miss got Background=%v CountsAgainstTest=%v; want true/false",
-					epochRep.Background, epochRep.CountsAgainstTest())
-			}
-		})
+	proven := "1"
+	mode := "proven=unset"
+	if proven == "1" {
+		mode = "proven=1"
 	}
+	t.Run(mode, func(t *testing.T) {
+
+		disk, err := proxyPkg.NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewDiskMocks: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+
+		base := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
+
+		// 1. Hour 0 boot call (must survive high-cardinality traffic).
+		bootInit := mkHTTP("boot-init", "/v1/sys/init", base.Add(1*time.Second), false)
+		bootInit.DeriveLifetime()
+		if err := disk.Add(bootInit); err != nil {
+			t.Fatalf("add boot-init: %v", err)
+		}
+
+		// 2. 19,999 outside-window mocks spanning Hours 0..10:
+		//    - periodic HTTP health polls (/v1/sys/health)
+		//    - periodic epoch-bearing HTTP polls (/v1/worker/poll?since=<epoch>)
+		//    - high-cardinality unique HTTP paths (/api/v1/orders/<id>)
+		//    - high-cardinality unique HTTP2 paths (/svc.Orders/Get/<id>)
+		//    - periodic Mongo background polls (findAndModify ptw_endpoints)
+		const mongoPoll = `{ SectionSingle msg: {"findAndModify":"ptw_endpoints","new":true,"query":{"dirtyAt":{"$gt":{"$numberLong":"0"}}}} }`
+		for i := 1; i < totalOutsideMocks; i++ {
+			at := base.Add(time.Duration(i+1) * time.Second)
+			var m *models.Mock
+			switch i % 5 {
+			case 0:
+				m = mkHTTP(fmt.Sprintf("health-%d", i), "/v1/sys/health", at, false)
+			case 1:
+				m = mkHTTP(fmt.Sprintf("epoch-poll-%d", i), fmt.Sprintf("/v1/worker/poll?since=%d", at.Unix()), at, false)
+			case 2:
+				m = mkHTTP(fmt.Sprintf("order-http-%d", i), fmt.Sprintf("/api/v1/orders/%d", i), at, true)
+			case 3:
+				m = mkHTTP2(fmt.Sprintf("order-h2-%d", i), fmt.Sprintf("/svc.Orders/Get/%d", i), at)
+			case 4:
+				m = mkMongo(fmt.Sprintf("mongo-poll-%d", i), mongoPoll, at)
+			}
+			m.DeriveLifetime()
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("add mock %d: %v", i, err)
+			}
+		}
+
+		// 3. 11 late test windows in Hour 11, each with an in-window mock,
+		//    plus late between-test background polls of HTTP, HTTP2, Mongo.
+		hour11 := base.Add(11 * time.Hour)
+		windows := make([]models.TestWindow, 0, numLateTests)
+		inWindowNames := make(map[string]bool, numLateTests)
+		var test1MockAt, test3MockAt, test5MockAt time.Time
+		for i := 0; i < numLateTests; i++ {
+			wStart := hour11.Add(time.Duration(i*10) * time.Second)
+			wEnd := wStart.Add(4 * time.Second)
+			windows = append(windows, models.TestWindow{
+				TestCase: fmt.Sprintf("tc-%d", i+1),
+				Start:    wStart,
+				End:      wEnd,
+			})
+			name := fmt.Sprintf("in-test-%d", i+1)
+			inWindowNames[name] = true
+			at := wStart.Add(1 * time.Second)
+			switch i {
+			case 0:
+				test1MockAt = at
+			case 2:
+				test3MockAt = at
+			case 4:
+				test5MockAt = at
+			}
+			m := mkHTTP(name, fmt.Sprintf("/api/v1/test-%d", i+1), at, false)
+			m.DeriveLifetime()
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("add in-test mock %d: %v", i+1, err)
+			}
+		}
+
+		lateHTTP := mkHTTP("late-http-poll", "/v1/late-poll", hour11.Add(6*time.Second), false)
+		lateHTTP2 := mkHTTP2("late-http2-poll", "/svc.Health/Check", hour11.Add(26*time.Second))
+		lateMongo := mkMongo("late-mongo-poll", mongoPoll, hour11.Add(46*time.Second))
+		for _, m := range []*models.Mock{lateHTTP, lateHTTP2, lateMongo} {
+			m.DeriveLifetime()
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("add %s: %v", m.Name, err)
+			}
+		}
+		disk.Finalize()
+
+		mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		// Stage an empty epoch so BackgroundRecordingsIn matches live misses.
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, hour11.Add(time.Hour))
+
+		p := &scaleBgProxy{mm: mm}
+		a := &Agent{logger: zap.NewNop(), Proxy: p}
+		a.clientMocks.Store(uint64(0), &ClientMockStorage{diskMocks: disk})
+
+		// Measure baseline live heap AFTER DiskMocks is populated.
+		runtime.GC()
+		runtime.GC()
+		var before runtime.MemStats
+		runtime.ReadMemStats(&before)
+
+		staging := models.MockFilterParams{
+			AfterTime:                   models.BaseTime,
+			BeforeTime:                  hour11.Add(time.Hour),
+			FirstRecordedTestStart:      windows[0].Start,
+			RecordedWindows:             windows,
+			DeriveBackgroundFromWindows: true,
+		}
+		if err := a.UpdateMockParams(context.Background(), staging); err != nil {
+			t.Fatalf("UpdateMockParams staging: %v", err)
+		}
+
+		runtime.GC()
+		runtime.GC()
+		var after runtime.MemStats
+		runtime.ReadMemStats(&after)
+		runtime.KeepAlive(mm)
+		runtime.KeepAlive(disk)
+
+		liveDelta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+		httpRecs := mm.BackgroundRecordings(models.HTTP)
+		h2Recs := mm.BackgroundRecordings(models.HTTP2)
+		mongoRecs := mm.BackgroundRecordings(models.Mongo)
+		totalRetained := len(httpRecs) + len(h2Recs) + len(mongoRecs)
+		reads := disk.RecordedReads()
+
+		t.Logf("[%s] diskLen=%d recordedReads=%d retainedTotal=%d (http=%d http2=%d mongo=%d) beforeHeap=%d afterHeap=%d liveHeapDelta=%d (%.2f MiB)",
+			mode, disk.Len(), reads, totalRetained, len(httpRecs), len(h2Recs), len(mongoRecs),
+			before.HeapAlloc, after.HeapAlloc, liveDelta, float64(liveDelta)/(1<<20))
+
+		// 1. Single-pass invariant: must NOT double-scan DiskMocks.
+		if reads > int64(disk.Len()) {
+			t.Errorf("DiskMocks was scanned more than once: recordedReads=%d > diskLen=%d", reads, disk.Len())
+		}
+
+		// 2. Hard entry ceiling invariant: must NOT retain all 20k outside-window mocks.
+		if totalRetained > maxRetainedRecs {
+			t.Errorf("MockManager.background retained %d recordings across kinds; ceiling is %d", totalRetained, maxRetainedRecs)
+		}
+
+		// 3. Hard live-heap delta ceiling invariant.
+		if liveDelta > maxLiveHeapDelta {
+			t.Errorf("live heap grew by %d bytes (%.2f MiB); ceiling is %d bytes (%.2f MiB)",
+				liveDelta, float64(liveDelta)/(1<<20), maxLiveHeapDelta, float64(maxLiveHeapDelta)/(1<<20))
+		}
+
+		// 4. Semantic invariants:
+		//    - In-window mocks must NEVER appear in BackgroundRecordings.
+		//    - Hour-0 boot call, periodic health poll, epoch-tracked poll (>= MinEpochReads
+		//      distinct timestamps with non-zero From), and Hour-11 between-test polls
+		//      must all be present with exact From spans.
+		byName := make(map[string]models.BackgroundRecording, totalRetained)
+		var epochPollWithFrom int
+		epochSeen := make(map[int64]bool)
+		for _, list := range [][]models.BackgroundRecording{httpRecs, h2Recs, mongoRecs} {
+			for _, r := range list {
+				if r.Mock == nil {
+					t.Fatalf("nil mock in BackgroundRecordings")
+				}
+				if inWindowNames[r.Mock.Name] {
+					t.Errorf("in-window test mock %q leaked into BackgroundRecordings", r.Mock.Name)
+				}
+				byName[r.Mock.Name] = r
+				if strings.HasPrefix(r.Mock.Name, "epoch-poll-") && !r.From.IsZero() {
+					if !epochSeen[r.Mock.Spec.ReqTimestampMock.Unix()] {
+						epochSeen[r.Mock.Spec.ReqTimestampMock.Unix()] = true
+						epochPollWithFrom++
+					}
+				}
+			}
+		}
+
+		if _, ok := byName["boot-init"]; !ok {
+			t.Errorf("Hour-0 boot recording boot-init was evicted from BackgroundRecordings")
+		}
+		if epochPollWithFrom < learn.MinEpochReads {
+			t.Errorf("epoch-poll retained %d distinct-second samples with non-zero From; need >= %d for learn.EpochTrack",
+				epochPollWithFrom, learn.MinEpochReads)
+		}
+		for _, want := range []struct {
+			name string
+			from time.Time
+		}{
+			{"late-http-poll", test1MockAt},
+			{"late-http2-poll", test3MockAt},
+			{"late-mongo-poll", test5MockAt},
+		} {
+			r, ok := byName[want.name]
+			if !ok {
+				t.Errorf("late between-test background poll %q missing from BackgroundRecordings", want.name)
+				continue
+			}
+			if !r.From.Equal(want.from) {
+				t.Errorf("%q From = %v; want %v", want.name, r.From, want.from)
+			}
+		}
+
+		// 5. End-to-end HTTP background miss matching against the bounded MockManager.
+		for _, bgPath := range []string{"/v1/sys/init", "/v1/sys/health", "/v1/late-poll"} {
+			rep := probeHTTPMiss(t, mm, host, bgPath)
+			if !rep.Background || rep.CountsAgainstTest() {
+				t.Errorf("live miss for background path %s got Background=%v CountsAgainstTest=%v; want true/false",
+					bgPath, rep.Background, rep.CountsAgainstTest())
+			}
+		}
+		ownRep := probeHTTPMiss(t, mm, host, "/api/v1/test-1")
+		if ownRep.Background || !ownRep.CountsAgainstTest() {
+			t.Errorf("live miss for in-window test path /api/v1/test-1 got Background=%v CountsAgainstTest=%v; want false/true",
+				ownRep.Background, ownRep.CountsAgainstTest())
+		}
+
+		// 6. Live epoch-bearing background poll miss must still be recognized
+		//    via learn.EpochTrack from the bounded per-shape representatives.
+		liveNow := hour11.Add(2 * time.Hour)
+		clockCtx := scaleClockCtx(proven == "1", time.Now().Add(-5*time.Second), liveNow)
+		epochRep := probeHTTPMissWithCtx(t, clockCtx, mm, host, fmt.Sprintf("/v1/worker/poll?since=%d", liveNow.Unix()))
+		if !epochRep.Background || epochRep.CountsAgainstTest() {
+			t.Errorf("live epoch-bearing background poll miss got Background=%v CountsAgainstTest=%v; want true/false",
+				epochRep.Background, epochRep.CountsAgainstTest())
+		}
+	})
 }
 
 func TestDerivedBgCollector_ByteCeilingPerShapeAndNoResidentMutation(t *testing.T) {

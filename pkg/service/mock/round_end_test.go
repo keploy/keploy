@@ -1047,16 +1047,14 @@ func (d *deadlineInstr) GetScopeWindows(ctx context.Context) ([]models.ScopeWind
 // it). A record's, with the switch off, is a best-effort epilogue read and
 // keeps its bound (agentEpilogueTimeout).
 func TestAReplaysWindowsReadHasNoDeadline(t *testing.T) {
-	{
-		on := true
-		t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-			inst := &deadlineInstr{}
-			m := &mockService{logger: zap.NewNop(), instrumentation: inst, config: &config.Config{}}
-			_, err := m.replayWindows(context.Background())
-			require.NoError(t, err)
-			require.Equal(t, map[string]bool{"windows": false}, inst.deadlines, "the replay's read had a deadline")
-		})
-	}
+	on := true
+	t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
+		inst := &deadlineInstr{}
+		m := &mockService{logger: zap.NewNop(), instrumentation: inst, config: &config.Config{}}
+		_, err := m.replayWindows(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, map[string]bool{"windows": false}, inst.deadlines, "the replay's read had a deadline")
+	})
 }
 
 // Under the proven switch replay's epilogue reads -- what the agent served
@@ -1064,16 +1062,14 @@ func TestAReplaysWindowsReadHasNoDeadline(t *testing.T) {
 // 15): the agent's answer, the connection's close or the run's context ends
 // each. With the switch off they keep their bound (agentEpilogueTimeout).
 func TestReplayEpilogueReadsHaveNoDeadlineUnderTheSwitch(t *testing.T) {
-	{
-		on := true
-		t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-			inst := &deadlineInstr{}
-			m := &mockService{logger: zap.NewNop(), instrumentation: inst, config: &config.Config{}}
-			m.reportOutcome(context.Background(), 0, replayDetail{}, func() bool { return false })
-			_ = m.persistCaptured(context.Background(), "set")
-			require.Equal(t, map[string]bool{"consumed": !on, "misses": !on, "captured": !on}, inst.deadlines)
-		})
-	}
+	on := true
+	t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
+		inst := &deadlineInstr{}
+		m := &mockService{logger: zap.NewNop(), instrumentation: inst, config: &config.Config{}}
+		m.reportOutcome(context.Background(), 0, replayDetail{}, func() bool { return false })
+		_ = m.persistCaptured(context.Background(), "set")
+		require.Equal(t, map[string]bool{"consumed": !on, "misses": !on, "captured": !on}, inst.deadlines)
+	})
 }
 
 // slowOutcome answers what the agent served only once released: an agent

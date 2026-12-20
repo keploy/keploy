@@ -44,46 +44,44 @@ func TestRunTestSet_ASetWhoseEveryTestIsIgnoredIsIgnored(t *testing.T) {
 			h.replayer.hookImpl = verdictHooks{prHooks: prHooks{wrongBody: map[string]bool{"test-1": true}}, set: everyRow(models.TestStatusIgnored)}
 		}, models.TestSetStatusFailed},
 	} {
-		{
-			on := true
-			t.Run(tc.name+"/"+switchName(on), func(t *testing.T) {
-				setSwitch(t, on)
-				h := newPartialRunHarness(t, 2, 0)
-				tc.prep(h)
-				core, logs := observer.New(zapcore.WarnLevel)
-				h.replayer.logger = zap.New(core)
+		on := true
+		t.Run(tc.name+"/"+switchName(on), func(t *testing.T) {
+			setSwitch(t, on)
+			h := newPartialRunHarness(t, 2, 0)
+			tc.prep(h)
+			core, logs := observer.New(zapcore.WarnLevel)
+			h.replayer.logger = zap.New(core)
 
-				status := h.run(t)
-				rep := h.report.report
-				said := logs.FilterMessageSnippet("nothing in the test-set was verified").All()
-				if !on {
-					if status != tc.off || rep.Status != string(tc.off) || len(said) != 0 {
-						t.Fatalf("switch off: set %s, report %s, said %d; want %s as today, and nothing said", status, rep.Status, len(said), tc.off)
-					}
-					return
+			status := h.run(t)
+			rep := h.report.report
+			said := logs.FilterMessageSnippet("nothing in the test-set was verified").All()
+			if !on {
+				if status != tc.off || rep.Status != string(tc.off) || len(said) != 0 {
+					t.Fatalf("switch off: set %s, report %s, said %d; want %s as today, and nothing said", status, rep.Status, len(said), tc.off)
 				}
-				if status != models.TestSetStatusIgnored || rep.Status != string(models.TestSetStatusIgnored) {
-					t.Fatalf("set %s, report %s; want IGNORED: no test of it was verified, so it did not pass", status, rep.Status)
-				}
-				if rep.Success != 0 || rep.Failure != 0 || rep.Obsolete != 0 || rep.Ignored != 2 || rep.Total != 2 {
-					t.Fatalf("report total %d, passed %d, failed %d, obsolete %d, ignored %d; want 2 ignored of 2", rep.Total, rep.Success, rep.Failure, rep.Obsolete, rep.Ignored)
-				}
-				if len(rep.Tests) != 2 || rep.Tests[0].Status != models.TestStatusIgnored || rep.Tests[1].Status != models.TestStatusIgnored {
-					t.Fatalf("rows %+v; want both IGNORED", rep.Tests)
-				}
-				if rep.FailureReason != "" {
-					t.Fatalf("failure reason %q; an IGNORED set has none, as a set skipped whole has none", rep.FailureReason)
-				}
-				// The run's summary shows it as it shows a set skipped whole.
-				v := h.replayer.completeTestReport["test-set-0"]
-				if !v.status || v.ignored != 2 || v.passed != 0 || v.failed != 0 {
-					t.Fatalf("run summary row %+v; want it shown as a set skipped whole is (status true, 2 ignored)", v)
-				}
-				if len(said) != 1 || said[0].ContextMap()["test-set"] != "test-set-0" {
-					t.Fatalf("said %+v; want one warning naming the set", said)
-				}
-			})
-		}
+				return
+			}
+			if status != models.TestSetStatusIgnored || rep.Status != string(models.TestSetStatusIgnored) {
+				t.Fatalf("set %s, report %s; want IGNORED: no test of it was verified, so it did not pass", status, rep.Status)
+			}
+			if rep.Success != 0 || rep.Failure != 0 || rep.Obsolete != 0 || rep.Ignored != 2 || rep.Total != 2 {
+				t.Fatalf("report total %d, passed %d, failed %d, obsolete %d, ignored %d; want 2 ignored of 2", rep.Total, rep.Success, rep.Failure, rep.Obsolete, rep.Ignored)
+			}
+			if len(rep.Tests) != 2 || rep.Tests[0].Status != models.TestStatusIgnored || rep.Tests[1].Status != models.TestStatusIgnored {
+				t.Fatalf("rows %+v; want both IGNORED", rep.Tests)
+			}
+			if rep.FailureReason != "" {
+				t.Fatalf("failure reason %q; an IGNORED set has none, as a set skipped whole has none", rep.FailureReason)
+			}
+			// The run's summary shows it as it shows a set skipped whole.
+			v := h.replayer.completeTestReport["test-set-0"]
+			if !v.status || v.ignored != 2 || v.passed != 0 || v.failed != 0 {
+				t.Fatalf("run summary row %+v; want it shown as a set skipped whole is (status true, 2 ignored)", v)
+			}
+			if len(said) != 1 || said[0].ContextMap()["test-set"] != "test-set-0" {
+				t.Fatalf("said %+v; want one warning naming the set", said)
+			}
+		})
 	}
 }
 
@@ -207,13 +205,11 @@ func TestEveryTestIgnored(t *testing.T) {
 		{models.TestSetStatusInternalErr, 0, 0, 0, 2, false},
 		{models.TestSetStatusUserAbort, 0, 0, 0, 2, false},
 	} {
-		{
-			on := true
-			setSwitch(t, on)
-			want := tc.want && on
-			if got := everyTestIgnored(tc.status, tc.passed, tc.failed, tc.obsolete, tc.ignored); got != want {
-				t.Errorf("%s: everyTestIgnored(%s, %d, %d, %d, %d) = %v, want %v", switchName(on), tc.status, tc.passed, tc.failed, tc.obsolete, tc.ignored, got, want)
-			}
+		on := true
+		setSwitch(t, on)
+		want := tc.want && on
+		if got := everyTestIgnored(tc.status, tc.passed, tc.failed, tc.obsolete, tc.ignored); got != want {
+			t.Errorf("%s: everyTestIgnored(%s, %d, %d, %d, %d) = %v, want %v", switchName(on), tc.status, tc.passed, tc.failed, tc.obsolete, tc.ignored, got, want)
 		}
 	}
 }

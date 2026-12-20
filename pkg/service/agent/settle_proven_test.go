@@ -545,12 +545,10 @@ func TestChargeDropsChargesWhatCanLoseAConnection(t *testing.T) {
 // With the proven switch off the watchdog counts as it always did: every
 // accept and application connection is the wait's progress.
 func TestTheSettleWatchdogIsNotFedByConnectionsOpenedAfterTheEndBegan(t *testing.T) {
-	{
-		proven := true
-		t.Run(map[bool]string{true: "switch on", false: "switch off"}[proven], func(t *testing.T) {
-			testSettleWatchdogNotFed(t, proven)
-		})
-	}
+	proven := true
+	t.Run(map[bool]string{true: "switch on", false: "switch off"}[proven], func(t *testing.T) {
+		testSettleWatchdogNotFed(t, proven)
+	})
 }
 
 func testSettleWatchdogNotFed(t *testing.T, proven bool) {

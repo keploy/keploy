@@ -17,17 +17,15 @@ import (
 // eachSwitch runs f with the proven switch off and on: the generic parser
 // reads its connection the same way under both.
 func eachSwitch(t *testing.T, f func(t *testing.T)) {
-	{
-		on := "1"
-		name := "switch off"
-		if on != "" {
-			name = "switch on"
-		}
-		t.Run(name, func(t *testing.T) {
-			_ = on
-			f(t)
-		})
+	on := "1"
+	name := "switch off"
+	if on != "" {
+		name = "switch on"
 	}
+	t.Run(name, func(t *testing.T) {
+		_ = on
+		f(t)
+	})
 }
 
 // eofStore answers a request with its recorded response, from the generic

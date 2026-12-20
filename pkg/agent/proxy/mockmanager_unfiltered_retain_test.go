@@ -475,103 +475,101 @@ func TestMockManager_DNSUpdatePreservesUnfilteredRetentionAndRollsBack(t *testin
 // per-test SetMocksWithWindow stagings swap startup and unfiltered trees
 // atomically under treesMu so concurrent readers never observe empty tiers.
 func TestMockManager_PerTestRestageNeverShowsEmptyTiers(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			mm := NewMockManager(nil, nil, zap.NewNop())
-			defer mm.Close()
+	proven := "1"
+	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
 
-			base := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
-			makeSess := func(i int) *models.Mock {
-				ts := base.Add(-time.Hour + time.Duration(i)*time.Millisecond)
-				return &models.Mock{
-					Version: models.GetVersion(),
-					Name:    fmt.Sprintf("sess-%d", i),
-					Kind:    models.HTTP,
-					Spec: models.MockSpec{
-						Metadata:         map[string]string{"type": "config"},
-						HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://cfg.internal/v1/k%d", i)},
-						HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
-						ReqTimestampMock: ts,
-						ResTimestampMock: ts.Add(time.Millisecond),
-					},
-					TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession, LifetimeDerived: true},
-				}
+		base := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
+		makeSess := func(i int) *models.Mock {
+			ts := base.Add(-time.Hour + time.Duration(i)*time.Millisecond)
+			return &models.Mock{
+				Version: models.GetVersion(),
+				Name:    fmt.Sprintf("sess-%d", i),
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "config"},
+					HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://cfg.internal/v1/k%d", i)},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession, LifetimeDerived: true},
 			}
-			makeBoot := func(i int, at time.Time) *models.Mock {
-				return &models.Mock{
-					Version: models.GetVersion(),
-					Name:    fmt.Sprintf("boot-%d", i),
-					Kind:    models.HTTP,
-					Spec: models.MockSpec{
-						Metadata:         map[string]string{"type": "mocks"},
-						HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://boot.internal/v1/b%d", i)},
-						HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"boot":true}`},
-						ReqTimestampMock: at,
-						ResTimestampMock: at.Add(time.Millisecond),
-					},
-					TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true, IsFiltered: true},
-				}
+		}
+		makeBoot := func(i int, at time.Time) *models.Mock {
+			return &models.Mock{
+				Version: models.GetVersion(),
+				Name:    fmt.Sprintf("boot-%d", i),
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks"},
+					HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://boot.internal/v1/b%d", i)},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"boot":true}`},
+					ReqTimestampMock: at,
+					ResTimestampMock: at.Add(time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true, IsFiltered: true},
 			}
+		}
 
-			unf := make([]*models.Mock, 0, 3000)
-			for i := 0; i < 3000; i++ {
-				unf = append(unf, makeSess(i))
-			}
-			boot := make([]*models.Mock, 0, 500)
-			for i := 0; i < 500; i++ {
-				boot = append(boot, makeBoot(i, base.Add(-30*time.Minute+time.Duration(i)*time.Millisecond)))
-			}
+		unf := make([]*models.Mock, 0, 3000)
+		for i := 0; i < 3000; i++ {
+			unf = append(unf, makeSess(i))
+		}
+		boot := make([]*models.Mock, 0, 500)
+		for i := 0; i < 500; i++ {
+			boot = append(boot, makeBoot(i, base.Add(-30*time.Minute+time.Duration(i)*time.Millisecond)))
+		}
 
-			mm.SetMocksWithWindow(boot, unf, models.BaseTime, base.Add(time.Hour))
-			mm.SetMocksWithWindow(boot, unf, base, base.Add(5*time.Second))
-			u0, _ := mm.GetUnFilteredMocks()
-			s0, _ := mm.GetStartupMocks()
-			if len(u0) != 3000 || len(s0) != 500 {
-				t.Fatalf("baseline tiers = (unfiltered=%d, startup=%d), want (3000, 500)", len(u0), len(s0))
-			}
+		mm.SetMocksWithWindow(boot, unf, models.BaseTime, base.Add(time.Hour))
+		mm.SetMocksWithWindow(boot, unf, base, base.Add(5*time.Second))
+		u0, _ := mm.GetUnFilteredMocks()
+		s0, _ := mm.GetStartupMocks()
+		if len(u0) != 3000 || len(s0) != 500 {
+			t.Fatalf("baseline tiers = (unfiltered=%d, startup=%d), want (3000, 500)", len(u0), len(s0))
+		}
 
-			var stop atomic.Bool
-			var reads, unfEmpty, stEmpty atomic.Int64
-			var wg sync.WaitGroup
-			for r := 0; r < 4; r++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for !stop.Load() {
-						u, _ := mm.GetUnFilteredMocks()
-						s, _ := mm.GetStartupMocks()
-						reads.Add(1)
-						if len(u) == 0 {
-							unfEmpty.Add(1)
-						}
-						if len(s) == 0 {
-							stEmpty.Add(1)
-						}
+		var stop atomic.Bool
+		var reads, unfEmpty, stEmpty atomic.Int64
+		var wg sync.WaitGroup
+		for r := 0; r < 4; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !stop.Load() {
+					u, _ := mm.GetUnFilteredMocks()
+					s, _ := mm.GetStartupMocks()
+					reads.Add(1)
+					if len(u) == 0 {
+						unfEmpty.Add(1)
 					}
-				}()
-			}
+					if len(s) == 0 {
+						stEmpty.Add(1)
+					}
+				}
+			}()
+		}
 
-			var total time.Duration
-			const n = 60
-			for i := 1; i <= n; i++ {
-				start := base.Add(time.Duration(i) * 10 * time.Second)
-				pt := makeBoot(100000+i, start.Add(time.Second))
-				t0 := time.Now()
-				mm.SetMocksWithWindow(append(append([]*models.Mock{}, boot...), pt), unf, start, start.Add(5*time.Second))
-				total += time.Since(t0)
-			}
-			stop.Store(true)
-			wg.Wait()
+		var total time.Duration
+		const n = 60
+		for i := 1; i <= n; i++ {
+			start := base.Add(time.Duration(i) * 10 * time.Second)
+			pt := makeBoot(100000+i, start.Add(time.Second))
+			t0 := time.Now()
+			mm.SetMocksWithWindow(append(append([]*models.Mock{}, boot...), pt), unf, start, start.Add(5*time.Second))
+			total += time.Since(t0)
+		}
+		stop.Store(true)
+		wg.Wait()
 
-			t.Logf("KEPLOY_PROVEN=%q reads=%d unfilteredEmpty=%d startupEmpty=%d meanStaging=%v",
-				proven, reads.Load(), unfEmpty.Load(), stEmpty.Load(), total/n)
-			if unfEmpty.Load() > 0 || stEmpty.Load() > 0 {
-				t.Fatalf("concurrent reader observed empty tier during per-test restaging: unfiltered=%d startup=%d of %d reads",
-					unfEmpty.Load(), stEmpty.Load(), reads.Load())
-			}
-		})
-	}
+		t.Logf("KEPLOY_PROVEN=%q reads=%d unfilteredEmpty=%d startupEmpty=%d meanStaging=%v",
+			proven, reads.Load(), unfEmpty.Load(), stEmpty.Load(), total/n)
+		if unfEmpty.Load() > 0 || stEmpty.Load() > 0 {
+			t.Fatalf("concurrent reader observed empty tier during per-test restaging: unfiltered=%d startup=%d of %d reads",
+				unfEmpty.Load(), stEmpty.Load(), reads.Load())
+		}
+	})
 }
 
 // TestMockManager_SingleConsumeStartupStaysConsumedAcrossRetainedTests proves

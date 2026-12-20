@@ -28,79 +28,77 @@ func TestMockMissDedupAndWindowLevelInBothModes(t *testing.T) {
 	miss := fmt.Errorf("decode: %w", models.ErrNoMockMatched)
 	parserErr := errors.New("parser broke")
 
-	{
-		proven := "1"
-		t.Run("proven="+proven, func(t *testing.T) {
-			core, logs := observer.New(zapcore.DebugLevel)
-			logger := zap.New(core)
-			mm := NewMockManager(nil, nil, logger)
-			defer mm.Close()
-			p := &Proxy{logger: logger, mockManager: mm, errChannel: make(chan error, 8)}
+	proven := "1"
+	t.Run("proven="+proven, func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		logger := zap.New(core)
+		mm := NewMockManager(nil, nil, logger)
+		defer mm.Close()
+		p := &Proxy{logger: logger, mockManager: mm, errChannel: make(chan error, 8)}
 
-			// Outside any open test window: mockFailedFrom must not emit Error
-			// and mismatchLog must emit Debug (not Warn).
-			got := p.mockFailedFrom(context.Background(), logger, miss, 0, 0, nil)
-			if _, ok := got.(reportedMiss); !ok {
-				t.Fatalf("mockFailedFrom(miss) returned %T, want reportedMiss", got)
-			}
-			if errs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errs) != 0 {
-				t.Errorf("expected 0 Error lines for mock miss, got %d: %v", len(errs), errs)
-			}
-			if warns := logs.FilterLevelExact(zapcore.WarnLevel).All(); len(warns) != 0 {
-				t.Errorf("expected 0 Warn lines for miss outside open test window, got %d: %v", len(warns), warns)
-			}
+		// Outside any open test window: mockFailedFrom must not emit Error
+		// and mismatchLog must emit Debug (not Warn).
+		got := p.mockFailedFrom(context.Background(), logger, miss, 0, 0, nil)
+		if _, ok := got.(reportedMiss); !ok {
+			t.Fatalf("mockFailedFrom(miss) returned %T, want reportedMiss", got)
+		}
+		if errs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errs) != 0 {
+			t.Errorf("expected 0 Error lines for mock miss, got %d: %v", len(errs), errs)
+		}
+		if warns := logs.FilterLevelExact(zapcore.WarnLevel).All(); len(warns) != 0 {
+			t.Errorf("expected 0 Warn lines for miss outside open test window, got %d: %v", len(warns), warns)
+		}
 
-			// Inside an open mock window WITHOUT a test capture reader
-			// (agent-only / `keploy mock` flow): 1 Warn when proven switch is
-			// off, 0 Warn when proven switch is on.
-			logs.TakeAll()
-			t0 := time.Date(2026, 9, 24, 10, 0, 0, 0, time.UTC)
-			mm.SetMocksWithWindow(nil, nil, t0, t0.Add(time.Second))
-			got = p.mockFailedFrom(context.Background(), logger, miss, 0, 0, nil)
-			if _, ok := got.(reportedMiss); !ok {
-				t.Fatalf("mockFailedFrom(in-window miss) returned %T, want reportedMiss", got)
-			}
-			if errs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errs) != 0 {
-				t.Errorf("expected 0 Error lines for in-window miss, got %d: %v", len(errs), errs)
-			}
-			wantNoReaderWarns := 1
-			if proven == "1" {
-				wantNoReaderWarns = 0
-			}
-			if warns := logs.FilterLevelExact(zapcore.WarnLevel).All(); len(warns) != wantNoReaderWarns {
-				t.Errorf("mock-only in-window Warn lines = %d, want %d: %v", len(warns), wantNoReaderWarns, logs.All())
-			}
+		// Inside an open mock window WITHOUT a test capture reader
+		// (agent-only / `keploy mock` flow): 1 Warn when proven switch is
+		// off, 0 Warn when proven switch is on.
+		logs.TakeAll()
+		t0 := time.Date(2026, 9, 24, 10, 0, 0, 0, time.UTC)
+		mm.SetMocksWithWindow(nil, nil, t0, t0.Add(time.Second))
+		got = p.mockFailedFrom(context.Background(), logger, miss, 0, 0, nil)
+		if _, ok := got.(reportedMiss); !ok {
+			t.Fatalf("mockFailedFrom(in-window miss) returned %T, want reportedMiss", got)
+		}
+		if errs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errs) != 0 {
+			t.Errorf("expected 0 Error lines for in-window miss, got %d: %v", len(errs), errs)
+		}
+		wantNoReaderWarns := 1
+		if proven == "1" {
+			wantNoReaderWarns = 0
+		}
+		if warns := logs.FilterLevelExact(zapcore.WarnLevel).All(); len(warns) != wantNoReaderWarns {
+			t.Errorf("mock-only in-window Warn lines = %d, want %d: %v", len(warns), wantNoReaderWarns, logs.All())
+		}
 
-			// Inside an open test window UNDER `keploy test`
-			// (BeginTestErrorCapture opened): ZERO Warn lines in BOTH default
-			// mode and proven mode, and 1 Debug mismatch line.
-			logs.TakeAll()
-			p.BeginTestErrorCapture()
-			got = p.mockFailedFrom(context.Background(), logger, miss, 0, 0, nil)
-			if _, ok := got.(reportedMiss); !ok {
-				t.Fatalf("mockFailedFrom(keploy test miss) returned %T, want reportedMiss", got)
-			}
-			if errs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errs) != 0 {
-				t.Errorf("keploy test in-window miss expected 0 Error lines, got %d: %v", len(errs), errs)
-			}
-			if warns := logs.FilterLevelExact(zapcore.WarnLevel).All(); len(warns) != 0 {
-				t.Errorf("keploy test in-window miss expected 0 Warn lines (table is the one visible print), got %d: %v", len(warns), warns)
-			}
-			if dbgs := logs.FilterMessageSnippet("mock mismatch: no matching mock for outgoing call").FilterLevelExact(zapcore.DebugLevel).All(); len(dbgs) != 1 {
-				t.Errorf("keploy test in-window miss expected 1 Debug mismatch line, got %d: %v", len(dbgs), logs.All())
-			}
+		// Inside an open test window UNDER `keploy test`
+		// (BeginTestErrorCapture opened): ZERO Warn lines in BOTH default
+		// mode and proven mode, and 1 Debug mismatch line.
+		logs.TakeAll()
+		p.BeginTestErrorCapture()
+		got = p.mockFailedFrom(context.Background(), logger, miss, 0, 0, nil)
+		if _, ok := got.(reportedMiss); !ok {
+			t.Fatalf("mockFailedFrom(keploy test miss) returned %T, want reportedMiss", got)
+		}
+		if errs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errs) != 0 {
+			t.Errorf("keploy test in-window miss expected 0 Error lines, got %d: %v", len(errs), errs)
+		}
+		if warns := logs.FilterLevelExact(zapcore.WarnLevel).All(); len(warns) != 0 {
+			t.Errorf("keploy test in-window miss expected 0 Warn lines (table is the one visible print), got %d: %v", len(warns), warns)
+		}
+		if dbgs := logs.FilterMessageSnippet("mock mismatch: no matching mock for outgoing call").FilterLevelExact(zapcore.DebugLevel).All(); len(dbgs) != 1 {
+			t.Errorf("keploy test in-window miss expected 1 Debug mismatch line, got %d: %v", len(dbgs), logs.All())
+		}
 
-			// Non-miss parser failure must still log Error and not wrap in reportedMiss.
-			logs.TakeAll()
-			gotErr := p.mockFailedFrom(context.Background(), logger, parserErr, 0, 0, nil)
-			if _, ok := gotErr.(reportedMiss); ok {
-				t.Fatalf("non-miss parser error must not be wrapped in reportedMiss")
-			}
-			if errs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errs) != 1 {
-				t.Errorf("non-miss parser error expected 1 Error line, got %d: %v", len(errs), errs)
-			}
-		})
-	}
+		// Non-miss parser failure must still log Error and not wrap in reportedMiss.
+		logs.TakeAll()
+		gotErr := p.mockFailedFrom(context.Background(), logger, parserErr, 0, 0, nil)
+		if _, ok := gotErr.(reportedMiss); ok {
+			t.Fatalf("non-miss parser error must not be wrapped in reportedMiss")
+		}
+		if errs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errs) != 1 {
+			t.Errorf("non-miss parser error expected 1 Error line, got %d: %v", len(errs), errs)
+		}
+	})
 }
 
 // Reusing a long-lived agent from a `keploy test` session into a subsequent

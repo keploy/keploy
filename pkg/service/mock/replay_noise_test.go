@@ -58,76 +58,74 @@ var switchName = map[bool]string{false: "switch off/", true: "switch on/"}
 // is the same to the matchers as one not handed, so the rows compare the
 // buckets that have entries.
 func TestMockReplayHandsTheAgentKeployYmlRequestNoise(t *testing.T) {
-	{
-		sw := true
-		for _, c := range []struct {
-			name   string
-			global map[string]map[string][]string
-			sets   map[string]map[string]map[string][]string
-			want   map[string]map[string][]string
-		}{
-			{
-				name:   "a global header",
-				global: map[string]map[string][]string{"header": {"Referer": {}}},
-				want:   map[string]map[string][]string{"header": {"Referer": {}}},
-			},
-			{
-				name:   "global header and request-body noise, and the response body's",
-				global: map[string]map[string][]string{"header": {"Referer": {}}, "requestbody": {"nonce": {}}, "body": {"ts": {}}},
-				want:   map[string]map[string][]string{"header": {"Referer": {}}, "requestbody": {"nonce": {}}, "body": {"ts": {}}},
-			},
-			{
-				name:   "the set's own header beside the global request body, not another set's",
-				global: map[string]map[string][]string{"requestbody": {"nonce": {}}},
-				sets:   map[string]map[string]map[string][]string{"set": {"header": {"X-Trace": {}}}, "other": {"header": {"X-Other": {}}}},
-				want:   map[string]map[string][]string{"header": {"X-Trace": {}}, "requestbody": {"nonce": {}}},
-			},
-			{
-				name: "only the set's own header",
-				sets: map[string]map[string]map[string][]string{"set": {"header": {"X-Trace": {}}}},
-				want: map[string]map[string][]string{"header": {"X-Trace": {}}},
-			},
-			{
-				name:   "global request-body noise alone",
-				global: map[string]map[string][]string{"requestbody": {"nonce": {}}},
-				want:   map[string]map[string][]string{"requestbody": {"nonce": {}}},
-			},
-			{
-				// The HTTP request matcher reads URL-path and query-value
-				// noise from the url bucket; no matcher reads a query
-				// bucket, so it is not handed.
-				name:   "global url noise and the set's own, and a query bucket",
-				global: map[string]map[string][]string{"url": {"/users/[0-9]+": {}}, "query": {"page": {}}},
-				sets:   map[string]map[string]map[string][]string{"set": {"url": {"/orders/[a-f0-9-]+": {}}}},
-				want:   map[string]map[string][]string{"url": {"/users/[0-9]+": {}, "/orders/[a-f0-9-]+": {}}},
-			},
-			{
-				name: "only another set's noise",
-				sets: map[string]map[string]map[string][]string{"other": {"header": {"X-Other": {}}}},
-				want: map[string]map[string][]string{},
-			},
-			{
-				name: "no noise",
-				want: map[string]map[string][]string{},
-			},
-		} {
-			t.Run(switchName[sw]+c.name, func(t *testing.T) {
-				opts := mockServingOptions(t, sw, func(cfg *config.Config) {
-					cfg.Test.GlobalNoise.Global = c.global
-					cfg.Test.GlobalNoise.Testsets = c.sets
-				})
-				got := opts.NoiseConfig
-				// The HTTP request matcher reads the URL noise it was handed.
-				require.ElementsMatch(t, keysOf(c.want["url"]), http.NewRequestNoise(zap.NewNop(), opts).URL, "URL noise the HTTP matcher does not read")
-				withEntries := map[string]map[string][]string{}
-				for bucket, fields := range got {
-					if len(fields) > 0 {
-						withEntries[bucket] = fields
-					}
-				}
-				require.Equal(t, c.want, withEntries, "noise handed to the agent: %v", got)
+	sw := true
+	for _, c := range []struct {
+		name   string
+		global map[string]map[string][]string
+		sets   map[string]map[string]map[string][]string
+		want   map[string]map[string][]string
+	}{
+		{
+			name:   "a global header",
+			global: map[string]map[string][]string{"header": {"Referer": {}}},
+			want:   map[string]map[string][]string{"header": {"Referer": {}}},
+		},
+		{
+			name:   "global header and request-body noise, and the response body's",
+			global: map[string]map[string][]string{"header": {"Referer": {}}, "requestbody": {"nonce": {}}, "body": {"ts": {}}},
+			want:   map[string]map[string][]string{"header": {"Referer": {}}, "requestbody": {"nonce": {}}, "body": {"ts": {}}},
+		},
+		{
+			name:   "the set's own header beside the global request body, not another set's",
+			global: map[string]map[string][]string{"requestbody": {"nonce": {}}},
+			sets:   map[string]map[string]map[string][]string{"set": {"header": {"X-Trace": {}}}, "other": {"header": {"X-Other": {}}}},
+			want:   map[string]map[string][]string{"header": {"X-Trace": {}}, "requestbody": {"nonce": {}}},
+		},
+		{
+			name: "only the set's own header",
+			sets: map[string]map[string]map[string][]string{"set": {"header": {"X-Trace": {}}}},
+			want: map[string]map[string][]string{"header": {"X-Trace": {}}},
+		},
+		{
+			name:   "global request-body noise alone",
+			global: map[string]map[string][]string{"requestbody": {"nonce": {}}},
+			want:   map[string]map[string][]string{"requestbody": {"nonce": {}}},
+		},
+		{
+			// The HTTP request matcher reads URL-path and query-value
+			// noise from the url bucket; no matcher reads a query
+			// bucket, so it is not handed.
+			name:   "global url noise and the set's own, and a query bucket",
+			global: map[string]map[string][]string{"url": {"/users/[0-9]+": {}}, "query": {"page": {}}},
+			sets:   map[string]map[string]map[string][]string{"set": {"url": {"/orders/[a-f0-9-]+": {}}}},
+			want:   map[string]map[string][]string{"url": {"/users/[0-9]+": {}, "/orders/[a-f0-9-]+": {}}},
+		},
+		{
+			name: "only another set's noise",
+			sets: map[string]map[string]map[string][]string{"other": {"header": {"X-Other": {}}}},
+			want: map[string]map[string][]string{},
+		},
+		{
+			name: "no noise",
+			want: map[string]map[string][]string{},
+		},
+	} {
+		t.Run(switchName[sw]+c.name, func(t *testing.T) {
+			opts := mockServingOptions(t, sw, func(cfg *config.Config) {
+				cfg.Test.GlobalNoise.Global = c.global
+				cfg.Test.GlobalNoise.Testsets = c.sets
 			})
-		}
+			got := opts.NoiseConfig
+			// The HTTP request matcher reads the URL noise it was handed.
+			require.ElementsMatch(t, keysOf(c.want["url"]), http.NewRequestNoise(zap.NewNop(), opts).URL, "URL noise the HTTP matcher does not read")
+			withEntries := map[string]map[string][]string{}
+			for bucket, fields := range got {
+				if len(fields) > 0 {
+					withEntries[bucket] = fields
+				}
+			}
+			require.Equal(t, c.want, withEntries, "noise handed to the agent: %v", got)
+		})
 	}
 }
 
@@ -139,24 +137,22 @@ func TestMockReplayHandsTheAgentKeployYmlRequestNoise(t *testing.T) {
 // sets none hands none.
 func TestMockReplayHandsTheAgentKeployYmlMatchingSettings(t *testing.T) {
 	type handed struct{ disableAutoHeaderNoise, strict bool }
-	{
-		sw := true
-		for _, c := range []struct {
-			name string
-			edit func(*config.Test)
-			want handed
-		}{
-			{"none set", func(*config.Test) {}, handed{}},
-			{"disableAutoHeaderNoise", func(ct *config.Test) { ct.DisableAutoHeaderNoise = true }, handed{disableAutoHeaderNoise: true}},
-			{"mockNoiseStrict", func(ct *config.Test) { ct.MockNoiseStrict = true }, handed{strict: true}},
-			{"schemaNoiseStrict, the pre-rename spelling", func(ct *config.Test) { ct.SchemaNoiseStrict = true }, handed{strict: true}}, //nolint:staticcheck // SA1019: the pre-rename spelling is what this row sets.
-		} {
-			t.Run(switchName[sw]+c.name, func(t *testing.T) {
-				got := mockServingOptions(t, sw, func(cfg *config.Config) { c.edit(&cfg.Test) })
-				require.Equal(t, c.want, handed{got.DisableAutoHeaderNoise, got.NoiseStrict()},
-					"settings handed to the agent (disableAutoHeaderNoise, strict)")
-			})
-		}
+	sw := true
+	for _, c := range []struct {
+		name string
+		edit func(*config.Test)
+		want handed
+	}{
+		{"none set", func(*config.Test) {}, handed{}},
+		{"disableAutoHeaderNoise", func(ct *config.Test) { ct.DisableAutoHeaderNoise = true }, handed{disableAutoHeaderNoise: true}},
+		{"mockNoiseStrict", func(ct *config.Test) { ct.MockNoiseStrict = true }, handed{strict: true}},
+		{"schemaNoiseStrict, the pre-rename spelling", func(ct *config.Test) { ct.SchemaNoiseStrict = true }, handed{strict: true}}, //nolint:staticcheck // SA1019: the pre-rename spelling is what this row sets.
+	} {
+		t.Run(switchName[sw]+c.name, func(t *testing.T) {
+			got := mockServingOptions(t, sw, func(cfg *config.Config) { c.edit(&cfg.Test) })
+			require.Equal(t, c.want, handed{got.DisableAutoHeaderNoise, got.NoiseStrict()},
+				"settings handed to the agent (disableAutoHeaderNoise, strict)")
+		})
 	}
 }
 

@@ -130,270 +130,268 @@ func sendHTTPThroughMockOutgoing(t *testing.T, logger *zap.Logger, db integratio
 }
 
 func TestStartupMockMatchedDebugLog_NonHTTPAndOncePerEpoch(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("proven="+proven, func(t *testing.T) {
-			core, logs := observer.New(zap.DebugLevel)
-			logger := zap.New(core)
+	proven := "1"
+	t.Run("proven="+proven, func(t *testing.T) {
+		core, logs := observer.New(zap.DebugLevel)
+		logger := zap.New(core)
 
-			t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-			tTest1 := t0.Add(2 * time.Minute)
-			tTest1End := tTest1.Add(10 * time.Second)
+		t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+		tTest1 := t0.Add(2 * time.Minute)
+		tTest1End := tTest1.Add(10 * time.Second)
 
-			smallH2Body := `{"secret_token":"do-not-log-this-plaintext","v":6}` // < 1 KiB
-			largeH2Body := strings.Repeat("A", 2048)                            // >= 1 KiB, resident (no precomputed meta)
-			genBody := "PONG\r\n"                                               // < 1 KiB
-			startupOnlyBody := strings.Repeat("S", 1500)                        // >= 1 KiB, only served during test-1
-			perTestBody := `{"order":"ok"}`
+		smallH2Body := `{"secret_token":"do-not-log-this-plaintext","v":6}` // < 1 KiB
+		largeH2Body := strings.Repeat("A", 2048)                            // >= 1 KiB, resident (no precomputed meta)
+		genBody := "PONG\r\n"                                               // < 1 KiB
+		startupOnlyBody := strings.Repeat("S", 1500)                        // >= 1 KiB, only served during test-1
+		perTestBody := `{"order":"ok"}`
 
-			bootHTTP := &models.Mock{
-				Name: "mock-boot-http",
-				Kind: models.HTTP,
-				Spec: models.MockSpec{
-					Metadata:         map[string]string{"type": "HTTP_CLIENT", "lifetime": "perTest"},
-					ReqTimestampMock: t0.Add(1 * time.Second),
-					ResTimestampMock: t0.Add(2 * time.Second),
-					HTTPReq:          &models.HTTPReq{Method: "GET", URL: "/v1/boot"},
-					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: strings.Repeat("H", 2048)},
+		bootHTTP := &models.Mock{
+			Name: "mock-boot-http",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "HTTP_CLIENT", "lifetime": "perTest"},
+				ReqTimestampMock: t0.Add(1 * time.Second),
+				ResTimestampMock: t0.Add(2 * time.Second),
+				HTTPReq:          &models.HTTPReq{Method: "GET", URL: "/v1/boot"},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: strings.Repeat("H", 2048)},
+			},
+		}
+		bootHTTP.DeriveLifetime()
+
+		bootSmallH2 := &models.Mock{
+			Name: "mock-boot-h2-small",
+			Kind: models.HTTP2,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "HTTP2_CLIENT", "lifetime": "perTest"},
+				ReqTimestampMock: t0.Add(3 * time.Second),
+				ResTimestampMock: t0.Add(4 * time.Second),
+				HTTP2Req:         &models.HTTP2Req{Method: "GET", URL: "/api/v1/cfg"},
+				HTTP2Resp:        &models.HTTP2Resp{StatusCode: 200, Body: smallH2Body},
+			},
+		}
+		bootSmallH2.DeriveLifetime()
+
+		bootLargeH2 := &models.Mock{
+			Name: "mock-boot-h2-large",
+			Kind: models.HTTP2,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "HTTP2_CLIENT", "lifetime": "perTest"},
+				ReqTimestampMock: t0.Add(4 * time.Second),
+				ResTimestampMock: t0.Add(5 * time.Second),
+				HTTP2Req:         &models.HTTP2Req{Method: "GET", URL: "/api/v1/big"},
+				HTTP2Resp:        &models.HTTP2Resp{StatusCode: 200, Body: largeH2Body},
+			},
+		}
+		bootLargeH2.DeriveLifetime()
+
+		bootGeneric := &models.Mock{
+			Name: "mock-boot-gen",
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "config"},
+				ReqTimestampMock: t0.Add(5 * time.Second),
+				ResTimestampMock: t0.Add(6 * time.Second),
+				GenericResponses: []models.Payload{
+					{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: genBody}}},
 				},
-			}
-			bootHTTP.DeriveLifetime()
+			},
+		}
+		bootGeneric.DeriveLifetime()
 
-			bootSmallH2 := &models.Mock{
-				Name: "mock-boot-h2-small",
-				Kind: models.HTTP2,
-				Spec: models.MockSpec{
-					Metadata:         map[string]string{"type": "HTTP2_CLIENT", "lifetime": "perTest"},
-					ReqTimestampMock: t0.Add(3 * time.Second),
-					ResTimestampMock: t0.Add(4 * time.Second),
-					HTTP2Req:         &models.HTTP2Req{Method: "GET", URL: "/api/v1/cfg"},
-					HTTP2Resp:        &models.HTTP2Resp{StatusCode: 200, Body: smallH2Body},
-				},
-			}
-			bootSmallH2.DeriveLifetime()
+		startupSectionOnly := &models.Mock{
+			Name: "mock-startup-section-only",
+			Kind: models.HTTP2,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "config"},
+				ReqTimestampMock: t0.Add(7 * time.Second),
+				ResTimestampMock: t0.Add(8 * time.Second),
+				HTTP2Req:         &models.HTTP2Req{Method: "GET", URL: "/api/v1/section"},
+				HTTP2Resp:        &models.HTTP2Resp{StatusCode: 200, Body: startupOnlyBody},
+			},
+		}
+		startupSectionOnly.DeriveLifetime()
+		startupSectionSum := sha256.Sum256([]byte(startupOnlyBody))
+		startupSectionOnly.SetResponseDigest(int64(len(startupOnlyBody)), startupSectionSum)
 
-			bootLargeH2 := &models.Mock{
-				Name: "mock-boot-h2-large",
-				Kind: models.HTTP2,
-				Spec: models.MockSpec{
-					Metadata:         map[string]string{"type": "HTTP2_CLIENT", "lifetime": "perTest"},
-					ReqTimestampMock: t0.Add(4 * time.Second),
-					ResTimestampMock: t0.Add(5 * time.Second),
-					HTTP2Req:         &models.HTTP2Req{Method: "GET", URL: "/api/v1/big"},
-					HTTP2Resp:        &models.HTTP2Resp{StatusCode: 200, Body: largeH2Body},
-				},
-			}
-			bootLargeH2.DeriveLifetime()
+		perTestH2 := &models.Mock{
+			Name: "mock-test1-h2",
+			Kind: models.HTTP2,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "HTTP2_CLIENT", "lifetime": "perTest"},
+				ReqTimestampMock: tTest1.Add(1 * time.Second),
+				ResTimestampMock: tTest1.Add(2 * time.Second),
+				HTTP2Req:         &models.HTTP2Req{Method: "GET", URL: "/v1/orders"},
+				HTTP2Resp:        &models.HTTP2Resp{StatusCode: 200, Body: perTestBody},
+			},
+		}
+		perTestH2.DeriveLifetime()
 
-			bootGeneric := &models.Mock{
-				Name: "mock-boot-gen",
-				Kind: models.GENERIC,
-				Spec: models.MockSpec{
-					Metadata:         map[string]string{"type": "config"},
-					ReqTimestampMock: t0.Add(5 * time.Second),
-					ResTimestampMock: t0.Add(6 * time.Second),
-					GenericResponses: []models.Payload{
-						{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: genBody}}},
-					},
-				},
-			}
-			bootGeneric.DeriveLifetime()
+		mm := NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SeedStartupCutoff(tTest1)
+		mm.SetMocksWithWindow(
+			[]*models.Mock{bootHTTP, bootSmallH2, bootLargeH2},
+			[]*models.Mock{bootGeneric},
+			models.BaseTime,
+			tTest1.Add(time.Hour),
+		)
+		if proven == "1" {
+			mm.ServeExactPool("boot", []string{bootHTTP.Name, bootSmallH2.Name, bootLargeH2.Name, bootGeneric.Name})
+		}
 
-			startupSectionOnly := &models.Mock{
-				Name: "mock-startup-section-only",
-				Kind: models.HTTP2,
-				Spec: models.MockSpec{
-					Metadata:         map[string]string{"type": "config"},
-					ReqTimestampMock: t0.Add(7 * time.Second),
-					ResTimestampMock: t0.Add(8 * time.Second),
-					HTTP2Req:         &models.HTTP2Req{Method: "GET", URL: "/api/v1/section"},
-					HTTP2Resp:        &models.HTTP2Resp{StatusCode: 200, Body: startupOnlyBody},
-				},
-			}
-			startupSectionOnly.DeriveLifetime()
-			startupSectionSum := sha256.Sum256([]byte(startupOnlyBody))
-			startupSectionOnly.SetResponseDigest(int64(len(startupOnlyBody)), startupSectionSum)
+		// 1. HTTP/1 consume must NOT emit "startup mock matched" (it logs at wire write completion via StartupServeTracker).
+		if !mm.MarkMockAsUsed(*bootHTTP) {
+			t.Fatal("MarkMockAsUsed(bootHTTP) returned false")
+		}
+		if got := logs.FilterMessage("startup mock matched").All(); len(got) != 0 {
+			t.Fatalf("HTTP/1 consume emitted %d 'startup mock matched' logs, want 0: %+v", len(got), got)
+		}
 
-			perTestH2 := &models.Mock{
-				Name: "mock-test1-h2",
-				Kind: models.HTTP2,
-				Spec: models.MockSpec{
-					Metadata:         map[string]string{"type": "HTTP2_CLIENT", "lifetime": "perTest"},
-					ReqTimestampMock: tTest1.Add(1 * time.Second),
-					ResTimestampMock: tTest1.Add(2 * time.Second),
-					HTTP2Req:         &models.HTTP2Req{Method: "GET", URL: "/v1/orders"},
-					HTTP2Resp:        &models.HTTP2Resp{StatusCode: 200, Body: perTestBody},
-				},
+		// 2. Non-HTTP boot serves: small (< 1 KiB) omits digest, large resident emits digest_pending=true (no serve-time SHA).
+		if !mm.DeleteFilteredMock(*bootSmallH2) {
+			t.Fatal("DeleteFilteredMock(bootSmallH2) returned false")
+		}
+		if !mm.DeleteFilteredMock(*bootLargeH2) {
+			t.Fatal("DeleteFilteredMock(bootLargeH2) returned false")
+		}
+		// Serve reusable bootGeneric N=5 times in epoch 1 -> MUST emit exactly 1 DEBUG line.
+		curGen := bootGeneric
+		for i := 0; i < 5; i++ {
+			nextGen := *curGen
+			if !mm.UpdateUnFilteredMock(curGen, &nextGen) {
+				t.Fatalf("UpdateUnFilteredMock(bootGeneric) iter %d returned false", i)
 			}
-			perTestH2.DeriveLifetime()
+			curGen = &nextGen
+		}
 
-			mm := NewMockManager(nil, nil, logger)
-			t.Cleanup(mm.Close)
-			mm.SeedStartupCutoff(tTest1)
-			mm.SetMocksWithWindow(
-				[]*models.Mock{bootHTTP, bootSmallH2, bootLargeH2},
-				[]*models.Mock{bootGeneric},
-				models.BaseTime,
-				tTest1.Add(time.Hour),
-			)
-			if proven == "1" {
-				mm.ServeExactPool("boot", []string{bootHTTP.Name, bootSmallH2.Name, bootLargeH2.Name, bootGeneric.Name})
+		entries := logs.FilterMessage("startup mock matched").All()
+		if len(entries) != 3 {
+			t.Fatalf("got %d startup-matched DEBUG logs during boot (including 5 repeats of bootGeneric), want 3: %+v", len(entries), entries)
+		}
+		for i, e := range entries {
+			if e.Level != zap.DebugLevel {
+				t.Fatalf("entry[%d] level = %v, want DebugLevel", i, e.Level)
 			}
+		}
 
-			// 1. HTTP/1 consume must NOT emit "startup mock matched" (it logs at wire write completion via StartupServeTracker).
-			if !mm.MarkMockAsUsed(*bootHTTP) {
-				t.Fatal("MarkMockAsUsed(bootHTTP) returned false")
+		// Check bootSmallH2 (< 1 KiB: no digest, no digest_pending, phase=boot, no plaintext).
+		c0 := entries[0].ContextMap()
+		if c0["name"] != "mock-boot-h2-small" || c0["kind"] != string(models.HTTP2) || c0["phase"] != "boot" ||
+			c0["recorded_body_bytes"] != int64(len(smallH2Body)) {
+			t.Fatalf("entry[0] = %+v, unexpected fields", c0)
+		}
+		if _, hasDigest := c0["recorded_body_digest"]; hasDigest {
+			t.Fatalf("entry[0] (< 1 KiB) unexpectedly logged recorded_body_digest: %+v", c0)
+		}
+		if _, hasPending := c0["digest_pending"]; hasPending {
+			t.Fatalf("entry[0] (< 1 KiB) unexpectedly logged digest_pending: %+v", c0)
+		}
+		for k, v := range c0 {
+			if s, ok := v.(string); ok && strings.Contains(s, "do-not-log-this-plaintext") {
+				t.Fatalf("field %q leaked plaintext: %q", k, s)
 			}
-			if got := logs.FilterMessage("startup mock matched").All(); len(got) != 0 {
-				t.Fatalf("HTTP/1 consume emitted %d 'startup mock matched' logs, want 0: %+v", len(got), got)
-			}
+		}
 
-			// 2. Non-HTTP boot serves: small (< 1 KiB) omits digest, large resident emits digest_pending=true (no serve-time SHA).
-			if !mm.DeleteFilteredMock(*bootSmallH2) {
-				t.Fatal("DeleteFilteredMock(bootSmallH2) returned false")
-			}
-			if !mm.DeleteFilteredMock(*bootLargeH2) {
-				t.Fatal("DeleteFilteredMock(bootLargeH2) returned false")
-			}
-			// Serve reusable bootGeneric N=5 times in epoch 1 -> MUST emit exactly 1 DEBUG line.
-			curGen := bootGeneric
-			for i := 0; i < 5; i++ {
-				nextGen := *curGen
-				if !mm.UpdateUnFilteredMock(curGen, &nextGen) {
-					t.Fatalf("UpdateUnFilteredMock(bootGeneric) iter %d returned false", i)
-				}
-				curGen = &nextGen
-			}
+		// Check bootLargeH2 (>= 1 KiB, resident without precomputed meta: digest_pending=true, no serve-time SHA).
+		c1 := entries[1].ContextMap()
+		if c1["name"] != "mock-boot-h2-large" || c1["kind"] != string(models.HTTP2) || c1["phase"] != "boot" ||
+			c1["recorded_body_bytes"] != int64(len(largeH2Body)) || c1["digest_pending"] != true {
+			t.Fatalf("entry[1] = %+v, want recorded_body_bytes=%d digest_pending=true", c1, len(largeH2Body))
+		}
+		if _, hasDigest := c1["recorded_body_digest"]; hasDigest {
+			t.Fatalf("entry[1] (resident without precomputed meta) unexpectedly ran serve-time hash: %+v", c1)
+		}
 
-			entries := logs.FilterMessage("startup mock matched").All()
-			if len(entries) != 3 {
-				t.Fatalf("got %d startup-matched DEBUG logs during boot (including 5 repeats of bootGeneric), want 3: %+v", len(entries), entries)
-			}
-			for i, e := range entries {
-				if e.Level != zap.DebugLevel {
-					t.Fatalf("entry[%d] level = %v, want DebugLevel", i, e.Level)
-				}
-			}
+		// Check bootGeneric (< 1 KiB, served 5 times -> logged once).
+		c2 := entries[2].ContextMap()
+		if c2["name"] != "mock-boot-gen" || c2["kind"] != string(models.GENERIC) || c2["phase"] != "boot" ||
+			c2["recorded_body_bytes"] != int64(len(genBody)) {
+			t.Fatalf("entry[2] = %+v, unexpected fields", c2)
+		}
+		if _, hasDigest := c2["recorded_body_digest"]; hasDigest {
+			t.Fatalf("entry[2] (< 1 KiB) unexpectedly logged recorded_body_digest: %+v", c2)
+		}
 
-			// Check bootSmallH2 (< 1 KiB: no digest, no digest_pending, phase=boot, no plaintext).
-			c0 := entries[0].ContextMap()
-			if c0["name"] != "mock-boot-h2-small" || c0["kind"] != string(models.HTTP2) || c0["phase"] != "boot" ||
-				c0["recorded_body_bytes"] != int64(len(smallH2Body)) {
-				t.Fatalf("entry[0] = %+v, unexpected fields", c0)
-			}
-			if _, hasDigest := c0["recorded_body_digest"]; hasDigest {
-				t.Fatalf("entry[0] (< 1 KiB) unexpectedly logged recorded_body_digest: %+v", c0)
-			}
-			if _, hasPending := c0["digest_pending"]; hasPending {
-				t.Fatalf("entry[0] (< 1 KiB) unexpectedly logged digest_pending: %+v", c0)
-			}
-			for k, v := range c0 {
-				if s, ok := v.(string); ok && strings.Contains(s, "do-not-log-this-plaintext") {
-					t.Fatalf("field %q leaked plaintext: %q", k, s)
-				}
-			}
+		// 3. Open test 1 in the SAME staging epoch:
+		//    - per-test mock emits 0 DEBUG lines.
+		//    - already-logged bootGeneric emits 0 extra DEBUG lines (once per staging epoch!).
+		//    - unlogged startupSectionOnly (with precomputed meta >= 1 KiB) emits 1 DEBUG line with phase="startup_section" and exact recorded_body_digest.
+		logs.TakeAll()
+		mm.SetMocksWithWindowThreeTier(
+			[]*models.Mock{perTestH2},
+			[]*models.Mock{bootGeneric, startupSectionOnly},
+			[]*models.Mock{bootGeneric, startupSectionOnly},
+			tTest1,
+			tTest1End,
+		)
+		if proven == "1" {
+			mm.OpenExactTest("test-1", []*models.Mock{perTestH2}, nil)
+		}
+		if !mm.DeleteFilteredMock(*perTestH2) {
+			t.Fatal("DeleteFilteredMock(perTestH2) returned false")
+		}
+		genAfter := *bootGeneric
+		if !mm.UpdateUnFilteredMock(bootGeneric, &genAfter) {
+			t.Fatal("UpdateUnFilteredMock(bootGeneric during test-1) returned false")
+		}
+		secCopy := *startupSectionOnly
+		if !mm.UpdateUnFilteredMock(startupSectionOnly, &secCopy) {
+			t.Fatal("UpdateUnFilteredMock(startupSectionOnly during test-1) returned false")
+		}
+		gotTest1 := logs.FilterMessage("startup mock matched").All()
+		if len(gotTest1) != 1 {
+			t.Fatalf("during test-1 expected 1 DEBUG log (startupSectionOnly only), got %d: %+v", len(gotTest1), gotTest1)
+		}
+		if gotTest1[0].Level != zap.DebugLevel {
+			t.Fatalf("startup_section log level = %v, want DebugLevel", gotTest1[0].Level)
+		}
+		// Opening test-1 must also have emitted exactly ONE INFO summary line for the boot phase.
+		infoSummaries := logs.FilterLevelExact(zap.InfoLevel).All()
+		if len(infoSummaries) != 1 {
+			t.Fatalf("during test-1 open expected 1 INFO summary line, got %d: %+v", len(infoSummaries), infoSummaries)
+		}
+		if infoSummaries[0].Message != "startup: 7 calls were answered from the recording before the first test" {
+			t.Fatalf("summary message = %q, want 7 calls served", infoSummaries[0].Message)
+		}
+		sc := gotTest1[0].ContextMap()
+		if sc["name"] != "mock-startup-section-only" || sc["phase"] != "startup_section" ||
+			sc["recorded_body_bytes"] != int64(len(startupOnlyBody)) ||
+			sc["recorded_body_digest"] != sha256Prefixed([]byte(startupOnlyBody)) {
+			t.Fatalf("unexpected startup_section log: %+v", sc)
+		}
 
-			// Check bootLargeH2 (>= 1 KiB, resident without precomputed meta: digest_pending=true, no serve-time SHA).
-			c1 := entries[1].ContextMap()
-			if c1["name"] != "mock-boot-h2-large" || c1["kind"] != string(models.HTTP2) || c1["phase"] != "boot" ||
-				c1["recorded_body_bytes"] != int64(len(largeH2Body)) || c1["digest_pending"] != true {
-				t.Fatalf("entry[1] = %+v, want recorded_body_bytes=%d digest_pending=true", c1, len(largeH2Body))
+		// 4. Reset for next replay set and restage epoch 2 (BaseTime staging) and serve bootGeneric 5 more times -> emits EXACTLY 1 more DEBUG line.
+		logs.TakeAll()
+		mm.ResetForReplaySession()
+		mm.SeedStartupCutoff(tTest1)
+		mm.SetMocksWithWindow(
+			nil,
+			[]*models.Mock{bootGeneric},
+			models.BaseTime,
+			tTest1.Add(time.Hour),
+		)
+		if proven == "1" {
+			mm.ServeExactPool("boot-epoch-2", []string{bootGeneric.Name})
+		}
+		curGen = bootGeneric
+		for i := 0; i < 5; i++ {
+			nextGen := *curGen
+			if !mm.UpdateUnFilteredMock(curGen, &nextGen) {
+				t.Fatalf("epoch-2 UpdateUnFilteredMock(bootGeneric) iter %d returned false", i)
 			}
-			if _, hasDigest := c1["recorded_body_digest"]; hasDigest {
-				t.Fatalf("entry[1] (resident without precomputed meta) unexpectedly ran serve-time hash: %+v", c1)
-			}
-
-			// Check bootGeneric (< 1 KiB, served 5 times -> logged once).
-			c2 := entries[2].ContextMap()
-			if c2["name"] != "mock-boot-gen" || c2["kind"] != string(models.GENERIC) || c2["phase"] != "boot" ||
-				c2["recorded_body_bytes"] != int64(len(genBody)) {
-				t.Fatalf("entry[2] = %+v, unexpected fields", c2)
-			}
-			if _, hasDigest := c2["recorded_body_digest"]; hasDigest {
-				t.Fatalf("entry[2] (< 1 KiB) unexpectedly logged recorded_body_digest: %+v", c2)
-			}
-
-			// 3. Open test 1 in the SAME staging epoch:
-			//    - per-test mock emits 0 DEBUG lines.
-			//    - already-logged bootGeneric emits 0 extra DEBUG lines (once per staging epoch!).
-			//    - unlogged startupSectionOnly (with precomputed meta >= 1 KiB) emits 1 DEBUG line with phase="startup_section" and exact recorded_body_digest.
-			logs.TakeAll()
-			mm.SetMocksWithWindowThreeTier(
-				[]*models.Mock{perTestH2},
-				[]*models.Mock{bootGeneric, startupSectionOnly},
-				[]*models.Mock{bootGeneric, startupSectionOnly},
-				tTest1,
-				tTest1End,
-			)
-			if proven == "1" {
-				mm.OpenExactTest("test-1", []*models.Mock{perTestH2}, nil)
-			}
-			if !mm.DeleteFilteredMock(*perTestH2) {
-				t.Fatal("DeleteFilteredMock(perTestH2) returned false")
-			}
-			genAfter := *bootGeneric
-			if !mm.UpdateUnFilteredMock(bootGeneric, &genAfter) {
-				t.Fatal("UpdateUnFilteredMock(bootGeneric during test-1) returned false")
-			}
-			secCopy := *startupSectionOnly
-			if !mm.UpdateUnFilteredMock(startupSectionOnly, &secCopy) {
-				t.Fatal("UpdateUnFilteredMock(startupSectionOnly during test-1) returned false")
-			}
-			gotTest1 := logs.FilterMessage("startup mock matched").All()
-			if len(gotTest1) != 1 {
-				t.Fatalf("during test-1 expected 1 DEBUG log (startupSectionOnly only), got %d: %+v", len(gotTest1), gotTest1)
-			}
-			if gotTest1[0].Level != zap.DebugLevel {
-				t.Fatalf("startup_section log level = %v, want DebugLevel", gotTest1[0].Level)
-			}
-			// Opening test-1 must also have emitted exactly ONE INFO summary line for the boot phase.
-			infoSummaries := logs.FilterLevelExact(zap.InfoLevel).All()
-			if len(infoSummaries) != 1 {
-				t.Fatalf("during test-1 open expected 1 INFO summary line, got %d: %+v", len(infoSummaries), infoSummaries)
-			}
-			if infoSummaries[0].Message != "startup: 7 calls were answered from the recording before the first test" {
-				t.Fatalf("summary message = %q, want 7 calls served", infoSummaries[0].Message)
-			}
-			sc := gotTest1[0].ContextMap()
-			if sc["name"] != "mock-startup-section-only" || sc["phase"] != "startup_section" ||
-				sc["recorded_body_bytes"] != int64(len(startupOnlyBody)) ||
-				sc["recorded_body_digest"] != sha256Prefixed([]byte(startupOnlyBody)) {
-				t.Fatalf("unexpected startup_section log: %+v", sc)
-			}
-
-			// 4. Reset for next replay set and restage epoch 2 (BaseTime staging) and serve bootGeneric 5 more times -> emits EXACTLY 1 more DEBUG line.
-			logs.TakeAll()
-			mm.ResetForReplaySession()
-			mm.SeedStartupCutoff(tTest1)
-			mm.SetMocksWithWindow(
-				nil,
-				[]*models.Mock{bootGeneric},
-				models.BaseTime,
-				tTest1.Add(time.Hour),
-			)
-			if proven == "1" {
-				mm.ServeExactPool("boot-epoch-2", []string{bootGeneric.Name})
-			}
-			curGen = bootGeneric
-			for i := 0; i < 5; i++ {
-				nextGen := *curGen
-				if !mm.UpdateUnFilteredMock(curGen, &nextGen) {
-					t.Fatalf("epoch-2 UpdateUnFilteredMock(bootGeneric) iter %d returned false", i)
-				}
-				curGen = &nextGen
-			}
-			gotEpoch2 := logs.FilterMessage("startup mock matched").All()
-			if len(gotEpoch2) != 1 {
-				t.Fatalf("epoch-2 repeated serve (N=5) emitted %d DEBUG logs, want 1: %+v", len(gotEpoch2), gotEpoch2)
-			}
-			if gotEpoch2[0].Level != zap.DebugLevel {
-				t.Fatalf("epoch-2 log level = %v, want DebugLevel", gotEpoch2[0].Level)
-			}
-			if gotEpoch2[0].ContextMap()["name"] != "mock-boot-gen" {
-				t.Fatalf("epoch-2 unexpected log: %+v", gotEpoch2[0].ContextMap())
-			}
-		})
-	}
+			curGen = &nextGen
+		}
+		gotEpoch2 := logs.FilterMessage("startup mock matched").All()
+		if len(gotEpoch2) != 1 {
+			t.Fatalf("epoch-2 repeated serve (N=5) emitted %d DEBUG logs, want 1: %+v", len(gotEpoch2), gotEpoch2)
+		}
+		if gotEpoch2[0].Level != zap.DebugLevel {
+			t.Fatalf("epoch-2 log level = %v, want DebugLevel", gotEpoch2[0].Level)
+		}
+		if gotEpoch2[0].ContextMap()["name"] != "mock-boot-gen" {
+			t.Fatalf("epoch-2 unexpected log: %+v", gotEpoch2[0].ContextMap())
+		}
+	})
 }
 
 func TestStartupMockMatchedDebugLog_SpilledLargeMongoMockAndHydrateRetainsMeta(t *testing.T) {
@@ -862,182 +860,180 @@ func TestStartupWireLog_HTTP1_PartialWriteResetLogsCompleteFalse(t *testing.T) {
 }
 
 func TestStartupWireLog_HTTP1_SmallBodyOmitsDigestAndOncePerEpochBothModes(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("proven="+proven, func(t *testing.T) {
-			core, logs := observer.New(zap.DebugLevel)
-			logger := zap.New(core)
+	proven := "1"
+	t.Run("proven="+proven, func(t *testing.T) {
+		core, logs := observer.New(zap.DebugLevel)
+		logger := zap.New(core)
 
-			t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-			tTest1 := t0.Add(2 * time.Minute)
-			tTest1End := tTest1.Add(10 * time.Second)
+		t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+		tTest1 := t0.Add(2 * time.Minute)
+		tTest1End := tTest1.Add(10 * time.Second)
 
-			smallBoot := &models.Mock{
-				Name: "mock-boot-small-token",
-				Kind: models.HTTP,
-				Spec: models.MockSpec{
-					Metadata:         map[string]string{"type": "config"},
-					ReqTimestampMock: t0.Add(1 * time.Second),
-					ResTimestampMock: t0.Add(2 * time.Second),
-					HTTPReq: &models.HTTPReq{
-						Method:     models.Method("GET"),
-						ProtoMajor: 1,
-						ProtoMinor: 1,
-						URL:        "http://auth.internal/token",
-						Header:     map[string]string{"Host": "auth.internal"},
-					},
-					HTTPResp: &models.HTTPResp{
-						StatusCode: 200,
-						ProtoMajor: 1,
-						ProtoMinor: 1,
-						Header:     map[string]string{"Content-Type": "text/plain", "Content-Length": "15"},
-						Body:       "short-otp-token", // total wire response < 1 KiB (N1)
-					},
+		smallBoot := &models.Mock{
+			Name: "mock-boot-small-token",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "config"},
+				ReqTimestampMock: t0.Add(1 * time.Second),
+				ResTimestampMock: t0.Add(2 * time.Second),
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("GET"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://auth.internal/token",
+					Header:     map[string]string{"Host": "auth.internal"},
 				},
-			}
-			smallBoot.DeriveLifetime()
-
-			sectionMock := &models.Mock{
-				Name: "mock-section-http",
-				Kind: models.HTTP,
-				Spec: models.MockSpec{
-					Metadata:         map[string]string{"type": "config"},
-					ReqTimestampMock: t0.Add(3 * time.Second),
-					ResTimestampMock: t0.Add(4 * time.Second),
-					HTTPReq: &models.HTTPReq{
-						Method:     models.Method("GET"),
-						ProtoMajor: 1,
-						ProtoMinor: 1,
-						URL:        "http://cfg.internal/section",
-						Header:     map[string]string{"Host": "cfg.internal"},
-					},
-					HTTPResp: &models.HTTPResp{
-						StatusCode: 200,
-						ProtoMajor: 1,
-						ProtoMinor: 1,
-						Header:     map[string]string{"Content-Type": "text/plain", "Content-Length": "1500"},
-						Body:       strings.Repeat("Z", 1500),
-					},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					Header:     map[string]string{"Content-Type": "text/plain", "Content-Length": "15"},
+					Body:       "short-otp-token", // total wire response < 1 KiB (N1)
 				},
-			}
-			sectionMock.DeriveLifetime()
+			},
+		}
+		smallBoot.DeriveLifetime()
 
-			perTestMock := &models.Mock{
-				Name: "mock-per-test-http",
-				Kind: models.HTTP,
-				Spec: models.MockSpec{
-					Metadata:         map[string]string{"type": "HTTP_CLIENT", "lifetime": "perTest"},
-					ReqTimestampMock: tTest1.Add(1 * time.Second),
-					ResTimestampMock: tTest1.Add(2 * time.Second),
-					HTTPReq: &models.HTTPReq{
-						Method:     models.Method("GET"),
-						ProtoMajor: 1,
-						ProtoMinor: 1,
-						URL:        "http://orders.internal/v1/orders",
-						Header:     map[string]string{"Host": "orders.internal"},
-					},
-					HTTPResp: &models.HTTPResp{
-						StatusCode: 200,
-						ProtoMajor: 1,
-						ProtoMinor: 1,
-						Header:     map[string]string{"Content-Type": "text/plain", "Content-Length": "1500"},
-						Body:       strings.Repeat("O", 1500),
-					},
+		sectionMock := &models.Mock{
+			Name: "mock-section-http",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "config"},
+				ReqTimestampMock: t0.Add(3 * time.Second),
+				ResTimestampMock: t0.Add(4 * time.Second),
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("GET"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://cfg.internal/section",
+					Header:     map[string]string{"Host": "cfg.internal"},
 				},
-			}
-			perTestMock.DeriveLifetime()
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					Header:     map[string]string{"Content-Type": "text/plain", "Content-Length": "1500"},
+					Body:       strings.Repeat("Z", 1500),
+				},
+			},
+		}
+		sectionMock.DeriveLifetime()
 
-			mm := NewMockManager(nil, nil, logger)
-			t.Cleanup(mm.Close)
-			mm.SeedStartupCutoff(tTest1)
-			mm.SetMocksWithWindow(nil, []*models.Mock{smallBoot}, models.BaseTime, tTest1.Add(time.Hour))
-			if proven == "1" {
-				mm.ServeExactPool("boot", []string{smallBoot.Name})
-			}
+		perTestMock := &models.Mock{
+			Name: "mock-per-test-http",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "HTTP_CLIENT", "lifetime": "perTest"},
+				ReqTimestampMock: tTest1.Add(1 * time.Second),
+				ResTimestampMock: tTest1.Add(2 * time.Second),
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("GET"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://orders.internal/v1/orders",
+					Header:     map[string]string{"Host": "orders.internal"},
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					Header:     map[string]string{"Content-Type": "text/plain", "Content-Length": "1500"},
+					Body:       strings.Repeat("O", 1500),
+				},
+			},
+		}
+		perTestMock.DeriveLifetime()
 
-			// Wrap in scopedMockDb to verify StartupServeTracker forwarding too!
-			scoped := &scopedMockDb{MockMemDb: mm}
-			var firstWire []byte
-			for i := 0; i < 5; i++ {
-				db := integrations.MockMemDb(mm)
-				if i%2 == 1 {
-					db = scoped
-				}
-				w := sendHTTPThroughMockOutgoing(t, logger, db, "GET /token HTTP/1.1\r\nHost: auth.internal\r\n\r\n")
-				if i == 0 {
-					firstWire = w
-				}
-			}
-			if len(firstWire) >= 1024 {
-				t.Fatalf("expected small wire response < 1024 bytes, got %d", len(firstWire))
-			}
+		mm := NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SeedStartupCutoff(tTest1)
+		mm.SetMocksWithWindow(nil, []*models.Mock{smallBoot}, models.BaseTime, tTest1.Add(time.Hour))
+		if proven == "1" {
+			mm.ServeExactPool("boot", []string{smallBoot.Name})
+		}
 
-			entries := logs.FilterMessage("startup mock served").All()
-			if len(entries) != 1 {
-				t.Fatalf("epoch-1 N=5 HTTP/1 serves emitted %d DEBUG logs, want 1: %+v", len(entries), entries)
+		// Wrap in scopedMockDb to verify StartupServeTracker forwarding too!
+		scoped := &scopedMockDb{MockMemDb: mm}
+		var firstWire []byte
+		for i := 0; i < 5; i++ {
+			db := integrations.MockMemDb(mm)
+			if i%2 == 1 {
+				db = scoped
 			}
-			if entries[0].Level != zap.DebugLevel {
-				t.Fatalf("small boot HTTP/1 log level = %v, want DebugLevel", entries[0].Level)
+			w := sendHTTPThroughMockOutgoing(t, logger, db, "GET /token HTTP/1.1\r\nHost: auth.internal\r\n\r\n")
+			if i == 0 {
+				firstWire = w
 			}
-			c := entries[0].ContextMap()
-			if c["name"] != "mock-boot-small-token" || c["phase"] != "boot" ||
-				c["written_bytes"] != int64(len(firstWire)) || c["complete"] != true {
-				t.Fatalf("small boot HTTP/1 log mismatch: %+v", c)
-			}
-			if _, hasDigest := c["wire_digest"]; hasDigest {
-				t.Fatalf("small (< 1 KiB) HTTP/1 response unexpectedly logged wire_digest: %+v", c)
-			}
+		}
+		if len(firstWire) >= 1024 {
+			t.Fatalf("expected small wire response < 1024 bytes, got %d", len(firstWire))
+		}
 
-			// Open test 1: per-test HTTP/1 mock emits 0 DEBUG lines; explicit startup_section HTTP/1 mock emits 1 with phase="startup_section".
-			logs.TakeAll()
-			mm.SetMocksWithWindowThreeTier(
-				[]*models.Mock{perTestMock},
-				[]*models.Mock{smallBoot, sectionMock},
-				[]*models.Mock{smallBoot, sectionMock},
-				tTest1,
-				tTest1End,
-			)
-			if proven == "1" {
-				mm.OpenExactTest("test-1", []*models.Mock{perTestMock}, nil)
-			}
-			_ = sendHTTPThroughMockOutgoing(t, logger, mm, "GET /v1/orders HTTP/1.1\r\nHost: orders.internal\r\n\r\n")
-			sectionWire := sendHTTPThroughMockOutgoing(t, logger, scoped, "GET /section HTTP/1.1\r\nHost: cfg.internal\r\n\r\n")
+		entries := logs.FilterMessage("startup mock served").All()
+		if len(entries) != 1 {
+			t.Fatalf("epoch-1 N=5 HTTP/1 serves emitted %d DEBUG logs, want 1: %+v", len(entries), entries)
+		}
+		if entries[0].Level != zap.DebugLevel {
+			t.Fatalf("small boot HTTP/1 log level = %v, want DebugLevel", entries[0].Level)
+		}
+		c := entries[0].ContextMap()
+		if c["name"] != "mock-boot-small-token" || c["phase"] != "boot" ||
+			c["written_bytes"] != int64(len(firstWire)) || c["complete"] != true {
+			t.Fatalf("small boot HTTP/1 log mismatch: %+v", c)
+		}
+		if _, hasDigest := c["wire_digest"]; hasDigest {
+			t.Fatalf("small (< 1 KiB) HTTP/1 response unexpectedly logged wire_digest: %+v", c)
+		}
 
-			gotTest1 := logs.FilterMessage("startup mock served").All()
-			if len(gotTest1) != 1 {
-				t.Fatalf("test-1 expected 1 DEBUG log (sectionMock only), got %d: %+v", len(gotTest1), gotTest1)
-			}
-			if gotTest1[0].Level != zap.DebugLevel {
-				t.Fatalf("startup_section HTTP/1 log level = %v, want DebugLevel", gotTest1[0].Level)
-			}
-			sc := gotTest1[0].ContextMap()
-			if sc["name"] != "mock-section-http" || sc["phase"] != "startup_section" ||
-				sc["written_bytes"] != int64(len(sectionWire)) || sc["wire_digest"] != sha256Prefixed(sectionWire) || sc["complete"] != true {
-				t.Fatalf("startup_section HTTP/1 log mismatch: %+v", sc)
-			}
+		// Open test 1: per-test HTTP/1 mock emits 0 DEBUG lines; explicit startup_section HTTP/1 mock emits 1 with phase="startup_section".
+		logs.TakeAll()
+		mm.SetMocksWithWindowThreeTier(
+			[]*models.Mock{perTestMock},
+			[]*models.Mock{smallBoot, sectionMock},
+			[]*models.Mock{smallBoot, sectionMock},
+			tTest1,
+			tTest1End,
+		)
+		if proven == "1" {
+			mm.OpenExactTest("test-1", []*models.Mock{perTestMock}, nil)
+		}
+		_ = sendHTTPThroughMockOutgoing(t, logger, mm, "GET /v1/orders HTTP/1.1\r\nHost: orders.internal\r\n\r\n")
+		sectionWire := sendHTTPThroughMockOutgoing(t, logger, scoped, "GET /section HTTP/1.1\r\nHost: cfg.internal\r\n\r\n")
 
-			// Reset for next set and restage epoch 2 -> serving smallBoot again emits 1 more DEBUG line (total 2 for smallBoot across epochs).
-			logs.TakeAll()
-			mm.ResetForReplaySession()
-			mm.SeedStartupCutoff(tTest1)
-			mm.SetMocksWithWindow(nil, []*models.Mock{smallBoot}, models.BaseTime, tTest1.Add(time.Hour))
-			if proven == "1" {
-				mm.ServeExactPool("boot-2", []string{smallBoot.Name})
-			}
-			_ = sendHTTPThroughMockOutgoing(t, logger, scoped, "GET /token HTTP/1.1\r\nHost: auth.internal\r\n\r\n")
-			_ = sendHTTPThroughMockOutgoing(t, logger, mm, "GET /token HTTP/1.1\r\nHost: auth.internal\r\n\r\n")
-			gotEpoch2 := logs.FilterMessage("startup mock served").All()
-			if len(gotEpoch2) != 1 {
-				t.Fatalf("epoch-2 HTTP/1 serves emitted %d DEBUG logs, want 1: %+v", len(gotEpoch2), gotEpoch2)
-			}
-			if gotEpoch2[0].Level != zap.DebugLevel {
-				t.Fatalf("epoch-2 HTTP/1 log level = %v, want DebugLevel", gotEpoch2[0].Level)
-			}
-			if gotEpoch2[0].ContextMap()["name"] != "mock-boot-small-token" {
-				t.Fatalf("epoch-2 unexpected log: %+v", gotEpoch2[0].ContextMap())
-			}
-		})
-	}
+		gotTest1 := logs.FilterMessage("startup mock served").All()
+		if len(gotTest1) != 1 {
+			t.Fatalf("test-1 expected 1 DEBUG log (sectionMock only), got %d: %+v", len(gotTest1), gotTest1)
+		}
+		if gotTest1[0].Level != zap.DebugLevel {
+			t.Fatalf("startup_section HTTP/1 log level = %v, want DebugLevel", gotTest1[0].Level)
+		}
+		sc := gotTest1[0].ContextMap()
+		if sc["name"] != "mock-section-http" || sc["phase"] != "startup_section" ||
+			sc["written_bytes"] != int64(len(sectionWire)) || sc["wire_digest"] != sha256Prefixed(sectionWire) || sc["complete"] != true {
+			t.Fatalf("startup_section HTTP/1 log mismatch: %+v", sc)
+		}
+
+		// Reset for next set and restage epoch 2 -> serving smallBoot again emits 1 more DEBUG line (total 2 for smallBoot across epochs).
+		logs.TakeAll()
+		mm.ResetForReplaySession()
+		mm.SeedStartupCutoff(tTest1)
+		mm.SetMocksWithWindow(nil, []*models.Mock{smallBoot}, models.BaseTime, tTest1.Add(time.Hour))
+		if proven == "1" {
+			mm.ServeExactPool("boot-2", []string{smallBoot.Name})
+		}
+		_ = sendHTTPThroughMockOutgoing(t, logger, scoped, "GET /token HTTP/1.1\r\nHost: auth.internal\r\n\r\n")
+		_ = sendHTTPThroughMockOutgoing(t, logger, mm, "GET /token HTTP/1.1\r\nHost: auth.internal\r\n\r\n")
+		gotEpoch2 := logs.FilterMessage("startup mock served").All()
+		if len(gotEpoch2) != 1 {
+			t.Fatalf("epoch-2 HTTP/1 serves emitted %d DEBUG logs, want 1: %+v", len(gotEpoch2), gotEpoch2)
+		}
+		if gotEpoch2[0].Level != zap.DebugLevel {
+			t.Fatalf("epoch-2 HTTP/1 log level = %v, want DebugLevel", gotEpoch2[0].Level)
+		}
+		if gotEpoch2[0].ContextMap()["name"] != "mock-boot-small-token" {
+			t.Fatalf("epoch-2 unexpected log: %+v", gotEpoch2[0].ContextMap())
+		}
+	})
 }
 
 func TestStartupMockServedDebugLog_BareManagerAndRefusedConsumeSilent(t *testing.T) {
@@ -1167,115 +1163,113 @@ func TestStartupWireLog_HTTP1_IncompleteDoesNotBurnEpochSlot(t *testing.T) {
 		return m
 	}
 
-	{
-		proven := "1"
-		t.Run("proven="+proven, func(t *testing.T) {
+	proven := "1"
+	t.Run("proven="+proven, func(t *testing.T) {
 
-			t.Run("reset_then_good_retry_then_third_silent", func(t *testing.T) {
-				core, logs := observer.New(zap.DebugLevel)
-				logger := zap.New(core)
+		t.Run("reset_then_good_retry_then_third_silent", func(t *testing.T) {
+			core, logs := observer.New(zap.DebugLevel)
+			logger := zap.New(core)
 
-				m := newBootMock("mock-boot-retry-once")
-				mm := NewMockManager(nil, nil, logger)
-				t.Cleanup(mm.Close)
-				mm.SeedStartupCutoff(tTest1)
-				mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, tTest1.Add(time.Hour))
-				if proven == "1" {
-					mm.ServeExactPool("boot", []string{m.Name})
-				}
+			m := newBootMock("mock-boot-retry-once")
+			mm := NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SeedStartupCutoff(tTest1)
+			mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, tTest1.Add(time.Hour))
+			if proven == "1" {
+				mm.ServeExactPool("boot", []string{m.Name})
+			}
 
-				partialWire := sendHTTPThroughPartialFail(t, logger, mm, rawReq, cutAt)
-				fullWire := sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
-				_ = sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
+			partialWire := sendHTTPThroughPartialFail(t, logger, mm, rawReq, cutAt)
+			fullWire := sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
+			_ = sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
 
-				entries := logs.FilterMessage("startup mock served").All()
-				if len(entries) != 2 {
-					t.Fatalf("got %d 'startup mock served' logs, want 2 (1 WARN complete=false + 1 DEBUG complete=true): %+v", len(entries), entries)
-				}
-				if entries[0].Level != zap.WarnLevel {
-					t.Fatalf("first (reset) log level = %v, want WarnLevel", entries[0].Level)
-				}
-				if entries[1].Level != zap.DebugLevel {
-					t.Fatalf("second (retry complete) log level = %v, want DebugLevel", entries[1].Level)
-				}
-				c0 := entries[0].ContextMap()
-				if c0["name"] != m.Name || c0["phase"] != "boot" || c0["complete"] != false ||
-					c0["written_bytes"] != int64(cutAt) || c0["wire_digest"] != sha256Prefixed(partialWire) ||
-					c0["incomplete_attempts"] != int64(1) {
-					t.Fatalf("first (reset) log mismatch: got %+v, want complete=false written_bytes=%d digest=%s incomplete_attempts=1",
-						c0, cutAt, sha256Prefixed(partialWire))
-				}
-				if _, hasSuppressed := c0["further_incomplete_suppressed"]; hasSuppressed {
-					t.Fatalf("first (reset) log unexpectedly set further_incomplete_suppressed: %+v", c0)
-				}
-				c1 := entries[1].ContextMap()
-				if c1["name"] != m.Name || c1["phase"] != "boot" || c1["complete"] != true ||
-					c1["written_bytes"] != int64(len(fullWire)) || c1["wire_digest"] != sha256Prefixed(fullWire) ||
-					c1["incomplete_attempts"] != int64(1) {
-					t.Fatalf("second (retry) log mismatch: got %+v, want complete=true written_bytes=%d digest=%s incomplete_attempts=1",
-						c1, len(fullWire), sha256Prefixed(fullWire))
-				}
-			})
-
-			t.Run("five_resets_bounded_to_three_then_good_retry_logs", func(t *testing.T) {
-				core, logs := observer.New(zap.DebugLevel)
-				logger := zap.New(core)
-
-				m := newBootMock("mock-boot-reset-storm")
-				mm := NewMockManager(nil, nil, logger)
-				t.Cleanup(mm.Close)
-				mm.SeedStartupCutoff(tTest1)
-				mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, tTest1.Add(time.Hour))
-				if proven == "1" {
-					mm.ServeExactPool("boot", []string{m.Name})
-				}
-
-				var partialWire []byte
-				for i := 0; i < 5; i++ {
-					partialWire = sendHTTPThroughPartialFail(t, logger, mm, rawReq, cutAt)
-				}
-				if got := logs.FilterMessage("startup mock served").All(); len(got) != 3 {
-					t.Fatalf("5 consecutive resets emitted %d WARN logs, want 3 (bounded)", len(got))
-				}
-
-				fullWire := sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
-				_ = sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
-
-				entries := logs.FilterMessage("startup mock served").All()
-				if len(entries) != 4 {
-					t.Fatalf("got %d total 'startup mock served' logs, want 4 (3 WARN complete=false + 1 DEBUG complete=true): %+v", len(entries), entries)
-				}
-				for i := 0; i < 3; i++ {
-					if entries[i].Level != zap.WarnLevel {
-						t.Fatalf("incomplete log[%d] level = %v, want WarnLevel", i, entries[i].Level)
-					}
-					c := entries[i].ContextMap()
-					if c["name"] != m.Name || c["complete"] != false ||
-						c["written_bytes"] != int64(cutAt) || c["wire_digest"] != sha256Prefixed(partialWire) ||
-						c["incomplete_attempts"] != int64(i+1) {
-						t.Fatalf("incomplete log[%d] mismatch: %+v", i, c)
-					}
-					if i == 2 {
-						if c["further_incomplete_suppressed"] != true {
-							t.Fatalf("cap incomplete log[%d] missing further_incomplete_suppressed=true: %+v", i, c)
-						}
-					} else if _, hasSuppressed := c["further_incomplete_suppressed"]; hasSuppressed {
-						t.Fatalf("pre-cap incomplete log[%d] unexpectedly set further_incomplete_suppressed: %+v", i, c)
-					}
-				}
-				if entries[3].Level != zap.DebugLevel {
-					t.Fatalf("final complete log level = %v, want DebugLevel", entries[3].Level)
-				}
-				cFinal := entries[3].ContextMap()
-				if cFinal["name"] != m.Name || cFinal["phase"] != "boot" || cFinal["complete"] != true ||
-					cFinal["written_bytes"] != int64(len(fullWire)) || cFinal["wire_digest"] != sha256Prefixed(fullWire) ||
-					cFinal["incomplete_attempts"] != int64(5) {
-					t.Fatalf("final complete log mismatch: got %+v, want complete=true written_bytes=%d digest=%s incomplete_attempts=5",
-						cFinal, len(fullWire), sha256Prefixed(fullWire))
-				}
-			})
+			entries := logs.FilterMessage("startup mock served").All()
+			if len(entries) != 2 {
+				t.Fatalf("got %d 'startup mock served' logs, want 2 (1 WARN complete=false + 1 DEBUG complete=true): %+v", len(entries), entries)
+			}
+			if entries[0].Level != zap.WarnLevel {
+				t.Fatalf("first (reset) log level = %v, want WarnLevel", entries[0].Level)
+			}
+			if entries[1].Level != zap.DebugLevel {
+				t.Fatalf("second (retry complete) log level = %v, want DebugLevel", entries[1].Level)
+			}
+			c0 := entries[0].ContextMap()
+			if c0["name"] != m.Name || c0["phase"] != "boot" || c0["complete"] != false ||
+				c0["written_bytes"] != int64(cutAt) || c0["wire_digest"] != sha256Prefixed(partialWire) ||
+				c0["incomplete_attempts"] != int64(1) {
+				t.Fatalf("first (reset) log mismatch: got %+v, want complete=false written_bytes=%d digest=%s incomplete_attempts=1",
+					c0, cutAt, sha256Prefixed(partialWire))
+			}
+			if _, hasSuppressed := c0["further_incomplete_suppressed"]; hasSuppressed {
+				t.Fatalf("first (reset) log unexpectedly set further_incomplete_suppressed: %+v", c0)
+			}
+			c1 := entries[1].ContextMap()
+			if c1["name"] != m.Name || c1["phase"] != "boot" || c1["complete"] != true ||
+				c1["written_bytes"] != int64(len(fullWire)) || c1["wire_digest"] != sha256Prefixed(fullWire) ||
+				c1["incomplete_attempts"] != int64(1) {
+				t.Fatalf("second (retry) log mismatch: got %+v, want complete=true written_bytes=%d digest=%s incomplete_attempts=1",
+					c1, len(fullWire), sha256Prefixed(fullWire))
+			}
 		})
-	}
+
+		t.Run("five_resets_bounded_to_three_then_good_retry_logs", func(t *testing.T) {
+			core, logs := observer.New(zap.DebugLevel)
+			logger := zap.New(core)
+
+			m := newBootMock("mock-boot-reset-storm")
+			mm := NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SeedStartupCutoff(tTest1)
+			mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, tTest1.Add(time.Hour))
+			if proven == "1" {
+				mm.ServeExactPool("boot", []string{m.Name})
+			}
+
+			var partialWire []byte
+			for i := 0; i < 5; i++ {
+				partialWire = sendHTTPThroughPartialFail(t, logger, mm, rawReq, cutAt)
+			}
+			if got := logs.FilterMessage("startup mock served").All(); len(got) != 3 {
+				t.Fatalf("5 consecutive resets emitted %d WARN logs, want 3 (bounded)", len(got))
+			}
+
+			fullWire := sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
+			_ = sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
+
+			entries := logs.FilterMessage("startup mock served").All()
+			if len(entries) != 4 {
+				t.Fatalf("got %d total 'startup mock served' logs, want 4 (3 WARN complete=false + 1 DEBUG complete=true): %+v", len(entries), entries)
+			}
+			for i := 0; i < 3; i++ {
+				if entries[i].Level != zap.WarnLevel {
+					t.Fatalf("incomplete log[%d] level = %v, want WarnLevel", i, entries[i].Level)
+				}
+				c := entries[i].ContextMap()
+				if c["name"] != m.Name || c["complete"] != false ||
+					c["written_bytes"] != int64(cutAt) || c["wire_digest"] != sha256Prefixed(partialWire) ||
+					c["incomplete_attempts"] != int64(i+1) {
+					t.Fatalf("incomplete log[%d] mismatch: %+v", i, c)
+				}
+				if i == 2 {
+					if c["further_incomplete_suppressed"] != true {
+						t.Fatalf("cap incomplete log[%d] missing further_incomplete_suppressed=true: %+v", i, c)
+					}
+				} else if _, hasSuppressed := c["further_incomplete_suppressed"]; hasSuppressed {
+					t.Fatalf("pre-cap incomplete log[%d] unexpectedly set further_incomplete_suppressed: %+v", i, c)
+				}
+			}
+			if entries[3].Level != zap.DebugLevel {
+				t.Fatalf("final complete log level = %v, want DebugLevel", entries[3].Level)
+			}
+			cFinal := entries[3].ContextMap()
+			if cFinal["name"] != m.Name || cFinal["phase"] != "boot" || cFinal["complete"] != true ||
+				cFinal["written_bytes"] != int64(len(fullWire)) || cFinal["wire_digest"] != sha256Prefixed(fullWire) ||
+				cFinal["incomplete_attempts"] != int64(5) {
+				t.Fatalf("final complete log mismatch: got %+v, want complete=true written_bytes=%d digest=%s incomplete_attempts=5",
+					cFinal, len(fullWire), sha256Prefixed(fullWire))
+			}
+		})
+	})
 
 	t.Run("concurrent_unsealed_overlap_and_reset_clears_state", func(t *testing.T) {
 		core, logs := observer.New(zap.DebugLevel)
@@ -1690,480 +1684,472 @@ func TestStartupServedLog_RetainStartupClearsBootPhase(t *testing.T) {
 }
 
 func TestStartupServeSummary_300MocksSingleInfoLineAndZeroClaimMap(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("proven="+proven, func(t *testing.T) {
-			core, logs := observer.New(zap.InfoLevel)
-			logger := zap.New(core)
+	proven := "1"
+	t.Run("proven="+proven, func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		logger := zap.New(core)
 
-			t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-			tTest1 := t0.Add(2 * time.Minute)
-			tTest1End := tTest1.Add(10 * time.Second)
-			tTest2 := tTest1End.Add(5 * time.Second)
-			tTest2End := tTest2.Add(10 * time.Second)
+		t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+		tTest1 := t0.Add(2 * time.Minute)
+		tTest1End := tTest1.Add(10 * time.Second)
+		tTest2 := tTest1End.Add(5 * time.Second)
+		tTest2End := tTest2.Add(10 * time.Second)
 
-			const (
-				mongoCount    = 260
-				postgresCount = 39
-				httpCount     = 1
-				totalMocks    = mongoCount + postgresCount + httpCount
-			)
-			bootFiltered := make([]*models.Mock, 0, totalMocks)
-			poolNames := make([]string, 0, totalMocks)
+		const (
+			mongoCount    = 260
+			postgresCount = 39
+			httpCount     = 1
+			totalMocks    = mongoCount + postgresCount + httpCount
+		)
+		bootFiltered := make([]*models.Mock, 0, totalMocks)
+		poolNames := make([]string, 0, totalMocks)
 
-			for i := 0; i < mongoCount; i++ {
-				m := &models.Mock{
-					Name: fmt.Sprintf("mock-boot-mongo-%03d", i),
-					Kind: models.Mongo,
-					Spec: models.MockSpec{
-						Metadata:         map[string]string{"lifetime": "perTest"},
-						ReqTimestampMock: t0.Add(time.Duration(i+1) * time.Millisecond),
-						ResTimestampMock: t0.Add(time.Duration(i+2) * time.Millisecond),
-						MongoResponses: []models.MongoResponse{{
-							Header:  &models.MongoHeader{Opcode: 2013},
-							Message: &models.MongoOpMessage{Sections: []string{`{"ok":1}`}},
-						}},
-					},
-				}
-				m.DeriveLifetime()
-				bootFiltered = append(bootFiltered, m)
-				poolNames = append(poolNames, m.Name)
-			}
-			for i := 0; i < postgresCount; i++ {
-				m := &models.Mock{
-					Name: fmt.Sprintf("mock-boot-pg-%03d", i),
-					Kind: models.PostgresV2,
-					Spec: models.MockSpec{
-						Metadata:         map[string]string{"lifetime": "perTest"},
-						ReqTimestampMock: t0.Add(time.Duration(500+i) * time.Millisecond),
-						ResTimestampMock: t0.Add(time.Duration(501+i) * time.Millisecond),
-					},
-				}
-				m.DeriveLifetime()
-				bootFiltered = append(bootFiltered, m)
-				poolNames = append(poolNames, m.Name)
-			}
-			httpBoot := &models.Mock{
-				Name: "mock-boot-http-001",
-				Kind: models.HTTP,
-				Spec: models.MockSpec{
-					Metadata:         map[string]string{"type": "HTTP_CLIENT", "lifetime": "perTest"},
-					ReqTimestampMock: t0.Add(900 * time.Millisecond),
-					ResTimestampMock: t0.Add(901 * time.Millisecond),
-					HTTPReq: &models.HTTPReq{
-						Method:     models.Method("GET"),
-						ProtoMajor: 1,
-						ProtoMinor: 1,
-						URL:        "http://cfg.internal/v1/init",
-						Header:     map[string]string{"Host": "cfg.internal"},
-					},
-					HTTPResp: &models.HTTPResp{
-						StatusCode: 200,
-						ProtoMajor: 1,
-						ProtoMinor: 1,
-						Header:     map[string]string{"Content-Type": "text/plain", "Content-Length": "1500"},
-						Body:       strings.Repeat("B", 1500),
-					},
-				},
-			}
-			httpBoot.DeriveLifetime()
-			bootFiltered = append(bootFiltered, httpBoot)
-			poolNames = append(poolNames, httpBoot.Name)
-
-			perTest1 := &models.Mock{
-				Name: "mock-test-1",
+		for i := 0; i < mongoCount; i++ {
+			m := &models.Mock{
+				Name: fmt.Sprintf("mock-boot-mongo-%03d", i),
 				Kind: models.Mongo,
 				Spec: models.MockSpec{
 					Metadata:         map[string]string{"lifetime": "perTest"},
-					ReqTimestampMock: tTest1.Add(time.Second),
-					ResTimestampMock: tTest1.Add(2 * time.Second),
+					ReqTimestampMock: t0.Add(time.Duration(i+1) * time.Millisecond),
+					ResTimestampMock: t0.Add(time.Duration(i+2) * time.Millisecond),
+					MongoResponses: []models.MongoResponse{{
+						Header:  &models.MongoHeader{Opcode: 2013},
+						Message: &models.MongoOpMessage{Sections: []string{`{"ok":1}`}},
+					}},
 				},
 			}
-			perTest1.DeriveLifetime()
-			perTest2 := &models.Mock{
-				Name: "mock-test-2",
-				Kind: models.Mongo,
+			m.DeriveLifetime()
+			bootFiltered = append(bootFiltered, m)
+			poolNames = append(poolNames, m.Name)
+		}
+		for i := 0; i < postgresCount; i++ {
+			m := &models.Mock{
+				Name: fmt.Sprintf("mock-boot-pg-%03d", i),
+				Kind: models.PostgresV2,
 				Spec: models.MockSpec{
 					Metadata:         map[string]string{"lifetime": "perTest"},
-					ReqTimestampMock: tTest2.Add(time.Second),
-					ResTimestampMock: tTest2.Add(2 * time.Second),
+					ReqTimestampMock: t0.Add(time.Duration(500+i) * time.Millisecond),
+					ResTimestampMock: t0.Add(time.Duration(501+i) * time.Millisecond),
 				},
 			}
-			perTest2.DeriveLifetime()
+			m.DeriveLifetime()
+			bootFiltered = append(bootFiltered, m)
+			poolNames = append(poolNames, m.Name)
+		}
+		httpBoot := &models.Mock{
+			Name: "mock-boot-http-001",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "HTTP_CLIENT", "lifetime": "perTest"},
+				ReqTimestampMock: t0.Add(900 * time.Millisecond),
+				ResTimestampMock: t0.Add(901 * time.Millisecond),
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("GET"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://cfg.internal/v1/init",
+					Header:     map[string]string{"Host": "cfg.internal"},
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					Header:     map[string]string{"Content-Type": "text/plain", "Content-Length": "1500"},
+					Body:       strings.Repeat("B", 1500),
+				},
+			},
+		}
+		httpBoot.DeriveLifetime()
+		bootFiltered = append(bootFiltered, httpBoot)
+		poolNames = append(poolNames, httpBoot.Name)
 
-			mm := NewMockManager(nil, nil, logger)
-			t.Cleanup(mm.Close)
-			mm.SeedStartupCutoff(tTest1)
-			mm.SetMocksWithWindow(bootFiltered, nil, models.BaseTime, tTest2End.Add(time.Hour))
-			if proven == "1" {
-				mm.ServeExactPool("boot", poolNames)
-			}
+		perTest1 := &models.Mock{
+			Name: "mock-test-1",
+			Kind: models.Mongo,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"lifetime": "perTest"},
+				ReqTimestampMock: tTest1.Add(time.Second),
+				ResTimestampMock: tTest1.Add(2 * time.Second),
+			},
+		}
+		perTest1.DeriveLifetime()
+		perTest2 := &models.Mock{
+			Name: "mock-test-2",
+			Kind: models.Mongo,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"lifetime": "perTest"},
+				ReqTimestampMock: tTest2.Add(time.Second),
+				ResTimestampMock: tTest2.Add(2 * time.Second),
+			},
+		}
+		perTest2.DeriveLifetime()
 
-			// Serve all 299 non-HTTP mocks and the 1 HTTP/1 mock during startup.
-			for _, mk := range bootFiltered[:mongoCount+postgresCount] {
-				if !mm.DeleteFilteredMock(*mk) {
-					t.Fatalf("DeleteFilteredMock(%s) returned false", mk.Name)
-				}
-			}
-			_ = sendHTTPThroughMockOutgoing(t, logger, mm, "GET /v1/init HTTP/1.1\r\nHost: cfg.internal\r\n\r\n")
+		mm := NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SeedStartupCutoff(tTest1)
+		mm.SetMocksWithWindow(bootFiltered, nil, models.BaseTime, tTest2End.Add(time.Hour))
+		if proven == "1" {
+			mm.ServeExactPool("boot", poolNames)
+		}
 
-			// During startup at INFO level: zero per-mock lines, zero claim map allocations.
-			if got := logs.All(); len(got) != 0 {
-				t.Fatalf("during startup at INFO level expected 0 log lines, got %d: %+v", len(got), got)
+		// Serve all 299 non-HTTP mocks and the 1 HTTP/1 mock during startup.
+		for _, mk := range bootFiltered[:mongoCount+postgresCount] {
+			if !mm.DeleteFilteredMock(*mk) {
+				t.Fatalf("DeleteFilteredMock(%s) returned false", mk.Name)
 			}
-			mm.startupLoggedMu.Lock()
-			hasClaimMap := mm.startupLogged != nil
-			hasIncompleteMap := mm.startupWireIncomplete != nil
-			mm.startupLoggedMu.Unlock()
-			if hasClaimMap || hasIncompleteMap {
-				t.Fatalf("INFO-level startup serves must not allocate claim/incomplete maps: startupLogged=%v startupWireIncomplete=%v",
-					hasClaimMap, hasIncompleteMap)
-			}
+		}
+		_ = sendHTTPThroughMockOutgoing(t, logger, mm, "GET /v1/init HTTP/1.1\r\nHost: cfg.internal\r\n\r\n")
 
-			// Start test 1 -> ends startup phase and emits EXACTLY ONE INFO summary line.
-			if proven == "1" {
-				mm.OpenExactTest("test-1", []*models.Mock{perTest1}, nil)
-			} else {
-				mm.SetMocksWithWindow([]*models.Mock{perTest1}, nil, tTest1, tTest1End)
-			}
-			if !mm.DeleteFilteredMock(*perTest1) {
-				t.Fatal("DeleteFilteredMock(perTest1) returned false")
-			}
+		// During startup at INFO level: zero per-mock lines, zero claim map allocations.
+		if got := logs.All(); len(got) != 0 {
+			t.Fatalf("during startup at INFO level expected 0 log lines, got %d: %+v", len(got), got)
+		}
+		mm.startupLoggedMu.Lock()
+		hasClaimMap := mm.startupLogged != nil
+		hasIncompleteMap := mm.startupWireIncomplete != nil
+		mm.startupLoggedMu.Unlock()
+		if hasClaimMap || hasIncompleteMap {
+			t.Fatalf("INFO-level startup serves must not allocate claim/incomplete maps: startupLogged=%v startupWireIncomplete=%v",
+				hasClaimMap, hasIncompleteMap)
+		}
 
-			// Start test 2 and close -> must NOT emit any additional INFO line.
-			if proven == "1" {
-				mm.OpenExactTest("test-2", []*models.Mock{perTest2}, nil)
-			} else {
-				mm.SetMocksWithWindow([]*models.Mock{perTest2}, nil, tTest2, tTest2End)
-			}
-			if !mm.DeleteFilteredMock(*perTest2) {
-				t.Fatal("DeleteFilteredMock(perTest2) returned false")
-			}
-			mm.Close()
+		// Start test 1 -> ends startup phase and emits EXACTLY ONE INFO summary line.
+		if proven == "1" {
+			mm.OpenExactTest("test-1", []*models.Mock{perTest1}, nil)
+		} else {
+			mm.SetMocksWithWindow([]*models.Mock{perTest1}, nil, tTest1, tTest1End)
+		}
+		if !mm.DeleteFilteredMock(*perTest1) {
+			t.Fatal("DeleteFilteredMock(perTest1) returned false")
+		}
 
-			infoLogs := logs.FilterLevelExact(zap.InfoLevel).All()
-			if len(infoLogs) != 1 {
-				t.Fatalf("300 startup mocks at INFO level emitted %d INFO lines, want exactly 1: %+v", len(infoLogs), infoLogs)
-			}
-			if logs.FilterMessage("startup mock matched").Len() != 0 || logs.FilterMessage("startup mock served").Len() != 0 {
-				t.Fatalf("unexpected per-mock lines at INFO level: %+v", logs.All())
-			}
-			entry := infoLogs[0]
-			wantMsg := fmt.Sprintf("startup: %d calls were answered from the recording before the first test", totalMocks)
-			if entry.Message != wantMsg {
-				t.Fatalf("summary message = %q, want %q", entry.Message, wantMsg)
-			}
-			cm := entry.ContextMap()
-			if cm["served"] != int64(totalMocks) || cm["incomplete"] != int64(0) {
-				t.Fatalf("summary counts mismatch: %+v", cm)
-			}
-			byKind, ok := cm["by_kind"].(map[string]any)
-			if !ok {
-				t.Fatalf("summary missing by_kind map: %+v", cm)
-			}
-			if byKind[string(models.Mongo)] != mongoCount ||
-				byKind[string(models.PostgresV2)] != postgresCount ||
-				byKind[string(models.HTTP)] != httpCount ||
-				len(byKind) != 3 {
-				t.Fatalf("by_kind = %+v, want Mongo=%d PostgresV2=%d Http=%d", byKind, mongoCount, postgresCount, httpCount)
-			}
-		})
-	}
+		// Start test 2 and close -> must NOT emit any additional INFO line.
+		if proven == "1" {
+			mm.OpenExactTest("test-2", []*models.Mock{perTest2}, nil)
+		} else {
+			mm.SetMocksWithWindow([]*models.Mock{perTest2}, nil, tTest2, tTest2End)
+		}
+		if !mm.DeleteFilteredMock(*perTest2) {
+			t.Fatal("DeleteFilteredMock(perTest2) returned false")
+		}
+		mm.Close()
+
+		infoLogs := logs.FilterLevelExact(zap.InfoLevel).All()
+		if len(infoLogs) != 1 {
+			t.Fatalf("300 startup mocks at INFO level emitted %d INFO lines, want exactly 1: %+v", len(infoLogs), infoLogs)
+		}
+		if logs.FilterMessage("startup mock matched").Len() != 0 || logs.FilterMessage("startup mock served").Len() != 0 {
+			t.Fatalf("unexpected per-mock lines at INFO level: %+v", logs.All())
+		}
+		entry := infoLogs[0]
+		wantMsg := fmt.Sprintf("startup: %d calls were answered from the recording before the first test", totalMocks)
+		if entry.Message != wantMsg {
+			t.Fatalf("summary message = %q, want %q", entry.Message, wantMsg)
+		}
+		cm := entry.ContextMap()
+		if cm["served"] != int64(totalMocks) || cm["incomplete"] != int64(0) {
+			t.Fatalf("summary counts mismatch: %+v", cm)
+		}
+		byKind, ok := cm["by_kind"].(map[string]any)
+		if !ok {
+			t.Fatalf("summary missing by_kind map: %+v", cm)
+		}
+		if byKind[string(models.Mongo)] != mongoCount ||
+			byKind[string(models.PostgresV2)] != postgresCount ||
+			byKind[string(models.HTTP)] != httpCount ||
+			len(byKind) != 3 {
+			t.Fatalf("by_kind = %+v, want Mongo=%d PostgresV2=%d Http=%d", byKind, mongoCount, postgresCount, httpCount)
+		}
+	})
 }
 
 func TestStartupServeSummary_ZeroStartupCallsEmitsNoInfoLine(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("proven="+proven, func(t *testing.T) {
-			core, logs := observer.New(zap.InfoLevel)
-			logger := zap.New(core)
+	proven := "1"
+	t.Run("proven="+proven, func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		logger := zap.New(core)
 
-			t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-			tTest1 := t0.Add(2 * time.Minute)
-			tTest1End := tTest1.Add(10 * time.Second)
+		t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+		tTest1 := t0.Add(2 * time.Minute)
+		tTest1End := tTest1.Add(10 * time.Second)
 
-			perTest := &models.Mock{
-				Name: "mock-test-only",
-				Kind: models.Mongo,
-				Spec: models.MockSpec{
-					Metadata:         map[string]string{"lifetime": "perTest"},
-					ReqTimestampMock: tTest1.Add(time.Second),
-					ResTimestampMock: tTest1.Add(2 * time.Second),
-				},
-			}
-			perTest.DeriveLifetime()
+		perTest := &models.Mock{
+			Name: "mock-test-only",
+			Kind: models.Mongo,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"lifetime": "perTest"},
+				ReqTimestampMock: tTest1.Add(time.Second),
+				ResTimestampMock: tTest1.Add(2 * time.Second),
+			},
+		}
+		perTest.DeriveLifetime()
 
-			mm := NewMockManager(nil, nil, logger)
-			mm.SeedStartupCutoff(tTest1)
-			mm.SetMocksWithWindow([]*models.Mock{perTest}, nil, models.BaseTime, tTest1End.Add(time.Hour))
-			if proven == "1" {
-				mm.ServeExactPool("boot", nil)
-				mm.OpenExactTest("test-1", []*models.Mock{perTest}, nil)
-			} else {
-				mm.SetMocksWithWindow([]*models.Mock{perTest}, nil, tTest1, tTest1End)
-			}
-			_ = mm.DeleteFilteredMock(*perTest)
-			mm.ResetForReplaySession()
-			mm.Close()
+		mm := NewMockManager(nil, nil, logger)
+		mm.SeedStartupCutoff(tTest1)
+		mm.SetMocksWithWindow([]*models.Mock{perTest}, nil, models.BaseTime, tTest1End.Add(time.Hour))
+		if proven == "1" {
+			mm.ServeExactPool("boot", nil)
+			mm.OpenExactTest("test-1", []*models.Mock{perTest}, nil)
+		} else {
+			mm.SetMocksWithWindow([]*models.Mock{perTest}, nil, tTest1, tTest1End)
+		}
+		_ = mm.DeleteFilteredMock(*perTest)
+		mm.ResetForReplaySession()
+		mm.Close()
 
-			if got := logs.FilterLevelExact(zap.InfoLevel).All(); len(got) != 0 {
-				t.Fatalf("zero startup calls emitted %d INFO lines, want 0: %+v", len(got), got)
-			}
-		})
-	}
+		if got := logs.FilterLevelExact(zap.InfoLevel).All(); len(got) != 0 {
+			t.Fatalf("zero startup calls emitted %d INFO lines, want 0: %+v", len(got), got)
+		}
+	})
 }
 
 func TestStartupServeSummary_RunEndsBeforeFirstTest(t *testing.T) {
-	{
-		proven := "1"
-		for _, endBy := range []string{"Close", "ResetForReplaySession", "SetGracefulShutdown", "StopProxyServer"} {
-			t.Run("proven="+proven+"/"+endBy, func(t *testing.T) {
-				core, logs := observer.New(zap.InfoLevel)
-				logger := zap.New(core)
-
-				t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-				tTest1 := t0.Add(2 * time.Minute)
-				m1 := &models.Mock{
-					Name: "mock-boot-1",
-					Kind: models.Mongo,
-					Spec: models.MockSpec{
-						Metadata:         map[string]string{"lifetime": "perTest"},
-						ReqTimestampMock: t0.Add(time.Second),
-						ResTimestampMock: t0.Add(2 * time.Second),
-					},
-				}
-				m1.DeriveLifetime()
-				m2 := &models.Mock{
-					Name: "mock-boot-2",
-					Kind: models.Mongo,
-					Spec: models.MockSpec{
-						Metadata:         map[string]string{"lifetime": "perTest"},
-						ReqTimestampMock: t0.Add(3 * time.Second),
-						ResTimestampMock: t0.Add(4 * time.Second),
-					},
-				}
-				m2.DeriveLifetime()
-
-				mm := NewMockManager(nil, nil, logger)
-				mm.SeedStartupCutoff(tTest1)
-				mm.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, models.BaseTime, tTest1.Add(time.Hour))
-				if proven == "1" {
-					mm.ServeExactPool("boot", []string{m1.Name, m2.Name})
-				}
-				if !mm.DeleteFilteredMock(*m1) || !mm.DeleteFilteredMock(*m2) {
-					t.Fatal("failed to serve startup mocks")
-				}
-
-				switch endBy {
-				case "Close":
-					mm.Close()
-					mm.Close()
-					mm.LogStartupServeSummary()
-				case "ResetForReplaySession":
-					mm.ResetForReplaySession()
-					mm.Close()
-				case "SetGracefulShutdown":
-					p := &Proxy{logger: logger, mockManager: mm, errChannel: make(chan error, 1)}
-					if err := p.SetGracefulShutdown(context.Background()); err != nil {
-						t.Fatalf("SetGracefulShutdown: %v", err)
-					}
-					// SetGracefulShutdown must NOT mutate exact.fired or bootPhase.
-					if proven == "1" && mm.exact.fired.Load() {
-						t.Fatal("SetGracefulShutdown unexpectedly mutated exact.fired=true")
-					}
-					if !mm.bootPhase.Load() {
-						t.Fatal("SetGracefulShutdown unexpectedly cleared bootPhase")
-					}
-					// Trailing serve + teardown/Close must NOT emit a second summary.
-					mm.observeServed(m1, nil)
-					p.logStartupServeSummaries()
-					mm.Close()
-				case "StopProxyServer":
-					p := &Proxy{logger: logger, mockManager: mm, errChannel: make(chan error, 1)}
-					ctx, cancel := context.WithCancel(context.Background())
-					cancel()
-					p.StopProxyServer(ctx)
-					mm.Close()
-				}
-
-				var summaries []observer.LoggedEntry
-				for _, e := range logs.FilterLevelExact(zap.InfoLevel).All() {
-					if strings.Contains(e.Message, "answered from the recording") {
-						summaries = append(summaries, e)
-					}
-				}
-				if len(summaries) != 1 {
-					t.Fatalf("%s before first test emitted %d startup summaries, want 1: %+v", endBy, len(summaries), summaries)
-				}
-				if summaries[0].Message != "keploy was told of no test: 2 calls were answered from the recording" {
-					t.Fatalf("summary message = %q", summaries[0].Message)
-				}
-				cm := summaries[0].ContextMap()
-				byKind, _ := cm["by_kind"].(map[string]any)
-				if cm["served"] != int64(2) || cm["incomplete"] != int64(0) || byKind[string(models.Mongo)] != 2 {
-					t.Fatalf("summary fields mismatch: %+v", cm)
-				}
-			})
-		}
-	}
-}
-
-func TestStartupServeSummary_MultiSetRunAndMockTestScopedReplay(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("mock_test_scoped/proven="+proven, func(t *testing.T) {
+	proven := "1"
+	for _, endBy := range []string{"Close", "ResetForReplaySession", "SetGracefulShutdown", "StopProxyServer"} {
+		t.Run("proven="+proven+"/"+endBy, func(t *testing.T) {
 			core, logs := observer.New(zap.InfoLevel)
 			logger := zap.New(core)
 
 			t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 			tTest1 := t0.Add(2 * time.Minute)
-			bootMongo := &models.Mock{
-				Name: "mock-scope-boot-mongo",
+			m1 := &models.Mock{
+				Name: "mock-boot-1",
 				Kind: models.Mongo,
 				Spec: models.MockSpec{
-					Metadata:         map[string]string{"type": "config"},
+					Metadata:         map[string]string{"lifetime": "perTest"},
 					ReqTimestampMock: t0.Add(time.Second),
 					ResTimestampMock: t0.Add(2 * time.Second),
 				},
 			}
-			bootMongo.DeriveLifetime()
-			test1Mock := &models.Mock{
-				Name: "mock-scope-t1",
+			m1.DeriveLifetime()
+			m2 := &models.Mock{
+				Name: "mock-boot-2",
 				Kind: models.Mongo,
 				Spec: models.MockSpec{
 					Metadata:         map[string]string{"lifetime": "perTest"},
-					ReqTimestampMock: tTest1.Add(time.Second),
-					ResTimestampMock: tTest1.Add(2 * time.Second),
+					ReqTimestampMock: t0.Add(3 * time.Second),
+					ResTimestampMock: t0.Add(4 * time.Second),
 				},
 			}
-			test1Mock.DeriveLifetime()
-			test2Mock := &models.Mock{
-				Name: "mock-scope-t2",
-				Kind: models.Mongo,
-				Spec: models.MockSpec{
-					Metadata:         map[string]string{"lifetime": "perTest"},
-					ReqTimestampMock: tTest1.Add(10 * time.Second),
-					ResTimestampMock: tTest1.Add(11 * time.Second),
-				},
-			}
-			test2Mock.DeriveLifetime()
+			m2.DeriveLifetime()
 
 			mm := NewMockManager(nil, nil, logger)
-			t.Cleanup(mm.Close)
-			mm.SetMocksWithWindow([]*models.Mock{test1Mock, test2Mock}, []*models.Mock{bootMongo}, models.BaseTime, tTest1.Add(time.Hour))
+			mm.SeedStartupCutoff(tTest1)
+			mm.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, models.BaseTime, tTest1.Add(time.Hour))
 			if proven == "1" {
-				mm.ServeExactPool("boot", []string{bootMongo.Name})
+				mm.ServeExactPool("boot", []string{m1.Name, m2.Name})
+			}
+			if !mm.DeleteFilteredMock(*m1) || !mm.DeleteFilteredMock(*m2) {
+				t.Fatal("failed to serve startup mocks")
 			}
 
-			// Startup serve before test 1 begins.
-			if !mm.MarkMockAsUsed(*bootMongo) {
-				t.Fatal("MarkMockAsUsed(bootMongo) returned false")
-			}
-
-			// Test 1 begins, runs, ends; a between-test call runs; Test 2 begins, runs, ends; manager closes.
-			if proven == "1" {
-				mm.ServeExactTest("TestOne", []*models.Mock{test1Mock})
-				_ = mm.DeleteFilteredMock(*test1Mock)
-				mm.ServeExactPool("between", []string{bootMongo.Name})
-				_ = mm.MarkMockAsUsed(*bootMongo)
-				mm.ServeExactTest("TestTwo", []*models.Mock{test2Mock})
-				_ = mm.DeleteFilteredMock(*test2Mock)
-			} else {
-				mm.SetScopeMocks([]*models.Mock{test1Mock}, []*models.Mock{bootMongo}, true)
-				_ = mm.DeleteFilteredMock(*test1Mock)
-				mm.SetScopeMocks([]*models.Mock{test2Mock}, []*models.Mock{bootMongo}, false)
-				_ = mm.MarkMockAsUsed(*bootMongo)
-				mm.SetScopeMocks([]*models.Mock{test2Mock}, []*models.Mock{bootMongo}, true)
-				_ = mm.DeleteFilteredMock(*test2Mock)
-				mm.SetScopeMocks(nil, []*models.Mock{bootMongo}, false)
-			}
-			mm.Close()
-
-			infoLogs := logs.FilterLevelExact(zap.InfoLevel).All()
-			if len(infoLogs) != 1 {
-				t.Fatalf("keploy mock test scoped replay emitted %d INFO lines, want exactly 1: %+v", len(infoLogs), infoLogs)
-			}
-			if infoLogs[0].Message != "startup: 1 call was answered from the recording before the first test" {
-				t.Fatalf("summary message = %q", infoLogs[0].Message)
-			}
-		})
-
-		t.Run("multi_set/proven="+proven, func(t *testing.T) {
-			core, logs := observer.New(zap.InfoLevel)
-			logger := zap.New(core)
-
-			t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-			tTest1 := t0.Add(2 * time.Minute)
-			tTest1End := tTest1.Add(10 * time.Second)
-			mkBoot := func(name string, kind models.Kind) *models.Mock {
-				m := &models.Mock{
-					Name: name,
-					Kind: kind,
-					Spec: models.MockSpec{
-						Metadata:         map[string]string{"lifetime": "perTest"},
-						ReqTimestampMock: t0.Add(time.Second),
-						ResTimestampMock: t0.Add(2 * time.Second),
-					},
+			switch endBy {
+			case "Close":
+				mm.Close()
+				mm.Close()
+				mm.LogStartupServeSummary()
+			case "ResetForReplaySession":
+				mm.ResetForReplaySession()
+				mm.Close()
+			case "SetGracefulShutdown":
+				p := &Proxy{logger: logger, mockManager: mm, errChannel: make(chan error, 1)}
+				if err := p.SetGracefulShutdown(context.Background()); err != nil {
+					t.Fatalf("SetGracefulShutdown: %v", err)
 				}
-				m.DeriveLifetime()
-				return m
+				// SetGracefulShutdown must NOT mutate exact.fired or bootPhase.
+				if proven == "1" && mm.exact.fired.Load() {
+					t.Fatal("SetGracefulShutdown unexpectedly mutated exact.fired=true")
+				}
+				if !mm.bootPhase.Load() {
+					t.Fatal("SetGracefulShutdown unexpectedly cleared bootPhase")
+				}
+				// Trailing serve + teardown/Close must NOT emit a second summary.
+				mm.observeServed(m1, nil)
+				p.logStartupServeSummaries()
+				mm.Close()
+			case "StopProxyServer":
+				p := &Proxy{logger: logger, mockManager: mm, errChannel: make(chan error, 1)}
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				p.StopProxyServer(ctx)
+				mm.Close()
 			}
 
-			mm := NewMockManager(nil, nil, logger)
-			// Set 1: 2 Mongo startup calls, then test 1 starts -> 1 INFO line.
-			s1a, s1b := mkBoot("s1-m1", models.Mongo), mkBoot("s1-m2", models.Mongo)
-			mm.SeedStartupCutoff(tTest1)
-			mm.SetMocksWithWindow([]*models.Mock{s1a, s1b}, nil, models.BaseTime, tTest1End.Add(time.Hour))
-			if proven == "1" {
-				mm.ServeExactPool("s1", []string{s1a.Name, s1b.Name})
+			var summaries []observer.LoggedEntry
+			for _, e := range logs.FilterLevelExact(zap.InfoLevel).All() {
+				if strings.Contains(e.Message, "answered from the recording") {
+					summaries = append(summaries, e)
+				}
 			}
-			_ = mm.DeleteFilteredMock(*s1a)
-			_ = mm.DeleteFilteredMock(*s1b)
-			if proven == "1" {
-				mm.OpenExactTest("test-1", nil, nil)
-			} else {
-				mm.SetMocksWithWindow(nil, nil, tTest1, tTest1End)
+			if len(summaries) != 1 {
+				t.Fatalf("%s before first test emitted %d startup summaries, want 1: %+v", endBy, len(summaries), summaries)
 			}
-
-			// Set 2: graceful shutdown ran at end of set 1 (sealing summary);
-			// ResetForReplaySession must re-open summary counting for set 2+.
-			p := &Proxy{logger: logger, mockManager: mm, errChannel: make(chan error, 1)}
-			if err := p.SetGracefulShutdown(context.Background()); err != nil {
-				t.Fatalf("SetGracefulShutdown between sets: %v", err)
+			if summaries[0].Message != "keploy was told of no test: 2 calls were answered from the recording" {
+				t.Fatalf("summary message = %q", summaries[0].Message)
 			}
-			mm.ResetForReplaySession()
-			mm.SeedStartupCutoff(tTest1)
-			mm.SetMocksWithWindow(nil, nil, models.BaseTime, tTest1End.Add(time.Hour))
-			if proven == "1" {
-				mm.ServeExactPool("s2", nil)
-				mm.OpenExactTest("test-1", nil, nil)
-			} else {
-				mm.SetMocksWithWindow(nil, nil, tTest1, tTest1End)
-			}
-
-			// Set 3: 1 Postgres startup call, run ends before any test -> 1 INFO line.
-			mm.ResetForReplaySession()
-			s3 := mkBoot("s3-pg1", models.PostgresV2)
-			mm.SeedStartupCutoff(tTest1)
-			mm.SetMocksWithWindow([]*models.Mock{s3}, nil, models.BaseTime, tTest1End.Add(time.Hour))
-			if proven == "1" {
-				mm.ServeExactPool("s3", []string{s3.Name})
-			}
-			_ = mm.DeleteFilteredMock(*s3)
-			mm.Close()
-
-			infoLogs := logs.FilterLevelExact(zap.InfoLevel).All()
-			if len(infoLogs) != 2 {
-				t.Fatalf("3-set run (2 calls, 0 calls, 1 call) emitted %d INFO lines, want 2: %+v", len(infoLogs), infoLogs)
-			}
-			if infoLogs[0].Message != "startup: 2 calls were answered from the recording before the first test" {
-				t.Fatalf("set-1 summary = %q", infoLogs[0].Message)
-			}
-			if infoLogs[1].Message != "keploy was told of no test: 1 call was answered from the recording" {
-				t.Fatalf("set-3 summary = %q", infoLogs[1].Message)
+			cm := summaries[0].ContextMap()
+			byKind, _ := cm["by_kind"].(map[string]any)
+			if cm["served"] != int64(2) || cm["incomplete"] != int64(0) || byKind[string(models.Mongo)] != 2 {
+				t.Fatalf("summary fields mismatch: %+v", cm)
 			}
 		})
 	}
+}
+
+func TestStartupServeSummary_MultiSetRunAndMockTestScopedReplay(t *testing.T) {
+	proven := "1"
+	t.Run("mock_test_scoped/proven="+proven, func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		logger := zap.New(core)
+
+		t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+		tTest1 := t0.Add(2 * time.Minute)
+		bootMongo := &models.Mock{
+			Name: "mock-scope-boot-mongo",
+			Kind: models.Mongo,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "config"},
+				ReqTimestampMock: t0.Add(time.Second),
+				ResTimestampMock: t0.Add(2 * time.Second),
+			},
+		}
+		bootMongo.DeriveLifetime()
+		test1Mock := &models.Mock{
+			Name: "mock-scope-t1",
+			Kind: models.Mongo,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"lifetime": "perTest"},
+				ReqTimestampMock: tTest1.Add(time.Second),
+				ResTimestampMock: tTest1.Add(2 * time.Second),
+			},
+		}
+		test1Mock.DeriveLifetime()
+		test2Mock := &models.Mock{
+			Name: "mock-scope-t2",
+			Kind: models.Mongo,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"lifetime": "perTest"},
+				ReqTimestampMock: tTest1.Add(10 * time.Second),
+				ResTimestampMock: tTest1.Add(11 * time.Second),
+			},
+		}
+		test2Mock.DeriveLifetime()
+
+		mm := NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetMocksWithWindow([]*models.Mock{test1Mock, test2Mock}, []*models.Mock{bootMongo}, models.BaseTime, tTest1.Add(time.Hour))
+		if proven == "1" {
+			mm.ServeExactPool("boot", []string{bootMongo.Name})
+		}
+
+		// Startup serve before test 1 begins.
+		if !mm.MarkMockAsUsed(*bootMongo) {
+			t.Fatal("MarkMockAsUsed(bootMongo) returned false")
+		}
+
+		// Test 1 begins, runs, ends; a between-test call runs; Test 2 begins, runs, ends; manager closes.
+		if proven == "1" {
+			mm.ServeExactTest("TestOne", []*models.Mock{test1Mock})
+			_ = mm.DeleteFilteredMock(*test1Mock)
+			mm.ServeExactPool("between", []string{bootMongo.Name})
+			_ = mm.MarkMockAsUsed(*bootMongo)
+			mm.ServeExactTest("TestTwo", []*models.Mock{test2Mock})
+			_ = mm.DeleteFilteredMock(*test2Mock)
+		} else {
+			mm.SetScopeMocks([]*models.Mock{test1Mock}, []*models.Mock{bootMongo}, true)
+			_ = mm.DeleteFilteredMock(*test1Mock)
+			mm.SetScopeMocks([]*models.Mock{test2Mock}, []*models.Mock{bootMongo}, false)
+			_ = mm.MarkMockAsUsed(*bootMongo)
+			mm.SetScopeMocks([]*models.Mock{test2Mock}, []*models.Mock{bootMongo}, true)
+			_ = mm.DeleteFilteredMock(*test2Mock)
+			mm.SetScopeMocks(nil, []*models.Mock{bootMongo}, false)
+		}
+		mm.Close()
+
+		infoLogs := logs.FilterLevelExact(zap.InfoLevel).All()
+		if len(infoLogs) != 1 {
+			t.Fatalf("keploy mock test scoped replay emitted %d INFO lines, want exactly 1: %+v", len(infoLogs), infoLogs)
+		}
+		if infoLogs[0].Message != "startup: 1 call was answered from the recording before the first test" {
+			t.Fatalf("summary message = %q", infoLogs[0].Message)
+		}
+	})
+
+	t.Run("multi_set/proven="+proven, func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		logger := zap.New(core)
+
+		t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+		tTest1 := t0.Add(2 * time.Minute)
+		tTest1End := tTest1.Add(10 * time.Second)
+		mkBoot := func(name string, kind models.Kind) *models.Mock {
+			m := &models.Mock{
+				Name: name,
+				Kind: kind,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"lifetime": "perTest"},
+					ReqTimestampMock: t0.Add(time.Second),
+					ResTimestampMock: t0.Add(2 * time.Second),
+				},
+			}
+			m.DeriveLifetime()
+			return m
+		}
+
+		mm := NewMockManager(nil, nil, logger)
+		// Set 1: 2 Mongo startup calls, then test 1 starts -> 1 INFO line.
+		s1a, s1b := mkBoot("s1-m1", models.Mongo), mkBoot("s1-m2", models.Mongo)
+		mm.SeedStartupCutoff(tTest1)
+		mm.SetMocksWithWindow([]*models.Mock{s1a, s1b}, nil, models.BaseTime, tTest1End.Add(time.Hour))
+		if proven == "1" {
+			mm.ServeExactPool("s1", []string{s1a.Name, s1b.Name})
+		}
+		_ = mm.DeleteFilteredMock(*s1a)
+		_ = mm.DeleteFilteredMock(*s1b)
+		if proven == "1" {
+			mm.OpenExactTest("test-1", nil, nil)
+		} else {
+			mm.SetMocksWithWindow(nil, nil, tTest1, tTest1End)
+		}
+
+		// Set 2: graceful shutdown ran at end of set 1 (sealing summary);
+		// ResetForReplaySession must re-open summary counting for set 2+.
+		p := &Proxy{logger: logger, mockManager: mm, errChannel: make(chan error, 1)}
+		if err := p.SetGracefulShutdown(context.Background()); err != nil {
+			t.Fatalf("SetGracefulShutdown between sets: %v", err)
+		}
+		mm.ResetForReplaySession()
+		mm.SeedStartupCutoff(tTest1)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, tTest1End.Add(time.Hour))
+		if proven == "1" {
+			mm.ServeExactPool("s2", nil)
+			mm.OpenExactTest("test-1", nil, nil)
+		} else {
+			mm.SetMocksWithWindow(nil, nil, tTest1, tTest1End)
+		}
+
+		// Set 3: 1 Postgres startup call, run ends before any test -> 1 INFO line.
+		mm.ResetForReplaySession()
+		s3 := mkBoot("s3-pg1", models.PostgresV2)
+		mm.SeedStartupCutoff(tTest1)
+		mm.SetMocksWithWindow([]*models.Mock{s3}, nil, models.BaseTime, tTest1End.Add(time.Hour))
+		if proven == "1" {
+			mm.ServeExactPool("s3", []string{s3.Name})
+		}
+		_ = mm.DeleteFilteredMock(*s3)
+		mm.Close()
+
+		infoLogs := logs.FilterLevelExact(zap.InfoLevel).All()
+		if len(infoLogs) != 2 {
+			t.Fatalf("3-set run (2 calls, 0 calls, 1 call) emitted %d INFO lines, want 2: %+v", len(infoLogs), infoLogs)
+		}
+		if infoLogs[0].Message != "startup: 2 calls were answered from the recording before the first test" {
+			t.Fatalf("set-1 summary = %q", infoLogs[0].Message)
+		}
+		if infoLogs[1].Message != "keploy was told of no test: 1 call was answered from the recording" {
+			t.Fatalf("set-3 summary = %q", infoLogs[1].Message)
+		}
+	})
 }
 
 func TestStartupServeSummary_IncompleteWarnAtInfoAndCompleteStaysDebug(t *testing.T) {
@@ -2176,102 +2162,100 @@ func TestStartupServeSummary_IncompleteWarnAtInfoAndCompleteStaysDebug(t *testin
 		rawReq = "GET /v1/cfg HTTP/1.1\r\nHost: cfg.internal\r\n\r\n"
 	)
 
-	{
-		proven := "1"
-		t.Run("proven="+proven, func(t *testing.T) {
-			core, logs := observer.New(zap.InfoLevel)
-			logger := zap.New(core)
+	proven := "1"
+	t.Run("proven="+proven, func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		logger := zap.New(core)
 
-			m := &models.Mock{
-				Name: "mock-boot-http-warn",
-				Kind: models.HTTP,
-				Spec: models.MockSpec{
-					Metadata:         map[string]string{"type": "config"},
-					ReqTimestampMock: t0.Add(time.Second),
-					ResTimestampMock: t0.Add(2 * time.Second),
-					HTTPReq: &models.HTTPReq{
-						Method:     models.Method("GET"),
-						ProtoMajor: 1,
-						ProtoMinor: 1,
-						URL:        "http://cfg.internal/v1/cfg",
-						Header:     map[string]string{"Host": "cfg.internal"},
-					},
-					HTTPResp: &models.HTTPResp{
-						StatusCode: 200,
-						ProtoMajor: 1,
-						ProtoMinor: 1,
-						Header:     map[string]string{"Content-Type": "text/plain", "Content-Length": strconv.Itoa(len(bigBody))},
-						Body:       bigBody,
-					},
+		m := &models.Mock{
+			Name: "mock-boot-http-warn",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "config"},
+				ReqTimestampMock: t0.Add(time.Second),
+				ResTimestampMock: t0.Add(2 * time.Second),
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("GET"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://cfg.internal/v1/cfg",
+					Header:     map[string]string{"Host": "cfg.internal"},
 				},
-			}
-			m.DeriveLifetime()
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					Header:     map[string]string{"Content-Type": "text/plain", "Content-Length": strconv.Itoa(len(bigBody))},
+					Body:       bigBody,
+				},
+			},
+		}
+		m.DeriveLifetime()
 
-			mm := NewMockManager(nil, nil, logger)
-			t.Cleanup(mm.Close)
-			mm.SeedStartupCutoff(tTest1)
-			mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, tTest1End.Add(time.Hour))
-			if proven == "1" {
-				mm.ServeExactPool("boot", []string{m.Name})
-			}
+		mm := NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SeedStartupCutoff(tTest1)
+		mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, tTest1End.Add(time.Hour))
+		if proven == "1" {
+			mm.ServeExactPool("boot", []string{m.Name})
+		}
 
-			for i := 0; i < 5; i++ {
-				_ = sendHTTPThroughPartialFail(t, logger, mm, rawReq, cutAt)
-			}
-			// Complete retry at INFO level stays silent (DEBUG only) and never allocates startupLogged.
-			_ = sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
+		for i := 0; i < 5; i++ {
+			_ = sendHTTPThroughPartialFail(t, logger, mm, rawReq, cutAt)
+		}
+		// Complete retry at INFO level stays silent (DEBUG only) and never allocates startupLogged.
+		_ = sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
 
-			mm.startupLoggedMu.Lock()
-			hasClaimMap := mm.startupLogged != nil
-			mm.startupLoggedMu.Unlock()
-			if hasClaimMap {
-				t.Fatal("INFO-level complete HTTP/1 serve must not allocate startupLogged claim map")
-			}
+		mm.startupLoggedMu.Lock()
+		hasClaimMap := mm.startupLogged != nil
+		mm.startupLoggedMu.Unlock()
+		if hasClaimMap {
+			t.Fatal("INFO-level complete HTTP/1 serve must not allocate startupLogged claim map")
+		}
 
-			if proven == "1" {
-				mm.OpenExactTest("test-1", nil, nil)
-			} else {
-				mm.SetMocksWithWindow(nil, nil, tTest1, tTest1End)
-			}
+		if proven == "1" {
+			mm.OpenExactTest("test-1", nil, nil)
+		} else {
+			mm.SetMocksWithWindow(nil, nil, tTest1, tTest1End)
+		}
 
-			warnLogs := logs.FilterLevelExact(zap.WarnLevel).FilterMessage("startup mock served").All()
-			if len(warnLogs) != startupWireIncompleteMax {
-				t.Fatalf("got %d WARN 'startup mock served' logs after 5 resets, want %d: %+v",
-					len(warnLogs), startupWireIncompleteMax, warnLogs)
+		warnLogs := logs.FilterLevelExact(zap.WarnLevel).FilterMessage("startup mock served").All()
+		if len(warnLogs) != startupWireIncompleteMax {
+			t.Fatalf("got %d WARN 'startup mock served' logs after 5 resets, want %d: %+v",
+				len(warnLogs), startupWireIncompleteMax, warnLogs)
+		}
+		for i, w := range warnLogs {
+			cm := w.ContextMap()
+			if cm["complete"] != false || cm["incomplete_attempts"] != int64(i+1) || cm["written_bytes"] != int64(cutAt) {
+				t.Fatalf("warn[%d] mismatch: %+v", i, cm)
 			}
-			for i, w := range warnLogs {
-				cm := w.ContextMap()
-				if cm["complete"] != false || cm["incomplete_attempts"] != int64(i+1) || cm["written_bytes"] != int64(cutAt) {
-					t.Fatalf("warn[%d] mismatch: %+v", i, cm)
-				}
-				if _, hasDigest := cm["wire_digest"]; hasDigest {
-					t.Fatalf("INFO-level WARN[%d] unexpectedly hashed wire_digest: %+v", i, cm)
-				}
-				if i == startupWireIncompleteMax-1 && cm["further_incomplete_suppressed"] != true {
-					t.Fatalf("cap warn[%d] missing further_incomplete_suppressed=true: %+v", i, cm)
-				}
+			if _, hasDigest := cm["wire_digest"]; hasDigest {
+				t.Fatalf("INFO-level WARN[%d] unexpectedly hashed wire_digest: %+v", i, cm)
 			}
+			if i == startupWireIncompleteMax-1 && cm["further_incomplete_suppressed"] != true {
+				t.Fatalf("cap warn[%d] missing further_incomplete_suppressed=true: %+v", i, cm)
+			}
+		}
 
-			// Complete retry emitted zero per-mock lines at INFO.
-			if got := logs.FilterMessage("startup mock served").Len(); got != startupWireIncompleteMax {
-				t.Fatalf("total 'startup mock served' lines at INFO = %d, want %d (complete retry stays DEBUG)", got, startupWireIncompleteMax)
-			}
+		// Complete retry emitted zero per-mock lines at INFO.
+		if got := logs.FilterMessage("startup mock served").Len(); got != startupWireIncompleteMax {
+			t.Fatalf("total 'startup mock served' lines at INFO = %d, want %d (complete retry stays DEBUG)", got, startupWireIncompleteMax)
+		}
 
-			// Phase end emitted exactly one INFO summary including incomplete=5.
-			infoLogs := logs.FilterLevelExact(zap.InfoLevel).All()
-			if len(infoLogs) != 1 {
-				t.Fatalf("got %d INFO lines, want 1 summary: %+v", len(infoLogs), infoLogs)
-			}
-			if infoLogs[0].Message != "startup: 1 call was answered from the recording before the first test (5 incomplete)" {
-				t.Fatalf("summary message = %q", infoLogs[0].Message)
-			}
-			cm := infoLogs[0].ContextMap()
-			byKind, _ := cm["by_kind"].(map[string]any)
-			if cm["served"] != int64(1) || cm["incomplete"] != int64(5) || byKind[string(models.HTTP)] != 1 {
-				t.Fatalf("summary fields mismatch: %+v", cm)
-			}
-		})
-	}
+		// Phase end emitted exactly one INFO summary including incomplete=5.
+		infoLogs := logs.FilterLevelExact(zap.InfoLevel).All()
+		if len(infoLogs) != 1 {
+			t.Fatalf("got %d INFO lines, want 1 summary: %+v", len(infoLogs), infoLogs)
+		}
+		if infoLogs[0].Message != "startup: 1 call was answered from the recording before the first test (5 incomplete)" {
+			t.Fatalf("summary message = %q", infoLogs[0].Message)
+		}
+		cm := infoLogs[0].ContextMap()
+		byKind, _ := cm["by_kind"].(map[string]any)
+		if cm["served"] != int64(1) || cm["incomplete"] != int64(5) || byKind[string(models.HTTP)] != 1 {
+			t.Fatalf("summary fields mismatch: %+v", cm)
+		}
+	})
 }
 
 func TestStartupServeSummary_CountsIdenticalBetweenInfoAndDebug(t *testing.T) {
@@ -2284,86 +2268,84 @@ func TestStartupServeSummary_CountsIdenticalBetweenInfoAndDebug(t *testing.T) {
 		rawReq = "GET /v1/ping HTTP/1.1\r\nHost: ping.internal\r\n\r\n"
 	)
 
-	{
-		proven := "1"
-		t.Run("proven="+proven, func(t *testing.T) {
-			run := func(lvl zap.AtomicLevel) (string, map[string]any, int, int) {
-				core, logs := observer.New(lvl.Level())
-				logger := zap.New(core)
-				m1 := &models.Mock{
-					Name: "m-mongo-1",
-					Kind: models.Mongo,
-					Spec: models.MockSpec{Metadata: map[string]string{"type": "config"}, ReqTimestampMock: t0.Add(time.Second), ResTimestampMock: t0.Add(2 * time.Second)},
-				}
-				m1.DeriveLifetime()
-				mHTTP := &models.Mock{
-					Name: "m-http-repeat",
-					Kind: models.HTTP,
-					Spec: models.MockSpec{
-						Metadata:         map[string]string{"type": "config"},
-						ReqTimestampMock: t0.Add(3 * time.Second),
-						ResTimestampMock: t0.Add(4 * time.Second),
-						HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), ProtoMajor: 1, ProtoMinor: 1, URL: "http://ping.internal/v1/ping", Header: map[string]string{"Host": "ping.internal"}},
-						HTTPResp:         &models.HTTPResp{StatusCode: 200, ProtoMajor: 1, ProtoMinor: 1, Header: map[string]string{"Content-Type": "text/plain", "Content-Length": strconv.Itoa(len(bigBody))}, Body: bigBody},
-					},
-				}
-				mHTTP.DeriveLifetime()
+	proven := "1"
+	t.Run("proven="+proven, func(t *testing.T) {
+		run := func(lvl zap.AtomicLevel) (string, map[string]any, int, int) {
+			core, logs := observer.New(lvl.Level())
+			logger := zap.New(core)
+			m1 := &models.Mock{
+				Name: "m-mongo-1",
+				Kind: models.Mongo,
+				Spec: models.MockSpec{Metadata: map[string]string{"type": "config"}, ReqTimestampMock: t0.Add(time.Second), ResTimestampMock: t0.Add(2 * time.Second)},
+			}
+			m1.DeriveLifetime()
+			mHTTP := &models.Mock{
+				Name: "m-http-repeat",
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "config"},
+					ReqTimestampMock: t0.Add(3 * time.Second),
+					ResTimestampMock: t0.Add(4 * time.Second),
+					HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), ProtoMajor: 1, ProtoMinor: 1, URL: "http://ping.internal/v1/ping", Header: map[string]string{"Host": "ping.internal"}},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, ProtoMajor: 1, ProtoMinor: 1, Header: map[string]string{"Content-Type": "text/plain", "Content-Length": strconv.Itoa(len(bigBody))}, Body: bigBody},
+				},
+			}
+			mHTTP.DeriveLifetime()
 
-				mm := NewMockManager(nil, nil, logger)
-				defer mm.Close()
-				mm.SeedStartupCutoff(tTest1)
-				mm.SetMocksWithWindow(nil, []*models.Mock{m1, mHTTP}, models.BaseTime, tTest1End.Add(time.Hour))
-				if proven == "1" {
-					mm.ServeExactPool("boot", []string{m1.Name, mHTTP.Name})
-				}
-				// Serve Mongo twice; HTTP/1: incomplete -> complete -> complete -> incomplete -> complete (3 complete + 2 incomplete).
-				_ = mm.MarkMockAsUsed(*m1)
-				_ = mm.MarkMockAsUsed(*m1)
-				_ = sendHTTPThroughPartialFail(t, logger, mm, rawReq, cutAt)
-				_ = sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
-				_ = sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
-				_ = sendHTTPThroughPartialFail(t, logger, mm, rawReq, cutAt)
-				_ = sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
-				if proven == "1" {
-					mm.OpenExactTest("test-1", nil, nil)
-				} else {
-					mm.SetMocksWithWindow(nil, nil, tTest1, tTest1End)
-				}
-				infoLogs := logs.FilterLevelExact(zap.InfoLevel).All()
-				if len(infoLogs) != 1 {
-					t.Fatalf("level=%v emitted %d INFO lines, want 1: %+v", lvl.Level(), len(infoLogs), infoLogs)
-				}
-				warnCount := logs.FilterLevelExact(zap.WarnLevel).FilterMessage("startup mock served").Len()
-				debugPerMock := logs.FilterLevelExact(zap.DebugLevel).FilterMessage("startup mock matched").Len() +
-					logs.FilterLevelExact(zap.DebugLevel).FilterMessage("startup mock served").Len()
-				return infoLogs[0].Message, infoLogs[0].ContextMap(), debugPerMock, warnCount
+			mm := NewMockManager(nil, nil, logger)
+			defer mm.Close()
+			mm.SeedStartupCutoff(tTest1)
+			mm.SetMocksWithWindow(nil, []*models.Mock{m1, mHTTP}, models.BaseTime, tTest1End.Add(time.Hour))
+			if proven == "1" {
+				mm.ServeExactPool("boot", []string{m1.Name, mHTTP.Name})
 			}
+			// Serve Mongo twice; HTTP/1: incomplete -> complete -> complete -> incomplete -> complete (3 complete + 2 incomplete).
+			_ = mm.MarkMockAsUsed(*m1)
+			_ = mm.MarkMockAsUsed(*m1)
+			_ = sendHTTPThroughPartialFail(t, logger, mm, rawReq, cutAt)
+			_ = sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
+			_ = sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
+			_ = sendHTTPThroughPartialFail(t, logger, mm, rawReq, cutAt)
+			_ = sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
+			if proven == "1" {
+				mm.OpenExactTest("test-1", nil, nil)
+			} else {
+				mm.SetMocksWithWindow(nil, nil, tTest1, tTest1End)
+			}
+			infoLogs := logs.FilterLevelExact(zap.InfoLevel).All()
+			if len(infoLogs) != 1 {
+				t.Fatalf("level=%v emitted %d INFO lines, want 1: %+v", lvl.Level(), len(infoLogs), infoLogs)
+			}
+			warnCount := logs.FilterLevelExact(zap.WarnLevel).FilterMessage("startup mock served").Len()
+			debugPerMock := logs.FilterLevelExact(zap.DebugLevel).FilterMessage("startup mock matched").Len() +
+				logs.FilterLevelExact(zap.DebugLevel).FilterMessage("startup mock served").Len()
+			return infoLogs[0].Message, infoLogs[0].ContextMap(), debugPerMock, warnCount
+		}
 
-			infoMsg, infoFields, infoDebugPerMock, infoWarns := run(zap.NewAtomicLevelAt(zap.InfoLevel))
-			debugMsg, debugFields, debugPerMock, debugWarns := run(zap.NewAtomicLevelAt(zap.DebugLevel))
+		infoMsg, infoFields, infoDebugPerMock, infoWarns := run(zap.NewAtomicLevelAt(zap.InfoLevel))
+		debugMsg, debugFields, debugPerMock, debugWarns := run(zap.NewAtomicLevelAt(zap.DebugLevel))
 
-			if infoDebugPerMock != 0 {
-				t.Fatalf("INFO level emitted %d DEBUG per-mock lines, want 0", infoDebugPerMock)
-			}
-			if debugPerMock != 2 {
-				t.Fatalf("DEBUG level emitted %d DEBUG per-mock lines, want 2 (1 matched + 1 complete served)", debugPerMock)
-			}
-			if infoWarns != 2 || debugWarns != 2 {
-				t.Fatalf("WARN count mismatch: INFO=%d DEBUG=%d, want 2 each", infoWarns, debugWarns)
-			}
-			if infoMsg != debugMsg || infoMsg != "startup: 5 calls were answered from the recording before the first test (2 incomplete)" {
-				t.Fatalf("summary messages differ: INFO=%q DEBUG=%q", infoMsg, debugMsg)
-			}
-			infoByKind, _ := infoFields["by_kind"].(map[string]any)
-			debugByKind, _ := debugFields["by_kind"].(map[string]any)
-			if infoFields["served"] != int64(5) || debugFields["served"] != int64(5) ||
-				infoFields["incomplete"] != int64(2) || debugFields["incomplete"] != int64(2) ||
-				infoByKind[string(models.Mongo)] != 2 || debugByKind[string(models.Mongo)] != 2 ||
-				infoByKind[string(models.HTTP)] != 3 || debugByKind[string(models.HTTP)] != 3 {
-				t.Fatalf("summary fields differ: INFO=%+v DEBUG=%+v", infoFields, debugFields)
-			}
-		})
-	}
+		if infoDebugPerMock != 0 {
+			t.Fatalf("INFO level emitted %d DEBUG per-mock lines, want 0", infoDebugPerMock)
+		}
+		if debugPerMock != 2 {
+			t.Fatalf("DEBUG level emitted %d DEBUG per-mock lines, want 2 (1 matched + 1 complete served)", debugPerMock)
+		}
+		if infoWarns != 2 || debugWarns != 2 {
+			t.Fatalf("WARN count mismatch: INFO=%d DEBUG=%d, want 2 each", infoWarns, debugWarns)
+		}
+		if infoMsg != debugMsg || infoMsg != "startup: 5 calls were answered from the recording before the first test (2 incomplete)" {
+			t.Fatalf("summary messages differ: INFO=%q DEBUG=%q", infoMsg, debugMsg)
+		}
+		infoByKind, _ := infoFields["by_kind"].(map[string]any)
+		debugByKind, _ := debugFields["by_kind"].(map[string]any)
+		if infoFields["served"] != int64(5) || debugFields["served"] != int64(5) ||
+			infoFields["incomplete"] != int64(2) || debugFields["incomplete"] != int64(2) ||
+			infoByKind[string(models.Mongo)] != 2 || debugByKind[string(models.Mongo)] != 2 ||
+			infoByKind[string(models.HTTP)] != 3 || debugByKind[string(models.HTTP)] != 3 {
+			t.Fatalf("summary fields differ: INFO=%+v DEBUG=%+v", infoFields, debugFields)
+		}
+	})
 }
 
 func TestStartupServeSummary_RetainStartupAndPostTestStartupSectionSilent(t *testing.T) {

@@ -134,7 +134,7 @@ func runHTTPMatch(t *testing.T, proven string, db integrations.MockMemDb, input 
 	for k, v := range headerNoise {
 		hn[k] = v
 	}
-	ok, stub, diag, err := newHTTP().match(context.Background(), input, db, hn, nil, nil, true, false, false, true, true)
+	ok, stub, diag, err := newHTTP().match(context.Background(), input, db, hn, nil, nil, true)
 	if err != nil {
 		t.Fatalf("match: %v", err)
 	}
@@ -147,33 +147,31 @@ func runHTTPMatch(t *testing.T, proven string, db integrations.MockMemDb, input 
 // Marked propagated key absent live + open test incoming value matches
 // recorded value -> PASS in both non-proven and KEPLOY_PROVEN=1 modes.
 func TestAbsentPropagatedHeader_MarkedAbsentMatchingOpenTestPasses(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			m := markedRecorded("mock-a", "/orders", map[string]string{
-				"Content-Type": "application/json",
-				"X-Tenant-Id":  "tenant-a",
-				"X-Multi":      "v1,v2",
-			}, `{"id":1}`, "x-tenant-id,x-multi")
-			db := newAbsentTestDb(map[string]string{
-				"X-Tenant-Id": "tenant-a",
-				"X-Multi":     "v1, v2",
-			}, m)
-			in := sent("/orders", map[string]string{"Content-Type": "application/json"}, `{"id":1}`)
+	proven := "1"
+	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+		m := markedRecorded("mock-a", "/orders", map[string]string{
+			"Content-Type": "application/json",
+			"X-Tenant-Id":  "tenant-a",
+			"X-Multi":      "v1,v2",
+		}, `{"id":1}`, "x-tenant-id,x-multi")
+		db := newAbsentTestDb(map[string]string{
+			"X-Tenant-Id": "tenant-a",
+			"X-Multi":     "v1, v2",
+		}, m)
+		in := sent("/orders", map[string]string{"Content-Type": "application/json"}, `{"id":1}`)
 
-			served, diag := runHTTPMatch(t, proven, db, in, nil)
-			if served == nil {
-				t.Fatalf("expected mock-a to match, got miss: %+v", diag)
-			}
-			if served.Name != "mock-a" {
-				t.Fatalf("served %q, want mock-a", served.Name)
-			}
-			wantExcused := []string{"x-multi", "x-tenant-id"}
-			if !slices.Equal(db.excusedTrail["mock-a"], wantExcused) {
-				t.Fatalf("excused trail for mock-a = %v, want %v", db.excusedTrail["mock-a"], wantExcused)
-			}
-		})
-	}
+		served, diag := runHTTPMatch(t, proven, db, in, nil)
+		if served == nil {
+			t.Fatalf("expected mock-a to match, got miss: %+v", diag)
+		}
+		if served.Name != "mock-a" {
+			t.Fatalf("served %q, want mock-a", served.Name)
+		}
+		wantExcused := []string{"x-multi", "x-tenant-id"}
+		if !slices.Equal(db.excusedTrail["mock-a"], wantExcused) {
+			t.Fatalf("excused trail for mock-a = %v, want %v", db.excusedTrail["mock-a"], wantExcused)
+		}
+	})
 }
 
 // Marked key present live with a different value under
@@ -206,67 +204,63 @@ func TestAbsentPropagatedHeader_MarkedPresentLiveDifferentValueFails(t *testing.
 // non-proven & KEPLOY_PROVEN=1), and excused trail is recorded ONLY on served
 // mock A, never on rejected candidate B.
 func TestAbsentPropagatedHeader_TwoMocksDifferentTenantServesMatchingOnly(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			// Put mock-b FIRST to prove mock-b is evaluated and rejected before mock-a wins.
-			mockB := markedRecorded("mock-b", "/items", map[string]string{
-				"Content-Type": "application/json",
-				"X-Tenant-Id":  "tenant-b",
-			}, `{"q":1}`, "x-tenant-id")
-			mockA := markedRecorded("mock-a", "/items", map[string]string{
-				"Content-Type": "application/json",
-				"X-Tenant-Id":  "tenant-a",
-			}, `{"q":1}`, "x-tenant-id")
-			db := newAbsentTestDb(map[string]string{"x-tenant-id": "tenant-a"}, mockB, mockA)
-			in := sent("/items", map[string]string{"Content-Type": "application/json"}, `{"q":1}`)
+	proven := "1"
+	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+		// Put mock-b FIRST to prove mock-b is evaluated and rejected before mock-a wins.
+		mockB := markedRecorded("mock-b", "/items", map[string]string{
+			"Content-Type": "application/json",
+			"X-Tenant-Id":  "tenant-b",
+		}, `{"q":1}`, "x-tenant-id")
+		mockA := markedRecorded("mock-a", "/items", map[string]string{
+			"Content-Type": "application/json",
+			"X-Tenant-Id":  "tenant-a",
+		}, `{"q":1}`, "x-tenant-id")
+		db := newAbsentTestDb(map[string]string{"x-tenant-id": "tenant-a"}, mockB, mockA)
+		in := sent("/items", map[string]string{"Content-Type": "application/json"}, `{"q":1}`)
 
-			served, diag := runHTTPMatch(t, proven, db, in, nil)
-			if served == nil {
-				t.Fatalf("expected mock-a to be served, got miss: %+v", diag)
-			}
-			if served.Name != "mock-a" {
-				t.Fatalf("served %q, want mock-a (must refuse mock-b)", served.Name)
-			}
-			if _, leaked := db.excusedTrail["mock-b"]; leaked {
-				t.Fatalf("rejected candidate mock-b must never have excused trail: %+v", db.excusedTrail)
-			}
-			if !slices.Equal(db.excusedTrail["mock-a"], []string{"x-tenant-id"}) {
-				t.Fatalf("excused trail for mock-a = %v, want [x-tenant-id]", db.excusedTrail["mock-a"])
-			}
-		})
-	}
+		served, diag := runHTTPMatch(t, proven, db, in, nil)
+		if served == nil {
+			t.Fatalf("expected mock-a to be served, got miss: %+v", diag)
+		}
+		if served.Name != "mock-a" {
+			t.Fatalf("served %q, want mock-a (must refuse mock-b)", served.Name)
+		}
+		if _, leaked := db.excusedTrail["mock-b"]; leaked {
+			t.Fatalf("rejected candidate mock-b must never have excused trail: %+v", db.excusedTrail)
+		}
+		if !slices.Equal(db.excusedTrail["mock-a"], []string{"x-tenant-id"}) {
+			t.Fatalf("excused trail for mock-a = %v, want [x-tenant-id]", db.excusedTrail["mock-a"])
+		}
+	})
 }
 
 // Marked key absent live, open test lacks key or value differs -> FAIL.
 func TestAbsentPropagatedHeader_MissingOrMismatchedOpenTestValueFails(t *testing.T) {
-	{
-		proven := "1"
-		for _, tc := range []struct {
-			name string
-			open map[string]string
-		}{
-			{"empty_open_map", nil},
-			{"missing_key", map[string]string{"x-other": "tenant-a"}},
-			{"mismatched_value", map[string]string{"x-tenant-id": "tenant-b"}},
-		} {
-			t.Run("KEPLOY_PROVEN="+proven+"/"+tc.name, func(t *testing.T) {
-				m := markedRecorded("mock-a", "/orders", map[string]string{
-					"Content-Type": "application/json",
-					"X-Tenant-Id":  "tenant-a",
-				}, `{"id":1}`, "x-tenant-id")
-				db := newAbsentTestDb(tc.open, m)
-				in := sent("/orders", map[string]string{"Content-Type": "application/json"}, `{"id":1}`)
+	proven := "1"
+	for _, tc := range []struct {
+		name string
+		open map[string]string
+	}{
+		{"empty_open_map", nil},
+		{"missing_key", map[string]string{"x-other": "tenant-a"}},
+		{"mismatched_value", map[string]string{"x-tenant-id": "tenant-b"}},
+	} {
+		t.Run("KEPLOY_PROVEN="+proven+"/"+tc.name, func(t *testing.T) {
+			m := markedRecorded("mock-a", "/orders", map[string]string{
+				"Content-Type": "application/json",
+				"X-Tenant-Id":  "tenant-a",
+			}, `{"id":1}`, "x-tenant-id")
+			db := newAbsentTestDb(tc.open, m)
+			in := sent("/orders", map[string]string{"Content-Type": "application/json"}, `{"id":1}`)
 
-				served, _ := runHTTPMatch(t, proven, db, in, nil)
-				if served != nil {
-					t.Fatalf("expected miss for %s, got served %q", tc.name, served.Name)
-				}
-				if len(db.excusedTrail) != 0 {
-					t.Fatalf("expected empty excused trail on miss, got %+v", db.excusedTrail)
-				}
-			})
-		}
+			served, _ := runHTTPMatch(t, proven, db, in, nil)
+			if served != nil {
+				t.Fatalf("expected miss for %s, got served %q", tc.name, served.Name)
+			}
+			if len(db.excusedTrail) != 0 {
+				t.Fatalf("expected empty excused trail on miss, got %+v", db.excusedTrail)
+			}
+		})
 	}
 }
 
@@ -275,52 +269,50 @@ func TestAbsentPropagatedHeader_MissingOrMismatchedOpenTestValueFails(t *testing
 // header key(s) with a next_step pointing to globalNoise (and does NOT falsely
 // accuse already-excused marked headers).
 func TestAbsentPropagatedHeader_UnmarkedAbsentKeyFailsAndNamesHeaderInMissReport(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			m := markedRecorded("mock-a", "/checkout", map[string]string{
-				"Content-Type":    "application/json",
-				"X-Tenant-Id":     "tenant-a",
-				"X-Agent-Span-Id": "span-999",
-				"X-Custom-Route":  "edge-west",
-			}, `{"ok":1}`, "x-tenant-id")
-			db := newAbsentTestDb(map[string]string{"x-tenant-id": "tenant-a"}, m)
-			in := sent("/checkout", map[string]string{"Content-Type": "application/json"}, `{"ok":1}`)
+	proven := "1"
+	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+		m := markedRecorded("mock-a", "/checkout", map[string]string{
+			"Content-Type":    "application/json",
+			"X-Tenant-Id":     "tenant-a",
+			"X-Agent-Span-Id": "span-999",
+			"X-Custom-Route":  "edge-west",
+		}, `{"ok":1}`, "x-tenant-id")
+		db := newAbsentTestDb(map[string]string{"x-tenant-id": "tenant-a"}, m)
+		in := sent("/checkout", map[string]string{"Content-Type": "application/json"}, `{"ok":1}`)
 
-			served, diag := runHTTPMatch(t, proven, db, in, nil)
-			if served != nil {
-				t.Fatalf("expected miss for unmarked absent headers, got served %q", served.Name)
+		served, diag := runHTTPMatch(t, proven, db, in, nil)
+		if served != nil {
+			t.Fatalf("expected miss for unmarked absent headers, got served %q", served.Name)
+		}
+		reqURL, _ := url.Parse("http://api.example/checkout")
+		httpReq := &http.Request{
+			Method: "POST",
+			Host:   "api.example",
+			URL:    reqURL,
+			Header: in.header.Clone(),
+		}
+		report := newHTTP().buildHTTPMismatchReport(context.Background(), httpReq, in.body, db, []*models.Mock{m}, nil, nil, diag)
+		if report == nil {
+			t.Fatal("expected non-nil MockMismatchReport")
+		}
+		var missingPaths []string
+		for _, fd := range report.FieldDiffs {
+			if fd.Kind == models.DiffKindMissingInLive {
+				missingPaths = append(missingPaths, strings.ToLower(fd.Path))
 			}
-			reqURL, _ := url.Parse("http://api.example/checkout")
-			httpReq := &http.Request{
-				Method: "POST",
-				Host:   "api.example",
-				URL:    reqURL,
-				Header: in.header.Clone(),
-			}
-			report := newHTTP().buildHTTPMismatchReport(context.Background(), httpReq, in.body, db, []*models.Mock{m}, nil, nil, diag)
-			if report == nil {
-				t.Fatal("expected non-nil MockMismatchReport")
-			}
-			var missingPaths []string
-			for _, fd := range report.FieldDiffs {
-				if fd.Kind == models.DiffKindMissingInLive {
-					missingPaths = append(missingPaths, strings.ToLower(fd.Path))
-				}
-			}
-			if !slices.Contains(missingPaths, "header.x-agent-span-id") || !slices.Contains(missingPaths, "header.x-custom-route") {
-				t.Fatalf("expected missing paths to name x-agent-span-id and x-custom-route, got %v (full report: %+v)", missingPaths, report)
-			}
-			if slices.Contains(missingPaths, "header.x-tenant-id") {
-				t.Fatalf("excused header x-tenant-id should not be accused in missing paths: %v", missingPaths)
-			}
-			if !strings.Contains(strings.ToLower(report.NextSteps), "x-agent-span-id") ||
-				!strings.Contains(strings.ToLower(report.NextSteps), "x-custom-route") ||
-				!strings.Contains(report.NextSteps, "test.globalNoise.global.header") {
-				t.Fatalf("expected NextSteps to name missing headers and point to test.globalNoise.global.header, got %q", report.NextSteps)
-			}
-		})
-	}
+		}
+		if !slices.Contains(missingPaths, "header.x-agent-span-id") || !slices.Contains(missingPaths, "header.x-custom-route") {
+			t.Fatalf("expected missing paths to name x-agent-span-id and x-custom-route, got %v (full report: %+v)", missingPaths, report)
+		}
+		if slices.Contains(missingPaths, "header.x-tenant-id") {
+			t.Fatalf("excused header x-tenant-id should not be accused in missing paths: %v", missingPaths)
+		}
+		if !strings.Contains(strings.ToLower(report.NextSteps), "x-agent-span-id") ||
+			!strings.Contains(strings.ToLower(report.NextSteps), "x-custom-route") ||
+			!strings.Contains(report.NextSteps, "test.globalNoise.global.header") {
+			t.Fatalf("expected NextSteps to name missing headers and point to test.globalNoise.global.header, got %q", report.NextSteps)
+		}
+	})
 }
 
 // Live adds marked key absent from recording (!inRec) -> FAIL under
@@ -345,69 +337,67 @@ func TestAbsentPropagatedHeader_LiveAddsKeyAbsentFromRecordingFailsUnderExact(t 
 }
 
 func TestAbsentHopMintedAndMintedAgentKeys_HTTP1InBothModes(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Run("hop_minted_matching_value_passes_and_records_trail", func(t *testing.T) {
-				m := recorded("mock-hop", "/route", map[string]string{
-					"Content-Type":  "application/json",
-					"X-Route-Chain": "zone-west-1",
-				}, `{"ok":1}`)
-				m.Spec.Metadata = map[string]string{models.MetadataHopMintedHeaders: "x-route-chain"}
-				db := newAbsentAgentTestDb(nil, map[string]string{"X-Route-Chain": "zone-west-1"}, nil, m)
-				in := sent("/route", map[string]string{"Content-Type": "application/json"}, `{"ok":1}`)
+	proven := "1"
+	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+		t.Run("hop_minted_matching_value_passes_and_records_trail", func(t *testing.T) {
+			m := recorded("mock-hop", "/route", map[string]string{
+				"Content-Type":  "application/json",
+				"X-Route-Chain": "zone-west-1",
+			}, `{"ok":1}`)
+			m.Spec.Metadata = map[string]string{models.MetadataHopMintedHeaders: "x-route-chain"}
+			db := newAbsentAgentTestDb(nil, map[string]string{"X-Route-Chain": "zone-west-1"}, nil, m)
+			in := sent("/route", map[string]string{"Content-Type": "application/json"}, `{"ok":1}`)
 
-				served, diag := runHTTPMatch(t, proven, db, in, nil)
-				if served == nil || served.Name != "mock-hop" {
-					t.Fatalf("expected mock-hop to match, got miss: %+v", diag)
-				}
-				if !slices.Equal(db.excusedTrail["mock-hop"], []string{"x-route-chain"}) {
-					t.Fatalf("excused trail = %v, want [x-route-chain]", db.excusedTrail["mock-hop"])
-				}
-			})
-
-			t.Run("hop_minted_mismatched_or_unmarked_fails", func(t *testing.T) {
-				mMismatch := recorded("mock-mismatch", "/route", map[string]string{
-					"Content-Type":  "application/json",
-					"X-Route-Chain": "zone-east-2",
-				}, `{"ok":1}`)
-				mMismatch.Spec.Metadata = map[string]string{models.MetadataHopMintedHeaders: "x-route-chain"}
-				db1 := newAbsentAgentTestDb(nil, map[string]string{"X-Route-Chain": "zone-west-1"}, nil, mMismatch)
-				in := sent("/route", map[string]string{"Content-Type": "application/json"}, `{"ok":1}`)
-				if served, _ := runHTTPMatch(t, proven, db1, in, nil); served != nil {
-					t.Fatalf("expected miss for mismatched hop-minted value, got %q", served.Name)
-				}
-
-				mUnmarked := recorded("mock-unmarked", "/route", map[string]string{
-					"Content-Type":  "application/json",
-					"X-Route-Chain": "zone-west-1",
-				}, `{"ok":1}`)
-				db2 := newAbsentAgentTestDb(nil, map[string]string{"X-Route-Chain": "zone-west-1"}, nil, mUnmarked)
-				if served, _ := runHTTPMatch(t, proven, db2, in, nil); served != nil {
-					t.Fatalf("expected miss for unmarked hop-minted header, got %q", served.Name)
-				}
-			})
-
-			t.Run("minted_agent_keys_excused_when_absent_only", func(t *testing.T) {
-				m := recorded("mock-minted", "/trace", map[string]string{
-					"Content-Type":            "application/json",
-					"Elastic-Apm-Traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-					"x-sampled":               "1",
-				}, `{"ok":1}`)
-				db := newAbsentAgentTestDb(nil, nil, []string{"Elastic-Apm-Traceparent", "x-sampled"}, m)
-				in := sent("/trace", map[string]string{"Content-Type": "application/json"}, `{"ok":1}`)
-
-				served, diag := runHTTPMatch(t, proven, db, in, nil)
-				if served == nil || served.Name != "mock-minted" {
-					t.Fatalf("expected mock-minted to match, got miss: %+v", diag)
-				}
-				want := []string{"elastic-apm-traceparent", "x-sampled"}
-				if !slices.Equal(db.excusedTrail["mock-minted"], want) {
-					t.Fatalf("excused trail = %v, want %v", db.excusedTrail["mock-minted"], want)
-				}
-			})
+			served, diag := runHTTPMatch(t, proven, db, in, nil)
+			if served == nil || served.Name != "mock-hop" {
+				t.Fatalf("expected mock-hop to match, got miss: %+v", diag)
+			}
+			if !slices.Equal(db.excusedTrail["mock-hop"], []string{"x-route-chain"}) {
+				t.Fatalf("excused trail = %v, want [x-route-chain]", db.excusedTrail["mock-hop"])
+			}
 		})
-	}
+
+		t.Run("hop_minted_mismatched_or_unmarked_fails", func(t *testing.T) {
+			mMismatch := recorded("mock-mismatch", "/route", map[string]string{
+				"Content-Type":  "application/json",
+				"X-Route-Chain": "zone-east-2",
+			}, `{"ok":1}`)
+			mMismatch.Spec.Metadata = map[string]string{models.MetadataHopMintedHeaders: "x-route-chain"}
+			db1 := newAbsentAgentTestDb(nil, map[string]string{"X-Route-Chain": "zone-west-1"}, nil, mMismatch)
+			in := sent("/route", map[string]string{"Content-Type": "application/json"}, `{"ok":1}`)
+			if served, _ := runHTTPMatch(t, proven, db1, in, nil); served != nil {
+				t.Fatalf("expected miss for mismatched hop-minted value, got %q", served.Name)
+			}
+
+			mUnmarked := recorded("mock-unmarked", "/route", map[string]string{
+				"Content-Type":  "application/json",
+				"X-Route-Chain": "zone-west-1",
+			}, `{"ok":1}`)
+			db2 := newAbsentAgentTestDb(nil, map[string]string{"X-Route-Chain": "zone-west-1"}, nil, mUnmarked)
+			if served, _ := runHTTPMatch(t, proven, db2, in, nil); served != nil {
+				t.Fatalf("expected miss for unmarked hop-minted header, got %q", served.Name)
+			}
+		})
+
+		t.Run("minted_agent_keys_excused_when_absent_only", func(t *testing.T) {
+			m := recorded("mock-minted", "/trace", map[string]string{
+				"Content-Type":            "application/json",
+				"Elastic-Apm-Traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+				"x-sampled":               "1",
+			}, `{"ok":1}`)
+			db := newAbsentAgentTestDb(nil, nil, []string{"Elastic-Apm-Traceparent", "x-sampled"}, m)
+			in := sent("/trace", map[string]string{"Content-Type": "application/json"}, `{"ok":1}`)
+
+			served, diag := runHTTPMatch(t, proven, db, in, nil)
+			if served == nil || served.Name != "mock-minted" {
+				t.Fatalf("expected mock-minted to match, got miss: %+v", diag)
+			}
+			want := []string{"elastic-apm-traceparent", "x-sampled"}
+			if !slices.Equal(db.excusedTrail["mock-minted"], want) {
+				t.Fatalf("excused trail = %v, want %v", db.excusedTrail["mock-minted"], want)
+			}
+		})
+	})
 
 	// Under KEPLOY_PROVEN=1 strict matching, minted agent keys MUST NEVER excuse
 	// present-but-different values or extra live keys absent from recording.
@@ -548,7 +538,7 @@ func TestAbsentAgentHeader_OwnCallAndExtraCallRefuseBackgroundUnderProven(t *tes
 	in := sent("/orders", map[string]string{"Content-Type": "application/json"}, `{"id":1}`)
 
 	// 1. First call consumes mock-own and records the excused trail.
-	ok1, stub1, diag1, err := h.match(ctx, in, db, nil, nil, nil, true, false, false, true, true)
+	ok1, stub1, diag1, err := h.match(ctx, in, db, nil, nil, nil, true)
 	if err != nil || !ok1 || stub1 == nil || stub1.Name != "mock-own" {
 		t.Fatalf("first call: ok=%v stub=%v diag=%+v err=%v; want mock-own", ok1, stub1, diag1, err)
 	}
@@ -558,10 +548,10 @@ func TestAbsentAgentHeader_OwnCallAndExtraCallRefuseBackgroundUnderProven(t *tes
 
 	// 2. Second (extra) call with X-Tenant-Id dropped: ownCall MUST return true,
 	// extraCall MUST return 1, and answeredOnly must NOT mutate excusedTrail.
-	if !h.ownCall(ctx, in, db, db, nil, nil, nil, true, false) {
+	if !h.ownCall(ctx, in, db, db, nil, nil, nil) {
 		t.Fatal("ownCall = false, want true for HTTP/1 repeat with excused absent header")
 	}
-	nExtra, _ := h.extraCall(ctx, in, db, nil, nil, nil, true, false, false, true)
+	nExtra, _ := h.extraCall(ctx, in, db, nil, nil, nil)
 	if nExtra != 1 {
 		t.Fatalf("extraCall = %d, want 1", nExtra)
 	}
@@ -569,9 +559,9 @@ func TestAbsentAgentHeader_OwnCallAndExtraCallRefuseBackgroundUnderProven(t *tes
 	// 3. With background hiding wired to ownCall, the repeat MUST miss rather
 	// than be served by bgMock, and bgMock must stay unspent with no excused trail.
 	hiddenDb := db.HideBackgroundWhen(func() bool {
-		return h.ownCall(ctx, in, db, db, nil, nil, nil, true, false)
+		return h.ownCall(ctx, in, db, db, nil, nil, nil)
 	})
-	ok2, stub2, _, err := h.match(ctx, in, hiddenDb, nil, nil, nil, true, false, false, true, true)
+	ok2, stub2, _, err := h.match(ctx, in, hiddenDb, nil, nil, nil, true)
 	if err != nil {
 		t.Fatalf("second call err: %v", err)
 	}

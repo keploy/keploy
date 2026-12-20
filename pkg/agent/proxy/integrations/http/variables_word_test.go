@@ -453,7 +453,7 @@ func TestVariables_NoiseOverAWordedValueLeavesTheRestCompared(t *testing.T) {
 		for _, live := range []string{c.shifted, c.ok} {
 			h := newHTTP()
 			db := &varDb{perTest: []*models.Mock{at(c.mock(), 1)}}
-			ok, stub, diag, err := h.match(t.Context(), c.live(live), db, c.header, c.body, nil, true, false, false, true, true)
+			ok, stub, diag, err := h.match(t.Context(), c.live(live), db, c.header, c.body, nil, true)
 			if err != nil {
 				t.Fatalf("match: %v", err)
 			}
@@ -966,7 +966,7 @@ func TestVariables_ACookieReadByNameIsPlacedByItsOwnValue(t *testing.T) {
 			db := &varDb{perTest: []*models.Mock{at(m, 1)}}
 			r := liveReq("GET", "/apps", "")
 			r.header.Set("Cookie", c.live)
-			ok, stub, diag, err := h.match(t.Context(), r, db, headerNoise, nil, nil, true, false, false, true, true)
+			ok, stub, diag, err := h.match(t.Context(), r, db, headerNoise, nil, nil, true)
 			if err != nil {
 				t.Fatalf("match: %v", err)
 			}
@@ -1032,7 +1032,7 @@ func TestVariables_TwoCookiesReadByNameInOneHeader(t *testing.T) {
 			db := &varDb{perTest: []*models.Mock{at(m, 1)}}
 			r := liveReq("GET", "/apps", "")
 			r.header.Set("Cookie", c.live)
-			ok, stub, diag, err := h.match(t.Context(), r, db, headerNoise, nil, nil, true, false, false, true, true)
+			ok, stub, diag, err := h.match(t.Context(), r, db, headerNoise, nil, nil, true)
 			if err != nil {
 				t.Fatalf("match: %v", err)
 			}
@@ -1072,7 +1072,7 @@ func TestVariables_EachWordedValueIsCompared(t *testing.T) {
 		db := &varDb{perTest: []*models.Mock{at(m, 1)}}
 		r := liveReq("PUT", "/notes/1", `{"note":"`+note+`"}`)
 		r.header.Set("X-A", c.xa)
-		ok, stub, diag, err := h.match(t.Context(), r, db, nil, map[string][]string{"note": {}}, nil, true, false, false, true, true)
+		ok, stub, diag, err := h.match(t.Context(), r, db, nil, map[string][]string{"note": {}}, nil, true)
 		if err != nil {
 			t.Fatalf("match: %v", err)
 		}

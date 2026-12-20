@@ -107,117 +107,115 @@ func TestAnExitIsDecidedByTheDaemonsInstantsAndADependencysCrashRetriesTheBringU
 	)
 	t0 := time.Now().Add(-time.Hour)
 	before, at, after := t0.Add(-time.Second), t0, t0.Add(time.Second)
-	{
-		proven := "1"
-		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-			for _, c := range []struct {
-				name, cmd, service string
-				code               int
-				// app is the app's container: nil, only created.
-				app *time.Time
-				// keptStart is the app's first start keploy kept; zero: none.
-				keptStart time.Time
-				setup     func(d *abortDocker)
-				want      want
-				// waiting is the service said to wait on the exit.
-				waiting string
-				// noInstant: the daemon gives no instant of the exit (no
-				// FinishedAt, no time on its die event).
-				noInstant bool
-			}{
-				{name: "a dependency in the list form crashes", cmd: codeFrom, service: "flaky", code: 1, want: retries},
-				{name: "a service_started dependency crashes", cmd: exit, service: "base", code: 2, want: retries},
-				{name: "a dependency's dependency crashes", cmd: failure, service: "deep", code: 1, want: retries},
-				{name: "a restart: true dependency crashes", cmd: exit, service: "again", code: 137, want: retries},
-				{name: "an optional dependency the app waits on crashes", cmd: exit, service: "optcache", code: 1, want: retries},
-				{name: "a dependency crashes after the app started", cmd: codeFrom, service: "flaky", code: 1, app: &before, want: ends},
-				{name: "a dependency crashes, and compose's up started the app after it", cmd: codeFrom, service: "flaky", code: 1, app: &after, want: retries},
-				{name: "a dependency crashes after the app's first start, read after keploy started it again", cmd: codeFrom, service: "flaky", code: 1,
-					app: &after, keptStart: before, want: ends},
-				{name: "a dependency crashes after the app's first start, read when the daemon no longer answers for the app's container", cmd: codeFrom,
-					service: "flaky", code: 1, app: &before, keptStart: before, want: ends, setup: func(d *abortDocker) { d.unreadable = "app-id" }},
-				{name: "a dependency exits 0", cmd: exit, service: "flaky", code: 0, want: ends},
-				{name: "a service nothing depends on exits 3", cmd: "docker compose --profile early up --exit-code-from early", service: "early", code: 3, want: ends},
-				{name: "an optional dependency another service waits on crashes", cmd: exit, service: "opt", code: 1, want: ends,
-					setup: func(d *abortDocker) { d.add("api-id", "api", container.State{Status: "created"}) }},
-				{name: "an optional dependency another service waits on to be healthy exits 0 after the app started", cmd: exit, service: "opt", code: 0, app: &before,
-					want: ends, setup: func(d *abortDocker) { d.add("api-id", "api", container.State{Status: "created"}) }},
-				{name: "an optional one-shot a service not yet started waits on completes after the app started", cmd: exit, service: "optmig", code: 0, app: &before,
-					want: nothing, waiting: "api", setup: func(d *abortDocker) { d.add("api-id", "api", container.State{Status: "created"}) }},
-				{name: "a dependency crashes after the app started, and the daemon gives no instant of the exit", cmd: codeFrom, service: "flaky", code: 1, app: &before,
-					noInstant: true, want: ends},
-				{name: "a migration the app waits on completes, and compose's up started the app on it", cmd: exit, service: "migrate", code: 0, app: &after,
-					want: nothing, waiting: "app"},
-				{name: "a one-shot a service not yet started waits on completes after the app started", cmd: exit, service: "seed", code: 0, app: &before,
-					want: nothing, waiting: "runner",
-					setup: func(d *abortDocker) { d.add("runner-id", "runner", container.State{Status: "created"}) }},
-				{name: "a one-shot completes after the app started, and compose's up started its waiter on it", cmd: exit, service: "seed", code: 0, app: &before,
-					want: nothing, waiting: "runner",
-					setup: func(d *abortDocker) { d.add("runner-id", "runner", runningState(after)) }},
-				{name: "a one-shot whose waiter had started before it exits 0", cmd: exit, service: "seed", code: 0, app: &before, want: ends,
-					setup: func(d *abortDocker) { d.add("runner-id", "runner", runningState(before)) }},
-				{name: "a one-shot a service waits on fails after the app started", cmd: failure, service: "seed", code: 1, app: &before, want: ends,
-					setup: func(d *abortDocker) { d.add("runner-id", "runner", container.State{Status: "created"}) }},
-				{name: "a one-shot whose waiter had started completes beside another project's waiter only created", cmd: exit, service: "seed", code: 0, app: &before,
-					want: ends,
-					setup: func(d *abortDocker) {
-						d.add("runner-id", "runner", runningState(before))
-						d.add("runner-other", "runner", container.State{Status: "created"}).labels[composeProjectLabelKey] = "other"
-					}},
-			} {
-				what := fmt.Sprintf("%s=%q %s: %s", "KEPLOY_PROVEN", proven, mode, c.name)
-				d := newAbortDocker(before)
-				d.containers["app-id"].state = container.State{Status: "created"}
-				if c.app != nil {
-					d.containers["app-id"].state = runningState(*c.app)
+	proven := "1"
+	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
+		for _, c := range []struct {
+			name, cmd, service string
+			code               int
+			// app is the app's container: nil, only created.
+			app *time.Time
+			// keptStart is the app's first start keploy kept; zero: none.
+			keptStart time.Time
+			setup     func(d *abortDocker)
+			want      want
+			// waiting is the service said to wait on the exit.
+			waiting string
+			// noInstant: the daemon gives no instant of the exit (no
+			// FinishedAt, no time on its die event).
+			noInstant bool
+		}{
+			{name: "a dependency in the list form crashes", cmd: codeFrom, service: "flaky", code: 1, want: retries},
+			{name: "a service_started dependency crashes", cmd: exit, service: "base", code: 2, want: retries},
+			{name: "a dependency's dependency crashes", cmd: failure, service: "deep", code: 1, want: retries},
+			{name: "a restart: true dependency crashes", cmd: exit, service: "again", code: 137, want: retries},
+			{name: "an optional dependency the app waits on crashes", cmd: exit, service: "optcache", code: 1, want: retries},
+			{name: "a dependency crashes after the app started", cmd: codeFrom, service: "flaky", code: 1, app: &before, want: ends},
+			{name: "a dependency crashes, and compose's up started the app after it", cmd: codeFrom, service: "flaky", code: 1, app: &after, want: retries},
+			{name: "a dependency crashes after the app's first start, read after keploy started it again", cmd: codeFrom, service: "flaky", code: 1,
+				app: &after, keptStart: before, want: ends},
+			{name: "a dependency crashes after the app's first start, read when the daemon no longer answers for the app's container", cmd: codeFrom,
+				service: "flaky", code: 1, app: &before, keptStart: before, want: ends, setup: func(d *abortDocker) { d.unreadable = "app-id" }},
+			{name: "a dependency exits 0", cmd: exit, service: "flaky", code: 0, want: ends},
+			{name: "a service nothing depends on exits 3", cmd: "docker compose --profile early up --exit-code-from early", service: "early", code: 3, want: ends},
+			{name: "an optional dependency another service waits on crashes", cmd: exit, service: "opt", code: 1, want: ends,
+				setup: func(d *abortDocker) { d.add("api-id", "api", container.State{Status: "created"}) }},
+			{name: "an optional dependency another service waits on to be healthy exits 0 after the app started", cmd: exit, service: "opt", code: 0, app: &before,
+				want: ends, setup: func(d *abortDocker) { d.add("api-id", "api", container.State{Status: "created"}) }},
+			{name: "an optional one-shot a service not yet started waits on completes after the app started", cmd: exit, service: "optmig", code: 0, app: &before,
+				want: nothing, waiting: "api", setup: func(d *abortDocker) { d.add("api-id", "api", container.State{Status: "created"}) }},
+			{name: "a dependency crashes after the app started, and the daemon gives no instant of the exit", cmd: codeFrom, service: "flaky", code: 1, app: &before,
+				noInstant: true, want: ends},
+			{name: "a migration the app waits on completes, and compose's up started the app on it", cmd: exit, service: "migrate", code: 0, app: &after,
+				want: nothing, waiting: "app"},
+			{name: "a one-shot a service not yet started waits on completes after the app started", cmd: exit, service: "seed", code: 0, app: &before,
+				want: nothing, waiting: "runner",
+				setup: func(d *abortDocker) { d.add("runner-id", "runner", container.State{Status: "created"}) }},
+			{name: "a one-shot completes after the app started, and compose's up started its waiter on it", cmd: exit, service: "seed", code: 0, app: &before,
+				want: nothing, waiting: "runner",
+				setup: func(d *abortDocker) { d.add("runner-id", "runner", runningState(after)) }},
+			{name: "a one-shot whose waiter had started before it exits 0", cmd: exit, service: "seed", code: 0, app: &before, want: ends,
+				setup: func(d *abortDocker) { d.add("runner-id", "runner", runningState(before)) }},
+			{name: "a one-shot a service waits on fails after the app started", cmd: failure, service: "seed", code: 1, app: &before, want: ends,
+				setup: func(d *abortDocker) { d.add("runner-id", "runner", container.State{Status: "created"}) }},
+			{name: "a one-shot whose waiter had started completes beside another project's waiter only created", cmd: exit, service: "seed", code: 0, app: &before,
+				want: ends,
+				setup: func(d *abortDocker) {
+					d.add("runner-id", "runner", runningState(before))
+					d.add("runner-other", "runner", container.State{Status: "created"}).labels[composeProjectLabelKey] = "other"
+				}},
+		} {
+			what := fmt.Sprintf("%s=%q %s: %s", "KEPLOY_PROVEN", proven, mode, c.name)
+			d := newAbortDocker(before)
+			d.containers["app-id"].state = container.State{Status: "created"}
+			if c.app != nil {
+				d.containers["app-id"].state = runningState(*c.app)
+			}
+			exited := d.add(c.service+"-id", c.service, stateAt(before.Add(-time.Second), true, c.code, at))
+			if c.noInstant {
+				exited.state.FinishedAt = ""
+			}
+			if c.setup != nil {
+				c.setup(d)
+			}
+			a := newAbortApp(d, c.cmd, composeDoc(t, depCrashDoc))
+			a.Mode = mode
+			if !c.keptStart.IsZero() {
+				a.composeApp.appStartedAt.Store(c.keptStart.UnixNano())
+			}
+			core, logs := observer.New(zap.InfoLevel)
+			a.logger = zap.New(core)
+			// The event's own time is keploy's read, long after the exit:
+			// the daemon's FinishedAt decides.
+			m := serviceDie(c.service+"-id", c.service, "ignored: the daemon's state decides", nil)
+			if c.noInstant {
+				m.TimeNano = 0
+			}
+			ended := a.composeDied(context.Background(), m)
+			h, dc := a.composeAppHalt(), a.composeApp.depCrash.Load()
+			retried := logs.FilterMessageSnippet("crashed before the application started: keploy stops the stack").All()
+			waited := logs.FilterMessageSnippet("docker compose up waits on that exit").All()
+			switch c.want {
+			case retries:
+				if ended || h != nil || dc == nil || dc.service != c.service || dc.serviceCode != c.code || !dc.beforeApp || len(retried) != 1 ||
+					!slices.Contains(d.stops, "agent-id") || !a.composeApp.stopping.Load() || !a.composeApp.agentStopping.Load() {
+					t.Fatalf("%s: ended %v, halt %+v, crash %+v, stops %v, said %v; want no halt, the crash kept for the retry and the stack stopped",
+						what, ended, h, dc, d.stops, logs.All())
 				}
-				exited := d.add(c.service+"-id", c.service, stateAt(before.Add(-time.Second), true, c.code, at))
-				if c.noInstant {
-					exited.state.FinishedAt = ""
+			case ends:
+				if !ended || h == nil || h.service != c.service || h.serviceCode != c.code || dc != nil || len(retried) != 0 || len(waited) != 0 {
+					t.Fatalf("%s: ended %v, halt %+v, crash %+v, said %v; want the exit's halt", what, ended, h, dc, logs.All())
 				}
-				if c.setup != nil {
-					c.setup(d)
+				first := c.keptStart
+				if first.IsZero() && c.app != nil {
+					first = *c.app
 				}
-				a := newAbortApp(d, c.cmd, composeDoc(t, depCrashDoc))
-				a.Mode = mode
-				if !c.keptStart.IsZero() {
-					a.composeApp.appStartedAt.Store(c.keptStart.UnixNano())
+				if wantBefore := first.IsZero() || first.After(at); h.beforeApp != wantBefore {
+					t.Fatalf("%s: halt %+v; want it said before the app started: %v", what, h, wantBefore)
 				}
-				core, logs := observer.New(zap.InfoLevel)
-				a.logger = zap.New(core)
-				// The event's own time is keploy's read, long after the exit:
-				// the daemon's FinishedAt decides.
-				m := serviceDie(c.service+"-id", c.service, "ignored: the daemon's state decides", nil)
-				if c.noInstant {
-					m.TimeNano = 0
-				}
-				ended := a.composeDied(context.Background(), m)
-				h, dc := a.composeAppHalt(), a.composeApp.depCrash.Load()
-				retried := logs.FilterMessageSnippet("crashed before the application started: keploy stops the stack").All()
-				waited := logs.FilterMessageSnippet("docker compose up waits on that exit").All()
-				switch c.want {
-				case retries:
-					if ended || h != nil || dc == nil || dc.service != c.service || dc.serviceCode != c.code || !dc.beforeApp || len(retried) != 1 ||
-						!slices.Contains(d.stops, "agent-id") || !a.composeApp.stopping.Load() || !a.composeApp.agentStopping.Load() {
-						t.Fatalf("%s: ended %v, halt %+v, crash %+v, stops %v, said %v; want no halt, the crash kept for the retry and the stack stopped",
-							what, ended, h, dc, d.stops, logs.All())
-					}
-				case ends:
-					if !ended || h == nil || h.service != c.service || h.serviceCode != c.code || dc != nil || len(retried) != 0 || len(waited) != 0 {
-						t.Fatalf("%s: ended %v, halt %+v, crash %+v, said %v; want the exit's halt", what, ended, h, dc, logs.All())
-					}
-					first := c.keptStart
-					if first.IsZero() && c.app != nil {
-						first = *c.app
-					}
-					if wantBefore := first.IsZero() || first.After(at); h.beforeApp != wantBefore {
-						t.Fatalf("%s: halt %+v; want it said before the app started: %v", what, h, wantBefore)
-					}
-				case nothing:
-					if ended || h != nil || dc != nil || len(d.stops) != 0 || len(waited) != 1 || waited[0].ContextMap()["waitingService"] != c.waiting {
-						t.Fatalf("%s: ended %v, halt %+v, crash %+v, stops %v, said %v; want nothing ended, %s said to wait on it",
-							what, ended, h, dc, d.stops, logs.All(), c.waiting)
-					}
+			case nothing:
+				if ended || h != nil || dc != nil || len(d.stops) != 0 || len(waited) != 1 || waited[0].ContextMap()["waitingService"] != c.waiting {
+					t.Fatalf("%s: ended %v, halt %+v, crash %+v, stops %v, said %v; want nothing ended, %s said to wait on it",
+						what, ended, h, dc, d.stops, logs.All(), c.waiting)
 				}
 			}
 		}
@@ -243,42 +241,40 @@ services:
   flaky:
     image: flaky
 `
-	{
-		proven := "1"
-		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-			what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", proven, mode)
-			ctx := context.Background()
-			t0 := time.Now().Add(-time.Hour)
-			d := newAbortDocker(t0)
-			d.containers["app-id"].state = runningState(t0.Add(2 * time.Second))
-			d.add("runner-id", "runner", runningState(t0)).stopCode = 137
-			d.add("flaky-id", "flaky", stateAt(t0, true, 1, t0.Add(time.Second)))
-			a := newAbortApp(d, "docker compose up --exit-code-from runner", composeDoc(t, doc))
-			a.Mode = mode
-			if a.composeDied(ctx, serviceDie("flaky-id", "flaky", "1", nil)) || a.composeAppHalt() != nil || a.composeApp.depCrash.Load() == nil {
-				t.Fatalf("%s: flaky's crash: halt %+v, crash %+v; want no halt and the crash kept for the retry", what, a.composeAppHalt(), a.composeApp.depCrash.Load())
-			}
-			if !slices.Contains(d.stops, "runner-id") || !slices.Contains(d.stops, "app-id") {
-				t.Fatalf("%s: stops %v; want keploy's stop of the stack to take the runner and the app down", what, d.stops)
-			}
-			if !a.composeBeginsABringUpAgain() {
-				t.Fatalf("%s: the retry's bring-up did not begin", what)
-			}
-			if a.composeDied(ctx, serviceDie("runner-id", "runner", "137", nil)) || a.composeAppHalt() != nil {
-				t.Fatalf("%s: the runner's 137 from keploy's stop, read after the retry began, ended the run (halt %+v); want keploy's own stop", what, a.composeAppHalt())
-			}
-			if a.composeDied(ctx, serviceDie("app-id", "app", "143", nil)) || a.composeAppHalt() != nil {
-				t.Fatalf("%s: the app's exit from keploy's stop, read after the retry began, ended the run (halt %+v); want keploy's own stop", what, a.composeAppHalt())
-			}
-			d.mu.Lock()
-			d.containers["runner-id"].state = stateAt(t0.Add(time.Minute), true, 3, t0.Add(2*time.Minute))
-			d.mu.Unlock()
-			if !a.composeDied(ctx, serviceDie("runner-id", "runner", "3", nil)) {
-				t.Fatalf("%s: the crash of the runner's run the retried up started ended nothing; want the run ended on it", what)
-			}
-			if h := a.composeAppHalt(); h == nil || h.service != "runner" || h.serviceCode != 3 {
-				t.Fatalf("%s: halt %+v; want the runner's crash, code 3", what, h)
-			}
+	proven := "1"
+	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
+		what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", proven, mode)
+		ctx := context.Background()
+		t0 := time.Now().Add(-time.Hour)
+		d := newAbortDocker(t0)
+		d.containers["app-id"].state = runningState(t0.Add(2 * time.Second))
+		d.add("runner-id", "runner", runningState(t0)).stopCode = 137
+		d.add("flaky-id", "flaky", stateAt(t0, true, 1, t0.Add(time.Second)))
+		a := newAbortApp(d, "docker compose up --exit-code-from runner", composeDoc(t, doc))
+		a.Mode = mode
+		if a.composeDied(ctx, serviceDie("flaky-id", "flaky", "1", nil)) || a.composeAppHalt() != nil || a.composeApp.depCrash.Load() == nil {
+			t.Fatalf("%s: flaky's crash: halt %+v, crash %+v; want no halt and the crash kept for the retry", what, a.composeAppHalt(), a.composeApp.depCrash.Load())
+		}
+		if !slices.Contains(d.stops, "runner-id") || !slices.Contains(d.stops, "app-id") {
+			t.Fatalf("%s: stops %v; want keploy's stop of the stack to take the runner and the app down", what, d.stops)
+		}
+		if !a.composeBeginsABringUpAgain() {
+			t.Fatalf("%s: the retry's bring-up did not begin", what)
+		}
+		if a.composeDied(ctx, serviceDie("runner-id", "runner", "137", nil)) || a.composeAppHalt() != nil {
+			t.Fatalf("%s: the runner's 137 from keploy's stop, read after the retry began, ended the run (halt %+v); want keploy's own stop", what, a.composeAppHalt())
+		}
+		if a.composeDied(ctx, serviceDie("app-id", "app", "143", nil)) || a.composeAppHalt() != nil {
+			t.Fatalf("%s: the app's exit from keploy's stop, read after the retry began, ended the run (halt %+v); want keploy's own stop", what, a.composeAppHalt())
+		}
+		d.mu.Lock()
+		d.containers["runner-id"].state = stateAt(t0.Add(time.Minute), true, 3, t0.Add(2*time.Minute))
+		d.mu.Unlock()
+		if !a.composeDied(ctx, serviceDie("runner-id", "runner", "3", nil)) {
+			t.Fatalf("%s: the crash of the runner's run the retried up started ended nothing; want the run ended on it", what)
+		}
+		if h := a.composeAppHalt(); h == nil || h.service != "runner" || h.serviceCode != 3 {
+			t.Fatalf("%s: halt %+v; want the runner's crash, code 3", what, h)
 		}
 	}
 }

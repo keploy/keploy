@@ -77,46 +77,44 @@ func TestAMockTheAgentDoesNotHoldIsNotAskedOfIt(t *testing.T) {
 // window. A test case the mapping omits owns none. With the switch off no
 // call asks for exact serving.
 func TestUnderTheSwitchEachTestCaseIsServedExactly(t *testing.T) {
-	{
-		on := true
-		t.Run(switchName(on), func(t *testing.T) {
-			setSwitch(t, on)
-			h := newPartialRunHarness(t, 2, 0)
-			pinWindows(h)
-			h.mocks.filtered = []*models.Mock{{Name: "mock-a", Kind: models.HTTP}, {Name: "mock-boot", Kind: models.HTTP}}
-			mappingFile(t, h, map[string][]models.MockEntry{"test-1": mongoEntries("mock-a")})
-			h.replayer.hookImpl = prHooks{consumedFor: consumedByWindow(h, map[string][]models.MockState{"test-1": {mongoAt("mock-a", 1010)}})}
-			if status := h.run(t); status != models.TestSetStatusPassed {
-				t.Fatalf("status %q", status)
-			}
-			h.instr.mu.Lock()
-			params := append([]models.MockFilterParams(nil), h.instr.allParams...)
-			h.instr.mu.Unlock()
-			if !on {
-				for _, p := range params {
-					if p.Exact != nil {
-						t.Fatalf("switch off: a call asked for exact serving: %+v", p)
-					}
-				}
-				return
-			}
-			var got []models.ExactServing
+	on := true
+	t.Run(switchName(on), func(t *testing.T) {
+		setSwitch(t, on)
+		h := newPartialRunHarness(t, 2, 0)
+		pinWindows(h)
+		h.mocks.filtered = []*models.Mock{{Name: "mock-a", Kind: models.HTTP}, {Name: "mock-boot", Kind: models.HTTP}}
+		mappingFile(t, h, map[string][]models.MockEntry{"test-1": mongoEntries("mock-a")})
+		h.replayer.hookImpl = prHooks{consumedFor: consumedByWindow(h, map[string][]models.MockState{"test-1": {mongoAt("mock-a", 1010)}})}
+		if status := h.run(t); status != models.TestSetStatusPassed {
+			t.Fatalf("status %q", status)
+		}
+		h.instr.mu.Lock()
+		params := append([]models.MockFilterParams(nil), h.instr.allParams...)
+		h.instr.mu.Unlock()
+		if !on {
 			for _, p := range params {
-				if p.Exact == nil {
-					t.Fatalf("under the switch a call was not exact serving's: %+v", p)
+				if p.Exact != nil {
+					t.Fatalf("switch off: a call asked for exact serving: %+v", p)
 				}
-				got = append(got, *p.Exact)
 			}
-			want := []models.ExactServing{
-				{Stage: true, Pool: []string{"mock-boot"}},
-				{Test: "test-1", Owned: []string{"mock-a"}}, {},
-				{Test: "test-2"}, {},
+			return
+		}
+		var got []models.ExactServing
+		for _, p := range params {
+			if p.Exact == nil {
+				t.Fatalf("under the switch a call was not exact serving's: %+v", p)
 			}
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("calls %+v, want %+v", got, want)
-			}
-		})
-	}
+			got = append(got, *p.Exact)
+		}
+		want := []models.ExactServing{
+			{Stage: true, Pool: []string{"mock-boot"}},
+			{Test: "test-1", Owned: []string{"mock-a"}}, {},
+			{Test: "test-2"}, {},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("calls %+v, want %+v", got, want)
+		}
+	})
 }
 
 // Under the switch a mappings.yaml that cannot be read refuses the set:
@@ -187,28 +185,27 @@ func TestUnderTheSwitchAMappedMockTheSetLacksFailsItsTestCase(t *testing.T) {
 // test leaves none of its mocks unconsumed, and the pool's are other runs'),
 // and disableStatefulMocks does not turn the pool's cursors off.
 func TestUnderTheSwitchTheDeletedSettingsAreIgnored(t *testing.T) {
-	{
-		on := true
-		t.Run(switchName(on), func(t *testing.T) {
-			setSwitch(t, on)
-			h := newPartialRunHarness(t, 2, 0)
-			h.replayer.config.Test.RemoveUnusedMocks = true
-			h.replayer.config.Test.DisableStatefulMocks = true
-			if status := h.run(t); status != models.TestSetStatusPassed {
-				t.Fatalf("status %q", status)
-			}
-			want := 1
-			if on {
-				want = 0
-			}
-			if got := h.mocks.pruneCalls(); got != want {
-				t.Fatalf("pruned %d times, want %d", got, want)
-			}
-			if got := h.replayer.statefulMocksDisabled(); got == on {
-				t.Fatalf("disableStatefulMocks read %v", got)
-			}
-		})
-	}
+	on := true
+	t.Run(switchName(on), func(t *testing.T) {
+		setSwitch(t, on)
+		h := newPartialRunHarness(t, 2, 0)
+		h.replayer.config.Test.RemoveUnusedMocks = true
+		h.replayer.config.Test.DisableStatefulMocks = true
+		if status := h.run(t); status != models.TestSetStatusPassed {
+			t.Fatalf("status %q", status)
+		}
+		want := 1
+		if on {
+			want = 0
+		}
+		if got := h.mocks.pruneCalls(); got != want {
+			t.Fatalf("pruned %d times, want %d", got, want)
+		}
+		h.replayer.warnIgnoredDisableStatefulMocks()
+		if h.replayer.ignored["disableStatefulMocks"] != true {
+			t.Fatalf("disableStatefulMocks must be noted as ignored")
+		}
+	})
 }
 
 // Under the switch a set whose test cases own nothing says so once, with the

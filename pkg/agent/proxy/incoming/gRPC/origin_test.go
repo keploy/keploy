@@ -13,27 +13,25 @@ import (
 // proxy's clock, the clock the ingress stamped its request on before it wrote
 // it on to the app, under the proven switch only.
 func TestRecordIncoming_ATestCaseNamesItsWindowsClock(t *testing.T) {
-	{
-		on := true
-		t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-			g := startGRPCIngress(t)
-			g.call(t)
-			var tc *models.TestCase
-			select {
-			case tc = <-g.tcCh:
-			case <-time.After(30 * time.Second):
-				t.Fatal("no test case came of the call")
+	on := true
+	t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
+		g := startGRPCIngress(t)
+		g.call(t)
+		var tc *models.TestCase
+		select {
+		case tc = <-g.tcCh:
+		case <-time.After(30 * time.Second):
+			t.Fatal("no test case came of the call")
+		}
+		if !on {
+			if tc.Origin != nil {
+				t.Fatalf("without the switch the test case got origin %+v", tc.Origin)
 			}
-			if !on {
-				if tc.Origin != nil {
-					t.Fatalf("without the switch the test case got origin %+v", tc.Origin)
-				}
-				return
-			}
-			want := fakeconn.ClockID(fakeconn.ClockProxy)
-			if tc.Origin == nil || tc.Origin.Clock == "" || tc.Origin.Clock != want || !strings.HasPrefix(want, "proxy:") {
-				t.Fatalf("the test case's origin is %+v; want the proxy's clock %q", tc.Origin, want)
-			}
-		})
-	}
+			return
+		}
+		want := fakeconn.ClockID(fakeconn.ClockProxy)
+		if tc.Origin == nil || tc.Origin.Clock == "" || tc.Origin.Clock != want || !strings.HasPrefix(want, "proxy:") {
+			t.Fatalf("the test case's origin is %+v; want the proxy's clock %q", tc.Origin, want)
+		}
+	})
 }
