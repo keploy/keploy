@@ -1693,6 +1693,11 @@ func looksLikeCertificate(der []byte) bool {
 // is the DER of this run's MITM CA, used to give it the stable "keploy-root"
 // alias; a nil keployDER just means every entry gets the generic "system-<sha>"
 // alias (degraded naming, still correct).
+// trustStoreStageHook, when non-nil in tests, runs synchronously at each
+// staging step of generateTrustStore ("created", "stored", "chmod", "renamed")
+// so tests can inspect exact on-disk file modes without goroutine races.
+var trustStoreStageHook func(stage, path string)
+
 func generateTrustStore(certPath, jksPath string, keployDER []byte) error {
 	pemBytes, err := os.ReadFile(certPath)
 	if err != nil {
@@ -1794,10 +1799,16 @@ func generateTrustStore(certPath, jksPath string, keployDER []byte) error {
 			_ = os.Remove(tmpPath)
 		}
 	}()
+	if trustStoreStageHook != nil {
+		trustStoreStageHook("created", tmpPath)
+	}
 
 	password := []byte("changeit")
 	if err := ks.Store(tmp, password); err != nil {
 		return fmt.Errorf("failed to store jks: %w", err)
+	}
+	if trustStoreStageHook != nil {
+		trustStoreStageHook("stored", tmpPath)
 	}
 	// Readable by the app, which may run as another user (e.g. under sudo or
 	// in a shared container volume); the truststore holds public certificates
@@ -1807,6 +1818,9 @@ func generateTrustStore(certPath, jksPath string, keployDER []byte) error {
 	if err := tmp.Chmod(0o644); err != nil {
 		return fmt.Errorf("failed to chmod jks file: %w", err)
 	}
+	if trustStoreStageHook != nil {
+		trustStoreStageHook("chmod", tmpPath)
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("failed to close jks file: %w", err)
 	}
@@ -1814,6 +1828,9 @@ func generateTrustStore(certPath, jksPath string, keployDER []byte) error {
 		return fmt.Errorf("failed to publish jks file: %w", err)
 	}
 	cleanup = false
+	if trustStoreStageHook != nil {
+		trustStoreStageHook("renamed", jksPath)
+	}
 	return nil
 }
 
