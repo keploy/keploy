@@ -407,3 +407,37 @@ func TestRecordedDocumentDecodesALayoutTheHeaderScanDoesNotRead(t *testing.T) {
 		t.Fatalf("changed in place: ok=%v err=%v, want refused", ok, err)
 	}
 }
+
+// IndexTestSetMocksObserving returns what IndexTestSetMocks returns and hands
+// the observer every mock whole (its payload still in memory), once each; it
+// leaves the index cache as it was.
+func TestIndexTestSetMocksObserving(t *testing.T) {
+	t.Setenv("KEPLOY_MOCK_FORMAT", "")
+	ctx := context.Background()
+	ys := writeTestSetMocks(t, t.TempDir(), "yaml")
+	SetIndexCacheBudget(0)
+	want, err := ys.IndexTestSetMocks(ctx, "set-0", time.Time{}, time.Time{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withIndexCache(t, 64<<20)
+	before := MockIndexCacheStats()
+	var seen []string
+	got, err := ys.IndexTestSetMocksObserving(ctx, "set-0", func(m *models.Mock) {
+		if m.PayloadOnDisk() {
+			t.Errorf("observed %s with its payload already on disk", m.Name)
+		}
+		seen = append(seen, m.Name)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameAsRead(t, got, want)
+	all := len(want.AllPerTest) + len(want.AllSession)
+	if len(seen) < all || all == 0 {
+		t.Fatalf("observed %d mocks, want at least the %d the read returns", len(seen), all)
+	}
+	if after := MockIndexCacheStats(); after.Misses != before.Misses || after.SameFileHits != before.SameFileHits || after.Bytes != before.Bytes {
+		t.Fatalf("the observing read used the cache: before %+v, after %+v", before, after)
+	}
+}
