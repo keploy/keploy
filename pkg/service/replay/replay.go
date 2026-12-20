@@ -210,15 +210,6 @@ func noteSetStop(stops []string, at map[string]int, set, reason string) []string
 	return append(stops, reason)
 }
 
-// setAttempt is one attempt of a set (a flaky check's, or --must-pass's):
-// its number (0 for none), the status it ended with, and, for a halt, the
-// reason the run's stop names it with (haltedRunReason).
-type setAttempt struct {
-	n      int
-	status models.TestSetStatus
-	why    string
-}
-
 // runStopReason is the reason a run whose sets ended stops with: reason,
 // what stopped it, unless that is runCompletedReason and sets of the run
 // halted or stopped it (sets, their haltedRunReason or
