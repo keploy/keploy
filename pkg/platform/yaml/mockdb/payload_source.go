@@ -129,8 +129,17 @@ func (s *payloadSource) LoadDocument(ctx context.Context, at models.PayloadAt) (
 	// is not named exactly the mock (its top-level name, not a substring:
 	// "mock-1" is also in "mock-10" and in bodies) means the file changed in
 	// place, as readAndDecodeAt finds by decoding it.
-	if name, _, ok := mockDocHeader(data, s.format); !ok || name != at.Name {
-		return nil, fmt.Errorf("the mock file %s changed in place after its mocks were read: mock %q is no longer where it was read from", s.path, at.Name)
+	// mockDocHeader reads the name without decoding the document, but
+	// answers only for the plain layout a rewrite may touch: for any other
+	// (ok false) the document is decoded, as readAndDecodeAt does.
+	if name, _, ok := mockDocHeader(data, s.format); ok {
+		if name != at.Name {
+			return nil, fmt.Errorf("the mock file %s changed in place after its mocks were read: mock %q is no longer where it was read from", s.path, at.Name)
+		}
+		return data, nil
+	}
+	if _, err := s.decodeDoc(data, at); err != nil {
+		return nil, err
 	}
 	return data, nil
 }
@@ -155,6 +164,12 @@ func (s *payloadSource) readAndDecodeAt(f *os.File, at models.PayloadAt, scratch
 
 	// The read that left the payload logged what it had to say about the
 	// document; reading it again says nothing more.
+	return s.decodeDoc(data, at)
+}
+
+// decodeDoc decodes the document data read from at, which must be exactly one
+// mock named at.Name.
+func (s *payloadSource) decodeDoc(data []byte, at models.PayloadAt) (*models.Mock, error) {
 	var mocks []*models.Mock
 	var err error
 	if s.format == yaml.FormatJSON {

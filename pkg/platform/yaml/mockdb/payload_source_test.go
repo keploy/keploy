@@ -379,3 +379,31 @@ func TestRecordedDocumentComparesTheNameExactly(t *testing.T) {
 		t.Fatalf("RecordedDocument handed back %q (ok=%v), want the changed-in-place error", doc, ok)
 	}
 }
+
+// A document whose layout mockDocHeader does not answer for (here the text
+// "fault:" after spec:, which a rewrite treats as a hazard) is decoded to
+// check its name: it is still handed back as recorded, and one changed in
+// place is still refused.
+func TestRecordedDocumentDecodesALayoutTheHeaderScanDoesNotRead(t *testing.T) {
+	ctx := context.Background()
+	odd := grpcDoc("mock-1", "/a.A/One") + "# no fault: here\n"
+	if _, _, ok := mockDocHeader([]byte(odd), yaml.FormatYAML); ok {
+		t.Skip("mockDocHeader reads this layout; the decode path is not reached")
+	}
+	content := odd + "---\n" + grpcDoc("mock-2", "/a.A/Two")
+	_, path, mocks := indexOne(t, yaml.FormatYAML, content)
+	if _, _, ok, err := mocks[0].RecordedDocument(ctx); err != nil || !ok {
+		t.Fatalf("unchanged document: ok=%v err=%v, want it handed back", ok, err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte(strings.Replace(content, "name: mock-1\n", "name: mock-10\n", 1)), 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, _, ok, err := mocks[0].RecordedDocument(ctx); err == nil || ok {
+		t.Fatalf("changed in place: ok=%v err=%v, want refused", ok, err)
+	}
+}
