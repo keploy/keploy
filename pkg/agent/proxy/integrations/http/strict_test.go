@@ -29,7 +29,7 @@ func getTo(path, host string) *req {
 func matchOnce(t *testing.T, ctx context.Context, input *req, mocks ...*models.Mock) (*models.Mock, *matchDiag) {
 	t.Helper()
 	db := &mockMemDb{mocks: mocks, updateUnFilteredReturn: true}
-	ok, stub, diag, err := newHTTP().match(ctx, input, db, nil, nil, nil, true, false, false, true, true)
+	ok, stub, diag, err := newHTTP().match(ctx, input, db, nil, nil, nil, true)
 	if err != nil {
 		t.Fatalf("match: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestStrictEachHostTakesItsOwnRecordingsInTurn(t *testing.T) {
 	db := &mockMemDb{mocks: []*models.Mock{a1, a2, b1, b2}, updateUnFilteredReturn: true}
 	h := newHTTP()
 	call := func(host string) string {
-		ok, stub, _, err := h.match(context.Background(), getTo("/counter", host), db, nil, nil, nil, true, false, false, true, true)
+		ok, stub, _, err := h.match(context.Background(), getTo("/counter", host), db, nil, nil, nil, true)
 		if err != nil || !ok {
 			t.Fatalf("call to %s: ok=%v err=%v", host, ok, err)
 		}

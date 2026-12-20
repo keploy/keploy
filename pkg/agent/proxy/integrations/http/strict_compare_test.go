@@ -65,7 +65,7 @@ func strictMatchIn(t *testing.T, ctx context.Context, input *req, headerNoise, b
 		ctx = withHeaderValueOnly(ctx, vo)
 	}
 	db := &mockMemDb{mocks: mocks, updateUnFilteredReturn: true}
-	ok, stub, diag, err := newHTTP().match(ctx, input, db, hn, bodyNoise, urlNoise, true, false, false, true, true)
+	ok, stub, diag, err := newHTTP().match(ctx, input, db, hn, bodyNoise, urlNoise, true)
 	if err != nil {
 		t.Fatalf("match: %v", err)
 	}
@@ -402,7 +402,7 @@ func TestStrictHasNoFuzzyFallback(t *testing.T) {
 	}
 
 	db := &mockMemDb{mocks: []*models.Mock{a, b}, updateUnFilteredReturn: true}
-	ok, stub, _, err := newHTTP().match(context.Background(), sent("/v1/charge", ct, `{"amount":250,"currency":"USD","ref":"x1"}`), db, models.FlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+	ok, stub, _, err := newHTTP().match(context.Background(), sent("/v1/charge", ct, `{"amount":250,"currency":"USD","ref":"x1"}`), db, models.FlakyHeaderNoise(), nil, nil, true)
 	if err != nil || ok || stub != nil {
 		t.Fatalf("fuzzy fallback must not serve in proven mode: stub=%v (ok=%v, err=%v)", stub, ok, err)
 	}
@@ -1082,7 +1082,7 @@ func TestARefusedClockReadIsLoggedWithItsFieldAndWhy(t *testing.T) {
 	in.arrived = base.Add(2 * time.Second)
 	core, logs := observer.New(zap.WarnLevel)
 	h := &HTTP{Logger: zap.New(core)}
-	ok, _, _, err := h.match(clockConn(true, base), in, &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+	ok, _, _, err := h.match(clockConn(true, base), in, &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}, models.ProvenFlakyHeaderNoise(), nil, nil, true)
 	if err != nil || ok {
 		t.Fatalf("match ok=%v err=%v; want the moved reads of the clock refused", ok, err)
 	}

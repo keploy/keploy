@@ -182,7 +182,7 @@ func TestADeclaredClockIsCheckedInARecordingNoLearningRead(t *testing.T) {
 			in.arrived = base.Add(2 * time.Second)
 			db := sourcedDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}, sources: map[string][]models.DeclaredSource{"mock-220": c.sources},
 				background: map[string]bool{"mock-220": !c.own}, timeForm: c.timeForm}
-			ok, stub, diag, err := newHTTP().match(clockConn(true, base), in, db, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+			ok, stub, diag, err := newHTTP().match(clockConn(true, base), in, db, models.ProvenFlakyHeaderNoise(), nil, nil, true)
 			if err != nil {
 				t.Fatalf("match: %v", err)
 			}

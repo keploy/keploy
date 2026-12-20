@@ -23,13 +23,12 @@ func TestStrictFailureIsAlwaysOnUnderTheProvenSwitch(t *testing.T) {
 	}
 }
 
-// The additive auto-pass passes a response that only gained a field. The proven
-// model asserts every response field, so under the switch it fails like any
-// other difference.
+// The additive auto-pass passes a response that only gained a field. Exact
+// serving asserts every response field, so it fails like any other difference.
 func TestAdditiveAutoPassIsOffUnderTheProvenSwitch(t *testing.T) {
 	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}}
-	if r.autoPassHTTPResponseSchemaAddition(&models.TestCase{Name: "t"}, &models.HTTPResp{}, "set", nil, additiveResult()) {
-		t.Fatal("KEPLOY_PROVEN=1: a response that gained a field was auto-passed")
+	if pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", false); pass {
+		t.Fatal("a response that gained a field was auto-passed")
 	}
 }
 
@@ -59,52 +58,50 @@ func TestCompareHTTPRespForReplay_ProvenSwitchFailsAnAdditiveChange(t *testing.T
 // that decision, so both are driven.
 func TestProvenSwitchVetoesTheObsoleteDemotion(t *testing.T) {
 	for _, phase := range []string{"main loop", "streaming pass"} {
-		{
-			on := true
-			name := phase + "/switch off"
-			if on {
-				name = phase + "/switch on"
-			}
-			t.Run(name, func(t *testing.T) {
-				h := newPartialRunHarness(t, 1, 0)
-				h.mappings.onDisk = map[string][]models.MockEntry{"test-1": {{Name: "mock-recorded", Kind: string(models.HTTP)}}}
-				hooks := prHooks{wrongBody: map[string]bool{"test-1": true}}
-				if phase == "streaming pass" {
-					h.streaming("test-1")
-					// The streaming pass calls a mock set diverged when the test
-					// consumed a per-test mock its mapping does not list.
-					hooks.consumed = []models.MockState{{Name: "mock-other", Kind: models.HTTP}}
-				}
-				h.replayer.hookImpl = hooks
-				core, logs := observer.New(zap.InfoLevel)
-				h.replayer.logger = zap.New(core)
-
-				status := h.run(t)
-
-				if len(h.report.report.Tests) != 1 {
-					t.Fatalf("report has %d results, want 1", len(h.report.report.Tests))
-				}
-				got := h.report.report.Tests[0].Status
-				wantTest, wantSet := models.TestStatusObsolete, models.TestSetStatusInternalErr
-				if on {
-					wantTest, wantSet = models.TestStatusFailed, models.TestSetStatusFailed
-				}
-				if got != wantTest || status != wantSet {
-					t.Fatalf("test %s, set %s; want test %s, set %s", got, status, wantTest, wantSet)
-				}
-				if !on {
-					return
-				}
-				wantKept := "exact serving"
-				if phase == "streaming pass" {
-					wantKept = vetoUnconsumedTestMock
-				}
-				said := logs.FilterMessageSnippet("mock mapping diverged (kept FAILED)").All()
-				if len(said) != 1 || fmt.Sprint(said[0].ContextMap()["kept_failed_by"]) != wantKept || strings.Contains(fmt.Sprint(said[0].ContextMap()["kept_failed_by"]), "--strict-failure") {
-					t.Errorf("the mismatch was said %+v; want once, kept FAILED, with %q as kept_failed_by", said, wantKept)
-				}
-			})
+		on := true
+		name := phase + "/switch off"
+		if on {
+			name = phase + "/switch on"
 		}
+		t.Run(name, func(t *testing.T) {
+			h := newPartialRunHarness(t, 1, 0)
+			h.mappings.onDisk = map[string][]models.MockEntry{"test-1": {{Name: "mock-recorded", Kind: string(models.HTTP)}}}
+			hooks := prHooks{wrongBody: map[string]bool{"test-1": true}}
+			if phase == "streaming pass" {
+				h.streaming("test-1")
+				// The streaming pass calls a mock set diverged when the test
+				// consumed a per-test mock its mapping does not list.
+				hooks.consumed = []models.MockState{{Name: "mock-other", Kind: models.HTTP}}
+			}
+			h.replayer.hookImpl = hooks
+			core, logs := observer.New(zap.InfoLevel)
+			h.replayer.logger = zap.New(core)
+
+			status := h.run(t)
+
+			if len(h.report.report.Tests) != 1 {
+				t.Fatalf("report has %d results, want 1", len(h.report.report.Tests))
+			}
+			got := h.report.report.Tests[0].Status
+			wantTest, wantSet := models.TestStatusObsolete, models.TestSetStatusInternalErr
+			if on {
+				wantTest, wantSet = models.TestStatusFailed, models.TestSetStatusFailed
+			}
+			if got != wantTest || status != wantSet {
+				t.Fatalf("test %s, set %s; want test %s, set %s", got, status, wantTest, wantSet)
+			}
+			if !on {
+				return
+			}
+			wantKept := "exact serving"
+			if phase == "streaming pass" {
+				wantKept = vetoUnconsumedTestMock
+			}
+			said := logs.FilterMessageSnippet("mock mapping diverged (kept FAILED)").All()
+			if len(said) != 1 || fmt.Sprint(said[0].ContextMap()["kept_failed_by"]) != wantKept || strings.Contains(fmt.Sprint(said[0].ContextMap()["kept_failed_by"]), "--strict-failure") {
+				t.Errorf("the mismatch was said %+v; want once, kept FAILED, with %q as kept_failed_by", said, wantKept)
+			}
+		})
 	}
 }
 

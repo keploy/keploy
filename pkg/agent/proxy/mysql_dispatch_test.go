@@ -623,13 +623,11 @@ func mysqlReplayMissesOver(t *testing.T, session []*models.Mock, wrap func(net.C
 // eachSwitchState runs test with the proven switch off and on: a MySQL miss is
 // queued before its connection is closed either way.
 func eachSwitchState(t *testing.T, test func(t *testing.T)) {
-	{
-		on := "1"
-		t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-			_ = on
-			test(t)
-		})
-	}
+	on := "1"
+	t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
+		_ = on
+		test(t)
+	})
 }
 
 // requireOneMySQLMiss fails the test unless misses is the one MySQL miss of a

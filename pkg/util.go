@@ -4925,7 +4925,7 @@ func filterByTimeStampInFlightAwareMode(_ context.Context, logger *zap.Logger, m
 		//     mock is dropped — the strictMockWindow guarantee.
 		//   - Legacy (lax, unstated): anything out-of-window goes to the
 		//     unfiltered pool, where parsers may still pick it up as a fallback.
-		switch serveRuleOf(logger, p, w) {
+		switch serveRuleOf(p, w) {
 		case ruleWindowBoundDropped:
 			droppedWindowBound++
 		case ruleWindowBoundInWindow, ruleWindowBoundStartup:

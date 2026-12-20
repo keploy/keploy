@@ -43,41 +43,39 @@ func readSet(t *testing.T, dir string) string {
 // leaves it out, as before; a head a person wrote is kept
 // (TestARewriteKeepsWhatAHandEditAdded).
 func TestEachWriterPutsKeploysLineWhereItAlwaysDid(t *testing.T) {
-	{
-		sw := "1"
-		for name, c := range map[string]struct {
-			write func(*MappingDb) error
-			head  bool // on a new file
-			again bool // on a file keploy wrote, with its line
-		}{
-			"Insert": {func(db *MappingDb) error {
-				return db.Insert(context.Background(), &models.Mapping{TestSetID: "s", TestCases: []models.MappedTestCase{{ID: "o::T", Mocks: []models.MockEntry{{Name: "mock-0"}}}}})
-			}, true, true},
-			"UpsertBatch": {func(db *MappingDb) error {
-				return db.UpsertBatch(context.Background(), "s", map[string][]models.MockEntry{"o::T": {{Name: "mock-0"}}})
-			}, true, false},
-			"UpsertBoots": {func(db *MappingDb) error {
-				return db.UpsertBoots(context.Background(), "s", []models.BootSpec{{Dir: "o", Key: "k", Program: "p"}})
-			}, false, false},
-		} {
-			t.Run("switch="+sw+"/"+name, func(t *testing.T) {
-				_ = sw
-				dir := writeSet(t, "")
-				must(t, c.write(NewWithFormat(zap.NewNop(), dir, "mappings", yaml.FormatYAML)))
-				if got := strings.HasPrefix(readSet(t, dir), utils.GetVersionAsComment()); got != c.head {
-					t.Fatalf("a new file starts with keploy's line: %v, want %v", got, c.head)
-				}
-				dir = writeSet(t, writerFixtures["plain"])
-				must(t, c.write(NewWithFormat(zap.NewNop(), dir, "mappings", yaml.FormatYAML)))
-				got := readSet(t, dir)
-				if strings.Contains(got, "(0.0.1)") {
-					t.Fatalf("the rewrite kept the old version line:\n%s", got)
-				}
-				if has := strings.HasPrefix(got, utils.GetVersionAsComment()); has != c.again {
-					t.Fatalf("a rewrite of keploy's own file starts with keploy's line: %v, want %v:\n%s", has, c.again, got)
-				}
-			})
-		}
+	sw := "1"
+	for name, c := range map[string]struct {
+		write func(*MappingDb) error
+		head  bool // on a new file
+		again bool // on a file keploy wrote, with its line
+	}{
+		"Insert": {func(db *MappingDb) error {
+			return db.Insert(context.Background(), &models.Mapping{TestSetID: "s", TestCases: []models.MappedTestCase{{ID: "o::T", Mocks: []models.MockEntry{{Name: "mock-0"}}}}})
+		}, true, true},
+		"UpsertBatch": {func(db *MappingDb) error {
+			return db.UpsertBatch(context.Background(), "s", map[string][]models.MockEntry{"o::T": {{Name: "mock-0"}}})
+		}, true, false},
+		"UpsertBoots": {func(db *MappingDb) error {
+			return db.UpsertBoots(context.Background(), "s", []models.BootSpec{{Dir: "o", Key: "k", Program: "p"}})
+		}, false, false},
+	} {
+		t.Run("switch="+sw+"/"+name, func(t *testing.T) {
+			_ = sw
+			dir := writeSet(t, "")
+			must(t, c.write(NewWithFormat(zap.NewNop(), dir, "mappings", yaml.FormatYAML)))
+			if got := strings.HasPrefix(readSet(t, dir), utils.GetVersionAsComment()); got != c.head {
+				t.Fatalf("a new file starts with keploy's line: %v, want %v", got, c.head)
+			}
+			dir = writeSet(t, writerFixtures["plain"])
+			must(t, c.write(NewWithFormat(zap.NewNop(), dir, "mappings", yaml.FormatYAML)))
+			got := readSet(t, dir)
+			if strings.Contains(got, "(0.0.1)") {
+				t.Fatalf("the rewrite kept the old version line:\n%s", got)
+			}
+			if has := strings.HasPrefix(got, utils.GetVersionAsComment()); has != c.again {
+				t.Fatalf("a rewrite of keploy's own file starts with keploy's line: %v, want %v:\n%s", has, c.again, got)
+			}
+		})
 	}
 }
 

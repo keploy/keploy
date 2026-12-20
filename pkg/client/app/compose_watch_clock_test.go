@@ -179,22 +179,20 @@ func waitEnd(ended <-chan struct{}, within time.Duration) bool {
 // an hour earlier on the daemon's) was dropped, and compose's attached up
 // never returned.
 func TestTheAppWatchSeesAnExitOnADaemonClockBehindKeploys(t *testing.T) {
-	{
-		proven := "1"
-		d := newSkewedDaemon(-time.Hour)
-		d.app = &container.State{Running: true, Status: "running", StartedAt: d.now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)}
-		d.onFirstAsk = func() { d.die(3, false, 0) }
-		a := skewedApp(d, zap.NewNop())
-		ended := make(chan struct{}, 1)
-		stop := a.watchComposeApp(context.Background(), func() { ended <- struct{}{} })
-		if !waitEnd(ended, 20*time.Second) {
-			stop()
-			t.Fatalf("%s=%q: the app's exit, logged while the watch's stream was broken on a daemon an hour behind keploy, did not end the run", "KEPLOY_PROVEN", proven)
-		}
+	proven := "1"
+	d := newSkewedDaemon(-time.Hour)
+	d.app = &container.State{Running: true, Status: "running", StartedAt: d.now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)}
+	d.onFirstAsk = func() { d.die(3, false, 0) }
+	a := skewedApp(d, zap.NewNop())
+	ended := make(chan struct{}, 1)
+	stop := a.watchComposeApp(context.Background(), func() { ended <- struct{}{} })
+	if !waitEnd(ended, 20*time.Second) {
 		stop()
-		if h := a.composeAppHalt(); h == nil || h.exitCode != 3 || h.agent != "" {
-			t.Fatalf("%s=%q: halt %+v; want the app's, code 3", "KEPLOY_PROVEN", proven, h)
-		}
+		t.Fatalf("%s=%q: the app's exit, logged while the watch's stream was broken on a daemon an hour behind keploy, did not end the run", "KEPLOY_PROVEN", proven)
+	}
+	stop()
+	if h := a.composeAppHalt(); h == nil || h.exitCode != 3 || h.agent != "" {
+		t.Fatalf("%s=%q: halt %+v; want the app's, code 3", "KEPLOY_PROVEN", proven, h)
 	}
 }
 
@@ -204,23 +202,21 @@ func TestTheAppWatchSeesAnExitOnADaemonClockBehindKeploys(t *testing.T) {
 // this run's die, with its code. From keploy's clock, an hour earlier on the
 // daemon's, the old die was replayed and read as this run's halt.
 func TestTheAppWatchSkipsAnEarlierRunsExitOnADaemonClockAheadOfKeploys(t *testing.T) {
-	{
-		proven := "1"
-		d := newSkewedDaemon(time.Hour)
-		d.die(9, true, time.Second)
-		a := skewedApp(d, zap.NewNop())
-		ended := make(chan struct{}, 1)
-		stop := a.watchComposeApp(context.Background(), func() { ended <- struct{}{} })
-		<-d.asked
-		d.die(5, false, 0)
-		if !waitEnd(ended, 20*time.Second) {
-			stop()
-			t.Fatalf("%s=%q: this run's exit did not end the run", "KEPLOY_PROVEN", proven)
-		}
+	proven := "1"
+	d := newSkewedDaemon(time.Hour)
+	d.die(9, true, time.Second)
+	a := skewedApp(d, zap.NewNop())
+	ended := make(chan struct{}, 1)
+	stop := a.watchComposeApp(context.Background(), func() { ended <- struct{}{} })
+	<-d.asked
+	d.die(5, false, 0)
+	if !waitEnd(ended, 20*time.Second) {
 		stop()
-		if h := a.composeAppHalt(); h == nil || h.exitCode != 5 {
-			t.Fatalf("%s=%q: halt %+v; want this run's, code 5, not the run before's (9)", "KEPLOY_PROVEN", proven, h)
-		}
+		t.Fatalf("%s=%q: this run's exit did not end the run", "KEPLOY_PROVEN", proven)
+	}
+	stop()
+	if h := a.composeAppHalt(); h == nil || h.exitCode != 5 {
+		t.Fatalf("%s=%q: halt %+v; want this run's, code 5, not the run before's (9)", "KEPLOY_PROVEN", proven, h)
 	}
 }
 
@@ -243,48 +239,46 @@ func TestAWatchWhoseDaemonWillNotSayItsTimeTakesKeploysClock(t *testing.T) {
 		{"no time", nil, "not a time", 1},
 		{"zero time", nil, "0001-01-01T00:00:00Z", 1},
 	}
-	{
-		proven := "1"
-		for _, c := range cases {
-			d := newSkewedDaemon(0)
-			d.infoErr, d.infoTime = c.infoErr, c.infoTime
-			d.app = &container.State{Running: true, Status: "running"}
-			core, logs := observer.New(zapcore.WarnLevel)
-			a := skewedApp(d, zap.New(core))
-			ended := make(chan struct{}, 1)
-			began := time.Now()
-			stop := a.watchComposeApp(context.Background(), func() { ended <- struct{}{} })
-			if took := time.Since(began); took > 5*time.Second {
-				t.Fatalf("%s=%q %s: the watch took %v to begin", "KEPLOY_PROVEN", proven, c.name, took)
+	proven := "1"
+	for _, c := range cases {
+		d := newSkewedDaemon(0)
+		d.infoErr, d.infoTime = c.infoErr, c.infoTime
+		d.app = &container.State{Running: true, Status: "running"}
+		core, logs := observer.New(zapcore.WarnLevel)
+		a := skewedApp(d, zap.New(core))
+		ended := make(chan struct{}, 1)
+		began := time.Now()
+		stop := a.watchComposeApp(context.Background(), func() { ended <- struct{}{} })
+		if took := time.Since(began); took > 5*time.Second {
+			t.Fatalf("%s=%q %s: the watch took %v to begin", "KEPLOY_PROVEN", proven, c.name, took)
+		}
+		d.mu.Lock()
+		reads := d.infos
+		d.mu.Unlock()
+		if reads != c.wantReads {
+			t.Fatalf("%s=%q %s: %d reads of the daemon's time; want %d", "KEPLOY_PROVEN", proven, c.name, reads, c.wantReads)
+		}
+		warned := logs.FilterMessageSnippet("could not read the docker daemon's time").All()
+		if len(warned) != 1 {
+			t.Fatalf("%s=%q %s: %d warnings that keploy takes its own clock; want 1", "KEPLOY_PROVEN", proven, c.name, len(warned))
+		}
+		// A time it gave but cannot use is named, so the user sees
+		// what the daemon said.
+		if c.infoTime != "" {
+			gave := "the daemon gave the time " + strconv.Quote(c.infoTime)
+			if why, _ := warned[0].ContextMap()["error"].(string); why != gave {
+				t.Fatalf("%s=%q %s: the warning says %q; want %q", "KEPLOY_PROVEN", proven, c.name, why, gave)
 			}
-			d.mu.Lock()
-			reads := d.infos
-			d.mu.Unlock()
-			if reads != c.wantReads {
-				t.Fatalf("%s=%q %s: %d reads of the daemon's time; want %d", "KEPLOY_PROVEN", proven, c.name, reads, c.wantReads)
-			}
-			warned := logs.FilterMessageSnippet("could not read the docker daemon's time").All()
-			if len(warned) != 1 {
-				t.Fatalf("%s=%q %s: %d warnings that keploy takes its own clock; want 1", "KEPLOY_PROVEN", proven, c.name, len(warned))
-			}
-			// A time it gave but cannot use is named, so the user sees
-			// what the daemon said.
-			if c.infoTime != "" {
-				gave := "the daemon gave the time " + strconv.Quote(c.infoTime)
-				if why, _ := warned[0].ContextMap()["error"].(string); why != gave {
-					t.Fatalf("%s=%q %s: the warning says %q; want %q", "KEPLOY_PROVEN", proven, c.name, why, gave)
-				}
-			}
-			<-d.asked
-			d.die(4, false, 0)
-			if !waitEnd(ended, 20*time.Second) {
-				stop()
-				t.Fatalf("%s=%q %s: the app's exit did not end the run", "KEPLOY_PROVEN", proven, c.name)
-			}
+		}
+		<-d.asked
+		d.die(4, false, 0)
+		if !waitEnd(ended, 20*time.Second) {
 			stop()
-			if h := a.composeAppHalt(); h == nil || h.exitCode != 4 {
-				t.Fatalf("%s=%q %s: halt %+v; want code 4", "KEPLOY_PROVEN", proven, c.name, h)
-			}
+			t.Fatalf("%s=%q %s: the app's exit did not end the run", "KEPLOY_PROVEN", proven, c.name)
+		}
+		stop()
+		if h := a.composeAppHalt(); h == nil || h.exitCode != 4 {
+			t.Fatalf("%s=%q %s: halt %+v; want code 4", "KEPLOY_PROVEN", proven, c.name, h)
 		}
 	}
 

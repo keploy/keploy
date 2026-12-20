@@ -38,7 +38,7 @@ func poolMiss(t *testing.T, h *HTTP, mode, path string, hdr map[string]string, b
 		}
 		diag = d
 	} else {
-		ok, _, d, err := h.match(context.Background(), in, &mockMemDb{mocks: pool, updateUnFilteredReturn: true}, nil, nil, nil, true, false, true, true, true)
+		ok, _, d, err := h.match(context.Background(), in, &mockMemDb{mocks: pool, updateUnFilteredReturn: true}, nil, nil, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -299,7 +299,7 @@ func TestMissesAtOnceLeaveTheClosestRecordingsOwnPlacesAsTheyWere(t *testing.T) 
 						in := sent("/orders/43?tok=tok9Live", jsonHdr, body)
 						request, _ := http.NewRequest("POST", "http://api.example/orders/43?tok=tok9Live", strings.NewReader(body))
 						request.Header = in.header.Clone()
-						_, _, diag, err := newHTTP().match(context.Background(), in, &mockMemDb{mocks: pool, updateUnFilteredReturn: true}, nil, nil, nil, true, false, true, true, true)
+						_, _, diag, err := newHTTP().match(context.Background(), in, &mockMemDb{mocks: pool, updateUnFilteredReturn: true}, nil, nil, nil, true)
 						if err != nil {
 							t.Error(err)
 							return

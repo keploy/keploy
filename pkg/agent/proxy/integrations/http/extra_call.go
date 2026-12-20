@@ -24,8 +24,8 @@ import (
 // The test's answered mocks are matched as the live pool would be, on a view
 // that holds only them and that no match can consume, so one definition of
 // "the same call" serves both the answer and this verdict.
-func (h *HTTP) extraCall(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation bool) (int, time.Time) {
-	n, first, _ := h.extraCallOf(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation)
+func (h *HTTP) extraCall(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string) (int, time.Time) {
+	n, first, _ := h.extraCallOf(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise)
 	return n, first
 }
 
@@ -36,7 +36,7 @@ func (h *HTTP) extraCall(ctx context.Context, input *req, mockDb integrations.Mo
 // the request matches the answered mocks together and none alone. It is
 // empty where n is -1 (the call's view moved): no recording of a list that
 // may be of another view answers the call again.
-func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation bool) (int, time.Time, []*models.Mock) {
+func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string) (int, time.Time, []*models.Mock) {
 	consumed, oneView := integrations.ConsumedInCallView(mockDb)
 	if !oneView {
 		return -1, time.Time{}, nil
@@ -45,7 +45,7 @@ func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.
 	if len(answered) == 0 {
 		return 0, time.Time{}, nil
 	}
-	dry := h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation)
+	dry := h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise)
 	if !dry(answered) {
 		return 0, time.Time{}, nil
 	}
@@ -75,12 +75,12 @@ func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.
 // SkippedReads). None when the store keeps none, as with no gate skip, and
 // none when the call's view moved (integrations.SkippedReadsInCallView): the
 // list may then be another test's.
-func (h *HTTP) skippedReadsOf(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation bool) []string {
+func (h *HTTP) skippedReadsOf(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string) []string {
 	reads := FilterHTTPMocks(integrations.SkippedReadsInCallView(mockDb))
 	if len(reads) == 0 {
 		return nil
 	}
-	dry := h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation)
+	dry := h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise)
 	var names []string
 	for _, a := range reads {
 		if dry([]*models.Mock{a}) {
@@ -100,7 +100,7 @@ func (h *HTTP) skippedReadsOf(ctx context.Context, input *req, mockDb integratio
 // every call under the proven switch, may answer it with: never every
 // recording the test owns. db is the call's held store, base the store it is
 // held from, whose index the strict pass keeps too.
-func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string, autoURLDynamic, schemaNoiseStrict bool) bool {
+func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string) bool {
 	sr, ok := db.(integrations.SharedReads)
 	if !ok {
 		return false
@@ -118,7 +118,7 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 	for i, p := range at {
 		mocks[i] = owned[p]
 	}
-	return h.answeredMatch(ctx, input, db, headerNoise, bodyNoise, urlNoise, autoURLDynamic, false, schemaNoiseStrict, true)(mocks)
+	return h.answeredMatch(ctx, input, db, headerNoise, bodyNoise, urlNoise)(mocks)
 }
 
 // answeredMatch is the dry match extraCall and ownCall read a request
@@ -127,14 +127,14 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 // them and that no match can consume, with the test's bindings on a copy (a
 // mock that declares a variable is matched as it was answered, and the dry
 // match binds nothing).
-func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation bool) func(mocks []*models.Mock) bool {
+func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string) func(mocks []*models.Mock) bool {
 	vars := variableTable(mockDb)
 	return func(mocks []*models.Mock) bool {
 		v := vars
 		if v != nil {
 			v = v.Clone()
 		}
-		matched, mk, _, err := h.match(ctx, input, answeredOnly{MockMemDb: mockDb, mocks: mocks, vars: v}, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, false, mockCorrelation)
+		matched, mk, _, err := h.match(ctx, input, answeredOnly{MockMemDb: mockDb, mocks: mocks, vars: v}, headerNoise, bodyNoise, urlNoise, false)
 		return err == nil && matched && mk != nil && mk.Spec.HTTPReq != nil
 	}
 }

@@ -118,7 +118,7 @@ func StageInWindow(logger *zap.Logger, m *models.Mock, w ServeWindow) (serve Win
 		return NotServed, false
 	}
 	w.split = true
-	r := serveRuleOf(logger, m, w)
+	r := serveRuleOf(m, w)
 	return r.serve(), r == ruleAnsweredBeforeAsked
 }
 
@@ -162,7 +162,7 @@ func (r serveRule) serve() WindowServe {
 // window filter applies them; the comments at filterByTimeStampInFlightAware
 // say why each is where it is. logger says when p's response is stamped
 // before its request (LeaveOutAnsweredBeforeAsked); nil says nothing.
-func serveRuleOf(logger *zap.Logger, p *models.Mock, w ServeWindow) serveRule {
+func serveRuleOf(p *models.Mock, w ServeWindow) serveRule {
 	if models.WindowBound(p.Kind) {
 		switch placeWindowBound(p, w.Start, w.End, w.FirstStart) {
 		case windowBoundInWindow:
@@ -289,7 +289,7 @@ func StampConfigMockForTimestampWindow(logger *zap.Logger, mk *models.Mock, afte
 		FirstStart:    firstWindowStart,
 		StrictPerCall: strictPerCall,
 	}
-	switch serveRuleOf(logger, mk, w) {
+	switch serveRuleOf(mk, w) {
 	case ruleWindowBoundDropped, ruleAnsweredBeforeAsked, ruleOutOfWindow:
 		return false, false
 	case ruleWindowBoundInWindow, ruleWindowBoundStartup:

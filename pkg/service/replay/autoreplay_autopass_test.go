@@ -30,7 +30,7 @@ func TestAdditiveAutoPassDisabledInProvenMode(t *testing.T) {
 	if !qualifiesForHTTPResponseSchemaAdditionPass(additiveResult()) {
 		t.Fatal("fixture must qualify for the additive pass, else this test proves nothing")
 	}
-	if got := r.autoPassHTTPResponseSchemaAddition(&models.TestCase{Name: "t"}, &models.HTTPResp{}, "set", nil, additiveResult()); got {
+	if pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", false); pass {
 		t.Fatal("proven mode must NOT auto-pass an additive response-schema change")
 	}
 }
@@ -42,7 +42,7 @@ func TestAdditiveAutoPassDisabledDuringAutoReplay(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Test.AutoReplay = true
 	r := &Replayer{logger: zap.NewNop(), config: cfg}
-	if got := r.autoPassHTTPResponseSchemaAddition(&models.TestCase{Name: "t"}, &models.HTTPResp{}, "set", nil, additiveResult()); got {
+	if pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", false); pass {
 		t.Fatal("auto-replay must NOT auto-pass an additive schema change — it replays the binary it just recorded")
 	}
 }

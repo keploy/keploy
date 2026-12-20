@@ -62,26 +62,24 @@ func liveCounter(p *Proxy) *atomic.Int64 {
 // process or none in its /proc, so the call never descended from the caller
 // and every test case of the run was lost, with the switch off and on.
 func TestATestsCallToTheAppItStartedIsLiveByItsNumberInTheAgentsPIDNamespace(t *testing.T) {
-	{
-		proven := true
-		t.Run("proven="+strconv.FormatBool(proven), func(t *testing.T) {
-			recorded.forget()
-			t.Cleanup(recorded.forget)
-			p := selfCallProxy()
-			lives := liveCounter(p)
-			port := pingServer(t)
-			// The listener is this process's; its caller is this process's
-			// parent, which it descends from.
-			dest := &agent.NetworkAddress{Version: 4, Port: port, KernelPid: noProcess(t), AgentNsPid: uint32(os.Getppid())}
-			served, got, row := callTreeAs(t, p, dest)
-			if !served || got != "pong" || row != nil {
-				t.Fatalf("a call to the run's own listener must be relayed: served=%v answer=%q row=%+v", served, got, row)
-			}
-			if n := lives.Load(); n != 1 {
-				t.Fatalf("a test's call to the app it started went to the live handler %d times, want once (the caller by its number in the agent's PID namespace)", n)
-			}
-		})
-	}
+	proven := true
+	t.Run("proven="+strconv.FormatBool(proven), func(t *testing.T) {
+		recorded.forget()
+		t.Cleanup(recorded.forget)
+		p := selfCallProxy()
+		lives := liveCounter(p)
+		port := pingServer(t)
+		// The listener is this process's; its caller is this process's
+		// parent, which it descends from.
+		dest := &agent.NetworkAddress{Version: 4, Port: port, KernelPid: noProcess(t), AgentNsPid: uint32(os.Getppid())}
+		served, got, row := callTreeAs(t, p, dest)
+		if !served || got != "pong" || row != nil {
+			t.Fatalf("a call to the run's own listener must be relayed: served=%v answer=%q row=%+v", served, got, row)
+		}
+		if n := lives.Load(); n != 1 {
+			t.Fatalf("a test's call to the app it started went to the live handler %d times, want once (the caller by its number in the agent's PID namespace)", n)
+		}
+	})
 }
 
 // Under the proven switch a process's call to its own listener (an

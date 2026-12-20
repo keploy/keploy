@@ -282,7 +282,7 @@ func TestStrictConcurrentFirstUsesNeverSwap(t *testing.T) {
 					go func(c string, ctx context.Context) {
 						defer wg.Done()
 						db := &mockMemDb{mocks: []*models.Mock{ra, rb}, updateUnFilteredReturn: true}
-						ok, stub, _, err := newHTTP().match(ctx, getTo("/queue", host[c]), db, nil, nil, nil, true, false, false, true, true)
+						ok, stub, _, err := newHTTP().match(ctx, getTo("/queue", host[c]), db, nil, nil, nil, true)
 						if err != nil {
 							t.Error(err)
 							return
@@ -352,7 +352,7 @@ func TestStrictContainersFromRecordToReplayNeverSwap(t *testing.T) {
 				for _, c := range order {
 					ctx := live.conn(c, addr[c])
 					db := &mockMemDb{mocks: mocks, updateUnFilteredReturn: true}
-					ok, stub, _, err := newHTTP().match(ctx, getTo("/queue", host[c]), db, nil, nil, nil, true, false, false, true, true)
+					ok, stub, _, err := newHTTP().match(ctx, getTo("/queue", host[c]), db, nil, nil, nil, true)
 					if err != nil {
 						t.Fatal(err)
 					}

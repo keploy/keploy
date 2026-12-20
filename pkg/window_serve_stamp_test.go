@@ -419,7 +419,7 @@ func TestStampConfigMockForTimestampWindow_MatchesFilterByTimeStampPerRule(t *te
 	for _, tc := range rows {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.checkRule {
-				gotRule := serveRuleOf(nil, cloneMock(tc.mk), ServeWindow{
+				gotRule := serveRuleOf(cloneMock(tc.mk), ServeWindow{
 					Start:         tc.afterTime,
 					End:           tc.beforeTime,
 					FirstStart:    tc.firstStart,

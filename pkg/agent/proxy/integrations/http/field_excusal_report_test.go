@@ -159,516 +159,514 @@ func TestHTTP_NonHeaderFieldExcusalReporting_BothModes(t *testing.T) {
 		"hint-rec-empty-33",
 	}
 
-	{
-		proven := true
-		mode := "proven_off"
-		if proven {
-			mode = "proven_on"
-		}
-		t.Run(mode, func(t *testing.T) {
-			setProven(t, proven)
-
-			t.Run("path_excusal_reported_without_raw_values", func(t *testing.T) {
-				h := newHTTP()
-				recRaw := "GET /v1/nodes/pod-rec-alpha-91/status HTTP/1.1\r\n" +
-					"Host: nodes.local\r\n\r\n"
-				winMock := recordedAs(t, h, "mock-path-win", 1, recRaw, jsonAnswer(200, `{"ok":"path"}`), nil)
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
-
-				liveRaw := "GET /v1/nodes/pod-rep-beta-42/status HTTP/1.1\r\n" +
-					"Host: nodes.local\r\n\r\n"
-
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-				if got.status != 200 || got.body != `{"ok":"path"}` {
-					t.Fatalf("got status=%d body=%q, want 200 path", got.status, got.body)
-				}
-				ans := headerExcusedAnswers(got)
-				if len(ans) != 1 {
-					t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
-				}
-				r := ans[0]
-				if r.ClosestMock != "mock-path-win" {
-					t.Fatalf("ClosestMock = %q, want mock-path-win", r.ClosestMock)
-				}
-				if !slices.Equal(r.Differs, []string{"path"}) {
-					t.Fatalf("Differs = %v, want [path]", r.Differs)
-				}
-				reasons := fieldReasonMap(r)
-				if !strings.Contains(reasons["path"], "pod_identity_value") || !strings.Contains(reasons["path"], "POD_NAME") {
-					t.Fatalf("path FieldReason = %q, want pod_identity_value + POD_NAME", reasons["path"])
-				}
-				assertNoSecretValues(t, r, secrets)
-			})
-
-			t.Run("query_substituted_and_emptied_excusals_reported", func(t *testing.T) {
-				h := newHTTP()
-				recRaw := "GET /v1/config?vpc=vpc-rec-west-11&app=hint-rec-empty-33&fixed=ok HTTP/1.1\r\n" +
-					"Host: config.local\r\n\r\n"
-				winMock := recordedAs(t, h, "mock-query-win", 1, recRaw, jsonAnswer(200, `{"ok":"query"}`), nil)
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
-
-				liveRaw := "GET /v1/config?vpc=vpc-rep-east-22&fixed=ok HTTP/1.1\r\n" +
-					"Host: config.local\r\n\r\n"
-
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-				if got.status != 200 || got.body != `{"ok":"query"}` {
-					t.Fatalf("got status=%d body=%q, want 200 query", got.status, got.body)
-				}
-				ans := headerExcusedAnswers(got)
-				if len(ans) != 1 {
-					t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
-				}
-				r := ans[0]
-				if r.ClosestMock != "mock-query-win" {
-					t.Fatalf("ClosestMock = %q, want mock-query-win", r.ClosestMock)
-				}
-				if !slices.Equal(r.Differs, []string{"query.app", "query.vpc"}) {
-					t.Fatalf("Differs = %v, want [query.app query.vpc]", r.Differs)
-				}
-				reasons := fieldReasonMap(r)
-				if !strings.Contains(reasons["query.app"], "pod_identity_value") || !strings.Contains(reasons["query.app"], "APP_HINT") {
-					t.Fatalf("query.app FieldReason = %q, want pod_identity_value + APP_HINT", reasons["query.app"])
-				}
-				if !strings.Contains(reasons["query.vpc"], "pod_identity_value") || !strings.Contains(reasons["query.vpc"], "CLOUD_VPC") {
-					t.Fatalf("query.vpc FieldReason = %q, want pod_identity_value + CLOUD_VPC", reasons["query.vpc"])
-				}
-				assertNoSecretValues(t, r, secrets)
-			})
-
-			t.Run("json_body_excusal_reported", func(t *testing.T) {
-				h := newHTTP()
-				recBody := `{"host":"pod-rec-alpha-91","op":"sync"}`
-				liveBody := `{"host":"pod-rep-beta-42","op":"sync"}`
-				recRaw := fmt.Sprintf("POST /v1/sync HTTP/1.1\r\nHost: sync.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(recBody), recBody)
-				liveRaw := fmt.Sprintf("POST /v1/sync HTTP/1.1\r\nHost: sync.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
-
-				winMock := recordedAs(t, h, "mock-json-body-win", 1, recRaw, jsonAnswer(200, `{"ok":"json"}`), nil)
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
-
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-				if got.status != 200 || got.body != `{"ok":"json"}` {
-					t.Fatalf("got status=%d body=%q, want 200 json", got.status, got.body)
-				}
-				ans := headerExcusedAnswers(got)
-				if len(ans) != 1 {
-					t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
-				}
-				r := ans[0]
-				if r.ClosestMock != "mock-json-body-win" {
-					t.Fatalf("ClosestMock = %q, want mock-json-body-win", r.ClosestMock)
-				}
-				if !slices.Equal(r.Differs, []string{"body"}) {
-					t.Fatalf("Differs = %v, want [body]", r.Differs)
-				}
-				reasons := fieldReasonMap(r)
-				if !strings.Contains(reasons["body"], "pod_identity_value") || !strings.Contains(reasons["body"], "POD_NAME") {
-					t.Fatalf("body FieldReason = %q, want pod_identity_value + POD_NAME", reasons["body"])
-				}
-				assertNoSecretValues(t, r, secrets)
-			})
-
-			t.Run("text_body_excusal_reported", func(t *testing.T) {
-				h := newHTTP()
-				recBody := "node=pod-rec-alpha-91"
-				liveBody := "node=pod-rep-beta-42"
-				recRaw := fmt.Sprintf("POST /v1/heartbeat HTTP/1.1\r\nHost: hb.local\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s", len(recBody), recBody)
-				liveRaw := fmt.Sprintf("POST /v1/heartbeat HTTP/1.1\r\nHost: hb.local\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
-
-				winMock := recordedAs(t, h, "mock-text-body-win", 1, recRaw, jsonAnswer(200, `{"ok":"text"}`), nil)
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
-
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-				if got.status != 200 || got.body != `{"ok":"text"}` {
-					t.Fatalf("got status=%d body=%q, want 200 text", got.status, got.body)
-				}
-				ans := headerExcusedAnswers(got)
-				if len(ans) != 1 {
-					t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
-				}
-				r := ans[0]
-				if !slices.Equal(r.Differs, []string{"body"}) {
-					t.Fatalf("Differs = %v, want [body]", r.Differs)
-				}
-				reasons := fieldReasonMap(r)
-				if !strings.Contains(reasons["body"], "pod_identity_value") || !strings.Contains(reasons["body"], "POD_NAME") {
-					t.Fatalf("body FieldReason = %q, want pod_identity_value + POD_NAME", reasons["body"])
-				}
-				assertNoSecretValues(t, r, secrets)
-			})
-
-			t.Run("form_body_excusal_reported", func(t *testing.T) {
-				h := newHTTP()
-				recBody := "host=pod-rec-alpha-91&op=register"
-				liveBody := "host=pod-rep-beta-42&op=register"
-				recRaw := fmt.Sprintf("POST /v1/register HTTP/1.1\r\nHost: reg.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n%s", len(recBody), recBody)
-				liveRaw := fmt.Sprintf("POST /v1/register HTTP/1.1\r\nHost: reg.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
-
-				winMock := recordedAs(t, h, "mock-form-body-win", 1, recRaw, jsonAnswer(200, `{"ok":"form"}`), nil)
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
-
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-				if got.status != 200 || got.body != `{"ok":"form"}` {
-					t.Fatalf("got status=%d body=%q, want 200 form", got.status, got.body)
-				}
-				ans := headerExcusedAnswers(got)
-				if len(ans) != 1 {
-					t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
-				}
-				r := ans[0]
-				if !slices.Equal(r.Differs, []string{"body"}) {
-					t.Fatalf("Differs = %v, want [body]", r.Differs)
-				}
-				reasons := fieldReasonMap(r)
-				if !strings.Contains(reasons["body"], "pod_identity_value") || !strings.Contains(reasons["body"], "POD_NAME") {
-					t.Fatalf("body FieldReason = %q, want pod_identity_value + POD_NAME", reasons["body"])
-				}
-				assertNoSecretValues(t, r, secrets)
-			})
-
-			t.Run("combined_header_path_query_body_in_single_winning_report", func(t *testing.T) {
-				h := newHTTP()
-				recBody := `{"vpc":"vpc-rec-west-11","item":"1"}`
-				liveBody := `{"vpc":"vpc-rep-east-22","item":"1"}`
-				recRaw := fmt.Sprintf(
-					"POST /v1/pods/pod-rec-alpha-91/submit?vpc=vpc-rec-west-11&app=hint-rec-empty-33 HTTP/1.1\r\n"+
-						"Host: submit.local\r\n"+
-						"Content-Type: application/json\r\n"+
-						"X-App-Hint: hint-rec-empty-33\r\n"+
-						"Content-Length: %d\r\n\r\n%s",
-					len(recBody), recBody,
-				)
-				liveRaw := fmt.Sprintf(
-					"POST /v1/pods/pod-rep-beta-42/submit?vpc=vpc-rep-east-22 HTTP/1.1\r\n"+
-						"Host: submit.local\r\n"+
-						"Content-Type: application/json\r\n"+
-						"Content-Length: %d\r\n\r\n%s",
-					len(liveBody), liveBody,
-				)
-
-				winMock := recordedAs(t, h, "mock-combined", 1, recRaw, jsonAnswer(200, `{"ok":"combined"}`), nil)
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
-
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-				if got.status != 200 || got.body != `{"ok":"combined"}` {
-					t.Fatalf("got status=%d body=%q, want 200 combined", got.status, got.body)
-				}
-				ans := headerExcusedAnswers(got)
-				if len(ans) != 1 {
-					t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
-				}
-				r := ans[0]
-				if r.ClosestMock != "mock-combined" {
-					t.Fatalf("ClosestMock = %q, want mock-combined", r.ClosestMock)
-				}
-				wantDiffers := []string{"body", "header.x-app-hint", "path", "query.app", "query.vpc"}
-				if !slices.Equal(r.Differs, wantDiffers) {
-					t.Fatalf("Differs = %v, want %v", r.Differs, wantDiffers)
-				}
-				reasons := fieldReasonMap(r)
-				if !strings.Contains(reasons["body"], "CLOUD_VPC") ||
-					!strings.Contains(reasons["header.x-app-hint"], "APP_HINT") ||
-					!strings.Contains(reasons["path"], "POD_NAME") ||
-					!strings.Contains(reasons["query.app"], "APP_HINT") ||
-					!strings.Contains(reasons["query.vpc"], "CLOUD_VPC") {
-					t.Fatalf("unexpected FieldReasons: %+v", r.FieldReasons)
-				}
-				assertNoSecretValues(t, r, secrets)
-			})
-
-			t.Run("losing_candidate_excusals_never_leak", func(t *testing.T) {
-				h := newHTTP()
-				// Losing candidate matches path + query via env rewrite, but fails on body.
-				rejBody := `{"kind":"wrong"}`
-				rejRaw := fmt.Sprintf(
-					"POST /v1/nodes/pod-rec-alpha-91/work?vpc=vpc-rec-west-11 HTTP/1.1\r\n"+
-						"Host: work.local\r\n"+
-						"Content-Type: application/json\r\n"+
-						"Content-Length: %d\r\n\r\n%s",
-					len(rejBody), rejBody,
-				)
-				rejMock := recordedAs(t, h, "mock-loser", 1, rejRaw, jsonAnswer(200, `{"ok":"loser"}`), nil)
-
-				// Winning mock matches byte-exact (no env rewrite needed).
-				exactBody := `{"kind":"right"}`
-				exactRaw := fmt.Sprintf(
-					"POST /v1/nodes/pod-rep-beta-42/work?vpc=vpc-rep-east-22 HTTP/1.1\r\n"+
-						"Host: work.local\r\n"+
-						"Content-Type: application/json\r\n"+
-						"Content-Length: %d\r\n\r\n%s",
-					len(exactBody), exactBody,
-				)
-				winMock := recordedAs(t, h, "mock-exact-winner", 2, exactRaw, jsonAnswer(200, `{"ok":"exact"}`), nil)
-
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rejMock, winMock}}
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, exactRaw)
-				if got.status != 200 || got.body != `{"ok":"exact"}` {
-					t.Fatalf("got status=%d body=%q, want 200 exact", got.status, got.body)
-				}
-				if ans := headerExcusedAnswers(got); len(ans) != 0 {
-					t.Fatalf("losing candidate leaked excusal report: %+v", ans)
-				}
-
-				// Second case: winning mock needs ONLY body excusal, while losing
-				// candidate would have needed path + query excusals. Report must
-				// list ONLY "body" from the winner.
-				winBodyRec := `{"host":"pod-rec-alpha-91","kind":"right"}`
-				winBodyLive := `{"host":"pod-rep-beta-42","kind":"right"}`
-				winBodyRecRaw := fmt.Sprintf(
-					"POST /v1/nodes/pod-rep-beta-42/work?vpc=vpc-rep-east-22 HTTP/1.1\r\n"+
-						"Host: work.local\r\n"+
-						"Content-Type: application/json\r\n"+
-						"Content-Length: %d\r\n\r\n%s",
-					len(winBodyRec), winBodyRec,
-				)
-				winBodyLiveRaw := fmt.Sprintf(
-					"POST /v1/nodes/pod-rep-beta-42/work?vpc=vpc-rep-east-22 HTTP/1.1\r\n"+
-						"Host: work.local\r\n"+
-						"Content-Type: application/json\r\n"+
-						"Content-Length: %d\r\n\r\n%s",
-					len(winBodyLive), winBodyLive,
-				)
-				rejMock2 := recordedAs(t, h, "mock-loser-2", 1, rejRaw, jsonAnswer(200, `{"ok":"loser2"}`), nil)
-				winBodyMock := recordedAs(t, h, "mock-body-winner", 2, winBodyRecRaw, jsonAnswer(200, `{"ok":"bodywin"}`), nil)
-				db2 := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rejMock2, winBodyMock}}
-
-				got2 := serveReportedWithRewrites(t, h, db2, models.OutgoingOptions{}, rewrites, winBodyLiveRaw)
-				if got2.status != 200 || got2.body != `{"ok":"bodywin"}` {
-					t.Fatalf("got status=%d body=%q, want 200 bodywin", got2.status, got2.body)
-				}
-				ans2 := headerExcusedAnswers(got2)
-				if len(ans2) != 1 {
-					t.Fatalf("got %d excusal reports (%+v), want 1", len(ans2), ans2)
-				}
-				if ans2[0].ClosestMock != "mock-body-winner" || !slices.Equal(ans2[0].Differs, []string{"body"}) {
-					t.Fatalf("got ClosestMock=%q Differs=%v, want mock-body-winner [body]", ans2[0].ClosestMock, ans2[0].Differs)
-				}
-				assertNoSecretValues(t, ans2[0], secrets)
-			})
-
-			t.Run("background_serve_reports_winning_excusals", func(t *testing.T) {
-				h := newHTTP()
-				recBody := `{"host":"pod-rec-alpha-91","role":"poller"}`
-				liveBody := `{"host":"pod-rep-beta-42","role":"poller"}`
-				recRaw := fmt.Sprintf(
-					"POST /v1/bg/pod-rec-alpha-91/poll?vpc=vpc-rec-west-11 HTTP/1.1\r\n"+
-						"Host: bg.local\r\n"+
-						"Content-Type: application/json\r\n"+
-						"X-Pod-Name: pod-rec-alpha-91\r\n"+
-						"Content-Length: %d\r\n\r\n%s",
-					len(recBody), recBody,
-				)
-				liveRaw := fmt.Sprintf(
-					"POST /v1/bg/pod-rep-beta-42/poll?vpc=vpc-rep-east-22 HTTP/1.1\r\n"+
-						"Host: bg.local\r\n"+
-						"Content-Type: application/json\r\n"+
-						"X-Pod-Name: pod-rep-beta-42\r\n"+
-						"Content-Length: %d\r\n\r\n%s",
-					len(liveBody), liveBody,
-				)
-
-				bgMock := recordedAs(t, h, "mock-bg-win", 1, recRaw, jsonAnswer(200, `{"ok":"bg"}`), nil)
-				bgMock.TestModeInfo.Lifetime = models.LifetimeSession
-
-				// In proven_off, the per-test/session pool is empty so matchServing
-				// falls through to tryExactBackground (setting how.strictBg=true).
-				// In proven_on, the background mock lives in the session pool with
-				// BackgroundCursor active and is served by strictServe.
-				db := &bgEnvTestDb{
-					mockMemDb: mockMemDb{updateUnFilteredReturn: true},
-					bgCursor:  &mockMemDb{},
-					bgMocks:   []*models.Mock{bgMock},
-				}
-				if proven {
-					db.mocks = []*models.Mock{bgMock}
-				}
-
-				got := serveCombinedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-				if got.status != 200 || got.body != `{"ok":"bg"}` {
-					t.Fatalf("got status=%d body=%q, want 200 bg", got.status, got.body)
-				}
-				ans := headerExcusedAnswers(got)
-				if len(ans) != 1 {
-					t.Fatalf("got %d background excusal reports (%+v), want 1", len(ans), ans)
-				}
-				r := ans[0]
-				if r.ClosestMock != "mock-bg-win" {
-					t.Fatalf("ClosestMock = %q, want mock-bg-win", r.ClosestMock)
-				}
-				wantDiffers := []string{"body", "header.x-pod-name", "path", "query.vpc"}
-				if !slices.Equal(r.Differs, wantDiffers) {
-					t.Fatalf("Differs = %v, want %v", r.Differs, wantDiffers)
-				}
-				assertNoSecretValues(t, r, secrets)
-			})
-
-			t.Run("emptied_json_body_field_reported", func(t *testing.T) {
-				h := newHTTP()
-				recBody := `{"hint":"hint-rec-empty-33","op":"sync"}`
-				liveBody := `{"op":"sync"}`
-				recRaw := fmt.Sprintf("POST /v1/sync HTTP/1.1\r\nHost: sync.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(recBody), recBody)
-				liveRaw := fmt.Sprintf("POST /v1/sync HTTP/1.1\r\nHost: sync.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
-
-				winMock := recordedAs(t, h, "mock-json-emptied", 1, recRaw, jsonAnswer(200, `{"ok":"emptied-json"}`), nil)
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
-
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-				if got.status != 200 || got.body != `{"ok":"emptied-json"}` {
-					t.Fatalf("got status=%d body=%q, want 200 emptied-json", got.status, got.body)
-				}
-				ans := headerExcusedAnswers(got)
-				if len(ans) != 1 {
-					t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
-				}
-				r := ans[0]
-				if !slices.Equal(r.Differs, []string{"body"}) {
-					t.Fatalf("Differs = %v, want [body]", r.Differs)
-				}
-				reasons := fieldReasonMap(r)
-				if !strings.Contains(reasons["body"], "recorded value emptied on replay (APP_HINT)") {
-					t.Fatalf("body FieldReason = %q, want recorded value emptied on replay (APP_HINT)", reasons["body"])
-				}
-				assertNoSecretValues(t, r, secrets)
-			})
-
-			t.Run("emptied_form_body_field_reported_in_strict", func(t *testing.T) {
-				if !proven {
-					return
-				}
-				h := newHTTP()
-				recBody := "hint=hint-rec-empty-33&op=register"
-				liveBody := "op=register"
-				recRaw := fmt.Sprintf("POST /v1/register HTTP/1.1\r\nHost: reg.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n%s", len(recBody), recBody)
-				liveRaw := fmt.Sprintf("POST /v1/register HTTP/1.1\r\nHost: reg.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
-
-				winMock := recordedAs(t, h, "mock-form-emptied", 1, recRaw, jsonAnswer(200, `{"ok":"emptied-form"}`), nil)
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
-
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-				if got.status != 200 || got.body != `{"ok":"emptied-form"}` {
-					t.Fatalf("got status=%d body=%q, want 200 emptied-form", got.status, got.body)
-				}
-				ans := headerExcusedAnswers(got)
-				if len(ans) != 1 {
-					t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
-				}
-				r := ans[0]
-				if !slices.Equal(r.Differs, []string{"body"}) {
-					t.Fatalf("Differs = %v, want [body]", r.Differs)
-				}
-				reasons := fieldReasonMap(r)
-				if !strings.Contains(reasons["body"], "recorded value emptied on replay (APP_HINT)") {
-					t.Fatalf("body FieldReason = %q, want recorded value emptied on replay (APP_HINT)", reasons["body"])
-				}
-				assertNoSecretValues(t, r, secrets)
-			})
-
-			t.Run("mixed_substituted_and_emptied_json_body_reports_both_reasons", func(t *testing.T) {
-				h := newHTTP()
-				recBody := `{"hint":"hint-rec-empty-33","host":"pod-rec-alpha-91","op":"sync"}`
-				liveBody := `{"host":"pod-rep-beta-42","op":"sync"}`
-				recRaw := fmt.Sprintf("POST /v1/sync HTTP/1.1\r\nHost: sync.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(recBody), recBody)
-				liveRaw := fmt.Sprintf("POST /v1/sync HTTP/1.1\r\nHost: sync.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
-
-				winMock := recordedAs(t, h, "mock-json-mixed", 1, recRaw, jsonAnswer(200, `{"ok":"mixed"}`), nil)
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
-
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-				if got.status != 200 || got.body != `{"ok":"mixed"}` {
-					t.Fatalf("got status=%d body=%q, want 200 mixed", got.status, got.body)
-				}
-				ans := headerExcusedAnswers(got)
-				if len(ans) != 1 {
-					t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
-				}
-				r := ans[0]
-				if !slices.Equal(r.Differs, []string{"body"}) {
-					t.Fatalf("Differs = %v, want [body]", r.Differs)
-				}
-				reasons := fieldReasonMap(r)
-				if !strings.Contains(reasons["body"], "substituted by POD_NAME") ||
-					!strings.Contains(reasons["body"], "recorded value emptied on replay (APP_HINT)") {
-					t.Fatalf("body FieldReason = %q, want both substituted by POD_NAME and recorded value emptied on replay (APP_HINT)", reasons["body"])
-				}
-				assertNoSecretValues(t, r, secrets)
-			})
-
-			t.Run("multivalued_query_param_excused_by_env_rewrite_in_lax", func(t *testing.T) {
-				if proven {
-					return
-				}
-				h := newHTTP()
-				// Recorded and live carry the multi-valued param in opposite
-				// order so the whole-string MatchValue shortcut does not match
-				// and the sorted member-wise loop must report query.tag.
-				recRaw := "GET /v1/items?tag=z-fixed&tag=pod-rec-alpha-91 HTTP/1.1\r\n" +
-					"Host: items.local\r\n\r\n"
-				liveRaw := "GET /v1/items?tag=pod-rep-beta-42&tag=z-fixed HTTP/1.1\r\n" +
-					"Host: items.local\r\n\r\n"
-
-				winMock := recordedAs(t, h, "mock-mv-query", 1, recRaw, jsonAnswer(200, `{"ok":"mv-query"}`), nil)
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
-
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-				if got.status != 200 || got.body != `{"ok":"mv-query"}` {
-					t.Fatalf("got status=%d body=%q, want 200 mv-query", got.status, got.body)
-				}
-				ans := headerExcusedAnswers(got)
-				if len(ans) != 1 {
-					t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
-				}
-				r := ans[0]
-				if !slices.Equal(r.Differs, []string{"query.tag"}) {
-					t.Fatalf("Differs = %v, want [query.tag]", r.Differs)
-				}
-				reasons := fieldReasonMap(r)
-				if !strings.Contains(reasons["query.tag"], "POD_NAME") {
-					t.Fatalf("query.tag FieldReason = %q, want POD_NAME", reasons["query.tag"])
-				}
-				assertNoSecretValues(t, r, secrets)
-			})
-
-			t.Run("semantically_identical_reordered_json_body_not_falsely_reported", func(t *testing.T) {
-				h := newHTTP()
-				recBody := `{"a":1,"b":2}`
-				liveBody := `{"b":2,"a":1}`
-				recRaw := fmt.Sprintf("POST /v1/order HTTP/1.1\r\nHost: order.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(recBody), recBody)
-				liveRaw := fmt.Sprintf("POST /v1/order HTTP/1.1\r\nHost: order.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
-
-				winMock := recordedAs(t, h, "mock-reordered-json", 1, recRaw, jsonAnswer(200, `{"ok":"reordered"}`), nil)
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
-
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-				if got.status != 200 || got.body != `{"ok":"reordered"}` {
-					t.Fatalf("got status=%d body=%q, want 200 reordered", got.status, got.body)
-				}
-				if ans := headerExcusedAnswers(got); len(ans) != 0 {
-					t.Fatalf("semantically identical reordered JSON MUST NOT be attributed to env rewrites, got %+v", ans)
-				}
-			})
-
-			t.Run("path_excused_by_url_noise_not_attributed_to_env_rewrite", func(t *testing.T) {
-				h := newHTTP()
-				recRaw := "GET /v1/nodes/pod-rec-alpha-91/status HTTP/1.1\r\n" +
-					"Host: nodes.local\r\n\r\n"
-				liveRaw := "GET /v1/nodes/pod-rep-beta-42/status HTTP/1.1\r\n" +
-					"Host: nodes.local\r\n\r\n"
-
-				winMock := recordedAs(t, h, "mock-url-noise-path", 1, recRaw, jsonAnswer(200, `{"ok":"url-noise"}`), nil)
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
-				opts := models.OutgoingOptions{
-					NoiseConfig: map[string]map[string][]string{
-						"url": {`pod-(rec|rep)-[a-z]+-[0-9]+`: nil},
-					},
-				}
-
-				got := serveReportedWithRewrites(t, h, db, opts, rewrites, liveRaw)
-				if got.status != 200 || got.body != `{"ok":"url-noise"}` {
-					t.Fatalf("got status=%d body=%q, want 200 url-noise", got.status, got.body)
-				}
-				if ans := headerExcusedAnswers(got); len(ans) != 0 {
-					t.Fatalf("path already excused by URL noise MUST NOT be attributed to env rewrites, got %+v", ans)
-				}
-			})
-		})
+	proven := true
+	mode := "proven_off"
+	if proven {
+		mode = "proven_on"
 	}
+	t.Run(mode, func(t *testing.T) {
+		setProven(t, proven)
+
+		t.Run("path_excusal_reported_without_raw_values", func(t *testing.T) {
+			h := newHTTP()
+			recRaw := "GET /v1/nodes/pod-rec-alpha-91/status HTTP/1.1\r\n" +
+				"Host: nodes.local\r\n\r\n"
+			winMock := recordedAs(t, h, "mock-path-win", 1, recRaw, jsonAnswer(200, `{"ok":"path"}`), nil)
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
+
+			liveRaw := "GET /v1/nodes/pod-rep-beta-42/status HTTP/1.1\r\n" +
+				"Host: nodes.local\r\n\r\n"
+
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
+			if got.status != 200 || got.body != `{"ok":"path"}` {
+				t.Fatalf("got status=%d body=%q, want 200 path", got.status, got.body)
+			}
+			ans := headerExcusedAnswers(got)
+			if len(ans) != 1 {
+				t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
+			}
+			r := ans[0]
+			if r.ClosestMock != "mock-path-win" {
+				t.Fatalf("ClosestMock = %q, want mock-path-win", r.ClosestMock)
+			}
+			if !slices.Equal(r.Differs, []string{"path"}) {
+				t.Fatalf("Differs = %v, want [path]", r.Differs)
+			}
+			reasons := fieldReasonMap(r)
+			if !strings.Contains(reasons["path"], "pod_identity_value") || !strings.Contains(reasons["path"], "POD_NAME") {
+				t.Fatalf("path FieldReason = %q, want pod_identity_value + POD_NAME", reasons["path"])
+			}
+			assertNoSecretValues(t, r, secrets)
+		})
+
+		t.Run("query_substituted_and_emptied_excusals_reported", func(t *testing.T) {
+			h := newHTTP()
+			recRaw := "GET /v1/config?vpc=vpc-rec-west-11&app=hint-rec-empty-33&fixed=ok HTTP/1.1\r\n" +
+				"Host: config.local\r\n\r\n"
+			winMock := recordedAs(t, h, "mock-query-win", 1, recRaw, jsonAnswer(200, `{"ok":"query"}`), nil)
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
+
+			liveRaw := "GET /v1/config?vpc=vpc-rep-east-22&fixed=ok HTTP/1.1\r\n" +
+				"Host: config.local\r\n\r\n"
+
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
+			if got.status != 200 || got.body != `{"ok":"query"}` {
+				t.Fatalf("got status=%d body=%q, want 200 query", got.status, got.body)
+			}
+			ans := headerExcusedAnswers(got)
+			if len(ans) != 1 {
+				t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
+			}
+			r := ans[0]
+			if r.ClosestMock != "mock-query-win" {
+				t.Fatalf("ClosestMock = %q, want mock-query-win", r.ClosestMock)
+			}
+			if !slices.Equal(r.Differs, []string{"query.app", "query.vpc"}) {
+				t.Fatalf("Differs = %v, want [query.app query.vpc]", r.Differs)
+			}
+			reasons := fieldReasonMap(r)
+			if !strings.Contains(reasons["query.app"], "pod_identity_value") || !strings.Contains(reasons["query.app"], "APP_HINT") {
+				t.Fatalf("query.app FieldReason = %q, want pod_identity_value + APP_HINT", reasons["query.app"])
+			}
+			if !strings.Contains(reasons["query.vpc"], "pod_identity_value") || !strings.Contains(reasons["query.vpc"], "CLOUD_VPC") {
+				t.Fatalf("query.vpc FieldReason = %q, want pod_identity_value + CLOUD_VPC", reasons["query.vpc"])
+			}
+			assertNoSecretValues(t, r, secrets)
+		})
+
+		t.Run("json_body_excusal_reported", func(t *testing.T) {
+			h := newHTTP()
+			recBody := `{"host":"pod-rec-alpha-91","op":"sync"}`
+			liveBody := `{"host":"pod-rep-beta-42","op":"sync"}`
+			recRaw := fmt.Sprintf("POST /v1/sync HTTP/1.1\r\nHost: sync.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(recBody), recBody)
+			liveRaw := fmt.Sprintf("POST /v1/sync HTTP/1.1\r\nHost: sync.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
+
+			winMock := recordedAs(t, h, "mock-json-body-win", 1, recRaw, jsonAnswer(200, `{"ok":"json"}`), nil)
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
+
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
+			if got.status != 200 || got.body != `{"ok":"json"}` {
+				t.Fatalf("got status=%d body=%q, want 200 json", got.status, got.body)
+			}
+			ans := headerExcusedAnswers(got)
+			if len(ans) != 1 {
+				t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
+			}
+			r := ans[0]
+			if r.ClosestMock != "mock-json-body-win" {
+				t.Fatalf("ClosestMock = %q, want mock-json-body-win", r.ClosestMock)
+			}
+			if !slices.Equal(r.Differs, []string{"body"}) {
+				t.Fatalf("Differs = %v, want [body]", r.Differs)
+			}
+			reasons := fieldReasonMap(r)
+			if !strings.Contains(reasons["body"], "pod_identity_value") || !strings.Contains(reasons["body"], "POD_NAME") {
+				t.Fatalf("body FieldReason = %q, want pod_identity_value + POD_NAME", reasons["body"])
+			}
+			assertNoSecretValues(t, r, secrets)
+		})
+
+		t.Run("text_body_excusal_reported", func(t *testing.T) {
+			h := newHTTP()
+			recBody := "node=pod-rec-alpha-91"
+			liveBody := "node=pod-rep-beta-42"
+			recRaw := fmt.Sprintf("POST /v1/heartbeat HTTP/1.1\r\nHost: hb.local\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s", len(recBody), recBody)
+			liveRaw := fmt.Sprintf("POST /v1/heartbeat HTTP/1.1\r\nHost: hb.local\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
+
+			winMock := recordedAs(t, h, "mock-text-body-win", 1, recRaw, jsonAnswer(200, `{"ok":"text"}`), nil)
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
+
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
+			if got.status != 200 || got.body != `{"ok":"text"}` {
+				t.Fatalf("got status=%d body=%q, want 200 text", got.status, got.body)
+			}
+			ans := headerExcusedAnswers(got)
+			if len(ans) != 1 {
+				t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
+			}
+			r := ans[0]
+			if !slices.Equal(r.Differs, []string{"body"}) {
+				t.Fatalf("Differs = %v, want [body]", r.Differs)
+			}
+			reasons := fieldReasonMap(r)
+			if !strings.Contains(reasons["body"], "pod_identity_value") || !strings.Contains(reasons["body"], "POD_NAME") {
+				t.Fatalf("body FieldReason = %q, want pod_identity_value + POD_NAME", reasons["body"])
+			}
+			assertNoSecretValues(t, r, secrets)
+		})
+
+		t.Run("form_body_excusal_reported", func(t *testing.T) {
+			h := newHTTP()
+			recBody := "host=pod-rec-alpha-91&op=register"
+			liveBody := "host=pod-rep-beta-42&op=register"
+			recRaw := fmt.Sprintf("POST /v1/register HTTP/1.1\r\nHost: reg.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n%s", len(recBody), recBody)
+			liveRaw := fmt.Sprintf("POST /v1/register HTTP/1.1\r\nHost: reg.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
+
+			winMock := recordedAs(t, h, "mock-form-body-win", 1, recRaw, jsonAnswer(200, `{"ok":"form"}`), nil)
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
+
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
+			if got.status != 200 || got.body != `{"ok":"form"}` {
+				t.Fatalf("got status=%d body=%q, want 200 form", got.status, got.body)
+			}
+			ans := headerExcusedAnswers(got)
+			if len(ans) != 1 {
+				t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
+			}
+			r := ans[0]
+			if !slices.Equal(r.Differs, []string{"body"}) {
+				t.Fatalf("Differs = %v, want [body]", r.Differs)
+			}
+			reasons := fieldReasonMap(r)
+			if !strings.Contains(reasons["body"], "pod_identity_value") || !strings.Contains(reasons["body"], "POD_NAME") {
+				t.Fatalf("body FieldReason = %q, want pod_identity_value + POD_NAME", reasons["body"])
+			}
+			assertNoSecretValues(t, r, secrets)
+		})
+
+		t.Run("combined_header_path_query_body_in_single_winning_report", func(t *testing.T) {
+			h := newHTTP()
+			recBody := `{"vpc":"vpc-rec-west-11","item":"1"}`
+			liveBody := `{"vpc":"vpc-rep-east-22","item":"1"}`
+			recRaw := fmt.Sprintf(
+				"POST /v1/pods/pod-rec-alpha-91/submit?vpc=vpc-rec-west-11&app=hint-rec-empty-33 HTTP/1.1\r\n"+
+					"Host: submit.local\r\n"+
+					"Content-Type: application/json\r\n"+
+					"X-App-Hint: hint-rec-empty-33\r\n"+
+					"Content-Length: %d\r\n\r\n%s",
+				len(recBody), recBody,
+			)
+			liveRaw := fmt.Sprintf(
+				"POST /v1/pods/pod-rep-beta-42/submit?vpc=vpc-rep-east-22 HTTP/1.1\r\n"+
+					"Host: submit.local\r\n"+
+					"Content-Type: application/json\r\n"+
+					"Content-Length: %d\r\n\r\n%s",
+				len(liveBody), liveBody,
+			)
+
+			winMock := recordedAs(t, h, "mock-combined", 1, recRaw, jsonAnswer(200, `{"ok":"combined"}`), nil)
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
+
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
+			if got.status != 200 || got.body != `{"ok":"combined"}` {
+				t.Fatalf("got status=%d body=%q, want 200 combined", got.status, got.body)
+			}
+			ans := headerExcusedAnswers(got)
+			if len(ans) != 1 {
+				t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
+			}
+			r := ans[0]
+			if r.ClosestMock != "mock-combined" {
+				t.Fatalf("ClosestMock = %q, want mock-combined", r.ClosestMock)
+			}
+			wantDiffers := []string{"body", "header.x-app-hint", "path", "query.app", "query.vpc"}
+			if !slices.Equal(r.Differs, wantDiffers) {
+				t.Fatalf("Differs = %v, want %v", r.Differs, wantDiffers)
+			}
+			reasons := fieldReasonMap(r)
+			if !strings.Contains(reasons["body"], "CLOUD_VPC") ||
+				!strings.Contains(reasons["header.x-app-hint"], "APP_HINT") ||
+				!strings.Contains(reasons["path"], "POD_NAME") ||
+				!strings.Contains(reasons["query.app"], "APP_HINT") ||
+				!strings.Contains(reasons["query.vpc"], "CLOUD_VPC") {
+				t.Fatalf("unexpected FieldReasons: %+v", r.FieldReasons)
+			}
+			assertNoSecretValues(t, r, secrets)
+		})
+
+		t.Run("losing_candidate_excusals_never_leak", func(t *testing.T) {
+			h := newHTTP()
+			// Losing candidate matches path + query via env rewrite, but fails on body.
+			rejBody := `{"kind":"wrong"}`
+			rejRaw := fmt.Sprintf(
+				"POST /v1/nodes/pod-rec-alpha-91/work?vpc=vpc-rec-west-11 HTTP/1.1\r\n"+
+					"Host: work.local\r\n"+
+					"Content-Type: application/json\r\n"+
+					"Content-Length: %d\r\n\r\n%s",
+				len(rejBody), rejBody,
+			)
+			rejMock := recordedAs(t, h, "mock-loser", 1, rejRaw, jsonAnswer(200, `{"ok":"loser"}`), nil)
+
+			// Winning mock matches byte-exact (no env rewrite needed).
+			exactBody := `{"kind":"right"}`
+			exactRaw := fmt.Sprintf(
+				"POST /v1/nodes/pod-rep-beta-42/work?vpc=vpc-rep-east-22 HTTP/1.1\r\n"+
+					"Host: work.local\r\n"+
+					"Content-Type: application/json\r\n"+
+					"Content-Length: %d\r\n\r\n%s",
+				len(exactBody), exactBody,
+			)
+			winMock := recordedAs(t, h, "mock-exact-winner", 2, exactRaw, jsonAnswer(200, `{"ok":"exact"}`), nil)
+
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rejMock, winMock}}
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, exactRaw)
+			if got.status != 200 || got.body != `{"ok":"exact"}` {
+				t.Fatalf("got status=%d body=%q, want 200 exact", got.status, got.body)
+			}
+			if ans := headerExcusedAnswers(got); len(ans) != 0 {
+				t.Fatalf("losing candidate leaked excusal report: %+v", ans)
+			}
+
+			// Second case: winning mock needs ONLY body excusal, while losing
+			// candidate would have needed path + query excusals. Report must
+			// list ONLY "body" from the winner.
+			winBodyRec := `{"host":"pod-rec-alpha-91","kind":"right"}`
+			winBodyLive := `{"host":"pod-rep-beta-42","kind":"right"}`
+			winBodyRecRaw := fmt.Sprintf(
+				"POST /v1/nodes/pod-rep-beta-42/work?vpc=vpc-rep-east-22 HTTP/1.1\r\n"+
+					"Host: work.local\r\n"+
+					"Content-Type: application/json\r\n"+
+					"Content-Length: %d\r\n\r\n%s",
+				len(winBodyRec), winBodyRec,
+			)
+			winBodyLiveRaw := fmt.Sprintf(
+				"POST /v1/nodes/pod-rep-beta-42/work?vpc=vpc-rep-east-22 HTTP/1.1\r\n"+
+					"Host: work.local\r\n"+
+					"Content-Type: application/json\r\n"+
+					"Content-Length: %d\r\n\r\n%s",
+				len(winBodyLive), winBodyLive,
+			)
+			rejMock2 := recordedAs(t, h, "mock-loser-2", 1, rejRaw, jsonAnswer(200, `{"ok":"loser2"}`), nil)
+			winBodyMock := recordedAs(t, h, "mock-body-winner", 2, winBodyRecRaw, jsonAnswer(200, `{"ok":"bodywin"}`), nil)
+			db2 := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rejMock2, winBodyMock}}
+
+			got2 := serveReportedWithRewrites(t, h, db2, models.OutgoingOptions{}, rewrites, winBodyLiveRaw)
+			if got2.status != 200 || got2.body != `{"ok":"bodywin"}` {
+				t.Fatalf("got status=%d body=%q, want 200 bodywin", got2.status, got2.body)
+			}
+			ans2 := headerExcusedAnswers(got2)
+			if len(ans2) != 1 {
+				t.Fatalf("got %d excusal reports (%+v), want 1", len(ans2), ans2)
+			}
+			if ans2[0].ClosestMock != "mock-body-winner" || !slices.Equal(ans2[0].Differs, []string{"body"}) {
+				t.Fatalf("got ClosestMock=%q Differs=%v, want mock-body-winner [body]", ans2[0].ClosestMock, ans2[0].Differs)
+			}
+			assertNoSecretValues(t, ans2[0], secrets)
+		})
+
+		t.Run("background_serve_reports_winning_excusals", func(t *testing.T) {
+			h := newHTTP()
+			recBody := `{"host":"pod-rec-alpha-91","role":"poller"}`
+			liveBody := `{"host":"pod-rep-beta-42","role":"poller"}`
+			recRaw := fmt.Sprintf(
+				"POST /v1/bg/pod-rec-alpha-91/poll?vpc=vpc-rec-west-11 HTTP/1.1\r\n"+
+					"Host: bg.local\r\n"+
+					"Content-Type: application/json\r\n"+
+					"X-Pod-Name: pod-rec-alpha-91\r\n"+
+					"Content-Length: %d\r\n\r\n%s",
+				len(recBody), recBody,
+			)
+			liveRaw := fmt.Sprintf(
+				"POST /v1/bg/pod-rep-beta-42/poll?vpc=vpc-rep-east-22 HTTP/1.1\r\n"+
+					"Host: bg.local\r\n"+
+					"Content-Type: application/json\r\n"+
+					"X-Pod-Name: pod-rep-beta-42\r\n"+
+					"Content-Length: %d\r\n\r\n%s",
+				len(liveBody), liveBody,
+			)
+
+			bgMock := recordedAs(t, h, "mock-bg-win", 1, recRaw, jsonAnswer(200, `{"ok":"bg"}`), nil)
+			bgMock.TestModeInfo.Lifetime = models.LifetimeSession
+
+			// In proven_off, the per-test/session pool is empty so matchServing
+			// falls through to tryExactBackground (setting how.strictBg=true).
+			// In proven_on, the background mock lives in the session pool with
+			// BackgroundCursor active and is served by strictServe.
+			db := &bgEnvTestDb{
+				mockMemDb: mockMemDb{updateUnFilteredReturn: true},
+				bgCursor:  &mockMemDb{},
+				bgMocks:   []*models.Mock{bgMock},
+			}
+			if proven {
+				db.mocks = []*models.Mock{bgMock}
+			}
+
+			got := serveCombinedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
+			if got.status != 200 || got.body != `{"ok":"bg"}` {
+				t.Fatalf("got status=%d body=%q, want 200 bg", got.status, got.body)
+			}
+			ans := headerExcusedAnswers(got)
+			if len(ans) != 1 {
+				t.Fatalf("got %d background excusal reports (%+v), want 1", len(ans), ans)
+			}
+			r := ans[0]
+			if r.ClosestMock != "mock-bg-win" {
+				t.Fatalf("ClosestMock = %q, want mock-bg-win", r.ClosestMock)
+			}
+			wantDiffers := []string{"body", "header.x-pod-name", "path", "query.vpc"}
+			if !slices.Equal(r.Differs, wantDiffers) {
+				t.Fatalf("Differs = %v, want %v", r.Differs, wantDiffers)
+			}
+			assertNoSecretValues(t, r, secrets)
+		})
+
+		t.Run("emptied_json_body_field_reported", func(t *testing.T) {
+			h := newHTTP()
+			recBody := `{"hint":"hint-rec-empty-33","op":"sync"}`
+			liveBody := `{"op":"sync"}`
+			recRaw := fmt.Sprintf("POST /v1/sync HTTP/1.1\r\nHost: sync.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(recBody), recBody)
+			liveRaw := fmt.Sprintf("POST /v1/sync HTTP/1.1\r\nHost: sync.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
+
+			winMock := recordedAs(t, h, "mock-json-emptied", 1, recRaw, jsonAnswer(200, `{"ok":"emptied-json"}`), nil)
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
+
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
+			if got.status != 200 || got.body != `{"ok":"emptied-json"}` {
+				t.Fatalf("got status=%d body=%q, want 200 emptied-json", got.status, got.body)
+			}
+			ans := headerExcusedAnswers(got)
+			if len(ans) != 1 {
+				t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
+			}
+			r := ans[0]
+			if !slices.Equal(r.Differs, []string{"body"}) {
+				t.Fatalf("Differs = %v, want [body]", r.Differs)
+			}
+			reasons := fieldReasonMap(r)
+			if !strings.Contains(reasons["body"], "recorded value emptied on replay (APP_HINT)") {
+				t.Fatalf("body FieldReason = %q, want recorded value emptied on replay (APP_HINT)", reasons["body"])
+			}
+			assertNoSecretValues(t, r, secrets)
+		})
+
+		t.Run("emptied_form_body_field_reported_in_strict", func(t *testing.T) {
+			if !proven {
+				return
+			}
+			h := newHTTP()
+			recBody := "hint=hint-rec-empty-33&op=register"
+			liveBody := "op=register"
+			recRaw := fmt.Sprintf("POST /v1/register HTTP/1.1\r\nHost: reg.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n%s", len(recBody), recBody)
+			liveRaw := fmt.Sprintf("POST /v1/register HTTP/1.1\r\nHost: reg.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
+
+			winMock := recordedAs(t, h, "mock-form-emptied", 1, recRaw, jsonAnswer(200, `{"ok":"emptied-form"}`), nil)
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
+
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
+			if got.status != 200 || got.body != `{"ok":"emptied-form"}` {
+				t.Fatalf("got status=%d body=%q, want 200 emptied-form", got.status, got.body)
+			}
+			ans := headerExcusedAnswers(got)
+			if len(ans) != 1 {
+				t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
+			}
+			r := ans[0]
+			if !slices.Equal(r.Differs, []string{"body"}) {
+				t.Fatalf("Differs = %v, want [body]", r.Differs)
+			}
+			reasons := fieldReasonMap(r)
+			if !strings.Contains(reasons["body"], "recorded value emptied on replay (APP_HINT)") {
+				t.Fatalf("body FieldReason = %q, want recorded value emptied on replay (APP_HINT)", reasons["body"])
+			}
+			assertNoSecretValues(t, r, secrets)
+		})
+
+		t.Run("mixed_substituted_and_emptied_json_body_reports_both_reasons", func(t *testing.T) {
+			h := newHTTP()
+			recBody := `{"hint":"hint-rec-empty-33","host":"pod-rec-alpha-91","op":"sync"}`
+			liveBody := `{"host":"pod-rep-beta-42","op":"sync"}`
+			recRaw := fmt.Sprintf("POST /v1/sync HTTP/1.1\r\nHost: sync.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(recBody), recBody)
+			liveRaw := fmt.Sprintf("POST /v1/sync HTTP/1.1\r\nHost: sync.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
+
+			winMock := recordedAs(t, h, "mock-json-mixed", 1, recRaw, jsonAnswer(200, `{"ok":"mixed"}`), nil)
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
+
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
+			if got.status != 200 || got.body != `{"ok":"mixed"}` {
+				t.Fatalf("got status=%d body=%q, want 200 mixed", got.status, got.body)
+			}
+			ans := headerExcusedAnswers(got)
+			if len(ans) != 1 {
+				t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
+			}
+			r := ans[0]
+			if !slices.Equal(r.Differs, []string{"body"}) {
+				t.Fatalf("Differs = %v, want [body]", r.Differs)
+			}
+			reasons := fieldReasonMap(r)
+			if !strings.Contains(reasons["body"], "substituted by POD_NAME") ||
+				!strings.Contains(reasons["body"], "recorded value emptied on replay (APP_HINT)") {
+				t.Fatalf("body FieldReason = %q, want both substituted by POD_NAME and recorded value emptied on replay (APP_HINT)", reasons["body"])
+			}
+			assertNoSecretValues(t, r, secrets)
+		})
+
+		t.Run("multivalued_query_param_excused_by_env_rewrite_in_lax", func(t *testing.T) {
+			if proven {
+				return
+			}
+			h := newHTTP()
+			// Recorded and live carry the multi-valued param in opposite
+			// order so the whole-string MatchValue shortcut does not match
+			// and the sorted member-wise loop must report query.tag.
+			recRaw := "GET /v1/items?tag=z-fixed&tag=pod-rec-alpha-91 HTTP/1.1\r\n" +
+				"Host: items.local\r\n\r\n"
+			liveRaw := "GET /v1/items?tag=pod-rep-beta-42&tag=z-fixed HTTP/1.1\r\n" +
+				"Host: items.local\r\n\r\n"
+
+			winMock := recordedAs(t, h, "mock-mv-query", 1, recRaw, jsonAnswer(200, `{"ok":"mv-query"}`), nil)
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
+
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
+			if got.status != 200 || got.body != `{"ok":"mv-query"}` {
+				t.Fatalf("got status=%d body=%q, want 200 mv-query", got.status, got.body)
+			}
+			ans := headerExcusedAnswers(got)
+			if len(ans) != 1 {
+				t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
+			}
+			r := ans[0]
+			if !slices.Equal(r.Differs, []string{"query.tag"}) {
+				t.Fatalf("Differs = %v, want [query.tag]", r.Differs)
+			}
+			reasons := fieldReasonMap(r)
+			if !strings.Contains(reasons["query.tag"], "POD_NAME") {
+				t.Fatalf("query.tag FieldReason = %q, want POD_NAME", reasons["query.tag"])
+			}
+			assertNoSecretValues(t, r, secrets)
+		})
+
+		t.Run("semantically_identical_reordered_json_body_not_falsely_reported", func(t *testing.T) {
+			h := newHTTP()
+			recBody := `{"a":1,"b":2}`
+			liveBody := `{"b":2,"a":1}`
+			recRaw := fmt.Sprintf("POST /v1/order HTTP/1.1\r\nHost: order.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(recBody), recBody)
+			liveRaw := fmt.Sprintf("POST /v1/order HTTP/1.1\r\nHost: order.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
+
+			winMock := recordedAs(t, h, "mock-reordered-json", 1, recRaw, jsonAnswer(200, `{"ok":"reordered"}`), nil)
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
+
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
+			if got.status != 200 || got.body != `{"ok":"reordered"}` {
+				t.Fatalf("got status=%d body=%q, want 200 reordered", got.status, got.body)
+			}
+			if ans := headerExcusedAnswers(got); len(ans) != 0 {
+				t.Fatalf("semantically identical reordered JSON MUST NOT be attributed to env rewrites, got %+v", ans)
+			}
+		})
+
+		t.Run("path_excused_by_url_noise_not_attributed_to_env_rewrite", func(t *testing.T) {
+			h := newHTTP()
+			recRaw := "GET /v1/nodes/pod-rec-alpha-91/status HTTP/1.1\r\n" +
+				"Host: nodes.local\r\n\r\n"
+			liveRaw := "GET /v1/nodes/pod-rep-beta-42/status HTTP/1.1\r\n" +
+				"Host: nodes.local\r\n\r\n"
+
+			winMock := recordedAs(t, h, "mock-url-noise-path", 1, recRaw, jsonAnswer(200, `{"ok":"url-noise"}`), nil)
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
+			opts := models.OutgoingOptions{
+				NoiseConfig: map[string]map[string][]string{
+					"url": {`pod-(rec|rep)-[a-z]+-[0-9]+`: nil},
+				},
+			}
+
+			got := serveReportedWithRewrites(t, h, db, opts, rewrites, liveRaw)
+			if got.status != 200 || got.body != `{"ok":"url-noise"}` {
+				t.Fatalf("got status=%d body=%q, want 200 url-noise", got.status, got.body)
+			}
+			if ans := headerExcusedAnswers(got); len(ans) != 0 {
+				t.Fatalf("path already excused by URL noise MUST NOT be attributed to env rewrites, got %+v", ans)
+			}
+		})
+	})
 }

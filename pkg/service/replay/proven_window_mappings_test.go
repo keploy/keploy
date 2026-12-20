@@ -153,59 +153,57 @@ func TestRunTestSetUnderTheProvenSwitchCreatesNoMappings(t *testing.T) {
 			offHeldFor: "[test-2]",
 		},
 	} {
-		{
-			on := true
-			t.Run(fmt.Sprintf("%s/switch %v", tc.name, on), func(t *testing.T) {
-				core, logs := observer.New(zap.InfoLevel)
-				h := newMappingRunHarness(t, 2)
-				pinWindows(h)
-				h.replayer.logger = zap.New(core)
-				h.replayer.config.Test.UpdateTestMapping = tc.update
-				h.streaming(tc.streamed...)
-				if tc.ignored != nil {
-					h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": tc.ignored}
-				}
-				// The recording: a DNS lookup and a handshake in test-1's
-				// window are not test mocks, and nothing consumes them here.
-				lookup := mongoMockAt("lookup", 1005)
-				lookup.Kind = models.DNS
-				handshake := mongoMockAt("handshake", 1006)
-				handshake.Spec.Metadata["type"] = "config"
-				h.mocks.filtered = []*models.Mock{lookup, handshake, mongoMockAt("mock-1", 1010), mongoMockAt("mock-2", 2010)}
-				db := mappingFile(t, h, nil)
-				h.replayer.hookImpl = prHooks{consumedFor: drainedByWindow(h, tc.consumed)}
-				_ = h.run(t)
+		on := true
+		t.Run(fmt.Sprintf("%s/switch %v", tc.name, on), func(t *testing.T) {
+			core, logs := observer.New(zap.InfoLevel)
+			h := newMappingRunHarness(t, 2)
+			pinWindows(h)
+			h.replayer.logger = zap.New(core)
+			h.replayer.config.Test.UpdateTestMapping = tc.update
+			h.streaming(tc.streamed...)
+			if tc.ignored != nil {
+				h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": tc.ignored}
+			}
+			// The recording: a DNS lookup and a handshake in test-1's
+			// window are not test mocks, and nothing consumes them here.
+			lookup := mongoMockAt("lookup", 1005)
+			lookup.Kind = models.DNS
+			handshake := mongoMockAt("handshake", 1006)
+			handshake.Spec.Metadata["type"] = "config"
+			h.mocks.filtered = []*models.Mock{lookup, handshake, mongoMockAt("mock-1", 1010), mongoMockAt("mock-2", 2010)}
+			db := mappingFile(t, h, nil)
+			h.replayer.hookImpl = prHooks{consumedFor: drainedByWindow(h, tc.consumed)}
+			_ = h.run(t)
 
-				want := tc.wantOff
-				if on {
-					want = nil
+			want := tc.wantOff
+			if on {
+				want = nil
+			}
+			if got := mappedOnDisk(t, db); !reflect.DeepEqual(got, want) {
+				t.Fatalf("mappings.yaml maps %v; want %v (nil: no file)", got, want)
+			}
+			// Not writing it is the switch's rule, not a hold: no warning.
+			// With the switch off, a hold for a passing test that would
+			// have no entry warns, naming it.
+			held := logs.FilterMessage("not writing mappings.yaml").All()
+			if on || tc.offHeldFor == "" {
+				if len(held) != 0 {
+					t.Fatalf("want no warning, got %+v", held)
 				}
-				if got := mappedOnDisk(t, db); !reflect.DeepEqual(got, want) {
-					t.Fatalf("mappings.yaml maps %v; want %v (nil: no file)", got, want)
-				}
-				// Not writing it is the switch's rule, not a hold: no warning.
-				// With the switch off, a hold for a passing test that would
-				// have no entry warns, naming it.
-				held := logs.FilterMessage("not writing mappings.yaml").All()
-				if on || tc.offHeldFor == "" {
-					if len(held) != 0 {
-						t.Fatalf("want no warning, got %+v", held)
-					}
-					return
-				}
-				if len(held) != 1 {
-					t.Fatalf("want one \"not writing mappings.yaml\" warning, got %+v", held)
-				}
-				if got := fmt.Sprint(held[0].ContextMap()["passingTestsWithNoEntry"]); got != tc.offHeldFor {
-					t.Fatalf("the warning names passing tests with no entry %s; want %s", got, tc.offHeldFor)
-				}
-				// A warning with --update-test-mapping; at Info under the
-				// default flag, which asked for no write.
-				if want := map[bool]zapcore.Level{true: zap.WarnLevel, false: zap.InfoLevel}[tc.update]; held[0].Level != want {
-					t.Fatalf("the hold is logged at %s; want %s", held[0].Level, want)
-				}
-			})
-		}
+				return
+			}
+			if len(held) != 1 {
+				t.Fatalf("want one \"not writing mappings.yaml\" warning, got %+v", held)
+			}
+			if got := fmt.Sprint(held[0].ContextMap()["passingTestsWithNoEntry"]); got != tc.offHeldFor {
+				t.Fatalf("the warning names passing tests with no entry %s; want %s", got, tc.offHeldFor)
+			}
+			// A warning with --update-test-mapping; at Info under the
+			// default flag, which asked for no write.
+			if want := map[bool]zapcore.Level{true: zap.WarnLevel, false: zap.InfoLevel}[tc.update]; held[0].Level != want {
+				t.Fatalf("the hold is logged at %s; want %s", held[0].Level, want)
+			}
+		})
 	}
 }
 

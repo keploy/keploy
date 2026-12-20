@@ -140,139 +140,137 @@ func TestHTTP_WinningMockHeaderExcusalTrail_BothModes(t *testing.T) {
 		{Key: "ROUTING_CELL", Recorded: "cell-prod", Replayed: "cell-replay", Kind: models.EnvRewriteKindEnv},
 	}
 
-	{
-		proven := true
-		mode := "proven_off"
-		if proven {
-			mode = "proven_on"
-		}
-		t.Run(mode, func(t *testing.T) {
-			setProven(t, proven)
-
-			t.Run("winning_mock_emits_single_audit_without_values", func(t *testing.T) {
-				h := newHTTP()
-				recRaw := "POST /v1/orders HTTP/1.1\r\n" +
-					"Host: orders.local\r\n" +
-					"Content-Type: application/json\r\n" +
-					"X-Pod-Name: secret-pod-prod-99\r\n" +
-					"X-App-Hint: secret-hint-prod\r\n" +
-					"X-Meta-Flag: secret-meta-val\r\n" +
-					"Content-Length: 13\r\n\r\n" +
-					`{"order":"1"}`
-				winMock := recordedAs(t, h, "mock-win", 1, recRaw, jsonAnswer(200, `{"ok":"win"}`), nil)
-				winMock.Spec.Metadata = map[string]string{"env_header_key": "x-meta-flag"}
-
-				// Also put an earlier rejected candidate whose headers are excused
-				// but whose body differs so it cannot win.
-				rejRaw := "POST /v1/orders HTTP/1.1\r\n" +
-					"Host: orders.local\r\n" +
-					"Content-Type: application/json\r\n" +
-					"X-App-Hint: secret-hint-prod\r\n" +
-					"Content-Length: 17\r\n\r\n" +
-					`{"order":"other"}`
-				rejMock := recordedAs(t, h, "mock-rejected", 1, rejRaw, jsonAnswer(200, `{"ok":"rej"}`), nil)
-
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rejMock, winMock}}
-
-				liveRaw := "POST /v1/orders HTTP/1.1\r\n" +
-					"Host: orders.local\r\n" +
-					"Content-Type: application/json\r\n" +
-					"X-Pod-Name: secret-pod-replay-77\r\n" +
-					"X-Routing-Cell: cell-replay\r\n" +
-					"Content-Length: 13\r\n\r\n" +
-					`{"order":"1"}`
-
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-				if got.status != 200 || got.body != `{"ok":"win"}` {
-					t.Fatalf("got status=%d body=%q, want 200 win", got.status, got.body)
-				}
-				ans := headerExcusedAnswers(got)
-				if len(ans) != 1 {
-					t.Fatalf("got %d AnswerHeaderExcused reports (%+v), want exactly 1", len(ans), ans)
-				}
-				r := ans[0]
-				if r.ClosestMock != "mock-win" {
-					t.Fatalf("ClosestMock = %q, want mock-win", r.ClosestMock)
-				}
-				// Zero header values may ever appear in Diff, Differs, or FieldReasons.
-				for _, secret := range []string{"secret-pod-prod-99", "secret-pod-replay-77", "secret-hint-prod", "secret-meta-val", "cell-replay"} {
-					if strings.Contains(r.Diff, secret) {
-						t.Fatalf("header value %q leaked into Diff: %q", secret, r.Diff)
-					}
-					for _, fr := range r.FieldReasons {
-						if strings.Contains(fr.Why, secret) || strings.Contains(fr.Field, secret) {
-							t.Fatalf("header value %q leaked into FieldReason: %+v", secret, fr)
-						}
-					}
-				}
-				if proven {
-					wantDiffers := []string{"header.x-app-hint", "header.x-meta-flag", "header.x-pod-name", "header.x-routing-cell"}
-					if !slices.Equal(r.Differs, wantDiffers) {
-						t.Fatalf("proven Differs = %v, want %v", r.Differs, wantDiffers)
-					}
-				} else {
-					// Non-proven checks missing recorded headers only (inRec && !inLive).
-					wantDiffers := []string{"header.x-app-hint", "header.x-meta-flag"}
-					if !slices.Equal(r.Differs, wantDiffers) {
-						t.Fatalf("non-proven Differs = %v, want %v", r.Differs, wantDiffers)
-					}
-				}
-			})
-
-			t.Run("rejected_candidate_emits_zero_excusals_when_clean_mock_wins", func(t *testing.T) {
-				h := newHTTP()
-				rejRaw := "POST /v1/items HTTP/1.1\r\n" +
-					"Host: orders.local\r\n" +
-					"Content-Type: application/json\r\n" +
-					"X-App-Hint: secret-hint-prod\r\n" +
-					"Content-Length: 12\r\n\r\n" +
-					`{"item":"A"}`
-				rejMock := recordedAs(t, h, "mock-rejected", 1, rejRaw, jsonAnswer(200, `{"ok":"rej"}`), nil)
-
-				cleanRaw := "POST /v1/items HTTP/1.1\r\n" +
-					"Host: orders.local\r\n" +
-					"Content-Type: application/json\r\n" +
-					"Content-Length: 12\r\n\r\n" +
-					`{"item":"B"}`
-				cleanMock := recordedAs(t, h, "mock-clean", 1, cleanRaw, jsonAnswer(200, `{"ok":"clean"}`), nil)
-
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rejMock, cleanMock}}
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, cleanRaw)
-				if got.status != 200 || got.body != `{"ok":"clean"}` {
-					t.Fatalf("got status=%d body=%q, want 200 clean", got.status, got.body)
-				}
-				if ans := headerExcusedAnswers(got); len(ans) != 0 {
-					t.Fatalf("rejected candidate emitted spurious AnswerHeaderExcused reports: %+v", ans)
-				}
-			})
-
-			t.Run("rejected_candidate_emits_zero_excusals_on_miss", func(t *testing.T) {
-				h := newHTTP()
-				rejRaw := "POST /v1/other HTTP/1.1\r\n" +
-					"Host: orders.local\r\n" +
-					"Content-Type: application/json\r\n" +
-					"X-App-Hint: secret-hint-prod\r\n" +
-					"Content-Length: 12\r\n\r\n" +
-					`{"item":"A"}`
-				rejMock := recordedAs(t, h, "mock-other-path", 1, rejRaw, jsonAnswer(200, `{"ok":"rej"}`), nil)
-
-				liveRaw := "POST /v1/unmatched HTTP/1.1\r\n" +
-					"Host: orders.local\r\n" +
-					"Content-Type: application/json\r\n" +
-					"Content-Length: 12\r\n\r\n" +
-					`{"item":"B"}`
-
-				db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rejMock}}
-				got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-				if got.status != 502 {
-					t.Fatalf("expected 502 miss, got status=%d body=%q", got.status, got.body)
-				}
-				if ans := headerExcusedAnswers(got); len(ans) != 0 {
-					t.Fatalf("miss emitted spurious AnswerHeaderExcused reports: %+v", ans)
-				}
-			})
-		})
+	proven := true
+	mode := "proven_off"
+	if proven {
+		mode = "proven_on"
 	}
+	t.Run(mode, func(t *testing.T) {
+		setProven(t, proven)
+
+		t.Run("winning_mock_emits_single_audit_without_values", func(t *testing.T) {
+			h := newHTTP()
+			recRaw := "POST /v1/orders HTTP/1.1\r\n" +
+				"Host: orders.local\r\n" +
+				"Content-Type: application/json\r\n" +
+				"X-Pod-Name: secret-pod-prod-99\r\n" +
+				"X-App-Hint: secret-hint-prod\r\n" +
+				"X-Meta-Flag: secret-meta-val\r\n" +
+				"Content-Length: 13\r\n\r\n" +
+				`{"order":"1"}`
+			winMock := recordedAs(t, h, "mock-win", 1, recRaw, jsonAnswer(200, `{"ok":"win"}`), nil)
+			winMock.Spec.Metadata = map[string]string{"env_header_key": "x-meta-flag"}
+
+			// Also put an earlier rejected candidate whose headers are excused
+			// but whose body differs so it cannot win.
+			rejRaw := "POST /v1/orders HTTP/1.1\r\n" +
+				"Host: orders.local\r\n" +
+				"Content-Type: application/json\r\n" +
+				"X-App-Hint: secret-hint-prod\r\n" +
+				"Content-Length: 17\r\n\r\n" +
+				`{"order":"other"}`
+			rejMock := recordedAs(t, h, "mock-rejected", 1, rejRaw, jsonAnswer(200, `{"ok":"rej"}`), nil)
+
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rejMock, winMock}}
+
+			liveRaw := "POST /v1/orders HTTP/1.1\r\n" +
+				"Host: orders.local\r\n" +
+				"Content-Type: application/json\r\n" +
+				"X-Pod-Name: secret-pod-replay-77\r\n" +
+				"X-Routing-Cell: cell-replay\r\n" +
+				"Content-Length: 13\r\n\r\n" +
+				`{"order":"1"}`
+
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
+			if got.status != 200 || got.body != `{"ok":"win"}` {
+				t.Fatalf("got status=%d body=%q, want 200 win", got.status, got.body)
+			}
+			ans := headerExcusedAnswers(got)
+			if len(ans) != 1 {
+				t.Fatalf("got %d AnswerHeaderExcused reports (%+v), want exactly 1", len(ans), ans)
+			}
+			r := ans[0]
+			if r.ClosestMock != "mock-win" {
+				t.Fatalf("ClosestMock = %q, want mock-win", r.ClosestMock)
+			}
+			// Zero header values may ever appear in Diff, Differs, or FieldReasons.
+			for _, secret := range []string{"secret-pod-prod-99", "secret-pod-replay-77", "secret-hint-prod", "secret-meta-val", "cell-replay"} {
+				if strings.Contains(r.Diff, secret) {
+					t.Fatalf("header value %q leaked into Diff: %q", secret, r.Diff)
+				}
+				for _, fr := range r.FieldReasons {
+					if strings.Contains(fr.Why, secret) || strings.Contains(fr.Field, secret) {
+						t.Fatalf("header value %q leaked into FieldReason: %+v", secret, fr)
+					}
+				}
+			}
+			if proven {
+				wantDiffers := []string{"header.x-app-hint", "header.x-meta-flag", "header.x-pod-name", "header.x-routing-cell"}
+				if !slices.Equal(r.Differs, wantDiffers) {
+					t.Fatalf("proven Differs = %v, want %v", r.Differs, wantDiffers)
+				}
+			} else {
+				// Non-proven checks missing recorded headers only (inRec && !inLive).
+				wantDiffers := []string{"header.x-app-hint", "header.x-meta-flag"}
+				if !slices.Equal(r.Differs, wantDiffers) {
+					t.Fatalf("non-proven Differs = %v, want %v", r.Differs, wantDiffers)
+				}
+			}
+		})
+
+		t.Run("rejected_candidate_emits_zero_excusals_when_clean_mock_wins", func(t *testing.T) {
+			h := newHTTP()
+			rejRaw := "POST /v1/items HTTP/1.1\r\n" +
+				"Host: orders.local\r\n" +
+				"Content-Type: application/json\r\n" +
+				"X-App-Hint: secret-hint-prod\r\n" +
+				"Content-Length: 12\r\n\r\n" +
+				`{"item":"A"}`
+			rejMock := recordedAs(t, h, "mock-rejected", 1, rejRaw, jsonAnswer(200, `{"ok":"rej"}`), nil)
+
+			cleanRaw := "POST /v1/items HTTP/1.1\r\n" +
+				"Host: orders.local\r\n" +
+				"Content-Type: application/json\r\n" +
+				"Content-Length: 12\r\n\r\n" +
+				`{"item":"B"}`
+			cleanMock := recordedAs(t, h, "mock-clean", 1, cleanRaw, jsonAnswer(200, `{"ok":"clean"}`), nil)
+
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rejMock, cleanMock}}
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, cleanRaw)
+			if got.status != 200 || got.body != `{"ok":"clean"}` {
+				t.Fatalf("got status=%d body=%q, want 200 clean", got.status, got.body)
+			}
+			if ans := headerExcusedAnswers(got); len(ans) != 0 {
+				t.Fatalf("rejected candidate emitted spurious AnswerHeaderExcused reports: %+v", ans)
+			}
+		})
+
+		t.Run("rejected_candidate_emits_zero_excusals_on_miss", func(t *testing.T) {
+			h := newHTTP()
+			rejRaw := "POST /v1/other HTTP/1.1\r\n" +
+				"Host: orders.local\r\n" +
+				"Content-Type: application/json\r\n" +
+				"X-App-Hint: secret-hint-prod\r\n" +
+				"Content-Length: 12\r\n\r\n" +
+				`{"item":"A"}`
+			rejMock := recordedAs(t, h, "mock-other-path", 1, rejRaw, jsonAnswer(200, `{"ok":"rej"}`), nil)
+
+			liveRaw := "POST /v1/unmatched HTTP/1.1\r\n" +
+				"Host: orders.local\r\n" +
+				"Content-Type: application/json\r\n" +
+				"Content-Length: 12\r\n\r\n" +
+				`{"item":"B"}`
+
+			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rejMock}}
+			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
+			if got.status != 502 {
+				t.Fatalf("expected 502 miss, got status=%d body=%q", got.status, got.body)
+			}
+			if ans := headerExcusedAnswers(got); len(ans) != 0 {
+				t.Fatalf("miss emitted spurious AnswerHeaderExcused reports: %+v", ans)
+			}
+		})
+	})
 }
 
 // TestStrictHeaderDiffs_ReplayOnlyAndGuardedPatterns verifies KEPLOY_PROVEN=1
@@ -356,63 +354,61 @@ func TestStrictHeaderDiffs_ReplayOnlyAndGuardedPatterns(t *testing.T) {
 // explicit keploy.yml headerPats regex guard is NEVER overridden by absentOK
 // (agent_headers) when the live header is absent, in both KEPLOY_PROVEN modes.
 func TestStrictHeaderDiffs_GuardedPatternBlocksAbsentOKInBothModes(t *testing.T) {
-	{
-		proven := true
-		mode := "proven_off"
-		if proven {
-			mode = "proven_on"
-		}
-		t.Run(mode, func(t *testing.T) {
-			setProven(t, proven)
-			h := newHTTP()
-			nGuard := h.newStrictNoise(map[string][]string{
-				"X-Agent-Prop": {"^prop-val-1$"},
-			}, nil, nil)
-			mock := &models.Mock{
-				Name: "mock-guarded-absent",
-				Spec: models.MockSpec{
-					HTTPReq: &models.HTTPReq{
-						Header: map[string]string{
-							"X-Agent-Prop": "prop-val-1",
-							"X-Agent-Open": "open-val-1",
-						},
+	proven := true
+	mode := "proven_off"
+	if proven {
+		mode = "proven_on"
+	}
+	t.Run(mode, func(t *testing.T) {
+		setProven(t, proven)
+		h := newHTTP()
+		nGuard := h.newStrictNoise(map[string][]string{
+			"X-Agent-Prop": {"^prop-val-1$"},
+		}, nil, nil)
+		mock := &models.Mock{
+			Name: "mock-guarded-absent",
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Header: map[string]string{
+						"X-Agent-Prop": "prop-val-1",
+						"X-Agent-Open": "open-val-1",
 					},
 				},
-			}
-			kGuard := newStrictKnown(mock, nGuard, nil)
-			absentOK := func(key, recVal string) bool {
-				return (key == "x-agent-prop" && recVal == "prop-val-1") ||
-					(key == "x-agent-open" && recVal == "open-val-1")
-			}
+			},
+		}
+		kGuard := newStrictKnown(mock, nGuard, nil)
+		absentOK := func(key, recVal string) bool {
+			return (key == "x-agent-prop" && recVal == "prop-val-1") ||
+				(key == "x-agent-open" && recVal == "open-val-1")
+		}
 
-			// Guarded X-Agent-Prop absent live MUST fail even though absentOK allows it,
-			// while unguarded X-Agent-Open IS excused by absentOK.
-			diffs, exc := kGuard.headerDiffsWithExcusals(
-				map[string]string{"X-Agent-Prop": "prop-val-1", "X-Agent-Open": "open-val-1"},
-				nethttp.Header{},
-				nil,
-				absentOK,
-			)
-			if len(diffs) != 1 || diffs[0].diff.Path != "header.x-agent-prop" || len(exc) != 0 {
-				t.Fatalf("expected guarded absent header to fail and unguarded to pass: diffs=%+v exc=%+v", diffs, exc)
-			}
+		// Guarded X-Agent-Prop absent live MUST fail even though absentOK allows it,
+		// while unguarded X-Agent-Open IS excused by absentOK.
+		diffs, exc := kGuard.headerDiffsWithExcusals(
+			map[string]string{"X-Agent-Prop": "prop-val-1", "X-Agent-Open": "open-val-1"},
+			nethttp.Header{},
+			nil,
+			absentOK,
+		)
+		if len(diffs) != 1 || diffs[0].diff.Path != "header.x-agent-prop" || len(exc) != 0 {
+			t.Fatalf("expected guarded absent header to fail and unguarded to pass: diffs=%+v exc=%+v", diffs, exc)
+		}
 
-			// Audit trail helper must also skip guarded headerPats entries.
-			trail := excusedAbsentHeadersForStrict(mock, nethttp.Header{}, nGuard.header, nGuard.headerPats, absentOK)
-			if !slices.Equal(trail, []string{"x-agent-open"}) {
-				t.Fatalf("excusedAbsentHeadersForStrict = %v, want [x-agent-open]", trail)
-			}
+		// Audit trail helper must also skip guarded headerPats entries.
+		trail := excusedAbsentHeadersForStrict(mock, nethttp.Header{}, nGuard.header, nGuard.headerPats, absentOK)
+		if !slices.Equal(trail, []string{"x-agent-open"}) {
+			t.Fatalf("excusedAbsentHeadersForStrict = %v, want [x-agent-open]", trail)
+		}
 
-			// Positive control: without headerPats guard, absentOK excuses X-Agent-Prop.
-			kOpen := newStrictKnown(mock, h.newStrictNoise(nil, nil, nil), nil)
-			if diffsOpen, _ := kOpen.headerDiffsWithExcusals(
-				map[string]string{"X-Agent-Prop": "prop-val-1"},
-				nethttp.Header{},
-				nil,
-				absentOK,
-			); len(diffsOpen) != 0 {
-				t.Fatalf("positive control unguarded absent header got unexpected diffs: %+v", diffsOpen)
-			}
-		})
-	}
+		// Positive control: without headerPats guard, absentOK excuses X-Agent-Prop.
+		kOpen := newStrictKnown(mock, h.newStrictNoise(nil, nil, nil), nil)
+		if diffsOpen, _ := kOpen.headerDiffsWithExcusals(
+			map[string]string{"X-Agent-Prop": "prop-val-1"},
+			nethttp.Header{},
+			nil,
+			absentOK,
+		); len(diffsOpen) != 0 {
+			t.Fatalf("positive control unguarded absent header got unexpected diffs: %+v", diffsOpen)
+		}
+	})
 }

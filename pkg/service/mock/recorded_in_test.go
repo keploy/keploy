@@ -28,86 +28,84 @@ import (
 // per-test table is pushed and the receipt names none, whatever the agent's
 // windows say.
 func TestTheTestsReceiptNamesTheTestThatRecordedAMiss(t *testing.T) {
-	{
-		on := true
-		t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-			if on {
-				provenOn(t)
+	on := true
+	t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
+		if on {
+			provenOn(t)
+		}
+		repo := t.TempDir()
+		t.Chdir(repo)
+		keployDir := filepath.Join(repo, "keploy")
+		require.NoError(t, os.MkdirAll(filepath.Join(keployDir, "set"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(keployDir, "set", "mocks.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: Http\nname: mock-0\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(keployDir, "set", "mappings.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: TestMocksMapping\ntest_set_id: set\ntests:\n    - id: o::TestA\n      dir: o\n      mocks:\n        - name: mock-0\n    - id: o::TestB\n      dir: o\n      mocks:\n        - name: mock-1\n"), 0o644))
+		instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
+		instr.consumedMocks = []models.MockState{{Name: "mock-0"}, {Name: "mock-1"}}
+		at := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
+		misses := []models.UnmatchedCall{
+			{Protocol: "HTTP", ActualSummary: "GET /a", Destination: "api:80", NotOwned: true, ClosestMock: "mock-0", At: at},
+			{Protocol: "HTTP", ActualSummary: "GET /pool", Destination: "api:80", NotOwned: true, ClosestMock: "mock-2"},
+			{Protocol: "HTTP", ActualSummary: "GET /own", Destination: "api:80", NotOwned: true, ClosestMock: "mock-1"},
+			{Protocol: "HTTP", ActualSummary: "GET /changed", Destination: "api:80", ClosestMock: "mock-0"},
+			{Protocol: "HTTP", ActualSummary: "PUT /secret", Destination: "api:80", ClosestMock: "mock-1", Earlier: "mock-0"},
+		}
+		instr.windows = []models.ScopeWindow{
+			{Name: "o::TestA", Outcome: models.ScopeOutcomePassed},
+			{Name: "o::TestB", Outcome: models.ScopeOutcomeFailed, Evidence: &models.ScopeEvidence{Misses: misses}},
+		}
+		// The agent's read of the misses carries each call's path tag,
+		// which its evidence copy does not (models.UnmatchedCall
+		// .Sanitized): the line names the call by it.
+		read := misses[0]
+		read.PathTag = "#0a0a0a0a0a0a"
+		instr.mockErrors = []models.UnmatchedCall{read}
+		cfg := instrConfig(instr, utils.Native, "go test -p 1 -json ./...")
+		cfg.Path, cfg.Mock.OnMiss = keployDir, "fail"
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+		core, logs := observer.New(zap.WarnLevel)
+		_ = New(zap.New(core), instr, named("mock-0", "mock-1", "mock-2"), mapdb.New(zap.NewNop(), keployDir, ""), nil, nil, cfg).Replay(context.Background())
+		tests, err := ReadTestsReceipt(keployDir, "set")
+		require.NoError(t, err)
+		require.NotNil(t, tests, "the replay writes what each test did")
+		var got, earlier []string
+		for _, tr := range tests.Tests {
+			if tr.Evidence == nil {
+				continue
 			}
-			repo := t.TempDir()
-			t.Chdir(repo)
-			keployDir := filepath.Join(repo, "keploy")
-			require.NoError(t, os.MkdirAll(filepath.Join(keployDir, "set"), 0o755))
-			require.NoError(t, os.WriteFile(filepath.Join(keployDir, "set", "mocks.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: Http\nname: mock-0\n"), 0o644))
-			require.NoError(t, os.WriteFile(filepath.Join(keployDir, "set", "mappings.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: TestMocksMapping\ntest_set_id: set\ntests:\n    - id: o::TestA\n      dir: o\n      mocks:\n        - name: mock-0\n    - id: o::TestB\n      dir: o\n      mocks:\n        - name: mock-1\n"), 0o644))
-			instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
-			instr.consumedMocks = []models.MockState{{Name: "mock-0"}, {Name: "mock-1"}}
-			at := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
-			misses := []models.UnmatchedCall{
-				{Protocol: "HTTP", ActualSummary: "GET /a", Destination: "api:80", NotOwned: true, ClosestMock: "mock-0", At: at},
-				{Protocol: "HTTP", ActualSummary: "GET /pool", Destination: "api:80", NotOwned: true, ClosestMock: "mock-2"},
-				{Protocol: "HTTP", ActualSummary: "GET /own", Destination: "api:80", NotOwned: true, ClosestMock: "mock-1"},
-				{Protocol: "HTTP", ActualSummary: "GET /changed", Destination: "api:80", ClosestMock: "mock-0"},
-				{Protocol: "HTTP", ActualSummary: "PUT /secret", Destination: "api:80", ClosestMock: "mock-1", Earlier: "mock-0"},
-			}
-			instr.windows = []models.ScopeWindow{
-				{Name: "o::TestA", Outcome: models.ScopeOutcomePassed},
-				{Name: "o::TestB", Outcome: models.ScopeOutcomeFailed, Evidence: &models.ScopeEvidence{Misses: misses}},
-			}
-			// The agent's read of the misses carries each call's path tag,
-			// which its evidence copy does not (models.UnmatchedCall
-			// .Sanitized): the line names the call by it.
-			read := misses[0]
-			read.PathTag = "#0a0a0a0a0a0a"
-			instr.mockErrors = []models.UnmatchedCall{read}
-			cfg := instrConfig(instr, utils.Native, "go test -p 1 -json ./...")
-			cfg.Path, cfg.Mock.OnMiss = keployDir, "fail"
-			utils.ErrCode = 0
-			t.Cleanup(func() { utils.ErrCode = 0 })
-			core, logs := observer.New(zap.WarnLevel)
-			_ = New(zap.New(core), instr, named("mock-0", "mock-1", "mock-2"), mapdb.New(zap.NewNop(), keployDir, ""), nil, nil, cfg).Replay(context.Background())
-			tests, err := ReadTestsReceipt(keployDir, "set")
-			require.NoError(t, err)
-			require.NotNil(t, tests, "the replay writes what each test did")
-			var got, earlier []string
-			for _, tr := range tests.Tests {
-				if tr.Evidence == nil {
-					continue
-				}
-				for _, c := range tr.Evidence.Misses {
-					got = append(got, tr.Name+" "+c.ActualSummary+" -> "+c.RecordedIn)
-					if c.Earlier != "" || c.EarlierIn != "" {
-						earlier = append(earlier, tr.Name+" "+c.ActualSummary+" after "+c.Earlier+" in "+c.EarlierIn)
-					}
+			for _, c := range tr.Evidence.Misses {
+				got = append(got, tr.Name+" "+c.ActualSummary+" -> "+c.RecordedIn)
+				if c.Earlier != "" || c.EarlierIn != "" {
+					earlier = append(earlier, tr.Name+" "+c.ActualSummary+" after "+c.Earlier+" in "+c.EarlierIn)
 				}
 			}
-			said := logs.FilterMessageSnippet("tests made a call that another test recorded")
-			require.Zero(t, logs.FilterMessageSnippet("order-dependent").Len(), "no test of a single test process is order-dependent")
-			if !on {
-				require.Len(t, got, len(misses), "the windows' misses are on the receipt")
-				for _, line := range got {
-					require.True(t, strings.HasSuffix(line, " -> "), "with the switch off the receipt names no test: %s", line)
-				}
-				require.Zero(t, said.Len(), "with the switch off the replay says nothing of another test's recording")
-				require.Equal(t, []string{"o::TestB PUT /secret after mock-0 in "}, earlier, "with the switch off the receipt names no earlier recording's test")
-				return
+		}
+		said := logs.FilterMessageSnippet("tests made a call that another test recorded")
+		require.Zero(t, logs.FilterMessageSnippet("order-dependent").Len(), "no test of a single test process is order-dependent")
+		if !on {
+			require.Len(t, got, len(misses), "the windows' misses are on the receipt")
+			for _, line := range got {
+				require.True(t, strings.HasSuffix(line, " -> "), "with the switch off the receipt names no test: %s", line)
 			}
-			require.Equal(t, []string{
-				"o::TestB GET /a -> o::TestA",
-				"o::TestB GET /pool -> ",
-				"o::TestB GET /own -> ",
-				"o::TestB GET /changed -> ",
-				"o::TestB PUT /secret -> ",
-			}, got, "only the miss that is another test's recording names that test")
-			require.Equal(t, []string{"o::TestB PUT /secret after mock-0 in o::TestA"}, earlier, "a changed call names the test whose window holds the earlier recording of its method and path")
-			require.Equal(t, 1, said.Len(), "the replay says once which calls another test recorded")
-			require.Equal(t, []any{"o::TestB: GET /a [path tag #0a0a0a0a0a0a] (mock-0, recorded in o::TestA)"}, said.All()[0].ContextMap()["calls"])
-			// The agent's windows are read, never written: the name is on the
-			// receipt's own copy.
-			require.Empty(t, instr.windows[1].Evidence.Misses[0].RecordedIn)
-			require.Empty(t, instr.windows[1].Evidence.Misses[4].EarlierIn)
-		})
-	}
+			require.Zero(t, said.Len(), "with the switch off the replay says nothing of another test's recording")
+			require.Equal(t, []string{"o::TestB PUT /secret after mock-0 in "}, earlier, "with the switch off the receipt names no earlier recording's test")
+			return
+		}
+		require.Equal(t, []string{
+			"o::TestB GET /a -> o::TestA",
+			"o::TestB GET /pool -> ",
+			"o::TestB GET /own -> ",
+			"o::TestB GET /changed -> ",
+			"o::TestB PUT /secret -> ",
+		}, got, "only the miss that is another test's recording names that test")
+		require.Equal(t, []string{"o::TestB PUT /secret after mock-0 in o::TestA"}, earlier, "a changed call names the test whose window holds the earlier recording of its method and path")
+		require.Equal(t, 1, said.Len(), "the replay says once which calls another test recorded")
+		require.Equal(t, []any{"o::TestB: GET /a [path tag #0a0a0a0a0a0a] (mock-0, recorded in o::TestA)"}, said.All()[0].ContextMap()["calls"])
+		// The agent's windows are read, never written: the name is on the
+		// receipt's own copy.
+		require.Empty(t, instr.windows[1].Evidence.Misses[0].RecordedIn)
+		require.Empty(t, instr.windows[1].Evidence.Misses[4].EarlierIn)
+	})
 }
 
 // A test of a run's parallel test workers that made a call another test

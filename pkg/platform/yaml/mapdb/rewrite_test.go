@@ -79,14 +79,12 @@ func TestARewriteKeepsWhatAHandEditAdded(t *testing.T) {
 			writers[name] = write
 		}
 	}
-	{
-		sw := "1"
-		for name, write := range writers {
-			t.Run("switch="+sw+"/"+name, func(t *testing.T) {
-				_ = sw
-				keepsHandEdits(t, write)
-			})
-		}
+	sw := "1"
+	for name, write := range writers {
+		t.Run("switch="+sw+"/"+name, func(t *testing.T) {
+			_ = sw
+			keepsHandEdits(t, write)
+		})
 	}
 }
 

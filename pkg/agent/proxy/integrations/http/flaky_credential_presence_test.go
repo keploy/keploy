@@ -51,61 +51,59 @@ var nonCredentialPresenceFlakyHeaders = []string{
 }
 
 func TestAsyncMatchRequestShape_CredentialHeaderPresenceRequired(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			h := newHTTP()
-			lane := models.AsyncLane{Name: "poll"}
+	proven := "1"
+	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+		h := newHTTP()
+		lane := models.AsyncLane{Name: "poll"}
 
-			rec := &models.Mock{
-				Kind: models.HTTP,
-				Spec: models.MockSpec{
-					HTTPReq: &models.HTTPReq{
-						Method: "GET",
-						URL:    "http://api.example/v1/poll",
-						Header: map[string]string{
-							"Host":          "api.example",
-							"Authorization": "Bearer rec-tok",
-							"X-Request-Id":  "req-1",
-						},
+		rec := &models.Mock{
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: "GET",
+					URL:    "http://api.example/v1/poll",
+					Header: map[string]string{
+						"Host":          "api.example",
+						"Authorization": "Bearer rec-tok",
+						"X-Request-Id":  "req-1",
 					},
 				},
-			}
+			},
+		}
 
-			liveMissing := &models.Mock{
-				Kind: models.HTTP,
-				Spec: models.MockSpec{
-					HTTPReq: &models.HTTPReq{
-						Method: "GET",
-						URL:    "http://api.example/v1/poll",
-						Header: map[string]string{
-							"Host": "api.example",
-						},
+		liveMissing := &models.Mock{
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: "GET",
+					URL:    "http://api.example/v1/poll",
+					Header: map[string]string{
+						"Host": "api.example",
 					},
 				},
-			}
-			if ok, _ := h.MatchRequestShape(context.Background(), liveMissing, rec, lane); ok {
-				t.Fatalf("MatchRequestShape matched when Authorization was absent (KEPLOY_PROVEN=%q)", proven)
-			}
+			},
+		}
+		if ok, _ := h.MatchRequestShape(context.Background(), liveMissing, rec, lane); ok {
+			t.Fatalf("MatchRequestShape matched when Authorization was absent (KEPLOY_PROVEN=%q)", proven)
+		}
 
-			liveRotated := &models.Mock{
-				Kind: models.HTTP,
-				Spec: models.MockSpec{
-					HTTPReq: &models.HTTPReq{
-						Method: "GET",
-						URL:    "http://api.example/v1/poll",
-						Header: map[string]string{
-							"Host":          "api.example",
-							"Authorization": "Bearer live-tok",
-						},
+		liveRotated := &models.Mock{
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: "GET",
+					URL:    "http://api.example/v1/poll",
+					Header: map[string]string{
+						"Host":          "api.example",
+						"Authorization": "Bearer live-tok",
 					},
 				},
-			}
-			if ok, reason := h.MatchRequestShape(context.Background(), liveRotated, rec, lane); !ok {
-				t.Fatalf("MatchRequestShape failed when Authorization was present with rotated value (KEPLOY_PROVEN=%q): %s", proven, reason)
-			}
-		})
-	}
+			},
+		}
+		if ok, reason := h.MatchRequestShape(context.Background(), liveRotated, rec, lane); !ok {
+			t.Fatalf("MatchRequestShape failed when Authorization was present with rotated value (KEPLOY_PROVEN=%q): %s", proven, reason)
+		}
+	})
 }
 
 func TestStrictMode_WebhookSignatureValueOnlyNotPresenceExcused(t *testing.T) {
@@ -161,29 +159,27 @@ func TestStrictMode_WebhookSignatureValueOnlyNotPresenceExcused(t *testing.T) {
 }
 
 func TestNonCredentialFlakyHeaders_PreservePresenceExcusal(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			lastRequestNoise.Store(nil)
-			h := newHTTP()
-			opts := models.OutgoingOptions{}
+	proven := "1"
+	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+		lastRequestNoise.Store(nil)
+		h := newHTTP()
+		opts := models.OutgoingOptions{}
 
-			for _, hdr := range nonCredentialPresenceFlakyHeaders {
-				t.Run(hdr, func(t *testing.T) {
-					recRaw := fmt.Sprintf(
-						"POST /v1/orders HTTP/1.1\r\nHost: orders.local\r\nContent-Type: application/json\r\n%s: flaky-val-1\r\nContent-Length: 13\r\n\r\n{\"order\":\"1\"}",
-						hdr,
-					)
-					m := recordedAs(t, h, "mock-flaky-"+strings.ToLower(hdr), 1, recRaw, jsonAnswer(200, `{"ok":true}`), nil)
-					db := &learnDb{perTest: []*models.Mock{m}}
-					liveMissing := "POST /v1/orders HTTP/1.1\r\nHost: orders.local\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"order\":\"1\"}"
-					if got := serveOne(t, h, db, opts, liveMissing); got != 200 {
-						t.Fatalf("non-credential flaky header %s absent (KEPLOY_PROVEN=%q) = %d, want 200", hdr, proven, got)
-					}
-				})
-			}
-		})
-	}
+		for _, hdr := range nonCredentialPresenceFlakyHeaders {
+			t.Run(hdr, func(t *testing.T) {
+				recRaw := fmt.Sprintf(
+					"POST /v1/orders HTTP/1.1\r\nHost: orders.local\r\nContent-Type: application/json\r\n%s: flaky-val-1\r\nContent-Length: 13\r\n\r\n{\"order\":\"1\"}",
+					hdr,
+				)
+				m := recordedAs(t, h, "mock-flaky-"+strings.ToLower(hdr), 1, recRaw, jsonAnswer(200, `{"ok":true}`), nil)
+				db := &learnDb{perTest: []*models.Mock{m}}
+				liveMissing := "POST /v1/orders HTTP/1.1\r\nHost: orders.local\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"order\":\"1\"}"
+				if got := serveOne(t, h, db, opts, liveMissing); got != 200 {
+					t.Fatalf("non-credential flaky header %s absent (KEPLOY_PROVEN=%q) = %d, want 200", hdr, proven, got)
+				}
+			})
+		}
+	})
 }
 
 func TestHeadersContainKeys_FlakyPresenceExcusedHeaderNoise_SplitsCredentialsFromPresence(t *testing.T) {
@@ -673,7 +669,7 @@ func TestShopifyHmacHeader_ProtectedAndRedactedInStrictMismatchReport(t *testing
 	liveMissing.headerValueOnly = noise.HeaderValueOnly
 	db := &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}
 
-	ok, stub, diag, err := h.match(context.Background(), liveMissing, db, noise.Header, noise.Body, noise.URL, true, false, false, true, true)
+	ok, stub, diag, err := h.match(context.Background(), liveMissing, db, noise.Header, noise.Body, noise.URL, true)
 	if err != nil || ok || stub != nil {
 		t.Fatalf("match missing X-Shopify-Hmac-Sha256: ok=%v stub=%v err=%v, want miss", ok, stub, err)
 	}

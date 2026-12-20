@@ -678,64 +678,62 @@ func (*sessionIndex) AwaitReadsOf(context.Context, []string)             {}
 // never touches the index: no watch of the daemon (its goroutines, its
 // connection, its messages) and the scopes left as they were.
 func TestContainerKeysStartOnlyUnderTheSwitch(t *testing.T) {
-	{
-		on := true
-		t.Run(fmt.Sprintf("proven=%v", on), func(t *testing.T) {
-			idx := &sessionIndex{at: map[string]containerkey.Container{
-				"172.17.0.2:5432": {ID: "a", Image: "postgres:16", Port: 5432, Fingerprint: "0123456789ab"},
-				"172.17.0.3:5432": {ID: "b", Image: "postgres:16", Port: 5432, Fingerprint: "0123456789ab"},
-			}}
-			saved := containerkey.Default
-			containerkey.Default = containerkey.NewKeyer(idx)
-			t.Cleanup(func() { containerkey.Default = saved })
-			ctx, cancel := context.WithCancel(context.Background())
-			t.Cleanup(cancel)
+	on := true
+	t.Run(fmt.Sprintf("proven=%v", on), func(t *testing.T) {
+		idx := &sessionIndex{at: map[string]containerkey.Container{
+			"172.17.0.2:5432": {ID: "a", Image: "postgres:16", Port: 5432, Fingerprint: "0123456789ab"},
+			"172.17.0.3:5432": {ID: "b", Image: "postgres:16", Port: 5432, Fingerprint: "0123456789ab"},
+		}}
+		saved := containerkey.Default
+		containerkey.Default = containerkey.NewKeyer(idx)
+		t.Cleanup(func() { containerkey.Default = saved })
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
 
-			isolateGlobalSyncMock(t)
-			cfg := config.New()
-			p := New(zap.NewNop(), fakeDestInfo{}, cfg)
-			p.bindContainerKeys(ctx)
-			sessions := map[string]func(){
-				"Record": func() {
-					_ = p.Record(ctx, make(chan *models.Mock, 16), models.OutgoingOptions{DisableMysqlAutoDetect: true})
-				},
-				// Mock can fail later, at its nsswitch setup: after the
-				// container keys' start, which is what is checked here.
-				"Mock": func() { _ = p.Mock(ctx, models.OutgoingOptions{}) },
-			}
-			use := func(connID, dst string) containerkey.State {
-				containerkey.Default.Name(nil, connID, dst)
-				_, st := containerkey.StateFromContext(containerkey.WithConn(ctx, containerkey.Default, connID))
-				containerkey.Default.Forget(connID)
-				return st
-			}
-			for _, name := range []string{"Record", "Mock"} {
-				containerkey.Default.Reset()
-				a := use("a", "172.17.0.2:5432")
-				sessions[name]()
-				// b is configured as a is: in a's scope it cannot be told
-				// apart from it, in a new session's it can.
-				b := use("b", "172.17.0.3:5432")
-				want := containerkey.Withheld
-				if on {
-					want = containerkey.Keyed
-				}
-				if a != containerkey.Keyed || b != want {
-					t.Fatalf("around %s: a was %v and b %v, want b %v", name, a, b, want)
-				}
-			}
-			wantBinds, wantWatches := int32(0), int32(0)
+		isolateGlobalSyncMock(t)
+		cfg := config.New()
+		p := New(zap.NewNop(), fakeDestInfo{}, cfg)
+		p.bindContainerKeys(ctx)
+		sessions := map[string]func(){
+			"Record": func() {
+				_ = p.Record(ctx, make(chan *models.Mock, 16), models.OutgoingOptions{DisableMysqlAutoDetect: true})
+			},
+			// Mock can fail later, at its nsswitch setup: after the
+			// container keys' start, which is what is checked here.
+			"Mock": func() { _ = p.Mock(ctx, models.OutgoingOptions{}) },
+		}
+		use := func(connID, dst string) containerkey.State {
+			containerkey.Default.Name(nil, connID, dst)
+			_, st := containerkey.StateFromContext(containerkey.WithConn(ctx, containerkey.Default, connID))
+			containerkey.Default.Forget(connID)
+			return st
+		}
+		for _, name := range []string{"Record", "Mock"} {
+			containerkey.Default.Reset()
+			a := use("a", "172.17.0.2:5432")
+			sessions[name]()
+			// b is configured as a is: in a's scope it cannot be told
+			// apart from it, in a new session's it can.
+			b := use("b", "172.17.0.3:5432")
+			want := containerkey.Withheld
 			if on {
-				wantBinds, wantWatches = 1, 2
+				want = containerkey.Keyed
 			}
-			if got := idx.binds.Load(); got != wantBinds {
-				t.Fatalf("the agent bound the index %d times, want %d", got, wantBinds)
+			if a != containerkey.Keyed || b != want {
+				t.Fatalf("around %s: a was %v and b %v, want b %v", name, a, b, want)
 			}
-			if got := idx.watches.Load(); got != wantWatches {
-				t.Fatalf("Record and Mock watched the index %d times, want %d", got, wantWatches)
-			}
-		})
-	}
+		}
+		wantBinds, wantWatches := int32(0), int32(0)
+		if on {
+			wantBinds, wantWatches = 1, 2
+		}
+		if got := idx.binds.Load(); got != wantBinds {
+			t.Fatalf("the agent bound the index %d times, want %d", got, wantBinds)
+		}
+		if got := idx.watches.Load(); got != wantWatches {
+			t.Fatalf("Record and Mock watched the index %d times, want %d", got, wantWatches)
+		}
+	})
 }
 
 // A client that dialled an IP literal sends no SNI and checks the MITM leaf

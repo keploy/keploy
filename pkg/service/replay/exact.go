@@ -1157,15 +1157,13 @@ func (r *Replayer) noteMappingAlwaysUsed() {
 // under the proven switch each is ignored, said once per run, and never
 // weakens a verdict. The flip deletes them.
 
-// statefulMocksDisabled is test.disableStatefulMocks, ignored under the
-// switch: a test's own mocks answer once each in recorded order, and the
-// pool keeps its cursors.
-func (r *Replayer) statefulMocksDisabled() bool {
+// warnIgnoredDisableStatefulMocks warns once per run when test.disableStatefulMocks
+// is set: a test's own mocks answer once each in recorded order, and the pool keeps its cursors.
+func (r *Replayer) warnIgnoredDisableStatefulMocks() {
 	if !r.config.Test.DisableStatefulMocks {
-		return false
+		return
 	}
 	r.noteIgnored("disableStatefulMocks", "a test's own mocks answer once each, in recorded order")
-	return false
 }
 
 // warnIgnoredRemoveUnusedMocks warns once per run when test.removeUnusedMocks

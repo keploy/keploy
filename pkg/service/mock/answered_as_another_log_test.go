@@ -91,7 +91,7 @@ func TestACallAnsweredWithAnotherCallsRecordingIsLoggedByItsShape(t *testing.T) 
 		switch e.Message {
 		case "this replay did not prove the tests run with the dependencies off":
 			reason, _ = e.ContextMap()["reason"].(string)
-		case "an outgoing call was answered with the recording of another call, not its own: this replay is not counted as proven, and --strict fails it":
+		case "an outgoing call was answered with the recording of another call, not its own: this replay is not counted as proven":
 			nextSteps = append(nextSteps, e.ContextMap()["next_step"].(string))
 			for _, f := range e.Context {
 				if f.Key == "differs" {

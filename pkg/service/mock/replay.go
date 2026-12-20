@@ -107,7 +107,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 			At:             started.UTC().Truncate(time.Second),
 			Command:        m.userCommand.WholeUnredacted(),
 			OnMiss:         m.config.Mock.OnMiss,
-			Strict:         m.config.Mock.Strict,
+			Strict:         false,
 			ExitCode:       code,
 			RunnerExitCode: runner,
 			FailedBy:       failed,
@@ -262,6 +262,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	// test.disableAutoHeaderNoise; and test.mockNoiseDetection and
 	// test.mockNoiseStrict. keploy mock record's judging rounds are runs of
 	// this replay and take them the same way.
+	m.warnIgnoredDisableStatefulMocks()
 	if err := m.instrumentation.MockOutgoing(ctx, models.OutgoingOptions{
 		// A session of its own: what an agent kept from an earlier one
 		// recorded consumed is that session's.
@@ -280,7 +281,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		DisablePgTimeSliceCohort:  m.config.DisablePgTimeSliceCohort,
 		PassThroughPorts:          m.config.Record.PassThroughPorts,
 		PassThroughHosts:          m.config.Record.PassThroughHosts,
-		DisableStatefulMocks:      m.statefulMocksDisabled(),
+		DisableStatefulMocks:      false,
 		DisableMockCorrelation:    m.config.Test.DisableMockCorrelation,
 		NoiseConfig:               m.matchNoise(name).NoiseConfig,
 		DisableAutoHeaderNoise:    m.matchNoise(name).DisableAutoHeaderNoise,
@@ -566,10 +567,8 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		faults:      faultMocks(filtered, unfiltered),
 	}
 	counts := m.reportOutcome(ctx, loaded, detail, func() bool { return parent.Err() != nil })
-	missesKnown := counts.missed >= 0
 
-	// 11. Exit code: mirror the runner; with --strict also fail on a miss
-	//     that counts against a test.
+	// 11. Exit code: mirror the runner; exact serving fails on unanswered calls.
 	// The learn step's findings not kept means keploy did not complete the
 	// round, whatever the test command did: that is the exit, and the
 	// receipt's.
@@ -766,73 +765,12 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		utils.SayWhole(m.console, "mock set "+name+", what keploy could not capture", lost.LogText(), lost.Text())
 	}
 
-	// --strict means "fail unless every recorded call was matched". An
-	// unreadable miss list is not proof of that, so it fails too: a
-	// verification flag that passes when it could not verify is worse than no
-	// flag at all. Loud beats quietly green.
-	//
-	// And it is keploy's failure, not the suite's, so Replay returns it: a
-	// returned error is how a caller -- the enterprise run result, and the
-	// editor reading it -- tells keploy's own 1 from a test command's. Left as
-	// a bare exit 1, an unverifiable run read as a failing suite.
-	if m.config.Mock.Strict && !missesKnown && utils.ErrCode == 0 {
-		utils.ErrCode = 1
-		failedBy = FailedByStrict
-		keployFailure = errors.New("--strict could not verify this replay: the agent could not report every call no recorded mock answered")
-		m.logger.Error("replay failed under --strict: the agent could not report every call no recorded mock answered, so a clean run could not be proven",
-			zap.String("why", counts.missesUnread),
-			zap.String("next_step", "drop --strict to accept an unverified run, or remove the cause named in why and replay again"))
-	}
-	// Misses that WERE reported fail the run whatever else went unread.
-	// Only a miss that counts against a test (models.UnmatchedCall.
-	// CountsAgainstTest): not a DNS lookup's, which the proxy answers itself,
-	// nor one on a connection whose client sent nothing, which made no call (a
-	// MySQL client waiting at a port keploy could not tie to the recording, or
-	// a dependency's TCP health check). Each is still told, with its next
-	// step, above.
-	if m.config.Mock.Strict && counts.missedData > 0 && utils.ErrCode == 0 {
-		utils.ErrCode = 1
-		failedBy = FailedByStrict
-		m.logger.Error("replay failed under --strict: recorded dependency calls were missed",
-			zap.Int("missed", counts.missedData),
-			zap.String("next_step", "a dependency contract drifted; re-record the set (keploy mock record) or add the new calls with --on-miss record"))
-	}
-	// A call answered with another call's recording passed on an answer
-	// that is not its own: --strict, which fails unless every call was
-	// answered from the recording, fails on it as on a miss.
-	if m.config.Mock.Strict && len(counts.asAnother) > 0 && utils.ErrCode == 0 {
-		utils.ErrCode = 1
-		failedBy = FailedByStrict
-		m.logger.Error("replay failed under --strict: calls were answered with the recording of another call, not their own",
-			zap.Int("answered_as_another", len(counts.asAnother)),
-			zap.String("next_step", "follow each call's next step above: record a new input (keploy mock record), or mark as noise in keploy.yml what changes on every run, so each call is answered with its own recording"))
-	}
-
-	// A replay that served NONE of the recorded calls verified nothing: the test
-	// command never exercised the recording, so a green exit would be a false
-	// pass (gap H2). This is the failure --strict cannot catch -- --strict is
-	// about recorded calls that were MISSED, and a run that makes no matching
-	// call at all misses nothing -- so it is enforced on its own, regardless of
-	// --strict. It applies to the VERIFICATION policy only (--on-miss fail, the
-	// default): --on-miss passthrough deliberately lets calls reach the real
-	// service and never claims isolation, so a run that happened to match none
-	// of the recording is that user's accepted outcome, not a false pass; and
-	// --on-miss record consumes nothing while it extends the set. Also guarded
-	// so it fires only when there WERE mocks to verify (loaded > 0; an empty set
-	// is already warned loudly above, not failed here), the agent actually
-	// reported the count (consumed is 0, not -1 "unknown"), and nothing else has
-	// already failed the run (a crashed runner keeps its own, more useful
-	// reason). Like a reported miss, it is the suite's contract, not keploy's own
-	// failure, so it sets the exit code but is not returned as a keployFailure.
 	// Last, because it is the weakest evidence: a count of untracked
 	// processes that could not be read, from an agent that counts them (one
 	// that never does is "unknown" and passes, as before), proves neither a
-	// loss nor its absence. A reported miss or a run that verified nothing
-	// claims the failure first and keeps its name. Only --strict fails on it;
-	// without --strict it is said, and the receipt does not certify the run
-	// as isolated (below).
-	// Under the proven switch, a capture-loss count that could not be read
-	// is the same verdict as a lost PID-map count, said as what it is.
+	// loss nor its absence. It is said at WARN, and the receipt does not
+	// certify the run as isolated (below).
+	// A capture-loss count that could not be read is reported the same way.
 	// Each count that could not be read is also kept on the receipt as
 	// data (Receipt.ProcessTrackingUnread, CallCaptureUnread), whatever
 	// reason its isolation note keeps.
@@ -854,20 +792,8 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 			captureUnverified = models.CaptureLossesUnverified(pidCheck.unreadable)
 			unread, next = "captured every call the test command made", "check the agent logs for why its count could not be read"
 		}
-		if m.config.Mock.Strict && utils.ErrCode == 0 { // a failure already decided keeps its name
-			utils.ErrCode = 1
-			failedBy = FailedByStrict
-			keployFailure = errors.New("--strict could not verify this replay: " + captureUnverified)
-			m.logger.Error("replay failed under --strict: keploy could not read whether the agent "+unread+", so a clean run could not be proven",
-				zap.String("mock-set", name), zap.Error(pidCheck.unreadable),
-				zap.String("next_step", "drop --strict to accept an unverified run, or check the agent logs for why its count could not be read"))
-		} else {
-			if !m.config.Mock.Strict {
-				next += "; --strict fails such a run"
-			}
-			m.logger.Warn("this replay is not verified: keploy could not read whether the agent "+unread+", so a call may have reached the real dependency unmocked",
-				zap.String("mock-set", name), zap.Error(pidCheck.unreadable), zap.String("next_step", next))
-		}
+		m.logger.Warn("this replay is not verified: keploy could not read whether the agent "+unread+", so a call may have reached the real dependency unmocked",
+			zap.String("mock-set", name), zap.Error(pidCheck.unreadable), zap.String("next_step", next))
 	}
 	// The test command called what keploy cannot capture at all (decision
 	// 20: a Unix socket; only counted under the proven switch, where the
@@ -958,7 +884,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		At:              started.UTC().Truncate(time.Second),
 		Command:         m.userCommand.WholeUnredacted(),
 		OnMiss:          string(policy),
-		Strict:          m.config.Mock.Strict,
+		Strict:          false,
 		ExitCode:        utils.ErrCode,
 		RunnerExitCode:  runnerExit,
 		FailedBy:        failedBy,
@@ -1178,16 +1104,14 @@ func (m *mockService) persistCaptured(ctx context.Context, name string) error {
 	return notAdded
 }
 
-// statefulMocksDisabled is test.disableStatefulMocks, ignored under the proven
-// switch (design v14 §10, a U18 row): a test's own mocks answer once
-// each in recorded order, and the pool keeps its cursors. The flip deletes it.
-func (m *mockService) statefulMocksDisabled() bool {
+// warnIgnoredDisableStatefulMocks warns when test.disableStatefulMocks is set:
+// a test's own mocks answer once each in recorded order, and the pool keeps its cursors.
+func (m *mockService) warnIgnoredDisableStatefulMocks() {
 	if !m.config.Test.DisableStatefulMocks {
-		return false
+		return
 	}
 	m.logger.Warn("disableStatefulMocks is ignored: a test's own mocks answer once each, in recorded order",
 		zap.String("next_step", "remove it from the configuration"))
-	return false
 }
 
 // loadMocks reads the mock set's per-test and session pools over the widest

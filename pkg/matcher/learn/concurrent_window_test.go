@@ -645,22 +645,20 @@ func TestAServerTestsReadPastAnotherGoroutinesServeIsLearnedWhateverPartAPayload
 		{"another stamp of the minute", other(stamp(recRun.read.Add(-2*time.Second)), recRun.read.Add(40*time.Millisecond), true)},
 		{"the stamp whole, recorded after the call, not served before it", other(stamp(recRun.read), recRun.call.Add(5*time.Millisecond), false)},
 	} {
-		{
-			proven := true
-			t.Run(c.what+", proven "+strconv.FormatBool(proven), func(t *testing.T) {
-				raw := append(append([]Raw{}, lookUp...), c.x)
-				if ln := learn(recRun.read, serverStampWindow(early, fRun), raw); !foundAsAPart(ln) || ln.From.Mock != "mock-1" {
-					t.Fatalf("%s from %q held %q Read=%+v (%s); want the look-up's part to stay the value's place", ln.Kind, ln.From.Mock, ln.From.Held, ln.Read, ln.Why)
-				}
-				ln := learn(recRun.read, w, raw)
-				if ln.Kind != KindClockRead || ln.Read == nil || ln.Read.Since == models.SinceTestBegin {
-					t.Fatalf("its test's begin known: %s from %q held %q (%s); want a plain read of the clock", ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-				}
-				if ok, why := CheckClockRead(p, *ln.Read, str(live).Leaves[p], Span{From: fRun.prev, To: fRun.call, TestFrom: fRun.began}, true); !ok {
-					t.Fatalf("its test's begin known: learned as %s, which the replay's check refuses: %s", ln.Read, why)
-				}
-			})
-		}
+		proven := true
+		t.Run(c.what+", proven "+strconv.FormatBool(proven), func(t *testing.T) {
+			raw := append(append([]Raw{}, lookUp...), c.x)
+			if ln := learn(recRun.read, serverStampWindow(early, fRun), raw); !foundAsAPart(ln) || ln.From.Mock != "mock-1" {
+				t.Fatalf("%s from %q held %q Read=%+v (%s); want the look-up's part to stay the value's place", ln.Kind, ln.From.Mock, ln.From.Held, ln.Read, ln.Why)
+			}
+			ln := learn(recRun.read, w, raw)
+			if ln.Kind != KindClockRead || ln.Read == nil || ln.Read.Since == models.SinceTestBegin {
+				t.Fatalf("its test's begin known: %s from %q held %q (%s); want a plain read of the clock", ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+			}
+			if ok, why := CheckClockRead(p, *ln.Read, str(live).Leaves[p], Span{From: fRun.prev, To: fRun.call, TestFrom: fRun.began}, true); !ok {
+				t.Fatalf("its test's begin known: learned as %s, which the replay's check refuses: %s", ln.Read, why)
+			}
+		})
 	}
 }
 
@@ -736,98 +734,96 @@ func TestAServerTestsStampWordOfATextPastAnotherGoroutinesServeIsNoiseOfThatWord
 		{30 * time.Millisecond, 0},
 		{30 * time.Millisecond, 311_100 * time.Nanosecond},
 	}
-	{
-		proven := true
-		t.Run("encoded, proven "+strconv.FormatBool(proven), func(t *testing.T) {
-			for _, d := range layouts {
-				rec, f := recRun.read.Add(d.rec), fRun.read.Add(d.f)
-				// The stamp the text carries, sent whole by the application
-				// in a payload after the read (a SEND record's full round
-				// served, or had not served, before the call), with the
-				// start-up look-up or without it.
-				sent := func(served bool) Raw {
-					at := rec.Add(40 * time.Millisecond)
-					return RawOf(&models.Mock{Name: "mock-9", Kind: "Pulsar", Spec: models.MockSpec{
-						GenericRequests:  []models.Payload{{Origin: "client", Message: []models.OutputBinary{{Type: "json", Data: `{"commandType":"SEND","payload":{"type":"lead.created","at":"` + dotNetStamp(rec) + `"}}`}}}},
-						ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond),
-					}}, served)
-				}
-				// The stamp sent in a payload record's full round served
-				// whose adapter stated no view of what it gave, or one it
-				// served changed with a view keploy could not read, and an
-				// answer so served, of the call's own test or another
-				// test's: the encoded run is a changed word, yet one read as
-				// the text it decodes to, so no such payload may hold it, as
-				// the same text unencoded holds none: whether another
-				// goroutine's call was served before this one does not
-				// change the answer.
-				for _, rc := range []struct {
-					what string
-					raw  []Raw
-				}{
-					{"the look-up", lookUp},
-					{"no payload", nil},
-					{"the stamp sent, not served", []Raw{sent(false)}},
-					{"the stamp sent, served", []Raw{sent(true)}},
-					{"the look-up and the stamp sent, served", append(append([]Raw{}, lookUp...), sent(true))},
-					{"the stamp sent, served changed with a view keploy could not read", []Raw{sent(true).ServedChanged()}},
-					{"an answer served", []Raw{answerServed(rec, false)}},
-					{"an answer served changed with a view keploy could not read", []Raw{answerServed(rec, false).ServedChanged()}},
-					{"another test's answer served", []Raw{answerServed(rec, true)}},
-					{"another test's answer served changed with a view keploy could not read", []Raw{answerServed(rec, true).ServedChanged()}},
-				} {
-					for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
-						if ln := learnEncodedOf(clockedDrifts(), rec, f, w, rc.raw); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-							t.Errorf("encoded, read at %s and in record's full round at %s, %s, window %+v: %s from %q held %q (%s); want noise of the word", rec.Format("05.0000000"), f.Format("05.0000000"), rc.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-						}
+	proven := true
+	t.Run("encoded, proven "+strconv.FormatBool(proven), func(t *testing.T) {
+		for _, d := range layouts {
+			rec, f := recRun.read.Add(d.rec), fRun.read.Add(d.f)
+			// The stamp the text carries, sent whole by the application
+			// in a payload after the read (a SEND record's full round
+			// served, or had not served, before the call), with the
+			// start-up look-up or without it.
+			sent := func(served bool) Raw {
+				at := rec.Add(40 * time.Millisecond)
+				return RawOf(&models.Mock{Name: "mock-9", Kind: "Pulsar", Spec: models.MockSpec{
+					GenericRequests:  []models.Payload{{Origin: "client", Message: []models.OutputBinary{{Type: "json", Data: `{"commandType":"SEND","payload":{"type":"lead.created","at":"` + dotNetStamp(rec) + `"}}`}}}},
+					ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond),
+				}}, served)
+			}
+			// The stamp sent in a payload record's full round served
+			// whose adapter stated no view of what it gave, or one it
+			// served changed with a view keploy could not read, and an
+			// answer so served, of the call's own test or another
+			// test's: the encoded run is a changed word, yet one read as
+			// the text it decodes to, so no such payload may hold it, as
+			// the same text unencoded holds none: whether another
+			// goroutine's call was served before this one does not
+			// change the answer.
+			for _, rc := range []struct {
+				what string
+				raw  []Raw
+			}{
+				{"the look-up", lookUp},
+				{"no payload", nil},
+				{"the stamp sent, not served", []Raw{sent(false)}},
+				{"the stamp sent, served", []Raw{sent(true)}},
+				{"the look-up and the stamp sent, served", append(append([]Raw{}, lookUp...), sent(true))},
+				{"the stamp sent, served changed with a view keploy could not read", []Raw{sent(true).ServedChanged()}},
+				{"an answer served", []Raw{answerServed(rec, false)}},
+				{"an answer served changed with a view keploy could not read", []Raw{answerServed(rec, false).ServedChanged()}},
+				{"another test's answer served", []Raw{answerServed(rec, true)}},
+				{"another test's answer served changed with a view keploy could not read", []Raw{answerServed(rec, true).ServedChanged()}},
+			} {
+				for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
+					if ln := learnEncodedOf(clockedDrifts(), rec, f, w, rc.raw); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+						t.Errorf("encoded, read at %s and in record's full round at %s, %s, window %+v: %s from %q held %q (%s); want noise of the word", rec.Format("05.0000000"), f.Format("05.0000000"), rc.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
 					}
 				}
 			}
-			// Fail closed where no window of the value holds the read: made
-			// after its call (no read of the clock for it), made before the
-			// test began, its recording's begin unknown, the call's window
-			// alone, or a client test's call's window, which carries no
-			// test's begin and whose read made before another goroutine's
-			// serve is no read in it. Its digits are decoded as data, as on
-			// main: the look-up's part, or a refusal of the decoded text.
-			late := recRun
-			late.began = recRun.read.Add(50 * time.Millisecond) // after the read, before the other goroutine's serve
-			unknownRec := serverStampWindow(recRun, fRun)
-			unknownRec.Rec.TestFrom = time.Time{}
-			callOnly := &Window{Rec: Span{From: recRun.prev, To: recRun.call}, F: Span{From: fRun.prev, To: fRun.call}}
-			clientDrifts := func() *DriftCache {
-				dc := clockedDrifts()
-				dc.clientTests = true
-				return dc
+		}
+		// Fail closed where no window of the value holds the read: made
+		// after its call (no read of the clock for it), made before the
+		// test began, its recording's begin unknown, the call's window
+		// alone, or a client test's call's window, which carries no
+		// test's begin and whose read made before another goroutine's
+		// serve is no read in it. Its digits are decoded as data, as on
+		// main: the look-up's part, or a refusal of the decoded text.
+		late := recRun
+		late.began = recRun.read.Add(50 * time.Millisecond) // after the read, before the other goroutine's serve
+		unknownRec := serverStampWindow(recRun, fRun)
+		unknownRec.Rec.TestFrom = time.Time{}
+		callOnly := &Window{Rec: Span{From: recRun.prev, To: recRun.call}, F: Span{From: fRun.prev, To: fRun.call}}
+		clientDrifts := func() *DriftCache {
+			dc := clockedDrifts()
+			dc.clientTests = true
+			return dc
+		}
+		for _, c := range []struct {
+			what string
+			dc   func() *DriftCache
+			rec  time.Duration
+			w    *Window
+			part bool
+		}{
+			{"read after its call", clockedDrifts, 291_708_100 * time.Nanosecond, serverStampWindow(recRun, fRun), false},
+			{"read after its call, no serve between", clockedDrifts, 291_708_100 * time.Nanosecond, inSpan, false},
+			{"read before its test began", clockedDrifts, 0, serverStampWindow(late, fRun), true},
+			{"the recording's begin unknown", clockedDrifts, 0, unknownRec, true},
+			{"the call's window alone", clockedDrifts, 0, callOnly, true},
+			{"a client test's call's window", clientDrifts, 0, callOnly, true},
+		} {
+			rec := recRun.read.Add(c.rec)
+			ln := learnEncoded(c.dc(), rec, c.w, lookUp)
+			switch {
+			case c.part && (!foundAsAPart(ln) || ln.From.Mock != "mock-1"):
+				t.Errorf("%s, read at %s, the look-up: %s from %q held %q (%s); want the look-up's part to stay the value's place", c.what, rec.Format("05.0000000"), ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+			case !c.part && (ln.Kind != KindUnaccounted || ln.Why != encodedScriptWhy):
+				t.Errorf("%s, read at %s, the look-up: %s from %q (%s); want it refused as %q", c.what, rec.Format("05.0000000"), ln.Kind, ln.From.Mock, ln.Why, encodedScriptWhy)
 			}
-			for _, c := range []struct {
-				what string
-				dc   func() *DriftCache
-				rec  time.Duration
-				w    *Window
-				part bool
-			}{
-				{"read after its call", clockedDrifts, 291_708_100 * time.Nanosecond, serverStampWindow(recRun, fRun), false},
-				{"read after its call, no serve between", clockedDrifts, 291_708_100 * time.Nanosecond, inSpan, false},
-				{"read before its test began", clockedDrifts, 0, serverStampWindow(late, fRun), true},
-				{"the recording's begin unknown", clockedDrifts, 0, unknownRec, true},
-				{"the call's window alone", clockedDrifts, 0, callOnly, true},
-				{"a client test's call's window", clientDrifts, 0, callOnly, true},
-			} {
-				rec := recRun.read.Add(c.rec)
-				ln := learnEncoded(c.dc(), rec, c.w, lookUp)
-				switch {
-				case c.part && (!foundAsAPart(ln) || ln.From.Mock != "mock-1"):
-					t.Errorf("%s, read at %s, the look-up: %s from %q held %q (%s); want the look-up's part to stay the value's place", c.what, rec.Format("05.0000000"), ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-				case !c.part && (ln.Kind != KindUnaccounted || ln.Why != encodedScriptWhy):
-					t.Errorf("%s, read at %s, the look-up: %s from %q (%s); want it refused as %q", c.what, rec.Format("05.0000000"), ln.Kind, ln.From.Mock, ln.Why, encodedScriptWhy)
-				}
-				if ln := learnEncoded(c.dc(), rec, c.w, nil); ln.Kind != KindUnaccounted || ln.Why != encodedScriptWhy {
-					t.Errorf("%s, read at %s, no payload: %s (%s); want it refused as %q", c.what, rec.Format("05.0000000"), ln.Kind, ln.Why, encodedScriptWhy)
-				}
+			if ln := learnEncoded(c.dc(), rec, c.w, nil); ln.Kind != KindUnaccounted || ln.Why != encodedScriptWhy {
+				t.Errorf("%s, read at %s, no payload: %s (%s); want it refused as %q", c.what, rec.Format("05.0000000"), ln.Kind, ln.Why, encodedScriptWhy)
 			}
-		})
-	}
+		}
+	})
 	for _, c := range []struct {
 		what string
 		rec  time.Time
@@ -865,30 +861,28 @@ func TestAServerTestsStampWordOfATextPastAnotherGoroutinesServeIsNoiseOfThatWord
 	}
 	early := recRun
 	early.began = recRun.read.Add(50 * time.Millisecond) // after the read, before the other goroutine's serve
-	{
-		proven := true
-		for _, served := range []bool{true, false} {
-			for _, withLookUp := range []bool{false, true} {
-				raw := sent(served)
-				if withLookUp {
-					raw = append(append([]Raw{}, lookUp...), raw...)
-				}
-				name := fmt.Sprintf("sent in a payload, served %v, look-up %v, proven %v", served, withLookUp, proven)
-				t.Run(name, func(t *testing.T) {
-					for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
-						if ln := learn(recRun.read, w, raw); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-							t.Errorf("window %+v: %s from %q held %q (%s); want noise of the word", *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-						}
-					}
-					want := "mock-9"
-					if withLookUp {
-						want = "mock-1"
-					}
-					if ln := learn(recRun.read, serverStampWindow(early, fRun), raw); !foundAsAPart(ln) || ln.From.Mock != want {
-						t.Errorf("the recording's read made before its test began: %s from %q held %q (%s); want a part found in %s to stay the value's place", ln.Kind, ln.From.Mock, ln.From.Held, ln.Why, want)
-					}
-				})
+	proven = true
+	for _, served := range []bool{true, false} {
+		for _, withLookUp := range []bool{false, true} {
+			raw := sent(served)
+			if withLookUp {
+				raw = append(append([]Raw{}, lookUp...), raw...)
 			}
+			name := fmt.Sprintf("sent in a payload, served %v, look-up %v, proven %v", served, withLookUp, proven)
+			t.Run(name, func(t *testing.T) {
+				for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
+					if ln := learn(recRun.read, w, raw); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+						t.Errorf("window %+v: %s from %q held %q (%s); want noise of the word", *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+					}
+				}
+				want := "mock-9"
+				if withLookUp {
+					want = "mock-1"
+				}
+				if ln := learn(recRun.read, serverStampWindow(early, fRun), raw); !foundAsAPart(ln) || ln.From.Mock != want {
+					t.Errorf("the recording's read made before its test began: %s from %q held %q (%s); want a part found in %s to stay the value's place", ln.Kind, ln.From.Mock, ln.From.Held, ln.Why, want)
+				}
+			})
 		}
 	}
 	// Fail closed where the window from the test's begin does not hold the
@@ -1291,830 +1285,828 @@ func TestAnEncodedTextGetsThePlainTextsAnswerWhateverUnreadPayloadWasServedBefor
 		{30 * time.Millisecond, 0},
 		{30 * time.Millisecond, 311_100 * time.Nanosecond},
 	}
-	{
-		proven := true
-		t.Run("proven "+strconv.FormatBool(proven), func(t *testing.T) {
-			for _, sh := range shapes {
-				for _, d := range layouts {
-					rec, f := recRun.read.Add(d.rec), fRun.read.Add(d.f)
-					for _, pl := range payloads {
-						for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
-							if ln := learn(clockedDrifts(), sh.of, rec, f, "created", "created", w, pl.raw); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-								t.Errorf("%s, read at %s and in record's full round at %s, %s, window %+v: %s from %q held %q (%s); want noise of the word", sh.what, rec.Format("05.0000000"), f.Format("05.0000000"), pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-							}
-						}
-					}
-				}
-				// Fail closed: a data word of the text changed is refused
-				// as one such a payload may hold.
-				for _, pl := range unread {
+	proven := true
+	t.Run("proven "+strconv.FormatBool(proven), func(t *testing.T) {
+		for _, sh := range shapes {
+			for _, d := range layouts {
+				rec, f := recRun.read.Add(d.rec), fRun.read.Add(d.f)
+				for _, pl := range payloads {
 					for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
-						if ln := learn(clockedDrifts(), sh.of, recRun.read, fRun.read, "created", "deleted", w, pl.raw); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-							t.Errorf("%s, a data word changed, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", sh.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-						}
-					}
-				}
-				// Fail closed where no window of the call holds the read, and
-				// for an expiry thirty minutes after it: refused.
-				early := recRun
-				early.began = recRun.read.Add(50 * time.Millisecond)
-				unknown := serverStampWindow(recRun, fRun)
-				unknown.Rec.TestFrom = time.Time{}
-				callOnly := &Window{Rec: Span{From: recRun.prev, To: recRun.call}, F: Span{From: fRun.prev, To: fRun.call}}
-				clientDrifts := func() *DriftCache {
-					dc := clockedDrifts()
-					dc.clientTests = true
-					return dc
-				}
-				for _, c := range []struct {
-					what string
-					dc   func() *DriftCache
-					rec  time.Time
-					w    *Window
-				}{
-					{"read before its test began", clockedDrifts, recRun.read, serverStampWindow(early, fRun)},
-					{"the recording's begin unknown", clockedDrifts, recRun.read, unknown},
-					{"the call's window alone", clockedDrifts, recRun.read, callOnly},
-					{"a client test's call's window", clientDrifts, recRun.read, callOnly},
-					{"an expiry thirty minutes after the read", clockedDrifts, recRun.read.Add(30 * time.Minute), serverStampWindow(recRun, fRun)},
-				} {
-					for _, pl := range unread {
-						f := fRun.read
-						if c.rec.After(recRun.read) {
-							f = f.Add(30 * time.Minute)
-						}
-						if ln := learn(c.dc(), sh.of, c.rec, f, "created", "created", c.w, pl.raw); ln.Kind != KindUnaccounted {
-							t.Errorf("%s, %s, %s: %s from %q held %q (%s); want it refused", sh.what, c.what, pl.what, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+						if ln := learn(clockedDrifts(), sh.of, rec, f, "created", "created", w, pl.raw); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+							t.Errorf("%s, read at %s and in record's full round at %s, %s, window %+v: %s from %q held %q (%s); want noise of the word", sh.what, rec.Format("05.0000000"), f.Format("05.0000000"), pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
 						}
 					}
 				}
 			}
-			// Words the recording held, gone from F's text, are no word F
-			// gave: noise, plain and encoded alike. (Nine bytes, so each
-			// level's run is padded alike on both sides: a run padded on one
-			// side only is read joined with the word after it as wrapped
-			// base64, a limit of its own.)
-			for _, sh := range shapes {
-				for _, pl := range unread {
-					for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
-						if ln := learn(clockedDrifts(), sh.of, recRun.read, fRun.read, "now then created", "created", w, pl.raw); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-							t.Errorf("%s, a recorded word gone, %s, window %+v: %s from %q held %q (%s); want noise of the word", sh.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-						}
-					}
-				}
-			}
-			// Fail closed: a view of what F served that holds F's encoded
-			// run whole refuses it, as a view refuses any word it holds,
-			// of the call's own test or another test's.
-			liveEnc := shapes[1].of(fRun.read, "created")
-			run := strings.Fields(liveEnc)[1]
-			seen := func() Raw { return RawOf(answerMock(recRun.read, `{"type":"lead.seen","count":3}`), false) }
-			holding := func() Raw { return RawOf(answerMock(recRun.read, `{"type":"lead.seen","note":"`+run+`"}`), false) }
-			for _, v := range []struct {
-				what string
-				x    Raw
-			}{
-				{"served changed, one of two views holds the run", RawOf(answerMock(recRun.read, `{"type":"lead.seen","count":3}`), true).ServedChanged(seen(), holding())},
-				{"another test's, served changed, one of two views holds the run", RawOf(answerMock(recRun.read, `{"type":"lead.seen","count":3}`), true).ServedChanged(seen(), holding()).OfAnotherTest()},
-				{"another test's, served with a view that holds the run", RawOf(answerMock(recRun.read, `{"type":"lead.seen","count":3}`), true).ServedLive(holding()).OfAnotherTest()},
-			} {
+			// Fail closed: a data word of the text changed is refused
+			// as one such a payload may hold.
+			for _, pl := range unread {
 				for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
-					if ln := learn(clockedDrifts(), shapes[1].of, recRun.read, fRun.read, "created", "created", w, []Raw{v.x}); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "mock-11") || !strings.Contains(ln.Why, "record's full round gave it") {
-						t.Errorf("encoded, %s, window %+v: %s from %q (%s); want it refused as a word F's view of mock-11 holds", v.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+					if ln := learn(clockedDrifts(), sh.of, recRun.read, fRun.read, "created", "deleted", w, pl.raw); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+						t.Errorf("%s, a data word changed, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", sh.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
 					}
 				}
 			}
-			// The run's padding percent-escaped and its '/' not (a query
-			// escaped by a library that keeps '/'): a word of the run stands
-			// in the value as written, glued to no escape, and is read as
-			// the run's, so the text is noise, as the plain text is.
-			escapePadding := strings.NewReplacer(" ", "%20", "=", "%3D").Replace
-			padded := func(v time.Time) string { return "tok " + enc(text(v, "created.")) + " ok" }
-			if e := escapePadding(padded(fRun.read)); !strings.Contains(e, "%3D") || !strings.Contains(e, "/") {
-				t.Fatalf("%q holds no escaped padding beside an unescaped '/', so this row tells nothing", e)
+			// Fail closed where no window of the call holds the read, and
+			// for an expiry thirty minutes after it: refused.
+			early := recRun
+			early.began = recRun.read.Add(50 * time.Millisecond)
+			unknown := serverStampWindow(recRun, fRun)
+			unknown.Rec.TestFrom = time.Time{}
+			callOnly := &Window{Rec: Span{From: recRun.prev, To: recRun.call}, F: Span{From: fRun.prev, To: fRun.call}}
+			clientDrifts := func() *DriftCache {
+				dc := clockedDrifts()
+				dc.clientTests = true
+				return dc
 			}
-			// Fail closed: a word of record's full round's run that stands
-			// outside the runs too ("eHk" of "YWI/eHk/", the run of
-			// "ab?xy?", its text the recording's but for a word it lost) is
-			// searched as any word of the value, and refused there, as the
-			// plain word is; so is one that stands in a longer run that
-			// holds the decoded run whole and does not decode
-			// ("YWI/eHk/x"); and so is one of a value with no capital
-			// letter, which has no case-folded form ("enk" of "eng/enk/",
-			// the run of "zx?zy?").
-			outside := func(rec bool) string {
-				if rec {
-					return "tok " + enc("ab?cd? xy") + " ok zzz"
-				}
-				return "tok " + enc("ab?xy?") + " ok eHk"
-			}
-			inLonger := func(rec bool) string {
-				if rec {
-					return "tok " + enc("ab?xy?") + " ok ref:YWI/zzz/x"
-				}
-				return "tok " + enc("ab?xy?") + " ok ref:YWI/eHk/x"
-			}
-			lower := func(rec bool) string {
-				if rec {
-					return "tok " + enc("zx{zx{zy") + " ok zzz"
-				}
-				return "tok " + enc("zx?zy?") + " ok enk"
-			}
-			// A second copy of a decoded run, which the reader does not
-			// decode again ("YWI/eHk/" twice, the second once "YWI/Y2Q/"),
-			// and a run the run's case-folding spells that does not decode
-			// ("ywi/ehk/"): searched where they stand, and refused.
-			second := func(rec bool) string {
-				if rec {
-					return "tok " + enc("ab?xy?") + " ok ref:" + enc("ab?cd?")
-				}
-				return "tok " + enc("ab?xy?") + " ok ref:" + enc("ab?xy?")
-			}
-			folded := func(rec bool) string {
-				if rec {
-					return "tok " + enc("ab?xy?") + " ok ywi/zzz/"
-				}
-				return "tok " + enc("ab?xy?") + " ok ywi/ehk/"
-			}
-			// A decoded run's words that stand, at the place it stands in
-			// the text it decodes from, in the value itself inside a longer
-			// run that does not decode ("YWI/eHk/x"): searched there.
-			deepPlace := func(rec bool) string {
-				if rec {
-					return "YWI/zzz/x " + enc("YWI/eHk/ text")
-				}
-				return "YWI/eHk/x " + enc("YWI/eHk/ text")
-			}
-			// A word after a run of hex after "0x" is no word of that run.
-			afterHex := func(rec bool) string {
-				if rec {
-					return "tok 0x" + hex.EncodeToString([]byte("ab?xy? text")) + " zzz"
-				}
-				return "tok 0x" + hex.EncodeToString([]byte("ab?xy? text")) + " eHk"
-			}
-			if !strings.Contains(outside(false), "/eHk/") || !strings.Contains(inLonger(false), "tok YWI/eHk/ ok") || lower(false) != strings.ToLower(lower(false)) || lower(true) != strings.ToLower(lower(true)) || !strings.Contains(lower(false), "eng/enk/") {
-				t.Fatalf("%q, %q, %q: the runs are not as this row reads them, so it tells nothing", outside(false), inLonger(false), lower(false))
-			}
-			// Each with escapes on both sides, on one side only (the
-			// recorded value's or record's full round's), or none: the raw
-			// form of a value with escapes is read apart, and the decoded
-			// form of the side with none is still read for the words outside
-			// the runs. An escape only record's full round's value holds is
-			// a change of its own, glued to a run's word too, as in a plain
-			// text: refused.
-			same := func(v string) string { return v }
-			escapeOne := func(v string) string { return strings.Replace(v, " ", "%20", 1) }
-			escapeBoth := func(v string) string { return strings.ReplaceAll(v, " ", "%20") }
-			for _, esc := range []struct {
-				what           string
-				rec, live      func(string) string
-				padRec, padLiv func(string) string
-				oneSide        bool
-				liveOnly       bool
+			for _, c := range []struct {
+				what string
+				dc   func() *DriftCache
+				rec  time.Time
+				w    *Window
 			}{
-				{"", same, same, escapePadding, escapePadding, false, false},
-				{", both escaped", escapeBoth, escapeBoth, escapePadding, escapePadding, false, false},
-				{", the recorded value's escaped", escapeOne, same, escapePadding, same, true, false},
-				{", record's full round's escaped", same, escapeOne, same, escapePadding, true, true},
+				{"read before its test began", clockedDrifts, recRun.read, serverStampWindow(early, fRun)},
+				{"the recording's begin unknown", clockedDrifts, recRun.read, unknown},
+				{"the call's window alone", clockedDrifts, recRun.read, callOnly},
+				{"a client test's call's window", clientDrifts, recRun.read, callOnly},
+				{"an expiry thirty minutes after the read", clockedDrifts, recRun.read.Add(30 * time.Minute), serverStampWindow(recRun, fRun)},
 			} {
 				for _, pl := range unread {
-					for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
-						leaf := func(v string) Shape {
-							return Shape{Leaves: map[string]Leaf{p: {Path: p, Noise: p, Type: String, Value: v}}}
+					f := fRun.read
+					if c.rec.After(recRun.read) {
+						f = f.Add(30 * time.Minute)
+					}
+					if ln := learn(c.dc(), sh.of, c.rec, f, "created", "created", c.w, pl.raw); ln.Kind != KindUnaccounted {
+						t.Errorf("%s, %s, %s: %s from %q held %q (%s); want it refused", sh.what, c.what, pl.what, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+					}
+				}
+			}
+		}
+		// Words the recording held, gone from F's text, are no word F
+		// gave: noise, plain and encoded alike. (Nine bytes, so each
+		// level's run is padded alike on both sides: a run padded on one
+		// side only is read joined with the word after it as wrapped
+		// base64, a limit of its own.)
+		for _, sh := range shapes {
+			for _, pl := range unread {
+				for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
+					if ln := learn(clockedDrifts(), sh.of, recRun.read, fRun.read, "now then created", "created", w, pl.raw); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+						t.Errorf("%s, a recorded word gone, %s, window %+v: %s from %q held %q (%s); want noise of the word", sh.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+					}
+				}
+			}
+		}
+		// Fail closed: a view of what F served that holds F's encoded
+		// run whole refuses it, as a view refuses any word it holds,
+		// of the call's own test or another test's.
+		liveEnc := shapes[1].of(fRun.read, "created")
+		run := strings.Fields(liveEnc)[1]
+		seen := func() Raw { return RawOf(answerMock(recRun.read, `{"type":"lead.seen","count":3}`), false) }
+		holding := func() Raw { return RawOf(answerMock(recRun.read, `{"type":"lead.seen","note":"`+run+`"}`), false) }
+		for _, v := range []struct {
+			what string
+			x    Raw
+		}{
+			{"served changed, one of two views holds the run", RawOf(answerMock(recRun.read, `{"type":"lead.seen","count":3}`), true).ServedChanged(seen(), holding())},
+			{"another test's, served changed, one of two views holds the run", RawOf(answerMock(recRun.read, `{"type":"lead.seen","count":3}`), true).ServedChanged(seen(), holding()).OfAnotherTest()},
+			{"another test's, served with a view that holds the run", RawOf(answerMock(recRun.read, `{"type":"lead.seen","count":3}`), true).ServedLive(holding()).OfAnotherTest()},
+		} {
+			for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
+				if ln := learn(clockedDrifts(), shapes[1].of, recRun.read, fRun.read, "created", "created", w, []Raw{v.x}); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "mock-11") || !strings.Contains(ln.Why, "record's full round gave it") {
+					t.Errorf("encoded, %s, window %+v: %s from %q (%s); want it refused as a word F's view of mock-11 holds", v.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+				}
+			}
+		}
+		// The run's padding percent-escaped and its '/' not (a query
+		// escaped by a library that keeps '/'): a word of the run stands
+		// in the value as written, glued to no escape, and is read as
+		// the run's, so the text is noise, as the plain text is.
+		escapePadding := strings.NewReplacer(" ", "%20", "=", "%3D").Replace
+		padded := func(v time.Time) string { return "tok " + enc(text(v, "created.")) + " ok" }
+		if e := escapePadding(padded(fRun.read)); !strings.Contains(e, "%3D") || !strings.Contains(e, "/") {
+			t.Fatalf("%q holds no escaped padding beside an unescaped '/', so this row tells nothing", e)
+		}
+		// Fail closed: a word of record's full round's run that stands
+		// outside the runs too ("eHk" of "YWI/eHk/", the run of
+		// "ab?xy?", its text the recording's but for a word it lost) is
+		// searched as any word of the value, and refused there, as the
+		// plain word is; so is one that stands in a longer run that
+		// holds the decoded run whole and does not decode
+		// ("YWI/eHk/x"); and so is one of a value with no capital
+		// letter, which has no case-folded form ("enk" of "eng/enk/",
+		// the run of "zx?zy?").
+		outside := func(rec bool) string {
+			if rec {
+				return "tok " + enc("ab?cd? xy") + " ok zzz"
+			}
+			return "tok " + enc("ab?xy?") + " ok eHk"
+		}
+		inLonger := func(rec bool) string {
+			if rec {
+				return "tok " + enc("ab?xy?") + " ok ref:YWI/zzz/x"
+			}
+			return "tok " + enc("ab?xy?") + " ok ref:YWI/eHk/x"
+		}
+		lower := func(rec bool) string {
+			if rec {
+				return "tok " + enc("zx{zx{zy") + " ok zzz"
+			}
+			return "tok " + enc("zx?zy?") + " ok enk"
+		}
+		// A second copy of a decoded run, which the reader does not
+		// decode again ("YWI/eHk/" twice, the second once "YWI/Y2Q/"),
+		// and a run the run's case-folding spells that does not decode
+		// ("ywi/ehk/"): searched where they stand, and refused.
+		second := func(rec bool) string {
+			if rec {
+				return "tok " + enc("ab?xy?") + " ok ref:" + enc("ab?cd?")
+			}
+			return "tok " + enc("ab?xy?") + " ok ref:" + enc("ab?xy?")
+		}
+		folded := func(rec bool) string {
+			if rec {
+				return "tok " + enc("ab?xy?") + " ok ywi/zzz/"
+			}
+			return "tok " + enc("ab?xy?") + " ok ywi/ehk/"
+		}
+		// A decoded run's words that stand, at the place it stands in
+		// the text it decodes from, in the value itself inside a longer
+		// run that does not decode ("YWI/eHk/x"): searched there.
+		deepPlace := func(rec bool) string {
+			if rec {
+				return "YWI/zzz/x " + enc("YWI/eHk/ text")
+			}
+			return "YWI/eHk/x " + enc("YWI/eHk/ text")
+		}
+		// A word after a run of hex after "0x" is no word of that run.
+		afterHex := func(rec bool) string {
+			if rec {
+				return "tok 0x" + hex.EncodeToString([]byte("ab?xy? text")) + " zzz"
+			}
+			return "tok 0x" + hex.EncodeToString([]byte("ab?xy? text")) + " eHk"
+		}
+		if !strings.Contains(outside(false), "/eHk/") || !strings.Contains(inLonger(false), "tok YWI/eHk/ ok") || lower(false) != strings.ToLower(lower(false)) || lower(true) != strings.ToLower(lower(true)) || !strings.Contains(lower(false), "eng/enk/") {
+			t.Fatalf("%q, %q, %q: the runs are not as this row reads them, so it tells nothing", outside(false), inLonger(false), lower(false))
+		}
+		// Each with escapes on both sides, on one side only (the
+		// recorded value's or record's full round's), or none: the raw
+		// form of a value with escapes is read apart, and the decoded
+		// form of the side with none is still read for the words outside
+		// the runs. An escape only record's full round's value holds is
+		// a change of its own, glued to a run's word too, as in a plain
+		// text: refused.
+		same := func(v string) string { return v }
+		escapeOne := func(v string) string { return strings.Replace(v, " ", "%20", 1) }
+		escapeBoth := func(v string) string { return strings.ReplaceAll(v, " ", "%20") }
+		for _, esc := range []struct {
+			what           string
+			rec, live      func(string) string
+			padRec, padLiv func(string) string
+			oneSide        bool
+			liveOnly       bool
+		}{
+			{"", same, same, escapePadding, escapePadding, false, false},
+			{", both escaped", escapeBoth, escapeBoth, escapePadding, escapePadding, false, false},
+			{", the recorded value's escaped", escapeOne, same, escapePadding, same, true, false},
+			{", record's full round's escaped", same, escapeOne, same, escapePadding, true, true},
+		} {
+			for _, pl := range unread {
+				for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
+					leaf := func(v string) Shape {
+						return Shape{Leaves: map[string]Leaf{p: {Path: p, Noise: p, Type: String, Value: v}}}
+					}
+					learnOf := func(rec, live string) Learned {
+						return ClassifyIn(clockedDrifts(), []string{p}, leaf(live), leaf(rec), recRun.call, nil, pl.raw, nil, w)[0]
+					}
+					// Escapes on one side only that leave a word of their
+					// own (the padding's "%3D" and the spaces' "%20" on
+					// record's full round's side, or "ok" where the
+					// recorded side's "%20ok" glued it) change the value,
+					// as an escape a plain text gained does
+					// ("created%2E"): refused.
+					if ln := learnOf(esc.padRec(padded(recRun.read)), esc.padLiv(padded(fRun.read))); esc.oneSide && (ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11")) {
+						t.Errorf("encoded, its padding escaped%s, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", esc.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+					} else if !esc.oneSide && (ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "") {
+						t.Errorf("encoded, its padding escaped%s, %s, window %+v: %s from %q held %q (%s); want noise of the word", esc.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+					}
+					if esc.what == "" {
+						if ln := learnOf(text(recRun.read, "created."), text(fRun.read, "created%2E")); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+							t.Errorf("plain, an escape gained, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
 						}
-						learnOf := func(rec, live string) Learned {
-							return ClassifyIn(clockedDrifts(), []string{p}, leaf(live), leaf(rec), recRun.call, nil, pl.raw, nil, w)[0]
+						// An escape inside the run alone (its padding's
+						// '=' or its '/', the spaces around it raw):
+						// written so on both sides it is the run's
+						// spelling, noise; gained by record's full
+						// round's value, the plain text's answer for
+						// that escape gained ("x=y" to "x%3Dy"): refused
+						// where it leaves a word of its own ("3Dy"), and
+						// noise for a JSON "\/", which leaves none. Lost
+						// by it, record's full round's run is written as
+						// itself, every word of it the run's, which F
+						// reads as its text: noise, as a run respelled
+						// in its padding is (a plain text's word after an
+						// escape it lost, "y" of "x%3Dy", is a word of
+						// the value, not of a run).
+						for _, in := range []struct {
+							what, from, to string
+							refused        bool
+						}{{"its padding", "=", "%3D", true}, {"its '/'", "/", "%2F", true}, {"its '/' JSON-escaped", "/", `\/`, false}} {
+							escIn := func(v string) string { return strings.ReplaceAll(v, in.from, in.to) }
+							gained := learnOf(text(recRun.read, "x"+in.from+"y"), text(fRun.read, "x"+in.to+"y"))
+							if refused := gained.Kind == KindUnaccounted && strings.Contains(gained.Why, "may stand in mock-11"); refused != in.refused {
+								t.Errorf("plain, %s gained, %s, window %+v: %s (%s); want it refused %v", in.what, pl.what, *w, gained.Kind, gained.Why, in.refused)
+							}
+							if e := escIn(padded(fRun.read)); !strings.Contains(e, in.to) || strings.Contains(e, "%20") || !strings.Contains(e, " ") {
+								t.Fatalf("%q holds no %s escaped beside raw spaces, so this row tells nothing", e, in.what)
+							}
+							if ln := learnOf(escIn(padded(recRun.read)), escIn(padded(fRun.read))); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+								t.Errorf("encoded, %s escaped on both sides, %s, window %+v: %s from %q held %q (%s); want noise of the word", in.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+							}
+							if ln := learnOf(padded(recRun.read), escIn(padded(fRun.read))); ln.Kind != gained.Kind || ln.Kind == KindUnaccounted && !strings.Contains(ln.Why, "may stand in mock-11") {
+								t.Errorf("encoded, %s escaped by record's full round's value only, %s, window %+v: %s from %q (%s); want the plain text's answer for that escape gained, %s", in.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why, gained.Kind)
+							}
+							if ln := learnOf(escIn(padded(recRun.read)), padded(fRun.read)); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+								t.Errorf("encoded, %s escaped by the recorded value only, %s, window %+v: %s from %q held %q (%s); want noise of the word", in.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+							}
 						}
-						// Escapes on one side only that leave a word of their
-						// own (the padding's "%3D" and the spaces' "%20" on
-						// record's full round's side, or "ok" where the
-						// recorded side's "%20ok" glued it) change the value,
-						// as an escape a plain text gained does
-						// ("created%2E"): refused.
-						if ln := learnOf(esc.padRec(padded(recRun.read)), esc.padLiv(padded(fRun.read))); esc.oneSide && (ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11")) {
-							t.Errorf("encoded, its padding escaped%s, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", esc.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-						} else if !esc.oneSide && (ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "") {
-							t.Errorf("encoded, its padding escaped%s, %s, window %+v: %s from %q held %q (%s); want noise of the word", esc.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+						// Both sides escape one of the run's two '/' but
+						// not the same one ("?" before the word puts a
+						// second '/' in the run): a change of its own,
+						// refused, as "a/b%2Fc" to "a%2Fb/c" is.
+						twoSlashes := func(v time.Time, nth int) string {
+							e := enc(text(v, "? created"))
+							if strings.Count(e, "/") != 2 {
+								t.Fatalf("%q holds no two '/', so this row tells nothing", e)
+							}
+							i := strings.Index(e, "/")
+							if nth == 2 {
+								i += 1 + strings.Index(e[i+1:], "/")
+							}
+							return "tok " + e[:i] + "%2F" + e[i+1:] + " ok"
 						}
-						if esc.what == "" {
-							if ln := learnOf(text(recRun.read, "created."), text(fRun.read, "created%2E")); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-								t.Errorf("plain, an escape gained, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+						if ln := learnOf(twoSlashes(recRun.read, 1), twoSlashes(fRun.read, 2)); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+							t.Errorf("encoded, another of its '/' escaped, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+						}
+						if ln := learnOf(text(recRun.read, "a/b%2Fc"), text(fRun.read, "a%2Fb/c")); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+							t.Errorf("plain, another '/' escaped, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+						}
+						// An escape gained at the end of a run, right
+						// before the next run ("Lg=%3D<run>"), glues its
+						// remnant to the next run's first word: it is
+						// the first run's, which changed its escapes,
+						// not the next run's: refused.
+						adjacent := func(v time.Time, last string) string {
+							return "tok " + strings.TrimSuffix(enc(text(v, "created.")), "=") + last + enc("lead "+dotNetStamp(v)+" created") + " ok"
+						}
+						if ln := learnOf(adjacent(recRun.read, "="), adjacent(fRun.read, "%3D")); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+							t.Errorf("encoded, an escape gained at the end of a run right before another, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+						}
+						// A run pairs by rank only where the text before
+						// it, from the run before it, is the recorded
+						// one's: record's full round's value that dropped
+						// the recorded value's first run ("a <R0> ") has
+						// its '/' escaped where the recorded run of its
+						// rank, R1, holds it raw. That R0 escapes its
+						// '/' the same way says nothing: refused, as
+						// the same value is without R0.
+						slashOnly := func(e string) string { return strings.ReplaceAll(e, "/", "%2F") }
+						r0 := slashOnly(strings.TrimRight(enc(text(recRun.read.Add(-time.Second), "x")), "="))
+						r1, l1 := enc(text(recRun.read, "created")), slashOnly(enc(text(fRun.read, "created")))
+						if !strings.Contains(r0, "%2F") || !strings.Contains(l1, "%2F") || !strings.Contains(r1, "/") {
+							t.Fatalf("%q, %q or %q holds no '/', so this row tells nothing", r0, r1, l1)
+						}
+						for _, rec := range []string{"a " + r0 + " b " + r1 + " ok", "b " + r1 + " ok"} {
+							if ln := learnOf(rec, "b "+l1+" ok"); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+								t.Errorf("encoded, its '/' escaped by record's full round's value only, recorded %q, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", rec[:2], pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
 							}
-							// An escape inside the run alone (its padding's
-							// '=' or its '/', the spaces around it raw):
-							// written so on both sides it is the run's
-							// spelling, noise; gained by record's full
-							// round's value, the plain text's answer for
-							// that escape gained ("x=y" to "x%3Dy"): refused
-							// where it leaves a word of its own ("3Dy"), and
-							// noise for a JSON "\/", which leaves none. Lost
-							// by it, record's full round's run is written as
-							// itself, every word of it the run's, which F
-							// reads as its text: noise, as a run respelled
-							// in its padding is (a plain text's word after an
-							// escape it lost, "y" of "x%3Dy", is a word of
-							// the value, not of a run).
-							for _, in := range []struct {
-								what, from, to string
-								refused        bool
-							}{{"its padding", "=", "%3D", true}, {"its '/'", "/", "%2F", true}, {"its '/' JSON-escaped", "/", `\/`, false}} {
-								escIn := func(v string) string { return strings.ReplaceAll(v, in.from, in.to) }
-								gained := learnOf(text(recRun.read, "x"+in.from+"y"), text(fRun.read, "x"+in.to+"y"))
-								if refused := gained.Kind == KindUnaccounted && strings.Contains(gained.Why, "may stand in mock-11"); refused != in.refused {
-									t.Errorf("plain, %s gained, %s, window %+v: %s (%s); want it refused %v", in.what, pl.what, *w, gained.Kind, gained.Why, in.refused)
-								}
-								if e := escIn(padded(fRun.read)); !strings.Contains(e, in.to) || strings.Contains(e, "%20") || !strings.Contains(e, " ") {
-									t.Fatalf("%q holds no %s escaped beside raw spaces, so this row tells nothing", e, in.what)
-								}
-								if ln := learnOf(escIn(padded(recRun.read)), escIn(padded(fRun.read))); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-									t.Errorf("encoded, %s escaped on both sides, %s, window %+v: %s from %q held %q (%s); want noise of the word", in.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-								}
-								if ln := learnOf(padded(recRun.read), escIn(padded(fRun.read))); ln.Kind != gained.Kind || ln.Kind == KindUnaccounted && !strings.Contains(ln.Why, "may stand in mock-11") {
-									t.Errorf("encoded, %s escaped by record's full round's value only, %s, window %+v: %s from %q (%s); want the plain text's answer for that escape gained, %s", in.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why, gained.Kind)
-								}
-								if ln := learnOf(escIn(padded(recRun.read)), padded(fRun.read)); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-									t.Errorf("encoded, %s escaped by the recorded value only, %s, window %+v: %s from %q held %q (%s); want noise of the word", in.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-								}
+						}
+						// Each byte is compared by the one spelling all
+						// its copies share, so a run whose length moved
+						// its padding and its '?' (Go's stamp trims a
+						// trailing 0: 41 bytes, one '=' and no '/',
+						// recorded; 40, "==" and a '/', live) is
+						// escaped the same way: noise, as its text is
+						// plain. A byte only one side holds ('/') is
+						// written so where the recorded run escapes
+						// another the same way ("%3D"); where it
+						// escapes none, nothing says how it would write
+						// it: refused (fail closed).
+						goText := func(v time.Time, tail string) string {
+							return enc("lead " + v.UTC().Format(time.RFC3339Nano) + " ok? yes" + tail)
+						}
+						queryEsc := strings.NewReplacer("/", "%2F", "=", "%3D", "+", "%2B").Replace
+						recE, liveE := goText(recRun.read, ""), goText(fRun.read.Truncate(time.Microsecond), "")
+						if strings.ContainsAny(recE, "/+") || strings.Count(recE, "=") != 1 || !strings.Contains(liveE, "/") || !strings.HasSuffix(liveE, "==") || strings.Contains(liveE, "+") {
+							t.Fatalf("%q and %q are not one '=' and no '/' against a '/' and \"==\", so this row tells nothing", recE, liveE)
+						}
+						if ln := learnOf("tok "+queryEsc(recE)+" ok", "tok "+queryEsc(liveE)+" ok"); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+							t.Errorf("encoded, escaped the same way, its length moving a '/' and its padding, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+						}
+						if ln := learnOf("tok "+recE+" ok", "tok "+liveE+" ok"); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+							t.Errorf("encoded raw, its length moving a '/' and its padding, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+						}
+						recBare := goText(recRun.read, "!")
+						if strings.ContainsAny(recBare, "/+=") {
+							t.Fatalf("%q holds a byte an escape writes, so this row tells nothing", recBare)
+						}
+						if ln := learnOf("tok "+queryEsc(recBare)+" ok", "tok "+queryEsc(goText(fRun.read.Truncate(time.Microsecond), "!"))+" ok"); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+							t.Errorf("encoded, escaped by record's full round's value only where the recorded run escapes nothing, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+						}
+						// Another kind of escape for the byte only one
+						// side holds ('/' escaped twice, "%252F", beside
+						// the recorded run's "%3D"): refused.
+						twice := strings.ReplaceAll(queryEsc(liveE), "%2F", "%252F")
+						if ln := learnOf("tok "+queryEsc(recE)+" ok", "tok "+twice+" ok"); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+							t.Errorf("encoded, a byte only record's full round's run holds escaped twice, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+						}
+						// A clock read in the text before the run
+						// ("ts <stamp> tok <run>") does not unpair it:
+						// the run escaped the same way on both sides
+						// is noise, wherever the clock moved before it.
+						stamped := func(v time.Time) string {
+							return "ts " + strings.ReplaceAll(dotNetStamp(v), ":", "%3A") + " tok " + escapePadding(slashOnly(enc(text(v, "created.")))) + " ok"
+						}
+						if s := stamped(fRun.read); !strings.Contains(s, "%2F") || !strings.Contains(s, "%3D") || strings.Contains(s, "%20") {
+							t.Fatalf("%q holds no escaped '/' or padding, so this row tells nothing", s)
+						}
+						if ln := learnOf(stamped(recRun.read), stamped(fRun.read)); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+							t.Errorf("encoded after a clock read, escaped the same way, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+						}
+						// The stated limit: where the recorded text holds
+						// a stamp outside the test's span there (two
+						// days stale, its fraction 0000000Z, which
+						// decodes to no text), it is no clock read on
+						// the recorded side, so the run after it pairs
+						// with none and its escapes' words are the
+						// value's own: refused, red, where the same
+						// text with a plain run is noise.
+						staleAt := recRun.read.Add(-48 * time.Hour).Truncate(time.Second)
+						if _, ok := decodeText(strings.TrimPrefix(dotNetStamp(staleAt), dotNetStamp(staleAt)[:20])); ok || !strings.HasSuffix(dotNetStamp(staleAt), ".0000000Z") {
+							t.Fatalf("%q's fraction decodes to text, so this row tells nothing", dotNetStamp(staleAt))
+						}
+						staleBefore := func(ts string, run string) string {
+							return "ts " + strings.ReplaceAll(ts, ":", "%3A") + " tok " + run + " ok"
+						}
+						if ln := learnOf(staleBefore(dotNetStamp(staleAt), escapePadding(slashOnly(enc(text(recRun.read, "created."))))), stamped(fRun.read)); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+							t.Errorf("encoded after a stamp the recording holds stale, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+						}
+						if ln := learnOf(staleBefore(dotNetStamp(staleAt), text(recRun.read, "created.")), staleBefore(dotNetStamp(fRun.read), text(fRun.read, "created."))); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+							t.Errorf("plain after a stamp the recording holds stale, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+						}
+						// An escape record's full round's value lost is
+						// no word of its own, while the others are
+						// written as recorded: the recorded run's '/'
+						// and '=' escaped, the live run's '/' only:
+						// noise, as when it lost them all.
+						partLost := strings.NewReplacer("/", "%2F").Replace
+						if pe := padded(fRun.read); strings.Count(pe, "=") == 0 || !strings.Contains(pe, "/") {
+							t.Fatalf("%q holds no '=' and '/', so this row tells nothing", pe)
+						}
+						if ln := learnOf(strings.ReplaceAll(partLost(padded(recRun.read)), "=", "%3D"), partLost(padded(fRun.read))); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+							t.Errorf("encoded, record's full round's value lost one of two escapes, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+						}
+						// An escape gained in the run where the recorded
+						// run escapes another byte the same way ('/'
+						// written "%2F" beside a "%3D" both sides write):
+						// the recorded run holds that '/' raw, so it is
+						// the plain text's escape gained ("x/y" to
+						// "x%2Fy"): refused.
+						if ln := learnOf(escapePadding(padded(recRun.read)), escapePadding(slashOnly(padded(fRun.read)))); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+							t.Errorf("encoded, its padding escaped on both sides and its '/' by record's full round's value only, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+						}
+						// The escape that ends a run right before the
+						// next ("Lg=%3D<run>"), written so on both sides:
+						// the word its remnant glues to the next run
+						// ("3DbGVh...") is the runs', so the text is
+						// noise, as it is with that '=' raw. So it is
+						// where record's full round's value lost the
+						// other escape of that run's padding ("=%3D"
+						// against the recorded "%3D%3D"), whatever was
+						// served before the call, as the plain text
+						// is: a lost escape leaves no word, and the
+						// glued word is the recorded one. Where it
+						// gained that escape ("%3D%3D" against "=%3D"),
+						// the escape leaves a word of its own ("3D"):
+						// refused.
+						if ln := learnOf(adjacent(recRun.read, "%3D"), adjacent(fRun.read, "%3D")); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+							t.Errorf("encoded, an escape ending a run right before another, written so on both sides, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+						}
+						respelled := func(v time.Time, last string) string {
+							return strings.Replace(adjacent(v, "%3D"), "=%3D", last, 1)
+						}
+						if r, l := respelled(recRun.read, "%3D%3D"), respelled(fRun.read, "=%3D"); !strings.Contains(r, "%3D%3D") || !strings.Contains(l, "=%3D") || strings.Contains(r, "=%3D") {
+							t.Fatalf("%q and %q do not end the first run in \"%%3D%%3D\" and \"=%%3D\", so this row tells nothing", r, l)
+						}
+						plainAdjacent := func(v time.Time) string {
+							return "tok " + text(v, "created.") + " lead " + dotNetStamp(v) + " created ok"
+						}
+						for _, py := range []struct {
+							what string
+							raw  []Raw
+						}{payloads[0], payloads[1], pl} {
+							learnIn := func(rec, live string) Learned {
+								return ClassifyIn(clockedDrifts(), []string{p}, leaf(live), leaf(rec), recRun.call, nil, py.raw, nil, w)[0]
 							}
-							// Both sides escape one of the run's two '/' but
-							// not the same one ("?" before the word puts a
-							// second '/' in the run): a change of its own,
-							// refused, as "a/b%2Fc" to "a%2Fb/c" is.
-							twoSlashes := func(v time.Time, nth int) string {
-								e := enc(text(v, "? created"))
-								if strings.Count(e, "/") != 2 {
-									t.Fatalf("%q holds no two '/', so this row tells nothing", e)
-								}
-								i := strings.Index(e, "/")
-								if nth == 2 {
-									i += 1 + strings.Index(e[i+1:], "/")
-								}
-								return "tok " + e[:i] + "%2F" + e[i+1:] + " ok"
-							}
-							if ln := learnOf(twoSlashes(recRun.read, 1), twoSlashes(fRun.read, 2)); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-								t.Errorf("encoded, another of its '/' escaped, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-							}
-							if ln := learnOf(text(recRun.read, "a/b%2Fc"), text(fRun.read, "a%2Fb/c")); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-								t.Errorf("plain, another '/' escaped, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-							}
-							// An escape gained at the end of a run, right
-							// before the next run ("Lg=%3D<run>"), glues its
-							// remnant to the next run's first word: it is
-							// the first run's, which changed its escapes,
-							// not the next run's: refused.
-							adjacent := func(v time.Time, last string) string {
-								return "tok " + strings.TrimSuffix(enc(text(v, "created.")), "=") + last + enc("lead "+dotNetStamp(v)+" created") + " ok"
-							}
-							if ln := learnOf(adjacent(recRun.read, "="), adjacent(fRun.read, "%3D")); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-								t.Errorf("encoded, an escape gained at the end of a run right before another, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-							}
-							// A run pairs by rank only where the text before
-							// it, from the run before it, is the recorded
-							// one's: record's full round's value that dropped
-							// the recorded value's first run ("a <R0> ") has
-							// its '/' escaped where the recorded run of its
-							// rank, R1, holds it raw. That R0 escapes its
-							// '/' the same way says nothing: refused, as
-							// the same value is without R0.
-							slashOnly := func(e string) string { return strings.ReplaceAll(e, "/", "%2F") }
-							r0 := slashOnly(strings.TrimRight(enc(text(recRun.read.Add(-time.Second), "x")), "="))
-							r1, l1 := enc(text(recRun.read, "created")), slashOnly(enc(text(fRun.read, "created")))
-							if !strings.Contains(r0, "%2F") || !strings.Contains(l1, "%2F") || !strings.Contains(r1, "/") {
-								t.Fatalf("%q, %q or %q holds no '/', so this row tells nothing", r0, r1, l1)
-							}
-							for _, rec := range []string{"a " + r0 + " b " + r1 + " ok", "b " + r1 + " ok"} {
-								if ln := learnOf(rec, "b "+l1+" ok"); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-									t.Errorf("encoded, its '/' escaped by record's full round's value only, recorded %q, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", rec[:2], pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-								}
-							}
-							// Each byte is compared by the one spelling all
-							// its copies share, so a run whose length moved
-							// its padding and its '?' (Go's stamp trims a
-							// trailing 0: 41 bytes, one '=' and no '/',
-							// recorded; 40, "==" and a '/', live) is
-							// escaped the same way: noise, as its text is
-							// plain. A byte only one side holds ('/') is
-							// written so where the recorded run escapes
-							// another the same way ("%3D"); where it
-							// escapes none, nothing says how it would write
-							// it: refused (fail closed).
-							goText := func(v time.Time, tail string) string {
-								return enc("lead " + v.UTC().Format(time.RFC3339Nano) + " ok? yes" + tail)
-							}
-							queryEsc := strings.NewReplacer("/", "%2F", "=", "%3D", "+", "%2B").Replace
-							recE, liveE := goText(recRun.read, ""), goText(fRun.read.Truncate(time.Microsecond), "")
-							if strings.ContainsAny(recE, "/+") || strings.Count(recE, "=") != 1 || !strings.Contains(liveE, "/") || !strings.HasSuffix(liveE, "==") || strings.Contains(liveE, "+") {
-								t.Fatalf("%q and %q are not one '=' and no '/' against a '/' and \"==\", so this row tells nothing", recE, liveE)
-							}
-							if ln := learnOf("tok "+queryEsc(recE)+" ok", "tok "+queryEsc(liveE)+" ok"); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-								t.Errorf("encoded, escaped the same way, its length moving a '/' and its padding, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-							}
-							if ln := learnOf("tok "+recE+" ok", "tok "+liveE+" ok"); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-								t.Errorf("encoded raw, its length moving a '/' and its padding, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-							}
-							recBare := goText(recRun.read, "!")
-							if strings.ContainsAny(recBare, "/+=") {
-								t.Fatalf("%q holds a byte an escape writes, so this row tells nothing", recBare)
-							}
-							if ln := learnOf("tok "+queryEsc(recBare)+" ok", "tok "+queryEsc(goText(fRun.read.Truncate(time.Microsecond), "!"))+" ok"); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-								t.Errorf("encoded, escaped by record's full round's value only where the recorded run escapes nothing, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-							}
-							// Another kind of escape for the byte only one
-							// side holds ('/' escaped twice, "%252F", beside
-							// the recorded run's "%3D"): refused.
-							twice := strings.ReplaceAll(queryEsc(liveE), "%2F", "%252F")
-							if ln := learnOf("tok "+queryEsc(recE)+" ok", "tok "+twice+" ok"); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-								t.Errorf("encoded, a byte only record's full round's run holds escaped twice, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-							}
-							// A clock read in the text before the run
-							// ("ts <stamp> tok <run>") does not unpair it:
-							// the run escaped the same way on both sides
-							// is noise, wherever the clock moved before it.
-							stamped := func(v time.Time) string {
-								return "ts " + strings.ReplaceAll(dotNetStamp(v), ":", "%3A") + " tok " + escapePadding(slashOnly(enc(text(v, "created.")))) + " ok"
-							}
-							if s := stamped(fRun.read); !strings.Contains(s, "%2F") || !strings.Contains(s, "%3D") || strings.Contains(s, "%20") {
-								t.Fatalf("%q holds no escaped '/' or padding, so this row tells nothing", s)
-							}
-							if ln := learnOf(stamped(recRun.read), stamped(fRun.read)); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-								t.Errorf("encoded after a clock read, escaped the same way, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-							}
-							// The stated limit: where the recorded text holds
-							// a stamp outside the test's span there (two
-							// days stale, its fraction 0000000Z, which
-							// decodes to no text), it is no clock read on
-							// the recorded side, so the run after it pairs
-							// with none and its escapes' words are the
-							// value's own: refused, red, where the same
-							// text with a plain run is noise.
-							staleAt := recRun.read.Add(-48 * time.Hour).Truncate(time.Second)
-							if _, ok := decodeText(strings.TrimPrefix(dotNetStamp(staleAt), dotNetStamp(staleAt)[:20])); ok || !strings.HasSuffix(dotNetStamp(staleAt), ".0000000Z") {
-								t.Fatalf("%q's fraction decodes to text, so this row tells nothing", dotNetStamp(staleAt))
-							}
-							staleBefore := func(ts string, run string) string {
-								return "ts " + strings.ReplaceAll(ts, ":", "%3A") + " tok " + run + " ok"
-							}
-							if ln := learnOf(staleBefore(dotNetStamp(staleAt), escapePadding(slashOnly(enc(text(recRun.read, "created."))))), stamped(fRun.read)); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-								t.Errorf("encoded after a stamp the recording holds stale, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-							}
-							if ln := learnOf(staleBefore(dotNetStamp(staleAt), text(recRun.read, "created.")), staleBefore(dotNetStamp(fRun.read), text(fRun.read, "created."))); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-								t.Errorf("plain after a stamp the recording holds stale, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-							}
-							// An escape record's full round's value lost is
-							// no word of its own, while the others are
-							// written as recorded: the recorded run's '/'
-							// and '=' escaped, the live run's '/' only:
-							// noise, as when it lost them all.
-							partLost := strings.NewReplacer("/", "%2F").Replace
-							if pe := padded(fRun.read); strings.Count(pe, "=") == 0 || !strings.Contains(pe, "/") {
-								t.Fatalf("%q holds no '=' and '/', so this row tells nothing", pe)
-							}
-							if ln := learnOf(strings.ReplaceAll(partLost(padded(recRun.read)), "=", "%3D"), partLost(padded(fRun.read))); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-								t.Errorf("encoded, record's full round's value lost one of two escapes, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-							}
-							// An escape gained in the run where the recorded
-							// run escapes another byte the same way ('/'
-							// written "%2F" beside a "%3D" both sides write):
-							// the recorded run holds that '/' raw, so it is
-							// the plain text's escape gained ("x/y" to
-							// "x%2Fy"): refused.
-							if ln := learnOf(escapePadding(padded(recRun.read)), escapePadding(slashOnly(padded(fRun.read)))); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-								t.Errorf("encoded, its padding escaped on both sides and its '/' by record's full round's value only, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-							}
-							// The escape that ends a run right before the
-							// next ("Lg=%3D<run>"), written so on both sides:
-							// the word its remnant glues to the next run
-							// ("3DbGVh...") is the runs', so the text is
-							// noise, as it is with that '=' raw. So it is
-							// where record's full round's value lost the
-							// other escape of that run's padding ("=%3D"
-							// against the recorded "%3D%3D"), whatever was
-							// served before the call, as the plain text
-							// is: a lost escape leaves no word, and the
-							// glued word is the recorded one. Where it
-							// gained that escape ("%3D%3D" against "=%3D"),
-							// the escape leaves a word of its own ("3D"):
-							// refused.
-							if ln := learnOf(adjacent(recRun.read, "%3D"), adjacent(fRun.read, "%3D")); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-								t.Errorf("encoded, an escape ending a run right before another, written so on both sides, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-							}
-							respelled := func(v time.Time, last string) string {
-								return strings.Replace(adjacent(v, "%3D"), "=%3D", last, 1)
-							}
-							if r, l := respelled(recRun.read, "%3D%3D"), respelled(fRun.read, "=%3D"); !strings.Contains(r, "%3D%3D") || !strings.Contains(l, "=%3D") || strings.Contains(r, "=%3D") {
-								t.Fatalf("%q and %q do not end the first run in \"%%3D%%3D\" and \"=%%3D\", so this row tells nothing", r, l)
-							}
-							plainAdjacent := func(v time.Time) string {
-								return "tok " + text(v, "created.") + " lead " + dotNetStamp(v) + " created ok"
-							}
-							for _, py := range []struct {
-								what string
-								raw  []Raw
-							}{payloads[0], payloads[1], pl} {
-								learnIn := func(rec, live string) Learned {
-									return ClassifyIn(clockedDrifts(), []string{p}, leaf(live), leaf(rec), recRun.call, nil, py.raw, nil, w)[0]
-								}
-								for _, c := range []struct{ what, rec, live string }{
-									{"encoded, an escape ending a run right before another, the other escape of that run's padding lost", respelled(recRun.read, "%3D%3D"), respelled(fRun.read, "=%3D")},
-									{"plain, the two runs' text", plainAdjacent(recRun.read), plainAdjacent(fRun.read)},
-								} {
-									if ln := learnIn(c.rec, c.live); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-										t.Errorf("%s, %s, window %+v: %s from %q held %q (%s); want noise of the word", c.what, py.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-									}
-								}
-							}
-							if ln := learnOf(respelled(recRun.read, "=%3D"), respelled(fRun.read, "%3D%3D")); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-								t.Errorf("encoded, an escape ending a run right before another, the other escape of that run's padding gained, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-							}
-							// An escape of a run's padding that record's full
-							// round's value gained ("%3D%3D" or "=%3D"
-							// against "==", "%3D%3D" against "=%3D") or
-							// respelled ("%3D" against "%3d") leaves a word
-							// of its own ("3D") where it stands, side
-							// by side with the next run or apart from it,
-							// whether or not another run that kept its
-							// escapes spells the same word ("%3D" ending a
-							// run after it): refused. Each escape is decided
-							// where it stands, not by its remnant's spelling.
-							g0 := func(v time.Time) string { return strings.TrimSuffix(enc(text(v, "created.")), "==") }
-							g1 := func(v time.Time) string { return strings.TrimSuffix(enc(text(v, "updated.")), "==") }
-							g2 := func(v time.Time) string { return strings.TrimSuffix(enc("lead "+dotNetStamp(v)+" created"), "=") }
-							for _, v := range []time.Time{recRun.read, fRun.read} {
-								if !strings.HasSuffix(enc(text(v, "created.")), "==") || !strings.HasSuffix(enc(text(v, "updated.")), "==") || strings.HasSuffix(enc("lead "+dotNetStamp(v)+" created"), "==") || !strings.HasSuffix(enc("lead "+dotNetStamp(v)+" created"), "=") {
-									t.Fatalf("the runs at %v are not padded as this row reads them, so it tells nothing", v)
-								}
-							}
-							two := func(between string) func(v time.Time, a, _, l string) string {
-								return func(v time.Time, a, _, l string) string { return "tok " + g0(v) + a + between + g2(v) + l + " ok" }
-							}
-							three := func(between string) func(v time.Time, a, b, l string) string {
-								return func(v time.Time, a, b, l string) string {
-									return "tok " + g0(v) + a + between + g1(v) + b + between + g2(v) + l + " ok"
-								}
-							}
-							for _, c := range []struct {
-								what      string
-								of        func(v time.Time, a, b, l string) string
-								rec, live [3]string
-							}{
-								{"two runs side by side, the next one's padding raw", two(""), [3]string{"=%3D", "", "="}, [3]string{"%3D%3D", "", "="}},
-								{"two runs side by side, the next one's padding escaped alike", two(""), [3]string{"=%3D", "", "%3D"}, [3]string{"%3D%3D", "", "%3D"}},
-								{"two runs with \"%20\" between, the next one's padding escaped alike", two("%20"), [3]string{"=%3D", "", "%3D"}, [3]string{"%3D%3D", "", "%3D"}},
-								{"two runs with a space between, the next one's padding escaped alike", two(" "), [3]string{"=%3D", "", "%3D"}, [3]string{"%3D%3D", "", "%3D"}},
-								{"two runs with a space between, the next one's padding raw", two(" "), [3]string{"=%3D", "", "="}, [3]string{"%3D%3D", "", "="}},
-								{"three runs side by side, the middle one's gained, the first one's alike", three(""), [3]string{"=%3D", "=%3D", "="}, [3]string{"=%3D", "%3D%3D", "="}},
-								{"three runs with \"%20\" between, the middle one's gained, the first one's alike", three("%20"), [3]string{"=%3D", "=%3D", "="}, [3]string{"=%3D", "%3D%3D", "="}},
-								{"three runs with \"%20\" between, the middle one's gained, the first one's raw", three("%20"), [3]string{"==", "=%3D", "="}, [3]string{"==", "%3D%3D", "="}},
-								{"both its '=' gained, a run after words escaping its padding alike", two(" ok "), [3]string{"==", "", "%3D"}, [3]string{"%3D%3D", "", "%3D"}},
-								{"both its '=' gained, a run after words with its padding raw", two(" ok "), [3]string{"==", "", "="}, [3]string{"%3D%3D", "", "="}},
-								{"its last '=' gained, a run after words escaping its padding alike", two(" ok "), [3]string{"==", "", "%3D"}, [3]string{"=%3D", "", "%3D"}},
-								{"its first '=' gained, a run after words escaping its padding alike", two(" ok "), [3]string{"=%3D", "", "%3D"}, [3]string{"%3D%3D", "", "%3D"}},
-								{"its last '=' respelled, a run after words escaping its padding alike", two(" ok "), [3]string{"=%3d", "", "%3D"}, [3]string{"=%3D", "", "%3D"}},
-								{"both its '=' respelled, a run after words escaping its padding alike", two(" ok "), [3]string{"%3d%3d", "", "%3D"}, [3]string{"%3D%3D", "", "%3D"}},
+							for _, c := range []struct{ what, rec, live string }{
+								{"encoded, an escape ending a run right before another, the other escape of that run's padding lost", respelled(recRun.read, "%3D%3D"), respelled(fRun.read, "=%3D")},
+								{"plain, the two runs' text", plainAdjacent(recRun.read), plainAdjacent(fRun.read)},
 							} {
-								rec, live := c.of(recRun.read, c.rec[0], c.rec[1], c.rec[2]), c.of(fRun.read, c.live[0], c.live[1], c.live[2])
-								if ln := learnOf(rec, live); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-									t.Errorf("encoded, a padding escape gained, %s, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", c.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-								}
-							}
-							// Three runs side by side, each join its padding:
-							// an escape written alike on both sides, or one
-							// that record's full round's value lost, leaves
-							// no word of its own: noise, as the plain text
-							// is. One it gained is refused, except where
-							// another run lost one, so the same word stands
-							// on both sides: noise, as the plain text is.
-							for _, c := range []struct {
-								what                     string
-								rec0, live0, rec1, live1 string
-								noise                    bool
-							}{
-								{"all alike", "=%3D", "=%3D", "=%3D", "=%3D", true},
-								{"the first raw, the second escape-ended alike", "==", "==", "=%3D", "=%3D", true},
-								{"the first escape-ended alike, the second raw", "=%3D", "=%3D", "==", "==", true},
-								{"the first one's escape lost, the second alike", "%3D%3D", "=%3D", "=%3D", "=%3D", true},
-								{"the first alike, the second one's escape lost", "=%3D", "=%3D", "%3D%3D", "=%3D", true},
-								{"the first raw, the second one's escape lost", "==", "==", "%3D%3D", "=%3D", true},
-								{"all both escaped", "%3D%3D", "%3D%3D", "%3D%3D", "%3D%3D", true},
-								{"the first one's escapes lost, the second one's first gained, so no word changed", "%3D%3D", "==", "=%3D", "%3D%3D", true},
-								{"the first alike, the second one's escape gained", "=%3D", "=%3D", "==", "=%3D", false},
-								{"the first one's escape gained, the second alike", "==", "=%3D", "=%3D", "=%3D", false},
-							} {
-								of := three("")
-								ln := learnOf(of(recRun.read, c.rec0, c.rec1, "="), of(fRun.read, c.live0, c.live1, "="))
-								if c.noise && (ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "") {
-									t.Errorf("encoded, three runs side by side, %s, %s, window %+v: %s from %q held %q (%s); want noise of the word", c.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-								} else if !c.noise && (ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11")) {
-									t.Errorf("encoded, three runs side by side, %s, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", c.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-								}
-							}
-							// An escape inside a run is decided where it
-							// stands too: one record's full round's value
-							// gained ("%2F" or "\u002F" for the '/' of
-							// "b2s/IGE+Yi") leaves the word it glues to the
-							// run's next bytes ("2FIGE"), refused even where
-							// another run that kept that escape spells the
-							// same word, beside it or after words. Written
-							// alike on both sides it is noise, as the plain
-							// text is, and so is a gained "\/", which leaves
-							// no word.
-							mid := func(v time.Time, word, slash string) string {
-								return strings.ReplaceAll(enc("ok? a>b lead "+dotNetStamp(v)+" "+word), "/", slash)
-							}
-							for _, v := range []time.Time{recRun.read, fRun.read} {
-								if !strings.HasPrefix(mid(v, "created.", "/"), "b2s/IGE+") || !strings.HasPrefix(mid(v, "updated.", "/"), "b2s/IGE+") {
-									t.Fatalf("the runs at %v do not start \"b2s/IGE+\", so this row tells nothing", v)
-								}
-							}
-							for _, sp := range []string{"%2F", `\u002F`} {
-								for _, c := range []struct {
-									what                     string
-									between                  string
-									rec0, live0, rec1, live1 string
-									noise                    bool
-								}{
-									{"gained in the second run, the first beside it kept it", " ", sp, sp, "/", sp, false},
-									{"gained in the second run, the first after words kept it", " ok ", sp, sp, "/", sp, false},
-									{"gained in the first run, the second kept it", " ", "/", sp, sp, sp, false},
-									{"gained in the one run of two", " ", "/", "/", "/", sp, false},
-									{"written alike in both runs", " ", sp, sp, sp, sp, true},
-									{"written alike in one run of two", " ok ", sp, sp, "/", "/", true},
-									{`a "\/" gained beside a run that kept it`, " ", sp, sp, "/", `\/`, true},
-								} {
-									of := func(v time.Time, a, b string) string {
-										return "tok " + mid(v, "created.", a) + c.between + mid(v, "updated.", b) + " ok"
-									}
-									ln := learnOf(of(recRun.read, c.rec0, c.rec1), of(fRun.read, c.live0, c.live1))
-									if c.noise && (ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "") {
-										t.Errorf("encoded, an escape inside a run %q, %s, %s, window %+v: %s from %q held %q (%s); want noise of the word", sp, c.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-									} else if !c.noise && (ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11")) {
-										t.Errorf("encoded, an escape inside a run %q, %s, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", sp, c.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-									}
-								}
-							}
-							// The stated limit, so too inside a run: a run
-							// after text that changed in more than clock
-							// reads (a ':' made ';') pairs with none, so no
-							// recorded run of its rank tells how it writes
-							// its escapes, and the word its "%2F" leaves is
-							// the value's own even where the run before it,
-							// which kept that escape, spells the same word:
-							// refused, red, where the plain text is noise.
-							// With nothing changed before it, it is noise.
-							slashRun := func(v time.Time, word string) string {
-								return strings.ReplaceAll(enc("ok? lead "+dotNetStamp(v)+" abc>d "+word), "/", "%2F")
-							}
-							for _, v := range []time.Time{recRun.read, fRun.read} {
-								if r := slashRun(v, "created."); !strings.HasPrefix(r, "b2s%2FIGxlYWQg") || strings.Count(r, "%2F") != 1 || !strings.HasPrefix(slashRun(v, "updated."), r[:strings.IndexByte(r, '+')+1]) {
-									t.Fatalf("the runs at %v do not share the word their \"%%2F\" leaves, so this row tells nothing: %q", v, r)
-								}
-							}
-							for _, before := range [][2]string{{":", ";"}, {":", ":"}} {
-								of := func(v time.Time, sep string) string {
-									return "tok " + slashRun(v, "created.") + sep + slashRun(v, "updated.") + " ok"
-								}
-								if ln := learnOf(of(recRun.read, before[0]), of(fRun.read, before[1])); before[0] != before[1] && (ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11")) {
-									t.Errorf("encoded, an escape inside a run after %q made %q, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", before[0], before[1], pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-								} else if before[0] == before[1] && (ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "") {
-									t.Errorf("encoded, an escape inside a run after %q, %s, window %+v: %s from %q held %q (%s); want noise of the word", before[0], pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-								}
-								plainOf := func(v time.Time, sep string) string {
-									return "tok ok? lead " + dotNetStamp(v) + " abc>d created." + sep + "ok? lead " + dotNetStamp(v) + " abc>d updated. ok"
-								}
-								if ln := learnOf(plainOf(recRun.read, before[0]), plainOf(fRun.read, before[1])); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-									t.Errorf("plain, the runs' text after %q made %q, %s, window %+v: %s from %q held %q (%s); want noise of the word", before[0], before[1], pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-								}
-							}
-							// So too in a run of the URL-safe alphabet whose
-							// encoder escapes its '_' ("%5F") and not its
-							// '-': the word the first "%5F" leaves runs on
-							// past the '-' in the reading that keeps '-' and
-							// '_' inside a word ("5FIGE-YiBs..." up to the
-							// next "%5F", the read's digits in it), and
-							// stops at the '-' in the others ("5FIGE", the
-							// same on both sides). That longer word, which
-							// the run before it spells too, is searched
-							// where the escape stands: refused after a ':'
-							// made ';', noise with the ':' kept.
-							urlRun := func(v time.Time, word string) string {
-								return strings.ReplaceAll(base64.URLEncoding.EncodeToString([]byte("ok? a>b lead "+dotNetStamp(v)+" ab? "+word)), "_", "%5F")
-							}
-							for _, v := range []time.Time{recRun.read, fRun.read} {
-								r := urlRun(v, "created.")
-								end := strings.LastIndex(r, "%5F")
-								if !strings.HasPrefix(r, "b2s%5FIGE-") || strings.Count(r, "%5F") != 2 || strings.Count(r, "-") != 1 || strings.ContainsAny(r, "=+/") || !strings.HasPrefix(urlRun(v, "updated."), r[:end+3]) {
-									t.Fatalf("the URL-safe runs at %v do not share a word that runs past their '-', so this row tells nothing: %q", v, r)
-								}
-							}
-							if a, b := urlRun(recRun.read, "created."), urlRun(fRun.read, "created."); a[:strings.LastIndex(a, "%5F")] == b[:strings.LastIndex(b, "%5F")] {
-								t.Fatalf("the word past the '-' holds none of the read's digits, the same on both sides, so this row tells nothing: %q", a)
-							}
-							for _, before := range [][2]string{{":", ";"}, {":", ":"}} {
-								of := func(v time.Time, sep string) string {
-									return "tok " + urlRun(v, "created.") + sep + urlRun(v, "updated.") + " ok"
-								}
-								if ln := learnOf(of(recRun.read, before[0]), of(fRun.read, before[1])); before[0] != before[1] && (ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11")) {
-									t.Errorf("encoded in the URL-safe alphabet, its '_' escaped, after %q made %q, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", before[0], before[1], pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-								} else if before[0] == before[1] && (ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "") {
-									t.Errorf("encoded in the URL-safe alphabet, its '_' escaped, after %q, %s, window %+v: %s from %q held %q (%s); want noise of the word", before[0], pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-								}
-								plainOf := func(v time.Time, sep string) string {
-									return "tok ok? a>b lead " + dotNetStamp(v) + " ab? created." + sep + "ok? a>b lead " + dotNetStamp(v) + " ab? updated. ok"
-								}
-								if ln := learnOf(plainOf(recRun.read, before[0]), plainOf(fRun.read, before[1])); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-									t.Errorf("plain, the URL-safe runs' text after %q made %q, %s, window %+v: %s from %q held %q (%s); want noise of the word", before[0], before[1], pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-								}
-							}
-							plainMid := func(v time.Time) string {
-								return "tok ok? a>b lead " + dotNetStamp(v) + " created. ok? a>b lead " + dotNetStamp(v) + " updated. ok"
-							}
-							if ln := learnOf(plainMid(recRun.read), plainMid(fRun.read)); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-								t.Errorf("plain, the two runs' text with a '/' inside, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-							}
-							// The stated limit: a run after text that changed
-							// in more than clock reads (a ':' made ';', a
-							// space gained before the escape before it)
-							// pairs with none, so the word that escape
-							// glues to it is the value's own: refused,
-							// red, where the plain text laid out the same
-							// way is noise. With nothing changed before it,
-							// the run is noise.
-							oneRun := func(v time.Time) string { return enc("lead " + dotNetStamp(v) + " created") }
-							plainRun := func(v time.Time) string {
-								return strings.ReplaceAll("lead "+dotNetStamp(v)+" created", " ", "%20")
-							}
-							for _, before := range [][2]string{{":", ";"}, {"", " "}, {":", ":"}} {
-								rec, live := "tok"+before[0]+"%20", "tok"+before[1]+"%20"
-								if ln := learnOf(rec+oneRun(recRun.read)+"%20ok", live+oneRun(fRun.read)+"%20ok"); before[0] != before[1] && (ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11")) {
-									t.Errorf("encoded, %q before the escape before it made %q, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", before[0], before[1], pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-								} else if before[0] == before[1] && (ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "") {
-									t.Errorf("encoded, %q before the escape before it, %s, window %+v: %s from %q held %q (%s); want noise of the word", before[0], pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-								}
-								if ln := learnOf(rec+plainRun(recRun.read)+"%20ok", live+plainRun(fRun.read)+"%20ok"); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-									t.Errorf("plain, %q before the escape before it made %q, %s, window %+v: %s from %q held %q (%s); want noise of the word", before[0], before[1], pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+								if ln := learnIn(c.rec, c.live); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+									t.Errorf("%s, %s, window %+v: %s from %q held %q (%s); want noise of the word", c.what, py.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
 								}
 							}
 						}
-						if ln := learnOf(esc.rec(shapes[1].of(recRun.read, "created")), esc.live(shapes[1].of(fRun.read, "created"))); esc.liveOnly && (ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11")) {
-							t.Errorf("encoded%s, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", esc.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-						} else if !esc.liveOnly && (ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "") {
-							t.Errorf("encoded%s, %s, window %+v: %s from %q held %q (%s); want noise of the word", esc.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+						if ln := learnOf(respelled(recRun.read, "=%3D"), respelled(fRun.read, "%3D%3D")); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+							t.Errorf("encoded, an escape ending a run right before another, the other escape of that run's padding gained, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
 						}
-						// The same escape before a run whose first word
-						// changed (a text with no '/' or '+' in its base64,
-						// one word "bGVhZC..."): the word the escape's
-						// remnant glues to it ("20bGVhZC...") is the run's,
-						// so the text is noise, as the plain text is.
-						if esc.what == ", both escaped" {
-							oneWord := func(v time.Time) string { return "tok " + enc("lead "+dotNetStamp(v)+" created") + " ok" }
-							if strings.ContainsAny(enc("lead "+dotNetStamp(recRun.read)+" created")+enc("lead "+dotNetStamp(fRun.read)+" created"), "+/") {
-								t.Fatalf("the one-word run holds a '+' or '/', so this row tells nothing")
-							}
-							if ln := learnOf(esc.rec(oneWord(recRun.read)), esc.live(oneWord(fRun.read))); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-								t.Errorf("encoded in one word, both escaped, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-							}
-							// So with a JSON string's "\n" before the run.
-							jsonLine := func(v time.Time) string { return strings.Replace(oneWord(v), " ", `\n`, 1) }
-							if ln := learnOf(jsonLine(recRun.read), jsonLine(fRun.read)); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-								t.Errorf("encoded in one word after a JSON \\n, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-							}
-							// Two runs that each changed, the second's first
-							// word glued to the escape before it: the text
-							// from the first run to it is the same, so that
-							// word is the second run's too.
-							twoRuns := func(v time.Time) string { return "tok " + enc(text(v, "created")) + " ok " + oneWord(v) }
-							if ln := learnOf(esc.rec(twoRuns(recRun.read)), esc.live(twoRuns(fRun.read))); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-								t.Errorf("encoded in two runs that both changed, both escaped, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-							}
-							// A letter beyond ASCII glued to the run with no
-							// escape between them ("é<run>") is no escape's
-							// remnant: the word that holds both is the
-							// value's own, in the raw value as in its
-							// decoded form, and refused (fail closed), with
-							// an escape after the run or none at all, in
-							// base64 and in hex after "0x" (no capital
-							// letter, so its case-folded form is itself).
-							for _, after := range []string{"%20ok", " ok"} {
-								for _, encode := range []func(string) string{enc, func(s string) string { return "0x" + hex.EncodeToString([]byte(s)) }} {
-									glued := func(at time.Time) string { return "tok é" + encode("lead "+dotNetStamp(at)+" created") + after }
-									if ln := learnOf(glued(recRun.read), glued(fRun.read)); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-										t.Errorf("encoded in one word glued to a letter beyond ASCII (%q), %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", glued(fRun.read), pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-									}
-								}
+						// An escape of a run's padding that record's full
+						// round's value gained ("%3D%3D" or "=%3D"
+						// against "==", "%3D%3D" against "=%3D") or
+						// respelled ("%3D" against "%3d") leaves a word
+						// of its own ("3D") where it stands, side
+						// by side with the next run or apart from it,
+						// whether or not another run that kept its
+						// escapes spells the same word ("%3D" ending a
+						// run after it): refused. Each escape is decided
+						// where it stands, not by its remnant's spelling.
+						g0 := func(v time.Time) string { return strings.TrimSuffix(enc(text(v, "created.")), "==") }
+						g1 := func(v time.Time) string { return strings.TrimSuffix(enc(text(v, "updated.")), "==") }
+						g2 := func(v time.Time) string { return strings.TrimSuffix(enc("lead "+dotNetStamp(v)+" created"), "=") }
+						for _, v := range []time.Time{recRun.read, fRun.read} {
+							if !strings.HasSuffix(enc(text(v, "created.")), "==") || !strings.HasSuffix(enc(text(v, "updated.")), "==") || strings.HasSuffix(enc("lead "+dotNetStamp(v)+" created"), "==") || !strings.HasSuffix(enc("lead "+dotNetStamp(v)+" created"), "=") {
+								t.Fatalf("the runs at %v are not padded as this row reads them, so it tells nothing", v)
 							}
 						}
-						// The same escape changed before the run ("%20" to
-						// "%3A", or a JSON string's "\n" to "\t") is a change
-						// of its own too: refused.
-						if esc.what == ", both escaped" {
-							encRec, encLive := shapes[1].of(recRun.read, "created"), shapes[1].of(fRun.read, "created")
-							runA := func(v time.Time) string { return enc(text(v, "created")) }
-							runB := enc("second note text")
-							for _, ch := range []struct{ what, rec, live string }{
-								{"a percent escape", esc.rec(encRec), strings.Replace(esc.live(encLive), "%20", "%3A", 1)},
-								{"a backslash escape", strings.Replace(encRec, " ", `\n`, 1), strings.Replace(encLive, " ", `\t`, 1)},
-								// The escape record's full round's value has
-								// before the run stands elsewhere in the
-								// recorded value, not before its run.
-								{"a percent escape, the recorded value holding it elsewhere", "a%3Ab " + esc.rec(encRec), "a%3Ab " + strings.Replace(esc.live(encLive), "%20", "%3A", 1)},
-								{"a backslash escape, the recorded value holding it elsewhere", strings.Replace(encRec, " ", `\n`, 1) + `\tend`, strings.Replace(encLive, " ", `\t`, 1) + `\tend`},
-								// The escape record's full round's value has
-								// before the run stands before another run
-								// of the recorded value, which did not
-								// change: only the escape before the run of
-								// the same rank, with the same text from
-								// the run before it, makes the glued word
-								// the run's.
-								{"a percent escape, the recorded value holding it before another run", "tok%20" + runA(recRun.read) + "%20ok%3A" + runB + "%20end", "tok%3A" + runA(fRun.read) + "%20ok%3A" + runB + "%20end"},
-								{"a percent escape gained, the recorded value holding it before another run", "x " + runA(recRun.read) + " y%20" + runB, "x%20" + runA(fRun.read) + " y%20" + runB},
-								{"a backslash escape, the recorded value holding it before another run", `tok\n` + runA(recRun.read) + ` ok\t` + runB, `tok\t` + runA(fRun.read) + ` ok\t` + runB},
-								{"a backslash escape gained, the recorded value holding it before another run", "x " + runA(recRun.read) + ` y\n` + runB, `x\n` + runA(fRun.read) + ` y\n` + runB},
-							} {
-								if ln := learnOf(ch.rec, ch.live); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-									t.Errorf("encoded, %s before the run changed, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", ch.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
-								}
+						two := func(between string) func(v time.Time, a, _, l string) string {
+							return func(v time.Time, a, _, l string) string { return "tok " + g0(v) + a + between + g2(v) + l + " ok" }
+						}
+						three := func(between string) func(v time.Time, a, b, l string) string {
+							return func(v time.Time, a, b, l string) string {
+								return "tok " + g0(v) + a + between + g1(v) + b + between + g2(v) + l + " ok"
 							}
 						}
 						for _, c := range []struct {
-							what string
-							of   func(rec bool) string
+							what      string
+							of        func(v time.Time, a, b, l string) string
+							rec, live [3]string
 						}{
-							{"a word of the run outside it too", outside},
-							{"a word of the run in a longer run that does not decode", inLonger},
-							{"a word of the run outside it, no capital letter", lower},
-							{"a second copy of the run changed", second},
-							{"a word of the run case-folded, outside it", folded},
-							{"a word after a run of hex", afterHex},
-							{"a word of a run decoded deeper, at its place in the value", deepPlace},
+							{"two runs side by side, the next one's padding raw", two(""), [3]string{"=%3D", "", "="}, [3]string{"%3D%3D", "", "="}},
+							{"two runs side by side, the next one's padding escaped alike", two(""), [3]string{"=%3D", "", "%3D"}, [3]string{"%3D%3D", "", "%3D"}},
+							{"two runs with \"%20\" between, the next one's padding escaped alike", two("%20"), [3]string{"=%3D", "", "%3D"}, [3]string{"%3D%3D", "", "%3D"}},
+							{"two runs with a space between, the next one's padding escaped alike", two(" "), [3]string{"=%3D", "", "%3D"}, [3]string{"%3D%3D", "", "%3D"}},
+							{"two runs with a space between, the next one's padding raw", two(" "), [3]string{"=%3D", "", "="}, [3]string{"%3D%3D", "", "="}},
+							{"three runs side by side, the middle one's gained, the first one's alike", three(""), [3]string{"=%3D", "=%3D", "="}, [3]string{"=%3D", "%3D%3D", "="}},
+							{"three runs with \"%20\" between, the middle one's gained, the first one's alike", three("%20"), [3]string{"=%3D", "=%3D", "="}, [3]string{"=%3D", "%3D%3D", "="}},
+							{"three runs with \"%20\" between, the middle one's gained, the first one's raw", three("%20"), [3]string{"==", "=%3D", "="}, [3]string{"==", "%3D%3D", "="}},
+							{"both its '=' gained, a run after words escaping its padding alike", two(" ok "), [3]string{"==", "", "%3D"}, [3]string{"%3D%3D", "", "%3D"}},
+							{"both its '=' gained, a run after words with its padding raw", two(" ok "), [3]string{"==", "", "="}, [3]string{"%3D%3D", "", "="}},
+							{"its last '=' gained, a run after words escaping its padding alike", two(" ok "), [3]string{"==", "", "%3D"}, [3]string{"=%3D", "", "%3D"}},
+							{"its first '=' gained, a run after words escaping its padding alike", two(" ok "), [3]string{"=%3D", "", "%3D"}, [3]string{"%3D%3D", "", "%3D"}},
+							{"its last '=' respelled, a run after words escaping its padding alike", two(" ok "), [3]string{"=%3d", "", "%3D"}, [3]string{"=%3D", "", "%3D"}},
+							{"both its '=' respelled, a run after words escaping its padding alike", two(" ok "), [3]string{"%3d%3d", "", "%3D"}, [3]string{"%3D%3D", "", "%3D"}},
 						} {
-							if ln := learnOf(esc.rec(c.of(true)), esc.live(c.of(false))); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-								t.Errorf("%s%s, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", c.what, esc.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+							rec, live := c.of(recRun.read, c.rec[0], c.rec[1], c.rec[2]), c.of(fRun.read, c.live[0], c.live[1], c.live[2])
+							if ln := learnOf(rec, live); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+								t.Errorf("encoded, a padding escape gained, %s, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", c.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
 							}
 						}
-						// A hash after "0x" (hex that decodes to no text)
-						// changed is refused, as the plain hash is.
-						hash := func(v string) string {
-							return "tok 0x" + hex.EncodeToString([]byte(v+"\x00\x01\x02\x03\x04\x05\x06\x07")) + " ok"
+						// Three runs side by side, each join its padding:
+						// an escape written alike on both sides, or one
+						// that record's full round's value lost, leaves
+						// no word of its own: noise, as the plain text
+						// is. One it gained is refused, except where
+						// another run lost one, so the same word stands
+						// on both sides: noise, as the plain text is.
+						for _, c := range []struct {
+							what                     string
+							rec0, live0, rec1, live1 string
+							noise                    bool
+						}{
+							{"all alike", "=%3D", "=%3D", "=%3D", "=%3D", true},
+							{"the first raw, the second escape-ended alike", "==", "==", "=%3D", "=%3D", true},
+							{"the first escape-ended alike, the second raw", "=%3D", "=%3D", "==", "==", true},
+							{"the first one's escape lost, the second alike", "%3D%3D", "=%3D", "=%3D", "=%3D", true},
+							{"the first alike, the second one's escape lost", "=%3D", "=%3D", "%3D%3D", "=%3D", true},
+							{"the first raw, the second one's escape lost", "==", "==", "%3D%3D", "=%3D", true},
+							{"all both escaped", "%3D%3D", "%3D%3D", "%3D%3D", "%3D%3D", true},
+							{"the first one's escapes lost, the second one's first gained, so no word changed", "%3D%3D", "==", "=%3D", "%3D%3D", true},
+							{"the first alike, the second one's escape gained", "=%3D", "=%3D", "==", "=%3D", false},
+							{"the first one's escape gained, the second alike", "==", "=%3D", "=%3D", "=%3D", false},
+						} {
+							of := three("")
+							ln := learnOf(of(recRun.read, c.rec0, c.rec1, "="), of(fRun.read, c.live0, c.live1, "="))
+							if c.noise && (ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "") {
+								t.Errorf("encoded, three runs side by side, %s, %s, window %+v: %s from %q held %q (%s); want noise of the word", c.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+							} else if !c.noise && (ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11")) {
+								t.Errorf("encoded, three runs side by side, %s, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", c.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+							}
 						}
-						if ln := learnOf(esc.rec(hash("recorded")), esc.live(hash("replayed"))); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-							t.Errorf("a hash after 0x%s, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", esc.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+						// An escape inside a run is decided where it
+						// stands too: one record's full round's value
+						// gained ("%2F" or "\u002F" for the '/' of
+						// "b2s/IGE+Yi") leaves the word it glues to the
+						// run's next bytes ("2FIGE"), refused even where
+						// another run that kept that escape spells the
+						// same word, beside it or after words. Written
+						// alike on both sides it is noise, as the plain
+						// text is, and so is a gained "\/", which leaves
+						// no word.
+						mid := func(v time.Time, word, slash string) string {
+							return strings.ReplaceAll(enc("ok? a>b lead "+dotNetStamp(v)+" "+word), "/", slash)
 						}
+						for _, v := range []time.Time{recRun.read, fRun.read} {
+							if !strings.HasPrefix(mid(v, "created.", "/"), "b2s/IGE+") || !strings.HasPrefix(mid(v, "updated.", "/"), "b2s/IGE+") {
+								t.Fatalf("the runs at %v do not start \"b2s/IGE+\", so this row tells nothing", v)
+							}
+						}
+						for _, sp := range []string{"%2F", `\u002F`} {
+							for _, c := range []struct {
+								what                     string
+								between                  string
+								rec0, live0, rec1, live1 string
+								noise                    bool
+							}{
+								{"gained in the second run, the first beside it kept it", " ", sp, sp, "/", sp, false},
+								{"gained in the second run, the first after words kept it", " ok ", sp, sp, "/", sp, false},
+								{"gained in the first run, the second kept it", " ", "/", sp, sp, sp, false},
+								{"gained in the one run of two", " ", "/", "/", "/", sp, false},
+								{"written alike in both runs", " ", sp, sp, sp, sp, true},
+								{"written alike in one run of two", " ok ", sp, sp, "/", "/", true},
+								{`a "\/" gained beside a run that kept it`, " ", sp, sp, "/", `\/`, true},
+							} {
+								of := func(v time.Time, a, b string) string {
+									return "tok " + mid(v, "created.", a) + c.between + mid(v, "updated.", b) + " ok"
+								}
+								ln := learnOf(of(recRun.read, c.rec0, c.rec1), of(fRun.read, c.live0, c.live1))
+								if c.noise && (ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "") {
+									t.Errorf("encoded, an escape inside a run %q, %s, %s, window %+v: %s from %q held %q (%s); want noise of the word", sp, c.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+								} else if !c.noise && (ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11")) {
+									t.Errorf("encoded, an escape inside a run %q, %s, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", sp, c.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+								}
+							}
+						}
+						// The stated limit, so too inside a run: a run
+						// after text that changed in more than clock
+						// reads (a ':' made ';') pairs with none, so no
+						// recorded run of its rank tells how it writes
+						// its escapes, and the word its "%2F" leaves is
+						// the value's own even where the run before it,
+						// which kept that escape, spells the same word:
+						// refused, red, where the plain text is noise.
+						// With nothing changed before it, it is noise.
+						slashRun := func(v time.Time, word string) string {
+							return strings.ReplaceAll(enc("ok? lead "+dotNetStamp(v)+" abc>d "+word), "/", "%2F")
+						}
+						for _, v := range []time.Time{recRun.read, fRun.read} {
+							if r := slashRun(v, "created."); !strings.HasPrefix(r, "b2s%2FIGxlYWQg") || strings.Count(r, "%2F") != 1 || !strings.HasPrefix(slashRun(v, "updated."), r[:strings.IndexByte(r, '+')+1]) {
+								t.Fatalf("the runs at %v do not share the word their \"%%2F\" leaves, so this row tells nothing: %q", v, r)
+							}
+						}
+						for _, before := range [][2]string{{":", ";"}, {":", ":"}} {
+							of := func(v time.Time, sep string) string {
+								return "tok " + slashRun(v, "created.") + sep + slashRun(v, "updated.") + " ok"
+							}
+							if ln := learnOf(of(recRun.read, before[0]), of(fRun.read, before[1])); before[0] != before[1] && (ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11")) {
+								t.Errorf("encoded, an escape inside a run after %q made %q, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", before[0], before[1], pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+							} else if before[0] == before[1] && (ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "") {
+								t.Errorf("encoded, an escape inside a run after %q, %s, window %+v: %s from %q held %q (%s); want noise of the word", before[0], pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+							}
+							plainOf := func(v time.Time, sep string) string {
+								return "tok ok? lead " + dotNetStamp(v) + " abc>d created." + sep + "ok? lead " + dotNetStamp(v) + " abc>d updated. ok"
+							}
+							if ln := learnOf(plainOf(recRun.read, before[0]), plainOf(fRun.read, before[1])); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+								t.Errorf("plain, the runs' text after %q made %q, %s, window %+v: %s from %q held %q (%s); want noise of the word", before[0], before[1], pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+							}
+						}
+						// So too in a run of the URL-safe alphabet whose
+						// encoder escapes its '_' ("%5F") and not its
+						// '-': the word the first "%5F" leaves runs on
+						// past the '-' in the reading that keeps '-' and
+						// '_' inside a word ("5FIGE-YiBs..." up to the
+						// next "%5F", the read's digits in it), and
+						// stops at the '-' in the others ("5FIGE", the
+						// same on both sides). That longer word, which
+						// the run before it spells too, is searched
+						// where the escape stands: refused after a ':'
+						// made ';', noise with the ':' kept.
+						urlRun := func(v time.Time, word string) string {
+							return strings.ReplaceAll(base64.URLEncoding.EncodeToString([]byte("ok? a>b lead "+dotNetStamp(v)+" ab? "+word)), "_", "%5F")
+						}
+						for _, v := range []time.Time{recRun.read, fRun.read} {
+							r := urlRun(v, "created.")
+							end := strings.LastIndex(r, "%5F")
+							if !strings.HasPrefix(r, "b2s%5FIGE-") || strings.Count(r, "%5F") != 2 || strings.Count(r, "-") != 1 || strings.ContainsAny(r, "=+/") || !strings.HasPrefix(urlRun(v, "updated."), r[:end+3]) {
+								t.Fatalf("the URL-safe runs at %v do not share a word that runs past their '-', so this row tells nothing: %q", v, r)
+							}
+						}
+						if a, b := urlRun(recRun.read, "created."), urlRun(fRun.read, "created."); a[:strings.LastIndex(a, "%5F")] == b[:strings.LastIndex(b, "%5F")] {
+							t.Fatalf("the word past the '-' holds none of the read's digits, the same on both sides, so this row tells nothing: %q", a)
+						}
+						for _, before := range [][2]string{{":", ";"}, {":", ":"}} {
+							of := func(v time.Time, sep string) string {
+								return "tok " + urlRun(v, "created.") + sep + urlRun(v, "updated.") + " ok"
+							}
+							if ln := learnOf(of(recRun.read, before[0]), of(fRun.read, before[1])); before[0] != before[1] && (ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11")) {
+								t.Errorf("encoded in the URL-safe alphabet, its '_' escaped, after %q made %q, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", before[0], before[1], pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+							} else if before[0] == before[1] && (ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "") {
+								t.Errorf("encoded in the URL-safe alphabet, its '_' escaped, after %q, %s, window %+v: %s from %q held %q (%s); want noise of the word", before[0], pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+							}
+							plainOf := func(v time.Time, sep string) string {
+								return "tok ok? a>b lead " + dotNetStamp(v) + " ab? created." + sep + "ok? a>b lead " + dotNetStamp(v) + " ab? updated. ok"
+							}
+							if ln := learnOf(plainOf(recRun.read, before[0]), plainOf(fRun.read, before[1])); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+								t.Errorf("plain, the URL-safe runs' text after %q made %q, %s, window %+v: %s from %q held %q (%s); want noise of the word", before[0], before[1], pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+							}
+						}
+						plainMid := func(v time.Time) string {
+							return "tok ok? a>b lead " + dotNetStamp(v) + " created. ok? a>b lead " + dotNetStamp(v) + " updated. ok"
+						}
+						if ln := learnOf(plainMid(recRun.read), plainMid(fRun.read)); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+							t.Errorf("plain, the two runs' text with a '/' inside, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+						}
+						// The stated limit: a run after text that changed
+						// in more than clock reads (a ':' made ';', a
+						// space gained before the escape before it)
+						// pairs with none, so the word that escape
+						// glues to it is the value's own: refused,
+						// red, where the plain text laid out the same
+						// way is noise. With nothing changed before it,
+						// the run is noise.
+						oneRun := func(v time.Time) string { return enc("lead " + dotNetStamp(v) + " created") }
+						plainRun := func(v time.Time) string {
+							return strings.ReplaceAll("lead "+dotNetStamp(v)+" created", " ", "%20")
+						}
+						for _, before := range [][2]string{{":", ";"}, {"", " "}, {":", ":"}} {
+							rec, live := "tok"+before[0]+"%20", "tok"+before[1]+"%20"
+							if ln := learnOf(rec+oneRun(recRun.read)+"%20ok", live+oneRun(fRun.read)+"%20ok"); before[0] != before[1] && (ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11")) {
+								t.Errorf("encoded, %q before the escape before it made %q, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", before[0], before[1], pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+							} else if before[0] == before[1] && (ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "") {
+								t.Errorf("encoded, %q before the escape before it, %s, window %+v: %s from %q held %q (%s); want noise of the word", before[0], pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+							}
+							if ln := learnOf(rec+plainRun(recRun.read)+"%20ok", live+plainRun(fRun.read)+"%20ok"); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+								t.Errorf("plain, %q before the escape before it made %q, %s, window %+v: %s from %q held %q (%s); want noise of the word", before[0], before[1], pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+							}
+						}
+					}
+					if ln := learnOf(esc.rec(shapes[1].of(recRun.read, "created")), esc.live(shapes[1].of(fRun.read, "created"))); esc.liveOnly && (ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11")) {
+						t.Errorf("encoded%s, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", esc.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+					} else if !esc.liveOnly && (ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "") {
+						t.Errorf("encoded%s, %s, window %+v: %s from %q held %q (%s); want noise of the word", esc.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+					}
+					// The same escape before a run whose first word
+					// changed (a text with no '/' or '+' in its base64,
+					// one word "bGVhZC..."): the word the escape's
+					// remnant glues to it ("20bGVhZC...") is the run's,
+					// so the text is noise, as the plain text is.
+					if esc.what == ", both escaped" {
+						oneWord := func(v time.Time) string { return "tok " + enc("lead "+dotNetStamp(v)+" created") + " ok" }
+						if strings.ContainsAny(enc("lead "+dotNetStamp(recRun.read)+" created")+enc("lead "+dotNetStamp(fRun.read)+" created"), "+/") {
+							t.Fatalf("the one-word run holds a '+' or '/', so this row tells nothing")
+						}
+						if ln := learnOf(esc.rec(oneWord(recRun.read)), esc.live(oneWord(fRun.read))); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+							t.Errorf("encoded in one word, both escaped, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+						}
+						// So with a JSON string's "\n" before the run.
+						jsonLine := func(v time.Time) string { return strings.Replace(oneWord(v), " ", `\n`, 1) }
+						if ln := learnOf(jsonLine(recRun.read), jsonLine(fRun.read)); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+							t.Errorf("encoded in one word after a JSON \\n, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+						}
+						// Two runs that each changed, the second's first
+						// word glued to the escape before it: the text
+						// from the first run to it is the same, so that
+						// word is the second run's too.
+						twoRuns := func(v time.Time) string { return "tok " + enc(text(v, "created")) + " ok " + oneWord(v) }
+						if ln := learnOf(esc.rec(twoRuns(recRun.read)), esc.live(twoRuns(fRun.read))); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+							t.Errorf("encoded in two runs that both changed, both escaped, %s, window %+v: %s from %q held %q (%s); want noise of the word", pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
+						}
+						// A letter beyond ASCII glued to the run with no
+						// escape between them ("é<run>") is no escape's
+						// remnant: the word that holds both is the
+						// value's own, in the raw value as in its
+						// decoded form, and refused (fail closed), with
+						// an escape after the run or none at all, in
+						// base64 and in hex after "0x" (no capital
+						// letter, so its case-folded form is itself).
+						for _, after := range []string{"%20ok", " ok"} {
+							for _, encode := range []func(string) string{enc, func(s string) string { return "0x" + hex.EncodeToString([]byte(s)) }} {
+								glued := func(at time.Time) string { return "tok é" + encode("lead "+dotNetStamp(at)+" created") + after }
+								if ln := learnOf(glued(recRun.read), glued(fRun.read)); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+									t.Errorf("encoded in one word glued to a letter beyond ASCII (%q), %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", glued(fRun.read), pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+								}
+							}
+						}
+					}
+					// The same escape changed before the run ("%20" to
+					// "%3A", or a JSON string's "\n" to "\t") is a change
+					// of its own too: refused.
+					if esc.what == ", both escaped" {
+						encRec, encLive := shapes[1].of(recRun.read, "created"), shapes[1].of(fRun.read, "created")
+						runA := func(v time.Time) string { return enc(text(v, "created")) }
+						runB := enc("second note text")
+						for _, ch := range []struct{ what, rec, live string }{
+							{"a percent escape", esc.rec(encRec), strings.Replace(esc.live(encLive), "%20", "%3A", 1)},
+							{"a backslash escape", strings.Replace(encRec, " ", `\n`, 1), strings.Replace(encLive, " ", `\t`, 1)},
+							// The escape record's full round's value has
+							// before the run stands elsewhere in the
+							// recorded value, not before its run.
+							{"a percent escape, the recorded value holding it elsewhere", "a%3Ab " + esc.rec(encRec), "a%3Ab " + strings.Replace(esc.live(encLive), "%20", "%3A", 1)},
+							{"a backslash escape, the recorded value holding it elsewhere", strings.Replace(encRec, " ", `\n`, 1) + `\tend`, strings.Replace(encLive, " ", `\t`, 1) + `\tend`},
+							// The escape record's full round's value has
+							// before the run stands before another run
+							// of the recorded value, which did not
+							// change: only the escape before the run of
+							// the same rank, with the same text from
+							// the run before it, makes the glued word
+							// the run's.
+							{"a percent escape, the recorded value holding it before another run", "tok%20" + runA(recRun.read) + "%20ok%3A" + runB + "%20end", "tok%3A" + runA(fRun.read) + "%20ok%3A" + runB + "%20end"},
+							{"a percent escape gained, the recorded value holding it before another run", "x " + runA(recRun.read) + " y%20" + runB, "x%20" + runA(fRun.read) + " y%20" + runB},
+							{"a backslash escape, the recorded value holding it before another run", `tok\n` + runA(recRun.read) + ` ok\t` + runB, `tok\t` + runA(fRun.read) + ` ok\t` + runB},
+							{"a backslash escape gained, the recorded value holding it before another run", "x " + runA(recRun.read) + ` y\n` + runB, `x\n` + runA(fRun.read) + ` y\n` + runB},
+						} {
+							if ln := learnOf(ch.rec, ch.live); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+								t.Errorf("encoded, %s before the run changed, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", ch.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+							}
+						}
+					}
+					for _, c := range []struct {
+						what string
+						of   func(rec bool) string
+					}{
+						{"a word of the run outside it too", outside},
+						{"a word of the run in a longer run that does not decode", inLonger},
+						{"a word of the run outside it, no capital letter", lower},
+						{"a second copy of the run changed", second},
+						{"a word of the run case-folded, outside it", folded},
+						{"a word after a run of hex", afterHex},
+						{"a word of a run decoded deeper, at its place in the value", deepPlace},
+					} {
+						if ln := learnOf(esc.rec(c.of(true)), esc.live(c.of(false))); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+							t.Errorf("%s%s, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", c.what, esc.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
+						}
+					}
+					// A hash after "0x" (hex that decodes to no text)
+					// changed is refused, as the plain hash is.
+					hash := func(v string) string {
+						return "tok 0x" + hex.EncodeToString([]byte(v+"\x00\x01\x02\x03\x04\x05\x06\x07")) + " ok"
+					}
+					if ln := learnOf(esc.rec(hash("recorded")), esc.live(hash("replayed"))); ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+						t.Errorf("a hash after 0x%s, %s, window %+v: %s from %q (%s); want it refused as a word that may stand in mock-11", esc.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.Why)
 					}
 				}
 			}
-			// A capital letter whose case-folding is shorter ("ẞ", "ß")
-			// before the run shifts the case-folded form, where the run then
-			// does not stand where the reader read it: it is put out nowhere
-			// there, so its case-folded words are searched (fail closed),
-			// and nothing reads past the form's end.
-			for _, pl := range unread {
-				for _, after := range []string{"", " ok"} {
-					shifted := func(v time.Time) string { return "ẞ tok " + enc(text(v, "created")) + after }
-					func() {
-						defer func() {
-							if r := recover(); r != nil {
-								t.Errorf("a shorter case-folding before the run, then %q, %s: panic %v", after, pl.what, r)
-							}
-						}()
-						leaf := func(v string) Shape {
-							return Shape{Leaves: map[string]Leaf{p: {Path: p, Noise: p, Type: String, Value: v}}}
-						}
-						ln := ClassifyIn(clockedDrifts(), []string{p}, leaf(shifted(fRun.read)), leaf(shifted(recRun.read)), recRun.call, nil, pl.raw, nil, serverStampWindow(recRun, fRun))[0]
-						if ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
-							t.Errorf("a shorter case-folding before the run, then %q, %s: %s from %q (%s); want it refused as a word that may stand in mock-11", after, pl.what, ln.Kind, ln.From.Mock, ln.Why)
+		}
+		// A capital letter whose case-folding is shorter ("ẞ", "ß")
+		// before the run shifts the case-folded form, where the run then
+		// does not stand where the reader read it: it is put out nowhere
+		// there, so its case-folded words are searched (fail closed),
+		// and nothing reads past the form's end.
+		for _, pl := range unread {
+			for _, after := range []string{"", " ok"} {
+				shifted := func(v time.Time) string { return "ẞ tok " + enc(text(v, "created")) + after }
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							t.Errorf("a shorter case-folding before the run, then %q, %s: panic %v", after, pl.what, r)
 						}
 					}()
-				}
+					leaf := func(v string) Shape {
+						return Shape{Leaves: map[string]Leaf{p: {Path: p, Noise: p, Type: String, Value: v}}}
+					}
+					ln := ClassifyIn(clockedDrifts(), []string{p}, leaf(shifted(fRun.read)), leaf(shifted(recRun.read)), recRun.call, nil, pl.raw, nil, serverStampWindow(recRun, fRun))[0]
+					if ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "may stand in mock-11") {
+						t.Errorf("a shorter case-folding before the run, then %q, %s: %s from %q (%s); want it refused as a word that may stand in mock-11", after, pl.what, ln.Kind, ln.From.Mock, ln.Why)
+					}
+				}()
 			}
-			// A run F's side spells in the other base64 alphabet, and the
-			// same text split over two runs, beside the stamp's run: their
-			// text, which is all a run holds, is the recording's, so they
-			// are noise, as the plain text is.
-			fixed := "ab?ab?ab?" // "YWI/YWI/YWI/", "YWI_YWI_YWI_" in the URL-safe alphabet
-			for _, c := range []struct {
-				what      string
-				rec, live func(v time.Time) string
-			}{
-				{"a run respelled", func(v time.Time) string { return "tok " + enc(text(v, "created")) + " ok " + enc(fixed) }, func(v time.Time) string {
-					return "tok " + enc(text(v, "created")) + " ok " + base64.URLEncoding.EncodeToString([]byte(fixed))
-				}},
-				{"a text split over two runs", func(v time.Time) string {
-					return "tok " + enc(text(v, "created")) + " ok " + enc("lead created by the scheduler\nsecond line of the note") + " end"
-				}, func(v time.Time) string {
-					return "tok " + enc(text(v, "created")) + " ok " + enc("lead created by the scheduler") + " " + enc("second line of the note") + " end"
-				}},
-			} {
-				for _, pl := range payloads {
-					for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
-						leaf := func(v string) Shape {
-							return Shape{Leaves: map[string]Leaf{p: {Path: p, Noise: p, Type: String, Value: v}}}
-						}
-						if ln := ClassifyIn(clockedDrifts(), []string{p}, leaf(c.live(fRun.read)), leaf(c.rec(recRun.read)), recRun.call, nil, pl.raw, nil, w)[0]; ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
-							t.Errorf("%s, %s, window %+v: %s from %q held %q (%s); want noise of the word", c.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
-						}
+		}
+		// A run F's side spells in the other base64 alphabet, and the
+		// same text split over two runs, beside the stamp's run: their
+		// text, which is all a run holds, is the recording's, so they
+		// are noise, as the plain text is.
+		fixed := "ab?ab?ab?" // "YWI/YWI/YWI/", "YWI_YWI_YWI_" in the URL-safe alphabet
+		for _, c := range []struct {
+			what      string
+			rec, live func(v time.Time) string
+		}{
+			{"a run respelled", func(v time.Time) string { return "tok " + enc(text(v, "created")) + " ok " + enc(fixed) }, func(v time.Time) string {
+				return "tok " + enc(text(v, "created")) + " ok " + base64.URLEncoding.EncodeToString([]byte(fixed))
+			}},
+			{"a text split over two runs", func(v time.Time) string {
+				return "tok " + enc(text(v, "created")) + " ok " + enc("lead created by the scheduler\nsecond line of the note") + " end"
+			}, func(v time.Time) string {
+				return "tok " + enc(text(v, "created")) + " ok " + enc("lead created by the scheduler") + " " + enc("second line of the note") + " end"
+			}},
+		} {
+			for _, pl := range payloads {
+				for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
+					leaf := func(v string) Shape {
+						return Shape{Leaves: map[string]Leaf{p: {Path: p, Noise: p, Type: String, Value: v}}}
+					}
+					if ln := ClassifyIn(clockedDrifts(), []string{p}, leaf(c.live(fRun.read)), leaf(c.rec(recRun.read)), recRun.call, nil, pl.raw, nil, w)[0]; ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {
+						t.Errorf("%s, %s, window %+v: %s from %q held %q (%s); want noise of the word", c.what, pl.what, *w, ln.Kind, ln.From.Mock, ln.From.Held, ln.Why)
 					}
 				}
 			}
-		})
-	}
+		}
+	})
 }

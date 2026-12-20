@@ -77,53 +77,51 @@ func (c *writeSeen) Write(b []byte) (int, error) {
 // returns the miss marked reported, as the connection's end and its log
 // always took it, and the proxy (mockFailed) does not queue it a second time.
 func TestAnHTTPMissIsQueuedBeforeTheAppSeesIts502(t *testing.T) {
-	{
-		on := true
-		name := "switch off"
-		if on {
-			name = "switch on"
-		}
-		t.Run(name, func(t *testing.T) {
-			v := ""
-			if on {
-				v = "1"
-			}
-			_ = v
-			p := startedDrainProxy(t, 100)
-			ctx := context.Background()
-
-			p.ContinueTestErrorCapture() // test N begins
-			returned := httpMiss(t, p)
-			// Test N ends: its harness read the 502 and the app answered.
-			// What the integration returns reaches the connection's handler
-			// only now, after the read, as it did in pipeline 11651.
-			gotN, err := p.GetMockErrors(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			p.ContinueTestErrorCapture() // test N+1 begins
-			ret := <-returned
-			if on {
-				if ret != nil {
-					t.Fatalf("the integration returned %v after reporting the miss; it would be reported twice", ret)
-				}
-			} else {
-				if !errors.Is(ret, httpint.ErrMockNotMatched) {
-					t.Fatalf("the integration returned %v, want the miss", ret)
-				}
-				// As the connection's handler takes it.
-				_ = p.mockFailed(zap.NewNop(), ret)
-			}
-			gotN1, err := p.GetMockErrors(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(gotN) != 1 || len(gotN1) != 0 {
-				t.Fatalf("test N read %d miss(es) and test N+1 %d; want N's one miss read with N, and none with N+1", len(gotN), len(gotN1))
-			}
-			if !on && !models.IsMismatchReported(ret) {
-				t.Errorf("the integration's miss was not marked reported; the handler would queue it again")
-			}
-		})
+	on := true
+	name := "switch off"
+	if on {
+		name = "switch on"
 	}
+	t.Run(name, func(t *testing.T) {
+		v := ""
+		if on {
+			v = "1"
+		}
+		_ = v
+		p := startedDrainProxy(t, 100)
+		ctx := context.Background()
+
+		p.ContinueTestErrorCapture() // test N begins
+		returned := httpMiss(t, p)
+		// Test N ends: its harness read the 502 and the app answered.
+		// What the integration returns reaches the connection's handler
+		// only now, after the read, as it did in pipeline 11651.
+		gotN, err := p.GetMockErrors(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.ContinueTestErrorCapture() // test N+1 begins
+		ret := <-returned
+		if on {
+			if ret != nil {
+				t.Fatalf("the integration returned %v after reporting the miss; it would be reported twice", ret)
+			}
+		} else {
+			if !errors.Is(ret, httpint.ErrMockNotMatched) {
+				t.Fatalf("the integration returned %v, want the miss", ret)
+			}
+			// As the connection's handler takes it.
+			_ = p.mockFailed(zap.NewNop(), ret)
+		}
+		gotN1, err := p.GetMockErrors(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(gotN) != 1 || len(gotN1) != 0 {
+			t.Fatalf("test N read %d miss(es) and test N+1 %d; want N's one miss read with N, and none with N+1", len(gotN), len(gotN1))
+		}
+		if !on && !models.IsMismatchReported(ret) {
+			t.Errorf("the integration's miss was not marked reported; the handler would queue it again")
+		}
+	})
 }

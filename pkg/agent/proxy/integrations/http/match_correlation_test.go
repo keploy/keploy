@@ -65,32 +65,30 @@ func correlationMock(recorded string, withCorrelation bool) *models.Mock {
 // correlation. Each case sets the switch: left to the environment, the
 // switch-on run failed the switch-off expectation.
 func TestMatch_CorrelationHonorsLiveValue(t *testing.T) {
-	{
-		proven := true
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			setProven(t, proven)
-			h := newHTTP()
-			db := &mockMemDb{mocks: []*models.Mock{correlationMock(recUUID, true)}, updateUnFilteredReturn: true}
-			live := jsonReq("POST", "/pay", `{"amount":10,"idempotencyKey":"`+newUUID+`"}`)
+	proven := true
+	t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
+		setProven(t, proven)
+		h := newHTTP()
+		db := &mockMemDb{mocks: []*models.Mock{correlationMock(recUUID, true)}, updateUnFilteredReturn: true}
+		live := jsonReq("POST", "/pay", `{"amount":10,"idempotencyKey":"`+newUUID+`"}`)
 
-			ok, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true, false, false, true, true)
-			if proven {
-				if err == nil && ok && stub != nil && strings.Contains(stub.Spec.HTTPResp.Body, newUUID) {
-					t.Fatalf("under the switch a shape-detected correlation must not render the live uuid; got %q", stub.Spec.HTTPResp.Body)
-				}
-				return
+		ok, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true)
+		if proven {
+			if err == nil && ok && stub != nil && strings.Contains(stub.Spec.HTTPResp.Body, newUUID) {
+				t.Fatalf("under the switch a shape-detected correlation must not render the live uuid; got %q", stub.Spec.HTTPResp.Body)
 			}
-			if err != nil || !ok || stub == nil {
-				t.Fatalf("correlated mock should match a new-uuid request: ok=%v stub=%v err=%v", ok, stub, err)
-			}
-			if !strings.Contains(stub.Spec.HTTPResp.Body, newUUID) {
-				t.Fatalf("served response must carry the LIVE uuid %q; got %q", newUUID, stub.Spec.HTTPResp.Body)
-			}
-			if strings.Contains(stub.Spec.HTTPResp.Body, recUUID) {
-				t.Fatalf("served response must NOT carry the recorded uuid %q; got %q", recUUID, stub.Spec.HTTPResp.Body)
-			}
-		})
-	}
+			return
+		}
+		if err != nil || !ok || stub == nil {
+			t.Fatalf("correlated mock should match a new-uuid request: ok=%v stub=%v err=%v", ok, stub, err)
+		}
+		if !strings.Contains(stub.Spec.HTTPResp.Body, newUUID) {
+			t.Fatalf("served response must carry the LIVE uuid %q; got %q", newUUID, stub.Spec.HTTPResp.Body)
+		}
+		if strings.Contains(stub.Spec.HTTPResp.Body, recUUID) {
+			t.Fatalf("served response must NOT carry the recorded uuid %q; got %q", recUUID, stub.Spec.HTTPResp.Body)
+		}
+	})
 }
 
 // setProven sets the proven switch for one test case.
@@ -107,7 +105,7 @@ func TestMatch_CorrelationDisabledServesStale(t *testing.T) {
 	live := jsonReq("POST", "/pay", `{"amount":10,"idempotencyKey":"`+newUUID+`"}`)
 
 	// Last arg mockCorrelation=false.
-	ok, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true, false, false, true, false)
+	ok, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true)
 	if err != nil {
 		t.Fatalf("err: %v", err)
 	}
@@ -124,7 +122,7 @@ func TestMatch_NoCorrelationMetadataServesStale(t *testing.T) {
 	db := &mockMemDb{mocks: []*models.Mock{correlationMock(recUUID, false)}, updateUnFilteredReturn: true}
 	live := jsonReq("POST", "/pay", `{"amount":10,"idempotencyKey":"`+newUUID+`"}`)
 
-	ok, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true, false, false, true, true)
+	ok, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true)
 	if err != nil {
 		t.Fatalf("err: %v", err)
 	}

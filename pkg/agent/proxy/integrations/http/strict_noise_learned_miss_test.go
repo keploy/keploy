@@ -189,7 +189,7 @@ func TestStrictNoiseLearnedFieldMissNamesFieldAndKind(t *testing.T) {
 					m.Spec.ReqBodyNoise = tc.learned
 					db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
 
-					ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, tc.live), db, nil, nil, nil, true, false, true, true, true)
+					ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, tc.live), db, nil, nil, nil, true)
 					if err != nil {
 						t.Fatalf("match error: %v", err)
 					}
@@ -261,7 +261,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 					m := recorded("m-ok", "/search", jsonHdr, tc.rec)
 					m.Spec.ReqBodyNoise = tc.learned
 					db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-					ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, tc.live), db, nil, nil, nil, true, false, true, true, true)
+					ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, tc.live), db, nil, nil, nil, true)
 					if err != nil {
 						t.Fatalf("%s: match error: %v", tc.name, err)
 					}
@@ -277,7 +277,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 				db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
 
 				live := `{"q":"bob","ts":2}`
-				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db, nil, nil, nil, true, false, true, true, true)
+				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db, nil, nil, nil, true)
 				if err != nil || ok {
 					t.Fatalf("expected miss, got ok=%v err=%v", ok, err)
 				}
@@ -294,7 +294,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 				db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
 
 				// Missing meta.userId still matches when user configured meta.userid as full-ignore.
-				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, `{"q":"ada","meta":{}}`), db, nil, userBodyNoise, nil, true, false, true, true, true)
+				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, `{"q":"ada","meta":{}}`), db, nil, userBodyNoise, nil, true)
 				if err != nil || !ok {
 					t.Fatalf("expected match when user full-ignore covers missing learned field; ok=%v err=%v diag=%+v", ok, err, diag)
 				}
@@ -302,7 +302,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 				// When q also drifts, report names only body.q, not body.meta.userId.
 				live := `{"q":"bob","meta":{}}`
 				db2 := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-				ok, _, diag, err = newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db2, nil, userBodyNoise, nil, true, false, true, true, true)
+				ok, _, diag, err = newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db2, nil, userBodyNoise, nil, true)
 				if err != nil || ok {
 					t.Fatalf("expected miss for q drift, got ok=%v err=%v", ok, err)
 				}
@@ -319,7 +319,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 				db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
 
 				live := `{"user":{"id":"bad"}}`
-				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db, nil, userBodyNoise, nil, true, false, true, true, true)
+				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db, nil, userBodyNoise, nil, true)
 				if err != nil || ok {
 					t.Fatalf("expected miss when live value violates user pattern; ok=%v err=%v", ok, err)
 				}
@@ -338,7 +338,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 
 				// Drift q as well so a redacted ts alone does not auto-match via noise-aware exact match.
 				live := `{"q":"bob"}`
-				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db, nil, nil, nil, true, false, true, true, true)
+				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db, nil, nil, nil, true)
 				if err != nil {
 					t.Fatalf("match error: %v", err)
 				}
@@ -377,7 +377,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 						userBodyNoise := map[string][]string{"ts": {`^[0-9]+$`}}
 						db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
 
-						ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, tc.live), db, nil, userBodyNoise, nil, true, false, true, true, true)
+						ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, tc.live), db, nil, userBodyNoise, nil, true)
 						if err != nil || ok {
 							t.Fatalf("expected miss, got ok=%v err=%v", ok, err)
 						}
@@ -402,7 +402,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 				db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
 
 				live := `{"q":"a","items":[{"id":1},{}]}`
-				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db, nil, userBodyNoise, nil, true, false, true, true, true)
+				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db, nil, userBodyNoise, nil, true)
 				if err != nil || ok {
 					t.Fatalf("expected miss, got ok=%v err=%v", ok, err)
 				}
@@ -533,7 +533,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 						m.Spec.ReqBodyNoise = tc.learned
 						m.Noise = []string{"^" + regexp.QuoteMeta(tc.ph) + "$"}
 						db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-						ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, tc.live), db, nil, nil, nil, true, false, true, true, true)
+						ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, tc.live), db, nil, nil, nil, true)
 						if err != nil || ok {
 							t.Fatalf("want miss, got ok=%v err=%v", ok, err)
 						}
@@ -610,7 +610,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 					t.Run(tc.name, func(t *testing.T) {
 						m := recorded("m-redact-jwt", "/search", jsonHdr, tc.rec)
 						db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-						ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, tc.live), db, nil, nil, nil, true, false, true, true, true)
+						ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, tc.live), db, nil, nil, nil, true)
 						if err != nil || ok {
 							t.Fatalf("want miss, got ok=%v err=%v", ok, err)
 						}
@@ -644,7 +644,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 				m := recorded("m-fold", "/search", jsonHdr, rec)
 				db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
 
-				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db, nil, userBodyNoise, nil, true, false, true, true, true)
+				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db, nil, userBodyNoise, nil, true)
 				if err != nil || ok {
 					t.Fatalf("expected miss, got ok=%v err=%v", ok, err)
 				}
@@ -709,7 +709,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 						m := recorded("m-pat-miss", "/search", jsonHdr, tc.rec)
 						db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
 
-						ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, tc.live), db, nil, tc.userBodyNoise, nil, true, false, true, true, true)
+						ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, tc.live), db, nil, tc.userBodyNoise, nil, true)
 						if err != nil || ok {
 							t.Fatalf("expected miss, got ok=%v err=%v", ok, err)
 						}
@@ -819,7 +819,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 						m.Noise = tc.mockNoise
 						db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
 
-						ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, tc.live), db, nil, tc.userBodyNoise, nil, true, false, true, true, true)
+						ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, tc.live), db, nil, tc.userBodyNoise, nil, true)
 						if err != nil || ok {
 							t.Fatalf("expected miss, got ok=%v err=%v", ok, err)
 						}
@@ -850,7 +850,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 				m := recorded("m-fold-dup", "/search", jsonHdr, rec)
 				db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
 
-				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db, nil, userBodyNoise, nil, true, false, true, true, true)
+				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db, nil, userBodyNoise, nil, true)
 				if err != nil || ok {
 					t.Fatalf("expected miss, got ok=%v err=%v", ok, err)
 				}
@@ -873,7 +873,7 @@ func TestStrictNoiseLearnedFieldValueDriftStillMatchesAndUserNoiseWins(t *testin
 				m := recorded("m-pat-sib", "/search", jsonHdr, rec)
 				db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
 
-				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db, nil, userBodyNoise, nil, true, false, true, true, true)
+				ok, _, diag, err := newHTTP().match(context.Background(), sent("/search", jsonHdr, live), db, nil, userBodyNoise, nil, true)
 				if err != nil || ok {
 					t.Fatalf("expected miss, got ok=%v err=%v", ok, err)
 				}

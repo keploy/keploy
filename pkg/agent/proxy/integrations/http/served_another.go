@@ -8,8 +8,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg"
@@ -18,19 +16,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.uber.org/zap"
 )
-
-// servedAs is how matchCascade served a call with the proven switch off
-// (matchServing): answer is "" for the call's own recording, or the answer
-// that says the call was served the recording of another call
-// (models.AnsweredAsAnother); fields, for models.AnswerClosestBody, are the
-// body fields the call differs from that recording at
-// (bodyFieldsDiffering).
-type servedAs struct {
-	answer string
-	fields []string
-}
 
 // bodyFieldsDiffering names, sorted, the request-body fields ("body.ts") at
 // which live, the call's body, differs from x's, as sameCallBodies compares
@@ -91,105 +77,6 @@ func requestBodyNoiseEntries(fields []string) string {
 		entries = append(entries, strconv.Quote(strings.TrimPrefix(f, "body."))+": []")
 	}
 	return strings.Join(entries, ", ")
-}
-
-// idPlacesDiffering names where the call differs from x, the recording it
-// was served, at the places SchemaMatch's second pass lets an id differ:
-// each segment at which recordedPath and livePath, two paths of as many
-// segments, differ, as the learn step names a path's places (url.path.<i>,
-// the first segment after the leading "/" at 0), in path order; then each
-// query parameter whose values differ once keploy.yml's url noise (noise)
-// is masked in both, as QueryParamsMatch compares them (a repeated
-// parameter's in any order), named as the learn step and the strict
-// comparison name one (url.query.<name>), by name. keploy's own parameters
-// (keploy*), which no pass compares, are not named.
-func idPlacesDiffering(recordedPath, livePath string, recordedQuery map[string]string, liveQuery url.Values, noise []*regexp.Regexp) []string {
-	rs := strings.Split(strings.TrimPrefix(recordedPath, "/"), "/")
-	ls := strings.Split(strings.TrimPrefix(livePath, "/"), "/")
-	var out []string
-	for i := range rs {
-		if i < len(ls) && rs[i] != ls[i] {
-			out = append(out, "url.path."+strconv.Itoa(i))
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(recordedQuery)) {
-		if strings.HasPrefix(strings.ToLower(name), "keploy") {
-			continue
-		}
-		if rv, lv := queryMembersDiffering(recordedQuery[name], liveQuery[name], noise); len(rv)+len(lv) > 0 {
-			out = append(out, "url.query."+name)
-		}
-	}
-	return out
-}
-
-// queryMembersDiffering are the members of recorded, a recorded query
-// parameter's value (", "-joined, as pkg.URLParams keeps a repeated one),
-// and of live, the call's values of it, each masked with noise
-// (maskAndSort), that the other side does not hold as often: none where
-// the two hold the same values in any order, as QueryParamsMatch compares
-// them. As there, values the recording keeps as the call's, joined, are
-// the same before any member is read: a value that holds ", " (?tag=a%2C%20b)
-// is kept as two members would be.
-func queryMembersDiffering(recorded string, live []string, noise []*regexp.Regexp) (rec, lv []string) {
-	if recorded == strings.Join(live, ", ") {
-		return nil, nil
-	}
-	rv, av := maskAndSort(strings.Split(recorded, ", "), noise), maskAndSort(live, noise)
-	left := map[string]int{}
-	for _, v := range av {
-		left[v]++
-	}
-	for _, v := range rv {
-		if left[v] > 0 {
-			left[v]--
-			continue
-		}
-		rec = append(rec, v)
-	}
-	for _, v := range av {
-		if left[v] > 0 {
-			left[v]--
-			lv = append(lv, v)
-		}
-	}
-	return rec, lv
-}
-
-// queryNoiseEntries are the keploy.yml url-noise keys (test.globalNoise
-// .global.url) that mask the values of the query parameters differs names
-// (url.query.<name>), each Go-quoted, which YAML reads as the same string,
-// once each, in the order differs names them: QueryParamsMatch masks each
-// query value with every url-noise regex, so a key anchored to a whole
-// value of the shape of the members that differ (queryValueEntry) masks
-// them, on both sides, in each run, and no path (each begins with "/").
-// ok is false when any differing query id cannot be confined safely without
-// matching "/" or non-id values, in which case the next step names the
-// record step alone.
-func queryNoiseEntries(recordedQuery map[string]string, liveQuery url.Values, differs []string, noise []*regexp.Regexp) ([]string, bool) {
-	var out []string
-	for _, d := range differs {
-		name, ok := strings.CutPrefix(d, "url.query.")
-		if !ok {
-			continue
-		}
-		rv, lv := queryMembersDiffering(recordedQuery[name], liveQuery[name], noise)
-		members := slices.Concat(rv, lv)
-		for _, m := range members {
-			c := queryValueTypeClass(m)
-			if c == "" {
-				continue
-			}
-			pat := queryValueEntry(c, members)
-			if pat == "" {
-				return nil, false
-			}
-			if e := strconv.Quote(pat); !slices.Contains(out, e) {
-				out = append(out, e)
-			}
-		}
-	}
-	return out, true
 }
 
 const (
@@ -478,96 +365,6 @@ func tokenCorePattern(cores []string, prefix, suffix string) string {
 	return ""
 }
 
-// reportServedAnother reports, in-band (models.ReportAnswer), a call
-// matchCascade served with the recording x of another call (how: its
-// answer, a models.AnsweredAsAnother answer, and for a body the fields it
-// differs at): ClosestMock names x, Diff says which call x recorded, Differs
-// where the two differ, and NextSteps the two ways to give the call its own
-// recording: record it, a new input; or, where what differs changes on every
-// run, the keploy.yml noise entries that make x its own (urlNoiseEntry for
-// the path, queryNoiseEntries for the query, both under urlNoise, keploy.yml's
-// url noise the call was matched with; requestBodyNoiseEntries). The call is served either way; the report is
-// what keeps keploy mock replay from counting it as the call's own answer.
-// A how with no such answer (a call served its own recording, or one no
-// pass served) reports nothing.
-// The call and x's call are named as the miss's report names them: the
-// segments x redacted stay redacted.
-//
-// The report carries the round its call was made in (call, where the
-// request's first read of the round found it: integrations.StampMark), as a
-// miss's does, so the proxy places it by that mark. With the switch off,
-// the one mode a call is served so, the decode marks no call (the zero
-// CallRound), its misses included: the report is placed as they are, by
-// when it reaches the proxy.
-func reportServedAnother(ctx context.Context, input *req, x *models.Mock, how servedAs, call integrations.CallRound, urlNoise []string) {
-	answer := how.answer
-	if !models.AnsweredAsAnother(answer) || x == nil || x.Spec.HTTPReq == nil {
-		return
-	}
-	path, dest := "/", input.header.Get("Host")
-	if input.url != nil {
-		if escaped := input.url.EscapedPath(); escaped != "" {
-			path = escaped
-		}
-		if dest == "" {
-			dest = input.url.Host
-		}
-	}
-	places := placesOf(x)
-	liveCall := places.summary(input.method, path)
-	r := mismatch.NewReport(mismatch.ProtocolHTTP, liveCall).WithDestination(dest).Build()
-	r.Operation = models.HTTPOperationLabel(liveRequest(nil, input))
-	r.Answer, r.ClosestMock = answer, x.Name
-	r.PathTag = models.URLPathTag(ctx, input.method, input.url)
-	r.ClosestMockReq = renderedOf(x)
-	recordedPath, _ := recordedURLPath(x.Spec.HTTPReq.URL)
-	if recordedPath == "" {
-		recordedPath = "/"
-	}
-	recordedCall := string(x.Spec.HTTPReq.Method) + " " + recordedPath
-	switch answer {
-	case models.AnswerOtherID:
-		livePath, liveQuery := "", url.Values(nil)
-		if input.url != nil {
-			livePath, liveQuery = input.url.Path, input.url.Query()
-		}
-		// The patterns were compiled, and an invalid one logged, as the
-		// passes matched the call: the cache gives them back.
-		recordedQuery, noise := x.Spec.HTTPReq.URLParams, compileURLNoise(zap.NewNop(), urlNoise)
-		r.Differs = idPlacesDiffering(recordedPath, livePath, recordedQuery, liveQuery, noise)
-		r.Diff = liveCall + " was answered with the recording of " + recordedCall + ": no recording has the call's URL, which differs from that recording's only at values that look like ids (" + strings.Join(r.Differs, ", ") + ")"
-		var entries []string
-		if slices.ContainsFunc(r.Differs, func(d string) bool { return strings.HasPrefix(d, "url.path.") }) {
-			entries = append(entries, urlNoiseEntry(recordedPath, r.Differs))
-		}
-		query, queryOK := queryNoiseEntries(recordedQuery, liveQuery, r.Differs, noise)
-		if !queryOK {
-			entries, query = nil, nil
-		} else {
-			entries = append(entries, query...)
-		}
-		r.NextSteps = "If the call is a new input, record it (keploy mock record) so it is answered with its own recording."
-		if len(entries) > 0 {
-			r.NextSteps += " If the app makes a new id there on every run, mark it as url noise in keploy.yml, under test.globalNoise.global.url: {" + strings.Join(entries, ": [], ") + ": []}; each run's call is then answered with this recording as its own."
-		}
-		if len(query) > 0 {
-			r.NextSteps += " An entry for a query value masks every query value that matches its pattern, in every call."
-		}
-	case models.AnswerClosestBody:
-		r.Differs = how.fields
-		if len(r.Differs) == 0 {
-			r.Differs = []string{"body"}
-		}
-		r.Diff = liveCall + " was answered with the recording of " + recordedCall + " whose request body is closest to the call's: no recording of the call's method and path has the call's body outside its noise"
-		r.NextSteps = "If the call is a new input, record it (keploy mock record) so it is answered with its own recording."
-		if len(how.fields) > 0 {
-			r.NextSteps += " If the fields it differs at (" + strings.Join(how.fields, ", ") + ") change on every run, mark them as noise in keploy.yml, under test.globalNoise.global.requestbody: {" + requestBodyNoiseEntries(how.fields) + "}; the call is then answered with this recording as its own."
-		}
-	}
-	integrations.StampMark(r, call)
-	models.ReportAnswer(ctx, r)
-}
-
 // collectWinningExcusals computes the deterministic outgoing header and
 // non-header field ("path", "query.<name>", "body") env-rewrite excusals for
 // the single winning mock x (pure read; zero side effects). Called once after
@@ -802,66 +599,4 @@ func reportFieldExcusals(ctx context.Context, input *req, x *models.Mock, header
 	r.PathTag = models.URLPathTag(ctx, input.method, input.url)
 	integrations.StampMark(r, call)
 	models.ReportAnswer(ctx, r)
-}
-
-// renderedOf is x's recorded request (x records one) as renderMockRequest
-// renders it, for the report of a call served x: rendered once for each
-// recorded request and kept (servedRenders) by what renderMockRequest reads
-// of it (renderKey), so the calls served x are reported without rendering
-// x again, and a recording whose request or redacted values are not what
-// was rendered is rendered again.
-func renderedOf(x *models.Mock) string {
-	key := renderKey{places: placesKey(x.Spec.HTTPReq, x.Noise), method: x.Spec.HTTPReq.Method}
-	if s, ok := servedRenders.get(key); ok {
-		return s
-	}
-	rendersMade.Add(1)
-	s := renderMockRequest(x.Spec.HTTPReq, x.Noise)
-	servedRenders.put(key, s)
-	return s
-}
-
-// renderKey is what renderMockRequest reads of a recording: its request's
-// URL, query parameters, headers and body and the patterns of the values
-// the obfuscator redacted (placesKey's digest of them), and its method.
-type renderKey struct {
-	places placesDigest
-	method models.Method
-}
-
-// servedRenders are the recorded requests renderedOf rendered, by their
-// renderKey.
-var servedRenders keptRenders
-
-// rendersMade counts the requests renderedOf rendered, so a row can count
-// that a recording is rendered once however many calls it serves.
-var rendersMade atomic.Int64
-
-// maxKeptRenders bounds the rendered text keptRenders holds: past it, it
-// starts again from none.
-const maxKeptRenders = 8 << 20
-
-// keptRenders are rendered requests by their renderKey, holding at most
-// maxKeptRenders bytes of them. Safe for concurrent use.
-type keptRenders struct {
-	mu    sync.Mutex
-	bytes int
-	of    map[renderKey]string
-}
-
-func (k *keptRenders) get(key renderKey) (string, bool) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	s, ok := k.of[key]
-	return s, ok
-}
-
-func (k *keptRenders) put(key renderKey, s string) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.of == nil || k.bytes+len(s) > maxKeptRenders {
-		k.of, k.bytes = map[renderKey]string{}, 0
-	}
-	k.bytes += len(s)
-	k.of[key] = s
 }

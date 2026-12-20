@@ -54,7 +54,7 @@ func TestAFormKeyIsHeldToTheEntryThatNamesItWithTheSwitchOnAndOff(t *testing.T) 
 				m := recorded("m", "/x", form, c.rec)
 				m.Noise = c.noise
 				db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-				ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, c.live), db, nil, c.user, nil, true, false, true, true, true)
+				ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, c.live), db, nil, c.user, nil, true)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -161,7 +161,7 @@ func holdsGuardedFormKey(t *testing.T, entry, pat, rec, live string, served, nam
 	t.Run("switch off", func(t *testing.T) {
 		m := recorded("m", "/x", form, rec)
 		db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-		ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, live), db, nil, user, nil, true, false, true, true, true)
+		ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, live), db, nil, user, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -250,7 +250,7 @@ func TestAFormKeyNoEntryGuardsIsReadByItsRawText(t *testing.T) {
 				m := recorded("m", "/x", form, rec)
 				m.Noise = noise
 				db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-				ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, live), db, nil, c.user, nil, true, false, true, true, true)
+				ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, live), db, nil, c.user, nil, true)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -307,7 +307,7 @@ func TestEveryUnredactedRecordedValueOfAnArrayIsHeldWithTheSwitchOnAndOff(t *tes
 				m := recorded("m", "/x", ct, c.rec)
 				m.Noise = []string{`^REDACTED_abc$`}
 				db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-				ok, _, _, err := newHTTP().match(context.Background(), sent("/x", ct, live), db, nil, tok, nil, true, false, true, true, true)
+				ok, _, _, err := newHTTP().match(context.Background(), sent("/x", ct, live), db, nil, tok, nil, true)
 				if err != nil {
 					t.Fatal(err)
 				}

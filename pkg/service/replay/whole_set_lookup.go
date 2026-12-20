@@ -335,30 +335,29 @@ func repeatedPollNextStep(c models.UnmatchedCall) string {
 	return repeatedPollNextStepFor(c, true)
 }
 
-func callHintLabel(c models.UnmatchedCall) (callLabel, method, host, cleanPath string, ok bool) {
+func callHintLabel(c models.UnmatchedCall) (string, bool) {
 	if !isHTTPOrHTTP2Protocol(c.Protocol) {
-		return "", "", "", "", false
+		return "", false
 	}
-	var rawPath string
-	method, rawPath, ok = normalizeCallSignature(c.Protocol, c.ActualSummary)
+	method, rawPath, ok := normalizeCallSignature(c.Protocol, c.ActualSummary)
 	if !ok {
-		return "", "", "", "", false
+		return "", false
 	}
-	cleanPath, _, _ = strings.Cut(rawPath, ";")
+	cleanPath, _, _ := strings.Cut(rawPath, ";")
 	shape := models.PathShape(cleanPath)
 	if shape == "" {
 		shape = "/"
 	}
-	host = sanitizeDestinationHost(c.Destination)
-	callLabel = method + " " + shape
+	host := sanitizeDestinationHost(c.Destination)
+	callLabel := method + " " + shape
 	if host != "" {
 		callLabel = method + " " + host + " " + shape
 	}
-	return callLabel, method, host, cleanPath, true
+	return callLabel, true
 }
 
 func repeatedPollUIOnlyHint(c models.UnmatchedCall) string {
-	callLabel, _, _, _, ok := callHintLabel(c)
+	callLabel, ok := callHintLabel(c)
 	if !ok {
 		return ""
 	}
@@ -367,7 +366,7 @@ func repeatedPollUIOnlyHint(c models.UnmatchedCall) string {
 }
 
 func repeatedPollNextStepFor(c models.UnmatchedCall, includeUI bool) string {
-	callLabel, _, _, _, ok := callHintLabel(c)
+	callLabel, ok := callHintLabel(c)
 	if !ok {
 		return ""
 	}

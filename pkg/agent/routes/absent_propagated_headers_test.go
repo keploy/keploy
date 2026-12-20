@@ -426,56 +426,54 @@ func TestUpdateMockParamsDropsProtectedAbsentHeadersWithWarn(t *testing.T) {
 // active on MockManager (not 422ed and not dropped).
 func TestUpdateMockParamsAcceptsOlderReplayPropagatedKeyHeader(t *testing.T) {
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
-	{
-		proven := "1"
-		for _, hdr := range []string{"x-partition-id", "x-partition-key"} {
-			t.Run("proven="+proven+"/"+hdr, func(t *testing.T) {
-				mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
-				t.Cleanup(mm.Close)
-				svc := agent.New(zap.NewNop(), noConnsHooks{}, &absentExactProxy{mm: mm}, nil, nil, config.New())
-				mk := &models.Mock{
-					Version: "api.keploy.io/v1beta1",
-					Name:    "m1",
-					Kind:    models.HTTP,
-					Spec: models.MockSpec{
-						Metadata: map[string]string{
-							"type":                           models.HTTPClient,
-							models.MetadataPropagatedHeaders: hdr,
-						},
-						HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://api.local/v1/x"},
-						HTTPResp:         &models.HTTPResp{StatusCode: 200},
-						ReqTimestampMock: t0,
-						ResTimestampMock: t0.Add(time.Millisecond),
+	proven := "1"
+	for _, hdr := range []string{"x-partition-id", "x-partition-key"} {
+		t.Run("proven="+proven+"/"+hdr, func(t *testing.T) {
+			mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			svc := agent.New(zap.NewNop(), noConnsHooks{}, &absentExactProxy{mm: mm}, nil, nil, config.New())
+			mk := &models.Mock{
+				Version: "api.keploy.io/v1beta1",
+				Name:    "m1",
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						"type":                           models.HTTPClient,
+						models.MetadataPropagatedHeaders: hdr,
 					},
-				}
-				mk.TestModeInfo.Lifetime, mk.TestModeInfo.LifetimeDerived = models.LifetimePerTest, true
-				if err := svc.StoreMocks(context.Background(), []*models.Mock{mk}, nil); err != nil {
-					t.Fatal(err)
-				}
-				rt := &Agent{logger: zap.NewNop(), svc: svc}
-				post := func(body string) *httptest.ResponseRecorder {
-					rr := httptest.NewRecorder()
-					rt.UpdateMockParams(rr, httptest.NewRequest(http.MethodPost, "/agent/updatemockparams", strings.NewReader(body)))
-					return rr
-				}
-				stage := `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z"}}`
-				open := `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:01:00Z","mockMapping":["m1"],"absentPropagatedHeaders":{"` + hdr + `":"p-7"}}}`
-				if proven == "1" {
-					stage = `{"filterParams":{"exact":{"stage":true}}}`
-					open = `{"filterParams":{"exact":{"test":"test-1","owned":["m1"]},"absentPropagatedHeaders":{"` + hdr + `":"p-7"}}}`
-				}
-				if rr := post(stage); rr.Code != http.StatusOK {
-					t.Fatalf("stage status = %d, want 200 (body: %s)", rr.Code, rr.Body.String())
-				}
-				if rr := post(open); rr.Code != http.StatusOK {
-					t.Fatalf("open status = %d, want 200 (body: %s)", rr.Code, rr.Body.String())
-				}
-				fn := mm.AbsentOK(mk)
-				if fn == nil || !fn(hdr, "p-7") {
-					t.Fatalf("shipped propagated header %q was not installed on MockManager", hdr)
-				}
-			})
-		}
+					HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://api.local/v1/x"},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200},
+					ReqTimestampMock: t0,
+					ResTimestampMock: t0.Add(time.Millisecond),
+				},
+			}
+			mk.TestModeInfo.Lifetime, mk.TestModeInfo.LifetimeDerived = models.LifetimePerTest, true
+			if err := svc.StoreMocks(context.Background(), []*models.Mock{mk}, nil); err != nil {
+				t.Fatal(err)
+			}
+			rt := &Agent{logger: zap.NewNop(), svc: svc}
+			post := func(body string) *httptest.ResponseRecorder {
+				rr := httptest.NewRecorder()
+				rt.UpdateMockParams(rr, httptest.NewRequest(http.MethodPost, "/agent/updatemockparams", strings.NewReader(body)))
+				return rr
+			}
+			stage := `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z"}}`
+			open := `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:01:00Z","mockMapping":["m1"],"absentPropagatedHeaders":{"` + hdr + `":"p-7"}}}`
+			if proven == "1" {
+				stage = `{"filterParams":{"exact":{"stage":true}}}`
+				open = `{"filterParams":{"exact":{"test":"test-1","owned":["m1"]},"absentPropagatedHeaders":{"` + hdr + `":"p-7"}}}`
+			}
+			if rr := post(stage); rr.Code != http.StatusOK {
+				t.Fatalf("stage status = %d, want 200 (body: %s)", rr.Code, rr.Body.String())
+			}
+			if rr := post(open); rr.Code != http.StatusOK {
+				t.Fatalf("open status = %d, want 200 (body: %s)", rr.Code, rr.Body.String())
+			}
+			fn := mm.AbsentOK(mk)
+			if fn == nil || !fn(hdr, "p-7") {
+				t.Fatalf("shipped propagated header %q was not installed on MockManager", hdr)
+			}
+		})
 	}
 }
 

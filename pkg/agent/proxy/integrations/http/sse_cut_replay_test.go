@@ -21,17 +21,15 @@ import (
 func eitherSwitch(t *testing.T, name string, run func(t *testing.T)) {
 	t.Helper()
 	t.Run(name, func(t *testing.T) {
-		{
-			env := "1"
-			mode := "switch-off"
-			if env != "" {
-				mode = "switch-on"
-			}
-			t.Run(mode, func(t *testing.T) {
-				_ = env
-				run(t)
-			})
+		env := "1"
+		mode := "switch-off"
+		if env != "" {
+			mode = "switch-on"
 		}
+		t.Run(mode, func(t *testing.T) {
+			_ = env
+			run(t)
+		})
 	})
 }
 

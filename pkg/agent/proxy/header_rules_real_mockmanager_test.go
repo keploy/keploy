@@ -111,13 +111,80 @@ func TestHTTP_RealMockManager_HardDeniesProtectListInBothModes(t *testing.T) {
 		"X-Client-Secret",
 	}
 
-	{
-		proven := "1"
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
+	proven := "1"
+	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+		t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 
-			for _, hdr := range protectedHeaders {
-				t.Run("refuses_absent_"+hdr, func(t *testing.T) {
+		for _, hdr := range protectedHeaders {
+			t.Run("refuses_absent_"+hdr, func(t *testing.T) {
+				p := startedDrainProxy(t, 10)
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				p.setMockManager(mm)
+				t.Cleanup(func() { p.setMockManager(nil) })
+
+				lh := strings.ToLower(hdr)
+				mk := &models.Mock{
+					Version: "api.keploy.io/v1beta1",
+					Name:    "mock-prot-" + lh,
+					Kind:    models.HTTP,
+					Spec: models.MockSpec{
+						Metadata: map[string]string{
+							"type":                           models.HTTPClient,
+							models.MetadataPropagatedHeaders: lh,
+							"env_header_key":                 lh,
+						},
+						HTTPReq: &models.HTTPReq{
+							Method: "POST",
+							URL:    "http://orders.local/v1/orders",
+							Header: map[string]string{
+								"Host":         "orders.local",
+								"Content-Type": "application/json",
+								hdr:            "cred-rec-val",
+							},
+							Body: `{"id":1}`,
+						},
+						HTTPResp: &models.HTTPResp{
+							StatusCode: 200,
+							Header:     map[string]string{"Content-Type": "application/json", "Content-Length": "11"},
+							Body:       `{"ok":true}`,
+						},
+						ReqTimestampMock: t0,
+						ResTimestampMock: t0.Add(time.Millisecond),
+					},
+				}
+				mk.TestModeInfo.Lifetime = models.LifetimePerTest
+				mk.TestModeInfo.LifetimeDerived = true
+				mm.SetMocksWithWindow([]*models.Mock{mk}, nil, t0.Add(-time.Second), t0.Add(time.Second))
+				if proven == "1" {
+					mm.ServeExactTest("test-prot", []*models.Mock{mk})
+				}
+				mm.SetOpenTestAbsentAgentHeaders(
+					map[string]string{hdr: "cred-rec-val"},
+					map[string]string{hdr: "cred-rec-val"},
+					[]string{hdr},
+				)
+				p.ContinueTestErrorCapture()
+
+				liveReq := "POST /v1/orders HTTP/1.1\r\n" +
+					"Host: orders.local\r\n" +
+					"Content-Type: application/json\r\n" +
+					"Content-Length: 8\r\n\r\n" +
+					`{"id":1}`
+
+				ctx := models.WithEnvRewrites(context.Background(), rewrites)
+				h := httpint.New(zap.NewNop())
+				code, _ := r3SendVia(t, ctx, h, p, mm, models.OutgoingOptions{DisableAutoHeaderNoise: true}, liveReq)
+				if code != http.StatusBadGateway {
+					t.Fatalf("protected absent header %q must fail closed with 502 on real MockManager, got %d", hdr, code)
+				}
+				if consumed := mm.GetConsumedMocks(); len(consumed) != 0 {
+					t.Fatalf("protected miss consumed mock unexpectedly: %+v", consumed)
+				}
+			})
+
+			if proven == "1" {
+				t.Run("refuses_changed_"+hdr, func(t *testing.T) {
 					p := startedDrainProxy(t, 10)
 					mm := NewMockManager(nil, nil, zap.NewNop())
 					t.Cleanup(mm.Close)
@@ -127,14 +194,10 @@ func TestHTTP_RealMockManager_HardDeniesProtectListInBothModes(t *testing.T) {
 					lh := strings.ToLower(hdr)
 					mk := &models.Mock{
 						Version: "api.keploy.io/v1beta1",
-						Name:    "mock-prot-" + lh,
+						Name:    "mock-prot-val-" + lh,
 						Kind:    models.HTTP,
 						Spec: models.MockSpec{
-							Metadata: map[string]string{
-								"type":                           models.HTTPClient,
-								models.MetadataPropagatedHeaders: lh,
-								"env_header_key":                 lh,
-							},
+							Metadata: map[string]string{"type": models.HTTPClient},
 							HTTPReq: &models.HTTPReq{
 								Method: "POST",
 								URL:    "http://orders.local/v1/orders",
@@ -143,7 +206,7 @@ func TestHTTP_RealMockManager_HardDeniesProtectListInBothModes(t *testing.T) {
 									"Content-Type": "application/json",
 									hdr:            "cred-rec-val",
 								},
-								Body: `{"id":1}`,
+								Body: `{"id":2}`,
 							},
 							HTTPResp: &models.HTTPResp{
 								StatusCode: 200,
@@ -157,153 +220,88 @@ func TestHTTP_RealMockManager_HardDeniesProtectListInBothModes(t *testing.T) {
 					mk.TestModeInfo.Lifetime = models.LifetimePerTest
 					mk.TestModeInfo.LifetimeDerived = true
 					mm.SetMocksWithWindow([]*models.Mock{mk}, nil, t0.Add(-time.Second), t0.Add(time.Second))
-					if proven == "1" {
-						mm.ServeExactTest("test-prot", []*models.Mock{mk})
-					}
-					mm.SetOpenTestAbsentAgentHeaders(
-						map[string]string{hdr: "cred-rec-val"},
-						map[string]string{hdr: "cred-rec-val"},
-						[]string{hdr},
-					)
+					mm.ServeExactTest("test-prot-val", []*models.Mock{mk})
 					p.ContinueTestErrorCapture()
 
-					liveReq := "POST /v1/orders HTTP/1.1\r\n" +
-						"Host: orders.local\r\n" +
-						"Content-Type: application/json\r\n" +
-						"Content-Length: 8\r\n\r\n" +
-						`{"id":1}`
-
+					liveReq := fmt.Sprintf(
+						"POST /v1/orders HTTP/1.1\r\nHost: orders.local\r\nContent-Type: application/json\r\n%s: cred-rep-val\r\nContent-Length: 8\r\n\r\n{\"id\":2}",
+						hdr,
+					)
 					ctx := models.WithEnvRewrites(context.Background(), rewrites)
 					h := httpint.New(zap.NewNop())
 					code, _ := r3SendVia(t, ctx, h, p, mm, models.OutgoingOptions{DisableAutoHeaderNoise: true}, liveReq)
 					if code != http.StatusBadGateway {
-						t.Fatalf("protected absent header %q must fail closed with 502 on real MockManager, got %d", hdr, code)
-					}
-					if consumed := mm.GetConsumedMocks(); len(consumed) != 0 {
-						t.Fatalf("protected miss consumed mock unexpectedly: %+v", consumed)
+						t.Fatalf("protected changed header %q must fail closed with 502 on real MockManager, got %d", hdr, code)
 					}
 				})
-
-				if proven == "1" {
-					t.Run("refuses_changed_"+hdr, func(t *testing.T) {
-						p := startedDrainProxy(t, 10)
-						mm := NewMockManager(nil, nil, zap.NewNop())
-						t.Cleanup(mm.Close)
-						p.setMockManager(mm)
-						t.Cleanup(func() { p.setMockManager(nil) })
-
-						lh := strings.ToLower(hdr)
-						mk := &models.Mock{
-							Version: "api.keploy.io/v1beta1",
-							Name:    "mock-prot-val-" + lh,
-							Kind:    models.HTTP,
-							Spec: models.MockSpec{
-								Metadata: map[string]string{"type": models.HTTPClient},
-								HTTPReq: &models.HTTPReq{
-									Method: "POST",
-									URL:    "http://orders.local/v1/orders",
-									Header: map[string]string{
-										"Host":         "orders.local",
-										"Content-Type": "application/json",
-										hdr:            "cred-rec-val",
-									},
-									Body: `{"id":2}`,
-								},
-								HTTPResp: &models.HTTPResp{
-									StatusCode: 200,
-									Header:     map[string]string{"Content-Type": "application/json", "Content-Length": "11"},
-									Body:       `{"ok":true}`,
-								},
-								ReqTimestampMock: t0,
-								ResTimestampMock: t0.Add(time.Millisecond),
-							},
-						}
-						mk.TestModeInfo.Lifetime = models.LifetimePerTest
-						mk.TestModeInfo.LifetimeDerived = true
-						mm.SetMocksWithWindow([]*models.Mock{mk}, nil, t0.Add(-time.Second), t0.Add(time.Second))
-						mm.ServeExactTest("test-prot-val", []*models.Mock{mk})
-						p.ContinueTestErrorCapture()
-
-						liveReq := fmt.Sprintf(
-							"POST /v1/orders HTTP/1.1\r\nHost: orders.local\r\nContent-Type: application/json\r\n%s: cred-rep-val\r\nContent-Length: 8\r\n\r\n{\"id\":2}",
-							hdr,
-						)
-						ctx := models.WithEnvRewrites(context.Background(), rewrites)
-						h := httpint.New(zap.NewNop())
-						code, _ := r3SendVia(t, ctx, h, p, mm, models.OutgoingOptions{DisableAutoHeaderNoise: true}, liveReq)
-						if code != http.StatusBadGateway {
-							t.Fatalf("protected changed header %q must fail closed with 502 on real MockManager, got %d", hdr, code)
-						}
-					})
-				}
 			}
+		}
 
-			t.Run("positive_control_non_protected_combined_rules_pass", func(t *testing.T) {
-				p := startedDrainProxy(t, 10)
-				mm := NewMockManager(nil, nil, zap.NewNop())
-				t.Cleanup(mm.Close)
-				p.setMockManager(mm)
-				t.Cleanup(func() { p.setMockManager(nil) })
+		t.Run("positive_control_non_protected_combined_rules_pass", func(t *testing.T) {
+			p := startedDrainProxy(t, 10)
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			p.setMockManager(mm)
+			t.Cleanup(func() { p.setMockManager(nil) })
 
-				mk := &models.Mock{
-					Version: "api.keploy.io/v1beta1",
-					Name:    "mock-real-combined",
-					Kind:    models.HTTP,
-					Spec: models.MockSpec{
-						Metadata: map[string]string{
-							"type":                          models.HTTPClient,
-							models.MetadataHopMintedHeaders: "x-route-chain",
-							"env_header_key":                "x-meta-env",
-						},
-						HTTPReq: &models.HTTPReq{
-							Method: "POST",
-							URL:    "http://orders.local/v1/orders",
-							Header: map[string]string{
-								"Host":          "orders.local",
-								"Content-Type":  "application/json",
-								"X-Route-Chain": "edge-east-1",
-								"X-Pod-Name":    "pod-rec-01",
-								"X-Meta-Env":    "meta-rec-val",
-							},
-							Body: `{"id":3}`,
-						},
-						HTTPResp: &models.HTTPResp{
-							StatusCode: 200,
-							Header:     map[string]string{"Content-Type": "application/json", "Content-Length": "16"},
-							Body:       `{"ok":"real-mm"}`,
-						},
-						ReqTimestampMock: t0,
-						ResTimestampMock: t0.Add(time.Millisecond),
+			mk := &models.Mock{
+				Version: "api.keploy.io/v1beta1",
+				Name:    "mock-real-combined",
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						"type":                          models.HTTPClient,
+						models.MetadataHopMintedHeaders: "x-route-chain",
+						"env_header_key":                "x-meta-env",
 					},
-				}
-				mk.TestModeInfo.Lifetime = models.LifetimePerTest
-				mk.TestModeInfo.LifetimeDerived = true
-				mm.SetMocksWithWindow([]*models.Mock{mk}, nil, t0.Add(-time.Second), t0.Add(time.Second))
-				if proven == "1" {
-					mm.ServeExactTest("test-combined", []*models.Mock{mk})
-				}
-				mm.SetOpenTestAbsentAgentHeaders(nil, map[string]string{"X-Route-Chain": "edge-east-1"}, nil)
-				p.ContinueTestErrorCapture()
+					HTTPReq: &models.HTTPReq{
+						Method: "POST",
+						URL:    "http://orders.local/v1/orders",
+						Header: map[string]string{
+							"Host":          "orders.local",
+							"Content-Type":  "application/json",
+							"X-Route-Chain": "edge-east-1",
+							"X-Pod-Name":    "pod-rec-01",
+							"X-Meta-Env":    "meta-rec-val",
+						},
+						Body: `{"id":3}`,
+					},
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 200,
+						Header:     map[string]string{"Content-Type": "application/json", "Content-Length": "16"},
+						Body:       `{"ok":"real-mm"}`,
+					},
+					ReqTimestampMock: t0,
+					ResTimestampMock: t0.Add(time.Millisecond),
+				},
+			}
+			mk.TestModeInfo.Lifetime = models.LifetimePerTest
+			mk.TestModeInfo.LifetimeDerived = true
+			mm.SetMocksWithWindow([]*models.Mock{mk}, nil, t0.Add(-time.Second), t0.Add(time.Second))
+			if proven == "1" {
+				mm.ServeExactTest("test-combined", []*models.Mock{mk})
+			}
+			mm.SetOpenTestAbsentAgentHeaders(nil, map[string]string{"X-Route-Chain": "edge-east-1"}, nil)
+			p.ContinueTestErrorCapture()
 
-				liveReq := "POST /v1/orders HTTP/1.1\r\n" +
-					"Host: orders.local\r\n" +
-					"Content-Type: application/json\r\n" +
-					"X-Pod-Name: pod-rep-02\r\n" +
-					"X-Routing-Cell: cell-rep-b\r\n" +
-					"Content-Length: 8\r\n\r\n" +
-					`{"id":3}`
+			liveReq := "POST /v1/orders HTTP/1.1\r\n" +
+				"Host: orders.local\r\n" +
+				"Content-Type: application/json\r\n" +
+				"X-Pod-Name: pod-rep-02\r\n" +
+				"X-Routing-Cell: cell-rep-b\r\n" +
+				"Content-Length: 8\r\n\r\n" +
+				`{"id":3}`
 
-				ctx := models.WithEnvRewrites(context.Background(), rewrites)
-				h := httpint.New(zap.NewNop())
-				code, body := r3SendVia(t, ctx, h, p, mm, models.OutgoingOptions{}, liveReq)
-				if code != http.StatusOK || body != `{"ok":"real-mm"}` {
-					t.Fatalf("positive control on real MockManager: got status=%d body=%q, want 200", code, body)
-				}
-				served := mm.GetPersistentConsumed()["mock-real-combined"]
-				if !slices.Equal(served.ExcusedAbsentHeaders, []string{"x-route-chain"}) {
-					t.Fatalf("real MockManager ExcusedAbsentHeaders = %v, want [x-route-chain]", served.ExcusedAbsentHeaders)
-				}
-			})
+			ctx := models.WithEnvRewrites(context.Background(), rewrites)
+			h := httpint.New(zap.NewNop())
+			code, body := r3SendVia(t, ctx, h, p, mm, models.OutgoingOptions{}, liveReq)
+			if code != http.StatusOK || body != `{"ok":"real-mm"}` {
+				t.Fatalf("positive control on real MockManager: got status=%d body=%q, want 200", code, body)
+			}
+			served := mm.GetPersistentConsumed()["mock-real-combined"]
+			if !slices.Equal(served.ExcusedAbsentHeaders, []string{"x-route-chain"}) {
+				t.Fatalf("real MockManager ExcusedAbsentHeaders = %v, want [x-route-chain]", served.ExcusedAbsentHeaders)
+			}
 		})
-	}
+	})
 }

@@ -61,7 +61,7 @@ func answeredMiss(t *testing.T, mode string, store integrations.MockMemDb, pool 
 		}
 		diag = d
 	} else {
-		ok, _, d, err := newHTTP().match(context.Background(), in, store, nil, nil, nil, true, false, true, true, true)
+		ok, _, d, err := newHTTP().match(context.Background(), in, store, nil, nil, nil, true)
 		if err != nil || ok {
 			t.Fatalf("served the call (%v)", err)
 		}

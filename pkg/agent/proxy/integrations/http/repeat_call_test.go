@@ -195,20 +195,18 @@ func TestAMissOnARepeatedCallNamesTheEarlierRecording(t *testing.T) {
 	// changed, so the miss names it as its closest, with the query's diff,
 	// and gets no note, with the switch on or off. An own recording of
 	// another endpoint leaves the note.
-	{
-		on := "1"
-		_ = on
-		own = []*models.Mock{onHost("mock-own", "/sap/A_BusinessPartner/$count?$filter=y", host)}
-		r := miss(t, "/sap/A_BusinessPartner/$count?$filter=x", models.OutgoingOptions{})
-		if r.Repeat != nil || r.ClosestMock != "mock-own" || len(r.FieldDiffs) == 0 || strings.Contains(r.NextSteps, "identical to") {
-			t.Fatalf("switch %q: a call that differs from the test's own recording got closest %q, diffs %v, note %+v, next step %q; want mock-own with its diff and no note", on, r.ClosestMock, r.FieldDiffs, r.Repeat, r.NextSteps)
-		}
-		own = []*models.Mock{onHost("mock-own", "/sap/A_Customer?$filter=y", host)}
-		if r := miss(t, "/sap/A_BusinessPartner/$count?$filter=x", models.OutgoingOptions{}); r.Repeat == nil || r.Repeat.Mock != "mock-7" {
-			t.Fatalf("switch %q: the test's own recording of another endpoint took the note away: %+v", on, r)
-		}
-		own = nil
+	on := "1"
+	_ = on
+	own = []*models.Mock{onHost("mock-own", "/sap/A_BusinessPartner/$count?$filter=y", host)}
+	r := miss(t, "/sap/A_BusinessPartner/$count?$filter=x", models.OutgoingOptions{})
+	if r.Repeat != nil || r.ClosestMock != "mock-own" || len(r.FieldDiffs) == 0 || strings.Contains(r.NextSteps, "identical to") {
+		t.Fatalf("switch %q: a call that differs from the test's own recording got closest %q, diffs %v, note %+v, next step %q; want mock-own with its diff and no note", on, r.ClosestMock, r.FieldDiffs, r.Repeat, r.NextSteps)
 	}
+	own = []*models.Mock{onHost("mock-own", "/sap/A_Customer?$filter=y", host)}
+	if r := miss(t, "/sap/A_BusinessPartner/$count?$filter=x", models.OutgoingOptions{}); r.Repeat == nil || r.Repeat.Mock != "mock-7" {
+		t.Fatalf("switch %q: the test's own recording of another endpoint took the note away: %+v", on, r)
+	}
+	own = nil
 
 	// In record's full round a learn step that names a recorded call the
 	// request changed from keeps its reason and closest: the note joins only

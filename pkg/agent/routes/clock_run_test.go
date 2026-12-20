@@ -35,20 +35,18 @@ func clockRun(body string) *httptest.ResponseRecorder {
 
 // The agent hands its hooks the run id its starter sent, whichever the switch.
 func TestClockRunHandsTheHooksTheRunID(t *testing.T) {
-	{
-		env := "1"
-		t.Run("KEPLOY_PROVEN="+env, func(t *testing.T) {
-			_ = env
-			h := &clockRunHooks{}
-			useHooks(t, h)
-			if rec := clockRun(`{"run":"run-1"}`); rec.Code != http.StatusOK {
-				t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
-			}
-			if len(h.runs) != 1 || h.runs[0] != "run-1" {
-				t.Fatalf("hooks took %v, want run-1", h.runs)
-			}
-		})
-	}
+	env := "1"
+	t.Run("KEPLOY_PROVEN="+env, func(t *testing.T) {
+		_ = env
+		h := &clockRunHooks{}
+		useHooks(t, h)
+		if rec := clockRun(`{"run":"run-1"}`); rec.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+		}
+		if len(h.runs) != 1 || h.runs[0] != "run-1" {
+			t.Fatalf("hooks took %v, want run-1", h.runs)
+		}
+	})
 }
 
 // Hooks that take no run id keep no clock timeline (OSS's own, a native
@@ -56,17 +54,15 @@ func TestClockRunHandsTheHooksTheRunID(t *testing.T) {
 // the 404 of an agent older than the route, so the starter does not call an
 // agent of its own version older. Whichever the switch.
 func TestClockRunWithoutTimelineHooksIsNotImplemented(t *testing.T) {
-	{
-		env := "1"
-		t.Run("KEPLOY_PROVEN="+env, func(t *testing.T) {
-			_ = env
-			useHooks(t, &agent.AgentHook{})
-			rec := clockRun(`{"run":"run-1"}`)
-			if rec.Code != http.StatusNotImplemented || !strings.Contains(rec.Body.String(), "no timeline hooks in this agent") {
-				t.Fatalf("status %d %q, want 501 naming no timeline hooks", rec.Code, rec.Body.String())
-			}
-		})
-	}
+	env := "1"
+	t.Run("KEPLOY_PROVEN="+env, func(t *testing.T) {
+		_ = env
+		useHooks(t, &agent.AgentHook{})
+		rec := clockRun(`{"run":"run-1"}`)
+		if rec.Code != http.StatusNotImplemented || !strings.Contains(rec.Body.String(), "no timeline hooks in this agent") {
+			t.Fatalf("status %d %q, want 501 naming no timeline hooks", rec.Code, rec.Body.String())
+		}
+	})
 }
 
 // A run id the hooks refuse is answered 409 with their reason.

@@ -51,7 +51,7 @@ func TestMySQLLearnPairsDynamicLiteralAndRefusesDifferentStatement(t *testing.T)
 			},
 		},
 	}
-	cand, resp, delta := tryMySQLLearn(ctx, zap.NewNop(), nil, []*models.Mock{recMock}, liveReq, nil, nil, func(*models.Mock) bool { return true })
+	cand, resp, delta := tryMySQLLearn(ctx, zap.NewNop(), []*models.Mock{recMock}, liveReq, nil, nil, func(*models.Mock) bool { return true })
 	if cand == nil || resp == nil {
 		t.Fatal("expected MySQL learner to pair same-template query with dynamic UUID literal")
 	}
@@ -68,7 +68,7 @@ func TestMySQLLearnPairsDynamicLiteralAndRefusesDifferentStatement(t *testing.T)
 			},
 		},
 	}
-	if cand2, _, _ := tryMySQLLearn(ctx, zap.NewNop(), nil, []*models.Mock{recMock}, diffReq, nil, nil, nil); cand2 != nil {
+	if cand2, _, _ := tryMySQLLearn(ctx, zap.NewNop(), []*models.Mock{recMock}, diffReq, nil, nil, nil); cand2 != nil {
 		t.Fatalf("different SQL statement must never pair in learner, got %q", cand2.Name)
 	}
 }
@@ -187,7 +187,7 @@ func TestMySQLLearnRefusesAmbiguousMultipleCandidates(t *testing.T) {
 		{"pool_tier_ambiguous", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cand, resp, delta := tryMySQLLearn(ctx, zap.NewNop(), nil, []*models.Mock{m1, m2}, liveReq, nil, nil, tc.testsOwn)
+			cand, resp, delta := tryMySQLLearn(ctx, zap.NewNop(), []*models.Mock{m1, m2}, liveReq, nil, nil, tc.testsOwn)
 			if cand != nil || resp != nil || len(delta.noise) != 0 || len(delta.clocks) != 0 || len(delta.variables) != 0 {
 				t.Fatalf("ambiguous 2-candidate MySQL learn must refuse; got cand=%v delta=%+v", cand, delta)
 			}
@@ -250,7 +250,7 @@ func TestMySQLLearnPicksStrictlyMinimalDriftAndRefusesTiedMinDrift(t *testing.T)
 		{"near_before_far", []*models.Mock{near, far}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cand, resp, delta := tryMySQLLearn(ctx, zap.NewNop(), nil, tc.pool, liveReq, nil, nil, func(*models.Mock) bool { return true })
+			cand, resp, delta := tryMySQLLearn(ctx, zap.NewNop(), tc.pool, liveReq, nil, nil, func(*models.Mock) bool { return true })
 			if cand == nil || resp == nil {
 				t.Fatalf("expected minimal-drift candidate %q to pair", near.Name)
 			}
@@ -270,7 +270,7 @@ func TestMySQLLearnPicksStrictlyMinimalDriftAndRefusesTiedMinDrift(t *testing.T)
 	}
 
 	t.Run("tied_minimal_drift_refused", func(t *testing.T) {
-		cand, resp, delta := tryMySQLLearn(ctx, zap.NewNop(), nil, []*models.Mock{near, tiedNear, far}, liveReq, nil, nil, func(*models.Mock) bool { return true })
+		cand, resp, delta := tryMySQLLearn(ctx, zap.NewNop(), []*models.Mock{near, tiedNear, far}, liveReq, nil, nil, func(*models.Mock) bool { return true })
 		if cand != nil || resp != nil || len(delta.noise) != 0 {
 			t.Fatalf("two tied minimal-drift candidates must be refused; got cand=%v delta=%+v", cand, delta)
 		}

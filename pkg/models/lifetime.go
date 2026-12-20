@@ -1,7 +1,6 @@
 package models
 
 import (
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -449,65 +448,15 @@ func kindSupportsCursor(k Kind) bool {
 	return k != DNS && kindsWithImplicitSessionLifetime(k)
 }
 
-// laxKindFallbackDisabled reports whether strict mode is forcing the
-// DeriveLifetime kind-fallback to stay narrow (tag=="" only). When
-// this returns false (no KEPLOY_STRICT_MOCK_WINDOW env override set),
-// any non-canonical tag on a kind in kindsWithImplicitSessionLifetime
-// also falls through to session — preserving pre-Phase-2 byte-for-
-// byte behaviour for older recordings.
-//
-// Scope: this env-only gate controls ONE specific behaviour — the
-// lax-mode promotion of explicitly-tagged non-canonical mocks (e.g.
-// MySQL "mocks" tag on COM_INIT_DB) to LifetimeSession. It is
-// intentionally NOT tied to config.Test.StrictMockWindow because:
-//
-//  1. pkg/models cannot import pkg (would create a cycle); reading the
-//     env var is the only process-wide signal available here without
-//     an upward dependency flip.
-//  2. DeriveLifetime runs at disk-load time — often before the agent
-//     has parsed keploy.yaml into runnable form — so a config value
-//     isn't yet available at the call site.
-//  3. The env var's enabling values (1/true/on/yes) already short-
-//     circuit strictWindowEnabled() ahead of the per-call flag, so
-//     honouring the env here is consistent with the process-wide
-//     precedence declared in pkg/util.go's strictWindowEnabled.
-//
-// Users who enable strict mode via config alone (strictMockWindow:
-// true, no env var) still get strict filtering at the agent-level
-// filter (filterByTimeStamp / FilterPerTestAndLaxPromoted), which
-// runs after config parse and honours StrictMockWindow. They do NOT
-// additionally disable this disk-load lax-kind-fallback — which is a
-// deliberate no-op: without the fallback, legitimately untagged
-// pre-Phase-2 recordings would route to LifetimePerTest and be
-// strict-filtered twice in a row, double-penalising users who ship
-// strict=true before their recordings are re-captured under the new
-// classification coverage. Set KEPLOY_STRICT_MOCK_WINDOW=1 in env to
-// disable the fallback if you need the stricter behaviour from
-// disk-load time onwards.
-//
-// The env parse is cached at package init (laxKindFallbackDisabledCache)
-// since DeriveLifetime runs once per mock on large pools and re-
-// parsing os.Getenv every call is avoidable overhead.
+// laxKindFallbackDisabled reports whether disk-load kind fallback for
+// non-canonical tags is disabled (always false in production; KEPLOY_STRICT_MOCK_WINDOW
+// env override was removed in the proven-default flip; tests toggle
+// laxKindFallbackDisabledCache directly to cover both paths).
 func laxKindFallbackDisabled() bool {
 	return laxKindFallbackDisabledCache
 }
 
-// laxKindFallbackDisabledCache snapshots KEPLOY_STRICT_MOCK_WINDOW at
-// package init. Processes that change the env after startup will not
-// see the update; none of keploy's callers rely on that dynamic, and
-// matching strictWindowEnvOverride's startup-read semantics keeps the
-// two gates in sync.
-var laxKindFallbackDisabledCache = func() bool {
-	v := os.Getenv("KEPLOY_STRICT_MOCK_WINDOW")
-	if v == "" {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
-}()
+var laxKindFallbackDisabledCache bool
 
 // legacyKindFallbackFires counts how many times DeriveLifetime has fallen
 // back to kind-based inference because a recording lacked an explicit

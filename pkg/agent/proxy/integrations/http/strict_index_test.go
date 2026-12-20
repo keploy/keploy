@@ -62,7 +62,7 @@ func newOwnGenDb(perTest, session []*models.Mock) *ownGenDb {
 // from base.
 func strictMatchOf(t *testing.T, h *HTTP, r *req, db, base integrations.MockMemDb, urlNoise []string) *models.Mock {
 	t.Helper()
-	ok, stub, _, err := h.matchOf(context.Background(), r, db, base, nil, nil, urlNoise, true, false, false, true, true)
+	ok, stub, _, err := h.matchOf(context.Background(), r, db, base, nil, nil, urlNoise, true)
 	if err != nil {
 		t.Fatalf("match: %v", err)
 	}
@@ -375,7 +375,7 @@ func TestAGenerationsRecordingWithVariablesIsServedBeforeItsStrictIndex(t *testi
 		session: []*models.Mock{reusable(at(varMock("plain", "POST", "http://store/orders", body, 200, `{}`, nil), 3))},
 	}, gen: 1}
 	for _, c := range []struct{ method, path, body, want string }{{"GET", "/ping", "", "ping"}, {"POST", "/orders", body, "bind"}} {
-		ok, stub, _, err := h.matchOf(context.Background(), liveReq(c.method, c.path, c.body), db, db, nil, nil, nil, true, false, false, true, true)
+		ok, stub, _, err := h.matchOf(context.Background(), liveReq(c.method, c.path, c.body), db, db, nil, nil, nil, true)
 		if err != nil || !ok || stub.Name != c.want {
 			t.Fatalf("%s %s: served %v (ok %v, err %v); want %s", c.method, c.path, stub, ok, err, c.want)
 		}
@@ -442,7 +442,7 @@ func answeredWalkThroughTheIndex(t *testing.T, countReads bool) {
 	}
 	call := func() (bool, *models.Mock, *matchDiag) {
 		t.Helper()
-		ok, stub, diag, err := h.matchOf(context.Background(), liveReq("POST", "http://svc/poll", `{"token":"L"}`), db, db, nil, nil, nil, true, false, false, true, true)
+		ok, stub, diag, err := h.matchOf(context.Background(), liveReq("POST", "http://svc/poll", `{"token":"L"}`), db, db, nil, nil, nil, true)
 		if err != nil {
 			t.Fatalf("match: %v", err)
 		}
@@ -554,7 +554,7 @@ func TestAnOwnedRecordingWithVariablesIsServedBeforeTheSharedIndex(t *testing.T)
 	}
 	h, db := newHTTP(), newDb()
 	for _, c := range []struct{ method, path, body, want string }{{"GET", "/ping", "", "ping"}, {"POST", "/orders", body, "bind"}} {
-		ok, stub, _, err := h.matchOf(context.Background(), liveReq(c.method, c.path, c.body), db, db, nil, nil, nil, true, false, false, true, true)
+		ok, stub, _, err := h.matchOf(context.Background(), liveReq(c.method, c.path, c.body), db, db, nil, nil, nil, true)
 		if err != nil || !ok || stub.Name != c.want {
 			t.Fatalf("%s %s: served %v (ok %v, err %v); want %s", c.method, c.path, stub, ok, err, c.want)
 		}
@@ -635,7 +635,7 @@ func TestARecordingWithVariablesIsServedThroughTheIndexWithoutARead(t *testing.T
 	strictMatchOf(t, h, strictCall(0), db, db, nil)
 	strictMatchOf(t, h, strictCall(1), db, db, nil) // the generation's second call builds its index
 	reads := db.reads
-	ok, stub, _, err := h.matchOf(context.Background(), liveReq("POST", "http://"+strictIxHost+"/orders", `{"id":"ord-live-9"}`), db, db, nil, nil, nil, true, false, false, true, true)
+	ok, stub, _, err := h.matchOf(context.Background(), liveReq("POST", "http://"+strictIxHost+"/orders", `{"id":"ord-live-9"}`), db, db, nil, nil, nil, true)
 	if err != nil || !ok || stub.Name != "bind" {
 		t.Fatalf("served %v (ok %v, err %v); want bind", stub, ok, err)
 	}
@@ -837,7 +837,7 @@ func TestACallWhoseOwnedReadMeetsACloseOrAStagingReadsTheStore(t *testing.T) {
 			}, gen: 1}}}
 			c.race(db)
 			h := newHTTP()
-			ok, stub, _, err := h.matchOf(context.Background(), liveReq("POST", "/orders", body), db, db, nil, nil, nil, true, false, false, true, true)
+			ok, stub, _, err := h.matchOf(context.Background(), liveReq("POST", "/orders", body), db, db, nil, nil, nil, true)
 			if err != nil || !ok || stub.Name != c.want {
 				t.Fatalf("served %v (ok %v, err %v); want %s", stub, ok, err, c.want)
 			}
@@ -1293,7 +1293,7 @@ func TestTwoIdenticalCallsAtOnceAreAnsweredInVerifyMode(t *testing.T) {
 					}
 				}()
 				<-start
-				ok, stub, _, err := h.matchOf(context.Background(), strictCall(77), db, db, nil, nil, nil, true, false, false, true, true)
+				ok, stub, _, err := h.matchOf(context.Background(), strictCall(77), db, db, nil, nil, nil, true)
 				if err != nil {
 					failed[i] = err
 				} else if ok {

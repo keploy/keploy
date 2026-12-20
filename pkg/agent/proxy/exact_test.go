@@ -1007,64 +1007,62 @@ func TestACallReadBeforeATestOpensIsWalkedInTheViewItWasReadIn(t *testing.T) {
 // opened moves the pool's sequence, never the test's. Both with the proven
 // switch off and on.
 func TestAConnectionViewMadeBeforeExactServingWalksAsTheManagerDoes(t *testing.T) {
-	{
-		sw := "1"
-		t.Run("switch="+sw, func(t *testing.T) {
-			_ = sw
-			win := func(name string, from, to time.Duration) models.TestWindow {
-				return models.TestWindow{TestCase: name, Start: exactT0.Add(from), End: exactT0.Add(to)}
+	sw := "1"
+	t.Run("switch="+sw, func(t *testing.T) {
+		_ = sw
+		win := func(name string, from, to time.Duration) models.TestWindow {
+			return models.TestWindow{TestCase: name, Start: exactT0.Add(from), End: exactT0.Add(to)}
+		}
+		t.Run("the worker scope by placement", func(t *testing.T) {
+			w := []*models.Mock{seqCall("w0", time.Second, "0"), seqCall("w1", 2*time.Second, "1"), seqCall("w2", 3*time.Second, "2")}
+			mm := stagedManager(t, nil, w)
+			mm.SeedRecordedWindows([]models.TestWindow{win("T", 4*time.Second, 5*time.Second)})
+			mm.ServeExactWorker([]string{"w0", "w1", "w2"})
+			mm.ServeExactPool("k", nil)
+			mm.ServeExactTest("T", nil)
+			db := &scopedMockDb{MockMemDb: mm}
+			if got := []string{probe(t, db), probe(t, db), probe(t, db)}; !reflect.DeepEqual(got, []string{"0", "1", "2"}) {
+				t.Fatalf("in a test, through the view, answered %v; want 0 1 2", got)
 			}
-			t.Run("the worker scope by placement", func(t *testing.T) {
-				w := []*models.Mock{seqCall("w0", time.Second, "0"), seqCall("w1", 2*time.Second, "1"), seqCall("w2", 3*time.Second, "2")}
-				mm := stagedManager(t, nil, w)
-				mm.SeedRecordedWindows([]models.TestWindow{win("T", 4*time.Second, 5*time.Second)})
-				mm.ServeExactWorker([]string{"w0", "w1", "w2"})
-				mm.ServeExactPool("k", nil)
-				mm.ServeExactTest("T", nil)
-				db := &scopedMockDb{MockMemDb: mm}
-				if got := []string{probe(t, db), probe(t, db), probe(t, db)}; !reflect.DeepEqual(got, []string{"0", "1", "2"}) {
-					t.Fatalf("in a test, through the view, answered %v; want 0 1 2", got)
-				}
-			})
-			t.Run("a test's own", func(t *testing.T) {
-				a := []*models.Mock{seqCall("a0", time.Second, "a")}
-				b := []*models.Mock{seqCall("b0", 3*time.Second, "b"), seqCall("b1", 4*time.Second, "b2")}
-				mm := stagedManager(t, nil, append(append([]*models.Mock{}, a...), b...))
-				mm.SeedRecordedWindows([]models.TestWindow{win("A", 500*time.Millisecond, 2*time.Second), win("B", 2500*time.Millisecond, 5*time.Second)})
-				mm.ServeExactPool("k", nil)
-				mm.ServeExactTest("B", b)
-				db := &scopedMockDb{MockMemDb: mm}
-				if got := []string{probe(t, db), probe(t, db)}; !reflect.DeepEqual(got, []string{"b", "b2"}) {
-					t.Fatalf("test B, through the view, answered %v; want b b2, its own", got)
-				}
-			})
-			t.Run("a pool peek committed in a test", func(t *testing.T) {
-				const key = "postgres-v3/session-sequence\x00probe"
-				mm := stagedManager(t, nil, nil)
-				db := &scopedMockDb{MockMemDb: mm}
-				view := func() integrations.MockCursor {
-					sv, ok := integrations.SequenceViewOf(db)
-					if !ok {
-						t.Fatal("a view made before exact serving began gives no sequence view under it")
-					}
-					return sv.Cursor
-				}
-				mm.ServeExactPool("-", nil)
-				for i := 0; i < 2; i++ {
-					c := view()
-					j := c.MockCursorIndex(key, 3)
-					c.AdvanceMockCursor(key, j, 3)
-				}
-				c := view()
-				idx := c.MockCursorIndex(key, 3)
-				mm.ServeExactTest("T", nil)
-				c.AdvanceMockCursor(key, idx, 3)
-				if got := view().MockCursorIndex(key, 3); got != 0 {
-					t.Fatalf("the test's first ask reads %d, moved by the pool's peek of %d", got, idx)
-				}
-			})
 		})
-	}
+		t.Run("a test's own", func(t *testing.T) {
+			a := []*models.Mock{seqCall("a0", time.Second, "a")}
+			b := []*models.Mock{seqCall("b0", 3*time.Second, "b"), seqCall("b1", 4*time.Second, "b2")}
+			mm := stagedManager(t, nil, append(append([]*models.Mock{}, a...), b...))
+			mm.SeedRecordedWindows([]models.TestWindow{win("A", 500*time.Millisecond, 2*time.Second), win("B", 2500*time.Millisecond, 5*time.Second)})
+			mm.ServeExactPool("k", nil)
+			mm.ServeExactTest("B", b)
+			db := &scopedMockDb{MockMemDb: mm}
+			if got := []string{probe(t, db), probe(t, db)}; !reflect.DeepEqual(got, []string{"b", "b2"}) {
+				t.Fatalf("test B, through the view, answered %v; want b b2, its own", got)
+			}
+		})
+		t.Run("a pool peek committed in a test", func(t *testing.T) {
+			const key = "postgres-v3/session-sequence\x00probe"
+			mm := stagedManager(t, nil, nil)
+			db := &scopedMockDb{MockMemDb: mm}
+			view := func() integrations.MockCursor {
+				sv, ok := integrations.SequenceViewOf(db)
+				if !ok {
+					t.Fatal("a view made before exact serving began gives no sequence view under it")
+				}
+				return sv.Cursor
+			}
+			mm.ServeExactPool("-", nil)
+			for i := 0; i < 2; i++ {
+				c := view()
+				j := c.MockCursorIndex(key, 3)
+				c.AdvanceMockCursor(key, j, 3)
+			}
+			c := view()
+			idx := c.MockCursorIndex(key, 3)
+			mm.ServeExactTest("T", nil)
+			c.AdvanceMockCursor(key, idx, 3)
+			if got := view().MockCursorIndex(key, 3); got != 0 {
+				t.Fatalf("the test's first ask reads %d, moved by the pool's peek of %d", got, idx)
+			}
+		})
+	})
 }
 
 // seqCall is a reusable HTTP recording of GET http://deps/probe at at,

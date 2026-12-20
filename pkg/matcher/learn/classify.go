@@ -4496,7 +4496,7 @@ func appearedIn(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, r
 			}
 		}
 		for _, w := range searched {
-			if (ContainsToken(texts[0], w) || ContainsToken(texts[1], w)) && !insideAnotherID(v, x, texts, w, true) {
+			if (ContainsToken(texts[0], w) || ContainsToken(texts[1], w)) && !insideAnotherID(v, texts, w, true) {
 				field, given := dc.fieldOf(x, texts, w)
 				p := Place{Mock: x.mock, Field: field, Held: w, AtCall: atCall, noTime: x.noTime, unserved: !x.served, givenWhole: given && w == recorded}
 				p.startUp = x.swapHolds(texts[0], raw, func(own string) bool { return holdsToken(own, w) })
@@ -6041,7 +6041,7 @@ func (d *valueDrift) pruneRandomTokenSubWords() {
 // source of v. Where x holds the word as an id of its own, or inside an id
 // that holds another word of v's id (v's id whole, or a part of it), or
 // v's id kept a word, x stays a candidate source.
-func insideAnotherID(v *valueDrift, x Raw, texts [2]string, t string, recorded bool) bool {
+func insideAnotherID(v *valueDrift, texts [2]string, t string, recorded bool) bool {
 	side := 1
 	if recorded {
 		side = 0

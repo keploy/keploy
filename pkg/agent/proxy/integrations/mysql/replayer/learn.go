@@ -156,7 +156,6 @@ func flattenMySQLLeaves(v any, prefix string, out map[string]learn.Leaf) {
 func tryMySQLLearn(
 	ctx context.Context,
 	logger *zap.Logger,
-	mockDb integrations.MockMemDb,
 	pool []*models.Mock,
 	req mysql.Request,
 	decodeCtx *wire.DecodeContext,

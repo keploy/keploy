@@ -45,30 +45,28 @@ func wantStartupLines(t *testing.T, logs *observer.ObservedLogs, want ...string)
 // A recording that answers five calls is five calls answered, not five
 // recorded ones.
 func TestStartupServeSummary_CountsCallsNotRecordings(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("proven="+proven, func(t *testing.T) {
-			core, logs := observer.New(zap.InfoLevel)
-			mm := NewMockManager(nil, nil, zap.New(core))
-			defer mm.Close()
-			hello := summaryMock("mock-0", map[string]string{"type": "config"}, summaryT0)
-			mm.SetMocksWithWindow(nil, []*models.Mock{hello}, models.BaseTime, summaryT0.Add(time.Hour))
-			if proven == "1" {
-				mm.ServeExactPool("boot", []string{hello.Name})
+	proven := "1"
+	t.Run("proven="+proven, func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		mm := NewMockManager(nil, nil, zap.New(core))
+		defer mm.Close()
+		hello := summaryMock("mock-0", map[string]string{"type": "config"}, summaryT0)
+		mm.SetMocksWithWindow(nil, []*models.Mock{hello}, models.BaseTime, summaryT0.Add(time.Hour))
+		if proven == "1" {
+			mm.ServeExactPool("boot", []string{hello.Name})
+		}
+		for i := 0; i < 5; i++ {
+			if !mm.MarkMockAsUsed(*hello) {
+				t.Fatal("the recording was not served")
 			}
-			for i := 0; i < 5; i++ {
-				if !mm.MarkMockAsUsed(*hello) {
-					t.Fatal("the recording was not served")
-				}
-			}
-			if proven == "1" {
-				mm.ServeExactTest("test-1", nil)
-			} else {
-				mm.SetMocksWithWindow(nil, []*models.Mock{hello}, summaryT0.Add(time.Minute), summaryT0.Add(2*time.Minute))
-			}
-			wantStartupLines(t, logs, "startup: 5 calls were answered from the recording before the first test [served=5]")
-		})
-	}
+		}
+		if proven == "1" {
+			mm.ServeExactTest("test-1", nil)
+		} else {
+			mm.SetMocksWithWindow(nil, []*models.Mock{hello}, summaryT0.Add(time.Minute), summaryT0.Add(2*time.Minute))
+		}
+		wantStartupLines(t, logs, "startup: 5 calls were answered from the recording before the first test [served=5]")
+	})
 }
 
 // keploy mock replay with the proven switch off stages nothing for a test that
@@ -129,50 +127,48 @@ func TestStartupServeSummary_MockReplayTestsAreNotStartup(t *testing.T) {
 // Calls answered while the first test opens count in the phase's one line or
 // in none, never in a second line at the end of the run.
 func TestStartupServeSummary_OneLineWhileServingRacesTheFirstTest(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("proven="+proven, func(t *testing.T) {
-			for run := 0; run < 10; run++ {
-				core, logs := observer.New(zap.InfoLevel)
-				mm := NewMockManager(nil, nil, zap.New(core))
-				hello := summaryMock("mock-0", map[string]string{"type": "config"}, summaryT0)
-				mm.SetMocksWithWindow(nil, []*models.Mock{hello}, models.BaseTime, summaryT0.Add(time.Hour))
-				if proven == "1" {
-					mm.ServeExactPool("boot", []string{hello.Name})
-				}
-				var wg sync.WaitGroup
-				var opened atomic.Bool
-				serving := make(chan struct{}, 64)
-				for g := 0; g < 64; g++ {
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
-						mm.MarkMockAsUsed(*hello)
-						serving <- struct{}{}
-						for !opened.Load() {
-							mm.MarkMockAsUsed(*hello)
-						}
-					}()
-				}
-				for g := 0; g < 64; g++ {
-					<-serving
-				}
-				if proven == "1" {
-					mm.ServeExactTest("test-1", nil)
-				} else {
-					mm.SetMocksWithWindow(nil, []*models.Mock{hello}, summaryT0.Add(time.Minute), summaryT0.Add(2*time.Minute))
-				}
-				opened.Store(true)
-				wg.Wait()
-				// A call that read the phase before the test opened counts late.
-				mm.recordStartupServe(string(models.Mongo), true)
-				mm.Close()
-				if got := startupLines(logs); len(got) != 1 {
-					t.Fatalf("run %d: %d startup lines, want 1: %v", run, len(got), got)
-				}
+	proven := "1"
+	t.Run("proven="+proven, func(t *testing.T) {
+		for run := 0; run < 10; run++ {
+			core, logs := observer.New(zap.InfoLevel)
+			mm := NewMockManager(nil, nil, zap.New(core))
+			hello := summaryMock("mock-0", map[string]string{"type": "config"}, summaryT0)
+			mm.SetMocksWithWindow(nil, []*models.Mock{hello}, models.BaseTime, summaryT0.Add(time.Hour))
+			if proven == "1" {
+				mm.ServeExactPool("boot", []string{hello.Name})
 			}
-		})
-	}
+			var wg sync.WaitGroup
+			var opened atomic.Bool
+			serving := make(chan struct{}, 64)
+			for g := 0; g < 64; g++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					mm.MarkMockAsUsed(*hello)
+					serving <- struct{}{}
+					for !opened.Load() {
+						mm.MarkMockAsUsed(*hello)
+					}
+				}()
+			}
+			for g := 0; g < 64; g++ {
+				<-serving
+			}
+			if proven == "1" {
+				mm.ServeExactTest("test-1", nil)
+			} else {
+				mm.SetMocksWithWindow(nil, []*models.Mock{hello}, summaryT0.Add(time.Minute), summaryT0.Add(2*time.Minute))
+			}
+			opened.Store(true)
+			wg.Wait()
+			// A call that read the phase before the test opened counts late.
+			mm.recordStartupServe(string(models.Mongo), true)
+			mm.Close()
+			if got := startupLines(logs); len(got) != 1 {
+				t.Fatalf("run %d: %d startup lines, want 1: %v", run, len(got), got)
+			}
+		}
+	})
 }
 
 // heldLockCore says, of each startup line, which of the manager's locks it is
@@ -217,45 +213,43 @@ func (c *heldLockCore) Write(zapcore.Entry, []zapcore.Field) error {
 }
 
 func TestStartupServeSummary_WrittenUnderNoStagingLock(t *testing.T) {
-	{
-		proven := "1"
-		for _, end := range []string{"test", "scope", "rearm", "close"} {
-			if end == "scope" && proven == "1" {
-				continue // SetScopeMocks stages keploy mock replay's tests with the switch off
-			}
-			t.Run(end+"/proven="+proven, func(t *testing.T) {
-				base, _ := observer.New(zap.InfoLevel)
-				core := &heldLockCore{Core: base}
-				mm := NewMockManager(nil, nil, zap.New(core))
-				core.mm = mm
-				hello := summaryMock("mock-0", map[string]string{"type": "config"}, summaryT0)
-				mm.SetMocksWithWindow(nil, []*models.Mock{hello}, models.BaseTime, summaryT0.Add(time.Hour))
-				if proven == "1" {
-					mm.ServeExactPool("boot", []string{hello.Name})
-				}
-				if !mm.MarkMockAsUsed(*hello) {
-					t.Fatal("the recording was not served")
-				}
-				switch end {
-				case "rearm":
-					if err := mm.RearmAppStart(); err != nil {
-						t.Fatal(err)
-					}
-				case "scope":
-					mm.SetScopeMocks(nil, []*models.Mock{hello}, true)
-				case "test":
-					if proven == "1" {
-						mm.ServeExactTest("test-1", nil)
-					} else {
-						mm.SetMocksWithWindow(nil, []*models.Mock{hello}, summaryT0.Add(time.Minute), summaryT0.Add(2*time.Minute))
-					}
-				}
-				mm.Close()
-				if core.lines != 1 || len(core.held) > 0 {
-					t.Fatalf("%d lines (want 1), written while the manager held %v", core.lines, core.held)
-				}
-			})
+	proven := "1"
+	for _, end := range []string{"test", "scope", "rearm", "close"} {
+		if end == "scope" && proven == "1" {
+			continue // SetScopeMocks stages keploy mock replay's tests with the switch off
 		}
+		t.Run(end+"/proven="+proven, func(t *testing.T) {
+			base, _ := observer.New(zap.InfoLevel)
+			core := &heldLockCore{Core: base}
+			mm := NewMockManager(nil, nil, zap.New(core))
+			core.mm = mm
+			hello := summaryMock("mock-0", map[string]string{"type": "config"}, summaryT0)
+			mm.SetMocksWithWindow(nil, []*models.Mock{hello}, models.BaseTime, summaryT0.Add(time.Hour))
+			if proven == "1" {
+				mm.ServeExactPool("boot", []string{hello.Name})
+			}
+			if !mm.MarkMockAsUsed(*hello) {
+				t.Fatal("the recording was not served")
+			}
+			switch end {
+			case "rearm":
+				if err := mm.RearmAppStart(); err != nil {
+					t.Fatal(err)
+				}
+			case "scope":
+				mm.SetScopeMocks(nil, []*models.Mock{hello}, true)
+			case "test":
+				if proven == "1" {
+					mm.ServeExactTest("test-1", nil)
+				} else {
+					mm.SetMocksWithWindow(nil, []*models.Mock{hello}, summaryT0.Add(time.Minute), summaryT0.Add(2*time.Minute))
+				}
+			}
+			mm.Close()
+			if core.lines != 1 || len(core.held) > 0 {
+				t.Fatalf("%d lines (want 1), written while the manager held %v", core.lines, core.held)
+			}
+		})
 	}
 }
 
@@ -263,30 +257,28 @@ func TestStartupServeSummary_WrittenUnderNoStagingLock(t *testing.T) {
 // whose answer is still being written as the first test opens, count in no
 // startup line.
 func TestStartupServeSummary_HTTP1AnswersOfATestAreNotStartup(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("proven="+proven, func(t *testing.T) {
-			core, logs := observer.New(zap.InfoLevel)
-			mm := NewMockManager(nil, nil, zap.New(core))
-			boot := summaryMock("mock-0", map[string]string{"type": "config"}, summaryT0)
-			boot.Kind = models.HTTP
-			mm.SetMocksWithWindow(nil, []*models.Mock{boot}, models.BaseTime, summaryT0.Add(time.Hour))
-			if proven == "1" {
-				mm.ServeExactPool("boot", []string{boot.Name})
-			}
-			phase, ok := mm.ClaimStartupWireLog(boot.Name)
-			if !ok {
-				t.Fatal("the start-up answer is not tracked")
-			}
-			mm.LogStartupWireServed(boot.Name, string(models.HTTP), phase, 10, "", true)
-			if proven == "1" {
-				mm.ServeExactTest("test-1", nil)
-			} else {
-				mm.SetMocksWithWindow(nil, []*models.Mock{boot}, summaryT0.Add(time.Minute), summaryT0.Add(2*time.Minute))
-			}
-			mm.LogStartupWireServed(boot.Name, string(models.HTTP), phase, 10, "", true)
-			mm.Close()
-			wantStartupLines(t, logs, "startup: 1 call was answered from the recording before the first test [served=1]")
-		})
-	}
+	proven := "1"
+	t.Run("proven="+proven, func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		mm := NewMockManager(nil, nil, zap.New(core))
+		boot := summaryMock("mock-0", map[string]string{"type": "config"}, summaryT0)
+		boot.Kind = models.HTTP
+		mm.SetMocksWithWindow(nil, []*models.Mock{boot}, models.BaseTime, summaryT0.Add(time.Hour))
+		if proven == "1" {
+			mm.ServeExactPool("boot", []string{boot.Name})
+		}
+		phase, ok := mm.ClaimStartupWireLog(boot.Name)
+		if !ok {
+			t.Fatal("the start-up answer is not tracked")
+		}
+		mm.LogStartupWireServed(boot.Name, string(models.HTTP), phase, 10, "", true)
+		if proven == "1" {
+			mm.ServeExactTest("test-1", nil)
+		} else {
+			mm.SetMocksWithWindow(nil, []*models.Mock{boot}, summaryT0.Add(time.Minute), summaryT0.Add(2*time.Minute))
+		}
+		mm.LogStartupWireServed(boot.Name, string(models.HTTP), phase, 10, "", true)
+		mm.Close()
+		wantStartupLines(t, logs, "startup: 1 call was answered from the recording before the first test [served=1]")
+	})
 }

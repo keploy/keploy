@@ -65,7 +65,7 @@ func authorizeCalls(t *testing.T, db *mockMemDb, stateful bool, tokens ...string
 	h := newHTTP()
 	var got []string
 	for _, tok := range tokens {
-		ok, stub, _, err := h.match(context.Background(), authorizeReq(tok), db, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, stateful, true)
+		ok, stub, _, err := h.match(context.Background(), authorizeReq(tok), db, models.ProvenFlakyHeaderNoise(), nil, nil, stateful)
 		if err != nil {
 			t.Fatalf("match: %v", err)
 		}

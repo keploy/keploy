@@ -16,13 +16,11 @@ import (
 // everyRunMode runs row under KEPLOY_PROVEN unset and =1, as a recording and
 // as a test run.
 func everyRunMode(t *testing.T, row func(t *testing.T, mode models.Mode)) {
-	{
-		proven := "1"
-		for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-			t.Run("switch="+proven+"/"+string(mode), func(t *testing.T) {
-				row(t, mode)
-			})
-		}
+	proven := "1"
+	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
+		t.Run("switch="+proven+"/"+string(mode), func(t *testing.T) {
+			row(t, mode)
+		})
 	}
 }
 

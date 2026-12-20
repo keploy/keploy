@@ -125,16 +125,14 @@ func TestAGobMocksOriginIsReadWhateverTheSwitch(t *testing.T) {
 		m.Origin = &origin
 	}
 	path := writePruneFixture(t, t.TempDir(), "gob", mocks, "")
-	{
-		on := true
-		back, err := readGobMocks(path)
-		if err != nil || len(back) != len(mocks) {
-			t.Fatalf("switch=%v: read %d of %d mocks back, %v", on, len(back), len(mocks), err)
-		}
-		for _, m := range back {
-			if m.Origin == nil || *m.Origin != origin {
-				t.Errorf("switch=%v: %s read back with origin %+v; want %+v", on, m.Name, m.Origin, origin)
-			}
+	on := true
+	back, err := readGobMocks(path)
+	if err != nil || len(back) != len(mocks) {
+		t.Fatalf("switch=%v: read %d of %d mocks back, %v", on, len(back), len(mocks), err)
+	}
+	for _, m := range back {
+		if m.Origin == nil || *m.Origin != origin {
+			t.Errorf("switch=%v: %s read back with origin %+v; want %+v", on, m.Name, m.Origin, origin)
 		}
 	}
 }
@@ -156,15 +154,13 @@ func TestAMappedMocksOriginIsReadWhateverTheSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	{
-		on := true
-		back, err := decodeMocks([]*yaml.NetworkTrafficDoc{doc}, zap.NewNop(), false)
-		if err != nil || len(back) != 1 {
-			t.Fatalf("switch=%v: read back %d mocks, %v", on, len(back), err)
-		}
-		if back[0].Origin == nil || *back[0].Origin != origin {
-			t.Fatalf("switch=%v: the mapped mock read back with origin %+v; want %+v", on, back[0].Origin, origin)
-		}
+	on := true
+	back, err := decodeMocks([]*yaml.NetworkTrafficDoc{doc}, zap.NewNop(), false)
+	if err != nil || len(back) != 1 {
+		t.Fatalf("switch=%v: read back %d mocks, %v", on, len(back), err)
+	}
+	if back[0].Origin == nil || *back[0].Origin != origin {
+		t.Fatalf("switch=%v: the mapped mock read back with origin %+v; want %+v", on, back[0].Origin, origin)
 	}
 }
 

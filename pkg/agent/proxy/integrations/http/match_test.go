@@ -1202,7 +1202,7 @@ func TestBuildHTTPMismatchReport_ClosestOnAnotherRoute(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			db := &mockMemDb{mocks: []*models.Mock{c.mock}}
-			r := h.buildHTTPMismatchReportRouted(context.Background(), c.request, nil, db, []*models.Mock{c.mock}, nil, nil, c.urlNoise, c.auto, nil)
+			r := h.buildHTTPMismatchReportRouted(context.Background(), c.request, nil, db, []*models.Mock{c.mock}, nil, nil, c.urlNoise, nil)
 			if r == nil || r.ClosestMock != c.mock.Name {
 				t.Fatalf("report %+v, want one naming %s as its closest mock", r, c.mock.Name)
 			}

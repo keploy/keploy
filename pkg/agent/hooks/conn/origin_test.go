@@ -43,30 +43,28 @@ func TestStampOriginGivesATestCaseItsWindowsClock(t *testing.T) {
 // only: what a recorded test case's window clock comes from, so a capture
 // that stamped none would leave every window on no clock and route nothing.
 func TestCaptureGivesTheTestCaseItsWindowsClock(t *testing.T) {
-	{
-		on := true
-		t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-			ch := make(chan *models.TestCase, 1)
-			req := httptest.NewRequest(http.MethodGet, "http://app.local/url", nil)
-			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}
-			at := time.Unix(1000, 0)
-			ctx := WithWindowClock(context.Background(), "proxy:run-1")
-			Capture(ctx, zap.NewNop(), ch, req, resp, at, at.Add(time.Millisecond), models.IncomingOptions{}, false, false, 8080)
-			var tc *models.TestCase
-			select {
-			case tc = <-ch:
-			default:
-				t.Fatal("the exchange was not captured")
+	on := true
+	t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
+		ch := make(chan *models.TestCase, 1)
+		req := httptest.NewRequest(http.MethodGet, "http://app.local/url", nil)
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}
+		at := time.Unix(1000, 0)
+		ctx := WithWindowClock(context.Background(), "proxy:run-1")
+		Capture(ctx, zap.NewNop(), ch, req, resp, at, at.Add(time.Millisecond), models.IncomingOptions{}, false, false, 8080)
+		var tc *models.TestCase
+		select {
+		case tc = <-ch:
+		default:
+			t.Fatal("the exchange was not captured")
+		}
+		if !on {
+			if tc.Origin != nil {
+				t.Fatalf("without the switch the test case got origin %+v", tc.Origin)
 			}
-			if !on {
-				if tc.Origin != nil {
-					t.Fatalf("without the switch the test case got origin %+v", tc.Origin)
-				}
-				return
-			}
-			if tc.Origin == nil || tc.Origin.Clock != "proxy:run-1" {
-				t.Fatalf("the test case's origin is %+v; want the window's clock proxy:run-1", tc.Origin)
-			}
-		})
-	}
+			return
+		}
+		if tc.Origin == nil || tc.Origin.Clock != "proxy:run-1" {
+			t.Fatalf("the test case's origin is %+v; want the window's clock proxy:run-1", tc.Origin)
+		}
+	})
 }

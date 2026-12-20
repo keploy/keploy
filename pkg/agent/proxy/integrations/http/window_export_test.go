@@ -44,7 +44,7 @@ func matchForWindowTestWith(ctx context.Context, method, rawURL string, headers 
 		header: headers,
 		body:   body,
 	}
-	ok, stub, diag, err := h.matchOf(ctx, in, mockDb, base, nil, nil, urlNoise, autoURLDynamic, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
+	ok, stub, diag, err := h.matchOf(ctx, in, mockDb, base, nil, nil, urlNoise, statefulMocks)
 	if err != nil {
 		return false, nil, "", nil, err
 	}
@@ -56,7 +56,7 @@ func matchForWindowTestWith(ctx context.Context, method, rawURL string, headers 
 		phase = diag.phase
 	}
 	httpReq := &http.Request{Method: method, URL: u, Header: headers, Host: headers.Get("Host")}
-	rep, _ := h.buildHTTPMismatchReportOf(ctx, httpReq, body, mockDb, nil, nil, nil, urlNoise, autoURLDynamic, diag)
+	rep, _ := h.buildHTTPMismatchReportOf(ctx, httpReq, body, mockDb, nil, nil, nil, urlNoise, diag)
 	return false, nil, phase, rep, nil
 }
 

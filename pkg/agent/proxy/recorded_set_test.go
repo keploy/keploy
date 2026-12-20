@@ -160,31 +160,29 @@ func managerOf(db integrations.MockMemDb) *MockManager {
 // test's default window is read as recorded in both switch modes.
 func TestTheOnDiskSetIsReadByKindInEitherSwitchMode(t *testing.T) {
 	diskListed(t, models.HTTP)
-	{
-		on := true
-		_ = on
-		now := time.Now()
-		early := r3Mock("t-early", now, "GET", "/a", "", `{"a":1}`)
-		late := r3Mock("t-late", now.Add(time.Minute), "GET", "/b", "", `{"b":1}`)
-		disk, err := NewDiskMocks(zap.NewNop())
-		if err != nil {
+	on := true
+	_ = on
+	now := time.Now()
+	early := r3Mock("t-early", now, "GET", "/a", "", `{"a":1}`)
+	late := r3Mock("t-late", now.Add(time.Minute), "GET", "/b", "", `{"b":1}`)
+	disk, err := NewDiskMocks(zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*models.Mock{early, late} {
+		if err := disk.Add(m); err != nil {
 			t.Fatal(err)
 		}
-		for _, m := range []*models.Mock{early, late} {
-			if err := disk.Add(m); err != nil {
-				t.Fatal(err)
-			}
-		}
-		disk.Finalize()
-		mm := NewMockManager(nil, nil, zap.NewNop())
-		mm.SetRecordedOfKind(disk.RangeKind)
-		mm.SetMocksWithWindow([]*models.Mock{early}, nil, now.Add(-time.Second), now.Add(time.Second))
-		got, whole := rangedNames(t, mm)
-		mm.Close()
-		_ = disk.Close()
-		if want := []string{"t-early", "t-late"}; !whole || !reflect.DeepEqual(got, want) {
-			t.Fatalf("switch %v: the range told whole %v and visited %v; want the whole set %v", on, whole, got, want)
-		}
+	}
+	disk.Finalize()
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetMocksWithWindow([]*models.Mock{early}, nil, now.Add(-time.Second), now.Add(time.Second))
+	got, whole := rangedNames(t, mm)
+	mm.Close()
+	_ = disk.Close()
+	if want := []string{"t-early", "t-late"}; !whole || !reflect.DeepEqual(got, want) {
+		t.Fatalf("switch %v: the range told whole %v and visited %v; want the whole set %v", on, whole, got, want)
 	}
 }
 

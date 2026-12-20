@@ -73,69 +73,67 @@ func allFileDocs(t *testing.T, format yaml.Format, content string) map[string]st
 // KEPLOY_PROVEN="" (default) and KEPLOY_PROVEN="1", for both YAML and NDJSON,
 // while re-encoding only the documents that received learned noise.
 func TestPersistMockNoise_CopiesUnchangedVerbatimInAllModes(t *testing.T) {
-	{
-		proven := "1"
-		for _, e := range learnedFileEdits("mock-1") {
-			name := fmt.Sprintf("proven=%q/%s", proven, e.format)
-			t.Run(name, func(t *testing.T) {
-				ys := NewWithFormat(zap.NewNop(), t.TempDir(), "mocks", e.format)
-				set := "test-set-0"
-				path, _, _ := learnedFileWithEdit(t, ys, set, e)
+	proven := "1"
+	for _, e := range learnedFileEdits("mock-1") {
+		name := fmt.Sprintf("proven=%q/%s", proven, e.format)
+		t.Run(name, func(t *testing.T) {
+			ys := NewWithFormat(zap.NewNop(), t.TempDir(), "mocks", e.format)
+			set := "test-set-0"
+			path, _, _ := learnedFileWithEdit(t, ys, set, e)
 
-				// Append a third mock with a distinctive hand edit AFTER the changed mock
-				// so we prove verbatim preservation both before and after changed docs.
-				extra := noiseTestMock(`{"third":"keep-me"}`)
-				if err := ys.InsertMock(context.Background(), extra, set); err != nil {
-					t.Fatal(err)
+			// Append a third mock with a distinctive hand edit AFTER the changed mock
+			// so we prove verbatim preservation both before and after changed docs.
+			extra := noiseTestMock(`{"third":"keep-me"}`)
+			if err := ys.InsertMock(context.Background(), extra, set); err != nil {
+				t.Fatal(err)
+			}
+			rawBefore, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			editedAll := string(rawBefore)
+			if e.format == yaml.FormatYAML {
+				idx := strings.Index(editedAll, "name: mock-2\n")
+				if idx < 0 {
+					t.Fatal("precondition: mock-2 not found in YAML fixture")
 				}
-				rawBefore, err := os.ReadFile(path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				editedAll := string(rawBefore)
-				if e.format == yaml.FormatYAML {
-					idx := strings.Index(editedAll, "name: mock-2\n")
-					if idx < 0 {
-						t.Fatal("precondition: mock-2 not found in YAML fixture")
-					}
-					editedAll = editedAll[:idx] + "# keep-after-hand-note\n" + editedAll[idx:]
-				} else {
-					editedAll = strings.Replace(editedAll, `"name":"mock-2"`, `"name":  "mock-2"`, 1)
-				}
-				if editedAll == string(rawBefore) {
-					t.Fatal("precondition: failed to apply trailing hand edit")
-				}
-				if err := os.WriteFile(path, []byte(editedAll), 0o644); err != nil {
-					t.Fatal(err)
-				}
+				editedAll = editedAll[:idx] + "# keep-after-hand-note\n" + editedAll[idx:]
+			} else {
+				editedAll = strings.Replace(editedAll, `"name":"mock-2"`, `"name":  "mock-2"`, 1)
+			}
+			if editedAll == string(rawBefore) {
+				t.Fatal("precondition: failed to apply trailing hand edit")
+			}
+			if err := os.WriteFile(path, []byte(editedAll), 0o644); err != nil {
+				t.Fatal(err)
+			}
 
-				if err := ys.PersistMockNoise(context.Background(), set, map[string]models.MockState{
-					"mock-0": {Name: "mock-0", ReqBodyNoise: map[string][]string{"header.x-trace": {}}},
-				}); err != nil {
-					t.Fatalf("PersistMockNoise: %v", err)
-				}
+			if err := ys.PersistMockNoise(context.Background(), set, map[string]models.MockState{
+				"mock-0": {Name: "mock-0", ReqBodyNoise: map[string][]string{"header.x-trace": {}}},
+			}); err != nil {
+				t.Fatalf("PersistMockNoise: %v", err)
+			}
 
-				rawAfter, err := os.ReadFile(path)
-				if err != nil {
-					t.Fatal(err)
+			rawAfter, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			docsBefore := allFileDocs(t, e.format, editedAll)
+			docsAfter := allFileDocs(t, e.format, string(rawAfter))
+			for _, keepName := range []string{"mock-1", "mock-2"} {
+				if docsBefore[keepName] == "" {
+					t.Fatalf("precondition: %s missing from docsBefore", keepName)
 				}
-				docsBefore := allFileDocs(t, e.format, editedAll)
-				docsAfter := allFileDocs(t, e.format, string(rawAfter))
-				for _, keepName := range []string{"mock-1", "mock-2"} {
-					if docsBefore[keepName] == "" {
-						t.Fatalf("precondition: %s missing from docsBefore", keepName)
-					}
-					if docsAfter[keepName] != docsBefore[keepName] {
-						t.Fatalf("%s changed on rewrite (proven=%q):\ngot:\n%s\nwant:\n%s",
-							keepName, proven, docsAfter[keepName], docsBefore[keepName])
-					}
+				if docsAfter[keepName] != docsBefore[keepName] {
+					t.Fatalf("%s changed on rewrite (proven=%q):\ngot:\n%s\nwant:\n%s",
+						keepName, proven, docsAfter[keepName], docsBefore[keepName])
 				}
-				gotMocks := learnedReadBack(t, ys, set)
-				if _, ok := gotMocks["mock-0"].Spec.ReqBodyNoise["header.x-trace"]; !ok {
-					t.Fatalf("mock-0 missing learned noise: %+v", gotMocks["mock-0"].Spec.ReqBodyNoise)
-				}
-			})
-		}
+			}
+			gotMocks := learnedReadBack(t, ys, set)
+			if _, ok := gotMocks["mock-0"].Spec.ReqBodyNoise["header.x-trace"]; !ok {
+				t.Fatalf("mock-0 missing learned noise: %+v", gotMocks["mock-0"].Spec.ReqBodyNoise)
+			}
+		})
 	}
 }
 

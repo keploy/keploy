@@ -59,52 +59,50 @@ func (h *spyAfterRunEmptyHooks) AfterTestRun(ctx context.Context, testRunID stri
 // finishes, so reportDB is empty before AfterTestSetRun and before AfterTestRun
 // in native mode while on-disk reports remain intact.
 func TestReportDBEmptyBeforeAfterTestRunInNativeMode(t *testing.T) {
-	{
-		on := true
-		name := "proven_on"
-		if !on {
-			name = "proven_off"
-		}
-		t.Run(name, func(t *testing.T) {
-			provenOn(t, on)
-			h := newPartialRunHarness(t, 2, 0)
-			reportsDir := filepath.Join(t.TempDir(), "keploy", "reports")
-			realDB := reportdb.New(zap.NewNop(), reportsDir)
-			h.replayer.reportDB = realDB
-
-			ids := []string{"test-set-0", "test-set-1"}
-			h.replayer.testDB = namedSetsDB{prTestDB: &prTestDB{cases: h.cases}, ids: ids}
-			h.replayer.config.DisableANSI = true
-
-			hooks := &spyAfterRunEmptyHooks{db: realDB}
-			h.replayer.hookImpl = hooks
-
-			if err := h.replayer.Start(context.Background()); err != nil {
-				t.Fatalf("Start: %v", err)
-			}
-
-			hooks.mu.Lock()
-			defer hooks.mu.Unlock()
-			if hooks.afterRunCalls != 1 {
-				t.Fatalf("AfterTestRun called %d times, want 1", hooks.afterRunCalls)
-			}
-			for _, set := range ids {
-				if n, ok := hooks.afterSetHadRows[set]; ok {
-					t.Errorf("reportDB still held %d test results for %s at AfterTestSetRun; want empty", n, set)
-				}
-				if n, ok := hooks.afterRunHadRows[set]; ok {
-					t.Errorf("reportDB still held %d test results for %s at AfterTestRun; want empty", n, set)
-				}
-				rep, err := realDB.GetReport(context.Background(), "test-run-0", set)
-				if err != nil {
-					t.Fatalf("on-disk GetReport(%s): %v", set, err)
-				}
-				if rep.Status != string(models.TestSetStatusPassed) || len(rep.Tests) != 2 {
-					t.Fatalf("on-disk report(%s) = status=%q tests=%d; want PASSED, 2", set, rep.Status, len(rep.Tests))
-				}
-			}
-		})
+	on := true
+	name := "proven_on"
+	if !on {
+		name = "proven_off"
 	}
+	t.Run(name, func(t *testing.T) {
+		provenOn(t, on)
+		h := newPartialRunHarness(t, 2, 0)
+		reportsDir := filepath.Join(t.TempDir(), "keploy", "reports")
+		realDB := reportdb.New(zap.NewNop(), reportsDir)
+		h.replayer.reportDB = realDB
+
+		ids := []string{"test-set-0", "test-set-1"}
+		h.replayer.testDB = namedSetsDB{prTestDB: &prTestDB{cases: h.cases}, ids: ids}
+		h.replayer.config.DisableANSI = true
+
+		hooks := &spyAfterRunEmptyHooks{db: realDB}
+		h.replayer.hookImpl = hooks
+
+		if err := h.replayer.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		hooks.mu.Lock()
+		defer hooks.mu.Unlock()
+		if hooks.afterRunCalls != 1 {
+			t.Fatalf("AfterTestRun called %d times, want 1", hooks.afterRunCalls)
+		}
+		for _, set := range ids {
+			if n, ok := hooks.afterSetHadRows[set]; ok {
+				t.Errorf("reportDB still held %d test results for %s at AfterTestSetRun; want empty", n, set)
+			}
+			if n, ok := hooks.afterRunHadRows[set]; ok {
+				t.Errorf("reportDB still held %d test results for %s at AfterTestRun; want empty", n, set)
+			}
+			rep, err := realDB.GetReport(context.Background(), "test-run-0", set)
+			if err != nil {
+				t.Fatalf("on-disk GetReport(%s): %v", set, err)
+			}
+			if rep.Status != string(models.TestSetStatusPassed) || len(rep.Tests) != 2 {
+				t.Fatalf("on-disk report(%s) = status=%q tests=%d; want PASSED, 2", set, rep.Status, len(rep.Tests))
+			}
+		}
+	})
 }
 
 type cancelAfterInsertDB struct {
@@ -132,41 +130,39 @@ func (d *cancelAfterInsertDB) InsertTestCaseResult(ctx context.Context, testRunI
 // loop (e.g. context cancellation / user abort after a test result was
 // recorded) still clears reportDB so results do not stay live in memory.
 func TestReportDBEmptyOnEarlyExit(t *testing.T) {
-	{
-		on := true
-		name := "proven_on"
-		if !on {
-			name = "proven_off"
-		}
-		t.Run(name, func(t *testing.T) {
-			provenOn(t, on)
-			h := newPartialRunHarness(t, 2, 0)
-			reportsDir := filepath.Join(t.TempDir(), "keploy", "reports")
-			realDB := reportdb.New(zap.NewNop(), reportsDir)
-
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			spyDB := &cancelAfterInsertDB{TestReport: realDB, cancel: cancel}
-			h.replayer.reportDB = spyDB
-
-			ids := []string{"test-set-0"}
-			h.replayer.testDB = namedSetsDB{prTestDB: &prTestDB{cases: h.cases}, ids: ids}
-			h.replayer.config.DisableANSI = true
-			h.replayer.hookImpl = &spyAfterRunEmptyHooks{db: realDB}
-
-			_ = h.replayer.Start(ctx)
-
-			spyDB.mu.Lock()
-			inserted := spyDB.inserted
-			spyDB.mu.Unlock()
-			if inserted == 0 {
-				t.Fatal("expected at least 1 test result to be inserted before early exit")
-			}
-			if res, err := realDB.GetTestCaseResults(context.Background(), "test-run-0", "test-set-0"); err == nil {
-				t.Fatalf("reportDB still held %d test result(s) after early exit; want empty", len(res))
-			}
-		})
+	on := true
+	name := "proven_on"
+	if !on {
+		name = "proven_off"
 	}
+	t.Run(name, func(t *testing.T) {
+		provenOn(t, on)
+		h := newPartialRunHarness(t, 2, 0)
+		reportsDir := filepath.Join(t.TempDir(), "keploy", "reports")
+		realDB := reportdb.New(zap.NewNop(), reportsDir)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		spyDB := &cancelAfterInsertDB{TestReport: realDB, cancel: cancel}
+		h.replayer.reportDB = spyDB
+
+		ids := []string{"test-set-0"}
+		h.replayer.testDB = namedSetsDB{prTestDB: &prTestDB{cases: h.cases}, ids: ids}
+		h.replayer.config.DisableANSI = true
+		h.replayer.hookImpl = &spyAfterRunEmptyHooks{db: realDB}
+
+		_ = h.replayer.Start(ctx)
+
+		spyDB.mu.Lock()
+		inserted := spyDB.inserted
+		spyDB.mu.Unlock()
+		if inserted == 0 {
+			t.Fatal("expected at least 1 test result to be inserted before early exit")
+		}
+		if res, err := realDB.GetTestCaseResults(context.Background(), "test-run-0", "test-set-0"); err == nil {
+			t.Fatalf("reportDB still held %d test result(s) after early exit; want empty", len(res))
+		}
+	})
 }
 
 type failFinalInsertReportDB struct {
@@ -217,57 +213,55 @@ func TestReportDBEmptyOnRunTestSetErrorPaths(t *testing.T) {
 	}
 
 	for _, sc := range scenarios {
-		{
-			on := true
-			mode := "proven_on"
-			if !on {
-				mode = "proven_off"
-			}
-			t.Run(sc.name+"/"+mode, func(t *testing.T) {
-				provenOn(t, on)
-				h := newPartialRunHarness(t, 2, 0)
-				reportsDir := filepath.Join(t.TempDir(), "keploy", "reports")
-				realDB := reportdb.New(zap.NewNop(), reportsDir)
-
-				ctx, cancel := context.WithCancel(context.Background())
-				defer cancel()
-
-				spyDB := &failFinalInsertReportDB{
-					TestReport: realDB,
-					failErr:    errors.New("injected final report write failure"),
-				}
-				if sc.cancelCtx {
-					spyDB.cancelBeforeFail = cancel
-				}
-				h.replayer.reportDB = spyDB
-
-				ids := []string{"test-set-0"}
-				h.replayer.testDB = namedSetsDB{prTestDB: &prTestDB{cases: h.cases}, ids: ids}
-				h.replayer.config.DisableANSI = true
-				h.replayer.hookImpl = &spyAfterRunEmptyHooks{db: realDB}
-
-				err := h.replayer.Start(ctx)
-				if err == nil {
-					t.Fatal("Start returned nil error, want RunTestSet error")
-				}
-				if !sc.cancelCtx && !strings.Contains(err.Error(), "failed to run test set") {
-					t.Fatalf("Start error = %q, want wrapped 'failed to run test set'", err.Error())
-				}
-				if sc.cancelCtx && ctx.Err() != context.Canceled {
-					t.Fatalf("ctx.Err() = %v, want context.Canceled", ctx.Err())
-				}
-
-				spyDB.mu.Lock()
-				inserted := spyDB.insertedResults
-				spyDB.mu.Unlock()
-				if inserted == 0 {
-					t.Fatal("expected test results to be inserted into reportDB before RunTestSet error")
-				}
-				if res, rerr := realDB.GetTestCaseResults(context.Background(), "test-run-0", "test-set-0"); rerr == nil {
-					t.Fatalf("reportDB still held %d test result(s) after %s; want empty", len(res), sc.name)
-				}
-			})
+		on := true
+		mode := "proven_on"
+		if !on {
+			mode = "proven_off"
 		}
+		t.Run(sc.name+"/"+mode, func(t *testing.T) {
+			provenOn(t, on)
+			h := newPartialRunHarness(t, 2, 0)
+			reportsDir := filepath.Join(t.TempDir(), "keploy", "reports")
+			realDB := reportdb.New(zap.NewNop(), reportsDir)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			spyDB := &failFinalInsertReportDB{
+				TestReport: realDB,
+				failErr:    errors.New("injected final report write failure"),
+			}
+			if sc.cancelCtx {
+				spyDB.cancelBeforeFail = cancel
+			}
+			h.replayer.reportDB = spyDB
+
+			ids := []string{"test-set-0"}
+			h.replayer.testDB = namedSetsDB{prTestDB: &prTestDB{cases: h.cases}, ids: ids}
+			h.replayer.config.DisableANSI = true
+			h.replayer.hookImpl = &spyAfterRunEmptyHooks{db: realDB}
+
+			err := h.replayer.Start(ctx)
+			if err == nil {
+				t.Fatal("Start returned nil error, want RunTestSet error")
+			}
+			if !sc.cancelCtx && !strings.Contains(err.Error(), "failed to run test set") {
+				t.Fatalf("Start error = %q, want wrapped 'failed to run test set'", err.Error())
+			}
+			if sc.cancelCtx && ctx.Err() != context.Canceled {
+				t.Fatalf("ctx.Err() = %v, want context.Canceled", ctx.Err())
+			}
+
+			spyDB.mu.Lock()
+			inserted := spyDB.insertedResults
+			spyDB.mu.Unlock()
+			if inserted == 0 {
+				t.Fatal("expected test results to be inserted into reportDB before RunTestSet error")
+			}
+			if res, rerr := realDB.GetTestCaseResults(context.Background(), "test-run-0", "test-set-0"); rerr == nil {
+				t.Fatalf("reportDB still held %d test result(s) after %s; want empty", len(res), sc.name)
+			}
+		})
 	}
 }
 

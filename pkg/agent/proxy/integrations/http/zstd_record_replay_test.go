@@ -386,23 +386,21 @@ func TestMisusedContentEncodingUTF8JSONMockMatchesWithRequestBodyNoise(t *testin
 			liveReqRaw := []byte(fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/json\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n%s", enc, len(liveBody), liveBody))
 
 			// Replay with declared global request-body noise in both KEPLOY_PROVEN=0 and =1.
-			{
-				proven := "1"
-				t.Run("globalNoise/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					opts := models.OutgoingOptions{
-						NoiseConfig: map[string]map[string][]string{
-							"requestbody": {"id": {}},
-						},
-					}
-					db := &mockMemDb{
-						mocks:                  []*models.Mock{mockB.DeepCopy(), mockA.DeepCopy()},
-						updateUnFilteredReturn: true,
-					}
-					status, body := sendReq(t, &HTTP{Logger: zap.NewNop()}, db, opts, liveReqRaw)
-					assert.Equal(t, http.StatusOK, status)
-					assert.Equal(t, `{"matched":"A"}`, body)
-				})
-			}
+			proven := "1"
+			t.Run("globalNoise/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+				opts := models.OutgoingOptions{
+					NoiseConfig: map[string]map[string][]string{
+						"requestbody": {"id": {}},
+					},
+				}
+				db := &mockMemDb{
+					mocks:                  []*models.Mock{mockB.DeepCopy(), mockA.DeepCopy()},
+					updateUnFilteredReturn: true,
+				}
+				status, body := sendReq(t, &HTTP{Logger: zap.NewNop()}, db, opts, liveReqRaw)
+				assert.Equal(t, http.StatusOK, status)
+				assert.Equal(t, `{"matched":"A"}`, body)
+			})
 
 			// Replay with learned ReqBodyNoise on mockA under KEPLOY_PROVEN=1.
 			t.Run("ReqBodyNoise/KEPLOY_PROVEN=1", func(t *testing.T) {

@@ -238,7 +238,7 @@ func TestStrictNoisePatternMissWarnsItsReason(t *testing.T) {
 	in := sent("/x", map[string]string{"Content-Type": "application/json"}, `{"id":2}`)
 	core, logs := observer.New(zap.WarnLevel)
 	h := &HTTP{Logger: zap.New(core)}
-	ok, _, _, err := h.match(context.Background(), in, &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}, models.ProvenFlakyHeaderNoise(), map[string][]string{"id": {`^1$`}}, nil, true, false, false, true, true)
+	ok, _, _, err := h.match(context.Background(), in, &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}, models.ProvenFlakyHeaderNoise(), map[string][]string{"id": {`^1$`}}, nil, true)
 	if err != nil || ok {
 		t.Fatalf("match ok=%v err=%v; want the live id outside the pattern refused", ok, err)
 	}
@@ -269,7 +269,7 @@ func TestStrictNoisePatternMissWarnsOncePerField(t *testing.T) {
 	in := sent("/x", json, ids("l", func(i int) int { return (i/50)%60 + 2 }))
 	core, logs := observer.New(zap.WarnLevel)
 	h := &HTTP{Logger: zap.New(core)}
-	ok, _, _, err := h.match(context.Background(), in, &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}, models.ProvenFlakyHeaderNoise(), map[string][]string{"ids": {`^\d$`}}, nil, true, false, false, true, true)
+	ok, _, _, err := h.match(context.Background(), in, &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}, models.ProvenFlakyHeaderNoise(), map[string][]string{"ids": {`^\d$`}}, nil, true)
 	if err != nil || ok {
 		t.Fatalf("match ok=%v err=%v; want the elements outside the pattern refused", ok, err)
 	}

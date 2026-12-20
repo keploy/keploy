@@ -15,43 +15,41 @@ import (
 // trail is only ever the last proof's. An entry no move names keeps its
 // own.
 func TestMoveToWorkerWritesEachMovesTrail(t *testing.T) {
-	{
-		sw := "1"
-		for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
-			t.Run("switch="+sw+"/"+format.FileExtension(), func(t *testing.T) {
-				_ = sw
-				ctx := context.Background()
-				db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", format)
-				m := goldenMapping()
-				m.Worker[0].Trails = "post-url-0" // mock-2: placed again by a move that names no trail
-				m.Worker[1].Trails = "post-url-0" // mock-5: no move names it
-				if err := db.Insert(ctx, m); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := db.MoveToWorker(ctx, "test-set-0", []models.MockEntry{
-					{Name: "mock-7", Trails: "post-url-0", Reason: "trailing from post-url-0"}, // a test's entry moves, with its trail
-					{Name: "mock-2"}, // a worker entry is placed again, with none
-				}); err != nil {
-					t.Fatal(err)
-				}
-				got, err := db.GetMapping(ctx, "test-set-0")
-				if err != nil {
-					t.Fatal(err)
-				}
-				trails := map[string]string{}
-				for _, e := range got.Worker {
-					trails[e.Name] = e.Trails
-				}
-				if trails["mock-7"] != "post-url-0" {
-					t.Errorf("mock-7 moved with the trail post-url-0, and has %q", trails["mock-7"])
-				}
-				if v, ok := trails["mock-2"]; !ok || v != "" {
-					t.Errorf("mock-2, placed again by a move naming no trail, has %q (listed %v); want none", v, ok)
-				}
-				if trails["mock-5"] != "post-url-0" {
-					t.Errorf("mock-5, which no move names, has the trail %q; want its own", trails["mock-5"])
-				}
-			})
-		}
+	sw := "1"
+	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
+		t.Run("switch="+sw+"/"+format.FileExtension(), func(t *testing.T) {
+			_ = sw
+			ctx := context.Background()
+			db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", format)
+			m := goldenMapping()
+			m.Worker[0].Trails = "post-url-0" // mock-2: placed again by a move that names no trail
+			m.Worker[1].Trails = "post-url-0" // mock-5: no move names it
+			if err := db.Insert(ctx, m); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.MoveToWorker(ctx, "test-set-0", []models.MockEntry{
+				{Name: "mock-7", Trails: "post-url-0", Reason: "trailing from post-url-0"}, // a test's entry moves, with its trail
+				{Name: "mock-2"}, // a worker entry is placed again, with none
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := db.GetMapping(ctx, "test-set-0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			trails := map[string]string{}
+			for _, e := range got.Worker {
+				trails[e.Name] = e.Trails
+			}
+			if trails["mock-7"] != "post-url-0" {
+				t.Errorf("mock-7 moved with the trail post-url-0, and has %q", trails["mock-7"])
+			}
+			if v, ok := trails["mock-2"]; !ok || v != "" {
+				t.Errorf("mock-2, placed again by a move naming no trail, has %q (listed %v); want none", v, ok)
+			}
+			if trails["mock-5"] != "post-url-0" {
+				t.Errorf("mock-5, which no move names, has the trail %q; want its own", trails["mock-5"])
+			}
+		})
 	}
 }

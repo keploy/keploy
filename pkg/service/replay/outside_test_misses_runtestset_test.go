@@ -119,54 +119,52 @@ const afterLastReadFailed = "could not read every call the application made afte
 // switch it fails the set: TestRunTestSet_ACallAfterTheLastTestThatNoMock
 // AnsweredFailsTheSet).
 func TestRunTestSet_CallsAfterTheLastTestAreNamedInEitherMode(t *testing.T) {
-	{
-		proven := true
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			provenOn(t, proven)
-			h := newPartialRunHarness(t, 2, 0)
-			withSetDir(t, h)
-			logs := observeWarnings(h)
-			setEnd := []models.UnmatchedCall{
-				{Protocol: "DNS", ActualSummary: "A metrics.staging.internal.", HostTag: "#cd34"},
-				{Protocol: "HTTP", ActualSummary: "GET /v1/heartbeat", Destination: "10.20.30.41:9090", Background: true},
-			}
-			wantShaped := "DNS A {}.{}.{}. @after_last_test;HTTP GET /{}/{} @after_last_test;"
-			wantWhole := "DNS A metrics.staging.internal. ;HTTP GET /v1/heartbeat 10.20.30.41:9090;"
-			if !proven {
-				setEnd = append(setEnd, models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "POST /v1/flush", Destination: "10.20.30.42:9099"})
-				wantShaped += "HTTP POST /{}/{} @after_last_test;"
-				wantWhole += "HTTP POST /v1/flush 10.20.30.42:9099;"
-			}
-			var reads atomic.Int32
-			h.instr.mockErrorsFor = counted(&reads, misses(nil, nil, func() ([]models.UnmatchedCall, error) { return setEnd, nil }))
-			agent := readAsAnAgentIs(h)
+	proven := true
+	t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
+		provenOn(t, proven)
+		h := newPartialRunHarness(t, 2, 0)
+		withSetDir(t, h)
+		logs := observeWarnings(h)
+		setEnd := []models.UnmatchedCall{
+			{Protocol: "DNS", ActualSummary: "A metrics.staging.internal.", HostTag: "#cd34"},
+			{Protocol: "HTTP", ActualSummary: "GET /v1/heartbeat", Destination: "10.20.30.41:9090", Background: true},
+		}
+		wantShaped := "DNS A {}.{}.{}. @after_last_test;HTTP GET /{}/{} @after_last_test;"
+		wantWhole := "DNS A metrics.staging.internal. ;HTTP GET /v1/heartbeat 10.20.30.41:9090;"
+		if !proven {
+			setEnd = append(setEnd, models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "POST /v1/flush", Destination: "10.20.30.42:9099"})
+			wantShaped += "HTTP POST /{}/{} @after_last_test;"
+			wantWhole += "HTTP POST /v1/flush 10.20.30.42:9099;"
+		}
+		var reads atomic.Int32
+		h.instr.mockErrorsFor = counted(&reads, misses(nil, nil, func() ([]models.UnmatchedCall, error) { return setEnd, nil }))
+		agent := readAsAnAgentIs(h)
 
-			if status := h.run(t); status != models.TestSetStatusPassed {
-				t.Fatalf("status %s (reason %q); a call after the last test that counts against no test fails nothing", status, h.report.report.FailureReason)
+		if status := h.run(t); status != models.TestSetStatusPassed {
+			t.Fatalf("status %s (reason %q); a call after the last test that counts against no test fails nothing", status, h.report.report.FailureReason)
+		}
+		if n, ends := reads.Load(), agent.ends.Load(); n != 3 || ends != 1 {
+			t.Fatalf("%d reads of the agent's misses, %d of them the set's end; want one per test and the set's end", n, ends)
+		}
+		rep := h.report.report
+		if len(rep.UnclaimedCalls) != 0 {
+			t.Fatalf("unclaimed calls %+v; none fails the set", rep.UnclaimedCalls)
+		}
+		if got := calledShaped(rep.OutsideTestMisses); got != wantShaped {
+			t.Fatalf("the report names %s outside every test, want %s", got, wantShaped)
+		}
+		for _, m := range rep.OutsideTestMisses {
+			if strings.Contains(m.Call+m.Destination, "metrics") || strings.Contains(m.Call, "heartbeat") || strings.Contains(m.Call, "flush") {
+				t.Errorf("the report names %+v whole, want its shape", m)
 			}
-			if n, ends := reads.Load(), agent.ends.Load(); n != 3 || ends != 1 {
-				t.Fatalf("%d reads of the agent's misses, %d of them the set's end; want one per test and the set's end", n, ends)
-			}
-			rep := h.report.report
-			if len(rep.UnclaimedCalls) != 0 {
-				t.Fatalf("unclaimed calls %+v; none fails the set", rep.UnclaimedCalls)
-			}
-			if got := calledShaped(rep.OutsideTestMisses); got != wantShaped {
-				t.Fatalf("the report names %s outside every test, want %s", got, wantShaped)
-			}
-			for _, m := range rep.OutsideTestMisses {
-				if strings.Contains(m.Call+m.Destination, "metrics") || strings.Contains(m.Call, "heartbeat") || strings.Contains(m.Call, "flush") {
-					t.Errorf("the report names %+v whole, want its shape", m)
-				}
-			}
-			if got := calledWhole(readTestMisses(t, h)); got != wantWhole {
-				t.Fatalf("the misses file names %s, want %s", got, wantWhole)
-			}
-			if said := logs.FilterMessageSnippet(afterLastReadFailed).Len(); said != 0 {
-				t.Fatalf("a set's end read that vouched for every call is said to have failed %d times", said)
-			}
-		})
-	}
+		}
+		if got := calledWhole(readTestMisses(t, h)); got != wantWhole {
+			t.Fatalf("the misses file names %s, want %s", got, wantWhole)
+		}
+		if said := logs.FilterMessageSnippet(afterLastReadFailed).Len(); said != 0 {
+			t.Fatalf("a set's end read that vouched for every call is said to have failed %d times", said)
+		}
+	})
 }
 
 // A set whose application looked a name up and fetched its configuration as
@@ -176,45 +174,43 @@ func TestRunTestSet_CallsAfterTheLastTestAreNamedInEitherMode(t *testing.T) {
 // test and fails the set (UnclaimedCalls), and only the lookup is named
 // outside every test. A call is in one list, never both.
 func TestRunTestSet_AStartupFetchIsNamedOutsideEveryTestOnlyWhereItFailsNothing(t *testing.T) {
-	{
-		proven := true
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			provenOn(t, proven)
-			h := newPartialRunHarness(t, 2, 0)
-			withSetDir(t, h)
-			h.instr.mockErrorsFor = misses(func() ([]models.UnmatchedCall, error) {
-				return []models.UnmatchedCall{
-					{Protocol: "DNS", ActualSummary: "A orders-db.staging.internal.", HostTag: "#ab12", BeforeSet: true, Kind: models.MissOutsideTest},
-					{Protocol: "HTTP", ActualSummary: "GET /v1/config", Destination: "10.20.30.40:8080", BeforeSet: true, Kind: models.MissOutsideTest},
-				}, nil
-			})
-
-			status := h.run(t)
-			rep := h.report.report
-			for _, r := range rep.Tests {
-				if r.Status != models.TestStatusPassed || len(r.FailureInfo.UnmatchedCalls) != 0 {
-					t.Fatalf("test %s is %s with %+v; a start-up call is no test's", r.TestCaseID, r.Status, r.FailureInfo.UnmatchedCalls)
-				}
-			}
-			wantShaped := "DNS A {}.{}.{}. @before_first_test;HTTP GET /{}/{} @before_first_test;"
-			wantWhole := "DNS A orders-db.staging.internal. ;HTTP GET /v1/config 10.20.30.40:8080;"
-			if proven {
-				if status != models.TestSetStatusFailed || len(rep.UnclaimedCalls) != 1 || rep.UnclaimedCalls[0].ActualSummary != "GET /v1/config" {
-					t.Fatalf("status %s, unclaimed %+v; under the switch the fetch fails the set", status, rep.UnclaimedCalls)
-				}
-				wantShaped = "DNS A {}.{}.{}. @before_first_test;"
-				wantWhole = "DNS A orders-db.staging.internal. ;"
-			} else if status != models.TestSetStatusPassed || len(rep.UnclaimedCalls) != 0 {
-				t.Fatalf("status %s, unclaimed %+v; with the switch off a start-up call fails nothing", status, rep.UnclaimedCalls)
-			}
-			if got := calledShaped(rep.OutsideTestMisses); got != wantShaped {
-				t.Fatalf("the report names %s outside every test, want %s", got, wantShaped)
-			}
-			if got := calledWhole(readTestMisses(t, h)); got != wantWhole {
-				t.Fatalf("the misses file names %s, want %s", got, wantWhole)
-			}
+	proven := true
+	t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
+		provenOn(t, proven)
+		h := newPartialRunHarness(t, 2, 0)
+		withSetDir(t, h)
+		h.instr.mockErrorsFor = misses(func() ([]models.UnmatchedCall, error) {
+			return []models.UnmatchedCall{
+				{Protocol: "DNS", ActualSummary: "A orders-db.staging.internal.", HostTag: "#ab12", BeforeSet: true, Kind: models.MissOutsideTest},
+				{Protocol: "HTTP", ActualSummary: "GET /v1/config", Destination: "10.20.30.40:8080", BeforeSet: true, Kind: models.MissOutsideTest},
+			}, nil
 		})
-	}
+
+		status := h.run(t)
+		rep := h.report.report
+		for _, r := range rep.Tests {
+			if r.Status != models.TestStatusPassed || len(r.FailureInfo.UnmatchedCalls) != 0 {
+				t.Fatalf("test %s is %s with %+v; a start-up call is no test's", r.TestCaseID, r.Status, r.FailureInfo.UnmatchedCalls)
+			}
+		}
+		wantShaped := "DNS A {}.{}.{}. @before_first_test;HTTP GET /{}/{} @before_first_test;"
+		wantWhole := "DNS A orders-db.staging.internal. ;HTTP GET /v1/config 10.20.30.40:8080;"
+		if proven {
+			if status != models.TestSetStatusFailed || len(rep.UnclaimedCalls) != 1 || rep.UnclaimedCalls[0].ActualSummary != "GET /v1/config" {
+				t.Fatalf("status %s, unclaimed %+v; under the switch the fetch fails the set", status, rep.UnclaimedCalls)
+			}
+			wantShaped = "DNS A {}.{}.{}. @before_first_test;"
+			wantWhole = "DNS A orders-db.staging.internal. ;"
+		} else if status != models.TestSetStatusPassed || len(rep.UnclaimedCalls) != 0 {
+			t.Fatalf("status %s, unclaimed %+v; with the switch off a start-up call fails nothing", status, rep.UnclaimedCalls)
+		}
+		if got := calledShaped(rep.OutsideTestMisses); got != wantShaped {
+			t.Fatalf("the report names %s outside every test, want %s", got, wantShaped)
+		}
+		if got := calledWhole(readTestMisses(t, h)); got != wantWhole {
+			t.Fatalf("the misses file names %s, want %s", got, wantWhole)
+		}
+	})
 }
 
 // A set none of whose tests opened its capture window (both are ignored) has
@@ -224,37 +220,35 @@ func TestRunTestSet_AStartupFetchIsNamedOutsideEveryTestOnlyWhereItFailsNothing(
 // stops before the set's report (one it started for the set) and for one it
 // reads running (one --keep-app-alive keeps for a later set).
 func TestRunTestSet_ASetNoTestOfWhichOpenedItsWindowReadsNoSetEnd(t *testing.T) {
-	{
-		proven := true
-		for _, kept := range []bool{false, true} {
-			t.Run(fmt.Sprintf("proven=%v,kept=%v", proven, kept), func(t *testing.T) {
-				provenOn(t, proven)
-				h := newPartialRunHarness(t, 2, 0)
-				h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": {"test-1", "test-2"}}
-				var reads atomic.Int32
-				h.instr.mockErrorsFor = counted(&reads, func() ([]models.UnmatchedCall, error) {
-					return []models.UnmatchedCall{{Protocol: "DNS", ActualSummary: "A orders-db.staging.internal."}}, nil
-				})
-
-				if kept {
-					// Kept for a later set: read running, not stopped.
-					h.replayer.keepAliveStop = func() string { return "" }
-					h.replayer.noLaterSetRuns, h.replayer.finalAttempt = false, true
-					h.runServing(t)
-				} else {
-					h.run(t)
-				}
-				if rep := h.report.report; rep == nil || rep.Ignored != 2 {
-					t.Fatalf("the report %+v; the case needs both tests ignored", rep)
-				}
-				if n := reads.Load(); n != 0 {
-					t.Fatalf("%d reads of the agent's misses, want none: no test opened the set's window", n)
-				}
-				if got := h.report.report.OutsideTestMisses; len(got) != 0 {
-					t.Fatalf("the report names %+v outside every test, want none", got)
-				}
+	proven := true
+	for _, kept := range []bool{false, true} {
+		t.Run(fmt.Sprintf("proven=%v,kept=%v", proven, kept), func(t *testing.T) {
+			provenOn(t, proven)
+			h := newPartialRunHarness(t, 2, 0)
+			h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": {"test-1", "test-2"}}
+			var reads atomic.Int32
+			h.instr.mockErrorsFor = counted(&reads, func() ([]models.UnmatchedCall, error) {
+				return []models.UnmatchedCall{{Protocol: "DNS", ActualSummary: "A orders-db.staging.internal."}}, nil
 			})
-		}
+
+			if kept {
+				// Kept for a later set: read running, not stopped.
+				h.replayer.keepAliveStop = func() string { return "" }
+				h.replayer.noLaterSetRuns, h.replayer.finalAttempt = false, true
+				h.runServing(t)
+			} else {
+				h.run(t)
+			}
+			if rep := h.report.report; rep == nil || rep.Ignored != 2 {
+				t.Fatalf("the report %+v; the case needs both tests ignored", rep)
+			}
+			if n := reads.Load(); n != 0 {
+				t.Fatalf("%d reads of the agent's misses, want none: no test opened the set's window", n)
+			}
+			if got := h.report.report.OutsideTestMisses; len(got) != 0 {
+				t.Fatalf("the report names %+v outside every test, want none", got)
+			}
+		})
 	}
 }
 
@@ -263,38 +257,36 @@ func TestRunTestSet_ASetNoTestOfWhichOpenedItsWindowReadsNoSetEnd(t *testing.T) 
 // set's start removed keploy test's, and keploy mock replay's is byte for
 // byte as it was.
 func TestRunTestSet_ASetThatEndsBeforeItsReportLeavesNoEarlierRunsMissesFile(t *testing.T) {
-	{
-		proven := true
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			provenOn(t, proven)
-			h := newPartialRunHarness(t, 2, 0)
-			h.replayer.testSetConf = postScriptFails{}
-			dir := withSetDir(t, h)
-			mockFile := filepath.Join(dir, localfile.MissesFile)
-			mockWas := []byte("set: test-set-0\nby: keploy mock replay\nmisses:\n    - protocol: HTTP\n      call: GET /v1/reset\n      count: 1\n")
-			if err := os.WriteFile(mockFile, mockWas, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			testFile := filepath.Join(dir, localfile.TestMissesFile)
-			if err := os.WriteFile(testFile, []byte("set: test-set-0\nby: keploy test\nmisses:\n    - protocol: DNS\n      call: A an-earlier-run.example.\n      count: 1\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+	proven := true
+	t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
+		provenOn(t, proven)
+		h := newPartialRunHarness(t, 2, 0)
+		h.replayer.testSetConf = postScriptFails{}
+		dir := withSetDir(t, h)
+		mockFile := filepath.Join(dir, localfile.MissesFile)
+		mockWas := []byte("set: test-set-0\nby: keploy mock replay\nmisses:\n    - protocol: HTTP\n      call: GET /v1/reset\n      count: 1\n")
+		if err := os.WriteFile(mockFile, mockWas, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		testFile := filepath.Join(dir, localfile.TestMissesFile)
+		if err := os.WriteFile(testFile, []byte("set: test-set-0\nby: keploy test\nmisses:\n    - protocol: DNS\n      call: A an-earlier-run.example.\n      count: 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 
-			status, err := h.replayer.RunTestSet(context.Background(), "test-set-0", "test-run-0", false)
-			if status != models.TestSetStatusFaultScript || err == nil {
-				t.Fatalf("set %q, %v; want %q and the post-script's error", status, err, models.TestSetStatusFaultScript)
-			}
-			if rep := h.report.report; rep == nil || rep.Status != string(models.TestStatusRunning) {
-				t.Fatalf("the set's report is %+v; the case needs a set that ends before its report, which says it is still running", rep)
-			}
-			if _, err := os.Lstat(testFile); !os.IsNotExist(err) {
-				t.Errorf("an earlier run's keploy test misses file stands after a run that wrote none: %v", err)
-			}
-			if b, err := os.ReadFile(mockFile); err != nil || !bytes.Equal(b, mockWas) {
-				t.Errorf("keploy mock replay's misses file holds %q (%v), want it byte for byte", b, err)
-			}
-		})
-	}
+		status, err := h.replayer.RunTestSet(context.Background(), "test-set-0", "test-run-0", false)
+		if status != models.TestSetStatusFaultScript || err == nil {
+			t.Fatalf("set %q, %v; want %q and the post-script's error", status, err, models.TestSetStatusFaultScript)
+		}
+		if rep := h.report.report; rep == nil || rep.Status != string(models.TestStatusRunning) {
+			t.Fatalf("the set's report is %+v; the case needs a set that ends before its report, which says it is still running", rep)
+		}
+		if _, err := os.Lstat(testFile); !os.IsNotExist(err) {
+			t.Errorf("an earlier run's keploy test misses file stands after a run that wrote none: %v", err)
+		}
+		if b, err := os.ReadFile(mockFile); err != nil || !bytes.Equal(b, mockWas) {
+			t.Errorf("keploy mock replay's misses file holds %q (%v), want it byte for byte", b, err)
+		}
+	})
 }
 
 // postScriptTouches is a set's config whose post-script makes a file, path.

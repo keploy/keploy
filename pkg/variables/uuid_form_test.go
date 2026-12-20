@@ -246,40 +246,38 @@ func TestTable_AGroupOfTwoMintedUUIDsEqualByChanceBinds(t *testing.T) {
 			{"T's id named no learned value", true, id(formTLive, nil, ""), false, false},
 		}
 	}
-	{
-		sw := "1"
-		t.Run("KEPLOY_PROVEN="+sw, func(t *testing.T) {
-			_ = sw
-			for _, r := range rows(t) {
-				t.Run(r.name, func(t *testing.T) {
-					tb := carriedTable(t, r.carried)
-					bad, with, _, ok := tb.BindAll(tb.Gen(), r.call)
-					if want := r.on && sw == "1" || r.off && sw == ""; ok != want {
-						t.Fatalf("bound %v, want %v (bad %+v beside %+v)", ok, want, bad, with)
-					}
-				})
-			}
-			// One test, its audit id's group #2 equal to its own app id's.
-			t.Run("the same test's two minted ids", func(t *testing.T) {
-				var tb Table
-				tb.StartOpeningTest("TestT", func() {}, nil, nil, nil)
-				if bad, with, _, ok := tb.BindAll(tb.Gen(), tOwn("appId").binds(t)); !ok {
-					t.Fatalf("T's app id did not bind: %+v beside %+v", bad, with)
-				}
-				aud := idBind{field: "documents.0._id", live: formAudL, recorded: formAud, of: formAud, names: []string{"_id"}}
-				_, with, _, ok := tb.BindAll(tb.Gen(), aud.binds(t))
-				if ok != (sw == "1") {
-					t.Fatalf("the audit id bound %v beside %+v, want %v", ok, with, sw == "1")
-				}
-				// In one call, too.
-				var one Table
-				_, with, _, ok = one.BindAll(one.Gen(), callBinds(t, tOwn("appId"), aud))
-				if ok != (sw == "1") {
-					t.Fatalf("in one call, the two ids bound %v beside %+v, want %v", ok, with, sw == "1")
+	sw := "1"
+	t.Run("KEPLOY_PROVEN="+sw, func(t *testing.T) {
+		_ = sw
+		for _, r := range rows(t) {
+			t.Run(r.name, func(t *testing.T) {
+				tb := carriedTable(t, r.carried)
+				bad, with, _, ok := tb.BindAll(tb.Gen(), r.call)
+				if want := r.on && sw == "1" || r.off && sw == ""; ok != want {
+					t.Fatalf("bound %v, want %v (bad %+v beside %+v)", ok, want, bad, with)
 				}
 			})
+		}
+		// One test, its audit id's group #2 equal to its own app id's.
+		t.Run("the same test's two minted ids", func(t *testing.T) {
+			var tb Table
+			tb.StartOpeningTest("TestT", func() {}, nil, nil, nil)
+			if bad, with, _, ok := tb.BindAll(tb.Gen(), tOwn("appId").binds(t)); !ok {
+				t.Fatalf("T's app id did not bind: %+v beside %+v", bad, with)
+			}
+			aud := idBind{field: "documents.0._id", live: formAudL, recorded: formAud, of: formAud, names: []string{"_id"}}
+			_, with, _, ok := tb.BindAll(tb.Gen(), aud.binds(t))
+			if ok != (sw == "1") {
+				t.Fatalf("the audit id bound %v beside %+v, want %v", ok, with, sw == "1")
+			}
+			// In one call, too.
+			var one Table
+			_, with, _, ok = one.BindAll(one.Gen(), callBinds(t, tOwn("appId"), aud))
+			if ok != (sw == "1") {
+				t.Fatalf("in one call, the two ids bound %v beside %+v, want %v", ok, with, sw == "1")
+			}
 		})
-	}
+	})
 }
 
 // #5153's shape stays word by word with no evidence held elsewhere, named

@@ -262,49 +262,47 @@ func (m *missOnRun) GetMockErrors(context.Context) ([]models.UnmatchedCall, erro
 // what reads a test's last row (lastResultOfEachTest, returnedMissed) reads
 // cycle 2's. Each cycle's row stays, and the set counts test-3 once.
 func TestRunTestSetRetryPassingWritesATestsRowsCycleByCycle(t *testing.T) {
-	{
-		on := true
-		t.Run(fmt.Sprintf("proven=%v", on), func(t *testing.T) {
-			h := newPartialRunHarness(t, 4, 0)
-			h.replayer.config.RetryPassing = true
-			run := &retryRun{calls: map[string]int{}}
-			h.replayer.hookImpl = cycleHooks{run: run, wrongAll: map[string]bool{"test-2": true}, noAnswerFrom: map[string]int{"test-3": 2}}
-			miss := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /gone", ClosestMock: "mock-given-back"}
-			h.replayer.instrumentation = &missOnRun{prInstr: h.instr, run: run, test: "test-3", nth: 2, miss: miss}
-			_ = h.run(t)
-			rep := h.report.report
-			if rep == nil {
-				t.Fatal("precondition: the set wrote no report")
+	on := true
+	t.Run(fmt.Sprintf("proven=%v", on), func(t *testing.T) {
+		h := newPartialRunHarness(t, 4, 0)
+		h.replayer.config.RetryPassing = true
+		run := &retryRun{calls: map[string]int{}}
+		h.replayer.hookImpl = cycleHooks{run: run, wrongAll: map[string]bool{"test-2": true}, noAnswerFrom: map[string]int{"test-3": 2}}
+		miss := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /gone", ClosestMock: "mock-given-back"}
+		h.replayer.instrumentation = &missOnRun{prInstr: h.instr, run: run, test: "test-3", nth: 2, miss: miss}
+		_ = h.run(t)
+		rep := h.report.report
+		if rep == nil {
+			t.Fatal("precondition: the set wrote no report")
+		}
+		run.mu.Lock()
+		ran := run.calls["test-3"]
+		run.mu.Unlock()
+		if ran != 2 {
+			t.Fatalf("precondition: test-3 ran %d time(s), want 2 (a second cycle)", ran)
+		}
+		var got []string
+		for _, r := range rep.Tests {
+			got = append(got, r.TestCaseID+":"+string(r.Status))
+		}
+		want := []string{"test-1:PASSED", "test-2:FAILED", "test-3:PASSED", "test-3:FAILED", "test-4:PASSED"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("the report's rows are\n%v\nwant\n%v", got, want)
+		}
+		for _, r := range lastResultOfEachTest(rep.Tests) {
+			if r.TestCaseID == "test-3" && r.Status != models.TestStatusFailed {
+				t.Fatalf("test-3's last row is %s, want its last cycle's (FAILED)", r.Status)
 			}
-			run.mu.Lock()
-			ran := run.calls["test-3"]
-			run.mu.Unlock()
-			if ran != 2 {
-				t.Fatalf("precondition: test-3 ran %d time(s), want 2 (a second cycle)", ran)
-			}
-			var got []string
-			for _, r := range rep.Tests {
-				got = append(got, r.TestCaseID+":"+string(r.Status))
-			}
-			want := []string{"test-1:PASSED", "test-2:FAILED", "test-3:PASSED", "test-3:FAILED", "test-4:PASSED"}
-			if !slices.Equal(got, want) {
-				t.Fatalf("the report's rows are\n%v\nwant\n%v", got, want)
-			}
-			for _, r := range lastResultOfEachTest(rep.Tests) {
-				if r.TestCaseID == "test-3" && r.Status != models.TestStatusFailed {
-					t.Fatalf("test-3's last row is %s, want its last cycle's (FAILED)", r.Status)
-				}
-			}
-			plan := &exactPlan{returned: map[string]string{"mock-given-back": "test-1"}}
-			back := plan.returnedMissed(rep.Tests)
-			if wantBack := []string{"test-3: GET /{} (mock-given-back, given back to test-1)"}; !slices.Equal(back, wantBack) {
-				t.Fatalf("returnedMissed = %q, want cycle 2's miss %q", back, wantBack)
-			}
-			if rep.Success != 2 || rep.Failure != 2 || rep.Total != 4 {
-				t.Fatalf("the set counts passed %d, failed %d of %d; want 2, 2 of 4 (test-3 once)", rep.Success, rep.Failure, rep.Total)
-			}
-		})
-	}
+		}
+		plan := &exactPlan{returned: map[string]string{"mock-given-back": "test-1"}}
+		back := plan.returnedMissed(rep.Tests)
+		if wantBack := []string{"test-3: GET /{} (mock-given-back, given back to test-1)"}; !slices.Equal(back, wantBack) {
+			t.Fatalf("returnedMissed = %q, want cycle 2's miss %q", back, wantBack)
+		}
+		if rep.Success != 2 || rep.Failure != 2 || rep.Total != 4 {
+			t.Fatalf("the set counts passed %d, failed %d of %d; want 2, 2 of 4 (test-3 once)", rep.Success, rep.Failure, rep.Total)
+		}
+	})
 }
 
 // secondRunHooks: test-2 fails every run (a wrong body over HTTP, no answer
@@ -361,44 +359,42 @@ func TestRunTestSetEveryAtOnceWriterOfALaterCycleWritesTheEarlierRowFirst(t *tes
 		}},
 	}
 	for _, p := range paths {
-		{
-			on := true
-			t.Run(fmt.Sprintf("%s/proven=%v", p.name, on), func(t *testing.T) {
-				h := newPartialRunHarness(t, 4, 0)
-				if p.grpc {
-					for _, tc := range h.cases {
-						tc.Kind = models.GRPC_EXPORT
-					}
+		on := true
+		t.Run(fmt.Sprintf("%s/proven=%v", p.name, on), func(t *testing.T) {
+			h := newPartialRunHarness(t, 4, 0)
+			if p.grpc {
+				for _, tc := range h.cases {
+					tc.Kind = models.GRPC_EXPORT
 				}
-				h.replayer.config.RetryPassing = true
-				run := &retryRun{calls: map[string]int{}}
-				h.replayer.hookImpl = secondRunHooks{run: run, test: "test-3", second: p.second}
-				_ = h.run(t)
-				rep := h.report.report
-				if rep == nil {
-					t.Fatal("precondition: the set wrote no report")
+			}
+			h.replayer.config.RetryPassing = true
+			run := &retryRun{calls: map[string]int{}}
+			h.replayer.hookImpl = secondRunHooks{run: run, test: "test-3", second: p.second}
+			_ = h.run(t)
+			rep := h.report.report
+			if rep == nil {
+				t.Fatal("precondition: the set wrote no report")
+			}
+			run.mu.Lock()
+			ran := run.calls["test-3"]
+			run.mu.Unlock()
+			if ran != 2 {
+				t.Fatalf("precondition: test-3 ran %d time(s), want 2 (a second cycle)", ran)
+			}
+			var got []string
+			for _, r := range rep.Tests {
+				got = append(got, r.TestCaseID+":"+string(r.Status))
+			}
+			want := []string{"test-1:PASSED", "test-2:FAILED", "test-3:PASSED", "test-3:FAILED", "test-4:PASSED"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("the report's rows are\n%v\nwant\n%v", got, want)
+			}
+			for _, r := range lastResultOfEachTest(rep.Tests) {
+				if r.TestCaseID == "test-3" && r.Status != models.TestStatusFailed {
+					t.Fatalf("test-3's last row is %s, want its last cycle's (FAILED)", r.Status)
 				}
-				run.mu.Lock()
-				ran := run.calls["test-3"]
-				run.mu.Unlock()
-				if ran != 2 {
-					t.Fatalf("precondition: test-3 ran %d time(s), want 2 (a second cycle)", ran)
-				}
-				var got []string
-				for _, r := range rep.Tests {
-					got = append(got, r.TestCaseID+":"+string(r.Status))
-				}
-				want := []string{"test-1:PASSED", "test-2:FAILED", "test-3:PASSED", "test-3:FAILED", "test-4:PASSED"}
-				if !slices.Equal(got, want) {
-					t.Fatalf("the report's rows are\n%v\nwant\n%v", got, want)
-				}
-				for _, r := range lastResultOfEachTest(rep.Tests) {
-					if r.TestCaseID == "test-3" && r.Status != models.TestStatusFailed {
-						t.Fatalf("test-3's last row is %s, want its last cycle's (FAILED)", r.Status)
-					}
-				}
-			})
-		}
+			}
+		})
 	}
 }
 

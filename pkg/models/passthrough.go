@@ -234,17 +234,9 @@ func matchPassThrough(rules []PassThroughRule, host string, port uint32, method,
 // or header fingerprint here; pass headers via ResolvePassThroughWithHeader
 // when available.
 func ResolvePassThrough(userPorts, userHosts []PassThroughRule, host string, port uint32, method, reqPath string) (PassThroughRule, bool) {
-	return ResolvePassThroughWithHeader(userPorts, userHosts, host, port, method, reqPath, nil)
-}
-
-// ResolvePassThroughWithHeader is ResolvePassThrough with the outgoing request
-// headers, so built-in path rows marked alwaysRequire in telemetryFingerprints
-// (such as elastic-apm-v2-events) enforce the same tight port-or-header
-// fingerprint in default mode as.
-func ResolvePassThroughWithHeader(userPorts, userHosts []PassThroughRule, host string, port uint32, method, reqPath string, header map[string][]string) (PassThroughRule, bool) {
 	return resolvePassThrough(userPorts, userHosts, BuiltinTelemetryDefaults(), host, port, method, reqPath, func(r PassThroughRule) bool {
 		fp, ok := telemetryFingerprints[r.ID]
-		return ok && fp.alwaysRequire && !fp.matches(port, header)
+		return ok && fp.alwaysRequire && !fp.matches(port, nil)
 	})
 }
 

@@ -65,96 +65,92 @@ func TestRunTestSet_UnreadMissesLeaveTheSetUnjudged(t *testing.T) {
 		name string
 		fn   func() ([]models.UnmatchedCall, error)
 	}{{"incomplete read", incompleteRead}, {"incomplete read of none", incompleteReadOfNone}, {"failed read", failedRead}} {
-		{
-			on := true
-			t.Run(fmt.Sprintf("%s/switch=%v", read.name, on), func(t *testing.T) {
-				h := newPartialRunHarness(t, 3, 0)
-				h.instr.mockErrorsFor = misses(nil, read.fn, nil)
+		on := true
+		t.Run(fmt.Sprintf("%s/switch=%v", read.name, on), func(t *testing.T) {
+			h := newPartialRunHarness(t, 3, 0)
+			h.instr.mockErrorsFor = misses(nil, read.fn, nil)
 
-				status := h.run(t)
+			status := h.run(t)
 
-				var unread, unattributed []string
+			var unread, unattributed []string
+			for _, r := range h.report.report.Tests {
+				if r.FailureInfo.UnmatchedCallsUnread {
+					unread = append(unread, r.TestCaseID)
+				}
+				if r.FailureInfo.MissesUnattributed {
+					unattributed = append(unattributed, r.TestCaseID)
+				}
+				if len(r.VerdictUnknown()) > 0 && !on {
+					t.Errorf("switch off: %s has no verdict; with the switch off a miss fails no test, so misses read short leave its verdict", r.TestCaseID)
+				}
+			}
+			if !on {
+				if status != models.TestSetStatusPassed || len(unread) != 0 || fmt.Sprint(unattributed) != "[test-2]" {
+					t.Fatalf("switch off: status %s, unread %v, unattributed %v; want PASSED, none unread, and test-2 marked unattributed", status, unread, unattributed)
+				}
+				return
+			}
+			if len(unattributed) != 0 {
+				t.Fatalf("under the switch the unread test is UnmatchedCallsUnread, not MissesUnattributed: %v", unattributed)
+			}
+			if read.name == "incomplete read" {
+				// The read returned a miss: seen, it is attached to test-2
+				// (which stays PASSED under D5), and the set is judged, not unjudged.
+				if status != models.TestSetStatusPassed {
+					t.Fatalf("status %s; a test whose misses read returned a miss before it failed is judged (PASSED under D5), not unjudged", status)
+				}
+				if h.replayer.notJudged("test-set-0") || strings.Contains(h.report.report.FailureReason, "not judged") {
+					t.Fatalf("the set is marked not judged (reason %q): the miss the read returned was seen, and judges it", h.report.report.FailureReason)
+				}
 				for _, r := range h.report.report.Tests {
-					if r.FailureInfo.UnmatchedCallsUnread {
-						unread = append(unread, r.TestCaseID)
+					if r.TestCaseID != "test-2" {
+						continue
 					}
-					if r.FailureInfo.MissesUnattributed {
-						unattributed = append(unattributed, r.TestCaseID)
-					}
-					if len(r.VerdictUnknown()) > 0 && !on {
-						t.Errorf("switch off: %s has no verdict; with the switch off a miss fails no test, so misses read short leave its verdict", r.TestCaseID)
+					if r.Status != models.TestStatusPassed || len(r.FailureInfo.UnmatchedCalls) != 1 || !r.FailureInfo.UnmatchedCallsUnread {
+						t.Fatalf("test-2: status %s, unmatched calls %d, unread %v; want PASSED (D5) with its one miss, still marked unread", r.Status, len(r.FailureInfo.UnmatchedCalls), r.FailureInfo.UnmatchedCallsUnread)
 					}
 				}
-				if !on {
-					if status != models.TestSetStatusPassed || len(unread) != 0 || fmt.Sprint(unattributed) != "[test-2]" {
-						t.Fatalf("switch off: status %s, unread %v, unattributed %v; want PASSED, none unread, and test-2 marked unattributed", status, unread, unattributed)
-					}
-					return
-				}
-				if len(unattributed) != 0 {
-					t.Fatalf("under the switch the unread test is UnmatchedCallsUnread, not MissesUnattributed: %v", unattributed)
-				}
-				if read.name == "incomplete read" {
-					// The read returned a miss: seen, it is attached to test-2
-					// (which stays PASSED under D5), and the set is judged, not unjudged.
-					if status != models.TestSetStatusPassed {
-						t.Fatalf("status %s; a test whose misses read returned a miss before it failed is judged (PASSED under D5), not unjudged", status)
-					}
-					if h.replayer.notJudged("test-set-0") || strings.Contains(h.report.report.FailureReason, "not judged") {
-						t.Fatalf("the set is marked not judged (reason %q): the miss the read returned was seen, and judges it", h.report.report.FailureReason)
-					}
-					for _, r := range h.report.report.Tests {
-						if r.TestCaseID != "test-2" {
-							continue
-						}
-						if r.Status != models.TestStatusPassed || len(r.FailureInfo.UnmatchedCalls) != 1 || !r.FailureInfo.UnmatchedCallsUnread {
-							t.Fatalf("test-2: status %s, unmatched calls %d, unread %v; want PASSED (D5) with its one miss, still marked unread", r.Status, len(r.FailureInfo.UnmatchedCalls), r.FailureInfo.UnmatchedCallsUnread)
-						}
-					}
-					return
-				}
-				if status != models.TestSetStatusInternalErr {
-					t.Fatalf("status %s; a set with a test whose misses were not all read must be neither PASSED nor FAILED", status)
-				}
-				if len(unread) != 1 || unread[0] != "test-2" {
-					t.Fatalf("unread %v, want [test-2]", unread)
-				}
-				if reason := h.report.report.FailureReason; !strings.Contains(reason, "not judged") || !strings.Contains(reason, "test-2") {
-					t.Fatalf("failure reason %q does not say the set is not judged, and for which test", reason)
-				}
-				if !h.replayer.notJudged("test-set-0") {
-					t.Fatal("the set is not recorded as not judged: the run would stop after it, and the sets after it would get no verdict")
-				}
-			})
-		}
+				return
+			}
+			if status != models.TestSetStatusInternalErr {
+				t.Fatalf("status %s; a set with a test whose misses were not all read must be neither PASSED nor FAILED", status)
+			}
+			if len(unread) != 1 || unread[0] != "test-2" {
+				t.Fatalf("unread %v, want [test-2]", unread)
+			}
+			if reason := h.report.report.FailureReason; !strings.Contains(reason, "not judged") || !strings.Contains(reason, "test-2") {
+				t.Fatalf("failure reason %q does not say the set is not judged, and for which test", reason)
+			}
+			if !h.replayer.notJudged("test-set-0") {
+				t.Fatal("the set is not recorded as not judged: the run would stop after it, and the sets after it would get no verdict")
+			}
+		})
 	}
 }
 
 // What an incomplete read did return is still attached to its test.
 func TestAttachMockErrors_KeepsWhatAnIncompleteReadReturned(t *testing.T) {
-	{
-		on := true
-		t.Run(fmt.Sprintf("switch=%v", on), func(t *testing.T) {
-			v := ""
-			if on {
-				v = "1"
-			}
-			_ = v
-			h := newPartialRunHarness(t, 1, 0)
-			h.instr.mockErrorsFor = misses(incompleteRead)
-			result := &models.TestResult{}
-			h.replayer.attachMockErrors(t.Context(), "test-set-0", "test-1", result)
-			// Under the switch the test is UnmatchedCallsUnread (no verdict);
-			// with it off, MissesUnattributed (its verdict stands).
-			if result.FailureInfo.UnmatchedCallsUnread != on || result.FailureInfo.MissesUnattributed == on {
-				t.Fatalf("unread %v, unattributed %v; want unread under the switch and unattributed with it off",
-					result.FailureInfo.UnmatchedCallsUnread, result.FailureInfo.MissesUnattributed)
-			}
-			if len(result.FailureInfo.UnmatchedCalls) != 1 || result.FailureInfo.UnmatchedCalls[0].ActualSummary != "GET /read" {
-				t.Fatalf("unmatched calls %+v; the calls the read did return must be kept", result.FailureInfo.UnmatchedCalls)
-			}
-		})
-	}
+	on := true
+	t.Run(fmt.Sprintf("switch=%v", on), func(t *testing.T) {
+		v := ""
+		if on {
+			v = "1"
+		}
+		_ = v
+		h := newPartialRunHarness(t, 1, 0)
+		h.instr.mockErrorsFor = misses(incompleteRead)
+		result := &models.TestResult{}
+		h.replayer.attachMockErrors(t.Context(), "test-set-0", "test-1", result)
+		// Under the switch the test is UnmatchedCallsUnread (no verdict);
+		// with it off, MissesUnattributed (its verdict stands).
+		if result.FailureInfo.UnmatchedCallsUnread != on || result.FailureInfo.MissesUnattributed == on {
+			t.Fatalf("unread %v, unattributed %v; want unread under the switch and unattributed with it off",
+				result.FailureInfo.UnmatchedCallsUnread, result.FailureInfo.MissesUnattributed)
+		}
+		if len(result.FailureInfo.UnmatchedCalls) != 1 || result.FailureInfo.UnmatchedCalls[0].ActualSummary != "GET /read" {
+			t.Fatalf("unmatched calls %+v; the calls the read did return must be kept", result.FailureInfo.UnmatchedCalls)
+		}
+	})
 }
 
 // The log of an incomplete read says what keploy does with it: under the
@@ -482,24 +478,22 @@ func (d drainOrder) GetConsumedMocks(ctx context.Context) ([]models.MockState, e
 // drain's. Without the switch an early row files as it always did, its calls
 // read only by the next test's drain.
 func TestUnderTheSwitchAnEarlyRowsConsumptionIsItsOwn(t *testing.T) {
-	{
-		proven := "1"
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			h := newPartialRunHarness(t, 2, 0)
-			var mu sync.Mutex
-			reads := 0
-			hooks := drainOrder{
-				prHooks: prHooks{simErr: map[string]error{"test-1": &pkg.AnswerStallError{Target: "GET /x"}}},
-				mu:      &mu, reads: &reads, atStart: map[string]int{},
-			}
-			h.replayer.hookImpl = hooks
-			h.run(t)
-			mu.Lock()
-			defer mu.Unlock()
-			between := hooks.atStart["test-2"] - hooks.atStart["test-1"]
-			if want := map[string]int{"1": 1, "": 0}[proven]; between != want {
-				t.Fatalf("%d read(s) of the consumed mocks between test-1's send and test-2's; want %d", between, want)
-			}
-		})
-	}
+	proven := "1"
+	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+		h := newPartialRunHarness(t, 2, 0)
+		var mu sync.Mutex
+		reads := 0
+		hooks := drainOrder{
+			prHooks: prHooks{simErr: map[string]error{"test-1": &pkg.AnswerStallError{Target: "GET /x"}}},
+			mu:      &mu, reads: &reads, atStart: map[string]int{},
+		}
+		h.replayer.hookImpl = hooks
+		h.run(t)
+		mu.Lock()
+		defer mu.Unlock()
+		between := hooks.atStart["test-2"] - hooks.atStart["test-1"]
+		if want := map[string]int{"1": 1, "": 0}[proven]; between != want {
+			t.Fatalf("%d read(s) of the consumed mocks between test-1's send and test-2's; want %d", between, want)
+		}
+	})
 }
