@@ -202,7 +202,7 @@ func TestUnderTheSwitchTheDeletedSettingsAreIgnored(t *testing.T) {
 			t.Fatalf("pruned %d times, want %d", got, want)
 		}
 		h.replayer.warnIgnoredDisableStatefulMocks()
-		if h.replayer.ignored["disableStatefulMocks"] != true {
+		if _, said := h.replayer.ignoredSaid.Load("disableStatefulMocks"); !said {
 			t.Fatalf("disableStatefulMocks must be noted as ignored")
 		}
 	})
