@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -81,6 +82,10 @@ func serveReportedWith(t *testing.T, h *HTTP, db *mockMemDb, opts models.Outgoin
 
 func getUser(id string) string {
 	return "GET /users/" + id + " HTTP/1.1\r\nHost: users.local\r\n\r\n"
+}
+
+func searchCall(body string) string {
+	return "POST /search HTTP/1.1\r\nHost: users.local\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
 }
 
 // The quickstart's shape: the recording has GET /users/1 and GET /users/2,
