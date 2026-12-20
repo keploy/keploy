@@ -865,8 +865,8 @@ func TestBeginStoreMocks_LaxBudgetTriggersUnfilteredDisk(t *testing.T) {
 	if !ok {
 		t.Fatalf("lookupStage(%q) = false", idSmall)
 	}
-	if stSmall.unfilteredDisk != nil {
-		t.Fatalf("expected stSmall.unfilteredDisk == nil when 10*3072 <= BudgetBytes(%d)", resBudget.BudgetBytes)
+	if stSmall.unfilteredDisk == nil {
+		t.Fatalf("expected stSmall.unfilteredDisk != nil when disk residency is unconditionally enabled")
 	}
 }
 
