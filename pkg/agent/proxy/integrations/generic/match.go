@@ -3,7 +3,10 @@ package generic
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 
 	"go.keploy.io/server/v3/pkg"
@@ -15,6 +18,289 @@ import (
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
 )
+
+// Binary match Jaccard shingle similarity floors used by findBinaryMatch for
+// filtered (per-test) and unfiltered (session) generic mocks. Shared between
+// fuzzyMatch and decodeGeneric's framing extension check so both apply the
+// exact same plain-Jaccard whole-match rule without length weighting.
+const (
+	filteredBinaryMatchThreshold   = 0.9
+	unfilteredBinaryMatchThreshold = 0.4
+)
+
+func binaryMatchThreshold(m *models.Mock) float64 {
+	if m.TestModeInfo.IsFiltered {
+		return filteredBinaryMatchThreshold
+	}
+	return unfilteredBinaryMatchThreshold
+}
+
+// maxSketchShingles bounds the in-memory Bottom-K shingle sketch used when
+// streaming a recorded Generic mock for binary-match evaluation without
+// allocating a decoded payload buffer. Up to 512 distinct shingles are tracked
+// exactly (bit-for-bit identical to util.JaccardSimilarity on small payloads);
+// larger payloads stay O(K) in memory (~16 KiB) and allow mathematically exact
+// early termination when the upper bound on full-mock Jaccard drops <= threshold.
+const maxSketchShingles = 512
+
+func mix64(x uint64) uint64 {
+	x += 0x9e3779b97f4a7c15
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	return x ^ (x >> 31)
+}
+
+type shingleSketch struct {
+	k    int
+	mask uint64
+	seen int
+	win  uint64
+	buf  []uint64
+	maxH uint64
+	full bool
+}
+
+func newShingleSketch(k int) *shingleSketch {
+	var mask uint64
+	if k >= 8 {
+		mask = ^uint64(0)
+	} else {
+		mask = (uint64(1) << (k * 8)) - 1
+	}
+	return &shingleSketch{
+		k:    k,
+		mask: mask,
+		buf:  make([]uint64, 0, maxSketchShingles*2),
+		maxH: math.MaxUint64,
+	}
+}
+
+func (s *shingleSketch) reset() {
+	s.buf = s.buf[:0]
+	s.maxH = math.MaxUint64
+	s.full = false
+	s.seen = 0
+	s.win = 0
+}
+
+func (s *shingleSketch) compact() {
+	if len(s.buf) <= 1 {
+		return
+	}
+	slices.Sort(s.buf)
+	n := 0
+	for _, v := range s.buf {
+		if n == 0 || v != s.buf[n-1] {
+			s.buf[n] = v
+			n++
+		}
+	}
+	if n > maxSketchShingles {
+		s.full = true
+		n = maxSketchShingles
+		s.maxH = s.buf[n-1]
+	}
+	s.buf = s.buf[:n]
+}
+
+func (s *shingleSketch) write(p []byte) {
+	win := s.win
+	seen := s.seen
+	k := s.k
+	mask := s.mask
+	full := s.full
+	maxH := s.maxH
+	buf := s.buf
+	const capLimit = maxSketchShingles * 2
+	for _, b := range p {
+		win = (win << 8) | uint64(b)
+		seen++
+		if seen < k {
+			continue
+		}
+		h := mix64(win & mask)
+		if full && h >= maxH {
+			continue
+		}
+		buf = append(buf, h)
+		if len(buf) == capLimit {
+			s.buf = buf
+			s.full = full
+			s.maxH = maxH
+			s.compact()
+			buf = s.buf
+			full = s.full
+			maxH = s.maxH
+		}
+	}
+	s.win = win
+	s.seen = seen
+	s.buf = buf
+	s.full = full
+	s.maxH = maxH
+}
+
+func sketchJaccard(a, b *shingleSketch) float64 {
+	a.compact()
+	b.compact()
+	if len(a.buf) == 0 || len(b.buf) == 0 {
+		return 0
+	}
+	limit := min(a.maxH, b.maxH)
+	sa, sb := a.buf, b.buf
+	i, j := 0, 0
+	inter, union := 0, 0
+	for i < len(sa) && sa[i] <= limit && j < len(sb) && sb[j] <= limit {
+		if sa[i] == sb[j] {
+			inter++
+			union++
+			i++
+			j++
+		} else if sa[i] < sb[j] {
+			union++
+			i++
+		} else {
+			union++
+			j++
+		}
+	}
+	for i < len(sa) && sa[i] <= limit {
+		union++
+		i++
+	}
+	for j < len(sb) && sb[j] <= limit {
+		union++
+		j++
+	}
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
+// sketchMaxPossibleJaccard returns an exact upper bound on
+// sketchJaccard(live, mFull) given only a prefix sketch mPrefix of mFull.
+// Requires live to have been compacted. Once mPrefix has filled
+// maxSketchShingles hashes with mPrefix.maxH <= live.maxH, any extension
+// mFull satisfies mFull.maxH <= mPrefix.maxH <= live.maxH, so every hash in
+// (live ∩ mFull) <= mFull.maxH lies in live.buf <= mPrefix.maxH while
+// union >= maxSketchShingles, proving sketchJaccard(live, mFull) <= inLive/K.
+func sketchMaxPossibleJaccard(live, mPrefix *shingleSketch) float64 {
+	mPrefix.compact()
+	if !mPrefix.full || mPrefix.maxH > live.maxH {
+		return 1.0
+	}
+	inLive, found := slices.BinarySearch(live.buf, mPrefix.maxH)
+	if found {
+		inLive++
+	}
+	return float64(inLive) / float64(maxSketchShingles)
+}
+
+// streamBinaryMatchBytes streams the exact decoded byte sequence that
+// bytesSimilarity feeds to fuzzyCheck for mock m (each payload's first
+// non-noisy message decoded with base64.StdEncoding, returning immediately if
+// any payload holds no message) without allocating a full decoded buffer.
+func streamBinaryMatchBytes(m *models.Mock, fn func(chunk []byte) bool) {
+	recorded := m.Spec.GenericRequests
+	for _, p := range recorded {
+		if len(p.Message) == 0 {
+			return
+		}
+	}
+	var nc *util.NoiseChecker
+	if len(m.Noise) > 0 {
+		nc = util.NewNoiseChecker(m.Noise)
+	}
+	var b64In [4096]byte
+	var decBuf [3072]byte
+	for _, p := range recorded {
+		msg := p.Message[0]
+		if msg.Type == models.String {
+			continue
+		}
+		data := msg.Data
+		if nc != nil && nc.IsNoisy(data) {
+			continue
+		}
+		if len(data) == 0 || len(data)%4 != 0 {
+			continue
+		}
+		for off := 0; off < len(data); {
+			take := min(len(b64In), len(data)-off)
+			copy(b64In[:take], data[off:off+take])
+			off += take
+			dn, err := base64.StdEncoding.Decode(decBuf[:], b64In[:take])
+			if err != nil {
+				break
+			}
+			if dn > 0 && !fn(decBuf[:dn]) {
+				return
+			}
+		}
+	}
+}
+
+func mockHasBinaryRequest(m *models.Mock) bool {
+	if len(m.Spec.GenericRequests) == 0 {
+		return false
+	}
+	hasBin := false
+	for _, p := range m.Spec.GenericRequests {
+		if len(p.Message) == 0 {
+			return false
+		}
+		if p.Message[0].Type != models.String {
+			hasBin = true
+		}
+	}
+	return hasBin
+}
+
+// evaluateBinaryMatchWholeAndPrefix scores mock m against liveSketch using
+// findBinaryMatch's exact plain-Jaccard semantics and binaryMatchThreshold(m)
+// (0.9 filtered, 0.4 unfiltered, zero length weighting). Streaming stops early
+// as soon as any needed prefix similarity at totalRead bytes has been captured
+// and sketchMaxPossibleJaccard proves the full mock cannot exceed threshold.
+func evaluateBinaryMatchWholeAndPrefix(
+	m *models.Mock,
+	liveSketch *shingleSketch,
+	mSketch *shingleSketch,
+	totalRead int64,
+	needPrefix bool,
+) (matchedWhole bool, wholeSim float64, prefixSim float64) {
+	threshold := binaryMatchThreshold(m)
+	mSketch.reset()
+	var streamed int64
+	prefixChecked := !needPrefix
+	earlyStopped := false
+	streamBinaryMatchBytes(m, func(chunk []byte) bool {
+		if !prefixChecked && streamed+int64(len(chunk)) >= totalRead {
+			need := int(totalRead - streamed)
+			if need > 0 {
+				mSketch.write(chunk[:need])
+			}
+			prefixSim = sketchJaccard(liveSketch, mSketch)
+			prefixChecked = true
+			if need < len(chunk) {
+				mSketch.write(chunk[need:])
+			}
+		} else {
+			mSketch.write(chunk)
+		}
+		streamed += int64(len(chunk))
+		if prefixChecked && sketchMaxPossibleJaccard(liveSketch, mSketch) <= threshold {
+			earlyStopped = true
+			return false
+		}
+		return true
+	})
+	if earlyStopped {
+		return false, 0, prefixSim
+	}
+	wholeSim = sketchJaccard(liveSketch, mSketch)
+	return wholeSim > threshold, wholeSim, prefixSim
+}
 
 // fuzzyMatch performs a fuzzy matching algorithm to find the best matching mock for the given request.
 // It takes a context, a request buffer, and a mock database as input parameters.
@@ -73,7 +359,7 @@ func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockD
 			index := findExactMatch(filteredMocks, reqBuff, exact)
 
 			if index == -1 && !exact {
-				index = findBinaryMatch(filteredMocks, reqBuff, 0.9)
+				index = findBinaryMatch(filteredMocks, reqBuff, filteredBinaryMatchThreshold)
 			}
 
 			// Concurrency note for both branches below: see HTTP's
@@ -99,7 +385,7 @@ func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockD
 			index = findExactMatch(unfilteredMocks, reqBuff, exact)
 
 			if index == -1 && !exact {
-				index = findBinaryMatch(unfilteredMocks, reqBuff, 0.4)
+				index = findBinaryMatch(unfilteredMocks, reqBuff, unfilteredBinaryMatchThreshold)
 			}
 			if index != -1 {
 				responseMock := make([]models.Payload, len(unfilteredMocks[index].Spec.GenericResponses))
