@@ -168,9 +168,20 @@ type GrpcResp struct {
 	// omitempty, and false is the pre-existing meaning: every mock recorded
 	// before this field existed decodes with NoMessages=false and keeps exactly
 	// the old behaviour.
-	NoMessages bool        `json:"no_messages,omitempty" yaml:"no_messages,omitempty"`
-	Trailers   GrpcHeaders `json:"trailers" yaml:"trailers"`
-	Timestamp  time.Time   `json:"timestamp" yaml:"timestamp"`
+	NoMessages bool `json:"no_messages,omitempty" yaml:"no_messages,omitempty"`
+	// BodySkipped records that response message payloads were not stored
+	// inline (for example, a stream whose wire size exceeded the inline cap).
+	// omitempty keeps it off disk for every inline response.
+	BodySkipped bool `json:"body_skipped,omitempty" yaml:"body_skipped,omitempty"`
+	// BodySize records the total wire byte size of the response when
+	// BodySkipped is true or measured during streaming. omitempty keeps it
+	// off disk when zero.
+	BodySize int64 `json:"body_size,omitempty" yaml:"body_size,omitempty"`
+	// OmittedMessages records the count of trailing excess stream messages
+	// omitted past the inline cap. omitempty keeps it off disk when zero.
+	OmittedMessages int         `json:"omitted_messages,omitempty" yaml:"omitted_messages,omitempty"`
+	Trailers        GrpcHeaders `json:"trailers" yaml:"trailers"`
+	Timestamp       time.Time   `json:"timestamp" yaml:"timestamp"`
 }
 
 // AllMessages returns the direction's messages in wire order.
@@ -254,8 +265,9 @@ func splitMessages(msgs []GrpcLengthPrefixedMessage) (GrpcLengthPrefixedMessage,
 // IsStream reports whether this direction carries more than one message.
 func (r GrpcReq) IsStream() bool { return len(r.AdditionalMessages) > 0 }
 
-// IsStream reports whether this direction carries more than one message.
-func (r GrpcResp) IsStream() bool { return len(r.AdditionalMessages) > 0 }
+// IsStream reports whether this direction carries more than one message,
+// including when trailing messages were omitted past the inline cap.
+func (r GrpcResp) IsStream() bool { return len(r.AdditionalMessages) > 0 || r.OmittedMessages > 0 }
 
 // GrpcStream is a helper function to combine the request-response model in a single struct
 type GrpcStream struct {
