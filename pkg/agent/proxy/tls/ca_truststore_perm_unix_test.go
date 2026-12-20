@@ -60,62 +60,101 @@ func TestGenerateTrustStore_NeverWorldWritableUnderZeroUmask(t *testing.T) {
 	}
 	jksPath := filepath.Join(outDir, "truststore.jks")
 
+	dirWatch := newTrustStoreDirWatch(t, outDir)
+
 	var (
-		stop      atomic.Bool
-		mu        sync.Mutex
-		badModes  []string
-		wg        sync.WaitGroup
-		seenCount atomic.Int64
+		curIter    int
+		stages     []string
+		stagedPath string
 	)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for !stop.Load() {
-			if st, err := os.Lstat(jksPath); err == nil {
-				seenCount.Add(1)
-				if perm := st.Mode().Perm(); perm&0o022 != 0 {
-					mu.Lock()
-					badModes = append(badModes, fmt.Sprintf("%s=%#o", filepath.Base(jksPath), perm))
-					mu.Unlock()
-				}
-			}
-			entries, err := os.ReadDir(outDir)
+	checkNoWorldWritable := func(stage string) {
+		entries, err := os.ReadDir(outDir)
+		if err != nil {
+			t.Fatalf("iteration %d stage %s: readdir outDir: %v", curIter, stage, err)
+		}
+		for _, e := range entries {
+			st, err := os.Lstat(filepath.Join(outDir, e.Name()))
 			if err != nil {
-				continue
+				t.Fatalf("iteration %d stage %s: lstat %s: %v", curIter, stage, e.Name(), err)
 			}
-			for _, e := range entries {
-				st, err := os.Lstat(filepath.Join(outDir, e.Name()))
-				if err != nil {
-					continue
-				}
-				seenCount.Add(1)
-				if perm := st.Mode().Perm(); perm&0o022 != 0 {
-					mu.Lock()
-					badModes = append(badModes, fmt.Sprintf("%s=%#o", e.Name(), perm))
-					mu.Unlock()
-				}
+			if perm := st.Mode().Perm(); perm&0o022 != 0 {
+				t.Fatalf("iteration %d stage %s: observed group/world-writable file %s=%#o under umask 0", curIter, stage, e.Name(), perm)
 			}
 		}
-	}()
+	}
 
+	prevHook := trustStoreStageHook
+	t.Cleanup(func() { trustStoreStageHook = prevHook })
+	trustStoreStageHook = func(stage, path string) {
+		stages = append(stages, stage)
+		st, err := os.Lstat(path)
+		if err != nil {
+			t.Fatalf("iteration %d stage %s: lstat %s: %v", curIter, stage, path, err)
+		}
+		perm := st.Mode().Perm()
+		if perm&0o022 != 0 {
+			t.Fatalf("iteration %d stage %s: observed group/world-writable file %s=%#o under umask 0", curIter, stage, filepath.Base(path), perm)
+		}
+		switch stage {
+		case "created":
+			if path == jksPath || filepath.Dir(path) != outDir {
+				t.Fatalf("iteration %d stage created: path=%q, want temp file inside %q distinct from %q", curIter, path, outDir, jksPath)
+			}
+			if perm != 0o600 {
+				t.Fatalf("iteration %d stage created: staging mode = %#o, want 0600", curIter, perm)
+			}
+			stagedPath = path
+		case "stored":
+			if path != stagedPath {
+				t.Fatalf("iteration %d stage stored: path=%q, want %q", curIter, path, stagedPath)
+			}
+			if perm != 0o600 {
+				t.Fatalf("iteration %d stage stored: staging mode = %#o, want 0600", curIter, perm)
+			}
+		case "chmod":
+			if path != stagedPath {
+				t.Fatalf("iteration %d stage chmod: path=%q, want %q", curIter, path, stagedPath)
+			}
+			if perm != 0o644 {
+				t.Fatalf("iteration %d stage chmod: mode = %#o, want 0644", curIter, perm)
+			}
+		case "renamed":
+			if path != jksPath {
+				t.Fatalf("iteration %d stage renamed: path=%q, want %q", curIter, path, jksPath)
+			}
+			if perm != 0o644 {
+				t.Fatalf("iteration %d stage renamed: mode = %#o, want 0644", curIter, perm)
+			}
+			if _, err := os.Lstat(stagedPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("iteration %d stage renamed: staging file %q still exists (err=%v)", curIter, stagedPath, err)
+			}
+		default:
+			t.Fatalf("iteration %d: unexpected trustStoreStageHook stage %q", curIter, stage)
+		}
+		checkNoWorldWritable(stage)
+	}
+
+	wantStages := []string{"created", "stored", "chmod", "renamed"}
 	for i := 0; i < 30; i++ {
+		curIter = i
+		stages = stages[:0]
+		stagedPath = ""
 		if i%2 == 0 {
 			_ = os.Remove(jksPath)
 		}
+		dirWatch.clear(t)
 		if err := generateTrustStore(bundlePath, jksPath, testCADER()); err != nil {
-			stop.Store(true)
-			wg.Wait()
 			t.Fatalf("generateTrustStore iteration %d: %v", i, err)
 		}
-	}
-	stop.Store(true)
-	wg.Wait()
-
-	if len(badModes) > 0 {
-		t.Fatalf("observed group/world-writable truststore or staging file under umask 0: %v", badModes[:min(len(badModes), 5)])
-	}
-	if seenCount.Load() == 0 {
-		t.Fatal("watcher observed zero files")
+		if len(stages) != len(wantStages) {
+			t.Fatalf("iteration %d: stages=%v, want %v", i, stages, wantStages)
+		}
+		for idx, want := range wantStages {
+			if stages[idx] != want {
+				t.Fatalf("iteration %d: stages=%v, want %v", i, stages, wantStages)
+			}
+		}
+		dirWatch.drainAndAssert(t, i, filepath.Base(jksPath))
 	}
 
 	st, err := os.Lstat(jksPath)
