@@ -34,7 +34,7 @@ func sentKey(pieces [][]byte) uint64 {
 
 // recordedKey is a recording's key: the hash of its request pieces' bytes,
 // joined. False for a recording a piece of which no bytes can be
-// (isRecordedBytes: not one message, of a type that is neither text nor
+// (isRecordedBytesChunks: not one message, of a type that is neither text nor
 // base64, or base64 that does not decode): no call is that recording byte for
 // byte.
 func recordedKey(mk *models.Mock) (uint64, bool) {
