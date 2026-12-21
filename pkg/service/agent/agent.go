@@ -2812,6 +2812,36 @@ func (a *Agent) ResetVariables() {
 	}
 }
 
+// EndReplaySession ends the active replay session and clears Pass-1 stored
+// mocks, scope state, and captured-on-miss buffers so a freshly restarted
+// application container in the same pod starts with the same empty state as a
+// fresh pod until the client stages the next replay session.
+func (a *Agent) EndReplaySession() {
+	if ender, ok := a.Proxy.(coreAgent.ReplaySessionEnder); ok {
+		ender.EndReplaySession()
+	}
+	a.resetScopeState()
+	a.invalidateStagedUnfiltered()
+	if prev, ok := a.clientMocks.LoadAndDelete(uint64(0)); ok {
+		if ps, _ := prev.(*ClientMockStorage); ps != nil {
+			if ps.diskMocks != nil {
+				_ = ps.diskMocks.Close()
+			}
+			if ps.unfilteredDisk != nil {
+				ps.decodedUnfMu.Lock()
+				ps.decodedUnf = nil
+				ps.decodedUnfMu.Unlock()
+				_ = ps.unfilteredDisk.Close()
+			}
+		}
+	}
+	a.scopeMu.Lock()
+	a.loadedMocks = 0
+	a.scopeTable = nil
+	a.scopeMu.Unlock()
+	httpparser.ResetCaptured()
+}
+
 // StartTestVariables begins a test's variables: it forgets what the previous
 // test bound and binds the values the test's own request gave, under one lock.
 func (a *Agent) StartTestVariables(given []models.VariableBinding) error {
