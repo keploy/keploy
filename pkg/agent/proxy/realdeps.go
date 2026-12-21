@@ -201,6 +201,18 @@ func (p *Proxy) realList() *realState {
 	return p.real.Load()
 }
 
+// effectiveMode returns the active session mode, falling back to agentMode
+// and MODE_TEST when no session is set yet.
+func (p *Proxy) effectiveMode() models.Mode {
+	if s := p.getSession(); s != nil && s.Mode != "" {
+		return s.Mode
+	}
+	if p.agentMode != "" {
+		return p.agentMode
+	}
+	return models.MODE_TEST
+}
+
 // serveReal decides, before anything else reads it (the MySQL probe, the TLS
 // handshake, a parser), whether a connection to dstAddr reaches a mock.real
 // destination, and relays it when it does (design v14 §4). containerRepo is
@@ -218,13 +230,22 @@ func (p *Proxy) realList() *realState {
 // from is who made the connection (realOrigin): what it does is charged to
 // that test worker's open test (realdeps.Tracker).
 func (p *Proxy) serveReal(ctx context.Context, src net.Conn, dstAddr, containerRepo string, connID int64, from realdeps.Origin, predialed *util.Predialed) (handled bool, out net.Conn, err error) {
+	handled, _, out, err = p.serveRealChecked(ctx, p.effectiveMode(), src, dstAddr, containerRepo, connID, from, predialed)
+	return handled, out, err
+}
+
+// serveRealChecked is serveReal with an explicit mode, also reporting
+// metadataBlocked when a matching mock.real rule would have passed through a
+// cloud metadata endpoint in MODE_TEST so downstream bypass checks in
+// serveConnection stay closed for that connection.
+func (p *Proxy) serveRealChecked(ctx context.Context, mode models.Mode, src net.Conn, dstAddr, containerRepo string, connID int64, from realdeps.Origin, predialed *util.Predialed) (handled, metadataBlocked bool, out net.Conn, err error) {
 	st := p.realList()
 	if st == nil {
-		return false, src, nil
+		return false, false, src, nil
 	}
 	dst, perr := containerkey.ParseAddrPort(dstAddr)
 	if perr != nil {
-		return false, src, nil
+		return false, false, src, nil
 	}
 	if containerRepo == "" {
 		containerRepo = p.containerRepoOfConn(ctx, st, dstAddr, connID)
@@ -233,7 +254,16 @@ func (p *Proxy) serveReal(ctx context.Context, src net.Conn, dstAddr, containerR
 	dec := d.AtAccept(dst, containerRepo)
 	if dec.Verdict == realdeps.Dependency {
 		p.dropRealPredial(predialed)
-		return false, src, nil
+		return false, false, src, nil
+	}
+	if dec.Verdict != realdeps.NeedName && !allowReplayBypass(mode, dstAddr, dec.Label) {
+		target := dec.Label
+		if target == "" {
+			target = dstAddr
+		}
+		p.warnMetadataReplayBlockedOnce(target)
+		p.dropRealPredial(predialed)
+		return false, true, src, nil
 	}
 	br := bufio.NewReaderSize(src, realdeps.ReaderSize)
 	wrapped := &util.Conn{Conn: src, Reader: br, Logger: p.logger}
@@ -253,14 +283,14 @@ func (p *Proxy) serveReal(ctx context.Context, src net.Conn, dstAddr, containerR
 			why := realdeps.UnreadableWhy(dstAddr, dec.Candidates, rerr.Error())
 			done(at, why)
 			p.logger.Warn("keploy closed a connection it could not name: capture_incomplete", zap.String("destination", dstAddr), zap.String("why", why))
-			return true, wrapped, nil
+			return true, false, wrapped, nil
 		case rerr != nil:
 			if ctx.Err() == nil {
 				done(at, realdeps.UnreadableWhy(dstAddr, dec.Candidates, "its client closed it before naming it"))
 			} else {
 				done(at, "")
 			}
-			return true, wrapped, nil
+			return true, false, wrapped, nil
 		}
 		done(at, "")
 		dec = d.ByName(name, dst.Port())
@@ -268,10 +298,19 @@ func (p *Proxy) serveReal(ctx context.Context, src net.Conn, dstAddr, containerR
 			p.logger.Debug("a connection to a mock.real name's address is for another name: a dependency",
 				zap.String("destination", dstAddr), zap.String("name", models.HostLogName(ctx, name.Host)), zap.String("via", name.Via))
 			p.dropRealPredial(predialed)
-			return false, wrapped, nil
+			return false, false, wrapped, nil
+		}
+		if !allowReplayBypass(mode, dstAddr, name.Host) {
+			target := name.Host
+			if target == "" {
+				target = dstAddr
+			}
+			p.warnMetadataReplayBlockedOnce(target)
+			p.dropRealPredial(predialed)
+			return false, true, wrapped, nil
 		}
 	}
-	return true, wrapped, p.relayReal(ctx, src, br, dec, dstAddr, connID, from, predialed)
+	return true, false, wrapped, p.relayReal(ctx, src, br, dec, dstAddr, connID, from, predialed)
 }
 
 // realLabelAt is the mock.real entry (proven switch) that a connection to
@@ -476,20 +515,38 @@ func (st *realState) listedNameOf(qname string) (string, bool) {
 // destination's does. A destination whose name is read from its client's
 // bytes is not known yet, and is accepted as before.
 func (p *Proxy) realAtHandshake(dest *agent.NetworkAddress) (string, bool) {
-	st := p.realList()
-	if st == nil || dest == nil {
-		return "", false
+	label, isReal, _ := p.realAtHandshakeChecked(p.effectiveMode(), dest)
+	return label, isReal
+}
+
+// realAtHandshakeChecked evaluates a held handshake once against mock.real
+// and cloud metadata replay rules, returning whether it is a mock.real target
+// and whether replay mode blocks pre-dialing it because its address or
+// DNS-answered label targets a cloud metadata endpoint.
+func (p *Proxy) realAtHandshakeChecked(mode models.Mode, dest *agent.NetworkAddress) (label string, isReal, metadataBlocked bool) {
+	if dest == nil {
+		return "", false, false
 	}
 	addr := destAddr(dest)
+	if mode == models.MODE_TEST && !allowReplayBypass(mode, addr, "") {
+		return "", false, true
+	}
+	st := p.realList()
+	if st == nil {
+		return "", false, false
+	}
 	dst, err := containerkey.ParseAddrPort(addr)
 	if err != nil {
-		return "", false
+		return "", false, false
 	}
 	dec := realdeps.Decider{List: st.list, Book: st.book}.AtAccept(dst, p.containerRepoAt(st, addr))
-	if dec.Verdict != realdeps.Real {
-		return "", false
+	if mode == models.MODE_TEST && dec.Label != "" && !allowReplayBypass(mode, addr, dec.Label) {
+		return "", false, true
 	}
-	return dec.Label, true
+	if dec.Verdict != realdeps.Real {
+		return "", false, false
+	}
+	return dec.Label, true, false
 }
 
 // containerRepoOfConn is the image repository of the container accepted

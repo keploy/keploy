@@ -1747,6 +1747,13 @@ func (a *Agent) HandleEndStreams(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// BeforeStreamOutgoingMock, if set, runs on each outgoing mock in
+// HandleOutgoing right before gob encoding. Returning false omits the mock
+// from the stream while keeping the stream open for subsequent mocks; it does
+// not adjust test-to-mock mappings emitted by HandleMappings. Set before the
+// agent HTTP server starts, alongside OnMark.
+var BeforeStreamOutgoingMock func(m *models.Mock) bool
+
 func (a *Agent) HandleOutgoing(w http.ResponseWriter, r *http.Request) {
 	// A recording's client that drains this stream after its stop holds it
 	// open until it has: a stop signal waits for that (holdForDrain).
@@ -1801,11 +1808,15 @@ func (a *Agent) HandleOutgoing(w http.ResponseWriter, r *http.Request) {
 	starts.Default.SetLogger(a.logger)
 
 	// put streams m. It reports false once the stream is no longer viable.
+	beforeStream := BeforeStreamOutgoingMock
 	put := func(m *models.Mock) bool {
 		starts.Default.Stamp(m)
 		// From here the mock is this stream's to deliver, no longer the
 		// agent's backlog (NoticeClientsHold).
 		carriedFrame(r)
+		if beforeStream != nil && !beforeStream(m) {
+			return true
+		}
 		if err := enc.Encode(m); err != nil {
 			// enc.Encode(m) folds two distinct failure modes into
 			// one error: (a) per-mock serialization errors (an
