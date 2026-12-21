@@ -307,12 +307,18 @@ func (ts *TestYaml) GetReportTestSets(ctx context.Context, latestRunID string) (
 	return testSetReports, nil
 }
 
+// getTestCaseRefuses reports whether GetTestCase refuses name as a test set
+// id or a test case name: one with a path separator or "..".
+func getTestCaseRefuses(name string) bool {
+	return filepath.Base(name) != name || strings.Contains(name, "..")
+}
+
 func (ts *TestYaml) GetTestCase(ctx context.Context, testSetID string, testCaseName string) (*models.TestCase, error) {
 	// Validate inputs to prevent directory traversal.
-	if filepath.Base(testSetID) != testSetID || strings.Contains(testSetID, "..") {
+	if getTestCaseRefuses(testSetID) {
 		return nil, fmt.Errorf("invalid test set ID %q: must not contain path separators or '..'", testSetID)
 	}
-	if filepath.Base(testCaseName) != testCaseName || strings.Contains(testCaseName, "..") {
+	if getTestCaseRefuses(testCaseName) {
 		return nil, fmt.Errorf("invalid test case name %q: must not contain path separators or '..'", testCaseName)
 	}
 	path := filepath.Join(ts.TcsPath, testSetID, "tests")
@@ -641,11 +647,15 @@ func (ts *TestYaml) GetTestCasesKept(ctx context.Context, testSetID string, keep
 // ok is false when a test case's file is not named as the test case names
 // itself (its document's name field): GetTestCase, which opens the file by
 // the name it is given, could not read that test case back, so the caller
-// reads the set whole (GetTestCases) instead.
+// reads the set whole (GetTestCases) instead. So is it when the set's id or
+// a test case's name is one GetTestCase refuses (getTestCaseRefuses).
 func (ts *TestYaml) TestCaseIndex(ctx context.Context, testSetID string, note func(*models.TestCase)) (cases []*models.TestCase, ok bool, err error) {
+	if getTestCaseRefuses(testSetID) {
+		return nil, false, nil
+	}
 	misnamed := ""
 	cases, err = ts.getTestCasesKept(ctx, testSetID, func(ref testCaseFileRef, tc *models.TestCase) *models.TestCase {
-		if tc.Name != ref.name && misnamed == "" {
+		if (tc.Name != ref.name || getTestCaseRefuses(ref.name)) && misnamed == "" {
 			misnamed = ref.name
 		}
 		if note != nil {

@@ -139,10 +139,15 @@ func (r *Replayer) lastSetThatRuns(ctx context.Context, testSets []string) int {
 // RunTestSet leaves those out before its first pass. A set that sends none of
 // its test cases has failed each one, so a run whose last set that runs is
 // such a set sends no header, on a run that has already failed.
-func (r *Replayer) lastSentOf(tests []*models.TestCase, refused map[string][]templates.Refusal) *models.TestCase {
+func (r *Replayer) lastSentOf(tests []*models.TestCase, refused map[string][]templates.Refusal, readable func(*models.TestCase) bool) *models.TestCase {
 	for i := len(tests) - 1; i >= 0; i-- {
 		tc := tests[i]
 		if len(refused[tc.Name]) > 0 {
+			continue
+		}
+		// A test case read one at a time that cannot be read whole fails
+		// unsent (lazyCases.readable).
+		if readable != nil && !readable(tc) {
 			continue
 		}
 		if r.config.Test.BasePath != "" && tc.Kind == models.HTTP {

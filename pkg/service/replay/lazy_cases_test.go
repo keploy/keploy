@@ -126,6 +126,8 @@ type lazyDB struct {
 	// interrupted makes the set one an interrupted keploy templatize left
 	// (interruptedSets).
 	interrupted bool
+	// index is the last index the DB gave.
+	index []*models.TestCase
 }
 
 func (d *lazyDB) GetTestCases(ctx context.Context, id string) ([]*models.TestCase, error) {
@@ -139,7 +141,8 @@ func (d *lazyDB) TestCaseIndex(_ context.Context, _ string, note func(*models.Te
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.indexCalls++
-	return indexOf(d.cases, note), true, nil
+	d.index = indexOf(d.cases, note)
+	return d.index, true, nil
 }
 
 func (d *lazyDB) GetTestCase(_ context.Context, _ string, name string) (*models.TestCase, error) {
@@ -612,5 +615,164 @@ func TestLazyCasesWhole(t *testing.T) {
 	}
 	if nilLazy.wholeOr(context.Background(), base) != base {
 		t.Fatal("wholeOr of a set read whole does not give back the test case it is given")
+	}
+}
+
+// caseChangingHooks are prHooks with a BeforeTestCaseRun that changes each test
+// case in place, as a decrypting hook does: its request time, URL and a
+// header. sentLast, when set, collects the test cases sent as the run's last
+// (KEPLOY-LAST-TESTCASE).
+type caseChangingHooks struct {
+	prHooks
+	sentLast *[]string
+}
+
+func (h caseChangingHooks) BeforeTestCaseRun(_ context.Context, tc *models.TestCase, _ string) error {
+	tc.HTTPReq.Timestamp = tc.HTTPReq.Timestamp.Add(-time.Hour)
+	tc.HTTPReq.URL += "?decrypted=1"
+	tc.HTTPReq.Header = maps.Clone(tc.HTTPReq.Header)
+	if tc.HTTPReq.Header == nil {
+		tc.HTTPReq.Header = map[string]string{}
+	}
+	tc.HTTPReq.Header["X-Decrypted"] = "1"
+	// In place, in the map the test case holds.
+	if tc.HTTPResp.Header != nil {
+		tc.HTTPResp.Header["X-Seen"] = "1"
+	}
+	return nil
+}
+
+func (h caseChangingHooks) SimulateRequest(ctx context.Context, tc *models.TestCase, id string) (interface{}, error) {
+	if tc.IsLast && h.sentLast != nil {
+		*h.sentLast = append(*h.sentLast, tc.Name)
+	}
+	return h.prHooks.SimulateRequest(ctx, tc, id)
+}
+
+// What BeforeTestCaseRun and the base path change of a test case is what the
+// set reads of it after its tests, read lazily as read whole: the index
+// entry holds the changed request time, URL and headers, so the post-loop
+// readers (startup cutoff, held mocks, repeats, settled verdicts) read what
+// they read of a set read whole. A streamed test case, which a set read whole
+// sends as a copy sharing only its maps, keeps its recorded time and URL in
+// both.
+func TestRunTestSetLazyKeepsWhatTheHooksChange(t *testing.T) {
+	eager := newPartialRunHarness(t, 4, 0)
+	for _, tc := range eager.cases {
+		tc.HTTPResp.Header = map[string]string{"Content-Type": "application/json"}
+	}
+	eager.streaming("test-3")
+	// Each run changes its own test cases: the lazy run's are copies.
+	lazyCases := make([]*models.TestCase, 0, len(eager.cases))
+	for _, tc := range eager.cases {
+		c, _ := wholeCopyOf(eager.cases, tc.Name)
+		lazyCases = append(lazyCases, c)
+	}
+	// The base path changes each sent test case's URL too.
+	base := "http://127.0.0.1:1/base"
+	eager.replayer.config.Test.BasePath = base
+	eager.replayer.hookImpl = caseChangingHooks{}
+	eager.replayer.testDB = eagerOnly{&prTestDB{cases: eager.cases}}
+	eagerStatus := eager.run(t)
+
+	lazy := newPartialRunHarness(t, 4, 0)
+	lazy.cases, lazy.instr.cases = lazyCases, lazyCases
+	lazy.replayer.config.Test.BasePath = base
+	lazy.replayer.hookImpl = caseChangingHooks{}
+	db := &lazyDB{prTestDB: prTestDB{cases: lazyCases}}
+	lazy.replayer.testDB = db
+	lazyStatus := lazy.run(t)
+
+	assertSameRun(t, eagerStatus, lazyStatus, eager.report, lazy.report)
+	if len(db.index) != len(eager.cases) {
+		t.Fatalf("the lazy run indexed %d test cases; want %d", len(db.index), len(eager.cases))
+	}
+	for i, entry := range db.index {
+		want := testdb.IndexCopy(eager.cases[i])
+		if !reflect.DeepEqual(entry, want) {
+			t.Errorf("%s: after the run the set read lazily holds\n%+v\nread whole\n%+v", entry.Name, entry, want)
+		}
+	}
+	if !strings.HasPrefix(db.index[0].HTTPReq.URL, base) || !strings.Contains(db.index[0].HTTPReq.URL, "decrypted=1") || db.index[0].HTTPReq.Header["X-Decrypted"] != "1" {
+		t.Errorf("the hook's change is not on the index entry: %+v", db.index[0].HTTPReq)
+	}
+	if db.index[2].HTTPResp.Header["X-Seen"] != "1" || strings.Contains(db.index[2].HTTPReq.URL, "decrypted") {
+		t.Errorf("the streamed test case's entry: %+v; want its maps changed in place, its URL as recorded, as read whole", db.index[2].HTTPReq)
+	}
+}
+
+// When the run's last test case cannot be read whole, the one sent before
+// it carries KEPLOY-LAST-TESTCASE: a request still finalizes the run.
+func TestRunTestSetLazyUnreadableLastTestLeavesTheHeaderToTheOneBefore(t *testing.T) {
+	for _, streamed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streamed %v", streamed), func(t *testing.T) {
+			h := newPartialRunHarness(t, 4, 0)
+			if streamed {
+				h.streaming("test-3", "test-4")
+			}
+			h.replayer.noLaterSetRuns = true
+			var last []string
+			h.replayer.hookImpl = caseChangingHooks{sentLast: &last}
+			db := &lazyDB{prTestDB: prTestDB{cases: h.cases}}
+			db.change = func(name string, _ int, tc *models.TestCase) (*models.TestCase, error) {
+				if name == "test-4" {
+					return nil, fmt.Errorf("open test-4.yaml: %w", fs.ErrNotExist)
+				}
+				return tc, nil
+			}
+			h.replayer.testDB = db
+			h.run(t)
+			if !reflect.DeepEqual(last, []string{"test-3"}) {
+				t.Fatalf("sent as the run's last: %v; want [test-3], the last test case the run sends", last)
+			}
+			if r := resultsOf(h.report.results)["test-4"]; r.Status != models.TestStatusFailed {
+				t.Errorf("test-4 %s; want FAILED unsent", r.Status)
+			}
+		})
+	}
+}
+
+// A templated test case the template check cannot read whole is refused: it
+// fails unsent even when the run could read it later, since it was never
+// checked.
+func TestRunTestSetLazyTestCaseTheCheckCannotReadFailsUnsent(t *testing.T) {
+	app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+		mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+			a.record(r)
+			writeJSON(w, http.StatusOK, `{"token":"T1live0001"}`)
+		})
+		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+			a.record(r)
+			writeJSON(w, http.StatusOK, `{"ok":true}`)
+		})
+	})
+	tmpl := map[string]interface{}{"token": "T0rec00001"}
+	cs := []*models.TestCase{
+		tmplCase(1, app.addr, "POST", "/login", map[string]string{"Content-Type": "application/json"}, `{"user":"alice"}`,
+			recorded(200, nil, `{"token":"{{capture string .token}}"}`, tmpl)),
+		tmplCase(2, app.addr, "GET", "/health", nil, "", recorded(200, nil, `{"ok":true}`, nil)),
+	}
+	h := newTmplHarness(t, &tmplConf{stored: models.TestSet{Template: tmpl}}, cs, nil)
+	db := &lazyDB{prTestDB: prTestDB{cases: cs}}
+	// The check's read (the first) fails; the run's would not.
+	db.change = func(name string, n int, tc *models.TestCase) (*models.TestCase, error) {
+		if name == "test-1" && n == 1 {
+			return nil, errors.New("read test-1.yaml: input/output error")
+		}
+		return tc, nil
+	}
+	h.r.testDB = db
+	h.run(t)
+	res := resultsOf(h.report.results)
+	r := res["test-1"]
+	if r.Status != models.TestStatusFailed || !hasCategory(r, models.TestCaseRefused) ||
+		len(r.TemplateFailures) != 1 || !strings.Contains(r.TemplateFailures[0].Why, "input/output error") {
+		t.Fatalf("test-1: %s %+v; want FAILED unsent, TEST_CASE_REFUSED with the read's error", r.Status, r.TemplateFailures)
+	}
+	if got := app.sent("POST", "/login"); len(got) != 0 {
+		t.Errorf("test-1, which the check never read, was sent %d times", len(got))
+	}
+	if res["test-2"].Status != models.TestStatusPassed {
+		t.Errorf("test-2 %s; want PASSED", res["test-2"].Status)
 	}
 }

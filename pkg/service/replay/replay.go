@@ -2876,6 +2876,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	r.refuseUntiedArrayUses(testSetID, &tmplCheck, testCases)
 	refusedTests := tmplCheck.Refused
 	r.logTemplateCheck(testSetID, tmplCheck, testCases)
+	// A test case the check could not read whole is refused (lazy): sent
+	// unchecked, it would run against a check that never saw it.
+	lazy.refuseUnread(&tmplCheck)
 
 	if conf.PreScript != "" {
 		// The script by its program (AppCommand), whole at DEBUG: it is a
@@ -4421,7 +4424,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		for _, st := range streamingTests {
 			deferred = append(deferred, st.testCase)
 		}
-		lastStream = r.lastSentOf(deferred, refusedTests)
+		lastStream = r.lastSentOf(deferred, refusedTests, lazy.readable(runTestSetCtx))
 	}
 	itr := 1
 	if r.config.RetryPassing {
@@ -4509,7 +4512,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// on its own last.
 		var lastInPass *models.TestCase
 		if r.noLaterSetRuns && lastStream == nil {
-			lastInPass = r.lastSentOf(testsToRun, refusedTests)
+			lastInPass = r.lastSentOf(testsToRun, refusedTests, lazy.readable(runTestSetCtx))
 		}
 
 		// Labelled so the two type-assertion failure paths inside
@@ -4598,7 +4601,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// since the set loaded fails alone, unsent.
 			indexCase := testCase
 			if lazy != nil {
-				whole, err := lazy.whole(runTestSetCtx, indexCase)
+				whole, err := lazy.read(runTestSetCtx, indexCase)
 				if err != nil {
 					if runTestSetCtx.Err() != nil {
 						// The run was stopped under the read: not this
@@ -4613,6 +4616,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					}
 					continue
 				}
+				shareIndexMaps(indexCase, whole)
 				testCase = whole
 			}
 
@@ -4620,7 +4624,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// avoid compounding side effects from in-place mutations.
 			if replay == 0 {
 				if mutator, ok := r.hookImpl.(TestCaseMutator); ok {
-					if err := mutator.BeforeTestCaseRun(runTestSetCtx, testCase, testSetID); err != nil {
+					err := mutator.BeforeTestCaseRun(runTestSetCtx, testCase, testSetID)
+					// What the hook changed is the index entry's too, as
+					// a set read whole keeps it (keepOnIndex).
+					lazy.keepOnIndex(indexCase, testCase)
+					if err != nil {
 						if refusal := testCaseRefusal(runTestSetCtx, err); refusal != nil {
 							currentFailures++
 							testSetStatus = models.TestSetStatusFailed
@@ -4637,7 +4645,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// replace the request URL's BasePath/origin if provided — gated on
 			// replay==0 to prevent the prefix from being joined on again on retries.
 			if replay == 0 {
-				if err := r.applyBasePath(ctx, testCase); err != nil {
+				err := r.applyBasePath(ctx, testCase)
+				lazy.keepOnIndex(indexCase, testCase)
+				if err != nil {
 					currentFailures++
 					testSetStatus = models.TestSetStatusFailed
 					if loopErr = r.failUnsentTest(runTestSetCtx, testRunID, testSetID, testCase, err); loopErr != nil {
@@ -5836,7 +5846,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 			// The test case whole (lazy), as the main loop reads it.
 			if lazy != nil {
-				whole, err := lazy.whole(runTestSetCtx, tc)
+				whole, err := lazy.read(runTestSetCtx, tc)
 				if err != nil {
 					if runTestSetCtx.Err() != nil {
 						// The run was stopped under the read: not this
@@ -5851,6 +5861,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					}
 					continue
 				}
+				// A set read whole sends a copy of its kept test case here
+				// (newStreamingTest), which shares only its maps with it.
+				shareIndexMaps(indexByName[tc.Name], whole)
 				tc = whole
 			}
 

@@ -8,6 +8,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/platform/yaml/testdb"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.uber.org/zap"
 )
@@ -53,6 +54,10 @@ type lazyCases struct {
 	// (templates.BodiesHoldTemplateText), noted as the index was read: the
 	// only ones the template check reads whole (checkOrder).
 	templated map[string]bool
+	// unreadAtCheck is each test case the template check could not read
+	// whole, with why (checkOrder): it is refused when the set loads
+	// (refuseUnread), and fails unsent whatever a later read finds (read).
+	unreadAtCheck map[string]error
 	// loads counts the test cases read whole, for tests.
 	loads int
 }
@@ -113,6 +118,82 @@ func (l *lazyCases) whole(ctx context.Context, slim *models.TestCase) (*models.T
 	return tc, nil
 }
 
+// read is the test case slim, an entry of the set's index, read whole for
+// the run to send (whole), or why it cannot be: also a test case the
+// template check could not read, whatever a read now finds, since it was
+// not checked.
+func (l *lazyCases) read(ctx context.Context, slim *models.TestCase) (*models.TestCase, error) {
+	if l != nil {
+		if err := l.unreadAtCheck[slim.Name]; err != nil {
+			return nil, err
+		}
+	}
+	return l.whole(ctx, slim)
+}
+
+// refuseUnread refuses, in check, each test case the template check could
+// not read (unreadAtCheck), with why: whatever reads the check's refusals
+// (lastSentOf, exact serving ahead) passes over it as a test case never
+// sent, and the run fails it unsent (read).
+func (l *lazyCases) refuseUnread(check *templates.CheckResult) {
+	if l == nil {
+		return
+	}
+	for name, err := range l.unreadAtCheck {
+		if check.Refused == nil {
+			check.Refused = map[string][]templates.Refusal{}
+		}
+		check.Refused[name] = append(check.Refused[name], templates.Refusal{TestCase: name, Where: "test case " + name, Why: err.Error()})
+	}
+}
+
+// readable says, of a test case of the set, whether the run can read it
+// whole (read): lastSentOf passes over one it cannot, as the run then fails
+// it unsent, so the run's last request is one it sends. nil (every test case
+// readable) for a set read whole.
+func (l *lazyCases) readable(ctx context.Context) func(*models.TestCase) bool {
+	if l == nil {
+		return nil
+	}
+	return func(tc *models.TestCase) bool {
+		_, err := l.read(ctx, tc)
+		return err == nil
+	}
+}
+
+// shareIndexMaps gives whole, a test case just read whole, its index entry's
+// maps (headers, URL params, noise, assertions, keys, gRPC headers and
+// trailers), which hold what whole's own do. A set read whole sends the
+// test case the run keeps, so a change a hook makes in place to one of its
+// maps (BeforeTestCaseRun, SimulateRequest) is in what the set reads of it
+// after the test; whole's changes to them are then the entry's too. Its
+// other fields are carried over by keepOnIndex.
+func shareIndexMaps(entry, whole *models.TestCase) {
+	if entry == nil || whole == nil || entry == whole {
+		return
+	}
+	whole.HTTPReq.Header, whole.HTTPReq.URLParams, whole.HTTPReq.HeaderLineLengths = entry.HTTPReq.Header, entry.HTTPReq.URLParams, entry.HTTPReq.HeaderLineLengths
+	whole.HTTPResp.Header, whole.HTTPResp.HeaderLineLengths = entry.HTTPResp.Header, entry.HTTPResp.HeaderLineLengths
+	whole.AllKeys, whole.Anchors, whole.Noise, whole.Assertions = entry.AllKeys, entry.Anchors, entry.Noise, entry.Assertions
+	whole.GrpcReq.Headers = entry.GrpcReq.Headers
+	whole.GrpcResp.Headers, whole.GrpcResp.Trailers = entry.GrpcResp.Headers, entry.GrpcResp.Trailers
+}
+
+// keepOnIndex puts on entry, the index entry of the test case whole, what a
+// change to whole in place left in the fields the index holds
+// (testdb.IndexCopy): what BeforeTestCaseRun (a decryption) and the base
+// path change. A set read whole runs its kept test case through them, and
+// what reads the set after its tests (the startup cutoff, the mocks held for
+// failed tests, repeats, real destinations, the settled verdicts) reads
+// them changed; so does a set read lazily. A nil l, or entry whole itself
+// (a set read whole), has nothing to carry.
+func (l *lazyCases) keepOnIndex(entry, whole *models.TestCase) {
+	if l == nil || entry == nil || whole == nil || entry == whole {
+		return
+	}
+	*entry = *testdb.IndexCopy(whole)
+}
+
 // wholeOr is tc read whole, or tc itself when the set is read whole or the
 // read fails: for a result that copies the request of a test case keploy
 // refuses unsent (refusedResult), where the request without its body is the
@@ -136,8 +217,8 @@ func (l *lazyCases) wholeOr(ctx context.Context, tc *models.TestCase) *models.Te
 // reached, and dropped once the check has read it; any other is its index
 // entry, which the check reads alike (templates.BodiesHoldTemplateText), so
 // a set with no template text in its bodies is read whole only once per
-// test, when it runs. A test case that cannot be read again is left out: the
-// run fails it when it reaches it.
+// test, when it runs. A test case that cannot be read again is left out,
+// and noted in unreadAtCheck: the run refuses it.
 func (l *lazyCases) checkOrder(ctx context.Context, cases []*models.TestCase) iter.Seq[*models.TestCase] {
 	order := templates.RunOrder(cases, pkg.IsHTTPStreamingTestCase)
 	if l == nil {
@@ -149,8 +230,14 @@ func (l *lazyCases) checkOrder(ctx context.Context, cases []*models.TestCase) it
 			if l.templated[slim.Name] {
 				whole, err := l.whole(ctx, slim)
 				if err != nil {
-					l.logger.Debug("the template check left out a test case it could not read again; the test case fails when the set reaches it",
-						zap.String("testset", l.testSetID), zap.String("testcase", slim.Name), zap.Error(err))
+					// Left out of the check, and refused (refuseUnread):
+					// sent unchecked, it could pass a value the check
+					// never saw, or capture one later test cases were
+					// checked without.
+					if l.unreadAtCheck == nil {
+						l.unreadAtCheck = map[string]error{}
+					}
+					l.unreadAtCheck[slim.Name] = err
 					continue
 				}
 				tc = whole

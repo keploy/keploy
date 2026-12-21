@@ -179,3 +179,45 @@ func TestIndexCopy(t *testing.T) {
 		t.Error("IndexCopy(nil) != nil")
 	}
 }
+
+// A test case named as GetTestCase refuses a name ("..", which GetTestCases
+// reads) leaves the set to be read whole: GetTestCase could not read it back.
+func TestTestCaseIndexNameGetTestCaseRefuses(t *testing.T) {
+	ctx := context.Background()
+	ts := New(zap.NewNop(), t.TempDir())
+	at := time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC)
+	for _, name := range []string{"test-1", "get-v1-orders"} {
+		if err := ts.InsertTestCase(ctx, indexTestCase(name, at), "set", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := filepath.Join(ts.TcsPath, "set", "tests")
+	data, err := os.ReadFile(filepath.Join(dir, "get-v1-orders.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = []byte(strings.ReplaceAll(string(data), "name: get-v1-orders", "name: get-v1..orders"))
+	if err := os.WriteFile(filepath.Join(dir, "get-v1..orders.yaml"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "get-v1-orders.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	whole, err := ts.GetTestCases(ctx, "set")
+	if err != nil || len(whole) != 2 {
+		t.Fatalf("GetTestCases = %d test cases, %v; want both, the one named get-v1..orders among them", len(whole), err)
+	}
+	if _, err := ts.GetTestCase(ctx, "set", "get-v1..orders"); err == nil {
+		t.Fatal("GetTestCase read get-v1..orders: the name no longer shows what the index must avoid")
+	}
+	index, ok, err := ts.TestCaseIndex(ctx, "set", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok || index != nil {
+		t.Fatalf("TestCaseIndex = %d test cases, ok %v; want none, not ok, for a name GetTestCase refuses", len(index), ok)
+	}
+	if _, ok, _ := ts.TestCaseIndex(ctx, "a..b", nil); ok {
+		t.Fatal("TestCaseIndex indexed a set whose id GetTestCase refuses")
+	}
+}
