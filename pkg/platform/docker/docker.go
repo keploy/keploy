@@ -952,7 +952,7 @@ func (idc *Impl) generateKeployVolumes() []string {
 		out, err := cmd.Output()
 		if err == nil {
 			dockerContext := currentDockerContext(out)
-			if dockerContext != "colima" {
+			if !isColimaContext(dockerContext) {
 				// Default Docker context on Windows
 				volumes = append(volumes,
 					"/sys/fs/cgroup:/sys/fs/cgroup",
