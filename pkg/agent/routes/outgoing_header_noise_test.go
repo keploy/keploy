@@ -71,8 +71,7 @@ func TestUpdateMockParams_ExcusedAbsentHeaderNames_RoutesAndCapabilityHeader(t *
 	}
 
 	// 1. Staging with ExcusedAbsentHeaderNames returns 422.
-	stagingWithList := `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","excusedAbsentHeaderNames":["x-apm-span"]}}`
-	stagingWithList = `{"filterParams":{"exact":{"stage":true},"excusedAbsentHeaderNames":["x-apm-span"]}}`
+	stagingWithList := `{"filterParams":{"exact":{"stage":true},"excusedAbsentHeaderNames":["x-apm-span"]}}`
 	if rr := post(stagingWithList); rr.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("staging with excusedAbsentHeaderNames status = %d, want 422 (body=%s)", rr.Code, rr.Body.String())
 	}
@@ -84,8 +83,7 @@ func TestUpdateMockParams_ExcusedAbsentHeaderNames_RoutesAndCapabilityHeader(t *
 	}
 
 	// 3. Clean staging call succeeds with X-Keploy-Absent-Header-Names: v1.
-	cleanStaging := `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z"}}`
-	cleanStaging = `{"filterParams":{"exact":{"stage":true}}}`
+	cleanStaging := `{"filterParams":{"exact":{"stage":true}}}`
 	rrStage := post(cleanStaging)
 	if rrStage.Code != http.StatusOK {
 		t.Fatalf("clean staging status = %d, want 200 (body=%s)", rrStage.Code, rrStage.Body.String())
@@ -98,8 +96,7 @@ func TestUpdateMockParams_ExcusedAbsentHeaderNames_RoutesAndCapabilityHeader(t *
 	// fail-closed (200 OK + Warn naming the test, nothing installed).
 	models.RegisterAbsentHeaderNamePolicy(nil)
 	t.Cleanup(func() { models.RegisterAbsentHeaderNamePolicy(nil) })
-	openUnreg := `{"filterParams":{"openTestId":"test-unreg","afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:01:00Z","mockMapping":["m1"],"excusedAbsentHeaderNames":["X-Apm-Span","X-Access-Key"]}}`
-	openUnreg = `{"filterParams":{"openTestId":"test-unreg","exact":{"test":"test-unreg","owned":["m1"]},"excusedAbsentHeaderNames":["X-Apm-Span","X-Access-Key"]}}`
+	openUnreg := `{"filterParams":{"openTestId":"test-unreg","exact":{"test":"test-unreg","owned":["m1"]},"excusedAbsentHeaderNames":["X-Apm-Span","X-Access-Key"]}}`
 	if rr := post(openUnreg); rr.Code != http.StatusOK {
 		t.Fatalf("unregistered policy excusedAbsentHeaderNames status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
 	}
@@ -122,8 +119,7 @@ func TestUpdateMockParams_ExcusedAbsentHeaderNames_RoutesAndCapabilityHeader(t *
 	// 4b. Valid-token disallowed headers on a test-opening call are dropped with
 	// a single Warn per run naming the test (200 OK) so version skew never aborts
 	// a test set, while malformed header names still return 422.
-	openProtected := `{"filterParams":{"openTestId":"test-p","afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:01:00Z","mockMapping":["m1"],"excusedAbsentHeaderNames":["Authorization","X-Access-Key","X-Apm-Span"]}}`
-	openProtected = `{"filterParams":{"openTestId":"test-p","exact":{"test":"test-p","owned":["m1"]},"excusedAbsentHeaderNames":["Authorization","X-Access-Key","X-Apm-Span"]}}`
+	openProtected := `{"filterParams":{"openTestId":"test-p","exact":{"test":"test-p","owned":["m1"]},"excusedAbsentHeaderNames":["Authorization","X-Access-Key","X-Apm-Span"]}}`
 	rrProt := post(openProtected)
 	if rrProt.Code != http.StatusOK {
 		t.Fatalf("disallowed excusedAbsentHeaderNames status = %d, want 200 (body=%s)", rrProt.Code, rrProt.Body.String())
@@ -144,8 +140,7 @@ func TestUpdateMockParams_ExcusedAbsentHeaderNames_RoutesAndCapabilityHeader(t *
 	}
 
 	// Repeating the same disallowed names on a second test emits no duplicate Warn.
-	openProtectedRepeat := `{"filterParams":{"openTestId":"test-p2","afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:01:00Z","mockMapping":["m1"],"excusedAbsentHeaderNames":["Authorization","X-Access-Key","X-Apm-Span"]}}`
-	openProtectedRepeat = `{"filterParams":{"openTestId":"test-p2","exact":{"test":"test-p2","owned":["m1"]},"excusedAbsentHeaderNames":["Authorization","X-Access-Key","X-Apm-Span"]}}`
+	openProtectedRepeat := `{"filterParams":{"openTestId":"test-p2","exact":{"test":"test-p2","owned":["m1"]},"excusedAbsentHeaderNames":["Authorization","X-Access-Key","X-Apm-Span"]}}`
 	if rr := post(openProtectedRepeat); rr.Code != http.StatusOK {
 		t.Fatalf("repeat disallowed status = %d, want 200", rr.Code)
 	}
@@ -153,8 +148,7 @@ func TestUpdateMockParams_ExcusedAbsentHeaderNames_RoutesAndCapabilityHeader(t *
 		t.Fatalf("expected Warn once per run for repeated dropped names, got %d logs", logs.Len())
 	}
 	// Dropping a brand-new disallowed name alongside an already-warned name warns once with only the new name.
-	openProtectedNew := `{"filterParams":{"openTestId":"test-p3","afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:01:00Z","mockMapping":["m1"],"excusedAbsentHeaderNames":["X-Access-Key","X-New-Denied","X-Apm-Span"]}}`
-	openProtectedNew = `{"filterParams":{"openTestId":"test-p3","exact":{"test":"test-p3","owned":["m1"]},"excusedAbsentHeaderNames":["X-Access-Key","X-New-Denied","X-Apm-Span"]}}`
+	openProtectedNew := `{"filterParams":{"openTestId":"test-p3","exact":{"test":"test-p3","owned":["m1"]},"excusedAbsentHeaderNames":["X-Access-Key","X-New-Denied","X-Apm-Span"]}}`
 	if rr := post(openProtectedNew); rr.Code != http.StatusOK {
 		t.Fatalf("new disallowed status = %d, want 200", rr.Code)
 	}
@@ -165,15 +159,13 @@ func TestUpdateMockParams_ExcusedAbsentHeaderNames_RoutesAndCapabilityHeader(t *
 		t.Fatalf("second Warn log test field = %v, want test-p3", gotTest)
 	}
 
-	openMalformed := `{"filterParams":{"openTestId":"test-bad","afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:01:00Z","mockMapping":["m1"],"excusedAbsentHeaderNames":["bad header"]}}`
-	openMalformed = `{"filterParams":{"openTestId":"test-bad","exact":{"test":"test-bad","owned":["m1"]},"excusedAbsentHeaderNames":["bad header"]}}`
+	openMalformed := `{"filterParams":{"openTestId":"test-bad","exact":{"test":"test-bad","owned":["m1"]},"excusedAbsentHeaderNames":["bad header"]}}`
 	if rr := post(openMalformed); rr.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("malformed excusedAbsentHeaderNames status = %d, want 422", rr.Code)
 	}
 
 	// 5. Valid test-opening call installs snapshot and returns X-Keploy-Absent-Header-Names: v1.
-	openValid := `{"filterParams":{"openTestId":"test-1","afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:01:00Z","mockMapping":["m1"],"excusedAbsentHeaderNames":["X-Apm-Span"]}}`
-	openValid = `{"filterParams":{"openTestId":"test-1","exact":{"test":"test-1","owned":["m1"]},"excusedAbsentHeaderNames":["X-Apm-Span"]}}`
+	openValid := `{"filterParams":{"openTestId":"test-1","exact":{"test":"test-1","owned":["m1"]},"excusedAbsentHeaderNames":["X-Apm-Span"]}}`
 	rrOpen := post(openValid)
 	if rrOpen.Code != http.StatusOK {
 		t.Fatalf("valid open status = %d, want 200 (body=%s)", rrOpen.Code, rrOpen.Body.String())
@@ -250,8 +242,7 @@ func TestUpdateMockParams_TolerateAbsentHeaderKeys_RoutesAndCapabilityHeader(t *
 	}
 
 	// 1. Staging with tolerateAbsentHeaderKeys:true MUST return 422 without ack headers.
-	stagingWithFlag := `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","tolerateAbsentHeaderKeys":true}}`
-	stagingWithFlag = `{"filterParams":{"exact":{"stage":true},"tolerateAbsentHeaderKeys":true}}`
+	stagingWithFlag := `{"filterParams":{"exact":{"stage":true},"tolerateAbsentHeaderKeys":true}}`
 	if rr := post(stagingWithFlag); rr.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("staging with tolerateAbsentHeaderKeys status = %d, want 422 (body=%s)", rr.Code, rr.Body.String())
 	} else if rr.Header().Get(models.TolerateAbsentHeaderKeysAckHeader) != "" {

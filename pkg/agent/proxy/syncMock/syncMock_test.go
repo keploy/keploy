@@ -2365,8 +2365,7 @@ func TestResolveRangeOwnsAGenericTestMockUnderTheSwitch(t *testing.T) {
 		}
 		return out
 	}
-	want := []string{"hello", "get"}
-	want = []string{"hello"}
+	want := []string{"hello"}
 	if got := flushed(func(m *SyncMockManager) { m.FlushOwnedWindows() }); !reflect.DeepEqual(got, want) {
 		t.Fatalf("switch %v: a flush with no window sent %v, want %v", true, got, want)
 	}

@@ -23,8 +23,7 @@ import (
 func TestSanitize_ATestsEntryThatIsNotADirectoryIsAnError(t *testing.T) {
 	ctx := context.Background()
 	for _, step := range []string{"sanitize", "desanitize"} {
-		name := step + "/switch off"
-		name = step + "/switch on"
+		name := step + "/switch on"
 		t.Run(name, func(t *testing.T) {
 			testdb.SetRekeyer(&fileRekeyer{})
 			t.Cleanup(func() { testdb.SetRekeyer(nil) })

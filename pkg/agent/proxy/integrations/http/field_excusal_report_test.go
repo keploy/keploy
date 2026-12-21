@@ -159,8 +159,7 @@ func TestHTTP_NonHeaderFieldExcusalReporting_BothModes(t *testing.T) {
 		"hint-rec-empty-33",
 	}
 
-	mode := "proven_off"
-	mode = "proven_on"
+	mode := "proven_on"
 	t.Run(mode, func(t *testing.T) {
 
 		t.Run("path_excusal_reported_without_raw_values", func(t *testing.T) {

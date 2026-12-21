@@ -713,8 +713,7 @@ func TestContainerKeysStartOnlyUnderTheSwitch(t *testing.T) {
 		// b is configured as a is: in a's scope it cannot be told
 		// apart from it, in a new session's it can.
 		b := use("b", "172.17.0.3:5432")
-		want := containerkey.Withheld
-		want = containerkey.Keyed
+		want := containerkey.Keyed
 		if a != containerkey.Keyed || b != want {
 			t.Fatalf("around %s: a was %v and b %v, want b %v", name, a, b, want)
 		}

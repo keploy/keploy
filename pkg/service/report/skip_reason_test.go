@@ -131,8 +131,7 @@ func TestProcessLegacySummaryCountsIgnored(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	wantPassed, wantIgnored := "Total test passed: 2", false
-	wantPassed, wantIgnored = "Total test passed: 1", true
+	wantPassed, wantIgnored := "Total test passed: 1", true
 	if !strings.Contains(out, wantPassed) || strings.Contains(out, "Total test ignored: 1") != wantIgnored {
 		t.Fatalf("switch %v: summary\n%s\nwant %q and an ignored line %v", true, out, wantPassed, wantIgnored)
 	}

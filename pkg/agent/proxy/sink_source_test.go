@@ -74,8 +74,7 @@ func TestTheSinkNamesTheProcessOfEachCallUnderTheSwitchOnly(t *testing.T) {
 	if err != nil && !errors.Is(err, models.ErrUnmatchedCallsUnread) {
 		t.Fatal(err)
 	}
-	calls := 2
-	calls = 3
+	calls := 3
 	if len(got) != calls {
 		t.Fatalf("switch=%v: %d calls %+v; want %d", true, len(got), got, calls)
 	}

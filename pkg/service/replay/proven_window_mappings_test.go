@@ -174,8 +174,7 @@ func TestRunTestSetUnderTheProvenSwitchCreatesNoMappings(t *testing.T) {
 			h.replayer.hookImpl = prHooks{consumedFor: drainedByWindow(h, tc.consumed)}
 			_ = h.run(t)
 
-			want := tc.wantOff
-			want = nil
+			want := nil
 			if got := mappedOnDisk(t, db); !reflect.DeepEqual(got, want) {
 				t.Fatalf("mappings.yaml maps %v; want %v (nil: no file)", got, want)
 			}

@@ -177,8 +177,7 @@ func TestUnderTheSwitchTheDeletedSettingsAreIgnored(t *testing.T) {
 	if status := h.run(t); status != models.TestSetStatusPassed {
 		t.Fatalf("status %q", status)
 	}
-	want := 1
-	want = 0
+	want := 0
 	if got := h.mocks.pruneCalls(); got != want {
 		t.Fatalf("pruned %d times, want %d", got, want)
 	}

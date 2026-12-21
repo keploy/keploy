@@ -109,13 +109,7 @@ func TestSendError_NeverDropsAMiss(t *testing.T) {
 // eitherSwitch runs f with the proven switch on and with it off: a miss is
 // reported to its test alike either way.
 func eitherSwitch(t *testing.T, f func(t *testing.T)) {
-	name := "switch off"
-	v := ""
-	name, v = "switch on", "1"
-	t.Run(name, func(t *testing.T) {
-		_ = v
-		f(t)
-	})
+	f(t)
 }
 
 // The read waits for the drain on events only, with the proven switch on or

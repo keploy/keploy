@@ -751,10 +751,8 @@ func TestK8sPlatformReplayUIGateWiring(t *testing.T) {
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
-			cliParserHint := `The test made one more call than recorded. If GET config.example:8443 /v1/items/{}/values is a repeated background poll or shared call recorded per-test, declare it under sessionCalls in keploy.yaml (sessionCalls: [{host: "config.example:8443", method: "GET", pathPrefix: "/v1/items/"}]).`
-			wantSessionCount := 1
-			cliParserHint = `The test made one more call than recorded. If GET config.example:8443 /v1/items/{}/values is a repeated background poll or shared call recorded per-test, re-record with 'keploy record' so this test captures every call it makes.`
-			wantSessionCount = 0
+			cliParserHint := `The test made one more call than recorded. If GET config.example:8443 /v1/items/{}/values is a repeated background poll or shared call recorded per-test, re-record with 'keploy record' so this test captures every call it makes.`
+			wantSessionCount := 0
 			for _, seed := range []struct {
 				label     string
 				nextSteps string
@@ -819,8 +817,7 @@ func TestK8sPlatformReplayUIGateWiring(t *testing.T) {
 						t.Errorf("per-call NextSteps sessionCalls count=%d, want %d; got %q", strings.Count(perCall, "sessionCalls:"), wantSessionCount, perCall)
 					}
 
-					wantSummaryMsg := "Failed tests also made outgoing calls that did not match the recorded mocks (see each test's response diff for why it failed)."
-					wantSummaryMsg = "Some testsets failed due to mock differences."
+					wantSummaryMsg := "Some testsets failed due to mock differences."
 					summaryLines := logs.FilterMessage(wantSummaryMsg).All()
 					if len(summaryLines) != 1 {
 						t.Fatalf("expected 1 end-of-run mock-differences line (%q), got %d: %v", wantSummaryMsg, len(summaryLines), logs.All())

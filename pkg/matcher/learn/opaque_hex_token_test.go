@@ -93,8 +93,7 @@ func TestOpaqueHexTokensLearnedAsNoise(t *testing.T) {
 		},
 	}
 
-	mode := "proven_unset"
-	mode = "proven_1"
+	mode := "proven_1"
 	t.Run(mode, func(t *testing.T) {
 		for _, tc := range noiseCases {
 			t.Run(tc.name, func(t *testing.T) {

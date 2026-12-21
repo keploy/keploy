@@ -355,8 +355,7 @@ func TestReplayOfATrailersOnlyRecordingIsJudgedOnItsStatus(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			missingNowOK.Store(c.missingNowOK)
-			env, want := "", c.wantOff
-			env, want = "1", c.want
+			env, want := "1", c.want
 			_ = env
 			live, err := pkg.SimulateGRPC(context.Background(), c.tc, "set", zap.NewNop(), pkg.SimulationConfig{APITimeout: 10})
 			if err != nil {

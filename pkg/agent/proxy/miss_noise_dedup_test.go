@@ -60,8 +60,7 @@ func TestMockMissDedupAndWindowLevelInBothModes(t *testing.T) {
 	if errs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errs) != 0 {
 		t.Errorf("expected 0 Error lines for in-window miss, got %d: %v", len(errs), errs)
 	}
-	wantNoReaderWarns := 1
-	wantNoReaderWarns = 0
+	wantNoReaderWarns := 0
 	if warns := logs.FilterLevelExact(zapcore.WarnLevel).All(); len(warns) != wantNoReaderWarns {
 		t.Errorf("mock-only in-window Warn lines = %d, want %d: %v", len(warns), wantNoReaderWarns, logs.All())
 	}

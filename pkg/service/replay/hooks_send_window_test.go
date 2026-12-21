@@ -72,8 +72,7 @@ func (s *sendWindowTestInst) AfterSimulateWithLag(_ context.Context, _, _ string
 }
 
 func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *testing.T) {
-	name := "proven=unset"
-	name = "proven=1"
+	name := "proven=1"
 	t.Run(name, func(t *testing.T) {
 
 		var hookRanBeforeHandler atomic.Bool

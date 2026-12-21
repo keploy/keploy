@@ -16,9 +16,8 @@ func TestReplayReportCarriesDNSSlotOverflowNotice(t *testing.T) {
 		Count: 4,
 		What:  "ipv4=4 ipv6=0 (limit 16)",
 	}}
-	answers := []models.CaptureLosses{dnsOverflow}
 	// Under KEPLOY_PROVEN=1, markPIDMaps reads baseline first, then test end reads overflow.
-	answers = []models.CaptureLosses{nil, dnsOverflow}
+	answers := []models.CaptureLosses{nil, dnsOverflow}
 	instr := &prLossInstr{
 		prInstr: h.instr,
 		answers: answers,

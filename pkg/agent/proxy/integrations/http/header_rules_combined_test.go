@@ -87,8 +87,7 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 		{Key: "AUTH_EMPTY", Recorded: "Bearer tok-emptied-secret", Replayed: "", Kind: models.EnvRewriteKindEnv},
 	}
 
-	mode := "proven_off"
-	mode = "proven_on"
+	mode := "proven_on"
 	t.Run(mode, func(t *testing.T) {
 
 		t.Run("agent_headers_alone_propagated_and_hop_minted", func(t *testing.T) {
@@ -164,8 +163,7 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 					t.Fatalf("expected pod_identity_value in %+v", fr)
 				}
 			}
-			wantDiffers := []string{"header.x-app-hint"}
-			wantDiffers = []string{"header.x-app-hint", "header.x-pod-name"}
+			wantDiffers := []string{"header.x-app-hint", "header.x-pod-name"}
 			if !slices.Equal(ans[0].Differs, wantDiffers) {
 				t.Fatalf("Differs = %v, want %v", ans[0].Differs, wantDiffers)
 			}
@@ -205,8 +203,7 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 					t.Fatalf("expected env_name_key in %+v", fr)
 				}
 			}
-			wantDiffers := []string{"header.x-meta-env"}
-			wantDiffers = []string{"header.x-meta-env", "header.x-routing-cell"}
+			wantDiffers := []string{"header.x-meta-env", "header.x-routing-cell"}
 			if !slices.Equal(ans[0].Differs, wantDiffers) {
 				t.Fatalf("Differs = %v, want %v", ans[0].Differs, wantDiffers)
 			}
@@ -245,8 +242,7 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 			if len(ans) != 1 {
 				t.Fatalf("want 1 AnswerHeaderExcused report, got %d (%+v)", len(ans), ans)
 			}
-			wantDiffers := []string{"header.x-app-hint"}
-			wantDiffers = []string{"header.x-app-hint", "header.x-pod-name"}
+			wantDiffers := []string{"header.x-app-hint", "header.x-pod-name"}
 			if !slices.Equal(ans[0].Differs, wantDiffers) {
 				t.Fatalf("Differs = %v, want %v", ans[0].Differs, wantDiffers)
 			}
@@ -285,8 +281,7 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 			if len(ans) != 1 {
 				t.Fatalf("want 1 AnswerHeaderExcused report, got %d (%+v)", len(ans), ans)
 			}
-			wantDiffers := []string{"header.x-meta-env"}
-			wantDiffers = []string{"header.x-meta-env", "header.x-routing-cell"}
+			wantDiffers := []string{"header.x-meta-env", "header.x-routing-cell"}
 			if !slices.Equal(ans[0].Differs, wantDiffers) {
 				t.Fatalf("Differs = %v, want %v", ans[0].Differs, wantDiffers)
 			}
@@ -326,8 +321,7 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 			if len(ans) != 1 {
 				t.Fatalf("want 1 AnswerHeaderExcused report, got %d (%+v)", len(ans), ans)
 			}
-			wantDiffers := []string{"header.x-app-hint", "header.x-meta-env"}
-			wantDiffers = []string{"header.x-app-hint", "header.x-meta-env", "header.x-pod-name", "header.x-routing-cell"}
+			wantDiffers := []string{"header.x-app-hint", "header.x-meta-env", "header.x-pod-name", "header.x-routing-cell"}
 			if !slices.Equal(ans[0].Differs, wantDiffers) {
 				t.Fatalf("Differs = %v, want %v", ans[0].Differs, wantDiffers)
 			}
@@ -376,8 +370,7 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 			if len(ans) != 1 {
 				t.Fatalf("want 1 AnswerHeaderExcused report, got %d (%+v)", len(ans), ans)
 			}
-			wantDiffers := []string{"header.x-app-hint", "header.x-meta-env"}
-			wantDiffers = []string{"header.x-app-hint", "header.x-meta-env", "header.x-pod-name", "header.x-routing-cell"}
+			wantDiffers := []string{"header.x-app-hint", "header.x-meta-env", "header.x-pod-name", "header.x-routing-cell"}
 			if !slices.Equal(ans[0].Differs, wantDiffers) {
 				t.Fatalf("Differs = %v, want %v", ans[0].Differs, wantDiffers)
 			}
