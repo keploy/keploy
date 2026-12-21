@@ -1213,44 +1213,41 @@ func TestAMockModeAgentsLearnStepReadsClientTests(t *testing.T) {
 // (TakeRecordedBegin; learn.Tracker.RecordedBegin): the test's first call
 // has a window from it. With the switch off it is given nothing.
 func TestAMockModeAgentsLearnStepReadsTheAppsZoneAndATestsRecordedBegin(t *testing.T) {
-	on := true
-	t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-		cfg := config.New()
-		cfg.Agent.MockMode = true
-		p := New(zap.NewNop(), fakeDestInfo{}, cfg)
-		// The agent's own zone, with its name where its TZ or
-		// /etc/localtime gives one (learn.ReadZone), so a learning that
-		// depends on it names it; it writes Go's time.Local's offsets.
-		tz, tzSet := os.LookupEnv("TZ")
-		want, err := learn.ReadZone("/", tz, tzSet)
-		if err != nil {
-			want = time.Local
+	cfg := config.New()
+	cfg.Agent.MockMode = true
+	p := New(zap.NewNop(), fakeDestInfo{}, cfg)
+	// The agent's own zone, with its name where its TZ or
+	// /etc/localtime gives one (learn.ReadZone), so a learning that
+	// depends on it names it; it writes Go's time.Local's offsets.
+	tz, tzSet := os.LookupEnv("TZ")
+	want, err := learn.ReadZone("/", tz, tzSet)
+	if err != nil {
+		want = time.Local
+	}
+	got := p.learnTracker.Drifts().Zone()
+	if got == nil || got.String() != want.String() {
+		t.Fatalf("the learn step's zone %v; want the agent's own, %v", got, want)
+	}
+	for _, at := range []time.Time{time.Now(), time.Now().AddDate(0, 6, 0)} {
+		_, g := at.In(got).Zone()
+		_, l := at.In(time.Local).Zone()
+		if g != l {
+			t.Fatalf("the learn step's zone %v writes offset %d at %s; Go's time.Local %d", got, g, at, l)
 		}
-		got := p.learnTracker.Drifts().Zone()
-		if got == nil || got.String() != want.String() {
-			t.Fatalf("the learn step's zone %v; want the agent's own, %v", got, want)
-		}
-		for _, at := range []time.Time{time.Now(), time.Now().AddDate(0, 6, 0)} {
-			_, g := at.In(got).Zone()
-			_, l := at.In(time.Local).Zone()
-			if g != l {
-				t.Fatalf("the learn step's zone %v writes offset %d at %s; Go's time.Local %d", got, g, at, l)
-			}
-		}
-		rec := time.Date(2026, 10, 22, 11, 14, 15, 0, time.UTC)
-		paired := &models.Mock{Name: "mock-1", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: rec.Add(time.Second)}}
-		p.learnTracker.SetAppClock(func(r time.Time) (time.Time, bool) { return r, true })
-		p.TakeRecordedBegin(rec)
-		began := time.Now()
-		p.learnTracker.BeginAt(began)
-		w := p.learnTracker.CallWindowFrom(time.Time{}, paired, began.Add(time.Millisecond))
-		if on && (w == nil || !w.Rec.From.Equal(rec)) {
-			t.Fatalf("window %+v; want one from the test's recorded begin", w)
-		}
-		if !on && w != nil {
-			t.Fatalf("switch off: window %+v; want none", w)
-		}
-	})
+	}
+	rec := time.Date(2026, 10, 22, 11, 14, 15, 0, time.UTC)
+	paired := &models.Mock{Name: "mock-1", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: rec.Add(time.Second)}}
+	p.learnTracker.SetAppClock(func(r time.Time) (time.Time, bool) { return r, true })
+	p.TakeRecordedBegin(rec)
+	began := time.Now()
+	p.learnTracker.BeginAt(began)
+	w := p.learnTracker.CallWindowFrom(time.Time{}, paired, began.Add(time.Millisecond))
+	if true && (w == nil || !w.Rec.From.Equal(rec)) {
+		t.Fatalf("window %+v; want one from the test's recorded begin", w)
+	}
+	if !true && w != nil {
+		t.Fatalf("switch off: window %+v; want none", w)
+	}
 }
 
 // A capture window keploy test opens for a test case begins the learn step's

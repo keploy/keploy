@@ -30,15 +30,13 @@ func TestInsertKeepsATestsFieldsUnlessItWritesThem(t *testing.T) {
 	ctx := context.Background()
 	g1 := []models.GivenValue{{Name: "given:a", Value: "1"}}
 	g2 := []models.GivenValue{{Name: "given:a", Value: "2"}}
-	sw := "1"
 	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
-		t.Run(format.FileExtension()+"/switch="+sw, func(t *testing.T) {
+		t.Run(format.FileExtension(), func(t *testing.T) {
 			db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", format)
 			must(t, db.Insert(ctx, &models.Mapping{TestSetID: "s", TestCases: []models.MappedTestCase{
 				{ID: "o::TestA", Key: "pkg/a", Given: g1, Mocks: []models.MockEntry{{Name: "mock-0", Kind: "Http"}}},
 				{ID: "o::TestB", Key: "pkg/b", Given: g1, Mocks: []models.MockEntry{{Name: "mock-1", Kind: "Http"}}},
 			}}))
-			_ = sw
 			must(t, db.Insert(ctx, &models.Mapping{TestSetID: "s", TestCases: []models.MappedTestCase{
 				{ID: "o::TestA", Mocks: []models.MockEntry{{Name: "mock-2", Kind: "Http"}}},
 				{ID: "o::TestB", Key: "pkg/b2", Given: g2, Mocks: []models.MockEntry{{Name: "mock-3", Kind: "Http"}}},

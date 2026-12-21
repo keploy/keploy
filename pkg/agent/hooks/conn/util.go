@@ -402,7 +402,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		AppPort: appPort,
 		// Mocks: mocks,
 	}
-	// The clock its window start is on (proven switch).
+	// The clock its window start is on (exact serving).
 	StampOrigin(ctx, testCase)
 	// The test case holds its own copies of the bodies: the decoded buffers
 	// are the capture's no longer, and their room goes back before the test
@@ -974,7 +974,7 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		AppPort:   appPort,
 	}
 	testCase.GrpcResp.Timestamp = resTime
-	// The clock its window start is on (proven switch).
+	// The clock its window start is on (exact serving).
 	StampOrigin(ctx, testCase)
 
 	if synchronous {

@@ -15,7 +15,7 @@ import (
 )
 
 // windowMappings collects, while a recording made without --sync runs under
-// the proven switch, what its mappings.yaml is derived from at the end: the
+// exact serving, what its mappings.yaml is derived from at the end: the
 // window of every test case it persisted and every mock it persisted (design
 // v14 row S3). Without --sync the agent maps no test to its mocks, so without
 // this the set has no mappings.yaml and its first replay made one from what
@@ -98,7 +98,7 @@ func windowTestName(id string) string {
 
 // newWindowMappings is the collector of a recording that derives its
 // mappings.yaml from its test windows: one made without --sync under the
-// proven switch, with mapping not disabled. Any other recording gets nil,
+// exact serving, with mapping not disabled. Any other recording gets nil,
 // which collects nothing, so it writes exactly what it wrote before.
 //
 // Such a recording is not marked for the background rules either
@@ -465,7 +465,7 @@ type recordedWithMarker interface {
 
 // s12Record reports whether this recording is a proven-routing record, routing its
 // in-flight writes and marking its set models.RecordedWithS12Routing, and the
-// store that marks it: under the proven switch, while this build's judging
+// store that marks it: while this build's judging
 // enables background serving (replay.S12Serving: keploy enterprise registers it),
 // into a store that keeps the mark. Any other recording routes and marks
 // nothing, so its set is served by today's rules, as every set recorded before

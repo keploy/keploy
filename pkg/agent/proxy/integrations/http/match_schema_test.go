@@ -268,8 +268,7 @@ func sameSchemaMatch(t *testing.T, label string, pool []*models.Mock, calls []sc
 	ctx := context.Background()
 	headerNoise := map[string][]string{"x-trace": {}}
 	var picked atomic.Int64
-	proven := true
-	t.Run(fmt.Sprintf("%s proven=%v", label, proven), func(t *testing.T) {
+	t.Run(label, func(t *testing.T) {
 		inShards(t, len(calls), func(t *testing.T, i int) {
 			c := calls[i]
 			for _, urlNoise := range [][]string{nil, {"/item/[0-9]+", "/a%20b"}} {
@@ -277,14 +276,14 @@ func sameSchemaMatch(t *testing.T, label string, pool []*models.Mock, calls []sc
 					want, werr := h.mainSchemaMatch(ctx, c.input, pool, headerNoise, urlNoise, auto)
 					got, gerr := h.SchemaMatch(ctx, c.input, pool, headerNoise, urlNoise, auto)
 					if (werr == nil) != (gerr == nil) {
-						t.Fatalf("%s, %s (proven %v, url noise %v, auto %v): error %v, main %v", label, c.name, proven, urlNoise, auto, gerr, werr)
+						t.Fatalf("%s, %s (proven %v, url noise %v, auto %v): error %v, main %v", label, c.name, true, urlNoise, auto, gerr, werr)
 					}
 					if len(got) != len(want) {
-						t.Fatalf("%s, %s (proven %v, url noise %v, auto %v): %d mocks, main %d: %v vs %v", label, c.name, proven, urlNoise, auto, len(got), len(want), mockNamesOf(got), mockNamesOf(want))
+						t.Fatalf("%s, %s (proven %v, url noise %v, auto %v): %d mocks, main %d: %v vs %v", label, c.name, true, urlNoise, auto, len(got), len(want), mockNamesOf(got), mockNamesOf(want))
 					}
 					for j := range want {
 						if got[j] != want[j] {
-							t.Fatalf("%s, %s (proven %v, url noise %v, auto %v): mock %d is %s, main %s", label, c.name, proven, urlNoise, auto, j, got[j].Name, want[j].Name)
+							t.Fatalf("%s, %s (proven %v, url noise %v, auto %v): mock %d is %s, main %s", label, c.name, true, urlNoise, auto, j, got[j].Name, want[j].Name)
 						}
 					}
 					if len(want) > 0 {

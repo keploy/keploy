@@ -209,7 +209,7 @@ func querySigOf(sig string) string {
 // recording's own noise (the noise.req list of its document in mocks.yaml,
 // MockSpec.ReqBodyNoise): one recording, which a re-record discards. Nothing
 // learns MySQL noise there: the drifted recording is never served, so
-// detect-on-serve never sees it, and the proven switch's learn round does
+// detect-on-serve never sees it, and Exact serving's learn round does
 // not cover MySQL.
 const exactDriftNextSteps = "Each recording of this statement was made with other parameters (the listed fields), which are not noise: keploy does not answer a call with another call's rows. If the application sends a value that changes on every run, mark the listed field as noise, written as listed, in keploy.yml, under test.globalNoise.global.requestBody: {\"body.parameters.0.value\": []}. Or, for one recording, add it to the noise.req list of the recording's document in mocks.yaml. Otherwise the call changed since it was recorded: re-record the test."
 

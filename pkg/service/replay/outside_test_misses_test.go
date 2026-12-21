@@ -138,101 +138,97 @@ func TestEachOutsideTestMissIsSaidWithItsNextStep(t *testing.T) {
 // path. In both switch modes: neither call counts against a test. A later run
 // of the set with no such call removes the file.
 func TestAStartupLookupOnlyInTheReplayIsWholeInTheMissesFileAndShapedInTheReport(t *testing.T) {
-	proven := true
-	t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-		provenOn(t, proven)
-		repo := t.TempDir()
-		git, err := exec.LookPath("git")
+	repo := t.TempDir()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("this test needs git, to read what git ignores: %v", err)
+	}
+	if out, err := exec.Command(git, "init", "-q", repo).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	keployDir := filepath.Join(repo, "keploy")
+	if err := os.MkdirAll(filepath.Join(keployDir, "test-set-0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// keploy mock replay's misses file of the set, as its last run
+	// left it: a keploy test run never writes or removes it.
+	mockFile := filepath.Join(keployDir, "test-set-0", localfile.MissesFile)
+	mockWas := []byte("# Written by `keploy mock replay`: each call no recorded mock answered in the last replay of this set\nset: test-set-0\nby: keploy mock replay\n")
+	if err := os.WriteFile(mockFile, mockWas, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mockStays := func(when string) {
+		t.Helper()
+		if b, err := os.ReadFile(mockFile); err != nil || !bytes.Equal(b, mockWas) {
+			t.Errorf("%s, keploy mock replay's misses file holds %q (%v), want it byte for byte", when, b, err)
+		}
+	}
+	core, logs := observer.New(zap.InfoLevel)
+	r := &Replayer{logger: zap.New(core), config: &config.Config{Path: keployDir}}
+	lookup := models.UnmatchedCall{Protocol: "DNS", ActualSummary: "A orders-db.staging.internal.", HostTag: "#ab12", BeforeSet: true}
+	// A call the agent kept as evidence keeps one: shaped, whole in
+	// its Whole.
+	conn := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /v1/tenants/acme/config", Destination: "10.20.30.40:8080",
+		PathTag: "#1f2e", Background: true, NextSteps: "the matcher's own next step"}.Charged()
+	conn.BeforeSet = true
+	if rest := r.setCalls.take([]models.UnmatchedCall{lookup, conn}); len(rest) != 0 {
+		t.Fatalf("the first test's read kept %+v as its own", rest)
+	}
+
+	report := r.outsideTestMisses("test-set-0")
+	if len(report) != 2 {
+		t.Fatalf("the report names %+v, want the lookup and the connection", report)
+	}
+	for _, m := range report {
+		if strings.Contains(m.Call+m.Destination, "orders-db") || strings.Contains(m.Call, "acme") {
+			t.Errorf("the report names %+v whole, want its shape", m)
+		}
+	}
+	if report[1].Destination != "10.20.30.40:8080" {
+		t.Errorf("the report names the connection's IP as %q, want it whole", report[1].Destination)
+	}
+
+	file := filepath.Join(keployDir, "test-set-0", localfile.TestMissesFile)
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("the set's misses file was not written: %v", err)
+	}
+	if !strings.HasPrefix(string(raw), "# Written by `keploy test`: ") {
+		t.Errorf("the misses file's header is\n%s", strings.SplitN(string(raw), "\n", 2)[0])
+	}
+	var got localfile.MissesReport
+	if err := yaml.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.By != "keploy test" || got.Set != "test-set-0" || len(got.Misses) != 2 {
+		t.Fatalf("the misses file holds %+v", got)
+	}
+	if c := got.Misses[0]; c.Call != "A orders-db.staging.internal." || c.NextStep != models.OutsideTestNextStep(lookup) || c.HostTag != "#ab12" {
+		t.Errorf("the misses file names the lookup as %+v, want it whole with its report's next step", c)
+	}
+	if c := got.Misses[1]; c.Call != "GET /v1/tenants/acme/config" || c.Destination != "10.20.30.40:8080" || c.PathTag != "#1f2e" || c.NextStep != models.OutsideTestNextStep(conn) {
+		t.Errorf("the misses file names the connection as %+v, want it whole with its report's next step", c)
+	}
+	for _, name := range []string{localfile.TestMissesFile, localfile.TempPrefixOf(localfile.TestMissesFile) + "0.tmp"} {
+		out, err := exec.Command(git, "-C", filepath.Join(keployDir, "test-set-0"), "check-ignore", "-q", name).CombinedOutput()
 		if err != nil {
-			t.Fatalf("this test needs git, to read what git ignores: %v", err)
+			t.Errorf("git does not ignore %s: %v: %s", name, err, out)
 		}
-		if out, err := exec.Command(git, "init", "-q", repo).CombinedOutput(); err != nil {
-			t.Fatalf("git init: %v: %s", err, out)
-		}
-		keployDir := filepath.Join(repo, "keploy")
-		if err := os.MkdirAll(filepath.Join(keployDir, "test-set-0"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		// keploy mock replay's misses file of the set, as its last run
-		// left it: a keploy test run never writes or removes it.
-		mockFile := filepath.Join(keployDir, "test-set-0", localfile.MissesFile)
-		mockWas := []byte("# Written by `keploy mock replay`: each call no recorded mock answered in the last replay of this set\nset: test-set-0\nby: keploy mock replay\n")
-		if err := os.WriteFile(mockFile, mockWas, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		mockStays := func(when string) {
-			t.Helper()
-			if b, err := os.ReadFile(mockFile); err != nil || !bytes.Equal(b, mockWas) {
-				t.Errorf("%s, keploy mock replay's misses file holds %q (%v), want it byte for byte", when, b, err)
-			}
-		}
-		core, logs := observer.New(zap.InfoLevel)
-		r := &Replayer{logger: zap.New(core), config: &config.Config{Path: keployDir}}
-		lookup := models.UnmatchedCall{Protocol: "DNS", ActualSummary: "A orders-db.staging.internal.", HostTag: "#ab12", BeforeSet: true}
-		// A call the agent kept as evidence keeps one: shaped, whole in
-		// its Whole.
-		conn := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /v1/tenants/acme/config", Destination: "10.20.30.40:8080",
-			PathTag: "#1f2e", Background: true, NextSteps: "the matcher's own next step"}.Charged()
-		conn.BeforeSet = true
-		if rest := r.setCalls.take([]models.UnmatchedCall{lookup, conn}); len(rest) != 0 {
-			t.Fatalf("the first test's read kept %+v as its own", rest)
-		}
+	}
+	said := logs.FilterMessageSnippet("misses file").All()
+	if len(said) != 1 || said[0].ContextMap()["misses_file"] != file {
+		t.Errorf("the log points to %+v, want the misses file by path", said)
+	}
+	mockStays("after a keploy test run wrote its misses file")
 
-		report := r.outsideTestMisses("test-set-0")
-		if len(report) != 2 {
-			t.Fatalf("the report names %+v, want the lookup and the connection", report)
-		}
-		for _, m := range report {
-			if strings.Contains(m.Call+m.Destination, "orders-db") || strings.Contains(m.Call, "acme") {
-				t.Errorf("the report names %+v whole, want its shape", m)
-			}
-		}
-		if report[1].Destination != "10.20.30.40:8080" {
-			t.Errorf("the report names the connection's IP as %q, want it whole", report[1].Destination)
-		}
-
-		file := filepath.Join(keployDir, "test-set-0", localfile.TestMissesFile)
-		raw, err := os.ReadFile(file)
-		if err != nil {
-			t.Fatalf("the set's misses file was not written: %v", err)
-		}
-		if !strings.HasPrefix(string(raw), "# Written by `keploy test`: ") {
-			t.Errorf("the misses file's header is\n%s", strings.SplitN(string(raw), "\n", 2)[0])
-		}
-		var got localfile.MissesReport
-		if err := yaml.Unmarshal(raw, &got); err != nil {
-			t.Fatal(err)
-		}
-		if got.By != "keploy test" || got.Set != "test-set-0" || len(got.Misses) != 2 {
-			t.Fatalf("the misses file holds %+v", got)
-		}
-		if c := got.Misses[0]; c.Call != "A orders-db.staging.internal." || c.NextStep != models.OutsideTestNextStep(lookup) || c.HostTag != "#ab12" {
-			t.Errorf("the misses file names the lookup as %+v, want it whole with its report's next step", c)
-		}
-		if c := got.Misses[1]; c.Call != "GET /v1/tenants/acme/config" || c.Destination != "10.20.30.40:8080" || c.PathTag != "#1f2e" || c.NextStep != models.OutsideTestNextStep(conn) {
-			t.Errorf("the misses file names the connection as %+v, want it whole with its report's next step", c)
-		}
-		for _, name := range []string{localfile.TestMissesFile, localfile.TempPrefixOf(localfile.TestMissesFile) + "0.tmp"} {
-			out, err := exec.Command(git, "-C", filepath.Join(keployDir, "test-set-0"), "check-ignore", "-q", name).CombinedOutput()
-			if err != nil {
-				t.Errorf("git does not ignore %s: %v: %s", name, err, out)
-			}
-		}
-		said := logs.FilterMessageSnippet("misses file").All()
-		if len(said) != 1 || said[0].ContextMap()["misses_file"] != file {
-			t.Errorf("the log points to %+v, want the misses file by path", said)
-		}
-		mockStays("after a keploy test run wrote its misses file")
-
-		r.setCalls.reset()
-		if r.outsideTestMisses("test-set-0") != nil {
-			t.Fatal("a run with no outside-test miss names one")
-		}
-		if _, err := os.Lstat(file); !os.IsNotExist(err) {
-			t.Errorf("the last run's misses file stands after a run that missed no call outside every test: %v", err)
-		}
-		mockStays("after a keploy test run with no outside-test miss")
-	})
+	r.setCalls.reset()
+	if r.outsideTestMisses("test-set-0") != nil {
+		t.Fatal("a run with no outside-test miss names one")
+	}
+	if _, err := os.Lstat(file); !os.IsNotExist(err) {
+		t.Errorf("the last run's misses file stands after a run that missed no call outside every test: %v", err)
+	}
+	mockStays("after a keploy test run with no outside-test miss")
 }
 
 // A keploy test run of a set whose application looked a name up as it
@@ -243,47 +239,43 @@ func TestAStartupLookupOnlyInTheReplayIsWholeInTheMissesFileAndShapedInTheReport
 // misses file of the set is left byte for byte, by the removal at the set's
 // start and by the write at its end.
 func TestRunTestSet_AStartupLookupLeavesMockReplaysMissesFileAsItWas(t *testing.T) {
-	proven := true
-	t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-		provenOn(t, proven)
-		h := newPartialRunHarness(t, 2, 0)
-		dir := filepath.Join(h.replayer.config.Path, "test-set-0")
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		mockFile := filepath.Join(dir, localfile.MissesFile)
-		mockWas := []byte("set: test-set-0\nby: keploy mock replay\nmisses:\n    - protocol: HTTP\n      call: GET /v1/reset\n      count: 1\n")
-		if err := os.WriteFile(mockFile, mockWas, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		testFile := filepath.Join(dir, localfile.TestMissesFile)
-		if err := os.WriteFile(testFile, []byte("set: test-set-0\nby: keploy test\nmisses:\n    - protocol: DNS\n      call: A an-earlier-run.example.\n      count: 1\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		h.instr.mockErrorsFor = misses(func() ([]models.UnmatchedCall, error) {
-			return []models.UnmatchedCall{{Protocol: "DNS", ActualSummary: "A orders-db.staging.internal.", HostTag: "#ab12",
-				BeforeSet: true, Kind: models.MissOutsideTest}}, nil
-		})
-
-		if status := h.run(t); status != models.TestSetStatusPassed {
-			t.Fatalf("status %s; a start-up lookup outside every test fails nothing", status)
-		}
-		if got := h.report.report.OutsideTestMisses; len(got) != 1 || got[0].Call != "A {}.{}.{}." || got[0].When != models.OutsideBeforeFirstTest {
-			t.Fatalf("the report names %+v, want the lookup by its shape, made before the first test", got)
-		}
-		if b, err := os.ReadFile(mockFile); err != nil || !bytes.Equal(b, mockWas) {
-			t.Errorf("keploy mock replay's misses file holds %q (%v) after a keploy test run, want it byte for byte", b, err)
-		}
-		raw, err := os.ReadFile(testFile)
-		if err != nil {
-			t.Fatalf("keploy test's misses file was not written: %v", err)
-		}
-		var got localfile.MissesReport
-		if err := yaml.Unmarshal(raw, &got); err != nil {
-			t.Fatal(err)
-		}
-		if got.By != "keploy test" || len(got.Misses) != 1 || got.Misses[0].Call != "A orders-db.staging.internal." {
-			t.Errorf("keploy test's misses file holds %+v, want this run's lookup whole in place of the last run's", got)
-		}
+	h := newPartialRunHarness(t, 2, 0)
+	dir := filepath.Join(h.replayer.config.Path, "test-set-0")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mockFile := filepath.Join(dir, localfile.MissesFile)
+	mockWas := []byte("set: test-set-0\nby: keploy mock replay\nmisses:\n    - protocol: HTTP\n      call: GET /v1/reset\n      count: 1\n")
+	if err := os.WriteFile(mockFile, mockWas, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	testFile := filepath.Join(dir, localfile.TestMissesFile)
+	if err := os.WriteFile(testFile, []byte("set: test-set-0\nby: keploy test\nmisses:\n    - protocol: DNS\n      call: A an-earlier-run.example.\n      count: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.instr.mockErrorsFor = misses(func() ([]models.UnmatchedCall, error) {
+		return []models.UnmatchedCall{{Protocol: "DNS", ActualSummary: "A orders-db.staging.internal.", HostTag: "#ab12",
+			BeforeSet: true, Kind: models.MissOutsideTest}}, nil
 	})
+
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status %s; a start-up lookup outside every test fails nothing", status)
+	}
+	if got := h.report.report.OutsideTestMisses; len(got) != 1 || got[0].Call != "A {}.{}.{}." || got[0].When != models.OutsideBeforeFirstTest {
+		t.Fatalf("the report names %+v, want the lookup by its shape, made before the first test", got)
+	}
+	if b, err := os.ReadFile(mockFile); err != nil || !bytes.Equal(b, mockWas) {
+		t.Errorf("keploy mock replay's misses file holds %q (%v) after a keploy test run, want it byte for byte", b, err)
+	}
+	raw, err := os.ReadFile(testFile)
+	if err != nil {
+		t.Fatalf("keploy test's misses file was not written: %v", err)
+	}
+	var got localfile.MissesReport
+	if err := yaml.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.By != "keploy test" || len(got.Misses) != 1 || got.Misses[0].Call != "A orders-db.staging.internal." {
+		t.Errorf("keploy test's misses file holds %+v, want this run's lookup whole in place of the last run's", got)
+	}
 }

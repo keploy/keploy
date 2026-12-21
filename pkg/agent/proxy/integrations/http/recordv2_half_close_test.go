@@ -81,9 +81,8 @@ func wantHeldOnce(t *testing.T, mocks []*models.Mock, shapeBody string, sent sen
 func TestRecordV2_ThroughTheRelayAHalfClosedAppThatReadToTheUpstreamsEndIsHeld(t *testing.T) {
 	for _, shape := range partAnswers {
 		for _, up := range upstreamEnds {
-			proven := "1"
 			for _, order := range ownEndOrders {
-				t.Run(shape.name+"/"+up.name+"/"+order.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+				t.Run(shape.name+"/"+up.name+"/"+order.name, func(t *testing.T) {
 					c := newRelayedConn(t)
 					halfClosedAppTakes(t, c, order.appFirst, shape.read)
 					upstreamEndsAfter(t, c, up.reset)
@@ -116,9 +115,8 @@ func TestRecordV2_ThroughTheRelayAHalfClosedAppThatReadToTheUpstreamsEndIsHeld(t
 func TestRecordV2_ThroughTheRelayAHalfClosedAppThatTookPartThenClosedIsHeld(t *testing.T) {
 	for _, shape := range partAnswers {
 		for _, up := range upstreamEnds {
-			proven := "1"
 			t.Run(
-				shape.name+"/"+up.name+"/it gave up or its process exited/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+				shape.name+"/"+up.name+"/it gave up or its process exited/KEPLOY_PROVEN="+"1", func(t *testing.T) {
 					for _, order := range ownEndOrders {
 						c := newRelayedConn(t)
 						halfClosedAppTakes(t, c, order.appFirst, shape.read)

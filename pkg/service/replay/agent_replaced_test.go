@@ -142,7 +142,6 @@ func newOverTheWire(t *testing.T, h *prRun, missedIn, restartAt int) *overTheWir
 // keploy reads it from, and the call is reported on its test (D5: T1 outgoing
 // misses are reported in FailureInfo.UnmatchedCalls without failing the verdict).
 func TestRunTestSet_AMissReadFromTheAgentThatSawItFailsItsTest(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	newOverTheWire(t, h, 1, 0)
 	if status := h.run(t); status != models.TestSetStatusPassed {
@@ -190,7 +189,6 @@ func TestRunTestSet_AnAgentStartedAgainMidSetLeavesTheSetUnjudged(t *testing.T) 
 				name += ", no command"
 			}
 			t.Run(name, func(t *testing.T) {
-				provenOn(t, true)
 				h := newPartialRunHarness(t, 2, 0)
 				h.replayer.instrument = !noCommand
 				o := newOverTheWire(t, h, tc.missedIn, tc.restartAt)
@@ -218,7 +216,6 @@ func TestRunTestSet_AnAgentStartedAgainMidSetLeavesTheSetUnjudged(t *testing.T) 
 // An agent started again before the set began holds all of it: the set is
 // judged on it.
 func TestRunTestSet_AnAgentStartedAgainBeforeTheSetJudgesIt(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	o := newOverTheWire(t, h, 0, 0)
 	// The process before answered this client, before the set.

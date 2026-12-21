@@ -184,7 +184,7 @@ func HandshakeCause(err error) error {
 // comes to: its beginning (HandshakeBegin); its failure (HandshakeFailed,
 // with HandleTLSConnection's error); and, the handshake done, the client's
 // hang-up having sent nothing since (SilentHangUp, with the read's error:
-// under the proven switch, which reads the client a record at a time until
+// which reads the client a record at a time until
 // then). Every path that makes such a
 // handshake -- handleConnection, the opportunistic upgrade, the relay's, the
 // MySQL replayer's, a record upgrader's -- hands its context one, so what a
@@ -199,7 +199,7 @@ type ClientEvents interface {
 // that a test's end waits on, by events, while a client's hang-up on a TLS
 // handshake keploy makes over it is not yet told: from the handshake's
 // beginning until its failure is told (ClientEvents.HandshakeFailed), or,
-// under the proven switch, until the client's first byte after it, or its
+// until the client's first byte after it, or its
 // silent hang-up is told (SilentHangUp); without the switch, until the
 // handshake is done. While held, a socket that shows the client gone (its
 // end of the stream, or a reset, received and not yet told) holds work: a
@@ -364,7 +364,7 @@ func HandleTLSConnection(ctx context.Context, logger *zap.Logger, conn net.Conn,
 		},
 	}
 
-	// Wrap the TCP conn with TLS. Under the proven switch, over a conn that
+	// Wrap the TCP conn with TLS. over a conn that
 	// hands crypto/tls a record at a time until the client's first byte
 	// after the handshake, so that whether it sent any is known
 	// (SilentSinceHandshake); without it, as before.

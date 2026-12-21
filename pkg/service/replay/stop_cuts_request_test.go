@@ -150,7 +150,6 @@ func TestAStopThatCutsATestShortGivesItNoVerdict(t *testing.T) {
 				if procs != 0 {
 					defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
 				}
-				setSwitch(t, c.on)
 				cut := c.cut
 				if cut == "" {
 					cut = "test-2"
@@ -224,7 +223,6 @@ func TestAnAppExitThatCutsARequestShortIsNoUserStop(t *testing.T) {
 				if procs != 0 {
 					defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
 				}
-				setSwitch(t, true)
 				h := newPartialRunHarness(t, 3, 0)
 				h.replayer.config.Command = "./app"
 				h.replayer.config.CommandType = string(utils.Native)
@@ -297,7 +295,6 @@ func TestAnAppExitBeforeItsUserStopKeepsTheSetHalted(t *testing.T) {
 				if procs != 0 {
 					defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
 				}
-				setSwitch(t, c.on)
 				h := newPartialRunHarness(t, 3, 0)
 				h.replayer.config.Test.KeepAppAlive = c.kept
 				h.instr.stopErr = c.exit
@@ -387,7 +384,6 @@ func TestAnErrorWritingResultsBeforeTheStreamedTestsKeepsTheSetInternalErr(t *te
 				if procs != 0 {
 					defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
 				}
-				setSwitch(t, c.on)
 				h := newPartialRunHarness(t, 3, 0)
 				h.streaming("test-3")
 				h.replayer.config.Test.KeepAppAlive = c.kept
@@ -506,7 +502,6 @@ func TestAComposeStackSeenDownKeepsTheSetHaltedPastALaterUserStop(t *testing.T) 
 				if procs != 0 {
 					defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
 				}
-				setSwitch(t, c.on)
 				h, _ := composeRetried(t, 3)
 				h.replayer.config.Test.KeepAppAlive = c.kept
 				t.Cleanup(utils.SetInterruptSignalForTest(0))

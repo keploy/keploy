@@ -50,7 +50,6 @@ func (h *setAnswersRecorder) SetAnswers(testSetID string, answers []models.Unmat
 }
 
 func TestRunTestSet_AnswersNeverFailATestOrTheSet(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	before := answered("insert before", models.AnswerByKind, true)
 	inFirst := answered("insert in test-1", models.AnswerByKind, false)
@@ -89,7 +88,6 @@ func TestRunTestSet_AnswersNeverFailATestOrTheSet(t *testing.T) {
 // (D5: T1 outgoing misses are reported in FailureInfo.UnmatchedCalls without
 // failing a passing test).
 func TestRunTestSet_AMissBesideAnAnswerStillFailsItsTest(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	miss := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "POST /pay", Destination: "pay:80", Kind: models.MissInTest}
 	h.instr.mockErrorsFor = misses(reads(answered("insert", models.AnswerByKind, false), miss))
@@ -113,7 +111,6 @@ func TestRunTestSet_AMissBesideAnAnswerStillFailsItsTest(t *testing.T) {
 // The set's answers its end noted reach SetAnswersHook as the set's end is
 // told, under the switch only.
 func TestSetAnswersAreToldToTheHooks(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 1, 0)
 	rec := &setAnswersRecorder{TestHooks: h.replayer.GetTestHooks()}
 	h.replayer.SetTestHooks(rec)
@@ -148,7 +145,6 @@ func TestSplitAnswersKeepsReadOrder(t *testing.T) {
 // its window answered by their kind, unchecked: a test whose
 // answers are provisional (a pairing) or none has no line.
 func TestRunTestSet_ATestsUncheckedWritesAreSaidOnce(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	inFirst := answered("insert in test-1", models.AnswerByKind, false)
 	paired := answered("insert in test-2", models.AnswerProvisional, false)

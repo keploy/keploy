@@ -309,7 +309,6 @@ func TestBootMessageDeliveryNeverReArmedOrServedInTestWindow(t *testing.T) {
 
 	for _, mode := range modes {
 		t.Run(mode.name, func(t *testing.T) {
-			_ = mode.proven
 
 			h := newPartialRunHarness(t, 2, 0)
 			pinWindows(h)
@@ -390,7 +389,7 @@ func TestBootMessageDeliveryNeverReArmedOrServedInTestWindow(t *testing.T) {
 			if !staged["mock-health-select"] {
 				t.Fatal("readiness-gate mock mock-health-select was not re-armed for test-1")
 			}
-			if (mode.proven != "1" || !mode.mapping) && !staged["mock-9-sqs-empty"] {
+			if !mode.mapping && !staged["mock-9-sqs-empty"] {
 				t.Fatal("empty SQS poll mock-9-sqs-empty must not be treated as a single-use delivery")
 			}
 		})

@@ -230,7 +230,7 @@ func (p *Proxy) decideHandshake(lookup agent.HandshakeDestInfo) synhold.Decide {
 		}
 		if !p.dialsUpstream(rule) {
 			// A replay serves its calls from mocks, so nothing is dialled at
-			// the handshake: except, under the proven switch, a mock.real
+			// the handshake: except, a mock.real
 			// destination known from the address alone, which the app
 			// reaches for real, so its connect must answer as the real one
 			// does.

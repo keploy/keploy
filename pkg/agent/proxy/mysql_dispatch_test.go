@@ -587,9 +587,7 @@ func mysqlReplayMissesOver(t *testing.T, session []*models.Mock, wrap func(net.C
 	// then sweeps the error channel itself, and reads whatever was queued by
 	// the time the connection is closed, with no clock involved.
 	p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 16)}
-	if true {
-		p = startedDrainProxy(t, 16)
-	}
+	p = startedDrainProxy(t, 16)
 	p.Integrations = map[integrations.IntegrationType]integrations.Integrations{integrations.MYSQL: mysqlparser.New(zap.NewNop())}
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
@@ -623,11 +621,7 @@ func mysqlReplayMissesOver(t *testing.T, session []*models.Mock, wrap func(net.C
 // eachSwitchState runs test with the proven switch off and on: a MySQL miss is
 // queued before its connection is closed either way.
 func eachSwitchState(t *testing.T, test func(t *testing.T)) {
-	on := "1"
-	t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-		_ = on
-		test(t)
-	})
+	test(t)
 }
 
 // requireOneMySQLMiss fails the test unless misses is the one MySQL miss of a

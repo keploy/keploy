@@ -113,7 +113,7 @@ func (a *Agent) readStopOutcome(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read what each test of this replay did: %w", err)
 	}
-	// Under the proven switch the agent then finishes its end of the run
+	// the agent then finishes its end of the run
 	// (its hooks' AfterTestRun), as the CLI has it do where it can still
 	// reach the agent (the mock service's settleRun), before the reads the
 	// verdict rests on: an enterprise agent writes the row of each process

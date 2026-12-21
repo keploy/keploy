@@ -34,27 +34,23 @@ func TestReadBackAnswersKVListWithWhatTheTestPut(t *testing.T) {
 		recKey2  = "22222222-2222-4222-8222-222222222222"
 		liveKey2 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	)
-	for _, proven := range []string{"1", "0"} {
-		t.Run("proven="+proven, func(t *testing.T) {
-			mocks := []*models.Mock{
-				learnRecorded("mock-0", 1100*time.Millisecond, "PUT", kvDataPath(kpRecBy, recKey1), kpPut(recKey1, kpRecBy, kpRecNano), kpVault, `{"data":{"version":1}}`),
-				learnRecorded("mock-1", 1200*time.Millisecond, "PUT", kvDataPath(kpRecBy, recKey2), kpPut(recKey2, kpRecBy, kpRecNano), kpVault, `{"data":{"version":1}}`),
-				learnRecorded("mock-2", 1300*time.Millisecond, "GET", kvListPath(kpRecBy), "", kpVault, kvListAnswer(`"`+recKey1+`","`+recKey2+`"`)),
-			}
-			db, served := kpRun(t, proven, mocks, []*req{
-				live("PUT", kvDataPath(kpLiveBy, liveKey1), kpPut(liveKey1, kpLiveBy, kpLiveNano), kpVault),
-				live("PUT", kvDataPath(kpLiveBy, liveKey2), kpPut(liveKey2, kpLiveBy, kpLiveNano), kpVault),
-				live("GET", kvListPath(kpLiveBy), "", kpVault),
-			})
-			want := kvListAnswer(`"` + liveKey1 + `","` + liveKey2 + `"`)
-			if got := served[2].Spec.HTTPResp.Body; got != want {
-				t.Fatalf("KV LIST answered\n%s\nwant\n%s", got, want)
-			}
-			vars := db.consumed[2].Spec.Learned()
-			if len(vars) == 0 {
-				t.Fatal("expected learned variables on KV LIST mock, got none")
-			}
-		})
+	mocks := []*models.Mock{
+		learnRecorded("mock-0", 1100*time.Millisecond, "PUT", kvDataPath(kpRecBy, recKey1), kpPut(recKey1, kpRecBy, kpRecNano), kpVault, `{"data":{"version":1}}`),
+		learnRecorded("mock-1", 1200*time.Millisecond, "PUT", kvDataPath(kpRecBy, recKey2), kpPut(recKey2, kpRecBy, kpRecNano), kpVault, `{"data":{"version":1}}`),
+		learnRecorded("mock-2", 1300*time.Millisecond, "GET", kvListPath(kpRecBy), "", kpVault, kvListAnswer(`"`+recKey1+`","`+recKey2+`"`)),
+	}
+	db, served := kpRun(t, "1", mocks, []*req{
+		live("PUT", kvDataPath(kpLiveBy, liveKey1), kpPut(liveKey1, kpLiveBy, kpLiveNano), kpVault),
+		live("PUT", kvDataPath(kpLiveBy, liveKey2), kpPut(liveKey2, kpLiveBy, kpLiveNano), kpVault),
+		live("GET", kvListPath(kpLiveBy), "", kpVault),
+	})
+	want := kvListAnswer(`"` + liveKey1 + `","` + liveKey2 + `"`)
+	if got := served[2].Spec.HTTPResp.Body; got != want {
+		t.Fatalf("KV LIST answered\n%s\nwant\n%s", got, want)
+	}
+	vars := db.consumed[2].Spec.Learned()
+	if len(vars) == 0 {
+		t.Fatal("expected learned variables on KV LIST mock, got none")
 	}
 }
 
@@ -207,21 +203,17 @@ func TestKVListReadBackFailClosed(t *testing.T) {
 		if storedAny(a.Written) || len(a.Read) != 0 {
 			t.Fatalf("expected child PUT on another host to not link, got Written=%+v Read=%+v", a.Written, a.Read)
 		}
-		for _, proven := range []string{"1", "0"} {
-			t.Run("proven="+proven, func(t *testing.T) {
-				mocks := []*models.Mock{
-					learnRecorded("mock-0", 1100*time.Millisecond, "PUT", kvDataPath(kpRecBy, recKey), kpPut(recKey, kpRecBy, kpRecNano), otherHostHdr, `{"data":{"version":1}}`),
-					learnRecorded("mock-1", 1300*time.Millisecond, "GET", kvListPath(kpRecBy), "", kpVault, kvListAnswer(`"`+recKey+`"`)),
-				}
-				_, served := kpRun(t, proven, mocks, []*req{
-					live("PUT", kvDataPath(kpLiveBy, liveKey), kpPut(liveKey, kpLiveBy, kpLiveNano), otherHostHdr),
-					live("GET", kvListPath(kpLiveBy), "", kpVault),
-				})
-				want := kvListAnswer(`"` + recKey + `"`)
-				if got := served[1].Spec.HTTPResp.Body; got != want {
-					t.Fatalf("KV LIST leaked child PUT from another host:\ngot  %s\nwant %s", got, want)
-				}
-			})
+		mocks := []*models.Mock{
+			learnRecorded("mock-0", 1100*time.Millisecond, "PUT", kvDataPath(kpRecBy, recKey), kpPut(recKey, kpRecBy, kpRecNano), otherHostHdr, `{"data":{"version":1}}`),
+			learnRecorded("mock-1", 1300*time.Millisecond, "GET", kvListPath(kpRecBy), "", kpVault, kvListAnswer(`"`+recKey+`"`)),
+		}
+		_, served := kpRun(t, "1", mocks, []*req{
+			live("PUT", kvDataPath(kpLiveBy, liveKey), kpPut(liveKey, kpLiveBy, kpLiveNano), otherHostHdr),
+			live("GET", kvListPath(kpLiveBy), "", kpVault),
+		})
+		want := kvListAnswer(`"` + recKey + `"`)
+		if got := served[1].Spec.HTTPResp.Body; got != want {
+			t.Fatalf("KV LIST leaked child PUT from another host:\ngot  %s\nwant %s", got, want)
 		}
 	})
 
@@ -229,23 +221,19 @@ func TestKVListReadBackFailClosed(t *testing.T) {
 		dirPath := func(sa string) string {
 			return "/v1/secret/metadata/keploy/personal-access-tokens/_user/keploy.io/" + sa
 		}
-		for _, proven := range []string{"1", "0"} {
-			t.Run("proven="+proven, func(t *testing.T) {
-				mocks := []*models.Mock{
-					learnRecorded("mock-0", 1100*time.Millisecond, "PUT", kvDataPath(kpRecBy, recKey), kpPut(recKey, kpRecBy, kpRecNano), kpVault, `{"data":{"version":1}}`),
-					learnRecorded("mock-1", 1200*time.Millisecond, "DELETE", dirPath(kpRecBy), "", kpVault, `{}`),
-					learnRecorded("mock-2", 1300*time.Millisecond, "GET", kvListPath(kpRecBy), "", kpVault, kvListAnswer(`"`+recKey+`"`)),
-				}
-				_, served := kpRun(t, proven, mocks, []*req{
-					live("PUT", kvDataPath(kpLiveBy, liveKey), kpPut(liveKey, kpLiveBy, kpLiveNano), kpVault),
-					live("DELETE", dirPath(kpLiveBy), "", kpVault),
-					live("GET", kvListPath(kpLiveBy), "", kpVault),
-				})
-				want := kvListAnswer(`"` + recKey + `"`)
-				if got := served[2].Spec.HTTPResp.Body; got != want {
-					t.Fatalf("KV LIST after directory DELETE answered\n%s\nwant unmodified recorded answer\n%s", got, want)
-				}
-			})
+		mocks := []*models.Mock{
+			learnRecorded("mock-0", 1100*time.Millisecond, "PUT", kvDataPath(kpRecBy, recKey), kpPut(recKey, kpRecBy, kpRecNano), kpVault, `{"data":{"version":1}}`),
+			learnRecorded("mock-1", 1200*time.Millisecond, "DELETE", dirPath(kpRecBy), "", kpVault, `{}`),
+			learnRecorded("mock-2", 1300*time.Millisecond, "GET", kvListPath(kpRecBy), "", kpVault, kvListAnswer(`"`+recKey+`"`)),
+		}
+		_, served := kpRun(t, "1", mocks, []*req{
+			live("PUT", kvDataPath(kpLiveBy, liveKey), kpPut(liveKey, kpLiveBy, kpLiveNano), kpVault),
+			live("DELETE", dirPath(kpLiveBy), "", kpVault),
+			live("GET", kvListPath(kpLiveBy), "", kpVault),
+		})
+		want := kvListAnswer(`"` + recKey + `"`)
+		if got := served[2].Spec.HTTPResp.Body; got != want {
+			t.Fatalf("KV LIST after directory DELETE answered\n%s\nwant unmodified recorded answer\n%s", got, want)
 		}
 	})
 }

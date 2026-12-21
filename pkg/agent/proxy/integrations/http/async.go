@@ -104,7 +104,7 @@ func (h *HTTP) MatchRequestShape(ctx context.Context, live, recorded *models.Moc
 	rec := stripVolatile(recorded, vol)
 	// SchemaMatch does field-by-field request-shape comparison; a non-empty
 	// result means the single candidate matched.
-	// Under the proven switch the destination is compared as every HTTP
+	// the destination is compared as every HTTP
 	// call's is, and no path segment or query value is relaxed for its shape
 	// (strict.go). The live call here carries no connection, so it is
 	// compared as a call that reached no container (sameDestination). The
@@ -249,7 +249,7 @@ func flakyHeaderNoise() map[string][]string {
 
 // flakyValueOnlyHeaderNoise returns the value-only flaky-header list as a
 // header-noise map: values are ignored when present on both recorded and live
-// requests, while presence is still enforced. Under the proven switch
+// requests, while presence is still enforced.
 // models.CredentialHeaders leave this list as well so both their presence and
 // values are compared.
 func flakyValueOnlyHeaderNoise() map[string][]string {

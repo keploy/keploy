@@ -285,7 +285,7 @@ func buildJUnitSuiteOf(name string, rep *models.TestReport, explained bool) juni
 	// made). A JUnit consumer gates on <failure> elements, not on properties,
 	// so the suite gets one more test case, "keploy capture", failed with the
 	// reason: a FAILED set is never a green JUnit file. "unverified" adds no
-	// test case; the property says it. (Under the proven switch the set is
+	// test case; the property says it. (the set is
 	// also not judged: the "keploy verdict" case below says so.)
 	if cv := rep.CaptureVerification; cv != nil {
 		suite.Properties = &junitProperties{Property: []junitProperty{
@@ -510,7 +510,7 @@ func buildFailure(t models.TestResult) *junitFailure {
 }
 
 // failureOf is a failed case's <failure>; proven says the set was run under
-// the proven switch, whose evidence it then names.
+// exact serving, whose evidence it then names.
 func failureOf(t models.TestResult, proven bool) *junitFailure {
 	var parts []string
 
@@ -559,7 +559,7 @@ func failureOf(t models.TestResult, proven bool) *junitFailure {
 	// every report produced before it.
 	parts = append(parts, depFailureLines(t.Result.DepResult)...)
 
-	// Under the proven switch the evidence that fails a test on its calls is
+	// the evidence that fails a test on its calls is
 	// named: each call that got no recorded answer, and each recorded call it
 	// did not make, by mock.
 	if proven {
@@ -796,7 +796,7 @@ func fmtTestTime(timeTaken string) string {
 // test or one before it ran, its calls that got no recorded answer (DNS and
 // connections that sent nothing left out, as the verdict leaves them out:
 // models.UnmatchedCall.CountsAgainstTest) and its unconsumed test mocks, one
-// line each, under the proven switch. A call is named by its shape
+// line each, . A call is named by its shape
 // (models.MissShape), and a capture loss by its kind and destination
 // (models.CaptureLosses.Text, which shapes any path in it), as the proven
 // model's evidence names them: the JUnit file is a CI artifact, and a call's

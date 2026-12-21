@@ -131,7 +131,7 @@ type TestClockShownReader interface {
 
 // BackgroundClockReader is an optional AgentHooks capability, for the
 // check that a call no recording answered is one more run of the set's
-// background work with the proven switch off (learn.CallSpanOf):
+// background work in older recordings (learn.CallSpanOf):
 // BackgroundAppClock is the instant the app's clock showed at the real
 // instant real, told only where the hooks know no clock of theirs is moved
 // in the run, so the app reads the real one; false otherwise (a moved

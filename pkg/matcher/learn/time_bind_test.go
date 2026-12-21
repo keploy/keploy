@@ -32,11 +32,8 @@ func TestTimeBindByForm(t *testing.T) {
 	uuid1 := Leaf{Path: "body.item_id", Type: String, Value: "c232ab00-9414-11ec-b3c8-9f6bdeced846"}
 	nonInstant := Leaf{Path: "body.label", Type: String, Value: "cluster-alpha"}
 
-	proven := "1"
 	mode := "proven_off"
-	if proven == "1" {
-		mode = "proven_on"
-	}
+	mode = "proven_on"
 	t.Run(mode, func(t *testing.T) {
 		cases := []struct {
 			name          string

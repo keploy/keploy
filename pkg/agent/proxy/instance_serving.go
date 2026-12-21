@@ -260,7 +260,7 @@ func (p *Proxy) ServeInstance(inst uint32) (agent.ExactServer, error) {
 	}
 	w := &missWindow{}
 	if set := p.setStarts.Load(); set > 0 {
-		// Served in a running test set, under the proven switch: the
+		// Served in a running test set, : the
 		// worker's calls are that set's from its manager's staging here,
 		// before any read of its window (missWindow.keptAsEarlierSet).
 		w.noteSetStart(setStart{epoch: wm.StagingEpoch(), set: set})

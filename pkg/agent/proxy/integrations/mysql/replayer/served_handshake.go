@@ -63,7 +63,7 @@ func (s *servedHandshake) wrote(p *mysql.PacketBundle) {
 // handshake as a serve no adapter stated, and refuses every changed value
 // that may stand there: one connection opened anywhere earlier in a set
 // refused every value learned after it. It is told after the consume, which
-// numbered the serve, and only under the proven switch.
+// numbered the serve, and .
 func stateHandshake(ctx context.Context, s *servedHandshake) {
 	if s == nil || s.mock == nil {
 		return

@@ -268,99 +268,98 @@ func TestUpdateMockParamsRefusesMalformedAndOverLimitAbsentHeaders(t *testing.T)
 func TestUpdateMockParamsDropsProtectedAbsentHeadersWithWarn(t *testing.T) {
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	cases := []struct {
-		name      string
-		proven    string
-		body      string
-		protected string
+		name       string
+		exactStage bool
+		body       string
+		protected  string
 	}{
 		{
-			name:      "protected_authorization_propagated",
-			proven:    "1",
-			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"Authorization":"Bearer tok","X-Tenant-Id":"A"}}}`,
-			protected: "authorization",
+			name:       "protected_authorization_propagated",
+			exactStage: true,
+			body:       `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"Authorization":"Bearer tok","X-Tenant-Id":"A"}}}`,
+			protected:  "authorization",
 		},
 		{
-			name:      "protected_proxy_authorization_hop_minted",
-			proven:    "1",
-			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentHopMintedHeaders":{"Proxy-Authorization":"Basic abc","X-Route-Chain":"edge-a"}}}`,
-			protected: "proxy-authorization",
+			name:       "protected_proxy_authorization_hop_minted",
+			exactStage: true,
+			body:       `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentHopMintedHeaders":{"Proxy-Authorization":"Basic abc","X-Route-Chain":"edge-a"}}}`,
+			protected:  "proxy-authorization",
 		},
 		{
-			name:      "protected_cookie_minted_key",
-			proven:    "1",
-			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["Cookie","X-Sampled"]}}`,
-			protected: "cookie",
+			name:       "protected_cookie_minted_key",
+			exactStage: true,
+			body:       `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["Cookie","X-Sampled"]}}`,
+			protected:  "cookie",
 		},
 		{
-			name:      "protected_set_cookie_minted_key",
-			proven:    "",
-			body:      `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentMintedAgentKeys":["Set-Cookie","X-Sampled"]}}`,
-			protected: "set-cookie",
+			name:       "protected_set_cookie_minted_key",
+			exactStage: false,
+			body:       `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentMintedAgentKeys":["Set-Cookie","X-Sampled"]}}`,
+			protected:  "set-cookie",
 		},
 		{
-			name:      "protected_content_encoding_propagated",
-			proven:    "1",
-			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"Content-Encoding":"gzip","X-Tenant-Id":"A"}}}`,
-			protected: "content-encoding",
+			name:       "protected_content_encoding_propagated",
+			exactStage: true,
+			body:       `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"Content-Encoding":"gzip","X-Tenant-Id":"A"}}}`,
+			protected:  "content-encoding",
 		},
 		{
-			name:      "protected_x_amz_prefix_minted",
-			proven:    "1",
-			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["X-Amz-Date","X-Sampled"]}}`,
-			protected: "x-amz-date",
+			name:       "protected_x_amz_prefix_minted",
+			exactStage: true,
+			body:       `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["X-Amz-Date","X-Sampled"]}}`,
+			protected:  "x-amz-date",
 		},
 		{
-			name:      "protected_keploy_prefix_propagated",
-			proven:    "1",
-			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"keploy-test-id":"1","X-Tenant-Id":"A"}}}`,
-			protected: "keploy-test-id",
+			name:       "protected_keploy_prefix_propagated",
+			exactStage: true,
+			body:       `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"keploy-test-id":"1","X-Tenant-Id":"A"}}}`,
+			protected:  "keploy-test-id",
 		},
 		{
-			name:      "protected_grpc_prefix_minted",
-			proven:    "1",
-			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["grpc-status","X-Sampled"]}}`,
-			protected: "grpc-status",
+			name:       "protected_grpc_prefix_minted",
+			exactStage: true,
+			body:       `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["grpc-status","X-Sampled"]}}`,
+			protected:  "grpc-status",
 		},
 		{
-			name:      "protected_x_api_key_propagated",
-			proven:    "1",
-			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"X-Api-Key":"secret-k","X-Tenant-Id":"A"}}}`,
-			protected: "x-api-key",
+			name:       "protected_x_api_key_propagated",
+			exactStage: true,
+			body:       `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"X-Api-Key":"secret-k","X-Tenant-Id":"A"}}}`,
+			protected:  "x-api-key",
 		},
 		{
-			name:      "protected_x_auth_token_hop_minted",
-			proven:    "",
-			body:      `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentHopMintedHeaders":{"X-Auth-Token":"tok","X-Route-Chain":"edge-a"}}}`,
-			protected: "x-auth-token",
+			name:       "protected_x_auth_token_hop_minted",
+			exactStage: false,
+			body:       `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentHopMintedHeaders":{"X-Auth-Token":"tok","X-Route-Chain":"edge-a"}}}`,
+			protected:  "x-auth-token",
 		},
 		{
-			name:      "protected_x_hmac_sha256_minted",
-			proven:    "1",
-			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["X-Hmac-Sha256","X-Sampled"]}}`,
-			protected: "x-hmac-sha256",
+			name:       "protected_x_hmac_sha256_minted",
+			exactStage: true,
+			body:       `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["X-Hmac-Sha256","X-Sampled"]}}`,
+			protected:  "x-hmac-sha256",
 		},
 		{
-			name:      "protected_x_client_secret_minted",
-			proven:    "",
-			body:      `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentMintedAgentKeys":["X-Client-Secret","X-Sampled"]}}`,
-			protected: "x-client-secret",
+			name:       "protected_x_client_secret_minted",
+			exactStage: false,
+			body:       `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentMintedAgentKeys":["X-Client-Secret","X-Sampled"]}}`,
+			protected:  "x-client-secret",
 		},
 		{
-			name:      "protected_idempotency_key_propagated",
-			proven:    "1",
-			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"Idempotency-Key":"idem-1","X-Tenant-Id":"A"}}}`,
-			protected: "idempotency-key",
+			name:       "protected_idempotency_key_propagated",
+			exactStage: true,
+			body:       `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"Idempotency-Key":"idem-1","X-Tenant-Id":"A"}}}`,
+			protected:  "idempotency-key",
 		},
 		{
-			name:      "protected_www_authenticate_hop_minted",
-			proven:    "",
-			body:      `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentHopMintedHeaders":{"Www-Authenticate":"Basic","X-Route-Chain":"edge-a"}}}`,
-			protected: "www-authenticate",
+			name:       "protected_www_authenticate_hop_minted",
+			exactStage: false,
+			body:       `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentHopMintedHeaders":{"Www-Authenticate":"Basic","X-Route-Chain":"edge-a"}}}`,
+			protected:  "www-authenticate",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = tc.proven
 			mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
 			cfg := config.New()
@@ -389,7 +388,7 @@ func TestUpdateMockParamsDropsProtectedAbsentHeadersWithWarn(t *testing.T) {
 			}
 			core, logs := observer.New(zapcore.WarnLevel)
 			a := &Agent{logger: zap.New(core), svc: svc}
-			if tc.proven == "1" {
+			if tc.exactStage {
 				stageRec := httptest.NewRecorder()
 				a.UpdateMockParams(stageRec, httptest.NewRequest(http.MethodPost, "/agent/updatemockparams", strings.NewReader(`{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","beforeTime":"2026-10-01T11:00:00Z","exact":{"stage":true}}}`)))
 				if stageRec.Code != http.StatusOK {
@@ -426,9 +425,8 @@ func TestUpdateMockParamsDropsProtectedAbsentHeadersWithWarn(t *testing.T) {
 // active on MockManager (not 422ed and not dropped).
 func TestUpdateMockParamsAcceptsOlderReplayPropagatedKeyHeader(t *testing.T) {
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
-	proven := "1"
 	for _, hdr := range []string{"x-partition-id", "x-partition-key"} {
-		t.Run("proven="+proven+"/"+hdr, func(t *testing.T) {
+		t.Run(hdr, func(t *testing.T) {
 			mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
 			svc := agent.New(zap.NewNop(), noConnsHooks{}, &absentExactProxy{mm: mm}, nil, nil, config.New())
@@ -459,10 +457,8 @@ func TestUpdateMockParamsAcceptsOlderReplayPropagatedKeyHeader(t *testing.T) {
 			}
 			stage := `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z"}}`
 			open := `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:01:00Z","mockMapping":["m1"],"absentPropagatedHeaders":{"` + hdr + `":"p-7"}}}`
-			if proven == "1" {
-				stage = `{"filterParams":{"exact":{"stage":true}}}`
-				open = `{"filterParams":{"exact":{"test":"test-1","owned":["m1"]},"absentPropagatedHeaders":{"` + hdr + `":"p-7"}}}`
-			}
+			stage = `{"filterParams":{"exact":{"stage":true}}}`
+			open = `{"filterParams":{"exact":{"test":"test-1","owned":["m1"]},"absentPropagatedHeaders":{"` + hdr + `":"p-7"}}}`
 			if rr := post(stage); rr.Code != http.StatusOK {
 				t.Fatalf("stage status = %d, want 200 (body: %s)", rr.Code, rr.Body.String())
 			}

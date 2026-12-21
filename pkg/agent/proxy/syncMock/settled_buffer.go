@@ -26,7 +26,7 @@ import (
 //
 // The prefix is trusted only while the buffer still has the last of it where
 // the pass left it, the ring was not rebuilt (windowIndex.gen: a row that
-// writes the ring) and the proven switch, which says which mocks any test may
+// writes the ring) and exact serving, which says which mocks any test may
 // reuse, reads as it did. The passes that take mocks out of the buffer keep
 // it (keepSettledLocked); one that does not is caught by the first check,
 // since the mock it finds there then is another. AddMock adds after it.

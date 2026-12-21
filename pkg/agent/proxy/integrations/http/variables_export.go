@@ -10,7 +10,7 @@ import (
 )
 
 // The variable pass (variables.go) for another parser of HTTP mocks: the SQS
-// parser, whose recordings are HTTP mocks. Under the proven switch a mock that
+// parser, whose recordings are HTTP mocks. a mock that
 // declares variables (models.MockVariables) is served by the variable pass
 // alone, whichever parser reads it: a parser that compared it as recorded
 // missed every call whose variable took a new value (a false red), and served
@@ -76,7 +76,7 @@ type VariableResult struct {
 // PinLiveDestination is ctx with the call's destination read once, as the
 // HTTP decoder reads a request's (decodeHTTP): a read is a use of the
 // connection's container in the scope open now (containerkey), so a parser
-// pins it once per request, before it matches, under the proven switch;
+// pins it once per request, before it matches, ;
 // read again at each comparison, a test that began mid-match had this
 // connection counted in it, and a check compared its mocks against two
 // destinations. With the switch off ctx is returned as it is.
@@ -164,7 +164,7 @@ func (h *HTTP) variableMatch(ctx context.Context, scope VariableScope, call Vari
 }
 
 // StrictFits are the recordings of pool that are this very call under the
-// proven switch (S1), in pool's order, as the HTTP parser's strict pass reads
+// exact serving (S1), in pool's order, as the HTTP parser's strict pass reads
 // them (strictCompare): every request field outside the run's request noise
 // (NewRequestNoise), a SigV4 signature by its grammar (region, service and
 // signed headers compared; access key id, date and signature not). For

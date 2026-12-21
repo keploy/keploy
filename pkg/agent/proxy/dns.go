@@ -1045,7 +1045,7 @@ func (p *Proxy) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 
 	flagsSet := false
-	// The run's mock.real (proven switch only): a name entry's questions are
+	// The run's mock.real (exact serving only): a name entry's questions are
 	// answered live, and every answer is booked, so a connection to an
 	// address can be named by the one name keploy's DNS gave it.
 	rd := p.realList()

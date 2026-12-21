@@ -15,10 +15,8 @@ import (
 // trail is only ever the last proof's. An entry no move names keeps its
 // own.
 func TestMoveToWorkerWritesEachMovesTrail(t *testing.T) {
-	sw := "1"
 	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
-		t.Run("switch="+sw+"/"+format.FileExtension(), func(t *testing.T) {
-			_ = sw
+		t.Run(format.FileExtension(), func(t *testing.T) {
 			ctx := context.Background()
 			db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", format)
 			m := goldenMapping()

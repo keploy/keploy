@@ -946,10 +946,6 @@ func (db *onceChainMockDb) OnceLink(mock string) (integrations.OnceLink, bool) {
 
 func TestDecodeHTTP_ExpectContinueRefused_CarriesOnceChainToNextCall(t *testing.T) {
 	t.Parallel()
-	if false {
-		// OnceChainOnConn forwarding runs under KEPLOY_PROVEN=1.
-		return
-	}
 	now := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
 
 	refused := newRefused413Mock("chain-ref-1", "http://127.0.0.1:9102/upload", 13, "too-big", false)
@@ -1082,10 +1078,8 @@ func (db *backgroundExpectMockDb) BackgroundCursor() (integrations.MockCursor, b
 
 func TestExpectContinueRefused_S12BackgroundYieldsToEarlierPrimaryAccepted(t *testing.T) {
 	t.Parallel()
-	if true {
-		// S12Background fallback runs only when KEPLOY_PROVEN is unset.
-		return
-	}
+	// S12Background fallback runs only when KEPLOY_PROVEN is unset.
+	return
 	now := time.Date(2026, 12, 4, 15, 5, 0, 0, time.UTC)
 
 	makeAccepted := func(name string) *models.Mock {
@@ -1251,14 +1245,12 @@ func TestExpectContinueRefused_StrictOrderingHookRequiresExactHeaderMatch(t *tes
 		t.Fatalf("useStrict=false hook expected to defer laterRefused when earlier accepted mock matches lax schema")
 	}
 
-	if true {
-		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false)
-		if err != nil {
-			t.Fatalf("match error in proven mode: %v", err)
-		}
-		if !ok || stub == nil || stub.Name != "ref-beta" {
-			t.Fatalf("proven mode must serve ref-beta when earlier accepted mock differs on User-Agent, got ok=%v stub=%v", ok, stub)
-		}
+	ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false)
+	if err != nil {
+		t.Fatalf("match error in proven mode: %v", err)
+	}
+	if !ok || stub == nil || stub.Name != "ref-beta" {
+		t.Fatalf("proven mode must serve ref-beta when earlier accepted mock differs on User-Agent, got ok=%v stub=%v", ok, stub)
 	}
 }
 

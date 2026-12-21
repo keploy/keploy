@@ -19,7 +19,7 @@ import (
 )
 
 // TestClock is an optional extension of AgentHooks, for a build that freezes
-// the clock of the run's processes. Under the proven switch, a replay moves
+// the clock of the run's processes. a replay moves
 // that clock to each test's recorded begin while the test is open, and back
 // to the run's start time when it ends (design v14 §3.4): a test sees the
 // instant its recording saw, whatever ran before it. The start time is the
@@ -74,13 +74,13 @@ func TimeFile() string {
 	return ""
 }
 
-// ErrNoTestClock is SetTestBegins' refusal under the proven switch when the
+// ErrNoTestClock is SetTestBegins' refusal when the
 // build freezes the run's clock (TimeFiler) but cannot move it per test
 // (TestClock): its tests would all run at the start time, not at their
 // recorded begins, with no word.
 var ErrNoTestClock = errors.New("this keploy agent freezes the run's clock but cannot move it to each test's recorded begin")
 
-// ErrNoRealTestClock is SetTestBegins' refusal under the proven switch when
+// ErrNoRealTestClock is SetTestBegins' refusal when
 // the build freezes the run's clock but cannot put it on real time for a test
 // whose recording lists a mock.real destination (RealTestClock): the test
 // would run at its recorded begin against a dependency that answers at real
@@ -167,7 +167,7 @@ func anyReal(real map[string][]string) bool {
 	return false
 }
 
-// testClock is the build's TestClock when the proven switch is on and its
+// testClock is the build's TestClock in exact serving and its
 // BeginTestClock moves the run's clock in this run (TestClockMover). A build
 // whose BeginTestClock moves nothing here holds no test on the clock: a
 // replay takes more than one test worker (clockWorkersRefusal), and no test

@@ -43,14 +43,12 @@ func TestARefusedBeginCrossesTheWindowsWire(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(a.HandleScopeWindows))
 	t.Cleanup(srv.Close)
 	client := agenthttp.New(zap.NewNop(), nil, &config.Config{Agent: config.Agent{AgentURI: srv.URL}})
-	on := "1"
-	_ = on
 	got, err := client.GetScopeWindows(context.Background())
 	if err != nil {
-		t.Fatalf("switch %q: %v", on, err)
+		t.Fatalf("switch %q: %v", "1", err)
 	}
 	if len(got) != 1 || got[0].Name != "t1" || got[0].PID != 4242 || got[0].BeginRefused != refusedWhy {
-		t.Fatalf("switch %q: the CLI read %+v, want t1 (pid 4242) refused at its begin, saying why", on, got)
+		t.Fatalf("switch %q: the CLI read %+v, want t1 (pid 4242) refused at its begin, saying why", "1", got)
 	}
 }
 

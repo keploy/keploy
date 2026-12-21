@@ -73,9 +73,8 @@ func allFileDocs(t *testing.T, format yaml.Format, content string) map[string]st
 // KEPLOY_PROVEN="" (default) and KEPLOY_PROVEN="1", for both YAML and NDJSON,
 // while re-encoding only the documents that received learned noise.
 func TestPersistMockNoise_CopiesUnchangedVerbatimInAllModes(t *testing.T) {
-	proven := "1"
 	for _, e := range learnedFileEdits("mock-1") {
-		name := fmt.Sprintf("proven=%q/%s", proven, e.format)
+		name := fmt.Sprintf("proven=%q/%s", "1", e.format)
 		t.Run(name, func(t *testing.T) {
 			ys := NewWithFormat(zap.NewNop(), t.TempDir(), "mocks", e.format)
 			set := "test-set-0"
@@ -126,7 +125,7 @@ func TestPersistMockNoise_CopiesUnchangedVerbatimInAllModes(t *testing.T) {
 				}
 				if docsAfter[keepName] != docsBefore[keepName] {
 					t.Fatalf("%s changed on rewrite (proven=%q):\ngot:\n%s\nwant:\n%s",
-						keepName, proven, docsAfter[keepName], docsBefore[keepName])
+						keepName, "1", docsAfter[keepName], docsBefore[keepName])
 				}
 			}
 			gotMocks := learnedReadBack(t, ys, set)

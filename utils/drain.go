@@ -405,7 +405,7 @@ func BeginDaemonStop() (end func()) {
 var appStops atomic.Int64
 
 // BeginAppStop is BeginAgentStop for keploy's stop of the application it
-// started, at a test set's end or a recording's end, under the proven switch
+// started, at a test set's end or a recording's end,
 // (InterruptProcessTreeStop, a docker run app's stop by events): it ends on
 // its own, at the app's exit, at a kill once it makes no progress on its way
 // out, or at the press of Ctrl+C it offers. A drain that gave up first let

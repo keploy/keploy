@@ -44,7 +44,6 @@ func TestATestMintedIDIsNeverAnsweredAsTheCallsOwn(t *testing.T) {
 		}, updateUnFilteredReturn: true}
 	}
 	t.Run("on", func(t *testing.T) {
-		setProven(t, true)
 		h := newHTTP()
 		db := recordings(t, h)
 		for _, raw := range []string{createOrder(newPen, "pen"), createOrder(newBook, "book"), getOrder(newBook)} {

@@ -64,11 +64,8 @@ func TestRecordViaSupervisor_AResponseTheAppStoppedReadingIsRecordedAsFarAsItRea
 		{name: "the server closes after the app's FIN, without the last chunk", beforeClose: head + data, stopped: true},
 		{name: "the app closes before the head came whole", beforeClose: head[:20], leftOut: true},
 	} {
-		proven := true
 		name := row.name
-		if proven {
-			name += ", KEPLOY_PROVEN on"
-		}
+		name += ", KEPLOY_PROVEN on"
 		t.Run(name, func(t *testing.T) {
 			v := ""
 			if proven {

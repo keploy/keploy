@@ -1068,9 +1068,8 @@ func TestHTTPRecordLearnMovedUnderClaimRealStore(t *testing.T) {
 		{"worker-vars", false, true, true, true, true},
 		{"cands+worker-vars", true, true, true, true, true},
 	}
-	proven := "1"
 	for _, vr := range variants {
-		t.Run("proven="+proven+"/"+vr.name, func(t *testing.T) {
+		t.Run(vr.name, func(t *testing.T) {
 			run := func(fast bool) ([]string, []string, []models.MockState) {
 				t1done := makeMovedClaimMock("t1-done", ms(1), "GET", "/item/0", models.LifetimePerTest)
 				t1get := makeMovedClaimMock("t1-get", ms(2), "GET", "/item/1", models.LifetimePerTest)
@@ -1192,7 +1191,7 @@ func TestHTTPRecordLearnMovedUnderClaimRealStore(t *testing.T) {
 					t.Errorf("call %d (%s) miss report differs:\nfast: %s\nref:  %s", i, fa[i], fr[i], rr[i])
 				}
 			}
-			if proven == "1" && movedReports == 0 {
+			if movedReports == 0 {
 				t.Fatalf("expected non-empty moved-miss report, got %v", fr)
 			}
 			if !reflect.DeepEqual(fs, rs) {
@@ -1210,10 +1209,9 @@ func TestHTTPRecordLearnMovedUnderClaimRealStore(t *testing.T) {
 func TestHTTPRecordLearnMovedUnderClaimPoolView(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0)
 	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
-	proven := "1"
 	for _, learnPool := range []bool{true, false} {
 		for _, consumed := range []bool{false, true} {
-			name := fmt.Sprintf("proven=%s/learnPool=%v/consumedFirst=%v", proven, learnPool, consumed)
+			name := fmt.Sprintf("proven=%s/learnPool=%v/consumedFirst=%v", "1", learnPool, consumed)
 			t.Run(name, func(t *testing.T) {
 				run := func(fast bool) ([]string, []string, []models.MockState) {
 					t1get := makeMovedClaimMock("t1-get", ms(2), "GET", "/item/1", models.LifetimePerTest)
@@ -1309,7 +1307,7 @@ func TestHTTPRecordLearnMovedUnderClaimPoolView(t *testing.T) {
 						t.Errorf("call %d (%s) miss report differs:\nfast: %s\nref:  %s", i, fa[i], fr[i], rr[i])
 					}
 				}
-				if proven == "1" && movedReports == 0 {
+				if movedReports == 0 {
 					t.Fatalf("expected non-empty moved-miss report, got %v", fr)
 				}
 				if !reflect.DeepEqual(fs, rs) {

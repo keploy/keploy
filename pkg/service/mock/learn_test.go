@@ -413,11 +413,6 @@ func TestTheReplaysEndSettlesTheAgentBeforeItReadsTheOutcome(t *testing.T) {
 		{true, errors.New("agent gone"), []string{"AfterTestRun s"}},
 	} {
 		t.Run(fmt.Sprintf("proven=%v err=%v", c.proven, c.err), func(t *testing.T) {
-			sw := ""
-			if c.proven {
-				sw = "1"
-			}
-			_ = sw
 			var calls []string
 			cfg := &config.Config{}
 			cfg.Mock.Name = "s"
@@ -467,7 +462,7 @@ func TestMockReplayHandsTheAgentTheTestsItLearnsOnto(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if c.sw {
-				provenOn(t)
+				judgeReplaysForTest(t)
 			}
 			instr := &outgoingInstr{runnerInstr: newRunnerInstr(t)}
 			repo := t.TempDir()

@@ -11,7 +11,7 @@ import (
 )
 
 // A test set's mappings derived from its recorded test windows: what a
-// recording made without --sync maps each test to under the proven switch
+// recording made without --sync maps each test to
 // (design v14 row S3), and what each test owns in a replay under the switch
 // of a set with no mappings.yaml, which the replay never writes.
 
@@ -69,7 +69,7 @@ type WindowedMock struct {
 	// Clock names the clock At is on: the mock's Origin.Clock, "" for an
 	// untrusted stamp. WriteKind is its write kind, by its
 	// parser's registration (WriteKindOf): "" for no by-kind write. Both come
-	// with the mock's origin, which only a record under the proven switch
+	// with the mock's origin, which only a record
 	// writes: a mock without one has neither, and its parser is not asked.
 	// Only the switch acts on either.
 	Clock     string

@@ -20,7 +20,7 @@ import (
 // stays its owner's (integrations.ClaimPairing: a claim, no consumption),
 // for judging to move it to the set's background. The store offers such
 // recordings (integrations.PairingCandidates) only in a session that pairs:
-// record's full round (OutgoingOptions.Learn), under the proven switch, for a
+// record's full round (OutgoingOptions.Learn), for a
 // set served by the background rules. Anywhere else nothing pairs.
 //
 //   - Exactly only: the strict comparison exact serving answers by

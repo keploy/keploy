@@ -1389,7 +1389,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				noteFaultRecorded(logger, mock)
 			}
 			if mock != nil {
-				// Recorded, not passed through: under the proven switch the
+				// Recorded, not passed through: the
 				// connection's local destination is listed mocked
 				// (integrations.CallServed).
 				integrations.CallServed(ctx)
@@ -3260,7 +3260,7 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 			meta["passthrough"] = string(models.PassThroughRecordOne)
 		}
 	}
-	// A CORS preflight the server allowed, under the proven switch, is a
+	// A CORS preflight the server allowed, is a
 	// phase of the call it guards (corsPreflightPhase): protocol-phase, served
 	// to any test as often as asked, owned by none.
 	preflight := corsPreflightPhase(req, respParsed.StatusCode)
@@ -3342,7 +3342,7 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 			LifetimeDerived: true,
 		},
 	}
-	// Under the proven switch, the clock the request's stamp is on
+	// the clock the request's stamp is on
 	// (FinalHTTP.ReqClock), as keploy/integrations' Mongo v2 recorder names
 	// its own: so a set that holds recordings of two record runs (a partial
 	// record keeps the tests it did not record anew) orders this call only

@@ -3,7 +3,6 @@ package proxy
 import (
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
 	"sort"
 	"testing"
@@ -257,8 +256,7 @@ func TestUnderTheSwitchAMissBeforeTheSetsFirstTestIsTheSets(t *testing.T) {
 // Mock (a test's window, a re-stage within the set) cuts nothing: what was
 // missed between two tests is the next test's.
 func TestAMissBeforeASetsMocksAreStagedIsNotTheSets(t *testing.T) {
-	proven := "1"
-	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) { missBeforeASetsMocksAreStagedIsNotTheSets(t, proven) })
+	missBeforeASetsMocksAreStagedIsNotTheSets(t, "1")
 }
 
 // missBeforeASetsMocksAreStagedIsNotTheSets is
@@ -460,47 +458,44 @@ func kindedMiss(summary, kind string) models.ParserError {
 // marked Late, named under the test its mark names (MadeIn). With the switch
 // off every miss is carried unmarked.
 func TestUnderTheSwitchAMissBetweenTwoTestsIsTheSets(t *testing.T) {
-	on := true
-	t.Run(fmt.Sprintf("switch=%v", on), func(t *testing.T) {
-		p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 16)}
+	p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 16)}
 
-		p.BeginTestErrorCapture()
-		if got, _ := p.GetMockErrors(context.Background()); len(got) != 0 {
-			t.Fatalf("the first test read %+v; want nothing", got)
-		}
-		p.pendingMockErrors.addBounded(kindedMiss("delete on sessions", models.MissOutsideTest), maxPendingMockErrors)
-		p.pendingMockErrors.addBounded(kindedMiss("find on carts", models.MissInTest), maxPendingMockErrors)
-		p.pendingMockErrors.addBounded(markedMiss("count on carts", models.MissExtraCall, "t1"), maxPendingMockErrors)
-		p.ContinueTestErrorCapture()
-		p.errChannel <- kindedMiss("POST /t2", models.MissInTest)
+	p.BeginTestErrorCapture()
+	if got, _ := p.GetMockErrors(context.Background()); len(got) != 0 {
+		t.Fatalf("the first test read %+v; want nothing", got)
+	}
+	p.pendingMockErrors.addBounded(kindedMiss("delete on sessions", models.MissOutsideTest), maxPendingMockErrors)
+	p.pendingMockErrors.addBounded(kindedMiss("find on carts", models.MissInTest), maxPendingMockErrors)
+	p.pendingMockErrors.addBounded(markedMiss("count on carts", models.MissExtraCall, "t1"), maxPendingMockErrors)
+	p.ContinueTestErrorCapture()
+	p.errChannel <- kindedMiss("POST /t2", models.MissInTest)
 
-		got, err := p.GetMockErrors(context.Background())
-		if err != nil {
-			t.Fatalf("GetMockErrors: %v", err)
-		}
-		read := map[string]models.UnmatchedCall{}
-		for _, c := range got {
-			read[c.ActualSummary] = c
-		}
-		if len(got) != 4 || len(read) != 4 {
-			t.Fatalf("the second test read %+v; want the three carried misses and its own", got)
-		}
-		if c := read["delete on sessions"]; c.Between != on || c.Kind != models.MissOutsideTest || c.BeforeSet {
-			t.Errorf("the miss made between the tests reads %+v; want Between=%v, %s, not BeforeSet", c, on, models.MissOutsideTest)
-		}
-		if c := read["delete on sessions"]; c.Late {
-			t.Errorf("the miss made between the tests reads %+v; want it not Late", c)
-		}
-		if c := read["find on carts"]; c.Between || c.Late != on || c.MadeIn != "" {
-			t.Errorf("the previous test's late miss reads %+v; want Late=%v, no mark to name its test, not Between", c, on)
-		}
-		if c := read["count on carts"]; c.Between || c.Late != on || (on && c.MadeIn != "t1") {
-			t.Errorf("the previous test's late extra call reads %+v; want Late=%v, made in t1, not Between", c, on)
-		}
-		if c := read["POST /t2"]; c.Between || c.Late {
-			t.Errorf("the test's own miss reads %+v; want it unmarked", c)
-		}
-	})
+	got, err := p.GetMockErrors(context.Background())
+	if err != nil {
+		t.Fatalf("GetMockErrors: %v", err)
+	}
+	read := map[string]models.UnmatchedCall{}
+	for _, c := range got {
+		read[c.ActualSummary] = c
+	}
+	if len(got) != 4 || len(read) != 4 {
+		t.Fatalf("the second test read %+v; want the three carried misses and its own", got)
+	}
+	if c := read["delete on sessions"]; c.Between != true || c.Kind != models.MissOutsideTest || c.BeforeSet {
+		t.Errorf("the miss made between the tests reads %+v; want Between=%v, %s, not BeforeSet", c, true, models.MissOutsideTest)
+	}
+	if c := read["delete on sessions"]; c.Late {
+		t.Errorf("the miss made between the tests reads %+v; want it not Late", c)
+	}
+	if c := read["find on carts"]; c.Between || c.Late != true || c.MadeIn != "" {
+		t.Errorf("the previous test's late miss reads %+v; want Late=%v, no mark to name its test, not Between", c, true)
+	}
+	if c := read["count on carts"]; c.Between || c.Late != true || (true && c.MadeIn != "t1") {
+		t.Errorf("the previous test's late extra call reads %+v; want Late=%v, made in t1, not Between", c, true)
+	}
+	if c := read["POST /t2"]; c.Between || c.Late {
+		t.Errorf("the test's own miss reads %+v; want it unmarked", c)
+	}
 }
 
 // markedMiss is a miss its parser marked in test (models.MockMismatchReport

@@ -15,7 +15,7 @@ import (
 )
 
 // The calls of an earlier test set that no mock answered, which keploy
-// decided only after that set had ended (under the proven switch). keploy
+// decided only after that set had ended (). keploy
 // test serves each test case by name, so the agent knows the test a call was
 // made in however late it decides the call. When that is after the set's end
 // was read, no read of the set can take it any more: the agent keeps it for

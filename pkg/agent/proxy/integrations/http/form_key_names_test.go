@@ -64,7 +64,6 @@ func TestOfSeveralFormRecordingsTheCallsOwnOutsideAKeyInCapitalsIsServed(t *test
 		{name: "proven switch", opts: models.OutgoingOptions{NoiseConfig: noise}, proven: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setProven(t, tc.proven)
 			h := newHTTP()
 			got := serveReportedWith(t, h, formRecordings(t, h, "q=ada&userId=1", "q=bob&userId=2"), tc.opts, formSearchCall("q=ada&userId=3"))
 			if got.status != 200 || got.body != `{"hit":1}` || len(got.answers()) != 0 {

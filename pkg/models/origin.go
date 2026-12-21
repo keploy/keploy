@@ -2,7 +2,7 @@ package models
 
 import "strconv"
 
-// Origin is where a recorded test or call came from, under the proven switch;
+// Origin is where a recorded test or call came from, ;
 // nil when recorded without it, and then nothing is
 // written.
 //

@@ -81,14 +81,13 @@ func TestMatch_ProvenSwitchComparesANonJSONBody(t *testing.T) {
 // A body the test case's noise excludes whole is not compared, whatever its
 // kind: the user's own exclusion.
 func TestMatch_ANoisedBodyStaysExcludedWhateverItsKind(t *testing.T) {
-	proven := "1"
 	exp := resp(`{"n":7}`, "application/json")
 	exp.Header["Content-Length"] = ""
 	act := resp(noMock, "application/json")
 	act.Header["Content-Length"] = ""
 	tc := &models.TestCase{Name: "noised", HTTPResp: exp, Noise: map[string][]string{"body": {}}}
 	if ok, res := Match(tc, &act, nil, true, false, zap.NewNop(), false); !ok {
-		t.Fatalf("proven=%q: a body the test case noised whole was compared: %+v", proven, res.BodyResult)
+		t.Fatalf("proven=%q: a body the test case noised whole was compared: %+v", "1", res.BodyResult)
 	}
 }
 
@@ -122,9 +121,8 @@ func TestMatch_ATextBodyThatChangedFailsOnlyUnderTheSwitch(t *testing.T) {
 		t.Fatal("KEPLOY_PROVEN=1: the Content-Length of a text body that changed was excused")
 	}
 
-	proven := "1"
 	noised := &models.TestCase{Name: "noised", HTTPResp: exp, Noise: map[string][]string{"body": {}}}
 	if ok, res := match(noised); !ok {
-		t.Fatalf("proven=%q: a body the test case noised whole did not excuse its Content-Length: %+v", proven, res.HeadersResult)
+		t.Fatalf("proven=%q: a body the test case noised whole did not excuse its Content-Length: %+v", "1", res.HeadersResult)
 	}
 }

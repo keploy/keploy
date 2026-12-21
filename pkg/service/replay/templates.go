@@ -708,7 +708,7 @@ func (r *Replayer) failSetUnrun(ctx context.Context, testRunID, testSetID string
 }
 
 // requestVariables are the template variables tc's request sends, for the agent
-// to bind as tc begins (proven switch): a dependency call that the learn step
+// to bind as tc begins (exact serving): a dependency call that the learn step
 // declared to use one is then asserted to send this run's value. None for a
 // set without templates, a test case that is not HTTP, or with the switch off.
 func requestVariables(run *templates.Run, tc *models.TestCase) []models.VariableBinding {
@@ -723,7 +723,7 @@ func requestVariables(run *templates.Run, tc *models.TestCase) []models.Variable
 }
 
 // testOpening is what the mock filter that opens a test case carries for it
-// (proven switch): the values its request gives (requestVariables), absent
+// (exact serving): the values its request gives (requestVariables), absent
 // agent-header excusal rules (both modes), and, in record's full round, its
 // request itself (testRequestOf), which the agent's learn step reads.
 type testOpening struct {
@@ -738,7 +738,7 @@ type testOpening struct {
 	absentReasons            map[string]AbsentHeaderReason
 }
 
-// openingOf is tc's opening for testSetID. Under the proven switch (outside
+// openingOf is tc's opening for testSetID. (outside
 // record's learning round, so declared bindings are never learned onto disk)
 // it carries template request bindings plus any declared bindings from an
 // OpeningVariablesProvider hook, deduplicated by name so template bindings
@@ -1005,7 +1005,7 @@ type variableReader interface {
 }
 
 // testVariables reads back the test variables the agent bound while tc ran
-// (proven switch, with an agent), and checks each value tc's response captured
+// (exact serving, with an agent), and checks each value tc's response captured
 // against them: a capture of a key a dependency call bound must have taken
 // the value the app sent that dependency (the app answered the id it stored,
 // not another), a failure of the test case logged with its next step.

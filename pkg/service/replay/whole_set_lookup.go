@@ -326,9 +326,9 @@ func (idx *wholeSetMockIndex) extraRepeatedPollHint(c models.UnmatchedCall) stri
 }
 
 // repeatedPollNextStep formats redaction-safe guidance pointing to the
-// Recordings page 'Mark as worker mock' action and (when KEPLOY_PROVEN is off)
+// Recordings page 'Mark as worker mock' action (in exact serving,
 // a literal pathPrefix under sessionCalls in keploy.yaml (query stripped, root
-// "/" guarded). Under KEPLOY_PROVEN=1, sessionCalls never serves a per-test
+// "/" guarded). sessionCalls never serves a per-test
 // recording to another call or test, so only the worker-mock mark and
 // re-recording guidance are printed.
 func repeatedPollNextStep(c models.UnmatchedCall) string {

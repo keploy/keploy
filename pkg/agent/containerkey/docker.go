@@ -1752,7 +1752,7 @@ var contextEndpoint = func() string {
 }
 
 // AgentArgs is what the native launcher appends to its agent's argv under the
-// proven switch: the Docker endpoint the tests' containers run on, so the
+// exact serving: the Docker endpoint the tests' containers run on, so the
 // agent reads the same daemon. That is DOCKER_HOST when set, else the docker
 // CLI's current context (Docker Desktop for Linux, rootless, colima: none of
 // them at the default socket). Without the switch, nothing, so the argv is

@@ -24,10 +24,8 @@ import (
 // later rewrite of mappings.yaml keeps them, and the set's rules digest
 // (SetRules) with them.
 func TestMoveToWorkerWritesRuleAndSeries(t *testing.T) {
-	sw := "1"
 	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
-		t.Run("switch="+sw+"/"+format.FileExtension(), func(t *testing.T) {
-			_ = sw
+		t.Run(format.FileExtension(), func(t *testing.T) {
 			ctx := context.Background()
 			db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", format)
 			m := goldenMapping()

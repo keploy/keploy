@@ -81,10 +81,10 @@ type NetworkTrafficDoc struct {
 
 	// Real, on a test case, is the mock.real destinations its request used in
 	// its recording (models.TestCase.Real); written and read only under the
-	// proven switch.
+	// exact serving.
 	Real []string `json:"real,omitempty" yaml:"real,omitempty"`
 
-	// Origin is, under the proven switch, where the recorded call or test
+	// Origin is, where the recorded call or test
 	// came from (models.Mock.Origin, models.TestCase.Origin): the clock its
 	// opening stamp is on and, on a mock, the process that made it. Read and
 	// written whatever the switch, so a rewrite keeps it (models.Origin); nil,

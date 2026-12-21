@@ -106,7 +106,6 @@ func ownRandomRecording(r *rand.Rand, i int) *models.Mock {
 func TestAKeyedOwnRecordingCheckAnswersAsTheWholeRead(t *testing.T) {
 	r := rand.New(rand.NewSource(7))
 	hits := map[bool]int{}
-	proven := true
 	for round := 0; round < 300; round++ {
 		d := &ownKeysDb{mockMemDb: &mockMemDb{}, spent: map[*models.Mock]bool{}}
 		others := map[*models.Mock]bool{}
@@ -135,10 +134,10 @@ func TestAKeyedOwnRecordingCheckAnswersAsTheWholeRead(t *testing.T) {
 			d.wholeReads = 0
 			got := ownRecordingUnder(db, keys)
 			if got != want {
-				t.Fatalf("proven %v, round %d, call %d (keys %q): the keyed check says %v, the whole read %v", proven, round, call, keys, got, want)
+				t.Fatalf("proven %v, round %d, call %d (keys %q): the keyed check says %v, the whole read %v", true, round, call, keys, got, want)
 			}
 			if d.wholeReads != 0 {
-				t.Fatalf("proven %v, round %d, call %d: the keyed check read the per-test tier whole %d times", proven, round, call, d.wholeReads)
+				t.Fatalf("proven %v, round %d, call %d: the keyed check read the per-test tier whole %d times", true, round, call, d.wholeReads)
 			}
 			hits[want]++
 		}
@@ -162,9 +161,8 @@ func TestTheOwnKeyIndexFilesARecordingAsTheSwitchInForceReadsIt(t *testing.T) {
 	if keys := ownKeyIndexes[0].Keys(m); slices.Contains(keys, learned) || !slices.Contains(keys, exact) {
 		t.Fatalf("switch off: filed under %q, want the exact key %q and not the learned %q", keys, exact, learned)
 	}
-	proven := true
-	if got, want := recordedRequestKeys(m), ownKeyIndexes[map[bool]int{false: 0, true: 1}[proven]].Keys(m); !slices.Equal(got, want) {
-		t.Fatalf("proven %v: the recording's keys %q, its index's %q", proven, got, want)
+	if got, want := recordedRequestKeys(m), ownKeyIndexes[map[bool]int{false: 0, true: 1}[true]].Keys(m); !slices.Equal(got, want) {
+		t.Fatalf("proven %v: the recording's keys %q, its index's %q", true, got, want)
 	}
 	other := httpMock("mongo", "GET", "/v1/u")
 	other.Kind = models.Mongo

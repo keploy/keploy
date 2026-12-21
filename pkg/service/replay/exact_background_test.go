@@ -85,7 +85,6 @@ func TestUnderTheSwitchOnlyAMarkedAndEnabledSetDropsTheWorkerScopesEnd(t *testin
 		{"enabled, an unknown mark only", []string{"s13-something"}, new(true), "", models.TestSetStatusFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, true)
 			fastWorkerWait(t)
 			enableS12(t, tc.enabled)
 			h := newPartialRunHarness(t, 1, 0)
@@ -150,7 +149,6 @@ func TestUnderTheSwitchAnUnmarkedSetSaysOnceItsCallsAreMatchedExactlyAndItsVaryi
 		{"marked, none registered", true, []string{models.RecordedWithS12Routing}, nil, 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, tc.on)
 			fastWorkerWait(t)
 			enableS12(t, tc.enabled)
 			h := newPartialRunHarness(t, 1, 0)
@@ -203,7 +201,6 @@ func TestUnderTheSwitchAnUnmarkedSetSaysOnceItsCallsAreMatchedExactlyAndItsVaryi
 // and a boot call never made fails the set, though the set is marked and background
 // serving enabled.
 func TestUnderTheSwitchAnAgentThatServesTodaysRulesKeepsTheWorkerScopesEnd(t *testing.T) {
-	setSwitch(t, true)
 	fastWorkerWait(t)
 	enableS12(t, new(true))
 	h := newPartialRunHarness(t, 1, 0)
@@ -254,7 +251,6 @@ func TestUnderTheSwitchADriftMoveGoesBackToAnOwnerThatRuns(t *testing.T) {
 		{"an owner the set no longer has", gone, false, false, new(true), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, true)
 			fastWorkerWait(t)
 			enableS12(t, tc.enabled)
 			h := newPartialRunHarness(t, 2, 0)
@@ -319,7 +315,6 @@ func TestUnderTheSwitchADriftMoveGoesBackToAnOwnerThatRuns(t *testing.T) {
 // worker scope holds is not read, so nothing is given back, and the set stays
 // owned by its windows.
 func TestUnderTheSwitchAWindowOwnedSetGivesNoMoveBack(t *testing.T) {
-	setSwitch(t, true)
 	fastWorkerWait(t)
 	h := newPartialRunHarness(t, 1, 0)
 	pinWindows(h)

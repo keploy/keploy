@@ -27,7 +27,7 @@ func markUnmatchedCallsUnread(result *models.TestResult) {
 
 // testsWithUnreadMisses names the tests of a set whose unmatched calls could
 // not all be read (FailureInfo.UnmatchedCallsUnread) and whose read returned
-// none, in result order. Under the proven switch a miss fails its test, so
+// none, in result order. a miss fails its test, so
 // such a test has no verdict and neither has its set: RunTestSet reports the
 // set INTERNAL_ERR, which is neither PASSED nor FAILED, and nothing reading
 // the report can take it for either. A read that returned a miss before it
@@ -161,7 +161,7 @@ func (r *Replayer) forgetNotJudged(testSetID string) {
 }
 
 // testsWithNoVerdict names the tests of results that have no verdict
-// (TestResult.VerdictUnknown), in result order. With the proven switch off
+// (TestResult.VerdictUnknown), in result order. in older recordings
 // the only one is a wrong answer demoted to OBSOLETE for a stale mapping
 // (FailureInfo.MappingStale): every other reason is set under the switch.
 func testsWithNoVerdict(results []models.TestResult) []string {
@@ -202,7 +202,7 @@ func (r *Replayer) forgetNoVerdicts() {
 // testsWithUnreadCapture names the tests of a set whose capture could not be
 // told (FailureInfo.CaptureUnread: keploy could not read its agent's capture-
 // loss counts as the test ended, or at its set's mark), in result order. Under
-// the proven switch such a test has no verdict and neither has its set. With
+// exact serving such a test has no verdict and neither has its set. With
 // the switch off it is always nil.
 func testsWithUnreadCapture(results []models.TestResult) []string {
 	var out []string
@@ -221,7 +221,7 @@ func unreadCaptureReason(tests []string) string {
 		len(tests), strings.Join(tests, ", "))
 }
 
-// testsWithStreamsHeldOpen names, under the proven switch, the tests of a set
+// testsWithStreamsHeldOpen names, the tests of a set
 // whose app kept its stream open on keepalives, past the recording or short
 // of it (FailureInfo.StreamHeldOpen, row W1), and that did not fail on what
 // came: they have no verdict, and the set is not judged. One whose frames
@@ -449,7 +449,7 @@ func (r *Replayer) startFailedRow(run *templates.Run, sent, view *models.TestCas
 	return nil, false
 }
 
-// testsWithStalledAnswers names, under the proven switch, the tests of a set
+// testsWithStalledAnswers names, the tests of a set
 // whose exchange ended with nothing of their answer to compare
 // (FailureInfo.AnswerStalled): they have no verdict, and the set is not
 // judged.
@@ -502,7 +502,7 @@ func stalledAnswersReason(tests []string) string {
 // by keploy's stall bound.
 const stalledAnswersRemedy = "find why the app does not answer, or does not read the request; if it takes longer than that by design, give the tests a bound of your own with --api-timeout"
 
-// testsKeployCannotCapture names, under the proven switch, the tests of a set
+// testsKeployCannotCapture names, the tests of a set
 // during or after which the application called what keploy cannot capture at
 // all (FailureInfo.CannotCapture, decision 20: a Unix socket), or during which
 // a client abandoned its TLS handshake without a word, and says what: they

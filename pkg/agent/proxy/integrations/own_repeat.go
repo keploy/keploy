@@ -7,7 +7,7 @@ import (
 )
 
 // ONE CALL MORE THAN THE OPEN TEST RECORDED, AND THE BACKGROUND (under the
-// proven switch: a set served by the background rules, S12Background, or any
+// exact serving: a set served by the background rules, S12Background, or any
 // view that shows a test the worker scope the run reached,
 // SequenceView.Worker).
 //
@@ -95,7 +95,7 @@ func InBackground(db MockMemDb, name string) bool {
 	return ok && b.InBackground(name)
 }
 
-// StartupOwner is an optional MockMemDb capability under the proven switch:
+// StartupOwner is an optional MockMemDb capability :
 // whether a recording, by name, is one of the set's plain startup:
 // recordings (models.BackgroundRecording.Startup) that call, read in a
 // test's window, is that test's own call of: made outside every test, so a

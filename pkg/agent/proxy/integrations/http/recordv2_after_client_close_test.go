@@ -233,12 +233,11 @@ func TestRecordV2_ThroughTheRelayAResponseTheClientClosedPartwayIsRecordedAsFarA
 		// relay never says the stream ended where the client stopped: the
 		// client's end came first, and the same rows hold.
 		for _, silent := range []bool{false, true} {
-			proven := "1"
 			after := "the rest after the FIN"
 			if silent {
 				after = "the server silent after the FIN"
 			}
-			t.Run(row.name+"/"+after+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Run(row.name+"/"+after, func(t *testing.T) {
 				c := newRelayedConn(t)
 				c.startRelay(t)
 				if !row.behind {

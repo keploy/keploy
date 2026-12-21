@@ -11,7 +11,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-// ONE READ OF EXACT SERVING'S ROUND (the proven switch, record's full round).
+// ONE READ OF EXACT SERVING'S ROUND (exact serving, record's full round).
 //
 // A learn step decides a call from what is open, owned, consumed, claimed and
 // spent. Read from several of the store's accessors and the learn tracker one

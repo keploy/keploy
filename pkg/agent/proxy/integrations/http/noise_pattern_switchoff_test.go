@@ -66,13 +66,11 @@ func TestAFormKeyIsHeldToTheEntryThatNamesItWithTheSwitchOnAndOff(t *testing.T) 
 					t.Errorf("mock serving's body check allowed %v (drift %v); want %v", allowed, drift, c.served)
 				}
 			})
-			t.Run("switch on", func(t *testing.T) {
-				m := recorded("m", "/x", form, c.rec)
-				m.Noise = c.noise
-				if got, diag := strictMatch(t, sent("/x", form, c.live), nil, c.user, nil, m); (got != nil) != c.served {
-					t.Errorf("served %v (differs %v); want %v", got != nil, differs(diag), c.served)
-				}
-			})
+			m := recorded("m", "/x", form, c.rec)
+			m.Noise = c.noise
+			if got, diag := strictMatch(t, sent("/x", form, c.live), nil, c.user, nil, m); (got != nil) != c.served {
+				t.Errorf("served %v (differs %v); want %v", got != nil, differs(diag), c.served)
+			}
 		})
 	}
 }
@@ -218,12 +216,10 @@ func holdsGuardedFormKey(t *testing.T, entry, pat, rec, live string, served, nam
 			t.Errorf("reasons %v, diff %q; want %v and body.%s named", r.FieldReasons, r.Diff, want, entry)
 		}
 	})
-	t.Run("switch on", func(t *testing.T) {
-		m := recorded("m", "/x", form, rec)
-		if got, diag := strictMatch(t, sent("/x", form, live), nil, user, nil, m); (got != nil) != served {
-			t.Errorf("served %v (differs %v); want %v", got != nil, differs(diag), served)
-		}
-	})
+	m := recorded("m", "/x", form, rec)
+	if got, diag := strictMatch(t, sent("/x", form, live), nil, user, nil, m); (got != nil) != served {
+		t.Errorf("served %v (differs %v); want %v", got != nil, differs(diag), served)
+	}
 }
 
 // A form key no keploy.yml entry with patterns guards is read by its raw
@@ -261,13 +257,11 @@ func TestAFormKeyNoEntryGuardsIsReadByItsRawText(t *testing.T) {
 					t.Errorf("mock serving's body check refused it (drift %v)", drift)
 				}
 			})
-			t.Run("switch on", func(t *testing.T) {
-				m := recorded("m", "/x", form, rec)
-				m.Noise = noise
-				if got, diag := strictMatch(t, sent("/x", form, live), nil, c.user, nil, m); got == nil {
-					t.Errorf("refused (differs %v)", differs(diag))
-				}
-			})
+			m := recorded("m", "/x", form, rec)
+			m.Noise = noise
+			if got, diag := strictMatch(t, sent("/x", form, live), nil, c.user, nil, m); got == nil {
+				t.Errorf("refused (differs %v)", differs(diag))
+			}
 		})
 	}
 	tok := requestBodyNoise(map[string][]string{"token": {`^t-\d$`}}).Body
@@ -315,13 +309,11 @@ func TestEveryUnredactedRecordedValueOfAnArrayIsHeldWithTheSwitchOnAndOff(t *tes
 					t.Errorf("served %v; want %v", ok, c.served)
 				}
 			})
-			t.Run("switch on", func(t *testing.T) {
-				m := recorded("m", "/x", ct, c.rec)
-				m.Noise = []string{`^REDACTED_abc$`}
-				if got, diag := strictMatch(t, sent("/x", ct, live), nil, tok, nil, m); (got != nil) != c.served {
-					t.Errorf("served %v (differs %v); want %v", got != nil, differs(diag), c.served)
-				}
-			})
+			m := recorded("m", "/x", ct, c.rec)
+			m.Noise = []string{`^REDACTED_abc$`}
+			if got, diag := strictMatch(t, sent("/x", ct, live), nil, tok, nil, m); (got != nil) != c.served {
+				t.Errorf("served %v (differs %v); want %v", got != nil, differs(diag), c.served)
+			}
 		})
 	}
 }

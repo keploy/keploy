@@ -69,38 +69,30 @@ func asUser(sid string) string {
 // calls, each recorded once. Neither is a repeated read, even named one: a
 // test that never makes the second is charged for it.
 func TestTwoCallsAHeaderValueTellsApartAreNotOneRead(t *testing.T) {
-	on := "1"
-	t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-		_ = on
-		for _, named := range []bool{false, true} {
-			mapping := usersReads(fmt.Sprintf("n%v", named))
-			if !named {
-				for _, mk := range mapping {
-					mk.TestModeInfo.RepeatRead = nil
-				}
-			}
-			missed, unmade := headerRun(t, mapping, models.OutgoingOptions{}, &models.OutgoingOptions{}, nil, []string{asUser("a")})
-			if len(missed) != 0 {
-				t.Fatalf("named=%v: user a's recorded call missed: %v", named, missed)
-			}
-			if want := []string{mapping[1].Name}; !reflect.DeepEqual(unmade, want) {
-				t.Errorf("named=%v: user b's call, recorded once and never made, was charged %v; want %v", named, unmade, want)
+	for _, named := range []bool{false, true} {
+		mapping := usersReads(fmt.Sprintf("n%v", named))
+		if !named {
+			for _, mk := range mapping {
+				mk.TestModeInfo.RepeatRead = nil
 			}
 		}
-	})
+		missed, unmade := headerRun(t, mapping, models.OutgoingOptions{}, &models.OutgoingOptions{}, nil, []string{asUser("a")})
+		if len(missed) != 0 {
+			t.Fatalf("named=%v: user a's recorded call missed: %v", named, missed)
+		}
+		if want := []string{mapping[1].Name}; !reflect.DeepEqual(unmade, want) {
+			t.Errorf("named=%v: user b's call, recorded once and never made, was charged %v; want %v", named, unmade, want)
+		}
+	}
 }
 
 // User a's call recorded once and user b's once, one answer, named one read:
 // a second call as user a is one more than recorded, and misses.
 func TestACallRecordedOnceIsNotAnsweredOnceMoreForASiblingsHeader(t *testing.T) {
-	on := "1"
-	t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-		_ = on
-		missed, _ := headerRun(t, usersReads("u"), models.OutgoingOptions{}, &models.OutgoingOptions{}, nil, []string{asUser("a"), asUser("b"), asUser("a")})
-		if !reflect.DeepEqual(missed, []int{2}) {
-			t.Errorf("user a's second call, recorded once: missed %v; want [2]", missed)
-		}
-	})
+	missed, _ := headerRun(t, usersReads("u"), models.OutgoingOptions{}, &models.OutgoingOptions{}, nil, []string{asUser("a"), asUser("b"), asUser("a")})
+	if !reflect.DeepEqual(missed, []int{2}) {
+		t.Errorf("user a's second call, recorded once: missed %v; want [2]", missed)
+	}
 }
 
 // pageReads are three recordings of one read asked from three pages
@@ -129,26 +121,22 @@ func fromPage(page string) string {
 // the read keeps its exact count; with the noise, a fourth call more misses.
 func TestARepeatedReadIsProvedUnderTheSessionsHeaderNoise(t *testing.T) {
 	referer := models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"header": {"Referer": {}}}}
-	on := "1"
-	t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-		_ = on
-		four := []string{fromPage("a"), fromPage("b"), fromPage("c"), fromPage("d")}
-		if missed, unmade := headerRun(t, pageReads(), referer, &referer, nil, four); len(missed) != 0 || len(unmade) != 0 {
-			t.Errorf("under keploy.yml's Referer noise: missed %v, unmade %v; want none", missed, unmade)
-		}
-		if missed, _ := headerRun(t, pageReads(), referer, &referer, nil, append(four, fromPage("e"))); !reflect.DeepEqual(missed, []int{4}) {
-			t.Errorf("under keploy.yml's Referer noise, two more than recorded: missed %v; want [4]", missed)
-		}
-		if _, unmade := headerRun(t, pageReads(), referer, &referer, nil, four[:2]); len(unmade) != 0 {
-			t.Errorf("under keploy.yml's Referer noise, one fewer: unmade %v; want none", unmade)
-		}
-		if missed, _ := headerRun(t, pageReads(), referer, nil, nil, four); !reflect.DeepEqual(missed, []int{3}) {
-			t.Errorf("with no noise set for the proof: missed %v; want [3]", missed)
-		}
-		if missed, _ := headerRun(t, pageReads(), referer, &models.OutgoingOptions{}, nil, four); !reflect.DeepEqual(missed, []int{3}) {
-			t.Errorf("with a session that names no Referer noise: missed %v; want [3]", missed)
-		}
-	})
+	four := []string{fromPage("a"), fromPage("b"), fromPage("c"), fromPage("d")}
+	if missed, unmade := headerRun(t, pageReads(), referer, &referer, nil, four); len(missed) != 0 || len(unmade) != 0 {
+		t.Errorf("under keploy.yml's Referer noise: missed %v, unmade %v; want none", missed, unmade)
+	}
+	if missed, _ := headerRun(t, pageReads(), referer, &referer, nil, append(four, fromPage("e"))); !reflect.DeepEqual(missed, []int{4}) {
+		t.Errorf("under keploy.yml's Referer noise, two more than recorded: missed %v; want [4]", missed)
+	}
+	if _, unmade := headerRun(t, pageReads(), referer, &referer, nil, four[:2]); len(unmade) != 0 {
+		t.Errorf("under keploy.yml's Referer noise, one fewer: unmade %v; want none", unmade)
+	}
+	if missed, _ := headerRun(t, pageReads(), referer, nil, nil, four); !reflect.DeepEqual(missed, []int{3}) {
+		t.Errorf("with no noise set for the proof: missed %v; want [3]", missed)
+	}
+	if missed, _ := headerRun(t, pageReads(), referer, &models.OutgoingOptions{}, nil, four); !reflect.DeepEqual(missed, []int{3}) {
+		t.Errorf("with a session that names no Referer noise: missed %v; want [3]", missed)
+	}
 }
 
 // A connection served through a scoped view of the store (scopedMockDb, as
@@ -156,15 +144,11 @@ func TestARepeatedReadIsProvedUnderTheSessionsHeaderNoise(t *testing.T) {
 // once more, as one served by the store itself does.
 func TestARepeatedReadIsAnsweredOnceMoreThroughAScopedView(t *testing.T) {
 	referer := models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"header": {"Referer": {}}}}
-	on := "1"
-	t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-		_ = on
-		scoped := func(mm *MockManager) integrations.MockMemDb { return &scopedMockDb{MockMemDb: mm} }
-		missed, unmade := headerRun(t, pageReads(), referer, &referer, scoped, []string{fromPage("a"), fromPage("b"), fromPage("c"), fromPage("d")})
-		if len(missed) != 0 || len(unmade) != 0 {
-			t.Errorf("through a scoped view: missed %v, unmade %v; want none", missed, unmade)
-		}
-	})
+	scoped := func(mm *MockManager) integrations.MockMemDb { return &scopedMockDb{MockMemDb: mm} }
+	missed, unmade := headerRun(t, pageReads(), referer, &referer, scoped, []string{fromPage("a"), fromPage("b"), fromPage("c"), fromPage("d")})
+	if len(missed) != 0 || len(unmade) != 0 {
+		t.Errorf("through a scoped view: missed %v, unmade %v; want none", missed, unmade)
+	}
 }
 
 // Each replay session hands the manager the header noise its matcher

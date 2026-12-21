@@ -23,7 +23,7 @@ var passthroughFlags = []string{"global-passthrough", "opportunistic-tls-interce
 // passthroughHint is what every refusal and notice tells the user to do.
 const passthroughHint = "list the destinations keploy reaches for real in keploy.yml mock.real (localhost:5432, auth.example.com:443, container:redis); every other call is recorded and mocked"
 
-// refusePassthroughFlags refuses, under the proven switch, a deleted
+// refusePassthroughFlags refuses, a deleted
 // passthrough flag the user gave.
 func refusePassthroughFlags(cmd *cobra.Command, names ...string) error {
 	for _, n := range names {
@@ -34,7 +34,7 @@ func refusePassthroughFlags(cmd *cobra.Command, names ...string) error {
 	return nil
 }
 
-// dropPassthroughKeys clears, under the proven switch, every keploy.yml
+// dropPassthroughKeys clears, every keploy.yml
 // setting that made cmdName's calls live, and says once which it ignored.
 // keploy mock's own --pass-through-ports is the caller's to keep.
 func dropPassthroughKeys(logger *zap.Logger, cfg *config.Config, cmdName string) {

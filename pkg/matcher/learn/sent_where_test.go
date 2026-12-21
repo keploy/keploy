@@ -29,21 +29,19 @@ func TestSentWhereNamesWhereTheRunSentAPlace(t *testing.T) {
 // variable at a call that sent the value whole where the call is the test's
 // own, or the run's under the proven switch; a mock of the pool, never.
 func TestCallBindsIsTheTestsOwnCallOrTheRunsUnderTheSwitch(t *testing.T) {
-	sw := "1"
-	_ = sw
 	for _, c := range []struct {
 		from Place
 		want bool
 	}{
 		{Place{Own: true}, true},
 		{Place{Own: true, Run: true}, true},
-		{Place{Run: true}, sw == "1"},
-		{Place{Run: true, InStartUp: true}, sw == "1"},
+		{Place{Run: true}, "1" == "1"},
+		{Place{Run: true, InStartUp: true}, "1" == "1"},
 		{Place{}, false},
 		{Place{InStartUp: true}, false},
 	} {
 		if got := c.from.CallBinds(); got != c.want {
-			t.Errorf("switch %q: CallBinds(own %v, run %v, start-up %v) = %v; want %v", sw, c.from.Own, c.from.Run, c.from.InStartUp, got, c.want)
+			t.Errorf("switch %q: CallBinds(own %v, run %v, start-up %v) = %v; want %v", "1", c.from.Own, c.from.Run, c.from.InStartUp, got, c.want)
 		}
 	}
 }

@@ -423,11 +423,6 @@ func TestWriteStopOutcomeSettlesTheRunUnderTheSwitch(t *testing.T) {
 			models.MockOutcome{SettleError: "keploy could not write the row of a program off the run's clock"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			sw := ""
-			if c.proven {
-				sw = "1"
-			}
-			_ = sw
 			var calls []string
 			prev := ActiveHooks
 			a := &Agent{Proxy: &settleOrderProxy{calls: &calls}, logger: zap.NewNop()}

@@ -51,7 +51,7 @@ import (
 //     Its skips are logged at WARN, and charge no test;
 //   - loses: a skipped run may have been a call of the application's that
 //     keploy then never sees, or its connection. It is logged at WARN, and,
-//     under the proven switch, charged as evidence, never a verdict
+// charged as evidence, never a verdict
 //     (models.CaptureLossKernelSkip, models.CaptureLossKind.Evidence): the
 //     count is the kernel's recursion_misses (5.12+), so it fails no test
 //     and leaves none not judged, and a kernel without it (5.10) judges the
@@ -435,7 +435,7 @@ func (w *skipWatch) logSkips(wp *watchedProgram, lead string) {
 	}
 }
 
-// losses is what the skips charge, under the proven switch only (nothing
+// losses is what the skips charge, only (nothing
 // without it): the losing programs' skipped runs since the watch began, one
 // kernel_skipped count naming them (evidence only), and the processes
 // k_sock_create could not classify (not judged: its count is the cgroup
@@ -762,7 +762,7 @@ func (h *Hooks) skipsForget(progs map[string]*ebpf.Program) {
 }
 
 // skipLosses is what the kernel's skips of keploy's programs charge
-// (skipWatch.losses), under the proven switch.
+// (skipWatch.losses), .
 func (h *Hooks) skipLosses() models.CaptureLosses {
 	h.objectsMutex.RLock()
 	defer h.objectsMutex.RUnlock()

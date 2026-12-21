@@ -73,58 +73,51 @@ func TestSimulateHTTP_OnGotConnRunsBeforeServerSeesRequest(t *testing.T) {
 }
 
 func TestSimulateHTTPStreaming_OnGotConnRunsBeforeServerSeesRequest(t *testing.T) {
-	proven := "1"
-	mode := "proven=unset"
-	if proven == "1" {
-		mode = "proven=1"
-	}
-	t.Run(mode, func(t *testing.T) {
-		var gotConnCalls atomic.Int32
-		var gotConnRanBeforeHandler atomic.Bool
+	var gotConnCalls atomic.Int32
+	var gotConnRanBeforeHandler atomic.Bool
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if gotConnCalls.Load() > 0 {
-				gotConnRanBeforeHandler.Store(true)
-			}
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("data: hi\n\n"))
-		}))
-		defer srv.Close()
-
-		tc := &models.TestCase{
-			Name: "tc-gotconn-stream",
-			Kind: models.HTTP,
-			HTTPReq: models.HTTPReq{
-				Method:     models.Method("GET"),
-				URL:        srv.URL + "/events",
-				ProtoMajor: 1,
-				ProtoMinor: 1,
-				Timestamp:  time.Now(),
-			},
-			HTTPResp: models.HTTPResp{
-				Header: map[string]string{"Content-Type": "text/event-stream"},
-			},
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gotConnCalls.Load() > 0 {
+			gotConnRanBeforeHandler.Store(true)
 		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: hi\n\n"))
+	}))
+	defer srv.Close()
 
-		resp, err := SimulateHTTPStreaming(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
-			APITimeout:    5,
-			Unbounded:     proven == "1",
-			TargetFromURL: true,
-			OnGotConn: func(_ context.Context) error {
-				gotConnCalls.Add(1)
-				return nil
-			},
-		})
-		require.NoError(t, err)
-		body, readErr := io.ReadAll(resp.Reader)
-		require.NoError(t, readErr)
-		require.Equal(t, "data: hi\n\n", string(body))
-		require.NoError(t, resp.Reader.Close())
-		require.Equal(t, http.StatusOK, resp.StatusCode)
-		require.Equal(t, int32(1), gotConnCalls.Load())
-		require.True(t, gotConnRanBeforeHandler.Load(), "OnGotConn must run before the streaming handler receives the request")
+	tc := &models.TestCase{
+		Name: "tc-gotconn-stream",
+		Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("GET"),
+			URL:        srv.URL + "/events",
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Timestamp:  time.Now(),
+		},
+		HTTPResp: models.HTTPResp{
+			Header: map[string]string{"Content-Type": "text/event-stream"},
+		},
+	}
+
+	resp, err := SimulateHTTPStreaming(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		Unbounded:     "1" == "1",
+		TargetFromURL: true,
+		OnGotConn: func(_ context.Context) error {
+			gotConnCalls.Add(1)
+			return nil
+		},
 	})
+	require.NoError(t, err)
+	body, readErr := io.ReadAll(resp.Reader)
+	require.NoError(t, readErr)
+	require.Equal(t, "data: hi\n\n", string(body))
+	require.NoError(t, resp.Reader.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int32(1), gotConnCalls.Load())
+	require.True(t, gotConnRanBeforeHandler.Load(), "OnGotConn must run before the streaming handler receives the request")
 }
 
 func TestSimulateHTTP_OnGotConnFiresOnSuccessfulConnAfterConnRefused(t *testing.T) {
@@ -836,11 +829,8 @@ func (l *acceptCountingListener) Accept() (net.Conn, error) {
 }
 
 func TestSimulateHTTP_OnGotConnAbortWithAgentRefusalFailsPromptly(t *testing.T) {
-	proven := "1"
 	mode := "unset"
-	if proven == "1" {
-		mode = "1"
-	}
+	mode = "1"
 	for _, kind := range []string{"http1", "stream", "h2c", "h2c-stream"} {
 		for _, errShape := range []string{"plain", "agent-refused"} {
 			for _, ends := range []bool{false, true} {
@@ -957,78 +947,71 @@ func TestSimulateHTTP_OnGotConnAbortWithAgentRefusalFailsPromptly(t *testing.T) 
 }
 
 func TestSimulateHTTPStreaming_OnGotConnHandsOffCancelToReaderClose(t *testing.T) {
-	proven := "1"
-	mode := "proven=unset"
-	if proven == "1" {
-		mode = "proven=1"
-	}
-	t.Run(mode, func(t *testing.T) {
-		sendSecond := make(chan struct{})
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			flusher, ok := w.(http.Flusher)
-			if !ok {
-				http.Error(w, "no flusher", http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("data: first\n\n"))
-			flusher.Flush()
-			select {
-			case <-sendSecond:
-			case <-r.Context().Done():
-				return
-			}
-			_, _ = w.Write([]byte("data: second\n\n"))
-			flusher.Flush()
-		}))
-		defer srv.Close()
-
-		tc := &models.TestCase{
-			Name: "tc-gotconn-stream-handoff",
-			Kind: models.HTTP,
-			HTTPReq: models.HTTPReq{
-				Method:     models.Method("GET"),
-				URL:        srv.URL + "/events-delayed",
-				ProtoMajor: 1,
-				ProtoMinor: 1,
-				Timestamp:  time.Now(),
-			},
-			HTTPResp: models.HTTPResp{
-				Header: map[string]string{"Content-Type": "text/event-stream"},
-			},
+	sendSecond := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "no flusher", http.StatusInternalServerError)
+			return
 		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: first\n\n"))
+		flusher.Flush()
+		select {
+		case <-sendSecond:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = w.Write([]byte("data: second\n\n"))
+		flusher.Flush()
+	}))
+	defer srv.Close()
 
-		resp, err := SimulateHTTPStreaming(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
-			APITimeout:    5,
-			Unbounded:     proven == "1",
-			TargetFromURL: true,
-			OnGotConn: func(_ context.Context) error {
-				return nil
-			},
-		})
-		require.NoError(t, err)
-		defer func() { _ = resp.Reader.Close() }()
+	tc := &models.TestCase{
+		Name: "tc-gotconn-stream-handoff",
+		Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("GET"),
+			URL:        srv.URL + "/events-delayed",
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Timestamp:  time.Now(),
+		},
+		HTTPResp: models.HTTPResp{
+			Header: map[string]string{"Content-Type": "text/event-stream"},
+		},
+	}
 
-		br := bufio.NewReader(resp.Reader)
-		line1, err := br.ReadString('\n')
-		require.NoError(t, err)
-		require.Equal(t, "data: first\n", line1)
-		blank1, err := br.ReadString('\n')
-		require.NoError(t, err)
-		require.Equal(t, "\n", blank1)
-
-		// Wait briefly after SimulateHTTPStreaming has returned so a broken
-		// cancel hand-off cancels the request context before the second
-		// frame is written.
-		time.Sleep(50 * time.Millisecond)
-		close(sendSecond)
-
-		rest, err := io.ReadAll(br)
-		require.NoError(t, err, "live stream must remain open until resp.Reader.Close() cancels it")
-		require.Equal(t, "data: second\n\n", string(rest))
-		require.NoError(t, resp.Reader.Close())
+	resp, err := SimulateHTTPStreaming(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		Unbounded:     "1" == "1",
+		TargetFromURL: true,
+		OnGotConn: func(_ context.Context) error {
+			return nil
+		},
 	})
+	require.NoError(t, err)
+	defer func() { _ = resp.Reader.Close() }()
+
+	br := bufio.NewReader(resp.Reader)
+	line1, err := br.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "data: first\n", line1)
+	blank1, err := br.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "\n", blank1)
+
+	// Wait briefly after SimulateHTTPStreaming has returned so a broken
+	// cancel hand-off cancels the request context before the second
+	// frame is written.
+	time.Sleep(50 * time.Millisecond)
+	close(sendSecond)
+
+	rest, err := io.ReadAll(br)
+	require.NoError(t, err, "live stream must remain open until resp.Reader.Close() cancels it")
+	require.Equal(t, "data: second\n\n", string(rest))
+	require.NoError(t, resp.Reader.Close())
 }
 
 func TestSendAbortedError_NotClassifiedAsAppTransportFailure(t *testing.T) {

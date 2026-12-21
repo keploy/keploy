@@ -18,7 +18,7 @@ import (
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 )
 
-// The proxy's share of a test's end count, under the proven switch, and of a
+// The proxy's share of a test's end count, and of a
 // settled read of a test's misses for an agent started settling reads (design
 // v14 §5.2; release1-cut §5.1 item 5). Once every connection the kernel
 // completed to the proxy has been accepted (the agent's ProxyConns), the
@@ -192,7 +192,7 @@ type trackedConn struct {
 	// counts these (scopedView) and none leaves the connection out. Each
 	// leaves as it is released; under mu.
 	lostHolds map[uint64]struct{}
-	// flights, under the proven switch, is the learn step's tracker its
+	// flights, is the learn step's tracker its
 	// requests are told to (learn.Flight): a read that returns bytes while
 	// none is aloft lifts one (flight), and the first write after it lands
 	// it, or ends it untold (EndUntold) if that write fails; its half-close
@@ -476,7 +476,7 @@ func (c *trackedConn) servedBy(t integrations.IntegrationType, parser any) {
 }
 
 // flights is the learn step's tracker an accepted connection tells its
-// requests to (learn.Flight), under the proven switch; nil without it.
+// requests to (learn.Flight), ; nil without it.
 func (p *Proxy) flights() *learn.Tracker {
 	return p.learnTracker
 }

@@ -73,7 +73,7 @@ worker:
 // lists too (mock-dup), which is that test's. A replay whose gate skips
 // nothing names the same background.
 func TestKeployMockReplayNamesTheSetsBackgroundRecordings(t *testing.T) {
-	provenOn(t)
+	judgeReplaysForTest(t)
 	repo := t.TempDir()
 	t.Chdir(repo)
 	keployDir := filepath.Join(repo, "keploy")

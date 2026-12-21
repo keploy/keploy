@@ -47,7 +47,7 @@ var _ agent.CaptureLossReporter = (*Proxy)(nil)
 // configuration (containerkey's Keyer.OnUnread), as a capture loss, which
 // leaves the test it is charged to not judged
 // (models.CaptureLossContainerUnread). bindContainerKeys calls it, under the
-// proven switch only: without it nothing reads containers.
+// exact serving only: without it nothing reads containers.
 func (p *Proxy) countUnreadContainers() {
 	containerkey.Default.OnUnread(func(what string) {
 		p.losses.Add(models.CaptureLossContainerUnread, what)
@@ -73,7 +73,7 @@ func teeDropLoss(reason string) (models.CaptureLossKind, bool) {
 // teeDropped wraps a relay's drop hook (the session's MarkMockIncomplete) so
 // that a drop that loses captured bytes is also counted as a capture loss of
 // the connection to dst, which every test that ends after it is charged with
-// under the proven switch. Not once the recording is stopping (stopping): a
+// . Not once the recording is stopping (stopping): a
 // stop retires the parsers, and what they still had queued is abandoned as
 // the stop's, not a test's loss -- as a TLS handshake a stopping agent cut
 // short is not counted either.
@@ -101,7 +101,7 @@ func (p *Proxy) teeDropped(mark func(reason string), dst func() string, stopping
 // it rejected the certificate keploy answered with (it does not trust
 // keploy's CA), keploy refused its hello, or keploy could not make its
 // certificate -- tls_handshake_failed, the test's it happened in under the
-// proven switch. A client that gave the handshake up (pTls.IsClientGiveUp)
+// exact serving. A client that gave the handshake up (pTls.IsClientGiveUp)
 // once keploy had sent its certificate (pTls.CertificateSent), or that hung
 // up as soon as the handshake was done having sent nothing (SilentHangUp),
 // abandoned it: it may have rejected the certificate without a word --
@@ -133,7 +133,7 @@ func (p *Proxy) teeDropped(mark func(reason string), dst func() string, stopping
 // since the client hung up used to be outrun by the end, and dropped the
 // abandon as one after the test.
 //
-// Under the proven switch, a client process that sent a call through
+// a client process that sent a call through
 // keploy's certificate in this run (caTrust) trusts keploy's CA: it gave a
 // handshake up, or hung up silent after one, of its own accord, as a browser
 // does with the connections it opens ahead of a call and with those of a page
@@ -249,7 +249,7 @@ const (
 )
 
 // hangUp is a hang-up by the process tgid in scope, on a connection to dst,
-// charged as what if it is a loss, under the proven switch: a cancel when the process sent a call through
+// charged as what if it is a loss, : a cancel when the process sent a call through
 // keploy's certificate in this run; held when it has not, until a call of
 // the process in the same scope cancels it (noteCall) or the next read of
 // the counts charges it (settle). It is charged now when the process is

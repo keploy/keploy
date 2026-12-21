@@ -1463,14 +1463,14 @@ func TestOutQueueSpill_FlippingBudgetStressExactFIFOAndZeroAccounting(t *testing
 	flipDone := make(chan struct{})
 	go func() {
 		defer close(flipDone)
-		on := true
+		exactOn := true
 		for {
 			select {
 			case <-stopFlip:
 				return
 			default:
-				on = !on
-				spill.allow.Store(on)
+				exactOn = !exactOn
+				spill.allow.Store(exactOn)
 				time.Sleep(150 * time.Microsecond)
 			}
 		}

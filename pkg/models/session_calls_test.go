@@ -57,16 +57,12 @@ func TestDeclaredSessionCallsAreSession(t *testing.T) {
 	}
 
 	// A mock recorded before lifetimes were stated keeps the lifetime the
-	// older rules give it, declared or not: here per-test, as they derive an
-	// HTTP_CLIENT mock with the lax kind fallback off.
-	prev := laxKindFallbackDisabledCache
-	laxKindFallbackDisabledCache = true
-	t.Cleanup(func() { laxKindFallbackDisabledCache = prev })
+	// older rules give it, declared or not (here session via kind fallback).
 	old := statedHTTP("POST", "/oauth/token", "auth.example.com")
 	delete(old.Spec.Metadata, MetadataLifetimeKey)
 	old.DeriveLifetime()
-	if old.TestModeInfo.Lifetime != LifetimePerTest {
-		t.Fatalf("a declared call recorded before lifetimes were stated derived %v, want per-test as before", old.TestModeInfo.Lifetime)
+	if old.TestModeInfo.Lifetime != LifetimeSession {
+		t.Fatalf("a declared call recorded before lifetimes were stated derived %v, want session as before", old.TestModeInfo.Lifetime)
 	}
 
 	SetSessionCalls(nil)
@@ -117,13 +113,10 @@ func TestLifetimeUnderReadsTheGivenRulesOnly(t *testing.T) {
 	if got := c.LifetimeUnder(token); got != LifetimeConnection {
 		t.Fatalf("a covered call stated connection reads %v, want connection: the rules make only a per-test call session", got)
 	}
-	prev := laxKindFallbackDisabledCache
-	laxKindFallbackDisabledCache = true
-	t.Cleanup(func() { laxKindFallbackDisabledCache = prev })
 	old := statedHTTP("POST", "/oauth/token", "auth.example.com")
 	delete(old.Spec.Metadata, MetadataLifetimeKey)
-	if got := old.LifetimeUnder(token); got != LifetimePerTest {
-		t.Fatalf("a covered call recorded before lifetimes were stated reads %v, want per-test as before", got)
+	if got := old.LifetimeUnder(token); got != LifetimeSession {
+		t.Fatalf("a covered call recorded before lifetimes were stated reads %v, want session as before", got)
 	}
 }
 

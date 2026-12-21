@@ -29,10 +29,6 @@ var skipCases = []skipCase{
 	{name: "no reason", on: true, reasoned: false},
 }
 
-func (c skipCase) setSwitch(t *testing.T) {
-	t.Helper()
-}
-
 // A test set the run ignores whole used to be reported as counts with no rows,
 // so neither the report nor JUnit could name the skipped tests or say why.
 // Under the switch, or when the run's caller gave a reason for the set's
@@ -42,7 +38,6 @@ func (c skipCase) setSwitch(t *testing.T) {
 func TestRunTestSet_FullyIgnoredSetHasARowPerTest(t *testing.T) {
 	for _, c := range skipCases {
 		t.Run(c.name, func(t *testing.T) {
-			c.setSwitch(t)
 			h := newPartialRunHarness(t, 3, 0)
 			h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": {}}
 			if c.reasoned {
@@ -105,7 +100,6 @@ func TestRunTestSet_FullyIgnoredSetRowsFollowTheSelection(t *testing.T) {
 func TestRunTestSet_IgnoredTestCarriesItsReason(t *testing.T) {
 	for _, c := range skipCases {
 		t.Run(c.name, func(t *testing.T) {
-			c.setSwitch(t)
 			h := newPartialRunHarness(t, 2, 0)
 			h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": {"test-2"}}
 			want := ""
@@ -146,7 +140,6 @@ func TestRunTestSet_AQuarantinedTestIsSaidAndSummarised(t *testing.T) {
 	reason := models.SkipReasonText("flaky", "replay_only", "failed the replay after record\nwith no keploy evidence")
 	for _, c := range skipCases {
 		t.Run(c.name, func(t *testing.T) {
-			c.setSwitch(t)
 			h := newPartialRunHarness(t, 2, 0)
 			h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": {"test-2"}}
 			if c.reasoned {

@@ -249,26 +249,25 @@ func TestLearningIsNeverWrittenOntoAnAuthoredMock(t *testing.T) {
 			ReqBodyNoise: map[string][]string{"body.key": nil},
 		}}
 	}
-	proven := "1"
 	mk := authored()
 	if added := MergeLearned(mk, st, binds); len(added) != 0 {
-		t.Fatalf("KEPLOY_PROVEN=%q: learning was written onto an authored mock: %v", proven, added)
+		t.Fatalf("KEPLOY_PROVEN=%q: learning was written onto an authored mock: %v", "1", added)
 	}
 	if !reflect.DeepEqual(mk, authored()) {
-		t.Fatalf("KEPLOY_PROVEN=%q: the authored mock changed: %+v", proven, mk.Spec)
+		t.Fatalf("KEPLOY_PROVEN=%q: the authored mock changed: %+v", "1", mk.Spec)
 	}
 	kept := NewKeptLearning([]models.MockState{st})
 	if kept == nil {
-		t.Fatalf("KEPLOY_PROVEN=%q: the learning was read as none", proven)
+		t.Fatalf("KEPLOY_PROVEN=%q: the learning was read as none", "1")
 	}
 	got := kept.Onto(authored())
 	if len(got.Spec.ReqBodyNoise) != 1 || len(got.Spec.Variables) != 0 || len(got.Spec.Clocks) != 0 {
 		t.Fatalf("KEPLOY_PROVEN=%q: a retry cycle is served the authored mock with learning on it: noise %v, variables %v, clocks %v",
-			proven, got.Spec.ReqBodyNoise, got.Spec.Variables, got.Spec.Clocks)
+			"1", got.Spec.ReqBodyNoise, got.Spec.Variables, got.Spec.Clocks)
 	}
 	rec := &models.Mock{Name: "mock-1"}
 	if added := MergeLearned(rec, st, binds); len(added) == 0 {
-		t.Fatalf("KEPLOY_PROVEN=%q: the same learning was not written onto a recorded mock", proven)
+		t.Fatalf("KEPLOY_PROVEN=%q: the same learning was not written onto a recorded mock", "1")
 	}
 }
 

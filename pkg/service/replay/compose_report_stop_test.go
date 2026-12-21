@@ -97,7 +97,6 @@ func composeReadHarness(t *testing.T, c *composeReads) *prRun {
 // before the set is judged (TestAComposeSetStopsItsAppBeforeItsEndsRead), and
 // not again before the report.
 func TestAComposeAppIsStoppedOnceBeforeItsSetIsJudged(t *testing.T) {
-	provenOn(t, true)
 	for _, serveTest := range []bool{false, true} {
 		c := &composeReads{}
 		h := composeReadHarness(t, c)

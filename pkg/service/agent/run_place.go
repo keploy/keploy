@@ -23,7 +23,7 @@ func (a *Agent) SetRunPlaceWindows(_ context.Context, ws []models.TestWindow) er
 }
 
 // reachRunTest moves the run's place at a replayed test's begin (open) or
-// end. Under the proven switch the test's exact view moves it too (the
+// end. the test's exact view moves it too (the
 // proxy's serveExactTest and ServeExactPool): the place never goes back, so
 // a second move to the same anchor is none. A test the run's windows do not
 // name, and a record, move nothing.

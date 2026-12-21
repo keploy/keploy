@@ -2456,7 +2456,7 @@ func (a *AgentClient) GetConsumedMocks(ctx context.Context) ([]models.MockState,
 	url := fmt.Sprintf("%s/consumedmocks", a.conf.AgentURI())
 	if models.SetEndRead(ctx) {
 		// The read of what was consumed after a set's last test, with the
-		// proven switch off: the agent moves the run's place to the set's
+		// older recordings: the agent moves the run's place to the set's
 		// end first. An agent that predates the parameter ignores it.
 		url += "?" + models.SetEndReadQuery + "=1"
 	}
@@ -3041,7 +3041,7 @@ func (a *AgentClient) GetRecentAppLogs(ctx context.Context) string {
 }
 
 // StopComposeApp stops the app's container of a docker compose stack, its
-// stack (keploy's agent among it) running on, under the proven switch, and
+// stack (keploy's agent among it) running on, and
 // says why it had to kill it (app.App.StopComposeApp, P101-c).
 func (a *AgentClient) StopComposeApp(ctx context.Context) (string, error) {
 	app, err := a.getApp()
@@ -4018,7 +4018,7 @@ func (a *AgentClient) waitForAgent(ctx context.Context, exited <-chan error, isD
 	run := a.currentRun()
 
 	// The headers of the health answer that finds the agent ready, which its
-	// proven switch is read from (below).
+	// exact serving is read from (below).
 	answers := make(chan http.Header, 1)
 	go pkg.AgentHealthTickerWithAnswer(agentCtx, a.logger, a.conf.AgentURI, answers)
 
@@ -6026,7 +6026,7 @@ func (a *AgentClient) makeAgentReady(ctx context.Context, setup bool) (retErr er
 	// agent's container exited, or its start failed or stopped making
 	// progress, before it took the release) is still owed to that agent. A
 	// release the agent refused for good (a latched CA setup failure, a
-	// proven switch that disagrees) or one the run's end cut is owed to
+	// exact serving that disagrees) or one the run's end cut is owed to
 	// no one, and is taken back as it ends. So is one the failed setup of a
 	// restarted agent refused (refuseReleases): it is cut at once, and one
 	// asked for after that asks the agent nothing.
@@ -6281,7 +6281,7 @@ func (a *AgentClient) copyPcapStream(resp *http.Response, shownURL, recording, p
 // GetScopeWindows fetches the per-test scope windows the wrapped runner reported
 // during a `keploy mock record` session (via /agent/scope/*), so the CLI can
 // correlate captured mocks into mappings.yaml. A missing endpoint (older agent)
-// returns nil, degrading to suite-level recording; under the proven switch it
+// returns nil, degrading to suite-level recording; it
 // is an error. Under the switch the read is the run's last (?final=1), which
 // closes the run: call it only once the test command has exited.
 func (a *AgentClient) GetScopeWindows(ctx context.Context) ([]models.ScopeWindow, error) {
@@ -6304,7 +6304,7 @@ func (a *AgentClient) GetScopeWindows(ctx context.Context) ([]models.ScopeWindow
 		res.Body.Close()
 	}()
 	if res.StatusCode == http.StatusNotFound {
-		// An agent without the scope API. Under the proven switch what each
+		// An agent without the scope API. what each
 		// test did is keploy's verdict, so an agent that cannot say is an
 		// error, never "no tests".
 		return nil, errors.New("this keploy agent does not report what each test did (its scope windows answered 404); run the agent of this keploy version")
@@ -6351,7 +6351,7 @@ func (a *AgentClient) PushSetTable(ctx context.Context, root string, sets map[st
 	return nil
 }
 
-// PushProvenTable hands the agent, under the proven switch, the per-test
+// PushProvenTable hands the agent, the per-test
 // table and each key's pool slice (models.ScopeTableReq.Pool) in one
 // request. Every answer but 200 is an error: a replay judged per test must
 // not run on an agent that serves its tests and pool otherwise.
@@ -6500,7 +6500,7 @@ func (a *AgentClient) PushScopeTable(ctx context.Context, table map[string][]str
 // PushScopeTableWithBackground hands the agent the replay-time per-test
 // name→mock-names table along with pool slices, worker-scope, @startup
 // background mock names, series, once series, and declared-startup-rule flag
-// (proven switch off) so both KEPLOY_PROVEN modes share the exact same
+// so every path shares the same
 // ServeExactBackground engine.
 func (a *AgentClient) PushScopeTableWithBackground(ctx context.Context, table map[string][]string, windows []models.TestWindow, pool, worker map[string][]string, background []string, series map[string][]string, once []string, startupRules bool) (retErr error) {
 	defer func() {
@@ -7407,7 +7407,7 @@ func (a *AgentClient) GetIDPairs(ctx context.Context) (map[string]string, error)
 }
 
 // TestVariables returns the test variables the agent bound in the current test
-// (GET /agent/variables; proven switch).
+// (GET /agent/variables; exact serving).
 func (a *AgentClient) TestVariables(ctx context.Context) ([]models.VariableBinding, error) {
 	if a.conf.AgentURI() == "" {
 		return nil, errors.New("keploy has no agent to read the test's variables from")

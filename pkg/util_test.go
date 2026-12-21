@@ -914,31 +914,6 @@ func TestComputeStreamingTimeoutSeconds_323(t *testing.T) {
 	assert.Equal(t, uint64(10), defaultMin)
 }
 
-// TestIsTime_VariousFormats_808 covers multiple scenarios for the IsTime function,
-// including standard date formats (RFC3339, UnixDate), numeric timestamps as strings,
-// and invalid inputs to ensure it correctly identifies time-like strings.
-func TestIsTime_VariousFormats_808(t *testing.T) {
-	testCases := []struct {
-		name     string
-		input    string
-		expected bool
-	}{
-		{"RFC3339", "2023-01-17T16:34:58Z", true},
-		{"UnixDate", "Tue Jan 17 16:34:58 UTC 2023", true},
-		{"NumericTimestamp", fmt.Sprintf("%f", float64(time.Now().UnixNano())), true},
-		{"AlmostNow", fmt.Sprintf("%f", float64(time.Now().Add(-time.Hour).UnixNano())), true},
-		{"TooOldNumeric", fmt.Sprintf("%f", float64(time.Now().Add(-48*time.Hour).UnixNano())), false},
-		{"InvalidString", "not a date", false},
-		{"EmptyString", "", false},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.expected, IsTime(tc.input))
-		})
-	}
-}
-
 // TestToHTTPHeader_WithTimeValue_909 verifies that the ToHTTPHeader function correctly
 // converts a map of strings to an http.Header object. It specifically checks that
 // header values recognized as timestamps are not split by commas, while other

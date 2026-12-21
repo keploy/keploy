@@ -129,11 +129,8 @@ func TestATextStreamCarriedAsJSONIsComparedWhole(t *testing.T) {
 }
 
 func switchStates(t *testing.T, run func(t *testing.T)) {
-	on := true
 	name := "switch-off"
-	if on {
-		name = "switch-on"
-	}
+	name = "switch-on"
 	t.Run(name, func(t *testing.T) {
 		run(t)
 	})

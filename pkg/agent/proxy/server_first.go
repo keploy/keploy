@@ -207,7 +207,7 @@ func (s *saidOnce) reset() {
 // the application's call is made, and nothing of it is recorded, which
 // keploy says once per destination in a recording session (P250).
 //
-// Under the proven switch each piece of the application's data the
+// each piece of the application's data the
 // connection carries is a capture loss of a call keploy cannot record
 // (models.CaptureLossServerFirst, decision 20), charged to the test it is
 // sent in, or, sent between two tests, to the next: not judged, never passed

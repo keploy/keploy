@@ -22,7 +22,7 @@ import (
 // (learn.Tracker.ServedMockLive, servedView). Without a statement a later
 // call of the set reads m as a serve no adapter stated, and refuses every
 // changed value that may stand there. It is told after the consume, which
-// numbered the serve, and only under the proven switch: with the switch off
+// numbered the serve, and : with the switch off
 // nothing is stated, and the serve is as it was.
 func stateServed(ctx context.Context, m *models.Mock, live, written *mysql.PacketBundle) {
 	if m == nil || live == nil {

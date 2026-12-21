@@ -15,7 +15,7 @@ import (
 
 // AppReadiness asks the agent what it knows of the application's listens
 // from since on and of its start's progress (GET /app/readiness?since=N,
-// under the proven switch). An error is "unknown", never "not ready".
+// ). An error is "unknown", never "not ready".
 func (a *AgentClient) AppReadiness(ctx context.Context, since uint64) (models.AppReadiness, error) {
 	if a.conf.AgentURI() == "" {
 		return models.AppReadiness{}, errors.New("no keploy agent to ask")

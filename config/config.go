@@ -50,7 +50,7 @@ type Config struct {
 	// declaring it here serves it to every test, without recording again.
 	// Each rule names a host, and optionally a method and either an exact
 	// path or a path prefix (path and pathPrefix are mutually exclusive).
-	// Under the proven switch a rule serves every test only
+	// a rule serves every test only
 	// a recording made outside every test (in TestMain or at start-up), of
 	// a call it names exactly: its method, and the whole path as path (or
 	// as pathPrefix).
@@ -161,7 +161,7 @@ type Async struct {
 type Templatize struct {
 	TestSets []string `json:"testSets" yaml:"testSets" mapstructure:"testSets"`
 	// TestSetsFromCommandLine says TestSets is the command line's own
-	// (-t/--testsets), not keploy.yml's: with the proven switch off, only a
+	// (-t/--testsets), not keploy.yml's: in older recordings, only a
 	// name the command line gave that is not recorded is refused.
 	TestSetsFromCommandLine bool `json:"-" yaml:"-" mapstructure:"-"`
 }
@@ -441,7 +441,7 @@ type MockCmd struct {
 	// and never mocked, in record, in judging and in CI, for keploy mock and
 	// keploy test alike (design v14 §4): address entries (localhost:5432,
 	// 10.0.4.7:6379), name entries (auth.example.com:8443) and container
-	// entries (container:redis). Read only under the proven switch
+	// entries (container:redis). Read
 	//; without it the key is ignored.
 	Real []string `json:"real,omitempty" yaml:"real,omitempty" mapstructure:"real"`
 	// TimeForm turns on the learn step's time default under the proven
@@ -530,13 +530,13 @@ type Test struct {
 	AppReadyProbeAddr string              `json:"appReadyProbeAddr" yaml:"appReadyProbeAddr" mapstructure:"appReadyProbeAddr"` // optional host:port TCP-polled after the --delay floor (bounded by healthPollTimeout) before firing the first test — the TCP-accept analog of healthUrl for apps with no HTTP health endpoint (e.g. a k8s replay pod's app Service, or a native app on a fixed port). Empty preserves the fixed --delay behavior. Unlike test.port it NEVER affects request routing; it is only a readiness probe.
 
 	// SelectedFromCommandLine says SelectedTests is the command line's own
-	// (-t/--test-sets), not keploy.yml's: with the proven switch off, only a
+	// (-t/--test-sets), not keploy.yml's: in older recordings, only a
 	// name the command line gave that is not recorded is refused; one
 	// keploy.yml inherited is left out with a warning (Replayer.selectTestSets).
 	SelectedFromCommandLine bool `json:"-" yaml:"-" mapstructure:"-"`
 
 	// APITimeoutSet says APITimeout is the user's own: --api-timeout, or
-	// test.apiTimeout in keploy.yml. Under the proven switch it is the only
+	// test.apiTimeout in keploy.yml. it is the only
 	// bound on the app's answer to a test case. keploy sets none of its
 	// own (design v14 rule 15, row W1): without it a test waits for the
 	// app's answer however long a loaded machine takes.
@@ -618,7 +618,7 @@ type Test struct {
 	// from keploy.yml.
 	LearnsNoise bool `json:"-" yaml:"-" mapstructure:"-"`
 	// Learn runs the learn step in this replay (design v14 §7.2, row L;
-	// models.OutgoingOptions.Learn), under the proven switch: the agent pairs
+	// models.OutgoingOptions.Learn), : the agent pairs
 	// a call no recorded mock answers exactly with the mock it drifted from,
 	// and the replay writes what it learned onto the recording. Only record's
 	// full round sets it, in memory: the round that replays the build that
@@ -630,7 +630,7 @@ type Test struct {
 	LearnPool bool `json:"-" yaml:"-" mapstructure:"-"`
 	// ShareConcurrent shares, in this replay, the recordings made while
 	// several tests' requests were open (models.Mapping.Groups) between those
-	// tests, under the proven switch and beside Learn: each answers whichever
+	// tests, and beside Learn: each answers whichever
 	// of them makes its call, at most once, and the set's end settles which
 	// test made each (models.SetShares). Only the replay whose round pins
 	// what it settles onto mappings.yaml sets it, in memory: keploy record's
@@ -665,7 +665,7 @@ type Test struct {
 	// -> reason. Set at run time by whatever fills IgnoredTests with a reason
 	// (the proven model's verdicts gate, or a cloud replay skipping a test with
 	// no mapping entry), never read from keploy.yml. The replayer writes it
-	// into the IGNORED result's SkipReason, with the proven switch on or off.
+	// into the IGNORED result's SkipReason.
 	SkipReasons map[string]map[string]string `json:"-" yaml:"-" mapstructure:"-"`
 	// SkipKinds names the kind of each skip SkipReasons gives a reason for, by
 	// the same test set -> test case, so the run does not call a skip that is

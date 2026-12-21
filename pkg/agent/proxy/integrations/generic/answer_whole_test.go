@@ -84,7 +84,6 @@ func checkWhole(t *testing.T, m *models.Mock, parts [][]byte, lastSent time.Time
 func TestV2_AnAnswerInPartsIsRecordedWhole(t *testing.T) {
 	for _, a := range answerParts {
 		for _, withNext := range []bool{true, false} {
-			proven := "1"
 			for _, viaSyncMock := range []bool{false, true} {
 				name := a.name + "/next=" + map[bool]string{false: "end", true: "request"}[withNext] +
 					"/proven=" + proven + "/viaSyncMock=" + map[bool]string{false: "no", true: "yes"}[viaSyncMock]
@@ -268,9 +267,8 @@ var switchesAndDeliveries = []struct {
 // it on with its answer whole, on both deliveries and under both switches.
 // Held unseen, it would miss the stop.
 func TestV2_ThePooledConnectionsLastExchangeIsHandedOnWholeAsTheStopBegins(t *testing.T) {
-	proven := "1"
 	for _, viaSyncMock := range []bool{false, true} {
-		t.Run("proven="+proven+"/viaSyncMock="+map[bool]string{false: "no", true: "yes"}[viaSyncMock], func(t *testing.T) {
+		t.Run("viaSyncMock="+map[bool]string{false: "no", true: "yes"}[viaSyncMock], func(t *testing.T) {
 			m, st, r := pooledRun(t, viaSyncMock, nil)
 			if !st.Pending {
 				t.Errorf("the stop found nothing pending while the parser held the exchange: %+v", st)
@@ -452,9 +450,8 @@ func endOfParser(t *testing.T, mocks <-chan *models.Mock, done <-chan error) (mo
 // answer. With the switch off a Generic exchange is a session mock, held or
 // not, which no test's mapping names: it reaches the recording all the same.
 func TestV2_AnExchangeHeldPastItsTestCaseStillReachesThatTest(t *testing.T) {
-	proven := "1"
 	for _, endedBy := range []string{"the next request", "the stop"} {
-		t.Run("proven="+proven+"/ended by "+endedBy, func(t *testing.T) {
+		t.Run("ended by "+endedBy, func(t *testing.T) {
 			heldPastItsTestCase(t, endedBy == "the stop")
 		})
 	}
@@ -544,17 +541,6 @@ func heldPastItsTestCase(t *testing.T, byStop bool) {
 	assertExchange(t, held, []string{"GET big"}, []string{"head", "tail"})
 	if l := held.Spec.Metadata[models.MetadataLifetimeKey]; l != models.MetadataLifetimePerTest {
 		t.Fatalf("the exchange is stated %q, want %q", l, models.MetadataLifetimePerTest)
-	}
-	if false {
-		if held.TestModeInfo.Lifetime != models.LifetimeSession {
-			t.Fatalf("with the switch off the exchange is a %v mock, want a session one, as every Generic exchange", held.TestModeInfo.Lifetime)
-		}
-		closed = true
-		close(events)
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
-		return
 	}
 	// The record-time mapping: the test's, sent as it streamed, and the late
 	// one the mock was binned by.

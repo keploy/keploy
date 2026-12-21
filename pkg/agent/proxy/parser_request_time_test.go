@@ -73,14 +73,10 @@ func TestEveryRegisteredParsersRecorderStampsEachMocksRequestTime(t *testing.T) 
 				names = append(names, name)
 			}
 			sort.Strings(names)
-			on := "1"
-			t.Run("proven="+on, func(t *testing.T) {
-				_ = on
-				checkStamped(t, kind, rec, ex)
-				for _, name := range names {
-					t.Run(name, func(t *testing.T) { checkStamped(t, kind, rec, paths[name]) })
-				}
-			})
+			checkStamped(t, kind, rec, ex)
+			for _, name := range names {
+				t.Run(name, func(t *testing.T) { checkStamped(t, kind, rec, paths[name]) })
+			}
 		})
 	}
 }

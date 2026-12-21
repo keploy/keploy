@@ -974,7 +974,6 @@ func (h markedHooks) SimulateRequest(ctx context.Context, tc *models.TestCase, i
 // agent's listen count before it starts it: the set is ready on its own
 // start's listen, never on the earlier one's still live on the port.
 func TestUnderTheSwitchARestartedSetIsMarkedBeforeItsApplicationStarts(t *testing.T) {
-	setSwitch(t, true)
 	wake := manualWake(t)
 	stallLimit(t, 1<<30)
 	h := newPartialRunHarness(t, 1, 0)
@@ -1323,7 +1322,6 @@ func TestUnderTheSwitchAStopDuringTheMarkIsAStop(t *testing.T) {
 // A set under the switch whose application never gets ready sends none of
 // its tests, and is not judged, through RunTestSet.
 func TestUnderTheSwitchASetWhoseAppNeverGetsReadySendsNothing(t *testing.T) {
-	setSwitch(t, true)
 	wake := manualWake(t)
 	stallLimit(t, 3)
 	h := newPartialRunHarness(t, 2, 0)
@@ -1364,7 +1362,6 @@ func healthCounter(t *testing.T) (string, *atomic.Int32) {
 // An application keploy did not start (no command), under the switch, is
 // waited for by its --health-url before the first test, through RunTestSet.
 func TestUnderTheSwitchAnAppWithNoCommandIsWaitedForByItsHealthURL(t *testing.T) {
-	setSwitch(t, true)
 	stopWakes := autoWake(t)
 	defer stopWakes()
 	h := newPartialRunHarness(t, 1, 0)
@@ -1378,7 +1375,6 @@ func TestUnderTheSwitchAnAppWithNoCommandIsWaitedForByItsHealthURL(t *testing.T)
 
 // So is an application at a --base-path.
 func TestUnderTheSwitchABasePathAppIsWaitedForByItsHealthURL(t *testing.T) {
-	setSwitch(t, true)
 	stopWakes := autoWake(t)
 	defer stopWakes()
 	app := newBPApp(t)
@@ -1595,7 +1591,6 @@ func TestUnderTheSwitchTheMarkIsTheAgentsCount(t *testing.T) {
 // the YAML report store, which keploy test uses and which fails the read of
 // a set with none.
 func TestUnderTheSwitchANotJudgedSetSaysWhyOnce(t *testing.T) {
-	setSwitch(t, true)
 	stopWakes := autoWake(t)
 	defer stopWakes()
 	stallLimit(t, 2)

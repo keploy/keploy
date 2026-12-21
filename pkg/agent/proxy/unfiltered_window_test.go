@@ -652,67 +652,62 @@ func TestUnfilteredWindow_MissAnnotation_And_WrapperUnwrap(t *testing.T) {
 	registerTestWindowExtractor(t)
 	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 
-	proven := "1"
-	t.Run("proven="+proven, func(t *testing.T) {
-		if got := true; got != (proven == "1") {
-			t.Fatalf("true=%v, want %v", got, proven == "1")
-		}
+	if got := true; got != ("1" == "1") {
+		t.Fatalf("true=%v, want %v", got, "1" == "1")
+	}
 
-		mocks := make([]*models.Mock, 200)
-		for i := 0; i < 200; i++ {
-			mocks[i] = makeTestWindowMock(fmt.Sprintf("ma-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), map[string]string{
-				"wkey": fmt.Sprintf("mak-%d", i),
-			})
-		}
-		disk := newTestWindowDisk(t, mocks)
-		win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
-		if err != nil {
-			t.Fatalf("NewUnfilteredWindow: %v", err)
-		}
-		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
-		mm.SetUnfilteredWindow(win)
-		mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+	mocks := make([]*models.Mock, 200)
+	for i := 0; i < 200; i++ {
+		mocks[i] = makeTestWindowMock(fmt.Sprintf("ma-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), map[string]string{
+			"wkey": fmt.Sprintf("mak-%d", i),
+		})
+	}
+	disk := newTestWindowDisk(t, mocks)
+	win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
 
-		// Wrap mm in both *heldScope (PROVEN=1) and *scopedMockDb!
-		mm.ServeExactTest("t1", nil)
-		held, _ := mm.HoldToRound(mm.MarkCallRound())
-		scoped := &scopedMockDb{MockMemDb: held}
+	// Wrap mm in both *heldScope (PROVEN=1) and *scopedMockDb!
+	mm.ServeExactTest("t1", nil)
+	held, _ := mm.HoldToRound(mm.MarkCallRound())
+	scoped := &scopedMockDb{MockMemDb: held}
 
-		ann := integrations.WindowMissAnnotation(scoped, testWindowKind)
-		if !strings.Contains(ann, "loaded of 200 unfiltered mocks") {
-			t.Fatalf("WindowMissAnnotation through scoped->held->MockManager = %q, want 'closest among N loaded of 200 unfiltered mocks'", ann)
-		}
-		end := integrations.BeginWindowCall(scoped)
-		if win.InFlight() != 1 {
-			t.Fatalf("BeginWindowCall through wrappers did not increment inFlight")
-		}
-		if err := integrations.EnsureWindowCohort(scoped, testWindowKind, "mak-199"); err != nil {
-			t.Fatalf("EnsureWindowCohort through wrappers: %v", err)
-		}
-		end()
-		if win.InFlight() != 0 {
-			t.Fatalf("BeginWindowCall release did not decrement inFlight")
-		}
-		win.mu.Lock()
-		_, ok := win.residentByName["ma-0199"]
-		win.mu.Unlock()
-		if !ok {
-			t.Fatalf("ma-0199 was not admitted via EnsureWindowCohort through scoped->held wrappers")
-		}
+	ann := integrations.WindowMissAnnotation(scoped, testWindowKind)
+	if !strings.Contains(ann, "loaded of 200 unfiltered mocks") {
+		t.Fatalf("WindowMissAnnotation through scoped->held->MockManager = %q, want 'closest among N loaded of 200 unfiltered mocks'", ann)
+	}
+	end := integrations.BeginWindowCall(scoped)
+	if win.InFlight() != 1 {
+		t.Fatalf("BeginWindowCall through wrappers did not increment inFlight")
+	}
+	if err := integrations.EnsureWindowCohort(scoped, testWindowKind, "mak-199"); err != nil {
+		t.Fatalf("EnsureWindowCohort through wrappers: %v", err)
+	}
+	end()
+	if win.InFlight() != 0 {
+		t.Fatalf("BeginWindowCall release did not decrement inFlight")
+	}
+	win.mu.Lock()
+	_, ok := win.residentByName["ma-0199"]
+	win.mu.Unlock()
+	if !ok {
+		t.Fatalf("ma-0199 was not admitted via EnsureWindowCohort through scoped->held wrappers")
+	}
 
-		// Under real KEPLOY_PROVEN=1 exact serving, FilterWindowChunk on
-		// both MockManager and heldScope MUST call v.keep (enforcing exactView.shows),
-		// dropping off-heap mocks not shown to open test "t1" (prevents infinite retry loop).
-		if proven == "1" {
-			otherMock := makeTestWindowMock("other-test-session", testWindowKind, base.Add(50*time.Second), nil)
-			if got := mm.FilterWindowChunk([]*models.Mock{otherMock}); len(got) != 0 {
-				t.Fatalf("MockManager.FilterWindowChunk returned %d unshown mocks under ServeExactTest, want 0", len(got))
-			}
-			if got := held.(integrations.WindowChunkFilter).FilterWindowChunk([]*models.Mock{otherMock}); len(got) != 0 {
-				t.Fatalf("heldScope.FilterWindowChunk returned %d unshown mocks under ServeExactTest, want 0", len(got))
-			}
-		}
-	})
+	// Under real KEPLOY_PROVEN=1 exact serving, FilterWindowChunk on
+	// both MockManager and heldScope MUST call v.keep (enforcing exactView.shows),
+	// dropping off-heap mocks not shown to open test "t1" (prevents infinite retry loop).
+	otherMock := makeTestWindowMock("other-test-session", testWindowKind, base.Add(50*time.Second), nil)
+	if got := mm.FilterWindowChunk([]*models.Mock{otherMock}); len(got) != 0 {
+		t.Fatalf("MockManager.FilterWindowChunk returned %d unshown mocks under ServeExactTest, want 0", len(got))
+	}
+	if got := held.(integrations.WindowChunkFilter).FilterWindowChunk([]*models.Mock{otherMock}); len(got) != 0 {
+		t.Fatalf("heldScope.FilterWindowChunk returned %d unshown mocks under ServeExactTest, want 0", len(got))
+	}
 }
 
 // TestUnfilteredWindow_DNSStatelessBackstop_And_GiantCohortStreaming verifies
@@ -1016,58 +1011,55 @@ func TestUnfilteredWindow_OutsideState_ResTimestampAndStaleWindowRefusal(t *test
 	registerTestWindowExtractor(t)
 	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 
-	proven := "1"
-	t.Run("proven="+proven, func(t *testing.T) {
-		if got := true; got != (proven == "1") {
-			t.Fatalf("true=%v, want %v", got, proven == "1")
-		}
+	if got := true; got != ("1" == "1") {
+		t.Fatalf("true=%v, want %v", got, "1" == "1")
+	}
 
-		mocks := make([]*models.Mock, 150)
-		for i := 0; i < 150; i++ {
-			mocks[i] = makeTestWindowMock(fmt.Sprintf("outs-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), map[string]string{
-				"wkey": fmt.Sprintf("outsk-%d", i),
-			})
-		}
-		disk := newTestWindowDisk(t, mocks)
-		win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
-		if err != nil {
-			t.Fatalf("NewUnfilteredWindow: %v", err)
-		}
-		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
-		defer mm.Close()
-		mm.SetUnfilteredWindow(win)
-		mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
-		mm.SetFilteredMocksWithMappingWindow(nil, nil, base, base.Add(2*time.Second))
-		mm.prepareOutside()
+	mocks := make([]*models.Mock, 150)
+	for i := 0; i < 150; i++ {
+		mocks[i] = makeTestWindowMock(fmt.Sprintf("outs-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), map[string]string{
+			"wkey": fmt.Sprintf("outsk-%d", i),
+		})
+	}
+	disk := newTestWindowDisk(t, mocks)
+	win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	defer mm.Close()
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base, base.Add(2*time.Second))
+	mm.prepareOutside()
 
-		// (1) Mismatched ResTimestampMock on off-heap mock outs-0149 MUST be refused!
-		bad := mocks[149].DeepCopy()
-		bad.TestModeInfo.ID = 149
-		bad.Spec.ResTimestampMock = bad.Spec.ResTimestampMock.Add(42 * time.Second)
-		if v := mm.consumeOutside(bad, true); v != exactRefused {
-			t.Fatalf("consumeOutside accepted mismatched ResTimestampMock: got %v, want exactRefused", v)
-		}
-		if v, _ := mm.consumeBetween(bad); v != exactRefused {
-			t.Fatalf("consumeBetween accepted mismatched ResTimestampMock: got %v, want exactRefused", v)
-		}
+	// (1) Mismatched ResTimestampMock on off-heap mock outs-0149 MUST be refused!
+	bad := mocks[149].DeepCopy()
+	bad.TestModeInfo.ID = 149
+	bad.Spec.ResTimestampMock = bad.Spec.ResTimestampMock.Add(42 * time.Second)
+	if v := mm.consumeOutside(bad, true); v != exactRefused {
+		t.Fatalf("consumeOutside accepted mismatched ResTimestampMock: got %v, want exactRefused", v)
+	}
+	if v, _ := mm.consumeBetween(bad); v != exactRefused {
+		t.Fatalf("consumeBetween accepted mismatched ResTimestampMock: got %v, want exactRefused", v)
+	}
 
-		// Exact matching off-heap mock outs-0149 MUST still be accepted (st.admitted not poisoned)!
-		good := mocks[149].DeepCopy()
-		good.TestModeInfo.ID = 149
-		if v := mm.consumeOutside(good, true); v != exactServed {
-			t.Fatalf("consumeOutside refused valid off-heap mock after bad probe: got %v, want exactServed", v)
-		}
+	// Exact matching off-heap mock outs-0149 MUST still be accepted (st.admitted not poisoned)!
+	good := mocks[149].DeepCopy()
+	good.TestModeInfo.ID = 149
+	if v := mm.consumeOutside(good, true); v != exactServed {
+		t.Fatalf("consumeOutside refused valid off-heap mock after bad probe: got %v, want exactServed", v)
+	}
 
-		// (2) Explicit non-windowed SetMocksWithWindow MUST detach prior epoch's UnfilteredWindow!
-		replacement := makeTestWindowMock("explicit-ep2", testWindowKind, base.Add(500*time.Second), nil)
-		mm.SetMocksWithWindow(nil, []*models.Mock{replacement}, models.BaseTime, base.Add(2*time.Hour))
-		mm.prepareOutside()
-		staleOff := mocks[148].DeepCopy()
-		staleOff.TestModeInfo.ID = 148
-		if v := mm.consumeOutside(staleOff, true); v != exactRefused {
-			t.Fatalf("consumeOutside accepted stale-window off-heap mock after explicit SetMocksWithWindow: got %v, want exactRefused", v)
-		}
-	})
+	// (2) Explicit non-windowed SetMocksWithWindow MUST detach prior epoch's UnfilteredWindow!
+	replacement := makeTestWindowMock("explicit-ep2", testWindowKind, base.Add(500*time.Second), nil)
+	mm.SetMocksWithWindow(nil, []*models.Mock{replacement}, models.BaseTime, base.Add(2*time.Hour))
+	mm.prepareOutside()
+	staleOff := mocks[148].DeepCopy()
+	staleOff.TestModeInfo.ID = 148
+	if v := mm.consumeOutside(staleOff, true); v != exactRefused {
+		t.Fatalf("consumeOutside accepted stale-window off-heap mock after explicit SetMocksWithWindow: got %v, want exactRefused", v)
+	}
 }
 
 // TestUnfilteredWindow_DNSOrderAndFailClosedSERVFAIL verifies both:

@@ -37,17 +37,6 @@ func missesByTest(reads ...func() ([]models.UnmatchedCall, error)) func() ([]mod
 	}
 }
 
-func setSwitch(t *testing.T, on bool) {
-	t.Helper()
-}
-
-func switchName(on bool) string {
-	if on {
-		return "switch on"
-	}
-	return "switch off"
-}
-
 // sessionTierHTTP is the mock an ordinary recording of an HTTP app produces:
 // tagged HTTP_CLIENT, which DeriveLifetime's lax kind fallback makes
 // session-tier, so today's tier-based assertion never checks it.
@@ -85,34 +74,24 @@ func resultOf(t *testing.T, h *prRun, name string) models.TestResult {
 // Under the switch eligibility is membership: the test owns the mock, did not
 // consume it, and fails, and so does its set.
 func TestRunTestSet_UnconsumedTestMockFailsTheTest(t *testing.T) {
-	on := true
-	t.Run(switchName(on), func(t *testing.T) {
-		setSwitch(t, on)
-		h := newPartialRunHarness(t, 1, 0)
-		if m := sessionTierHTTP("mock-1"); m.TestModeInfo.Lifetime != models.LifetimeSession {
-			t.Fatalf("precondition: the fixture must be session-tier, got %s", m.TestModeInfo.Lifetime)
-		}
-		mappedTo(h, sessionTierHTTP("mock-1"))
+	h := newPartialRunHarness(t, 1, 0)
+	if m := sessionTierHTTP("mock-1"); m.TestModeInfo.Lifetime != models.LifetimeSession {
+		t.Fatalf("precondition: the fixture must be session-tier, got %s", m.TestModeInfo.Lifetime)
+	}
+	mappedTo(h, sessionTierHTTP("mock-1"))
 
-		status := h.run(t)
-		got := resultOf(t, h, "test-1")
-		if !on {
-			if status != models.TestSetStatusPassed || got.Status != models.TestStatusPassed || got.Result.DepsChecked || got.FailureInfo.UnconsumedMocks != nil {
-				t.Fatalf("switch off: set %s, test %s, checked %v, unconsumed %v; want PASSED, PASSED, not checked (today's tier filter), none named", status, got.Status, got.Result.DepsChecked, got.FailureInfo.UnconsumedMocks)
-			}
-			return
-		}
-		if status != models.TestSetStatusFailed || got.Status != models.TestStatusFailed {
-			t.Fatalf("set %s, test %s; a test that did not make a recorded call must fail, and its set with it", status, got.Status)
-		}
-		if !got.Result.DepsChecked || len(models.MissingDepNames(got.Result.DepResult)) != 1 {
-			t.Fatalf("checked %v, rows %+v; the report must say which recorded call was not made", got.Result.DepsChecked, got.Result.DepResult)
-		}
-		// The evidence names the mock, not only a display row.
-		if want := []models.UnconsumedMock{{Name: "mock-1", Kind: string(models.HTTP)}}; !reflect.DeepEqual(got.FailureInfo.UnconsumedMocks, want) {
-			t.Fatalf("unconsumed mocks %+v, want %+v", got.FailureInfo.UnconsumedMocks, want)
-		}
-	})
+	status := h.run(t)
+	got := resultOf(t, h, "test-1")
+	if status != models.TestSetStatusFailed || got.Status != models.TestStatusFailed {
+		t.Fatalf("set %s, test %s; a test that did not make a recorded call must fail, and its set with it", status, got.Status)
+	}
+	if !got.Result.DepsChecked || len(models.MissingDepNames(got.Result.DepResult)) != 1 {
+		t.Fatalf("checked %v, rows %+v; the report must say which recorded call was not made", got.Result.DepsChecked, got.Result.DepResult)
+	}
+	// The evidence names the mock, not only a display row.
+	if want := []models.UnconsumedMock{{Name: "mock-1", Kind: string(models.HTTP)}}; !reflect.DeepEqual(got.FailureInfo.UnconsumedMocks, want) {
+		t.Fatalf("unconsumed mocks %+v, want %+v", got.FailureInfo.UnconsumedMocks, want)
+	}
 }
 
 // The control the row needs: a test that did make its recorded call passes
@@ -120,7 +99,6 @@ func TestRunTestSet_UnconsumedTestMockFailsTheTest(t *testing.T) {
 // consumed-side filter drops; if the two sides disagreed the consumed call
 // would read as unconsumed and a healthy test would go red.
 func TestRunTestSet_ConsumedTestMockPasses(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 1, 0)
 	mappedTo(h, sessionTierHTTP("mock-1"))
 	h.replayer.hookImpl = prHooks{consumed: []models.MockState{{Name: "mock-1", Kind: models.HTTP, Type: "HTTP_CLIENT", Lifetime: models.LifetimeSession}}}
@@ -133,7 +111,6 @@ func TestRunTestSet_ConsumedTestMockPasses(t *testing.T) {
 // A protocol-phase mock in a mapping (a handshake the recorder tagged config)
 // is not a test mock: not consuming it in a test fails nothing.
 func TestRunTestSet_ProtocolPhaseMockIsNotOwned(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 1, 0)
 	mappedTo(h, &models.Mock{Name: "handshake", Kind: models.Postgres, Spec: models.MockSpec{Metadata: map[string]string{"type": "config"}}})
 
@@ -208,9 +185,7 @@ func TestRunTestSet_HookVerdictsDriveTheSet(t *testing.T) {
 		{"the hook passes a failed test", true, setStatus("test-1", models.TestStatusPassed), models.TestSetStatusFailed, models.TestSetStatusPassed, 1, 0},
 		{"the hook fails a passed test", false, setStatus("test-1", models.TestStatusFailed), models.TestSetStatusPassed, models.TestSetStatusFailed, 0, 1},
 	} {
-		on := true
-		t.Run(tc.name+"/"+switchName(on), func(t *testing.T) {
-			setSwitch(t, on)
+		t.Run(tc.name, func(t *testing.T) {
 			h := newPartialRunHarness(t, 2, 0)
 			hooks := prHooks{}
 			if tc.wrongBody {
@@ -220,14 +195,12 @@ func TestRunTestSet_HookVerdictsDriveTheSet(t *testing.T) {
 
 			status := h.run(t)
 			wantStatus, wantF := tc.off, tc.offF
-			if on {
-				wantStatus, wantF = tc.on, tc.onF
-			}
+			wantStatus, wantF = tc.on, tc.onF
 			rep := h.report.report
 			if status != wantStatus || rep.Failure != wantF || rep.Success+rep.Failure != 2 {
 				t.Fatalf("set %s (passed %d, failed %d); want %s with %d failed", status, rep.Success, rep.Failure, wantStatus, wantF)
 			}
-			if on && h.replayer.totalTestFailed != wantF {
+			if true && h.replayer.totalTestFailed != wantF {
 				t.Fatalf("run total failed %d, want %d: the exit code reads it", h.replayer.totalTestFailed, wantF)
 			}
 		})
@@ -236,34 +209,25 @@ func TestRunTestSet_HookVerdictsDriveTheSet(t *testing.T) {
 
 // The streaming pass owns test mocks too.
 func TestRunTestSet_StreamingTestFailsOnAnUnconsumedTestMock(t *testing.T) {
-	on := true
-	t.Run(switchName(on), func(t *testing.T) {
-		setSwitch(t, on)
-		h := newPartialRunHarness(t, 1, 0)
-		h.streaming("test-1")
-		mappedTo(h, sessionTierHTTP("mock-1"))
+	h := newPartialRunHarness(t, 1, 0)
+	h.streaming("test-1")
+	mappedTo(h, sessionTierHTTP("mock-1"))
 
-		status := h.run(t)
-		want, wantSet := models.TestStatusPassed, models.TestSetStatusPassed
-		if on {
-			want, wantSet = models.TestStatusFailed, models.TestSetStatusFailed
-		}
-		got := resultOf(t, h, "test-1")
-		if got.Status != want || status != wantSet {
-			t.Fatalf("test %s, set %s; want %s, %s", got.Status, status, want, wantSet)
-		}
-		if !on {
-			return
-		}
-		// Its report says why, as a main-loop test's does: the presence
-		// row, the category, and the mock by name.
-		if !got.Result.DepsChecked || len(models.MissingDepNames(got.Result.DepResult)) != 1 || !hasCategory(got, models.DependencyMissing) {
-			t.Fatalf("checked %v, rows %+v, categories %v; a streamed test failed by an unconsumed test mock must say which call was not made", got.Result.DepsChecked, got.Result.DepResult, got.FailureInfo.Category)
-		}
-		if len(got.FailureInfo.UnconsumedMocks) != 1 || got.FailureInfo.UnconsumedMocks[0].Name != "mock-1" {
-			t.Fatalf("unconsumed mocks %+v, want mock-1", got.FailureInfo.UnconsumedMocks)
-		}
-	})
+	status := h.run(t)
+	want, wantSet := models.TestStatusPassed, models.TestSetStatusPassed
+	want, wantSet = models.TestStatusFailed, models.TestSetStatusFailed
+	got := resultOf(t, h, "test-1")
+	if got.Status != want || status != wantSet {
+		t.Fatalf("test %s, set %s; want %s, %s", got.Status, status, want, wantSet)
+	}
+	// Its report says why, as a main-loop test's does: the presence
+	// row, the category, and the mock by name.
+	if !got.Result.DepsChecked || len(models.MissingDepNames(got.Result.DepResult)) != 1 || !hasCategory(got, models.DependencyMissing) {
+		t.Fatalf("checked %v, rows %+v, categories %v; a streamed test failed by an unconsumed test mock must say which call was not made", got.Result.DepsChecked, got.Result.DepResult, got.FailureInfo.Category)
+	}
+	if len(got.FailureInfo.UnconsumedMocks) != 1 || got.FailureInfo.UnconsumedMocks[0].Name != "mock-1" {
+		t.Fatalf("unconsumed mocks %+v, want mock-1", got.FailureInfo.UnconsumedMocks)
+	}
 }
 
 // consumedReadFails stands in for an agent whose consumed-mock read fails.
@@ -277,34 +241,24 @@ func (consumedReadFails) GetConsumedMocks(context.Context) ([]models.MockState, 
 // read: under the switch its set is not judged, rather than passing on
 // evidence nobody saw.
 func TestRunTestSet_UnreadConsumptionLeavesTheSetUnjudged(t *testing.T) {
-	on := true
-	t.Run(switchName(on), func(t *testing.T) {
-		setSwitch(t, on)
-		h := newPartialRunHarness(t, 1, 0)
-		mappedTo(h, sessionTierHTTP("mock-1"))
-		h.replayer.hookImpl = consumedReadFails{}
+	h := newPartialRunHarness(t, 1, 0)
+	mappedTo(h, sessionTierHTTP("mock-1"))
+	h.replayer.hookImpl = consumedReadFails{}
 
-		status := h.run(t)
-		if !on {
-			if status != models.TestSetStatusPassed {
-				t.Fatalf("switch off: set %s, want PASSED as today", status)
-			}
-			return
-		}
-		if status != models.TestSetStatusInternalErr {
-			t.Fatalf("set %s; want INTERNAL_ERR, neither PASSED nor FAILED", status)
-		}
-		if reason := h.report.report.FailureReason; !strings.Contains(reason, "not judged") || !strings.Contains(reason, "test-1") {
-			t.Fatalf("failure reason %q does not say the set is not judged, and for which test", reason)
-		}
-		if !resultOf(t, h, "test-1").FailureInfo.TestMocksUnread {
-			t.Fatal("test-1's row does not say what it consumed could not be read: a hook or a judge would read its PASSED as a verdict")
-		}
-		// Not judged, not broken: the run goes on to the next set.
-		if !h.replayer.notJudged("test-set-0") || abortAfterTestSet(status, utils.Native, h.replayer.notJudged("test-set-0")) {
-			t.Fatal("an unjudged set must be marked so that the run goes on to the next set")
-		}
-	})
+	status := h.run(t)
+	if status != models.TestSetStatusInternalErr {
+		t.Fatalf("set %s; want INTERNAL_ERR, neither PASSED nor FAILED", status)
+	}
+	if reason := h.report.report.FailureReason; !strings.Contains(reason, "not judged") || !strings.Contains(reason, "test-1") {
+		t.Fatalf("failure reason %q does not say the set is not judged, and for which test", reason)
+	}
+	if !resultOf(t, h, "test-1").FailureInfo.TestMocksUnread {
+		t.Fatal("test-1's row does not say what it consumed could not be read: a hook or a judge would read its PASSED as a verdict")
+	}
+	// Not judged, not broken: the run goes on to the next set.
+	if !h.replayer.notJudged("test-set-0") || abortAfterTestSet(status, utils.Native, h.replayer.notJudged("test-set-0")) {
+		t.Fatal("an unjudged set must be marked so that the run goes on to the next set")
+	}
 }
 
 // failsNthConsumedRead is prHooks whose nth read of what was consumed fails:
@@ -326,7 +280,6 @@ func (h failsNthConsumedRead) GetConsumedMocks(ctx context.Context) ([]models.Mo
 // A streamed test whose consumption after the stream could not be read has no
 // verdict either: its set is not judged, and its row says so.
 func TestRunTestSet_AStreamedTestWhoseLastReadFailedLeavesTheSetUnjudged(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 1, 0)
 	h.streaming("test-1")
 	mappedTo(h, sessionTierHTTP("mock-1"))
@@ -347,7 +300,6 @@ func TestRunTestSet_AStreamedTestWhoseLastReadFailedLeavesTheSetUnjudged(t *test
 // cycle runs again, the passing tests only, when one of its tests failed:
 // test-2 fails on its answer.
 func TestRunTestSet_AnUnreadConsumptionALaterCycleReadLeavesTheSetJudged(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.config.RetryPassing = true
 	mappedTo(h, sessionTierHTTP("mock-1"))
@@ -421,13 +373,11 @@ func TestConsumedOutsideAssertionLeavesOutACredit(t *testing.T) {
 	credit := models.MockState{Name: "m-out", Kind: models.MySQL, Type: "mocks", Lifetime: models.LifetimePerTest, CreditTo: "outer", CreditReplaces: "m-in"}
 	own := credit
 	own.CreditTo, own.CreditReplaces = "", ""
-	on := true
-	setSwitch(t, on)
 	if !consumedOutsideAssertion(credit) {
-		t.Errorf("switch %v: a mock credited to another test is inside the running test's assertion", on)
+		t.Errorf("switch %v: a mock credited to another test is inside the running test's assertion", true)
 	}
 	if consumedOutsideAssertion(own) {
-		t.Errorf("switch %v: the running test's own per-test consume is outside its assertion", on)
+		t.Errorf("switch %v: the running test's own per-test consume is outside its assertion", true)
 	}
 }
 
@@ -449,7 +399,6 @@ func TestUnconsumedTestMocks(t *testing.T) {
 // A set whose tests' consumption could not be read and one of whose tests'
 // misses could not all be read is not judged for both, and says both.
 func TestRunTestSet_ANotJudgedSetGivesEveryReason(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 1, 0)
 	mappedTo(h, sessionTierHTTP("mock-1"))
 	h.replayer.hookImpl = consumedReadFails{}
@@ -482,9 +431,7 @@ func TestRunTestSet_AStreamedTestWithAnUnconsumedTestMockIsNeverObsolete(t *test
 		{"the answer failed", `{"orders":[{"id":"ord_OTHER","status":"paid"}]}`, models.TestStatusObsolete},
 		{"the answer matched", expected, models.TestStatusPassed},
 	} {
-		on := true
-		t.Run(c.name+"/"+switchName(on), func(t *testing.T) {
-			setSwitch(t, on)
+		t.Run(c.name, func(t *testing.T) {
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 				mux.HandleFunc("/feed", func(w http.ResponseWriter, r *http.Request) {
 					a.record(r)
@@ -510,17 +457,12 @@ func TestRunTestSet_AStreamedTestWithAnUnconsumedTestMockIsNeverObsolete(t *test
 			// Its console is pinned in TestRunTestSet_AProvenFailurePrintsNoPassLine.
 			st := h.run(t)
 			want := c.off
-			if on {
-				want = models.TestStatusFailed
-			}
+			want = models.TestStatusFailed
 			if r := h.result(t, "test-1"); r.Status != want {
 				t.Fatalf("test-1: %s, want %s — %s", r.Status, want, why(r))
 			}
-			if (st == models.TestSetStatusFailed) != on {
+			if (st == models.TestSetStatusFailed) != true {
 				t.Errorf("the set is %s; want it failed exactly under the switch", st)
-			}
-			if !on {
-				return
 			}
 			if want := []models.UnconsumedMock{{Name: "mock-1", Kind: string(models.HTTP)}}; !reflect.DeepEqual(h.result(t, "test-1").FailureInfo.UnconsumedMocks, want) {
 				t.Errorf("unconsumed mocks %+v, want %+v: the evidence names the mock", h.result(t, "test-1").FailureInfo.UnconsumedMocks, want)
@@ -571,19 +513,13 @@ func TestBuildDepResultsNamesEveryMissingMock(t *testing.T) {
 	if len(dep.Missing) != depMissingRowCap+4 || dep.Missing[0].Name != "mock-1" || dep.Missing[len(dep.Missing)-1].Name != fmt.Sprintf("mock-%d", depMissingRowCap+4) {
 		t.Fatalf("missing %d mocks from %v to %v; want every one of the %d, in recorded order", len(dep.Missing), dep.Missing[0], dep.Missing[len(dep.Missing)-1], depMissingRowCap+4)
 	}
-	on := true
-	t.Run(switchName(on), func(t *testing.T) {
-		setSwitch(t, on)
-		r := &models.TestResult{}
-		attachDepResults(r, models.TestStatusFailed, dep, true)
-		want := 0
-		if on {
-			want = len(dep.Missing)
-		}
-		if got := len(r.FailureInfo.UnconsumedMocks); got != want {
-			t.Fatalf("%d unconsumed mocks named, want %d: every one, exactly under the switch", got, want)
-		}
-	})
+	r := &models.TestResult{}
+	attachDepResults(r, models.TestStatusFailed, dep, true)
+	want := 0
+	want = len(dep.Missing)
+	if got := len(r.FailureInfo.UnconsumedMocks); got != want {
+		t.Fatalf("%d unconsumed mocks named, want %d: every one, exactly under the switch", got, want)
+	}
 }
 
 // Under the switch the assertion is asked for whatever the flags say: when it
@@ -600,7 +536,6 @@ func TestWarnDependencyAssertionInertUnderTheSwitch(t *testing.T) {
 		{"streaming tests", true, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, true)
 			core, logs := observer.New(zap.WarnLevel)
 			r := &Replayer{logger: zap.New(core), instrument: tc.instrument, config: &config.Config{}}
 			warned := false
@@ -664,7 +599,6 @@ func TestRunTestSet_AMissingResultRowDoesNotPassTheSet(t *testing.T) {
 		{"and the passed test's row is read twice", "test-1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, true)
 			h := newPartialRunHarness(t, 2, 0)
 			h.replayer.hookImpl = prHooks{wrongBody: map[string]bool{"test-2": true}}
 			h.report.dropOnRead = "test-2"
@@ -682,7 +616,6 @@ func TestRunTestSet_AMissingResultRowDoesNotPassTheSet(t *testing.T) {
 // what it failed on. A test the mock set's divergence demoted to OBSOLETE
 // before the hook was not failed, and the floor leaves it as it is.
 func TestHoldEvidenceFloorHoldsATemplateFailure(t *testing.T) {
-	setSwitch(t, true)
 	tf := []models.TemplateFailure{{Where: "body.id", Placeholder: "{{string .id}}", Why: `must equal "42", got "43"`}}
 	refused := []models.TemplateFailure{{Where: "request body", Placeholder: "{{int .n}}", Why: "no such key", Refused: true}}
 	before := []models.TestResult{
@@ -776,7 +709,6 @@ func TestRunTestSet_AStreamedTestWithAMissFails(t *testing.T) {
 // A test's unconsumed test mock that a sibling consumed is named with that
 // sibling in the report row.
 func TestRunTestSet_AnUnconsumedTestMockNamesTheSiblingThatConsumedIt(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	mappedTo(h, sessionTierHTTP("mock-1"))
 	var calls atomic.Int32
@@ -806,7 +738,6 @@ func (wrongAnswerHooks) SimulateRequest(context.Context, *models.TestCase, strin
 // compared, and a result written for it on another path carries that read:
 // a second read would find the agent's channel drained.
 func TestRunTestSet_AnInternalErrorResultKeepsTheTestsMisses(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 1, 0)
 	h.replayer.hookImpl = wrongAnswerHooks{}
 	h.instr.mockErrorsFor = missesByTest(func() ([]models.UnmatchedCall, error) {
@@ -852,31 +783,24 @@ func TestRunTestSetTalliesWithTheRowsCompleteness(t *testing.T) {
 // its mock set diverges. Demoting it to OBSOLETE would pass a set that fails
 // with the switch off.
 func TestRunTestSet_AStreamedWrongAnswerIsNeverObsoleteUnderTheSwitch(t *testing.T) {
-	on := true
-	t.Run(switchName(on), func(t *testing.T) {
-		setSwitch(t, on)
-		h := newPartialRunHarness(t, 1, 0)
-		h.streaming("test-1")
-		mappedTo(h, sessionTierHTTP("mock-1"))
-		session := func(name string) models.MockState {
-			return models.MockState{Name: name, Kind: models.HTTP, Type: "HTTP_CLIENT", Lifetime: models.LifetimeSession}
-		}
-		h.replayer.hookImpl = prHooks{wrongBody: map[string]bool{"test-1": true}, consumed: []models.MockState{session("mock-1"), session("mock-x")}}
-		core, logs := observer.New(zap.InfoLevel)
-		h.replayer.logger = zap.New(core)
+	h := newPartialRunHarness(t, 1, 0)
+	h.streaming("test-1")
+	mappedTo(h, sessionTierHTTP("mock-1"))
+	session := func(name string) models.MockState {
+		return models.MockState{Name: name, Kind: models.HTTP, Type: "HTTP_CLIENT", Lifetime: models.LifetimeSession}
+	}
+	h.replayer.hookImpl = prHooks{wrongBody: map[string]bool{"test-1": true}, consumed: []models.MockState{session("mock-1"), session("mock-x")}}
+	core, logs := observer.New(zap.InfoLevel)
+	h.replayer.logger = zap.New(core)
 
-		status := h.run(t)
-		if got := resultOf(t, h, "test-1"); got.Status != models.TestStatusFailed || status != models.TestSetStatusFailed {
-			t.Fatalf("test %s, set %s; a wrong answer must fail the test and its set", got.Status, status)
-		}
-		if !on {
-			return
-		}
-		said := logs.FilterMessageSnippet("mock mapping diverged (kept FAILED)").All()
-		if len(said) != 1 || said[0].ContextMap()["kept_failed_by"] != "exact serving" {
-			t.Fatalf("the mismatch was said %+v; want once, kept FAILED, naming exact serving", said)
-		}
-	})
+	status := h.run(t)
+	if got := resultOf(t, h, "test-1"); got.Status != models.TestStatusFailed || status != models.TestSetStatusFailed {
+		t.Fatalf("test %s, set %s; a wrong answer must fail the test and its set", got.Status, status)
+	}
+	said := logs.FilterMessageSnippet("mock mapping diverged (kept FAILED)").All()
+	if len(said) != 1 || said[0].ContextMap()["kept_failed_by"] != "exact serving" {
+		t.Fatalf("the mismatch was said %+v; want once, kept FAILED, naming exact serving", said)
+	}
 }
 
 // clearEvidence is a hook that wipes the evidence against a test and passes it.
@@ -950,7 +874,6 @@ func TestRunTestSet_AHookCannotClearOrSidestepTheEvidence(t *testing.T) {
 // A status that is no verdict counts as failed: a hook that leaves a test
 // PENDING, with nothing against it, does not pass its set.
 func TestRunTestSet_AStatusThatIsNoVerdictFailsTheSet(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.hookImpl = verdictHooks{set: setStatus("test-1", models.TestStatusPending)}
 	if status := h.run(t); status != models.TestSetStatusFailed || h.report.report.Failure != 1 || h.report.report.Success != 1 {
@@ -1214,7 +1137,6 @@ func TestRunTestSet_ARemovedTestIsPutBackAsItWas(t *testing.T) {
 			_ = out
 		}
 	}
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 3, 0)
 	h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": {"test-2"}}
 	h.replayer.hookImpl = verdictHooks{set: drop("test-2")}
@@ -1258,7 +1180,6 @@ func (s sharedRowsDB) GetTestCaseResults(context.Context, string, string) ([]mod
 // does: a hook that passes it and clears the loss gets both put back, with
 // CAPTURE_INCOMPLETE; a hook that quarantines it (IGNORED) is obeyed.
 func TestHoldEvidenceFloorKeepsACaptureLoss(t *testing.T) {
-	setSwitch(t, true)
 	lost := models.CaptureLosses{{Kind: models.CaptureLossPIDMap, Count: 2}}
 	results := []models.TestResult{{TestCaseID: "t", Status: models.TestStatusPassed, FailureInfo: models.FailureInfo{CaptureIncomplete: lost}}}
 	if failed := failTestsWithCaptureLoss(results); len(failed) != 1 || results[0].Status != models.TestStatusFailed || !hasCategory(results[0], models.CaptureIncompleteCategory) {

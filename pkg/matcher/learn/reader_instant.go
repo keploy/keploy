@@ -308,7 +308,7 @@ func byMoment(held, m moment) (ok, fine bool) {
 // application of a recording (Raw.viewOf), read as the recording's answer
 // is (readAnswerMoments: GivenPlaces.answer), each name a copy: kept by the
 // set with the view's words (viewLists.moments), so that it reads the view
-// once. Under the proven switch only: nil with it off, where nothing reads
+// once. only: nil with it off, where nothing reads
 // them.
 func viewAnswerMoments(lv Raw) []givenMoment {
 	out := NewDriftCache().readAnswerMoments(lv)
@@ -331,7 +331,7 @@ func viewAnswerMoments(lv Raw) []givenMoment {
 // recording itself: answer), where m's recording holds no answer
 // (answers), and where keploy cannot tell what F gave there (w.unstated,
 // w.unread: its words say so, and their reader refuses); none with the
-// proven switch off. unread is w.unread, or true where a view its words
+// older recordings. unread is w.unread, or true where a view its words
 // were read from cannot be read again (fail closed).
 func (o Order) viewMoments(m *models.Mock, w givenWords, answers bool) (moments []givenMoment, unread bool) {
 	if o.t == nil || !answers || w.unstated || w.unread {

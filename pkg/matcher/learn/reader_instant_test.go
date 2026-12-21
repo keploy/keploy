@@ -309,9 +309,8 @@ func TestReaderKeepsRoundFsViewOfASetRecordingsInstants(t *testing.T) {
 	// one keploy cannot tell: its words say unread, the fail-closed side.
 	// With the switch off nothing reads a view's instants, so nothing
 	// reads it again: its words stay read, as without the reader.
-	proven := "1"
-	t.Run("a view read for its words and not again, switch "+proven, func(t *testing.T) {
-		viewReadForItsWordsAndNotAgain(t, m, viewAt, proven == "1")
+	t.Run("a view read for its words and not again, switch "+"1", func(t *testing.T) {
+		viewReadForItsWordsAndNotAgain(t, m, viewAt, true)
 	})
 }
 

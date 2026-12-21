@@ -155,21 +155,17 @@ func callOn(t *testing.T, tracker *learn.Tracker, recs []*models.Mock, served *m
 		mm.SetMocksWithWindow(recs, nil, models.BaseTime, time.Now().Add(time.Hour))
 		// The agent opens exact serving only under the proven switch
 		// (service/agent exact_proven.go).
-		if true {
-			mm.ServeExactTest("T", recs)
-		}
+		mm.ServeExactTest("T", recs)
 	} else {
 		// A connection's first exchange (session), served with no test open.
 		mm.SetMocksWithWindow(nil, recs, models.BaseTime, time.Now().Add(time.Hour))
 		// Under the proven switch the agent installs the pool's exact view
 		// whenever no test is open (service/agent exact_proven.go).
-		if true {
-			names := make([]string, 0, len(recs))
-			for _, m := range recs {
-				names = append(names, m.Name)
-			}
-			mm.ServeExactPool(models.PoolKeyNone, names)
+		names := make([]string, 0, len(recs))
+		for _, m := range recs {
+			names = append(names, m.Name)
 		}
+		mm.ServeExactPool(models.PoolKeyNone, names)
 	}
 	tracker.Begin()
 	in := tracker.Lift()

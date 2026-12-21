@@ -58,8 +58,7 @@ func TestRunTestSetComparesAStreamTestCarriedAsJSONByItsBody(t *testing.T) {
 		{name: "a stream of keepalives alone is read past them only under the switch", body: ": ping\n\n", answer: ": ping\n\n" + recorded, passesSwitchOff: true, wantBody: `"sku":"a"`},
 		{name: "a stream not saved is refused", skipped: true, answer: recorded, wantUnread: true},
 	} {
-		on := true
-		sw := map[bool]string{false: "switch-off", true: "switch-on"}[on]
+		sw := map[bool]string{false: "switch-off", true: "switch-on"}[true]
 		t.Run(c.name+"/"+sw, func(t *testing.T) {
 			h := newPartialRunHarness(t, 2, 0)
 			stream := h.cases[1]
@@ -92,7 +91,7 @@ func TestRunTestSetComparesAStreamTestCarriedAsJSONByItsBody(t *testing.T) {
 			if got == nil {
 				t.Fatalf("no result for the stream test; results: %+v", h.report.results)
 			}
-			wantPass := c.wantPass || c.passesSwitchOff && !on
+			wantPass := c.wantPass || c.passesSwitchOff && !true
 			if pass := got.Status == models.TestStatusPassed; pass != wantPass {
 				t.Errorf("status %s; want passed=%v (result body %q)", got.Status, wantPass, got.Res.Body)
 			}
@@ -192,8 +191,7 @@ func TestRunTestSetComparesAResponseWithNoBodyByItsStatusAndHeaders(t *testing.T
 			differs: &answer{status: 200, contentType: "text/event-stream", body: "data: a\n\n"}},
 	} {
 		for _, carried := range []string{"yaml", "json"} {
-			on := true
-			sw := map[bool]string{false: "switch-off", true: "switch-on"}[on]
+			sw := map[bool]string{false: "switch-off", true: "switch-on"}[true]
 			t.Run(c.name+"/"+carried+"/"+sw, func(t *testing.T) {
 				h := newPartialRunHarness(t, 2, 0)
 				tc := h.cases[1]
@@ -275,8 +273,7 @@ func TestRunTestSetEndsARecordedNoContentAnsweredByAnEndlessStream(t *testing.T)
 		{"keepalives", ": " + strings.Repeat("k", frameSize) + "\n\n"},
 		{"events", "data: " + strings.Repeat("x", frameSize) + "\n\n"},
 	} {
-		on := true
-		sw := map[bool]string{false: "switch-off", true: "switch-on"}[on]
+		sw := map[bool]string{false: "switch-off", true: "switch-on"}[true]
 		t.Run(c.name+"/"+sw, func(t *testing.T) {
 			var readOn atomic.Bool
 			app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -371,8 +368,7 @@ func TestRunTestSetAKeepaliveRecordingTheAppHoldsOpen(t *testing.T) {
 			app.Close()
 		})
 		for _, carried := range []string{"yaml", "json"} {
-			on := true
-			sw := map[bool]string{false: "switch-off", true: "switch-on"}[on]
+			sw := map[bool]string{false: "switch-off", true: "switch-on"}[true]
 			t.Run(c.name+"/"+carried+"/"+sw, func(t *testing.T) {
 				h := newPartialRunHarness(t, 2, 0)
 				tc := h.cases[1]
@@ -395,12 +391,6 @@ func TestRunTestSetAKeepaliveRecordingTheAppHoldsOpen(t *testing.T) {
 				}
 				if got == nil {
 					t.Fatalf("no result for the test; results: %+v", h.report.results)
-				}
-				if !on {
-					if got.Status != models.TestStatusPassed {
-						t.Fatalf("status %s, %+v (result body %q); want PASSED: the recorded keepalive came, and with the switch off the comparison stops at the last recorded frame", got.Status, got.FailureInfo, got.Res.Body)
-					}
-					return
 				}
 				if len(got.VerdictUnknown()) == 0 {
 					t.Fatalf("status %s, %+v; want no verdict: the app kept the stream open past its recording", got.Status, got.FailureInfo)

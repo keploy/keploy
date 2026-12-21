@@ -16,7 +16,7 @@ import (
 // before the set's first test, or after its last) that no mock answers is
 // answered by keploy itself: a DNS lookup gets keploy's synthetic answer, a
 // connection is refused or closed. A call outside every test is served, not
-// required: it fails nothing that passed without it (with the proven switch
+// required: it fails nothing that passed without it (in exact serving
 // on, a call that counts against a test still fails the set:
 // before_set_calls.go, unclaimed_calls.go). It was named nowhere: the agent
 // dropped those made before the set's first test with the switch off, and a

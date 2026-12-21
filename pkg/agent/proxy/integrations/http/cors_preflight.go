@@ -13,7 +13,7 @@ import (
 // replay preflights a call again where its record did not, a faster one skips
 // one the record made.
 //
-// So under the proven switch a preflight the server allowed (a 2xx answer) is
+// So a preflight the server allowed (a 2xx answer) is
 // recorded as a phase of the call it guards, as a handshake is: tagged config
 // and stated session lifetime, it is protocol-phase (models.Mock.
 // IsProtocolPhase). A replay serves it to any test, any number of times,
@@ -38,7 +38,7 @@ func isCORSPreflight(req *http.Request) bool {
 
 // corsPreflightPhase reports whether an exchange of req answered with status
 // is recorded as a phase of the call it guards: a CORS preflight the server
-// allowed, under the proven switch.
+// allowed, .
 func corsPreflightPhase(req *http.Request, status int) bool {
 	return isCORSPreflight(req) && status/100 == 2
 }

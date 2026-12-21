@@ -37,7 +37,6 @@ func TestRunTestSet_ACallOutsideEveryTestIsToldWhatItsWholeSetRecorded(t *testin
 			"", "no recording came close to this call, and keploy cannot tell whether the set has one of its shape", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			provenOn(t, true)
 			h := newPartialRunHarness(t, 3, 0)
 			h.mocks.filtered = []*models.Mock{tick}
 			logs := observeSetLogs(h)

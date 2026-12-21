@@ -19,7 +19,7 @@ var ErrNoRealRoute = errors.New("this keploy agent has no mock.real route")
 // RealDepsReq is a run's keploy.yml mock.real, which the CLI hands its agent
 // when the run starts (design v14 §4): the destinations every connection of
 // the run reaches for real, never recorded and never mocked. Sent only under
-// the proven switch.
+// exact serving.
 type RealDepsReq struct {
 	Real []string `json:"real"`
 	// Keep: a later push of the same run (keploy test's next test set). An

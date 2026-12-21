@@ -96,7 +96,7 @@ func streamFormatOfMediaType(mediaType string) HTTPStreamFormat {
 		return HTTPStreamNDJSON
 	case "application/stream+json":
 		// NDJSON by its older name (Spring WebFlux): a stream under the
-		// proven switch, and read whole without it, as it always has been.
+		// exact serving, and read whole without it, as it always has been.
 		return HTTPStreamNDJSON
 
 	case "multipart/x-mixed-replace", "multipart/mixed":
@@ -149,11 +149,11 @@ func splitStreamBody(format HTTPStreamFormat, body string, ts time.Time) []HTTPS
 // events or lines (a multipart one is kept whole, and read by its boundary).
 // A text/plain body is kept whole: its Content-Type is no evidence of a
 // stream. So is an application/stream+json body, byte for byte, with or
-// without the proven switch: under the switch it is a stream by its
+// in older recordings: under the switch it is a stream by its
 // Content-Type, compared by its body split into lines (pkg's expected stream
 // frames), so a recording made with either switch reads the same under both.
 //
-// With the proven switch off an application/octet-stream body is kept as one
+// in older recordings an application/octet-stream body is kept as one
 // frame, as it always has been, which makes it a stream at replay
 // (HTTPStreamOf, framed): the one exception to the rule, which goes at the
 // flip. Under the switch a recording keeps it whole, as the rule says. One

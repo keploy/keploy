@@ -108,13 +108,13 @@ type matchDiag struct {
 	// no-match return.
 	pool []*models.Mock
 	// variable is the evidence of a mock that fits the call but whose
-	// variables do not hold (proven switch; see variables.go): the miss is
+	// variables do not hold (exact serving; see variables.go): the miss is
 	// reported as that, whatever else the cascade found.
 	variable *varProblem
-	// live is where the live request went, set under the proven switch
+	// live is where the live request went, set
 	// (strict.go), so the report can name a destination that differs.
 	live *destination
-	// closest and differs are, under the proven switch, the recording the
+	// closest and differs are, the recording the
 	// strict comparison found closest to the call and the fields in which
 	// it differs (strictServe): the report diffs against that, with those.
 	closest *models.Mock
@@ -146,7 +146,7 @@ func (h *HTTP) matchOf(ctx context.Context, input *req, mockDb, base integration
 		err = errClientGone
 	}
 	if diag != nil {
-		// Under the proven switch a miss names where the call went too
+		// a miss names where the call went too
 		// (strict.go), so its report can name a destination that differs.
 		live := liveDestination(ctx, input)
 		diag.live = &live
@@ -199,19 +199,6 @@ type openAtStopOnlyKey struct{}
 
 func openAtStopOnly(ctx context.Context) bool {
 	v, _ := ctx.Value(openAtStopOnlyKey{}).(bool)
-	return v
-}
-
-// absentHeaderFallbackOnlyKey marks, on a match's context, decodeHTTP's
-// opt-in Pass-1 guarded absent-header-key fallback pass (off by default).
-// It runs strictly AFTER primary strict passes (exact, dynamic-ID, giant
-// coarse, env-rewrite, S12 background), AnswerRepeatRead, session
-// tryReadThrough, and open-at-stop have all missed with zero strict schema
-// survivors, and never or expectContinueRefusedOnly.
-type absentHeaderFallbackOnlyKey struct{}
-
-func absentHeaderFallbackOnly(ctx context.Context) bool {
-	v, _ := ctx.Value(absentHeaderFallbackOnlyKey{}).(bool)
 	return v
 }
 
@@ -805,9 +792,6 @@ func (h *HTTP) matchCascade(ctx context.Context, input *req, mockDb, base integr
 	reread := false
 	openOnly := openAtStopOnly(ctx)
 	refusedOnly := expectContinueRefusedOnly(ctx)
-	if absentHeaderFallbackOnly(ctx) {
-		return false, nil, nil, nil
-	}
 	for {
 		if ctx.Err() != nil {
 			return false, nil, nil, ctx.Err()
@@ -3433,7 +3417,7 @@ func viewless(r *models.MockMismatchReport) {
 // sessionCallHint tells how to serve a call to every test, for a recording
 // that serves each test its own HTTP calls only: a test that never recorded
 // a call misses it though another test, or the application outside every
-// test, recorded it. Without the proven switch a declared call is served to
+// test, recorded it. in older recordings a declared call is served to
 // every test from any test's recording of it; under the switch from a
 // recording made outside every test only (in TestMain or at start-up), of a
 // call a keploy.yaml entry names exactly, by its method and whole path
@@ -3629,7 +3613,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 	//     interesting drift is in query values, headers, or the body)
 	//  2. the lowest-Levenshtein "METHOD path" mock from the pool.
 	if diag != nil && diag.closest != nil && diag.closest.Spec.HTTPReq != nil {
-		// Under the proven switch: the strict comparison's closest recording,
+		// : the strict comparison's closest recording,
 		// and the fields it found differ.
 		places := heldPlaces(mockDb, diag.closest, comparedPool, request.URL.EscapedPath())
 		sr := strictMismatchReport(request, liveBody, dest, diag, comparedDests, phase, candidateCount, places)
@@ -3643,7 +3627,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 	}
 	closestPool := httpMocks
 	if diag != nil && diag.live != nil {
-		// Under the proven switch the closest recorded request is one to
+		// the closest recorded request is one to
 		// the same place, when there is one: a diff against another
 		// upstream's request explains nothing.
 		if same := sameDestinationMocks(*diag.live, httpMocks); len(same) > 0 {
@@ -3659,7 +3643,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 			WithComparedDestinations(comparedDests).
 			WithPhase(phase, candidateCount).Build(), request, nil, comparedPool, variableTable(mockDb), places), places
 	}
-	// The call the field diffs are computed from: under the proven switch a
+	// The call the field diffs are computed from: a
 	// closest mock with variables is diffed with its recorded values at their
 	// places, so a variable's place is never named as the difference. The
 	// report still renders the call as it was received.
@@ -3738,7 +3722,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 		}
 		fieldDiffs = append(fieldDiffs, d)
 	}
-	// Without the proven switch the schema phase also refuses a recording on
+	// in older recordings the schema phase also refuses a recording on
 	// its Content-Type's media type and its body's type, whatever keploy.yml's
 	// noise says: the miss names them, and the hint offers no noise for them.
 	// (Under the switch the strict comparison reads both, noise aware.)
@@ -3859,7 +3843,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 	// The closest mock is on another route by the rule the lax matcher reads
 	// a route by (SchemaMatch): another method, or a path MatchURLPath does
 	// not take for the call's, url noise and id segments relaxed as the
-	// match relaxed them (the proven switch relaxes no id segment).
+	// match relaxed them (exact serving relaxes no id segment).
 	r.ClosestOnAnotherRoute = string(mockReq.Method) != request.Method ||
 		!h.MatchURLPath(mockReq.URL, request.URL.Path, urlNoise, false)
 	if r != nil {

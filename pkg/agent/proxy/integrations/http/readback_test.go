@@ -150,61 +150,55 @@ func rbRun(t *testing.T, _ string, mocks []*models.Mock, calls []*req) (*learnDb
 // PutItem: a variable F binds there and answers at the read, under the
 // proven switch and without it.
 func TestReadBackAnswersAnExactReadWithWhatTheTestWrote(t *testing.T) {
-	proven := "1"
-	t.Run("proven="+proven, func(t *testing.T) {
-		rbRegister(t, rbStore{})
-		db, served := rbRun(t, proven, []*models.Mock{
-			learnRecorded("mock-0", 0, "POST", "/", rbPutBody("c-1", "Lead 1700000000000"), rbPut, `{}`),
-			learnRecorded("mock-1", time.Second, "POST", "/", rbGetBody("c-1"), rbGet, `{"Item":`+rbItem("c-1", "Lead 1700000000000")+`}`),
-		}, []*req{
-			live("POST", "/", rbPutBody("c-1", "Lead 1700000000417"), rbPut),
-			live("POST", "/", rbGetBody("c-1"), rbGet),
-		})
-		if got := served[1].Spec.HTTPResp.Body; got != `{"Item":`+rbItem("c-1", "Lead 1700000000417")+`}` {
-			t.Fatalf("the read answered %s, want the name this run wrote", got)
-		}
-		read := db.consumed[1]
-		vars := read.Spec.Learned()
-		if len(vars) != 1 {
-			t.Fatalf("the read learned %+v, want one variable", vars)
-		}
-		for name, v := range vars {
-			if v.Recorded != "Lead 1700000000000" || !reflect.DeepEqual(v.Answer, []string{"body.Item.Name.S"}) || len(v.Use) != 0 {
-				t.Fatalf("variable %s = %+v, want answered at body.Item.Name.S", name, v)
-			}
-			if want := (map[string]models.MockVariables{"mock-0": {name: {Recorded: "Lead 1700000000000", Bind: "body.Item.Name.S"}}}); !reflect.DeepEqual(read.Spec.LearnedBinds(), want) {
-				t.Fatalf("binds %+v, want %+v", read.Spec.LearnedBinds(), want)
-			}
-		}
+	rbRegister(t, rbStore{})
+	db, served := rbRun(t, "1", []*models.Mock{
+		learnRecorded("mock-0", 0, "POST", "/", rbPutBody("c-1", "Lead 1700000000000"), rbPut, `{}`),
+		learnRecorded("mock-1", time.Second, "POST", "/", rbGetBody("c-1"), rbGet, `{"Item":`+rbItem("c-1", "Lead 1700000000000")+`}`),
+	}, []*req{
+		live("POST", "/", rbPutBody("c-1", "Lead 1700000000417"), rbPut),
+		live("POST", "/", rbGetBody("c-1"), rbGet),
 	})
+	if got := served[1].Spec.HTTPResp.Body; got != `{"Item":`+rbItem("c-1", "Lead 1700000000417")+`}` {
+		t.Fatalf("the read answered %s, want the name this run wrote", got)
+	}
+	read := db.consumed[1]
+	vars := read.Spec.Learned()
+	if len(vars) != 1 {
+		t.Fatalf("the read learned %+v, want one variable", vars)
+	}
+	for name, v := range vars {
+		if v.Recorded != "Lead 1700000000000" || !reflect.DeepEqual(v.Answer, []string{"body.Item.Name.S"}) || len(v.Use) != 0 {
+			t.Fatalf("variable %s = %+v, want answered at body.Item.Name.S", name, v)
+		}
+		if want := (map[string]models.MockVariables{"mock-0": {name: {Recorded: "Lead 1700000000000", Bind: "body.Item.Name.S"}}}); !reflect.DeepEqual(read.Spec.LearnedBinds(), want) {
+			t.Fatalf("binds %+v, want %+v", read.Spec.LearnedBinds(), want)
+		}
+	}
 }
 
 // The read whose key drifted (an id the application made) is paired: its
 // key is the variable bound at the PutItem's Id, and the name it reads is
 // read back from the PutItem as well.
 func TestReadBackAnswersAPairedReadWithWhatTheTestWrote(t *testing.T) {
-	proven := "1"
-	t.Run("proven="+proven, func(t *testing.T) {
-		rbRegister(t, rbStore{})
-		db, served := rbRun(t, proven, []*models.Mock{
-			learnRecorded("mock-0", 0, "POST", "/", rbPutBody("c-1", "Lead 1700000000000"), rbPut, `{}`),
-			learnRecorded("mock-1", time.Second, "POST", "/", rbGetBody("c-1"), rbGet, `{"Item":`+rbItem("c-1", "Lead 1700000000000")+`}`),
-		}, []*req{
-			live("POST", "/", rbPutBody("c-9", "Lead 1700000000417"), rbPut),
-			live("POST", "/", rbGetBody("c-9"), rbGet),
-		})
-		if got := served[1].Spec.HTTPResp.Body; got != `{"Item":`+rbItem("c-9", "Lead 1700000000417")+`}` {
-			t.Fatalf("the read answered %s, want the id and name this run wrote", got)
-		}
-		var answered []string
-		for _, v := range db.consumed[1].Spec.Learned() {
-			answered = append(answered, v.Answer...)
-		}
-		sort.Strings(answered)
-		if !reflect.DeepEqual(answered, []string{"body.Item.Id.S", "body.Item.Name.S"}) {
-			t.Fatalf("the read answers %v, want its id and its name", answered)
-		}
+	rbRegister(t, rbStore{})
+	db, served := rbRun(t, "1", []*models.Mock{
+		learnRecorded("mock-0", 0, "POST", "/", rbPutBody("c-1", "Lead 1700000000000"), rbPut, `{}`),
+		learnRecorded("mock-1", time.Second, "POST", "/", rbGetBody("c-1"), rbGet, `{"Item":`+rbItem("c-1", "Lead 1700000000000")+`}`),
+	}, []*req{
+		live("POST", "/", rbPutBody("c-9", "Lead 1700000000417"), rbPut),
+		live("POST", "/", rbGetBody("c-9"), rbGet),
 	})
+	if got := served[1].Spec.HTTPResp.Body; got != `{"Item":`+rbItem("c-9", "Lead 1700000000417")+`}` {
+		t.Fatalf("the read answered %s, want the id and name this run wrote", got)
+	}
+	var answered []string
+	for _, v := range db.consumed[1].Spec.Learned() {
+		answered = append(answered, v.Answer...)
+	}
+	sort.Strings(answered)
+	if !reflect.DeepEqual(answered, []string{"body.Item.Id.S", "body.Item.Name.S"}) {
+		t.Fatalf("the read answers %v, want its id and its name", answered)
+	}
 }
 
 // A Scan whose request is the recorded one answers each item the test wrote

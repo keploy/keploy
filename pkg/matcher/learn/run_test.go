@@ -1609,7 +1609,6 @@ func TestAClockWordMeetsTheRunsVariableAsTheUsesOwnReadOrARefusal(t *testing.T) 
 		clock        bool
 		after        time.Duration
 		notClient    bool
-		switchOff    bool
 		want         Kind
 		wantWordRead bool
 	}{
@@ -1622,11 +1621,6 @@ func TestAClockWordMeetsTheRunsVariableAsTheUsesOwnReadOrARefusal(t *testing.T) 
 		"no clock read, nine seconds later":          {sent: job, after: 9 * time.Second, want: KindVariable},
 	} {
 		t.Run(name, func(t *testing.T) {
-			sw := "1"
-			if row.switchOff {
-				sw = "0"
-			}
-			_ = sw
 			dc := clientTestCache()
 			if row.notClient {
 				dc = clockedDrifts()
@@ -1650,7 +1644,7 @@ func TestAClockWordMeetsTheRunsVariableAsTheUsesOwnReadOrARefusal(t *testing.T) 
 			switch {
 			case row.wantWordRead && (o.Word != word.at(t, bRec) || !o.Plain() || ln.From != (Place{}) || ln.Recorded.Value != bRec):
 				t.Fatalf("test B's word read is %+v from %+v, the leaf %q; want a plain read of the word in the whole text, no place to bind at", o, ln.From, ln.Recorded.Value)
-			case row.want == KindUnaccounted && (strings.Contains(ln.Why, "mock-a at body.job, an earlier test's call,") == row.switchOff || strings.Contains(ln.Why, alone(aRead)) || strings.Contains(ln.Why, alone(aRead.Add(FullRoundLead))) || ln.From != (Place{})):
+			case row.want == KindUnaccounted && (!strings.Contains(ln.Why, "mock-a at body.job, an earlier test's call,") || strings.Contains(ln.Why, alone(aRead)) || strings.Contains(ln.Why, alone(aRead.Add(FullRoundLead))) || ln.From != (Place{})):
 				t.Fatalf("the refusal names %q from %+v; want the earlier call and its place, never the value, and no place to bind at", ln.Why, ln.From)
 			case row.want == KindVariable && ln.From.Mock != "mock-a":
 				t.Fatalf("test B's copy follows %+v; want mock-a's text", ln.From)

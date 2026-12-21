@@ -58,7 +58,6 @@ func TestUnderTheSwitchASetWithNoMappingsOwnsWhatItsWindowsHeld(t *testing.T) {
 			map[string]models.TestStatus{"test-1": models.TestStatusPassed, "test-2": models.TestStatusFailed}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, true)
 			fastWorkerWait(t)
 			h := newPartialRunHarness(t, 2, 0)
 			pinWindows(h)
@@ -96,7 +95,6 @@ func TestUnderTheSwitchASetWithNoMappingsOwnsWhatItsWindowsHeld(t *testing.T) {
 // mapping, not a missing one: its test cases own nothing, whatever their
 // windows held.
 func TestUnderTheSwitchAnAllEmptyMappingIsNotDerivedFromWindows(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	pinWindows(h)
 	h.mocks.filtered = []*models.Mock{httpAt("mock-a", 1010)}
@@ -133,7 +131,6 @@ func (m skippingMockDB) GetTestSetMocks(context.Context, string, time.Time, time
 // one owns that recorded call and, since keploy cannot serve it, is judged
 // for it; one that never recorded it is not.
 func TestUnderTheSwitchATestOwnsADocumentTheDecodersSkipped(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	pinWindows(h)
 	h.mocks.filtered = []*models.Mock{httpAt("mock-a", 1010), httpAt("mock-b", 2010)}
@@ -161,7 +158,6 @@ func TestUnderTheSwitchAMappingKeployTestWroteIsNotTrusted(t *testing.T) {
 	mocks := func() []*models.Mock { return []*models.Mock{httpAt("mock-a", 1010), httpAt("mock-b", 1020)} }
 	made := map[string][]models.MockState{"test-1": {mongoAt("mock-a", 1010)}}
 
-	setSwitch(t, true)
 	on := newPartialRunHarness(t, 1, 0)
 	pinWindows(on)
 	db := mappingFile(t, on, nil)
@@ -196,7 +192,6 @@ func TestUnderTheSwitchAMappingKeployTestWroteIsNotTrusted(t *testing.T) {
 // Under the switch a mappings.yaml keploy record wrote, which names no
 // source, is the set's ownership, as recorded.
 func TestUnderTheSwitchAMappingKeployRecordWroteIsTrusted(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 1, 0)
 	pinWindows(h)
 	h.mocks.filtered = []*models.Mock{httpAt("mock-a", 1010), httpAt("mock-b", 1020)}
@@ -216,7 +211,6 @@ func TestUnderTheSwitchAMappingKeployRecordWroteIsTrusted(t *testing.T) {
 // set, run or not: in a run of test-2 alone, the call test-1 recorded is
 // test-1's, neither test-2's nor the pool's.
 func TestUnderTheSwitchWindowOwnershipReadsBothPoolsAndEveryTestCase(t *testing.T) {
-	setSwitch(t, true)
 	fastWorkerWait(t)
 	h := newPartialRunHarness(t, 2, 0)
 	pinWindows(h)
@@ -296,7 +290,6 @@ func TestUnderTheSwitchATestIsJudgedForItsGenericExchanges(t *testing.T) {
 		{"test-1 does not make it", map[string][]models.MockState{}, models.TestStatusFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, true)
 			h := newPartialRunHarness(t, 1, 0)
 			pinWindows(h)
 			h.mocks.filtered = []*models.Mock{
@@ -355,7 +348,6 @@ func TestUnderTheSwitchTheSetFailsWhenItsWorkerScopeIsNotMade(t *testing.T) {
 		{"the boot call never made", map[string][]models.MockState{"test-1": {mongoAt("mock-a", 1010)}}, models.TestSetStatusFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, true)
 			fastWorkerWait(t)
 			h := newPartialRunHarness(t, 1, 0)
 			pinWindows(h)
@@ -399,7 +391,6 @@ func TestUnderTheSwitchABootCallMadeBeforeTheFirstTestIsCounted(t *testing.T) {
 			ReqTimestampMock: models.FormatMockTimestamp(attrAt(500)), ResTimestampMock: models.FormatMockTimestamp(attrAt(501))}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, true)
 			fastWorkerWait(t)
 			h := newPartialRunHarness(t, 1, 0)
 			pinWindows(h)
@@ -433,7 +424,6 @@ func TestUnderTheSwitchABootCallIsNotRequiredOfAnAppKeployDidNotStart(t *testing
 		{"started outside keploy", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, true)
 			fastWorkerWait(t)
 			h := newPartialRunHarness(t, 1, 0)
 			pinWindows(h)
@@ -483,7 +473,6 @@ func TestUnderTheSwitchAShutdownCallIsJudgedOnceTheAppIsStopped(t *testing.T) {
 			{"never made, the scope derived", false, false, models.TestSetStatusFailed},
 		} {
 			t.Run(fmt.Sprintf("background serving %v, %s", s12, tc.name), func(t *testing.T) {
-				setSwitch(t, true)
 				enableS12(t, &s12)
 				fastWorkerWait(t)
 				waits := 0
@@ -592,7 +581,6 @@ func TestUnderTheSwitchACallAfterTheLastTestOfAnAppKeployDidNotStopGoesUnjudged(
 		{"stopped by keploy, made as it stops, the scope derived", false, false, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, true)
 			fastWorkerWait(t)
 			waits := 0
 			wake := workerWake
@@ -688,7 +676,6 @@ func TestUnderTheSwitchACallAfterTheLastTestOfAnAppKeployDidNotStopGoesUnjudged(
 // on its own). A call after the last test that the application makes as it
 // is stopped is read then, and changes none of that.
 func TestUnderTheSwitchAWorkerCallBetweenTestsOfASetWithNoMappingsIsNotTheStops(t *testing.T) {
-	setSwitch(t, true)
 	fastWorkerWait(t)
 	h := newPartialRunHarness(t, 2, 0)
 	pinWindows(h)
@@ -748,7 +735,6 @@ func TestUnderTheSwitchAWorkerCallBetweenTestsOfASetWithNoMappingsIsNotTheStops(
 func TestUnderTheSwitchAKeptAliveSetThatFailsStillSaysWhichCallsWentUnjudged(t *testing.T) {
 	for _, n := range []int{1, 25} {
 		t.Run(fmt.Sprintf("%d after the last test", n), func(t *testing.T) {
-			setSwitch(t, true)
 			fastWorkerWait(t)
 			h := newPartialRunHarness(t, 2, 0)
 			pinWindows(h)
@@ -792,7 +778,6 @@ func TestUnderTheSwitchAKeptAliveSetThatFailsStillSaysWhichCallsWentUnjudged(t *
 // call recorded after its last test goes unjudged, and the line says that
 // the application halted, not that keploy kept it for the next set.
 func TestUnderTheSwitchACallAfterTheLastTestOfAHaltedComposeAppGoesUnjudged(t *testing.T) {
-	setSwitch(t, true)
 	fastWorkerWait(t)
 	c := &composeInstr{stopErr: fmt.Errorf("the application's container exited with code 3: %w", models.ErrAppExitedOnItsOwn)}
 	h := composeHarness(t, c)
@@ -835,7 +820,6 @@ func (mocksHeldInstr) GetMockStats(context.Context) (models.MockStats, error) {
 // call recorded after its last test. Never made, the set passes, saying
 // nothing of its worker scope.
 func TestUnderTheSwitchAnAppKeployDidNotStartJudgesNoCallAfterTheLastTest(t *testing.T) {
-	setSwitch(t, true)
 	fastWorkerWait(t)
 	waits := 0
 	wake := workerWake
@@ -887,7 +871,6 @@ func (f failingWorkerReads) GetConsumedMocks(ctx context.Context) ([]models.Mock
 // never the application's: the set is not judged, and no call is named as
 // never made.
 func TestUnderTheSwitchAFailedReadOfTheWorkerScopeLeavesTheSetUnjudged(t *testing.T) {
-	setSwitch(t, true)
 	fastWorkerWait(t)
 	h := newPartialRunHarness(t, 1, 0)
 	pinWindows(h)
@@ -915,7 +898,6 @@ func TestUnderTheSwitchAFailedReadOfTheWorkerScopeLeavesTheSetUnjudged(t *testin
 // does not wait for the worker scope's calls, nor names one as never made.
 // Only a set that passed so far waits for them.
 func TestUnderTheSwitchAFailedSetDoesNotWaitForItsWorkerScope(t *testing.T) {
-	setSwitch(t, true)
 	fastWorkerWait(t)
 	h := newPartialRunHarness(t, 1, 0)
 	pinWindows(h)
@@ -945,7 +927,6 @@ func TestUnderTheSwitchAFailedSetDoesNotWaitForItsWorkerScope(t *testing.T) {
 func TestUnderTheBackgroundRulesATrailingWriteIsRequiredByTheSetsEnd(t *testing.T) {
 	for _, made := range []bool{false, true} {
 		t.Run(fmt.Sprintf("made %v", made), func(t *testing.T) {
-			setSwitch(t, true)
 			s12 := true
 			enableS12(t, &s12)
 			fastWorkerWait(t)

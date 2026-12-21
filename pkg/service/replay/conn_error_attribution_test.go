@@ -128,11 +128,8 @@ func TestRunTestSetHoldsPruneAndMappingsOnSendAborted(t *testing.T) {
 		{"agent_reset", &pkg.SendAbortedError{Err: fmt.Errorf("agent disarm reset: %w", syscall.ECONNRESET)}},
 	}
 
-	proven := "1"
 	mode := "unset"
-	if proven == "1" {
-		mode = "1"
-	}
+	mode = "1"
 	for _, sh := range shapes {
 		t.Run("proven="+mode+"/"+sh.name, func(t *testing.T) {
 			h, set, _, _ := noAnswerHoldRun(t, "yaml")
@@ -166,16 +163,6 @@ func TestRunTestSetHoldsPruneAndMappingsOnSendAborted(t *testing.T) {
 			h.mappings.mu.Unlock()
 			assert.Equal(t, 0, inserts,
 				"mappings.yaml must not be created from a run that hit a send abort")
-			if proven == "" {
-				skipEntries := logs.FilterMessageSnippet("skipping mock pruning").All()
-				if assert.NotEmpty(t, skipEntries,
-					"expected skipping mock pruning log on send-aborted run") {
-					assert.Equal(t, "send_aborted", skipEntries[0].ContextMap()["reason"],
-						"send-aborted run must refuse pruning with reason=send_aborted (not failed_unheld or app_unreachable)")
-				}
-				assert.NotEmpty(t, logs.FilterMessage("not writing mappings.yaml").All(),
-					"expected not writing mappings.yaml hold log when mappings.yaml is absent")
-			}
 		})
 	}
 }

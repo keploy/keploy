@@ -31,61 +31,59 @@ func TestReadBackOfAPutChecksEveryLaterCallElsewhere(t *testing.T) {
 		return `{"data":{"cid":"keploy.io","createdBy":"` + by + `","updatedAt":"` + upd + `"}}`
 	}
 	ok := `{"data":{"version":1}}`
-	for _, proven := range []string{"1", "0"} {
-		t.Run("proven="+proven+"/the-two-index-writes", func(t *testing.T) {
-			mocks := []*models.Mock{
-				learnRecorded("mock-0", 1130*time.Millisecond, "PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpRecBy, kpRecNano), hdr, ok),
-				learnRecorded("mock-2", 1150*time.Millisecond, "PUT", kpIDPath, idBody, hdr, ok),
-				learnRecorded("mock-3", 1170*time.Millisecond, "PUT", kpIndex(kpRecBy), userBody(kpRecBy), hdr, ok),
-				learnRecorded("mock-1", 1300*time.Millisecond, "GET", kpPath(kpRecKey), "", hdr, kpGetAnswer(kpRecKey, kpRecBy, kpRecNano)),
-			}
-			_, served := kpRunWith(t, proven, nil, nil, mocks, []*req{
-				live("PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpLiveBy, kpLiveNano), hdr),
-				live("PUT", kpIDPath, idBody, hdr),
-				live("PUT", kpIndex(kpLiveBy), userBody(kpLiveBy), hdr),
-				live("GET", kpPath(kpRecKey), "", hdr),
-			})
-			if got := served[3].Spec.HTTPResp.Body; got != kpLiveRecord {
-				t.Fatalf("a GET after the record's two index writes answered\n%s\nwant what this run's PUT stored\n%s", got, kpLiveRecord)
-			}
+	t.Run("the-two-index-writes", func(t *testing.T) {
+		mocks := []*models.Mock{
+			learnRecorded("mock-0", 1130*time.Millisecond, "PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpRecBy, kpRecNano), hdr, ok),
+			learnRecorded("mock-2", 1150*time.Millisecond, "PUT", kpIDPath, idBody, hdr, ok),
+			learnRecorded("mock-3", 1170*time.Millisecond, "PUT", kpIndex(kpRecBy), userBody(kpRecBy), hdr, ok),
+			learnRecorded("mock-1", 1300*time.Millisecond, "GET", kpPath(kpRecKey), "", hdr, kpGetAnswer(kpRecKey, kpRecBy, kpRecNano)),
+		}
+		_, served := kpRunWith(t, nil, nil, mocks, []*req{
+			live("PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpLiveBy, kpLiveNano), hdr),
+			live("PUT", kpIDPath, idBody, hdr),
+			live("PUT", kpIndex(kpLiveBy), userBody(kpLiveBy), hdr),
+			live("GET", kpPath(kpRecKey), "", hdr),
 		})
-		t.Run("proven="+proven+"/a-delete-after-the-two-index-writes", func(t *testing.T) {
-			mocks := []*models.Mock{
-				learnRecorded("mock-0", 1130*time.Millisecond, "PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpRecBy, kpRecNano), kpVault, ok),
-				learnRecorded("mock-2", 1150*time.Millisecond, "PUT", kpIDPath, idBody, kpVault, ok),
-				learnRecorded("mock-3", 1170*time.Millisecond, "PUT", kpIndex(kpRecBy), userBody(kpRecBy), kpVault, ok),
-				learnRecorded("mock-4", 1200*time.Millisecond, "DELETE", kpOwners(kpRecBy), "", kpVault, `{}`),
-				learnRecorded("mock-1", 1300*time.Millisecond, "GET", kpPath(kpRecKey), "", kpVault, kpGetAnswer(kpRecKey, kpRecBy, kpRecNano)),
-			}
-			_, served := kpRunWith(t, proven, nil, nil, mocks, []*req{
-				live("PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpLiveBy, kpLiveNano), kpVault),
-				live("PUT", kpIDPath, idBody, kpVault),
-				live("PUT", kpIndex(kpLiveBy), userBody(kpLiveBy), kpVault),
-				live("DELETE", kpOwners(kpRecBy), "", kpVault),
-				live("GET", kpPath(kpRecKey), "", kpVault),
-			})
-			if got, want := served[4].Spec.HTTPResp.Body, kpGetAnswer(kpRecKey, kpRecBy, kpLiveNano); got != want {
-				t.Fatalf("a GET after a DELETE, behind the two index writes, that named the recorded account answered\n%s\nwant\n%s", got, want)
-			}
+		if got := served[3].Spec.HTTPResp.Body; got != kpLiveRecord {
+			t.Fatalf("a GET after the record's two index writes answered\n%s\nwant what this run's PUT stored\n%s", got, kpLiveRecord)
+		}
+	})
+	t.Run("a-delete-after-the-two-index-writes", func(t *testing.T) {
+		mocks := []*models.Mock{
+			learnRecorded("mock-0", 1130*time.Millisecond, "PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpRecBy, kpRecNano), kpVault, ok),
+			learnRecorded("mock-2", 1150*time.Millisecond, "PUT", kpIDPath, idBody, kpVault, ok),
+			learnRecorded("mock-3", 1170*time.Millisecond, "PUT", kpIndex(kpRecBy), userBody(kpRecBy), kpVault, ok),
+			learnRecorded("mock-4", 1200*time.Millisecond, "DELETE", kpOwners(kpRecBy), "", kpVault, `{}`),
+			learnRecorded("mock-1", 1300*time.Millisecond, "GET", kpPath(kpRecKey), "", kpVault, kpGetAnswer(kpRecKey, kpRecBy, kpRecNano)),
+		}
+		_, served := kpRunWith(t, nil, nil, mocks, []*req{
+			live("PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpLiveBy, kpLiveNano), kpVault),
+			live("PUT", kpIDPath, idBody, kpVault),
+			live("PUT", kpIndex(kpLiveBy), userBody(kpLiveBy), kpVault),
+			live("DELETE", kpOwners(kpRecBy), "", kpVault),
+			live("GET", kpPath(kpRecKey), "", kpVault),
 		})
-		t.Run("proven="+proven+"/a-delete-before-the-user-index-write", func(t *testing.T) {
-			mocks := []*models.Mock{
-				learnRecorded("mock-0", 1130*time.Millisecond, "PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpRecBy, kpRecNano), kpVault, ok),
-				learnRecorded("mock-4", 1150*time.Millisecond, "DELETE", kpOwners(kpRecBy), "", kpVault, `{}`),
-				learnRecorded("mock-3", 1170*time.Millisecond, "PUT", kpIndex(kpRecBy), userBody(kpRecBy), kpVault, ok),
-				learnRecorded("mock-1", 1300*time.Millisecond, "GET", kpPath(kpRecKey), "", kpVault, kpGetAnswer(kpRecKey, kpRecBy, kpRecNano)),
-			}
-			_, served := kpRunWith(t, proven, nil, nil, mocks, []*req{
-				live("PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpLiveBy, kpLiveNano), kpVault),
-				live("DELETE", kpOwners(kpRecBy), "", kpVault),
-				live("PUT", kpIndex(kpLiveBy), userBody(kpLiveBy), kpVault),
-				live("GET", kpPath(kpRecKey), "", kpVault),
-			})
-			if got, want := served[3].Spec.HTTPResp.Body, kpGetAnswer(kpRecKey, kpRecBy, kpLiveNano); got != want {
-				t.Fatalf("a GET after a DELETE that named the recorded account, then the _user index write, answered\n%s\nwant\n%s", got, want)
-			}
+		if got, want := served[4].Spec.HTTPResp.Body, kpGetAnswer(kpRecKey, kpRecBy, kpLiveNano); got != want {
+			t.Fatalf("a GET after a DELETE, behind the two index writes, that named the recorded account answered\n%s\nwant\n%s", got, want)
+		}
+	})
+	t.Run("a-delete-before-the-user-index-write", func(t *testing.T) {
+		mocks := []*models.Mock{
+			learnRecorded("mock-0", 1130*time.Millisecond, "PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpRecBy, kpRecNano), kpVault, ok),
+			learnRecorded("mock-4", 1150*time.Millisecond, "DELETE", kpOwners(kpRecBy), "", kpVault, `{}`),
+			learnRecorded("mock-3", 1170*time.Millisecond, "PUT", kpIndex(kpRecBy), userBody(kpRecBy), kpVault, ok),
+			learnRecorded("mock-1", 1300*time.Millisecond, "GET", kpPath(kpRecKey), "", kpVault, kpGetAnswer(kpRecKey, kpRecBy, kpRecNano)),
+		}
+		_, served := kpRunWith(t, nil, nil, mocks, []*req{
+			live("PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpLiveBy, kpLiveNano), kpVault),
+			live("DELETE", kpOwners(kpRecBy), "", kpVault),
+			live("PUT", kpIndex(kpLiveBy), userBody(kpLiveBy), kpVault),
+			live("GET", kpPath(kpRecKey), "", kpVault),
 		})
-	}
+		if got, want := served[3].Spec.HTTPResp.Body, kpGetAnswer(kpRecKey, kpRecBy, kpLiveNano); got != want {
+			t.Fatalf("a GET after a DELETE that named the recorded account, then the _user index write, answered\n%s\nwant\n%s", got, want)
+		}
+	})
 }
 
 // keploy reads nothing of a query parameter whose name begins with keploy
@@ -94,14 +92,10 @@ func TestReadBackOfAPutChecksEveryLaterCallElsewhere(t *testing.T) {
 // tell what it wrote, so the GET answers the account as recorded.
 func TestReadBackOfAPutStopsAtAKeployQueryParameterThatHoldsTheValue(t *testing.T) {
 	want := kpGetAnswer(kpRecKey, kpRecBy, kpLiveNano)
-	for _, proven := range []string{"1", "0"} {
-		t.Run("proven="+proven, func(t *testing.T) {
-			rec := learnRecorded("mock-2", 1200*time.Millisecond, "DELETE", "/v1/sys/owners?keployOwner="+kpRecBy, "", kpVault, `{}`)
-			c := live("DELETE", "/v1/sys/owners?keployOwner="+kpLiveBy, "", kpVault)
-			if got := kpBetween(t, proven, nil, rec, c, false); got != want {
-				t.Fatalf("a GET after a DELETE whose keploy query parameter held the account answered\n%s\nwant\n%s", got, want)
-			}
-		})
+	rec := learnRecorded("mock-2", 1200*time.Millisecond, "DELETE", "/v1/sys/owners?keployOwner="+kpRecBy, "", kpVault, `{}`)
+	c := live("DELETE", "/v1/sys/owners?keployOwner="+kpLiveBy, "", kpVault)
+	if got := kpBetween(t, nil, rec, c, false); got != want {
+		t.Fatalf("a GET after a DELETE whose keploy query parameter held the account answered\n%s\nwant\n%s", got, want)
 	}
 }
 
@@ -110,13 +104,9 @@ func TestReadBackOfAPutStopsAtAKeployQueryParameterThatHoldsTheValue(t *testing.
 // reads back (keploy.yml's noise lets the leaf drift).
 func TestReadBackOfAPutHoldsOverALeafThatSentTheValueTwice(t *testing.T) {
 	body := func(by string) string { return `{"entry":"` + by + `/` + by + `"}` }
-	for _, proven := range []string{"1", "0"} {
-		t.Run("proven="+proven, func(t *testing.T) {
-			rec := learnRecorded("mock-2", 1200*time.Millisecond, "POST", "/v1/sys/audit", body(kpRecBy), kpVault, `{}`)
-			c := live("POST", "/v1/sys/audit", body(kpLiveBy), kpVault)
-			if got := kpBetween(t, proven, map[string][]string{"entry": {}}, rec, c, false); got != kpLiveRecord {
-				t.Fatalf("a GET after a POST that sent this run's account twice in one leaf answered\n%s\nwant what this run's PUT stored\n%s", got, kpLiveRecord)
-			}
-		})
+	rec := learnRecorded("mock-2", 1200*time.Millisecond, "POST", "/v1/sys/audit", body(kpRecBy), kpVault, `{}`)
+	c := live("POST", "/v1/sys/audit", body(kpLiveBy), kpVault)
+	if got := kpBetween(t, map[string][]string{"entry": {}}, rec, c, false); got != kpLiveRecord {
+		t.Fatalf("a GET after a POST that sent this run's account twice in one leaf answered\n%s\nwant what this run's PUT stored\n%s", got, kpLiveRecord)
 	}
 }

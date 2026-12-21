@@ -138,7 +138,7 @@ type Proxy struct {
 	// learnTracker keeps what record's full round served in the running
 	// test, for the learn step (package matcher/learn): a test begins
 	// whenever its error capture window opens (openTestErrorCapture). Under
-	// the proven switch the parsers find it on their connection's context.
+	// exact serving the parsers find it on their connection's context.
 	learnTracker *learn.Tracker
 	// caseBinds are the running client test's recorded requests and the
 	// variables of the test bound at them, which its requests bind as they
@@ -178,7 +178,7 @@ type Proxy struct {
 	// predials are the upstream connections dialled while their application's
 	// handshake was held (handshake_hold.go), until handleConnection takes them.
 	predials predials
-	// real is the run's mock.real, under the proven switch: nil until the
+	// real is the run's mock.real, : nil until the
 	// CLI hands a list (realdeps.go). realTracker keeps what the run's REAL
 	// connections did.
 	real        atomic.Pointer[realState]
@@ -259,14 +259,6 @@ type Proxy struct {
 	// opening or closing the window. Without it, the goroutine could add a miss
 	// to an accumulator that GetMockErrors has just swapped away, losing it.
 	captureMu sync.Mutex
-	// nonExactClosedTest records the test name whose active window was closed
-	// on SimulateRequest return in non-exact mode (CloseActiveTestWindow),
-	// guarded by captureMu. Cleared when the next test opens or a new set
-	// begins. nonExactWindowClosing stays true for the set once any test
-	// window closes so late marked misses are attributed rather than blamed on
-	// the following test.
-	nonExactClosedTest    string
-	nonExactWindowClosing atomic.Bool
 	// errDrainActive is true while the StartErrorDrain goroutine is running. It
 	// gates the GetMockErrors flush-marker rendezvous (which needs that single
 	// owner to consume the marker); when false we use the legacy direct sweep.
@@ -285,12 +277,12 @@ type Proxy struct {
 	// totalMissed is the non-draining count of mock mismatches observed in the
 	// current mock session, exposed via MockActivity for /agent/mock/stats.
 	totalMissed atomic.Int64
-	// missCutPending is set by a test set's Mock, with the proven switch on
+	// missCutPending is set by a test set's Mock, in exact serving
 	// or off, and taken by its first staging (SetMocksWithWindow from
 	// models.BaseTime), which cuts what was missed until then
 	// (cutMissesAtSetStart).
 	missCutPending atomic.Bool
-	// setStarts counts, under the proven switch, the test sets' starts
+	// setStarts counts, the test sets' starts
 	// (cutMissesAtSetStart): an earlier set's call is read naming how many
 	// sets before the running one it was made in (missWindow.setsBack).
 	setStarts atomic.Uint64
@@ -487,7 +479,7 @@ type Proxy struct {
 	treeMu     sync.Mutex
 	tree       map[net.Conn]int
 	caJavaHome string
-	// topology is told, under the proven switch, where the run's calls to
+	// topology is told, where the run's calls to
 	// local listeners went (SetTopologySink).
 	topology atomic.Pointer[topologyBox]
 	// requestTakerCheck reports whether the agent's ingress proxy has a
@@ -2102,7 +2094,7 @@ func (p *Proxy) logStartupServeSummaries() {
 }
 
 // EndStartupPhase implements agent.StartupPhaseEnder. A staging of the test's
-// mocks ends the phase too, but with the proven switch off keploy mock replay
+// mocks ends the phase too, but in older recordings keploy mock replay
 // stages nothing for a test that begins with its worker's pid or has no
 // mapping.
 func (p *Proxy) EndStartupPhase() {
@@ -2623,7 +2615,7 @@ func (p *Proxy) InitIntegrations(_ context.Context) error {
 // bindContainerKeys makes ctx, the agent's, the bound of its reading of
 // Docker for container keys (containerkey), so it stops with the agent, and
 // has p count each use of a container whose read the daemon did not answer
-// (countUnreadContainers). Only under the proven switch: without it the
+// (countUnreadContainers). : without it the
 // agent never reads Docker.
 func (p *Proxy) bindContainerKeys(ctx context.Context) {
 	containerkey.Default.Bind(ctx)
@@ -3228,7 +3220,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 				_ = clientConn.Close()
 				return nil
 			}
-			// Under the proven switch, or for an agent that settles its
+			// or for an agent that settles its
 			// reads, the connection is kept from its accept on, so a test's
 			// end sees what it holds (inflight.go): kept before it is
 			// counted, or a wait that saw the count reach it could find it
@@ -3435,7 +3427,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	probeProxy(p.logger, "accept", clientConnID, zap.Int("srcPort", sourcePort))
 
 	p.logger.Debug("Inside handleConnection of proxyServer", zap.Int("source port", sourcePort), zap.Int64("Time", time.Now().Unix()))
-	// When the proxy uses the kernel's pairing (the proven switch, or calls
+	// When the proxy uses the kernel's pairing (exact serving, or calls
 	// counted from its start: usesPairing), a connection the kernel paired
 	// with the application's carries its own destination, handed over with
 	// the connection itself (pairKey); one it paired with none is refused
@@ -3595,7 +3587,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// another session's, however long the agent lives.
 	parserCtx = models.WithLogKeySession(parserCtx, rule.LogKeys)
 	hosts.keys = rule.LogKeys
-	// Under the proven switch, or settleReads, the accept kept the connection
+	// or settleReads, the accept kept the connection
 	// (inflight.go): a parser that reads ahead says through it which requests
 	// it holds (integrations.HoldRequest).
 	if tracked != nil {
@@ -3691,7 +3683,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		return err
 	}
 
-	// A mock.real destination (proven switch only) is decided here, before
+	// A mock.real destination (exact serving only) is decided here, before
 	// the MySQL probe or anything else reads the connection, and relayed to
 	// the real thing (design v14 §4). Anything else continues below, reading
 	// any bytes keploy read to name the connection from the returned conn.
@@ -3837,7 +3829,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	}
 
 	if probe.IsMySQL {
-		// Recorded, or answered from mocks: under the proven switch a
+		// Recorded, or answered from mocks: a
 		// local destination is listed mocked (design v14 §3.1), once
 		// nothing passes it through (above): a destination keploy relays
 		// is reached for real, so listing it would claim an isolation that
@@ -4637,7 +4629,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		predialed.CloseIfUnused()
 	}
 	// From here the connection is recorded, or answered from mocks: under
-	// the proven switch a local destination is listed mocked (design v14
+	// exact serving a local destination is listed mocked (design v14
 	// §3.1). Not before: a connection a bypassRule passes through (above),
 	// or a server-first one a record relays (relayServerFirst), is reached
 	// for real, and listing it would claim an isolation that did not
@@ -5753,7 +5745,7 @@ func opensTestWindow(start time.Time) bool {
 }
 
 // SetScopeMocks stages the pool of a keploy mock replay test begun (open) or
-// ended (!open) without a worker pid, with the proven switch off: see
+// ended (!open) without a worker pid, in older recordings: see
 // MockManager.SetScopeMocks. Satisfies the agent's optional ScopeStager
 // extension interface. Everything else a staging does, it does as
 // SetMocksWithWindow does.
@@ -5958,7 +5950,7 @@ func (p *Proxy) AnswerAsRecordedAtOpen(test string, names []string) error {
 var _ agent.ExactTestAnswerer = (*Proxy)(nil)
 
 // GiveExactTest implements agent.ExactTestGiver (MockManager.GiveExactTest).
-// Under the proven switch the learn step also holds the value as an earlier
+// the learn step also holds the value as an earlier
 // place of the test's calls (learn.Tracker.GiveValue), so a value made from
 // it (a part, a pick by the clock) is refused naming the given, never learned
 // as noise.
@@ -6123,7 +6115,7 @@ func (p *Proxy) TakeTestRequest(req *models.TestRequest) {
 }
 
 // BeginTestCaseCapture is BeginTestErrorCapture of a test keploy test opens
-// (agent.TestRequestTaker): under the proven switch the learn step's test
+// (agent.TestRequestTaker): the learn step's test
 // begins awaiting its test case's request, which its opening filter brings
 // (TakeTestRequest), in the same step (learn.Tracker.BeginAwaiting).
 func (p *Proxy) BeginTestCaseCapture() { p.openTestErrorCapture(context.Background(), false, true) }
@@ -6155,7 +6147,7 @@ var _ agent.ClientTestsReader = (*Proxy)(nil)
 // TakeClientCases gives the learn step the requests the running client
 // test, test, sent the application in its recording (agent.ClientCasesTaker;
 // learn.Tracker.SetCases), and the test's variables bound at them
-// (caseBinds), under the proven switch.
+// (caseBinds), .
 func (p *Proxy) TakeClientCases(test string, cases []models.ClientCase) {
 	cs := make([]learn.ClientCase, 0, len(cases))
 	for i := range cases {
@@ -6170,7 +6162,7 @@ var _ agent.ClientCasesTaker = (*Proxy)(nil)
 // WantsIncoming reports whether the learn step takes the running client
 // test's requests now (incoming.RequestTaker; learn.Tracker.WantsIncoming),
 // or a variable of the test is bound at one not yet paired (caseBinds), under
-// the proven switch.
+// exact serving.
 func (p *Proxy) WantsIncoming() bool {
 	return (p.learnTracker.WantsIncoming() || p.caseBinds.wants())
 }
@@ -6179,7 +6171,7 @@ func (p *Proxy) WantsIncoming() bool {
 // that reached the application's ingress at the real instant at, before any
 // byte of it reached the application (incoming.RequestTaker;
 // learn.Tracker.Incoming), and binds the test's variables bound at the
-// recorded request it pairs with (bindCase), under the proven switch.
+// recorded request it pairs with (bindCase), .
 // unread says why keploy could not read it, "" where it could, and words
 // are the words of what it could not read (learn.Tracker.IncomingWords).
 func (p *Proxy) TakeIncoming(req *models.HTTPReq, unread string, words *learn.RequestWords, at time.Time) {
@@ -6192,7 +6184,7 @@ func (p *Proxy) TakeIncoming(req *models.HTTPReq, unread string, words *learn.Re
 // whose body is still coming as it reaches the application's ingress
 // (incoming.RequestTaker; learn.Tracker.IncomingComing), with passed, the
 // words of its body that passed so far, and pairs it with the recorded
-// request whose variables it binds (pairCase), under the proven switch: a
+// request whose variables it binds (pairCase), : a
 // variable bound in its URL or a header binds at once, and one bound in its
 // body is noted, until the body ended, as bound at a request keploy has not
 // read yet (learn.ComingUnread). done, once it ended, gives the learn step
@@ -6224,7 +6216,7 @@ func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *lea
 
 // TakeRecordedBegin gives the learn step the instant the next test began at
 // in its recording (agent.RecordedBeginTaker; learn.Tracker.RecordedBegin),
-// under the proven switch.
+// .
 func (p *Proxy) TakeRecordedBegin(at time.Time) {
 	p.learnTracker.RecordedBegin(at)
 
@@ -6437,7 +6429,7 @@ func (p *Proxy) logSetUse(done <-chan learn.SetUse) {
 
 // warmLearnSet is WarmLearnSet's gate and its read: the staging's channel
 // (learn.Tracker.WarmSet), or nil where the session reads nothing (the
-// proven switch off, not record's full round, or the set's learn step
+// older recordings, not record's full round, or the set's learn step
 // ended), decided before anything is read.
 func (p *Proxy) warmLearnSet() (<-chan learn.SetUse, error) {
 	m := p.getMockManager()
@@ -6709,7 +6701,7 @@ var (
 )
 
 // cutMissesAtSetStart drops, once a test set's mocks are staged (its first
-// staging since its Mock, under the proven switch), what was missed before:
+// staging since its Mock, ), what was missed before:
 // after the previous set's last read (a call its application made as it
 // stopped, or later still, where keploy did not stop it), and while this set's
 // mocks were not in yet (a warm application's call, which missed for keploy's
@@ -6761,8 +6753,6 @@ func (p *Proxy) cutMissesAtSetStart(ctx context.Context) {
 		_, _ = p.flushOnEvents(ctx, &flushMarker{done: make(chan struct{})})
 	}
 	p.captureMu.Lock()
-	p.nonExactClosedTest = ""
-	p.nonExactWindowClosing.Store(false)
 	var tail []error
 	lost := false
 	// Each test worker's tail is cut with the run's.
@@ -6837,11 +6827,9 @@ func markedInATest(err error) bool {
 // test's call (earlierSetMiss), which is no call of this set's: a read
 // unwraps one wrap alone.
 func asBeforeSet(err error) error {
-	switch e := err.(type) {
+	switch err.(type) {
 	case beforeSetMiss, earlierSetMiss:
 		return err
-	case carryOverMiss:
-		return beforeSetMiss(e)
 	}
 	return beforeSetMiss{err}
 }
@@ -6861,22 +6849,9 @@ func asEarlierSet(err error) error {
 		return earlierSetMiss(e)
 	case lateInTestMiss:
 		return earlierSetMiss(e)
-	case carryOverMiss:
-		return earlierSetMiss(e)
 	}
 	return earlierSetMiss{err}
 }
-
-// carryOverMiss marks a non-exact-mode miss whose closest candidate is a
-// carry-over mock (such as a push-driven Pulsar follow-up SEND). Unlike an
-// unbound post-response tail cut off by CloseActiveTestWindow, a carry-over
-// publish is evaluated against the live carry-over tier across windows and
-// must remain attributed to the next running test when it lands in the gap
-// between two tests.
-type carryOverMiss struct{ error }
-
-// Unwrap is the miss itself, for errors.As.
-func (c carryOverMiss) Unwrap() error { return c.error }
 
 // earlierSetMiss is a miss whose call was marked in an earlier test set, in
 // the view of one of its tests (models.MockMismatchReport.MarkedTest), or
@@ -6913,7 +6888,7 @@ func withStagingNote(e models.ParserError, next string) string {
 // test's window open: the application's startup, as it is readied for the
 // set. It is the set's, no test's: the first test's window carries it, so it
 // is read in order with every other miss, and the read returns it marked
-// (models.UnmatchedCall.BeforeSet), charging no test. Under the proven switch
+// (models.UnmatchedCall.BeforeSet), charging no test.
 // the replay fails the set with it; with the switch off it fails nothing and
 // the replay names it in the set's report (TestReport.OutsideTestMisses). It
 // was dropped with a warning, and a set whose application made, as it
@@ -6926,7 +6901,7 @@ type beforeSetMiss struct{ error }
 func (b beforeSetMiss) Unwrap() error { return b.error }
 
 // betweenTestsMiss is a miss made between two tests of a set, under the
-// proven switch: filed while no test's window was open, and made while no
+// exact serving: filed while no test's window was open, and made while no
 // test's view served (models.MissOutsideTest). The next test's window
 // carries it, so it is read in order with every other miss, and the read
 // returns it marked (models.UnmatchedCall.Between) for the replay to fail
@@ -6945,7 +6920,7 @@ func madeOutsideEveryTest(err error) bool {
 	return errors.As(err, &pe) && pe.MissKind == models.MissOutsideTest
 }
 
-// lateInTestMiss is a miss made in a test, under the proven switch, that
+// lateInTestMiss is a miss made in a test, that
 // keploy decided only after that test's end was read: filed into the read
 // window, or with none open, while a test's view served
 // (models.MissInTest, models.MissExtraCall). The next test's window carries
@@ -6968,7 +6943,7 @@ func madeInATestView(err error) bool {
 
 // noteMissLost records that a miss was lost, and why: the next read is then
 // incomplete, naming the first cause, rather than silently short. With the
-// proven switch off too: a read short of a miss is one whose test a miss may
+// older recordings too: a read short of a miss is one whose test a miss may
 // be missing from, and whose differences auto-noise must not learn. Only a
 // miss that counts against a test is a loss (missCounts): a DNS lookup's,
 // which the proxy answers itself, is not.
@@ -7008,7 +6983,7 @@ func isAnswerReport(err error) bool {
 
 // isByKindAnswer reports whether err is the report of a call answered in a
 // way no verdict of keploy test reads: a background write answered by its
-// kind (models.AnswerByKind), unchecked, or, with the proven switch off, a
+// kind (models.AnswerByKind), unchecked, or, in older recordings, a
 // call answered with another call's recording (models.AnsweredAsAnother),
 // which only keploy mock replay reads. A loss of one leaves no read
 // incomplete (noteMissLost). With the switch off no parser reports any other
@@ -7240,7 +7215,7 @@ func (p *Proxy) BeginTestErrorCaptureCtx(ctx context.Context) {
 // reported, as a miss that lands in a later test's window is that test's.
 // Discarding it would drop a real miss silently: a SEND the app publishes in
 // reaction to something the replay did between two tests is reported against
-// no test at all. Under the proven switch the read marks such a miss, one
+// no test at all. the read marks such a miss, one
 // made while no test's view served, as the set's (betweenTestsMiss): the
 // replay fails the set with it and charges the next test nothing.
 func (p *Proxy) ContinueTestErrorCapture() { p.openTestErrorCapture(context.Background(), true, false) }
@@ -7293,27 +7268,16 @@ func (p *Proxy) DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbs
 }
 
 // CloseActiveTestWindow closes the currently active per-test mock window on the
-// proxy in non-exact mode once testName's simulated request returns, emptying
-// the per-test pool while keeping session/connection and startup pools intact.
-// It also marks the proxy so misses landing in the gap before the next test
-// opens are tagged as cut-off post-response tails rather than blamed on the
-// next test.
-func (p *Proxy) CloseActiveTestWindow(testName string) {
+// proxy once testName's simulated request returns, emptying the per-test pool
+// while keeping session/connection and startup pools intact.
+func (p *Proxy) CloseActiveTestWindow(_ string) {
 	if m := p.getMockManager(); m != nil {
 		m.CloseActiveTestWindow()
 	}
-	p.captureMu.Lock()
-	if testName != "" {
-		p.nonExactClosedTest = testName
-	} else {
-		p.nonExactClosedTest = "<closed>"
-	}
-	p.nonExactWindowClosing.Store(true)
-	p.captureMu.Unlock()
 }
 
 // openTestErrorCapture opens the next test's capture window (carry: as
-// ContinueTestErrorCapture). Under the proven switch the learn step's test
+// ContinueTestErrorCapture). the learn step's test
 // begins with it, awaiting its test case's request where keploy test opened
 // it (awaits: learn.Tracker.BeginAwaiting), in one step: no call reads the
 // test's places between its begin and the wait.
@@ -7372,42 +7336,28 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 	pendingLost := w.pendingLost
 	w.pendingLost = false
 	// A set's first test carries what was missed before it as the set's
-	// (beforeSetMiss), with the proven switch on or off: nothing is dropped.
+	// (beforeSetMiss): nothing is dropped.
 	// What was missed before the set's mocks were staged was cut there
 	// (cutMissesAtSetStart).
 	if carry {
-		if w == &p.missWindow {
-			p.nonExactClosedTest = ""
-		}
 		for _, err := range between {
-			// Under the proven switch a miss made between two tests, with no
-			// test's view serving, is the set's (betweenTestsMiss), and so is
-			// one made in the test whose read came before, which keploy
-			// decided after that read (lateInTestMiss): the test this window
-			// opens for begins only after it, and made neither. In non-exact
-			// mode after CloseActiveTestWindow closed the previous test's
-			// window, any miss that landed in the gap before this test opened
-			// is cut-off post-response tail contamination (betweenTestsMiss or
-			// lateInTestMiss) and is never blamed on this test. An earlier
-			// set's test's call (earlierSetMiss) or a late startup call
-			// (beforeSetMiss / markedBeforeFirstTest) keeps its own wrap: a
-			// read unwraps one alone.
+			// A miss made between two tests, with no test's view serving, is
+			// the set's (betweenTestsMiss), and so is one made in the test
+			// whose read came before, which keploy decided after that read
+			// (lateInTestMiss): the test this window opens for begins only
+			// after it, and made neither. An earlier set's test's call
+			// (earlierSetMiss) or a late startup call (beforeSetMiss /
+			// markedBeforeFirstTest) keeps its own wrap: a read unwraps one
+			// alone.
 			_, isBefore := err.(beforeSetMiss)
 			_, isEarlier := err.(earlierSetMiss)
-			carryOver, isCarryOver := err.(carryOverMiss)
 			switch {
 			case isBefore, isEarlier:
 			case w.markedBeforeFirstTest(err):
 				err = asBeforeSet(err)
 			case madeOutsideEveryTest(err):
-				if isCarryOver {
-					err = carryOver.error
-				}
 				err = betweenTestsMiss{err}
 			case madeInATestView(err):
-				if isCarryOver {
-					err = carryOver.error
-				}
 				err = lateInTestMiss{err}
 			}
 			if !acc.addBounded(err, maxPendingMockErrors) {
@@ -7419,10 +7369,6 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 			w.missLoss.CompareAndSwap(nil, &missLostBetweenFull)
 		}
 	} else {
-		if w == &p.missWindow {
-			p.nonExactClosedTest = ""
-			p.nonExactWindowClosing.Store(false)
-		}
 		for _, err := range between {
 			if !acc.addBounded(asBeforeSet(err), maxPendingMockErrors) {
 				p.noteMissLost(err, missLostBeforeSetFull)
@@ -7572,7 +7518,7 @@ func (p *Proxy) FileAtSetEnd(ctx context.Context) error {
 // When StartErrorDrain is active, it reads from the test accumulator instead
 // of the channel (which is drained by the background goroutine).
 func (p *Proxy) GetMockErrors(ctx context.Context) ([]models.UnmatchedCall, error) {
-	// keploy test's read of a set's end under the proven switch, which reads
+	// keploy test's read of a set's end which reads
 	// no consumed drain then (unclaimedCalls): the set's ownership summary
 	// is said here (MockManager.logSetOwnership says it once a set).
 	if models.SetEndRead(ctx) {
@@ -7594,12 +7540,12 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 	// before the app can see it (an HTTP 502 included), so the pushes of every
 	// miss decided before the app answered precede the marker. A miss decided
 	// after it (the app answered without waiting for the call, on its own
-	// client timeout) is not ordered by this: with the proven switch on,
+	// client timeout) is not ordered by this: in exact serving,
 	// Agent.settle waits for in-flight calls before the read; with it off,
 	// such a miss is charged to the next test, and this read cannot know it,
 	// until the settle-before-read follow-up (auto-replay runs) lands.
 	//
-	// Nothing is bounded by a clock, with the proven switch on or off: the
+	// Nothing is bounded by a clock: the
 	// waits end on the marker being reached, the drain stopping, or the caller
 	// giving up (unreadCause), and a read that could not vouch for every miss
 	// that reached the proxy's queue says so (ErrUnmatchedCallsUnread) rather
@@ -7726,9 +7672,6 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 		late, isLate := err.(lateInTestMiss)
 		if isLate {
 			err = late.error
-		}
-		if co, isCarry := err.(carryOverMiss); isCarry {
-			err = co.error
 		}
 		if !isBefore && !isEarlier && !isBetween && !isLate && w.markedBeforeFirstTest(err) {
 			isBefore = true
@@ -7889,7 +7832,7 @@ func missMark(r *models.MockMismatchReport) models.MissMark {
 }
 
 // flushOnEvents is GetMockErrors' rendezvous with the error drain, with the
-// proven switch on or off: queue the flush marker and wait for the drain to
+// exact serving or off: queue the flush marker and wait for the drain to
 // reach it, ending only on events.
 // It returns whether the drain reached the marker, and when it did not, why:
 // the drain stopped (nothing will route a miss into the window again) or the
@@ -7914,7 +7857,7 @@ func (p *Proxy) flushOnEvents(ctx context.Context, marker *flushMarker) (bool, s
 
 // SendError sends an error to the error channel for external monitoring.
 //
-// A miss is never dropped for want of room, with the proven switch on or off:
+// A miss is never dropped for want of room:
 // while the error drain runs it waits for the drain to take it, which the
 // drain always does (it holds nothing a sender holds). A miss that still
 // cannot be queued, because the drain has stopped or never started, is lost,
@@ -7947,7 +7890,7 @@ func (p *Proxy) SendError(err error) {
 	}
 }
 
-// reportedMiss marks a call no mock matched under the proven switch, where
+// reportedMiss marks a call no mock matched where
 // keploy's verdict names each miss once, with its test, at the end of the
 // run: the connection handler logs it at Debug, not as an error.
 type reportedMiss struct{ err error }
@@ -8012,7 +7955,7 @@ func (p *Proxy) mockFailedFrom(ctx context.Context, logger *zap.Logger, err erro
 // process pid (0 when the redirect gave none) of test worker inst (0: none):
 // the miss goes to inst's misses window (missWindowOf), so only its tests
 // read it. There is no form without the worker, as for mockFailedFrom.
-// Under the proven switch the report,
+// the report,
 // a miss's or an answer's (models.ReportAnswer), names that process
 // (MockMismatchReport.Source) when its parser named none. An
 // answered call (models.ErrAnswered) is stamped as a miss is, and kept for
@@ -8082,7 +8025,7 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 			proxyErr.MismatchReport = &tagged
 		}
 	}
-	// The process that made the call (proven switch): its comm and argv[0],
+	// The process that made the call (exact serving): its comm and argv[0],
 	// and, only to travel to keploy's receipt, its pid and whole command
 	// line, redacted; where keploy runs in a PID namespace of its own, no
 	// name, why, and its kernel pid (starts.Registry.SourceOf). A copy, as
@@ -8094,7 +8037,7 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 			proxyErr.MismatchReport = &stamped
 		}
 	}
-	// Under exact serving (the proven switch) a miss says where it was made:
+	// Under exact serving (exact serving) a miss says where it was made:
 	// in the open test, outside every test, or, as its matcher found, as one
 	// call more than the test recorded.
 	if r := proxyErr.MismatchReport; r != nil {
@@ -8507,7 +8450,7 @@ func (p *Proxy) closeDependencyConns() {
 }
 
 // serveTreeListener relays a call to a listener of the run's own process
-// tree to that listener (served). Under the proven switch, a call it leaves
+// tree to that listener (served). a call it leaves
 // to the mock path that is addressed to this machine comes back as outside,
 // its mocked-local row (without its test), for the caller to list once it
 // knows the call is recorded or mocked. ctx is the one the live handler is
@@ -8550,7 +8493,7 @@ func (p *Proxy) serveTreeListener(ctx context.Context, srcConn net.Conn, dest *a
 		p.logger.Debug("nothing listens at the local destination yet; closing the call as the connect would have been refused", zap.String("destination", dstAddr))
 		return true, nil, nil
 	}
-	// Under the proven switch the run's process tree is the membership
+	// the run's process tree is the membership
 	// (release1-cut §5.1 items 3 and 8): app marking is retired, so a
 	// listener the tree owns is always the run's own and always live, and
 	// any other local listener is a dependency, recorded and mocked, and

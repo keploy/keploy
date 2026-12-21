@@ -26,7 +26,7 @@ import (
 // on that process's first request (a JWKS fetch, an ORM's table schema read).
 // At record, each mock a rule matches is added to the set's worker scope
 // (Mapping.Worker) with Reason WorkerRuleReason(the rule's id), and a replay
-// without the proven switch serves it to every test (ServeAsSession), so a
+// in older recordings serves it to every test (ServeAsSession), so a
 // test that reaches a cold worker process is answered whichever test
 // recorded the call.
 //

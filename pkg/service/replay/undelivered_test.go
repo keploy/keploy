@@ -42,7 +42,6 @@ func TestAnAnswerTheClientNeverReadIsNoCallTheVerdictRequires(t *testing.T) {
 		{"mapped from the windows", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, tc.on)
 			fastWorkerWait(t)
 			h := newPartialRunHarness(t, 1, 0)
 			pinWindows(h)
@@ -130,7 +129,6 @@ func TestAFailingStreamingTestsReportExpectsNoAnswerTheClientNeverRead(t *testin
 		on, right bool
 	}{{true, false}} {
 		t.Run(fmt.Sprintf("switch on %v, answered right %v", tc.on, tc.right), func(t *testing.T) {
-			setSwitch(t, tc.on)
 			fastWorkerWait(t)
 			h := newPartialRunHarness(t, 1, 0)
 			pinWindows(h)

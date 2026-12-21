@@ -10,7 +10,7 @@ import (
 )
 
 // RealRunHook is an optional TestHooks extension: it is told, under the
-// proven switch with a mock.real list, what each test set's run saw of
+// exact serving with a mock.real list, what each test set's run saw of
 // mock.real beyond its test cases (the destinations it reached, and what
 // keploy could not capture outside them), and the destinations the
 // recordings of its test cases that ran list, for a verdict of its own
@@ -111,7 +111,7 @@ func realSetFailure(run *models.RealRun, listed, used []string) string {
 }
 
 // mockReal is keploy.yml mock.real as the replayer reads it: only under the
-// proven switch, and none without a config.
+// exact serving, and none without a config.
 func (r *Replayer) mockReal() []string {
 	if r.config == nil {
 		return nil

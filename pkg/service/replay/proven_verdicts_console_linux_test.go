@@ -57,7 +57,6 @@ func TestRunTestSet_AProvenFailurePrintsNoPassLine(t *testing.T) {
 				continue
 			}
 			t.Run(path+"/"+c.name, func(t *testing.T) {
-				setSwitch(t, c.on)
 				app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 					mux.HandleFunc("/orders", func(w http.ResponseWriter, r *http.Request) {
 						a.record(r)
@@ -174,7 +173,6 @@ func TestRunTestSet_NoAdditiveAutoPassForATestFailedOnItsOwn(t *testing.T) {
 			name = "a miss"
 		}
 		t.Run(name, func(t *testing.T) {
-			setSwitch(t, true)
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 				mux.HandleFunc("/orders", func(w http.ResponseWriter, r *http.Request) {
 					a.record(r)

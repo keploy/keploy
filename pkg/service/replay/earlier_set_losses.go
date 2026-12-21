@@ -12,7 +12,7 @@ import (
 )
 
 // The capture losses of an earlier test set that the agent found only after
-// that set had ended (under the proven switch): with the application kept
+// that set had ended (): with the application kept
 // across sets, a connection a set used can close, with bytes it wrote lost or
 // untold, after the set's last read. keploy test starts each set's session
 // with the set's name and the run's token (models.TestSetSession), and the

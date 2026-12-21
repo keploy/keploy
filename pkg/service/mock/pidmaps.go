@@ -10,7 +10,7 @@ import (
 )
 
 // readPIDMapRefusals reads the agent's count, as an epilogue read
-// (epilogueRead): with the proven switch off it is bounded by
+// (epilogueRead): in older recordings it is bounded by
 // agentEpilogueTimeout, like every other end-of-run agent read; with it on,
 // it has no deadline of any length (design rule 15): the agent's answer, the
 // connection's close or ctx ends it, or the user, and the count is then

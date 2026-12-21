@@ -60,7 +60,7 @@ const maxWorkerMarkCalls = 10000
 
 // newWorkerMarks is the marks of a recording under rules, into db: nil,
 // marking nothing, when there are none, when db cannot add to a set's worker
-// scope, and under the proven switch, which places the worker scope by its
+// scope, and which places the worker scope by its
 // own rules (windowMappings).
 func newWorkerMarks(rules []models.WorkerMockRule, db MappingDb, logger *zap.Logger) *workerMarks {
 	if len(rules) == 0 {

@@ -12,27 +12,6 @@ import (
 // epochSecond is at as epoch seconds, as a poll's filter carries it.
 func epochSecond(at time.Time) string { return strconv.FormatInt(at.Unix(), 10) }
 
-// newSetAt notes on c a test set begun at the real instant at
-// (ServeClock.NewSet), by the serve clock's clock, set back once the test
-// ends.
-func newSetAt(t *testing.T, c *ServeClock, at time.Time) {
-	t.Helper()
-	prev := serveNow
-	t.Cleanup(func() { serveNow = prev })
-	serveNow = func() time.Time { return at }
-	c.NewSet()
-}
-
-// servedAt notes on c a serve made at the real instant at (ServeClock.
-// Served), by the serve clock's clock, set back once the test ends.
-func servedAt(t *testing.T, c *ServeClock, at time.Time) {
-	t.Helper()
-	prev := serveNow
-	t.Cleanup(func() { serveNow = prev })
-	serveNow = func() time.Time { return at }
-	c.Served()
-}
-
 // A background poll reads the app's clock just before a second boundary,
 // the open test's own call is served just after it, and the poll reaches
 // keploy 16 ms later, with no move of the clock between: the poll's read is
@@ -77,19 +56,6 @@ func TestABackgroundPollIsBoundedByTheSetsBeginNotByAServe(t *testing.T) {
 	if stamp.HoldsIn(beforeSet, spans) {
 		t.Fatalf("%s, read before the set began, holds in %+v", beforeSet, spans)
 	}
-
-	sc := &ServeClock{}
-	sc.SetClock(func(r time.Time) (time.Time, bool) { return r.Add(ahead), true })
-	newSetAt(t, sc, setBegan)
-	servedAt(t, sc, prevPoll)
-	servedAt(t, sc, testCall)
-	if last, ok := sc.SpanTo(arrival); !ok || stamp.Holds(v, last) {
-		t.Fatalf("serve clock span = %+v,%v from the test's call holds %s; the row tests nothing", last, ok, v)
-	}
-	spans, ok = CallSpansOf(WithServeClock(context.Background(), sc), arrival)
-	if !ok || len(spans) != 1 || spans[0].From != setBegan.Add(ahead) || spans[0].To != arrival.Add(ahead) || !stamp.HoldsIn(v, spans) || stamp.HoldsIn(beforeSet, spans) {
-		t.Fatalf("serve clock spans = %+v,%v; want the one from the set's begin, holding %s and not %s", spans, ok, v, beforeSet)
-	}
 }
 
 // Two pollers run one poll (a worker pool claiming jobs with one
@@ -127,16 +93,6 @@ func TestTwoPollersOfOnePollHoldEachReadOnTheSetsBegin(t *testing.T) {
 	spans, ok := CallSpansOf(WithTracker(context.Background(), tr), aArr)
 	if !ok || !stamp.HoldsIn(v, spans) {
 		t.Fatalf("poller A's read %s holds in none of %+v (ok=%v): bounded by poller B's serve of the same poll", v, spans, ok)
-	}
-
-	sc := &ServeClock{}
-	sc.SetClock(func(r time.Time) (time.Time, bool) { return r.Add(ahead), true })
-	newSetAt(t, sc, base)
-	servedAt(t, sc, aPrev)
-	servedAt(t, sc, bArr)
-	spans, ok = CallSpansOf(WithServeClock(context.Background(), sc), aArr)
-	if !ok || !stamp.HoldsIn(v, spans) {
-		t.Fatalf("serve clock: poller A's read %s holds in none of %+v (ok=%v)", v, spans, ok)
 	}
 }
 
@@ -271,62 +227,5 @@ func TestABackgroundCallWithNoClockRunOrSetBeforeItHasNoSpans(t *testing.T) {
 	}
 	if (EpochOffset{Res: time.Second}).HoldsIn(epochSecond(base), nil) {
 		t.Fatal("a read holds in no span")
-	}
-}
-
-// With the proven switch off the serve clock starts a background call's
-// span at the running set's begin (the latest NewSet), never at a serve,
-// where the app's clock ran as one since; none where it moved since the
-// set's begin, before any set began, for a call that reached keploy before
-// the set began, with no clock, and of a nil serve clock. Mutation: start
-// at a serve; keep an earlier set's begin; drop the no-clock guard.
-func TestTheServeClockBoundsABackgroundCallByTheSetsBegin(t *testing.T) {
-	base := time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC)
-	stamp := EpochOffset{Res: time.Second}
-	moved := base.Add(1500 * time.Millisecond)
-	movingClock := func(r time.Time) (time.Time, bool) {
-		if r.Before(moved) {
-			return r, true
-		}
-		return r.Add(time.Hour), true
-	}
-	arrival := base.Add(2017 * time.Millisecond)
-
-	sc := &ServeClock{}
-	sc.SetClock(realClock)
-	servedAt(t, sc, base.Add(100*time.Millisecond))
-	if spans, ok := sc.SpansOf(arrival); ok || spans != nil {
-		t.Fatalf("spans = %+v,%v with a serve and no set begun; want none", spans, ok)
-	}
-	newSetAt(t, sc, base.Add(200*time.Millisecond))
-	newSetAt(t, sc, base.Add(time.Second))
-	servedAt(t, sc, base.Add(1900*time.Millisecond))
-	servedAt(t, sc, base.Add(2001*time.Millisecond))
-	spans, ok := sc.SpansOf(arrival)
-	if !ok || len(spans) != 1 || spans[0].From != base.Add(time.Second) || spans[0].To != arrival {
-		t.Fatalf("spans = %+v,%v; want the one from the running set's begin %v to %v", spans, ok, base.Add(time.Second), arrival)
-	}
-	if v := epochSecond(base.Add(1100 * time.Millisecond)); !stamp.HoldsIn(v, spans) {
-		t.Fatalf("%s, read after the set began and before any serve of it, holds in none of %+v", v, spans)
-	}
-	if v := epochSecond(base.Add(500 * time.Millisecond)); stamp.HoldsIn(v, spans) {
-		t.Fatalf("%s, read in the earlier set, holds in %+v", v, spans)
-	}
-	if spans, ok := sc.SpansOf(base.Add(900 * time.Millisecond)); ok || spans != nil {
-		t.Fatalf("spans = %+v,%v of a call before the set began; want none", spans, ok)
-	}
-	sc.SetClock(movingClock)
-	if spans, ok := sc.SpansOf(arrival); ok || spans != nil {
-		t.Fatalf("spans = %+v,%v where the clock moved since the set's begin; want none", spans, ok)
-	}
-	sc.SetClock(nil)
-	if spans, ok := sc.SpansOf(arrival); ok || spans != nil {
-		t.Fatalf("spans = %+v,%v with no clock; want none", spans, ok)
-	}
-	var nilClock *ServeClock
-	nilClock.NewSet()
-	nilClock.NewSetAt(base)
-	if spans, ok := nilClock.SpansOf(arrival); ok || spans != nil {
-		t.Fatalf("spans = %+v,%v of a nil serve clock; want none", spans, ok)
 	}
 }

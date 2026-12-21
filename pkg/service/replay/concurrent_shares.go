@@ -11,7 +11,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// Shared recordings, under the proven switch (keploy record's full round
+// Shared recordings, (keploy record's full round
 // only, config.Test.ShareConcurrent). A recording made while several tests'
 // requests were open is listed under the test whose request came first
 // (models.DeriveWindowMappings), which time alone cannot tell made it. Its
@@ -47,7 +47,7 @@ import (
 
 // sharing reports whether this replay shares the recordings made while
 // several tests' requests were open between those tests: keploy record's full
-// round (config.Test.ShareConcurrent, beside Learn), under the proven switch.
+// round (config.Test.ShareConcurrent, beside Learn), .
 func (r *Replayer) sharing() bool {
 	return r.learning() && r.config.Test.ShareConcurrent
 }
@@ -1076,7 +1076,7 @@ func (p *exactPlan) consumerOf() map[string]string {
 	return p.share.settled.Pins
 }
 
-// annotateConcurrent says, under the proven switch, on each miss and each
+// annotateConcurrent says, on each miss and each
 // unconsumed recording of a test recorded while other tests' requests were
 // open (kept by the recording or not), what keploy knows of that: the tests
 // open beside it, and of the recordings made then only what is true of the

@@ -18,7 +18,7 @@ import (
 )
 
 // AnswerStallGrace is the stall rule on a test's exchange with the app under
-// the proven switch when no clock bounds the app's answer (Unbounded: the
+// exact serving when no clock bounds the app's answer (Unbounded: the
 // user set no apiTimeout of their own; design v14 rule 15, row W1). Keploy
 // waits on the app this long of the time keploy's own process could run
 // (utils/stall's runnable clock) with the app making no progress, taking no

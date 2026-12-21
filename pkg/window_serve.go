@@ -60,7 +60,7 @@ type ServeWindow struct {
 	// filtering.
 	StrictPerCall bool
 	// StrictWindow is the user's window mode, MockFilterParams.
-	// StrictMockWindow (KEPLOY_STRICT_MOCK_WINDOW=0 turns it off).
+	// StrictMockWindow (always enabled in exact serving).
 	StrictWindow bool
 	// Recorded is the set's recorded windows, by which the agent releases
 	// carry-over mocks and server pushes. Nil: those rules are not asked,
@@ -86,7 +86,7 @@ type ServeWindow struct {
 	// with Recorded.
 	Lookahead bool
 	// Resolved says StrictPerCall and StrictWindow are the agent's own,
-	// with its KEPLOY_STRICT_MOCK_WINDOW folded in already, as it said them
+	// as it said them
 	// (models.MockWindowHeader): they are taken as they are. Else, as in the
 	// agent's own calls, this process's env is folded in (strictWindowEnabled).
 	// The replay's mock prune sets it: the replay's process need not share the
@@ -110,16 +110,12 @@ type ServeWindow struct {
 // lifetime and tag rules are not asked again: the manager places what it is
 // handed as per-test by its recorded time, whatever its lifetime (a
 // session-lifetime mock placed before the first window is startup traffic).
-// logger says when m's response is stamped before its request, as the
-// filter's does; answeredBeforeAsked reports that rule, which the manager
-// counts apart from the out-of-window drops.
-func StageInWindow(logger *zap.Logger, m *models.Mock, w ServeWindow) (serve WindowServe, answeredBeforeAsked bool) {
+func StageInWindow(m *models.Mock, w ServeWindow) WindowServe {
 	if m == nil {
-		return NotServed, false
+		return NotServed
 	}
 	w.split = true
-	r := serveRuleOf(m, w)
-	return r.serve(), r == ruleAnsweredBeforeAsked
+	return serveRuleOf(m, w).serve()
 }
 
 // serveRule is the rule of the window filter that routes a mock.
@@ -131,7 +127,6 @@ const (
 	ruleWindowBoundStartup
 	ruleUntimed
 	ruleSessionLifetime
-	ruleAnsweredBeforeAsked
 	ruleTaggedConfig
 	ruleTaggedConnection
 	ruleInWindow
@@ -290,7 +285,7 @@ func StampConfigMockForTimestampWindow(logger *zap.Logger, mk *models.Mock, afte
 		StrictPerCall: strictPerCall,
 	}
 	switch serveRuleOf(mk, w) {
-	case ruleWindowBoundDropped, ruleAnsweredBeforeAsked, ruleOutOfWindow:
+	case ruleWindowBoundDropped, ruleOutOfWindow:
 		return false, false
 	case ruleWindowBoundInWindow, ruleWindowBoundStartup:
 		mk.TestModeInfo.Lifetime = models.LifetimePerTest

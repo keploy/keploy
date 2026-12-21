@@ -303,13 +303,12 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, tc.proven)
 			if tc.proven {
 				fastWorkerWait(t)
 			}
 			if tc.s12Enabled {
-				on := true
-				enableS12(t, &on)
+				exactOn := true
+				enableS12(t, &exactOn)
 			}
 			h := newPartialRunHarness(t, 1, 0)
 			if tc.pinTestWindows {
@@ -412,7 +411,6 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 // dual-listed tests: + worker: mock: when that mock is the test's sole mapped
 // dependency and GetConsumedMocks fails, the set must not silently pass.
 func TestRunTestSet_ProvenDualListedTestMocksUnknownAgreesWithOwnsTestMocks(t *testing.T) {
-	setSwitch(t, true)
 	fastWorkerWait(t)
 	h := newPartialRunHarness(t, 1, 0)
 	h.mocks.filtered = []*models.Mock{perTestMongoMock("mock-bg-1")}
@@ -445,10 +443,9 @@ func TestRunTestSet_StreamedUnconsumedOrConsumedBackgroundMock(t *testing.T) {
 	const expected = `{"orders":[{"id":"ord_LIT","status":"paid"}]}`
 
 	t.Run("switch on: consuming worker-scope mock during failed streaming test records no mock mismatch", func(t *testing.T) {
-		setSwitch(t, true)
 		fastWorkerWait(t)
-		on := true
-		enableS12(t, &on)
+		exactOn := true
+		enableS12(t, &exactOn)
 		app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 			mux.HandleFunc("/feed", func(w http.ResponseWriter, r *http.Request) {
 				a.record(r)
@@ -500,7 +497,6 @@ func TestRunTestSet_StreamedUnconsumedOrConsumedBackgroundMock(t *testing.T) {
 	})
 
 	t.Run("switch on: consuming pool startup mock during failed streaming test records no mock mismatch", func(t *testing.T) {
-		setSwitch(t, true)
 		fastWorkerWait(t)
 		app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 			mux.HandleFunc("/feed", func(w http.ResponseWriter, r *http.Request) {
@@ -553,7 +549,6 @@ func TestRunTestSet_StreamedUnconsumedOrConsumedBackgroundMock(t *testing.T) {
 	})
 
 	t.Run("switch on: unconsumed dual-listed tests and worker mock in streaming test still fails", func(t *testing.T) {
-		setSwitch(t, true)
 		fastWorkerWait(t)
 		app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 			mux.HandleFunc("/feed", func(w http.ResponseWriter, r *http.Request) {
@@ -613,7 +608,6 @@ func TestBackgroundExcludedMockNames_Direct(t *testing.T) {
 	}
 
 	t.Run("switch on with nil exact plan returns nil", func(t *testing.T) {
-		setSwitch(t, true)
 		r := &Replayer{logger: zap.NewNop(), instrument: true, mappingDB: db}
 		got := r.backgroundExcludedMockNames(ctx, "s", true, false, []string{"boot-1"})
 		if len(got) != 0 {
@@ -622,7 +616,6 @@ func TestBackgroundExcludedMockNames_Direct(t *testing.T) {
 	})
 
 	t.Run("switch on fromWindows false uses post-plan exact.worker and pool startup mocks only", func(t *testing.T) {
-		setSwitch(t, true)
 		r := &Replayer{
 			logger:     zap.NewNop(),
 			instrument: true,
@@ -644,7 +637,6 @@ func TestBackgroundExcludedMockNames_Direct(t *testing.T) {
 	})
 
 	t.Run("switch on fromWindows true ignores untrusted startup names even when in pool", func(t *testing.T) {
-		setSwitch(t, true)
 		r := &Replayer{
 			logger:     zap.NewNop(),
 			instrument: true,
@@ -668,7 +660,6 @@ func TestBackgroundExcludedMockNames_Direct(t *testing.T) {
 // should list the background/worker mock.
 func TestRunTestSet_MockMismatchInfoExcludesBackgroundMocks(t *testing.T) {
 	t.Run("switch on excludes worker-scope mock consumed during test from mockMismatchFailures", func(t *testing.T) {
-		setSwitch(t, true)
 		fastWorkerWait(t)
 		h := newPartialRunHarness(t, 1, 0)
 		h.mocks.filtered = []*models.Mock{

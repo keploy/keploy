@@ -41,9 +41,9 @@ func TestAGenericMissLogsNoLiveByteTheReportDoesNotShow(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			core, logs := observer.New(zapcore.DebugLevel)
-			on := true
+			exactOn := true
 			var consumed []string
-			db := switchedStore{servedStore{mocks: row.mocks, consumed: &consumed}, &on}
+			db := switchedStore{servedStore{mocks: row.mocks, consumed: &consumed}, &exactOn}
 			app, proxySide := net.Pipe()
 			t.Cleanup(func() { _ = app.Close(); _ = proxySide.Close() })
 			err := decodeGeneric(context.Background(), zap.New(core), row.live, proxySide, nil, db, models.OutgoingOptions{})

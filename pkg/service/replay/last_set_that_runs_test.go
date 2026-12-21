@@ -122,18 +122,13 @@ func (h *lastCaseHooks) seen() (last, afterRuns []string) {
 // a test case sent in the set's first phase and for one recorded as a stream,
 // which the set sends after the others, last.
 func TestOnlyTheLastSetThatRunsSendsTheLastTestCaseHeader(t *testing.T) {
-	on := true
 	for _, shape := range lastSetShapes {
 		for _, streaming := range []bool{false, true} {
 			name := shape.name
 			if streaming {
 				name += "/its last test case a stream"
 			}
-			if !on {
-				name += "/switch off"
-			}
 			t.Run(name, func(t *testing.T) {
-				provenOn(t, on)
 				h := newPartialRunHarness(t, 2, 0)
 				if streaming {
 					h.streaming("test-2")
@@ -170,14 +165,9 @@ func TestOnlyTheLastSetThatRunsSendsTheLastTestCaseHeader(t *testing.T) {
 // after the run, its call to the agent left out: never in the last set that
 // runs, before a later set has written its report.
 func TestAComposeRunCallsAfterTestRunInTheLastSetByItsPlace(t *testing.T) {
-	on := true
 	for _, shape := range lastSetShapes {
 		name := shape.name
-		if !on {
-			name += "/switch off"
-		}
 		t.Run(name, func(t *testing.T) {
-			provenOn(t, on)
 			h := newPartialRunHarness(t, 2, 0)
 			reports := &setsReportDB{prReportDB: h.report}
 			h.replayer.reportDB = reports
@@ -257,14 +247,10 @@ func (c *composeStopsInstr) StopComposeApp(ctx context.Context) (string, error) 
 // returned before it, and the app stopped only with the run, after every
 // read.
 func TestAReusedComposeStackStopsItsAppOnceAtTheLastSetThatRuns(t *testing.T) {
-	on := true
 	for _, last := range []string{"ignored", "empty"} {
 		name := "the last set " + last
-		if on {
-			name += "/switch on"
-		}
+		name += "/switch on"
 		t.Run(name, func(t *testing.T) {
-			provenOn(t, on)
 			h := newPartialRunHarness(t, 2, 0)
 			reports := &setsReportDB{prReportDB: h.report}
 			h.replayer.reportDB = reports
@@ -337,7 +323,6 @@ func (h *reportsAtAfterRunHooks) AfterTestRun(ctx context.Context, testRunID str
 // writes its report as it returns, after the set before it: called in the
 // last set that runs, the hook found none for it.
 func TestAComposeRunsAfterTestRunFindsEverySetsReport(t *testing.T) {
-	on := true
 	for _, mocking := range []bool{false, true} {
 		for _, last := range []string{"runs", "ignored", "empty"} {
 			name := "a stack per set"
@@ -345,11 +330,8 @@ func TestAComposeRunsAfterTestRunFindsEverySetsReport(t *testing.T) {
 				name = "a reused stack"
 			}
 			name += "/the last set " + last
-			if on {
-				name += "/switch on"
-			}
+			name += "/switch on"
 			t.Run(name, func(t *testing.T) {
-				provenOn(t, on)
 				h := newPartialRunHarness(t, 2, 0)
 				reports := &setsReportDB{prReportDB: h.report}
 				h.replayer.reportDB = reports
@@ -394,17 +376,13 @@ func TestAComposeRunsAfterTestRunFindsEverySetsReport(t *testing.T) {
 // writes no report. Looked for among every recorded set, test-set-1 would be
 // the last that runs, and no set the run runs would do either.
 func TestARunOfSelectedSetsEndsAtTheLastSelectedSetThatRuns(t *testing.T) {
-	on := true
 	for _, compose := range []bool{false, true} {
 		name := "native"
 		if compose {
 			name = "a reused docker compose stack"
 		}
-		if on {
-			name += "/switch on"
-		}
+		name += "/switch on"
 		t.Run(name, func(t *testing.T) {
-			provenOn(t, on)
 			h := newPartialRunHarness(t, 2, 0)
 			reports := &setsReportDB{prReportDB: h.report}
 			h.replayer.reportDB = reports

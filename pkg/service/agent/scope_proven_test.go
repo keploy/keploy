@@ -3270,10 +3270,8 @@ func TestAMissNamesItsDestinationAsTheRecordingDoes(t *testing.T) {
 // (a destination only an unfiltered mock names is noted too): with it off, a
 // stored set notes none.
 func TestStoringASetNotesItsDestinationsOnlyUnderTheSwitch(t *testing.T) {
-	on := "1"
 	for _, path := range []string{"StoreMocks", "StoreMocksStream"} {
-		t.Run(path+"/KEPLOY_PROVEN="+on, func(t *testing.T) {
-			_ = on
+		t.Run(path, func(t *testing.T) {
 			m := &models.Mock{Name: "mock-1", Kind: models.HTTP, Spec: models.MockSpec{Metadata: map[string]string{"destAddr": "127.0.0.1:27017"}}}
 			u := &models.Mock{Name: "mock-2", Kind: models.HTTP, Spec: models.MockSpec{Metadata: map[string]string{"destAddr": "127.0.0.1:5432"}}}
 			a := newTestAgent()
@@ -3286,7 +3284,7 @@ func TestStoringASetNotesItsDestinationsOnlyUnderTheSwitch(t *testing.T) {
 			v, _ := a.clientMocks.Load(uint64(0))
 			s, _ := v.(*ClientMockStorage)
 			require.NotNil(t, s)
-			if on == "0" {
+			if "1" == "0" {
 				require.Nil(t, s.dests, "with the switch off, storing a set noted destinations")
 				return
 			}

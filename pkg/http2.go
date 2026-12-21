@@ -1140,7 +1140,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	}
 
 	// Create gRPC client connection using the TCP connection. Under the
-	// proven switch the app's frames are watched (pingWatch): a stream it
+	// exact serving the app's frames are watched (pingWatch): a stream it
 	// keeps open past its recording ends on its keepalives (row W1).
 	//
 	// With no clock on the app's answer, the stall rule (answerWatch) ends an
@@ -1193,7 +1193,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	// APITimeout is the same knob the HTTP replay path uses. Zero means the
 	// caller did not set one, so fall back rather than leaving it unbounded.
 	//
-	// Unbounded (the proven switch, and no apiTimeout of the user's) sets no
+	// Unbounded (exact serving, and no apiTimeout of the user's) sets no
 	// clock: the drain ends on the app's end of the stream (rule 15, row
 	// W1), or, on a stream the app holds open past its recording, on its
 	// keepalives (pingWatch): the test then has no verdict.
@@ -1900,7 +1900,7 @@ func grpcRequestSize(reqMsgs []models.GrpcLengthPrefixedMessage) int64 {
 }
 
 // recordedMessagesComplete is how many response messages complete resp, the
-// recorded answer: a keepalive after them, under the proven switch, is one
+// recorded answer: a keepalive after them, is one
 // beyond the recording (pingWatch). One empty message is how a recording keeps
 // an answer of trailers alone (SimulateGRPC), and also an empty message
 // (google.protobuf.Empty): the recorded status, as a gRPC client reads it

@@ -15,14 +15,12 @@ import (
 	"go.uber.org/zap"
 )
 
-// mockServingOptions runs keploy mock replay of a one-mock set named "set",
-// with the proven switch on or off, on a config edit() shapes, and returns the
-// options it put the agent in mock-serving mode with.
-func mockServingOptions(t *testing.T, sw bool, edit func(*config.Config)) models.OutgoingOptions {
+// mockServingOptions runs keploy mock replay of a one-mock set named "set"
+// on a config edit() shapes, and returns the options it put the agent in
+// mock-serving mode with.
+func mockServingOptions(t *testing.T, edit func(*config.Config)) models.OutgoingOptions {
 	t.Helper()
-	if sw {
-		provenOn(t)
-	}
+	judgeReplaysForTest(t)
 	instr := &outgoingInstr{runnerInstr: newRunnerInstr(t)}
 	repo := t.TempDir()
 	t.Chdir(repo)
@@ -42,8 +40,6 @@ func mockServingOptions(t *testing.T, sw bool, edit func(*config.Config)) models
 	return instr.got[0]
 }
 
-var switchName = map[bool]string{false: "switch off/", true: "switch on/"}
-
 // keploy mock replay, and so each judging round of keploy mock record, hands
 // the agent keploy.yml's request noise (test.globalNoise) when it puts it in
 // mock-serving mode, as keploy test's replay does
@@ -53,12 +49,10 @@ var switchName = map[bool]string{false: "switch off/", true: "switch on/"}
 // test-sets entry joins the global one or stands alone, another set's does
 // not, a bucket other than header is handed without one, the url bucket
 // reaches the HTTP request matcher (a query bucket, which no matcher reads,
-// is not handed), and a keploy.yml that declares none hands none. With and without the proven
-// switch: the hand-off does not depend on it. A bucket handed with no entries
-// is the same to the matchers as one not handed, so the rows compare the
-// buckets that have entries.
+// is not handed), and a keploy.yml that declares none hands none. A bucket
+// handed with no entries is the same to the matchers as one not handed, so
+// the rows compare the buckets that have entries.
 func TestMockReplayHandsTheAgentKeployYmlRequestNoise(t *testing.T) {
-	sw := true
 	for _, c := range []struct {
 		name   string
 		global map[string]map[string][]string
@@ -110,8 +104,8 @@ func TestMockReplayHandsTheAgentKeployYmlRequestNoise(t *testing.T) {
 			want: map[string]map[string][]string{},
 		},
 	} {
-		t.Run(switchName[sw]+c.name, func(t *testing.T) {
-			opts := mockServingOptions(t, sw, func(cfg *config.Config) {
+		t.Run(c.name, func(t *testing.T) {
+			opts := mockServingOptions(t, func(cfg *config.Config) {
 				cfg.Test.GlobalNoise.Global = c.global
 				cfg.Test.GlobalNoise.Testsets = c.sets
 			})
@@ -137,7 +131,6 @@ func TestMockReplayHandsTheAgentKeployYmlRequestNoise(t *testing.T) {
 // sets none hands none.
 func TestMockReplayHandsTheAgentKeployYmlMatchingSettings(t *testing.T) {
 	type handed struct{ disableAutoHeaderNoise, strict bool }
-	sw := true
 	for _, c := range []struct {
 		name string
 		edit func(*config.Test)
@@ -148,8 +141,8 @@ func TestMockReplayHandsTheAgentKeployYmlMatchingSettings(t *testing.T) {
 		{"mockNoiseStrict", func(ct *config.Test) { ct.MockNoiseStrict = true }, handed{strict: true}},
 		{"schemaNoiseStrict, the pre-rename spelling", func(ct *config.Test) { ct.SchemaNoiseStrict = true }, handed{strict: true}}, //nolint:staticcheck // SA1019: the pre-rename spelling is what this row sets.
 	} {
-		t.Run(switchName[sw]+c.name, func(t *testing.T) {
-			got := mockServingOptions(t, sw, func(cfg *config.Config) { c.edit(&cfg.Test) })
+		t.Run(c.name, func(t *testing.T) {
+			got := mockServingOptions(t, func(cfg *config.Config) { c.edit(&cfg.Test) })
 			require.Equal(t, c.want, handed{got.DisableAutoHeaderNoise, got.NoiseStrict()},
 				"settings handed to the agent (disableAutoHeaderNoise, strict)")
 		})

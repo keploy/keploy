@@ -35,7 +35,7 @@ var (
 )
 
 // SetRekeyer registers r for every test case write of this process: testdb
-// calls it, under the proven switch, on each write that replaces a test
+// calls it, on each write that replaces a test
 // case's recording (InsertTestCase, UpdateTestCase, ReplaceFiles). nil
 // removes it.
 func SetRekeyer(r Rekeyer) {

@@ -176,7 +176,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	for _, opt := range opts {
 		opt(&mo)
 	}
-	// Under the proven switch response arrays are compared in order.
+	// response arrays are compared in order.
 	ignoreOrdering = matcherUtils.ResponseIgnoreOrdering(ignoreOrdering)
 	// If the response body was skipped during recording (>1MB), compute body size comparison
 	// and clear the actual body so the normal comparison runs (empty vs empty).
@@ -295,7 +295,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	bodyActuallyCompared := false
 
 	// A body that is no JSON is compared byte for byte with --compare-all,
-	// under the proven switch (every part of a response is compared there),
+	// (every part of a response is compared there),
 	// and whenever the recorded and the live body differ in kind: JSON
 	// against no JSON, or an empty body against a non-empty one. Left
 	// uncompared, a test that recorded {"n":7} passed on the app's 200 with
@@ -1209,18 +1209,6 @@ var testSuiteAssertions = map[string]bool{
 // takes, so it fails the test case rather than judge against nothing.
 func logUnreadableAssertion(logger *zap.Logger, name models.AssertionType, value interface{}, want string) {
 	logger.Error(string(name)+" assertion cannot be read, so it fails the test case: its value is not "+want, zap.String("value_type", fmt.Sprintf("%T", value)))
-}
-
-func FlattenHTTPResponse(h http.Header, body string) (map[string][]string, error) {
-	m := map[string][]string{}
-	for k, v := range h {
-		m["header."+k] = []string{strings.Join(v, "")}
-	}
-	err := matcherUtils.AddHTTPBodyToMap(body, m)
-	if err != nil {
-		return m, err
-	}
-	return m, nil
 }
 
 // isBodyDigestHeader reports whether a response header's value is computed by

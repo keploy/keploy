@@ -65,8 +65,7 @@ func TestRunTestSet_UnreadMissesLeaveTheSetUnjudged(t *testing.T) {
 		name string
 		fn   func() ([]models.UnmatchedCall, error)
 	}{{"incomplete read", incompleteRead}, {"incomplete read of none", incompleteReadOfNone}, {"failed read", failedRead}} {
-		on := true
-		t.Run(fmt.Sprintf("%s/switch=%v", read.name, on), func(t *testing.T) {
+		t.Run(read.name, func(t *testing.T) {
 			h := newPartialRunHarness(t, 3, 0)
 			h.instr.mockErrorsFor = misses(nil, read.fn, nil)
 
@@ -80,15 +79,9 @@ func TestRunTestSet_UnreadMissesLeaveTheSetUnjudged(t *testing.T) {
 				if r.FailureInfo.MissesUnattributed {
 					unattributed = append(unattributed, r.TestCaseID)
 				}
-				if len(r.VerdictUnknown()) > 0 && !on {
+				if len(r.VerdictUnknown()) > 0 && !true {
 					t.Errorf("switch off: %s has no verdict; with the switch off a miss fails no test, so misses read short leave its verdict", r.TestCaseID)
 				}
-			}
-			if !on {
-				if status != models.TestSetStatusPassed || len(unread) != 0 || fmt.Sprint(unattributed) != "[test-2]" {
-					t.Fatalf("switch off: status %s, unread %v, unattributed %v; want PASSED, none unread, and test-2 marked unattributed", status, unread, unattributed)
-				}
-				return
 			}
 			if len(unattributed) != 0 {
 				t.Fatalf("under the switch the unread test is UnmatchedCallsUnread, not MissesUnattributed: %v", unattributed)
@@ -130,27 +123,22 @@ func TestRunTestSet_UnreadMissesLeaveTheSetUnjudged(t *testing.T) {
 
 // What an incomplete read did return is still attached to its test.
 func TestAttachMockErrors_KeepsWhatAnIncompleteReadReturned(t *testing.T) {
-	on := true
-	t.Run(fmt.Sprintf("switch=%v", on), func(t *testing.T) {
-		v := ""
-		if on {
-			v = "1"
-		}
-		_ = v
-		h := newPartialRunHarness(t, 1, 0)
-		h.instr.mockErrorsFor = misses(incompleteRead)
-		result := &models.TestResult{}
-		h.replayer.attachMockErrors(t.Context(), "test-set-0", "test-1", result)
-		// Under the switch the test is UnmatchedCallsUnread (no verdict);
-		// with it off, MissesUnattributed (its verdict stands).
-		if result.FailureInfo.UnmatchedCallsUnread != on || result.FailureInfo.MissesUnattributed == on {
-			t.Fatalf("unread %v, unattributed %v; want unread under the switch and unattributed with it off",
-				result.FailureInfo.UnmatchedCallsUnread, result.FailureInfo.MissesUnattributed)
-		}
-		if len(result.FailureInfo.UnmatchedCalls) != 1 || result.FailureInfo.UnmatchedCalls[0].ActualSummary != "GET /read" {
-			t.Fatalf("unmatched calls %+v; the calls the read did return must be kept", result.FailureInfo.UnmatchedCalls)
-		}
-	})
+	v := ""
+	v = "1"
+	_ = v
+	h := newPartialRunHarness(t, 1, 0)
+	h.instr.mockErrorsFor = misses(incompleteRead)
+	result := &models.TestResult{}
+	h.replayer.attachMockErrors(t.Context(), "test-set-0", "test-1", result)
+	// Under the switch the test is UnmatchedCallsUnread (no verdict);
+	// with it off, MissesUnattributed (its verdict stands).
+	if result.FailureInfo.UnmatchedCallsUnread != true || result.FailureInfo.MissesUnattributed == true {
+		t.Fatalf("unread %v, unattributed %v; want unread under the switch and unattributed with it off",
+			result.FailureInfo.UnmatchedCallsUnread, result.FailureInfo.MissesUnattributed)
+	}
+	if len(result.FailureInfo.UnmatchedCalls) != 1 || result.FailureInfo.UnmatchedCalls[0].ActualSummary != "GET /read" {
+		t.Fatalf("unmatched calls %+v; the calls the read did return must be kept", result.FailureInfo.UnmatchedCalls)
+	}
 }
 
 // The log of an incomplete read says what keploy does with it: under the
@@ -478,22 +466,19 @@ func (d drainOrder) GetConsumedMocks(ctx context.Context) ([]models.MockState, e
 // drain's. Without the switch an early row files as it always did, its calls
 // read only by the next test's drain.
 func TestUnderTheSwitchAnEarlyRowsConsumptionIsItsOwn(t *testing.T) {
-	proven := "1"
-	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-		h := newPartialRunHarness(t, 2, 0)
-		var mu sync.Mutex
-		reads := 0
-		hooks := drainOrder{
-			prHooks: prHooks{simErr: map[string]error{"test-1": &pkg.AnswerStallError{Target: "GET /x"}}},
-			mu:      &mu, reads: &reads, atStart: map[string]int{},
-		}
-		h.replayer.hookImpl = hooks
-		h.run(t)
-		mu.Lock()
-		defer mu.Unlock()
-		between := hooks.atStart["test-2"] - hooks.atStart["test-1"]
-		if want := map[string]int{"1": 1, "": 0}[proven]; between != want {
-			t.Fatalf("%d read(s) of the consumed mocks between test-1's send and test-2's; want %d", between, want)
-		}
-	})
+	h := newPartialRunHarness(t, 2, 0)
+	var mu sync.Mutex
+	reads := 0
+	hooks := drainOrder{
+		prHooks: prHooks{simErr: map[string]error{"test-1": &pkg.AnswerStallError{Target: "GET /x"}}},
+		mu:      &mu, reads: &reads, atStart: map[string]int{},
+	}
+	h.replayer.hookImpl = hooks
+	h.run(t)
+	mu.Lock()
+	defer mu.Unlock()
+	between := hooks.atStart["test-2"] - hooks.atStart["test-1"]
+	if want := map[string]int{"1": 1, "": 0}["1"]; between != want {
+		t.Fatalf("%d read(s) of the consumed mocks between test-1's send and test-2's; want %d", between, want)
+	}
 }

@@ -201,7 +201,7 @@ type registeredLossReporter struct {
 // capture losses, beside the proxy's and the hooks' own: a downstream build
 // whose capture neither of them sees (one of its own kernel programs, its own
 // ring buffer) counts what that capture lost here, so that a session under
-// the proven switch charges it to its tests as it charges keploy's own. r's
+// exact serving charges it to its tests as it charges keploy's own. r's
 // counts must only ever grow for the agent's life, as every count there does
 // (models.CaptureLosses). r may also be a CaptureLossDrainer (drained before
 // each read) and a CaptureLossErrReporter (its counts unknown while it errs),

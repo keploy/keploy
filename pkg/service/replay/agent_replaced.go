@@ -12,7 +12,7 @@ type agentInstanceWatcher interface {
 	WatchAgentInstance() models.AgentInstanceWatch
 }
 
-// watchAgent begins, under the proven switch, the watch a test set is judged
+// watchAgent begins, the watch a test set is judged
 // with: what the set is judged on (the calls no mock answered, what its
 // tests consumed, what keploy could not capture) is held in the agent
 // process's memory, so the set is judged only if one process answered for

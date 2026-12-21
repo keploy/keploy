@@ -33,7 +33,7 @@ import (
 // and refuses every changed value that may stand there. It is told after the
 // consume, which numbered the serve, before F writes the answer: a write
 // that fails gives the application less than the stated view, which only
-// refuses more. Only under the proven switch (integrations.TellServed).
+// refuses more. (integrations.TellServed).
 func stateServed(ctx context.Context, m *models.Mock, sent [][]byte) {
 	integrations.TellServed(ctx, m, func() (func() (*models.Mock, error), string, bool) {
 		if sentAsRecorded(m, sent) {

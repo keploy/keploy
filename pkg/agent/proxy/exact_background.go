@@ -123,7 +123,7 @@ func (b *backgroundState) inPool(name string) bool {
 
 // StageExactBackground opens a set's staging under rules, before any view of
 // the staging is installed: the previous set's background goes, and when rules
-// is models.RecordedWithS12Routing (under the proven switch) the views the
+// is models.RecordedWithS12Routing () the views the
 // staging installs before its background is named (ServeExactBackground) read
 // the set as served by them (BackgroundCursorOf, RoundSnapshot.Background),
 // so a call those views refuse is never told the set was recorded without
@@ -188,7 +188,7 @@ func (m *MockManager) ServeExactBackground(rules string, pool, worker []string) 
 }
 
 // SetPairing says whether the session pairs (integrations.Pairing): record's
-// full round's, OutgoingOptions.Learn under the proven switch. Proxy.Mock
+// full round's, OutgoingOptions.Learn . Proxy.Mock
 // sets it for each session.
 func (m *MockManager) SetPairing(on bool) {
 	m.exact.pairs.Store(on)
@@ -339,7 +339,7 @@ func (m *MockManager) scopeReplacedSet() map[string]struct{} {
 }
 
 // unsetBackgroundCandidates returns kind's data-plane recordings that belong to
-// bg when exactView is off (KEPLOY_PROVEN unset), gathered from both the seeded
+// bg outside a per-test exact view, gathered from both the seeded
 // background recordings (which persist across legacy stageScope narrowings) and
 // the staged trees, de-duplicated by name, omitting any source replaced by the
 // open test's derived mocks.
@@ -401,7 +401,7 @@ func (m *MockManager) inUnfilteredKind(kind models.Kind, name string) bool {
 //
 // It returns the background, and whether a call takes the exact background
 // path for it now (exact):
-//   - Under the proven switch, an exact view serves the background by the
+//   - an exact view serves the background by the
 //     rules, a settling background too; with no exact view, nothing does
 //     (the agent arms the view before it names the background).
 //   - With the switch off, an exact view never does: a manager that serves
@@ -426,7 +426,7 @@ func (m *MockManager) servedBackground(v *exactView) (bg *backgroundState, exact
 }
 
 // consumeUnsetBackground settles a consume of a background recording (worker:
-// or @startup) when exactView is off (KEPLOY_PROVEN unset) through the same
+// or @startup) outside a per-test exact view through the same
 // ServeExactBackground state (m.exact.bg). Reusable unfiltered mocks (evicts
 // false and staged in m.unfiltered) and non-background mocks return
 // handled=false so test-own and reusable calls continue through main's exact
@@ -787,7 +787,7 @@ func (v *exactView) usedBetween(name string) bool {
 // inside a test or between tests (its cursor is shared with
 // background callers). False for a set served by today's rules, and with no
 // exact view unless servedBackground serves the background by the rules
-// (KEPLOY_PROVEN unset, inside an open test).
+// (inside an open test).
 func (m *MockManager) BackgroundCursor() (integrations.MockCursor, bool) {
 	v := m.exactView()
 	if v != nil {
@@ -929,7 +929,7 @@ func (m *MockManager) ownedElsewhere(v *exactView, name string) bool {
 }
 
 // PairingCandidates is, while the session pairs (record's full round, under
-// the proven switch) in a set served by the background rules, kind's
+// exact serving) in a set served by the background rules, kind's
 // data-plane recordings other tests own that their owners have not consumed
 // and no pairing has claimed (integrations.Pairing), in recorded order: those
 // the trees hold, then those the agent keeps on disk (SetRecordedOfKind),

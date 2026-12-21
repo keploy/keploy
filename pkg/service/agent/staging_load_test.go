@@ -668,119 +668,110 @@ func (p *recordedSetProxy) SetRecordedOfKind(src func(kind models.Kind, visit fu
 // set as the client sent it (models.TestModeInfo.LoadSeq), whichever tier
 // holds it, so a parser orders frames of one time as recorded.
 func TestEveryMockKeepsItsPlaceInTheSetWhicheverTierHoldsIt(t *testing.T) {
-	sw := "1"
-	t.Run("KEPLOY_PROVEN="+sw, func(t *testing.T) {
-		_ = sw
-		t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "1")
-		diskListed(t, models.HTTP)
-		var filtered []*models.Mock
-		want := map[string]uint32{}
-		for i, resident := range []bool{false, true, false, true, false} {
-			m := stageMock("frame-"+string(rune('0'+i)), "/q", stageT0.Add(time.Second))
-			if resident {
-				m.Spec.ResTimestampMock = time.Time{}
-			}
-			filtered = append(filtered, m)
-			want[m.Name] = uint32(i + 1)
+	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "1")
+	diskListed(t, models.HTTP)
+	var filtered []*models.Mock
+	want := map[string]uint32{}
+	for i, resident := range []bool{false, true, false, true, false} {
+		m := stageMock("frame-"+string(rune('0'+i)), "/q", stageT0.Add(time.Second))
+		if resident {
+			m.Spec.ResTimestampMock = time.Time{}
 		}
-		// A later test's, outside the window staged: one on disk, one
-		// kept in memory.
-		filtered = append(filtered, stageMock("later", "/q", stageT0.Add(time.Minute)))
-		want["later"] = 6
-		held := stageMock("later-resident", "/q", stageT0.Add(time.Minute))
-		held.Spec.ResTimestampMock = time.Time{}
-		filtered = append(filtered, held)
-		want["later-resident"] = 7
-		unfiltered := []*models.Mock{stageSessionMock("session", "/config")}
-		want["session"] = 8
+		filtered = append(filtered, m)
+		want[m.Name] = uint32(i + 1)
+	}
+	// A later test's, outside the window staged: one on disk, one
+	// kept in memory.
+	filtered = append(filtered, stageMock("later", "/q", stageT0.Add(time.Minute)))
+	want["later"] = 6
+	held := stageMock("later-resident", "/q", stageT0.Add(time.Minute))
+	held.Spec.ResTimestampMock = time.Time{}
+	filtered = append(filtered, held)
+	want["later-resident"] = 7
+	unfiltered := []*models.Mock{stageSessionMock("session", "/config")}
+	want["session"] = 8
 
-		mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
-		t.Cleanup(mm.Close)
-		a := strictAgent(true)
-		a.Proxy = &recordedSetProxy{&mgrProxy{mm: mm}}
-		header, dec := readHeaderAndDecoder(t, encodeStreamBody(t, filtered, unfiltered))
-		if err := a.StoreMocksStream(context.Background(), header, dec); err != nil {
+	mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	a := strictAgent(true)
+	a.Proxy = &recordedSetProxy{&mgrProxy{mm: mm}}
+	header, dec := readHeaderAndDecoder(t, encodeStreamBody(t, filtered, unfiltered))
+	if err := a.StoreMocksStream(context.Background(), header, dec); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.UpdateMockParams(context.Background(), models.MockFilterParams{
+		AfterTime: stageT0, BeforeTime: stageT0.Add(2 * time.Second), StrictMockWindow: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]uint32{}
+	var order []string
+	whole, err := mm.RangeRecordedSet(models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
+		m, err := load()
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := a.UpdateMockParams(context.Background(), models.MockFilterParams{
-			AfterTime: stageT0, BeforeTime: stageT0.Add(2 * time.Second), StrictMockWindow: true,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		got := map[string]uint32{}
-		var order []string
-		whole, err := mm.RangeRecordedSet(models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
-			m, err := load()
-			if err != nil {
-				t.Fatal(err)
-			}
-			got[name] = m.TestModeInfo.LoadSeq
-			order = append(order, name)
-			return true
-		})
-		if err != nil || !whole {
-			t.Fatalf("the set as recorded: whole %v, err %v; want the whole set", whole, err)
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("places in the set as sent: %v; want %v", got, want)
-		}
-		// The tiers split the frames: the set as recorded visits them in
-		// another order than sent, which is what LoadSeq repairs.
-		if slices.IsSortedFunc(order, func(a, b string) int { return cmp.Compare(want[a], want[b]) }) {
-			t.Fatalf("visited %v, the order sent: the frames are no longer split between memory and disk", order)
-		}
+		got[name] = m.TestModeInfo.LoadSeq
+		order = append(order, name)
+		return true
 	})
+	if err != nil || !whole {
+		t.Fatalf("the set as recorded: whole %v, err %v; want the whole set", whole, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("places in the set as sent: %v; want %v", got, want)
+	}
+	// The tiers split the frames: the set as recorded visits them in
+	// another order than sent, which is what LoadSeq repairs.
+	if slices.IsSortedFunc(order, func(a, b string) int { return cmp.Compare(want[a], want[b]) }) {
+		t.Fatalf("visited %v, the order sent: the frames are no longer split between memory and disk", order)
+	}
 }
 
 // Resident mock stores (no on-disk store) seed BOTH recorded HTTP/2 and HTTP/1
 // destinations onto the proxy when published, and an empty store clears them.
 func TestResidentStoreSeedsH2AndHTTP1Destinations(t *testing.T) {
-	proven := "1"
-	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-		h2 := &models.Mock{
-			Name: "in-test-h2",
-			Kind: models.HTTP2,
-			Spec: models.MockSpec{
-				HTTP2Req:         &models.HTTP2Req{Scheme: "https", Authority: "config.example:8443", Method: models.Method("GET"), URL: "/v1/items"},
-				ReqTimestampMock: stageT0.Add(5 * time.Second),
-				ResTimestampMock: stageT0.Add(6 * time.Second),
-			},
-			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
-		}
-		h1 := &models.Mock{
-			Name: "in-test-h1",
-			Kind: models.HTTP,
-			Spec: models.MockSpec{
-				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "https://legacy.example:8443/status", Header: map[string]string{"Host": "legacy.example:8443"}},
-				ReqTimestampMock: stageT0.Add(7 * time.Second),
-				ResTimestampMock: stageT0.Add(8 * time.Second),
-			},
-			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
-		}
-		p := &h1AwareDestinationsProxy{}
-		a := &Agent{logger: zap.NewNop(), Proxy: p}
-		a.finalizeClientMocks(context.Background(), &ClientMockStorage{filtered: []*models.Mock{h2, h1}})
-		wantDest := [][]string{{"in-test-h2"}}
-		if proven == "1" {
-			// Under KEPLOY_PROVEN=1, reachedPortKey also records the first mock
-			// reaching each port alongside destinationKey.
-			wantDest = [][]string{{"in-test-h1", "in-test-h2"}}
-		}
-		if !reflect.DeepEqual(p.seeded, wantDest) {
-			t.Fatalf("seeded destinations = %v; want %v", p.seeded, wantDest)
-		}
-		if want := [][]string{{"in-test-h1"}}; !reflect.DeepEqual(p.seededH1, want) {
-			t.Fatalf("seeded HTTP/1 destinations = %v; want %v", p.seededH1, want)
-		}
-		a.finalizeClientMocks(context.Background(), &ClientMockStorage{})
-		wantAfterEmpty := append(append([][]string(nil), wantDest...), nil)
-		if !reflect.DeepEqual(p.seeded, wantAfterEmpty) {
-			t.Fatalf("seeded destinations after empty store = %v; want %v", p.seeded, wantAfterEmpty)
-		}
-		if want := [][]string{{"in-test-h1"}, nil}; !reflect.DeepEqual(p.seededH1, want) {
-			t.Fatalf("seeded HTTP/1 destinations after empty store = %v; want %v", p.seededH1, want)
-		}
-	})
+	h2 := &models.Mock{
+		Name: "in-test-h2",
+		Kind: models.HTTP2,
+		Spec: models.MockSpec{
+			HTTP2Req:         &models.HTTP2Req{Scheme: "https", Authority: "config.example:8443", Method: models.Method("GET"), URL: "/v1/items"},
+			ReqTimestampMock: stageT0.Add(5 * time.Second),
+			ResTimestampMock: stageT0.Add(6 * time.Second),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+	}
+	h1 := &models.Mock{
+		Name: "in-test-h1",
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "https://legacy.example:8443/status", Header: map[string]string{"Host": "legacy.example:8443"}},
+			ReqTimestampMock: stageT0.Add(7 * time.Second),
+			ResTimestampMock: stageT0.Add(8 * time.Second),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+	}
+	p := &h1AwareDestinationsProxy{}
+	a := &Agent{logger: zap.NewNop(), Proxy: p}
+	a.finalizeClientMocks(context.Background(), &ClientMockStorage{filtered: []*models.Mock{h2, h1}})
+	wantDest := [][]string{{"in-test-h2"}}
+	// Under KEPLOY_PROVEN=1, reachedPortKey also records the first mock
+	// reaching each port alongside destinationKey.
+	wantDest = [][]string{{"in-test-h1", "in-test-h2"}}
+	if !reflect.DeepEqual(p.seeded, wantDest) {
+		t.Fatalf("seeded destinations = %v; want %v", p.seeded, wantDest)
+	}
+	if want := [][]string{{"in-test-h1"}}; !reflect.DeepEqual(p.seededH1, want) {
+		t.Fatalf("seeded HTTP/1 destinations = %v; want %v", p.seededH1, want)
+	}
+	a.finalizeClientMocks(context.Background(), &ClientMockStorage{})
+	wantAfterEmpty := append(append([][]string(nil), wantDest...), nil)
+	if !reflect.DeepEqual(p.seeded, wantAfterEmpty) {
+		t.Fatalf("seeded destinations after empty store = %v; want %v", p.seeded, wantAfterEmpty)
+	}
+	if want := [][]string{{"in-test-h1"}, nil}; !reflect.DeepEqual(p.seededH1, want) {
+		t.Fatalf("seeded HTTP/1 destinations after empty store = %v; want %v", p.seededH1, want)
+	}
 }
 
 type h1AwareDestinationsProxy struct {

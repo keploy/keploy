@@ -333,26 +333,22 @@ func (s stubTolerateOpeningHook) AbsentAgentHeaders(_ string, _ *models.TestCase
 func TestOpeningAbsentHeaders_TolerateAbsentHeaderKeys_ThreadingAndAck(t *testing.T) {
 	tc := &models.TestCase{Name: "test-1", Kind: models.HTTP}
 
-	proven := "1"
-	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+	// Default CLI (no provider): TolerateAbsentHeaderKeys is always false.
+	rDefault := &Replayer{logger: zap.NewNop(), config: config.New()}
+	if open := rDefault.openingOf(nil, "ts-0", tc); open.tolerateAbsentHeaderKeys {
+		t.Fatal("OSS CLI default (no provider) must NEVER set tolerateAbsentHeaderKeys")
+	}
 
-		// Default CLI (no provider): TolerateAbsentHeaderKeys is always false.
-		rDefault := &Replayer{logger: zap.NewNop(), config: config.New()}
-		if open := rDefault.openingOf(nil, "ts-0", tc); open.tolerateAbsentHeaderKeys {
-			t.Fatal("OSS CLI default (no provider) must NEVER set tolerateAbsentHeaderKeys")
+	// Provider returning TolerateAbsentHeaderKeys:true -> forwarded ONLY when KEPLOY_PROVEN="".
+	rProv := &Replayer{logger: zap.NewNop(), config: config.New(), hookImpl: stubTolerateOpeningHook{tolerate: true}}
+	open := rProv.openingOf(nil, "ts-0", tc)
+	if "1" == "" {
+		if !open.tolerateAbsentHeaderKeys {
+			t.Fatal("non-proven openingOf did not forward TolerateAbsentHeaderKeys from provider")
 		}
-
-		// Provider returning TolerateAbsentHeaderKeys:true -> forwarded ONLY when KEPLOY_PROVEN="".
-		rProv := &Replayer{logger: zap.NewNop(), config: config.New(), hookImpl: stubTolerateOpeningHook{tolerate: true}}
-		open := rProv.openingOf(nil, "ts-0", tc)
-		if proven == "" {
-			if !open.tolerateAbsentHeaderKeys {
-				t.Fatal("non-proven openingOf did not forward TolerateAbsentHeaderKeys from provider")
-			}
-		} else if open.tolerateAbsentHeaderKeys {
-			t.Fatal("KEPLOY_PROVEN=1 openingOf MUST NEVER forward TolerateAbsentHeaderKeys")
-		}
-	})
+	} else if open.tolerateAbsentHeaderKeys {
+		t.Fatal("KEPLOY_PROVEN=1 openingOf MUST NEVER forward TolerateAbsentHeaderKeys")
+	}
 
 	// SendFilterWithAck reads X-Keploy-Tolerate-Absent-Header-Keys: v1.
 	t.Run("filter_ack_header", func(t *testing.T) {

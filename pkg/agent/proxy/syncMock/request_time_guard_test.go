@@ -165,19 +165,16 @@ func TestAStatementOnlySessionMockWithNoRequestTimeIsSaid(t *testing.T) {
 // is read as needed by every test case of its recording: said.
 func TestASessionTierTestMockWithNoRequestTimeIsSaidUnderTheProvenSwitch(t *testing.T) {
 	eachProvenSwitch(t, func(t *testing.T) {
-		on := true
 		mk := &models.Mock{Kind: models.HTTP, Name: "untagged", ConnectionID: "conn-untagged",
 			Spec: models.MockSpec{Metadata: map[string]string{}, ResTimestampMock: time.Time{}.Add(time.Millisecond)}}
-		if lt, anyTests, _ := guardShape(mk); lt != models.LifetimeSession || anyTests == on {
+		if lt, anyTests, _ := guardShape(mk); lt != models.LifetimeSession || anyTests == true {
 			t.Fatalf("the mock's shape with the switch on %v: lifetime %v, any test's %v; want session, %v",
-				on, lt, anyTests, !on)
+				true, lt, anyTests, !true)
 		}
 		want := 0
-		if on {
-			want = 1
-		}
+		want = 1
 		if n := noRequestTimeLines(t, mk); n != want {
-			t.Fatalf("said %d lines with the switch on %v; want %d", n, on, want)
+			t.Fatalf("said %d lines with the switch on %v; want %d", n, true, want)
 		}
 	})
 }

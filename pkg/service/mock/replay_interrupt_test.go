@@ -140,7 +140,7 @@ func TestAReplayTheUserStopsBeforeItIsJudgedExits128PlusN(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.proven {
-				provenOn(t)
+				judgeReplaysForTest(t)
 			}
 			utils.ClearInterrupted()
 			t.Cleanup(utils.ClearInterrupted)

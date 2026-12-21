@@ -83,7 +83,6 @@ func TestABodyThatIsTheCallsOutsideItsNoiseIsServedAsItsOwn(t *testing.T) {
 		{name: "the call's own over a closer other call", recorded: []string{`{"q":"ada","ts":1700000000}`, `{"q":"adx","ts":1800000099}`}, opts: models.OutgoingOptions{NoiseConfig: ts}, call: `{"q":"ada","ts":1800000099}`, want: []string{`{"hit":1}`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setProven(t, false)
 			h := newHTTP()
 			got := serveReportedWith(t, h, searchRecordings(t, h, tc.learned, tc.recorded...), tc.opts, searchCall(tc.call))
 			if got.status != 200 || !slices.Contains(tc.want, got.body) || len(got.answers()) != 0 {
@@ -104,7 +103,6 @@ func TestOfSeveralOfTheCallsOwnRecordingsTheFirstServesItOnEveryRun(t *testing.T
 	// The runs' ts: the first is the closer string to the second
 	// recording, the second to the first, the third to neither.
 	for _, call := range []string{`{"q":"ada","ts":3}`, `{"q":"ada","ts":1001}`, `{"q":"ada","ts":77}`} {
-		setProven(t, false)
 		h := newHTTP()
 		got := serveReportedWith(t, h, searchRecordings(t, h, nil, recorded...), ts, searchCall(call))
 		if got.status != 200 || got.body != `{"hit":1}` || len(got.answers()) != 0 {

@@ -85,7 +85,6 @@ var (
 // recorded case (not its first listed), so its clock keeps nothing an
 // earlier application read.
 func TestANativeSetTellsTheAgentItsApplicationStartsAnew(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	recordedAt(h, setLater, setEarlier)
 	n := &appNotices{}
@@ -105,7 +104,6 @@ func TestANativeSetTellsTheAgentItsApplicationStartsAnew(t *testing.T) {
 // An application the last set's stop did not end runs on: no notice, so the
 // agent keeps the clock it read.
 func TestAnApplicationThatRunsOnIsNotToldAnew(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	n := &appNotices{}
 	h.replayer.instrumentation = &noticedInstr{prInstr: h.instr, appNotices: n}
@@ -121,7 +119,6 @@ func TestAnApplicationThatRunsOnIsNotToldAnew(t *testing.T) {
 // stack's app the last set's stop ended; one found running, or not read, does
 // not.
 func TestAComposeSetTellsTheAgentOnlyAnAppStartedAnew(t *testing.T) {
-	provenOn(t, true)
 	for _, tc := range []struct {
 		name    string
 		stopErr error
@@ -169,7 +166,6 @@ func TestAComposeSetTellsTheAgentOnlyAnAppStartedAnew(t *testing.T) {
 // start, the app could read the later instant only the app before it saw,
 // and the agent's move to the set's first case then put its clock back.
 func TestAKeptStacksAppStartedAnewIsToldBeforeItStarts(t *testing.T) {
-	provenOn(t, true)
 	c := &composeInstr{}
 	h := composeHarness(t, c)
 	n := &appNotices{}
@@ -188,7 +184,6 @@ func TestAKeptStacksAppStartedAnewIsToldBeforeItStarts(t *testing.T) {
 
 // A notice the agent cannot take is said, with its next step; the set runs on.
 func TestANoticeTheAgentCannotTakeIsSaid(t *testing.T) {
-	provenOn(t, true)
 	core, logs := observer.New(zapcore.WarnLevel)
 	r := &Replayer{logger: zap.New(core), instrumentation: &noticedInstr{prInstr: &prInstr{}, appNotices: &appNotices{err: errors.New("agent gone")}}}
 	r.tellAppStartsAnew(context.Background(), "test-set-0", nil)
@@ -207,7 +202,6 @@ func TestANoticeTheAgentCannotTakeIsSaid(t *testing.T) {
 
 // A notice the agent takes is not said: it carries the set's earliest case.
 func TestANoticeTheAgentTakesIsNotSaid(t *testing.T) {
-	provenOn(t, true)
 	core, logs := observer.New(zapcore.DebugLevel)
 	n := &appNotices{}
 	r := &Replayer{logger: zap.New(core), instrumentation: &noticedInstr{prInstr: &prInstr{}, appNotices: n}}
@@ -221,7 +215,6 @@ func TestANoticeTheAgentTakesIsNotSaid(t *testing.T) {
 
 // An instrumentation that cannot take the notice is not told.
 func TestNoNoticeToAnInstrumentationWithoutIt(t *testing.T) {
-	provenOn(t, true)
 	core, logs := observer.New(zapcore.DebugLevel)
 	r := &Replayer{logger: zap.New(core), instrumentation: &prInstr{}}
 	r.tellAppStartsAnew(context.Background(), "test-set-0", nil)

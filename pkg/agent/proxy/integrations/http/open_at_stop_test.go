@@ -154,8 +154,7 @@ func TestDecodeHTTP_OpenAtStopFallbackNeverCompetesWithAnsweredMock(t *testing.T
 		}
 	}
 
-	proven := "1"
-	t.Run("answered wins over open-at-stop twin/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+	t.Run("answered wins over open-at-stop twin", func(t *testing.T) {
 		openMock := makeOpenMock("mock-open-first", models.LifetimeSession)
 		answeredMock := makeAnsweredMock("mock-answered-second")
 		// OpenAtStop is deliberately placed FIRST to prove it never shadows
@@ -198,7 +197,7 @@ func TestDecodeHTTP_OpenAtStopFallbackNeverCompetesWithAnsweredMock(t *testing.T
 		}
 	})
 
-	t.Run("only open-at-stop mock holds, marks consumed, and re-arms/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+	t.Run("only open-at-stop mock holds, marks consumed, and re-arms", func(t *testing.T) {
 		openMock := makeOpenMock("mock-open-only", models.LifetimeSession)
 		db := &mockMemDb{
 			mocks:                  []*models.Mock{openMock},
@@ -254,7 +253,7 @@ func TestDecodeHTTP_OpenAtStopFallbackNeverCompetesWithAnsweredMock(t *testing.T
 		}
 	})
 
-	t.Run("per-test open-at-stop mock is marked consumed without eviction and re-arms/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+	t.Run("per-test open-at-stop mock is marked consumed without eviction and re-arms", func(t *testing.T) {
 		openMock := makeOpenMock("mock-open-per-test", models.LifetimePerTest)
 		db := &mockMemDb{
 			mocks:                  []*models.Mock{openMock},

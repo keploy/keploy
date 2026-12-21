@@ -274,7 +274,7 @@ type OutgoingOptions struct {
 	// matcher/learn): the agent pairs a request no recorded mock answers
 	// exactly with the mock it drifted from and learns what drifted, and a
 	// miss carries its reason. Only record's full round sets it, under the
-	// proven switch: the round that replays the build that was just
+	// exact serving: the round that replays the build that was just
 	// recorded. Like SkipTLSMITM it sits in the padding after the TLS
 	// switches.
 	Learn bool `json:"Learn,omitempty"`
@@ -385,7 +385,7 @@ type OutgoingOptions struct {
 	// session's /mock request: when true, the CLI reads each of its test
 	// sets' end with a set's end read (WithSetEndRead) and fails the set
 	// with a call it files there, as keploy test and keploy mock do under the
-	// proven switch. The run's mock manager takes a parser's
+	// exact serving. The run's mock manager takes a parser's
 	// set's end registration (integrations.SetEndFiler), which the parser
 	// makes at each call it would hold for a later test, ONLY in a session
 	// that sets it, so under a client that does not (without the switch,

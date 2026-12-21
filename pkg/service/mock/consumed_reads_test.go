@@ -86,7 +86,7 @@ func (o readsInstr) GetMockErrors(context.Context) ([]models.UnmatchedCall, erro
 // that, and, where the agent does not read client tests, named once among
 // what was not kept.
 func TestALearnedRecordingTwoReadsCarryIsLearnedOnce(t *testing.T) {
-	provenOn(t)
+	judgeReplaysForTest(t)
 	first := models.MockState{Name: "mock-1", Timestamp: 10, ReqBodyNoise: map[string][]string{"body.ts": {}},
 		Variables: models.MockVariables{"id": {Recorded: "41", Use: []string{"body.id"}}}}
 	last := models.MockState{Name: "mock-1", Timestamp: 20, ReqBodyNoise: map[string][]string{"body.ts": {}, "body.id": {}},
@@ -139,7 +139,7 @@ func TestUnderComposeTheAccountIsTheRunsOnlyRead(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.proven {
-				provenOn(t)
+				judgeReplaysForTest(t)
 			}
 			repo := t.TempDir()
 			t.Chdir(repo)

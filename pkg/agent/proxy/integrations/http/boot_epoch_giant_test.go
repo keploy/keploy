@@ -349,8 +349,7 @@ func TestStartupBootEpoch_GiantCohortIgnoresPostCutoffAndUnrelatedEpochs(t *test
 	}
 
 	for _, sc := range scenarios {
-		proven := "1"
-		t.Run(fmt.Sprintf("%s/proven=%s", sc.name, proven), func(t *testing.T) {
+		t.Run(sc.name, func(t *testing.T) {
 			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
 			if err != nil {
 				t.Fatal(err)

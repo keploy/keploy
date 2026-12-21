@@ -48,11 +48,7 @@ func hasUnserved(t *testing.T, mm *MockManager, kind models.Kind, name string) b
 // it answered, though the disk still holds it. Another recording of the set,
 // or one of another kind, is never it.
 func TestALaterTestsRecordingOnDiskIsUnservedUntilItAnswers(t *testing.T) {
-	sw := "1"
-	t.Run("KEPLOY_PROVEN="+sw, func(t *testing.T) {
-		_ = sw
-		aLaterTestsRecordingOnDiskIsUnservedUntilItAnswers(t)
-	})
+	aLaterTestsRecordingOnDiskIsUnservedUntilItAnswers(t)
 }
 
 func aLaterTestsRecordingOnDiskIsUnservedUntilItAnswers(t *testing.T) {

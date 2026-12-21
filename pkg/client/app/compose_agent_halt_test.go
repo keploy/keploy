@@ -89,7 +89,6 @@ func agentDie(code string) events.Message {
 // off the app's stream, and the halt names the agent, its exit code and the
 // next step. It is never a clean stop of the app, whatever its code.
 func TestAnAgentThatExitsAfterTheAppStartedEndsTheRunNamingIt(t *testing.T) {
-	proven := "1"
 	for _, code := range []int{2, 0} {
 		started := time.Now().Add(-time.Minute)
 		d := &agentHaltDocker{composeDocker: newComposeDocker(true, true), app: runningState(started), agent: exitedState(code, started)}
@@ -102,20 +101,20 @@ func TestAnAgentThatExitsAfterTheAppStartedEndsTheRunNamingIt(t *testing.T) {
 		select {
 		case <-ended:
 		case <-time.After(time.Minute):
-			t.Fatalf("%s=%q: the agent's exit (%d) after the app started did not end the run", "KEPLOY_PROVEN", proven, code)
+			t.Fatalf("%s=%q: the agent's exit (%d) after the app started did not end the run", "KEPLOY_PROVEN", "1", code)
 		}
 		stop()
 		h := a.composeAppHalt()
 		if h == nil || h.agent != haltAgent || h.exitCode != code {
-			t.Fatalf("%s=%q: halt %+v; want the agent's, code %d", "KEPLOY_PROVEN", proven, h, code)
+			t.Fatalf("%s=%q: halt %+v; want the agent's, code %d", "KEPLOY_PROVEN", "1", h, code)
 		}
 		e := h.appError("logs")
 		if e.AppErrorType != models.ErrUnExpected || e.ExitCode != code || e.Err == nil || !errors.Is(e.Err, models.ErrAppExitedOnItsOwn) {
-			t.Fatalf("%s=%q: the run's end %+v; want an unexpected end with the agent's code %d", "KEPLOY_PROVEN", proven, e, code)
+			t.Fatalf("%s=%q: the run's end %+v; want an unexpected end with the agent's code %d", "KEPLOY_PROVEN", "1", e, code)
 		}
 		for _, want := range []string{"keploy's agent container \"" + haltAgent + "\"", "exited with code", "Next step:"} {
 			if !strings.Contains(e.Err.Error(), want) {
-				t.Fatalf("%s=%q: %q does not say %q", "KEPLOY_PROVEN", proven, e.Err, want)
+				t.Fatalf("%s=%q: %q does not say %q", "KEPLOY_PROVEN", "1", e.Err, want)
 			}
 		}
 	}
@@ -311,14 +310,13 @@ func TestTheHaltsEndNamesTheAgentBeforeItStopsTheStack(t *testing.T) {
 // service and project labels; a kill of the app's container is kept, and ends
 // nothing.
 func TestAnAppCrashEndsTheRunAndAOneShotExitEndsNothing(t *testing.T) {
-	proven := "1"
 	started := time.Now().Add(-time.Minute)
 	d := &agentHaltDocker{composeDocker: newComposeDocker(true, true), app: exitedState(3, started), agent: runningState(started)}
 	a := newAgentHaltApp(d)
 	a.composeService = "app"
 	f := a.composeAppDieFilter()
 	if f.Contains("label") || f.Contains("container") || !f.ExactMatch("event", "die") || !f.ExactMatch("event", "kill") {
-		t.Fatalf("%s=%q: the watch asks for %v", "KEPLOY_PROVEN", proven, f)
+		t.Fatalf("%s=%q: the watch asks for %v", "KEPLOY_PROVEN", "1", f)
 	}
 	labels := func(service string, more map[string]string) map[string]string {
 		m := map[string]string{composeServiceLabelKey: service, composeProjectLabelKey: "proj"}
@@ -331,23 +329,23 @@ func TestAnAppCrashEndsTheRunAndAOneShotExitEndsNothing(t *testing.T) {
 	oneShot := events.Message{Type: events.ContainerEventType, Action: events.ActionDie, TimeNano: time.Now().UnixNano(),
 		Actor: events.Actor{ID: "migrate-id", Attributes: labels("migrate", map[string]string{"name": "proj-migrate-1", "exitCode": "0"})}}
 	if a.composeDied(ctx, oneShot) || a.composeAppHalt() != nil {
-		t.Fatalf("%s=%q: a one-shot container's exit 0 ended the run", "KEPLOY_PROVEN", proven)
+		t.Fatalf("%s=%q: a one-shot container's exit 0 ended the run", "KEPLOY_PROVEN", "1")
 	}
 	kill := events.Message{Type: events.ContainerEventType, Action: events.ActionKill, TimeNano: started.UnixNano() + 5,
 		Actor: events.Actor{ID: "app-id", Attributes: labels("app", map[string]string{"signal": "9"})}}
 	if a.composeDied(ctx, kill) || a.composeApp.appKilledAt.Load() != started.UnixNano()+5 {
-		t.Fatalf("%s=%q: a kill of the app's container: ended the run, or kept at %d", "KEPLOY_PROVEN", proven, a.composeApp.appKilledAt.Load())
+		t.Fatalf("%s=%q: a kill of the app's container: ended the run, or kept at %d", "KEPLOY_PROVEN", "1", a.composeApp.appKilledAt.Load())
 	}
 	crash := events.Message{Type: events.ContainerEventType, Action: events.ActionDie, TimeNano: time.Now().UnixNano(),
 		Actor: events.Actor{ID: "app-id", Attributes: labels("app", map[string]string{"exitCode": "3"})}}
 	if !a.composeDied(ctx, crash) {
-		t.Fatalf("%s=%q: the app's crash did not end the run", "KEPLOY_PROVEN", proven)
+		t.Fatalf("%s=%q: the app's crash did not end the run", "KEPLOY_PROVEN", "1")
 	}
 	if h := a.composeAppHalt(); h == nil || h.agent != "" || h.exitCode != 3 || h.startedAt != started.UnixNano() {
-		t.Fatalf("%s=%q: halt %+v; want the app's, code 3, with its start", "KEPLOY_PROVEN", proven, h)
+		t.Fatalf("%s=%q: halt %+v; want the app's, code 3, with its start", "KEPLOY_PROVEN", "1", h)
 	}
 	if e := a.composeAppHalt().appError(""); e.AppErrorType != models.ErrUnExpected || e.ExitCode != 3 {
-		t.Fatalf("%s=%q: the run's end %+v", "KEPLOY_PROVEN", proven, e)
+		t.Fatalf("%s=%q: the run's end %+v", "KEPLOY_PROVEN", "1", e)
 	}
 }
 

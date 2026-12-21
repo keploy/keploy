@@ -92,14 +92,9 @@ func TestTheLastTestCaseHeaderGoesOnTheLastTestCaseTheSetSends(t *testing.T) {
 			},
 			want: []string{"test-set-1/test-3", "test-set-1/test-2"}},
 	}
-	on := true
 	for _, s := range shapes {
 		name := s.name
-		if !on {
-			name += "/switch off"
-		}
 		t.Run(name, func(t *testing.T) {
-			provenOn(t, on)
 			h := newPartialRunHarness(t, s.n, 0)
 			h.streaming(s.streams...)
 			reports := &setsReportDB{prReportDB: h.report}

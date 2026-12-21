@@ -8,7 +8,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-// An agent with the proven switch on names, in every answer, the process that
+// An agent in exact serving names, in every answer, the process that
 // gives it (models.AgentInstanceHeader). What a test set is judged on (the
 // calls no mock answered, what its tests consumed, what keploy could not
 // capture) is held in that process's memory, and an agent started again in

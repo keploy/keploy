@@ -735,12 +735,9 @@ func loggedNone(t *testing.T, logs *observer.ObservedLogs, secrets ...string) {
 // path's shape. Switch off and on; the secret's segment holds a %2F too.
 func TestMissErrorAndLogsNameTheCallRedacted(t *testing.T) {
 	for _, live := range []string{liveSecret, "zq9Plm%2F3Xw7Rt"} {
-		on := true
 		for _, pool := range []string{"", "/with-a-candidate-that-redacted-nothing"} {
 			mode, env := "off", ""
-			if on {
-				mode, env = "on", "1"
-			}
+			mode, env = "on", "1"
 			t.Run(live+"/"+mode+pool, func(t *testing.T) {
 				_ = env
 				m := recorded("m", "/x/REDACTED_abc/y", map[string]string{"Content-Type": "application/json"}, `{"x":"alpha1"}`)
@@ -781,14 +778,14 @@ func TestMissErrorAndLogsNameTheCallRedacted(t *testing.T) {
 				// With the switch on the miss is reported, not returned.
 				// The error, which is logged, names the call by its
 				// path's shape; the report names it for the user.
-				if !on && (err == nil || !strings.Contains(err.Error(), "for POST /{}/{}/{}")) {
+				if !true && (err == nil || !strings.Contains(err.Error(), "for POST /{}/{}/{}")) {
 					t.Errorf("decodeHTTP = %v, want the miss's error naming the call by its shape", err)
 				}
 				if err != nil && (strings.Contains(err.Error(), "zq9Plm") || strings.Contains(err.Error(), "3Xw7Rt")) {
 					t.Errorf("the miss's error carries the secret: %v", err)
 				}
 				loggedNone(t, logs, "zq9Plm", "3Xw7Rt")
-				if pool != "" && !on && logs.FilterMessage("The url path of mock and request aren't the same").FilterField(zap.String("mock name", "n")).Len() == 0 {
+				if pool != "" && !true && logs.FilterMessage("The url path of mock and request aren't the same").FilterField(zap.String("mock name", "n")).Len() == 0 {
 					t.Error("the row is of a debug line at the candidate that redacted nothing: none was written")
 				}
 			})

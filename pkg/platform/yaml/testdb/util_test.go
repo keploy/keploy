@@ -156,11 +156,11 @@ func TestEncodeTestcaseKeepsRecordedHeaderLines(t *testing.T) {
 	}
 }
 
-// timeShapedTestCase is a recorded GET /projects whose answer carries every
-// value shape pkg.IsTime reads as a time: RFC 3339 instants (created_at and
-// updated_at, as a database returns a timestamptz), a date alone (since), a
-// number IsTime reads as an epoch in nanoseconds within a day of now (seq),
-// and the HTTP Date header. Nothing else in it reads as a time.
+// timeShapedTestCase is a recorded GET /projects whose answer carries common
+// time-shaped values: RFC 3339 instants (created_at and updated_at, as a
+// database returns a timestamptz), a date alone (since), an epoch in
+// nanoseconds within a day of now (seq), and the HTTP Date header. Nothing
+// else in it is time-shaped.
 func timeShapedTestCase(now time.Time) models.TestCase {
 	tc := httpTestCase()
 	tc.Name = "get-projects-1"

@@ -69,7 +69,7 @@ type HTTPStreamConfig struct {
 	Boundary string
 	// Target names the stream's request ("GET /events"), for what a stream
 	// that ended with nothing of its answer to compare says
-	// (AnswerStallError). Set only under the proven switch.
+	// (AnswerStallError). Set .
 	Target string
 	// logKeys is the session the request was sent in (models.LogKeys of its
 	// context): the path tag of Target, in what such a stream says, is made
@@ -281,86 +281,10 @@ func ToHTTPHeader(mockHeader map[string]string) http.Header {
 	return header
 }
 
-// looksLikeTime is a fast-path byte-prefix check that rejects strings which
-// cannot possibly match any of the date/time formats we try below. Avoiding
-// the time.Parse loop on the 99%+ of strings that obviously aren't times
-// saves an enormous amount of allocations (each failed time.Parse allocates
-// a *time.parseError + a copied error message).
-//
-// We accept a string as a candidate iff its first non-whitespace byte is:
-//   - a digit (most ISO/RFC formats start with year or day)
-//   - one of Mon/Tue/Wed/Thu/Fri/Sat/Sun (RFC1123, RFC850 weekday prefixes)
-//   - one of Jan/Feb/Mar/Apr/May/Jun/Jul/Aug/Sep/Oct/Nov/Dec (ANSIC,
-//     UnixDate, RubyDate, time.Stamp* prefixes)
-//   - one of '0'..'9' for the time.Kitchen "3:04PM" format (digit handled above)
-//
-// Anything else (random hex blobs, JSON keys, "true"/"false"/"null",
-// payload values) returns false immediately, skipping 20 failed time.Parse
-// calls — each of which would allocate ~120 bytes.
-func looksLikeTime(s string) bool {
-	// strip leading whitespace cheaply
-	i := 0
-	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
-		i++
-	}
-	if i >= len(s) {
-		return false
-	}
-	c := s[i]
-	if c >= '0' && c <= '9' {
-		return true
-	}
-	// Check 3-letter prefix against weekday/month abbreviations.
-	if len(s)-i < 3 {
-		return false
-	}
-	switch s[i : i+3] {
-	case "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun",
-		"Jan", "Feb", "Mar", "Apr", "May", "Jun",
-		"Jul", "Aug", "Sep", "Oct", "Nov", "Dec":
-		return true
-	}
-	return false
-}
-
-// IsTime verifies whether a given string represents a valid date or not.
-//
-// Hot-path optimisation: a fast-path looksLikeTime check rules out 99%+ of
-// non-time strings before the 20-format time.Parse loop. Without this, every
-// non-time string allocates ~20 *time.parseError objects (~2.4 KB) — when
-// called millions of times during a load test, that's GBs of GC pressure.
-func IsTime(stringDate string) bool {
-	date := strings.TrimSpace(stringDate)
-	if date == "" {
-		return false
-	}
-	if secondsFloat, err := strconv.ParseFloat(date, 64); err == nil {
-		seconds := int64(secondsFloat / 1e9)
-		nanoseconds := int64(secondsFloat) % 1e9
-		expectedTime := time.Unix(seconds, nanoseconds)
-		currentTime := time.Now()
-		if currentTime.Sub(expectedTime) < 24*time.Hour && currentTime.Sub(expectedTime) > -24*time.Hour {
-			return true
-		}
-	}
-	// Cheap byte-prefix gate to avoid the 20-format time.Parse loop on
-	// obvious non-time inputs.
-	if !looksLikeTime(date) {
-		return false
-	}
-	for _, dateFormat := range dateFormats {
-		_, err := time.Parse(dateFormat, date)
-		if err == nil {
-			return true
-		}
-	}
-	return false
-}
-
 type SimulationConfig struct {
 	APITimeout uint64
 	// Unbounded: no clock bounds the app's answer, and APITimeout is not
-	// applied. The replay sets it under the proven switch when the user set
+	// applied. The replay sets it when the user set
 	// no apiTimeout of their own (config.Test.APITimeoutSet, rule 15).
 	Unbounded      bool
 	RequestTimeout time.Duration
@@ -434,7 +358,7 @@ type SimulationConfig struct {
 	// (AppPortPublishing).
 	PublishedPort func(ctx context.Context, host string, appPort uint16) uint16
 	// StallGrace and StallClock are the stall rule on the exchange when
-	// Unbounded, under the proven switch (answerWatch): its grace
+	// Unbounded, (answerWatch): its grace
 	// (AnswerStallGrace when 0) and the runnable clock it is measured on
 	// (the process's own when nil). Tests set them.
 	StallGrace time.Duration
@@ -1017,7 +941,7 @@ func useHTTP2(client *http.Client, scheme string, disableCompression bool) {
 // compared (pkg/matcher/http, cfea2520e); and the read lasted as long as the
 // app kept the connection open. A 101's connection is the caller's once it is
 // handed back, so for an app that waits on its peer (most WebSocket servers)
-// that was for ever: neither --api-timeout nor the proven switch's stall rule
+// that was for ever: neither --api-timeout nor Exact serving's stall rule
 // closes it. A CONNECT's body is the transport's still, and they end it, but
 // the test failed all the same.
 func endAtHeaders(resp *http.Response) {
@@ -2222,7 +2146,7 @@ func DetectHTTPStreamConfig(tc *models.TestCase, resp *http.Response) HTTPStream
 // recorded status cannot say it: the app may answer a recorded 204 or 304
 // with a stream, which read whole, as a response with no body by its
 // recording was, is a read that never ends when the app never ends the
-// stream (under the proven switch no clock bounds it, and every byte of it
+// stream (no clock bounds it, and every byte of it
 // is progress to the stall rule). Read as a stream, a recording of no frame
 // ends that read on the stream's first keepalive or frame
 // (streamRecordedWithNoFrame), and an answer with no body (any answer to a
@@ -2259,7 +2183,7 @@ func IsHTTPStreamingTestCase(tc *models.TestCase) bool {
 // CompareHTTPStream compares an expected HTTP response with a streaming response.
 // It returns whether they match, the captured body content, mismatch details (if any), and any error.
 //
-// Without the proven switch the comparison stops at the last recorded frame
+// in older recordings the comparison stops at the last recorded frame
 // (part, or byte), so a stream that goes on is not waited for; a stream
 // recorded with no frame has none to stop at, and is read to its end under
 // either switch (streamRecordedWithNoFrame). Under the
@@ -2308,7 +2232,7 @@ func compareHTTPStream(expectedResp models.HTTPResp, stream io.Reader, cfg HTTPS
 	}
 }
 
-// ErrStreamHeldOpen ends the read of a stream, under the proven switch, that
+// ErrStreamHeldOpen ends the read of a stream, that
 // the app kept open past its recording (row W1): every recorded frame (gRPC:
 // message) came, and then a keepalive beyond the recorded ones. A stream is
 // read to its end and no clock ends it, so the app's keepalives do: the test
@@ -2317,7 +2241,7 @@ func compareHTTPStream(expectedResp models.HTTPResp, stream io.Reader, cfg HTTPS
 // recording that is no keepalive fails the test, as before.
 var ErrStreamHeldOpen = errors.New("the app kept the stream open past its recording")
 
-// ErrStreamStalled ends the read of a stream, under the proven switch, that
+// ErrStreamStalled ends the read of a stream, that
 // stalled short of its recording (row W1, round 2): the app neither ended it
 // nor sent the rest of its recorded answer, and sent keepalives, two in a row
 // with no frame (gRPC: message) between them. It is an ErrStreamHeldOpen
@@ -2338,7 +2262,7 @@ func (streamStalledError) Is(target error) bool { return target == ErrStreamHeld
 // ErrStreamNotRecorded refuses a stream test whose recording saved nothing of
 // its stream: its body was over 1 MB, and a recording does not save one
 // (BodySkipped). Compared with nothing, a stream passed on its first frame,
-// whatever it held, with the proven switch off. The test fails with the
+// whatever it held, in older recordings. The test fails with the
 // reason instead, under either switch, and its stream is not read. A
 // recording that saved its body is compared with it, however little it holds
 // (streamRecordedWithNoFrame): re-recording the app gives the same one.
@@ -2374,7 +2298,7 @@ func streamRecordedWithNoFrame(expected models.HTTPResp) error {
 }
 
 // trailingFrame is the mismatch of a frame the answer streamed after the
-// recorded ones (index of them): under the proven switch a stream is read to
+// recorded ones (index of them): a stream is read to
 // its end, and one that goes on past its recording differs from it.
 func trailingFrame(index int, frame string) *StreamMismatchInfo {
 	return &StreamMismatchInfo{
@@ -3709,30 +3633,6 @@ func parseIDIndex(ID, identifier string) (int, bool) {
 	return Indx, true
 }
 
-var (
-	dateFormats = []string{
-		time.Layout,
-		time.ANSIC,
-		time.UnixDate,
-		time.RubyDate,
-		time.RFC822,
-		time.RFC822Z,
-		time.RFC850,
-		time.RFC1123,
-		time.RFC1123Z,
-		time.RFC3339,
-		time.RFC3339Nano,
-		time.Kitchen,
-		time.Stamp,
-		time.StampMilli,
-		time.StampMicro,
-		time.StampNano,
-		time.DateTime,
-		time.DateOnly,
-		time.TimeOnly,
-	}
-)
-
 // ExtractPort is the port rawURL names, or its scheme's default (443 for
 // https, 80 otherwise) when it names none.
 //
@@ -4055,7 +3955,7 @@ const (
 // (utils.MarkBootReady) is on this host for a native agent alone, and keploy
 // reads it by looking, as it checks this endpoint; and nothing answers a long
 // poll before the agent listens. The health check must be answered anyway,
-// for the proven switch its headers carry.
+// for exact serving its headers carry.
 const (
 	agentHealthFirstLook = 10 * time.Millisecond
 	AgentHealthEvery     = 50 * time.Millisecond
@@ -4387,7 +4287,7 @@ type BackgroundRulesReader interface {
 // talks to the agent through: what the agent's answers to /updatemockparams,
 // since the set's mocks were stored, said of how it served their windows
 // (models.MockWindowHeader): its strict mock window mode, with the agent's own
-// KEPLOY_STRICT_MOCK_WINDOW folded in, and whether its per-test load ran the
+// and whether its per-test load ran the
 // carry-over lookahead. ok is false when it has not said, as an agent older
 // than the header does. Without it, or not ok, the agent has not said.
 type MockWindowReader interface {
@@ -4449,7 +4349,7 @@ func ConsumedForAgent(total map[string]models.MockState, region map[string]struc
 // config pool); pass strict=false for legacy Option-2 behaviour. Note
 // that Go has no default parameter values — callers resolve the
 // effective strict value from config.Test.StrictMockWindow (ships
-// true by default) combined with the KEPLOY_STRICT_MOCK_WINDOW env
+// true by default) under strict mock windows
 // override, via strictWindowEnabled. This function only sees the
 // resolved strict flag.
 func FilterTcsMocks(ctx context.Context, logger *zap.Logger, m []*models.Mock, afterTime time.Time, beforeTime time.Time, strict bool) []*models.Mock {
@@ -4828,7 +4728,7 @@ func filterByTimeStampTierAware(ctx context.Context, logger *zap.Logger, m []*mo
 // the mock manager does the strict filtering, from what this slice hands it.
 // With the strict window (the default) a mock in flight is kept per-test,
 // stated lifetime or not, as the window's own mocks are. In lax mode
-// (strictMockWindow false, KEPLOY_STRICT_MOCK_WINDOW=0) one whose recorder
+// (strictMockWindow false) one whose recorder
 // stated its lifetime is kept, since lax mode drops a stated mock out of its
 // window, and an unstated one is promoted to the session pool as every
 // unstated per-test mock out of the window is, as before. A zero inFlightFrom
@@ -4855,7 +4755,7 @@ func filterByTimeStampInFlightAwareMode(_ context.Context, logger *zap.Logger, m
 
 	w := ServeWindow{Start: afterTime, End: beforeTime, FirstStart: firstWindowStart, InFlightFrom: inFlightFrom, StrictPerCall: strictPerCall, StrictWindow: strictWindow, Windows: windows}
 	isNonKeploy := false
-	var droppedOutOfWindow, droppedInvalidOrder, preservedStartup, droppedWindowBound int
+	var droppedOutOfWindow, preservedStartup, droppedWindowBound int
 
 	for _, mock := range m {
 		if mock == nil {
@@ -4919,7 +4819,7 @@ func filterByTimeStampInFlightAwareMode(_ context.Context, logger *zap.Logger, m
 		//     the test it was recorded in, and is served to no other test
 		//     whatever the window mode: lax promotion exists for recordings whose
 		//     recorders could not tell data from shared traffic. Nor does
-		//     KEPLOY_STRICT_MOCK_WINDOW=0 serve it to another test: an HTTP call
+		// legacy mode serve it to another test: an HTTP call
 		//     every test may make is declared in keploy.yaml
 		//     (models.SessionCallRule). Under strict, an out-of-window per-test
 		//     mock is dropped — the strictMockWindow guarantee.
@@ -4937,8 +4837,6 @@ func filterByTimeStampInFlightAwareMode(_ context.Context, logger *zap.Logger, m
 				zap.String("mock", p.Name), zap.Bool("strict", strictPerCall))
 			p.TestModeInfo.IsFiltered = true
 			filteredMocks = append(filteredMocks, p)
-		case ruleAnsweredBeforeAsked:
-			droppedInvalidOrder++
 		case ruleTaggedConfig, ruleTaggedConnection:
 			p.TestModeInfo.Lifetime = models.LifetimeSession
 			if p.Spec.Metadata["type"] == "connection" {
@@ -4983,10 +4881,9 @@ func filterByTimeStampInFlightAwareMode(_ context.Context, logger *zap.Logger, m
 			droppedOutOfWindow++
 		}
 	}
-	if (strictPerCall && droppedOutOfWindow > 0) || droppedInvalidOrder > 0 || preservedStartup > 0 || droppedWindowBound > 0 {
+	if (strictPerCall && droppedOutOfWindow > 0) || preservedStartup > 0 || droppedWindowBound > 0 {
 		logger.Debug("filterByTimeStamp tier-aware outcome (see separate counts for reasons)",
 			zap.Int("dropped_out_of_window", droppedOutOfWindow),
-			zap.Int("dropped_invalid_timestamp_order", droppedInvalidOrder),
 			zap.Int("preserved_startup_pre_first_window", preservedStartup),
 			zap.Int("dropped_window_bound_outside_own_window", droppedWindowBound),
 			zap.Bool("strict", strictPerCall),
@@ -5074,7 +4971,7 @@ func FilterByTimeStampThreeTier(ctx context.Context, logger *zap.Logger, m []*mo
 		return filtered, unfiltered, startup
 	}
 
-	var droppedOutOfWindow, droppedInvalidOrder, preservedStartup, droppedWindowBound int
+	var droppedOutOfWindow, preservedStartup, droppedWindowBound int
 	isNonKeploy := false
 
 	for _, mk := range m {
@@ -5170,10 +5067,9 @@ func FilterByTimeStampThreeTier(ctx context.Context, logger *zap.Logger, m []*mo
 		}
 	}
 
-	if (strictPerCall && droppedOutOfWindow > 0) || droppedInvalidOrder > 0 || preservedStartup > 0 || droppedWindowBound > 0 {
+	if (strictPerCall && droppedOutOfWindow > 0) || preservedStartup > 0 || droppedWindowBound > 0 {
 		logger.Debug("FilterByTimeStampThreeTier outcome",
 			zap.Int("dropped_out_of_window", droppedOutOfWindow),
-			zap.Int("dropped_invalid_timestamp_order", droppedInvalidOrder),
 			zap.Int("preserved_startup_pre_first_window", preservedStartup),
 			zap.Int("dropped_window_bound_outside_own_window", droppedWindowBound),
 			zap.Int("perTest", len(filtered)),

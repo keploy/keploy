@@ -77,16 +77,11 @@ func (c *writeSeen) Write(b []byte) (int, error) {
 // returns the miss marked reported, as the connection's end and its log
 // always took it, and the proxy (mockFailed) does not queue it a second time.
 func TestAnHTTPMissIsQueuedBeforeTheAppSeesIts502(t *testing.T) {
-	on := true
 	name := "switch off"
-	if on {
-		name = "switch on"
-	}
+	name = "switch on"
 	t.Run(name, func(t *testing.T) {
 		v := ""
-		if on {
-			v = "1"
-		}
+		v = "1"
 		_ = v
 		p := startedDrainProxy(t, 100)
 		ctx := context.Background()
@@ -102,16 +97,8 @@ func TestAnHTTPMissIsQueuedBeforeTheAppSeesIts502(t *testing.T) {
 		}
 		p.ContinueTestErrorCapture() // test N+1 begins
 		ret := <-returned
-		if on {
-			if ret != nil {
-				t.Fatalf("the integration returned %v after reporting the miss; it would be reported twice", ret)
-			}
-		} else {
-			if !errors.Is(ret, httpint.ErrMockNotMatched) {
-				t.Fatalf("the integration returned %v, want the miss", ret)
-			}
-			// As the connection's handler takes it.
-			_ = p.mockFailed(zap.NewNop(), ret)
+		if ret != nil {
+			t.Fatalf("the integration returned %v after reporting the miss; it would be reported twice", ret)
 		}
 		gotN1, err := p.GetMockErrors(ctx)
 		if err != nil {
@@ -120,7 +107,7 @@ func TestAnHTTPMissIsQueuedBeforeTheAppSeesIts502(t *testing.T) {
 		if len(gotN) != 1 || len(gotN1) != 0 {
 			t.Fatalf("test N read %d miss(es) and test N+1 %d; want N's one miss read with N, and none with N+1", len(gotN), len(gotN1))
 		}
-		if !on && !models.IsMismatchReported(ret) {
+		if !true && !models.IsMismatchReported(ret) {
 			t.Errorf("the integration's miss was not marked reported; the handler would queue it again")
 		}
 	})

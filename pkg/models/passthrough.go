@@ -240,7 +240,7 @@ func ResolvePassThrough(userPorts, userHosts []PassThroughRule, host string, por
 	})
 }
 
-// ResolveProven is the egress passthrough decision under the proven switch
+// ResolveProven is the egress passthrough decision
 // (design v14 §4, U19): as ResolvePassThrough, but a built-in path row
 // answers a call without a recording only when the call carries its
 // protocol's fingerprint, so any other call on such a path is an ordinary
