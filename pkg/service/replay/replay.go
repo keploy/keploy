@@ -3203,6 +3203,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			utils.LogError(r.logger, err, "failed to store mocks on agent")
 			return nil, nil, err
 		}
+		if obs, ok := r.hookImpl.(MocksStoredHook); ok {
+			obs.AfterMocksStored(ctx, testSetID)
+		}
 		perTestRegion = pkg.PerTestRegion(filtered)
 		if r.exactServing() {
 			r.exact = newExactPlanWithExcluded(expectedTestMockMappings, workerScope, passThroughMockNames, filtered, unfiltered)
@@ -9435,6 +9438,9 @@ func (r *Replayer) ensureAgentHoldsStoredMocks(ctx context.Context, testRunID, t
 			}
 		}
 		return fmt.Errorf("keploy-agent was replaced during the docker compose bring-up and re-registering test set %q's mocks failed at StoreMocks: %w", testSetID, err)
+	}
+	if obs, ok := r.hookImpl.(MocksStoredHook); ok {
+		obs.AfterMocksStored(ctx, testSetID)
 	}
 	if err := r.SendMockFilterParamsToAgent(ctx, []string{}, models.BaseTime, time.Now(), totalConsumedMocks, pkg.PerTestRegion(filteredMocks), useMappingBased, r.recordedSetShape(ctx, testSetID, testCases), nil); err != nil {
 		if exitErr := r.appExitFailure(ctx, testSetID, err); exitErr != nil {

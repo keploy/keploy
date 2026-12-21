@@ -14,6 +14,7 @@ import (
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
+	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/errdefs"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/docker"
@@ -82,6 +83,14 @@ func (d *stoppedAgentDocker) ContainerRemove(context.Context, string, container.
 // project should look like.
 func (d *stoppedAgentDocker) ContainerList(context.Context, container.ListOptions) ([]container.Summary, error) {
 	return nil, nil
+}
+
+func (d *stoppedAgentDocker) VolumeList(context.Context, volume.ListOptions) (volume.ListResponse, error) {
+	return volume.ListResponse{}, nil
+}
+
+func (d *stoppedAgentDocker) VolumeRemove(context.Context, string, bool) error {
+	return nil
 }
 
 func (d *stoppedAgentDocker) ContainerInspect(_ context.Context, name string) (container.InspectResponse, error) {
