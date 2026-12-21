@@ -48,6 +48,7 @@ const (
 	unixconnMapProxyConnsEstablished       = "proxy_conns_established"
 	unixconnMapProxyListenerMark           = "proxy_listener_mark"
 	unixconnMapRedirectProxyMap            = "redirect_proxy_map"
+	unixconnMapSockV6onlyMap               = "sock_v6only_map"
 	unixconnMapSocketClassifyFailures      = "socket_classify_failures"
 	unixconnMapStopSignals                 = "stop_signals"
 	unixconnMapTargetNamespacePids         = "target_namespace_pids"
@@ -155,6 +156,7 @@ type unixconnMapSpecs struct {
 	ProxyConnsEstablished       *ebpf.MapSpec `ebpf:"proxy_conns_established"`
 	ProxyListenerMark           *ebpf.MapSpec `ebpf:"proxy_listener_mark"`
 	RedirectProxyMap            *ebpf.MapSpec `ebpf:"redirect_proxy_map"`
+	SockV6onlyMap               *ebpf.MapSpec `ebpf:"sock_v6only_map"`
 	SocketClassifyFailures      *ebpf.MapSpec `ebpf:"socket_classify_failures"`
 	StopSignals                 *ebpf.MapSpec `ebpf:"stop_signals"`
 	TargetNamespacePids         *ebpf.MapSpec `ebpf:"target_namespace_pids"`
@@ -222,6 +224,7 @@ type unixconnMaps struct {
 	ProxyConnsEstablished       *ebpf.Map `ebpf:"proxy_conns_established"`
 	ProxyListenerMark           *ebpf.Map `ebpf:"proxy_listener_mark"`
 	RedirectProxyMap            *ebpf.Map `ebpf:"redirect_proxy_map"`
+	SockV6onlyMap               *ebpf.Map `ebpf:"sock_v6only_map"`
 	SocketClassifyFailures      *ebpf.Map `ebpf:"socket_classify_failures"`
 	StopSignals                 *ebpf.Map `ebpf:"stop_signals"`
 	TargetNamespacePids         *ebpf.Map `ebpf:"target_namespace_pids"`
@@ -265,6 +268,7 @@ func (m *unixconnMaps) Close() error {
 		m.ProxyConnsEstablished,
 		m.ProxyListenerMark,
 		m.RedirectProxyMap,
+		m.SockV6onlyMap,
 		m.SocketClassifyFailures,
 		m.StopSignals,
 		m.TargetNamespacePids,
