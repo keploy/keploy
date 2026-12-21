@@ -223,6 +223,15 @@ type TestResult struct {
 	// reason; SkipThisRunOnly for a test skipped for that run only, and
 	// SkipUntilRerecorded for one skipped until it is recorded again.
 	SkipKind SkipKind `json:"skip_kind,omitempty" yaml:"skip_kind,omitempty"`
+	// AnsweredAt is when the replayer held the application's whole answer to
+	// the test's request: an unstreamed HTTP answer's body read, a streamed
+	// one's stream read to its end, a gRPC call's reply. Nothing the
+	// application did from then on can have shaped what was compared, so a
+	// call that missed at or after it (UnmatchedCall.At) is not one the
+	// answer can have depended on. Zero when the application gave no answer
+	// (a CreateFailedTestResult row) or the result predates the field.
+	// Started and Completed are whole seconds; this one is exact.
+	AnsweredAt time.Time `json:"answered_at,omitzero" yaml:"answered_at,omitempty"`
 	// MockMismatches captures expected vs actually-consumed mocks for THIS test.
 	// Distinct from FailureInfo.MockMismatch (which only fires when the mock
 	// pool diverged AND the test case is OBSOLETE) — this field is set for
