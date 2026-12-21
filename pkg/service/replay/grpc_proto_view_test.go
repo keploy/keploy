@@ -3,6 +3,7 @@ package replay
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/matcher"
@@ -1241,6 +1243,10 @@ func TestALargeRequestIsNotStoredDecoded(t *testing.T) {
 	if d == nil || d.RequestJSON != "" || d.Request != "" || d.FieldNumbers["status"] != "3" {
 		t.Fatalf("a %d-byte request stored decoded: request %q, %d bytes; field numbers %v", grpcRequestJSONBytes, d.Request, len(d.RequestJSON), d.FieldNumbers)
 	}
+	// The report says why, so a reader is not left to guess.
+	if !strings.HasPrefix(d.RequestNote, "the request decodes to ") || !strings.Contains(d.RequestNote, "past the 65536 a report keeps") {
+		t.Fatalf("request note %q", d.RequestNote)
+	}
 }
 
 // A request recorded past grpcRequestRecordedBytes is not decoded at all:
@@ -1262,12 +1268,58 @@ func TestATooLargeRecordedRequestIsNeverDecoded(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	_, res := compareWithProtos(r, tc, &actual)
 	runtime.ReadMemStats(&after)
-	if d := res.GrpcDecode; d == nil || d.RequestJSON != "" || d.FieldNumbers["status"] != "3" {
+	if d := res.GrpcDecode; d == nil || d.RequestJSON != "" || d.FieldNumbers["status"] != "3" || !strings.HasPrefix(d.RequestNote, "the request is recorded at ") {
 		t.Fatalf("decode %+v", d)
 	}
 	// Decoding it would allocate at least its own size again.
 	if got := after.TotalAlloc - before.TotalAlloc; got > large/2 {
 		t.Fatalf("a %d-byte recorded request allocated %d bytes: it was decoded", large, got)
+	}
+}
+
+// A request the recorded schema cannot read is kept as recorded, and the
+// report says why, also for a call answered with no message, where no other
+// decode carries the note, and with no noise; also when that schema does not
+// define the method at all.
+func TestARequestThatDoesNotDecodeSaysWhy(t *testing.T) {
+	const otherMethodProto = `syntax = "proto3";
+package demo;
+service Orders { rpc List(ReadReq) returns (Order); }
+message ReadReq { string id = 1; }
+message Order { string id = 1; }
+`
+	for _, c := range []struct {
+		name, proto, request, why string
+	}{
+		{"it does not decode", ordersProto, "1: {\"unterminated", "the request did not decode with its schema: "},
+		{"the schema lacks the method", otherMethodProto, "1: {\"o-1\"}", "the recorded release's schema does not define /demo.Orders/Read: "},
+	} {
+		for _, noAnswer := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, answered with no message %v", c.name, noAnswer), func(t *testing.T) {
+				r := &Replayer{config: &config.Config{}, logger: zap.NewNop()}
+				r.SetGrpcSchemaSource(&fakeSchemas{
+					recorded:      map[string]*protoschema.Schema{"set-1": ordersSchema(t, c.proto)},
+					recordedLabel: "release:app:v1",
+					target:        ordersSchema(t, ordersProto),
+				})
+				tc := ordersCase("3: {\"Pending\"}", nil)
+				if noAnswer {
+					tc = ordersCase("", nil)
+					tc.GrpcResp.NoMessages = true
+					tc.GrpcResp.Trailers.OrdinaryHeaders["grpc-status"] = "5"
+				}
+				tc.GrpcReq.Body = models.GrpcLengthPrefixedMessage{DecodedData: c.request}
+				actual := tc.GrpcResp
+				_, res := compareWithProtos(r, tc, &actual)
+				d := res.GrpcDecode
+				if d == nil || d.RequestJSON != "" || !strings.HasPrefix(d.RequestNote, c.why) {
+					t.Fatalf("decode %+v", d)
+				}
+			})
+		}
+	}
+	if long := cutGrpcNote(strings.Repeat("é", 400)); len(long) > 300+len("…") || !utf8.ValidString(long) {
+		t.Fatalf("a long note is cut to %d bytes, valid %v", len(long), utf8.ValidString(long))
 	}
 }
 

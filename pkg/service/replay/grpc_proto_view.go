@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/matcher"
 	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
@@ -995,25 +996,44 @@ const GrpcNewResponseNote = "no schema for the new response: "
 // showGrpcRecordedDecoded sets, with the recorded side's schema, what a
 // report shows of the recorded call without decoding it again later (with
 // whatever proto is uploaded then): Result.GrpcDecode's Request and
-// RequestJSON, the call's first message, and FieldNumbers, the field names of
-// the test's noise keys written by field number ("body.3" is body.status),
-// read from the schema alone, so bounded by the noise, never by the messages.
-// Nothing when that side has no schema or the method is not in it; each part
-// only when it reads.
+// RequestJSON, the call's first message, else RequestNote, why not; and
+// FieldNumbers, the field names of the test's noise keys written by field
+// number ("body.3" is body.status), read from the schema alone, so bounded by
+// the noise, never by the messages. Nothing when that side has no schema;
+// when it does not define the method, only RequestNote, which says so. Each
+// part only when it reads.
 func showGrpcRecordedDecoded(res *models.Result, view *grpcProtoView, reqMsgs []models.GrpcLengthPrefixedMessage, noise map[string][]string) {
 	if view.expected == nil {
 		return
 	}
 	reqMD, respMD, err := view.expected.MessageTypes(view.method)
 	if err != nil {
+		// The recorded release's schema does not define the method (an RPC
+		// added after that upload): nothing to name, but the request says why.
+		if len(reqMsgs) > 0 {
+			attachGrpcRequestNote(res, view, cutGrpcNote("the recorded release's schema does not define "+view.method+": "+err.Error()))
+		}
 		return
 	}
-	var reqJSON string
-	// A message recorded past grpcRequestRecordedBytes is not decoded at
-	// all: what it costs each result is bounded, whatever its decode.
-	if len(reqMsgs) > 0 && len(reqMsgs[0].DecodedData) <= grpcRequestRecordedBytes {
-		if dec, err := view.expected.DecodeProtoscope(reqMD, reqMsgs[0].DecodedData); err == nil && len(dec.JSON) <= grpcRequestJSONBytes {
-			reqJSON = string(dec.JSON)
+	// The request decoded, or why not (RequestNote): the schema is there, so
+	// a report says so rather than leave a reader to guess. A message
+	// recorded past grpcRequestRecordedBytes is not decoded at all: what it
+	// costs each result is bounded, whatever its decode.
+	var reqJSON, reqNote string
+	if len(reqMsgs) > 0 {
+		switch recorded := len(reqMsgs[0].DecodedData); {
+		case recorded > grpcRequestRecordedBytes:
+			reqNote = fmt.Sprintf("the request is recorded at %d bytes, past the %d a report decodes", recorded, grpcRequestRecordedBytes)
+		default:
+			dec, err := view.expected.DecodeProtoscope(reqMD, reqMsgs[0].DecodedData)
+			switch {
+			case err != nil:
+				reqNote = cutGrpcNote("the request did not decode with its schema: " + err.Error())
+			case len(dec.JSON) > grpcRequestJSONBytes:
+				reqNote = fmt.Sprintf("the request decodes to %d bytes, past the %d a report keeps", len(dec.JSON), grpcRequestJSONBytes)
+			default:
+				reqJSON = string(dec.JSON)
+			}
 		}
 	}
 	// The body paths of the noise as the matcher reads them (SplitNoise,
@@ -1034,18 +1054,38 @@ func showGrpcRecordedDecoded(res *models.Result, view *grpcProtoView, reqMsgs []
 	}
 	sort.Strings(paths)
 	numbers := protoschema.FieldNamesOf(respMD, paths)
-	if reqJSON == "" && numbers == nil {
+	if reqJSON == "" && reqNote == "" && numbers == nil {
 		return
 	}
-	if res.GrpcDecode == nil {
-		// A response side with no message has no body to show; the call
-		// still does.
-		res.GrpcDecode = &models.GrpcDecodeInfo{Note: view.note}
-	}
+	attachGrpcRequestNote(res, view, reqNote)
 	if reqJSON != "" {
 		res.GrpcDecode.Request, res.GrpcDecode.RequestJSON = view.expectedLabel, reqJSON
 	}
 	res.GrpcDecode.FieldNumbers = numbers
+}
+
+// attachGrpcRequestNote sets the request's note on the result's decode,
+// creating it when the response sides left none: a response with no message
+// has no body to show; the call still does.
+func attachGrpcRequestNote(res *models.Result, view *grpcProtoView, note string) {
+	if res.GrpcDecode == nil {
+		res.GrpcDecode = &models.GrpcDecodeInfo{Note: view.note}
+	}
+	res.GrpcDecode.RequestNote = note
+}
+
+// cutGrpcNote bounds a note that carries a decoder's error, which can quote
+// the message it read.
+func cutGrpcNote(note string) string {
+	const max = 300
+	if len(note) <= max {
+		return note
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(note[cut]) {
+		cut--
+	}
+	return note[:cut] + "…"
 }
 
 // grpcRequestJSONBytes bounds the request message showGrpcRecordedDecoded

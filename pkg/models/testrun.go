@@ -1823,6 +1823,12 @@ type GrpcDecodeInfo struct {
 	// uploaded then. Display only.
 	Request     string `json:"request,omitempty" bson:"request,omitempty" yaml:"request,omitempty"`
 	RequestJSON string `json:"request_json,omitempty" bson:"request_json,omitempty" yaml:"request_json,omitempty"`
+	// RequestNote says why the request is not in RequestJSON though the
+	// recorded release's schema was read: it does not define the method, the
+	// request is recorded or decoded past what a report keeps, or it did not
+	// decode. "" when it is there, or when there was no schema (Note says
+	// why). Display only.
+	RequestNote string `json:"request_note,omitempty" bson:"request_note,omitempty" yaml:"request_note,omitempty"`
 	// FieldNumbers names the test's noise keys written by field number
 	// (TestResult.Noise, "body.2.1"): each prefix's dotted path of names
 	// ("items.sku") mapped to its path of field numbers ("2.1"), read from
