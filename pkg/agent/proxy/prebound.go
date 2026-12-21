@@ -722,14 +722,15 @@ func (p *Proxy) proxyBindTargets() agent.RedirectTargets {
 		proxyAddrs = append(proxyAddrs, v6)
 	} else if runtime.GOOS != "linux" && v4.Addr().IsLoopback() {
 		// Native macOS/Windows shims redirect IPv6 traffic to [::1]:proxyPort;
-		// Linux eBPF redirects IPv6 via ::ffff:127.0.0.1 (handled by v4) unless
-		// a single-stack IPv6 pod sets a native ProxyIPv6().
+		// Linux eBPF reports its native IPv6 target (::1 or a container's IPv6)
+		// via ProxyIPv6() and falls back to v4-mapped ::ffff:<ipv4> only on
+		// IPv4-only containers.
 		proxyAddrs = append(proxyAddrs, bindaddr.Loopback6())
 	}
 	return agent.RedirectTargets{
 		Proxy:      proxyAddrs,
 		DNS:        []bindaddr.SpecificAddr{v4, v6},
-		OptionalV6: !nativeV6,
+		OptionalV6: !nativeV6 || v6.Addr().IsLoopback(),
 	}
 }
 

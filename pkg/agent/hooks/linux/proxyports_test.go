@@ -88,3 +88,66 @@ func TestTheLoadedHooksAreToldTheProxysMovedPorts(t *testing.T) {
 		t.Fatalf("observe-only SetProxyPorts sent %+v, want %+v", got, wantObs)
 	}
 }
+
+// SetProxyLoopbackV6 publishes native ::1 into keploy_agent_registration_map
+// ONLY once the proxy confirms [::1] actually bound on a non-Docker host, and
+// keeps the IPv4-mapped ::ffff:127.0.0.1 fallback if [::1] could not bind.
+func TestSetProxyLoopbackV6PublishesNativeLoopbackOnlyWhenBound(t *testing.T) {
+	m, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Array, KeySize: 4, ValueSize: uint32(binary.Size(structs.AgentInfo{})), MaxEntries: 1})
+	if err != nil {
+		t.Skipf("no kernel map for the agent info (needs root): %v", err)
+	}
+	defer func() { _ = m.Close() }()
+
+	mapped, err := ToIPv4MappedIPv6("127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeLoop6 := [4]uint32{0, 0, 0, 1}
+
+	h := &Hooks{logger: zap.NewNop(), agentRegistrationMap: m, wantLoopbackV6: true, proxyIP4: "127.0.0.1", proxyIP6: mapped}
+	initial := structs.AgentInfo{
+		KeployAgentNsPid: 7,
+		DNSPort:          26789,
+		Proxy:            structs.ProxyInfo{IP4: 0x7f000001, IP6: mapped, Port: 16789},
+	}
+	if err := h.SendAgentInfo(initial); err != nil {
+		t.Fatal(err)
+	}
+
+	// [::1] actually bound -> kernel receives native ::1 and subsequent SetProxyPorts preserves it.
+	if err := h.SetProxyLoopbackV6(true); err != nil {
+		t.Fatalf("SetProxyLoopbackV6(true): %v", err)
+	}
+	var got structs.AgentInfo
+	if err := m.Lookup(uint32(0), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Proxy.IP6 != nativeLoop6 {
+		t.Fatalf("kernel Proxy.IP6 after bound=true = %#x, want native ::1 %#x", got.Proxy.IP6, nativeLoop6)
+	}
+	if err := h.SetProxyPorts(17777, 27777); err != nil {
+		t.Fatalf("SetProxyPorts after bound=true: %v", err)
+	}
+	if err := m.Lookup(uint32(0), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Proxy.IP6 != nativeLoop6 || got.Proxy.Port != 17777 {
+		t.Fatalf("kernel Proxy after SetProxyPorts = %+v, want IP6=%#x Port=17777", got.Proxy, nativeLoop6)
+	}
+
+	// [::1] unavailable -> kernel stays on ::ffff:127.0.0.1 (never publishes dead ::1).
+	h2 := &Hooks{logger: zap.NewNop(), agentRegistrationMap: m, wantLoopbackV6: true, proxyIP4: "127.0.0.1", proxyIP6: mapped}
+	if err := h2.SendAgentInfo(initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := h2.SetProxyLoopbackV6(false); err != nil {
+		t.Fatalf("SetProxyLoopbackV6(false): %v", err)
+	}
+	if err := m.Lookup(uint32(0), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Proxy.IP6 != mapped {
+		t.Fatalf("kernel Proxy.IP6 after bound=false = %#x, want fallback %#x", got.Proxy.IP6, mapped)
+	}
+}

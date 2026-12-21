@@ -126,3 +126,62 @@ func TestContainerIPRefusesLoopbackAndLinkLocalOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestContainerIPsPicksBothFamiliesWhenDualStack(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ifaces  func(t *testing.T) []containerIface
+		wantIP4 string
+		wantIP6 string
+	}{
+		{
+			name: "dual-stack same interface",
+			ifaces: func(t *testing.T) []containerIface {
+				return []containerIface{loopback(t), iface(t, "10.244.0.5/24", "fe80::a/64", "fd00:10:244::5/64")}
+			},
+			wantIP4: "10.244.0.5",
+			wantIP6: "fd00:10:244::5",
+		},
+		{
+			name: "dual-stack across interfaces",
+			ifaces: func(t *testing.T) []containerIface {
+				return []containerIface{loopback(t), iface(t, "10.244.0.5/24"), iface(t, "2001:db8::5/64")}
+			},
+			wantIP4: "10.244.0.5",
+			wantIP6: "2001:db8::5",
+		},
+		{
+			name: "ipv4 only with link-local v6",
+			ifaces: func(t *testing.T) []containerIface {
+				return []containerIface{loopback(t), iface(t, "10.244.0.5/24", "fe80::a/64")}
+			},
+			wantIP4: "10.244.0.5",
+			wantIP6: "",
+		},
+		{
+			name: "ipv6 only",
+			ifaces: func(t *testing.T) []containerIface {
+				return []containerIface{loopback(t), iface(t, "fe80::a/64", "fd00:10:244::5/64")}
+			},
+			wantIP4: "",
+			wantIP6: "fd00:10:244::5",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ip4, ip6, err := containerIPs(tc.ifaces(t))
+			if err != nil {
+				t.Fatalf("containerIPs: %v", err)
+			}
+			got4, got6 := "", ""
+			if ip4 != nil {
+				got4 = ip4.String()
+			}
+			if ip6 != nil {
+				got6 = ip6.String()
+			}
+			if got4 != tc.wantIP4 || got6 != tc.wantIP6 {
+				t.Fatalf("got (%q, %q), want (%q, %q)", got4, got6, tc.wantIP4, tc.wantIP6)
+			}
+		})
+	}
+}

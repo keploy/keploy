@@ -138,6 +138,24 @@ func (p *Proxy) adoptListener(ln net.Listener) net.Listener {
 	return ln
 }
 
+// listenerHasLoopbackV6 reports whether ln (or any underlying listener in a
+// bindaddr.MultiListener) is actively bound on IPv6 loopback (::1).
+func listenerHasLoopbackV6(ln net.Listener) bool {
+	if ln == nil {
+		return false
+	}
+	listeners := []net.Listener{ln}
+	if ml, ok := ln.(*bindaddr.MultiListener); ok {
+		listeners = ml.Listeners()
+	}
+	for _, l := range listeners {
+		if ta, ok := l.Addr().(*net.TCPAddr); ok && ta.IP != nil && ta.IP.To4() == nil && ta.IP.IsLoopback() {
+			return true
+		}
+	}
+	return false
+}
+
 // markListening hands every underlying listening socket of ln (including all
 // sockets in a bindaddr.MultiListener) to mark, and turns off TCP Fast Open on
 // each, as ListenMarked does for the socket it opens.
