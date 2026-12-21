@@ -1428,6 +1428,10 @@ type MockState struct {
 	// mock, that are bound at an earlier mock of the same test (MockSpec.LearnedBinds),
 	// by that mock's name: the replay writes them onto that mock.
 	Binds map[string]MockVariables `json:"binds,omitempty"`
+	// LearnedHost carries a Host header backfilled during automatic migration
+	// of a pre-2025 HTTP/1.1 recording that lacked any recorded destination;
+	// MergeLearned writes it into Spec.HTTPReq.Header["Host"] when absent.
+	LearnedHost string `json:"learnedHost,omitempty"`
 	// Concurrent says the mock answered as one of the recordings the open
 	// test shares with the tests that ran beside it at record time
 	// (ExactServing.Concurrent), not as one of its own: whose call it was is
@@ -1743,6 +1747,7 @@ func (m *Mock) DeepCopy() *Mock {
 type mockLearned struct {
 	vars  MockVariables
 	binds map[string]MockVariables
+	host  string
 }
 
 func (l *mockLearned) clone() *mockLearned {
@@ -1752,6 +1757,7 @@ func (l *mockLearned) clone() *mockLearned {
 	return &mockLearned{
 		vars:  l.vars.Clone(),
 		binds: cloneBinds(l.binds),
+		host:  l.host,
 	}
 }
 
@@ -1759,11 +1765,43 @@ func (l *mockLearned) clone() *mockLearned {
 // learned on its mock (vars) and those bound at earlier mocks (binds): see
 // MockSpec.learned.
 func (s *MockSpec) SetLearned(vars MockVariables, binds map[string]MockVariables) {
-	if vars == nil && binds == nil {
+	var host string
+	if s.learned != nil {
+		host = s.learned.host
+	}
+	if vars == nil && binds == nil && host == "" {
 		s.learned = nil
 		return
 	}
-	s.learned = &mockLearned{vars: vars, binds: binds}
+	s.learned = &mockLearned{vars: vars, binds: binds, host: host}
+}
+
+// SetLearnedHost records on s, in memory only (behind MockSpec.learned so
+// Mock stays in the 640 B size class), the live Host value observed during
+// automatic migration of a pre-2025 host-less HTTP/1.1 mock.
+func (s *MockSpec) SetLearnedHost(host string) {
+	if host == "" {
+		if s.learned != nil {
+			s.learned.host = ""
+			if s.learned.vars == nil && s.learned.binds == nil {
+				s.learned = nil
+			}
+		}
+		return
+	}
+	if s.learned == nil {
+		s.learned = &mockLearned{host: host}
+		return
+	}
+	s.learned.host = host
+}
+
+// LearnedHost returns the backfilled Host value recorded by SetLearnedHost.
+func (s *MockSpec) LearnedHost() string {
+	if s.learned == nil {
+		return ""
+	}
+	return s.learned.host
 }
 
 // Learned is the variables the learn step learned on s's mock (SetLearned).

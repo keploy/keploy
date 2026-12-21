@@ -1923,7 +1923,7 @@ func (k strictKnown) bodyDiffsTracked(r *models.HTTPReq, input *req, track *body
 		}
 		return []strictField{bodyChanged()}
 	}
-	rec, live := []byte(r.Body), input.body
+	rec, live := recordedBody(r), input.body
 	if bytes.Equal(rec, live) {
 		return nil
 	}

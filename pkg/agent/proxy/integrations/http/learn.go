@@ -157,6 +157,56 @@ type httpParts struct {
 	body      []byte
 	// dest is where the request went, as the strict matcher reads it (S1).
 	dest destination
+	// legacyHostlessHTTP11 is true for pre-2025 HTTP/1.1 recordings that
+	// omitted the Host header, had a path-only URL, and carried no container
+	// key. Only the learn/migration pass pairs them so Host can be backfilled
+	// onto disk; strict replay (!Learn) keeps sameDestination fail-closed.
+	legacyHostlessHTTP11 bool
+}
+
+// isLegacyHostlessHTTP11 reports whether m is a pre-2025 HTTP/1.1 recording
+// that carries no destination anywhere (no Host header, path-only URL, no
+// container key). HTTP/1.0 calls without Host are excluded.
+func isLegacyHostlessHTTP11(m *models.Mock) bool {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	r := m.Spec.HTTPReq
+	if r.ProtoMajor != 1 || r.ProtoMinor != 1 {
+		return false
+	}
+	d := recordedDestination(m)
+	return !d.container && d.host == ""
+}
+
+// legacyBackfillHost returns the live destination host to backfill onto a
+// pre-2025 host-less HTTP/1.1 mock during automatic migration, preferring the
+// live Host header and falling back to the live connection's destination host.
+func legacyBackfillHost(ctx context.Context, in *req) string {
+	if in != nil && in.header != nil {
+		if lh := strings.TrimSpace(in.header.Get("Host")); lh != "" {
+			return lh
+		}
+	}
+	d := liveDestination(ctx, in)
+	if !d.container && d.host != "" {
+		return d.host
+	}
+	return ""
+}
+
+// maybeBackfillLegacyHost populates plan.backfillHost when m is a pre-2025
+// host-less HTTP/1.1 recording and the live request carries a real destination
+// host, logging the backfill once per matched mock.
+func (h *HTTP) maybeBackfillLegacyHost(ctx context.Context, in *req, m *models.Mock, plan *pairing) {
+	if !isLegacyHostlessHTTP11(m) {
+		return
+	}
+	if lh := legacyBackfillHost(ctx, in); lh != "" {
+		plan.backfillHost = lh
+		h.Logger.Info("migrating legacy pre-Host HTTP/1.1 mock: backfilling missing Host header from live destination",
+			zap.String("mock", m.Name), zap.String("host", lh))
+	}
 }
 
 func liveParts(ctx context.Context, in *req) httpParts {
@@ -201,6 +251,7 @@ func parseRecordedParts(m *models.Mock) httpParts {
 	}
 	p.host = strings.ToLower(p.header["host"])
 	p.mediaType = mediaTypeOf(p.header["content-type"])
+	p.legacyHostlessHTTP11 = r.ProtoMajor == 1 && r.ProtoMinor == 1 && !p.dest.container && p.dest.host == ""
 	return p
 }
 
@@ -224,6 +275,13 @@ const sameDest = "="
 // S1), else the recording's own (its container's key, or its authority).
 func destOf(live, rec httpParts) string {
 	if sameDestination(live.dest, rec.dest) {
+		return sameDest
+	}
+	// Pre-2025 HTTP/1.1 recordings omitted Host on path-only URLs. During
+	// the learn/migration pass only, allow pairing with a live HTTP/1.1 call
+	// so the migration backfills Host onto the mock; strict replay stays
+	// fail-closed.
+	if rec.legacyHostlessHTTP11 && !live.dest.container && live.dest.host != "" {
 		return sameDest
 	}
 	if rec.dest.container {
@@ -2069,6 +2127,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 						st.retake = true
 						continue
 					}
+					h.maybeBackfillLegacyHost(ctx, input, picked, &plan)
 					out, claimed, why, err := h.claimLearned(ctx, picked, claimDb, plan, sc.owner(), input.written)
 					if err != nil || why != "" || !claimed {
 						tracker.Unanswer(test, picked.Name)
@@ -2131,16 +2190,17 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			// matcher's does: a stated recording no open test owns is a
 			// reusable one, kept and served in turn (cursorPick), never
 			// used up.
+			h.maybeBackfillLegacyHost(ctx, input, picked, &plan)
 			var out *models.Mock
 			var claimed bool
 			var err error
-			if len(plan.vars) > 0 || len(plan.binds) > 0 {
+			if len(plan.vars) > 0 || len(plan.binds) > 0 || plan.backfillHost != "" {
 				var why string
 				if out, claimed, why, err = h.claimLearned(ctx, picked, claimDb, plan, sc.owner(), input.written); why != "" {
 					plan, answered = pairing{}, nil
 				}
 			}
-			if len(plan.vars) == 0 && len(plan.binds) == 0 {
+			if len(plan.vars) == 0 && len(plan.binds) == 0 && plan.backfillHost == "" {
 				out, claimed, err = h.claim(context.WithValue(ctx, ownedKey{}, sc.owner()), picked, claimDb)
 			}
 			if err != nil || !claimed {
@@ -2308,6 +2368,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 				st.retake = true
 				continue
 			}
+			h.maybeBackfillLegacyHost(ctx, input, m, &plan)
 			out, claimed, why, err := h.claimLearned(ctx, m, claimDb, plan, sc.owner(), input.written)
 			if own && (err != nil || why != "" || !claimed) {
 				tracker.Unanswer(test, m.Name)
@@ -2674,10 +2735,11 @@ type pairing struct {
 	// clocks are the places learned as a read of the app's clock, plain or
 	// plus a constant offset (learn.Learned.Clock): still compared, at a
 	// replay, against the call's window on the app's clock, so never noise.
-	clocks map[string]models.ClockOffset
-	vars   models.MockVariables
-	binds  map[string]models.MockVariables
-	values map[string]variables.Binding
+	clocks       map[string]models.ClockOffset
+	vars         models.MockVariables
+	binds        map[string]models.MockVariables
+	values       map[string]variables.Binding
+	backfillHost string
 }
 
 // newPairing is a pairing that learned nothing yet.
@@ -3273,6 +3335,9 @@ func (h *HTTP) claimLearned(ctx context.Context, m *models.Mock, mockDb integrat
 		// before too.
 		if len(p.vars) > 0 || len(p.binds) > 0 {
 			spec.SetLearned(mergeVariables(spec.Learned(), p.vars), mergeBinds(spec.LearnedBinds(), p.binds))
+		}
+		if p.backfillHost != "" {
+			spec.SetLearnedHost(p.backfillHost)
 		}
 	})
 	return served, claimed, "", nil

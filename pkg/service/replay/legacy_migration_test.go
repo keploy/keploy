@@ -6,11 +6,15 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type markerMappingDB struct {
@@ -388,5 +392,86 @@ func TestMaybeMigrateLegacyTestSet_MappinglessMigratesAtMostOnceAcrossProcesses(
 	r2.maybeMigrateLegacyTestSet(context.Background(), "test-set-0", "run-2", false)
 	if r2Calls != 0 {
 		t.Fatalf("second Replayer process re-ran learn migration (%d calls), want 0", r2Calls)
+	}
+}
+
+func TestPersistLearned_WritesBackfilledHostToDiskAndLogsNoticeNamingTestSet(t *testing.T) {
+	keployDir := t.TempDir()
+	setDir := filepath.Join(keployDir, "test-set-legacy-hostless")
+	if err := os.MkdirAll(setDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyYAML := `version: api.keploy.io/v1beta1
+kind: Http
+name: mock-0
+spec:
+    metadata:
+        name: Http
+        operation: GET
+        type: HTTP_CLIENT
+    req:
+        method: GET
+        proto_major: 1
+        proto_minor: 1
+        url: /api/v2/pokemon/pikachu
+        header:
+            Accept-Encoding: gzip
+            User-Agent: Go-http-client/1.1
+        body: ""
+        timestamp: 2024-02-01T00:00:00Z
+    resp:
+        status_code: 200
+        header:
+            Content-Type: application/json
+        body: '{"name":"pikachu"}'
+        timestamp: 2024-02-01T00:00:01Z
+`
+	if err := os.WriteFile(filepath.Join(setDir, "mocks.yaml"), []byte(legacyYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	obsCore, obsLogs := observer.New(zap.InfoLevel)
+	logger := zap.New(obsCore)
+	mdb := mockdb.New(logger, keployDir, "mocks")
+	r := &Replayer{
+		logger: logger,
+		mockDB: mdb,
+	}
+
+	consumed := map[string]models.MockState{
+		"mock-0": {
+			Name:        "mock-0",
+			LearnedHost: "pokeapi.co",
+		},
+	}
+	if err := r.persistLearned(context.Background(), "test-set-legacy-hostless", consumed, nil, nil, nil); err != nil {
+		t.Fatalf("persistLearned failed: %v", err)
+	}
+
+	// Verify Host was persisted onto disk in mocks.yaml.
+	reloaded, err := mdb.GetTestSetMocks(context.Background(), "test-set-legacy-hostless", time.Time{}, time.Now().Add(24*time.Hour), nil, nil)
+	if err != nil {
+		t.Fatalf("reload mocks.yaml: %v", err)
+	}
+	all := append(append([]*models.Mock{}, reloaded.Filtered...), reloaded.Unfiltered...)
+	if len(all) != 1 || all[0].Spec.HTTPReq == nil {
+		t.Fatalf("expected 1 reloaded HTTP mock, got %d", len(all))
+	}
+	if got := all[0].Spec.HTTPReq.Header["Host"]; got != "pokeapi.co" {
+		t.Fatalf("persisted Header[Host] = %q, want %q", got, "pokeapi.co")
+	}
+
+	// Verify the one-line INFO notice names the test set and migrated mock count.
+	foundNotice := false
+	for _, entry := range obsLogs.All() {
+		if strings.Contains(entry.Message, "migrated pre-2025 host-less HTTP/1.1 recording") {
+			ctxMap := entry.ContextMap()
+			if ctxMap["testSetID"] == "test-set-legacy-hostless" && ctxMap["mocks"] == int64(1) {
+				foundNotice = true
+			}
+		}
+	}
+	if !foundNotice {
+		t.Fatalf("expected one-line INFO notice naming testSetID=test-set-legacy-hostless and mocks=1; got logs=%v", obsLogs.All())
 	}
 }
