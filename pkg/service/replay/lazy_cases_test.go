@@ -625,6 +625,8 @@ func TestLazyCasesWhole(t *testing.T) {
 type caseChangingHooks struct {
 	prHooks
 	sentLast *[]string
+	// sent, when set, collects every test case sent.
+	sent *[]string
 }
 
 func (h caseChangingHooks) BeforeTestCaseRun(_ context.Context, tc *models.TestCase, _ string) error {
@@ -645,6 +647,9 @@ func (h caseChangingHooks) BeforeTestCaseRun(_ context.Context, tc *models.TestC
 func (h caseChangingHooks) SimulateRequest(ctx context.Context, tc *models.TestCase, id string) (interface{}, error) {
 	if tc.IsLast && h.sentLast != nil {
 		*h.sentLast = append(*h.sentLast, tc.Name)
+	}
+	if h.sent != nil {
+		*h.sent = append(*h.sent, tc.Name)
 	}
 	return h.prHooks.SimulateRequest(ctx, tc, id)
 }
@@ -774,5 +779,116 @@ func TestRunTestSetLazyTestCaseTheCheckCannotReadFailsUnsent(t *testing.T) {
 	}
 	if res["test-2"].Status != models.TestStatusPassed {
 		t.Errorf("test-2 %s; want PASSED", res["test-2"].Status)
+	}
+}
+
+// The run's last test case is sent from the read lastSentOf made of it: its
+// file is read once per pass, and a change to the file after that read
+// changes nothing: it is sent, and carries KEPLOY-LAST-TESTCASE.
+func TestRunTestSetLazyLastTestIsSentFromItsOneRead(t *testing.T) {
+	for _, streamed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streamed %v", streamed), func(t *testing.T) {
+			h := newPartialRunHarness(t, 4, 0)
+			if streamed {
+				h.streaming("test-3", "test-4")
+			}
+			h.replayer.noLaterSetRuns = true
+			var last []string
+			h.replayer.hookImpl = caseChangingHooks{sentLast: &last}
+			db := &lazyDB{prTestDB: prTestDB{cases: h.cases}}
+			// Gone after its first read: lastSentOf's.
+			db.change = func(name string, n int, tc *models.TestCase) (*models.TestCase, error) {
+				if name == "test-4" && n > 1 {
+					return nil, fmt.Errorf("open test-4.yaml: %w", fs.ErrNotExist)
+				}
+				return tc, nil
+			}
+			h.replayer.testDB = db
+			if status := h.run(t); status != models.TestSetStatusPassed {
+				t.Fatalf("the set ended %s; want PASSED", status)
+			}
+			if !reflect.DeepEqual(last, []string{"test-4"}) {
+				t.Fatalf("sent as the run's last: %v; want [test-4]", last)
+			}
+			if n := db.loads["test-4"]; n != 1 {
+				t.Errorf("test-4's file was read %d times; want once", n)
+			}
+		})
+	}
+}
+
+// A test case whose bodies are not those the template check judged is not
+// sent: an untemplated one that holds template text now, a templated one
+// whose bodies changed. One whose file is as it was is sent.
+func TestRunTestSetLazyBodiesChangedAfterTheCheckFailUnsent(t *testing.T) {
+	t.Run("an untemplated test case given template text", func(t *testing.T) {
+		h := newPartialRunHarness(t, 3, 0)
+		var sent []string
+		h.replayer.hookImpl = caseChangingHooks{sent: &sent}
+		db := &lazyDB{prTestDB: prTestDB{cases: h.cases}}
+		db.change = func(name string, _ int, tc *models.TestCase) (*models.TestCase, error) {
+			if name == "test-2" {
+				tc.HTTPReq.Body = `{"id":"{{string .id}}"}`
+			}
+			return tc, nil
+		}
+		h.replayer.testDB = db
+		h.run(t)
+		assertFailedUnsentChanged(t, resultsOf(h.report.results)["test-2"])
+		if slices.Contains(sent, "test-2") {
+			t.Errorf("test-2 was sent with template text the check never saw")
+		}
+		if !reflect.DeepEqual(sent, []string{"test-1", "test-3"}) {
+			t.Errorf("sent %v; want [test-1 test-3]", sent)
+		}
+	})
+	for _, changed := range []bool{true, false} {
+		name := "a templated test case as it was"
+		if changed {
+			name = "a templated test case whose body changed"
+		}
+		t.Run(name, func(t *testing.T) {
+			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+				mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+					a.record(r)
+					writeJSON(w, http.StatusOK, `{"token":"T1live0001"}`)
+				})
+			})
+			tmpl := map[string]interface{}{"token": "T0rec00001"}
+			cs := []*models.TestCase{
+				tmplCase(1, app.addr, "POST", "/login", map[string]string{"Content-Type": "application/json"}, `{"user":"alice"}`,
+					recorded(200, nil, `{"token":"{{capture string .token}}"}`, tmpl)),
+			}
+			h := newTmplHarness(t, &tmplConf{stored: models.TestSet{Template: tmpl}}, cs, nil)
+			db := &lazyDB{prTestDB: prTestDB{cases: cs}}
+			// The check reads it first; the run second.
+			db.change = func(_ string, n int, tc *models.TestCase) (*models.TestCase, error) {
+				if changed && n > 1 {
+					tc.HTTPReq.Body = `{"user":"{{string .token}}"}`
+				}
+				return tc, nil
+			}
+			h.r.testDB = db
+			h.run(t)
+			r := resultsOf(h.report.results)["test-1"]
+			if !changed {
+				if r.Status != models.TestStatusPassed {
+					t.Fatalf("test-1 %s %+v; want PASSED: its file is as the check read it", r.Status, r.TemplateFailures)
+				}
+				return
+			}
+			assertFailedUnsentChanged(t, r)
+			if got := app.sent("POST", "/login"); len(got) != 0 {
+				t.Errorf("test-1 was sent %d times with bodies the check did not judge", len(got))
+			}
+		})
+	}
+}
+
+func assertFailedUnsentChanged(t *testing.T, r models.TestResult) {
+	t.Helper()
+	if r.Status != models.TestStatusFailed || !hasCategory(r, models.TestCaseRefused) ||
+		len(r.TemplateFailures) != 1 || !strings.Contains(r.TemplateFailures[0].Why, errBodiesChanged.Error()) {
+		t.Fatalf("%s: %s %+v; want FAILED unsent, TEST_CASE_REFUSED saying %q", r.TestCaseID, r.Status, r.TemplateFailures, errBodiesChanged)
 	}
 }

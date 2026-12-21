@@ -2,8 +2,10 @@ package replay
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"iter"
 
 	"go.keploy.io/server/v3/pkg"
@@ -58,8 +60,71 @@ type lazyCases struct {
 	// whole, with why (checkOrder): it is refused when the set loads
 	// (refuseUnread), and fails unsent whatever a later read finds (read).
 	unreadAtCheck map[string]error
+	// checkedBodies is, for each templated test case the template check read
+	// whole, a hash of its bodies as the check read them (bodiesHash): the
+	// run sends only what was checked (read).
+	checkedBodies map[string]uint64
+	seed          maphash.Seed
+	// kept is the test case lastSentOf read whole to know it can be sent,
+	// by its entry, for the run to send without reading it again (read).
+	kept map[*models.TestCase]*models.TestCase
 	// loads counts the test cases read whole, for tests.
 	loads int
+}
+
+// errBodiesChanged is why a test case is not sent whose bodies are not those
+// the template check judged: they changed after the set loaded.
+var errBodiesChanged = errors.New("the test case's bodies changed after the template check read them")
+
+// bodiesHash is bodiesHash under the run's seed.
+func (l *lazyCases) bodiesHash(tc *models.TestCase) uint64 {
+	if l.seed == (maphash.Seed{}) {
+		l.seed = maphash.MakeSeed()
+	}
+	return bodiesHash(l.seed, tc)
+}
+
+// bodiesHash is a hash of what tc holds that the index leaves out and the
+// template check reads (templates.BodiesHoldTemplateText): its request's
+// body and form, its response's body and frames, each gRPC message's data.
+func bodiesHash(seed maphash.Seed, tc *models.TestCase) uint64 {
+	var h maphash.Hash
+	h.SetSeed(seed)
+	put := func(s string) {
+		var n [8]byte
+		binary.LittleEndian.PutUint64(n[:], uint64(len(s)))
+		_, _ = h.Write(n[:])
+		_, _ = h.WriteString(s)
+	}
+	put(tc.HTTPReq.Body)
+	put(string(tc.HTTPReq.BodyRaw))
+	for _, f := range tc.HTTPReq.Form {
+		put(f.Key)
+		for _, v := range f.Values {
+			put(v)
+		}
+		for _, v := range f.Paths {
+			put(v)
+		}
+	}
+	put(tc.HTTPResp.Body)
+	put(string(tc.HTTPResp.BodyRaw))
+	for _, c := range tc.HTTPResp.StreamBody {
+		put(c.TS.String())
+		for _, f := range c.Data {
+			put(f.Key)
+			put(f.Value)
+		}
+	}
+	for _, msgs := range [][]models.GrpcLengthPrefixedMessage{
+		{tc.GrpcReq.Body}, tc.GrpcReq.AdditionalMessages,
+		{tc.GrpcResp.Body}, tc.GrpcResp.AdditionalMessages,
+	} {
+		for _, m := range msgs {
+			put(m.DecodedData)
+		}
+	}
+	return h.Sum64()
 }
 
 // setCasesOf reads testSetID's test cases: the index and a lazyCases to read
@@ -119,16 +184,47 @@ func (l *lazyCases) whole(ctx context.Context, slim *models.TestCase) (*models.T
 }
 
 // read is the test case slim, an entry of the set's index, read whole for
-// the run to send (whole), or why it cannot be: also a test case the
-// template check could not read, whatever a read now finds, since it was
-// not checked.
+// the run to send (whole), or why it cannot be:
+//   - a test case the template check could not read, whatever a read now
+//     finds, since it was not checked;
+//   - one whose bodies are not those the check judged: a templated one's
+//     differ from what the check read (checkedBodies), or an untemplated
+//     one's hold template text now, which the check never saw. A set read
+//     whole sends what it checked.
+//
+// The test case lastSentOf read for slim (kept) is given, not read again.
 func (l *lazyCases) read(ctx context.Context, slim *models.TestCase) (*models.TestCase, error) {
-	if l != nil {
-		if err := l.unreadAtCheck[slim.Name]; err != nil {
-			return nil, err
-		}
+	if l == nil {
+		return slim, nil
 	}
-	return l.whole(ctx, slim)
+	if err := l.unreadAtCheck[slim.Name]; err != nil {
+		return nil, err
+	}
+	if tc, ok := l.kept[slim]; ok {
+		delete(l.kept, slim)
+		tc.IsLast = slim.IsLast
+		return tc, nil
+	}
+	tc, err := l.whole(ctx, slim)
+	if err != nil {
+		return nil, err
+	}
+	if l.templated[slim.Name] {
+		if want, ok := l.checkedBodies[slim.Name]; ok && l.bodiesHash(tc) != want {
+			return nil, fmt.Errorf("%w: they differ from what it checked, and keploy sends only what it checked", errBodiesChanged)
+		}
+	} else if templates.BodiesHoldTemplateText(tc) {
+		return nil, fmt.Errorf("%w: they hold template text now, which the check did not see", errBodiesChanged)
+	}
+	return tc, nil
+}
+
+// dropKept lets go of the test case lastSentOf read for entry, when its
+// pass ended before sending it.
+func (l *lazyCases) dropKept(entry *models.TestCase) {
+	if l != nil {
+		delete(l.kept, entry)
+	}
 }
 
 // refuseUnread refuses, in check, each test case the template check could
@@ -149,15 +245,25 @@ func (l *lazyCases) refuseUnread(check *templates.CheckResult) {
 
 // readable says, of a test case of the set, whether the run can read it
 // whole (read): lastSentOf passes over one it cannot, as the run then fails
-// it unsent, so the run's last request is one it sends. nil (every test case
-// readable) for a set read whole.
+// it unsent, so the run's last request is one it sends. The test case it
+// reads is kept for the run to send (kept). nil (every test case readable)
+// for a set read whole.
 func (l *lazyCases) readable(ctx context.Context) func(*models.TestCase) bool {
 	if l == nil {
 		return nil
 	}
 	return func(tc *models.TestCase) bool {
-		_, err := l.read(ctx, tc)
-		return err == nil
+		whole, err := l.read(ctx, tc)
+		if err != nil {
+			return false
+		}
+		// Sent from this read (read), so the test case lastSentOf picks is
+		// the one sent, and its file is read once.
+		if l.kept == nil {
+			l.kept = map[*models.TestCase]*models.TestCase{}
+		}
+		l.kept[tc] = whole
+		return true
 	}
 }
 
@@ -240,6 +346,10 @@ func (l *lazyCases) checkOrder(ctx context.Context, cases []*models.TestCase) it
 					l.unreadAtCheck[slim.Name] = err
 					continue
 				}
+				if l.checkedBodies == nil {
+					l.checkedBodies = map[string]uint64{}
+				}
+				l.checkedBodies[slim.Name] = l.bodiesHash(whole)
 				tc = whole
 			}
 			if !yield(tc) {

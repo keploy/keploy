@@ -2445,14 +2445,14 @@ func (r *Replayer) failUnsentTest(ctx context.Context, testRunID, testSetID stri
 	return nil
 }
 
-// failUnreadTest fails, unsent, a test case keploy could not read whole when
-// the set reached it (lazyCases.whole): its file was removed or changed
-// after the set loaded. The set goes on with its other test cases. tc is its
+// failUnreadTest fails, unsent, a test case keploy could not send as the set
+// loaded it (lazyCases.read): its file was removed or changed after the set
+// loaded, or the template check could not read it. The set goes on with its other test cases. tc is its
 // index entry: the result holds its request without the body, and no
 // comparison, as a refused test case's does (refusedResult, filed under
 // TEST_CASE_REFUSED with the reason).
 func (r *Replayer) failUnreadTest(ctx context.Context, testRunID, testSetID string, tc *models.TestCase, why error) error {
-	utils.LogError(r.logger, why, "failed the test without sending it: keploy could not read it again",
+	utils.LogError(r.logger, why, "failed the test without sending it: its file changed after the test set loaded",
 		zap.String("testset", testSetID),
 		zap.String("testcase", tc.Name),
 		zap.String("next_step", "leave the test set's files as they are while keploy test runs it, then run keploy test again"))
@@ -5687,6 +5687,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				time.Sleep(time.Second)
 			}
 		}
+		// The pass's last test case, read whole by lastSentOf, is let go if
+		// the pass did not reach it (lazy).
+		lazy.dropKept(lastInPass)
 		tmplPass.finish()
 		// Every test this cycle meant to run must have produced a verdict. Short
 		// of that, the loop broke out early — a failed result insert, an abort
@@ -6648,6 +6651,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				break
 			}
 		}
+		lazy.dropKept(lastStream)
 		// The streaming pass took up every test case it meant to: the run
 		// has passed every test case of the set, those it skipped after the
 		// last one it ran among them.
