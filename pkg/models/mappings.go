@@ -208,6 +208,13 @@ type MockEntry struct {
 // switch. Every other set keeps today's rules (the compatibility audit's B3).
 const RecordedWithS12Routing = "s12-routing"
 
+// RecordedWithProvenMigrated is the Mapping.RecordedWith mark written after a
+// pre-flip legacy test set completes its one-time automatic learn migration
+// (varying fields and/or legacy Host backfill). Unlike RecordedWithS12Routing,
+// it does NOT enable S12 looser background serving, so migrated pre-flip sets
+// keep strict background rules.
+const RecordedWithProvenMigrated = "proven-migrated"
+
 // RecordedWithRealClock is the Mapping.RecordedWith mark of a test set
 // captured while the test process ran on the real wall clock rather than
 // frozen time (for example, non-Go test runtimes on Windows). Readers and

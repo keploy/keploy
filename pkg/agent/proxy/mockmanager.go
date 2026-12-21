@@ -6164,6 +6164,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock) b
 			Clocks:           clocksOf(new.Spec),
 			Binds:            bindsOf(new.Spec),
 			LearnedHost:      new.Spec.LearnedHost(),
+			LearnedLiterals:  new.Spec.LearnedLiterals(),
 			LearnedAfterEnd:  m.learnedAfterEnd(old, new),
 		}, old.TestModeInfo.StagedSet); err != nil {
 			if errors.Is(err, errPreviousSet) {
@@ -6273,6 +6274,7 @@ func (m *MockManager) deleteFilteredTier(mock models.Mock) bool {
 			Clocks:           clocksOf(mock.Spec),
 			Binds:            bindsOf(mock.Spec),
 			LearnedHost:      mock.Spec.LearnedHost(),
+			LearnedLiterals:  mock.Spec.LearnedLiterals(),
 			LearnedAfterEnd:  m.learnedAfterEndAt(removed, &mock),
 			CarryOver:        bootDelivery,
 		}, mock.TestModeInfo.StagedSet); err != nil {
@@ -6356,6 +6358,7 @@ func (m *MockManager) deleteFilteredTier(mock models.Mock) bool {
 				Clocks:           clocksOf(mock.Spec),
 				Binds:            bindsOf(mock.Spec),
 				LearnedHost:      mock.Spec.LearnedHost(),
+				LearnedLiterals:  mock.Spec.LearnedLiterals(),
 				LearnedAfterEnd:  m.learnedAfterEnd(m.servedAs(mk), &mock),
 				CarryOver:        true,
 			}, mk.TestModeInfo.StagedSet); err != nil {
@@ -6439,6 +6442,7 @@ func (m *MockManager) deleteUnFilteredTier(mock models.Mock) bool {
 			Clocks:           clocksOf(mock.Spec),
 			Binds:            bindsOf(mock.Spec),
 			LearnedHost:      mock.Spec.LearnedHost(),
+			LearnedLiterals:  mock.Spec.LearnedLiterals(),
 			LearnedAfterEnd:  m.learnedAfterEndAt(removed, &mock),
 		}, mock.TestModeInfo.StagedSet); err != nil {
 			if errors.Is(err, errPreviousSet) {
@@ -6632,6 +6636,7 @@ func (m *MockManager) deleteStartupMockFrom(tree *TreeDb, mock models.Mock) bool
 			Clocks:           clocksOf(mock.Spec),
 			Binds:            bindsOf(mock.Spec),
 			LearnedHost:      mock.Spec.LearnedHost(),
+			LearnedLiterals:  mock.Spec.LearnedLiterals(),
 			LearnedAfterEnd:  m.learnedAfterEnd(m.servedAs(mk), &mock),
 			// A registered kind's startup-band mock first consumed after a
 			// test fired (a startup push to a consumer created lazily, or
@@ -7333,7 +7338,8 @@ func (m *MockManager) markUsedTier(mock models.Mock) bool {
 		Variables:    variablesOf(mock.Spec),
 		Clocks:       clocksOf(mock.Spec),
 		Binds:        bindsOf(mock.Spec),
-		LearnedHost:  mock.Spec.LearnedHost(),
+		LearnedHost:     mock.Spec.LearnedHost(),
+		LearnedLiterals: mock.Spec.LearnedLiterals(),
 		// Learning the consume carries beyond what exact serving handed
 		// the parser out, once the set's learn step ended.
 		LearnedAfterEnd: learned,
@@ -8496,6 +8502,12 @@ func (m *MockManager) recordConsumeLocked(mock models.MockState, staged uint64, 
 		mock.Variables = models.MergeVariables(prev.Variables, mock.Variables)
 		mock.Clocks = models.MergeClocks(prev.Clocks, mock.Clocks)
 		mock.Binds = models.MergeBinds(prev.Binds, mock.Binds)
+		if mock.LearnedHost == "" {
+			mock.LearnedHost = prev.LearnedHost
+		}
+		if len(mock.LearnedLiterals) == 0 && len(prev.LearnedLiterals) > 0 {
+			mock.LearnedLiterals = append(models.PostgresV3Cells(nil), prev.LearnedLiterals...)
+		}
 	}
 	if inScope && m.scopeConsumed != nil {
 		m.scopeConsumed[mock.Name] = struct{}{}

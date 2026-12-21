@@ -40,7 +40,7 @@ func writeLegacyMigrationMarker(basePath, testSetID string) error {
 		return err
 	}
 	tmpName := tmp.Name()
-	if _, err := tmp.WriteString(models.RecordedWithS12Routing + "\n"); err != nil {
+	if _, err := tmp.WriteString(models.RecordedWithProvenMigrated + "\n"); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		return err
@@ -106,7 +106,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 		if !r.instrument || !hasOnDiskMocksFile(r.config.Path, testSetID) || hasLegacyMigrationMarker(r.config.Path, testSetID) {
 			return
 		}
-	} else if m.WasRecordedWith(models.RecordedWithS12Routing) {
+	} else if m.WasRecordedWith(models.RecordedWithS12Routing) || m.WasRecordedWith(models.RecordedWithProvenMigrated) {
 		return
 	}
 	r.migratedSets[testSetID] = true
@@ -177,6 +177,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 		r.setEnd, r.setEndCalls, r.setEndAnswers = nil, nil, nil
 		r.setAppExit = models.AppError{}
 		r.setInternalErr = nil
+		r.setLearnPersisted = false
 		r.setRunID = ""
 
 		r.completeTestReportMu.Lock()
@@ -207,6 +208,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 	r.setEnd, r.setEndCalls, r.setEndAnswers = nil, nil, nil
 	r.setAppExit = models.AppError{}
 	r.setInternalErr = nil
+	r.setLearnPersisted = false
 	r.exact = nil
 
 	runSet := r.RunTestSet
@@ -214,10 +216,11 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 		runSet = r.legacyLearnRunner
 	}
 	learnStatus, learnErr := runSet(ctx, testSetID, learnRunID, effectiveKeepAlive)
-	if learnErr != nil || r.setInternalErr != nil || (learnStatus != models.TestSetStatusPassed && learnStatus != models.TestSetStatusFailed) {
-		r.logger.Warn("automatic legacy learn pass did not complete cleanly; skipping RecordedWith stamp and continuing with replay",
+	if learnErr != nil || r.setInternalErr != nil || learnStatus != models.TestSetStatusPassed || !r.setLearnPersisted {
+		r.logger.Warn("automatic legacy learn pass did not pass and persist cleanly; skipping proven-migrated stamp and continuing with replay",
 			zap.String("test-set", testSetID),
 			zap.String("status", string(learnStatus)),
+			zap.Bool("persisted", r.setLearnPersisted),
 			zap.Error(learnErr),
 			zap.NamedError("set_internal_err", r.setInternalErr))
 		return
@@ -237,11 +240,12 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 		return
 	}
 
-	// Mark mappings.yaml with RecordedWithS12Routing so subsequent replays
-	// treat the migrated test-set as learned. Prefer MarkRecordedWith to
+	// Mark mappings.yaml with RecordedWithProvenMigrated (NOT
+	// RecordedWithS12Routing, which would falsely enable looser S12
+	// background serving on pre-flip sets). Prefer MarkRecordedWith to
 	// preserve existing YAML comments and formatting.
 	if marker, ok := r.mappingDB.(mappingRecordedWithMarker); ok {
-		if err := marker.MarkRecordedWith(ctx, testSetID, models.RecordedWithS12Routing); err != nil {
+		if err := marker.MarkRecordedWith(ctx, testSetID, models.RecordedWithProvenMigrated); err != nil {
 			r.logger.Debug("failed to stamp migrated test-set mappings.yaml via MarkRecordedWith",
 				zap.String("test-set", testSetID),
 				zap.Error(err))
@@ -251,7 +255,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 	if m.TestSetID == "" {
 		m.TestSetID = testSetID
 	}
-	m.RecordedWith = append(m.RecordedWith, models.RecordedWithS12Routing)
+	m.RecordedWith = append(m.RecordedWith, models.RecordedWithProvenMigrated)
 	if err := r.mappingDB.Insert(ctx, m); err != nil {
 		r.logger.Debug("failed to stamp migrated test-set mappings.yaml",
 			zap.String("test-set", testSetID),

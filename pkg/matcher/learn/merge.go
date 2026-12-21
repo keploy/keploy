@@ -179,6 +179,12 @@ func MergeLearned(mock *models.Mock, st models.MockState, binds models.MockVaria
 			added = append(added, "header.host (legacy migration)")
 		}
 	}
+	if len(st.LearnedLiterals) > 0 && mock.Kind == models.PostgresV3 && mock.Spec.PostgresV3 != nil && mock.Spec.PostgresV3.Query != nil {
+		if len(mock.Spec.PostgresV3.Query.Literals) == 0 {
+			mock.Spec.PostgresV3.Query.Literals = append(models.PostgresV3Cells(nil), st.LearnedLiterals...)
+			added = append(added, "postgres.literals (legacy migration)")
+		}
+	}
 	sort.Strings(added)
 	return added
 }
@@ -381,7 +387,7 @@ func FoldLearned(states map[string]models.MockState) (map[string]models.MockStat
 	withLearning := make(map[string]models.MockState)
 	binds := map[string]models.MockVariables{}
 	for name, st := range states {
-		if len(st.ReqBodyNoise) > 0 || len(st.Variables) > 0 || len(st.Clocks) > 0 || st.LearnedHost != "" {
+		if len(st.ReqBodyNoise) > 0 || len(st.Variables) > 0 || len(st.Clocks) > 0 || st.LearnedHost != "" || len(st.LearnedLiterals) > 0 {
 			withLearning[name] = st
 		}
 		for target, vs := range st.Binds {

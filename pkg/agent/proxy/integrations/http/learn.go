@@ -189,7 +189,7 @@ func legacyBackfillHost(ctx context.Context, in *req) string {
 		}
 	}
 	d := liveDestination(ctx, in)
-	if !d.container && d.host != "" {
+	if d.host != "" {
 		return d.host
 	}
 	return ""
@@ -273,15 +273,28 @@ const sameDest = "="
 // destOf is the destination in a recorded request's operation key, for the
 // live request live: the same one as the strict matcher's (sameDestination,
 // S1), else the recording's own (its container's key, or its authority).
+// Strict replay (learnedMatchOf / scopeOfEntries) calls destOf directly and
+// stays fail-closed for pre-2025 host-less HTTP/1.1 mocks.
 func destOf(live, rec httpParts) string {
 	if sameDestination(live.dest, rec.dest) {
 		return sameDest
 	}
-	// Pre-2025 HTTP/1.1 recordings omitted Host on path-only URLs. During
-	// the learn/migration pass only, allow pairing with a live HTTP/1.1 call
-	// so the migration backfills Host onto the mock; strict replay stays
-	// fail-closed.
-	if rec.legacyHostlessHTTP11 && !live.dest.container && live.dest.host != "" {
+	if rec.dest.container {
+		return "container " + rec.dest.key
+	}
+	return rec.dest.host
+}
+
+// destOfLearn is destOf for the learn/migration pass only: pre-2025 HTTP/1.1
+// recordings that omitted Host on path-only URLs may pair with a live HTTP/1.1
+// call carrying a real destination host (including keyed/container calls) so
+// maybeBackfillLegacyHost backfills Host onto the mock. Strict replay never
+// calls destOfLearn.
+func destOfLearn(live, rec httpParts) string {
+	if sameDestination(live.dest, rec.dest) {
+		return sameDest
+	}
+	if rec.legacyHostlessHTTP11 && live.dest.host != "" {
 		return sameDest
 	}
 	if rec.dest.container {
@@ -1098,6 +1111,7 @@ func (h *HTTP) learnScope(mockDb integrations.MockMemDb, tracker *learn.Tracker,
 	if err != nil {
 		return scope{}, err
 	}
+	r.allowLegacyHostless = true
 	return r.scope(live, liveShape, n, pool), nil
 }
 
@@ -1190,10 +1204,11 @@ func (h *HTTP) learnScopeIn(snap integrations.RoundSnapshot, live httpParts, liv
 	r := scopeReads{
 		perTest: snap.PerTest, session: snap.Session, open: snap.Open,
 		windows: snap, inFlight: snap, pools: snap,
-		exactBackground: snap.ExactBackground(),
-		background:      snap.InBackground,
-		answered:        func(name string) bool { return answered[name] != nil },
-		answeredMocks:   func() []*models.Mock { return order },
+		exactBackground:     snap.ExactBackground(),
+		background:          snap.InBackground,
+		answered:            func(name string) bool { return answered[name] != nil },
+		answeredMocks:       func() []*models.Mock { return order },
+		allowLegacyHostless: true,
 	}
 	return r.scope(live, liveShape, n, pool)
 }
@@ -1225,6 +1240,17 @@ type scopeReads struct {
 	// verify is the handler's verify mode (HTTP.verifying), for
 	// learnedGroup.
 	verify bool
+	// allowLegacyHostless enables pre-2025 host-less HTTP/1.1 pairing during
+	// learn/migration passes only; strict replay (learnedMatchOf /
+	// learnedGroup) keeps this false so host-less mocks stay fail-closed.
+	allowLegacyHostless bool
+}
+
+func (r scopeReads) dest(live, rec httpParts) string {
+	if r.allowLegacyHostless {
+		return destOfLearn(live, rec)
+	}
+	return destOf(live, rec)
 }
 
 // scope is the scope r reads.
@@ -1247,7 +1273,7 @@ func (r scopeReads) scope(live httpParts, liveShape learn.Shape, n learnNoise, p
 		}
 		learnVisits.Add(1)
 		rp := recordedParts(m)
-		d := destOf(live, rp)
+		d := r.dest(live, rp)
 		masked := n.maskedPath(rp.path)
 		// The key first: a body is decoded only for a candidate.
 		if operationKey(rp.method, d, segmentCount(masked)) != liveShape.Key {
@@ -1272,7 +1298,7 @@ func (r scopeReads) scope(live httpParts, liveShape learn.Shape, n learnNoise, p
 		}
 		for _, m := range inRecordedOrder(gone) {
 			rp := recordedParts(m)
-			d := destOf(live, rp)
+			d := r.dest(live, rp)
 			masked := n.maskedPath(rp.path)
 			if operationKey(rp.method, d, segmentCount(masked)) != liveShape.Key {
 				continue
@@ -2107,7 +2133,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			}
 			if picked != m {
 				rp := recordedParts(picked)
-				rec = n.shape(rp, destOf(live, rp))
+				rec = n.shape(rp, destOfLearn(live, rp))
 			}
 			if stuck(picked, read.at) {
 				return refused(picked, res, sc)
@@ -2449,7 +2475,7 @@ func exactlyElsewhere(input *req, mockDb integrations.MockMemDb, sc scope, live 
 			return true
 		}
 		rp := recordedParts(m)
-		d := destOf(live, rp)
+		d := destOfLearn(live, rp)
 		if operationKey(rp.method, d, len(n.segments(rp.path))) != liveShape.Key {
 			return true
 		}
@@ -3445,7 +3471,7 @@ func (n learnNoise) servedExchange(dc *learn.DriftCache, m, recorded *models.Moc
 	if len(n.url) > 0 {
 		unmasked := n
 		unmasked.url = nil
-		rec, liveShape = unmasked.shape(rp, destOf(live, rp)), unmasked.shape(live, sameDest)
+		rec, liveShape = unmasked.shape(rp, destOfLearn(live, rp)), unmasked.shape(live, sameDest)
 	}
 	if in != nil && in.written != nil && served != nil {
 		served, av = in.written(served), writtenView(av, in.written)

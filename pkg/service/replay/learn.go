@@ -104,15 +104,22 @@ func (r *Replayer) persistLearned(ctx context.Context, testSetID string, consume
 		r.logger.Info("learned fields that changed between record and replay",
 			zap.String("testSetID", testSetID), zap.String("test", line.test), zap.Strings("fields", line.fields))
 	}
-	var migratedHostMocks int
+	var migratedHostMocks, migratedPGLiteralMocks int
 	for _, fields := range added {
 		if slices.Contains(fields, "header.host (legacy migration)") {
 			migratedHostMocks++
+		}
+		if slices.Contains(fields, "postgres.literals (legacy migration)") {
+			migratedPGLiteralMocks++
 		}
 	}
 	if migratedHostMocks > 0 {
 		r.logger.Info("migrated pre-2025 host-less HTTP/1.1 recording: backfilled Host header from live destination (subsequent replays use strict Host matching)",
 			zap.String("testSetID", testSetID), zap.Int("mocks", migratedHostMocks))
+	}
+	if migratedPGLiteralMocks > 0 {
+		r.logger.Info("migrated pre-literals Postgres v3 recording: backfilled inline SQL constants from live queries (subsequent replays use strict constant matching)",
+			zap.String("testSetID", testSetID), zap.Int("mocks", migratedPGLiteralMocks))
 	}
 	learn.SayLearnedElsewhere(r.logger, taught, voided, owner, r.exact.isWorker, zap.String("testSetID", testSetID))
 	return nil

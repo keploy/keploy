@@ -362,9 +362,16 @@ func (h *HTTP) tryExactLearnMatch(
 				return fullRoundOutcome{step: fullRoundFallback}, nil
 			}
 			rp = recordedParts(picked)
-			rec = n.shape(rp, destOf(live, rp))
+			rec = n.shape(rp, destOfLearn(live, rp))
 			hasDeclared = len(learn.Compare(liveShape, rec, n.known(picked)).Declared) > 0
 		}
+	}
+
+	// Pre-2025 host-less HTTP/1.1 mocks require maybeBackfillLegacyHost +
+	// claimLearned to stamp LearnedHost; hand off to the full learn path so
+	// Host is persisted on the first learn pass even on an exact match.
+	if isLegacyHostlessHTTP11(picked) {
+		return fullRoundOutcome{step: fullRoundFallback}, nil
 	}
 
 	if stuck(picked) {
@@ -598,7 +605,7 @@ func (h *HTTP) matchOwnedDirect(
 		}
 		fullRoundVisits.Add(1)
 		rp := recordedParts(m)
-		d := destOf(live, rp)
+		d := destOfLearn(live, rp)
 		if d != sameDest {
 			continue
 		}
@@ -682,7 +689,7 @@ func (h *HTTP) matchOwnedTwoCursors(
 		}
 		fullRoundVisits.Add(1)
 		rp := recordedParts(m)
-		d := destOf(live, rp)
+		d := destOfLearn(live, rp)
 		if d != sameDest {
 			continue
 		}
@@ -927,7 +934,7 @@ func (h *HTTP) matchOpenTestMerged(
 		}
 		fullRoundVisits.Add(1)
 		rp := recordedParts(m)
-		d := destOf(live, rp)
+		d := destOfLearn(live, rp)
 		if d != sameDest {
 			return learn.Shape{}, httpParts{}, false, false
 		}
@@ -1003,7 +1010,7 @@ func (h *HTTP) matchOpenTestMerged(
 	for _, m := range poolCands {
 		fullRoundVisits.Add(1)
 		rp := recordedParts(m)
-		d := destOf(live, rp)
+		d := destOfLearn(live, rp)
 		if d != sameDest {
 			continue
 		}
@@ -1197,7 +1204,7 @@ func (h *HTTP) matchPoolView(
 		st.next()
 		fullRoundVisits.Add(1)
 		rp := recordedParts(m)
-		d := destOf(live, rp)
+		d := destOfLearn(live, rp)
 		if d != sameDest {
 			continue
 		}

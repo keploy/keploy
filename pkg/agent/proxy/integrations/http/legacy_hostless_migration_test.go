@@ -5,10 +5,12 @@ import (
 	"context"
 	"net"
 	nethttp "net/http"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	httpInt "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
@@ -16,6 +18,48 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
+
+type testContainerIndex map[string]containerkey.Container
+
+func (r testContainerIndex) Lookup(dst netip.AddrPort) (containerkey.Container, bool, error) {
+	c, ok := r[dst.String()]
+	return c, ok, nil
+}
+func (testContainerIndex) Fingerprint(context.Context, string) (string, bool) { return "", false }
+func (testContainerIndex) Pending(netip.AddrPort) ([]string, bool)            { return nil, true }
+func (testContainerIndex) AwaitReadsOf(context.Context, []string)             {}
+func (testContainerIndex) Bind(context.Context)                               {}
+func (testContainerIndex) Watch(context.Context, *zap.Logger)                 {}
+func (testContainerIndex) Endpoint() string                                   { return "unix:///fake.sock" }
+
+func runMockOutgoingOnceCtx(t *testing.T, baseCtx context.Context, logger *zap.Logger, mm *proxy.MockManager, opts models.OutgoingOptions, rawReq string) int {
+	t.Helper()
+	h := httpInt.New(logger)
+	cClient, cServer := net.Pipe()
+	ctx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
+	defer cancel()
+	dst := &models.ConditionalDstCfg{Addr: "127.0.0.1:8080", Port: 8080}
+	done := make(chan error, 1)
+	go func() {
+		defer func() { _ = cServer.Close() }()
+		done <- h.MockOutgoing(ctx, cServer, dst, mm, opts)
+	}()
+	_ = cClient.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := cClient.Write([]byte(rawReq)); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	resp, err := nethttp.ReadResponse(bufio.NewReader(cClient), nil)
+	if err != nil {
+		_ = cClient.Close()
+		<-done
+		t.Fatalf("read response: %v", err)
+	}
+	code := resp.StatusCode
+	_ = resp.Body.Close()
+	_ = cClient.Close()
+	<-done
+	return code
+}
 
 func legacyHostlessMock(name string, protoMajor, protoMinor int, host string) *models.Mock {
 	hdr := map[string]string{
@@ -52,31 +96,7 @@ func legacyHostlessMock(name string, protoMajor, protoMinor int, host string) *m
 
 func runMockOutgoingOnce(t *testing.T, logger *zap.Logger, mm *proxy.MockManager, opts models.OutgoingOptions, rawReq string) int {
 	t.Helper()
-	h := httpInt.New(logger)
-	cClient, cServer := net.Pipe()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	dst := &models.ConditionalDstCfg{Addr: "127.0.0.1:8080", Port: 8080}
-	done := make(chan error, 1)
-	go func() {
-		defer func() { _ = cServer.Close() }()
-		done <- h.MockOutgoing(ctx, cServer, dst, mm, opts)
-	}()
-	_ = cClient.SetDeadline(time.Now().Add(2 * time.Second))
-	if _, err := cClient.Write([]byte(rawReq)); err != nil {
-		t.Fatalf("write request: %v", err)
-	}
-	resp, err := nethttp.ReadResponse(bufio.NewReader(cClient), nil)
-	if err != nil {
-		_ = cClient.Close()
-		<-done
-		t.Fatalf("read response: %v", err)
-	}
-	code := resp.StatusCode
-	_ = resp.Body.Close()
-	_ = cClient.Close()
-	<-done
-	return code
+	return runMockOutgoingOnceCtx(t, context.Background(), logger, mm, opts, rawReq)
 }
 
 func TestLegacyHostlessHTTP11MigrationAndStrictNotice(t *testing.T) {
@@ -182,6 +202,100 @@ func TestLegacyHostlessHTTP11MigrationAndStrictNotice(t *testing.T) {
 		mm.SetFilteredMocks([]*models.Mock{mWithHost})
 		if got := runMockOutgoingOnce(t, zap.NewNop(), mm, models.OutgoingOptions{Learn: true, LearnPool: true}, rawLive); got != 502 {
 			t.Fatalf("learn pass across mismatched recorded hosts = %d; want 502", got)
+		}
+	})
+
+	t.Run("exact-view MockManager fast path still backfills LearnedHost when only Host differs", func(t *testing.T) {
+		logger := zap.NewNop()
+		diskMock := legacyHostlessMock("mock-exact-0", 1, 1, "")
+		runMock := legacyHostlessMock("mock-exact-0", 1, 1, "")
+		mm := proxy.NewMockManager(proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), logger)
+		mm.SetFilteredMocks([]*models.Mock{runMock})
+		mm.ServeExactTest("t1", []*models.Mock{runMock})
+
+		if code := runMockOutgoingOnce(t, logger, mm, models.OutgoingOptions{Learn: true, LearnPool: true}, rawLive); code != 200 {
+			t.Fatalf("exact-view learn migration status = %d; want 200", code)
+		}
+		var learnedHost string
+		for _, st := range mm.GetConsumedMocks() {
+			if st.Name == "mock-exact-0" {
+				learnedHost = st.LearnedHost
+			}
+		}
+		if learnedHost != "hasura.local:8080" {
+			t.Fatalf("exact-view fast path skipped Host backfill: LearnedHost = %q; want %q", learnedHost, "hasura.local:8080")
+		}
+		learn.MergeLearned(diskMock, models.MockState{Name: "mock-exact-0", LearnedHost: learnedHost}, nil)
+		mmStrict := proxy.NewMockManager(proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), logger)
+		migrated := *diskMock
+		mmStrict.SetFilteredMocks([]*models.Mock{&migrated})
+		mmStrict.ServeExactTest("t1", []*models.Mock{&migrated})
+		if got := runMockOutgoingOnce(t, logger, mmStrict, models.OutgoingOptions{}, rawLive); got != 200 {
+			t.Fatalf("exact-view strict replay after migration = %d; want 200", got)
+		}
+	})
+
+	t.Run("strict learnedMatchOf stays fail-closed for unmigrated hostless mock with learned noise", func(t *testing.T) {
+		logger := zap.NewNop()
+		m := legacyHostlessMock("mock-noise-0", 1, 1, "")
+		m.Spec.ReqBodyNoise = map[string][]string{"header.user-agent": nil}
+		mm := proxy.NewMockManager(proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), logger)
+		mm.SetFilteredMocks([]*models.Mock{m})
+		mm.ServeExactTest("t1", []*models.Mock{m})
+
+		// Strict replay (!Learn) enters learnedMatchOf -> learnedGroup/scopeOfEntries;
+		// destOf MUST stay fail-closed and reject hostless mocks.
+		if got := runMockOutgoingOnce(t, logger, mm, models.OutgoingOptions{}, rawLive); got != 502 {
+			t.Fatalf("strict replay via learnedMatchOf failed open on hostless mock: got %d; want 502", got)
+		}
+	})
+
+	t.Run("keyed container live call pairs during learn migration and backfills Host", func(t *testing.T) {
+		logger := zap.NewNop()
+		idx := testContainerIndex{
+			"172.18.0.5:9200": {ID: "es-1", Image: "elasticsearch:8.11", Port: 9200, Fingerprint: "abcdef123456"},
+		}
+		keyer := containerkey.NewKeyer(idx)
+		keyer.Name(logger, "conn-es", "172.18.0.5:9200")
+		keyedCtx := containerkey.WithConn(context.Background(), keyer, "conn-es")
+
+		rawContainerLive := "POST /v1/graphql HTTP/1.1\r\nHost: elasticsearch:9200\r\nAccept: application/json\r\nContent-Type: application/json\r\nUser-Agent: axios/1.7.2\r\nContent-Length: 28\r\n\r\n" + body
+		rawContainerOther := "POST /v1/graphql HTTP/1.1\r\nHost: other-svc:9200\r\nAccept: application/json\r\nContent-Type: application/json\r\nUser-Agent: axios/1.7.2\r\nContent-Length: 28\r\n\r\n" + body
+
+		diskMock := legacyHostlessMock("mock-es-0", 1, 1, "")
+		runMock := legacyHostlessMock("mock-es-0", 1, 1, "")
+		mm := proxy.NewMockManager(proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), logger)
+		mm.SetFilteredMocks([]*models.Mock{runMock})
+		mm.ServeExactTest("t1", []*models.Mock{runMock})
+
+		if got := runMockOutgoingOnceCtx(t, keyedCtx, logger, mm, models.OutgoingOptions{Learn: true, LearnPool: true}, rawContainerLive); got != 200 {
+			t.Fatalf("keyed container learn migration status = %d; want 200", got)
+		}
+		var learnedHost string
+		for _, st := range mm.GetConsumedMocks() {
+			if st.Name == "mock-es-0" {
+				learnedHost = st.LearnedHost
+			}
+		}
+		if learnedHost != "elasticsearch:9200" {
+			t.Fatalf("keyed container LearnedHost = %q; want %q", learnedHost, "elasticsearch:9200")
+		}
+		learn.MergeLearned(diskMock, models.MockState{Name: "mock-es-0", LearnedHost: learnedHost}, nil)
+
+		mmStrict := proxy.NewMockManager(proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), logger)
+		migrated := *diskMock
+		mmStrict.SetFilteredMocks([]*models.Mock{&migrated})
+		mmStrict.ServeExactTest("t1", []*models.Mock{&migrated})
+		if got := runMockOutgoingOnceCtx(t, keyedCtx, logger, mmStrict, models.OutgoingOptions{}, rawContainerLive); got != 200 {
+			t.Fatalf("keyed container strict replay after migration = %d; want 200", got)
+		}
+
+		mmOther := proxy.NewMockManager(proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), logger)
+		migrated2 := *diskMock
+		mmOther.SetFilteredMocks([]*models.Mock{&migrated2})
+		mmOther.ServeExactTest("t1", []*models.Mock{&migrated2})
+		if got := runMockOutgoingOnceCtx(t, keyedCtx, logger, mmOther, models.OutgoingOptions{}, rawContainerOther); got != 502 {
+			t.Fatalf("keyed container strict replay for foreign host = %d; want 502", got)
 		}
 	})
 }
