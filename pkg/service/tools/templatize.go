@@ -335,8 +335,8 @@ func (t *Tools) ProcessTestCasesV2(ctx context.Context, tcs []*models.TestCase, 
 
 // untiedInArray says why a use templatize would write at l, a place of a
 // later response's JSON body, could not be tied to its element when the set
-// is replayed ("" when it could be): inside an array under test.ignoreOrdering, with
-// --schema-match set, a noise entry over the place, or assertions that judge
+// is replayed ("" when it could be): inside an array under test.ignoreOrdering,
+// with a noise entry over the place or assertions that judge
 // the test case without reading the whole body
 // (httpMatcher.AssertionsUntieBody, the predicate keploy test refuses by),
 // any element holding the value would satisfy it, and keploy test refuses
