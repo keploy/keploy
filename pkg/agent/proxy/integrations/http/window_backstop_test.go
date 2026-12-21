@@ -541,48 +541,28 @@ func TestHTTPWindowBackstop_GiantCohortEdgeCases_ZeroResident_HasVar_ExactView_C
 			}
 		}
 
-		// Verify cross-chunk boundary (#2048) AND true tail saturation (#4199 -> #4199)!
-		if proven == "" {
-			key, _ := models.StatefulSequenceKey(makeHTTPWindowMock("cnt-00000", "GET", "http://api.internal/v1/counter", "", base))
-			unlimMM.AdvanceMockCursor(key, 2047, n)
-			winMM.AdvanceMockCursor(key, 2047, n)
-			_, u2048, _, _, _ := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/counter", getHdrs, nil, unlimMM, unlimMM, nil, true, true)
-			_, w2048, _, _, _ := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/counter", getHdrs, nil, winMM, winMM, nil, true, true)
-			if u2048 == nil || w2048 == nil || u2048.Name != "cnt-02048" || w2048.Name != "cnt-02048" {
-				t.Fatalf("giant cursor chunk-boundary #2048 mismatch: unlim=%v win=%v want=cnt-02048", u2048, w2048)
-			}
-			unlimMM.AdvanceMockCursor(key, 4198, n)
-			winMM.AdvanceMockCursor(key, 4198, n)
-			for _, want := range []string{"cnt-04199", "cnt-04199"} {
-				_, uLast, _, _, _ := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/counter", getHdrs, nil, unlimMM, unlimMM, nil, true, true)
-				_, wLast, _, _, _ := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/counter", getHdrs, nil, winMM, winMM, nil, true, true)
-				if uLast == nil || wLast == nil || uLast.Name != want || wLast.Name != want {
-					t.Fatalf("giant cursor tail saturation mismatch: unlim=%v win=%v want=%s", uLast, wLast, want)
-				}
-			}
-		} else {
-			// PROVEN=1 uses per-recording servedKey marks ("served\x00" + name).
-			for i := 6; i < 2048; i++ {
-				k := fmt.Sprintf("served\x00cnt-%05d", i)
-				unlimMM.AdvanceMockCursor(k, 0, 2)
-				winMM.AdvanceMockCursor(k, 0, 2)
-			}
-			_, u2048, _, _, _ := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/counter", getHdrs, nil, unlimMM, unlimMM, nil, true, true)
-			_, w2048, _, _, _ := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/counter", getHdrs, nil, winMM, winMM, nil, true, true)
-			if u2048 == nil || w2048 == nil || u2048.Name != "cnt-02048" || w2048.Name != "cnt-02048" {
-				t.Fatalf("giant cursor PROVEN=1 chunk-boundary #2048 mismatch: unlim=%v win=%v want=cnt-02048", u2048, w2048)
-			}
-			for i := 2049; i < 4199; i++ {
-				k := fmt.Sprintf("served\x00cnt-%05d", i)
-				unlimMM.AdvanceMockCursor(k, 0, 2)
-				winMM.AdvanceMockCursor(k, 0, 2)
-			}
-			for _, want := range []string{"cnt-04199", "cnt-04199"} {
-				_, uLast, _, _, _ := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/counter", getHdrs, nil, unlimMM, unlimMM, nil, true, true)
-				_, wLast, _, _, _ := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/counter", getHdrs, nil, winMM, winMM, nil, true, true)
-				if uLast == nil || wLast == nil || uLast.Name != want || wLast.Name != want {
-					t.Fatalf("giant cursor PROVEN=1 tail saturation mismatch: unlim=%v win=%v want=%s", uLast, wLast, want)
-				}
+		// Verify cross-chunk boundary (#2048) AND true tail saturation (#4199 -> #4199)
+		// using per-recording servedKey marks ("served\x00" + name).
+		for i := 6; i < 2048; i++ {
+			k := fmt.Sprintf("served\x00cnt-%05d", i)
+			unlimMM.AdvanceMockCursor(k, 0, 2)
+			winMM.AdvanceMockCursor(k, 0, 2)
+		}
+		_, u2048, _, _, _ := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/counter", getHdrs, nil, unlimMM, unlimMM, nil, true, true)
+		_, w2048, _, _, _ := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/counter", getHdrs, nil, winMM, winMM, nil, true, true)
+		if u2048 == nil || w2048 == nil || u2048.Name != "cnt-02048" || w2048.Name != "cnt-02048" {
+			t.Fatalf("giant cursor chunk-boundary #2048 mismatch: unlim=%v win=%v want=cnt-02048", u2048, w2048)
+		}
+		for i := 2049; i < 4199; i++ {
+			k := fmt.Sprintf("served\x00cnt-%05d", i)
+			unlimMM.AdvanceMockCursor(k, 0, 2)
+			winMM.AdvanceMockCursor(k, 0, 2)
+		}
+		for _, want := range []string{"cnt-04199", "cnt-04199"} {
+			_, uLast, _, _, _ := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/counter", getHdrs, nil, unlimMM, unlimMM, nil, true, true)
+			_, wLast, _, _, _ := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/counter", getHdrs, nil, winMM, winMM, nil, true, true)
+			if uLast == nil || wLast == nil || uLast.Name != want || wLast.Name != want {
+				t.Fatalf("giant cursor tail saturation mismatch: unlim=%v win=%v want=%s", uLast, wLast, want)
 			}
 		}
 	})
