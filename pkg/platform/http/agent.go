@@ -917,6 +917,7 @@ func sayNotRecorded(w io.Writer, c models.NotRecordedCall, more int) {
 func (a *AgentClient) readIncomingParts(ctx context.Context, res *http.Response, boundary string, tcChan chan<- *models.TestCase, ended *atomic.Bool, said *notRecordedSaid) (done bool) {
 	mr := multipart.NewReader(res.Body, boundary)
 	var pendingTestCase *models.TestCase
+	linkedFiles := make(map[[2]int]bool)
 
 	for {
 		part, err := mr.NextPart()
@@ -970,6 +971,7 @@ func (a *AgentClient) readIncomingParts(ctx context.Context, res *http.Response,
 			}
 			if tc.HasBinaryFile {
 				pendingTestCase = &tc
+				clear(linkedFiles)
 			} else {
 				select {
 				case <-ctx.Done():
@@ -993,6 +995,13 @@ func (a *AgentClient) readIncomingParts(ctx context.Context, res *http.Response,
 			// (models.FormFilePathLogText).
 			a.logger.Debug("Received binary file part", zap.String("file_name", models.FormFileNameLogText(fileName)), zap.String("sanitized_name", models.FormFileNameLogText(sanitizedFileName)))
 
+			formIdx, fileIdx, ok := findNextFileSlot(pendingTestCase, linkedFiles, fileName, sanitizedFileName)
+			if !ok {
+				a.logger.Debug("Skipping binary part without an available file slot", zap.String("file_name", models.FormFileNameLogText(fileName)))
+				continue
+			}
+			linkedFiles[[2]int{formIdx, fileIdx}] = true
+			pendingTestCase.HTTPReq.Form[formIdx].Paths[fileIdx] = ""
 			outFile, err := os.CreateTemp("", "keploy-multipart-*.bin")
 			if err != nil {
 				utils.LogError(a.logger, err, "failed to create temp file for stream")
@@ -1002,36 +1011,19 @@ func (a *AgentClient) readIncomingParts(ctx context.Context, res *http.Response,
 
 			_, copyErr := io.Copy(outFile, part)
 			closeErr := outFile.Close()
-			if copyErr != nil || closeErr != nil {
-				if copyErr != nil {
-					utils.LogError(a.logger, models.FormFilePathsInError(copyErr, savePath), "failed to write file stream to disk")
-				} else {
-					utils.LogError(a.logger, models.FormFilePathsInError(closeErr, savePath), "failed to close temp file for stream")
+			if err := errors.Join(copyErr, closeErr); err != nil {
+				message := "failed to write file stream to disk"
+				if copyErr == nil {
+					message = "failed to close temp file for stream"
 				}
-				_ = os.Remove(savePath)
+				utils.LogError(a.logger, models.FormFilePathsInError(err, savePath), message)
+				if err := os.Remove(savePath); err != nil {
+					utils.LogError(a.logger, models.FormFilePathsInError(err, savePath), "failed to remove partial stream file")
+				}
 				continue
 			}
+			pendingTestCase.HTTPReq.Form[formIdx].Paths[fileIdx] = savePath
 			a.logger.Debug("Successfully wrote binary file to temp storage", zap.String("path", models.FormFilePathLogText(savePath)))
-			// Link matching file path logic
-			updated := false
-			for i := range pendingTestCase.HTTPReq.Form {
-				form := &pendingTestCase.HTTPReq.Form[i]
-				for j, fname := range form.FileNames {
-					if (fname == fileName || fname == sanitizedFileName || filepath.Base(fname) == sanitizedFileName) && j < len(form.Paths) {
-						form.Paths[j] = savePath
-						updated = true
-					}
-				}
-			}
-			if !updated {
-				for i := range pendingTestCase.HTTPReq.Form {
-					form := &pendingTestCase.HTTPReq.Form[i]
-					if len(form.Paths) > 0 {
-						form.Paths[0] = savePath
-						break
-					}
-				}
-			}
 
 		} else if part.FormName() == "delimiter" {
 			if pendingTestCase == nil {
@@ -1046,6 +1038,25 @@ func (a *AgentClient) readIncomingParts(ctx context.Context, res *http.Response,
 		}
 	}
 	return false
+}
+
+func findNextFileSlot(tc *models.TestCase, linked map[[2]int]bool, fileName, sanitizedFileName string) (formIdx, fileIdx int, ok bool) {
+	for i, form := range tc.HTTPReq.Form {
+		for j, fname := range form.FileNames {
+			if (fname == fileName || fname == sanitizedFileName || filepath.Base(fname) == sanitizedFileName) &&
+				j < len(form.Paths) && form.Paths[j] != "" && !linked[[2]int{i, j}] {
+				return i, j, true
+			}
+		}
+	}
+	for i, form := range tc.HTTPReq.Form {
+		for j, path := range form.Paths {
+			if path != "" && !linked[[2]int{i, j}] {
+				return i, j, true
+			}
+		}
+	}
+	return 0, 0, false
 }
 
 // capturedByAgent marks the paths of tc's file parts, a test case this client

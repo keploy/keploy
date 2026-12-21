@@ -1553,6 +1553,8 @@ func (ts *TestYaml) TakeFormPartsLeftOut() (parts []models.FormPartLeftOut, more
 	return parts, more
 }
 
+const multipartDupDir = ".dup"
+
 func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName string) error {
 	// 1. Offload large request body (>1MB) to assets directory
 	if len(tc.HTTPReq.Body) > LargeBodyThreshold {
@@ -1603,6 +1605,9 @@ func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName st
 	if tc.HTTPReq.Form == nil {
 		return nil
 	}
+
+	usedDestinationPaths := make(map[string]bool)
+	nextCollisionIndex := make(map[string]int)
 
 	for i, form := range tc.HTTPReq.Form {
 		// 3a. Offload large form field values (>1MB) to assets (that are not actual files)
@@ -1677,7 +1682,26 @@ func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName st
 				if safeFileName == "." || safeFileName == string(filepath.Separator) || safeFileName == "" {
 					safeFileName = "asset_file"
 				}
-				destPath := filepath.Join(assetDir, safeFileName)
+				baseDestPath := filepath.Join(assetDir, safeFileName)
+				destPath := baseDestPath
+				if len(form.FileNames) > 1 || safeFileName == multipartDupDir {
+					destPath = filepath.Join(assetDir, multipartDupDir, strconv.Itoa(j), safeFileName)
+				}
+				if usedDestinationPaths[destPath] {
+					baseKey := baseDestPath
+					for {
+						index := nextCollisionIndex[baseKey]
+						nextCollisionIndex[baseKey] = index + 1
+						destPath = filepath.Join(assetDir, multipartDupDir, strconv.Itoa(index), safeFileName)
+						if !usedDestinationPaths[destPath] {
+							break
+						}
+					}
+				}
+				if err := yaml.MkdirAllInRecording(ts.TcsPath, filepath.Dir(destPath), 0o755); err != nil {
+					utils.LogError(ts.logger, err, "failed to create asset file directory", zap.String("path", filepath.Dir(destPath)))
+					return err
+				}
 				wroteFile := false
 
 				// Case 1: the file the capture left the part in (Captured),
@@ -1759,6 +1783,7 @@ func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName st
 				}
 
 				if wroteFile {
+					usedDestinationPaths[destPath] = true
 					// Store path relative to keploy directory so it stays portable
 					relPath, relErr := filepath.Rel(ts.TcsPath, destPath)
 					if relErr != nil {
