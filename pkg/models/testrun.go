@@ -1814,6 +1814,21 @@ type GrpcDecodeInfo struct {
 	ExpectedJSON string `json:"expected_json,omitempty" bson:"expected_json,omitempty" yaml:"expected_json,omitempty"`
 	ActualJSON   string `json:"actual_json,omitempty" bson:"actual_json,omitempty" yaml:"actual_json,omitempty"`
 	MessageIndex int    `json:"message_index,omitempty" bson:"message_index,omitempty" yaml:"message_index,omitempty"`
+	// Request names the schema the call's first message was decoded with:
+	// the recorded release's, as Expected, since the replay sends the
+	// recorded request. RequestJSON is that message with field names. Set
+	// whenever that schema reads it into at most 64 KiB, whether or not the
+	// response sides could be read, so a report shows the call as this run
+	// read it and never decodes it again later with whatever proto is
+	// uploaded then. Display only.
+	Request     string `json:"request,omitempty" bson:"request,omitempty" yaml:"request,omitempty"`
+	RequestJSON string `json:"request_json,omitempty" bson:"request_json,omitempty" yaml:"request_json,omitempty"`
+	// FieldNumbers names the test's noise keys written by field number
+	// (TestResult.Noise, "body.2.1"): each prefix's dotted path of names
+	// ("items.sku") mapped to its path of field numbers ("2.1"), read from
+	// the recorded side's schema alone, never from the messages, and bounded
+	// (protoschema.FieldNamesOf). How a report names such a key. Display only.
+	FieldNumbers map[string]string `json:"field_numbers,omitempty" bson:"field_numbers,omitempty" yaml:"field_numbers,omitempty"`
 	// ExpectedUnknownFields and ActualUnknownFields count the fields each
 	// side carries that its schema does not define (shown as "#<number>").
 	ExpectedUnknownFields int `json:"expected_unknown_fields,omitempty" bson:"expected_unknown_fields,omitempty" yaml:"expected_unknown_fields,omitempty"`
