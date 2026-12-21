@@ -126,6 +126,10 @@ func (t *Tools) addLastUpdatedToContext(ctx context.Context) context.Context {
 	})
 }
 
+type reportStreamer interface {
+	StreamReport(ctx context.Context, testRunID string, testSetID string, onTest func(*models.TestResult) error) (*models.TestReport, error)
+}
+
 func (t *Tools) NormalizeTestCases(ctx context.Context, testRun string, testSetID string, selectedTestCaseIDs []string, testCaseResults []models.TestResult) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -134,11 +138,32 @@ func (t *Tools) NormalizeTestCases(ctx context.Context, testRun string, testSetI
 	lastUpdated, hasLastUpdated := t.resolveLastUpdated(ctx)
 
 	if len(testCaseResults) == 0 {
-		testReport, err := t.reportDB.GetReport(ctx, testRun, testSetID)
-		if err != nil {
-			return fmt.Errorf("failed to get test report: %w", err)
+		if len(selectedTestCaseIDs) > 0 {
+			if sr, ok := t.reportDB.(reportStreamer); ok {
+				wanted := matcherUtils.ArrayToMap(selectedTestCaseIDs)
+				_, err := sr.StreamReport(ctx, testRun, testSetID, func(tc *models.TestResult) error {
+					if _, keep := wanted[tc.TestCaseID]; keep {
+						testCaseResults = append(testCaseResults, *tc)
+					}
+					return nil
+				})
+				if err != nil {
+					return fmt.Errorf("failed to get test report: %w", err)
+				}
+			} else {
+				testReport, err := t.reportDB.GetReport(ctx, testRun, testSetID)
+				if err != nil {
+					return fmt.Errorf("failed to get test report: %w", err)
+				}
+				testCaseResults = testReport.Tests
+			}
+		} else {
+			testReport, err := t.reportDB.GetReport(ctx, testRun, testSetID)
+			if err != nil {
+				return fmt.Errorf("failed to get test report: %w", err)
+			}
+			testCaseResults = testReport.Tests
 		}
-		testCaseResults = testReport.Tests
 	}
 
 	testCaseResultMap := make(map[string]models.TestResult)
@@ -174,6 +199,28 @@ func (t *Tools) NormalizeTestCases(ctx context.Context, testRun string, testSetI
 		}
 	}
 	tmplRun := templates.NewRun(t.logger, tmpl, secret)
+
+	// Pre-validate every eligible test case before writing any updates so a
+	// skipped or omitted response in a multi-case batch never leaves earlier
+	// test cases partially updated on disk.
+	for _, testCase := range selectedTestCases {
+		testCaseResult, ok := testCaseResultMap[testCase.Name]
+		if !ok {
+			continue
+		}
+		if testCaseResult.Status == models.TestStatusPassed || testCaseResult.Status == models.TestStatusObsolete {
+			continue
+		}
+		if wasRefused(testCaseResult) {
+			continue
+		}
+		if testCaseResult.FailureInfo.Risk == models.High && !t.config.Normalize.AllowHighRisk {
+			continue
+		}
+		if err := validateNormalizableResponse(testCase, testCaseResult, testSetID); err != nil {
+			return err
+		}
+	}
 
 	for _, testCase := range selectedTestCases {
 		testCaseResult, ok := testCaseResultMap[testCase.Name]
@@ -255,6 +302,25 @@ func (t *Tools) NormalizeTestCases(ctx context.Context, testRun string, testSetI
 		err = t.testDB.UpdateTestCase(ctx, testCase, testSetID, true)
 		if err != nil {
 			return fmt.Errorf("failed to update test case: %w", err)
+		}
+	}
+	return nil
+}
+
+// validateNormalizableResponse refuses overwriting a recorded test case when
+// the recorded case kept its response inline (or gRPC omitted messages) and
+// the test report did not retain the full response body inline. An HTTP test
+// already recorded with BodySkipped == true still normalizes its status,
+// headers, and body_size normally.
+func validateNormalizableResponse(tc *models.TestCase, r models.TestResult, testSetID string) error {
+	switch tc.Kind {
+	case models.HTTP:
+		if !tc.HTTPResp.BodySkipped && r.Res.BodySkipped {
+			return fmt.Errorf("cannot normalize test case %q in %q: recorded response kept its body inline, but replay skipped the response body (body_size=%d); re-record if the >1 MiB response is intended instead of overwriting the inline body", tc.Name, testSetID, r.Res.BodySize)
+		}
+	case models.GRPC_EXPORT:
+		if r.GrpcRes.BodySkipped || r.GrpcRes.OmittedMessages > 0 {
+			return fmt.Errorf("cannot normalize test case %q in %q: gRPC response body was not stored inline (body_skipped=%t, body_size=%d, omitted_messages=%d); re-record the test case instead of overwriting with an incomplete response", tc.Name, testSetID, r.GrpcRes.BodySkipped, r.GrpcRes.BodySize, r.GrpcRes.OmittedMessages)
 		}
 	}
 	return nil

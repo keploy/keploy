@@ -1,0 +1,2518 @@
+[
+  {
+    "id": "tokens/test-1/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-1/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-1/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-1/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-1/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-1/string-drift+name-pattern/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-1/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-1/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-1/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "token"
+    ],
+    "learned": [
+      "body.token"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "tokens/test-1/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-1/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-1/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "token"
+    ]
+  },
+  {
+    "id": "tokens/test-1/string-drift+name-pattern/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "token"
+    ],
+    "refused": "[{ UNRESOLVED}] []"
+  },
+  {
+    "id": "tokens/test-1/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "tokens/test-2/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-2/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-2/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-2/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-2/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-2/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-2/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-2/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "token"
+    ],
+    "learned": [
+      "body.token"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "tokens/test-2/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-2/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-2/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "token"
+    ]
+  },
+  {
+    "id": "tokens/test-2/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "tokens/test-3/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-3/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-3/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-3/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-3/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-3/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-3/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-3/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "token"
+    ],
+    "learned": [
+      "body.token"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "tokens/test-3/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-3/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-3/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "token"
+    ]
+  },
+  {
+    "id": "tokens/test-3/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "tokens/test-4/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-4/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-4/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-4/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-4/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-4/varint-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-4/wire-changed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-4/field-removed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-4/field-removed+pattern/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-4/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-4/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-4/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "message"
+    ],
+    "learned": [
+      "body.message"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "tokens/test-4/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-4/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-4/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "message"
+    ]
+  },
+  {
+    "id": "tokens/test-4/varint-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ]
+  },
+  {
+    "id": "tokens/test-4/wire-changed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "added": [
+      "#1"
+    ],
+    "removed": [
+      "ok"
+    ]
+  },
+  {
+    "id": "tokens/test-4/field-removed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "removed": [
+      "message"
+    ]
+  },
+  {
+    "id": "tokens/test-4/field-removed+pattern/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-4/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "tokens/test-5/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-5/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-5/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-5/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-5/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-5/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-5/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-5/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "token"
+    ],
+    "learned": [
+      "body.token"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "tokens/test-5/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-5/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-5/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "token"
+    ]
+  },
+  {
+    "id": "tokens/test-5/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "tokens/test-6/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-6/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-6/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-6/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-6/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-6/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-6/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-6/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "token"
+    ],
+    "learned": [
+      "body.token"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "tokens/test-6/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-6/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-6/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "token"
+    ]
+  },
+  {
+    "id": "tokens/test-6/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "tokens/test-7/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-7/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-7/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-7/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-7/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-7/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-7/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-7/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "token"
+    ],
+    "learned": [
+      "body.token"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "tokens/test-7/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-7/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-7/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "token"
+    ]
+  },
+  {
+    "id": "tokens/test-7/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "tokens/test-8/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-8/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-8/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-8/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-8/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-8/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-8/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-8/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "token"
+    ],
+    "learned": [
+      "body.token"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "tokens/test-8/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-8/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-8/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "token"
+    ]
+  },
+  {
+    "id": "tokens/test-8/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "tokens/test-9/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-9/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-9/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-9/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-9/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-9/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-9/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-9/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "token"
+    ],
+    "learned": [
+      "body.token"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "tokens/test-9/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-9/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-9/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "token"
+    ]
+  },
+  {
+    "id": "tokens/test-9/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "tokens/test-10/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-10/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-10/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-10/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-10/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-10/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-10/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-10/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "token"
+    ],
+    "learned": [
+      "body.token"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "tokens/test-10/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-10/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-10/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "token"
+    ]
+  },
+  {
+    "id": "tokens/test-10/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "tokens/test-11/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-11/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-11/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-11/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-11/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-11/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "tokens/test-11/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-11/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "token"
+    ],
+    "learned": [
+      "body.token"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "tokens/test-11/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-11/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "tokens/test-11/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "token"
+    ]
+  },
+  {
+    "id": "tokens/test-11/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "demo/test-1/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-1/varint-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-1/wire-changed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-1/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-1/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-1/varint-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ]
+  },
+  {
+    "id": "demo/test-1/wire-changed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "added": [
+      "#1"
+    ],
+    "removed": [
+      "ok"
+    ]
+  },
+  {
+    "id": "demo/test-1/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "demo/test-2/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-2/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-2/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-2/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-2/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-2/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-2/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-2/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "msg"
+    ],
+    "learned": [
+      "body.msg"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "demo/test-2/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-2/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-2/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "msg"
+    ]
+  },
+  {
+    "id": "demo/test-2/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "demo/test-3/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-3/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-3/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-3/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-3/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-3/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-3/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-3/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "echo"
+    ],
+    "learned": [
+      "body.echo"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "demo/test-3/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-3/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-3/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "echo"
+    ]
+  },
+  {
+    "id": "demo/test-3/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "demo/test-4/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-4/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-4/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-4/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "demo/test-5/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-5/varint-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-5/wire-changed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-5/field-removed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-5/field-removed+pattern/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-5/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-5/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-5/varint-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "a"
+    ],
+    "learned": [
+      "body.a"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "demo/test-5/wire-changed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "added": [
+      "#1"
+    ],
+    "removed": [
+      "a"
+    ]
+  },
+  {
+    "id": "demo/test-5/field-removed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "removed": [
+      "sum"
+    ]
+  },
+  {
+    "id": "demo/test-5/field-removed+pattern/schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-5/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "demo/test-7/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-7/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-7/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-7/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-7/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-7/varint-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-7/wire-changed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-7/field-removed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-7/field-removed+pattern/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-7/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "demo/test-7/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-7/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "id"
+    ],
+    "learned": [
+      "body.id"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "demo/test-7/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-7/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-7/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "id"
+    ]
+  },
+  {
+    "id": "demo/test-7/varint-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ]
+  },
+  {
+    "id": "demo/test-7/wire-changed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "added": [
+      "#3"
+    ],
+    "removed": [
+      "fixed"
+    ]
+  },
+  {
+    "id": "demo/test-7/field-removed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "removed": [
+      "fixed"
+    ]
+  },
+  {
+    "id": "demo/test-7/field-removed+pattern/schema",
+    "status": "passed"
+  },
+  {
+    "id": "demo/test-7/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "multiproto/test-1/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-1/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-1/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-1/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-1/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-1/varint-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-1/wire-changed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-1/field-removed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-1/field-removed+pattern/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-1/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-1/list-shorter/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-1/list-longer/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-1/list-reordered/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-1/list-reordered-order-kept/no-schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "refused": "the bodies were not decoded with a schema, so they have no field names (give the run --proto-dir, or upload the release's protos with keploy proto upload)"
+  },
+  {
+    "id": "multiproto/test-1/repeated-drift-order-kept/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-1/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-1/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "message"
+    ],
+    "learned": [
+      "body.message"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "multiproto/test-1/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-1/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-1/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "message"
+    ]
+  },
+  {
+    "id": "multiproto/test-1/varint-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "code"
+    ],
+    "learned": [
+      "body.code"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "multiproto/test-1/wire-changed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "added": [
+      "#2"
+    ],
+    "removed": [
+      "code"
+    ]
+  },
+  {
+    "id": "multiproto/test-1/field-removed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "removed": [
+      "timestamp"
+    ]
+  },
+  {
+    "id": "multiproto/test-1/field-removed+pattern/schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-1/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "multiproto/test-1/list-shorter/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "refused": "[{items ARRAY_LENGTH}] []"
+  },
+  {
+    "id": "multiproto/test-1/list-longer/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "refused": "[{items ARRAY_LENGTH}] []"
+  },
+  {
+    "id": "multiproto/test-1/list-reordered/schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-1/list-reordered-order-kept/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "learned": [
+      "body.items"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "multiproto/test-1/repeated-drift-order-kept/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "learned": [
+      "body.items"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "multiproto/test-2/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-2/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-2/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-2/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/varint-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/wire-changed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/field-removed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/field-removed+pattern/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-2/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/list-shorter/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/list-longer/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/list-reordered/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-2/list-reordered-order-kept/no-schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "refused": "the bodies were not decoded with a schema, so they have no field names (give the run --proto-dir, or upload the release's protos with keploy proto upload)"
+  },
+  {
+    "id": "multiproto/test-2/repeated-drift-order-kept/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-2/string-drift/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-2/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-2/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/varint-drift/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/wire-changed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/field-removed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/field-removed+pattern/schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-2/field-added/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/list-shorter/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/list-longer/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "multiproto/test-2/list-reordered/schema",
+    "status": "passed"
+  },
+  {
+    "id": "multiproto/test-2/list-reordered-order-kept/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "refused": "[] [users.metadata.referrer users.metadata.source]"
+  },
+  {
+    "id": "multiproto/test-2/repeated-drift-order-kept/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/live/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/varint-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/wire-changed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/field-removed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/field-removed+pattern/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/live/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "appointment.appointment_id"
+    ],
+    "learned": [
+      "body.appointment.appointment_id"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "message"
+    ],
+    "learned": [
+      "body.message"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "message"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/varint-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "status"
+    ],
+    "learned": [
+      "body.status"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/wire-changed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "added": [
+      "#2"
+    ],
+    "removed": [
+      "status"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/field-removed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "removed": [
+      "appointment.appointment_id",
+      "appointment.created_at"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/field-removed+pattern/schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-1/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/live/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/varint-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/wire-changed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/field-removed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/field-removed+pattern/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/live/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "appointment.appointment_id"
+    ],
+    "learned": [
+      "body.appointment.appointment_id"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "message"
+    ],
+    "learned": [
+      "body.message"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "message"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/varint-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "status"
+    ],
+    "learned": [
+      "body.status"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/wire-changed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "added": [
+      "#2"
+    ],
+    "removed": [
+      "status"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/field-removed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "removed": [
+      "appointment.appointment_id",
+      "appointment.created_at"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/field-removed+pattern/schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-2/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/same/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/live/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/string-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/string-drift+number-noise/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/string-drift+pattern-both/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/string-drift+pattern-recorded/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/varint-drift/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/wire-changed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/field-removed/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/field-removed+pattern/no-schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/field-added/no-schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/same/schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/live/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "appointment.appointment_id"
+    ],
+    "learned": [
+      "body.appointment.appointment_id"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/string-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "message"
+    ],
+    "learned": [
+      "body.message"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/string-drift+number-noise/schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/string-drift+pattern-both/schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/string-drift+pattern-recorded/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "message"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/varint-drift/schema",
+    "status": "failed",
+    "risk": "MEDIUM",
+    "category": [
+      "SCHEMA_UNCHANGED"
+    ],
+    "valueChanges": [
+      "status"
+    ],
+    "learned": [
+      "body.status"
+    ],
+    "passAfterLearn": true
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/wire-changed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "added": [
+      "#2"
+    ],
+    "removed": [
+      "status"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/field-removed/schema",
+    "status": "failed",
+    "risk": "HIGH",
+    "category": [
+      "SCHEMA_BROKEN"
+    ],
+    "removed": [
+      "appointment.appointment_id",
+      "appointment.created_at"
+    ]
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/field-removed+pattern/schema",
+    "status": "passed"
+  },
+  {
+    "id": "appointments/grpc-appointmentservice-3/field-added/schema",
+    "status": "failed",
+    "risk": "LOW",
+    "category": [
+      "SCHEMA_ADDED"
+    ],
+    "added": [
+      "#99"
+    ]
+  }
+]

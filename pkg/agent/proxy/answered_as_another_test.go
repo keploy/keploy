@@ -92,6 +92,29 @@ func TestACallAnsweredWithAnotherCallsRecordingIsReadAndNoMiss(t *testing.T) {
 			t.Fatalf("want one non-counting %q answer, got %+v (%v)", models.AnswerHeaderExcused, got, err)
 		}
 	})
+
+	// AnswerHeaderAbsentTolerated is an uncounted audit trail for the Pass-1
+	// guarded absent-header-key fallback tier: it counts against no test and
+	// dropping one for room never marks the read incomplete.
+	t.Run(models.AnswerHeaderAbsentTolerated, func(t *testing.T) {
+		ev := answered(models.AnswerHeaderAbsentTolerated)
+		if missCounts(asParserError(ev)) {
+			t.Errorf("missCounts says %q counts against its test", models.AnswerHeaderAbsentTolerated)
+		}
+		if !isByKindAnswer(asParserError(ev)) {
+			t.Errorf("a dropped %q answer would mark its read incomplete", models.AnswerHeaderAbsentTolerated)
+		}
+		p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 4)}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		p.setMockManager(mm)
+		p.BeginTestErrorCapture()
+		p.sendMockNotFoundError(ev)
+		got, err := p.GetMockErrors(context.Background())
+		if err != nil || len(got) != 1 || got[0].Answer != models.AnswerHeaderAbsentTolerated || got[0].CountsAgainstTest() {
+			t.Fatalf("want one non-counting %q answer, got %+v (%v)", models.AnswerHeaderAbsentTolerated, got, err)
+		}
+	})
 }
 
 // asParserError is err as the sink files it: the ParserError missCounts

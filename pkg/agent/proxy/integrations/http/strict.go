@@ -296,6 +296,11 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 			}
 		}
 	}
+	if n.absentNames != nil {
+		if exc := excusedAbsentHeaderNamesForStrict(ctx, picked, input.header, liveHost(input), n.header, n.headerPats, n.absentVerdictFor(picked), n.absentNameOK(), n.effectiveAbsentBucket(ctx)); len(exc) > 0 {
+			n.absentNames.RecordExcusedAbsentHeaderNames(picked, exc)
+		}
+	}
 	if commit != nil {
 		commit()
 	}

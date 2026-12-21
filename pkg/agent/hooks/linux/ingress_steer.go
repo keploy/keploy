@@ -95,23 +95,50 @@ type ownConnKey struct {
 }
 
 // OwnDialControl is the Control of the dialer the ingress reaches the
-// application with: while the hold is on, it names the socket (its cookie)
-// in ingress_own_socks before it connects, and k_ingress_own_connect writes
-// the connection's four-tuple to ingress_own as the kernel begins it, so the
+// application with: it names the socket (its cookie) in ingress_own_socks
+// before it connects, and the main object's k_sockops writes the
+// connection's four-tuple to ingress_own as the kernel begins it, so the
 // lookup leaves the connection to the application's socket instead of
-// steering it back to keploy. Nothing is bound first: the kernel picks the
-// source port as for any connect(), by the whole four-tuple, and reuses one
-// another connection left in TIME_WAIT where it allows that (the loopback,
-// net.ipv4.tcp_tw_reuse), as it does for every other client. k_ingress_release
-// takes both entries out as the socket goes. A no-op with the hold off. An
-// error fails the dial: a connection the lookup would steer back to keploy is
-// never made. OwnConnNoted checks the connection once it is made.
+// steering it back to keploy, and the getpeername hooks can name its caller
+// (NameCaller). Nothing is bound first: the kernel picks the source port as
+// for any connect(), by the whole four-tuple, and reuses one another
+// connection left in TIME_WAIT where it allows that (the loopback,
+// net.ipv4.tcp_tw_reuse), as it does for every other client. The main
+// object's k_app_conn_release takes the entries out as the socket goes.
+//
+// While the hold is on, an error fails the dial: a connection the lookup
+// would steer back to keploy is never made. OwnConnNoted checks the
+// connection once it is made. With the hold off (it is best effort, and
+// does not load on a kernel without BPF sockmaps), nothing steers, and the
+// main object alone names callers (ownConnMaps): the socket is named there,
+// best effort, and a failure only leaves its caller unnamed.
 func (h *Hooks) OwnDialControl(_, _ string, c syscall.RawConn) error {
+	if held, err := h.holdOwnDialControl(c); held {
+		return err
+	}
+	h.withMainOwnConnMaps(func(ownSocks, _ *ebpf.Map) {
+		_ = c.Control(func(fd uintptr) {
+			ck, err := unix.GetsockoptUint64(int(fd), unix.SOL_SOCKET, unix.SO_COOKIE)
+			if err != nil {
+				h.logger.Debug("could not read the cookie of keploy's connection to the application; its caller is not named", zap.Error(err))
+				return
+			}
+			if err := ownSocks.Update(ck, ownConnKey{}, ebpf.UpdateNoExist); err != nil {
+				h.logger.Debug("could not note keploy's own connection to the application (ingress_own_socks); its caller is not named", zap.Error(err))
+			}
+		})
+	})
+	return nil
+}
+
+// holdOwnDialControl is OwnDialControl while the hold is on (held): the
+// socket goes into the hold's ingress_own_socks, or the dial fails.
+func (h *Hooks) holdOwnDialControl(c syscall.RawConn) (held bool, _ error) {
 	h.ingressMu.RLock()
 	defer h.ingressMu.RUnlock()
 	hold := h.ingress
 	if hold == nil || hold.ownSocks == nil {
-		return nil
+		return false, nil
 	}
 	var nerr error
 	if err := c.Control(func(fd uintptr) {
@@ -124,48 +151,191 @@ func (h *Hooks) OwnDialControl(_, _ string, c syscall.RawConn) error {
 			nerr = fmt.Errorf("note keploy's own connection to the application (ingress_own_socks): %w", err)
 		}
 	}); err != nil {
-		return err
+		return true, err
 	}
-	return nerr
+	return true, nerr
+}
+
+// withMainOwnConnMaps runs f with the main object's ingress_own_socks and
+// ingress_callers, under objectsMutex, when its getpeername and connect hooks
+// are attached (callerHooks) and both maps are loaded, and reports whether f
+// ran. They are the maps the hold uses too (ingressShared): the main object
+// alone shows the app the callers named there, which the hold, when it is
+// up, only steers calls to keploy for.
+func (h *Hooks) withMainOwnConnMaps(f func(ownSocks, callers *ebpf.Map)) bool {
+	if !h.callerHooks.Load() {
+		return false
+	}
+	h.objectsMutex.RLock()
+	defer h.objectsMutex.RUnlock()
+	if h.objects.IngressOwnSocks == nil || h.objects.IngressCallers == nil {
+		return false
+	}
+	f(h.objects.IngressOwnSocks, h.objects.IngressCallers)
+	return true
+}
+
+// ingressCaller mirrors struct ingress_caller (keploy/ebpf
+// headers/k_ingress_own.h): the real caller of one of the agent's own
+// connections to the application.
+type ingressCaller struct {
+	Family uint32
+	Addr   [16]byte // network order; IPv4 in Addr[0:4]
+	Port   uint16   // host order
+	Pad    uint16
+}
+
+func ingressCallerOf(ap netip.AddrPort) ingressCaller {
+	c := ingressCaller{Port: ap.Port()}
+	if a := ap.Addr().Unmap(); a.Is4() {
+		c.Family = unix.AF_INET
+		b := a.As4()
+		copy(c.Addr[:4], b[:])
+	} else {
+		c.Family = unix.AF_INET6
+		c.Addr = a.As16()
+	}
+	return c
+}
+
+// NameCaller names caller as the real caller of the call the socket a dialer
+// with OwnDialControl is about to connect, on network (tcp4 or tcp6),
+// forwards to the application (ingress_callers, by the socket's cookie), and
+// reports whether it did. Called in the dialer's Control, before the
+// connect: the application's accept() and getpeername() then name caller,
+// not keploy's loopback address (the main object's getpeername hooks), as
+// they would without keploy. The main object's k_app_conn_release takes the
+// entry out with the socket. It names through the hold's maps while the hold
+// is on, else through the main object's (withMainOwnConnMaps), and there only
+// a socket OwnDialControl named, which alone the hooks show a caller for.
+// Best effort: a socket with no entry (the map full, the hooks not loaded, no
+// caller) is the application's as before, from keploy's address, so a
+// failure here never fails the dial; false then tells the caller that the
+// application was not shown caller.
+//
+// An IPv6 caller is not named on an IPv4 socket: the application's end of
+// that connection may be an IPv4 socket too, which cannot name it
+// (ingress_real_caller4 leaves keploy's address), so the application would
+// not be shown it.
+func (h *Hooks) NameCaller(c syscall.RawConn, network string, caller netip.AddrPort) bool {
+	if !caller.IsValid() {
+		return false
+	}
+	if network == "tcp4" && !caller.Addr().Unmap().Is4() {
+		return false
+	}
+	if named, held := h.holdNameCaller(c, caller); held {
+		return named
+	}
+	named := false
+	h.withMainOwnConnMaps(func(ownSocks, callers *ebpf.Map) {
+		named = h.nameCaller(c, ownSocks, callers, caller)
+	})
+	return named
+}
+
+// holdNameCaller is NameCaller while the hold is on (held), through its
+// ingress_callers.
+func (h *Hooks) holdNameCaller(c syscall.RawConn, caller netip.AddrPort) (named, held bool) {
+	h.ingressMu.RLock()
+	defer h.ingressMu.RUnlock()
+	hold := h.ingress
+	if hold == nil || hold.callers == nil {
+		return false, false
+	}
+	return h.nameCaller(c, nil, hold.callers, caller), true
+}
+
+// nameCaller writes caller to callers by the cookie of c's socket, which must
+// be in ownSocks when that is given, and reports whether it did.
+func (h *Hooks) nameCaller(c syscall.RawConn, ownSocks, callers *ebpf.Map, caller netip.AddrPort) bool {
+	named := false
+	_ = c.Control(func(fd uintptr) {
+		ck, err := unix.GetsockoptUint64(int(fd), unix.SOL_SOCKET, unix.SO_COOKIE)
+		if err != nil {
+			h.logger.Debug("could not read the cookie of keploy's connection to the application; the application sees keploy's address as the caller", zap.Error(err))
+			return
+		}
+		if ownSocks != nil {
+			var k ownConnKey
+			if err := ownSocks.Lookup(ck, &k); err != nil {
+				h.logger.Debug("keploy's connection to the application is not noted as its own (ingress_own_socks); the application sees keploy's address as the caller", zap.Error(err))
+				return
+			}
+		}
+		if err := callers.Update(ck, ingressCallerOf(caller), ebpf.UpdateAny); err != nil {
+			h.logger.Debug("could not name the real caller of keploy's connection to the application (ingress_callers); the application sees keploy's address as the caller",
+				zap.Stringer("caller", caller), zap.Error(err))
+			return
+		}
+		named = true
+	})
+	return named
+}
+
+// NamesCallers reports whether NameCaller names callers now: the hold is on,
+// with its ingress_callers, or the main object's hooks and maps that show
+// them are loaded (withMainOwnConnMaps).
+func (h *Hooks) NamesCallers() bool {
+	h.ingressMu.RLock()
+	held := h.ingress != nil && h.ingress.callers != nil
+	h.ingressMu.RUnlock()
+	return held || h.withMainOwnConnMaps(func(_, _ *ebpf.Map) {})
 }
 
 // OwnConnNoted reports, for a connection a dialer with OwnDialControl made,
-// whether k_ingress_own_connect noted its four-tuple before its SYN: an error
-// when it could not (the kernel could not allocate the entry), and then the
-// lookup may have steered the connection back to keploy's own park, so the
-// caller closes it and does not forward the call over it. Nil with the hold
-// off, or for a connection that is not a TCP one.
+// whether the main object's k_sockops noted its four-tuple before its SYN: an
+// error when it could not (the kernel could not allocate the entry), and
+// then the lookup may have steered the connection back to keploy's own park,
+// so the caller closes it and does not forward the call over it. Nil with
+// the hold off, when nothing steers: a call is then never failed for its
+// caller's name. Nil for a connection that is not a TCP one.
 func (h *Hooks) OwnConnNoted(conn net.Conn) error {
+	_, err := h.holdOwnConnNoted(conn)
+	return err
+}
+
+// holdOwnConnNoted is OwnConnNoted while the hold is on (held).
+func (h *Hooks) holdOwnConnNoted(conn net.Conn) (held bool, _ error) {
 	h.ingressMu.RLock()
 	defer h.ingressMu.RUnlock()
 	hold := h.ingress
 	if hold == nil || hold.ownSocks == nil {
-		return nil
+		return false, nil
 	}
-	tc, ok := conn.(*net.TCPConn)
-	if !ok {
-		return nil
-	}
-	rc, err := tc.SyscallConn()
-	if err != nil {
-		return err
-	}
-	var ck uint64
-	var cerr error
-	if err := rc.Control(func(fd uintptr) { ck, cerr = unix.GetsockoptUint64(int(fd), unix.SOL_SOCKET, unix.SO_COOKIE) }); err != nil {
-		return err
-	}
-	if cerr != nil {
-		return fmt.Errorf("read the cookie of keploy's connection to the application: %w", cerr)
+	ck, ok, err := connCookie(conn)
+	if err != nil || !ok {
+		return true, err
 	}
 	var k ownConnKey
 	if err := hold.ownSocks.Lookup(ck, &k); err != nil {
-		return fmt.Errorf("keploy's connection to the application from %s is not noted as its own (ingress_own_socks): %w", conn.LocalAddr(), err)
+		return true, fmt.Errorf("keploy's connection to the application from %s is not noted as its own (ingress_own_socks): %w", conn.LocalAddr(), err)
 	}
 	if k.Family == 0 {
-		return fmt.Errorf("the kernel could not note keploy's connection to the application from %s as its own (ingress_own), so it may have been steered back to keploy", conn.LocalAddr())
+		return true, fmt.Errorf("the kernel could not note keploy's connection to the application from %s as its own (ingress_own), so it may have been steered back to keploy", conn.LocalAddr())
 	}
-	return nil
+	return true, nil
+}
+
+// connCookie is the socket cookie of conn, a TCP connection (ok), or not ok
+// for any other.
+func connCookie(conn net.Conn) (ck uint64, ok bool, _ error) {
+	tc, isTCP := conn.(*net.TCPConn)
+	if !isTCP {
+		return 0, false, nil
+	}
+	rc, err := tc.SyscallConn()
+	if err != nil {
+		return 0, false, err
+	}
+	var cerr error
+	if err := rc.Control(func(fd uintptr) { ck, cerr = unix.GetsockoptUint64(int(fd), unix.SOL_SOCKET, unix.SO_COOKIE) }); err != nil {
+		return 0, false, err
+	}
+	if cerr != nil {
+		return 0, false, fmt.Errorf("read the cookie of keploy's connection to the application: %w", cerr)
+	}
+	return ck, true, nil
 }
 
 // SteeredDialTarget is the address the ingress forwards a call steered to it

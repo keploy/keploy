@@ -1103,6 +1103,40 @@ type AbsentAgentHeadersSetter interface {
 	SetOpenTestAbsentAgentHeaders(propagated, hopMinted map[string]string, mintedKeys []string)
 }
 
+// AbsentHeaderNamesSetter is the optional extension implemented by proxies
+// whose mock manager atomically installs the open test ID and per-test
+// ExcusedAbsentHeaderNames alongside the Rule 1 absent agent-header sets.
+// Kept separate from AbsentAgentHeadersSetter so existing enterprise proxies
+// keep compiling without immediate changes.
+type AbsentHeaderNamesSetter interface {
+	SetOpenTestAbsentHeaderNames(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string)
+}
+
+// AbsentHeaderKeysToleratorSetter is the optional extension implemented by
+// proxies whose mock manager atomically installs the open test's absent-header
+// rules together with TolerateAbsentHeaderKeys (the Pass-1 guarded absent-key
+// fallback tier). Kept separate from AbsentHeaderNamesSetter so existing
+// proxies keep compiling without immediate changes.
+type AbsentHeaderKeysToleratorSetter interface {
+	SetOpenTestAbsentHeaderRules(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool)
+}
+
+// ExplicitWorkerStartupSetter is the optional extension implemented by proxies
+// whose mock manager records the mock names explicitly listed in
+// Mapping.Worker and Mapping.Startup on staging so the Pass-1 guarded
+// absent-header fallback tier can admit them while excluding unnamed
+// lifetime-less session mocks.
+type ExplicitWorkerStartupSetter interface {
+	SetExplicitWorkerStartupMocks(names []string)
+}
+
+// ExcusedAbsentHeaderNamesReader is the optional extension implemented by
+// proxies whose mock manager records per-test-ID absent-header-name excusals
+// (from the per-test list or the requestheader bucket) at excusal time.
+type ExcusedAbsentHeaderNamesReader interface {
+	DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader
+}
+
 // ClientTestsReader is the optional extension implemented by proxies whose
 // learn step reads keploy mock's tests as a test harness's client tests
 // (learn.Tracker.SetClientTests): ClientTests reports whether it does, which
@@ -1195,6 +1229,16 @@ type ExactWorkerServer interface {
 // test's own recordings of it, which the rest never answers.
 type ExactWorkerSkippedServer interface {
 	ServeExactWorkerSkipped(names, skipped []string) error
+}
+
+// ExactWorkerReusableServer is implemented by a proxy that serves, under exact
+// serving, a worker scope part of which is read-only two-pass curated
+// background mocks (models.CuratedBackgroundRule): ServeExactWorkerReusable is
+// ServeExactWorker, with reusable those names of names that may answer any
+// number of test windows in the staging without being spent on the first
+// window's consume.
+type ExactWorkerReusableServer interface {
+	ServeExactWorkerReusable(names, reusable []string) error
 }
 
 // ExactBackgroundServer is implemented by a proxy that serves a test set's

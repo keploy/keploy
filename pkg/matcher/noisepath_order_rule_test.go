@@ -1,43 +1,49 @@
 package matcher
 
 import (
-	"fmt"
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // The golden for the response walker: a reorder in which every element also
-// drifts one leaf. With order compared (ignoreOrdering false) the positional
-// walk sees `id` and `expires_in` drift at every index, derives both as noise,
-// and the matcher then accepts the response: the reorder goes green. Under the
-// switch the order rule refuses the array instead.
+// drifts one leaf. A positional walk sees `id` and `expires_in` drift at every
+// index, derives both as noise, and the matcher then accepts the response:
+// the reorder goes green. Wherever order is compared (ignoreOrdering false,
+// or the switch) the order rule refuses the array instead, and the elements,
+// paired by what they hold (by id), give up only their true drift,
+// expires_in: the case stays failed on the order.
 func TestBodyNoiseFromJSONDiff_OrderRuleRefusesReorderPlusDrift(t *testing.T) {
 	const (
 		exp = `{"tokens":[{"id":"a","expires_in":100},{"id":"b","expires_in":200}]}`
 		act = `{"tokens":[{"id":"b","expires_in":261},{"id":"a","expires_in":161}]}`
 	)
-
-	t.Run("switch off: today's positional walk learns the reorder as noise", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		paths, skipped := BodyNoiseFromJSONDiff(exp, act, nil, false)
-		if len(skipped) != 0 || len(paths) == 0 {
-			t.Fatalf("paths=%v skipped=%+v: the control must reproduce the false pass the rule closes", paths, skipped)
-		}
-		if !bodyMatches(t, exp, act, noiseFor(paths)) {
-			t.Fatalf("control: the derived noise %v does not green the reordered response; this test no longer shows the hole", paths)
-		}
-	})
-
-	for _, ignoreOrdering := range []bool{false, true} {
-		t.Run(fmt.Sprintf("switch on refuses it, ignoreOrdering=%v", ignoreOrdering), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
-			paths, skipped := BodyNoiseFromJSONDiff(exp, act, nil, ignoreOrdering)
-			if len(paths) != 0 {
-				t.Fatalf("ignoreOrdering=%v: derived %v from a reordered array; noise on its fields only hides the reorder", ignoreOrdering, paths)
+	for _, c := range []struct {
+		name           string
+		switchOn       bool
+		ignoreOrdering bool
+	}{
+		// Before keploy/enterprise#4091 this was the positional walk that
+		// learned the reorder as noise.
+		{"switch off, ignoreOrdering=false", false, false},
+		{"switch on, ignoreOrdering=false", true, false},
+		{"switch on, ignoreOrdering=true", true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.switchOn {
+				t.Setenv(provenswitch.Env, "1")
+			} else {
+				t.Setenv(provenswitch.Env, "")
+			}
+			paths, skipped := BodyNoiseFromJSONDiff(exp, act, nil, c.ignoreOrdering)
+			if len(paths) != 1 || paths[0] != "tokens.expires_in" {
+				t.Fatalf("paths = %v, want [tokens.expires_in]: the drift of the paired elements, never their ids", paths)
 			}
 			if len(skipped) != 1 || skipped[0].Reason != NoiseSkipUnstableOrder || skipped[0].Path != "tokens" {
-				t.Fatalf("ignoreOrdering=%v: skipped = %+v, want one UNSTABLE_ORDER at tokens", ignoreOrdering, skipped)
+				t.Fatalf("skipped = %+v, want one UNSTABLE_ORDER at tokens", skipped)
+			}
+			if bodyMatches(t, exp, act, noiseFor(paths)) {
+				t.Fatalf("the learned noise %v greens the reordered response", paths)
 			}
 		})
 	}

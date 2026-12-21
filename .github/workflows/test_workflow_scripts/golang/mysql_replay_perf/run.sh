@@ -334,6 +334,7 @@ mkdir -p "$PERF_OUT_DIR"
 
 section "Building sample application image"
 docker_build_retry docker compose build
+docker_compose_pull_retry --ignore-buildable
 
 section "Cleaning previous artifacts"
 # sudo for keploy/: a prior privileged run leaves it root-owned. Harmless on

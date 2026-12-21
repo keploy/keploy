@@ -64,9 +64,11 @@ import (
 //     take one); the supervisor leaves out the rest of the connection.
 //   - An upgrade the relay fails at the recording's stop, or never
 //     answers because it ended (it closes Acks), ends the capture at the
-//     SSLRequest: RecordV2 returns nil and nothing is said or counted.
-//     Past the SSLRequest the capture holds TLS records only, which no
-//     recorder reads, so nothing captured is lost.
+//     SSLRequest: RecordV2 returns nil and says nothing. Past the
+//     SSLRequest the capture holds TLS records only, which no recorder
+//     reads. An upgrade the relay never answered is charged by the proxy
+//     (relay.SettleUnhandledDirectives) if the client's bytes went
+//     through raw after the SSLRequest.
 //
 // Each command starts where Session.NextRequest finds it, and RecordV2 ends
 // with Session.EndExchanges, however it ends: server bytes captured before the
@@ -1531,7 +1533,9 @@ func releaseClientHoldV2(ctx context.Context, logger *zap.Logger, sess *supervis
 // the connection carries next is recorded, because the relay has ended
 // (it ends both streams, then closes Acks: relay.Run) or because the
 // recording has stopped (Session.RecordingStopping) when the relay fails
-// it.
+// it. An upgrade the relay ended without answering is the proxy's to
+// charge, if the client's bytes went through raw after the request
+// (relay.SettleUnhandledDirectives).
 //
 // The recording's stop does not end the wait for the relay, only the
 // parser's end does (untilParserEnds), as for releaseClientHoldV2.

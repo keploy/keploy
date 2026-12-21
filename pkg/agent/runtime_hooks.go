@@ -31,7 +31,28 @@ var SkipProxyListener bool
 // populated but before it is written to the eBPF map. Downstream
 // builds can use this to set the extensible Flags slot on AgentInfo,
 // which the BPF cgroup hooks consume to branch their behavior.
+//
+// Registered callbacks MUST be side-effect-free and idempotent: IsObserveOnly
+// probes the callback against a zero-valued AgentInfo multiple times during
+// agent startup and health checks (e.g. Hooks.Load, Proxy.StartProxy, and
+// Agent.BoundProxyPorts).
 var AgentInfoCustomizer func(info *structs.AgentInfo)
+
+// IsObserveOnly reports whether AgentInfoCustomizer sets structs.FlagObserveOnly.
+// In observe-only (proxyless) mode the agent observes traffic via a separate
+// transport without redirecting TCP, bind, or DNS traffic through the proxy:
+// BPF hooks honour FlagObserveOnly, DNS redirect cgroup hooks are not attached
+// (with AgentInfo.DNSPort forced to -1), and Proxy.StartProxy skips binding
+// local DNS listeners and logging DNS takeover.
+func IsObserveOnly() bool {
+	fn := AgentInfoCustomizer
+	if fn == nil {
+		return false
+	}
+	var probe structs.AgentInfo
+	fn(&probe)
+	return probe.Flags&structs.FlagObserveOnly != 0
+}
 
 // InterceptPostgresSSLRequest controls whether the proxy itself
 // responds to the Postgres SSLRequest preamble (by replying 'S' and

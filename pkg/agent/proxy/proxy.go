@@ -1355,7 +1355,10 @@ func (p *Proxy) shouldNoCATLS(mode models.Mode, info NoCATLSPassthroughInfo) (sp
 
 // SetNoCATLSPassthroughHook registers an optional callback invoked whenever
 // no-CA record mode passes a TLS ClientHello or in-band DB TLS upgrade raw to
-// its real upstream. Passing nil clears the hook.
+// its real upstream. Passing nil clears the hook. It must not block: for a DB
+// upgrade it runs on the relay's goroutines (the client forwarder, as the
+// first raw bytes are read and before they are written on to the server, or
+// the directive processor), or after the relay ends.
 func (p *Proxy) SetNoCATLSPassthroughHook(fn func(NoCATLSPassthroughInfo)) {
 	if fn == nil {
 		p.noCATLSPassthrough.Store(nil)
@@ -2691,10 +2694,13 @@ func logSetupCAFailure(logger *zap.Logger, err error) {
 func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 	p.bindContainerKeys(ctx)
 
-	// Skip the TCP listener if configured. DNS + parsers + session still run.
+	// Skip the TCP listener if configured. In observe-only mode
+	// (FlagObserveOnly), DNS listeners are also skipped so DNS passes through
+	// directly to the upstream resolver.
 	if agent.SkipProxyListener {
 		p.skipListener = true
 	}
+	skipDNS := agent.IsObserveOnly()
 
 	//first initialize the integrations
 	err := p.InitIntegrations(ctx)
@@ -2786,6 +2792,15 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 	// Create a channel to signal readiness of each server
 	readyChan := make(chan error, 1)
 
+	// Set DNS/proxy override addresses before launching p.start so p.start's
+	// proxyBindTargets() sees the final p.IP4/p.IP6 without a data race.
+	if len(opts.DNSIPv4Addr) != 0 {
+		p.IP4 = opts.DNSIPv4Addr
+	}
+	if len(opts.DNSIPv6Addr) != 0 {
+		p.IP6 = opts.DNSIPv6Addr
+	}
+
 	// start the proxy server. p.start is the sole writer of readyChan:
 	// it sends the startup error (or nil on success) exactly once on
 	// every code path — skipListener, listen failure, and successful
@@ -2803,29 +2818,22 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 		return nil
 	})
 
-	//change the ip4 and ip6 if provided in the opts in case of docker environment
-	if len(opts.DNSIPv4Addr) != 0 {
-		p.IP4 = opts.DNSIPv4Addr
+	if !skipDNS {
+		// Capture the ORIGINAL cluster resolver list from /etc/resolv.conf
+		// BEFORE binding our own listener on p.DNSPort. This MUST happen
+		// here (not lazily on first query) because in Kubernetes sidecar
+		// deployments the injector rewrites the app container's resolv.conf
+		// nameserver entry to 127.0.0.1 and redirects DNS traffic to the
+		// agent's port 26789 via iptables/eBPF (resolv.conf itself has no
+		// port syntax — standard `nameserver` lines are IP-only). If we
+		// ever pick that loopback entry up as our "upstream" we forward
+		// queries back to ourselves. The sidecar's own /etc/resolv.conf
+		// still points at CoreDNS at this point, so the snapshot we take
+		// here is the correct set of real upstream resolvers. Errors are
+		// non-fatal: on failure the forwarder simply falls back to the
+		// legacy default response.
+		p.captureDNSUpstream()
 	}
-
-	if len(opts.DNSIPv6Addr) != 0 {
-		p.IP6 = opts.DNSIPv6Addr
-	}
-
-	// Capture the ORIGINAL cluster resolver list from /etc/resolv.conf
-	// BEFORE binding our own listener on p.DNSPort. This MUST happen
-	// here (not lazily on first query) because in Kubernetes sidecar
-	// deployments the injector rewrites the app container's resolv.conf
-	// nameserver entry to 127.0.0.1 and redirects DNS traffic to the
-	// agent's port 26789 via iptables/eBPF (resolv.conf itself has no
-	// port syntax — standard `nameserver` lines are IP-only). If we
-	// ever pick that loopback entry up as our "upstream" we forward
-	// queries back to ourselves. The sidecar's own /etc/resolv.conf
-	// still points at CoreDNS at this point, so the snapshot we take
-	// here is the correct set of real upstream resolvers. Errors are
-	// non-fatal: on failure the forwarder simply falls back to the
-	// legacy default response.
-	p.captureDNSUpstream()
 	p.logAgentEgressKnobs()
 
 	// Wait for the proxy server to be ready or fail
@@ -2833,11 +2841,13 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 		return err
 	}
 
-	// Serve DNS over TCP and UDP, and wait for both to be bound.
-	if err := p.startDNSServers(ctx, g); err != nil {
-		return err
+	if !skipDNS {
+		// Serve DNS over TCP and UDP, and wait for both to be bound.
+		if err := p.startDNSServers(ctx, g); err != nil {
+			return err
+		}
+		utils.BootStep("the DNS servers listen")
 	}
-	utils.BootStep("the DNS servers listen")
 
 	if p.auxiliaryHook != nil {
 		if err := p.runAuxStart(ctx); err != nil {
@@ -2870,10 +2880,16 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 		}
 	}
 
-	p.logger.Info("Keploy has taken control of the DNS resolution mechanism, your application may misbehave if you have provided wrong domain name in your application code.")
+	if !skipDNS {
+		p.logger.Info("Keploy has taken control of the DNS resolution mechanism, your application may misbehave if you have provided wrong domain name in your application code.")
+	}
 
 	if p.skipListener {
-		p.logger.Info("Proxy TCP listener intentionally not bound (SkipProxyListener is set); DNS and session services are live but no port is accepting connections")
+		if skipDNS {
+			p.logger.Info("Proxy TCP listener and DNS servers intentionally not bound (observe-only mode); session services are live and DNS passes through untouched")
+		} else {
+			p.logger.Info("Proxy TCP listener intentionally not bound (SkipProxyListener is set); DNS and session services are live but no port is accepting connections")
+		}
 	} else {
 		p.logger.Info(fmt.Sprintf("Proxy started at port:%v", p.Port))
 	}
@@ -3024,21 +3040,30 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 	endListen := beginBootWork("the proxy listener's start")
 	defer endListen() // a panic's path: its thread let go, the stage over
 
-	// It will listen on all the interfaces: on the pre-bound listener when
-	// the agent bound and held it before constructing its hooks (macOS,
-	// Windows), marked for the hooks' count as listen marks its own
-	// (adoptListener), or else on p.Port — moving to a free port where taken
-	// and SetPortMover is installed.
+	// Listen only on the exact concrete redirect targets declared by the hooks
+	// (never wildcard 0.0.0.0 or [::]): either adopt the pre-bound listener
+	// held before hook construction (macOS, Windows) after verifying its bound
+	// targets match the hooks' declared redirect targets, or bind now via
+	// listenTargets (moving to a free port where taken and SetPortMover is
+	// installed).
 	var listener net.Listener
+	targets := p.proxyBindTargets()
 	if pb := PreBoundSocketsFromContext(ctx); pb != nil {
 		if ln := pb.TakeProxyListener(); ln != nil {
+			if err := verifyTargetsCovered("proxy", targets.Proxy, targets.OptionalV6, pb.ProxyTargets); err != nil {
+				_ = ln.Close()
+				p.detachThenRemoveCA(ctx)
+				endListen()
+				readyChan <- err
+				return err
+			}
 			p.Port = pb.ProxyPort
 			listener = p.adoptListener(ln)
 		}
 	}
 	if listener == nil {
 		err := p.bindOrMove("proxy", &p.Port, func(port uint32) error {
-			ln, err := p.listen(ctx, fmt.Sprintf(":%v", port))
+			ln, err := p.listenTargets(ctx, targets.Proxy, uint16(port), targets.OptionalV6)
 			listener = ln
 			return err
 		}, func() { _ = listener.Close() })
@@ -6376,6 +6401,16 @@ func (p *Proxy) ServeExactWorkerSkipped(names, skipped []string) error {
 	return nil
 }
 
+// ServeExactWorkerReusable implements agent.ExactWorkerReusableServer (exact.go).
+func (p *Proxy) ServeExactWorkerReusable(names, reusable []string) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.ServeExactWorkerReusable(names, reusable)
+	return nil
+}
+
 // StageExactBackground implements agent.ExactBackgroundServer
 // (exact_background.go).
 func (p *Proxy) StageExactBackground(rules string) error {
@@ -7070,7 +7105,10 @@ func isByKindAnswer(err error) bool {
 // uncountedAnswer reports whether answer is one no verdict of keploy test
 // reads (isByKindAnswer).
 func uncountedAnswer(answer string) bool {
-	return answer == models.AnswerByKind || answer == models.AnswerHeaderExcused || models.AnsweredAsAnother(answer)
+	return answer == models.AnswerByKind ||
+		answer == models.AnswerHeaderExcused ||
+		answer == models.AnswerHeaderAbsentTolerated ||
+		models.AnsweredAsAnother(answer)
 }
 
 // noteAnswerDropped says that the report of a background write answered by
@@ -7092,7 +7130,7 @@ func (p *Proxy) noteAnswerDropped(err error) {
 				zap.Int("kept", maxPendingMockErrors))
 			return
 		}
-		if r := pe.MismatchReport; r.Answer == models.AnswerHeaderExcused {
+		if r := pe.MismatchReport; r.Answer == models.AnswerHeaderExcused || r.Answer == models.AnswerHeaderAbsentTolerated {
 			p.logger.Warn("a header-excused answer audit entry was not kept for its test's report: its window already holds as many answers as it keeps; no test verdict reads it",
 				zap.String("answer", r.Answer), zap.String("recorded", r.ClosestMock), zap.Int64("dropped", n),
 				zap.Int("kept", maxPendingMockErrors))
@@ -7298,6 +7336,8 @@ func (p *Proxy) ContinueTestErrorCaptureCtx(ctx context.Context) {
 var _ agent.ActiveWindowCloser = (*Proxy)(nil)
 var _ agent.AbsentPropagatedHeadersSetter = (*Proxy)(nil)
 var _ agent.AbsentAgentHeadersSetter = (*Proxy)(nil)
+var _ agent.AbsentHeaderNamesSetter = (*Proxy)(nil)
+var _ agent.ExcusedAbsentHeaderNamesReader = (*Proxy)(nil)
 
 // SetOpenTestAbsentPropagated installs or clears the open test's absent
 // propagated header map on the proxy's mock manager.
@@ -7314,6 +7354,39 @@ func (p *Proxy) SetOpenTestAbsentAgentHeaders(propagated, hopMinted map[string]s
 	if m := p.getMockManager(); m != nil {
 		m.SetOpenTestAbsentAgentHeaders(propagated, hopMinted, mintedKeys)
 	}
+}
+
+// SetOpenTestAbsentHeaderNames atomically installs or clears the open test ID,
+// Rule 1 absent agent-header sets, and per-test ExcusedAbsentHeaderNames on
+// the proxy's mock manager.
+func (p *Proxy) SetOpenTestAbsentHeaderNames(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string) {
+	if m := p.getMockManager(); m != nil {
+		m.SetOpenTestAbsentHeaderNames(testID, propagated, hopMinted, mintedKeys, excusedNames)
+	}
+}
+
+// SetOpenTestAbsentHeaderRules atomically installs or clears the open test ID,
+// Rule 1 absent agent-header sets, per-test ExcusedAbsentHeaderNames, and
+// TolerateAbsentHeaderKeys on the proxy's mock manager.
+func (p *Proxy) SetOpenTestAbsentHeaderRules(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool) {
+	if m := p.getMockManager(); m != nil {
+		m.SetOpenTestAbsentHeaderRules(testID, propagated, hopMinted, mintedKeys, excusedNames, tolerateAbsentKeys)
+	}
+}
+
+// SetExplicitWorkerStartupMocks records the mock names explicitly listed in
+// Mapping.Worker and Mapping.Startup on the proxy's mock manager.
+func (p *Proxy) SetExplicitWorkerStartupMocks(names []string) {
+	_ = p.stageOn("explicitWorkerStartup", func(m *MockManager) { m.SetExplicitWorkerStartupMocks(names) })
+}
+
+// DrainExcusedAbsentHeaderNames returns and clears the absent-header-name
+// excusals recorded for testID on the proxy's mock manager.
+func (p *Proxy) DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader {
+	if m := p.getMockManager(); m != nil {
+		return m.DrainExcusedAbsentHeaderNames(testID)
+	}
+	return nil
 }
 
 // CloseActiveTestWindow closes the currently active per-test mock window on the

@@ -52,8 +52,18 @@ type ClientMockStorage struct {
 	// unfilteredDisk (non-nil on the streaming path under strict residency or
 	// when UnfilteredCount exceeds unfilteredResidentLimit) holds the unfiltered
 	// (config/session/connection) pool in a DiskMocks store with bounded
-	// resident memory and lazy HTTP response spilling.
+	// resident memory and lazy HTTP/Mongo response spilling.
 	unfilteredDisk *proxyPkg.DiskMocks
+	// decodedUnf caches a single decoded immutable snapshot of unfilteredDisk
+	// for retain-off stagings (BaseTime, mode switches) when keptGen is
+	// unchanged and neither replaced nor promotedToSession is non-empty.
+	// Callers MUST pass unfOwned=false to FilterConfigMocks*NoDeepCopy so
+	// per-test IsFiltered/consume/hydrate writes land on fresh ShallowCopies
+	// and never mutate the cached snapshot.
+	decodedUnfMu    sync.Mutex
+	decodedUnfGen   uint64
+	decodedUnf      []*models.Mock
+	decodedUnfLoads atomic.Int64
 	// id uniquely identifies this published storage generation; keptGen bumps
 	// whenever loadKeptLearning updates stored mocks or disk onLoad hooks.
 	id      uint64
@@ -172,9 +182,24 @@ type Agent struct {
 	// subsequent reconnect's HandleIncoming of test cases).
 	//
 	// Guarded by drainMu so SetGracefulShutdown and StartIncomingProxy
-	// can't race on the cancel.
+	// can't race on the cancel. drainDone closes when the active drainer
+	// goroutine exits so StartIncomingProxy can join it before taking over
+	// tcChan and any handoff-buffered test cases.
 	drainCancel context.CancelFunc
+	drainDone   chan struct{}
 	drainMu     sync.Mutex
+
+	// handoffMu guards the bounded recording-handoff buffer populated by the
+	// handoff drainer between an outgoing owner's /agent/graceful-shutdown
+	// (Keploy-Record-Handoff: true) and the successor owner's /agent/incoming
+	// attach. Never acquire drainMu or incomingMu while holding handoffMu.
+	handoffMu       sync.Mutex
+	handoffBuf      []*models.TestCase
+	handoffBytes    int64
+	handoffDropped  uint64
+	handoffMaxCount int
+	handoffMaxBytes int64
+	handoffTTL      time.Duration
 
 	// streamCtx is the request ctx of the latest /agent/incoming stream
 	// passed into StartIncomingProxy. The drainer in SetGracefulShutdown
@@ -534,18 +559,14 @@ func (a *Agent) StartIncomingProxy(ctx context.Context, opts models.IncomingOpti
 	a.tcChan = tc
 	a.incomingMu.Unlock()
 
-	// Cancel any drainer left over from a previous session — without
-	// this, a recorder reconnecting after /agent/graceful-shutdown
-	// would find the previous session's drainer still consuming
-	// tcChan and the new HandleIncoming for-loop would race for /
-	// lose test cases. Cancelling here gives the new session
-	// uncontested ownership of the channel until its own
-	// /agent/graceful-shutdown (which will spawn a fresh drainer).
+	// Cancel any drainer left over from a previous session and wait for it to
+	// exit before returning tc — without this, a recorder reconnecting after
+	// /agent/graceful-shutdown would race with the previous session's drainer
+	// on tcChan or handoffBuf. Joining here gives the new session uncontested
+	// ownership of both the handoff backlog and tcChan until its own
+	// /agent/graceful-shutdown.
 	a.drainMu.Lock()
-	if a.drainCancel != nil {
-		a.drainCancel()
-		a.drainCancel = nil
-	}
+	a.stopDrainerLocked()
 	a.drainMu.Unlock()
 
 	a.logger.Debug("Ingress proxy manager started and is listening for bind events.")
@@ -568,19 +589,28 @@ func (a *Agent) NoteStopBegun(context.Context) error {
 // SetGracefulShutdown sets a flag to indicate the application is shutting down gracefully.
 // When this flag is set, connection errors will be logged as debug instead of error.
 func (a *Agent) SetGracefulShutdown(ctx context.Context) error {
-	a.logger.Debug("Setting graceful shutdown flag on proxy")
-	if v, ok := a.clientMocks.Load(uint64(0)); ok {
-		if st, _ := v.(*ClientMockStorage); st != nil && st.metrics != nil {
-			st.metrics.emitSummaryOnce(a.logger, st)
-		}
-	}
-
 	// Defensive: same misuse case as StartIncomingProxy — a manually-wired
 	// Agent that skipped Setup would crash inside the drainer goroutine on
 	// `<-a.setupCtx.Done()`. Surface as an error so HandleGracefulShutdown
 	// can return 500, matching the no-Warn convention in AGENTS.md.
 	if a.setupCtx == nil {
 		return errors.New("agent setupCtx is not initialized; ensure Setup() was called before SetGracefulShutdown")
+	}
+
+	handoff := models.IsRecordHandoff(ctx)
+	if handoff {
+		if a.logger != nil {
+			a.logger.Debug("Recording owner handoff signaled; buffering tcChan within bounds until successor attaches")
+		}
+	} else {
+		if a.logger != nil {
+			a.logger.Debug("Setting graceful shutdown flag on proxy")
+		}
+		if v, ok := a.clientMocks.Load(uint64(0)); ok {
+			if st, _ := v.(*ClientMockStorage); st != nil && st.metrics != nil {
+				st.metrics.emitSummaryOnce(a.logger, st)
+			}
+		}
 	}
 
 	// The recorder (k8s-proxy / keploy CLI) closes its /agent/incoming
@@ -594,60 +624,77 @@ func (a *Agent) SetGracefulShutdown(ctx context.Context) error {
 	//
 	// Spin up a SESSION-AWARE drainer: it lives only until either the
 	// agent process exits OR the next /agent/incoming stream attaches
-	// (StartIncomingProxy cancels us via drainCancel so the new session
-	// gets uncontested ownership of tcChan).
+	// (StartIncomingProxy cancels and joins us via stopDrainerLocked so the
+	// new session gets uncontested ownership of tcChan and any handoff backlog).
+	// On a recording-owner handoff (models.WithRecordHandoff), the drainer
+	// retains test cases in a bounded buffer (count, bytes, TTL) and counts
+	// overflow/TTL drops via syncMock.NoteNotHandedOn without blocking ingress
+	// and without calling Proxy.SetGracefulShutdown (which would note a
+	// terminal stop and stop packet capture).
 	a.incomingMu.Lock()
 	tc := a.tcChan
 	streamCtx := a.streamCtx
 	a.incomingMu.Unlock()
-	if tc != nil {
-		a.drainMu.Lock()
-		// Cancel any drainer left over from a prior graceful-shutdown
-		// before installing the new one. Without this, repeated
-		// /agent/graceful-shutdown calls would leak goroutines (each
-		// waiting on streamCtx then competing on tcChan).
-		if a.drainCancel != nil {
-			a.drainCancel()
-		}
-		drainCtx, cancel := context.WithCancel(a.setupCtx)
-		a.drainCancel = cancel
-		a.drainMu.Unlock()
 
-		go func() {
-			// Wait for the recorder's /agent/incoming stream to close
-			// before consuming. Otherwise this drainer races with the
-			// HandleIncoming for-loop over the same tc channel and
-			// steals tail-end test cases the recorder hasn't picked
-			// up yet — manifests as test cases silently disappearing
-			// from the last few seconds of a recording.
-			//
-			// Note: `Proxy.SetGracefulShutdown` (called below) does
-			// NOT stop the ingress CaptureHook from producing new
-			// test cases — it only flips an atomic flag that
-			// downgrades connection-error severity in the proxy's
-			// own logs and stops the optional packet-capture
-			// pcap stream. The proxy keeps capturing test traffic
-			// until its ctx is cancelled (process SIGTERM). So
-			// "wait for streamCtx" is the only correct gate: it
-			// guarantees HandleIncoming has stopped reading from
-			// tcChan, and the drainer can take over without
-			// racing.
-			if streamCtx != nil {
-				select {
-				case <-streamCtx.Done():
-				case <-drainCtx.Done():
-					return
+	a.drainMu.Lock()
+	a.stopDrainerLocked()
+	if !handoff {
+		a.clearHandoffBuffer()
+	}
+	if tc != nil {
+		drainCtx, cancel := context.WithCancel(a.setupCtx)
+		done := make(chan struct{})
+		a.drainCancel = cancel
+		a.drainDone = done
+		if handoff {
+			go a.runHandoffDrainer(drainCtx, done, streamCtx, tc)
+		} else {
+			go func() {
+				defer close(done)
+				// Wait for the recorder's /agent/incoming stream to close
+				// before consuming. Otherwise this drainer races with the
+				// HandleIncoming for-loop over the same tc channel and
+				// steals tail-end test cases the recorder hasn't picked
+				// up yet — manifests as test cases silently disappearing
+				// from the last few seconds of a recording.
+				//
+				// Note: `Proxy.SetGracefulShutdown` (called below) does
+				// NOT stop the ingress CaptureHook from producing new
+				// test cases — it only flips an atomic flag that
+				// downgrades connection-error severity in the proxy's
+				// own logs and stops the optional packet-capture
+				// pcap stream. The proxy keeps capturing test traffic
+				// until its ctx is cancelled (process SIGTERM). So
+				// "wait for streamCtx" is the only correct gate: it
+				// guarantees HandleIncoming has stopped reading from
+				// tcChan, and the drainer can take over without
+				// racing.
+				if streamCtx != nil {
+					select {
+					case <-streamCtx.Done():
+					case <-drainCtx.Done():
+						return
+					}
 				}
-			}
-			for {
-				select {
-				case <-drainCtx.Done():
-					return
-				case <-tc:
-					// discard — recording session is over
+				for {
+					select {
+					case <-drainCtx.Done():
+						return
+					case item, ok := <-tc:
+						if !ok {
+							return
+						}
+						// discard — recording session is over
+						discardHandoffUpload(a.logger, item)
+					}
 				}
-			}
-		}()
+			}()
+		}
+	}
+	a.drainMu.Unlock()
+
+	if handoff {
+		return nil
 	}
 
 	// A recording client that drains after its stop (the route marks ctx so)
@@ -1141,13 +1188,17 @@ func (a *Agent) BoundProxyPorts() (proxyPort, dnsPort uint32) {
 	if a == nil || a.config == nil {
 		return 0, 0
 	}
-	proxyPort = a.config.Agent.ProxyPort
-	if proxyPort == 0 {
-		proxyPort = a.config.ProxyPort
+	if !coreAgent.SkipProxyListener {
+		proxyPort = a.config.Agent.ProxyPort
+		if proxyPort == 0 {
+			proxyPort = a.config.ProxyPort
+		}
 	}
-	dnsPort = a.config.Agent.DnsPort
-	if dnsPort == 0 {
-		dnsPort = a.config.DNSPort
+	if !coreAgent.IsObserveOnly() {
+		dnsPort = a.config.Agent.DnsPort
+		if dnsPort == 0 {
+			dnsPort = a.config.DNSPort
+		}
 	}
 	return proxyPort, dnsPort
 }
@@ -1539,6 +1590,9 @@ func (a *Agent) finalizeClientMocks(ctx context.Context, storage *ClientMockStor
 				_ = ps.diskMocks.Close()
 			}
 			if ps.unfilteredDisk != nil && ps.unfilteredDisk != storage.unfilteredDisk {
+				ps.decodedUnfMu.Lock()
+				ps.decodedUnf = nil
+				ps.decodedUnfMu.Unlock()
 				_ = ps.unfilteredDisk.Close()
 			}
 		}
@@ -1669,7 +1723,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	resBudget := proxyPkg.ResolveMockMemoryBudget(a.logger)
 	var disk *proxyPkg.DiskMocks
 	if pkg.IsStrictMockWindow(a.config != nil && a.config.Test.StrictMockWindow) || a.stagesMockReplay() {
-		d, diskErr := proxyPkg.NewDiskMocks(a.logger)
+		d, diskErr := proxyPkg.NewDiskMocksWithBudget(a.logger, diskStoreMemBudgetBytes(resBudget))
 		if diskErr != nil {
 			a.logger.Warn("on-disk mock store unavailable; keeping per-test mocks resident", zap.Error(diskErr))
 		} else {
@@ -1931,6 +1985,27 @@ func (s *ClientMockStorage) noteRefused(mock *models.Mock) {
 		s.refused = map[string]bool{}
 	}
 	s.refused[mock.Name] = !mock.OutsideTestScopes()
+}
+
+// loadUnfilteredSnapshot decodes unfilteredDisk once per keptGen so retain-off
+// stagings (BaseTime, mode switches) with no replacements or lax promotions do
+// not re-read and re-decode the full on-disk unfiltered store on every test.
+// Callers MUST pass unfOwned=false to FilterConfigMocks*NoDeepCopy so the
+// cached slice stays immutable across tests.
+func (s *ClientMockStorage) loadUnfilteredSnapshot(keptGen uint64, unfDisk *proxyPkg.DiskMocks) ([]*models.Mock, error) {
+	s.decodedUnfMu.Lock()
+	defer s.decodedUnfMu.Unlock()
+	if s.decodedUnf != nil && s.decodedUnfGen == keptGen {
+		return s.decodedUnf, nil
+	}
+	loaded, err := unfDisk.LoadAll()
+	if err != nil {
+		return nil, err
+	}
+	s.decodedUnf = loaded
+	s.decodedUnfGen = keptGen
+	s.decodedUnfLoads.Add(1)
+	return loaded, nil
 }
 
 // maxStreamPresize bounds the slice capacity pre-allocated from a /storemocks
@@ -2773,10 +2848,19 @@ func (a *Agent) UpdateMockParams(ctx context.Context, params models.MockFilterPa
 	return a.stageMocks(ctx, params, nil, nil)
 }
 
-// setOpenTestAbsentHeaders atomically replaces the active open-test absent
-// agent-header excusal sets (propagated, hop-minted, and minted agent keys) on
-// the proxy's mock manager. Passing all nil clears the active sets.
-func (a *Agent) setOpenTestAbsentHeaders(propagated, hopMinted map[string]string, mintedKeys []string) {
+// setOpenTestAbsentHeaders atomically replaces the open test ID, all three
+// Rule 1 absent agent-header sets, per-test ExcusedAbsentHeaderNames, and
+// TolerateAbsentHeaderKeys on the proxy's mock manager. Passing empty testID,
+// all nil, and tolerateAbsentKeys=false clears the active snapshot.
+func (a *Agent) setOpenTestAbsentHeaders(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool) {
+	if s, ok := a.Proxy.(coreAgent.AbsentHeaderKeysToleratorSetter); ok {
+		s.SetOpenTestAbsentHeaderRules(testID, propagated, hopMinted, mintedKeys, excusedNames, tolerateAbsentKeys)
+		return
+	}
+	if s, ok := a.Proxy.(coreAgent.AbsentHeaderNamesSetter); ok {
+		s.SetOpenTestAbsentHeaderNames(testID, propagated, hopMinted, mintedKeys, excusedNames)
+		return
+	}
 	if s, ok := a.Proxy.(coreAgent.AbsentAgentHeadersSetter); ok {
 		s.SetOpenTestAbsentAgentHeaders(propagated, hopMinted, mintedKeys)
 		return
@@ -2784,6 +2868,29 @@ func (a *Agent) setOpenTestAbsentHeaders(propagated, hopMinted map[string]string
 	if s, ok := a.Proxy.(coreAgent.AbsentPropagatedHeadersSetter); ok {
 		s.SetOpenTestAbsentPropagated(propagated)
 	}
+}
+
+// openTestIDOf resolves the test ID for a test-opening MockFilterParams.
+func openTestIDOf(params models.MockFilterParams) string {
+	if params.OpenTestID != "" {
+		return params.OpenTestID
+	}
+	if params.Exact != nil && params.Exact.Test != "" {
+		return params.Exact.Test
+	}
+	if params.TestRequest != nil && params.TestRequest.Test != "" {
+		return params.TestRequest.Test
+	}
+	return ""
+}
+
+// DrainExcusedAbsentHeaderNames returns and clears the absent-header-name
+// excusals recorded for testID on the proxy's mock manager.
+func (a *Agent) DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader {
+	if r, ok := a.Proxy.(coreAgent.ExcusedAbsentHeaderNamesReader); ok {
+		return r.DrainExcusedAbsentHeaderNames(testID)
+	}
+	return nil
 }
 
 // opening is a test's variables, begun as the mock filter that opens the test
@@ -2860,7 +2967,7 @@ func (a *Agent) OpenTestCase(ctx context.Context, params models.MockFilterParams
 // with it the per-test mocks named alsoLoad that the on-disk store holds,
 // whatever params' own load reads (mocksForParams). With open, the staging
 // opens a test, whose variables begin with it (OpenTestCase).
-func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, alsoLoad []string, open *opening) error {
+func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, alsoLoad []string, open *opening) (retErr error) {
 	stageStart := time.Now()
 	var activeStorage *ClientMockStorage
 	if v, ok := a.clientMocks.Load(uint64(0)); ok {
@@ -2906,12 +3013,29 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 	// ranges one staging's trees and source, the last set's until then.
 	a.readKindFromDisk()
 
-	// Every accepted filter call replaces the active absent agent-header sets:
-	// a test-opening call installs all three atomically, and staging clears them.
+	// Clear any previous test's absent agent-header rules and tolerance BEFORE
+	// swapping the test window so no in-flight call on the outgoing window can
+	// observe the incoming test's tolerance. On a test-opening call, install
+	// the new rules only after the new window is live and staging succeeded.
+	a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
 	if params.BeginsTestVariables() {
-		a.setOpenTestAbsentHeaders(params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys)
-	} else {
-		a.setOpenTestAbsentHeaders(nil, nil, nil)
+		defer func() {
+			if retErr == nil {
+				a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, params.TolerateAbsentHeaderKeys)
+			}
+		}()
+	}
+	if params.StagesSet() || params.ExactStaging {
+		if ew, ok := a.Proxy.(coreAgent.ExplicitWorkerStartupSetter); ok {
+			var explicit []string
+			if n := len(params.BackgroundMocks) + len(params.StartupMocks) + len(params.WorkerRuleMocks); n > 0 {
+				explicit = make([]string, 0, n)
+				explicit = append(explicit, params.BackgroundMocks...)
+				explicit = append(explicit, params.StartupMocks...)
+				explicit = append(explicit, params.WorkerRuleMocks...)
+			}
+			ew.SetExplicitWorkerStartupMocks(explicit)
+		}
 	}
 
 	// Atomically update mocks AND the active test window when the proxy
@@ -3404,14 +3528,25 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 			originalUnfiltered := residentUnfiltered
 			unfOwned := false
 			if unfDisk != nil {
-				loadedUnf, loadErr := unfDisk.LoadAll()
+				var loadedUnf []*models.Mock
+				var loadErr error
+				reusedSnapshot := false
+				if !proxyPkg.MockWindowDisabled() && len(replaced) == 0 && len(promotedToSession) == 0 {
+					loadedUnf, loadErr = storage.loadUnfilteredSnapshot(keptGen, unfDisk)
+					reusedSnapshot = loadErr == nil
+				} else {
+					loadedUnf, loadErr = unfDisk.LoadAll()
+				}
 				if loadErr != nil {
 					utils.LogError(a.logger, loadErr, "failed to load unfiltered mocks from the agent's on-disk store")
 					return nil, nil, stageRetainPlan{}, loadErr
 				}
 				if len(residentUnfiltered) == 0 {
 					originalUnfiltered = loadedUnf
-					unfOwned = true
+					// Only take ownership when freshly decoded; cached snapshots
+					// MUST stay immutable (unfOwned=false) so per-test IsFiltered,
+					// consume, and HydrateResponse mutations never leak across tests.
+					unfOwned = !reusedSnapshot
 				} else {
 					originalUnfiltered = dedupByName(residentUnfiltered, loadedUnf)
 				}

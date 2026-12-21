@@ -901,3 +901,127 @@ func TestDiskMocks_HTTP1SpilledResponseServedThroughParser(t *testing.T) {
 		})
 	}
 }
+
+func TestDiskMocks_UnfilteredReadThroughNotSpilled(t *testing.T) {
+	ts := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	pad := strings.Repeat("r", 16<<10)
+
+	mongoRT := &models.Mock{
+		Version: "api.keploy.io/v1beta2",
+		Kind:    models.Mongo,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":     "mocks",
+				"destAddr": "mongo:27017",
+			},
+			MongoRequests: []models.MongoRequest{{
+				Header: &models.MongoHeader{Opcode: 2013},
+				Message: &models.MongoOpMessage{
+					Sections: []string{
+						`{ SectionSingle msg: {"find":"app_config","filter":{"cfgId":"cfg-rt-16k"},"$db":"appdb"} }`,
+					},
+				},
+			}},
+			MongoResponses: []models.MongoResponse{{
+				Header: &models.MongoHeader{Opcode: 2013},
+				Message: &models.MongoOpMessage{
+					Sections: []string{
+						fmt.Sprintf(`{ SectionSingle msg: {"cursor":{"firstBatch":[{"_id":"doc-1","payload":%q}],"id":{"$numberLong":"0"},"ns":"appdb.app_config"},"ok":{"$numberDouble":"1.0"}} }`, pad),
+					},
+				},
+			}},
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(2 * time.Millisecond),
+		},
+	}
+	if !models.MarkReadThrough(mongoRT) {
+		t.Fatal("mongoRT failed MarkReadThrough")
+	}
+	mongoKey, ok := models.ReadThroughKey(mongoRT)
+	if !ok {
+		t.Fatal("mongoRT failed ReadThroughKey")
+	}
+	mongoRT.Name = models.ReadThroughMockName(mongoKey)
+
+	httpRT := &models.Mock{
+		Version: "api.keploy.io/v1beta2",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":     "mocks",
+				"destAddr": "cfg.internal:80",
+			},
+			HTTPReq: &models.HTTPReq{
+				Method: models.Method("GET"),
+				URL:    "http://cfg.internal/v1/flags",
+				Header: map[string]string{"Host": "cfg.internal"},
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: http.StatusOK,
+				Header:     map[string]string{"Content-Type": "application/json"},
+				Body:       `{"flags":"` + pad + `"}`,
+			},
+			ReqTimestampMock: ts.Add(time.Millisecond),
+			ResTimestampMock: ts.Add(3 * time.Millisecond),
+		},
+	}
+	if !models.MarkReadThrough(httpRT) {
+		t.Fatal("httpRT failed MarkReadThrough")
+	}
+	httpKey, ok := models.ReadThroughKey(httpRT)
+	if !ok {
+		t.Fatal("httpRT failed ReadThroughKey")
+	}
+	httpRT.Name = models.ReadThroughMockName(httpKey)
+
+	for _, proven := range []string{"", "1"} {
+		name := "default"
+		if proven == "1" {
+			name = "proven"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			d := newStoreWith(t, 0, mongoRT.DeepCopy(), httpRT.DeepCopy())
+			defer func() { _ = d.Close() }()
+
+			if got := d.SpilledResponses(); got != 0 {
+				t.Fatalf("SpilledResponses = %d, want 0 for read-through mocks", got)
+			}
+
+			all, err := d.LoadAll()
+			if err != nil {
+				t.Fatalf("LoadAll: %v", err)
+			}
+			if len(all) != 2 {
+				t.Fatalf("LoadAll len = %d, want 2", len(all))
+			}
+			for _, m := range all {
+				if m.HasSpilledResponse() {
+					t.Fatalf("read-through mock %q unexpectedly spilled", m.Name)
+				}
+				if !m.IsReadThrough() {
+					t.Fatalf("mock %q lost IsReadThrough() after DiskMocks round-trip", m.Name)
+				}
+			}
+
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			defer mm.Close()
+			mm.SetMocksWithWindow(nil, all, models.BaseTime, ts.Add(time.Hour))
+
+			mongoProbe := mongoRT.DeepCopy()
+			mongoProbe.Spec.MongoResponses = nil
+			gotMongo, matchedMongo := mm.MatchReadThrough(mongoProbe)
+			if !matchedMongo || gotMongo == nil || gotMongo.Name != mongoRT.Name {
+				t.Fatalf("MatchReadThrough(mongoRT) = (%v, %v), want %q", gotMongo, matchedMongo, mongoRT.Name)
+			}
+
+			httpProbe := httpRT.DeepCopy()
+			httpProbe.Spec.HTTPResp = nil
+			gotHTTP, matchedHTTP := mm.MatchReadThrough(httpProbe)
+			if !matchedHTTP || gotHTTP == nil || gotHTTP.Name != httpRT.Name {
+				t.Fatalf("MatchReadThrough(httpRT) = (%v, %v), want %q", gotHTTP, matchedHTTP, httpRT.Name)
+			}
+		})
+	}
+}

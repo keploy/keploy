@@ -1,0 +1,146 @@
+# Recorded gRPC responses (keploy samples-go apps and a test app of this
+# repo's e2e), each with the schema its app serves (protos/<app>), and for
+# some the response a replay got (live). TestGrpcVerdictCorpus derives its
+# cases from them (grpc_verdict_corpus_test.go).
+cases:
+- name: tokens/test-1
+  app: tokens
+  path: /tokenpb.TokenService/NextToken
+  fieldNames:
+    "1": token
+  recorded: '1: {"delta"}
+
+    '
+- name: tokens/test-2
+  app: tokens
+  path: /tokenpb.TokenService/NextToken
+  recorded: '1: {"epsilon"}
+
+    '
+- name: tokens/test-3
+  app: tokens
+  path: /tokenpb.TokenService/NextToken
+  recorded: '1: {"kappa"}
+
+    '
+- name: tokens/test-4
+  app: tokens
+  path: /tokenpb.TokenService/SeedTokens
+  recorded: '1: 1
+
+    2: {"seeded 10 tokens"}
+
+    '
+- name: tokens/test-5
+  app: tokens
+  path: /tokenpb.TokenService/NextToken
+  recorded: '1: {"eta"}
+
+    '
+- name: tokens/test-6
+  app: tokens
+  path: /tokenpb.TokenService/NextToken
+  recorded: '1: {"beta"}
+
+    '
+- name: tokens/test-7
+  app: tokens
+  path: /tokenpb.TokenService/NextToken
+  recorded: '1: {"iota"}
+
+    '
+- name: tokens/test-8
+  app: tokens
+  path: /tokenpb.TokenService/NextToken
+  recorded: '1: {"alpha"}
+
+    '
+- name: tokens/test-9
+  app: tokens
+  path: /tokenpb.TokenService/NextToken
+  recorded: '1: {"gamma"}
+
+    '
+- name: tokens/test-10
+  app: tokens
+  path: /tokenpb.TokenService/NextToken
+  recorded: '1: {"zeta"}
+
+    '
+- name: tokens/test-11
+  app: tokens
+  path: /tokenpb.TokenService/NextToken
+  recorded: '1: {"theta"}
+
+    '
+- name: demo/test-1
+  app: demo
+  path: /demo.DemoService/Health
+  recorded: '1: 1
+
+    '
+- name: demo/test-2
+  app: demo
+  path: /demo.DemoService/Hello
+  recorded: '1: {"hello from grpc"}
+
+    '
+- name: demo/test-3
+  app: demo
+  path: /demo.DemoService/Echo
+  recorded: '1: {"Greetings"}
+
+    '
+- name: demo/test-4
+  app: demo
+  path: /demo.DemoService/Echo
+  recorded: '1: {12: 7.9325044e34i32}  # 0x7974706di32
+
+    '
+- name: demo/test-5
+  app: demo
+  path: /demo.DemoService/Add
+  recorded: '1: 50
+
+    2: 25
+
+    3: 75
+
+    '
+- name: demo/test-7
+  app: demo
+  path: /demo.DemoService/GetResource
+  recorded: '1: {"user-123"}
+
+    2: {"demo"}
+
+    3: 1
+
+    '
+- name: multiproto/test-1
+  app: multiproto
+  path: /svc.v1.DataService/GetSimpleData
+  recorded: "1: {\"Simple data retrieved successfully\"}\n2: 200\n3: 1\n4: 123.45   # 0x405edccccccccccdi64\n5: {\"item1\"}\n5: {\"item2\"}\n5: {\"item3\"}\n6: {\n  1: {\"key2\"}\n  2: {\"value2\"}\n}\n6: {\n  1: {\"key1\"}\n  2: {\"value1\"}\n}\n7: {\n  1: 1764152377\n  2: 980498470\n}\n"
+- name: multiproto/test-2
+  schemaChange: undecodable-before
+  app: multiproto
+  path: /svc.v1.DataService/GetComplexData
+  recorded: "1: {\n  14:SGROUP\n  14: 1.8174008e31i32   # 0x73656363i32\n  14:SGROUP\n}\n2: 4\n4: {\n  1: {\"user-001\"}\n  2: {\"John Doe\"}\n  3: {\"john.doe@example.com\"}\n  4: 30\n  5: 1\n  6: 1500.75  # 0x4097730000000000i64\n  7: {\n    1: 1764065982\n    2: 659069151\n  }\n  8: {\n    1: {\n      6: 1.8145630431759357e-152  # 0x206e69614d203332i64\n      10:SGROUP\n      14:EGROUP\n    }\n    2: {\"New York\"}\n    3: {\"NY\"}\n    4: {\"10001\"}\n    5: {\"USA\"}\n  }\n  9: {\n    14: 114\n    12: 4.746955e27i32  # 0x6d75696di32\n  }\n  9: {\"verified\"}\n  10: {\n    1: {\"source\"}\n    2: {\"web\"}\n  }\n  10: {\n    1: {\"referrer\"}\n    2: {\"google\"}\n  }\n}\n4: {\n  1: {\"user-002\"}\n  2: {\"Jane Smith\"}\n  3: {\"jane.smith@example.com\"}\n  4: 28\n  5: 1\n  6: 2300.5   # 0x40a1f90000000000i64\n  7: {\n    1: 1763979582\n    2: 659069859\n  }\n  8: {\n    1: {\"456 Oak Ave\"}\n    2: {\"Los Angeles\"}\n    3: {\"CA\"}\n    4: {\"90001\"}\n    5: {\"USA\"}\n  }\n  9: {\"\
+    new\"}\n  9: {\"active\"}\n  10: {\n    1: {\"source\"}\n    2: {\"mobile\"}\n  }\n  10: {\n    1: {\"referrer\"}\n    2: {\"facebook\"}\n  }\n}\n5: {\n  1: {\"prod-001\"}\n  2: {\"Laptop\"}\n  3: {\"High-performance laptop\"}\n  4: 1299.99  # 0x40944ff5c28f5c29i64\n  5: 50\n  6: 1\n  7: {\"electronics\"}\n  7: {\"computers\"}\n  8: {\n    1: {\"brand\"}\n    2: {\"TechCorp\"}\n  }\n  8: {\n    1: {\"color\"}\n    2: {\"silver\"}\n  }\n  9: {\n    1: 1764152382\n    2: 659075192\n  }\n  10: {\n    1: {\"TechCorp Inc.\"}\n    2: {\n      10:EGROUP\n      8:SGROUP\n      5: 1.6595075e-07i32   # 0x34323032i32\n    }\n    3: 24\n    4: 2.5  # 0x4004000000000000i64\n    5: {\n      1: {\"width\"}\n      2: 24.5   # 0x4038800000000000i64\n    }\n    5: {\n      1: {\"height\"}\n      2: 2.0  # 0x4000000000000000i64\n    }\n    5: {\n      1: {\n        13:EGROUP\n        12: 4.6166615e24i32   # 0x6874676ei32\n      }\n      2: 35.5   # 0x4041c00000000000i64\n    }\n  }\n}\n5: {\n  1: {\"prod-002\"\
+    }\n  2: {\"Wireless Mouse\"}\n  3: {\"Ergonomic wireless mouse\"}\n  4: 29.99  # 0x403dfd70a3d70a3di64\n  5: 200\n  6: 1\n  7: {\"electronics\"}\n  7: {\"accessories\"}\n  8: {\n    1: {\"color\"}\n    2: {\"black\"}\n  }\n  8: {\n    1: {\"brand\"}\n    2: {\"Peripherals Plus\"}\n  }\n  9: {\n    1: 1764152382\n    2: 659075484\n  }\n  10: {\n    1: {\"Peripherals Plus Ltd.\"}\n    2: {\"WM-500\"}\n    3: 12\n    4: 0.1  # 0x3fb999999999999ai64\n    5: {\n      1: {\n        13:EGROUP\n        12: 4.6166615e24i32   # 0x6874676ei32\n      }\n      2: 10.0   # 0x4024000000000000i64\n    }\n    5: {\n      1: {\"width\"}\n      2: 6.0  # 0x4018000000000000i64\n    }\n    5: {\n      1: {\"height\"}\n      2: 4.0  # 0x4010000000000000i64\n    }\n  }\n}\n6: {\n  1: {\"total_users\"}\n  2: 2\n}\n6: {\n  1: {\"total_products\"}\n  2: 2\n}\n6: {\n  1: {\"active_users\"}\n  2: 2\n}\n7: {\n  1: 1764152382\n  2: 659076567\n}\n8: {\n  1: {\"req-20251126154942\"}\n  2: 125.5  # 0x405f600000000000i64\n\
+    \  3: {\"1.0.0\"}\n  4: {\n    1: {\"environment\"}\n    2: {\"production\"}\n  }\n  4: {\n    1: {\"region\"}\n    2: {\"us-east-1\"}\n  }\n}\n"
+- name: appointments/grpc-appointmentservice-1
+  app: appointments
+  path: /appointments.v1.AppointmentService/CreateAppointment
+  recorded: "1: {\"Appointment created successfully\"}\n2: 1\n5: {\n  10: {\"2026-12-14T10:00:00Z\"}\n  9: {\"4a4d6548-a20d-4cd0-8d17-956f9536531f\"}\n}\n"
+  live: "1: {\"Appointment created successfully\"}\n2: 1\n5: {\n  10: {\"2026-12-14T10:00:00Z\"}\n  9: {\"7e72b237-b093-4b47-8ede-d2de965f35ae\"}\n}\n"
+- name: appointments/grpc-appointmentservice-2
+  app: appointments
+  path: /appointments.v1.AppointmentService/CreateAppointment
+  recorded: "1: {\"Appointment created successfully\"}\n2: 1\n5: {\n  10: {\"2026-12-14T10:00:00Z\"}\n  9: {\n    6:EGROUP\n    6: 52\n    7: 97\n    12: 5.026810544617726e-91   # 0x2d306238372d3265i64\n    6:EGROUP\n    12: 6.559675671606082e-91   # 0x2d356132382d3235i64\n    6: 4.213006e21i32           # 0x63646334i32\n    7: 50\n    12: 4.2463098e21i32   # 0x63663163i32\n  }\n}\n"
+  live: "1: {\"Appointment created successfully\"}\n2: 1\n5: {\n  10: {\"2026-12-14T10:00:00Z\"}\n  9: {\"394885f5-5257-4ef5-8384-f6662bd5b554\"}\n}\n"
+- name: appointments/grpc-appointmentservice-3
+  app: appointments
+  path: /appointments.v1.AppointmentService/CreateAppointment
+  recorded: "1: {\"Appointment created successfully\"}\n2: 1\n5: {\n  10: {\"2026-12-14T10:00:00Z\"}\n  9: {\"7b0448fe-0414-434c-bffa-2be871e71c9d\"}\n}\n"
+  live: "1: {\"Appointment created successfully\"}\n2: 1\n5: {\n  10: {\"2026-12-14T10:00:00Z\"}\n  9: {\"08a3be04-6cac-4e29-b958-76df9c4b7fa7\"}\n}\n"

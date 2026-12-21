@@ -1,7 +1,9 @@
 package python
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -9,21 +11,47 @@ import (
 	"go.uber.org/zap"
 )
 
-func createPyCoverageConfig(logger *zap.Logger) {
-	// Check if .coveragerc already exists
-	existingConfig, err := readExistingCoverageConfig()
-	if err != nil && !os.IsNotExist(err) {
-		utils.LogError(logger, err, "failed to read existing .coveragerc file")
-	}
+// errNonStandaloneCoverageRC marks a .coveragerc path that is a symlink,
+// hardlink, or non-regular file so callers can log a single clear warning.
+var errNonStandaloneCoverageRC = errors.New("not a standalone regular file")
 
-	// Merge existing config with Keploy's required settings
-	mergedConfig := mergeCoverageConfig(existingConfig, logger)
+// afterVerifyPyCoverageHook is nil in production; unit tests set it to verify
+// that the read and in-place rewrite operate on the same verified descriptor.
+var afterVerifyPyCoverageHook func()
 
-	// Write the merged configuration
-	file, err := os.Create(".coveragerc")
-	if err != nil {
-		utils.LogError(logger, err, "failed to create .coveragerc file")
-		return
+func createPyCoverageConfig(logger *zap.Logger) error {
+	// Atomically create a new .coveragerc first so Chmod and ownership
+	// handback apply only to files created by this call.
+	created := false
+	file, err := os.OpenFile(".coveragerc", os.O_RDWR|os.O_CREATE|os.O_EXCL|oNoFollow|oNonBlock, 0o644)
+	if err == nil {
+		created = true
+	} else if os.IsExist(err) {
+		// Open the pre-existing file once with O_RDWR|O_NOFOLLOW|O_NONBLOCK so
+		// symlinks and FIFOs are refused without blocking and the read and
+		// in-place rewrite operate on the same verified regular descriptor.
+		file, err = os.OpenFile(".coveragerc", os.O_RDWR|oNoFollow|oNonBlock, 0o644)
+		if err != nil {
+			if isNonRegularOpenErr(err) {
+				return fmt.Errorf(".coveragerc is %w: %w", errNonStandaloneCoverageRC, err)
+			}
+			return fmt.Errorf("failed to open existing .coveragerc file: %w", err)
+		}
+		fi, statErr := file.Stat()
+		if statErr != nil {
+			_ = file.Close()
+			return fmt.Errorf("failed to stat existing .coveragerc file: %w", statErr)
+		}
+		if !fi.Mode().IsRegular() {
+			_ = file.Close()
+			return fmt.Errorf(".coveragerc is %w (mode %s)", errNonStandaloneCoverageRC, fi.Mode())
+		}
+		if linkErr := verifySingleLink(fi); linkErr != nil {
+			_ = file.Close()
+			return fmt.Errorf("%w: %w", errNonStandaloneCoverageRC, linkErr)
+		}
+	} else {
+		return fmt.Errorf("failed to create .coveragerc file: %w", err)
 	}
 	defer func() {
 		if err := file.Close(); err != nil {
@@ -31,22 +59,46 @@ func createPyCoverageConfig(logger *zap.Logger) {
 		}
 	}()
 
-	_, err = file.WriteString(mergedConfig)
-	if err != nil {
-		utils.LogError(logger, err, "failed to write to .coveragerc file")
-		return
+	if afterVerifyPyCoverageHook != nil {
+		afterVerifyPyCoverageHook()
+	}
+
+	var existingConfig string
+	if !created {
+		const maxCoverageRCBytes = 1 << 20
+		data, readErr := io.ReadAll(io.LimitReader(file, maxCoverageRCBytes+1))
+		if readErr != nil {
+			return fmt.Errorf("failed to read existing .coveragerc file: %w", readErr)
+		}
+		if len(data) > maxCoverageRCBytes {
+			return fmt.Errorf(".coveragerc exceeds %d bytes", maxCoverageRCBytes)
+		}
+		existingConfig = string(data)
+	}
+
+	// Merge existing config with Keploy's required settings.
+	mergedConfig := mergeCoverageConfig(existingConfig, logger)
+
+	if created {
+		// Explicit chmod so a non-root Python app can read a newly created
+		// .coveragerc even when keploy runs under a restrictive umask (e.g.
+		// 0077), and hand ownership back to SUDO_USER when invoked via sudo.
+		if err := file.Chmod(0o644); err != nil {
+			utils.LogError(logger, err, "failed to set permissions on .coveragerc file")
+		}
+		utils.RestoreFileOwnershipOf(logger, file, ".coveragerc")
+	} else {
+		if truncErr := file.Truncate(0); truncErr != nil {
+			return fmt.Errorf("failed to truncate existing .coveragerc file: %w", truncErr)
+		}
+	}
+
+	if _, err := file.WriteAt([]byte(mergedConfig), 0); err != nil {
+		return fmt.Errorf("failed to write to .coveragerc file: %w", err)
 	}
 
 	logger.Debug("Configuration written to .coveragerc with preserved user settings")
-}
-
-// readExistingCoverageConfig reads and returns the content of existing .coveragerc file
-func readExistingCoverageConfig() (string, error) {
-	content, err := os.ReadFile(".coveragerc")
-	if err != nil {
-		return "", err
-	}
-	return string(content), nil
+	return nil
 }
 
 // mergeCoverageConfig merges existing configuration with Keploy's required settings

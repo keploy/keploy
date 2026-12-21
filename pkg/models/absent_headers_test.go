@@ -109,7 +109,7 @@ func TestIsProtectedAbsentHeader(t *testing.T) {
 }
 
 func TestProtectedHeaderCanonicalLiteralTable(t *testing.T) {
-	// Literal table pinning ALL 4 prefixes, ALL 53 exact names, and ALL 18
+	// Literal table pinning ALL 4 prefixes, ALL 53 exact names, and ALL 19
 	// sensitive substrings (no iterating over package variables).
 	prefixExamples := []string{
 		":path",
@@ -360,5 +360,308 @@ func TestMockFilterParamsValidateAbsentAgentHeaders(t *testing.T) {
 	}
 	if err := (MockFilterParams{AbsentPropagatedHeaders: bigMap}).ValidateAbsentAgentHeaders(); err == nil {
 		t.Fatal("expected over-total-size map to fail validation")
+	}
+}
+
+func TestAbsentHeaderNamePolicyFailClosedAndRegistration(t *testing.T) {
+	RegisterAbsentHeaderNamePolicy(nil)
+	t.Cleanup(func() { RegisterAbsentHeaderNamePolicy(nil) })
+
+	// Unregistered policy refuses every header name fail-closed.
+	for _, hdr := range []string{"", "   ", ":authority", ":path", "X-Vendor-Span", "X-Apm-Span", "X-Access-Key", "Authorization", "Content-Type"} {
+		if AllowsAbsentHeaderName(hdr, nil) {
+			t.Errorf("AllowsAbsentHeaderName(%q, nil) with nil policy = true, want false", hdr)
+		}
+		if AllowsAbsentHeaderName(hdr, []string{"confirmed"}) {
+			t.Errorf("AllowsAbsentHeaderName(%q, confirmed) with nil policy = true, want false", hdr)
+		}
+	}
+
+	// Registered policy receives normalized lowercased name and raw entry values,
+	// while empty names and HTTP/2 pseudo-headers remain refused fail-closed.
+	var gotName string
+	var gotVals []string
+	RegisterAbsentHeaderNamePolicy(func(name string, vals []string) bool {
+		gotName = name
+		gotVals = slices.Clone(vals)
+		return name != "x-access-key"
+	})
+	for _, alwaysDenied := range []string{"", "   ", ":authority", ":path", " :method "} {
+		if AllowsAbsentHeaderName(alwaysDenied, []string{"any"}) {
+			t.Errorf("AllowsAbsentHeaderName(%q) must always be false even with permissive policy", alwaysDenied)
+		}
+	}
+	if !AllowsAbsentHeaderName("  X-Vendor-Span  ", []string{"v1"}) {
+		t.Fatal("AllowsAbsentHeaderName(X-Vendor-Span) = false, want true under registered policy")
+	}
+	if gotName != "x-vendor-span" || !slices.Equal(gotVals, []string{"v1"}) {
+		t.Fatalf("policy received (%q, %v), want (x-vendor-span, [v1])", gotName, gotVals)
+	}
+	if AllowsAbsentHeaderName("X-Access-Key", nil) {
+		t.Fatal("AllowsAbsentHeaderName(X-Access-Key) = true, want false when policy denies it")
+	}
+
+	// Clearing the policy restores fail-closed refuse-all.
+	RegisterAbsentHeaderNamePolicy(nil)
+	if AllowsAbsentHeaderName("X-Vendor-Span", nil) {
+		t.Fatal("AllowsAbsentHeaderName after nil reset = true, want false")
+	}
+}
+
+func TestIsProtectedHeaderProtectsGRPCTraceBinAndLeavesShippedKeyHeaders(t *testing.T) {
+	for _, protected := range []string{"grpc-trace-bin", "Grpc-Trace-Bin", "grpc-status", "grpc-message", "grpc-encoding", "grpc-timeout", "grpc-accept-encoding"} {
+		if !IsProtectedHeader(protected) {
+			t.Errorf("IsProtectedHeader(%q) = false, want true", protected)
+		}
+	}
+	for _, shipped := range []string{"X-Config-Env-Status-Key", "X-Partition-Key", "X-Cache-Key", "Surrogate-Key"} {
+		if IsProtectedHeader(shipped) {
+			t.Errorf("IsProtectedHeader(%q) = true, want false (shipped Rules 1-3 / response header)", shipped)
+		}
+	}
+	if err := (MockFilterParams{OpenTestID: "t-1", ExcusedAbsentHeaderNames: []string{"grpc-trace-bin"}}).ValidateAbsentAgentHeaders(); err == nil {
+		t.Fatal("ValidateAbsentAgentHeaders must refuse grpc-trace-bin")
+	}
+}
+
+func TestMockFilterParamsValidateExcusedAbsentHeaderNames(t *testing.T) {
+	// With no policy registered, even ordinary names fail validation fail-closed.
+	RegisterAbsentHeaderNamePolicy(nil)
+	t.Cleanup(func() { RegisterAbsentHeaderNamePolicy(nil) })
+	if err := (MockFilterParams{ExcusedAbsentHeaderNames: []string{"X-Vendor-Span"}}).ValidateAbsentAgentHeaders(); err == nil {
+		t.Fatal("ValidateAbsentAgentHeaders must refuse ExcusedAbsentHeaderNames when no policy is registered")
+	}
+
+	RegisterAbsentHeaderNamePolicy(func(name string, _ []string) bool {
+		return !IsProtectedHeader(name) && name != "x-access-key"
+	})
+
+	// Valid per-test list.
+	valid := MockFilterParams{
+		ExcusedAbsentHeaderNames: []string{"X-Vendor-Span", "x-vendor-trace"},
+	}
+	if !valid.HasAbsentAgentHeaders() {
+		t.Fatal("HasAbsentAgentHeaders() = false when ExcusedAbsentHeaderNames is non-empty")
+	}
+	if err := valid.ValidateAbsentAgentHeaders(); err != nil {
+		t.Fatalf("valid ExcusedAbsentHeaderNames failed validation: %v", err)
+	}
+
+	// Disallowed names (including X-Access-Key and protected names) refused.
+	for _, key := range []string{
+		"Authorization", "Cookie", "X-Api-Key", "X-Access-Key", "X-Session-Token",
+		"Content-Type", "grpc-status", "grpc-trace-bin", ":authority", "keploy-test-id",
+	} {
+		if err := (MockFilterParams{ExcusedAbsentHeaderNames: []string{key}}).ValidateAbsentAgentHeaders(); err == nil {
+			t.Errorf("expected disallowed excused name %q to fail validation", key)
+		}
+	}
+
+	// Malformed names refused.
+	for _, bad := range []string{"", "   ", "bad name", "x-a:b", "x-a\r\n", strings.Repeat("a", MaxAbsentHeaderNameBytes+1)} {
+		if err := (MockFilterParams{ExcusedAbsentHeaderNames: []string{bad}}).ValidateAbsentAgentHeaders(); err == nil {
+			t.Errorf("expected malformed excused name %q to fail validation", bad)
+		}
+	}
+
+	// Own 128-name cap (independent of Rule 1 count).
+	atCap := make([]string, MaxAbsentAgentHeaderCount)
+	for i := range atCap {
+		atCap[i] = fmt.Sprintf("x-exc-%d", i)
+	}
+	combined := MockFilterParams{
+		AbsentMintedAgentKeys:    []string{"x-minted-1", "x-minted-2"},
+		ExcusedAbsentHeaderNames: atCap,
+	}
+	if err := combined.ValidateAbsentAgentHeaders(); err != nil {
+		t.Fatalf("ExcusedAbsentHeaderNames at its own 128 cap should pass even alongside Rule 1 keys: %v", err)
+	}
+	overCap := append(slices.Clone(atCap), "x-exc-overflow")
+	if err := (MockFilterParams{ExcusedAbsentHeaderNames: overCap}).ValidateAbsentAgentHeaders(); err == nil {
+		t.Fatal("expected >128 ExcusedAbsentHeaderNames to fail validation")
+	}
+}
+
+func TestMockFilterParamsValidateShapeAndDropProtected(t *testing.T) {
+	t.Cleanup(func() { RegisterAbsentHeaderNamePolicy(nil) })
+
+	// With no policy registered, all ExcusedAbsentHeaderNames are dropped
+	// fail-closed while shipped Rule 1 headers stay governed by IsProtectedHeader.
+	RegisterAbsentHeaderNamePolicy(nil)
+	unreg := MockFilterParams{
+		AbsentPropagatedHeaders:  map[string]string{"Authorization": "Bearer secret", "X-Partition-Key": "p-7"},
+		ExcusedAbsentHeaderNames: []string{"X-Apm-Span", "X-Access-Key"},
+	}
+	unregDropped := unreg.DropProtectedAbsentAgentHeaders()
+	if !slices.Equal(unregDropped, []string{"authorization", "x-access-key", "x-apm-span"}) {
+		t.Fatalf("unregistered DropProtectedAbsentAgentHeaders() = %v, want [authorization x-access-key x-apm-span]", unregDropped)
+	}
+	if len(unreg.ExcusedAbsentHeaderNames) != 0 {
+		t.Fatalf("unregistered ExcusedAbsentHeaderNames = %v, want empty", unreg.ExcusedAbsentHeaderNames)
+	}
+	if unreg.AbsentPropagatedHeaders["X-Partition-Key"] != "p-7" {
+		t.Fatalf("Rule 1 X-Partition-Key unexpectedly dropped: %v", unreg.AbsentPropagatedHeaders)
+	}
+
+	// With a registered policy, allowed ExcusedAbsentHeaderNames are kept and
+	// policy-denied names (such as X-Access-Key) are dropped without mutating
+	// caller-owned maps or slices.
+	RegisterAbsentHeaderNamePolicy(func(name string, _ []string) bool {
+		return name == "x-apm-span"
+	})
+	inProp := map[string]string{"Authorization": "Bearer secret", "X-Partition-Key": "p-7", "X-Tenant-Id": "t-1"}
+	inHop := map[string]string{"Cookie": "sid=1", "X-Route-Chain": "edge-a"}
+	inMinted := []string{"X-Api-Key", "X-Sampled"}
+	inExcused := []string{"X-Access-Key", "X-Apm-Span", "X-Other-Denied"}
+
+	p := MockFilterParams{
+		AbsentPropagatedHeaders:  inProp,
+		AbsentHopMintedHeaders:   inHop,
+		AbsentMintedAgentKeys:    inMinted,
+		ExcusedAbsentHeaderNames: inExcused,
+	}
+	if err := p.ValidateAbsentAgentHeaderShape(); err != nil {
+		t.Fatalf("ValidateAbsentAgentHeaderShape() rejected valid-token headers: %v", err)
+	}
+	dropped := p.DropProtectedAbsentAgentHeaders()
+	wantDropped := []string{"authorization", "cookie", "x-access-key", "x-api-key", "x-other-denied"}
+	if !slices.Equal(dropped, wantDropped) {
+		t.Fatalf("DropProtectedAbsentAgentHeaders() = %v, want %v", dropped, wantDropped)
+	}
+	if len(p.AbsentPropagatedHeaders) != 2 || p.AbsentPropagatedHeaders["X-Tenant-Id"] != "t-1" || p.AbsentPropagatedHeaders["X-Partition-Key"] != "p-7" {
+		t.Fatalf("AbsentPropagatedHeaders after drop = %v", p.AbsentPropagatedHeaders)
+	}
+	if len(p.AbsentHopMintedHeaders) != 1 || p.AbsentHopMintedHeaders["X-Route-Chain"] != "edge-a" {
+		t.Fatalf("AbsentHopMintedHeaders after drop = %v", p.AbsentHopMintedHeaders)
+	}
+	if !slices.Equal(p.AbsentMintedAgentKeys, []string{"X-Sampled"}) {
+		t.Fatalf("AbsentMintedAgentKeys after drop = %v", p.AbsentMintedAgentKeys)
+	}
+	if !slices.Equal(p.ExcusedAbsentHeaderNames, []string{"X-Apm-Span"}) {
+		t.Fatalf("ExcusedAbsentHeaderNames after drop = %v", p.ExcusedAbsentHeaderNames)
+	}
+	// Caller-owned maps and slices must remain untouched.
+	if _, ok := inProp["Authorization"]; !ok {
+		t.Fatal("DropProtectedAbsentAgentHeaders mutated caller AbsentPropagatedHeaders map")
+	}
+	if _, ok := inHop["Cookie"]; !ok {
+		t.Fatal("DropProtectedAbsentAgentHeaders mutated caller AbsentHopMintedHeaders map")
+	}
+	if len(inMinted) != 2 || inMinted[0] != "X-Api-Key" {
+		t.Fatal("DropProtectedAbsentAgentHeaders mutated caller AbsentMintedAgentKeys slice")
+	}
+	if len(inExcused) != 3 || inExcused[0] != "X-Access-Key" {
+		t.Fatal("DropProtectedAbsentAgentHeaders mutated caller ExcusedAbsentHeaderNames slice")
+	}
+
+	// Malformed names (including HTTP/2 pseudo-header ':authority') still fail shape validation.
+	for _, bad := range []string{":authority", "", "   ", "bad name", "x-a:b", "x-a\r\n", strings.Repeat("a", MaxAbsentHeaderNameBytes+1)} {
+		if err := (MockFilterParams{ExcusedAbsentHeaderNames: []string{bad}}).ValidateAbsentAgentHeaderShape(); err == nil {
+			t.Errorf("ValidateAbsentAgentHeaderShape() accepted malformed name %q", bad)
+		}
+	}
+}
+
+func TestPresenceDiscriminatorDenyListAndTolerateFlag(t *testing.T) {
+	denied := []string{
+		"",
+		"   ",
+		"prefer",
+		"Prefer",
+		"api-version",
+		"api_version",
+		"API-Version",
+		"x-api-version",
+		"X-Api-Version",
+		"x-ms-continuation",
+		"X-MS-Continuation",
+		"x-tenant-id",
+		"tenant_id",
+		"X-Tenant-ID",
+		"x-http-method-override",
+		"X-HTTP-Method-Override",
+		"foo-continuation",
+		"x-custom-continuation",
+		"continuation",
+		"x-continuation-key",
+		"x-tenant-foo",
+		"x-tenant",
+		"my-tenant-bar",
+		"tenant-id",
+		"tenantid",
+		"tenant",
+	}
+	// With no policy registered, IsPass1AbsentHeaderDenied refuses every header
+	// name fail-closed (even ordinary telemetry headers).
+	RegisterAbsentHeaderNamePolicy(nil)
+	t.Cleanup(func() { RegisterAbsentHeaderNamePolicy(nil) })
+	for _, h := range []string{"x-apm-span", "X-Datadog-Origin", "x-vendor-trace", "x-custom-telemetry"} {
+		if !IsPass1AbsentHeaderDenied(h) {
+			t.Errorf("IsPass1AbsentHeaderDenied(%q) with nil policy = false, want true", h)
+		}
+	}
+
+	// Register a selective policy; presence discriminators and policy-denied
+	// headers (including X-Access-Key) must still be denied while policy-allowed
+	// non-discriminator headers are tolerated.
+	RegisterAbsentHeaderNamePolicy(func(name string, _ []string) bool {
+		return !IsProtectedHeader(name) && name != "x-access-key"
+	})
+
+	for _, h := range denied {
+		if !IsPresenceDiscriminatorHeader(h) {
+			t.Errorf("IsPresenceDiscriminatorHeader(%q) = false, want true", h)
+		}
+		if !IsPass1AbsentHeaderDenied(h) {
+			t.Errorf("IsPass1AbsentHeaderDenied(%q) = false, want true", h)
+		}
+	}
+
+	disallowed := []string{
+		"Authorization",
+		"Cookie",
+		"X-Api-Key",
+		"X-Access-Key",
+		"keploy-test-id",
+		"x-amz-date",
+		"grpc-status",
+		"grpc-trace-bin",
+		":authority",
+		"X-Hmac-Sha256",
+		"X-Shopify-Hmac-Sha256",
+		"Hmac",
+	}
+	for _, h := range disallowed {
+		if !IsPass1AbsentHeaderDenied(h) {
+			t.Errorf("IsPass1AbsentHeaderDenied(%q) = false, want true for disallowed header", h)
+		}
+	}
+
+	allowed := []string{
+		"x-apm-span",
+		"X-Datadog-Origin",
+		"x-vendor-trace",
+		"x-custom-telemetry",
+	}
+	for _, h := range allowed {
+		if IsPresenceDiscriminatorHeader(h) {
+			t.Errorf("IsPresenceDiscriminatorHeader(%q) = true, want false", h)
+		}
+		if IsPass1AbsentHeaderDenied(h) {
+			t.Errorf("IsPass1AbsentHeaderDenied(%q) = true, want false", h)
+		}
+	}
+
+	if (MockFilterParams{}).HasAbsentAgentHeaders() {
+		t.Fatal("zero MockFilterParams must have HasAbsentAgentHeaders() == false")
+	}
+	if !(MockFilterParams{TolerateAbsentHeaderKeys: true}).HasAbsentAgentHeaders() {
+		t.Fatal("MockFilterParams{TolerateAbsentHeaderKeys: true} must have HasAbsentAgentHeaders() == true")
+	}
+	if AnsweredAsAnother(AnswerHeaderAbsentTolerated) {
+		t.Fatalf("AnsweredAsAnother(%q) = true, want false", AnswerHeaderAbsentTolerated)
+	}
+	if (UnmatchedCall{Protocol: "HTTP", Answer: AnswerHeaderAbsentTolerated}).CountsAgainstTest() {
+		t.Fatalf("AnswerHeaderAbsentTolerated must not count against its test")
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/docker/docker/api/types/filters"
 	nativeDockerClient "github.com/docker/docker/client"
 	"go.keploy.io/server/v3/config"
+	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
 	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/agentargs"
@@ -181,6 +182,11 @@ func New(logger *zap.Logger, c *config.Config) (Client, error) {
 	}, nil
 }
 
+// HasDockerDaemon reports whether this Impl holds a live Docker API client.
+func (idc *Impl) HasDockerDaemon() bool {
+	return idc != nil && idc.APIClient != nil
+}
+
 // ExtractNetworksForContainer returns the list of all the networks that the container is a part of.
 // Note that if a user did not explicitly attach the container to a network, the Docker daemon attaches it
 // to a network called "bridge".
@@ -254,6 +260,33 @@ type Compose struct {
 	// ModifyComposeForAgent moves their dns*/extra_hosts to keploy-agent and
 	// strips the conflicting keys from each companion file.
 	extraFiles []*Compose
+
+	// composeDir is the directory containing the source compose file, used to
+	// resolve relative bind mounts and env_file paths.
+	composeDir string
+
+	// appTLSDir is the temporary directory staged by attachAppTrustToAgent and
+	// mounted read-only into keploy-agent; removed by CleanupAppTLSDir.
+	appTLSDir string
+}
+
+// AppTLSDir returns the host directory staging the app container's extracted
+// CA bundles, or empty when none was staged.
+func (c *Compose) AppTLSDir() string {
+	if c == nil {
+		return ""
+	}
+	return c.appTLSDir
+}
+
+// CleanupAppTLSDir removes any temporary host directory staged for the app's
+// extracted CA bundles. Safe to call multiple times or on a nil receiver.
+func (c *Compose) CleanupAppTLSDir() {
+	if c == nil || c.appTLSDir == "" {
+		return
+	}
+	_ = os.RemoveAll(c.appTLSDir)
+	c.appTLSDir = ""
 }
 
 // ResolvedServiceNames returns the sorted service keys across the full merged
@@ -388,6 +421,9 @@ func (idc *Impl) ReadComposeFile(filePath string) (*Compose, error) {
 	err = yaml.Unmarshal(data, &compose)
 	if err != nil {
 		return nil, err
+	}
+	if absPath, absErr := filepath.Abs(filePath); absErr == nil {
+		compose.composeDir = filepath.Dir(absPath)
 	}
 
 	return &compose, nil
@@ -981,8 +1017,11 @@ func extraFlagOn(args []string, name string) bool {
 // GenerateKeployAgentService creates a Docker Compose service configuration for keploy-agent
 // based on the SetupOptions and returns it as a yaml.Node that can be appended to a compose file
 func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Node, error) {
-	// Build the Docker image name
-	img := DockerConfig.DockerImage + ":v" + utils.Version
+	img, err := AgentImage()
+	if err != nil {
+		return nil, err
+	}
+	idc.logger.Debug("keploy agent compose service image", zap.String("image", img))
 
 	// Generate environment variables
 	envVars := []string{
@@ -1764,7 +1803,8 @@ func (idc *Impl) ModifyComposeForAgent(compose *Compose, opts models.SetupOption
 	if hookName == "" {
 		hookName = appContainerName
 	}
-	err = idc.modifyAppServiceForKeploy(compose, serviceName, hookName, opts.HostGateway)
+	skipTLSTrust := opts.ShouldSkipTLSTrustEnv()
+	err = idc.modifyAppServiceForKeployWithOptions(compose, serviceName, hookName, opts.HostGateway, skipTLSTrust)
 	if err != nil {
 		return fmt.Errorf("failed to modify app service: %w", err)
 	}
@@ -1772,9 +1812,17 @@ func (idc *Impl) ModifyComposeForAgent(compose *Compose, opts models.SetupOption
 }
 
 // modifyAppServiceForKeploy modifies the app service to depend on keploy-agent
-// and share namespaces. hostGateway says the daemon resolves host-gateway:
-// keploy-agent then maps host.docker.internal to it (moveExtraHostsToAgent).
+// and share namespaces with MITM TLS trust injection enabled.
 func (idc *Impl) modifyAppServiceForKeploy(compose *Compose, service, hookName string, hostGateway bool) error {
+	return idc.modifyAppServiceForKeployWithOptions(compose, service, hookName, hostGateway, false)
+}
+
+// modifyAppServiceForKeployWithOptions modifies the app service to depend on
+// keploy-agent and share namespaces. hostGateway says the daemon resolves
+// host-gateway: keploy-agent then maps host.docker.internal to it
+// (moveExtraHostsToAgent). skipTLSTrust omits MITM CA / trustStore env
+// injection when no MITM happens.
+func (idc *Impl) modifyAppServiceForKeployWithOptions(compose *Compose, service, hookName string, hostGateway, skipTLSTrust bool) error {
 	if compose.Services.Content == nil {
 		return fmt.Errorf("no services found in compose file")
 	}
@@ -1827,21 +1875,35 @@ func (idc *Impl) modifyAppServiceForKeploy(compose *Compose, service, hookName s
 			// Add or modify depends_on
 			idc.addOrUpdateDependsOn(serviceContentNode)
 			idc.addServiceListProperty(serviceContentNode, "volumes", fmt.Sprintf("%s:%s:ro", KeployTLSVolumeName, KeployTLSMountPath))
-			certPath := fmt.Sprintf("%s/ca.crt", KeployTLSMountPath)
-			trustStorePath := fmt.Sprintf("%s/truststore.jks", KeployTLSMountPath)
-			idc.addServiceEnvVar(serviceContentNode, "NODE_EXTRA_CA_CERTS", certPath)
 			if idc.mockAgentURL != "" {
 				idc.addServiceEnvVar(serviceContentNode, "KEPLOY_MOCK_AGENT", idc.mockAgentURL)
 				if token.Session() != "" {
 					idc.addServiceEnvVar(serviceContentNode, token.MockAgentTokenEnv, "${"+token.MockAgentTokenEnv+"}")
 				}
 			}
-			idc.addServiceEnvVar(serviceContentNode, "REQUESTS_CA_BUNDLE", certPath)
-			idc.addServiceEnvVar(serviceContentNode, "SSL_CERT_FILE", certPath)
-			idc.addServiceEnvVar(serviceContentNode, "CARGO_HTTP_CAINFO", certPath)
+			if !skipTLSTrust {
+				// Extract the app's existing trust roots (its JVM cacerts,
+				// custom -Djavax.net.ssl.trustStore, SSL_CERT_FILE,
+				// REQUESTS_CA_BUNDLE, certifi, OS CA bundle, and
+				// NODE_EXTRA_CA_CERTS) BEFORE replacing those env vars, and
+				// stage them into keploy-agent so ca.crt / truststore.jks /
+				// node-extra-ca.crt merge the app's trust with Keploy's CA.
+				hasNodeExtra := idc.attachAppTrustToAgent(compose, serviceContentNode, keployServiceNode, service)
 
-			javaOpts := fmt.Sprintf("-Djavax.net.ssl.trustStore=%s -Djavax.net.ssl.trustStorePassword=changeit", trustStorePath)
-			idc.appendServiceEnvVar(serviceContentNode, "JAVA_TOOL_OPTIONS", javaOpts)
+				certPath := fmt.Sprintf("%s/ca.crt", KeployTLSMountPath)
+				trustStorePath := fmt.Sprintf("%s/truststore.jks", KeployTLSMountPath)
+				nodeCertPath := fmt.Sprintf("%s/keploy-ca.crt", KeployTLSMountPath)
+				if hasNodeExtra {
+					nodeCertPath = fmt.Sprintf("%s/%s", KeployTLSMountPath, pTls.NodeExtraCAFile)
+				}
+				idc.addServiceEnvVar(serviceContentNode, "NODE_EXTRA_CA_CERTS", nodeCertPath)
+				idc.addServiceEnvVar(serviceContentNode, "REQUESTS_CA_BUNDLE", certPath)
+				idc.addServiceEnvVar(serviceContentNode, "SSL_CERT_FILE", certPath)
+				idc.addServiceEnvVar(serviceContentNode, "CARGO_HTTP_CAINFO", certPath)
+
+				javaOpts := fmt.Sprintf("-Djavax.net.ssl.trustStore=%s -Djavax.net.ssl.trustStorePassword=changeit", trustStorePath)
+				idc.appendServiceEnvVar(serviceContentNode, "JAVA_TOOL_OPTIONS", javaOpts)
+			}
 			// Add PID namespace sharing
 			idc.addServiceProperty(serviceContentNode, "pid", fmt.Sprintf("service:%s", "keploy-agent"))
 
@@ -1867,11 +1929,13 @@ func (idc *Impl) modifyAppServiceForKeploy(compose *Compose, service, hookName s
 	if len(compose.extraFiles) > 0 {
 		for _, extra := range compose.extraFiles {
 			if err := idc.stripConflictingAppKeysFromCompanion(extra, service, keployServiceNode); err != nil {
+				compose.CleanupAppTLSDir()
 				return err
 			}
 		}
 		if hostGateway {
 			if err := idc.moveExtraHostsToAgent(&yaml.Node{}, keployServiceNode, true); err != nil {
+				compose.CleanupAppTLSDir()
 				return err
 			}
 		}

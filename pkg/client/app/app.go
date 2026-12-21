@@ -140,6 +140,10 @@ type App struct {
 	composeInlineEnv map[string]string // leading inline NAME=value assignments from -c (set during SetupCompose)
 	composeFileEnv   string            // COMPOSE_FILE handed only to a wrapper command's child env (never exported to keploy's own process env)
 	composeContent   []byte            // in-memory compose YAML; set when InMemoryCompose is used
+	// composePrepareImageFn overrides how ensureComposeAppImage runs
+	// `docker compose build/pull <service>` in tests. When nil, it executes
+	// composeCommand directly.
+	composePrepareImageFn func(ctx context.Context, args []string, env []string, stdin []byte) error
 	// composeServices are the service keys of the compose source keploy actually
 	// runs — the user's services plus the injected agent. It is the set
 	// `docker compose down` targets, and the ONLY set the teardown sweep is
@@ -359,15 +363,17 @@ func (a *App) modifyDockerRun(_ context.Context) error {
 	}
 	a.cmd = utils.NewAppCommand(cmd)
 	tlsFlags += runVolumeFlags
-	tlsFlags += fmt.Sprintf("-e NODE_EXTRA_CA_CERTS=%s ", certPath)
-	tlsFlags += fmt.Sprintf("-e REQUESTS_CA_BUNDLE=%s ", certPath)
-	tlsFlags += fmt.Sprintf("-e SSL_CERT_FILE=%s ", certPath)
-	tlsFlags += fmt.Sprintf("-e CARGO_HTTP_CAINFO=%s ", certPath)
-	// For Java, we append to existing options if possible, or just set it.
-	// In CLI args, setting it blindly is usually safe as it overrides or adds.
-	// Ideally we would check if -e JAVA_TOOL_OPTIONS exists, but for now:
-	javaOpts := fmt.Sprintf("-Djavax.net.ssl.trustStore=%s -Djavax.net.ssl.trustStorePassword=changeit", trustStorePath)
-	tlsFlags += fmt.Sprintf("-e JAVA_TOOL_OPTIONS='%s' ", javaOpts)
+	if !a.opts.ShouldSkipTLSTrustEnv() {
+		tlsFlags += fmt.Sprintf("-e NODE_EXTRA_CA_CERTS=%s/keploy-ca.crt ", keployTLSMountPath)
+		tlsFlags += fmt.Sprintf("-e REQUESTS_CA_BUNDLE=%s ", certPath)
+		tlsFlags += fmt.Sprintf("-e SSL_CERT_FILE=%s ", certPath)
+		tlsFlags += fmt.Sprintf("-e CARGO_HTTP_CAINFO=%s ", certPath)
+		// For Java, we append to existing options if possible, or just set it.
+		// In CLI args, setting it blindly is usually safe as it overrides or adds.
+		// Ideally we would check if -e JAVA_TOOL_OPTIONS exists, but for now:
+		javaOpts := fmt.Sprintf("-Djavax.net.ssl.trustStore=%s -Djavax.net.ssl.trustStorePassword=changeit", trustStorePath)
+		tlsFlags += fmt.Sprintf("-e JAVA_TOOL_OPTIONS='%s' ", javaOpts)
+	}
 
 	if a.opts.MockMode && a.opts.AgentPort != 0 {
 		// The app shares the agent's network namespace, so a test can mark its own start and end here.
@@ -443,6 +449,11 @@ func (a *App) SetupCompose(ctx context.Context, extraArgs []string) error {
 	a.composeService = serviceInfo.AppServiceName
 	compose := serviceInfo.Compose
 
+	// Ensure the app image that will actually run is built or pulled before
+	// ModifyComposeForAgent inspects it to merge its trust roots with Keploy's
+	// MITM CA.
+	a.ensureComposeAppImage(ctx, paths, nil, scope, compose, serviceInfo.AppServiceName, composeCommandWantsBuild(a.cmd.WholeUnredacted()))
+
 	// The service is named by its KEY from here on, not by a.container: the
 	// file may write the app's container_name as a variable
 	// (`${APP_CONTAINER:-app}`), which only the resolved model matches.
@@ -451,6 +462,12 @@ func (a *App) SetupCompose(ctx context.Context, extraArgs []string) error {
 		utils.LogError(a.logger, err, "failed to modify compose for keploy integration")
 		return err
 	}
+	setupOK := false
+	defer func() {
+		if !setupOK {
+			compose.CleanupAppTLSDir()
+		}
+	}()
 	if HookImpl != nil {
 		changed, err := HookImpl.BeforeDockerComposeSetup(ctx, compose, serviceInfo.AppServiceName)
 		if err != nil {
@@ -506,6 +523,7 @@ func (a *App) SetupCompose(ctx context.Context, extraArgs []string) error {
 		rewrittenFiles = append(rewrittenFiles, newPath)
 	}
 	a.setComposeSource(newPath, nil, compose, rewrittenFiles...)
+	setupOK = true
 	a.composeInlineEnv = scope.Env
 	a.logger.Debug("Created new temporary docker-compose for keploy internal use", zap.String("path", newPath))
 
@@ -589,11 +607,22 @@ func (a *App) setupComposeInMemory(ctx context.Context, extraArgs []string) erro
 	a.opts.ExtraArgs = extraArgs
 	a.composeService = serviceInfo.AppServiceName
 
+	// Ensure the app image that will actually run is built or pulled before
+	// ModifyComposeForAgent inspects it to merge its trust roots with Keploy's
+	// MITM CA.
+	a.ensureComposeAppImage(ctx, nil, a.opts.InMemoryCompose, scope, compose, serviceInfo.AppServiceName, composeCommandWantsBuild(a.cmd.WholeUnredacted()))
+
 	// By its key, as the files path names it (SetupCompose).
 	if err := a.docker.ModifyComposeForAgent(compose, a.opts, serviceInfo.AppServiceName); err != nil {
 		utils.LogError(a.logger, err, "failed to modify in-memory compose for keploy integration")
 		return err
 	}
+	setupOK := false
+	defer func() {
+		if !setupOK {
+			compose.CleanupAppTLSDir()
+		}
+	}()
 
 	if HookImpl != nil {
 		changed, err := HookImpl.BeforeDockerComposeSetup(ctx, compose, serviceInfo.AppServiceName)
@@ -612,6 +641,7 @@ func (a *App) setupComposeInMemory(ctx context.Context, extraArgs []string) erro
 	}
 	a.composeFileEnv = ""
 	a.setComposeSource("", content, compose)
+	setupOK = true
 	a.composeInlineEnv = scope.Env
 
 	// Ensure the command uses stdin ("-f -"), its abort flags left out,
@@ -981,6 +1011,11 @@ func (a *App) ComposeDown() {
 	// The teardown's drains (utils.DrainErrGroupProgress) wait for it: the down stops
 	// keploy's agent with the stack, an agent's stop in progress
 	// (utils.BeginAgentStop), which ends on its own.
+	defer func() {
+		if a.composeDoc != nil {
+			a.composeDoc.CleanupAppTLSDir()
+		}
+	}()
 	if !a.useComposeLibrary() && len(a.composeContent) == 0 && len(a.composeFiles) == 0 && a.composeFile == "" {
 		return
 	}
@@ -1436,6 +1471,9 @@ func (a *App) sweepProjectNetworks(project string) {
 // It must be called AFTER ModifyComposeForAgent so the injected agent service
 // is in the set; the sweep is allowed to remove that one.
 func (a *App) setComposeSource(file string, content []byte, compose *docker.Compose, allFiles ...string) {
+	if a.composeDoc != nil && a.composeDoc != compose {
+		a.composeDoc.CleanupAppTLSDir()
+	}
 	a.composeFile = file
 	a.composeFiles = allFiles
 	a.composeContent = content
@@ -1474,29 +1512,7 @@ func (a *App) composeFileArgs() []string {
 // variables (`${VAR:?err}`, `COMPOSE_ENV_FILES`, `COMPOSE_DISABLE_ENV_FILE`,
 // custom network/image vars) that `sh -c` gave `up`.
 func (a *App) composeCommandEnv() []string {
-	inline := a.composeInlineEnv
-	if len(inline) == 0 {
-		return nil
-	}
-	env := os.Environ()
-	out := make([]string, 0, len(env)+len(inline))
-	for _, kv := range env {
-		if k, _, ok := strings.Cut(kv, "="); ok {
-			if _, overridden := inline[k]; overridden {
-				continue
-			}
-		}
-		out = append(out, kv)
-	}
-	keys := make([]string, 0, len(inline))
-	for k := range inline {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		out = append(out, k+"="+inline[k])
-	}
-	return out
+	return composeEnvWithInline(a.composeInlineEnv)
 }
 
 // composeCLICommand builds a compose CLI command (`down`, `ps`) targeting this

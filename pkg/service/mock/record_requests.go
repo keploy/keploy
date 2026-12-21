@@ -66,6 +66,11 @@ func (m *mockService) captureCases(captureCtx, persistCtx context.Context, name 
 		defer close(c.done)
 		for tc := range incoming {
 			seen.Add(1)
+			// Before the hook and the store: with omitClientAddr, the
+			// caller's address is kept nowhere.
+			if m.config.Record.OmitClientAddr {
+				tc.ClientAddr = ""
+			}
 			if err := m.hooks.BeforeTestCaseInsert(persistCtx, &rec.TestCaseContext{TestCase: tc, TestSetID: name}); err != nil {
 				m.logger.Debug("BeforeTestCaseInsert hook failed", zap.Error(err), zap.String("case", tc.Name))
 			}

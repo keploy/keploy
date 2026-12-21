@@ -17,7 +17,7 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/utils"
-	"go.keploy.io/server/v3/utils/plaintcp"
+	"go.keploy.io/server/v3/utils/bindaddr"
 
 	"go.keploy.io/server/v3/pkg/agent"
 	grpc "go.keploy.io/server/v3/pkg/agent/proxy/incoming/gRPC"
@@ -42,6 +42,13 @@ type IngressHook interface {
 	StartIngress(ctx context.Context, origPort, newPort uint16) error
 	// StopIngress tears down the ingress forwarder for the given original port.
 	StopIngress(origPort uint16) error
+}
+
+// AddrAwareIngressHook is an additive extension of IngressHook implemented by
+// ingress forwarders that bind only the exact address(es) the application
+// itself bound (never widening a 127.0.0.1 or ::1 bind to wildcard 0.0.0.0/[::]).
+type AddrAwareIngressHook interface {
+	StartIngressOnAddrs(ctx context.Context, origPort, newPort uint16, addrs []bindaddr.AppAddr) error
 }
 
 type IngressProxyManager struct {
@@ -356,6 +363,93 @@ func (pm *IngressProxyManager) StartIngressProxy(ctx context.Context, origAppPor
 		zap.Uint16("orig_port", origAppPort), zap.Uint16("new_port", newAppPort))
 }
 
+// StartIngressProxyOnAddr starts or extends an ingress forwarder for
+// origAppPort on the exact address appAddr observed from the application's
+// bind(2)/listen(2). If the port is already active with a different address
+// (for example nginx binding [::]:P with IPV6_V6ONLY=1 after 0.0.0.0:P, or
+// dual loopback [::1]:P after 127.0.0.1:P), the new address is added to the
+// existing forwarder; duplicate addresses are deduplicated as a no-op.
+func (pm *IngressProxyManager) StartIngressProxyOnAddr(ctx context.Context, origAppPort, newAppPort uint16, appAddr bindaddr.AppAddr) {
+	if ctx.Err() != nil {
+		return
+	}
+	pm.mu.Lock()
+	addrHook, ok := pm.ingressHook.(AddrAwareIngressHook)
+	if !ok {
+		pm.mu.Unlock()
+		pm.StartIngressProxy(ctx, origAppPort, newAppPort)
+		return
+	}
+	if _, active := pm.active[origAppPort]; active {
+		pm.mu.Unlock()
+		if origAppPort == newAppPort && pm.ingressSteers() {
+			pm.portHolder.KeepSteerTable()
+			return
+		}
+		// Port already active: add the new address (or no-op if already covered).
+		if err := addrHook.StartIngressOnAddrs(ctx, origAppPort, newAppPort, []bindaddr.AppAddr{appAddr}); err != nil {
+			if ctx.Err() == nil && !errors.Is(err, errIngressPortYielded) {
+				pm.logger.Warn("Could not add additional ingress listener address for port",
+					zap.Uint16("orig_port", origAppPort), zap.Uint16("new_port", newAppPort),
+					zap.String("addr", appAddr.String()), zap.Error(err))
+			}
+		}
+		return
+	}
+	if pm.ingressSteers() {
+		pm.active[origAppPort] = func() error { return nil }
+		pm.mu.Unlock()
+		pm.portHolder.KeepSteerTable()
+		pm.logger.Info("Started ingress forwarding",
+			zap.Uint16("orig_port", origAppPort), zap.Uint16("new_port", origAppPort),
+			zap.String("how", "steered: the application keeps its port"))
+		return
+	}
+	hook := pm.ingressHook
+	startDone := make(chan struct{})
+	started := false
+	pm.active[origAppPort] = func() error {
+		<-startDone
+		if !started {
+			return nil
+		}
+		return hook.StopIngress(origAppPort)
+	}
+	pm.mu.Unlock()
+
+	if err := addrHook.StartIngressOnAddrs(ctx, origAppPort, newAppPort, []bindaddr.AppAddr{appAddr}); err != nil {
+		close(startDone)
+		if ctx.Err() != nil {
+			pm.logger.Debug("Ingress forwarder start aborted; agent shutting down",
+				zap.Uint16("orig_port", origAppPort), zap.Uint16("new_port", newAppPort), zap.Error(err))
+		} else if errors.Is(err, errIngressPortYielded) {
+			pm.logger.Debug("Ingress forwarder not started: the port is another listener's",
+				zap.Uint16("orig_port", origAppPort), zap.Uint16("new_port", newAppPort), zap.Error(err))
+		} else {
+			pm.logger.Error("Ingress hook failed to start; verify hook configuration/permissions and required kernel features, or disable the custom ingress hook",
+				zap.Uint16("orig_port", origAppPort), zap.Uint16("new_port", newAppPort), zap.String("addr", appAddr.String()), zap.Error(err))
+		}
+		pm.mu.Lock()
+		delete(pm.active, origAppPort)
+		pm.mu.Unlock()
+		return
+	}
+	started = true
+	close(startDone)
+	if newAppPort != 0 {
+		pm.mu.Lock()
+		if _, ok := pm.active[origAppPort]; ok {
+			if pm.relocated == nil {
+				pm.relocated = make(map[uint16]uint16)
+			}
+			pm.relocated[origAppPort] = newAppPort
+		}
+		pm.mu.Unlock()
+	}
+	pm.logger.Info("Started ingress forwarding",
+		zap.Uint16("orig_port", origAppPort), zap.Uint16("new_port", newAppPort), zap.String("addr", appAddr.String()))
+}
+
 // AppListenPort is the port the app's own socket listens on for its port orig.
 // That is orig, unless the record hooks moved the app's bind elsewhere: then
 // it is the port the app was moved to. keploy's forwarder holds orig once it
@@ -424,8 +518,66 @@ func (pm *IngressProxyManager) ListenForIngressEvents(ctx context.Context) {
 		pm.logger.Debug("Intercepted application bind event",
 			zap.Uint32("pid", e.PID),
 			zap.Uint16("Orig_App_Port", e.OrigAppPort),
-			zap.Uint16("New_App_Port", e.NewAppPort))
+			zap.Uint16("New_App_Port", e.NewAppPort),
+			zap.Uint16("Bind_Kind", e.BindKind))
 
+		if pm.ingressSteers() {
+			pm.StartIngressProxy(ctx, e.OrigAppPort, e.NewAppPort)
+			continue
+		}
+		pm.mu.Lock()
+		_, isAddrAware := pm.ingressHook.(AddrAwareIngressHook)
+		pm.mu.Unlock()
+		if isAddrAware {
+			if e.BindKind == 0 {
+				// Older peers (e.g. enterprise macOS/Windows hooks before bind-address
+				// propagation) send PID/Family/OrigAppPort/NewAppPort with BindKind=0.
+				// Take the legacy StartIngressProxy path so cross-repo pin bumps stay
+				// rolling-upgrade safe instead of leaving the moved app port unserved.
+				pm.StartIngressProxy(ctx, e.OrigAppPort, e.NewAppPort)
+				continue
+			}
+			if e.BindKind == 7 {
+				// APP_BIND_V6_UNKNOWN: the app bound IPv6 wildcard [::] (e.g. Go
+				// ":8080", Java, Node, or an explicit IPV6_V6ONLY=1 listener), but
+				// IPV6_V6ONLY could not be read (such as when cgroup post_bind hooks
+				// were not attached). Log a WARN and start a dual-stack [::] forwarder
+				// so moved ports stay reachable rather than dead. Note: if the app
+				// explicitly set IPV6_V6ONLY=1 and post_bind was unavailable, this
+				// fallback accepts IPv4 too (matching the legacy wildcard forwarder);
+				// when post_bind is attached, the kernel emits BindKind=6 instead.
+				pm.logger.Warn("Ingress bind event had indeterminate IPV6_V6ONLY on [::]; falling back to dual-stack [::] forwarder",
+					zap.Uint32("pid", e.PID),
+					zap.Uint16("orig_port", e.OrigAppPort),
+					zap.Uint16("new_port", e.NewAppPort),
+					zap.Uint16("bind_kind", e.BindKind))
+				pm.StartIngressProxyOnAddr(ctx, e.OrigAppPort, e.NewAppPort, bindaddr.AppAddr{
+					Kind: bindaddr.AppBindV6Dual,
+					Addr: netip.IPv6Unspecified(),
+				})
+				continue
+			}
+			kind, ip, valid := e.BindAddrNetIP()
+			if !valid {
+				pm.logger.Error("Ingress bind event missing valid bind address; refusing to guess wildcard and starting no forwarder",
+					zap.Uint32("pid", e.PID),
+					zap.Uint16("orig_port", e.OrigAppPort),
+					zap.Uint16("new_port", e.NewAppPort),
+					zap.Uint16("bind_kind", e.BindKind))
+				continue
+			}
+			appAddr, err := bindaddr.NewAppAddr(bindaddr.AppBindKind(kind), ip)
+			if err != nil {
+				pm.logger.Error("Ingress bind event carried invalid bind address; refusing to start forwarder",
+					zap.Uint32("pid", e.PID),
+					zap.Uint16("orig_port", e.OrigAppPort),
+					zap.Uint16("new_port", e.NewAppPort),
+					zap.Error(err))
+				continue
+			}
+			pm.StartIngressProxyOnAddr(ctx, e.OrigAppPort, e.NewAppPort, appAddr)
+			continue
+		}
 		pm.StartIngressProxy(ctx, e.OrigAppPort, e.NewAppPort)
 	}
 	pm.logger.Debug("Stopping ingress event listener as the event channel was closed.")
@@ -442,11 +594,17 @@ type goTCPIngressHook struct {
 }
 
 type tcpForwarderState struct {
-	listener  net.Listener // at 0.0.0.0, the port's IPv4 calls
-	listener6 net.Listener // at [::], the port's IPv6 calls; nil with the hold (listenIngressIPv6)
+	mu        sync.Mutex
+	listener  net.Listener // primary (first) listener
+	listeners map[bindaddr.AppAddr]net.Listener
+	ctx       context.Context
 	cancel    context.CancelFunc
-	done      chan struct{} // closed when the accept loops exit
+	wg        sync.WaitGroup
+	done      chan struct{} // closed once ctx ends and all accept loops exit
+	stopped   bool
 }
+
+var _ AddrAwareIngressHook = (*goTCPIngressHook)(nil)
 
 // ingressTargetPollInterval is how often a call that waits for the app to
 // listen looks for its listener (appdial.go).
@@ -459,110 +617,236 @@ func newGoTCPIngressHook(pm *IngressProxyManager) *goTCPIngressHook {
 	}
 }
 
-func (h *goTCPIngressHook) StartIngress(ctx context.Context, origPort, newPort uint16) error {
-	// TODO : We will change this interface implementation to the IP
-	origAppAddr := "0.0.0.0:" + strconv.Itoa(int(origPort))
-	newAppAddr := "127.0.0.1:" + strconv.Itoa(int(newPort))
-	logger := h.pm.logger
-
-	// Bind the app's port and start forwarding at once, whether or not the
-	// app listens on its moved port yet: a call that comes before it does
-	// waits for its listener in its dial (dialApp), which no time ends. (The
-	// forwarder used to wait up to 3 s here, dialing the app on 25 ms tries:
-	// it only delayed the forwarder, a loaded host timed those tries out
-	// against an app that listened and logged a false WARN, and each start
-	// opened and closed a connection to the app.) When nothing holds the
-	// port until this bind (no hold: a kernel without sk_lookup, and the
-	// macOS and Windows agents), a call is refused only before it. When
-	// keploy holds the port from inside the app's bind (BPF sk_lookup), its
-	// park serves the port until this forwarder is registered below; the
-	// bind finds at once a port another listener holds already (not
-	// keploy's), and the hold yields it to that listener.
-	held := h.pm.ingressHeld()
-	listener, err := h.bindIngress(ctx, "tcp4", origAppAddr)
-	if err != nil {
-		if held && neterr.IsAddrInUse(err) {
-			return h.yieldIngressPort(origPort, newPort, "IPv4", err)
+func forwardTargetAddr(app bindaddr.AppAddr, newPort uint16) string {
+	portStr := strconv.Itoa(int(newPort))
+	switch app.Kind {
+	case bindaddr.AppBindV4:
+		if app.Addr.IsValid() && !app.Addr.IsUnspecified() {
+			return net.JoinHostPort(app.Addr.String(), portStr)
 		}
+		return "127.0.0.1:" + portStr
+	case bindaddr.AppBindV6:
+		if app.Addr.IsValid() && !app.Addr.IsUnspecified() {
+			return net.JoinHostPort(app.Addr.String(), portStr)
+		}
+		return net.JoinHostPort("::1", portStr)
+	default:
+		// AppBindV6Dual: dual-stack [::] accepts IPv4 127.0.0.1 (and appdial
+		// falls back to ::1 when needed).
+		return "127.0.0.1:" + portStr
+	}
+}
+
+func (h *goTCPIngressHook) StartIngress(ctx context.Context, origPort, newPort uint16) error {
+	// Legacy direct-call entry point (tests / non-addr-aware callers): preserve
+	// IPv4 wildcard + best-effort IPv6 wildcard semantics.
+	held := h.pm.ingressHeld()
+	v4Wild := bindaddr.AppAddr{Kind: bindaddr.AppBindV4, Addr: netip.IPv4Unspecified()}
+	if held {
+		return h.StartIngressOnAddrs(ctx, origPort, newPort, []bindaddr.AppAddr{v4Wild})
+	}
+	if err := h.StartIngressOnAddrs(ctx, origPort, newPort, []bindaddr.AppAddr{v4Wild}); err != nil {
 		return err
 	}
-	// With the hold, the forwarder listens on IPv4 only, so its bind does
-	// not find a listener that holds the port on IPv6 alone ([::1]:P, or
-	// [::]:P with IPV6_V6ONLY). The hold takes the port's IPv6 calls for the
-	// whole run where the app's sockets take IPv6 (an IPv6 socket on :: or on
-	// an IPv6 address; not one on a v4-mapped address, which takes IPv4
-	// only), so check each of those addresses as the app's own bind did:
-	// without keploy, that bind would have failed there.
+	// Best-effort IPv6 wildcard beside IPv4 when not held, matching previous
+	// behavior. Use AppBindV6Dual so addAddrsToForwarder binds [::]:origPort
+	// with IPV6_V6ONLY=1 beside 0.0.0.0:origPort while still forwarding to
+	// 127.0.0.1:<newPort> (legacy StartIngress does not know the app's family
+	// and may front an IPv4-only app on macOS/Windows where /proc/net is absent).
+	v6Dual := bindaddr.AppAddr{Kind: bindaddr.AppBindV6Dual, Addr: netip.IPv6Unspecified()}
+	if err := h.StartIngressOnAddrs(ctx, origPort, newPort, []bindaddr.AppAddr{v6Dual}); err != nil {
+		if neterr.IsAddrInUse(err) {
+			h.pm.logger.Debug("another listener holds the application's port on IPv6, so keploy leaves the port's IPv6 calls to it and takes only the port's IPv4 calls",
+				zap.Uint16("port", origPort), zap.String("family", "IPv6"), zap.Uint16("application_listens_on", newPort), zap.Error(err))
+		} else {
+			h.pm.logger.Debug("keploy cannot listen on the application's port over IPv6, so it takes only the port's IPv4 calls",
+				zap.Uint16("port", origPort), zap.Error(err))
+		}
+	}
+	return nil
+}
+
+func (h *goTCPIngressHook) StartIngressOnAddrs(ctx context.Context, origPort, newPort uint16, addrs []bindaddr.AppAddr) error {
+	if len(addrs) == 0 {
+		return errors.New("StartIngressOnAddrs requires at least one observed application bind address")
+	}
+	normAddrs := make([]bindaddr.AppAddr, 0, len(addrs))
+	for _, a := range addrs {
+		na, err := bindaddr.NewAppAddr(a.Kind, a.Addr)
+		if err != nil {
+			return err
+		}
+		normAddrs = append(normAddrs, na)
+	}
+	logger := h.pm.logger
+
+	// Fast path: if a forwarder already exists for origPort, add any new
+	// addresses not yet active (deduplicating duplicates and already-covered
+	// dual-stack wildcard listeners).
+	h.mu.Lock()
+	existing := h.forwarders[origPort]
+	h.mu.Unlock()
+	if existing != nil {
+		return h.addAddrsToForwarder(ctx, existing, origPort, newPort, normAddrs)
+	}
+
+	held := h.pm.ingressHeld()
+	type boundEntry struct {
+		app bindaddr.AppAddr
+		ln  net.Listener
+	}
+	var opened []boundEntry
+	closeOpened := func() {
+		for _, e := range opened {
+			_ = e.ln.Close()
+		}
+	}
+
+	for _, app := range normAddrs {
+		ln, err := h.bindIngressApp(ctx, app, origPort)
+		if err != nil {
+			closeOpened()
+			if held && neterr.IsAddrInUse(err) {
+				fam := "IPv4"
+				if app.Kind != bindaddr.AppBindV4 {
+					fam = "IPv6"
+				}
+				return h.yieldIngressPort(origPort, newPort, fam, err)
+			}
+			return err
+		}
+		opened = append(opened, boundEntry{app: app, ln: ln})
+	}
+
 	if held {
 		for _, addr := range h.pm.appIPv6Binds(origPort) {
+			alreadyBoundV6 := false
+			for _, e := range opened {
+				if e.app.Kind == bindaddr.AppBindV6Dual || (e.app.Kind == bindaddr.AppBindV6 && (e.app.Addr == addr || e.app.Addr.IsUnspecified())) {
+					alreadyBoundV6 = true
+					break
+				}
+			}
+			if alreadyBoundV6 {
+				continue
+			}
 			if perr := ingressIPv6Probe(addr, origPort); neterr.IsAddrInUse(perr) {
-				_ = listener.Close()
+				closeOpened()
 				return h.yieldIngressPort(origPort, newPort, "IPv6", fmt.Errorf("bind [%s]:%d: %w", addr, origPort, perr))
 			} else if perr != nil {
 				logger.Debug("could not check the application's port for an IPv6 listener; holding it", zap.Uint16("port", origPort), zap.Stringer("address", addr), zap.Error(perr))
 			}
 		}
 	}
-	var listener6 net.Listener
-	if !held {
-		listener6 = h.listenIngressIPv6(ctx, origPort, newPort)
-	}
 
-	// If the agent is shutting down (the context was canceled as it bound),
-	// release the port instead of starting the forwarder. A forwarder
-	// started during teardown (e.g. from a late/stale bind event) can
-	// outlive StopAll's snapshot and linger holding the app's port (commonly
-	// 8000), so the next record run's application fails to bind it with
-	// "address already in use" — the flaky port-8000 reuse failure. A
-	// canceled context means no ingress traffic will be served anyway.
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		_ = listener.Close()
-		if listener6 != nil {
-			_ = listener6.Close()
-		}
+		closeOpened()
 		logger.Debug("Skipping ingress forwarder start; agent context canceled (shutting down)",
-			zap.String("target", newAppAddr), zap.Error(ctxErr))
+			zap.Uint16("orig_port", origPort), zap.Error(ctxErr))
 		return ctxErr
 	}
 
-	// Steer the moved port's connections to this forwarder, now that it
-	// listens, instead of to the park (a no-op when nothing is held). The
-	// park stops seeing the port the moment this returns.
-	h.pm.registerIngressForwarder(origPort, listener)
+	// Register the primary listener with the Linux sk_lookup hold (no-op when
+	// nothing is held).
+	h.pm.registerIngressForwarder(origPort, opened[0].ln)
 
-	listeningOn := []string{origAppAddr}
-	if listener6 != nil {
-		listeningOn = append(listeningOn, listener6.Addr().String())
-	}
-	logger.Debug("Started Ingress forwarder", zap.Strings("listening_on", listeningOn), zap.String("forwarding_to", newAppAddr))
-	ctx, cancel := context.WithCancel(ctx)
+	fwdCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	// Shared with the park's calls to this port (portSem).
+	st := &tcpForwarderState{
+		listener:  opened[0].ln,
+		listeners: make(map[bindaddr.AppAddr]net.Listener, len(opened)),
+		ctx:       fwdCtx,
+		cancel:    cancel,
+		done:      done,
+	}
 	sem := h.pm.portSem(origPort)
-	var loops sync.WaitGroup
-	for _, l := range []net.Listener{listener, listener6} {
-		if l != nil {
-			loops.Add(1)
-			go func() {
-				defer loops.Done()
-				h.acceptIngress(ctx, l, newAppAddr, sem, origPort)
-			}()
-		}
+	listeningOn := make([]string, 0, len(opened))
+	for _, e := range opened {
+		st.listeners[e.app] = e.ln
+		listeningOn = append(listeningOn, e.ln.Addr().String())
+		targetAddr := forwardTargetAddr(e.app, newPort)
+		st.wg.Add(1)
+		go func(l net.Listener, dst string) {
+			defer st.wg.Done()
+			h.acceptIngress(fwdCtx, l, dst, sem, origPort)
+		}(e.ln, targetAddr)
 	}
 	go func() {
-		loops.Wait()
+		<-fwdCtx.Done()
+		// Synchronize with any in-flight addAddrsToForwarder holding st.mu
+		// before waiting on st.wg so Add and Wait can never race.
+		st.mu.Lock()
+		st.stopped = true
+		st.mu.Unlock()
+		st.wg.Wait()
 		close(done)
 	}()
 
 	h.mu.Lock()
-	h.forwarders[origPort] = &tcpForwarderState{
-		listener:  listener,
-		listener6: listener6,
-		cancel:    cancel,
-		done:      done,
-	}
+	h.forwarders[origPort] = st
 	h.mu.Unlock()
 
+	logger.Debug("Started Ingress forwarder", zap.Strings("listening_on", listeningOn), zap.Uint16("forwarding_to_port", newPort))
+	return nil
+}
+
+func (h *goTCPIngressHook) addAddrsToForwarder(ctx context.Context, st *tcpForwarderState, origPort, newPort uint16, addrs []bindaddr.AppAddr) error {
+	sem := h.pm.portSem(origPort)
+	for _, app := range addrs {
+		st.mu.Lock()
+		if st.stopped {
+			st.mu.Unlock()
+			return context.Canceled
+		}
+		if _, dup := st.listeners[app]; dup {
+			st.mu.Unlock()
+			continue
+		}
+		if _, hasDual := st.listeners[bindaddr.AppAddr{Kind: bindaddr.AppBindV6Dual, Addr: netip.IPv6Unspecified()}]; hasDual {
+			st.mu.Unlock()
+			continue
+		}
+		// If IPv4 0.0.0.0 is already open and the new event is dual-stack ::,
+		// downgrade to V6ONLY=1 on :: so the two listeners do not collide.
+		bindSpec := app
+		if app.Kind == bindaddr.AppBindV6Dual {
+			if _, hasV4Any := st.listeners[bindaddr.AppAddr{Kind: bindaddr.AppBindV4, Addr: netip.IPv4Unspecified()}]; hasV4Any {
+				bindSpec = bindaddr.AppAddr{Kind: bindaddr.AppBindV6, Addr: netip.IPv6Unspecified()}
+				if _, dup := st.listeners[bindSpec]; dup {
+					st.mu.Unlock()
+					continue
+				}
+			}
+		}
+		st.mu.Unlock()
+
+		ln, err := h.bindIngressApp(ctx, bindSpec, origPort)
+		if err != nil {
+			return err
+		}
+
+		st.mu.Lock()
+		if st.stopped || st.ctx.Err() != nil || ctx.Err() != nil {
+			st.mu.Unlock()
+			_ = ln.Close()
+			return context.Canceled
+		}
+		if _, dup := st.listeners[bindSpec]; dup {
+			st.mu.Unlock()
+			_ = ln.Close()
+			continue
+		}
+		st.listeners[bindSpec] = ln
+		targetAddr := forwardTargetAddr(app, newPort)
+		st.wg.Add(1)
+		go func(l net.Listener, dst string) {
+			defer st.wg.Done()
+			h.acceptIngress(st.ctx, l, dst, sem, origPort)
+		}(ln, targetAddr)
+		st.mu.Unlock()
+		h.pm.logger.Debug("Added Ingress forwarder listener",
+			zap.String("listening_on", ln.Addr().String()), zap.String("forwarding_to", targetAddr))
+	}
 	return nil
 }
 
@@ -670,71 +954,27 @@ func (h *goTCPIngressHook) StopIngress(origPort uint16) error {
 	// no-op when nothing is held; a closed socket leaves the sockhash by
 	// itself, so this only tidies the entry).
 	h.pm.unregisterIngressForwarder(origPort)
+	st.mu.Lock()
+	st.stopped = true
 	st.cancel()
-	_ = st.listener.Close()
-	if st.listener6 != nil {
-		_ = st.listener6.Close()
+	for _, l := range st.listeners {
+		_ = l.Close()
 	}
+	st.mu.Unlock()
 	<-st.done
 	return nil
 }
 
-// listenIngressIPv6 is, without the hold, the forwarder's listener for the
-// port's IPv6 calls: at [::]:P, IPv6 only (Go sets IPV6_V6ONLY for "tcp6"),
-// beside its IPv4 one at 0.0.0.0:P. With the hold there is none: the hold
-// takes the port's IPv6 calls, from the application's bind on, for the
-// whole run (its lookup can hand an IPv6 call only to an IPv6 socket, the
-// park's). Without it (a kernel without sk_lookup, and the macOS and Windows
-// agents) nothing else would take them: the application's bind on :: was
-// moved off the port, so its IPv6 calls were refused for the whole run, and
-// on a network with no IPv4 (a single-stack IPv6 Pod) every call is one. So
-// the forwarder takes them, whichever family the application listens on:
-// one that listens on IPv4 alone is reached over IPv6 too while keploy
-// records.
-//
-// Two listeners, not one on both families: the IPv4 one is the forwarder's
-// listener as it always was, so which other sockets can bind the port's
-// IPv4 beside it, and which the forwarder can bind beside, are unchanged on
-// every platform. A socket on both families does not keep others off the
-// port's IPv4 everywhere: on Windows a later bind of 0.0.0.0:P succeeds
-// beside one, and takes the port's IPv4 calls; on macOS one binds beside a
-// listener at 0.0.0.0:P.
-//
-// When another listener holds the port's IPv6 (at [::]:P, IPv6 only; on
-// Linux also at one IPv6 address), it keeps the port's IPv6 calls, as it did
-// before this change; when the bind fails for another reason (no IPv6
-// here), nothing takes them, as before. Either way the forwarder takes the
-// port's IPv4 calls alone, as it always did, and says why at debug level:
-// nothing is lost compared with before, as with the hold for an
-// application bound on IPv4 alone. nil in both cases.
-func (h *goTCPIngressHook) listenIngressIPv6(ctx context.Context, origPort, newPort uint16) net.Listener {
-	ln, err := h.bindIngress(ctx, "tcp6", net.JoinHostPort("::", strconv.Itoa(int(origPort))))
-	switch {
-	case err == nil:
-		return ln
-	case neterr.IsAddrInUse(err):
-		// On Windows the bind fails with WSAEADDRINUSE, which
-		// syscall.EADDRINUSE does not match.
-		h.pm.logger.Debug("another listener holds the application's port on IPv6, so keploy leaves the port's IPv6 calls to it and takes only the port's IPv4 calls",
-			zap.Uint16("port", origPort), zap.String("family", "IPv6"), zap.Uint16("application_listens_on", newPort), zap.Error(err))
-	default:
-		h.pm.logger.Debug("keploy cannot listen on the application's port over IPv6, so it takes only the port's IPv4 calls",
-			zap.Uint16("port", origPort), zap.Error(err))
-	}
-	return nil
-}
-
-// bindIngress binds the ingress forwarder's listener on addr: plain TCP (a Go
-// listener is MPTCP by default on a kernel with MPTCP, and the lookup's
-// sockhash cannot take an MPTCP socket), aborting if the context was canceled
-// while it bound so a late bind does not leave the port held.
-func (h *goTCPIngressHook) bindIngress(ctx context.Context, network, addr string) (net.Listener, error) {
+// bindIngressApp binds the ingress forwarder's listener on the exact observed
+// application address (plain TCP, never MPTCP), aborting if ctx was canceled
+// while binding so a late bind does not leave the port held.
+func (h *goTCPIngressHook) bindIngressApp(ctx context.Context, app bindaddr.AppAddr, port uint16) (net.Listener, error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
-	listener, err := plaintcp.Listen(ctx, network, addr)
+	listener, err := bindaddr.ListenAppTCP(ctx, app, port)
 	if err != nil {
-		return nil, fmt.Errorf("ingress proxy failed to listen on %s: %w", addr, err)
+		return nil, fmt.Errorf("ingress proxy failed to listen on %s:%d: %w", app, port, err)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		_ = listener.Close()
@@ -742,7 +982,7 @@ func (h *goTCPIngressHook) bindIngress(ctx context.Context, network, addr string
 	}
 	if _, ok := listener.(*net.TCPListener); !ok {
 		_ = listener.Close()
-		return nil, fmt.Errorf("listener on %s was not a TCP listener", addr)
+		return nil, fmt.Errorf("listener on %s:%d was not a TCP listener", app, port)
 	}
 	return listener, nil
 }
@@ -1073,12 +1313,13 @@ func (pm *IngressProxyManager) handleConnection(ctx context.Context, clientConn 
 	// behind a client-first preface read, and empty connections connect and
 	// close at the app just as without keploy.
 	finalAppAddr := pm.getActualDestination(ctx, clientConn, newAppAddr, logger)
-	upConn, err := pm.dialApp(ctx, finalAppAddr, clientConn)
+	upConn, shown, err := pm.dialApp(ctx, finalAppAddr, clientConn)
 	if err != nil {
 		pm.logAppDialFailure(logger, "Failed to connect to the application. Verify that the application is listening on the resolved address and port.",
 			err, zap.String("final_app_addr", finalAppAddr))
 		return
 	}
+	ctx = withShownCaller(ctx, shown)
 	defer func() {
 		_ = upConn.Close()
 	}()
@@ -1205,7 +1446,7 @@ func (r *replayConn) CloseWrite() error {
 
 func (pm *IngressProxyManager) ServeLive(ctx context.Context, conn net.Conn, upstream string, port uint16) {
 	if !pm.requests {
-		up, err := pm.dialApp(ctx, upstream, conn)
+		up, _, err := pm.dialApp(ctx, upstream, conn)
 		if err != nil {
 			pm.logger.Debug("the app is not reachable", zap.String("upstream", upstream), zap.Error(err))
 			return

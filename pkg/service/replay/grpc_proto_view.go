@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -289,21 +290,81 @@ func (v *grpcProtoView) noiseSchema() (*protoschema.Schema, protoreflect.Message
 // for "SHIPPED" or an RFC3339 timestamp would read something else entirely.
 // Such keys are left untranslated, and said once per method.
 func (r *Replayer) withNameNoiseAsFieldNumbers(tc *models.TestCase, view *grpcProtoView, testSetID string) *models.TestCase {
-	if tc == nil || view == nil {
+	return r.withNumberNoise(tc, view, r.readNameNoise(tc, view, testSetID))
+}
+
+// withNumberNoise is withNameNoiseAsFieldNumbers with the noise already
+// read.
+func (r *Replayer) withNumberNoise(tc *models.TestCase, view *grpcProtoView, nn nameNoise) *models.TestCase {
+	if len(nn.refused) > 0 && r.grpcSchemas.firstRefusal(view.method, nn.refused) {
+		r.logger.Warn("these gRPC noise entries name a field whose recorded value a pattern cannot be matched against (an enum, message, bytes, bool, sint, float or fixed-width field) and carry value patterns; list the field without a pattern, or by its field-number path",
+			zap.String("method", view.method), zap.Strings("noise", nn.refused))
+	}
+	if len(nn.added) == 0 {
 		return tc
+	}
+	out := *tc
+	out.Noise = make(map[string][]string, len(tc.Noise)+len(nn.added))
+	for k, v := range tc.Noise {
+		out.Noise[k] = v
+	}
+	// A key the test case spells in another case ("Body.8.1") stays too, and
+	// wins: the matcher folds keys, keeping the smallest (SplitNoise).
+	for k, v := range nn.added {
+		if _, exists := out.Noise[k]; !exists {
+			out.Noise[k] = v
+		}
+	}
+	return &out
+}
+
+// nameNoise is the configured noise (the run's global and test-set noise,
+// then the test case's own, which wins) that names a body field by field
+// name, read with the schema (readNameNoise):
+//   - added: each entry translated to its field-number key ("body.8.1");
+//   - guards: each field an entry with value patterns holds, by field-number
+//     path ("8.1"), with the entry as written ("body.createdAt.seconds"),
+//     translated or not (Unapplied: a pattern on a field its recorded value
+//     cannot be matched against, which then holds the field to no value). A
+//     learner reads them off the compared row (grpc.WithNoiseGuards,
+//     BodyResult.NoiseGuards) and leaves those fields to the entry's author.
+//     A field the test case or the run also names by number is left to that
+//     entry, which the matcher reports itself;
+//   - refused: the entries with patterns left untranslated.
+type nameNoise struct {
+	placed  bool // a schema read the names (none: unplaced, the matcher says)
+	added   map[string][]string
+	guards  map[string]models.NoiseGuard
+	refused []string
+}
+
+// readNameNoise reads nameNoise. A key with value patterns is translated
+// only for a field whose recorded text is the value a pattern was written
+// against (patternReadable): an enum is recorded as its number and a
+// message as its fields, so a pattern written for "SHIPPED" or an RFC3339
+// timestamp would read something else entirely.
+func (r *Replayer) readNameNoise(tc *models.TestCase, view *grpcProtoView, testSetID string) nameNoise {
+	if tc == nil || view == nil {
+		return nameNoise{}
 	}
 	md := view.noiseMessage()
 	if md == nil {
-		return tc
+		return nameNoise{}
 	}
 	global := r.config.Test.GlobalNoise.Global
 	if ts, ok := r.config.Test.GlobalNoise.Testsets[testSetID]; ok {
 		global = LeftJoinNoise(global, ts)
 	}
 	tcBody, _, _ := matcher.SplitNoise(tc.Noise, r.logger)
-	added := map[string][]string{}
-	var refused []string
-	translate := func(entries map[string][]string) {
+	// SplitNoise folds a key's case; a guard names it as written.
+	written := map[string]string{}
+	for k := range tc.Noise {
+		if rest, ok := strings.CutPrefix(strings.ToLower(k), "body."); ok {
+			written[rest] = k
+		}
+	}
+	nn := nameNoise{placed: true, added: map[string][]string{}, guards: map[string]models.NoiseGuard{}}
+	translate := func(entries map[string][]string, spelled func(key string) string) {
 		keys := make([]string, 0, len(entries))
 		for k := range entries {
 			keys = append(keys, k)
@@ -315,33 +376,53 @@ func (r *Replayer) withNameNoiseAsFieldNumbers(tc *models.TestCase, view *grpcPr
 			if !ok {
 				continue
 			}
-			if hasPatterns(patterns) && !patternReadable(fd) {
-				refused = append(refused, key)
-				continue
+			if hasPatterns(patterns) {
+				unapplied := !patternReadable(fd)
+				nn.guards[num] = models.NoiseGuard{Entry: spelled(key), Unapplied: unapplied}
+				if unapplied {
+					nn.refused = append(nn.refused, key)
+					continue
+				}
+			} else {
+				delete(nn.guards, num)
 			}
-			added["body."+num] = patterns
+			nn.added["body."+num] = patterns
 		}
 	}
-	translate(global["body"]) // first: the test case's own entries win below
-	translate(tcBody)
-	if len(refused) > 0 && r.grpcSchemas.firstRefusal(view.method, refused) {
-		r.logger.Warn("these gRPC noise entries name a field whose recorded value a pattern cannot be matched against (an enum, message, bytes, bool, sint, float or fixed-width field) and carry value patterns; list the field without a pattern, or by its field-number path",
-			zap.String("method", view.method), zap.Strings("noise", refused))
+	// First: the test case's own entries win below.
+	translate(global["body"], func(key string) string { return "body." + key })
+	translate(tcBody, func(key string) string {
+		if k, ok := written[key]; ok {
+			return k
+		}
+		return "body." + key
+	})
+	// A translated entry is compared under unless the test case names the
+	// field by number in that very spelling ("body.8.1"), which then keeps
+	// its own place (withNumberNoise): the guard is that entry, which the
+	// matcher names itself. An entry left untranslated holds nothing, so a
+	// guard by number in any spelling or source is the one that held the
+	// field.
+	byNumber := func(spellings ...string) bool {
+		for _, entries := range []map[string][]string{tcBody, global["body"]} {
+			for _, s := range spellings {
+				if _, ok := entries[s]; ok {
+					return true
+				}
+			}
+		}
+		return false
 	}
-	if len(added) == 0 {
-		return tc
-	}
-	out := *tc
-	out.Noise = make(map[string][]string, len(tc.Noise)+len(added))
-	for k, v := range tc.Noise {
-		out.Noise[k] = v
-	}
-	for k, v := range added {
-		if _, exists := out.Noise[k]; !exists {
-			out.Noise[k] = v
+	for num, g := range nn.guards {
+		if g.Unapplied && byNumber(num, "decoded_data."+num) {
+			delete(nn.guards, num)
+			continue
+		}
+		if _, kept := written[num]; !g.Unapplied && kept {
+			delete(nn.guards, num)
 		}
 	}
-	return &out
+	return nn
 }
 
 func hasPatterns(patterns []string) bool {
@@ -448,7 +529,10 @@ const encodingOnlyNote = "the decoded fields are equal: the bodies differ only i
 // compareGRPCWithSchemas is the gRPC comparison both replay sites run. The
 // verdict is the field-number comparison of the recorded bodies; the schemas
 // only (a) translate noise written by field name into field numbers, (b) say
-// which repeated fields are maps (compared in any order), (c) let a body
+// which repeated fields are maps (compared in any order) and, with the
+// recorded schema alone, which are repeated scalars (compared as their
+// elements however packed: in any order when test.ignoreOrdering is on, in
+// order when it is off, as a JSON array), (c) let a body
 // difference be graded as a JSON one, and (d) show a failure's bodies with
 // field names in Result.GrpcDecode.
 //
@@ -459,10 +543,24 @@ const encodingOnlyNote = "the decoded fields are equal: the bodies differ only i
 func (r *Replayer) compareGRPCWithSchemas(tc *models.TestCase, actual *models.GrpcResp, testSetID string, emitFailureLogs, noPassLine, failedOnItsOwn bool) (bool, *models.Result) {
 	failedElsewhere := noPassLine
 	view := r.grpcProtoViewFor(tc, testSetID)
-	compared := r.withNameNoiseAsFieldNumbers(tc, view, testSetID)
+	nn := r.readNameNoise(tc, view, testSetID)
+	compared := r.withNumberNoise(tc, view, nn)
 	extra := []grpcMatcher.MatchOption{grpcMatcher.WithWarnOnce(r.grpcSchemas.firstWarning)}
+	if nn.placed {
+		extra = append(extra, grpcMatcher.WithNoiseGuards(nn.guards))
+	}
 	if grade, md := view.noiseSchema(); grade != nil {
-		extra = append(extra, grpcMatcher.WithUnorderedFieldSet(r.grpcSchemas.walk(grade, view.method, md).mapSet))
+		walked := r.grpcSchemas.walk(grade, view.method, md)
+		extra = append(extra, grpcMatcher.WithUnorderedFieldSet(walked.mapSet))
+		if grade == view.expected {
+			// Only with the schema the recording was read with, as the
+			// learner's shapes (FieldShapes): another one's repeated
+			// scalar may have been a string when recorded. Its elements
+			// compare however packed, in order or not as
+			// test.ignoreOrdering says (keploy/enterprise#4091: the
+			// user's ordering contract holds with protos as without).
+			extra = append(extra, grpcMatcher.WithPackedFieldSet(walked.packed))
+		}
 		// Grading reads both sides with ONE schema, the one the noise is
 		// read with, as the verdict compares them by field number: read with
 		// two, a renamed field would look removed on one side and added on
@@ -555,11 +653,20 @@ type schemaWalk struct {
 	// keys are entry keys, and the well-known types whose JSON is not their
 	// fields.
 	opaque []string
+	// opaqueNums are the same fields by field-number path ("4", "2.3").
+	opaqueNums []string
+	// shapes are the fields a name path can reach, by field-number path:
+	// what each is, for a learner of noise by field number.
+	shapes map[string]models.GrpcFieldShape
 	// visited counts the fields walked and well-known map paths generated (at
 	// most maxWalkFields).
 	visited int
 	// mapSet is maps as the set the comparison reads, built once per walk.
 	mapSet map[string]bool
+	// packed are the repeated scalar fields, by field-number path, those
+	// inside a map's value included (which shapes leaves out), as the set
+	// the comparison reads (grpcMatcher.WithPackedFieldSet).
+	packed map[string]models.GrpcFieldShape
 	// complete says every field a name path can reach was visited. A
 	// recursive type is followed maxTypeRepeats levels deep and the walk
 	// stops after maxWalkFields fields, so a deeper map keeps its order (as
@@ -584,7 +691,7 @@ const (
 // first; the messages inside map values, where only nested maps matter, after,
 // so the budget running out there cannot hide them.
 func walkSchema(md protoreflect.MessageDescriptor) schemaWalk {
-	w := schemaWalk{complete: true}
+	w := schemaWalk{complete: true, shapes: map[string]models.GrpcFieldShape{}, packed: map[string]models.GrpcFieldShape{}}
 	seen := map[protoreflect.FullName]int{}
 	type deferred struct {
 		m      protoreflect.MessageDescriptor
@@ -626,11 +733,23 @@ func walkSchema(md protoreflect.MessageDescriptor) schemaWalk {
 			if namePrefix != "" {
 				nm = namePrefix + "." + nm
 			}
+			if !mapsOnly && !fd.IsMap() {
+				w.shapes[np] = fieldShape(fd)
+			}
+			if !fd.IsMap() && fd.IsList() {
+				// Inside a map's value too (mapsOnly), where no name
+				// path reaches: its elements compare however packed
+				// all the same.
+				if shape := fieldShape(fd); shape.Kind == models.GrpcFieldScalar {
+					w.packed[np] = shape
+				}
+			}
 			switch {
 			case fd.IsMap():
 				w.maps = append(w.maps, np)
 				if !mapsOnly {
 					w.opaque = append(w.opaque, nm)
+					w.opaqueNums = append(w.opaqueNums, np)
 				}
 				// A map's value may be a message holding maps of its own:
 				// entries are field 1 (key) and 2 (value).
@@ -644,6 +763,7 @@ func walkSchema(md protoreflect.MessageDescriptor) schemaWalk {
 			case fd.Message() != nil && jsonIsNotItsFields[fd.Message().FullName()]:
 				if !mapsOnly {
 					w.opaque = append(w.opaque, nm)
+					w.opaqueNums = append(w.opaqueNums, np)
 				}
 				// Their own maps are fixed: not walked, as Struct recurses
 				// through Value without end. Each path counts against the
@@ -669,11 +789,42 @@ func walkSchema(md protoreflect.MessageDescriptor) schemaWalk {
 	}
 	sort.Strings(w.maps)
 	sort.Strings(w.opaque)
+	sort.Strings(w.opaqueNums)
 	w.mapSet = make(map[string]bool, len(w.maps))
 	for _, p := range w.maps {
 		w.mapSet[p] = true
 	}
 	return w
+}
+
+// fieldShape is what fd is, as a learner of noise by field number reads it
+// (models.GrpcFieldShape). A field has implicit presence when it is a
+// singular scalar, string or bytes with no presence of its own (proto3, not
+// optional): absent from the wire exactly when it holds its default.
+func fieldShape(fd protoreflect.FieldDescriptor) models.GrpcFieldShape {
+	shape := models.GrpcFieldShape{Kind: models.GrpcFieldScalar}
+	switch {
+	case fd.Message() != nil:
+		shape.Kind = models.GrpcFieldMessage
+	case fd.Kind() == protoreflect.StringKind:
+		shape.Kind = models.GrpcFieldString
+	case fd.Kind() == protoreflect.BytesKind:
+		shape.Kind = models.GrpcFieldBytes
+	}
+	shape.ImplicitPresence = fd.Message() == nil && !fd.IsList() && !fd.HasPresence()
+	shape.Repeated = fd.IsList()
+	shape.Bool = fd.Kind() == protoreflect.BoolKind
+	switch fd.Kind() {
+	case protoreflect.Int32Kind, protoreflect.Uint32Kind, protoreflect.Sint32Kind, protoreflect.EnumKind:
+		shape.Varint32 = true
+	}
+	switch fd.Kind() {
+	case protoreflect.Fixed32Kind, protoreflect.Sfixed32Kind, protoreflect.FloatKind:
+		shape.Width = 4
+	case protoreflect.Fixed64Kind, protoreflect.Sfixed64Kind, protoreflect.DoubleKind:
+		shape.Width = 8
+	}
+	return shape
 }
 
 // wellKnownMapPaths are the map fields of a well-known type whose JSON is not
@@ -757,10 +908,14 @@ func (g *grpcSchemas) walk(s *protoschema.Schema, method string, md protoreflect
 // failed on its status, headers or message count, or one whose assertions
 // replaced the comparison) the first (MessageIndex: which message of a
 // stream). bodiesCompared is false when assertions replaced the comparison.
-// The verdict and BodyResult -- the recorded protoscope the comparison read,
-// which reports and noise learners consume -- are not touched. Both sides
-// are decoded or neither is: a recorded side with no schema leaves both as
-// recorded, with the reason. The console's diff, printed by the comparison,
+// The verdict and BodyResult -- the protoscope the comparison read, as it
+// canonicalized it (fields sorted; a repeated scalar's elements one per
+// line, however they were packed, when the recorded schema was read; with
+// order ignored, a repeated field's elements sorted too), which reports and
+// noise
+// learners consume -- are not touched. Both sides are decoded or neither
+// is: a recorded side with no schema leaves both as recorded, with the
+// reason. The console's diff, printed by the comparison,
 // shows the recorded form.
 func (r *Replayer) showGrpcBodiesDecoded(res *models.Result, view *grpcProtoView, expMsgs, actMsgs []models.GrpcLengthPrefixedMessage, bodiesCompared bool) {
 	if res == nil || view == nil {
@@ -790,6 +945,17 @@ func (r *Replayer) showGrpcBodiesDecoded(res *models.Result, view *grpcProtoView
 	}
 	info := &models.GrpcDecodeInfo{Note: view.note, MessageIndex: row}
 	res.GrpcDecode = info
+	// The recorded schema's field shapes, whenever the noise is read with
+	// it, whether or not the bodies can be shown decoded: the comparison
+	// read its repeated scalars by them (compareGRPCWithSchemas:
+	// WithPackedFieldSet), and a learner of noise reads them so.
+	if ns, md := view.noiseSchema(); ns != nil && ns == view.expected && md != nil {
+		walked := r.grpcSchemas.walk(ns, view.method, md)
+		// A copy: the walk is shared by every result of the run.
+		info.OpaqueFields, info.OpaqueFieldsComplete = slices.Clone(walked.opaque), walked.complete
+		info.OpaqueFieldNumbers = slices.Clone(walked.opaqueNums)
+		info.FieldShapes = maps.Clone(walked.shapes)
+	}
 	if view.expected == nil || view.actual == nil {
 		// Each side that has no schema says why: both reasons when neither
 		// has one, as either upload alone decodes nothing.
@@ -808,13 +974,6 @@ func (r *Replayer) showGrpcBodiesDecoded(res *models.Result, view *grpcProtoView
 	}
 	info.ExpectedJSON, info.ActualJSON = string(exp.JSON), string(act.JSON)
 	info.Expected, info.Actual = view.expectedLabel, view.actualLabel
-	// Tied to what the noise is translated with, which is the recorded
-	// schema whenever the bodies are shown decoded.
-	if ns, md := view.noiseSchema(); ns == view.expected && md != nil {
-		walked := r.grpcSchemas.walk(ns, view.method, md)
-		// A copy: the walk is shared by every result of the run.
-		info.OpaqueFields, info.OpaqueFieldsComplete = slices.Clone(walked.opaque), walked.complete
-	}
 	info.ExpectedUnknownFields, info.ActualUnknownFields = exp.UnknownFields, act.UnknownFields
 	if differs && sameJSON(exp.JSON, act.JSON) {
 		info.Note = encodingOnlyNote

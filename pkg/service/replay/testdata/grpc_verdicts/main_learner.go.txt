@@ -1,0 +1,45 @@
+package replay
+
+import (
+	"fmt"
+	"strings"
+
+	matcherUtils "go.keploy.io/server/v3/pkg/matcher"
+	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
+	"go.keploy.io/server/v3/pkg/models"
+)
+
+// learnGrpcNoise: k8s-proxy's learner before this change (origin/main):
+// grpc.NoiseBodies, matcher.BodyNoiseFromJSONDiff, grpc.TranslatablePaths.
+func learnGrpcNoise(res models.Result, tc *models.TestCase, ignoreOrdering bool) (keys []string, refused string) {
+	e, a, why, _ := grpcMatcher.NoiseBodies(res)
+	if why != "" {
+		return nil, why
+	}
+	paths, skipped := matcherUtils.BodyNoiseFromJSONDiff(e, a, bodyNoiseOf(tc), ignoreOrdering)
+	var opaque []string
+	complete := false
+	if d := res.GrpcDecode; d != nil {
+		opaque, complete = d.OpaqueFields, d.OpaqueFieldsComplete
+	}
+	paths, dropped := grpcMatcher.TranslatablePaths(paths, e, opaque, complete)
+	if len(skipped) > 0 || len(dropped) > 0 {
+		return nil, fmt.Sprint(skipped, dropped)
+	}
+	for _, p := range paths {
+		keys = append(keys, "body."+p)
+	}
+	return keys, ""
+}
+
+// bodyNoiseOf is a test case's body noise as an auto-replay's learner
+// takes it: by path, "body." taken off.
+func bodyNoiseOf(tc *models.TestCase) map[string][]string {
+	out := map[string][]string{}
+	for k, p := range tc.Noise {
+		if rest, ok := strings.CutPrefix(k, "body."); ok {
+			out[rest] = p
+		}
+	}
+	return out
+}

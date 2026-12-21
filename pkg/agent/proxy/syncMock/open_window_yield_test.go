@@ -486,7 +486,7 @@ func checkHoldCounts(t *testing.T, mgr *SyncMockManager) {
 	defer mgr.mu.Unlock()
 	var all int64
 	shared := 0
-	for _, h := range mgr.held {
+	for _, h := range mgr.held.all() {
 		all += h.size
 		if h.owner != nil {
 			shared++
@@ -908,7 +908,7 @@ func TestMocksHeldBehindAClaimShareOneRecord(t *testing.T) {
 
 			mgr.mu.Lock()
 			records := map[*resolvedWindow]bool{}
-			for _, h := range mgr.held {
+			for _, h := range mgr.held.all() {
 				if h.owner != nil {
 					records[h.owner] = true
 					if h.owner.testName != "test-stream" {
@@ -916,7 +916,7 @@ func TestMocksHeldBehindAClaimShareOneRecord(t *testing.T) {
 					}
 				}
 			}
-			held, buffered := len(mgr.held), len(mgr.buffer)
+			held, buffered := mgr.held.len(), len(mgr.buffer)
 			mgr.mu.Unlock()
 			if held != 10 || buffered != 0 {
 				t.Fatalf("%d held and %d buffered, want all 10 held for the claimant, with the window they go back to", held, buffered)

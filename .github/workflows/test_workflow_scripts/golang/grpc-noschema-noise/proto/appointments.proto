@@ -1,0 +1,37 @@
+// The schema of app/main.go's answer, for step 6 of the lane alone: the app
+// itself has no .proto and writes its answer as raw bytes.
+syntax = "proto3";
+
+package appointments.v1;
+
+service AppointmentService {
+  rpc CreateAppointment(CreateAppointmentRequest) returns (CreateAppointmentResponse);
+}
+
+message CreateAppointmentRequest {
+  string patient_id = 1;
+}
+
+message Booking {
+  string id = 9;
+  string at = 10;
+}
+
+message Slot {
+  string slot = 8;
+}
+
+message Room {
+  string name = 1;
+  uint64 number = 2;
+}
+
+message CreateAppointmentResponse {
+  string message = 1;
+  int32 status = 2;
+  Booking booking = 5;
+  Slot slot = 7;
+  repeated Room rooms = 11;
+  double fee = 12;
+  repeated int32 codes = 13;
+}

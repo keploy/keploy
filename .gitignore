@@ -91,6 +91,10 @@ testdata
 !pkg/platform/yaml/testdb/testdata/**
 !pkg/platform/yaml/reportdb/testdata/
 !pkg/platform/yaml/reportdb/testdata/**
+# Recorded gRPC bodies of the sample apps, with their protos, and the
+# verdicts main gave them: a verdict that changes must name its rule.
+!pkg/service/replay/testdata/
+!pkg/service/replay/testdata/**
 # A mysqlclient connection to MariaDB as a relay captured it: recorded and
 # replayed, it must be served byte for byte as the server sent it.
 !pkg/agent/proxy/integrations/mysql/replayer/testdata/

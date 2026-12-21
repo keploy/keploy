@@ -47,6 +47,11 @@ type Agent struct {
 	// serves asks from; nil is the agent process's own (netnames.Default),
 	// the one its proxy reads.
 	netNames *netnames.Store
+	// warnedDroppedHeaders records header names already logged at Warn when
+	// dropped from /updatemockparams absent-header excusal rules so a version
+	// skew logs once per header name per agent run rather than once per test.
+	warnedDroppedMu      sync.Mutex
+	warnedDroppedHeaders map[string]struct{}
 }
 
 // agentReadyFilePath is the path MakeAgentReady writes on success. It
@@ -184,6 +189,7 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		r.Get("/mockerrors", a.GetMockErrors)
 		r.Get("/ids", a.HandleIDs)
 		r.Get("/variables", a.HandleTestVariables)
+		r.Get("/excusedabsentheaders", a.HandleExcusedAbsentHeaders)
 		r.Post("/test-capture/begin", a.BeginTestErrorCapture)
 		r.Post("/test-window/close", a.CloseActiveTestWindow)
 		// Per-test scope API for `keploy mock record|replay` — a user's test
@@ -271,10 +277,17 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		r.Post("/hooks/after-test-run", a.HandleAfterTestRun)
 		r.Post("/hooks/app-starts-anew", a.HandleAppStartsAnew)
 		r.Post("/hooks/clock-run", a.HandleClockRun)
+		if d.OpenCallsHandler != nil {
+			r.Get("/open-calls", d.OpenCallsHandler)
+		}
 	})
 }
 
-type DefaultRoutes struct{}
+type DefaultRoutes struct {
+	// OpenCallsHandler, when non-nil, serves GET /agent/open-calls.
+	// Leaving it nil keeps the route unregistered (HTTP 404).
+	OpenCallsHandler http.HandlerFunc
+}
 
 type RouteHook interface {
 	New(r chi.Router, agent agent.Service, logger *zap.Logger)
@@ -747,6 +760,25 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		return // Important: return after handling the error
 	}
 
+	// Take over any test cases buffered by a prior recording-owner handoff
+	// (and any handoff-gap overflow/TTL drops counted via NoteNotHandedOn).
+	// StartIncomingProxy has already cancelled and joined the handoff drainer,
+	// so both the slice and the drop count are frozen before notHandedOnBefore
+	// is snapshotted below.
+	var handoffCases []*models.TestCase
+	var handoffNotHandedOn uint64
+	var handoffReturner interface{ ReturnHandoffTestCases([]*models.TestCase) }
+	if h, ok := a.svc.(interface {
+		TakeHandoffTestCases() ([]*models.TestCase, uint64)
+	}); ok {
+		handoffCases, handoffNotHandedOn = h.TakeHandoffTestCases()
+	}
+	if hr, ok := a.svc.(interface{ ReturnHandoffTestCases([]*models.TestCase) }); ok {
+		handoffReturner = hr
+	}
+	var handoffRemaining atomic.Int64
+	handoffRemaining.Store(int64(len(handoffCases)))
+
 	trackedW, untrackProgress := trackFrameProgress(w, r)
 	defer untrackProgress()
 	w = trackedW
@@ -766,9 +798,9 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "multipart/mixed; boundary="+mw.Boundary())
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	// Test cases built and not yet taken here wait in tc: a stop's drain
-	// waits for them (syncMock BacklogBefore).
-	defer syncmgr.Get().WatchTestCaseQueue(func() int { return len(tc) })()
+	// Test cases built and not yet taken here wait in tc (and any handoff
+	// backlog not yet written): a stop's drain waits for them (BacklogBefore).
+	defer syncmgr.Get().WatchTestCaseQueue(func() int { return len(tc) + int(handoffRemaining.Load()) })()
 
 	// A recording whose stop was noted (syncMock.NoteStop) has ended once
 	// the next one's stream attaches, and once this one's stream ends: the
@@ -875,7 +907,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 	sessionLost := func() (notHandedOn, unnamed, tlsRelayed uint64, drops syncmgr.SessionDrops) {
 		if !lostRead {
 			lostRead = true
-			notHandedOnLost = syncmgr.Get().NotHandedOn() - notHandedOnBefore
+			notHandedOnLost = (syncmgr.Get().NotHandedOn() - notHandedOnBefore) + handoffNotHandedOn
 			unnamedLost = syncmgr.Get().UnnamedCallerConns() - unnamedBefore
 			tlsRelayedLost = syncmgr.Get().TLSRelayedConns() - tlsRelayedBefore
 			mocksDropped = syncmgr.Get().DropsSince(dropMark)
@@ -981,6 +1013,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 			return true
 		}
 		if _, left := leftovers[tcReqTime.UnixNano()]; left && !tcReqTime.IsZero() {
+			syncmgr.Get().NoteLeftOut(tcReqTime, tcRespTime)
 			a.logger.Debug("Test case left out: its request was in flight across the stop of a recording that has ended",
 				zap.Time("request_time", tcReqTime))
 			return true
@@ -1020,6 +1053,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		mockDropped := syncmgr.Get().WasMockDroppedForTC(t.AgentName())
 
 		if hasPressure || hasOrphan || mockDropped {
+			syncmgr.Get().NoteLeftOut(spanFrom, spanTo)
 			tcsSuppressedSoFar++
 			// A stop cut's span is recorded before its orphan span
 			// (SyncMockManager.RecordStopCutWindow): one this orphan check
@@ -1534,6 +1568,46 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 			zap.Uint64("connections_relayed_tls", tlsRelayedConns))
 		endedBy = "end"
 	}
+	deliverTestCase := func(t *models.TestCase) bool {
+		if dropIfInverted(t) {
+			return true
+		}
+		if hold == nil {
+			return send(t)
+		}
+		// One that is final at once goes at once; behind held ones, it
+		// waits for the tick, which looks at them all.
+		wasEmpty := hold.Len() == 0
+		hold.Add(t, "", "")
+		if wasEmpty {
+			return release()
+		}
+		// Held from here: a stop's drain must know before the tick.
+		syncmgr.Get().NoteHeld(hold.Oldest())
+		return true
+	}
+	// Deliver any test cases retained across a prior owner handoff first (FIFO)
+	// before pulling newer items from tc. If this stream closes mid-backlog,
+	// return the unsent tail to the handoff buffer so a back-to-back handoff
+	// does not silently lose it.
+	for idx, ht := range handoffCases {
+		if r.Context().Err() != nil {
+			if handoffReturner != nil {
+				handoffReturner.ReturnHandoffTestCases(handoffCases[idx:])
+			}
+			handoffRemaining.Store(0)
+			return
+		}
+		handoffRemaining.Add(-1)
+		if !deliverTestCase(ht) {
+			if handoffReturner != nil && idx+1 < len(handoffCases) {
+				handoffReturner.ReturnHandoffTestCases(handoffCases[idx+1:])
+			}
+			handoffRemaining.Store(0)
+			return
+		}
+	}
+	handoffCases = nil
 	for {
 		var tickC <-chan time.Time
 		if holdTick != nil {
@@ -1589,27 +1663,9 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			if dropIfInverted(t) {
-				continue
+			if !deliverTestCase(t) {
+				return
 			}
-			if hold == nil {
-				if !send(t) {
-					return
-				}
-				continue
-			}
-			// One that is final at once goes at once; behind held ones, it
-			// waits for the tick, which looks at them all.
-			wasEmpty := hold.Len() == 0
-			hold.Add(t, "", "")
-			if wasEmpty {
-				if !release() {
-					return
-				}
-				continue
-			}
-			// Held from here: a stop's drain must know before the tick.
-			syncmgr.Get().NoteHeld(hold.Oldest())
 		}
 	}
 }
@@ -2096,7 +2152,9 @@ func (a *Agent) HandleGracefulShutdown(w http.ResponseWriter, r *http.Request) {
 	// stopping.go). Any other client's app (docker compose, a k8s sidecar's)
 	// goes on running through the stop.
 	ctx := r.Context()
-	if RecordingClients() > 0 {
+	if r.Header.Get(models.RecordHandoffHeader) == "true" {
+		ctx = models.WithRecordHandoff(ctx)
+	} else if RecordingClients() > 0 {
 		ctx = models.WithDrainsAfterStop(ctx)
 	}
 	if err := a.svc.SetGracefulShutdown(ctx); err != nil {

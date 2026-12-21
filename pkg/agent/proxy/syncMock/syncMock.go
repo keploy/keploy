@@ -223,6 +223,7 @@ type SyncMockManager struct {
 	// mu guards buffer, firstReqSeen, memoryPause, mappingChan,
 	// recentWindows, resolvedTestCount.
 	mu          sync.Mutex
+	lockID      atomic.Uint64
 	buffer      []*models.Mock
 	mappingChan chan<- models.TestMockMapping
 	// mappingsOwed is what a stop waits for of the mapping stream
@@ -333,6 +334,11 @@ type SyncMockManager struct {
 	// open[0]. A per-test mock requested at or after its start may be one of
 	// theirs, so no reaper drops it (see held). Guarded by mu.
 	open windowHeap
+	// yieldedOpen counts open windows that have called Yield (yieldAt != 0).
+	// When 0 (always true in proxyless / DaemonSet mode), openClaimLocked
+	// reduces to an O(1) check on the min-heap root instead of an O(W) scan.
+	// Guarded by mu.
+	yieldedOpen int
 	// lastWindowEnd is when the latest window ended, and givenUpInFlight
 	// how many windows were given up while their requests are still in
 	// flight (noteGivenUpInFlightLocked; stampOutsideRequestsLocked).
@@ -352,6 +358,13 @@ type SyncMockManager struct {
 	// drains, until it has ended (EndStoppedRecording), which gives up those
 	// still open (LostToStop). Guarded by mu.
 	stopFound map[*Window]struct{}
+	// stopLeftoverSpans records [start, end] spans of stopFound windows that
+	// closed normally between NoteStop and EndStoppedRecording while OnPrune
+	// was set, where end is max(stopAt, close instant from m.now()), so
+	// EndStoppedRecording fails closed on any deferred cuts inside [start, end]
+	// (including post-stop tails before End) before retiring remaining deferred
+	// cuts to OnPrune. Unused (nil) when OnPrune is unset. Guarded by mu.
+	stopLeftoverSpans []stopLeftoverSpan
 	// stopAt is the latest instant a stop not yet ended was noted at
 	// (NoteStop), zero when none is; endedStopAt is the last ended stop's
 	// (EndStoppedRecording). recording counts the recordings that have
@@ -413,7 +426,7 @@ type SyncMockManager struct {
 	// window may own any more (endWindowLocked); MaxHeldBytes bounds it, with
 	// the holds of the process's other managers (fitHoldLocked, settlePool),
 	// and memory pressure empties it (giveUpForPressureLocked). Guarded by mu.
-	held []heldMock
+	held heldTree
 	// heldCut is the mocks held at the stale cutoff (droppedOutsideAnyWindow)
 	// that the hold let go of with no window taking them (dropHeldLocked),
 	// each with the recording it was let go in: a request in flight with no
@@ -465,6 +478,17 @@ type SyncMockManager struct {
 	// later recording's stream (handOwedLocked); goneLetGo, its late mocks
 	// let go so (goneLocked).
 	owedLetGo, goneLetGo atomic.Uint64
+	// Unhooked drop counters exposed via DropBreakdown for accounting
+	// conservation (paths that invoke neither OnPrune nor OnDrop).
+	givenUpHeldDrops         atomic.Uint64
+	givenUpDeferredDrops     atomic.Uint64
+	evictedDeferredRetired   atomic.Uint64
+	endSharedLossWipes       atomic.Uint64
+	owedStopLetGo            atomic.Uint64
+	endRecordingBufferDrops  atomic.Uint64
+	pressureDroppedCountable atomic.Uint64
+	noRecordingDrops         atomic.Uint64
+	refusedAtStopDrops       atomic.Uint64
 	// lossTallies are the tallies open (OpenLossTally): each counts the
 	// losses told while it is open, less those of them taken back. lossEpoch
 	// is the number of tallies ever opened, the last one's epoch; a window
@@ -795,13 +819,23 @@ type SyncMockManager struct {
 	// then. deferredCutSpans + deferredCutEvicted provide a fail-safe if
 	// stubs are evicted by count, budget, or memory pressure. Guarded by
 	// sharedLossMu.
-	deferredCutMocks      []deferredCutMock
-	deferredCutBytes      int64
-	deferredCutPooled     int64
-	deferredCutSpans      Spans
-	deferredCutEvicted    bool
-	deferredCutEnded      bool
-	deferredCutEndedEpoch uint64
+	deferredCutMocks        []deferredCutMock
+	deferredCutBytes        int64
+	deferredCutPooled       int64
+	deferredCutSpans        Spans
+	deferredCutEvicted      bool
+	deferredCutEvictedCount uint64
+	deferredCutEnded        bool
+	deferredCutEndedEpoch   uint64
+	// pendingPrunes holds compact, fixed-cap pending-prune entries moved out of
+	// deferredCutMocks at CheckedBefore or budget/count-cap eviction when
+	// OnPrune is set (zero hold-pool charge). Guarded by sharedLossMu.
+	pendingPrunes pendingPruneLedger
+	// refusedKept records kept test case windows refused on any path
+	// (SendingTestCase, SendTestCaseOfDests, NoteLeftOut) when OnPrune is set,
+	// so deferred stale cuts arriving after a refusal still fire OnDrop
+	// fail-closed regardless of event order. Guarded by sharedLossMu.
+	refusedKept Spans
 	// canDeferCutDrop, when set (SetCanDeferCutDrop), decides whether a
 	// stale-cut mock belongs solely to this manager's recording and may defer
 	// OnDrop until a kept test case hits it. Nil means every per-test mock
@@ -903,6 +937,10 @@ type SyncMockManager struct {
 	// onDrop is told of each mock dropped on the way to outChan, but an
 	// answer the client never read (OnDrop, toldDropped).
 	onDrop atomic.Pointer[func(*models.Mock)]
+	// onPrune is told of each mock intentionally pruned as a duplicate leftover
+	// or stale cut provably needed by no kept window, disjoint from OnDrop
+	// (OnPrune, toldPruned, toldPrunedOne).
+	onPrune atomic.Pointer[func(*models.Mock, PruneReason)]
 	// asyncMatcher identifies egress mocks belonging to a configured async
 	// lane (SetAsyncMatcher). Evaluated once per mock in AddMock (outside mu)
 	// to tag TestModeInfo.IsAsyncLane without mutating Spec.Async.
@@ -1547,6 +1585,16 @@ func (m *SyncMockManager) servedToAnyTest(mock *models.Mock, owner string) bool 
 	}
 	dest, known := m.mockDest(mock)
 	return !known || m.beforeFirstTestCase(req, dest)
+}
+
+// BeforeFirstTestCase reports whether a request timestamped at req was sent
+// before the earliest non-revoked test case sent to dest (or while no test
+// case has been sent to dest yet). Lock-free.
+func (m *SyncMockManager) BeforeFirstTestCase(req time.Time, dest string) bool {
+	if m == nil {
+		return true
+	}
+	return m.beforeFirstTestCase(req, m.destKey(dest))
 }
 
 // beforeFirstTestCase reports whether req is before the earliest window
@@ -2593,6 +2641,37 @@ func (m *SyncMockManager) toldDropped(mock *models.Mock) {
 	}
 }
 
+// recordPrunedLocked records mk on t when an OnPrune callback is installed,
+// skipping nil and undelivered answers. Zero allocations when onPrune is unset.
+// Caller holds m.mu.
+func (m *SyncMockManager) recordPrunedLocked(t *dropTally, mk *models.Mock) {
+	if m.onPrune.Load() == nil || t == nil || mk == nil || mk.IsUndelivered() {
+		return
+	}
+	t.pruned = append(t.pruned, mk)
+}
+
+// toldPrunedOne tells OnPrune's fn of one intentionally pruned mock with
+// reason, skipping nil and undelivered answers. Called with no lock held so
+// callbacks may take external locks or call methods on m (such as GetDropStats)
+// without deadlock.
+func (m *SyncMockManager) toldPrunedOne(mock *models.Mock, reason PruneReason) {
+	if mock == nil || mock.IsUndelivered() {
+		return
+	}
+	if fn := m.onPrune.Load(); fn != nil {
+		(*fn)(mock, reason)
+	}
+}
+
+// toldPruned tells OnPrune's fn of each intentionally pruned mock with reason.
+// Called with no lock held.
+func (m *SyncMockManager) toldPruned(pruned []*models.Mock, reason PruneReason) {
+	for _, mk := range pruned {
+		m.toldPrunedOne(mk, reason)
+	}
+}
+
 // dropOut counts and says a mock dropped on its way to a consumer that could
 // not take it (why), and records its owner (recordDroppedTCFor): with a revoke
 // only if epoch, the drop's, is still the current channel's. Called with no
@@ -2692,7 +2771,17 @@ func (m *SyncMockManager) openSharedLocked(from time.Time, epoch uint64) leftOut
 	// What is kept ended before from: a later loss moves the span only
 	// earlier, so it may still need it.
 	left := leftOut{from: from}
-	left.revoked = m.sentTCs.revokeReaching(from, time.Time{}, m.revokeCapable.Load(), func(name string) { m.recordDroppedTCFor(name, epoch) })
+	hasPrune := m.onPrune.Load() != nil
+	left.revoked = m.sentTCs.revokeReachingWithWindow(from, time.Time{}, m.revokeCapable.Load(), func(name string, start, end time.Time, open bool) {
+		m.recordDroppedTCFor(name, epoch)
+		if hasPrune {
+			refStart := start
+			if open {
+				refStart = beforeAnyRequest
+			}
+			m.refusedKept.Record(refStart, end)
+		}
+	})
 	left.unnamedThrough = m.sentTCs.unnamedReaching(from)
 	m.noteFirstSentLocked()
 	return left
@@ -2794,7 +2883,7 @@ const staleCutoffWhy = "the buffer's stale cutoff: a per-test mock more than 7 s
 // an unread answer, or one no test needs (neededByNone), leaves out none.
 // shared says it was one any test may need.
 func (m *SyncMockManager) leaveOutCut(mock *models.Mock, epoch uint64, named func(string)) (left leftOut, shared bool) {
-	left, shared, _ = m.leaveOutCutDeferred(mock, epoch, named, false)
+	left, shared, _, _ = m.leaveOutCutDeferred(mock, epoch, named, false, false)
 	return left, shared
 }
 
@@ -2804,26 +2893,38 @@ func (m *SyncMockManager) leaveOutCut(mock *models.Mock, epoch uint64, named fun
 // test case whose window holds the mock is still revoked; deferred is returned
 // true only when no kept test case was immediately proved to own the mock (so
 // OnDrop is deferred until a later SendingTestCase leaves a kept test out for
-// it, and stays silent if none ever does).
-func (m *SyncMockManager) leaveOutCutDeferred(mock *models.Mock, epoch uint64, named func(string), deferDrop bool) (left leftOut, shared, deferred bool) {
+// it, and OnPrune fires only once the recording ends cleanly via
+// EndStoppedRecording). settledPrune is true when OnPrune is set and
+// neededByNone proves no test in this recording needs the mock (regardless of
+// discarded span or givenUp).
+func (m *SyncMockManager) leaveOutCutDeferred(mock *models.Mock, epoch uint64, named func(string), deferDrop, givenUp bool) (left leftOut, shared, deferred, settledPrune bool) {
 	// Defence in depth: callers preserve async-lane and open-at-stop mocks
 	// before stale-cut eviction, so keep the invariant here that one never
 	// leaves out tests.
-	if mock.IsUndelivered() || isOpenAtStopMock(mock) || mock.TestModeInfo.IsAsyncLane || m.neededByNone(mock, epoch) {
-		return leftOut{}, false, deferDrop
+	if mock.IsUndelivered() || isOpenAtStopMock(mock) || mock.TestModeInfo.IsAsyncLane {
+		return leftOut{}, false, deferDrop, false
+	}
+	if m.neededByNone(mock, epoch) {
+		if m.onPrune.Load() != nil {
+			// Provably needed by no test in this recording (ServedByCopy),
+			// regardless of whether the mock lay in a discarded span or came
+			// from a given-up hold.
+			return leftOut{}, false, true, true
+		}
+		return leftOut{}, false, deferDrop, false
 	}
 	if m.servedToAnyTest(mock, "") {
-		return m.leaveOutAfter(mock, "", epoch, staleCutoffWhy), true, false
+		return m.leaveOutAfter(mock, "", epoch, staleCutoffWhy), true, false, false
 	}
 	at := mock.Spec.ReqTimestampMock
-	left, deferred = m.leaveOutSpanDeferred(mock, at, at, &m.cutLost, epoch, staleCutoffWhy, named, deferDrop)
-	return left, false, deferred
+	left, deferred = m.leaveOutSpanDeferred(mock, at, at, &m.cutLost, epoch, staleCutoffWhy, named, deferDrop, givenUp)
+	return left, false, deferred, false
 }
 
 // leaveOutSpan is leaveOutOver over [from, to], recorded in spans, telling
 // named of each test case it revokes.
 func (m *SyncMockManager) leaveOutSpan(mock *models.Mock, from, to time.Time, spans *Spans, epoch uint64, why string, named func(string)) leftOut {
-	left, _ := m.leaveOutSpanDeferred(mock, from, to, spans, epoch, why, named, false)
+	left, _ := m.leaveOutSpanDeferred(mock, from, to, spans, epoch, why, named, false, false)
 	return left
 }
 
@@ -2833,9 +2934,10 @@ const (
 )
 
 type deferredCutMock struct {
-	at    time.Time
-	mock  *models.Mock
-	bytes int64
+	at      time.Time
+	mock    *models.Mock
+	bytes   int64
+	givenUp bool
 }
 
 // deferredCutStub returns a lightweight *models.Mock keeping only the fields
@@ -2882,29 +2984,205 @@ func (m *SyncMockManager) syncDeferredPoolLocked(p *holdPool) {
 }
 
 // clearDeferredCutMocksForPressure releases all deferred cut stubs under memory
-// pressure and refunds their bytes to the shared hold pool. deferredCutSpans
-// and deferredCutEvicted stay set so a kept test case overlapping a dropped
-// mock still fires OnDrop fail-closed.
+// pressure and refunds their bytes to the shared hold pool. When OnPrune is
+// set, non-givenUp intentional prunes move into the fixed-cap pendingPrunes
+// ledger (zero hold-pool charge) so a pressure spike does not turn prior dedup
+// prunes into uncounted losses while still firing OnDrop fail-closed if a kept
+// test overlaps them. givenUp entries (and all entries when OnPrune is unset)
+// move into deferredCutSpans with deferredCutEvicted set so a kept test case
+// overlapping a dropped mock still fires OnDrop fail-closed.
 func (m *SyncMockManager) clearDeferredCutMocksForPressure() {
+	hasPrune := m.onPrune.Load() != nil
 	m.sharedLossMu.Lock()
 	if len(m.deferredCutMocks) > 0 {
+		for _, entry := range m.deferredCutMocks {
+			if hasPrune && !entry.givenUp {
+				pk, pv := stubPod(entry.mock)
+				m.pendingPrunes.add(entry.at, pk, pv)
+				continue
+			}
+			m.deferredCutSpans.Record(entry.at, entry.at)
+			m.deferredCutEvictedCount++
+			m.deferredCutEvicted = true
+		}
 		clear(m.deferredCutMocks)
 		m.deferredCutMocks = nil
 		m.deferredCutBytes = 0
-		m.deferredCutEvicted = true
 		m.syncDeferredPoolLocked(nil)
 	}
 	m.sharedLossMu.Unlock()
 }
 
-// markDeferredCutRecordingEnded prevents late cuts for the just-ended recording
-// epoch (for example, between a DaemonSet drain's end and runtime
-// deregistration) from charging new deferred stubs back into the shared pool.
-func (m *SyncMockManager) markDeferredCutRecordingEnded(epoch uint64) {
+// stubPod extracts cloned pod metadata attribution (if present) from a
+// deferred cut stub so compact pendingPruneEntry records retain homogeneous
+// per-pod attribution without retaining full stub maps.
+func stubPod(mock *models.Mock) (key, val string) {
+	if mock == nil || len(mock.Spec.Metadata) == 0 {
+		return "", ""
+	}
+	if v := mock.Spec.Metadata["keploy.pod"]; v != "" {
+		return "keploy.pod", strings.Clone(v)
+	}
+	if v := mock.Spec.Metadata["keploy_mock_pod"]; v != "" {
+		return "keploy_mock_pod", strings.Clone(v)
+	}
+	if v := mock.Spec.Metadata["pod"]; v != "" {
+		return "pod", strings.Clone(v)
+	}
+	return "", ""
+}
+
+// pendingPrunePodStub builds a lightweight read-only stub representing a
+// compact pendingPruneEntry (or one per-pod slice of it) for OnPrune or
+// fail-closed OnDrop delivery.
+func pendingPrunePodStub(start, end time.Time, podKey, pod string) *models.Mock {
+	var md map[string]string
+	if podKey != "" && pod != "" {
+		md = map[string]string{podKey: pod}
+	}
+	return &models.Mock{
+		Spec: models.MockSpec{
+			Metadata:         md,
+			ReqTimestampMock: start,
+			ResTimestampMock: end,
+		},
+	}
+}
+
+// forEachPendingPruneStub expands a compact pendingPruneEntry into read-only
+// stubs carrying per-pod attribution (plus any unattributed remainder),
+// invoking fn(stub, n) with sum(n) == e.count.
+func forEachPendingPruneStub(e pendingPruneEntry, fn func(stub *models.Mock, n uint64)) {
+	if len(e.podCounts) == 0 {
+		fn(pendingPrunePodStub(e.start, e.end, e.podKey, e.pod), e.count)
+		return
+	}
+	var attributed uint64
+	for _, pc := range e.podCounts {
+		if pc.count == 0 {
+			continue
+		}
+		fn(pendingPrunePodStub(e.start, e.end, pc.key, pc.pod), pc.count)
+		attributed += pc.count
+	}
+	if e.count > attributed {
+		fn(pendingPrunePodStub(e.start, e.end, "", ""), e.count-attributed)
+	}
+}
+
+// retireDeferredCutMocksAtRecordingEnd marks the ended recording epoch so late
+// cuts report immediately rather than re-charging the shared pool and settles
+// all deferred-cut state for the ended recording, refunding pool bytes.
+//
+// When OnPrune is unset, it preserves the exact fail-closed OnDrop behavior
+// (moving buffered stubs into deferredCutSpans with deferredCutEvicted = true
+// so a later FlushDeferredCutDrops still fires OnDrop).
+//
+// When OnPrune is set, no test case of this recording can be checked again:
+// remaining non-givenUp buffered stubs and compact pendingPrunes entries are
+// provably unneeded and invoke OnPrune(..., PruneReasonOutsideWindow) after
+// releasing sharedLossMu; buffered givenUp stubs settle into
+// GivenUpDeferredDrops; and any pressure/givenUp fail-closed evictions
+// (deferredCutEvictedCount) settle into EvictedDeferredRetired with
+// deferredCutSpans cleared so a later FlushDeferredCutDrops or endSharedLoss
+// never double-counts them.
+func (m *SyncMockManager) retireDeferredCutMocksAtRecordingEnd(epoch uint64) {
+	if m.onPrune.Load() == nil {
+		m.sharedLossMu.Lock()
+		m.deferredCutEnded = true
+		m.deferredCutEndedEpoch = epoch
+		if n := len(m.deferredCutMocks); n > 0 {
+			for _, entry := range m.deferredCutMocks {
+				m.deferredCutSpans.Record(entry.at, entry.at)
+			}
+			m.deferredCutEvictedCount += uint64(n)
+			clear(m.deferredCutMocks)
+			m.deferredCutMocks = nil
+			m.deferredCutBytes = 0
+			m.deferredCutEvicted = true
+			m.syncDeferredPoolLocked(nil)
+		}
+		if pending := m.pendingPrunes.drainAll(); len(pending) > 0 {
+			for _, e := range pending {
+				m.deferredCutSpans.Record(e.start, e.end)
+				m.deferredCutEvictedCount += e.count
+			}
+			m.deferredCutEvicted = true
+		}
+		m.sharedLossMu.Unlock()
+		return
+	}
+
+	var retired []*models.Mock
 	m.sharedLossMu.Lock()
 	m.deferredCutEnded = true
 	m.deferredCutEndedEpoch = epoch
+	if len(m.deferredCutMocks) > 0 {
+		retired = make([]*models.Mock, 0, len(m.deferredCutMocks))
+		for _, entry := range m.deferredCutMocks {
+			if entry.givenUp {
+				m.givenUpDeferredDrops.Add(1)
+				continue
+			}
+			retired = append(retired, entry.mock)
+		}
+		clear(m.deferredCutMocks)
+		m.deferredCutMocks = nil
+		m.deferredCutBytes = 0
+		m.syncDeferredPoolLocked(nil)
+	}
+	retiredPending := m.pendingPrunes.drainAll()
+	if m.deferredCutEvictedCount > 0 {
+		m.evictedDeferredRetired.Add(m.deferredCutEvictedCount)
+		m.deferredCutEvictedCount = 0
+	}
+	m.deferredCutSpans.reset()
+	m.deferredCutEvicted = false
 	m.sharedLossMu.Unlock()
+	m.toldPruned(retired, PruneReasonOutsideWindow)
+	for _, e := range retiredPending {
+		forEachPendingPruneStub(e, func(stub *models.Mock, n uint64) {
+			for c := uint64(0); c < n; c++ {
+				m.toldPrunedOne(stub, PruneReasonOutsideWindow)
+			}
+		})
+	}
+}
+
+type stopLeftoverSpan struct {
+	start time.Time
+	end   time.Time
+}
+
+// dropStopLeftoverDeferredCuts records each stop-in-flight request window
+// [start, max(stopAt, closeInstant)] in refusedKept and notifies OnDrop for
+// any overlapping deferred stale cuts across deferredCutMocks, pendingPrunes,
+// and deferredCutSpans before EndStoppedRecording settles heldCut and retires
+// remaining deferred cuts to OnPrune. Caller holds neither mu nor sharedLossMu.
+func (m *SyncMockManager) dropStopLeftoverDeferredCuts(spans []stopLeftoverSpan, stopAt time.Time) {
+	if len(spans) == 0 || m.onPrune.Load() == nil {
+		return
+	}
+	var dropped []*models.Mock
+	m.sharedLossMu.Lock()
+	for _, sp := range spans {
+		if sp.start.IsZero() {
+			continue
+		}
+		end := sp.end
+		if end.Before(stopAt) {
+			end = stopAt
+		}
+		if end.Before(sp.start) {
+			end = sp.start
+		}
+		m.refusedKept.Record(sp.start, end)
+		dropped = append(dropped, m.takeDeferredCutDropsLocked(sp.start, end)...)
+	}
+	m.sharedLossMu.Unlock()
+	for _, mk := range dropped {
+		m.toldDropped(mk)
+	}
 }
 
 func (m *SyncMockManager) clearDeferredCutRecordingEnded() {
@@ -2937,8 +3215,11 @@ func (m *SyncMockManager) FlushDeferredCutDrops() {
 		m.deferredCutBytes = 0
 		m.syncDeferredPoolLocked(nil)
 	}
+	flushedPending := m.pendingPrunes.drainAll()
+	var emittedFromSpans uint64
 	if m.deferredCutEvicted {
 		m.deferredCutSpans.mu.Lock()
+		emittedFromSpans = uint64(len(m.deferredCutSpans.closed))
 		for _, r := range m.deferredCutSpans.closed {
 			flushed = append(flushed, &models.Mock{
 				Spec: models.MockSpec{
@@ -2950,10 +3231,21 @@ func (m *SyncMockManager) FlushDeferredCutDrops() {
 		m.deferredCutSpans.mu.Unlock()
 		m.deferredCutEvicted = false
 	}
+	if m.deferredCutEvictedCount > emittedFromSpans {
+		m.evictedDeferredRetired.Add(m.deferredCutEvictedCount - emittedFromSpans)
+	}
+	m.deferredCutEvictedCount = 0
 	m.deferredCutSpans.reset()
 	m.sharedLossMu.Unlock()
 	for _, mk := range flushed {
 		m.toldDropped(mk)
+	}
+	for _, e := range flushedPending {
+		forEachPendingPruneStub(e, func(stub *models.Mock, n uint64) {
+			for c := uint64(0); c < n; c++ {
+				m.toldDropped(stub)
+			}
+		})
 	}
 }
 
@@ -2964,10 +3256,19 @@ func (m *SyncMockManager) FlushDeferredCutDrops() {
 // unnamedReaching finds it and deferred is false -> immediate OnDrop), or
 // SendingTestCase runs after (so cutLost refuses it and pops the deferred mock
 // -> OnDrop fires then).
-func (m *SyncMockManager) leaveOutSpanDeferred(mock *models.Mock, from, to time.Time, spans *Spans, epoch uint64, why string, named func(string), deferDrop bool) (left leftOut, deferred bool) {
+func (m *SyncMockManager) leaveOutSpanDeferred(mock *models.Mock, from, to time.Time, spans *Spans, epoch uint64, why string, named func(string), deferDrop, givenUp bool) (left leftOut, deferred bool) {
 	m.sharedLossMu.Lock()
 	defer m.sharedLossMu.Unlock()
 	if epoch != m.revokeEpoch.Load() {
+		if deferDrop && mock != nil && !mock.IsUndelivered() {
+			if m.onDrop.Load() == nil && (givenUp || m.onPrune.Load() == nil) {
+				if givenUp {
+					m.givenUpDeferredDrops.Add(1)
+				}
+			} else {
+				m.endSharedLossWipes.Add(1)
+			}
+		}
 		return leftOut{}, deferDrop
 	}
 	spans.Record(from, to)
@@ -2975,9 +3276,17 @@ func (m *SyncMockManager) leaveOutSpanDeferred(mock *models.Mock, from, to time.
 		m.lostFrom = from
 	}
 	deletes := m.revokeCapable.Load()
-	revoked := m.sentTCs.revokeReaching(from, to, deletes, func(name string) {
+	hasPrune := m.onPrune.Load() != nil
+	revoked := m.sentTCs.revokeReachingWithWindow(from, to, deletes, func(name string, start, end time.Time, open bool) {
 		m.recordDroppedTCFor(name, epoch)
 		named(name)
+		if hasPrune {
+			refStart := start
+			if open {
+				refStart = beforeAnyRequest
+			}
+			m.refusedKept.Record(refStart, end)
+		}
 	})
 	m.noteFirstSentLocked()
 	if mock.TestModeInfo.IsStartup {
@@ -3005,23 +3314,41 @@ func (m *SyncMockManager) leaveOutSpanDeferred(mock *models.Mock, from, to time.
 	}
 	left.reread = m.rereadStartupLocked(epoch)
 	if deferDrop && revoked == 0 && left.unnamedThrough.IsZero() && left.reread == nil && (!m.deferredCutEnded || epoch != m.deferredCutEndedEpoch) {
-		m.recordDeferredCutDropLocked(from, mock)
+		if m.onPrune.Load() != nil {
+			if overRef, _ := m.refusedKept.Overlaps(from, to); overRef {
+				return left, false
+			}
+		}
+		m.recordDeferredCutEntryLocked(from, mock, givenUp)
 		return left, true
 	}
 	return left, false
 }
 
 // recordDeferredCutDropLocked stores a lightweight stub of a stale-cut mock
-// whose OnDrop is deferred until a kept test case's window hits it. Skipped
-// when OnDrop is unset or the mock is undelivered. Bounded by both
-// maxDeferredCutMocks and the shared hold-pool byte budget. Caller holds
-// sharedLossMu.
+// whose OnDrop/OnPrune outcome is deferred until a kept test case's window hits
+// it or the recording ends cleanly. Caller holds sharedLossMu.
 func (m *SyncMockManager) recordDeferredCutDropLocked(at time.Time, mock *models.Mock) {
-	if mock == nil || at.IsZero() || mock.IsUndelivered() || m.onDrop.Load() == nil {
+	m.recordDeferredCutEntryLocked(at, mock, false)
+}
+
+// recordDeferredCutEntryLocked is recordDeferredCutDropLocked with givenUp
+// tracking so held mocks evicted by a given-up hold never fire OnPrune on
+// recording end. Skipped when neither OnDrop nor (for !givenUp) OnPrune is set,
+// or when the mock is undelivered. Bounded by both maxDeferredCutMocks and the
+// shared hold-pool byte budget. Caller holds sharedLossMu.
+func (m *SyncMockManager) recordDeferredCutEntryLocked(at time.Time, mock *models.Mock, givenUp bool) {
+	if mock == nil || at.IsZero() || mock.IsUndelivered() {
 		return
 	}
+	if m.onDrop.Load() == nil && (givenUp || m.onPrune.Load() == nil) {
+		if givenUp {
+			m.givenUpDeferredDrops.Add(1)
+		}
+		return
+	}
+	hasPrune := m.onPrune.Load() != nil
 	w := wallTime(at)
-	m.deferredCutSpans.Record(w, w)
 	stub := deferredCutStub(mock)
 	sz := mockSize(stub)
 	if sz <= 0 {
@@ -3044,34 +3371,56 @@ func (m *SyncMockManager) recordDeferredCutDropLocked(at time.Time, mock *models
 		m.deferredCutMocks = m.deferredCutMocks[1:]
 		m.deferredCutBytes -= ev.bytes
 		m.syncDeferredPoolLocked(p)
-		m.deferredCutEvicted = true
+		if hasPrune && !ev.givenUp {
+			pk, pv := stubPod(ev.mock)
+			m.pendingPrunes.add(ev.at, pk, pv)
+		} else {
+			m.deferredCutSpans.Record(ev.at, ev.at)
+			m.deferredCutEvicted = true
+			m.deferredCutEvictedCount++
+		}
 	}
 	if overBudget() {
-		m.deferredCutEvicted = true
+		if hasPrune && !givenUp {
+			pk, pv := stubPod(stub)
+			m.pendingPrunes.add(w, pk, pv)
+		} else {
+			m.deferredCutSpans.Record(w, w)
+			m.deferredCutEvicted = true
+			m.deferredCutEvictedCount++
+		}
 		return
 	}
-	m.deferredCutMocks = append(m.deferredCutMocks, deferredCutMock{at: w, mock: stub, bytes: sz})
+	m.deferredCutMocks = append(m.deferredCutMocks, deferredCutMock{at: w, mock: stub, bytes: sz, givenUp: givenUp})
 	m.deferredCutBytes += sz
 	if len(m.deferredCutMocks) > maxDeferredCutMocks {
 		dropN := len(m.deferredCutMocks) - deferredCutMocksKeep
 		var freed int64
 		for i := 0; i < dropN; i++ {
-			freed += m.deferredCutMocks[i].bytes
+			ev := m.deferredCutMocks[i]
+			freed += ev.bytes
+			if hasPrune && !ev.givenUp {
+				pk, pv := stubPod(ev.mock)
+				m.pendingPrunes.add(ev.at, pk, pv)
+			} else {
+				m.deferredCutSpans.Record(ev.at, ev.at)
+				m.deferredCutEvicted = true
+				m.deferredCutEvictedCount++
+			}
 		}
 		out := make([]deferredCutMock, deferredCutMocksKeep)
 		copy(out, m.deferredCutMocks[len(m.deferredCutMocks)-deferredCutMocksKeep:])
 		m.deferredCutMocks = out
 		m.deferredCutBytes -= freed
-		m.deferredCutEvicted = true
 	}
 	m.syncDeferredPoolLocked(p)
 }
 
 // takeDeferredCutDropsLocked pops deferred stale-cut mocks whose request time
-// falls in [from, to] (wall clock; zero from means unbounded below). If the
-// stub buffer evicted older entries and deferredCutSpans overlaps [from, to],
-// returns a lightweight stub mock so OnDrop still fires fail-closed. Caller
-// holds sharedLossMu.
+// falls in [from, to] (wall clock; zero from means unbounded below) across all
+// three strictly disjoint stores (deferredCutMocks, pendingPrunes, and
+// deferredCutSpans) so each entry fires OnDrop at most once. Caller holds
+// sharedLossMu.
 func (m *SyncMockManager) takeDeferredCutDropsLocked(from, to time.Time) []*models.Mock {
 	fromW, toW := wallTime(from), wallTime(to)
 	var popped []*models.Mock
@@ -3094,17 +3443,31 @@ func (m *SyncMockManager) takeDeferredCutDropsLocked(from, to time.Time) []*mode
 			m.syncDeferredPoolLocked(nil)
 		}
 	}
-	if len(popped) == 0 && m.deferredCutEvicted {
-		if over, _ := m.deferredCutSpans.Overlaps(from, to); over {
-			hitAt := fromW
-			if hitAt.IsZero() {
-				hitAt = toW
-			}
-			popped = append(popped, &models.Mock{
-				Spec: models.MockSpec{
-					ReqTimestampMock: hitAt,
-				},
+	if taken := m.pendingPrunes.takeOverlapping(from, to); len(taken) > 0 {
+		for _, e := range taken {
+			forEachPendingPruneStub(e, func(stub *models.Mock, n uint64) {
+				for c := uint64(0); c < n; c++ {
+					popped = append(popped, stub)
+				}
 			})
+		}
+	}
+	if m.deferredCutEvicted {
+		if taken := m.deferredCutSpans.takeOverlapping(from, to); len(taken) > 0 {
+			n := uint64(len(taken))
+			if m.deferredCutEvictedCount >= n {
+				m.deferredCutEvictedCount -= n
+			} else {
+				m.deferredCutEvictedCount = 0
+			}
+			for _, r := range taken {
+				popped = append(popped, &models.Mock{
+					Spec: models.MockSpec{
+						ReqTimestampMock: r.start,
+						ResTimestampMock: r.end,
+					},
+				})
+			}
 		}
 	}
 	return popped
@@ -3143,6 +3506,41 @@ func (m *SyncMockManager) SendingTestCase(name string, start, end time.Time) boo
 		m.sayCutLeftOut(name, w)
 	}
 	return !out
+}
+
+// NoteLeftOut records that a kept test case covering [start, end] was left out
+// of the recording before SendingTestCase ran (for example due to memory
+// pressure, orphan span overlap, capacity drop, or in-flight recording stop).
+// When OnPrune is set, any overlapping deferred stale cut (already armed or
+// cut later) fires OnDrop fail-closed instead of OnPrune. A no-op when m is
+// nil or OnPrune is unset.
+func (m *SyncMockManager) NoteLeftOut(start, end time.Time) {
+	if m == nil || m.onPrune.Load() == nil {
+		return
+	}
+	w := sendingWindow(start, end)
+	refFrom := refusedFrom(w)
+	m.sharedLossMu.Lock()
+	m.refusedKept.Record(refFrom, w.end)
+	from := w.start
+	if w.open {
+		from = m.lostFrom
+	}
+	var deferred []*models.Mock
+	if overCut, _ := m.cutLost.Overlaps(from, w.end); overCut {
+		deferred = m.takeDeferredCutDropsLocked(from, w.end)
+	}
+	m.sharedLossMu.Unlock()
+	for _, mk := range deferred {
+		m.toldDropped(mk)
+	}
+}
+
+func refusedFrom(w tcWindow) time.Time {
+	if w.open {
+		return beforeAnyRequest
+	}
+	return w.start
 }
 
 // sendingTestCaseOfMu is held by SendTestCaseOfDests while it holds its
@@ -3212,22 +3610,29 @@ func SendTestCaseOfDests(targets []SendTestCaseDest, name string, start, end tim
 	}
 	w := sendingWindow(start, end)
 	sent, cutBy, deferred := sendTestCaseOfDestsLocked(ts, name, start, w, send)
-	if cutBy != nil {
-		for _, mk := range deferred {
-			cutBy.toldDropped(mk)
+	for _, d := range deferred {
+		for _, mk := range d.mocks {
+			d.mgr.toldDropped(mk)
 		}
+	}
+	if cutBy != nil {
 		cutBy.sayCutLeftOut(name, w)
 	}
 	return sent
+}
+
+type mgrDeferredDrops struct {
+	mgr   *SyncMockManager
+	mocks []*models.Mock
 }
 
 // sendTestCaseOfDestsLocked is SendTestCaseOfDests under its managers' locks,
 // which it takes and lets go of. cutBy is the manager whose stale cutoff's loss
 // (cutLost) left the test case out, for the line that names it once the locks
 // are let go of; nil when none did. deferred carries any deferred stale-cut
-// mocks whose window overlap just proved a real loss, so OnDrop fires once the
-// locks are released.
-func sendTestCaseOfDestsLocked(ts []SendTestCaseDest, name string, rawStart time.Time, w tcWindow, send func() bool) (sent bool, cutBy *SyncMockManager, deferred []*models.Mock) {
+// mocks across ts whose window overlap just proved a real loss, so OnDrop fires
+// once the locks are released.
+func sendTestCaseOfDestsLocked(ts []SendTestCaseDest, name string, rawStart time.Time, w tcWindow, send func() bool) (sent bool, cutBy *SyncMockManager, deferred []mgrDeferredDrops) {
 	sendingTestCaseOfMu.Lock()
 	defer sendingTestCaseOfMu.Unlock()
 	for _, t := range ts {
@@ -3238,16 +3643,55 @@ func sendTestCaseOfDestsLocked(ts []SendTestCaseDest, name string, rawStart time
 			t.Mgr.sharedLossMu.Unlock()
 		}
 	}()
-	for _, t := range ts {
-		if out, cut, def := t.Mgr.leavesOutLocked(w); out {
-			if cut {
-				cutBy = t.Mgr
-				deferred = def
+	leftOut := false
+	refFrom := refusedFrom(w)
+	for i, t := range ts {
+		if !leftOut {
+			if out, cut, def := t.Mgr.leavesOutLocked(w); out {
+				leftOut = true
+				if cut {
+					cutBy = t.Mgr
+				}
+				if len(def) > 0 {
+					deferred = append(deferred, mgrDeferredDrops{mgr: t.Mgr, mocks: def})
+				}
+				// Record the refused kept window on earlier managers in ts that
+				// have OnPrune installed so later stale cuts overlapping w still
+				// fire OnDrop fail-closed.
+				for j := 0; j < i; j++ {
+					if ts[j].Mgr.onPrune.Load() != nil {
+						ts[j].Mgr.refusedKept.Record(refFrom, w.end)
+					}
+				}
 			}
-			return false, cutBy, deferred
+			continue
+		}
+		// Once any manager refuses the test case, also record the refused kept
+		// window and pop overlapping deferred cuts on remaining managers that
+		// have OnPrune installed so those mocks fire OnDrop instead of being
+		// misclassified as pruned at recording end.
+		if t.Mgr.onPrune.Load() != nil {
+			t.Mgr.refusedKept.Record(refFrom, w.end)
+			from := w.start
+			if w.open {
+				from = t.Mgr.lostFrom
+			}
+			if overCut, _ := t.Mgr.cutLost.Overlaps(from, w.end); overCut {
+				if def := t.Mgr.takeDeferredCutDropsLocked(from, w.end); len(def) > 0 {
+					deferred = append(deferred, mgrDeferredDrops{mgr: t.Mgr, mocks: def})
+				}
+			}
 		}
 	}
+	if leftOut {
+		return false, cutBy, deferred
+	}
 	if send != nil && !send() {
+		for _, t := range ts {
+			if t.Mgr.onPrune.Load() != nil {
+				t.Mgr.refusedKept.Record(refFrom, w.end)
+			}
+		}
 		return false, nil, nil
 	}
 	for _, t := range ts {
@@ -3297,18 +3741,33 @@ const noRequestTime = "none it can trust: read as holding every request before w
 // (lostFrom), and, with none, a span check makes no claim. Called under
 // sharedLossMu.
 func (m *SyncMockManager) leavesOutLocked(w tcWindow) (out, cut bool, deferred []*models.Mock) {
-	if m.sharedLoss.close != nil && !w.end.Before(m.sharedLoss.from) {
-		return true, false, nil
-	}
 	from := w.start
 	if w.open {
 		from = m.lostFrom
 	}
+	if m.sharedLoss.close != nil && !w.end.Before(m.sharedLoss.from) {
+		if m.onPrune.Load() != nil {
+			m.refusedKept.Record(refusedFrom(w), w.end)
+			if overCut, _ := m.cutLost.Overlaps(from, w.end); overCut {
+				deferred = m.takeDeferredCutDropsLocked(from, w.end)
+			}
+		}
+		return true, false, deferred
+	}
 	if over, _ := m.lostOver.Overlaps(from, w.end); over {
-		return true, false, nil
+		if m.onPrune.Load() != nil {
+			m.refusedKept.Record(refusedFrom(w), w.end)
+			if overCut, _ := m.cutLost.Overlaps(from, w.end); overCut {
+				deferred = m.takeDeferredCutDropsLocked(from, w.end)
+			}
+		}
+		return true, false, deferred
 	}
 	over, _ := m.cutLost.Overlaps(from, w.end)
 	if over {
+		if m.onPrune.Load() != nil {
+			m.refusedKept.Record(refusedFrom(w), w.end)
+		}
 		deferred = m.takeDeferredCutDropsLocked(from, w.end)
 	}
 	return over, over, deferred
@@ -3377,11 +3836,17 @@ func (m *SyncMockManager) endSharedLoss() {
 	m.sharedLoss = sharedLoss{}
 	m.sentTCs, m.perTestUnnamed, m.lostFrom = sentByDest{}, 0, time.Time{}
 	m.perTestKept, m.perTestKeptSent, m.startupLost = 0, 0, nil
+	if n := uint64(len(m.deferredCutMocks)) + m.pendingPrunes.totalCount() + m.deferredCutEvictedCount; n > 0 {
+		m.endSharedLossWipes.Add(n)
+	}
 	m.deferredCutMocks = nil
 	m.deferredCutBytes = 0
 	m.syncDeferredPoolLocked(nil)
+	m.pendingPrunes.reset()
+	m.refusedKept.reset()
 	m.deferredCutSpans.reset()
 	m.deferredCutEvicted = false
+	m.deferredCutEvictedCount = 0
 	m.deferredCutEnded = false
 	m.deferredCutEndedEpoch = 0
 	m.firstSent.Store(nil)
@@ -3506,10 +3971,11 @@ func (r *cutReport) name(n string) {
 
 // cutItem pairs a stale-cut mock with whether its request time fell inside a
 // recorded discarded exchange span (deferring OnDrop unless a kept test case
-// is proved to own it).
+// is proved to own it) and whether it was evicted by a given-up hold.
 type cutItem struct {
 	mock     *models.Mock
 	deferred bool
+	givenUp  bool
 }
 
 // cutDropped counts, tells OnDrop of, and leaves out the test cases for, the
@@ -3553,10 +4019,10 @@ func (m *SyncMockManager) cutDroppedItems(cut []cutItem, epoch uint64, bound boo
 				wantDefer = false
 			}
 		}
-		deferred := false
+		deferred, settledPrune := false, false
 		if bound {
-			left, shared, def := m.leaveOutCutDeferred(mk, epoch, r.name, wantDefer)
-			deferred = def
+			left, shared, def, settled := m.leaveOutCutDeferred(mk, epoch, r.name, wantDefer, item.givenUp)
+			deferred, settledPrune = def, settled
 			if shared {
 				// One any test may need (leaveOutAfter): said as
 				// its loss on the way out is.
@@ -3570,9 +4036,11 @@ func (m *SyncMockManager) cutDroppedItems(cut []cutItem, epoch uint64, bound boo
 		}
 		if !deferred {
 			m.toldDropped(mk)
+		} else if settledPrune {
+			m.toldPrunedOne(mk, PruneReasonOutsideWindow)
 		}
 	}
-	total := m.cutDrops.Add(uint64(len(cut)))
+	total := m.cutDrops.Add(uint64(r.dropped))
 	level, msg := zapcore.DebugLevel, "syncMock: per-test mocks that no window, resolved or open, held were dropped at the stale cutoff, more than 7 s past their request: a test case decided from now on whose window holds one's request is left out at its verdict, and named then"
 	if r.revoked > 0 || !r.unnamedThrough.IsZero() {
 		level = zapcore.WarnLevel
@@ -3722,6 +4190,80 @@ func (m *SyncMockManager) OnDrop(fn func(*models.Mock)) {
 		return
 	}
 	m.onDrop.Store(&fn)
+}
+
+// PruneReason classifies why a mock was intentionally pruned by SyncMockManager.
+type PruneReason string
+
+const (
+	// PruneReasonDuplicate indicates a per-test mock discarded as a leftover of
+	// a static-dedup duplicate window (ResolveRange keep=false, retroactive
+	// duplicate bin, DeleteMocksStrictlyBefore, FlushOwnedWindows,
+	// EndStoppedRecording flush, or held duplicate leftovers released unclaimed
+	// on Window.Close / ResolveKept).
+	PruneReasonDuplicate PruneReason = "duplicate"
+	// PruneReasonOutsideWindow indicates a stale-cutoff mock provably needed by
+	// no kept test window: either a copy-served mock already held by the
+	// recording (ServedByCopy / neededByNone) or a deferred discarded-span
+	// stale cut (NoteDiscardedWindow) that remained un-hit through recording
+	// end (EndStoppedRecording).
+	PruneReasonOutsideWindow PruneReason = "outside_window"
+)
+
+// OnPrune has fn told of every mock intentionally pruned by SyncMockManager,
+// tagged with PruneReason:
+//   - PruneReasonDuplicate: duplicate-request leftovers (ResolveRange
+//     keep=false, retroactive duplicate bin, DeleteMocksStrictlyBefore,
+//     FlushOwnedWindows, EndStoppedRecording flush, or held duplicate leftovers
+//     released unclaimed on Window.Close / ResolveKept).
+//   - PruneReasonOutsideWindow: stale-cutoff mocks provably needed by no kept
+//     window, either copy-served mocks already held by the recording
+//     (ServedByCopy / neededByNone, including from given-up holds) or deferred
+//     discarded-span stale cuts (NoteDiscardedWindow) remaining un-hit at
+//     EndStoppedRecording.
+//
+// Strictly disjoint from OnDrop across the full lifecycle: fail-closed stale
+// cuts, overlapping kept test cases (SendingTestCase / SendTestCaseOfDests /
+// NoteLeftOut, in either order relative to the cut and even arriving after
+// CheckedBefore, plus stop-in-flight leftover windows recorded by
+// EndStoppedRecording before deferred cuts retire), FlushDeferredCutDrops, and
+// loss paths (out-queue/capacity drops, memory pressure, given-up holds,
+// MockDroppedNoRecording, recording stop buffer clear, and undelivered
+// answers) never call fn.
+//
+// Compact high-volume deferred cuts: when OnPrune is set, CheckedBefore, memory
+// pressure (for non-givenUp intentional prunes), and stub budget/count-cap
+// evictions move non-givenUp deferred cuts out of the hold-pool stub buffer
+// into a fixed-cap compact pending-prune ledger (zero hold-pool charge).
+// Entries not hit by any kept test settle via OnPrune point stubs (carrying
+// timestamps and per-pod metadata attribution) at EndStoppedRecording; if
+// compaction joins neighboring entries into a counted range and a kept test
+// overlaps that range, the whole range fails closed to OnDrop.
+//
+// Read-through clones: after a duplicate leftover or stale-cutoff mock is
+// pruned, offerReadThroughLocked / queueReadThroughLocked may still stream a
+// tagged read-through DeepCopy of that mock; callers reconciling kept mocks
+// against processed inputs must not double-count read-through clones as kept
+// originals.
+//
+// Hold-pool budget: installing OnPrune without OnDrop still buffers recent
+// deferred-cut stubs against the shared hold-pool budget until CheckedBefore or
+// budget/count-cap compaction moves them into the fixed-cap pending-prune
+// ledger (no extra charge when OnDrop is already set).
+//
+// fn is invoked with no manager lock held and must not block. fn must treat
+// mock as read-only and must not mutate it (compacted high-volume entries may
+// reuse one lightweight point stub across count callbacks). nil clears it;
+// nil-safe on m.
+func (m *SyncMockManager) OnPrune(fn func(*models.Mock, PruneReason)) {
+	if m == nil {
+		return
+	}
+	if fn == nil {
+		m.onPrune.Store(nil)
+		return
+	}
+	m.onPrune.Store(&fn)
 }
 
 // SetCanDeferCutDrop installs a predicate deciding whether a stale-cut mock
@@ -3943,13 +4485,8 @@ func (m *SyncMockManager) PendingIn(start, end time.Time) bool {
 	if m.bufferPendingInLocked(start, end) {
 		return true
 	}
-	if m.heldShared > 0 {
-		lo, hi := m.heldRangeLocked(start, end)
-		for _, h := range m.held[lo:hi] {
-			if h.owner != nil {
-				return true
-			}
-		}
+	if m.heldShared > 0 && m.held.hasSharedInRange(start, end) {
+		return true
 	}
 	for _, o := range m.owed {
 		if in(o.mock.Spec.ReqTimestampMock) {
@@ -4220,7 +4757,14 @@ func (m *SyncMockManager) revokeTC(name string, epoch uint64) leftOut {
 	if epoch != m.revokeEpoch.Load() {
 		return leftOut{}
 	}
-	m.sentTCs.forget(name, m.revokeCapable.Load())
+	start, end, open, found := m.sentTCs.forgetWithWindow(name, m.revokeCapable.Load())
+	if found && m.onPrune.Load() != nil {
+		refStart := start
+		if open {
+			refStart = beforeAnyRequest
+		}
+		m.refusedKept.Record(refStart, end)
+	}
 	m.noteFirstSentLocked()
 	return leftOut{reread: m.rereadStartupLocked(epoch)}
 }
@@ -4377,6 +4921,9 @@ const heldLetGo = "the agent was short of memory and let go of the mocks it held
 // why. Called with no lock held.
 func (m *SyncMockManager) reportPressureDrop(mock *models.Mock, why string) {
 	m.pressureDropped.Add(1)
+	if mock != nil && !mock.IsUndelivered() {
+		m.pressureDroppedCountable.Add(1)
+	}
 	m.nameDrop(mock, why)
 	var n uint64
 	if !mock.IsUndelivered() {
@@ -4507,6 +5054,9 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 	// No recording takes a call made after the last one ended
 	// (recording_end.go).
 	if m.refuseEnded() {
+		if mock != nil && !mock.IsUndelivered() {
+			m.noRecordingDrops.Add(1)
+		}
 		return MockDroppedNoRecording
 	}
 	// Unification (Phase 1): resolve the live mock's Lifetime immediately
@@ -4669,6 +5219,9 @@ func (m *SyncMockManager) SendConfigMock(mock *models.Mock) MockDrop {
 		return MockDroppedOutputClosed
 	}
 	if m.refuseEnded() {
+		if mock != nil && !mock.IsUndelivered() {
+			m.noRecordingDrops.Add(1)
+		}
 		return MockDroppedNoRecording
 	}
 	m.totalAdded.Add(1)
@@ -4925,6 +5478,7 @@ func (m *SyncMockManager) FlushOwnedWindows() {
 	// the mappings too (mappings_owed.go).
 	paidLate := m.oweLateMappingsLocked(mappingChan != nil, lateMappings, mocksToSend)
 	m.mu.Unlock()
+	m.toldPruned(tally.pruned, PruneReasonDuplicate)
 	m.reportGivenUp(gaveUp, LostToHoldBound)
 	m.settlePool()
 	if tally.changed() {
@@ -5212,6 +5766,16 @@ func (w *Window) Keep() bool {
 	if w.Claim() {
 		return true
 	}
+	w.reportLossOnce()
+	return false
+}
+
+// reportLossOnce tells the manager and tallies, once, that this given-up window
+// was left out of the recording. Caller must not hold w.m.mu.
+func (w *Window) reportLossOnce() {
+	if w == nil {
+		return
+	}
 	w.lostOnce.Do(func() {
 		w.m.mu.Lock()
 		cause := w.cause
@@ -5245,7 +5809,6 @@ func (w *Window) Keep() bool {
 		}
 		w.m.mu.Unlock()
 	})
-	return false
 }
 
 // Replaced says the test case this window's request was left out of the
@@ -5371,8 +5934,12 @@ func (w *Window) Yield(at time.Time) {
 	n := at.UnixNano()
 	w.m.mu.Lock()
 	if w.yieldAt == 0 || n < w.yieldAt {
+		wasUnyielded := w.yieldAt == 0
 		w.yieldAt = n
 		if w.idx >= 0 {
+			if wasUnyielded {
+				w.m.yieldedOpen++
+			}
 			// It claims nothing after at any more: a held mock it was the
 			// last to claim there goes back to its owner now, not when this
 			// window ends (its yield may land after mocks made past it).
@@ -5475,6 +6042,7 @@ func (w *Window) Close() {
 		m.publishHoldLocked()
 		hold := m.holdStateLocked()
 		m.mu.Unlock()
+		m.toldPruned(t.pruned, PruneReasonDuplicate)
 		m.settleLetGo()
 		if t.dropped() > 0 {
 			if ce := m.dropLogger().Check(zap.DebugLevel, "diag/syncMock: window ended: dropped the held mocks no request in flight may own"); ce != nil {
@@ -5493,6 +6061,9 @@ func (w *Window) Close() {
 func (m *SyncMockManager) endWindowLocked(w *Window, t *dropTally, givenUp bool) {
 	switch {
 	case w.idx >= 0:
+		if w.yieldAt != 0 {
+			m.yieldedOpen--
+		}
 		heap.Remove(&m.open, w.idx)
 		m.noteOldestLocked()
 		m.windowLeftLocked(w)
@@ -5514,6 +6085,13 @@ func (m *SyncMockManager) endWindowLocked(w *Window, t *dropTally, givenUp bool)
 			m.leftovers = make(map[int64]struct{})
 		}
 		m.leftovers[w.start.UnixNano()] = struct{}{}
+		if m.onPrune.Load() != nil && !w.start.IsZero() {
+			end := m.now()
+			if end.Before(m.stopAt) {
+				end = m.stopAt
+			}
+			m.stopLeftoverSpans = append(m.stopLeftoverSpans, stopLeftoverSpan{start: w.start, end: end})
+		}
 	}
 	m.releaseHeldLocked(t, givenUp, w.start)
 }
@@ -5524,92 +6102,43 @@ func (m *SyncMockManager) endWindowLocked(w *Window, t *dropTally, givenUp bool)
 // back to a resolved kept window that no open window claims any more
 // (oweUnclaimedLocked). Caller holds mu.
 func (m *SyncMockManager) releaseHeldLocked(t *dropTally, givenUp bool, ended time.Time) {
-	n := len(m.held)
-	if n == 0 {
+	if m.held.len() == 0 {
 		return // the common case: a window ends with nothing held
 	}
-	if from, open := m.openFromLocked(); open {
-		n = sort.Search(len(m.held), func(i int) bool { return !m.held[i].mock.Spec.ReqTimestampMock.Before(from) })
-	}
-	if n > 0 {
-		m.dropHeldLocked(n, t, givenUp)
-	}
+	from, open := m.openFromLocked()
+	m.dropHeldBeforeLocked(from, !open, t, givenUp)
 	m.oweUnclaimedLocked(ended)
 }
 
-// oweUnclaimedLocked moves to owed the held mocks that go back to a resolved
-// kept window (heldMock.owner) and that no window still open claims any more
-// (openClaimLocked), looking at those requested at or after from: the request
-// they were held for has ended, or yielded before them, without them. Only a
-// window that claims such a mock can take it: a kept resolve of one that
-// yielded before it leaves it (takeHeldLocked), and one that started after it
-// does not span it. So an older window still open, a long stream that gave its
-// lock back before the mock, must not keep it held: it would hold the owner's
-// test case back (PendingIn) for as long as it stays open, and count against
-// the hold's budget.
-//
-// A held mock with an owner is held while a window claims it
-// (holdForClaimLocked, takeHeldLocked), and a window stops claiming it only as
-// it ends or yields before it, which is where this runs: as a window ends
-// (endWindowLocked: a resolve, a close, the hold's bound giving it up), from
-// its start; as it yields (Window.Yield), from the yield. So only the mocks
-// that window could have claimed and no longer does are looked at: a long
-// stream's leftovers held from before are not walked at every window end. A
-// yield can land after mocks made past it: the synchronous loop stamps a
-// response's headers, then yields under the manager's lock, and an earlier
-// stream may be decided in between, holding such a mock for this window to go
-// back to it; and every window opened after it starts after that mock. Memory
-// pressure gives windows up without ending them here, but only those that may
-// own what it drops, before the start of the claimed window it stops at; what
-// is held after that start is looked at when that window ends, in its
-// ResolveKept. Nothing is looked at while no held mock has an owner
-// (heldShared), which is always the case but with the synchronous ingress.
-// Caller holds mu.
+// oweUnclaimedLocked hands back held mocks at or after `from` that belong to a
+// resolved kept window (heldMock.owner) and are no longer claimed by any open
+// window. Nothing is walked while heldShared == 0, which is always the case
+// outside the synchronous yielding ingress. Caller holds mu.
 func (m *SyncMockManager) oweUnclaimedLocked(from time.Time) {
 	if m.heldShared == 0 {
 		return
 	}
-	lo := sort.Search(len(m.held), func(i int) bool { return !m.held[i].mock.Spec.ReqTimestampMock.Before(from) })
-	stay := lo
-	for i := lo; i < len(m.held); i++ {
-		h := m.held[i]
-		if h.owner != nil && !m.openClaimLocked(h.mock.Spec.ReqTimestampMock, nil) {
-			m.owed = append(m.owed, owedMock{mock: h.mock, to: h.owner})
-			m.heldShared--
-			m.heldBytes -= h.size
-			continue
-		}
-		m.held[stay] = h
-		stay++
-	}
-	clear(m.held[stay:])
-	m.held = m.held[:stay]
-	if stay == 0 && cap(m.held) > heldKeepCap {
-		m.held = nil // do not keep a burst's backing array
-	}
+	db, ds := m.held.oweUnclaimed(from,
+		func(at time.Time) bool { return !m.openClaimLocked(at, nil) },
+		func(h heldMock) { m.owed = append(m.owed, owedMock{mock: h.mock, to: h.owner}) },
+	)
+	m.heldBytes += db
+	m.heldShared += ds
 }
 
-// dropHeldLocked takes held[:n] out of the hold, when no open window that has
-// not been given up may own any of them. One that lies in the part of a
-// resolved kept window after its yield (heldMock.owner) is owed to that
-// window: it was left, or held, for a request that claimed it then, and with
-// no request in flight claiming it now it is that window's, which the next
-// resolve, prune or flush hands it to (handOwedLocked). No other resolved kept
-// window owns one: one resolved over it took it (ResolveKept, ResolveRange).
-// The rest is dropped and counted in t (if not nil): as the cleanup each was
-// held instead of, or, when a window was given up (givenUp), as let go with
-// it, the loss a kept verdict on it would reveal. One held at the stale
-// cutoff is the cutoff's drop, made late: a request in flight with no window
-// open for it may still be decided with it inside its window, so it goes to
-// heldCut, for settleLetGo to leave that request's test case out once mu is
-// let go (cutDropped). A duplicate's leftover does not: its own window says
-// it is that duplicate's. Returns the mocks dropped. Caller holds mu.
-func (m *SyncMockManager) dropHeldLocked(n int, t *dropTally, givenUp bool) (dropped []*models.Mock) {
+// dropHeldBeforeLocked drops held mocks requested before `from` (or all held
+// mocks when dropAll is true). Any mock owed back to a resolved kept window
+// (heldMock.owner) is moved to m.owed rather than dropped. Stale-cutoff drops
+// (droppedOutsideAnyWindow) are recorded in m.heldCut so settleLetGo leaves out
+// affected test cases once mu is released (cutDropped). Returns the duplicate
+// leftovers dropped (for memory-pressure reporting) and the count of stale-cut
+// mocks routed through m.heldCut. Caller holds mu.
+func (m *SyncMockManager) dropHeldBeforeLocked(from time.Time, dropAll bool, t *dropTally, givenUp bool) (dropped []*models.Mock, heldCutCount int) {
 	epoch := m.revokeEpoch.Load()
-	for _, h := range m.held[:n] {
+	db, ds := m.held.dropPrefixBefore(from, dropAll, func(h heldMock) {
 		if h.owner != nil {
 			m.owed = append(m.owed, owedMock{mock: h.mock, to: h.owner})
-			continue
+			return
 		}
 		if !givenUp {
 			m.queueReadThroughLocked(h.mock)
@@ -5620,20 +6149,29 @@ func (m *SyncMockManager) dropHeldLocked(n int, t *dropTally, givenUp bool) (dro
 			if deferred {
 				why = droppedDuplicateLeftover
 			}
-			m.heldCut = append(m.heldCut, cutHeld{mock: h.mock, epoch: epoch, deferred: deferred})
+			m.heldCut = append(m.heldCut, cutHeld{mock: h.mock, epoch: epoch, deferred: deferred, givenUp: givenUp})
 			m.letGo.Store(true)
+			heldCutCount++
+		} else {
+			dropped = append(dropped, h.mock)
 		}
-		dropped = append(dropped, h.mock)
-		switch {
-		case t == nil:
-		case givenUp:
-			t.givenUpDrops++
-		default:
+		if givenUp {
+			if t != nil {
+				if h.why == droppedDuplicateLeftover && h.mock != nil && !h.mock.IsUndelivered() {
+					m.givenUpHeldDrops.Add(1)
+				}
+				t.givenUpDrops++
+			}
+		} else if t != nil {
 			t.count(why)
+			if h.why == droppedDuplicateLeftover {
+				m.recordPrunedLocked(t, h.mock)
+			}
 		}
-	}
-	m.unholdLocked(0, n)
-	return dropped
+	})
+	m.heldBytes += db
+	m.heldShared += ds
+	return dropped, heldCutCount
 }
 
 // earliestOpenLocked returns the open window that started first, nil when
@@ -5679,11 +6217,37 @@ func (m *SyncMockManager) openFromLocked() (from time.Time, open bool) {
 	return time.Time{}, false
 }
 
+// earliestOpenOtherLocked returns the earliest open window other than self in O(1)
+// using the min-heap structure of m.open (root is open[0]; if root == self, the
+// next smallest element must be one of its two direct children open[1] or open[2]).
+// Caller holds mu.
+func (m *SyncMockManager) earliestOpenOtherLocked(self *Window) *Window {
+	n := len(m.open)
+	if n == 0 {
+		return nil
+	}
+	if m.open[0] != self {
+		return m.open[0]
+	}
+	if n == 1 {
+		return nil
+	}
+	if n == 2 || m.open[1].start.Before(m.open[2].start) {
+		return m.open[1]
+	}
+	return m.open[2]
+}
+
 // openClaimLocked reports whether a window still open other than self claims
 // t: it started at or before t and had not yielded (Window.Yield) by then, so
-// its request was the only one in flight at t. O(open windows); only a mock
-// in the part of a window after its yield is asked about. Caller holds mu.
+// its request was the only one in flight at t. O(1) when no open window has
+// yielded (always true in proxyless / DaemonSet mode); O(open windows) only
+// when synchronous-mode yielded windows are open. Caller holds mu.
 func (m *SyncMockManager) openClaimLocked(t time.Time, self *Window) bool {
+	if m.yieldedOpen == 0 {
+		w := m.earliestOpenOtherLocked(self)
+		return w != nil && !w.start.After(t)
+	}
 	for _, o := range m.open {
 		if o == self || o.start.After(t) {
 			continue
@@ -5778,10 +6342,6 @@ const (
 	droppedOutsideAnyWindow
 )
 
-// heldKeepCap is the most entries an emptied hold keeps its backing array for:
-// what a burst grew beyond that is given back.
-const heldKeepCap = 1024
-
 // heldMock is a mock the hold keeps for the requests in flight, with the reason
 // it would otherwise have been dropped for.
 type heldMock struct {
@@ -5849,6 +6409,9 @@ func (m *SyncMockManager) holdOrDropLocked(mk *models.Mock, why dropReason, from
 		}
 	}
 	t.count(why)
+	if why == droppedDuplicateLeftover {
+		m.recordPrunedLocked(t, mk)
+	}
 	return false
 }
 
@@ -5887,121 +6450,41 @@ func (r *ownerRefs) of(w resolvedWindow, ok bool) *resolvedWindow {
 	return r.last
 }
 
-// holdLocked puts h in the hold, in request order, and counts its size.
+// holdLocked puts h in the hold, in request order, and counts its size. O(log H).
 // Caller holds mu.
 func (m *SyncMockManager) holdLocked(h heldMock) {
-	at := h.mock.Spec.ReqTimestampMock
-	i := sort.Search(len(m.held), func(i int) bool { return at.Before(m.held[i].mock.Spec.ReqTimestampMock) })
-	m.held = append(m.held, heldMock{})
-	copy(m.held[i+1:], m.held[i:])
-	m.held[i] = h
+	m.held.insert(h)
 	m.heldBytes += h.size
 	if h.owner != nil {
 		m.heldShared++
 	}
 }
 
-// unholdLocked takes held[lo:hi] out of the hold and its sizes out of the
-// counts. Caller holds mu, and has what it needs of them already.
-func (m *SyncMockManager) unholdLocked(lo, hi int) {
-	for i := lo; i < hi; i++ {
-		m.heldBytes -= m.held[i].size
-		if m.held[i].owner != nil {
-			m.heldShared--
-		}
-	}
-	k := lo + copy(m.held[lo:], m.held[hi:])
-	clear(m.held[k:])
-	m.held = m.held[:k]
-	if k == 0 && cap(m.held) > heldKeepCap {
-		m.held = nil // do not keep a burst's backing array
-	}
-}
-
-// heldRangeLocked returns the bounds [lo, hi) of the held mocks requested
-// within [start, end]: an empty range, lo == hi, for a window that ends
-// before it starts (a test case whose response is dated before its request),
-// which holds no time. Caller holds mu.
-func (m *SyncMockManager) heldRangeLocked(start, end time.Time) (lo, hi int) {
-	lo = sort.Search(len(m.held), func(i int) bool { return !m.held[i].mock.Spec.ReqTimestampMock.Before(start) })
-	hi = sort.Search(len(m.held), func(i int) bool { return m.held[i].mock.Spec.ReqTimestampMock.After(end) })
-	return lo, max(lo, hi)
-}
-
 // takeHeldLocked removes and returns the held mocks requested within
-// [start, end], in request order. A window that yielded (sharedFrom not zero)
-// leaves those requested after its yield that another request claims (others:
-// see Window.Yield), which stay held for it, recorded as owed to self if that
-// request does not take them; and those already owed back to a window decided
-// before it (heldMock.owner), which it would otherwise take once the ring has
-// let go of that window. Caller holds mu.
+// [start, end], in request order. O(log H + K). Caller holds mu.
 func (m *SyncMockManager) takeHeldLocked(start, end, sharedFrom time.Time, others claims, self func() *resolvedWindow) []*models.Mock {
-	lo, hi := m.heldRangeLocked(start, end)
-	if lo >= hi {
-		return nil
-	}
-	taken := make([]*models.Mock, 0, hi-lo)
-	if sharedFrom.IsZero() {
-		for _, h := range m.held[lo:hi] {
-			taken = append(taken, h.mock)
-		}
-		m.unholdLocked(lo, hi)
-		return taken
-	}
-	// Compact held[lo:hi] down to what stays, in order, then close the gap.
-	stay := lo
-	for i := lo; i < hi; i++ {
-		h := m.held[i]
-		if at := h.mock.Spec.ReqTimestampMock; at.After(sharedFrom) && (h.owner != nil || others.covers(at)) {
-			if h.owner == nil { // left in this window's part after its yield
-				h.owner = self()
-				m.heldShared++
-			}
-			m.held[stay] = h
-			stay++
-			continue
-		}
-		taken = append(taken, h.mock)
-		if h.owner != nil {
-			m.heldShared--
-		}
-		m.heldBytes -= h.size
-	}
-	k := stay + copy(m.held[stay:], m.held[hi:])
-	clear(m.held[k:])
-	m.held = m.held[:k]
-	if k == 0 && cap(m.held) > heldKeepCap {
-		m.held = nil
-	}
+	taken, db, ds := m.held.takeRange(start, end, sharedFrom, others, self)
+	m.heldBytes += db
+	m.heldShared += ds
 	return taken
 }
 
 // fitHoldLocked ends a reaper call's change to the hold: it keeps the process
 // within MaxHeldBytes where the call's own manager is the one to give a request
-// up, and publishes the hold to the process's budget (publishHoldLocked).
+// up (under p.shedMu.TryLock, avoiding cross-manager lock nesting; settlePool
+// handles another manager after mu is released), and publishes the hold to the
+// process's budget (publishHoldLocked).
 //
-// While what m holds would take the pool past its budget, and m's oldest
-// request in flight is the oldest of those of the managers holding more than
-// their share (holdPool.oldestOverShare), that request is given up: it stops
-// holding, and the mocks only it could own are dropped. Its request loses
-// mocks it may own, so if it is kept its test case is not recorded (Keep
-// reports false), and that one test case is the whole cost; a duplicate's
-// costs nothing, and every other request keeps what it owns. Where the oldest
-// such request is another manager's, m does not take that manager's lock under
-// its own: it publishes, and once it has let go of its lock settlePool gives
-// that request up. It gives up only with the pool's shedMu, which it tries
-// for and never waits on under its lock (a settle holding it may be waiting
-// for m's lock): while a settle runs, that settle decides, so the two never
-// give a request up each for the same excess.
-//
-// It stops at a claimed request: that one is between its claim and its
-// ResolveKept, which takes what it owns and ends it with no I/O in between, so
-// the hold is over the budget only for that moment. Returns the windows given
-// up; the drops are counted in t. Caller holds mu, and after releasing it
-// reports the windows (reportGivenUp) and settles the pool (settlePool).
+// Normal eviction stops at a claimed request (between Claim and ResolveKept).
+// If legacy Claim/Keep callers pin windows across a huge mock burst so that the
+// process-wide pool total exceeds 2 * p.limit, a hard OOM backstop drops oldest
+// held mocks down toward p.limit, recording one plain cutHeld per dropped mock
+// through the same heldCut -> cutDropped path as dropHeldBeforeLocked (never
+// silent and never coalescing unrelated windows into a wider span).
+// Caller holds mu.
 func (m *SyncMockManager) fitHoldLocked(t *dropTally) (gaveUp []*Window) {
 	p := m.poolLocked()
-	over := func() bool { return m.heldBytes > m.pooled && p.held()+m.heldBytes-m.pooled > p.limit }
+	over := func() bool { return m.heldBytes > 0 && p.held()+m.heldBytes-m.pooled > p.limit }
 	if over() && p.shedMu.TryLock() {
 		for over() {
 			if v, _ := p.oldestOverShare(m, m.heldBytes, m.oldestUnclaimedLocked(), nil); v != m {
@@ -6018,38 +6501,59 @@ func (m *SyncMockManager) fitHoldLocked(t *dropTally) (gaveUp []*Window) {
 		m.publishHoldLocked()
 		p.unlockOwnShed()
 	}
+	// Hard OOM backstop: cap on the process-wide pool total (2 * p.limit) so K
+	// pinned managers on one pool stay bounded together instead of multiplying
+	// to K * 2 * p.limit. Each dropped mock goes through the single per-mock
+	// heldCut -> cutDropped path.
+	if hardCap := 2 * p.limit; hardCap > 0 && m.heldBytes > 0 {
+		if poolTotal := p.held() + m.heldBytes - m.pooled; poolTotal > hardCap {
+			target := m.heldBytes - (poolTotal - p.limit)
+			if target < 0 {
+				target = 0
+			}
+			epoch := m.revokeEpoch.Load()
+			db, ds := m.held.dropOldestToCap(target, func(h heldMock) {
+				if h.owner != nil {
+					m.owed = append(m.owed, owedMock{mock: h.mock, to: h.owner})
+					return
+				}
+				deferred := h.mock != nil && m.discarded.contains(h.mock.Spec.ReqTimestampMock)
+				m.heldCut = append(m.heldCut, cutHeld{mock: h.mock, epoch: epoch, deferred: deferred, givenUp: true})
+				m.letGo.Store(true)
+				if t != nil {
+					t.givenUpDrops++
+				}
+			})
+			m.heldBytes += db
+			m.heldShared += ds
+		}
+	}
 	t.windowsGivenUp += len(gaveUp)
 	m.publishHoldLocked()
 	return gaveUp
 }
 
-// giveUpForPressureLocked lets go of the hold under memory pressure, whatever
-// its size and whatever room the process's budget has left: the agent is short
-// of memory. One that
-// is owed back to a resolved kept window once these requests are given up
-// (heldMock.owner) is owed to it (dropHeldLocked), not dropped. Any other held
-// mock's owner is a request not decided yet, whose window may end before the
-// pressure span opened (its response complete, its capture still to run), so
-// the pressure check on its test case's window would not catch it: every
-// unclaimed window that may own a dropped mock is given up instead, and if its
-// request is kept its test case is left out and counted (Keep). A claimed
-// window is being resolved this moment (Claim, ResolveKept): what it may own is
-// kept for it. Returns the mocks dropped and the windows given up. Caller holds
-// mu.
-func (m *SyncMockManager) giveUpForPressureLocked() (dropped []*models.Mock, gaveUp []*Window) {
-	n := len(m.held)
-	if n == 0 {
-		return nil, nil
+// giveUpForPressureLocked drops held mocks before the earliest claimed window
+// under memory pressure, moving any owed mock (heldMock.owner) to m.owed and
+// giving up every unclaimed window that may own a dropped mock so its test case
+// is left out rather than saved incomplete. Claimed windows keep what they may
+// own. Returns the mocks dropped and the windows given up. Caller holds mu.
+func (m *SyncMockManager) giveUpForPressureLocked() (dropped []*models.Mock, heldCutCount int, gaveUp []*Window) {
+	if m.held.len() == 0 {
+		return nil, 0, nil
 	}
+	var limit time.Time
+	hasLimit := false
 	for _, w := range m.open {
-		if w.kept {
-			n = min(n, sort.Search(len(m.held), func(i int) bool { return !m.held[i].mock.Spec.ReqTimestampMock.Before(w.start) }))
+		if w.kept && (!hasLimit || w.start.Before(limit)) {
+			limit = w.start
+			hasLimit = true
 		}
 	}
-	if n == 0 {
-		return nil, nil
+	last, ok := m.held.lastBefore(limit, hasLimit)
+	if !ok {
+		return nil, 0, nil
 	}
-	last := m.held[n-1].mock.Spec.ReqTimestampMock
 	for _, w := range m.open {
 		if !w.kept && !w.start.After(last) {
 			gaveUp = append(gaveUp, w)
@@ -6057,12 +6561,16 @@ func (m *SyncMockManager) giveUpForPressureLocked() (dropped []*models.Mock, gav
 	}
 	for _, w := range gaveUp {
 		w.givenUp, w.cause = true, LostToMemoryPressure
+		if w.yieldAt != 0 {
+			m.yieldedOpen--
+		}
 		heap.Remove(&m.open, w.idx)
 		m.windowLeftLocked(w)
 		m.noteGivenUpInFlightLocked(w)
 	}
 	m.noteOldestLocked()
-	return m.dropHeldLocked(n, nil, true), gaveUp
+	dropped, heldCutCount = m.dropHeldBeforeLocked(limit, !hasLimit, nil, true)
+	return dropped, heldCutCount, gaveUp
 }
 
 // reportGivenUp logs the windows given up, for diagnosis. It is not a loss
@@ -6138,6 +6646,10 @@ type dropTally struct {
 	// kept verdict on their request. A mock held and let go within one call is
 	// in held as well.
 	windowsGivenUp, givenUpDrops int
+	// pruned collects duplicate leftovers intentionally pruned during this call
+	// when OnPrune is set, for notification after m.mu is released (zero
+	// allocation when unset).
+	pruned []*models.Mock
 }
 
 func (d *dropTally) count(why dropReason) {
@@ -6173,7 +6685,7 @@ type holdState struct {
 
 // holdStateLocked snapshots the hold for a diagnostic. Caller holds mu.
 func (m *SyncMockManager) holdStateLocked() holdState {
-	return holdState{mocks: len(m.held), open: len(m.open), bytes: m.heldBytes, processBytes: m.poolLocked().total.Load()}
+	return holdState{mocks: m.held.len(), open: len(m.open), bytes: m.heldBytes, processBytes: m.poolLocked().total.Load()}
 }
 
 // fields: held_total and held_bytes are what this manager holds;
@@ -6310,7 +6822,8 @@ func (m *SyncMockManager) EndStoppedRecording() {
 		m.mu.Unlock()
 		return
 	}
-	gaveUp := m.endStopFoundLocked(&t)
+	stopAt := m.stopAt
+	gaveUp, stopFoundSpans := m.endStopFoundLocked(&t, stopAt)
 	outChanBound, _ := m.outChanStatus()
 	mappingChan := m.mappingChan
 	var heldGaveUp []*Window
@@ -6321,6 +6834,9 @@ func (m *SyncMockManager) EndStoppedRecording() {
 		send, late, heldGaveUp = m.flushLocked(outChanBound, &t)
 	}
 	letGo := len(m.owed) // no stream of the ended recording is bound to take them
+	if letGo > 0 {
+		m.owedStopLetGo.Add(uint64(letGo))
+	}
 	m.owed = nil
 	m.recording++
 	endedEpoch := m.revokeEpoch.Load()
@@ -6332,15 +6848,18 @@ func (m *SyncMockManager) EndStoppedRecording() {
 	m.noteTaken(send)
 	paidLate := m.oweLateMappingsLocked(mappingChan != nil, late, send)
 	m.mu.Unlock()
+	m.toldPruned(t.pruned, PruneReasonDuplicate)
 	m.reportGivenUp(heldGaveUp, LostToHoldBound)
+	if len(stopFoundSpans) > 0 {
+		m.dropStopLeftoverDeferredCuts(stopFoundSpans, stopAt)
+	}
 	m.settlePool()
-	// No test case of the ended recording is asked any more: what its deferred
-	// cuts still charge to the process's budget is given back, and any late cut
-	// for this ended epoch reports immediately rather than re-charging the pool.
-	// A DaemonSet runtime's manager is dropped here, with no next output channel
-	// to do it.
-	m.markDeferredCutRecordingEnded(endedEpoch)
-	m.clearDeferredCutMocksForPressure()
+	// No test case of the ended recording is asked any more: settle deferred
+	// cuts for the ended recording, refund their budget charge, and mark the
+	// epoch ended so any late cut reports immediately rather than re-charging
+	// the pool. A DaemonSet runtime's manager is dropped here, with no next
+	// output channel to do it.
+	m.retireDeferredCutMocksAtRecordingEnd(endedEpoch)
 	m.sendTaken(send)
 	if mappingChan != nil {
 		m.sendLateMappings(mappingChan, late, paidLate)
@@ -6379,12 +6898,25 @@ func (m *SyncMockManager) goneLocked(recording uint32) bool {
 // left to its resolve. One the hold's budget or memory pressure gave up
 // meanwhile has its loss, not told yet, told as none of either recording's.
 // Caller holds mu.
-func (m *SyncMockManager) endStopFoundLocked(t *dropTally) (gaveUp int) {
+func (m *SyncMockManager) endStopFoundLocked(t *dropTally, stopAt time.Time) (gaveUp int, stopSpans []stopLeftoverSpan) {
+	stopSpans = m.stopLeftoverSpans
+	m.stopLeftoverSpans = nil
+	recordSpans := m.onPrune.Load() != nil
+	var openEnd time.Time
+	if recordSpans && len(m.stopFound) > 0 {
+		openEnd = m.now()
+		if openEnd.Before(stopAt) {
+			openEnd = stopAt
+		}
+	}
 	for w := range m.stopFound {
 		if m.leftovers == nil {
 			m.leftovers = make(map[int64]struct{}, len(m.stopFound))
 		}
 		m.leftovers[w.start.UnixNano()] = struct{}{}
+		if recordSpans && !w.start.IsZero() {
+			stopSpans = append(stopSpans, stopLeftoverSpan{start: w.start, end: openEnd})
+		}
 		switch {
 		case w.idx >= 0 && !w.kept:
 			w.givenUp, w.cause = true, LostToStop
@@ -6396,7 +6928,7 @@ func (m *SyncMockManager) endStopFoundLocked(t *dropTally) (gaveUp int) {
 	}
 	m.stopFound = nil
 	t.windowsGivenUp += gaveUp
-	return gaveUp
+	return gaveUp, stopSpans
 }
 
 func (m *SyncMockManager) SetFirstRequestSignaled() {
@@ -6417,11 +6949,116 @@ func (m *SyncMockManager) GetFirstReqSeen() bool {
 func (m *SyncMockManager) GetDropStats() (pressureActive bool, pressureDropped int64, totalAdded int64, bufferSize int) {
 	m.mu.Lock()
 	pressureActive = m.memoryPause
-	bufferSize = len(m.buffer) + len(m.held)
+	bufferSize = len(m.buffer) + m.held.len()
 	m.mu.Unlock()
 	pressureDropped = m.pressureDropped.Load()
 	totalAdded = m.totalAdded.Load()
 	return
+}
+
+// DropBreakdownStats reports per-path counts of mocks discarded on paths that
+// invoke neither OnPrune nor OnDrop, enabling callers to close the conservation
+// invariant (processed == emitted + pruned + onDrop + pressureFromTaken +
+// unhookedLost + inBuffer), where processed is the caller's monotonic count of
+// MockTaken additions (unlike GetDropStats().totalAdded, which subtracts
+// pressure drops and EndRecording buffer clears), and inBuffer is
+// GetDropStats().bufferSize (including any undecided queue entries when
+// present; conservation holds once transient m.owed entries are drained via
+// FlushOwnedWindows or EndStoppedRecording). Entries whose spans remain armed
+// in deferredCutSpans for fail-closed OnDrop are not credited until irrevocably
+// retired without OnDrop or OnPrune.
+type DropBreakdownStats struct {
+	// GivenUpHeldDrops counts non-undelivered held duplicate-leftover mocks
+	// discarded when an in-flight window was given up for hold bound, pool
+	// budget, or recording stop (excluding memory pressure, which is reported
+	// via pressureDropped / totalAdded).
+	GivenUpHeldDrops uint64
+	// GivenUpDeferredDrops counts deferred stale-cut entries tagged givenUp
+	// whose spans were irrevocably settled without firing OnDrop or OnPrune
+	// (at EndStoppedRecording when OnPrune is set, or skipped when OnDrop is
+	// nil).
+	GivenUpDeferredDrops uint64
+	// EvictedDeferredRetired counts evicted deferred stale-cut entries whose
+	// fail-closed spans were irrevocably settled without firing OnDrop or
+	// OnPrune (at EndStoppedRecording when OnPrune is set, or coalesced spans
+	// during FlushDeferredCutDrops).
+	EvictedDeferredRetired uint64
+	// EndSharedLossWipes counts deferred stale-cut entries (both buffered stubs
+	// and armed evicted entries, including epoch-mismatched deferred cuts)
+	// wiped by endSharedLoss when SetOutputChannel replaces the output lane
+	// without a prior FlushDeferredCutDrops or EndStoppedRecording.
+	EndSharedLossWipes uint64
+	// OwedLetGoDrops counts mocks owed to a resolved kept window that were let
+	// go without delivery (handOwedLocked and EndStoppedRecording).
+	OwedLetGoDrops uint64
+	// GoneLetGoDrops counts late mocks belonging to an ended recording whose
+	// streams are no longer bound (goneLocked), let go without delivery.
+	GoneLetGoDrops uint64
+	// EndRecordingBufferDrops counts non-undelivered mocks still sitting in
+	// m.buffer when EndRecording clears the buffer after EndStoppedRecording.
+	EndRecordingBufferDrops uint64
+	// PressureDropsCountable counts non-undelivered mocks dropped by memory
+	// pressure (AddMock MockDroppedUnderPressure plus SetMemoryPressure(true)
+	// buffer wipes and held duplicate leftovers). Excluded from
+	// TotalUncountedDrops so MockTaken-based conservation does not double-count
+	// AddMock pressure refusals; included in TotalIngressUncountedDrops.
+	PressureDropsCountable uint64
+	// NoRecordingDrops counts non-undelivered mocks refused by AddMock or
+	// SendConfigMock after recording end (MockDroppedNoRecording). Excluded
+	// from TotalUncountedDrops; included in TotalIngressUncountedDrops.
+	NoRecordingDrops uint64
+	// RefusedAtStopDrops counts non-undelivered mocks refused on a cancelled
+	// session context after OnMockRecorded ran (NotePostRecordRefusedAtStop).
+	// Excluded from TotalUncountedDrops; included in TotalIngressUncountedDrops.
+	RefusedAtStopDrops uint64
+}
+
+// TotalUncountedDrops returns the sum of non-pressure MockTaken-origin
+// unhooked drop categories. Memory-pressure drops (both AddMock refusals and
+// SetMemoryPressure wipes of already-taken buffered and held mocks) are tracked
+// separately in PressureDropsCountable and included in
+// TotalIngressUncountedDrops.
+func (s DropBreakdownStats) TotalUncountedDrops() uint64 {
+	return s.GivenUpHeldDrops + s.GivenUpDeferredDrops + s.EvictedDeferredRetired + s.EndSharedLossWipes + s.OwedLetGoDrops + s.GoneLetGoDrops + s.EndRecordingBufferDrops
+}
+
+// TotalIngressUncountedDrops returns TotalUncountedDrops plus countable
+// memory-pressure, post-end AddMock, and post-hook stop-refusal drops for
+// callers whose processed counter runs before AddMock (for example, in
+// supervisor.Session.OnMockRecorded).
+func (s DropBreakdownStats) TotalIngressUncountedDrops() uint64 {
+	return s.TotalUncountedDrops() + s.PressureDropsCountable + s.NoRecordingDrops + s.RefusedAtStopDrops
+}
+
+// NotePostRecordRefusedAtStop records a non-undelivered mock whose post-record
+// hook already ran before a session refused handoff on a cancelled context
+// (supervisor.LeftOutRefusedAtStop), keeping pre-AddMock processed counters
+// conserved. Nil-safe.
+func (m *SyncMockManager) NotePostRecordRefusedAtStop(mock *models.Mock) {
+	if m == nil || mock == nil || mock.IsUndelivered() {
+		return
+	}
+	m.refusedAtStopDrops.Add(1)
+}
+
+// DropBreakdown returns per-path counts of mocks discarded on paths that invoke
+// neither OnPrune nor OnDrop. Nil-safe on m.
+func (m *SyncMockManager) DropBreakdown() DropBreakdownStats {
+	if m == nil {
+		return DropBreakdownStats{}
+	}
+	return DropBreakdownStats{
+		GivenUpHeldDrops:        m.givenUpHeldDrops.Load(),
+		GivenUpDeferredDrops:    m.givenUpDeferredDrops.Load(),
+		EvictedDeferredRetired:  m.evictedDeferredRetired.Load(),
+		EndSharedLossWipes:      m.endSharedLossWipes.Load(),
+		OwedLetGoDrops:          m.owedLetGo.Load() + m.owedStopLetGo.Load(),
+		GoneLetGoDrops:          m.goneLetGo.Load(),
+		EndRecordingBufferDrops: m.endRecordingBufferDrops.Load(),
+		PressureDropsCountable:  m.pressureDroppedCountable.Load(),
+		NoRecordingDrops:        m.noRecordingDrops.Load(),
+		RefusedAtStopDrops:      m.refusedAtStopDrops.Load(),
+	}
 }
 
 // NoteMockLeftOut counts a mock that a session whose mocks go to m left out
@@ -6598,6 +7235,10 @@ func (m *SyncMockManager) CheckedBefore(t time.Time) {
 		tw := wallTime(t)
 		m.sharedLossMu.Lock()
 		m.deferredCutSpans.CheckedBefore(t)
+		hasPrune := m.onPrune.Load() != nil
+		if hasPrune {
+			m.refusedKept.CheckedBefore(t)
+		}
 		if len(m.deferredCutMocks) > 0 {
 			stay := 0
 			var freed int64
@@ -6605,9 +7246,19 @@ func (m *SyncMockManager) CheckedBefore(t time.Time) {
 				if !entry.at.Before(tw) {
 					m.deferredCutMocks[stay] = entry
 					stay++
-				} else {
-					freed += entry.bytes
+					continue
 				}
+				if hasPrune {
+					if entry.givenUp {
+						// Keep givenUp stubs fail-closed until EndStoppedRecording or Flush.
+						m.deferredCutMocks[stay] = entry
+						stay++
+						continue
+					}
+					pk, pv := stubPod(entry.mock)
+					m.pendingPrunes.add(entry.at, pk, pv)
+				}
+				freed += entry.bytes
 			}
 			clear(m.deferredCutMocks[stay:])
 			m.deferredCutMocks = m.deferredCutMocks[:stay]
@@ -6770,8 +7421,9 @@ func (m *SyncMockManager) SetMemoryPressure(enabled bool) {
 		// has left: the agent is short of memory. The requests that may own
 		// what it drops are given up, so none is recorded without its mocks
 		// (giveUpForPressureLocked).
-		heldGone, pressureGaveUp = m.giveUpForPressureLocked()
-		heldDropped = len(heldGone)
+		var heldCutCount int
+		heldGone, heldCutCount, pressureGaveUp = m.giveUpForPressureLocked()
+		heldDropped = len(heldGone) + heldCutCount
 		m.publishHoldLocked()
 		clearedFromBuffer += heldDropped
 	} else if wasEnabled {
@@ -6908,10 +7560,8 @@ func (m *SyncMockManager) startupClaimedLocked(mk *models.Mock, self *Window, ow
 	if at.IsZero() {
 		return false
 	}
-	for _, o := range m.open {
-		if o != self && !o.start.After(at) {
-			return true
-		}
+	if w := m.earliestOpenOtherLocked(self); w != nil && !w.start.After(at) {
+		return true
 	}
 	return owner == nil && m.windowsOpenLate && !at.Before(m.now().Add(-StaleHorizon))
 }
@@ -6983,12 +7633,14 @@ func (m *SyncMockManager) sayEvicted(e evictedNotes) {
 }
 
 // cutHeld is a mock the hold let go of that it held at the stale cutoff
-// (heldCut), with the revokeEpoch it was let go in and whether its OnDrop was
-// deferred because its request time lay inside a recorded discarded span.
+// (heldCut), with the revokeEpoch it was let go in, whether its OnDrop was
+// deferred because its request time lay inside a recorded discarded span, and
+// whether it was evicted by a given-up hold.
 type cutHeld struct {
 	mock     *models.Mock
 	epoch    uint64
 	deferred bool
+	givenUp  bool
 }
 
 // settleLetGo does, once mu is let go, what a call under it left for after:
@@ -7023,7 +7675,7 @@ func (m *SyncMockManager) settleLetGo() {
 		}
 		cut := make([]cutItem, n)
 		for i := range cut {
-			cut[i] = cutItem{mock: held[i].mock, deferred: held[i].deferred}
+			cut[i] = cutItem{mock: held[i].mock, deferred: held[i].deferred, givenUp: held[i].givenUp}
 		}
 		m.cutDroppedItems(cut, epoch, bound && epoch == m.revokeEpoch.Load(), "", true)
 		held = held[n:]
@@ -7197,6 +7849,27 @@ func (m *SyncMockManager) ResolveKept(w *Window, start, end time.Time, testName 
 	m.resolveRange(start, end, testName, true, mapping, w)
 }
 
+// ResolveKeptIfOpen atomically claims w (if not already given up), resolves its
+// window [start, end], and ends w inside a single m.mu critical section.
+//
+// Unlike calling w.Keep() followed by ResolveKept(), w.kept is never left true
+// while waiting to acquire m.mu or an external lock (such as PodResolveScope),
+// preventing contended kept requests from pinning m.open[0] and disabling the
+// MaxHeldBytes hold budget. Reports false (after telling the loss once, as
+// Window.Keep does) when w was already given up; the caller then leaves the
+// test case out without resolving. Nil w reports true and behaves as ResolveRange.
+func (m *SyncMockManager) ResolveKeptIfOpen(w *Window, start, end time.Time, testName string, mapping bool) bool {
+	return m.resolveRangeWithOpts(start, end, testName, true, mapping, w, true, false, "")
+}
+
+// ResolveKeptForDestIfOpen is ResolveKeptIfOpen with an explicit destination
+// name (e.g. a bare pod name under SetDestinationOf), avoiding external mutex
+// serialization around m.ownDest() across ResolveKept/sendTaken. Always uses
+// dest directly (even when empty) and never calls m.ownDest().
+func (m *SyncMockManager) ResolveKeptForDestIfOpen(w *Window, start, end time.Time, testName string, mapping bool, dest string) bool {
+	return m.resolveRangeWithOpts(start, end, testName, true, mapping, w, true, true, dest)
+}
+
 // SweepStaleMocks sweeps stale out-of-window mocks and flushes reusable
 // session/connection mocks from the buffer over an empty window without
 // claiming mocks for a test case, emitting mappings, recording a resolved
@@ -7205,12 +7878,32 @@ func (m *SyncMockManager) SweepStaleMocks() {
 	if m == nil {
 		return
 	}
-	m.resolveRangeInternal(time.Time{}, time.Time{}, "", false, false, nil, true)
+	m.resolveRangeInternal(time.Time{}, time.Time{}, "", false, false, nil, true, false, false, "")
 }
 
 func (m *SyncMockManager) resolveRange(start, end time.Time, testName string, keep bool, mapping bool, w *Window) {
+	m.resolveRangeWithOpts(start, end, testName, keep, mapping, w, false, false, "")
+}
+
+var managerLockIDSeq atomic.Uint64
+
+func (m *SyncMockManager) lockOrder() uint64 {
+	if id := m.lockID.Load(); id != 0 {
+		return id
+	}
+	id := managerLockIDSeq.Add(1)
+	if m.lockID.CompareAndSwap(0, id) {
+		return id
+	}
+	return m.lockID.Load()
+}
+
+func (m *SyncMockManager) resolveRangeWithOpts(start, end time.Time, testName string, keep bool, mapping bool, w *Window, claimWindow bool, useDestOverride bool, destOverride string) bool {
 	end = models.ReconcileMonotonicEnd(start, end)
 	if keep && models.IsInvertedWindow(start, end) {
+		if claimWindow && w != nil && w.LeftOut() {
+			return false
+		}
 		// Refuse mocks for an inverted kept window without incrementing the
 		// inverted-drop tally: resolveRange does not drop the test case itself,
 		// so counting here would double-count when the caller hands it on to
@@ -7227,12 +7920,12 @@ func (m *SyncMockManager) resolveRange(start, end time.Time, testName string, ke
 			m.RevokeTestCase(testName)
 		}
 		m.SweepStaleMocks()
-		return
+		return true
 	}
-	m.resolveRangeInternal(start, end, testName, keep, mapping, w, false)
+	return m.resolveRangeInternal(start, end, testName, keep, mapping, w, false, claimWindow, useDestOverride, destOverride)
 }
 
-func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName string, keep bool, mapping bool, w *Window, sweepOnly bool) {
+func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName string, keep bool, mapping bool, w *Window, sweepOnly bool, claimWindow bool, useDestOverride bool, destOverride string) bool {
 	// Collect mocks and mapping data under the lock, then send to the
 	// outgoing channels AFTER releasing it. Holding m.mu across a
 	// channel send can deadlock on ordering: a buffer-full outChan
@@ -7250,13 +7943,50 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 	var tally dropTally
 
 	// The destination a kept window's test case goes to, named before mu is
-	// taken: the namer is the caller's (SetDestinationOf).
+	// taken: the namer is the caller's (SetDestinationOf), unless the caller
+	// supplied destOverride directly.
 	var own string
 	if keep {
-		own = m.ownDest()
+		if useDestOverride {
+			own = destOverride
+		} else {
+			own = m.ownDest()
+		}
 	}
 
 	m.mu.Lock()
+	if claimWindow && w != nil && w.m != nil {
+		if w.m == m {
+			if w.givenUp {
+				m.mu.Unlock()
+				w.reportLossOnce()
+				return false
+			}
+			w.kept = true
+		} else {
+			// Acquire w.m.mu only after m.mu is held so w is never pinned while
+			// waiting on m.mu. TryLock avoids blocking while holding m.mu; on
+			// rare contention, release m.mu and acquire both in canonical order.
+			if !w.m.mu.TryLock() {
+				m.mu.Unlock()
+				if m.lockOrder() < w.m.lockOrder() {
+					m.mu.Lock()
+					w.m.mu.Lock()
+				} else {
+					w.m.mu.Lock()
+					m.mu.Lock()
+				}
+			}
+			if w.givenUp {
+				w.m.mu.Unlock()
+				m.mu.Unlock()
+				w.reportLossOnce()
+				return false
+			}
+			w.kept = true
+			w.m.mu.Unlock()
+		}
+	}
 	// How long this resolve holds mu, said in its buffer transition below.
 	lockedAt := time.Now()
 	// Snapshot the outChan wiring status under outChanMu (NOT m.mu)
@@ -7768,6 +8498,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 
 	held := time.Since(lockedAt)
 	m.mu.Unlock()
+	m.toldPruned(tally.pruned, PruneReasonDuplicate)
 	m.cutDroppedItems(cut, cutEpoch, outChanBound, testName, false)
 	m.reportGivenUp(gaveUp, LostToHoldBound)
 	m.settlePool()
@@ -7830,6 +8561,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 	if mappingChan != nil {
 		m.sendLateMappings(mappingChan, lateMappings, paidLate)
 	}
+	return true
 }
 
 // DeleteMocksStrictlyBefore is the dedup-queue cleanup invoked when a
@@ -7989,6 +8721,7 @@ func (m *SyncMockManager) DeleteMocksStrictlyBefore(timestamp time.Time) {
 	// Owed before the mocks go (mappings_owed.go).
 	paidLate := m.oweLateMappingsLocked(mappingChan != nil, lateMappings, mocksToSend)
 	m.mu.Unlock()
+	m.toldPruned(tally.pruned, PruneReasonDuplicate)
 	m.reportGivenUp(gaveUp, LostToHoldBound)
 	m.settlePool()
 

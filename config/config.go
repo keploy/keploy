@@ -174,6 +174,11 @@ type Record struct {
 	// IgnoreStaticAssets skips recording successful GET/HEAD responses for web
 	// static assets (CSS, JavaScript, fonts, images, audio, video) as test cases.
 	IgnoreStaticAssets bool `json:"ignoreStaticAssets" yaml:"ignoreStaticAssets" mapstructure:"ignoreStaticAssets"`
+	// OmitClientAddr leaves each recorded test case's client_addr (the
+	// caller's ip:port, the end user's) out of the test files. The app is
+	// still shown its real caller while it is recorded; only the copy in the
+	// test case is not kept. Defaults to false: client_addr is recorded.
+	OmitClientAddr bool `json:"omitClientAddr" yaml:"omitClientAddr" mapstructure:"omitClientAddr"`
 	// TestCaseNaming controls how default test case filenames are generated.
 	// "descriptive" (default) derives a slug from the HTTP method+path or gRPC service/method.
 	// "sequential" preserves the legacy `test-N.yaml` numbering.
@@ -195,6 +200,11 @@ type Record struct {
 	ChannelBindingShim bool   `json:"channelBindingShim" yaml:"channelBindingShim" mapstructure:"channelBindingShim"`
 	MemoryLimit        uint64 `json:"memoryLimit" yaml:"memoryLimit" mapstructure:"memoryLimit"`
 	GlobalPassthrough  bool   `json:"globalPassthrough" yaml:"globalPassthrough" mapstructure:"globalPassthrough"`
+	// SkipTLSTrustEnv is a runtime-only flag set by embedders whose recording
+	// mode performs no TLS MITM (for example, proxyless / passive TLS capture)
+	// so Keploy does not inject MITM CA / trustStore env vars on the app
+	// container.
+	SkipTLSTrustEnv bool `json:"-" yaml:"-" mapstructure:"-"`
 	// DisableHandshakeHold: by default the proxy holds each connection's
 	// handshake until the real destination answers, so a refused or
 	// unreachable dependency fails the application's connect as it would
@@ -744,6 +754,10 @@ type Report struct {
 	// invalid value passed on --format IS an error — the user asked for
 	// something keploy cannot produce.
 	Format string `json:"format" yaml:"format" mapstructure:"format"`
+	// MaxItemBytes caps a single streamed test-result item read from a report
+	// file in bytes. Zero falls through to the built-in default (128 MiB).
+	// Env var KEPLOY_REPORT_MAX_ITEM_BYTES overrides this value when set.
+	MaxItemBytes int64 `json:"maxItemBytes" yaml:"maxItemBytes" mapstructure:"maxItemBytes"`
 }
 
 type Globalnoise struct {

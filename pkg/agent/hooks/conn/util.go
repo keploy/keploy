@@ -417,8 +417,9 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 			Timestamp:     resTimeTest,
 			StatusMessage: http.StatusText(resp.StatusCode),
 		},
-		Noise:   map[string][]string{},
-		AppPort: appPort,
+		Noise:      map[string][]string{},
+		AppPort:    appPort,
+		ClientAddr: ClientAddrFromContext(ctx),
 		// Mocks: mocks,
 	}
 	// The clock its window start is on (proven switch).
@@ -519,20 +520,16 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 			return
 		}
 		sent = true
-		if !win.Keep() {
+		if !mgr.ResolveKeptIfOpen(win, reqTimeTest, resTimeTest, testName, mapping) {
 			// Given up while the test case waited for the queue: the manager
-			// warned of it as Keep found it so, and the test case is left out
-			// after all; the ingress ends the window.
+			// warned of it as ResolveKeptIfOpen found it so, and the test case
+			// is left out after all; the ingress ends the window.
 			mgr.RevokeTestCase(testName)
 			logger.Debug("Test case left out: its request's window was given up while its test case waited for the recording's queue",
 				zap.String("method", req.Method),
 				zap.Time("in_flight_since", reqTimeTest))
 			return
 		}
-		// Dumping the test case from the mock manager in synchronous mode:
-		// takes what was held for the request and ends its window before
-		// handing the mocks on. ResolveKept noted the test case's span.
-		mgr.ResolveKept(win, reqTimeTest, resTimeTest, testName, mapping)
 		return
 	}
 	if syncMock.WindowFromContext(ctx).LeftAtStop() {
@@ -985,16 +982,17 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	}
 
 	testCase := &models.TestCase{
-		Version:   models.GetVersion(),
-		Name:      testName,
-		Kind:      models.GRPC_EXPORT,
-		Created:   time.Now().Unix(),
-		SourcePod: SourcePodFromContext(ctx),
-		SchemaKey: schemaKey,
-		GrpcReq:   *http2Stream.GRPCReq,
-		GrpcResp:  *http2Stream.GRPCResp,
-		Noise:     map[string][]string{},
-		AppPort:   appPort,
+		Version:    models.GetVersion(),
+		Name:       testName,
+		Kind:       models.GRPC_EXPORT,
+		Created:    time.Now().Unix(),
+		SourcePod:  SourcePodFromContext(ctx),
+		SchemaKey:  schemaKey,
+		GrpcReq:    *http2Stream.GRPCReq,
+		GrpcResp:   *http2Stream.GRPCResp,
+		Noise:      map[string][]string{},
+		AppPort:    appPort,
+		ClientAddr: ClientAddrFromContext(ctx),
 	}
 	testCase.GrpcResp.Timestamp = resTime
 	// The clock its window start is on (proven switch).
@@ -1011,13 +1009,12 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		if !HandOn(ctx, t, testCase) {
 			return
 		}
-		if !win.Keep() {
+		if !mgr.ResolveKeptIfOpen(win, reqTime, resTime, testName, mapping) {
 			mgr.RevokeTestCase(testName)
 			logger.Debug("gRPC test case left out: its call's window was given up while its test case waited for the recording's queue",
 				zap.Time("in_flight_since", reqTime))
 			return
 		}
-		mgr.ResolveKept(win, reqTime, resTime, testName, mapping)
 		return
 	}
 	if win.LeftAtStop() {

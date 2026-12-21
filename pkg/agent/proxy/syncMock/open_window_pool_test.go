@@ -343,7 +343,7 @@ func TestPoolPassesOverAClaimedRequest(t *testing.T) {
 	}
 	claimed.ResolveKept(claimedWin, claimedWin.Start(), time.Now(), "test-claimed", false)
 	claimed.mu.Lock()
-	held := len(claimed.held)
+	held := claimed.held.len()
 	claimed.mu.Unlock()
 	if held != 0 {
 		t.Fatalf("the claimed request's resolve left %d mocks held", held)

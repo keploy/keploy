@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"sync/atomic"
 	"syscall"
 
@@ -135,11 +134,7 @@ func openCommandLineSinkNamed(path, name string) (progressSink, error) {
 // ownerMayAsk reports whether a directory uid owns may hold this agent's
 // report: root's, this user's, or that of the user sudo ran it for.
 func ownerMayAsk(uid uint32) bool {
-	if uid == 0 || uid == uint32(os.Getuid()) {
-		return true
-	}
-	sudoUID, err := strconv.ParseUint(os.Getenv("SUDO_UID"), 10, 32)
-	return err == nil && uint32(sudoUID) == uid
+	return uid == 0 || uid == uint32(os.Getuid()) || IsOwnedByEffectiveOrSudoUser(uid)
 }
 
 func (d *dirSink) clear() error {

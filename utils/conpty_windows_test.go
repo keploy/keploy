@@ -980,24 +980,47 @@ setInterval(() => {}, 1000);
 				}
 			}
 
+			var tee syncTeeBuffer
+			npmEnv := []string{
+				"NPM_CONFIG_UPDATE_NOTIFIER=false",
+				"NPM_CONFIG_FUND=false",
+				"NPM_CONFIG_AUDIT=false",
+			}
 			userCmd := fmt.Sprintf(`cd /d "%s" && npm %s`, dir, scriptName)
 			go func() {
-				ended <- ExecuteCommand(ctx, zap.NewNop(), userCmd, Native, stop, 30*time.Second, nil, nil)
+				ended <- ExecuteCommand(
+					ctx,
+					zap.NewNop(),
+					userCmd,
+					Native,
+					stop,
+					30*time.Second,
+					nil,
+					npmEnv,
+					WithOutputTee(func() io.Writer { return &tee }),
+				)
 			}()
 
-			readyDeadline := time.Now().Add(30 * time.Second)
+			// First-run npm startup on a cold Windows CI runner (Defender scan +
+			// Node/npm module load) can exceed 30s before running app.js even
+			// though Ctrl+C teardown itself takes <3s.
+			readyDeadline := time.Now().Add(90 * time.Second)
 			for {
 				if _, rerr := os.Stat(filepath.Join(dir, "ready")); rerr == nil {
 					break
 				}
 				select {
 				case res := <-ended:
-					t.Fatalf("npm %s exited before ready: %v", scriptName, res.Err)
+					t.Fatalf("npm %s exited before ready: %v\noutput:\n%s", scriptName, res.Err, tee.String())
 				case <-time.After(50 * time.Millisecond):
 				}
 				if time.Now().After(readyDeadline) {
 					cancel()
-					t.Fatalf("npm %s never became ready", scriptName)
+					select {
+					case <-ended:
+					case <-time.After(15 * time.Second):
+					}
+					t.Fatalf("npm %s never became ready within 90s\noutput:\n%s", scriptName, tee.String())
 				}
 			}
 
@@ -1141,6 +1164,10 @@ public class MvnwApp {
 		}
 		if time.Now().After(readyDeadline) {
 			cancel()
+			select {
+			case <-ended:
+			case <-time.After(15 * time.Second):
+			}
 			t.Fatalf("mvnw.cmd never became ready\noutput:\n%s", tee.String())
 		}
 	}

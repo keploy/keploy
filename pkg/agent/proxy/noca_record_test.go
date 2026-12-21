@@ -10,6 +10,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -23,10 +25,12 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/directive"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
+	"go.keploy.io/server/v3/pkg/agent/proxy/relay"
 	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -257,105 +261,332 @@ func (stubV2StartTLSParser) RecordOutgoing(_ context.Context, sess *integrations
 	return nil
 }
 
+// lateStartTLSParser asks for the same STARTTLS upgrade as
+// stubV2StartTLSParser, but only once the relay has finished the connection:
+// it reads the SSLRequest, then waits until the relay has closed its ack
+// channel (the last thing Relay.Run does) before sending the directive. Like
+// the stub, it holds no client bytes back, so the client's whole TLS exchange
+// goes through the relay raw before the parser asks for the upgrade: the order
+// a loaded host once gave the stub, made certain here.
+type lateStartTLSParser struct{ stubV2StartTLSParser }
+
+// errAckBeforeDirective is lateStartTLSParser's error for an ack that came
+// before it sent any directive.
+var errAckBeforeDirective = errors.New("an ack before any directive was sent")
+
+func (lateStartTLSParser) RecordOutgoing(_ context.Context, sess *integrations.RecordSession) error {
+	if sess.V2 == nil {
+		return nil
+	}
+	buf := make([]byte, 8)
+	if _, err := io.ReadFull(sess.V2.ClientStream, buf); err != nil {
+		return err
+	}
+	// Block until the relay closes its ack channel. An ack arriving here would
+	// answer a directive this parser never sent.
+	if _, ok := <-sess.V2.Acks; ok {
+		return errAckBeforeDirective
+	}
+	sess.V2.Directives <- directive.UpgradeTLS(&tls.Config{InsecureSkipVerify: true}, &tls.Config{}, "db-starttls")
+	// The relay is gone: this reads the closed ack channel's zero Ack.
+	<-sess.V2.Acks
+	return nil
+}
+
+// noCADBStartTLSThroughSupervisor runs a STARTTLS DB connection through
+// recordViaSupervisor in no-CA record mode with parser as its recorder, and
+// checks the client's TLS reached the real server untouched and the upgrade
+// left unrecorded was reported, to the hook and as a capture loss. With
+// wantNoErr, recordViaSupervisor must also return nil: a parser that hands
+// back the refusal's ack.Err makes it return that instead.
+func noCADBStartTLSThroughSupervisor(t *testing.T, parser integrations.Integrations, wantNoErr bool) {
+	t.Helper()
+	pTls.ResetCAReadyForTest()
+	t.Cleanup(pTls.ResetCAReadyForTest)
+
+	tlsCert, pool := selfSignedTLSCert(t, "db.noca.test")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	// Simulated DB server: expects 8-byte SSLRequest preamble, replies 'S',
+	// then upgrades directly to TLS using its own real certificate.
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		hdr := make([]byte, 8)
+		if _, err := io.ReadFull(c, hdr); err != nil {
+			return
+		}
+		_, _ = c.Write([]byte{'S'})
+		tc := tls.Server(c, &tls.Config{
+			Certificates: []tls.Certificate{tlsCert},
+			MinVersion:   tls.VersionTLS12,
+		})
+		if err := tc.Handshake(); err != nil {
+			return
+		}
+		r := bufio.NewReader(tc)
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return
+		}
+		_, _ = tc.Write([]byte("db-ok:" + line))
+	}()
+
+	app, src := acceptedConn(t)
+	dst, err := util.DialUpstream(context.Background(), &net.Dialer{}, "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dst.Close() })
+
+	p := New(zap.NewNop(), nil, config.New())
+	p.SetNoCARecord(true)
+	t.Cleanup(func() { p.SetNoCARecord(false) })
+	// Room for more calls than one, so a second is seen, not a blocked hook.
+	hookCh := make(chan NoCATLSPassthroughInfo, 4)
+	p.SetNoCATLSPassthroughHook(func(info NoCATLSPassthroughInfo) { hookCh <- info })
+
+	mocks := make(chan *models.Mock, 8)
+	eg, egCtx := errgroup.WithContext(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- p.recordViaSupervisor(
+			egCtx, src, dst, parser, integrations.MYSQL,
+			mocks, eg, zap.NewNop(), 1, 2,
+			models.OutgoingOptions{DstCfg: &models.ConditionalDstCfg{Addr: ln.Addr().String()}},
+		)
+	}()
+
+	sslReq := []byte{0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f}
+	if _, err := app.Write(sslReq); err != nil {
+		t.Fatal(err)
+	}
+	ack := make([]byte, 1)
+	if _, err := io.ReadFull(app, ack); err != nil || ack[0] != 'S' {
+		t.Fatalf("expected 'S' from real DB server, got %q err=%v", ack, err)
+	}
+	client := tls.Client(app, &tls.Config{
+		ServerName: "db.noca.test",
+		RootCAs:    pool,
+		MinVersion: tls.VersionTLS12,
+	})
+	if err := client.Handshake(); err != nil {
+		t.Fatalf("DB TLS verify against real server cert failed (Keploy CA leaked?): %v", err)
+	}
+	if _, err := client.Write([]byte("SELECT 1\n")); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := bufio.NewReader(client).ReadString('\n')
+	if err != nil || resp != "db-ok:SELECT 1\n" {
+		t.Fatalf("got %q err=%v, want db-ok:SELECT 1", resp, err)
+	}
+	_ = client.Close()
+	if err := awaitEvent(t, done, "recordViaSupervisor exit"); wantNoErr && err != nil {
+		t.Fatalf("recordViaSupervisor returned %v, want nil", err)
+	}
+
+	info := awaitEvent(t, hookCh, "NoCATLSPassthroughHook on DB STARTTLS")
+	if info.DstAddr != ln.Addr().String() || info.Protocol != "MySQL" {
+		t.Fatalf("hook=(DstAddr=%q Protocol=%q) want (%q, MySQL)", info.DstAddr, info.Protocol, ln.Addr().String())
+	}
+	select {
+	case again := <-hookCh:
+		t.Fatalf("NoCATLSPassthroughHook fired a second time: %+v", again)
+	default:
+	}
+	losses := p.CaptureLosses()
+	wantNamed := "MySQL on " + ln.Addr().String() + " was not recorded"
+	if got := findLoss(losses, models.CaptureLossSTARTTLS); got == nil || got.Count != 1 || !strings.Contains(got.What, wantNamed) {
+		t.Fatalf("expected one CaptureLossSTARTTLS naming %q, got %+v", wantNamed, losses)
+	}
+}
+
+// onTimeStartTLSParser asks for the STARTTLS upgrade as soon as it has read
+// the SSLRequest, as stubV2StartTLSParser does, and closes acked once the
+// running relay has answered (refused: no upgrader in no-CA mode), so a test
+// can hold its client until then and pin the on-time path.
+type onTimeStartTLSParser struct {
+	stubV2StartTLSParser
+	acked chan struct{}
+}
+
+func (p onTimeStartTLSParser) RecordOutgoing(_ context.Context, sess *integrations.RecordSession) error {
+	if sess.V2 == nil {
+		return nil
+	}
+	buf := make([]byte, 8)
+	if _, err := io.ReadFull(sess.V2.ClientStream, buf); err != nil {
+		return err
+	}
+	sess.V2.Directives <- directive.UpgradeTLS(&tls.Config{InsecureSkipVerify: true}, &tls.Config{}, "db-starttls")
+	ack, ok := <-sess.V2.Acks
+	if !ok || ack.OK || !errors.Is(ack.Err, relay.ErrNoTLSUpgrader) {
+		return fmt.Errorf("%w: ack=%+v open=%v", errOnTimeUpgradeNotRefused, ack, ok)
+	}
+	close(p.acked)
+	return nil
+}
+
+// errOnTimeUpgradeNotRefused is onTimeStartTLSParser's error for an upgrade the
+// running relay did not refuse for want of an upgrader.
+var errOnTimeUpgradeNotRefused = errors.New("the running relay did not refuse the upgrade with ErrNoTLSUpgrader")
+
+// A connection that sends its SSLRequest and hangs up once the server accepts
+// TLS (a health check, a pool's validation) carries nothing after the request:
+// whether its parser asks for the upgrade while the relay runs (refused, no
+// upgrader in no-CA mode) or after the connection ended, nothing went through
+// raw, so no STARTTLS loss is charged, no CAPTURE LOSS warning is logged and
+// the no-CA passthrough hook does not fire. One that sends a byte after the
+// answer has that byte go through raw and is charged, once, either way. Each
+// row pins its path: the client waits for the on-time parser's refusal before
+// it goes on, and the late parser waits for the relay to end.
+func TestNoCARecordDBStartTLSProbeIsChargedOnlyForRawBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		late     bool
+		after    []byte // what the client sends after the server's 'S'
+		wantLoss int
+	}{
+		{"parser on time, probe hangs up", false, nil, 0},
+		{"parser late, probe hangs up", true, nil, 0},
+		{"parser on time, a byte after the request", false, []byte{0x16}, 1},
+		{"parser late, a byte after the request", true, []byte{0x16}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var parser integrations.Integrations = lateStartTLSParser{}
+			var acked chan struct{}
+			if !tc.late {
+				acked = make(chan struct{})
+				parser = onTimeStartTLSParser{acked: acked}
+			}
+			noCADBStartTLSProbe(t, parser, acked, tc.after, tc.wantLoss)
+		})
+	}
+}
+
+// noCADBStartTLSProbe runs a probe-like STARTTLS connection through
+// recordViaSupervisor in no-CA record mode: the client sends its SSLRequest,
+// reads the server's 'S', waits for acked if it is set (the parser's upgrade
+// refused while the relay runs), sends after, and hangs up. It checks the
+// hook, the STARTTLS loss and the CAPTURE LOSS warnings each came wantLoss
+// times, and that recordViaSupervisor returned nil.
+func noCADBStartTLSProbe(t *testing.T, parser integrations.Integrations, acked chan struct{}, after []byte, wantLoss int) {
+	t.Helper()
+	pTls.ResetCAReadyForTest()
+	t.Cleanup(pTls.ResetCAReadyForTest)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		hdr := make([]byte, 8)
+		if _, err := io.ReadFull(c, hdr); err != nil {
+			return
+		}
+		_, _ = c.Write([]byte{'S'})
+		_, _ = io.Copy(io.Discard, c) // until the client hangs up
+	}()
+
+	app, src := acceptedConn(t)
+	dst, err := util.DialUpstream(context.Background(), &net.Dialer{}, "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dst.Close() })
+
+	core, logs := observer.New(zap.WarnLevel)
+	p := New(zap.New(core), nil, config.New())
+	p.SetNoCARecord(true)
+	t.Cleanup(func() { p.SetNoCARecord(false) })
+	var hooks atomic.Int32
+	p.SetNoCATLSPassthroughHook(func(NoCATLSPassthroughInfo) { hooks.Add(1) })
+
+	mocks := make(chan *models.Mock, 8)
+	eg, egCtx := errgroup.WithContext(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- p.recordViaSupervisor(
+			egCtx, src, dst, parser, integrations.MYSQL,
+			mocks, eg, zap.NewNop(), 1, 2,
+			models.OutgoingOptions{DstCfg: &models.ConditionalDstCfg{Addr: ln.Addr().String()}},
+		)
+	}()
+
+	if _, err := app.Write([]byte{0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f}); err != nil {
+		t.Fatal(err)
+	}
+	ack := make([]byte, 1)
+	if _, err := io.ReadFull(app, ack); err != nil || ack[0] != 'S' {
+		t.Fatalf("expected 'S' from the DB server, got %q err=%v", ack, err)
+	}
+	if acked != nil {
+		// A parser that failed returns before closing acked: say why. Bounded
+		// as awaitEvent bounds its wait.
+		var expired <-chan time.Time
+		if dl, ok := t.Deadline(); ok {
+			timer := time.NewTimer(time.Until(dl) / 4)
+			defer timer.Stop()
+			expired = timer.C
+		}
+		select {
+		case <-acked:
+		case err := <-done:
+			t.Fatalf("recordViaSupervisor returned %v before the parser's upgrade was refused", err)
+		case <-expired:
+			t.Fatal("the running relay never refused the parser's upgrade")
+		}
+	}
+	if len(after) > 0 {
+		if _, err := app.Write(after); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = app.Close()
+	if err := awaitEvent(t, done, "recordViaSupervisor exit"); err != nil {
+		t.Fatalf("recordViaSupervisor returned %v, want nil", err)
+	}
+
+	if got := int(hooks.Load()); got != wantLoss {
+		t.Fatalf("NoCATLSPassthroughHook fired %d times, want %d", got, wantLoss)
+	}
+	charged := 0
+	if got := findLoss(p.CaptureLosses(), models.CaptureLossSTARTTLS); got != nil {
+		charged = int(got.Count)
+	}
+	if charged != wantLoss {
+		t.Fatalf("%d STARTTLS losses charged, want %d", charged, wantLoss)
+	}
+	if n := logs.FilterMessageSnippet("CAPTURE LOSS").Len(); n != wantLoss {
+		t.Fatalf("%d CAPTURE LOSS warnings, want %d: %v", n, wantLoss, logs.All())
+	}
+}
+
 func TestNoCARecordDBTLSUpgradeReachesRealServer(t *testing.T) {
 	t.Run("v2 supervisor relays DB STARTTLS raw to real server with zero Keploy CA", func(t *testing.T) {
-		pTls.ResetCAReadyForTest()
-		t.Cleanup(pTls.ResetCAReadyForTest)
+		// The stub returns the refusal's ack.Err, or nil when its directive
+		// came after the relay ended, so the error is not asserted.
+		noCADBStartTLSThroughSupervisor(t, stubV2StartTLSParser{}, false)
+	})
 
-		tlsCert, pool := selfSignedTLSCert(t, "db.noca.test")
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = ln.Close() })
-
-		// Simulated DB server: expects 8-byte SSLRequest preamble, replies 'S',
-		// then upgrades directly to TLS using its own real certificate.
-		go func() {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			defer func() { _ = c.Close() }()
-			hdr := make([]byte, 8)
-			if _, err := io.ReadFull(c, hdr); err != nil {
-				return
-			}
-			_, _ = c.Write([]byte{'S'})
-			tc := tls.Server(c, &tls.Config{
-				Certificates: []tls.Certificate{tlsCert},
-				MinVersion:   tls.VersionTLS12,
-			})
-			if err := tc.Handshake(); err != nil {
-				return
-			}
-			r := bufio.NewReader(tc)
-			line, err := r.ReadString('\n')
-			if err != nil {
-				return
-			}
-			_, _ = tc.Write([]byte("db-ok:" + line))
-		}()
-
-		app, src := acceptedConn(t)
-		dst, err := util.DialUpstream(context.Background(), &net.Dialer{}, "tcp", ln.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = dst.Close() })
-
-		p := New(zap.NewNop(), nil, config.New())
-		p.SetNoCARecord(true)
-		t.Cleanup(func() { p.SetNoCARecord(false) })
-		hookCh := make(chan NoCATLSPassthroughInfo, 1)
-		p.SetNoCATLSPassthroughHook(func(info NoCATLSPassthroughInfo) { hookCh <- info })
-
-		mocks := make(chan *models.Mock, 8)
-		eg, egCtx := errgroup.WithContext(context.Background())
-		done := make(chan error, 1)
-		go func() {
-			done <- p.recordViaSupervisor(
-				egCtx, src, dst, stubV2StartTLSParser{}, integrations.MYSQL,
-				mocks, eg, zap.NewNop(), 1, 2,
-				models.OutgoingOptions{DstCfg: &models.ConditionalDstCfg{Addr: ln.Addr().String()}},
-			)
-		}()
-
-		sslReq := []byte{0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f}
-		if _, err := app.Write(sslReq); err != nil {
-			t.Fatal(err)
-		}
-		ack := make([]byte, 1)
-		if _, err := io.ReadFull(app, ack); err != nil || ack[0] != 'S' {
-			t.Fatalf("expected 'S' from real DB server, got %q err=%v", ack, err)
-		}
-		client := tls.Client(app, &tls.Config{
-			ServerName: "db.noca.test",
-			RootCAs:    pool,
-			MinVersion: tls.VersionTLS12,
-		})
-		if err := client.Handshake(); err != nil {
-			t.Fatalf("DB TLS verify against real server cert failed (Keploy CA leaked?): %v", err)
-		}
-		if _, err := client.Write([]byte("SELECT 1\n")); err != nil {
-			t.Fatal(err)
-		}
-		resp, err := bufio.NewReader(client).ReadString('\n')
-		if err != nil || resp != "db-ok:SELECT 1\n" {
-			t.Fatalf("got %q err=%v, want db-ok:SELECT 1", resp, err)
-		}
-		_ = client.Close()
-		_ = awaitEvent(t, done, "recordViaSupervisor exit")
-
-		info := awaitEvent(t, hookCh, "NoCATLSPassthroughHook on DB STARTTLS")
-		if info.DstAddr != ln.Addr().String() || info.Protocol != "MySQL" {
-			t.Fatalf("hook=(DstAddr=%q Protocol=%q) want (%q, MySQL)", info.DstAddr, info.Protocol, ln.Addr().String())
-		}
-		losses := p.CaptureLosses()
-		wantNamed := "MySQL on " + ln.Addr().String() + " was not recorded"
-		if got := findLoss(losses, models.CaptureLossSTARTTLS); got == nil || got.Count < 1 || !strings.Contains(got.What, wantNamed) {
-			t.Fatalf("expected CaptureLossSTARTTLS naming %q, got %+v", wantNamed, losses)
-		}
+	// A parser that asks for the upgrade only after the relay has finished
+	// the connection: the client's TLS went through raw all the same, and
+	// the upgrade is just as unrecorded, so it is reported the same way.
+	t.Run("v2 supervisor reports a DB STARTTLS its parser asks for after the relay ended", func(t *testing.T) {
+		noCADBStartTLSThroughSupervisor(t, lateStartTLSParser{}, true)
 	})
 
 	t.Run("legacy noCADBTLSUpgrader relays TLS ClientHello raw without MITM CA", func(t *testing.T) {

@@ -418,8 +418,10 @@ func (a *AgentClient) SendFilterWithAck(ctx context.Context, params models.MockF
 		return pkg.FilterAck{}, err
 	}
 	return pkg.FilterAck{
-		TestRequestRead:         header.Get(models.TestRequestReadHeader) == models.TestRequestRead,
-		AbsentPropagatedApplied: header.Get(models.AbsentPropagatedHeadersAckHeader) == models.AbsentPropagatedHeadersAckApplied,
+		TestRequestRead:          header.Get(models.TestRequestReadHeader) == models.TestRequestRead,
+		AbsentPropagatedApplied:  header.Get(models.AbsentPropagatedHeadersAckHeader) == models.AbsentPropagatedHeadersAckApplied,
+		AbsentHeaderNames:        header.Get(models.AbsentHeaderNamesAckHeader) == models.AbsentHeaderNamesAckV1,
+		TolerateAbsentHeaderKeys: header.Get(models.TolerateAbsentHeaderKeysAckHeader) == models.TolerateAbsentHeaderKeysAckV1,
 	}, nil
 }
 
@@ -986,22 +988,27 @@ func (a *AgentClient) readIncomingParts(ctx context.Context, res *http.Response,
 			if sanitizedFileName == "." || sanitizedFileName == string(filepath.Separator) || sanitizedFileName == "" {
 				sanitizedFileName = "testcase_blob"
 			}
-			// The file's name is the app's client's (filename=), and so is
-			// the end of the path it is kept at: each line names the name by
-			// its size and the path by its folder (models.FormFilePathLogText).
+			// The part's filename comes from the client's Content-Disposition
+			// header; log only its size and log temp paths by their directory
+			// (models.FormFilePathLogText).
 			a.logger.Debug("Received binary file part", zap.String("file_name", models.FormFileNameLogText(fileName)), zap.String("sanitized_name", models.FormFileNameLogText(sanitizedFileName)))
 
-			savePath := filepath.Join(os.TempDir(), fmt.Sprintf("keploy_%d_%s", time.Now().UnixNano(), sanitizedFileName))
-			outFile, err := os.Create(savePath)
+			outFile, err := os.CreateTemp("", "keploy-multipart-*.bin")
 			if err != nil {
-				utils.LogError(a.logger, models.FormFilePathsInError(err, savePath), "failed to create temp file for stream")
+				utils.LogError(a.logger, err, "failed to create temp file for stream")
 				continue
 			}
+			savePath := outFile.Name()
 
-			_, err = io.Copy(outFile, part)
-			outFile.Close()
-			if err != nil {
-				utils.LogError(a.logger, models.FormFilePathsInError(err, savePath), "failed to write file stream to disk")
+			_, copyErr := io.Copy(outFile, part)
+			closeErr := outFile.Close()
+			if copyErr != nil || closeErr != nil {
+				if copyErr != nil {
+					utils.LogError(a.logger, models.FormFilePathsInError(copyErr, savePath), "failed to write file stream to disk")
+				} else {
+					utils.LogError(a.logger, models.FormFilePathsInError(closeErr, savePath), "failed to close temp file for stream")
+				}
+				_ = os.Remove(savePath)
 				continue
 			}
 			a.logger.Debug("Successfully wrote binary file to temp storage", zap.String("path", models.FormFilePathLogText(savePath)))
@@ -4709,10 +4716,12 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 
 // mockAgentHost returns the loopback host to pair with the agent HTTP port.
 // In native mode the agent binds strictly to IPv4 loopback (127.0.0.1:%d, see
-// agentBindAddr in pkg/agent/routes/server.go); exporting "localhost" causes
+// agentBindAddrs in pkg/agent/routes/server.go); exporting "localhost" causes
 // dual-stack clients such as Python on Windows to attempt ::1 first and stall
 // ~2s per request waiting for the IPv6 connection timeout. Docker and compose
-// modes bind :%d inside the container and keep "localhost".
+// modes bind 127.0.0.1 plus UP container interface IPs inside the container
+// (published to 127.0.0.1 on the host) and keep "localhost" for compatibility
+// with existing docker/compose callers.
 func mockAgentHost(isDocker bool) string {
 	if isDocker {
 		return "localhost"
@@ -4725,8 +4734,9 @@ func mockAgentHost(isDocker bool) string {
 // plugin / glue-code can mark per-test boundaries
 // (POST {KEPLOY_MOCK_AGENT}/agent/scope/begin|end). The child inherits this
 // process's environment. Native mode binds 127.0.0.1:<agentPort> so it exports
-// http://127.0.0.1:<agentPort> directly; docker-run and docker-compose bind
-// :<agentPort> and keep http://localhost:<agentPort>. Harmless when unused.
+// http://127.0.0.1:<agentPort> directly; docker-run and docker-compose keep
+// http://localhost:<agentPort> for host-side published port compatibility.
+// Harmless when unused.
 //
 // Nothing at all outside mock mode: there the wrapped command is the
 // application under test, and it is handed nothing.
@@ -5885,6 +5895,9 @@ func (a *AgentClient) NotifyGracefulShutdown(ctx context.Context) error {
 	if err != nil {
 		a.logger.Debug("failed to create graceful shutdown request", zap.Error(err))
 		return err
+	}
+	if models.IsRecordHandoff(ctx) {
+		req.Header.Set(models.RecordHandoffHeader, "true")
 	}
 
 	resp, err := doAgent(&a.client, req)
@@ -7487,6 +7500,37 @@ func (a *AgentClient) TestVariables(ctx context.Context) ([]models.VariableBindi
 		return nil, err
 	}
 	return out.Variables, nil
+}
+
+// DrainExcusedAbsentHeaderNames drains the absent-header-name excusals
+// attributed to testID on the agent (GET /agent/excusedabsentheaders?test=...).
+// An older agent returning 404 is treated as empty with no error.
+func (a *AgentClient) DrainExcusedAbsentHeaderNames(ctx context.Context, testID string) ([]models.ExcusedAbsentHeader, error) {
+	if a.conf.AgentURI() == "" {
+		return nil, nil
+	}
+	u := a.conf.AgentURI() + "/excusedabsentheaders?test=" + neturl.QueryEscape(testID)
+	req, err := newAgentRequest(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := doAgent(&a.client, req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if res.StatusCode != http.StatusOK {
+		rawBody, _ := readAgentBody(res)
+		return nil, agentRespErr("drain excused absent header names", res, rawBody)
+	}
+	var out models.ExcusedAbsentHeadersResp
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out.Headers, nil
 }
 
 // startWithConsoleTee starts an agent's cmd through start, its output going

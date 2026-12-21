@@ -62,6 +62,14 @@ type TestCase struct {
 	Assertions    map[AssertionType]interface{} `json:"assertion" bson:"assertion"`
 	HasBinaryFile bool                          `json:"has_binary_file" bson:"has_binary_file"`
 	AppPort       uint16                        `json:"app_port" bson:"app_port"`
+	// ClientAddr is the address (ip:port) of the client whose call the test
+	// case recorded, as the application saw it: keploy's ingress names it
+	// to the application in place of its own loopback address. Recorded
+	// only: replay does not read it yet, and sends each test to the app as
+	// before. Empty where the application was not shown the client (older
+	// recordings, non-TCP clients, the caller not named), and with
+	// record.omitClientAddr, which keeps it out of the test files.
+	ClientAddr string `json:"client_addr,omitempty" bson:"client_addr,omitempty" yaml:"client_addr,omitempty"`
 	// Real is the mock.real destinations the test case's request used in its
 	// recording (design v14 §4): its replay runs on the real clock, and the
 	// verdict asks that the run reach them. Written and read only under the

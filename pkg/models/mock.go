@@ -462,6 +462,17 @@ type TestModeInfo struct {
 	ID         int  `json:"Id,omitempty" bson:"Id,omitempty"`
 	IsFiltered bool `json:"isFiltered,omitempty" bson:"isFiltered,omitempty"`
 
+	// IsSessionMapped marks an unfiltered/session mock that was promoted from
+	// the test-set worker scope (worker-rule: or curation-background) via
+	// ServeAsSession. In mapping mode, FilterConfigMocksMappingNoDeepCopy,
+	// applyMappingDeltaLocked, and UnfilteredWindow treat IsSessionMapped
+	// mocks as IsFiltered=true once per set without copying every worker mock
+	// name into every test's MockMapping (avoiding O(T*C) bloat and per-test
+	// delta flips). Sits in IsFiltered's padding before LoadSeq so Mock stays
+	// in its 640 B size class. Runtime-only, untagged; carried over gob between
+	// CLI and agent like LoadSeq and Lifetime.
+	IsSessionMapped bool `json:"-" bson:"-"`
+
 	// LoadSeq is the mock's place, counted from 1, in the set the agent's
 	// mock stream handed it (Agent.StoreMocksStream): the order the client
 	// sent the set in, the order its mocks were recorded in. The agent keeps
@@ -1115,7 +1126,30 @@ type PostgresV3Response struct {
 	// or a fastpath function invocation, never both. nil/omit on
 	// non-FunctionCall invocations.
 	FunctionCall *PostgresV3FunctionCall `json:"functionCall,omitempty" yaml:"functionCall,omitempty" bson:"function_call,omitempty"`
+
+	// TimeZone, DateStyle and IntervalStyle are the session's settings
+	// of those names (as the server last reported them, in its
+	// ParameterStatus) when the server wrote these rows, recorded for
+	// an answer with a column the server sent in binary whose text they
+	// write: a timestamptz's (in TimeZone and DateStyle), a timestamp's
+	// and a date's (in DateStyle), an interval's (in IntervalStyle),
+	// alone or in an array, a range or a record. A replay asked for such
+	// a column in text writes it as the server would have in that
+	// session.
+	// PostgresV3SettingUnknown when a statement that may change the
+	// setting ran and the server had not yet reported its value again;
+	// "" when not recorded (a recording of an older keploy, an answer
+	// with no such column, a setting the server never reported), which a
+	// replay writes as before.
+	TimeZone      string `json:"timeZone,omitempty" yaml:"timeZone,omitempty" bson:"time_zone,omitempty"`
+	DateStyle     string `json:"dateStyle,omitempty" yaml:"dateStyle,omitempty" bson:"date_style,omitempty"`
+	IntervalStyle string `json:"intervalStyle,omitempty" yaml:"intervalStyle,omitempty" bson:"interval_style,omitempty"`
 }
+
+// PostgresV3SettingUnknown is a PostgresV3Response session setting the
+// recorder did not know when the server wrote the rows. No server takes
+// it for TimeZone, DateStyle or IntervalStyle.
+const PostgresV3SettingUnknown = "unknown"
 
 // PostgresV3Notice is one NoticeResponse ('N') message. Wire format
 // mirrors ErrorResponse — same field codes (S/V/C/M/D/H/P/W) but
@@ -1204,10 +1238,12 @@ type PostgresV3FunctionCall struct {
 
 // PostgresV3CopyOutPayload captures a full server-side CopyOut burst:
 // the CopyOutResponse header plus the ordered list of CopyData chunks
-// the backend produced, terminated by an implicit CopyDone. The raw
-// bytes are stored as []byte slices — yaml.v3 base64-encodes byte
-// slices automatically, so non-printable bytes and NULs round-trip
-// without sentinel games. Each element of Data is exactly one wire
+// the backend produced, terminated by an implicit CopyDone. Custom YAML
+// marshaling (see postgres_v3_copyout_yaml.go) stores each chunk as a
+// !!binary base64 scalar instead of yaml.v3's default integer sequence
+// (which expands raw bytes ~31x on disk), while UnmarshalYAML accepts
+// both !!binary scalars and legacy integer sequences so older recordings
+// keep loading unchanged. Each element of Data is exactly one wire
 // CopyData ('d') packet's body, preserved in arrival order, because
 // clients observe packet boundaries when streaming the output.
 type PostgresV3CopyOutPayload struct {
@@ -1412,6 +1448,13 @@ type MockState struct {
 	// absent recorded outgoing headers that were excused when this mock was
 	// selected and served. Populated only on served mocks.
 	ExcusedAbsentHeaders []string `json:"excusedAbsentHeaders,omitempty"`
+	// ServedWithHeaderExcusal is true (scoped to the current drain) when this
+	// serve relied on a per-test ExcusedAbsentHeaderNames entry or the
+	// requestheader bucket. HTTP matchers suppress req_body_noise detection
+	// before consume when a header excusal was used; recordConsumeLocked also
+	// discards incoming ReqBodyNoise defensively if a caller sets this flag
+	// before consume.
+	ServedWithHeaderExcusal bool `json:"servedWithHeaderExcusal,omitempty"`
 	// LearnedAfterEnd says the parser that consumed the mock reported, after
 	// the test set's learn step ended (MockFilterParams.LearnEnded: a retry
 	// cycle, an out-of-order streaming pass), learning the copy exact serving
