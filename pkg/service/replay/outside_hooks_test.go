@@ -241,7 +241,6 @@ func TestAnOutsideCallsLoggerSaysAnEarlierSetsCallInPlaceOfTheReplay(t *testing.
 // set again for the run's id, and the replay's own line is not said; the set
 // still fails and no test does.
 func TestRunTestSet_AnOutsideCallsLoggerSaysTheCallBetweenTwoTests(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 3, 0)
 	logs := observeSetLogs(h)
 	sayer := &outsideCallsSayer{TestHooks: h.replayer.hookImpl}

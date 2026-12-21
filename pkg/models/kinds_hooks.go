@@ -11,7 +11,7 @@ import (
 // WRITE KINDS AND EXACT KEYS.
 //
 // Two declarations a parser makes about its kind's recordings, for a test
-// set's background (the worker scope and the pool), under the proven switch:
+// set's background (the worker scope and the pool), :
 //
 //   - a write kind (RegisterWriteKind): the recorded writes that may be
 //     answered by their kind alone, whatever the background recording they

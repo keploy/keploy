@@ -403,9 +403,11 @@ func preparedLanePool(tests int) []*models.Mock {
 		prep.TestModeInfo.Lifetime = models.LifetimeConnection
 		prep.Spec.Metadata["type"] = "connection"
 		prep.Spec.ReqTimestampMock = start
+		execMock := windowExecMock(fmt.Sprintf("t%d-execute", i), stmt, fmt.Sprintf("c-%06d", i), start.Add(500*time.Microsecond))
+		execMock.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
 		pool = append(pool,
 			prep,
-			windowExecMock(fmt.Sprintf("t%d-execute", i), stmt, fmt.Sprintf("c-%06d", i), start.Add(500*time.Microsecond)),
+			execMock,
 			windowCloseMock(fmt.Sprintf("t%d-close", i), stmt, false, start.Add(time.Millisecond)),
 		)
 	}

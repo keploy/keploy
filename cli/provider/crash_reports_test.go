@@ -13,7 +13,6 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -24,11 +23,7 @@ import (
 // with telemetry on: in the CLI's commands and in the agent, which is handed
 // the CLI's --disable-tele. main arms the DSN and starts nothing.
 func TestTheCrashClientStartsOnlyOnceTelemetryResolvesOn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	t.Cleanup(viper.Reset)
-	prev := pinProvenSwitch
-	pinProvenSwitch = func(bool) {}
-	t.Cleanup(func() { pinProvenSwitch = prev })
 	reset := func() {
 		sentry.CurrentHub().BindClient(nil)
 		utils.ArmCrashReports("")

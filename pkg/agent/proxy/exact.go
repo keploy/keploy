@@ -14,90 +14,81 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
-// Exact serving: what a parser may answer a request with, under the proven
-// switch (design v14 §5.2). It is the one path that decides what a
-// parser sees there, whatever tier a mock was staged in and whatever lifetime
-// its kind derives; the agent turns it on for a replay and moves it at every
-// begin and end of a test.
+// Exact serving: what a parser may answer a request with (design v14 §5.2). It
+// is the one path that decides what a parser sees there, whatever tier a mock
+// was staged in and whatever lifetime its kind derives; the agent turns it on
+// for a replay and moves it at every begin and end of a test.
 //
 //   - While a test is open, the test's own mocks (the data-plane mocks of its
-//     mapping) answer, each at most one request, in recorded order, and the
-//     pool answers only protocol-phase requests (handshakes, session
-//     settings, DNS). One more request identical to one a test mock already
-//     answered finds no test mock: a miss (models.MissExtraCall). Under the
-//     proven switch no worker-scope mock (below) answers it either
-//     (integrations.OwnRepeatRead), but a skipped test's read keploy mock
-//     replay moved there (ServeExactWorkerSkipped), once; with the switch
-//     off, one the run has reached that is that request does.
+// Mapping) answer, each at most one request, in recorded order, and the pool
+// answers only protocol-phase requests (handshakes, session settings, DNS).
+// One more request identical to one a test mock already answered finds no test
+// mock: a miss (models.MissExtraCall). Under the exact serving no worker-scope
+// mock (below) answers it either (integrations.OwnRepeatRead), but a skipped
+// test's read keploy mock replay moved there (ServeExactWorkerSkipped), once.
 //   - While no test is open, the current key's pool slice answers, with
-//     reuse or cursor-saturate as its mocks were recorded, beside the
-//     protocol-phase mocks. Its stateful cursors are the key's own.
+// Reuse or cursor-saturate as its mocks were recorded, beside the protocol-
+// phase mocks. Its stateful cursors are the key's own.
 //   - Whether a test is open or not, the set's worker-scope mocks its run
-//     has reached the place of answer (ServeExactWorker,
-//     models.Mapping.Worker): no test owns them. The test windows and the
-//     calls between tests read them apart, each on its own spends and its
-//     own stateful cursor, so neither's count moves what the other is
-//     answered. In a test they come after the test's own, and each answers
-//     at most one request in the windows of the staging, through whichever
-//     door a parser consumes it, walked by placement on the windows' cursor
-//     (windowsCursor) whatever the calls between tests spent or walked.
-//     Outside every test each answers again, of any lifetime, through any
-//     door, whatever a test's window spent: a call between tests spends
-//     none, and orders the next ones' reads alone (gapOrder), so a parser
-//     that takes the first recording it reads walks a request's recordings
-//     by placement and stays on its last, as HTTP's cursor saturates. A
-//     call the app makes more often between tests when replay is slower (a
-//     poller, a retry, a heartbeat) is then answered every time, and no
-//     test window's answers depend on how many such calls came before it.
-//     One rule for every lifetime and protocol: a
-//     worker: recording answers at most once inside the test windows, and
-//     again outside every window. Under the background rules
-//     (exact_background.go) one of the pool's is spent through a door that
-//     keeps it too, and the worker scope, staged apart from the pool, is
-//     not.
+// Has reached the place of answer (ServeExactWorker, models.Mapping.Worker):
+// no test owns them. The test windows and the calls between tests read them
+// apart, each on its own spends and its own stateful cursor, so neither's
+// count moves what the other is answered. In a test they come after the test's
+// own, and each answers at most one request in the windows of the staging,
+// through whichever door a parser consumes it, walked by placement on the
+// windows' cursor (windowsCursor) whatever the calls between tests spent or
+// walked. Outside every test each answers again, of any lifetime, through any
+// door, whatever a test's window spent: a call between tests spends none, and
+// orders the next ones' reads alone (gapOrder), so a parser that takes the
+// first recording it reads walks a request's recordings by placement and stays
+// on its last, as HTTP's cursor saturates. A call the app makes more often
+// between tests when replay is slower (a poller, a retry, a heartbeat) is then
+// answered every time, and no test window's answers depend on how many such
+// calls came before it. One rule for every lifetime and protocol: a worker:
+// recording answers at most once inside the test windows, and again outside
+// every window. Under the background rules (exact_background.go) one of the
+// pool's is spent through a door that keeps it too, and the worker scope,
+// staged apart from the pool, is not.
 //   - A series of the worker scope (SetPoolSeries: recordings a rule the
-//     user declared in keploy.yml placed, every one answering one request
-//     with one answer) keeps that rule, with one change inside the windows:
-//     once every recording of the series has answered there, its
-//     last-placed recording answers each repeat of the request. A clean-up
-//     the application repeats on a timer then never misses when the replay
-//     is slower than the record, and the count of repeats moves nothing.
-//     Each repeat must still be the request itself: the parser matches it
-//     as any other. A trail move's answer-once rule does not hold a series,
-//     but for a once series (SetPoolOnce: a call the application makes once
-//     per process, for whichever test needs it first): each of its
-//     recordings answers one call in the staging, in a window or between
-//     tests, and its last-placed recording answers no repeat, so a second
-//     call of the request misses.
+// User declared in keploy.yml placed, every one answering one request with one
+// answer) keeps that rule, with one change inside the windows: once every
+// recording of the series has answered there, its last-placed recording
+// answers each repeat of the request. A clean-up the application repeats on a
+// timer then never misses when the replay is slower than the record, and the
+// count of repeats moves nothing. Each repeat must still be the request
+// itself: the parser matches it as any other. A trail move's answer-once rule
+// does not hold a series, but for a once series (SetPoolOnce: a call the
+// application makes once per process, for whichever test needs it first): each
+// of its recordings answers one call in the staging, in a window or between
+// tests, and its last-placed recording answers no repeat, so a second call of
+// the request misses.
 //
-// A data-plane recording a parser consumes through a delete door while no
-// test is open (a call before the first test or between tests) is consumed
-// for the staging, not for the view (founder decision 31): no begin or end
-// brings it back, and the next staging (stagingEpoch) does. The worker
-// scope's alone answers again, above. The manager gives a pool recording no
-// last answer to repeat: which recordings are one call's sequence
-// is the parser's to know (its matching), so a parser that has one
-// saturates itself (HTTP's stateful cursor; SQS answers a drained
-// ReceiveMessage with its empty answer), and an exhausted call of any other
-// misses. A protocol-phase recording (a handshake, ZooKeeper's connect, an
-// SQS config call) stays reusable as before: one consumed through a delete
-// door is gone until the view changes. In a test, a consume through a
-// delete door is gone for the rest of the test, as before.
+// A data-plane recording a parser consumes through a delete door while no test
+// is open (a call before the first test or between tests) is consumed for the
+// staging, not for the view (founder decision 31): no begin or end brings it
+// back, and the next staging (stagingEpoch) does. The worker scope's alone
+// answers again, above. The manager gives a pool recording no last answer to
+// repeat: which recordings are one call's sequence is the parser's to know
+// (its matching), so a parser that has one saturates itself (HTTP's stateful
+// cursor; SQS answers a drained ReceiveMessage with its empty answer), and an
+// exhausted call of any other misses. A protocol-phase recording (a handshake,
+// ZooKeeper's connect, an SQS config call) stays reusable as before: one
+// consumed through a delete door is gone until the view changes. In a test, a
+// consume through a delete door is gone for the rest of the test, as before.
 //
 // The staged trees keep every mock of the set. Each read a parser makes is
-// narrowed to what the view shows, and the open test's mocks are read from
-// the view itself, as per-test mocks (the manager's copies, consumed through
+// narrowed to what the view shows, and the open test's mocks are read from the
+// view itself, as per-test mocks (the manager's copies, consumed through
 // whichever door a parser uses: DeleteFilteredMock, DeleteUnFilteredMock,
 // DeleteStartupMock, UpdateUnFilteredMock or MarkMockAsUsed). A consume of a
-// test mock that already answered, or of a mock the view does not show,
-// fails, so two requests that read the same snapshot cannot both be answered
-// by one test mock. Each change of what the view shows (a begin, an end, a
-// test mock answering) bumps the revisions, so a parser that keeps an index
-// of what it read reads again.
+// test mock that already answered, or of a mock the view does not show, fails,
+// so two requests that read the same snapshot cannot both be answered by one
+// test mock. Each change of what the view shows (a begin, an end, a test mock
+// answering) bumps the revisions, so a parser that keeps an index of what it
+// read reads again.
 
 // poolSlice is the names of a pool view's pool slice, as a test's view that
 // shows its declared session calls reads them (exactView.declared). A pool
@@ -309,7 +300,7 @@ type exactView struct {
 	// identity (learn.MockID, heardIDs), in the order they came. A consume
 	// the view or the tier refused is not one (exactConsumeAt): nothing
 	// served it. Kept only while there is an
-	// observer (the proven switch), and read only of a test view
+	// observer (exact serving), and read only of a test view
 	// (ServedInOpenTest).
 	heard    []*models.Mock
 	heardIDs map[string]bool
@@ -2365,7 +2356,7 @@ func (v *exactView) add(owned []*models.Mock, shared bool) {
 }
 
 // SetPoolNames installs the names the replay's scope table puts in a pool
-// slice, of every key (keploy mock replay under the proven switch: the mocks
+// slice, of every key (keploy mock replay : the mocks
 // its recording made while no test was open). InPool reads them; a replay
 // that sends an empty table installs an empty set, which says no mock is the
 // pool's.
@@ -2417,7 +2408,7 @@ func (m *MockManager) SetPoolOwners(owners map[string]string) {
 }
 
 // SetPoolTests installs, of the replay's scope table, the mocks each test
-// lists (test ID -> names; keploy mock replay under the proven switch). It
+// lists (test ID -> names; keploy mock replay ). It
 // tells the teardown bound (teardownBy) the run of a test's recording on no
 // clock: the run that recorded the test, whose clock its other recordings
 // are on. The agent installs it with the owners, before the pool names.
@@ -2434,7 +2425,7 @@ func (m *MockManager) SetPoolTests(table map[string][]string) {
 
 // SetPoolTrails installs, of the replay's scope table, the test each
 // worker-scope recording trails (models.ScopeTableReq.Trails: recording name
-// -> test ID; keploy mock replay under the proven switch). The learn step
+// -> test ID; keploy mock replay ). The learn step
 // reads it through TrailOf. The agent installs it with the scope table's
 // tests (SetPoolTests); none leaves the set none, never the previous set's.
 func (m *MockManager) SetPoolTrails(trails map[string]string) {
@@ -3966,7 +3957,7 @@ func (m *MockManager) teardown(key string, startup []*models.Mock) []*models.Moc
 // would miss) or before a gap between two tests (a gap's recording would be
 // the teardown). A recording the bound reads from neither is no bound: one
 // the store cannot be read for gives none, and the call after the last test
-// misses, failing closed. Under the proven switch keploy mock replay
+// misses, failing closed. keploy mock replay
 // sends the recorded windows too; the pool's names still decide its bound,
 // so the windows serve the learn step and a test's stateful sequence only:
 // another process's tests' windows never move this process's bound.
@@ -4025,12 +4016,8 @@ func (m *MockManager) teardownAfter(key, clock string) func(time.Time) bool {
 	return on(clock)
 }
 
-// mockClock is mk's clock (models.Origin.Clock) as the teardown bound reads
-// it: "" for none, and for every mock without the proven switch, which uses
-// no origin (models.Origin): there every recording bounds every other, as
-// before.
 func mockClock(mk *models.Mock) string {
-	if mk.Origin == nil || !provenswitch.On() {
+	if mk.Origin == nil {
 		return ""
 	}
 	return mk.Origin.Clock
@@ -4508,7 +4495,7 @@ func (m *MockManager) exactConsumeAt(mk *models.Mock, evicts bool, g *roundGuard
 	return settleInForce(m, exactRefused, func(v *exactView) (exactVerdict, <-chan struct{}) {
 		openAtStop := mk != nil && mk.FaultOf() != nil && mk.FaultOf().OpenAtStop
 		if v != nil && mk != nil && (openAtStop || evicts || v.spendsInTests(mk, g.windowed(v)) || v.spendsBetween(mk, g.windowed(v)) || v.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
-			if _, own := v.index[mk.Name]; !own || (openAtStop && provenswitch.On() && m.exact.learnEnded.Load()) {
+			if _, own := v.index[mk.Name]; !own || (openAtStop && m.exact.learnEnded.Load()) {
 				// What a spend reads (consumeOutside), and the staged
 				// recording its take names (stagedRecording), before the
 				// round lock: it reads the staging under swapMu.
@@ -4834,10 +4821,10 @@ func (m *MockManager) waitReplaced(wait <-chan struct{}) {
 	<-wait
 }
 
-// consumeValueAt is consumeAt for a door that takes the mock by value, which
+// ConsumeValueAt is consumeAt for a door that takes the mock by value, which
 // tells the served observer of a copy of its own when observe is set. Its copy
 // is made only under exact serving: a door taking the mock's address would
-// move every consume's mock to the heap, switch on or off.
+// move every consume's mock to the heap or off.
 func (m *MockManager) consumeValueAt(mock models.Mock, evicts bool, g *roundGuard, observe bool, tier func(models.Mock) bool) bool {
 	m.rearmConsumeMu.RLock()
 	defer m.rearmConsumeMu.RUnlock()
@@ -4915,6 +4902,8 @@ func (m *MockManager) noteExactReusableUsed(mk *models.Mock) {
 		Variables:        variablesOf(mk.Spec),
 		Clocks:           clocksOf(mk.Spec),
 		Binds:            bindsOf(mk.Spec),
+		LearnedHost:      mk.Spec.LearnedHost(),
+		LearnedLiterals:  mk.Spec.LearnedLiterals(),
 		LearnedAfterEnd:  m.learnedAfterEndNamed(mk),
 	}, 0); err != nil && m.logger != nil {
 		m.logger.Error("failed to flag mock as used", zap.Error(err))
@@ -4924,7 +4913,7 @@ func (m *MockManager) noteExactReusableUsed(mk *models.Mock) {
 // noteExactServed records that test mock owned answered (consumed, served
 // once) and tells the parsers that keep an index that it is gone. served is
 // the copy the parser reported, which carries the request-body noise it
-// detected, if any, and under the proven switch what record's full round
+// detected, if any, and what record's full round
 // learned onto it (its variables and the binds it carries onto earlier
 // calls), as the other doors' states do.
 func (m *MockManager) noteExactServed(owned, served *models.Mock) {
@@ -4933,6 +4922,8 @@ func (m *MockManager) noteExactServed(owned, served *models.Mock) {
 	state.Variables = variablesOf(served.Spec)
 	state.Clocks = clocksOf(served.Spec)
 	state.Binds = bindsOf(served.Spec)
+	state.LearnedHost = served.Spec.LearnedHost()
+	state.LearnedLiterals = served.Spec.LearnedLiterals()
 	state.LearnedAfterEnd = m.learnedAfterEnd(m.servedAs(owned), served)
 	if err := m.flagMockAsUsed(state, 0); err != nil && m.logger != nil {
 		m.logger.Error("failed to flag mock as used", zap.Error(err))

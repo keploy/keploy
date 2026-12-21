@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // statedRates is GET /rates recorded once by a recorder that states its
@@ -35,7 +34,6 @@ func statedRates(name string) *models.Mock {
 // and answered, before TestReload begins.
 func startupOwnAgent(t *testing.T, o startupOwn) (*Agent, *servingProxy) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	rates := statedRates("mock-0")
 	if o.declared {
 		t.Cleanup(func() { models.SetSessionCalls(nil) })
@@ -137,7 +135,6 @@ func TestMockReplayWorkerStartupStaysTheBackgroundsUnderTheSwitch(t *testing.T) 
 // Mutation: name a worker-scope recording plain startup, or mark one with
 // the switch off.
 func TestPlainStartupNamesAreTheBackgroundLessTheWorkerScope(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	got := plainStartupNames([]string{"w1", "s1", "", "s2"}, map[string][]string{"o": {"w1"}, models.PoolKeyNone: {"s2"}})
 	require.Equal(t, []string{"s1"}, got)
 	s1 := pingMock("s1", "/s1", "s", t0)
@@ -185,10 +182,6 @@ func TestPlainStartupNamesAreTheBackgroundLessTheWorkerScope(t *testing.T) {
 	require.True(t, mongoFlag(), "a Mongo recording was not marked plain startup once Mongo was registered")
 	unregister()
 	require.False(t, mongoFlag(), "a Mongo recording was marked plain startup after its registration was undone")
-
-	t.Setenv(provenswitch.Env, "")
-	require.Nil(t, plainStartupNames([]string{"s1"}, nil), "with the switch off a recording was named plain startup")
-	require.Equal(t, map[string]bool{"s1": false, "w1": false}, flags(), "with the switch off a recording keploy test named plain startup was marked")
 }
 
 // Under the proven switch a plain startup: recording is a test's own call
@@ -211,13 +204,10 @@ func TestAPlainStartupRecordingIsATestsOwnCallOnlyWhereItsCallCanBeDeclared(t *t
 	}{
 		{"switch on, Mongo not declarable", "1", false, false},
 		{"switch on, Mongo registered", "1", true, true},
-		{"switch off, Mongo not declarable", "", false, false},
-		{"switch off, Mongo registered", "", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			a, _ := wireAgent(t, models.MODE_TEST)
-			t.Setenv(provenswitch.Env, tc.proven)
 			if tc.register {
 				t.Cleanup(models.RegisterStartupDeclarableKinds(models.Mongo))
 			}
@@ -243,17 +233,15 @@ func TestAPlainStartupRecordingIsATestsOwnCallOnlyWhereItsCallCanBeDeclared(t *t
 			if tc.own {
 				want = []string{}
 			}
-			if tc.proven == "1" {
-				// What test-1's window shows; with the switch off keploy
-				// test's window is served by today's rules, which read no
-				// mark.
-				require.Equal(t, want, namesOf(p.mm.Background(models.Mongo)), "test-1's window's background")
-				unused, spent := p.mm.KindBackground(models.Mongo)
-				require.Equal(t, want, namesOf(unused), "test-1's window's background by kind")
-				require.Empty(t, spent)
-				if tc.own {
-					require.False(t, p.mm.SpendByKind(recs[0].Mock), "a test's call spent the plain startup recording by kind")
-				}
+			// What test-1's window shows; with the switch off keploy
+			// test's window is served by today's rules, which read no
+			// mark.
+			require.Equal(t, want, namesOf(p.mm.Background(models.Mongo)), "test-1's window's background")
+			unused, spent := p.mm.KindBackground(models.Mongo)
+			require.Equal(t, want, namesOf(unused), "test-1's window's background by kind")
+			require.Empty(t, spent)
+			if tc.own {
+				require.False(t, p.mm.SpendByKind(recs[0].Mock), "a test's call spent the plain startup recording by kind")
 			}
 			inTest := integrations.NewCallRound(p.mm.StagingEpoch(), nil).InView(true, true)
 			var read []string
@@ -359,7 +347,6 @@ func TestKeployTestPlainStartupRepeatIsTheTestsOwnMissNamingSessionCalls(t *test
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			a, _ := wireAgent(t, models.MODE_TEST)
-			t.Setenv(provenswitch.Env, "1")
 			p := newServingProxy()
 			a.Proxy = p
 			rates := statedRates("mock-0")
@@ -503,7 +490,6 @@ func TestABackgroundRepeatMadeOutsideATestsWindowIsNotItsBackgroundMiss(t *testi
 // per-test call clear it.
 func TestKeployTestsStagingHandsTheAgentTheDeclaredSessionCalls(t *testing.T) {
 	t.Cleanup(func() { models.SetSessionCalls(nil) })
-	t.Setenv(provenswitch.Env, "1")
 	ctx := context.Background()
 	stage := func(a *Agent, d *models.DeclaredSessionCalls) {
 		t.Helper()
@@ -591,7 +577,6 @@ func TestAnUnspentPlainStartupMissSaysNothingOfAnotherRecording(t *testing.T) {
 		t.Run("keploy test, rules "+rules, func(t *testing.T) {
 			ctx := context.Background()
 			a, _ := wireAgent(t, models.MODE_TEST)
-			t.Setenv(provenswitch.Env, "1")
 			p := newServingProxy()
 			a.Proxy = p
 			require.NoError(t, a.StoreMocks(ctx, nil, []*models.Mock{statedRates("mock-0"), pingMock("mock-1", "/b", "b", t0.Add(2*time.Second))}))

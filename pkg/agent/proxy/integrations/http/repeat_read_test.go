@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -179,7 +178,6 @@ func patsOf(pats map[string][]*regexp.Regexp) map[string][]string {
 // The proof's noise is the header noise the matcher itself is handed
 // (NewRequestNoise) under the proven switch, so the two cannot drift.
 func TestRepeatReadNoiseIsTheMatchersHeaderNoise(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, opts := range []models.OutgoingOptions{
 		{},
 		{DisableAutoHeaderNoise: true},

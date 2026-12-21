@@ -9,14 +9,13 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/replay"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
 // windowMappings collects, while a recording made without --sync runs under
-// the proven switch, what its mappings.yaml is derived from at the end: the
+// exact serving, what its mappings.yaml is derived from at the end: the
 // window of every test case it persisted and every mock it persisted (design
 // v14 row S3). Without --sync the agent maps no test to its mocks, so without
 // this the set has no mappings.yaml and its first replay made one from what
@@ -99,19 +98,16 @@ func windowTestName(id string) string {
 
 // newWindowMappings is the collector of a recording that derives its
 // mappings.yaml from its test windows: one made without --sync under the
-// proven switch, with mapping not disabled. Any other recording gets nil,
+// exact serving, with mapping not disabled. Any other recording gets nil,
 // which collects nothing, so it writes exactly what it wrote before.
 //
 // Such a recording is not marked for the background rules either
 // (models.RecordedWithS12Routing): its set is served by today's. Under a
 // build that enables them it is said, with how to record one that is.
 func (r *Recorder) newWindowMappings() *windowMappings {
-	if !provenswitch.On() {
-		return nil
-	}
 	if r.config.Record.Synchronous || r.config.DisableMapping {
 		if replay.S12Serving() && r.logger != nil {
-			r.logger.Info("this recording does not route background writes nor mark its test set for proven routing: a recording made with --sync, or with mapping disabled, derives no test windows, so its set is served as a set recorded without proven routing, every recorded background call answered exactly and required by the set's end ("+provenswitch.Env+"=1)",
+			r.logger.Info("this recording does not route background writes nor mark its test set for proven routing: a recording made with --sync, or with mapping disabled, derives no test windows, so its set is served as a set recorded without proven routing, every recorded background call answered exactly and required by the set's end",
 				zap.Bool("sync", r.config.Record.Synchronous),
 				zap.Bool("mappingDisabled", r.config.DisableMapping),
 				zap.String("next_step", "record without --sync, with mapping on, for proven routing"))
@@ -355,7 +351,7 @@ func (w *windowMappings) writeFor(ctx context.Context, logger *zap.Logger, db Ma
 			zap.String("testSetID", testSetID),
 			zap.Int("count", n),
 			zap.Strings("tests", concurrent[:min(n, 20)]),
-			zap.String("next_step", "only plain keploy record's full round (KEPLOY_PROVEN=1) gives such a call to the test that made it, when it can tell; every other replay, keploy record sandbox's too, serves it to the test it is listed under. A test whose call keploy cannot settle fails with the reason: record those tests one request at a time"))
+			zap.String("next_step", "only plain keploy record's full round gives such a call to the test that made it, when it can tell; every other replay, keploy record sandbox's too, serves it to the test it is listed under. A test whose call keploy cannot settle fails with the reason: record those tests one request at a time"))
 	}
 }
 
@@ -469,13 +465,13 @@ type recordedWithMarker interface {
 
 // s12Record reports whether this recording is a proven-routing record, routing its
 // in-flight writes and marking its set models.RecordedWithS12Routing, and the
-// store that marks it: under the proven switch, while this build's judging
+// store that marks it: while this build's judging
 // enables background serving (replay.S12Serving: keploy enterprise registers it),
 // into a store that keeps the mark. Any other recording routes and marks
 // nothing, so its set is served by today's rules, as every set recorded before
 // proven routing is: keploy alone records nothing background serving would serve.
 func s12Record(db MappingDb) (recordedWithMarker, bool) {
-	if !provenswitch.On() || !replay.S12Serving() {
+	if !replay.S12Serving() {
 		return nil, false
 	}
 	marker, ok := db.(recordedWithMarker)
@@ -501,7 +497,7 @@ func routedReasons(logger *zap.Logger, testSetID string, worker []models.MockEnt
 		}
 		test, isKept := windowTestName(r.Test), kept(r.Test)
 		worker[i].Reason = routedReason(r.Mock, test, isKept, worker[i])
-		logger.Info("routed a write to the test set's worker scope: it was sent before the test it was in flight into began, so that test did not make it ("+provenswitch.Env+"=1)",
+		logger.Info("routed a write to the test set's worker scope: it was sent before the test it was in flight into began, so that test did not make it",
 			zap.String("testSetID", testSetID),
 			zap.String("mock", r.Mock.Name),
 			zap.String("write", r.Mock.WriteKind),

@@ -1725,7 +1725,7 @@ func TestProcessTestCasesV2_ATopLevelArrayElementIsNamedWithoutADot(t *testing.T
 // A READ-BACK'S VALUE INSIDE AN ARRAY THAT keploy test COULD NOT TIE TO ITS
 // ELEMENT is left as recorded. Under test.ignoreOrdering a use inside an
 // array is satisfied by any element that holds the value, and with a noise
-// entry over its place, --schema-match, or assertions that judge the test
+// entry over its place or assertions that judge the test
 // case without json_equal, nothing else ties it to its element, so keploy
 // test refuses it when the set loads. templatize writes no use there: the
 // value stays as recorded, as before templatize ran, and the line says why.
@@ -1757,7 +1757,6 @@ func TestProcessTestCasesV2_AnUntiedReadBackInAnArrayIsLeftAsRecorded(t *testing
 		{"ignoreOrdering, noise over the field", config.Config{Test: config.Test{IgnoreOrdering: true, GlobalNoise: config.Globalnoise{Global: idNoise}}}, nil, false, "", nil},
 		{"ignoreOrdering, the test set's noise over the field", config.Config{Test: config.Test{IgnoreOrdering: true, GlobalNoise: config.Globalnoise{Testsets: config.TestsetNoise{"test-set-0": idNoise}}}}, nil, false, "", nil},
 		{"ignoreOrdering, the test case's noise over the array", config.Config{Test: config.Test{IgnoreOrdering: true}}, map[string][]string{"body.items": {}}, false, "", nil},
-		{"ignoreOrdering, --schema-match", config.Config{Test: config.Test{IgnoreOrdering: true, SchemaMatch: true}}, nil, false, "", nil},
 		{"ignoreOrdering, no noise", config.Config{Test: config.Test{IgnoreOrdering: true}}, nil, true, "", nil},
 		{"ignoreOrdering off, noise over the field", config.Config{Test: config.Test{GlobalNoise: config.Globalnoise{Global: idNoise}}}, nil, true, "", nil},
 		{"ignoreOrdering, noise over a field outside any array", config.Config{Test: config.Test{IgnoreOrdering: true, GlobalNoise: config.Globalnoise{Global: idNoise}}}, nil, true, outside, nil},

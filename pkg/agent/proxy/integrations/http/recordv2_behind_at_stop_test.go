@@ -12,7 +12,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap/zaptest"
 )
 
@@ -142,24 +141,21 @@ func checkBehindMocks(t *testing.T, mocks []*models.Mock, whole int) {
 // handed on (the dispatcher's sync-mock manager, and the session's channel).
 func TestRecordV2_BehindAtTheStopRecordsEveryExchangeCapturedWhole(t *testing.T) {
 	const whole = 3
-	for _, proven := range []bool{false, true} {
-		for _, viaSyncMock := range []bool{false, true} {
-			name := fmt.Sprintf("proven=%v, sync-mock=%v", proven, viaSyncMock)
-			t.Run(name, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[proven])
-				c := newRelayedConn(t)
-				stopBehind(t, c, whole, "", viaSyncMock)
-				mocks, err := collectBehind(t, c)
-				mocks = awaitBehindMocks(c, mocks, whole)
-				if err != nil {
-					t.Fatalf("recordV2 = %v, want nil: the streams' end ends it at the stop", err)
-				}
-				checkBehindMocks(t, mocks, whole)
-				if got := behindLeftOut(c); len(got) != 0 {
-					t.Fatalf("left out %q, want nothing: every exchange was captured whole", got)
-				}
-			})
-		}
+	for _, viaSyncMock := range []bool{false, true} {
+		name := fmt.Sprintf("proven=%v, sync-mock=%v", true, viaSyncMock)
+		t.Run(name, func(t *testing.T) {
+			c := newRelayedConn(t)
+			stopBehind(t, c, whole, "", viaSyncMock)
+			mocks, err := collectBehind(t, c)
+			mocks = awaitBehindMocks(c, mocks, whole)
+			if err != nil {
+				t.Fatalf("recordV2 = %v, want nil: the streams' end ends it at the stop", err)
+			}
+			checkBehindMocks(t, mocks, whole)
+			if got := behindLeftOut(c); len(got) != 0 {
+				t.Fatalf("left out %q, want nothing: every exchange was captured whole", got)
+			}
+		})
 	}
 }
 
@@ -169,25 +165,20 @@ func TestRecordV2_BehindAtTheStopRecordsEveryExchangeCapturedWhole(t *testing.T)
 func TestRecordV2_BehindAtTheStopLeavesOutTheExchangeTheStopCut(t *testing.T) {
 	const whole = 2
 	cut := "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n01234"
-	for _, proven := range []bool{false, true} {
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[proven])
-			c := newRelayedConn(t)
-			stopBehind(t, c, whole, cut, true)
-			mocks, err := collectBehind(t, c)
-			mocks = awaitBehindMocks(c, mocks, whole)
-			if err != nil && strings.Contains(err.Error(), context.Canceled.Error()) {
-				t.Fatalf("recordV2 = %v: it returned on the context's end", err)
-			}
-			checkBehindMocks(t, mocks, whole)
-			got := behindLeftOut(c)
-			if len(got) != 1 || got[0] == "" {
-				t.Fatalf("left out %q, want the exchange the stop cut, once, with its reason", got)
-			}
-			if spans := c.spans.all(); len(spans) != 1 {
-				t.Fatalf("recorded %d span(s) %v, want the cut exchange's", len(spans), spans)
-			}
-		})
+	c := newRelayedConn(t)
+	stopBehind(t, c, whole, cut, true)
+	mocks, err := collectBehind(t, c)
+	mocks = awaitBehindMocks(c, mocks, whole)
+	if err != nil && strings.Contains(err.Error(), context.Canceled.Error()) {
+		t.Fatalf("recordV2 = %v: it returned on the context's end", err)
+	}
+	checkBehindMocks(t, mocks, whole)
+	got := behindLeftOut(c)
+	if len(got) != 1 || got[0] == "" {
+		t.Fatalf("left out %q, want the exchange the stop cut, once, with its reason", got)
+	}
+	if spans := c.spans.all(); len(spans) != 1 {
+		t.Fatalf("recorded %d span(s) %v, want the cut exchange's", len(spans), spans)
 	}
 }
 
@@ -198,34 +189,29 @@ func TestRecordV2_BehindAtTheStopLeavesOutTheExchangeTheStopCut(t *testing.T) {
 // emit that took the live path was refused once the context had ended, and the
 // call was lost.
 func TestRecordV2_BehindAtTheStopRecordsAFaultCapturedBeforeIt(t *testing.T) {
-	for _, proven := range []bool{false, true} {
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[proven])
-			c := newRelayedConn(t)
-			c.startRelay(t)
-			ctx, cancel := context.WithCancel(context.Background())
-			t.Cleanup(cancel)
-			c.sess.Ctx = ctx
-			c.sess.RecordingDone = ctx.Done()
-			c.mgr.SetOutputChannel(c.mocks)
-			c.sess.RouteMocksViaSyncMock = true
-			write(t, c.app, c.src, faultReq)
-			relayed(t, c.dest, faultReq)
-			_ = c.dest.Close()
-			// The application reads the upstream's close: the relay has
-			// captured it, before the stop.
-			if got, rerr := appRead(t, c.app); got != "" || rerr != io.EOF {
-				t.Fatalf("the application read %q, %v; want nothing, then EOF, as the upstream gave", got, rerr)
-			}
-			cancel()
-			c.stopRelay()
-			go func() { c.done <- (&HTTP{Logger: zaptest.NewLogger(t)}).recordV2(ctx, c.sess) }()
-			mocks, err := collectBehind(t, c)
-			mocks = awaitBehindMocks(c, mocks, 1)
-			wantFault(t, oneMock(t, mocks, err), models.Fault{Kind: models.FaultEOF})
-			if got := behindLeftOut(c); len(got) != 0 {
-				t.Fatalf("left out %q, want nothing: the call was captured whole, with its fault", got)
-			}
-		})
+	c := newRelayedConn(t)
+	c.startRelay(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	c.sess.Ctx = ctx
+	c.sess.RecordingDone = ctx.Done()
+	c.mgr.SetOutputChannel(c.mocks)
+	c.sess.RouteMocksViaSyncMock = true
+	write(t, c.app, c.src, faultReq)
+	relayed(t, c.dest, faultReq)
+	_ = c.dest.Close()
+	// The application reads the upstream's close: the relay has
+	// captured it, before the stop.
+	if got, rerr := appRead(t, c.app); got != "" || rerr != io.EOF {
+		t.Fatalf("the application read %q, %v; want nothing, then EOF, as the upstream gave", got, rerr)
+	}
+	cancel()
+	c.stopRelay()
+	go func() { c.done <- (&HTTP{Logger: zaptest.NewLogger(t)}).recordV2(ctx, c.sess) }()
+	mocks, err := collectBehind(t, c)
+	mocks = awaitBehindMocks(c, mocks, 1)
+	wantFault(t, oneMock(t, mocks, err), models.Fault{Kind: models.FaultEOF})
+	if got := behindLeftOut(c); len(got) != 0 {
+		t.Fatalf("left out %q, want nothing: the call was captured whole, with its fault", got)
 	}
 }

@@ -96,7 +96,6 @@ func TestStartInterruptedBeforeAnyTestExits128PlusN(t *testing.T) {
 		{"a cancel that is no signal's", 0, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			setSwitch(t, false)
 			t.Cleanup(utils.SetInterruptSignalForTest(0))
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -222,7 +221,7 @@ func TestAStartStoppedBeforeItsFirstSetCarriesNoEarlierRun(t *testing.T) {
 	r.totalTests, r.totalTestPassed, r.totalTestFailed = 2, 1, 1
 	r.completeTestReport = map[string]TestReportVerdict{"test-set-0": {}}
 	r.mockMismatchFailures.AddFailure("test-set-0", "test-1", []string{"mock-1"}, nil)
-	r.noteUnattributed("test-set-0")
+	r.unattributedSets = map[string]bool{"test-set-0": true}
 	if err := r.Start(ctx); err == nil {
 		t.Fatal("Start returned nil for a run stopped before its first test set")
 	}
@@ -269,7 +268,6 @@ func TestStartKeepsTheCauseOfAFailedTestSet(t *testing.T) {
 	h.replayer.instrumentation = &tooOldAgentInstr{composeInstr: c}
 	h.replayer.config.Test.Mocking = true
 	h.replayer.config.Command = "docker compose up"
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	saved := utils.ErrCode
 	t.Cleanup(func() { utils.ErrCode = saved })
 	utils.ErrCode = 0

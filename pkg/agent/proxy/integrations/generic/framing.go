@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -27,28 +26,18 @@ type recordedSpec struct {
 // buildRecordedSpec builds a recordedSpec for mock if its request has a known,
 // non-empty, unredacted byte sequence. Noisy (obfuscated) mocks and mocks with
 // unknown/unreadable payload encodings are excluded so framing fails closed.
-func buildRecordedSpec(mock *models.Mock, exact bool) (recordedSpec, bool) {
+func buildRecordedSpec(mock *models.Mock) (recordedSpec, bool) {
 	if mock == nil || mock.Kind != models.GENERIC || len(mock.Spec.GenericRequests) == 0 {
 		return recordedSpec{}, false
-	}
-	var nc *util.NoiseChecker
-	if !exact && len(mock.Noise) > 0 {
-		nc = util.NewNoiseChecker(mock.Noise)
 	}
 	total := 0
 	var firstByte byte
 	haveFirst := false
 	for _, p := range mock.Spec.GenericRequests {
-		if len(p.Message) == 0 {
-			return recordedSpec{}, false
-		}
-		if exact && len(p.Message) != 1 {
+		if len(p.Message) != 1 {
 			return recordedSpec{}, false
 		}
 		msg := p.Message[0]
-		if nc != nil && nc.IsNoisy(msg.Data) {
-			return recordedSpec{}, false
-		}
 		if msg.Type != models.String && msg.Type != binaryPayload {
 			return recordedSpec{}, false
 		}
@@ -242,14 +231,13 @@ func newPrefixTrackerFromDb(mockDb integrations.MockMemDb) *prefixTracker {
 	if err != nil || len(mocks) == 0 {
 		return &prefixTracker{}
 	}
-	exact := integrations.ExactServing(mockDb)
-	return newPrefixTracker(mocks, exact)
+	return newPrefixTracker(mocks)
 }
 
-func newPrefixTracker(mocks []*models.Mock, exact bool) *prefixTracker {
+func newPrefixTracker(mocks []*models.Mock) *prefixTracker {
 	specs := make([]recordedSpec, 0, len(mocks))
 	for _, m := range mocks {
-		if s, ok := buildRecordedSpec(m, exact); ok {
+		if s, ok := buildRecordedSpec(m); ok {
 			specs = append(specs, s)
 		}
 	}

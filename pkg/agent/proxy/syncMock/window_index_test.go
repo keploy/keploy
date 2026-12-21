@@ -14,7 +14,6 @@ import (
 	"unsafe"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // linearOwnerOrShared is ownerOrSharedLocked as it was before the ring had an
@@ -709,7 +708,6 @@ func TestPassesThatStepOverSettledMocksDecideAsTheWalkOfEveryMockDid(t *testing.
 				case op < 86:
 					proven = !proven
 					did = fmt.Sprintf("proven %v", proven)
-					t.Setenv(provenswitch.Env, map[bool]string{true: "1", false: "0"}[proven])
 				case op < 88 && bound:
 					did = "output closed"
 					bound = false

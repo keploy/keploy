@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -68,7 +67,6 @@ func unreadableTests(t *testing.T, dir, how string) string {
 // entry of verdicts.yaml that names it would go stale without a word. The set
 // is not left marked as being rewritten.
 func TestBeginSetRewrite_AnUnreadableTestsFolderIsAnError(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	useRekeyer(t, &fakeRekeyer{})
 	for _, tc := range []struct {
 		how  string
@@ -95,7 +93,6 @@ func TestBeginSetRewrite_AnUnreadableTestsFolderIsAnError(t *testing.T) {
 // A set without a tests folder, or no set folder at all, has no recording to
 // name, and no error.
 func TestBeginSetRewrite_AMissingTestsFolderNamesNothing(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	r := &fakeRekeyer{}
 	useRekeyer(t, r)
 	dir := t.TempDir()
@@ -117,7 +114,6 @@ func TestBeginSetRewrite_AMissingTestsFolderNamesNothing(t *testing.T) {
 // A recording named when the rewrite began that cannot be looked at when it
 // is done is said, not taken for one the command removed.
 func TestSetRewriteDone_ARecordingThatCannotBeLookedAtIsSaid(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	dir := t.TempDir()
 	if err := New(zap.NewNop(), dir).UpdateTestCase(t.Context(), namedTC("t1", "http://api.test/a"), "set-1", false); err != nil {
 		t.Fatal(err)
@@ -150,7 +146,6 @@ func TestSetRewriteDone_ARecordingThatCannotBeLookedAtIsSaid(t *testing.T) {
 // A recording the command removed is not one that cannot be looked at: it
 // re-keys nothing, and nothing is said.
 func TestSetRewriteDone_ARemovedRecordingIsNotSaid(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	dir := t.TempDir()
 	if err := New(zap.NewNop(), dir).UpdateTestCase(t.Context(), namedTC("t1", "http://api.test/a"), "set-1", false); err != nil {
 		t.Fatal(err)
@@ -176,7 +171,6 @@ func TestSetRewriteDone_ARemovedRecordingIsNotSaid(t *testing.T) {
 // named; it used to say nothing. A write of a new recording, with no old one
 // to look at, says nothing.
 func TestAWriteOverARecordingThatCannotBeLookedAtIsSaid(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	dir := t.TempDir()
 	useRekeyer(t, &fakeRekeyer{})
 	core, logs := observer.New(zap.WarnLevel)
@@ -201,7 +195,6 @@ func TestAWriteOverARecordingThatCannotBeLookedAtIsSaid(t *testing.T) {
 // named, so the entry of verdicts.yaml that named the old recording went
 // stale and nobody was told. It now fails before it writes anything.
 func TestUpdateAssertions_AnUnlistableTestsFolderFailsBeforeAnyWrite(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	dir := t.TempDir()
 	path := unreadableTests(t, dir, "permission denied")
 	r := &fakeRekeyer{}

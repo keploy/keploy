@@ -86,13 +86,9 @@ jobs:
         run: |
           bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/python/concurrent-records/python-linux.sh"
 
-      - name: Worker-mock rules served to every test
-        if: ${{ !cancelled() }}
-        env:
-          RECORD_BIN: ${{ steps.record.outputs.path }}
-          WITH_MONGO: ${{ ((github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/python/worker-mock-rules/python-linux.sh"
+      # record.workerMocks is disabled in proven mode (pinned by
+      # TestWorkerMarksDisabledInProvenMode); proven mode places the worker
+      # scope by its own rules.
 
       - name: Upload logs
         if: always()

@@ -24,7 +24,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/agent/captureloss"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -35,7 +34,7 @@ import (
 // allow-listed destinations (unixAllowlist) and the ones a member of the
 // application, or keploy's agent, owns, and counts the rest as
 // models.CaptureLossUnixSocket, which leaves the test open at the time and
-// every later one NOT JUDGED under the proven switch, never failed.
+// every later one NOT JUDGED never failed.
 //
 // Two ways to the same reports: fexit, where a BPF trampoline attaches, and
 // otherwise (arm64 before 6.0) the syscall tracepoints, which know no peer:
@@ -495,17 +494,11 @@ func (h *Hooks) isMember(tgid uint32) bool {
 // loadUnixConnFn is loadUnixConn, swapped by tests.
 var loadUnixConnFn = loadUnixConn
 
-// startUnixConn loads the report and watches it until ctx ends, under the
-// proven switch only: nothing reads it without the switch (as with the
-// application's connection count, markProxyListener), so nothing attaches.
 // The report is a detector: keploy does not support Unix sockets, and a test
 // it sees make such a call is said so, not judged. A kernel that can load it
 // neither way gets one WARN, and no report: keploy cannot see such calls
 // there, and judges every test as it would without one.
 func (h *Hooks) startUnixConn(ctx context.Context) {
-	if !provenswitch.On() {
-		return
-	}
 	h.objectsMutex.RLock()
 	u, err := loadUnixConnFn(h.logger, &h.objects)
 	h.objectsMutex.RUnlock()
@@ -612,11 +605,10 @@ func kernelName() string {
 	return unix.ByteSliceToString(u.Machine[:]) + " " + unix.ByteSliceToString(u.Release[:])
 }
 
-// unixLosses are the application's AF_UNIX connects to sockets no member of
-// it owns (CaptureLosses), and, once the report stopped (it loaded, and
-// then could not read on), a standing unix_unseen: every test from then on
-// is not judged, as one that made such a call is. Empty with the report not
-// started (the switch off, or a kernel that loads it neither way).
+// UnixLosses are the application's AF_UNIX connects to sockets no member of it
+// owns (CaptureLosses), and, once the report stopped (it loaded, and then
+// could not read on), a standing unix_unseen: every test from then on is not
+// judged, as one that made such a call is.
 func (h *Hooks) unixLosses() models.CaptureLosses {
 	h.unixMu.Lock()
 	u := h.unix
@@ -636,7 +628,7 @@ func (h *Hooks) unixLosses() models.CaptureLosses {
 // DrainCaptureLosses waits until the hooks' watches have handled every
 // report the kernel made before it was called, so the read that follows
 // counts a call the application made before it, on a loaded host too: the
-// report of its calls over Unix sockets and, under the proven switch, the
+// report of its calls over Unix sockets and, the
 // watch on its non-DNS UDP. No clock (reportDrain); ctx ends it. An error
 // leaves what they counted unknown.
 func (h *Hooks) DrainCaptureLosses(ctx context.Context) error {
@@ -660,7 +652,7 @@ func (h *Hooks) DrainCaptureLosses(ctx context.Context) error {
 	return nil
 }
 
-// CaptureLossesErr is why a count the hooks keep under the proven switch
+// CaptureLossesErr is why a count the hooks keep
 // cannot be told: the watch on the application's non-DNS UDP that could not
 // move its epoch on or read a report (udpwatch.go), or the count of
 // processes k_sock_create could not classify that could not be read
@@ -688,7 +680,7 @@ func (h *Hooks) CaptureLossesErr() error {
 	return nil
 }
 
-// udpLosses are, under the proven switch, the replies the application's
+// udpLosses are, the replies the application's
 // non-DNS UDP got (udpwatch.go, CaptureLosses). Empty while not attached.
 func (h *Hooks) udpLosses() models.CaptureLosses {
 	h.udpMu.Lock()

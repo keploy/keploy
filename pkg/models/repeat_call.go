@@ -103,7 +103,7 @@ type RepeatNote struct {
 	SkippedTest string `json:"skipped_test,omitempty" yaml:"skipped_test,omitempty"`
 	// OutsideTests says Mock is a recording made outside every test (in
 	// TestMain or at start-up): one no test lists, by keploy mock replay's
-	// scope table under the proven switch (its startup: recordings among
+	// scope table (its startup: recordings among
 	// them), which answered a call at this replay. Unlike Background it
 	// moves no charge: a test is served such a recording only for a call
 	// a keploy.yaml sessionCalls entry names exactly, by its method and

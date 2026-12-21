@@ -340,13 +340,9 @@ func TestAStrictCommandGivesTheEngineItsLiveBodyOnce(t *testing.T) {
 	}
 }
 
-// TestAnExecuteThatScoresOneIsAnsweredByItsScore: an EXECUTE whose statement
-// neither side knows (the live statement id was never prepared, the recording
-// has no PREPARE) is answered by score, without exact serving, by the
-// recording that shares the most of its packet. Here the only recording
-// shares one field, its status byte: other header, flags, iteration and
-// parameter counts, bind flag and parameters. A score of 1 is still a score,
-// with the strict gate eager or deferred.
+// TestAnExecuteThatScoresOneIsAnsweredByItsScore verifies that with the legacy
+// scorePick fallback removed, an EXECUTE whose statement neither side knows
+// (and whose parameters differ) is NOT served by partial packet score.
 func TestAnExecuteThatScoresOneIsAnsweredByItsScore(t *testing.T) {
 	recorded := mysql.Request{PacketBundle: mysql.PacketBundle{
 		Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 40}, Type: "COM_STMT_EXECUTE"},
@@ -361,8 +357,8 @@ func TestAnExecuteThatScoresOneIsAnsweredByItsScore(t *testing.T) {
 		s.stageNoWindow()
 		got, _ := s.matchGate(ctx, live, s.dctx, nil, eager)
 		s.mm.Close()
-		if !strings.HasPrefix(got, "served scores-one ") {
-			t.Errorf("eager gate %v: %s, want the recording that scores 1 served", eager, got)
+		if !strings.HasPrefix(got, "ok=false ") {
+			t.Errorf("eager gate %v: %s, want miss with legacy scorePick removed", eager, got)
 		}
 	}
 }

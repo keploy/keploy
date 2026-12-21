@@ -8,28 +8,23 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
-// exchangeLifetime is the lifetime the Generic recorder states
+// ExchangeLifetime is the lifetime the Generic recorder states
 // (models.MetadataLifetimeKey) for a connection's n-th exchange, from 0. The
 // recorder cannot read the protocol, so it takes the connection's first
 // exchange for its preamble (a greeting, a handshake, an auth step): session,
 // every test may be served it, as every Generic exchange was before. Every
 // later exchange is the data of the test it was made in: per-test, owned by
-// that test and judged under the proven switch (models.Mock.IsProtocolPhase).
-// A handshake longer than one exchange has its later steps owned by the test
-// that opened the connection.
-//
-// The type tag stays "config", and serving does not read the statement
-// (models.Mock.DeriveLifetime keeps every Generic mock session): with the
-// switch off a recording replays as it did before the recorder stated it.
+// that test and judged (models.Mock.IsProtocolPhase). A handshake longer than
+// one exchange has its later steps owned by the test that opened the
+// connection.
 //
 // A connection whose whole life lies inside one test's window is that test's
 // whole: its first exchange too (a publisher that connects per message, a
-// connection-per-request protocol). So under the proven switch the recorder
-// holds a connection's first exchange while the test that owns its request may
-// own the whole connection, and states it by recorded times (preambleHold).
+// connection-per-request protocol). So the recorder holds a connection's first
+// exchange while the test that owns its request may own the whole connection,
+// and states it by recorded times (preambleHold).
 func exchangeLifetime(n int) string {
 	if n == 0 {
 		return models.MetadataLifetimeSession
@@ -37,7 +32,7 @@ func exchangeLifetime(n int) string {
 	return models.MetadataLifetimePerTest
 }
 
-// notOwnedExchange is, under exact serving (the proven switch), the name of
+// notOwnedExchange is, under exact serving (exact serving), the name of
 // the recorded exchange this request is, byte for byte, when the open view
 // does not show it and its recorder stated it per-test: a later exchange of a
 // connection recorded in another test's window, or between tests, or the
@@ -60,7 +55,7 @@ func notOwnedExchange(reqBuffs [][]byte, mockDb integrations.MockMemDb, call int
 	}
 	return sf.FindStagedNotOwned(models.GENERIC, call, func(mk *models.Mock) bool {
 		return mk.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest &&
-			findExactMatch([]*models.Mock{mk}, reqBuffs, true) == 0
+			findExactMatch([]*models.Mock{mk}, reqBuffs) == 0
 	})
 }
 
@@ -82,7 +77,7 @@ func notOwnedExchangeNextSteps(name string) string {
 // connection's exchanges (preambleHold).
 const maxHeldExchanges = 64
 
-// preambleHold is, under the proven switch, a connection's first exchange the
+// preambleHold is, a connection's first exchange the
 // recorder holds while the test that owns its request may own the whole
 // connection, and the exchanges recorded after it, held behind it so they go
 // out in recorded order. It is decided by recorded times, never by when the
@@ -132,17 +127,7 @@ type preambleHold struct {
 	handedOn func()
 }
 
-// holdPreamble decides at a connection's first exchange whether the recorder
-// holds it: under the proven switch, while a test may own its request
-// (opened, the connection's first). last is the connection's latest chunk
-// time so far. nil means emit it now, as the session preamble: with the
-// switch off, and for a connection opened outside every test (a boot-time
-// pool, a call made after a test was answered), which no test can wholly
-// contain.
 func holdPreamble(ctx context.Context, first *models.Mock, opened, last time.Time) *preambleHold {
-	if !provenswitch.On() {
-		return nil
-	}
 	mgr := syncMock.FromContextOrGlobal(ctx)
 	span, ok := mgr.TestSpanAt(opened)
 	if !ok {

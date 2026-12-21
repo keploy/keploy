@@ -16,7 +16,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -2217,53 +2216,46 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 		}
 		return ln
 	}
-	// ofRun is ln, the reading of (r, l) in w, under the run's rule: the
-	// run's variable (Place.Run: a value the set's start-up or an earlier
-	// test sent) that, read as a value no earlier place is the source of and
-	// no moved place builds by an offset, is a plain read of the clock its
-	// own call's window holds in both runs, the whole value or one word of it
-	// (clientWord, the word read by the leaf alone), is learned as that read,
-	// checked in that window at every replay, never as the variable (founder,
-	// 2026-10-30). Its own call holds it by the rules the leaf learns its own
-	// reads by (DriftCache.readsOwn): an instant its window holds, a time of
-	// day its window holds modulo a day, and any read in a call keploy knows
-	// no window of, which the leaf learns in its call's own span. Where that window
-	// does not hold it, one that holds it in one run's own window and since
-	// its test began in the other (Window.oneRunSinceBegin, the copy rule's
-	// windows below: a full round slower than the recording) learns it as
-	// that read since its test began. The earlier call held the same value
-	// in both runs, so it is a read of the clock in the same second as well,
-	// and two calls that read one clock in one second are a coincidence, not
-	// dataflow. As the variable, a replay whose clock crosses a second
-	// between the two calls would fail the later one, and the earlier call's
-	// place would carry a variable and a clock read at once, which the HTTP
-	// replay refuses for every test, the earlier one's included. Of an
-	// earlier place no clock read was learned at, a copy neither run's own
-	// call's window holds (sent a minute later) stays the variable, and so
-	// does one the re-read learns as anything but that read: an id minted
-	// that second with a random word in it is refused read without its
+	// OfRun is ln, the reading of (r, l) in w, under the run's rule: the run's
+	// variable (Place.Run: a value the set's start-up or an earlier test sent)
+	// that, read as a value no earlier place is the source of and no moved place
+	// builds by an offset, is a plain read of the clock its own call's window
+	// holds in both runs, the whole value or one word of it (clientWord, the word
+	// read by the leaf alone), is learned as that read, checked in that window at
+	// every replay, never as the variable (founder, 2026-10-30). Its own call
+	// holds it by the rules the leaf learns its own reads by
+	// (DriftCache.readsOwn): an instant its window holds, a time of day its
+	// window holds modulo a day, and any read in a call keploy knows no window
+	// of, which the leaf learns in its call's own span. Where that window does
+	// not hold it, one that holds it in one run's own window and since its test
+	// began in the other (Window.oneRunSinceBegin, the copy rule's windows below:
+	// a full round slower than the recording) learns it as that read since its
+	// test began. The earlier call held the same value in both runs, so it is a
+	// read of the clock in the same second as well, and two calls that read one
+	// clock in one second are a coincidence, not dataflow. As the variable, a
+	// replay whose clock crosses a second between the two calls would fail the
+	// later one, and the earlier call's place would carry a variable and a clock
+	// read at once, which the HTTP replay refuses for every test, the earlier
+	// one's included. Of an earlier place no clock read was learned at, a copy
+	// neither run's own call's window holds (sent a minute later) stays the
+	// variable, and so does one the re-read learns as anything but that read: an
+	// id minted that second with a random word in it is refused read without its
 	// source (the word drifted alike in both calls, which only dataflow
-	// explains). Only the whole value, or its one changed word, read as the
-	// clock is the clock's.
+	// explains). Only the whole value, or its one changed word, read as the clock
+	// is the clock's.
 	//
-	// Whose earlier place is itself a plain read of the clock (Place.Clock:
-	// the earlier call's learn step learned it so), a copy the re-read does
-	// not learn as this call's read is refused (clockSourceWhy), never
-	// followed, wherever its call stands: keploy cannot tell a copy of that
-	// read from a read of the clock made in the same second where keploy
-	// does not see it (a token the test's client holds, minted at that
-	// second; a value this call made the same second, which its answer
-	// echoes), and followed, the earlier place would carry a variable and a
-	// clock read at once, which the HTTP replay refuses for every test, the
-	// earlier one's included, and a replay whose two reads cross a second
-	// would fail the later test.
-	//
-	// Without the proven switch the run's rule is not applied: a value the
-	// set's start-up sent stays its variable, which every plan refuses at a
-	// test's call (only a test's own calls carry its variables), as before
-	// the run's variables (provenswitch).
+	// Whose earlier place is itself a plain read of the clock (Place.Clock: the
+	// earlier call's learn step learned it so), a copy the re-read does not learn
+	// as this call's read is refused (clockSourceWhy), never followed, wherever
+	// its call stands: keploy cannot tell a copy of that read from a read of the
+	// clock made in the same second where keploy does not see it (a token the
+	// test's client holds, minted at that second; a value this call made the same
+	// second, which its answer echoes), and followed, the earlier place would
+	// carry a variable and a clock read at once, which the HTTP replay refuses
+	// for every test, the earlier one's included, and a replay whose two reads
+	// cross a second would fail the later test.
 	ofRun := func(ln Learned, r, l Leaf, w *Window) Learned {
-		if ln.Kind != KindVariable || !ln.From.Run || !provenswitch.On() {
+		if ln.Kind != KindVariable || !ln.From.Run {
 			return ln
 		}
 		for i, ow := range append([]*Window{w}, w.oneRunSinceBegin()...) {
@@ -2283,35 +2275,28 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 		}
 		return ln
 	}
-	// ofSentBefore is ln, the reading of (r, l) in w, under the rule for a
-	// start-up's same-second read: a value whose source is a place found in
-	// a raw mock's payload that the application sent before the call's test
-	// began in both runs (Place.sentBefore: one instant whole, only in what
-	// the application sent there; F gave it the mock only before the test
-	// began, its stated view holding the value F saw; the recording made the
-	// mock before its test's recorded begin, w.Rec.Began, so only keploy
-	// mock's client tests, whose windows know each run's test begin) is
-	// read as a value no earlier place is the source of and no moved place
-	// builds by an offset, and learned as the plain read of the clock that
-	// reading gives, checked in its call's window at every replay. That
-	// reading learns a read only where the call's own window holds it in
-	// both runs (clientTestUnread, windowHolds); a read plus an offset, or
-	// anything else it learns, is not taken. Two calls that read one clock in
-	// one second in both runs are a coincidence keploy cannot tell from a
-	// copy; a replay passes the later one's value only as a read made in its
-	// own call's window, whichever second the start-up read. api-server's
+	// OfSentBefore is ln, the reading of (r, l) in w, under the rule for a start-
+	// up's same-second read: a value whose source is a place found in a raw
+	// mock's payload that the application sent before the call's test began in
+	// both runs (Place.sentBefore: one instant whole, only in what the
+	// application sent there; F gave it the mock only before the test began, its
+	// stated view holding the value F saw; the recording made the mock before its
+	// test's recorded begin, w.Rec.Began, so only keploy mock's client tests,
+	// whose windows know each run's test begin) is read as a value no earlier
+	// place is the source of and no moved place builds by an offset, and learned
+	// as the plain read of the clock that reading gives, checked in its call's
+	// window at every replay. That reading learns a read only where the call's
+	// own window holds it in both runs (clientTestUnread, windowHolds); a read
+	// plus an offset, or anything else it learns, is not taken. Two calls that
+	// read one clock in one second in both runs are a coincidence keploy cannot
+	// tell from a copy; a replay passes the later one's value only as a read made
+	// in its own call's window, whichever second the start-up read. api-server's
 	// TestAppCRUD: the pool's start-up sweep sent "expires_at <= now" in the
-	// second the test's PAT PUT stamped lastUsedAt, in record and in its
-	// full round.
-	// Never for a place of the test's own calls (the copy rules read those),
-	// an instant an answer gave (followed whole, a founder decision), a
-	// place F served with no view stated or with several (one view must show
-	// the same second), a window of one run alone, or keploy test's calls,
-	// which know no test begin. Without the proven switch it is not applied,
-	// as ofRun is not.
+	// second the test's PAT PUT stamped lastUsedAt, in record and in its full
+	// round.
 	ofSentBefore := func(ln Learned, r, l Leaf, w *Window) Learned {
 		from := ln.From
-		if ln.Kind != KindVariable || from.sentBefore.IsZero() || w == nil || !from.sentBefore.Before(w.Rec.Began) || !provenswitch.On() {
+		if ln.Kind != KindVariable || from.sentBefore.IsZero() || w == nil || !from.sentBefore.Before(w.Rec.Began) {
 			return ln
 		}
 		if own := leaf(r, l, w, skipBoth); own.Kind == KindClockRead {
@@ -2686,13 +2671,8 @@ func sinceRereadWindow(w *Window, follow bool) *Window {
 }
 
 // OffsetReadUnder is ln as a learn step whose store says timeForm
-// (integrations.TimeFormOf: the time default on) takes it: ln itself under
-// the time default; with it off (keploy.yml's mock.times: strict), a read
-// since its test began that the HTTP learn step learned in place of a
-// refusal (Learned.strictRefusal: the offset rule's own, or one of no clock
-// read in its call's window) is that refusal again, as before the default
-// was: strict checks a time by its range and provenance, and the read keeps
-// the range alone. Every other leaf is ln.
+// (integrations.TimeFormOf: the time default on) takes it: ln itself under the
+// time default. Every other leaf is ln.
 func OffsetReadUnder(ln Learned, timeForm bool) Learned {
 	if timeForm || ln.strictRefusal == nil {
 		return ln
@@ -3826,9 +3806,19 @@ func unescapedAt(s string) (string, []int) {
 func unescapedBy(s string, track bool) (string, []int) {
 	var at []int
 	if track {
-		at = make([]int, len(s)+1)
-		for i := range at {
-			at[i] = i
+		// Guard against int overflow in len(s)+1 before allocating (CodeQL
+		// go/allocation-size-overflow); strings beyond 64 MiB fall back to
+		// overflow-safe append.
+		const maxUnescapeTrackPrealloc = 1 << 26
+		if len(s) <= maxUnescapeTrackPrealloc {
+			at = make([]int, len(s)+1)
+			for i := range at {
+				at[i] = i
+			}
+		} else {
+			for i := 0; i <= len(s); i++ {
+				at = append(at, i)
+			}
 		}
 	}
 	// Each escape on its own (a stray '%' leaves the others to decode), and
@@ -4229,28 +4219,26 @@ func appeared(dc *DriftCache, recorded, now string, at time.Time, served []Earli
 // given's, refused naming it, never learned as noise.
 func appearedIn(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, raw []Raw, fol *follows, eh *earlierHeld) (Place, bool) {
 	recorded := v.rec
-	// The place is where the value was sent whole, not where it was answered
-	// or sent inside a longer value (a variable is bound where the
-	// application sent it, whole): the test's own call that sent it first,
-	// else the run's where a plan binds it (callBinds); then a client test's
-	// request that sent it whole; then a call that sent it whole where no
-	// plan binds it (the pool's; the run's without the proven switch); then
-	// a call inside a longer value, the test's own first, else the run's,
-	// else another's; an answer that gave it only when no call sent it.
-	// Earliest within each.
-	// A client test's request whose JWT claim holds the value (Place.Claim)
-	// is a place to bind it, ranked after a call that sent it whole where a
-	// plan binds it and before the test's request that sent it whole
+	// The place is where the value was sent whole, not where it was answered or
+	// sent inside a longer value (a variable is bound where the application sent
+	// it, whole): the test's own call that sent it first, else the run's where a
+	// plan binds it (callBinds); then a client test's request that sent it whole;
+	// then a call that sent it whole where no plan binds it (the pool's; then a
+	// call inside a longer value, the test's own first, else the run's, else
+	// another's; an answer that gave it only when no call sent it. Earliest
+	// within each. A client test's request whose JWT claim holds the value
+	// (Place.Claim) is a place to bind it, ranked after a call that sent it whole
+	// where a plan binds it and before the test's request that sent it whole
 	// (clientWholeRank), so before a call no plan binds at (one that sent it
 	// whole where none binds it, or inside a longer value: an auth check, a
-	// forwarded token): such a call never hides the claim.
-	// A client test's request that held the one word the value changed by
-	// (Place.Word) is a place to bind that word, ranked after the test's
-	// request that sent the value whole and before such a call, for the
-	// same reason. A bindable source that sent a single token whole inside
-	// this leaf (Place.UseSteps, every surrounding byte identical) ranks
-	// next (own call, then run call, then client request), before unbindable
-	// places. rank scales placeRank by 8 so every sub-rank lies between.
+	// forwarded token): such a call never hides the claim. A client test's
+	// request that held the one word the value changed by (Place.Word) is a place
+	// to bind that word, ranked after the test's request that sent the value
+	// whole and before such a call, for the same reason. A bindable source that
+	// sent a single token whole inside this leaf (Place.UseSteps, every
+	// surrounding byte identical) ranks next (own call, then run call, then
+	// client request), before unbindable places. rank scales placeRank by 8 so
+	// every sub-rank lies between.
 	var best Place
 	rank := 8 * noPlaceRank
 	for _, e := range served {
@@ -4488,7 +4476,7 @@ func appearedIn(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, r
 			}
 		}
 		for _, w := range searched {
-			if (ContainsToken(texts[0], w) || ContainsToken(texts[1], w)) && !insideAnotherID(v, x, texts, w, true) {
+			if (ContainsToken(texts[0], w) || ContainsToken(texts[1], w)) && !insideAnotherID(v, texts, w, true) {
 				field, given := dc.fieldOf(x, texts, w)
 				p := Place{Mock: x.mock, Field: field, Held: w, AtCall: atCall, noTime: x.noTime, unserved: !x.served, givenWhole: given && w == recorded}
 				p.startUp = x.swapHolds(texts[0], raw, func(own string) bool { return holdsToken(own, w) })
@@ -4815,10 +4803,6 @@ func placeRank(e Earlier, s Seen, whole bool) int {
 	case !whole:
 		r += clientWholeRank + 3
 	case !callBinds(e.Own, e.Run):
-		// A call that sent the value whole where no plan binds it (the
-		// run's without the proven switch, then the pool's) never hides a
-		// client test's request that binds it, whole, at a claim or at a
-		// word: the plan would refuse the find at the call.
 		r += clientWholeRank
 	}
 	return r
@@ -4836,14 +4820,12 @@ const (
 )
 
 // CallBinds says whether a plan binds a variable at the call p names, which
-// sent the value whole: the test's own call (Own), or, under the proven
-// switch, the run's (Run: the set's start-up's, or an earlier test's own
-// call). Without the switch only a test's own calls carry its variables,
-// and a mock of the pool (neither) carries none. A client test's request
+// sent the value whole: the test's own call (Own), or the run's (Run: the
+// set's start-up's, or an earlier test's own call). A client test's request
 // (Client) is no call: its test case binds there (BindAt).
 func (p Place) CallBinds() bool { return callBinds(p.Own, p.Run) }
 
-func callBinds(own, run bool) bool { return own || run && provenswitch.On() }
+func callBinds(own, run bool) bool { return own || run }
 
 // SentWhere says where in the run from's place was sent, as a reason names
 // it: in the test set's start-up (InStartUp), in an earlier test of the set
@@ -6024,26 +6006,40 @@ func (d *valueDrift) pruneRandomTokenSubWords() {
 }
 
 // insideAnotherID reports whether t, a word of value v (recorded, or as it
-// stands now) found in x, an earlier recording record's full round never
-// served, is no source of v there: t stands in v only inside ids that
-// changed whole (idParts), and x's searched texts hold it only inside other
-// ids (heldAsID): ids that hold no other word of v's id around it. An id
-// that changed in every word was made or copied as one; F gave no view of x
-// to show the word was copied from there (a served one's view decides it:
-// follows), and a word inside an id that shares no other word with v's is
-// not v's id. Where x holds the word as an id of its own, or inside an id
+// stands now) found in x, an earlier recording (served or unserved), is no
+// source of v there: t stands in v only inside ids that changed whole
+// (idParts), and x's searched texts hold it only inside other ids
+// (heldAsID): ids that hold no other word of v's id around it. An id that
+// changed in every word was made or copied as one, so a colliding sub-word
+// (such as a 4-hex group of a random v4 UUID) inside an unrelated id is no
+// source of v. Where x holds the word as an id of its own, or inside an id
 // that holds another word of v's id (v's id whole, or a part of it), or
 // v's id kept a word, x stays a candidate source.
-func insideAnotherID(v *valueDrift, x Raw, texts [2]string, t string, recorded bool) bool {
+func insideAnotherID(v *valueDrift, texts [2]string, t string, recorded bool) bool {
 	side := 1
 	if recorded {
 		side = 0
 	}
 	others, ok := v.idParts[side][t]
-	if x.served || !ok {
+	if !ok {
 		return false
 	}
 	return !heldAsID(texts[0], t, others) && !heldAsID(texts[1], t, others)
+}
+
+// wordInsideAnotherID reports whether w, a changed word of d (on side
+// recorded), stands in d only inside ids that changed whole (idParts) and
+// text holds w only inside unrelated ids (!heldAsID).
+func (d *valueDrift) wordInsideAnotherID(text, w string, recorded bool) bool {
+	side := 1
+	if recorded {
+		side = 0
+	}
+	others, ok := d.idParts[side][w]
+	if !ok {
+		return false
+	}
+	return !heldAsID(text, w, others)
 }
 
 // heldAsID reports whether s holds the word t as an id of its own, or

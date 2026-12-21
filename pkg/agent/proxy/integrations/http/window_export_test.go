@@ -44,19 +44,9 @@ func matchForWindowTestWith(ctx context.Context, method, rawURL string, headers 
 		header: headers,
 		body:   body,
 	}
-	ok, stub, diag, err := h.matchOf(ctx, in, mockDb, base, nil, nil, urlNoise, autoURLDynamic, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
+	ok, stub, diag, err := h.matchOf(ctx, in, mockDb, base, nil, nil, urlNoise, statefulMocks)
 	if err != nil {
 		return false, nil, "", nil, err
-	}
-	if !ok && canRunAbsentHeaderFallback(diag, mockDb) {
-		fbCtx := context.WithValue(ctx, absentHeaderFallbackOnlyKey{}, true)
-		fbOK, fbStub, _, fbErr := h.matchOf(fbCtx, in, mockDb, base, nil, nil, urlNoise, false, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
-		if fbErr != nil {
-			return false, nil, "", nil, fbErr
-		}
-		if fbOK {
-			return true, fbStub, "", nil, nil
-		}
 	}
 	if ok {
 		return true, stub, "", nil, nil
@@ -66,7 +56,7 @@ func matchForWindowTestWith(ctx context.Context, method, rawURL string, headers 
 		phase = diag.phase
 	}
 	httpReq := &http.Request{Method: method, URL: u, Header: headers, Host: headers.Get("Host")}
-	rep, _ := h.buildHTTPMismatchReportOf(ctx, httpReq, body, mockDb, nil, nil, nil, urlNoise, autoURLDynamic, diag)
+	rep, _ := h.buildHTTPMismatchReportOf(ctx, httpReq, body, mockDb, nil, nil, nil, urlNoise, diag)
 	return false, nil, phase, rep, nil
 }
 
@@ -93,26 +83,4 @@ func ServePassThroughForWindowTest(mockDb integrations.MockMemDb, method, rawURL
 	}
 	in := &req{method: method, url: u, header: http.Header{"Host": {host}}}
 	return h.serveOnePassThroughMock(mockDb, in, host, port, nil)
-}
-
-// HoldAllButOneHeavyTurnForWindowTest occupies cap(heavyTurns())-1 turns so a
-// test can verify that a single match taking a heavy turn does not deadlock by
-// re-admitting on retry and returns the turn cleanly on exit.
-func HoldAllButOneHeavyTurnForWindowTest() (release func(), heavyThreshold int) {
-	ch := heavyTurns()
-	n := cap(ch) - 1
-	for i := 0; i < n; i++ {
-		ch <- struct{}{}
-	}
-	return func() {
-		for i := 0; i < n; i++ {
-			<-ch
-		}
-	}, heavyCallBytes
-}
-
-// HeavyTurnsInUseForWindowTest reports the number of currently occupied heavy
-// call turns.
-func HeavyTurnsInUseForWindowTest() int {
-	return len(heavyTurns())
 }

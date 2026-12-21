@@ -28,7 +28,7 @@ func sessionCallMiss(path, hint string) UnmatchedCall {
 // sections: a sessionCalls entry that covers the call only by a prefix, and
 // none at all.
 func prefixHint(path string) string {
-	return `A keploy.yaml sessionCalls entry covers this call only by a path prefix or with no method. Under the proven switch a recording made outside every test (in TestMain or at start-up) is served to every test only for a call an entry names exactly, by its method and whole path, so that no recording is served to a call no one declared: to serve this one so, declare sessionCalls: [{host: "127.0.0.1:18094", method: "GET", pathPrefix: "` + path + `"}]. A recording another test made of it is served to that test only, declared or not. Or record again with 'keploy mock record' so this test records it.`
+	return `A keploy.yaml sessionCalls entry covers this call only by a path prefix or with no method. A recording made outside every test (in TestMain or at start-up) is served to every test only for a call an entry names exactly, by its method and whole path, so that no recording is served to a call no one declared: to serve this one so, declare sessionCalls: [{host: "127.0.0.1:18094", method: "GET", pathPrefix: "` + path + `"}]. A recording another test made of it is served to that test only, declared or not. Or record again with 'keploy mock record' so this test records it.`
 }
 
 func noneHint(path string) string {

@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -59,58 +58,53 @@ func (s *stopCallComposeInstr) Run(ctx context.Context, _ models.RunOptions) mod
 // mode, so a recording that drained first (as default-mode compose did) left
 // that call out, and every replay named it a miss after the last test.
 func TestStart_AComposeRecordingKeepsTheCallTheAppMakesAsItStops(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			f := &fakeInstr{
-				mappings: make(chan models.TestMockMapping),
-				incoming: make(chan *models.TestCase),
-				outgoing: make(chan *models.Mock),
-			}
-			// The agent holds the one mock from before the stop.
-			instr := &stopCallComposeInstr{backlogComposeInstr: &backlogComposeInstr{composeInstr: &composeInstr{fakeInstr: f, stackDown: make(chan struct{})}, held: 1}}
-			mockDB := &recMockDB{unencodable: map[string]bool{}}
-			agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(http.StatusOK) // the compose agent's health check
-			}))
-			defer agent.Close()
-			cfg := &config.Config{}
-			cfg.CommandType = string(utils.DockerCompose)
-			cfg.Agent.AgentURI = agent.URL
-			r := &Recorder{
-				logger:          zap.NewNop(),
-				testDB:          &recTestDB{},
-				mockDB:          mockDB,
-				mappingDb:       &recMappingDB{},
-				telemetry:       &recTelemetry{},
-				instrumentation: instr,
-				testSetConf:     recTestSetConf{},
-				hooks:           BaseRecordHooks{},
-				config:          cfg,
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			done := make(chan error, 1)
-			go func() { done <- r.Start(ctx) }()
-			select {
-			case f.outgoing <- mockAt("before-stop", time.Now()):
-				instr.taken.Add(1)
-			case <-time.After(30 * time.Second):
-				t.Fatal("the mock from before the stop was never taken")
-			}
-			cancel()
-			select {
-			case <-done:
-			case <-time.After(60 * time.Second):
-				t.Fatal("Start did not return")
-			}
-			if !instr.drainBegan.Load() {
-				t.Fatal("the agent was never asked what it held: the row did not reach the drain")
-			}
-			mockDB.mu.Lock()
-			defer mockDB.mu.Unlock()
-			if !slices.Contains(mockDB.inserted, "stop-time-call") || !slices.Contains(mockDB.inserted, "before-stop") {
-				t.Fatalf("persisted %v; want the call the app made as it stopped beside the one before the stop", mockDB.inserted)
-			}
-		})
+	f := &fakeInstr{
+		mappings: make(chan models.TestMockMapping),
+		incoming: make(chan *models.TestCase),
+		outgoing: make(chan *models.Mock),
+	}
+	// The agent holds the one mock from before the stop.
+	instr := &stopCallComposeInstr{backlogComposeInstr: &backlogComposeInstr{composeInstr: &composeInstr{fakeInstr: f, stackDown: make(chan struct{})}, held: 1}}
+	mockDB := &recMockDB{unencodable: map[string]bool{}}
+	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK) // the compose agent's health check
+	}))
+	defer agent.Close()
+	cfg := &config.Config{}
+	cfg.CommandType = string(utils.DockerCompose)
+	cfg.Agent.AgentURI = agent.URL
+	r := &Recorder{
+		logger:          zap.NewNop(),
+		testDB:          &recTestDB{},
+		mockDB:          mockDB,
+		mappingDb:       &recMappingDB{},
+		telemetry:       &recTelemetry{},
+		instrumentation: instr,
+		testSetConf:     recTestSetConf{},
+		hooks:           BaseRecordHooks{},
+		config:          cfg,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.Start(ctx) }()
+	select {
+	case f.outgoing <- mockAt("before-stop", time.Now()):
+		instr.taken.Add(1)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the mock from before the stop was never taken")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(60 * time.Second):
+		t.Fatal("Start did not return")
+	}
+	if !instr.drainBegan.Load() {
+		t.Fatal("the agent was never asked what it held: the row did not reach the drain")
+	}
+	mockDB.mu.Lock()
+	defer mockDB.mu.Unlock()
+	if !slices.Contains(mockDB.inserted, "stop-time-call") || !slices.Contains(mockDB.inserted, "before-stop") {
+		t.Fatalf("persisted %v; want the call the app made as it stopped beside the one before the stop", mockDB.inserted)
 	}
 }

@@ -18,7 +18,6 @@ import (
 
 	syncmgr "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.uber.org/zap"
@@ -902,23 +901,20 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 	logger.Info("HTTP server stopped")
 }
 
-// serverStartFields are the fields of the line the agent's HTTP server logs as
-// it starts: its address and, under the proven switch, the name this agent
-// process gives itself in every answer (processInstance,
-// models.AgentInstanceHeader) and its pid. A verdict that says keploy's agent
-// was started again under the running application names the process before
-// and the one after by that name ("agent process X, then Y",
-// models.CaptureLossAgentStartedAgain); this line, once per start in the
-// agent's log, says which start each was, so a user can find both starts in
-// the log and match each one's time to a restart of the agent or of its
-// container. The pid is the one in the agent's own PID namespace: under
-// docker that is not the host's pid a kernel log line names. With the switch
-// off the line is as it was: no answer names the process then.
+// ServerStartFields are the fields of the line the agent's HTTP server logs as
+// it starts: its address and, the name this agent process gives itself in
+// every answer (processInstance, models.AgentInstanceHeader) and its pid. A
+// verdict that says keploy's agent was started again under the running
+// application names the process before and the one after by that name ("agent
+// process X, then Y", models.CaptureLossAgentStartedAgain); this line, once
+// per start in the agent's log, says which start each was, so a user can find
+// both starts in the log and match each one's time to a restart of the agent
+// or of its container. The pid is the one in the agent's own PID namespace:
+// under docker that is not the host's pid a kernel log line names.
 func serverStartFields(addr string) []zap.Field {
 	fields := []zap.Field{zap.String("addr", addr)}
-	if provenswitch.On() {
-		fields = append(fields, zap.String("agent process", processInstance), zap.Int("pid", os.Getpid()))
-	}
+	fields = append(fields, zap.String("agent process", processInstance), zap.Int("pid", os.Getpid()))
+
 	return fields
 }
 

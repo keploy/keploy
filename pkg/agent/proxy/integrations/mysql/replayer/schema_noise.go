@@ -98,12 +98,41 @@ func recordedStatementParams(recorded *mysql.PacketBundle, live *mysql.StmtExecu
 }
 
 // StoredNoise returns the noise learned on this mock (kind-agnostic
-// MockSpec.ReqBodyNoise, same storage as every other parser).
+// MockSpec.ReqBodyNoise, plus learned Clocks and Variables paths so exact
+// replay excuses learned dynamic timestamps/IDs with strict type/presence
+// checking).
 func (mysqlNoiseAdapter) StoredNoise(m *models.Mock) map[string][]string {
 	if m == nil {
 		return nil
 	}
-	return m.Spec.ReqBodyNoise
+	if len(m.Spec.Clocks) == 0 && len(m.Spec.Variables) == 0 {
+		return m.Spec.ReqBodyNoise
+	}
+	out := make(map[string][]string, len(m.Spec.ReqBodyNoise)+len(m.Spec.Clocks)+len(m.Spec.Variables))
+	for k, v := range m.Spec.ReqBodyNoise {
+		out[k] = v
+	}
+	for k := range m.Spec.Clocks {
+		clean := strings.TrimPrefix(strings.ToLower(k), "body.")
+		if _, exists := out[clean]; !exists {
+			out[clean] = nil
+		}
+	}
+	for _, v := range m.Spec.Variables {
+		for _, p := range v.Use {
+			clean := strings.TrimPrefix(strings.ToLower(p), "body.")
+			if _, exists := out[clean]; !exists {
+				out[clean] = nil
+			}
+		}
+		if v.Bind != "" {
+			clean := strings.TrimPrefix(strings.ToLower(v.Bind), "body.")
+			if _, exists := out[clean]; !exists {
+				out[clean] = nil
+			}
+		}
+	}
+	return out
 }
 
 // SetLearnedNoise writes merged noise back onto MockSpec.ReqBodyNoise. Unused
@@ -498,11 +527,52 @@ func (g *strictGate) allowsLiterals(mock *models.Mock) bool {
 	if !g.hasLiveBody() {
 		return false
 	}
+	// Fast path for large pools sharing one SQL template (e.g. 70k+ resident
+	// SELECT ... WHERE k = ? mocks): once the first rejection has captured
+	// mismatch diagnostics (closestMock/closestDiff), another candidate with
+	// zero request-body noise, no SQL comments, and non-whitespace/case SQL
+	// drift cannot pass allowsLiterals. Skipping vitess AST parsing, JSON
+	// serialization, and literalVerdicts map growth keeps memory bounded on
+	// 1M-mock pools.
+	if g.exactRejected > 0 && g.closestMock != "" && g.canFastRejectUnnoisedLiteralDrift(mock) {
+		g.rejected++
+		g.exactRejected++
+		return false
+	}
 	if g.compare(g.strictEngine(), &g.literalVerdicts, mock, literalsLeftOut...) {
 		return true
 	}
 	g.exactRejected++
 	return false
+}
+
+func (g *strictGate) canFastRejectUnnoisedLiteralDrift(mock *models.Mock) bool {
+	if mock == nil || len(g.userBodyNoise) > 0 || len(mock.Spec.ReqBodyNoise) > 0 || len(mock.Noise) > 0 {
+		return false
+	}
+	if g.live == nil || len(mock.Spec.MySQLRequests) != 1 {
+		return false
+	}
+	liveQP, lok := g.live.Message.(*mysql.QueryPacket)
+	recQP, rok := mock.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket)
+	if !lok || !rok || liveQP == nil || recQP == nil {
+		return false
+	}
+	if len(liveQP.Parameters) > 0 || len(recQP.Parameters) > 0 {
+		return false
+	}
+	if hasSQLCommentMarker(liveQP.Query) || hasSQLCommentMarker(recQP.Query) {
+		return false
+	}
+	return !equalFoldCollapsedSpace(liveQP.Query, recQP.Query)
+}
+
+func hasSQLCommentMarker(s string) bool {
+	return strings.Contains(s, "/*") || strings.Contains(s, "--") || strings.Contains(s, "#")
+}
+
+func equalFoldCollapsedSpace(a, b string) bool {
+	return strings.EqualFold(strings.Join(strings.Fields(a), " "), strings.Join(strings.Fields(b), " "))
 }
 
 // strictEngine is the engine allowsDrift and allowsLiterals compare with:

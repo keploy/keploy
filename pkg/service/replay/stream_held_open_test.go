@@ -13,7 +13,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -195,7 +194,6 @@ func (a *heldOpenApps) cases(t *testing.T) []*models.TestCase {
 // pass. The same app ending its streams passes, its flow-control pings
 // notwithstanding.
 func TestUnderTheSwitchAStreamHeldOpenPastItsRecordingIsNotJudged(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	apps := newHeldOpenApps(t)
 	cases := apps.cases(t)
 
@@ -415,7 +413,6 @@ func (b *bpRun) resultOf(t *testing.T, name string) models.TestResult {
 // console says it is not judged and what was waited for, not an ordinary
 // failure.
 func TestUnderTheSwitchATestTheAppNeverAnswersIsNotJudged(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	saved := pkg.AnswerStallGrace
 	pkg.AnswerStallGrace = 300 * time.Millisecond
 	t.Cleanup(func() { pkg.AnswerStallGrace = saved })
@@ -477,7 +474,6 @@ func TestUnderTheSwitchATestTheAppNeverAnswersIsNotJudged(t *testing.T) {
 // failure, its set FAILED, never "not judged"; only a start that matches
 // fails closed, FAILED with the not-judged mark, its set not judged.
 func TestUnderTheSwitchAnAnswerThatBeganIsJudgedOnItsStart(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	saved := pkg.AnswerStallGrace
 	pkg.AnswerStallGrace = 300 * time.Millisecond
 	t.Cleanup(func() { pkg.AnswerStallGrace = saved })
@@ -542,7 +538,6 @@ func TestUnderTheSwitchAnAnswerThatBeganIsJudgedOnItsStart(t *testing.T) {
 // "{{capture ...}}" as the app's), and the next test sends the token the set
 // holds.
 func TestUnderTheSwitchAJudgedStartCapturesNothing(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	saved := pkg.AnswerStallGrace
 	pkg.AnswerStallGrace = 300 * time.Millisecond
 	t.Cleanup(func() { pkg.AnswerStallGrace = saved })

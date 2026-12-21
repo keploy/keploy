@@ -10,7 +10,6 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -36,7 +35,7 @@ var (
 )
 
 // SetRekeyer registers r for every test case write of this process: testdb
-// calls it, under the proven switch, on each write that replaces a test
+// calls it, on each write that replaces a test
 // case's recording (InsertTestCase, UpdateTestCase, ReplaceFiles). nil
 // removes it.
 func SetRekeyer(r Rekeyer) {
@@ -69,7 +68,7 @@ type rekey struct {
 // re-keys nothing: an entry that named it goes stale, and the test runs.
 func (ts *TestYaml) beginRekey(set, test, path string) *rekey {
 	r := currentRekeyer()
-	if r == nil || !provenswitch.On() || rewriting(ts.TcsPath, set) {
+	if r == nil || rewriting(ts.TcsPath, set) {
 		return nil
 	}
 	info, err := os.Lstat(path)
@@ -117,7 +116,7 @@ func (k *rekey) done(logger *zap.Logger) {
 // format (TestCaseFile's). Any other file of the group (a set's config.yaml)
 // names no recording.
 func (ts *TestYaml) beginRekeys(files []yaml.File) []*rekey {
-	if currentRekeyer() == nil || !provenswitch.On() {
+	if currentRekeyer() == nil {
 		return nil
 	}
 	ext := "." + ts.Format.FileExtension()
@@ -185,23 +184,20 @@ func rewriting(keployDir, set string) bool {
 }
 
 // BeginSetRewrite names every recording of set, under keployDir, before a
-// command rewrites them (SetRewrite). It is nil with no error, and its Done
-// does nothing, without the switch or a Rekeyer, for a set name with a path
-// separator or ".." in it, and inside another rewrite of the set, which
-// re-keys for it.
+// command rewrites them (SetRewrite).
 //
-// Only a tests folder, or a recording in it, that does not exist means
-// nothing to name. A tests folder that is there but cannot be listed
-// (permission denied, an I/O error, a symlink loop, not a directory), or a
-// recording in it that cannot be looked at, is an error: BeginSetRewrite then
-// returns no rewrite and leaves the set unmarked, and the command must stop
-// before it writes anything. Going on, it could rewrite a recording nobody
-// named (a folder at mode 0300 cannot be listed, yet a recording in it is
-// still read and written by its name), and the entry of verdicts.yaml that
-// names it would go stale without a word.
+// Only a tests folder, or a recording in it, that does not exist means nothing
+// to name. A tests folder that is there but cannot be listed (permission
+// denied, an I/O error, a symlink loop, not a directory), or a recording in it
+// that cannot be looked at, is an error: BeginSetRewrite then returns no
+// rewrite and leaves the set unmarked, and the command must stop before it
+// writes anything. Going on, it could rewrite a recording nobody named (a
+// folder at mode 0300 cannot be listed, yet a recording in it is still read
+// and written by its name), and the entry of verdicts.yaml that names it would
+// go stale without a word.
 func BeginSetRewrite(logger *zap.Logger, keployDir, set string) (*SetRewrite, error) {
 	r := currentRekeyer()
-	if r == nil || !provenswitch.On() || validateNameComponent("testSetID", set) != nil {
+	if r == nil || validateNameComponent("testSetID", set) != nil {
 		return nil, nil
 	}
 	key := rewriteKey(keployDir, set)

@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -111,7 +110,6 @@ func suiteBody(id string, prefixed, sentWhole bool) string {
 // no proof that its words are one value): refused at the equal group, as
 // main refuses it.
 func TestVariables_TwoFreshUUIDsWithOneEqualGroup(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, sentWhole := range []bool{false, true} {
 		for _, prefixed := range []bool{false, true} {
 			h := newHTTP()
@@ -141,7 +139,6 @@ func TestVariables_TwoFreshUUIDsWithOneEqualGroup(t *testing.T) {
 // after "APP:", and whether each id is also sent whole in a field of its own
 // or not.
 func TestVariables_OneUUIDWhereTwoWereRecordedIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, sentWhole := range []bool{false, true} {
 		for _, prefixed := range []bool{false, true} {
 			h := newHTTP()
@@ -168,7 +165,6 @@ func TestVariables_OneUUIDWhereTwoWereRecordedIsRefused(t *testing.T) {
 // the second is refused, as main refuses it.
 func TestVariables_TwoEqualGroupsOfOneUUID(t *testing.T) {
 	const live = "7d444840-41a3-41a3-a15b-5b4c7a3f9e21"
-	t.Setenv(provenswitch.Env, "1")
 	for _, sentWhole := range []bool{false, true} {
 		for _, prefixed := range []bool{false, true} {
 			h := newHTTP()
@@ -191,7 +187,6 @@ func TestVariables_TwoEqualGroupsOfOneUUID(t *testing.T) {
 // them is not bound), stay two: the application sending one for both is
 // refused, as is a word bind whose value a whole bind holds.
 func TestVariables_WordsApartAndAWholeBindStayTwoValues(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: []*models.Mock{
 		at(varMock("mock-1", "POST", "http://store/links", `{"what":"from appRec7 to ordRec3"}`, 201, `{}`,
@@ -220,7 +215,6 @@ func TestVariables_WordsApartAndAWholeBindStayTwoValues(t *testing.T) {
 // run of its own, and the application sending its value where another
 // variable was recorded with another value is refused.
 func TestVariables_AnEchoWordIsNoPartOfARun(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: []*models.Mock{
 		at(varMock("mock-1", "POST", "http://store/charges", `{"key":"k1-ord7"}`, 201, `{"key":"k1"}`,
@@ -251,7 +245,6 @@ func TestVariables_AnEchoWordIsNoPartOfARun(t *testing.T) {
 // sending one UUID in both cookies, where the recording had two, is refused,
 // whether or not the body also sends each whole.
 func TestVariables_TwoCookiesOfOneHeaderAreTwoRuns(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	body := func(sid, csrf string, sentWhole bool) string {
 		if sentWhole {
 			return `{"csrf":"` + csrf + `","kind":"open","sid":"` + sid + `"}`
@@ -304,7 +297,6 @@ func TestVariables_TwoCookiesOfOneHeaderAreTwoRuns(t *testing.T) {
 // sends its UUIDs whole, and refused, as main refuses them, where nothing
 // sends them whole.
 func TestVariables_OneUUIDWhereTwoWereRecordedBesideAnAdjacentBoundUUIDIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const (
 		recC  = "1e2d3c4b-5a69-4788-9766-554433221100"
 		liveY = "0a0b0c0d-1e1f-4a2b-8c3d-4e5f6a7b8c9d"
@@ -389,16 +381,14 @@ func TestVariables_OneAppIdBesideTwoDifferentCidsIsRefused(t *testing.T) {
 		return v
 	}
 	for _, c := range []struct {
-		name, proven, secondApp, refusedAt string
+		name, secondApp, refusedAt string
 	}{
-		{"one appId for two", "1", liveX, "ta0"},
+		{"one appId for two", liveX, "ta0"},
 		// No part of either marker sent whole elsewhere: each word is its own
 		// value, and the equal group is refused, as main refuses it.
-		{"two fresh appIds, a group equal by chance, nothing sent whole", "1", liveW, "ta2"},
-		{"switch off: no variable is checked, as main", "", liveX, ""},
+		{"two fresh appIds, a group equal by chance, nothing sent whole", liveW, "ta2"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, c.proven)
 			mocks := []*models.Mock{
 				at(varMock("mock-1", "POST", "http://store/markers", `{"id":"`+recB+`/`+recA+`","kind":"one"}`, 201, `{}`, two("oc", recB, "oa", recA)), 1),
 				at(varMock("mock-2", "POST", "http://store/markers", `{"id":"`+recD+`/`+recC+`","kind":"two"}`, 201, `{}`, two("tc", recD, "ta", recC)), 2),
@@ -464,15 +454,13 @@ func TestVariables_AWordBesideAUUIDTheMockSendsWholeIsItsOwnValue(t *testing.T) 
 		return `{"cid":"` + cid + `","id":"` + cid + `/` + tail + `","kind":"` + kind + `"}`
 	}
 	for _, c := range []struct {
-		name, proven, rec1, rec2, live1, live2, refusedAt string
+		name, rec1, rec2, live1, live2, refusedAt string
 	}{
-		{"one word beside a different cid, two recorded", "1", "3", "5", "7", "7", "ta0"},
-		{"switch off: no variable is checked, as main", "", "3", "5", "7", "7", ""},
-		{"two fresh appIds beside their cids, a group equal by chance", "1", recA, recC, liveX, liveW, "ta2"},
-		{"one appId beside two cids, two recorded", "1", recA, recC, liveX, liveX, "ta0"},
+		{"one word beside a different cid, two recorded", "3", "5", "7", "7", "ta0"},
+		{"two fresh appIds beside their cids, a group equal by chance", recA, recC, liveX, liveW, "ta2"},
+		{"one appId beside two cids, two recorded", recA, recC, liveX, liveX, "ta0"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, c.proven)
 			h := newHTTP()
 			db := &varDb{perTest: []*models.Mock{at(marker("mock-1", "o", "one", recB, c.rec1), 1), at(marker("mock-2", "t", "two", recD, c.rec2), 2)}}
 			if ok, _, diag := matchVar(t, h, db, liveReq("POST", "/markers", live(liveP, c.live1, "one"))); !ok {
@@ -498,7 +486,6 @@ func TestVariables_AWordBesideAUUIDTheMockSendsWholeIsItsOwnValue(t *testing.T) 
 // no learned value names the appId's words one value. One appId sent for two
 // is refused.
 func TestVariables_AWordBesideAUUIDThePathSendsWholeIsItsOwnValue(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const (
 		recA  = "6f9619ff-8b86-4011-b42d-00c04fc964ff"
 		recB  = "c9bf9e57-1685-4c89-bafb-ff5af830be8a"
@@ -551,7 +538,6 @@ func TestVariables_AWordBesideAUUIDThePathSendsWholeIsItsOwnValue(t *testing.T) 
 // a marker field too), the recording does not say whether it is one value
 // or a cid beside a count.
 func TestVariables_OneWordWhereTwoWereRecordedBesideOtherValuesIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const (
 		recA  = "6f9619ff-8b86-4011-b42d-00c04fc964ff"
 		recB  = "c9bf9e57-1685-4c89-bafb-ff5af830be8a"

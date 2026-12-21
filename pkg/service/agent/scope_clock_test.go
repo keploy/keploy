@@ -18,7 +18,6 @@ import (
 	"github.com/stretchr/testify/require"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // clockHooks is a build's AgentHooks that freezes the run's clock: it notes
@@ -74,11 +73,21 @@ func useHooks(t *testing.T, h AgentHooks) {
 	t.Cleanup(func() { RegisterHooks(prev) })
 }
 
+// In record mode, BeginScopeAt and EndScopeAt must never move the run's clock.
+func TestTheClockStaysInRecordMode(t *testing.T) {
+	h := &clockHooks{}
+	useHooks(t, h)
+	ctx := context.Background()
+	r := newRecordAgent()
+	require.NoError(t, r.BeginScopeAt(ctx, "pkg::TestA", 0, time.Now()))
+	require.NoError(t, r.EndScopeAt(ctx, "pkg::TestA", 0, time.Now()))
+	require.Empty(t, h.moves)
+}
+
 // Under the proven switch, a replayed test's begin moves the run's clock to
 // when it began in its recording, and its end moves it back; a test the
 // recording kept no begin for keeps the start time (a zero instant).
 func TestReplayMovesTheClockToEachTestsRecordedBegin(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -99,7 +108,6 @@ func TestReplayMovesTheClockToEachTestsRecordedBegin(t *testing.T) {
 // The run has one clock: a test that begins while another holds it fails,
 // and the holder keeps it; a suite scope never moves it.
 func TestOneTestHoldsTheRunsClockAtATime(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -132,7 +140,6 @@ func TestOneTestHoldsTheRunsClockAtATime(t *testing.T) {
 // narrowed, no mocks being stored) moves it back, since its harness sends no
 // end: the next test begins on its own clock.
 func TestABeginThatFailsGivesTheClockBack(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -153,7 +160,6 @@ func TestABeginThatFailsGivesTheClockBack(t *testing.T) {
 // its harness ignores the refusal, runs it and reports it passed: it ran on
 // the start time's clock and the whole pool, not its own.
 func TestABeginThatFailsAfterTheClockMovedFailsTheTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	useHooks(t, &clockHooks{})
 	a := newClockAgent(t)
 	a.Proxy = &workerPool{}
@@ -181,7 +187,6 @@ func TestABeginThatFailsAfterTheClockMovedFailsTheTest(t *testing.T) {
 // force until one back succeeds: a new session tries again, and fails while
 // it cannot.
 func TestAClockThatCouldNotMoveBackIsMovedBackLater(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -221,7 +226,6 @@ func TestAClockThatCouldNotMoveBackIsMovedBackLater(t *testing.T) {
 // otherwise run on another clock than its recording's. The end still gives
 // the run back its whole pool first.
 func TestAClockThatCannotMoveFailsTheTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{err: errors.New("disk full")}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -242,25 +246,6 @@ func TestAClockThatCannotMoveFailsTheTest(t *testing.T) {
 	require.Equal(t, []string{"test pkg::TestB", "pool"}, pool.served(), "the run gets its pool back even when the clock cannot move back")
 }
 
-// Without the switch, and in a record, nothing moves the clock.
-func TestTheClockStaysWithoutTheSwitchAndInRecord(t *testing.T) {
-	h := &clockHooks{}
-	useHooks(t, h)
-	ctx := context.Background()
-
-	t.Setenv(provenswitch.Env, "")
-	a := newClockAgent(t)
-	require.NoError(t, a.BeginScopeAt(ctx, "pkg::TestA", 0, time.Now()))
-	require.NoError(t, a.EndScopeAt(ctx, "pkg::TestA", 0, time.Now()))
-
-	t.Setenv(provenswitch.Env, "1")
-	r := newRecordAgent()
-	require.NoError(t, r.BeginScopeAt(ctx, "pkg::TestA", 0, time.Now()))
-	require.NoError(t, r.EndScopeAt(ctx, "pkg::TestA", 0, time.Now()))
-	require.Empty(t, h.moves)
-	require.Equal(t, models.MODE_TEST, a.config.Agent.Mode)
-}
-
 // The begins belong to the replay that installed them: a new session forgets
 // them.
 func TestANewSessionForgetsTheBegins(t *testing.T) {
@@ -274,7 +259,6 @@ func TestANewSessionForgetsTheBegins(t *testing.T) {
 // a test of the previous session still held; one whose clock cannot move back
 // fails.
 func TestMockOutgoingGivesTheHeldClockBack(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -400,7 +384,6 @@ func (h *syncClockHooks) EndTestClock(_ context.Context, test string) error {
 // paired: a begin only once the previous holder's end is through, and every
 // refusal names the test that held the clock then.
 func TestTheRunsClockMovesInPairsUnderRacingTests(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &syncClockHooks{}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -430,7 +413,6 @@ func TestTheRunsClockMovesInPairsUnderRacingTests(t *testing.T) {
 
 // A new session gives back the clock a test of the previous one still held.
 func TestANewSessionGivesTheClockBack(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -454,22 +436,17 @@ func (fileOnlyHooks) TimeFile() string { return "/tmp/kclk1/t" }
 func TestSetTestBeginsRefusesABuildThatCannotMoveItsClock(t *testing.T) {
 	ctx := context.Background()
 	begins := map[string]time.Time{"pkg::TestA": time.Now()}
-	t.Setenv(provenswitch.Env, "1")
 	useHooks(t, &fileOnlyHooks{})
 	require.ErrorIs(t, newClockAgent(t).SetTestBegins(ctx, begins, nil), ErrNoTestClock)
 	useHooks(t, &clockHooks{file: "/tmp/kclk1/t"})
 	require.NoError(t, newClockAgent(t).SetTestBegins(ctx, begins, nil))
 	useHooks(t, &AgentHook{})
 	require.NoError(t, newClockAgent(t).SetTestBegins(ctx, begins, nil))
-	t.Setenv(provenswitch.Env, "")
-	useHooks(t, &fileOnlyHooks{})
-	require.NoError(t, newClockAgent(t).SetTestBegins(ctx, begins, nil))
 }
 
 // A test refused the clock while another holds it undoes nothing at its end:
 // the holder keeps its exact view, and the clock stays.
 func TestARefusedTestsEndLeavesTheHoldersPool(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -498,7 +475,6 @@ func TestARefusedTestsEndLeavesTheHoldersPool(t *testing.T) {
 // A harness that retries the end of a test whose move back failed moves the
 // clock back then.
 func TestARetriedEndMovesTheClockBack(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -516,7 +492,6 @@ func TestARetriedEndMovesTheClockBack(t *testing.T) {
 // worker is another test, refused while the first holds it, and its end moves
 // nothing.
 func TestTheClockIsHeldByOneWorkersTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -533,26 +508,9 @@ func TestTheClockIsHeldByOneWorkersTest(t *testing.T) {
 	require.Equal(t, []string{"begin pkg::TestA 0001-01-01T00:00:00Z", "end pkg::TestA"}, h.moves)
 }
 
-// Without the switch, a test whose pool cannot narrow keeps its window and
-// its harness's verdict, as before the clock.
-func TestWithoutTheSwitchAFailedNarrowingKeepsTheVerdict(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	useHooks(t, &clockHooks{})
-	a := newClockAgent(t)
-	a.Proxy = &workerPool{}
-	a.clientMocks.Delete(uint64(0)) // the narrowing fails
-	ctx := context.Background()
-	require.NoError(t, a.SetScopeTable(ctx, map[string][]string{"pkg::TestA": {"mock-1"}}))
-	require.ErrorContains(t, a.BeginScopeAt(ctx, "pkg::TestA", 0, time.Now()), "no mocks stored")
-	a.NoteScopeOutcome("pkg::TestA", 0, models.ScopeOutcomePassed)
-	_ = a.EndScopeAt(ctx, "pkg::TestA", 0, time.Now())
-	require.Equal(t, []string{models.ScopeOutcomePassed}, outcomesOf(t, a, "pkg::TestA"))
-}
-
 // A subtest riding its parent's clock whose pool cannot narrow keeps its
 // window, and moves no clock: it took none.
 func TestASubtestWhoseNarrowingFailsMovesNoClock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -571,7 +529,6 @@ func TestASubtestWhoseNarrowingFailsMovesNoClock(t *testing.T) {
 // A begin whose move fails after an end that could not move the clock back
 // leaves that move marked: the next session still moves it back.
 func TestAFailedBeginKeepsAnEarlierMoveMarked(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -606,7 +563,6 @@ func outcomesOf(t *testing.T, a *Agent, name string) []string {
 // A pid-0 test withdrawn at its begin whose clock could not move back has it
 // moved back by its end, and its end gives back no pool it never narrowed.
 func TestAWithdrawnTestsEndMovesItsClockBack(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{endErr: errors.New("disk full")}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -624,7 +580,6 @@ func TestAWithdrawnTestsEndMovesItsClockBack(t *testing.T) {
 // A new session whose clock cannot move back changes nothing of the previous
 // session: its windows and begins stay, for the retry.
 func TestAFailedReleaseKeepsThePreviousSession(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -642,7 +597,6 @@ func TestAFailedReleaseKeepsThePreviousSession(t *testing.T) {
 
 // A record session (GetOutgoing) gives back the clock a test still held.
 func TestGetOutgoingGivesTheHeldClockBack(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -722,7 +676,6 @@ func (h *realClockHooks) BeginRealTestClock(_ context.Context, test string) erro
 // clock (F3); the others at their recorded begins. Each end moves the clock
 // back to the run's start time.
 func TestATestThatUsesMockRealRunsOnTheRealClock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &realClockHooks{clockHooks{file: "/tmp/kclk1/t"}}
 	useHooks(t, h)
 	a := newClockAgent(t)
@@ -745,7 +698,6 @@ func TestATestThatUsesMockRealRunsOnTheRealClock(t *testing.T) {
 // against a dependency that answers at real time. A build that freezes
 // nothing has no clock to put back on real time.
 func TestSetTestBeginsRefusesARealTestABuildCannotUnfreeze(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ctx := context.Background()
 	begins := map[string]time.Time{"pkg::TestA": time.Now()}
 	real := map[string][]string{"pkg::TestA": {"db.example.com:5432"}}

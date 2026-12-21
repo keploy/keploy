@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -238,7 +237,6 @@ func TestExactServing_CuratedWritesAndDeliveriesFailClosedOneShot(t *testing.T) 
 // mocks (never spending them for the whole staging or bumping kind revisions),
 // while still spending non-read-only writes and message deliveries one-shot.
 func TestExactServing_SpendByKind_ReusableCuratedNotSpentAcrossStaging(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
 
 	readOnlyCurated := makeExactCuratedMock("curated-bykind-ro", models.HTTP, t0, true)

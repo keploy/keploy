@@ -112,7 +112,6 @@ func (h holdParser) MockOutgoing(context.Context, net.Conn, *models.ConditionalD
 // read with its pairing as it is accepted: a worker's end cut short reads it
 // to mark only that worker's connections. One from no worker carries none.
 func TestAPairedConnectionKeepsTheInstanceTheKernelStampedIt(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	self := uint32(os.Getpid())
 	byPort := ipv4Dest(t, "127.0.0.1:50052")
 	byPort.KernelPid, byPort.Instance = self, 5

@@ -13,7 +13,7 @@ import (
 // recording and the same call in record's full round is exactly one
 // WordOutcome, a Clock, a Value (bound to the earliest place that shows it,
 // or fresh at its first call) or Refused, each with one line a person or a
-// tool reads. It is called only under the proven switch. Until an order is
+// tool reads. It is called . Until an order is
 // registered (decideBy) it refuses every changed word as one keploy cannot
 // check yet: it fails closed.
 

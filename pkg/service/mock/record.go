@@ -20,7 +20,6 @@ import (
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	rec "go.keploy.io/server/v3/pkg/service/record"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/linkout"
@@ -49,24 +48,22 @@ var mockDrainNotice = 5 * time.Second
 var recordsJudged atomic.Bool
 
 // JudgeRecords says this build judges what keploy mock record keeps, test by
-// test (keploy enterprise's judging): under the proven switch a record then
-// keeps its recording whenever it read what each test did, even when the
-// command failed, for the judging to commit. Without it a failed record
-// keeps nothing, as before the switch, so the previous recording is never
-// lost to a record no one judges.
+// test (keploy enterprise's judging): a record then keeps its recording
+// whenever it read what each test did, even when the command failed, for the
+// judging to commit. Without it a failed record keeps nothing, as before so
+// the previous recording is never lost to a record no one judges.
 //
-// A build that calls it takes over the set's backup: under the switch Record
-// then makes no .<set>.previous copy of its own and never puts the set back,
-// so the caller must back the whole set up before Record (verdicts.yaml
-// included) and restore it on any failure, or a failed record loses the
-// previous recording.
+// A build that calls it takes over the set's backup: Record then makes
+// no.<set>.previous copy of its own and never puts the set back, so the caller
+// must back the whole set up before Record (verdicts.yaml included) and
+// restore it on any failure, or a failed record loses the previous recording.
 func JudgeRecords() { recordsJudged.Store(true) }
 
 // replaysJudged is set by a build that judges a replay (JudgeReplays).
 var replaysJudged atomic.Bool
 
 // JudgeReplays says this build sets a replay's exit code from keploy's
-// verdict on each test (keploy enterprise's judging). Under the proven switch
+// verdict on each test (keploy enterprise's judging).
 // a replay in a build without it is refused: its exit code would be only the
 // test command's, and a test keploy fails after it has ended (one left open
 // when the command exited) or a call made outside every test that got no
@@ -190,32 +187,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	// The agent is up: from here a Ctrl+C no longer stops it; the teardown
 	// does, once the drain is done.
 
-	// 2. Docker compose inverts this function's normal order: arming the
-	//    capture (step 4) needs a live agent, but under compose the agent is a
-	//    service inside the compose project keploy generates, so it does not
-	//    exist until the wrapped `docker compose up` runs. startComposeApp
-	//    brings the project up and waits for the agent to answer; the app
-	//    itself stays parked at the agent's healthcheck until step 5 releases
-	//    it, so nothing it does escapes the capture. Its exit is collected at
-	//    step 7 instead of being started there.
-	//
-	//    Without this the run dialled an agent that was never started, failed
-	//    to arm the capture, and ended having recorded nothing — while the app
-	//    itself never came up at all.
-	composeAppExit, err := m.startComposeApp(ctx, errGrp, "record", parent)
-	if err != nil {
-		if parent.Err() != nil {
-			return nil
-		}
-		stopReason = "failed to bring up the keploy-agent compose service"
-		utils.LogError(m.logger, err, stopReason)
-		return fmt.Errorf("%s: %w", stopReason, err)
-	}
-
-	// Under the proven switch the record leaves what each test did against
-	// real infra (design v14 §7.4's R0) for judging, whether or not the
-	// recording is kept. Registered before the restore below, so it runs
-	// after it: a restore puts the previous set back, or removes a fresh one.
+	// Record leaves what each test did against real infra for judging.
 	var recordTests []models.ScopeWindow
 	var recordReal *models.RealRun
 	// recordNotJudged is what the recording lacks because keploy cannot
@@ -231,7 +203,7 @@ func (m *mockService) Record(ctx context.Context) error {
 		// Only a build that judges the record reads these results; written
 		// otherwise, they would recreate a fresh set's folder a failed
 		// record's restore just removed.
-		if recordJudged && provenswitch.On() && recordsJudged.Load() && m.config.Path != "" {
+		if recordJudged && recordsJudged.Load() && m.config.Path != "" {
 			writeRecordTestsReceipt(m.logger, m.config.Path, TestsReceipt{
 				Set: name, At: started.UTC().Truncate(time.Second), Refusals: m.refusals, Workers: claimedWorkers(m.claims), Live: m.live, Mocked: m.mocked, Real: recordReal,
 				CannotCapture: recordNotJudged, CaptureLosses: recordLosses, CaptureLossesUnread: recordLossesUnread,
@@ -239,13 +211,13 @@ func (m *mockService) Record(ctx context.Context) error {
 		}
 	}()
 	saveSet := m.saveSet
-	if provenswitch.On() && recordsJudged.Load() {
+	if recordsJudged.Load() {
 		// The judging build backs the whole set up itself, list carried, and
 		// puts it back when the record is not judged: a second backup here
 		// would restore the folder without its list.
 		saveSet = m.existsOnly
 	}
-	restore, existed, err := saveSet(name)
+	restore, _, err := saveSet(name)
 	if err != nil {
 		// No restorable copy of the set — refuse before deleting its mappings
 		// or cases below, so a failed backup can never destroy the recording.
@@ -295,7 +267,7 @@ func (m *mockService) Record(ctx context.Context) error {
 		}()
 	}
 
-	// The run's mock.real (proven switch only), before the capture arms:
+	// The run's mock.real (exact serving only), before the capture arms:
 	// those destinations are reached for real from the first connection.
 	if err := m.pushRealDeps(ctx); err != nil {
 		if parent.Err() != nil {
@@ -309,18 +281,12 @@ func (m *mockService) Record(ctx context.Context) error {
 	// 4. Arm the record proxy and stream captured mocks.
 	captureCtx, stopCapture := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopCapture()
-	// Natively the drain below runs, and the capture's streams close, before
+	// The drain below runs, and the capture's streams close, before
 	// the agent is stopped: the agent holds a stop signal it gets meanwhile
 	// (a `pkill keploy`, or a stop of its container, reaches it too) until
 	// they have, or it ended the streams the drain still needed
-	// (models.DrainsAfterStopHeader). Not under compose:
-	// the streams close only once `docker compose up` has exited, which waits
-	// on the agent, a service in the project; held for them, it would be
-	// killed only at compose's stop timeout.
-	agentHolds := composeAppExit == nil
-	if agentHolds {
-		captureCtx = models.WithDrainsAfterStop(captureCtx)
-	}
+	// (models.DrainsAfterStopHeader).
+	captureCtx = models.WithDrainsAfterStop(captureCtx)
 	// This round's streams end by the agent's markers when it can
 	// (round_end.go): its token names them to the agent.
 	round := newRoundEnd(m.instrumentation)
@@ -439,23 +405,11 @@ func (m *mockService) Record(ctx context.Context) error {
 
 	// 4c. What the agent had already refused a place in its PID maps before
 	//     the test command runs: the run's own refusals are what it grows by
-	//     (PIDMapReader). Read here, with the compose app still parked.
-	pidBase := m.pidMapBaseline(ctx, "record")
+	//     (PIDMapReader).
+	pidBase := m.pidMapBaseline(ctx)
 	lossesBase := m.captureLossBaseline(ctx)
-	defaultLossBase := m.defaultRecordLossBaseline(ctx)
 
-	// 5. Release the compose app now that the capture is armed and draining.
-	//    This is the post-arm half of step 2 — see releaseComposeApp.
-	if err := m.releaseComposeApp(ctx); err != nil {
-		if parent.Err() != nil {
-			return nil
-		}
-		stopReason = "failed to release the app behind the keploy-agent healthcheck"
-		utils.LogError(m.logger, err, stopReason)
-		return fmt.Errorf("%s: %w", stopReason, err)
-	}
-
-	// 6. Optional record timer.
+	// 5. Optional record timer.
 	if m.config.Mock.RecordTimer > 0 {
 		errGrp.Go(func() error {
 			m.logger.Info("recording will stop after " + m.config.Mock.RecordTimer.String())
@@ -468,19 +422,9 @@ func (m *mockService) Record(ctx context.Context) error {
 		})
 	}
 
-	// 7. Block until the wrapped runner exits. Its exit — clean or failing —
-	//    is the NORMAL end of a mock recording, not an app crash. Under
-	//    compose it was already started at step 2, so wait on that same exit
-	//    rather than starting it a second time.
-	//    A plain receive is the same wait the native branch does: Run returns
-	//    only once the app is fully down (its errgroup Wait is deferred), and
-	//    the sender is the goroutine running exactly that Run.
-	var appErr models.AppError
-	if composeAppExit != nil {
-		appErr = <-composeAppExit
-	} else {
-		appErr = m.runStopNoted(parent, ctx)
-	}
+	// 6. Block until the wrapped runner exits. Its exit — clean or failing —
+	//    is the NORMAL end of a mock recording, not an app crash.
+	appErr := m.runStopNoted(parent, ctx)
 
 	// 8. Drain the trailing mocks, THEN stop capturing.
 	//
@@ -499,7 +443,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	// be a race. This returns as soon as the agent stops sending.
 	drainStart := time.Now()
 	drainFrom.Store(drainStart.UnixNano())
-	lost, unconfirmed := m.drainTrailingMocks(consumerDone, drainStart, agentHolds, func() (uint64, bool) {
+	lost, unconfirmed := m.drainTrailingMocks(consumerDone, drainStart, true, func() (uint64, bool) {
 		return uint64(heldSeen.Load() + heldDone.Load() + casesSeen.Load()), heldBusy.Load()
 	}, func() uint64 { return uint64(heldSeen.Load()) }, recordDrainWords, round)
 	// sayUnconfirmed is said once the recording is saved, and only then: a
@@ -521,13 +465,9 @@ func (m *mockService) Record(ctx context.Context) error {
 	// its HTTP server only while a recording's streams are open, and once
 	// they close it answers no more, which would read as a lost count and
 	// keep a recording that is short of an untracked process's calls.
-	pidCheck := m.pidMapRefusedDuring(persistCtx, pidBase, "record")
-	// So is what else it could not capture (under the proven switch).
+	pidCheck := m.pidMapRefusedDuring(persistCtx, pidBase)
+	// So is what else it could not capture ().
 	lostAll, lostErr := m.captureLossesDuring(persistCtx, lossesBase)
-	// In default mode (switch off, outside compose), issue one final read
-	// before stopCapture() and warn on any judged capture losses without
-	// failing or discarding the recording.
-	m.warnDefaultRecordLosses(persistCtx, name, defaultLossBase)
 	// A record that is judged keeps what it captured whatever the agent
 	// could not capture (design v14 §7.5): each test's window carries what
 	// was lost while it ran or before it (a loss charges the test open when
@@ -537,7 +477,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	// test) is the run's, read after the windows (runLosses below), for
 	// judging to fail the run on. Before, one loss dropped the whole set,
 	// clean tests too, with no per-test file written.
-	judgedRecord := provenswitch.On() && recordsJudged.Load()
+	judgedRecord := recordsJudged.Load()
 	// 8'. The agent said it holds nothing more from before the run ended, and
 	//     that it can end its streams: it puts on each what it still has,
 	//     then its marker, and the round ends there, every mock it captured
@@ -551,7 +491,7 @@ func (m *mockService) Record(ctx context.Context) error {
 		if capture != nil {
 			streams = append(streams, roundStream{kind: models.TestCaseStream, done: capture.done})
 		}
-		strict := agentHolds && startedAgent(m.instrumentation)
+		strict := startedAgent(m.instrumentation)
 		var refused error
 		lost, refused = m.endRound(round, func() bool { return strict }, streams, recordDrainWords)
 		if refused != nil {
@@ -667,7 +607,7 @@ func (m *mockService) Record(ctx context.Context) error {
 		utils.SetExitCodeOnce(utils.ExitKeployError)
 		return errors.New("the recording is incomplete: " + reason)
 	}
-	// Under the proven switch, any other loss of capture during the run:
+	// any other loss of capture during the run:
 	// the recording misses what was lost, so it is not kept either.
 	//     (Read above, before the stream closed.) A call keploy cannot
 	//     capture at all (decision 20) does not discard the recording: it is
@@ -678,13 +618,13 @@ func (m *mockService) Record(ctx context.Context) error {
 	// below name by host tags (utils.SayWhole).
 	utils.SayWhole(m.console, "mock set "+name+", what keploy could not capture", lostLosses.LogText(), lostLosses.Text())
 	if t := lostLosses.Text(); t != "" && judgedRecord {
-		m.logger.Error("keploy could not capture every call the test command made: the tests charged with it keep their previous recordings in judging ("+provenswitch.Env+"=1)",
+		m.logger.Error("keploy could not capture every call the test command made: the tests charged with it keep their previous recordings in judging",
 			zap.String("mock-set", name), zap.String("reason", lostLosses.LogText()))
 	} else if t != "" {
 		if derr := m.mockDB.DiscardStagedSet(storeCtx, staging); derr != nil {
 			m.logger.Debug("failed to discard staging set after an incomplete capture", zap.String("staging", staging), zap.Error(derr))
 		}
-		m.logger.Error("the recording was not kept: keploy could not capture every call the test command made; the existing mock set (if any) was left unchanged ("+provenswitch.Env+"=1)",
+		m.logger.Error("the recording was not kept: keploy could not capture every call the test command made; the existing mock set (if any) was left unchanged",
 			zap.Int("mocks", mockCount), zap.String("mock-set", name), zap.String("reason", lostLosses.LogText()))
 		if parent.Err() == nil {
 			m.propagateExit(appErr, "record")
@@ -707,7 +647,7 @@ func (m *mockService) Record(ctx context.Context) error {
 			// Not the user: the agent died under the test command, which is
 			// why it ended its stream early. Say why, as a run that did not
 			// finish does.
-			if cause := m.runFailure(ctx, appErr); cause != nil {
+			if cause := m.runFailure(ctx); cause != nil {
 				err = fmt.Errorf("%s: %w", stopReason, cause)
 			}
 		}
@@ -721,7 +661,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	//      recording lacks those calls, and a replay of it would make them
 	//      for real. Kept, not vouched for in silence.
 	if t := lostNotJudged.NotJudgedLogText(); t != "" {
-		m.logger.Warn("the recording is kept, but the test command called what keploy cannot capture, a TLS client abandoned its handshake, the kernel dropped connection attempts at keploy's proxy listener, or the Docker daemon did not answer keploy's read of a container a call reached: such calls are not in it, or not as that container's ("+provenswitch.Env+"=1)",
+		m.logger.Warn("the recording is kept, but the test command called what keploy cannot capture, a TLS client abandoned its handshake, the kernel dropped connection attempts at keploy's proxy listener, or the Docker daemon did not answer keploy's read of a container a call reached: such calls are not in it, or not as that container's",
 			zap.String("mock-set", name), zap.String("reason", t),
 			zap.String("next_step", lostNotJudged.NotJudgedRemedy()+", then record again"))
 		utils.SayWhole(m.console, "mock set "+name+", calls the recording does not hold", t, lostNotJudged.NotJudgedText())
@@ -771,7 +711,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	// stop and not its verdict -- and only the agent's container says so.
 	// Under compose the test command may also never have run, whatever
 	// compose reported: its container says so, and nothing was recorded.
-	if cause := m.runFailure(ctx, appErr); cause != nil {
+	if cause := m.runFailure(ctx); cause != nil {
 		if derr := m.mockDB.DiscardStagedSet(storeCtx, staging); derr != nil {
 			m.logger.Debug("failed to discard staging set after an incomplete recording", zap.String("staging", staging), zap.Error(derr))
 		}
@@ -782,7 +722,7 @@ func (m *mockService) Record(ctx context.Context) error {
 
 	// 9. Correlate per-test scope windows into mappings.yaml (best-effort).
 	var windows []models.ScopeWindow
-	if provenswitch.On() {
+	{
 		// What each test did is the record's judging input: a record that
 		// cannot read it keeps nothing and says so. The read waits on the
 		// run's own context, not a clock: the user's interrupt, or the agent
@@ -824,19 +764,18 @@ func (m *mockService) Record(ctx context.Context) error {
 				recordLossesUnread = unread.Error()
 			}
 			if t := recordLosses.LogText(); t != "" {
-				m.logger.Error("keploy could not capture every call the test command made after its last test: no recording holds what those calls carried, so judging fails the run ("+provenswitch.Env+"=1)",
+				m.logger.Error("keploy could not capture every call the test command made after its last test: no recording holds what those calls carried, so judging fails the run",
 					zap.String("mock-set", name), zap.String("reason", t),
 					zap.String("next_step", "fix what the reason names, then record again"))
 				utils.SayWhole(m.console, "mock set "+name+", calls lost after the last test", t, recordLosses.Text())
 			}
 			if recordLossesUnread != "" {
-				m.logger.Error("keploy could not read whether its agent captured every call after the test command's last test, so judging fails the run ("+provenswitch.Env+"=1)",
+				m.logger.Error("keploy could not read whether its agent captured every call after the test command's last test, so judging fails the run",
 					zap.String("mock-set", name), zap.String("reason", recordLossesUnread),
 					zap.String("next_step", "check the agent's log for why its count could not be read, then record again"))
 			}
 		}
-	} else if m.mappingDB != nil {
-		windows = m.agentWindows(persistCtx)
+
 	}
 	if len(windows) > 0 {
 		root := gitTop()
@@ -847,7 +786,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	starts := appStarts(windows)
 	windows, suites := splitSuites(windows)
 	var retries []models.ScopeWindow
-	if provenswitch.On() {
+	{
 		// A test ID that ran more than once in a round is retried (design
 		// v14 §6.1, U16): its last attempt is its recording, and it failed
 		// if any attempt failed. The calls of the earlier attempts are no
@@ -858,10 +797,7 @@ func (m *mockService) Record(ctx context.Context) error {
 			m.logger.Warn("a test ran more than once: its last attempt is its recording, and it counts failed if any attempt failed",
 				zap.String("test", id), zap.Int("attempts", retried[id]), zap.String("mock-set", name))
 		}
-	} else if err := repeatedScope(windows, existed); err != nil {
-		m.propagateExit(appErr, "record")
-		m.logger.Error(err.Error())
-		return err
+
 	}
 	// In a run of more than one test worker, a call from a process in no
 	// worker's keploy instance made while workers' tests were open is in
@@ -873,7 +809,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	// An idle answer (capturedMock.idle) charges no test: it is the set's
 	// wherever it was recorded (setScopeMocks), in no test's recording.
 	if calls := chargeUnattributed(windows, dataPlane(recorded)); len(calls) > 0 {
-		judging := provenswitch.On() && recordsJudged.Load()
+		judging := recordsJudged.Load()
 		for _, c := range calls {
 			m.logger.Error("a call came from a process in no test worker's keploy instance while test workers' tests were open, so keploy cannot tell which test made it: it is in none of their recordings, and those tests are not judged",
 				zap.String("mock", c.mock), zap.Uint32("pid", c.pid), zap.Strings("open_tests", c.tests),
@@ -891,9 +827,9 @@ func (m *mockService) Record(ctx context.Context) error {
 	}
 	recordTests, recordJudged = windows, true
 	keep = runnerPassed(appErr)
-	judged := provenswitch.On() && recordsJudged.Load() && len(windows) > 0
+	judged := recordsJudged.Load() && len(windows) > 0
 	if judged {
-		// Under the proven switch, in a build that judges what the record
+		// in a build that judges what the record
 		// keeps, what each test recorded is kept whether or not the command
 		// passed, and whether or not it made a call: judging commits it test
 		// by test (design v14 §7.5), keeping the previous recording of a
@@ -936,15 +872,12 @@ func (m *mockService) Record(ctx context.Context) error {
 			}
 			if len(byTest) > 0 {
 				if err := m.mappingDB.UpsertBatch(persistCtx, name, byTest); err != nil {
-					if provenswitch.On() {
-						// Without them no test of the set can be judged
-						// (design v14 §5.2): the record fails and says so.
-						m.propagateExit(appErr, "record")
-						stopReason = "keploy could not write which recorded calls each test made (mappings.yaml)"
-						utils.LogError(m.logger, err, stopReason, zap.String("mock-set", name), zap.String("next_step", "free the disk or fix the set directory's permissions, then record again"))
-						return fmt.Errorf("%s: %w", stopReason, err)
-					}
-					m.logger.Warn("failed to write per-test mappings; replay will serve the whole set per test", zap.Error(err))
+					// Without them no test of the set can be judged
+					// (design v14 §5.2): the record fails and says so.
+					m.propagateExit(appErr, "record")
+					stopReason = "keploy could not write which recorded calls each test made (mappings.yaml)"
+					utils.LogError(m.logger, err, stopReason, zap.String("mock-set", name), zap.String("next_step", "free the disk or fix the set directory's permissions, then record again"))
+					return fmt.Errorf("%s: %w", stopReason, err)
 				} else {
 					m.logger.Info("wrote per-test mock mappings", zap.Int("tests", len(byTest)), zap.String("mock-set", name))
 				}
@@ -957,23 +890,21 @@ func (m *mockService) Record(ctx context.Context) error {
 				tc.Dir = w.Dir
 				byCase[w.Name] = tc
 			}
-			if provenswitch.On() {
-				stampBegins(byCase, windows)
-				stampEnds(byCase, windows)
-				stampReal(byCase, windows)
-				stampGiven(byCase, windows)
-				stampSeeds(byCase, windows)
-				stampKeys(byCase, windows, m.claims)
-			}
+			stampBegins(byCase, windows)
+			stampEnds(byCase, windows)
+			stampReal(byCase, windows)
+			stampGiven(byCase, windows)
+			stampSeeds(byCase, windows)
+			stampKeys(byCase, windows, m.claims)
+
 			if len(starts) > 0 {
 				m.upsertCases(persistCtx, name, byCase, nil, suites)
 				m.upsertBoots(persistCtx, name, plan.boots)
 			} else {
 				startup := startupMocks(windows, withoutRetries(recorded, retries), m.claims)
 				var worker []models.MockEntry
-				if provenswitch.On() {
-					startup, worker = setScopeMocks(windows, withoutRetries(recorded, retries), m.claims)
-				}
+				startup, worker = setScopeMocks(windows, withoutRetries(recorded, retries), m.claims)
+
 				m.upsertCases(persistCtx, name, byCase, startup, suites)
 				m.upsertWorker(persistCtx, name, worker)
 			}
@@ -989,7 +920,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	// 10. Publish the set to the store (registry upload in enterprise; no-op on files).
 	if !runnerPassed(appErr) {
 		if keep {
-			// Under the proven switch: judging commits it test by test.
+			// : judging commits it test by test.
 			m.logger.Warn("tests failed; the recording is kept for judging, which keeps each failed test's previous recording, and is not published", zap.String("mock-set", name))
 		} else {
 			m.logger.Warn("tests failed; the recording was not kept or published, and the previous recording is left as it was", zap.String("mock-set", name))
@@ -1031,34 +962,16 @@ func runnerPassed(appErr models.AppError) bool {
 	return false
 }
 
-// agentWindows reads the windows the runner itself posted to the agent's
-// scope API, for a record with the proven switch off: a best-effort epilogue
-// read, bounded by agentEpilogueTimeout, and none is not an error.
-func (m *mockService) agentWindows(ctx context.Context) []models.ScopeWindow {
-	ctx, cancel := context.WithTimeout(ctx, agentEpilogueTimeout)
-	defer cancel()
-	windows, err := m.readWindows(ctx)
-	if err != nil {
-		m.logger.Debug("failed to read per-test scope windows from the agent", zap.Error(err))
-		return nil
-	}
-	return windows
-}
-
-// readWindows reads the run's per-test windows from the agent. Under the
-// proven switch they are what each test did, which judging and keploy's
-// verdict rest on, and a replay's fails a test keploy refused at its begin
-// whatever the switch: the read has no deadline (the agent closes a test
-// whose process went away before it answers; its answer, or the
-// connection's close, ends the wait), and a failed read is an error, never
-// "no tests".
+// ReadWindows reads the run's per-test windows from the agent. Under the exact
+// serving they are what each test did, which judging and keploy's verdict rest
+// on, and a replay's fails a test keploy refused at its begin whatever: the
+// read has no deadline (the agent closes a test whose process went away before
+// it answers; its answer, or the connection's close, ends the wait), and a
+// failed read is an error, never "no tests".
 func (m *mockService) readWindows(ctx context.Context) ([]models.ScopeWindow, error) {
 	reader, ok := m.instrumentation.(ScopeReader)
 	if !ok {
-		if provenswitch.On() {
-			return nil, errors.New("this keploy cannot read what each test did from its agent")
-		}
-		return nil, nil
+		return nil, errors.New("this keploy cannot read what each test did from its agent")
 	}
 	all, err := reader.GetScopeWindows(ctx)
 	if err != nil {
@@ -1365,7 +1278,7 @@ type capturedMock struct {
 	pid  uint32
 	end  time.Time
 	boot bool
-	// protocol: protocol-phase under the proven switch (models.Mock.IsProtocolPhase),
+	// protocol: protocol-phase (models.Mock.IsProtocolPhase),
 	// or, under either, an answer the client never read
 	// (models.Mock.IsUndelivered), which no replay serves: so in no test's
 	// mapping and in the pool.
@@ -1373,7 +1286,7 @@ type capturedMock struct {
 	// unread: an answer the client never read (models.Mock.IsUndelivered),
 	// so, under either switch, among no case's mocks either (correlateCases).
 	unread bool
-	// idle: under the proven switch, an answer its parser declares idle
+	// idle: an answer its parser declares idle
 	// (models.IsIdleAnswer: a worker's poll that found nothing, a blocking
 	// pop the server never answered). Whether a run's worker makes that
 	// call before or after a test's end is a matter of timing, not of what
@@ -1396,13 +1309,13 @@ type capturedMock struct {
 // capturedOf is what record correlates of mk, a mock it recorded.
 func capturedOf(mk *models.Mock) capturedMock {
 	typ := mk.Spec.Metadata["type"]
-	// Under the proven switch a protocol-phase mock is the pool's, never
+	// a protocol-phase mock is the pool's, never
 	// a test's (design v14 §5.2): the mapping lists data-plane mocks only.
 	// So is an answer the client never read, under either switch: no test
 	// makes the call it recorded.
 	unread := mk.IsUndelivered()
-	protocol := provenswitch.On() && mk.IsProtocolPhase() || unread
-	idle := provenswitch.On() && models.IsIdleAnswer(mk)
+	protocol := mk.IsProtocolPhase() || unread
+	idle := models.IsIdleAnswer(mk)
 	return capturedMock{name: mk.Name, kind: string(mk.Kind), ts: models.PlaceOf(mk), pid: mk.SourcePID, instance: mk.Instance, ended: mk.EndedInstance, boot: typ == "config" || typ == "connection", protocol: protocol, unread: unread, idle: idle, start: mk.Start, ref: mk.StartRef}
 }
 
@@ -1565,9 +1478,6 @@ func chargeUnattributed(windows []models.ScopeWindow, mocks []capturedMock) []un
 	return out
 }
 
-// dataPlane is the captured mocks less the protocol-phase ones (none
-// without the proven switch) and the answers the client never read
-// (capturedMock.protocol): only data-plane mocks go in a test's mapping.
 func dataPlane(mocks []capturedMock) []capturedMock {
 	out := mocks[:0:0]
 	for _, mk := range mocks {
@@ -1754,7 +1664,7 @@ func flowOf(windows []models.ScopeWindow, test string) string {
 	return flow
 }
 
-// setScopeMocks is startupMocks under the proven switch, split as the set
+// setScopeMocks is startupMocks split as the set
 // scope of mappings.yaml lists it: keploy decides no call's owner, so a
 // call is a test's only when a test's window holds it (held: a test
 // worker's call, only its own worker's), and every other one is the set's.
@@ -2152,17 +2062,8 @@ func armGivenUp() {
 }
 
 // runFailure is why a run the user did not stop ended, or nil when nothing
-// failed. Under compose the agent's container says when the agent stopped the
-// project, and the test command's when compose never started it, whatever
-// compose reported (appErr). Natively the agent's death fails the run's own
-// errgroup (ctx).
-func (m *mockService) runFailure(ctx context.Context, appErr models.AppError) error {
-	if cause := m.composeAgentFailure(); cause != nil {
-		return cause
-	}
-	if cause := m.composeEnd(appErr.ExitCode); cause != nil {
-		return cause
-	}
+// failed. The agent's death fails the run's own errgroup (ctx).
+func (m *mockService) runFailure(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
@@ -2257,15 +2158,11 @@ func (m *mockService) holdForBacklog(before time.Time, looks *utils.BacklogLooks
 	return wait, false
 }
 
-// nothingCapturedNext is what to do about a record that captured no call.
-// Under the proven switch a test's calls are captured once its harness
-// reports it to keploy, so the integration is named; with the switch off the
-// advice is as it was.
+// NothingCapturedNext is what to do about a record that captured no call. a
+// test's calls are captured once its harness reports it to keploy, so the
+// integration is named.
 func nothingCapturedNext() string {
-	if provenswitch.On() {
-		return "confirm the tests call an external dependency (HTTP, MySQL, ...) and report themselves to keploy: in Go, make `defer keploytest.T(t)()` each test's first line (github.com/keploy/go-sdk/v3/keploytest)"
-	}
-	return "confirm the test command actually calls an external dependency (HTTP, MySQL, ...), and on macOS run it via a docker command"
+	return "confirm the tests call an external dependency (HTTP, MySQL, ...) and report themselves to keploy: in Go, make `defer keploytest.T(t)()` each test's first line (github.com/keploy/go-sdk/v3/keploytest)"
 }
 
 // foldRetries keeps, of each top-level test that ran more than once, its

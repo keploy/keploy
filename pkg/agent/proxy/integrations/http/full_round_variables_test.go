@@ -16,7 +16,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -107,7 +106,6 @@ func openTest() context.Context {
 // kept recording whose learned variable is bound at one call and used at the
 // next answers both calls of a run with new values.
 func TestFullRoundServesARecordingThatDeclaresVariables(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	echo := func() *varDb {
 		declined := at(onPay(varMock("mock-1", "POST", "/charge", `{"key":"k-rec","amount":5}`, 402, `{"key":"k-rec","declined":true}`,
 			models.MockVariables{"key": {Recorded: "k-rec", Bind: "body.key", Answer: []string{"body.key"}, Echo: true}})), 1)
@@ -160,7 +158,6 @@ func reportOf(t *testing.T, got served) *models.MockMismatchReport {
 // not hold misses with that evidence in both, as a replay misses it: the
 // learn step never pairs it with another recording.
 func TestFullRoundLeavesTheLearnStepItsCalls(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, learnOn := range []bool{false, true} {
 		round := map[bool]string{true: "record's full round", false: "a replay"}[learnOn]
 		declined := at(onPay(varMock("mock-1", "POST", "/charge", `{"key":"k-rec","amount":5}`, 402, `{"key":"k-rec","declined":true}`,
@@ -281,7 +278,6 @@ var (
 // answered by no recording of that set, its store held to the call's round
 // reading none.
 func TestFullRoundVariablesDecideACallInItsOwnRound(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	declined := func() *models.Mock {
 		return at(onPay(varMock("mock-1", "POST", "/charge", `{"key":"k-rec","amount":5}`, 402, `{"key":"k-rec","declined":true}`,
 			models.MockVariables{"key": {Recorded: "k-rec", Bind: "body.key", Answer: []string{"body.key"}, Echo: true}})), 1)
@@ -435,7 +431,6 @@ var (
 // own, the call is no repeat of a recording its hold reads: the
 // background's recording answers it.
 func TestFullRoundsOwnCallDecisionReadsTheCallsHold(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, heldOwns := range []bool{true, false} {
 		name := map[bool]string{true: "the hold tells the test's own, the store none", false: "the store tells the test's own, the hold none"}[heldOwns]
 		t.Run(name, func(t *testing.T) {
@@ -521,7 +516,6 @@ func endsWithError(t *testing.T, ctx context.Context, db integrations.MockMemDb,
 // of the store failed) ends with that error: the variable pass, which reads
 // the store again, never answers it in the learn step's place.
 func TestFullRoundKeepsTheLearnStepsError(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	declined := at(onPay(varMock("mock-1", "POST", "/charge", `{"key":"k-rec","amount":5}`, 402, `{"key":"k-rec","declined":true}`,
 		models.MockVariables{"key": {Recorded: "k-rec", Bind: "body.key", Answer: []string{"body.key"}, Echo: true}})), 1)
 	db := &failFirstDb{varDb: &varDb{perTest: []*models.Mock{declined}}}
@@ -546,7 +540,6 @@ func unloadable(m *models.Mock) *models.Mock {
 // or the answer of the exact recording that alone may answer a call whose
 // variables do not hold.
 func TestTheVariablePassEndsACallWithItsError(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	declined := func() *models.Mock {
 		return at(onPay(varMock("mock-1", "POST", "/charge", `{"key":"k-rec","amount":5}`, 402, `{"key":"k-rec","declined":true}`,
 			models.MockVariables{"key": {Recorded: "k-rec", Bind: "body.key", Answer: []string{"body.key"}, Echo: true}})), 1)
@@ -599,7 +592,6 @@ func echoDecline(name string, seq int) *models.Mock {
 // variable pass ran in the full round. A replay answers it by the variable
 // pass.
 func TestFullRoundLetsTheLearnStepDecideFirst(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, learnOn := range []bool{false, true} {
 		round := map[bool]string{true: "record's full round", false: "a replay"}[learnOn]
 		charged := at(onPay(varMock("mock-2", "POST", "/charge", `{"key":"k-other","amount":5}`, 200, `{"charged":true}`, nil)), 2)
@@ -649,7 +641,6 @@ func (d *tookFirstDb) UpdateUnFilteredMock(old, updated *models.Mock) bool {
 // variables do not hold (in the full round the learn step answers an exact
 // call before the variable pass).
 func TestARecordingAnotherConnectionTookFirstLeavesTheCallToTheNext(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, learnOn := range []bool{false, true} {
 		round := map[bool]string{true: "record's full round", false: "a replay"}[learnOn]
 		db := &tookFirstDb{varDb: &varDb{perTest: []*models.Mock{echoDecline("mock-1", 1), echoDecline("mock-2", 2)}}, took: "mock-1"}
@@ -679,7 +670,6 @@ func TestARecordingAnotherConnectionTookFirstLeavesTheCallToTheNext(t *testing.T
 // to read, and the variable pass a replay shares ends with it as it checks
 // the recordings.
 func TestTheVariablePassEndsWithAnEndedContext(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -722,7 +712,6 @@ func (d *notOwnedDb) MarkMockAsUsed(m models.Mock) bool {
 // and never taken, in record's full round as in a replay: the variable pass
 // reads whose recordings the open test's are from the store.
 func TestTheVariablePassTakesOnlyTheOpenTestsOwn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, learnOn := range []bool{false, true} {
 		round := map[bool]string{true: "record's full round", false: "a replay"}[learnOn]
 		declined := echoDecline("mock-1", 1)
@@ -766,7 +755,6 @@ func (d *beginsMidPassDb) InAheadScope(m *models.Mock) bool {
 // in a replay: its miss is the evidence of that scope (here the variable is
 // not yet bound), never of the scope the test that began ended.
 func TestACallWhoseVariablesDoNotHoldIsCheckedInTheTestThatBegan(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, learnOn := range []bool{false, true} {
 		round := map[bool]string{true: "record's full round", false: "a replay"}[learnOn]
 		create := at(onPay(varMock("mock-1", "POST", "/orders", `{"id":"r1"}`, 201, `{"created":true}`,
@@ -798,7 +786,6 @@ func TestACallWhoseVariablesDoNotHoldIsCheckedInTheTestThatBegan(t *testing.T) {
 // saturating cursor does. The full round's variable pass walks the series
 // as a replay's does, stateful recordings on.
 func TestFullRoundAnswersASeriesOfRecordingsWithVariablesInRecordOrder(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	echo := func(name, key string, seq int) *models.Mock {
 		return reusable(at(onPay(varMock(name, "POST", "/charge", `{"key":"`+key+`"}`, 200, `{"echo":"`+key+`","n":"`+name+`"}`,
 			models.MockVariables{"key": {Recorded: key, Bind: "body.key", Answer: []string{"body.echo"}, Echo: true}})), seq))
@@ -851,7 +838,6 @@ func (d *beginsInReadDb) GetPerTestMocksInWindow() ([]*models.Mock, error) {
 // create is answered by the next test's recording, and oldId is never bound
 // in the test that began.
 func TestFullRoundAnswersACallInTheTestThatBeganWhileItsPoolWasRead(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ending := at(onPay(varMock("mock-1", "POST", "/orders", `{"id":"r1"}`, 201, `{"test":"ending"}`,
 		models.MockVariables{"oldId": bindV("r1", "body.id")})), 1)
 	began := at(onPay(varMock("mock-9", "POST", "/orders", `{"id":"r9"}`, 201, `{"test":"began"}`,
@@ -879,7 +865,6 @@ func TestFullRoundAnswersACallInTheTestThatBeganWhileItsPoolWasRead(t *testing.T
 // with a new key that differs from the recording only there is answered,
 // echoing its key, in both rounds; without that noise it misses in both.
 func TestFullRoundComparesARecordingWithVariablesUnderTheReplaysNoise(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	charge := func(path, body string, header map[string]string) *varDb {
 		m := at(onPay(varMock("mock-1", "POST", path, body, 200, `{"echo":"k-1"}`,
 			models.MockVariables{"key": {Recorded: "k-1", Bind: "body.key", Answer: []string{"body.echo"}, Echo: true}})), 1)

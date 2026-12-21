@@ -80,3 +80,78 @@ func TestTrackerCallWindowInStartsAtTheBeginOfTheTestTheRecordingLiesIn(t *testi
 		t.Fatalf("keploy test: CallWindowIn %+v, CallWindowFrom %+v; want one window from the previous recorded call, no begin", a, b)
 	}
 }
+
+// TestTrackerCallWindowInServerFirstCallBoundedByRecBegan pins tracker.go:2593:
+// in an open server test (!client, open), when no earlier data-plane recording
+// exists (prevRec is zero), the recording half of the window starts at recBegan
+// (the test case's recorded request arrival). When prevRec is non-zero, Rec.From
+// stays prevRec and Rec.TestFrom carries recBegan; when recBegan is not before
+// the paired mock or when no test is open, no window is returned.
+func TestTrackerCallWindowInServerFirstCallBoundedByRecBegan(t *testing.T) {
+	recBegan := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	paired := &models.Mock{
+		Name: "mock-first-data",
+		Kind: models.MySQL,
+		Spec: models.MockSpec{ReqTimestampMock: recBegan.Add(250 * time.Millisecond)},
+	}
+	real := time.Date(2026, 12, 20, 10, 5, 0, 0, time.UTC)
+	setBegan, testBegan, arrival := real, real.Add(10*time.Millisecond), real.Add(20*time.Millisecond)
+	offset := recBegan.Sub(testBegan)
+	clock := func(r time.Time) (time.Time, bool) { return r.Add(offset), true }
+
+	newServerTracker := func(open bool) *Tracker {
+		tr := NewTracker()
+		tr.SetClientTests(false)
+		tr.SetAppClock(clock)
+		tr.SetAppClockRun(func(time.Time) (time.Time, bool) { return setBegan, true })
+		tr.NewSetAt(setBegan)
+		if open {
+			tr.RecordedBegin(recBegan)
+			tr.BeginAt(testBegan)
+		}
+		return tr
+	}
+
+	t.Run("open server test with zero prevRec uses recBegan", func(t *testing.T) {
+		tr := newServerTracker(true)
+		w := tr.CallWindowIn(time.Time{}, recBegan, paired, arrival)
+		if w == nil {
+			t.Fatal("expected non-nil window for first server-test data-plane call")
+		}
+		if !w.Rec.From.Equal(recBegan) || !w.Rec.To.Equal(paired.Spec.ReqTimestampMock) {
+			t.Fatalf("Rec span = [%v, %v], want [%v, %v]", w.Rec.From, w.Rec.To, recBegan, paired.Spec.ReqTimestampMock)
+		}
+		if !w.Rec.TestFrom.IsZero() {
+			t.Fatalf("Rec.TestFrom = %v, want zero when Rec.From == recBegan", w.Rec.TestFrom)
+		}
+	})
+
+	t.Run("open server test with non-zero prevRec keeps prevRec and sets TestFrom", func(t *testing.T) {
+		tr := newServerTracker(true)
+		prev := recBegan.Add(50 * time.Millisecond)
+		w := tr.CallWindowIn(prev, recBegan, paired, arrival)
+		if w == nil {
+			t.Fatal("expected non-nil window")
+		}
+		if !w.Rec.From.Equal(prev) || !w.Rec.TestFrom.Equal(recBegan) {
+			t.Fatalf("Rec = %+v, want From=%v TestFrom=%v", w.Rec, prev, recBegan)
+		}
+	})
+
+	t.Run("recBegan not before paired returns nil", func(t *testing.T) {
+		tr := newServerTracker(true)
+		if w := tr.CallWindowIn(time.Time{}, paired.Spec.ReqTimestampMock, paired, arrival); w != nil {
+			t.Fatalf("equal recBegan: got %+v, want nil", w)
+		}
+		if w := tr.CallWindowIn(time.Time{}, paired.Spec.ReqTimestampMock.Add(time.Millisecond), paired, arrival); w != nil {
+			t.Fatalf("after recBegan: got %+v, want nil", w)
+		}
+	})
+
+	t.Run("closed server test with zero prevRec returns nil", func(t *testing.T) {
+		tr := newServerTracker(false)
+		if w := tr.CallWindowIn(time.Time{}, recBegan, paired, arrival); w != nil {
+			t.Fatalf("closed server test: got %+v, want nil", w)
+		}
+	})
+}

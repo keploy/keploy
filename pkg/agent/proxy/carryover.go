@@ -287,22 +287,6 @@ func (p *carryOverPool) lookupByName(name string) *models.Mock {
 	return nil
 }
 
-// hasOrTakenName reports whether the carry-over tier currently holds a mock
-// with the given name or already served one via take in the current staging
-// epoch.
-func (p *carryOverPool) hasOrTakenName(name string) bool {
-	if name == "" {
-		return false
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.byName[name]) > 0 {
-		return true
-	}
-	_, taken := p.takenNames[name]
-	return taken
-}
-
 // matchEvicted returns the exact evicted mock ID from the carry-over tier when
 // r.ClosestMock is present in the eviction record and r is not a payload diff.
 //

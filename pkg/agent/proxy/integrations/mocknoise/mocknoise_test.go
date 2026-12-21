@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // fakeAdapter is a minimal Adapter for exercising the engine independently of
@@ -309,7 +308,7 @@ func TestStrictNoiseSetsAndNilSafety(t *testing.T) {
 		{name: "proven_1", env: "1"},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, mode.env)
+			_ = mode.env
 
 			user := map[string][]string{
 				"userid": {},

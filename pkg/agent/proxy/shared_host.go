@@ -29,17 +29,19 @@ import (
 //     as a container on a network of its own reaches them (the default
 //     bridge's 172.17.0.1, where host-gateway still points, or the host's LAN
 //     address), where the keploy CLI gave them to the agent
-//     (containerkey.HostAddr: it gives them under the proven switch); or at
-//     the address the namespace's /etc/hosts gives host.docker.internal or
-//     gateway.docker.internal. keploy's agent container maps
-//     host.docker.internal to host-gateway (pkg/platform/docker
-//     extra_hosts.go), the Docker host as its daemon resolves it, which is
-//     where Docker Desktop's host.docker.internal leads too though it is no
-//     gateway; the application reads the same /etc/hosts.
+//
+// (containerkey.HostAddr: it gives them ); or at
+//
+//	the address the namespace's /etc/hosts gives host.docker.internal or
+//	gateway.docker.internal. keploy's agent container maps
+//	host.docker.internal to host-gateway (pkg/platform/docker
+//	extra_hosts.go), the Docker host as its daemon resolves it, which is
+//	where Docker Desktop's host.docker.internal leads too though it is no
+//	gateway; the application reads the same /etc/hosts.
 //
 // A native application's default gateway is a router, another machine, so a
 // gateway counts only in docker mode. The host's other addresses where the
-// CLI gave the agent none (the proven switch off, or a daemon the CLI cannot
+// CLI gave the agent none (older recordings, or a daemon the CLI cannot
 // read as this host's: its list then carries no addresses), and not named in
 // /etc/hosts, are not told from another machine's here. The namespace and its
 // /etc/hosts are read at each call, for a host the recording holds

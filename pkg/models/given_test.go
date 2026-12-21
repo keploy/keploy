@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"gopkg.in/yaml.v3"
 )
@@ -83,7 +82,6 @@ func TestAGivenVariableIsAKeyEveryStoreKeeps(t *testing.T) {
 // A test's givens go out and come back whole and in order, in YAML and JSON,
 // and a test that gave none writes no field.
 func TestMappedTestCaseGivenRoundTrip(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	given := []GivenValue{
 		{Name: "given:app", Value: "[E2E] app-crud-1761609600123456789", Source: "tests/e2e/apps_test.go:20"},
 		{Name: "given:app#2", Value: "42"},
@@ -115,7 +113,6 @@ func TestMappedTestCaseGivenRoundTrip(t *testing.T) {
 // read without it, the replay would bind each given with no recorded value
 // and check none.
 func TestMappedTestCaseRefusesAGivenThatIsNotAList(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	var tc MappedTestCase
 	err := yaml.Unmarshal([]byte("id: t1\ngiven: {name: a}\nmock_entries:\n  - name: mock-0\n"), &tc)
 	require.ErrorContains(t, err, "not a list")
@@ -128,21 +125,18 @@ func TestMappedTestCaseRefusesAGivenThatIsNotAList(t *testing.T) {
 // binds the givens under the switch only). One that is not a list of givens
 // fails the decode either way.
 func TestMappedTestCaseGivenIsReadWhateverTheSwitch(t *testing.T) {
-	for _, sw := range []string{"1", ""} {
-		t.Setenv(provenswitch.Env, sw)
-		var bad MappedTestCase
-		require.ErrorContains(t, yaml.Unmarshal([]byte("id: t1\ngiven: {not: a list}\nmock_entries:\n  - name: mock-0\n"), &bad), "not a list", "switch=%q", sw)
-		require.ErrorContains(t, json.Unmarshal([]byte(`{"id":"t1","given":"x","mock_entries":[{"name":"mock-0"}]}`), &bad), "not a list", "switch=%q", sw)
-		want := []GivenValue{{Name: "given:a", Value: "v"}}
-		var y MappedTestCase
-		require.NoError(t, yaml.Unmarshal([]byte("id: t1\ngiven:\n  - name: given:a\n    value: v\nmock_entries:\n  - name: mock-0\n"), &y))
-		require.Equal(t, want, y.Given, "switch=%q", sw)
-		require.Equal(t, "mock-0", y.Mocks[0].Name)
-		var j MappedTestCase
-		require.NoError(t, json.Unmarshal([]byte(`{"id":"t1","given":[{"name":"given:a","value":"v"}],"mock_entries":[{"name":"mock-0"}]}`), &j))
-		require.Equal(t, want, j.Given, "switch=%q", sw)
-		require.Equal(t, "mock-0", j.Mocks[0].Name)
-	}
+	var bad MappedTestCase
+	require.ErrorContains(t, yaml.Unmarshal([]byte("id: t1\ngiven: {not: a list}\nmock_entries:\n  - name: mock-0\n"), &bad), "not a list", "switch=%q", "1")
+	require.ErrorContains(t, json.Unmarshal([]byte(`{"id":"t1","given":"x","mock_entries":[{"name":"mock-0"}]}`), &bad), "not a list", "switch=%q", "1")
+	want := []GivenValue{{Name: "given:a", Value: "v"}}
+	var y MappedTestCase
+	require.NoError(t, yaml.Unmarshal([]byte("id: t1\ngiven:\n  - name: given:a\n    value: v\nmock_entries:\n  - name: mock-0\n"), &y))
+	require.Equal(t, want, y.Given, "switch=%q", "1")
+	require.Equal(t, "mock-0", y.Mocks[0].Name)
+	var j MappedTestCase
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"t1","given":[{"name":"given:a","value":"v"}],"mock_entries":[{"name":"mock-0"}]}`), &j))
+	require.Equal(t, want, j.Given, "switch=%q", "1")
+	require.Equal(t, "mock-0", j.Mocks[0].Name)
 }
 
 // A sanitized extra-call miss keeps the skipped tests' reads that answered

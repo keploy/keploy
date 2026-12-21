@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -406,7 +405,6 @@ func TestAnAgentsRevokeAheadOfItsCaptureKeepsNoCaptureOfTheName(t *testing.T) {
 // goes on, the one that comes under one of them later is not saved, and none
 // of them has an entry; the calls in their windows go to no other test.
 func TestAProvenRecordingMapsNoCaptureUnderANameTheAgentRevoked(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	keepExitCode(t)
 	w := startWinRecording(t, &config.Config{}, nil, nil)
 	w.mock(t, winMock("rates-1", models.HTTP, "", 1030))

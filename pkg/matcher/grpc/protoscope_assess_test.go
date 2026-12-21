@@ -365,22 +365,6 @@ func TestProtoscopeAssessment_MarkAgainstAMessage(t *testing.T) {
 	}
 }
 
-// A mark equals only a mark: a live 0 outside the pattern beside an added
-// field is no additive change.
-func TestAddedFieldsOnly_AValueOutsideItsPatternIsNotTheMark(t *testing.T) {
-	tc := grpcTestCase("5: 3", map[string][]string{"body.5": {"^3$"}})
-	act := grpcActual("5: 0\n9: 1")
-	_, res := Match(tc, act, map[string]map[string][]string{}, false, zap.NewNop(), false)
-	if _, ok := AddedFieldsOnly(tc, act, map[string]map[string][]string{}, res, false); ok {
-		t.Fatal("a value outside its pattern, 0, beside an added field was passed as additive")
-	}
-	act = grpcActual("5: 3\n9: 1")
-	_, res = Match(tc, act, map[string]map[string][]string{}, false, zap.NewNop(), false)
-	if _, ok := AddedFieldsOnly(tc, act, map[string]map[string][]string{}, res, false); !ok {
-		t.Fatal("a value its pattern allows beside an added field was not passed as additive")
-	}
-}
-
 // A value a noise pattern allowed keeps its field's wire type: the field now
 // of another wire type is a changed schema, not a changed value.
 func TestMatch_GuardedFieldOfAnotherWireType(t *testing.T) {

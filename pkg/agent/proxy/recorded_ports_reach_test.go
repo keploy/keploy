@@ -8,14 +8,12 @@ import (
 	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg/agent/proxy/synhold"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
 // a destination-keyed (HTTP/2 authority) local dependency a started
 // process reached first and the outside dependency reached later, only inside tests.
 func TestAnH2PortAlsoReachedAsAnOutsideDependencyIsNoChild(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	shared := testnet.RefusedAddr(t, "tcp")
 	s, err := NewDiskMocks(zap.NewNop())
 	if err != nil {
@@ -46,7 +44,6 @@ func TestAnH2PortAlsoReachedAsAnOutsideDependencyIsNoChild(t *testing.T) {
 
 // a real proxy's Mock forgets the previous session's staged ports.
 func TestAProxysMockForgetsTheStagedPorts(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	isolateGlobalSyncMock(t)
 	staged := testnet.RefusedAddr(t, "tcp")
 	recorded.forget()

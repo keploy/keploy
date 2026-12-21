@@ -116,10 +116,10 @@ func TestFilterByMappingAndServeRuleOf_ReadThroughRouting(t *testing.T) {
 		End:        t0.Add(5 * time.Second),
 		FirstStart: t0,
 	}
-	if got := serveRuleOf(zap.NewNop(), rtAfterWindow, w); got != ruleStartup {
+	if got := serveRuleOf(rtAfterWindow, w); got != ruleStartup {
 		t.Fatalf("serveRuleOf(valid read-through) = %v, want ruleStartup", got)
 	}
-	if got := serveRuleOf(zap.NewNop(), handTaggedWrite, w); got == ruleStartup {
+	if got := serveRuleOf(handTaggedWrite, w); got == ruleStartup {
 		t.Fatalf("serveRuleOf(hand-tagged write after window) must NOT be ruleStartup, got %v", got)
 	}
 }

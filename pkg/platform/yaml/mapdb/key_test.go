@@ -7,7 +7,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -15,7 +14,6 @@ import (
 // beside its mocks and read back, kept by a later write that carries none
 // (a rewrite of the test's list or of the whole mapping), and replaced by one that carries another.
 func TestUpsertCasesKeepsEachTestsClaimKey(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
 		t.Run(string(format), func(t *testing.T) {
 			db := NewWithFormat(zap.NewNop(), t.TempDir(), "", format)

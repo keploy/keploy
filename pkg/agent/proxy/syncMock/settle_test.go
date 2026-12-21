@@ -628,7 +628,7 @@ func TestBacklogBefore_AReusableMockInTheBufferIsPendingUntilTheFlush(t *testing
 	m.mu.Unlock()
 
 	at := time.Now().Add(-time.Second)
-	m.AddMock(&models.Mock{Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: at, ResTimestampMock: at}})
+	m.AddMock(&models.Mock{Kind: models.DNS, Spec: models.MockSpec{ReqTimestampMock: at, ResTimestampMock: at}})
 	stop := time.Now()
 	if st := m.BacklogBefore(stop); !st.Pending {
 		t.Fatalf("%+v: a reusable mock from before the stop that the next flush hands on is not pending", st)

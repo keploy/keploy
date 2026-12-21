@@ -516,23 +516,21 @@ func (p *Proxy) recordViaSupervisor(
 	var err error
 	switch {
 	case result.FallthroughToPassthrough:
-		// A parser retired as the recording stops (RecordingStopping), however
-		// it ends: aborted once it has read its streams to their end and then
-		// made no progress on what it read for its fold window (canceled),
-		// or cut while it had captured bytes unread and made no progress on
-		// them for its hang budget (hung: said below the switch, as it costs
-		// the test cases over them), or dead of a panic as the recording
-		// stops (panicked).
-		// There is no "rest of the connection" left to lose, so the warning
-		// does not apply, any more than the span does (openSpan): emitting it
-		// would tell the user their recording is broken at the exact moment
-		// they are reading the logs, on every clean stop. A retired parser's
-		// stop is stamped as it dies or is aborted, before Run returns, under
-		// the same rule, and a recording that was stopping then is stopping
-		// now: no WARN goes out for a stop that opened no span. If the
-		// recording stops in between, after a stop that opened a span, no
-		// WARN goes out for that one either: the connection is torn down with
-		// the recording, and the span closes with it.
+		// A parser retired as the recording stops (RecordingStopping), however it
+		// ends: aborted once it has read its streams to their end and then made no
+		// progress on what it read for its fold window (canceled), or cut while it
+		// had captured bytes unread and made no progress on them for its hang budget
+		// (hung: said below as it costs the test cases over them), or dead of a
+		// panic as the recording stops (panicked). There is no "rest of the
+		// connection" left to lose, so the warning does not apply, any more than the
+		// span does (openSpan): emitting it would tell the user their recording is
+		// broken at the exact moment they are reading the logs, on every clean stop.
+		// A retired parser's stop is stamped as it dies or is aborted, before Run
+		// returns, under the same rule, and a recording that was stopping then is
+		// stopping now: no WARN goes out for a stop that opened no span. If the
+		// recording stops in between, after a stop that opened a span, no WARN goes
+		// out for that one either: the connection is torn down with the recording,
+		// and the span closes with it.
 		shuttingDown := svSess.RecordingStopping()
 		// A parser that stopped on purpose and reported why where it did, at
 		// WARN and rate-limited across connections (supervisor.ErrReported),

@@ -40,6 +40,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/agent/proxy"
 	ptls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
 	"go.keploy.io/server/v3/pkg/client/app"
 	"go.keploy.io/server/v3/pkg/models"
@@ -50,7 +51,6 @@ import (
 	agentUtils "go.keploy.io/server/v3/pkg/platform/http/utils"
 	"go.keploy.io/server/v3/pkg/platform/telemetry"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.keploy.io/server/v3/utils"
 	keployLog "go.keploy.io/server/v3/utils/log"
@@ -422,6 +422,7 @@ func (a *AgentClient) SendFilterWithAck(ctx context.Context, params models.MockF
 		AbsentPropagatedApplied:  header.Get(models.AbsentPropagatedHeadersAckHeader) == models.AbsentPropagatedHeadersAckApplied,
 		AbsentHeaderNames:        header.Get(models.AbsentHeaderNamesAckHeader) == models.AbsentHeaderNamesAckV1,
 		TolerateAbsentHeaderKeys: header.Get(models.TolerateAbsentHeaderKeysAckHeader) == models.TolerateAbsentHeaderKeysAckV1,
+		ExactServing:             header.Get(models.AgentInstanceHeader) != "",
 	}, nil
 }
 
@@ -2456,7 +2457,7 @@ func (a *AgentClient) GetConsumedMocks(ctx context.Context) ([]models.MockState,
 	url := fmt.Sprintf("%s/consumedmocks", a.conf.AgentURI())
 	if models.SetEndRead(ctx) {
 		// The read of what was consumed after a set's last test, with the
-		// proven switch off: the agent moves the run's place to the set's
+		// older recordings: the agent moves the run's place to the set's
 		// end first. An agent that predates the parameter ignores it.
 		url += "?" + models.SetEndReadQuery + "=1"
 	}
@@ -2670,9 +2671,7 @@ func (a *AgentClient) GetCaptureLosses(ctx context.Context) (models.CaptureLosse
 
 // GetCaptureLossesAndAgent is GetCaptureLosses, and the agent process that
 // answered (models.AgentInstanceHeader): its counts are that process's, from
-// its start, and an agent started again in its place counts afresh. "" where
-// the answer names none (an agent with the switch off, or older than the
-// header).
+// its start, and an agent started again in its place counts afresh.
 //
 // The read ends at the agent's answer, the end of ctx, the interrupt that
 // gives a stop's waits up, or once keploy had captureLossStall of its own
@@ -3041,7 +3040,7 @@ func (a *AgentClient) GetRecentAppLogs(ctx context.Context) string {
 }
 
 // StopComposeApp stops the app's container of a docker compose stack, its
-// stack (keploy's agent among it) running on, under the proven switch, and
+// stack (keploy's agent among it) running on, and
 // says why it had to kill it (app.App.StopComposeApp, P101-c).
 func (a *AgentClient) StopComposeApp(ctx context.Context) (string, error) {
 	app, err := a.getApp()
@@ -3228,12 +3227,7 @@ func (a *AgentClient) nativeAgentArgs(opts models.SetupOptions) ([]string, error
 	if opts.RecordRequests {
 		args = append(args, "--record-requests")
 	}
-	if opts.SettleReads {
-		args = append(args, "--settle-reads")
-	}
-	// The proven model's staging switch: sudo drops KEPLOY_PROVEN on the way to
-	// the agent, so it travels as a flag.
-	args = append(args, provenswitch.AgentArgs()...)
+	args = append(args, proxy.ExactViewVerifyAgentArgs()...)
 	// Forward explicit KEPLOY_INTERNAL across sudo as a flag without computing
 	// any client-side CI or build verdict (telemetry.AgentArgs).
 	args = append(args, telemetry.AgentArgs()...)
@@ -4010,8 +4004,7 @@ func agentStartRemedy(cause error, isDockerCmd bool, goos string) string {
 }
 
 // waitForAgent blocks until the agent started by startAgent answers its health
-// check (nil, or a refusal wrapping provenswitch.ErrAgentSwitch when that
-// answer reports a proven switch that is not this keploy's), its process ends
+// check, its process ends
 // (exited), it reports its start failed, its start stops making progress
 // (pkg.ErrAgentNotReady: agent_boot_watch.go), or ctx is cancelled. No clock
 // bounds the wait: a start that makes progress is waited for however slowly
@@ -4024,7 +4017,7 @@ func (a *AgentClient) waitForAgent(ctx context.Context, exited <-chan error, isD
 	run := a.currentRun()
 
 	// The headers of the health answer that finds the agent ready, which its
-	// proven switch is read from (below).
+	// exact serving is read from (below).
 	answers := make(chan http.Header, 1)
 	go pkg.AgentHealthTickerWithAnswer(agentCtx, a.logger, a.conf.AgentURI, answers)
 
@@ -4070,18 +4063,6 @@ func (a *AgentClient) waitForAgent(ctx context.Context, exited <-chan error, isD
 			// It answered: running (agentRun).
 			if run != nil {
 				run.ready.Store(true)
-			}
-			// The agent's proven switch must be this keploy's (provenswitch.
-			// CheckAgent), and it is taken from the very answer that found the
-			// agent ready, not from another request: nothing more is asked of
-			// the agent, so a run with the switch off asks it exactly what it
-			// always did, and an agent whose answer has been taken is not
-			// waited on again, whether it has since exited or stopped
-			// answering. A refusal names both sides; the agent is stopped
-			// rather than left running.
-			if err := provenswitch.CheckAgent(answer.Get(provenswitch.HealthHeader)); err != nil {
-				a.stopAgent()
-				return err
 			}
 			a.recordBoundProxyPorts(answer)
 			return nil
@@ -4156,27 +4137,6 @@ func (a *AgentClient) notifyAgentReady(ctx context.Context) {
 		return
 	}
 	n.AgentReady(ctx, a.conf.AgentURI())
-}
-
-// readAgentSwitch reads the agent's report of its proven switch from /health:
-// the provenswitch.HealthHeader value, "" when a healthy agent sends none. A
-// transport failure or a status other than 200 is an error: the header of
-// such an answer says nothing about the agent.
-func (a *AgentClient) readAgentSwitch(ctx context.Context) (string, error) {
-	req, err := newAgentRequest(ctx, http.MethodGet, fmt.Sprintf("%s/health", a.conf.AgentURI()), nil)
-	if err != nil {
-		return "", fmt.Errorf("failed to build the agent health request: %w", err)
-	}
-	res, err := doAgent(&a.client, req)
-	if err != nil {
-		return "", err
-	}
-	_, _ = io.Copy(io.Discard, res.Body)
-	_ = res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("the agent's health check answered %d", res.StatusCode)
-	}
-	return res.Header.Get(provenswitch.HealthHeader), nil
 }
 
 // perfEventParanoidPath is the kernel knob docker mode relaxes for its agent's
@@ -4656,7 +4616,7 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 
 	if opts.CommandType != string(utils.DockerCompose) { // in case of docker compose, we will run the application command (our agent will run along with it)
 		opts.ClientNSPID = uint32(os.Getpid())
-		if !isDockerCmd && provenswitch.On() {
+		if !isDockerCmd {
 			// The run's members are this process's descendants: keep a daemon
 			// the app starts among them (adopt_linux.go, P146).
 			adoptDaemons(a.logger)
@@ -4775,15 +4735,15 @@ func exportMockScopeEnv(logger *zap.Logger, opts models.SetupOptions, agentPort 
 		logger.Debug("failed to export KEPLOY_MOCK_SESSION", zap.Error(err))
 	}
 	// A claim marker inherited from an enclosing keploy run (this keploy was
-	// started by a test of another run) names a process of that run: left
-	// in place, this run's test processes would take themselves for its
-	// helpers and never claim, and their tests would pass unjudged. Only
-	// the proven wire has claims; with the switch off the environment is
-	// left as it was.
-	if provenswitch.On() {
+	// started by a test of another run) names a process of that run: left in
+	// place, this run's test processes would take themselves for its helpers and
+	// never claim, and their tests would pass unjudged. Only the proven wire has
+	// claims.
+	{
 		if err := os.Unsetenv(models.TestPIDEnv); err != nil {
 			logger.Debug("failed to remove "+models.TestPIDEnv, zap.Error(err))
 		}
+
 	}
 }
 
@@ -6064,7 +6024,7 @@ func (a *AgentClient) makeAgentReady(ctx context.Context, setup bool) (retErr er
 	// agent's container exited, or its start failed or stopped making
 	// progress, before it took the release) is still owed to that agent. A
 	// release the agent refused for good (a latched CA setup failure, a
-	// proven switch that disagrees) or one the run's end cut is owed to
+	// exact serving that disagrees) or one the run's end cut is owed to
 	// no one, and is taken back as it ends. So is one the failed setup of a
 	// restarted agent refused (refuseReleases): it is cut at once, and one
 	// asked for after that asks the agent nothing.
@@ -6121,34 +6081,6 @@ func (a *AgentClient) makeAgentReady(ctx context.Context, setup bool) (retErr er
 	url := fmt.Sprintf("%s/agent/ready", a.conf.AgentURI())
 
 	for {
-		// With the switch on, the agent's proven switch must be read and be
-		// this keploy's before the agent is told to release the app: a
-		// definite disagreement ends the wait, while an agent whose switch
-		// cannot be read yet is not released and the wait goes on. With it
-		// off nothing is read, and the agent is told to release the app
-		// exactly as before the switch existed. Nothing is lost by that: the
-		// agent compose starts is the one this keploy wrote into the file
-		// (AddKeployAgentToCompose, which refuses a compose file that already
-		// has a keploy-agent), and its command carries --proven only when the
-		// switch is on here (GenerateKeployAgentService, provenswitch.AgentArgs).
-		// The runner calls this for a native or docker-run agent too, whose
-		// switch its bring-up already checked, with the switch on or off
-		// (waitForAgent).
-		if provenswitch.On() {
-			reported, err := a.readAgentSwitch(ctx)
-			if err == nil {
-				if err := provenswitch.CheckAgent(reported); err != nil {
-					return err
-				}
-			} else {
-				a.logger.Debug("the agent's proven switch is not readable yet, retrying...", zap.Error(err))
-				if err := next(); err != nil {
-					return err
-				}
-				continue
-			}
-		}
-
 		req, err := newAgentRequest(ctx, "POST", url, nil)
 		if err != nil {
 			return err
@@ -6344,20 +6276,18 @@ func (a *AgentClient) copyPcapStream(resp *http.Response, shownURL, recording, p
 	return copyErr, nil
 }
 
-// GetScopeWindows fetches the per-test scope windows the wrapped runner reported
-// during a `keploy mock record` session (via /agent/scope/*), so the CLI can
-// correlate captured mocks into mappings.yaml. A missing endpoint (older agent)
-// returns nil, degrading to suite-level recording; under the proven switch it
-// is an error. Under the switch the read is the run's last (?final=1), which
-// closes the run: call it only once the test command has exited.
+// GetScopeWindows fetches the per-test scope windows the wrapped runner
+// reported during a `keploy mock record` session (via /agent/scope/*), so the
+// CLI can correlate captured mocks into mappings.yaml. A missing endpoint
+// (older agent) returns nil, degrading to suite-level recording; it is an
+// error. The read is the run's last (?final=1), which closes the run: call it
+// only once the test command has exited.
 func (a *AgentClient) GetScopeWindows(ctx context.Context) ([]models.ScopeWindow, error) {
 	url := fmt.Sprintf("%s/scope/windows", a.conf.AgentURI())
-	if provenswitch.On() {
-		// Every read the CLI makes is the run's last, once its command
-		// exited: the agent fails a test still open. With the switch off
-		// the read is the one keploy made before the switch.
-		url += "?final=1"
-	}
+	// Every read the CLI makes is the run's last, once its command exited: the
+	// agent fails a test still open.
+	url += "?final=1"
+
 	req, err := newAgentRequest(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create scope-windows request: %w", err)
@@ -6371,13 +6301,10 @@ func (a *AgentClient) GetScopeWindows(ctx context.Context) ([]models.ScopeWindow
 		res.Body.Close()
 	}()
 	if res.StatusCode == http.StatusNotFound {
-		// An agent without the scope API. Under the proven switch what each
+		// An agent without the scope API. what each
 		// test did is keploy's verdict, so an agent that cannot say is an
 		// error, never "no tests".
-		if provenswitch.On() {
-			return nil, errors.New("this keploy agent does not report what each test did (its scope windows answered 404); run the agent of this keploy version")
-		}
-		return nil, nil
+		return nil, errors.New("this keploy agent does not report what each test did (its scope windows answered 404); run the agent of this keploy version")
 	}
 	if res.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(res.Body)
@@ -6421,7 +6348,7 @@ func (a *AgentClient) PushSetTable(ctx context.Context, root string, sets map[st
 	return nil
 }
 
-// PushProvenTable hands the agent, under the proven switch, the per-test
+// PushProvenTable hands the agent, the per-test
 // table and each key's pool slice (models.ScopeTableReq.Pool) in one
 // request. Every answer but 200 is an error: a replay judged per test must
 // not run on an agent that serves its tests and pool otherwise.
@@ -6570,7 +6497,7 @@ func (a *AgentClient) PushScopeTable(ctx context.Context, table map[string][]str
 // PushScopeTableWithBackground hands the agent the replay-time per-test
 // name→mock-names table along with pool slices, worker-scope, @startup
 // background mock names, series, once series, and declared-startup-rule flag
-// (proven switch off) so both KEPLOY_PROVEN modes share the exact same
+// so every path shares the same
 // ServeExactBackground engine.
 func (a *AgentClient) PushScopeTableWithBackground(ctx context.Context, table map[string][]string, windows []models.TestWindow, pool, worker map[string][]string, background []string, series map[string][]string, once []string, startupRules bool) (retErr error) {
 	defer func() {
@@ -6711,7 +6638,7 @@ func (a *AgentClient) PushScopeSkips(ctx context.Context, skip map[string]string
 	}
 	var ack models.ScopeGateResp
 	if err := json.Unmarshal(answer, &ack); err != nil || ack.V != models.ScopeProtocolVersion {
-		return fmt.Errorf("the agent did not acknowledge the tests to skip (answer %q): it predates keploy's scope protocol v1, or runs without KEPLOY_PROVEN=1", string(answer))
+		return fmt.Errorf("the agent did not acknowledge the tests to skip (answer %q): it predates keploy's scope protocol v1, or runs", string(answer))
 	}
 	if ack.Skips != len(skip) || ack.Needs != len(needs) {
 		return fmt.Errorf("the agent applies %d of the %d tests to skip, and the needs of %d of the %d tests that need another", ack.Skips, len(skip), ack.Needs, len(needs))
@@ -7477,7 +7404,7 @@ func (a *AgentClient) GetIDPairs(ctx context.Context) (map[string]string, error)
 }
 
 // TestVariables returns the test variables the agent bound in the current test
-// (GET /agent/variables; proven switch).
+// (GET /agent/variables; exact serving).
 func (a *AgentClient) TestVariables(ctx context.Context) ([]models.VariableBinding, error) {
 	if a.conf.AgentURI() == "" {
 		return nil, errors.New("keploy has no agent to read the test's variables from")

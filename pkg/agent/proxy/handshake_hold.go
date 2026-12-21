@@ -15,7 +15,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/synhold"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -231,7 +230,7 @@ func (p *Proxy) decideHandshake(lookup agent.HandshakeDestInfo) synhold.Decide {
 		}
 		if !p.dialsUpstream(rule) {
 			// A replay serves its calls from mocks, so nothing is dialled at
-			// the handshake: except, under the proven switch, a mock.real
+			// the handshake: except, a mock.real
 			// destination known from the address alone, which the app
 			// reaches for real, so its connect must answer as the real one
 			// does.
@@ -435,7 +434,7 @@ func (p *Proxy) ensureHandshakeHold(rule *agent.Session) {
 	// Tried again with the next session, and said at Debug: under the proven
 	// switch only once it was said at Info, so a replay's quiet try does not
 	// silence a later record's.
-	if p.hold.stop == nil && (report || !provenswitch.On()) {
+	if p.hold.stop == nil && (report) {
 		p.hold.reported = true
 	}
 }

@@ -15,7 +15,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 const strictIxHost = "localhost:50002"
@@ -63,7 +62,7 @@ func newOwnGenDb(perTest, session []*models.Mock) *ownGenDb {
 // from base.
 func strictMatchOf(t *testing.T, h *HTTP, r *req, db, base integrations.MockMemDb, urlNoise []string) *models.Mock {
 	t.Helper()
-	ok, stub, _, err := h.matchOf(context.Background(), r, db, base, nil, nil, urlNoise, true, false, false, true, true)
+	ok, stub, _, err := h.matchOf(context.Background(), r, db, base, nil, nil, urlNoise, true)
 	if err != nil {
 		t.Fatalf("match: %v", err)
 	}
@@ -80,7 +79,6 @@ func strictMatchOf(t *testing.T, h *HTTP, r *req, db, base integrations.MockMemD
 // walked every recording of the staged set). The recording a call took is
 // spent, and the next call of its path is a miss.
 func TestAStrictCallUnderAStagingGenerationLooksOnlyAtItsPath(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	for _, size := range []int{100, 2000} {
 		t.Run(strconv.Itoa(size), func(t *testing.T) {
@@ -113,7 +111,6 @@ func TestAStrictCallUnderAStagingGenerationLooksOnlyAtItsPath(t *testing.T) {
 // (integrations.RestagedGeneration) keeps and uses no index, and neither does
 // a call with no base store to keep one for.
 func TestAStrictCallReadsTheIndexOfItsOwnGenerationAndURLNoise(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	h := newHTTP()
 	db := newOwnGenDb(strictItems("a", 10), nil)
@@ -217,7 +214,6 @@ func randomStrictSeeds() int64 {
 // handler's own: verifyOf), compares every indexed call's fits with a
 // read's. The seeds share nothing and run at once.
 func TestAnIndexedStrictMatchIsTheOneAReadGives(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for seed := int64(1); seed <= randomStrictSeeds(); seed++ {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
 			t.Parallel()
@@ -252,7 +248,6 @@ func TestAnIndexedStrictMatchIsTheOneAReadGives(t *testing.T) {
 // panics. The mode is the handler's own (verifyOf), on with the process's
 // off.
 func TestAStrictIndexThatLostAMatchPanicsInVerifyMode(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	h := verifyOf(newHTTP(), false)
 	db := newOwnGenDb(strictItems("mock", 10), nil)
@@ -276,7 +271,6 @@ func TestAStrictIndexThatLostAMatchPanicsInVerifyMode(t *testing.T) {
 // refused) is not chosen again: the call reads the store, which holds it no
 // more, and misses after one refusal.
 func TestARefusedClaimOfAnIndexedStrictRecordingRereadsTheStore(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	h := newHTTP()
 	db := newOwnGenDb(strictItems("mock", 10), nil)
@@ -311,7 +305,6 @@ func (d *spentGenDb) Spent(m *models.Mock) bool { return d.over[m.Name] }
 // A recording a test kept for its repeats and is over with is not served
 // through the index, as a read drops it (integrations.WithoutSpent).
 func TestASpentRecordingIsNotServedThroughTheStrictIndex(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	h := newHTTP()
 	db := &spentGenDb{ownGenDb: newOwnGenDb(strictItems("mock", 10), nil), over: map[string]bool{}}
@@ -330,7 +323,6 @@ func TestASpentRecordingIsNotServedThroughTheStrictIndex(t *testing.T) {
 // keeps no strict index: a read serves each call, and answers it as it
 // answers with no index to try.
 func TestAStoreThatDoesNotTellOwnershipIsNotServedThroughTheStrictIndex(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	indexed, read := newHTTP(), newHTTP()
 	ixDb := newGenDb(strictItems("own", 2), strictItems("shared", 6))
@@ -372,7 +364,6 @@ func (d *genVarDb) OwnedByOpenTest(m *models.Mock) bool { return slices.Contains
 // index), is still answered by the recording that binds its variable, with
 // the verify mode comparing what the variable pass read with a read's.
 func TestAGenerationsRecordingWithVariablesIsServedBeforeItsStrictIndex(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	body := `{"id":"ord-live-9","item":"pen"}`
 	db := &genVarDb{varDb: &varDb{
@@ -384,7 +375,7 @@ func TestAGenerationsRecordingWithVariablesIsServedBeforeItsStrictIndex(t *testi
 		session: []*models.Mock{reusable(at(varMock("plain", "POST", "http://store/orders", body, 200, `{}`, nil), 3))},
 	}, gen: 1}
 	for _, c := range []struct{ method, path, body, want string }{{"GET", "/ping", "", "ping"}, {"POST", "/orders", body, "bind"}} {
-		ok, stub, _, err := h.matchOf(context.Background(), liveReq(c.method, c.path, c.body), db, db, nil, nil, nil, true, false, false, true, true)
+		ok, stub, _, err := h.matchOf(context.Background(), liveReq(c.method, c.path, c.body), db, db, nil, nil, nil, true)
 		if err != nil || !ok || stub.Name != c.want {
 			t.Fatalf("%s %s: served %v (ok %v, err %v); want %s", c.method, c.path, stub, ok, err, c.want)
 		}
@@ -425,7 +416,6 @@ func (d *exactVarDb) BackgroundCursor() (integrations.MockCursor, bool) {
 // mode on and off; the verify mode reads the store on every indexed call, so
 // the reads are counted with it off.
 func TestAnAnsweredWalkOfRecordingsWithVariablesIsAMissThroughTheIndex(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, verify := range []bool{true, false} {
 		t.Run(fmt.Sprintf("verify=%v", verify), func(t *testing.T) {
 			if !verify {
@@ -452,7 +442,7 @@ func answeredWalkThroughTheIndex(t *testing.T, countReads bool) {
 	}
 	call := func() (bool, *models.Mock, *matchDiag) {
 		t.Helper()
-		ok, stub, diag, err := h.matchOf(context.Background(), liveReq("POST", "http://svc/poll", `{"token":"L"}`), db, db, nil, nil, nil, true, false, false, true, true)
+		ok, stub, diag, err := h.matchOf(context.Background(), liveReq("POST", "http://svc/poll", `{"token":"L"}`), db, db, nil, nil, nil, true)
 		if err != nil {
 			t.Fatalf("match: %v", err)
 		}
@@ -551,7 +541,6 @@ func (d *sharedVarDb) GetSessionMocks() ([]*models.Mock, error) {
 // learn step's index never places it: a call that is it exactly finds the
 // group a read gives (the verify mode panics otherwise).
 func TestAnOwnedRecordingWithVariablesIsServedBeforeTheSharedIndex(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	body, recorded := `{"id":"ord-live-9","item":"pen"}`, `{"id":"ord-rec-1","item":"pen"}`
 	newDb := func() *sharedVarDb {
 		return &sharedVarDb{&genVarDb{varDb: &varDb{
@@ -565,7 +554,7 @@ func TestAnOwnedRecordingWithVariablesIsServedBeforeTheSharedIndex(t *testing.T)
 	}
 	h, db := newHTTP(), newDb()
 	for _, c := range []struct{ method, path, body, want string }{{"GET", "/ping", "", "ping"}, {"POST", "/orders", body, "bind"}} {
-		ok, stub, _, err := h.matchOf(context.Background(), liveReq(c.method, c.path, c.body), db, db, nil, nil, nil, true, false, false, true, true)
+		ok, stub, _, err := h.matchOf(context.Background(), liveReq(c.method, c.path, c.body), db, db, nil, nil, nil, true)
 		if err != nil || !ok || stub.Name != c.want {
 			t.Fatalf("%s %s: served %v (ok %v, err %v); want %s", c.method, c.path, stub, ok, err, c.want)
 		}
@@ -609,7 +598,6 @@ func orderBind() *models.Mock {
 // fits compares only its bucket and reads no store, at 100 recordings as at
 // 2000 (its own path in each read through the shared part's index).
 func TestARecordingWithVariablesKeepsTheOtherCallsOnTheStrictIndex(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	for _, size := range []int{100, 2000} {
 		for _, shared := range []bool{false, true} {
@@ -641,14 +629,13 @@ func TestARecordingWithVariablesKeepsTheOtherCallsOnTheStrictIndex(t *testing.T)
 // the index too: the variable pass reads the index's recordings with
 // variables, and the store is not read.
 func TestARecordingWithVariablesIsServedThroughTheIndexWithoutARead(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	h := newHTTP()
 	db := &readCountedVarDb{genVarDb: &genVarDb{varDb: &varDb{perTest: append(strictItems("mock", 50), orderBind())}, gen: 1}}
 	strictMatchOf(t, h, strictCall(0), db, db, nil)
 	strictMatchOf(t, h, strictCall(1), db, db, nil) // the generation's second call builds its index
 	reads := db.reads
-	ok, stub, _, err := h.matchOf(context.Background(), liveReq("POST", "http://"+strictIxHost+"/orders", `{"id":"ord-live-9"}`), db, db, nil, nil, nil, true, false, false, true, true)
+	ok, stub, _, err := h.matchOf(context.Background(), liveReq("POST", "http://"+strictIxHost+"/orders", `{"id":"ord-live-9"}`), db, db, nil, nil, nil, true)
 	if err != nil || !ok || stub.Name != "bind" {
 		t.Fatalf("served %v (ok %v, err %v); want bind", stub, ok, err)
 	}
@@ -665,7 +652,6 @@ func TestARecordingWithVariablesIsServedThroughTheIndexWithoutARead(t *testing.T
 // index differs from a read's, and it panics. The mode is the handler's own
 // (verifyOf), on with the process's off.
 func TestAStrictIndexThatLostAVariableRecordingPanicsInVerifyMode(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	h := verifyOf(newHTTP(), false)
 	db := newOwnGenDb(append(strictItems("mock", 10), orderBind()), nil)
@@ -695,7 +681,6 @@ func (d *spentVarDb) Spent(m *models.Mock) bool { return d.over[m.Name] }
 // not served through the index, as a read drops it (integrations.WithoutSpent):
 // the call it would answer is a miss, and the calls the index serves go on.
 func TestASpentRecordingWithVariablesIsNotServedThroughTheStrictIndex(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	h := newHTTP()
 	db := &spentVarDb{genVarDb: &genVarDb{varDb: &varDb{perTest: append(strictItems("mock", 10), orderBind())}, gen: 1}, over: map[string]bool{}}
@@ -726,7 +711,6 @@ func (d *claimCountedVarDb) DeleteFilteredMock(m models.Mock) bool {
 // through the index, which still lists it while its generation holds: the
 // call it fitted, made again, misses with no claim.
 func TestARecordingWithVariablesTheStoreHandedOutIsNotClaimedAgainThroughTheIndex(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	h := newHTTP()
 	db := &claimCountedVarDb{genVarDb: &genVarDb{varDb: &varDb{perTest: append(strictItems("mock", 10), orderBind())}, gen: 1}}
@@ -786,7 +770,6 @@ func calledFrom(fn string) bool {
 // variables' scope is read before the index, so the bind is stale and the
 // call reads the store again, which holds the next test's pool (none here).
 func TestACallThroughTheIndexOfThePreviousPoolBindsNothingInTheNextTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &beginDb{genVarDb: &genVarDb{varDb: &varDb{perTest: append(strictItems("mock", 10), orderBind())}, gen: 1}}
 	strictMatchOf(t, h, strictCall(0), db, db, nil)
@@ -834,7 +817,6 @@ func (d *racedSharedDb) OwnedRecordings() (uint64, []*models.Mock, bool) {
 // recordings it would be the shared one, and through the index of the old
 // staging the replaced one.
 func TestACallWhoseOwnedReadMeetsACloseOrAStagingReadsTheStore(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	body := `{"item":"pen"}`
 	for _, c := range []struct {
@@ -855,7 +837,7 @@ func TestACallWhoseOwnedReadMeetsACloseOrAStagingReadsTheStore(t *testing.T) {
 			}, gen: 1}}}
 			c.race(db)
 			h := newHTTP()
-			ok, stub, _, err := h.matchOf(context.Background(), liveReq("POST", "/orders", body), db, db, nil, nil, nil, true, false, false, true, true)
+			ok, stub, _, err := h.matchOf(context.Background(), liveReq("POST", "/orders", body), db, db, nil, nil, nil, true)
 			if err != nil || !ok || stub.Name != c.want {
 				t.Fatalf("served %v (ok %v, err %v); want %s", stub, ok, err, c.want)
 			}
@@ -900,7 +882,6 @@ func (d *sharedOwnDb) GetSessionMocks() ([]*models.Mock, error) {
 // recordings costs a call two strict comparisons and two learn placements,
 // not one of each per recording it owns.
 func TestACallThroughTheSharedIndexComparesOnlyTheOwnRecordingsOfItsPath(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	db := &sharedOwnDb{ownGenDb: newOwnGenDb(strictItems("own", 300), nil)}
 	h := newHTTP()
@@ -1208,7 +1189,6 @@ func aTwin(t *testing.T) func(served *models.Mock, took string) {
 // from neither, so a consume that lands between its reads is no difference
 // of the index, and no panic; the call is answered with the other twin.
 func TestAConsumeLandingInAStrictCallsVerifyIsNoDifference(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	sweepLandings(t, newStrictLandingDb, strictLanding(t), consumeLanding, false, 56, otherTwin(t))
 }
@@ -1217,7 +1197,6 @@ func TestAConsumeLandingInAStrictCallsVerifyIsNoDifference(t *testing.T) {
 // recording that binds a variable, landing between any two of a call's
 // reads of what is spent, is no difference of the index.
 func TestAConsumeLandingInAVariableCallsVerifyIsNoDifference(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	sweepLandings(t, newVarLandingDb, varLanding(t), consumeLanding, false, 36, otherTwin(t))
 }
@@ -1229,14 +1208,12 @@ func TestAConsumeLandingInAVariableCallsVerifyIsNoDifference(t *testing.T) {
 // Which twin the call is answered with is not this row's: it asserts only
 // that the call is answered with one.
 func TestASpendLandingInAStrictCallsVerifyIsNoDifference(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	sweepLandings(t, newStrictLandingDb, strictLanding(t), spendLanding, false, 56, aTwin(t))
 }
 
 // So too of the variable pass's verify under an ended test's Spend.
 func TestASpendLandingInAVariableCallsVerifyIsNoDifference(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	sweepLandings(t, newVarLandingDb, varLanding(t), spendLanding, false, 36, aTwin(t))
 }
@@ -1293,7 +1270,6 @@ func (d *lockedGenDb) MockSpent(name string) bool {
 // row is also the verify path's race check. Each run has a handler and a
 // store of its own, so the runs go in shards at once (inShards).
 func TestTwoIdenticalCallsAtOnceAreAnsweredInVerifyMode(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	integrations.ExactViewVerify.Store(true)
 	runs := 2000
@@ -1317,7 +1293,7 @@ func TestTwoIdenticalCallsAtOnceAreAnsweredInVerifyMode(t *testing.T) {
 					}
 				}()
 				<-start
-				ok, stub, _, err := h.matchOf(context.Background(), strictCall(77), db, db, nil, nil, nil, true, false, false, true, true)
+				ok, stub, _, err := h.matchOf(context.Background(), strictCall(77), db, db, nil, nil, nil, true)
 				if err != nil {
 					failed[i] = err
 				} else if ok {

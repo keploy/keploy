@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"go.keploy.io/server/v3/pkg"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
@@ -298,7 +297,7 @@ func TestUpdateMockParamsLoadsCarryOverAhead(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := carryNamesOf(mm)
-			if pkg.IsStrictMockWindow(strict) {
+			if strict {
 				if len(got) != 1 || got[0] != "s-ahead" {
 					t.Fatalf("W1 carry-over = %v, want [s-ahead]: loaded 1 s past W1's release span, "+
 						"nothing that is not a registered SEND, nothing released later", got)
@@ -389,15 +388,6 @@ func TestUpdateMockParamsServesAnUnstatedCarryOverFromTheCarryTier(t *testing.T)
 		case i == 6 && !carried:
 			t.Errorf("test-7: the carry-over tier does not hold the SEND")
 		}
-	}
-
-	sched := models.NewWindowSchedule(ws)
-	sw := pkg.ServeWindow{Start: ws[6].Start, End: ws[6].End, FirstStart: ws[0].Start, StrictWindow: true, Recorded: sched, Lookahead: true}
-	if from, ok := sched.GapBefore(sw.Start); ok {
-		sw.InFlightFrom = from
-	}
-	if got := pkg.ServeInWindow(send, false, sw); got != pkg.ServedReleased {
-		t.Errorf("pkg.ServeInWindow on the unanswered test-7's window: %d, want %d (released there)", got, pkg.ServedReleased)
 	}
 }
 
@@ -558,14 +548,14 @@ func TestStagingLoadsTheCarryOverMocksTheStartupReaches(t *testing.T) {
 			}
 			sort.Strings(names)
 			want := []string{"s-boot", "s-crossed"}
-			if !pkg.IsStrictMockWindow(strict) {
+			if !strict {
 				// Lax mode stages the whole recording, as it always did.
 				want = []string{"flow-crossed", "s-boot", "s-crossed", "s-edge", "s-later"}
 			}
 			if !reflect.DeepEqual(names, want) {
 				t.Fatalf("the staging filed %v as startup traffic; want %v", names, want)
 			}
-			if !pkg.IsStrictMockWindow(strict) {
+			if !strict {
 				return
 			}
 			// The first test refiles them: s-crossed is outside test-1's
@@ -920,4 +910,9 @@ func TestMocksForParamsGivesAnUnstatedEdgeMockToOneWindowsPerTestMocks(t *testin
 		}
 		noPerTest(c.w.TestCase+": the mock manager's session pool", pool)
 	}
+}
+
+func (a *Agent) mocksForParams(ctx context.Context, params models.MockFilterParams, alsoLoad ...string) ([]*models.Mock, []*models.Mock, error) {
+	filtered, unfiltered, _, err := a.mocksForParamsWithRetain(ctx, params, false, false, false, alsoLoad...)
+	return filtered, unfiltered, err
 }

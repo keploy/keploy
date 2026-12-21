@@ -12,7 +12,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // movedGateDb is gateDb, holding each call to itself, whose call's view
@@ -66,7 +65,6 @@ func (d *movedPairingDb) CallViewMoved() bool               { return d.moved }
 func TestAnHTTPCallWhoseViewMovedIsToldNoVerdictOfTheAnsweredList(t *testing.T) {
 	const addr, host = "127.0.0.1:8099", "localhost:8099"
 	const path = "/sap/A_BusinessPartner/$count?$filter=x"
-	t.Setenv(provenswitch.Env, "1")
 	rec := time.Date(2026, 10, 24, 9, 0, 0, 0, time.UTC)
 	earlier := earlierDb{mockMemDb: &mockMemDb{}, answered: []integrations.AnsweredCall{{
 		Mock: sapCount("mock-7", host, rec), AnsweredAt: time.Now().Add(-time.Hour),
@@ -196,7 +194,6 @@ func (h *newHeld) CallViewMoved() bool { return h.moved }
 func TestAFullRoundCallWhoseViewMovedAtItsPairingMissesPlainly(t *testing.T) {
 	const addr, host = "127.0.0.1:8099", "localhost:8099"
 	const path = "/sap/A_BusinessPartner/$count?$filter=x"
-	t.Setenv(provenswitch.Env, "1")
 	alone := earlierDb{mockMemDb: &mockMemDb{}}
 	own := onHost("mock-own", path, host)
 	for _, tc := range []struct {
@@ -276,7 +273,6 @@ func (h *viewHeld) CallViewMoved() bool { return h.view != h.in }
 func TestAFullRoundCallIsHeldToTheViewItsLearnStepRead(t *testing.T) {
 	const addr, host = "127.0.0.1:8099", "localhost:8099"
 	const path = "/sap/A_BusinessPartner/$count?$filter=x"
-	t.Setenv(provenswitch.Env, "1")
 	alone := earlierDb{mockMemDb: &mockMemDb{}}
 	own := onHost("mock-own", path, host)
 	for _, install := range []string{"never", "at the hold", "inside the list's read"} {
@@ -304,16 +300,14 @@ func TestAMissNoStagingMovedUnderSaysNoSetWasStagedAgain(t *testing.T) {
 	own := onHost("mock-own", path, host)
 	for _, tc := range []struct {
 		name   string
-		proven string
 		opts   models.OutgoingOptions
 		sticky bool
 	}{
-		{name: "exact serving off", proven: "0"},
-		{name: "record's full round, moved", proven: "1", opts: models.OutgoingOptions{Learn: true}, sticky: true},
-		{name: "record's full round, not moved", proven: "1", opts: models.OutgoingOptions{Learn: true}},
+		{name: "no learn"},
+		{name: "record's full round, moved", opts: models.OutgoingOptions{Learn: true}, sticky: true},
+		{name: "record's full round, not moved", opts: models.OutgoingOptions{Learn: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
 			d := &newHoldDb{roundGateDb: roundGateDb{gateDb{earlierDb: alone, consumed: []*models.Mock{own}}}, sticky: tc.sticky}
 			r := missReport(t, d, addr, host, path, tc.opts)
 			if strings.Contains(r.NextSteps, restagedNote) {

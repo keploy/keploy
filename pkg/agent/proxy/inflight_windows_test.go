@@ -20,7 +20,7 @@ import (
 // application completed sends of done bytes.
 func winTracked(t *testing.T, done uint64) (p *Proxy, app, side *net.TCPConn, reader *trackedConn) {
 	t.Helper()
-	p = &Proxy{logger: zap.NewNop(), settleReads: true}
+	p = &Proxy{logger: zap.NewNop()}
 	f := &fakeSends{}
 	f.set(appSends{done: done, started: done}, nil)
 	p.listenerCounter = f

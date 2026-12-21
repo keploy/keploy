@@ -237,7 +237,7 @@ record() {
   shift 2
   [ $# -gt 0 ] || set -- /both /dep
   app_env
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${APP_ENV[@]}" KEPLOY_PROVEN="$proven" "$RECORD_BIN" record -c "python3 app.py" --disable-tele > "$log" 2>&1 &
+  sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${APP_ENV[@]}" "$RECORD_BIN" record -c "python3 app.py" --disable-tele > "$log" 2>&1 &
   kpid=$!
   if ! app_up "$kpid"; then
     echo "FAIL: keploy record ended before the app answered ($log)"
@@ -264,7 +264,7 @@ replay() {
   local log="$1"
   shift
   app_env
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${APP_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" test -c "python3 app.py" --disable-tele "$@" > "$log" 2>&1
+  sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${APP_ENV[@]}" "$RECORD_BIN" test -c "python3 app.py" --disable-tele "$@" > "$log" 2>&1
   local rc=$?
   verify_ran 1 "$log" || FAIL=1
   return "$rc"
@@ -352,7 +352,7 @@ python3 app.py > app.log 2>&1 &
 SERVER[app]=$!
 app_up "${SERVER[app]}" || { echo "FAIL: the app did not come up"; FAIL=1; }
 app_env
-if ! sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${APP_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" test --base-path "http://127.0.0.1:${APP_PORT}" --disable-tele > test-base.log 2>&1; then
+if ! sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${APP_ENV[@]}" "$RECORD_BIN" test --base-path "http://127.0.0.1:${APP_PORT}" --disable-tele > test-base.log 2>&1; then
   echo "FAIL: keploy test --base-path with mock.real did not pass"
   tail -40 test-base.log
   FAIL=1
@@ -370,19 +370,12 @@ report=$(ls -t keploy/reports/*/test-set-0-report.yaml 2>/dev/null | head -1)
 grep -q "was never reached" "$report" ||
   { echo "FAIL: the report does not say the REAL destination was never reached"; grep -n "failure_reason" "$report"; FAIL=1; }
 
-echo "== 4. without the switch the list is not read =="
+echo "== 4. two test sets over one pooled connection to REAL (--keep-app-alive) =="
 REAL_PORT_PICK=$(free_port "$APP_PORT") || exit 1
 DEP_PORT_PICK=$(free_port "$APP_PORT" "$REAL_PORT_PICK") || exit 1
 start real "$REAL_PORT_PICK"; REAL_PORT=$PORT
 start dep "$DEP_PORT_PICK"; DEP_PORT=$PORT
 export REAL_PORT DEP_PORT
-printf 'mock:\n  real:\n    - localhost:%s\n' "$REAL_PORT" > keploy.yml
-sudo rm -rf keploy
-record rec-off.log ""
-mock_paths > mocks-off.txt; cat mocks-off.txt
-expect mocks-off.txt "without the switch a call was not recorded" "/d" "/d" "/r"
-
-echo "== 5. two test sets over one pooled connection to REAL (--keep-app-alive) =="
 printf 'mock:\n  real:\n    - localhost:%s\n' "$REAL_PORT" > keploy.yml
 sudo rm -rf keploy
 record rec-p0.log 1 /pooled

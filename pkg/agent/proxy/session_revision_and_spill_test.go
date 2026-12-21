@@ -9,7 +9,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -134,15 +133,8 @@ func TestSpilledCuratedBackgroundSessionMockServedUnderWorkerScope(t *testing.T)
 	mongoSection := fmt.Sprintf(`{"cursor":{"firstBatch":[{"_id":"cfg-1","blob":"%s"}]},"ok":1}`, mongoPad)
 	httpBody := `{"flags":"` + strings.Repeat("h", 128<<10) + `"}`
 
-	for _, tc := range []struct {
-		name   string
-		proven string
-	}{
-		{name: "default", proven: ""},
-		{name: "proven", proven: "1"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+	{
+		t.Run("exact", func(t *testing.T) {
 
 			curatedMongo := &models.Mock{
 				Version: models.GetVersion(),

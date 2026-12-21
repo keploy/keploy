@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // ciWord is the repository's word of ciKeyPut's request, recorded or as F
@@ -137,7 +136,6 @@ func TestLearnMatchKeysPutUnderTheSuitesRulesAlone(t *testing.T) {
 // the test's own call is named as the test's. Under the proven switch, where
 // the run's places carry their variables.
 func TestLearnPlanNamesWhoseCallSentAValueTheCallDoesNotHold(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	tr := learn.NewTracker()
 	tr.Begin()
 	test := tr.Epoch()

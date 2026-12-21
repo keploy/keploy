@@ -21,7 +21,7 @@
 // capture_incomplete, never guessed. Every other connection is a dependency,
 // recorded and mocked as before.
 //
-// Everything here runs only under the proven switch: without it the agent
+// Everything here runs : without it the agent
 // never receives a list.
 package realdeps
 

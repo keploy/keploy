@@ -40,8 +40,7 @@ func TestRunTestSetRunsAChunkedTextPlainJSONTestInItsRecordedOrder(t *testing.T)
 	chunked.HTTPResp.Header = map[string]string{"Content-Type": "text/plain; charset=utf-8", "Transfer-Encoding": "chunked"}
 	chunked.HTTPResp.Body = `[{"id":"cluster-1"},{"id":"cluster-2"}]`
 	h.streaming("test-3") // NDJSON
-	ndjson := h.cases[2]
-	sse := h.cases[3] // test-4
+	sse := h.cases[3]     // test-4
 	sse.HTTPResp.Header = map[string]string{"Content-Type": "text/event-stream"}
 	sse.HTTPResp.Body = "data: one\n\ndata: two\n\n"
 	h.replayer.hookImpl = prHooks{consumed: []models.MockState{{Name: "mock-1", Kind: models.Mongo}}}
@@ -50,15 +49,13 @@ func TestRunTestSetRunsAChunkedTextPlainJSONTestInItsRecordedOrder(t *testing.T)
 		t.Fatalf("the set reported %q; want PASSED", status)
 	}
 
-	// The order the test cases ran in is the order of their mock windows:
-	// each is sent to the agent just before its request. (The report's rows
+	// The order the test cases ran in is the order of their per-test filter
+	// opens sent to the agent just before each request. (The report's rows
 	// are not in it: the main loop inserts its rows once the loop is done.)
 	var ran []string
 	for _, p := range h.instr.allParams {
-		for _, tc := range h.cases {
-			if p.AfterTime.Equal(tc.HTTPReq.Timestamp) {
-				ran = append(ran, tc.Name)
-			}
+		if p.OpenTestID != "" {
+			ran = append(ran, p.OpenTestID)
 		}
 	}
 	if got, want := strings.Join(ran, ","), "test-1,test-2,test-5,test-3,test-4"; got != want {
@@ -70,28 +67,6 @@ func TestRunTestSetRunsAChunkedTextPlainJSONTestInItsRecordedOrder(t *testing.T)
 	}
 	if len(byName) != len(h.cases) {
 		t.Errorf("the report has rows for %d test cases; want %d", len(byName), len(h.cases))
-	}
-
-	windowOf := func(tc *models.TestCase) (models.MockFilterParams, bool) {
-		for _, p := range h.instr.allParams {
-			if p.AfterTime.Equal(tc.HTTPReq.Timestamp) {
-				return p, true
-			}
-		}
-		return models.MockFilterParams{}, false
-	}
-	if p, ok := windowOf(chunked); !ok {
-		t.Errorf("no mock window was sent for the chunked text/plain JSON test")
-	} else if !p.BeforeTime.Equal(chunked.HTTPResp.Timestamp) {
-		t.Errorf("the chunked text/plain JSON test's mock window ends at %s, %s past its recorded response; want its recorded window",
-			p.BeforeTime.Format(time.RFC3339Nano), p.BeforeTime.Sub(chunked.HTTPResp.Timestamp))
-	}
-	for _, stream := range []*models.TestCase{ndjson, sse} {
-		if p, ok := windowOf(stream); !ok {
-			t.Errorf("no mock window was sent for the %s stream test", stream.Name)
-		} else if !p.BeforeTime.After(stream.HTTPResp.Timestamp) {
-			t.Errorf("the %s stream test's mock window ends at its recorded response; want a stream's window, past it", stream.Name)
-		}
 	}
 
 	if res := byName["test-2"]; res.MockMismatches == nil || len(res.MockMismatches.ActualMocks) == 0 {

@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -20,7 +19,6 @@ import (
 // the set, and a MockIndex that counts its Keys calls.
 func keyedSet(t *testing.T, n int) (*MockManager, []*models.Mock, *integrations.MockIndex, *int) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	mocks := make([]*models.Mock, n)
 	for i := range mocks {

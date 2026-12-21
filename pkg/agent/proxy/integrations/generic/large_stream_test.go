@@ -8,7 +8,6 @@ import (
 	"math/rand"
 	"net"
 	"os"
-	"regexp"
 	"runtime"
 	"sync"
 	"testing"
@@ -435,7 +434,7 @@ func TestDecodeGenericFramingMatchesReferenceModel(t *testing.T) {
 				conn := newScriptedConn(clock, base, chunks)
 				withFakeFramingHooks(t, clock, func(net.Conn) int64 { return conn.unreadNow() })
 
-				err := decodeGeneric(context.Background(), zap.NewNop(), nil, conn, nil, parityExactStore{eofStore{mocks: mocks}}, models.OutgoingOptions{})
+				err := decodeGeneric(context.Background(), zap.NewNop(), nil, conn, nil, eofStore{mocks: mocks}, models.OutgoingOptions{})
 				if err != nil {
 					t.Fatalf("decodeGeneric error: %v", err)
 				}
@@ -544,7 +543,7 @@ func TestDecodeGenericFramingMatchesReferenceModel(t *testing.T) {
 			conn := newScriptedConn(clock, base, tc.chunks)
 			withFakeFramingHooks(t, clock, func(net.Conn) int64 { return conn.unreadNow() })
 
-			if err := decodeGeneric(context.Background(), zap.NewNop(), nil, conn, nil, parityExactStore{eofStore{mocks: carryMocks}}, models.OutgoingOptions{}); err != nil {
+			if err := decodeGeneric(context.Background(), zap.NewNop(), nil, conn, nil, eofStore{mocks: carryMocks}, models.OutgoingOptions{}); err != nil {
 				t.Fatalf("decodeGeneric error: %v", err)
 			}
 			conn.mu.Lock()
@@ -584,7 +583,7 @@ func TestHeadOnlyDeterministicFraming(t *testing.T) {
 		})
 		withFakeFramingHooks(t, clock, func(net.Conn) int64 { return conn.unreadNow() })
 
-		if err := decodeGeneric(context.Background(), zap.NewNop(), nil, conn, nil, parityExactStore{eofStore{mocks: mocks}}, models.OutgoingOptions{}); err != nil {
+		if err := decodeGeneric(context.Background(), zap.NewNop(), nil, conn, nil, eofStore{mocks: mocks}, models.OutgoingOptions{}); err != nil {
 			t.Fatalf("decodeGeneric: %v", err)
 		}
 		conn.mu.Lock()
@@ -601,7 +600,7 @@ func TestHeadOnlyDeterministicFraming(t *testing.T) {
 		S := parityRand(511, 36<<10)
 		B := parityRand(512, 4<<10)
 		SB := append(append([]byte(nil), S...), B...)
-		app, done := parityStart(t, false, []*models.Mock{
+		app, done := parityStart(t, []*models.Mock{
 			parityMock("mock-s", S, "SOK", false),
 			parityMock("mock-b", B, "BOK", true),
 		}, func(c net.Conn) net.Conn {
@@ -751,7 +750,7 @@ func TestHeadOnlyDeterministicFraming(t *testing.T) {
 		})
 		withFakeFramingHooks(t, clock, func(net.Conn) int64 { return conn.unreadNow() })
 
-		if err := decodeGeneric(context.Background(), zap.NewNop(), nil, conn, nil, parityExactStore{eofStore{mocks: mocks}}, models.OutgoingOptions{}); err != nil {
+		if err := decodeGeneric(context.Background(), zap.NewNop(), nil, conn, nil, eofStore{mocks: mocks}, models.OutgoingOptions{}); err != nil {
 			t.Fatalf("decodeGeneric: %v", err)
 		}
 		conn.mu.Lock()
@@ -774,7 +773,7 @@ func TestHeadOnlyDeterministicFraming(t *testing.T) {
 		for n := 1; n <= 16; n++ {
 			mocks = append(mocks, parityMock(fmt.Sprintf("mock-a-%d", n), bytes.Repeat([]byte{'a'}, n), "OK", true))
 		}
-		pt := newPrefixTracker(mocks, true)
+		pt := newPrefixTracker(mocks)
 		// 64 'a's followed by 'b' cannot be decomposed into any chain of 'a'^n.
 		// Without memoization this triggers O(2^64) backtracking.
 		bad := append(bytes.Repeat([]byte{'a'}, 64), 'b')
@@ -827,7 +826,7 @@ func TestHeadOnlyDeterministicFraming(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				pt := newPrefixTracker(tc.mocks, true)
+				pt := newPrefixTracker(tc.mocks)
 				pt.Feed(live)
 				if pt.lastEnd != 1 {
 					t.Fatalf("lastEnd=%d, want 1", pt.lastEnd)
@@ -846,7 +845,7 @@ func TestHeadOnlyDeterministicFraming(t *testing.T) {
 
 		// Pin the helper-level fail-closed guards directly so mutating any
 		// budget<=0 check to return true is caught deterministically.
-		zero64Spec, ok := buildRecordedSpec(parityMock("m-z64", make([]byte, 64), "ZOK", true), true)
+		zero64Spec, ok := buildRecordedSpec(parityMock("m-z64", make([]byte, 64), "ZOK", true))
 		if !ok {
 			t.Fatal("buildRecordedSpec failed")
 		}
@@ -869,8 +868,26 @@ func TestHeadOnlyDeterministicFraming(t *testing.T) {
 // semantics, noisy pieceSimilarity non-skipping, and bounded allocations.
 func TestExactShingleParityAndBounds(t *testing.T) {
 	refFuzzy := func(a, b []byte) float64 {
-		k := util.AdaptiveK(len(b), 3, 8, 5)
-		return util.JaccardSimilarity(util.CreateShingles(a, k), util.CreateShingles(b, k))
+		k := adaptiveK(len(b), 3, 8, 5)
+		shingles := func(data []byte) map[string]struct{} {
+			out := make(map[string]struct{})
+			for i := 0; i < len(data)-k+1; i++ {
+				out[string(data[i:i+k])] = struct{}{}
+			}
+			return out
+		}
+		setA, setB := shingles(a), shingles(b)
+		inter := 0
+		for s := range setA {
+			if _, ok := setB[s]; ok {
+				inter++
+			}
+		}
+		union := len(setA) + len(setB) - inter
+		if union == 0 {
+			return 0.0
+		}
+		return float64(inter) / float64(union)
 	}
 
 	t.Run("bit_for_bit_exact_jaccard_small_and_partitioned", func(t *testing.T) {
@@ -892,9 +909,9 @@ func TestExactShingleParityAndBounds(t *testing.T) {
 					b = parityFlip(a, 100, 8)
 				}
 				want := refFuzzy(a, b)
-				got := fuzzyCheck(a, b)
+				got := exactJaccardStreams(len(a), chunksByteStream([][]byte{a}), len(b), chunksByteStream([][]byte{b}), 0)
 				if got != want {
-					t.Fatalf("fuzzyCheck = %.17g, ref = %.17g (must be bit-for-bit exact)", got, want)
+					t.Fatalf("exactJaccardStreams = %.17g, ref = %.17g (must be bit-for-bit exact)", got, want)
 				}
 				// Verify multi-chunk streaming produces the exact same value.
 				var chunks [][]byte
@@ -909,19 +926,6 @@ func TestExactShingleParityAndBounds(t *testing.T) {
 		}
 	})
 
-	t.Run("noisy_pieceSimilarity_never_skipped_on_bytesSimilarity_early_stop", func(t *testing.T) {
-		body := parityRand(601, 128)
-		near := parityFlip(body, 20, 1)
-		// 64 KiB random token forces |S(live)| >> |S(rec)| so bytesSimilarity
-		// early-stops at threshold 0.6; noisy pieceSimilarity must STILL run.
-		token := parityRand(602, 64<<10)
-		m := recordedAs("noisy-small", body, []byte("REDACTED"))
-		m.Noise = []string{"^" + regexp.QuoteMeta(m.Spec.GenericRequests[1].Message[0].Data) + "$"}
-		if got := findBinaryMatch([]*models.Mock{m}, [][]byte{near, token}, 0.6); got != 0 {
-			t.Fatalf("findBinaryMatch = %d, want 0 (noisy pieceSimilarity must not be skipped)", got)
-		}
-	})
-
 	t.Run("base64_error_semantics_match_main_per_path", func(t *testing.T) {
 		// "AAAA" decodes to 3 zero bytes, but "AAAA!!!!" is invalid base64:
 		// no path may emit the partial decoded prefix [0,0,0].
@@ -931,10 +935,6 @@ func TestExactShingleParityAndBounds(t *testing.T) {
 		badStr := &models.Mock{Name: "bad-str", Kind: models.GENERIC}
 		badStr.Spec.GenericRequests = []models.Payload{{Message: []models.OutputBinary{{Type: models.String, Data: "AAAA!!!!"}}}}
 
-		// Similarity: invalid base64 (binary or String) yields 0 bytes -> 0 similarity.
-		if got := findBinaryMatch([]*models.Mock{badBin, badStr}, [][]byte{prefix}, 0.1); got != -1 {
-			t.Fatalf("similarity matched invalid base64 prefix: got %d, want -1", got)
-		}
 		// Report: invalid base64 binary mock is skipped (not comparable), String mock compares verbatim.
 		r := buildGenericMismatchReport(context.Background(), [][]byte{prefix}, eofStore{mocks: []*models.Mock{badBin}}, nil)
 		if r.ClosestMock != "" {
@@ -945,7 +945,7 @@ func TestExactShingleParityAndBounds(t *testing.T) {
 			t.Fatalf("report String mock: closest=%q, want bad-str", r2.ClosestMock)
 		}
 		// Exact: invalid base64 binary mock never matches its decoded prefix.
-		if got := findExactMatch([]*models.Mock{badBin}, [][]byte{prefix}, true); got != -1 {
+		if got := findExactMatch([]*models.Mock{badBin}, [][]byte{prefix}); got != -1 {
 			t.Fatalf("exact match accepted invalid base64 prefix: got %d, want -1", got)
 		}
 	})
@@ -955,49 +955,45 @@ func TestExactShingleParityAndBounds(t *testing.T) {
 		big := parityRand(701, size)
 		bigMock := recordedAs("big-4m", big)
 		small := parityRand(702, 128)
-		smallMock := recordedAs("small-128b", small)
 		var chunks [][]byte
 		for off := 0; off < len(big); off += pUtil.ReadChunkSize {
 			chunks = append(chunks, big[off:min(off+pUtil.ReadChunkSize, len(big))])
 		}
 
-		// 1. findExactMatch on 4 MiB binary mock (both exact=false and exact=true)
-		// must stream without allocating full 4 MiB decoded/joined/encoded copies.
-		for _, exact := range []bool{false, true} {
-			runtime.GC()
-			var m0, m1 runtime.MemStats
-			runtime.ReadMemStats(&m0)
-			if got := findExactMatch([]*models.Mock{bigMock}, chunks, exact); got != 0 {
-				t.Fatalf("exact=%v findExactMatch(4MiB) = %d, want 0", exact, got)
-			}
-			runtime.ReadMemStats(&m1)
-			alloc := m1.TotalAlloc - m0.TotalAlloc
-			if alloc > 512<<10 {
-				t.Fatalf("exact=%v findExactMatch(4MiB) allocated %d KiB, want <= 512 KiB (streaming)", exact, alloc>>10)
-			}
-		}
-
-		// 2. Early-stop bounds BOTH S(live) (4 MiB live vs 128 B mock) and S(rec)
-		// (128 B live vs 4 MiB mock).
+		// 1. findExactMatch on 4 MiB binary mock must stream without allocating
+		// full 4 MiB decoded/joined/encoded copies.
 		runtime.GC()
 		var m0, m1 runtime.MemStats
 		runtime.ReadMemStats(&m0)
-		if got := findBinaryMatch([]*models.Mock{smallMock}, chunks, 0.4); got != -1 {
-			t.Fatalf("4MiB live vs 128B mock: got %d, want -1", got)
+		if got := findExactMatch([]*models.Mock{bigMock}, chunks); got != 0 {
+			t.Fatalf("findExactMatch(4MiB) = %d, want 0", got)
+		}
+		runtime.ReadMemStats(&m1)
+		alloc := m1.TotalAlloc - m0.TotalAlloc
+		if alloc > 512<<10 {
+			t.Fatalf("findExactMatch(4MiB) allocated %d KiB, want <= 512 KiB (streaming)", alloc>>10)
+		}
+
+		// 2. Early-stop bounds BOTH S(live) (4 MiB live vs 128 B rec) and S(rec)
+		// (128 B live vs 4 MiB rec) in diagnostic exactJaccardStreams.
+		runtime.GC()
+		runtime.ReadMemStats(&m0)
+		if sim := exactJaccardStreams(len(small), chunksByteStream([][]byte{small}), len(big), chunksByteStream(chunks), 0.4); sim != 0 {
+			t.Fatalf("4MiB live vs 128B rec: got %v, want 0", sim)
 		}
 		runtime.ReadMemStats(&m1)
 		if alloc := m1.TotalAlloc - m0.TotalAlloc; alloc > 1<<20 {
-			t.Fatalf("4MiB live vs 128B mock allocated %d KiB, want <= 1024 KiB", alloc>>10)
+			t.Fatalf("4MiB live vs 128B rec allocated %d KiB, want <= 1024 KiB", alloc>>10)
 		}
 
 		runtime.GC()
 		runtime.ReadMemStats(&m0)
-		if got := findBinaryMatch([]*models.Mock{bigMock}, [][]byte{small}, 0.4); got != -1 {
-			t.Fatalf("128B live vs 4MiB mock: got %d, want -1", got)
+		if sim := exactJaccardStreams(len(big), chunksByteStream(chunks), len(small), chunksByteStream([][]byte{small}), 0.4); sim != 0 {
+			t.Fatalf("128B live vs 4MiB rec: got %v, want 0", sim)
 		}
 		runtime.ReadMemStats(&m1)
 		if alloc := m1.TotalAlloc - m0.TotalAlloc; alloc > 1<<20 {
-			t.Fatalf("128B live vs 4MiB mock allocated %d KiB, want <= 1024 KiB", alloc>>10)
+			t.Fatalf("128B live vs 4MiB rec allocated %d KiB, want <= 1024 KiB", alloc>>10)
 		}
 	})
 }

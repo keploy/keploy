@@ -14,7 +14,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -28,7 +27,6 @@ import (
 // onto mock-3 is said once, where its owner reads it, never dropped and never
 // with the set's.
 func TestTheReceiptListsWhatWasLearnedOntoATestsRecordingOnlyAnotherTestConsumedOnItsOwnersLine(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
 	serve := func(name string, lt models.Lifetime) {

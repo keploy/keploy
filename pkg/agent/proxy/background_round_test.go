@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 	"go.uber.org/zap"
 )
@@ -304,7 +303,6 @@ func TestACallOfTheEndingSetDecidedAsTheSetSwitchesReadsItsOwnSet(t *testing.T) 
 // nothing reads none (its background miss counts); and while the running
 // scope names no test, nothing tells it is not the call's, so it is read.
 func TestACallReadsTheBindingsOfTheTestItWasMarkedIn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	own1 := varMockOf("own-1", "/apps", "app-1", true, models.LifetimePerTest)
 	own2 := varMockOf("own-2", "/apps", "app-2", true, models.LifetimePerTest)
 	mm := NewMockManager(nil, nil, zap.NewNop())
@@ -399,7 +397,6 @@ func boundOwnNames(bv integrations.BoundValues) string {
 // test-1's bindings as its own, never test-2's; a pool-view call after
 // test-2 reads test-2's, and one before the set's first test reads none.
 func TestAPoolViewCallDecidedAfterTheNextTestBeganReadsTheEndedTestsScope(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	own1 := varMockOf("own-1", "/apps", "app-1", true, models.LifetimePerTest)
 	own2 := varMockOf("own-2", "/apps", "app-2", true, models.LifetimePerTest)
 	mm := NewMockManager(nil, nil, zap.NewNop())
@@ -476,7 +473,6 @@ func TestAPoolViewCallDecidedAfterTheNextTestBeganReadsTheEndedTestsScope(t *tes
 // another test began, reads that run's bindings as its own, never the
 // other run's nor both (two live values of one name read as no binding).
 func TestARetriedTestsCallReadsTheRunItWasMarkedIn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	own1 := varMockOf("own-1", "/apps", "app-1", true, models.LifetimePerTest)
 	own2 := varMockOf("own-2", "/apps", "app-2", true, models.LifetimePerTest)
 	mm := NewMockManager(nil, nil, zap.NewNop())

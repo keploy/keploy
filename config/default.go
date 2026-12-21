@@ -46,7 +46,6 @@ test:
   healthUrl: ""
   healthPath: ""
   healthScheme: ""
-  healthPollTimeout: 3m
   disableAppReadyProbe: false
   host: "localhost"
   port: 0
@@ -62,37 +61,19 @@ test:
   apiTimeout: 5
   skipCoverage: false
   coverageReportPath: ""
-  ignoreOrdering: true
+  ignoreOrdering: false
   mongoPassword: ""
   language: ""
-  removeUnusedMocks: false
-  fallBackOnMiss: false
   jacocoAgentPath: ""
   basePath: ""
   mocking: true
   disableLineCoverage: false
   updateTemplate: false
-  mustPass: false
-  maxFailAttempts: 5
-  maxFlakyChecks: 1
   protoFile: ""
   protoDir: ""
   protoInclude: []
-  compareAll: false
   updateTestMapping: false
   disableAutoHeaderNoise: false
-  # strictMockWindow enforces cross-test bleed prevention. Per-test
-  # (LifetimePerTest) mocks whose request timestamp falls outside the
-  # outer test window are dropped rather than promoted across tests.
-  #
-  # Default TRUE now that every stateful-protocol recorder classifies
-  # mocks finely enough (per-connection data mocks, session vs per-test
-  # distinction for connection-alive commands) that legitimate cross-
-  # test sharing is encoded as session/connection lifetime rather than
-  # implicit out-of-window reuse. If an older recording relies on the
-  # legacy lax behaviour, opt out with strictMockWindow: false here or
-  # export KEPLOY_STRICT_MOCK_WINDOW=0 — the env var wins.
-  strictMockWindow: true
   # allowEgress names what a replay may reach on the real network. A
   # replay's DNS query that no mock answers gets keploy's own answer. Only a
   # name the replay's own network owns goes to that network's resolver: in
@@ -207,7 +188,6 @@ mock:
   # Record the app's incoming requests and responses as test cases alongside the mocks, once the app's
   # port is given with --pass-through-ports <app port>; without it none are recorded. Turn off with --record-requests=false.
   recordRequests: true
-  strict: false
   local: false
   recordTimer: 0s
   # Log one line per mock the first time it is served, so a client driving
@@ -233,7 +213,6 @@ contract:
   path: ""
   download: false
   generate: false
-inCi: false
 report:
   # format is how "keploy report" prints a test report: "text", or "junit" for
   # a CI system that consumes JUnit XML. --format overrides it per run.
@@ -276,6 +255,12 @@ func New() *Config {
 	// the proxy on modern Linux distros where glibc resolves localhost to
 	// ::1 first. Setting it false in config is the opt-in rollback knob.
 	config.Agent.EnableIPv6Redirect = true
+	// Proven exact-serving invariants are always on, even for callers like
+	// `keploy agent` that skip CLI deleted-setting validation.
+	config.Test.StrictMockWindow = true
+	config.Test.CompareAll = true
+	config.Test.StrictFailure = true
+	config.Test.AssertDependencies = true
 	return config
 }
 

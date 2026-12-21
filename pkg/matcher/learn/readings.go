@@ -2068,6 +2068,13 @@ func unaccounted(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, 
 					if fol.excusedSeen(e, ed, v, i, t, at, why, s.Leaf.Path) {
 						continue
 					}
+					srcText := s.Leaf.Value
+					if !recorded {
+						srcText = s.Live
+					}
+					if fol != nil && v.wordInsideAnotherID(srcText, t, recorded) {
+						continue
+					}
 					return why
 				}
 				if s.Undeclared && gluedIn(ed, t, recorded) {
@@ -2081,7 +2088,7 @@ func unaccounted(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, 
 			}
 			// A protocol-phase answer's own clock reads blanked
 			// (instants.go, rule 2).
-			if held.of(j).raw[changedWord{i, t}] && !insideAnotherID(v, x, dc.searched(x, keep), t, recorded) {
+			if held.of(j).raw[changedWord{i, t}] && !insideAnotherID(v, dc.searched(x, keep), t, recorded) {
 				note := x.atNote(at)
 				place := x.mock + "'s payload"
 				if f, _ := dc.fieldOf(x, dc.searched(x, keep), t); f != "" {
