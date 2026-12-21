@@ -831,6 +831,10 @@ type Replayer struct {
 	// set that reaches its end sets it, so a set that ends INTERNAL_ERR, the
 	// only one it is read for, never reads an earlier set's.
 	setInternalErr error
+	// setLearnPersisted reports whether RunTestSet's learn pass successfully
+	// ran persistLearned with nil error; legacy migration stamps a set only
+	// when the learn pass passed and persisted cleanly.
+	setLearnPersisted bool
 	// setCalls are the calls of the set RunTestSet is running that no mock
 	// answered and that are the set's, no test's (exact serving): those made
 	// before its first test (before_set_calls.go).
@@ -7132,6 +7136,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	if learnRefuseReason != "" {
 		learnKeeps = false
 	}
+	r.setLearnPersisted = false
 	if r.learning() && r.instrument {
 		if !learnKeeps {
 			if unchecked != "" {
@@ -7147,6 +7152,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			utils.LogError(r.logger, err, "keploy did not complete the full round of this record: what its learn step learned was not kept", zap.String("testSetID", testSetID))
 			internalFailure = fmt.Errorf("what the learn step learned was not kept: %w", err)
 			testSetStatus = models.TestSetStatusInternalErr
+		} else {
+			r.setLearnPersisted = true
 		}
 	}
 

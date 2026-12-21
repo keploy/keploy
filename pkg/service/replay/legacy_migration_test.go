@@ -50,15 +50,17 @@ func TestMaybeMigrateLegacyTestSet_InvokesHookForUnmarkedOnly(t *testing.T) {
 		}
 	})
 
-	t.Run("marked_skips_hook", func(t *testing.T) {
-		called = nil
-		db := &shMappingDB{prMappingDB: &prMappingDB{}, mapping: &models.Mapping{
-			RecordedWith: []string{models.RecordedWithS12Routing},
-		}}
-		r := &Replayer{logger: zap.NewNop(), config: config.New(), mappingDB: db}
-		r.maybeMigrateLegacyTestSet(context.Background(), "test-set-1", "run-1", false)
-		if len(called) != 0 {
-			t.Fatalf("marked set must not invoke migration hook, got %v", called)
+	t.Run("marked_s12_or_proven_migrated_skips_hook", func(t *testing.T) {
+		for _, mark := range []string{models.RecordedWithS12Routing, models.RecordedWithProvenMigrated} {
+			called = nil
+			db := &shMappingDB{prMappingDB: &prMappingDB{}, mapping: &models.Mapping{
+				RecordedWith: []string{mark},
+			}}
+			r := &Replayer{logger: zap.NewNop(), config: config.New(), mappingDB: db}
+			r.maybeMigrateLegacyTestSet(context.Background(), "test-set-1", "run-1", false)
+			if len(called) != 0 {
+				t.Fatalf("set marked %q must not invoke migration hook, got %v", mark, called)
+			}
 		}
 	})
 
@@ -154,19 +156,22 @@ func TestMaybeMigrateLegacyTestSet_StampingGatedOnCleanLearnStatus(t *testing.T)
 	cases := []struct {
 		name           string
 		status         models.TestSetStatus
+		persisted      bool
 		learnErr       error
 		setInternalErr error
 		wantStamped    bool
 	}{
-		{name: "passed_stamps", status: models.TestSetStatusPassed, wantStamped: true},
-		{name: "failed_stamps", status: models.TestSetStatusFailed, wantStamped: true},
-		{name: "app_halted_does_not_stamp", status: models.TestSetStatusAppHalted, wantStamped: false},
-		{name: "fault_user_app_does_not_stamp", status: models.TestSetStatusFaultUserApp, wantStamped: false},
-		{name: "internal_err_status_does_not_stamp", status: models.TestSetStatusInternalErr, wantStamped: false},
-		{name: "user_abort_does_not_stamp", status: models.TestSetStatusUserAbort, wantStamped: false},
-		{name: "ignored_does_not_stamp", status: models.TestSetStatusIgnored, wantStamped: false},
-		{name: "learn_err_does_not_stamp", status: models.TestSetStatusPassed, learnErr: errors.New("boom"), wantStamped: false},
-		{name: "set_internal_err_does_not_stamp", status: models.TestSetStatusPassed, setInternalErr: errors.New("internal"), wantStamped: false},
+		{name: "passed_and_persisted_stamps_proven_migrated", status: models.TestSetStatusPassed, persisted: true, wantStamped: true},
+		{name: "passed_without_persist_does_not_stamp", status: models.TestSetStatusPassed, persisted: false, wantStamped: false},
+		{name: "failed_does_not_stamp", status: models.TestSetStatusFailed, persisted: true, wantStamped: false},
+		{name: "failed_without_persist_does_not_stamp", status: models.TestSetStatusFailed, persisted: false, wantStamped: false},
+		{name: "app_halted_does_not_stamp", status: models.TestSetStatusAppHalted, persisted: false, wantStamped: false},
+		{name: "fault_user_app_does_not_stamp", status: models.TestSetStatusFaultUserApp, persisted: false, wantStamped: false},
+		{name: "internal_err_status_does_not_stamp", status: models.TestSetStatusInternalErr, persisted: false, wantStamped: false},
+		{name: "user_abort_does_not_stamp", status: models.TestSetStatusUserAbort, persisted: false, wantStamped: false},
+		{name: "ignored_does_not_stamp", status: models.TestSetStatusIgnored, persisted: false, wantStamped: false},
+		{name: "learn_err_does_not_stamp", status: models.TestSetStatusPassed, persisted: true, learnErr: errors.New("boom"), wantStamped: false},
+		{name: "set_internal_err_does_not_stamp", status: models.TestSetStatusPassed, persisted: true, setInternalErr: errors.New("internal"), wantStamped: false},
 	}
 
 	for _, tc := range cases {
@@ -184,25 +189,29 @@ func TestMaybeMigrateLegacyTestSet_StampingGatedOnCleanLearnStatus(t *testing.T)
 			}
 			r.legacyLearnRunner = func(_ context.Context, _, _ string, _ bool) (models.TestSetStatus, error) {
 				r.setInternalErr = tc.setInternalErr
+				r.setLearnPersisted = tc.persisted
 				return tc.status, tc.learnErr
 			}
 
 			r.maybeMigrateLegacyTestSet(context.Background(), "test-set-0", "test-run-0", false)
 
 			if tc.wantStamped {
-				if db.markCalls != 1 || db.markedSet != "test-set-0" || db.markedFeature != models.RecordedWithS12Routing {
-					t.Fatalf("MarkRecordedWith = (%d, %q, %q), want (1, %q, %q)", db.markCalls, db.markedSet, db.markedFeature, "test-set-0", models.RecordedWithS12Routing)
+				if db.markCalls != 1 || db.markedSet != "test-set-0" || db.markedFeature != models.RecordedWithProvenMigrated {
+					t.Fatalf("MarkRecordedWith = (%d, %q, %q), want (1, %q, %q)", db.markCalls, db.markedSet, db.markedFeature, "test-set-0", models.RecordedWithProvenMigrated)
+				}
+				if db.markedFeature == models.RecordedWithS12Routing {
+					t.Fatalf("legacy migration must NOT stamp RecordedWithS12Routing (would silently enable S12 background serving)")
 				}
 				if db.insertCalls() != 0 {
 					t.Fatalf("expected MarkRecordedWith to avoid Insert fallback, got %d Insert calls", db.insertCalls())
 				}
 			} else {
 				if db.markCalls != 0 || db.insertCalls() != 0 {
-					t.Fatalf("non-clean learn pass must not stamp RecordedWith: markCalls=%d insertCalls=%d", db.markCalls, db.insertCalls())
+					t.Fatalf("non-clean/unpersisted learn pass must not stamp RecordedWith: markCalls=%d insertCalls=%d", db.markCalls, db.insertCalls())
 				}
 			}
-			if r.setInternalErr != nil {
-				t.Fatalf("r.setInternalErr leaked after migration: %v", r.setInternalErr)
+			if r.setInternalErr != nil || r.setLearnPersisted {
+				t.Fatalf("per-set state leaked after migration: setInternalErr=%v setLearnPersisted=%v", r.setInternalErr, r.setLearnPersisted)
 			}
 		})
 	}
@@ -218,11 +227,15 @@ func TestMaybeMigrateLegacyTestSet_StampingGatedOnCleanLearnStatus(t *testing.T)
 			mappingDB: db,
 		}
 		r.legacyLearnRunner = func(_ context.Context, _, _ string, _ bool) (models.TestSetStatus, error) {
+			r.setLearnPersisted = true
 			return models.TestSetStatusPassed, nil
 		}
 		r.maybeMigrateLegacyTestSet(context.Background(), "test-set-fallback", "test-run-0", false)
-		if db.insertCalls() != 1 || db.last == nil || !slices.Contains(db.last.RecordedWith, models.RecordedWithS12Routing) {
-			t.Fatalf("Insert fallback did not stamp RecordedWith: inserts=%d last=%+v", db.insertCalls(), db.last)
+		if db.insertCalls() != 1 || db.last == nil || !slices.Contains(db.last.RecordedWith, models.RecordedWithProvenMigrated) {
+			t.Fatalf("Insert fallback did not stamp RecordedWithProvenMigrated: inserts=%d last=%+v", db.insertCalls(), db.last)
+		}
+		if slices.Contains(db.last.RecordedWith, models.RecordedWithS12Routing) {
+			t.Fatalf("Insert fallback must not stamp RecordedWithS12Routing: last=%+v", db.last)
 		}
 	})
 }
@@ -279,6 +292,7 @@ func TestMaybeMigrateLegacyTestSet_PreservesFinalAttemptAndResetsState(t *testin
 		if err := os.WriteFile(filepath.Join(ephemeralDir, "test-set-0-report.yaml"), []byte("status: PASSED\n"), 0o644); err != nil {
 			t.Fatalf("write ephemeral report: %v", err)
 		}
+		r.setLearnPersisted = true
 		return models.TestSetStatusPassed, nil
 	}
 
@@ -364,6 +378,7 @@ func TestMaybeMigrateLegacyTestSet_MappinglessMigratesAtMostOnceAcrossProcesses(
 	r1Calls := 0
 	r1.legacyLearnRunner = func(context.Context, string, string, bool) (models.TestSetStatus, error) {
 		r1Calls++
+		r1.setLearnPersisted = true
 		return models.TestSetStatusPassed, nil
 	}
 	r1.maybeMigrateLegacyTestSet(context.Background(), "test-set-0", "run-1", false)
@@ -473,5 +488,78 @@ spec:
 	}
 	if !foundNotice {
 		t.Fatalf("expected one-line INFO notice naming testSetID=test-set-legacy-hostless and mocks=1; got logs=%v", obsLogs.All())
+	}
+}
+
+func TestPersistLearned_WritesBackfilledPostgresLiteralsToDiskAndLogsNotice(t *testing.T) {
+	keployDir := t.TempDir()
+	setDir := filepath.Join(keployDir, "test-set-legacy-pg-lits")
+	if err := os.MkdirAll(setDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyYAML := `version: api.keploy.io/v1beta1
+kind: PostgresV3
+name: mock-pg-0
+spec:
+    metadata:
+        type: mocks
+    postgresV3:
+        type: query
+        query:
+            sqlAstHash: sha256:abc
+            sqlNormalized: SELECT id FROM users WHERE name = $1
+            invocationId: "0:1"
+            lifetime: perTest
+            class: APP
+            precedingTxState: idle
+            response:
+                commandComplete: SELECT 1
+`
+	if err := os.WriteFile(filepath.Join(setDir, "mocks.yaml"), []byte(legacyYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	obsCore, obsLogs := observer.New(zap.InfoLevel)
+	logger := zap.New(obsCore)
+	mdb := mockdb.New(logger, keployDir, "mocks")
+	r := &Replayer{
+		logger: logger,
+		mockDB: mdb,
+	}
+
+	consumed := map[string]models.MockState{
+		"mock-pg-0": {
+			Name:            "mock-pg-0",
+			LearnedLiterals: models.PostgresV3Cells{models.NewValueCell("alice")},
+		},
+	}
+	if err := r.persistLearned(context.Background(), "test-set-legacy-pg-lits", consumed, nil, nil, nil); err != nil {
+		t.Fatalf("persistLearned failed: %v", err)
+	}
+
+	reloaded, err := mdb.GetTestSetMocks(context.Background(), "test-set-legacy-pg-lits", time.Time{}, time.Now().Add(24*time.Hour), nil, nil)
+	if err != nil {
+		t.Fatalf("reload mocks.yaml: %v", err)
+	}
+	all := append(append([]*models.Mock{}, reloaded.Filtered...), reloaded.Unfiltered...)
+	if len(all) != 1 || all[0].Spec.PostgresV3 == nil || all[0].Spec.PostgresV3.Query == nil {
+		t.Fatalf("expected 1 reloaded PostgresV3 mock, got %d", len(all))
+	}
+	gotLits := all[0].Spec.PostgresV3.Query.Literals
+	if len(gotLits) != 1 || gotLits[0].Null || gotLits[0].Value != "alice" {
+		t.Fatalf("persisted PostgresV3.Query.Literals = %+v, want [alice]", gotLits)
+	}
+
+	foundNotice := false
+	for _, entry := range obsLogs.All() {
+		if strings.Contains(entry.Message, "migrated pre-literals Postgres v3 recording") {
+			ctxMap := entry.ContextMap()
+			if ctxMap["testSetID"] == "test-set-legacy-pg-lits" && ctxMap["mocks"] == int64(1) {
+				foundNotice = true
+			}
+		}
+	}
+	if !foundNotice {
+		t.Fatalf("expected one-line INFO notice naming testSetID=test-set-legacy-pg-lits and mocks=1; got logs=%v", obsLogs.All())
 	}
 }

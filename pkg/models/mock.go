@@ -1432,6 +1432,11 @@ type MockState struct {
 	// of a pre-2025 HTTP/1.1 recording that lacked any recorded destination;
 	// MergeLearned writes it into Spec.HTTPReq.Header["Host"] when absent.
 	LearnedHost string `json:"learnedHost,omitempty"`
+	// LearnedLiterals carries SQL inline constants backfilled during automatic
+	// migration of a pre-literals Postgres v3 recording (e.g., pre-10-17
+	// extended-protocol mocks whose Spec.PostgresV3.Query.Literals was empty);
+	// MergeLearned writes them into Spec.PostgresV3.Query.Literals when absent.
+	LearnedLiterals PostgresV3Cells `json:"learnedLiterals,omitempty"`
 	// Concurrent says the mock answered as one of the recordings the open
 	// test shares with the tests that ran beside it at record time
 	// (ExactServing.Concurrent), not as one of its own: whose call it was is
@@ -1745,19 +1750,25 @@ func (m *Mock) DeepCopy() *Mock {
 // mockLearned is the in-memory learning held behind MockSpec.learned so
 // adding MockSpec.Authored keeps Mock in the 640 B size class.
 type mockLearned struct {
-	vars  MockVariables
-	binds map[string]MockVariables
-	host  string
+	vars     MockVariables
+	binds    map[string]MockVariables
+	host     string
+	literals PostgresV3Cells
 }
 
 func (l *mockLearned) clone() *mockLearned {
 	if l == nil {
 		return nil
 	}
+	var lits PostgresV3Cells
+	if len(l.literals) > 0 {
+		lits = append(PostgresV3Cells(nil), l.literals...)
+	}
 	return &mockLearned{
-		vars:  l.vars.Clone(),
-		binds: cloneBinds(l.binds),
-		host:  l.host,
+		vars:     l.vars.Clone(),
+		binds:    cloneBinds(l.binds),
+		host:     l.host,
+		literals: lits,
 	}
 }
 
@@ -1766,14 +1777,16 @@ func (l *mockLearned) clone() *mockLearned {
 // MockSpec.learned.
 func (s *MockSpec) SetLearned(vars MockVariables, binds map[string]MockVariables) {
 	var host string
+	var lits PostgresV3Cells
 	if s.learned != nil {
 		host = s.learned.host
+		lits = s.learned.literals
 	}
-	if vars == nil && binds == nil && host == "" {
+	if vars == nil && binds == nil && host == "" && len(lits) == 0 {
 		s.learned = nil
 		return
 	}
-	s.learned = &mockLearned{vars: vars, binds: binds, host: host}
+	s.learned = &mockLearned{vars: vars, binds: binds, host: host, literals: lits}
 }
 
 // SetLearnedHost records on s, in memory only (behind MockSpec.learned so
@@ -1783,7 +1796,7 @@ func (s *MockSpec) SetLearnedHost(host string) {
 	if host == "" {
 		if s.learned != nil {
 			s.learned.host = ""
-			if s.learned.vars == nil && s.learned.binds == nil {
+			if s.learned.vars == nil && s.learned.binds == nil && len(s.learned.literals) == 0 {
 				s.learned = nil
 			}
 		}
@@ -1802,6 +1815,36 @@ func (s *MockSpec) LearnedHost() string {
 		return ""
 	}
 	return s.learned.host
+}
+
+// SetLearnedLiterals records on s, in memory only (behind MockSpec.learned),
+// the live SQL inline constants observed during automatic migration of a
+// pre-literals Postgres v3 recording.
+func (s *MockSpec) SetLearnedLiterals(lits PostgresV3Cells) {
+	if len(lits) == 0 {
+		if s.learned != nil {
+			s.learned.literals = nil
+			if s.learned.vars == nil && s.learned.binds == nil && s.learned.host == "" {
+				s.learned = nil
+			}
+		}
+		return
+	}
+	cp := append(PostgresV3Cells(nil), lits...)
+	if s.learned == nil {
+		s.learned = &mockLearned{literals: cp}
+		return
+	}
+	s.learned.literals = cp
+}
+
+// LearnedLiterals returns a copy of the backfilled SQL inline constants
+// recorded by SetLearnedLiterals.
+func (s *MockSpec) LearnedLiterals() PostgresV3Cells {
+	if s.learned == nil || len(s.learned.literals) == 0 {
+		return nil
+	}
+	return append(PostgresV3Cells(nil), s.learned.literals...)
 }
 
 // Learned is the variables the learn step learned on s's mock (SetLearned).

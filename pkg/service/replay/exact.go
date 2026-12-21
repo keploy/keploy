@@ -912,7 +912,7 @@ func (r *Replayer) serveFirstCycleLearned(ctx context.Context, plan *exactPlan, 
 func carriesLearning(states map[string]models.MockState) []models.MockState {
 	var out []models.MockState
 	for _, st := range states {
-		if len(st.ReqBodyNoise) > 0 || len(st.Variables) > 0 || len(st.Binds) > 0 || len(st.Clocks) > 0 || st.LearnedHost != "" {
+		if len(st.ReqBodyNoise) > 0 || len(st.Variables) > 0 || len(st.Binds) > 0 || len(st.Clocks) > 0 || st.LearnedHost != "" || len(st.LearnedLiterals) > 0 {
 			out = append(out, st)
 		}
 	}
