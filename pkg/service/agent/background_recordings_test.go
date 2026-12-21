@@ -276,6 +276,56 @@ func TestStagingWithoutBackgroundMocksDerivesOutsideWindowBackgroundRecordings(t
 	}
 }
 
+// A request the recording left out (MockFilterParams.LeftOutWindows, a
+// connection of its pod lost bytes while it ran) is no test, so its calls sit in
+// the gap between the test windows. Derived as background, its key lookup
+// excused a later test's identical miss on a fresh replay pod, and that test's
+// 500 read as a Bug. The staging call's left-out spans leave those calls out of
+// the derived background; the app's own gap call stays. Mutation: derive with
+// the windows alone and left-out-call comes back.
+func TestStagingLeavesALeftOutRequestsCallsOutOfTheDerivedBackground(t *testing.T) {
+	perTest := func(m *models.Mock) *models.Mock {
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		return m
+	}
+	inTest1 := perTest(bgMock("in-test-1", models.HTTP2, 2, 2))
+	pollBetween := perTest(bgMock("poll-between", models.HTTP2, 6, 6))
+	leftOutCall := perTest(bgMock("left-out-call", models.HTTP2, 8, 8))
+	inTest2 := perTest(bgMock("in-test-2", models.HTTP2, 11, 11))
+
+	p := &backgroundProxy{}
+	a := &Agent{logger: zap.NewNop(), Proxy: p}
+	a.clientMocks.Store(uint64(0), &ClientMockStorage{
+		filtered: []*models.Mock{inTest1, pollBetween, leftOutCall, inTest2},
+	})
+	staging := models.MockFilterParams{
+		AfterTime:              models.BaseTime,
+		BeforeTime:             time.Now(),
+		FirstRecordedTestStart: bgT0.Add(1 * time.Second),
+		RecordedWindows: []models.TestWindow{
+			{TestCase: "tc-1", Start: bgT0.Add(1 * time.Second), End: bgT0.Add(4 * time.Second)},
+			{TestCase: "tc-2", Start: bgT0.Add(10 * time.Second), End: bgT0.Add(13 * time.Second)},
+		},
+		DeriveBackgroundFromWindows: true,
+	}
+	if err := a.UpdateMockParams(context.Background(), staging); err != nil {
+		t.Fatal(err)
+	}
+	staging.LeftOutWindows = []models.TestWindow{{Start: bgT0.Add(7500 * time.Millisecond), End: bgT0.Add(8500 * time.Millisecond)}}
+	if err := a.UpdateMockParams(context.Background(), staging); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.bgSeen) != 2 {
+		t.Fatalf("seeded %d times, want 2", len(p.bgSeen))
+	}
+	if got, want := bgFroms(p.bgSeen[0]), map[string]int{"poll-between": 2, "left-out-call": 6}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("precondition: with no left-out spans the derived background is %v; want %v", got, want)
+	}
+	if got, want := bgFroms(p.bgSeen[1]), map[string]int{"poll-between": 2}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("with the left-out request's span, the derived background is %v; want %v", got, want)
+	}
+}
+
 func TestBackgroundRecordingsOf_PreservesAllExplicitRecordingsOver32MiB(t *testing.T) {
 	mk := func(name string, bodyBytes int, offset time.Duration) *models.Mock {
 		ts := bgT0.Add(offset)
