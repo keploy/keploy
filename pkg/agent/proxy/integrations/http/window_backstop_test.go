@@ -459,7 +459,7 @@ func TestHTTPWindowBackstop_GiantCohortEdgeCases_ZeroResident_HasVar_ExactView_C
 		}
 		ok, stub, _, _, err := httpparser.MatchForWindowTest(context.Background(), "GET", "http://api.internal/v1/zero-res-giant", getHdrs, nil, mm, mm, nil, true, true)
 		if err != nil || !ok || stub == nil || stub.Name != "zh-00000" {
-			t.Fatalf("zero-resident giant cohort failed (proven=%q): ok=%v stub=%v err=%v, want zh-00000", proven, ok, stub, err)
+			t.Fatalf("zero-resident giant cohort failed: ok=%v stub=%v err=%v, want zh-00000", ok, stub, err)
 		}
 	})
 

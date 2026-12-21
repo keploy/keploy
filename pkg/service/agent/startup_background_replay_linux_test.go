@@ -189,7 +189,7 @@ func TestMockReplayServesStartupBackgroundInTestWindowParityWithKeployTest(t *te
 			require.Empty(t, endResp.Action, "TestAppCRUD must pass cleanly: %s", endResp.Reason)
 
 			// Open Test 2: spent @startup mock must NOT be re-served.
-			_, serr := a.ProvenBegin(ctx, models.ScopeReq{Name: "TestList", CanSkip: true})
+			_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestList", CanSkip: true})
 			require.Nil(t, serr)
 			require.Empty(t, p.mm.Background(models.Mongo), "once-spent @startup recording must not be re-served in Test 2")
 			perTest2, err := p.mm.GetFilteredMocksByKind(models.Mongo)
@@ -436,7 +436,7 @@ func TestMockReplayRepeatsOwnNeverBorrowsStartup(t *testing.T) {
 			// - With KEPLOY_PROVEN unset, HTTP own recordings stay on main's
 			//   legacy reusable tier (200 "test-cfg" again) and NEVER touch
 			//   mock-startup-cfg either.
-			status2, body2 := p.call(t, "/config")
+			status2, _ := p.call(t, "/config")
 			require.NotEqual(t, 200, status2, "repeat of open test's own recording must fail closed, never borrow @startup")
 
 			// And mock-startup-cfg must STILL be unspent in the background pool.
@@ -537,7 +537,7 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 			require.Len(t, ownConsumed, 1)
 			require.Equal(t, "mock-t1-out", ownConsumed[0].Name)
 
-			_, serr := a.ProvenEnd(ctx, models.ScopeReq{Name: "TestConsumer", CanSkip: true, Outcome: models.ScopeOutcomePassed})
+			_, serr = a.ProvenEnd(ctx, models.ScopeReq{Name: "TestConsumer", CanSkip: true, Outcome: models.ScopeOutcomePassed})
 			require.Nil(t, serr)
 			_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestAfter", CanSkip: true})
 			require.Nil(t, serr)
@@ -545,7 +545,7 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 			// Sequential next test: spent @startup seed is no longer available.
 			st3, _ := p.call(t, "/seed")
 			require.NotEqual(t, 200, st3, "spent @startup mock must not be re-served to the next sequential test")
-			_, serr := a.ProvenEnd(ctx, models.ScopeReq{Name: "TestAfter", CanSkip: true, Outcome: models.ScopeOutcomePassed})
+			_, serr = a.ProvenEnd(ctx, models.ScopeReq{Name: "TestAfter", CanSkip: true, Outcome: models.ScopeOutcomePassed})
 			require.Nil(t, serr)
 		})
 
@@ -751,6 +751,6 @@ func TestUnsetOwnCallsIdenticalWithOrWithoutStartup(t *testing.T) {
 	}
 	for _, name := range order {
 		require.Equal(t, res[name][false], res[name][true],
-			"%s mode own-call shape %s must match bg=false", modeLabel, name)
+			"own-call shape %s must match bg=false", name)
 	}
 }
