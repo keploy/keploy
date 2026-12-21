@@ -246,9 +246,6 @@ func TestARecordingTheViewNeverOffersChangesNothingADeclaredCallIsServed(t *test
 				return rates(workerProbe("mock-p", 200*time.Millisecond, "/echo/rates", "P"))()
 			}
 		}
-		if c.bg && mode != "1" {
-			continue // the background rules hold under the switch alone
-		}
 		unoffered := []string{anotherTests, anotherSlice}
 		if c.bg {
 			unoffered = unoffered[:1] // the whole pool is offered
@@ -340,13 +337,11 @@ func TestBetweenTestsADeclaredCallIsServedWhileAnotherTestHoldsIt(t *testing.T) 
 // answered the start-up recording.
 func TestATestHoldingADeclaredCallMissesACallPastItsOwnRecording(t *testing.T) {
 	for _, bg := range []bool{false, true} {
-		if bg && mode != "1" {
-			continue // the background rules hold under the switch alone
-		}
+		name := "exact"
 		if bg {
 			name += "/background rules"
 		}
-		t.Run("exact", func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			mm := holderSet(t, time.Second, ratesRule)
 			key := "k"
 			if bg {
@@ -386,9 +381,6 @@ func TestAStartUpCallNotDeclaredExactlyIsServedAsBeforeWhileAnotherTestHoldsIt(t
 		{name: "declared by a path prefix", rules: []models.SessionCallRule{{Host: "deps", Method: "GET", PathPrefix: "/echo"}}},
 		{name: "declared with no method", rules: []models.SessionCallRule{{Host: "deps", PathPrefix: "/echo/rates"}}},
 	} {
-		if c.bg && mode != "1" {
-			continue // the background rules hold under the switch alone
-		}
 		t.Run(c.name, func(t *testing.T) {
 			mm := holderSet(t, time.Second, c.rules...)
 			key := "k"

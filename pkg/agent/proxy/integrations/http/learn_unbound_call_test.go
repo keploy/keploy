@@ -83,31 +83,18 @@ func unboundClient(claim bool) func(id string, at time.Time) *models.HTTPReq {
 func TestLearnMatchAStartUpCallNoPlanBindsNeverHidesAClientPlace(t *testing.T) {
 	boot := func(id string) string { return `{"cluster_id":"` + id + `"}` }
 	for _, claim := range []bool{false, true} {
-		name, wantAt := "the client body", "body.cluster_id"
+		name := "the client body"
 		if claim {
-			name, wantAt = "the client claim", "header.Authorization|jwt.cluster_id#0"
+			name = "the client claim"
 		}
 		t.Run(name, func(t *testing.T) {
-			served, miss, tdb := startUpThenFind(t, sw, boot, unboundClient(claim), false)
+			served, miss, tdb := startUpThenFind(t, "1", boot, unboundClient(claim), false)
 			if served == nil || miss != nil || len(tdb.consumed) != 1 {
 				t.Fatalf("the find: served %v, miss %+v; want it served", served != nil, miss)
 			}
 			binds := tdb.consumed[0].Spec.LearnedBinds()
-			if sw == "1" {
-				if len(binds["mock-s"]) != 1 || len(binds["test case post-cluster-status-3"]) != 0 {
-					t.Fatalf("the find binds %+v; want the run's variable at mock-s, which binds the id under the switch", binds)
-				}
-				return
-			}
-			vs := binds["test case post-cluster-status-3"]
-			if len(binds["mock-s"]) != 0 || len(vs) != 1 {
-				t.Fatalf("the find binds %+v; want one variable at the test case, none at mock-s", binds)
-			}
-			for _, v := range vs {
-				rec, lv := unboundClient(claim)(unboundRecID, learnAt), unboundClient(claim)(unboundFullID, learnAt)
-				if got, why := RequestPlace(rec, lv, v.Bind, v.Recorded); v.Bind != wantAt || v.Recorded != unboundRecID || got != unboundFullID || why != "" {
-					t.Fatalf("the find binds %s at the test case's %s, which reads %q (%q); want %s at %s, read as %s", v.Recorded, v.Bind, got, why, unboundRecID, wantAt, unboundFullID)
-				}
+			if len(binds["mock-s"]) != 1 || len(binds["test case post-cluster-status-3"]) != 0 {
+				t.Fatalf("the find binds %+v; want the run's variable at mock-s", binds)
 			}
 		})
 	}

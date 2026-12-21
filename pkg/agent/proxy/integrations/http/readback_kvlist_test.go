@@ -39,7 +39,7 @@ func TestReadBackAnswersKVListWithWhatTheTestPut(t *testing.T) {
 		learnRecorded("mock-1", 1200*time.Millisecond, "PUT", kvDataPath(kpRecBy, recKey2), kpPut(recKey2, kpRecBy, kpRecNano), kpVault, `{"data":{"version":1}}`),
 		learnRecorded("mock-2", 1300*time.Millisecond, "GET", kvListPath(kpRecBy), "", kpVault, kvListAnswer(`"`+recKey1+`","`+recKey2+`"`)),
 	}
-	db, served := kpRun(t, "1", mocks, []*req{
+	db, served := kpRun(t, mocks, []*req{
 		live("PUT", kvDataPath(kpLiveBy, liveKey1), kpPut(liveKey1, kpLiveBy, kpLiveNano), kpVault),
 		live("PUT", kvDataPath(kpLiveBy, liveKey2), kpPut(liveKey2, kpLiveBy, kpLiveNano), kpVault),
 		live("GET", kvListPath(kpLiveBy), "", kpVault),
@@ -207,7 +207,7 @@ func TestKVListReadBackFailClosed(t *testing.T) {
 			learnRecorded("mock-0", 1100*time.Millisecond, "PUT", kvDataPath(kpRecBy, recKey), kpPut(recKey, kpRecBy, kpRecNano), otherHostHdr, `{"data":{"version":1}}`),
 			learnRecorded("mock-1", 1300*time.Millisecond, "GET", kvListPath(kpRecBy), "", kpVault, kvListAnswer(`"`+recKey+`"`)),
 		}
-		_, served := kpRun(t, "1", mocks, []*req{
+		_, served := kpRun(t, mocks, []*req{
 			live("PUT", kvDataPath(kpLiveBy, liveKey), kpPut(liveKey, kpLiveBy, kpLiveNano), otherHostHdr),
 			live("GET", kvListPath(kpLiveBy), "", kpVault),
 		})
@@ -226,7 +226,7 @@ func TestKVListReadBackFailClosed(t *testing.T) {
 			learnRecorded("mock-1", 1200*time.Millisecond, "DELETE", dirPath(kpRecBy), "", kpVault, `{}`),
 			learnRecorded("mock-2", 1300*time.Millisecond, "GET", kvListPath(kpRecBy), "", kpVault, kvListAnswer(`"`+recKey+`"`)),
 		}
-		_, served := kpRun(t, "1", mocks, []*req{
+		_, served := kpRun(t, mocks, []*req{
 			live("PUT", kvDataPath(kpLiveBy, liveKey), kpPut(liveKey, kpLiveBy, kpLiveNano), kpVault),
 			live("DELETE", dirPath(kpLiveBy), "", kpVault),
 			live("GET", kvListPath(kpLiveBy), "", kpVault),

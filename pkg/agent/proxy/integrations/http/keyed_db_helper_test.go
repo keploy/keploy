@@ -23,7 +23,7 @@ type keyedMemDb struct {
 }
 
 func (s *keyedMemDb) holds(ix *integrations.MockIndex, key string, mk *models.Mock) bool {
-	if ix == requestIndex && s.filed != nil {
+	if s.filed != nil {
 		return s.filed(mk)
 	}
 	return slices.Contains(ix.Keys(mk), key)

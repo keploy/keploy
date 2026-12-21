@@ -315,8 +315,8 @@ func TestDerivedBackgroundRecordings_BoundedMemoryAndSinglePass(t *testing.T) {
 	totalRetained := len(httpRecs) + len(h2Recs) + len(mongoRecs)
 	reads := disk.RecordedReads()
 
-	t.Logf("[%s] diskLen=%d recordedReads=%d retainedTotal=%d (http=%d http2=%d mongo=%d) beforeHeap=%d afterHeap=%d liveHeapDelta=%d (%.2f MiB)",
-		mode, disk.Len(), reads, totalRetained, len(httpRecs), len(h2Recs), len(mongoRecs),
+	t.Logf("diskLen=%d recordedReads=%d retainedTotal=%d (http=%d http2=%d mongo=%d) beforeHeap=%d afterHeap=%d liveHeapDelta=%d (%.2f MiB)",
+		disk.Len(), reads, totalRetained, len(httpRecs), len(h2Recs), len(mongoRecs),
 		before.HeapAlloc, after.HeapAlloc, liveDelta, float64(liveDelta)/(1<<20))
 
 	// 1. Single-pass invariant: must NOT double-scan DiskMocks.

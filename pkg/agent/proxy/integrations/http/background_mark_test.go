@@ -311,7 +311,7 @@ func TestDecodeHTTP_BackgroundMissMark_TestOwnAndDiffersNeverBackground(t *testi
 			}
 			r := missReportWithCtx(t, context.Background(), db, addr, tc.raw, models.OutgoingOptions{})
 			if r.Background || !r.CountsAgainstTest() {
-				t.Fatalf("%s (%s): got Background=%v CountsAgainstTest=%v; want Background=false CountsAgainstTest=true", tc.name, mode, r.Background, r.CountsAgainstTest())
+				t.Fatalf("%s: got Background=%v CountsAgainstTest=%v; want Background=false CountsAgainstTest=true", tc.name, r.Background, r.CountsAgainstTest())
 			}
 			if tc.wantExtra && r.MissKind != models.MissExtraCall {
 				t.Fatalf("%s: expected MissExtraCall, got %q", tc.name, r.MissKind)
@@ -766,7 +766,7 @@ func TestDecodeHTTP_BackgroundMissMark_NumericBoundRejected(t *testing.T) {
 	}
 	r := missReportWithCtx(t, context.Background(), numDb, addr, numRaw, models.OutgoingOptions{})
 	if r.Background || !r.CountsAgainstTest() || len(r.BackgroundBound) != 0 {
-		t.Fatalf("%s: regressed numeric bound-value call {batch:2} got Background=%v CountsAgainstTest=%v bound=%+v; want Background=false CountsAgainstTest=true bound=nil", mode, r.Background, r.CountsAgainstTest(), r.BackgroundBound)
+		t.Fatalf("regressed numeric bound-value call {batch:2} got Background=%v CountsAgainstTest=%v bound=%+v; want Background=false CountsAgainstTest=true bound=nil", r.Background, r.CountsAgainstTest(), r.BackgroundBound)
 	}
 
 	textDb := &bgTestDb{
@@ -776,7 +776,7 @@ func TestDecodeHTTP_BackgroundMissMark_NumericBoundRejected(t *testing.T) {
 	}
 	r = missReportWithCtx(t, context.Background(), textDb, addr, textRaw, models.OutgoingOptions{})
 	if !r.Background || r.CountsAgainstTest() || len(r.BackgroundBound) != 1 || r.BackgroundBound[0].Place != "body.batch" {
-		t.Fatalf("%s: text bound-value control {batch:\"2\"} got Background=%v CountsAgainstTest=%v bound=%+v; want Background=true CountsAgainstTest=false bound=[body.batch]", mode, r.Background, r.CountsAgainstTest(), r.BackgroundBound)
+		t.Fatalf("text bound-value control {batch:\"2\"} got Background=%v CountsAgainstTest=%v bound=%+v; want Background=true CountsAgainstTest=false bound=[body.batch]", r.Background, r.CountsAgainstTest(), r.BackgroundBound)
 	}
 }
 
