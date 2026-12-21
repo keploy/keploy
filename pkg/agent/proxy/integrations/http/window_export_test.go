@@ -84,25 +84,3 @@ func ServePassThroughForWindowTest(mockDb integrations.MockMemDb, method, rawURL
 	in := &req{method: method, url: u, header: http.Header{"Host": {host}}}
 	return h.serveOnePassThroughMock(mockDb, in, host, port, nil)
 }
-
-// HoldAllButOneHeavyTurnForWindowTest occupies cap(heavyTurns())-1 turns so a
-// test can verify that a single match taking a heavy turn does not deadlock by
-// re-admitting on retry and returns the turn cleanly on exit.
-func HoldAllButOneHeavyTurnForWindowTest() (release func(), heavyThreshold int) {
-	ch := heavyTurns()
-	n := cap(ch) - 1
-	for i := 0; i < n; i++ {
-		ch <- struct{}{}
-	}
-	return func() {
-		for i := 0; i < n; i++ {
-			<-ch
-		}
-	}, heavyCallBytes
-}
-
-// HeavyTurnsInUseForWindowTest reports the number of currently occupied heavy
-// call turns.
-func HeavyTurnsInUseForWindowTest() int {
-	return len(heavyTurns())
-}
