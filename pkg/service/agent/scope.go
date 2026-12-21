@@ -423,11 +423,6 @@ func (a *Agent) restorePool(ctx context.Context, name string, pid int, worker ui
 		a.logger.Debug("scope end: serving the pool slice of the current key", zap.String("test", name))
 		return a.servePoolExactly(ctx, worker)
 	}
-	if pid > 0 {
-		a.logger.Debug("scope end: clearing worker scope", zap.String("test", name), zap.Int("worker", pid))
-		a.ClearWorkerScope(uint32(pid))
-		return nil
-	}
 	a.logger.Debug("scope end: restoring whole pool", zap.String("test", name))
 	// Only a negative pid from an in-process caller, reaches here: any other pid
 	// served its pool slice exactly above.

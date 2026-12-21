@@ -232,11 +232,11 @@ func TestMatchCommand_ExecStrict(t *testing.T) {
 		return &noiseCapturingDb{fakeMockDb: &fakeMockDb{session: []*models.Mock{withStmt(m)}}}
 	}
 
-	t.Run("lenient serves the drifted candidate", func(t *testing.T) {
+	t.Run("unmarked param drift is rejected even with no noise engine", func(t *testing.T) {
 		db := newDb(execMock("m1", "recorded-uuid"))
 		_, ok, _, err := matchCommand(context.Background(), logger, req, db, stmtDecodeCtx(), nil, nil)
-		if err != nil || !ok {
-			t.Fatalf("lenient path must serve the query-exact candidate (ok=%v err=%v)", ok, err)
+		if err == nil && ok {
+			t.Fatal("unmarked param drift must be rejected even without a strict noise engine")
 		}
 	})
 
@@ -286,34 +286,6 @@ func TestMatchCommand_ExecStrict(t *testing.T) {
 	})
 }
 
-// TestMatchCommand_ExecDetectionLearns verifies the learn carry-out: with
-// detection on, serving a param-drifted EXECUTE candidate must merge the
-// drifted path onto the mock copy handed to the mock DB.
-func TestMatchCommand_ExecDetectionLearns(t *testing.T) {
-	const stmtSQL = "SELECT * FROM items WHERE id = ?"
-	logger := zap.NewNop()
-	req := mysql.Request{PacketBundle: execBundle("replay-uuid")}
-	m := execMock("m1", "recorded-uuid")
-	m.Spec.MySQLRequests[0].SetStoredQuery(stmtSQL)
-	db := &noiseCapturingDb{fakeMockDb: &fakeMockDb{session: []*models.Mock{m}}}
-	eng := schemanoise.New(mysqlNoiseAdapter{}, true /*detection*/, false)
-	dctx := newDecodeCtx()
-	dctx.StmtIDToQuery[0] = stmtSQL
-
-	_, ok, _, err := matchCommand(context.Background(), logger, req, db, dctx, eng, nil)
-	if err != nil || !ok {
-		t.Fatalf("detection replay must still serve leniently (ok=%v err=%v)", ok, err)
-	}
-	noise := db.capturedNoiseFor("m1")
-	if _, learned := noise["body.parameters.0.value"]; !learned {
-		t.Fatalf("expected body.parameters.0.value learned on the updated mock, got %v", noise)
-	}
-	// The shared pooled mock must never be mutated (copy-on-learn).
-	if len(db.session) > 0 && len(db.session[0].Spec.ReqBodyNoise) != 0 {
-		t.Fatalf("pooled mock was mutated in place: %v", db.session[0].Spec.ReqBodyNoise)
-	}
-}
-
 // TestMatchCommand_ComQueryStrict covers the text-protocol path: two INSERTs
 // with the same AST structure but drifted inlined literals. Lenient serves the
 // structure-matched candidate by score; strict rejects it until body.query is
@@ -324,11 +296,11 @@ func TestMatchCommand_ComQueryStrict(t *testing.T) {
 	const live = "INSERT INTO events (id, name) VALUES ('replay-uuid', 'e')"
 	req := comQueryReq(live)
 
-	t.Run("lenient serves structure-matched candidate", func(t *testing.T) {
+	t.Run("unmarked literal drift is rejected even with no noise engine", func(t *testing.T) {
 		db := &noiseCapturingDb{fakeMockDb: &fakeMockDb{session: []*models.Mock{readbackMock("q1", recorded, "row-1", zeroTime())}}}
 		_, ok, _, err := matchCommand(context.Background(), logger, req, db, newDecodeCtx(), nil, nil)
-		if err != nil || !ok {
-			t.Fatalf("lenient path must serve the structure-matched candidate (ok=%v err=%v)", ok, err)
+		if err == nil && ok {
+			t.Fatal("unmarked literal drift must be rejected even without a strict noise engine")
 		}
 	})
 
@@ -393,27 +365,6 @@ func TestMatchCommand_ComQueryStrict(t *testing.T) {
 		_, ok, _, err := matchCommand(context.Background(), logger, req, db, newDecodeCtx(), eng, nil)
 		if err != nil || !ok {
 			t.Fatalf("strict must serve when body.query is learned noise (ok=%v err=%v)", ok, err)
-		}
-	})
-
-	t.Run("detection learns only the drifting literal position", func(t *testing.T) {
-		db := &noiseCapturingDb{fakeMockDb: &fakeMockDb{session: []*models.Mock{readbackMock("q1", recorded, "row-1", zeroTime())}}}
-		eng := schemanoise.New(mysqlNoiseAdapter{}, true, false)
-		_, ok, _, err := matchCommand(context.Background(), logger, req, db, newDecodeCtx(), eng, nil)
-		if err != nil || !ok {
-			t.Fatalf("detection replay must serve leniently (ok=%v err=%v)", ok, err)
-		}
-		noise := db.capturedNoiseFor("q1")
-		if _, has := noise["body.query.literals.0"]; !has {
-			t.Fatalf("expected body.query.literals.0 in learned noise, got %v", noise)
-		}
-		// The stable 'e' literal (position 1) and the template must NOT be
-		// flagged — per-position granularity is the point of the shape split.
-		if _, has := noise["body.query.literals.1"]; has {
-			t.Fatalf("stable literal must not be learned as noise, got %v", noise)
-		}
-		if _, has := noise["body.query.template"]; has {
-			t.Fatalf("template must not be learned for literal-only drift, got %v", noise)
 		}
 	})
 

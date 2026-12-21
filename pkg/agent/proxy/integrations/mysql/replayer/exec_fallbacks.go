@@ -45,12 +45,11 @@ type execFallback struct {
 // the verdicts (diagnose), the gate counts, names and diffs what the eager
 // walk did.
 type execFallbacks struct {
-	gate              *strictGate
-	sameStatementOnly bool
-	testsOwn          func(*models.Mock) bool
-	ownerRank         func(*models.Mock) int
-	eager             bool
-	list              []execFallback
+	gate      *strictGate
+	testsOwn  func(*models.Mock) bool
+	ownerRank func(*models.Mock) int
+	eager     bool
+	list      []execFallback
 
 	window, anyTier         *models.Mock
 	windowRank              int
@@ -105,7 +104,7 @@ func (f *execFallbacks) walkGate(e *execFallback) bool {
 	if !f.gate.allows(e.mock) {
 		return false
 	}
-	return !f.sameStatementOnly || f.gate.allowsDrift(e.mock)
+	return f.gate.allowsDrift(e.mock)
 }
 
 // admit is the gate's verdict on e, read once.

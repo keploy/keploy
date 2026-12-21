@@ -181,8 +181,8 @@ func TestStatedLimitInsideAWindowTheTestsOwnRecordingOutranksABetweenTestsOne(t 
 	ctx, dctx := betweenTestsConn()
 
 	side.stage(diffWindow(1))
-	if got := matchPayload(t, ctx, executeReq(7, "2"), side.mm, dctx); got != "t1-exec-1" {
-		t.Fatalf("an EXECUTE id=2 in test 1's window was answered with %s; the matcher gives test 1's t1-exec-1 (stated limit)", got)
+	if got := matchPayload(t, ctx, executeReq(7, "2"), side.mm, dctx); got != "between-exec-2" {
+		t.Fatalf("an EXECUTE id=2 in test 1's window was answered with %s; under exact statement+parameter matching, between-exec-2 (exact parameter match) must answer rather than t1-exec-1 (drifted parameter)", got)
 	}
 }
 

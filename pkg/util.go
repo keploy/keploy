@@ -4247,6 +4247,11 @@ type FilterAck struct {
 	AbsentPropagatedApplied  bool
 	AbsentHeaderNames        bool
 	TolerateAbsentHeaderKeys bool
+	// ExactServing reports whether the agent answered with
+	// models.AgentInstanceHeader (X-Keploy-Agent-Instance), which only an
+	// exact-serving agent emits. Pre-flip agents running legacy matching omit
+	// it even when they emit X-Keploy-Test-Request: read.
+	ExactServing bool
 }
 
 // FilterAckSender is an optional extension of the instrumentation a replay

@@ -1162,7 +1162,6 @@ func TestServedBackgroundDecidesEveryReadInBothModes(t *testing.T) {
 		// proven is KEPLOY_PROVEN; view arms an exact view (ServeExactPool);
 		// open opens a test scope (SetScopeMocks); settling stages the set
 		// (StageExactBackground) without naming its background.
-		proven                  string
 		view, open, settling    bool
 		wantBg, wantExact       bool
 		wantS12, wantInBackgrnd bool
@@ -1170,12 +1169,11 @@ func TestServedBackgroundDecidesEveryReadInBothModes(t *testing.T) {
 		// Under the switch the agent arms the view before it names the
 		// background; this row guards against the switch-off rules for a
 		// manager with no view ever running under the switch.
-		{name: "proven no view in a test", proven: "1", open: true},
-		{name: "proven exact view", proven: "1", view: true, wantBg: true, wantExact: true, wantS12: true, wantInBackgrnd: true},
-		{name: "proven exact view settling", proven: "1", view: true, settling: true, wantBg: true, wantExact: true, wantS12: true},
+		{name: "proven no view in a test", open: true},
+		{name: "proven exact view", view: true, wantBg: true, wantExact: true, wantS12: true, wantInBackgrnd: true},
+		{name: "proven exact view settling", view: true, settling: true, wantBg: true, wantExact: true, wantS12: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = tc.proven
 			m := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
 			t.Cleanup(m.Close)
 			m.SetMocksWithWindow(nil, []*models.Mock{seed, own}, models.BaseTime, time.Now().Add(time.Hour))

@@ -3,6 +3,7 @@ package http_test
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
@@ -128,5 +129,52 @@ func TestTheClientKeepsTheVersionTheAgentNames(t *testing.T) {
 		if v := version(); v != "" {
 			t.Fatalf("%s: the agent's last answer named no version; the client keeps %q", name, v)
 		}
+	}
+}
+
+// TestSendFilterWithAck_ExactServingRequiresAgentInstanceHeader pins that a
+// pre-flip agent returning X-Keploy-Test-Request: read WITHOUT
+// X-Keploy-Agent-Instance reports ExactServing=false, while an exact-serving
+// agent (which always sets X-Keploy-Agent-Instance) reports ExactServing=true.
+func TestSendFilterWithAck_ExactServingRequiresAgentInstanceHeader(t *testing.T) {
+	ctx := context.Background()
+	opening := models.MockFilterParams{
+		TestRequest: &models.TestRequest{Test: "test-1"},
+	}
+
+	// Pre-flip agent (e.g., v3.13.16 with legacy matching): emits TestRequestRead,
+	// omits AgentInstanceHeader.
+	preFlipSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(models.TestRequestReadHeader, models.TestRequestRead)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"isSuccess":true}`))
+	}))
+	t.Cleanup(preFlipSrv.Close)
+	preFlipClient := newClient(t, preFlipSrv.URL+"/agent")
+	ackPre, err := preFlipClient.SendFilterWithAck(ctx, opening)
+	if err != nil {
+		t.Fatalf("pre-flip SendFilterWithAck: %v", err)
+	}
+	if !ackPre.TestRequestRead {
+		t.Fatalf("pre-flip ack.TestRequestRead = false, want true")
+	}
+	if ackPre.ExactServing {
+		t.Fatalf("pre-flip ack.ExactServing = true, want false when %s is absent", models.AgentInstanceHeader)
+	}
+
+	// Post-flip exact-serving agent via real routes: emits both TestRequestRead
+	// and AgentInstanceHeader.
+	r := chi.NewRouter()
+	routes.DefaultRoutes{}.New(r, &readsRequestSvc{reads: true}, zap.NewNop())
+	postFlipSrv := httptest.NewServer(r)
+	t.Cleanup(postFlipSrv.Close)
+	postFlipClient := newClient(t, postFlipSrv.URL+"/agent")
+	ackPost, err := postFlipClient.SendFilterWithAck(ctx, opening)
+	if err != nil {
+		t.Fatalf("post-flip SendFilterWithAck: %v", err)
+	}
+	if !ackPost.TestRequestRead || !ackPost.ExactServing {
+		t.Fatalf("post-flip ack = %+v, want TestRequestRead=true and ExactServing=true", ackPost)
 	}
 }

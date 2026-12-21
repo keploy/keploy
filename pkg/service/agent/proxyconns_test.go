@@ -506,23 +506,14 @@ func (p *markingProxy) StartProxy(ctx context.Context, opts coreAgent.ProxyOptio
 // started exactly as before, its listener untouched.
 func TestHookAsksTheProxyToMarkItsListenerWheneverTheHooksCount(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		proven  string
-		hooks   coreAgent.Hooks
-		want    string
-		settles bool
+		name  string
+		hooks coreAgent.Hooks
+		want  string
 	}{
-		{"switch off, counting hooks", "", &connHooks{}, "[mark start]", false},
-		{"switch off, hooks that cannot count", "", loadedHooks{}, "[start]", false},
-		{"switch on, counting hooks", "1", &connHooks{}, "[mark start]", false},
-		{"switch on, hooks that cannot count", "1", loadedHooks{}, "[start]", false},
-		// An agent started for a run that learns noise (--settle-reads).
-		{"switch off, settling reads, counting hooks", "", &connHooks{}, "[mark start]", true},
-		{"switch off, settling reads, hooks that cannot count", "", loadedHooks{}, "[start]", true},
+		{"counting hooks", &connHooks{}, "[mark start]"},
+		{"hooks that cannot count", loadedHooks{}, "[start]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = tc.proven
-			_ = tc.settles
 			var calls []string
 			p := &markingProxy{calls: &calls}
 			cfg := &config.Config{}

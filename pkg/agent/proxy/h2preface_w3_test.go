@@ -422,14 +422,10 @@ func replayH2Through(t *testing.T, proven bool) []byte {
 	return awaitEvent(t, r.saw, "the HTTP/2 matcher being asked")
 }
 
-// bothSwitches runs f with the proven switch off and on.
+// bothSwitches runs f under exact serving (the sole shipping mode after the
+// proven-default flip).
 func bothSwitches(t *testing.T, f func(t *testing.T, proven bool)) {
-	for _, tc := range []struct {
-		name   string
-		proven bool
-	}{{"without the switch", false}, {"under the switch", true}} {
-		t.Run(tc.name, func(t *testing.T) { f(t, tc.proven) })
-	}
+	t.Run("exact", func(t *testing.T) { f(t, true) })
 }
 
 // An HTTP/2 client may write its connection preface, its SETTINGS and its

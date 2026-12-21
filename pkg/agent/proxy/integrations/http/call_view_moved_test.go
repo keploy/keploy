@@ -300,16 +300,14 @@ func TestAMissNoStagingMovedUnderSaysNoSetWasStagedAgain(t *testing.T) {
 	own := onHost("mock-own", path, host)
 	for _, tc := range []struct {
 		name   string
-		proven string
 		opts   models.OutgoingOptions
 		sticky bool
 	}{
-		{name: "exact serving off", proven: "0"},
-		{name: "record's full round, moved", proven: "1", opts: models.OutgoingOptions{Learn: true}, sticky: true},
-		{name: "record's full round, not moved", proven: "1", opts: models.OutgoingOptions{Learn: true}},
+		{name: "no learn"},
+		{name: "record's full round, moved", opts: models.OutgoingOptions{Learn: true}, sticky: true},
+		{name: "record's full round, not moved", opts: models.OutgoingOptions{Learn: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = tc.proven
 			d := &newHoldDb{roundGateDb: roundGateDb{gateDb{earlierDb: alone, consumed: []*models.Mock{own}}}, sticky: tc.sticky}
 			r := missReport(t, d, addr, host, path, tc.opts)
 			if strings.Contains(r.NextSteps, restagedNote) {

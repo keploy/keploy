@@ -135,7 +135,8 @@ func TestMatchCommand_AnExecuteWhosePrepareWasPrunedIsNotAnsweredByAnotherTest(t
 }
 
 func TestMatchCommand_AnExecuteThatKeptItsQueryNeedsNoPrepare(t *testing.T) {
-	db, _, _ := orderTests(ordersInsert)
+	db, _, execB := orderTests(ordersInsert)
+	execB.Spec.ReqBodyNoise = map[string][]string{"body.parameters.1.value": {}}
 	resp, ok, _ := matchLiveOrder(t, db, "k1", "2026-10-15 09:00:00")
 	if !ok || resp.Payload != "B: ERR 1062" {
 		t.Fatalf("served %v (ok %v), want test B's own EXECUTE, which kept its query", resp, ok)
@@ -154,33 +155,25 @@ func TestMatchCommand_AnUnknownStatementRefusesOnlyAnotherTestsMock(t *testing.T
 			t.Fatalf("served %v (ok %v), want the test's own exact match", resp, ok)
 		}
 	})
-	t.Run("the test's own mock of the query, its parameters drifted", func(t *testing.T) {
+	t.Run("the test's own mock of the query, its noised parameter drifted", func(t *testing.T) {
 		db, _, _ := orderTests("")
 		own := executedMock("mock-execute-b2", 1, db.winStart.Add(500*time.Millisecond), "B: own", "", "k9", "t9")
+		own.Spec.ReqBodyNoise = map[string][]string{"body.parameters.1.value": {}}
 		db.session = append(db.session, own)
 		resp, ok, _ := matchLiveOrder(t, db, "k9", "2026-10-15 09:00:00")
 		if !ok || resp.Payload != "B: own" {
-			t.Fatalf("served %v (ok %v), want the test's own EXECUTE of the query (the in-window choice is the matcher's, as before)", resp, ok)
+			t.Fatalf("served %v (ok %v), want the test's own EXECUTE of the query", resp, ok)
 		}
 	})
-	t.Run("the unknown statement matched on every parameter", func(t *testing.T) {
+	t.Run("the unknown statement matched on every parameter misses against a known statement", func(t *testing.T) {
 		db, _, _ := orderTests("")
-		resp, ok, _ := matchLiveOrder(t, db, "k1", "2026-10-14 12:00:20")
-		if !ok || resp.Payload != "B: ERR 1062" {
-			t.Fatalf("served %v (ok %v), want test B's EXECUTE, which matched on every parameter", resp, ok)
-		}
-	})
-	t.Run("the unknown statement matched on every parameter, beside the test's own mock of the query", func(t *testing.T) {
-		db, _, _ := orderTests("")
-		own := executedMock("mock-execute-b2", 1, db.winStart.Add(500*time.Millisecond), "B: own", "", "k9", "t9")
-		db.session = append(db.session, own)
-		resp, ok, _ := matchLiveOrder(t, db, "k1", "2026-10-14 12:00:20")
-		if !ok || resp.Payload != "B: ERR 1062" {
-			t.Fatalf("served %v (ok %v), want test B's EXECUTE matched on every parameter, ranked above a match on the query alone, as before", resp, ok)
+		if resp, ok, _ := matchLiveOrder(t, db, "k1", "2026-10-14 12:00:20"); ok {
+			t.Fatalf("served %q, want miss: an EXECUTE whose statement is lost must not answer a known statement", resp.Payload)
 		}
 	})
 	t.Run("an unknown statement of another parameter count", func(t *testing.T) {
-		db, _, execB := orderTests("")
+		db, execA, execB := orderTests("")
+		execA.Spec.ReqBodyNoise = map[string][]string{"body.parameters.1.value": {}}
 		msg := execB.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket)
 		msg.ParameterCount, msg.Parameters = 3, stmtParams("a", "b", "c")
 		resp, ok, _ := matchLiveOrder(t, db, "k1", "2026-10-15 09:00:00")
@@ -189,7 +182,8 @@ func TestMatchCommand_AnUnknownStatementRefusesOnlyAnotherTestsMock(t *testing.T
 		}
 	})
 	t.Run("an unknown statement of other parameter types", func(t *testing.T) {
-		db, _, execB := orderTests("")
+		db, execA, execB := orderTests("")
+		execA.Spec.ReqBodyNoise = map[string][]string{"body.parameters.1.value": {}}
 		msg := execB.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket)
 		msg.Parameters[1].Type = 8 // LONGLONG, where the live command binds a string
 		resp, ok, _ := matchLiveOrder(t, db, "k1", "2026-10-15 09:00:00")
@@ -210,7 +204,8 @@ func TestMatchCommand_AnUnknownStatementRefusesOnlyAnotherTestsMock(t *testing.T
 		}
 	})
 	t.Run("another test's unknown statement", func(t *testing.T) {
-		db, _, _ := orderTests("")
+		db, execA, _ := orderTests("")
+		execA.Spec.ReqBodyNoise = map[string][]string{"body.parameters.1.value": {}}
 		testC := stmtT0.Add(30 * time.Second)
 		db.winStart, db.winEnd = testC.Add(-time.Second), testC.Add(time.Second)
 		resp, ok, _ := matchLiveOrder(t, db, "k1", "2026-10-15 09:00:00")
@@ -219,7 +214,8 @@ func TestMatchCommand_AnUnknownStatementRefusesOnlyAnotherTestsMock(t *testing.T
 		}
 	})
 	t.Run("no test window", func(t *testing.T) {
-		db, _, _ := orderTests("")
+		db, execA, _ := orderTests("")
+		execA.Spec.ReqBodyNoise = map[string][]string{"body.parameters.1.value": {}}
 		db.winStart, db.winEnd = time.Time{}, time.Time{}
 		if _, ok, _ := matchLiveOrder(t, db, "k1", "2026-10-15 09:00:00"); !ok {
 			t.Fatal("refused outside any test window, where no mock belongs to another test")
@@ -418,10 +414,12 @@ func TestMatchCommand_AStatementTheSetNeverHeldIsNotLost(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.unknown.Spec.Metadata["connID"] = "7"
+			reusableCopy := reusable.DeepCopy()
+			reusableCopy.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
 			db := window(&fakeMockDb{session: append(append([]*models.Mock{
 				configMock("mock-handshake-1", "1", stmtT0),
 				preparedMock("mock-prepare-cfg", "1", 1, cfg, stmtT0),
-				reusable,
+				reusableCopy,
 			}, tc.session...), tc.unknown)})
 			resp, ok, miss := liveRead(t, db, cfg, "feature-y")
 			if !ok || resp.Payload != "cfg: feature-x=on" {
@@ -460,11 +458,11 @@ func TestMatchCommand_AParametersOnlyMatchRanksBelowAnExactOne(t *testing.T) {
 	if !ok || resp.Payload != "orders row" {
 		t.Fatalf("served %v (ok %v, miss %+v), want the orders EXECUTE, which matched on its query too", resp, ok, miss)
 	}
-	// Alone, the unknown statement's match on its parameters is served, as
-	// before (keploy#4226).
+	// Alone, an unknown statement's match on parameters refuses to answer a
+	// known statement under exact matching.
 	db.session = db.session[:2]
-	if resp, ok, _ := liveRead(t, db, orders, "u1"); !ok || resp.Payload != "users row" {
-		t.Fatalf("served %v (ok %v), want the match on the parameters alone", resp, ok)
+	if resp, ok, _ := liveRead(t, db, orders, "u1"); ok {
+		t.Fatalf("served %q, want miss: an unknown statement must not answer a known statement", resp.Payload)
 	}
 }
 

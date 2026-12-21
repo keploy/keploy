@@ -479,15 +479,13 @@ func TestStoreMocks_BatchedExactConcurrentHeader(t *testing.T) {
 
 	for _, tc := range []struct {
 		name   string
-		proven string
 		serves bool
 		want   bool
 	}{
-		{"proven on, serves", "1", true, true},
-		{"proven on, does not serve", "1", false, false},
+		{"serves", true, true},
+		{"does not serve", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = tc.proven
 			svc := &stagedConcSvc{
 				Agent:  agentsvc.New(zap.NewNop(), nil, nil, nil, nil, config.New()),
 				serves: tc.serves,

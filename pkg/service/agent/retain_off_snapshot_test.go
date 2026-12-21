@@ -298,15 +298,8 @@ func TestStoreMocksBatch_SpilledCuratedBackgroundRestoredUnderWorkerScope(t *tes
 	const payloadBytes = 3 << 20 // 12 MiB total > 8 MiB batchSpillThresholdBytes
 	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 
-	for _, tc := range []struct {
-		name   string
-		proven string
-	}{
-		{name: "default", proven: ""},
-		{name: "proven", proven: "1"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_ = tc.proven
+	{
+		t.Run("exact", func(t *testing.T) {
 			ctx := context.Background()
 
 			raw := make([]*models.Mock, 0, count)

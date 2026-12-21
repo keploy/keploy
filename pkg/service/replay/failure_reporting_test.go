@@ -668,19 +668,16 @@ func TestWholeSetLookupSkipsOwnPayloadDiffAndNeverMislabelsOwnMockOutsideWindow(
 	t.Run("MissExtraCall with CLI-only HTTP/2 parser hint appends UI only when includeUI is true", func(t *testing.T) {
 		for _, tc := range []struct {
 			name             string
-			proven           string
 			parserHint       string
 			wantSessionCount int
 		}{
 			{
 				name:             "proven_on",
-				proven:           "1",
 				parserHint:       `The test made one more call than recorded. If GET config.example:8443 /v1/items/{}/values is a repeated background poll or shared call recorded per-test, re-record with 'keploy record' so this test captures every call it makes.`,
 				wantSessionCount: 0,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				_ = tc.proven
 				for _, includeUI := range []bool{false, true} {
 					t.Run(fmt.Sprintf("includeUI=%v", includeUI), func(t *testing.T) {
 						uiIdx := newWholeSetMockIndex(lookup, mappings, nil, cases)

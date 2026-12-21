@@ -422,6 +422,7 @@ func (a *AgentClient) SendFilterWithAck(ctx context.Context, params models.MockF
 		AbsentPropagatedApplied:  header.Get(models.AbsentPropagatedHeadersAckHeader) == models.AbsentPropagatedHeadersAckApplied,
 		AbsentHeaderNames:        header.Get(models.AbsentHeaderNamesAckHeader) == models.AbsentHeaderNamesAckV1,
 		TolerateAbsentHeaderKeys: header.Get(models.TolerateAbsentHeaderKeysAckHeader) == models.TolerateAbsentHeaderKeysAckV1,
+		ExactServing:             header.Get(models.AgentInstanceHeader) != "",
 	}, nil
 }
 

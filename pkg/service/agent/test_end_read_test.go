@@ -34,16 +34,14 @@ func (p settlingTestEndProxy) ReachRunTest(test string, open bool) {
 // waits for the calls it makes. A read that names no test ends none.
 func TestGetMockErrors_ATestsEndReadEndsItsTestBeforeTheSettle(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		proven string
-		ctx    context.Context
-		want   []string
+		name string
+		ctx  context.Context
+		want []string
 	}{
-		{"switch on, test's end", "1", models.WithTestEndRead(context.Background(), "test-1"), []string{"end test-1", "settle", "read"}},
-		{"switch on, unmarked", "1", context.Background(), []string{"settle", "read"}},
+		{"test's end", models.WithTestEndRead(context.Background(), "test-1"), []string{"end test-1", "settle", "read"}},
+		{"unmarked", context.Background(), []string{"settle", "read"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = tc.proven
 			a, h, p := settleAgent()
 			a.config = config.New()
 			a.config.Agent.Mode = models.MODE_TEST

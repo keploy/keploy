@@ -233,15 +233,14 @@ func (s openerSvc) OpenTestCase(_ context.Context, p models.MockFilterParams) er
 // switch off nothing opens a test.
 func TestATestCasesFilterOpensTheTestInOneStep(t *testing.T) {
 	for _, tc := range []struct {
-		name, proven, body, events string
+		name, body, events string
 	}{
-		{"a test case's open, exact serving", "1", `{"filterParams":{"exact":{"test":"test-1","owned":["mock-1"]},"variables":[{"name":"id","value":"u1"}]}}`, "open bind:id=u1"},
-		{"a test case's window", "1", `{"filterParams":{"afterTime":"2026-01-01T00:00:00Z","variables":[{"name":"id","value":"u1"}]}}`, "open bind:id=u1"},
-		{"the staging", "1", `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","exact":{"stage":true}}}`, "filter"},
-		{"the pool call", "1", `{"filterParams":{"exact":{}}}`, "filter"},
+		{"a test case's open, exact serving", `{"filterParams":{"exact":{"test":"test-1","owned":["mock-1"]},"variables":[{"name":"id","value":"u1"}]}}`, "open bind:id=u1"},
+		{"a test case's window", `{"filterParams":{"afterTime":"2026-01-01T00:00:00Z","variables":[{"name":"id","value":"u1"}]}}`, "open bind:id=u1"},
+		{"the staging", `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","exact":{"stage":true}}}`, "filter"},
+		{"the pool call", `{"filterParams":{"exact":{}}}`, "filter"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = tc.proven
 			var events []string
 			a := &Agent{logger: zap.NewNop(), svc: openerSvc{paramsSvc{events: &events}}}
 			rec := httptest.NewRecorder()

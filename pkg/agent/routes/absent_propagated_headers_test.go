@@ -116,59 +116,48 @@ var (
 // pool calls (!BeginsTestVariables()) MUST be refused with 422 and no ack header.
 func TestUpdateMockParamsRefusesAbsentPropagatedHeadersWhenNotOpeningTest(t *testing.T) {
 	cases := []struct {
-		name   string
-		proven string
-		body   string
+		name string
+		body string
 	}{
 		{
-			name:   "non_proven_set_staging",
-			proven: "0",
-			body:   `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","beforeTime":"2026-10-01T11:00:00Z","absentPropagatedHeaders":{"x-tenant-id":"A"}}}`,
+			name: "non_proven_set_staging",
+			body: `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","beforeTime":"2026-10-01T11:00:00Z","absentPropagatedHeaders":{"x-tenant-id":"A"}}}`,
 		},
 		{
-			name:   "proven_exact_stage",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"stage":true,"pool":["m1"]},"absentPropagatedHeaders":{"x-tenant-id":"A"}}}`,
+			name: "proven_exact_stage",
+			body: `{"filterParams":{"exact":{"stage":true,"pool":["m1"]},"absentPropagatedHeaders":{"x-tenant-id":"A"}}}`,
 		},
 		{
-			name:   "proven_exact_pool",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"ahead":["m2"]},"absentPropagatedHeaders":{"x-tenant-id":"A"}}}`,
+			name: "proven_exact_pool",
+			body: `{"filterParams":{"exact":{"ahead":["m2"]},"absentPropagatedHeaders":{"x-tenant-id":"A"}}}`,
 		},
 		{
-			name:   "non_proven_set_staging_hop_minted",
-			proven: "",
-			body:   `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","beforeTime":"2026-10-01T11:00:00Z","absentHopMintedHeaders":{"x-route-chain":"r1"}}}`,
+			name: "non_proven_set_staging_hop_minted",
+			body: `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","beforeTime":"2026-10-01T11:00:00Z","absentHopMintedHeaders":{"x-route-chain":"r1"}}}`,
 		},
 		{
-			name:   "proven_exact_stage_hop_minted",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"stage":true,"pool":["m1"]},"absentHopMintedHeaders":{"x-route-chain":"r1"}}}`,
+			name: "proven_exact_stage_hop_minted",
+			body: `{"filterParams":{"exact":{"stage":true,"pool":["m1"]},"absentHopMintedHeaders":{"x-route-chain":"r1"}}}`,
 		},
 		{
-			name:   "proven_exact_pool_hop_minted",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"ahead":["m2"]},"absentHopMintedHeaders":{"x-route-chain":"r1"}}}`,
+			name: "proven_exact_pool_hop_minted",
+			body: `{"filterParams":{"exact":{"ahead":["m2"]},"absentHopMintedHeaders":{"x-route-chain":"r1"}}}`,
 		},
 		{
-			name:   "non_proven_set_staging_minted_keys",
-			proven: "",
-			body:   `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","beforeTime":"2026-10-01T11:00:00Z","absentMintedAgentKeys":["x-sampled"]}}`,
+			name: "non_proven_set_staging_minted_keys",
+			body: `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","beforeTime":"2026-10-01T11:00:00Z","absentMintedAgentKeys":["x-sampled"]}}`,
 		},
 		{
-			name:   "proven_exact_stage_minted_keys",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"stage":true,"pool":["m1"]},"absentMintedAgentKeys":["x-sampled"]}}`,
+			name: "proven_exact_stage_minted_keys",
+			body: `{"filterParams":{"exact":{"stage":true,"pool":["m1"]},"absentMintedAgentKeys":["x-sampled"]}}`,
 		},
 		{
-			name:   "proven_exact_pool_minted_keys",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"ahead":["m2"]},"absentMintedAgentKeys":["x-sampled"]}}`,
+			name: "proven_exact_pool_minted_keys",
+			body: `{"filterParams":{"exact":{"ahead":["m2"]},"absentMintedAgentKeys":["x-sampled"]}}`,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = tc.proven
 			var events []string
 			a := &Agent{logger: zap.NewNop(), svc: paramsSvc{events: &events}}
 			rec := httptest.NewRecorder()
@@ -195,54 +184,44 @@ func TestUpdateMockParamsRefusesMalformedAndOverLimitAbsentHeaders(t *testing.T)
 	overValBody := `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentPropagatedHeaders":{"x-tenant-id":"` + strings.Repeat("v", models.MaxAbsentHeaderValueBytes+1) + `"}}}`
 
 	cases := []struct {
-		name   string
-		proven string
-		body   string
+		name string
+		body string
 	}{
 		{
-			name:   "malformed_pseudo_header_minted",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":[":authority"]}}`,
+			name: "malformed_pseudo_header_minted",
+			body: `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":[":authority"]}}`,
 		},
 		{
-			name:   "malformed_empty_key",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"":"A"}}}`,
+			name: "malformed_empty_key",
+			body: `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"":"A"}}}`,
 		},
 		{
-			name:   "malformed_whitespace_key",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["x tenant"]}}`,
+			name: "malformed_whitespace_key",
+			body: `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["x tenant"]}}`,
 		},
 		{
-			name:   "malformed_crlf_key",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentHopMintedHeaders":{"x-bad\r\n":"v"}}}`,
+			name: "malformed_crlf_key",
+			body: `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentHopMintedHeaders":{"x-bad\r\n":"v"}}}`,
 		},
 		{
-			name:   "empty_propagated_value",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"x-tenant-id":"   "}}}`,
+			name: "empty_propagated_value",
+			body: `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"x-tenant-id":"   "}}}`,
 		},
 		{
-			name:   "empty_hop_minted_value",
-			proven: "",
-			body:   `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentHopMintedHeaders":{"x-route-chain":""}}}`,
+			name: "empty_hop_minted_value",
+			body: `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentHopMintedHeaders":{"x-route-chain":""}}}`,
 		},
 		{
-			name:   "over_count_limit",
-			proven: "",
-			body:   overCountBody,
+			name: "over_count_limit",
+			body: overCountBody,
 		},
 		{
-			name:   "over_value_size_limit",
-			proven: "",
-			body:   overValBody,
+			name: "over_value_size_limit",
+			body: overValBody,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = tc.proven
 			var events []string
 			a := &Agent{logger: zap.NewNop(), svc: paramsSvc{events: &events}}
 			rec := httptest.NewRecorder()

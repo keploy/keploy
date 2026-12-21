@@ -692,14 +692,12 @@ func TestMockActivityAggregatesWorkerConsumed(t *testing.T) {
 func TestMockActivityInFlightTracksActiveReplayRequest(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
-		proven      string
 		settleReads bool
 	}{
-		{name: "proven=on", proven: "1", settleReads: false},
-		{name: "proven=off-settle-reads", proven: "", settleReads: true},
+		{name: "default", settleReads: false},
+		{name: "settle-reads", settleReads: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = tc.proven
 			p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 			if tc.settleReads {
 				p.countedFromStart.Store(true)
