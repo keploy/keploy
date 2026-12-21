@@ -142,6 +142,10 @@ func TestAHoldWithoutOneOfTheMainObjectsMapsNamesIt(t *testing.T) {
 		"app_bind_socks",
 		"pending_holds",
 		"bind_event_seen",
+		"ingress_callers",
+		"ingress_lookup_stats",
+		"ingress_own",
+		"ingress_own_socks",
 	}
 	for _, missing := range expectedShared {
 		t.Run(missing, func(t *testing.T) {
@@ -150,6 +154,8 @@ func TestAHoldWithoutOneOfTheMainObjectsMapsNamesIt(t *testing.T) {
 			h.objects.AppPortInfo, h.objects.AppPortBinds = &ebpf.Map{}, &ebpf.Map{}
 			h.objects.AppBindSocks, h.objects.PendingHolds = &ebpf.Map{}, &ebpf.Map{}
 			h.objects.BindEventSeen = &ebpf.Map{}
+			h.objects.IngressCallers, h.objects.IngressLookupStats = &ebpf.Map{}, &ebpf.Map{}
+			h.objects.IngressOwn, h.objects.IngressOwnSocks = &ebpf.Map{}, &ebpf.Map{}
 			switch missing {
 			case "app_port_info":
 				h.objects.AppPortInfo = nil
@@ -161,6 +167,14 @@ func TestAHoldWithoutOneOfTheMainObjectsMapsNamesIt(t *testing.T) {
 				h.objects.PendingHolds = nil
 			case "bind_event_seen":
 				h.objects.BindEventSeen = nil
+			case "ingress_callers":
+				h.objects.IngressCallers = nil
+			case "ingress_lookup_stats":
+				h.objects.IngressLookupStats = nil
+			case "ingress_own":
+				h.objects.IngressOwn = nil
+			case "ingress_own_socks":
+				h.objects.IngressOwnSocks = nil
 			default:
 				t.Fatalf("expectedShared names %s, which this test does not know", missing)
 			}

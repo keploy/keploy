@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
@@ -208,19 +209,56 @@ func ownTakenBy(t *testing.T, h *Hooks, port uint16, ln net.Listener, what strin
 	}
 }
 
+// attachOwnConnectHooks attaches the main object's k_sockops and
+// k_app_conn_release programs to cg so OwnDialControl connections are recorded
+// in ingress_own / ingress_own_socks and cleaned up on socket release (as
+// Hooks.load does in production).
+func attachOwnConnectHooks(t *testing.T, h *Hooks, cg string) func() {
+	t.Helper()
+	so, err := link.AttachCgroup(link.CgroupOptions{
+		Path:    cg,
+		Attach:  ebpf.AttachCGroupSockOps,
+		Program: h.objects.K_sockops,
+	})
+	if err != nil {
+		t.Fatalf("attach k_sockops: %v", err)
+	}
+	rel, err := link.AttachCgroup(link.CgroupOptions{
+		Path:    cg,
+		Attach:  ebpf.AttachCgroupInetSockRelease,
+		Program: h.objects.K_appConnRelease,
+	})
+	if err != nil {
+		_ = so.Close()
+		t.Fatalf("attach k_app_conn_release: %v", err)
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = rel.Close()
+			_ = so.Close()
+		})
+	}
+}
+
 // startSteeringAgent starts h's hold on cg (the lookup on the test's network
 // namespace), steering, as load does once its flags are sent.
 func startSteeringAgent(t *testing.T, h *Hooks, cg string) context.CancelFunc {
 	t.Helper()
+	detachOwn := attachOwnConnectHooks(t, h, cg)
 	ctx, cancel := context.WithCancel(context.Background())
+	stop := func() {
+		cancel()
+		detachOwn()
+	}
 	h.startIngressHold(ctx, cg)
 	h.steering.Store(true) // as sendFinalAgentInfo sets it with the hold on and both post_bind hooks attached
 	if !h.IngressSteers() {
-		cancel()
+		stop()
 		t.Fatal("the hold did not start, so keploy does not steer")
 	}
-	t.Cleanup(cancel)
-	return cancel
+	t.Cleanup(stop)
+	return stop
 }
 
 // sendSteeringFlags sends h's agent info as load does, with both post_bind
@@ -280,6 +318,8 @@ func TestARestartedAgentSteersTheAppsPortAgainAndTheOutageReachesTheApp(t *testi
 	second.shmSrc = &src
 	appIno := inodeOf(t, app.(*net.TCPListener))
 	second.appSocketsFn = func() (map[uint32]bool, error) { return map[uint32]bool{appIno: true}, nil }
+	detachSecond := attachOwnConnectHooks(t, second, cg)
+	t.Cleanup(detachSecond)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	second.startIngressHold(ctx, cg)
@@ -517,6 +557,8 @@ func TestConnectionsOpenedWhileNoAgentRanAreCountedAndTheirDataCharged(t *testin
 	defer func() { _ = idleEnd.Close() }()
 
 	second := ingressHoldAgent(t)
+	detachSecond := attachOwnConnectHooks(t, second, cg)
+	t.Cleanup(detachSecond)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	second.startIngressHold(ctx, cg)
