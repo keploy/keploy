@@ -83,6 +83,50 @@ func (r *Run) Empty() bool {
 	return len(r.recorded) == 0 && len(r.secrets) == 0 && len(r.unusable) == 0
 }
 
+// InvolvesTestCase reports whether r defines templates/secrets and tc's
+// recorded response carries any placeholder in its body, headers, or trailers
+// (so replay must preserve the full response for template capture/checking).
+func (r *Run) InvolvesTestCase(tc *models.TestCase) bool {
+	if r == nil || r.Empty() || tc == nil {
+		return false
+	}
+	switch tc.Kind {
+	case models.HTTP:
+		if Contains(tc.HTTPResp.Body) {
+			return true
+		}
+		for _, chunk := range tc.HTTPResp.StreamBody {
+			for _, field := range chunk.Data {
+				if Contains(field.Key) || Contains(field.Value) {
+					return true
+				}
+			}
+		}
+		return mapHasPlaceholder(tc.HTTPResp.Header)
+	case models.GRPC_EXPORT:
+		for _, m := range tc.GrpcResp.AllMessages() {
+			if Contains(m.DecodedData) {
+				return true
+			}
+		}
+		return mapHasPlaceholder(tc.GrpcResp.Headers.PseudoHeaders) ||
+			mapHasPlaceholder(tc.GrpcResp.Headers.OrdinaryHeaders) ||
+			mapHasPlaceholder(tc.GrpcResp.Trailers.PseudoHeaders) ||
+			mapHasPlaceholder(tc.GrpcResp.Trailers.OrdinaryHeaders)
+	default:
+		return false
+	}
+}
+
+func mapHasPlaceholder(m map[string]string) bool {
+	for k, v := range m {
+		if Contains(k) || Contains(v) {
+			return true
+		}
+	}
+	return false
+}
+
 // Defined reports whether the test set defines a placeholder's key: a
 // config.yaml template key, or a secret.yaml key under ".secret.". A key
 // defined with a map or a list is defined, and unusable (Unusable).

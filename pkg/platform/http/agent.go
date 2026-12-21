@@ -988,22 +988,27 @@ func (a *AgentClient) readIncomingParts(ctx context.Context, res *http.Response,
 			if sanitizedFileName == "." || sanitizedFileName == string(filepath.Separator) || sanitizedFileName == "" {
 				sanitizedFileName = "testcase_blob"
 			}
-			// The file's name is the app's client's (filename=), and so is
-			// the end of the path it is kept at: each line names the name by
-			// its size and the path by its folder (models.FormFilePathLogText).
+			// The part's filename comes from the client's Content-Disposition
+			// header; log only its size and log temp paths by their directory
+			// (models.FormFilePathLogText).
 			a.logger.Debug("Received binary file part", zap.String("file_name", models.FormFileNameLogText(fileName)), zap.String("sanitized_name", models.FormFileNameLogText(sanitizedFileName)))
 
-			savePath := filepath.Join(os.TempDir(), fmt.Sprintf("keploy_%d_%s", time.Now().UnixNano(), sanitizedFileName))
-			outFile, err := os.Create(savePath)
+			outFile, err := os.CreateTemp("", "keploy-multipart-*.bin")
 			if err != nil {
-				utils.LogError(a.logger, models.FormFilePathsInError(err, savePath), "failed to create temp file for stream")
+				utils.LogError(a.logger, err, "failed to create temp file for stream")
 				continue
 			}
+			savePath := outFile.Name()
 
-			_, err = io.Copy(outFile, part)
-			outFile.Close()
-			if err != nil {
-				utils.LogError(a.logger, models.FormFilePathsInError(err, savePath), "failed to write file stream to disk")
+			_, copyErr := io.Copy(outFile, part)
+			closeErr := outFile.Close()
+			if copyErr != nil || closeErr != nil {
+				if copyErr != nil {
+					utils.LogError(a.logger, models.FormFilePathsInError(copyErr, savePath), "failed to write file stream to disk")
+				} else {
+					utils.LogError(a.logger, models.FormFilePathsInError(closeErr, savePath), "failed to close temp file for stream")
+				}
+				_ = os.Remove(savePath)
 				continue
 			}
 			a.logger.Debug("Successfully wrote binary file to temp storage", zap.String("path", models.FormFilePathLogText(savePath)))
@@ -5890,6 +5895,9 @@ func (a *AgentClient) NotifyGracefulShutdown(ctx context.Context) error {
 	if err != nil {
 		a.logger.Debug("failed to create graceful shutdown request", zap.Error(err))
 		return err
+	}
+	if models.IsRecordHandoff(ctx) {
+		req.Header.Set(models.RecordHandoffHeader, "true")
 	}
 
 	resp, err := doAgent(&a.client, req)

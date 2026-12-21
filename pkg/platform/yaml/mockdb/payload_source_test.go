@@ -312,3 +312,132 @@ func TestPayloadSourceReadsBackTheLastDocument(t *testing.T) {
 		}
 	}
 }
+
+// RecordedDocument hands back an index entry's document as the file holds
+// it, in the file's format, while the entry is as read; an entry whose
+// metadata or async block changed since is not, and a replaced file is an
+// error, as WithPayload's.
+func TestRecordedDocument(t *testing.T) {
+	ctx := context.Background()
+	content := grpcDoc("mock-0", "/a.A/One") + "---\n" + grpcDoc("mock-1", "/a.A/Two")
+	_, path, mocks := indexOne(t, yaml.FormatYAML, content)
+	for i, m := range mocks {
+		doc, format, ok, err := m.RecordedDocument(ctx)
+		if err != nil || !ok || format != "yaml" {
+			t.Fatalf("mock-%d: ok=%v format=%q err=%v", i, ok, format, err)
+		}
+		if !strings.Contains(content, strings.TrimSpace(string(doc))) || !strings.Contains(string(doc), m.Name) {
+			t.Fatalf("mock-%d's document is not the file's:\n%s", i, doc)
+		}
+	}
+	changed := mocks[0].DeepCopy()
+	changed.Spec.Metadata["type"] = "changed"
+	if _, _, ok, err := changed.RecordedDocument(ctx); ok || err != nil {
+		t.Fatalf("an entry whose metadata changed: ok=%v err=%v, want not as recorded", ok, err)
+	}
+	moved := mocks[1].DeepCopy()
+	moved.Spec.Async = &models.AsyncMeta{Lane: "l", AnchorPos: 3}
+	if _, _, ok, _ := moved.RecordedDocument(ctx); ok {
+		t.Fatal("an entry whose async block changed is as recorded")
+	}
+	if _, _, ok, _ := mocks[0].DeepCopy().RecordedDocument(ctx); !ok {
+		t.Fatal("an unchanged copy of an entry is not as recorded")
+	}
+
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := mocks[0].RecordedDocument(ctx); !errors.Is(err, models.ErrPayloadFileReplaced) {
+		t.Fatalf("a replaced file: %v, want ErrPayloadFileReplaced", err)
+	}
+}
+
+// RecordedDocument refuses a document changed in place to one whose name only
+// contains the mock's (mock-1 -> mock-10): the name is compared exactly, as
+// WithPayload's decode does, so another mock's bytes are never handed back.
+func TestRecordedDocumentComparesTheNameExactly(t *testing.T) {
+	ctx := context.Background()
+	content := grpcDoc("mock-1", "/a.A/One") + "---\n" + grpcDoc("mock-2", "/a.A/Two")
+	_, path, mocks := indexOne(t, yaml.FormatYAML, content)
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Replace(content, "name: mock-1\n", "name: mock-10\n", 1)
+	if _, err := f.WriteAt([]byte(changed), 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := mocks[0].WithPayload(ctx); err == nil {
+		t.Fatal("precondition: WithPayload read the changed document back")
+	}
+	if doc, _, ok, err := mocks[0].RecordedDocument(ctx); err == nil || ok {
+		t.Fatalf("RecordedDocument handed back %q (ok=%v), want the changed-in-place error", doc, ok)
+	}
+}
+
+// A document whose layout mockDocHeader does not answer for (here the text
+// "fault:" after spec:, which a rewrite treats as a hazard) is decoded to
+// check its name: it is still handed back as recorded, and one changed in
+// place is still refused.
+func TestRecordedDocumentDecodesALayoutTheHeaderScanDoesNotRead(t *testing.T) {
+	ctx := context.Background()
+	odd := grpcDoc("mock-1", "/a.A/One") + "# no fault: here\n"
+	if _, _, ok := mockDocHeader([]byte(odd), yaml.FormatYAML); ok {
+		t.Skip("mockDocHeader reads this layout; the decode path is not reached")
+	}
+	content := odd + "---\n" + grpcDoc("mock-2", "/a.A/Two")
+	_, path, mocks := indexOne(t, yaml.FormatYAML, content)
+	if _, _, ok, err := mocks[0].RecordedDocument(ctx); err != nil || !ok {
+		t.Fatalf("unchanged document: ok=%v err=%v, want it handed back", ok, err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte(strings.Replace(content, "name: mock-1\n", "name: mock-10\n", 1)), 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, _, ok, err := mocks[0].RecordedDocument(ctx); err == nil || ok {
+		t.Fatalf("changed in place: ok=%v err=%v, want refused", ok, err)
+	}
+}
+
+// IndexTestSetMocksObserving returns what IndexTestSetMocks returns and hands
+// the observer every mock whole (its payload still in memory), once each; it
+// leaves the index cache as it was.
+func TestIndexTestSetMocksObserving(t *testing.T) {
+	t.Setenv("KEPLOY_MOCK_FORMAT", "")
+	ctx := context.Background()
+	ys := writeTestSetMocks(t, t.TempDir(), "yaml")
+	SetIndexCacheBudget(0)
+	want, err := ys.IndexTestSetMocks(ctx, "set-0", time.Time{}, time.Time{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withIndexCache(t, 64<<20)
+	before := MockIndexCacheStats()
+	var seen []string
+	got, err := ys.IndexTestSetMocksObserving(ctx, "set-0", func(m *models.Mock) {
+		if m.PayloadOnDisk() {
+			t.Errorf("observed %s with its payload already on disk", m.Name)
+		}
+		seen = append(seen, m.Name)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameAsRead(t, got, want)
+	all := len(want.AllPerTest) + len(want.AllSession)
+	if len(seen) < all || all == 0 {
+		t.Fatalf("observed %d mocks, want at least the %d the read returns", len(seen), all)
+	}
+	if after := MockIndexCacheStats(); after.Misses != before.Misses || after.SameFileHits != before.SameFileHits || after.Bytes != before.Bytes {
+		t.Fatalf("the observing read used the cache: before %+v, after %+v", before, after)
+	}
+}

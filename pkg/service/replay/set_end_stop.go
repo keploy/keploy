@@ -82,6 +82,12 @@ func wholeSetIgnored(ignored map[string][]string, id string) bool {
 	return ok && len(tests) == 0
 }
 
+// testCaseCounter is an optional capability on TestDB that counts a set's
+// test case files without reading or decoding them.
+type testCaseCounter interface {
+	CountTestCases(ctx context.Context, testSetID string) (int, error)
+}
+
 // lastSetThatRuns is the index in testSets of the last set that begins its
 // session on the agent (noLaterSetRuns), -1 for none: the last test case it
 // sends (lastSentOf) carries KEPLOY-LAST-TESTCASE, and its final attempt
@@ -101,9 +107,16 @@ func wholeSetIgnored(ignored map[string][]string, id string) bool {
 // request carries the header and the kept application stops only in the
 // run's teardown, on a run that has already failed.
 func (r *Replayer) lastSetThatRuns(ctx context.Context, testSets []string) int {
+	counter, hasCounter := r.testDB.(testCaseCounter)
 	for i := len(testSets) - 1; i >= 0; i-- {
 		if wholeSetIgnored(r.config.Test.IgnoredTests, testSets[i]) {
 			continue
+		}
+		if hasCounter {
+			if n, err := counter.CountTestCases(ctx, testSets[i]); err == nil && n == 0 {
+				continue
+			}
+			return i
 		}
 		if cases, err := r.testDB.GetTestCases(ctx, testSets[i]); err == nil && len(cases) == 0 {
 			continue

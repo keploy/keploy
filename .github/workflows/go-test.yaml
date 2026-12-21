@@ -291,6 +291,39 @@ jobs:
             grep -q -- "--- PASS: $t " /tmp/hooks-linux.out || { echo "$t did not pass as root"; exit 1; }
           done
 
+      # Root-only file permission and sudo ownership handback rows skip in the
+      # unprivileged unit run. Build as the runner user, run as root, and grep
+      # each PASS line so none can silently skip or vanish.
+      - name: File permission and ownership rows as root
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          rm -f /tmp/tls-perm.test /tmp/pycov-perm.test /tmp/main-perm.test /tmp/provider-perm.test
+          go test -c -o /tmp/tls-perm.test ./pkg/agent/proxy/tls/
+          go test -c -o /tmp/pycov-perm.test ./pkg/platform/coverage/python/
+          go test -c -o /tmp/main-perm.test .
+          go test -c -o /tmp/provider-perm.test ./cli/provider/
+          (cd pkg/agent/proxy/tls && sudo /tmp/tls-perm.test -test.count=1 -test.v -test.timeout=10m -test.run '^TestGenerateTrustStore_NeverOpenableForWriteByOthers$') | tee /tmp/tls-perm-root.out
+          (cd pkg/agent/proxy/tls && sudo /tmp/tls-perm.test -test.count=1 -test.v -test.timeout=10m -test.run '^TestSetupSharedVolume_ModesHoldUnderStrictAndZeroUmask$/^chmod_helpers_refuse_foreign_owner_as_root$') | tee -a /tmp/tls-perm-root.out
+          (cd pkg/platform/coverage/python && sudo /tmp/pycov-perm.test -test.count=1 -test.v -test.timeout=5m -test.run '^TestCreatePyCoverageConfig_') | tee /tmp/pycov-perm-root.out
+          sudo /tmp/main-perm.test -test.count=1 -test.v -test.timeout=5m -test.run '^TestStartProfileFilesArePrivateUnderZeroUmask$' | tee /tmp/main-perm-root.out
+          (cd cli/provider && sudo /tmp/provider-perm.test -test.count=1 -test.v -test.timeout=5m -test.run '^TestCreateConfigFile_DirModeUnderZeroUmask$/^sudo_ownership_handback$') | tee /tmp/provider-perm-root.out
+          for leg in \
+            tls-perm-root:TestGenerateTrustStore_NeverOpenableForWriteByOthers \
+            tls-perm-root:TestSetupSharedVolume_ModesHoldUnderStrictAndZeroUmask/chmod_helpers_refuse_foreign_owner_as_root \
+            pycov-perm-root:TestCreatePyCoverageConfig_ModesAndOwnership/sudo_ownership_handback \
+            pycov-perm-root:TestCreatePyCoverageConfig_ModesAndOwnership/existing_regular_file_preserves_mode_and_owner \
+            pycov-perm-root:TestCreatePyCoverageConfig_RefusesNonRegularAndLinkedPaths/symlink \
+            pycov-perm-root:TestCreatePyCoverageConfig_SingleDescriptorAndSizeLimit/writes_opened_descriptor_after_path_swap \
+            main-perm-root:TestStartProfileFilesArePrivateUnderZeroUmask/sudo_ownership_handback \
+            main-perm-root:TestStartProfileFilesArePrivateUnderZeroUmask/refuses_links_and_fifo \
+            main-perm-root:TestStartProfileFilesArePrivateUnderZeroUmask/refuses_foreign_file_in_sticky_dir_and_links \
+            provider-perm-root:TestCreateConfigFile_DirModeUnderZeroUmask/sudo_ownership_handback; do
+            out=/tmp/${leg%%:*}.out
+            grep -q -- "--- PASS: ${leg#*:} " "$out" || { echo "${leg#*:} did not pass as root in $out"; exit 1; }
+          done
+
   # Race detector for agent proxy, netnames, routes, and control-plane token
   # (requires MySQL for proxy's real-server MySQL TLS rows).
   race-proxy:

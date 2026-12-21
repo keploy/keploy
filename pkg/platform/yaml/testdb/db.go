@@ -445,6 +445,43 @@ func (ts *TestYaml) testCaseFiles(testSetID string) (dir string, refs []testCase
 	return TestPath, refs, true, nil
 }
 
+// CountTestCases counts the non-empty regular test case files in testSetID
+// without reading or decoding their contents. It returns (0, nil) when the set
+// has no tests directory or only empty files, and returns an error when the
+// tests directory or any candidate file cannot be inspected inside the
+// recording (matching GetTestCases's failure semantics).
+func (ts *TestYaml) CountTestCases(ctx context.Context, testSetID string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	TestPath, refs, ok, err := ts.testCaseFiles(testSetID)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, nil
+	}
+	count := 0
+	for _, ref := range refs {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		filePath := filepath.Join(TestPath, ref.name+"."+ref.format.FileExtension())
+		fi, err := yaml.StatInRecording(ts.TcsPath, filePath)
+		if err != nil {
+			return 0, err
+		}
+		if !fi.Mode().IsRegular() {
+			return 0, fmt.Errorf("test case %q is not a regular file", ref.name)
+		}
+		if fi.Size() == 0 {
+			continue
+		}
+		count++
+	}
+	return count, nil
+}
+
 // TestCaseFiles returns the test case files of a test set as they are
 // stored: every file GetTestCases reads and no other (an empty one left out,
 // as it leaves it out), by test case number, then name. It fails as
@@ -576,6 +613,19 @@ func (ts *TestYaml) ReplaceFiles(ctx context.Context, files []yaml.File) error {
 }
 
 func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*models.TestCase, error) {
+	return ts.GetTestCasesKept(ctx, testSetID, nil)
+}
+
+// GetTestCasesKept is GetTestCases keeping, of each test case, what keep
+// returns for it as it is decoded: a reader that needs a few fields of every
+// case (names and times) holds those, not every recorded request and
+// response at once. keep must leave the fields the cases are ordered by:
+// Kind, Name, and HTTPReq, HTTPResp, GrpcReq and GrpcResp's Timestamp. A nil
+// keep keeps each case whole; a nil result drops the case.
+func (ts *TestYaml) GetTestCasesKept(ctx context.Context, testSetID string, keep func(*models.TestCase) *models.TestCase) ([]*models.TestCase, error) {
+	if keep == nil {
+		keep = func(tc *models.TestCase) *models.TestCase { return tc }
+	}
 	tcs := []*models.TestCase{}
 	TestPath, refs, ok, err := ts.testCaseFiles(testSetID)
 	if err != nil {
@@ -611,7 +661,9 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 				utils.LogError(ts.logger, err, "failed to decode json testcase", zap.String("testcase name", name))
 				return nil, err
 			}
-			tcs = append(tcs, tc)
+			if kept := keep(tc); kept != nil {
+				tcs = append(tcs, kept)
+			}
 			continue
 		}
 
@@ -631,7 +683,9 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 			utils.LogError(ts.logger, err, "failed to decode the testcase")
 			return nil, err
 		}
-		tcs = append(tcs, tc)
+		if kept := keep(tc); kept != nil {
+			tcs = append(tcs, kept)
+		}
 	}
 
 	// Sort test cases by request timestamp, response timestamp, then test name numerically
@@ -1668,8 +1722,7 @@ func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName st
 						// Cleanup temp
 						os.Remove(srcPath)
 					} else {
-						// The capture's copy is named after the part's file
-						// (the app's filename=): named by its folder alone.
+						// Log only the directory of the staged multipart temp path.
 						utils.LogError(ts.logger, fmt.Errorf("asset source file not found: %s", models.FormFilePathLogText(srcPath)), "failed to persist form file - ensure the temp file exists before saving", zap.String("path", models.FormFilePathLogText(srcPath)))
 					}
 				} else if kept, ok := ts.keptAsset(form.Paths, j); ok {

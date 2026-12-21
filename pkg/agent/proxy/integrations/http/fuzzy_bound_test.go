@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"runtime"
-	"runtime/metrics"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +21,7 @@ import (
 
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/testutil/heapbound"
 )
 
 // fuzzyBodies is a request body of n lowercase letters and two recordings
@@ -939,8 +939,7 @@ func (c *heapAtEachRead) Err() error {
 // bound's half-copy margin, but it is more than the 8 KiB by which a copy's
 // pages pass its size: a copy is measured by largeLeft, not by HeapAlloc.
 func heapLeft() uint64 {
-	runtime.GC()
-	return heapNow()
+	return heapbound.LiveBytes()
 }
 
 // largeLeft is the bytes of the heap's large objects, each over 32 KiB,
@@ -951,22 +950,7 @@ func heapLeft() uint64 {
 // pages exactly, where HeapAlloc measured the same copy, now and then, up to
 // 70 KiB under its size: "a copy measured 4.0 MB, want its body's 4.0".
 func largeLeft() uint64 {
-	runtime.GC()
-	runtime.GC()
-	s := []metrics.Sample{{Name: "/gc/heap/allocs:bytes"}, {Name: "/gc/heap/frees:bytes"},
-		{Name: "/gc/heap/allocs-by-size:bytes"}, {Name: "/gc/heap/frees-by-size:bytes"}}
-	metrics.Read(s)
-	// One Read is one consistent snapshot of the heap's counts. Each bucket of
-	// the histograms but the last counts the objects of one small size class,
-	// whose size is the bucket's upper bound less one byte; the last counts
-	// the large objects, which allocs:bytes and frees:bytes count by their
-	// pages. What the small classes leave of allocs less frees is those pages.
-	live := s[0].Value.Uint64() - s[1].Value.Uint64()
-	allocs, frees := s[2].Value.Float64Histogram(), s[3].Value.Float64Histogram()
-	for i := range len(allocs.Counts) - 1 {
-		live -= (allocs.Counts[i] - frees.Counts[i]) * uint64(allocs.Buckets[i+1]-1)
-	}
-	return live
+	return heapbound.LargeLiveBytes()
 }
 
 // A ranking holds one recording at a time, by its shingles and by Levenshtein
