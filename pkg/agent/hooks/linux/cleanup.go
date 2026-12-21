@@ -24,6 +24,7 @@ var ExtraBPFPinPatterns []string
 var keployBPFProgNames = map[string]ebpf.AttachType{
 	"k_connect4":     ebpf.AttachCGroupInet4Connect,
 	"k_connect6":     ebpf.AttachCGroupInet6Connect,
+	"k_setsockopt":   ebpf.AttachCGroupSetsockopt,
 	"k_bind4":        ebpf.AttachCGroupInet4Bind,
 	"k_bind6":        ebpf.AttachCGroupInet6Bind,
 	"k_post_bind4":   ebpf.AttachCGroupInet4PostBind,

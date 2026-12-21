@@ -95,18 +95,23 @@ func TestProxyIPv4IsWhereTheKernelSendsTheApplication(t *testing.T) {
 // which the applications share with the agent.
 func TestGetProxyInfoDockerSendsConnectionsToTheContainersAddress(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		addr     string
-		wantIP4  string
-		wantIP6  string
-		wantDNS4 string
+		name      string
+		addr4     string
+		addr6     string
+		wantIP4   string
+		wantIP6   string
+		wantDNS4  string
+		wantProxy string
 	}{
-		{"IPv4", "10.244.0.5", "10.244.0.5", "::ffff:10.244.0.5", "10.244.0.5"},
-		{"IPv6 only, unique local", "fd00:10:244::5", "127.0.0.1", "fd00:10:244::5", "127.0.0.1"},
-		{"IPv6 only, global", "2001:db8:1:2:3:4:5:6", "127.0.0.1", "2001:db8:1:2:3:4:5:6", "127.0.0.1"},
+		{"IPv4 only", "10.244.0.5", "", "10.244.0.5", "::ffff:10.244.0.5", "10.244.0.5", ""},
+		{"dual-stack", "10.244.0.5", "fd00:10:244::5", "10.244.0.5", "fd00:10:244::5", "10.244.0.5", "fd00:10:244::5"},
+		{"IPv6 only, unique local", "", "fd00:10:244::5", "127.0.0.1", "fd00:10:244::5", "127.0.0.1", "fd00:10:244::5"},
+		{"IPv6 only, global", "", "2001:db8:1:2:3:4:5:6", "127.0.0.1", "2001:db8:1:2:3:4:5:6", "127.0.0.1", "2001:db8:1:2:3:4:5:6"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stubContainerAddress(t, func() (net.IP, error) { return net.ParseIP(tc.addr), nil })
+			stubContainerAddresses(t, func() (net.IP, net.IP, error) {
+				return net.ParseIP(tc.addr4), net.ParseIP(tc.addr6), nil
+			})
 			h := NewHooks(zap.NewNop(), &config.Config{})
 			opts := config.Agent{SetupOptions: models.SetupOptions{IsDocker: true, ProxyPort: 16789, EnableIPv6Redirect: true}}
 
@@ -128,6 +133,9 @@ func TestGetProxyInfoDockerSendsConnectionsToTheContainersAddress(t *testing.T) 
 			if got := h.ProxyIPv4(); got != tc.wantDNS4 {
 				t.Fatalf("the DNS server answers with %s, want %s", got, tc.wantDNS4)
 			}
+			if got := h.ProxyIPv6(); got != tc.wantProxy {
+				t.Fatalf("ProxyIPv6() = %q, want %q", got, tc.wantProxy)
+			}
 			if h.proxyIP6 != info.IP6 {
 				t.Fatalf("the hooks log the IPv6 redirect target as %08x, but the kernel is told %08x", h.proxyIP6, info.IP6)
 			}
@@ -139,7 +147,7 @@ func TestGetProxyInfoDockerSendsConnectionsToTheContainersAddress(t *testing.T) 
 // lookup's own error, its tag kept for the exit status.
 func TestGetProxyInfoDockerWithNoAddressFails(t *testing.T) {
 	want := fmt.Errorf("%w: no address", utils.ErrEnvironmentUnsupported)
-	stubContainerAddress(t, func() (net.IP, error) { return nil, want })
+	stubContainerAddresses(t, func() (net.IP, net.IP, error) { return nil, nil, want })
 	h := newTestHooks(t)
 	_, err := h.GetProxyInfo(context.Background(), config.Agent{SetupOptions: models.SetupOptions{IsDocker: true}}, agent.HookCfg{IsDocker: true})
 	if !errors.Is(err, utils.ErrEnvironmentUnsupported) {
@@ -147,13 +155,13 @@ func TestGetProxyInfoDockerWithNoAddressFails(t *testing.T) {
 	}
 }
 
-// stubContainerAddress has GetProxyInfo read the container's address from
+// stubContainerAddresses has GetProxyInfo read the container's addresses from
 // lookup for the rest of the test.
-func stubContainerAddress(t *testing.T, lookup func() (net.IP, error)) {
+func stubContainerAddresses(t *testing.T, lookup func() (net.IP, net.IP, error)) {
 	t.Helper()
-	old := containerAddress
-	containerAddress = lookup
-	t.Cleanup(func() { containerAddress = old })
+	old := containerAddresses
+	containerAddresses = lookup
+	t.Cleanup(func() { containerAddresses = old })
 }
 
 // ip6Text is the address ProxyInfo.IP6 holds, as the programs write it into a
@@ -193,14 +201,14 @@ func TestGetProxyInfo_NonDocker_ReturnsNonZeroIPv6(t *testing.T) {
 		t.Fatalf("expected non-zero IP6 when EnableIPv6Redirect=true, got %v", info.IP6)
 	}
 
-	// Should match ::ffff:127.0.0.1. The v4-mapped layout is:
-	//   [0]=0, [1]=0, [2]=0x0000ffff, [3]=0x7f000001
+	// Initial non-Docker GetProxyInfo returns safe ::ffff:127.0.0.1 fallback
+	// until Proxy confirms [::1] actually bound via SetProxyLoopbackV6(true).
 	want, err := ToIPv4MappedIPv6("127.0.0.1")
 	if err != nil {
 		t.Fatalf("ToIPv4MappedIPv6 helper error: %v", err)
 	}
 	if info.IP6 != want {
-		t.Fatalf("unexpected IP6 value: got %v, want %v", info.IP6, want)
+		t.Fatalf("unexpected initial IP6 value: got %v, want %v", info.IP6, want)
 	}
 
 	if info.Port != opts.ProxyPort {
@@ -256,6 +264,13 @@ func TestGetProxyInfo_NonDocker_CfgPortOverrideStillForcesV6(t *testing.T) {
 	zero := [4]uint32{}
 	if info.IP6 == zero {
 		t.Fatalf("expected non-zero IP6 when cfg.Port override is set, got %v", info.IP6)
+	}
+	wantMapped, err := ToIPv4MappedIPv6("127.0.0.1")
+	if err != nil {
+		t.Fatalf("ToIPv4MappedIPv6: %v", err)
+	}
+	if info.IP6 != wantMapped {
+		t.Fatalf("expected safe initial v4-mapped fallback %v when cfg.Port override is set, got %v", wantMapped, info.IP6)
 	}
 	if info.Port != cfg.Port {
 		t.Errorf("Port = %d, want %d", info.Port, cfg.Port)
@@ -395,4 +410,37 @@ func TestTheHooksLoadWithoutAVerifierLog(t *testing.T) {
 	if opts.Programs.LogDisabled {
 		t.Error("the hooks load with the verifier log disabled: a rejection would carry no log at all")
 	}
+}
+
+func TestAttachSetsockoptAndUnLoad(t *testing.T) {
+	t.Run("attaches AttachCGroupSetsockopt and closes on unLoad", func(t *testing.T) {
+		h := newTestHooks(t)
+		attach, got, _ := refusingAttach()
+		if err := h.attachSetsockopt("/sys/fs/cgroup", bpfObjects{}, attach); err != nil {
+			t.Fatalf("attachSetsockopt: %v", err)
+		}
+		l, ok := got[ebpf.AttachCGroupSetsockopt]
+		if !ok || l == nil {
+			t.Fatalf("expected AttachCGroupSetsockopt to be attached, got %v", got)
+		}
+		if h.setsockopt != l {
+			t.Fatalf("h.setsockopt = %v, want %v", h.setsockopt, l)
+		}
+		h.unLoad(context.Background(), agent.HookCfg{})
+		if !l.closed {
+			t.Fatal("expected unLoad to close h.setsockopt")
+		}
+	})
+
+	t.Run("returns attach error", func(t *testing.T) {
+		h := newTestHooks(t)
+		attach, _, refused := refusingAttach(ebpf.AttachCGroupSetsockopt)
+		err := h.attachSetsockopt("/sys/fs/cgroup", bpfObjects{}, attach)
+		if !errors.Is(err, refused[ebpf.AttachCGroupSetsockopt]) {
+			t.Fatalf("attachSetsockopt error = %v, want %v", err, refused[ebpf.AttachCGroupSetsockopt])
+		}
+		if h.setsockopt != nil {
+			t.Fatalf("h.setsockopt = %v, want nil on failure", h.setsockopt)
+		}
+	})
 }

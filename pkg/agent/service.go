@@ -69,6 +69,13 @@ type ProxyPortsSetter interface {
 	SetProxyPorts(proxyPort, dnsPort uint32) error
 }
 
+// ProxyLoopbackV6Setter is the optional extension implemented by hooks that
+// advertise native ::1 in the kernel only once the proxy listener actually
+// bound [::1], keeping the IPv4-mapped fallback if [::1] was unavailable.
+type ProxyLoopbackV6Setter interface {
+	SetProxyLoopbackV6(bound bool) error
+}
+
 // DNSMaxSlots is the maximum number of distinct UDP DNS nameservers that can
 // receive dedicated slot ports per agent lifetime. Must match
 // KEPLOY_DNS_MAX_SLOTS in keploy/ebpf headers/k_maps.h (verified by
