@@ -7,32 +7,59 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 )
 
 // ResultBodySpill keeps the bodies of a test set's results in a file while the
 // set runs, so the results the set holds until its report is written hold
-// none of them (TestResult.Bodies). It is safe for concurrent use. Close it,
-// which removes the file, once nothing reads a result it took bodies from.
+// none of them (TestResult.Bodies). It is safe for concurrent use. Close it
+// once nothing reads a result it took bodies from.
+//
+// The file holds the requests and responses of a replay, tokens and personal
+// data among them, so it is never made beside the tests (whose directory is
+// committed), only in the temporary directory (os.TempDir: $TMPDIR), readable
+// by its owner alone; and where an open file can be removed, it is removed as
+// soon as it is made, so a process killed with it open (an OOM kill, SIGKILL)
+// leaves nothing on disk. Elsewhere (Windows) Close removes it.
 type ResultBodySpill struct {
 	mu   sync.Mutex
 	f    *os.File
+	name string // set while the file has a name to remove at Close
 	size int64
 	err  error
 }
 
-// NewResultBodySpill makes a spill in a new file in dir.
-func NewResultBodySpill(dir string) (*ResultBodySpill, error) {
-	f, err := os.CreateTemp(dir, ".keploy-result-bodies-*.spill")
+// removeOpenFiles reports whether the system lets an open file be removed and
+// still read and written through its descriptor.
+var removeOpenFiles = runtime.GOOS != "windows"
+
+// NewResultBodySpill makes a spill in a new file in the temporary directory.
+func NewResultBodySpill() (*ResultBodySpill, error) {
+	f, err := os.CreateTemp("", "keploy-result-bodies-*.spill")
 	if err != nil {
 		return nil, fmt.Errorf("failed to create the file a test set's result bodies are kept in: %w", err)
 	}
-	return &ResultBodySpill{f: f}, nil
+	s := &ResultBodySpill{f: f, name: f.Name()}
+	// os.CreateTemp makes the file 0600 already; said again where a umask or
+	// a file system could leave it otherwise.
+	if err := f.Chmod(0o600); err != nil && removeOpenFiles {
+		_ = s.Close()
+		return nil, fmt.Errorf("failed to make the file a test set's result bodies are kept in readable by its owner alone: %w", err)
+	}
+	if removeOpenFiles {
+		if err := os.Remove(f.Name()); err != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("failed to remove the name of the file a test set's result bodies are kept in: %w", err)
+		}
+		s.name = ""
+	}
+	return s, nil
 }
 
-// Close removes the spill's file. A result whose bodies are in it can no
-// longer have them back.
+// Close closes the spill's file, and removes it where it still has a name. A
+// result whose bodies are in it can no longer have them back.
 func (s *ResultBodySpill) Close() error {
 	if s == nil {
 		return nil
@@ -42,10 +69,12 @@ func (s *ResultBodySpill) Close() error {
 	if s.f == nil {
 		return nil
 	}
-	name := s.f.Name()
 	err := s.f.Close()
-	if rmErr := os.Remove(name); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) && err == nil {
-		err = rmErr
+	if s.name != "" {
+		if rmErr := os.Remove(s.name); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) && err == nil {
+			err = rmErr
+		}
+		s.name = ""
 	}
 	s.f = nil
 	s.err = errors.New("the file the test set's result bodies were kept in was closed")

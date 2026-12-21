@@ -489,19 +489,22 @@ func indexed(byName map[string]*models.TestCase, tc *models.TestCase) *models.Te
 }
 
 // resultSpillOf is the spill the running set keeps its results' bodies in
-// (LazyRun.SpillResultBodies), in a file in the keploy directory: nil, and
-// each result kept whole, when the caller did not ask for one, under
-// RetryPassing (whose drain reports each verdict as the set ends), or when
-// the file cannot be made.
+// (LazyRun.SpillResultBodies), a file in the temporary directory removed as
+// soon as it is open (models.NewResultBodySpill): never in the keploy
+// directory, which is committed with the tests. nil, and each result kept
+// whole in memory, when the caller did not ask for one, under RetryPassing
+// (whose drain reports each verdict as the set ends), or when the file cannot
+// be made. A write to it that fails (a full disk) keeps that result whole
+// (spilled).
 func (r *Replayer) resultSpillOf(testSetID string) *models.ResultBodySpill {
 	if !r.lazyRun.SpillResultBodies || r.config.RetryPassing {
 		return nil
 	}
-	spill, err := models.NewResultBodySpill(r.config.Path)
+	spill, err := models.NewResultBodySpill()
 	if err != nil {
 		r.logger.Warn("keploy keeps this test set's results whole in memory: it could not make the file it keeps their bodies in",
 			zap.String("testset", testSetID), zap.Error(err),
-			zap.String("next_step", "make the keploy directory writable to keep result bodies out of memory"))
+			zap.String("next_step", "make the temporary directory ($TMPDIR) writable, with room for the set's request and response bodies, to keep them out of memory"))
 		return nil
 	}
 	return spill

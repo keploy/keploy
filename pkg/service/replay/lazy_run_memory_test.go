@@ -160,7 +160,7 @@ func TestRunTestSetLazyReportIsTheEagerReport(t *testing.T) {
 	if got != want {
 		t.Fatalf("the report read lazily is not the report read whole:\n--- lazy\n%s\n--- whole\n%s", got, want)
 	}
-	if left, _ := filepath.Glob(filepath.Join(dir, ".keploy-result-bodies-*")); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(dir, "*keploy-result-bodies-*")); len(left) != 0 {
 		t.Errorf("the spill files %v were left after the set ended", left)
 	}
 }
@@ -250,3 +250,45 @@ func TestRunTestSetLazyPeakShapes(t *testing.T) {
 }
 
 func mib(b uint64) string { return fmt.Sprintf("%.1f MiB", float64(b)/(1<<20)) }
+
+// dirWatchHooks are prHooks that list a directory as each test is sent.
+type dirWatchHooks struct {
+	prHooks
+	dirs []string
+	seen []string
+}
+
+func (h *dirWatchHooks) SimulateRequest(ctx context.Context, tc *models.TestCase, id string) (interface{}, error) {
+	for _, d := range h.dirs {
+		matches, _ := filepath.Glob(filepath.Join(d, "*keploy-result-bodies-*"))
+		h.seen = append(h.seen, matches...)
+	}
+	return h.prHooks.SimulateRequest(ctx, tc, id)
+}
+
+// While a set runs with its result bodies spilled, no file of them is in the
+// keploy directory (which is committed with the tests) or anywhere a killed
+// run would leave it: the spill is in the temporary directory, removed as
+// soon as it is open.
+func TestRunTestSetLazySpillIsNeverInTheKeployDir(t *testing.T) {
+	saved := testIndexerOf
+	testIndexerOf = nil
+	t.Cleanup(func() { testIndexerOf = saved })
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	dir := filepath.Join(t.TempDir(), "keploy")
+	h := newPartialRunHarness(t, 3, 0)
+	db := writeMemSet(t, dir, h, 1<<10, 4<<10)
+	h.replayer.config.Path = dir
+	h.replayer.reportDB = reportdb.New(prLogger(), filepath.Join(dir, "reports"))
+	h.replayer.testDB = db
+	hooks := &dirWatchHooks{dirs: []string{dir, filepath.Join(dir, "test-set-0"), tmp}}
+	h.replayer.hookImpl = hooks
+	h.replayer.SetLazyRun(LazyRun{Index: db, SpillResultBodies: true})
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("the set ended %s; want PASSED", status)
+	}
+	if len(hooks.seen) != 0 {
+		t.Fatalf("a spill file was on disk while the set ran: %v", hooks.seen)
+	}
+}

@@ -19,7 +19,7 @@ func TestWriteReportStreamSpilledBodiesByteIdentical(t *testing.T) {
 			whole := buildSyntheticReport(5, 2048)
 			whole.Tests[1].GrpcReq = models.GrpcReq{Body: models.GrpcLengthPrefixedMessage{DecodedData: "grpc-req"}}
 			whole.Tests[2].Req.Body = ""
-			spill, err := models.NewResultBodySpill(t.TempDir())
+			spill, err := models.NewResultBodySpill()
 			if err != nil {
 				t.Fatal(err)
 			}

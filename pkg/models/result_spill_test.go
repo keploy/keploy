@@ -1,7 +1,9 @@
 package models
 
 import (
+	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -25,7 +27,7 @@ func spillResult() TestResult {
 // Take leaves the result it is given whole, gives one without bodies, and
 // RestoreBodies puts every body back as it was.
 func TestResultBodySpillTakeAndRestore(t *testing.T) {
-	s, err := NewResultBodySpill(t.TempDir())
+	s, err := NewResultBodySpill()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +71,7 @@ func TestResultBodySpillTakeAndRestore(t *testing.T) {
 // A result with no body is not written to the spill; empty fields stay as
 // they were (nil or empty), so a report of it is unchanged.
 func TestResultBodySpillNoBodies(t *testing.T) {
-	s, err := NewResultBodySpill(t.TempDir())
+	s, err := NewResultBodySpill()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,8 +86,7 @@ func TestResultBodySpillNoBodies(t *testing.T) {
 // Once the spill is closed its file is gone, and a result whose bodies were
 // in it says so rather than give a report without them.
 func TestResultBodySpillClosed(t *testing.T) {
-	dir := t.TempDir()
-	s, err := NewResultBodySpill(dir)
+	s, err := NewResultBodySpill()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,5 +103,47 @@ func TestResultBodySpillClosed(t *testing.T) {
 	}
 	if _, err := s.Take(&r); err == nil {
 		t.Fatal("Take on a closed spill gave no error")
+	}
+}
+
+// The spill's file is made in the temporary directory, readable by its owner
+// alone, and, on a system that lets an open file be removed, removed at once:
+// a process killed with the spill open (an OOM kill, SIGKILL) leaves no
+// request or response body on disk. Its bodies still read back.
+func TestResultBodySpillLeavesNoFileBehind(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TMP", tmp)
+	t.Setenv("TEMP", tmp)
+	s, err := NewResultBodySpill()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Never closed, as a killed process never closes it.
+	fi, err := s.f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Errorf("the spill file's mode is %o; want 0600", perm)
+		}
+		left, _ := os.ReadDir(tmp)
+		if len(left) != 0 {
+			t.Errorf("the spill left %v in the temporary directory while open; want it removed at once", left)
+		}
+	} else if !strings.HasPrefix(s.f.Name(), tmp) {
+		t.Errorf("the spill file %s is not in the temporary directory %s", s.f.Name(), tmp)
+	}
+	r := spillResult()
+	got, err := s.Take(&r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := got.RestoreBodies(); err != nil || got.Res.Body != r.Res.Body {
+		t.Fatalf("the bodies of an unlinked spill did not read back: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
