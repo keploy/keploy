@@ -59,7 +59,7 @@ func runMockOutgoingOnce(t *testing.T, logger *zap.Logger, mm *proxy.MockManager
 	dst := &models.ConditionalDstCfg{Addr: "127.0.0.1:8080", Port: 8080}
 	done := make(chan error, 1)
 	go func() {
-		defer cServer.Close()
+		defer func() { _ = cServer.Close() }()
 		done <- h.MockOutgoing(ctx, cServer, dst, mm, opts)
 	}()
 	_ = cClient.SetDeadline(time.Now().Add(2 * time.Second))
