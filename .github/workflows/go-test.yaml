@@ -479,6 +479,7 @@ jobs:
       contents: read
     needs:
       - unit
+      - replay-lazy-cases
       - learn-modes
       - root-rows
       - race-proxy
