@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"iter"
+	"reflect"
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
@@ -179,8 +180,27 @@ func (l *lazyCases) whole(ctx context.Context, slim *models.TestCase) (*models.T
 	if !req.Equal(slimReq) || !resp.Equal(slimResp) {
 		return nil, fmt.Errorf("%w: it was recorded from %s to %s, and its file says %s to %s now", errTestCaseChanged, slimReq, slimResp, req, resp)
 	}
+	// Every other field the index holds (testdb.IndexCopy: URL, method,
+	// status, protocol, headers, noise, assertions, gRPC headers, app port,
+	// ...) must be as the index read it: the run judged the set by those
+	// (the template check, the windows, readiness), and a set read whole
+	// sends what it judged. Compared on the read as it is, before any hook
+	// or the base path changes it.
+	if !sameIndexFields(slim, tc) {
+		return nil, fmt.Errorf("%w: its request, response line, headers, noise or assertions differ from what the test set loaded", errTestCaseChanged)
+	}
 	tc.IsLast = slim.IsLast
 	return tc, nil
+}
+
+// sameIndexFields reports whether tc, a test case read whole, holds what
+// entry, its index entry, holds: every field testdb.IndexCopy keeps, so a
+// field the index comes to hold is compared too. IsLast is the run's mark,
+// not the file's.
+func sameIndexFields(entry, tc *models.TestCase) bool {
+	want, got := *entry, *testdb.IndexCopy(tc)
+	want.IsLast, got.IsLast = false, false
+	return reflect.DeepEqual(want, got)
 }
 
 // read is the test case slim, an entry of the set's index, read whole for

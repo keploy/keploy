@@ -892,3 +892,51 @@ func assertFailedUnsentChanged(t *testing.T, r models.TestResult) {
 		t.Fatalf("%s: %s %+v; want FAILED unsent, TEST_CASE_REFUSED saying %q", r.TestCaseID, r.Status, r.TemplateFailures, errBodiesChanged)
 	}
 }
+
+// A test case whose file changed after the set loaded in any field the index
+// holds, its recorded times kept, fails unsent: a set read whole sends what
+// it judged. One whose file is as it was is sent.
+func TestRunTestSetLazyIndexFieldsChangedAfterLoadFailUnsent(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		change func(tc *models.TestCase)
+	}{
+		{"its URL given a placeholder", func(tc *models.TestCase) { tc.HTTPReq.URL += "/{{string .orderId}}" }},
+		{"its method", func(tc *models.TestCase) { tc.HTTPReq.Method = "DELETE" }},
+		{"its status", func(tc *models.TestCase) { tc.HTTPResp.StatusCode = 201 }},
+		{"a header", func(tc *models.TestCase) {
+			tc.HTTPReq.Header = map[string]string{"Authorization": "Bearer {{string .token}}"}
+		}},
+		{"its noise", func(tc *models.TestCase) { tc.Noise = map[string][]string{"body.id": {}} }},
+		{"nothing", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newPartialRunHarness(t, 3, 0)
+			var sent []string
+			h.replayer.hookImpl = caseChangingHooks{sent: &sent}
+			db := &lazyDB{prTestDB: prTestDB{cases: h.cases}}
+			db.change = func(name string, _ int, tc *models.TestCase) (*models.TestCase, error) {
+				if name == "test-2" && c.change != nil {
+					c.change(tc)
+				}
+				return tc, nil
+			}
+			h.replayer.testDB = db
+			h.run(t)
+			r := resultsOf(h.report.results)["test-2"]
+			if c.change == nil {
+				if r.Status != models.TestStatusPassed || !slices.Contains(sent, "test-2") {
+					t.Fatalf("test-2 %s (sent %v); want PASSED, sent: its file is as the set loaded it", r.Status, sent)
+				}
+				return
+			}
+			if r.Status != models.TestStatusFailed || !hasCategory(r, models.TestCaseRefused) ||
+				len(r.TemplateFailures) != 1 || !strings.Contains(r.TemplateFailures[0].Why, errTestCaseChanged.Error()) {
+				t.Fatalf("test-2: %s %+v; want FAILED unsent, TEST_CASE_REFUSED saying %q", r.Status, r.TemplateFailures, errTestCaseChanged)
+			}
+			if slices.Contains(sent, "test-2") {
+				t.Errorf("test-2 was sent with %s changed", c.name)
+			}
+		})
+	}
+}
