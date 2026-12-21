@@ -754,10 +754,9 @@ func TestResidentStoreSeedsH2AndHTTP1Destinations(t *testing.T) {
 	p := &h1AwareDestinationsProxy{}
 	a := &Agent{logger: zap.NewNop(), Proxy: p}
 	a.finalizeClientMocks(context.Background(), &ClientMockStorage{filtered: []*models.Mock{h2, h1}})
-	wantDest := [][]string{{"in-test-h2"}}
 	// Under KEPLOY_PROVEN=1, reachedPortKey also records the first mock
 	// reaching each port alongside destinationKey.
-	wantDest = [][]string{{"in-test-h1", "in-test-h2"}}
+	wantDest := [][]string{{"in-test-h1", "in-test-h2"}}
 	if !reflect.DeepEqual(p.seeded, wantDest) {
 		t.Fatalf("seeded destinations = %v; want %v", p.seeded, wantDest)
 	}

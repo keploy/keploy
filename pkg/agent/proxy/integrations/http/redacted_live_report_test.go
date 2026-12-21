@@ -736,8 +736,7 @@ func loggedNone(t *testing.T, logs *observer.ObservedLogs, secrets ...string) {
 func TestMissErrorAndLogsNameTheCallRedacted(t *testing.T) {
 	for _, live := range []string{liveSecret, "zq9Plm%2F3Xw7Rt"} {
 		for _, pool := range []string{"", "/with-a-candidate-that-redacted-nothing"} {
-			mode, env := "off", ""
-			mode, env = "on", "1"
+			mode, env := "on", "1"
 			t.Run(live+"/"+mode+pool, func(t *testing.T) {
 				_ = env
 				m := recorded("m", "/x/REDACTED_abc/y", map[string]string{"Content-Type": "application/json"}, `{"x":"alpha1"}`)

@@ -128,8 +128,7 @@ func TestRunTestSetHoldsPruneAndMappingsOnSendAborted(t *testing.T) {
 		{"agent_reset", &pkg.SendAbortedError{Err: fmt.Errorf("agent disarm reset: %w", syscall.ECONNRESET)}},
 	}
 
-	mode := "unset"
-	mode = "1"
+	mode := "1"
 	for _, sh := range shapes {
 		t.Run("proven="+mode+"/"+sh.name, func(t *testing.T) {
 			h, set, _, _ := noAnswerHoldRun(t, "yaml")

@@ -455,10 +455,8 @@ func TestUpdateMockParamsAcceptsOlderReplayPropagatedKeyHeader(t *testing.T) {
 				rt.UpdateMockParams(rr, httptest.NewRequest(http.MethodPost, "/agent/updatemockparams", strings.NewReader(body)))
 				return rr
 			}
-			stage := `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z"}}`
-			open := `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:01:00Z","mockMapping":["m1"],"absentPropagatedHeaders":{"` + hdr + `":"p-7"}}}`
-			stage = `{"filterParams":{"exact":{"stage":true}}}`
-			open = `{"filterParams":{"exact":{"test":"test-1","owned":["m1"]},"absentPropagatedHeaders":{"` + hdr + `":"p-7"}}}`
+			stage := `{"filterParams":{"exact":{"stage":true}}}`
+			open := `{"filterParams":{"exact":{"test":"test-1","owned":["m1"]},"absentPropagatedHeaders":{"` + hdr + `":"p-7"}}}`
 			if rr := post(stage); rr.Code != http.StatusOK {
 				t.Fatalf("stage status = %d, want 200 (body: %s)", rr.Code, rr.Body.String())
 			}

@@ -829,8 +829,7 @@ func (l *acceptCountingListener) Accept() (net.Conn, error) {
 }
 
 func TestSimulateHTTP_OnGotConnAbortWithAgentRefusalFailsPromptly(t *testing.T) {
-	mode := "unset"
-	mode = "1"
+	mode := "1"
 	for _, kind := range []string{"http1", "stream", "h2c", "h2c-stream"} {
 		for _, errShape := range []string{"plain", "agent-refused"} {
 			for _, ends := range []bool{false, true} {

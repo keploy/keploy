@@ -13,8 +13,7 @@ import (
 // strict/unmarked variables, mixed time+non-time pairs, and minted variables
 // are still refused in both KEPLOY_PROVEN modes.
 func TestTwoValues_TimeByFormAllowsCoincidenceOnlyWhenBothAreProvenTimes(t *testing.T) {
-	mode := "proven_off"
-	mode = "proven_on"
+	mode := "proven_on"
 	t.Run(mode, func(t *testing.T) {
 		const live = "1764900000"
 		t1 := Binding{Name: "created_at", Value: live, Recorded: "1764886801", Mock: "mock-3319", Place: "body.docs.msgs.0.created_at.$numberLong", TimeByForm: true}

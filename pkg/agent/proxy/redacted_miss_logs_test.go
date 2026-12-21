@@ -59,8 +59,7 @@ func TestAMissAtARedactedRecordingLogsNoSecret(t *testing.T) {
 		{"a JSON body that is no object", redactedRecording("/x", "application/json", `{"assertion":"REDACTED_abc","x":"alpha1"}`),
 			"/x", "application/json", `[{"assertion":"` + secret + `","x":"bravo2"}]`, []string{secret}},
 	} {
-		mode, env := "off", ""
-		mode, env = "on", "1"
+		mode, env := "on", "1"
 		t.Run(tc.name+"/"+mode, func(t *testing.T) {
 			_ = env
 			const dst = "10.96.0.9:80"

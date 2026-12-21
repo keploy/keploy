@@ -327,8 +327,7 @@ func TestDecodeHTTP_BackgroundMissMark_NoiseAndLearnedClocks(t *testing.T) {
 	const addr, host = "127.0.0.1:8200", "openbao:8200"
 	at := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
 
-	mode := "proven=unset"
-	mode = "proven=1"
+	mode := "proven=1"
 	t.Run(mode+"/learned_and_user_noise", func(t *testing.T) {
 		rec := httpMockAt("worker-noisy", "POST", host, "/v1/health/run-1?nonce=abc", map[string]string{
 			"Content-Type": "application/json",

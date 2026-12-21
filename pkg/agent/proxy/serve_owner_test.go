@@ -119,8 +119,7 @@ func TestTheStoreSaysWhoseARecordingIsOnlyWhereATestsViewIsInForce(t *testing.T)
 // against the worker: recording start at it. With the switch off nothing is
 // filed: every span is LiveSpan's.
 func TestTheProxyFilesAWorkerServeAsNotTheOpenTestsOwn(t *testing.T) {
-	name := "switch off"
-	name = "switch on"
+	name := "switch on"
 	t.Run(name, func(t *testing.T) {
 		own := exactMock("own", 0, models.LifetimePerTest)
 		own2 := exactMock("own-2", time.Second, models.LifetimePerTest)

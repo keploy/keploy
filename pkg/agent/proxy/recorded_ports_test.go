@@ -261,8 +261,7 @@ func TestAStoredLocalMySQLDestinationIsARecordedPortOnlyUnderTheSwitch(t *testin
 		t.Fatalf("the store keeps %d destinations (%v); want the MySQL one, once", len(seed), err)
 	}
 	decide := replayLocalPorts(t, true, s)
-	want := synhold.Refuse
-	want = synhold.Accept
+	want := synhold.Accept
 	if got := decide(db); got != want {
 		t.Fatalf("a stopped local MySQL the recording reached only inside a test, before its test's staging: %v, want %v", got, want)
 	}
@@ -287,8 +286,7 @@ func TestAMockOfNoKnownDestinationInsideATestCountsForEveryPort(t *testing.T) {
 	}
 	s.Finalize()
 	decide := replayLocalPorts(t, true, s)
-	want := synhold.Refuse
-	want = synhold.Accept
+	want := synhold.Accept
 	if got := decide(local); got != want {
 		t.Fatalf("a local port, beside a mock of no known destination recorded inside a test: %v, want %v", got, want)
 	}

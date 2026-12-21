@@ -76,8 +76,7 @@ func (c *writeSeen) Write(b []byte) (int, error) {
 // returns the miss marked reported, as the connection's end and its log
 // always took it, and the proxy (mockFailed) does not queue it a second time.
 func TestAnHTTPMissIsQueuedBeforeTheAppSeesIts502(t *testing.T) {
-	name := "switch off"
-	name = "switch on"
+	name := "switch on"
 	t.Run(name, func(t *testing.T) {
 		v := ""
 		v = "1"

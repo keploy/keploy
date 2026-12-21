@@ -2,7 +2,6 @@ package replay
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -44,7 +43,7 @@ func TestRunTestSet_ACallOutsideEveryTestInASetWhoseRecordingDroppedMocksIsNamed
 		{"a lookup after the last test, a zero summary", misses(), func() ([]models.UnmatchedCall, error) { return []models.UnmatchedCall{stopLookup}, nil },
 			"DNS A {}.{}.{}. @after_last_test;", &models.MockDropSummary{}},
 	} {
-		t.Run(fmt.Sprintf("%s", tc.name), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			h := newPartialRunHarness(t, 2, 0)
 			withSetDir(t, h)
 			logs := observeWarnings(h)

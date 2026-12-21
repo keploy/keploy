@@ -181,13 +181,11 @@ func TestRunTestSet_AStartupFetchIsNamedOutsideEveryTestOnlyWhereItFailsNothing(
 			t.Fatalf("test %s is %s with %+v; a start-up call is no test's", r.TestCaseID, r.Status, r.FailureInfo.UnmatchedCalls)
 		}
 	}
-	wantShaped := "DNS A {}.{}.{}. @before_first_test;HTTP GET /{}/{} @before_first_test;"
-	wantWhole := "DNS A orders-db.staging.internal. ;HTTP GET /v1/config 10.20.30.40:8080;"
 	if status != models.TestSetStatusFailed || len(rep.UnclaimedCalls) != 1 || rep.UnclaimedCalls[0].ActualSummary != "GET /v1/config" {
 		t.Fatalf("status %s, unclaimed %+v; under the switch the fetch fails the set", status, rep.UnclaimedCalls)
 	}
-	wantShaped = "DNS A {}.{}.{}. @before_first_test;"
-	wantWhole = "DNS A orders-db.staging.internal. ;"
+	wantShaped := "DNS A {}.{}.{}. @before_first_test;"
+	wantWhole := "DNS A orders-db.staging.internal. ;"
 	if got := calledShaped(rep.OutsideTestMisses); got != wantShaped {
 		t.Fatalf("the report names %s outside every test, want %s", got, wantShaped)
 	}

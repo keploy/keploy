@@ -194,8 +194,7 @@ func TestRunTestSet_HookVerdictsDriveTheSet(t *testing.T) {
 			h.replayer.hookImpl = verdictHooks{prHooks: hooks, set: tc.set}
 
 			status := h.run(t)
-			wantStatus, wantF := tc.off, tc.offF
-			wantStatus, wantF = tc.on, tc.onF
+			wantStatus, wantF := tc.on, tc.onF
 			rep := h.report.report
 			if status != wantStatus || rep.Failure != wantF || rep.Success+rep.Failure != 2 {
 				t.Fatalf("set %s (passed %d, failed %d); want %s with %d failed", status, rep.Success, rep.Failure, wantStatus, wantF)
@@ -214,8 +213,7 @@ func TestRunTestSet_StreamingTestFailsOnAnUnconsumedTestMock(t *testing.T) {
 	mappedTo(h, sessionTierHTTP("mock-1"))
 
 	status := h.run(t)
-	want, wantSet := models.TestStatusPassed, models.TestSetStatusPassed
-	want, wantSet = models.TestStatusFailed, models.TestSetStatusFailed
+	want, wantSet := models.TestStatusFailed, models.TestSetStatusFailed
 	got := resultOf(t, h, "test-1")
 	if got.Status != want || status != wantSet {
 		t.Fatalf("test %s, set %s; want %s, %s", got.Status, status, want, wantSet)
@@ -456,8 +454,7 @@ func TestRunTestSet_AStreamedTestWithAnUnconsumedTestMockIsNeverObsolete(t *test
 			h.r.logger = zap.New(core)
 			// Its console is pinned in TestRunTestSet_AProvenFailurePrintsNoPassLine.
 			st := h.run(t)
-			want := c.off
-			want = models.TestStatusFailed
+			want := models.TestStatusFailed
 			if r := h.result(t, "test-1"); r.Status != want {
 				t.Fatalf("test-1: %s, want %s — %s", r.Status, want, why(r))
 			}
