@@ -794,7 +794,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 		// Print the differences
 		if emitFailureLogs {
 			for _, why := range patternWhys {
-				logger.Warn("a keploy.yml noise pattern does not excuse a field", zap.String("testCase", tc.Name), zap.String("reason", why))
+				logger.Warn("a noise pattern does not excuse a field", zap.String("testCase", tc.Name), zap.String("reason", why))
 			}
 			_, err := newLogger.Printf(logs)
 			if err != nil {
@@ -1086,17 +1086,17 @@ func grpcPatternWhy(field string, pats []string, d grpcDiff) string {
 		return ""
 	}
 	if d.missing {
-		return matcher.PatternWhy(field, pats, "live", "absent")
+		return matcher.ResponsePatternWhy(field, pats, "live", "absent")
 	}
 	recorded, live := d.Expected, d.Actual
 	if d.held != nil {
 		recorded, live = d.held[0], d.held[1]
 	}
 	if ok, _ := matcher.MatchesAnyRegex(live, pats); !ok {
-		return matcher.PatternWhy(field, pats, "live", grpcShape(live, d.number))
+		return matcher.ResponsePatternWhy(field, pats, "live", grpcShape(live, d.number))
 	}
 	if ok, _ := matcher.MatchesAnyRegex(recorded, pats); !ok {
-		return matcher.PatternWhy(field, pats, "recorded", grpcShape(recorded, d.number))
+		return matcher.ResponsePatternWhy(field, pats, "recorded", grpcShape(recorded, d.number))
 	}
 	return ""
 }

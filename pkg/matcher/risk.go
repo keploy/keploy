@@ -260,7 +260,7 @@ func ComputeFailureAssessmentJSON(expJSON, actJSON string, bodyNoise map[string]
 		assess.Risk = models.Medium
 	}
 
-	// A field keploy.yml's noise lets vary only within patterns is compared
+	// A field the noise applied to this test lets vary only within patterns is compared
 	// when a side's value is outside them: name the field, the patterns and
 	// that side, as mock matching does.
 	changed := slices.Concat(removed, typeChanges, valueChanges, added)
