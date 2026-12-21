@@ -286,33 +286,31 @@ func (r *mysqlPortRegistry) LearnHinted(dstAddr string) bool {
 	return true
 }
 
-// recordedEndpointMoved reports whether a destination on a port the recording
+// RecordedEndpointMoved reports whether a destination on a port the recording
 // never saw is one of the recording's MySQL destinations with its port moved:
 //
-//   - a container (isContainer): its key must be one a recorded MySQL mock was
+//   - A container (isContainer): its key must be one a recorded MySQL mock was
 //     stamped with. The key decides, never the address — another container
-//     published on the recorded host is another dependency — and a container
-//     whose configuration could not be read (key "") is no match. A recording
-//     made without container names (named false: no mock of its test set
-//     carries a container stamp, containerkey.RecordingNamesContainers) knows
-//     its MySQL only by its address: a container target then matches by host,
-//     as without the switch.
-//   - anything else, where the replay names containers (keyed, the proven
-//     switch): its host must be one the recording reached MySQL on outside a
-//     container. A host a container was recorded on says nothing about a
-//     host-native service on it.
-//   - anything else, where it does not: its host must be one the recording
-//     reached MySQL on, container or not; the address is all there is.
+//     published on the recorded host is another dependency — and a container whose
+//     configuration could not be read (key "") is no match.
+//   - Anything else, where the replay names containers (keyed, the proven
+//
+// Switch): its host must be one the recording reached MySQL on outside a
+// container. A host a container was recorded on says nothing about a host-
+// native service on it.
+//   - Anything else, where it does not: its host must be one the recording
+//
+// Reached MySQL on, container or not; the address is all there is.
 //
 // A host never matches when shared says every service on its machine is
 // reached at it (Proxy.sharedHost): this machine, or the Docker host at the
 // container's gateway, at the address /etc/hosts gives host.docker.internal,
 // or at an address of its own the keploy CLI gave the agent. A moved port
-// there says nothing about which service it
-// is, and greeting would race a client-first client there to its first bytes.
-// A MySQL moved to another port of it is listed in mysqlPorts. shared is asked
-// only of a host the recording holds, and outside the registry's lock: it
-// reads the network namespace. why names the match, for the warning.
+// there says nothing about which service it is, and greeting would race a
+// client-first client there to its first bytes. A MySQL moved to another port
+// of it is listed in mysqlPorts. shared is asked only of a host the recording
+// holds, and outside the registry's lock: it reads the network namespace. why
+// names the match, for the warning.
 func (r *mysqlPortRegistry) recordedEndpointMoved(host netip.Addr, key, legacy string, isContainer, keyed, named bool, shared func(netip.Addr) bool) (why string, ok bool) {
 	why, byHost, ok := r.recordedEndpoint(host, key, legacy, isContainer, keyed, named)
 	if ok && byHost && shared(host) {
@@ -336,9 +334,6 @@ func (r *mysqlPortRegistry) recordedEndpoint(host netip.Addr, key, legacy string
 		if _, ok := r.mockKeys[legacy]; ok && key != "" && containerkey.SameKey(legacy, key, legacy) {
 			return "the container the recording reached MySQL in (" + key + ")", false, true
 		}
-		// A recording made without container names knows its MySQL only by
-		// its address: a container on that host with the port moved is it,
-		// as far as the recording can tell, as with the switch off.
 		if named {
 			return "", false, false
 		}
@@ -790,46 +785,46 @@ func (p *Proxy) probeMysql(
 	return probe, err
 }
 
-// probeMysqlRecord answers, for a record, whether the destination speaks
-// MySQL by what the connection itself does first. A MySQL client sends
-// nothing until its server greets it, and mysqld greets the moment it
-// accepts; every other protocol keploy records is opened by its client,
-// though some servers send something at accept too (an HTTP/2 server's
-// SETTINGS). So the upstream is reached at once, both ends are read from
-// the start, and whichever speaks first decides:
+// ProbeMysqlRecord answers, for a record, whether the destination speaks MySQL
+// by what the connection itself does first. A MySQL client sends nothing until
+// its server greets it, and mysqld greets the moment it accepts; every other
+// protocol keploy records is opened by its client, though some servers send
+// something at accept too (an HTTP/2 server's SETTINGS). So the upstream is
+// reached at once, both ends are read from the start, and whichever speaks
+// first decides:
 //
-//   - the client: not MySQL. Its bytes go on to generic dispatch the moment
-//     they arrive, so its first request reaches its parser, and is stamped,
-//     when the application sent it.
-//   - the upstream: MySQL if its greeting is a HandshakeV10, read until
-//     MySQL.MatchType's answer on it can no longer change (greetingDecided).
-//     Under the switch, a refusal at accept (refusalAtAccept): relayed,
-//     the port learning nothing. A server-first protocol's greeting
-//     (serverFirstGreeting), whose client waits to be greeted
-//     (reasonServerFirst): relayed from its greeting. Any other: not MySQL,
-//     dispatched on the client's bytes.
-//   - the upstream closing without a word: not MySQL (mysqld never does).
+//   - The client: not MySQL. Its bytes go on to generic dispatch the moment
 //
-// No clock decides anything: until one end speaks or closes, or the run
-// ends, the connection is idle, as it is without keploy — a pool's
-// connection opened at startup and first used minutes later. The probe
-// used to wait for 250ms of client silence and then up to 2s for a
-// greeting, with the client's first bytes unread meanwhile, so a pooled
-// connection first used inside that time had its call held back and
-// stamped late, and recorded against the next test.
+// They arrive, so its first request reaches its parser, and is stamped, when
+// the application sent it.
+//   - The upstream: MySQL if its greeting is a HandshakeV10, read until
 //
-// The upstream is the connection dialled while the application's handshake
-// was held (pre), which is the application's own; without one it is dialled
-// here, when the application's connect reached the proxy, and handed on
+// MySQL.MatchType's answer on it can no longer change (greetingDecided). A
+// refusal at accept (refusalAtAccept): relayed, the port learning nothing. A
+// server-first protocol's greeting (serverFirstGreeting), whose client waits
+// to be greeted (reasonServerFirst): relayed from its greeting. Any other: not
+// MySQL, dispatched on the client's bytes.
+//   - The upstream closing without a word: not MySQL (mysqld never does).
+//
+// No clock decides anything: until one end speaks or closes, or the run ends,
+// the connection is idle, as it is without keploy — a pool's connection opened
+// at startup and first used minutes later. The probe used to wait for 250ms of
+// client silence and then up to 2s for a greeting, with the client's first
+// bytes unread meanwhile, so a pooled connection first used inside that time
+// had its call held back and stamped late, and recorded against the next test.
+//
+// The upstream is the connection dialled while the application's handshake was
+// held (pre), which is the application's own; without one it is dialled here,
+// when the application's connect reached the proxy, and handed on
 // (mysqlProbe.Predialed) so the destination still sees one connection.
 //
-// hint, when not empty, is why the port names MySQL (a built-in default, or a
+// Hint, when not empty, is why the port names MySQL (a built-in default, or a
 // port learned or derived): the reason a MySQL verdict carries. On such a port
 // only a client that speaks first, or a destination whose first bytes are a
 // client-first protocol's server's (clientFirstPreamble), is not MySQL;
 // anything else the destination does first (a greeting of any kind, an ERR
-// packet in place of the handshake, closing) takes the MySQL path, as the
-// port alone took it before. The port is not learned again.
+// packet in place of the handshake, closing) takes the MySQL path, as the port
+// alone took it before. The port is not learned again.
 func (p *Proxy) probeMysqlRecord(
 	ctx context.Context,
 	srcConn net.Conn,

@@ -226,16 +226,13 @@ const (
 	MockNamePostgresV3Session = "PostgresV3Session"
 )
 
-// StartupMockTestCaseWindow is the number of leading UNIQUE recorded test cases
-// whose mocks are treated as "startup mocks". Every mock captured from app boot
-// up to and including the recording of the Nth unique test case is preserved
-// wholesale: it is exempt from the record-side static-dedup pruning (so dedup
-// effectively begins at test N+1) and from replay-side RemoveUnusedMocks
-// pruning. The record side keys off this via SyncMockManager.resolvedTestCount
-// (it tags such mocks TestModeInfo.IsStartup); the replay side derives an
-// equivalent timestamp boundary from the on-disk test cases. Both must agree on
-// N, so it lives here as the single source of truth. Fixed in code rather than
-// exposed as a flag — change here to retune.
+// StartupMockTestCaseWindow is the number of leading UNIQUE recorded test
+// cases whose mocks are treated as "startup mocks". The record side keys off
+// this via SyncMockManager.resolvedTestCount (it tags such mocks
+// TestModeInfo.IsStartup); the replay side derives an equivalent timestamp
+// boundary from the on-disk test cases. Both must agree on N, so it lives here
+// as the single source of truth. Fixed in code rather than exposed as a flag —
+// change here to retune.
 const StartupMockTestCaseWindow = 5
 
 // BootEpochMetadataKey is the Spec.Metadata key carrying the monotonic
@@ -290,13 +287,12 @@ type Mock struct {
 	EndedInstance uint32 `json:"-" yaml:"-" bson:"-"`
 	Start         string `json:"start,omitempty" yaml:"start,omitempty" bson:"start,omitempty"`
 	StartRef      string `json:"-" yaml:"-" bson:"-"`
-	// Origin is, where the call came from: the clock
-	// its ReqTimestampMock is on, and the process that made it. Only a record
-	// under the switch sets it; a file's is read and
-	// carried whatever the switch (models.Origin). A recording's file holds it
-	// as its document's origin block (yaml.NetworkTrafficDoc.Origin), so it is
-	// yaml "-" here. Set it whole, never edit one in place: ShallowCopy shares
-	// it, as it shares Spec's pointers.
+	// Origin is, where the call came from: the clock its ReqTimestampMock is on,
+	// and the process that made it. Only a record sets it; a file's is read and
+	// carried whatever (models.Origin). A recording's file holds it as its
+	// document's origin block (yaml.NetworkTrafficDoc.Origin), so it is yaml "-"
+	// here. Set it whole, never edit one in place: ShallowCopy shares it, as it
+	// shares Spec's pointers.
 	Origin *Origin `json:"origin,omitempty" yaml:"-" bson:"origin,omitempty"`
 	// Instance is, the keploy instance (a test
 	// worker's) the process that made the call was in when it connected,
@@ -538,14 +534,13 @@ type TestModeInfo struct {
 	// (mockdb's clearRuntimeOnly), so a disk-loaded mock never carries it.
 	IsStartup bool `json:"-" bson:"-"`
 
-	// Concurrent is, on a copy exact serving serves an open test
-	//, set for a recording the test shares with the tests whose
-	// requests were open beside its own at record time
-	// (ExactServing.Concurrent): a candidate, answered at most once in the
-	// staging by whichever of them makes its call, never required of the
-	// test. Its matcher prefers the test's own recordings to it. Runtime-only,
-	// like the fields above. It sits in IsStartup's padding, which leaves room
-	// for RepeatRead: a Mock stays in its size class.
+	// Concurrent is, on a copy exact serving serves an open test set for a
+	// recording the test shares with the tests whose requests were open beside
+	// its own at record time (ExactServing.Concurrent): a candidate, answered at
+	// most once in the staging by whichever of them makes its call, never
+	// required of the test. Its matcher prefers the test's own recordings to it.
+	// Runtime-only, like the fields above. It sits in IsStartup's padding, which
+	// leaves room for RepeatRead: a Mock stays in its size class.
 	Concurrent bool `json:"-" bson:"-"`
 
 	// readThroughState caches the result of ReadThroughKey validation for
@@ -574,10 +569,10 @@ type TestModeInfo struct {
 	// size class.
 	IsAsyncLane bool `json:"-" yaml:"-" bson:"-"`
 
-	// ServedIn is, on a copy exact serving serves an open test
-	//, the number of that test's view; zero on every other mock. A
-	// consume of a copy an earlier view served (a previous attempt of the
-	// same test) is refused. Runtime-only, like the fields above.
+	// ServedIn is, on a copy exact serving serves an open test the number of that
+	// test's view; zero on every other mock. A consume of a copy an earlier view
+	// served (a previous attempt of the same test) is refused. Runtime-only, like
+	// the fields above.
 	ServedIn uint64 `json:"-" bson:"-"`
 
 	// StagedSet is the agent's test-set generation whose staging pooled the
@@ -587,16 +582,15 @@ type TestModeInfo struct {
 	// mock names. Runtime-only, like the fields above.
 	StagedSet uint64 `json:"-" bson:"-"`
 
-	// RepeatRead is, on a test's own recording under exact serving
-	//, the repeated read the replay named it in
-	// (ScopeTableReq.RepeatReads, MarkRepeatReads): the test recorded that
-	// read at least twice, every time with one answer. Exact serving
-	// answers such a read once more than recorded, and does not charge one
-	// of its recordings left unmade (one fewer). Two reads the replay names
-	// alike are two reads (RepeatReadMark.At). nil, no read, on every other
-	// recording (ReadMark). The recordings of one read share one mark: set
-	// it whole, never edit one in place, as ShallowCopy shares it.
-	// Runtime-only, like the fields above.
+	// RepeatRead is, on a test's own recording under exact serving the repeated
+	// read the replay named it in (ScopeTableReq.RepeatReads, MarkRepeatReads):
+	// the test recorded that read at least twice, every time with one answer.
+	// Exact serving answers such a read once more than recorded, and does not
+	// charge one of its recordings left unmade (one fewer). Two reads the replay
+	// names alike are two reads (RepeatReadMark.At). nil, no read, on every other
+	// recording (ReadMark). The recordings of one read share one mark: set it
+	// whole, never edit one in place, as ShallowCopy shares it. Runtime-only,
+	// like the fields above.
 	RepeatRead *RepeatReadMark `json:"-" bson:"-"`
 }
 
@@ -693,15 +687,13 @@ type MockSpec struct {
 	// generic GenericRequests / GenericResponses payload slices above,
 	// like Redis/Kafka — so OSS core needs no Aerospike-specific field.
 
-	// ReqBodyNoise is the single, kind-agnostic home for field-path request-body
-	// noise detected during schema-based auto-replay matching
-	// (config.Test.SchemaNoiseDetection). EVERY parser stores it here — HTTP and
-	// non-HTTP (Pulsar/Kafka/Redis/…) alike — so the learn/enforce flow is
-	// uniform across protocols (see pkg/agent/proxy/integrations/schemanoise).
-	// fieldpath ("body.user.id") -> regex list, where an empty list means
-	// "ignore this whole field". Distinct from Mock.Noise ([]string value-regexes
-	// written by the enterprise obfuscator): this records which request-body
-	// fields drift between recording and replay.
+	// EVERY parser stores it here — HTTP and non-HTTP (Pulsar/Kafka/Redis/…)
+	// alike — so the learn/enforce flow is uniform across protocols (see
+	// pkg/agent/proxy/integrations/schemanoise). fieldpath ("body.user.id") ->
+	// regex list, where an empty list means "ignore this whole field". Distinct
+	// from Mock.Noise ([]string value-regexes written by the enterprise
+	// obfuscator): this records which request-body fields drift between recording
+	// and replay.
 	ReqBodyNoise map[string][]string `json:"ReqBodyNoise,omitempty" yaml:"req_body_noise,omitempty" bson:"req_body_noise,omitempty"`
 
 	// Correlations records request→response value echoes on this dependency mock
@@ -1394,13 +1386,10 @@ type MockState struct {
 	// workloads whose recorder classifies handshake / pool-warmup /
 	// catalog probes as session-tier (#empty-mapping bug).
 	Lifetime Lifetime `json:"lifetime,omitempty"`
-	// ReqBodyNoise carries field-path request-body noise detected during
-	// schema-based auto-replay matching (config.Test.SchemaNoiseDetection)
-	// back from the agent to the replay service so UpdateMocks /
-	// PersistMockNoise can persist it onto the mock. HTTP mocks store it on
-	// HTTPReq.ReqBodyNoise; non-HTTP integrations (Pulsar/Kafka/Redis/Generic)
-	// store it on the kind-agnostic MockSpec.ReqBodyNoise field. fieldpath
-	// ("body.user.id") -> regex list; empty list means "ignore the whole field".
+	// HTTP mocks store it on HTTPReq.ReqBodyNoise; non-HTTP integrations
+	// (Pulsar/Kafka/Redis/Generic) store it on the kind-agnostic
+	// MockSpec.ReqBodyNoise field. fieldpath ("body.user.id") -> regex list;
+	// empty list means "ignore the whole field".
 	ReqBodyNoise map[string][]string `json:"reqBodyNoise,omitempty"`
 	// CarryOver marks a mock consumed outside the running test's window through
 	// a path that exists for exactly that (see RegisterCarryOver): taken from

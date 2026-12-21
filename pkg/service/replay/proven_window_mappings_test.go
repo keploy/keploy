@@ -152,7 +152,7 @@ func TestRunTestSetUnderTheProvenSwitchCreatesNoMappings(t *testing.T) {
 			offHeldFor: "[test-2]",
 		},
 	} {
-		t.Run(fmt.Sprintf("%s/switch %v", tc.name, true), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			core, logs := observer.New(zap.InfoLevel)
 			h := newMappingRunHarness(t, 2)
 			pinWindows(h)

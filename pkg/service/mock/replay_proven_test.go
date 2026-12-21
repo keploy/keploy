@@ -425,20 +425,17 @@ func TestAReplayWhoseAgentDidNotFinishItsEndIsKeploysFailure(t *testing.T) {
 	cause := errors.New("the agent could not write the row of /usr/bin/curl (pid 41), a program off the run's clock: no space left on device")
 	said := "keploy's agent did not finish checking the run's tests: " + cause.Error()
 	for _, c := range []struct {
-		proven     bool
 		learn      bool
 		runner     models.AppError
 		wantExit   int
 		wantRunner int
 	}{
-		{true, false, models.AppError{AppErrorType: models.ErrAppStopped}, utils.ExitKeployError, 0},
-		{true, false, models.AppError{AppErrorType: models.ErrCommandError, ExitCode: 3}, 3, 3},
-		{true, true, models.AppError{AppErrorType: models.ErrCommandError, ExitCode: 3}, 3, 3},
+		{false, models.AppError{AppErrorType: models.ErrAppStopped}, utils.ExitKeployError, 0},
+		{false, models.AppError{AppErrorType: models.ErrCommandError, ExitCode: 3}, 3, 3},
+		{true, models.AppError{AppErrorType: models.ErrCommandError, ExitCode: 3}, 3, 3},
 	} {
-		t.Run(fmt.Sprintf("proven=%v learn=%v runner=%d", c.proven, c.learn, c.wantRunner), func(t *testing.T) {
-			if c.proven {
-				judgeReplaysForTest(t)
-			}
+		t.Run(fmt.Sprintf("learn=%v runner=%d", c.learn, c.wantRunner), func(t *testing.T) {
+			judgeReplaysForTest(t)
 			instr := newInstr(t, agentUpFromSetup, false, c.runner)
 			settler := &settlingInstr{composeInstr: instr, err: cause}
 			err := replayThrough(t, instr, settler, utils.Native, "", func(cfg *config.Config) { cfg.Test.Learn = c.learn })
@@ -447,13 +444,6 @@ func TestAReplayWhoseAgentDidNotFinishItsEndIsKeploysFailure(t *testing.T) {
 			r := mustReceipt(t, filepath.Join(wd, "keploy"))
 			require.Equal(t, c.wantExit, r.ExitCode)
 			require.Equal(t, c.wantRunner, r.RunnerExitCode, "the test command's own exit was not kept")
-			if !c.proven {
-				require.NoError(t, err)
-				require.Zero(t, settler.calls, "the end-of-run hook was called with the switch off")
-				require.Empty(t, r.FailedBy)
-				require.Equal(t, 1, r.Consumed)
-				return
-			}
 			require.Equal(t, 1, settler.calls, "the end-of-run hook was not called once")
 			require.EqualError(t, err, "keploy did not complete the run: "+said)
 			require.Equal(t, FailedByKeploy, r.FailedBy, "a run whose agent did not finish its end was judged")

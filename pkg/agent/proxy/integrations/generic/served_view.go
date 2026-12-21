@@ -8,32 +8,31 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-// stateServed says what F's serve of m, the recording fuzzyMatch just
-// consumed for the request sent (in the pieces the connection's reads
-// returned), gave the application, as the learn step reads a recording F
-// served (learn.Order.ServedView). F answers with m's recorded answer whole,
-// so the serve is m's recording byte for byte
-// (learn.Tracker.ServedMockAsRecorded) where sent is m's recorded request
-// byte for byte (sentAsRecorded); otherwise the view of m with the request
-// as sent (learn.Tracker.ServedMockLive, servedView). Under the switch every
-// serve is exact, from whichever view is in force: a test's own exchange
-// while its test is open; a connection's first stated session, which is
-// protocol-phase and shown in every view (the pool's between tests, an open
-// test's alike); any other reusable recording a view shows (between tests
-// the pool's slice; in an open test its worker scope, or the pool under the
-// background rules). Exact serving answers only the recorded bytes by this
+// StateServed says what F's serve of m, the recording fuzzyMatch just consumed
+// for the request sent (in the pieces the connection's reads returned), gave
+// the application, as the learn step reads a recording F served
+// (learn.Order.ServedView). F answers with m's recorded answer whole, so the
+// serve is m's recording byte for byte (learn.Tracker.ServedMockAsRecorded)
+// where sent is m's recorded request byte for byte (sentAsRecorded); otherwise
+// the view of m with the request as sent (learn.Tracker.ServedMockLive,
+// servedView). Every serve is exact, from whichever view is in force: a test's
+// own exchange while its test is open; a connection's first stated session,
+// which is protocol-phase and shown in every view (the pool's between tests,
+// an open test's alike); any other reusable recording a view shows (between
+// tests the pool's slice; in an open test its worker scope, or the pool under
+// the background rules). Exact serving answers only the recorded bytes by this
 // same compare (findExactMatch), so there every serve is stated as recorded.
-// Without an exact view (never under the switch once the agent has staged a
-// set) the view is stated for a request only like the recording (a
-// similarity), one that differs from it where its recorded piece is
-// obfuscated (noise, never compared there), or one whose bytes differ from
-// the recorded piece's though they read as the text the recording stores it
-// in (a binary piece's base64 text: the text compare serves it). Without a
-// statement a later call of the set reads m as a serve no adapter stated,
-// and refuses every changed value that may stand there. It is told after the
-// consume, which numbered the serve, before F writes the answer: a write
-// that fails gives the application less than the stated view, which only
-// refuses more. (integrations.TellServed).
+// Without an exact view (never once the agent has staged a set) the view is
+// stated for a request only like the recording (a similarity), one that
+// differs from it where its recorded piece is obfuscated (noise, never
+// compared there), or one whose bytes differ from the recorded piece's though
+// they read as the text the recording stores it in (a binary piece's base64
+// text: the text compare serves it). Without a statement a later call of the
+// set reads m as a serve no adapter stated, and refuses every changed value
+// that may stand there. It is told after the consume, which numbered the
+// serve, before F writes the answer: a write that fails gives the application
+// less than the stated view, which only refuses more.
+// (integrations.TellServed).
 func stateServed(ctx context.Context, m *models.Mock, sent [][]byte) {
 	integrations.TellServed(ctx, m, func() (func() (*models.Mock, error), string, bool) {
 		if sentAsRecorded(m, sent) {

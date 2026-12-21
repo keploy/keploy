@@ -12,17 +12,17 @@ import (
 
 // A RECORDING WHOSE STOP KILLED THE APP SAYS SO (P101-b-k).
 //
-// keploy's stop of the app at the recording's end
-// says when it had to kill it: the app had not exited when the stop's grace
-// ran out (models.AppError.StopKilled). What the app would have done as it
-// stopped, a shutdown publish or a final flush, is then not in the recording.
-// A replay whose stop lets the app finish its shutdown makes those calls, and
-// finds no mock for them. Judged, they would fail the set on what record's
-// grace cut, which depends on the recording host's load. So the test-set's
-// config says why its recording's stop killed (models.TestSet.RecordStopKilled),
-// and a replay under the switch does not judge a call the app makes after
-// the set's last test that no mock answered: the set is not judged, and the
-// report names the recording's kill.
+// Keploy's stop of the app at the recording's end says when it had to kill it:
+// the app had not exited when the stop's grace ran out
+// (models.AppError.StopKilled). What the app would have done as it stopped, a
+// shutdown publish or a final flush, is then not in the recording. A replay
+// whose stop lets the app finish its shutdown makes those calls, and finds no
+// mock for them. Judged, they would fail the set on what record's grace cut,
+// which depends on the recording host's load. So the test-set's config says
+// why its recording's stop killed (models.TestSet.RecordStopKilled), and a
+// replay does not judge a call the app makes after the set's last test that no
+// mock answered: the set is not judged, and the report names the recording's
+// kill.
 
 // noteStopKilled keeps why the app's run says its stop had to kill it.
 func noteStopKilled(to *atomic.Pointer[string], appErr models.AppError) {

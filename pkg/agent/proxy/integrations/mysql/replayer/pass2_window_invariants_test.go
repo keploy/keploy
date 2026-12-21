@@ -108,19 +108,15 @@ func runStuckInFlightBoundaryScenario(t *testing.T, windowed, stuck bool, twinAt
 // restore of dirty served mocks: the next test MUST serve identical results to
 // the unlimited retain path in both KEPLOY_PROVEN modes.
 func TestPass2Window_StuckInFlightBoundarySameResults(t *testing.T) {
-	mode := "1"
-	t.Run("PROVEN="+mode, func(t *testing.T) {
-		_ = mode
-		for _, twinAt := range []time.Duration{10 * time.Second, 30 * time.Second, 200 * time.Second} {
-			for _, stuck := range []bool{false, true} {
-				u := runStuckInFlightBoundaryScenario(t, false, stuck, twinAt)
-				w := runStuckInFlightBoundaryScenario(t, true, stuck, twinAt)
-				if fmt.Sprint(u) != fmt.Sprint(w) {
-					t.Errorf("PROVEN=%s twinAt=%v stuck=%v: windowed served differently from unlimited:\n unlimited=%v\n windowed =%v", mode, twinAt, stuck, u, w)
-				}
+	for _, twinAt := range []time.Duration{10 * time.Second, 30 * time.Second, 200 * time.Second} {
+		for _, stuck := range []bool{false, true} {
+			u := runStuckInFlightBoundaryScenario(t, false, stuck, twinAt)
+			w := runStuckInFlightBoundaryScenario(t, true, stuck, twinAt)
+			if fmt.Sprint(u) != fmt.Sprint(w) {
+				t.Errorf("twinAt=%v stuck=%v: windowed served differently from unlimited:\n unlimited=%v\n windowed =%v", twinAt, stuck, u, w)
 			}
 		}
-	})
+	}
 }
 
 // TestPass2Window_UnreadableSpillFailsClosed verifies that an unreadable

@@ -73,22 +73,12 @@ func (s paramsSvc) TestVariables() ([]models.VariableBinding, bool) {
 // switch off nothing is forgotten. The scope begins as the new pool goes in,
 // in one step (testCaseOpener).
 func TestAMockFilterStartsATestsVariables(t *testing.T) {
-	for _, tc := range []struct {
-		proven string
-		want   string
-	}{
-		{"1", "filter reset bind:id=u1"},
-	} {
-		t.Run("KEPLOY_PROVEN="+tc.proven, func(t *testing.T) {
-			_ = tc.proven
-			var events []string
-			a := &Agent{logger: zap.NewNop(), svc: paramsSvc{events: &events}}
-			rec := httptest.NewRecorder()
-			a.UpdateMockParams(rec, httptest.NewRequest(http.MethodPost, "/agent/updatemockparams", strings.NewReader(`{"filterParams":{"variables":[{"name":"id","value":"u1","recorded":"u0","mock":"test case t","place":"request"}]}}`)))
-			if rec.Code != http.StatusOK || strings.Join(events, " ") != tc.want {
-				t.Fatalf("status %d, events %v; want 200 and %q", rec.Code, events, tc.want)
-			}
-		})
+	var events []string
+	a := &Agent{logger: zap.NewNop(), svc: paramsSvc{events: &events}}
+	rec := httptest.NewRecorder()
+	a.UpdateMockParams(rec, httptest.NewRequest(http.MethodPost, "/agent/updatemockparams", strings.NewReader(`{"filterParams":{"variables":[{"name":"id","value":"u1","recorded":"u0","mock":"test case t","place":"request"}]}}`)))
+	if rec.Code != http.StatusOK || strings.Join(events, " ") != "filter reset bind:id=u1" {
+		t.Fatalf("status %d, events %v; want 200 and %q", rec.Code, events, "filter reset bind:id=u1")
 	}
 }
 

@@ -100,10 +100,9 @@ type readyWatch struct {
 	cpu cpuTally
 }
 
-// startProvenReady starts the readiness watch for
-// keploy test only, and returns the agent-info flag that turns the kernel's
-// side on: the programs first, then the flag. With the switch off nothing is
-// attached and no flag is returned.
+// StartProvenReady starts the readiness watch for keploy test only, and
+// returns the agent-info flag that turns the kernel's side on: the programs
+// first, then the flag.
 func (h *Hooks) startProvenReady(cg string, docker bool, mode models.Mode) (uint32, error) {
 	if mode != models.MODE_TEST {
 		// Only keploy test waits on it: elsewhere its fork and exec
@@ -330,13 +329,13 @@ func (w *readyWatch) snapshot(clientPID uint32, clientPIDNS string, since uint64
 	return out, nil
 }
 
-// registerSelf has the kernel record the agent's mount namespace
-// (ready_agent_mntns): one TCP bind of the agent's own, once the switch's
-// flag is set, in Docker mode (native mode's members are the client's
-// descendants, whatever their namespaces). There what runs in the agent's
-// container (keploy-agent's healthcheck, an exec every interval) shares the
-// application's network namespace, and until the kernel knows the agent's
-// container it takes nothing for a member.
+// RegisterSelf has the kernel record the agent's mount namespace
+// (ready_agent_mntns): one TCP bind of the agent's own, once 's flag is set,
+// in Docker mode (native mode's members are the client's descendants, whatever
+// their namespaces). There what runs in the agent's container (keploy-agent's
+// healthcheck, an exec every interval) shares the application's network
+// namespace, and until the kernel knows the agent's container it takes nothing
+// for a member.
 func (w *readyWatch) registerSelf() error {
 	if !w.docker {
 		return nil

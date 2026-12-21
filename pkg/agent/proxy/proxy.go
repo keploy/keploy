@@ -374,11 +374,8 @@ type Proxy struct {
 	acceptsMu  sync.Mutex
 	acceptsLn  net.Listener
 	acceptsErr error
-	// listenerCounter is the hooks' count of the listener's connections
-	// (SetListenerCounter); nil under the switch off. early holds what the
-	// canary accepted before its own connection, for the accept loop, until
-	// the proxy stops (closeEarly), under earlyMu: the loop's last round can
-	// still be taking one as the stop closes them.
+	// ListenerCounter is the hooks' count of the listener's connections
+	// (SetListenerCounter).
 	listenerCounter agent.ListenerCounter
 	earlyMu         sync.Mutex
 	early           []net.Conn
@@ -401,13 +398,11 @@ type Proxy struct {
 	// inflight keeps every accepted connection, so a test's end, or a read of
 	// its misses, can tell when none holds its calls (inflight.go).
 	inflight inflight
-	// countedFromStart: once the canary had run, before the proxy said it
-	// was ready, the kernel counted the connections to its listener and, for
-	// a proxy that holds its paired connections for their bytes, those bytes
-	// could be read (decideCounted). With the switch off it drops to false,
-	// for good, at the first connection the kernel tied to none of the
-	// application's (dropCounting); the proxy still routes every other
-	// connection by its pairing (usesPairing reads CountedFromStart).
+	// CountedFromStart: once the canary had run, before the proxy said it was
+	// ready, the kernel counted the connections to its listener and, for a proxy
+	// that holds its paired connections for their bytes, those bytes could be
+	// read (decideCounted). The proxy still routes every other connection by its
+	// pairing (usesPairing reads CountedFromStart).
 	countedFromStart atomic.Bool
 
 	// nodataRelayLogged dedupes the "relayed NODATA" Info log to once per
@@ -1672,23 +1667,23 @@ func (p *Proxy) recordMySQLOutgoing(
 	// before ever reaching it — so without this check KEPLOY_DISABLE_PARSING /
 	// SIGUSR1 / the admin endpoint silently did NOTHING for MySQL on its normal
 	// route. probeMysql routes MySQL on MysqlPorts (3306 and 4000 by default)
-	// here, so the probe branch IS the common MySQL path: an operator set the
-	// switch, restarted, and every MySQL connection was still parsed.
+	// here, so the probe branch IS the common MySQL path: an operator set
+	// restarted, and every MySQL connection was still parsed.
 	//
 	// Gated here rather than at the call site so it covers every caller of this
-	// dispatch function and is reachable from a test. The probe's connections
-	// are adopted unconditionally by the caller, so they already carry any
-	// bytes it consumed.
+	// dispatch function and is reachable from a test. The probe's connections are
+	// adopted unconditionally by the caller, so they already carry any bytes it
+	// consumed.
 	//
-	// util.RelayRawPassthrough, NOT globalPassThrough, for the reason
+	// Util.RelayRawPassthrough, NOT globalPassThrough, for the reason
 	// relayDeclinedConn spells out below: globalPassThrough never calls
-	// CloseWrite and returns on io.EOF, so a client that does shutdown(SHUT_WR)
-	// — the end-of-request signal for every EOF-delimited exchange — has its
+	// CloseWrite and returns on io.EOF, so a client that does shutdown(SHUT_WR) —
+	// the end-of-request signal for every EOF-delimited exchange — has its
 	// connection torn down instead of receiving the reply. Reproduced on this
-	// exact path before the switch: the app half-closed and read back nothing.
-	// The probe's fast path admits a port listed in MysqlPorts by PORT alone
-	// (no content inspection), so any protocol on those ports reaches here,
-	// including half-closing ones.
+	// exact path before: the app half-closed and read back nothing. The probe's
+	// fast path admits a port listed in MysqlPorts by PORT alone (no content
+	// inspection), so any protocol on those ports reaches here, including half-
+	// closing ones.
 	if util.DefaultKillSwitch.Enabled() {
 		mysqlLogger.Debug("record-mode parsing kill switch tripped; relaying raw",
 			zap.String("parser", string(integrations.MYSQL)),
@@ -2093,10 +2088,7 @@ func (p *Proxy) logStartupServeSummaries() {
 	}
 }
 
-// EndStartupPhase implements agent.StartupPhaseEnder. A staging of the test's
-// mocks ends the phase too, but in older recordings keploy mock replay
-// stages nothing for a test that begins with its worker's pid or has no
-// mapping.
+// EndStartupPhase implements agent.StartupPhaseEnder.
 func (p *Proxy) EndStartupPhase() {
 	if mm := p.getMockManager(); mm != nil {
 		mm.bootPhase.Store(false)
@@ -2623,9 +2615,8 @@ func (p *Proxy) bindContainerKeys(ctx context.Context) {
 
 }
 
-// startContainerKeys starts a session's container keys under the proven
-// switch: fresh scopes, and the local daemon's containers indexed before the
-// app runs (containerkey). Without the switch it does nothing.
+// StartContainerKeys starts a session's container keys: fresh scopes, and the
+// local daemon's containers indexed before the app runs (containerkey).
 func (p *Proxy) startContainerKeys(ctx context.Context) {
 	containerkey.Default.Reset()
 	containerkey.Default.Watch(ctx, p.logger)
@@ -3427,12 +3418,10 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	probeProxy(p.logger, "accept", clientConnID, zap.Int("srcPort", sourcePort))
 
 	p.logger.Debug("Inside handleConnection of proxyServer", zap.Int("source port", sourcePort), zap.Int64("Time", time.Now().Unix()))
-	// When the proxy uses the kernel's pairing (exact serving, or calls
-	// counted from its start: usesPairing), a connection the kernel paired
-	// with the application's carries its own destination, handed over with
-	// the connection itself (pairKey); one it paired with none is refused
-	// under the switch, and with it off is routed by its source port, as it
-	// always was. A paired one never takes a destination by source port,
+	// When the proxy uses the kernel's pairing (exact serving, or calls counted
+	// from its start: usesPairing), a connection the kernel paired with the
+	// application's carries its own destination, handed over with the connection
+	// itself (pairKey). A paired one never takes a destination by source port,
 	// which another connection may share (accepts.go).
 	var err error
 	destInfo, counted := p.pairedDest(srcConn)
@@ -3820,11 +3809,11 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		}
 	}
 	if rule.Mode != models.MODE_TEST && serverFirst {
-		// The destination spoke first with a server-first protocol's
-		// greeting (on a port already learned, the probe looked again at a
-		// destination marked as one), whose client waits to be greeted; or,
-		// under the switch, refused the connection at accept. Relayed from
-		// the greeting, not dispatched on the client's first bytes (P250).
+		// The destination spoke first with a server-first protocol's greeting (on a
+		// port already learned, the probe looked again at a destination marked as
+		// one), whose client waits to be greeted; or refused the connection at
+		// accept. Relayed from the greeting, not dispatched on the client's first
+		// bytes (P250).
 		return p.relayServerFirst(parserCtx, srcConn, dstAddr, predialed, probe.Reason == reasonRefusedAtAccept, p.logger.With(zap.String("Destination Address", dstAddr)))
 	}
 
@@ -5044,33 +5033,35 @@ func (p *Proxy) applyMTLSClientCert(cfg *tls.Config, clientPeerCert *x509.Certif
 	return nil
 }
 
-// applyUpstreamTLSOptions stamps the agent-resolved upstream-TLS trust material
-// onto a RECORD session's OutgoingOptions, so every dial site can read it off
-// the options it already carries instead of reaching back into the Proxy.
-// Record-only by design — see the note in Mock.
+// ApplyUpstreamTLSOptions stamps the agent-resolved upstream-TLS trust
+// material onto a RECORD session's OutgoingOptions, so every dial site can
+// read it off the options it already carries instead of reaching back into the
+// Proxy. Record-only by design — see the note in Mock.
 //
-// The pool is deliberately NOT part of the request the CLI sends: x509.CertPool
-// has only unexported fields, so JSON round-tripping it would deliver a non-nil
-// EMPTY pool to the agent — a trust store that trusts nothing and fails every
-// handshake (see models.OutgoingOptions.UpstreamTLSRootCAs). Only the boolean
-// crosses the wire; the pool is built here, agent-side, from the CA path that
-// travelled over argv.
+// The pool is deliberately NOT part of the request the CLI sends:
+// x509.CertPool has only unexported fields, so JSON round-tripping it would
+// deliver a non-nil EMPTY pool to the agent — a trust store that trusts
+// nothing and fails every handshake (see
+// models.OutgoingOptions.UpstreamTLSRootCAs). Only the boolean crosses the
+// wire; the pool is built here, agent-side, from the CA path that travelled
+// over argv.
 //
 // The agent's own resolution is AUTHORITATIVE; the request's boolean is not
 // OR-ed in. Two reasons, and both are about not producing silent mock loss:
 //
 //   - An OR can only ever add verification, never remove it, which is what
-//     made `--upstream-tls-verify=false` unable to switch off a keploy.yml
-//     `verify: true` on a native run while it worked under docker. Precedence
-//     has to be resolved in exactly one place — resolveUpstreamTLSConfig — and
-//     this is the consumer of that decision, not a second opinion on it.
+//
+// Precedence has to be resolved in exactly one place —
+// resolveUpstreamTLSConfig — and this is the consumer of that decision, not a
+// second opinion on it.
 //   - A request that asks to verify against an agent that resolved NO trust
-//     material (never configured, or the CA failed to load) would verify with
-//     Go's default roots and the operator's private CA silently absent — the
-//     dest handshake then fails, the supervisor falls through to raw
-//     passthrough, the app keeps working and the mock is DROPPED. That is the
-//     exact outcome the load-failure path exists to prevent, so it is refused
-//     here too, loudly, naming the configured CA path.
+//
+// Material (never configured, or the CA failed to load) would verify with Go's
+// default roots and the operator's private CA silently absent — the dest
+// handshake then fails, the supervisor falls through to raw passthrough, the
+// app keeps working and the mock is DROPPED. That is the exact outcome the
+// load-failure path exists to prevent, so it is refused here too, loudly,
+// naming the configured CA path.
 func (p *Proxy) applyUpstreamTLSOptions(opts *models.OutgoingOptions) {
 	p.loadUpstreamTLSTrustAnchors()
 
@@ -5278,41 +5269,34 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 		LogKeys: models.LogKeys(ctx),
 	}
 	p.ensureHandshakeHold(rule)
-	// What a connection under the session needs is set up before the
-	// session takes effect, as Record does: a mock manager above all (the
-	// first session's had none, and a connection under it was dropped).
+	// What a connection under the session needs is set up before the session
+	// takes effect, as Record does: a mock manager above all (the first session's
+	// had none, and a connection under it was dropped).
 	//
-	// Reuse the existing MockManager when this proxy has already been
-	// put into mock mode at least once. Replay calls Mock() per test-set
-	// (Agent.MockOutgoing → Proxy.Mock); allocating a fresh MockManager
-	// on every call strands long-lived parser goroutines on the previous
-	// instance. The postgres-v3 replayer's runLoop is the canonical
-	// case — its PerTestProvider/SessionProvider/StartupProvider capture
-	// the *MockManager handed in at MockOutgoing time and keep polling
-	// it for the connection's lifetime. With a per-test-set replacement
-	// the new manager's StoreMocks / UpdateMockParams (and the revision
-	// bumps keploy/integrations#203 relies on for revision-gated
-	// rebuilds) land on the new instance the parsers cannot see, while
-	// the parsers keep reading test-set-N-1's cohort off the orphaned
-	// manager. Production globality autoreplay exhibits exactly this
-	// pattern: one user app survives the whole replay, the asyncpg pool
-	// keeps its TCP connection to the proxy warm across test-set
-	// boundaries, the v3 runLoop survives, and PerTestProvider.Current
-	// never observes the swap. Reusing the manager keeps revision-
-	// tracking continuous; the filtered / unfiltered / startup trees
-	// still get replaced atomically by SetMocksWithWindow per test-set,
-	// and ResetForReplaySession below clears connection-scoped state
-	// (connectionTrees, noConnMocks, droppedOutOfWindow) so the
-	// previous test-set's per-connID mock pool doesn't leak into the
-	// next one — SetMocksWithWindow seeds new connection mocks via
-	// AddConnectionMock but never evicts prior entries, so without the
-	// explicit reset a long-lived connection could match
-	// LifetimeConnection mocks from the prior test-set or merge them
-	// with the current one's.
-	// A new test set: what is missed until its mocks are staged is not its
-	// (cutMissesAtSetStart, at the set's staging), with the switch off too:
-	// what is missed after, as its application starts, is the set's, and
-	// its first test's read hands it over as the set's (beforeSetMiss).
+	// Reuse the existing MockManager when this proxy has already been put into
+	// mock mode at least once. Replay calls Mock per test-set (Agent.MockOutgoing
+	// → Proxy.Mock); allocating a fresh MockManager on every call strands long-
+	// lived parser goroutines on the previous instance. The postgres-v3
+	// replayer's runLoop is the canonical case — its
+	// PerTestProvider/SessionProvider/StartupProvider capture the *MockManager
+	// handed in at MockOutgoing time and keep polling it for the connection's
+	// lifetime. With a per-test-set replacement the new manager's StoreMocks /
+	// UpdateMockParams (and the revision bumps keploy/integrations#203 relies on
+	// for revision-gated rebuilds) land on the new instance the parsers cannot
+	// see, while the parsers keep reading test-set-N-1's cohort off the orphaned
+	// manager. Production globality autoreplay exhibits exactly this pattern: one
+	// user app survives the whole replay, the asyncpg pool keeps its TCP
+	// connection to the proxy warm across test-set boundaries, the v3 runLoop
+	// survives, and PerTestProvider.Current never observes the swap. Reusing the
+	// manager keeps revision- tracking continuous; the filtered / unfiltered /
+	// startup trees still get replaced atomically by SetMocksWithWindow per test-
+	// set, and ResetForReplaySession below clears connection-scoped state
+	// (connectionTrees, noConnMocks, droppedOutOfWindow) so the previous test-
+	// set's per-connID mock pool doesn't leak into the next one —
+	// SetMocksWithWindow seeds new connection mocks via AddConnectionMock but
+	// never evicts prior entries, so without the explicit reset a long-lived
+	// connection could match LifetimeConnection mocks from the prior test-set or
+	// merge them with the current one's.
 	p.missCutPending.Store(true)
 	p.hasTestCaptureReader.Store(false)
 	// A new test set: what the previous set served is no earlier place
@@ -5744,11 +5728,8 @@ func opensTestWindow(start time.Time) bool {
 	return !start.Equal(models.BaseTime)
 }
 
-// SetScopeMocks stages the pool of a keploy mock replay test begun (open) or
-// ended (!open) without a worker pid, in older recordings: see
-// MockManager.SetScopeMocks. Satisfies the agent's optional ScopeStager
-// extension interface. Everything else a staging does, it does as
-// SetMocksWithWindow does.
+// Satisfies the agent's optional ScopeStager extension interface. Everything
+// else a staging does, it does as SetMocksWithWindow does.
 func (p *Proxy) SetScopeMocks(ctx context.Context, filtered, unFiltered []*models.Mock, open bool) error {
 	var replaced map[string]struct{}
 	if open {
@@ -6214,9 +6195,8 @@ func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *lea
 	}, learned != nil
 }
 
-// TakeRecordedBegin gives the learn step the instant the next test began at
-// in its recording (agent.RecordedBeginTaker; learn.Tracker.RecordedBegin),
-// .
+// TakeRecordedBegin gives the learn step the instant the next test began at in
+// its recording (agent.RecordedBeginTaker; learn.Tracker.RecordedBegin),.
 func (p *Proxy) TakeRecordedBegin(at time.Time) {
 	p.learnTracker.RecordedBegin(at)
 
@@ -6884,17 +6864,12 @@ func withStagingNote(e models.ParserError, next string) string {
 	return strings.TrimSpace(stagingMissNote + " " + next)
 }
 
-// beforeSetMiss is a miss made before a test set's first test began, with no
-// test's window open: the application's startup, as it is readied for the
-// set. It is the set's, no test's: the first test's window carries it, so it
-// is read in order with every other miss, and the read returns it marked
-// (models.UnmatchedCall.BeforeSet), charging no test.
-// the replay fails the set with it; with the switch off it fails nothing and
-// the replay names it in the set's report (TestReport.OutsideTestMisses). It
-// was dropped with a warning, and a set whose application made, as it
-// started, a call no mock answers passed with the call named nowhere: with
-// the switch off at any level, and with it on for a DNS lookup, which counts
-// against no test.
+// BeforeSetMiss is a miss made before a test set's first test began, with no
+// test's window open: the application's startup, as it is readied for the set.
+// It is the set's, no test's: the first test's window carries it, so it is
+// read in order with every other miss, and the read returns it marked
+// (models.UnmatchedCall.BeforeSet), charging no test. the replay fails the set
+// with it.
 type beforeSetMiss struct{ error }
 
 // Unwrap is the miss itself, for errors.As.
@@ -6981,15 +6956,7 @@ func isAnswerReport(err error) bool {
 	return errors.As(err, &pe) && pe.MismatchReport != nil && pe.MismatchReport.Answer != ""
 }
 
-// isByKindAnswer reports whether err is the report of a call answered in a
-// way no verdict of keploy test reads: a background write answered by its
-// kind (models.AnswerByKind), unchecked, or, in older recordings, a
-// call answered with another call's recording (models.AnsweredAsAnother),
-// which only keploy mock replay reads. A loss of one leaves no read
-// incomplete (noteMissLost). With the switch off no parser reports any other
-// answer, so the answers' room (addBounded) holds only these: one is dropped
-// only once its window holds maxPendingMockErrors of them, each of which
-// keeps the replay from being counted as proven.
+// A loss of one leaves no read incomplete (noteMissLost).
 func isByKindAnswer(err error) bool {
 	var pe models.ParserError
 	return errors.As(err, &pe) && pe.MismatchReport != nil && uncountedAnswer(pe.MismatchReport.Answer)
@@ -7179,24 +7146,20 @@ func (p *Proxy) StartErrorDrain(ctx context.Context) {
 	})
 }
 
-// BeginTestErrorCapture starts collecting mock-not-found errors for the current
-// test case into a fresh per-test accumulator, so the replayer's GetMockErrors
-// returns only THIS test's misses instead of draining a shared global queue.
-// The replayer opens it for the first test of a test set. Misses retained
-// before it, with no window open, are not this test's: what was missed
-// before the set's mocks were staged (a previous set's last test's traffic)
-// was cut at the staging, and logged (cutMissesAtSetStart); the app's startup,
-// made since, is the set's, and the test's read hands it over marked as the
-// set's (beforeSetMiss), charging no test. A miss made after
-// a set's last test is not left for the next set's first window: the
-// replayer reads it at the set's end (GetMockErrors), where under the proven
-// switch it fails the set, and with the switch off it fails nothing and the
-// set's report names it. One keploy decides after that read, whose call was marked in
-// a test's view, is that test's, and one marked with no test's view named
-// before that read is the set's: the next set's first read returns either as
-// an earlier set's call (earlierSetMiss), which fails keploy test's run, not
-// that set. One marked after that read is cut at the next set's start, as at
-// zero latency (cutMissesAtSetStart).
+// BeginTestErrorCapture starts collecting mock-not-found errors for the
+// current test case into a fresh per-test accumulator, so the replayer's
+// GetMockErrors returns only THIS test's misses instead of draining a shared
+// global queue. The replayer opens it for the first test of a test set. Misses
+// retained before it, with no window open, are not this test's: what was
+// missed before the set's mocks were staged (a previous set's last test's
+// traffic) was cut at the staging, and logged (cutMissesAtSetStart); the app's
+// startup, made since, is the set's, and the test's read hands it over marked
+// as the set's (beforeSetMiss), charging no test. One keploy decides after
+// that read, whose call was marked in a test's view, is that test's, and one
+// marked with no test's view named before that read is the set's: the next
+// set's first read returns either as an earlier set's call (earlierSetMiss),
+// which fails keploy test's run, not that set. One marked after that read is
+// cut at the next set's start, as at zero latency (cutMissesAtSetStart).
 // GetMockErrors retrieves and the next Begin/ContinueTestErrorCapture resets
 // the window.
 func (p *Proxy) BeginTestErrorCapture() { p.openTestErrorCapture(context.Background(), false, false) }
@@ -7532,32 +7495,25 @@ func (p *Proxy) GetMockErrors(ctx context.Context) ([]models.UnmatchedCall, erro
 // getMockErrorsOn is GetMockErrors on the misses window w (openCaptureOn).
 func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.UnmatchedCall, error) {
 	// Rendezvous with the drain goroutine BEFORE taking captureMu: push a flush
-	// marker and wait until the goroutine pulls it. FIFO ordering then
-	// guarantees every error the goroutine had already received from errChannel
-	// has been routed into the window — so closing the window below cannot
-	// strand an in-flight miss (the remaining race the previous fix left open).
-	// The app has already responded by now, and every parser queues a miss
-	// before the app can see it (an HTTP 502 included), so the pushes of every
-	// miss decided before the app answered precede the marker. A miss decided
-	// after it (the app answered without waiting for the call, on its own
-	// client timeout) is not ordered by this: in exact serving,
-	// Agent.settle waits for in-flight calls before the read; with it off,
-	// such a miss is charged to the next test, and this read cannot know it,
-	// until the settle-before-read follow-up (auto-replay runs) lands.
+	// marker and wait until the goroutine pulls it. FIFO ordering then guarantees
+	// every error the goroutine had already received from errChannel has been
+	// routed into the window — so closing the window below cannot strand an in-
+	// flight miss (the remaining race the previous fix left open). The app has
+	// already responded by now, and every parser queues a miss before the app can
+	// see it (an HTTP 502 included), so the pushes of every miss decided before
+	// the app answered precede the marker. A miss decided after it (the app
+	// answered without waiting for the call, on its own client timeout) is not
+	// ordered by this: in exact serving, Agent.settle waits for in-flight calls
+	// before the read.
 	//
-	// Nothing is bounded by a clock: the
-	// waits end on the marker being reached, the drain stopping, or the caller
-	// giving up (unreadCause), and a read that could not vouch for every miss
-	// that reached the proxy's queue says so (ErrUnmatchedCallsUnread) rather
-	// than returning a list such a miss may be missing from. On a starved
-	// machine the drain is slow, not wrong.
-	// With the switch off this was a two-second deadline, and a full channel
-	// skipped the marker: either left a miss the drain had not routed yet to
-	// be read with the next test's, on a loaded runner, charging it to that
-	// test, which neither failed for it nor kept auto-noise from masking it.
-	// A call marked from here on is marked after this read began
-	// (MockManager.windowReads): the set-start cut keeps one marked before
-	// its set's last read of w (missWindow.keptAsEarlierSet).
+	// Nothing is bounded by a clock: the waits end on the marker being reached,
+	// the drain stopping, or the caller giving up (unreadCause), and a read that
+	// could not vouch for every miss that reached the proxy's queue says so
+	// (ErrUnmatchedCallsUnread) rather than returning a list such a miss may be
+	// missing from. On a starved machine the drain is slow, not wrong. A call
+	// marked from here on is marked after this read began
+	// (MockManager.windowReads): the set-start cut keeps one marked before its
+	// set's last read of w (missWindow.keptAsEarlierSet).
 	if m := p.managerOf(w); m != nil {
 		m.windowReads.Add(1)
 	}

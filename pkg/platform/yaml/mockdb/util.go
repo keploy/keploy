@@ -66,9 +66,9 @@ func EncodeMockJSON(mock *models.Mock, logger *zap.Logger) (*yaml.NetworkTraffic
 		// That the mock was written rather than recorded, how and why
 		// (models.MockSpec.Authored), a kind-agnostic top-level block.
 		Authored: mock.Spec.Authored.Clone(),
-		// Where the call came from (models.Mock.Origin): written whenever
-		// the mock has one, whatever the switch, so a rewrite keeps what
-		// the decoders read (nil, so omitted, for a mock without one).
+		// Where the call came from (models.Mock.Origin): written whenever the mock
+		// has one, whatever so a rewrite keeps what the decoders read (nil, so
+		// omitted, for a mock without one).
 		Origin: mock.Origin.Persisted(),
 	}
 
@@ -315,9 +315,9 @@ func EncodeMock(mock *models.Mock, logger *zap.Logger) (*yaml.NetworkTrafficDoc,
 		// That the mock was written rather than recorded, how and why
 		// (models.MockSpec.Authored), a kind-agnostic top-level block.
 		Authored: mock.Spec.Authored.Clone(),
-		// Where the call came from (models.Mock.Origin): written whenever
-		// the mock has one, whatever the switch, so a rewrite keeps what
-		// the decoders read (nil, so omitted, for a mock without one).
+		// Where the call came from (models.Mock.Origin): written whenever the mock
+		// has one, whatever so a rewrite keeps what the decoders read (nil, so
+		// omitted, for a mock without one).
 		Origin: mock.Origin.Persisted(),
 	}
 	mapped, err := encodeWithMapper(mock, &yamlDoc)
@@ -573,10 +573,9 @@ func EncodeMock(mock *models.Mock, logger *zap.Logger) (*yaml.NetworkTrafficDoc,
 // metadata + the typed payload + timestamps.
 // ---------------------------------------------------------------------------
 
-// Remediation strings attached to PostgresV3 yaml encode/decode errors
-// via the structured `next_step` field. Kept here so both halves of
-// the switch use identical guidance and operators get a consistent
-// signal in logs.
+// Remediation strings attached to PostgresV3 yaml encode/decode errors via the
+// structured `next_step` field. Kept here so both halves of use identical
+// guidance and operators get a consistent signal in logs.
 const (
 	nextStepPostgresV3Encode = "The mock could not be serialised to yaml — inspect mock_name + mock_kind for the offending record, then check the PostgresV3*Spec struct for YAML-specific failure modes: embedded NUL bytes or other control characters (yaml.v3 rejects them outright), invalid UTF-8 in any string field (e.g. raw binary leaking into an un-base64'd column cell), or anchor/alias cycles in map-typed fields. Re-record the affected test-set if the source data is corrupt. (Gob-path issues like nil slice elements are tracked separately — this remediation covers the yaml marshal path only.)"
 	nextStepPostgresV3Decode = "The stored PostgresV3 yaml block could not be parsed — verify `kind: PostgresV3` at the top of the doc and that the spec carries `postgresV3.type` with one of: session, catalog, data, query, generator. If the file was edited by hand, restore from source-of-truth or re-record; otherwise upgrade keploy so the running binary matches the on-disk schema."

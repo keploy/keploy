@@ -320,8 +320,7 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 
 		cfg := pkg.SimulationConfig{
 			APITimeout: h.cfg.Test.APITimeout,
-			// Under the switch only the user's own apiTimeout bounds the
-			// app's answer (rule 15, row W1).
+			// Only the user's own apiTimeout bounds the app's answer (rule 15, row W1).
 			Unbounded:        !h.cfg.Test.APITimeoutSet,
 			ConfigPort:       configPort,
 			KeployPath:       h.cfg.Path,
@@ -393,10 +392,10 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			configPort = ps.Port
 		}
 
-		// An explicit --base-path http://host[:port] opts ONLY that exact
-		// host and port into SimulateGRPC's non-TLS cleartext fallback (never
-		// https://, never other ports on the same host, never replaceWith
-		// destinations, and still blocked once TLS succeeds to that address).
+		// An explicit --base-path http://host[:port] opts ONLY that exact host and
+		// port into SimulateGRPC's non-TLS cleartext fallback (never https://, never
+		// other ports on the same host, never replaceWith destinations, and still
+		// blocked once TLS succeeds to that address).
 		var cleartextFallbackTarget string
 		if h.appAt != nil && strings.EqualFold(h.appAt.Scheme, "http") {
 			if host, port := h.appAt.Hostname(), portOf(h.appAt); host != "" && port != "" {
@@ -415,10 +414,9 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			// Bounds the response drain. Without it a bidi stream the server
 			// holds open hangs the whole test set instead of failing one case.
 			APITimeout: h.cfg.Test.APITimeout,
-			// Under the switch only the user's own apiTimeout bounds the
-			// app's answer (rule 15, row W1); a stream the app holds open
-			// past its recording ends on its keepalives, not judged
-			// (pkg.ErrStreamHeldOpen).
+			// Only the user's own apiTimeout bounds the app's answer (rule 15, row W1);
+			// a stream the app holds open past its recording ends on its keepalives,
+			// not judged (pkg.ErrStreamHeldOpen).
 			Unbounded:       !h.cfg.Test.APITimeoutSet,
 			ConfigPort:      configPort,
 			ConfigHost:      hostToUse,

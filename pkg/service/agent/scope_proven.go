@@ -25,9 +25,8 @@ import (
 	"go.uber.org/zap"
 )
 
-// The proven model's single-worker integration wire (design v14 §6.1 and §5,
-// cut to one test process per run for the first release). It is served only
-// ; the routes call it in place of the old scope
+// Single-worker integration wire (design v14 §6.1 and §5, cut to one test
+// process per run). The routes call it in place of the legacy scope
 // handlers then.
 //
 // One run has at most one test process at a time and at most one open test.

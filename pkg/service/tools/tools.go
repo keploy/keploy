@@ -838,12 +838,8 @@ func (t *Tools) Templatize(ctx context.Context) error {
 	if len(testSets) == 0 {
 		testSets = all
 	}
-	// A named set that is not recorded was skipped as empty: -t
-	// "test-set-1,test-set-3" templatized test-set-1 alone and exited 0. It
-	// is refused, naming it, and, with the switch
-	// off, when the command line named it; with the switch off, one
-	// keploy.yml's templatize.testSets inherited is left out with a warning
-	// naming it, as keploy test leaves one out (Replayer.selectTestSets).
+	// A named set that is not recorded was skipped as empty: -t "test-set-1,test-
+	// set-3" templatized test-set-1 alone and exited 0.
 	var unknown []string
 	for _, name := range testSets {
 		if !slices.Contains(all, name) {

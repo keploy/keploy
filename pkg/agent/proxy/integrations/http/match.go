@@ -174,8 +174,6 @@ func (h *HTTP) matchOf(ctx context.Context, input *req, mockDb, base integration
 	return ok, stub, diag, err
 }
 
-// statefulMocksKey carries, on a match's context, whether stateful mocks are
-// on for it (models.OutgoingOptions.DisableStatefulMocks), for updateMock.
 type statefulMocksKey struct{}
 
 // keepForRepeatsKey marks, on a claim's context, a match made by the
@@ -1283,10 +1281,6 @@ func streamExactSequenceWalk(
 	bg bool,
 	fallback *models.Mock,
 ) (*models.Mock, func(), *answeredSequence, error) {
-	// Pre-index live per-test mocks (which come from exactView.unanswered(),
-	// not from exactView.shows/FilterWindowChunk), filtering through selectLive
-	// (SchemaMatch / strict check) so a non-matching per-test/worker recording
-	// is never treated as live.
 	ptCand := filterChunk(perTestMocks)
 	if len(ptCand) > 0 {
 		var ptErr error
@@ -1948,15 +1942,12 @@ func (h *HTTP) MatchBodyType(mockBody string, reqBody []byte) bool {
 	return mockBodyType == reqBodyType
 }
 
-// recordedPaths memoises the path of each recorded request URL. SchemaMatch
-// checks every mock of the pool on every proxied call, and parsing the mock's
-// URL was the largest share of that (49% of agent CPU at a pool of 10k
-// mocks: about 0.75 us and 7 allocations per mock, every call). The URL of a
-// recording does not change and parseRecordedURL is a pure function of it, so each
-// URL is parsed once and its path (or that it does not parse) is read back.
-// Keyed by the URL string, not the mock, so it holds no mock alive; bounded
-// by recordedPathsCap entries, emptied when full (the URLs of the pool in use
-// are then parsed again, once each).
+// RecordedPaths memoises the path of each recorded request URL. The URL of a
+// recording does not change and parseRecordedURL is a pure function of it, so
+// each URL is parsed once and its path (or that it does not parse) is read
+// back. Keyed by the URL string, not the mock, so it holds no mock alive;
+// bounded by recordedPathsCap entries, emptied when full (the URLs of the pool
+// in use are then parsed again, once each).
 var recordedPaths struct {
 	m sync.Map     // recorded URL -> recordedPath
 	n atomic.Int64 // entries stored since the last empty
@@ -3221,8 +3212,8 @@ func formReqBodyNoise(mockBody, reqBody string, known map[string][]string, isObf
 			continue
 		}
 		if len(gp) > 0 {
-			// A key the patterns guard is compared as the strict
-			// comparison compares it, so a miss and the switch agree.
+			// A key the patterns guard is compared as the strict comparison compares
+			// it, so a miss and agree.
 			if !sameFormValues(mv, rv, mockBody, reqBody) {
 				out[key] = []string{} // value drifted
 			}
@@ -3414,19 +3405,14 @@ func viewless(r *models.MockMismatchReport) {
 	r.ClosestOnAnotherRoute = false
 }
 
-// sessionCallHint tells how to serve a call to every test, for a recording
-// that serves each test its own HTTP calls only: a test that never recorded
-// a call misses it though another test, or the application outside every
-// test, recorded it. in older recordings a declared call is served to
-// every test from any test's recording of it; under the switch from a
-// recording made outside every test only (in TestMain or at start-up), of a
-// call a keploy.yaml entry names exactly, by its method and whole path
-// (models.SessionCallDeclared), and another test's recording of it stays
-// that test's. Under the switch, a call an entry names is told what the
-// declaration serves, and one an entry covers only by a path prefix or with
-// no method the exact entry to declare. places are the report's
-// (poolPlaces): a path the hint names stops before the first segment a
-// recording of the pool redacted (redactedPlaces.pathPrefix).
+// From a recording made outside every test only (in TestMain or at start-up),
+// of a call a keploy.yaml entry names exactly, by its method and whole path
+// (models.SessionCallDeclared), and another test's recording of it stays that
+// test's. A call an entry names is told what the declaration serves, and one
+// an entry covers only by a path prefix or with no method the exact entry to
+// declare. places are the report's (poolPlaces): a path the hint names stops
+// before the first segment a recording of the pool redacted
+// (redactedPlaces.pathPrefix).
 func sessionCallHint(request *http.Request, places redactedPlaces, proven bool) string {
 	host := request.Host
 	if host == "" && request.URL != nil {
@@ -3722,10 +3708,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 		}
 		fieldDiffs = append(fieldDiffs, d)
 	}
-	// in older recordings the schema phase also refuses a recording on
-	// its Content-Type's media type and its body's type, whatever keploy.yml's
-	// noise says: the miss names them, and the hint offers no noise for them.
-	// (Under the switch the strict comparison reads both, noise aware.)
+	// ( the strict comparison reads both, noise aware.)
 	var schemaTyped []string
 
 	places = heldPlaces(mockDb, closestMock, comparedPool, request.URL.EscapedPath())
@@ -3742,13 +3725,8 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 		fieldDiffs = append(fieldDiffs, mismatch.JSONBodyDiffsWithTypeStrictRedacted(mockReq.Body, string(diffBody), ignore, typeStrict, places.shouldRedactValue)...)
 	}
 
-	// A refusal under strict enforcement without the switch (the switch's
-	// own is reported above) can be of a field keploy.yml's request-body
-	// patterns guard, a side's value outside them (PatternDrift,
-	// StrictReject): the miss names it, the patterns and that side, as the
-	// switch's does. Its diff replaces any lossy kernel diff at the same path
-	// (e.g. folded array elements or a shape change) so the diff and its
-	// FieldReasons always agree.
+	// Its diff replaces any lossy kernel diff at the same path (e.g. folded array
+	// elements or a shape change) so the diff and its FieldReasons always agree.
 	var guarded []strictField
 	if phase == models.MatchPhaseStrict {
 		guarded = patternRefusals(closestMock, request.Header, liveBody, userBodyNoise)
@@ -3840,10 +3818,6 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 		b = b.WithDiff(fmt.Sprintf("closest mock %q has no field-level differences; match stopped at phase %q", closestMock.Name, phase))
 	}
 	r = b.Build()
-	// The closest mock is on another route by the rule the lax matcher reads
-	// a route by (SchemaMatch): another method, or a path MatchURLPath does
-	// not take for the call's, url noise and id segments relaxed as the
-	// match relaxed them (exact serving relaxes no id segment).
 	r.ClosestOnAnotherRoute = string(mockReq.Method) != request.Method ||
 		!h.MatchURLPath(mockReq.URL, request.URL.Path, urlNoise, false)
 	if r != nil {

@@ -2692,11 +2692,10 @@ func (a *App) run(ctx context.Context) models.AppError {
 			// keploy's stop at a test set's end (setend_stop.go) is the
 			// teardown's stop, which says whether it had to kill the app.
 			setEnd := a.kind != utils.DockerCompose && stopsForSetEnd(ctx)
-			// keploy record's stop of the app, under the switch, says
-			// when it had to kill too: what the app would have done as it
-			// stopped is then not in the recording (P101-b-k).
-			// A compose app's stop is keploy's own (compose_appstop.go),
-			// so it says so too.
+			// Keploy record's stop of the app says when it had to kill too: what the
+			// app would have done as it stopped is then not in the recording
+			// (P101-b-k). A compose app's stop is keploy's own (compose_appstop.go), so
+			// it says so too.
 			recordEnd := !setEnd && a.StopsARecording()
 			if a.kind == utils.DockerCompose {
 				// It says a recording's kill itself.

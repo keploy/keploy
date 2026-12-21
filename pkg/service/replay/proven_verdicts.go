@@ -8,13 +8,12 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-// The per-test verdict of the proven model for `keploy test`, under the proven
-// switch: a test fails when one of its calls got no recorded answer (a miss),
-// or when it did not make a call it recorded (an unconsumed test mock). A test
-// mock is a data-plane mock in the test's mapping (models.Mock.IsProtocolPhase
-// says which are not), so eligibility is what the test recorded and not
-// DeriveLifetime's tier, which leaves every untagged HTTP, SQL and Generic mock
-// unchecked. With the switch off every function here keeps today's behaviour.
+// The per-test verdict of the proven model for `keploy test`: a test fails
+// when one of its calls got no recorded answer (a miss), or when it did not
+// make a call it recorded (an unconsumed test mock). A test mock is a data-
+// plane mock in the test's mapping (models.Mock.IsProtocolPhase says which are
+// not), so eligibility is what the test recorded and not DeriveLifetime's
+// tier, which leaves every untagged HTTP, SQL and Generic mock unchecked.
 
 // excludedFromTestMockAssertion reports whether a loaded mock is left out of
 // the per-test consumed-vs-expected assertion by name: a reusable-tier mock
@@ -31,12 +30,11 @@ func excludedFromTestMockAssertion(m *models.Mock, passThroughPorts, passThrough
 	return m.OutsideTestScopes()
 }
 
-// unconsumedTestMocks is, how many test mocks a test
-// owns and those it did not consume, by name and kind, in recorded order. It is for
-// the streaming pass; the main loop asks the same question through
-// mockSetMismatch and buildDepResults. armed is whether the per-test mapping
-// was in force on the agent: without it nothing is attributable to one test.
-// With the switch off, or unarmed, a test owns nothing here.
+// UnconsumedTestMocks is, how many test mocks a test owns and those it did not
+// consume, by name and kind, in recorded order. It is for the streaming pass;
+// the main loop asks the same question through mockSetMismatch and
+// buildDepResults. armed is whether the per-test mapping was in force on the
+// agent: without it nothing is attributable to one test.
 func unconsumedTestMocks(armed bool, expected []models.MockEntry, consumed []models.MockState, kinds map[string]models.Kind, excluded map[string]bool) (int, []models.UnconsumedMock) {
 	if !armed {
 		return 0, nil
@@ -150,13 +148,13 @@ func statusFromVerdicts(current models.TestSetStatus, failed int) models.TestSet
 	return models.TestSetStatusPassed
 }
 
-// everyTestIgnored reports whether, a set about to be
-// reported PASSED verified nothing: none of its tests passed, failed or was
-// obsolete, and some were IGNORED, skipped one by one or quarantined by a hook.
-// Such a set is reported IGNORED, as a set the run skips whole is, and never
-// PASSED (design §8.2 rule 1: a run that verified nothing does not pass; the
-// run's verdict is enterprise's, which fails such a run). A set with no test
-// at all is scoredNothing's. With the switch off it stays PASSED.
+// EveryTestIgnored reports whether, a set about to be reported PASSED verified
+// nothing: none of its tests passed, failed or was obsolete, and some were
+// IGNORED, skipped one by one or quarantined by a hook. Such a set is reported
+// IGNORED, as a set the run skips whole is, and never PASSED (design §8.2 rule
+// 1: a run that verified nothing does not pass; the run's verdict is
+// enterprise's, which fails such a run). A set with no test at all is
+// scoredNothing's.
 func everyTestIgnored(status models.TestSetStatus, passed, failed, obsolete, ignored int) bool {
 	return status == models.TestSetStatusPassed &&
 		passed+failed+obsolete == 0 && ignored > 0
@@ -355,8 +353,6 @@ func cloneResult(r models.TestResult) models.TestResult {
 	return r
 }
 
-// snapshotEvidence takes, what the set's results say
-// before the hook runs (nil with the switch off).
 func snapshotEvidence(results []models.TestResult) *hookSnapshot {
 	snap := &hookSnapshot{rows: make(map[string]models.TestResult), evidence: make(map[string]testEvidence)}
 	for _, r := range results {
@@ -529,12 +525,10 @@ func holdEvidenceFloor(results []models.TestResult, before *hookSnapshot) ([]mod
 	return results, held
 }
 
-// attachStreamDepResults writes a streamed test's dependency rows, under the
-// exact serving: the same rows, category and unconsumed mocks a main-loop
-// test gets (buildDepResults, attachDepResults), from the same inputs its
-// verdict read (unconsumedTestMocks). Without the switch the streaming pass
-// writes none (TestStreamingPathDoesNotWriteDepResults): its expected list was
-// never filtered then, and is now, by eligibleExpectedEntries in both.
+// AttachStreamDepResults writes a streamed test's dependency rows, under the
+// exact serving: the same rows, category and unconsumed mocks a main-loop test
+// gets (buildDepResults, attachDepResults), from the same inputs its verdict
+// read (unconsumedTestMocks).
 func attachStreamDepResults(result *models.TestResult, status models.TestStatus, expected []models.MockEntry, consumed []models.MockState, valid bool, excluded map[string]bool, kinds map[string]models.Kind, lookup map[string]mockDisplayInfo) {
 	attachDepResults(result, status, buildDepResults(expected, consumed, valid, excluded, kinds, lookup), true)
 }
@@ -612,14 +606,12 @@ func markConsumedBy(results []models.TestResult, consumers map[string][]string) 
 	return pairs
 }
 
-// streamAssertedConsumption is what a streamed test consumed that its mock-set
-// comparison reads. in older recordings it is all of it, as before.
-// Under the switch the mocks the assertion does not own are left out of the
-// consumed side as they are left out of the expected side: protocol-phase
-// mocks by name (excluded, the set excludedFromTestMockAssertion builds, which
-// covers MySQL's session-reusable commands and registered hooks) and the
-// kinds and types consumedOutsideAssertion leaves out, so an extra COM_PING
-// is no diverged mock set.
+// The mocks the assertion does not own are left out of the consumed side as
+// they are left out of the expected side: protocol-phase mocks by name
+// (excluded, the set excludedFromTestMockAssertion builds, which covers
+// MySQL's session-reusable commands and registered hooks) and the kinds and
+// types consumedOutsideAssertion leaves out, so an extra COM_PING is no
+// diverged mock set.
 func streamAssertedConsumption(consumed []models.MockState, excluded map[string]bool) []models.MockState {
 	out := make([]models.MockState, 0, len(consumed))
 	for _, m := range consumed {

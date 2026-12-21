@@ -315,9 +315,9 @@ func (m *Mock) deriveLifetimeOf(count, fallback bool) {
 		tag = m.Spec.Metadata["type"]
 	}
 	// The same promotion for out-of-tree kinds, declared through
-	// RegisterSessionReusable. A "connection" tag is left to the switch below:
-	// connection scope is already reusable, and session scope would serve the
-	// mock to other connections.
+	// RegisterSessionReusable. A "connection" tag is left to below: connection
+	// scope is already reusable, and session scope would serve the mock to other
+	// connections.
 	if tag != "connection" && sessionReusableHooks.match(m) {
 		m.TestModeInfo.Lifetime = LifetimeSession
 		return
@@ -344,20 +344,19 @@ func (m *Mock) deriveLifetimeOf(count, fallback bool) {
 	// A prepared statement's lifecycle (COM_STMT_PREPARE, COM_STMT_CLOSE,
 	// COM_STMT_RESET) belongs to the connection it was recorded on, and a
 	// statement the app prepares when it starts is executed in any test. The
-	// MySQL recorder tags a PREPARE "connection" since #4073 (2026-04-19),
-	// which the switch above reads, and since v3.6.128 states the lifetime
-	// of all three as their connection's (statedLifetime, at the top). A
-	// recording from before says neither for CLOSE and RESET, nor, before
-	// #4073, for PREPARE: they are tagged "mocks", or untagged. The kind
-	// fallbacks below made a PREPARE a session mock (untagged, or "mocks"
-	// under lax), whose statement no EXECUTE can look up by its recorded
-	// connection, or a per-test one ("mocks" under the strict window,
-	// strict mock windows), on disk: one the app sends at start
-	// but that was recorded at or after the first test was then staged
+	// MySQL recorder tags a PREPARE "connection" since #4073 (2026-04-19), which
+	// above reads, and since v3.6.128 states the lifetime of all three as their
+	// connection's (statedLifetime, at the top). A recording from before says
+	// neither for CLOSE and RESET, nor, before #4073, for PREPARE: they are
+	// tagged "mocks", or untagged. The kind fallbacks below made a PREPARE a
+	// session mock (untagged, or "mocks" under lax), whose statement no EXECUTE
+	// can look up by its recorded connection, or a per-test one ("mocks" under
+	// the strict window, strict mock windows), on disk: one the app sends at
+	// start but that was recorded at or after the first test was then staged
 	// nowhere (#4819), and was answered with a synthesized PREPARE_OK (no
-	// columns, every parameter a BLOB). Each takes the lifetime the
-	// recorder states now: its recorded connection's, or the session's
-	// when it names none (rule 3a).
+	// columns, every parameter a BLOB). Each takes the lifetime the recorder
+	// states now: its recorded connection's, or the session's when it names none
+	// (rule 3a).
 	if m.IsMySQLStatementLifecycle() {
 		if tag == "" && count {
 			atomic.AddUint64(&legacyKindFallbackFires, 1)

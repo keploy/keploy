@@ -402,7 +402,7 @@ func TestMisusedContentEncodingUTF8JSONMockMatchesWithRequestBodyNoise(t *testin
 			})
 
 			// Replay with learned ReqBodyNoise on mockA under KEPLOY_PROVEN=1.
-			t.Run("ReqBodyNoise/KEPLOY_PROVEN=1", func(t *testing.T) {
+			t.Run("ReqBodyNoise", func(t *testing.T) {
 				mA := mockA.DeepCopy()
 				mA.Spec.ReqBodyNoise = map[string][]string{"body.id": {}}
 				mB := mockB.DeepCopy()
@@ -501,7 +501,7 @@ func TestUndecodedBodyRaw_RecordedBodyPlainPrintAndStrictOwnedIndex(t *testing.T
 		{"strictIndex", false},
 		{"ownedIndex", true},
 	} {
-		t.Run("KEPLOY_PROVEN=1/"+mode.name, func(t *testing.T) {
+		t.Run(mode.name, func(t *testing.T) {
 			mocks := make([]*models.Mock, len(baseMocks))
 			for i, m := range baseMocks {
 				mocks[i] = m.DeepCopy()

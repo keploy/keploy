@@ -143,21 +143,14 @@ func splitStreamBody(format HTTPStreamFormat, body string, ts time.Time) []HTTPS
 	return nil
 }
 
-// recordedFramesOf is the format in which a recording keeps the body of a
+// RecordedFramesOf is the format in which a recording keeps the body of a
 // response of this Content-Type as frames (HTTPResp.MarshalYAML), or
 // HTTPStreamNone for a body it keeps whole: an SSE or an NDJSON stream as its
-// events or lines (a multipart one is kept whole, and read by its boundary).
-// A text/plain body is kept whole: its Content-Type is no evidence of a
-// stream. So is an application/stream+json body, byte for byte, with or
-// in older recordings: under the switch it is a stream by its
-// Content-Type, compared by its body split into lines (pkg's expected stream
-// frames), so a recording made with either switch reads the same under both.
+// events or lines (a multipart one is kept whole, and read by its boundary). A
+// text/plain body is kept whole: its Content-Type is no evidence of a stream.
 //
-// in older recordings an application/octet-stream body is kept as one
-// frame, as it always has been, which makes it a stream at replay
-// (HTTPStreamOf, framed): the one exception to the rule, which goes at the
-// flip. Under the switch a recording keeps it whole, as the rule says. One
-// recorded as a frame before is still a stream, on that frame.
+// A recording keeps it whole, as the rule says. One recorded as a frame before
+// is still a stream, on that frame.
 func recordedFramesOf(contentType string) HTTPStreamFormat {
 	mediaType := mediaTypeOf(contentType)
 	switch f := streamFormatOfMediaType(mediaType); {

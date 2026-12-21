@@ -58,11 +58,8 @@ type realRunReader interface {
 // HandleRealDeps installs the run's mock.real (models.RealDepsReq), which the
 // CLI sends as the run starts, and starts the run's REAL bookkeeping. A list
 // keploy cannot read answers 400; a service that cannot relay real
-// destinations answers 501 to a list that names any, so the run fails
-// instead of recording or mocking them, and 200 to an empty one.
-//
-// The route is the proven model's: with the switch off it answers 404, as it
-// did before it existed, to every method.
+// destinations answers 501 to a list that names any, so the run fails instead
+// of recording or mocking them, and 200 to an empty one.
 func (a *Agent) HandleRealDeps(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -105,12 +102,10 @@ func (a *Agent) HandleRealDeps(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleRealRun answers what the run saw of mock.real beyond its tests
-// (models.RealRun): the destinations it reached, those first reached outside
-// a test, and the capture_incomplete evidence charged to no test, which this
-// read takes: each since the last read. keploy mock and keploy record read
-// it once, after the run's last windows; keploy test once per test set.
-//
-// With the switch off it answers 404, as it did before it existed.
+// (models.RealRun): the destinations it reached, those first reached outside a
+// test, and the capture_incomplete evidence charged to no test, which this
+// read takes: each since the last read. keploy mock and keploy record read it
+// once, after the run's last windows; keploy test once per test set.
 func (a *Agent) HandleRealRun(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
@@ -132,11 +127,9 @@ func (a *Agent) HandleRealRun(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleRealTest ends keploy test's open test case for mock.real
-// (models.RealTest): the REAL destinations it used, and the
-// capture_incomplete evidence charged to it, which this read takes. The
-// replayer reads it once per test case, after the case's misses.
-//
-// With the switch off it answers 404, as it did before it existed.
+// (models.RealTest): the REAL destinations it used, and the capture_incomplete
+// evidence charged to it, which this read takes. The replayer reads it once
+// per test case, after the case's misses.
 func (a *Agent) HandleRealTest(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)

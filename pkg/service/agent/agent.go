@@ -1230,16 +1230,11 @@ func (a *Agent) GetMockErrors(ctx context.Context) ([]models.UnmatchedCall, erro
 	if test, ok := models.TestEndRead(ctx); ok {
 		a.reachRunTest(test, false)
 	}
-	// a replay's read of its misses waits, as a
-	// test's end does, until every call the application made is in the
-	// proxy's hands and answered (settle_proven.go): the run's last read
-	// included, so a call made after the last test's end is read, never
-	// filed after it. One keploy cannot settle is a read that cannot vouch
-	// for every miss. With the switch off an agent started for a run that
-	// learns noise waits the same way where it can count the calls
-	// (settlesReads): that noise is learned from these reads, and a miss
-	// decided after the app answered its test (its own client gave up first)
-	// would otherwise be read with the next test's.
+	// A replay's read of its misses waits, as a test's end does, until every call
+	// the application made is in the proxy's hands and answered
+	// (settle_proven.go): the run's last read included, so a call made after the
+	// last test's end is read, never filed after it. One keploy cannot settle is
+	// a read that cannot vouch for every miss.
 	var settleErr error
 	if a.replaying() {
 		// The settle's own read of the listener's drops is not used:

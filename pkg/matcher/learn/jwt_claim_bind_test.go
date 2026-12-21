@@ -578,7 +578,7 @@ func TestAStampAClientTestSentWholeBindsBeforeACallsLongerValue(t *testing.T) {
 		name     string
 		own, run bool
 	}{{"the test's own call", true, false}, {"the run's call", false, true}, {"another test's call", false, false}} {
-		t.Run(c.name+" switch "+"1", func(t *testing.T) {
+		t.Run(c.name, func(t *testing.T) {
 			sent := iSent("mock-0", rReq.Add(time.Millisecond), "body.event", String, audit(rStamp), audit(fStamp))
 			sent.Own, sent.Run = c.own, c.run
 			earlier := append([]Earlier{sent}, clientPlaced(t, "post-cluster-status-3", clientCase(rStamp, rReq), clientCase(fStamp, fReq), fReq)...)

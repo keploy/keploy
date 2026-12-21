@@ -494,9 +494,6 @@ func (h *Hooks) isMember(tgid uint32) bool {
 // loadUnixConnFn is loadUnixConn, swapped by tests.
 var loadUnixConnFn = loadUnixConn
 
-// startUnixConn loads the report and watches it until ctx ends, under the
-// exact serving only: nothing reads it without the switch (as with the
-// application's connection count, markProxyListener), so nothing attaches.
 // The report is a detector: keploy does not support Unix sockets, and a test
 // it sees make such a call is said so, not judged. A kernel that can load it
 // neither way gets one WARN, and no report: keploy cannot see such calls
@@ -608,11 +605,10 @@ func kernelName() string {
 	return unix.ByteSliceToString(u.Machine[:]) + " " + unix.ByteSliceToString(u.Release[:])
 }
 
-// unixLosses are the application's AF_UNIX connects to sockets no member of
-// it owns (CaptureLosses), and, once the report stopped (it loaded, and
-// then could not read on), a standing unix_unseen: every test from then on
-// is not judged, as one that made such a call is. Empty with the report not
-// started (the switch off, or a kernel that loads it neither way).
+// UnixLosses are the application's AF_UNIX connects to sockets no member of it
+// owns (CaptureLosses), and, once the report stopped (it loaded, and then
+// could not read on), a standing unix_unseen: every test from then on is not
+// judged, as one that made such a call is.
 func (h *Hooks) unixLosses() models.CaptureLosses {
 	h.unixMu.Lock()
 	u := h.unix

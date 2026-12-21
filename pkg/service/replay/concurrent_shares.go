@@ -625,7 +625,7 @@ func (s *settlement) move(name, test, marker string) {
 	s.resolved[name] = true
 }
 
-// settleShares settles, at the set's end of keploy record's full round, which
+// SettleShares settles, at the set's end of keploy record's full round, which
 // test made each shared recording's call (the package comment's settlement),
 // and charges results with what sharing cannot prove: each charged test is
 // FAILED, with the charge's category, its call a data-plane miss
@@ -633,8 +633,7 @@ func (s *settlement) move(name, test, marker string) {
 // which every evidence reader holds. consumers are the tests that consumed
 // each mock; complete says the set's run completed; lookup is the report's
 // mock lookup. It returns the tests it charged, sorted, and keeps what it
-// settled for the set's end hook (SetSharesHook). A no-op with the switch
-// off, and for a plan that does not share.
+// settled for the set's end hook (SetSharesHook).
 func (p *exactPlan) settleShares(keys *models.LogKeySession, results []models.TestResult, consumers map[string][]string, complete bool, lookup map[string]mockDisplayInfo) []string {
 	if p == nil || p.share == nil || !p.share.sharing {
 		return nil

@@ -10,13 +10,10 @@ import (
 	"go.uber.org/zap"
 )
 
-// skipReasonFor is the reason the run skips one test, for its IGNORED result:
-// what config.Test.SkipReasons holds for it, whoever set it, with the proven
-// switch on or off. A test skipped for a reason is said as it is skipped (at
-// Debug), once a run, and is listed in the run's summary (quarantinedSummary).
-// A test skipped with no reason gets "", and nothing is said, so a run whose
-// caller sets no reason (every run with the switch off, but a cloud replay
-// that skips a test for having no mapping entry) is what it was.
+// SkipReasonFor is the reason the run skips one test, for its IGNORED result:
+// what config.Test.SkipReasons holds for it, whoever set it or off. A test
+// skipped for a reason is said as it is skipped (at Debug), once a run, and is
+// listed in the run's summary (quarantinedSummary).
 func (r *Replayer) skipReasonFor(testSetID, testCaseID string) string {
 	reason := r.config.Test.SkipReasons[testSetID][testCaseID]
 	if reason != "" {
@@ -138,8 +135,6 @@ func writeSkipLines(b *strings.Builder, keys [][2]string, reasons map[[2]string]
 	}
 }
 
-// ignoredKind is the Kind of an IGNORED result: the test's own under the proven
-// switch, and HTTP, whatever the test is, with it off, as before.
 func ignoredKind(tc *models.TestCase) models.Kind {
 	if tc != nil {
 		return tc.Kind
@@ -147,17 +142,10 @@ func ignoredKind(tc *models.TestCase) models.Kind {
 	return models.HTTP
 }
 
-// ignoredSetResults is one IGNORED result, with its reason, for each test of a
-// test set the run ignores whole, or with it off when
-// the run's caller gave a reason for any test of the set (config.Test.SkipReasons:
-// a cloud replay that skips a set's tests for having no mapping entry). A set's
-// skip used to leave its report with counts and no rows, so neither the report
-// nor JUnit could say which tests were skipped, or why. The run's own
-// selection still decides which tests exist: a test it did not select is not
-// reported as skipped.
-//
-// With the switch off and no reason for the set it returns nil, and the set's
-// report is what it was.
+// A set's skip used to leave its report with counts and no rows, so neither
+// the report nor JUnit could say which tests were skipped, or why. The run's
+// own selection still decides which tests exist: a test it did not select is
+// not reported as skipped.
 func (r *Replayer) ignoredSetResults(testSetID string, testCases []*models.TestCase) []models.TestResult {
 	selected := r.config.Test.SelectedTests[testSetID]
 	isSelected := make(map[string]bool, len(selected))

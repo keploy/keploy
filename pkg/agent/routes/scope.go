@@ -243,9 +243,9 @@ func (a *Agent) HandleScopeTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Sets != nil {
-		// Under the switch each test is served exactly its own mocks, the one
-		// path that decides (design v14 §5.2): app starts are retired, and no
-		// per-start table may widen what a test is served.
+		// Each test is served exactly its own mocks, the one path that decides
+		// (design v14 §5.2): app starts are retired, and no per-start table may
+		// widen what a test is served.
 		http.Error(w, "this keploy agent serves no per-start table: app starts are retired", http.StatusUnprocessableEntity)
 		return
 	}
@@ -321,8 +321,8 @@ func (a *Agent) HandleScopeTable(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.Sets == nil {
-		// Under the switch a table without pool slices serves no pool mock
-		// between tests: an older CLI's push fails closed.
+		// A table without pool slices serves no pool mock between tests: an older
+		// CLI's push fails closed.
 		if req.Pool == nil {
 			req.Pool = map[string][]string{}
 		}

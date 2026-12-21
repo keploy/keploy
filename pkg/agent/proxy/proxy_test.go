@@ -590,12 +590,8 @@ func (p ctxProbe) MockOutgoing(ctx context.Context, _ net.Conn, _ *models.Condit
 // keyer holds nothing of it. Without the switch nothing is named. The same in
 // a record (Record) and in a replay (Mock).
 func TestHandleConnectionNamesAContainerDestination(t *testing.T) {
-	for _, tc := range []struct {
-		mode models.Mode
-		on   bool
-	}{{models.MODE_RECORD, true}, {models.MODE_TEST, true}} {
-		mode, on := tc.mode, tc.on
-		t.Run(fmt.Sprintf("%s/proven=%v", mode, on), func(t *testing.T) {
+	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
+		t.Run(string(mode), func(t *testing.T) {
 			upstream := keepAliveHTTPUpstream(t)
 			saved := containerkey.Default
 			containerkey.Default = containerkey.NewKeyer(containerAt{addr: upstream,

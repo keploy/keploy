@@ -48,17 +48,15 @@ var mockDrainNotice = 5 * time.Second
 var recordsJudged atomic.Bool
 
 // JudgeRecords says this build judges what keploy mock record keeps, test by
-// test (keploy enterprise's judging): a record then
-// keeps its recording whenever it read what each test did, even when the
-// command failed, for the judging to commit. Without it a failed record
-// keeps nothing, as before the switch, so the previous recording is never
-// lost to a record no one judges.
+// test (keploy enterprise's judging): a record then keeps its recording
+// whenever it read what each test did, even when the command failed, for the
+// judging to commit. Without it a failed record keeps nothing, as before so
+// the previous recording is never lost to a record no one judges.
 //
-// A build that calls it takes over the set's backup: under the switch Record
-// then makes no .<set>.previous copy of its own and never puts the set back,
-// so the caller must back the whole set up before Record (verdicts.yaml
-// included) and restore it on any failure, or a failed record loses the
-// previous recording.
+// A build that calls it takes over the set's backup: Record then makes
+// no.<set>.previous copy of its own and never puts the set back, so the caller
+// must back the whole set up before Record (verdicts.yaml included) and
+// restore it on any failure, or a failed record loses the previous recording.
 func JudgeRecords() { recordsJudged.Store(true) }
 
 // replaysJudged is set by a build that judges a replay (JudgeReplays).
@@ -964,13 +962,12 @@ func runnerPassed(appErr models.AppError) bool {
 	return false
 }
 
-// readWindows reads the run's per-test windows from the agent. Under the
-// exact serving they are what each test did, which judging and keploy's
-// verdict rest on, and a replay's fails a test keploy refused at its begin
-// whatever the switch: the read has no deadline (the agent closes a test
-// whose process went away before it answers; its answer, or the
-// connection's close, ends the wait), and a failed read is an error, never
-// "no tests".
+// ReadWindows reads the run's per-test windows from the agent. Under the exact
+// serving they are what each test did, which judging and keploy's verdict rest
+// on, and a replay's fails a test keploy refused at its begin whatever: the
+// read has no deadline (the agent closes a test whose process went away before
+// it answers; its answer, or the connection's close, ends the wait), and a
+// failed read is an error, never "no tests".
 func (m *mockService) readWindows(ctx context.Context) ([]models.ScopeWindow, error) {
 	reader, ok := m.instrumentation.(ScopeReader)
 	if !ok {
@@ -1481,9 +1478,6 @@ func chargeUnattributed(windows []models.ScopeWindow, mocks []capturedMock) []un
 	return out
 }
 
-// dataPlane is the captured mocks less the protocol-phase ones (none
-// in older recordings) and the answers the client never read
-// (capturedMock.protocol): only data-plane mocks go in a test's mapping.
 func dataPlane(mocks []capturedMock) []capturedMock {
 	out := mocks[:0:0]
 	for _, mk := range mocks {
@@ -2164,10 +2158,9 @@ func (m *mockService) holdForBacklog(before time.Time, looks *utils.BacklogLooks
 	return wait, false
 }
 
-// nothingCapturedNext is what to do about a record that captured no call.
-// a test's calls are captured once its harness
-// reports it to keploy, so the integration is named; with the switch off the
-// advice is as it was.
+// NothingCapturedNext is what to do about a record that captured no call. a
+// test's calls are captured once its harness reports it to keploy, so the
+// integration is named.
 func nothingCapturedNext() string {
 	return "confirm the tests call an external dependency (HTTP, MySQL, ...) and report themselves to keploy: in Go, make `defer keploytest.T(t)()` each test's first line (github.com/keploy/go-sdk/v3/keploytest)"
 }

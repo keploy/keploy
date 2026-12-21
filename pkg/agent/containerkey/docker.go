@@ -1755,8 +1755,7 @@ var contextEndpoint = func() string {
 // exact serving: the Docker endpoint the tests' containers run on, so the
 // agent reads the same daemon. That is DOCKER_HOST when set, else the docker
 // CLI's current context (Docker Desktop for Linux, rootless, colima: none of
-// them at the default socket). Without the switch, nothing, so the argv is
-// what it was without container keys.
+// them at the default socket).
 func AgentArgs() []string {
 	host := os.Getenv("DOCKER_HOST")
 	if host == "" {

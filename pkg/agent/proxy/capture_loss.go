@@ -70,13 +70,12 @@ func teeDropLoss(reason string) (models.CaptureLossKind, bool) {
 	return "", false
 }
 
-// teeDropped wraps a relay's drop hook (the session's MarkMockIncomplete) so
+// TeeDropped wraps a relay's drop hook (the session's MarkMockIncomplete) so
 // that a drop that loses captured bytes is also counted as a capture loss of
-// the connection to dst, which every test that ends after it is charged with
-// . Not once the recording is stopping (stopping): a
-// stop retires the parsers, and what they still had queued is abandoned as
-// the stop's, not a test's loss -- as a TLS handshake a stopping agent cut
-// short is not counted either.
+// the connection to dst, which every test that ends after it is charged with.
+// Not once the recording is stopping (stopping): a stop retires the parsers,
+// and what they still had queued is abandoned as the stop's, not a test's loss
+// -- as a TLS handshake a stopping agent cut short is not counted either.
 func (p *Proxy) teeDropped(mark func(reason string), dst func() string, stopping func() bool) func(reason string) {
 	return func(reason string) {
 		if mark != nil {

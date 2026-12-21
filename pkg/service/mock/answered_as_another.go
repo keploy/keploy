@@ -10,15 +10,12 @@ import (
 	"go.uber.org/zap"
 )
 
-// AnsweredAsAnother is one call of the run that the agent answered with the
-// recording of another call (models.AnsweredAsAnother), with the proven
-// switch off (Receipt.AnsweredAsAnother): Call and Answered say it whole, as
-// the receipt holds the run's calls; Mock is the recording served, Answer
-// how it was chosen (models.AnswerOtherID: its path differs at an id
-// segment; models.AnswerClosestBody: its body was the closest of several,
-// or the one left, which holds a field the call's does not or lacks one),
-// Differs where the call differs from it, without values, and NextStep how
-// to give the call its own recording.
+// Mock is the recording served, Answer how it was chosen
+// (models.AnswerOtherID: its path differs at an id segment;
+// models.AnswerClosestBody: its body was the closest of several, or the one
+// left, which holds a field the call's does not or lacks one), Differs where
+// the call differs from it, without values, and NextStep how to give the call
+// its own recording.
 type AnsweredAsAnother struct {
 	Call     string   `yaml:"call" json:"call"`
 	Mock     string   `yaml:"mock" json:"mock"`

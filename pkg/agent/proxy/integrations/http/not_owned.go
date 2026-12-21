@@ -147,9 +147,9 @@ func recordedRequestKeys(m *models.Mock) []string {
 	return requestKeysIn(m, true)
 }
 
-// requestKeysIn is recordedRequestKeys as exact serving, set as proven
-// says, reads m: a read of the application's clock the learn step learned in
-// m's path or target counts only with it on (clocksOf).
+// RequestKeysIn is recordedRequestKeys as exact serving, set as proven says,
+// reads m: a read of the application's clock the learn step learned in m's
+// path or target counts only (clocksOf).
 func requestKeysIn(m *models.Mock, proven bool) []string {
 	if m == nil || m.Spec.HTTPReq == nil {
 		return nil

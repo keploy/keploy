@@ -123,15 +123,14 @@ const (
 	// answered live, neither recorded nor mocked. Only under the proven
 	// switch.
 	CaptureLossUDPReply CaptureLossKind = "udp_reply"
-	// CaptureLossServerFirst (P250): a connection in record whose
-	// destination spoke first with a greeting keploy has no parser for (a
-	// server-first protocol: SMTP, FTP, POP3, IMAP, NATS) was relayed both
-	// ways, every byte, neither recorded nor mocked: each test the
-	// application sent data on it in made a call keploy cannot capture, and
-	// is NOT JUDGED (NotJudged), never failed. Counted once for each piece
-	// of the application's data sent on it, the test's it was sent in
-	// (PerTest); what the destination sends on its own charges nothing.
-	// .
+	// CaptureLossServerFirst (P250): a connection in record whose destination
+	// spoke first with a greeting keploy has no parser for (a server-first
+	// protocol: SMTP, FTP, POP3, IMAP, NATS) was relayed both ways, every byte,
+	// neither recorded nor mocked: each test the application sent data on it in
+	// made a call keploy cannot capture, and is NOT JUDGED (NotJudged), never
+	// failed. Counted once for each piece of the application's data sent on it,
+	// the test's it was sent in (PerTest); what the destination sends on its own
+	// charges nothing..
 	CaptureLossServerFirst CaptureLossKind = "server_first"
 	// CaptureLossRefusedAtAccept (P250): a connection in record whose
 	// destination refused it at accept (a RESP error, a MySQL ERR packet in
@@ -195,15 +194,14 @@ const (
 	// in (a TCP connect), it covers every test from it on (not PerTest).
 	// What names the programs. .
 	CaptureLossKernelSkip CaptureLossKind = "kernel_skipped"
-	// CaptureLossUnclassified: keploy's backstop for skipped runs of its
-	// socket() hook (k_sock_create, a cgroup program the kernel runs for
-	// every event, 4.10 onwards) could not read a process's PID namespace,
-	// so the process is neither a member of the application nor excluded,
-	// as the hook would have made it: whether its calls were the
-	// application's cannot be told. Counted by that program itself
-	// (socket_classify_failures), on every kernel keploy supports, and so
-	// NOT JUDGED (NotJudged), from then on (not PerTest): the process lives
-	// on. .
+	// CaptureLossUnclassified: keploy's backstop for skipped runs of its socket
+	// hook (k_sock_create, a cgroup program the kernel runs for every event, 4.10
+	// onwards) could not read a process's PID namespace, so the process is
+	// neither a member of the application nor excluded, as the hook would have
+	// made it: whether its calls were the application's cannot be told. Counted
+	// by that program itself (socket_classify_failures), on every kernel keploy
+	// supports, and so NOT JUDGED (NotJudged), from then on (not PerTest): the
+	// process lives on.
 	CaptureLossUnclassified CaptureLossKind = "process_unclassified"
 	// CaptureLossKernelSkipCall: as CaptureLossKernelSkip, for a program
 	// whose skipped run can only have been one call's (a send's or a

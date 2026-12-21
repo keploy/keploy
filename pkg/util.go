@@ -2180,24 +2180,21 @@ func IsHTTPStreamingTestCase(tc *models.TestCase) bool {
 	return DetectHTTPStreamConfig(tc, nil).Mode != HTTPStreamModeNone
 }
 
-// CompareHTTPStream compares an expected HTTP response with a streaming response.
-// It returns whether they match, the captured body content, mismatch details (if any), and any error.
+// CompareHTTPStream compares an expected HTTP response with a streaming
+// response. It returns whether they match, the captured body content, mismatch
+// details (if any), and any error.
 //
-// in older recordings the comparison stops at the last recorded frame
-// (part, or byte), so a stream that goes on is not waited for; a stream
-// recorded with no frame has none to stop at, and is read to its end under
-// either switch (streamRecordedWithNoFrame). Under the
-// switch every response is compared whole (O-K): the stream is read to its
-// end, and a frame after the recorded ones is a difference (trailingFrame),
-// as are bytes beyond a recorded binary stream. A keepalive beyond the
-// recorded ones (an SSE frame of comments alone, an NDJSON blank line) once
-// every recorded frame has come ends the read: the app kept the stream open
-// past its recording, and the test has no verdict (ErrStreamHeldOpen, row
-// W1). The read is bounded as the request is: the --api-timeout or the
-// recorded duration plus 10 s, whichever is longer
-// (ComputeStreamingTimeoutSeconds); under the
-// switch only when the user set an apiTimeout of their own, and otherwise by
-// no clock (SimulationConfig.Unbounded).
+// A stream recorded with no frame has none to stop at, and is read to its end
+// under either switch (streamRecordedWithNoFrame). Every response is compared
+// whole (O-K): the stream is read to its end, and a frame after the recorded
+// ones is a difference (trailingFrame), as are bytes beyond a recorded binary
+// stream. A keepalive beyond the recorded ones (an SSE frame of comments
+// alone, an NDJSON blank line) once every recorded frame has come ends the
+// read: the app kept the stream open past its recording, and the test has no
+// verdict (ErrStreamHeldOpen, row W1). The read is bounded as the request is:
+// the --api-timeout or the recorded duration plus 10 s, whichever is longer
+// (ComputeStreamingTimeoutSeconds); only when the user set an apiTimeout of
+// their own, and otherwise by no clock (SimulationConfig.Unbounded).
 func CompareHTTPStream(expectedResp models.HTTPResp, stream io.Reader, cfg HTTPStreamConfig, jsonNoiseKeys map[string]struct{}, logger *zap.Logger) (bool, string, *StreamMismatchInfo, error) {
 	ok, body, info, err := compareHTTPStream(expectedResp, stream, cfg, jsonNoiseKeys, logger)
 	var st *AnswerStallError
@@ -2261,16 +2258,15 @@ func (streamStalledError) Is(target error) bool { return target == ErrStreamHeld
 
 // ErrStreamNotRecorded refuses a stream test whose recording saved nothing of
 // its stream: its body was over 1 MB, and a recording does not save one
-// (BodySkipped). Compared with nothing, a stream passed on its first frame,
-// whatever it held, in older recordings. The test fails with the
-// reason instead, under either switch, and its stream is not read. A
-// recording that saved its body is compared with it, however little it holds
-// (streamRecordedWithNoFrame): re-recording the app gives the same one.
+// (BodySkipped). The test fails with the reason instead, under either switch,
+// and its stream is not read. A recording that saved its body is compared with
+// it, however little it holds (streamRecordedWithNoFrame): re-recording the
+// app gives the same one.
 var ErrStreamNotRecorded = errors.New("keploy refuses this stream test: its recording keeps nothing of the stream to compare the app's stream with")
 
-// streamRecordedWithNoFrame is the rule for a stream recorded with no frame
-// to compare (no SSE frame, NDJSON line, multipart part, text line or byte).
-// A recording that saved nothing of its stream (its body was over 1 MB, and a
+// StreamRecordedWithNoFrame is the rule for a stream recorded with no frame to
+// compare (no SSE frame, NDJSON line, multipart part, text line or byte). A
+// recording that saved nothing of its stream (its body was over 1 MB, and a
 // recording does not save one: BodySkipped) is refused: the error it returns
 // (ErrStreamNotRecorded). Any other saved its body, and holds what the stream
 // held: nothing, the app having ended it with nothing in it, or blank lines
@@ -2281,11 +2277,8 @@ var ErrStreamNotRecorded = errors.New("keploy refuses this stream test: its reco
 // frame, and passed whatever came. A frame (an SSE event, a line, a part) is
 // one past the recording (trailingFrame); a keepalive (an SSE comment, an
 // NDJSON blank line) ends the read with nothing of the answer to compare, not
-// judged (keptOpenWithKeepalivesOnly); and its end passes. A recording of SSE
-// comments alone is none of these: its comments are its frames, compared in
-// order as any recording's are, the comparison stopping at the last of them
-// with the switch off. Re-recording the app gives the same recording, so it
-// is never refused.
+// judged (keptOpenWithKeepalivesOnly); and its end passes. Re-recording the
+// app gives the same recording, so it is never refused.
 func streamRecordedWithNoFrame(expected models.HTTPResp) error {
 	if !expected.BodySkipped {
 		return nil
@@ -4248,10 +4241,7 @@ type TestCaseFilterSender interface {
 }
 
 // FilterAck reports per-call response acknowledgements from an agent's
-// /updatemockparams response headers. TolerateAbsentHeaderKeys is a capability
-// flag meaning the agent understands MockFilterParams.TolerateAbsentHeaderKeys
-// (not that tolerance was applied for that call — e.g. forces
-// tolerance off).
+// /updatemockparams response headers.
 type FilterAck struct {
 	TestRequestRead          bool
 	AbsentPropagatedApplied  bool
@@ -4769,62 +4759,59 @@ func filterByTimeStampInFlightAwareMode(_ context.Context, logger *zap.Logger, m
 		if p.Version != "api.keploy.io/v1beta1" && p.Version != "api.keploy.io/v1beta2" {
 			isNonKeploy = true
 		}
-		// Each mock is routed by the rule ServeInWindow names (serveRuleOf),
-		// the one decision the replayer's mock prune asks too. The rules, in
-		// the order they apply:
+		// Each mock is routed by the rule ServeInWindow names (serveRuleOf), the one
+		// decision the replayer's mock prune asks too. The rules, in the order they
+		// apply:
 		//
 		//   - A window-bound mock (a connection failure) is served from its own
-		//     window or the startup band and nowhere else, in both modes — see
-		//     placeWindowBound. Routed before every rule below, each of which can
-		//     otherwise hand it to every test: the untimed branch, the session
-		//     short-circuit, the config/connection tag fallback, lax promotion.
+		// Window or the startup band and nowhere else, in both modes — see
+		// placeWindowBound. Routed before every rule below, each of which can
+		// otherwise hand it to every test: the untimed branch, the session short-
+		// circuit, the config/connection tag fallback, lax promotion.
 		//   - A mock missing a timestamp is kept in the per-test slice.
 		//   - Lifetime-first routing (mockdb/filter-layer authoritative
-		//     attribution design): Session- and Connection-lifetime mocks
-		//     belong in the session/unfiltered pool REGARDLESS of whether their
-		//     request-timestamp falls inside the current test window. They are
-		//     cross-test reusable by contract — a BEGIN / SET / SHOW / handshake
-		//     probe captured during test-N's window is still a session-lifetime
-		//     probe; routing it into test-N's per-test pool would make it
-		//     invisible to every subsequent test. The metadata.scope field is
-		//     NOT read for pool routing anywhere in the filter/mockmanager
-		//     layer; scope and lifetime may legitimately disagree on the wire.
+		// Attribution design): Session- and Connection-lifetime mocks belong in the
+		// session/unfiltered pool REGARDLESS of whether their request-timestamp
+		// falls inside the current test window. They are cross-test reusable by
+		// contract — a BEGIN / SET / SHOW / handshake probe captured during test-N's
+		// window is still a session-lifetime probe; routing it into test-N's per-
+		// test pool would make it invisible to every subsequent test. The
+		// metadata.scope field is NOT read for pool routing anywhere in the
+		// filter/mockmanager layer; scope and lifetime may legitimately disagree on
+		// the wire.
 		//   - BELOW that short-circuit, deliberately: a mock whose response is
-		//     stamped before its request is left out (LeaveOutAnsweredBeforeAsked).
-		//     Only per-test mocks are window-routed, so a skewed pair cannot
-		//     mis-route a session or config mock; running it above the
-		//     short-circuit dropped clock-skewed session mocks (an auth or
-		//     handshake recording) out of EVERY pool.
+		// Only per-test mocks are window-routed, so a skewed pair cannot mis-route a
+		// session or config mock; running it above the short-circuit dropped clock-
+		// skewed session mocks (an auth or handshake recording) out of EVERY pool.
 		//   - Defensive fallback: DeriveLifetime may not have run on mocks built
-		//     inline by tests or legacy ingest paths, so the raw
-		//     Metadata["type"] config/connection tag routes to the session pool
-		//     when no lifetime is stated. metadata.scope is NOT consulted.
+		// Inline by tests or legacy ingest paths, so the raw Metadata["type"]
+		// config/connection tag routes to the session pool when no lifetime is
+		// stated. metadata.scope is NOT consulted.
 		//   - In-window = placed inside [afterTime, beforeTime] (models.PlaceOf):
-		//     its request time, or its answer's for a mock placed at its answer.
-		//     The response may straggle past beforeTime; the cross-test bleed
-		//     strict mode protects against is out-of-window REQUESTS.
+		// Its request time, or its answer's for a mock placed at its answer. The
+		// response may straggle past beforeTime; the cross-test bleed strict mode
+		// protects against is out-of-window REQUESTS.
 		//   - Startup-init (placed before firstWindowStart) is preserved in the
-		//     filtered slice, in BOTH modes, so MockManager.SetMocksWithWindow's
-		//     startup-tier partition routes it into the startup tree, where the
-		//     tier-aware dispatcher reaches it via GetStartupMocks. It used to sit
-		//     inside the strict branch, and agentStrict is permanently false on a
-		//     WindowedProxy, so the startup tier was EMPTY for the whole run and a
-		//     bootstrap query issued while a window was open missed with
-		//     candidates:0. A zero firstWindowStart means "no cutoff yet".
+		// Filtered slice, in BOTH modes, so MockManager.SetMocksWithWindow's
+		// startup-tier partition routes it into the startup tree, where the tier-
+		// aware dispatcher reaches it via GetStartupMocks. It used to sit inside the
+		// strict branch, and agentStrict is permanently false on a WindowedProxy, so
+		// the startup tier was EMPTY for the whole run and a bootstrap query issued
+		// while a window was open missed with candidates:0. A zero firstWindowStart
+		// means "no cutoff yet".
 		//   - In flight when the window began: sent in the gap before it and
-		//     answered at or after its start (a consumer's long poll). The
-		//     window's test's, in the user's strict window mode, and for a stated
-		//     mock in lax mode too.
+		// Answered at or after its start (a consumer's long poll). The window's
+		// test's, in the user's strict window mode, and for a stated mock in lax
+		// mode too.
 		//   - A per-test mock whose recorder stated its lifetime is the data of
-		//     the test it was recorded in, and is served to no other test
-		//     whatever the window mode: lax promotion exists for recordings whose
-		//     recorders could not tell data from shared traffic. Nor does
-		// legacy mode serve it to another test: an HTTP call
-		//     every test may make is declared in keploy.yaml
-		//     (models.SessionCallRule). Under strict, an out-of-window per-test
-		//     mock is dropped — the strictMockWindow guarantee.
+		// The test it was recorded in, and is served to no other test whatever the
+		// window mode: lax promotion exists for recordings whose recorders could not
+		// tell data from shared traffic. Nor does legacy mode serve it to another
+		// test: an HTTP call every test may make is declared in keploy.yaml
+		// (models.SessionCallRule). Under strict, an out-of-window per-test mock is
+		// dropped — the strictMockWindow guarantee.
 		//   - Legacy (lax, unstated): anything out-of-window goes to the
-		//     unfiltered pool, where parsers may still pick it up as a fallback.
+		// Unfiltered pool, where parsers may still pick it up as a fallback.
 		switch serveRuleOf(p, w) {
 		case ruleWindowBoundDropped:
 			droppedWindowBound++

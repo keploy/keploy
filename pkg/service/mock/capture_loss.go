@@ -16,10 +16,7 @@ type CaptureLossReader interface {
 	GetCaptureLosses(ctx context.Context) (models.CaptureLosses, error)
 }
 
-// lossBase is, the agent's capture-loss counts when
-// the test command started. checked is false with the switch off, against an
-// agent that cannot count, or under compose (whose agent stops with the
-// project and leaves no account of these); err is a read that failed.
+// Err is a read that failed.
 type lossBase struct {
 	at      models.CaptureLosses
 	checked bool

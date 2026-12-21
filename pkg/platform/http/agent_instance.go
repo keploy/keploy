@@ -37,9 +37,7 @@ func (t *instanceTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		// the entry of the Setup that set it up at this address), whether
 		// or not the answer names its process.
 		answeredAt(req.URL.Host)
-		// An answer that names no process says nothing about which one
-		// answered: an agent with the switch off, or one older than the
-		// header. It neither keeps a watch to a process nor ends one.
+		// It neither keeps a watch to a process nor ends one.
 		if instance := res.Header.Get(models.AgentInstanceHeader); instance != "" {
 			instancesAt(req.URL.Host).answered(instance)
 		}

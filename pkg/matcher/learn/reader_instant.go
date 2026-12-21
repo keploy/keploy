@@ -304,12 +304,6 @@ func byMoment(held, m moment) (ok, fine bool) {
 	return true, fineCut(time.Duration(finest))
 }
 
-// viewAnswerMoments are the instants of lv's answer, a view F gave the
-// application of a recording (Raw.viewOf), read as the recording's answer
-// is (readAnswerMoments: GivenPlaces.answer), each name a copy: kept by the
-// set with the view's words (viewLists.moments), so that it reads the view
-// once. only: nil with it off, where nothing reads
-// them.
 func viewAnswerMoments(lv Raw) []givenMoment {
 	out := NewDriftCache().readAnswerMoments(lv)
 	for i := range out {

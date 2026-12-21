@@ -25,14 +25,13 @@ func markUnmatchedCallsUnread(result *models.TestResult) {
 	}
 }
 
-// testsWithUnreadMisses names the tests of a set whose unmatched calls could
+// TestsWithUnreadMisses names the tests of a set whose unmatched calls could
 // not all be read (FailureInfo.UnmatchedCallsUnread) and whose read returned
-// none, in result order. a miss fails its test, so
-// such a test has no verdict and neither has its set: RunTestSet reports the
-// set INTERNAL_ERR, which is neither PASSED nor FAILED, and nothing reading
-// the report can take it for either. A read that returned a miss before it
-// failed saw that miss: the test fails on it whatever the rest of the read
-// could not tell, and is not named. With the switch off it is always nil.
+// none, in result order. a miss fails its test, so such a test has no verdict
+// and neither has its set: RunTestSet reports the set INTERNAL_ERR, which is
+// neither PASSED nor FAILED, and nothing reading the report can take it for
+// either. A read that returned a miss before it failed saw that miss: the test
+// fails on it whatever the rest of the read could not tell, and is not named.
 func testsWithUnreadMisses(results []models.TestResult) []string {
 	var out []string
 	for _, r := range results {
@@ -160,10 +159,6 @@ func (r *Replayer) forgetNotJudged(testSetID string) {
 	delete(r.neverReadyReasons, testSetID)
 }
 
-// testsWithNoVerdict names the tests of results that have no verdict
-// (TestResult.VerdictUnknown), in result order. in older recordings
-// the only one is a wrong answer demoted to OBSOLETE for a stale mapping
-// (FailureInfo.MappingStale): every other reason is set under the switch.
 func testsWithNoVerdict(results []models.TestResult) []string {
 	var out []string
 	for _, r := range results {
@@ -199,11 +194,10 @@ func (r *Replayer) forgetNoVerdicts() {
 	r.noVerdictSets = nil
 }
 
-// testsWithUnreadCapture names the tests of a set whose capture could not be
+// TestsWithUnreadCapture names the tests of a set whose capture could not be
 // told (FailureInfo.CaptureUnread: keploy could not read its agent's capture-
 // loss counts as the test ended, or at its set's mark), in result order. Under
-// exact serving such a test has no verdict and neither has its set. With
-// the switch off it is always nil.
+// exact serving such a test has no verdict and neither has its set.
 func testsWithUnreadCapture(results []models.TestResult) []string {
 	var out []string
 	for _, r := range results {
@@ -241,9 +235,9 @@ func testsWithStreamsHeldOpen(results []models.TestResult) []string {
 // no verdict.
 const mappingStaleReason = "not judged: it answered differently from its recording, and the dependency calls it made diverged from its recorded mapping (it left a recorded mock of the mapping unconsumed, or consumed one outside it), so keploy cannot tell a regression from a stale mapping; " + models.MappingStaleRemedy
 
-// testsWithStaleMapping is the tests of results demoted to OBSOLETE for a wrong
-// answer (FailureInfo.MappingStale), which have no verdict, nor has their
-// set. Switch off: the only place a wrong answer is demoted.
+// TestsWithStaleMapping is the tests of results demoted to OBSOLETE for a
+// wrong answer (FailureInfo.MappingStale), which have no verdict, nor has
+// their set.
 func testsWithStaleMapping(results []models.TestResult) []string {
 	var out []string
 	for _, r := range results {

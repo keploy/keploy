@@ -999,13 +999,7 @@ type ConsumedRewindsSeeder interface {
 	SeedConsumedRewinds(n uint64)
 }
 
-// RunPlaceSeeder is the optional extension implemented by proxies that hold
-// an answer's write until the replay's run reaches its recorded place
-// (integrations.RunPlacer), for a replay that seeds no recorded windows
-// (keploy mock replay in older recordings): SeedRunPlaceWindows gives
-// the run's place the set's recorded test windows, and ReachRunTest moves it
-// at each test's begin (open) and end. An agent whose proxy lacks it writes
-// every answer at once, as before.
+// An agent whose proxy lacks it writes every answer at once, as before.
 type RunPlaceSeeder interface {
 	SeedRunPlaceWindows(ws []models.TestWindow)
 	ReachRunTest(test string, open bool)
@@ -1583,16 +1577,13 @@ type StartupPhaseEnder interface {
 	EndStartupPhase()
 }
 
-// ScopeStager is an optional Proxy capability: it stages the pool of a test
-// of keploy mock replay that its harness began (open) or ended (!open) without
-// a worker pid, in older recordings. Such a test is served the mocks
-// its mapping names, so its window has no recorded-time bounds; it is open
-// while the test runs. Between tests the pool is served as before the first
-// test, less every per-test mock served while a test was open, which the
-// proxy leaves out. A proxy without it is staged through WindowedProxy with
-// the models.BaseTime sentinel, which opens no window, so its tier-aware
-// parsers answer a test's calls from the startup tier, which then holds the
-// test's mocks and the reusable tier.
+// Such a test is served the mocks its mapping names, so its window has no
+// recorded-time bounds; it is open while the test runs. Between tests the pool
+// is served as before the first test, less every per-test mock served while a
+// test was open, which the proxy leaves out. A proxy without it is staged
+// through WindowedProxy with the models.BaseTime sentinel, which opens no
+// window, so its tier-aware parsers answer a test's calls from the startup
+// tier, which then holds the test's mocks and the reusable tier.
 type ScopeStager interface {
 	SetScopeMocks(ctx context.Context, filtered, unFiltered []*models.Mock, open bool) error
 }

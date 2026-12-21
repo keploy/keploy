@@ -22,45 +22,45 @@ import (
 )
 
 // WorkerMockRule is a user's rule for a call the application makes on its own
-// rather than for one test: typically once in each of its worker processes,
-// on that process's first request (a JWKS fetch, an ORM's table schema read).
-// At record, each mock a rule matches is added to the set's worker scope
-// (Mapping.Worker) with Reason WorkerRuleReason(the rule's id), and a replay
-// in older recordings serves it to every test (ServeAsSession), so a
-// test that reaches a cold worker process is answered whichever test
-// recorded the call.
+// rather than for one test: typically once in each of its worker processes, on
+// that process's first request (a JWKS fetch, an ORM's table schema read).
 //
 // Kind is the mock's kind (Http, Http2, MySQL, PostgresV3, Redis, Mongo, or
-// any other kind for a destination-only rule), and Match its keys, all of which
-// must hold:
+// any other kind for a destination-only rule), and Match its keys, all of
+// which must hold:
 //
-//   - every kind: "destination", a glob (path.Match) on the host:port the
-//     call's connection reached (the mock's destAddr).
-//   - Http, Http2: "method" (case-insensitive), "host" (a glob on the request's
-//     host; without a port it matches any port), "path" (a glob) and
-//     "pathRegex". Keys are compared without case.
+//   - Every kind: "destination", a glob (path.Match) on the host:port the
+//
+// Call's connection reached (the mock's destAddr).
+//   - Http, Http2: "method" (case-insensitive), "host" (a glob on the
+//     request's
+//
+// Host; without a port it matches any port), "path" (a glob) and "pathRegex".
+// Keys are compared without case.
 //   - MySQL: "query", a regex every statement the mock records must match
-//     (COM_QUERY and COM_STMT_PREPARE text, whitespace collapsed).
+//
+// (COM_QUERY and COM_STMT_PREPARE text, whitespace collapsed).
 //   - PostgresV3: "query", a regex on the mock's normalized statement.
 //   - Redis: "command" (case-insensitive) and "key", a regex on its first
-//     argument; every command the mock records must match.
+//
+// Argument; every command the mock records must match.
 //   - Mongo: "db" (exact database name), "command" (case-insensitive command
-//     name, e.g. findAndModify, update, find; explicitly naming "aggregate"
-//     also matches $out/$merge/$changeStream pipelines), and "collection"
-//     (exact collection name); every request the mock records must match. A
-//     rule with any of these keys or "response" but no "command" marks reads
-//     only
-//     (find, count, distinct, getMore, an aggregate with no $out, $merge or
-//     $changeStream stage): a write, DDL or admin command is marked only by a
-//     rule whose "command" names it.
+//
+// Name, e.g. findAndModify, update, find; explicitly naming "aggregate" also
+// matches $out/$merge/$changeStream pipelines), and "collection" (exact
+// collection name); every request the mock records must match. A rule with any
+// of these keys or "response" but no "command" marks reads only (find, count,
+// distinct, getMore, an aggregate with no $out, $merge or $changeStream
+// stage): a write, DDL or admin command is marked only by a rule whose
+// "command" names it.
 //   - Http, Http2, MySQL, Redis, Mongo: "response", an optional regex on what
-//     the call answered (the HTTP body; the MySQL result packets as JSON,
-//     column names and values included, so a quote or backslash in a value
-//     reads escaped, \" and \\, and bytes that are not UTF-8 read as U+FFFD;
-//     the Redis reply; the Mongo OP_MSG sections / OP_REPLY documents), to name
-//     one of a call's copies (the one carrying a new key, or a no-op poll
-//     reply, say). Only a user's rule holds it: a rule derived from a mock
-//     (SuggestWorkerMockRule) never does.
+//
+// The call answered (the HTTP body; the MySQL result packets as JSON, column
+// names and values included, so a quote or backslash in a value reads escaped,
+// \" and \\, and bytes that are not UTF-8 read as U+FFFD; the Redis reply; the
+// Mongo OP_MSG sections / OP_REPLY documents), to name one of a call's copies
+// (the one carrying a new key, or a no-op poll reply, say). Only a user's rule
+// holds it: a rule derived from a mock (SuggestWorkerMockRule) never does.
 //
 // Regexes are RE2 (linear time) and unanchored: a rule anchors with ^ and $.
 type WorkerMockRule struct {

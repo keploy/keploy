@@ -162,27 +162,19 @@ func TestVariablesAParserFollowsAreServed(t *testing.T) {
 // off.
 func TestStoreMocksStreamRefusesVariablesKeployCannotFollow(t *testing.T) {
 	vars := models.MockVariables{"id": {Recorded: "1", Bind: "body.id"}}
-	for _, tc := range []struct {
-		proven string
-		want   int
-	}{{"1", 1}} {
-		t.Run("KEPLOY_PROVEN="+tc.proven, func(t *testing.T) {
-			_ = tc.proven
-			RegisterHooks(&captureHook{})
-			a := newTestAgent()
-			httpVars := mkMock("http", models.HTTP, time.Time{})
-			httpVars.Spec.Variables = vars
-			pg := mkMock("pg", models.PostgresV2, time.Time{})
-			pg.Spec.Variables = vars
-			header, dec := readHeaderAndDecoder(t, encodeStreamBody(t, nil, []*models.Mock{httpVars, pg}))
-			if err := a.StoreMocksStream(context.Background(), header, dec); err != nil {
-				t.Fatal(err)
-			}
-			st := loadStorage(t, a)
-			if len(st.unfiltered) != tc.want {
-				t.Fatalf("stored %d mocks, want %d", len(st.unfiltered), tc.want)
-			}
-		})
+	RegisterHooks(&captureHook{})
+	a := newTestAgent()
+	httpVars := mkMock("http", models.HTTP, time.Time{})
+	httpVars.Spec.Variables = vars
+	pg := mkMock("pg", models.PostgresV2, time.Time{})
+	pg.Spec.Variables = vars
+	header, dec := readHeaderAndDecoder(t, encodeStreamBody(t, nil, []*models.Mock{httpVars, pg}))
+	if err := a.StoreMocksStream(context.Background(), header, dec); err != nil {
+		t.Fatal(err)
+	}
+	st := loadStorage(t, a)
+	if len(st.unfiltered) != 1 {
+		t.Fatalf("stored %d mocks, want 1", len(st.unfiltered))
 	}
 }
 

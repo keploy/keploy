@@ -33,11 +33,10 @@ func WindowClockFromContext(ctx context.Context) string {
 	return clock
 }
 
-// StampOrigin gives tc, the origin of its window
-// start (models.TestCase.Origin): the clock ctx carries (WithWindowClock).
-// Nothing without the switch, nor when ctx carries no clock: an untrusted
-// start routes nothing. Every capture path that builds a test
-// case from an exchange an ingress stamped calls it.
+// StampOrigin gives tc, the origin of its window start
+// (models.TestCase.Origin): the clock ctx carries (WithWindowClock). Every
+// capture path that builds a test case from an exchange an ingress stamped
+// calls it.
 func StampOrigin(ctx context.Context, tc *models.TestCase) {
 	if tc == nil {
 		return

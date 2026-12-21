@@ -25,7 +25,7 @@ func ExactViewVerifyAgentArgs() []string {
 	}
 }
 
-// exactViewVerify turns on the exact view's verify mode: each read the view
+// ExactViewVerify turns on the exact view's verify mode: each read the view
 // keeps materialised (an index it built once instead of on every call) is
 // recomputed the way the view computed it before it kept it, and any
 // difference panics (verifyExactRead). A stale index would hand a parser a
@@ -34,8 +34,8 @@ func ExactViewVerifyAgentArgs() []string {
 // KEPLOY_EXACT_VIEW_VERIFY=1 (CI's lanes); off in a user's run, where the
 // recomputation is the cost the index saves.
 //
-// The switch itself is integrations.ExactViewVerify, so the parsers' kept
-// reads are checked under the same one.
+// Itself is integrations.ExactViewVerify, so the parsers' kept reads are
+// checked under the same one.
 var exactViewVerify = &integrations.ExactViewVerify
 
 // SetExactViewVerify turns the verify mode on or off for this process. The

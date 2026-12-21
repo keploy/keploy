@@ -53,8 +53,8 @@ func RegisterS12Serving(enabled func() bool) (unregister func()) {
 }
 
 // S12Serving reports whether the registered func (RegisterS12Serving) enables
-// the looser background serving now: false when none is registered. It says nothing of
-// the switch or of a set's mark, which the caller also needs.
+// the looser background serving now: false when none is registered. It says
+// nothing of or of a set's mark, which the caller also needs.
 func S12Serving() bool {
 	s12Serving.mu.RLock()
 	reg := s12Serving.reg

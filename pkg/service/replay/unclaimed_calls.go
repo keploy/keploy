@@ -56,9 +56,8 @@ func (r *Replayer) unclaimedCalls(ctx context.Context) (calls, answered []models
 	// the held calls the read filed (setsCall).
 	calls, answered = splitAnswers(r.setCalls.take(read))
 	// Kept for the set's report, which names those that fail nothing
-	// (TestReport.OutsideTestMisses): under the switch, those that count
-	// against no test (a DNS lookup, a background call); with it off
-	// (readAfterLastTest), every one.
+	// (TestReport.OutsideTestMisses): those that count against no test (a DNS
+	// lookup, a background call).
 	r.setCalls.keepAfter(calls)
 	return dataPlaneCalls(calls), answered, err
 }

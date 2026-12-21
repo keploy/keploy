@@ -184,20 +184,17 @@ func rewriting(keployDir, set string) bool {
 }
 
 // BeginSetRewrite names every recording of set, under keployDir, before a
-// command rewrites them (SetRewrite). It is nil with no error, and its Done
-// does nothing, without the switch or a Rekeyer, for a set name with a path
-// separator or ".." in it, and inside another rewrite of the set, which
-// re-keys for it.
+// command rewrites them (SetRewrite).
 //
-// Only a tests folder, or a recording in it, that does not exist means
-// nothing to name. A tests folder that is there but cannot be listed
-// (permission denied, an I/O error, a symlink loop, not a directory), or a
-// recording in it that cannot be looked at, is an error: BeginSetRewrite then
-// returns no rewrite and leaves the set unmarked, and the command must stop
-// before it writes anything. Going on, it could rewrite a recording nobody
-// named (a folder at mode 0300 cannot be listed, yet a recording in it is
-// still read and written by its name), and the entry of verdicts.yaml that
-// names it would go stale without a word.
+// Only a tests folder, or a recording in it, that does not exist means nothing
+// to name. A tests folder that is there but cannot be listed (permission
+// denied, an I/O error, a symlink loop, not a directory), or a recording in it
+// that cannot be looked at, is an error: BeginSetRewrite then returns no
+// rewrite and leaves the set unmarked, and the command must stop before it
+// writes anything. Going on, it could rewrite a recording nobody named (a
+// folder at mode 0300 cannot be listed, yet a recording in it is still read
+// and written by its name), and the entry of verdicts.yaml that names it would
+// go stale without a word.
 func BeginSetRewrite(logger *zap.Logger, keployDir, set string) (*SetRewrite, error) {
 	r := currentRekeyer()
 	if r == nil || validateNameComponent("testSetID", set) != nil {

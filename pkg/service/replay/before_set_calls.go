@@ -93,15 +93,9 @@ func (s *setCalls) keepAfter(calls []models.UnmatchedCall) {
 	s.after = append(s.after, calls...)
 }
 
-// outside is the set's calls that no mock answered and that fail nothing
-// (TestReport.OutsideTestMisses), in the order they were read, those made
-// after its last test (keepAfter) last. in older recordings (proven
-// false) none fails the set, so each is one: those the set's first test's
-// read handed over (made as its application started,
-// models.UnmatchedCall.BeforeSet), and those its end read returned. With it
-// on, only those that count against no test (a DNS lookup, a background
-// call): failing and the set's end read (unclaimedCalls) fail the set with
-// the others.
+// Only those that count against no test (a DNS lookup, a background call):
+// failing and the set's end read (unclaimedCalls) fail the set with the
+// others.
 func (s *setCalls) outside(proven bool) []models.UnmatchedCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()

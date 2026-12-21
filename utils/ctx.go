@@ -623,19 +623,19 @@ func DieOnHangup() {
 // dropped ssh session. Before the shutdown a hang-up still kills an agent no
 // client started (DieOnHangup).
 //
-// The switch is made by the root context's own cancel -- NewCtx's signal
-// handler and ExecCancel (Stop) -- just BEFORE it cancels, so nothing that
-// runs on the cancellation can be cut off by a hang-up arriving as it starts.
-// In NewCtx that is after the signal hold (SetSignalHold): while the agent
-// only waits for its recording client, nothing has been torn down yet. A
-// hang-up then still kills an agent no client started (DieOnHangup), and one
-// a client started says it ignored it (NewCtx). For a context ctx that ends
-// some other way, the switch is made when ctx is done.
+// Is made by the root context's own cancel -- NewCtx's signal handler and
+// ExecCancel (Stop) -- just BEFORE it cancels, so nothing that runs on the
+// cancellation can be cut off by a hang-up arriving as it starts. In NewCtx
+// that is after the signal hold (SetSignalHold): while the agent only waits
+// for its recording client, nothing has been torn down yet. A hang-up then
+// still kills an agent no client started (DieOnHangup), and one a client
+// started says it ignored it (NewCtx). For a context ctx that ends some other
+// way is made when ctx is done.
 //
 // SIGHUP is ignored (SIG_IGN), which a program the agent starts from then on
-// inherits: the CA-restore tools its shutdown runs (keytool, certutil,
-// update-ca-certificates), which share its process group and terminal, finish
-// too instead of dying of the same hang-up part way through rewriting a trust
+// inherits: the CA-restore tools its shutdown runs (keytool, certutil, update-
+// ca-certificates), which share its process group and terminal, finish too
+// instead of dying of the same hang-up part way through rewriting a trust
 // store. Programs started before the shutdown keep the default action.
 func IgnoreHangupOnceStopping(ctx context.Context) {
 	stoppingAbsorbsHangups.Store(true)
@@ -645,8 +645,8 @@ func IgnoreHangupOnceStopping(ctx context.Context) {
 	}()
 }
 
-// stoppingAbsorbsHangups is set by IgnoreHangupOnceStopping; hangupsAbsorbed
-// once absorbHangupsIfStopping has made the switch.
+// StoppingAbsorbsHangups is set by IgnoreHangupOnceStopping; hangupsAbsorbed
+// once absorbHangupsIfStopping has made.
 var (
 	stoppingAbsorbsHangups atomic.Bool
 	hangupsAbsorbed        atomic.Bool

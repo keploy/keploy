@@ -11,11 +11,11 @@ import (
 // The settings that made calls live, which the proven model deletes (design
 // v14 U18, row 1): keploy.yml mock.real, a list of the destinations a run
 // reaches for real, replaces every one, and a call to anything it does not
-// list is recorded and mocked. keploy mock, keploy record and keploy test
-// read mock.real, so under the switch their passthrough flags are refused,
-// as unknown flags will be at the flip, and their keploy.yml keys are
-// ignored, with one notice. keploy mock keeps its own --pass-through-ports
-// (the app's ingress port) until the ingress row (PR 4).
+// list is recorded and mocked. keploy mock, keploy record and keploy test read
+// mock.real, so their passthrough flags are refused, as unknown flags will be
+// at the flip, and their keploy.yml keys are ignored, with one notice. keploy
+// mock keeps its own --pass-through-ports (the app's ingress port) until the
+// ingress row (PR 4).
 
 // passthroughFlags are the deleted flags of record and test.
 var passthroughFlags = []string{"global-passthrough", "opportunistic-tls-intercept", "mocking", "pass-through-ports"}

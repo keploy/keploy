@@ -165,13 +165,11 @@ func sanitizeHealthURL(raw string) string {
 	return u.String()
 }
 
-// validateHealthURL checks that s is a syntactically usable HTTP(S) URL for
+// ValidateHealthURL checks that s is a syntactically usable HTTP(S) URL for
 // http.NewRequestWithContext — i.e. it has a scheme of http or https and a
 // non-empty host. We intentionally keep validation purely syntactic: no DNS
 // resolution, no TCP dial, no HEAD probe. The poll loop is what actually
-// confirms reachability; this function only exists to fail fast on operator
-// typos (missing scheme, "not-a-url", stray whitespace) so we don't burn the
-// whole HealthPollTimeout window on errors that will never succeed.
+// confirms reachability.
 //
 // Returns ("", true) when the URL is usable, and (reason, false) otherwise
 // with a short human-readable reason the caller can surface to the operator.
@@ -462,40 +460,44 @@ const resetProbeRequestTimeout = 800 * time.Millisecond
 // resetProbeInterval is the pause between readiness probe attempts.
 const resetProbeInterval = 200 * time.Millisecond
 
-// resolveProbeTarget returns the scheme, host and port the test case's HTTP
+// ResolveProbeTarget returns the scheme, host and port the test case's HTTP
 // request is ACTUALLY dialed to, so the readiness probe hits the SAME endpoint
 // (and address family) the real request will. It must mirror the simulation's
-// resolution — the recorded tc.HTTPReq.URL is NOT the dial target: SimulateHTTP
-// rewrites it via ResolveTestTarget (ConfigHost/--host override, replaceWith,
-// port precedence). In the couchbase suite the recorded host is 127.0.0.1 but
-// the default ConfigHost "localhost" rewrites it to localhost → IPv6 ::1, which
-// is exactly the path that resets; probing the recorded 127.0.0.1 would gate on
-// IPv4 (which never resets) and defeat the fix. Returns ok=false for a nil /
-// non-HTTP test case or an unresolvable target (the caller then falls back to
-// the docker published-port TCP gate).
+// resolution — the recorded tc.HTTPReq.URL is NOT the dial target:
+// SimulateHTTP rewrites it via ResolveTestTarget (ConfigHost/--host override,
+// replaceWith, port precedence). In the couchbase suite the recorded host is
+// 127.0.0.1 but the default ConfigHost "localhost" rewrites it to localhost →
+// IPv6::1, which is exactly the path that resets; probing the recorded
+// 127.0.0.1 would gate on IPv4 (which never resets) and defeat the fix.
+// Returns ok=false for a nil / non-HTTP test case or an unresolvable target
+// (the caller then falls back to the docker published-port TCP gate).
 //
 // It resolves from the pre-template-render URL, so a {{ }} placeholder in the
-// host/port (as opposed to the path/query/body, where they actually live) would
-// make the probe target diverge from the dial. That is best-effort only and never
-// affects correctness, but MIND THE BUDGET, because it differs by caller:
+// host/port (as opposed to the path/query/body, where they actually live)
+// would make the probe target diverge from the dial. That is best-effort only
+// and never affects correctness, but MIND THE BUDGET, because it differs by
+// caller:
 //
-//   - waitForResetResendReady bounds a wrong target by resetResendReadyTimeout
-//     (5s) and the re-send still runs.
-//   - gateOnAppAddress's HTTP stage, via resolveTestSetProbeTarget, is bounded by
-//     test.healthPollTimeout instead — 3 minutes by default and operator-
-//     configurable. So a target that is resolvable but DEAD (an un-rendered
-//     template in the host, or a --host override pointing nowhere) makes the
-//     pre-test gate retry until that budget expires before warning and firing
-//     anyway, on every test-set.
+//   - WaitForResetResendReady bounds a wrong target by
+//     resetResendReadyTimeout
+//
+// (5s) and the re-send still runs.
+//   - GateOnAppAddress's HTTP stage, via resolveTestSetProbeTarget, is
+//     bounded by
+//
+// So a target that is resolvable but DEAD (an un-rendered template in the
+// host, or a --host override pointing nowhere) makes the pre-test gate retry
+// until that budget expires before warning and firing anyway, on every test-
+// set.
 //
 // That residual is deliberate rather than overlooked. Shortening it would take
 // the budget away from the case the gate exists for — a cold application start
 // measured at ~55s to first serve — and a target this resolver gets wrong is
 // almost always one the real dispatch will get wrong too, so the run was going
-// to fail regardless. It is bounded, warn-and-proceed, and never turns a passing
-// run into a failing one.
+// to fail regardless. It is bounded, warn-and-proceed, and never turns a
+// passing run into a failing one.
 //
-// published is where the set's tests go in place of their app port
+// Published is where the set's tests go in place of their app port
 // (pkg.SimulationConfig.PublishedPort), nil when nowhere else: the probe goes
 // where the tests will.
 func resolveProbeTarget(ctx context.Context, testCfg config.Test, tc *models.TestCase, testSetID string, logger *zap.Logger, published func(context.Context, string, uint16) uint16) (scheme, host, port string, ok bool) {
@@ -676,41 +678,36 @@ func waitForHTTPServingPathOr(ctx context.Context, scheme, host, port, path stri
 	}
 }
 
-// gateOnAppAddress blocks until host:port looks ready, then returns. It is the
+// GateOnAppAddress blocks until host:port looks ready, then returns. It is the
 // single implementation behind every pre-test readiness gate.
 //
 // Two stages, because one is not enough:
 //
 //  1. TCP accept. Proves something is bound. Works for any protocol, so it is
-//     all we can do for a non-HTTP app.
+//
+// All we can do for a non-HTTP app.
 //  2. A real HTTP round-trip, but ONLY when the app is known to serve HTTP.
 //
 // Stage 2 exists because stage 1 is not sufficient for the case this gate was
 // built for. Docker's userland proxy binds and ACCEPTS on the published host
 // port as soon as the container is created — before anything inside the
 // container is listening — and then RESETS the connection when it cannot reach
-// the app. A TCP-accept gate therefore passes instantly and hands replay a port
-// that will reset its first request, which is exactly the status_code=0 flake on
-// the first test of a set. Only a completed HTTP exchange proves the whole
-// proxy→app path carries a request.
+// the app. A TCP-accept gate therefore passes instantly and hands replay a
+// port that will reset its first request, which is exactly the status_code=0
+// flake on the first test of a set. Only a completed HTTP exchange proves the
+// whole proxy→app path carries a request.
 //
-// "Known to serve HTTP" is not a guess: it is derived from the recorded test set
-// (see testSetServesHTTP). If we recorded HTTP requests against this app, the app
-// serves HTTP. For a non-HTTP app (MySQL, Redis, a gRPC-only service) stage 2 is
-// skipped entirely rather than burning the ceiling on a probe that can never
-// parse a response.
+// "Known to serve HTTP" is not a guess: it is derived from the recorded test
+// set (see testSetServesHTTP). If we recorded HTTP requests against this app,
+// the app serves HTTP. For a non-HTTP app (MySQL, Redis, a gRPC-only service)
+// stage 2 is skipped entirely rather than burning the ceiling on a probe that
+// can never parse a response.
 //
-// For an application whose process keploy runs (ctx marked pkg.EndsWithApp),
-// stage 1 has no ceiling: it ends when the address accepts, or when ctx ends
-// (the application exited, or the user stopped keploy), and stage 2 is
-// bounded by HealthPollTimeout counted from the accept. For any other, both
-// stages share HealthPollTimeout counted from the gate's start, as nothing
-// but the caller's stop would end a wait with no limit. If stage 1 never
-// accepts within the ceiling, the app is not listening and the gate treats it
-// as not ready (returning false with an honest reason, never firing tests into
-// a refusing port). Past stage 2's ceiling (after TCP has already accepted),
-// the gate warns and proceeds. It can only ever wait LONGER than --delay,
-// never shorter, and never weakens an assertion.
+// If stage 1 never accepts within the ceiling, the app is not listening and
+// the gate treats it as not ready (returning false with an honest reason,
+// never firing tests into a refusing port). Past stage 2's ceiling (after TCP
+// has already accepted), the gate warns and proceeds. It can only ever wait
+// LONGER than --delay, never shorter, and never weakens an assertion.
 func gateOnAppAddress(ctx context.Context, logger *zap.Logger, cfg *config.Config, host, port, label string, probe httpProbeTarget) bool {
 	ready, _ := gateOnAppAddressStatus(ctx, logger, cfg, host, port, label, probe)
 	return ready
@@ -1249,38 +1246,25 @@ func appPortReachabilityOf(instrumentation Instrumentation) pkg.AppPortReachabil
 	return nil
 }
 
-// waitForAppReady gates the first test on the user-application being up.
+// WaitForAppReady gates the first test on the user-application being up.
 //
 // The wait for an application whose process keploy runs (ctx marked
-// pkg.EndsWithApp) ends when the application accepts a connection on its
-// port, when it exits (its run's context is cancelled), or when the user
-// stops keploy: never at a fixed time. A slow start on a loaded machine is
-// waited for however long it takes, and one that exits before it accepts
-// fires no test.
+// pkg.EndsWithApp) ends when the application accepts a connection on its port,
+// when it exits (its run's context is cancelled), or when the user stops
+// keploy: never at a fixed time. A slow start on a loaded machine is waited
+// for however long it takes, and one that exits before it accepts fires no
+// test.
 //
 // With Test.HealthURL set we poll it every healthPollInterval (dial and TLS
 // handshakes are bounded by healthProbeTimeout, while a connected request
 // waits for the poll ceiling so no abandoned health probe runs alongside
-// test-1); the first 2xx unblocks at once. If
-// HealthPollTimeout passes with no 2xx, keploy says so and waits instead for
-// the application to accept a connection on its port (gateOnAppAddresses),
-// or, with probing the address disabled, for the health URL's 2xx, saying
-// every so often that it still waits. HealthPollTimeout is how long keploy
-// asks for an HTTP answer before it settles for that accept, not a time
-// after which it fires tests.
+// test-1); the first 2xx unblocks at once.
 //
 // With no (or an invalid) HealthURL, keploy waits Test.Delay seconds and then
 // for the application to accept a connection on its port.
 //
-// For an application whose process keploy does not run, nothing but the
-// caller's stop would end a wait with no limit, so the bounded waits stay: a
-// health URL that does not answer 2xx within HealthPollTimeout falls back to
-// the fixed Test.Delay, and an address gate that never accepts TCP within
-// HealthPollTimeout treats the app as not ready and fires no tests
-// (gateOnAppAddress).
-//
-// Returns true when the caller should proceed to run tests, false when ctx
-// was canceled or when a bounded TCP-accept gate hit its ceiling with nothing
+// Returns true when the caller should proceed to run tests, false when ctx was
+// canceled or when a bounded TCP-accept gate hit its ceiling with nothing
 // listening. An invalid HealthURL does NOT cause a false return — callers rely
 // on this contract to tell a stop from a misconfiguration (see replay.go).
 func waitForAppReady(ctx context.Context, logger *zap.Logger, cfg *config.Config, probe httpProbeTarget) bool {
@@ -1298,22 +1282,20 @@ func waitForAppReadyStatus(ctx context.Context, logger *zap.Logger, cfg *config.
 
 	healthURL := cfg.Test.HealthURL
 
-	// Fail gracefully on a malformed --health-url instead of burning the entire
-	// HealthPollTimeout window on http.NewRequestWithContext errors that
-	// will never succeed. Common mistakes: missing scheme ("localhost:8080"),
-	// stray whitespace, "not-a-url". net/url.Parse is deliberately lenient,
-	// so we also require a non-empty scheme (http/https) and host — matching
-	// what net/http's transport actually needs to dial. No DNS, no dial here:
-	// just syntactic validation so the operator gets actionable feedback now
-	// rather than after 60s of silent retries.
+	// Common mistakes: missing scheme ("localhost:8080"), stray whitespace, "not-
+	// a-url". net/url.Parse is deliberately lenient, so we also require a non-
+	// empty scheme (http/https) and host — matching what net/http's transport
+	// actually needs to dial. No DNS, no dial here: just syntactic validation so
+	// the operator gets actionable feedback now rather than after 60s of silent
+	// retries.
 	//
-	// On invalid URL we fall back to the fixed-delay path (same as the
-	// empty-URL branch) rather than returning false. Returning false here
-	// would be classified by callers as TestSetStatusUserAbort + context
-	// cancellation, which is a behavior regression vs the pre-health-url
-	// fixed-delay sleep. The ERROR log still fires so operators see the
-	// misconfig, and the contract of "false with empty reason only on ctx cancel"
-	// stays truthful for callers (see replay.go classification of the return).
+	// On invalid URL we fall back to the fixed-delay path (same as the empty-URL
+	// branch) rather than returning false. Returning false here would be
+	// classified by callers as TestSetStatusUserAbort + context cancellation,
+	// which is a behavior regression vs the pre-health-url fixed-delay sleep. The
+	// ERROR log still fires so operators see the misconfig, and the contract of
+	// "false with empty reason only on ctx cancel" stays truthful for callers
+	// (see replay.go classification of the return).
 	if healthURL != "" {
 		if reason, ok := validateHealthURL(healthURL); !ok {
 			logger.Error("invalid --health-url; falling back to fixed delay",

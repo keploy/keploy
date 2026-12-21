@@ -24,9 +24,7 @@ type DeclaredSessionCalls struct {
 }
 
 // DeclaredSessionCallsToHand is what a keploy client hands its agent with a
-// set: its declared session calls, none an empty
-// Rules; nil with the switch off, which leaves the agent's as they are, as
-// before.
+// set: its declared session calls, none an empty Rules.
 func DeclaredSessionCallsToHand() *DeclaredSessionCalls {
 	d := &DeclaredSessionCalls{}
 	if rules := sessionCalls.Load(); rules != nil {

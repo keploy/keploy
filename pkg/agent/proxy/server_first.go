@@ -25,23 +25,22 @@ const reasonServerFirst = "greeting-server-first"
 // its client spoke (refusalAtAccept): relayed, and its port learns nothing.
 const reasonRefusedAtAccept = "refused-at-accept"
 
-// serverFirstGreeting reports whether greeting, what a destination sent at
-// accept before its client spoke (neither MySQL's nor a refusal), is a
-// server-first protocol's, whose client waits to be greeted: relayed from it
-// (relayServerFirst), not dispatched on the client's first bytes, which
-// would never come. The coordinator's ruling splits it by the switch, so
-// that without it no recording that works today changes:
-//   - Without the switch, only the greetings of the server-first protocols
-//     known to wait (knownServerFirstGreeting). Any other greeting is
-//     dispatched on the client's bytes, as it always was.
-//   - Under the switch, any greeting but what the server of a protocol
-//     whose client speaks without waiting may send at accept
-//     (clientFirstPreamble). That includes a server-first protocol whose
-//     client speaks at once (IRC, Telnet), and a client-first protocol whose
-//     server sends something else at accept: generic dispatch recorded
-//     those, but no recording of a server-first protocol replays (nothing
-//     greets first), so each test their data passes in is not judged
-//     (CaptureLossServerFirst).
+// ServerFirstGreeting reports whether greeting, what a destination sent at
+// accept before its client spoke (neither MySQL's nor a refusal), is a server-
+// first protocol's, whose client waits to be greeted: relayed from it
+// (relayServerFirst), not dispatched on the client's first bytes, which would
+// never come. The coordinator's ruling splits it by so that without it no
+// recording that works today changes:
+// Known to wait (knownServerFirstGreeting). Any other greeting is dispatched
+// on the client's bytes, as it always was.
+//   - Any greeting but what the server of a protocol
+//
+// Whose client speaks without waiting may send at accept
+// (clientFirstPreamble). That includes a server-first protocol whose client
+// speaks at once (IRC, Telnet), and a client-first protocol whose server sends
+// something else at accept: generic dispatch recorded those, but no recording
+// of a server-first protocol replays (nothing greets first), so each test
+// their data passes in is not judged (CaptureLossServerFirst).
 func serverFirstGreeting(greeting []byte) bool {
 	return !clientFirstPreamble(greeting)
 }
@@ -193,28 +192,27 @@ func (s *saidOnce) reset() {
 	s.mu.Unlock()
 }
 
-// relayServerFirst serves, in record, a connection whose destination spoke
+// RelayServerFirst serves, in record, a connection whose destination spoke
 // first with a server-first protocol's greeting (the probe's
 // reasonServerFirst, serverFirstGreeting), or, a later connection to such a
-// destination (its port learned, the probe skipped), or, under the switch,
-// one it refused at accept (reasonRefusedAtAccept, refused). A server-first
-// protocol keploy has no parser for, SMTP, FTP, POP3, IMAP or NATS: its
-// client sends nothing until it is greeted, and dispatch picks a parser by
-// the client's first bytes, so waiting for them hung the call for good: the
-// probe had read the greeting, and held it. Instead the connection is
-// relayed both ways from the greeting (realdeps.Relay, the greeting first:
-// the upstream the probe handed on replays it), every byte, with no clock:
-// the application's call is made, and nothing of it is recorded, which
-// keploy says once per destination in a recording session (P250).
+// destination (its port learned, the probe skipped), or one it refused at
+// accept (reasonRefusedAtAccept, refused). A server-first protocol keploy has
+// no parser for, SMTP, FTP, POP3, IMAP or NATS: its client sends nothing until
+// it is greeted, and dispatch picks a parser by the client's first bytes, so
+// waiting for them hung the call for good: the probe had read the greeting,
+// and held it. Instead the connection is relayed both ways from the greeting
+// (realdeps.Relay, the greeting first: the upstream the probe handed on
+// replays it), every byte, with no clock: the application's call is made, and
+// nothing of it is recorded, which keploy says once per destination in a
+// recording session (P250).
 //
-// each piece of the application's data the
-// connection carries is a capture loss of a call keploy cannot record
-// (models.CaptureLossServerFirst, decision 20), charged to the test it is
-// sent in, or, sent between two tests, to the next: not judged, never passed
-// or failed. What the destination sends on its own (its greeting, a notice
-// between calls) charges nothing. A server-first protocol is S9's to record
-// and replay, greeting at accept from the recorded destination; until then
-// it is relayed so.
+// Each piece of the application's data the connection carries is a capture
+// loss of a call keploy cannot record (models.CaptureLossServerFirst, decision
+// 20), charged to the test it is sent in, or, sent between two tests, to the
+// next: not judged, never passed or failed. What the destination sends on its
+// own (its greeting, a notice between calls) charges nothing. A server-first
+// protocol is S9's to record and replay, greeting at accept from the recorded
+// destination; until then it is relayed so.
 func (p *Proxy) relayServerFirst(ctx context.Context, src net.Conn, dstAddr string, pre *util.Predialed, refused bool, logger *zap.Logger) error {
 	dst, err := util.DialDestination(ctx, logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: pre})
 	if err != nil {

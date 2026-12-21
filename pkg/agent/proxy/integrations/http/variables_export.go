@@ -73,13 +73,12 @@ type VariableResult struct {
 	Problem string
 }
 
-// PinLiveDestination is ctx with the call's destination read once, as the
-// HTTP decoder reads a request's (decodeHTTP): a read is a use of the
-// connection's container in the scope open now (containerkey), so a parser
-// pins it once per request, before it matches, ;
-// read again at each comparison, a test that began mid-match had this
-// connection counted in it, and a check compared its mocks against two
-// destinations. With the switch off ctx is returned as it is.
+// PinLiveDestination is ctx with the call's destination read once, as the HTTP
+// decoder reads a request's (decodeHTTP): a read is a use of the connection's
+// container in the scope open now (containerkey), so a parser pins it once per
+// request, before it matches, read again at each comparison, a test that began
+// mid-match had this connection counted in it, and a check compared its mocks
+// against two destinations.
 func PinLiveDestination(ctx context.Context, call VariableCall) context.Context {
 	return withLiveDestination(ctx, liveDestination(ctx, call.req()))
 }
@@ -100,20 +99,18 @@ func (c VariableCall) req() *req {
 // request noise (NewRequestNoise): what of the call may differ from its
 // recording beside the variables' places, the mock's learned noise and the
 // obfuscator's values, as for an HTTP call. consume takes the answering mock
-// from mockDb as the parser consumes its recordings (false: another
-// connection took it first). written is the answer the parser writes for
-// the call from the answer the variables rendered (nil: that one), asked
-// before any bind or take: where it gives nil (the parser cannot answer the
-// call from it: SQS cannot set a send's digests over the message sent), the
-// call is a VariableMiss, nothing bound or taken. Served is the answer
-// written. ctx has the call's destination pinned (PinLiveDestination). With
-// the switch off nothing here runs: the outcome is VariableNone and Rest is
-// pool.
+// from mockDb as the parser consumes its recordings (false: another connection
+// took it first). written is the answer the parser writes for the call from
+// the answer the variables rendered (nil: that one), asked before any bind or
+// take: where it gives nil (the parser cannot answer the call from it: SQS
+// cannot set a send's digests over the message sent), the call is a
+// VariableMiss, nothing bound or taken. Served is the answer written. ctx has
+// the call's destination pinned (PinLiveDestination).
 //
 // Problem shows each value of the call it quotes at a place a recording of
 // pool redacted as valueRedacted, as an HTTP miss report shows it
-// (variableMismatchReport): the live value there is the secret the
-// recording hid.
+// (variableMismatchReport): the live value there is the secret the recording
+// hid.
 func (h *HTTP) VariableMatch(ctx context.Context, scope VariableScope, call VariableCall, noise RequestNoise, pool []*models.Mock, mockDb integrations.MockMemDb, consume func(*models.Mock) bool, written func(*models.Mock) *models.Mock) (VariableResult, error) {
 	res, problem, err := h.variableMatch(ctx, scope, call, noise, pool, mockDb, consume, written)
 	if problem != nil {

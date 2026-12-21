@@ -131,21 +131,20 @@ type bgCallTime struct {
 	req, res time.Time
 }
 
-// backgroundRecordingsOf is, of the set's recordings (resident, and those
+// BackgroundRecordingsOf is, of the set's recordings (resident, and those
 // disks keep), the ones names names, each with its recorded span's start
-// (models.BackgroundRecording.From): the request time of the latest
-// data-plane recording sent before it, not itself, and not answered after
-// it was sent, the rule learn.PreviousCall reads a call's previous call by.
-// each one startup names is a plain startup:
-// recording (models.BackgroundRecording.Startup) when a user can declare a
-// call identical to it (models.StartupDeclarable: an HTTP or HTTP/2
-// recording that states its lifetime, and any of a kind a rule system
-// registered) and no keploy.yaml sessionCalls entry
-// names it exactly (models.Mock.DeclaredSessionCall): a declared session
-// call stays the background's, and so does a recording no one can declare,
-// as in v3.7.18. With the switch off none is, whatever the CLI
-// sent. Each recording on disk is decoded once, and only
-// the named ones are kept. nil for no names; err when any disk cannot be read.
+// (models.BackgroundRecording.From): the request time of the latest data-plane
+// recording sent before it, not itself, and not answered after it was sent,
+// the rule learn.PreviousCall reads a call's previous call by. each one
+// startup names is a plain startup: recording
+// (models.BackgroundRecording.Startup) when a user can declare a call
+// identical to it (models.StartupDeclarable: an HTTP or HTTP/2 recording that
+// states its lifetime, and any of a kind a rule system registered) and no
+// keploy.yaml sessionCalls entry names it exactly
+// (models.Mock.DeclaredSessionCall): a declared session call stays the
+// background's, and so does a recording no one can declare, as in v3.7.18.
+// Each recording on disk is decoded once, and only the named ones are kept.
+// nil for no names; err when any disk cannot be read.
 func backgroundRecordingsOf(names, startup []string, resident [][]*models.Mock, disks ...*proxyPkg.DiskMocks) ([]models.BackgroundRecording, error) {
 	if len(names) == 0 {
 		return nil, nil

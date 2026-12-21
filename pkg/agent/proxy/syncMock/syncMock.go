@@ -5323,17 +5323,17 @@ func isAsyncPreserved(mock *models.Mock) bool {
 	return mock != nil && (mock.TestModeInfo.IsAsyncLane || mock.IsAsync())
 }
 
-// attributedReusable reports whether mock is attributed as a reusable mock,
+// AttributedReusable reports whether mock is attributed as a reusable mock,
 // owned by no test window: a session or connection mock, but for one reusable
 // only by its recorder's statement (a MySQL SET, BEGIN or COMMIT;
-// models.Mock.ReusableByStatementOnly), and, a test
-// mock (models.Mock.IsProtocolPhase, not async-egress). Serving gives some
-// test mocks the session tier: a Generic exchange its recorder stated
-// per-test, a Postgres v1/v2 data mock the lax kind fallback promotes
-// (models.Mock.DeriveLifetime). Under the switch each is owned by its window,
-// as a recording made without --sync maps it from its window, so the replay
-// serves it to its test: an unowned test mock is the pool's, which serves no
-// data-plane mock while a test is open.
+// models.Mock.ReusableByStatementOnly), and, a test mock
+// (models.Mock.IsProtocolPhase, not async-egress). Serving gives some test
+// mocks the session tier: a Generic exchange its recorder stated per-test, a
+// Postgres v1/v2 data mock the lax kind fallback promotes
+// (models.Mock.DeriveLifetime). Each is owned by its window, as a recording
+// made without --sync maps it from its window, so the replay serves it to its
+// test: an unowned test mock is the pool's, which serves no data-plane mock
+// while a test is open.
 func attributedReusable(mock *models.Mock) bool {
 	lt := mock.TestModeInfo.Lifetime
 	if lt != models.LifetimeSession && lt != models.LifetimeConnection {

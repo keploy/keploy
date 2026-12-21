@@ -146,20 +146,14 @@ func TestAttachMockErrors_KeepsWhatAnIncompleteReadReturned(t *testing.T) {
 // of leaves its set not judged; with the switch off, the miss may be missing.
 func TestAnIncompleteMissesReadLogsWhatItMeansForTheTest(t *testing.T) {
 	for _, tc := range []struct {
-		on   bool
 		read func() ([]models.UnmatchedCall, error)
 		want zapcore.Level
 		say  string
 	}{
-		{true, incompleteRead, zapcore.ErrorLevel, "it fails on the ones read"},
-		{true, incompleteReadOfNone, zapcore.ErrorLevel, "its test set is not judged"},
+		{incompleteRead, zapcore.ErrorLevel, "it fails on the ones read"},
+		{incompleteReadOfNone, zapcore.ErrorLevel, "its test set is not judged"},
 	} {
-		v := ""
-		if tc.on {
-			v = "1"
-		}
-		t.Run(fmt.Sprintf("switch=%v/%s", tc.on, tc.say), func(t *testing.T) {
-			_ = v
+		t.Run(tc.say, func(t *testing.T) {
 			h := newPartialRunHarness(t, 1, 0)
 			core, logs := observer.New(zapcore.DebugLevel)
 			h.replayer.logger = zap.New(core)

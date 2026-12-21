@@ -778,10 +778,10 @@ func (idc *Impl) extractServicePorts(serviceNode *yaml.Node) []string {
 		valueNode := serviceNode.Content[i+1]
 
 		if keyNode.Value == "ports" {
-			// `ports: *appports` matches no arm of the switch below, so the app's
-			// published ports came back empty. keploy-agent publishes on the app's
-			// behalf under `network_mode: service:keploy-agent`, so the app then
-			// has no published port at all and is unreachable from the host.
+			// `ports: *appports` matches no arm of below, so the app's published ports
+			// came back empty. keploy-agent publishes on the app's behalf under
+			// `network_mode: service:keploy-agent`, so the app then has no published
+			// port at all and is unreachable from the host.
 			return idc.parsePortsNode(aliasTarget(valueNode))
 		}
 	}
