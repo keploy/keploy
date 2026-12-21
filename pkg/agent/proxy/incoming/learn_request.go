@@ -149,10 +149,15 @@ var tooLarge = fmt.Sprintf("its body is larger than the %d bytes keploy reads of
 // text as sent, one of another encoding is not read, as a recording keeps
 // it as its client sent it; a multipart form is
 // taken apart into its text parts (live.Form), its Content-Type kept
-// without its boundary, and a file part in it is not read; any other body
-// (including application/x-www-form-urlencoded, kept raw so percent-encoded
-// delimiters stay intact) is its text.
+// without its boundary, and a file part in it is not read; a binary body
+// (pkg.KeepBodyAsBytes, of the decoded bytes) is kept as its bytes as sent,
+// still encoded under a Content-Encoding, in live.BodyRaw with
+// BodyUndecoded, as a recording keeps it, so the two pair by the same bytes
+// (learn.PairCase); any other body (including
+// application/x-www-form-urlencoded, kept raw so percent-encoded delimiters
+// stay intact) is its text.
 func readTakenBody(live *models.HTTPReq, h http.Header, body []byte) string {
+	wire := body
 	if enc := strings.TrimSpace(h.Get("Content-Encoding")); enc != "" {
 		switch strings.ToLower(enc) {
 		case "gzip", "br", "zstd":
@@ -178,6 +183,9 @@ func readTakenBody(live *models.HTTPReq, h http.Header, body []byte) string {
 		}
 		live.Form = form
 		live.Header["Content-Type"] = strings.TrimSpace(strings.Split(ct, ";")[0])
+	case pkg.KeepBodyAsBytes(ct, body):
+		live.BodyRaw = models.BinaryBytes(wire)
+		live.BodyUndecoded = true
 	default:
 		live.Body = string(body)
 	}
