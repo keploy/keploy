@@ -78,7 +78,9 @@ func mockRefusal(ctx context.Context, err error) *models.MockPayloadRefusal {
 // with the hook's reason, after notFound, the set's selected test cases not
 // on disk, failed already. The set's report and the run's summary name the
 // mock and the reason; the run goes on to its next set, and exits non-zero.
-func (r *Replayer) failSetRefusedMock(ctx context.Context, testRunID, testSetID string, testCases []*models.TestCase, notFound []models.TestResult, refusal *models.MockPayloadRefusal, started time.Time) error {
+// lazy reads each test case whole for its row, when the set's test cases are
+// its index (setCasesOf).
+func (r *Replayer) failSetRefusedMock(ctx context.Context, testRunID, testSetID string, testCases []*models.TestCase, lazy *lazyCases, notFound []models.TestResult, refusal *models.MockPayloadRefusal, started time.Time) error {
 	why := "keploy refused the test set and sent none of its test cases: " + refusal.Error()
 	nextStep := "do what the error says of the mock (open its sealed value, or record the test set again), then run keploy test again"
 	switch {
@@ -103,7 +105,8 @@ func (r *Replayer) failSetRefusedMock(ctx context.Context, testRunID, testSetID 
 		if (len(selected) > 0 && !selected[tc.Name]) || ignored[tc.Name] {
 			continue
 		}
-		res := r.refusedResult(testSetID, tc, failures, models.TestSetRefused)
+		// Read whole for its request (lazy), dropped once its row is.
+		res := r.refusedResult(testSetID, lazy.wholeOr(ctx, tc), failures, models.TestSetRefused)
 		if err := r.insertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
 			utils.LogError(r.logger, err, "failed to insert test case result for a test that was not sent")
 			return err

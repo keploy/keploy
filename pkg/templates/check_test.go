@@ -1225,3 +1225,46 @@ func TestCheck_ASecretsNeighbourDoesNotChangeAnEarlierPlacesAdvice(t *testing.T)
 	assert.Equal(t, "test-2", res.Places[1].TestCase)
 	assert.Equal(t, noCaptureNotAlone, res.Places[1].NoCaptureWhy)
 }
+
+// RunOrder gives the streamed test cases after the others, each part in
+// the order given, never a gRPC one late, and no nil one; CheckSeq over it is
+// Check.
+func TestRunOrder(t *testing.T) {
+	streamed := func(tc *models.TestCase) bool { return strings.HasPrefix(tc.Name, "s") }
+	cases := []*models.TestCase{
+		{Name: "s1", Kind: models.HTTP}, {Name: "a"}, nil, {Name: "s2", Kind: models.GRPC_EXPORT}, {Name: "s3", Kind: models.HTTP}, {Name: "b"},
+	}
+	var got []string
+	for tc := range RunOrder(cases, streamed) {
+		got = append(got, tc.Name)
+	}
+	assert.Equal(t, []string{"a", "s2", "b", "s1", "s3"}, got)
+	got = nil
+	for tc := range RunOrder(cases, nil) {
+		got = append(got, tc.Name)
+	}
+	assert.Equal(t, []string{"s1", "a", "s2", "s3", "b"}, got, "with no streaming predicate, every test case runs in the first part")
+}
+
+// BodiesHoldTemplateText reads every body the check reads: request body and
+// form, response body and frames, each gRPC message, "{{" or its encoded
+// form; and nothing else.
+func TestBodiesHoldTemplateText(t *testing.T) {
+	for name, tc := range map[string]*models.TestCase{
+		"request body":      {HTTPReq: models.HTTPReq{Body: `{"a":"{{string .k}}"}`}},
+		"response body":     {HTTPResp: models.HTTPResp{Body: `{{`}},
+		"encoded":           {HTTPReq: models.HTTPReq{Body: `q=%7b%7Bstring .k}}`}},
+		"form key":          {HTTPReq: models.HTTPReq{Form: []models.FormData{{Key: "{{string .k}}"}}}},
+		"form value":        {HTTPReq: models.HTTPReq{Form: []models.FormData{{Key: "k", Values: []string{"x", "{{string .k}}"}}}}},
+		"stream frame":      {HTTPResp: models.HTTPResp{StreamBody: []models.HTTPStreamChunk{{Data: []models.HTTPStreamDataField{{Key: "data", Value: "{{string .k}}"}}}}}},
+		"grpc request":      {GrpcReq: models.GrpcReq{Body: models.GrpcLengthPrefixedMessage{DecodedData: "{{string .k}}"}}},
+		"grpc response msg": {GrpcResp: models.GrpcResp{NoMessages: true, AdditionalMessages: []models.GrpcLengthPrefixedMessage{{DecodedData: "{{string .k}}"}}}},
+	} {
+		assert.True(t, BodiesHoldTemplateText(tc), name)
+	}
+	assert.False(t, BodiesHoldTemplateText(&models.TestCase{
+		HTTPReq:  models.HTTPReq{URL: "http://a/{{string .k}}", Header: map[string]string{"A": "{{string .k}}"}, Body: `{"a":1}`},
+		HTTPResp: models.HTTPResp{Header: map[string]string{"B": "{{capture string .k}}"}, Body: "100%"},
+	}), "a placeholder outside the bodies is in the index")
+	assert.False(t, BodiesHoldTemplateText(nil))
+}
