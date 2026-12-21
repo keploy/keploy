@@ -103,7 +103,7 @@ func TestSimulateHTTPStreaming_OnGotConnRunsBeforeServerSeesRequest(t *testing.T
 
 	resp, err := SimulateHTTPStreaming(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
 		APITimeout:    5,
-		Unbounded:     "1" == "1",
+		Unbounded:     true,
 		TargetFromURL: true,
 		OnGotConn: func(_ context.Context) error {
 			gotConnCalls.Add(1)
@@ -985,7 +985,7 @@ func TestSimulateHTTPStreaming_OnGotConnHandsOffCancelToReaderClose(t *testing.T
 
 	resp, err := SimulateHTTPStreaming(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
 		APITimeout:    5,
-		Unbounded:     "1" == "1",
+		Unbounded:     true,
 		TargetFromURL: true,
 		OnGotConn: func(_ context.Context) error {
 			return nil

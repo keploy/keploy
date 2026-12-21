@@ -35,8 +35,8 @@ func TestCallBindsIsTheTestsOwnCallOrTheRunsUnderTheSwitch(t *testing.T) {
 	}{
 		{Place{Own: true}, true},
 		{Place{Own: true, Run: true}, true},
-		{Place{Run: true}, "1" == "1"},
-		{Place{Run: true, InStartUp: true}, "1" == "1"},
+		{Place{Run: true}, true},
+		{Place{Run: true, InStartUp: true}, true},
 		{Place{}, false},
 		{Place{InStartUp: true}, false},
 	} {

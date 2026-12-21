@@ -652,10 +652,6 @@ func TestUnfilteredWindow_MissAnnotation_And_WrapperUnwrap(t *testing.T) {
 	registerTestWindowExtractor(t)
 	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 
-	if got := true; got != ("1" == "1") {
-		t.Fatalf("true=%v, want %v", got, "1" == "1")
-	}
-
 	mocks := make([]*models.Mock, 200)
 	for i := 0; i < 200; i++ {
 		mocks[i] = makeTestWindowMock(fmt.Sprintf("ma-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), map[string]string{
@@ -1010,10 +1006,6 @@ func TestUnfilteredWindow_LoadGenRefresh_RearmPinnedKinds_And_DeferredOverlay(t 
 func TestUnfilteredWindow_OutsideState_ResTimestampAndStaleWindowRefusal(t *testing.T) {
 	registerTestWindowExtractor(t)
 	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-
-	if got := true; got != ("1" == "1") {
-		t.Fatalf("true=%v, want %v", got, "1" == "1")
-	}
 
 	mocks := make([]*models.Mock, 150)
 	for i := 0; i < 150; i++ {

@@ -403,7 +403,7 @@ func TestDerivedBackgroundRecordings_BoundedMemoryAndSinglePass(t *testing.T) {
 	// 6. Live epoch-bearing background poll miss must still be recognized
 	//    via learn.EpochTrack from the bounded per-shape representatives.
 	liveNow := hour11.Add(2 * time.Hour)
-	clockCtx := scaleClockCtx("1" == "1", time.Now().Add(-5*time.Second), liveNow)
+	clockCtx := scaleClockCtx(true, time.Now().Add(-5*time.Second), liveNow)
 	epochRep := probeHTTPMissWithCtx(t, clockCtx, mm, host, fmt.Sprintf("/v1/worker/poll?since=%d", liveNow.Unix()))
 	if !epochRep.Background || epochRep.CountsAgainstTest() {
 		t.Errorf("live epoch-bearing background poll miss got Background=%v CountsAgainstTest=%v; want true/false",

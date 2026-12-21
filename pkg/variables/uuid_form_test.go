@@ -250,7 +250,7 @@ func TestTable_AGroupOfTwoMintedUUIDsEqualByChanceBinds(t *testing.T) {
 		t.Run(r.name, func(t *testing.T) {
 			tb := carriedTable(t, r.carried)
 			bad, with, _, ok := tb.BindAll(tb.Gen(), r.call)
-			if want := r.on && "1" == "1" || r.off && "1" == ""; ok != want {
+			if want := r.on; ok != want {
 				t.Fatalf("bound %v, want %v (bad %+v beside %+v)", ok, want, bad, with)
 			}
 		})
@@ -264,14 +264,14 @@ func TestTable_AGroupOfTwoMintedUUIDsEqualByChanceBinds(t *testing.T) {
 		}
 		aud := idBind{field: "documents.0._id", live: formAudL, recorded: formAud, of: formAud, names: []string{"_id"}}
 		_, with, _, ok := tb.BindAll(tb.Gen(), aud.binds(t))
-		if ok != ("1" == "1") {
-			t.Fatalf("the audit id bound %v beside %+v, want %v", ok, with, "1" == "1")
+		if !ok {
+			t.Fatalf("the audit id bound %v beside %+v, want true", ok, with)
 		}
 		// In one call, too.
 		var one Table
 		_, with, _, ok = one.BindAll(one.Gen(), callBinds(t, tOwn("appId"), aud))
-		if ok != ("1" == "1") {
-			t.Fatalf("in one call, the two ids bound %v beside %+v, want %v", ok, with, "1" == "1")
+		if !ok {
+			t.Fatalf("in one call, the two ids bound %v beside %+v, want true", ok, with)
 		}
 	})
 }
