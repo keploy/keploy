@@ -35,6 +35,8 @@ type memTestDB struct {
 	existing []*models.TestCase
 	inserted []string
 	deleted  []string
+	// clientAddrs is each inserted case's client_addr, in order.
+	clientAddrs []string
 	// presentAtInsert is how many old cases were still stored when the last new one was inserted.
 	presentAtInsert int
 }
@@ -43,6 +45,7 @@ func (db *memTestDB) InsertTestCase(_ context.Context, tc *models.TestCase, _ st
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	db.inserted = append(db.inserted, tc.Name)
+	db.clientAddrs = append(db.clientAddrs, tc.ClientAddr)
 	db.presentAtInsert = len(db.existing) - len(db.deleted)
 	return nil
 }
@@ -117,6 +120,27 @@ func TestRecordRequestsStoresCasesAndListsThemPerFlow(t *testing.T) {
 		"orders/e2e.TestA": {"test-1"},
 		"orders/e2e.TestC": {"test-2"},
 	}, mappedCases(t, dir))
+}
+
+// record.omitClientAddr leaves each case's client_addr (the caller's
+// address) out of what is stored; without it the case keeps it.
+func TestRecordRequestsKeepTheCallerUnlessOmitClientAddr(t *testing.T) {
+	for _, omit := range []bool{false, true} {
+		instr := newRunnerInstr(t, sequentialMarks()...)
+		tc := caseAt("test-1", runnerT0.Add(5*time.Millisecond))
+		tc.ClientAddr = "192.0.2.10:51234"
+		instr.incoming = []*models.TestCase{tc}
+		db := &memTestDB{}
+		require.NoError(t, recordSetWith(t, zap.NewNop(), instr, mapdb.New(zap.NewNop(), t.TempDir(), ""), db, func(cfg *config.Config) {
+			withRequests(cfg)
+			cfg.Record.OmitClientAddr = omit
+		}))
+		want := "192.0.2.10:51234"
+		if omit {
+			want = ""
+		}
+		require.Equal(t, []string{want}, db.clientAddrs, "omitClientAddr=%v", omit)
+	}
 }
 
 func TestRecordRequestsTurnOffWhenTheyCannotBeRecorded(t *testing.T) {

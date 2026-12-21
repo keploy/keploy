@@ -109,6 +109,9 @@ record:
   filters: []
   # Skip recording successful GET/HEAD web static asset responses (CSS, JS, fonts, images, audio, video).
   ignoreStaticAssets: false
+  # Leave each test case's client_addr (the caller's ip:port) out of the
+  # test files. The app is still shown its real caller while it is recorded.
+  omitClientAddr: false
   sync: false
   memoryLimit: 0
   testCaseNaming: descriptive

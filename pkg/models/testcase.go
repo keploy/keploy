@@ -67,7 +67,8 @@ type TestCase struct {
 	// to the application in place of its own loopback address. Recorded
 	// only: replay does not read it yet, and sends each test to the app as
 	// before. Empty where the application was not shown the client (older
-	// recordings, non-TCP clients, the caller not named).
+	// recordings, non-TCP clients, the caller not named), and with
+	// record.omitClientAddr, which keeps it out of the test files.
 	ClientAddr string `json:"client_addr,omitempty" bson:"client_addr,omitempty" yaml:"client_addr,omitempty"`
 	// Real is the mock.real destinations the test case's request used in its
 	// recording (design v14 §4): its replay runs on the real clock, and the
