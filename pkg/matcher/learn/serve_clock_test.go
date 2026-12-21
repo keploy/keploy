@@ -10,6 +10,8 @@ import (
 
 var serveClockT0 = time.Date(2026, 11, 6, 9, 0, 0, 0, time.UTC)
 
+func realClock(real time.Time) (time.Time, bool) { return real, true }
+
 // CallSpanOf reads the learn tracker's span of no recording on ctx, and
 // nothing without one.
 func TestCallSpanOf_ReadsTheServeClockElseTheTracker(t *testing.T) {

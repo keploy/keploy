@@ -865,7 +865,7 @@ func TestAServerTestsStampWordOfATextPastAnotherGoroutinesServeIsNoiseOfThatWord
 			if withLookUp {
 				raw = append(append([]Raw{}, lookUp...), raw...)
 			}
-			name := fmt.Sprintf("sent in a payload, served %v, look-up %v, proven %v", served, withLookUp, proven)
+			name := fmt.Sprintf("sent in a payload, served %v, look-up %v", served, withLookUp)
 			t.Run(name, func(t *testing.T) {
 				for _, w := range []*Window{serverStampWindow(recRun, fRun), inSpan} {
 					if ln := learn(recRun.read, w, raw); ln.Kind != KindNoise || ln.Read != nil || ln.From.Mock != "" {

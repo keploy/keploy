@@ -761,7 +761,7 @@ func TestAWholeCallNoPlanBindsNeverHidesAClientPlace(t *testing.T) {
 				earlier := append([]Earlier{sent}, clientPlaced(t, "post-cluster-status-3", clientCase(rID, recSig, rReq), clientCase(fID, liveSig, fReq), fReq)...)
 				ln := ClassifyArrived(oClientDrifts(), []string{p}, sh(fID), sh(rID), rCall, fCall, earlier, nil, nil, nil, nil)[0]
 				at, live, ok := ln.From.BindAt()
-				if c.run && sw == "1" {
+				if c.run {
 					if ln.Kind != KindVariable || ln.From.Mock != "mock-0" || !ln.From.Run || !ok || at != "body.id" || live != fID {
 						t.Fatalf("%s (%s) from %s %s (run %v), bound at %q to %q (%v); want the run's call, which binds the id under the switch, bound at body.id to %s", ln.Kind, ln.Why, ln.From.Mock, ln.From.Path, ln.From.Run, at, live, ok, fID)
 					}
