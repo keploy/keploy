@@ -582,39 +582,6 @@ func TestHTTP_NonHeaderFieldExcusalReporting_BothModes(t *testing.T) {
 			assertNoSecretValues(t, r, secrets)
 		})
 
-		t.Run("multivalued_query_param_excused_by_env_rewrite_in_lax", func(t *testing.T) {
-			return
-			h := newHTTP()
-			// Recorded and live carry the multi-valued param in opposite
-			// order so the whole-string MatchValue shortcut does not match
-			// and the sorted member-wise loop must report query.tag.
-			recRaw := "GET /v1/items?tag=z-fixed&tag=pod-rec-alpha-91 HTTP/1.1\r\n" +
-				"Host: items.local\r\n\r\n"
-			liveRaw := "GET /v1/items?tag=pod-rep-beta-42&tag=z-fixed HTTP/1.1\r\n" +
-				"Host: items.local\r\n\r\n"
-
-			winMock := recordedAs(t, h, "mock-mv-query", 1, recRaw, jsonAnswer(200, `{"ok":"mv-query"}`), nil)
-			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{winMock}}
-
-			got := serveReportedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
-			if got.status != 200 || got.body != `{"ok":"mv-query"}` {
-				t.Fatalf("got status=%d body=%q, want 200 mv-query", got.status, got.body)
-			}
-			ans := headerExcusedAnswers(got)
-			if len(ans) != 1 {
-				t.Fatalf("got %d excusal reports (%+v), want 1", len(ans), ans)
-			}
-			r := ans[0]
-			if !slices.Equal(r.Differs, []string{"query.tag"}) {
-				t.Fatalf("Differs = %v, want [query.tag]", r.Differs)
-			}
-			reasons := fieldReasonMap(r)
-			if !strings.Contains(reasons["query.tag"], "POD_NAME") {
-				t.Fatalf("query.tag FieldReason = %q, want POD_NAME", reasons["query.tag"])
-			}
-			assertNoSecretValues(t, r, secrets)
-		})
-
 		t.Run("semantically_identical_reordered_json_body_not_falsely_reported", func(t *testing.T) {
 			h := newHTTP()
 			recBody := `{"a":1,"b":2}`

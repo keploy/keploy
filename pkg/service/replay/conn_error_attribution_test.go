@@ -144,7 +144,7 @@ func TestRunTestSetHoldsPruneAndMappingsOnSendAborted(t *testing.T) {
 				said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
 				ok:      true,
 			}
-			core, logs := observer.New(zap.InfoLevel)
+			core, _ := observer.New(zap.InfoLevel)
 			h.replayer.logger = zap.New(core)
 			hooks := h.replayer.hookImpl.(prHooks)
 			hooks.simErr = map[string]error{"test-7": sh.err}

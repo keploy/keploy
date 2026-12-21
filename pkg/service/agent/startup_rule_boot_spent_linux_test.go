@@ -119,7 +119,7 @@ func TestAStartupRuleRecordingAnsweredAtBootIsNotAnsweredAgainInATest(t *testing
 				}
 
 				// A test opens, and its window makes the identical createIndexes.
-				_, serr := a.ProvenBegin(ctx, models.ScopeReq{Name: "TestAppCRUD", CanSkip: true})
+				_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestAppCRUD", CanSkip: true})
 				require.Nil(t, serr)
 				require.True(t, integrations.S12Background(p.mm), "the test's window is served the set's background")
 

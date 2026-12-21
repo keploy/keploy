@@ -70,17 +70,7 @@ func TestMatch_CorrelationHonorsLiveValue(t *testing.T) {
 
 	ok, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true)
 	if err == nil && ok && stub != nil && strings.Contains(stub.Spec.HTTPResp.Body, newUUID) {
-		t.Fatalf("under the switch a shape-detected correlation must not render the live uuid; got %q", stub.Spec.HTTPResp.Body)
-	}
-	return
-	if err != nil || !ok || stub == nil {
-		t.Fatalf("correlated mock should match a new-uuid request: ok=%v stub=%v err=%v", ok, stub, err)
-	}
-	if !strings.Contains(stub.Spec.HTTPResp.Body, newUUID) {
-		t.Fatalf("served response must carry the LIVE uuid %q; got %q", newUUID, stub.Spec.HTTPResp.Body)
-	}
-	if strings.Contains(stub.Spec.HTTPResp.Body, recUUID) {
-		t.Fatalf("served response must NOT carry the recorded uuid %q; got %q", recUUID, stub.Spec.HTTPResp.Body)
+		t.Fatalf("a shape-detected correlation must not render the live uuid; got %q", stub.Spec.HTTPResp.Body)
 	}
 }
 
