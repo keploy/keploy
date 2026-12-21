@@ -71,11 +71,11 @@ type IngressPortHolder interface {
 	// of the app's: when keploy goes, its sockets go with it, and the app's
 	// own socket takes its calls.
 	IngressSteers() bool
-	// OwnDialControl is the Control of a dialer that reaches the app while
-	// the hold is on: it names the socket as keploy's own, and the kernel
-	// notes the connection as it begins it, so the lookup leaves it to the
-	// app's socket instead of steering it back to the park. A no-op with the
-	// hold off.
+	// OwnDialControl is the Control of a dialer that reaches the app: it
+	// names the socket as keploy's own, and the kernel notes the connection
+	// as it begins it, so the lookup leaves it to the app's socket instead
+	// of steering it back to the park, and the app can be shown its caller
+	// (NameCaller). With the hold off it never fails the dial.
 	OwnDialControl(network, address string, c syscall.RawConn) error
 	// NameCaller, in the Control of a dialer with OwnDialControl, names
 	// caller as the real caller of the call the socket, on network (tcp4 or
@@ -86,7 +86,8 @@ type IngressPortHolder interface {
 	// dial: without it the app sees keploy's address, as before.
 	NameCaller(c syscall.RawConn, network string, caller netip.AddrPort) bool
 	// NamesCallers reports whether NameCaller names callers to the app now
-	// (the hold is on): only then is a call's client looked for.
+	// (the hooks that show them are loaded, with the hold or without it):
+	// only then is a call's client looked for.
 	NamesCallers() bool
 	// OwnConnNoted is nil once the kernel noted a connection made with
 	// OwnDialControl as keploy's own; an error means it may have been

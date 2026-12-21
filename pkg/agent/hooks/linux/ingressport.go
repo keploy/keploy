@@ -872,20 +872,33 @@ var ingressCallerStatNames = [...]string{
 
 // IngressCallerCounts is what the getpeername hooks told the app about the
 // agent's own connections to it, by name (ingressCallerStatNames), summed
-// over the CPUs, or nil when nothing is held or the main object has no
-// ingress_caller_stats: lookups, not connections (accept() and getpeername()
-// each count), for the Debug line at the end of recording.
+// over the CPUs, or nil when the main object has no ingress_caller_stats or
+// names no callers (NamesCallers): lookups, not connections (accept() and
+// getpeername() each count), for the Debug line at the end of recording.
+// The hold's copy while it is up, else the main object's own.
 func (h *Hooks) IngressCallerCounts() map[string]uint64 {
 	h.ingressMu.RLock()
 	defer h.ingressMu.RUnlock()
-	hold := h.ingress
-	if hold == nil || hold.callerStats == nil {
+	if hold := h.ingress; hold != nil && hold.callerStats != nil {
+		return callerCounts(hold.callerStats)
+	}
+	if !h.callerHooks.Load() {
 		return nil
 	}
+	h.objectsMutex.RLock()
+	defer h.objectsMutex.RUnlock()
+	if h.objects.IngressCallerStats == nil {
+		return nil
+	}
+	return callerCounts(h.objects.IngressCallerStats)
+}
+
+// callerCounts reads ingress_caller_stats, m, as IngressCallerCounts gives it.
+func callerCounts(m *ebpf.Map) map[string]uint64 {
 	counts := make(map[string]uint64, len(ingressCallerStatNames))
 	for i, name := range ingressCallerStatNames {
 		var perCPU []uint64
-		if err := hold.callerStats.Lookup(uint32(i), &perCPU); err != nil {
+		if err := m.Lookup(uint32(i), &perCPU); err != nil {
 			return nil
 		}
 		var n uint64

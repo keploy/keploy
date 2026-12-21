@@ -158,6 +158,11 @@ type Hooks struct {
 	// while a call uses it.
 	ingressMu sync.RWMutex
 	ingress   *ingressHold
+	// callerHooks is set once the main object's getpeername and connect
+	// hooks are attached, and cleared as the hooks are unloaded: the main
+	// object alone then shows the app the callers keploy names, with the
+	// ingress hold or without it (ingress_steer.go, ownConnMaps).
+	callerHooks atomic.Bool
 	// steering is whether the agent info sent to the kernel has
 	// structs.FlagIngressSteer (sendFinalAgentInfo): the bind hooks move no
 	// bind.
@@ -720,7 +725,8 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	// compare the app's actual responses with the recorded cases. In mock mode the wrapped process is a
 	// test runner, so a failure to attach here only means no requests are recorded; the egress capture
 	// the run depends on goes ahead.
-	if (opts.Mode == models.MODE_RECORD && !setupOpts.MockMode) || (setupOpts.MockMode && setupOpts.RecordRequests && len(agent.GetPortToSendToKernel(ctx, opts.Rules)) > 0) {
+	ingressCaptured := (opts.Mode == models.MODE_RECORD && !setupOpts.MockMode) || (setupOpts.MockMode && setupOpts.RecordRequests && len(agent.GetPortToSendToKernel(ctx, opts.Rules)) > 0)
+	if ingressCaptured {
 		if err := h.attachAndHoldIngress(ctx, cGroupPath, objs, opts, setupOpts, link.AttachCgroup, h.startIngressHold); err != nil {
 			return err
 		}
@@ -773,6 +779,10 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 		return err
 	}
 	h.gp6 = gp6
+	// Both families' connect and getpeername hooks are on: where ingress is
+	// captured, the main object names its callers to the app, the ingress
+	// hold up or not (it is best effort).
+	h.callerHooks.Store(ingressCaptured)
 
 	if err := h.attachDNSHooks(cGroupPath, objs, link.AttachCgroup); err != nil {
 		return err
@@ -946,6 +956,9 @@ var (
 )
 
 func (h *Hooks) unLoad(_ context.Context, opts agent.HookCfg) {
+	// No caller is named from here on: the hooks that show it are going.
+	h.callerHooks.Store(false)
+
 	// closing all events
 	//other
 

@@ -109,6 +109,40 @@ func TestTheAppSeesTheCallerKeploysIngressNames(t *testing.T) {
 	h := ingressHoldAgent(t)
 	startSteeringAgent(t, h, cg)
 	appSeesCallers(t, h, cg)
+	checkAppSeesCallers(t, h)
+}
+
+// The ingress hold is best effort: keploy records on without it where it
+// does not load (a kernel without BPF sockmaps). The main object alone
+// shows the app its callers then, through its own ingress_own_socks and
+// ingress_callers, as the agent's load leaves it: sockops and the release
+// hook attached with the connect and getpeername hooks, ingress captured
+// (callerHooks), and no hold. With the hooks unloaded, no caller is named.
+func TestTheAppSeesTheCallerKeploysIngressNamesWithoutTheHold(t *testing.T) {
+	cg := holdCgroup(t)
+	joinCgroup(t, cg)
+	h := ingressHoldAgent(t)
+	attachOwnConnections(t, h, cg)
+	appSeesCallers(t, h, cg)
+	if h.NamesCallers() {
+		t.Fatal("NamesCallers before the hooks are on: no caller can be shown yet")
+	}
+	h.callerHooks.Store(true) // as load stores it where ingress is captured
+	if h.IngressHeld() {
+		t.Fatal("the hold is up; this test is for keploy without it")
+	}
+	checkAppSeesCallers(t, h)
+	h.callerHooks.Store(false) // as unLoad does
+	if h.NamesCallers() || h.IngressCallerCounts() != nil {
+		t.Fatal("callers are still named with the hooks unloaded")
+	}
+}
+
+// checkAppSeesCallers forwards calls through keploy's ingress to an app in
+// this process, as the rows say, and checks what the app's accept() and
+// getpeername() name.
+func checkAppSeesCallers(t *testing.T, h *Hooks) {
+	t.Helper()
 	pm := incoming.New(zap.NewNop(), h, &config.Config{})
 
 	for _, r := range []struct {
@@ -170,7 +204,7 @@ func TestTheAppSeesTheCallerKeploysIngressNames(t *testing.T) {
 			}()
 			before := h.IngressCallerCounts()
 			if before == nil {
-				t.Fatal("IngressCallerCounts is nil while the hold is up: the main object's ingress_caller_stats is not read")
+				t.Fatal("IngressCallerCounts is nil while callers are named: the main object's ingress_caller_stats is not read")
 			}
 			_ = app.(*net.TCPListener).SetDeadline(time.Now().Add(10 * time.Second))
 			a, err := app.Accept()
