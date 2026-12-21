@@ -4,15 +4,19 @@ package utils
 
 import (
 	"errors"
-	"syscall"
+	"os"
+
+	"golang.org/x/sys/unix"
 )
 
-// runLockHolderAlive reports whether a process with pid exists. EPERM means it exists but
-// belongs to another user (e.g. a run started with sudo).
-func runLockHolderAlive(pid int) bool {
-	if pid <= 0 {
-		return false
+func tryLockFile(f *os.File) error {
+	err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return errLockHeld
 	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	return err
+}
+
+func unlockFile(f *os.File) error {
+	return unix.Flock(int(f.Fd()), unix.LOCK_UN)
 }

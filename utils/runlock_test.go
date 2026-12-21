@@ -4,7 +4,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
 	"testing"
 )
 
@@ -15,21 +14,12 @@ func TestAcquireRunLock_SecondRunIsRefusedUntilReleased(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first lock: %v", err)
 	}
-
-	// Pretend the lock belongs to another live process: this test's parent.
-	lockPath := filepath.Join(dir, RunLockFileName)
-	if err := os.WriteFile(lockPath, []byte(strconv.Itoa(os.Getppid())), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := AcquireRunLock(dir); !errors.Is(err, ErrRunLocked) {
-		t.Fatalf("second lock: got %v, want ErrRunLocked", err)
+		t.Fatalf("second lock while the first is held: got %v, want ErrRunLocked", err)
 	}
 
 	release()
 	release() // safe to call twice
-	if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("lock file still present after release: %v", err)
-	}
 
 	release2, err := AcquireRunLock(dir)
 	if err != nil {
@@ -38,13 +28,16 @@ func TestAcquireRunLock_SecondRunIsRefusedUntilReleased(t *testing.T) {
 	release2()
 }
 
-func TestAcquireRunLock_TakesOverStaleLock(t *testing.T) {
+// A lock file left by a run that crashed, or committed with the keploy folder,
+// holds no kernel lock, so it never blocks the next run.
+func TestAcquireRunLock_LeftoverFileDoesNotBlock(t *testing.T) {
 	testCases := []struct {
 		name    string
 		content string
 	}{
-		{"dead pid", "-1"},
+		{"old pid file", "12345"},
 		{"garbage", "not-a-pid"},
+		{"empty", ""},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -54,7 +47,7 @@ func TestAcquireRunLock_TakesOverStaleLock(t *testing.T) {
 			}
 			release, err := AcquireRunLock(dir)
 			if err != nil {
-				t.Fatalf("expected to take over the stale lock, got %v", err)
+				t.Fatalf("expected the leftover file not to block, got %v", err)
 			}
 			release()
 		})
