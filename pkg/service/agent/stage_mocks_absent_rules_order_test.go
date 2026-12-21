@@ -14,12 +14,11 @@ import (
 
 type absentRulesOrderProxy struct {
 	coreAgent.Proxy
-	events          []string
-	swapErr         error
-	lastTestID      string
-	lastPropagated  map[string]string
-	lastExcused     []string
-	lastTolerateKey bool
+	events         []string
+	swapErr        error
+	lastTestID     string
+	lastPropagated map[string]string
+	lastExcused    []string
 }
 
 func (p *absentRulesOrderProxy) SetMocksWithWindow(_ context.Context, _, _ []*models.Mock, _, _ time.Time) error {
@@ -27,8 +26,8 @@ func (p *absentRulesOrderProxy) SetMocksWithWindow(_ context.Context, _, _ []*mo
 	return p.swapErr
 }
 
-func (p *absentRulesOrderProxy) SetOpenTestAbsentHeaderRules(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool) {
-	if testID == "" && len(propagated) == 0 && len(hopMinted) == 0 && len(mintedKeys) == 0 && len(excusedNames) == 0 && !tolerateAbsentKeys {
+func (p *absentRulesOrderProxy) SetOpenTestAbsentHeaderNames(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string) {
+	if testID == "" && len(propagated) == 0 && len(hopMinted) == 0 && len(mintedKeys) == 0 && len(excusedNames) == 0 {
 		p.events = append(p.events, "clear")
 	} else {
 		p.events = append(p.events, "install:"+testID)
@@ -36,12 +35,11 @@ func (p *absentRulesOrderProxy) SetOpenTestAbsentHeaderRules(testID string, prop
 	p.lastTestID = testID
 	p.lastPropagated = propagated
 	p.lastExcused = slices.Clone(excusedNames)
-	p.lastTolerateKey = tolerateAbsentKeys
 }
 
 var (
-	_ coreAgent.WindowedProxy                   = (*absentRulesOrderProxy)(nil)
-	_ coreAgent.AbsentHeaderKeysToleratorSetter = (*absentRulesOrderProxy)(nil)
+	_ coreAgent.WindowedProxy           = (*absentRulesOrderProxy)(nil)
+	_ coreAgent.AbsentHeaderNamesSetter = (*absentRulesOrderProxy)(nil)
 )
 
 // TestStageMocks_AbsentHeaderRulesOrder pins the absent-header rule install
@@ -74,8 +72,8 @@ func TestStageMocks_AbsentHeaderRulesOrder(t *testing.T) {
 		if !slices.Equal(p.events, want) {
 			t.Fatalf("stageMocks event order = %v, want %v", p.events, want)
 		}
-		if p.lastTestID != "test-1" || !p.lastTolerateKey || p.lastPropagated["x-prop-trace"] != "abc" || !slices.Equal(p.lastExcused, []string{"x-apm-span"}) {
-			t.Fatalf("unexpected installed rules: testID=%q tolerate=%v prop=%v excused=%v", p.lastTestID, p.lastTolerateKey, p.lastPropagated, p.lastExcused)
+		if p.lastTestID != "test-1" || p.lastPropagated["x-prop-trace"] != "abc" || !slices.Equal(p.lastExcused, []string{"x-apm-span"}) {
+			t.Fatalf("unexpected installed rules: testID=%q prop=%v excused=%v", p.lastTestID, p.lastPropagated, p.lastExcused)
 		}
 	})
 
@@ -101,8 +99,8 @@ func TestStageMocks_AbsentHeaderRulesOrder(t *testing.T) {
 		if !slices.Equal(p.events, want) {
 			t.Fatalf("stageMocks event order on swap failure = %v, want %v", p.events, want)
 		}
-		if p.lastTolerateKey || p.lastTestID != "" {
-			t.Fatalf("failed stageMocks must not install incoming rules: testID=%q tolerate=%v", p.lastTestID, p.lastTolerateKey)
+		if p.lastTestID != "" {
+			t.Fatalf("failed stageMocks must not install incoming rules: testID=%q", p.lastTestID)
 		}
 	})
 

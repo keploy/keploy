@@ -21,14 +21,12 @@ import (
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/realdeps"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
-// The proven model's single-worker integration wire (design v14 §6.1 and §5,
-// cut to one test process per run for the first release). It is served only
-// under the proven switch; the routes call it in place of the old scope
+// Single-worker integration wire (design v14 §6.1 and §5, cut to one test
+// process per run). The routes call it in place of the legacy scope
 // handlers then.
 //
 // One run has at most one test process at a time and at most one open test.
@@ -563,10 +561,9 @@ func (a *Agent) resetSession(ctx context.Context) error {
 	}
 	// The previous session's workers are no workers of this one.
 	a.endInstances(workers)
-	if provenswitch.On() {
-		// The listener's drops are counted from here too (openDrops).
-		a.openDrops()
-	}
+	// The listener's drops are counted from here too (openDrops).
+	a.openDrops()
+
 	// A mock its stamp could not name the container of is its own test's
 	// in a record, whenever it is stamped (unreadMock).
 	containerkey.Default.OnUnreadMock(a.unreadMock)
@@ -1352,7 +1349,7 @@ func (a *Agent) releaseLearn(id string) {
 // recordedStart is when test id began in the recording the session replays,
 // which orders its begins (keepRecordedOrder): its recorded begin
 // (SetTestBegins, which keploy mock replay sends for every test of the set
-// under the proven switch, a test whose window was merged into one no test
+// a test whose window was merged into one no test
 // names included), else the start of its own recorded window (starts, from
 // SetRecordedWindows: a test the recording gives no begin). known is false
 // for a test with neither: one that was not recorded.
@@ -1371,9 +1368,6 @@ func (a *Agent) recordedStart(id string, starts map[string]time.Time) (start tim
 // unless a test is open: its end serves it. In a run of test workers, each
 // served worker none of whose tests is open is served its own key's slice.
 func (a *Agent) applyPool(ctx context.Context) error {
-	if !provenswitch.On() {
-		return a.serveUnsetBackground(ctx)
-	}
 	a.provenMu.Lock()
 	var serve []uint32
 	if ids := a.workerIDs(); len(ids) == 0 {

@@ -38,7 +38,7 @@
 //     Each place must be learned as a read of the clock (Learned.Clock), and
 //     its reads go onto the mock's state as the agent's consume does
 //     (models.MergeClocks, then models.MockState.Clocks);
-//   - the states are written by PersistLearned under KEPLOY_PROVEN=1, as the
+//   - the states are written by PersistLearned, as the
 //     replay service writes record's full round's learning.
 //
 // What it does NOT run of the HTTP learn step (package http's, unexported):
@@ -56,7 +56,7 @@
 // Run it from the keploy module's root, as one file (it is no package of the
 // lane's own module, which does not require keploy):
 //
-//	KEPLOY_PROVEN=1 go run ./.github/workflows/test_workflow_scripts/golang/clock-zone/learnclocks/main.go \
+//	go run ./.github/workflows/test_workflow_scripts/golang/clock-zone/learnclocks/main.go \
 //	    -path keploy -set test-set-0 -zone Asia/Kolkata \
 //	    -place body.day=2006-01-02 -place body.hour=2006-01-02T15
 package main
@@ -77,7 +77,6 @@ import (
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 type placeFlags map[string]string
@@ -111,9 +110,6 @@ func main() {
 }
 
 func run(path, set, zone string, places placeFlags) error {
-	if !provenswitch.On() {
-		return errors.New("run it under KEPLOY_PROVEN=1: record's learn step writes clock reads only under the proven switch")
-	}
 	// The app reads its zone from the host's files, as keploy reads a
 	// process's: never from the zones built into keploy, which ReadZone
 	// falls back to.

@@ -82,6 +82,10 @@ func TestAgentClient_BacklogBefore(t *testing.T) {
 func TestAgentClient_StreamsSayTheyDrainAfterTheStop(t *testing.T) {
 	seen := make(chan string, 16)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/containers") {
+			http.Error(w, "404 page not found", http.StatusNotFound)
+			return
+		}
 		seen <- r.URL.Path + "=" + r.Header.Get(models.DrainsAfterStopHeader)
 		http.Error(w, "404 page not found", http.StatusNotFound)
 	}))
@@ -153,6 +157,10 @@ func TestAgentClient_StreamsSayTheyDrainAfterTheStop(t *testing.T) {
 func TestAgentClient_StreamsAskAComposeAgentForItsWordOfAStop(t *testing.T) {
 	seen := make(chan string, 16)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/containers") {
+			http.Error(w, "404 page not found", http.StatusNotFound)
+			return
+		}
 		seen <- r.URL.Path + "=" + r.Header.Get(models.DrainsOnAgentStopHeader) + "/" + r.Header.Get(models.DrainsAfterStopHeader)
 		http.Error(w, "404 page not found", http.StatusNotFound)
 	}))

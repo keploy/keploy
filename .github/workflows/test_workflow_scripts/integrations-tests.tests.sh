@@ -16,12 +16,11 @@
 #   characters outside the allow-list are refused, that the body is read again
 #   from the API with a bounded retry, and that the clone is left detached at
 #   the commit it names.
-# test: that both switches run, the first without KEPLOY_PROVEN even when the
-#   caller exports it, the second with KEPLOY_PROVEN=1; that a failure under
-#   either fails the run and names the package, its failing tests and the
-#   switch, after the other switch has run too; that a failing go test with no
-#   FAIL line, a passing one that tested no package, a failed tidy and a
-#   replace that is not in effect each fail it.
+# test: that `go test` runs once with KEPLOY_PROVEN unset even when the caller
+#   exports it; that a failure fails the run and names the package and its
+#   failing tests; that a failing go test with no FAIL line, a passing one
+#   that tested no package, a failed tidy and a replace that is not in effect
+#   each fail it.
 # parsers: that keploy's tree gets the integrations module from the clone by a
 #   replace and the parser packages setup-private-parsers imports, in an
 #   extraparsers.go that imports the same ones; that the request-time row runs
@@ -93,10 +92,8 @@ case "$1 $2" in
     cat "$s/row.out"
     exit "$(cat "$s/row.rc")"
   fi
-  m=unset
-  [ "${KEPLOY_PROVEN-}" = 1 ] && m=proven
-  cat "$s/test-$m.out"
-  exit "$(cat "$s/test-$m.rc")"
+  cat "$s/test.out"
+  exit "$(cat "$s/test.rc")"
   ;;
 esac
 echo "stand-in go: unexpected arguments: $*" >&2
@@ -132,17 +129,14 @@ none_out=$'?   \tgithub.com/keploy/integrations/cmd/lookup\t[no test files]'
 # What go test prints when a -run or -skip matches no test in any package.
 notests_out=$'ok  \tgithub.com/keploy/integrations/pkg/parsers\t0.01s [no tests to run]\n?   \tgithub.com/keploy/integrations/cmd/tool\t[no test files]\nok  \tgithub.com/keploy/integrations/pkg/postgres/v3/recorder\t0.02s [no tests to run]'
 
-# test_case NAME UNSET_RC UNSET_OUT PROVEN_RC PROVEN_OUT: runs `test` with go
-# test answering those under each switch.
+# test_case NAME RC OUT: runs `test` with go test answering RC and OUT.
 test_case() {
   case_name="$1"
   cases=$((cases + 1))
   s="$work/state-$cases"
   mkdir -p "$s" "$work/k-$cases" "$work/i-$cases"
-  printf '%s\n' "$3" >"$s/test-unset.out"
-  echo "$2" >"$s/test-unset.rc"
-  printf '%s\n' "$5" >"$s/test-proven.out"
-  echo "$4" >"$s/test-proven.rc"
+  printf '%s\n' "$3" >"$s/test.out"
+  echo "$2" >"$s/test.rc"
   [ -z "${TIDY_RC:-}" ] || echo "$TIDY_RC" >"$s/tidy.rc"
   [ -z "${EDIT_RC:-}" ] || echo "$EDIT_RC" >"$s/edit.rc"
   [ -z "${LIST_OUT+x}" ] || printf '%s\n' "$LIST_OUT" >"$s/list.out"
@@ -156,107 +150,95 @@ test_case() {
   rc=$?
 }
 
-test_case "both switches pass" 0 "$pass_out" 0 "$pass_out"
+test_case "tests pass" 0 "$pass_out"
 expect_rc 0
-expect_has "PASS: keploy/integrations main at abc1234, KEPLOY_PROVEN unset: 2 packages"
-expect_has "PASS: keploy/integrations main at abc1234, KEPLOY_PROVEN=1: 2 packages"
+expect_has "PASS: keploy/integrations main at abc1234: 2 packages"
 expect_lacks "::error"
-grep -qF -- "- KEPLOY_PROVEN=1: pass (2 packages)" "$work/summary" || fail "summary lacks the proven pass"
+grep -qF -- "- pass (2 packages)" "$work/summary" || fail "summary lacks the pass"
 calls="$work/state-$cases/calls"
-[ "$(grep -c '^go test ' "$calls")" -eq 2 ] || fail "go test ran $(grep -c '^go test ' "$calls") times, want 2"
+[ "$(grep -c '^go test ' "$calls")" -eq 1 ] || fail "go test ran $(grep -c '^go test ' "$calls") times, want 1"
 grep -qxF "go test -count=1 ./... KEPLOY_PROVEN=<unset>" "$calls" || fail "no go test -count=1 ./... with KEPLOY_PROVEN unset: $(cat "$calls")"
-grep -qxF "go test -count=1 ./... KEPLOY_PROVEN=1" "$calls" || fail "no go test -count=1 ./... with KEPLOY_PROVEN=1: $(cat "$calls")"
 grep -qxF "go mod edit -replace=go.keploy.io/server/v3=$(cd "$work/k-$cases" && pwd -P) KEPLOY_PROVEN=<unset>" "$calls" ||
   fail "go.keploy.io/server/v3 is not replaced by the keploy tree: $(cat "$calls")"
 
 export KEPLOY_PROVEN=1
-test_case "the unset switch is unset even when the caller exports it" 0 "$pass_out" 0 "$pass_out"
+test_case "KEPLOY_PROVEN is unset even when the caller exports it" 0 "$pass_out"
 unset KEPLOY_PROVEN
 expect_rc 0
-grep -qxF "go test -count=1 ./... KEPLOY_PROVEN=<unset>" "$work/state-$cases/calls" || fail "the unset run saw KEPLOY_PROVEN: $(cat "$work/state-$cases/calls")"
+grep -qxF "go test -count=1 ./... KEPLOY_PROVEN=<unset>" "$work/state-$cases/calls" || fail "go test saw KEPLOY_PROVEN: $(cat "$work/state-$cases/calls")"
 
-test_case "a failure under KEPLOY_PROVEN=1 is named" 0 "$pass_out" 1 "$fail_out"
+test_case "a failing package and its tests are named" 1 "$fail_out"
 expect_rc 1
-expect_has "PASS: keploy/integrations main at abc1234, KEPLOY_PROVEN unset: 2 packages"
-expect_line "FAIL: keploy/integrations main at abc1234, KEPLOY_PROVEN=1: pkg/mongo/v2: TestLearn_AFreshWord, TestServedView_AWord, TestServedView_AWord/at_F"
-expect_has "::error title=keploy/integrations tests fail against this keploy tree (KEPLOY_PROVEN=1)::keploy/integrations main at abc1234: pkg/mongo/v2: TestLearn_AFreshWord"
+expect_line "FAIL: keploy/integrations main at abc1234: pkg/mongo/v2: TestLearn_AFreshWord, TestServedView_AWord, TestServedView_AWord/at_F"
+expect_has "::error title=keploy/integrations tests fail against this keploy tree::keploy/integrations main at abc1234: pkg/mongo/v2: TestLearn_AFreshWord"
 expect_lacks "pkg/parsers:"
-expect_lacks "KEPLOY_PROVEN unset: pkg/"
-grep -qF -- "- KEPLOY_PROVEN=1: FAIL pkg/mongo/v2: TestLearn_AFreshWord" "$work/summary" || fail "summary lacks the failure"
+grep -qF -- "- FAIL pkg/mongo/v2: TestLearn_AFreshWord" "$work/summary" || fail "summary lacks the failure"
 
-test_case "a failure with KEPLOY_PROVEN unset is named, and the other switch still runs" 1 "$fail_out" 0 "$pass_out"
+test_case "a build failure is named" 1 "$build_out"
 expect_rc 1
-expect_has "FAIL: keploy/integrations main at abc1234, KEPLOY_PROVEN unset: pkg/mongo/v2: TestLearn_AFreshWord"
-expect_has "PASS: keploy/integrations main at abc1234, KEPLOY_PROVEN=1: 2 packages"
-
-test_case "failures under both switches are both named" 1 "$fail_out" 1 "$build_out"
-expect_rc 1
-expect_has "FAIL: keploy/integrations main at abc1234, KEPLOY_PROVEN unset: pkg/mongo/v2: TestLearn_AFreshWord"
-expect_line "FAIL: keploy/integrations main at abc1234, KEPLOY_PROVEN=1: pkg/mongo/v2 [build failed]"
+expect_line "FAIL: keploy/integrations main at abc1234: pkg/mongo/v2 [build failed]"
 expect_has "run with go.keploy.io/server/v3 replaced by this keploy tree"
 
-test_case "each failing package is named with its own tests" 0 "$pass_out" 1 "$two_out"
+test_case "each failing package is named with its own tests" 1 "$two_out"
 expect_rc 1
-expect_line "FAIL: keploy/integrations main at abc1234, KEPLOY_PROVEN=1: pkg/a: TestA"
-expect_line "FAIL: keploy/integrations main at abc1234, KEPLOY_PROVEN=1: pkg/b [build failed]"
+expect_line "FAIL: keploy/integrations main at abc1234: pkg/a: TestA"
+expect_line "FAIL: keploy/integrations main at abc1234: pkg/b [build failed]"
 
-test_case "a failing go test with no FAIL line still fails" 0 "$pass_out" 2 "go: updates to go.mod needed"
+test_case "a failing go test with no FAIL line still fails" 2 "go: updates to go.mod needed"
 expect_rc 1
-expect_has "KEPLOY_PROVEN=1: go test exited 2 with no FAIL line"
+expect_has "go test exited 2 with no FAIL line"
 
-test_case "a passing go test that tested no package fails" 0 "$none_out" 0 "$pass_out"
+test_case "a passing go test that tested no package fails" 0 "$none_out"
 expect_rc 1
-expect_has "KEPLOY_PROVEN unset: go test ran no test in any package"
+expect_has "go test ran no test in any package"
 
-test_case "a passing go test that ran no test in any package fails" 0 "$pass_out" 0 "$notests_out"
+test_case "a passing go test that ran no test in any package fails" 0 "$notests_out"
 expect_rc 1
-expect_has "KEPLOY_PROVEN=1: go test ran no test in any package"
-expect_has "PASS: keploy/integrations main at abc1234, KEPLOY_PROVEN unset: 2 packages"
+expect_has "go test ran no test in any package"
 
 # A GOFLAGS of -run=^$ would pass every package with no test run.
 export GOFLAGS='-run=^$'
-test_case "go runs with no GOFLAGS, even when the caller exports one" 0 "$pass_out" 0 "$pass_out"
+test_case "go runs with no GOFLAGS, even when the caller exports one" 0 "$pass_out"
 unset GOFLAGS
 expect_rc 0
 flags_seen="$(sort -u "$work/state-$cases/goflags" | tr '\n' ' ')"
 [ "$flags_seen" = "go env GOFLAGS=<unset> go list GOFLAGS=<unset> go mod GOFLAGS=<unset> go test GOFLAGS=<unset> " ] ||
   fail "go saw GOFLAGS: $flags_seen"
 
-GOENV_FLAGS='-run=^$' test_case "a GOFLAGS in go's env file fails before any go command" 0 "$pass_out" 0 "$pass_out"
+GOENV_FLAGS='-run=^$' test_case "a GOFLAGS in go's env file fails before any go command" 0 "$pass_out"
 expect_rc 1
 expect_has "go's env file sets GOFLAGS \"-run=^\$\", which would change what go test runs"
 [ "$(cat "$work/state-$cases/calls")" = "go env GOFLAGS KEPLOY_PROVEN=<unset>" ] ||
   fail "go ran after a GOFLAGS in its env file: $(cat "$work/state-$cases/calls")"
 
-TIDY_RC=1 test_case "a failed tidy fails before any test" 0 "$pass_out" 0 "$pass_out"
+TIDY_RC=1 test_case "a failed tidy fails before any test" 0 "$pass_out"
 expect_rc 1
 expect_has "go mod tidy failed"
 ! grep -q '^go test ' "$work/state-$cases/calls" || fail "go test ran after a failed tidy"
 
-EDIT_RC=1 test_case "a failed go mod edit fails before any test" 0 "$pass_out" 0 "$pass_out"
+EDIT_RC=1 test_case "a failed go mod edit fails before any test" 0 "$pass_out"
 expect_rc 1
 expect_has "cannot replace go.keploy.io/server/v3"
 ! grep -q '^go test ' "$work/state-$cases/calls" || fail "go test ran after a failed go mod edit"
 
-NO_SUMMARY=1 test_case "no step summary: a pass" 0 "$pass_out" 0 "$pass_out"
+NO_SUMMARY=1 test_case "no step summary: a pass" 0 "$pass_out"
 expect_rc 0
-expect_has "PASS: keploy/integrations main at abc1234, KEPLOY_PROVEN=1: 2 packages"
+expect_has "PASS: keploy/integrations main at abc1234: 2 packages"
 
-NO_SUMMARY=1 test_case "no step summary: failures" 1 "$fail_out" 1 "$build_out"
+NO_SUMMARY=1 test_case "no step summary: failures" 1 "$fail_out"
 expect_rc 1
-expect_has "FAIL: keploy/integrations main at abc1234, KEPLOY_PROVEN unset: pkg/mongo/v2: TestLearn_AFreshWord"
-expect_line "FAIL: keploy/integrations main at abc1234, KEPLOY_PROVEN=1: pkg/mongo/v2 [build failed]"
+expect_has "FAIL: keploy/integrations main at abc1234: pkg/mongo/v2: TestLearn_AFreshWord"
 
-LIST_OUT="/somewhere/else" test_case "a replace by another tree fails" 0 "$pass_out" 0 "$pass_out"
+LIST_OUT="/somewhere/else" test_case "a replace by another tree fails" 0 "$pass_out"
 expect_rc 1
 expect_has "does not take go.keploy.io/server/v3 from this keploy tree (its replace reads \"/somewhere/else\")"
 ! grep -q '^go test ' "$work/state-$cases/calls" || fail "go test ran with the replace not in effect"
 
-LIST_OUT="" test_case "no replace fails" 0 "$pass_out" 0 "$pass_out"
+LIST_OUT="" test_case "no replace fails" 0 "$pass_out"
 expect_rc 1
 expect_has "does not take go.keploy.io/server/v3 from this keploy tree"
 
-LIST_RC=1 LIST_OUT="go: module go.keploy.io/server/v3: not a known dependency" test_case "integrations not requiring keploy fails" 0 "$pass_out" 0 "$pass_out"
+LIST_RC=1 LIST_OUT="go: module go.keploy.io/server/v3: not a known dependency" test_case "integrations not requiring keploy fails" 0 "$pass_out"
 expect_rc 1
 expect_has "not a known dependency"
 

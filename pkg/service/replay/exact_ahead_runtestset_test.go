@@ -16,7 +16,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -379,7 +378,6 @@ func aheadRun(t *testing.T, o aheadOpts) ([]string, *tmplHarness, *aheadInstr) {
 // before their hooks run. So is the one after a test case that was named and
 // did not open (it could not be sent). A refused one is never named.
 func TestRunTestSet_ThePoolNamesTheNextTestCasesCallsInFlight(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name       string
 		retry      bool
@@ -436,7 +434,6 @@ func TestRunTestSet_ThePoolNamesTheNextTestCasesCallsInFlight(t *testing.T) {
 // the request is sent again and the test case judged on its answer, with its
 // call in flight among what it consumed.
 func TestRunTestSet_AResetRequestIsSentAgainAfterTheGapAnsweredItsCallInFlight(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	_, h, _ := aheadRun(t, aheadOpts{resetB: true})
 	r := h.result(t, "test-2")
 	if r.Status != models.TestStatusPassed {
@@ -451,7 +448,6 @@ func TestRunTestSet_AResetRequestIsSentAgainAfterTheGapAnsweredItsCallInFlight(t
 // when that read fails, what the test case consumed is not all known, and it
 // has no verdict, as when the read after its request fails.
 func TestRunTestSet_ATestCaseWhoseGapAnswersCouldNotBeReadHasNoVerdict(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	_, h, _ := aheadRun(t, aheadOpts{failDrainAt: "test-2"})
 	if r := h.result(t, "test-2"); !r.FailureInfo.TestMocksUnread {
 		t.Fatalf("test-2 is %s, its consumption read as known (%+v)", r.Status, r.FailureInfo)
@@ -462,7 +458,6 @@ func TestRunTestSet_ATestCaseWhoseGapAnswersCouldNotBeReadHasNoVerdict(t *testin
 // it opens, as the main loop's do: they are among what it consumed, and when
 // that read fails it has no verdict.
 func TestRunTestSet_AStreamingTestCaseCountsWhatTheGapAnsweredOfItsCallsInFlight(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	_, h, _ := aheadRun(t, aheadOpts{})
 	for _, name := range []string{"test-4", "test-5"} {
 		if r := h.result(t, name); len(r.FailureInfo.UnconsumedMocks) != 0 || r.FailureInfo.TestMocksUnread {
@@ -481,7 +476,6 @@ func TestRunTestSet_AStreamingTestCaseCountsWhatTheGapAnsweredOfItsCallsInFlight
 // recorded order; every filter of the first cycle, and of a set with no retry
 // cycle, leaves it learning. keploy test, which learns nothing, never says it.
 func TestRunTestSet_ARetryCycleOfRecordsFullRoundEndsTheLearnStep(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name         string
 		retry, learn bool
@@ -553,7 +547,6 @@ func TestRunTestSet_ARetryCycleOfRecordsFullRoundEndsTheLearnStep(t *testing.T) 
 // that verdict), read before its answer's body or after it is read whole; a
 // test whose consumes learned nothing then keeps its verdict.
 func TestRunTestSet_AConsumeThatLearnedAfterTheLearnStepEndedLeavesItsTestWithNoVerdict(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		late     string
 		inStream bool
@@ -628,7 +621,6 @@ func TestRunTestSet_AConsumeThatLearnedAfterTheLearnStepEndedLeavesItsTestWithNo
 func TestRunTestSet_ASetWhoseTestLearnedAfterTheEndIsNotJudgedPassed(t *testing.T) {
 	for _, failing := range []bool{false, true} {
 		t.Run(fmt.Sprintf("another reason fails it: %v", failing), func(t *testing.T) {
-			setSwitch(t, true)
 			h := newPartialRunHarness(t, 1, 0)
 			mappedTo(h, sessionTierHTTP("mock-1"))
 			hooks := prHooks{consumed: []models.MockState{{Name: "mock-1", Kind: models.HTTP, Type: "HTTP_CLIENT", Lifetime: models.LifetimeSession, LearnedAfterEnd: true}}}
@@ -665,7 +657,6 @@ func TestRunTestSet_ASetWhoseTestLearnedAfterTheEndIsNotJudgedPassed(t *testing.
 // step ended), and must not take the first cycle's place. Without retry
 // cycles the one cycle's learning is kept as it is.
 func TestRunTestSet_ARetryCycleKeepsTheFirstCyclesLearning(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, retry := range []bool{true, false} {
 		t.Run(fmt.Sprintf("retry=%v", retry), func(t *testing.T) {
 			var kept map[string]models.MockState
@@ -700,7 +691,6 @@ func TestRunTestSet_ARetryCycleKeepsTheFirstCyclesLearning(t *testing.T) {
 // read, before what the first cycle learned is taken. Read only with the
 // retry cycle's first test case, it would be read after, and dropped.
 func TestRunTestSet_WhatTheFirstCycleLearnedAfterItsLastTestIsKept(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	var kept map[string]models.MockState
 	_, _, instr := aheadRun(t, aheadOpts{retry: true, learn: true, learnedOnce: true, gapLearns: true, persisted: func(s map[string]models.MockState) {
 		kept = s
@@ -754,7 +744,6 @@ func TestRunTestSet_WhatTheFirstCycleLearnedAfterItsLastTestIsKept(t *testing.T)
 // again in the pass, learning nothing). Streaming test cases recorded after every other (test-4
 // and test-5 of aheadRun's own set) run in their recorded order, and learn.
 func TestRunTestSet_AStreamingTestCaseRunOutOfItsRecordedOrderLearnsNothing(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, early := range []bool{true, false} {
 		t.Run(fmt.Sprintf("recordedBeforeAnother=%v", early), func(t *testing.T) {
 			var kept map[string]models.MockState
@@ -823,7 +812,6 @@ func TestRunTestSet_AStreamingTestCaseRunOutOfItsRecordedOrderLearnsNothing(t *t
 // shows the pool, and the call is the pool's (RoundSnapshot.PoolsCall); the
 // application gets test N's request only after the install.
 func TestEveryTestCaseBeginsOverThePoolOnThePlainReplaysPaths(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name               string
 		learn, earlyStream bool
@@ -861,7 +849,6 @@ func TestEveryTestCaseBeginsOverThePoolOnThePlainReplaysPaths(t *testing.T) {
 // it the pass would be judged with nothing learned. Without either no filter
 // carries any.
 func TestRunTestSet_TheRetryCyclesAreServedWhatTheFirstCycleLearned(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		retry       bool
 		unread      string

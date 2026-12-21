@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -221,7 +220,6 @@ func TestTheRunMarksThePIDMapsBeforeTheAppStarts(t *testing.T) {
 		h.replayer.config.CommandType = string(utils.Native)
 		// What config/default.go sets, which the harness's bare config does
 		// not: Start runs each test set this many times at most.
-		h.replayer.config.Test.MaxFlakyChecks = 1
 		saved := utils.ErrCode
 		t.Cleanup(func() { utils.ErrCode = saved })
 		utils.ErrCode = 0
@@ -266,72 +264,6 @@ func TestTheRunMarksThePIDMapsBeforeTheAppStarts(t *testing.T) {
 			t.Fatalf("the report is %+v; want FAILED, its failure reason starting with %q", h.report.report, reason)
 		}
 	})
-}
-
-// A test set during which a process went untracked consumed less than it
-// used: that process's calls reached the real dependency, so the mocks recorded
-// for them look unused, and are in no test's entry. Pruning against that
-// (--remove-unused-mocks) deletes them from the recording, and mappings.yaml
-// written from it leaves them out of their tests' entries: for good by
-// default, as no default run rewrites a file that exists, and in place of
-// complete entries with --update-test-mapping. Neither is done, whatever the
-// flags; both are, as before, for a test set nothing was refused in.
-func TestACaptureIncompleteTestSetDoesNotPruneOrWriteMappings(t *testing.T) {
-	session := []models.MockState{{Name: "mock-session", Kind: models.HTTP, Lifetime: models.LifetimeSession}}
-	refused := []models.PIDMapRefusals{{}, {Target: 2, LastTargetTGID: 77}}
-	for _, tc := range []struct {
-		name          string
-		answers       []models.PIDMapRefusals
-		updateMapping bool
-		fileExists    bool
-		want          int // UpdateMocks calls, and mappings.yaml writes
-	}{
-		{name: "a process was refused", answers: refused},
-		{name: "a process was refused, with --update-test-mapping", answers: refused, updateMapping: true, fileExists: true},
-		{name: "only excluded_pids refused", answers: []models.PIDMapRefusals{{}, {Excluded: 1}}},
-		// Controls: the prune and the write stay as they were.
-		{name: "nothing refused", answers: []models.PIDMapRefusals{{}, {}}, want: 1},
-		{name: "nothing refused, with --update-test-mapping", answers: []models.PIDMapRefusals{{}, {}}, updateMapping: true, fileExists: true, want: 1},
-		{name: "refused only before the mark", answers: []models.PIDMapRefusals{{Target: 9}, {Target: 9}}, want: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			core, logs := observer.New(zapcore.WarnLevel)
-			h := newPartialRunHarness(t, 4, 0)    // every test passes
-			h.replayer.config.Test.Mocking = true // the check is for a run that answers from the recording
-			h.replayer.logger = zap.New(core)
-			h.replayer.hookImpl = prHooks{consumed: session}
-			h.replayer.config.Test.RemoveUnusedMocks = true
-			h.replayer.config.Test.UpdateTestMapping = tc.updateMapping
-			h.mappings.exists = tc.fileExists
-			h.replayer.instrumentation = &prPIDMapInstr{prInstr: h.instr, answers: tc.answers}
-			h.replayer.markPIDMaps(context.Background())
-
-			_ = h.run(t)
-
-			rep := h.report.report
-			if rep == nil || rep.Success != 4 || rep.Failure != 0 || rep.Obsolete != 0 {
-				t.Fatalf("precondition: want all four tests to pass, got %+v", rep)
-			}
-			if got := h.mocks.pruneCalls(); got != tc.want {
-				t.Fatalf("the run made %d UpdateMocks calls, want %d", got, tc.want)
-			}
-			if got := h.mappings.insertCalls(); got != tc.want {
-				t.Fatalf("the run wrote mappings.yaml %d times, want %d", got, tc.want)
-			}
-			if tc.want != 0 {
-				return
-			}
-			// Both are said, with the reason, where the user asked for them.
-			skipped := logs.FilterMessageSnippet("skipping mock pruning").All()
-			if len(skipped) != 1 || skipped[0].ContextMap()["reason"] != "capture_incomplete" {
-				t.Fatalf("want one \"skipping mock pruning\" line with reason capture_incomplete, got %+v", skipped)
-			}
-			held := logs.FilterMessage("not writing mappings.yaml").All()
-			if len(held) != 1 || !strings.Contains(fmt.Sprint(held[0].ContextMap()["reason"]), "could not track every process") {
-				t.Fatalf("want one \"not writing mappings.yaml\" line saying the agent could not track every process, got %+v", held)
-			}
-		})
-	}
 }
 
 // Each test set's refusals are its own: the end of one moves the mark, so the
@@ -416,82 +348,6 @@ func TestALostPIDMapCountLeavesOneTestSetUnverified(t *testing.T) {
 			}
 			if tc.err != nil && logs.Len() != 0 {
 				t.Fatalf("an agent that cannot count: logged %+v at WARN, want nothing", logs.All())
-			}
-		})
-	}
-}
-
-// A test set whose count was lost is not failed for it -- keploy test has no
-// --strict -- but what it consumed is no basis for deleting recorded mocks or
-// for mappings.yaml: nothing shows an untracked process did not make calls the
-// recording has mocks for. Neither is done, with the reason said; an agent
-// that cannot count prunes and writes as before.
-func TestAnUnverifiedTestSetDoesNotPruneOrWriteMappings(t *testing.T) {
-	session := []models.MockState{{Name: "mock-session", Kind: models.HTTP, Lifetime: models.LifetimeSession}}
-	lost := errors.New("agent returned 500: bad file descriptor")
-	for _, tc := range []struct {
-		name          string
-		errAt         map[int]error
-		err           error
-		updateMapping bool
-		want          int // UpdateMocks calls, and mappings.yaml writes
-	}{
-		{name: "lost at the end", errAt: map[int]error{2: lost}},
-		{name: "lost at the mark", errAt: map[int]error{1: lost}},
-		{name: "lost at the end, with --update-test-mapping", errAt: map[int]error{2: lost}, updateMapping: true},
-		// Control: an agent that cannot count is not one whose count was lost.
-		{name: "an agent that cannot count", err: fmt.Errorf("%w: agent returned 404", models.ErrPIDMapRefusalsUnsupported), want: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			core, logs := observer.New(zapcore.WarnLevel)
-			h := newPartialRunHarness(t, 4, 0)    // every test passes
-			h.replayer.config.Test.Mocking = true // the check is for a run that answers from the recording
-			h.replayer.logger = zap.New(core)
-			h.replayer.hookImpl = prHooks{consumed: session}
-			h.replayer.config.Test.RemoveUnusedMocks = true
-			h.replayer.config.Test.UpdateTestMapping = tc.updateMapping
-			h.mappings.exists = tc.updateMapping
-			h.replayer.instrumentation = &prPIDMapInstr{prInstr: h.instr, answers: []models.PIDMapRefusals{{}}, errAt: tc.errAt, err: tc.err}
-			h.replayer.markPIDMaps(context.Background())
-
-			status := h.run(t)
-
-			rep := h.report.report
-			if rep == nil || rep.Success != 4 || rep.Failure != 0 || rep.Obsolete != 0 {
-				t.Fatalf("precondition: want all four tests to pass, got %+v", rep)
-			}
-			if status != models.TestSetStatusPassed || strings.Contains(rep.FailureReason, "capture") {
-				t.Fatalf("status %q, reason %q: a lost count fails nothing, and is no refusal", status, rep.FailureReason)
-			}
-			// The founder rule: capture is never silent. A lost count leaves a
-			// trace in the report (not only a WARN log); an agent that cannot
-			// count at all leaves none, because there was nothing to verify.
-			if tc.want == 0 {
-				cv := rep.CaptureVerification
-				if cv == nil || cv.Status != models.CaptureUnverifiedStatus || !strings.HasPrefix(cv.Reason, "capture unverified") {
-					t.Fatalf("report capture_verification %+v, want status %q with a 'capture unverified' reason", cv, models.CaptureUnverifiedStatus)
-				}
-			} else if rep.CaptureVerification != nil {
-				t.Fatalf("report carries capture_verification %+v for an agent that cannot count, want none", rep.CaptureVerification)
-			}
-			if got := h.mocks.pruneCalls(); got != tc.want {
-				t.Fatalf("the run made %d UpdateMocks calls, want %d", got, tc.want)
-			}
-			if got := h.mappings.insertCalls(); got != tc.want {
-				t.Fatalf("the run wrote mappings.yaml %d times, want %d", got, tc.want)
-			}
-			if tc.want != 0 {
-				return
-			}
-			skipped := logs.FilterMessageSnippet("skipping mock pruning").All()
-			if len(skipped) != 1 || skipped[0].ContextMap()["reason"] != "capture_unverified" {
-				t.Fatalf("want one \"skipping mock pruning\" line with reason capture_unverified, got %+v", skipped)
-			}
-			if tc.updateMapping {
-				held := logs.FilterMessage("not writing mappings.yaml").All()
-				if len(held) != 1 || !strings.Contains(fmt.Sprint(held[0].ContextMap()["reason"]), "could not read whether the agent tracked every process") {
-					t.Fatalf("want one \"not writing mappings.yaml\" line saying the count could not be read, got %+v", held)
-				}
 			}
 		})
 	}
@@ -598,8 +454,7 @@ func TestUnderTheSwitchASetWhoseCountIsLostIsNotJudged(t *testing.T) {
 	session := []models.MockState{{Name: "mock-session", Kind: models.HTTP, Lifetime: models.LifetimeSession}}
 	// A set that FAILED on its own is not judged either: its failures rest
 	// on a capture that cannot be told complete.
-	t.Run("switch true, a failing test", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
+	t.Run("a failing test", func(t *testing.T) {
 		h := newPartialRunHarness(t, 3, 0)
 		h.replayer.hookImpl = prHooks{wrongBody: map[string]bool{"test-2": true}} // test-2 fails
 		h.replayer.config.Test.Mocking = true
@@ -609,49 +464,30 @@ func TestUnderTheSwitchASetWhoseCountIsLostIsNotJudged(t *testing.T) {
 			t.Fatalf("status %q, not judged %v; want %q and not judged", status, h.replayer.notJudged("test-set-0"), models.TestSetStatusInternalErr)
 		}
 	})
-	for _, on := range []bool{false, true} {
-		t.Run(fmt.Sprint("switch ", on), func(t *testing.T) {
-			if on {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
-			core, logs := observer.New(zapcore.WarnLevel)
-			h := newPartialRunHarness(t, 3, 0)
-			h.replayer.config.Test.Mocking = true
-			h.replayer.logger = zap.New(core)
-			h.replayer.hookImpl = prHooks{consumed: session}
-			h.replayer.config.Test.RemoveUnusedMocks = true
-			// Read at the mark, lost at the set's end.
-			instr := &prPIDMapInstr{prInstr: h.instr, answers: []models.PIDMapRefusals{{}}, errAt: map[int]error{2: errors.New("connection reset")}}
-			h.replayer.instrumentation = instr
-			h.replayer.markPIDMaps(context.Background())
-			status := h.run(t)
-			judged := !h.replayer.notJudged("test-set-0")
-			skipped := logs.FilterMessageSnippet("skipping mock pruning").All()
-			if on {
-				if len(skipped) != 0 || h.mocks.pruneCalls() != 0 {
-					t.Fatalf("under the switch the run prunes nothing: %d prune calls, %+v", h.mocks.pruneCalls(), skipped)
-				}
-			} else if len(skipped) != 1 || skipped[0].ContextMap()["reason"] != "capture_unverified" {
-				t.Fatalf("want one \"skipping mock pruning\" line with reason capture_unverified, got %+v", skipped)
-			}
-			if !on {
-				if status != models.TestSetStatusPassed || !judged {
-					t.Fatalf("switch off: status %q, judged %v; want PASSED, judged", status, judged)
-				}
-				return
-			}
-			if status != models.TestSetStatusInternalErr || judged {
-				t.Fatalf("status %q, judged %v; want %q and not judged", status, judged, models.TestSetStatusInternalErr)
-			}
-			if abortAfterTestSet(status, utils.Native, !judged) {
-				t.Fatal("the run would end after this test set: a set without a verdict goes on to the next one")
-			}
-			if rep := h.report.report; rep == nil || !strings.Contains(rep.FailureReason, "could not read whether") {
-				t.Fatalf("report %+v does not say the count could not be read", rep)
-			}
-		})
+	core, logs := observer.New(zapcore.WarnLevel)
+	h := newPartialRunHarness(t, 3, 0)
+	h.replayer.config.Test.Mocking = true
+	h.replayer.logger = zap.New(core)
+	h.replayer.hookImpl = prHooks{consumed: session}
+	h.replayer.config.Test.RemoveUnusedMocks = true
+	// Read at the mark, lost at the set's end.
+	instr := &prPIDMapInstr{prInstr: h.instr, answers: []models.PIDMapRefusals{{}}, errAt: map[int]error{2: errors.New("connection reset")}}
+	h.replayer.instrumentation = instr
+	h.replayer.markPIDMaps(context.Background())
+	status := h.run(t)
+	judged := !h.replayer.notJudged("test-set-0")
+	skipped := logs.FilterMessageSnippet("skipping mock pruning").All()
+	if len(skipped) != 0 || h.mocks.pruneCalls() != 0 {
+		t.Fatalf("under the switch the run prunes nothing: %d prune calls, %+v", h.mocks.pruneCalls(), skipped)
+	}
+	if status != models.TestSetStatusInternalErr || judged {
+		t.Fatalf("status %q, judged %v; want %q and not judged", status, judged, models.TestSetStatusInternalErr)
+	}
+	if abortAfterTestSet(status, utils.Native, !judged) {
+		t.Fatal("the run would end after this test set: a set without a verdict goes on to the next one")
+	}
+	if rep := h.report.report; rep == nil || !strings.Contains(rep.FailureReason, "could not read whether") {
+		t.Fatalf("report %+v does not say the count could not be read", rep)
 	}
 }
 
@@ -685,7 +521,6 @@ func (f *prLossInstr) GetCaptureLosses(context.Context) (models.CaptureLosses, e
 // happened and every later test of the set (design v14 §3.2): each is FAILED
 // with CAPTURE_INCOMPLETE and what was lost, and the test before it is not.
 func TestUnderTheSwitchACaptureLossFailsTheTestRunningAndEveryLaterOne(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newPartialRunHarness(t, 3, 0) // every test passes
 	h.replayer.config.Test.Mocking = true
 	tls := models.CaptureLosses{{Kind: models.CaptureLossParserStall, Count: 2, What: "to 10.0.0.9:5432"}}
@@ -731,7 +566,6 @@ func TestUnderTheSwitchACaptureLossFailsTheTestRunningAndEveryLaterOne(t *testin
 // tests after it, whose calls were captured, are judged on their own. Every
 // failed handshake used to taint every later test of the set: a false red.
 func TestUnderTheSwitchATLSRejectionFailsOnlyTheTestItHappenedIn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newPartialRunHarness(t, 3, 0) // every test passes
 	h.replayer.config.Test.Mocking = true
 	tls := models.CaptureLosses{{Kind: models.CaptureLossTLSAbort, Count: 1, What: "to 10.0.0.9:443"}}
@@ -772,7 +606,6 @@ func TestUnderTheSwitchATLSRejectionFailsOnlyTheTestItHappenedIn(t *testing.T) {
 // were in; test-1's wrong answer started a second cycle, test-2 ran in it
 // with its handshake captured, and that row, PASSED, was its verdict.
 func TestUnderTheSwitchACaptureLossFailsItsTestInTheCycleItRanIn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.config.Test.Mocking = true
 	h.replayer.config.RetryPassing = true
@@ -814,7 +647,6 @@ func TestUnderTheSwitchACaptureLossFailsItsTestInTheCycleItRanIn(t *testing.T) {
 func TestUnderTheSwitchARetryCycleDoesNotRunATaintedSetAgain(t *testing.T) {
 	for _, wrongAnswer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("a wrong answer too=%v", wrongAnswer), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			h := newPartialRunHarness(t, 3, 0)
 			h.replayer.config.Test.Mocking = true
 			h.replayer.config.RetryPassing = true
@@ -856,7 +688,6 @@ func TestUnderTheSwitchARetryCycleDoesNotRunATaintedSetAgain(t *testing.T) {
 // ran again, a test that ran before the restart too, that row then being its
 // verdict.
 func TestUnderTheSwitchARetryCycleDoesNotRunASetAcrossAnAgentStartedAgain(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newPartialRunHarness(t, 3, 0)
 	h.replayer.config.Test.Mocking = true
 	h.replayer.config.RetryPassing = true
@@ -886,7 +717,6 @@ func TestUnderTheSwitchARetryCycleDoesNotRunASetAcrossAnAgentStartedAgain(t *tes
 // (5.10), the same reads and the same results, and no test is charged it.
 func TestUnderTheSwitchAKernelSkipDoesNotStopARetryCycle(t *testing.T) {
 	run := func(answers []models.CaptureLosses) (int, map[string]models.TestStatus) {
-		t.Setenv(provenswitch.Env, "1")
 		h := newPartialRunHarness(t, 3, 0)
 		h.replayer.config.Test.Mocking = true
 		h.replayer.config.RetryPassing = true
@@ -918,7 +748,6 @@ func TestUnderTheSwitchAKernelSkipDoesNotStopARetryCycle(t *testing.T) {
 func TestUnderTheSwitchACaptureLossTestsResultLineSaysItFailed(t *testing.T) {
 	for _, streamed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("streamed=%v", streamed), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			h := newPartialRunHarness(t, 2, 0)
 			h.replayer.config.Test.Mocking = true
 			if streamed {
@@ -970,7 +799,6 @@ func TestUnderTheSwitchACaptureLossTestsResultLineSaysItFailed(t *testing.T) {
 // a verdict, and its set unjudged, like a miss list not read whole; an agent
 // that cannot count leaves the tests as they were.
 func TestUnderTheSwitchAPerTestCaptureReadThatFailsLeavesTheSetUnjudged(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newPartialRunHarness(t, 3, 0)
 	h.replayer.config.Test.Mocking = true
 	instr := &prLossInstr{prInstr: h.instr, answers: []models.CaptureLosses{nil}, errAt: map[int]error{3: errors.New("connection reset")}}
@@ -1010,7 +838,6 @@ func TestUnderTheSwitchAPerTestCaptureReadThatFailsLeavesTheSetUnjudged(t *testi
 // run that started no application (no -c, an agent already up) takes its mark
 // as its first test set begins, not leaving every test unjudged.
 func TestUnderTheSwitchTheTestSetCountsLossesFromItsMark(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	before := models.CaptureLosses{{Kind: models.CaptureLossParserStall, Count: 4, What: "to 10.0.0.1:5432"}}
 
 	h := newPartialRunHarness(t, 3, 0)
@@ -1041,7 +868,6 @@ func TestUnderTheSwitchTheTestSetCountsLossesFromItsMark(t *testing.T) {
 // says what was lost. A set-end read that fails leaves the set unjudged, and
 // the next set without a mark to count from.
 func TestUnderTheSwitchALossAfterTheLastTestFailsTheSet(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	late := models.CaptureLosses{{Kind: models.CaptureLossParserStall, Count: 1, What: "to 10.0.0.7:5432"}}
 
 	h := newPartialRunHarness(t, 3, 0)
@@ -1092,7 +918,6 @@ func TestUnderTheSwitchALossAfterTheLastTestFailsTheSet(t *testing.T) {
 // calls or not: a call keploy lost while a test ran, answered by no mock,
 // can never cut a recording down.
 func TestUnderTheSwitchALossWhileATestRanHoldsThePruneAndMappings(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	session := []models.MockState{{Name: "mock-session", Kind: models.HTTP, Lifetime: models.LifetimeSession}}
 	tls := models.CaptureLosses{{Kind: models.CaptureLossTLSAbort, Count: 1, What: "to 10.0.0.9:443"}}
 	for _, tc := range []struct {
@@ -1127,7 +952,6 @@ func TestUnderTheSwitchALossWhileATestRanHoldsThePruneAndMappings(t *testing.T) 
 // the switch its tests are not counted against a capture-loss count it never
 // had, and its sets are judged as before.
 func TestUnderTheSwitchABasePathRunReadsNoCaptureLosses(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newPartialRunHarness(t, 3, 0)
 	h.replayer.config.Test.Mocking = true
 	h.replayer.noAgent = true
@@ -1144,7 +968,6 @@ func TestUnderTheSwitchABasePathRunReadsNoCaptureLosses(t *testing.T) {
 // The set's tail charges what was lost after its last test, but not the
 // PID-map refusals: the set's PID-map check reports those, once.
 func TestTheSetsTailLeavesPIDMapRefusalsToThePIDMapCheck(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newPartialRunHarness(t, 1, 0)
 	h.replayer.config.Test.Mocking = true
 	h.replayer.instrumentation = &prLossInstr{prInstr: h.instr, answers: []models.CaptureLosses{{
@@ -1187,7 +1010,6 @@ func (c *composeLossInstr) GetCaptureLosses(ctx context.Context) (models.Capture
 // keploy says it at ERROR; a set charged only what it lost itself says no
 // such thing. What a set's stop left running keploy says at ERROR as well.
 func TestUnderTheSwitchALostProcessTaintsEverySetItLivesInto(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	stall := models.CaptureLoss{Kind: models.CaptureLossParserStall, Count: 1, What: "to 10.0.0.9:5432"}
 	for _, lost := range []struct {
 		kind    models.CaptureLossKind
@@ -1348,7 +1170,6 @@ func TestUnderTheSwitchALostProcessTaintsEverySetItLivesInto(t *testing.T) {
 // application lost 4 of target_namespace_pids's inserts before this set
 // (2 of them before its start, which are not its) and 1 more in the set.
 func TestACarriedInPIDMapRefusalKeepsItsErrno(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	stall := models.CaptureLoss{Kind: models.CaptureLossParserStall, Count: 1, What: "to 10.0.0.9:5432"}
 	r := &Replayer{
 		lossAppBase:  models.CaptureLosses{{Kind: models.CaptureLossPIDMap, Count: 2, Err: -7}},
@@ -1421,7 +1242,6 @@ func (c *composeStartsInstr) GetCaptureLosses(context.Context) (models.CaptureLo
 // set halts, and the next set's start of it is a docker start of a running
 // container, no start anew, so its tests are charged the lost process.
 func TestUnderTheSwitchAComposeStartToldFailedThatRanIsNoStartAnew(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, kind := range []models.CaptureLossKind{models.CaptureLossAppSubtreeUntracked, models.CaptureLossPIDMap} {
 		t.Run(string(kind), func(t *testing.T) {
 			c := &composeInstr{}
@@ -1449,7 +1269,6 @@ func TestUnderTheSwitchAComposeStartToldFailedThatRanIsNoStartAnew(t *testing.T)
 // next set, which is charged what it lost; that set's own stop ends it, and
 // the set after, its app started anew, is charged nothing of it.
 func TestUnderTheSwitchAnAppRunsOnOnlyUntilItsStopEndsIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	kind := models.CaptureLossPIDMap
 	c := &composeInstr{stopErr: errors.New("keploy could not interrupt the application's container: context deadline exceeded")}
 	h := composeHarness(t, c)
@@ -1474,7 +1293,6 @@ func TestUnderTheSwitchAnAppRunsOnOnlyUntilItsStopEndsIt(t *testing.T) {
 // its mark: what was lost before that mark (an earlier stack's processes, or
 // a run's before this one's) is not the app's, and charges none of its tests.
 func TestUnderTheSwitchAComposeAppIsChargedFromItsFirstMark(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, kind := range []models.CaptureLossKind{models.CaptureLossAppSubtreeUntracked, models.CaptureLossPIDMap} {
 		t.Run(string(kind), func(t *testing.T) {
 			c := &composeInstr{}
@@ -1496,7 +1314,6 @@ func TestUnderTheSwitchAComposeAppIsChargedFromItsFirstMark(t *testing.T) {
 // Here one application, kept alive across sets, serves the run, so Start's
 // mark is the only base its losses are counted from.
 func TestUnderTheSwitchTheRunsApplicationIsCountedFromStartsMark(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, kind := range []models.CaptureLossKind{models.CaptureLossAppSubtreeUntracked, models.CaptureLossPIDMap} {
 		t.Run(string(kind), func(t *testing.T) {
 			h := newPartialRunHarness(t, 2, 0)
@@ -1508,7 +1325,6 @@ func TestUnderTheSwitchTheRunsApplicationIsCountedFromStartsMark(t *testing.T) {
 			h.replayer.config.Test.KeepAppAlive = true
 			// What config/default.go sets, which the harness's bare config
 			// does not: Start runs each test set this many times at most.
-			h.replayer.config.Test.MaxFlakyChecks = 1
 			saved := utils.ErrCode
 			t.Cleanup(func() { utils.ErrCode = saved })
 			utils.ErrCode = 0
@@ -1534,7 +1350,6 @@ func TestUnderTheSwitchTheRunsApplicationIsCountedFromStartsMark(t *testing.T) {
 // the app lost in the first set. A failed start is no start anew: the daemon
 // may have carried it out, or the container ran all along.
 func TestUnderTheSwitchAFailedStartAfterAFailedStopKeepsTheBase(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	kind := models.CaptureLossPIDMap
 	c := &composeInstr{stopErr: errors.New("keploy could not interrupt the application's container: context deadline exceeded")}
 	h := composeHarness(t, c)
@@ -1586,7 +1401,6 @@ func (f *namedLossInstr) GetCaptureLossesAndAgent(ctx context.Context) (models.C
 // set's end read, cannot be told to have lost nothing, and the set is not
 // judged, rather than passed on the new agent's empty counts.
 func TestUnderTheSwitchAnAgentStartedAgainMidSetIsToldByItsCounts(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	// Reads: the run's mark, the set's look at which agent answers, one as
 	// each test ends, and the set's end.
 	for _, tc := range []struct {
@@ -1671,7 +1485,6 @@ func TestUnderTheSwitchAnAgentStartedAgainMidSetIsToldByItsCounts(t *testing.T) 
 // application anew for each set, the next set is judged on the new agent's
 // counts, from its start.
 func TestUnderTheSwitchAnAgentStartedAgainForgetsWhatTheRunningAppLost(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, kind := range []models.CaptureLossKind{models.CaptureLossAppSubtreeUntracked, models.CaptureLossPIDMap} {
 		for _, tc := range []struct {
 			name    string
@@ -1748,7 +1561,6 @@ func TestUnderTheSwitchAnAgentStartedAgainForgetsWhatTheRunningAppLost(t *testin
 // run's first mark: under the new agent, from the mark its first application
 // starts after), which leaves the tests without a verdict.
 func TestUnderTheSwitchAnAgentStartedAgainIsChargedItsOwnLossesFromItsStart(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name    string
 		kind    models.CaptureLossKind
@@ -1799,7 +1611,6 @@ func TestUnderTheSwitchAnAgentStartedAgainIsChargedItsOwnLossesFromItsStart(t *t
 // on into is judged; and what the new agent could not capture at all before
 // a later set's mark is charged to that set's tests.
 func TestUnderTheSwitchAnAppStartedAnewAfterAMarkLostToARestartCountsFromTheNewAgent(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	unix := models.CaptureLosses{{Kind: models.CaptureLossUnixSocket, Count: 1, What: "pid 41"}}
 	for _, tc := range []struct {
 		name   string
@@ -1879,7 +1690,6 @@ func notJudgedFor(h *prRun, kind models.CaptureLossKind) int {
 // new one counts more of a process of the application's than the old one's
 // mark held.
 func TestUnderTheSwitchAnAgentStartedAgainMidSetClaimsNoLossCarriedIn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	kind := models.CaptureLossPIDMap
 	h := newPartialRunHarness(t, 2, 0)
 	core, logs := observer.New(zapcore.InfoLevel)
@@ -1917,7 +1727,6 @@ func TestUnderTheSwitchAnAgentStartedAgainMidSetClaimsNoLossCarriedIn(t *testing
 // set can follow such a one: one that is also not judged lets the run go on
 // (abortAfterTestSet).
 func TestUnderTheSwitchASetEndStopNotWaitedOutKeepsTheBase(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	prev := testSetDrainStall
 	testSetDrainStall = 50 * time.Millisecond
 	t.Cleanup(func() { testSetDrainStall = prev })
@@ -1988,7 +1797,6 @@ func chargedWith(h *prRun, kind models.CaptureLossKind) int {
 // from the hooks' load, and charged to every test, though it was lost before
 // that read.
 func TestUnderTheSwitchAnAppKeployDoesNotStartIsChargedFromTheHooksLoad(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, kind := range []models.CaptureLossKind{models.CaptureLossAppSubtreeUntracked, models.CaptureLossPIDMap} {
 		t.Run(string(kind), func(t *testing.T) {
 			losses := models.CaptureLosses{{Kind: kind, Count: 1, What: "the latest: pid 41 (worker)"}}
@@ -2018,7 +1826,6 @@ func TestUnderTheSwitchAnAppKeployDoesNotStartIsChargedFromTheHooksLoad(t *testi
 // application's startup, it leaves every test unjudged; opened mid-run, the
 // tests before it keep their verdicts.
 func TestUnderTheSwitchACallKeployCannotCaptureLeavesTestsNotJudged(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	db := models.CaptureLosses{{Kind: models.CaptureLossUnixSocket, Count: 1, What: "/var/run/postgresql/.s.PGSQL.5432"}}
 	for _, tc := range []struct {
 		name    string
@@ -2075,7 +1882,6 @@ func TestUnderTheSwitchACallKeployCannotCaptureLeavesTestsNotJudged(t *testing.T
 // every test is not judged; counted from that mark, every test would be
 // judged on calls keploy never saw.
 func TestAnAgentUpRunCountsAUnixConnectionOpenedBeforeIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	db := models.CaptureLosses{{Kind: models.CaptureLossUnixSocket, Count: 1, What: "/var/run/postgresql/.s.PGSQL.5432"}}
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.config.Test.Mocking = true
@@ -2097,7 +1903,6 @@ func TestAnAgentUpRunCountsAUnixConnectionOpenedBeforeIt(t *testing.T) {
 // FAILED -- and the others with theirs; the set's reason names the test, the
 // drop and where to look.
 func TestUnderTheSwitchAListenerDropLeavesOnlyItsTestNotJudged(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	dropped := models.CaptureLosses{{Kind: models.CaptureLossListenerDropped, Count: 1}}
 	h := newPartialRunHarness(t, 3, 0)
 	h.replayer.config.Test.Mocking = true
@@ -2132,7 +1937,6 @@ func TestUnderTheSwitchAListenerDropLeavesOnlyItsTestNotJudged(t *testing.T) {
 // abandoned before a later set's mark is not that set's, whatever the run's
 // base (a Unix-socket connection would be).
 func TestUnderTheSwitchAnAbandonedHandshakeLeavesOnlyItsTestNotJudged(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	abandoned := models.CaptureLosses{{Kind: models.CaptureLossTLSAbandoned, Count: 1, What: "to 10.0.0.9:443"}}
 	h := newPartialRunHarness(t, 3, 0)
 	h.replayer.config.Test.Mocking = true

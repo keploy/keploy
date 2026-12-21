@@ -186,13 +186,11 @@ func TestKeptInsideSingleInfoLine(t *testing.T) {
 func TestDefaultModeOutgoingDiffTablePrintedOnce(t *testing.T) {
 	for _, disableMapping := range []bool{false, true} {
 		t.Run(fmt.Sprintf("disableMapping=%v", disableMapping), func(t *testing.T) {
-			provenOn(t, false)
 			h := newPartialRunHarness(t, 2, 0)
 			h.cases[0].Name = "tc-1"
 			h.cases[1].Name = "tc-2"
 			h.replayer.config.Command = "./app"
 			h.replayer.config.CommandType = string(utils.Native)
-			h.replayer.config.Test.MaxFlakyChecks = 1
 			h.replayer.config.DisableMapping = disableMapping
 
 			var consoleBuf bytes.Buffer
@@ -251,70 +249,7 @@ func TestDefaultModeOutgoingDiffTablePrintedOnce(t *testing.T) {
 	}
 }
 
-// Strict-mode (KEPLOY_PROVEN=1) twin of TestDefaultModeOutgoingDiffTablePrintedOnce:
-// the EXACT same outgoing-call payload diffs MUST FAIL tests and exit non-zero.
-func TestStrictModeOutgoingDiffFailsTests(t *testing.T) {
-	provenOn(t, true)
-	h := newPartialRunHarness(t, 2, 0)
-	h.cases[0].Name = "tc-1"
-	h.cases[1].Name = "tc-2"
-	h.replayer.config.Command = "./app"
-	h.replayer.config.CommandType = string(utils.Native)
-	h.replayer.config.Test.MaxFlakyChecks = 1
-
-	var consoleBuf bytes.Buffer
-	h.replayer.console = &consoleBuf
-
-	diff1 := models.UnmatchedCall{
-		Protocol:      "Pulsar",
-		ActualSummary: "SEND persistent://tenant/ns/orders",
-		Destination:   "broker:6650",
-		MatchPhase:    models.MatchPhaseBody,
-		FieldDiffs: []models.MockFieldDiff{
-			{Path: "body.task.context", Kind: models.DiffKindValueChanged, Expected: "a", Actual: "b"},
-			{Path: "body.id", Kind: models.DiffKindValueChanged, Expected: "1", Actual: "12345678901"},
-		},
-	}
-	diff2 := models.UnmatchedCall{
-		Protocol:      "HTTP",
-		ActualSummary: "POST /v1/notify",
-		Destination:   "notify.internal:8080",
-		MatchPhase:    models.MatchPhaseBody,
-		FieldDiffs: []models.MockFieldDiff{
-			{Path: "body.amount", Kind: models.DiffKindValueChanged, Expected: "10", Actual: "20"},
-		},
-	}
-	h.instr.mockErrorsFor = misses(reads(diff1, diff1), reads(diff2))
-
-	core, logs := observer.New(zapcore.InfoLevel)
-	h.replayer.logger = zap.New(core)
-	saved := utils.ErrCode
-	utils.ErrCode = 0
-	t.Cleanup(func() { utils.ErrCode = saved })
-
-	ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
-	defer cancel()
-	_ = h.replayer.Start(ctx)
-
-	if utils.ErrCode == 0 {
-		t.Fatalf("strict mode (KEPLOY_PROVEN=1) MUST fail tests on outgoing-call diffs, got exit code 0")
-	}
-	if len(h.replayer.failedTCsBySetID["test-set-0"]) != 2 {
-		t.Fatalf("strict mode failed TCs = %v, want both tc-1 and tc-2", h.replayer.failedTCsBySetID["test-set-0"])
-	}
-	if n := logs.FilterMessage("Some testsets failed due to mock differences.").Len(); n != 1 {
-		t.Errorf("strict mode failed on mocks: expected 1 'Some testsets failed due to mock differences.' line, got %d", n)
-	}
-	out := consoleBuf.String()
-	if !strings.Contains(out, "=========================== MOCK MISMATCH ===========================") {
-		t.Errorf("strict mode failed tests must print MOCK MISMATCH block:\n%s", out)
-	}
-	if !strings.Contains(out, "(occurred x2)") {
-		t.Errorf("duplicated failed-test diff should be deduped with (occurred x2):\n%s", out)
-	}
-}
-
-// Mixed default-mode run (1 test fails purely on HTTP response diff + 2 passing
+// Mixed run (1 test fails purely on HTTP response diff + 2 passing
 // tests with outgoing diffs, including a duplicated diff):
 //   - prints ONE OUTGOING CALL DIFFS table with the 2 passing rows (with x2/x1);
 //   - dumps ZERO passing diffs in a failed MOCK MISMATCH block;
@@ -322,7 +257,6 @@ func TestStrictModeOutgoingDiffFailsTests(t *testing.T) {
 //   - records the response diff as the failure cause for the failed test.
 func TestMixedRunResponseFailureAndPassingOutgoingDiffs(t *testing.T) {
 	t.Run("response-only failure + 2 passing outgoing diffs", func(t *testing.T) {
-		provenOn(t, false)
 		h := newPartialRunHarness(t, 3, 0)
 		h.cases[0].Name = "tc-fail-resp"
 		h.cases[1].Name = "tc-pass-pulsar"
@@ -340,7 +274,6 @@ func TestMixedRunResponseFailureAndPassingOutgoingDiffs(t *testing.T) {
 		}
 		h.replayer.config.Command = "./app"
 		h.replayer.config.CommandType = string(utils.Native)
-		h.replayer.config.Test.MaxFlakyChecks = 1
 
 		var consoleBuf bytes.Buffer
 		h.replayer.console = &consoleBuf
@@ -421,7 +354,6 @@ func TestMixedRunResponseFailureAndPassingOutgoingDiffs(t *testing.T) {
 	})
 
 	t.Run("failed test with its own mock diff + passing test with outgoing diff stay separated", func(t *testing.T) {
-		provenOn(t, false)
 		h := newPartialRunHarness(t, 2, 0)
 		h.cases[0].Name = "tc-fail-mock"
 		h.cases[1].Name = "tc-pass-diff"
@@ -437,7 +369,6 @@ func TestMixedRunResponseFailureAndPassingOutgoingDiffs(t *testing.T) {
 		}
 		h.replayer.config.Command = "./app"
 		h.replayer.config.CommandType = string(utils.Native)
-		h.replayer.config.Test.MaxFlakyChecks = 1
 
 		var consoleBuf bytes.Buffer
 		h.replayer.console = &consoleBuf
@@ -467,14 +398,8 @@ func TestMixedRunResponseFailureAndPassingOutgoingDiffs(t *testing.T) {
 		defer cancel()
 		_ = h.replayer.Start(ctx)
 
-		// Default mode must NEVER say "Some testsets failed due to mock
-		// differences." — the verdict is the response diff, so the header
-		// points to each test's response diff neutrally.
-		if n := logs.FilterMessage("Some testsets failed due to mock differences.").Len(); n != 0 {
-			t.Errorf("default mode must NOT log 'Some testsets failed due to mock differences.', got %d", n)
-		}
-		if n := logs.FilterMessageSnippet("see each test's response diff for why it failed").Len(); n != 1 {
-			t.Errorf("expected 1 neutral failed-test mock header pointing to response diff, got %d: %v", n, logs.All())
+		if n := logs.FilterMessage("Some testsets failed due to mock differences.").Len(); n != 1 {
+			t.Errorf("expected 1 failed-test mock header, got %d: %v", n, logs.All())
 		}
 		out := consoleBuf.String()
 		mockIdx := strings.Index(out, "=========================== MOCK MISMATCH ===========================")
@@ -503,7 +428,6 @@ func TestMixedRunResponseFailureAndPassingOutgoingDiffs(t *testing.T) {
 	// OUTGOING CALL DIFFS table, whose one row carries neither; the line above
 	// the block gives the same advice, not noise for a drift.
 	t.Run("failed test's call that matched no recorded call's shape keeps its block and hint", func(t *testing.T) {
-		provenOn(t, false)
 		h := newPartialRunHarness(t, 2, 0)
 		h.cases[0].Name = "tc-fail-token"
 		h.cases[1].Name = "tc-pass-diff"
@@ -519,7 +443,6 @@ func TestMixedRunResponseFailureAndPassingOutgoingDiffs(t *testing.T) {
 		}
 		h.replayer.config.Command = "./app"
 		h.replayer.config.CommandType = string(utils.Native)
-		h.replayer.config.Test.MaxFlakyChecks = 1
 
 		var consoleBuf bytes.Buffer
 		h.replayer.console = &consoleBuf
@@ -561,7 +484,7 @@ func TestMixedRunResponseFailureAndPassingOutgoingDiffs(t *testing.T) {
 		defer cancel()
 		_ = h.replayer.Start(ctx)
 
-		header := logs.FilterMessageSnippet("see each test's response diff for why it failed").All()
+		header := logs.FilterMessage("Some testsets failed due to mock differences.").All()
 		if len(header) != 1 {
 			t.Fatalf("expected 1 line above the failed test's MOCK MISMATCH block, got %d: %v", len(header), logs.All())
 		}
@@ -587,88 +510,6 @@ func TestMixedRunResponseFailureAndPassingOutgoingDiffs(t *testing.T) {
 		}
 		if !strings.Contains(tableSection, "tc-pass-diff") {
 			t.Errorf("the passing test's payload diff is not in the OUTGOING CALL DIFFS table:\n%s", tableSection)
-		}
-	})
-
-	t.Run("default-mode response failure with payload diff names response diff and keeps payload diff as table row", func(t *testing.T) {
-		provenOn(t, false)
-		h := newPartialRunHarness(t, 2, 0)
-		h.cases[0].Name = "tc-fail-tz"
-		h.cases[1].Name = "tc-pass-tz"
-		h.cases[0].HTTPResp.StatusCode = 200
-		h.cases[0].HTTPResp.Body = `{"updatedAt":"2026-11-24T17:30:00+05:30"}`
-		h.cases[1].HTTPResp.StatusCode = 200
-		h.cases[1].HTTPResp.Body = `{"ok":true}`
-		h.replayer.hookImpl = statusHooks{
-			respByTest: map[string]*models.HTTPResp{
-				"tc-fail-tz": {StatusCode: 200, Body: `{"updatedAt":"2026-11-24T12:00:00Z"}`},
-				"tc-pass-tz": {StatusCode: 200, Body: `{"ok":true}`},
-			},
-		}
-		h.replayer.config.Command = "./app"
-		h.replayer.config.CommandType = string(utils.Native)
-		h.replayer.config.Test.MaxFlakyChecks = 1
-
-		var consoleBuf bytes.Buffer
-		h.replayer.console = &consoleBuf
-
-		failPayloadDiff := models.UnmatchedCall{
-			Protocol:      "Pulsar",
-			ActualSummary: "SEND persistent://tenant/ns/events",
-			Destination:   "broker:6650",
-			ClosestMock:   "mock-pulsar-send-1",
-			MatchPhase:    models.MatchPhaseBody,
-			FieldDiffs:    []models.MockFieldDiff{{Path: "body.timestamp", Expected: "2026-11-24T17:30:00+05:30", Actual: "2026-11-24T12:00:00Z"}},
-		}
-		passPayloadDiff := models.UnmatchedCall{
-			Protocol:      "Pulsar",
-			ActualSummary: "SEND persistent://tenant/ns/audit",
-			Destination:   "broker:6650",
-			ClosestMock:   "mock-pulsar-send-2",
-			MatchPhase:    models.MatchPhaseBody,
-			FieldDiffs:    []models.MockFieldDiff{{Path: "body.id", Expected: "1", Actual: "2"}},
-		}
-		h.instr.mockErrorsFor = misses(reads(failPayloadDiff, failPayloadDiff), reads(passPayloadDiff))
-
-		core, logs := observer.New(zapcore.InfoLevel)
-		h.replayer.logger = zap.New(core)
-		saved := utils.ErrCode
-		utils.ErrCode = 0
-		t.Cleanup(func() { utils.ErrCode = saved })
-
-		ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
-		defer cancel()
-		_ = h.replayer.Start(ctx)
-
-		if utils.ErrCode == 0 {
-			t.Fatalf("expected non-zero exit code for response body diff failure")
-		}
-		if mockBlame := logs.FilterMessage("Some testsets failed due to mock differences.").All(); len(mockBlame) != 0 {
-			t.Errorf("default-mode response failure + payload diff must NOT say 'Some testsets failed due to mock differences.': %v", mockBlame)
-		}
-		if warns := logs.FilterMessageSnippet("see each failed test's response diff for why it failed").FilterLevelExact(zapcore.WarnLevel).All(); len(warns) != 1 {
-			t.Errorf("expected 1 Warn pointing to failed test's response diff above table, got %d: %v", len(warns), logs.All())
-		}
-		if passingLabel := logs.FilterMessageSnippet("Passing tests had outgoing calls").All(); len(passingLabel) != 0 {
-			t.Errorf("table containing a failed test's payload diff must NOT be labelled 'Passing tests': %v", passingLabel)
-		}
-		out := consoleBuf.String()
-		if strings.Contains(out, "=========================== MOCK MISMATCH ===========================") {
-			t.Errorf("default-mode payload diffs must stay table rows, not verbose MOCK MISMATCH boxes:\n%s", out)
-		}
-		tableIdx := strings.Index(out, "=========================== OUTGOING CALL DIFFS ===========================")
-		if tableIdx < 0 {
-			t.Fatalf("missing OUTGOING CALL DIFFS table:\n%s", out)
-		}
-		// Response diff printed before table showing why tc-fail-tz failed.
-		if !strings.Contains(out[:tableIdx], "2026-11-24T12:00:00Z") {
-			t.Errorf("console output missing response diff for tc-fail-tz:\n%s", out[:tableIdx])
-		}
-		tableSection := out[tableIdx:]
-		for _, want := range []string{"tc-fail-tz", "SEND persistent://tenant/ns/events", "x2", "body.timestamp", "tc-pass-tz", "SEND persistent://tenant/ns/audit", "x1", "body.id"} {
-			if !strings.Contains(tableSection, want) {
-				t.Errorf("OUTGOING CALL DIFFS table missing %q:\n%s", want, tableSection)
-			}
 		}
 	})
 }
@@ -775,72 +616,6 @@ func TestFailedMismatchBlocksDoNotMergeDifferentValuesOrHints(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("failed mismatch output missing %q:\n%s", want, out)
 		}
-	}
-}
-
-// Runs whose only mismatches are mapping-divergence rows must drive the Start()
-// branch to print PrintMappingDiffs (with clean header) and NOT leak
-// non-counting DNS misses or blame mocks as failed tests.
-func TestPassingRunWithMappingMismatchOnlyPrintsMappingDiffs(t *testing.T) {
-	provenOn(t, false)
-	h := newPartialRunHarness(t, 1, 0)
-	h.cases[0].Name = "tc-obsolete"
-	h.cases[0].HTTPResp.StatusCode = 200
-	h.cases[0].HTTPResp.Body = `{"ok":true}`
-	// Response differs AND consumed mocks differ from mapping -> OBSOLETE (mapping row recorded, 0 FAILED tests).
-	h.replayer.hookImpl = statusHooks{
-		prHooks: prHooks{
-			consumed: []models.MockState{{Name: "mock-actual-2", Kind: models.HTTP, Usage: models.Deleted}},
-		},
-		respByTest: map[string]*models.HTTPResp{
-			"tc-obsolete": {StatusCode: 500, Body: `{"err":"stale"}`},
-		},
-	}
-	h.mappings.exists = true
-	h.mappings.onDisk = map[string][]models.MockEntry{
-		"tc-obsolete": {{Name: "mock-expected-1", Kind: string(models.HTTP)}},
-	}
-	h.mocks.filtered = []*models.Mock{
-		{Name: "mock-expected-1", Kind: models.HTTP, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}},
-		{Name: "mock-actual-2", Kind: models.HTTP, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}},
-	}
-	// Also inject a non-counting DNS miss that must NOT leak into console output.
-	h.instr.mockErrorsFor = misses(reads(models.UnmatchedCall{
-		Protocol:      "DNS",
-		ActualSummary: "A startup-noise.internal.",
-		MatchPhase:    models.MatchPhaseNoMocks,
-	}))
-	h.replayer.config.Command = "./app"
-	h.replayer.config.CommandType = string(utils.Native)
-	h.replayer.config.Test.MaxFlakyChecks = 1
-
-	var consoleBuf bytes.Buffer
-	h.replayer.console = &consoleBuf
-
-	core, logs := observer.New(zapcore.InfoLevel)
-	h.replayer.logger = zap.New(core)
-	saved := utils.ErrCode
-	utils.ErrCode = 0
-	t.Cleanup(func() { utils.ErrCode = saved })
-
-	ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
-	defer cancel()
-	_ = h.replayer.Start(ctx)
-
-	if n := logs.FilterMessageSnippet("recorded mock mappings diverged.").Len(); n != 1 {
-		t.Errorf("expected 1 mapping-diverged Warn line, got %d: %v", n, logs.All())
-	}
-	if n := logs.FilterMessage("Some testsets failed due to mock differences.").Len(); n != 0 {
-		t.Errorf("obsolete mapping-only run must not say failed due to mock differences, got %d", n)
-	}
-	out := consoleBuf.String()
-	for _, want := range []string{"MOCK MAPPING DIFFS", "tc-obsolete", "Expected mocks not consumed: mock-expected-1", "Unexpected mocks consumed: mock-actual-2"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("mapping-only output missing %q:\n%s", want, out)
-		}
-	}
-	if strings.Contains(out, "startup-noise.internal") || strings.Contains(out, "MOCK MISMATCH") {
-		t.Errorf("mapping-only branch leaked non-counting DNS miss or MOCK MISMATCH block:\n%s", out)
 	}
 }
 

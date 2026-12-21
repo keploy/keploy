@@ -10,7 +10,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"go.keploy.io/server/v3/pkg/agent/routes"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	agentsvc "go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 )
@@ -38,7 +37,6 @@ func (s *clientTestsSvc) ReadsClientTests() bool { return s.reads }
 // learn step on, and every call clears the belief first, so a call that
 // fails, and an agent that reads none, leave it false.
 func TestKeployMocksClientBelievesClientTestsReadOnlyFromAnAnswerThatSaysSo(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ctx := context.Background()
 	for _, reads := range []bool{true, false} {
 		svc := &clientTestsSvc{reads: reads}

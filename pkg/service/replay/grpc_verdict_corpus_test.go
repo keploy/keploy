@@ -549,7 +549,7 @@ func runGrpcVerdictCorpus(t *testing.T) ([]grpcVerdict, map[string]grpcVariant, 
 				id := c.Name + "/" + vr.name + "/" + mode
 				tc := grpcVerdictCase(c.Path, c.Recorded, vr.noise)
 				act := grpcVerdictCase(c.Path, vr.live, nil).GrpcResp
-				pass, res := r.compareGRPCWithSchemas(tc, &act, "set-1", false, false, false)
+				pass, res := r.compareGRPCWithSchemas(tc, &act, "set-1", false, false)
 				v := verdictOf(id, pass, res)
 				if !pass && !models.IsAutoReplayHighRisk(res.FailureInfo) {
 					// What an auto-replay learns: only from a failure it
@@ -566,7 +566,7 @@ func runGrpcVerdictCorpus(t *testing.T) ([]grpcVerdict, map[string]grpcVariant, 
 						for _, k := range keys {
 							learned.Noise[k] = []string{}
 						}
-						v.PassAfterLearn, _ = r.compareGRPCWithSchemas(learned, &act, "set-1", false, false, false)
+						v.PassAfterLearn, _ = r.compareGRPCWithSchemas(learned, &act, "set-1", false, false)
 					}
 				}
 				out = append(out, v)

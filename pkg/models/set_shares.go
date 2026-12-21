@@ -9,7 +9,7 @@ import (
 // SetShares is what keploy record's full round settled, at a set's end, of the
 // recordings it shared between tests whose requests were open together while
 // they were recorded (Mapping.Groups, ExactServing.Concurrent): which test
-// made each call. Under the proven switch only, and only in that round; the
+// made each call. only, and only in that round; the
 // pin step of keploy record's judging writes it onto mappings.yaml
 // (Mapping.ApplyShares) before the confirming round replays it.
 type SetShares struct {

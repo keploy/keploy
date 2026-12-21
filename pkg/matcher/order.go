@@ -6,19 +6,15 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // ResponseIgnoreOrdering is the ignoreOrdering a response comparison uses: the
-// configured value (test.ignoreOrdering, on by default), except under the
-// proven switch, where response arrays are compared in order whatever the
-// configuration says. A reorder is then a difference, and judging tells an
+// configured value (test.ignoreOrdering, off by default). When false, response
+// arrays and gRPC repeated fields are compared in order and judging tells an
 // unstable order apart from a drifting value with ArrayReordered instead of
-// forgiving it. Every response matcher calls this at its entry, so no caller
-// can compare as a multiset under the switch.
+// forgiving it.
 func ResponseIgnoreOrdering(configured bool) bool {
-	return configured && !provenswitch.On()
+	return configured
 }
 
 // ArrayReordered is the order rule: the ONE definition of "this array came back

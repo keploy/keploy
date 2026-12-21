@@ -10,7 +10,6 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/log"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -130,7 +129,6 @@ func TestRecordKeepsAnExistingProjectsAppName(t *testing.T) {
 			t.Cleanup(viper.Reset)
 			t.Cleanup(log.TestOnlyResetSink)
 			// The agent pins the proven switch from its --proven flag.
-			t.Cleanup(provenswitch.Unpin)
 			found, file := IsConfigFileFound, ConfigFile
 			t.Cleanup(func() { IsConfigFileFound, ConfigFile = found, file })
 

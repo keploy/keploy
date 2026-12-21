@@ -8,7 +8,7 @@ import (
 )
 
 // AppReadiness is what the hooks know of the application's readiness and of
-// its start's progress, under the proven switch (models.AppReadiness).
+// its start's progress, (models.AppReadiness).
 func (a *Agent) AppReadiness(_ context.Context, since uint64) (models.AppReadiness, error) {
 	r, ok := a.Hooks.(coreAgent.ReadinessReporter)
 	if !ok || a.Hooks == nil {

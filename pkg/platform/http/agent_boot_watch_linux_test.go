@@ -455,7 +455,6 @@ func TestTheReleaseWaitsForAContainerComposeHasNotCreatedYet(t *testing.T) {
 	fastLooks(t)
 	e := newStandInEngine(t)
 	srv := standInComposeAgent(t, e, nil)
-	t.Setenv("KEPLOY_PROVEN", "")
 	a := clientFor(srv.URL)
 	a.nameAgentContainer(fmt.Sprintf("keploy-v3-not-yet-%d", os.Getpid()))
 	t.Cleanup(a.forgetAgentContainer)
@@ -500,7 +499,6 @@ func TestAWaitOnTheAgentLeavesNoProcessOfItsLookRunning(t *testing.T) {
 			fastLooks(t)
 			e := newStandInEngine(t)
 			srv := standInComposeAgent(t, e, nil)
-			t.Setenv("KEPLOY_PROVEN", "")
 			a := clientFor(srv.URL)
 			container := fmt.Sprintf("keploy-v3-held-%d", os.Getpid())
 			a.nameAgentContainer(container)
@@ -585,7 +583,6 @@ func theReleaseEndsOnTheRemovalOfAContainerKeployKnew(t *testing.T) {
 				answer = 0
 			}
 			srv := standInComposeAgent(t, e, func() int { return answer })
-			t.Setenv("KEPLOY_PROVEN", "")
 			a := clientFor(srv.URL)
 			a.nameAgentContainer(fmt.Sprintf("keploy-v3-known-%d", os.Getpid()))
 			t.Cleanup(a.forgetAgentContainer)
@@ -733,7 +730,6 @@ func anotherClientsContainerOfTheSameNameIsNotThisClients(t *testing.T) {
 	t.Run("the earlier client's run's end", func(t *testing.T) {
 		fastLooks(t)
 		e := newStandInEngine(t)
-		t.Setenv("KEPLOY_PROVEN", "")
 		name := fmt.Sprintf("keploy-v3-same-end-%d", os.Getpid())
 		earlier := clientFor(standInComposeAgent(t, e, nil).URL)
 		t.Cleanup(earlier.forgetAgentContainer)
@@ -755,7 +751,6 @@ func anotherClientsContainerOfTheSameNameIsNotThisClients(t *testing.T) {
 	t.Run("the earlier client's run's begin", func(t *testing.T) {
 		fastLooks(t)
 		e := newStandInEngine(t)
-		t.Setenv("KEPLOY_PROVEN", "")
 		name := fmt.Sprintf("keploy-v3-same-begin-%d", os.Getpid())
 		earlier := clientFor(standInComposeAgent(t, e, nil).URL)
 		t.Cleanup(earlier.forgetAgentContainer)
@@ -793,7 +788,6 @@ func anotherClientsContainerOfTheSameNameIsNotThisClients(t *testing.T) {
 	t.Run("the earlier client's look at its own container", func(t *testing.T) {
 		fastLooks(t)
 		e := newStandInEngine(t)
-		t.Setenv("KEPLOY_PROVEN", "")
 		name := fmt.Sprintf("keploy-v3-same-look-%d", os.Getpid())
 		// The earlier client's agent answers nothing: only its watch's look
 		// makes its container known.
@@ -853,7 +847,6 @@ func theReleaseEndsOnceTheRunEndedWithoutTheAgentsContainer(t *testing.T) {
 			fastLooks(t)
 			e := newStandInEngine(t)
 			srv := standInComposeAgent(t, e, nil)
-			t.Setenv("KEPLOY_PROVEN", "")
 			a := clientFor(srv.URL)
 			a.nameAgentContainer(fmt.Sprintf("keploy-v3-never-%d", os.Getpid()))
 			t.Cleanup(a.forgetAgentContainer)
@@ -913,7 +906,6 @@ func TestTheReleaseEndsOnceTheRunEndedLeavingTheAgentsContainerNotRunning(t *tes
 			e := newStandInEngine(t)
 			e.set(t, tc.state)
 			srv := standInComposeAgent(t, e, nil)
-			t.Setenv("KEPLOY_PROVEN", "")
 			a := clientFor(srv.URL)
 			name := fmt.Sprintf("keploy-v3-left-%d", os.Getpid())
 			a.nameAgentContainer(name)
@@ -961,7 +953,6 @@ func TestTheReleaseWaitsForTheContainerOfARunBegunAgain(t *testing.T) {
 	fastLooks(t)
 	e := newStandInEngine(t)
 	srv := standInComposeAgent(t, e, nil)
-	t.Setenv("KEPLOY_PROVEN", "")
 	a := clientFor(srv.URL)
 	name := fmt.Sprintf("keploy-v3-again-%d", os.Getpid())
 	a.nameAgentContainer(name)

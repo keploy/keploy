@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+
 	// The zones' rules a row reads (America/New_York's summer time), the
 	// same on every host.
 	_ "time/tzdata"

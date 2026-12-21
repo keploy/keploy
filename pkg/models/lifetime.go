@@ -1,8 +1,6 @@
 package models
 
 import (
-	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -152,11 +150,13 @@ func (c ConsumeMode) String() string {
 //  5. Lax-mode + non-canonical tag ("mocks" / "HTTP_CLIENT" / etc.) +
 //     kind in the legacy always-session list → LifetimeSession.
 //     Preserves pre-Phase-2 implicit reusability for data-plane mocks
-//     under lax. Gated off when KEPLOY_STRICT_MOCK_WINDOW is set to an
-//     enabling value so strict containment stays intact. Does NOT
-//     increment legacyKindFallbackFires (the counter measures pre-tag
-//     recordings, not tagged-but-lax-promoted ones).
-//  6. Anything else                            → LifetimePerTest
+//
+// under lax. Disabled under strict mock windows
+//
+//	   enabling value so strict containment stays intact. Does NOT
+//	   increment legacyKindFallbackFires (the counter measures pre-tag
+//	   recordings, not tagged-but-lax-promoted ones).
+//	6. Anything else                            → LifetimePerTest
 //
 // The kind-fallback preserves behaviour for recordings produced before
 // recorders began tagging explicitly. The counter is the operator-
@@ -199,7 +199,7 @@ func (m *Mock) DeriveLifetime() {
 // declared session call. It leaves out what DeriveLifetime gives a mock that
 // says nothing of its lifetime by its kind alone (an untagged or "mocks" HTTP,
 // MySQL, Postgres, generic or DNS mock is session-lifetime unless
-// KEPLOY_STRICT_MOCK_WINDOW is set): a recorder asks which mocks a test set it
+// strict mock windows): a recorder asks which mocks a test set it
 // rolls over to must start with (the state a later test of the same
 // connections and session needs), and a recording's every exchange is not
 // that. m is not changed, and no fallback is counted.
@@ -315,9 +315,9 @@ func (m *Mock) deriveLifetimeOf(count, fallback bool) {
 		tag = m.Spec.Metadata["type"]
 	}
 	// The same promotion for out-of-tree kinds, declared through
-	// RegisterSessionReusable. A "connection" tag is left to the switch below:
-	// connection scope is already reusable, and session scope would serve the
-	// mock to other connections.
+	// RegisterSessionReusable. A "connection" tag is left to below: connection
+	// scope is already reusable, and session scope would serve the mock to other
+	// connections.
 	if tag != "connection" && sessionReusableHooks.match(m) {
 		m.TestModeInfo.Lifetime = LifetimeSession
 		return
@@ -344,20 +344,19 @@ func (m *Mock) deriveLifetimeOf(count, fallback bool) {
 	// A prepared statement's lifecycle (COM_STMT_PREPARE, COM_STMT_CLOSE,
 	// COM_STMT_RESET) belongs to the connection it was recorded on, and a
 	// statement the app prepares when it starts is executed in any test. The
-	// MySQL recorder tags a PREPARE "connection" since #4073 (2026-04-19),
-	// which the switch above reads, and since v3.6.128 states the lifetime
-	// of all three as their connection's (statedLifetime, at the top). A
-	// recording from before says neither for CLOSE and RESET, nor, before
-	// #4073, for PREPARE: they are tagged "mocks", or untagged. The kind
-	// fallbacks below made a PREPARE a session mock (untagged, or "mocks"
-	// under lax), whose statement no EXECUTE can look up by its recorded
-	// connection, or a per-test one ("mocks" under the strict window,
-	// KEPLOY_STRICT_MOCK_WINDOW=1), on disk: one the app sends at start
-	// but that was recorded at or after the first test was then staged
+	// MySQL recorder tags a PREPARE "connection" since #4073 (2026-04-19), which
+	// above reads, and since v3.6.128 states the lifetime of all three as their
+	// connection's (statedLifetime, at the top). A recording from before says
+	// neither for CLOSE and RESET, nor, before #4073, for PREPARE: they are
+	// tagged "mocks", or untagged. The kind fallbacks below made a PREPARE a
+	// session mock (untagged, or "mocks" under lax), whose statement no EXECUTE
+	// can look up by its recorded connection, or a per-test one ("mocks" under
+	// the strict window, strict mock windows), on disk: one the app sends at
+	// start but that was recorded at or after the first test was then staged
 	// nowhere (#4819), and was answered with a synthesized PREPARE_OK (no
-	// columns, every parameter a BLOB). Each takes the lifetime the
-	// recorder states now: its recorded connection's, or the session's
-	// when it names none (rule 3a).
+	// columns, every parameter a BLOB). Each takes the lifetime the recorder
+	// states now: its recorded connection's, or the session's when it names none
+	// (rule 3a).
 	if m.IsMySQLStatementLifecycle() {
 		if tag == "" && count {
 			atomic.AddUint64(&legacyKindFallbackFires, 1)
@@ -425,7 +424,7 @@ func (m *Mock) deriveLifetimeOf(count, fallback bool) {
 	// kind-based session fallback for any non-canonical tag when
 	// the kind is in the implicit-session list. Strict mode takes
 	// the narrow path above and returns before reaching here.
-	if fallback && !laxKindFallbackDisabled() && kindsWithImplicitSessionLifetime(m.Kind) {
+	if fallback && kindsWithImplicitSessionLifetime(m.Kind) {
 		m.TestModeInfo.Lifetime = LifetimeSession
 		// Same rationale as the untagged branch above: a non-canonical tag on a
 		// data-plane kind under lax mode is still a data mock whose repeated
@@ -448,66 +447,6 @@ func (m *Mock) deriveLifetimeOf(count, fallback bool) {
 func kindSupportsCursor(k Kind) bool {
 	return k != DNS && kindsWithImplicitSessionLifetime(k)
 }
-
-// laxKindFallbackDisabled reports whether strict mode is forcing the
-// DeriveLifetime kind-fallback to stay narrow (tag=="" only). When
-// this returns false (no KEPLOY_STRICT_MOCK_WINDOW env override set),
-// any non-canonical tag on a kind in kindsWithImplicitSessionLifetime
-// also falls through to session — preserving pre-Phase-2 byte-for-
-// byte behaviour for older recordings.
-//
-// Scope: this env-only gate controls ONE specific behaviour — the
-// lax-mode promotion of explicitly-tagged non-canonical mocks (e.g.
-// MySQL "mocks" tag on COM_INIT_DB) to LifetimeSession. It is
-// intentionally NOT tied to config.Test.StrictMockWindow because:
-//
-//  1. pkg/models cannot import pkg (would create a cycle); reading the
-//     env var is the only process-wide signal available here without
-//     an upward dependency flip.
-//  2. DeriveLifetime runs at disk-load time — often before the agent
-//     has parsed keploy.yaml into runnable form — so a config value
-//     isn't yet available at the call site.
-//  3. The env var's enabling values (1/true/on/yes) already short-
-//     circuit strictWindowEnabled() ahead of the per-call flag, so
-//     honouring the env here is consistent with the process-wide
-//     precedence declared in pkg/util.go's strictWindowEnabled.
-//
-// Users who enable strict mode via config alone (strictMockWindow:
-// true, no env var) still get strict filtering at the agent-level
-// filter (filterByTimeStamp / FilterPerTestAndLaxPromoted), which
-// runs after config parse and honours StrictMockWindow. They do NOT
-// additionally disable this disk-load lax-kind-fallback — which is a
-// deliberate no-op: without the fallback, legitimately untagged
-// pre-Phase-2 recordings would route to LifetimePerTest and be
-// strict-filtered twice in a row, double-penalising users who ship
-// strict=true before their recordings are re-captured under the new
-// classification coverage. Set KEPLOY_STRICT_MOCK_WINDOW=1 in env to
-// disable the fallback if you need the stricter behaviour from
-// disk-load time onwards.
-//
-// The env parse is cached at package init (laxKindFallbackDisabledCache)
-// since DeriveLifetime runs once per mock on large pools and re-
-// parsing os.Getenv every call is avoidable overhead.
-func laxKindFallbackDisabled() bool {
-	return laxKindFallbackDisabledCache
-}
-
-// laxKindFallbackDisabledCache snapshots KEPLOY_STRICT_MOCK_WINDOW at
-// package init. Processes that change the env after startup will not
-// see the update; none of keploy's callers rely on that dynamic, and
-// matching strictWindowEnvOverride's startup-read semantics keeps the
-// two gates in sync.
-var laxKindFallbackDisabledCache = func() bool {
-	v := os.Getenv("KEPLOY_STRICT_MOCK_WINDOW")
-	if v == "" {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
-}()
 
 // legacyKindFallbackFires counts how many times DeriveLifetime has fallen
 // back to kind-based inference because a recording lacked an explicit

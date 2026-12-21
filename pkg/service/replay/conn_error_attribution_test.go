@@ -16,7 +16,6 @@ import (
 	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
@@ -104,24 +103,12 @@ func TestCreateFailedTestResultLabelsSendAbortedAsInternalFailure(t *testing.T) 
 	for _, tc := range []*models.TestCase{httpTC, grpcTC} {
 		for _, abortErr := range []error{agentPlain, agentRefused, agentReset} {
 			assert.True(t, pkg.IsSendAborted(abortErr))
-			assert.True(t, pkg.IsAppNoAnswer(abortErr), "SendAbortedError must count as IsAppNoAnswer across all shapes")
 			assert.False(t, pkg.IsAppConnectionError(abortErr))
 			assert.False(t, pkg.IsTransportConnReset(abortErr))
 			res := failedWith(tc, abortErr)
 			assert.Equal(t, []models.FailureCategory{models.InternalFailure}, res.FailureInfo.Category)
 			assert.Equal(t, []models.FailureCategory{models.InternalFailure}, res.Result.FailureInfo.Category)
 			assert.NotContains(t, res.FailureInfo.Category, models.AppConnectionError)
-			assert.False(t, anyAppConnectionError([]models.TestResult{passedResult("ok"), *res}),
-				"send-aborted INTERNAL_FAILURE must not be classified as app_unreachable")
-			prune, reason := shouldPrune(true, true, pruneRun{
-				allTestsGotAVerdict: true,
-				resultsComplete:     true,
-				success:             1,
-				failure:             1,
-				sendAborted:         true,
-			})
-			assert.False(t, prune)
-			assert.Equal(t, "send_aborted", reason)
 		}
 	}
 }
@@ -141,57 +128,40 @@ func TestRunTestSetHoldsPruneAndMappingsOnSendAborted(t *testing.T) {
 		{"agent_reset", &pkg.SendAbortedError{Err: fmt.Errorf("agent disarm reset: %w", syscall.ECONNRESET)}},
 	}
 
-	for _, proven := range []string{"", "1"} {
-		mode := "unset"
-		if proven == "1" {
-			mode = "1"
-		}
-		for _, sh := range shapes {
-			t.Run("proven="+mode+"/"+sh.name, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
-				h, set, _, _ := noAnswerHoldRun(t, "yaml")
-				// Simulate a set with no existing mappings.yaml so the create-if-absent
-				// mappings.yaml write path is exercised alongside whole-set pruning.
-				h.mappings.exists = false
-				h.mappings.onDisk = nil
-				h.replayer.config.Test.PreserveFailedMocks = false
-				h.replayer.config.Test.RemoveUnusedMocks = true
-				h.replayer.instrumentation = sayingInstr{
-					prInstr: h.instr,
-					said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
-					ok:      true,
-				}
-				core, logs := observer.New(zap.InfoLevel)
-				h.replayer.logger = zap.New(core)
-				hooks := h.replayer.hookImpl.(prHooks)
-				hooks.simErr = map[string]error{"test-7": sh.err}
-				h.replayer.hookImpl = hooks
-				_ = h.run(t)
+	for _, sh := range shapes {
+		t.Run(sh.name, func(t *testing.T) {
+			h, set, _, _ := noAnswerHoldRun(t, "yaml")
+			// Simulate a set with no existing mappings.yaml so the create-if-absent
+			// mappings.yaml write path is exercised alongside whole-set pruning.
+			h.mappings.exists = false
+			h.mappings.onDisk = nil
+			h.replayer.config.Test.PreserveFailedMocks = false
+			h.replayer.config.Test.RemoveUnusedMocks = true
+			h.replayer.instrumentation = sayingInstr{
+				prInstr: h.instr,
+				said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
+				ok:      true,
+			}
+			core, _ := observer.New(zap.InfoLevel)
+			h.replayer.logger = zap.New(core)
+			hooks := h.replayer.hookImpl.(prHooks)
+			hooks.simErr = map[string]error{"test-7": sh.err}
+			h.replayer.hookImpl = hooks
+			_ = h.run(t)
 
-				if rep := h.report.report; rep == nil || rep.Success != 7 || rep.Failure != 1 {
-					t.Fatalf("precondition: want 7 passes and 1 send-aborted failure, got %+v", rep)
-				}
-				left := storedMockNames(t, h)
-				assert.True(t, left[set.orphan.Name],
-					"whole-set prune must be held when any test is send-aborted (orphan mock must survive)")
+			if rep := h.report.report; rep == nil || rep.Success != 7 || rep.Failure != 1 {
+				t.Fatalf("precondition: want 7 passes and 1 send-aborted failure, got %+v", rep)
+			}
+			left := storedMockNames(t, h)
+			assert.True(t, left[set.orphan.Name],
+				"whole-set prune must be held when any test is send-aborted (orphan mock must survive)")
 
-				h.mappings.mu.Lock()
-				inserts := h.mappings.inserts
-				h.mappings.mu.Unlock()
-				assert.Equal(t, 0, inserts,
-					"mappings.yaml must not be created from a run that hit a send abort")
-				if proven == "" {
-					skipEntries := logs.FilterMessageSnippet("skipping mock pruning").All()
-					if assert.NotEmpty(t, skipEntries,
-						"expected skipping mock pruning log on send-aborted run") {
-						assert.Equal(t, "send_aborted", skipEntries[0].ContextMap()["reason"],
-							"send-aborted run must refuse pruning with reason=send_aborted (not failed_unheld or app_unreachable)")
-					}
-					assert.NotEmpty(t, logs.FilterMessage("not writing mappings.yaml").All(),
-						"expected not writing mappings.yaml hold log when mappings.yaml is absent")
-				}
-			})
-		}
+			h.mappings.mu.Lock()
+			inserts := h.mappings.inserts
+			h.mappings.mu.Unlock()
+			assert.Equal(t, 0, inserts,
+				"mappings.yaml must not be created from a run that hit a send abort")
+		})
 	}
 }
 
@@ -205,12 +175,6 @@ func TestCreateFailedTestResultReportsAGRPCTestWithNoAnswerAsNoStatus(t *testing
 	tc.GrpcResp.Trailers = models.GrpcHeaders{OrdinaryHeaders: map[string]string{"grpc-status": "0"}}
 	noAnswer := errors.New("the app sent no answer")
 
-	t.Setenv(provenswitch.Env, "")
-	off := failedWith(tc, noAnswer)
-	assert.Equal(t, models.IntResult{Normal: true, Expected: 0, Actual: 0}, off.Result.StatusCode, "switch off: unchanged")
-	assert.NotContains(t, off.FailureInfo.Category, models.StatusCodeChanged, "switch off: unchanged")
-
-	t.Setenv(provenswitch.Env, "1")
 	on := failedWith(tc, noAnswer)
 	assert.Equal(t, models.IntResult{Normal: false, Expected: 0, Actual: -1}, on.Result.StatusCode, "KEPLOY_PROVEN=1: no answer is no status")
 	assert.Contains(t, on.FailureInfo.Category, models.StatusCodeChanged, "KEPLOY_PROVEN=1")

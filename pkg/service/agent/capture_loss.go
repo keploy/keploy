@@ -103,7 +103,7 @@ func (a *Agent) captureCounts(ctx context.Context) (models.CaptureLosses, error)
 	out = append(out, a.listenerDrops.Snapshot()...)
 	// The hooks' own: the application's connections lost before the proxy
 	// got them, and its AF_UNIX connects to sockets no member of it owns
-	// (under the proven switch; none otherwise).
+	// (; none otherwise).
 	if hooks, ok := a.Hooks.(coreAgent.CaptureLossReporter); ok && a.Hooks != nil {
 		out = append(out, hooks.CaptureLosses()...)
 	}

@@ -1,10 +1,7 @@
 package http
 
 import (
-	"maps"
 	"runtime"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -213,15 +210,11 @@ type ownBody struct {
 	read *ownRead
 }
 
-// ownRead is a recording's request body (body), its print as sameCallBodies
-// last took it (printOf) and, once a comparison needed it, the body read
-// whole (json). A recording only printed holds no read of its body: its
-// print is a number, so the recordings a call is never compared with keep
-// no decoded document alive for the garbage collector to walk.
+// ownRead is a recording's request body (body) and, once a comparison needed
+// it, the body read whole (json).
 type ownRead struct {
 	body  string
 	whole atomic.Pointer[mocknoise.JSONBody]
-	print atomic.Pointer[ownPrint]
 }
 
 // ownBodyReads counts the recorded bodies read (decoded): one to print a
@@ -281,167 +274,4 @@ func (r *ownRead) json() *mocknoise.JSONBody {
 	j := mocknoise.NewReadJSONBody([]byte(r.body))
 	r.whole.Store(j)
 	return j
-}
-
-// decoded is r's body decoded as JSON (ok false: it is not JSON): the
-// whole read's (json) where a comparison read it, else decoded for the
-// caller alone and let go.
-func (r *ownRead) decoded() (any, bool) {
-	if j := r.whole.Load(); j != nil {
-		return j.Decoded()
-	}
-	ownBodyReads.Add(1)
-	return mocknoise.NewJSONBody([]byte(r.body)).Decoded()
-}
-
-// ownPrint is a recording's body's print (matcher.JSONPrinter), and what it
-// was printed under: keploy.yml's request-body noise (userKey, its keys as
-// noiseKey writes them), the noise the record learned on the recording
-// (learned, MockSpec.ReqBodyNoise's keys sorted; learnedKey, them as keysKey
-// writes them) and the values the obfuscator redacted in it (noise,
-// Mock.Noise), which decide decided. A body that does not decode as JSON
-// has no print: its print is undecided.
-type ownPrint struct {
-	userKey    string
-	learned    []string
-	learnedKey string
-	noise      []string
-	sum        uint64
-	decided    bool
-}
-
-// ownPrints counts the recorded bodies printed (ownRead.printOf),
-// livePrints the calls' bodies printed (callPrints.another), and
-// sameCallChecks the recordings sameCallBodies compared with the call, so a
-// row can count that each recording is printed once, a call once for each
-// noise, and that a recording whose print is not the call's is not
-// compared.
-var ownPrints, livePrints, sameCallChecks atomic.Int64
-
-// under reports whether p was printed under userKey and m's noise as m
-// holds it now: its learned noise's keys, its redacted values.
-func (p *ownPrint) under(m *models.Mock, userKey string) bool {
-	learned := httpNoiseAdapter{}.StoredNoise(m)
-	if p.userKey != userKey || !slices.Equal(p.noise, m.Noise) || len(p.learned) != len(learned) {
-		return false
-	}
-	for _, k := range p.learned {
-		if _, ok := learned[k]; !ok {
-			return false
-		}
-	}
-	return true
-}
-
-// printOf is the print of r, m's recorded body, under user, keploy.yml's
-// request-body noise (its keys userKey), and the noise the record learned
-// on m (printedNoise): printed once, and again where m's noise or user's
-// keys are not what it was printed under (ownPrint.under). A value the
-// obfuscator redacted in it (RecordedValueIsNoise) leaves its print
-// undecided.
-func (r *ownRead) printOf(m *models.Mock, user map[string][]string, userKey string) *ownPrint {
-	if p := r.print.Load(); p != nil && p.under(m, userKey) {
-		return p
-	}
-	ownPrints.Add(1)
-	learned := slices.Sorted(maps.Keys(httpNoiseAdapter{}.StoredNoise(m)))
-	p := &ownPrint{userKey: userKey, learned: learned, learnedKey: keysKey(learned), noise: slices.Clone(m.Noise)}
-	if rv, ok := r.decoded(); ok {
-		p.sum, p.decided = matcher.NewJSONPrinter(printedNoise(user, learned)).Print(rv, httpNoiseAdapter{}.RecordedValueIsNoise(m))
-	}
-	r.print.Store(p)
-	return p
-}
-
-// printedNoise is the noise a recording is printed under: user's entries
-// and those the record learned on it (their keys, learned), each read as a
-// path of the body as StripBodyPrefix reads it, whatever the proven switch.
-// It holds every entry SameCallDrift compares the recording under, so its
-// print leaves out at least what that comparison does not compare.
-func printedNoise(user map[string][]string, learned []string) map[string][]string {
-	out := make(map[string][]string, len(user)+len(learned))
-	for k := range user {
-		out[k] = nil
-	}
-	for _, k := range learned {
-		out[strings.TrimPrefix(k, "body.")] = nil
-	}
-	return out
-}
-
-// noiseKey is noise's keys, sorted, as keysKey writes them.
-func noiseKey(noise map[string][]string) string {
-	return keysKey(slices.Sorted(maps.Keys(noise)))
-}
-
-// keysKey writes keys, each after its length, so two lists of other keys
-// are never written alike.
-func keysKey(keys []string) string {
-	var b strings.Builder
-	for _, k := range keys {
-		b.WriteString(strconv.Itoa(len(k)))
-		b.WriteByte(':')
-		b.WriteString(k)
-	}
-	return b.String()
-}
-
-// callPrints is a call's body's prints (matcher.JSONPrinter) under
-// keploy.yml's request-body noise (user, its keys userKey) and, for each
-// noise a recording it is compared with learned (ownPrint.learnedKey), that
-// noise too: each printed once per call.
-type callPrints struct {
-	live    *mocknoise.JSONBody
-	user    map[string][]string
-	userKey string
-	of      map[string]uint64
-}
-
-func newCallPrints(live *mocknoise.JSONBody, user map[string][]string) *callPrints {
-	return &callPrints{live: live, user: user, userKey: noiseKey(user), of: map[string]uint64{}}
-}
-
-// another reports whether r, m's recorded body as ownBodies keeps it, is
-// by its print another call's: both bodies are JSON, and their prints under
-// the same noise differ, so the two differ at a field SameCallDrift
-// compares. false says nothing: the prints are the same, a body is not
-// JSON, or r's print is undecided.
-func (c *callPrints) another(m *models.Mock, r *ownRead) bool {
-	lv, ok := c.live.Decoded()
-	if !ok {
-		return false
-	}
-	p := r.printOf(m, c.user, c.userKey)
-	if !p.decided {
-		return false
-	}
-	live, ok := c.of[p.learnedKey]
-	if !ok {
-		livePrints.Add(1)
-		live, _ = matcher.NewJSONPrinter(printedNoise(c.user, p.learned)).Print(lv, nil)
-		c.of[p.learnedKey] = live
-	}
-	return live != p.sum
-}
-
-// callBodyRead is a call's request body (raw) read for one match: made
-// (mocknoise.NewJSONBody, which reads it the first time a comparison
-// does) the first time a check asks for it (get), so a match that compares
-// it with no recording makes nothing, and every check of the match reads
-// the one made.
-type callBodyRead struct {
-	raw  []byte
-	body *mocknoise.JSONBody
-}
-
-// callBodiesMade counts the call bodies callBodyRead made, so a row can
-// count one for a match whatever number of checks read it.
-var callBodiesMade atomic.Int64
-
-func (c *callBodyRead) get() *mocknoise.JSONBody {
-	if c.body == nil {
-		callBodiesMade.Add(1)
-		c.body = mocknoise.NewJSONBody(c.raw)
-	}
-	return c.body
 }

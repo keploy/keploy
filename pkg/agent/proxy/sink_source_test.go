@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -58,49 +57,35 @@ func TestTheSinkNamesTheProcessOfEachCallUnderTheSwitchOnly(t *testing.T) {
 	}
 	self := uint32(os.Getpid())
 	want := selfSource(t)
-	for _, on := range []bool{true, false} {
-		if on {
-			t.Setenv(provenswitch.Env, "1")
-		} else {
-			t.Setenv(provenswitch.Env, "")
-		}
-		p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 8)}
-		p.BeginTestErrorCapture()
-		ctx := models.WithMockMismatchReporter(context.Background(), func(err error) { p.sendMockNotFoundErrorFrom(context.Background(), err, self, 0, nil) })
-		if !models.ReportMockMismatch(ctx, models.NewMockMismatchError(models.ErrNoMockMatched, &models.MockMismatchReport{Protocol: "MongoDB", ActualSummary: "insert on events"})) {
-			t.Fatal("the miss was not reported")
-		}
-		named := &models.Origin{Comm: "parser-named", Exe: "./parser-named"}
-		if !models.ReportMockMismatch(ctx, models.NewMockMismatchError(models.ErrNoMockMatched, &models.MockMismatchReport{Protocol: "HTTP", ActualSummary: "GET /x", Source: named})) {
-			t.Fatal("the named miss was not reported")
-		}
-		if on && !models.ReportAnswer(ctx, &models.MockMismatchReport{Protocol: "MongoDB", ActualSummary: "insert on events", Answer: models.AnswerByKind, WriteKind: "Mongo insert keploy.events"}) {
-			t.Fatal("the answer was not reported")
-		}
-		got, err := p.GetMockErrors(context.Background())
-		if err != nil && !errors.Is(err, models.ErrUnmatchedCallsUnread) {
-			t.Fatal(err)
-		}
-		calls := 2
-		if on {
-			calls = 3
-		}
-		if len(got) != calls {
-			t.Fatalf("switch=%v: %d calls %+v; want %d", on, len(got), got, calls)
-		}
-		for _, c := range got {
-			switch {
-			case c.ActualSummary == "GET /x":
-				if c.Source == nil || *c.Source != *named {
-					t.Errorf("switch=%v: the parser's name became %+v", on, c.Source)
-				}
-			case !on:
-				if c.Source != nil {
-					t.Errorf("without the switch a miss names the process %+v", c.Source)
-				}
-			case c.Source == nil || *c.Source != want:
-				t.Errorf("answer=%q: Source = %+v; want %+v", c.Answer, c.Source, want)
+	p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 8)}
+	p.BeginTestErrorCapture()
+	ctx := models.WithMockMismatchReporter(context.Background(), func(err error) { p.sendMockNotFoundErrorFrom(context.Background(), err, self, 0, nil) })
+	if !models.ReportMockMismatch(ctx, models.NewMockMismatchError(models.ErrNoMockMatched, &models.MockMismatchReport{Protocol: "MongoDB", ActualSummary: "insert on events"})) {
+		t.Fatal("the miss was not reported")
+	}
+	named := &models.Origin{Comm: "parser-named", Exe: "./parser-named"}
+	if !models.ReportMockMismatch(ctx, models.NewMockMismatchError(models.ErrNoMockMatched, &models.MockMismatchReport{Protocol: "HTTP", ActualSummary: "GET /x", Source: named})) {
+		t.Fatal("the named miss was not reported")
+	}
+	if true && !models.ReportAnswer(ctx, &models.MockMismatchReport{Protocol: "MongoDB", ActualSummary: "insert on events", Answer: models.AnswerByKind, WriteKind: "Mongo insert keploy.events"}) {
+		t.Fatal("the answer was not reported")
+	}
+	got, err := p.GetMockErrors(context.Background())
+	if err != nil && !errors.Is(err, models.ErrUnmatchedCallsUnread) {
+		t.Fatal(err)
+	}
+	calls := 3
+	if len(got) != calls {
+		t.Fatalf("switch=%v: %d calls %+v; want %d", true, len(got), got, calls)
+	}
+	for _, c := range got {
+		switch {
+		case c.ActualSummary == "GET /x":
+			if c.Source == nil || *c.Source != *named {
+				t.Errorf("the parser's name became %+v", c.Source)
 			}
+		case c.Source == nil || *c.Source != want:
+			t.Errorf("answer=%q: Source = %+v; want %+v", c.Answer, c.Source, want)
 		}
 	}
 }

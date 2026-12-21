@@ -348,7 +348,7 @@ const (
 	stepAgentReady   = "agent-ready"
 )
 
-// stepExactStage is a set's staging under exact serving (KEPLOY_PROVEN,
+// stepExactStage is a set's staging under exact serving (
 // models.ExactServing.Stage): it stages the set's mocks once, and each test
 // case's filter after it only says what is served. It is a kind of its own,
 // so the latest of those filters does not replace it, and a restarted agent

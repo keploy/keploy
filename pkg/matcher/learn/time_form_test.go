@@ -1030,3 +1030,66 @@ func TestTheTimeDefaultSettlesProvenNoClockReadAndKeepsGuards(t *testing.T) {
 	inAfter.Drifts.clientTests = false
 	tStrictThenDefault(t, "server-test value after its call, offsets not shared", inAfter, RefusalNoClockRead, false, "")
 }
+
+// TestDecide_ServerTestTypedInstantSinceTestBeginLearnedWithoutTimeForm
+// verifies that a decoder-typed Instant (e.g. a MongoDB BSON $date such as
+// _created_at / _updated_at) read by a server handler after TestFrom and
+// before an earlier call of the same test is learned as a plain clock read
+// even when TimeForm is false (keploy record / keploy test server tests),
+// matching ClassifyFollowing's fromTestBegin rule and CheckClockRead's replay
+// span check.
+func TestDecide_ServerTestTypedInstantSinceTestBeginLearnedWithoutTimeForm(t *testing.T) {
+	rBase := time.Date(2026, 12, 21, 19, 25, 46, 700_000_000, time.UTC)
+	fBase := rBase.Add(95 * time.Second)
+	for _, tc := range []struct {
+		name string
+		w    *Window
+		rec  time.Time
+		live time.Time
+	}{
+		{
+			name: "different gaps before call window",
+			w: (&Window{
+				Rec: Span{From: rBase.Add(40 * time.Millisecond), To: rBase.Add(50 * time.Millisecond), TestFrom: rBase},
+				F:   Span{From: fBase.Add(15 * time.Millisecond), To: fBase.Add(25 * time.Millisecond), TestFrom: fBase},
+			}).ComparesOffsets(),
+			rec:  rBase.Add(10 * time.Millisecond),
+			live: fBase.Add(5 * time.Millisecond),
+		},
+		{
+			name: "overlapping sub-second gap before call window (cutWhy non-empty)",
+			w: (&Window{
+				Rec: Span{From: rBase.Add(20 * time.Millisecond), To: rBase.Add(22 * time.Millisecond), TestFrom: rBase},
+				F:   Span{From: fBase.Add(20 * time.Millisecond), To: fBase.Add(22 * time.Millisecond), TestFrom: fBase},
+			}).ComparesOffsets(),
+			rec:  rBase.Add(10 * time.Millisecond),
+			live: fBase.Add(11 * time.Millisecond),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := iCall(
+				"body.cmd.documents.0._created_at.$date.$numberLong",
+				Instant,
+				iMs(tc.rec),
+				iMs(tc.live),
+				tc.w.Rec.To,
+				tc.w.F.To,
+				tc.w,
+				nil,
+				nil,
+			)
+			in.Drifts.clientTests = false
+			in.TimeForm = false
+			got := Decide(in)
+			if len(got) != 1 {
+				t.Fatalf("got %d decisions, want 1", len(got))
+			}
+			if got[0].Outcome != OutcomeClock || got[0].Clock == nil {
+				t.Fatalf("got outcome=%v refusal=%+v, want OutcomeClock for server-test BSON Instant read since TestFrom", got[0].Outcome, got[0].Refusal)
+			}
+			if !got[0].Clock.Plain() {
+				t.Fatalf("got clock=%+v, want plain clock read", got[0].Clock)
+			}
+		})
+	}
+}

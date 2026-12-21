@@ -154,7 +154,7 @@ func (b *bodyBucket) of(sum uint64) []int {
 // (an entry excuses a member only the live body has, CoversAdded, or a value
 // its patterns cover), where the replay may declare a source of a recording
 // (a declared clock rule lets a field of its body change, clocksWith; the
-// strict pass runs under the proven switch, which reads them), and where the
+// strict pass runs which reads them), and where the
 // body holds a number keploy cannot read.
 func livePrint(db integrations.MockMemDb, n strictNoise, body []byte) (uint64, bool) {
 	if !n.body.Empty() || integrations.DeclaresSources(db) {

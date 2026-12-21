@@ -28,7 +28,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -75,12 +74,10 @@ type Hooks struct {
 	// unix is the AF_UNIX connect report (unixconn.go), under unixMu.
 	unixMu sync.Mutex
 	unix   *unixConn
-	// udp is the proven switch's UDP watch (udpwatch.go), under udpMu; nil
-	// with the switch off.
+	// Udp is Exact serving's UDP watch (udpwatch.go), under udpMu.
 	udpMu sync.Mutex
 	udp   *udpWatch
-	// ready is the proven switch's readiness watch (readywatch.go), under
-	// readyMu; nil with the switch off.
+	// Ready is Exact serving's readiness watch (readywatch.go), under readyMu.
 	readyMu sync.Mutex
 	ready   *readyWatch
 	// clientPIDNS is the pid namespace the registered client said it runs
@@ -470,34 +467,7 @@ func hookSpec() (*ebpf.CollectionSpec, error) {
 			prog.AttachType = p.aType
 		}
 	}
-	shrinkUnswitchedMaps(spec)
 	return spec, nil
-}
-
-// unswitchedMaps are the maps only the proven switch's UDP and readiness
-// watches use, which
-// the kernel allocates whole at load (an LRU hash, a ring buffer): with the
-// switch off nothing uses them, so they are loaded at their smallest, and
-// the watch costs nothing (udpwatch.go).
-var unswitchedMaps = []string{"udp_peer_first", "udp_member_addrs", "udp_reply_events", "ready_socks", "ready_mains", "ready_live", "ready_listen_events", "ready_seen", "ready_holders"}
-
-// shrinkUnswitchedMaps loads unswitchedMaps at their smallest when the
-// proven switch is off: one entry, or one page for a ring buffer.
-func shrinkUnswitchedMaps(spec *ebpf.CollectionSpec) {
-	if provenswitch.On() {
-		return
-	}
-	for _, name := range unswitchedMaps {
-		m, ok := spec.Maps[name]
-		if !ok {
-			continue
-		}
-		if m.Type == ebpf.RingBuf {
-			m.MaxEntries = uint32(os.Getpagesize())
-		} else {
-			m.MaxEntries = 1
-		}
-	}
 }
 
 func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.Agent) error {
@@ -812,20 +782,20 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	}
 
 	err = h.sendFinalAgentInfo(agentInfo, func(info *structs.AgentInfo) error {
-		// Under the proven switch, the application's non-DNS UDP is watched
+		// the application's non-DNS UDP is watched
 		// for replies, and QUIC refused (udpwatch.go).
 		udpFlags, err := h.startProvenUDP(cGroupPath)
 		if err != nil {
-			utils.LogError(h.logger, err, "failed to start the proven switch's UDP watch")
+			utils.LogError(h.logger, err, "failed to start the UDP watch")
 			return err
 		}
 		info.Flags &^= structs.FlagProvenUDP
 		info.Flags |= udpFlags
-		// Under the proven switch, the application's listens and the
+		// the application's listens and the
 		// progress of its start, for keploy test's readiness (readywatch.go).
 		readyFlags, err := h.startProvenReady(cGroupPath, opts.IsDocker, opts.Mode)
 		if err != nil {
-			utils.LogError(h.logger, err, "failed to start the proven switch's readiness watch")
+			utils.LogError(h.logger, err, "failed to start the readiness watch")
 			return err
 		}
 		info.Flags &^= structs.FlagProvenReady

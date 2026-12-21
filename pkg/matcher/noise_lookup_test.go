@@ -4,8 +4,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func TestNoiseLookup(t *testing.T) {
@@ -79,21 +77,14 @@ func TestNoiseLookupEntry(t *testing.T) {
 func TestLearnedEntryIsExactUnderTheSwitch(t *testing.T) {
 	idx := buildNoiseIndex(map[string][]string{"items[].id": {}}, nil)
 	idx.markTypeStrict(map[string]struct{}{"items[].id": {}})
-	for _, on := range []bool{false, true} {
-		if on {
-			t.Setenv(provenswitch.Env, "1")
-		} else {
-			t.Setenv(provenswitch.Env, "")
-		}
-		if _, noisy, _ := idx.matchKind("items[].id"); !noisy {
-			t.Fatalf("switch %v: the field itself is excused", on)
-		}
-		if _, noisy, _ := idx.matchKind("items[].id.sub"); !noisy {
-			t.Fatalf("switch %v: its subtree is excused", on)
-		}
-		if _, noisy, _ := idx.matchKind("items[].identifier"); noisy == on {
-			t.Fatalf("switch %v: a sibling whose name it prefixes is excused: %v", on, noisy)
-		}
+	if _, noisy, _ := idx.matchKind("items[].id"); !noisy {
+		t.Fatalf("switch %v: the field itself is excused", true)
+	}
+	if _, noisy, _ := idx.matchKind("items[].id.sub"); !noisy {
+		t.Fatalf("switch %v: its subtree is excused", true)
+	}
+	if _, noisy, _ := idx.matchKind("items[].identifier"); noisy == true {
+		t.Fatalf("switch %v: a sibling whose name it prefixes is excused: %v", true, noisy)
 	}
 }
 

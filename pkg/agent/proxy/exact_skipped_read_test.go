@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -27,7 +26,6 @@ import (
 // 1"), judging set it aside, and the read moved on to the next test in every
 // later run until no test was kept.
 func TestASkippedTestsReadAnswersOneCallMoreThanTheTestRecordedOnce(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	skipped := workerProbe("mock-skipped-x", time.Second, "/x", "skipped")
 	worker := workerProbe("mock-worker-x", 2*time.Second, "/x", "worker")
 	own := workerProbe("mock-own-x", 4*time.Second, "/x", "own")
@@ -76,7 +74,6 @@ func TestASkippedTestsReadAnswersOneCallMoreThanTheTestRecordedOnce(t *testing.T
 // made is no call of this one, so the count of /x never takes it, and a
 // worker: recording that answered the test is no skipped test's read.
 func TestAnExtraCallNamesOnlyTheSkippedReadsOfItsOwnCall(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	skippedX := workerProbe("mock-skipped-x", time.Second, "/x", "skipped-x")
 	skippedY := workerProbe("mock-skipped-y", 2*time.Second, "/y", "skipped-y")
 	workerZ := workerProbe("mock-worker-z", 2500*time.Millisecond, "/z", "worker-z")
@@ -124,7 +121,6 @@ func TestAnExtraCallNamesOnlyTheSkippedReadsOfItsOwnCall(t *testing.T) {
 // the worker scope does not hold it hides it still: the second PING misses
 // as an extra call, and the pool's recording answers between tests.
 func TestASkippedReadTheWorkerScopeDoesNotHoldStaysHidden(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
 	pool := ownRepeatExchange("mock-pool-ping", "PING", "POOL", now)
@@ -164,7 +160,6 @@ func TestASkippedReadTheWorkerScopeDoesNotHoldStaysHidden(t *testing.T) {
 // connection spent first), and a call of the test in flight as it ended,
 // settled once no test is open, counts in no window's account.
 func TestASkippedReadsAccountHoldsOnlyWhatTheOpenWindowSpent(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	skippedX := workerProbe("mock-skipped-x", time.Second, "/x", "skipped-x")
 	own := workerProbe("mock-own-x", 4*time.Second, "/x", "own")
 	mm := stagedManager(t, nil, []*models.Mock{skippedX, own})
@@ -201,7 +196,6 @@ func TestASkippedReadsAccountHoldsOnlyWhatTheOpenWindowSpent(t *testing.T) {
 // printed as the set's background call, while a test that held its own
 // recording of the read failed on the same call as an extra one.
 func TestACallPastASkippedTestsReadIsTheCallingTestsMissInEveryShape(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct {
 		name  string
 		own   bool
@@ -317,7 +311,6 @@ func skippedRepeatManager(t *testing.T, other, skipped []*models.Mock) *MockMana
 // skipped test's read, so the call past both names the skipped read once,
 // and the skipped read's bound is never spent by it.
 func TestARepeatedReadsOnceMoreAndASkippedReadEachAnswerTheirOwnCall(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	skipped := workerProbe("mock-skipped-x", time.Second, "/x", "skipped")
 	mm := skippedRepeatManager(t, nil, []*models.Mock{skipped})
 	for i, want := range []string{"own-x", "own-x", "skipped", "own-x"} {
@@ -345,7 +338,6 @@ func TestARepeatedReadsOnceMoreAndASkippedReadEachAnswerTheirOwnCall(t *testing.
 // its other call one more than it recorded: the skipped read's bound never
 // undoes the once-fewer excuse, and the excuse never takes the read's call.
 func TestARepeatedReadsOnceFewerHoldsBesideASkippedReadsCall(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ownY := workerProbe("mock-own-y", 4*time.Second+200*time.Millisecond, "/y", "own-y")
 	skippedY := workerProbe("mock-skipped-y", time.Second, "/y", "skipped-y")
 	mm := skippedRepeatManager(t, []*models.Mock{ownY}, []*models.Mock{skippedY})
@@ -371,7 +363,6 @@ func TestARepeatedReadsOnceFewerHoldsBesideASkippedReadsCall(t *testing.T) {
 // a test that made the call once passed with nothing said, was kept, and
 // failed the CI replay.
 func TestATestsOutcomeNamesTheSkippedReadsThatAnsweredItsCalls(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	skippedX := workerProbe("mock-skipped-x", time.Second, "/x", "skipped-x")
 	ownY := workerProbe("mock-own-y", 4*time.Second, "/y", "own-y")
 	ownZ := workerProbe("mock-own-z", 6*time.Second, "/z", "own-z")

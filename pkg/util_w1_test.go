@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -156,7 +155,6 @@ func TestAStreamHeldOpenPastItsRecordingEndsOnItsKeepalives(t *testing.T) {
 		{"NDJSON", ndjson, models.HTTPResp{StreamBody: frames("raw", `{"id":1}`, `{"id":2}`)}, "{\"id\":1}\n{\"id\":2}\n", "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			got := readHeldOpen(t, tc.expected, tc.cfg, tc.body, tc.keepalive, 50)
 			if !errors.Is(got.err, ErrStreamHeldOpen) {
 				t.Fatalf("a stream held open past its recording gave %v (ok %v, %+v), want ErrStreamHeldOpen", got.err, got.ok, got.info)
@@ -173,13 +171,6 @@ func TestAStreamHeldOpenPastItsRecordingEndsOnItsKeepalives(t *testing.T) {
 			if !ok || err != nil {
 				t.Fatalf("a stream that ended with its recording gave %v, %v (%+v)", ok, err, info)
 			}
-
-			// Without the switch the comparison stops at the last recorded
-			// frame and reads no keepalive, as before.
-			t.Setenv(provenswitch.Env, "")
-			if got := readHeldOpen(t, tc.expected, tc.cfg, tc.body, tc.keepalive, 50); !got.ok || got.err != nil || got.read != 0 {
-				t.Fatalf("without the switch: %+v, want a match that read no keepalive", got)
-			}
 		})
 	}
 
@@ -188,7 +179,6 @@ func TestAStreamHeldOpenPastItsRecordingEndsOnItsKeepalives(t *testing.T) {
 	// no verdict, the lines that came having matched. One keepalive between
 	// two lines is none.
 	t.Run("NDJSON short of its recording", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		expected := models.HTTPResp{StreamBody: frames("raw", `{"id":1}`, `{"id":2}`)}
 		got := readHeldOpen(t, expected, ndjson, "{\"id\":1}\n", "\n", 50)
 		if !errors.Is(got.err, ErrStreamStalled) || !errors.Is(got.err, ErrStreamHeldOpen) || !got.ok {
@@ -204,7 +194,6 @@ func TestAStreamHeldOpenPastItsRecordingEndsOnItsKeepalives(t *testing.T) {
 	})
 
 	t.Run("binary", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		got := readHeldOpen(t, models.HTTPResp{StreamBody: frames("raw", "abcd")}, HTTPStreamConfig{Mode: HTTPStreamModeBinary}, "abcd", "ef", 50)
 		if got.ok || got.err != nil || got.info == nil {
 			t.Fatalf("bytes beyond a recorded binary stream gave %+v, want a size mismatch", got)

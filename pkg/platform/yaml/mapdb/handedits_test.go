@@ -12,26 +12,12 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 	yamlLib "gopkg.in/yaml.v3"
 )
-
-// eachSwitch runs row with the proven switch off and on: a rewrite keeps a
-// person's hand edits, and says what it could not keep, whatever the
-// switch.
-func eachSwitch(t *testing.T, row func(t *testing.T)) {
-	t.Helper()
-	for _, sw := range []string{"0", "1"} {
-		t.Run("switch="+sw, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, sw)
-			row(t)
-		})
-	}
-}
 
 // textDroppedComments is how many of the comment lines old holds written
 // does not, each file parsed from its bytes: what keploy's count of the
@@ -83,17 +69,15 @@ func TestAFileKeployWroteHoldsNoHandEdit(t *testing.T) {
 		takeFileHead(&doc, docRoot(&doc), []byte(file))
 		return holdsEdits(&doc, docRoot(&doc))
 	}
-	eachSwitch(t, func(t *testing.T) {
-		for name, write := range fileWriters() {
-			for _, fixture := range []string{keploysOwn, writerFixtures["plain"], writerFixtures["nohead"]} {
-				dir := writeSet(t, fixture)
-				must(t, write(NewWithFormat(zap.NewNop(), dir, "mappings", yaml.FormatYAML)))
-				if got := readSet(t, dir); holds(got) {
-					t.Fatalf("%s wrote a file holding a hand edit:\n%s", name, got)
-				}
+	for name, write := range fileWriters() {
+		for _, fixture := range []string{keploysOwn, writerFixtures["plain"], writerFixtures["nohead"]} {
+			dir := writeSet(t, fixture)
+			must(t, write(NewWithFormat(zap.NewNop(), dir, "mappings", yaml.FormatYAML)))
+			if got := readSet(t, dir); holds(got) {
+				t.Fatalf("%s wrote a file holding a hand edit:\n%s", name, got)
 			}
 		}
-	})
+	}
 	if holds(keploysOwn) || holds("# a person's note\n\n"+keploysOwn) || holds(strings.Replace(keploysOwn, "test_set_id: s\n", "test_set_id: &id s\n", 1)) {
 		t.Fatalf("keploy's own file, one whose head holds a note, or one with an anchor no alias names holds a hand edit")
 	}
@@ -164,18 +148,16 @@ func TestARewriteOfAnUneditedFileParsesNothingMore(t *testing.T) {
 // written again: a value yaml.v3 does not write back byte for byte (a lone
 // newline) is written as a file no person edited holds it.
 func TestARewriteThatKeepsNoEditWritesKeploysEncoding(t *testing.T) {
-	eachSwitch(t, func(t *testing.T) {
-		mapping := &models.Mapping{Version: "api.keploy.io/v1beta1", Kind: "TestMocksMapping", TestSetID: "s",
-			TestCases: []models.MappedTestCase{{ID: "o::TestA", Given: []models.GivenValue{{Name: "given:a", Value: "\n"}}}}}
-		old := []byte("version: api.keploy.io/v1beta1\nkind: TestMocksMapping\ntest_set_id: s\ntests:\n    # gone\n    - id: o::TestB\n")
-		got, unkept, err := EncodeOver(mapping, old, nil)
-		must(t, err)
-		data, err := yaml.MarshalGeneric(yaml.FormatYAML, mapping)
-		must(t, err)
-		if want := utils.GetVersionAsComment() + string(data); string(got) != want || unkept.Comments != 1 {
-			t.Fatalf("a rewrite that kept no edit wrote (%d comment line(s) dropped, want 1):\n%s\nwant keploy's encoding:\n%s", unkept.Comments, got, want)
-		}
-	})
+	mapping := &models.Mapping{Version: "api.keploy.io/v1beta1", Kind: "TestMocksMapping", TestSetID: "s",
+		TestCases: []models.MappedTestCase{{ID: "o::TestA", Given: []models.GivenValue{{Name: "given:a", Value: "\n"}}}}}
+	old := []byte("version: api.keploy.io/v1beta1\nkind: TestMocksMapping\ntest_set_id: s\ntests:\n    # gone\n    - id: o::TestB\n")
+	got, unkept, err := EncodeOver(mapping, old, nil)
+	must(t, err)
+	data, err := yaml.MarshalGeneric(yaml.FormatYAML, mapping)
+	must(t, err)
+	if want := utils.GetVersionAsComment() + string(data); string(got) != want || unkept.Comments != 1 {
+		t.Fatalf("a rewrite that kept no edit wrote (%d comment line(s) dropped, want 1):\n%s\nwant keploy's encoding:\n%s", unkept.Comments, got, want)
+	}
 }
 
 // keploy counts the comment lines a rewrite dropped from the nodes it
@@ -197,22 +179,20 @@ func TestTheDroppedCommentCountIsWhatTheFileLost(t *testing.T) {
 	// key (no blank line after it): whichever comment a writer drops, the
 	// head's twin is kept and the dropped one is counted.
 	commented = "# the login test\n# the second call\n# the api\n# the poll\n# shared by both\n# one left\n# the token\n# the end\n" + commented
-	eachSwitch(t, func(t *testing.T) {
-		total := 0
-		for name, write := range fileWriters() {
-			dir := writeSet(t, commented)
-			core, logs := observer.New(zapcore.WarnLevel)
-			must(t, write(NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatYAML)))
-			want := textDroppedComments([]byte(commented), []byte(readSet(t, dir)))
-			if got := droppedSaid(t, logs); got != want {
-				t.Errorf("%s: keploy said it dropped %d comment line(s), the file lost %d:\n%s", name, got, want, readSet(t, dir))
-			}
-			total += want
+	total := 0
+	for name, write := range fileWriters() {
+		dir := writeSet(t, commented)
+		core, logs := observer.New(zapcore.WarnLevel)
+		must(t, write(NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatYAML)))
+		want := textDroppedComments([]byte(commented), []byte(readSet(t, dir)))
+		if got := droppedSaid(t, logs); got != want {
+			t.Errorf("%s: keploy said it dropped %d comment line(s), the file lost %d:\n%s", name, got, want, readSet(t, dir))
 		}
-		if total == 0 {
-			t.Fatalf("no writer dropped a comment: the row checks no count")
-		}
-	})
+		total += want
+	}
+	if total == 0 {
+		t.Fatalf("no writer dropped a comment: the row checks no count")
+	}
 }
 
 // A field a person adds to a value a test gave (an item of its given:) is
@@ -220,22 +200,20 @@ func TestTheDroppedCommentCountIsWhatTheFileLost(t *testing.T) {
 // switch; a rewrite that no longer has the value names the field.
 func TestAGivenValueKeepsItsHandField(t *testing.T) {
 	file := "version: api.keploy.io/v1beta1\nkind: TestMocksMapping\ntest_set_id: s\ntests:\n    - id: o::TestA\n      mock_entries:\n        - name: mock-0\n      given:\n        - name: given:a\n          value: \"7\"\n          # picked by hand\n          note: chosen by the payments team\n        - name: given:a\n          value: \"8\"\n          note: the second one\n"
-	eachSwitch(t, func(t *testing.T) {
-		for name, write := range fileWriters() {
-			dir := writeSet(t, file)
-			core, logs := observer.New(zapcore.WarnLevel)
-			must(t, write(NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatYAML)))
-			got := readSet(t, dir)
-			for _, want := range []string{"value: \"7\"\n          # picked by hand\n          note: chosen by the payments team\n", "value: \"8\"\n          note: the second one\n"} {
-				if !strings.Contains(got, want) {
-					t.Errorf("%s lost %q:\n%s", name, want, got)
-				}
-			}
-			if len(logs.All()) != 0 {
-				t.Errorf("%s kept everything, yet said %v", name, logs.All())
+	for name, write := range fileWriters() {
+		dir := writeSet(t, file)
+		core, logs := observer.New(zapcore.WarnLevel)
+		must(t, write(NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatYAML)))
+		got := readSet(t, dir)
+		for _, want := range []string{"value: \"7\"\n          # picked by hand\n          note: chosen by the payments team\n", "value: \"8\"\n          note: the second one\n"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s lost %q:\n%s", name, want, got)
 			}
 		}
-	})
+		if len(logs.All()) != 0 {
+			t.Errorf("%s kept everything, yet said %v", name, logs.All())
+		}
+	}
 	m := &models.Mapping{Version: "api.keploy.io/v1beta1", Kind: models.MappingKind, TestSetID: "s", TestCases: []models.MappedTestCase{{ID: "o::TestA", Mocks: []models.MockEntry{{Name: "mock-0"}}, Given: []models.GivenValue{{Name: "given:a", Value: "7"}}}}}
 	_, unkept, err := EncodeOver(m, []byte(file), nil)
 	must(t, err)
@@ -252,32 +230,30 @@ func TestAJSONRewriteNamesTheHandFieldsItDrops(t *testing.T) {
  "tests": [{"id": "o::TestA", "owner": "ana", "mock_entries": [{"name": "mock-0", "why": "login"}], "given": [{"name": "given:a", "value": "7", "note": "chosen"}]},
   {"id": "o::TestOld", "mocks": [{"name": "mock-9", "kind": "Http"}]}],
  "boots": [{"dir": "o", "key": "p#1@o::TestA", "program": "p", "mocks": [], "note": "api"}]}`
-	eachSwitch(t, func(t *testing.T) {
-		dir := t.TempDir()
-		must(t, os.MkdirAll(filepath.Join(dir, "s"), 0o755))
-		must(t, os.WriteFile(filepath.Join(dir, "s", "mappings.json"), []byte(file), 0o644))
-		core, logs := observer.New(zapcore.WarnLevel)
-		db := NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatJSON)
-		must(t, db.UpsertBatch(context.Background(), "s", map[string][]models.MockEntry{"o::TestB": {{Name: "mock-1"}}}))
-		var said []string
-		for _, e := range logs.FilterMessageSnippet("a JSON mappings file").All() {
-			for _, f := range e.Context {
-				if f.Key == "fields" {
-					said = append(said, fmt.Sprint(f.Interface))
-				}
+	dir := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(dir, "s"), 0o755))
+	must(t, os.WriteFile(filepath.Join(dir, "s", "mappings.json"), []byte(file), 0o644))
+	core, logs := observer.New(zapcore.WarnLevel)
+	db := NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatJSON)
+	must(t, db.UpsertBatch(context.Background(), "s", map[string][]models.MockEntry{"o::TestB": {{Name: "mock-1"}}}))
+	var said []string
+	for _, e := range logs.FilterMessageSnippet("a JSON mappings file").All() {
+		for _, f := range e.Context {
+			if f.Key == "fields" {
+				said = append(said, fmt.Sprint(f.Interface))
 			}
 		}
-		want := "[[boots[o p#1@o::TestA].note team tests[o::TestA].given[given:a].note tests[o::TestA].mock_entries[mock-0].why tests[o::TestA].owner]]"
-		if fmt.Sprint(said) != want {
-			t.Fatalf("keploy named %v, want %s; logs %v", said, want, logs.All())
-		}
-		core, logs = observer.New(zapcore.WarnLevel)
-		db = NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatJSON)
-		must(t, db.UpsertBatch(context.Background(), "s", map[string][]models.MockEntry{"o::TestC": {{Name: "mock-2"}}}))
-		if len(logs.All()) != 0 {
-			t.Fatalf("keploy's own JSON file holds no hand field, yet it said %v", logs.All())
-		}
-	})
+	}
+	want := "[[boots[o p#1@o::TestA].note team tests[o::TestA].given[given:a].note tests[o::TestA].mock_entries[mock-0].why tests[o::TestA].owner]]"
+	if fmt.Sprint(said) != want {
+		t.Fatalf("keploy named %v, want %s; logs %v", said, want, logs.All())
+	}
+	core, logs = observer.New(zapcore.WarnLevel)
+	db = NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatJSON)
+	must(t, db.UpsertBatch(context.Background(), "s", map[string][]models.MockEntry{"o::TestC": {{Name: "mock-2"}}}))
+	if len(logs.All()) != 0 {
+		t.Fatalf("keploy's own JSON file holds no hand field, yet it said %v", logs.All())
+	}
 }
 
 // A writer outside this package (enterprise's judged mark) rewrites the
@@ -292,38 +268,36 @@ func TestEncodeOverFWritesAndSaysAsKeploysWriters(t *testing.T) {
 		"    - id: o::TestA\n", "    # the login test\n    - id: o::TestA\n      owner_team: payments\n",
 		"    - id: o::TestB\n", "    # gone\n    - id: o::TestB\n",
 	).Replace(keploysOwn)
-	eachSwitch(t, func(t *testing.T) {
-		var mapping models.Mapping
-		must(t, yamlLib.Unmarshal([]byte(edited), &mapping))
-		mapping.TestCases = mapping.TestCases[:1]
-		got, err := EncodeOverF(zap.NewNop(), &mapping, yaml.FormatYAML, []byte(edited), "s")
-		must(t, err)
-		if !strings.HasPrefix(string(got), "version: ") {
-			t.Fatalf("EncodeOverF kept a head of keploy's line alone:\n%s", got)
-		}
-		core, logs := observer.New(zapcore.WarnLevel)
-		got, err = EncodeOverF(zap.New(core), &mapping, yaml.FormatYAML, []byte("# a person's note\n"+edited), "s")
-		must(t, err)
-		if !strings.HasPrefix(string(got), "# a person's note\n"+utils.GetVersionAsComment()+"version: ") || !strings.Contains(string(got), "    # the login test\n    - id: o::TestA\n      owner_team: payments\n") || strings.Contains(string(got), "- id: o::TestB") {
-			t.Fatalf("EncodeOverF did not keep the hand edits of the test it keeps:\n%s", got)
-		}
-		if n := droppedSaid(t, logs); n != 1 {
-			t.Fatalf("EncodeOverF said it dropped %d comment line(s), want 1 (# gone): %v", n, logs.All())
-		}
-		core, logs = observer.New(zapcore.WarnLevel)
-		_, err = EncodeOverF(zap.New(core), &mapping, yaml.FormatJSON, []byte(`{"version": "api.keploy.io/v1beta1", "testSetId": "s", "team": "payments"}`), "s")
-		must(t, err)
-		said := logs.FilterMessageSnippet("a JSON mappings file").All()
-		if len(said) != 1 || fmt.Sprint(said[0].ContextMap()["fields"]) != "[team]" {
-			t.Fatalf("EncodeOverF did not name the JSON field it dropped: %v", logs.All())
-		}
-		core, logs = observer.New(zapcore.WarnLevel)
-		_, err = EncodeOverF(zap.New(core), &mapping, yaml.FormatYAML, []byte(keploysOwn), "s")
-		must(t, err)
-		if len(logs.All()) != 0 {
-			t.Fatalf("a file no person edited, yet EncodeOverF said %v", logs.All())
-		}
-	})
+	var mapping models.Mapping
+	must(t, yamlLib.Unmarshal([]byte(edited), &mapping))
+	mapping.TestCases = mapping.TestCases[:1]
+	got, err := EncodeOverF(zap.NewNop(), &mapping, yaml.FormatYAML, []byte(edited), "s")
+	must(t, err)
+	if !strings.HasPrefix(string(got), "version: ") {
+		t.Fatalf("EncodeOverF kept a head of keploy's line alone:\n%s", got)
+	}
+	core, logs := observer.New(zapcore.WarnLevel)
+	got, err = EncodeOverF(zap.New(core), &mapping, yaml.FormatYAML, []byte("# a person's note\n"+edited), "s")
+	must(t, err)
+	if !strings.HasPrefix(string(got), "# a person's note\n"+utils.GetVersionAsComment()+"version: ") || !strings.Contains(string(got), "    # the login test\n    - id: o::TestA\n      owner_team: payments\n") || strings.Contains(string(got), "- id: o::TestB") {
+		t.Fatalf("EncodeOverF did not keep the hand edits of the test it keeps:\n%s", got)
+	}
+	if n := droppedSaid(t, logs); n != 1 {
+		t.Fatalf("EncodeOverF said it dropped %d comment line(s), want 1 (# gone): %v", n, logs.All())
+	}
+	core, logs = observer.New(zapcore.WarnLevel)
+	_, err = EncodeOverF(zap.New(core), &mapping, yaml.FormatJSON, []byte(`{"version": "api.keploy.io/v1beta1", "testSetId": "s", "team": "payments"}`), "s")
+	must(t, err)
+	said := logs.FilterMessageSnippet("a JSON mappings file").All()
+	if len(said) != 1 || fmt.Sprint(said[0].ContextMap()["fields"]) != "[team]" {
+		t.Fatalf("EncodeOverF did not name the JSON field it dropped: %v", logs.All())
+	}
+	core, logs = observer.New(zapcore.WarnLevel)
+	_, err = EncodeOverF(zap.New(core), &mapping, yaml.FormatYAML, []byte(keploysOwn), "s")
+	must(t, err)
+	if len(logs.All()) != 0 {
+		t.Fatalf("a file no person edited, yet EncodeOverF said %v", logs.All())
+	}
 }
 
 // A comment on an item of a plain list keploy writes (recordedWith, a test's
@@ -333,38 +307,36 @@ func TestEncodeOverFWritesAndSaysAsKeploysWriters(t *testing.T) {
 // so. Mutation: keep no item's comment; match items by place, not value.
 func TestAPlainListItemKeepsItsComment(t *testing.T) {
 	file := "version: api.keploy.io/v1beta1\nkind: TestMocksMapping\ntest_set_id: s\ntests:\n    - id: o::TestA\n      mock_entries:\n        - name: mock-0\n      cases:\n        - case-1 # the slow one\n        - case-2\nrecordedWith:\n    # routed by the agent\n    - s12-routing\n    - other # kept by hand\n"
-	eachSwitch(t, func(t *testing.T) {
-		for name, write := range fileWriters() {
-			dir := writeSet(t, file)
-			core, logs := observer.New(zapcore.WarnLevel)
-			must(t, write(NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatYAML)))
-			got := readSet(t, dir)
-			for _, want := range []string{"- case-1 # the slow one\n", "    # routed by the agent\n    - s12-routing\n", "- other # kept by hand\n"} {
-				if !strings.Contains(got, want) {
-					t.Errorf("%s lost %q:\n%s", name, want, got)
-				}
-			}
-			if len(logs.All()) != 0 {
-				t.Errorf("%s kept everything, yet said %v", name, logs.All())
+	for name, write := range fileWriters() {
+		dir := writeSet(t, file)
+		core, logs := observer.New(zapcore.WarnLevel)
+		must(t, write(NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatYAML)))
+		got := readSet(t, dir)
+		for _, want := range []string{"- case-1 # the slow one\n", "    # routed by the agent\n    - s12-routing\n", "- other # kept by hand\n"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s lost %q:\n%s", name, want, got)
 			}
 		}
-		m := &models.Mapping{Version: "api.keploy.io/v1beta1", Kind: models.MappingKind, TestSetID: "s", RecordedWith: []string{"other", "s12-routing", "other"}}
-		old := "version: api.keploy.io/v1beta1\nkind: TestMocksMapping\ntest_set_id: s\nrecordedWith:\n    - s12-routing # routed by the agent\n    - other # the first\n    - other # the second\n"
-		got, unkept, err := EncodeOver(m, []byte(old), nil)
-		must(t, err)
-		if want := "    - other # the first\n    - s12-routing # routed by the agent\n    - other # the second\n"; !strings.Contains(string(got), want) {
-			t.Errorf("the items' comments did not follow their values, want %q in:\n%s", want, got)
+		if len(logs.All()) != 0 {
+			t.Errorf("%s kept everything, yet said %v", name, logs.All())
 		}
-		if unkept.Comments != 0 {
-			t.Errorf("Comments = %d with every item kept, want 0", unkept.Comments)
-		}
-		m.RecordedWith = []string{"other"}
-		got, unkept, err = EncodeOver(m, []byte(old), nil)
-		must(t, err)
-		if unkept.Comments != 2 || !strings.Contains(string(got), "- other # the first\n") {
-			t.Errorf("Comments = %d after two commented items went, want 2; file:\n%s", unkept.Comments, got)
-		}
-	})
+	}
+	m := &models.Mapping{Version: "api.keploy.io/v1beta1", Kind: models.MappingKind, TestSetID: "s", RecordedWith: []string{"other", "s12-routing", "other"}}
+	old := "version: api.keploy.io/v1beta1\nkind: TestMocksMapping\ntest_set_id: s\nrecordedWith:\n    - s12-routing # routed by the agent\n    - other # the first\n    - other # the second\n"
+	got, unkept, err := EncodeOver(m, []byte(old), nil)
+	must(t, err)
+	if want := "    - other # the first\n    - s12-routing # routed by the agent\n    - other # the second\n"; !strings.Contains(string(got), want) {
+		t.Errorf("the items' comments did not follow their values, want %q in:\n%s", want, got)
+	}
+	if unkept.Comments != 0 {
+		t.Errorf("Comments = %d with every item kept, want 0", unkept.Comments)
+	}
+	m.RecordedWith = []string{"other"}
+	got, unkept, err = EncodeOver(m, []byte(old), nil)
+	must(t, err)
+	if unkept.Comments != 2 || !strings.Contains(string(got), "- other # the first\n") {
+		t.Errorf("Comments = %d after two commented items went, want 2; file:\n%s", unkept.Comments, got)
+	}
 }
 
 // caseMapsFile holds a comment at every level of a test's case_mocks and
@@ -407,29 +379,27 @@ tests:
 // says nothing. Mutation: keep no comment under a plain map; no comment on
 // its keys; none on the lists under it.
 func TestCaseMapsKeepTheirComments(t *testing.T) {
-	eachSwitch(t, func(t *testing.T) {
-		for name, write := range fileWriters() {
-			dir := writeSet(t, caseMapsFile)
-			core, logs := observer.New(zapcore.WarnLevel)
-			must(t, write(NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatYAML)))
-			got := readSet(t, dir)
-			for _, want := range []string{
-				"        - case-1 # the case list's own\n",
-				"      # the map of cases\n      case_mocks: # after the key\n",
-				"        # the slow case\n        case-1: # after the case\n            # before the mock\n            - mock-0 # the login call\n            - mock-1 # the first read\n            - mock-1 # the second read\n            # after the mocks\n",
-				"        # the fast case\n        case-2:\n            - mock-1\n",
-				"      case_steps: # after the steps key\n",
-				"        # first step\n        case-1: step-a # after the step\n",
-			} {
-				if !strings.Contains(got, want) {
-					t.Errorf("%s lost %q:\n%s", name, want, got)
-				}
-			}
-			if n := textDroppedComments([]byte(caseMapsFile), []byte(got)); n != 0 || len(logs.All()) != 0 {
-				t.Errorf("%s dropped %d comment line(s) and said %v:\n%s", name, n, logs.All(), got)
+	for name, write := range fileWriters() {
+		dir := writeSet(t, caseMapsFile)
+		core, logs := observer.New(zapcore.WarnLevel)
+		must(t, write(NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatYAML)))
+		got := readSet(t, dir)
+		for _, want := range []string{
+			"        - case-1 # the case list's own\n",
+			"      # the map of cases\n      case_mocks: # after the key\n",
+			"        # the slow case\n        case-1: # after the case\n            # before the mock\n            - mock-0 # the login call\n            - mock-1 # the first read\n            - mock-1 # the second read\n            # after the mocks\n",
+			"        # the fast case\n        case-2:\n            - mock-1\n",
+			"      case_steps: # after the steps key\n",
+			"        # first step\n        case-1: step-a # after the step\n",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s lost %q:\n%s", name, want, got)
 			}
 		}
-	})
+		if n := textDroppedComments([]byte(caseMapsFile), []byte(got)); n != 0 || len(logs.All()) != 0 {
+			t.Errorf("%s dropped %d comment line(s) and said %v:\n%s", name, n, logs.All(), got)
+		}
+	}
 }
 
 // A case the rewrite no longer holds takes its comments with it, and the
@@ -439,64 +409,62 @@ func TestCaseMapsKeepTheirComments(t *testing.T) {
 // entry with no name, as a note on a mock entry does. Mutation: match a
 // case's mocks by their old names; count a mock renames lacks; look one up.
 func TestACaseMapCommentStaysOnItsOwnCaseAndMock(t *testing.T) {
-	eachSwitch(t, func(t *testing.T) {
-		decode := func() *models.Mapping {
-			var m models.Mapping
-			must(t, yamlLib.Unmarshal([]byte(caseMapsFile), &m))
-			return &m
-		}
-		m := decode()
-		delete(m.TestCases[0].CaseMocks, "case-1")
-		delete(m.TestCases[0].CaseSteps, "case-1")
-		got, unkept, err := EncodeOver(m, []byte(caseMapsFile), nil)
-		must(t, err)
-		if n := textDroppedComments([]byte(caseMapsFile), got); unkept.Comments != n || n != 9 {
-			t.Errorf("Comments = %d, %d gone, want the 9 of the gone case:\n%s", unkept.Comments, n, got)
-		}
-		if !strings.Contains(string(got), "        # the fast case\n        case-2:\n") {
-			t.Errorf("the case that stayed lost its comment:\n%s", got)
-		}
+	decode := func() *models.Mapping {
+		var m models.Mapping
+		must(t, yamlLib.Unmarshal([]byte(caseMapsFile), &m))
+		return &m
+	}
+	m := decode()
+	delete(m.TestCases[0].CaseMocks, "case-1")
+	delete(m.TestCases[0].CaseSteps, "case-1")
+	got, unkept, err := EncodeOver(m, []byte(caseMapsFile), nil)
+	must(t, err)
+	if n := textDroppedComments([]byte(caseMapsFile), got); unkept.Comments != n || n != 9 {
+		t.Errorf("Comments = %d, %d gone, want the 9 of the gone case:\n%s", unkept.Comments, n, got)
+	}
+	if !strings.Contains(string(got), "        # the fast case\n        case-2:\n") {
+		t.Errorf("the case that stayed lost its comment:\n%s", got)
+	}
 
-		m = decode()
-		delete(m.TestCases[0].CaseMocks, "case-2")
-		got, unkept, err = EncodeOver(m, []byte(caseMapsFile), nil)
-		must(t, err)
-		if want := "        # the slow case\n        case-1: # after the case\n"; !strings.Contains(string(got), want) || unkept.Comments != 1 {
-			t.Errorf("Comments = %d, want the 1 of the first case, gone; the case after it lost %q:\n%s", unkept.Comments, want, got)
-		}
+	m = decode()
+	delete(m.TestCases[0].CaseMocks, "case-2")
+	got, unkept, err = EncodeOver(m, []byte(caseMapsFile), nil)
+	must(t, err)
+	if want := "        # the slow case\n        case-1: # after the case\n"; !strings.Contains(string(got), want) || unkept.Comments != 1 {
+		t.Errorf("Comments = %d, want the 1 of the first case, gone; the case after it lost %q:\n%s", unkept.Comments, want, got)
+	}
 
-		m = decode()
-		m.TestCases[0].CaseMocks["case-1"] = []string{"mock-0", "mock-3", "mock-3"}
-		m.TestCases[0].CaseMocks["case-2"] = []string{"mock-3"}
-		got, unkept, err = EncodeOver(m, []byte(caseMapsFile), map[string]string{"mock-0": "mock-0", "mock-1": "mock-3"})
-		must(t, err)
-		if want := "            - mock-0 # the login call\n            - mock-3 # the first read\n            - mock-3 # the second read\n"; !strings.Contains(string(got), want) || unkept.Comments != 0 {
-			t.Errorf("Comments = %d; the comments did not follow the renamed mock, want %q in:\n%s", unkept.Comments, want, got)
-		}
-		if want := "        - case-1 # the case list's own\n"; !strings.Contains(string(got), want) {
-			t.Errorf("renames name mocks, and a case is none: want %q in:\n%s", want, got)
-		}
+	m = decode()
+	m.TestCases[0].CaseMocks["case-1"] = []string{"mock-0", "mock-3", "mock-3"}
+	m.TestCases[0].CaseMocks["case-2"] = []string{"mock-3"}
+	got, unkept, err = EncodeOver(m, []byte(caseMapsFile), map[string]string{"mock-0": "mock-0", "mock-1": "mock-3"})
+	must(t, err)
+	if want := "            - mock-0 # the login call\n            - mock-3 # the first read\n            - mock-3 # the second read\n"; !strings.Contains(string(got), want) || unkept.Comments != 0 {
+		t.Errorf("Comments = %d; the comments did not follow the renamed mock, want %q in:\n%s", unkept.Comments, want, got)
+	}
+	if want := "        - case-1 # the case list's own\n"; !strings.Contains(string(got), want) {
+		t.Errorf("renames name mocks, and a case is none: want %q in:\n%s", want, got)
+	}
 
-		m = decode()
-		got, unkept, err = EncodeOver(m, []byte(caseMapsFile), map[string]string{"mock-0": "mock-0"})
-		must(t, err)
-		if strings.Contains(string(got), "the first read") || strings.Contains(string(got), "the second read") {
-			t.Errorf("a comment moved to the call that holds mock-1 now:\n%s", got)
-		}
-		if !strings.Contains(string(got), "- mock-0 # the login call\n") || unkept.Comments != 3 {
-			t.Errorf("Comments = %d, want the 3 on the mock not carried:\n%s", unkept.Comments, got)
-		}
+	m = decode()
+	got, unkept, err = EncodeOver(m, []byte(caseMapsFile), map[string]string{"mock-0": "mock-0"})
+	must(t, err)
+	if strings.Contains(string(got), "the first read") || strings.Contains(string(got), "the second read") {
+		t.Errorf("a comment moved to the call that holds mock-1 now:\n%s", got)
+	}
+	if !strings.Contains(string(got), "- mock-0 # the login call\n") || unkept.Comments != 3 {
+		t.Errorf("Comments = %d, want the 3 on the mock not carried:\n%s", unkept.Comments, got)
+	}
 
-		// A mock not carried names no entry of the new file, not even one
-		// keploy writes with no name.
-		m = decode()
-		m.TestCases[0].CaseMocks["case-1"] = append(m.TestCases[0].CaseMocks["case-1"], "")
-		got, unkept, err = EncodeOver(m, []byte(caseMapsFile), map[string]string{"mock-0": "mock-0"})
-		must(t, err)
-		if strings.Contains(string(got), "the first read") || unkept.Comments != 3 {
-			t.Errorf("Comments = %d, want the 3 on the mock not carried, none on the entry with no name:\n%s", unkept.Comments, got)
-		}
-	})
+	// A mock not carried names no entry of the new file, not even one
+	// keploy writes with no name.
+	m = decode()
+	m.TestCases[0].CaseMocks["case-1"] = append(m.TestCases[0].CaseMocks["case-1"], "")
+	got, unkept, err = EncodeOver(m, []byte(caseMapsFile), map[string]string{"mock-0": "mock-0"})
+	must(t, err)
+	if strings.Contains(string(got), "the first read") || unkept.Comments != 3 {
+		t.Errorf("Comments = %d, want the 3 on the mock not carried, none on the entry with no name:\n%s", unkept.Comments, got)
+	}
 }
 
 // A value or a whole file a person wrote in another shape than keploy writes
@@ -506,22 +474,20 @@ func TestACaseMapCommentStaysOnItsOwnCaseAndMock(t *testing.T) {
 // leave its last item unread and the file taken for one with no edits.
 func TestACommentOnAValueOfAnotherShapeIsCounted(t *testing.T) {
 	const test = "version: api.keploy.io/v1beta1\nkind: TestMocksMapping\ntest_set_id: s\ntests:\n    - id: o::TestA\n"
-	eachSwitch(t, func(t *testing.T) {
-		m := &models.Mapping{Version: "api.keploy.io/v1beta1", Kind: models.MappingKind, TestSetID: "s", TestCases: []models.MappedTestCase{{
-			ID: "o::TestA", Cases: []string{"case-1", "case-2"}, CaseMocks: map[string][]string{"case-1": {"mock-0"}},
-		}}}
-		for name, old := range map[string]string{
-			"a map where keploy writes a list":  test + "      cases:\n        case-1: a # a note\n        case-2: b\n",
-			"a list where keploy writes a map":  test + "      case_mocks:\n        - case-1 # a note\n",
-			"a list where keploy writes a file": "- version\n- kind\n- test_set_id # a note\n",
-		} {
-			got, unkept, err := EncodeOver(m, []byte(old), nil)
-			must(t, err)
-			if strings.Contains(string(got), "a note") || unkept.Comments != 1 {
-				t.Errorf("%s: Comments = %d, want the note counted and not placed:\n%s", name, unkept.Comments, got)
-			}
+	m := &models.Mapping{Version: "api.keploy.io/v1beta1", Kind: models.MappingKind, TestSetID: "s", TestCases: []models.MappedTestCase{{
+		ID: "o::TestA", Cases: []string{"case-1", "case-2"}, CaseMocks: map[string][]string{"case-1": {"mock-0"}},
+	}}}
+	for name, old := range map[string]string{
+		"a map where keploy writes a list":  test + "      cases:\n        case-1: a # a note\n        case-2: b\n",
+		"a list where keploy writes a map":  test + "      case_mocks:\n        - case-1 # a note\n",
+		"a list where keploy writes a file": "- version\n- kind\n- test_set_id # a note\n",
+	} {
+		got, unkept, err := EncodeOver(m, []byte(old), nil)
+		must(t, err)
+		if strings.Contains(string(got), "a note") || unkept.Comments != 1 {
+			t.Errorf("%s: Comments = %d, want the note counted and not placed:\n%s", name, unkept.Comments, got)
 		}
-	})
+	}
 }
 
 // Each line of the file keploy writes with every field it writes keeps a
@@ -547,22 +513,20 @@ func TestEveryLineOfKeploysFileKeepsAComment(t *testing.T) {
 		"UpsertConcurrency": 8,  // the group it replaced, and the three fields its shared entry lacks
 		"UpsertWorker":      15, // the worker entry it replaced
 	}
-	eachSwitch(t, func(t *testing.T) {
-		for _, row := range []struct {
-			shape, file string
-			perLine     int
-		}{{"above", above.String(), 1}, {"after", after.String(), 1}, {"both", both.String(), 2}} {
-			for name, write := range fileWriters() {
-				dir := writeSet(t, row.file)
-				core, logs := observer.New(zapcore.WarnLevel)
-				must(t, write(NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatYAML)))
-				got := readSet(t, dir)
-				if n := textDroppedComments([]byte(row.file), []byte(got)); n != removes[name]*row.perLine || droppedSaid(t, logs) != n {
-					t.Errorf("%s lost %d comment line(s) of the file with a comment %s each line, want %d, and said %d:\n%s", name, n, row.shape, removes[name]*row.perLine, droppedSaid(t, logs), got)
-				}
+	for _, row := range []struct {
+		shape, file string
+		perLine     int
+	}{{"above", above.String(), 1}, {"after", after.String(), 1}, {"both", both.String(), 2}} {
+		for name, write := range fileWriters() {
+			dir := writeSet(t, row.file)
+			core, logs := observer.New(zapcore.WarnLevel)
+			must(t, write(NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatYAML)))
+			got := readSet(t, dir)
+			if n := textDroppedComments([]byte(row.file), []byte(got)); n != removes[name]*row.perLine || droppedSaid(t, logs) != n {
+				t.Errorf("%s lost %d comment line(s) of the file with a comment %s each line, want %d, and said %d:\n%s", name, n, row.shape, removes[name]*row.perLine, droppedSaid(t, logs), got)
 			}
 		}
-	})
+	}
 }
 
 // The comment a file starts with is kept whatever YAML hangs it on: lines on
@@ -579,37 +543,35 @@ func TestEveryLineOfKeploysFileKeepsAComment(t *testing.T) {
 func TestACommentAroundTheFirstKeyIsKept(t *testing.T) {
 	const body = "version: api.keploy.io/v1beta1\nkind: TestMocksMapping\ntest_set_id: s\n"
 	const flow = "{\n  # a note\n  version: api.keploy.io/v1beta1,\n  kind: TestMocksMapping,\n  test_set_id: s\n}\n"
-	eachSwitch(t, func(t *testing.T) {
-		m := &models.Mapping{Version: "api.keploy.io/v1beta1", Kind: models.MappingKind, TestSetID: "s"}
-		for name, row := range map[string]struct{ old, want string }{
-			"both sides of a marker":        {"# one\n---\n# two\n" + body, "# one\n# two\nversion: "},
-			"after a marker":                {"---\n# two\n" + body, "# two\nversion: "},
-			"around a directive":            {"# one\n%YAML 1.1\n---\n# two\n" + body, "# one\n# two\nversion: "},
-			"a blank line past a directive": {"# one\n%YAML 1.1\n---\n\n# two\n" + body, "# one\n\n# two\nversion: "},
-			"marker and a comment beyond":   {"# one\n---\n# two\n" + strings.Replace(body, "kind: TestMocksMapping\n", "kind: TestMocksMapping # k\n", 1), "# one\n# two\nversion: "},
-			"on the marker line":            {"--- # a note\n" + body, utils.GetVersionAsComment() + "# a note\nversion: "},
-			"a {...} file":                  {flow, utils.GetVersionAsComment() + "# a note\nversion: "},
-			"a {...} file under a head":     {"# one\n" + flow, "# one\n# a note\nversion: "},
-			"keploy's line in a {...} file": {strings.Replace(flow, "  # a note\n", "  "+utils.GetVersionAsComment()+"  # a note\n", 1), utils.GetVersionAsComment() + "# a note\nversion: "},
-			"a {...} file under its note":   {"# a note\n" + flow, "# a note\n# a note\nversion: "},
-			"a {...} file a line under it":  {"# a note\n\n" + flow, "# a note\n# a note\nversion: "},
-			"the head's note below the key": {"# note\n" + strings.Replace(body, "kind:", "# note\n\nkind:", 1), "# note\nversion: api.keploy.io/v1beta1\n# note\n\nkind: "},
-		} {
-			got, unkept, err := EncodeOver(m, []byte(row.old), nil)
-			must(t, err)
-			if !strings.HasPrefix(string(got), row.want) {
-				t.Errorf("%s: want the file to start %q:\n%s", name, row.want, got)
-			}
-			if n := textDroppedComments([]byte(row.old), got); n != 0 || unkept.Comments != 0 {
-				t.Errorf("%s: %d comment line(s) gone, Comments = %d, want 0:\n%s", name, n, unkept.Comments, got)
-			}
-			again, _, err := EncodeOver(m, got, nil)
-			must(t, err)
-			if string(again) != string(got) {
-				t.Errorf("%s: a second rewrite changed the file:\n%s\nto:\n%s", name, got, again)
-			}
+	m := &models.Mapping{Version: "api.keploy.io/v1beta1", Kind: models.MappingKind, TestSetID: "s"}
+	for name, row := range map[string]struct{ old, want string }{
+		"both sides of a marker":        {"# one\n---\n# two\n" + body, "# one\n# two\nversion: "},
+		"after a marker":                {"---\n# two\n" + body, "# two\nversion: "},
+		"around a directive":            {"# one\n%YAML 1.1\n---\n# two\n" + body, "# one\n# two\nversion: "},
+		"a blank line past a directive": {"# one\n%YAML 1.1\n---\n\n# two\n" + body, "# one\n\n# two\nversion: "},
+		"marker and a comment beyond":   {"# one\n---\n# two\n" + strings.Replace(body, "kind: TestMocksMapping\n", "kind: TestMocksMapping # k\n", 1), "# one\n# two\nversion: "},
+		"on the marker line":            {"--- # a note\n" + body, utils.GetVersionAsComment() + "# a note\nversion: "},
+		"a {...} file":                  {flow, utils.GetVersionAsComment() + "# a note\nversion: "},
+		"a {...} file under a head":     {"# one\n" + flow, "# one\n# a note\nversion: "},
+		"keploy's line in a {...} file": {strings.Replace(flow, "  # a note\n", "  "+utils.GetVersionAsComment()+"  # a note\n", 1), utils.GetVersionAsComment() + "# a note\nversion: "},
+		"a {...} file under its note":   {"# a note\n" + flow, "# a note\n# a note\nversion: "},
+		"a {...} file a line under it":  {"# a note\n\n" + flow, "# a note\n# a note\nversion: "},
+		"the head's note below the key": {"# note\n" + strings.Replace(body, "kind:", "# note\n\nkind:", 1), "# note\nversion: api.keploy.io/v1beta1\n# note\n\nkind: "},
+	} {
+		got, unkept, err := EncodeOver(m, []byte(row.old), nil)
+		must(t, err)
+		if !strings.HasPrefix(string(got), row.want) {
+			t.Errorf("%s: want the file to start %q:\n%s", name, row.want, got)
 		}
-	})
+		if n := textDroppedComments([]byte(row.old), got); n != 0 || unkept.Comments != 0 {
+			t.Errorf("%s: %d comment line(s) gone, Comments = %d, want 0:\n%s", name, n, unkept.Comments, got)
+		}
+		again, _, err := EncodeOver(m, got, nil)
+		must(t, err)
+		if string(again) != string(got) {
+			t.Errorf("%s: a second rewrite changed the file:\n%s\nto:\n%s", name, got, again)
+		}
+	}
 }
 
 // everyWriter is each writer of mappings.yaml (fileWriters), and the two a
@@ -699,32 +661,30 @@ var headShapes = map[string]struct{ old, want string }{
 // alone is above it; tell keploy's line by the raw line.
 func TestEveryWriterWritesAPersonsHeadOnce(t *testing.T) {
 	body := strings.TrimPrefix(writerFixtures["full"], "# Generated by Keploy (0.0.1)\n")
-	eachSwitch(t, func(t *testing.T) {
-		for name, write := range everyWriter() {
-			for shape, head := range headShapes {
-				dir := writeSet(t, head.old+body)
-				core, logs := observer.New(zapcore.WarnLevel)
-				db := NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatYAML)
-				var files []string
-				for i := 0; i < 3; i++ {
-					must(t, write(db))
-					files = append(files, readSet(t, dir))
-				}
-				if !strings.HasPrefix(files[0], head.want+"version: ") {
-					t.Errorf("%s, %s: want the file to start %q:\n%s", name, shape, head.want, files[0])
-				}
-				if files[1] != files[0] || files[2] != files[0] {
-					t.Errorf("%s, %s: a rewrite of a file a rewrite wrote changed it:\n%s\nthen:\n%s\nthen:\n%s", name, shape, files[0], files[1], files[2])
-				}
-				if lost, added := textDroppedComments([]byte(head.old+body), []byte(files[0])), textDroppedComments([]byte(files[0]), []byte(head.old+body)); lost != 0 || added != 0 {
-					t.Errorf("%s, %s: %d comment line(s) lost, %d written twice:\n%s", name, shape, lost, added, files[0])
-				}
-				if n := droppedSaid(t, logs); n != 0 {
-					t.Errorf("%s, %s: keploy said it dropped %d comment line(s)", name, shape, n)
-				}
+	for name, write := range everyWriter() {
+		for shape, head := range headShapes {
+			dir := writeSet(t, head.old+body)
+			core, logs := observer.New(zapcore.WarnLevel)
+			db := NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatYAML)
+			var files []string
+			for i := 0; i < 3; i++ {
+				must(t, write(db))
+				files = append(files, readSet(t, dir))
+			}
+			if !strings.HasPrefix(files[0], head.want+"version: ") {
+				t.Errorf("%s, %s: want the file to start %q:\n%s", name, shape, head.want, files[0])
+			}
+			if files[1] != files[0] || files[2] != files[0] {
+				t.Errorf("%s, %s: a rewrite of a file a rewrite wrote changed it:\n%s\nthen:\n%s\nthen:\n%s", name, shape, files[0], files[1], files[2])
+			}
+			if lost, added := textDroppedComments([]byte(head.old+body), []byte(files[0])), textDroppedComments([]byte(files[0]), []byte(head.old+body)); lost != 0 || added != 0 {
+				t.Errorf("%s, %s: %d comment line(s) lost, %d written twice:\n%s", name, shape, lost, added, files[0])
+			}
+			if n := droppedSaid(t, logs); n != 0 {
+				t.Errorf("%s, %s: keploy said it dropped %d comment line(s)", name, shape, n)
 			}
 		}
-	})
+	}
 }
 
 // Keploy's line is taken off the first key below it only as often as the
@@ -748,46 +708,44 @@ func TestKeploysLineIsTakenOffTheFirstKeyAsTheHeadHoldsIt(t *testing.T) {
 		"kind: TestMocksMapping\n", "# a\n# Generated by Keploy (0.0.1)\n\n# a\nkind: TestMocksMapping\n", 1)
 	edited := writerFixtures["handedited"][strings.Index(writerFixtures["handedited"], "version: "):]
 	const stale = "# Generated by Keploy (0.0.1)"
-	eachSwitch(t, func(t *testing.T) {
-		for name, write := range everyWriter() {
-			for shape, row := range map[string]struct {
-				old   string
-				stale int // stale keploy lines the file keeps, below version:
-			}{
-				"keploy's line below the key":              {below, 1},
-				"under a rewrite's head":                   {stale + "\n" + below, 1},
-				"under a head the file's comment holds":    {stale + "\n\n# note\n" + below, 1},
-				"under a tagged marker's block":            {"%YAML 1.1\n--- !!map\n# a \n  # c\n\n" + below, 1},
-				"keploy's line on both sides of a marker":  {stale + "\n---\n" + stale + "\n\n" + edited, 0},
-				"keploy's line above the key, past a head": {"--- !!map\n" + stale + "\n# note\n" + edited, 0},
-			} {
-				dir := writeSet(t, row.old)
-				core, logs := observer.New(zapcore.WarnLevel)
-				db := NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatYAML)
-				var files []string
-				for i := 0; i < 3; i++ {
-					must(t, write(db))
-					files = append(files, readSet(t, dir))
-				}
-				if files[1] != files[0] || files[2] != files[0] {
-					t.Errorf("%s, %s: a rewrite of a file a rewrite wrote changed it:\n%s\nthen:\n%s\nthen:\n%s", name, shape, files[0], files[1], files[2])
-				}
-				v := strings.Index(files[0], "version: ")
-				if n := strings.Count(files[0], stale); n != row.stale || n > 0 && strings.Index(files[0], stale) < v {
-					t.Errorf("%s, %s: want %d stale keploy line(s), below version:, got %d:\n%s", name, shape, row.stale, n, files[0])
-				}
-				if n := strings.Count(files[0], versionLine); n > row.stale+1 || n > row.stale && !strings.HasPrefix(files[0], utils.GetVersionAsComment()) {
-					t.Errorf("%s, %s: keploy's line written twice, or not on top:\n%s", name, shape, files[0])
-				}
-				if lost, added := textDroppedComments([]byte(row.old), []byte(files[0])), textDroppedComments([]byte(files[0]), []byte(row.old)); lost != 0 || added != 0 {
-					t.Errorf("%s, %s: %d comment line(s) lost, %d written twice:\n%s", name, shape, lost, added, files[0])
-				}
-				if n := droppedSaid(t, logs); n != 0 {
-					t.Errorf("%s, %s: keploy said it dropped %d comment line(s)", name, shape, n)
-				}
+	for name, write := range everyWriter() {
+		for shape, row := range map[string]struct {
+			old   string
+			stale int // stale keploy lines the file keeps, below version:
+		}{
+			"keploy's line below the key":              {below, 1},
+			"under a rewrite's head":                   {stale + "\n" + below, 1},
+			"under a head the file's comment holds":    {stale + "\n\n# note\n" + below, 1},
+			"under a tagged marker's block":            {"%YAML 1.1\n--- !!map\n# a \n  # c\n\n" + below, 1},
+			"keploy's line on both sides of a marker":  {stale + "\n---\n" + stale + "\n\n" + edited, 0},
+			"keploy's line above the key, past a head": {"--- !!map\n" + stale + "\n# note\n" + edited, 0},
+		} {
+			dir := writeSet(t, row.old)
+			core, logs := observer.New(zapcore.WarnLevel)
+			db := NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatYAML)
+			var files []string
+			for i := 0; i < 3; i++ {
+				must(t, write(db))
+				files = append(files, readSet(t, dir))
+			}
+			if files[1] != files[0] || files[2] != files[0] {
+				t.Errorf("%s, %s: a rewrite of a file a rewrite wrote changed it:\n%s\nthen:\n%s\nthen:\n%s", name, shape, files[0], files[1], files[2])
+			}
+			v := strings.Index(files[0], "version: ")
+			if n := strings.Count(files[0], stale); n != row.stale || n > 0 && strings.Index(files[0], stale) < v {
+				t.Errorf("%s, %s: want %d stale keploy line(s), below version:, got %d:\n%s", name, shape, row.stale, n, files[0])
+			}
+			if n := strings.Count(files[0], versionLine); n > row.stale+1 || n > row.stale && !strings.HasPrefix(files[0], utils.GetVersionAsComment()) {
+				t.Errorf("%s, %s: keploy's line written twice, or not on top:\n%s", name, shape, files[0])
+			}
+			if lost, added := textDroppedComments([]byte(row.old), []byte(files[0])), textDroppedComments([]byte(files[0]), []byte(row.old)); lost != 0 || added != 0 {
+				t.Errorf("%s, %s: %d comment line(s) lost, %d written twice:\n%s", name, shape, lost, added, files[0])
+			}
+			if n := droppedSaid(t, logs); n != 0 {
+				t.Errorf("%s, %s: keploy said it dropped %d comment line(s)", name, shape, n)
 			}
 		}
-	})
+	}
 }
 
 // A rewrite parses the old file once, whatever the writer and the switch:
@@ -803,67 +761,65 @@ func TestKeploysLineIsTakenOffTheFirstKeyAsTheHeadHoldsIt(t *testing.T) {
 // the db wrote for every set.
 func TestARewriteParsesTheFileOnce(t *testing.T) {
 	body := strings.TrimPrefix(writerFixtures["full"], "# Generated by Keploy (0.0.1)\n")
-	eachSwitch(t, func(t *testing.T) {
-		for name, write := range everyWriter() {
-			want := int64(0)
-			if strings.HasPrefix(name, "EncodeOver") {
-				want = 1
-			}
-			for fixture, file := range map[string]string{"keploy's own": keploysOwn, "hand edited": writerFixtures["handedited"], "a person's head": headShapes["a trailing space"].old + body} {
-				dir := writeSet(t, file)
-				before := extraParses.Load()
-				must(t, write(NewWithFormat(zap.NewNop(), dir, "mappings", yaml.FormatYAML)))
-				if got := extraParses.Load() - before; got != want {
-					t.Errorf("%s over %s: the rewrite parsed the old file %d more time(s), want %d", name, fixture, got, want)
-				}
+	for name, write := range everyWriter() {
+		want := int64(0)
+		if strings.HasPrefix(name, "EncodeOver") {
+			want = 1
+		}
+		for fixture, file := range map[string]string{"keploy's own": keploysOwn, "hand edited": writerFixtures["handedited"], "a person's head": headShapes["a trailing space"].old + body} {
+			dir := writeSet(t, file)
+			before := extraParses.Load()
+			must(t, write(NewWithFormat(zap.NewNop(), dir, "mappings", yaml.FormatYAML)))
+			if got := extraParses.Load() - before; got != want {
+				t.Errorf("%s over %s: the rewrite parsed the old file %d more time(s), want %d", name, fixture, got, want)
 			}
 		}
-		for name, write := range fileWriters() {
-			// A set whose mappings.json db wrote last, and its writes.
-			set := func() (string, *MappingDb, *observer.ObservedLogs) {
-				dir := t.TempDir()
-				core, logs := observer.New(zapcore.WarnLevel)
-				db := NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatJSON)
-				before := extraParses.Load()
-				must(t, db.Insert(context.Background(), &models.Mapping{TestSetID: "s", TestCases: []models.MappedTestCase{
-					{ID: "o::TestA", Mocks: []models.MockEntry{{Name: "mock-0", Kind: "Http"}}}, {ID: "o::TestB", Mocks: []models.MockEntry{{Name: "mock-1", Kind: "Http"}}}}}))
-				if n := extraParses.Load() - before; n != 0 {
-					t.Errorf("the db's write of a new mappings.json parsed %d file(s), want 0", n)
-				}
-				return dir, db, logs
+	}
+	for name, write := range fileWriters() {
+		// A set whose mappings.json db wrote last, and its writes.
+		set := func() (string, *MappingDb, *observer.ObservedLogs) {
+			dir := t.TempDir()
+			core, logs := observer.New(zapcore.WarnLevel)
+			db := NewWithFormat(zap.New(core), dir, "mappings", yaml.FormatJSON)
+			before := extraParses.Load()
+			must(t, db.Insert(context.Background(), &models.Mapping{TestSetID: "s", TestCases: []models.MappedTestCase{
+				{ID: "o::TestA", Mocks: []models.MockEntry{{Name: "mock-0", Kind: "Http"}}}, {ID: "o::TestB", Mocks: []models.MockEntry{{Name: "mock-1", Kind: "Http"}}}}}))
+			if n := extraParses.Load() - before; n != 0 {
+				t.Errorf("the db's write of a new mappings.json parsed %d file(s), want 0", n)
 			}
-			parses := func(db *MappingDb) int64 {
-				before := extraParses.Load()
-				must(t, write(db))
-				return extraParses.Load() - before
-			}
-			_, db, _ := set()
-			if n := parses(db); n != 0 {
-				t.Errorf("%s: a rewrite of the mappings.json the db wrote decoded it %d more time(s), want 0", name, n)
-			}
-			dir, _, _ := set()
-			if n := parses(NewWithFormat(zap.NewNop(), dir, "mappings", yaml.FormatJSON)); n != 1 {
-				t.Errorf("%s: a fresh db's rewrite decoded the file %d more time(s), want 1", name, n)
-			}
-			dir, db, logs := set()
-			p := filepath.Join(dir, "s", "mappings.json")
-			file, err := os.ReadFile(p)
-			must(t, err)
-			must(t, os.WriteFile(p, []byte(strings.Replace(string(file), "{", `{"team":"payments",`, 1)), 0o644))
-			if n := parses(db); n != 1 || len(logs.FilterMessageSnippet("a JSON mappings file").All()) != 1 {
-				t.Errorf("%s: a rewrite of a file a person edited since the db wrote it decoded it %d more time(s), want 1, and said %v", name, n, logs.All())
-			}
+			return dir, db, logs
 		}
-		// Two sets one db writes in turn, as a recording of more than one
-		// set does: each rewrite is of the file the db wrote last for that
-		// set, and decodes nothing more.
-		db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", yaml.FormatJSON)
-		before := extraParses.Load()
-		for _, set := range []string{"a", "b", "a", "b", "a"} {
-			must(t, db.Upsert(context.Background(), set, "o::TestA", []models.MockEntry{{Name: "mock-0", Kind: "Http"}}))
+		parses := func(db *MappingDb) int64 {
+			before := extraParses.Load()
+			must(t, write(db))
+			return extraParses.Load() - before
 		}
-		if n := extraParses.Load() - before; n != 0 {
-			t.Errorf("rewrites of two sets' mappings.json in turn decoded them %d more time(s), want 0", n)
+		_, db, _ := set()
+		if n := parses(db); n != 0 {
+			t.Errorf("%s: a rewrite of the mappings.json the db wrote decoded it %d more time(s), want 0", name, n)
 		}
-	})
+		dir, _, _ := set()
+		if n := parses(NewWithFormat(zap.NewNop(), dir, "mappings", yaml.FormatJSON)); n != 1 {
+			t.Errorf("%s: a fresh db's rewrite decoded the file %d more time(s), want 1", name, n)
+		}
+		dir, db, logs := set()
+		p := filepath.Join(dir, "s", "mappings.json")
+		file, err := os.ReadFile(p)
+		must(t, err)
+		must(t, os.WriteFile(p, []byte(strings.Replace(string(file), "{", `{"team":"payments",`, 1)), 0o644))
+		if n := parses(db); n != 1 || len(logs.FilterMessageSnippet("a JSON mappings file").All()) != 1 {
+			t.Errorf("%s: a rewrite of a file a person edited since the db wrote it decoded it %d more time(s), want 1, and said %v", name, n, logs.All())
+		}
+	}
+	// Two sets one db writes in turn, as a recording of more than one
+	// set does: each rewrite is of the file the db wrote last for that
+	// set, and decodes nothing more.
+	db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", yaml.FormatJSON)
+	before := extraParses.Load()
+	for _, set := range []string{"a", "b", "a", "b", "a"} {
+		must(t, db.Upsert(context.Background(), set, "o::TestA", []models.MockEntry{{Name: "mock-0", Kind: "Http"}}))
+	}
+	if n := extraParses.Load() - before; n != 0 {
+		t.Errorf("rewrites of two sets' mappings.json in turn decoded them %d more time(s), want 0", n)
+	}
 }

@@ -9,7 +9,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -22,7 +21,6 @@ import (
 // authored mock itself (learn.MergeLearned), though it carries the same
 // learning.
 func TestARewriteKeepsAWrittenAuthoredBlock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	dir := t.TempDir()
 	ys := NewWithFormat(zap.NewNop(), dir, "mocks", yaml.FormatYAML)
 	ctx := context.Background()

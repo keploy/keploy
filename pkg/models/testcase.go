@@ -73,14 +73,13 @@ type TestCase struct {
 	// Real is the mock.real destinations the test case's request used in its
 	// recording (design v14 §4): its replay runs on the real clock, and the
 	// verdict asks that the run reach them. Written and read only under the
-	// proven switch.
+	// exact serving.
 	Real []string `json:"real,omitempty" bson:"real,omitempty" yaml:"real,omitempty"`
-	// Origin is, under the proven switch, the clock the test case's window
-	// start (HTTPReq/GrpcReq.Timestamp) is on; its Comm and Exe
-	// are unused. Only a record under the switch sets it; a file's is read and
-	// carried whatever the switch (models.Origin). Its file holds it as the
-	// document's origin block (yaml.NetworkTrafficDoc.Origin), so it is yaml
-	// "-" here.
+	// Origin is, the clock the test case's window start
+	// (HTTPReq/GrpcReq.Timestamp) is on; its Comm and Exe are unused. Only a
+	// record sets it; a file's is read and carried whatever (models.Origin). Its
+	// file holds it as the document's origin block
+	// (yaml.NetworkTrafficDoc.Origin), so it is yaml "-" here.
 	Origin *Origin `json:"origin,omitempty" yaml:"-" bson:"origin,omitempty"`
 	// SourcePod is a transient, never-persisted routing tag: the name of the
 	// pod whose traffic produced this test case. Reentrancy seam for the

@@ -31,7 +31,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // runUDPServerHelper is the UDP helper as an application's server: bound on
@@ -454,7 +453,6 @@ func provenUDPHooks(t *testing.T) (*Hooks, string) {
 		t.Cleanup(func() { _ = l.Close() })
 	}
 	// As the hooks' load does: the watch, then the flag it returns.
-	t.Setenv(provenswitch.Env, "1")
 	flags, err := h.startProvenUDP(cg)
 	if err != nil || flags&structs.FlagProvenUDP == 0 {
 		t.Fatalf("startProvenUDP under the switch = %#x, %v; want FlagProvenUDP", flags, err)
@@ -679,20 +677,17 @@ func TestTheHooksObjectLoadsWithTheUDPWatchsMapsAtTheirSmallestWhenOff(t *testin
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Fatal(err)
 	}
-	for _, on := range []string{"0", "1"} {
-		t.Setenv(provenswitch.Env, on)
-		spec, err := hookSpec()
-		if err != nil {
-			t.Fatal(err)
-		}
-		var objs bpfObjects
-		if err := spec.LoadAndAssign(&objs, nil); err != nil {
-			t.Fatalf("switch %s: load keploy's BPF object: %v", on, err)
-		}
-		n := objs.UdpPeerFirst.MaxEntries()
-		_ = objs.Close()
-		if on == "0" && n > 1024 || on == "1" && n < 1024 {
-			t.Fatalf("switch %s: udp_peer_first holds %d entries", on, n)
-		}
+	spec, err := hookSpec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var objs bpfObjects
+	if err := spec.LoadAndAssign(&objs, nil); err != nil {
+		t.Fatalf("switch %s: load keploy's BPF object: %v", "1", err)
+	}
+	n := objs.UdpPeerFirst.MaxEntries()
+	_ = objs.Close()
+	if "1" == "0" && n > 1024 || true && n < 1024 {
+		t.Fatalf("switch %s: udp_peer_first holds %d entries", "1", n)
 	}
 }

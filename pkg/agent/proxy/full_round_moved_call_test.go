@@ -14,7 +14,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -459,7 +458,6 @@ func TestAFullRoundCallWhoseViewMovedIsNeverAnsweredByAnotherTestsOwnRecording(t
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			p := startedDrainProxy(t, 100)
 			p.learnTracker = learn.NewTracker()
 			start := time.Now().Add(time.Second)
@@ -537,7 +535,6 @@ func TestAVariablePassMissWhoseViewGoesGetsViewReplaced(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.at+"/"+c.move, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			p := startedDrainProxy(t, 100)
 			p.learnTracker = learn.NewTracker()
 			start := time.Now().Add(time.Second)
@@ -758,7 +755,6 @@ func TestAStatefulWalksMissWhoseViewWentGetsViewReplaced(t *testing.T) {
 	const gone = "keploy record's full round decided this request between tests, and the replay began test-2 before keploy diagnosed its miss, so no recording is named for it: keploy reads nothing of a view a test's begin or end replaced."
 	for _, at := range []string{"never", "the hold", "before the report", "not-owned"} {
 		t.Run(at, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			p := startedDrainProxy(t, 100)
 			p.learnTracker = learn.NewTracker()
 			start := time.Now().Add(time.Second)
@@ -880,7 +876,6 @@ func TestASnapshotMarkedCallsHoldReadsNoOtherTestsOwnRecording(t *testing.T) {
 	for _, scoped := range []bool{false, true} {
 		for _, c := range cases {
 			t.Run(map[bool]string{false: "the manager", true: "a scoped view"}[scoped]+"/"+c.name, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "1")
 				now := time.Now()
 				pool := r3Mock("mock-pool", now.Add(100*time.Millisecond), "POST", "/orders", `{"item":"apple"}`, `{"order":0}`)
 				own1 := r3Mock("mock-own1", now.Add(700*time.Millisecond), "POST", "/orders", `{"item":"pear"}`, `{"order":1}`)
@@ -1063,7 +1058,6 @@ func TestASnapshotMarkedCallsWalkThatATestsEndStraddlesYieldsNoOtherTestsOwnReco
 	for _, scoped := range []bool{false, true} {
 		for _, walk := range []string{"per-test walk", "keyed walk"} {
 			t.Run(map[bool]string{false: "the manager", true: "a scoped view"}[scoped]+"/"+walk, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "1")
 				now := time.Now()
 				pool := r3Mock("mock-pool", now.Add(100*time.Millisecond), "POST", "/orders", `{"item":"apple"}`, `{"order":0}`)
 				own1 := r3Mock("mock-own1", now.Add(700*time.Millisecond), "POST", "/orders", `{"item":"pear"}`, `{"order":1}`)

@@ -18,7 +18,7 @@ import (
 
 // THE PROCESS A RECORDED CALL CAME FROM.
 //
-// Under the proven switch every recorded mock names the process that made its
+// every recorded mock names the process that made its
 // call, as its origin's comm and argv[0] (models.Origin.Comm, Exe; a program a
 // go run or go test built, by that go command: programOf): a reason
 // line that routes or moves a call names it, and a miss or an answered call

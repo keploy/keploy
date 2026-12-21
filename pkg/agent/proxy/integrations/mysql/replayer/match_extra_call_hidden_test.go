@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -24,7 +23,6 @@ import (
 func TestACommandOneMoreThanTheTestRecordedIsDiagnosedWithTheBackgroundHidden(t *testing.T) {
 	for _, scope := range []string{"pool", "worker"} {
 		t.Run(scope, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			s0, _ := diffWindow(0)
 			s1, _ := diffWindow(1)
 			prep, _, _ := betweenTestsRecording()

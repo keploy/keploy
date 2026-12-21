@@ -16,7 +16,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	agenthttp "go.keploy.io/server/v3/pkg/platform/http"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 )
 
@@ -44,15 +43,12 @@ func TestARefusedBeginCrossesTheWindowsWire(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(a.HandleScopeWindows))
 	t.Cleanup(srv.Close)
 	client := agenthttp.New(zap.NewNop(), nil, &config.Config{Agent: config.Agent{AgentURI: srv.URL}})
-	for _, on := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, on)
-		got, err := client.GetScopeWindows(context.Background())
-		if err != nil {
-			t.Fatalf("switch %q: %v", on, err)
-		}
-		if len(got) != 1 || got[0].Name != "t1" || got[0].PID != 4242 || got[0].BeginRefused != refusedWhy {
-			t.Fatalf("switch %q: the CLI read %+v, want t1 (pid 4242) refused at its begin, saying why", on, got)
-		}
+	got, err := client.GetScopeWindows(context.Background())
+	if err != nil {
+		t.Fatalf("switch %q: %v", "1", err)
+	}
+	if len(got) != 1 || got[0].Name != "t1" || got[0].PID != 4242 || got[0].BeginRefused != refusedWhy {
+		t.Fatalf("switch %q: the CLI read %+v, want t1 (pid 4242) refused at its begin, saying why", "1", got)
 	}
 }
 
@@ -64,7 +60,6 @@ func TestARefusedBeginCrossesTheWindowsWire(t *testing.T) {
 // then serve a skipped test's read as the rest of worker:, hidden from a call
 // one more than the open test recorded.
 func TestTheSkippedReadsAndTheMarksCrossTheScopeTableWire(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ps, skipped := &poolSvc{}, map[string]string{}
 	a := &Agent{logger: zap.NewNop(), svc: bothSvc{skippedSvc{workerSvc{ps}, &skipped, nil}}}
 	var body string
@@ -105,7 +100,6 @@ func (s skippedTrailsSvc) SetScopeTrails(_ context.Context, tr map[string]string
 // their own keys, and the route installs each with the worker scope. A swap
 // compiles, and would name a skipped test where a trail goes.
 func TestTheSkippedReadsAndTheTrailsCrossTheScopeTableWireApart(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ps, skipped, trails := &poolSvc{}, map[string]string{}, map[string]string{}
 	a := &Agent{logger: zap.NewNop(), svc: skippedTrailsSvc{skippedSvc{workerSvc{ps}, &skipped, nil}, &trails}}
 	var body string
@@ -153,7 +147,6 @@ func (s backgroundSvc) SetScopeBackground(_ context.Context, names []string) err
 // keeps the previous set's; an agent that cannot take them takes the table
 // all the same, and every miss stays its test's.
 func TestTheBackgroundRecordingsCrossTheScopeTableWireBeforeThePool(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ps, background, set := &poolSvc{}, []string{}, 0
 	a := &Agent{logger: zap.NewNop(), svc: backgroundSvc{workerSvc{ps}, &background, &set}}
 	var body string

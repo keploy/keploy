@@ -69,7 +69,7 @@ const (
 	// (models.ScopeWindow.BeginRefused), and the test fails whatever its
 	// harness did next.
 	FailedByBeginRefused = "begin_refused"
-	// FailedByRuleNotMade: under the proven switch, a series a declared rule
+	// FailedByRuleNotMade: a series a declared rule
 	// placed in the worker scope (models.MockEntry.Series) was due and the
 	// run never answered it (Receipt.RequiredNotMade), or whether it did
 	// could not be read.
@@ -100,11 +100,10 @@ type Receipt struct {
 	Loaded   int `yaml:"loaded" json:"loaded"`
 	Consumed int `yaml:"consumed" json:"consumed"`
 	Missed   int `yaml:"missed" json:"missed"`
-	// MissedData counts, under the proven switch only, the misses that count
-	// against a test (models.UnmatchedCall.CountsAgainstTest: not DNS lookups,
-	// which are protocol-phase, nor connections that sent nothing): what the
-	// proven model's verdict fails on. -1 when the misses were not read;
-	// absent with the switch off.
+	// MissedData counts, only, the misses that count against a test
+	// (models.UnmatchedCall.CountsAgainstTest: not DNS lookups, which are
+	// protocol-phase, nor connections that sent nothing): what the proven model's
+	// verdict fails on. -1 when the misses were not read.
 	MissedData *int `yaml:"missedData,omitempty" json:"missedData,omitempty"`
 	// Bypass lists the destinations configured to skip keploy (bypassRules,
 	// --pass-through-ports): calls to them reach the real service.
@@ -133,93 +132,76 @@ type Receipt struct {
 	// Tests counts the run's tests by verdict, when the recording or the run
 	// named any; what each one did is in TestsReceiptFile, next to this one.
 	Tests *TestCounts `yaml:"tests,omitempty" json:"tests,omitempty"`
-	// Refusals are, under the proven switch, what keploy refused during the
-	// run (a second test process, a test it could not judge) and what a test
-	// framework's integration refused and told keploy (go test running more
-	// than one test binary at once): keploy's verdict fails the run naming
-	// each. Absent with the switch off.
+	// Refusals are, what keploy refused during the run (a second test process, a
+	// test it could not judge) and what a test framework's integration refused
+	// and told keploy (go test running more than one test binary at once):
+	// keploy's verdict fails the run naming each.
 	Refusals []models.RunRefusal `yaml:"refusals,omitempty" json:"refusals,omitempty"`
-	// AnsweredAsAnother are, with the proven switch off, the calls the agent
-	// answered with the recording of another call (models.AnsweredAsAnother):
-	// served, so Missed does not count them, but the run is not counted as
-	// Isolated on them, and --strict fails it. Absent for none.
+	// Absent for none.
 	AnsweredAsAnother []AnsweredAsAnother `yaml:"answeredAsAnother,omitempty" json:"answeredAsAnother,omitempty"`
 	// CannotCapture is what the test command did that keploy cannot capture at
-	// all (decision 20: a call over a Unix socket, or Unix sockets keploy
-	// cannot see; CaptureLossKind.NotJudged), counted over the whole run
-	// from its base, one entry per kind with its latest What. Non-empty
-	// means the run has no verdict, whatever its tests' lines say: a call
-	// after the last test's read is on no line. Empty with the switch off.
+	// all (decision 20: a call over a Unix socket, or Unix sockets keploy cannot
+	// see; CaptureLossKind.NotJudged), counted over the whole run from its base,
+	// one entry per kind with its latest What. Non-empty means the run has no
+	// verdict, whatever its tests' lines say: a call after the last test's read
+	// is on no line.
 	CannotCapture models.CaptureLosses `yaml:"cannotCapture,omitempty" json:"cannotCapture,omitempty"`
 	// CaptureIncomplete is what keploy could not capture during the run, as
 	// data, one entry per kind: each PID map's refusals
 	// (models.CaptureLossPIDMap, CaptureLossPIDMapExcluded: the inserts it
 	// refused over the run, the kernel's errno for the latest in Err) and,
-	// under the proven switch, each other kind of loss counted over the run
+	// each other kind of loss counted over the run
 	// that fails it. IsolationNote, when FailedBy is capture_incomplete, says
 	// the same in words; a reader takes each loss's kind, count and cause
 	// from here, never from those words. Empty when nothing was lost; a
 	// count that could not be read adds nothing here
 	// (ProcessTrackingUnread, CallCaptureUnread say it).
 	CaptureIncomplete models.CaptureLosses `yaml:"captureIncomplete,omitempty" json:"captureIncomplete,omitempty"`
-	// UnchargedMisses are, under the proven switch, the misses MissedData
-	// counts that no test was charged with (models.UnmatchedCall.ChargedTo
-	// empty): a call made before the test process claimed the run, or
-	// outside every test's window (before the first test, between two, or
-	// after the last): the test framework sets the windows, and a call made
-	// in none is the set's, never a test's. A call that repeats a spent
-	// recording of the set's background, which no recording of the open
-	// test's own is, is the set's too, wherever it lands, and names the
-	// window it was made in (models.UnmatchedCall.WindowOf). Each
-	// is as evidence keeps a miss (models.UnmatchedCall.Sanitized: no value
-	// the app sent), with the process that made it. nil when the misses
-	// were not read, and with the switch off.
+	// UnchargedMisses are, the misses MissedData counts that no test was charged
+	// with (models.UnmatchedCall.ChargedTo empty): a call made before the test
+	// process claimed the run, or outside every test's window (before the first
+	// test, between two, or after the last): the test framework sets the windows,
+	// and a call made in none is the set's, never a test's. A call that repeats a
+	// spent recording of the set's background, which no recording of the open
+	// test's own is, is the set's too, wherever it lands, and names the window it
+	// was made in (models.UnmatchedCall.WindowOf).
 	UnchargedMisses []UnchargedMiss `yaml:"unchargedMisses,omitempty" json:"unchargedMisses,omitempty"`
-	// BackgroundMisses are, under the proven switch, the background misses
-	// (models.UnmatchedCall.Background with no Answer: the application's
-	// own work, which counts against no test) that no test's evidence lists
-	// (models.ScopeEvidence.Background): those made outside every test's
-	// window, those keploy decided only after the test whose window they
-	// were made in ended, and those of a test whose evidence was not read.
-	// One a keploy.yml kind: background rule classified, with no recording
-	// of it, names that rule (models.UnmatchedCall.BackgroundRule). Each
-	// call is listed once, the first time it was made, as evidence keeps a
-	// miss, with the process that made it and how many times the run made
-	// it (UnchargedMiss.Count): background work repeats (a poller, a
-	// timer), and a run's receipt must stay readable (ReceiptBytes). They
-	// fail nothing, and UnchargedMisses, which holds only misses that
-	// count, never lists them. nil for none, when the misses were not
-	// read, and with the switch off.
+	// BackgroundMisses are, the background misses
+	// (models.UnmatchedCall.Background with no Answer: the application's own
+	// work, which counts against no test) that no test's evidence lists
+	// (models.ScopeEvidence.Background): those made outside every test's window,
+	// those keploy decided only after the test whose window they were made in
+	// ended, and those of a test whose evidence was not read. One a keploy.yml
+	// kind: background rule classified, with no recording of it, names that rule
+	// (models.UnmatchedCall.BackgroundRule). Each call is listed once, the first
+	// time it was made, as evidence keeps a miss, with the process that made it
+	// and how many times the run made it (UnchargedMiss.Count): background work
+	// repeats (a poller, a timer), and a run's receipt must stay readable
+	// (ReceiptBytes).
 	BackgroundMisses []UnchargedMiss `yaml:"backgroundMisses,omitempty" json:"backgroundMisses,omitempty"`
-	// RequiredNotMade are, under the proven switch, the series declared rules
-	// placed in the worker scope (models.MockEntry.Series) that were due in
-	// the run and that it never answered: keploy requires each once per run
-	// when due, a trailing series once its test ran, a background one once
-	// the run reached its place. Each fails the run; a trailing one fails
-	// the test it trails too. nil for none, and with the switch off.
+	// RequiredNotMade are, the series declared rules placed in the worker scope
+	// (models.MockEntry.Series) that were due in the run and that it never
+	// answered: keploy requires each once per run when due, a trailing series
+	// once its test ran, a background one once the run reached its place. Each
+	// fails the run.
 	RequiredNotMade []RequiredNotMade `yaml:"requiredNotMade,omitempty" json:"requiredNotMade,omitempty"`
-	// RequiredNotDue are, under the proven switch, the series of once rules
-	// with a timer bound (models.MockEntry.Due) that the run reached and
-	// never answered, and did not require: the application exited before
-	// the bound (each with its RequiredNotMade.Due). None fails the run.
-	// nil for none, and with the switch off.
+	// RequiredNotDue are, the series of once rules with a timer bound
+	// (models.MockEntry.Due) that the run reached and never answered, and did not
+	// require: the application exited before the bound (each with its
+	// RequiredNotMade.Due).
 	RequiredNotDue []RequiredNotMade `yaml:"requiredNotDue,omitempty" json:"requiredNotDue,omitempty"`
-	// ProcessTrackingUnread and CallCaptureUnread each say, when keploy
-	// asked for one of the agent's counts at the run's end and could not
-	// read it, what that leaves unproven and why it could not be read: the
-	// count of processes the agent could not track (its PID maps'
-	// refusals), and, under the proven switch, the count of calls it could
-	// not capture. Either one unread, nothing shows that no call reached a
-	// real dependency unmocked. Each is kept here whatever IsolationNote
-	// says: the note keeps one reason, so a run whose test command failed,
-	// whose calls matched nothing, whose agent refused a process or lost a
-	// call, or whose other count was unread too keeps that reason there.
+	// ProcessTrackingUnread and CallCaptureUnread each say, when keploy asked for
+	// one of the agent's counts at the run's end and could not read it, what that
+	// leaves unproven and why it could not be read: the count of processes the
+	// agent could not track (its PID maps' refusals), and, the count of calls it
+	// could not capture. Either one unread, nothing shows that no call reached a
+	// real dependency unmocked. Each is kept here whatever IsolationNote says:
+	// the note keeps one reason, so a run whose test command failed, whose calls
+	// matched nothing, whose agent refused a process or lost a call, or whose
+	// other count was unread too keeps that reason there.
 	//
-	// Each is empty when its count was read, or was never asked for (an
-	// agent that cannot count it, the switch off for capture losses, or a
-	// run keploy failed first). So an empty field proves nothing: a reader
-	// keys off FailedBy first, and never takes empty fields as proof that
-	// the run was isolated.
+	// So an empty field proves nothing: a reader keys off FailedBy first, and
+	// never takes empty fields as proof that the run was isolated.
 	ProcessTrackingUnread string `yaml:"processTrackingUnread,omitempty" json:"processTrackingUnread,omitempty"`
 	CallCaptureUnread     string `yaml:"callCaptureUnread,omitempty" json:"callCaptureUnread,omitempty"`
 }
@@ -421,14 +403,7 @@ type TestsReceipt struct {
 	// MocksDigest is the receipt's: which recording these results are about.
 	MocksDigest string        `yaml:"mocksDigest" json:"mocksDigest"`
 	Tests       []TestReceipt `yaml:"tests" json:"tests"`
-	// Windows are, under the proven switch, every test window of the run
-	// (testWindows: an app a test started is not one) in the order they
-	// began, a test run twice once per run: what places a call no test was
-	// charged with (Receipt.UnchargedMisses, by its time) before the first
-	// test, between two or after the last. keploy's verdict, not this
-	// receipt, says what such a call does to the run. nil with the switch
-	// off.
-	Windows []TestWindow `yaml:"windows,omitempty" json:"windows,omitempty"`
+	Windows     []TestWindow  `yaml:"windows,omitempty" json:"windows,omitempty"`
 	// Answered is, in a replay's file, every recording the agent served,
 	// in the order it first served them, with each place it answered and
 	// when it first answered there (RecordingAnswers): in a test's window,
@@ -452,31 +427,27 @@ type TestsReceipt struct {
 	// a judge that replays one test worker at a time cannot rerun the
 	// record's own command as it ran.
 	Workers int `yaml:"workers,omitempty" json:"workers,omitempty"`
-	// Live and Mocked are, under the proven switch, where the run's calls to
+	// Live and Mocked are, where the run's calls to
 	// local listeners went, each row naming the test open then (none:
 	// outside every test): a listener of the run's own process tree, called
 	// live (models.LiveRow), and any other local listener, recorded and
 	// mocked (models.MockedRow). keploy's summary lists them.
 	Live   []models.LiveRow   `yaml:"live,omitempty" json:"live,omitempty"`
 	Mocked []models.MockedRow `yaml:"mocked,omitempty" json:"mocked,omitempty"`
-	// Real is, under the proven switch, what the run saw of mock.real beyond
-	// its tests (design v14 §4, §8.2 rule 4): the destinations it reached,
-	// those it first reached outside a test, and the capture_incomplete
-	// evidence charged to no test. nil without the switch.
-	Real *models.RealRun `yaml:"real,omitempty" json:"real,omitempty"`
-	// CannotCapture is, under the proven switch, what the run did that keploy
+	Real   *models.RealRun    `yaml:"real,omitempty" json:"real,omitempty"`
+	// CannotCapture is, what the run did that keploy
 	// cannot capture at all (Receipt.CannotCapture): in a replay's file the
 	// receipt's, in a record's what the recording lacks, so it is not taken
 	// as fully captured.
 	CannotCapture models.CaptureLosses `yaml:"cannotCapture,omitempty" json:"cannotCapture,omitempty"`
-	// CaptureLosses is, in a record's file under the proven switch, what the
+	// CaptureLosses is, in a record's file what the
 	// agent could not capture that no test was charged with (design v14
 	// §3.2: a loss charges the test open when it happened and every later
 	// one, so this is a loss after the last test): no recording holds what
 	// it carried, so judging fails the run on it (§7.5, evidence charged to
 	// no test). What keploy cannot capture at all is CannotCapture's, not this.
 	CaptureLosses models.CaptureLosses `yaml:"captureLosses,omitempty" json:"captureLosses,omitempty"`
-	// CaptureLossesUnread is, in a record's file under the proven switch, why
+	// CaptureLossesUnread is, in a record's file why
 	// keploy could not read what its agent could not capture after the last
 	// test: judging fails the run on it, as on CaptureLosses (a read that
 	// failed is never "none").
@@ -542,13 +513,11 @@ type TestReceipt struct {
 	// when the replay saw it begin no run. The test with the latest Began is
 	// the last test begun: the one a run cut short was in, or left last.
 	Began time.Time `yaml:"began,omitempty" json:"began,omitzero"`
-	// Ended is when the test's latest run ended (its window's end); zero
-	// when the replay saw no run of it end, or a run of it that did not end
-	// (cut short). Under the proven wire it is on the clock the agent stamps
-	// answers with (TestsReceipt.Answered): the agent stamps the window's
-	// end too, and the wire refuses a runner's own time. With the switch
-	// off a runner may send its own time for the end (models.ScopeReq.At),
-	// and Ended is then on the runner's clock.
+	// Ended is when the test's latest run ended (its window's end); zero when the
+	// replay saw no run of it end, or a run of it that did not end (cut short).
+	// Under the proven wire it is on the clock the agent stamps answers with
+	// (TestsReceipt.Answered): the agent stamps the window's end too, and the
+	// wire refuses a runner's own time.
 	Ended time.Time `yaml:"ended,omitempty" json:"ended,omitzero"`
 	// Evidence is, under the proven wire, what failed the test at its end:
 	// its misses, the recorded calls of its mapping it never made, and the
@@ -576,7 +545,7 @@ type TestReceipt struct {
 	// each recording is listed once, under the test that owns it, and this
 	// key marks that it answered elsewhere.
 	LearnedAnsweredElsewhere []string `yaml:"learnedAnsweredElsewhere,omitempty" json:"learnedAnsweredElsewhere,omitempty"`
-	// SkippedReads is, under the proven switch, each read of a test this
+	// SkippedReads is, each read of a test this
 	// replay's gate skips that answered one of the test's calls, whatever
 	// its outcome, in the order they did (models.ScopeWindow.SkippedReads),
 	// with the skipped test whose recording it is: keploy mock replay moved

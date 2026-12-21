@@ -18,7 +18,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -45,7 +44,6 @@ func liveHeap() uint64 {
 func TestASetsHTTPRecordingsGoWhenTheNextSetIsStaged(t *testing.T) {
 	const sets, pieces, piece = 10, 16, 8 << 20
 	const setSize = pieces * piece
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	h := httpint.New(zap.NewNop())
@@ -159,7 +157,6 @@ func sendSettled(t *testing.T, h integrations.Integrations, p *Proxy, mm *MockMa
 func TestAnEndedTestsRecordingsGoWithTheTrackersEnd(t *testing.T) {
 	const tests, pieces, piece = 4, 4, 16 << 20
 	const testSize = pieces * piece
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	h := httpint.New(zap.NewNop())

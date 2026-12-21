@@ -352,58 +352,56 @@ func TestAHeldRequestOverTLSIsAnsweredWhole(t *testing.T) {
 		store := eofStore{mocks: []*models.Mock{recordedExchange("mock-ping", "PING", "PONG"), recorded}}
 		for _, k := range kinds {
 			t.Run(fmt.Sprintf("%d bytes, %s", size, k.name), func(t *testing.T) {
-				eachSwitch(t, func(t *testing.T) {
-					var app net.Conn
-					var appSide *tlsApp
-					conn := &tlsHeld{cut: 1, ready: make(chan struct{}), wrote: make(chan struct{})}
-					if k.overTLS {
-						cli, side, srv, raw, watch := tlsPair(t, k.full, k.buf)
-						app, appSide, conn.Conn, conn.raw, conn.watch = cli, side, srv, raw, watch
-					} else {
-						a, p := tcpPair(t)
-						appSide, conn.watch = &tlsApp{Conn: a}, &socketWatch{Conn: p}
-						app, conn.Conn, conn.raw = appSide, conn.watch, p
+				var app net.Conn
+				var appSide *tlsApp
+				conn := &tlsHeld{cut: 1, ready: make(chan struct{}), wrote: make(chan struct{})}
+				if k.overTLS {
+					cli, side, srv, raw, watch := tlsPair(t, k.full, k.buf)
+					app, appSide, conn.Conn, conn.raw, conn.watch = cli, side, srv, raw, watch
+				} else {
+					a, p := tcpPair(t)
+					appSide, conn.watch = &tlsApp{Conn: a}, &socketWatch{Conn: p}
+					app, conn.Conn, conn.raw = appSide, conn.watch, p
+				}
+				done := make(chan error, 1)
+				go func() {
+					done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, store, models.OutgoingOptions{})
+				}()
+				readAnswer(t, app, "PONG")
+				conn.watch.arm()
+				onWire := appSide.sentSoFar()
+				sentAt := time.Now()
+				if k.split {
+					// One full record; the rest once the parser has read
+					// it, so the TLS layer holds none of the rest when the
+					// parser looks.
+					if _, err := app.Write(req[:16<<10]); err != nil {
+						t.Fatal(err)
 					}
-					done := make(chan error, 1)
-					go func() {
-						done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, store, models.OutgoingOptions{})
-					}()
-					readAnswer(t, app, "PONG")
-					conn.watch.arm()
-					onWire := appSide.sentSoFar()
-					sentAt := time.Now()
-					if k.split {
-						// One full record; the rest once the parser has read
-						// it, so the TLS layer holds none of the rest when the
-						// parser looks.
-						if _, err := app.Write(req[:16<<10]); err != nil {
-							t.Fatal(err)
-						}
-						close(conn.ready)
-						if !until(func() bool { return conn.at(1) }) {
-							t.Fatal("the parser never read the first record")
-						}
-						if _, err := app.Write(req[16<<10:]); err != nil {
-							t.Fatal(err)
-						}
-					} else {
-						if _, err := app.Write(req); err != nil {
-							t.Fatal(err)
-						}
-						close(conn.ready)
+					close(conn.ready)
+					if !until(func() bool { return conn.at(1) }) {
+						t.Fatal("the parser never read the first record")
 					}
-					conn.watch.expect(appSide.sentSoFar() - onWire)
-					close(conn.wrote)
-					readAnswer(t, app, "BIGOK")
-					if idle := conn.watch.idled(); idle > quietWindow {
-						t.Fatalf("the parser waited %v on the empty socket for the request, answered %v after it was sent; its window is %v", idle, time.Since(sentAt), quietWindow)
+					if _, err := app.Write(req[16<<10:]); err != nil {
+						t.Fatal(err)
 					}
-					if n := conn.watch.waited(); n > 0 {
-						t.Fatalf("%d reads waited on the socket once the request had all come up from it", n)
+				} else {
+					if _, err := app.Write(req); err != nil {
+						t.Fatal(err)
 					}
-					_ = app.Close()
-					awaitEnd(t, done, "a connection the application closed")
-				})
+					close(conn.ready)
+				}
+				conn.watch.expect(appSide.sentSoFar() - onWire)
+				close(conn.wrote)
+				readAnswer(t, app, "BIGOK")
+				if idle := conn.watch.idled(); idle > quietWindow {
+					t.Fatalf("the parser waited %v on the empty socket for the request, answered %v after it was sent; its window is %v", idle, time.Since(sentAt), quietWindow)
+				}
+				if n := conn.watch.waited(); n > 0 {
+					t.Fatalf("%d reads waited on the socket once the request had all come up from it", n)
+				}
+				_ = app.Close()
+				awaitEnd(t, done, "a connection the application closed")
 			})
 		}
 	}
@@ -432,49 +430,47 @@ func TestATLSRecordStillComingAsTheParserReadsOnIsNotWaitedFor(t *testing.T) {
 	}}
 	for _, buf := range []bool{false, true} {
 		t.Run(fmt.Sprintf("through a buffered reader: %v", buf), func(t *testing.T) {
-			eachSwitch(t, func(t *testing.T) {
-				app, appSide, srv, raw, watch := tlsPair(t, true, buf)
-				conn := &tlsHeld{Conn: srv, raw: raw, cut: len(head), ready: make(chan struct{}), wrote: make(chan struct{})}
-				done := make(chan error, 1)
-				go func() {
-					done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, store, models.OutgoingOptions{})
-				}()
-				readAnswer(t, app, "PONG")
-				watch.arm()
-				// Two full records.
-				if _, err := app.Write(head); err != nil {
-					t.Fatal(err)
-				}
-				close(conn.ready)
-				if !until(func() bool { return conn.at(1) }) {
-					t.Fatal("the parser never read the request's first two records")
-				}
-				// The last record, all but its last 10 bytes.
-				appSide.mu.Lock()
-				appSide.withhold = true
-				appSide.mu.Unlock()
-				if _, err := app.Write(tail); err != nil {
-					t.Fatal(err)
-				}
-				appSide.mu.Lock()
-				record := appSide.kept
-				appSide.withhold, appSide.kept = false, nil
-				appSide.mu.Unlock()
-				if _, err := appSide.Conn.Write(record[:len(record)-10]); err != nil {
-					t.Fatal(err)
-				}
-				close(conn.wrote)
-				readAnswer(t, app, "HEADOK")
-				if idle := watch.idled(); idle > quietWindow {
-					t.Fatalf("the parser waited %v on the empty socket for the record's rest; its window is %v", idle, quietWindow)
-				}
-				if _, err := appSide.Conn.Write(record[len(record)-10:]); err != nil {
-					t.Fatal(err)
-				}
-				readAnswer(t, app, "TAILOK")
-				_ = app.Close()
-				awaitEnd(t, done, "a connection the application closed")
-			})
+			app, appSide, srv, raw, watch := tlsPair(t, true, buf)
+			conn := &tlsHeld{Conn: srv, raw: raw, cut: len(head), ready: make(chan struct{}), wrote: make(chan struct{})}
+			done := make(chan error, 1)
+			go func() {
+				done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, store, models.OutgoingOptions{})
+			}()
+			readAnswer(t, app, "PONG")
+			watch.arm()
+			// Two full records.
+			if _, err := app.Write(head); err != nil {
+				t.Fatal(err)
+			}
+			close(conn.ready)
+			if !until(func() bool { return conn.at(1) }) {
+				t.Fatal("the parser never read the request's first two records")
+			}
+			// The last record, all but its last 10 bytes.
+			appSide.mu.Lock()
+			appSide.withhold = true
+			appSide.mu.Unlock()
+			if _, err := app.Write(tail); err != nil {
+				t.Fatal(err)
+			}
+			appSide.mu.Lock()
+			record := appSide.kept
+			appSide.withhold, appSide.kept = false, nil
+			appSide.mu.Unlock()
+			if _, err := appSide.Conn.Write(record[:len(record)-10]); err != nil {
+				t.Fatal(err)
+			}
+			close(conn.wrote)
+			readAnswer(t, app, "HEADOK")
+			if idle := watch.idled(); idle > quietWindow {
+				t.Fatalf("the parser waited %v on the empty socket for the record's rest; its window is %v", idle, quietWindow)
+			}
+			if _, err := appSide.Conn.Write(record[len(record)-10:]); err != nil {
+				t.Fatal(err)
+			}
+			readAnswer(t, app, "TAILOK")
+			_ = app.Close()
+			awaitEnd(t, done, "a connection the application closed")
 		})
 	}
 }

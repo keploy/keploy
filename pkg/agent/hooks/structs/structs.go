@@ -24,13 +24,13 @@ const (
 	// failure is not covered and cannot be: LoadAndAssign fails the whole
 	// object, as it already does for every other program in it.)
 	FlagKernelPortAlloc uint32 = 1 << 1
-	// FlagProvenUDP (bit 2), set under the proven switch with the UDP
+	// FlagProvenUDP (bit 2), set with the UDP
 	// watch's programs attached (udpwatch.go): the cgroup hooks register a
 	// member's non-DNS UDP sockets, report the first reply each gets in each
 	// of the watch's epochs, and refuse datagrams to UDP port 443 (QUIC), so
 	// clients fall back to TCP.
 	FlagProvenUDP uint32 = 1 << 2
-	// FlagProvenReady (bit 3), set under the proven switch with the
+	// FlagProvenReady (bit 3), set with the
 	// readiness watch's programs attached (readywatch.go): the hooks report a
 	// member's TCP listen, and count its listens, connects, process forks and
 	// execs, the evidence keploy test waits on before its first test.

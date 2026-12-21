@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -90,22 +89,15 @@ func replayConfig() *config.Config {
 // app port published on one other host port is probed there, as the tests
 // will be sent there, not at the recorded port nothing answers.
 func TestTheReadinessGateProbesWhereTheTestsGo(t *testing.T) {
-	for _, proven := range []bool{false, true} {
-		t.Run(map[bool]string{false: "switch off", true: "switch on"}[proven], func(t *testing.T) {
-			if proven {
-				t.Setenv(provenswitch.Env, "1")
-			}
-			app := newPublishedApp(t)
-			r := &Replayer{logger: zap.NewNop(), config: replayConfig(), instrumentation: app.instrumentation()}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			ready, why := r.appReady(ctx, []*models.TestCase{app.httpTest()}, "test-set-0", true, false)
-			if !ready {
-				t.Fatalf("the gate did not find the app ready (%q): it probed the recorded port %d, not host port %d where it is published", why, app.appPort, app.hostPort)
-			}
-			app.reachedSince(t, 0, "the gate")
-		})
+	app := newPublishedApp(t)
+	r := &Replayer{logger: zap.NewNop(), config: replayConfig(), instrumentation: app.instrumentation()}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ready, why := r.appReady(ctx, []*models.TestCase{app.httpTest()}, "test-set-0", true, false)
+	if !ready {
+		t.Fatalf("the gate did not find the app ready (%q): it probed the recorded port %d, not host port %d where it is published", why, app.appPort, app.hostPort)
 	}
+	app.reachedSince(t, 0, "the gate")
 }
 
 // The re-gate before a reset test is re-sent probes where the test goes.

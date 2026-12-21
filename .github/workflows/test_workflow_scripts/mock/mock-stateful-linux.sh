@@ -380,16 +380,16 @@ mocks_of() {
 has() { grep -qE "(^|[^[:alnum:]])$1([^[:alnum:],]|\$)" "$2"; }
 
 if half on; then
-echo "== 1. under the proven switch: record a counter under two tests (t1: 1,2,3  t2: 4,5) =="
+echo "== 1. record a counter under two tests (t1: 1,2,3  t2: 4,5) =="
 start_dep
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" mock record -c "python3 rec.py $PORT" --name s-proven --disable-tele 2>&1 | tee rec-proven.log
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" mock record -c "python3 rec.py $PORT" --name s-proven --disable-tele 2>&1 | tee rec-proven.log
 RC=${PIPESTATUS[0]}
 verify_ran 1 rec-proven.log || FAIL=1
 stop_dep
-[ "$RC" -eq 0 ] || { echo "FAIL: under the switch the record should pass (exit 0), got $RC"; FAIL=1; }
-grep -qx "CLAIM=v1" rec-proven.log || { echo "FAIL: under the switch the agent did not take the claim on scope protocol v1"; FAIL=1; }
-grep -q "RECORD_OK" rec-proven.log || { echo "FAIL: the record driver did not complete under the switch"; FAIL=1; }
-[ "$(mocks_of rec-proven.log)" = "5" ] || { echo "FAIL: under the switch, expected 5 recorded mocks, got $(mocks_of rec-proven.log)"; FAIL=1; }
+[ "$RC" -eq 0 ] || { echo "FAIL: the record should pass (exit 0), got $RC"; FAIL=1; }
+grep -qx "CLAIM=v1" rec-proven.log || { echo "FAIL: the agent did not take the claim on scope protocol v1"; FAIL=1; }
+grep -q "RECORD_OK" rec-proven.log || { echo "FAIL: the record driver did not complete"; FAIL=1; }
+[ "$(mocks_of rec-proven.log)" = "5" ] || { echo "FAIL: expected 5 recorded mocks, got $(mocks_of rec-proven.log)"; FAIL=1; }
 python3 - keploy/s-proven/mappings.yaml <<'PY' || FAIL=1
 import re, sys
 t = open(sys.argv[1]).read()
@@ -399,124 +399,26 @@ for block in re.split(r"\n(?=\s*- id: )", t):
     if m:
         got[m.group(1)] = len(re.findall(r"- name: (\S+)", block))
 if got != {"rec.py::t1": 3, "rec.py::t2": 2}:
-    sys.exit("FAIL: under the switch want rec.py::t1 mapped to 3 mocks and rec.py::t2 to 2, got %s" % got)
+    sys.exit("FAIL: want rec.py::t1 mapped to 3 mocks and rec.py::t2 to 2, got %s" % got)
 PY
-rm -f ran.txt
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" mock replay -c "sh -c 'echo ran > ran.txt; python3 unscoped.py $PORT'" --name s-proven --disable-tele 2>&1 | tee rep-proven.log
-RC=${PIPESTATUS[0]}
-[ "$RC" -eq 1 ] && grep -q "needs a keploy build that judges each test" rep-proven.log ||
-  { echo "FAIL: under the switch this build should refuse the replay (exit 1, saying it needs a build that judges each test), got $RC"; FAIL=1; }
-[ -e ran.txt ] && { echo "FAIL: under the switch the refused replay ran the test command"; FAIL=1; }
 
-echo "== 5. under the proven switch: record t1 calling /c once and t2 calling nothing =="
-# The replay that checks t1's consumed mock is not served again after t1's end
-# needs a build that judges each test (keploy enterprise; this one refuses it,
-# step 1), and no lane replays this shape yet. Here, only its recording.
+echo "== 2. replay the counter with dependency DOWN: each test served in exact record order =="
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" mock replay -c "python3 rec.py $PORT" --name s-proven --disable-tele 2>&1 | tee rep-proven.log
+RC=${PIPESTATUS[0]}
+verify_ran 1 rep-proven.log || FAIL=1
+[ "$RC" -eq 0 ] || { echo "FAIL: stateful replay should pass (exit 0), got $RC"; FAIL=1; }
+grep -qx "CLAIM=v1" rep-proven.log || { echo "FAIL: replay did not claim on scope protocol v1"; FAIL=1; }
+grep -q "RECORD_OK" rep-proven.log || { echo "FAIL: replay did not serve t1 (1,2,3) and t2 (4,5) in record order"; FAIL=1; }
+
+echo "== 3. record t1 calling /c once and t2 calling nothing =="
 start_dep
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" mock record -c "python3 once.py $PORT record" --name once-proven --disable-tele 2>&1 | tee rec-once-proven.log
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" mock record -c "python3 once.py $PORT record" --name once-proven --disable-tele 2>&1 | tee rec-once-proven.log
 RC=${PIPESTATUS[0]}
 verify_ran 1 rec-once-proven.log || FAIL=1
 stop_dep
-[ "$RC" -eq 0 ] && grep -q "ONCE_RECORD_OK" rec-once-proven.log || { echo "FAIL: under the switch the once record should pass (exit 0), got $RC"; FAIL=1; }
+[ "$RC" -eq 0 ] && grep -q "ONCE_RECORD_OK" rec-once-proven.log || { echo "FAIL: the once record should pass (exit 0), got $RC"; FAIL=1; }
 GOT=$(mapped_counts keploy/once-proven/mappings.yaml)
-[ "$GOT" = "once.py::t1=1 once.py::t2=0" ] || { echo "FAIL: under the switch want once.py::t1 mapped to 1 mock and once.py::t2 to none, got '$GOT'"; FAIL=1; }
-fi
-
-if half off; then
-echo "== 1'. without the switch: record the same inside a suite mark, each call with the worker's pid =="
-start_dep
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= "$RECORD_BIN" mock record -c "python3 rec.py $PORT" --name s --disable-tele 2>&1 | tee rec.log
-grep -qx "CLAIM=legacy" rec.log || { echo "FAIL: without the switch the record driver did not fall back to the scope API as it was"; FAIL=1; }
-grep -q "RECORD_OK" rec.log || { echo "FAIL: record driver did not complete"; FAIL=1; }
-[ "$(mocks_of rec.log)" = "5" ] || { echo "FAIL: expected 5 recorded mocks, got $(mocks_of rec.log)"; FAIL=1; }
-stop_dep
-
-echo "== 2. without the switch: replay unscoped, dependency DOWN: record order, then saturate =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= "$REPLAY_BIN" mock replay -c "python3 unscoped.py $PORT" --name s --disable-tele 2>&1 | tee rep-unscoped.log
-has "UNSCOPED=1,2,3,4,5,5" rep-unscoped.log || { echo "FAIL: unscoped replay did not serve 1,2,3,4,5,5 (got: $(grep -o 'UNSCOPED=[^ ]*' rep-unscoped.log))"; FAIL=1; }
-
-echo "== 3. without the switch: replay two concurrent pid-scoped workers, then a re-run, dependency DOWN =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= "$REPLAY_BIN" mock replay -c "python3 run.py $PORT" --name s --disable-tele 2>&1 | tee rep-workers.log
-has "t1=1,2,3"      rep-workers.log || { echo "FAIL: worker t1 was not served its own 1,2,3 (got: $(grep -o 't1=[0-9,A-Z:a-z]*' rep-workers.log | head -1))"; FAIL=1; }
-has "t2=4,5"        rep-workers.log || { echo "FAIL: worker t2 was not served its own 4,5 (got: $(grep -o 't2=[0-9,A-Z:a-z]*' rep-workers.log | head -1))"; FAIL=1; }
-has "t1first=1,2,3" rep-workers.log || { echo "FAIL: t1 in a new worker process was not served 1,2,3 (got: $(grep -o 't1first=[0-9,A-Z:a-z]*' rep-workers.log | head -1))"; FAIL=1; }
-has "t1again=1,2,3" rep-workers.log || { echo "FAIL: a re-run of t1 in the same process did not start its sequence over (got: $(grep -o 't1again=[0-9,A-Z:a-z]*' rep-workers.log | head -1))"; FAIL=1; }
-
-# 4a with the worker's pid, 4b with none: the same connection reused across
-# the two tests must be served each test's own recordings.
-for how in pid nopid; do
-  echo "== 4($how). without the switch: one keep-alive connection across two tests, dependency DOWN =="
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= "$REPLAY_BIN" mock replay -c "python3 keepalive.py $PORT $how" --name s --disable-tele 2>&1 | tee "rep-keepalive-$how.log"
-  has "KA_${how}_t1=1,2,3" "rep-keepalive-$how.log" || { echo "FAIL: ($how) t1 on the keep-alive connection was not served its own 1,2,3 (got: $(grep -o "KA_${how}_t1=[0-9,A-Z:a-z]*" "rep-keepalive-$how.log" | head -1))"; FAIL=1; }
-  has "KA_${how}_t2=4,5" "rep-keepalive-$how.log" || { echo "FAIL: ($how) t2 on the connection t1 opened was not served its own 4,5 (got: $(grep -o "KA_${how}_t2=[0-9,A-Z:a-z]*" "rep-keepalive-$how.log" | head -1))"; FAIL=1; }
-  has "KA_${how}_sockets=1" "rep-keepalive-$how.log" || { echo "FAIL: ($how) the client reconnected, so step 4 did not test one connection across two tests ($(grep -o "KA_${how}_sockets=[0-9]*" "rep-keepalive-$how.log" | head -1))"; FAIL=1; }
-done
-
-echo "== 5. without the switch, with the marks: t1's recording is served in t1 alone =="
-# On the worker's pid, inside its suite mark, as every call here sends: the
-# marks resolve each call's view from the open test, and a call between tests
-# has none. (A pid-less end stages the whole pool again, t1's consumed mock
-# with it, and the call between tests is served it: reported, not guarded
-# here.)
-start_dep
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= "$RECORD_BIN" mock record -c "python3 once.py $PORT record" --name once --disable-tele 2>&1 | tee rec-once.log
-RC=${PIPESTATUS[0]}
-stop_dep
-[ "$RC" -eq 0 ] && grep -q "ONCE_RECORD_OK" rec-once.log || { echo "FAIL: the once record should pass (exit 0), got $RC"; FAIL=1; }
-GOT=$(mapped_counts keploy/once/mappings.yaml)
-[ "$GOT" = "t1=1 t2=0" ] || { echo "FAIL: want t1 mapped to 1 mock and t2 to none, got '$GOT'"; FAIL=1; }
-# Consume-once mocks: KEPLOY_STRICT_MOCK_WINDOW=1 makes HTTP mocks per-test,
-# where an HTTP mock is otherwise reusable and saturates by design.
-# The control first: with t1 making no call, a call between tests misses all
-# the same: the marks serve a test's recording in its test alone, consumed or
-# not.
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= KEPLOY_STRICT_MOCK_WINDOW=1 "$REPLAY_BIN" mock replay -c "python3 once.py $PORT control" --name once --disable-tele 2>&1 | tee rep-once-control.log
-has "ONCE_control_between=MISS" rep-once-control.log ||
-  { echo "FAIL: control: with t1 making no call, the call between tests got '$(grep -o 'ONCE_control_between=[^ ]*' rep-once-control.log | head -1)', want a miss (no test is open)"; FAIL=1; }
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= KEPLOY_STRICT_MOCK_WINDOW=1 "$REPLAY_BIN" mock replay -c "python3 once.py $PORT replay" --name once --disable-tele 2>&1 | tee rep-once.log
-RC=${PIPESTATUS[0]}
-echo "the once replay exited $RC (without --strict, the test command's code)"
-has "ONCE_t1=1" rep-once.log || { echo "FAIL: t1 was not served its own recording (got: $(grep -o 'ONCE_t1=[^ ]*' rep-once.log | head -1))"; FAIL=1; }
-for who in between t3 t2; do
-  case $who in
-    between) what="made between tests" ;;
-    t3) what="in t3, a test the recording does not have" ;;
-    t2) what="in t2, which recorded no call" ;;
-  esac
-  has "ONCE_${who}=MISS" rep-once.log ||
-    { echo "FAIL: after t1 consumed the recording's one call, the call $what got '$(grep -o "ONCE_${who}=[^ ]*" rep-once.log | head -1)', want a miss"; FAIL=1; }
-done
-# keploy saw the three misses; the scope API without the switch never fails a
-# test at its end, so no end says it did.
-grep -qx 'missed: 3' keploy/once/last-replay.yaml || { echo "FAIL: the once replay's receipt does not count the 3 misses: $(grep -E '^(missed|consumed|loaded):' keploy/once/last-replay.yaml | tr '\n' ' ')"; FAIL=1; }
-grep -q "_FAILED_BY_KEPLOY=" rep-once.log && { echo "FAIL: an end answered fail on the scope API without the switch: $(grep -o 'ONCE_[a-z0-9]*_FAILED_BY_KEPLOY=.*' rep-once.log | head -1)"; FAIL=1; }
-
-# Switch-off only: OSS refuses mock replay under the switch (see the
-# header's step 6).
-echo "== 6. without the switch: a pipeline of 20 reads in one write, replayed in turn, dependency DOWN =="
-PIPE_N=20
-WANT_PIPE=$(seq -s, 1 "$PIPE_N")
-: > dep.log
-python3 dep-pipe.py "$PORT" > dep.log 2>&1 &
-DP=$!
-until grep -qx ready dep.log 2>/dev/null; do
-  kill -0 "$DP" 2>/dev/null || { echo "FAIL: the pipeline's dependency exited before it listened"; cat dep.log; exit 1; }
-  sleep 0.1
-done
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= "$RECORD_BIN" mock record -c "python3 pipe.py $PORT $PIPE_N" --name pipe --disable-tele 2>&1 | tee rec-pipe.log
-RC=${PIPESTATUS[0]}
-stop_dep
-[ "$RC" -eq 0 ] || { echo "FAIL: the pipeline record should pass (exit 0), got $RC"; FAIL=1; }
-grep -qx "PIPE=$WANT_PIPE" rec-pipe.log ||
-  { echo "FAIL: the pipeline record did not read 1..$PIPE_N (got: $(grep -o 'PIPE=[^ ]*' rec-pipe.log | head -1))"; FAIL=1; }
-# Each read of the pipeline has its mock.
-GOT_PIPE=$(grep -cE '^\s*url: \S*/counter\s*$' keploy/pipe/mocks.yaml 2>/dev/null)
-[ "${GOT_PIPE:-0}" -eq "$PIPE_N" ] || { echo "FAIL: want the pipeline's $PIPE_N reads recorded, got $GOT_PIPE mocks"; FAIL=1; }
-# Consume-once (KEPLOY_STRICT_MOCK_WINDOW=1): each read is served one
-# recording, in the order they were recorded.
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= KEPLOY_STRICT_MOCK_WINDOW=1 "$REPLAY_BIN" mock replay -c "python3 pipe.py $PORT $PIPE_N" --name pipe --disable-tele 2>&1 | tee rep-pipe.log
-grep -qx "PIPE=$WANT_PIPE" rep-pipe.log ||
-  { echo "FAIL: the pipeline's reads were not served 1..$PIPE_N in turn (got: $(grep -o 'PIPE=[^ ]*' rep-pipe.log | head -1))"; FAIL=1; }
+[ "$GOT" = "once.py::t1=1 once.py::t2=0" ] || { echo "FAIL: want once.py::t1 mapped to 1 mock and once.py::t2 to none, got '$GOT'"; FAIL=1; }
 fi
 
 [ "$FAIL" = 0 ] && echo "MOCK STATEFUL E2E: PASSED" || echo "MOCK STATEFUL E2E: FAILED"

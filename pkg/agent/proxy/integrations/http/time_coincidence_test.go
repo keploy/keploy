@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 type timedSourcesVarDb struct {
@@ -227,14 +226,13 @@ func TestVariables_TwoDistinctCreatedAtValuesCoincideUnderTimeDefault(t *testing
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			m1 := at(varMock("mock-1", "POST", "http://store/clusters", tc.firstB, 201, `{}`, tc.firstV), 1)
 			m2 := at(varMock("mock-2", "POST", "http://store/clusters", tc.secondRB, 201, `{}`, tc.secondV), 2)
 
 			h := newHTTP()
 			db := timedSourcesVarDb{varDb: &varDb{perTest: []*models.Mock{m1, m2}}, timeForm: tc.timeForm, sources: tc.sources}
 			match := func(body string) (bool, *models.Mock, *matchDiag) {
-				ok, stub, diag, err := h.match(t.Context(), liveReq("POST", "/clusters", body), db, nil, nil, nil, true, false, false, true, true)
+				ok, stub, diag, err := h.match(t.Context(), liveReq("POST", "/clusters", body), db, nil, nil, nil, true)
 				if err != nil {
 					t.Fatalf("match: %v", err)
 				}

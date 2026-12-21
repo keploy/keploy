@@ -3,7 +3,7 @@ package integrations
 import "go.keploy.io/server/v3/pkg/models"
 
 // ExactServingReader is an optional MockMemDb capability: a store that can
-// serve each test exactly its own mocks (the proven switch, design v14
+// serve each test exactly its own mocks (exact serving, design v14
 // §5.2). While it does, every read shows one view, which changes as a test
 // begins and ends, and a consume the view refuses fails: a test mock that
 // already answered, perhaps on another connection, or a mock the view no

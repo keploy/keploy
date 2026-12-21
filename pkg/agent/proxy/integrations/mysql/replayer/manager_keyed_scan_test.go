@@ -184,6 +184,16 @@ func TestExactServingServesWhatTheFullScanServes(t *testing.T) {
 // ones (every recording of the statement made with the live parameters, as
 // when all its calls bind the same values, or one recording is left): either
 // outranks every candidate of another statement.
+func withParamNoise(pool []*models.Mock) []*models.Mock {
+	out := make([]*models.Mock, len(pool))
+	for i, m := range pool {
+		cp := m.DeepCopy()
+		cp.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+		out[i] = cp
+	}
+	return out
+}
+
 func TestNoWindowCommandReadsOnlyItsStatement(t *testing.T) {
 	const n = 1000
 	pool := keyedSet(n, models.LifetimePerTest)
@@ -210,8 +220,8 @@ func TestNoWindowCommandReadsOnlyItsStatement(t *testing.T) {
 		{"COM_STMT_EXECUTE", pool, executeReq(8, fmt.Sprintf("k%d", (n-1)%500)), ofB},
 		{"COM_STMT_EXECUTE, every candidate of its parameters", sameParams, executeReq(8, "k1"), ofB},
 		// Parameters no recording bound (a value the app made at replay):
-		// only FIFO candidates, and they settle it too.
-		{"COM_STMT_EXECUTE, parameters no recording binds", pool, executeReq(8, "no-such-key"), ofB},
+		// with learned parameter noise, FIFO candidates settle it too.
+		{"COM_STMT_EXECUTE, parameters no recording binds", withParamNoise(pool), executeReq(8, "no-such-key"), ofB},
 	} {
 		s := newDiffSide(t, tc.pool)
 		s.stageNoWindow()
@@ -639,8 +649,8 @@ func TestNoWindowExecuteServesWhatTheFullScanServesAcrossTheStatementIndex(t *te
 		name: "an EXECUTE recorded without its query, first in the session tier",
 		pool: []*models.Mock{
 			diffPrepareMock("prepare", "c1", diffQueryA, 7, at(0)),
-			diffMock("unnamed", "c1", []mysql.Request{executeReq(7, "k1")}, at(1), models.LifetimeSession, "mocks"),
-			named("named", "k2", 2),
+			noisy(diffMock("unnamed", "c1", []mysql.Request{executeReq(7, "k1")}, at(1), models.LifetimeSession, "mocks")),
+			noisy(named("named", "k2", 2)),
 		},
 		live: executeReq(7, "app-made"),
 		want: "served unnamed ",

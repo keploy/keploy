@@ -7,11 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"go.keploy.io/server/v3/config"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -86,16 +84,6 @@ func TestEveryTestBeginsWithNoVariableBound(t *testing.T) {
 			t.Fatalf("after %s began a test opened with its variables %d times, want %d", test, opens, i+1)
 		}
 		_ = a.EndScopeAt(ctx, test, 0, models.BaseTime)
-	}
-}
-
-func TestATestKeepsItsVariablesWithTheSwitchOff(t *testing.T) {
-	t.Setenv(provenswitch.Env, "0")
-	p := &resetProxy{}
-	a := &Agent{logger: zap.NewNop(), Proxy: p, config: &config.Config{Agent: config.Agent{Mode: models.MODE_TEST}}}
-	_ = a.BeginScopeAt(context.Background(), "TestOrder", 0, models.BaseTime)
-	if p.resets != 0 {
-		t.Fatal("switch off: a begin forgot the variables")
 	}
 }
 
@@ -174,27 +162,19 @@ func TestVariablesAParserFollowsAreServed(t *testing.T) {
 // off.
 func TestStoreMocksStreamRefusesVariablesKeployCannotFollow(t *testing.T) {
 	vars := models.MockVariables{"id": {Recorded: "1", Bind: "body.id"}}
-	for _, tc := range []struct {
-		proven string
-		want   int
-	}{{"1", 1}, {"0", 2}} {
-		t.Run("KEPLOY_PROVEN="+tc.proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
-			RegisterHooks(&captureHook{})
-			a := newTestAgent()
-			httpVars := mkMock("http", models.HTTP, time.Time{})
-			httpVars.Spec.Variables = vars
-			pg := mkMock("pg", models.PostgresV2, time.Time{})
-			pg.Spec.Variables = vars
-			header, dec := readHeaderAndDecoder(t, encodeStreamBody(t, nil, []*models.Mock{httpVars, pg}))
-			if err := a.StoreMocksStream(context.Background(), header, dec); err != nil {
-				t.Fatal(err)
-			}
-			st := loadStorage(t, a)
-			if len(st.unfiltered) != tc.want {
-				t.Fatalf("stored %d mocks, want %d", len(st.unfiltered), tc.want)
-			}
-		})
+	RegisterHooks(&captureHook{})
+	a := newTestAgent()
+	httpVars := mkMock("http", models.HTTP, time.Time{})
+	httpVars.Spec.Variables = vars
+	pg := mkMock("pg", models.PostgresV2, time.Time{})
+	pg.Spec.Variables = vars
+	header, dec := readHeaderAndDecoder(t, encodeStreamBody(t, nil, []*models.Mock{httpVars, pg}))
+	if err := a.StoreMocksStream(context.Background(), header, dec); err != nil {
+		t.Fatal(err)
+	}
+	st := loadStorage(t, a)
+	if len(st.unfiltered) != 1 {
+		t.Fatalf("stored %d mocks, want 1", len(st.unfiltered))
 	}
 }
 

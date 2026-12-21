@@ -3,8 +3,6 @@ package manager
 import (
 	"slices"
 	"time"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // testSpan is a test case's span, [its request, its answer], in Unix
@@ -31,7 +29,7 @@ func (s TestSpan) Final() bool { return s.changed == nil }
 // for a final span: it never fires.
 func (s TestSpan) Changed() <-chan struct{} { return s.changed }
 
-// TestSpanAt reports, under the proven switch, the span of the test that owns
+// TestSpanAt reports, the span of the test that owns
 // a mock requested at t, by recorded times alone, as keploy record maps a
 // recording made without --sync (models.DeriveWindowMappings): of the test
 // cases whose span [request, answer] holds t, the one whose request came first.
@@ -112,14 +110,14 @@ func (m *SyncMockManager) TestSpanAt(t time.Time) (TestSpan, bool) {
 	return TestSpan{Start: time.Unix(0, tested.start), End: time.Unix(0, tested.end)}, true
 }
 
-// Tested notes, under the proven switch, that w's request became a test case
+// Tested notes, that w's request became a test case
 // spanning [start, end] (its request and answer, as the test case states
 // them), in a recording whose agent does not resolve its windows (made
 // without --sync): called as the test case is handed on, before its window
 // ends. A window that has left the open ones (given up, or ended) is no
 // test's here (TestSpanAt). Nil-safe.
 func (w *Window) Tested(start, end time.Time) {
-	if w == nil || !provenswitch.On() {
+	if w == nil {
 		return
 	}
 	m := w.m
@@ -130,12 +128,12 @@ func (w *Window) Tested(start, end time.Time) {
 	m.mu.Unlock()
 }
 
-// noteTestSpanLocked keeps, under the proven switch, the span of a test case
+// noteTestSpanLocked keeps, the span of a test case
 // whose window is still open, for TestSpanAt: one that ends before it starts,
 // or has no end, ends where it starts, as models.DeriveWindowMappings takes
 // it. Caller holds mu.
 func (m *SyncMockManager) noteTestSpanLocked(start, end time.Time) {
-	if !provenswitch.On() || start.IsZero() {
+	if start.IsZero() {
 		return
 	}
 	s := testSpan{start: start.UnixNano(), end: start.UnixNano()}
@@ -159,7 +157,7 @@ func (m *SyncMockManager) windowLeftLocked(w *Window) {
 	}
 }
 
-// TestScope is, under the proven switch, a test the run's test harness said
+// TestScope is, a test the run's test harness said
 // began (the scope API: keploy mock record), in a recording whose agent opens
 // no window for it, as the test answers no request of keploy's: its calls are
 // all it makes. Until it ends, a mock requested at or after its begin may be
@@ -175,11 +173,8 @@ type TestScope struct {
 	ended   bool
 }
 
-// BeginTestScope opens, under the proven switch, the scope of a test that
-// began at start (TestScope). nil with the switch off, a zero start, or a nil
-// manager: nothing waits on it, and its End notes nothing.
 func (m *SyncMockManager) BeginTestScope(start time.Time) *TestScope {
-	if m == nil || start.IsZero() || !provenswitch.On() {
+	if m == nil || start.IsZero() {
 		return nil
 	}
 	s := &TestScope{m: m, start: start}

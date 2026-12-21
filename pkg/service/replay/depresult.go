@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -181,7 +180,7 @@ func eligibleExpectedEntries(
 // a kind left out of one side only makes every test that maps one of its
 // mocks look like it lost a dependency.
 //
-// Under the proven switch the expected side keeps every data-plane mock,
+// the expected side keeps every data-plane mock,
 // session-tier ones included (excludedFromTestMockAssertion), so the consumed
 // side must keep them too, or an untagged HTTP mock the test did consume would
 // read as unconsumed. Only the excluded kinds and the recorder-tagged
@@ -198,10 +197,7 @@ func consumedOutsideAssertion(m models.MockState) bool {
 	if m.ReadThrough {
 		return true
 	}
-	if provenswitch.On() {
-		return models.ExcludedFromDependencyAssertion(m.Kind) || ((m.Type == "config" || m.Type == "connection") && !m.DataPlane)
-	}
-	return models.ExcludedFromDependencyAssertion(m.Kind) || isReusableTierState(m)
+	return models.ExcludedFromDependencyAssertion(m.Kind) || ((m.Type == "config" || m.Type == "connection") && !m.DataPlane)
 }
 
 // buildDepResults is the first writer of models.Result.DepResult
@@ -794,11 +790,9 @@ func attachDepResults(
 	// run, which omitempty then keeps off the wire entirely.
 	tcResult.Result.DepsChecked = dep.Checked
 	tcResult.Result.DepsConsumed = dep.Consumed
-	// Under the proven switch each unconsumed test mock fails the test, and
+	// each unconsumed test mock fails the test, and
 	// its name is the evidence (unconsumed_mock).
-	if provenswitch.On() {
-		tcResult.FailureInfo.UnconsumedMocks = dep.Missing
-	}
+	tcResult.FailureInfo.UnconsumedMocks = dep.Missing
 
 	missingNames = models.MissingDepNames(dep.Rows)
 	if len(missingNames) == 0 {
@@ -865,18 +859,8 @@ func recordUnexercised(set map[string]models.TestStatus, name string, status mod
 // verdict, so the log tells the user which knob to look at instead of pointing
 // them at re-recording.
 func vetoFlagName(depAssertFail, strictFailure bool) string {
-	if (depAssertFail || strictFailure) && provenswitch.On() {
-		// Under the switch the veto holds whatever the flags say: it is the
-		// switch that keeps the test FAILED, so the switch is named, alone.
-		return provenswitch.Env + "=1"
-	}
-	switch {
-	case depAssertFail && strictFailure:
-		return "--assert-dependencies, --strict-failure"
-	case depAssertFail:
-		return "--assert-dependencies"
-	case strictFailure:
-		return "--strict-failure"
+	if depAssertFail || strictFailure {
+		return "exact serving"
 	}
 	return ""
 }
@@ -977,7 +961,7 @@ func dependencyAssertionInertReason(instrument, useMappingBased, isMappingEnable
 // depInertStreamingReason is compared by identity in
 // dependencyAssertionInertMessage to pick the scope-accurate message, so it
 // lives as a constant rather than an inline string.
-const depInertStreamingReason = "this test set contains streaming test cases (server-sent events, NDJSON or multipart by their Content-Type, and application/stream+json under KEPLOY_PROVEN=1, or a text or binary body the recording kept as frames), which are replayed in a deferred pass that writes no dependency rows and runs no dependency assertion: those test cases cannot be failed by the flag, however healthy the mapping is"
+const depInertStreamingReason = "this test set contains streaming test cases (server-sent events, NDJSON or multipart by their Content-Type, and application/stream+json, or a text or binary body the recording kept as frames), which are replayed in a deferred pass that writes no dependency rows and runs no dependency assertion: those test cases cannot be failed by the flag, however healthy the mapping is"
 
 // depInertConsumedFetchReason names the state where the assertion is fully
 // armed — instrument mode, mapping enabled, a usable mappings.yaml — and the
@@ -1060,25 +1044,18 @@ func dependencyAssertionInertMessage(reason string) string {
 //
 // The message is chosen from the reason (dependencyAssertionInertMessage)
 // because the scopes are not the same claim.
-func (r *Replayer) warnDependencyAssertionInert(testSetID string, useMappingBased, isMappingEnabled, consumedFetchFailed, deferredStreaming, noEligibleDeps bool, warned *bool) {
-	if !r.assertTestMocks() || warned == nil || *warned {
+func (r *Replayer) warnDependencyAssertionInert(testSetID string, useMappingBased, isMappingEnabled, consumedFetchFailed, _, noEligibleDeps bool, warned *bool) {
+	if warned == nil || *warned {
 		return
 	}
-	if provenswitch.On() {
-		// Under the proven switch the streaming pass judges its tests on
-		// their test mocks too (unconsumedTestMocks): it is not inert there.
-		deferredStreaming = false
-	}
-	reason := dependencyAssertionInertReason(r.instrument, useMappingBased, isMappingEnabled, consumedFetchFailed, deferredStreaming, noEligibleDeps)
+	// The streaming pass judges its tests on their test mocks too.
+	reason := dependencyAssertionInertReason(r.instrument, useMappingBased, isMappingEnabled, consumedFetchFailed, false, noEligibleDeps)
 	if reason == "" {
 		return
 	}
 	*warned = true
 	msg := dependencyAssertionInertMessage(reason)
-	if provenswitch.On() {
-		// It is the switch that asks for the assertion, whatever the flags.
-		msg = provenswitch.Env + "=1" + strings.TrimPrefix(msg, "--assert-dependencies")
-	}
+	msg = "dependency assertion" + strings.TrimPrefix(msg, "--assert-dependencies")
 	r.logger.Warn(msg,
 		zap.String("testset", testSetID),
 		zap.String("reason", reason))
@@ -1176,7 +1153,7 @@ func (r *Replayer) warnUnexercisedDependencies(testSetID string, tests map[strin
 	if passed == 0 {
 		return
 	}
-	r.logger.Warn("some tests did not exercise a dependency their recording says they use, and were not failed for it (run with --assert-dependencies to fail on this). Note that an outgoing call made AFTER the response is written is not attributable to this test's window",
+	r.logger.Warn("some tests did not exercise a dependency their recording says they use. Note that an outgoing call made AFTER the response is written is not attributable to this test's window",
 		zap.String("testset", testSetID),
 		zap.Int("tests", len(names)),
 		zap.Int("responseStillMatched", passed),

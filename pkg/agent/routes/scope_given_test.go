@@ -12,7 +12,6 @@ import (
 	"go.uber.org/zap"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // givingSvc is a wire service that takes givens: it records each request and
@@ -35,7 +34,6 @@ func (s *givingSvc) ProvenGive(_ context.Context, req models.GivenReq) (models.G
 // answers with the variable keploy holds it as; off the switch the path is
 // the plain 404 it was before it existed, for every method.
 func TestAGivenReachesTheServiceUnderTheSwitchOnly(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &givingSvc{}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	rec := call(t, a.HandleScopeGiven, `{"name":"app","value":"app-1761609600123456789","source":"tests/e2e/apps_test.go:20"}`)
@@ -52,21 +50,11 @@ func TestAGivenReachesTheServiceUnderTheSwitchOnly(t *testing.T) {
 	require.Equal(t, http.StatusMethodNotAllowed, rec.Code)
 	require.Equal(t, http.MethodPost, rec.Header().Get("Allow"))
 	require.Len(t, svc.gave, 1)
-
-	t.Setenv(provenswitch.Env, "")
-	for _, method := range []string{http.MethodPost, http.MethodGet} {
-		rec := httptest.NewRecorder()
-		a.HandleScopeGiven(rec, httptest.NewRequest(method, "/agent/scope/given", strings.NewReader(`{"name":"app","value":"v"}`)))
-		require.Equal(t, http.StatusNotFound, rec.Code, method)
-		require.Equal(t, "404 page not found\n", rec.Body.String(), method)
-	}
-	require.Len(t, svc.gave, 1, "off the switch nothing reaches the service")
 }
 
 // A given the service refuses, or whose body keploy cannot read, is a JSON
 // wire error recorded for the run's verdict to name.
 func TestARefusedGivenIsTheRunsRefusal(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &givingSvc{giveErr: &models.ScopeError{Status: http.StatusUnprocessableEntity, Code: models.ScopeErrNotOpen, Message: "no test was open", Remedy: "give it inside a test"}}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	rec := call(t, a.HandleScopeGiven, `{"name":"app","value":"v"}`)
@@ -90,7 +78,6 @@ func TestARefusedGivenIsTheRunsRefusal(t *testing.T) {
 // An agent whose service cannot take a given says so on the wire: the test's
 // value would otherwise check nothing.
 func TestAnAgentThatCannotTakeAGivenSaysSo(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &refusingSvc{}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	rec := call(t, a.HandleScopeGiven, `{"name":"app","value":"v"}`)
@@ -123,7 +110,6 @@ func TestScopeTableCarriesTheRecordedGivens(t *testing.T) {
 		a.HandleScopeTable(rec, httptest.NewRequest(http.MethodPost, "/agent/scope/table", strings.NewReader(body)))
 		return rec
 	}
-	t.Setenv(provenswitch.Env, "1")
 	svc := &givenTableSvc{}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	rec := post(a, body)
@@ -138,9 +124,4 @@ func TestScopeTableCarriesTheRecordedGivens(t *testing.T) {
 	// that has none.
 	require.Equal(t, http.StatusNotImplemented, post(&Agent{logger: zap.NewNop(), svc: &poolSvc{}}, body).Code)
 	require.Equal(t, http.StatusOK, post(&Agent{logger: zap.NewNop(), svc: &poolSvc{}}, `{"mappings":{},"pool":{}}`).Code)
-
-	t.Setenv(provenswitch.Env, "")
-	svc = &givenTableSvc{}
-	require.Equal(t, http.StatusOK, post(&Agent{logger: zap.NewNop(), svc: svc}, body).Code)
-	require.False(t, svc.set, "off the switch the givens are not read")
 }

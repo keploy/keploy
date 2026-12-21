@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -51,7 +50,6 @@ func TestARefusedConnectionsLossListsItsHostWithTheConnectionsTag(t *testing.T) 
 // process keploy cannot name) or held until the counts are read (one that has
 // sent no call through keploy's certificate yet, under the proven switch).
 func TestAnAbandonedHandshakesLossListsItsHostWithItsLinesTag(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	keys := models.NewLogKeySession()
 	ctx := models.WithLogKeySession(context.Background(), keys)
 	for _, tgid := range []uint32{0, 7} {

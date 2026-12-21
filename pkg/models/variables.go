@@ -21,7 +21,7 @@ import (
 // that hold the value of a test variable: a value the application makes anew
 // on every run and carries from where it first appears into later calls (an id
 // it mints, a token it signs). The learn step writes it; the recording keeps
-// the bytes it was recorded with. Replay reads it only under the proven switch
+// the bytes it was recorded with. Replay reads it
 // (package variables says how a replay follows it).
 //
 // On disk, a top-level block of the mock document:
@@ -2355,7 +2355,7 @@ type VariableBinding struct {
 	// (variables.WordRuns); WordRunRecorded is the same words as its
 	// recording holds them, and WordRunAt is the index of the binding's own
 	// word among them. A binding of a value whole has
-	// none. Under the proven switch, two word bindings share a live value as
+	// none. two word bindings share a live value as
 	// two variables only where, set side by side at that word, the spans
 	// show it equal by chance (variables.TwoValues).
 	WordRun         string `json:"wordRun,omitempty" yaml:"wordRun,omitempty"`

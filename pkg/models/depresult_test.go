@@ -296,7 +296,7 @@ func TestDepVocabularyLiterals(t *testing.T) {
 		{DepNameSuffixPresence, "(presence)", "DepNameSuffixPresence"},
 		{DepSummaryIndex, "*", "DepSummaryIndex"},
 		{DepNoticePrefix, "DEPENDENCY NOT EXERCISED:", "DepNoticePrefix"},
-		{DepNoticeHint, "reported only — run with --assert-dependencies to fail on this", "DepNoticeHint"},
+		{DepNoticeHint, "reported only — recorded dependency was not observed during this test's window", "DepNoticeHint"},
 		{DepTypeHTTP, "http", "DepTypeHTTP"},
 		{DepTypePostgres, "postgres", "DepTypePostgres"},
 		{DepTypeGRPC, "grpc", "DepTypeGRPC"},
@@ -545,7 +545,7 @@ func TestFormatDepNotice(t *testing.T) {
 			name: "the rendered line is byte-stable (grep contract)",
 			deps: []DepResult{missing("deps[0] postgres INSERT (presence)")},
 			want: "DEPENDENCY NOT EXERCISED: deps[0] postgres INSERT (presence) " +
-				"(reported only — run with --assert-dependencies to fail on this)\n",
+				"(reported only — recorded dependency was not observed during this test's window)\n",
 		},
 	}
 	for _, tt := range tests {

@@ -200,12 +200,11 @@ func TestTheProbeTargetOfASetIsItsDialledAddressWhateverItsTestsKind(t *testing.
 // answers is no app (keploy/enterprise#3693: Docker's port proxy). Exercises Replayer.appReady end-to-end with KEPLOY_PROVEN off so
 // the wiring through probeTargetForSet and gateOnAppAddress is pinned too.
 func TestAGRPCSetWaitsForItsRecordedAddressToAccept(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "")
 	port := testnet.SharedPort(t)
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	cfg := &config.Config{}
 	cfg.Test.Host = "127.0.0.1"
-	cfg.Test.HealthPollTimeout = 60 * time.Second
+	setTestHealthPollTimeout(t, 60*time.Second)
 
 	ctx, cancel := context.WithCancel(pkg.EndsWithApp(context.Background()))
 	done := make(chan struct{})

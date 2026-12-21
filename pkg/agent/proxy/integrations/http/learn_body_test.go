@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // learnBodies are request bodies, each of its content type, that the random
@@ -253,7 +252,6 @@ func TestALearnedCallLeavesWhenItsContextEndsBeforeItsBucketIsFiled(t *testing.T
 // where nothing the recording learned excuses a leaf of its body, and its
 // body is no form and no multipart body.
 func TestLearnPrintFilesOnlyABodyTheLearnStepComparesPlainly(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	one := func(a, b string) bool {
 		x, okx := learnPrint([]byte(a))
 		y, oky := learnPrint([]byte(b))

@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // notJudgedReport is a set whose test-1 passed and whose test-2's row says
@@ -152,15 +151,11 @@ func TestJUnitRendersTheProvenEvidenceOfASetRunUnderTheSwitch(t *testing.T) {
 	report := func(proven bool) map[string]*models.TestReport {
 		return map[string]*models.TestReport{"test-set-0": {Total: 1, Failure: 1, Proven: proven, Tests: []models.TestResult{failed}}}
 	}
-	t.Setenv(provenswitch.Env, "")
 	body := buildJUnitSuites(report(true)).Suites[0].Cases[0].Failure.Text
 	for _, want := range []string{"call with no recorded answer: HTTP POST /charges", "recorded call not made: mock mock-7 (Http)"} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("a set run under the switch, rendered without it: the failure does not say %q:\n%s", want, body)
+			t.Fatalf("the failure does not say %q:\n%s", want, body)
 		}
-	}
-	if body := buildJUnitSuites(report(false)).Suites[0].Cases[0].Failure.Text; strings.Contains(body, "no recorded answer") || strings.Contains(body, "mock-7") {
-		t.Fatalf("a set run without the switch: the failure changed:\n%s", body)
 	}
 }
 

@@ -8,12 +8,11 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
 // The capture losses of an earlier test set that the agent found only after
-// that set had ended (under the proven switch): with the application kept
+// that set had ended (): with the application kept
 // across sets, a connection a set used can close, with bytes it wrote lost or
 // untold, after the set's last read. keploy test starts each set's session
 // with the set's name and the run's token (models.TestSetSession), and the
@@ -122,7 +121,7 @@ func (r *Replayer) takeEarlierSetLosses(owned []models.OwnedCaptureLoss, readIn 
 		if l.sameSet() {
 			found = "keploy found, only after it began this test set's session on its agent again (for a later attempt of the set, or to register its mocks again part way through it), that " + lossOfASetsEarlierSession(l.loss.Loss)
 		}
-		r.logger.Error("test run not judged: "+found+" ("+provenswitch.Env+"=1)",
+		r.logger.Error("test run not judged: "+found+"",
 			zap.String("made-in-test", l.loss.Test),
 			zap.String("made-in-test-set", l.loss.Set),
 			zap.String("read-in-test-set", l.readIn),
@@ -172,7 +171,7 @@ func (r *Replayer) passesEarlierSetLosses(pass bool) bool {
 	if len(late) == 0 {
 		return pass
 	}
-	r.logger.Error("test run not judged: "+earlierSetLossesWhy(late)+" ("+provenswitch.Env+"=1)",
+	r.logger.Error("test run not judged: "+earlierSetLossesWhy(late)+"",
 		zap.String("next_step", "run each test set named again; check the agent's log for why each connection ended"))
 	r.completeTestReportMu.Lock()
 	for _, l := range late {

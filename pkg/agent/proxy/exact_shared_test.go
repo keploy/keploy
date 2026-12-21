@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // sharedCache is a parser's index of the shared part of an open test's reads
@@ -151,7 +150,6 @@ type sharedWalk struct {
 // recordings. A test's open with the worker scope and learning unchanged
 // builds nothing again.
 func walkSharedIndex(t *testing.T, w sharedWalk) {
-	t.Setenv(provenswitch.Env, "1")
 	rng := rand.New(rand.NewSource(w.seed))
 	const tests, perTest = 5, 4
 	var staged []*models.Mock
@@ -423,7 +421,6 @@ func TestASharedIndexIsTheReadUnderKeptLearning(t *testing.T) {
 // moves its kind's stored generation, so an index built before the update
 // reads the copy after it, never the value it replaced.
 func TestASharedIndexReadsTheValueAnUpdateStored(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	cfg := configMock("cfg", 0)
 	mm := stagedManager(t, nil, []*models.Mock{cfg, httpCall("other", time.Second, "/other")})
 	mm.ServeExactPool("k", nil)
@@ -460,7 +457,6 @@ func TestASharedIndexReadsTheValueAnUpdateStored(t *testing.T) {
 // SharedGen is built once, and each test reads only its own recordings
 // besides it. Counted: builds and the recordings filed by them.
 func TestATestsOpenDoesNotRebuildTheSharedIndex(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const tests, own, shared = 20, 3, 200
 	var staged, session []*models.Mock
 	byTest := make([][]*models.Mock, tests)
@@ -531,7 +527,6 @@ func TestATestsOpenDoesNotRebuildTheSharedIndex(t *testing.T) {
 // again in B. The index must hold them: it is built with what a view spent
 // kept, and a lookup drops what MockSpent reports.
 func TestASpendInOneTestIsReadAgainInTheNextThroughTheSharedIndex(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	a := httpCall("a0", time.Millisecond, "/a")
 	a.TestModeInfo.Lifetime = models.LifetimePerTest
 	b := httpCall("b0", 2*time.Millisecond, "/b")

@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func TestBuilder_RendersFieldDiffsAndDefaults(t *testing.T) {
@@ -103,10 +102,8 @@ func TestBuilderFoldsTheDiffsOfOneName(t *testing.T) {
 // the switch, and outside HTTP, every diff is a cause and the order is kept.
 func TestBuilder_FieldDiffCapKeepsTheCausesFirst(t *testing.T) {
 	diffs := []models.MockFieldDiff{{Path: "header.Referer", Kind: models.DiffKindMissingInLive}}
-	var carried []string
 	for i := 0; i < maxFieldDiffs; i++ {
 		path := fmt.Sprintf("header.X-H%02d", i)
-		carried = append(carried, path)
 		diffs = append(diffs, models.MockFieldDiff{Path: path, Kind: models.DiffKindMissingInMock})
 	}
 	diffs = append(diffs,
@@ -121,14 +118,12 @@ func TestBuilder_FieldDiffCapKeepsTheCausesFirst(t *testing.T) {
 	}
 	inOrder := paths(diffs[:maxFieldDiffs])
 	for _, c := range []struct {
-		name, protocol, proven string
-		want                   []string
+		name, protocol string
+		want           []string
 	}{
-		{"HTTP without the switch", ProtocolHTTP, "", slices.Concat([]string{"header.Referer", "header.Content-Type", "body.new"}, carried[:maxFieldDiffs-3])},
-		{"HTTP under the switch", ProtocolHTTP, "1", inOrder},
-		{"outside HTTP", ProtocolGeneric, "", inOrder},
+		{"HTTP", ProtocolHTTP, inOrder},
+		{"outside HTTP", ProtocolGeneric, inOrder},
 	} {
-		t.Setenv(provenswitch.Env, c.proven)
 		r := NewReport(c.protocol, "POST /x").WithClosest("m", diffs).Build()
 		if got := paths(r.FieldDiffs); !slices.Equal(got, c.want) {
 			t.Errorf("%s: the report carries %v; want %v", c.name, got, c.want)
@@ -168,20 +163,17 @@ func TestBuilder_HintNamesOnlyFieldsTheReportCarries(t *testing.T) {
 		{name: "25 body fields drifted", diffs: idDrifts(25), noise: true},
 		{name: "a dotted header name with an ID drifted", diffs: []models.MockFieldDiff{{Path: "header.X." + id(0), Kind: models.DiffKindValueChanged, Expected: "a", Actual: "b"}}},
 	} {
-		for _, proven := range []string{"", "1"} {
-			t.Setenv(provenswitch.Env, proven)
-			r := NewReport(ProtocolHTTP, "POST /x").WithClosest("m", c.diffs).Build()
-			if got := strings.Contains(r.NextSteps, "test.globalNoise"); got != c.noise {
-				t.Errorf("%s (switch %q): hint %q offers noise: %v; want %v", c.name, proven, r.NextSteps, got, c.noise)
-			}
-			if got := strings.HasPrefix(r.NextSteps, "Request structure changed"); got != c.structure {
-				t.Errorf("%s (switch %q): hint %q is the structure-change one: %v; want %v", c.name, proven, r.NextSteps, got, c.structure)
-			}
-			next := models.UnmatchedCall{FieldDiffs: r.FieldDiffs, NextSteps: r.NextSteps}.SanitizedNextStep()
-			for i := range c.diffs {
-				if strings.Contains(next, id(i)) {
-					t.Errorf("%s (switch %q): the sanitized next step %q names %s", c.name, proven, next, id(i))
-				}
+		r := NewReport(ProtocolHTTP, "POST /x").WithClosest("m", c.diffs).Build()
+		if got := strings.Contains(r.NextSteps, "test.globalNoise"); got != c.noise {
+			t.Errorf("%s: hint %q offers noise: %v; want %v", c.name, r.NextSteps, got, c.noise)
+		}
+		if got := strings.HasPrefix(r.NextSteps, "Request structure changed"); got != c.structure {
+			t.Errorf("%s: hint %q is the structure-change one: %v; want %v", c.name, r.NextSteps, got, c.structure)
+		}
+		next := models.UnmatchedCall{FieldDiffs: r.FieldDiffs, NextSteps: r.NextSteps}.SanitizedNextStep()
+		for i := range c.diffs {
+			if strings.Contains(next, id(i)) {
+				t.Errorf("%s: the sanitized next step %q names %s", c.name, next, id(i))
 			}
 		}
 	}

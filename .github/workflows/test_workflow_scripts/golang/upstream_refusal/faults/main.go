@@ -107,7 +107,7 @@ func saw(err error) string {
 
 // outcome is the application's answer: JSON, so that keploy test compares
 // it whole in every mode (keploy compares a non-JSON body only under
-// --compare-all or the proven switch).
+// --compare-all or exact serving).
 type outcome struct {
 	Shape  string `json:"shape"`
 	Saw    string `json:"saw,omitempty"`

@@ -16,7 +16,6 @@ import (
 	keployPkg "go.keploy.io/server/v3/pkg"
 	httpMatcher "go.keploy.io/server/v3/pkg/matcher/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )
@@ -436,9 +435,7 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 		outOpts.MongoPassword = r.config.Test.MongoPassword
 		outOpts.SQLDelay = time.Duration(r.config.Test.Delay) * time.Second
 		outOpts.DisableAutoHeaderNoise = r.config.Test.DisableAutoHeaderNoise
-		outOpts.MockNoiseDetection = r.config.Test.NoiseDetection()
 		outOpts.MockNoiseStrict = r.config.Test.NoiseStrict()
-		outOpts.DisableStatefulMocks = r.config.Test.DisableStatefulMocks
 		outOpts.DisableMockCorrelation = r.config.Test.DisableMockCorrelation
 		outOpts.MysqlPorts = r.config.MysqlPorts
 		outOpts.DisableMysqlAutoDetect = r.config.DisableMysqlAutoDetect
@@ -479,55 +476,11 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 	// The mocks the set's worker-mock rules / curated-background marked, served
 	// to every step as session mocks (models.ServeWorkerScopeAsSession): added
 	// once to the set-load maps (not merged into every test's startupMockNames /
-	// MockMapping) so mapping-mode IsFiltered preference holds via
-	// IsSessionMapped without O(T*C) MockMapping bloat. Curated entries only
-	// promote when IsCuratedReadOnlyMock && !IsMessageDelivery; entries that
-	// fail closed stay in filtered and are not added to workerMockSet.
-	workerRuleMocks, curatedMocks := r.workerScopeNames(gCtx, testSetID)
-	if len(workerRuleMocks)+len(curatedMocks) > 0 {
-		if mocksThatHaveMappings == nil {
-			mocksThatHaveMappings = make(map[string]bool, len(workerRuleMocks)+len(curatedMocks))
-		}
-		if mocksWeNeed == nil {
-			mocksWeNeed = make(map[string]bool, len(workerRuleMocks)+len(curatedMocks))
-		}
-		for _, n := range workerRuleMocks {
-			mocksThatHaveMappings[n] = true
-			mocksWeNeed[n] = true
-		}
-		for _, n := range curatedMocks {
-			mocksThatHaveMappings[n] = true
-			mocksWeNeed[n] = true
-		}
-	}
-
 	// Disk fetch uses the widest window; per-test containment is
 	// enforced by the agent via UpdateMockParams at step time.
 	filtered, unfiltered, skipped, err := r.loadMocks(gCtx, testSetID, mocksThatHaveMappings, mocksWeNeed)
 	if err != nil {
 		return nil, err
-	}
-	filtered, unfiltered = models.ServeWorkerScopeAsSession(filtered, unfiltered, workerRuleMocks, curatedMocks)
-
-	var workerMockSet map[string]struct{}
-	if len(workerRuleMocks) > 0 || len(curatedMocks) > 0 {
-		workerMockSet = make(map[string]struct{}, len(workerRuleMocks)+len(curatedMocks))
-		for _, n := range workerRuleMocks {
-			workerMockSet[n] = struct{}{}
-		}
-		if len(curatedMocks) > 0 {
-			curatedWant := make(map[string]struct{}, len(curatedMocks))
-			for _, n := range curatedMocks {
-				curatedWant[n] = struct{}{}
-			}
-			for _, m := range unfiltered {
-				if m != nil && m.TestModeInfo.IsSessionMapped {
-					if _, ok := curatedWant[m.Name]; ok {
-						workerMockSet[m.Name] = struct{}{}
-					}
-				}
-			}
-		}
 	}
 
 	// mockKindByName lets the mismatch-reporting path filter DNS
@@ -565,9 +518,6 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 	}
 
 	if err := r.instrumentation.MakeAgentReadyForDockerCompose(gCtx); err != nil {
-		if errors.Is(err, provenswitch.ErrAgentSwitch) {
-			return nil, err
-		}
 		r.logger.Debug("failed to mark agent ready", zap.Error(err))
 	}
 
@@ -590,7 +540,7 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 		MockMapping:        []string{},
 		UseMappingBased:    useMappingBased,
 		TotalConsumedMocks: map[string]models.MockState{},
-		StrictMockWindow:   r.strictMockWindow(),
+		StrictMockWindow:   true,
 	}
 	if err := r.instrumentation.UpdateMockParams(gCtx, initialParams); err != nil {
 		return nil, fmt.Errorf("failed to set initial mock filter params: %w", err)
@@ -605,23 +555,12 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 		id:               testSetID,
 		mappings:         mappings,
 		startupMockNames: startupMockNames,
-		workerMockNames:  workerMockSet,
 		mockKindByName:   mockKindByName,
 		useMappingBased:  useMappingBased,
 		totalConsumed:    map[string]models.MockState{},
 		perTestRegion:    keployPkg.PerTestRegion(filtered),
 		cleanup:          cleanup,
 	}, nil
-}
-
-// strictMockWindow resolves the strict-window flag. cfg==nil
-// (embedders) follows the shipped default of true; the agent-side env
-// override KEPLOY_STRICT_MOCK_WINDOW=0 still wins.
-func (r *Runner) strictMockWindow() bool {
-	if r.config == nil {
-		return true
-	}
-	return r.config.Test.StrictMockWindow
 }
 
 // loadMocks returns the test set's per-test and session pools over the widest
@@ -660,44 +599,6 @@ func (r *Runner) loadMocksPerPool(ctx context.Context, testSetID string, mocksTh
 		return nil, nil, nil, fmt.Errorf("failed to get unfiltered mocks: %w", err)
 	}
 	return filtered, unfiltered, nil, nil
-}
-
-// workerRuleNames returns the combined session-served worker mock names
-// (user worker-rule entries and curated-background entries).
-func (r *Runner) workerRuleNames(ctx context.Context, testSetID string) []string {
-	rules, curated := r.workerScopeNames(ctx, testSetID)
-	if len(rules) == 0 && len(curated) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(rules)+len(curated))
-	out = append(out, rules...)
-	out = append(out, curated...)
-	return out
-}
-
-// workerScopeNames returns the set's user worker-rule mock names and two-pass
-// curated-background mock names separately: none under the proven switch, which
-// serves the worker scope on its own rules (the runner always serves through an
-// agent, so the switch alone is keploy test's exact serving), none with mapping
-// disabled, and none from a store that cannot read the whole mapping or on read
-// error (which costs those mocks, not the run).
-func (r *Runner) workerScopeNames(ctx context.Context, testSetID string) (workerRule, curated []string) {
-	if r.mappingDB == nil || provenswitch.On() || (r.config != nil && r.config.DisableMapping) {
-		return nil, nil
-	}
-	mr, ok := r.mappingDB.(interface {
-		GetMapping(ctx context.Context, testSetID string) (*models.Mapping, error)
-	})
-	if !ok {
-		return nil, nil
-	}
-	m, err := mr.GetMapping(ctx, testSetID)
-	if err != nil {
-		r.logger.Debug("failed to read the worker mocks from mappings; continuing without them",
-			zap.String("testSetID", testSetID), zap.Error(err))
-		return nil, nil
-	}
-	return m.WorkerRuleMockNames(), m.CuratedBackgroundMockNames()
 }
 
 // loadMappingsForSet returns the full per-test-case mapping and the
@@ -820,7 +721,7 @@ func (r *Runner) sendPerTestParams(ctx context.Context, setup *testSetSetup, exp
 		UseMappingBased:    setup.useMappingBased,
 		MockMapping:        expected,
 		TotalConsumedMocks: setup.snapshotConsumed(r.agentReadsConsumedPerTestOnly()),
-		StrictMockWindow:   r.strictMockWindow(),
+		StrictMockWindow:   true,
 	}
 	return r.instrumentation.UpdateMockParams(ctx, params)
 }

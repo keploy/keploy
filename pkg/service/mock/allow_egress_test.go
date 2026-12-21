@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -18,7 +17,6 @@ import (
 // test does, so `--allow-egress dns` opens the same egress on both replays and
 // a replay without it keeps a DNS miss inside its own network.
 func TestMockReplayHandsAllowEgressToTheAgent(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	for _, allow := range [][]string{nil, {models.AllowEgressDNS}} {
 		instr := newRunnerInstr(t)
 		repo := t.TempDir()

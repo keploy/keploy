@@ -25,12 +25,11 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/bindaddr"
 )
 
-// The proven switch's readiness watch (keploy/ebpf k_ready.h; design v14
+// Exact serving's readiness watch (keploy/ebpf k_ready.h; design v14
 // §8.4, row W6). keploy test fires its first test once the application
 // listens where that test dials, never after a time, and calls a start that
 // makes no progress across its watchdog's count a stall. The kernel reports
@@ -43,7 +42,7 @@ import (
 // container's main process and its descendants, of the containers in the
 // agent's network namespace, which the application shares, but the
 // agent's own: what an exec into a container starts (a docker exec, a
-// healthcheck) is no member. Only under KEPLOY_PROVEN: the agent then sets
+// healthcheck) is no member. Only: the agent then sets
 // FlagProvenReady and attaches the bind and connect programs and the fork,
 // exec and exit tracepoints, which today's users never run.
 
@@ -101,12 +100,11 @@ type readyWatch struct {
 	cpu cpuTally
 }
 
-// startProvenReady starts the readiness watch under the proven switch, for
-// keploy test only, and returns the agent-info flag that turns the kernel's
-// side on: the programs first, then the flag. With the switch off nothing is
-// attached and no flag is returned.
+// StartProvenReady starts the readiness watch for keploy test only, and
+// returns the agent-info flag that turns the kernel's side on: the programs
+// first, then the flag.
 func (h *Hooks) startProvenReady(cg string, docker bool, mode models.Mode) (uint32, error) {
-	if !provenswitch.On() || mode != models.MODE_TEST {
+	if mode != models.MODE_TEST {
 		// Only keploy test waits on it: elsewhere its fork and exec
 		// tracepoints would run on every process for no reader.
 		return 0, nil
@@ -331,13 +329,13 @@ func (w *readyWatch) snapshot(clientPID uint32, clientPIDNS string, since uint64
 	return out, nil
 }
 
-// registerSelf has the kernel record the agent's mount namespace
-// (ready_agent_mntns): one TCP bind of the agent's own, once the switch's
-// flag is set, in Docker mode (native mode's members are the client's
-// descendants, whatever their namespaces). There what runs in the agent's
-// container (keploy-agent's healthcheck, an exec every interval) shares the
-// application's network namespace, and until the kernel knows the agent's
-// container it takes nothing for a member.
+// RegisterSelf has the kernel record the agent's mount namespace
+// (ready_agent_mntns): one TCP bind of the agent's own, once 's flag is set,
+// in Docker mode (native mode's members are the client's descendants, whatever
+// their namespaces). There what runs in the agent's container (keploy-agent's
+// healthcheck, an exec every interval) shares the application's network
+// namespace, and until the kernel knows the agent's container it takes nothing
+// for a member.
 func (w *readyWatch) registerSelf() error {
 	if !w.docker {
 		return nil
@@ -716,14 +714,14 @@ func clearMap(m *ebpf.Map) error {
 }
 
 // AppReadiness is what the readiness watch knows now (models.AppReadiness),
-// of the listens from since on: under the proven switch only; an error is
+// of the listens from since on: only; an error is
 // "unknown".
 func (h *Hooks) AppReadiness(since uint64) (models.AppReadiness, error) {
 	h.readyMu.Lock()
 	w := h.ready
 	h.readyMu.Unlock()
 	if w == nil {
-		return models.AppReadiness{}, fmt.Errorf("%w: this agent watches no application's readiness (%s is not set on it, or it does not run keploy test)", models.ErrReadinessUnsupported, provenswitch.Env)
+		return models.AppReadiness{}, fmt.Errorf("%w: this agent watches no application's readiness (it does not run keploy test)", models.ErrReadinessUnsupported)
 	}
 	if err := w.selfRegistered(); err != nil {
 		// Without the agent's container the kernel takes nothing for a

@@ -15,7 +15,7 @@ import (
 // declaring it in keploy.yaml (sessionCalls) serves it to every test,
 // without recording again.
 //
-// Under the proven switch (KEPLOY_PROVEN) a test is served, of the calls a
+// a test is served, of the calls a
 // rule declares, only a recording made outside every test (in TestMain or at
 // start-up), and only of a call the rule names exactly: Method set and
 // Path or PathPrefix the call's whole path (names). Another test's recording
@@ -78,7 +78,7 @@ func (r SessionCallRule) matches(method, host, path string) bool {
 
 // names reports whether the rule names a call of method to host and path
 // exactly: it states the method, and its Path or PathPrefix is the call's whole
-// path, on a host it matches. Under the proven switch only such a rule serves a
+// path, on a host it matches. only such a rule serves a
 // test a recording made outside every test (Mock.DeclaredSessionCall).
 func (r SessionCallRule) names(method, host, path string) bool {
 	if r.Method == "" {
@@ -129,7 +129,7 @@ func SessionCallsDeclared() bool { return sessionCallsOn.Load() }
 // DeclaredSessionCall reports whether m is an HTTP or HTTP/2 call its
 // recorder stated per-test that a declared session call (SetSessionCalls,
 // keploy.yaml sessionCalls) names exactly, by its method and its whole path
-// (SessionCallRule.names). Under the proven switch a test is served such a
+// (SessionCallRule.names). a test is served such a
 // call from a recording made outside every test (exactView.sharesRest); a
 // rule that covers it only by a path prefix, or with no method, does not
 // serve it there, so that no recording is served to a path or method no
@@ -148,7 +148,7 @@ func (m *Mock) DeclaredSessionCall() bool {
 // declare a call of method to host and path, a live call, as a miss's hint
 // reads it: covered, when a rule covers it (by a path prefix too), and
 // named, when a rule names it exactly (SessionCallRule.names), which alone
-// serves it to a test under the proven switch. An empty path is the root,
+// serves it to a test . An empty path is the root,
 // "/", as httpCallOf reads a recording's.
 func SessionCallDeclared(method, host, path string) (covered, named bool) {
 	rules := sessionCalls.Load()

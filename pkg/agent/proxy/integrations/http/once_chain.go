@@ -53,7 +53,7 @@ func (h *HTTP) chainNext(ctx context.Context, input *req, db integrations.MockMe
 	}
 	// Consumed as the strict pass consumes what it picked (strictIndexed):
 	// the store tells whose the recording is.
-	served, claimed, err := h.claim(context.WithValue(ctx, ownedKey{}, openTestOwner(db, perTest)), m, db, nil, nil)
+	served, claimed, err := h.claim(context.WithValue(ctx, ownedKey{}, openTestOwner(db, perTest)), m, db)
 	if !claimed {
 		return nil, err
 	}

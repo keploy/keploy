@@ -6,7 +6,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -124,18 +123,17 @@ func (b *backgroundState) inPool(name string) bool {
 
 // StageExactBackground opens a set's staging under rules, before any view of
 // the staging is installed: the previous set's background goes, and when rules
-// is models.RecordedWithS12Routing (under the proven switch) the views the
-// staging installs before its background is named (ServeExactBackground) read
-// the set as served by them (BackgroundCursorOf, RoundSnapshot.Background),
-// so a call those views refuse is never told the set was recorded without
-// proven routing. With the switch off the settling background is kept too,
-// and servedBackground serves it to no view and no read. Such a view names no recording of the background, since
-// the trees still hold the previous set's, whose names may be this set's
-// (names are unique only within a set), and pairs nothing (pairing). Any
-// other rules are today's, as ServeExactBackground's. Whatever the rules, a
-// view installed from now until ServeExactBackground settles the set is a
-// staging view: a call it refuses is told it was refused while the set's
-// mocks were being staged (exactMissStaging). It installs no view itself.
+// is models.RecordedWithS12Routing the views the staging installs before its
+// background is named (ServeExactBackground) read the set as served by them
+// (BackgroundCursorOf, RoundSnapshot.Background), so a call those views refuse
+// is never told the set was recorded without proven routing. Such a view names
+// no recording of the background, since the trees still hold the previous
+// set's, whose names may be this set's (names are unique only within a set),
+// and pairs nothing (pairing). Any other rules are today's, as
+// ServeExactBackground's. Whatever the rules, a view installed from now until
+// ServeExactBackground settles the set is a staging view: a call it refuses is
+// told it was refused while the set's mocks were being staged
+// (exactMissStaging). It installs no view itself.
 func (m *MockManager) StageExactBackground(rules string) {
 	m.exact.staging.Store(true)
 	if rules == models.RecordedWithS12Routing {
@@ -189,10 +187,10 @@ func (m *MockManager) ServeExactBackground(rules string, pool, worker []string) 
 }
 
 // SetPairing says whether the session pairs (integrations.Pairing): record's
-// full round's, OutgoingOptions.Learn under the proven switch. Proxy.Mock
+// full round's, OutgoingOptions.Learn . Proxy.Mock
 // sets it for each session.
 func (m *MockManager) SetPairing(on bool) {
-	m.exact.pairs.Store(on && provenswitch.On())
+	m.exact.pairs.Store(on)
 }
 
 // SetLearnEnded says whether the test set's learn step has ended
@@ -340,7 +338,7 @@ func (m *MockManager) scopeReplacedSet() map[string]struct{} {
 }
 
 // unsetBackgroundCandidates returns kind's data-plane recordings that belong to
-// bg when exactView is off (KEPLOY_PROVEN unset), gathered from both the seeded
+// bg outside a per-test exact view, gathered from both the seeded
 // background recordings (which persist across legacy stageScope narrowings) and
 // the staged trees, de-duplicated by name, omitting any source replaced by the
 // open test's derived mocks.
@@ -384,7 +382,7 @@ func (m *MockManager) inUnfilteredKind(kind models.Kind, name string) bool {
 	return false
 }
 
-// servedBackground is the one place in the manager that decides whether it
+// ServedBackground is the one place in the manager that decides whether it
 // serves its set's background (ServeExactBackground) by the background rules,
 // and so whether a call takes the exact background path. v is the exact view
 // being installed (installExactWith), which keeps the answer as exactView.bg
@@ -394,46 +392,37 @@ func (m *MockManager) inUnfilteredKind(kind models.Kind, name string) bool {
 // (consumeUnsetBackground). Nothing else reads m.exact.bg. A scopedMockDb
 // reads its manager through those methods, so the run's manager, each test
 // worker's (ServeInstance) and every scoped view of one decide by this alone.
-// Outside the manager, S12Background, ConsumeRefused and InBackground read
-// the answer through BackgroundCursor and InBackground; OwnRepeatRead and the
-// HTTP matcher keep their switch-on behavior and, with the switch off, act
-// only where S12Background says this predicate serves the background.
-// ExactServing reads only whether an exact view is armed.
+// Outside the manager, S12Background, ConsumeRefused and InBackground read the
+// answer through BackgroundCursor and InBackground. ExactServing reads only
+// whether an exact view is armed.
 //
 // It returns the background, and whether a call takes the exact background
 // path for it now (exact):
-//   - Under the proven switch, an exact view serves the background by the
-//     rules, a settling background too; with no exact view, nothing does
-//     (the agent arms the view before it names the background).
-//   - With the switch off, an exact view never does: a manager that serves
-//     exactly (a test worker's) reads S12Background, InBackground,
-//     ConsumeRefused and OwnRepeatRead as it does for a set without a
-//     background. With no exact view (one test process), the settled
-//     background is served by the rules to the background passes inside an
-//     open test only (exact); a test's own calls keep today's matching, since
-//     ExactServing stays false. Outside a test it is returned with exact
-//     false: a pool recording an evicting door consumes then through today's
-//     doors is spent for the background (consumeUnsetBackground), and
-//     nothing else reads it.
+//   - An exact view serves the background by the
+//
+// Rules, a settling background too; with no exact view, nothing does (the
+// agent arms the view before it names the background).
+// Exactly (a test worker's) reads S12Background, InBackground, ConsumeRefused
+// and OwnRepeatRead as it does for a set without a background. With no exact
+// view (one test process), the settled background is served by the rules to
+// the background passes inside an open test only (exact); a test's own calls
+// keep today's matching, since ExactServing stays false. Outside a test it is
+// returned with exact false: a pool recording an evicting door consumes then
+// through today's doors is spent for the background (consumeUnsetBackground),
+// and nothing else reads it.
 func (m *MockManager) servedBackground(v *exactView) (bg *backgroundState, exact bool) {
 	bg = m.exact.bg.Load()
 	if bg == nil {
 		return nil, false
 	}
-	if provenswitch.On() {
-		if v == nil {
-			return nil, false
-		}
-		return bg, true
-	}
-	if v != nil || bg.settling || m.exactView() != nil {
+	if v == nil {
 		return nil, false
 	}
-	return bg, m.scopeIsOpen()
+	return bg, true
 }
 
 // consumeUnsetBackground settles a consume of a background recording (worker:
-// or @startup) when exactView is off (KEPLOY_PROVEN unset) through the same
+// or @startup) outside a per-test exact view through the same
 // ServeExactBackground state (m.exact.bg). Reusable unfiltered mocks (evicts
 // false and staged in m.unfiltered) and non-background mocks return
 // handled=false so test-own and reusable calls continue through main's exact
@@ -794,7 +783,7 @@ func (v *exactView) usedBetween(name string) bool {
 // inside a test or between tests (its cursor is shared with
 // background callers). False for a set served by today's rules, and with no
 // exact view unless servedBackground serves the background by the rules
-// (KEPLOY_PROVEN unset, inside an open test).
+// (inside an open test).
 func (m *MockManager) BackgroundCursor() (integrations.MockCursor, bool) {
 	v := m.exactView()
 	if v != nil {
@@ -936,7 +925,7 @@ func (m *MockManager) ownedElsewhere(v *exactView, name string) bool {
 }
 
 // PairingCandidates is, while the session pairs (record's full round, under
-// the proven switch) in a set served by the background rules, kind's
+// exact serving) in a set served by the background rules, kind's
 // data-plane recordings other tests own that their owners have not consumed
 // and no pairing has claimed (integrations.Pairing), in recorded order: those
 // the trees hold, then those the agent keeps on disk (SetRecordedOfKind),

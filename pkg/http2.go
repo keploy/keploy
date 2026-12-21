@@ -26,7 +26,6 @@ import (
 	"github.com/protocolbuffers/protoscope"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
@@ -941,24 +940,6 @@ func isGRPCConnectionLost(err error) bool {
 	return status.Code(err) == codes.Unavailable
 }
 
-// isGRPCNoAnswer reports whether err is a gRPC call that got no answer in time
-// or was cancelled. grpc-go turns the end of the call's context into
-// codes.DeadlineExceeded or codes.Canceled and keeps no cause, so the code is
-// all there is to know it by.
-func isGRPCNoAnswer(err error) bool {
-	switch status.Code(err) {
-	case codes.DeadlineExceeded, codes.Canceled:
-		return true
-	}
-	return false
-}
-
-// isGRPCCanceled reports whether err is a gRPC call cancelled under it, which
-// grpc-go reports as codes.Canceled with no cause (see isGRPCNoAnswer).
-func isGRPCCanceled(err error) bool {
-	return status.Code(err) == codes.Canceled
-}
-
 // isGRPCTimeout reports whether err is a gRPC call that exceeded its deadline.
 func isGRPCTimeout(err error) bool {
 	return status.Code(err) == codes.DeadlineExceeded
@@ -1159,7 +1140,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	}
 
 	// Create gRPC client connection using the TCP connection. Under the
-	// proven switch the app's frames are watched (pingWatch): a stream it
+	// exact serving the app's frames are watched (pingWatch): a stream it
 	// keeps open past its recording ends on its keepalives (row W1).
 	//
 	// With no clock on the app's answer, the stall rule (answerWatch) ends an
@@ -1173,11 +1154,10 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	defer answer.waiting()()
 	ctx = answer.bind(ctx)
 	answer.closeOnCut(conn)
-	if provenswitch.On() {
-		pings = newPingWatch(conn)
-		pings.answer = answer
-		dialed = pings
-	}
+	pings = newPingWatch(conn)
+	pings.answer = answer
+	dialed = pings
+
 	dialer := func(context.Context, string) (net.Conn, error) { return dialed, nil }
 
 	recvLimit := grpcRecvLimit(tc.GrpcResp)
@@ -1213,7 +1193,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	// APITimeout is the same knob the HTTP replay path uses. Zero means the
 	// caller did not set one, so fall back rather than leaving it unbounded.
 	//
-	// Unbounded (the proven switch, and no apiTimeout of the user's) sets no
+	// Unbounded (exact serving, and no apiTimeout of the user's) sets no
 	// clock: the drain ends on the app's end of the stream (rule 15, row
 	// W1), or, on a stream the app holds open past its recording, on its
 	// keepalives (pingWatch): the test then has no verdict.
@@ -1920,7 +1900,7 @@ func grpcRequestSize(reqMsgs []models.GrpcLengthPrefixedMessage) int64 {
 }
 
 // recordedMessagesComplete is how many response messages complete resp, the
-// recorded answer: a keepalive after them, under the proven switch, is one
+// recorded answer: a keepalive after them, is one
 // beyond the recording (pingWatch). One empty message is how a recording keeps
 // an answer of trailers alone (SimulateGRPC), and also an empty message
 // (google.protobuf.Empty): the recorded status, as a gRPC client reads it
