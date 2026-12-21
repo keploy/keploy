@@ -905,7 +905,7 @@ type Recorder struct {
 	// write mocks the recording captured (mocksNotWritten): the recording is
 	// incomplete, and ends as failed.
 	captureLost atomic.Bool
-	// endCut, under the proven switch, is why the recording's end is cut:
+	// endCut, is why the recording's end is cut:
 	// keploy's agent went before it had handed over what it captured (its
 	// stream ended without its end marker, or its drain stalled). The
 	// test-set's config says so, as for a stop that killed the app (P101-b-k,
@@ -918,7 +918,7 @@ type Recorder struct {
 	// mock store's writing (closeMockStore): the cleanup does not wait for
 	// it again.
 	mockWriteStopped atomic.Bool
-	// realUncaptured is set, under the proven switch with a mock.real list,
+	// realUncaptured is set, with a mock.real list,
 	// when keploy could neither capture nor relay as real a connection of
 	// the recording, and realUnread when it could not read whether it did
 	// (reportRealRun): the recording is incomplete, and ends as failed, as
@@ -2014,7 +2014,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 	// defining all the channels and variables required for the record
 	var runAppError models.AppError
 	// stopKilled is why keploy's stop of the app at the recording's end had
-	// to kill it, under the proven switch (models.AppError.StopKilled): set
+	// to kill it, (models.AppError.StopKilled): set
 	// by the app's runner, read by the stop once the runner is drained.
 	var stopKilled atomic.Pointer[string]
 	var appErrChan = make(chan models.AppError, 1)
@@ -2073,7 +2073,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 	var mockCountMapMu sync.Mutex
 	domainSet := telemetry.NewDomainSet()
 	var recordingStarted bool
-	// capWatch checks, under the proven switch, each saved test case against
+	// capWatch checks, each saved test case against
 	// what the agent could not capture (capture_loss.go); nil until the agent
 	// is capturing, and then its methods are no-ops with the switch off.
 	var capWatch *captureWatch
@@ -2113,7 +2113,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 	// stream the agent ended without its end marker. Started with the
 	// test-case loop, ended at teardown before the revokes left are applied.
 	var live *liveRevokes
-	// Under the proven switch a recording made without --sync writes its
+	// a recording made without --sync writes its
 	// mappings.yaml at the end, derived from its test windows; nil otherwise.
 	windowMaps := r.newWindowMappings()
 	// The marks of the user's worker-mock rules (config record.workerMocks),
@@ -2675,7 +2675,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 		// Test cases stored without a form part's file: every insert is
 		// over (the drains above), so the list is whole.
 		r.sayFormPartsLeftOut(newTestSetID)
-		// Under the proven switch: test cases recorded while the agent could
+		// : test cases recorded while the agent could
 		// not capture every call, or that could not be checked, and
 		// connections to a mock.real destination neither captured nor
 		// relayed, fail the run, unless a later pass judges each test case
@@ -3039,7 +3039,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 	 *
 	 * The consumers that drain them are spawned three
 	 * hundred lines below, and between here and there is exactly ONE
-	 * return: the agent's refusal of this keploy's proven switch. On that
+	 * return: the agent's refusal of exact serving. On that
 	 * path the forwarders are alive with nobody reading, and each one ends
 	 * by handing over the item it has already taken from the agent. That
 	 * hand-over used to park forever: a 30s DrainErrGroup timeout on Ctrl+C
@@ -3931,7 +3931,7 @@ func (r *Recorder) GetTestAndMockChans(ctx context.Context) (FrameChan, error) {
 		tlsPrivateKey = string(keyBytes)
 	}
 
-	// Under the proven switch the agent is handed the run's mock.real first
+	// the agent is handed the run's mock.real first
 	// (design v14 §4): its destinations are reached for real, never
 	// recorded, and each test case lists those its request used.
 	if err := realclient.Push(mockCtx, r.logger, r.instrumentation, r.mockReal()); err != nil {
@@ -4331,7 +4331,7 @@ func (r *Recorder) GetTestAndMockChans(ctx context.Context) (FrameChan, error) {
 					 * mappingIdleGrace after the frame drains ended, and not
 					 * during a hand-over, while Abandon fires the moment
 					 * Start returns -- which on the no-consumer path (the
-					 * agent's refusal of this keploy's proven switch) is
+					 * agent's refusal of exact serving) is
 					 * immediately. So the outer arm below wins
 					 * every time, and the wedge table cannot drive this one
 					 * without a state the current ordering cannot produce.

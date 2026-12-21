@@ -621,7 +621,6 @@ func TestRunTestSet_AConsumeThatLearnedAfterTheLearnStepEndedLeavesItsTestWithNo
 func TestRunTestSet_ASetWhoseTestLearnedAfterTheEndIsNotJudgedPassed(t *testing.T) {
 	for _, failing := range []bool{false, true} {
 		t.Run(fmt.Sprintf("another reason fails it: %v", failing), func(t *testing.T) {
-			setSwitch(t, true)
 			h := newPartialRunHarness(t, 1, 0)
 			mappedTo(h, sessionTierHTTP("mock-1"))
 			hooks := prHooks{consumed: []models.MockState{{Name: "mock-1", Kind: models.HTTP, Type: "HTTP_CLIENT", Lifetime: models.LifetimeSession, LearnedAfterEnd: true}}}

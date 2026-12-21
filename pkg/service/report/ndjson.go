@@ -53,7 +53,7 @@ const EffectsSchemaVersion = "1"
 // schema_version "1"): `verdict_unknown: true` says keploy could not judge the
 // test, whatever "status" says: what it needed could not be read or checked
 // (the calls no mock answered, the recorded calls the test made, what it
-// captured, or whether every call was captured; KEPLOY_PROVEN=1). Its set is
+// captured, or whether every call was captured). Its set is
 // not judged, and the run exits non-zero. The reason says what, one clause
 // each, joined by "; ". A consumer that reads "status" must read this first:
 // such a test's status can still say PASSED or OBSOLETE, and is no verdict.

@@ -139,7 +139,7 @@ func (m *MockManager) appStartRearmableLocked() error {
 // (consumeUnsetBackground). What the set's staging installed beside the
 // trees stays as it is: the startup cutoff and the recorded windows, the
 // exact view the agent installed and the pool it names, the background
-// rules, the worker scope, the recording sources. Under the proven switch,
+// rules, the worker scope, the recording sources.
 // what the earlier instance's start-up bound and served is not the new one's:
 // as the set's own Mock does before its staging, the learn step begins a new
 // set (the Proxy's re-arm hands that step, rearmAppStart), and a new variable
@@ -156,7 +156,7 @@ func (m *MockManager) appStartRearmableLocked() error {
 func (m *MockManager) RearmAppStart() error { return m.rearmAppStart(nil, 0) }
 
 // rearmAppStart is RearmAppStart, with learnNewSet, when not nil, the learn
-// step's new set it begins under the proven switch before the variables'
+// step's new set it begins before the variables'
 // (the Proxy's, for the run's manager alone: the learn step is the run's).
 // learnNewSet refuses (ErrSetStarted) once a test of the set began on the
 // learn step: the replay begins a test there before it stages the test's
@@ -486,7 +486,7 @@ func (m *MockManager) mockKeyHasMultiBootLocked(cutoff time.Time, mk *models.Moc
 
 // BeforeServing, when a build sets it, is handed the process of each
 // connection the proxy accepts in a replay (keploy test), the test worker
-// and test set it is served in, and rearm, in either state of the proven switch, on the
+// and test set it is served in, and rearm, in either state of exact serving, on the
 // connection's own goroutine, before anything on the connection is served.
 // A build that tells from it that the process is a new instance of the
 // application, started again within the test set (its earlier instance, one

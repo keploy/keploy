@@ -22,7 +22,7 @@ import (
 	"go.keploy.io/server/v3/utils"
 )
 
-// The proven switch's watch on the application's non-DNS UDP (keploy/ebpf
+// Exact serving's watch on the application's non-DNS UDP (keploy/ebpf
 // k_udp.h, design v14 §3.2 (c)). keploy leaves such UDP where the
 // application sends it, so a datagram that answers it was answered live,
 // neither recorded nor mocked: counted as a udp_reply capture loss. An answer
@@ -104,7 +104,7 @@ type udpWatch struct {
 	drain *reportDrain
 }
 
-// startProvenUDP starts the UDP watch under the proven switch only, and
+// startProvenUDP starts the UDP watch only, and
 // returns the agent-info flags that turn the kernel's side on: the programs
 // first, then the flag, so the kernel never registers what no reader drains.
 // With the switch off nothing is attached and no flag is returned.

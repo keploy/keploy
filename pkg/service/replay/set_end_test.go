@@ -430,7 +430,6 @@ func (h *setCallsRecorder) last() []models.UnmatchedCall {
 // one that is a recording made elsewhere (a2). A set's end whose report
 // does not say the status it ended with tells none.
 func TestTheCallsChargedToTheSetAreToldToTheHooks(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	before := func() ([]models.UnmatchedCall, error) {
 		return []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "DELETE /msg", Destination: "sqs:4566",

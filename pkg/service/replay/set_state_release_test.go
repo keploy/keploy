@@ -59,13 +59,8 @@ func (h *spyAfterRunEmptyHooks) AfterTestRun(ctx context.Context, testRunID stri
 // finishes, so reportDB is empty before AfterTestSetRun and before AfterTestRun
 // in native mode while on-disk reports remain intact.
 func TestReportDBEmptyBeforeAfterTestRunInNativeMode(t *testing.T) {
-	on := true
 	name := "proven_on"
-	if !on {
-		name = "proven_off"
-	}
 	t.Run(name, func(t *testing.T) {
-		provenOn(t, on)
 		h := newPartialRunHarness(t, 2, 0)
 		reportsDir := filepath.Join(t.TempDir(), "keploy", "reports")
 		realDB := reportdb.New(zap.NewNop(), reportsDir)
@@ -130,13 +125,8 @@ func (d *cancelAfterInsertDB) InsertTestCaseResult(ctx context.Context, testRunI
 // loop (e.g. context cancellation / user abort after a test result was
 // recorded) still clears reportDB so results do not stay live in memory.
 func TestReportDBEmptyOnEarlyExit(t *testing.T) {
-	on := true
 	name := "proven_on"
-	if !on {
-		name = "proven_off"
-	}
 	t.Run(name, func(t *testing.T) {
-		provenOn(t, on)
 		h := newPartialRunHarness(t, 2, 0)
 		reportsDir := filepath.Join(t.TempDir(), "keploy", "reports")
 		realDB := reportdb.New(zap.NewNop(), reportsDir)
@@ -213,13 +203,8 @@ func TestReportDBEmptyOnRunTestSetErrorPaths(t *testing.T) {
 	}
 
 	for _, sc := range scenarios {
-		on := true
 		mode := "proven_on"
-		if !on {
-			mode = "proven_off"
-		}
 		t.Run(sc.name+"/"+mode, func(t *testing.T) {
-			provenOn(t, on)
 			h := newPartialRunHarness(t, 2, 0)
 			reportsDir := filepath.Join(t.TempDir(), "keploy", "reports")
 			realDB := reportdb.New(zap.NewNop(), reportsDir)

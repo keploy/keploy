@@ -95,7 +95,7 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 		Sensitive: true,
 	}
 
-	t.Run("KEPLOY_PROVEN=1_collision_and_provider_dup_both_warn", func(t *testing.T) {
+	t.Run("collision_and_provider_dup_both_warn", func(t *testing.T) {
 		core, logs := observer.New(zap.WarnLevel)
 		prov := &openingProviderHooks{
 			provided: map[string][]models.VariableBinding{
@@ -121,7 +121,7 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 		}
 	})
 
-	t.Run("KEPLOY_PROVEN=1_no_collision_no_warning", func(t *testing.T) {
+	t.Run("no_collision_no_warning", func(t *testing.T) {
 		core, logs := observer.New(zap.WarnLevel)
 		prov := &openingProviderHooks{
 			provided: map[string][]models.VariableBinding{
@@ -138,7 +138,7 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 		}
 	})
 
-	t.Run("KEPLOY_PROVEN=1_learning_skips_provider", func(t *testing.T) {
+	t.Run("learning_skips_provider", func(t *testing.T) {
 		prov := &openingProviderHooks{
 			provided: map[string][]models.VariableBinding{
 				"test-set-0/test-1": {declaredAuth},
@@ -162,7 +162,7 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 		}
 	})
 
-	t.Run("KEPLOY_PROVEN=1_forces_given_and_sensitive", func(t *testing.T) {
+	t.Run("forces_given_and_sensitive", func(t *testing.T) {
 		prov := &openingProviderHooks{
 			provided: map[string][]models.VariableBinding{
 				"test-set-0/test-1": {
@@ -191,104 +191,101 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 }
 
 func TestRunTestSet_OpeningVariablesProviderBothCallSites(t *testing.T) {
-	proven := "1"
-	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
 
-		tmpl := map[string]interface{}{"id": "u_rec_0001"}
-		app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
-			mux.HandleFunc("/users/", func(w http.ResponseWriter, r *http.Request) {
-				a.record(r)
-				writeJSON(w, http.StatusOK, `{"id":"u_rec_0001"}`)
-			})
-			mux.HandleFunc("/events/", func(w http.ResponseWriter, r *http.Request) {
-				a.record(r)
-				w.Header()["Date"] = nil
-				w.Header().Set("Content-Type", "text/event-stream")
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte("data: ok\n\n"))
-			})
+	tmpl := map[string]interface{}{"id": "u_rec_0001"}
+	app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+		mux.HandleFunc("/users/", func(w http.ResponseWriter, r *http.Request) {
+			a.record(r)
+			writeJSON(w, http.StatusOK, `{"id":"u_rec_0001"}`)
+		})
+		mux.HandleFunc("/events/", func(w http.ResponseWriter, r *http.Request) {
+			a.record(r)
+			w.Header()["Date"] = nil
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: ok\n\n"))
+		})
+	})
+
+	normalTC := tmplCase(1, app.addr, "GET", "/users/{{string .id}}", nil, "",
+		recorded(200, nil, `{"id":"{{string .id}}"}`, tmpl))
+	streamTC := tmplCase(2, app.addr, "GET", "/events/{{string .id}}", nil, "",
+		models.HTTPResp{
+			StatusCode: 200,
+			Header:     map[string]string{"Content-Type": "text/event-stream"},
+			Body:       "data: ok\n\n",
 		})
 
-		normalTC := tmplCase(1, app.addr, "GET", "/users/{{string .id}}", nil, "",
-			recorded(200, nil, `{"id":"{{string .id}}"}`, tmpl))
-		streamTC := tmplCase(2, app.addr, "GET", "/events/{{string .id}}", nil, "",
-			models.HTTPResp{
-				StatusCode: 200,
-				Header:     map[string]string{"Content-Type": "text/event-stream"},
-				Body:       "data: ok\n\n",
-			})
+	h := newTmplHarness(t, &tmplConf{stored: models.TestSet{Template: tmpl}}, []*models.TestCase{normalTC, streamTC}, nil)
+	instr := h.r.instrumentation.(*prInstr)
+	h.r.instrumentation = &varInstr{prInstr: instr, bound: func() ([]models.VariableBinding, error) { return nil, nil }}
 
-		h := newTmplHarness(t, &tmplConf{stored: models.TestSet{Template: tmpl}}, []*models.TestCase{normalTC, streamTC}, nil)
-		instr := h.r.instrumentation.(*prInstr)
-		h.r.instrumentation = &varInstr{prInstr: instr, bound: func() ([]models.VariableBinding, error) { return nil, nil }}
-
-		hooks := &openingProviderHooks{
-			TestHooks: h.r.hookImpl,
-			makeVars: func(_ string, tc *models.TestCase) []models.VariableBinding {
-				return []models.VariableBinding{
-					{
-						Name:     "declared:auth:" + tc.Name,
-						Value:    "Bearer live-" + tc.Name,
-						Recorded: "Bearer rec-" + tc.Name,
-						Mock:     "test case " + tc.Name,
-						Place:    "header.Authorization",
-						Given:    true,
-					},
-				}
-			},
-		}
-		h.r.hookImpl = hooks
-
-		h.run(t)
-
-		var sent [][]models.VariableBinding
-		instr.mu.Lock()
-		for _, p := range instr.allParams {
-			perTest := !p.AfterTime.Equal(models.BaseTime)
-			if p.Exact != nil {
-				perTest = p.Exact.Test != ""
+	hooks := &openingProviderHooks{
+		TestHooks: h.r.hookImpl,
+		makeVars: func(_ string, tc *models.TestCase) []models.VariableBinding {
+			return []models.VariableBinding{
+				{
+					Name:     "declared:auth:" + tc.Name,
+					Value:    "Bearer live-" + tc.Name,
+					Recorded: "Bearer rec-" + tc.Name,
+					Mock:     "test case " + tc.Name,
+					Place:    "header.Authorization",
+					Given:    true,
+				},
 			}
-			if perTest {
-				sent = append(sent, p.Variables)
+		},
+	}
+	h.r.hookImpl = hooks
+
+	h.run(t)
+
+	var sent [][]models.VariableBinding
+	instr.mu.Lock()
+	for _, p := range instr.allParams {
+		perTest := !p.AfterTime.Equal(models.BaseTime)
+		if p.Exact != nil {
+			perTest = p.Exact.Test != ""
+		}
+		if perTest {
+			sent = append(sent, p.Variables)
+		}
+	}
+	instr.mu.Unlock()
+
+	if len(sent) != 2 {
+		t.Fatalf("got %d per-test filter updates, want 2 (normal + streaming)", len(sent))
+	}
+
+	if "1" == "0" {
+		for i, vars := range sent {
+			if len(vars) != 0 {
+				t.Fatalf("switch off: test %d sent %+v, want empty", i, vars)
 			}
 		}
-		instr.mu.Unlock()
+		return
+	}
 
-		if len(sent) != 2 {
-			t.Fatalf("got %d per-test filter updates, want 2 (normal + streaming)", len(sent))
-		}
+	// Verify both call sites merged template + declared bindings (forced Sensitive=true).
+	wantNormal := []models.VariableBinding{
+		{Name: "id", Value: "u_rec_0001", Recorded: "u_rec_0001", Mock: "test case test-1", Place: "request", Given: true},
+		{Name: "declared:auth:test-1", Value: "Bearer live-test-1", Recorded: "Bearer rec-test-1", Mock: "test case test-1", Place: "header.Authorization", Given: true, Sensitive: true},
+	}
+	wantStream := []models.VariableBinding{
+		{Name: "id", Value: "u_rec_0001", Recorded: "u_rec_0001", Mock: "test case test-2", Place: "request", Given: true},
+		{Name: "declared:auth:test-2", Value: "Bearer live-test-2", Recorded: "Bearer rec-test-2", Mock: "test case test-2", Place: "header.Authorization", Given: true, Sensitive: true},
+	}
+	if !reflect.DeepEqual(sent[0], wantNormal) {
+		t.Fatalf("normal call site sent %+v, want %+v", sent[0], wantNormal)
+	}
+	if !reflect.DeepEqual(sent[1], wantStream) {
+		t.Fatalf("streaming call site sent %+v, want %+v", sent[1], wantStream)
+	}
 
-		if proven == "0" {
-			for i, vars := range sent {
-				if len(vars) != 0 {
-					t.Fatalf("switch off: test %d sent %+v, want empty", i, vars)
-				}
-			}
-			return
-		}
-
-		// Verify both call sites merged template + declared bindings (forced Sensitive=true).
-		wantNormal := []models.VariableBinding{
-			{Name: "id", Value: "u_rec_0001", Recorded: "u_rec_0001", Mock: "test case test-1", Place: "request", Given: true},
-			{Name: "declared:auth:test-1", Value: "Bearer live-test-1", Recorded: "Bearer rec-test-1", Mock: "test case test-1", Place: "header.Authorization", Given: true, Sensitive: true},
-		}
-		wantStream := []models.VariableBinding{
-			{Name: "id", Value: "u_rec_0001", Recorded: "u_rec_0001", Mock: "test case test-2", Place: "request", Given: true},
-			{Name: "declared:auth:test-2", Value: "Bearer live-test-2", Recorded: "Bearer rec-test-2", Mock: "test case test-2", Place: "header.Authorization", Given: true, Sensitive: true},
-		}
-		if !reflect.DeepEqual(sent[0], wantNormal) {
-			t.Fatalf("normal call site sent %+v, want %+v", sent[0], wantNormal)
-		}
-		if !reflect.DeepEqual(sent[1], wantStream) {
-			t.Fatalf("streaming call site sent %+v, want %+v", sent[1], wantStream)
-		}
-
-		// BeforeTestCaseRun must precede OpeningVariables for both test cases.
-		wantOrder := []string{"before:test-1", "opening:test-1", "before:test-2", "opening:test-2"}
-		if !reflect.DeepEqual(hooks.order, wantOrder) {
-			t.Fatalf("hook call order = %v, want %v", hooks.order, wantOrder)
-		}
-	})
+	// BeforeTestCaseRun must precede OpeningVariables for both test cases.
+	wantOrder := []string{"before:test-1", "opening:test-1", "before:test-2", "opening:test-2"}
+	if !reflect.DeepEqual(hooks.order, wantOrder) {
+		t.Fatalf("hook call order = %v, want %v", hooks.order, wantOrder)
+	}
 }
 
 func TestRunTestSet_SensitiveOpeningVariablesRedactedInReport(t *testing.T) {

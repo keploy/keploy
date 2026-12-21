@@ -902,7 +902,7 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 }
 
 // serverStartFields are the fields of the line the agent's HTTP server logs as
-// it starts: its address and, under the proven switch, the name this agent
+// it starts: its address and, the name this agent
 // process gives itself in every answer (processInstance,
 // models.AgentInstanceHeader) and its pid. A verdict that says keploy's agent
 // was started again under the running application names the process before

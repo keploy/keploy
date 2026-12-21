@@ -20,8 +20,8 @@ const (
 // those url-noise entries it is served the recording as its own with no report.
 func TestAnotherIDInTheQueryIsNamedAndItsNoiseMakesTheRecordingItsOwn(t *testing.T) {
 	uuid := reSegUUID.String()
-	ordHex16 := `^ord_[0-9a-f]{16}$`
-	cusAlnum14 := `^cus_[0-9A-Za-z]{14}$`
+	ordHex16 := `^ord_(?:[0-9a-f]*[0-9][0-9a-f]{11,}|[0-9a-f]{5,}[0-9][0-9a-f]{6,}|[0-9a-f]{10,}[0-9][0-9a-f]+|[0-9a-f]{11,}[0-9][0-9a-f]*)$`
+	cusAlnum14 := `^cus_(?:[0-9A-Za-z]*[0-9][0-9A-Za-z]{11,}|[0-9A-Za-z]{3,}[0-9][0-9A-Za-z]{8,}|[0-9A-Za-z]{6,}[0-9][0-9A-Za-z]{5,}|[0-9A-Za-z]{9,}[0-9][0-9A-Za-z]{2,}|[0-9A-Za-z]{11,}[0-9][0-9A-Za-z]*)$`
 	for _, tc := range []struct {
 		name, rec, live string
 		entries         []string

@@ -8,7 +8,7 @@ import "sync"
 // ExactServing.Concurrent). A kind that registers none shares nothing: each
 // of its recordings stays the test that lists it.
 //
-// Each key is coarser than what the parser's matching under the proven switch
+// Each key is coarser than what the parser's matching
 // accepts: two shareable recordings that could both answer one call have equal
 // Request keys. The parser's tests pin why. Keys and values never leave the
 // process: they are compared, never logged or written.

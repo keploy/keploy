@@ -19,7 +19,7 @@ var strictKeyIndexes struct {
 }
 
 // strictKeyIndexOf is the index that files each HTTP recording, under n's
-// url noise, as a call under the proven switch with no exact view reads it
+// url noise, as a call with no exact view reads it
 // (keyedStrictRead), and as buildStrictIndex files a staging generation:
 //   - one that declares variables under strictVarsKey: the variable pass
 //     reads every one of them;
@@ -97,7 +97,7 @@ func strictPrintKey(k string, sum uint64) string {
 	return "b" + k + string(b[:])
 }
 
-// keyedStrictRead answers a call under the proven switch with no exact view,
+// keyedStrictRead answers a call with no exact view,
 // through the stores' key indexes (strictKeyIndexOf), as matchCascade's read
 // of the whole pool answers it, the recordings that declare variables
 // through the variable pass, then the rest through the strict pass:

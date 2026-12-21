@@ -118,10 +118,9 @@ func countsOver(t *testing.T, c net.Conn, raw *net.TCPConn, what string) {
 // only where it is paired, or a tracking over the socket instead of the
 // count, would leave a client recorded over TLS uncounted.
 func TestEveryAcceptedSocketIsCountedWhetherKeptOrPaired(t *testing.T) {
-	on := true
 	for _, paired := range []bool{false, true} {
-		t.Run(fmt.Sprintf("switch on %v, paired %v", on, paired), func(t *testing.T) {
-			acceptedCountedWhetherKeptOrPaired(t, on, paired)
+		t.Run(fmt.Sprintf("paired %v", paired), func(t *testing.T) {
+			acceptedCountedWhetherKeptOrPaired(t, true, paired)
 		})
 	}
 }

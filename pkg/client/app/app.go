@@ -200,7 +200,7 @@ type App struct {
 	// service's container after compose stopped it.
 	stopped stoppedAgent
 	// stopReached is what the latest stop of a native app reached with its
-	// interrupt, under the proven switch, until TakeStopReached takes it.
+	// interrupt, until TakeStopReached takes it.
 	stopReached atomic.Pointer[[]utils.Reached]
 	// composeApp is what keploy knows of a compose app's container, which it
 	// stops and watches itself (compose_appstop.go).
@@ -3040,7 +3040,7 @@ func composeCommand(ctx context.Context, args ...string) *exec.Cmd {
 // sent to: it gives it graceBudget to exit, then kills its container and the
 // docker client. killed says it came to that.
 //
-// setEnd (the stop at a test set's end, under the proven switch) also takes a
+// setEnd (the stop at a test set's end, ) also takes a
 // container docker is removing, or has removed, for one that exited, once
 // this stop has seen it: the docker client of a --rm container waits for the
 // removal before it exits, so on a loaded daemon the grace can run out with

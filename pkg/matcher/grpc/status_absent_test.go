@@ -193,11 +193,8 @@ func TestReplayOfARecordingWithNoGrpcStatusAgainstAnOKAppFails(t *testing.T) {
 	req.SetMessages([]models.GrpcLengthPrefixedMessage{pkg.CreateLengthPrefixedMessageFromPayload([]byte{0, 0, 0, 0, 3, 0x0a, 1, 'q'})})
 	tc := &models.TestCase{Name: "split-trailers", Kind: models.GRPC_EXPORT, GrpcReq: req, GrpcResp: splitTrailersRecording()}
 
-	on := true
 	env := ""
-	if on {
-		env = "1"
-	}
+	env = "1"
 	_ = env
 	live, err := pkg.SimulateGRPC(context.Background(), tc, "set", zap.NewNop(), pkg.SimulationConfig{APITimeout: 10})
 	if err != nil {
@@ -207,7 +204,7 @@ func TestReplayOfARecordingWithNoGrpcStatusAgainstAnOKAppFails(t *testing.T) {
 		t.Fatalf("KEPLOY_PROVEN=%q: the app's answer has grpc-status %q, want 0", env, got)
 	}
 	ok, _ := Match(tc, live, nil, false, zap.NewNop(), false)
-	if ok == on {
+	if ok == true {
 		t.Fatalf("KEPLOY_PROVEN=%q: matched %v; a recording with no grpc-status must fail against an OK answer under the switch, and the switch off is unchanged", env, ok)
 	}
 }
@@ -358,11 +355,8 @@ func TestReplayOfATrailersOnlyRecordingIsJudgedOnItsStatus(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			missingNowOK.Store(c.missingNowOK)
-			on := true
 			env, want := "", c.wantOff
-			if on {
-				env, want = "1", c.want
-			}
+			env, want = "1", c.want
 			_ = env
 			live, err := pkg.SimulateGRPC(context.Background(), c.tc, "set", zap.NewNop(), pkg.SimulationConfig{APITimeout: 10})
 			if err != nil {

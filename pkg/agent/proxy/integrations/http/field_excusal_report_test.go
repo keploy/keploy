@@ -159,13 +159,9 @@ func TestHTTP_NonHeaderFieldExcusalReporting_BothModes(t *testing.T) {
 		"hint-rec-empty-33",
 	}
 
-	proven := true
 	mode := "proven_off"
-	if proven {
-		mode = "proven_on"
-	}
+	mode = "proven_on"
 	t.Run(mode, func(t *testing.T) {
-		setProven(t, proven)
 
 		t.Run("path_excusal_reported_without_raw_values", func(t *testing.T) {
 			h := newHTTP()
@@ -477,9 +473,7 @@ func TestHTTP_NonHeaderFieldExcusalReporting_BothModes(t *testing.T) {
 				bgCursor:  &mockMemDb{},
 				bgMocks:   []*models.Mock{bgMock},
 			}
-			if proven {
-				db.mocks = []*models.Mock{bgMock}
-			}
+			db.mocks = []*models.Mock{bgMock}
 
 			got := serveCombinedWithRewrites(t, h, db, models.OutgoingOptions{}, rewrites, liveRaw)
 			if got.status != 200 || got.body != `{"ok":"bg"}` {
@@ -530,9 +524,6 @@ func TestHTTP_NonHeaderFieldExcusalReporting_BothModes(t *testing.T) {
 		})
 
 		t.Run("emptied_form_body_field_reported_in_strict", func(t *testing.T) {
-			if !proven {
-				return
-			}
 			h := newHTTP()
 			recBody := "hint=hint-rec-empty-33&op=register"
 			liveBody := "op=register"
@@ -592,9 +583,7 @@ func TestHTTP_NonHeaderFieldExcusalReporting_BothModes(t *testing.T) {
 		})
 
 		t.Run("multivalued_query_param_excused_by_env_rewrite_in_lax", func(t *testing.T) {
-			if proven {
-				return
-			}
+			return
 			h := newHTTP()
 			// Recorded and live carry the multi-valued param in opposite
 			// order so the whole-string MatchValue shortcut does not match

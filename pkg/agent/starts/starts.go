@@ -66,14 +66,13 @@ type Registry struct {
 	byProc   map[procKey]*Start
 	byPID    map[uint32]*Start
 	conns    map[string]uint32
-	child    map[string]bool
 	root     string
 	sets     map[string]models.SetTable
 	universe map[string]struct{}
 	marked   bool
 	onMark   []func()
 	begins   uint64 // Begin calls so far; numbers test frames
-	// origin is, under the proven switch, the process each recorded
+	// origin is, the process each recorded
 	// connection came from (origin.go).
 	origin origins
 	// dest is each connection's address, which every recorded mock names
@@ -103,7 +102,6 @@ func (r *Registry) Reset() {
 	r.byProc = nil
 	r.byPID = nil
 	r.conns = nil
-	r.child = nil
 	r.root = ""
 	r.sets = nil
 	r.universe = nil
@@ -190,18 +188,6 @@ func (r *Registry) Note(conn string, pid uint32, at time.Time) {
 	r.startOf(pid, at)
 }
 
-func (r *Registry) Child(conn string) {
-	if conn == "" {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.child == nil {
-		r.child = map[string]bool{}
-	}
-	r.child[conn] = true
-}
-
 func (r *Registry) Ready(pid uint32, port uint16, at time.Time) bool {
 	if pid == 0 {
 		return false
@@ -273,7 +259,7 @@ func (r *Registry) Stamp(m *models.Mock) {
 	if m == nil {
 		return
 	}
-	// The process its call came from (proven switch): the
+	// The process its call came from (exact serving): the
 	// sync manager stamped it as its parser handed it over, else here.
 	r.StampOrigin(m)
 	r.StampInstance(m)
@@ -286,12 +272,6 @@ func (r *Registry) Stamp(m *models.Mock) {
 	id := m.ConnectionID
 	if id == "" && m.Spec.Metadata != nil {
 		id = m.Spec.Metadata["connID"]
-	}
-	if r.child[id] {
-		if m.Spec.Metadata == nil {
-			m.Spec.Metadata = map[string]string{}
-		}
-		m.Spec.Metadata["startedByTests"] = "true"
 	}
 	pid := m.SourcePID
 	if pid == 0 {

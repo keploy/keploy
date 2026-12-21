@@ -110,12 +110,6 @@ func TestCompareHTTPStream_AFrameAfterTheRecordedStreamEndedIsShownEnded(t *test
 		if err != nil {
 			t.Fatal(err)
 		}
-		if false {
-			if !ok || mismatch != nil {
-				t.Fatalf("CompareHTTPStream = %v, %+v; want a match, the read stopped at the recording's end", ok, mismatch)
-			}
-			return
-		}
 		if ok || mismatch == nil || mismatch.ExpectedFrame != "(the recorded stream ended)" {
 			t.Fatalf("CompareHTTPStream = %v, %+v; want the frame past the recording", ok, mismatch)
 		}

@@ -574,13 +574,11 @@ func TestAStampAClientTestSentWholeBindsBeforeACallsLongerValue(t *testing.T) {
 			Header: map[string]string{"Content-Type": "application/json", "Host": "localhost:8083"}, Body: `{"at":"` + stamp + `","status":"active"}`}
 	}
 	audit := func(stamp string) string { return "status set at " + stamp + " by e2e" }
-	sw := "1"
-	_ = sw
 	for _, c := range []struct {
 		name     string
 		own, run bool
 	}{{"the test's own call", true, false}, {"the run's call", false, true}, {"another test's call", false, false}} {
-		t.Run(c.name+" switch "+sw, func(t *testing.T) {
+		t.Run(c.name+" switch "+"1", func(t *testing.T) {
 			sent := iSent("mock-0", rReq.Add(time.Millisecond), "body.event", String, audit(rStamp), audit(fStamp))
 			sent.Own, sent.Run = c.own, c.run
 			earlier := append([]Earlier{sent}, clientPlaced(t, "post-cluster-status-3", clientCase(rStamp, rReq), clientCase(fStamp, fReq), fReq)...)
@@ -629,8 +627,6 @@ func TestPlaceRankNamesAClientTestsWholeRequestBeforeALongerValue(t *testing.T) 
 		name string
 		e    Earlier
 	}{{"the test's own", Earlier{Own: true}}, {"the run's", Earlier{Run: true}}, {"the pool's", Earlier{}}}
-	sw := "1"
-	_ = sw
 	for _, c := range calls {
 		// A call that sent the value whole where a plan binds it (the
 		// test's own; the run's under the switch) ranks before the client
@@ -638,13 +634,13 @@ func TestPlaceRankNamesAClientTestsWholeRequestBeforeALongerValue(t *testing.T) 
 		// client test's claim (2*cw-1 of the doubled ranks), its whole
 		// request and its word (2*cw+1), never hiding them.
 		r := placeRank(c.e, call, true)
-		if binds := c.e.Own || c.e.Run && sw == "1"; binds && r >= cw || !binds && 2*r <= 2*cw+1 {
-			t.Errorf("switch %q: %s call that sent the value whole (a plan binds it: %v) ranks %d; the client test's whole request ranks %d", sw, c.name, binds, r, cw)
+		if binds := c.e.Own || c.e.Run && "1" == "1"; binds && r >= cw || !binds && 2*r <= 2*cw+1 {
+			t.Errorf("switch %q: %s call that sent the value whole (a plan binds it: %v) ranks %d; the client test's whole request ranks %d", "1", c.name, binds, r, cw)
 		}
 		// A call that sent it inside a longer value ranks after every call
 		// that sent it whole, a plan binding it there or not.
 		if l, w := placeRank(c.e, call, false), placeRank(Earlier{}, call, true); l <= r || l <= cw || l <= w {
-			t.Errorf("switch %q: %s call that sent the value inside a longer value ranks %d; want it after the call that sent it whole (%d), the pool's whole call (%d) and the client test's request that sent it whole (%d)", sw, c.name, l, r, w, cw)
+			t.Errorf("switch %q: %s call that sent the value inside a longer value ranks %d; want it after the call that sent it whole (%d), the pool's whole call (%d) and the client test's request that sent it whole (%d)", "1", c.name, l, r, w, cw)
 		}
 	}
 	last := placeRank(Earlier{}, call, false)
@@ -754,13 +750,11 @@ func TestAWholeCallNoPlanBindsNeverHidesAClientPlace(t *testing.T) {
 		run, startUp bool
 	}{{"the pool's call", false, false}, {"the set's start-up call", true, true}, {"an earlier test's call", true, false}} {
 		for _, claim := range []bool{false, true} {
-			sw := "1"
 			name, recSig, liveSig, wantAt := c.name+" before the body", "", "", "body.cluster_id"
 			if claim {
 				name, recSig, liveSig, wantAt = c.name+" before the claim", "recorded-signature", "this-run-signature", "header.Authorization|jwt.cluster_id#0"
 			}
-			t.Run(name+" switch "+sw, func(t *testing.T) {
-				_ = sw
+			t.Run(name, func(t *testing.T) {
 				sent := iSent("mock-0", rReq.Add(time.Millisecond), "body.id", String, rID, fID)
 				sent.Seen[0].Place = "body.id"
 				sent.Own, sent.Run, sent.StartUp = false, c.run, c.startUp

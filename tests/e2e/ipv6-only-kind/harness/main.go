@@ -13,14 +13,14 @@
 //	                         keploy's client, as Kubernetes tooling drives a
 //	                         sidecar agent (go.keploy.io/server/v3/pkg/platform/http):
 //	                         it checks that the agent at AGENT_IP runs with
-//	                         its own proven switch and prints
+//	its own exact serving and prints
 //	                         "proven on" or "proven off", starts its recording
 //	                         (its incoming test cases and outgoing mocks),
 //	                         calls APP_URL/greet?n=1..N, waits for a test case
 //	                         and a mock for each, and writes them to FILE.
 //	harness replay AGENT_IP APP_URL FILE
 //	                         keploy's client again: it checks the agent's
-//	                         proven switch as record does, hands the agent the
+//	exact serving as record does, hands the agent the
 //	                         mocks in FILE, turns mocking on, sends each test
 //	                         case's request to APP_URL and compares the answer
 //	                         with the recorded one. It exits 1 if any differs.

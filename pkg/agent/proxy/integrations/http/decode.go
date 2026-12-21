@@ -230,7 +230,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				tls:     isHTTPExchangeTLS(dstCfg, clientConn, opts.TLS, request.URL),
 			}
 
-			// Under the proven switch the request's destination is read once,
+			// the request's destination is read once,
 			// as it comes: a use of its connection's container in the scope
 			// open now (containerkey), which every match of it then reads.
 			reqCtx := ctx
@@ -960,7 +960,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// has answered it (proxy.GetMockErrors), and the app answers
 				// only after it has read the 502, so a test that ends as soon
 				// as it reads the 502 still has its miss, and the next test is
-				// never charged with it. That holds with the proven switch off
+				// never charged with it. That holds in older recordings
 				// as well. Queued after the 502, as it was there, the miss
 				// raced the app's answer: an app that answered first had its
 				// miss charged to the test after it (enterprise pipeline
@@ -1596,7 +1596,7 @@ func NewRequestNoise(logger *zap.Logger, opts models.OutgoingOptions) RequestNoi
 
 // requestNoiseMemo is the request noise requestNoiseFor built last, beside
 // what it was built from: a copy of the options' noise configuration, their
-// auto-header-noise setting and the proven switch's state (flakyHeaderNoise).
+// auto-header-noise setting and Exact serving's state (flakyHeaderNoise).
 type requestNoiseMemo struct {
 	cfg         map[string]map[string][]string
 	disableAuto bool
@@ -1612,7 +1612,7 @@ var requestNoiseBuilds atomic.Int64
 
 // requestNoiseFor is NewRequestNoise(logger, opts), built once per options
 // value: a call whose options carry the noise configuration, the
-// auto-header-noise setting and the proven switch's state the last build was
+// auto-header-noise setting and Exact serving's state the last build was
 // made from gets that build. The configuration is compared by content, not by
 // the map's identity, so options changed in place get a build of their own.
 // The noise is shared by every call it is handed to, so no reader writes it

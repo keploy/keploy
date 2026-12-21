@@ -144,7 +144,6 @@ func TestArmStartExitCode(t *testing.T) {
 		{name: "on: not stopped, an error", on: true, err: errors.New("no test sets found"), testRunResult: true, want: 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			setSwitch(t, c.on)
 			saved := utils.ErrCode
 			t.Cleanup(func() { utils.ErrCode = saved })
 			utils.ErrCode = c.armed
@@ -321,7 +320,6 @@ func TestAStoppedRunWithNoVerdictDoesNotExitZero(t *testing.T) {
 			statuses: []models.TestSetStatus{models.TestSetStatusUserAbort}, want: 130},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			setSwitch(t, c.on)
 			n := c.tests
 			if n == 0 {
 				n = 3

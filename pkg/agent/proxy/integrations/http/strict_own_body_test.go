@@ -89,7 +89,6 @@ func TestStrictNoiseServesOnlyTheCallsOwnRecording(t *testing.T) {
 			return db
 		}
 		t.Run(tc.name, func(t *testing.T) {
-			setProven(t, false)
 			strict := models.OutgoingOptions{MockNoiseStrict: true}
 			h := newHTTP()
 			got := serveReportedWith(t, h, recordings(t, h), strict, searchCall(tc.call))
@@ -115,8 +114,7 @@ func TestStrictNoiseServesOnlyTheCallsOwnRecording(t *testing.T) {
 				t.Fatalf("with keploy.yml noise %v under strict noise, %s got %d %q with reports %+v, want its own recording and none", opts.NoiseConfig, tc.call, again.status, again.body, again.reports)
 			}
 		})
-		t.Run(tc.name+", proven switch", func(t *testing.T) {
-			setProven(t, true)
+		t.Run(tc.name, func(t *testing.T) {
 			h := newHTTP()
 			got := serveReportedWith(t, h, recordings(t, h), models.OutgoingOptions{MockNoiseStrict: true}, searchCall(tc.call))
 			if len(got.answers()) != 0 || got.status == 200 && strings.HasPrefix(got.body, `{"hit":`) {
@@ -132,7 +130,6 @@ func TestStrictNoiseServesOnlyTheCallsOwnRecording(t *testing.T) {
 // another type is still a difference: a miss that names the field, which
 // the diffs of the bodies with the learned noise left out did not.
 func TestStrictNoiseServesAKeyOrderOrLearnedNoiseAsTheCallsOwn(t *testing.T) {
-	setProven(t, false)
 	strict := models.OutgoingOptions{MockNoiseStrict: true}
 	for _, tc := range []struct {
 		name, call string
@@ -157,7 +154,6 @@ func TestStrictNoiseServesAKeyOrderOrLearnedNoiseAsTheCallsOwn(t *testing.T) {
 // A strict miss names only the fields that are no noise: a field keploy.yml
 // declares request-body noise is not named, though its value differs too.
 func TestStrictNoiseMissNamesNoFieldItsNoiseCovers(t *testing.T) {
-	setProven(t, false)
 	h := newHTTP()
 	db := searchRecordings(t, h, nil, `{"ids":[3,2],"ts":1}`)
 	opts := models.OutgoingOptions{MockNoiseStrict: true, NoiseConfig: keployYmlRequestBodyNoise(t, "test.globalNoise.global.requestbody: {ts: []}")}
@@ -174,7 +170,6 @@ func TestStrictNoiseMissNamesNoFieldItsNoiseCovers(t *testing.T) {
 // and as changed in value where each holds it in an element of an array
 // the other's lacks it in. Before, each was named changed in value.
 func TestStrictNoiseMissNamesAFieldOnOneSideByItsSide(t *testing.T) {
-	setProven(t, false)
 	for _, tc := range []struct {
 		name     string
 		learned  map[string][]string

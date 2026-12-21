@@ -58,9 +58,8 @@ services:
   flaky:
     image: flaky
 `
-	proven := "1"
 	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-		what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", proven, mode)
+		what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", "1", mode)
 		ctx := context.Background()
 		t0 := time.Now().Add(-time.Hour)
 		d := newAbortDocker(t0)
@@ -109,7 +108,6 @@ services:
 // stack for a crash among it, which this run's retry would otherwise wait on
 // for good when that stop never ended. Both KEPLOY_PROVEN modes.
 func TestARunBeginsWithNothingAnEarlierRunKept(t *testing.T) {
-	proven := "1"
 	a := newAbortApp(newAbortDocker(time.Now()), "docker compose up --exit-code-from runner", nil)
 	never := make(chan struct{})
 	project := "proj"
@@ -127,11 +125,11 @@ func TestARunBeginsWithNothingAnEarlierRunKept(t *testing.T) {
 	if a.composeApp.halted.Load() != nil || a.composeApp.stopping.Load() || a.composeApp.agentStopping.Load() ||
 		a.composeApp.appKilledAt.Load() != 0 || a.composeApp.project.Load() != nil || a.composeApp.appStartedAt.Load() != 0 ||
 		a.composeApp.depCrash.Load() != nil || a.composeApp.upReturned.Load() != nil || a.composeApp.stackStop.Load() != nil {
-		t.Fatalf("%s=%q: a field an earlier run kept is still set after the run's begin", "KEPLOY_PROVEN", proven)
+		t.Fatalf("%s=%q: a field an earlier run kept is still set after the run's begin", "KEPLOY_PROVEN", "1")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	if !a.composeAwaitsTheStackStop(ctx) {
-		t.Fatalf("%s=%q: the run's retry waits on an earlier run's stop of the stack that never ended", "KEPLOY_PROVEN", proven)
+		t.Fatalf("%s=%q: the run's retry waits on an earlier run's stop of the stack that never ended", "KEPLOY_PROVEN", "1")
 	}
 	cancel()
 }
@@ -153,9 +151,8 @@ services:
   flaky:
     image: flaky
 `
-	proven := "1"
 	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-		what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", proven, mode)
+		what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", "1", mode)
 		ctx := context.Background()
 		t0 := time.Now().Add(-time.Hour)
 		d := newAbortDocker(t0)
@@ -206,9 +203,8 @@ services:
   flaky:
     image: flaky
 `
-	proven := "1"
 	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-		what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", proven, mode)
+		what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", "1", mode)
 		for i := 0; i < 20; i++ {
 			ctx := context.Background()
 			t0 := time.Now().Add(-time.Hour)
@@ -279,13 +275,12 @@ services:
   flaky:
     image: flaky
 `
-	proven := "1"
 	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-		t.Run("switch="+proven+"/"+string(mode), func(t *testing.T) {
+		t.Run(string(mode), func(t *testing.T) {
 			t.Setenv("KEPLOY_STUB_UP_CODE", "1")
 			var logs *observer.ObservedLogs
 			var once sync.Once
-			r := startStackRun(t, proven, nil, func(a *App) {
+			r := startStackRun(t, "1", nil, func(a *App) {
 				a.Mode, a.opts.Mode = mode, mode
 				var core zapcore.Core
 				core, logs = observer.New(zap.DebugLevel)

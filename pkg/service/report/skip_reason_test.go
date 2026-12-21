@@ -124,7 +124,6 @@ func TestProcessLegacySummaryCountsIgnored(t *testing.T) {
 	ansiWas := models.IsAnsiDisabled
 	models.IsAnsiDisabled = true
 	t.Cleanup(func() { models.IsAnsiDisabled = ansiWas })
-	on := true
 	r := New(zap.NewNop(), &config.Config{DisableANSI: true}, nil, nil)
 	var buf bytes.Buffer
 	r.out = bufio.NewWriter(&buf)
@@ -133,11 +132,9 @@ func TestProcessLegacySummaryCountsIgnored(t *testing.T) {
 	}
 	out := buf.String()
 	wantPassed, wantIgnored := "Total test passed: 2", false
-	if on {
-		wantPassed, wantIgnored = "Total test passed: 1", true
-	}
+	wantPassed, wantIgnored = "Total test passed: 1", true
 	if !strings.Contains(out, wantPassed) || strings.Contains(out, "Total test ignored: 1") != wantIgnored {
-		t.Fatalf("switch %v: summary\n%s\nwant %q and an ignored line %v", on, out, wantPassed, wantIgnored)
+		t.Fatalf("switch %v: summary\n%s\nwant %q and an ignored line %v", true, out, wantPassed, wantIgnored)
 	}
 }
 

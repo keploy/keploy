@@ -11,7 +11,7 @@ import (
 // window, can be declared a call every test may make, so that m, a plain
 // startup: recording (BackgroundRecording.Startup: made before the first
 // test, covered by no declared rule), is that test's own call under the
-// proven switch, its miss saying how to declare it. A recording of a kind a
+// exact serving, its miss saying how to declare it. A recording of a kind a
 // rule system registered (RegisterStartupDeclarableKinds) is. An HTTP or
 // HTTP/2 recording is when its recorder stated its lifetime: a keploy.yaml
 // sessionCalls entry then declares it (Mock.DeclaredSessionCall), and one

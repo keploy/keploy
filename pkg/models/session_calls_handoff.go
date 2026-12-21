@@ -8,7 +8,7 @@ import (
 // calls the keploy client that drives it declares (SetSessionCalls,
 // keploy.yaml sessionCalls): on keploy test's staging call
 // (MockFilterParams.SessionCalls) and on keploy mock replay's scope table
-// (ScopeTableReq.SessionCalls). Under the proven switch the agent reads them
+// (ScopeTableReq.SessionCalls). the agent reads them
 // itself, which recording made outside every test a test is served
 // (Mock.DeclaredSessionCall) and which plain startup: recording a test's call
 // is its own call of (agent.backgroundRecordingsOf), and an agent that reads
@@ -24,7 +24,7 @@ type DeclaredSessionCalls struct {
 }
 
 // DeclaredSessionCallsToHand is what a keploy client hands its agent with a
-// set: under the proven switch its declared session calls, none an empty
+// set: its declared session calls, none an empty
 // Rules; nil with the switch off, which leaves the agent's as they are, as
 // before.
 func DeclaredSessionCallsToHand() *DeclaredSessionCalls {

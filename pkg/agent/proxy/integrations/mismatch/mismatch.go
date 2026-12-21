@@ -658,7 +658,7 @@ func defaultNextSteps(r *models.MockMismatchReport, all []models.MockFieldDiff, 
 		return fmt.Sprintf("Only values drifted (%s). If the change is expected, %s.", drifted, rerecordRemedy(r))
 	case noiseOK:
 		// Not only value drift, and still in the noise's reach: an HTTP call
-		// that does not carry recorded headers, or (under the proven switch)
+		// that does not carry recorded headers, or ()
 		// carries headers its recording does not, beside any value drift the
 		// noise reaches (matchingNoise reaches no other missing field). The
 		// HTTP matcher compares those headers unless keploy.yml declares them
@@ -716,22 +716,24 @@ func defaultNextSteps(r *models.MockMismatchReport, all []models.MockFieldDiff, 
 //     whose matcher reads none for it is offered no noise.
 //   - On HTTP, a header whose value drifted, that was recorded and the call
 //     does not carry, or that the call carries and its recording does not
-//     (a cause only under the proven switch: causes), is named under header
-//     by its lowercased name, once. Nothing else is offered there. A
-//     method, host or container drift has no noise remedy. A path or query
-//     drift has none named here: the url bucket the matcher reads holds
-//     regexes of the part of a path or query value that changes, which a
-//     field diff does not say, so it is offered only recording again. No
-//     noise is offered for an Authorization of any scheme, or a part of a
-//     SigV4 one ("header.authorization.region"): authorizationHeader. Nor
-//     for a dotted header name with a part that may be a value
-//     (models.FieldShape writes it otherwise): the miss's sanitizer would
-//     not shape it in the noise's example, and a name that holds a value
-//     differs call by call.
-//   - Outside HTTP, nothing but a request-body field is in a bucket's
-//     reach: no other protocol's matcher reads keploy.yml's noise for any
-//     other field but gRPC's and HTTP/2's for their headers, and neither
-//     reports a header's diff.
+//
+// (a cause : causes), is named under header
+//
+//	  by its lowercased name, once. Nothing else is offered there. A
+//	  method, host or container drift has no noise remedy. A path or query
+//	  drift has none named here: the url bucket the matcher reads holds
+//	  regexes of the part of a path or query value that changes, which a
+//	  field diff does not say, so it is offered only recording again. No
+//	  noise is offered for an Authorization of any scheme, or a part of a
+//	  SigV4 one ("header.authorization.region"): authorizationHeader. Nor
+//	  for a dotted header name with a part that may be a value
+//	  (models.FieldShape writes it otherwise): the miss's sanitizer would
+//	  not shape it in the noise's example, and a name that holds a value
+//	  differs call by call.
+//	- Outside HTTP, nothing but a request-body field is in a bucket's
+//	  reach: no other protocol's matcher reads keploy.yml's noise for any
+//	  other field but gRPC's and HTTP/2's for their headers, and neither
+//	  reports a header's diff.
 //
 // A field the parser named WithoutNoise is in no bucket's reach. A field it
 // named WithGuarded or WithPatternMisses is already declared with patterns,
@@ -955,7 +957,7 @@ var numericNoiseKey = regexp.MustCompile(`^[0-9][0-9.]*$`)
 // authorizationHeader reports whether a header's report name (its path less
 // "header.") is the Authorization header, or a part of a SigV4 one
 // ("authorization.region"), in any case. The hint offers no keploy.yml noise
-// for it, of any scheme. Under the proven switch the parts of a recorded
+// for it, of any scheme. the parts of a recorded
 // SigV4 Authorization are compared so that it may differ only in its access
 // key id, date and signature. keploy.yml's header noise, global or a test
 // set's (test.globalNoise.test-sets), applies to every recording it reaches,

@@ -300,7 +300,7 @@ func storeReads(db integrations.MockMemDb) (perTest, session, combined []*models
 	return perTest, session, append(append(combined, perTest...), session...), nil
 }
 
-// strictIndexed answers, under the proven switch, a call the strict pass
+// strictIndexed answers, a call the strict pass
 // finds in its bucket of h's index of db's staging generation, for base (the
 // store db is held from: genIndexes.of), as strictServe would from a read.
 // served nil and retry false is no answer here: there is no index, the store

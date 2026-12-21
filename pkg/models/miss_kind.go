@@ -1,6 +1,6 @@
 package models
 
-// The kinds of a miss under the proven switch (design v14 §5.3): where the
+// The kinds of a miss (design v14 §5.3): where the
 // call that no mock answered was made, and why none could. Every kind fails
 // the test it is charged to. Without the switch no miss carries a kind.
 const (
@@ -27,7 +27,7 @@ const (
 const KindOutsideEveryTest = "outside_every_test"
 
 // MissMark is where a miss's call was when its parser marked it, its first
-// read of the round under the proven switch (MockMismatchReport.Mark): the
+// read of the round (MockMismatchReport.Mark): the
 // staging (Epoch) and the round's boundary count (Bounds) the read was made
 // at, and the test whose view it found (Test, "" for a pool view or where the
 // store did not name it). Every view's install moves the boundary count, so
@@ -52,7 +52,7 @@ func (k MissMark) Before(epoch, bounds uint64) bool {
 }
 
 // OutsideEveryTest reports whether keploy's replay fails the set with c as a
-// call outside every test (KindOutsideEveryTest), under the proven switch:
+// call outside every test (KindOutsideEveryTest), :
 // made between two tests (Between), or made in a test and decided only after
 // that test ended (Late), unless a parser held it for a later test's
 // recording (Held), which the replay says as held.

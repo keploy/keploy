@@ -74,11 +74,11 @@ type Hooks struct {
 	// unix is the AF_UNIX connect report (unixconn.go), under unixMu.
 	unixMu sync.Mutex
 	unix   *unixConn
-	// udp is the proven switch's UDP watch (udpwatch.go), under udpMu; nil
+	// udp is Exact serving's UDP watch (udpwatch.go), under udpMu; nil
 	// with the switch off.
 	udpMu sync.Mutex
 	udp   *udpWatch
-	// ready is the proven switch's readiness watch (readywatch.go), under
+	// ready is Exact serving's readiness watch (readywatch.go), under
 	// readyMu; nil with the switch off.
 	readyMu sync.Mutex
 	ready   *readyWatch
@@ -784,7 +784,7 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	}
 
 	err = h.sendFinalAgentInfo(agentInfo, func(info *structs.AgentInfo) error {
-		// Under the proven switch, the application's non-DNS UDP is watched
+		// the application's non-DNS UDP is watched
 		// for replies, and QUIC refused (udpwatch.go).
 		udpFlags, err := h.startProvenUDP(cGroupPath)
 		if err != nil {
@@ -793,7 +793,7 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 		}
 		info.Flags &^= structs.FlagProvenUDP
 		info.Flags |= udpFlags
-		// Under the proven switch, the application's listens and the
+		// the application's listens and the
 		// progress of its start, for keploy test's readiness (readywatch.go).
 		readyFlags, err := h.startProvenReady(cGroupPath, opts.IsDocker, opts.Mode)
 		if err != nil {

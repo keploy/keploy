@@ -2257,7 +2257,7 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 	// earlier one's included, and a replay whose two reads cross a second
 	// would fail the later test.
 	//
-	// Without the proven switch the run's rule is not applied: a value the
+	// in older recordings the run's rule is not applied: a value the
 	// set's start-up sent stays its variable, which every plan refuses at a
 	// test's call (only a test's own calls carry its variables).
 	ofRun := func(ln Learned, r, l Leaf, w *Window) Learned {
@@ -2305,7 +2305,7 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 	// an instant an answer gave (followed whole, a founder decision), a
 	// place F served with no view stated or with several (one view must show
 	// the same second), a window of one run alone, or keploy test's calls,
-	// which know no test begin. Without the proven switch it is not applied,
+	// which know no test begin. in older recordings it is not applied,
 	// as ofRun is not.
 	ofSentBefore := func(ln Learned, r, l Leaf, w *Window) Learned {
 		from := ln.From
@@ -4242,7 +4242,7 @@ func appearedIn(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, r
 	// application sent it, whole): the test's own call that sent it first,
 	// else the run's where a plan binds it (callBinds); then a client test's
 	// request that sent it whole; then a call that sent it whole where no
-	// plan binds it (the pool's; the run's without the proven switch); then
+	// plan binds it (the pool's; the run's in older recordings); then
 	// a call inside a longer value, the test's own first, else the run's,
 	// else another's; an answer that gave it only when no call sent it.
 	// Earliest within each.
@@ -4824,7 +4824,7 @@ func placeRank(e Earlier, s Seen, whole bool) int {
 		r += clientWholeRank + 3
 	case !callBinds(e.Own, e.Run):
 		// A call that sent the value whole where no plan binds it (the
-		// run's without the proven switch, then the pool's) never hides a
+		// run's in older recordings, then the pool's) never hides a
 		// client test's request that binds it, whole, at a claim or at a
 		// word: the plan would refuse the find at the call.
 		r += clientWholeRank

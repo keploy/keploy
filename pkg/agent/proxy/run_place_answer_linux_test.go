@@ -68,11 +68,6 @@ type placedSet struct {
 
 func stagePlacedSet(t *testing.T, proven bool, windows []models.TestWindow, mocks ...*models.Mock) *placedSet {
 	t.Helper()
-	sw := ""
-	if proven {
-		sw = "1"
-	}
-	_ = sw
 	t.Cleanup(models.RegisterAnswerRelease(models.HTTP, placedRelease))
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)

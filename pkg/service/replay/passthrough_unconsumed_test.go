@@ -151,7 +151,6 @@ func TestRunTestSet_OldRecordingElasticAPMMockNotUnconsumed(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, tc.proven)
 			h := newPartialRunHarness(t, 1, 0)
 			h.replayer.config.Test.AssertDependencies = tc.assertDeps
 			if tc.passThroughOff {
@@ -202,7 +201,6 @@ func TestRunTestSet_StreamedOldRecordingElasticAPMMockNotUnconsumed(t *testing.T
 			name = "disabled by ID fails as unconsumed"
 		}
 		t.Run(name, func(t *testing.T) {
-			setSwitch(t, true)
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 				mux.HandleFunc("/feed", func(w http.ResponseWriter, r *http.Request) {
 					a.record(r)
@@ -261,7 +259,6 @@ func TestRunTestSet_StreamedOldRecordingElasticAPMMockNotUnconsumed(t *testing.T
 // recording is not required by the exact plan when elastic-apm-v2-events is
 // active, and IS required when disabled by ID.
 func TestNewExactPlanWithExcluded_WorkerScopeElasticAPM(t *testing.T) {
-	setSwitch(t, true)
 	apmWorker := perTestHTTPMock(
 		"mock-apm-worker",
 		"POST",

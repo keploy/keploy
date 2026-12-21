@@ -12,7 +12,7 @@ import (
 
 // A RECORDING WHOSE STOP KILLED THE APP SAYS SO (P101-b-k).
 //
-// Under the proven switch keploy's stop of the app at the recording's end
+// keploy's stop of the app at the recording's end
 // says when it had to kill it: the app had not exited when the stop's grace
 // ran out (models.AppError.StopKilled). What the app would have done as it
 // stopped, a shutdown publish or a final flush, is then not in the recording.
@@ -83,7 +83,7 @@ type composeAppStopper interface {
 	StopComposeApp(ctx context.Context) (string, error)
 }
 
-// noteEndCut keeps why the recording's end is cut, under the proven switch:
+// noteEndCut keeps why the recording's end is cut, :
 // the first reason, which the test-set's config then carries
 // (markStopKilled).
 func (r *Recorder) noteEndCut(why string) {

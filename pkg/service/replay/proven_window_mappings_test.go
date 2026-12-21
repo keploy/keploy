@@ -153,8 +153,7 @@ func TestRunTestSetUnderTheProvenSwitchCreatesNoMappings(t *testing.T) {
 			offHeldFor: "[test-2]",
 		},
 	} {
-		on := true
-		t.Run(fmt.Sprintf("%s/switch %v", tc.name, on), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/switch %v", tc.name, true), func(t *testing.T) {
 			core, logs := observer.New(zap.InfoLevel)
 			h := newMappingRunHarness(t, 2)
 			pinWindows(h)
@@ -176,9 +175,7 @@ func TestRunTestSetUnderTheProvenSwitchCreatesNoMappings(t *testing.T) {
 			_ = h.run(t)
 
 			want := tc.wantOff
-			if on {
-				want = nil
-			}
+			want = nil
 			if got := mappedOnDisk(t, db); !reflect.DeepEqual(got, want) {
 				t.Fatalf("mappings.yaml maps %v; want %v (nil: no file)", got, want)
 			}
@@ -186,7 +183,7 @@ func TestRunTestSetUnderTheProvenSwitchCreatesNoMappings(t *testing.T) {
 			// With the switch off, a hold for a passing test that would
 			// have no entry warns, naming it.
 			held := logs.FilterMessage("not writing mappings.yaml").All()
-			if on || tc.offHeldFor == "" {
+			if true || tc.offHeldFor == "" {
 				if len(held) != 0 {
 					t.Fatalf("want no warning, got %+v", held)
 				}

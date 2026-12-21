@@ -284,7 +284,7 @@ func TestCorruptGzipRequestBodyRecordedAsBinaryIsServedAtReplay(t *testing.T) {
 	<-done
 
 	// Negative check under KEPLOY_PROVEN=1: different raw bytes must NOT match the recorded BodyRaw.
-	t.Run("KEPLOY_PROVEN=1_different_raw_bytes_miss", func(t *testing.T) {
+	t.Run("different_raw_bytes_miss", func(t *testing.T) {
 		otherCorrupt := []byte{0x1f, 0x8b, 0x08, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
 		otherReqRaw := append([]byte(fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/octet-stream\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n", len(otherCorrupt))), otherCorrupt...)
 		app, proxy := tcpPair(t)
@@ -386,8 +386,7 @@ func TestMisusedContentEncodingUTF8JSONMockMatchesWithRequestBodyNoise(t *testin
 			liveReqRaw := []byte(fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/json\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n%s", enc, len(liveBody), liveBody))
 
 			// Replay with declared global request-body noise in both KEPLOY_PROVEN=0 and =1.
-			proven := "1"
-			t.Run("globalNoise/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Run("globalNoise", func(t *testing.T) {
 				opts := models.OutgoingOptions{
 					NoiseConfig: map[string]map[string][]string{
 						"requestbody": {"id": {}},

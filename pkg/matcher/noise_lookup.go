@@ -20,7 +20,7 @@ import (
 // request matcher's dialect: object keys dot-joined, an array written "[]"
 // ("items[].id").
 //
-// The request matcher with the proven switch off (ChangedJSONFieldPaths)
+// The request matcher in older recordings (ChangedJSONFieldPaths)
 // still reads an entry as a substring of the path; this lookup is the strict
 // comparison's (design v14 row S1), which must not excuse a field the entry
 // does not name.

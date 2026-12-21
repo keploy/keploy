@@ -53,8 +53,7 @@ func TestTheOneRecordingLeftIsAnotherCallsWhereAFieldIsOnOneSide(t *testing.T) {
 		if tc.noise != nil {
 			opts.NoiseConfig = map[string]map[string][]string{"requestbody": tc.noise}
 		}
-		t.Run(tc.name+", proven switch", func(t *testing.T) {
-			setProven(t, true)
+		t.Run(tc.name, func(t *testing.T) {
 			h := newHTTP()
 			got := serveReportedWith(t, h, oneRecording(t, h, mk, tc.recorded), opts, mk(tc.call))
 			if a := got.answers(); len(a) != 0 {
@@ -99,7 +98,6 @@ func TestTheOneRecordingLeftIsTheCallsOwnWithNoFieldOnOneSide(t *testing.T) {
 			opts.NoiseConfig = map[string]map[string][]string{"requestbody": tc.noise}
 		}
 		t.Run(tc.name, func(t *testing.T) {
-			setProven(t, false)
 			h := newHTTP()
 			got := serveReportedWith(t, h, oneRecording(t, h, mk, tc.recorded), opts, mk(tc.call))
 			if got.status != 200 || got.body != `{"hit":1}` || len(got.answers()) != 0 {

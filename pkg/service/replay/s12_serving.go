@@ -18,7 +18,7 @@ import (
 //   - a registered func (RegisterS12Serving) returns true: keploy enterprise
 //     registers it, so keploy alone, or a keploy relinked without the
 //     judging, serves every set by today's rules and ships nothing looser;
-//   - the proven switch is on;
+// - exact serving is active;
 //   - the set's mappings.yaml carries the mark of a proven-routing record
 //     (models.RecordedWithS12Routing in models.Mapping.RecordedWith): a set
 //     recorded before, or by a build without the judging, keeps today's rules
@@ -27,7 +27,7 @@ import (
 // RegisterS12Serving declares that this build judges what the looser
 // background serving answers, and when: enabled is asked as each test set is staged
 // (and by keploy record, before it marks and routes a set), and background
-// serving runs only while it returns true, under the proven switch, for a set
+// serving runs only while it returns true, for a set
 // marked models.RecordedWithS12Routing. keploy enterprise registers it, from
 // an init function or before its first record or replay. One registration: a
 // second panics, as does a nil enabled. The returned function removes it

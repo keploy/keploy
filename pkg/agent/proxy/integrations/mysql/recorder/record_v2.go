@@ -3320,7 +3320,7 @@ func nextPacket(ctx context.Context, logger *zap.Logger, sess *supervisor.Sessio
 // direction as it reads it, and its stamps need not agree with that order, so
 // a response's chunk can carry a time before its command's. A mock stamped so
 // is answered before it was asked: a replay without
-// KEPLOY_PROVEN leaves it out, and the session says so as it records it. The
+// Exact serving leaves it out, and the session says so as it records it. The
 // stamps follow the order the bytes were read in, as the end of an exchange
 // the command loop keeps (lastEnd) does. The handshake's mocks are stamped
 // from the server's stream alone, which has one order.

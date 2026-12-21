@@ -21,11 +21,8 @@ import (
 // a key gives the entry that key, moved or placed again, as a move that
 // names an owner does.
 func TestMoveToWorkerGivesAMovedCallItsTestsKey(t *testing.T) {
-	on := true
 	sw, name := "", "switch=off"
-	if on {
-		sw, name = "1", "switch=on"
-	}
+	sw, name = "1", "switch=on"
 	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
 		t.Run(name+"/"+format.FileExtension(), func(t *testing.T) {
 			_ = sw

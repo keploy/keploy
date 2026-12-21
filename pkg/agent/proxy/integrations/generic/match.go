@@ -100,7 +100,7 @@ func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockD
 }
 
 // extraCall tells, for an exchange no mock answered under exact serving (the
-// proven switch), whether it is one exchange more than the open test
+// exact serving), whether it is one exchange more than the open test
 // recorded: one its own mocks already answered, matched as exact serving
 // matches the pool (fuzzyMatch): exactly. An exchange merely like one the
 // test answered is a changed exchange, not one more. It returns how many
@@ -130,7 +130,7 @@ func extraCall(reqBuffs [][]byte, mockDb integrations.MockMemDb) int {
 	return max(n, 1)
 }
 
-// answeredExchanges are, under exact serving (the proven switch), the open
+// answeredExchanges are, under exact serving (exact serving), the open
 // test's Generic mocks that have answered, in the order they did: in no read
 // any more, each answers once. None when exact serving is off. oneView is
 // false, and they are none, when the exchange's view moved

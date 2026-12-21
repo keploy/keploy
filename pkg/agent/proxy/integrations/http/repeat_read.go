@@ -12,7 +12,7 @@ import (
 )
 
 // RepeatReadNoise is the request header noise the strict matcher excuses
-// under the proven switch for a set's calls (NewRepeatReadNoise): a repeated
+// for a set's calls (NewRepeatReadNoise): a repeated
 // read's proof (RepeatReadOf) excuses those headers and no other. The zero
 // value excuses none, so a proof made without the set's noise is never wider
 // than the matcher.
@@ -49,7 +49,7 @@ func NewRepeatReadNoise(opts models.OutgoingOptions) RepeatReadNoise {
 // for any method: the proof is the recordings, not the method.
 //
 // call is the request with every part the strict matcher compares under the
-// proven switch, byte for byte: its method, URL and body, and each header
+// exact serving, byte for byte: its method, URL and body, and each header
 // with its value. Left out are only the headers the matcher does not compare
 // (keploy's own, and those noise names whole: n's keploy.yml header noise
 // and static list). Of a header the matcher excuses within keploy.yml's

@@ -75,7 +75,7 @@ func (r *Replayer) forgetQuarantined() {
 // skipWords are what the run says of a skip of kind: at Debug, as it skips
 // the test, and as the heading of the run summary's block of such skips. A
 // skip that is no quarantine is not called one. A quarantine gets the words
-// it had before skips had kinds, which name the proven switch only when the
+// it had before skips had kinds, which name exact serving only when the
 // switch is on, and a kind keploy does not know (models.SkipOther) says only
 // that keploy skipped the test.
 func skipWords(kind models.SkipKind) (said, heading string) {
@@ -148,7 +148,7 @@ func ignoredKind(tc *models.TestCase) models.Kind {
 }
 
 // ignoredSetResults is one IGNORED result, with its reason, for each test of a
-// test set the run ignores whole, under the proven switch, or with it off when
+// test set the run ignores whole, or with it off when
 // the run's caller gave a reason for any test of the set (config.Test.SkipReasons:
 // a cloud replay that skips a set's tests for having no mapping entry). A set's
 // skip used to leave its report with counts and no rows, so neither the report

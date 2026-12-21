@@ -18,7 +18,7 @@ type Process struct {
 }
 
 // OnProcess, when a build sets it, is told each process of the run the proxy
-// sees, under the proven switch: the process of every connection it accepts,
+// sees, : the process of every connection it accepts,
 // and the owner of a listener of the run's own process tree that a connection
 // is addressed to, whether it is then relayed to it or answered from mocks
 // (a dependency the tests started; starts.Default.Dependency tells them

@@ -94,8 +94,7 @@ func TestACallWithAnInputNoRecordingHasIsServedAnotherCallsRecording(t *testing.
 			}
 			return db
 		}
-		t.Run(tc.name+", proven switch", func(t *testing.T) {
-			setProven(t, true)
+		t.Run(tc.name, func(t *testing.T) {
 			h := newHTTP()
 			got := serveReported(t, h, recordings(t, h), mk(tc.call))
 			if a := got.answers(); len(a) != 0 {
@@ -111,7 +110,6 @@ func TestACallWithAnInputNoRecordingHasIsServedAnotherCallsRecording(t *testing.
 // A field only the call holds that keploy.yml declares noise is no
 // difference: the call is served its own recording with no report.
 func TestAFieldOnlyTheCallHasThatNoiseCoversIsNoDifference(t *testing.T) {
-	setProven(t, false)
 	h := newHTTP()
 	db := searchRecordings(t, h, nil, `{"q":"ada","x":1}`, `{"q":"alan","x":1}`)
 	got := serveReportedWith(t, h, db, models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"requestbody": {"admin": {}}}}, searchCall(`{"q":"ada","x":1,"admin":true}`))

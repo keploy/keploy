@@ -62,15 +62,10 @@ func (s *setLossInstr) TakeOwnedCaptureLosses(context.Context) ([]models.OwnedCa
 // loss at all (it judges capture losses only under the switch): the run
 // passes, and the summary lists none.
 func TestAnEarlierSetsLossFoundAfterItsEndLeavesThatSetNotJudged(t *testing.T) {
-	on := true
 	for _, kind := range []models.CaptureLossKind{models.CaptureLossAppBytesLost, models.CaptureLossAppBytesUntold} {
 		for _, test := range []string{"test-2", ""} {
 			name := string(kind) + "/written in " + test
-			if !on {
-				name += "/switch off"
-			}
 			t.Run(name, func(t *testing.T) {
-				provenOn(t, on)
 				h := newPartialRunHarness(t, 2, 0) // every test case passes
 				h.replayer.config.Test.Mocking = true
 				h.replayer.config.DisableANSI = true
@@ -113,12 +108,6 @@ func TestAnEarlierSetsLossFoundAfterItsEndLeavesThatSetNotJudged(t *testing.T) {
 					h.replayer.config.DisableANSI = plain
 					h.replayer.printSummary(context.Background(), pass)
 					summary += out.String()
-				}
-				if !on {
-					if !pass || instr.takes != 0 || strings.Contains(summary, "not judged") {
-						t.Fatalf("switch off: pass %v, takes %d, summary %q; want a pass, no take, no set listed", pass, instr.takes, summary)
-					}
-					return
 				}
 				if pass {
 					t.Fatal("the run passed: test-set-0's loss was found after its end, so test-set-0 is not judged")
@@ -211,57 +200,47 @@ func TestAnEarlierSetsLossIsSaidAndCountedBySet(t *testing.T) {
 // is not the second's. With the switch off keploy test takes no owned loss,
 // and both runs pass.
 func TestStart_AnEarlierSetsLossFoundAfterItsEndLeavesTheRunNotJudged(t *testing.T) {
-	on := true
-	t.Run(fmt.Sprintf("switch=%v", on), func(t *testing.T) {
-		provenOn(t, on)
-		h := newPartialRunHarness(t, 2, 0)
-		reports := &setsReportDB{prReportDB: h.report}
-		h.replayer.reportDB = reports
-		h.replayer.testDB = twoPRSetsDB{&prTestDB{cases: h.cases}}
-		h.replayer.config.Command = "./app"
-		h.replayer.config.CommandType = string(utils.Native)
-		h.replayer.config.Test.Mocking = true
-		h.replayer.config.DisableANSI = true
-		core, logs := observer.New(zap.ErrorLevel)
-		h.replayer.logger = zap.New(core)
-		lost := models.CaptureLoss{Kind: models.CaptureLossAppBytesLost, Count: 1, What: "from [::ffff:127.0.0.1]:50914"}
-		instr := &setLossInstr{prLossInstr: &prLossInstr{prInstr: h.instr, answers: []models.CaptureLosses{nil}},
-			later: "test-set-1", late: []models.OwnedCaptureLoss{{Test: "test-2", Loss: lost, EarlierSession: true, Set: "test-set-0"}}}
-		h.replayer.instrumentation = instr
+	h := newPartialRunHarness(t, 2, 0)
+	reports := &setsReportDB{prReportDB: h.report}
+	h.replayer.reportDB = reports
+	h.replayer.testDB = twoPRSetsDB{&prTestDB{cases: h.cases}}
+	h.replayer.config.Command = "./app"
+	h.replayer.config.CommandType = string(utils.Native)
+	h.replayer.config.Test.Mocking = true
+	h.replayer.config.DisableANSI = true
+	core, logs := observer.New(zap.ErrorLevel)
+	h.replayer.logger = zap.New(core)
+	lost := models.CaptureLoss{Kind: models.CaptureLossAppBytesLost, Count: 1, What: "from [::ffff:127.0.0.1]:50914"}
+	instr := &setLossInstr{prLossInstr: &prLossInstr{prInstr: h.instr, answers: []models.CaptureLosses{nil}},
+		later: "test-set-1", late: []models.OwnedCaptureLoss{{Test: "test-2", Loss: lost, EarlierSession: true, Set: "test-set-0"}}}
+	h.replayer.instrumentation = instr
 
-		var code int
-		var statuses map[string]string
-		console := consoleOf(h.replayer, func() { code, statuses = startEarlierSetRun(t, h, reports) })
-		first := runOfSessions(t, instr, "the first run")
-		if statuses["test-set-1"] != string(models.TestSetStatusPassed) {
-			t.Fatalf("test-set-1 is %q (all %v); the loss is test-set-0's", statuses["test-set-1"], statuses)
-		}
-		why := logs.FilterMessageSnippet("test run not judged: keploy found 1 capture loss(es) of earlier test sets").All()
-		if !on {
-			if code != 0 || len(why) != 0 || strings.Contains(console, "not judged") {
-				t.Fatalf("switch off: exit code %d, said %+v, console %q; want a pass with no set listed", code, why, console)
-			}
-		} else {
-			if code == 0 {
-				t.Fatal("the run exits 0: test-set-0's loss was found after its end, so test-set-0 is not judged")
-			}
-			where := "test-2 of test-set-0: " + models.CaptureLosses{lost}.LogText()
-			if len(why) != 1 || !strings.Contains(why[0].Message, "made in test-2 of test-set-0") ||
-				!strings.Contains(console, "Test sets not judged, a capture loss of theirs found after their end: 1") ||
-				!strings.Contains(console, where) {
-				t.Fatalf("the run said %+v and the console\n%s\nwant the run's line and the summary naming %q", why, console, where)
-			}
-		}
+	var code int
+	var statuses map[string]string
+	console := consoleOf(h.replayer, func() { code, statuses = startEarlierSetRun(t, h, reports) })
+	first := runOfSessions(t, instr, "the first run")
+	if statuses["test-set-1"] != string(models.TestSetStatusPassed) {
+		t.Fatalf("test-set-1 is %q (all %v); the loss is test-set-0's", statuses["test-set-1"], statuses)
+	}
+	why := logs.FilterMessageSnippet("test run not judged: keploy found 1 capture loss(es) of earlier test sets").All()
+	if code == 0 {
+		t.Fatal("the run exits 0: test-set-0's loss was found after its end, so test-set-0 is not judged")
+	}
+	where := "test-2 of test-set-0: " + models.CaptureLosses{lost}.LogText()
+	if len(why) != 1 || !strings.Contains(why[0].Message, "made in test-2 of test-set-0") ||
+		!strings.Contains(console, "Test sets not judged, a capture loss of theirs found after their end: 1") ||
+		!strings.Contains(console, where) {
+		t.Fatalf("the run said %+v and the console\n%s\nwant the run's line and the summary naming %q", why, console, where)
+	}
 
-		// The same Replayer runs again, and no take returns such a loss.
-		code, statuses = startEarlierSetRun(t, h, reports)
-		if second := runOfSessions(t, instr, "the second run"); second == first {
-			t.Fatalf("both runs named their sessions %q: an agent kept from the first would take the second's sets for its own", first)
-		}
-		if code != 0 || statuses["test-set-0"] != string(models.TestSetStatusPassed) || statuses["test-set-1"] != string(models.TestSetStatusPassed) {
-			t.Fatalf("the second run exits %d with the sets %v; want 0 and both PASSED: the first run's loss is not the second's", code, statuses)
-		}
-	})
+	// The same Replayer runs again, and no take returns such a loss.
+	code, statuses = startEarlierSetRun(t, h, reports)
+	if second := runOfSessions(t, instr, "the second run"); second == first {
+		t.Fatalf("both runs named their sessions %q: an agent kept from the first would take the second's sets for its own", first)
+	}
+	if code != 0 || statuses["test-set-0"] != string(models.TestSetStatusPassed) || statuses["test-set-1"] != string(models.TestSetStatusPassed) {
+		t.Fatalf("the second run exits %d with the sets %v; want 0 and both PASSED: the first run's loss is not the second's", code, statuses)
+	}
 }
 
 // runOfSessions is the run token every session instr was started with names,

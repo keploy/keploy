@@ -147,7 +147,6 @@ func TestASetsEndDrainsOnlyUnderTheSwitchWithAnAgent(t *testing.T) {
 // were. The final attempt of the run's last set stops that application, so
 // its end drains once, before the set's own take.
 func TestASetsEndDrainsOnlyWhenItStoppedItsApplication(t *testing.T) {
-	provenOn(t, true)
 	for _, c := range []struct {
 		name        string
 		last, final bool

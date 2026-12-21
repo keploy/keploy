@@ -362,7 +362,7 @@ type SyncMockManager struct {
 	// the stops of recordings that ended found in flight, until the next
 	// incoming stream takes them (TakeLeftovers). Guarded by mu.
 	leftovers map[int64]struct{}
-	// testSpans is, under the proven switch, the spans of the last
+	// testSpans is, the spans of the last
 	// maxRecentWindows windows whose request became a test case, as its test
 	// case states them (noteTestSpanLocked); testSpansNext is the one the next
 	// replaces once it is full. spanWatch is the channels TestSpanAt handed
@@ -371,7 +371,7 @@ type SyncMockManager struct {
 	testSpans     []testSpan
 	testSpansNext int
 	spanWatch     map[*Window]chan struct{}
-	// scopes is, under the proven switch, the test scopes open now
+	// scopes is, the test scopes open now
 	// (BeginTestScope): tests whose recording opens no window. Guarded by mu.
 	scopes []*TestScope
 	// exchangeHolds is the exchanges parsers hold while they cannot yet tell
@@ -5326,7 +5326,7 @@ func isAsyncPreserved(mock *models.Mock) bool {
 // attributedReusable reports whether mock is attributed as a reusable mock,
 // owned by no test window: a session or connection mock, but for one reusable
 // only by its recorder's statement (a MySQL SET, BEGIN or COMMIT;
-// models.Mock.ReusableByStatementOnly), and, under the proven switch, a test
+// models.Mock.ReusableByStatementOnly), and, a test
 // mock (models.Mock.IsProtocolPhase, not async-egress). Serving gives some
 // test mocks the session tier: a Generic exchange its recorder stated
 // per-test, a Postgres v1/v2 data mock the lax kind fallback promotes

@@ -17,10 +17,6 @@ var switchModes = []struct {
 	on   bool
 }{{"default", true}}
 
-func setProvenSwitch(t *testing.T, on bool) {
-	t.Helper()
-}
-
 // quarantineHeading is the heading of the summary's quarantined block.
 func quarantineHeading(_ bool, n string) string {
 	return "\n\n\tQuarantined tests, skipped by keploy: " + n + "\n"
@@ -32,7 +28,6 @@ func quarantineHeading(_ bool, n string) string {
 func TestQuarantinedSummary_AQuarantineOnlyRunPrintsWhatItDid(t *testing.T) {
 	for _, m := range switchModes {
 		t.Run(m.name, func(t *testing.T) {
-			setProvenSwitch(t, m.on)
 			h := newPartialRunHarness(t, 1, 0)
 			h.replayer.config.Test.SkipReasons = map[string]map[string]string{
 				"set-b": {"t-1": "manual: waits\non PAY-12"},
@@ -68,7 +63,6 @@ func TestRunTestSet_EachSkipIsSaidAsItsKind(t *testing.T) {
 	const quarantine, rerun, rerecord = "manual: waits on PAY-12", "flaky/flipped: keploy\ntest --judge suggested it", "no mapping entry: re-record it"
 	for _, m := range switchModes {
 		t.Run(m.name, func(t *testing.T) {
-			setProvenSwitch(t, m.on)
 			h := newPartialRunHarness(t, 4, 0)
 			h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": {"test-2", "test-3", "test-4"}}
 			h.replayer.config.Test.SkipReasons = skipReasonsFor("test-set-0", map[string]string{"test-2": quarantine, "test-3": rerun, "test-4": rerecord})
@@ -134,7 +128,6 @@ func TestQuarantinedSummary_SkipsOfOneKindHaveNoOtherHeading(t *testing.T) {
 	}{{models.SkipThisRunOnly, thisRunOnlyHeading}, {models.SkipUntilRerecorded, untilRerecordedHeading}} {
 		for _, m := range switchModes {
 			t.Run(string(k.kind)+"/"+m.name, func(t *testing.T) {
-				setProvenSwitch(t, m.on)
 				h := newPartialRunHarness(t, 1, 0)
 				h.replayer.config.Test.SkipReasons = skipReasonsFor("set-a", map[string]string{"t-2": "why two", "t-1": "why one"})
 				h.replayer.config.Test.SkipKinds = map[string]map[string]models.SkipKind{"set-a": {"t-1": k.kind, "t-2": k.kind}}
@@ -159,7 +152,6 @@ func TestQuarantinedSummary_SkipsOfOneKindHaveNoOtherHeading(t *testing.T) {
 func TestStart_ARunListsNoneOfTheLastRunsSkips(t *testing.T) {
 	for _, m := range switchModes {
 		t.Run(m.name, func(t *testing.T) {
-			setProvenSwitch(t, m.on)
 			app := newBPApp(t)
 			run := newBasePathRun(t, app.URL, "test-1", "test-2")
 			// A replayer NewReplayer builds has no console and prints
@@ -220,7 +212,6 @@ func TestRunTestSet_ASkipKindWithNoReasonSaysNothing(t *testing.T) {
 	} {
 		for _, m := range switchModes {
 			t.Run(c.name+"/"+m.name, func(t *testing.T) {
-				setProvenSwitch(t, m.on)
 				h := newPartialRunHarness(t, 2, 0)
 				h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": c.ignored}
 				h.replayer.config.Test.SkipReasons = skipReasonsFor("test-set-0", c.reasons)
@@ -259,7 +250,6 @@ func TestRunTestSet_ASkipKindWithNoReasonSaysNothing(t *testing.T) {
 func TestRunTestSet_FullyIgnoredSetRowsCarryTheirKind(t *testing.T) {
 	for _, m := range switchModes {
 		t.Run(m.name, func(t *testing.T) {
-			setProvenSwitch(t, m.on)
 			h := newPartialRunHarness(t, 4, 0)
 			h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": {}}
 			h.replayer.config.Test.SkipReasons = skipReasonsFor("test-set-0", map[string]string{"test-1": "manual: why one", "test-3": "why three", "test-4": "why four"})
@@ -303,7 +293,6 @@ func TestRunTestSet_FullyIgnoredSetRowsCarryTheirKind(t *testing.T) {
 func TestQuarantinedSummary_AnUnknownKindIsListedApartNotQuarantined(t *testing.T) {
 	for _, m := range switchModes {
 		t.Run(m.name, func(t *testing.T) {
-			setProvenSwitch(t, m.on)
 			h := newPartialRunHarness(t, 1, 0)
 			h.replayer.config.Test.SkipReasons = skipReasonsFor("set-a", map[string]string{"t-1": "why one", "t-2": "manual: why two"})
 			h.replayer.config.Test.SkipKinds = map[string]map[string]models.SkipKind{"set-a": {"t-1": models.SkipKind("a_later_kind")}}

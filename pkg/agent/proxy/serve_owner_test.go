@@ -119,11 +119,8 @@ func TestTheStoreSaysWhoseARecordingIsOnlyWhereATestsViewIsInForce(t *testing.T)
 // against the worker: recording start at it. With the switch off nothing is
 // filed: every span is LiveSpan's.
 func TestTheProxyFilesAWorkerServeAsNotTheOpenTestsOwn(t *testing.T) {
-	on := true
 	name := "switch off"
-	if on {
-		name = "switch on"
-	}
+	name = "switch on"
 	t.Run(name, func(t *testing.T) {
 		own := exactMock("own", 0, models.LifetimePerTest)
 		own2 := exactMock("own-2", time.Second, models.LifetimePerTest)
@@ -135,11 +132,6 @@ func TestTheProxyFilesAWorkerServeAsNotTheOpenTestsOwn(t *testing.T) {
 		p.learnTracker = tr
 		p.setMockManager(mm)
 		t.Cleanup(func() { p.setMockManager(nil) })
-		if !on {
-			// The switch off wires no observer: tell the tracker of the
-			// serves as the store would, so only the owner differs.
-			mm.SetServedObserver(tr.ServedMock)
-		}
 
 		tr.NewSet()
 		tr.Begin()
@@ -167,12 +159,6 @@ func TestTheProxyFilesAWorkerServeAsNotTheOpenTestsOwn(t *testing.T) {
 		ofWorker, _ := tr.LiveSpanOf(arrival, worker)
 		if !ofWorker.From.Equal(anyFlow.From) {
 			t.Fatalf("a check against the worker: recording reads its span from %v, want LiveSpan's %v", ofWorker.From, anyFlow.From)
-		}
-		if !on {
-			if !ofOwn.From.Equal(anyFlow.From) {
-				t.Fatalf("switch off: a check against the test's own recording reads its span from %v, want LiveSpan's %v", ofOwn.From, anyFlow.From)
-			}
-			return
 		}
 		if !ofOwn.From.Before(anyFlow.From) {
 			t.Fatalf("a check against the test's own recording reads its span from %v, the worker: serve's (LiveSpan from %v): the worker: serve started it", ofOwn.From, anyFlow.From)

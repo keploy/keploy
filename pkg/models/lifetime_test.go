@@ -123,13 +123,8 @@ func TestDeriveConsumeMode(t *testing.T) {
 		return &Mock{Kind: kind, Spec: MockSpec{Metadata: md}}
 	}
 
-	// Rule #5 (lax promotion of a non-canonical tag) only fires when the lax
-	// kind-fallback is enabled, which is the default; honour whatever this
-	// process was started with so the test is deterministic under either.
-	laxCursor := ConsumeCursorSaturate
-	if laxKindFallbackDisabled() {
-		laxCursor = ConsumeReuse
-	}
+	// Rule #5 (lax promotion of a non-canonical tag) always fires.
+	const laxCursor = ConsumeCursorSaturate
 
 	for _, tc := range []struct {
 		name string

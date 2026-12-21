@@ -209,7 +209,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 		return pass, res
 	}
 
-	// Under the proven switch response arrays are compared in order.
+	// response arrays are compared in order.
 	ignoreOrdering = matcher.ResponseIgnoreOrdering(ignoreOrdering)
 	expectedResp := tc.GrpcResp
 	result := &models.Result{
@@ -681,7 +681,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 	// be used as the gRPC status; grpc-status: 0 = OK, non-zero = error.
 	//
 	// The recording's status is read as a gRPC client reads it, with the
-	// proven switch on or off: off its trailers when it has any, else off its
+	// exact serving or off: off its trailers when it has any, else off its
 	// one header block when that block carries grpc-status, a Trailers-Only
 	// answer (models.GrpcResp.TrailersAsRead). Read off the trailers alone, a
 	// Trailers-Only answer kept as its headers alone (enterprise's low-latency
@@ -701,7 +701,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 	}
 	statusNormal := expectedGrpcStatus == actualGrpcStatus
 	{
-		// Under the proven switch an answer with no grpc-status is not an OK
+		// an answer with no grpc-status is not an OK
 		// answer (provenGrpcStatusMatch).
 		expectedGrpcStatus, actualGrpcStatus = provenGrpcStatusCode(expectedStatusText), provenGrpcStatusCode(actualStatusText)
 		statusNormal = provenGrpcStatusMatch(expectedStatusText, actualStatusText)
@@ -781,7 +781,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 					// A custom trailer, or grpc-message.
 					logDiffs.PushHeaderDiff(diff.Expected, diff.Actual, path, headerNoise)
 				} else if strings.HasPrefix(path, "trailers.") {
-					// Under the proven switch a test that fails on its
+					// a test that fails on its
 					// grpc-status alone shows it, not an empty diff.
 					logDiffs.PushHeaderDiff(diff.Expected, diff.Actual, path, nil)
 				}
@@ -929,7 +929,7 @@ func printFailLine(tc *models.TestCase, logger *zap.Logger, out io.Writer) {
 
 // parseGrpcStatus parses a grpc-status trailer value to int.
 // An empty string (trailer absent) is treated as 0 (OK). That is the
-// comparison with the proven switch off only: no gRPC client reads an answer
+// comparison in older recordings only: no gRPC client reads an answer
 // without grpc-status as OK (provenGrpcStatusMatch).
 func parseGrpcStatus(s string) int {
 	if s == "" {
@@ -944,7 +944,7 @@ func parseGrpcStatus(s string) int {
 	return n
 }
 
-// provenGrpcStatusMatch reports, under the proven switch, whether two
+// provenGrpcStatusMatch reports, whether two
 // grpc-status trailer values say the same status. Two codes compare as codes.
 // A value that is no code, absent or not a number, matches only the same
 // value: an answer without grpc-status is not an OK one. A gRPC client reads
@@ -972,7 +972,7 @@ func provenGrpcStatusMatch(expected, actual string) bool {
 }
 
 // provenGrpcStatusCode is a grpc-status value as the result holds it under
-// the proven switch: -1 for one that is no code, absent too, never 0.
+// exact serving: -1 for one that is no code, absent too, never 0.
 func provenGrpcStatusCode(s string) int {
 	if s == "" {
 		return -1
@@ -981,7 +981,7 @@ func provenGrpcStatusCode(s string) int {
 }
 
 // shownGrpcStatus is a grpc-status value as a difference shows it under the
-// proven switch: as written, "none" when absent.
+// exact serving: as written, "none" when absent.
 func shownGrpcStatus(s string) string {
 	if s == "" {
 		return "none"
@@ -1265,7 +1265,7 @@ func compareGrpcMessage(
 		// in-cluster replay, which has none, ever can.
 		//
 		// Then order, as the user configured it (ignoreOrdering, already
-		// resolved: the proven switch always keeps it): different fields
+		// resolved: exact serving always keeps it): different fields
 		// compare in any order, a repeated field's elements in order unless
 		// order is ignored. A reorder alone is then said as one.
 		keepOrder := !ignoreOrdering
@@ -1420,7 +1420,7 @@ func gradeMessageBody(exp, act string, reorderedOnly bool, decode func(expected,
 	}
 	if reorderedOnly {
 		// Only a repeated field's order differs (protoscope, with order
-		// kept: test.ignoreOrdering off or the proven switch): the schema
+		// kept: test.ignoreOrdering off or exact serving): the schema
 		// and the values are the recorded ones, as a reordered JSON array
 		// is graded. The reason, with how a map is compared as a map (the
 		// service's protos), is persisted with the result, so the report
@@ -1460,7 +1460,7 @@ func useIndexedKeys(expMsgs, actMsgs []models.GrpcLengthPrefixedMessage) bool {
 
 // reorderedRepeatedMessage says a gRPC message's decoded data differs only in
 // the order of a repeated field's elements, which are compared in order when
-// order is kept (test.ignoreOrdering off, or the proven switch). Protoscope
+// order is kept (test.ignoreOrdering off, or exact serving). Protoscope
 // text carries no schema, so a map field's entries are compared in order too,
 // unless the run's protos (local or uploaded for the release) name the field
 // a map (WithUnorderedFields).

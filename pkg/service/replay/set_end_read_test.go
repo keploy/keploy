@@ -33,7 +33,6 @@ func (r *readsMarked) GetMockErrors(ctx context.Context) ([]models.UnmatchedCall
 // as the set's end (the agent's parsers file what they hold for a test of
 // the set first); each test's own read is not.
 func TestRunTestSet_OnlyTheSetsEndReadIsMarked(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	instr := &readsMarked{prInstr: h.instr}
 	h.replayer.instrumentation = instr
@@ -62,15 +61,13 @@ func TestRunTestSet_OnlyTheSetsEndReadIsMarked(t *testing.T) {
 // switch, where it makes that read (unclaimedCalls): an agent's parsers hold
 // a call for a later test of the set only then.
 func TestTheSessionSaysItReadsSetEndsOnlyUnderTheSwitch(t *testing.T) {
-	on := true
-	provenOn(t, on)
 	f := &latchInstr{}
 	r := &Replayer{logger: zap.NewNop(), instrumentation: f}
 	if err := r.mockOutgoingForTestSet(context.Background(), "test-set-0", models.OutgoingOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if f.opts.ReadsSetEnds != on {
-		t.Fatalf("switch %v: the set's session said ReadsSetEnds=%v", on, f.opts.ReadsSetEnds)
+	if f.opts.ReadsSetEnds != true {
+		t.Fatalf("switch %v: the set's session said ReadsSetEnds=%v", true, f.opts.ReadsSetEnds)
 	}
 
 	rf := &rearmInstr{storeTakesEffect: true}
@@ -81,8 +78,8 @@ func TestTheSessionSaysItReadsSetEndsOnlyUnderTheSwitch(t *testing.T) {
 	rf.mu.Lock()
 	reads := rf.outgoingOpts.ReadsSetEnds
 	rf.mu.Unlock()
-	if reads != on {
-		t.Fatalf("switch %v: the repair's re-registration said ReadsSetEnds=%v", on, reads)
+	if reads != true {
+		t.Fatalf("switch %v: the repair's re-registration said ReadsSetEnds=%v", true, reads)
 	}
 }
 
@@ -173,7 +170,6 @@ func heldRead() ([]models.UnmatchedCall, error) {
 // test) was not that test's: the test passes, and the set fails with the
 // call, named as held.
 func TestRunTestSet_AHeldCallATestsReadTakesFailsTheSetNotTheTest(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 3, 0)
 	h.instr.mockErrorsFor = misses(nil, heldRead)
 
@@ -211,7 +207,6 @@ func TestRunTestSet_AHeldCallATestsReadTakesFailsTheSetNotTheTest(t *testing.T) 
 // recording whose stop had to kill the app (which leaves a call made after
 // the last test unjudged) still fails the set with it.
 func TestRunTestSet_AHeldCallTheSetsEndFilesIsNamedHeld(t *testing.T) {
-	provenOn(t, true)
 	both := func() ([]models.UnmatchedCall, error) {
 		held, _ := heldRead()
 		after, _ := afterLast()

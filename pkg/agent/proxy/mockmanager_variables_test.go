@@ -142,7 +142,6 @@ func TestTheStartUpAndTheFirstTestsCallInFlightKeepTheirValuesApart(t *testing.T
 // switch off Mock leaves the variables as they were, and a test begins with
 // nothing bound, as before.
 func TestMockBeginsTheSetsVariablesUnderTheSwitch(t *testing.T) {
-	on := true
 	p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 	// Preseeded so Mock() leaves the host's /etc/nsswitch.conf alone (see
 	// testProxy).
@@ -156,15 +155,15 @@ func TestMockBeginsTheSetsVariablesUnderTheSwitch(t *testing.T) {
 	mm.Variables().BindAll(mm.Variables().Gen(), []models.VariableBinding{{Name: "session", Value: "S", Recorded: "s-1", Mock: "boot"}})
 	mm.StartVariables(nil)
 	_, kept := mm.Variables().Lookup("session")
-	if kept != on {
-		t.Fatalf("switch on %v: the start-up's binding is in the first test: %v", on, kept)
+	if kept != true {
+		t.Fatalf("switch on %v: the start-up's binding is in the first test: %v", true, kept)
 	}
 	if err := p.Mock(ctx, models.OutgoingOptions{Mocking: true, StartsTestSet: true}); err != nil {
 		t.Fatal(err)
 	}
 	mm.StartVariables(nil)
 	if _, ok := mm.Variables().Lookup("session"); ok {
-		t.Fatalf("switch on %v: the previous set's run's binding is in the next set's first test", on)
+		t.Fatalf("switch on %v: the previous set's run's binding is in the next set's first test", true)
 	}
 }
 

@@ -51,21 +51,17 @@ func TestSanitizeReadsTheKeployFolderItWasGiven(t *testing.T) {
 // skipped with an error line, and the run exited 0, leaving the set the user
 // meant unsanitized.
 func TestSanitizeRefusesATestSetThatIsNotRecorded(t *testing.T) {
-	switchOn := "1"
-	t.Run("KEPLOY_PROVEN="+switchOn, func(t *testing.T) {
-		_ = switchOn
-		keployDir, test := sanitizeSet(t)
-		tools := &Tools{logger: zap.NewNop(), testDB: testdb.New(zap.NewNop(), keployDir), config: &config.Config{Path: keployDir, Test: config.Test{
-			SelectedTests: map[string][]string{"test-set-0": nil, "test-set-9": nil},
-		}}}
-		err := tools.Sanitize(context.Background())
-		if err == nil || !strings.Contains(err.Error(), "test-set-9") {
-			t.Fatalf("Sanitize = %v; want test-set-9 refused by name", err)
-		}
-		if b, _ := os.ReadFile(test); !strings.Contains(string(b), "ghp_0123456789") {
-			t.Fatal("a refused run sanitized a test set")
-		}
-	})
+	keployDir, test := sanitizeSet(t)
+	tools := &Tools{logger: zap.NewNop(), testDB: testdb.New(zap.NewNop(), keployDir), config: &config.Config{Path: keployDir, Test: config.Test{
+		SelectedTests: map[string][]string{"test-set-0": nil, "test-set-9": nil},
+	}}}
+	err := tools.Sanitize(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "test-set-9") {
+		t.Fatalf("Sanitize = %v; want test-set-9 refused by name", err)
+	}
+	if b, _ := os.ReadFile(test); !strings.Contains(string(b), "ghp_0123456789") {
+		t.Fatal("a refused run sanitized a test set")
+	}
 }
 
 // A folder of the keploy folder that is no test set (reports, schema), the

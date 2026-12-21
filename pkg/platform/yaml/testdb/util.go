@@ -134,7 +134,7 @@ func readSpecMetadata(tc *models.TestCase, md map[string]string) {
 // it carries -- status_code, json_contains, header checks -- and its
 // description, as an HTTP one does: only noise is rebuilt from tc.Noise.
 //
-// With the proven switch off it gets the time-shaped noise an HTTP case gets
+// in older recordings it gets the time-shaped noise an HTTP case gets
 // (addTimeShapedNoise): every response header, trailer and body field whose
 // value reads as a time (grpcMatcher.TimeShapedNoise). Under the switch it
 // gets none, for the reason addTimeShapedNoise gives.
@@ -361,7 +361,7 @@ func Decode(yamlTestcase *yaml.NetworkTrafficDoc, logger *zap.Logger) (*models.T
 		Assertions:  make(map[models.AssertionType]interface{}),
 		// The clock its window start is on: read whatever the
 		// switch, so a rewrite of the case (templatize, normalize, an
-		// update) keeps it; only the proven switch uses it.
+		// update) keeps it; only exact serving uses it.
 		Origin: yamlTestcase.Origin,
 	}
 	// The mock.real destinations the case's recording used (design v14

@@ -15,7 +15,7 @@ import (
 // statement a later call of the set reads m as a serve no adapter stated,
 // and refuses every changed value that may stand there. An adapter tells it
 // once for each serve, after the consume that numbered it. Only under the
-// proven switch: with it off nothing is told, and see is not run.
+// exact serving: with it off nothing is told, and see is not run.
 func TellServed(ctx context.Context, m *models.Mock, see func() (view func() (*models.Mock, error), key string, asRecorded bool)) {
 	if m == nil {
 		return

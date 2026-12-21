@@ -107,7 +107,6 @@ func TestAnExitIsDecidedByTheDaemonsInstantsAndADependencysCrashRetriesTheBringU
 	)
 	t0 := time.Now().Add(-time.Hour)
 	before, at, after := t0.Add(-time.Second), t0, t0.Add(time.Second)
-	proven := "1"
 	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
 		for _, c := range []struct {
 			name, cmd, service string
@@ -164,7 +163,7 @@ func TestAnExitIsDecidedByTheDaemonsInstantsAndADependencysCrashRetriesTheBringU
 					d.add("runner-other", "runner", container.State{Status: "created"}).labels[composeProjectLabelKey] = "other"
 				}},
 		} {
-			what := fmt.Sprintf("%s=%q %s: %s", "KEPLOY_PROVEN", proven, mode, c.name)
+			what := fmt.Sprintf("%s=%q %s: %s", "KEPLOY_PROVEN", "1", mode, c.name)
 			d := newAbortDocker(before)
 			d.containers["app-id"].state = container.State{Status: "created"}
 			if c.app != nil {
@@ -241,9 +240,8 @@ services:
   flaky:
     image: flaky
 `
-	proven := "1"
 	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-		what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", proven, mode)
+		what := fmt.Sprintf("%s=%q %s", "KEPLOY_PROVEN", "1", mode)
 		ctx := context.Background()
 		t0 := time.Now().Add(-time.Hour)
 		d := newAbortDocker(t0)

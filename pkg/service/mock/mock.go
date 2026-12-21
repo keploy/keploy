@@ -50,38 +50,38 @@ type mockService struct {
 	// `keploy mock status` handed it back to agents as the command to run.
 	// Held as utils.AppCommand: a log line names it by its program.
 	userCommand utils.AppCommand
-	// claims are, under the proven switch, the run's claims (windows with
+	// claims are, the run's claims (windows with
 	// Claim set), which readWindows takes out of the windows it returns: a
 	// record tags each pool mock with the key of the claim it was made
 	// under (claimKeyOf).
 	claims []models.ScopeWindow
-	// refusals are, under the proven switch, what the run's wire refused
+	// refusals are, what the run's wire refused
 	// (windows with Refused set), which readWindows takes out of the
 	// windows it returns: the replay's receipt names them.
 	refusals []models.RunRefusal
-	// live and mocked are, under the proven switch, where the run's calls
+	// live and mocked are, where the run's calls
 	// to local listeners went (windows with Live or Mocked set), which
 	// readWindows takes out of the windows it returns: the per-test
 	// receipts carry them to keploy's summary.
 	live   []models.LiveRow
 	mocked []models.MockedRow
-	// realListed is, under the proven switch, the mock.real destinations
+	// realListed is, the mock.real destinations
 	// each test's recording lists (mappings.yaml real:), by test ID, read
 	// as a replay pushes the tests' clocks: the replay's receipt carries
 	// them, for the verdict's rule 4 and UNFROZEN rows.
 	realListed map[string][]string
-	// mockOwners is, under the proven switch, the tests that own each mock
+	// mockOwners is, the tests that own each mock
 	// of the per-test table the replay pushed (models.MockOwners), set by
 	// pushProvenTable: the receipt names, on a test's miss that is another
 	// test's recording, that test (withRecordedIn).
 	mockOwners map[string][]string
-	// skippedReadOf is, under the proven switch, each read of a test the
+	// skippedReadOf is, each read of a test the
 	// replay's gate skips that pushProvenTable moved to the worker scope,
 	// with that test (skippedReads' moved): the receipt names, on a miss one
 	// past such a read (models.RepeatNote.SkippedRead), its test
 	// (withSkippedTest).
 	skippedReadOf map[string]string
-	// series is, under the proven switch, each series a declared rule
+	// series is, each series a declared rule
 	// placed in the worker scope (models.MockEntry.Series), as
 	// pushProvenTable read the set's mappings: each is required once per run
 	// when it is due (requiredNotMade).
@@ -176,7 +176,7 @@ func (m *mockService) setName() string {
 	return name
 }
 
-// agentEpilogueTimeout bounds, with the proven switch off, every agent read
+// agentEpilogueTimeout bounds, in older recordings, every agent read
 // made AFTER the wrapped runner has exited: the consumed/missed outcome, the
 // PID-map count and the captured-on-miss drain (epilogueRead), and a
 // record's per-test scope windows (agentWindows). A replay's windows are
@@ -193,7 +193,7 @@ func (m *mockService) setName() string {
 // outcome is the exception: the agent leaves it as it stops, and it is read
 // back from the stopped container instead -- ComposeOutcomeReader.) The agent client
 // refuseProvenDocker refuses a docker command (docker compose, docker run,
-// docker start) under the proven switch, before anything starts. Inside a
+// docker start) before anything starts. Inside a
 // container keploy cannot tell which process runs the tests (a test
 // process's claim is refused), and under compose the agent stops with the
 // project, before a record can read what each test did: a run that could

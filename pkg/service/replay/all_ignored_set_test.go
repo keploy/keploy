@@ -44,9 +44,7 @@ func TestRunTestSet_ASetWhoseEveryTestIsIgnoredIsIgnored(t *testing.T) {
 			h.replayer.hookImpl = verdictHooks{prHooks: prHooks{wrongBody: map[string]bool{"test-1": true}}, set: everyRow(models.TestStatusIgnored)}
 		}, models.TestSetStatusFailed},
 	} {
-		on := true
-		t.Run(tc.name+"/"+switchName(on), func(t *testing.T) {
-			setSwitch(t, on)
+		t.Run(tc.name, func(t *testing.T) {
 			h := newPartialRunHarness(t, 2, 0)
 			tc.prep(h)
 			core, logs := observer.New(zapcore.WarnLevel)
@@ -55,12 +53,6 @@ func TestRunTestSet_ASetWhoseEveryTestIsIgnoredIsIgnored(t *testing.T) {
 			status := h.run(t)
 			rep := h.report.report
 			said := logs.FilterMessageSnippet("nothing in the test-set was verified").All()
-			if !on {
-				if status != tc.off || rep.Status != string(tc.off) || len(said) != 0 {
-					t.Fatalf("switch off: set %s, report %s, said %d; want %s as today, and nothing said", status, rep.Status, len(said), tc.off)
-				}
-				return
-			}
 			if status != models.TestSetStatusIgnored || rep.Status != string(models.TestSetStatusIgnored) {
 				t.Fatalf("set %s, report %s; want IGNORED: no test of it was verified, so it did not pass", status, rep.Status)
 			}
@@ -88,7 +80,6 @@ func TestRunTestSet_ASetWhoseEveryTestIsIgnoredIsIgnored(t *testing.T) {
 // Only a set with no verdict at all is IGNORED: one test that passed, failed
 // or was obsolete beside the ignored ones keeps the set's status.
 func TestRunTestSet_ASetWithOneVerdictBesideIgnoredTestsKeepsItsStatus(t *testing.T) {
-	setSwitch(t, true)
 	for _, tc := range []struct {
 		name  string
 		hooks prHooks
@@ -123,7 +114,6 @@ func TestRunTestSet_ASetWithOneVerdictBesideIgnoredTestsKeepsItsStatus(t *testin
 // IGNORED does. The IGNORED rule is the last word only on a set that would
 // otherwise be PASSED.
 func TestRunTestSet_APartialRunWithOnlyIgnoredRowsIsNotIgnored(t *testing.T) {
-	setSwitch(t, true)
 	// UpdateMockParams is called once before the loop and then once per test
 	// that runs; test-1 is ignored before the loop, so the 2nd call is
 	// test-2's: it is refused, and test-2 and test-3 never get a verdict.
@@ -153,7 +143,6 @@ func (unreadQuarantined) BeforeTestResult(_ context.Context, _, _ string, result
 // when a hook then quarantines every test: not judged says more than IGNORED,
 // and fails the run, so the IGNORED rule must not pre-empt it.
 func TestRunTestSet_ANotJudgedSetWithOnlyIgnoredRowsIsNotIgnored(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 1, 0)
 	mappedTo(h, sessionTierHTTP("mock-1"))
 	h.replayer.hookImpl = unreadQuarantined{}
@@ -171,7 +160,6 @@ func TestRunTestSet_ANotJudgedSetWithOnlyIgnoredRowsIsNotIgnored(t *testing.T) {
 // --json prints an IGNORED set's report, as it printed it when the set was
 // (wrongly) PASSED: a set does not drop out of the output for being IGNORED.
 func TestRunTestSet_AnIgnoredSetIsStillPrintedAsJSON(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.config.JSONOutput = true
 	h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": {"test-1", "test-2"}}
@@ -205,11 +193,9 @@ func TestEveryTestIgnored(t *testing.T) {
 		{models.TestSetStatusInternalErr, 0, 0, 0, 2, false},
 		{models.TestSetStatusUserAbort, 0, 0, 0, 2, false},
 	} {
-		on := true
-		setSwitch(t, on)
-		want := tc.want && on
+		want := tc.want
 		if got := everyTestIgnored(tc.status, tc.passed, tc.failed, tc.obsolete, tc.ignored); got != want {
-			t.Errorf("%s: everyTestIgnored(%s, %d, %d, %d, %d) = %v, want %v", switchName(on), tc.status, tc.passed, tc.failed, tc.obsolete, tc.ignored, got, want)
+			t.Errorf("everyTestIgnored(%s, %d, %d, %d, %d) = %v, want %v", tc.status, tc.passed, tc.failed, tc.obsolete, tc.ignored, got, want)
 		}
 	}
 }

@@ -416,7 +416,6 @@ func TestProxyNonExactCarryOverMissInGapStaysAttributedToNextTest(t *testing.T) 
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = tc.proven
 
 			mm := NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
@@ -510,10 +509,8 @@ func TestProxyNonExactCarryOverMissInGapStaysAttributedToNextTest(t *testing.T) 
 					MatchPhase:    models.MatchPhaseBody,
 					NextSteps:     "The closest recorded mock (" + closest + ") is from another window, and is still unconsumed: a SEND published while the app handled a pushed MESSAGE that no longer matches.",
 				}
-				if tc.proven == "1" {
-					rep.Mark = models.RoundMarkedSettled
-					rep.MissKind = models.MissOutsideTest
-				}
+				rep.Mark = models.RoundMarkedSettled
+				rep.MissKind = models.MissOutsideTest
 				err := models.NewMockMismatchError(errors.New("pulsar payload mismatch"), rep)
 				p.sendMockNotFoundErrorFrom(context.Background(), err, 0, 0, nil)
 			}
@@ -546,10 +543,8 @@ func TestProxyNonExactCarryOverMissInGapStaysAttributedToNextTest(t *testing.T) 
 				ActualSummary: "insert on eventsV2",
 				ClosestMock:   "",
 			}
-			if tc.proven == "1" {
-				tailRep.Mark = models.RoundMarkedSettled
-				tailRep.MissKind = models.MissOutsideTest
-			}
+			tailRep.Mark = models.RoundMarkedSettled
+			tailRep.MissKind = models.MissOutsideTest
 			p.sendMockNotFoundErrorFrom(context.Background(), models.NewMockMismatchError(errors.New("no mock matched"), tailRep), 0, 0, nil)
 
 			// Predicate-false kind miss naming the out-of-window consumed mock:
@@ -559,10 +554,8 @@ func TestProxyNonExactCarryOverMissInGapStaysAttributedToNextTest(t *testing.T) 
 				ActualSummary: "GET session:tail",
 				ClosestMock:   "mock-redis-gap-t1",
 			}
-			if tc.proven == "1" {
-				redisTailRep.Mark = models.RoundMarkedSettled
-				redisTailRep.MissKind = models.MissOutsideTest
-			}
+			redisTailRep.Mark = models.RoundMarkedSettled
+			redisTailRep.MissKind = models.MissOutsideTest
 			p.sendMockNotFoundErrorFrom(context.Background(), models.NewMockMismatchError(errors.New("redis mismatch"), redisTailRep), 0, 0, nil)
 
 			// test-3 opens, receives an in-window carry-over miss too, and reads its errors.

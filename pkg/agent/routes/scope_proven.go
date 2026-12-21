@@ -15,7 +15,7 @@ import (
 
 // The proven model's single-worker integration wire (models.ScopeProtocolVersion,
 // design v14 §6.1): POST /agent/instance, /agent/scope/begin|end answered
-// with a version, a skip or a fail, and /agent/scope/given. Served only under the proven switch, by a
+// with a version, a skip or a fail, and /agent/scope/given. Served by a
 // service that implements provenScope; otherwise the scope API answers as
 // before.
 
@@ -68,7 +68,7 @@ func (a *Agent) HandleRefusal(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, r, map[string]any{"v": models.ScopeProtocolVersion, "status": "ok"})
 }
 
-// proven returns the service's wire when the proven switch is on.
+// proven returns the service's wire in exact serving.
 func (a *Agent) proven() (provenScope, bool) {
 	p, ok := a.svc.(provenScope)
 	return p, ok
@@ -194,7 +194,7 @@ type provenGiver interface {
 // HandleScopeGiven takes a value the open test gave the application
 // (models.GivenReq): keploy holds it as a given variable of the test
 // (models.GivenPrefix), which the learn step follows into the calls that
-// carry it and each replay checks. Served only under the proven switch;
+// carry it and each replay checks. Served ;
 // otherwise the plain 404 the path had before it existed. Every refusal is
 // the run's to name, as a begin's is.
 func (a *Agent) HandleScopeGiven(w http.ResponseWriter, r *http.Request) {

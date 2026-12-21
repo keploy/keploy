@@ -110,7 +110,7 @@ func (a *Agent) beginScopeAt(ctx context.Context, name string, pid int, at time.
 			onClock()
 		}
 		a.openWindow(name, pid, at)
-		// Under the proven switch a test is the scope of the variables
+		// a test is the scope of the variables
 		// keploy mock replay binds: each test begins with none bound. The
 		// proven wire refuses a begin while a test is open (ProvenBegin), so
 		// one test is one scope, and the agent keeps one table. The scope
@@ -298,7 +298,7 @@ func (a *Agent) closeSeqLocked(k scopeKey) uint64 {
 	return seq
 }
 
-// recordScopeLocked opens, in a recording under the proven switch, the test
+// recordScopeLocked opens, in a recording the test
 // scope of the window k opened at start on the recording's mock manager
 // (syncMock.TestScope): keploy mock record's tests make calls and answer
 // none of keploy's, so no recorder opens a window for them, and without it

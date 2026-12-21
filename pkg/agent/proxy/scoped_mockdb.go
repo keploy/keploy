@@ -601,7 +601,7 @@ func (s *scopedMockDb) RecordExcusedAbsentHeaderNames(mk *models.Mock, excusals 
 
 // passThrough reports whether this view passes every read and consume
 // straight to the store it wraps: while the store serves each test exactly
-// its own mocks (exact serving, the proven switch), it alone decides what
+// its own mocks (exact serving, exact serving), it alone decides what
 // every read shows and whether a consume may answer. A view made before
 // exact serving began, which serves its connection for the connection's
 // life, then narrows nothing by its worker's or start's scope, holds no
@@ -1263,7 +1263,7 @@ func (s *scopedMockDb) StatementCatalog(kind models.Kind) []*models.Mock {
 	return nil
 }
 
-// Variables forwards the replay's variable table. Under the proven switch one
+// Variables forwards the replay's variable table. one
 // test is open at a time in an agent, so every view shares the one table.
 func (s *scopedMockDb) Variables() *variables.Table {
 	if v, ok := s.MockMemDb.(integrations.VariableStore); ok {
@@ -1810,7 +1810,7 @@ func (p *Proxy) scopedFor(kpid uint32, mgr integrations.MockMemDb) integrations.
 	if mgr == nil {
 		return mgr
 	}
-	// Under exact serving (the proven switch) the manager itself decides what
+	// Under exact serving (exact serving) the manager itself decides what
 	// every read shows (exact.go): no per-worker or per-start view narrows or
 	// widens it.
 	if mm, ok := mgr.(*MockManager); ok && mm.exactView() != nil {

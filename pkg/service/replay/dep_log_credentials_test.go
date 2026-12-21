@@ -311,7 +311,6 @@ func TestReplayRunDepLogsWriteNoSecretAtAnyLevel(t *testing.T) {
 			mode = "error_proven_switch"
 		}
 		t.Run(mode, func(t *testing.T) {
-			provenOn(t, proven)
 			// Split across batches <= depMissingRowCap so every non-DNS mock is
 			// emitted as its own row in missingDependencies rather than folded
 			// behind the 50-row overflow cap.

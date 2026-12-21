@@ -1705,7 +1705,7 @@ func givenEarlier(paired *models.Mock, set, served, given []*models.Mock, earlie
 	}
 }
 
-// orderMiss is the order rule's reading, under the proven switch outside
+// orderMiss is the order rule's reading, outside
 // record's full round, of a request no mock answered: when the recorded call
 // it most resembles holds an array it sent with the recorded elements in
 // another order, the miss is unstable_order in any round (design §7.3), and
@@ -1726,7 +1726,7 @@ func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.Mo
 }
 
 // learnMatch decides a request of record's full round (opts.Learn, under the
-// proven switch) with the learn step (design §7.2): the first mock that
+// exact serving) with the learn step (design §7.2): the first mock that
 // matches it exactly, modulo what is known, is served; otherwise the unique
 // closest unconsumed mock it drifted from is served, and what drifted is
 // learned onto that mock (noise or a variable, an echo included: learnPlan);
@@ -2874,7 +2874,7 @@ func learnPlanWith(tracker *learn.Tracker, test uint64, m *models.Mock, rec lear
 			case !own || !from.Client && !from.CallBinds():
 				// A value the run made, sent by the set's start-up or an
 				// earlier test's own call (from.Run), is the run's variable:
-				// bound there, used here, under the proven switch; without
+				// bound there, used here, ; without
 				// it only a test's own calls carry its variables.
 				return p, r.Path + " carries a value " + from.Mock + " sent " + learn.SentWhere(from) + ", and only a test's own calls carry its variables"
 			}
@@ -3592,7 +3592,7 @@ func withExcused(e learn.Earlier, n learnNoise, live, rec httpParts) learn.Earli
 	return e
 }
 
-// learnedMatch serves, under the proven switch outside record's full round, a
+// learnedMatch serves, outside record's full round, a
 // request whose first exact match, modulo what is known, carries noise the
 // learn step learned: the replays after F honour what F learned, in every
 // part of the request (its path, query, headers and body). The test's own

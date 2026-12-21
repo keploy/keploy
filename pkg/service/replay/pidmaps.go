@@ -109,7 +109,7 @@ func (r *Replayer) pidMapCaptureIncomplete(ctx context.Context, testSetID string
 			return pidMapVerdict{}
 		}
 		if ctx.Err() != nil {
-			// The user stopped the run under the proven switch (its read
+			// The user stopped the run (its read
 			// waits on the run's context alone): unverified, as any lost
 			// read, but not a WARN on top of the stop.
 			r.logger.Debug("the run was stopped before this test set's count was read", zap.String("test-set", testSetID), zap.Error(err))
@@ -210,7 +210,7 @@ type CaptureLossDrainer interface {
 	DrainCaptureLosses(ctx context.Context) error
 }
 
-// drainCaptureLosses asks, under the proven switch, at a set's end whose
+// drainCaptureLosses asks, at a set's end whose
 // application stopped, the agent to count the close of every connection the
 // stop ended, before the set's end reads its losses (endCaptureLosses,
 // takeOwnedLosses): a loss of such a close is the set's, never a later
@@ -229,7 +229,7 @@ func (r *Replayer) drainCaptureLosses(ctx context.Context) error {
 	return err
 }
 
-// takeOwnedLosses takes, under the proven switch, the losses a cut-short end
+// takeOwnedLosses takes, the losses a cut-short end
 // owned that the agent counted, and keeps them for the set's end
 // (applyOwnedLosses). Made at each test case's end and at the set's end, so
 // the agent's bounded list keeps their names. A take that failed is kept: what
@@ -344,7 +344,7 @@ type captureLossAgentReader interface {
 	GetCaptureLossesAndAgent(ctx context.Context) (models.CaptureLosses, string, error)
 }
 
-// captureLossMark is, under the proven switch, the agent's capture-loss counts
+// captureLossMark is, the agent's capture-loss counts
 // a test set's tests are counted from. known is false when they could not be
 // read; err says why (models.ErrCaptureLossesUnsupported for an agent that
 // cannot count, which leaves the tests as they were). agent is the agent
@@ -383,7 +383,7 @@ func (r *Replayer) noteLossAgent(agent string) {
 	}
 }
 
-// markAgentChange reads, under the proven switch as a test set begins, which
+// markAgentChange reads, as a test set begins, which
 // agent process answers now. Where it is not the one the set's mark was read
 // from, that one was started again since (between the sets: the set's own
 // watch, which begins before this read, says whether it was during it), and
@@ -412,7 +412,7 @@ func (r *Replayer) markAgentChange(ctx context.Context, serveTest bool) {
 	r.noteLossAgent(agent)
 }
 
-// markCaptureLosses reads, under the proven switch, the counts the next test
+// markCaptureLosses reads, the counts the next test
 // set's tests are counted from: where the PID maps are marked, and again at
 // each test set's end, so a loss between two test sets is the next one's.
 func (r *Replayer) markCaptureLosses(ctx context.Context) {
@@ -498,7 +498,7 @@ type agentsStartedBeforeApp interface {
 	AgentStartedBeforeApp(instance string) bool
 }
 
-// agentStartedBeforeApp is told, under the proven switch, that a compose
+// agentStartedBeforeApp is told, that a compose
 // set's bring-up is done (its stack up and its application waited for,
 // before its first test). Where docker compose's bring-up retry started the
 // agent that answers now in place of the one before while the application's
@@ -594,7 +594,7 @@ func agentStartedAgain(rep models.AgentReplacement) models.CaptureLoss {
 }
 
 // readCaptureLosses reads the agent's counts with no deadline of its own (the
-// proven switch's reads: the answer, the connection's close or ctx ends it),
+// exact serving's reads: the answer, the connection's close or ctx ends it),
 // and the agent process that answered, where the reader names it.
 func readCaptureLosses(ctx context.Context, reader CaptureLossReader) (models.CaptureLosses, string, error) {
 	if r, ok := reader.(captureLossAgentReader); ok {
@@ -604,7 +604,7 @@ func readCaptureLosses(ctx context.Context, reader CaptureLossReader) (models.Ca
 	return losses, "", err
 }
 
-// testCaptureLosses is, under the proven switch, what the agent could not
+// testCaptureLosses is, what the agent could not
 // capture that a test is charged, read as the test ends: processes the kernel
 // refused a place in the agent's PID maps and TLS upgrades keploy could not
 // make since the test set's mark -- such a loss taints the test running when
@@ -654,7 +654,7 @@ func (r *Replayer) testCaptureLosses(ctx context.Context) (models.CaptureLosses,
 	return charged, nil
 }
 
-// captureTaintsTheSet reports whether, under the proven switch, the agent's
+// captureTaintsTheSet reports whether, the agent's
 // counts as the set's last test ended carry a loss that taints every later
 // test of the set (a kind that is not a test's own, PerTest), judged or not.
 // A kernel's count of skipped runs is evidence, no verdict
@@ -679,7 +679,7 @@ func (r *Replayer) captureTaintsTheSet() bool {
 	return false
 }
 
-// appLossesCarriedIn is, under the proven switch, what this set's tests were
+// appLossesCarriedIn is, what this set's tests were
 // charged, as its last test ended, of a process of the application's keploy
 // could not place (models.CaptureLossKind.AppLife) that was lost before the
 // set's mark: in an earlier set the application served, or as it started.
@@ -719,7 +719,7 @@ func appLossesCarriedInReason(carried models.CaptureLosses, kept string) string 
 		"; the earlier test-set's report says where it was lost, and each test charged with it says what to do"
 }
 
-// endCaptureLosses reads, at a test set's end under the proven switch, what
+// endCaptureLosses reads, at a test set's end what
 // the agent lost after the set's last per-test read (after its mark, when no
 // test read), and moves the mark to now for the next test set; an
 // application keploy then starts anew counts from it too (appStartsAnew).

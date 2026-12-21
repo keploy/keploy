@@ -91,39 +91,36 @@ func kpStampRun(t *testing.T, _ string) *learnDb {
 // every later replay. No variable is bound at a place the PUT checks as a
 // clock, and those checks stay.
 func TestReadBackLeavesAPutsClockStampsToTheirCheck(t *testing.T) {
-	proven := "1"
-	t.Run("proven="+proven, func(t *testing.T) {
-		db := kpStampRun(t, proven)
-		put, get := db.consumed[0], db.consumed[1]
-		for _, f := range []string{"body.data.createdAt", "body.data.updatedAt", "body.data.expiresAt"} {
-			if _, ok := put.Spec.Clocks[f]; !ok {
-				t.Fatalf("the PUT learned no read of the clock at %s: %v", f, put.Spec.Clocks)
+	db := kpStampRun(t, "1")
+	put, get := db.consumed[0], db.consumed[1]
+	for _, f := range []string{"body.data.createdAt", "body.data.updatedAt", "body.data.expiresAt"} {
+		if _, ok := put.Spec.Clocks[f]; !ok {
+			t.Fatalf("the PUT learned no read of the clock at %s: %v", f, put.Spec.Clocks)
+		}
+	}
+	for mock, vars := range get.Spec.LearnedBinds() {
+		for name, v := range vars {
+			if _, clock := put.Spec.Clocks[v.Bind]; mock == put.Name && clock {
+				t.Fatalf("the GET binds %s at the PUT's %s, a place the PUT checks as a read of the clock", name, v.Bind)
 			}
 		}
-		for mock, vars := range get.Spec.LearnedBinds() {
-			for name, v := range vars {
-				if _, clock := put.Spec.Clocks[v.Bind]; mock == put.Name && clock {
-					t.Fatalf("the GET binds %s at the PUT's %s, a place the PUT checks as a read of the clock", name, v.Bind)
-				}
-			}
+	}
+	answered := map[string]bool{}
+	for _, v := range get.Spec.Learned() {
+		for _, a := range v.Answer {
+			answered[a] = true
 		}
-		answered := map[string]bool{}
-		for _, v := range get.Spec.Learned() {
-			for _, a := range v.Answer {
-				answered[a] = true
-			}
+	}
+	for _, f := range []string{"body.data.data.createdAt", "body.data.data.updatedAt", "body.data.data.expiresAt"} {
+		if answered[f] {
+			t.Fatalf("the GET answers %s with a variable, want it as recorded", f)
 		}
-		for _, f := range []string{"body.data.data.createdAt", "body.data.data.updatedAt", "body.data.data.expiresAt"} {
-			if answered[f] {
-				t.Fatalf("the GET answers %s with a variable, want it as recorded", f)
-			}
+	}
+	for _, f := range []string{"body.data.data.createdBy", "body.data.data.name#6"} {
+		if !answered[f] {
+			t.Fatalf("the GET answers %v, want %s read back from the PUT", answered, f)
 		}
-		for _, f := range []string{"body.data.data.createdBy", "body.data.data.name#6"} {
-			if !answered[f] {
-				t.Fatalf("the GET answers %v, want %s read back from the PUT", answered, f)
-			}
-		}
-	})
+	}
 }
 
 // clockWritten reads the write's own call: a read of the clock learned at

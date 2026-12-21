@@ -28,7 +28,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Readiness under the proven switch (design v14 §8.4, row W6). keploy test
+// Readiness (design v14 §8.4, row W6). keploy test
 // fires a set's first test when the application is ready, never after a time:
 //
 //   - an application keploy started (a native command, docker run, compose):
@@ -1145,7 +1145,7 @@ func composeMappings(cmd, containerName string) []portMapping {
 }
 
 // appReady waits for the set's application before its first test: with the
-// proven switch off as keploy always has (waitForAppReady, for an application
+// older recordings as keploy always has (waitForAppReady, for an application
 // keploy started; none for one it did not), and under it for the event
 // (provenReadiness): ready (true), the run stopped (false, ""), or why the
 // application never got ready (false, why), and then the set is not judged.
@@ -1254,7 +1254,7 @@ func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, t
 	return ready, why
 }
 
-// markReadiness reads, under the proven switch, the agent's count of the
+// markReadiness reads, the agent's count of the
 // listens it was told before keploy starts a set's application anew: that
 // set's readiness looks only at those after (provenReadiness.since). An agent
 // that cannot watch leaves nothing to mark (the wait warns, and the first

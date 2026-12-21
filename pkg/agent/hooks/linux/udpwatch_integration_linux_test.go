@@ -677,19 +677,17 @@ func TestTheHooksObjectLoadsWithTheUDPWatchsMapsAtTheirSmallestWhenOff(t *testin
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Fatal(err)
 	}
-	on := "1"
-	_ = on
 	spec, err := hookSpec()
 	if err != nil {
 		t.Fatal(err)
 	}
 	var objs bpfObjects
 	if err := spec.LoadAndAssign(&objs, nil); err != nil {
-		t.Fatalf("switch %s: load keploy's BPF object: %v", on, err)
+		t.Fatalf("switch %s: load keploy's BPF object: %v", "1", err)
 	}
 	n := objs.UdpPeerFirst.MaxEntries()
 	_ = objs.Close()
-	if on == "0" && n > 1024 || on == "1" && n < 1024 {
-		t.Fatalf("switch %s: udp_peer_first holds %d entries", on, n)
+	if "1" == "0" && n > 1024 || true && n < 1024 {
+		t.Fatalf("switch %s: udp_peer_first holds %d entries", "1", n)
 	}
 }

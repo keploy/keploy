@@ -174,7 +174,6 @@ func unendedTest(events []string) string {
 // its agent viewInstr.
 func exactViewRun(t *testing.T, failPool func(int) bool, streamed ...string) (*prRun, *viewInstr) {
 	t.Helper()
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 3, 0)
 	pinWindows(h)
 	h.streaming(streamed...)
@@ -769,7 +768,6 @@ func TestThePoolServedBeforeATestBeginsNamesItsCallsInFlight(t *testing.T) {
 // (endedPartWay), which only it reaches, the pool call they make does
 // nothing, as no test case's view was installed to end.
 func TestARunWithNoAgentHasNoExactServing(t *testing.T) {
-	setSwitch(t, true)
 	r := &Replayer{instrument: true}
 	if !r.exactServing() {
 		t.Fatal("precondition: a run with an agent under the switch has no exact serving")

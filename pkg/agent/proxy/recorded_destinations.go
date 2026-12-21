@@ -32,7 +32,7 @@ import (
 // recording, bounded by its distinct destinations.
 //
 // The ports a recording reached, which keploy mock's loopback rules read
-// (recordedPorts), are seeded the same way under the proven switch, where
+// (recordedPorts), are seeded the same way where
 // keploy mock replay stages as keploy test does (keploy #4970): a local
 // dependency the recording reached only inside tests is a recorded port while
 // the app starts and while each test runs, whose own mocks reach the proxy
@@ -327,7 +327,7 @@ func (p *Proxy) SeedRecordedDestinations(mocks []*models.Mock) {
 	// and, of another dependency reached at a built-in default MySQL port,
 	// its kind and the address it reached there (otherDependencyAddr), which
 	// tells a replay that port held something other than MySQL. Under the
-	// proven switch the store also keeps the first mock of each port reached
+	// exact serving the store also keeps the first mock of each port reached
 	// (reachedPortKey): one of no recorded destination (destinationKey "")
 	// feeds none of these rules, being no MySQL mock, at no default MySQL
 	// port, and of no HTTP/2 authority.
@@ -348,7 +348,7 @@ func (p *Proxy) SeedRecordedDestinations(mocks []*models.Mock) {
 	p.seededDests.Store(&seeded)
 	p.recordedH2.seed(mocks)
 	// The ports, of the mocks the store keeps of each (reachedPortKey), and
-	// none without the proven switch, where a set's ports are what its
+	// none in older recordings, where a set's ports are what its
 	// stagings stage.
 	recorded.seed(mocks)
 

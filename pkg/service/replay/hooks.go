@@ -220,7 +220,7 @@ func (h *Hooks) makeSendWindowTracker(hookCtx context.Context, tc *models.TestCa
 }
 
 // beforeSimulate runs the before-simulate hook, which puts the run's clock at
-// the test case's recorded request (at), or, under the proven switch for a
+// the test case's recorded request (at), or, for a
 // test case whose recording lists mock.real destinations, then on real time
 // (design v14 §3.4, F3). A freeze that fails is logged, as before; a real
 // clock that cannot be had fails the case: it must not run at its recorded
@@ -729,7 +729,7 @@ func (h *Hooks) AfterTestRun(ctx context.Context, testRunID string, testSetIDs [
 	}
 
 	if err := h.instrumentation.AfterTestRun(ctx, testRunID, testSetIDs, coverage); err != nil {
-		// Under the proven switch the agent's end of the run is part of the
+		// the agent's end of the run is part of the
 		// run's checks: an enterprise agent refuses it when it could not
 		// write the row of a program it saw off the run's clock. The error
 		// is the caller's (models.AgentRunUnfinishedError), so that it does

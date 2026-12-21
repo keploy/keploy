@@ -28,7 +28,7 @@ import (
 //     pool answers only protocol-phase requests (handshakes, session
 //     settings, DNS). One more request identical to one a test mock already
 //     answered finds no test mock: a miss (models.MissExtraCall). Under the
-//     proven switch no worker-scope mock (below) answers it either
+// exact serving no worker-scope mock (below) answers it either
 //     (integrations.OwnRepeatRead), but a skipped test's read keploy mock
 //     replay moved there (ServeExactWorkerSkipped), once; with the switch
 //     off, one the run has reached that is that request does.
@@ -308,7 +308,7 @@ type exactView struct {
 	// identity (learn.MockID, heardIDs), in the order they came. A consume
 	// the view or the tier refused is not one (exactConsumeAt): nothing
 	// served it. Kept only while there is an
-	// observer (the proven switch), and read only of a test view
+	// observer (exact serving), and read only of a test view
 	// (ServedInOpenTest).
 	heard    []*models.Mock
 	heardIDs map[string]bool
@@ -2364,7 +2364,7 @@ func (v *exactView) add(owned []*models.Mock, shared bool) {
 }
 
 // SetPoolNames installs the names the replay's scope table puts in a pool
-// slice, of every key (keploy mock replay under the proven switch: the mocks
+// slice, of every key (keploy mock replay : the mocks
 // its recording made while no test was open). InPool reads them; a replay
 // that sends an empty table installs an empty set, which says no mock is the
 // pool's.
@@ -2416,7 +2416,7 @@ func (m *MockManager) SetPoolOwners(owners map[string]string) {
 }
 
 // SetPoolTests installs, of the replay's scope table, the mocks each test
-// lists (test ID -> names; keploy mock replay under the proven switch). It
+// lists (test ID -> names; keploy mock replay ). It
 // tells the teardown bound (teardownBy) the run of a test's recording on no
 // clock: the run that recorded the test, whose clock its other recordings
 // are on. The agent installs it with the owners, before the pool names.
@@ -2433,7 +2433,7 @@ func (m *MockManager) SetPoolTests(table map[string][]string) {
 
 // SetPoolTrails installs, of the replay's scope table, the test each
 // worker-scope recording trails (models.ScopeTableReq.Trails: recording name
-// -> test ID; keploy mock replay under the proven switch). The learn step
+// -> test ID; keploy mock replay ). The learn step
 // reads it through TrailOf. The agent installs it with the scope table's
 // tests (SetPoolTests); none leaves the set none, never the previous set's.
 func (m *MockManager) SetPoolTrails(trails map[string]string) {
@@ -3965,7 +3965,7 @@ func (m *MockManager) teardown(key string, startup []*models.Mock) []*models.Moc
 // would miss) or before a gap between two tests (a gap's recording would be
 // the teardown). A recording the bound reads from neither is no bound: one
 // the store cannot be read for gives none, and the call after the last test
-// misses, failing closed. Under the proven switch keploy mock replay
+// misses, failing closed. keploy mock replay
 // sends the recorded windows too; the pool's names still decide its bound,
 // so the windows serve the learn step and a test's stateful sequence only:
 // another process's tests' windows never move this process's bound.
@@ -4025,7 +4025,7 @@ func (m *MockManager) teardownAfter(key, clock string) func(time.Time) bool {
 }
 
 // mockClock is mk's clock (models.Origin.Clock) as the teardown bound reads
-// it: "" for none, and for every mock without the proven switch, which uses
+// it: "" for none, and for every mock in older recordings, which uses
 // no origin (models.Origin): there every recording bounds every other, as
 // before.
 func mockClock(mk *models.Mock) string {
@@ -4923,7 +4923,7 @@ func (m *MockManager) noteExactReusableUsed(mk *models.Mock) {
 // noteExactServed records that test mock owned answered (consumed, served
 // once) and tells the parsers that keep an index that it is gone. served is
 // the copy the parser reported, which carries the request-body noise it
-// detected, if any, and under the proven switch what record's full round
+// detected, if any, and what record's full round
 // learned onto it (its variables and the binds it carries onto earlier
 // calls), as the other doors' states do.
 func (m *MockManager) noteExactServed(owned, served *models.Mock) {

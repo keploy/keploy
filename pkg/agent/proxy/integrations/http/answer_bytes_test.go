@@ -226,9 +226,8 @@ func TestARowReadsItsOwnKeptAnswersWhateverTheProcesssHold(t *testing.T) {
 // share no state but the kept answers, which the agent's calls serve at once,
 // so each pool's are served in shards at once (inShards).
 func TestAnswersAreMainsAnswers(t *testing.T) {
-	proven := true
 	for _, n := range []int{100, 1_000, 10_000} {
-		t.Run(fmt.Sprintf("proven=%v/n=%d", proven, n), func(t *testing.T) {
+		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			h := newHTTP()
 			pool := answerPool(t, n)
 			inShards(t, len(pool), func(t *testing.T, i int) {

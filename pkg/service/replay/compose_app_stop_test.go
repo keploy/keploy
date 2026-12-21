@@ -94,7 +94,6 @@ func composeHarness(t *testing.T, c *composeInstr) *prRun {
 // set's end with the app stopped: no read with the app running is said. The
 // next set of a stack kept across sets starts it again before its tests.
 func TestAComposeSetStopsItsAppBeforeItsEndsRead(t *testing.T) {
-	provenOn(t, true)
 	c := &composeInstr{}
 	h := composeHarness(t, c)
 	if status := h.runServing(t); status != models.TestSetStatusPassed {
@@ -123,7 +122,6 @@ func TestAComposeSetStopsItsAppBeforeItsEndsRead(t *testing.T) {
 // the set; with the switch off nothing is stopped at the end of a kept stack's
 // set that another follows (compose_report_stop_test.go).
 func TestAComposeAppsStopThatKilledOrFailedLeavesTheSetUnjudged(t *testing.T) {
-	provenOn(t, true)
 	for _, tc := range []struct {
 		name   string
 		c      *composeInstr

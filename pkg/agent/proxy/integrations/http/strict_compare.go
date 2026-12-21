@@ -28,7 +28,7 @@ import (
 )
 
 // The strict comparison of S1 (design v14 §9, rows S1 and §7.2 item 8): under
-// the proven switch a recorded HTTP request answers a live one only when the
+// exact serving a recorded HTTP request answers a live one only when the
 // live one IS the recording, outside known noise. Every part is compared by
 // value: the method, the destination (strict.go), the path, every query value,
 // every header value, and the body, field by field and array element by
@@ -334,7 +334,7 @@ type strictKnown struct {
 }
 
 // clocksOf is what the learn step learned of m as reads of the
-// application's clock (MockSpec.Clocks), under the proven switch; none
+// application's clock (MockSpec.Clocks), ; none
 // without it, which compares as before it.
 func clocksOf(m *models.Mock) map[string]models.ClockOffset {
 	if m == nil {
@@ -352,7 +352,7 @@ func clocksOf(m *models.Mock) map[string]models.ClockOffset {
 // (where that value names a moment, an epoch near m's own call), never by
 // the rule's range; a test's own recording keeps what its learning decided
 // at each declared field (declaredClocksOf). clocksOf(m) alone without the
-// proven switch, sources or a reader of the background.
+// exact serving, sources or a reader of the background.
 func clocksWith(m *models.Mock, d declaredRules) map[string]models.ClockOffset {
 	clocks := clocksOf(m)
 	if m == nil || d.sources == nil || d.background == nil {
@@ -371,7 +371,7 @@ func clocksWith(m *models.Mock, d declaredRules) map[string]models.ClockOffset {
 
 // declaredClockFields are the body fields, by leaf path, a clock rule d's
 // sources give m names (learn.DeclaredClocks of no learned clock), under
-// the proven switch; none without it or sources. A clock rule names a time
+// exact serving; none without it or sources. A clock rule names a time
 // keploy.yml declares, which the rule decides wherever no learning decided
 // it as a read of the clock: noise learned there, before the rule or by an
 // older learner, excuses nothing, so the learn step reads the field again

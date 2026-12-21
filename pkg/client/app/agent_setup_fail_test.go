@@ -185,15 +185,14 @@ services:
   flaky:
     image: flaky
 `
-	proven := "1"
 	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_TEST} {
-		t.Run("switch="+proven+"/"+string(mode), func(t *testing.T) {
+		t.Run(string(mode), func(t *testing.T) {
 			t.Setenv("KEPLOY_STUB_UP_CODE", "1")
 			retryEnds := filepath.Join(t.TempDir(), "retry-ends")
 			t.Setenv("KEPLOY_STUB_UP_RETRY_WAIT_FILE", retryEnds)
 			var mu sync.Mutex
 			var resumed []error
-			r := startStackRun(t, proven, func(d *stackDaemon) bool {
+			r := startStackRun(t, "1", func(d *stackDaemon) bool {
 				if d.running(runAgentName) {
 					return false
 				}
@@ -282,7 +281,6 @@ services:
 // succeeds refuses nothing, and an App no agent client gave a refusal still
 // ends the run. Both KEPLOY_PROVEN modes.
 func TestAFailedSetupWithNoHoldStillRefusesEveryReleaseInEveryMode(t *testing.T) {
-	proven := "1"
 	for _, c := range []struct {
 		name      string
 		setUp     error
@@ -308,7 +306,7 @@ func TestAFailedSetupWithNoHoldStillRefusesEveryReleaseInEveryMode(t *testing.T)
 			before:  func(d *restartingDocker) { d.set("keploy-v3-test", "agent-1", "t1", true) },
 			restart: func(d *restartingDocker) { d.set("keploy-v3-test", "agent-2", "t3", true) }},
 	} {
-		t.Run("switch="+proven+"/"+c.name, func(t *testing.T) {
+		t.Run(c.name, func(t *testing.T) {
 			setUp, tried := c.setUp, make(chan struct{})
 			s := newSetupFailApp(t, func(context.Context) error { close(tried); return setUp })
 			var refused []error

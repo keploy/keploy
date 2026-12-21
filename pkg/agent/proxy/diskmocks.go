@@ -53,7 +53,7 @@ type DiskMocks struct {
 	placed []diskEntry
 
 	// destinations is, for each recorded destination a mock on disk reached
-	// (destinationKey) and, under the proven switch, each port one reached
+	// (destinationKey) and, each port one reached
 	// (reachedPortKey), the entry of the first one recorded
 	// (LoadDestinations). One entry per destination and port, resident.
 	destinations map[string]diskEntry
@@ -94,20 +94,20 @@ type DiskMocks struct {
 
 	// byKind names, by kind, every mock on disk, in the order Add took them
 	// (RangeKind), each name once under the kind it was last added as
-	// (kindOf); kept under the proven switch, and in either switch mode for
+	// (kindOf); kept and in either switch mode for
 	// a kind placed at its answer (models.AnswerPlacedKind).
 	byKind map[models.Kind][]string
 	kindOf map[string]models.Kind
 
 	// phase names the mocks on disk that are protocol-phase
 	// (models.Mock.IsProtocolPhase at Add): few, so only those are listed
-	// (RangeTimes); kept under the proven switch only. nil while none is.
+	// (RangeTimes); kept only. nil while none is.
 	phase map[string]bool
 
 	// clockOf is, of each mock on disk on a clock (models.Origin.Clock), its
 	// clock's place in clocks (RangeTimes); a mock on none is not listed.
 	// One record run stamps its mocks on one clock, so clocks holds few.
-	// Kept under the proven switch only, nil while no mock is on a clock.
+	// Kept only, nil while no mock is on a clock.
 	clockOf map[string]uint16
 	clocks  []string
 
@@ -433,7 +433,7 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 			d.kindOf[m.Name] = m.Kind
 		}
 		// The teardown bound reads which are protocol-phase (RangeTimes), under
-		// the proven switch only.
+		// exact serving only.
 		if m.IsProtocolPhase() {
 			if d.phase == nil {
 				d.phase = make(map[string]bool)
@@ -479,7 +479,7 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	if models.IsAnswerPlaced(m) {
 		d.placed = append(d.placed, e)
 	}
-	// Under the proven switch the store also keeps the first mock of each
+	// the store also keeps the first mock of each
 	// port the recording reached (reachedPortKey), for the loopback rules
 	// keploy mock replay reads (recordedPorts.seed): its staging reads only
 	// what was recorded before the set's first test.
@@ -1301,7 +1301,7 @@ func (d *DiskMocks) LoadStatements() ([]*models.Mock, error) {
 }
 
 // LoadDestinations returns, in recorded order, the first mock on disk of
-// each recorded destination (destinationKey) and, under the proven switch, of
+// each recorded destination (destinationKey) and, of
 // each port the recording reached (reachedPortKey), each mock once: what the
 // recording says of its destinations, bounded by how many it reached, for the
 // proxy's destination rules to read before any of them is staged
@@ -1538,7 +1538,7 @@ func (d *DiskMocks) RangeKind(kind models.Kind, visit func(name string, load fun
 // its name, its place (models.PlaceOf, as Add computed it; the zero time for
 // a mock with none, which bounds nothing), whether it is
 // protocol-phase (models.Mock.IsProtocolPhase) and its clock
-// (models.Origin.Clock, "" for none; both told under the proven switch
+// (models.Origin.Clock, "" for none; both told
 // only, the only one the teardown bound reads them under), until visit
 // returns false. Nothing is decoded: the places are the store's own, kept
 // as each mock was added. It

@@ -83,10 +83,9 @@ func unboundClient(claim bool) func(id string, at time.Time) *models.HTTPReq {
 func TestLearnMatchAStartUpCallNoPlanBindsNeverHidesAClientPlace(t *testing.T) {
 	boot := func(id string) string { return `{"cluster_id":"` + id + `"}` }
 	for _, claim := range []bool{false, true} {
-		sw := "1"
-		name, wantAt := "the client body switch "+sw, "body.cluster_id"
+		name, wantAt := "the client body", "body.cluster_id"
 		if claim {
-			name, wantAt = "the client claim switch "+sw, "header.Authorization|jwt.cluster_id#0"
+			name, wantAt = "the client claim", "header.Authorization|jwt.cluster_id#0"
 		}
 		t.Run(name, func(t *testing.T) {
 			served, miss, tdb := startUpThenFind(t, sw, boot, unboundClient(claim), false)
@@ -123,9 +122,8 @@ func TestLearnMatchAStartUpCallNoPlanBindsNeverHidesAClientPlace(t *testing.T) {
 // Without the switch the start-up's call carries no variable of the test;
 // under it, the find's form field is no place a variable follows to.
 func TestLearnMatchARefusalNamesWhereTheRunSentTheValue(t *testing.T) {
-	sw := "1"
-	t.Run("a longer value switch "+sw, func(t *testing.T) {
-		served, miss, _ := startUpThenFind(t, sw, func(id string) string { return `{"note":"cluster ` + id + ` registered"}` }, nil, false)
+	t.Run("a longer value switch "+"1", func(t *testing.T) {
+		served, miss, _ := startUpThenFind(t, "1", func(id string) string { return `{"note":"cluster ` + id + ` registered"}` }, nil, false)
 		want := "body.filter._id carries a value mock-s sent in the test set's start-up at body.note, inside a longer value"
 		if served != nil || miss == nil || !strings.Contains(miss.res.Why, want) {
 			t.Fatalf("the find: served %v, miss %+v; want it refused: %s", served != nil, miss, want)
@@ -213,9 +211,8 @@ func TestLearnMatchATestsOwnWholeCallBindsBeforeAClientTestsWholeBody(t *testing
 	body := func(k string) func(string) string {
 		return func(id string) string { return `{"` + k + `":"` + id + `"}` }
 	}
-	sw := "1"
-	t.Run("switch "+sw, func(t *testing.T) {
-		served, miss, consumed := clientThenOwnCallThenFind(t, sw, unboundRecID, unboundFullID, body("cluster_id"), body("id"), func(id string) string { return `{"filter":{"_id":"` + id + `"}}` })
+	t.Run("switch "+"1", func(t *testing.T) {
+		served, miss, consumed := clientThenOwnCallThenFind(t, "1", unboundRecID, unboundFullID, body("cluster_id"), body("id"), func(id string) string { return `{"filter":{"_id":"` + id + `"}}` })
 		if served == nil || miss != nil || len(consumed) != 1 {
 			t.Fatalf("the find: served %v, miss %+v; want it served", served != nil, miss)
 		}

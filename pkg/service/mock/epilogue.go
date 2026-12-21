@@ -11,7 +11,7 @@ import (
 )
 
 // epilogueRead runs read, an agent read made after the test command exited.
-// With the proven switch off it is bounded by agentEpilogueTimeout, as every
+// in older recordings it is bounded by agentEpilogueTimeout, as every
 // such read was; with it on, it has no deadline of any length (design rule
 // 15): the agent's answer, the connection's close or ctx ends it, or the
 // user. ctx may be one an interrupt does not cancel (a record's persistCtx,

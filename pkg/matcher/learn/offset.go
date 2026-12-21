@@ -538,7 +538,7 @@ type GivenPlaces struct {
 	answers bool
 	// fView are the instants of the views of it that F's serves the read
 	// saw gave the application, read as answer is (Order.viewMoments):
-	// under the proven switch only, nil with it off.
+	// only, nil with it off.
 	fView []givenMoment
 }
 

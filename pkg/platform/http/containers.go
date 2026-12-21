@@ -30,7 +30,7 @@ func forgetContainers(uri string) {
 	containerPushers.Delete(uri)
 }
 
-// pushContainers gives a docker-mode agent, under the proven switch, the
+// pushContainers gives a docker-mode agent, the
 // list of the local Docker daemon's containers it names container
 // destinations from: it runs in keploy's container, which has no Docker
 // socket, and this client drives Docker for the run. Called before each

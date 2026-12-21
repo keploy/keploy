@@ -29,7 +29,7 @@ import (
 	"go.keploy.io/server/v3/utils/bindaddr"
 )
 
-// The proven switch's readiness watch (keploy/ebpf k_ready.h; design v14
+// Exact serving's readiness watch (keploy/ebpf k_ready.h; design v14
 // §8.4, row W6). keploy test fires its first test once the application
 // listens where that test dials, never after a time, and calls a start that
 // makes no progress across its watchdog's count a stall. The kernel reports
@@ -100,7 +100,7 @@ type readyWatch struct {
 	cpu cpuTally
 }
 
-// startProvenReady starts the readiness watch under the proven switch, for
+// startProvenReady starts the readiness watch for
 // keploy test only, and returns the agent-info flag that turns the kernel's
 // side on: the programs first, then the flag. With the switch off nothing is
 // attached and no flag is returned.
@@ -715,7 +715,7 @@ func clearMap(m *ebpf.Map) error {
 }
 
 // AppReadiness is what the readiness watch knows now (models.AppReadiness),
-// of the listens from since on: under the proven switch only; an error is
+// of the listens from since on: only; an error is
 // "unknown".
 func (h *Hooks) AppReadiness(since uint64) (models.AppReadiness, error) {
 	h.readyMu.Lock()

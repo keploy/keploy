@@ -711,7 +711,6 @@ func TestServeInstancePlainStartupServesOwnCallsIdenticallyToMain(t *testing.T) 
 		{"KEPLOY_PROVEN_1", "1"},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			_ = mode.proven
 			dest := ipv4Dest(t, "127.0.0.1:50061")
 			dest.KernelPid = uint32(os.Getpid())
 			p, _ := instanceProxy(t, dest, nil)
@@ -758,7 +757,7 @@ func TestServeInstancePlainStartupServesOwnCallsIdenticallyToMain(t *testing.T) 
 			}
 
 			m1 := instanceMgrOf(t, p, 1)
-			wantS12 := mode.proven == "1"
+			wantS12 := true
 			if m1.exactView() == nil || !m1.ExactServing() || !integrations.ConsumeRefused(m1, "mock-own-1") || integrations.S12Background(m1) != wantS12 {
 				t.Fatalf("worker 1 state (%s): exactView=%v ExactServing=%v ConsumeRefused(own)=%v S12Background=%v (wantS12=%v)",
 					mode.name, m1.exactView() != nil, m1.ExactServing(), integrations.ConsumeRefused(m1, "mock-own-1"), integrations.S12Background(m1), wantS12)

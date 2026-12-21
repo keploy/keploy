@@ -100,9 +100,8 @@ func TestAHoldOfAnAppThatEndedItsSideFirstOutlastsItsFIN(t *testing.T) {
 				if !marked && end == "its FIN before the answer" {
 					continue // the look at the socket decides it (replay_half_close_test.go)
 				}
-				proven := "1"
 				name := kind.name + "/app_ended_first=" +
-					map[bool]string{true: "yes", false: "no"}[marked] + "/" + end + "/KEPLOY_PROVEN=" + proven
+					map[bool]string{true: "yes", false: "no"}[marked] + "/" + end + "/KEPLOY_PROVEN=" + "1"
 				t.Run(name, func(t *testing.T) {
 					f := kind.fault
 					f.AppEndedFirst = marked

@@ -28,7 +28,6 @@ func TestASetReadWithItsAppRunningSaysSo(t *testing.T) {
 		{"its compose stack kept across sets", true, true, true, "docker compose stack"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			provenOn(t, tc.on)
 			h := newPartialRunHarness(t, 2, 0)
 			if tc.compose {
 				h.replayer.config.CommandType = string(utils.DockerCompose)
@@ -55,7 +54,6 @@ func TestASetReadWithItsAppRunningSaysSo(t *testing.T) {
 // attempt, or another set, leaves it running and says so. A stop that had to
 // kill it leaves the set not judged, as for a set's own app.
 func TestTheLastSetStopsTheAppKeptAcrossSets(t *testing.T) {
-	provenOn(t, true)
 	for _, tc := range []struct {
 		name        string
 		last, final bool
@@ -114,15 +112,12 @@ func untilExited(ctx context.Context, exited <-chan struct{}) bool {
 // saw it exit: one its await gave up (its stop made no progress for the run's
 // drain bound: awaitAppExit) says nothing, though its run may say later.
 func TestTheKeptAppsStopGivenUpSaysNothing(t *testing.T) {
-	for _, proven := range []bool{false, true} {
-		provenOn(t, proven)
-		var awaited atomic.Int32
-		gaveUp := func(context.Context, <-chan struct{}) bool { awaited.Add(1); return false }
-		_, stop, ran := keepAliveStopper(context.Background(), utils.Native, gaveUp)
-		go ran(models.AppError{AppErrorType: models.ErrCtxCanceled, StopKilled: "killed it"})
-		if why := stop(); why != "" || awaited.Load() != 1 {
-			t.Fatalf("proven=%v: the stop said %q after %d awaits; want nothing, after one that gave the app up", proven, why, awaited.Load())
-		}
+	var awaited atomic.Int32
+	gaveUp := func(context.Context, <-chan struct{}) bool { awaited.Add(1); return false }
+	_, stop, ran := keepAliveStopper(context.Background(), utils.Native, gaveUp)
+	go ran(models.AppError{AppErrorType: models.ErrCtxCanceled, StopKilled: "killed it"})
+	if why := stop(); why != "" || awaited.Load() != 1 {
+		t.Fatalf("the stop said %q after %d awaits; want nothing, after one that gave the app up", why, awaited.Load())
 	}
 }
 
@@ -134,7 +129,6 @@ func TestTheKeptAppsStopGivenUpSaysNothing(t *testing.T) {
 // after the run's last test comes after it). Under docker compose there is
 // no such stop.
 func TestTheKeptAppsStopWaitsForItsRun(t *testing.T) {
-	provenOn(t, true)
 	ctx := context.Background()
 	appCtx, stop, ran := keepAliveStopper(ctx, utils.Native, untilExited)
 	if stop == nil {

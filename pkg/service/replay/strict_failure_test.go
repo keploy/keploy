@@ -58,11 +58,8 @@ func TestCompareHTTPRespForReplay_ProvenSwitchFailsAnAdditiveChange(t *testing.T
 // that decision, so both are driven.
 func TestProvenSwitchVetoesTheObsoleteDemotion(t *testing.T) {
 	for _, phase := range []string{"main loop", "streaming pass"} {
-		on := true
 		name := phase + "/switch off"
-		if on {
-			name = phase + "/switch on"
-		}
+		name = phase + "/switch on"
 		t.Run(name, func(t *testing.T) {
 			h := newPartialRunHarness(t, 1, 0)
 			h.mappings.onDisk = map[string][]models.MockEntry{"test-1": {{Name: "mock-recorded", Kind: string(models.HTTP)}}}
@@ -84,14 +81,9 @@ func TestProvenSwitchVetoesTheObsoleteDemotion(t *testing.T) {
 			}
 			got := h.report.report.Tests[0].Status
 			wantTest, wantSet := models.TestStatusObsolete, models.TestSetStatusInternalErr
-			if on {
-				wantTest, wantSet = models.TestStatusFailed, models.TestSetStatusFailed
-			}
+			wantTest, wantSet = models.TestStatusFailed, models.TestSetStatusFailed
 			if got != wantTest || status != wantSet {
 				t.Fatalf("test %s, set %s; want test %s, set %s", got, status, wantTest, wantSet)
-			}
-			if !on {
-				return
 			}
 			wantKept := "exact serving"
 			if phase == "streaming pass" {

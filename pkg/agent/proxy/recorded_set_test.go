@@ -160,8 +160,6 @@ func managerOf(db integrations.MockMemDb) *MockManager {
 // test's default window is read as recorded in both switch modes.
 func TestTheOnDiskSetIsReadByKindInEitherSwitchMode(t *testing.T) {
 	diskListed(t, models.HTTP)
-	on := true
-	_ = on
 	now := time.Now()
 	early := r3Mock("t-early", now, "GET", "/a", "", `{"a":1}`)
 	late := r3Mock("t-late", now.Add(time.Minute), "GET", "/b", "", `{"b":1}`)
@@ -182,7 +180,7 @@ func TestTheOnDiskSetIsReadByKindInEitherSwitchMode(t *testing.T) {
 	mm.Close()
 	_ = disk.Close()
 	if want := []string{"t-early", "t-late"}; !whole || !reflect.DeepEqual(got, want) {
-		t.Fatalf("switch %v: the range told whole %v and visited %v; want the whole set %v", on, whole, got, want)
+		t.Fatalf("switch %v: the range told whole %v and visited %v; want the whole set %v", true, whole, got, want)
 	}
 }
 

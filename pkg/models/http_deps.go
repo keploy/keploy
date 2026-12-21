@@ -32,7 +32,7 @@ func HTTPStatefulSequenceKey(sequence string) string {
 // startup band, those mapped to no test and, while no test is open, every
 // test's) are served as one sequence across stagings; they are not linked
 // here (the prune keeps the startup band's by its startup cutoff). Under the
-// proven switch keploy test does not prune at all (--remove-unused-mocks is
+// exact serving keploy test does not prune at all (--remove-unused-mocks is
 // ignored there), so the strict and variable passes' walks need no links.
 // They would if it did: a test's own mocks answer once each with no cursor,
 // but the pool served between tests keeps its served marks across the gaps

@@ -208,7 +208,6 @@ func TestAPlainStartupRecordingIsATestsOwnCallOnlyWhereItsCallCanBeDeclared(t *t
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			a, _ := wireAgent(t, models.MODE_TEST)
-			_ = tc.proven
 			if tc.register {
 				t.Cleanup(models.RegisterStartupDeclarableKinds(models.Mongo))
 			}
@@ -234,17 +233,15 @@ func TestAPlainStartupRecordingIsATestsOwnCallOnlyWhereItsCallCanBeDeclared(t *t
 			if tc.own {
 				want = []string{}
 			}
-			if tc.proven == "1" {
-				// What test-1's window shows; with the switch off keploy
-				// test's window is served by today's rules, which read no
-				// mark.
-				require.Equal(t, want, namesOf(p.mm.Background(models.Mongo)), "test-1's window's background")
-				unused, spent := p.mm.KindBackground(models.Mongo)
-				require.Equal(t, want, namesOf(unused), "test-1's window's background by kind")
-				require.Empty(t, spent)
-				if tc.own {
-					require.False(t, p.mm.SpendByKind(recs[0].Mock), "a test's call spent the plain startup recording by kind")
-				}
+			// What test-1's window shows; with the switch off keploy
+			// test's window is served by today's rules, which read no
+			// mark.
+			require.Equal(t, want, namesOf(p.mm.Background(models.Mongo)), "test-1's window's background")
+			unused, spent := p.mm.KindBackground(models.Mongo)
+			require.Equal(t, want, namesOf(unused), "test-1's window's background by kind")
+			require.Empty(t, spent)
+			if tc.own {
+				require.False(t, p.mm.SpendByKind(recs[0].Mock), "a test's call spent the plain startup recording by kind")
 			}
 			inTest := integrations.NewCallRound(p.mm.StagingEpoch(), nil).InView(true, true)
 			var read []string

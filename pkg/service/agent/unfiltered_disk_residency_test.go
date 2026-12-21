@@ -947,20 +947,18 @@ func TestUpdateMockParams_UnfilteredRetentionSemanticsAndInvalidation(t *testing
 				if rk == nil {
 					t.Fatal("diskRecordedOfKind() = nil, want non-nil")
 				}
-				if true {
-					sawUnfKind := false
-					if err := rk(models.HTTP, func(name string, _ func() (*models.Mock, error)) bool {
-						if name == "unf-disk-0" {
-							sawUnfKind = true
-							return false
-						}
-						return true
-					}); err != nil {
-						t.Fatalf("diskRecordedOfKind: %v", err)
+				sawUnfKind := false
+				if err := rk(models.HTTP, func(name string, _ func() (*models.Mock, error)) bool {
+					if name == "unf-disk-0" {
+						sawUnfKind = true
+						return false
 					}
-					if !sawUnfKind {
-						t.Fatal("diskRecordedOfKind did not visit unf-disk-0 in unfilteredDisk")
-					}
+					return true
+				}); err != nil {
+					t.Fatalf("diskRecordedOfKind: %v", err)
+				}
+				if !sawUnfKind {
+					t.Fatal("diskRecordedOfKind did not visit unf-disk-0 in unfilteredDisk")
 				}
 
 				// 5. asRecorded() must rewrite 127.0.0.1:19002 -> [::1]:19002 from

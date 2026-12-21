@@ -59,11 +59,8 @@ func TestAMissAtARedactedRecordingLogsNoSecret(t *testing.T) {
 		{"a JSON body that is no object", redactedRecording("/x", "application/json", `{"assertion":"REDACTED_abc","x":"alpha1"}`),
 			"/x", "application/json", `[{"assertion":"` + secret + `","x":"bravo2"}]`, []string{secret}},
 	} {
-		on := true
 		mode, env := "off", ""
-		if on {
-			mode, env = "on", "1"
-		}
+		mode, env = "on", "1"
 		t.Run(tc.name+"/"+mode, func(t *testing.T) {
 			_ = env
 			const dst = "10.96.0.9:80"
@@ -124,7 +121,7 @@ func TestAMissAtARedactedRecordingLogsNoSecret(t *testing.T) {
 			}
 			// The row reaches the hint: the next step names the call's
 			// path prefix (with the switch off only).
-			if !on && !strings.Contains(kept[0].NextSteps, "pathPrefix:") {
+			if !true && !strings.Contains(kept[0].NextSteps, "pathPrefix:") {
 				t.Errorf("the miss does not tell how to serve the call to every test: %s", kept[0].NextSteps)
 			}
 		})

@@ -33,7 +33,6 @@ func TestARunNoTestOfWhichGotAVerdictFails(t *testing.T) {
 		{"every test ignored, switch on", true, []string{"test-1", "test-2"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, tc.on)
 			app := newBPApp(t)
 			run := newBasePathRun(t, app.URL, "test-1", "test-2")
 			run.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": tc.ignored}
@@ -92,7 +91,6 @@ func TestARunNoTestOfWhichGotAVerdictFails(t *testing.T) {
 // a mock difference: it says that no test ran, and does not print the
 // mismatch table as a run that failed on mock differences does (P249).
 func TestARunThatVerifiedNothingPrintsNoMismatchTable(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.hookImpl = verdictHooks{set: func(rs []models.TestResult) {
 		for i := range rs {

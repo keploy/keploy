@@ -14,7 +14,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// Ownership and exact consumption for keploy test, under the proven switch
+// Ownership and exact consumption for keploy test,
 // (design v14 §5.2): the replay hands the agent what each test case
 // owns, and the agent serves each test case exactly its own mocks, each at
 // most once and in recorded order, through the proxy's exact serving.
@@ -358,13 +358,13 @@ func (p *exactPlan) unansweredWorkerOf(consumed map[string]models.MockState, sto
 }
 
 // exactServing reports whether this replay serves each test case exactly
-// its own mocks: under the proven switch, with an agent to serve them.
+// its own mocks: with an agent to serve them.
 func (r *Replayer) exactServing() bool {
 	return r.instrument && !r.noAgent
 }
 
 // provenMappings reads what each test case of testSetID owns, under the
-// proven switch, and an error for a mapping that cannot be read. It gives
+// exact serving, and an error for a mapping that cannot be read. It gives
 // none, and why, for a set whose ownership its test windows then give
 // (windowOwnership): one with no mapping store or no mappings.yaml, and one
 // whose mappings.yaml keploy test wrote (models.MappingSourceKeployTest),
@@ -420,7 +420,7 @@ func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[
 	return mappings, nil, nil, nil, absent, nil
 }
 
-// s12Serves reports, under the proven switch (the caller's), whether background
+// s12Serves reports, (the caller's), whether background
 // serving serves testSetID (s12_serving.go): its mappings.yaml carries a
 // proven-routing record's mark (recordedWith holds models.RecordedWithS12Routing) and a
 // registered func enables it (S12Serving). A set without the mark, and a
@@ -445,7 +445,7 @@ func (r *Replayer) s12Serves(testSetID string, recordedWith []string) bool {
 // sayRecordedWithoutRouting says, in one line, that testSetID, which no
 // proven-routing record marked (models.RecordedWithS12Routing: a set recorded
 // before proven routing, with --sync or mapping off, or by a keploy build with
-// no judging), is matched exactly under the proven switch, as every set is,
+// no judging), is matched exactly as every set is,
 // with every recorded background call required by the set's end; that its
 // fields that vary between runs were never learned, since only a
 // proven-routing record learns them, so a call whose value of one differs
@@ -467,7 +467,7 @@ func (r *Replayer) sayRecordedWithoutRouting(testSetID string, recordedWith []st
 // confirmBackground keeps background serving for the staged set only when the agent
 // says, answering its staging, that it serves the set by those rules
 // (pkg.BackgroundRulesReader, models.BackgroundRulesHeader): an agent that
-// predates them, or that runs without the proven switch, serves by today's,
+// predates them, or that runs in older recordings, serves by today's,
 // and the replay then keeps today's checks (its worker scope required by its
 // end), never looser than how the set was served. Said once, as a warning.
 func (r *Replayer) confirmBackground(asked string) {
@@ -503,7 +503,7 @@ func (r *Replayer) confirmBackground(asked string) {
 //
 // It returns mappings and worker as they are when nothing is given back, else
 // copies with each returned recording moved, and, by recording, the owner it
-// went back to. Under the proven switch, whatever serves the set: it only
+// went back to. whatever serves the set: it only
 // tightens.
 func returnStaleMoves(mappings map[string][]models.MockEntry, worker []models.MockEntry, cases []*models.TestCase, runs func(name string) bool) (map[string][]models.MockEntry, []models.MockEntry, map[string]string) {
 	has := make(map[string]bool, len(cases))
@@ -1148,13 +1148,13 @@ func (r *Replayer) logNotBegun(testSetID string, err error) {
 }
 
 // noteMappingAlwaysUsed says once per run that disableMapping does not apply
-// under the proven switch.
+// .
 func (r *Replayer) noteMappingAlwaysUsed() {
 	r.noteIgnored("disableMapping (--disable-mapping)", "each test case is served exactly the mocks its mapping lists")
 }
 
 // The settings exact serving deletes (design v14 §10, U18 rows):
-// under the proven switch each is ignored, said once per run, and never
+// each is ignored, said once per run, and never
 // weakens a verdict. The flip deletes them.
 
 // warnIgnoredDisableStatefulMocks warns once per run when test.disableStatefulMocks

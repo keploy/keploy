@@ -1680,7 +1680,7 @@ func InterruptProcessTreeReached(logger *zap.Logger, ppid int, sig syscall.Signa
 
 // InterruptProcessTreeStop is InterruptProcessTreeReached for a stop that
 // waits on the app's exit, not for a number of seconds (a test set's end, a
-// recording's end, under the proven switch): it waits for each process its
+// recording's end, ): it waits for each process its
 // signal reached in each group to exit, on its exit event (Linux,
 // stop_events_linux.go), and kills
 // a group only when it made no progress on its way out for StopStallBudget

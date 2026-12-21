@@ -53,11 +53,7 @@ func TestStoreMocksBatchedRoutes_LifecycleAndStatusCodes(t *testing.T) {
 	r.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/agent/health", nil))
 	require.Equal(t, http.StatusOK, hRec.Code)
 	require.Equal(t, models.StoreMocksProtocolBatchedV1, hRec.Header().Get(models.StoreMocksProtocolHeader))
-	if true {
-		require.Equal(t, processInstance, hRec.Header().Get(models.AgentInstanceHeader))
-	} else {
-		require.Empty(t, hRec.Header().Get(models.AgentInstanceHeader))
-	}
+	require.Equal(t, processInstance, hRec.Header().Get(models.AgentInstanceHeader))
 
 	// Begin staging session for 3 mocks.
 	beginBody, _ := json.Marshal(models.StoreMocksBeginReq{FilteredCount: 2, UnfilteredCount: 1})
@@ -146,44 +142,39 @@ func TestStoreMocksBatchedRoutes_LifecycleAndStatusCodes(t *testing.T) {
 // X-Keploy-Agent-Instance when the proven switch is off and emit
 // processInstance (via answersAs middleware) when it is on.
 func TestStoreMocksBatchedRoutes_AgentInstanceFollowsProvenSwitch(t *testing.T) {
-	proven := "1"
-	t.Run("proven="+proven, func(t *testing.T) {
-		want := ""
-		if proven == "1" {
-			want = processInstance
-		}
+	want := ""
+	want = processInstance
 
-		ag := agent.New(zap.NewNop(), nil, nil, nil, nil, config.New())
-		r := chi.NewRouter()
-		DefaultRoutes{}.New(r, ag, zap.NewNop())
+	ag := agent.New(zap.NewNop(), nil, nil, nil, nil, config.New())
+	r := chi.NewRouter()
+	DefaultRoutes{}.New(r, ag, zap.NewNop())
 
-		hRec := httptest.NewRecorder()
-		r.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/agent/health", nil))
-		require.Equal(t, http.StatusOK, hRec.Code)
-		require.Equal(t, models.StoreMocksProtocolBatchedV1, hRec.Header().Get(models.StoreMocksProtocolHeader))
-		require.Equal(t, want, hRec.Header().Get(models.AgentInstanceHeader), "health")
+	hRec := httptest.NewRecorder()
+	r.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/agent/health", nil))
+	require.Equal(t, http.StatusOK, hRec.Code)
+	require.Equal(t, models.StoreMocksProtocolBatchedV1, hRec.Header().Get(models.StoreMocksProtocolHeader))
+	require.Equal(t, want, hRec.Header().Get(models.AgentInstanceHeader), "health")
 
-		beginBody, _ := json.Marshal(models.StoreMocksBeginReq{FilteredCount: 1})
-		bRec := httptest.NewRecorder()
-		r.ServeHTTP(bRec, httptest.NewRequest(http.MethodPost, "/agent/storemocks/begin", bytes.NewReader(beginBody)))
-		require.Equal(t, http.StatusOK, bRec.Code)
-		require.Equal(t, want, bRec.Header().Get(models.AgentInstanceHeader), "begin")
-		var bResp models.StoreMocksBeginResp
-		require.NoError(t, json.Unmarshal(bRec.Body.Bytes(), &bResp))
+	beginBody, _ := json.Marshal(models.StoreMocksBeginReq{FilteredCount: 1})
+	bRec := httptest.NewRecorder()
+	r.ServeHTTP(bRec, httptest.NewRequest(http.MethodPost, "/agent/storemocks/begin", bytes.NewReader(beginBody)))
+	require.Equal(t, http.StatusOK, bRec.Code)
+	require.Equal(t, want, bRec.Header().Get(models.AgentInstanceHeader), "begin")
+	var bResp models.StoreMocksBeginResp
+	require.NoError(t, json.Unmarshal(bRec.Body.Bytes(), &bResp))
 
-		batchRec := httptest.NewRecorder()
-		r.ServeHTTP(batchRec, httptest.NewRequest(http.MethodPost, "/agent/storemocks/batch?id="+bResp.StagingID+"&seq=0", encodeBatchBody(t, 0, []string{"m1"}, false)))
-		require.Equal(t, http.StatusOK, batchRec.Code)
-		require.Equal(t, want, batchRec.Header().Get(models.AgentInstanceHeader), "batch")
+	batchRec := httptest.NewRecorder()
+	r.ServeHTTP(batchRec, httptest.NewRequest(http.MethodPost, "/agent/storemocks/batch?id="+bResp.StagingID+"&seq=0", encodeBatchBody(t, 0, []string{"m1"}, false)))
+	require.Equal(t, http.StatusOK, batchRec.Code)
+	require.Equal(t, want, batchRec.Header().Get(models.AgentInstanceHeader), "batch")
 
-		comRec := httptest.NewRecorder()
-		r.ServeHTTP(comRec, httptest.NewRequest(http.MethodPost, "/agent/storemocks/commit?id="+bResp.StagingID, nil))
-		require.Equal(t, http.StatusOK, comRec.Code)
-		require.Equal(t, want, comRec.Header().Get(models.AgentInstanceHeader), "commit")
+	comRec := httptest.NewRecorder()
+	r.ServeHTTP(comRec, httptest.NewRequest(http.MethodPost, "/agent/storemocks/commit?id="+bResp.StagingID, nil))
+	require.Equal(t, http.StatusOK, comRec.Code)
+	require.Equal(t, want, comRec.Header().Get(models.AgentInstanceHeader), "commit")
 
-		abRec := httptest.NewRecorder()
-		r.ServeHTTP(abRec, httptest.NewRequest(http.MethodPost, "/agent/storemocks/abort?id="+bResp.StagingID, nil))
-		require.Equal(t, http.StatusOK, abRec.Code)
-		require.Equal(t, want, abRec.Header().Get(models.AgentInstanceHeader), "abort")
-	})
+	abRec := httptest.NewRecorder()
+	r.ServeHTTP(abRec, httptest.NewRequest(http.MethodPost, "/agent/storemocks/abort?id="+bResp.StagingID, nil))
+	require.Equal(t, http.StatusOK, abRec.Code)
+	require.Equal(t, want, abRec.Header().Get(models.AgentInstanceHeader), "abort")
 }

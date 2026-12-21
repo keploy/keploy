@@ -18,8 +18,7 @@ func TestRunTestSet_AnAssertionKeployDoesNotImplementFailsItsTest(t *testing.T) 
 			name  string
 			wrong bool
 		}{{"the right answer", false}, {"a wrong answer", true}} {
-			t.Run(switchName(on)+"/"+answer.name, func(t *testing.T) {
-				setSwitch(t, on)
+			t.Run(answer.name, func(t *testing.T) {
 				h := newPartialRunHarness(t, 1, 0)
 				h.replayer.hookImpl = prHooks{wrongBody: map[string]bool{"test-1": answer.wrong}}
 				if !answer.wrong {

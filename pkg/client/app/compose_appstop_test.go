@@ -732,7 +732,6 @@ func TestAComposeHaltIsTheAppsExit(t *testing.T) {
 // the user's own too, the rest of the command as written, with the proven
 // switch on or off: keploy watches the app's container itself.
 func TestComposeRunsWithoutItsAbortFlagsInEveryMode(t *testing.T) {
-	proven := "1"
 	for in, want := range map[string]string{
 		"docker compose up": "docker compose -f - up",
 		"docker compose up --abort-on-container-exit --exit-code-from app":       "docker compose -f - up",
@@ -741,11 +740,11 @@ func TestComposeRunsWithoutItsAbortFlagsInEveryMode(t *testing.T) {
 		"docker compose -p abort-on-container-exit up --abort-on-container-exit": "docker compose -p abort-on-container-exit -f - up",
 	} {
 		if got := ensureInMemoryComposeFlags(in); got != want {
-			t.Errorf("%s=%q: %q: %q, want %q", "KEPLOY_PROVEN", proven, in, got, want)
+			t.Errorf("%s=%q: %q: %q, want %q", "KEPLOY_PROVEN", "1", in, got, want)
 		}
 	}
 	if got := modifyDockerComposeCommand("docker compose up --abort-on-container-failure", "c.yaml", "docker-compose.yml"); got != "docker compose -f ./c.yaml up" {
-		t.Errorf("%s=%q: an on-disk file's command: %q", "KEPLOY_PROVEN", proven, got)
+		t.Errorf("%s=%q: an on-disk file's command: %q", "KEPLOY_PROVEN", "1", got)
 	}
 }
 

@@ -194,7 +194,7 @@ func TestPushTestBeginsRefusesWithoutTheMappings(t *testing.T) {
 // begins refuses the replay before the test command runs: its tests would run
 // on another clock than their recording's. A replay that can sends them.
 func TestReplayRefusesWhenTheAgentCannotTakeTheBegins(t *testing.T) {
-	provenOn(t)
+	judgeReplaysForTest(t)
 	instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
 	instr.beginsErr = errors.New("the agent did not take the tests' recorded begins: status 404")
 	err := replayErr(t, instr, utils.Native)

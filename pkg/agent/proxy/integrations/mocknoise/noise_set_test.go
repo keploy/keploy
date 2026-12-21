@@ -108,7 +108,6 @@ func TestARecordingWithNoLearnedNoiseIsComparedUnderTheCallersOwnNoise(t *testin
 		{"header.x-trace": {}, "url.query.at": {}},
 		{"body.tags": {}, "header.x-trace": {}},
 	}
-	proven := "1"
 	for _, strict := range []bool{false, true} {
 		for _, viaBodies := range []bool{false, true} {
 			for si, stored := range storeds {
@@ -125,7 +124,7 @@ func TestARecordingWithNoLearnedNoiseIsComparedUnderTheCallersOwnNoise(t *testin
 						spy.known = nil
 						gotOK, gotDrift := e.StrictRejectRecordedJSONBody(nil, NewJSONBody([]byte(recorded)), true, NewJSONBody([]byte(live)), user)
 						name := func() string {
-							return fmt.Sprintf("proven=%q strict=%v bodies=%v stored#%d user#%d live#%d", proven, strict, viaBodies, si, ui, li)
+							return fmt.Sprintf("proven=%q strict=%v bodies=%v stored#%d user#%d live#%d", "1", strict, viaBodies, si, ui, li)
 						}
 						if gotOK != wantOK || !reflect.DeepEqual(gotDrift, wantDrift) {
 							t.Errorf("%s: got (%v, %v), before (%v, %v)", name(), gotOK, gotDrift, wantOK, wantDrift)

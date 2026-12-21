@@ -22,7 +22,7 @@ type CaptureLossReader interface {
 	GetCaptureLosses(ctx context.Context) (models.CaptureLosses, error)
 }
 
-// captureWatch is, under the proven switch, keploy record's account of what
+// captureWatch is, keploy record's account of what
 // the agent could not capture (design v14 §3.2, rule 12): processes the
 // kernel refused a place in the agent's PID maps, client-side TLS handshakes
 // with keploy's proxy that failed other than by the client hanging up, TLS
@@ -536,7 +536,7 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 }
 
 // RecordedLosses is what keploy record's capture watch found while one test
-// set was recorded, under the proven switch, for a pass that judges each
+// set was recorded, for a pass that judges each
 // recorded test case itself (JudgeLossesLater): enterprise's auto-replay,
 // which keeps only the test cases that replay. A loss in record is then
 // evidence, not a verdict: a test case whose recording lost a call does not
@@ -684,7 +684,7 @@ var lossJudge atomic.Pointer[func(RecordedLosses)]
 func LossesJudgedLater() bool { return lossJudge.Load() != nil }
 
 // JudgeLossesLater says that a later pass judges each test case keploy record
-// records (enterprise's auto-replay, under the proven switch): from here on
+// records (enterprise's auto-replay, ): from here on
 // the capture watch fails no recording, and hands what it found in each test
 // set, as it ends, to judge (RecordedLosses), which decides. Such a pass that
 // judges none of a set's test cases (it did not run, or replayed none) is to

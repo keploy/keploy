@@ -16,9 +16,8 @@ import (
 // no owner is written (the switch-off golden pins those bytes), and the
 // drift is written as given, as the move's reason is.
 func TestMoveToWorkerTiesAMoveToItsOwner(t *testing.T) {
-	on := true
 	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
-		name := format.FileExtension() + map[bool]string{true: "/switch on", false: "/switch off"}[on]
+		name := format.FileExtension() + map[bool]string{true: "/switch on", false: "/switch off"}[true]
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", format)
@@ -40,9 +39,7 @@ func TestMoveToWorkerTiesAMoveToItsOwner(t *testing.T) {
 				byName[e.Name] = e
 			}
 			wantOwner := ""
-			if on {
-				wantOwner = "post-url-1"
-			}
+			wantOwner = "post-url-1"
 			if e := byName["mock-6"]; e.Owner != wantOwner || !e.Drift {
 				t.Errorf("mock-6 moved with owner %q, drift %v; want %q, true", e.Owner, e.Drift, wantOwner)
 			}

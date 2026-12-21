@@ -23,7 +23,7 @@ import (
 // authority (request Host header preferred, URL host next); port from dstCfg;
 // method gates the built-ins (they are POST-only).
 //
-// Under the proven switch every fingerprinted built-in path row needs its
+// every fingerprinted built-in path row needs its
 // protocol's fingerprint (models.ResolveProven, design v14 §4, U19). With the
 // switch off, rows marked alwaysRequire (such as elastic-apm-v2-events) still
 // require their fingerprint via models.ResolvePassThroughWithHeader.

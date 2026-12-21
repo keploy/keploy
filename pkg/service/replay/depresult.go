@@ -180,7 +180,7 @@ func eligibleExpectedEntries(
 // a kind left out of one side only makes every test that maps one of its
 // mocks look like it lost a dependency.
 //
-// Under the proven switch the expected side keeps every data-plane mock,
+// the expected side keeps every data-plane mock,
 // session-tier ones included (excludedFromTestMockAssertion), so the consumed
 // side must keep them too, or an untagged HTTP mock the test did consume would
 // read as unconsumed. Only the excluded kinds and the recorder-tagged
@@ -790,7 +790,7 @@ func attachDepResults(
 	// run, which omitempty then keeps off the wire entirely.
 	tcResult.Result.DepsChecked = dep.Checked
 	tcResult.Result.DepsConsumed = dep.Consumed
-	// Under the proven switch each unconsumed test mock fails the test, and
+	// each unconsumed test mock fails the test, and
 	// its name is the evidence (unconsumed_mock).
 	tcResult.FailureInfo.UnconsumedMocks = dep.Missing
 

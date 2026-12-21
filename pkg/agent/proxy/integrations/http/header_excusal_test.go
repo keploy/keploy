@@ -140,13 +140,9 @@ func TestHTTP_WinningMockHeaderExcusalTrail_BothModes(t *testing.T) {
 		{Key: "ROUTING_CELL", Recorded: "cell-prod", Replayed: "cell-replay", Kind: models.EnvRewriteKindEnv},
 	}
 
-	proven := true
 	mode := "proven_off"
-	if proven {
-		mode = "proven_on"
-	}
+	mode = "proven_on"
 	t.Run(mode, func(t *testing.T) {
-		setProven(t, proven)
 
 		t.Run("winning_mock_emits_single_audit_without_values", func(t *testing.T) {
 			h := newHTTP()
@@ -204,17 +200,9 @@ func TestHTTP_WinningMockHeaderExcusalTrail_BothModes(t *testing.T) {
 					}
 				}
 			}
-			if proven {
-				wantDiffers := []string{"header.x-app-hint", "header.x-meta-flag", "header.x-pod-name", "header.x-routing-cell"}
-				if !slices.Equal(r.Differs, wantDiffers) {
-					t.Fatalf("proven Differs = %v, want %v", r.Differs, wantDiffers)
-				}
-			} else {
-				// Non-proven checks missing recorded headers only (inRec && !inLive).
-				wantDiffers := []string{"header.x-app-hint", "header.x-meta-flag"}
-				if !slices.Equal(r.Differs, wantDiffers) {
-					t.Fatalf("non-proven Differs = %v, want %v", r.Differs, wantDiffers)
-				}
+			wantDiffers := []string{"header.x-app-hint", "header.x-meta-flag", "header.x-pod-name", "header.x-routing-cell"}
+			if !slices.Equal(r.Differs, wantDiffers) {
+				t.Fatalf("proven Differs = %v, want %v", r.Differs, wantDiffers)
 			}
 		})
 
@@ -280,7 +268,6 @@ func TestHTTP_WinningMockHeaderExcusalTrail_BothModes(t *testing.T) {
 //   - Guarded regex noise patterns (headerPats) are NEVER bypassed by
 //     absentOK or MatchOutgoingHeader for !inLive, !inRec, or value diffs.
 func TestStrictHeaderDiffs_ReplayOnlyAndGuardedPatterns(t *testing.T) {
-	setProven(t, true)
 	t.Cleanup(func() { envrewrite.Register(nil, nil) })
 
 	rewrites := []models.EnvRewrite{
@@ -354,13 +341,9 @@ func TestStrictHeaderDiffs_ReplayOnlyAndGuardedPatterns(t *testing.T) {
 // explicit keploy.yml headerPats regex guard is NEVER overridden by absentOK
 // (agent_headers) when the live header is absent, in both KEPLOY_PROVEN modes.
 func TestStrictHeaderDiffs_GuardedPatternBlocksAbsentOKInBothModes(t *testing.T) {
-	proven := true
 	mode := "proven_off"
-	if proven {
-		mode = "proven_on"
-	}
+	mode = "proven_on"
 	t.Run(mode, func(t *testing.T) {
-		setProven(t, proven)
 		h := newHTTP()
 		nGuard := h.newStrictNoise(map[string][]string{
 			"X-Agent-Prop": {"^prop-val-1$"},

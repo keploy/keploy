@@ -26,7 +26,7 @@ type BackgroundRecording struct {
 	// can declare a call of (StartupDeclarable), and covered by no declared
 	// rule (no keploy.yaml sessionCalls entry names it exactly,
 	// Mock.DeclaredSessionCall, and no startup: true rule placed it, which
-	// moves it to worker:). Under the proven switch a call made inside an
+	// moves it to worker:). a call made inside an
 	// open test's window that is the same request as it is that test's own
 	// call: the test is not served it, and its miss counts against the test
 	// and says how to declare it (RepeatNote.OutsideTests), as before keploy

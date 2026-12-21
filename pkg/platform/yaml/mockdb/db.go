@@ -670,7 +670,7 @@ func (ys *MockYaml) PersistLearned(ctx context.Context, testSetID string, mockSt
 }
 
 // mergedOnto merges st onto mock (mergeLearned) and returns what it added
-// and whether it changed the mock. Under the proven switch a merge can change
+// and whether it changed the mock. a merge can change
 // a mock and add nothing: an answer place on a variable the mock has, an echo
 // or a clock read that no longer holds, noise at a variable's place dropped;
 // the merge changes only the mock's variables and its request noise, which
@@ -2214,7 +2214,8 @@ func (r *mockRouter) sessionPools(ctx context.Context, logger *zap.Logger, after
 //
 //   - Filtered (poolPerTest): the per-test mocks, in file order. From a gob
 //     file, PostgresV2 mocks too, through the lax window filter, which the
-//     proven switch skips (a test owns what its mapping lists).
+//
+// exact serving skips (a test owns what its mapping lists).
 //   - Unfiltered (poolSession): the session and connection mocks, through the
 //     lax FilterConfigMocks.
 //   - AllSession (poolAllSession): Unfiltered without the mapping prune.
@@ -2324,7 +2325,7 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 		warnConnFailuresNotReplayed(logger, testSetID, connFailures)
 		warnUnmetRequirements(logger, testSetID, gobPath, deps.Unmet())
 		if want&poolPerTest != 0 {
-			// Under the proven switch a test owns the mocks its mapping
+			// a test owns the mocks its mapping
 			// lists, whatever their recorded times say, so the per-test
 			// pool is read whole, as a yaml or json file's is, for the
 			// agent to serve by mapping. The window filter left out a mock

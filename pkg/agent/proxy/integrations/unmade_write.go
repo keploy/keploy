@@ -11,7 +11,7 @@ import (
 )
 
 // A READ BEFORE A WRITE THE REPLAY HAS NOT MADE (under exact serving: the
-// proven switch).
+// exact serving).
 //
 // An application that keeps a copy of what it read for a span of time (a
 // cache with a time to live) reads its dependency again only when the copy

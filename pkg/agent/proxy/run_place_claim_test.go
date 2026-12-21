@@ -55,11 +55,6 @@ func TestRunPlace_OpenTestRecordingsKeepWhatACallTook(t *testing.T) {
 		return out
 	}
 	bothSwitches(t, func(t *testing.T, proven bool) {
-		sw := ""
-		if proven {
-			sw = "1"
-		}
-		_ = sw
 		a := placedMock("mock-a", "/a", placeAt(2), placeAt(3))
 		b := placedMock("mock-b", "/b", placeAt(22), placeAt(23))
 		mm := NewMockManager(nil, nil, zap.NewNop())
@@ -130,11 +125,6 @@ func TestRunPlace_AStagingOfNoTestLeavesNoOpenTestRecordings(t *testing.T) {
 		return out
 	}
 	bothSwitches(t, func(t *testing.T, proven bool) {
-		sw := ""
-		if proven {
-			sw = "1"
-		}
-		_ = sw
 		a := placedMock("mock-a", "/a", placeAt(2), placeAt(3))
 		b := placedMock("mock-b", "/b", placeAt(22), placeAt(23))
 		mm := NewMockManager(nil, nil, zap.NewNop())

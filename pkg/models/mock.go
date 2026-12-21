@@ -280,7 +280,7 @@ type Mock struct {
 	// for parallel runners). Runtime-only: never serialized (yaml/json/bson "-")
 	// — it is an in-process hint, not part of the recorded mock. 0 if unknown.
 	SourcePID uint32 `json:"-" yaml:"-" bson:"-"`
-	// EndedInstance is, under the proven switch, the keploy instance the
+	// EndedInstance is, the keploy instance the
 	// call's connection was stamped with when that test worker had ended by
 	// the time the call was captured (Instance is then 0): a value is given
 	// to one claim only, so the call is from a process in no live worker,
@@ -290,7 +290,7 @@ type Mock struct {
 	EndedInstance uint32 `json:"-" yaml:"-" bson:"-"`
 	Start         string `json:"start,omitempty" yaml:"start,omitempty" bson:"start,omitempty"`
 	StartRef      string `json:"-" yaml:"-" bson:"-"`
-	// Origin is, under the proven switch, where the call came from: the clock
+	// Origin is, where the call came from: the clock
 	// its ReqTimestampMock is on, and the process that made it. Only a record
 	// under the switch sets it; a file's is read and
 	// carried whatever the switch (models.Origin). A recording's file holds it
@@ -298,7 +298,7 @@ type Mock struct {
 	// yaml "-" here. Set it whole, never edit one in place: ShallowCopy shares
 	// it, as it shares Spec's pointers.
 	Origin *Origin `json:"origin,omitempty" yaml:"-" bson:"origin,omitempty"`
-	// Instance is, under the proven switch, the keploy instance (a test
+	// Instance is, the keploy instance (a test
 	// worker's) the process that made the call was in when it connected,
 	// as the kernel stamped its connection: record charges the call to
 	// that worker's test only (ScopeWindow.Instance). 0 for none. Like
@@ -1412,7 +1412,7 @@ type MockState struct {
 	CarryOver bool `json:"carryOver,omitempty"`
 	// DataPlane says the mock is a test mock (not Mock.IsProtocolPhase)
 	// though its Type says otherwise: a Generic exchange its recorder stated
-	// per-test keeps the type "config". Under the proven switch its
+	// per-test keeps the type "config". its
 	// consumption counts toward its test's. An agent that predates it reports
 	// none, and a newer replay then finds such a test mock unconsumed: the
 	// agent and the CLI are one keploy.
@@ -1424,13 +1424,13 @@ type MockState struct {
 	// mismatch in streaming/obsolete checks.
 	ReadThrough bool `json:"readThrough,omitempty"`
 	// Variables carries the mock's variables (MockSpec.Variables) back from
-	// the agent under the proven switch, as ReqBodyNoise carries its learned
+	// the agent as ReqBodyNoise carries its learned
 	// noise: those the learn step of record's full round learned on it are
 	// written onto the recording.
 	Variables MockVariables `json:"variables,omitempty"`
 	// Clocks carries the places of the mock's call the learn step learned as
 	// reads of the application's clock (MockSpec.Clocks) back from the agent
-	// under the proven switch, as Variables does: record's full round writes
+	// as Variables does: record's full round writes
 	// them onto the recording, where a replay compares them through
 	// ClockOffset.Holds. An agent that predates it learns such a place as
 	// noise, as it did.
@@ -1573,7 +1573,7 @@ func (m *Mock) DeepCopy() *Mock {
 	c.onDisk = m.onDisk
 	c.storedSize = m.storedSize
 
-	// Where the call came from (proven switch): the copy's own, so a copy
+	// Where the call came from (exact serving): the copy's own, so a copy
 	// written later (the async gob writer's) holds what the mock held.
 	c.Origin = m.Origin.clone()
 	// And the repeated read it is one of (TestModeInfo.RepeatRead), its

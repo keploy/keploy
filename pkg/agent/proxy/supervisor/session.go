@@ -2167,7 +2167,7 @@ type emitOrder struct {
 // minimal mocks, shouldn't trigger the clamp).
 //
 // Raising the request stamp can push it PAST the response stamp on a mock
-// that arrived perfectly well-ordered, and a replay without the proven switch
+// that arrived perfectly well-ordered, and a replay in older recordings
 // leaves out a mock answered before it was asked
 // (pkg.LeaveOutAnsweredBeforeAsked). Measured: a pair (req 17.820597769, res
 // 17.607310086) leaves EmitMock inverted by 79.4ms. Whether it does is known
@@ -2219,7 +2219,7 @@ func (s *Session) enforceReqMonotonic(m *models.Mock) (raisedFrom time.Time) {
 // raised its request stamp (enforceReqMonotonic, which gave raisedFrom, the
 // stamp its parser gave it) and left it answered before it was asked: its
 // parser stamped it well-ordered, and it is not any more. A replay without the
-// proven switch leaves such a mock out (pkg.LeaveOutAnsweredBeforeAsked),
+// exact serving leaves such a mock out (pkg.LeaveOutAnsweredBeforeAsked),
 // unless its kind is placed by its window alone (models.WindowBound), which
 // that rule never asks of. One its parser stamped answered before asked is
 // warnAnsweredBeforeAsked's, said as it is recorded; one a hook carried back
@@ -2296,7 +2296,7 @@ var answeredBeforeAskedWarns = NewWarnLimiters(answeredBeforeAskedWarnEvery)
 // correct parser never does: its request is read before its answer is
 // written. The stamps are the parser's (an inversion enforceReqMonotonic, which
 // runs after, makes itself is countClampedOut's). What it costs depends on the replay:
-// one without the proven switch leaves a per-test mock like this out
+// one in older recordings leaves a per-test mock like this out
 // (pkg.LeaveOutAnsweredBeforeAsked), so a call it recorded is answered by
 // another mock or by none, and said only there it is found as a miss, a
 // recording later, far from the parser that stamped it.

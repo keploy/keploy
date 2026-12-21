@@ -14,7 +14,7 @@ import (
 )
 
 // The calls a test set's application made before its first test that no mock
-// answered (F2, under the proven switch). A call made while no test is open is
+// answered (F2, ). A call made while no test is open is
 // a pool call (design v14 §5). Before the set's first test the application is
 // starting, and none of its calls is a test's: the agent dropped the misses
 // made then with a warning, so a set whose application made, as it started, a
@@ -54,7 +54,7 @@ type setCalls struct {
 	calls []models.UnmatchedCall
 	// after are the calls the set's end read returned, made after its last
 	// test, that no mock answered, kept for its report (outside), with the
-	// proven switch on or off.
+	// exact serving or off.
 	after []models.UnmatchedCall
 	// last is the test whose end was read last in the set (takeOf; "" after
 	// the set's end read): the test a call made between two tests was made
@@ -95,7 +95,7 @@ func (s *setCalls) keepAfter(calls []models.UnmatchedCall) {
 
 // outside is the set's calls that no mock answered and that fail nothing
 // (TestReport.OutsideTestMisses), in the order they were read, those made
-// after its last test (keepAfter) last. With the proven switch off (proven
+// after its last test (keepAfter) last. in older recordings (proven
 // false) none fails the set, so each is one: those the set's first test's
 // read handed over (made as its application started,
 // models.UnmatchedCall.BeforeSet), and those its end read returned. With it
@@ -177,7 +177,7 @@ func (s *setCalls) failing() []models.UnmatchedCall {
 }
 
 // answers is the set's calls that were answered (models.UnmatchedCall.Answer,
-// proven switch), in the order they were read: the set's answers, which fail
+// exact serving), in the order they were read: the set's answers, which fail
 // nothing (TestReport.SetAnswers).
 func (s *setCalls) answers() []models.UnmatchedCall {
 	s.mu.Lock()

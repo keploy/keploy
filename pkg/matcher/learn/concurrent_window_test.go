@@ -645,8 +645,7 @@ func TestAServerTestsReadPastAnotherGoroutinesServeIsLearnedWhateverPartAPayload
 		{"another stamp of the minute", other(stamp(recRun.read.Add(-2*time.Second)), recRun.read.Add(40*time.Millisecond), true)},
 		{"the stamp whole, recorded after the call, not served before it", other(stamp(recRun.read), recRun.call.Add(5*time.Millisecond), false)},
 	} {
-		proven := true
-		t.Run(c.what+", proven "+strconv.FormatBool(proven), func(t *testing.T) {
+		t.Run(c.what, func(t *testing.T) {
 			raw := append(append([]Raw{}, lookUp...), c.x)
 			if ln := learn(recRun.read, serverStampWindow(early, fRun), raw); !foundAsAPart(ln) || ln.From.Mock != "mock-1" {
 				t.Fatalf("%s from %q held %q Read=%+v (%s); want the look-up's part to stay the value's place", ln.Kind, ln.From.Mock, ln.From.Held, ln.Read, ln.Why)
@@ -734,8 +733,7 @@ func TestAServerTestsStampWordOfATextPastAnotherGoroutinesServeIsNoiseOfThatWord
 		{30 * time.Millisecond, 0},
 		{30 * time.Millisecond, 311_100 * time.Nanosecond},
 	}
-	proven := true
-	t.Run("encoded, proven "+strconv.FormatBool(proven), func(t *testing.T) {
+	t.Run("encoded", func(t *testing.T) {
 		for _, d := range layouts {
 			rec, f := recRun.read.Add(d.rec), fRun.read.Add(d.f)
 			// The stamp the text carries, sent whole by the application
@@ -861,7 +859,6 @@ func TestAServerTestsStampWordOfATextPastAnotherGoroutinesServeIsNoiseOfThatWord
 	}
 	early := recRun
 	early.began = recRun.read.Add(50 * time.Millisecond) // after the read, before the other goroutine's serve
-	proven = true
 	for _, served := range []bool{true, false} {
 		for _, withLookUp := range []bool{false, true} {
 			raw := sent(served)
@@ -1285,8 +1282,7 @@ func TestAnEncodedTextGetsThePlainTextsAnswerWhateverUnreadPayloadWasServedBefor
 		{30 * time.Millisecond, 0},
 		{30 * time.Millisecond, 311_100 * time.Nanosecond},
 	}
-	proven := true
-	t.Run("proven "+strconv.FormatBool(proven), func(t *testing.T) {
+	t.Run("proven "+strconv.FormatBool(true), func(t *testing.T) {
 		for _, sh := range shapes {
 			for _, d := range layouts {
 				rec, f := recRun.read.Add(d.rec), fRun.read.Add(d.f)

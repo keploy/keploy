@@ -30,7 +30,6 @@ func dropLines(logs *observer.ObservedLogs) []observer.LoggedEntry {
 // is judged as without the mark (such a call fails nothing). A set whose
 // recording dropped none says nothing of a drop.
 func TestRunTestSet_ACallOutsideEveryTestInASetWhoseRecordingDroppedMocksIsNamedBesideTheDrop(t *testing.T) {
-	proven := true
 	for _, tc := range []struct {
 		name    string
 		reads   func() ([]models.UnmatchedCall, error)
@@ -45,8 +44,7 @@ func TestRunTestSet_ACallOutsideEveryTestInASetWhoseRecordingDroppedMocksIsNamed
 		{"a lookup after the last test, a zero summary", misses(), func() ([]models.UnmatchedCall, error) { return []models.UnmatchedCall{stopLookup}, nil },
 			"DNS A {}.{}.{}. @after_last_test;", &models.MockDropSummary{}},
 	} {
-		t.Run(fmt.Sprintf("proven=%v/%s", proven, tc.name), func(t *testing.T) {
-			provenOn(t, proven)
+		t.Run(fmt.Sprintf("%s", tc.name), func(t *testing.T) {
 			h := newPartialRunHarness(t, 2, 0)
 			withSetDir(t, h)
 			logs := observeWarnings(h)
@@ -86,47 +84,34 @@ func TestRunTestSet_ACallOutsideEveryTestInASetWhoseRecordingDroppedMocksIsNamed
 // in the one WARN beside the drop. Under the switch the test's miss leaves
 // the set not judged, its reason naming the drop: nothing names it again.
 func TestRunTestSet_ATestsMissAndAStartupLookupNameTheDropOnce(t *testing.T) {
-	proven := true
-	t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-		provenOn(t, proven)
-		reads := func() ([]models.UnmatchedCall, error) {
-			lookup, _ := startupLookupMiss()
-			own, _ := ownMiss()
-			return append(lookup, own...), nil
-		}
-		base := newPartialRunHarness(t, 2, 0)
-		withSetDir(t, base)
-		base.instr.mockErrorsFor = misses(reads)
-		want := base.run(t)
+	reads := func() ([]models.UnmatchedCall, error) {
+		lookup, _ := startupLookupMiss()
+		own, _ := ownMiss()
+		return append(lookup, own...), nil
+	}
+	base := newPartialRunHarness(t, 2, 0)
+	withSetDir(t, base)
+	base.instr.mockErrorsFor = misses(reads)
+	want := base.run(t)
 
-		h := newPartialRunHarness(t, 2, 0)
-		withSetDir(t, h)
-		logs := observeWarnings(h)
-		h.replayer.testSetConf = droppedRecordingConf{d: loginDropped()}
-		h.instr.mockErrorsFor = misses(reads)
+	h := newPartialRunHarness(t, 2, 0)
+	withSetDir(t, h)
+	logs := observeWarnings(h)
+	h.replayer.testSetConf = droppedRecordingConf{d: loginDropped()}
+	h.instr.mockErrorsFor = misses(reads)
 
-		status := h.run(t)
+	status := h.run(t)
 
-		got := dropLines(logs)
-		if len(got) != 1 {
-			t.Fatalf("%d lines name the drop, want one: %+v", len(got), got)
-		}
-		if !proven {
-			if status != want || h.replayer.notJudged("test-set-0") {
-				t.Fatalf("status %s, not judged %v; want %s as without the mark, judged", status, h.replayer.notJudged("test-set-0"), want)
-			}
-			if e := got[0]; e.Level != zapcore.WarnLevel || !strings.Contains(e.Message, "a call of 1 test(s) (test-1) and 1 call(s) no test owns found no mock") {
-				t.Fatalf("the drop's line %s %q; want a WARN naming the test and the call no test owns", e.Level, e.Message)
-			}
-			return
-		}
-		if status != models.TestSetStatusInternalErr || !h.replayer.notJudged("test-set-0") {
-			t.Fatalf("status %s, not judged %v; a test's miss in a set whose recording dropped mocks leaves it not judged", status, h.replayer.notJudged("test-set-0"))
-		}
-		if e := got[0]; e.Level == zapcore.WarnLevel || !strings.Contains(e.Message, "test-set is not judged") {
-			t.Fatalf("the drop's line %s %q; want only the not-judged line", e.Level, e.Message)
-		}
-	})
+	got := dropLines(logs)
+	if len(got) != 1 {
+		t.Fatalf("%d lines name the drop, want one: %+v", len(got), got)
+	}
+	if status != models.TestSetStatusInternalErr || !h.replayer.notJudged("test-set-0") {
+		t.Fatalf("status %s, not judged %v; a test's miss in a set whose recording dropped mocks leaves it not judged", status, h.replayer.notJudged("test-set-0"))
+	}
+	if e := got[0]; e.Level == zapcore.WarnLevel || !strings.Contains(e.Message, "test-set is not judged") {
+		t.Fatalf("the drop's line %s %q; want only the not-judged line", e.Level, e.Message)
+	}
 }
 
 // droppedWithPostScript is a set whose recording's agent dropped mocks and
@@ -183,7 +168,6 @@ func TestRunTestSet_ALookupTheAppMakesAsItStopsIsNamedBesideTheDropWithTheSwitch
 // its reason naming the drop; a start-up lookup beside it, which fails
 // nothing, does not name the drop again.
 func TestRunTestSet_ACountedCallAndAStartupLookupNameTheDropOnceUnderTheSwitch(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	withSetDir(t, h)
 	logs := observeWarnings(h)

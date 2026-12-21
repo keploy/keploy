@@ -165,29 +165,25 @@ func TestAHeldRequestOverTheReadOnLimitIsAnsweredWhole(t *testing.T) {
 					t.Skipf("the socket held only %d of %d bytes (SO_RCVBUF %d)", got, size, rb)
 				}
 				req := varied(size, true)
-				eachSwitch(t, func(t *testing.T) {
-					app, proxySide := tcpPair(t)
-					_ = proxySide.(*net.TCPConn).SetReadBuffer(4 << 20)
-					assertHeldLargeRequestAnsweredWhole(t, app, proxySide, req)
-				})
+				app, proxySide := tcpPair(t)
+				_ = proxySide.(*net.TCPConn).SetReadBuffer(4 << 20)
+				assertHeldLargeRequestAnsweredWhole(t, app, proxySide, req)
 			})
 		}
 	})
 
 	t.Run("on a warm autotuned socket", func(t *testing.T) {
-		eachSwitch(t, func(t *testing.T) {
-			// Exercise a held request strictly larger than readOnLimit using an
-			// explicit SO_RCVBUF below default Linux rmem_max (212992, doubled by
-			// the kernel to ~400 KiB), so this subtest never skips or depends on
-			// kernel TCP autotuning.
-			saved := readOnLimit
-			readOnLimit = 64 << 10
-			t.Cleanup(func() { readOnLimit = saved })
-			app, proxySide := tcpPair(t)
-			_ = proxySide.(*net.TCPConn).SetReadBuffer(200 << 10)
-			req := varied(1000+128<<10, true)
-			assertHeldLargeRequestAnsweredWhole(t, app, proxySide, req)
-		})
+		// Exercise a held request strictly larger than readOnLimit using an
+		// explicit SO_RCVBUF below default Linux rmem_max (212992, doubled by
+		// the kernel to ~400 KiB), so this subtest never skips or depends on
+		// kernel TCP autotuning.
+		saved := readOnLimit
+		readOnLimit = 64 << 10
+		t.Cleanup(func() { readOnLimit = saved })
+		app, proxySide := tcpPair(t)
+		_ = proxySide.(*net.TCPConn).SetReadBuffer(200 << 10)
+		req := varied(1000+128<<10, true)
+		assertHeldLargeRequestAnsweredWhole(t, app, proxySide, req)
 	})
 }
 
@@ -226,44 +222,42 @@ func (c *slowPastLook) Read(p []byte) (int, error) {
 // a later look's. Sized under default Linux rmem_max with explicit SO_RCVBUF so
 // it runs deterministically on every box with zero skips.
 func TestAPausedRequestReadOnOverManyWindowsIsReadWhole(t *testing.T) {
-	eachSwitch(t, func(t *testing.T) {
-		saved := readOnLimit
-		readOnLimit = 64 << 10
-		t.Cleanup(func() { readOnLimit = saved })
-		const want = 160 << 10
-		app, proxySide := tcpPair(t)
-		_ = proxySide.(*net.TCPConn).SetReadBuffer(200 << 10)
-		req := varied(1000+want, true)
-		recorded := recordedAs("mock-big", req)
-		recorded.TestModeInfo.IsFiltered = true
-		recorded.Spec.GenericResponses = []models.Payload{{Message: []models.OutputBinary{{Type: models.String, Data: "BIGOK"}}}}
-		store := eofStore{mocks: []*models.Mock{
-			recordedExchange("mock-ping", "PING", "PONG"),
-			recorded,
-		}}
-		conn := &slowPastLook{heldPast: &heldPast{Conn: proxySide, cut: 1000, rest: want}}
-		core, logs := observer.New(zapcore.WarnLevel)
-		done := make(chan error, 1)
-		go func() {
-			done <- decodeGeneric(context.Background(), zap.New(core), []byte("PING"), conn, nil, store, models.OutgoingOptions{})
-		}()
-		readAnswerBeforeEnd(t, app, done, logs, proxySide, "PONG")
-		wrote := make(chan error, 1)
-		go func() {
-			_, err := app.Write(req)
-			wrote <- err
-		}()
-		readAnswerBeforeEnd(t, app, done, logs, proxySide, "BIGOK")
-		if err := <-wrote; err != nil {
-			t.Fatal(err)
-		}
-		conn.cmu.Lock()
-		past := conn.pastLook
-		conn.cmu.Unlock()
-		if never := logs.FilterMessageSnippet("never paused").Len(); past != want || never != 0 {
-			t.Fatalf("read %d bytes past the look of %d, %d never-paused Warns", past, want, never)
-		}
-		_ = app.Close()
-		awaitEnd(t, done, "a connection the application closed")
-	})
+	saved := readOnLimit
+	readOnLimit = 64 << 10
+	t.Cleanup(func() { readOnLimit = saved })
+	const want = 160 << 10
+	app, proxySide := tcpPair(t)
+	_ = proxySide.(*net.TCPConn).SetReadBuffer(200 << 10)
+	req := varied(1000+want, true)
+	recorded := recordedAs("mock-big", req)
+	recorded.TestModeInfo.IsFiltered = true
+	recorded.Spec.GenericResponses = []models.Payload{{Message: []models.OutputBinary{{Type: models.String, Data: "BIGOK"}}}}
+	store := eofStore{mocks: []*models.Mock{
+		recordedExchange("mock-ping", "PING", "PONG"),
+		recorded,
+	}}
+	conn := &slowPastLook{heldPast: &heldPast{Conn: proxySide, cut: 1000, rest: want}}
+	core, logs := observer.New(zapcore.WarnLevel)
+	done := make(chan error, 1)
+	go func() {
+		done <- decodeGeneric(context.Background(), zap.New(core), []byte("PING"), conn, nil, store, models.OutgoingOptions{})
+	}()
+	readAnswerBeforeEnd(t, app, done, logs, proxySide, "PONG")
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := app.Write(req)
+		wrote <- err
+	}()
+	readAnswerBeforeEnd(t, app, done, logs, proxySide, "BIGOK")
+	if err := <-wrote; err != nil {
+		t.Fatal(err)
+	}
+	conn.cmu.Lock()
+	past := conn.pastLook
+	conn.cmu.Unlock()
+	if never := logs.FilterMessageSnippet("never paused").Len(); past != want || never != 0 {
+		t.Fatalf("read %d bytes past the look of %d, %d never-paused Warns", past, want, never)
+	}
+	_ = app.Close()
+	awaitEnd(t, done, "a connection the application closed")
 }

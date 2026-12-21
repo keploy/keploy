@@ -577,7 +577,7 @@ func (a *Agent) HandleScopeGate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("invalid scope-gate request: %v", err), http.StatusBadRequest)
 		return
 	}
-	// Under the proven switch the skip map and its needs are the gate, and
+	// the skip map and its needs are the gate, and
 	// every push replaces them: one without a map skips nothing. The answer acknowledges
 	// it with the wire's version, so a CLI never takes an agent that ignored
 	// the list for one that applies it. A run list is not part of it.

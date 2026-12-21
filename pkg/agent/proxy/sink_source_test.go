@@ -57,7 +57,6 @@ func TestTheSinkNamesTheProcessOfEachCallUnderTheSwitchOnly(t *testing.T) {
 	}
 	self := uint32(os.Getpid())
 	want := selfSource(t)
-	on := true
 	p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 8)}
 	p.BeginTestErrorCapture()
 	ctx := models.WithMockMismatchReporter(context.Background(), func(err error) { p.sendMockNotFoundErrorFrom(context.Background(), err, self, 0, nil) })
@@ -68,7 +67,7 @@ func TestTheSinkNamesTheProcessOfEachCallUnderTheSwitchOnly(t *testing.T) {
 	if !models.ReportMockMismatch(ctx, models.NewMockMismatchError(models.ErrNoMockMatched, &models.MockMismatchReport{Protocol: "HTTP", ActualSummary: "GET /x", Source: named})) {
 		t.Fatal("the named miss was not reported")
 	}
-	if on && !models.ReportAnswer(ctx, &models.MockMismatchReport{Protocol: "MongoDB", ActualSummary: "insert on events", Answer: models.AnswerByKind, WriteKind: "Mongo insert keploy.events"}) {
+	if true && !models.ReportAnswer(ctx, &models.MockMismatchReport{Protocol: "MongoDB", ActualSummary: "insert on events", Answer: models.AnswerByKind, WriteKind: "Mongo insert keploy.events"}) {
 		t.Fatal("the answer was not reported")
 	}
 	got, err := p.GetMockErrors(context.Background())
@@ -76,17 +75,15 @@ func TestTheSinkNamesTheProcessOfEachCallUnderTheSwitchOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 2
-	if on {
-		calls = 3
-	}
+	calls = 3
 	if len(got) != calls {
-		t.Fatalf("switch=%v: %d calls %+v; want %d", on, len(got), got, calls)
+		t.Fatalf("switch=%v: %d calls %+v; want %d", true, len(got), got, calls)
 	}
 	for _, c := range got {
 		switch {
 		case c.ActualSummary == "GET /x":
 			if c.Source == nil || *c.Source != *named {
-				t.Errorf("switch=%v: the parser's name became %+v", on, c.Source)
+				t.Errorf("switch=%v: the parser's name became %+v", true, c.Source)
 			}
 		case !on:
 			if c.Source != nil {

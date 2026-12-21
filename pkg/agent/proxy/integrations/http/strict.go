@@ -22,7 +22,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// Strict HTTP matching under the proven switch (design v14 row S1; §9's
+// Strict HTTP matching (design v14 row S1; §9's
 // "every call keploy mocks is held"): a recorded request answers a live one
 // only when it went to the same place.
 //
@@ -210,7 +210,7 @@ func sameDestinationMocks(live destination, mocks []*models.Mock) []*models.Mock
 	return out
 }
 
-// strictServe answers the live request, under the proven switch, with the
+// strictServe answers the live request, with the
 // first recording in pool that is this very call (strictDiff), in the pool's
 // order: the test's own mocks first. A request recorded several times answers
 // with each of its recordings in turn (strictCursorPick). There is no lenient
@@ -901,7 +901,7 @@ func patternMisses(fields []strictField) []mismatch.PatternMiss {
 
 // payloadHashPaths are the report paths of the headers that carry a hash of
 // the request's body (models.PayloadHashHeaders), for the hint to offer no
-// keploy.yml noise for. Under the proven switch each is compared with the body
+// keploy.yml noise for. each is compared with the body
 // the client sent (samePayloadHash); declaring it noise would stop that
 // comparison for every recording. One keploy.yml serves both modes, so
 // neither offers it.

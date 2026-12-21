@@ -136,7 +136,7 @@ type bgCallTime struct {
 // (models.BackgroundRecording.From): the request time of the latest
 // data-plane recording sent before it, not itself, and not answered after
 // it was sent, the rule learn.PreviousCall reads a call's previous call by.
-// Under the proven switch each one startup names is a plain startup:
+// each one startup names is a plain startup:
 // recording (models.BackgroundRecording.Startup) when a user can declare a
 // call identical to it (models.StartupDeclarable: an HTTP or HTTP/2
 // recording that states its lifetime, and any of a kind a rule system

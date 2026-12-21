@@ -101,44 +101,41 @@ func serverFirstLoss(p *Proxy) models.CaptureLoss {
 // (CaptureLossServerFirst), which leaves its test not judged; the greeting
 // charges nothing. Without the switch nothing is counted.
 func TestAServerFirstProtocolIsRelayedFromItsGreeting(t *testing.T) {
-	proven := "1"
-	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-		served := make(chan string, 8)
-		addr, conns, _ := acceptingServer(t, smtpServer(served))
-		core, logs := observer.New(zap.WarnLevel)
-		p := recordingProxy(t, addr, zap.New(core))
-		for i := 0; i < 2; i++ {
-			callServerFirst(t, p, served, false)
-		}
-		if n := conns.Load(); n != 2 {
-			t.Fatalf("the destination got %d connections for 2 calls; want the probe's own, one each", n)
-		}
-		said := logs.FilterMessage("keploy cannot record " + addr + notRecorded).All()
-		if len(said) != 1 {
-			t.Fatalf("said %d times that keploy cannot record the destination, want once", len(said))
-		}
-		next := fmt.Sprint(said[0].ContextMap()["next_step"])
-		if want := map[string]string{"": "bypassRules", "1": "mock.real"}[proven]; !strings.Contains(next, want) {
-			t.Fatalf("next_step %q; want it to name %s, what reaches it by design with the switch %q", next, want, proven)
-		}
-		counted := serverFirstLoss(p)
-		if proven == "" {
-			if counted.Count != 0 {
-				t.Fatalf("without the switch a loss was counted: %+v", counted)
-			}
-		} else if counted.Count != 2 || counted.What != "to "+addr {
-			t.Fatalf("under the switch the loss is %+v; want the application's 2 sends counted, to %s, and not the greetings", counted, addr)
-		}
-
-		// A new recording session says it again.
-		if err := p.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{}); err != nil {
-			t.Fatal(err)
-		}
+	served := make(chan string, 8)
+	addr, conns, _ := acceptingServer(t, smtpServer(served))
+	core, logs := observer.New(zap.WarnLevel)
+	p := recordingProxy(t, addr, zap.New(core))
+	for i := 0; i < 2; i++ {
 		callServerFirst(t, p, served, false)
-		if n := len(logs.FilterMessage("keploy cannot record " + addr + notRecorded).All()); n != 2 {
-			t.Fatalf("said %d times over two sessions, want once in each", n)
+	}
+	if n := conns.Load(); n != 2 {
+		t.Fatalf("the destination got %d connections for 2 calls; want the probe's own, one each", n)
+	}
+	said := logs.FilterMessage("keploy cannot record " + addr + notRecorded).All()
+	if len(said) != 1 {
+		t.Fatalf("said %d times that keploy cannot record the destination, want once", len(said))
+	}
+	next := fmt.Sprint(said[0].ContextMap()["next_step"])
+	if want := map[string]string{"": "bypassRules", "1": "mock.real"}["1"]; !strings.Contains(next, want) {
+		t.Fatalf("next_step %q; want it to name %s, what reaches it by design with the switch %q", next, want, "1")
+	}
+	counted := serverFirstLoss(p)
+	if "1" == "" {
+		if counted.Count != 0 {
+			t.Fatalf("without the switch a loss was counted: %+v", counted)
 		}
-	})
+	} else if counted.Count != 2 || counted.What != "to "+addr {
+		t.Fatalf("under the switch the loss is %+v; want the application's 2 sends counted, to %s, and not the greetings", counted, addr)
+	}
+
+	// A new recording session says it again.
+	if err := p.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	callServerFirst(t, p, served, false)
+	if n := len(logs.FilterMessage("keploy cannot record " + addr + notRecorded).All()); n != 2 {
+		t.Fatalf("said %d times over two sessions, want once in each", n)
+	}
 }
 
 // callServerFirst is the application's call over the server-first protocol
@@ -461,46 +458,44 @@ func TestARefusalAtAcceptIsRelayedAndTeachesThePortNothing(t *testing.T) {
 	})
 	port := uint32(mustPort(t, addr))
 
-	t.Run("switch on", func(t *testing.T) {
-		core, logs := observer.New(zap.WarnLevel)
-		p := recordingProxy(t, addr, zap.New(core))
-		refuse <- true
-		app, src := acceptedConn(t)
-		done := make(chan error, 1)
-		go func() { done <- p.handleConnection(context.Background(), src) }()
-		_ = app.SetDeadline(time.Now().Add(10 * time.Second))
-		r := bufio.NewReader(app)
-		if got, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(got, "-ERR ") {
-			t.Fatalf("the application got %q, %v; want the refusal", got, err)
+	core, logs := observer.New(zap.WarnLevel)
+	p := recordingProxy(t, addr, zap.New(core))
+	refuse <- true
+	app, src := acceptedConn(t)
+	done := make(chan error, 1)
+	go func() { done <- p.handleConnection(context.Background(), src) }()
+	_ = app.SetDeadline(time.Now().Add(10 * time.Second))
+	r := bufio.NewReader(app)
+	if got, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(got, "-ERR ") {
+		t.Fatalf("the application got %q, %v; want the refusal", got, err)
+	}
+	if _, err := io.WriteString(app, "QUIT\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if rest, err := r.ReadString('\n'); err != io.EOF || rest != "" {
+		t.Fatalf("after the refusal the application got %q, %v; want the close", rest, err)
+	}
+	_ = app.Close()
+	_ = awaitEvent(t, done, "the handling ending")
+	if p.mysqlPorts.IsKnownNotMysql(port) {
+		t.Fatal("a refusal taught the port it is not MySQL")
+	}
+	if n := logs.FilterMessage("keploy passed through " + addr + "'s refusal at accept, not recorded").Len(); n != 1 {
+		t.Fatalf("said the refusal %d times, want once", n)
+	}
+	// What the application sent on it is a refusal's loss, not a
+	// server-first protocol's.
+	var refused models.CaptureLoss
+	for _, c := range p.CaptureLosses() {
+		if c.Kind == models.CaptureLossRefusedAtAccept {
+			refused = c
 		}
-		if _, err := io.WriteString(app, "QUIT\r\n"); err != nil {
-			t.Fatal(err)
-		}
-		if rest, err := r.ReadString('\n'); err != io.EOF || rest != "" {
-			t.Fatalf("after the refusal the application got %q, %v; want the close", rest, err)
-		}
-		_ = app.Close()
-		_ = awaitEvent(t, done, "the handling ending")
-		if p.mysqlPorts.IsKnownNotMysql(port) {
-			t.Fatal("a refusal taught the port it is not MySQL")
-		}
-		if n := logs.FilterMessage("keploy passed through " + addr + "'s refusal at accept, not recorded").Len(); n != 1 {
-			t.Fatalf("said the refusal %d times, want once", n)
-		}
-		// What the application sent on it is a refusal's loss, not a
-		// server-first protocol's.
-		var refused models.CaptureLoss
-		for _, c := range p.CaptureLosses() {
-			if c.Kind == models.CaptureLossRefusedAtAccept {
-				refused = c
-			}
-		}
-		if refused.Count != 1 || serverFirstLoss(p).Count != 0 {
-			t.Fatalf("losses %+v; want the one send counted as a refusal's", p.CaptureLosses())
-		}
-		refuse <- false
-		callServerFirst(t, p, nil, false)
-	})
+	}
+	if refused.Count != 1 || serverFirstLoss(p).Count != 0 {
+		t.Fatalf("losses %+v; want the one send counted as a refusal's", p.CaptureLosses())
+	}
+	refuse <- false
+	callServerFirst(t, p, nil, false)
 }
 
 // An h2c (or gRPC) destination writes its SETTINGS at accept, before its
@@ -577,63 +572,60 @@ func TestAnH2cServersSettingsAtAcceptIsDispatchedAsBefore(t *testing.T) {
 // of the same server-first destination does too), so the mark stays, and
 // each connection is decided by its own probe.
 func TestAMarkedDestinationThatIsAnotherServiceNowIsDispatchedAsOnMain(t *testing.T) {
-	proven := "1"
-	t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-		// On Linux the destination's port is held for the test's life
-		// (testnet.SharedPort), so the test can listen there again.
-		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(testnet.SharedPort(t)))
-		ln := testnet.ListenShared(t, "tcp4", addr)
-		served := make(chan string, 8)
-		serve := func(ln net.Listener, handle func(net.Conn)) <-chan struct{} {
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				for {
-					c, err := ln.Accept()
-					if err != nil {
-						return
-					}
-					go handle(c)
+	// On Linux the destination's port is held for the test's life
+	// (testnet.SharedPort), so the test can listen there again.
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(testnet.SharedPort(t)))
+	ln := testnet.ListenShared(t, "tcp4", addr)
+	served := make(chan string, 8)
+	serve := func(ln net.Listener, handle func(net.Conn)) <-chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
 				}
-			}()
-			return done
-		}
-		stopped := serve(ln, smtpServer(served))
-		core, logs := observer.New(zap.WarnLevel)
-		p := recordingProxy(t, addr, zap.New(core))
-		callServerFirst(t, p, served, false)
-		port := uint32(mustPort(t, addr))
-		if !p.serverFirstDests.has(addr) || !p.mysqlPorts.IsKnownNotMysql(port) {
-			t.Fatal("the SMTP destination was not marked, or its port not learned")
-		}
-		callServerFirst(t, p, served, false) // still greets: relayed, still marked
-		if !p.serverFirstDests.has(addr) {
-			t.Fatal("a destination that still greets lost its mark")
-		}
+				go handle(c)
+			}
+		}()
+		return done
+	}
+	stopped := serve(ln, smtpServer(served))
+	core, logs := observer.New(zap.WarnLevel)
+	p := recordingProxy(t, addr, zap.New(core))
+	callServerFirst(t, p, served, false)
+	port := uint32(mustPort(t, addr))
+	if !p.serverFirstDests.has(addr) || !p.mysqlPorts.IsKnownNotMysql(port) {
+		t.Fatal("the SMTP destination was not marked, or its port not learned")
+	}
+	callServerFirst(t, p, served, false) // still greets: relayed, still marked
+	if !p.serverFirstDests.has(addr) {
+		t.Fatal("a destination that still greets lost its mark")
+	}
 
-		// The address is a client-first service's now.
-		_ = ln.Close()
-		<-stopped
-		serve(testnet.ListenShared(t, "tcp4", addr), silentUntilAsked)
-		app, src := acceptedConn(t)
-		done := make(chan error, 1)
-		go func() { done <- p.handleConnection(context.Background(), src) }()
-		_ = app.SetDeadline(time.Now().Add(10 * time.Second))
-		if _, err := io.WriteString(app, "hello\n"); err != nil {
-			t.Fatal(err)
-		}
-		if got, err := bufio.NewReader(app).ReadString('\n'); err != nil || got != "ok hello\n" {
-			t.Fatalf("the client-first service's answer %q, %v", got, err)
-		}
-		_ = app.Close()
-		_ = awaitEvent(t, done, "the handling ending")
-		if n := logs.FilterMessage("keploy cannot record " + addr + notRecorded).Len(); n != 1 {
-			t.Fatalf("said %d times it cannot record %s; the client-first service must not be said so", n, addr)
-		}
-		if c := serverFirstLoss(p); proven != "" && c.Count != 2 {
-			t.Fatalf("server-first loss %+v; want the 2 SMTP sends only", c)
-		}
-	})
+	// The address is a client-first service's now.
+	_ = ln.Close()
+	<-stopped
+	serve(testnet.ListenShared(t, "tcp4", addr), silentUntilAsked)
+	app, src := acceptedConn(t)
+	done := make(chan error, 1)
+	go func() { done <- p.handleConnection(context.Background(), src) }()
+	_ = app.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.WriteString(app, "hello\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := bufio.NewReader(app).ReadString('\n'); err != nil || got != "ok hello\n" {
+		t.Fatalf("the client-first service's answer %q, %v", got, err)
+	}
+	_ = app.Close()
+	_ = awaitEvent(t, done, "the handling ending")
+	if n := logs.FilterMessage("keploy cannot record " + addr + notRecorded).Len(); n != 1 {
+		t.Fatalf("said %d times it cannot record %s; the client-first service must not be said so", n, addr)
+	}
+	if c := serverFirstLoss(p); "1" != "" && c.Count != 2 {
+		t.Fatalf("server-first loss %+v; want the 2 SMTP sends only", c)
+	}
 }
 
 // The destinations a saidOnce holds are bounded, the oldest forgotten one at

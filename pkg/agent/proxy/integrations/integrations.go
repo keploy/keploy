@@ -497,7 +497,7 @@ type StatementCatalog interface {
 
 // VariableStore is an optional MockMemDb capability: the table of the test
 // variables the replay has bound (package variables), which a matcher reads
-// to follow a mock's declared variable places under the proven switch. The
+// to follow a mock's declared variable places . The
 // agent's MockManager implements it, and every MockMemDb wrapper must forward
 // it: a wrapper that drops it leaves the calls it wraps unable to match any
 // mock that declares a variable place.
@@ -640,7 +640,7 @@ func ConsumedInCallView(db MockMemDb) ([]*models.Mock, bool) {
 }
 
 // ExactSkippedReadsReader is an optional MockMemDb extension of a store that
-// serves each test its own mocks exactly (the proven switch).
+// serves each test its own mocks exactly (exact serving).
 // SkippedReadsAnswered returns the reads of tests the replay's gate skips
 // (keploy mock replay's worker: entries, models.ScopeTableReq.SkippedReads)
 // that answered a call in the open test's window, in the order they did
@@ -672,7 +672,7 @@ func SkippedReadsInCallView(db MockMemDb) []*models.Mock {
 }
 
 // ExactServedReader is an optional MockMemDb extension of a store that
-// serves each test its own mocks exactly (the proven switch), with a served
+// serves each test its own mocks exactly (exact serving), with a served
 // observer (the learn tracker's ServedMock). ServedInOpenTest returns, of one
 // read of the open test's view, its stamp and its account:
 //
@@ -772,7 +772,7 @@ type AnsweredCall struct {
 }
 
 // StagedFinder is an optional MockMemDb extension under exact serving (the
-// proven switch): the name of a staged mock of kind that the open view does
+// exact serving): the name of a staged mock of kind that the open view does
 // not show and no call of the set consumed, for which match reports true: a
 // recording another test owns, or a worker-scope one not reached yet; "" for
 // none. A parser names it on a miss (MockMismatchReport.NotOwned): the call
@@ -1352,7 +1352,7 @@ type StagedRecordingReader interface {
 //     DeleteFilteredMock are still returned.
 //   - Before test 1's refile, it overlaps GetStartupMocksByKind and returns the
 //     same *models.Mock pointers.
-//   - Under KEPLOY_PROVEN, heldScope.GetStagedStartupMocksByKind reads the live
+//   - heldScope.GetStagedStartupMocksByKind reads the live
 //     manager guarded by the held-call mark rather than an immutable exactView
 //     snapshot (v.shownOf), unlike sibling heldScope reads.
 //
@@ -1677,7 +1677,7 @@ type VariableScopes interface {
 // ExactBackground is exact serving's background, which a
 // parser answers from after the open test's own: the worker scope the run
 // reached (a no-sibling recording from the set's start) and the pool.
-// An optional MockMemDb capability, under the proven switch: the agent's
+// An optional MockMemDb capability, : the agent's
 // MockManager implements it, and every MockMemDb wrapper must forward it.
 type ExactBackground interface {
 	// Background is kind's background recordings the view shows unused, in
@@ -1831,7 +1831,7 @@ func S12Background(db MockMemDb) bool {
 }
 
 // Pairing is record's full round's pairing. It answers only
-// while the session pairs: OutgoingOptions.Learn under the proven switch.
+// while the session pairs: OutgoingOptions.Learn .
 // An optional MockMemDb capability: the agent's MockManager implements it,
 // and every MockMemDb wrapper must forward it.
 type Pairing interface {
@@ -1900,7 +1900,7 @@ type LearnElsewhere interface {
 	// set's background; under today's rules, which name no background, the
 	// pool's too) that the set's calls have not consumed and no pairing
 	// claimed, in recorded order, while the session runs record's full
-	// round's learn step under the proven switch, whatever rules serve the
+	// round's learn step whatever rules serve the
 	// set; nil otherwise. With keys, the call's request keys, of a kind
 	// whose parser declares them (models.HasRequestKeys), only those filed
 	// under one of keys: a parser asks by the keys every recording its
@@ -1998,7 +1998,7 @@ func InPool(db MockMemDb, m *models.Mock) (pool, known bool) {
 	return p.InPool(m)
 }
 
-// TrailedTests is an optional MockMemDb capability under the proven switch:
+// TrailedTests is an optional MockMemDb capability :
 // the test a worker-scope recording trails (models.MockEntry.Trails), with
 // the recordings of that test's own list, by keploy mock replay's scope
 // table (models.ScopeTableReq.Trails and Mappings). A learn step reads the
@@ -2406,40 +2406,42 @@ type WindowRewindCounter interface {
 //   - ok is true only where a read of the set's end will run file: the run's
 //     store, in a replay session whose client reads each set's end
 //     (models.OutgoingOptions.ReadsSetEnds: keploy test and keploy mock under
-//     the proven switch, which the agent passes on only to a Proxy that files
-//     at that read, agent.SetEndFilingProxy). It is false, and nothing is
-//     registered, on a test worker's store, which no such read asks; in a
-//     session whose client does not set ReadsSetEnds (without the switch, or
-//     from before the read); on a closed store; and for a nil
-//     file or an empty kind. It is the word of the session handed to the
-//     store last when AtSetEnd is called, and a registration outlives that
-//     session: so the parser registers at each call it would hold past its
-//     own window, holds that call only when ok, and cancels that
-//     registration once the call is answered or its miss filed.
-//   - file runs on the reading goroutine, with the read's context: it files,
-//     in-band (models.ReportMockMismatch on its connection's context, the
-//     report's HeldPastWindow set), the miss of every call its connection
-//     still holds for a test of the set, and returns once they are filed, so
-//     the read takes them; or once ctx is done, and the read is then unread
-//     (models.ErrUnmatchedCallsUnread), as it is if file panics. It must not
-//     block on the connection's client.
-//   - The hook files nothing itself, and orders nothing against the
-//     connection's own end. When the connection ends, the parser files the
-//     miss of each call it still holds, in-band and HeldPastWindow set too,
-//     before it cancels their registrations; and a run of file that races
-//     that end returns only once the end's filing is pushed (both under the
-//     lock the parser holds its calls by). Otherwise a read could pass a
-//     registration the end cancelled, or a run that saw the connection gone,
-//     and read before the end's filing lands. Between the two, each call's
-//     miss is filed at most once.
-//   - The read settles the application's calls first, and waits for each
-//     request a parser holds (HoldRequest). A parser that holds a call for a
-//     later window releases that hold and marks the connection idle
-//     (MarkIdle) while it waits, or the read waits on it until its settle
-//     gives up. It calls AtSetEnd for that call before it releases the
-//     hold or marks the connection idle: a read whose settle passes once
-//     the hold is released may otherwise miss a registration made after,
-//     and the call's miss then lands after the read, unreported.
+//
+// exact serving, which the agent passes on only to a Proxy that files
+//
+//	  at that read, agent.SetEndFilingProxy). It is false, and nothing is
+//	  registered, on a test worker's store, which no such read asks; in a
+//	  session whose client does not set ReadsSetEnds (without the switch, or
+//	  from before the read); on a closed store; and for a nil
+//	  file or an empty kind. It is the word of the session handed to the
+//	  store last when AtSetEnd is called, and a registration outlives that
+//	  session: so the parser registers at each call it would hold past its
+//	  own window, holds that call only when ok, and cancels that
+//	  registration once the call is answered or its miss filed.
+//	- file runs on the reading goroutine, with the read's context: it files,
+//	  in-band (models.ReportMockMismatch on its connection's context, the
+//	  report's HeldPastWindow set), the miss of every call its connection
+//	  still holds for a test of the set, and returns once they are filed, so
+//	  the read takes them; or once ctx is done, and the read is then unread
+//	  (models.ErrUnmatchedCallsUnread), as it is if file panics. It must not
+//	  block on the connection's client.
+//	- The hook files nothing itself, and orders nothing against the
+//	  connection's own end. When the connection ends, the parser files the
+//	  miss of each call it still holds, in-band and HeldPastWindow set too,
+//	  before it cancels their registrations; and a run of file that races
+//	  that end returns only once the end's filing is pushed (both under the
+//	  lock the parser holds its calls by). Otherwise a read could pass a
+//	  registration the end cancelled, or a run that saw the connection gone,
+//	  and read before the end's filing lands. Between the two, each call's
+//	  miss is filed at most once.
+//	- The read settles the application's calls first, and waits for each
+//	  request a parser holds (HoldRequest). A parser that holds a call for a
+//	  later window releases that hold and marks the connection idle
+//	  (MarkIdle) while it waits, or the read waits on it until its settle
+//	  gives up. It calls AtSetEnd for that call before it releases the
+//	  hold or marks the connection idle: a read whose settle passes once
+//	  the hold is released may otherwise miss a registration made after,
+//	  and the call's miss then lands after the read, unreported.
 //
 // A MockMemDb without it, or one whose AtSetEnd says !ok, never says the set
 // ended: a parser then does not hold, past its own window, a call it would

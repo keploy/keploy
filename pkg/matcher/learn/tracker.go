@@ -150,7 +150,7 @@ type Tracker struct {
 	usedWords map[string]string
 	// run are the exchanges the learn step served before the first test
 	// began (the start-up's) that carried a value the run made (one that
-	// drifted from its recording), and, under the proven switch, the calls
+	// drifted from its recording), and, the calls
 	// of each test of the set that did, kept as its next begins (ranCalls):
 	// an earlier place of every later test of the set (Run). runNames are
 	// the variables bound at them, by mock and place, and
@@ -1773,7 +1773,7 @@ func (t *Tracker) Unanswer(n uint64, name string) {
 // begins: a request of that test answered after it ended, or between it and
 // the next, lands there too, and the next Begin forgets it, but for the
 // test's own calls that carried a value the run made, which it keeps as the
-// run's under the proven switch (ranCalls), one told after the next test
+// run's (ranCalls), one told after the next test
 // began among them. Served before the
 // set's first test began (the start-up's), it is the run's when it carried a
 // value the run made (Earlier.Run): an earlier place of every test of the

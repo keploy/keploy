@@ -19,7 +19,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// Ownership and exact consumption under the proven switch (design v14
+// Ownership and exact consumption (design v14
 // §5.2): the agent drives the proxy's exact serving (coreAgent.ExactServer),
 // the one path that decides what a replay's parsers may answer with.
 //
@@ -134,7 +134,7 @@ func (a *Agent) servePoolExactly(ctx context.Context, worker uint32) error {
 
 // mockBackgroundRules is the background serving mode for keploy mock replay's
 // staging: models.RecordedWithS12Routing when the scope table named background
-// recordings (startup: or worker:) in either KEPLOY_PROVEN mode, else "".
+// recordings (startup: or worker:) in exact serving, else "".
 func (a *Agent) mockBackgroundRules() string {
 	a.provenMu.Lock()
 	has := len(a.proven.background) > 0
@@ -147,7 +147,7 @@ func (a *Agent) mockBackgroundRules() string {
 
 // plainStartupNames is, of the set's background recordings (background: its
 // worker: and startup: mocks, as the CLI's table names them), its plain
-// startup: mocks under the proven switch (models.MockFilterParams.
+// startup: mocks (models.MockFilterParams.
 // StartupMocks): the ones in no worker scope of any key. A declared
 // startup: true rule's recording is placed in worker: (mapdb's MoveToWorker),
 // and a recording made between tests is learned there, so neither is one.
@@ -196,7 +196,7 @@ func (a *Agent) backgroundKeysLocked(key string) []string {
 
 // serveKeyBackground installs the proxy's background rules (ServeExactBackground)
 // for keploy mock replay using the exact same engine keploy test uses in both
-// KEPLOY_PROVEN modes: worker: entries in worker order and @startup pool
+// exact serving: worker: entries in worker order and @startup pool
 // entries in recorded order, so @startup background calls arriving inside an
 // open test window are served in strict order (test's own -> worker -> @startup)
 // without being required of any test, and never for a repeat of the open test's
@@ -654,7 +654,7 @@ func testMocks(names []string, byName map[string]*models.Mock) []*models.Mock {
 	return out
 }
 
-// serveKeployTestExactly is a keploy test filter under the proven switch
+// serveKeployTestExactly is a keploy test filter
 // (models.ExactServing): the set's staging call stages every mock once and
 // serves the set's pool; a test case's call serves it exactly its own mocks,
 // and with open begins its variables as it opens (OpenTestCase); any other
@@ -1487,7 +1487,7 @@ func reachableWorker(worker []models.MockEntry, reachedTest map[string]bool, rea
 
 // stagingRules is the rules a staging of ex is served by, before its
 // background is settled: the background rules exactly when settleBackground
-// settles one (a staging that names them, under the proven switch), else
+// settles one (a staging that names them, ), else
 // today's ("").
 func (a *Agent) stagingRules(ex *models.ExactServing) string {
 	if ex == nil || ex.Background != models.RecordedWithS12Routing {

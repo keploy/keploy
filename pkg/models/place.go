@@ -52,7 +52,7 @@ func AnswerPlacedRegistered() bool { return answerPlacedHooks.any() }
 // IsAnswerPlaced reports whether m is placed at its answer (PlaceOf): a
 // per-test mock a RegisterAnswerPlaced registration accepts, with a recorded
 // answer no earlier than its request (one stamped before it, which only the
-// proven switch keeps, is placed at its request). A carry-over mock
+// exact serving keeps, is placed at its request). A carry-over mock
 // (RegisterCarryOver, a StagingRelease need) is released by its request time
 // whatever else is registered, a StagingWithStartup need's mock is staged
 // with the set's startup by its request time (DiskMocks.LoadStaged), and a

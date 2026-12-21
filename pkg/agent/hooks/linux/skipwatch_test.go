@@ -139,71 +139,63 @@ func counted(t *testing.T, on bool) {
 // program; a covered program's are logged, never charged; a guard-free one is
 // not read. With the switch off nothing is charged, and both are logged.
 func TestTheSkipsOfALosingProgramAreChargedUnderTheSwitch(t *testing.T) {
-	on := true
-	t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-		_ = on
-		counts := fakeMisses(t)
-		loses, covered, free := new(ebpf.Program), new(ebpf.Program), new(ebpf.Program)
-		counts[loses], counts[covered] = 5, 7 // between the programs' attach and the watch: this session's
-		core, logs := observer.New(zapcore.WarnLevel)
-		w := newSkipWatch(zap.New(core), nil)
-		w.watch(map[string]*ebpf.Program{"k_unnamed_program": loses, "syscall_probe_entry_socket": covered, "k_connect4": free})
-		for _, wp := range w.progs {
-			if wp.prog == free {
-				t.Fatal("the watch reads a guard-free program")
+	counts := fakeMisses(t)
+	loses, covered, free := new(ebpf.Program), new(ebpf.Program), new(ebpf.Program)
+	counts[loses], counts[covered] = 5, 7 // between the programs' attach and the watch: this session's
+	core, logs := observer.New(zapcore.WarnLevel)
+	w := newSkipWatch(zap.New(core), nil)
+	w.watch(map[string]*ebpf.Program{"k_unnamed_program": loses, "syscall_probe_entry_socket": covered, "k_connect4": free})
+	for _, wp := range w.progs {
+		if wp.prog == free {
+			t.Fatal("the watch reads a guard-free program")
+		}
+	}
+	counts[loses], counts[covered] = 8, 1007
+	got := w.losses()
+	if len(got) != 1 || got[0].Kind != models.CaptureLossKernelSkip || got[0].Count != 8 || got[0].What != "k_unnamed_program" {
+		t.Fatalf("under the switch: %v, want one kernel_skipped of 8 (counted from the programs' load) naming k_unnamed_program", got)
+	}
+	// The first skip of each is logged, once.
+	counts[loses], counts[covered] = 9, 1008
+	w.losses()
+	var lost, backed int
+	for _, e := range logs.All() {
+		prog := e.ContextMap()["program"]
+		switch {
+		case prog == "k_unnamed_program" && strings.Contains(e.Message, "may have been a call"):
+			lost++
+			if e.ContextMap()["next_step"] != models.KernelSkipRemedy {
+				t.Errorf("the losing program's WARN gives no remedy: %v", e.ContextMap())
+			}
+		case prog == "syscall_probe_entry_socket" && strings.Contains(e.Message, "keploy captures nothing less for it: k_sock_create") && strings.Contains(e.Message, "; not covered: "):
+			backed++
+		default:
+			t.Errorf("unexpected log: %s %v", e.Message, e.ContextMap())
+		}
+	}
+	if lost != 1 || backed != 1 {
+		t.Fatalf("logged the losing program's first skip %d time(s) and the covered one's %d, want once each", lost, backed)
+	}
+	// The session's end says what each skipped in it.
+	w.close()
+	var summary int
+	for _, e := range logs.All() {
+		if strings.HasPrefix(e.Message, "in this session") {
+			summary++
+			if n := e.ContextMap()["skipped_runs"]; n != uint64(9) && n != uint64(1008) {
+				t.Errorf("the session's summary says %v skipped runs: %v", n, e.ContextMap())
 			}
 		}
-		counts[loses], counts[covered] = 8, 1007
-		got := w.losses()
-		if !on {
-			if len(got) != 0 {
-				t.Fatalf("with the switch off: %v, want nothing charged", got)
-			}
-		} else if len(got) != 1 || got[0].Kind != models.CaptureLossKernelSkip || got[0].Count != 8 || got[0].What != "k_unnamed_program" {
-			t.Fatalf("under the switch: %v, want one kernel_skipped of 8 (counted from the programs' load) naming k_unnamed_program", got)
-		}
-		// The first skip of each is logged, once.
-		counts[loses], counts[covered] = 9, 1008
-		w.losses()
-		var lost, backed int
-		for _, e := range logs.All() {
-			prog := e.ContextMap()["program"]
-			switch {
-			case prog == "k_unnamed_program" && strings.Contains(e.Message, "may have been a call"):
-				lost++
-				if e.ContextMap()["next_step"] != models.KernelSkipRemedy {
-					t.Errorf("the losing program's WARN gives no remedy: %v", e.ContextMap())
-				}
-			case prog == "syscall_probe_entry_socket" && strings.Contains(e.Message, "keploy captures nothing less for it: k_sock_create") && strings.Contains(e.Message, "; not covered: "):
-				backed++
-			default:
-				t.Errorf("unexpected log: %s %v", e.Message, e.ContextMap())
-			}
-		}
-		if lost != 1 || backed != 1 {
-			t.Fatalf("logged the losing program's first skip %d time(s) and the covered one's %d, want once each", lost, backed)
-		}
-		// The session's end says what each skipped in it.
-		w.close()
-		var summary int
-		for _, e := range logs.All() {
-			if strings.HasPrefix(e.Message, "in this session") {
-				summary++
-				if n := e.ContextMap()["skipped_runs"]; n != uint64(9) && n != uint64(1008) {
-					t.Errorf("the session's summary says %v skipped runs: %v", n, e.ContextMap())
-				}
-			}
-		}
-		if summary != 2 {
-			t.Fatalf("the session's end logged %d summaries, want one per program that skipped", summary)
-		}
-		// What was skipped before the end stays charged; nothing later is.
-		counts[loses] = 50
-		got = w.losses()
-		if on && (len(got) != 1 || got[0].Count != 9) {
-			t.Fatalf("after the end: %v, want the 9 skipped before it", got)
-		}
-	})
+	}
+	if summary != 2 {
+		t.Fatalf("the session's end logged %d summaries, want one per program that skipped", summary)
+	}
+	// What was skipped before the end stays charged; nothing later is.
+	counts[loses] = 50
+	got = w.losses()
+	if true && (len(got) != 1 || got[0].Count != 9) {
+		t.Fatalf("after the end: %v, want the 9 skipped before it", got)
+	}
 }
 
 // k_process_exit's skips are what start a sweep of the PID maps

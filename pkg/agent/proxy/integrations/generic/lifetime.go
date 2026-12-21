@@ -16,7 +16,7 @@ import (
 // exchange for its preamble (a greeting, a handshake, an auth step): session,
 // every test may be served it, as every Generic exchange was before. Every
 // later exchange is the data of the test it was made in: per-test, owned by
-// that test and judged under the proven switch (models.Mock.IsProtocolPhase).
+// that test and judged (models.Mock.IsProtocolPhase).
 // A handshake longer than one exchange has its later steps owned by the test
 // that opened the connection.
 //
@@ -26,7 +26,7 @@ import (
 //
 // A connection whose whole life lies inside one test's window is that test's
 // whole: its first exchange too (a publisher that connects per message, a
-// connection-per-request protocol). So under the proven switch the recorder
+// connection-per-request protocol). So the recorder
 // holds a connection's first exchange while the test that owns its request may
 // own the whole connection, and states it by recorded times (preambleHold).
 func exchangeLifetime(n int) string {
@@ -36,7 +36,7 @@ func exchangeLifetime(n int) string {
 	return models.MetadataLifetimePerTest
 }
 
-// notOwnedExchange is, under exact serving (the proven switch), the name of
+// notOwnedExchange is, under exact serving (exact serving), the name of
 // the recorded exchange this request is, byte for byte, when the open view
 // does not show it and its recorder stated it per-test: a later exchange of a
 // connection recorded in another test's window, or between tests, or the
@@ -81,7 +81,7 @@ func notOwnedExchangeNextSteps(name string) string {
 // connection's exchanges (preambleHold).
 const maxHeldExchanges = 64
 
-// preambleHold is, under the proven switch, a connection's first exchange the
+// preambleHold is, a connection's first exchange the
 // recorder holds while the test that owns its request may own the whole
 // connection, and the exchanges recorded after it, held behind it so they go
 // out in recorded order. It is decided by recorded times, never by when the
@@ -132,7 +132,7 @@ type preambleHold struct {
 }
 
 // holdPreamble decides at a connection's first exchange whether the recorder
-// holds it: under the proven switch, while a test may own its request
+// holds it: while a test may own its request
 // (opened, the connection's first). last is the connection's latest chunk
 // time so far. nil means emit it now, as the session preamble: with the
 // switch off, and for a connection opened outside every test (a boot-time

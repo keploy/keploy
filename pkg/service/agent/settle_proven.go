@@ -16,7 +16,7 @@ import (
 )
 
 // A test's end count (design v14 §5.2; release1-cut §5.1 item 5; verify-v14
-// M1 and M2), under the proven switch; with it off, the same settle before a
+// M1 and M2), ; with it off, the same settle before a
 // read of a test's misses, for an agent started settling reads whose calls
 // are counted (Agent.settlesReads). Before a test is judged at its end, and,
 // with the switch off, before one opens at its begin, every call the
@@ -67,7 +67,7 @@ import (
 // connection that still holds work: its bytes, its held requests, its close).
 // At settleStallLimit it fails the wait, and the test is not judged. It counts its own wake-ups, not seconds: a
 // starved agent starves its watchdog equally, so load alone cannot trip it,
-// and a deadlock can. Under the proven switch, a connection it gives up on
+// and a deadlock can. a connection it gives up on
 // is charged to the settle that gave up, named with what it held (gaveUp),
 // and no later settle waits for it while its handler has not passed that
 // (coreAgent.InFlightScope's GiveUp): the next test's begin goes on, and a
@@ -791,7 +791,7 @@ func (a *Agent) settledSince(ctx context.Context, answers bool, worker uint32, w
 }
 
 // settleBegin settles, before a test's begin (or a test case's open) opens
-// its window, what the test before it owned. Under the proven switch that
+// its window, what the test before it owned. that
 // is the work the previous end cut (settledSince) that its connections
 // still hold, which only an end that returned unsettled leaves (its request
 // was cancelled, it failed before its cut and cut as it failed, or its
@@ -825,7 +825,7 @@ func (a *Agent) settleBegin(ctx context.Context, answers bool, worker uint32) (m
 	return c.ListenDrops, nil
 }
 
-// beginWindow, under the proven switch, cuts where a test's window begins on
+// beginWindow, cuts where a test's window begins on
 // the proxy's connections (coreAgent.InFlightWindower), once the calls
 // before it are settled: the test's end then waits only for the requests
 // opened since (an HTTP/2 or gRPC stream opened before the test began, a

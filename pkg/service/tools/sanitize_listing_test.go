@@ -22,17 +22,12 @@ import (
 // found".
 func TestSanitize_ATestsEntryThatIsNotADirectoryIsAnError(t *testing.T) {
 	ctx := context.Background()
-	on := true
 	for _, step := range []string{"sanitize", "desanitize"} {
 		name := step + "/switch off"
-		if on {
-			name = step + "/switch on"
-		}
+		name = step + "/switch on"
 		t.Run(name, func(t *testing.T) {
-			if on {
-				testdb.SetRekeyer(&fileRekeyer{})
-				t.Cleanup(func() { testdb.SetRekeyer(nil) })
-			}
+			testdb.SetRekeyer(&fileRekeyer{})
+			t.Cleanup(func() { testdb.SetRekeyer(nil) })
 			root := t.TempDir()
 			set := filepath.Join(root, "test-set-0")
 			if err := os.MkdirAll(set, 0o755); err != nil {
@@ -59,10 +54,10 @@ func TestSanitize_ATestsEntryThatIsNotADirectoryIsAnError(t *testing.T) {
 			if err == nil {
 				t.Fatalf("%s of a set whose tests entry is a regular file = nil; want an error", step)
 			}
-			if !on && !strings.Contains(err.Error(), "cannot tell what tests the set holds") {
+			if !true && !strings.Contains(err.Error(), "cannot tell what tests the set holds") {
 				t.Fatalf("%s = %v; want the error that the tests entry is not a directory", step, err)
 			}
-			if !on && !errors.Is(err, syscall.ENOTDIR) {
+			if !true && !errors.Is(err, syscall.ENOTDIR) {
 				t.Fatalf("%s = %v; want it to wrap ENOTDIR", step, err)
 			}
 			if got, rerr := os.ReadFile(tests); rerr != nil || string(got) != string(body) {

@@ -464,44 +464,31 @@ func TestUnderTheSwitchASetWhoseCountIsLostIsNotJudged(t *testing.T) {
 			t.Fatalf("status %q, not judged %v; want %q and not judged", status, h.replayer.notJudged("test-set-0"), models.TestSetStatusInternalErr)
 		}
 	})
-	on := true
-	t.Run(fmt.Sprint("switch ", on), func(t *testing.T) {
-		core, logs := observer.New(zapcore.WarnLevel)
-		h := newPartialRunHarness(t, 3, 0)
-		h.replayer.config.Test.Mocking = true
-		h.replayer.logger = zap.New(core)
-		h.replayer.hookImpl = prHooks{consumed: session}
-		h.replayer.config.Test.RemoveUnusedMocks = true
-		// Read at the mark, lost at the set's end.
-		instr := &prPIDMapInstr{prInstr: h.instr, answers: []models.PIDMapRefusals{{}}, errAt: map[int]error{2: errors.New("connection reset")}}
-		h.replayer.instrumentation = instr
-		h.replayer.markPIDMaps(context.Background())
-		status := h.run(t)
-		judged := !h.replayer.notJudged("test-set-0")
-		skipped := logs.FilterMessageSnippet("skipping mock pruning").All()
-		if on {
-			if len(skipped) != 0 || h.mocks.pruneCalls() != 0 {
-				t.Fatalf("under the switch the run prunes nothing: %d prune calls, %+v", h.mocks.pruneCalls(), skipped)
-			}
-		} else if len(skipped) != 1 || skipped[0].ContextMap()["reason"] != "capture_unverified" {
-			t.Fatalf("want one \"skipping mock pruning\" line with reason capture_unverified, got %+v", skipped)
-		}
-		if !on {
-			if status != models.TestSetStatusPassed || !judged {
-				t.Fatalf("switch off: status %q, judged %v; want PASSED, judged", status, judged)
-			}
-			return
-		}
-		if status != models.TestSetStatusInternalErr || judged {
-			t.Fatalf("status %q, judged %v; want %q and not judged", status, judged, models.TestSetStatusInternalErr)
-		}
-		if abortAfterTestSet(status, utils.Native, !judged) {
-			t.Fatal("the run would end after this test set: a set without a verdict goes on to the next one")
-		}
-		if rep := h.report.report; rep == nil || !strings.Contains(rep.FailureReason, "could not read whether") {
-			t.Fatalf("report %+v does not say the count could not be read", rep)
-		}
-	})
+	core, logs := observer.New(zapcore.WarnLevel)
+	h := newPartialRunHarness(t, 3, 0)
+	h.replayer.config.Test.Mocking = true
+	h.replayer.logger = zap.New(core)
+	h.replayer.hookImpl = prHooks{consumed: session}
+	h.replayer.config.Test.RemoveUnusedMocks = true
+	// Read at the mark, lost at the set's end.
+	instr := &prPIDMapInstr{prInstr: h.instr, answers: []models.PIDMapRefusals{{}}, errAt: map[int]error{2: errors.New("connection reset")}}
+	h.replayer.instrumentation = instr
+	h.replayer.markPIDMaps(context.Background())
+	status := h.run(t)
+	judged := !h.replayer.notJudged("test-set-0")
+	skipped := logs.FilterMessageSnippet("skipping mock pruning").All()
+	if len(skipped) != 0 || h.mocks.pruneCalls() != 0 {
+		t.Fatalf("under the switch the run prunes nothing: %d prune calls, %+v", h.mocks.pruneCalls(), skipped)
+	}
+	if status != models.TestSetStatusInternalErr || judged {
+		t.Fatalf("status %q, judged %v; want %q and not judged", status, judged, models.TestSetStatusInternalErr)
+	}
+	if abortAfterTestSet(status, utils.Native, !judged) {
+		t.Fatal("the run would end after this test set: a set without a verdict goes on to the next one")
+	}
+	if rep := h.report.report; rep == nil || !strings.Contains(rep.FailureReason, "could not read whether") {
+		t.Fatalf("report %+v does not say the count could not be read", rep)
+	}
 }
 
 // prLossInstr is the RunTestSet harness's agent, counting capture losses: each

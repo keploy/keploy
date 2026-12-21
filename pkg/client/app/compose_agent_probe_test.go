@@ -129,49 +129,47 @@ func appKillDie(ref, code string) events.Message {
 // with the switch off and on.
 func TestASIGKILLedComposeAppEndsTheRunAtOnceInEveryMode(t *testing.T) {
 	bothDown := func(d *stackDaemon) bool { return !d.running(runAppName) && !d.running(runAgentName) }
-	for _, proven := range []string{"", "1"} {
-		t.Run("switch="+proven+"/killed from outside docker", func(t *testing.T) {
-			uri, asks := agentHealth(t, http.StatusOK)
-			r := startStackRun(t, proven, bothDown, func(a *App) { a.opts.AgentURI = uri })
-			stream := r.watchStream(t)
-			if err := r.d.exit(runAppName, 137, "EXIT"); err != nil {
-				t.Fatal(err)
-			}
-			begun := time.Now()
-			stream <- appKillDie(runAppName, "137")
-			e := r.result(t, "the app's SIGKILL")
-			if took := time.Since(begun); took > 10*time.Second {
-				t.Fatalf("the run ended %s after the app's die; want at once", took)
-			}
-			if e.AppErrorType != models.ErrUnExpected || e.ExitCode != 137 || !errors.Is(e.Err, models.ErrAppExitedOnItsOwn) ||
-				strings.Contains(e.Err.Error(), "keploy's agent container") {
-				t.Fatalf("run() ended %+v; want the app's own halt, code 137", e)
-			}
-			if asks.Load() == 0 {
-				t.Fatal("the agent's health was never asked")
-			}
-		})
-		t.Run("switch="+proven+"/killed with its agent", func(t *testing.T) {
-			r := startStackRun(t, proven, bothDown, func(a *App) { a.opts.AgentURI = refusedAgentURI(t) })
-			stream := r.watchStream(t)
-			if err := r.d.exit(runAppName, 137, "EXIT"); err != nil {
-				t.Fatal(err)
-			}
-			begun := time.Now()
-			stream <- appKillDie(runAppName, "137")
-			time.Sleep(300 * time.Millisecond)
-			if err := r.d.exit(runAgentName, 2, "EXIT"); err != nil {
-				t.Fatal(err)
-			}
-			e := r.result(t, "the agent's exit")
-			if took := time.Since(begun); took > 10*time.Second {
-				t.Fatalf("the run ended %s after the app's die; want as soon as the agent is down", took)
-			}
-			if e.AppErrorType != models.ErrUnExpected || e.ExitCode != 2 || e.Err == nil || !strings.Contains(e.Err.Error(), "keploy's agent container") {
-				t.Fatalf("run() ended %+v; want the agent's halt, code 2", e)
-			}
-		})
-	}
+	t.Run("killed from outside docker", func(t *testing.T) {
+		uri, asks := agentHealth(t, http.StatusOK)
+		r := startStackRun(t, "1", bothDown, func(a *App) { a.opts.AgentURI = uri })
+		stream := r.watchStream(t)
+		if err := r.d.exit(runAppName, 137, "EXIT"); err != nil {
+			t.Fatal(err)
+		}
+		begun := time.Now()
+		stream <- appKillDie(runAppName, "137")
+		e := r.result(t, "the app's SIGKILL")
+		if took := time.Since(begun); took > 10*time.Second {
+			t.Fatalf("the run ended %s after the app's die; want at once", took)
+		}
+		if e.AppErrorType != models.ErrUnExpected || e.ExitCode != 137 || !errors.Is(e.Err, models.ErrAppExitedOnItsOwn) ||
+			strings.Contains(e.Err.Error(), "keploy's agent container") {
+			t.Fatalf("run() ended %+v; want the app's own halt, code 137", e)
+		}
+		if asks.Load() == 0 {
+			t.Fatal("the agent's health was never asked")
+		}
+	})
+	t.Run("killed with its agent", func(t *testing.T) {
+		r := startStackRun(t, "1", bothDown, func(a *App) { a.opts.AgentURI = refusedAgentURI(t) })
+		stream := r.watchStream(t)
+		if err := r.d.exit(runAppName, 137, "EXIT"); err != nil {
+			t.Fatal(err)
+		}
+		begun := time.Now()
+		stream <- appKillDie(runAppName, "137")
+		time.Sleep(300 * time.Millisecond)
+		if err := r.d.exit(runAgentName, 2, "EXIT"); err != nil {
+			t.Fatal(err)
+		}
+		e := r.result(t, "the agent's exit")
+		if took := time.Since(begun); took > 10*time.Second {
+			t.Fatalf("the run ended %s after the app's die; want as soon as the agent is down", took)
+		}
+		if e.AppErrorType != models.ErrUnExpected || e.ExitCode != 2 || e.Err == nil || !strings.Contains(e.Err.Error(), "keploy's agent container") {
+			t.Fatalf("run() ended %+v; want the agent's halt, code 2", e)
+		}
+	})
 }
 
 // Each run starts with no kill of the app kept: a kill an earlier run kept
@@ -180,24 +178,20 @@ func TestASIGKILLedComposeAppEndsTheRunAtOnceInEveryMode(t *testing.T) {
 // exited with it, with the switch off and on.
 func TestARunNamesTheAgentWhateverKillAnEarlierRunKeptInEveryMode(t *testing.T) {
 	bothDown := func(d *stackDaemon) bool { return !d.running(runAppName) && !d.running(runAgentName) }
-	for _, proven := range []string{"", "1"} {
-		t.Run("switch="+proven, func(t *testing.T) {
-			r := startStackRun(t, proven, bothDown, func(a *App) { a.composeApp.appKilledAt.Store(1) })
-			stream := r.watchStream(t)
-			if err := r.d.exit(runAgentName, 2, "EXIT"); err != nil {
-				t.Fatal(err)
-			}
-			if err := r.d.exit(runAppName, 137, "EXIT"); err != nil {
-				t.Fatal(err)
-			}
-			// The daemon cannot read the run of the app that died (an ID it
-			// no longer has), so its halt says no start.
-			stream <- appKillDie("app-run-gone", "137")
-			e := r.result(t, "the app's SIGKILL")
-			if e.AppErrorType != models.ErrUnExpected || e.ExitCode != 2 || e.Err == nil || !strings.Contains(e.Err.Error(), "keploy's agent container") {
-				t.Fatalf("run() ended %+v; want the agent's halt, code 2", e)
-			}
-		})
+	r := startStackRun(t, "1", bothDown, func(a *App) { a.composeApp.appKilledAt.Store(1) })
+	stream := r.watchStream(t)
+	if err := r.d.exit(runAgentName, 2, "EXIT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.d.exit(runAppName, 137, "EXIT"); err != nil {
+		t.Fatal(err)
+	}
+	// The daemon cannot read the run of the app that died (an ID it
+	// no longer has), so its halt says no start.
+	stream <- appKillDie("app-run-gone", "137")
+	e := r.result(t, "the app's SIGKILL")
+	if e.AppErrorType != models.ErrUnExpected || e.ExitCode != 2 || e.Err == nil || !strings.Contains(e.Err.Error(), "keploy's agent container") {
+		t.Fatalf("run() ended %+v; want the agent's halt, code 2", e)
 	}
 }
 

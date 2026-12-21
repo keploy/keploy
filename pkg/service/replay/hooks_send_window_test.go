@@ -72,11 +72,8 @@ func (s *sendWindowTestInst) AfterSimulateWithLag(_ context.Context, _, _ string
 }
 
 func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *testing.T) {
-	proven := "1"
 	name := "proven=unset"
-	if proven == "1" {
-		name = "proven=1"
-	}
+	name = "proven=1"
 	t.Run(name, func(t *testing.T) {
 
 		var hookRanBeforeHandler atomic.Bool
@@ -178,88 +175,72 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 		realTC.Real = []string{"db:5432"}
 		_, err = h3.SimulateRequest(context.Background(), &realTC, "test-set-3")
 		require.NoError(t, err)
-		if proven == "1" {
-			require.Equal(t, int32(0), hookCalled.Load(), "mock.real case must not trigger clock reanchor hook under proven mode")
-			require.Equal(t, 1, inst3.realCalls)
-			require.Empty(t, inst3.afterLags, "mock.real case must not report send-window lag under proven mode")
-			require.Equal(t, 1, inst3.afterPlain, "mock.real case must call plain AfterSimulate under proven mode")
-		} else {
-			require.Equal(t, int32(1), hookCalled.Load(), "mock.real case must still trigger clock reanchor hook when proven mode is unset")
-			require.Equal(t, 0, inst3.realCalls, "mock.real case must not call BeforeSimulateReal when proven mode is unset")
-			require.Len(t, inst3.afterLags, 1, "mock.real case must report send-window lag when proven mode is unset")
-			require.GreaterOrEqual(t, inst3.afterLags[0], 50*time.Millisecond, "mock.real case lag must capture BeforeSimulate stall when proven mode is unset")
-			require.Equal(t, 0, inst3.afterPlain, "mock.real case must report lag via AfterSimulateWithLag when proven mode is unset")
-		}
+		require.Equal(t, int32(0), hookCalled.Load(), "mock.real case must not trigger clock reanchor hook under proven mode")
+		require.Equal(t, 1, inst3.realCalls)
+		require.Empty(t, inst3.afterLags, "mock.real case must not report send-window lag under proven mode")
+		require.Equal(t, 1, inst3.afterPlain, "mock.real case must call plain AfterSimulate under proven mode")
 	})
 }
 
 func TestHooksBeforeSimulateReanchor_ForwardsWireResult(t *testing.T) {
 	at := time.Date(2026, 12, 8, 16, 10, 21, 667482000, time.UTC)
 
-	proven := "1"
-	mode := "proven=unset"
-	if proven == "1" {
-		mode = "proven=1"
+	cases := []struct {
+		name           string
+		status         int
+		body           string
+		wantReanchored bool
+		wantErr        bool
+	}{
+		{name: "applied_true", status: http.StatusOK, body: `{"reanchored":true}`, wantReanchored: true},
+		{name: "refused_false", status: http.StatusOK, body: `{"reanchored":false}`, wantReanchored: false},
+		{name: "refused_204", status: http.StatusNoContent, body: ``, wantReanchored: false},
+		{name: "error_500", status: http.StatusInternalServerError, body: `boom`, wantReanchored: false, wantErr: true},
 	}
-	t.Run(mode, func(t *testing.T) {
 
-		cases := []struct {
-			name           string
-			status         int
-			body           string
-			wantReanchored bool
-			wantErr        bool
-		}{
-			{name: "applied_true", status: http.StatusOK, body: `{"reanchored":true}`, wantReanchored: true},
-			{name: "refused_false", status: http.StatusOK, body: `{"reanchored":false}`, wantReanchored: false},
-			{name: "refused_204", status: http.StatusNoContent, body: ``, wantReanchored: false},
-			{name: "error_500", status: http.StatusInternalServerError, body: `boom`, wantReanchored: false, wantErr: true},
-		}
-
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				var gotReq models.BeforeSimulateRequest
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					require.Equal(t, "/hooks/before-simulate", r.URL.Path)
-					require.NoError(t, json.NewDecoder(r.Body).Decode(&gotReq))
-					w.WriteHeader(tc.status)
-					if tc.body != "" {
-						_, _ = w.Write([]byte(tc.body))
-					}
-				}))
-				defer srv.Close()
-
-				cfg := config.New()
-				cfg.Agent.AgentURI = srv.URL
-				cli := agentClient.New(zap.NewNop(), nil, cfg)
-				h := NewHooks(zap.NewNop(), cfg, cli)
-				rc, ok := h.(interface {
-					BeforeSimulateReanchor(context.Context, *time.Time, string, string) (bool, error)
-				})
-				require.True(t, ok, "NewHooks must expose BeforeSimulateReanchor")
-
-				got, err := rc.BeforeSimulateReanchor(context.Background(), &at, "test-set-3", "get-check-time-3")
-				if tc.wantErr {
-					require.Error(t, err)
-				} else {
-					require.NoError(t, err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotReq models.BeforeSimulateRequest
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.Equal(t, "/hooks/before-simulate", r.URL.Path)
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&gotReq))
+				w.WriteHeader(tc.status)
+				if tc.body != "" {
+					_, _ = w.Write([]byte(tc.body))
 				}
-				require.Equal(t, tc.wantReanchored, got)
-				require.Equal(t, models.BeforeSimulateRequest{
-					TimeStamp:    at,
-					TestSetID:    "test-set-3",
-					TestCaseName: "get-check-time-3",
-					Reanchor:     true,
-				}, gotReq)
-			})
-		}
+			}))
+			defer srv.Close()
 
-		t.Run("unsupported_instrumentation_fails_closed", func(t *testing.T) {
-			h := newHooks(zap.NewNop(), config.New(), &sendWindowTestInst{}, true)
-			got, err := h.BeforeSimulateReanchor(context.Background(), &at, "test-set-3", "get-check-time-3")
-			require.NoError(t, err)
-			require.False(t, got, "instrumentation without BeforeSimulateReanchor must fail closed to false")
+			cfg := config.New()
+			cfg.Agent.AgentURI = srv.URL
+			cli := agentClient.New(zap.NewNop(), nil, cfg)
+			h := NewHooks(zap.NewNop(), cfg, cli)
+			rc, ok := h.(interface {
+				BeforeSimulateReanchor(context.Context, *time.Time, string, string) (bool, error)
+			})
+			require.True(t, ok, "NewHooks must expose BeforeSimulateReanchor")
+
+			got, err := rc.BeforeSimulateReanchor(context.Background(), &at, "test-set-3", "get-check-time-3")
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantReanchored, got)
+			require.Equal(t, models.BeforeSimulateRequest{
+				TimeStamp:    at,
+				TestSetID:    "test-set-3",
+				TestCaseName: "get-check-time-3",
+				Reanchor:     true,
+			}, gotReq)
 		})
+	}
+
+	t.Run("unsupported_instrumentation_fails_closed", func(t *testing.T) {
+		h := newHooks(zap.NewNop(), config.New(), &sendWindowTestInst{}, true)
+		got, err := h.BeforeSimulateReanchor(context.Background(), &at, "test-set-3", "get-check-time-3")
+		require.NoError(t, err)
+		require.False(t, got, "instrumentation without BeforeSimulateReanchor must fail closed to false")
 	})
 }
 

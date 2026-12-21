@@ -11,7 +11,7 @@ import (
 
 // A STOP AT A TEST SET'S END SAYS WHETHER IT HAD TO KILL THE APP.
 //
-// Under the proven switch keploy stops the app it started for a test set
+// keploy stops the app it started for a test set
 // before it reads what the app did after the set's last test (P101-b), so a
 // call the app makes as it stops is judged with the rest. That stop is the
 // teardown's own, the one keploy record stops the app with too: an interrupt,
@@ -66,7 +66,7 @@ func (a *App) noteSetEndKill(why string) {
 }
 
 // StopsARecording reports whether keploy's stop of the app ends a recording
-// under the proven switch: such a stop says when it had to kill the app, as
+// : such a stop says when it had to kill the app, as
 // the stop at a test set's end does (P101-b-k).
 func (a *App) StopsARecording() bool {
 	return a.opts.Mode == models.MODE_RECORD
@@ -103,7 +103,7 @@ func (a *App) takeSetEndKill() string {
 }
 
 // TakeStopReached is what the latest stop of a native app reached with its
-// interrupt, under the proven switch (utils.InterruptProcessTreeReached),
+// interrupt, (utils.InterruptProcessTreeReached),
 // once: nil when no such stop read it since it was last taken. Each of its
 // processes was asked to stop by that interrupt, and one that does not
 // ignore it is acting on it.

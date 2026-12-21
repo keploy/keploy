@@ -400,7 +400,7 @@ func (r *Report) printSummary(reports map[string]*models.TestReport) error {
 	// (TestResult.SkipKind: a quarantine, a skip for that run only, or one
 	// until the test is re-recorded), each kind in its own words. Only a run
 	// whose caller skipped a test for a reason writes one
-	// (TestResult.SkipReason: the proven switch's gate, a cloud replay, or a
+	// (TestResult.SkipReason: Exact serving's gate, a cloud replay, or a
 	// judge rerun), so a report without one prints exactly what it printed
 	// before, and one whose skips are all quarantines prints what it printed
 	// before skips had kinds.
@@ -1919,7 +1919,7 @@ func (r *Report) printDefaultBodyDiff(bodyResult models.BodyResult) error {
 // then a line for each read it answered from before a write the replay had
 // not made yet (models.BeforeWriteLines), each indented under its status and
 // newline-ended; "" for a test with none, as every report written without
-// the proven switch has.
+// exact serving has.
 func uncheckedLines(test models.TestResult) string {
 	var sb strings.Builder
 	if line := models.UncheckedLine(test.TestCaseID, test.Answers); line != "" {

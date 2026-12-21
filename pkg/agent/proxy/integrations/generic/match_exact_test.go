@@ -81,9 +81,9 @@ func TestUnderExactServingOnlyAnIdenticalExchangeIsServed(t *testing.T) {
 	for _, filtered := range []bool{true, false} {
 		name := fmt.Sprintf("filtered=%v", filtered)
 		mocks := func() []*models.Mock { return []*models.Mock{priceMock("mock-book", book, "1250", filtered)} }
-		on := true
+		exactOn := true
 		var consumed []string
-		exact := switchedStore{servedStore{mocks: mocks(), consumed: &consumed}, &on}
+		exact := switchedStore{servedStore{mocks: mocks(), consumed: &consumed}, &exactOn}
 
 		ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{book}, exact)
 		if err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "1250" {
@@ -109,9 +109,9 @@ func TestUnderExactServingAOneByteChangeIsAMiss(t *testing.T) {
 	book, booK := longWireRequest("book"), longWireRequest("booK")
 	ctx, logger := context.Background(), zap.NewNop()
 	for _, filtered := range []bool{true, false} {
-		on := true
+		exactOn := true
 		var consumed []string
-		db := switchedStore{servedStore{mocks: []*models.Mock{priceMock("mock-book", book, "1250", filtered)}, consumed: &consumed}, &on}
+		db := switchedStore{servedStore{mocks: []*models.Mock{priceMock("mock-book", book, "1250", filtered)}, consumed: &consumed}, &exactOn}
 		ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{booK}, db)
 		if err != nil {
 			t.Fatalf("filtered=%v: %v", filtered, err)
@@ -129,9 +129,9 @@ func TestUnderExactServingAOneByteChangeIsAMiss(t *testing.T) {
 // Under exact serving the miss of a changed exchange tells how close the
 // closest recording is without the similarities that no longer serve.
 func TestAnExactServingMissSaysOnlyAnIdenticalExchangeAnswers(t *testing.T) {
-	on := true
+	exactOn := true
 	var consumed []string
-	store := switchedStore{servedStore{mocks: []*models.Mock{priceMock("mock-book", wireRequest("book"), "1250", false)}, consumed: &consumed}, &on}
+	store := switchedStore{servedStore{mocks: []*models.Mock{priceMock("mock-book", wireRequest("book"), "1250", false)}, consumed: &consumed}, &exactOn}
 	r := missReport(t, store, string(wireRequest("pens")))
 	if r.ClosestMock != "mock-book" || r.MatchPhase != models.MatchPhaseExhausted {
 		t.Fatalf("closest %q, phase %q; want mock-book, %q", r.ClosestMock, r.MatchPhase, models.MatchPhaseExhausted)
@@ -203,9 +203,9 @@ func TestUnderExactServingARedactedBufferIsNoExcuse(t *testing.T) {
 			{"hello then token, the token changed", 1, []string{"HELLO v1", "", "GET balance"}, [][]byte{[]byte("HELLO v1"), []byte(changed), []byte("GET balance")}},
 		} {
 			name := fmt.Sprintf("filtered=%v, %s", filtered, row.name)
-			on := true
+			exactOn := true
 			var consumed []string
-			db := switchedStore{servedStore{mocks: []*models.Mock{tokenMock("mock-token", filtered, "OK-USER-42", row.tokenAt, row.rec...)}, consumed: &consumed}, &on}
+			db := switchedStore{servedStore{mocks: []*models.Mock{tokenMock("mock-token", filtered, "OK-USER-42", row.tokenAt, row.rec...)}, consumed: &consumed}, &exactOn}
 			ok, resp, err := fuzzyMatch(ctx, logger, row.live, db)
 			if err != nil || ok || resp != nil || len(consumed) != 0 {
 				t.Errorf("%s: served under exact serving: ok %v, %v, %v, consumed %v; want a miss", name, ok, resp, err, consumed)
@@ -268,9 +268,9 @@ func TestUnderExactServingBytesAreComparedNotTheirEncoding(t *testing.T) {
 			m.Spec.GenericRequests = []models.Payload{row.rec}
 			m.Spec.GenericResponses = []models.Payload{{Message: []models.OutputBinary{{Type: models.String, Data: "OK"}}}}
 			m.TestModeInfo.IsFiltered = filtered
-			on := true
+			exactOn := true
 			var consumed []string
-			db := switchedStore{servedStore{mocks: []*models.Mock{m}, consumed: &consumed}, &on}
+			db := switchedStore{servedStore{mocks: []*models.Mock{m}, consumed: &consumed}, &exactOn}
 			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{row.live}, db)
 			if err != nil || ok || resp != nil || len(consumed) != 0 {
 				t.Errorf("%s: served under exact serving: ok %v, %v, %v, consumed %v; want a miss", name, ok, resp, err, consumed)
@@ -341,9 +341,9 @@ func TestUnderExactServingEveryPieceIsComparedAsBytes(t *testing.T) {
 			}
 			m.Spec.GenericResponses = []models.Payload{{Message: []models.OutputBinary{{Type: models.String, Data: "OK"}}}}
 			m.TestModeInfo.IsFiltered = filtered
-			on := true
+			exactOn := true
 			var consumed []string
-			db := switchedStore{servedStore{mocks: []*models.Mock{m}, consumed: &consumed}, &on}
+			db := switchedStore{servedStore{mocks: []*models.Mock{m}, consumed: &consumed}, &exactOn}
 			ok, resp, err := fuzzyMatch(ctx, logger, c.live, db)
 			if err != nil || ok || resp != nil || len(consumed) != 0 {
 				t.Errorf("%s: served under exact serving: ok %v, %v, %v, consumed %v; want a miss", name, ok, resp, err, consumed)
@@ -385,9 +385,9 @@ func TestUnderExactServingARecordedPieceOfSeveralMessagesDiffers(t *testing.T) {
 			m.Spec.GenericRequests = []models.Payload{text("PI", "NG")}
 			m.Spec.GenericResponses = []models.Payload{{Message: []models.OutputBinary{{Type: models.String, Data: "OK"}}}}
 			m.TestModeInfo.IsFiltered = filtered
-			on := true
+			exactOn := true
 			var consumed []string
-			db := switchedStore{servedStore{mocks: []*models.Mock{m}, consumed: &consumed}, &on}
+			db := switchedStore{servedStore{mocks: []*models.Mock{m}, consumed: &consumed}, &exactOn}
 			reqs := [][]byte{[]byte(live)}
 			ok, resp, err := fuzzyMatch(ctx, logger, reqs, db)
 			if err != nil || ok || resp != nil || len(consumed) != 0 {

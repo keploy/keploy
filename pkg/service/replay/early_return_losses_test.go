@@ -116,18 +116,13 @@ func unreportedBy(logs *observer.ObservedLogs, set string) int {
 // has no set between. With the switch off keploy test takes no owned loss at
 // all.
 func TestASetThatReturnsBeforeItsSessionLeavesAnEarlierSetsLateLossToTheNext(t *testing.T) {
-	on := true
 	for _, kind := range []models.CaptureLossKind{models.CaptureLossAppBytesLost, models.CaptureLossAppBytesUntold} {
 		for _, between := range []string{"", "ignored", "empty", "unbegun"} {
 			name := string(kind) + "/no set between"
 			if between != "" {
 				name = string(kind) + "/a set " + between + " between"
 			}
-			if !on {
-				name += "/switch off"
-			}
 			t.Run(name, func(t *testing.T) {
-				provenOn(t, on)
 				h := newPartialRunHarness(t, 2, 0) // every test case passes
 				h.replayer.config.Test.Mocking = true
 				h.replayer.config.DisableANSI = true
@@ -193,12 +188,6 @@ func TestASetThatReturnsBeforeItsSessionLeavesAnEarlierSetsLateLossToTheNext(t *
 					}
 				}
 				pass := h.replayer.passesEarlierSetLosses(true)
-				if !on {
-					if !pass || instr.takesSoFar() != 0 {
-						t.Fatalf("switch off: pass %v after %d takes; want a pass, and no take", pass, instr.takesSoFar())
-					}
-					return
-				}
 				if pass {
 					t.Fatal("FALSE GREEN: the run passes, though test-2 of test-set-0 lost bytes found only after test-set-0's end")
 				}
@@ -271,14 +260,9 @@ func (k *keptStopInstr) Run(ctx context.Context, opts models.RunOptions) models.
 // report's read of the calls the application made after its last test, and
 // nothing drains or takes: the set passes.
 func TestTheKeptApplicationStopsAtTheEndOfTheLastSetThatRuns(t *testing.T) {
-	on := true
 	for _, last := range []string{"ignored", "empty"} {
 		name := "the last set " + last
-		if !on {
-			name += "/switch off"
-		}
 		t.Run(name, func(t *testing.T) {
-			provenOn(t, on)
 			h := newPartialRunHarness(t, 2, 0) // every test case passes
 			reports := &setsReportDB{prReportDB: h.report}
 			h.replayer.reportDB = reports
@@ -307,12 +291,6 @@ func TestTheKeptApplicationStopsAtTheEndOfTheLastSetThatRuns(t *testing.T) {
 			}
 			if stoppedIn != "test-set-0" || reportedAtStop || strings.Count(order, "stop") != 1 {
 				t.Fatalf("the application stopped in %q's session, test-set-0's report written first: %v, order %q; want it stopped once, at test-set-0's end, before its report", stoppedIn, reportedAtStop, order)
-			}
-			if !on {
-				if statuses["test-set-0"] != string(models.TestSetStatusPassed) || strings.Contains(order, "drain") {
-					t.Fatalf("switch off: test-set-0 %q, the agent's drain and takes %q; want PASSED and no drain", statuses["test-set-0"], order)
-				}
-				return
 			}
 			if !strings.Contains(order, "stop,drain,take") {
 				t.Fatalf("order %q; want test-set-0's end to stop the application before its drain and its take", order)
@@ -366,7 +344,6 @@ func (c *composeDrainInstr) TakeOwnedCaptureLosses(ctx context.Context) ([]model
 // case, finds the app stopped: it stops nothing and takes nothing, and no
 // close of the app is left to the run's teardown.
 func TestAComposeSetStopsItsAppBeforeAnIgnoredOrEmptyLastSet(t *testing.T) {
-	provenOn(t, true)
 	for _, kept := range []bool{false, true} {
 		for _, last := range []string{"ignored", "empty"} {
 			name := "a stack per set/the last set " + last

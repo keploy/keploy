@@ -170,7 +170,7 @@ func (db *MappingDb) Insert(ctx context.Context, mapping *models.Mapping) error 
 		newMapping.RecordedWith = mapping.RecordedWith
 	}
 	// The rebuild loses no field keploy writes that it does not write itself,
-	// whatever the proven switch: each test entry keeps what it holds beside
+	// whatever exact serving: each test entry keeps what it holds beside
 	// its mocks (its cases, dir, starts, at, real, given, key, seed...), and
 	// the app starts, suites and runner sections are kept, replace-or-keep as
 	// the startup section. mapdb keeps every field keploy writes on a set
@@ -590,7 +590,7 @@ func (db *MappingDb) AddToWorker(ctx context.Context, testSetID string, entries 
 // The caller decides each place: judging only ever moves a place earlier
 // than the one recorded, never later.
 //
-// Each move's Reason (MockEntry.Reason, under the proven switch: why judging
+// Each move's Reason (MockEntry.Reason, : why judging
 // moved it, and its undo) is written on the entry as given: the entry's line
 // is the last placement's. So are its Drift (MockEntry.Drift: the move rests
 // on its owner's quarantine) and its Trails (MockEntry.Trails: the earlier
@@ -1032,16 +1032,16 @@ func (db *MappingDb) UpsertCases(ctx context.Context, testSetID string, byTest m
 			tc.Seed = in.Seed
 		}
 		// What record's full round learned a client test's request binds
-		// (proven switch only), beside what it learned before in the round:
+		// (exact serving only), beside what it learned before in the round:
 		// none leaves them as they are.
 		tc.Variables = models.MergeVariables(tc.Variables, in.Variables)
 		// The mock.real destinations this record's run of the test used
-		// (proven switch only): they replace what an earlier record wrote.
+		// (exact serving only): they replace what an earlier record wrote.
 		if len(in.Real) > 0 {
 			tc.Real = in.Real
 		}
 		// The key of the claim this record's run of the test ran under
-		// (proven switch only): it replaces what an earlier record wrote.
+		// (exact serving only): it replaces what an earlier record wrote.
 		if in.Key != "" {
 			tc.Key = in.Key
 		}

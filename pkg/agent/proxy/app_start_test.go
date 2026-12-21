@@ -27,11 +27,6 @@ import (
 // agent serves a keploy test set (ServeExactPool).
 func startSet(t *testing.T, exact bool) *MockManager {
 	t.Helper()
-	on := ""
-	if exact {
-		on = "1"
-	}
-	_ = on
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
 	mm.ResetForReplaySession()
@@ -1012,13 +1007,11 @@ func TestRearmAppStart_BootEpochGateRetiresConsumedSingleBootKeys(t *testing.T) 
 		mm.ArmSetFence()
 		mm.SeedStartupCutoff(cutoff)
 		mm.SetMocksWithWindow(mocks, nil, models.BaseTime, end)
-		if true {
-			names := make([]string, 0, len(mocks))
-			for _, mk := range mocks {
-				names = append(names, mk.Name)
-			}
-			mm.ServeExactPool(models.PoolKeyNone, names)
+		names := make([]string, 0, len(mocks))
+		for _, mk := range mocks {
+			names = append(names, mk.Name)
 		}
+		mm.ServeExactPool(models.PoolKeyNone, names)
 		return mm
 	}
 
@@ -1207,13 +1200,11 @@ func stageRearmGateSet(t *testing.T, mocks ...*models.Mock) *MockManager {
 	mm.ArmSetFence()
 	mm.SeedStartupCutoff(pms(1000))
 	mm.SetMocksWithWindow(mocks, nil, models.BaseTime, pms(2000))
-	if true {
-		names := make([]string, 0, len(mocks))
-		for _, mk := range mocks {
-			names = append(names, mk.Name)
-		}
-		mm.ServeExactPool(models.PoolKeyNone, names)
+	names := make([]string, 0, len(mocks))
+	for _, mk := range mocks {
+		names = append(names, mk.Name)
 	}
+	mm.ServeExactPool(models.PoolKeyNone, names)
 	return mm
 }
 
@@ -1251,9 +1242,7 @@ func TestRearmAppStart_InFlightConsumeRacingGatedRearm(t *testing.T) {
 				makeRearmGateHTTPMock("boot2-200", "http://upstream.local/boot-config", 200, 340, "1"),
 			}
 			mm.SetMocksWithWindow(mocks, nil, models.BaseTime, pms(2000))
-			if true {
-				mm.ServeExactPool(models.PoolKeyNone, []string{"b-schema", "boot1-500", "boot2-200"})
-			}
+			mm.ServeExactPool(models.PoolKeyNone, []string{"b-schema", "boot1-500", "boot2-200"})
 			if !serveStart(mm, "boot2-200") {
 				t.Fatalf("precondition: boot2-200 not served")
 			}
@@ -1303,55 +1292,53 @@ func TestRearmAppStart_InFlightConsumeRacingGatedRearm(t *testing.T) {
 	// DeleteFilteredMock holds rearmConsumeMu.RLock inside consumeValueAt
 	// (paused at onConsume), RearmAppStart must block until the consume
 	// completes and then retire the consumed single-boot recording.
-	if true {
-		mm := stageRearmGateSet(t,
-			makeRearmGateHTTPMock("b-schema", "http://upstream.local/b/schema", 200, 300, "0"),
-			makeRearmGateHTTPMock("boot1-500", "http://upstream.local/boot-config", 500, 310, "0"),
-			makeRearmGateHTTPMock("boot2-200", "http://upstream.local/boot-config", 200, 340, "1"),
-		)
-		picked := findStagedByName(mm, "b-schema")
-		if picked == nil {
-			t.Fatal("precondition: b-schema not staged")
+	mm := stageRearmGateSet(t,
+		makeRearmGateHTTPMock("b-schema", "http://upstream.local/b/schema", 200, 300, "0"),
+		makeRearmGateHTTPMock("boot1-500", "http://upstream.local/boot-config", 500, 310, "0"),
+		makeRearmGateHTTPMock("boot2-200", "http://upstream.local/boot-config", 200, 340, "1"),
+	)
+	picked := findStagedByName(mm, "b-schema")
+	if picked == nil {
+		t.Fatal("precondition: b-schema not staged")
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once bool
+	hook := func(name string) {
+		if name == "b-schema" && !once {
+			once = true
+			close(entered)
+			<-release
 		}
-		entered := make(chan struct{})
-		release := make(chan struct{})
-		var once bool
-		hook := func(name string) {
-			if name == "b-schema" && !once {
-				once = true
-				close(entered)
-				<-release
-			}
-		}
-		mm.exact.round.onConsume.Store(&hook)
-		consumeDone := make(chan bool, 1)
-		go func() { consumeDone <- mm.DeleteFilteredMock(*picked) }()
-		select {
-		case <-entered:
-		case <-time.After(5 * time.Second):
-			close(release)
-			t.Fatal("timed out waiting for DeleteFilteredMock consume hook")
-		}
-
-		rearmDone := make(chan error, 1)
-		go func() { rearmDone <- mm.RearmAppStart() }()
-		select {
-		case err := <-rearmDone:
-			close(release)
-			<-consumeDone
-			t.Fatalf("RearmAppStart completed (%v) while in-flight DeleteFilteredMock was still inside consumeValueAt", err)
-		case <-time.After(40 * time.Millisecond):
-		}
+	}
+	mm.exact.round.onConsume.Store(&hook)
+	consumeDone := make(chan bool, 1)
+	go func() { consumeDone <- mm.DeleteFilteredMock(*picked) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
 		close(release)
-		if !<-consumeDone {
-			t.Fatal("in-flight DeleteFilteredMock failed after release")
-		}
-		if err := <-rearmDone; err != nil {
-			t.Fatalf("RearmAppStart after release: %v", err)
-		}
-		if serveStart(mm, "b-schema") {
-			t.Fatal("single-boot recording consumed while blocked in onConsume was servable again after RearmAppStart")
-		}
+		t.Fatal("timed out waiting for DeleteFilteredMock consume hook")
+	}
+
+	rearmDone := make(chan error, 1)
+	go func() { rearmDone <- mm.RearmAppStart() }()
+	select {
+	case err := <-rearmDone:
+		close(release)
+		<-consumeDone
+		t.Fatalf("RearmAppStart completed (%v) while in-flight DeleteFilteredMock was still inside consumeValueAt", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(release)
+	if !<-consumeDone {
+		t.Fatal("in-flight DeleteFilteredMock failed after release")
+	}
+	if err := <-rearmDone; err != nil {
+		t.Fatalf("RearmAppStart after release: %v", err)
+	}
+	if serveStart(mm, "b-schema") {
+		t.Fatal("single-boot recording consumed while blocked in onConsume was servable again after RearmAppStart")
 	}
 
 	// Deterministic lock-ordering verification for the consumeAt door
@@ -1370,9 +1357,7 @@ func TestRearmAppStart_InFlightConsumeRacingGatedRearm(t *testing.T) {
 		mm.ArmSetFence()
 		mm.SeedStartupCutoff(pms(1000))
 		mm.SetMocksWithWindow([]*models.Mock{boot1, boot2}, []*models.Mock{uUnf}, models.BaseTime, pms(2000))
-		if true {
-			mm.ServeExactPool(models.PoolKeyNone, []string{"u-unfiltered", "boot1-500", "boot2-200"})
-		}
+		mm.ServeExactPool(models.PoolKeyNone, []string{"u-unfiltered", "boot1-500", "boot2-200"})
 
 		unfilteredList, err := mm.GetUnFilteredMocks()
 		if err != nil {
@@ -1400,16 +1385,8 @@ func TestRearmAppStart_InFlightConsumeRacingGatedRearm(t *testing.T) {
 				<-release
 			}
 		}
-		if true {
-			hook := func(name string) { pauseOnTarget(name) }
-			mm.exact.round.onConsume.Store(&hook)
-		} else {
-			mm.SetServedObserver(func(mk *models.Mock) {
-				if mk != nil {
-					pauseOnTarget(mk.Name)
-				}
-			})
-		}
+		hook := func(name string) { pauseOnTarget(name) }
+		mm.exact.round.onConsume.Store(&hook)
 
 		updateDone := make(chan bool, 1)
 		go func() { updateDone <- mm.UpdateUnFilteredMock(oldCopy, updated) }()

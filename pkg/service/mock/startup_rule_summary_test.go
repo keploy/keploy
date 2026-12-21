@@ -19,7 +19,7 @@ import (
 
 func startupRuleRun(t *testing.T, mappingsYAML string, windows []models.ScopeWindow, consumed []models.MockState) (int, *Receipt, *observer.ObservedLogs) {
 	t.Helper()
-	provenOn(t)
+	judgeReplaysForTest(t)
 	repo := t.TempDir()
 	t.Chdir(repo)
 	keployDir := filepath.Join(repo, "keploy")

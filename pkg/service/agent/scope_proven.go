@@ -27,7 +27,7 @@ import (
 
 // The proven model's single-worker integration wire (design v14 §6.1 and §5,
 // cut to one test process per run for the first release). It is served only
-// under the proven switch; the routes call it in place of the old scope
+// ; the routes call it in place of the old scope
 // handlers then.
 //
 // One run has at most one test process at a time and at most one open test.
@@ -1350,7 +1350,7 @@ func (a *Agent) releaseLearn(id string) {
 // recordedStart is when test id began in the recording the session replays,
 // which orders its begins (keepRecordedOrder): its recorded begin
 // (SetTestBegins, which keploy mock replay sends for every test of the set
-// under the proven switch, a test whose window was merged into one no test
+// a test whose window was merged into one no test
 // names included), else the start of its own recorded window (starts, from
 // SetRecordedWindows: a test the recording gives no begin). known is false
 // for a test with neither: one that was not recorded.

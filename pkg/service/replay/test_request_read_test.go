@@ -72,7 +72,6 @@ func TestRunTestSet_TheFullRoundKeepsNoNoiseAnAgentLearnedWithoutTheRequest(t *t
 			if tc.version == "" {
 				nor = ", nor its version"
 			}
-			provenOn(t, true)
 			h := newPartialRunHarness(t, 2, 0)
 			h.replayer.config.Test.Learn = true
 			store := &learnedStore{prMockDB: h.mocks}
@@ -139,7 +138,6 @@ func TestRunTestSet_TheFullRoundKeepsNoNoiseAnAgentLearnedWithoutTheRequest(t *t
 // kept: a test that failed failed whatever was learned beside it, and keeps
 // its verdict; the one that passed has none, and the set's reason names it.
 func TestRunTestSet_AFailedSetKeepsItsVerdictBesideLearningNotKept(t *testing.T) {
-	provenOn(t, true)
 	learned := models.MockState{Name: "mock-1", Kind: models.HTTP, ReqBodyNoise: map[string][]string{"body.at": {}}}
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.config.Test.Learn = true
@@ -180,7 +178,6 @@ func TestRunTestSet_AFailedSetKeepsItsVerdictBesideLearningNotKept(t *testing.T)
 // the next set (test-set-1 after test-set-0), whose agent read its request,
 // keeps what was learned for it, and has its verdict.
 func TestRunTestSet_ARequestUnreadInOneSetIsNotTheNextSets(t *testing.T) {
-	provenOn(t, true)
 	learned := models.MockState{Name: "mock-1", Kind: models.HTTP, ReqBodyNoise: map[string][]string{"body.at": {}}}
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.config.Test.Learn = true
@@ -258,7 +255,6 @@ func TestRunTestSet_ALaterTestServedLearningTheRoundDropsHasNoVerdict(t *testing
 		{"every request read", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			provenOn(t, true)
 			h := newPartialRunHarness(t, 2, 0)
 			h.replayer.config.Test.Learn = true
 			store := &learnedStore{prMockDB: h.mocks}

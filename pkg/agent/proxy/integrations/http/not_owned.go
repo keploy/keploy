@@ -13,7 +13,7 @@ import (
 )
 
 // notOwnedRecording is, for a request no mock answered under exact serving
-// (the proven switch), the staged recording that is this very call (the
+// (exact serving), the staged recording that is this very call (the
 // strict comparison, strictDiff) which the open view does not show: another
 // test's, any test's with no test open, or a worker-scope one whose place the
 // run has not reached (integrations.StagedFinder). The call was made where it
@@ -147,7 +147,7 @@ func recordedRequestKeys(m *models.Mock) []string {
 	return requestKeysIn(m, true)
 }
 
-// requestKeysIn is recordedRequestKeys as the proven switch, set as proven
+// requestKeysIn is recordedRequestKeys as exact serving, set as proven
 // says, reads m: a read of the application's clock the learn step learned in
 // m's path or target counts only with it on (clocksOf).
 func requestKeysIn(m *models.Mock, proven bool) []string {

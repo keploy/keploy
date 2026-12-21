@@ -10,7 +10,7 @@ import (
 )
 
 // extraCall tells, for a request no mock answered under exact serving (the
-// proven switch), whether it is one call more than the open test recorded:
+// exact serving), whether it is one call more than the open test recorded:
 // identical, as the matcher judges it, to a call the test's own mocks already
 // answered. It returns how many times that call was recorded for the test,
 // 0 when the request is not such a call or exact serving is off, and the
@@ -97,7 +97,7 @@ func (h *HTTP) skippedReadsOf(ctx context.Context, input *req, mockDb integratio
 // for the request (strictOwned.at: those of its method and masked path, those
 // of its method that learned a place of their URL, and those that declare
 // variables), the only ones the variable and strict passes, which decide
-// every call under the proven switch, may answer it with: never every
+// every call may answer it with: never every
 // recording the test owns. db is the call's held store, base the store it is
 // held from, whose index the strict pass keeps too.
 func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string) bool {
@@ -140,7 +140,7 @@ func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integration
 }
 
 // answeredDiag widens the diagnosis of a miss, under exact serving (the
-// proven switch), to the open test's answered mocks. Each test mock answers
+// exact serving), to the open test's answered mocks. Each test mock answers
 // once and is then in no read, so a call a test makes after the recording
 // it most resembles answered finds that recording nowhere: the miss would
 // name no closest recording ("no_mocks"), or a farther one, although the

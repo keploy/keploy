@@ -264,7 +264,7 @@ func (p *Proxy) serveReal(ctx context.Context, src net.Conn, dstAddr, containerR
 	return true, wrapped, p.relayReal(ctx, src, br, dec, dstAddr, connID, from, predialed)
 }
 
-// realLabelAt is the mock.real entry (proven switch) that a connection to
+// realLabelAt is the mock.real entry (exact serving) that a connection to
 // dstAddr reaches by its address alone (realdeps.Decider.AtAccept), and
 // whether there is one: not for an address several name entries share, which
 // only a client's bytes would name.
@@ -571,7 +571,7 @@ func (p *Proxy) otherLoopback(dec realdeps.Decision, dstAddr string, err error) 
 	return other.String(), true
 }
 
-// RealDestination is, under the proven switch, the mock.real entry a
+// RealDestination is, the mock.real entry a
 // recorded mock's destination is (realdeps.List.Recorded): a call to it is
 // reached for real, never served from a mock, so a test that owns the mock
 // (a recording made before the destination was listed) is neither served it

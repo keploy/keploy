@@ -13,7 +13,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// Agent is an optional Instrumentation extension: under the proven switch the
+// Agent is an optional Instrumentation extension: the
 // CLI hands its agent the run's mock.real as the run starts, and reads at its
 // end what the run saw of it beyond its tests.
 type Agent interface {
@@ -30,7 +30,7 @@ func Check(real []string) error {
 	return nil
 }
 
-// Push hands inst's agent the run's mock.real (proven switch only), an empty
+// Push hands inst's agent the run's mock.real (exact serving only), an empty
 // list too: it clears what an agent that served an earlier run kept. An agent
 // client or an agent that cannot take a list that names anything is an
 // error: those destinations would be recorded and mocked instead of reached.
@@ -77,7 +77,7 @@ func Keep(ctx context.Context, logger *zap.Logger, inst any, real []string) erro
 }
 
 // Run reads what the run saw of mock.real beyond its tests, after the run's
-// last windows (proven switch only; nil without it, or with an empty list). A
+// last windows (exact serving only; nil without it, or with an empty list). A
 // read that fails is an error: a REAL destination never reached, or a
 // connection keploy could not capture outside every test, must not go
 // unsaid.

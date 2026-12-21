@@ -128,7 +128,7 @@ func learnsBeyond(base, caller *models.Mock) bool {
 }
 
 // learnedAfterEnd is MockState.LearnedAfterEnd of a consume by caller of
-// the recording exact serving handed out as base: under the proven switch,
+// the recording exact serving handed out as base:
 // with the set's learn step ended, caller learns beyond base.
 func (m *MockManager) learnedAfterEnd(base, caller *models.Mock) bool {
 	return m.exact.learnEnded.Load() && learnsBeyond(base, caller)

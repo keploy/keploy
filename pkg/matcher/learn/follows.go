@@ -307,7 +307,7 @@ func (f *follows) refute(x Raw, texts [2]string, keep bool, v *valueDrift, p Pla
 // dataflow made.
 //
 // Everywhere else the place stays where the value came from, as before: the
-// proven switch off (the rule's absence, as for the run's rule and the
+// older recordings (the rule's absence, as for the run's rule and the
 // start-up rule, classifyRead), a place F served (refute reads it),
 // an instant an answer gave the application (followed whole, a founder
 // decision: the caller hands only a sent one), a word of a connection's

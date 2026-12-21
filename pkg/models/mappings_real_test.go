@@ -53,17 +53,15 @@ func TestMappedTestCaseRefusesARealThatIsNotAList(t *testing.T) {
 // puts the test on the real clock under the switch only). One that is not
 // a list of destinations fails the decode either way.
 func TestMappedTestCaseRealIsReadWhateverTheSwitch(t *testing.T) {
-	sw := "1"
-	_ = sw
 	var bad MappedTestCase
-	require.ErrorContains(t, yaml.Unmarshal([]byte("id: t1\nreal: {not: a list}\nmock_entries:\n  - name: mock-0\n"), &bad), "not a list", "switch=%q", sw)
-	require.ErrorContains(t, json.Unmarshal([]byte(`{"id":"t1","real":"x","mock_entries":[{"name":"mock-0"}]}`), &bad), "not a list", "switch=%q", sw)
+	require.ErrorContains(t, yaml.Unmarshal([]byte("id: t1\nreal: {not: a list}\nmock_entries:\n  - name: mock-0\n"), &bad), "not a list", "switch=%q", "1")
+	require.ErrorContains(t, json.Unmarshal([]byte(`{"id":"t1","real":"x","mock_entries":[{"name":"mock-0"}]}`), &bad), "not a list", "switch=%q", "1")
 	var y MappedTestCase
 	require.NoError(t, yaml.Unmarshal([]byte("id: t1\nreal: [db:5432]\nmock_entries:\n  - name: mock-0\n"), &y))
-	require.Equal(t, []string{"db:5432"}, y.Real, "switch=%q", sw)
+	require.Equal(t, []string{"db:5432"}, y.Real, "switch=%q", "1")
 	require.Equal(t, "mock-0", y.Mocks[0].Name)
 	var j MappedTestCase
 	require.NoError(t, json.Unmarshal([]byte(`{"id":"t1","real":["db:5432"],"mock_entries":[{"name":"mock-0"}]}`), &j))
-	require.Equal(t, []string{"db:5432"}, j.Real, "switch=%q", sw)
+	require.Equal(t, []string{"db:5432"}, j.Real, "switch=%q", "1")
 	require.Equal(t, "mock-0", j.Mocks[0].Name)
 }

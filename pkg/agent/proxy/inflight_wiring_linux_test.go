@@ -225,39 +225,35 @@ func TestAProxyIsCountedFromItsStartOnlyWithItsPairedBytes(t *testing.T) {
 // never done, and a test's end waited on it for ever while the polling
 // counted as progress (review B2).
 func TestTheGenericParserEndsWhenTheApplicationCloses(t *testing.T) {
-	on := "1"
-	t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-		_ = on
-		tr := &inflight{}
-		app, proxy := acceptedPair(t, tr)
-		ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "1")
-		ctx = context.WithValue(ctx, models.DestConnectionIDKey, "2")
-		ctx, cancel := context.WithCancel(integrations.WithRequestHolder(ctx, proxy))
-		defer cancel()
-		done := make(chan error, 1)
-		go func() {
-			done <- generic.New(zap.NewNop()).MockOutgoing(ctx, proxy, nil, genericStore{}, models.OutgoingOptions{})
-		}()
-		if _, err := io.WriteString(app, "PING"); err != nil {
-			t.Fatal(err)
+	tr := &inflight{}
+	app, proxy := acceptedPair(t, tr)
+	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "1")
+	ctx = context.WithValue(ctx, models.DestConnectionIDKey, "2")
+	ctx, cancel := context.WithCancel(integrations.WithRequestHolder(ctx, proxy))
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- generic.New(zap.NewNop()).MockOutgoing(ctx, proxy, nil, genericStore{}, models.OutgoingOptions{})
+	}()
+	if _, err := io.WriteString(app, "PING"); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(app, got); err != nil || string(got) != "PONG" {
+		t.Fatalf("answer %q, %v", got, err)
+	}
+	_ = app.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("the parser ended with %v", err)
 		}
-		got := make([]byte, 4)
-		if _, err := io.ReadFull(app, got); err != nil || string(got) != "PONG" {
-			t.Fatalf("answer %q, %v", got, err)
-		}
-		_ = app.Close()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("the parser ended with %v", err)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("the generic parser polled a connection the application closed and never ended")
-		}
-		if h := proxy.held.Load(); h != 0 {
-			t.Fatalf("held %d after the connection ended", h)
-		}
-	})
+	case <-time.After(10 * time.Second):
+		t.Fatal("the generic parser polled a connection the application closed and never ended")
+	}
+	if h := proxy.held.Load(); h != 0 {
+		t.Fatalf("held %d after the connection ended", h)
+	}
 }
 
 // The progress of a connection that holds work is its own: bytes read, a
@@ -299,7 +295,6 @@ func TestAPendingConnectionsProgressIsItsOwn(t *testing.T) {
 // is counted accepted, when the proxy already keeps it: read after, its
 // handler may have ended (its destination refuses) and let it go.
 func TestAnAcceptedConnectionTellsTheLearnStepItsRequestsUnderTheSwitch(t *testing.T) {
-	on := true
 	k := &keptCounter{dst: ipv4Dest(t, "127.0.0.1:1")}
 	// told and kept are counted under k.mu, where k.kept runs.
 	var told, kept int
@@ -321,7 +316,7 @@ func TestAnAcceptedConnectionTellsTheLearnStepItsRequestsUnderTheSwitch(t *testi
 		t.Fatal(err)
 	}
 	if err := p.WaitAccepted(context.Background(), 2); err != nil {
-		t.Fatalf("switch %v: WaitAccepted(2): %v", on, err)
+		t.Fatalf("switch %v: WaitAccepted(2): %v", true, err)
 	}
 	k.mu.Lock()
 	gotTold, gotKept := told, kept
@@ -329,11 +324,9 @@ func TestAnAcceptedConnectionTellsTheLearnStepItsRequestsUnderTheSwitch(t *testi
 	_ = c.Close()
 	stop()
 	want := 0
-	if on {
-		want = gotKept
-	}
+	want = gotKept
 	if gotKept != 1 || gotTold != want {
-		t.Fatalf("switch %v: %d of %d kept connections tell the learn step their requests, want %d of 1", on, gotTold, gotKept, want)
+		t.Fatalf("switch %v: %d of %d kept connections tell the learn step their requests, want %d of 1", true, gotTold, gotKept, want)
 	}
 }
 

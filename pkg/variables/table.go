@@ -553,7 +553,7 @@ func collides(inForce map[string]Binding, beside []Binding, b Binding, earlier [
 // BindAll and Bind refuse any other pair, and an adapter that checks a call
 // before it binds asks the same (http's and mongo's holdVariables).
 //
-// Under the proven switch, two bindings at words of values
+// two bindings at words of values
 // (each with its WordRun, the value span its word is in: WordRuns) are set
 // side by side at the word they share, each span at its own word
 // (WordRunAt), and each pair of words they both hold there is read live and

@@ -201,7 +201,6 @@ func TestUnmadeRecordedOutgoingCallEdgeCases(t *testing.T) {
 	})
 
 	t.Run("strict mode KEPLOY_PROVEN=1 still fails on unmade Kafka Produce", func(t *testing.T) {
-		provenOn(t, true)
 		h := newPartialRunHarness(t, 1, 0)
 		h.cases[0].Name = "post-api-v1-orders-3"
 		pinWindows(h)
