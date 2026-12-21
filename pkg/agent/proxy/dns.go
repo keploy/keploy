@@ -1606,7 +1606,8 @@ func (p *Proxy) defaultDNSResponse(question dns.Question) dnsCacheEntry {
 
 	case dns.TypeAAAA:
 		// When EnableIPv6Redirect is set, the BPF cgroup program rewrites
-		// v6 destinations (including ::1) to the v4-mapped proxy address,
+		// native IPv6 destinations (including ::1) to the proxy's native IPv6
+		// target (or v4-mapped on IPv4-only containers for dual-stack sockets),
 		// so it is safe — and in fact required on modern Linux distros
 		// where glibc prefers ::1 over 127.0.0.1 — to answer AAAA with
 		// the proxy's v6 address. Mirror the TypeA path symmetrically.

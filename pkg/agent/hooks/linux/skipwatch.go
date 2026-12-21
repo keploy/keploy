@@ -116,6 +116,7 @@ var programSkips = map[string]programSkip{
 	"k_bind6":            guardFree,
 	"k_connect4":         guardFree,
 	"k_connect6":         guardFree,
+	"k_setsockopt":       guardFree,
 	"k_dns_egress":       guardFree,
 	"k_dns_slot_filter":  guardFree,
 	"k_getpeername4":     guardFree,

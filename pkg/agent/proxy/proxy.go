@@ -3086,6 +3086,18 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 		}
 	}
 	p.Listener = listener
+	// Publish native ::1 to the kernel hooks ONLY when [::1] actually bound;
+	// if [::1] was skipped (OptionalV6 on an IPv6-disabled host), keep the
+	// IPv4-mapped fallback so BPF never redirects to an unbound ::1.
+	if setter, ok := p.DestInfo.(agent.ProxyLoopbackV6Setter); ok {
+		if err := setter.SetProxyLoopbackV6(listenerHasLoopbackV6(listener)); err != nil {
+			_ = listener.Close()
+			p.detachThenRemoveCA(ctx)
+			endListen()
+			readyChan <- err
+			return err
+		}
+	}
 	// The kernel's count is proven before the proxy says it is ready
 	// (accepts.go); the stop ends the proof.
 	p.canary(ctx, listener)
