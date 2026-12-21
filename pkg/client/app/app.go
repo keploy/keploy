@@ -1494,7 +1494,7 @@ func (a *App) sweepProjectEphemeralVolumes(project string) {
 		),
 	})
 	if err != nil {
-		a.logger.Debug("could not list the compose project's ephemeral volumes after down",
+		a.logger.Warn("could not list the compose project's ephemeral volumes after down",
 			zap.String("project", project), zap.Error(err))
 		return
 	}
@@ -1506,7 +1506,7 @@ func (a *App) sweepProjectEphemeralVolumes(project string) {
 			continue
 		}
 		if err := a.docker.VolumeRemove(ctx, v.Name, false); err != nil && !cerrdefs.IsNotFound(err) {
-			a.logger.Debug("could not remove an ephemeral compose volume after down",
+			a.logger.Warn("could not remove an ephemeral compose volume after down",
 				zap.String("project", project), zap.String("volume", v.Name), zap.Error(err))
 		}
 	}

@@ -6,11 +6,12 @@ import (
 	"slices"
 	"testing"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/volume"
-	"github.com/docker/docker/errdefs"
 	"go.keploy.io/server/v3/pkg/platform/docker"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // TestComposeDownReapsEphemeralProjectVolumesOnCLIPath verifies that on
@@ -123,22 +124,31 @@ func TestSweepProjectEphemeralVolumesDefenseInDepthAndResilience(t *testing.T) {
 				{Name: "proj_ephem_ok", Labels: map[string]string{"com.docker.compose.project": "proj", "io.keploy.ephemeral": "true"}},
 			},
 			removeErr: map[string]error{
-				"proj_ephem_conflict": errdefs.Conflict(errors.New("volume is in use")),
-				"proj_ephem_notfound": errdefs.NotFound(errors.New("no such volume")),
+				"proj_ephem_conflict": cerrdefs.ErrConflict,
+				"proj_ephem_notfound": cerrdefs.ErrNotFound,
 			},
 		}
-		a := &App{logger: zap.NewNop(), docker: d}
+		core, logs := observer.New(zap.WarnLevel)
+		a := &App{logger: zap.New(core), docker: d}
 		a.sweepProjectEphemeralVolumes("proj")
 
 		want := []string{"proj_ephem_conflict", "proj_ephem_notfound", "proj_ephem_ok"}
 		if !slices.Equal(d.removed, want) {
 			t.Fatalf("removed = %v, want %v", d.removed, want)
 		}
+		warns := logs.FilterMessage("could not remove an ephemeral compose volume after down").All()
+		if len(warns) != 1 {
+			t.Fatalf("VolumeRemove non-NotFound error emitted %d Warn logs, want 1 (conflict warned, NotFound silent)", len(warns))
+		}
+		if gotVol := warns[0].ContextMap()["volume"]; gotVol != "proj_ephem_conflict" {
+			t.Fatalf("Warn volume = %v, want proj_ephem_conflict", gotVol)
+		}
 	})
 
 	t.Run("VolumeList error and empty-project or nil-docker guards", func(t *testing.T) {
 		d := &unfilteredVolumeDocker{listErr: errors.New("daemon unavailable")}
-		a := &App{logger: zap.NewNop(), docker: d}
+		core, logs := observer.New(zap.WarnLevel)
+		a := &App{logger: zap.New(core), docker: d}
 		a.sweepProjectEphemeralVolumes("")
 		if d.listCalls != 0 {
 			t.Fatalf("empty project called VolumeList %d times, want 0", d.listCalls)
@@ -146,6 +156,9 @@ func TestSweepProjectEphemeralVolumesDefenseInDepthAndResilience(t *testing.T) {
 		a.sweepProjectEphemeralVolumes("proj")
 		if d.listCalls != 1 || len(d.removed) != 0 {
 			t.Fatalf("listCalls=%d removed=%v, want 1 and empty", d.listCalls, d.removed)
+		}
+		if n := logs.FilterMessage("could not list the compose project's ephemeral volumes after down").Len(); n != 1 {
+			t.Fatalf("VolumeList error emitted %d Warn logs, want 1", n)
 		}
 		(&App{logger: zap.NewNop()}).sweepProjectEphemeralVolumes("proj")
 	})
