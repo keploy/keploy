@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"weak"
@@ -22,6 +23,8 @@ import (
 	setfile "go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml/testdb"
 	"go.keploy.io/server/v3/pkg/templates"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // lazyFakes runs every suite whose TestDB is prTestDB with its sets read one
@@ -29,6 +32,24 @@ import (
 // so the whole RunTestSet suite can be run in both modes. Off, prTestDB
 // declines the index and every set is read whole, as before.
 var lazyFakes = os.Getenv("KEPLOY_TEST_LAZY_CASES") == "1"
+
+func init() {
+	if lazyFakes {
+		// Every TestDB of these suites that can index is given as the index,
+		// as a caller hands one over (LazyRun.Index).
+		testIndexerOf = func(db TestDB) TestCaseIndexer {
+			ix, _ := db.(TestCaseIndexer)
+			return ix
+		}
+	}
+}
+
+// useLazyDB makes r read its sets through db, given explicitly as its index
+// (LazyRun.Index).
+func useLazyDB(r *Replayer, db *lazyDB) {
+	r.testDB = db
+	r.SetLazyRun(LazyRun{Index: db})
+}
 
 // TestCaseIndex is prTestDB's index when lazyFakes is on.
 func (f *prTestDB) TestCaseIndex(_ context.Context, _ string, note func(*models.TestCase)) ([]*models.TestCase, bool, error) {
@@ -46,7 +67,7 @@ func (f *prTestDB) GetTestCase(_ context.Context, _ string, name string) (*model
 
 // The harness's DBs that change what a set holds (GetTestCases) index what
 // they hold: an index promoted from the prTestDB they embed would read every
-// set as prTestDB's (testCaseIndexer's note on wrappers).
+// set as prTestDB's (TestCaseIndexer's note on wrappers).
 func (d noCasesIn) TestCaseIndex(ctx context.Context, set string, note func(*models.TestCase)) ([]*models.TestCase, bool, error) {
 	cases, err := d.GetTestCases(ctx, set)
 	return indexOfSet(cases, note, err)
@@ -107,7 +128,7 @@ func wholeCopyOf(cases []*models.TestCase, name string) (*models.TestCase, error
 // whole, today's path.
 type eagerOnly struct{ TestDB }
 
-// lazyDB is a TestDB with the index (testCaseIndexer) on always. It counts
+// lazyDB is a TestDB with the index (TestCaseIndexer) on always. It counts
 // the reads of each kind, and, with trackLive, how many test cases read
 // whole are still reachable when the next one is read.
 type lazyDB struct {
@@ -293,7 +314,7 @@ func TestRunTestSetLazyMatchesEager(t *testing.T) {
 			lazy.instr.cases = eager.cases
 			sc.tune(lazy)
 			db := &lazyDB{prTestDB: prTestDB{cases: eager.cases}}
-			lazy.replayer.testDB = db
+			useLazyDB(lazy.replayer, db)
 			lazyStatus := lazy.run(t)
 
 			if db.indexCalls != 1 || db.wholeCalls != 0 {
@@ -340,6 +361,9 @@ func TestRunTestSetLazyTemplatedMatchesEager(t *testing.T) {
 		cs := cases()
 		h := newTmplHarness(t, conf, cs, nil)
 		h.r.testDB = db(cs)
+		if l, ok := h.r.testDB.(*lazyDB); ok {
+			h.r.SetLazyRun(LazyRun{Index: l})
+		}
 		return h.run(t), h.report
 	}
 	eagerStatus, eager := run(func(cs []*models.TestCase) TestDB { return eagerOnly{&prTestDB{cases: cs}} })
@@ -378,7 +402,7 @@ func TestRunTestSetLazyRefusedSetMatchesEager(t *testing.T) {
 
 	lazy := newPartialRunHarness(t, 3, 0)
 	db := &lazyDB{prTestDB: prTestDB{cases: eager.cases}, interrupted: true}
-	lazy.replayer.testDB = db
+	useLazyDB(lazy.replayer, db)
 	lazyStatus := lazy.run(t)
 	if lazyStatus != models.TestSetStatusFailed {
 		t.Fatalf("an interrupted set ended %s; want FAILED", lazyStatus)
@@ -417,7 +441,7 @@ func TestRunTestSetLazyHoldsOneCaseAtATime(t *testing.T) {
 	h := newPartialRunHarness(t, 8, 0)
 	h.streaming("test-7")
 	db := &lazyDB{prTestDB: prTestDB{cases: h.cases}, trackLive: true}
-	h.replayer.testDB = db
+	useLazyDB(h.replayer, db)
 	if status := h.run(t); status != models.TestSetStatusPassed {
 		t.Fatalf("the set ended %s; want PASSED", status)
 	}
@@ -438,7 +462,7 @@ func TestRunTestSetLazyOffUnderRetryPassing(t *testing.T) {
 	h := newPartialRunHarness(t, 3, 0)
 	h.replayer.config.RetryPassing = true
 	db := &lazyDB{prTestDB: prTestDB{cases: h.cases}}
-	h.replayer.testDB = db
+	useLazyDB(h.replayer, db)
 	h.run(t)
 	if db.indexCalls != 0 || db.wholeCalls != 1 || db.totalLoads() != 0 {
 		t.Fatalf("under RetryPassing the run read the index %d times, the set whole %d times and %d test cases one at a time; want 0, 1, 0",
@@ -463,7 +487,7 @@ func TestRunTestSetLazyChangedFileFailsAlone(t *testing.T) {
 		}
 		return tc, nil
 	}
-	h.replayer.testDB = db
+	useLazyDB(h.replayer, db)
 	ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
 	defer cancel()
 	status, err := h.replayer.RunTestSet(ctx, "test-set-0", "test-run-0", false)
@@ -685,7 +709,7 @@ func TestRunTestSetLazyKeepsWhatTheHooksChange(t *testing.T) {
 	lazy.replayer.config.Test.BasePath = base
 	lazy.replayer.hookImpl = caseChangingHooks{}
 	db := &lazyDB{prTestDB: prTestDB{cases: lazyCases}}
-	lazy.replayer.testDB = db
+	useLazyDB(lazy.replayer, db)
 	lazyStatus := lazy.run(t)
 
 	assertSameRun(t, eagerStatus, lazyStatus, eager.report, lazy.report)
@@ -725,7 +749,7 @@ func TestRunTestSetLazyUnreadableLastTestLeavesTheHeaderToTheOneBefore(t *testin
 				}
 				return tc, nil
 			}
-			h.replayer.testDB = db
+			useLazyDB(h.replayer, db)
 			h.run(t)
 			if !reflect.DeepEqual(last, []string{"test-3"}) {
 				t.Fatalf("sent as the run's last: %v; want [test-3], the last test case the run sends", last)
@@ -762,11 +786,11 @@ func TestRunTestSetLazyTestCaseTheCheckCannotReadFailsUnsent(t *testing.T) {
 	// The check's read (the first) fails; the run's would not.
 	db.change = func(name string, n int, tc *models.TestCase) (*models.TestCase, error) {
 		if name == "test-1" && n == 1 {
-			return nil, errors.New("read test-1.yaml: input/output error")
+			return nil, fmt.Errorf("failed to read test case: %w", &fs.PathError{Op: "read", Path: "test-1.yaml", Err: syscall.EIO})
 		}
 		return tc, nil
 	}
-	h.r.testDB = db
+	useLazyDB(h.r, db)
 	h.run(t)
 	res := resultsOf(h.report.results)
 	r := res["test-1"]
@@ -803,7 +827,7 @@ func TestRunTestSetLazyLastTestIsSentFromItsOneRead(t *testing.T) {
 				}
 				return tc, nil
 			}
-			h.replayer.testDB = db
+			useLazyDB(h.replayer, db)
 			if status := h.run(t); status != models.TestSetStatusPassed {
 				t.Fatalf("the set ended %s; want PASSED", status)
 			}
@@ -832,7 +856,7 @@ func TestRunTestSetLazyBodiesChangedAfterTheCheckFailUnsent(t *testing.T) {
 			}
 			return tc, nil
 		}
-		h.replayer.testDB = db
+		useLazyDB(h.replayer, db)
 		h.run(t)
 		assertFailedUnsentChanged(t, resultsOf(h.report.results)["test-2"])
 		if slices.Contains(sent, "test-2") {
@@ -868,7 +892,7 @@ func TestRunTestSetLazyBodiesChangedAfterTheCheckFailUnsent(t *testing.T) {
 				}
 				return tc, nil
 			}
-			h.r.testDB = db
+			useLazyDB(h.r, db)
 			h.run(t)
 			r := resultsOf(h.report.results)["test-1"]
 			if !changed {
@@ -921,7 +945,7 @@ func TestRunTestSetLazyIndexFieldsChangedAfterLoadFailUnsent(t *testing.T) {
 				}
 				return tc, nil
 			}
-			h.replayer.testDB = db
+			useLazyDB(h.replayer, db)
 			h.run(t)
 			r := resultsOf(h.report.results)["test-2"]
 			if c.change == nil {
@@ -938,5 +962,106 @@ func TestRunTestSetLazyIndexFieldsChangedAfterLoadFailUnsent(t *testing.T) {
 				t.Errorf("test-2 was sent with %s changed", c.name)
 			}
 		})
+	}
+}
+
+// A test case whose file keploy cannot read (too many open files, a
+// permission) fails as a read error, not as a change: the log and the
+// reason say keploy could not read it, and never ask the user to stop
+// editing a file nobody edited. A file gone is a change.
+func TestRunTestSetLazyReadErrorIsNotAChange(t *testing.T) {
+	h := newPartialRunHarness(t, 3, 0)
+	core, logs := observer.New(zap.InfoLevel)
+	h.replayer.logger = zap.New(core)
+	db := &lazyDB{prTestDB: prTestDB{cases: h.cases}}
+	db.change = func(name string, _ int, tc *models.TestCase) (*models.TestCase, error) {
+		switch name {
+		case "test-2":
+			return nil, fmt.Errorf("failed to read test case %q: %w", name, &fs.PathError{Op: "open", Path: "test-2.yaml", Err: syscall.EMFILE})
+		case "test-3":
+			return nil, fmt.Errorf("failed to read test case %q: %w", name, &fs.PathError{Op: "open", Path: "test-3.yaml", Err: fs.ErrNotExist})
+		}
+		return tc, nil
+	}
+	useLazyDB(h.replayer, db)
+	h.run(t)
+	res := resultsOf(h.report.results)
+	if why := res["test-2"].TemplateFailures; len(why) != 1 || !strings.Contains(why[0].Why, errTestCaseUnread.Error()) || strings.Contains(why[0].Why, errTestCaseChanged.Error()) {
+		t.Errorf("test-2, its file unreadable: %+v; want the read error, not a change", why)
+	}
+	if why := res["test-3"].TemplateFailures; len(why) != 1 || !strings.Contains(why[0].Why, errTestCaseChanged.Error()) {
+		t.Errorf("test-3, its file gone: %+v; want a change", why)
+	}
+	if n := logs.FilterMessage("failed the test without sending it: keploy could not read its file").Len(); n != 1 {
+		t.Errorf("logged the read error %d times; want once", n)
+	}
+	if n := logs.FilterMessage("failed the test without sending it: its file changed after the test set loaded").Len(); n != 1 {
+		t.Errorf("logged a change %d times; want once (test-3's)", n)
+	}
+}
+
+// filteringTestDB is a TestDB that wraps the yaml test store by embedding it
+// and changes what GetTestCases gives, as a program that embeds the replayer
+// may (a test it must not replay left out): the store's index is promoted
+// through the embedding.
+type filteringTestDB struct {
+	*testdb.TestYaml
+	leaveOut string
+}
+
+func (d *filteringTestDB) GetTestCases(ctx context.Context, set string) ([]*models.TestCase, error) {
+	all, err := d.TestYaml.GetTestCases(ctx, set)
+	return slices.DeleteFunc(all, func(tc *models.TestCase) bool { return tc.Name == d.leaveOut }), err
+}
+
+// A TestDB that embeds the yaml store and overrides GetTestCases keeps its
+// override: the index the embedding promotes is never taken from the TestDB,
+// only from a caller that hands one over (LazyRun.Index).
+func TestRunTestSetLazyNeverTakesAnIndexFromTheTestDB(t *testing.T) {
+	saved := testIndexerOf
+	testIndexerOf = nil
+	t.Cleanup(func() { testIndexerOf = saved })
+
+	h := newPartialRunHarness(t, 3, 0)
+	store := testdb.New(prLogger(), t.TempDir())
+	for _, tc := range h.cases {
+		if err := store.InsertTestCase(context.Background(), tc, "test-set-0", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db := &filteringTestDB{TestYaml: store, leaveOut: "test-2"}
+	if _, promoted := any(db).(TestCaseIndexer); !promoted {
+		t.Fatal("the wrapper does not have the embedded store's index: the test would prove nothing")
+	}
+	// As a program that embeds the replayer builds it.
+	r := NewReplayer(prLogger(), db, h.replayer.mockDB, h.replayer.reportDB, h.replayer.mappingDB, h.replayer.testSetConf,
+		h.replayer.telemetry, h.replayer.instrumentation, nil, h.replayer.config).(*Replayer)
+	if r.indexer() != nil {
+		t.Fatal("a replayer built with a TestDB that can index reads its sets lazily without being asked to")
+	}
+	h.replayer.testDB = db
+	h.run(t)
+	res := resultsOf(h.report.results)
+	if _, ran := res["test-2"]; ran {
+		t.Errorf("test-2, which the TestDB's GetTestCases leaves out, was run: %+v", res["test-2"])
+	}
+	if len(res) != 2 {
+		t.Errorf("results for %v; want test-1 and test-3", slices.Sorted(maps.Keys(res)))
+	}
+}
+
+// SetTestHooks and SetReportDB turn the result spill off: the caller that
+// asked for it vouched for the hooks and the ReportDB it had then.
+func TestSetLazyRunSpillOffWithOtherHooksOrReportDB(t *testing.T) {
+	r := &Replayer{}
+	r.SetLazyRun(LazyRun{SpillResultBodies: true})
+	r.SetTestHooks(prHooks{})
+	if r.lazyRun.SpillResultBodies {
+		t.Error("the spill stayed on with other hooks")
+	}
+	r.SetLazyRun(LazyRun{SpillResultBodies: true})
+	r.SetReportDB(&prReportDB{})
+	if r.lazyRun.SpillResultBodies {
+		t.Error("the spill stayed on with another ReportDB")
 	}
 }

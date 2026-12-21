@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"io/fs"
 	"iter"
 	"reflect"
 
@@ -16,19 +17,19 @@ import (
 	"go.uber.org/zap"
 )
 
-// testCaseIndexer is an optional capability on TestDB: a test set's test
-// cases without their bodies, and one test case whole by its name
-// (testdb.TestYaml). RunTestSet then holds the index for the whole set and
-// one test case whole at a time, the one it sends, instead of every request
-// and response of the set at once. It is asserted, never added to TestDB:
-// other programs implement TestDB, and one that does not implement this runs
-// every set as it always has (GetTestCases).
+// TestCaseIndexer reads a test set's test cases without their bodies, and
+// one test case whole by its name (testdb.TestYaml implements it). Given to
+// the replayer explicitly (LazyRun.Index), RunTestSet holds the index for the
+// whole set and one test case whole at a time, the one it sends, instead of
+// every request and response of the set at once.
 //
-// A TestDB that wraps another and changes what GetTestCases returns (a
-// filter, a decryption) must not let this capability through from the store
-// it wraps, by embedding it: the run would read the store's test cases, not
-// the wrapper's.
-type testCaseIndexer interface {
+// It is never taken from the TestDB by a type assertion: a TestDB that wraps
+// testdb.TestYaml by embedding it and changes what GetTestCases returns (a
+// filter, a decryption, noise it strips) would have the embedded store's
+// index promoted, and the run would read the store's test cases, not the
+// wrapper's. The caller that hands it over vouches that it gives the test
+// cases the replayer's TestDB.GetTestCases gives.
+type TestCaseIndexer interface {
 	// TestCaseIndex is GetTestCases, in its order, with each test case's
 	// bodies left out (testdb.IndexCopy): every field a set reads of all its
 	// test cases at once is there, and a streamed response holds one empty
@@ -46,11 +47,32 @@ type testCaseIndexer interface {
 // index read: its file was removed, rewritten or replaced while the set ran.
 var errTestCaseChanged = errors.New("the test case's file changed after the test set loaded")
 
+// errTestCaseUnread is why a test case is not sent that keploy could not
+// read again: an error reading its file (permissions, too many open files,
+// an I/O error), not a change to it.
+var errTestCaseUnread = errors.New("keploy could not read the test case's file again")
+
+// readError is why a read of a test case's file whole failed: the file gone,
+// or holding no test case keploy can decode, is a change to it
+// (errTestCaseChanged); an error of the file system reading it (a
+// fs.PathError, other than the file being gone) is a read error
+// (errTestCaseUnread).
+func readError(err error) error {
+	var pathErr *fs.PathError
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("%w: its file is gone: %w", errTestCaseChanged, err)
+	case errors.As(err, &pathErr):
+		return fmt.Errorf("%w: %w", errTestCaseUnread, err)
+	}
+	return fmt.Errorf("%w: its file no longer holds a test case keploy can read: %w", errTestCaseChanged, err)
+}
+
 // lazyCases reads a set's test cases one at a time, whole, as the set runs
-// them, from the index RunTestSet holds (testCaseIndexer). nil is a set read
+// them, from the index RunTestSet holds (TestCaseIndexer). nil is a set read
 // whole: every method then gives back the test case it is given.
 type lazyCases struct {
-	db        testCaseIndexer
+	db        TestCaseIndexer
 	testSetID string
 	logger    *zap.Logger
 	// templated names each test case a body of which holds template text
@@ -128,16 +150,63 @@ func bodiesHash(seed maphash.Seed, tc *models.TestCase) uint64 {
 	return h.Sum64()
 }
 
+// indexer is the index the caller gave (LazyRun.Index), or, in this
+// package's tests only, testIndexerOf's.
+func (r *Replayer) indexer() TestCaseIndexer {
+	if r.lazyRun.Index != nil {
+		return r.lazyRun.Index
+	}
+	if testIndexerOf != nil {
+		return testIndexerOf(r.testDB)
+	}
+	return nil
+}
+
+// testIndexerOf is nil outside this package's tests, which set it to run
+// every suite with its sets read one test case at a time
+// (KEPLOY_TEST_LAZY_CASES=1).
+var testIndexerOf func(TestDB) TestCaseIndexer
+
+// LazyRun is how RunTestSet holds a test set while it runs, which a caller
+// that built the replayer's TestDB, hooks and ReportDB sets explicitly
+// (Replayer.SetLazyRun); the zero value is today's run, the set read whole
+// and every result held whole until its report is written.
+type LazyRun struct {
+	// Index, when set, reads each set's test cases one at a time
+	// (TestCaseIndexer): it must give the test cases the replayer's
+	// TestDB.GetTestCases gives.
+	Index TestCaseIndexer
+	// SpillResultBodies keeps each test result's bodies (the request and
+	// response sent and got, a body row's expected and actual) in a file
+	// beside the test sets while its set runs, not in memory
+	// (models.ResultBodySpill): the results the set holds until its report
+	// is written hold none. The ReportDB puts them back as it writes each
+	// result (models.TestResult.RestoreBodies; the yaml reportdb does).
+	// The caller vouches that the hooks do not read a result's bodies after
+	// it is reported live: BeforeTestResult, and AfterTestCaseRun for a
+	// verdict reported only as the set ends, get results whose bodies are in
+	// the file (TestResult.Bodies), which RestoreBodies reads back. Off under
+	// RetryPassing.
+	SpillResultBodies bool
+}
+
+// SetLazyRun sets how RunTestSet holds each test set (LazyRun). SetTestHooks
+// and SetReportDB turn SpillResultBodies off: what the caller vouched for was
+// the hooks and the ReportDB it had then.
+func (r *Replayer) SetLazyRun(o LazyRun) {
+	r.lazyRun = o
+}
+
 // setCasesOf reads testSetID's test cases: the index and a lazyCases to read
-// each whole from when the TestDB can (testCaseIndexer) and the run allows
-// it, else every test case whole (GetTestCases) and a nil lazyCases.
+// each whole from when the caller gave an index (LazyRun.Index) and the run
+// allows it, else every test case whole (GetTestCases) and a nil lazyCases.
 //
 // RetryPassing reads the set whole: a retry cycle sends again the test case
 // the first cycle sent, which BeforeTestCaseRun changed in place and which
 // must not run through it twice (TestCaseMutator); read again from its file,
 // it would be sent without what the hook did.
 func (r *Replayer) setCasesOf(ctx context.Context, testSetID string) ([]*models.TestCase, *lazyCases, error) {
-	if db, ok := r.testDB.(testCaseIndexer); ok && !r.config.RetryPassing {
+	if db := r.indexer(); db != nil && !r.config.RetryPassing {
 		templated := map[string]bool{}
 		cases, indexed, err := db.TestCaseIndex(ctx, testSetID, func(tc *models.TestCase) {
 			if templates.BodiesHoldTemplateText(tc) {
@@ -167,7 +236,7 @@ func (l *lazyCases) whole(ctx context.Context, slim *models.TestCase) (*models.T
 	l.loads++
 	tc, err := l.db.GetTestCase(ctx, l.testSetID, slim.Name)
 	if err != nil {
-		return nil, fmt.Errorf("%w: keploy could not read it again: %w", errTestCaseChanged, err)
+		return nil, readError(err)
 	}
 	if tc == nil {
 		return nil, fmt.Errorf("%w: its file holds no test case now", errTestCaseChanged)
@@ -390,4 +459,39 @@ func indexed(byName map[string]*models.TestCase, tc *models.TestCase) *models.Te
 		return slim
 	}
 	return tc
+}
+
+// resultSpillOf is the spill the running set keeps its results' bodies in
+// (LazyRun.SpillResultBodies), in a file in the keploy directory: nil, and
+// each result kept whole, when the caller did not ask for one, under
+// RetryPassing (whose drain reports each verdict as the set ends), or when
+// the file cannot be made.
+func (r *Replayer) resultSpillOf(testSetID string) *models.ResultBodySpill {
+	if !r.lazyRun.SpillResultBodies || r.config.RetryPassing {
+		return nil
+	}
+	spill, err := models.NewResultBodySpill(r.config.Path)
+	if err != nil {
+		r.logger.Warn("keploy keeps this test set's results whole in memory: it could not make the file it keeps their bodies in",
+			zap.String("testset", testSetID), zap.Error(err),
+			zap.String("next_step", "make the keploy directory writable to keep result bodies out of memory"))
+		return nil
+	}
+	return spill
+}
+
+// spilled is res with its bodies in the running set's spill (r.spill), or
+// res itself when there is none, or the spill fails (then res is kept whole,
+// as without one).
+func (r *Replayer) spilled(res *models.TestResult) *models.TestResult {
+	if r.spill == nil || res == nil || res.Bodies != nil {
+		return res
+	}
+	out, err := r.spill.Take(res)
+	if err != nil {
+		r.logger.Debug("a test result is kept whole in memory: its bodies could not be kept in the spill file",
+			zap.String("testcase", res.TestCaseID), zap.Error(err))
+		return res
+	}
+	return &out
 }

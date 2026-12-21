@@ -131,6 +131,27 @@ jobs:
 
   # Learn proven-mode cache/lazy sweeps, learn-tracker -race rows, and the
   # large-stream HTTP learn memory-bound legs.
+  # The replay package's suites read each test set whole through the fakes
+  # most of them use, while keploy's CLI reads a set one test case at a time
+  # (replay.LazyRun). KEPLOY_TEST_LAZY_CASES=1 gives every fake TestDB that
+  # can index to the replayer as its index, so every RunTestSet suite runs
+  # lazily too: a step of the run that reads a body the index leaves out, or
+  # keeps a test case it read whole, passes the plain run and fails this one.
+  replay-lazy-cases:
+    timeout-minutes: 25
+    name: go-test-replay-lazy-cases
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/go-test-setup
+
+      - name: Running the replay suites with each set read lazily
+        run: KEPLOY_TEST_LAZY_CASES=1 go test -count=1 -timeout 20m ./pkg/service/replay/
+
   learn-modes:
     timeout-minutes: 35
     name: go-test-learn-modes

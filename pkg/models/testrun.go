@@ -299,6 +299,12 @@ type TestResult struct {
 	// and, when active, the instant the application's clock was frozen to.
 	// Absent when not recorded.
 	ClockFreeze *ClockFreezeInfo `json:"clock_freeze,omitempty" yaml:"clock_freeze,omitempty"`
+	// Bodies, when not nil, says where a replay that keeps result bodies off
+	// the heap while their set runs (replay.LazyRun.SpillResultBodies) put
+	// this result's: its Req, Res and gRPC bodies and its body rows'
+	// Expected and Actual are empty until RestoreBodies puts them back. A
+	// ReportDB writes a result after RestoreBodies. Never stored.
+	Bodies *SpilledBodies `json:"-" yaml:"-" bson:"-"`
 }
 
 // AppliedTransform records one declarative replay transform applied during a

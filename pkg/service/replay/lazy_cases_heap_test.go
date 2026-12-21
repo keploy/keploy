@@ -73,6 +73,7 @@ func TestRunTestSetLazyHeapHeldByTestCases(t *testing.T) {
 		h.replayer.hookImpl = hooks
 		if lazy {
 			h.replayer.testDB = db
+			h.replayer.SetLazyRun(LazyRun{Index: db})
 		} else {
 			h.replayer.testDB = eagerOnly{db}
 		}

@@ -956,6 +956,11 @@ type Replayer struct {
 	// absentExcused tracks per-set absent header reasons and excused
 	// test-response headers for TestReport.ExcusedAbsentHeaders.
 	absentExcused absentExcusedState
+	// lazyRun is how RunTestSet holds each set (SetLazyRun).
+	lazyRun LazyRun
+	// spill keeps the bodies of the running set's results in a file
+	// (LazyRun.SpillResultBodies); nil keeps them in memory.
+	spill *models.ResultBodySpill
 	// wholeSetIdx indexes the current test set's full mock lookup and test
 	// ownership so miss next steps and failure blame lines can name the
 	// recording test/mock across the whole set (whole_set_lookup.go).
@@ -1078,6 +1083,8 @@ func (r *Replayer) SetTestHooks(testHooks TestHooks) {
 		return
 	}
 	r.hookImpl = testHooks
+	// The spill was vouched for with the hooks there were (LazyRun).
+	r.lazyRun.SpillResultBodies = false
 }
 
 func (r *Replayer) GetTestHooks() TestHooks {
@@ -1092,6 +1099,8 @@ func (r *Replayer) SetReportDB(reportDB ReportDB) {
 		return
 	}
 	r.reportDB = reportDB
+	// The spill was vouched for with the ReportDB there was (LazyRun).
+	r.lazyRun.SpillResultBodies = false
 }
 
 // GetReportDB returns the report store currently installed on the replayer.
@@ -2447,15 +2456,22 @@ func (r *Replayer) failUnsentTest(ctx context.Context, testRunID, testSetID stri
 
 // failUnreadTest fails, unsent, a test case keploy could not send as the set
 // loaded it (lazyCases.read): its file was removed or changed after the set
-// loaded, or the template check could not read it. The set goes on with its other test cases. tc is its
+// loaded (errTestCaseChanged, errBodiesChanged), or keploy could not read it
+// (errTestCaseUnread), each said as what it is. The set goes on with its other test cases. tc is its
 // index entry: the result holds its request without the body, and no
 // comparison, as a refused test case's does (refusedResult, filed under
 // TEST_CASE_REFUSED with the reason).
 func (r *Replayer) failUnreadTest(ctx context.Context, testRunID, testSetID string, tc *models.TestCase, why error) error {
-	utils.LogError(r.logger, why, "failed the test without sending it: its file changed after the test set loaded",
+	msg, next := "failed the test without sending it: its file changed after the test set loaded",
+		"leave the test set's files as they are while keploy test runs it, then run keploy test again"
+	if errors.Is(why, errTestCaseUnread) {
+		msg, next = "failed the test without sending it: keploy could not read its file",
+			"check the file's permissions, the disk and the open-file limit (ulimit -n), then run keploy test again"
+	}
+	utils.LogError(r.logger, why, msg,
 		zap.String("testset", testSetID),
 		zap.String("testcase", tc.Name),
-		zap.String("next_step", "leave the test set's files as they are while keploy test runs it, then run keploy test again"))
+		zap.String("next_step", next))
 	failures := []models.TemplateFailure{{
 		Where:   "test case " + tc.Name,
 		Why:     why.Error(),
@@ -2641,7 +2657,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// Kept until the set ends: the index entry of a test case read
 		// whole (indexByName), never its bodies. Reported live, below,
 		// whole, as it was sent.
-		settledVerdicts[tc.Name] = settledVerdict{tc: indexed(indexByName, tc), result: res}
+		// Not kept when the set keeps its results' bodies in a file
+		// (r.spill): that run reports each verdict below, as it settles
+		// (no RetryPassing), so the drain has none to send.
+		if r.spill == nil {
+			settledVerdicts[tc.Name] = settledVerdict{tc: indexed(indexByName, tc), result: res}
+		}
 		// REPORTED AS IT SETTLES, in test order, on a live context.
 		//
 		// Collecting every verdict and draining them from the defer meant the
@@ -2733,6 +2754,17 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	if err != nil {
 		return models.TestSetStatusFailed, fmt.Errorf("failed to get test cases: %w", err)
 	}
+	// The bodies of the set's results, kept in a file while the set runs
+	// (LazyRun.SpillResultBodies), until its report is written; nil keeps
+	// each result whole in memory.
+	spill := r.resultSpillOf(testSetID)
+	r.spill = spill
+	defer func() {
+		r.spill = nil
+		if err := spill.Close(); err != nil {
+			r.logger.Debug("failed to remove the file a test set's result bodies were kept in", zap.String("testset", testSetID), zap.Error(err))
+		}
+	}()
 	if lazy != nil {
 		indexByName = make(map[string]*models.TestCase, len(testCases))
 		for _, tc := range testCases {
@@ -5650,7 +5682,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					if testStatus == models.TestStatusObsolete {
 						testCaseResult.FailureInfo.MappingStale = mappingStaleReason
 					}
-					finalTestCaseResults.put(testCase.Name, testCaseResult)
+					// Held until the pass ends: without its bodies when
+					// they are kept in a file (r.spill).
+					finalTestCaseResults.put(testCase.Name, r.spilled(testCaseResult))
 					recordVerdict(testCase, testCaseResult)
 				} else {
 					utils.LogError(r.logger, nil, "test case result is nil")
@@ -5736,6 +5770,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			internalFailure = fmt.Errorf("failed to insert final test case result: %w", err)
 			testSetStatus = models.TestSetStatusInternalErr
 		}
+	}
+	// Written, so held only by the store from here, when the set keeps
+	// results without their bodies (r.spill): the pass's rows would otherwise
+	// be held twice until the set ends.
+	if r.spill != nil {
+		finalTestCaseResults = newJudgedRows()
 	}
 
 	if loopErr != nil {
