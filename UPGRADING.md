@@ -19,6 +19,11 @@ legacy fuzzy-matching path and the `KEPLOY_PROVEN` switch have been removed.
    - Existing pre-flip recordings without a `.proven-migrated` marker are
      automatically migrated on first replay (one-time learn pass writing
      `.proven-migrated` so subsequent runs fail closed on genuine regressions).
+   - Pre-2025 HTTP/1.1 recordings that omitted the `Host` header (path-only
+     URLs with no recorded destination) automatically backfill `Host` from
+     the live outgoing destination during that migration pass with a one-line
+     notice naming the test set; every replay after enforces strict `Host`
+     matching.
 3. **No escape hatch (`KEPLOY_PROVEN=0`, `KEPLOY_STRICT_MOCK_WINDOW=0` removed):**
    - `KEPLOY_PROVEN` and `KEPLOY_STRICT_MOCK_WINDOW` are no longer read to
      disable proven exact serving or strict per-test mock window containment.

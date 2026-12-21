@@ -3593,6 +3593,19 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 		comparedPool = diag.pool
 	}
 	comparedDests := comparedDestinations(comparedPool, candidateCount)
+	if diag != nil && diag.live != nil && diag.live.host != "" {
+		var legacyHostless int
+		for _, m := range httpMocks {
+			if isLegacyHostlessHTTP11(m) {
+				legacyHostless++
+			}
+		}
+		if legacyHostless > 0 && h.Logger != nil {
+			h.Logger.Warn("pre-2025 HTTP/1.1 recording lacks a recorded Host header/destination; run 'keploy record' (or allow first-replay automatic migration) to backfill Host or re-record",
+				zap.Int("hostless_http11_mocks", legacyHostless),
+				zap.String("live_host", diag.live.host))
+		}
+	}
 
 	// Pick the candidate to diff against. Preference order:
 	//  1. a schema-match survivor (method+path+keys already matched — the

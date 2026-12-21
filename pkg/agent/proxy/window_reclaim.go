@@ -403,6 +403,7 @@ func mockStateDeleted(mock *models.Mock) models.MockState {
 		Variables:        variablesOf(mock.Spec),
 		Clocks:           clocksOf(mock.Spec),
 		Binds:            bindsOf(mock.Spec),
+		LearnedHost:      mock.Spec.LearnedHost(),
 	}
 }
 

@@ -168,6 +168,17 @@ func MergeLearned(mock *models.Mock, st models.MockState, binds models.MockVaria
 			delete(mock.Spec.ReqBodyNoise, k)
 		}
 	}
+	if st.LearnedHost != "" && mock.Kind == models.HTTP && mock.Spec.HTTPReq != nil {
+		if _, hasDest := mock.RecordedDestination(); !hasDest {
+			hdr := make(map[string]string, len(mock.Spec.HTTPReq.Header)+1)
+			for k, v := range mock.Spec.HTTPReq.Header {
+				hdr[k] = v
+			}
+			hdr["Host"] = st.LearnedHost
+			mock.Spec.HTTPReq.Header = hdr
+			added = append(added, "header.host (legacy migration)")
+		}
+	}
 	sort.Strings(added)
 	return added
 }
@@ -370,7 +381,7 @@ func FoldLearned(states map[string]models.MockState) (map[string]models.MockStat
 	withLearning := make(map[string]models.MockState)
 	binds := map[string]models.MockVariables{}
 	for name, st := range states {
-		if len(st.ReqBodyNoise) > 0 || len(st.Variables) > 0 || len(st.Clocks) > 0 {
+		if len(st.ReqBodyNoise) > 0 || len(st.Variables) > 0 || len(st.Clocks) > 0 || st.LearnedHost != "" {
 			withLearning[name] = st
 		}
 		for target, vs := range st.Binds {

@@ -4902,6 +4902,7 @@ func (m *MockManager) noteExactReusableUsed(mk *models.Mock) {
 		Variables:        variablesOf(mk.Spec),
 		Clocks:           clocksOf(mk.Spec),
 		Binds:            bindsOf(mk.Spec),
+		LearnedHost:      mk.Spec.LearnedHost(),
 		LearnedAfterEnd:  m.learnedAfterEndNamed(mk),
 	}, 0); err != nil && m.logger != nil {
 		m.logger.Error("failed to flag mock as used", zap.Error(err))
@@ -4920,6 +4921,7 @@ func (m *MockManager) noteExactServed(owned, served *models.Mock) {
 	state.Variables = variablesOf(served.Spec)
 	state.Clocks = clocksOf(served.Spec)
 	state.Binds = bindsOf(served.Spec)
+	state.LearnedHost = served.Spec.LearnedHost()
 	state.LearnedAfterEnd = m.learnedAfterEnd(m.servedAs(owned), served)
 	if err := m.flagMockAsUsed(state, 0); err != nil && m.logger != nil {
 		m.logger.Error("failed to flag mock as used", zap.Error(err))

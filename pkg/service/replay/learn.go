@@ -104,6 +104,16 @@ func (r *Replayer) persistLearned(ctx context.Context, testSetID string, consume
 		r.logger.Info("learned fields that changed between record and replay",
 			zap.String("testSetID", testSetID), zap.String("test", line.test), zap.Strings("fields", line.fields))
 	}
+	var migratedHostMocks int
+	for _, fields := range added {
+		if slices.Contains(fields, "header.host (legacy migration)") {
+			migratedHostMocks++
+		}
+	}
+	if migratedHostMocks > 0 {
+		r.logger.Info("migrated pre-2025 host-less HTTP/1.1 recording: backfilled Host header from live destination (subsequent replays use strict Host matching)",
+			zap.String("testSetID", testSetID), zap.Int("mocks", migratedHostMocks))
+	}
 	learn.SayLearnedElsewhere(r.logger, taught, voided, owner, r.exact.isWorker, zap.String("testSetID", testSetID))
 	return nil
 }
