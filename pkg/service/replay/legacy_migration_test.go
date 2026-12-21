@@ -546,7 +546,7 @@ spec:
 		t.Fatalf("expected 1 reloaded PostgresV3 mock, got %d", len(all))
 	}
 	gotLits := all[0].Spec.PostgresV3.Query.Literals
-	if len(gotLits) != 1 || gotLits[0].Null || gotLits[0].Value != "alice" {
+	if len(gotLits) != 1 || gotLits[0].IsNull() || gotLits[0].Value != "alice" {
 		t.Fatalf("persisted PostgresV3.Query.Literals = %+v, want [alice]", gotLits)
 	}
 
