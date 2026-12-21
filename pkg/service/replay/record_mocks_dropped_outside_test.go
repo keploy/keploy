@@ -89,10 +89,6 @@ func TestRunTestSet_ATestsMissAndAStartupLookupNameTheDropOnce(t *testing.T) {
 		own, _ := ownMiss()
 		return append(lookup, own...), nil
 	}
-	base := newPartialRunHarness(t, 2, 0)
-	withSetDir(t, base)
-	base.instr.mockErrorsFor = misses(reads)
-	want := base.run(t)
 
 	h := newPartialRunHarness(t, 2, 0)
 	withSetDir(t, h)
