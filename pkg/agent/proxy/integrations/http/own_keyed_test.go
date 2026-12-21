@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // ownKeysDb is a per-test tier (perTest) a store reads whole or by key
@@ -107,43 +106,40 @@ func ownRandomRecording(r *rand.Rand, i int) *models.Mock {
 func TestAKeyedOwnRecordingCheckAnswersAsTheWholeRead(t *testing.T) {
 	r := rand.New(rand.NewSource(7))
 	hits := map[bool]int{}
-	for _, proven := range []bool{false, true} {
-		t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[proven])
-		for round := 0; round < 300; round++ {
-			d := &ownKeysDb{mockMemDb: &mockMemDb{}, spent: map[*models.Mock]bool{}}
-			others := map[*models.Mock]bool{}
-			for i, n := 0, r.Intn(8); i < n; i++ {
-				m := ownRandomRecording(r, i)
-				d.perTest = append(d.perTest, m)
-				switch r.Intn(5) {
-				case 0:
-					d.spent[m] = true
-				case 1:
-					others[m] = true
-				}
+	for round := 0; round < 300; round++ {
+		d := &ownKeysDb{mockMemDb: &mockMemDb{}, spent: map[*models.Mock]bool{}}
+		others := map[*models.Mock]bool{}
+		for i, n := 0, r.Intn(8); i < n; i++ {
+			m := ownRandomRecording(r, i)
+			d.perTest = append(d.perTest, m)
+			switch r.Intn(5) {
+			case 0:
+				d.spent[m] = true
+			case 1:
+				others[m] = true
 			}
-			var db interface {
-				integrations.MockMemDb
-				integrations.PerTestKeyRanger
-			} = d
-			if r.Intn(2) == 0 {
-				db = &ownersDb{ownKeysDb: d, others: others}
+		}
+		var db interface {
+			integrations.MockMemDb
+			integrations.PerTestKeyRanger
+		} = d
+		if r.Intn(2) == 0 {
+			db = &ownersDb{ownKeysDb: d, others: others}
+		}
+		for call := 0; call < 6; call++ {
+			method := []string{"GET", "POST"}[r.Intn(2)]
+			target := []string{"", "S.Get", "S.Put"}[r.Intn(3)]
+			keys := RequestKeysOf(method, ownRandomPath(r), target, r.Intn(4) == 0)
+			want := ownRecordingInRead(db, keys)
+			d.wholeReads = 0
+			got := ownRecordingUnder(db, keys)
+			if got != want {
+				t.Fatalf("proven %v, round %d, call %d (keys %q): the keyed check says %v, the whole read %v", true, round, call, keys, got, want)
 			}
-			for call := 0; call < 6; call++ {
-				method := []string{"GET", "POST"}[r.Intn(2)]
-				target := []string{"", "S.Get", "S.Put"}[r.Intn(3)]
-				keys := RequestKeysOf(method, ownRandomPath(r), target, r.Intn(4) == 0)
-				want := ownRecordingInRead(db, keys)
-				d.wholeReads = 0
-				got := ownRecordingUnder(db, keys)
-				if got != want {
-					t.Fatalf("proven %v, round %d, call %d (keys %q): the keyed check says %v, the whole read %v", proven, round, call, keys, got, want)
-				}
-				if d.wholeReads != 0 {
-					t.Fatalf("proven %v, round %d, call %d: the keyed check read the per-test tier whole %d times", proven, round, call, d.wholeReads)
-				}
-				hits[want]++
+			if d.wholeReads != 0 {
+				t.Fatalf("proven %v, round %d, call %d: the keyed check read the per-test tier whole %d times", true, round, call, d.wholeReads)
 			}
+			hits[want]++
 		}
 	}
 	if hits[true] < 100 || hits[false] < 100 {
@@ -165,11 +161,8 @@ func TestTheOwnKeyIndexFilesARecordingAsTheSwitchInForceReadsIt(t *testing.T) {
 	if keys := ownKeyIndexes[0].Keys(m); slices.Contains(keys, learned) || !slices.Contains(keys, exact) {
 		t.Fatalf("switch off: filed under %q, want the exact key %q and not the learned %q", keys, exact, learned)
 	}
-	for _, proven := range []bool{false, true} {
-		t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[proven])
-		if got, want := recordedRequestKeys(m), ownKeyIndexes[map[bool]int{false: 0, true: 1}[proven]].Keys(m); !slices.Equal(got, want) {
-			t.Fatalf("proven %v: the recording's keys %q, its index's %q", proven, got, want)
-		}
+	if got, want := recordedRequestKeys(m), ownKeyIndexes[map[bool]int{false: 0, true: 1}[true]].Keys(m); !slices.Equal(got, want) {
+		t.Fatalf("proven %v: the recording's keys %q, its index's %q", true, got, want)
 	}
 	other := httpMock("mongo", "GET", "/v1/u")
 	other.Kind = models.Mongo

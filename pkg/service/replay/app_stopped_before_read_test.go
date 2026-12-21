@@ -55,7 +55,6 @@ func (s *stoppingApp) GetMockErrors(context.Context) ([]models.UnmatchedCall, er
 }
 
 func TestRunTestSet_ACallTheAppMakesAsItIsStoppedIsJudged(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	app := &stoppingApp{prInstr: h.instr}
 	h.replayer.instrumentation = app
@@ -79,33 +78,6 @@ func TestRunTestSet_ACallTheAppMakesAsItIsStoppedIsJudged(t *testing.T) {
 	}
 	if h.replayer.notJudged("test-set-0") {
 		t.Fatal("the set is marked not judged; it was judged, FAILED")
-	}
-}
-
-// With the switch off the set's end stops the app too, after the set's
-// post-script and before its report, and reads its misses after the stop: the
-// publish the app's shutdown flushed, which no mock answered, fails nothing
-// (the set PASSES) and is named in the report as made after the set's last
-// test, by its shape, not as an unclaimed call that fails the set.
-func TestRunTestSet_TheAppIsStoppedBeforeTheReportWithTheSwitchOff(t *testing.T) {
-	provenOn(t, false)
-	h := newPartialRunHarness(t, 2, 0)
-	app := &stoppingApp{prInstr: h.instr}
-	h.replayer.instrumentation = app
-
-	if status := h.run(t); status != models.TestSetStatusPassed {
-		t.Fatalf("status %s (reason %q), want PASSED: the shutdown publish fails nothing with the switch off", status, h.report.report.FailureReason)
-	}
-	if !app.readAfterStop {
-		t.Fatalf("switch off: the agent's misses were read (%d reads) only while the app still ran: the publish its shutdown flushed is named nowhere", app.reads)
-	}
-	rep := h.report.report
-	if len(rep.UnclaimedCalls) != 0 {
-		t.Fatalf("unclaimed %+v; with the switch off a call after the last test is no unclaimed call", rep.UnclaimedCalls)
-	}
-	publish := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "POST /publish"}
-	if got, want := calledShaped(rep.OutsideTestMisses), "HTTP "+models.UnmatchedCallLogShape(publish)+" @after_last_test;"; got != want {
-		t.Fatalf("the report names %q outside every test, want %q", got, want)
 	}
 }
 
@@ -140,7 +112,6 @@ func (s *stoppedAppLogs) GetRecentAppLogs(ctx context.Context) string {
 // app logs are taken before the stop: a set that stopped part-way (the agent
 // refused a test's mocks) still carries what the app logged.
 func TestRunTestSet_AReportCarriesTheLogsOfTheAppTheSetEndStopped(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 4, 3)
 	h.instr.recentAppLogs = "app: still serving\n"
 	app := &stoppedAppLogs{prInstr: h.instr}
@@ -200,7 +171,6 @@ func (l *learnedStore) PersistLearned(_ context.Context, _ string, states map[st
 // agent no longer holds it for the next set's first read to take, by its
 // name, for one of that set's.
 func TestRunTestSet_WhatTheAppConsumesAsItIsStoppedIsTheSets(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.config.Test.Learn = true
 	store := &learnedStore{prMockDB: h.mocks}
@@ -236,7 +206,6 @@ func (k *killedAtStop) Run(ctx context.Context, _ models.RunOptions) models.AppE
 // An app the set's end had to kill leaves the set without a verdict: what it
 // would have done as it stopped is not known.
 func TestRunTestSet_AnAppTheSetEndHadToKillLeavesTheSetUnjudged(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.instrumentation = &killedAtStop{prInstr: h.instr}
 	if status := h.run(t); status != models.TestSetStatusInternalErr {
@@ -253,7 +222,6 @@ func TestRunTestSet_AnAppTheSetEndHadToKillLeavesTheSetUnjudged(t *testing.T) {
 // What the app consumed as it stopped that cannot be read leaves the set
 // without a verdict.
 func TestRunTestSet_AnUnreadConsumptionAtTheStopLeavesTheSetUnjudged(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	app := &consumingAtStop{prInstr: h.instr}
 	h.replayer.instrumentation = app
@@ -291,7 +259,6 @@ func (f failingConsumedAtStop) GetConsumedMocks(ctx context.Context) ([]models.M
 func TestRunTestSet_AnAppThatExitsAfterTheLastTestIsHaltedWhateverItsDrain(t *testing.T) {
 	for _, failing := range []bool{false, true} {
 		t.Run(map[bool]string{false: "a read on the set's cancelled context fails", true: "the drain fails"}[failing], func(t *testing.T) {
-			provenOn(t, true)
 			h := newPartialRunHarness(t, 2, 0)
 			h.replayer.instrumentation = &haltsAfterLastTest{prInstr: h.instr, at: 2}
 			var drained atomic.Bool
@@ -374,7 +341,6 @@ func TestRunTestSet_TheDrainAfterTheStopEnds(t *testing.T) {
 		{"the user stops the run", true, models.TestSetStatusUserAbort},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			provenOn(t, true)
 			if tc.user {
 				setEndDrainBudget = time.Hour
 			} else {

@@ -27,7 +27,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/agent/realdeps"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -82,7 +81,6 @@ func answerReal(ln net.Listener) string {
 
 func realProxy(t *testing.T, entries []string, resolved map[string]string) *Proxy {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	list, err := realdeps.Parse(entries)
 	require.NoError(t, err)
 	book := &realdeps.Book{}
@@ -205,31 +203,20 @@ func TestARefusedRealDestinationFailsTheConnection(t *testing.T) {
 	require.Empty(t, p.RealRun().Reached)
 }
 
-// Without the switch, or without a list, nothing is decided here.
-func TestServeRealDecidesNothingWithoutTheSwitchOrAList(t *testing.T) {
+// Without a list, serveReal decides nothing and returns the original connection.
+func TestServeRealDecidesNothingWithoutAList(t *testing.T) {
 	dst := realServer(t)
-	p := realProxy(t, []string{dst}, nil)
-	t.Setenv(provenswitch.Env, "")
 	_, accepted := realConnPair(t)
-	h, c, err := p.serveReal(context.Background(), accepted, dst, "", 1, realdeps.Origin{}, nil)
+	empty := &Proxy{logger: zap.NewNop()}
+	h, c, err := empty.serveReal(context.Background(), accepted, dst, "", 1, realdeps.Origin{}, nil)
 	require.False(t, h)
 	require.NoError(t, err)
 	require.Same(t, accepted, c)
-
-	t.Setenv(provenswitch.Env, "1")
-	empty := &Proxy{logger: zap.NewNop()}
-	h, c, _ = empty.serveReal(context.Background(), accepted, dst, "", 1, realdeps.Origin{}, nil)
-	require.False(t, h)
-	require.Same(t, accepted, c)
 }
 
-// SetRealDeps refuses a list it cannot read and needs the switch; an empty
-// list installs none.
+// SetRealDeps refuses a list it cannot read; an empty list installs none.
 func TestSetRealDeps(t *testing.T) {
 	p := &Proxy{logger: zap.NewNop()}
-	t.Setenv(provenswitch.Env, "")
-	require.Error(t, p.SetRealDeps(context.Background(), []string{"localhost:1"}))
-	t.Setenv(provenswitch.Env, "1")
 	require.ErrorIs(t, p.SetRealDeps(context.Background(), []string{"localhost"}), realdeps.ErrBadEntry)
 	require.NoError(t, p.SetRealDeps(context.Background(), []string{"localhost:5432", "container:redis"}))
 	require.NotNil(t, p.realList())
@@ -253,7 +240,6 @@ func TestARealNamesDNSIsResolvedLiveAndBooked(t *testing.T) {
 	})
 	defer stop()
 	p := newProxyWithUpstream(t, addr, 2*time.Second)
-	t.Setenv(provenswitch.Env, "1")
 	list, err := realdeps.Parse([]string{"auth.test:443"})
 	require.NoError(t, err)
 	book := &realdeps.Book{}
@@ -283,7 +269,6 @@ func TestARealNamesDNSIsResolvedLiveAndBooked(t *testing.T) {
 // keploy's own address.
 func TestARealNameKeployCannotResolveIsServfail(t *testing.T) {
 	p := newProxyWithUpstream(t, testnet.RefusedAddr(t, "udp"), 200*time.Millisecond)
-	t.Setenv(provenswitch.Env, "1")
 	list, err := realdeps.Parse([]string{"auth.test:443"})
 	require.NoError(t, err)
 	p.real.Store(&realState{list: list, book: &realdeps.Book{}})
@@ -365,7 +350,6 @@ func TestASearchExpansionOfARealNameIsThatName(t *testing.T) {
 	})
 	defer stop()
 	p := newProxyWithUpstream(t, addr, 2*time.Second)
-	t.Setenv(provenswitch.Env, "1")
 	list, err := realdeps.Parse([]string{"postgres:5432"})
 	require.NoError(t, err)
 	book := &realdeps.Book{}
@@ -412,19 +396,12 @@ func TestAReplaysRealConnectAnswersAsTheRealDestination(t *testing.T) {
 	d = p.decideHandshake(fakeHandshakeDest{dest: ipv4Dest(t, other)})(context.Background(), appEnd, proxyEnd)
 	require.Equal(t, synhold.Accept, d.Outcome)
 	require.Nil(t, d.Keep, "a dependency's connect in a replay dials nothing")
-
-	// Without the switch the list is not read: nothing is dialled.
-	t.Setenv(provenswitch.Env, "")
-	d = p.decideHandshake(fakeHandshakeDest{dest: ipv4Dest(t, refused)})(context.Background(), appEnd, proxyEnd)
-	require.Equal(t, synhold.Accept, d.Outcome)
-	require.Nil(t, d.Keep)
 }
 
 // An agent started with global passthrough would make every call live, so
 // it refuses a run's mock.real, an empty one too: the run fails instead of
 // passing calls through that mock.real does not list (U18).
 func TestAnAgentWithGlobalPassthroughRefusesMockReal(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := &Proxy{logger: zap.NewNop(), GlobalPassthrough: true}
 	require.ErrorContains(t, p.SetRealDeps(context.Background(), nil), "global passthrough")
 	require.ErrorContains(t, p.SetRealDeps(context.Background(), []string{"localhost:5432"}), "global passthrough")
@@ -638,7 +615,6 @@ func TestAContainerEntryWaitsForItsContainersPlacing(t *testing.T) {
 // A later push of the same run keeps what the run saw when the proxy holds
 // the list already; another list, or none, is installed afresh.
 func TestKeepRealDepsKeepsTheRunsBookkeeping(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ctx := context.Background()
 	p := &Proxy{logger: zap.NewNop()}
 	require.NoError(t, p.SetRealDeps(ctx, []string{"localhost:5432"}))
@@ -659,8 +635,6 @@ func TestKeepRealDepsKeepsTheRunsBookkeeping(t *testing.T) {
 
 	gp := &Proxy{logger: zap.NewNop(), GlobalPassthrough: true}
 	require.Error(t, gp.KeepRealDeps(ctx, nil), "global passthrough is refused, kept or not")
-	t.Setenv(provenswitch.Env, "")
-	require.Error(t, fresh.KeepRealDeps(ctx, nil))
 }
 
 // In a record, a connect to a container: entry's container the index was

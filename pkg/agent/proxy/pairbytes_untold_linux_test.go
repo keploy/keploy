@@ -28,7 +28,7 @@ func untoldPair(t *testing.T) (p *Proxy, app *net.TCPConn, tracked *trackedConn)
 // (PairedBytesSession), told before the accept.
 func untoldPairIn(t *testing.T, session uint64) (p *Proxy, app *net.TCPConn, tracked *trackedConn) {
 	t.Helper()
-	p = &Proxy{logger: zap.NewNop(), settleReads: true}
+	p = &Proxy{logger: zap.NewNop()}
 	if session > 0 {
 		p.PairedBytesSession(session)
 	}

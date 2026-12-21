@@ -29,7 +29,6 @@ import (
 	"github.com/olekukonko/tablewriter/tw"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/textcut"
 	"go.uber.org/zap"
@@ -260,8 +259,8 @@ func (ni noiseIndex) lookup(keyLower string, idKeys bool) (regs []*regexp.Regexp
 			}
 			continue
 		}
-		if e.typeStrict && provenswitch.On() {
-			// Under the proven switch a learned entry names exactly the field
+		if e.typeStrict {
+			// a learned entry names exactly the field
 			// that drifted and its subtree (the learn step writes it so,
 			// package matcher/learn). As a substring it would also excuse a
 			// field whose name it happens to contain: "items[].id" in
@@ -1854,76 +1853,6 @@ func (d *DiffsPrinter) RenderAppender() error {
 	return nil
 }
 
-// SchemaError represents a single schema mismatch
-type SchemaError struct {
-	Reason   string
-	Expected string
-	Actual   string
-}
-
-// SchemaDiffPrinter for printing schema mismatch errors
-type SchemaDiffPrinter struct {
-	out      io.Writer
-	testCase string
-	errors   []SchemaError
-}
-
-func NewSchemaDiffPrinter(testCase string) SchemaDiffPrinter {
-	return NewSchemaDiffPrinterOut(os.Stdout, testCase)
-}
-
-// NewSchemaDiffPrinterOut is a printer of testCase's schema diff on out. A
-// nil out prints nothing, as NewDiffsPrinterOut's does.
-func NewSchemaDiffPrinterOut(out io.Writer, testCase string) SchemaDiffPrinter {
-	if out == nil {
-		out = io.Discard
-	}
-	return SchemaDiffPrinter{
-		out:      out,
-		testCase: testCase,
-		errors:   []SchemaError{},
-	}
-}
-
-func (s *SchemaDiffPrinter) PushError(reason, expected, actual string) {
-	s.errors = append(s.errors, SchemaError{
-		Reason:   reason,
-		Expected: expected,
-		Actual:   actual,
-	})
-}
-
-func (s *SchemaDiffPrinter) Render() error {
-	if len(s.errors) == 0 {
-		return nil
-	}
-
-	var opts []tablewriter.Option
-	opts = append(opts, tablewriter.WithHeaderAutoWrap(tw.WrapNone))
-	opts = append(opts, tablewriter.WithHeaderAlignment(tw.AlignLeft))
-	opts = append(opts, tablewriter.WithRowAutoWrap(tw.WrapNone))
-	opts = append(opts, tablewriter.WithTrimSpace(tw.Off))
-	if !models.IsAnsiDisabled {
-		opts = append(opts, tablewriter.WithRenderer(newDiffTableRenderer()))
-	}
-	opts = append(opts, tablewriter.WithRowAlignment(tw.AlignLeft))
-	table := tablewriter.NewTable(s.out, opts...)
-	table.Header([]string{"Schema Check Failed", "Expected", "Actual"})
-
-	for _, e := range s.errors {
-		exp := e.Expected
-		act := e.Actual
-		reason := e.Reason
-
-		table.Append([]string{reason, exp, act})
-	}
-
-	fmt.Fprintf(s.out, "\nTestrun failed for testcase with id: %s\n", s.testCase)
-	table.Render()
-	fmt.Fprintln(s.out) // Add a newline after
-	return nil
-}
-
 // stripANSI removes ANSI escape sequences for accurate emptiness checks.
 func stripANSI(s string) string {
 	if s == "" {
@@ -2436,80 +2365,6 @@ func SubstringKeyMatch(s string, mp map[string][]string) ([]string, bool) {
 // 	}
 // 	return []string{}, false
 // }
-
-func AddHTTPBodyToMap(body string, m map[string][]string) error {
-	// add body
-	if json.Valid([]byte(body)) {
-		var result interface{}
-
-		err := json.Unmarshal([]byte(body), &result)
-		if err != nil {
-			return err
-		}
-		j := Flatten(result)
-		for k, v := range j {
-			nk := "body"
-			if k != "" {
-				nk = nk + "." + k
-			}
-			m[nk] = v
-		}
-	} else {
-		// add it as raw text
-		m["body"] = []string{body}
-	}
-	return nil
-}
-
-// Flatten takes a map and returns a new one where nested maps are replaced
-// by dot-delimited keys.
-// examples of valid jsons - https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/parse#examples
-func Flatten(j interface{}) map[string][]string {
-	if j == nil {
-		return map[string][]string{"": {""}}
-	}
-	o := make(map[string][]string)
-	x := reflect.ValueOf(j)
-	switch x.Kind() {
-	case reflect.Map:
-		m, ok := j.(map[string]interface{})
-		if !ok {
-			return map[string][]string{}
-		}
-		for k, v := range m {
-			nm := Flatten(v)
-			for nk, nv := range nm {
-				fk := k
-				if nk != "" {
-					fk = fk + "." + nk
-				}
-				o[fk] = nv
-			}
-		}
-	case reflect.Bool:
-		o[""] = []string{strconv.FormatBool(x.Bool())}
-	case reflect.Float64:
-		o[""] = []string{strconv.FormatFloat(x.Float(), 'E', -1, 64)}
-	case reflect.String:
-		o[""] = []string{x.String()}
-	case reflect.Slice:
-		child, ok := j.([]interface{})
-		if !ok {
-			return map[string][]string{}
-		}
-		for _, av := range child {
-			nm := Flatten(av)
-			for nk, nv := range nm {
-				if ov, exists := o[nk]; exists {
-					o[nk] = append(ov, nv...)
-				} else {
-					o[nk] = nv
-				}
-			}
-		}
-	}
-	return o
-}
 
 func ArrayToMap(arr []string) map[string]bool {
 	res := map[string]bool{}

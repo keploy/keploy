@@ -220,7 +220,7 @@ func (m *MockManager) placeSchedule() *models.WindowSchedule {
 // SeedRunPlaceWindows installs the window of every test of the set a replay
 // serves for the run's place alone: keploy mock replay's, read as
 // models.RunWindows says, as its recorded windows (SeedRecordedWindows, under
-// the proven switch) do not end at its tests' ends. Nothing else reads them,
+// exact serving) do not end at its tests' ends. Nothing else reads them,
 // so a parser, the learn step and the window release rules behave as before.
 // Parked at a set boundary until the set's staging installs it, as
 // SeedRecordedWindows' are; none leaves the set none.
@@ -239,9 +239,6 @@ func (m *MockManager) SeedRunPlaceWindows(ws []models.TestWindow) {
 	m.signalRunPlace()
 }
 
-// ReachRunTest notes that the replay began test (open) or ended it (!open):
-// keploy mock replay's scope begin and end, which with the proven switch off
-// serve no exact view to move the place (serveExactTest, ServeExactPool).
 func (m *MockManager) ReachRunTest(test string, open bool) { m.reachTest(test, open) }
 
 // EndRunTest notes that the replay has ended test: it has the test's answer,

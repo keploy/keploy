@@ -93,6 +93,9 @@ func (d *drainInstrumentation) Run(_ context.Context, _ models.RunOptions) model
 }
 
 func (d *drainInstrumentation) NotifyGracefulShutdown(context.Context) error { return nil }
+func (d *drainInstrumentation) GetScopeWindows(context.Context) ([]models.ScopeWindow, error) {
+	return nil, nil
+}
 
 // recordingMockDB records what actually reached persistence.
 type recordingMockDB struct {
@@ -183,6 +186,10 @@ type trickleInstrumentation struct {
 
 func (d *trickleInstrumentation) Setup(context.Context, string, models.SetupOptions) error {
 	return nil
+}
+
+func (d *trickleInstrumentation) GetScopeWindows(context.Context) ([]models.ScopeWindow, error) {
+	return nil, nil
 }
 
 func (d *trickleInstrumentation) GetOutgoing(ctx context.Context, _ models.OutgoingOptions) (<-chan *models.Mock, error) {
@@ -1280,61 +1287,5 @@ func TestDrainTrailingMocks_AComposeAgentsClosedStreamIsUnconfirmed(t *testing.T
 		if n := logs.FilterMessage(composeTailUnconfirmed).Len(); n != 0 {
 			t.Fatalf("the drain said the tail is unconfirmed %d time(s) before its caller saved anything", n)
 		}
-	}
-}
-
-// composeOneMock is a compose project whose agent hands over one mock, then
-// closes its stream as compose stops it with the project.
-type composeOneMock struct{ *composeInstr }
-
-func (c composeOneMock) GetOutgoing(ctx context.Context, o models.OutgoingOptions) (<-chan *models.Mock, error) {
-	if _, err := c.composeInstr.GetOutgoing(ctx, o); err != nil {
-		return nil, err
-	}
-	out := make(chan *models.Mock, 1)
-	out <- &models.Mock{Name: "mock-0", Kind: models.HTTP}
-	close(out)
-	return out, nil
-}
-
-// keploy mock record says at WARN, naming the set, that it cannot confirm a
-// compose recording holds every mock, once it has saved it, and only then: a
-// recording it does not keep is not said to be saved.
-func TestAComposeRecordingSavedUnconfirmedIsSaid(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		mocks  bool
-		res    models.AppError
-		failed func() error
-		said   bool
-	}{
-		{name: "saved", mocks: true, res: models.AppError{AppErrorType: models.ErrAppStopped}, said: true},
-		{name: "tests failed: not kept", mocks: true, res: models.AppError{AppErrorType: models.ErrUnExpected, ExitCode: 2}},
-		{name: "nothing captured: not kept", res: models.AppError{AppErrorType: models.ErrAppStopped}},
-		{name: "the agent died: not kept", mocks: true, res: models.AppError{AppErrorType: models.ErrAppStopped}, failed: func() error { return errors.New("keploy-agent exited (137)") }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			core, logs := observer.New(zapcore.WarnLevel)
-			instr := newInstr(t, agentUpAfterRun, false, tc.res)
-			instr.runUntilReady = true
-			instr.agentFailure = tc.failed
-			var inst Instrumentation = instr
-			if tc.mocks {
-				inst = composeOneMock{instr}
-			}
-			cfg := instrConfig(instr, utils.DockerCompose, "docker compose up")
-			cfg.Mock.Name = "e2e"
-			cfg.Path = t.TempDir()
-			utils.ErrCode = 0
-			t.Cleanup(func() { utils.ErrCode = 0 })
-			_ = New(zap.New(core), inst, stubMockDB{}, nil, nil, nil, cfg).Record(context.Background())
-			warned := logs.FilterMessage(composeTailUnconfirmed).All()
-			if said := len(warned) == 1; said != tc.said {
-				t.Fatalf("said the saved recording cannot be confirmed whole: %v, want %v (%v)", said, tc.said, logs.All())
-			}
-			if tc.said && (warned[0].ContextMap()["mock-set"] != "e2e" || warned[0].ContextMap()["mocks"] != int64(1)) {
-				t.Fatalf("the warning does not name the set and its mocks: %v", warned[0].ContextMap())
-			}
-		})
 	}
 }

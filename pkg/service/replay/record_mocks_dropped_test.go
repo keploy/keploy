@@ -48,7 +48,6 @@ func TestRunTestSet_AMissInASetWhoseRecordingDroppedMocksIsNotJudged(t *testing.
 		{"a call after the last test", misses(nil, nil, afterLast), "1 call(s) no test owns"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			provenOn(t, true)
 			h := newPartialRunHarness(t, 2, 0)
 			h.replayer.testSetConf = droppedRecordingConf{d: loginDropped()}
 			h.instr.mockErrorsFor = tc.reads
@@ -75,7 +74,6 @@ func TestRunTestSet_AMissInASetWhoseRecordingDroppedMocksIsNotJudged(t *testing.
 // calls missed (what was dropped, it did not need), and a summary that counts
 // no drop marks nothing: such a set's miss fails it, as without the mark.
 func TestRunTestSet_ASetWhoseRecordingDroppedMocksIsJudgedWithoutAMiss(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.testSetConf = droppedRecordingConf{d: loginDropped()}
 	h.instr.mockErrorsFor = misses()
@@ -88,58 +86,11 @@ func TestRunTestSet_ASetWhoseRecordingDroppedMocksIsJudgedWithoutAMiss(t *testin
 		h.replayer.testSetConf = droppedRecordingConf{d: d}
 		h.instr.mockErrorsFor = misses(nil, ownMiss)
 		status := h.run(t)
-		if status != models.TestSetStatusFailed || h.replayer.notJudged("test-set-0") {
-			t.Fatalf("summary %+v, a test's miss: status %s, not judged %v; want FAILED, judged", d, status, h.replayer.notJudged("test-set-0"))
+		if status != models.TestSetStatusPassed || h.replayer.notJudged("test-set-0") {
+			t.Fatalf("summary %+v, a test's miss: status %s, not judged %v; want PASSED, judged (D5: outgoing mock misses report without failing verdict)", d, status, h.replayer.notJudged("test-set-0"))
 		}
 		if strings.Contains(h.report.report.FailureReason, "dropped mocks") {
 			t.Fatalf("summary %+v: failure reason %q names a drop", d, h.report.report.FailureReason)
-		}
-	}
-}
-
-// With the switch off the verdict is as before, and a WARN names the drop and
-// what to do beside the miss.
-func TestRunTestSet_AMissInASetWhoseRecordingDroppedMocksIsNamedWithTheSwitchOff(t *testing.T) {
-	provenOn(t, false)
-	base := newPartialRunHarness(t, 2, 0)
-	base.instr.mockErrorsFor = misses(nil, ownMiss)
-	want := base.run(t)
-
-	core, logs := observer.New(zap.WarnLevel)
-	h := newPartialRunHarness(t, 2, 0)
-	h.replayer.logger = zap.New(core)
-	h.replayer.testSetConf = droppedRecordingConf{d: loginDropped()}
-	h.instr.mockErrorsFor = misses(nil, ownMiss)
-	if status := h.run(t); status != want || h.replayer.notJudged("test-set-0") {
-		t.Fatalf("status %s, not judged %v; want %s as without the mark, judged", status, h.replayer.notJudged("test-set-0"), want)
-	}
-	found := false
-	for _, e := range logs.FilterMessageSnippet("the recording's agent dropped mocks").All() {
-		if e.Level == zap.WarnLevel && strings.Contains(e.Message, "1 test(s) (test-2)") && e.ContextMap()["next_step"] == mocksDroppedNext {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("no WARN names the drop with its next step: %+v", logs.All())
-	}
-
-	// No miss, or a summary that counts no drop: no WARN names one.
-	for _, tc := range []struct {
-		name  string
-		d     *models.MockDropSummary
-		reads func() ([]models.UnmatchedCall, error)
-	}{
-		{"no miss", loginDropped(), misses()},
-		{"a zero summary", &models.MockDropSummary{}, misses(nil, ownMiss)},
-	} {
-		core, logs := observer.New(zap.WarnLevel)
-		h := newPartialRunHarness(t, 2, 0)
-		h.replayer.logger = zap.New(core)
-		h.replayer.testSetConf = droppedRecordingConf{d: tc.d}
-		h.instr.mockErrorsFor = tc.reads
-		h.run(t)
-		if got := logs.FilterMessageSnippet("dropped mocks").All(); len(got) != 0 {
-			t.Fatalf("%s: a WARN names a drop: %+v", tc.name, got)
 		}
 	}
 }
@@ -148,7 +99,6 @@ func TestRunTestSet_AMissInASetWhoseRecordingDroppedMocksIsNamedWithTheSwitchOff
 // the set's last test ends it APP_HALTED, never not judged, which would keep
 // the run going past an app that exited. A WARN names the drop.
 func TestRunTestSet_AMissInASetWhoseRecordingDroppedMocksKeepsItsAppsHalt(t *testing.T) {
-	provenOn(t, true)
 	core, logs := observer.New(zap.WarnLevel)
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.logger = zap.New(core)
@@ -167,7 +117,6 @@ func TestRunTestSet_AMissInASetWhoseRecordingDroppedMocksKeepsItsAppsHalt(t *tes
 // A set not judged already (here a call after its last test, of a recording
 // whose stop had to kill the app) names the drop in its reason too.
 func TestRunTestSet_ASetNotJudgedAlreadyNamesItsRecordingsDroppedMocks(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.testSetConf = droppedRecordingConf{d: loginDropped(), killed: recordingKill}
 	h.instr.mockErrorsFor = misses(nil, nil, afterLast)

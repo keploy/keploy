@@ -13,7 +13,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -84,7 +83,6 @@ func startRunIDAgent(t *testing.T, takes, sick int) *runIDAgent {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			w.Header().Set(provenswitch.HealthHeader, provenswitch.State())
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -158,7 +156,7 @@ func runIDLines(logs *observer.ObservedLogs) []observer.LoggedEntry {
 func TestANewAgentIsHandedTheRunIDOnceItAnswers(t *testing.T) {
 	for _, st := range switchStates {
 		t.Run(st.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, st.env)
+			_ = st.env
 			useStartupHook(t, &clockRunStarter{run: "run-1"})
 			ra := startRunIDAgent(t, http.StatusOK, 2)
 			a, logs := observedClient(ra.url)
@@ -186,7 +184,7 @@ func TestANewAgentIsHandedTheRunIDOnceItAnswers(t *testing.T) {
 func TestAnAgentOlderThanTheRouteRunsOnWithoutARunID(t *testing.T) {
 	for _, st := range switchStates {
 		t.Run(st.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, st.env)
+			_ = st.env
 			useStartupHook(t, &clockRunStarter{run: "run-1"})
 			ra := startRunIDAgent(t, http.StatusNotFound, 2)
 			a, logs := observedClient(ra.url)
@@ -218,7 +216,7 @@ func TestAnAgentOlderThanTheRouteRunsOnWithoutARunID(t *testing.T) {
 func TestAnAgentWithoutTimelineHooksIsNotCalledOlder(t *testing.T) {
 	for _, st := range switchStates {
 		t.Run(st.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, st.env)
+			_ = st.env
 			useStartupHook(t, &clockRunStarter{run: "run-1"})
 			ra := startRunIDAgent(t, http.StatusNotImplemented, 2)
 			a, logs := observedClient(ra.url)
@@ -251,7 +249,7 @@ func TestAnAgentWithoutTimelineHooksIsNotCalledOlder(t *testing.T) {
 func TestAComposeSetsAgentIsHandedTheRunIDBeforeItsHook(t *testing.T) {
 	for _, st := range switchStates {
 		t.Run(st.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, st.env)
+			_ = st.env
 			useStartupHook(t, &clockRunStarter{run: "run-1"})
 			ra := newRunIDAgent(t, http.StatusOK)
 			a, _ := observedClient(ra.url)
@@ -341,7 +339,7 @@ func TestARunIDTheAgentDoesNotTakeIsSaidOnceAndTheRunGoesOn(t *testing.T) {
 func TestAnyOtherAnswerIsAWarningWithTheAgentsReason(t *testing.T) {
 	for _, st := range switchStates {
 		t.Run(st.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, st.env)
+			_ = st.env
 			useStartupHook(t, &clockRunStarter{run: "run-1"})
 			for _, code := range []int{
 				http.StatusUnauthorized, http.StatusInternalServerError,

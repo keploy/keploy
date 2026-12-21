@@ -23,15 +23,15 @@ func additiveResult() *models.Result {
 	}
 }
 
-// On a NEWER build a backward-compatible addition is a real API evolution and
-// is waved through — today's behaviour, unchanged.
-func TestAdditiveAutoPassStillAppliesWhenBuildsMayDiffer(t *testing.T) {
+// Proven mode asserts every response field: an additive schema change is not
+// auto-passed even outside auto-replay.
+func TestAdditiveAutoPassDisabledInProvenMode(t *testing.T) {
 	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}}
 	if !qualifiesForHTTPResponseSchemaAdditionPass(additiveResult()) {
 		t.Fatal("fixture must qualify for the additive pass, else this test proves nothing")
 	}
-	if got := r.autoPassHTTPResponseSchemaAddition(&models.TestCase{Name: "t"}, &models.HTTPResp{}, "set", nil, additiveResult()); !got {
-		t.Fatal("a newer build that added a response field must still auto-pass")
+	if pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", false); pass {
+		t.Fatal("proven mode must NOT auto-pass an additive response-schema change")
 	}
 }
 
@@ -42,7 +42,7 @@ func TestAdditiveAutoPassDisabledDuringAutoReplay(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Test.AutoReplay = true
 	r := &Replayer{logger: zap.NewNop(), config: cfg}
-	if got := r.autoPassHTTPResponseSchemaAddition(&models.TestCase{Name: "t"}, &models.HTTPResp{}, "set", nil, additiveResult()); got {
+	if pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", false); pass {
 		t.Fatal("auto-replay must NOT auto-pass an additive schema change — it replays the binary it just recorded")
 	}
 }
@@ -96,14 +96,13 @@ func TestCompareHTTPRespForReplay_AutoReplayLogsSkipOnce(t *testing.T) {
 	}
 }
 
-// The same path with AutoReplay off still auto-passes — the emitFailureLogs=true
-// branch is the one real replays take, and this change must not touch it.
-func TestCompareHTTPRespForReplay_AdditivePassesWhenNotAutoReplay(t *testing.T) {
+// In proven mode, a non-auto-replay run also rejects an additive response-schema change.
+func TestCompareHTTPRespForReplay_AdditiveFailsInProvenMode(t *testing.T) {
 	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}}
 
 	pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", true)
-	if !pass {
-		t.Fatal("a non-auto-replay run must still auto-pass a purely additive response-schema change")
+	if pass {
+		t.Fatal("proven mode must not auto-pass a response-schema addition")
 	}
 }
 
@@ -127,8 +126,8 @@ func TestCompareHTTPRespForReplay_AnArrayChangeBesideAnAddedFieldIsNotAutoPassed
 		{"the same under ignoreOrdering", twoItems, `{"items":[{"price":99,"n":"a","x":1},{"price":20,"n":"b","x":1}]}`, true, false},
 		{"the last element's price changed, a field added", twoItems, `{"items":[{"price":10,"n":"a","x":1},{"price":99,"n":"b","x":1}]}`, false, false},
 		{"an element dropped, a field added", twoItems, `{"items":[{"price":10,"n":"a"}],"x":1}`, true, false},
-		{"a field added to every element", twoItems, `{"items":[{"price":10,"n":"a","x":1},{"price":20,"n":"b","x":1}]}`, false, true},
-		{"a field added to every element, reordered, under ignoreOrdering", twoItems, `{"items":[{"price":20,"n":"b","x":1},{"price":10,"n":"a","x":1}]}`, true, true},
+		{"a field added to every element", twoItems, `{"items":[{"price":10,"n":"a","x":1},{"price":20,"n":"b","x":1}]}`, false, false},
+		{"a field added to every element, reordered, under ignoreOrdering", twoItems, `{"items":[{"price":20,"n":"b","x":1},{"price":10,"n":"a","x":1}]}`, true, false},
 		{"the same without ignoreOrdering", twoItems, `{"items":[{"price":20,"n":"b","x":1},{"price":10,"n":"a","x":1}]}`, false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {

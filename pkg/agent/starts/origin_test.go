@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -141,17 +140,10 @@ func TestStampNamesTheProcessUnderTheSwitchOnly(t *testing.T) {
 	c.comm[42] = "sqs"
 	r := New(c, 0)
 	r.NoteOrigin("7", 42)
-	t.Setenv(provenswitch.Env, "")
-	off := &models.Mock{ConnectionID: "7"}
-	r.Stamp(off)
-	if off.Origin != nil {
-		t.Fatalf("without the switch Stamp gave the mock origin %+v", off.Origin)
-	}
-	t.Setenv(provenswitch.Env, "1")
 	on := &models.Mock{ConnectionID: "7"}
 	r.Stamp(on)
 	if on.Origin == nil || on.Origin.Comm != "sqs" {
-		t.Fatalf("under the switch Stamp gave the mock origin %+v", on.Origin)
+		t.Fatalf("Stamp gave the mock origin %+v", on.Origin)
 	}
 }
 
@@ -561,17 +553,10 @@ func TestAMockCarriesItsConnectionsInstance(t *testing.T) {
 	if again.Instance != 4 {
 		t.Fatalf("a connection ID noted again with another instance stamps %d; want the later 4", again.Instance)
 	}
-	t.Setenv(provenswitch.Env, "")
-	off := &models.Mock{ConnectionID: "2"}
-	r.Stamp(off)
-	if off.Instance != 0 {
-		t.Fatalf("without the switch Stamp gave the mock instance %d", off.Instance)
-	}
-	t.Setenv(provenswitch.Env, "1")
 	on := &models.Mock{Spec: models.MockSpec{Metadata: map[string]string{"connID": "2"}}}
 	r.Stamp(on)
 	if on.Instance != 5 {
-		t.Fatalf("under the switch Stamp gave the mock instance %d; want 5", on.Instance)
+		t.Fatalf("Stamp gave the mock instance %d; want 5", on.Instance)
 	}
 	if c := on.DeepCopy(); c.Instance != 5 {
 		t.Fatalf("a copy of the mock carries instance %d; want 5", c.Instance)

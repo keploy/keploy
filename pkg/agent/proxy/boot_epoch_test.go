@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -47,111 +46,105 @@ func makeBootEpochHTTPMock(name, rawURL string, status int, epoch int, ts time.T
 func TestStartupBootEpoch_PrefersLastRecordedBootAndFallsBack(t *testing.T) {
 	base := time.Date(2026, 12, 9, 11, 17, 0, 0, time.UTC)
 
-	for _, proven := range []string{"", "1"} {
-		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+	boot0Err := makeBootEpochHTTPMock("mock-boot0-500", "http://config-service.internal/v1/bootstrap-config", 500, 0, base.Add(1*time.Second), true)
+	boot0Only := makeBootEpochHTTPMock("mock-boot0-only", "http://config-service.internal/cold-init", 200, 0, base.Add(2*time.Second), true)
+	boot1First := makeBootEpochHTTPMock("mock-boot1-200-a", "http://config-service.internal/v1/bootstrap-config", 200, 1, base.Add(10*time.Second), true)
+	boot1Second := makeBootEpochHTTPMock("mock-boot1-200-b", "http://config-service.internal/v1/bootstrap-config", 200, 1, base.Add(11*time.Second), true)
 
-			boot0Err := makeBootEpochHTTPMock("mock-boot0-500", "http://config-service.internal/v1/bootstrap-config", 500, 0, base.Add(1*time.Second), true)
-			boot0Only := makeBootEpochHTTPMock("mock-boot0-only", "http://config-service.internal/cold-init", 200, 0, base.Add(2*time.Second), true)
-			boot1First := makeBootEpochHTTPMock("mock-boot1-200-a", "http://config-service.internal/v1/bootstrap-config", 200, 1, base.Add(10*time.Second), true)
-			boot1Second := makeBootEpochHTTPMock("mock-boot1-200-b", "http://config-service.internal/v1/bootstrap-config", 200, 1, base.Add(11*time.Second), true)
+	for _, staging := range []string{"initial_basetime", "explicit_three_tier"} {
+		t.Run(staging, func(t *testing.T) {
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(func() { mm.Close() })
 
-			for _, staging := range []string{"initial_basetime", "explicit_three_tier"} {
-				t.Run(staging, func(t *testing.T) {
-					mm := NewMockManager(nil, nil, zap.NewNop())
-					t.Cleanup(func() { mm.Close() })
-
-					mocks := []*models.Mock{
-						boot0Err.DeepCopy(),
-						boot0Only.DeepCopy(),
-						boot1First.DeepCopy(),
-						boot1Second.DeepCopy(),
-					}
-					if staging == "initial_basetime" {
-						mm.SetMocksWithWindow(mocks, nil, models.BaseTime, base.Add(time.Hour))
-					} else {
-						mm.SetMocksWithWindowThreeTier(nil, nil, mocks, models.BaseTime, base.Add(time.Hour))
-					}
-
-					checkOrder := func(label string) {
-						t.Helper()
-						want := []string{"mock-boot1-200-a", "mock-boot1-200-b", "mock-boot0-500", "mock-boot0-only"}
-
-						checkSlice := func(door string, got []*models.Mock) {
-							t.Helper()
-							if len(got) != len(want) {
-								t.Fatalf("%s %s: len=%d, want %d", label, door, len(got), len(want))
-							}
-							for i, w := range want {
-								if got[i].Name != w {
-									t.Fatalf("%s %s[%d] = %q (epoch=%d), want %q", label, door, i, got[i].Name, models.BootEpochOf(got[i]), w)
-								}
-							}
-						}
-
-						st, err := mm.GetStartupMocks()
-						if err != nil {
-							t.Fatalf("%s GetStartupMocks: %v", label, err)
-						}
-						checkSlice("GetStartupMocks", st)
-
-						byKind, err := mm.GetStartupMocksByKind(models.HTTP)
-						if err != nil {
-							t.Fatalf("%s GetStartupMocksByKind: %v", label, err)
-						}
-						checkSlice("GetStartupMocksByKind", byKind)
-
-						sess, err := mm.GetSessionMocks()
-						if err != nil {
-							t.Fatalf("%s GetSessionMocks: %v", label, err)
-						}
-						checkSlice("GetSessionMocks", sess)
-
-						ix := &integrations.MockIndex{Keys: func(m *models.Mock) []string {
-							if m != nil && m.Spec.HTTPReq != nil {
-								return []string{m.Spec.HTTPReq.URL}
-							}
-							return nil
-						}}
-						var keyed []*models.Mock
-						if err := mm.RangeSessionMocksWithKey(ix, "http://config-service.internal/v1/bootstrap-config", func(m *models.Mock) bool {
-							keyed = append(keyed, m)
-							return true
-						}); err != nil {
-							t.Fatalf("%s RangeSessionMocksWithKey: %v", label, err)
-						}
-						wantKeyed := []string{"mock-boot1-200-a", "mock-boot1-200-b", "mock-boot0-500"}
-						if len(keyed) != len(wantKeyed) {
-							t.Fatalf("%s RangeSessionMocksWithKey: len=%d, want %d", label, len(keyed), len(wantKeyed))
-						}
-						for i, w := range wantKeyed {
-							if keyed[i].Name != w {
-								t.Fatalf("%s RangeSessionMocksWithKey[%d] = %q, want %q", label, i, keyed[i].Name, w)
-							}
-						}
-						// Fallback to boot 0 when boot 1 has no match.
-						var fallback []*models.Mock
-						if err := mm.RangeSessionMocksWithKey(ix, "http://config-service.internal/cold-init", func(m *models.Mock) bool {
-							fallback = append(fallback, m)
-							return true
-						}); err != nil {
-							t.Fatalf("%s RangeSessionMocksWithKey(cold-init): %v", label, err)
-						}
-						if len(fallback) != 1 || fallback[0].Name != "mock-boot0-only" {
-							t.Fatalf("%s fallback(cold-init) = %v, want [mock-boot0-only]", label, fallback)
-						}
-					}
-
-					checkOrder("first_instance")
-
-					// Simulate an app restart before the first test: RearmAppStart must
-					// re-stage the startup tier with boot 1 still strictly ahead of boot 0.
-					if err := mm.RearmAppStart(); err != nil {
-						t.Fatalf("RearmAppStart: %v", err)
-					}
-					checkOrder("restarted_instance")
-				})
+			mocks := []*models.Mock{
+				boot0Err.DeepCopy(),
+				boot0Only.DeepCopy(),
+				boot1First.DeepCopy(),
+				boot1Second.DeepCopy(),
 			}
+			if staging == "initial_basetime" {
+				mm.SetMocksWithWindow(mocks, nil, models.BaseTime, base.Add(time.Hour))
+			} else {
+				mm.SetMocksWithWindowThreeTier(nil, nil, mocks, models.BaseTime, base.Add(time.Hour))
+			}
+
+			checkOrder := func(label string) {
+				t.Helper()
+				want := []string{"mock-boot1-200-a", "mock-boot1-200-b", "mock-boot0-500", "mock-boot0-only"}
+
+				checkSlice := func(door string, got []*models.Mock) {
+					t.Helper()
+					if len(got) != len(want) {
+						t.Fatalf("%s %s: len=%d, want %d", label, door, len(got), len(want))
+					}
+					for i, w := range want {
+						if got[i].Name != w {
+							t.Fatalf("%s %s[%d] = %q (epoch=%d), want %q", label, door, i, got[i].Name, models.BootEpochOf(got[i]), w)
+						}
+					}
+				}
+
+				st, err := mm.GetStartupMocks()
+				if err != nil {
+					t.Fatalf("%s GetStartupMocks: %v", label, err)
+				}
+				checkSlice("GetStartupMocks", st)
+
+				byKind, err := mm.GetStartupMocksByKind(models.HTTP)
+				if err != nil {
+					t.Fatalf("%s GetStartupMocksByKind: %v", label, err)
+				}
+				checkSlice("GetStartupMocksByKind", byKind)
+
+				sess, err := mm.GetSessionMocks()
+				if err != nil {
+					t.Fatalf("%s GetSessionMocks: %v", label, err)
+				}
+				checkSlice("GetSessionMocks", sess)
+
+				ix := &integrations.MockIndex{Keys: func(m *models.Mock) []string {
+					if m != nil && m.Spec.HTTPReq != nil {
+						return []string{m.Spec.HTTPReq.URL}
+					}
+					return nil
+				}}
+				var keyed []*models.Mock
+				if err := mm.RangeSessionMocksWithKey(ix, "http://config-service.internal/v1/bootstrap-config", func(m *models.Mock) bool {
+					keyed = append(keyed, m)
+					return true
+				}); err != nil {
+					t.Fatalf("%s RangeSessionMocksWithKey: %v", label, err)
+				}
+				wantKeyed := []string{"mock-boot1-200-a", "mock-boot1-200-b", "mock-boot0-500"}
+				if len(keyed) != len(wantKeyed) {
+					t.Fatalf("%s RangeSessionMocksWithKey: len=%d, want %d", label, len(keyed), len(wantKeyed))
+				}
+				for i, w := range wantKeyed {
+					if keyed[i].Name != w {
+						t.Fatalf("%s RangeSessionMocksWithKey[%d] = %q, want %q", label, i, keyed[i].Name, w)
+					}
+				}
+				// Fallback to boot 0 when boot 1 has no match.
+				var fallback []*models.Mock
+				if err := mm.RangeSessionMocksWithKey(ix, "http://config-service.internal/cold-init", func(m *models.Mock) bool {
+					fallback = append(fallback, m)
+					return true
+				}); err != nil {
+					t.Fatalf("%s RangeSessionMocksWithKey(cold-init): %v", label, err)
+				}
+				if len(fallback) != 1 || fallback[0].Name != "mock-boot0-only" {
+					t.Fatalf("%s fallback(cold-init) = %v, want [mock-boot0-only]", label, fallback)
+				}
+			}
+
+			checkOrder("first_instance")
+
+			// Simulate an app restart before the first test: RearmAppStart must
+			// re-stage the startup tier with boot 1 still strictly ahead of boot 0.
+			if err := mm.RearmAppStart(); err != nil {
+				t.Fatalf("RearmAppStart: %v", err)
+			}
+			checkOrder("restarted_instance")
 		})
 	}
 }
@@ -299,7 +292,6 @@ func TestStartupBootEpoch_PostCutoffSessionTailPreservesChronologyOnMidTestResta
 // post-cutoff higher-epoch mock jump ahead of pre-cutoff startup mocks or
 // reverse post-cutoff chronology.
 func TestStartupBootEpoch_ExactBackgroundOrderGuardsPostCutoffByStartupCutoff(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	base := time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC)
 	cutoff := base.Add(2 * time.Minute)
 

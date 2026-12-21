@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	yamlLib "gopkg.in/yaml.v3"
 )
@@ -110,12 +109,6 @@ func TestCompareHTTPStream_AFrameAfterTheRecordedStreamEndedIsShownEnded(t *test
 		ok, body, mismatch, err := CompareHTTPStream(recorded, strings.NewReader("data:{\"n\":1}\n\ndata:{\"n\":2}\n\n"), HTTPStreamConfig{Mode: HTTPStreamModeSSE}, map[string]struct{}{}, zap.NewNop())
 		if err != nil {
 			t.Fatal(err)
-		}
-		if !provenswitch.On() {
-			if !ok || mismatch != nil {
-				t.Fatalf("CompareHTTPStream = %v, %+v; want a match, the read stopped at the recording's end", ok, mismatch)
-			}
-			return
 		}
 		if ok || mismatch == nil || mismatch.ExpectedFrame != "(the recorded stream ended)" {
 			t.Fatalf("CompareHTTPStream = %v, %+v; want the frame past the recording", ok, mismatch)

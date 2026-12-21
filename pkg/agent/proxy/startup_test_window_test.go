@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // Under the proven switch a test's window has a recording made before the
@@ -70,12 +69,6 @@ func TestAPlainStartupRecordingIsATestsOwnCallInItsWindow(t *testing.T) {
 	if a, ok := mm.FindAnsweredEarlier(models.HTTP, []string{"url:/pool"}, func(*models.Mock) bool { return true }); !ok || a.Background != "" || !a.OutsideTests || a.Mock.Name != "pool" {
 		t.Fatalf("a test's repeat of the plain startup recording reads %+v (%v); want it with no background scope, made outside every test", a, ok)
 	}
-
-	// With the switch off nothing of this applies.
-	t.Setenv(provenswitch.Env, "")
-	if got := bgNames(mm.BackgroundRecordingsIn(inTest(), models.HTTP)); !reflect.DeepEqual(got, []string{"w-boot", "pool"}) {
-		t.Fatalf("with the switch off a call in a test reads %v; want [w-boot pool]", got)
-	}
 }
 
 // A background recording seeded without the plain startup mark (keploy
@@ -110,7 +103,6 @@ func TestABackgroundRecordingWithoutTheStartupMarkStaysTheBackgroundsInATest(t *
 // by-kind or background read by the view in force, not the window it was
 // read in.
 func TestAByKindAnswerInATestsWindowLeavesOutThePlainStartupRecordings(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	mongo := func(name string, at time.Duration) *models.Mock {
 		m := exactMock(name, at, models.LifetimeSession)
 		m.Kind = models.Mongo

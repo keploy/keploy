@@ -54,7 +54,6 @@ func sayLate(t *testing.T, why []observer.LoggedEntry, console, set string) {
 // B's first test (models.UnmatchedCall.BeforeSet), it would fail set B, which
 // did not make it.
 func TestRunTestSet_AnEarlierSetsTestsLateCallFailsTheRunNotTheSetThatReadIt(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	core, logs := observer.New(zap.ErrorLevel)
 	h.replayer.logger = zap.New(core)
@@ -218,7 +217,6 @@ func TestEarlierSetCallsFailOnlyTheRunTheyWereReadIn(t *testing.T) {
 // A set whose first test's read did not return the call hands it over at its
 // end read: the run's still, not the set's.
 func TestRunTestSet_AnEarlierSetsTestsLateCallAtTheSetsEndFailsTheRunNotTheSet(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.set = "test-set-a"
 	if status := h.runServing(t); status != models.TestSetStatusPassed {
@@ -286,14 +284,12 @@ func startEarlierSetRun(t *testing.T, h *prRun, reports *setsReportDB) (int, map
 func TestStart_AnEarlierSetsTestsLateCallFailsTheRunWithEverySetPassed(t *testing.T) {
 	for _, held := range []bool{false, true} {
 		t.Run(fmt.Sprintf("held=%v", held), func(t *testing.T) {
-			provenOn(t, true)
 			h := newPartialRunHarness(t, 2, 0)
 			reports := &setsReportDB{prReportDB: h.report}
 			h.replayer.reportDB = reports
 			h.replayer.testDB = twoPRSetsDB{&prTestDB{cases: h.cases}}
 			h.replayer.config.Command = "./app"
 			h.replayer.config.CommandType = string(utils.Native)
-			h.replayer.config.Test.MaxFlakyChecks = 1
 			core, logs := observer.New(zap.ErrorLevel)
 			h.replayer.logger = zap.New(core)
 			// The first read of test-set-1 returns test-set-0's test-2's call.
@@ -400,7 +396,6 @@ func (f *failingSetReportDB) InsertReport(ctx context.Context, run, set string, 
 // named as X's, never as P's. The native and the docker compose path stage a
 // set each in their own place, and each counts it there.
 func TestASetEndedAfterItsStagingIsCountedAsTheAgentCountsIt(t *testing.T) {
-	provenOn(t, true)
 	for _, path := range []struct {
 		name    string
 		harness func(*testing.T) *prRun
@@ -475,14 +470,12 @@ func aSetEndedAfterItsStagingIsCountedAsTheAgentCountsIt(t *testing.T, h *prRun)
 // same Replayer (a program that embeds it runs many) gives it another, and
 // neither is the process's, so no tag of one run's log agrees with another's.
 func TestStart_EachRunTagsPathsUnderAKeyOfItsOwn(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	reports := &setsReportDB{prReportDB: h.report}
 	h.replayer.reportDB = reports
 	h.replayer.testDB = twoPRSetsDB{&prTestDB{cases: h.cases}}
 	h.replayer.config.Command = "./app"
 	h.replayer.config.CommandType = string(utils.Native)
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	h.replayer.logger = zap.NewNop()
 	var mu sync.Mutex
 	var seen []string
@@ -631,7 +624,6 @@ func TestAnEarlierSetsCallOfNoTestIsPlacedByTheAttemptThatMadeIt(t *testing.T) {
 // its two tests, which keploy decided only after set A had ended, is placed
 // between them when set B's first read returns it, and said so.
 func TestRunTestSet_AnEarlierSetsCallOfNoTestIsPlacedAmongThatSetsTests(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	core, logs := observer.New(zap.ErrorLevel)
 	h.replayer.logger = zap.New(core)

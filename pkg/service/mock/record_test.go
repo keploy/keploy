@@ -19,7 +19,6 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/record"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -271,6 +270,9 @@ func (s *sendsInstrumentation) Run(context.Context, models.RunOptions) models.Ap
 	return models.AppError{}
 }
 func (s *sendsInstrumentation) NotifyGracefulShutdown(context.Context) error { return nil }
+func (s *sendsInstrumentation) GetScopeWindows(context.Context) ([]models.ScopeWindow, error) {
+	return nil, nil
+}
 
 // countingMockDB wraps a MockYaml the way k8s-proxy's does: it embeds it and
 // overrides InsertMock only.
@@ -361,7 +363,6 @@ func TestRecord_AfterMockInsertGetsTheDocumentInMocksYAML(t *testing.T) {
 // its tail would be promoted with no test charged. The instrumentation and
 // the mock DB are nil here: anything the record touched would panic.
 func TestARecordUnderTheSwitchRefusesEveryDockerCommandBeforeAnythingStarts(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, judged := range []bool{false, true} {
 		if judged {
 			JudgeRecords()
@@ -371,8 +372,8 @@ func TestARecordUnderTheSwitchRefusesEveryDockerCommandBeforeAnythingStarts(t *t
 			cfg := &config.Config{CommandType: string(kind), Command: "docker compose up"}
 			cfg.Mock.Name = "e2e"
 			err := New(zap.NewNop(), nil, nil, nil, nil, nil, cfg).Record(context.Background())
-			if err == nil || !strings.Contains(err.Error(), "runs the test command natively in this release") {
-				t.Fatalf("judged %v: a %s record under the switch was not refused before it started: %v", judged, kind, err)
+			if err == nil || !strings.Contains(err.Error(), "runs the test command natively") {
+				t.Fatalf("judged %v: a %s record was not refused before it started: %v", judged, kind, err)
 			}
 		}
 	}

@@ -25,7 +25,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/relay"
 	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // cancelAfterHello is a client's connection that the client gives up on once
@@ -415,7 +414,6 @@ func TestAReplayersInBandTLSHandshakeIsReadiedAndChargedAsAnyOther(t *testing.T)
 // says why, as a failed handshake's does: the gate's why for the process,
 // read as it hung up.
 func TestAHeldHangUpIsChargedWithTheGatesWhy(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const why = "process 4242 (node): not a Go program, so keploy's TLS pin bypass cannot ready it"
 	g := &gateSpy{read: &atomic.Int64{}, why: why}
 	prev := OnClientTLS
@@ -467,7 +465,6 @@ func TestRealOrPassthroughLabelsTellsAGateWhatTheRunReachesLive(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &Proxy{logger: zap.NewNop(), GlobalPassthrough: tc.global}
 			if tc.real != nil {
-				t.Setenv(provenswitch.Env, "1")
 				if err := p.SetRealDeps(context.Background(), tc.real); err != nil {
 					t.Fatal(err)
 				}
@@ -540,7 +537,6 @@ func TestARecordUpgradersHandshakeIsChargedAndItsErrorIsItsOwn(t *testing.T) {
 // handshake is done, having sent nothing: the parser's first read of it ends
 // the stream, and that is an abandon, as on every path.
 func TestARecordUpgradersClientSilentSinceItsHandshakeAbandonedIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	app, src := acceptedConn(t)
 	go func() {
 		_ = tls.Client(app, &tls.Config{InsecureSkipVerify: true, ServerName: "db.example", MaxVersion: tls.VersionTLS12}).Handshake()
@@ -568,7 +564,6 @@ func TestARecordUpgradersClientSilentSinceItsHandshakeAbandonedIt(t *testing.T) 
 // was charged starttls_failed -- "keploy could not make the upgrade", a taint
 // of every later test -- a client's cancel included: a false red.
 func TestAFailedClientTLSUpgradeIsChargedAsAnyClientHandshake(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1") // the client is read a record at a time after its handshake
 	for _, tc := range []struct {
 		name                        string
 		client                      func(t *testing.T, app net.Conn)
@@ -661,7 +656,6 @@ func TestAFailedClientTLSUpgradeIsChargedAsAnyClientHandshake(t *testing.T) {
 // charged: a pooled connection it used and leaves idle until it closes has
 // sent bytes. These were all charged nothing.
 func TestAClientSilentSinceItsHandshakeAbandonedIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name      string
 		max       uint16
@@ -749,7 +743,6 @@ func TestASilentClientIsChargedOnlyForItsOwnHangUp(t *testing.T) {
 // connection's return, a loaded runner sometimes had the first connection
 // serve both calls, and no spare was ever dialled.
 func TestASpareIdleConnectionClosedOutsideItsTestIsNoLoss(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, r.URL.Path)
 	}))

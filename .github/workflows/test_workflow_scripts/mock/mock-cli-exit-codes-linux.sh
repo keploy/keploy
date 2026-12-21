@@ -31,18 +31,16 @@ RECORD_BIN="${RECORD_BIN:-keploy}"
 FAIL=0
 
 check() {
-  local want="$1" proven got
+  local want="$1" got
   shift
-  for proven in "${SWITCH_VALUES[@]}"; do
-    KEPLOY_PROVEN="$proven" "$RECORD_BIN" "$@" >/dev/null 2>&1
-    got=$?
-    if [ "$got" -ne "$want" ]; then
-      echo "FAIL: 'KEPLOY_PROVEN=$proven keploy $*' exited $got, want $want"
-      FAIL=1
-    else
-      echo "ok: 'KEPLOY_PROVEN=$proven keploy $*' -> $got"
-    fi
-  done
+  "$RECORD_BIN" "$@" >/dev/null 2>&1
+  got=$?
+  if [ "$got" -ne "$want" ]; then
+    echo "FAIL: 'keploy $*' exited $got, want $want"
+    FAIL=1
+  else
+    echo "ok: 'keploy $*' -> $got"
+  fi
 }
 
 # Unknown verb on a command group is a usage error (8), never a false 0.
@@ -65,26 +63,24 @@ check 8 diff a b c
 # flag record has (some 80 lines) under the one line that said
 # `unknown flag: --delay`, and that line scrolled away.
 check_said() {
-  local said="$1" help="$2" proven out got
+  local said="$1" help="$2" out got
   shift 2
-  for proven in "${SWITCH_VALUES[@]}"; do
-    out="$(KEPLOY_PROVEN="$proven" "$RECORD_BIN" "$@" --disable-ansi 2>&1 </dev/null)"
-    got=$?
-    if [ "$got" -ne 8 ]; then
-      echo "FAIL: 'KEPLOY_PROVEN=$proven keploy $*' exited $got, want 8"
-      FAIL=1
-    elif ! grep -qF -- "$said" <<<"$out" || ! grep -qF -- "Run '$help --help' for usage." <<<"$out"; then
-      echo "FAIL: 'KEPLOY_PROVEN=$proven keploy $*' did not say '$said' and point at '$help --help':"
-      printf '%s\n' "$out" | tail -5
-      FAIL=1
-    elif grep -qE '^(Usage|Flags|Global Flags):' <<<"$out"; then
-      echo "FAIL: 'KEPLOY_PROVEN=$proven keploy $*' printed its usage text under the error:"
-      printf '%s\n' "$out" | grep -nE '^(Usage|Flags|Global Flags):'
-      FAIL=1
-    else
-      echo "ok: 'KEPLOY_PROVEN=$proven keploy $*' -> 8, said in one line"
-    fi
-  done
+  out="$("$RECORD_BIN" "$@" --disable-ansi 2>&1 </dev/null)"
+  got=$?
+  if [ "$got" -ne 8 ]; then
+    echo "FAIL: 'keploy $*' exited $got, want 8"
+    FAIL=1
+  elif ! grep -qF -- "$said" <<<"$out" || ! grep -qF -- "Run '$help --help' for usage." <<<"$out"; then
+    echo "FAIL: 'keploy $*' did not say '$said' and point at '$help --help':"
+    printf '%s\n' "$out" | tail -5
+    FAIL=1
+  elif grep -qE '^(Usage|Flags|Global Flags):' <<<"$out"; then
+    echo "FAIL: 'keploy $*' printed its usage text under the error:"
+    printf '%s\n' "$out" | grep -nE '^(Usage|Flags|Global Flags):'
+    FAIL=1
+  else
+    echo "ok: 'keploy $*' -> 8, said in one line"
+  fi
 }
 check_said "unknown flag: --delay" "keploy record" record -c ./app --container-name api --delay 10
 check_said "invalid argument \"notanumber\"" "keploy test" test --delay notanumber
@@ -98,7 +94,7 @@ check_said "accepts at most 2 arg(s)" "keploy diff" diff a b c
 HINT_DIR="$(mktemp -d)"
 trap 'rm -rf "$HINT_DIR"' EXIT
 for proven in "${SWITCH_VALUES[@]}"; do
-  out="$(cd "$HINT_DIR" && KEPLOY_PROVEN="$proven" "$RECORD_BIN" test -c ./app --disable-ansi 2>&1 </dev/null)"
+  out="$(cd "$HINT_DIR" && "$RECORD_BIN" test -c ./app --disable-ansi 2>&1 </dev/null)"
   hint="$(sed -n 's/.*Example: \(keploy record .*\)$/\1/p' <<<"$out" | head -1)"
   if [ -z "$hint" ]; then
     echo "FAIL: 'KEPLOY_PROVEN=$proven keploy test' with no test sets printed no 'Example: keploy record ...' line:"
@@ -108,7 +104,7 @@ for proven in "${SWITCH_VALUES[@]}"; do
   fi
   # xargs splits the line as a shell does (quotes and all), without eval.
   (cd "$HINT_DIR" && printf '%s\n' "${hint#keploy }" |
-    KEPLOY_PROVEN="$proven" xargs sh -c 'exec "$0" "$@" --help' "$RECORD_BIN" >/dev/null 2>&1)
+ xargs sh -c 'exec "$0" "$@" --help' "$RECORD_BIN" >/dev/null 2>&1)
   got=$?
   if [ "$got" -ne 0 ]; then
     echo "FAIL: KEPLOY_PROVEN=$proven: the hint '$hint' is not a command line keploy record accepts"

@@ -20,7 +20,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -285,7 +284,7 @@ func (c redactedLiveCase) sent() (*req, *http.Request) {
 // to serve the call to every test (sessionCallHint).
 func TestMissReportRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 	for _, c := range redactedLiveCases(t) {
-		for _, mode := range []string{"off", "off-stated-lifetime", "on", "on-stated-lifetime"} {
+		for _, mode := range []string{"off", "on", "on-stated-lifetime"} {
 			on := strings.HasPrefix(mode, "on")
 			t.Run(c.name+"/"+mode, func(t *testing.T) {
 				m := c.mock()
@@ -294,7 +293,6 @@ func TestMissReportRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 				}
 				if mode == "on-stated-lifetime" {
 					// The hint reads the switch.
-					t.Setenv(provenswitch.Env, "1")
 				}
 				in, request := c.sent()
 				var diag *matchDiag
@@ -305,8 +303,7 @@ func TestMissReportRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 					}
 					diag = d
 				} else {
-					t.Setenv(provenswitch.Env, "")
-					ok, _, d, err := newHTTP().match(context.Background(), in, &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}, nil, nil, nil, true, false, true, true, true)
+					ok, _, d, err := newHTTP().match(context.Background(), in, &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}, nil, nil, nil, true)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -445,19 +442,14 @@ func sessionHintNamesTheCallExactly(t *testing.T, r *models.MockMismatchReport, 
 // and on: under the switch an entry names it exactly with "/"
 // (models.SessionCallRule.names reads an empty path as the root).
 func TestSessionHintNamesAnEmptyPathSlash(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			m := recorded("m", "/x/REDACTED_abc", map[string]string{"Content-Type": "application/json"}, `{"x":"alpha1"}`)
-			m.Noise = []string{`^REDACTED_abc$`}
-			m.Spec.Metadata = map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest}
-			request, _ := http.NewRequest("POST", "http://api.example", strings.NewReader(`{"x":"bravo2"}`))
-			request.Header.Set("Content-Type", "application/json")
-			r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(`{"x":"bravo2"}`), &mockMemDb{mocks: []*models.Mock{m}}, nil, nil, nil, nil)
-			if r == nil || !strings.Contains(r.NextSteps, `pathPrefix: "/"}`) {
-				t.Fatalf("the hint does not name the empty path \"/\": %+v", r)
-			}
-		})
+	m := recorded("m", "/x/REDACTED_abc", map[string]string{"Content-Type": "application/json"}, `{"x":"alpha1"}`)
+	m.Noise = []string{`^REDACTED_abc$`}
+	m.Spec.Metadata = map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest}
+	request, _ := http.NewRequest("POST", "http://api.example", strings.NewReader(`{"x":"bravo2"}`))
+	request.Header.Set("Content-Type", "application/json")
+	r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(`{"x":"bravo2"}`), &mockMemDb{mocks: []*models.Mock{m}}, nil, nil, nil, nil)
+	if r == nil || !strings.Contains(r.NextSteps, `pathPrefix: "/"}`) {
+		t.Fatalf("the hint does not name the empty path \"/\": %+v", r)
 	}
 }
 
@@ -519,13 +511,13 @@ func TestAnsweredAndPairedReportsRedactTheLiveValueAtARedactedSegment(t *testing
 		if !strings.HasPrefix(c.name, "path-segment") {
 			continue
 		}
-		for _, mode := range []string{"off", "off-stated-lifetime", "on"} {
+		for _, mode := range []string{"off", "on"} {
 			on, env := mode == "on", ""
 			if on {
 				env = "1"
 			}
 			t.Run("answered/"+c.name+"/"+mode, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, env)
+				_ = env
 				m := c.mock()
 				if mode == "off-stated-lifetime" {
 					m.Spec.Metadata = map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest}
@@ -559,7 +551,7 @@ func TestAnsweredAndPairedReportsRedactTheLiveValueAtARedactedSegment(t *testing
 				continue // a paired call's report has no next steps to serve it
 			}
 			t.Run("paired/"+c.name+"/"+mode, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, env)
+				_ = env
 				m := c.mock()
 				in, _ := c.sent()
 				var r *models.MockMismatchReport
@@ -589,7 +581,6 @@ func TestAnsweredAndPairedReportsRedactTheLiveValueAtARedactedSegment(t *testing
 // in the Diff its evidence makes. The variable pass runs under the switch
 // only.
 func TestVariableMissRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const rec = "REDACTED_abc"
 	noise := []string{`^REDACTED_(abc|def)$`}
 	bind := func() *models.Mock {
@@ -699,7 +690,6 @@ func TestVariableMissRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 // A variable miss keeps the evidence the recording did not redact: the
 // values at a place it kept, and evidence that shows no value.
 func TestVariableMissKeepsWhatTheRecordingDidNotRedact(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: createAndReadBack("ord-rec-1")}
 	if ok, _, _ := matchVar(t, h, db, liveReq("POST", "/orders", `{"id":"ord-live-9","item":"pen"}`)); !ok {
@@ -745,64 +735,59 @@ func loggedNone(t *testing.T, logs *observer.ObservedLogs, secrets ...string) {
 // path's shape. Switch off and on; the secret's segment holds a %2F too.
 func TestMissErrorAndLogsNameTheCallRedacted(t *testing.T) {
 	for _, live := range []string{liveSecret, "zq9Plm%2F3Xw7Rt"} {
-		for _, on := range []bool{false, true} {
-			for _, pool := range []string{"", "/with-a-candidate-that-redacted-nothing"} {
-				mode, env := "off", ""
-				if on {
-					mode, env = "on", "1"
+		for _, pool := range []string{"", "/with-a-candidate-that-redacted-nothing"} {
+			mode, env := "on", "1"
+			t.Run(live+"/"+mode+pool, func(t *testing.T) {
+				_ = env
+				m := recorded("m", "/x/REDACTED_abc/y", map[string]string{"Content-Type": "application/json"}, `{"x":"alpha1"}`)
+				m.Noise = []string{`^REDACTED_abc$`}
+				mocks := []*models.Mock{m}
+				if pool != "" {
+					// Each candidate's debug line names the call redacted
+					// by the pool's places, not by the candidate's own.
+					mocks = []*models.Mock{recorded("n", "/x/q9P/y", map[string]string{"Content-Type": "application/json"}, `{"x":"alpha1"}`), m}
 				}
-				t.Run(live+"/"+mode+pool, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, env)
-					m := recorded("m", "/x/REDACTED_abc/y", map[string]string{"Content-Type": "application/json"}, `{"x":"alpha1"}`)
-					m.Noise = []string{`^REDACTED_abc$`}
-					mocks := []*models.Mock{m}
-					if pool != "" {
-						// Each candidate's debug line names the call redacted
-						// by the pool's places, not by the candidate's own.
-						mocks = []*models.Mock{recorded("n", "/x/q9P/y", map[string]string{"Content-Type": "application/json"}, `{"x":"alpha1"}`), m}
-					}
-					app, proxy := tcpPair(t)
-					t.Cleanup(func() { _ = app.Close(); _ = proxy.Close() })
-					core, logs := observer.New(zap.DebugLevel)
-					h := &HTTP{Logger: zap.New(core)}
-					var reported *models.MockMismatchReport
-					ctx := models.WithMockMismatchReporter(context.Background(), func(err error) {
-						if e, ok := err.(interface {
-							MismatchReport() *models.MockMismatchReport
-						}); ok {
-							reported = e.MismatchReport()
-						}
-					})
-					body := `{"x":"bravo2"}`
-					raw := "POST /x/" + live + "/y?k=v HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
-					done := make(chan error, 1)
-					go func() {
-						done <- h.decodeHTTP(ctx, []byte(raw), proxy, &models.ConditionalDstCfg{Addr: "127.0.0.1:1"}, &mockMemDb{mocks: mocks, updateUnFilteredReturn: true}, models.OutgoingOptions{})
-					}()
-					go func() { _, _ = io.Copy(io.Discard, app) }()
-					err := awaitDone(t, done, "decodeHTTP returning")
-					if reported == nil {
-						t.Fatal("the miss was not reported")
-					}
-					want := "POST /x/" + valueRedacted + "/y"
-					if reported.ActualSummary != want {
-						t.Errorf("the report names the call %q, want %q", reported.ActualSummary, want)
-					}
-					// With the switch on the miss is reported, not returned.
-					// The error, which is logged, names the call by its
-					// path's shape; the report names it for the user.
-					if !on && (err == nil || !strings.Contains(err.Error(), "for POST /{}/{}/{}")) {
-						t.Errorf("decodeHTTP = %v, want the miss's error naming the call by its shape", err)
-					}
-					if err != nil && (strings.Contains(err.Error(), "zq9Plm") || strings.Contains(err.Error(), "3Xw7Rt")) {
-						t.Errorf("the miss's error carries the secret: %v", err)
-					}
-					loggedNone(t, logs, "zq9Plm", "3Xw7Rt")
-					if pool != "" && !on && logs.FilterMessage("The url path of mock and request aren't the same").FilterField(zap.String("mock name", "n")).Len() == 0 {
-						t.Error("the row is of a debug line at the candidate that redacted nothing: none was written")
+				app, proxy := tcpPair(t)
+				t.Cleanup(func() { _ = app.Close(); _ = proxy.Close() })
+				core, logs := observer.New(zap.DebugLevel)
+				h := &HTTP{Logger: zap.New(core)}
+				var reported *models.MockMismatchReport
+				ctx := models.WithMockMismatchReporter(context.Background(), func(err error) {
+					if e, ok := err.(interface {
+						MismatchReport() *models.MockMismatchReport
+					}); ok {
+						reported = e.MismatchReport()
 					}
 				})
-			}
+				body := `{"x":"bravo2"}`
+				raw := "POST /x/" + live + "/y?k=v HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
+				done := make(chan error, 1)
+				go func() {
+					done <- h.decodeHTTP(ctx, []byte(raw), proxy, &models.ConditionalDstCfg{Addr: "127.0.0.1:1"}, &mockMemDb{mocks: mocks, updateUnFilteredReturn: true}, models.OutgoingOptions{})
+				}()
+				go func() { _, _ = io.Copy(io.Discard, app) }()
+				err := awaitDone(t, done, "decodeHTTP returning")
+				if reported == nil {
+					t.Fatal("the miss was not reported")
+				}
+				want := "POST /x/" + valueRedacted + "/y"
+				if reported.ActualSummary != want {
+					t.Errorf("the report names the call %q, want %q", reported.ActualSummary, want)
+				}
+				// With the switch on the miss is reported, not returned.
+				// The error, which is logged, names the call by its
+				// path's shape; the report names it for the user.
+				if !true && (err == nil || !strings.Contains(err.Error(), "for POST /{}/{}/{}")) {
+					t.Errorf("decodeHTTP = %v, want the miss's error naming the call by its shape", err)
+				}
+				if err != nil && (strings.Contains(err.Error(), "zq9Plm") || strings.Contains(err.Error(), "3Xw7Rt")) {
+					t.Errorf("the miss's error carries the secret: %v", err)
+				}
+				loggedNone(t, logs, "zq9Plm", "3Xw7Rt")
+				if pool != "" && !true && logs.FilterMessage("The url path of mock and request aren't the same").FilterField(zap.String("mock name", "n")).Len() == 0 {
+					t.Error("the row is of a debug line at the candidate that redacted nothing: none was written")
+				}
+			})
 		}
 	}
 }
@@ -812,7 +797,6 @@ func TestMissErrorAndLogsNameTheCallRedacted(t *testing.T) {
 // name ends in #<digits> ("body.ref#2") is read as the check read it, the
 // whole name where the recording holds it, not a word of "body.ref".
 func TestVariableBoundLogNamesARedactedPlace(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const rec, recRef, liveRef = "REDACTED_abc", "REDACTED_def", "Rf7Lq2Zx9Wn"
 	m := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"`+rec+`","item":"pen","ref#2":"`+recRef+`"}`, 201, `{}`,
 		models.MockVariables{"orderId": bindV(rec, "body.id"), "item": bindV("pen", "body.item"), "ref": bindV(recRef, "body.ref#2")}), 1)
@@ -832,7 +816,6 @@ func TestVariableBoundLogNamesARedactedPlace(t *testing.T) {
 // segment that holds a %2F: the place counts the escaped path, so the miss
 // shows that segment redacted, in its summary and in its Diff.
 func TestVariableMissAfterAnEscapedSlashRedactsTheSegment(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const rec = "REDACTED_abc"
 	noise := []string{`^REDACTED_(abc|def)$`}
 	m1 := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"`+rec+`","item":"pen"}`, 201, `{}`,
@@ -921,7 +904,7 @@ func TestAMissIsRedactedByEveryRecordingOfThePool(t *testing.T) {
 		{name: "url-does-not-parse", aURL: "/x/%zz/REDACTED_abc", bURL: "/x/zz/q9P", live: "/x/zz/" + liveSecret, aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"x":"alpha1"}`, bBody: `{"x":"alpha1"}`, body: `{"x":"bravo2"}`},
 	}
 	for _, c := range cases {
-		for _, mode := range []string{"off", "off-stated-lifetime", "on"} {
+		for _, mode := range []string{"off", "on"} {
 			t.Run(c.name+"/"+mode, func(t *testing.T) {
 				a := recorded("a", c.aURL, c.aHdr, c.aBody)
 				a.Noise = value
@@ -946,8 +929,7 @@ func TestAMissIsRedactedByEveryRecordingOfThePool(t *testing.T) {
 					}
 					diag = d
 				} else {
-					t.Setenv(provenswitch.Env, "")
-					ok, _, d, err := newHTTP().match(context.Background(), in, &mockMemDb{mocks: []*models.Mock{b, a, far}, updateUnFilteredReturn: true}, nil, nil, nil, true, false, true, true, true)
+					ok, _, d, err := newHTTP().match(context.Background(), in, &mockMemDb{mocks: []*models.Mock{b, a, far}, updateUnFilteredReturn: true}, nil, nil, nil, true)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -998,9 +980,8 @@ func TestAMissIsRedactedByEveryRecordingOfThePool(t *testing.T) {
 func TestAnAnsweredMissIsRedactedByEveryRecordingOfThePool(t *testing.T) {
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 	const live = "/x/" + liveSecret + "/y"
-	for _, mode := range []string{"off", "off-stated-lifetime", "on", "off-read-again-empty", "off-a-answered-before"} {
+	for _, mode := range []string{"off", "on", "off-read-again-empty", "off-a-answered-before"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[string]string{"on": "1"}[mode])
 			a := recorded("a", "/x/REDACTED_abc/y", jsonHdr, `{"x":"alpha1"}`)
 			a.Noise = []string{`^REDACTED_abc$`}
 			b := recorded("b", "/x/q9P/y", jsonHdr, `{"x":"alpha1"}`)
@@ -1081,7 +1062,6 @@ func TestAMissWithNoClosestRecordingNamesNoSecret(t *testing.T) {
 	other.Noise = []string{`^REDACTED_abc$`}
 	for _, mode := range []string{"off", "on"} {
 		t.Run("the-pool-cannot-be-read/"+mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[string]string{"off": "", "on": "1"}[mode])
 			request := newReq()
 			r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(`{}`), &mockMemDb{err: errors.New("read failed")}, nil, nil, nil, nil)
 			want := "POST /{}/{}/{}"
@@ -1092,7 +1072,6 @@ func TestAMissWithNoClosestRecordingNamesNoSecret(t *testing.T) {
 		})
 		// The pool's mocks are read in two parts: the reusable ones too.
 		t.Run("the-reusable-mocks-cannot-be-read/"+mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[string]string{"off": "", "on": "1"}[mode])
 			request := newReq()
 			r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(`{}`), reusableReadFails{&mockMemDb{mocks: []*models.Mock{other}}}, nil, nil, nil, nil)
 			if !strings.Contains(r.NextSteps, "Failed to read mock database") {
@@ -1100,23 +1079,10 @@ func TestAMissWithNoClosestRecordingNamesNoSecret(t *testing.T) {
 			}
 			check(t, r, request, "POST /{}/{}/{}")
 		})
-		// A recording that states its mocks' lifetimes is told how to serve
-		// the call to every test: the hint names no segment of a pool that
-		// cannot be read.
-		if mode == "off" {
-			t.Run("the-pool-cannot-be-read/off-stated-lifetime", func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "")
-				request := newReq()
-				r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(`{}`), statedDb{MockMemDb: &mockMemDb{err: errors.New("read failed")}, states: true}, nil, nil, nil, nil)
-				check(t, r, request, "POST /{}/{}/{}")
-				sessionHintMatchesTheCall(t, r, request)
-			})
-		}
 		// The db read again for the report holds none of the pool the
 		// matcher compared (another connection consumed them since): the
 		// miss names no closest recording, and the pool's places redact it.
 		t.Run("the-pool-read-again-is-empty/"+mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[string]string{"off": "", "on": "1"}[mode])
 			request := newReq()
 			diag := &matchDiag{phase: models.MatchPhaseExhausted, candidates: 1, pool: []*models.Mock{other}}
 			r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(`{}`), &mockMemDb{}, nil, nil, nil, diag)
@@ -1130,7 +1096,6 @@ func TestAMissWithNoClosestRecordingNamesNoSecret(t *testing.T) {
 		// a miss that names no closest recording, of a pool that redacted
 		// nothing.
 		t.Run("the-redacting-recording-answered-before/"+mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[string]string{"off": "", "on": "1"}[mode])
 			request := newReq()
 			kept := recorded("kept", "/x/plain/y", map[string]string{"Content-Type": "application/json"}, `{}`)
 			diag := &matchDiag{phase: models.MatchPhaseExhausted, candidates: 1, pool: []*models.Mock{kept}}
@@ -1142,7 +1107,6 @@ func TestAMissWithNoClosestRecordingNamesNoSecret(t *testing.T) {
 			check(t, r, request, "POST /x/"+valueRedacted+"/y")
 		})
 		t.Run("variable-recording-gone/"+mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[string]string{"off": "", "on": "1"}[mode])
 			diag := &matchDiag{pool: []*models.Mock{other}, variable: &varProblem{mock: "gone", name: "v", place: "url.path[1]", kind: models.DiffKindVariable, expected: "REDACTED_abc", actual: liveSecret}}
 			request := newReq()
 			r, _ := variableMismatchReport(request, nil, "api.example", diag, nil, &mockMemDb{})
@@ -1151,7 +1115,6 @@ func TestAMissWithNoClosestRecordingNamesNoSecret(t *testing.T) {
 		// The recording that redacted the variable's place answered a
 		// call before: only the set's answered list holds it.
 		t.Run("variable-recording-answered-before/"+mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[string]string{"off": "", "on": "1"}[mode])
 			diag := &matchDiag{variable: &varProblem{mock: "gone", name: "v", place: "url.path[1]", kind: models.DiffKindVariable, expected: "REDACTED_abc", actual: liveSecret}}
 			request := newReq()
 			r, _ := variableMismatchReport(request, nil, "api.example", diag, nil, answeredStore{mockMemDb: &mockMemDb{}, answered: []*models.Mock{other}, complete: true})
@@ -1159,7 +1122,6 @@ func TestAMissWithNoClosestRecordingNamesNoSecret(t *testing.T) {
 		})
 	}
 	t.Run("route-place-with-no-closest", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		read := recorded("read", "/x/recval/y", map[string]string{"Content-Type": "application/json"}, `{}`)
 		read.Spec.Variables = models.MockVariables{"v": {Recorded: "recval", Bind: "url.path[1]"}}
 		request := newReq()

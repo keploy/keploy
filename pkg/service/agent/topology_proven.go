@@ -15,7 +15,7 @@ type topologySinkSetter interface {
 
 var _ proxyPkg.TopologySink = (*Agent)(nil)
 
-// Where the run's calls to local listeners went, under the proven switch
+// Where the run's calls to local listeners went,
 // (design v14 §3.1; release1-cut §5.1 items 3 and 8): the proxy relays a call
 // to a listener the run's own process tree owns (LIVE) and records or mocks
 // a call to any other local listener (mocked-local), and tells the wire

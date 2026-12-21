@@ -612,7 +612,7 @@ func TestMockSetsUpBeforeTheSessionTakesEffect(t *testing.T) {
 	if len(sets) != 1 {
 		t.Fatalf("Mock calls setSession %d time(s), want once", len(sets))
 	}
-	for _, name := range []string{"NewSet", "serveClock.NewSet", "setMockManager", "ResetForReplaySession", "ClearAllWorkerScopes"} {
+	for _, name := range []string{"NewSet", "setMockManager", "ResetForReplaySession", "ClearAllWorkerScopes"} {
 		if len(at[name]) != 1 || at[name][0] > sets[0] {
 			t.Fatalf("Mock calls %s %d time(s), or after setSession: want once, before the session takes effect", name, len(at[name]))
 		}

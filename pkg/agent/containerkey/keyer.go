@@ -282,7 +282,7 @@ func (k *Keyer) endLocked(s *scope, at time.Time) {
 
 // Watch starts reading Docker for a session, if k can, and returns once the
 // index holds what was already running, or ctx (the session's) ends: called
-// when a session starts under the proven switch, before the app runs. Only a
+// when a session starts before the app runs. Only a
 // session start does: a daemon that cannot be read stays unread for the rest
 // of the session.
 func (k *Keyer) Watch(ctx context.Context, logger *zap.Logger) {
@@ -900,7 +900,7 @@ func StateFromContext(ctx context.Context) (string, State) {
 // read of the container's configuration, but without counting a use of it in
 // the scope open now: it says what the destination is, as the MySQL detection
 // probe asks before any parser serves the connection. keyed is false when ctx
-// carries no connection of a keyer (the proven switch is off); isContainer is
+// carries no connection of a keyer (no keyer attached); isContainer is
 // false for a connection that is no container's; key is "" for a container
 // whose configuration could not be read.
 func KeyFromContext(ctx context.Context) (key string, isContainer, keyed bool) {
@@ -964,7 +964,7 @@ func PlacedFromContext(ctx context.Context) (isContainer, keyed bool) {
 
 // FromContext is the container key of the connection a parser serves, if its
 // destination is a container the keyer gives a key (StateFromContext) and
-// the proven switch is on.
+// exact serving is active.
 func FromContext(ctx context.Context) (string, bool) {
 	key, st := StateFromContext(ctx)
 	return key, st == Keyed

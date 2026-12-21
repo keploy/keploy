@@ -276,34 +276,34 @@ var wantPools = map[string]map[string]map[string][3]string{
 	"gob": {
 		"replay window": {
 			"no mappings": {
-				"[mock-9:PostgresV2/session/f mock-1:Mongo/per-test/f mock-5:Mongo/per-test/f mock-1:Mongo/per-test/f]",
+				"[mock-1:Mongo/per-test mock-5:Mongo/per-test mock-7:PostgresV2/session mock-8:PostgresV2/session mock-9:PostgresV2/session mock-1:Mongo/per-test]",
 				"[mock-4:Http/session/f mock-9:PostgresV2/session/f mock-6:Mongo/connection mock-3:Http/connection mock-2:Http/session mock-0:Http/session mock-0:Http/session mock-8:PostgresV2/session mock-7:PostgresV2/session]",
 				"[mock-4:Http/session/f mock-9:PostgresV2/session/f mock-6:Mongo/connection mock-3:Http/connection mock-2:Http/session mock-0:Http/session mock-0:Http/session mock-8:PostgresV2/session mock-7:PostgresV2/session]",
 			},
 			"mapping prune": {
-				"[mock-9:PostgresV2/session/f mock-1:Mongo/per-test/f mock-1:Mongo/per-test/f]",
+				"[mock-1:Mongo/per-test mock-8:PostgresV2/session mock-9:PostgresV2/session mock-1:Mongo/per-test]",
 				"[mock-4:Http/session/f mock-9:PostgresV2/session/f mock-6:Mongo/connection mock-3:Http/connection mock-8:PostgresV2/session]",
 				"[mock-4:Http/session/f mock-9:PostgresV2/session/f mock-6:Mongo/connection mock-3:Http/connection mock-2:Http/session mock-0:Http/session mock-0:Http/session mock-8:PostgresV2/session mock-7:PostgresV2/session]",
 			},
 			"every mock needed": {
-				"[mock-9:PostgresV2/session/f mock-1:Mongo/per-test/f mock-5:Mongo/per-test/f mock-1:Mongo/per-test/f]",
+				"[mock-1:Mongo/per-test mock-5:Mongo/per-test mock-7:PostgresV2/session mock-8:PostgresV2/session mock-9:PostgresV2/session mock-1:Mongo/per-test]",
 				"[mock-4:Http/session/f mock-9:PostgresV2/session/f mock-6:Mongo/connection mock-3:Http/connection mock-2:Http/session mock-0:Http/session mock-0:Http/session mock-8:PostgresV2/session mock-7:PostgresV2/session]",
 				"[mock-4:Http/session/f mock-9:PostgresV2/session/f mock-6:Mongo/connection mock-3:Http/connection mock-2:Http/session mock-0:Http/session mock-0:Http/session mock-8:PostgresV2/session mock-7:PostgresV2/session]",
 			},
 		},
 		"no window": {
 			"no mappings": {
-				"[mock-9:PostgresV2/session mock-1:Mongo/per-test mock-5:Mongo/per-test mock-8:PostgresV2/session mock-7:PostgresV2/session mock-1:Mongo/per-test]",
+				"[mock-1:Mongo/per-test mock-5:Mongo/per-test mock-7:PostgresV2/session mock-8:PostgresV2/session mock-9:PostgresV2/session mock-1:Mongo/per-test]",
 				"[mock-4:Http/session mock-9:PostgresV2/session mock-6:Mongo/connection mock-3:Http/connection mock-2:Http/session mock-0:Http/session mock-0:Http/session mock-8:PostgresV2/session mock-7:PostgresV2/session]",
 				"[mock-4:Http/session mock-9:PostgresV2/session mock-6:Mongo/connection mock-3:Http/connection mock-2:Http/session mock-0:Http/session mock-0:Http/session mock-8:PostgresV2/session mock-7:PostgresV2/session]",
 			},
 			"mapping prune": {
-				"[mock-9:PostgresV2/session mock-1:Mongo/per-test mock-8:PostgresV2/session mock-1:Mongo/per-test]",
+				"[mock-1:Mongo/per-test mock-8:PostgresV2/session mock-9:PostgresV2/session mock-1:Mongo/per-test]",
 				"[mock-4:Http/session mock-9:PostgresV2/session mock-6:Mongo/connection mock-3:Http/connection mock-8:PostgresV2/session]",
 				"[mock-4:Http/session mock-9:PostgresV2/session mock-6:Mongo/connection mock-3:Http/connection mock-2:Http/session mock-0:Http/session mock-0:Http/session mock-8:PostgresV2/session mock-7:PostgresV2/session]",
 			},
 			"every mock needed": {
-				"[mock-9:PostgresV2/session mock-1:Mongo/per-test mock-5:Mongo/per-test mock-8:PostgresV2/session mock-7:PostgresV2/session mock-1:Mongo/per-test]",
+				"[mock-1:Mongo/per-test mock-5:Mongo/per-test mock-7:PostgresV2/session mock-8:PostgresV2/session mock-9:PostgresV2/session mock-1:Mongo/per-test]",
 				"[mock-4:Http/session mock-9:PostgresV2/session mock-6:Mongo/connection mock-3:Http/connection mock-2:Http/session mock-0:Http/session mock-0:Http/session mock-8:PostgresV2/session mock-7:PostgresV2/session]",
 				"[mock-4:Http/session mock-9:PostgresV2/session mock-6:Mongo/connection mock-3:Http/connection mock-2:Http/session mock-0:Http/session mock-0:Http/session mock-8:PostgresV2/session mock-7:PostgresV2/session]",
 			},

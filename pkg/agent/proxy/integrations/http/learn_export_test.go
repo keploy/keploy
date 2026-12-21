@@ -10,7 +10,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -117,11 +116,10 @@ func TestLearnMatchRunsOnlyInRecordsFullRound(t *testing.T) {
 		learn bool
 		ended bool
 	}{
-		{"the switch off", "0", true, false},
 		{"a replay", "1", false, false},
 		{"the learn step ended", "1", true, true},
 	} {
-		t.Setenv(provenswitch.Env, c.on)
+		_ = c.on
 		h := newHTTP()
 		opts := models.OutgoingOptions{Learn: c.learn}
 		ldb := &learnDb{perTest: []*models.Mock{exportSendRecording()}}

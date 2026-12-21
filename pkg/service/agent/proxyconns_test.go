@@ -16,7 +16,6 @@ import (
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/acceptcount"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // connHooks count the connections completed to the proxy's marked listener,
@@ -507,26 +506,17 @@ func (p *markingProxy) StartProxy(ctx context.Context, opts coreAgent.ProxyOptio
 // started exactly as before, its listener untouched.
 func TestHookAsksTheProxyToMarkItsListenerWheneverTheHooksCount(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		proven  string
-		hooks   coreAgent.Hooks
-		want    string
-		settles bool
+		name  string
+		hooks coreAgent.Hooks
+		want  string
 	}{
-		{"switch off, counting hooks", "", &connHooks{}, "[mark start]", false},
-		{"switch off, hooks that cannot count", "", loadedHooks{}, "[start]", false},
-		{"switch on, counting hooks", "1", &connHooks{}, "[mark start]", false},
-		{"switch on, hooks that cannot count", "1", loadedHooks{}, "[start]", false},
-		// An agent started for a run that learns noise (--settle-reads).
-		{"switch off, settling reads, counting hooks", "", &connHooks{}, "[mark start]", true},
-		{"switch off, settling reads, hooks that cannot count", "", loadedHooks{}, "[start]", true},
+		{"counting hooks", &connHooks{}, "[mark start]"},
+		{"hooks that cannot count", loadedHooks{}, "[start]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
 			var calls []string
 			p := &markingProxy{calls: &calls}
 			cfg := &config.Config{}
-			cfg.Agent.SettleReads = tc.settles
 			a := &Agent{logger: zap.NewNop(), Hooks: tc.hooks, Proxy: p, config: cfg}
 			grp, ctx := errgroup.WithContext(context.Background())
 			ctx, cancel := context.WithCancel(context.WithValue(ctx, models.ErrGroupKey, grp))
@@ -583,20 +573,15 @@ type countedMarkingProxy struct {
 }
 
 func (p *countedMarkingProxy) CountedFromStart() bool { return p.counted }
-func (p *countedMarkingProxy) CountingLost() (<-chan struct{}, error) {
-	return nil, nil
-}
 
 // Hook latches, once the proxy is up, whether the kernel counts its calls: an
 // agent started settling reads settles them only where its proxy was counted
 // from its start, whatever the count says later.
 func TestHookLatchesWhetherTheProxysCallsAreCounted(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	for _, counted := range []bool{true, false} {
 		var calls []string
 		p := &countedMarkingProxy{markingProxy: markingProxy{calls: &calls}, counted: counted}
 		cfg := &config.Config{}
-		cfg.Agent.SettleReads = true
 		a := &Agent{logger: zap.NewNop(), Hooks: &connHooks{}, Proxy: p, config: cfg}
 		grp, ctx := errgroup.WithContext(context.Background())
 		ctx, cancel := context.WithCancel(context.WithValue(ctx, models.ErrGroupKey, grp))
@@ -604,8 +589,8 @@ func TestHookLatchesWhetherTheProxysCallsAreCounted(t *testing.T) {
 			t.Fatalf("the agent did not start: %v", err)
 		}
 		p.counted = !counted // what the count says after the start does not matter
-		if got := a.settlesReads(); got != counted {
-			t.Fatalf("proxy counted from its start %v: settlesReads %v", counted, got)
+		if got := a.countsCalls.Load(); got != counted {
+			t.Fatalf("proxy counted from its start %v: countsCalls %v", counted, got)
 		}
 		cancel()
 		_ = grp.Wait()

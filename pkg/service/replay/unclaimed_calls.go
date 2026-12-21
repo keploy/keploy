@@ -12,7 +12,7 @@ import (
 )
 
 // The calls a test set's application made after its last test that no mock
-// answered (P101, under the proven switch). A call made while no test is open
+// answered (P101, ). A call made while no test is open
 // is a pool call (design v14 §5): its miss is charged to the next test that
 // begins in that instance. After the set's last test none begins, so its miss
 // was charged to no test, and a set whose application made a wrong call after
@@ -35,7 +35,7 @@ import (
 // unclaimedCalls reads the calls the application made since the set's last
 // test that no mock answered, data-plane only (dataPlaneCalls): those count
 // against the set. answered are the calls of that read that were answered
-// (models.UnmatchedCall.Answer, proven switch), which count against nothing
+// (models.UnmatchedCall.Answer, exact serving), which count against nothing
 // and are the set's (TestReport.SetAnswers). err says the read could not
 // vouch for every such call.
 func (r *Replayer) unclaimedCalls(ctx context.Context) (calls, answered []models.UnmatchedCall, err error) {
@@ -56,15 +56,14 @@ func (r *Replayer) unclaimedCalls(ctx context.Context) (calls, answered []models
 	// the held calls the read filed (setsCall).
 	calls, answered = splitAnswers(r.setCalls.take(read))
 	// Kept for the set's report, which names those that fail nothing
-	// (TestReport.OutsideTestMisses): under the switch, those that count
-	// against no test (a DNS lookup, a background call); with it off
-	// (readAfterLastTest), every one.
+	// (TestReport.OutsideTestMisses): those that count against no test (a DNS
+	// lookup, a background call).
 	r.setCalls.keepAfter(calls)
 	return dataPlaneCalls(calls), answered, err
 }
 
 // splitAnswers splits a read of the calls the agent reports into the misses
-// and the answered calls (models.UnmatchedCall.Answer, proven switch), each in
+// and the answered calls (models.UnmatchedCall.Answer, exact serving), each in
 // read order: an answer never lands in a miss list, nor changes a status. A
 // read with no answer is returned as it is.
 func splitAnswers(read []models.UnmatchedCall) (misses, answers []models.UnmatchedCall) {
@@ -125,7 +124,7 @@ func describeUnclaimedForLog(c models.UnmatchedCall) string {
 // logUnclaimed says, at ERROR, each call that fails the set.
 func (r *Replayer) logUnclaimed(testSetID string, calls []models.UnmatchedCall) {
 	for _, c := range calls {
-		r.logger.Error("test-set failed: the application made a call after its last test that no mock answered (KEPLOY_PROVEN=1)",
+		r.logger.Error("test-set failed: the application made a call after its last test that no mock answered",
 			zap.String("test-set", testSetID),
 			zap.String("protocol", c.Protocol),
 			zap.String("call", models.UnmatchedCallLogShape(c)),

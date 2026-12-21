@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/agent/realdeps"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 )
@@ -66,7 +65,6 @@ func serve(h http.HandlerFunc, method, body string) *httptest.ResponseRecorder {
 // 400, a service that cannot relay real destinations 501 to a list that
 // names any and 200 to an empty one.
 func TestHandleRealDeps(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &realSvc{}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	require.Equal(t, http.StatusOK, serve(a.HandleRealDeps, http.MethodPost, `{"real":["localhost:5432","auth.example.com:443"]}`).Code)
@@ -85,7 +83,6 @@ func TestHandleRealDeps(t *testing.T) {
 
 // /agent/real/run answers what the run saw of mock.real beyond its tests.
 func TestHandleRealRun(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &realSvc{run: models.RealRun{Reached: []string{"db:5432"}}}
 	rec := serve((&Agent{logger: zap.NewNop(), svc: svc}).HandleRealRun, http.MethodGet, ``)
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -96,21 +93,10 @@ func TestHandleRealRun(t *testing.T) {
 	require.Equal(t, http.StatusNotImplemented, serve((&Agent{logger: zap.NewNop(), svc: &plainScopeSvc{}}).HandleRealRun, http.MethodGet, ``).Code)
 }
 
-// Both are the proven model's: with the switch off they answer the 404 their
-// paths had before they existed.
-func TestTheRealRoutesAreAbsentWithoutTheSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	a := &Agent{logger: zap.NewNop(), svc: &realSvc{}}
-	require.Equal(t, http.StatusNotFound, serve(a.HandleRealDeps, http.MethodPost, `{"real":[]}`).Code)
-	require.Equal(t, http.StatusNotFound, serve(a.HandleRealRun, http.MethodGet, ``).Code)
-	require.Equal(t, http.StatusNotFound, serve(a.HandleRealTest, http.MethodGet, ``).Code)
-}
-
 // /agent/real/test ends keploy test's open test case for mock.real and
 // answers its REAL rows and evidence; a service without REAL support has
 // none to give.
 func TestHandleRealTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &realSvc{test: models.RealTest{Real: []models.RealUse{{Dest: "db:5432", Conns: 1}},
 		Incomplete: []models.CaptureIncomplete{{Class: models.CaptureIncompleteRealName, Destination: "10.0.0.7:443", Why: "w"}}}}
 	rec := serve((&Agent{logger: zap.NewNop(), svc: svc}).HandleRealTest, http.MethodGet, ``)
@@ -166,7 +152,6 @@ func TestHandleBeforeSimulateOfARealTestCase(t *testing.T) {
 	t.Cleanup(func() { agent.RegisterHooks(prev) })
 	body := `{"timestamp":"2026-10-14T00:00:00Z","testSetID":"s","testCaseName":"tc","real":["db:5432"]}`
 
-	t.Setenv(provenswitch.Env, "1")
 	h := &beforeSimulateHooks{file: "/tmp/kclk1/t"}
 	agent.RegisterHooks(realBeforeSimulateHooks{h})
 	a := &Agent{logger: zap.NewNop()}
@@ -185,9 +170,4 @@ func TestHandleBeforeSimulateOfARealTestCase(t *testing.T) {
 
 	agent.RegisterHooks(h) // freezes, cannot put a case on real time
 	require.Equal(t, http.StatusNotImplemented, serve(a.HandleBeforeSimulate, http.MethodPost, body).Code)
-
-	t.Setenv(provenswitch.Env, "")
-	h.frozen = nil
-	require.Equal(t, http.StatusOK, serve(a.HandleBeforeSimulate, http.MethodPost, body).Code)
-	require.Equal(t, []string{"tc"}, h.frozen, "without the switch the list is not read")
 }

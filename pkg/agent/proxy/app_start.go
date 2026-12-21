@@ -8,7 +8,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -125,39 +124,35 @@ func (m *MockManager) appStartRearmableLocked() error {
 }
 
 // RearmAppStart serves the set's start again to a new instance of the
-// application, which starts before any test of the set has run: as the
-// set's staging served it, every one of its recordings unspent. It stages
-// again, from models.BaseTime, what the set's staging staged (appStart),
-// through that staging's own code: the trees are built afresh, a new staging
-// epoch starts (so whatever the earlier instance consumed, outside every test
-// under exact serving or out of its tier without it, is spent no more: the
-// take log, the outside answers and the once-claims are the staging's), and
-// every stateful cursor starts over, as the agent starts them over at the
-// set's staging (ResetStatefulCursors). What it consumed as it started of the
-// carry-over mocks is forgotten (bootTaken), and so are its serves
-// (servedCount, the round's takes), which HasUnservedRecording reads, and,
-// with the switch off, its spends of the set's background
-// (consumeUnsetBackground). What the set's staging installed beside the
-// trees stays as it is: the startup cutoff and the recorded windows, the
-// exact view the agent installed and the pool it names, the background
-// rules, the worker scope, the recording sources. Under the proven switch,
-// what the earlier instance's start-up bound and served is not the new one's:
-// as the set's own Mock does before its staging, the learn step begins a new
-// set (the Proxy's re-arm hands that step, rearmAppStart), and a new variable
-// set begins. What the earlier instance consumed stays in the consumed
-// history the replay drains: the new instance consumes the same.
+// application, which starts before any test of the set has run: as the set's
+// staging served it, every one of its recordings unspent. It stages again,
+// from models.BaseTime, what the set's staging staged (appStart), through that
+// staging's own code: the trees are built afresh, a new staging epoch starts
+// (so whatever the earlier instance consumed, outside every test under exact
+// serving or out of its tier without it, is spent no more: the take log, the
+// outside answers and the once-claims are the staging's), and every stateful
+// cursor starts over, as the agent starts them over at the set's staging
+// (ResetStatefulCursors). What the set's staging installed beside the trees
+// stays as it is: the startup cutoff and the recorded windows, the exact view
+// the agent installed and the pool it names, the background rules, the worker
+// scope, the recording sources. what the earlier instance's start-up bound and
+// served is not the new one's: as the set's own Mock does before its staging,
+// the learn step begins a new set (the Proxy's re-arm hands that step,
+// rearmAppStart), and a new variable set begins. What the earlier instance
+// consumed stays in the consumed history the replay drains: the new instance
+// consumes the same.
 //
 // It refuses once a test of the set has run (ErrSetStarted): the test's
-// recordings are that test's, served once, and a set's start served again
-// then would serve the start-up recordings in the window of the next test.
-// ErrNoSetStart when no set's start is staged, or the next set's session
-// began meanwhile. No test of the set opens while it runs: a test's window is
+// recordings are that test's, served once, and a set's start served again then
+// would serve the start-up recordings in the window of the next test.
+// ErrNoSetStart when no set's start is staged, or the next set's session began
+// meanwhile. No test of the set opens while it runs: a test's window is
 // staged, and an exact test opened, holding rearmMu, which it holds from its
 // check to its staging.
 func (m *MockManager) RearmAppStart() error { return m.rearmAppStart(nil, 0) }
 
 // rearmAppStart is RearmAppStart, with learnNewSet, when not nil, the learn
-// step's new set it begins under the proven switch before the variables'
+// step's new set it begins before the variables'
 // (the Proxy's, for the run's manager alone: the learn step is the run's).
 // learnNewSet refuses (ErrSetStarted) once a test of the set began on the
 // learn step: the replay begins a test there before it stages the test's
@@ -174,13 +169,14 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 	if err != nil {
 		return err
 	}
-	if provenswitch.On() {
+	{
 		if learnNewSet != nil {
 			if err := learnNewSet(); err != nil {
 				return err
 			}
 		}
 		m.NewVariableSet()
+
 	}
 	m.keepRunOnlyForAnExactStartUp(models.BaseTime)
 	if m.testHookRearm != nil {
@@ -303,11 +299,8 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 		startup = append([]*models.Mock(nil), start.startup...)
 		m.forgetAllBootTaken()
 	}
-	// With the switch off, a pool recording of the set's background that the
-	// earlier instance consumed as it started is spent for the background
-	// (consumeUnsetBackground): a call of the new instance that races into
-	// the first test would be refused it. The background stays as the set
-	// named it, every one of its recordings unspent.
+	// The background stays as the set named it, every one of its recordings
+	// unspent.
 	m.exact.bg.Load().forgetSpends()
 	m.ownership.resetCounts()
 	m.ResetStatefulCursors()
@@ -486,8 +479,8 @@ func (m *MockManager) mockKeyHasMultiBootLocked(cutoff time.Time, mk *models.Moc
 
 // BeforeServing, when a build sets it, is handed the process of each
 // connection the proxy accepts in a replay (keploy test), the test worker
-// and test set it is served in, and rearm, in either state of the proven switch, on the
-// connection's own goroutine, before anything on the connection is served.
+// and test set it is served in, and rearm on the connection's own goroutine,
+// before anything on the connection is served.
 // A build that tells from it that the process is a new instance of the
 // application, started again within the test set (its earlier instance, one
 // that started in the same set, gone), calls rearm before it returns: the

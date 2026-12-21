@@ -131,30 +131,6 @@ func TestRunTestSet_OldRecordingElasticAPMMockNotUnconsumed(t *testing.T) {
 			wantTestStatus: models.TestStatusPassed,
 		},
 		{
-			name:           "proven off with --assert-dependencies skips old APM port 8200 mock",
-			proven:         false,
-			assertDeps:     true,
-			extraMock:      apmPort8200,
-			wantSetStatus:  models.TestSetStatusPassed,
-			wantTestStatus: models.TestStatusPassed,
-		},
-		{
-			name:           "proven off with --assert-dependencies skips old APM NDJSON 443 mock",
-			proven:         false,
-			assertDeps:     true,
-			extraMock:      apmNDJSON443,
-			wantSetStatus:  models.TestSetStatusPassed,
-			wantTestStatus: models.TestStatusPassed,
-		},
-		{
-			name:           "proven off default passes with no missing rows for old APM mock",
-			proven:         false,
-			assertDeps:     false,
-			extraMock:      apmPort8200,
-			wantSetStatus:  models.TestSetStatusPassed,
-			wantTestStatus: models.TestStatusPassed,
-		},
-		{
 			name:           "proven on with elastic-apm-v2-events off still asserts recorded APM mock",
 			proven:         true,
 			extraMock:      apmPort8200,
@@ -164,15 +140,6 @@ func TestRunTestSet_OldRecordingElasticAPMMockNotUnconsumed(t *testing.T) {
 			wantUnconsumed: []models.UnconsumedMock{{Name: "mock-apm-1", Kind: string(models.HTTP)}},
 		},
 		{
-			name:           "proven off --assert-dependencies with elastic-apm-v2-events off still asserts recorded APM mock",
-			proven:         false,
-			assertDeps:     true,
-			extraMock:      apmPort8200,
-			passThroughOff: true,
-			wantSetStatus:  models.TestSetStatusFailed,
-			wantTestStatus: models.TestStatusFailed,
-		},
-		{
 			name:           "proven on still asserts app JSON POST /intake/v2/events on 8080",
 			proven:         true,
 			extraMock:      appJSON8080,
@@ -180,19 +147,10 @@ func TestRunTestSet_OldRecordingElasticAPMMockNotUnconsumed(t *testing.T) {
 			wantTestStatus: models.TestStatusFailed,
 			wantUnconsumed: []models.UnconsumedMock{{Name: "mock-app-intake", Kind: string(models.HTTP)}},
 		},
-		{
-			name:           "proven off --assert-dependencies still asserts app JSON POST /intake/v2/events on 8080",
-			proven:         false,
-			assertDeps:     true,
-			extraMock:      appJSON8080,
-			wantSetStatus:  models.TestSetStatusFailed,
-			wantTestStatus: models.TestStatusFailed,
-		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, tc.proven)
 			h := newPartialRunHarness(t, 1, 0)
 			h.replayer.config.Test.AssertDependencies = tc.assertDeps
 			if tc.passThroughOff {
@@ -243,7 +201,6 @@ func TestRunTestSet_StreamedOldRecordingElasticAPMMockNotUnconsumed(t *testing.T
 			name = "disabled by ID fails as unconsumed"
 		}
 		t.Run(name, func(t *testing.T) {
-			setSwitch(t, true)
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 				mux.HandleFunc("/feed", func(w http.ResponseWriter, r *http.Request) {
 					a.record(r)
@@ -302,7 +259,6 @@ func TestRunTestSet_StreamedOldRecordingElasticAPMMockNotUnconsumed(t *testing.T
 // recording is not required by the exact plan when elastic-apm-v2-events is
 // active, and IS required when disabled by ID.
 func TestNewExactPlanWithExcluded_WorkerScopeElasticAPM(t *testing.T) {
-	setSwitch(t, true)
 	apmWorker := perTestHTTPMock(
 		"mock-apm-worker",
 		"POST",

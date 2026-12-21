@@ -14,7 +14,6 @@ import (
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -191,7 +190,7 @@ func TestMappingReplayUnfilteredRetain(t *testing.T) {
 	unfLoadAll := st.unfilteredDisk.LoadAllCalls()
 
 	t.Logf("KEPLOY_PROVEN=%v mapping-130-tests: unfilteredLoadAll=%d fullStage=%d retainUnf=%d totalAlloc130=%.1fMiB meanUMP=%v",
-		provenswitch.On(),
+		true,
 		unfLoadAll, p.fullStageCalls, p.retainCalls,
 		float64(totalAllocDelta)/(1<<20),
 		totalStageDur/numTests,

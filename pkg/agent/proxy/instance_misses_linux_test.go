@@ -60,7 +60,6 @@ func readCalls(t *testing.T, name string, r workerMisses) []string {
 // The learn step follows the run's tests alone: a test worker's window
 // opening, taken back or read neither begins nor ends the learn step's test.
 func TestATestWorkersWindowLeavesTheLearnStepsTestAlone(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50081"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -94,7 +93,6 @@ func TestATestWorkersWindowLeavesTheLearnStepsTestAlone(t *testing.T) {
 // test, never the run's; and opening a worker's window leaves the run's
 // open test, and the misses it holds, alone.
 func TestAWorkersMissBetweenItsTestsIsCarriedIntoItsNextTestAlone(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50082"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -123,7 +121,6 @@ func TestAWorkersMissBetweenItsTestsIsCarriedIntoItsNextTestAlone(t *testing.T) 
 // marked on its own manager, so the run's manager's staging does not cut it:
 // its miss is read by its test (red, never green), not dropped.
 func TestAWorkersMarkedMissIsNotCutByTheRunsSetStaging(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50083"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -162,7 +159,6 @@ func TestAWorkersMarkedMissIsNotCutByTheRunsSetStaging(t *testing.T) {
 func TestAWorkersLateCallIsKeptForItsOwnNextReadAtTheNextSetsStart(t *testing.T) {
 	for i, when := range []string{"before the staging", "after the staging"} {
 		t.Run(when, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", "1")
 			p, _ := storeProxy(t, ipv4Dest(t, fmt.Sprintf("127.0.0.1:%d", 50098+i)))
 			core, logs := observer.New(zap.DebugLevel)
 			p.logger = zap.New(core)
@@ -258,7 +254,6 @@ func TestAWorkersLateCallIsKeptForItsOwnNextReadAtTheNextSetsStart(t *testing.T)
 // the worker was served in, counted by the worker's own set starts, never
 // by the run's window's (which would name a set before the worker began).
 func TestAWorkersMarksAreComparedWithItsOwnManagersStagings(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50102"))
 	core, logs := observer.New(zap.DebugLevel)
 	p.logger = zap.New(core)
@@ -338,7 +333,6 @@ func TestAWorkersMarksAreComparedWithItsOwnManagersStagings(t *testing.T) {
 // open test's list or with none open, never in both, so the set start re-files
 // no more than a window keeps.
 func TestAWorkersLateCallsLostForRoomAtTheSetsStartAreItsNextReadsLoss(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50101"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -378,7 +372,6 @@ func TestAWorkersLateCallsLostForRoomAtTheSetsStartAreItsNextReadsLoss(t *testin
 // and only the run's read sweeps it: a worker's read takes none of them, and
 // says it is incomplete, as it cannot vouch for its own.
 func TestAWorkersReadWithNoErrorDrainIsIncompleteAndTakesNoMiss(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50084"))
 	if p.errDrainActive.Load() {
 		t.Fatal("the error drain runs before it was started")
@@ -403,7 +396,6 @@ func TestAWorkersReadWithNoErrorDrainIsIncompleteAndTakesNoMiss(t *testing.T) {
 // cause: not the run's, and one of a worker keploy does not serve is no
 // read's.
 func TestAWorkersLostMissMakesOnlyItsOwnReadIncomplete(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50085"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -441,7 +433,6 @@ func TestAWorkersLostMissMakesOnlyItsOwnReadIncomplete(t *testing.T) {
 // A test worker's tail lost for room is said at the next set's start, as
 // the run's is.
 func TestAWorkersTailLostForRoomIsSaidAtTheSetsStart(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50087"))
 	core, logs := observer.New(zap.WarnLevel)
 	p.logger = zap.New(core)
@@ -467,7 +458,6 @@ func TestAWorkersTailLostForRoomIsSaidAtTheSetsStart(t *testing.T) {
 // recorded since the previous set's last read leaves no read of the new set
 // short: it was of the previous set's tail.
 func TestARunsTailLostForRoomIsSaidBesideAWorkersAtTheSetsStart(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50094"))
 	core, logs := observer.New(zap.WarnLevel)
 	p.logger = zap.New(core)
@@ -492,7 +482,6 @@ func TestARunsTailLostForRoomIsSaidBesideAWorkersAtTheSetsStart(t *testing.T) {
 // A worker's miss says whether its test was open from the worker's own
 // manager, not the run's.
 func TestAWorkersMissIsKindedByItsOwnManager(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50088"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -529,7 +518,6 @@ func (missParser) MockOutgoing(context.Context, net.Conn, *models.ConditionalDst
 // A miss a parser returns on a worker's connection is that worker's, as the
 // kernel stamped the connection: its test reads it, the run's does not.
 func TestAWorkersParserMissIsFiledUnderTheWorkerTheKernelStamped(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	dest := ipv4Dest(t, "127.0.0.1:50089")
 	dest.KernelPid, dest.Instance = uint32(os.Getpid()), 5
 	p, _ := instanceProxy(t, dest, nil)
@@ -557,7 +545,6 @@ func TestAWorkersParserMissIsFiledUnderTheWorkerTheKernelStamped(t *testing.T) {
 // was served, a miss of the run's, and one of an instance while no worker
 // is served are not.
 func TestAStoppedWorkersMissIsCountedACallKeployCannotAttribute(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50079"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

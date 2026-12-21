@@ -2,8 +2,6 @@ package matcher
 
 import (
 	"testing"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // The golden for the response walker: a reorder in which every element also
@@ -20,44 +18,41 @@ func TestBodyNoiseFromJSONDiff_OrderRuleRefusesReorderPlusDrift(t *testing.T) {
 	)
 	for _, c := range []struct {
 		name           string
-		switchOn       bool
 		ignoreOrdering bool
+		wantSkip       bool
 	}{
 		// Before keploy/enterprise#4091 this was the positional walk that
 		// learned the reorder as noise.
-		{"switch off, ignoreOrdering=false", false, false},
-		{"switch on, ignoreOrdering=false", true, false},
-		{"switch on, ignoreOrdering=true", true, true},
+		{"order kept, ignoreOrdering=false", false, true},
+		{"order ignored, ignoreOrdering=true", true, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if c.switchOn {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
 			paths, skipped := BodyNoiseFromJSONDiff(exp, act, nil, c.ignoreOrdering)
 			if len(paths) != 1 || paths[0] != "tokens.expires_in" {
 				t.Fatalf("paths = %v, want [tokens.expires_in]: the drift of the paired elements, never their ids", paths)
 			}
-			if len(skipped) != 1 || skipped[0].Reason != NoiseSkipUnstableOrder || skipped[0].Path != "tokens" {
-				t.Fatalf("skipped = %+v, want one UNSTABLE_ORDER at tokens", skipped)
-			}
-			if bodyMatches(t, exp, act, noiseFor(paths)) {
-				t.Fatalf("the learned noise %v greens the reordered response", paths)
+			if c.wantSkip {
+				if len(skipped) != 1 || skipped[0].Reason != NoiseSkipUnstableOrder || skipped[0].Path != "tokens" {
+					t.Fatalf("skipped = %+v, want one UNSTABLE_ORDER at tokens", skipped)
+				}
+				if bodyMatches(t, exp, act, noiseFor(paths)) {
+					t.Fatalf("the learned noise %v greens the reordered response", paths)
+				}
+			} else if len(skipped) != 0 {
+				t.Fatalf("ignoreOrdering=true: skipped = %+v, want none", skipped)
 			}
 		})
 	}
 }
 
-// A pure reorder is not a difference under ignoreOrdering, and it IS one under
-// the switch (arrays compared in order): refused as unstable order.
+// A pure reorder is not a difference under ignoreOrdering=true, and IS one
+// when order is kept (ignoreOrdering=false): refused as unstable order.
 func TestBodyNoiseFromJSONDiff_OrderRuleRefusesAPureReorder(t *testing.T) {
 	const (
 		exp = `{"items":[{"id":"a"},{"id":"b"}],"tags":["x","y"]}`
 		act = `{"items":[{"id":"b"},{"id":"a"}],"tags":["y","x"]}`
 	)
-	t.Setenv(provenswitch.Env, "1")
-	paths, skipped := BodyNoiseFromJSONDiff(exp, act, nil, true)
+	paths, skipped := BodyNoiseFromJSONDiff(exp, act, nil, false)
 	if len(paths) != 0 {
 		t.Fatalf("paths = %v, want none", paths)
 	}
@@ -71,6 +66,9 @@ func TestBodyNoiseFromJSONDiff_OrderRuleRefusesAPureReorder(t *testing.T) {
 	if len(want) != 0 {
 		t.Fatalf("skipped = %+v, missing UNSTABLE_ORDER for %v (scalars reorder too)", skipped, want)
 	}
+	if paths2, skipped2 := BodyNoiseFromJSONDiff(exp, act, nil, true); len(paths2) != 0 || len(skipped2) != 0 {
+		t.Fatalf("ignoreOrdering=true: paths=%v skipped=%+v, want both empty", paths2, skipped2)
+	}
 }
 
 // An array whose elements pair by index is walked as before: its drifting leaf
@@ -80,7 +78,6 @@ func TestBodyNoiseFromJSONDiff_OrderRuleWalksAnArrayThatPairsByIndex(t *testing.
 		exp = `{"items":[{"id":"a","ts":"t1"},{"id":"b","ts":"t2"}]}`
 		act = `{"items":[{"id":"a","ts":"t9"},{"id":"b","ts":"t8"}]}`
 	)
-	t.Setenv(provenswitch.Env, "1")
 	paths, skipped := BodyNoiseFromJSONDiff(exp, act, nil, true)
 	if len(skipped) != 0 || len(paths) != 1 || paths[0] != "items.ts" {
 		t.Fatalf("paths=%v skipped=%+v, want [items.ts] and no refusal", paths, skipped)
@@ -100,7 +97,6 @@ func TestBodyNoiseFromJSONDiff_OrderRuleLeavesAnExcusedArrayAlone(t *testing.T) 
 		exp = `{"data":{"items":[{"id":"a"},{"id":"b"}],"ids":["a","b"]},"n":1}`
 		act = `{"data":{"items":[{"id":"b"},{"id":"a"}],"ids":["b","a"]},"n":2}`
 	)
-	t.Setenv(provenswitch.Env, "1")
 	known := map[string][]string{"data.items": {".*"}, "data.ids": {"^[a-z]$"}}
 	paths, skipped := BodyNoiseFromJSONDiff(exp, act, known, false)
 	if len(skipped) != 0 {
@@ -122,7 +118,6 @@ func TestBodyNoiseFromJSONDiff_OrderRuleIgnoresNoiseExcusedLeaves(t *testing.T) 
 		exp = `{"items":[{"id":"a","ts":1},{"id":"b","ts":2}]}`
 		act = `{"items":[{"id":"b","ts":1},{"id":"a","ts":2}]}`
 	)
-	t.Setenv(provenswitch.Env, "1")
 	for name, known := range map[string]map[string][]string{
 		"path noise":   {"items.ts": {}},
 		"global noise": {"ts": {}},
@@ -146,7 +141,6 @@ func TestBodyNoiseFromJSONDiff_OrderRuleRefusesANestedReorder(t *testing.T) {
 		exp = `{"o":[{"k":"x","v":[1,2]},{"k":"y","v":[3,4]}]}`
 		act = `{"o":[{"k":"x","v":[2,1]},{"k":"y","v":[3,4]}]}`
 	)
-	t.Setenv(provenswitch.Env, "1")
 	paths, skipped := BodyNoiseFromJSONDiff(exp, act, nil, false)
 	if len(paths) != 0 || len(skipped) != 1 || skipped[0].Reason != NoiseSkipUnstableOrder || skipped[0].Path != "o.v" {
 		t.Fatalf("paths=%v skipped=%+v, want one UNSTABLE_ORDER at o.v", paths, skipped)

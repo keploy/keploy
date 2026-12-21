@@ -23,7 +23,6 @@ import (
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap/zaptest"
 	"golang.org/x/sync/errgroup"
 )
@@ -339,10 +338,6 @@ func TestRecordAndReplay_HTTP1_ExpectContinue_Live2xxFullDuplex(t *testing.T) {
 				t.Fatalf("replay pair bodyB: got %d %q, want 200 echo:%s", sPairB, bPairB, bodyB)
 			}
 			t.Run("exact_proven_rejects_different_body", func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "1")
-				if !provenswitch.On() {
-					t.Fatal("expected provenswitch.On() == true")
-				}
 				dbDiff := &exactExpectMockDb{mockMemDb: &mockMemDb{
 					mocks:                  []*models.Mock{got[0].DeepCopy()},
 					updateUnFilteredReturn: true,
@@ -440,19 +435,14 @@ func TestRecordAndReplay_HTTP1_ExpectContinue_Live2xxFullDuplex(t *testing.T) {
 			t.Fatalf("answer-before-body 200 must record as expect_continue_refused with empty body; got %d mocks (%+v)", len(got), got)
 		}
 		// Exact replay answers 200 early-ok immediately without 100 Continue in both modes.
-		for _, proven := range []string{"", "1"} {
-			t.Run("replay_proven="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
-				db := &exactExpectMockDb{mockMemDb: &mockMemDb{
-					mocks:                  []*models.Mock{got[0].DeepCopy()},
-					updateUnFilteredReturn: true,
-					deleteFilteredReturn:   true,
-				}}
-				st, b, got100 := replayH1ViaDecodeHTTP(t, db, int64(len(bodyA)), bodyA)
-				if st != http.StatusOK || b != "early-ok" || got100 {
-					t.Fatalf("exact replay early-200 (proven=%q): got status=%d body=%q got100=%v, want 200 early-ok got100=false", proven, st, b, got100)
-				}
-			})
+		db := &exactExpectMockDb{mockMemDb: &mockMemDb{
+			mocks:                  []*models.Mock{got[0].DeepCopy()},
+			updateUnFilteredReturn: true,
+			deleteFilteredReturn:   true,
+		}}
+		st, b, got100 := replayH1ViaDecodeHTTP(t, db, int64(len(bodyA)), bodyA)
+		if st != http.StatusOK || b != "early-ok" || got100 {
+			t.Fatalf("exact replay early-200 (proven=%q): got status=%d body=%q got100=%v, want 200 early-ok got100=false", "1", st, b, got100)
 		}
 	})
 }
@@ -688,10 +678,6 @@ func TestRecordV2_HTTP1_ExpectContinue_StatusTimingKeepAliveFramingMatrix(t *tes
 						}
 						if tm.checkExactDiff && (status == http.StatusOK || status == http.StatusCreated) && !keepAlive {
 							t.Run("exact_proven", func(t *testing.T) {
-								t.Setenv(provenswitch.Env, "1")
-								if !provenswitch.On() {
-									t.Fatal("expected provenswitch.On() == true")
-								}
 								clVal := int64(len(payloadA))
 								if chunked {
 									clVal = -1

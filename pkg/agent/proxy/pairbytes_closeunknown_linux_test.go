@@ -16,7 +16,6 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // closeUnknownLines is p's log from now on, where wantCloseUnknown finds the
@@ -74,7 +73,6 @@ func wantCloseUnknown(t *testing.T, p *Proxy, lines *observer.ObservedLogs, app,
 func TestACloseWhoseReadFailsIsUnknown(t *testing.T) {
 	t.Run("no sock_diag socket", func(t *testing.T) {
 		p, app, proxySide, reader := heldPair(t, "tcp4", "127.0.0.1:0")
-		p.settleReads = true
 		lines := closeUnknownLines(p)
 		emptyDiagFree(t)
 		failOpenDiag(t)
@@ -83,7 +81,6 @@ func TestACloseWhoseReadFailsIsUnknown(t *testing.T) {
 	})
 	t.Run("no new socket once a kept one's lookup failed", func(t *testing.T) {
 		p, app, proxySide, reader := heldPair(t, "tcp4", "127.0.0.1:0")
-		p.settleReads = true
 		lines := closeUnknownLines(p)
 		emptyDiagFree(t)
 		ds, err := openDiag()
@@ -101,7 +98,6 @@ func TestACloseWhoseReadFailsIsUnknown(t *testing.T) {
 		// one's lookup fails as well: unknown, not a pass on the error
 		// of the first.
 		p, app, proxySide, reader := heldPair(t, "tcp4", "127.0.0.1:0")
-		p.settleReads = true
 		lines := closeUnknownLines(p)
 		emptyDiagFree(t)
 		ds, err := openDiag()
@@ -124,7 +120,6 @@ func TestACloseWhoseReadFailsIsUnknown(t *testing.T) {
 	})
 	t.Run("a lookup that fails", func(t *testing.T) {
 		p, app, proxySide, reader := heldPair(t, "tcp4", "127.0.0.1:0")
-		p.settleReads = true
 		lines := closeUnknownLines(p)
 		emptyDiagFree(t)
 		failLookupWritten(t)
@@ -145,10 +140,10 @@ func TestEachCloseThatCannotTellIsALossOfItsOwnConnection(t *testing.T) {
 			level = zapcore.DebugLevel
 		}
 		t.Run(level.String(), func(t *testing.T) {
-			if !settle && provenswitch.On() {
+			if !settle && true {
 				t.Skip("under the proven switch every proxy holds the paired bytes")
 			}
-			p := &Proxy{logger: zap.NewNop(), settleReads: settle}
+			p := &Proxy{logger: zap.NewNop()}
 			app, proxySide, reader := heldPairOn(t, p, 1, "tcp4", "127.0.0.1:0")
 			_, _, reader2 := heldPairOn(t, p, 2, "tcp4", "127.0.0.1:0")
 			lines := closeUnknownLines(p)
@@ -177,7 +172,7 @@ func TestEachCloseThatCannotTellIsALossOfItsOwnConnection(t *testing.T) {
 // was every later wait's error, so one connection the agent could not account
 // for left every later test without a verdict.
 func TestACloseThatCannotTellLeavesLaterWaitsTheirOwnAnswer(t *testing.T) {
-	p := &Proxy{logger: zap.NewNop(), settleReads: true}
+	p := &Proxy{logger: zap.NewNop()}
 	app, proxySide, reader := heldPairOn(t, p, 1, "tcp4", "127.0.0.1:0")
 	app2, _, reader2 := heldPairOn(t, p, 2, "tcp4", "127.0.0.1:0")
 	lines := closeUnknownLines(p)
@@ -222,7 +217,6 @@ func failLookupWritten(t *testing.T) {
 // wait's answer. Before, it failed every wait from then on.
 func TestACloseWhoseUnreadCountCannotBeReadIsALossOfItsOwnConnection(t *testing.T) {
 	p, _, proxySide, reader := heldPair(t, "tcp4", "127.0.0.1:0")
-	p.settleReads = true
 	lines := closeUnknownLines(p)
 	was := lookupWritten
 	lookupWritten = func(ds *diagSock, pc *pairedConn, atClose bool) (diagTCP, error) {

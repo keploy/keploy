@@ -25,7 +25,8 @@ import (
 //     back to the session read-through tier.
 //   - Strictly exact match (zero fuzzy fallback).
 //   - Never touches DeleteFilteredMock / UpdateUnFilteredMock, avoiding
-//     refusedConsume failures in both KEPLOY_PROVEN unset and =1 modes.
+//
+// refusedConsume failures in exact serving.
 func tryReadThrough(logger *zap.Logger, req mysql.Request, decodeCtx *wire.DecodeContext, mockDb integrations.MockMemDb) (*mysql.Response, bool) {
 	if mockDb == nil {
 		return nil, false

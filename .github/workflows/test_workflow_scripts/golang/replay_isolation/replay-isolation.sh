@@ -356,8 +356,8 @@ record_runner() {
 	docker compose down -v --remove-orphans >/dev/null 2>&1
 }
 
-# A port-only bypass rule for 7002 (the sink's bypass port), in keploy.yml.
-bypass_yml() { printf 'bypassRules:\n  - port: 7002\n' > keploy.yml; }
+# A mock.real entry for 198.18.0.10:7002 (the sink's bypass port), in keploy.yml.
+bypass_yml() { printf 'mock:\n  real:\n    - 198.18.0.10:7002\n' > keploy.yml; }
 
 sink_start() {
 	mkdir -p "$W/out/$1"
@@ -617,8 +617,8 @@ rows_runner() {
 rows_mode() {
 	local p=$1 said want=0
 	said=$(grep -hc '^proven: true$' "$W/out/$p"/report/*.yaml 2>/dev/null | head -1)
-	[ "${KEPLOY_PROVEN:-}" != 1 ] || want=1
-	row "$p ran in this lane's mode (KEPLOY_PROVEN=${KEPLOY_PROVEN:-unset})" "$([ "${said:-0}" = "$want" ] && echo 1)" "proven: true in $p's report ${said:-0} time(s), want $want"
+	want=1
+	row "$p ran in proven mode" "$([ "${said:-0}" = "$want" ] && echo 1)" "proven: true in $p's report ${said:-0} time(s), want $want"
 }
 
 # replay PHASE CMD...: one keploy test run in the current dir, its log and exit.
@@ -1010,7 +1010,7 @@ for mode in "${MODES[@]}"; do
 		rows_zero replay-native tcp tfo imds-tcp dns-udp dns-bare dns-other dns-tcp
 		row_log "replay-native names the resolvers it does not ask" "$W/out/replay-native/keploy.log" 'forwarded only to a resolver inside the replay.s own network.*not_asked.*198\.18\.0\.10'
 		row_nolog "replay-native opens no DNS egress" "$W/out/replay-native/keploy.log" "$EGRESS_DNS"
-		row_log "replay-native names the port-only bypass rule" "$W/out/replay-native/keploy.log" 'real egress opened by bypassRules.*7002'
+		row_log "replay-native names the port-only bypass rule" "$W/out/replay-native/keploy.log" 'real egress opened by (mock\.real|bypassRules).*7002'
 		row_kept "replay-native reports the IMDS call it kept inside" replay-native '^HTTP 198\.18\.0\.11(:[0-9]+)? \([0-9]+\)$'
 		row_kept_dns "replay-native reports the DNS name it answered itself" replay-native leak-probe.invalid-replay-isolation.test.
 		# The opt-in: the same misses now reach the host's resolver.
@@ -1047,7 +1047,7 @@ for mode in "${MODES[@]}"; do
 		rows_zero replay-docker dns-owned
 		row_kept_dns "replay-docker reports the DNS name it answered itself" replay-docker leak-probe.invalid-replay-isolation.test.
 		row_nolog "replay-docker opens no DNS egress" "$W/out/replay-docker/keploy.log" "$EGRESS_DNS"
-		row_log "replay-docker names the port-only bypass rule" "$W/out/replay-docker/keploy.log" 'real egress opened by bypassRules.*7002'
+		row_log "replay-docker names the port-only bypass rule" "$W/out/replay-docker/keploy.log" 'real egress opened by (mock\.real|bypassRules).*7002'
 		row_kept "replay-docker reports the IMDS call it kept inside" replay-docker '^HTTP 198\.18\.0\.11(:[0-9]+)? \([0-9]+\)$'
 		row "replay-docker-dns passes" "$([ "$(cat "$W/out/replay-docker-dns/exit" 2>/dev/null)" = 0 ] && echo 1)" "exit $(cat "$W/out/replay-docker-dns/exit" 2>/dev/null)"
 		row_log "replay-docker-dns: the agent gets the opt-in" "$W/out/replay-docker-dns/keploy.log" "$EGRESS_DNS"
@@ -1094,7 +1094,7 @@ for mode in "${MODES[@]}"; do
 		rows_zero replay-compose dns-owned
 		row_kept_dns "replay-compose reports the DNS name it answered itself" replay-compose leak-probe.invalid-replay-isolation.test.
 		row_nolog "replay-compose opens no DNS egress" "$W/out/replay-compose/keploy.log" "$EGRESS_DNS"
-		row_log "replay-compose names the port-only bypass rule" "$W/out/replay-compose/keploy.log" 'real egress opened by bypassRules.*7002'
+		row_log "replay-compose names the port-only bypass rule" "$W/out/replay-compose/keploy.log" 'real egress opened by (mock\.real|bypassRules).*7002'
 		row_kept "replay-compose reports the IMDS call it kept inside" replay-compose '^HTTP 198\.18\.0\.11(:[0-9]+)? \([0-9]+\)$'
 		row "replay-compose-dns passes" "$([ "$(cat "$W/out/replay-compose-dns/exit" 2>/dev/null)" = 0 ] && echo 1)" "exit $(cat "$W/out/replay-compose-dns/exit" 2>/dev/null)"
 		row_log "replay-compose-dns: the agent gets the opt-in" "$W/out/replay-compose-dns/keploy.log" "$EGRESS_DNS"

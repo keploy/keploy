@@ -19,7 +19,7 @@ import (
 // as one the application was given its answer to (Order.Of 1,1), where it was
 // given none. Ended untold, each serve in it is in an order keploy cannot tell
 // (0,0), which fails closed. With no request aloft on ctx's connection, or
-// none told (the proven switch off), it is pUtil.Recover. ctx is the parser's
+// none told (older recordings), it is pUtil.Recover. ctx is the parser's
 // own, never nil (InFlightOf reads it):
 //
 //	defer integrations.RecoverCtx(ctx, logger, clientConn, destConn)

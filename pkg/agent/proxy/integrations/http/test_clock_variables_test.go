@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func TestVariables_TestClockBindingFallsBackToT2FormOnSecondBoundary(t *testing.T) {
@@ -92,7 +91,6 @@ func TestVariables_TestClockBindingFallsBackToT2FormOnSecondBoundary(t *testing.
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			m := at(varMock("mock-1625", "POST", tc.recURL, tc.recBody, 200, `{}`,
 				models.MockVariables{"stoppedAt": useV(recSec, []string{tc.place})}), 1)
 			vdb := &varDb{perTest: []*models.Mock{m}}
@@ -110,7 +108,7 @@ func TestVariables_TestClockBindingFallsBackToT2FormOnSecondBoundary(t *testing.
 			}
 			db := timedVarDb{varDb: vdb, timeForm: tc.timeForm}
 			h := newHTTP()
-			ok, stub, diag, err := h.match(t.Context(), liveReq("POST", tc.livePath, tc.liveBody), db, nil, nil, nil, true, false, false, true, true)
+			ok, stub, diag, err := h.match(t.Context(), liveReq("POST", tc.livePath, tc.liveBody), db, nil, nil, nil, true)
 			if err != nil {
 				t.Fatalf("match: %v", err)
 			}

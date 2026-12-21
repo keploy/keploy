@@ -182,7 +182,7 @@ func (h *Hooks) WaitAppConnsSettled(ctx context.Context, n uint64) error {
 // CaptureLosses is what the hooks saw the application do that keploy could
 // not capture, besides the PID-map refusals: its connections lost before the
 // proxy got them (appConnLosses), its AF_UNIX connects to sockets no member
-// of it owns (unixLosses) and, under the proven switch, replies its non-DNS
+// of it owns (unixLosses) and, replies its non-DNS
 // UDP got (udpLosses), the data its connections that keploy does not see
 // carried (unseenLosses: those it opened while no keploy agent ran), and the
 // runs of the hooks' programs the kernel skipped that nothing else does the

@@ -10,7 +10,7 @@ import (
 )
 
 // pingWatch is the client end of the connection keploy replays a gRPC test
-// on, under the proven switch. It passes every byte through unchanged and
+// on, . It passes every byte through unchanged and
 // follows the frames both ways, to end the drain of a response the app keeps
 // open past its recording (row W1): every recorded message came, and then the
 // app sent a keepalive (a PING of its own, not the acknowledgement of one)

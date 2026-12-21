@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -63,6 +62,9 @@ func (a *markerAgent) StartedAgent() bool { return !a.notStarted }
 
 func (a *markerAgent) Setup(context.Context, string, models.SetupOptions) error { return nil }
 func (a *markerAgent) NotifyGracefulShutdown(context.Context) error             { return nil }
+func (a *markerAgent) GetScopeWindows(context.Context) ([]models.ScopeWindow, error) {
+	return nil, nil
+}
 
 func (a *markerAgent) GetOutgoing(ctx context.Context, _ models.OutgoingOptions) (<-chan *models.Mock, error) {
 	a.captureCtx = ctx
@@ -868,7 +870,6 @@ func TestReplayADrainEndedOnQuietFailsAsKeploys(t *testing.T) {
 		{"an agent that cannot tell", &models.AgentBacklog{Verdict: models.BacklogUnsupported}, utils.Native},
 		{"clear, without end markers", &models.AgentBacklog{Verdict: models.BacklogClear}, utils.Native},
 		{"an agent that cannot be asked", nil, utils.Native},
-		{"a compose agent that cannot tell", &models.AgentBacklog{Verdict: models.BacklogUnsupported}, utils.DockerCompose},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			instr := newRunnerInstr(t, sequentialMarks()...)
@@ -1046,23 +1047,11 @@ func (d *deadlineInstr) GetScopeWindows(ctx context.Context) ([]models.ScopeWind
 // it). A record's, with the switch off, is a best-effort epilogue read and
 // keeps its bound (agentEpilogueTimeout).
 func TestAReplaysWindowsReadHasNoDeadline(t *testing.T) {
-	for _, on := range []bool{true, false} {
-		t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-			if on {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
-			inst := &deadlineInstr{}
-			m := &mockService{logger: zap.NewNop(), instrumentation: inst, config: &config.Config{}}
-			_, err := m.replayWindows(context.Background())
-			require.NoError(t, err)
-			require.Equal(t, map[string]bool{"windows": false}, inst.deadlines, "the replay's read had a deadline")
-			inst.deadlines = nil
-			m.agentWindows(context.Background())
-			require.Equal(t, map[string]bool{"windows": true}, inst.deadlines, "the record's best-effort read had no bound")
-		})
-	}
+	inst := &deadlineInstr{}
+	m := &mockService{logger: zap.NewNop(), instrumentation: inst, config: &config.Config{}}
+	_, err := m.replayWindows(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, map[string]bool{"windows": false}, inst.deadlines, "the replay's read had a deadline")
 }
 
 // Under the proven switch replay's epilogue reads -- what the agent served
@@ -1070,20 +1059,11 @@ func TestAReplaysWindowsReadHasNoDeadline(t *testing.T) {
 // 15): the agent's answer, the connection's close or the run's context ends
 // each. With the switch off they keep their bound (agentEpilogueTimeout).
 func TestReplayEpilogueReadsHaveNoDeadlineUnderTheSwitch(t *testing.T) {
-	for _, on := range []bool{true, false} {
-		t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-			if on {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
-			inst := &deadlineInstr{}
-			m := &mockService{logger: zap.NewNop(), instrumentation: inst, config: &config.Config{}}
-			m.reportOutcome(context.Background(), 0, replayDetail{}, func() bool { return false })
-			_ = m.persistCaptured(context.Background(), "set")
-			require.Equal(t, map[string]bool{"consumed": !on, "misses": !on, "captured": !on}, inst.deadlines)
-		})
-	}
+	inst := &deadlineInstr{}
+	m := &mockService{logger: zap.NewNop(), instrumentation: inst, config: &config.Config{}}
+	m.reportOutcome(context.Background(), 0, replayDetail{}, func() bool { return false })
+	_ = m.persistCaptured(context.Background(), "set")
+	require.Equal(t, map[string]bool{"consumed": !true, "misses": !true, "captured": !true}, inst.deadlines)
 }
 
 // slowOutcome answers what the agent served only once released: an agent
@@ -1106,7 +1086,6 @@ func (s *slowOutcome) GetConsumedMocks(ctx context.Context) ([]models.MockState,
 // or the agent's death cancels it, and the read reports the cancel, not an
 // answer.
 func TestReplayOutcomeReadEndsWithTheRunsContext(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	inst := &slowOutcome{release: make(chan struct{})}
 	m := &mockService{logger: zap.NewNop(), instrumentation: inst, config: &config.Config{}}
 	ctx, cancel := context.WithCancel(context.Background())

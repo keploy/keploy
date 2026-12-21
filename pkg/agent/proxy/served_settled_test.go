@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -388,8 +387,6 @@ func TestAConsumeAViewPassesNeedsNoStagingLockInItsTier(t *testing.T) {
 	}
 	for name, door := range doors {
 		t.Run(name, func(t *testing.T) {
-			provenswitch.Pin(true)
-			t.Cleanup(provenswitch.Unpin)
 			m := exactMock("session", 0, models.LifetimeSession)
 			mm := stagedManager(t, nil, []*models.Mock{m})
 			mm.ServeExactPool("k", []string{"session"})
@@ -425,8 +422,6 @@ func unstagedWarns(logs *observer.ObservedLogs) []observer.LoggedEntry {
 // view serves it, so nothing reads it against the staging: no Warn says the
 // staging does not hold it and that its test has no verdict.
 func TestATestsOwnMockMarkedAfterTheLearnStepEndedWarnsNothing(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	core, logs := observer.New(zapcore.WarnLevel)
 	pool := exactMock("pool", time.Second, models.LifetimeSession)
 	mm := stagedManagerLogged(t, zap.New(core), nil, []*models.Mock{pool})
@@ -452,8 +447,6 @@ func TestATestsOwnMockMarkedAfterTheLearnStepEndedWarnsNothing(t *testing.T) {
 // a Warn, once in the staging, from the tier, holding the round lock. One the
 // tier refuses as an earlier set's says nothing: it consumed nothing.
 func TestAMarkTheViewPassesOfARecordingNoStagingHoldsIsSaidOnce(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	core, logs := observer.New(zapcore.WarnLevel)
 	pool := exactMock("pool", time.Second, models.LifetimeSession)
 	mm := stagedManagerLogged(t, zap.New(core), nil, []*models.Mock{pool})
@@ -510,8 +503,6 @@ func TestAMarkTheStagingMovedUnderIsRefusedAndReadAgain(t *testing.T) {
 	}
 	for name, tc := range moves {
 		t.Run(name, func(t *testing.T) {
-			provenswitch.Pin(true)
-			t.Cleanup(provenswitch.Unpin)
 			core, logs := observer.New(zapcore.WarnLevel)
 			m := exactMock("session", 0, models.LifetimeSession)
 			mm := stagedManagerLogged(t, zap.New(core), nil, []*models.Mock{m})
@@ -642,8 +633,6 @@ func TestAPanickingServedObserverLeavesTheStoreServing(t *testing.T) {
 // goes through, told once, and says it learned nothing after the end,
 // whatever its copy learned: nothing has ended.
 func TestAMarkWhileTheLearnStepRunsGoesThrough(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	m := exactMock("session", 0, models.LifetimeSession)
 	mm := stagedManager(t, nil, []*models.Mock{m})
 	mm.ServeExactPool("k", []string{"session"})
@@ -668,8 +657,6 @@ func TestAMarkWhileTheLearnStepRunsGoesThrough(t *testing.T) {
 // at a time. A door after a staging started its epoch waits for it to land,
 // as there is nothing to read before it does; no staging here gets that far.
 func TestAMarkAfterTheLearnStepEndedTakesNoLockBeforeAStagingStartsItsEpoch(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	m := exactMock("session", 0, models.LifetimeSession)
 	mm := stagedManager(t, nil, []*models.Mock{m})
 	mm.ServeExactPool("k", []string{"session"})
@@ -705,8 +692,6 @@ func TestAMarkAfterTheLearnStepEndedTakesNoLockBeforeAStagingStartsItsEpoch(t *t
 // staging that moved the epoch first fails there, wherever the seam sits, and
 // one that let nothing go fails after the staging too.
 func TestAStagingLetsThePastOutsideAnswersGoBeforeItStartsItsEpoch(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	m := exactMock("session", 0, models.LifetimeSession)
 	mm := stagedManager(t, nil, []*models.Mock{m})
 	mm.SetLearnEnded(true)
@@ -741,8 +726,6 @@ func TestAStagingLetsThePastOutsideAnswersGoBeforeItStartsItsEpoch(t *testing.T)
 // started. One that read the epoch before it waited would label the new
 // staging's trees with the past staging's epoch.
 func TestABuildWaitingBehindAStagingLabelsItsAnswersWithThatStagingsEpoch(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	m := exactMock("session", 0, models.LifetimeSession)
 	mm := stagedManager(t, nil, []*models.Mock{m})
 	mm.SetLearnEnded(true)
@@ -809,8 +792,6 @@ func waitsForSwapMuIn(fn string) bool {
 // a Warn naming the recording says a staging began under the read. It does
 // not say the staging lacks the recording: the new staging holds it.
 func TestANamedReadAStagingLandedUnderIsReadAsLearnedAndSaid(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	core, logs := observer.New(zapcore.WarnLevel)
 	m := exactMock("session", 0, models.LifetimeSession)
 	m.Spec.ReqBodyNoise = map[string][]string{"body.at": {}}

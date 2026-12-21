@@ -14,7 +14,6 @@ import (
 // the round of the worker's own manager it arrived in: its miss names the
 // worker's test it was made in, never the run's test, nor the worker's next.
 func TestAWorkersSilentClientIsMarkedInItsWorkersRound(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p := testProxy(t)
 	p.errChannel = make(chan error, 4)
 	p.mockManager = NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())

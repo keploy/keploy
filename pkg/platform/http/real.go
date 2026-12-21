@@ -15,7 +15,7 @@ import (
 )
 
 // PushRealDeps hands the agent the run's mock.real (models.RealDepsReq) as the
-// run starts, under the proven switch: the destinations it relays to the real
+// run starts, : the destinations it relays to the real
 // thing, never recording or mocking them (design v14 §4). The list is given
 // again to a restarted agent. An agent that cannot take it is an error: its
 // destinations would be recorded and mocked.

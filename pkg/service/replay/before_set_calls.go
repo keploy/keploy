@@ -9,13 +9,12 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
 // The calls a test set's application made before its first test that no mock
-// answered (F2, under the proven switch). A call made while no test is open is
+// answered (F2, ). A call made while no test is open is
 // a pool call (design v14 §5). Before the set's first test the application is
 // starting, and none of its calls is a test's: the agent dropped the misses
 // made then with a warning, so a set whose application made, as it started, a
@@ -55,7 +54,7 @@ type setCalls struct {
 	calls []models.UnmatchedCall
 	// after are the calls the set's end read returned, made after its last
 	// test, that no mock answered, kept for its report (outside), with the
-	// proven switch on or off.
+	// exact serving or off.
 	after []models.UnmatchedCall
 	// last is the test whose end was read last in the set (takeOf; "" after
 	// the set's end read): the test a call made between two tests was made
@@ -94,15 +93,9 @@ func (s *setCalls) keepAfter(calls []models.UnmatchedCall) {
 	s.after = append(s.after, calls...)
 }
 
-// outside is the set's calls that no mock answered and that fail nothing
-// (TestReport.OutsideTestMisses), in the order they were read, those made
-// after its last test (keepAfter) last. With the proven switch off (proven
-// false) none fails the set, so each is one: those the set's first test's
-// read handed over (made as its application started,
-// models.UnmatchedCall.BeforeSet), and those its end read returned. With it
-// on, only those that count against no test (a DNS lookup, a background
-// call): failing and the set's end read (unclaimedCalls) fail the set with
-// the others.
+// Only those that count against no test (a DNS lookup, a background call):
+// failing and the set's end read (unclaimedCalls) fail the set with the
+// others.
 func (s *setCalls) outside(proven bool) []models.UnmatchedCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -178,7 +171,7 @@ func (s *setCalls) failing() []models.UnmatchedCall {
 }
 
 // answers is the set's calls that were answered (models.UnmatchedCall.Answer,
-// proven switch), in the order they were read: the set's answers, which fail
+// exact serving), in the order they were read: the set's answers, which fail
 // nothing (TestReport.SetAnswers).
 func (s *setCalls) answers() []models.UnmatchedCall {
 	s.mu.Lock()
@@ -427,17 +420,17 @@ func (r *Replayer) logSetCalls(testSetID string, calls []models.UnmatchedCall) {
 			continue
 		}
 		if c.OutsideEveryTest() {
-			msg := "test-set failed: the application made a call between two tests that no mock answered; it is outside every test, so it fails the set and no test (" + provenswitch.Env + "=1)"
+			msg := "test-set failed: the application made a call between two tests that no mock answered; it is outside every test, so it fails the set and no test"
 			if !c.Between {
-				msg = "test-set failed: the application made a call in a test that no mock answered, and keploy decided it only after that test ended; it is charged to no test, so it fails the set and no test (" + provenswitch.Env + "=1)"
+				msg = "test-set failed: the application made a call in a test that no mock answered, and keploy decided it only after that test ended; it is charged to no test, so it fails the set and no test"
 			}
 			r.logger.Error(msg, r.outsideFields(testSetID, c.MadeIn, c)...)
 			continue
 		}
-		msg := "test-set failed: the application made a call before its first test that no mock answered (KEPLOY_PROVEN=1)"
+		msg := "test-set failed: the application made a call before its first test that no mock answered"
 		next := "a call the application makes before the set's first test (as it starts, or while it waits for the set) is no test's; it changed or is new since the recording: fix the application, or re-record if the change is intended"
 		if c.Held {
-			msg = "test-set failed: keploy held a call of the application for a later test's recording, and no test of the set answered it (KEPLOY_PROVEN=1)"
+			msg = "test-set failed: keploy held a call of the application for a later test's recording, and no test of the set answered it"
 			next = "a call held for a later test (a consumer's poll whose recorded answer came in a later test) found no recording there: the application's calls changed since the recording; fix the application, or re-record if the change is intended"
 		}
 		r.logger.Error(msg,

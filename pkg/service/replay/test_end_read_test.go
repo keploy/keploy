@@ -127,12 +127,10 @@ func TestRunTestSet_EachTestsReadNamesItsTestAndTheSetsEndIsMarked(t *testing.T)
 		mocking bool
 		want    []string
 	}{
-		{"switch on", true, true, []string{"misses test-1", "misses test-2", "misses set end"}},
-		{"switch off", false, true, []string{"misses test-1", "misses test-2", "consumed set end", "misses set end"}},
-		{"switch off, no mocks", false, false, []string{"misses test-1", "misses test-2", "misses set end"}},
+		{"mocking on", true, true, []string{"misses test-1", "misses test-2", "misses set end"}},
+		{"mocking off", true, false, []string{"misses test-1", "misses test-2", "misses set end"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			provenOn(t, tc.proven)
 			h := newPartialRunHarness(t, 2, 0)
 			h.replayer.config.Test.Mocking = tc.mocking
 			reads := &endReads{prInstr: h.instr}

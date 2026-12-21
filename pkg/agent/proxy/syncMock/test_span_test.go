@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -23,7 +22,6 @@ func closed(ch <-chan struct{}) bool {
 // ones; Changed fires then, and a window noted a test case (Tested) gives its
 // test case's span, final; one never noted gives none.
 func TestTestSpanAtWaitsForTheWindowToEndATestCase(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(5000, 0)
 	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
 	for _, tested := range []bool{true, false} {
@@ -78,7 +76,6 @@ func TestTestSpanAtWaitsForTheWindowToEndATestCase(t *testing.T) {
 // With --sync, ResolveKept notes its request's span as it ends the window, so
 // a wait on the window finds the test case's span once Changed fires.
 func TestTestSpanAtTakesAResolvedKeptWindowsSpan(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(5000, 0)
 	mgr := New(zap.NewNop())
 	w := mgr.OpenWindow(t0, nil)
@@ -101,7 +98,6 @@ func TestTestSpanAtTakesAResolvedKeptWindowsSpan(t *testing.T) {
 // it, as keploy record maps it; of two at once the longer; an open window that
 // started no later than that one is waited for.
 func TestTestSpanAtTakesTheEarliestRequest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(5000, 0)
 	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
 	mgr := New(zap.NewNop())
@@ -134,7 +130,6 @@ func TestTestSpanAtTakesTheEarliestRequest(t *testing.T) {
 // The spans are kept for the last maxRecentWindows test cases, a ring; one
 // that ends before it starts, or has no end, ends where it starts.
 func TestTestSpansAreARingOfTheLastTestCases(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(5000, 0)
 	mgr := New(zap.NewNop())
 	mgr.mu.Lock()
@@ -160,34 +155,9 @@ func TestTestSpansAreARingOfTheLastTestCases(t *testing.T) {
 	}
 }
 
-// With the switch off no span is noted: nothing is kept for a recording that
-// does not use them.
-func TestTestSpansAreNotNotedWithTheSwitchOff(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	t0 := time.Unix(5000, 0)
-	mgr := New(zap.NewNop())
-	w := mgr.OpenWindow(t0, nil)
-	w.Tested(t0, t0.Add(time.Second))
-	w2 := mgr.OpenWindow(t0, nil)
-	w2.Keep()
-	mgr.ResolveKept(w2, t0, t0.Add(time.Second), "test-1", false)
-	w.Close()
-	w2.Close()
-	if mgr.testSpans != nil {
-		t.Fatalf("spans noted with the switch off: %+v", mgr.testSpans)
-	}
-	var nilWin *Window
-	nilWin.Tested(t0, t0)
-	var nilMgr *SyncMockManager
-	if _, ok := nilMgr.TestSpanAt(t0); ok {
-		t.Fatal("a nil manager has test cases")
-	}
-}
-
 // A window that has left the open ones is no test case's: noting it after it
 // ended (given up, or ended by its ingress) keeps nothing.
 func TestAWindowEndedIsNotNotedATestCase(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(5000, 0)
 	mgr := New(zap.NewNop())
 	w := mgr.OpenWindow(t0, nil)
@@ -203,7 +173,6 @@ func TestAWindowEndedIsNotNotedATestCase(t *testing.T) {
 // test's, not final, until it leaves the open ones; Changed fires then. Ended,
 // its span [begin, end] is a test case's, final; abandoned, it is none.
 func TestTestSpanAtWaitsForATestScopeToEnd(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(5000, 0)
 	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
 	for _, ended := range []bool{true, false} {
@@ -251,7 +220,6 @@ func TestTestSpanAtWaitsForATestScopeToEnd(t *testing.T) {
 // window on a tie), and either waits for a test case that began with or after
 // it; a test case that began before both and holds t is the owner.
 func TestTestSpanAtTakesTheEarlierOfAWindowAndAScope(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Unix(5000, 0)
 	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
 	mgr := New(zap.NewNop())
@@ -275,25 +243,5 @@ func TestTestSpanAtTakesTheEarlierOfAWindowAndAScope(t *testing.T) {
 	mgr.BeginTestScope(sec(4))
 	if got, ok := mgr.TestSpanAt(sec(4)); !ok || !got.Final() || !got.Start.Equal(sec(2)) || !got.End.Equal(sec(5)) {
 		t.Fatalf("got %+v %v, want the ended test's span [2s, 5s]: it began before the open scope", got, ok)
-	}
-}
-
-// With the switch off no scope opens, and nothing is noted.
-func TestTestScopesAreNotOpenedWithTheSwitchOff(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	t0 := time.Unix(5000, 0)
-	mgr := New(zap.NewNop())
-	s := mgr.BeginTestScope(t0)
-	if s != nil {
-		t.Fatal("a scope opened with the switch off")
-	}
-	s.End(t0.Add(time.Second))
-	s.Abandon()
-	if _, ok := mgr.TestSpanAt(t0); ok || mgr.testSpans != nil || mgr.scopes != nil {
-		t.Fatalf("with the switch off: spans %+v, scopes %+v", mgr.testSpans, mgr.scopes)
-	}
-	var nilMgr *SyncMockManager
-	if nilMgr.BeginTestScope(t0) != nil || mgr.BeginTestScope(time.Time{}) != nil {
-		t.Fatal("a nil manager, or a zero begin, opened a scope")
 	}
 }

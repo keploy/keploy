@@ -12,7 +12,6 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
 	"github.com/docker/docker/api/types/filters"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // projectDaemon is a compose daemon (abortDocker's containers, by project
@@ -180,28 +179,23 @@ func projectDaemonApp(d *projectDaemon) *App {
 // late, never returned. late is stopped, and the stops are said ended only
 // once the up has returned. Both KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackStopsALateStarterThatStartsDuringItsListedStops(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			d := newProjectDaemon(time.Now().Add(-time.Minute))
-			d.add("holder-id", "holder", runningState(time.Now().Add(-time.Minute)))
-			d.onStop["holder-id"] = func() { d.start("late-id", "late", "proj") }
-			a := projectDaemonApp(d)
-			returned := a.composeUpRunning()
-			defer returned()
-			stopped, late := a.stopComposeStack(context.Background())
-			if !stopped || !d.stopAsked("holder-id") {
-				t.Fatalf("stopped %v, holder's stop asked %v; want the listed holder stopped", stopped, d.stopAsked("holder-id"))
-			}
-			eventually(t, "late, started during the listed stops, is stopped", func() bool { return d.stopAsked("late-id") })
-			if isClosed(late, 200*time.Millisecond) {
-				t.Fatal("the late starters' stops were said ended with the up running")
-			}
-			returned()
-			if !isClosed(late, time.Minute) {
-				t.Fatal("the late starters' stops were not said ended once the up returned")
-			}
-		})
+	d := newProjectDaemon(time.Now().Add(-time.Minute))
+	d.add("holder-id", "holder", runningState(time.Now().Add(-time.Minute)))
+	d.onStop["holder-id"] = func() { d.start("late-id", "late", "proj") }
+	a := projectDaemonApp(d)
+	returned := a.composeUpRunning()
+	defer returned()
+	stopped, late := a.stopComposeStack(context.Background())
+	if !stopped || !d.stopAsked("holder-id") {
+		t.Fatalf("stopped %v, holder's stop asked %v; want the listed holder stopped", stopped, d.stopAsked("holder-id"))
+	}
+	eventually(t, "late, started during the listed stops, is stopped", func() bool { return d.stopAsked("late-id") })
+	if isClosed(late, 200*time.Millisecond) {
+		t.Fatal("the late starters' stops were said ended with the up running")
+	}
+	returned()
+	if !isClosed(late, time.Minute) {
+		t.Fatal("the late starters' stops were not said ended once the up returned")
 	}
 }
 
@@ -211,28 +205,23 @@ func TestKeploysStopOfTheStackStopsALateStarterThatStartsDuringItsListedStops(t 
 // starts while the up runs (a second CI job's stack on one runner) is not
 // keploy's to stop. Both KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackStopsNoLateStarterOfAnotherProject(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			d := newProjectDaemon(time.Now().Add(-time.Minute))
-			a := projectDaemonApp(d)
-			returned := a.composeUpRunning()
-			defer returned()
-			stopped, late := a.stopComposeStack(context.Background())
-			if !stopped {
-				t.Fatal("the stack's stop could not tell the project")
-			}
-			d.start("other-id", "app", "otherproj")
-			d.start("late-id", "late", "proj")
-			eventually(t, "this project's late starter is stopped", func() bool { return d.stopAsked("late-id") })
-			returned()
-			if !isClosed(late, time.Minute) {
-				t.Fatal("the late starters' stops were not said ended once the up returned")
-			}
-			if d.stopAsked("other-id") {
-				t.Fatal("keploy stopped another compose project's container that started while its up ran; want only its own project's late starters stopped")
-			}
-		})
+	d := newProjectDaemon(time.Now().Add(-time.Minute))
+	a := projectDaemonApp(d)
+	returned := a.composeUpRunning()
+	defer returned()
+	stopped, late := a.stopComposeStack(context.Background())
+	if !stopped {
+		t.Fatal("the stack's stop could not tell the project")
+	}
+	d.start("other-id", "app", "otherproj")
+	d.start("late-id", "late", "proj")
+	eventually(t, "this project's late starter is stopped", func() bool { return d.stopAsked("late-id") })
+	returned()
+	if !isClosed(late, time.Minute) {
+		t.Fatal("the late starters' stops were not said ended once the up returned")
+	}
+	if d.stopAsked("other-id") {
+		t.Fatal("keploy stopped another compose project's container that started while its up ran; want only its own project's late starters stopped")
 	}
 }
 
@@ -242,31 +231,26 @@ func TestKeploysStopOfTheStackStopsNoLateStarterOfAnotherProject(t *testing.T) {
 // with the stream left it running, and the up, so the run, hung. Both
 // KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackStopsALateStarterOnceItsStreamBrokeAndWasAskedAgain(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			d := newProjectDaemon(time.Now().Add(-time.Minute))
-			d.breakFirst = true
-			a := projectDaemonApp(d)
-			returned := a.composeUpRunning()
-			defer returned()
-			if stopped, _ := a.stopComposeStack(context.Background()); !stopped {
-				t.Fatal("the stack's stop could not tell the project")
-			}
-			for want := 1; want <= 2; want++ {
-				select {
-				case n := <-d.asked:
-					if n != want {
-						t.Fatalf("stream %d asked for; want %d", n, want)
-					}
-				case <-time.After(30 * time.Second):
-					t.Fatalf("stream %d was not asked for (the first broke): the watch of late starters ended with its stream", want)
-				}
-			}
-			d.start("late-id", "late", "proj")
-			eventually(t, "the late starter on the stream asked for again is stopped", func() bool { return d.stopAsked("late-id") })
-		})
+	d := newProjectDaemon(time.Now().Add(-time.Minute))
+	d.breakFirst = true
+	a := projectDaemonApp(d)
+	returned := a.composeUpRunning()
+	defer returned()
+	if stopped, _ := a.stopComposeStack(context.Background()); !stopped {
+		t.Fatal("the stack's stop could not tell the project")
 	}
+	for want := 1; want <= 2; want++ {
+		select {
+		case n := <-d.asked:
+			if n != want {
+				t.Fatalf("stream %d asked for; want %d", n, want)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatalf("stream %d was not asked for (the first broke): the watch of late starters ended with its stream", want)
+		}
+	}
+	d.start("late-id", "late", "proj")
+	eventually(t, "the late starter on the stream asked for again is stopped", func() bool { return d.stopAsked("late-id") })
 }
 
 // keploy's stop of the stack reads the project's starts from the daemon's
@@ -276,29 +260,24 @@ func TestKeploysStopOfTheStackStopsALateStarterOnceItsStreamBrokeAndWasAskedAgai
 // events only never saw it, and the up, waiting on late, never returned.
 // Both KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackStopsALateStarterThatStartsBeforeItsStreamIsSubscribed(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			d := newProjectDaemon(time.Now().Add(-time.Minute))
-			d.holdFirst = make(chan struct{})
-			d.add("holder-id", "holder", runningState(time.Now().Add(-time.Minute)))
-			d.onStop["holder-id"] = func() {
-				d.start("late-id", "late", "proj")
-				close(d.holdFirst)
-			}
-			a := projectDaemonApp(d)
-			returned := a.composeUpRunning()
-			defer returned()
-			stopped, late := a.stopComposeStack(context.Background())
-			if !stopped || !d.stopAsked("holder-id") {
-				t.Fatalf("stopped %v, holder's stop asked %v; want the listed holder stopped", stopped, d.stopAsked("holder-id"))
-			}
-			eventually(t, "late, started before the watch's stream was subscribed, is stopped", func() bool { return d.stopAsked("late-id") })
-			returned()
-			if !isClosed(late, time.Minute) {
-				t.Fatal("the late starters' stops were not said ended once the up returned")
-			}
-		})
+	d := newProjectDaemon(time.Now().Add(-time.Minute))
+	d.holdFirst = make(chan struct{})
+	d.add("holder-id", "holder", runningState(time.Now().Add(-time.Minute)))
+	d.onStop["holder-id"] = func() {
+		d.start("late-id", "late", "proj")
+		close(d.holdFirst)
+	}
+	a := projectDaemonApp(d)
+	returned := a.composeUpRunning()
+	defer returned()
+	stopped, late := a.stopComposeStack(context.Background())
+	if !stopped || !d.stopAsked("holder-id") {
+		t.Fatalf("stopped %v, holder's stop asked %v; want the listed holder stopped", stopped, d.stopAsked("holder-id"))
+	}
+	eventually(t, "late, started before the watch's stream was subscribed, is stopped", func() bool { return d.stopAsked("late-id") })
+	returned()
+	if !isClosed(late, time.Minute) {
+		t.Fatal("the late starters' stops were not said ended once the up returned")
 	}
 }
 
@@ -309,24 +288,19 @@ func TestKeploysStopOfTheStackStopsALateStarterThatStartsBeforeItsStreamIsSubscr
 // the break's read never gave it, and the up, waiting on late, never
 // returned. Both KEPLOY_PROVEN modes.
 func TestKeploysStopOfTheStackStopsALateStarterThatStartedWhileItsStreamWasBroken(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("switch="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			d := newProjectDaemon(time.Now().Add(-time.Minute))
-			d.breakFirst = true
-			d.onBreak = func() { d.start("late-id", "late", "proj") }
-			a := projectDaemonApp(d)
-			returned := a.composeUpRunning()
-			defer returned()
-			stopped, late := a.stopComposeStack(context.Background())
-			if !stopped {
-				t.Fatal("the stack's stop could not tell the project")
-			}
-			eventually(t, "late, started while the stream was broken, is stopped", func() bool { return d.stopAsked("late-id") })
-			returned()
-			if !isClosed(late, time.Minute) {
-				t.Fatal("the late starters' stops were not said ended once the up returned")
-			}
-		})
+	d := newProjectDaemon(time.Now().Add(-time.Minute))
+	d.breakFirst = true
+	d.onBreak = func() { d.start("late-id", "late", "proj") }
+	a := projectDaemonApp(d)
+	returned := a.composeUpRunning()
+	defer returned()
+	stopped, late := a.stopComposeStack(context.Background())
+	if !stopped {
+		t.Fatal("the stack's stop could not tell the project")
+	}
+	eventually(t, "late, started while the stream was broken, is stopped", func() bool { return d.stopAsked("late-id") })
+	returned()
+	if !isClosed(late, time.Minute) {
+		t.Fatal("the late starters' stops were not said ended once the up returned")
 	}
 }

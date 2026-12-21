@@ -536,10 +536,7 @@ type GivenPlaces struct {
 	// answers: its recording holds an answer the word rule reads
 	// (holdsAnswer), where F may have given the application a word.
 	answers bool
-	// fView are the instants of the views of it that F's serves the read
-	// saw gave the application, read as answer is (Order.viewMoments):
-	// under the proven switch only, nil with it off.
-	fView []givenMoment
+	fView   []givenMoment
 }
 
 // PlacesOf is x as the offset rule and the word rule read it among the
@@ -734,6 +731,59 @@ func echoedPair(echoed []echoMatch, p driftedInstant) bool {
 // own places say stamps are searched as any text (keep: stampsEchoed), as
 // a place of the call's own test is searched (wordsHeld): holds.
 type answerLists struct{ words, stamped [][]string }
+
+// heldAsID reports whether any idByte token in l holds w as its own id or
+// inside an id sharing another word from others.
+func (l answerLists) heldAsID(w string, others map[string]bool, keep bool) bool {
+	id := len(readings) - 1
+	check := func(list []string) bool {
+		for _, tok := range list {
+			if heldAsID(tok, w, others) {
+				return true
+			}
+		}
+		return false
+	}
+	if id < len(l.words) && check(l.words[id]) {
+		return true
+	}
+	if keep && id < len(l.stamped) && check(l.stamped[id]) {
+		return true
+	}
+	return false
+}
+
+// insideAnotherID reports whether w, a sub-word of an all-changed id in v,
+// appears in g's answers/views only inside unrelated ids (!heldAsID).
+// Checks stamped tokens unconditionally to match g.inAnswer (which always
+// searches g.words, g.stamped, and g.gave).
+func (g givenWords) insideAnotherID(v *valueDrift, w string, recorded bool) bool {
+	side := 1
+	if recorded {
+		side = 0
+	}
+	others, ok := v.idParts[side][w]
+	if !ok {
+		return false
+	}
+	if g.heldAsID(w, others, true) || g.view.heldAsID(w, others, true) {
+		return false
+	}
+	for _, l := range g.views {
+		if l.heldAsID(w, others, true) {
+			return false
+		}
+	}
+	id := len(readings) - 1
+	if id < len(g.gave) {
+		for _, tok := range g.gave[id] {
+			if heldAsID(tok, w, others) {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 // answerListsOf is x's answer's answerLists, every word a copy, with its
 // words read with its stamps blanked (plain: answerWords(x, false)).

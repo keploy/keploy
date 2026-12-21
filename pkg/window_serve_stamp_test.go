@@ -221,13 +221,16 @@ func TestStampConfigMockForTimestampWindow_MatchesFilterByTimeStampPerRule(t *te
 				},
 				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
 			},
-			strictPerCall: false,
-			afterTime:     winStart,
-			beforeTime:    winEnd,
-			firstStart:    firstStart,
-			wantRule:      ruleAnsweredBeforeAsked,
-			checkRule:     true,
-			wantInclude:   false,
+			strictPerCall:  false,
+			afterTime:      winStart,
+			beforeTime:     winEnd,
+			firstStart:     firstStart,
+			wantRule:       ruleInWindow,
+			checkRule:      true,
+			wantInclude:    true,
+			wantFiltered:   true,
+			wantIsFiltered: true,
+			wantLifetime:   models.LifetimePerTest,
 		},
 		{
 			name: "ruleTaggedConfig",
@@ -416,7 +419,7 @@ func TestStampConfigMockForTimestampWindow_MatchesFilterByTimeStampPerRule(t *te
 	for _, tc := range rows {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.checkRule {
-				gotRule := serveRuleOf(nil, cloneMock(tc.mk), ServeWindow{
+				gotRule := serveRuleOf(cloneMock(tc.mk), ServeWindow{
 					Start:         tc.afterTime,
 					End:           tc.beforeTime,
 					FirstStart:    tc.firstStart,

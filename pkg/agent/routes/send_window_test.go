@@ -10,7 +10,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 )
@@ -95,7 +94,6 @@ func TestHandleBeforeSimulate_ReanchorDispatchAndFailClosed(t *testing.T) {
 	require.Empty(t, plain.frozen, "unsupported reanchor must not fall through to BeforeSimulate")
 
 	// 3. Reanchor combined with mock.real under KEPLOY_PROVEN=1 is rejected with 400.
-	t.Setenv(provenswitch.Env, "1")
 	agent.RegisterHooks(h)
 	h.beforeCalls, h.reanchorCalls = nil, nil
 	realReanchorBody := `{"timestamp":"2026-12-08T16:10:21Z","testSetID":"s","testCaseName":"tc","real":["db:5432"],"reanchor":true}`

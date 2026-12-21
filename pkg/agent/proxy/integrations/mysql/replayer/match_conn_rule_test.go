@@ -249,6 +249,76 @@ func replayConnSet(t *testing.T, greeting *uint16, recs []connRec, tests []connT
 	return got
 }
 
+func withReqNoise(pool []*models.Mock, keys ...string) []*models.Mock {
+	for _, m := range pool {
+		if m.Spec.ReqBodyNoise == nil {
+			m.Spec.ReqBodyNoise = make(map[string][]string, len(keys))
+		}
+		for _, k := range keys {
+			m.Spec.ReqBodyNoise[k] = []string{}
+		}
+	}
+	return pool
+}
+
+func checkConnSetNoise(t *testing.T, recs []connRec, noise []string, tests []connTest, modes ...string) {
+	t.Helper()
+	if len(modes) == 0 {
+		modes = []string{modeTest, modeTestScan, modeExact, modeExactInTime}
+	}
+	for _, mode := range modes {
+		pool, byTest := connPool(recs)
+		withReqNoise(pool, noise...)
+		exact := mode == modeExact || mode == modeExactInTime
+		fullScan := mode == modeTestScan
+		var mm *proxy.MockManager
+		var side *diffSide
+		if exact {
+			mm = proxy.NewMockManager(nil, nil, zap.NewNop())
+			mm.SetMocksWithWindow(nil, pool, models.BaseTime, time.Now().Add(time.Hour))
+		} else {
+			side = newDiffSide(t, pool)
+			mm = side.mm
+		}
+		t.Cleanup(mm.Close)
+		var db integrations.MockMemDb = mm
+		if mode == modeExactInTime {
+			db = recordedOrderStore{mm}
+		}
+		ctxs, dctxs := map[string]context.Context{}, map[string]*wire.DecodeContext{}
+		for i, tc := range tests {
+			if exact {
+				mm.ServeExactTest(fmt.Sprintf("T%d", i), byTest[i])
+			} else {
+				side.stage(diffBase.Add(tc.start), diffBase.Add(tc.end))
+			}
+			for j, c := range tc.calls {
+				if dctxs[c.live] == nil {
+					ctxs[c.live], dctxs[c.live] = connLive(c.live)
+				}
+				var resp *mysql.Response
+				var ok bool
+				var err error
+				if fullScan {
+					resp, ok, _, err = replayer.MatchBoundForTest(ctxs[c.live], zap.NewNop(), connReq(c.sql), db, dctxs[c.live], true)
+				} else {
+					resp, ok, _, err = replayer.MatchWithEngineForTest(ctxs[c.live], zap.NewNop(), connReq(c.sql), db, dctxs[c.live], nil)
+				}
+				if err != nil {
+					t.Fatalf("%s: test %d, %q on %s: %v", mode, i, c.sql, c.live, err)
+				}
+				got := "miss"
+				if ok && resp != nil {
+					got = resp.Payload
+				}
+				if c.want != "*" && got != c.want {
+					t.Errorf("%s: test %d call %d (%q on %s) was answered with %s; want %s", mode, i, j, c.sql, c.live, got, c.want)
+				}
+			}
+		}
+	}
+}
+
 // checkConnSet replays the set as keploy test does (first pass and full
 // scan) and under exact serving, and fails for each call any of them answers
 // with another recording than the call's want.
@@ -955,7 +1025,7 @@ func TestConnectionRuleRanksTheTestsOwnAboveAnotherTestsMatch(t *testing.T) {
 		{"a-fifo", "cA", "exec:y", 1200 * time.Microsecond, 0},
 		{"o-exec", "cB", "exec:x", 6 * time.Millisecond, 1},
 	}
-	checkConnSet(t, execs, []connTest{
+	checkConnSetNoise(t, execs, []string{"body.parameters.0.value"}, []connTest{
 		{0, 4 * time.Millisecond, []connCall{
 			{"L1", "START TRANSACTION", "*"},
 			{"L1", "SELECT * FROM customers WHERE id = 'a'", "a-cust"},
@@ -1397,7 +1467,7 @@ func TestConnectionRuleRanksDriftedQueryByOwnerAndBoundConnection(t *testing.T) 
 		{"b-ins/on+tx", "cB", insB, 1200 * time.Microsecond, 0},
 		{"a-ins/on+tx", "cA", insA, 1500 * time.Microsecond, 0},
 	}
-	checkConnSet(t, recs, []connTest{{0, 4 * time.Millisecond, []connCall{
+	checkConnSetNoise(t, recs, []string{"body.query.literals.0", "body.query.literals.1"}, []connTest{{0, 4 * time.Millisecond, []connCall{
 		{"L1", "START TRANSACTION", "*"},
 		{"L1", custA, "a-cust/on+tx"},
 		{"L1", insLive, "a-ins/on+tx"},
@@ -1412,10 +1482,10 @@ func TestConnectionRuleRanksDriftedQueryByOwnerAndBoundConnection(t *testing.T) 
 		selA    = "SELECT price_cents FROM products WHERE id = 'p-aaaa-long'"
 		selLive = "SELECT price_cents FROM products WHERE id = 'p-live'"
 	)
-	checkConnSet(t, []connRec{
+	checkConnSetNoise(t, []connRec{
 		{"out-sel/on", "cOut", selOut, -500 * time.Microsecond, -1},
 		{"in-sel/on", "cA", selA, 1200 * time.Microsecond, 0},
-	}, []connTest{{0, 4 * time.Millisecond, []connCall{
+	}, []string{"body.query.literals.0"}, []connTest{{0, 4 * time.Millisecond, []connCall{
 		{"L1", selLive, "in-sel/on"},
 	}}}, modeTest, modeTestScan)
 
@@ -1428,7 +1498,7 @@ func TestConnectionRuleRanksDriftedQueryByOwnerAndBoundConnection(t *testing.T) 
 		{"b-sel/on+tx", "cB", selB, 1200 * time.Microsecond, 0},
 		{"a-sel/on+tx", "cA", selA, 1500 * time.Microsecond, 0},
 	}
-	checkConnSet(t, selRecs, []connTest{{0, 4 * time.Millisecond, []connCall{
+	checkConnSetNoise(t, selRecs, []string{"body.query.literals.0"}, []connTest{{0, 4 * time.Millisecond, []connCall{
 		{"L1", "START TRANSACTION", "*"},
 		{"L1", custA, "a-cust/on+tx"},
 		{"L1", selLive, "a-sel/on+tx"},
@@ -1443,6 +1513,7 @@ func TestConnectionRuleRanksDriftedQueryByOwnerAndBoundConnection(t *testing.T) 
 		diffMock("in-sel/on", "cA", []mysql.Request{connReq(selA)}, diffBase.Add(1200*time.Microsecond), models.LifetimeSession, "mocks"),
 	}
 	for _, m := range roPool {
+		m.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
 		connAnswer(m)
 	}
 	roMM := proxy.NewMockManager(nil, nil, zap.NewNop())

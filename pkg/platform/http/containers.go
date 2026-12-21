@@ -12,7 +12,6 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -31,7 +30,7 @@ func forgetContainers(uri string) {
 	containerPushers.Delete(uri)
 }
 
-// pushContainers gives a docker-mode agent, under the proven switch, the
+// pushContainers gives a docker-mode agent, the
 // list of the local Docker daemon's containers it names container
 // destinations from: it runs in keploy's container, which has no Docker
 // socket, and this client drives Docker for the run. Called before each
@@ -39,9 +38,6 @@ func forgetContainers(uri string) {
 // before it is asked to start a session; it never waits for one. A list it
 // could not take only costs keys, and is said at Warn.
 func (a *AgentClient) pushContainers(ctx context.Context) {
-	if !provenswitch.On() {
-		return
-	}
 	uri := a.conf.AgentURI()
 	v, ok := containerPushers.Load(uri)
 	if !ok {

@@ -181,7 +181,7 @@ record() {
   local name=$1 proven=$2 cmd=$3 ctr=$4 log="$1.log" pid rc p made before=$FAIL
   sudo rm -rf keploy
   : > "$log"
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN="$proven" "$RECORD_BIN" record -c "$cmd" --container-name "$ctr" \
+  sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$cmd" --container-name "$ctr" \
     --disable-tele --debug > "$log" 2>&1 &
   pid=$!
   if await "$log" "$pid" "APP LISTENING" 1; then
@@ -277,15 +277,6 @@ want=$(dep_key "docker run") || FAIL=1
 expect_keys "the docker run dependency was not recorded with its container's key" \
   "/price/aapl $want" "/price/msft $want"
 cleanup
-
-echo "== 3. without the switch nothing is keyed =="
-LISTED= KEPLOY_LANE_LOG= record compose-off "" "docker compose up" "ckc-app-$ID"
-ended_at_markers compose-off
-expect_keys "a recording made without the switch carries container keys" "/price/aapl -" "/price/msft -"
-if grep -E "gave keploy's agent the list|named a container destination|indexed a container" compose-off.log; then
-  echo "FAIL: without the switch keploy read Docker for container keys, or gave its agent a list"
-  FAIL=1
-fi
 
 # A race build reports a data race and carries on: fail on one in any leg.
 if grep -l "WARNING: DATA RACE" ./*.log; then

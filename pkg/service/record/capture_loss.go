@@ -12,7 +12,6 @@ import (
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -23,20 +22,18 @@ type CaptureLossReader interface {
 	GetCaptureLosses(ctx context.Context) (models.CaptureLosses, error)
 }
 
-// captureWatch is, under the proven switch, keploy record's account of what
-// the agent could not capture (design v14 §3.2, rule 12): processes the
-// kernel refused a place in the agent's PID maps, client-side TLS handshakes
-// with keploy's proxy that failed other than by the client hanging up, TLS
-// upgrades keploy could not make, counted from the moment the agent began
-// capturing. A loss taints the test case being recorded when it happened and
-// every later one -- but for a test case's own kinds (models.PerTest), which
-// are the test case's they happened in -- so each test case is checked as it
-// is saved: every one whose check sees a loss is named at the end, and the
-// recording fails. A test case whose check could not be read is named as
-// unverified, and fails the recording too. Where a later pass judges each
-// test case (JudgeLossesLater), it fails nothing, and hands what it found to
-// that pass. With the switch off, or an agent that cannot count, it does
-// nothing.
+// CaptureWatch is, keploy record's account of what the agent could not capture
+// (design v14 §3.2, rule 12): processes the kernel refused a place in the
+// agent's PID maps, client-side TLS handshakes with keploy's proxy that failed
+// other than by the client hanging up, TLS upgrades keploy could not make,
+// counted from the moment the agent began capturing. A loss taints the test
+// case being recorded when it happened and every later one -- but for a test
+// case's own kinds (models.PerTest), which are the test case's they happened
+// in -- so each test case is checked as it is saved: every one whose check
+// sees a loss is named at the end, and the recording fails. A test case whose
+// check could not be read is named as unverified, and fails the recording too.
+// Where a later pass judges each test case (JudgeLossesLater), it fails
+// nothing, and hands what it found to that pass.
 type captureWatch struct {
 	logger *zap.Logger
 	reader CaptureLossReader
@@ -93,9 +90,6 @@ type captureWatch struct {
 	unreadMocks  map[string]string
 	unreadMapped map[string]bool
 	unreadLost   models.CaptureLosses
-	// ca is, with the proven switch off, the WARN of the TLS handshakes a
-	// client failed with keploy's certificate (caRejectWatch); nil with it on.
-	ca *caRejectWatch
 	// byTestCase is what each test case's check charged it with, judged
 	// and not judged kinds alike, and the containers its mapping named the
 	// daemon did not answer the read of (mapped): the evidence a later
@@ -115,15 +109,12 @@ type captureWatch struct {
 	console io.Writer
 }
 
-// setConsole makes console w's, and its switch-off watch's (caRejectWatch).
+// setConsole sets the console writer used for full-host loss diagnostics.
 func (w *captureWatch) setConsole(console io.Writer) {
 	if w == nil {
 		return
 	}
 	w.console = console
-	if w.ca != nil {
-		w.ca.console = console
-	}
 }
 
 // sayWhole is utils.SayWhole: the reason a line names by host tags, whole on
@@ -141,13 +132,8 @@ type agentInstanceWatcher interface {
 func watchCaptureLosses(ctx context.Context, logger *zap.Logger, instr Instrumentation) *captureWatch {
 	w := &captureWatch{logger: logger}
 	reader, ok := instr.(CaptureLossReader)
-	if !provenswitch.On() || !ok {
+	if !ok {
 		w.off = true
-		if ok {
-			// With the switch off a failed TLS handshake is only said, at
-			// WARN, never a failure.
-			w.ca = newCARejectWatch(ctx, logger, reader)
-		}
 		return w
 	}
 	w.reader = reader
@@ -195,11 +181,7 @@ func watchCaptureLosses(ctx context.Context, logger *zap.Logger, instr Instrumen
 // the previous check (models.PerTest) is its own. A check that failed leaves
 // the next one to count from the check before.
 func (w *captureWatch) afterTestCase(ctx context.Context, name string) {
-	if w == nil {
-		return
-	}
-	if w.off {
-		w.ca.afterTestCase(ctx, name)
+	if w == nil || w.off {
 		return
 	}
 	if w.baseErr != nil {
@@ -320,11 +302,7 @@ func (w *captureWatch) addEvidence(name string, lost models.CaptureLosses) {
 // recording fails on it (design v14 §7.5: evidence charged to no test).
 // Without it a loss after the last test case went unsaid.
 func (w *captureWatch) afterTestCases(ctx context.Context) {
-	if w == nil {
-		return
-	}
-	if w.off {
-		w.ca.afterTestCases(ctx)
+	if w == nil || w.off {
 		return
 	}
 	if w.baseErr != nil {
@@ -356,16 +334,6 @@ func (w *captureWatch) afterTestCases(ctx context.Context) {
 	w.finalEvidence = now.Since(w.base).Evidence()
 }
 
-// waitForReads waits, with the switch off, for the CA watch's reads still out
-// (caRejectWatch.waitForReads): once the frame drains are over, while the
-// agent is up. With the switch on, the final read is waited for as it is made.
-func (w *captureWatch) waitForReads() {
-	if w == nil || !w.off {
-		return
-	}
-	w.ca.waitForReads()
-}
-
 // finish says, at ERROR, which test cases were recorded while the agent could
 // not capture every call, or could not be checked, and reports whether the
 // recording is to fail for it: for that, or for realUncaptured (connections
@@ -392,17 +360,12 @@ func (w *captureWatch) finishRun(testSetID string, realUncaptured bool, realUnre
 	return fail, fail || handed
 }
 
-// finishWith is finish with realUnread (finishRun), and whether what it
-// handed a later pass holds what fails a recording judged on its own
-// (RecordedLosses.Failing). A set is handed over when the watch ran, and,
-// where it did not (an agent that cannot count, the switch off), only for
-// mock.real connections lost or unread.
+// FinishWith is finish with realUnread (finishRun), and whether what it handed
+// a later pass holds what fails a recording judged on its own
+// (RecordedLosses.Failing).
 func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnread string) (fail, handed bool) {
 	judge := lossJudge.Load()
 	if w == nil || w.off {
-		if w != nil {
-			w.ca.finish(testSetID) // said, never a failure
-		}
 		if judge == nil || !realUncaptured && realUnread == "" {
 			return realUncaptured || realUnread != "", false
 		}
@@ -423,7 +386,7 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 	}()
 	if len(w.tainted) > 0 && judge == nil {
 		failed = true
-		w.logger.Error("the recording is incomplete: keploy's agent could not capture every call while these test cases were recorded, so their calls may be missing from the mocks ("+provenswitch.Env+"=1)",
+		w.logger.Error("the recording is incomplete: keploy's agent could not capture every call while these test cases were recorded, so their calls may be missing from the mocks",
 			zap.String("testSetID", testSetID),
 			zap.Strings("testCases", w.tainted),
 			zap.String("reason", w.lost.LogText()),
@@ -436,7 +399,7 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 		// tell it lost one (an abandoned TLS handshake), or which container
 		// one reached (a container read the Docker daemon did not answer).
 		// The test cases are kept; the reason says which.
-		w.logger.Warn("these test cases' calls may be missing from the mocks, or not be their container's: each was recorded during or after what the reason names, one of a call the application made that keploy cannot capture, a TLS client that abandoned its handshake, a container the Docker daemon did not answer keploy's read of, or a process keploy could not classify ("+provenswitch.Env+"=1)",
+		w.logger.Warn("these test cases' calls may be missing from the mocks, or not be their container's: each was recorded during or after what the reason names, one of a call the application made that keploy cannot capture, a TLS client that abandoned its handshake, a container the Docker daemon did not answer keploy's read of, or a process keploy could not classify",
 			zap.String("testSetID", testSetID),
 			zap.Strings("testCases", w.uncapturable),
 			zap.String("reason", notJudged.NotJudgedLogText()),
@@ -446,7 +409,7 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 	if len(w.evidenced) > 0 {
 		// Evidence only (the kernel's recursion_misses, 5.12+): a kernel
 		// without the count records the same, and nothing fails.
-		w.logger.Warn("the kernel skipped runs of keploy's capture programs while these test cases were recorded: evidence, not a verdict; a call of theirs may be missing from the mocks, which their replay shows ("+provenswitch.Env+"=1)",
+		w.logger.Warn("the kernel skipped runs of keploy's capture programs while these test cases were recorded: evidence, not a verdict; a call of theirs may be missing from the mocks, which their replay shows",
 			zap.String("testSetID", testSetID),
 			zap.Strings("testCases", w.evidenced),
 			zap.String("reason", w.evidence.EvidenceLogText()),
@@ -462,7 +425,7 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 	if len(unmapped) > 0 {
 		// Mocks no test case's mapping holds (the application's start, or
 		// background calls): no test case is charged, and nothing fails.
-		w.logger.Warn("keploy could not name the container of mocks no test case holds, because the Docker daemon did not answer keploy's read of it: they are kept without its key ("+provenswitch.Env+"=1)",
+		w.logger.Warn("keploy could not name the container of mocks no test case holds, because the Docker daemon did not answer keploy's read of it: they are kept without its key",
 			zap.String("testSetID", testSetID),
 			zap.String("reason", unmapped.NotJudgedLogText()),
 			zap.String("next_step", unmapped.NotJudgedRemedy()+", then re-record"))
@@ -481,14 +444,14 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 		}
 	}
 	if skippedLate := w.finalEvidence.Since(w.chargedEvidence); len(skippedLate) > 0 {
-		w.logger.Warn("the kernel skipped runs of keploy's capture programs after the last test case was recorded: evidence, not a verdict; no test case holds what they may have missed ("+provenswitch.Env+"=1)",
+		w.logger.Warn("the kernel skipped runs of keploy's capture programs after the last test case was recorded: evidence, not a verdict; no test case holds what they may have missed",
 			zap.String("testSetID", testSetID),
 			zap.String("reason", skippedLate.EvidenceLogText()),
 			zap.String("next_step", models.KernelSkipRemedy))
 		sayWhole(w.console, "test set "+testSetID+", the kernel's skips after the last test case", skippedLate.EvidenceLogText(), skippedLate.EvidenceText())
 	}
 	if len(relayedLate) > 0 {
-		w.logger.Warn("the application sent data on connections keploy passes through (a server-first protocol, or a destination's refusal), after the last test case was recorded: no test case holds those calls ("+provenswitch.Env+"=1)",
+		w.logger.Warn("the application sent data on connections keploy passes through (a server-first protocol, or a destination's refusal), after the last test case was recorded: no test case holds those calls",
 			zap.String("testSetID", testSetID),
 			zap.String("reason", relayedLate.NotJudgedLogText()),
 			zap.String("next_step", relayedLate.NotJudgedRemedy()+", then re-record"))
@@ -499,7 +462,7 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 		// closed at its stop (Go's http.Transport keeps such a spare): a
 		// rejection is made as its call is, during a test case, and named
 		// against it.
-		w.logger.Warn("a TLS client abandoned its handshake with keploy's proxy after the last test case was recorded: a client that does not trust keploy's CA rejects its certificate so, and so does a connection the application dialled, never used and closed at its stop (Go's http.Transport keeps such a spare), which lost nothing; no test case holds it ("+provenswitch.Env+"=1)",
+		w.logger.Warn("a TLS client abandoned its handshake with keploy's proxy after the last test case was recorded: a client that does not trust keploy's CA rejects its certificate so, and so does a connection the application dialled, never used and closed at its stop (Go's http.Transport keeps such a spare), which lost nothing; no test case holds it",
 			zap.String("testSetID", testSetID),
 			zap.String("reason", abandonedLate.NotJudgedLogText()),
 			zap.String("next_step", "if the client does not trust keploy's CA: "+abandonedLate.NotJudgedRemedy()+", then re-record"))
@@ -507,7 +470,7 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 	}
 	if afterLast := w.final.Since(w.charged); len(afterLast) > 0 && judge == nil {
 		failed = true
-		w.logger.Error("the recording is incomplete: keploy's agent could not capture every call after the last test case was recorded, and no test case holds what those calls carried ("+provenswitch.Env+"=1)",
+		w.logger.Error("the recording is incomplete: keploy's agent could not capture every call after the last test case was recorded, and no test case holds what those calls carried",
 			zap.String("testSetID", testSetID),
 			zap.String("reason", afterLast.LogText()),
 			zap.String("next_step", "fix what the reason names, then re-record"))
@@ -515,7 +478,7 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 	}
 	if w.finalErr != nil && judge == nil {
 		failed = true
-		w.logger.Error("the recording is not verified: keploy could not read whether its agent captured every call after the last test case was recorded ("+provenswitch.Env+"=1)",
+		w.logger.Error("the recording is not verified: keploy could not read whether its agent captured every call after the last test case was recorded",
 			zap.String("testSetID", testSetID),
 			zap.Error(w.finalErr),
 			zap.String("next_step", "check the agent's log for why its count could not be read, then re-record"))
@@ -528,7 +491,7 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 			restarted = "the agent (" + rep.First + ") was started again while it recorded, as " + rep.Next + ": what it counted it could not capture, and what it captured but had not handed over, went with it"
 		} else if replaced {
 			failed = true
-			w.logger.Error("the recording is not verified: keploy's agent was started again while it recorded, and what the agent before counted it could not capture, and what it captured but had not handed over, went with it ("+provenswitch.Env+"=1)",
+			w.logger.Error("the recording is not verified: keploy's agent was started again while it recorded, and what the agent before counted it could not capture, and what it captured but had not handed over, went with it",
 				zap.String("testSetID", testSetID),
 				zap.String("agentProcess", rep.First),
 				zap.String("startedAgainAs", rep.Next),
@@ -543,7 +506,7 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 		if why == nil {
 			why = w.readErr
 		}
-		w.logger.Error("the recording is not verified: keploy could not read whether its agent captured every call while these test cases were recorded ("+provenswitch.Env+"=1)",
+		w.logger.Error("the recording is not verified: keploy could not read whether its agent captured every call while these test cases were recorded",
 			zap.String("testSetID", testSetID),
 			zap.Strings("testCases", w.unverified),
 			zap.Error(why),
@@ -557,7 +520,7 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 	w.mu.Unlock()
 	if l.Failing() {
 		// What fails nothing either way was said above, as it always is.
-		w.logger.Warn("keploy's agent could not capture every call, or could not be checked, while this test set was recorded: the recording is kept, and the auto-replay that follows judges each of its test cases ("+provenswitch.Env+"=1)",
+		w.logger.Warn("keploy's agent could not capture every call, or could not be checked, while this test set was recorded: the recording is kept, and the auto-replay that follows judges each of its test cases",
 			zap.String("testSetID", testSetID),
 			zap.Strings("testCases", l.FailingTestCases()),
 			zap.String("reason", l.LogText()),
@@ -569,7 +532,7 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 }
 
 // RecordedLosses is what keploy record's capture watch found while one test
-// set was recorded, under the proven switch, for a pass that judges each
+// set was recorded, for a pass that judges each
 // recorded test case itself (JudgeLossesLater): enterprise's auto-replay,
 // which keeps only the test cases that replay. A loss in record is then
 // evidence, not a verdict: a test case whose recording lost a call does not
@@ -717,7 +680,7 @@ var lossJudge atomic.Pointer[func(RecordedLosses)]
 func LossesJudgedLater() bool { return lossJudge.Load() != nil }
 
 // JudgeLossesLater says that a later pass judges each test case keploy record
-// records (enterprise's auto-replay, under the proven switch): from here on
+// records (enterprise's auto-replay, ): from here on
 // the capture watch fails no recording, and hands what it found in each test
 // set, as it ends, to judge (RecordedLosses), which decides. Such a pass that
 // judges none of a set's test cases (it did not run, or replayed none) is to

@@ -16,7 +16,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -127,7 +126,6 @@ func TestTCPInodeFindsASocketInEveryHeldState(t *testing.T) {
 // A begin's caller, read while it is served (in a run of more than one test
 // worker), is the process that sent it: this test binary run again.
 func TestABeginsCallerIsReadFromItsConnection(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &wireSvc{readBegin: true, beginResp: models.ScopeBeginResp{V: 1, Status: "ok"}}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	srv := httptest.NewServer(http.HandlerFunc(a.HandleScopeBegin))
@@ -202,7 +200,6 @@ func TestASocketHolderPastAProcessIDIsNoCaller(t *testing.T) {
 				t.Fatalf("owner %d, %v; want no owner, the holder %s named", got, err, tc.holder)
 			}
 
-			t.Setenv(provenswitch.Env, "1")
 			svc := &refusingSvc{}
 			a := &Agent{logger: zap.NewNop(), svc: svc}
 			req := httptest.NewRequest(http.MethodPost, "/agent/instance", strings.NewReader(`{"key":"o","workers":2}`))

@@ -82,47 +82,6 @@ func newCarryOverAttribution(testCases []*models.TestCase) *carryOverAttribution
 	}
 }
 
-// consumedNothing names the tests whose consumption mapConsumed was given and
-// that consumed nothing, or only the startup section's mocks: no mock of
-// their own, and no flagged mock another test owns. Only these may get an
-// entry with no mock (addConsumedNothingEntries). A test whose drain caught
-// only startup traffic (a boot consumer still fetching, a flagged mock
-// released before the first test) is one: the section, in the same file,
-// lists those mocks, and a replay that loads by name serves them to every
-// test. A test that consumed an unflagged mock its window filter dropped (one
-// recorded in another test's window, or in none) keeps what record gave it,
-// as before; so does one that caught another test's flagged mock
-// (caughtOnlyOthers).
-func (a *carryOverAttribution) consumedNothing() map[string]struct{} {
-	out := make(map[string]struct{}, len(a.mapped))
-	for id := range a.mapped {
-		_, some := a.consumedSome[id]
-		_, others := a.caughtOthers[id]
-		if !some && !others {
-			out[id] = struct{}{}
-		}
-	}
-	return out
-}
-
-// caughtOnlyOthers names the mapped tests whose every consumed mock was the
-// startup section's or a flagged mock another test owns, at least one of them
-// the latter: a carry-over (a pushed message, a send the app published early
-// or late) the test's drain caught, which the release rule gives to the test
-// whose window recorded it. Its owner's entry lists it, as it always has. The
-// run did not establish what the catching test itself needs, so it gets no
-// entry: a file that exists keeps its recorded one, and a new file is created
-// without one, as before (RunTestSet does not hold the file for it).
-func (a *carryOverAttribution) caughtOnlyOthers() map[string]struct{} {
-	out := make(map[string]struct{}, len(a.caughtOthers))
-	for id := range a.caughtOthers {
-		if _, some := a.consumedSome[id]; !some {
-			out[id] = struct{}{}
-		}
-	}
-	return out
-}
-
 // bootBand is the per-test mocks of consumed, caught by the drain of the
 // running test, that the app's startup asked for and that the startup section
 // must list whatever their lifetime, as it lists the reusable ones: a boot
@@ -200,16 +159,6 @@ func (a *carryOverAttribution) withoutStartupTraffic(consumed []models.MockState
 		}
 	}
 	return out
-}
-
-// sortByRecordedTime orders entries by recorded request time, stably (an
-// entry without one first, as recorded).
-func sortByRecordedTime(entries []models.MockEntry) {
-	at := func(e models.MockEntry) time.Time {
-		t, _ := models.ParseMockTimestamp(e.ReqTimestampMock)
-		return t
-	}
-	sort.SliceStable(entries, func(i, j int) bool { return at(entries[i]).Before(at(entries[j])) })
 }
 
 // bootAsked reports whether st is a per-test mock the app's startup asked
@@ -526,40 +475,6 @@ func (a *carryOverAttribution) mapDrained(mapping *models.Mapping, passing map[s
 	for _, idx := range owners {
 		upsertActualTestMockMapping(mapping, a.sched.Window(idx).TestCase, byOwner[idx], time.Time{}, time.Time{})
 	}
-}
-
-// unattributedCarryOverOwners names the tests whose recording holds a
-// carry-over mock (mockDisplayInfo.carryOver) that the run attributed to no one:
-// mapping, as this run builds it, lists it in no test's entry and not in the
-// startup section. A read that took it does not count unless it placed it: a
-// publish consumed while its own window was the agent's current one comes
-// unflagged, and a later test's window filter, or the read at the set's end,
-// places it nowhere. Each is named under the test the release rule gives its
-// place to (its window, or the gap after it); one placed before every window
-// is the startup section's, set-level, and names no test.
-func (a *carryOverAttribution) unattributedCarryOverOwners(lookup map[string]mockDisplayInfo, mapping *models.Mapping) map[string]struct{} {
-	out := map[string]struct{}{}
-	if a == nil || a.sched.Len() == 0 || mapping == nil {
-		return out
-	}
-	listed := map[string]bool{}
-	for _, tc := range mapping.TestCases {
-		for _, m := range tc.Mocks {
-			listed[m.Name] = true
-		}
-	}
-	for _, m := range mapping.Startup {
-		listed[m.Name] = true
-	}
-	for name, info := range lookup {
-		if !info.carryOver || info.place.IsZero() || listed[name] {
-			continue
-		}
-		if idx := a.sched.ReleaseIndex(info.place); idx >= 0 {
-			out[a.sched.Window(idx).TestCase] = struct{}{}
-		}
-	}
-	return out
 }
 
 // inFlightAnsweredLate is the unflagged per-test mocks of consumed that were in

@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -18,7 +17,6 @@ import (
 // the new one, so a re-record draws new numbers. A write for a test that did
 // not run in it (no begin), and a write of the test's mocks alone, keep it.
 func TestUpsertCasesKeepsEachTestsSeed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Date(2026, 11, 2, 9, 0, 0, 0, time.UTC)
 	const s1, s2 = "1111111111111111", "2222222222222222"
 	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {

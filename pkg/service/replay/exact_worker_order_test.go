@@ -35,7 +35,6 @@ func TestTheStagingHandsTheAgentTheRunsOrderOfEveryTestCase(t *testing.T) {
 			[]models.MockEntry{{Name: "mock-boot", Kind: string(models.HTTP)}}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, true)
 			fastWorkerWait(t)
 			h := newPartialRunHarness(t, 4, 0)
 			pinWindows(h)
@@ -199,7 +198,6 @@ func TestTheEndOfEachPassTellsTheAgentWhatTheRunPassed(t *testing.T) {
 			want: []string{"test-1", "test-2", "test-3"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, true)
 			fastWorkerWait(t)
 			h := newPartialRunHarness(t, 4, 0)
 			pinWindows(h)

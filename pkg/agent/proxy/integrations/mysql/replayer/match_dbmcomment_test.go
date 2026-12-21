@@ -425,13 +425,24 @@ func TestMatchCommand_AnsiQuotedIdentifierIsNeverCrossServed(t *testing.T) {
 		})
 	}
 
-	// The tier must still do its job: same table, drifted single-quoted literal.
-	db := &fakeMockDb{session: []*models.Mock{
-		readbackMock("orders", `SELECT id FROM "orders" WHERE ref = 'aaa'`, "ROWS=orders", base),
-	}}
+	// Same table with a noised single-quoted literal resolves (vitess does not
+	// parse ANSI_QUOTES identifiers, so noise sits on body.query, while
+	// maskSQLLiterals still prevents cross-serving a different table).
+	ordersMock := readbackMock("orders", `SELECT id FROM "orders" WHERE ref = 'aaa'`, "ROWS=orders", base)
+	ordersMock.Spec.ReqBodyNoise = map[string][]string{"body.query": {}}
+	db := &fakeMockDb{session: []*models.Mock{ordersMock}}
 	resp, ok, _, err := matchCommand(context.Background(), logger,
-		comQueryReq(`SELECT id FROM "orders" WHERE ref = 'bbb'`), db, newDecodeCtx(), nil, nil)
+		comQueryReq(`SELECT id FROM "orders" WHERE ref = 'bbb'`), db, newDecodeCtx(), StrictEngineForTest(), nil)
 	if err != nil || !ok || resp == nil {
-		t.Fatalf("a drifted single-quoted literal on the SAME table must still resolve, got ok=%v err=%v", ok, err)
+		t.Fatalf("a noised single-quoted literal on the SAME table must resolve, got ok=%v err=%v", ok, err)
+	}
+	// Even with body.query noised, a different ANSI-quoted table still refuses to cross-serve.
+	ordersMock2 := readbackMock("orders", `SELECT id FROM "orders" WHERE ref = 'aaa'`, "ROWS=orders", base)
+	ordersMock2.Spec.ReqBodyNoise = map[string][]string{"body.query": {}}
+	db2 := &fakeMockDb{session: []*models.Mock{ordersMock2}}
+	resp2, ok2, _, err2 := matchCommand(context.Background(), logger,
+		comQueryReq(`SELECT id FROM "customers" WHERE ref = 'aaa'`), db2, newDecodeCtx(), StrictEngineForTest(), nil)
+	if err2 != nil || (ok2 && resp2 != nil) {
+		t.Fatalf("different ANSI-quoted table must never cross-serve even with body.query noise, got ok=%v err=%v", ok2, err2)
 	}
 }

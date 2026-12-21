@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 )
@@ -189,14 +188,7 @@ func TestStreamJSONIsAStreamByItsContentTypeUnderTheProvenSwitch(t *testing.T) {
 	defer srv.Close()
 	recorded := models.HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": "application/stream+json"}, Body: lines}
 
-	t.Setenv(provenswitch.Env, "")
 	tc := &models.TestCase{Name: "flux", Kind: models.HTTP, HTTPReq: models.HTTPReq{Method: "GET", URL: srv.URL}, HTTPResp: storedAs(t, recorded)}
-	if IsHTTPStreamingTestCase(tc) {
-		t.Errorf("without the proven switch an application/stream+json test case is taken for a stream; want it read whole, as before")
-	}
-
-	t.Setenv(provenswitch.Env, "1")
-	tc.HTTPResp = storedAs(t, recorded)
 	if len(tc.HTTPResp.StreamBody) != 0 || tc.HTTPResp.Body != lines {
 		t.Fatalf("under the proven switch the recording kept application/stream+json as %d frames (body %q); want it whole", len(tc.HTTPResp.StreamBody), tc.HTTPResp.Body)
 	}
@@ -233,7 +225,6 @@ func TestStreamJSONIsAStreamByItsContentTypeUnderTheProvenSwitch(t *testing.T) {
 // recording splits a stream, not as a recording of no frame, past which
 // every frame of the answer would be.
 func TestAStreamRecordedWithoutFramesIsComparedByItsBodyUnderTheProvenSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct {
 		contentType, recorded, same, other string
 		mode                               HTTPStreamMode

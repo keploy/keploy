@@ -495,17 +495,20 @@ func extractReadThrough(in []*models.Mock, out *[]readThroughStaged, memo *readT
 }
 
 // MatchReadThrough serves a deduplicated read-only session read-through mock
-// strictly by exact canonical request key match (models.ReadThroughRequestKey).
+// strictly by exact canonical request key match
+// (models.ReadThroughRequestKey).
 //
 // Invariants:
-//   - Writes / non-read-only calls NEVER match (ReadThroughRequestKey returns false).
-//   - Strictly exact match: different sort, projection, filter, path, or query
-//     produces a different canonical key and returns (nil, false).
+//   - Writes / non-read-only calls NEVER match (ReadThroughRequestKey returns
+//     false).
+//   - Strictly exact match: different sort, projection, filter, path, or
+//     query
+//
+// Produces a different canonical key and returns (nil, false).
 //   - Reusable: never deletes/evicts the matched entry so subsequent tests or
-//     workers on a cold replay pod can also warm their caches from it.
+//
+// Workers on a cold replay pod can also warm their caches from it.
 //   - Records usage with Usage=models.Updated and ReadThrough=true so
-//     RemoveUnusedMocks keeps it while mappings.yaml and per-test dependency
-//     assertions never claim ownership of it.
 func (m *MockManager) MatchReadThrough(live *models.Mock) (*models.Mock, bool) {
 	if m == nil || live == nil {
 		return nil, false

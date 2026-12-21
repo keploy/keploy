@@ -4,12 +4,10 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/internal/testnet"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // a later ON-DISK store's seed replaces the earlier one (not only a store with no on-disk store).
 func TestALaterOnDiskStoreReplacesTheSeed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	recorded.forget()
 	t.Cleanup(recorded.forget)
 	p1, k1 := testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp")

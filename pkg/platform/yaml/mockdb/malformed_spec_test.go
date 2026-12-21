@@ -126,78 +126,73 @@ func malformedSpecCases(at time.Time) []struct {
 // storage format (YAML in-place, YAML node, JSON, and gob), in both proven modes.
 func TestMalformedMockSpecRefusedWithoutPanic(t *testing.T) {
 	at := time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC)
-	for _, proven := range []string{"0", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
+	for _, tc := range malformedSpecCases(at) {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := encodeMockInPlace(tc.mock); !errors.Is(err, models.ErrMockMalformed) {
+				t.Fatalf("encodeMockInPlace(%s) err = %v, want ErrMockMalformed", tc.name, err)
+			}
+			if _, err := EncodeMock(tc.mock, zap.NewNop()); !errors.Is(err, models.ErrMockMalformed) {
+				t.Fatalf("EncodeMock(%s) err = %v, want ErrMockMalformed", tc.name, err)
+			}
+			if _, _, err := EncodeMockJSON(tc.mock, zap.NewNop()); !errors.Is(err, models.ErrMockMalformed) {
+				t.Fatalf("EncodeMockJSON(%s) err = %v, want ErrMockMalformed", tc.name, err)
+			}
+		})
+	}
+
+	for _, mode := range []struct {
+		name   string
+		format yaml.Format
+		env    string
+	}{
+		{name: "yaml", format: yaml.FormatYAML, env: "yaml"},
+		{name: "json", format: yaml.FormatJSON, env: "json"},
+		{name: "gob", format: yaml.FormatYAML, env: "gob"},
+	} {
+		t.Run("InsertMock_"+mode.name, func(t *testing.T) {
+			t.Setenv("KEPLOY_MOCK_FORMAT", mode.env)
+			dir := t.TempDir()
+			core, logs := observer.New(zapcore.WarnLevel)
+			ys := NewWithFormat(zap.New(core), dir, "mocks", mode.format)
+			t.Cleanup(func() { _ = ys.Close() })
+
+			// Insert valid mock before malformed batch.
+			if err := ys.InsertMock(context.Background(), validHTTPMock("before", at), "test-set-0"); err != nil {
+				t.Fatalf("insert valid mock before: %v", err)
+			}
 			for _, tc := range malformedSpecCases(at) {
-				t.Run(tc.name, func(t *testing.T) {
-					if _, _, err := encodeMockInPlace(tc.mock); !errors.Is(err, models.ErrMockMalformed) {
-						t.Fatalf("encodeMockInPlace(%s) err = %v, want ErrMockMalformed", tc.name, err)
-					}
-					if _, err := EncodeMock(tc.mock, zap.NewNop()); !errors.Is(err, models.ErrMockMalformed) {
-						t.Fatalf("EncodeMock(%s) err = %v, want ErrMockMalformed", tc.name, err)
-					}
-					if _, _, err := EncodeMockJSON(tc.mock, zap.NewNop()); !errors.Is(err, models.ErrMockMalformed) {
-						t.Fatalf("EncodeMockJSON(%s) err = %v, want ErrMockMalformed", tc.name, err)
-					}
-				})
+				var m *models.Mock
+				if tc.mock != nil {
+					cp := *tc.mock
+					m = &cp
+				}
+				err := ys.InsertMock(context.Background(), m, "test-set-0")
+				if !errors.Is(err, models.ErrMockEncode) || !errors.Is(err, models.ErrMockMalformed) {
+					t.Fatalf("InsertMock(%s, %s) = %v, want ErrMockEncode + ErrMockMalformed", mode.name, tc.name, err)
+				}
+			}
+			// Insert valid mock after malformed batch to prove the store stays healthy.
+			if err := ys.InsertMock(context.Background(), validHTTPMock("after", at.Add(time.Second)), "test-set-0"); err != nil {
+				t.Fatalf("insert valid mock after: %v", err)
+			}
+			if err := ys.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
 			}
 
-			for _, mode := range []struct {
-				name   string
-				format yaml.Format
-				env    string
-			}{
-				{name: "yaml", format: yaml.FormatYAML, env: "yaml"},
-				{name: "json", format: yaml.FormatJSON, env: "json"},
-				{name: "gob", format: yaml.FormatYAML, env: "gob"},
-			} {
-				t.Run("InsertMock_"+mode.name, func(t *testing.T) {
-					t.Setenv("KEPLOY_MOCK_FORMAT", mode.env)
-					dir := t.TempDir()
-					core, logs := observer.New(zapcore.WarnLevel)
-					ys := NewWithFormat(zap.New(core), dir, "mocks", mode.format)
-					t.Cleanup(func() { _ = ys.Close() })
-
-					// Insert valid mock before malformed batch.
-					if err := ys.InsertMock(context.Background(), validHTTPMock("before", at), "test-set-0"); err != nil {
-						t.Fatalf("insert valid mock before: %v", err)
-					}
-					for _, tc := range malformedSpecCases(at) {
-						var m *models.Mock
-						if tc.mock != nil {
-							cp := *tc.mock
-							m = &cp
-						}
-						err := ys.InsertMock(context.Background(), m, "test-set-0")
-						if !errors.Is(err, models.ErrMockEncode) || !errors.Is(err, models.ErrMockMalformed) {
-							t.Fatalf("InsertMock(%s, %s) = %v, want ErrMockEncode + ErrMockMalformed", mode.name, tc.name, err)
-						}
-					}
-					// Insert valid mock after malformed batch to prove the store stays healthy.
-					if err := ys.InsertMock(context.Background(), validHTTPMock("after", at.Add(time.Second)), "test-set-0"); err != nil {
-						t.Fatalf("insert valid mock after: %v", err)
-					}
-					if err := ys.Close(); err != nil {
-						t.Fatalf("Close: %v", err)
-					}
-
-					got, err := ys.GetUnFilteredMocks(context.Background(), "test-set-0", time.Time{}, time.Time{}, nil, nil)
-					if err != nil {
-						t.Fatalf("GetUnFilteredMocks: %v", err)
-					}
-					if len(got) != 2 {
-						t.Fatalf("read back %d mocks, want only the 2 valid mocks", len(got))
-					}
-					if logs.Len() < len(malformedSpecCases(at)) {
-						t.Fatalf("expected >= %d malformed-mock warnings, got %d", len(malformedSpecCases(at)), logs.Len())
-					}
-					for _, entry := range logs.All() {
-						if gotCode := entry.ContextMap()["warningCode"]; gotCode != models.CaptureWarningMalformedMock {
-							t.Fatalf("warning log missing warningCode=%q: %+v", models.CaptureWarningMalformedMock, entry.ContextMap())
-						}
-					}
-				})
+			got, err := ys.GetUnFilteredMocks(context.Background(), "test-set-0", time.Time{}, time.Time{}, nil, nil)
+			if err != nil {
+				t.Fatalf("GetUnFilteredMocks: %v", err)
+			}
+			if len(got) != 2 {
+				t.Fatalf("read back %d mocks, want only the 2 valid mocks", len(got))
+			}
+			if logs.Len() < len(malformedSpecCases(at)) {
+				t.Fatalf("expected >= %d malformed-mock warnings, got %d", len(malformedSpecCases(at)), logs.Len())
+			}
+			for _, entry := range logs.All() {
+				if gotCode := entry.ContextMap()["warningCode"]; gotCode != models.CaptureWarningMalformedMock {
+					t.Fatalf("warning log missing warningCode=%q: %+v", models.CaptureWarningMalformedMock, entry.ContextMap())
+				}
 			}
 		})
 	}

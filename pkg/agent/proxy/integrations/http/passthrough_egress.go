@@ -13,20 +13,18 @@ import (
 	"go.uber.org/zap"
 )
 
-// passThroughEgressDecision reports whether an outgoing HTTP request should be
-// passed through and, if so, the winning rule (mode "skip" or "recordOne").
-// It delegates the whole decision to models.ResolvePassThroughEgress — the
-// single off-aware, two-tier (user-beats-builtin) entry point shared with
-// replay's per-test assertion exclusion — so this parser never re-derives
-// "does matched mean passthrough". A false result means either no rule matched
-// or the winning rule is mode:"off" (record normally). host is the destination
+// PassThroughEgressDecision reports whether an outgoing HTTP request should be
+// passed through and, if so, the winning rule (mode "skip" or "recordOne"). It
+// delegates the whole decision to models.ResolvePassThroughEgress — the single
+// off-aware, two-tier (user-beats-builtin) entry point shared with replay's
+// per-test assertion exclusion — so this parser never re-derives "does matched
+// mean passthrough". A false result means either no rule matched or the
+// winning rule is mode:"off" (record normally). host is the destination
 // authority (request Host header preferred, URL host next); port from dstCfg;
 // method gates the built-ins (they are POST-only).
 //
-// Under the proven switch every fingerprinted built-in path row needs its
-// protocol's fingerprint (models.ResolveProven, design v14 §4, U19). With the
-// switch off, rows marked alwaysRequire (such as elastic-apm-v2-events) still
-// require their fingerprint via models.ResolvePassThroughWithHeader.
+// Every fingerprinted built-in path row needs its protocol's fingerprint
+// (models.ResolveProven, design v14 §4, U19).
 func passThroughEgressDecision(opts models.OutgoingOptions, host string, port uint32, method string, u *url.URL, header http.Header) (models.PassThroughRule, bool) {
 	if u == nil {
 		return models.PassThroughRule{}, false

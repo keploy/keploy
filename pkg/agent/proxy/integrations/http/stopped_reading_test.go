@@ -96,9 +96,8 @@ func TestDecodeHTTPServesAnAnswerTheAppStoppedReadingWithoutItsEnd(t *testing.T)
 			request, minor = "POST /v1/charges HTTP/1.0\r\nHost: api.example\r\nContent-Length: 0\r\n\r\n", 0
 		}
 		for _, way := range servedWays {
-			proven, pooled := way.proven, way.pooled
+			pooled := way.pooled
 			t.Run(row.name+way.suffix(), func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
 				var mocks []*models.Mock
 				for _, name := range []string{"charge-1", "charge-2"} {
 					m := recorded(name, "/v1/charges", nil, "")
@@ -239,21 +238,20 @@ func TestDecodeHTTPServesAnAnswerTheAppStoppedReadingWithoutItsEnd(t *testing.T)
 	}
 }
 
-// servedWays are the ways a row serves its mocks: with the proven switch off
-// and on, each built for the serve, and pooled, served through the answer
-// table that keeps a pooled mock's answer (keptAnswers).
-var servedWays = []servedWay{{"", false}, {"1", false}, {"", true}, {"1", true}}
+// servedWays are the ways a row serves its mocks: built for the serve, or
+// pooled through the answer table that keeps a pooled mock's answer
+// (keptAnswers).
+var servedWays = []servedWay{{false}, {true}}
 
 type servedWay struct {
-	proven string
 	pooled bool
 }
 
 func (w servedWay) suffix() string {
 	if w.pooled {
-		return "/pooled/KEPLOY_PROVEN=" + w.proven
+		return "/pooled"
 	}
-	return "/KEPLOY_PROVEN=" + w.proven
+	return "/direct"
 }
 
 // readsOnConn is the proxy's side of a connection that says when its reader
@@ -369,9 +367,8 @@ func TestDecodeHTTPServesAnAnswerTheAppStoppedReadingWithNoBodyWhole(t *testing.
 		{"a 204", "POST", 204, map[string]string{"X-Request-Id": "r1"}, 0},
 	} {
 		for _, way := range servedWays {
-			proven, pooled := way.proven, way.pooled
+			pooled := way.pooled
 			t.Run(row.name+way.suffix(), func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
 				request := row.method + " /v1/charges HTTP/1.1\r\nHost: api.example\r\nContent-Length: 0\r\n\r\n"
 				if row.method == "HEAD" {
 					request = "HEAD /v1/charges HTTP/1.1\r\nHost: api.example\r\n\r\n"
@@ -471,62 +468,59 @@ func TestTheAsyncLaneServesAnAnswerTheAppStoppedReadingOpen(t *testing.T) {
 			},
 		},
 	} {
-		for _, proven := range []string{"", "1"} {
-			t.Run(row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
-				app, proxy := tcpPair(t)
-				boundAppReads(t, app)
-				h := &HTTP{Logger: zap.NewNop()}
-				if row.setup != nil {
-					row.setup(h)
-				}
-				done := runServe(t, proxy, func(ctx context.Context) error {
-					return h.decodeHTTP(ctx, []byte(row.call), proxy, row.dst, &mockMemDb{mocks: row.mocks}, row.opts)
-				})
-				br := bufio.NewReader(app)
-				resp, err := http.ReadResponse(br, nil)
-				if err != nil {
-					t.Fatalf("the call was answered with no response that parses: %v", err)
-				}
-				if resp.StatusCode != 200 || resp.ContentLength != -1 || len(resp.TransferEncoding) != 1 || resp.TransferEncoding[0] != "chunked" {
-					t.Fatalf("answered %d with a length of %d and Transfer-Encoding %v, want the recorded 200, chunked, with no length",
-						resp.StatusCode, resp.ContentLength, resp.TransferEncoding)
-				}
-				got := make([]byte, len(body))
-				if _, err := io.ReadFull(resp.Body, got); err != nil || string(got) != body {
-					t.Fatalf("read %q (%v), want the body the app read at record, %q", got, err, body)
-				}
-				// The app waits for the rest until its own timeout: no byte
-				// and no end comes, and the connection stays open.
-				if err := app.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
-					t.Fatal(err)
-				}
-				if n, err := resp.Body.Read(make([]byte, 1)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
-					t.Fatalf("waiting on the rest read %d byte(s) (%v), want the app's own timeout", n, err)
-				}
-				select {
-				case err := <-done:
-					t.Fatalf("decodeHTTP returned %v while the app still held the connection, want it open", err)
-				default:
-				}
-				if err := app.(*net.TCPConn).CloseWrite(); err != nil {
-					t.Fatal(err)
-				}
-				select {
-				case err := <-done:
-					if err != nil {
-						t.Fatalf("decodeHTTP returned %v once the app closed, want nil", err)
-					}
-				case <-time.After(time.Minute): // the bound only turns a hang into a failure
-					t.Fatal("decodeHTTP did not return once the app closed the connection")
-				}
-				_ = proxy.Close()
-				boundAppReads(t, app)
-				if tail, _ := io.ReadAll(br); len(tail) != 0 {
-					t.Fatalf("served %q after the answer the app stopped reading, want nothing (no end of it)", tail)
-				}
+		t.Run(row.name, func(t *testing.T) {
+			app, proxy := tcpPair(t)
+			boundAppReads(t, app)
+			h := &HTTP{Logger: zap.NewNop()}
+			if row.setup != nil {
+				row.setup(h)
+			}
+			done := runServe(t, proxy, func(ctx context.Context) error {
+				return h.decodeHTTP(ctx, []byte(row.call), proxy, row.dst, &mockMemDb{mocks: row.mocks}, row.opts)
 			})
-		}
+			br := bufio.NewReader(app)
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("the call was answered with no response that parses: %v", err)
+			}
+			if resp.StatusCode != 200 || resp.ContentLength != -1 || len(resp.TransferEncoding) != 1 || resp.TransferEncoding[0] != "chunked" {
+				t.Fatalf("answered %d with a length of %d and Transfer-Encoding %v, want the recorded 200, chunked, with no length",
+					resp.StatusCode, resp.ContentLength, resp.TransferEncoding)
+			}
+			got := make([]byte, len(body))
+			if _, err := io.ReadFull(resp.Body, got); err != nil || string(got) != body {
+				t.Fatalf("read %q (%v), want the body the app read at record, %q", got, err, body)
+			}
+			// The app waits for the rest until its own timeout: no byte
+			// and no end comes, and the connection stays open.
+			if err := app.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := resp.Body.Read(make([]byte, 1)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("waiting on the rest read %d byte(s) (%v), want the app's own timeout", n, err)
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("decodeHTTP returned %v while the app still held the connection, want it open", err)
+			default:
+			}
+			if err := app.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("decodeHTTP returned %v once the app closed, want nil", err)
+				}
+			case <-time.After(time.Minute): // the bound only turns a hang into a failure
+				t.Fatal("decodeHTTP did not return once the app closed the connection")
+			}
+			_ = proxy.Close()
+			boundAppReads(t, app)
+			if tail, _ := io.ReadAll(br); len(tail) != 0 {
+				t.Fatalf("served %q after the answer the app stopped reading, want nothing (no end of it)", tail)
+			}
+		})
 	}
 }
 
@@ -806,89 +800,86 @@ func TestDecodeHTTPServesACompressedAnswerTheAppStoppedReadingWithNoStreamEnd(t 
 			{"whole", map[string]string{"Content-Type": "text/plain", "Content-Length": "18"}, false, sentAs{}, 0, false},
 		} {
 			for _, codec := range codecs {
-				for _, proven := range []string{"", "1"} {
-					t.Run(enc.name+"/"+row.name+"/"+codec.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-						t.Setenv("KEPLOY_PROVEN", proven)
-						header := map[string]string{"Content-Encoding": enc.name}
-						for k, v := range row.header {
-							header[k] = v
-						}
-						body := enc.body(!row.held)
-						atRecord := stoppedReadingIf(row.held, len(body), row.sent)
-						resp, fault, err := codec.back(models.HTTPResp{StatusCode: 200, Header: header, Body: body}, atRecord)
-						if err != nil {
-							t.Fatal(err)
-						}
-						if (fault != nil) != row.held || fault != nil && *fault != *atRecord || resp.Body != body {
-							t.Fatalf("the %s round trip gave back the fault %+v and a body of %d bytes, want %+v and %d", codec.name, fault, len(resp.Body), atRecord, len(body))
-						}
-						var mocks []*models.Mock
-						for _, name := range []string{"events-1", "events-2"} {
-							m := recorded(name, "/v1/events", nil, "")
-							m.Spec.HTTPReq.ProtoMajor, m.Spec.HTTPReq.ProtoMinor = 1, 1
-							r := resp
-							m.Spec.HTTPResp = &r
-							m.Spec.Fault = fault
-							mocks = append(mocks, m)
-						}
-						app, proxy := tcpPair(t)
-						boundAppReads(t, app)
-						h := &HTTP{Logger: zap.NewNop()}
-						done := runServe(t, proxy, func(ctx context.Context) error {
-							return h.decodeHTTP(ctx, []byte(request), proxy, nil,
-								&mockMemDb{mocks: mocks, updateUnFilteredReturn: true}, models.OutgoingOptions{})
-						})
-						served, err := http.ReadResponse(bufio.NewReader(app), nil)
-						if err != nil || served.StatusCode != 200 {
-							t.Fatalf("the call was answered %v (%v), want the recorded 200", served, err)
-						}
-						if row.held {
-							wantLength := int64(-1)
-							if row.length != 0 {
-								wantLength = row.length
-							}
-							if chunked := len(served.TransferEncoding) == 1 && served.TransferEncoding[0] == "chunked"; served.ContentLength != wantLength || chunked != row.chunked {
-								t.Fatalf("served with a length of %d, chunked %v; want %d, chunked %v", served.ContentLength, chunked, wantLength, row.chunked)
-							}
-						}
-						var wire bytes.Buffer
-						dec, err := enc.decode(io.TeeReader(served.Body, &wire))
-						if err != nil {
-							t.Fatalf("the app's %s decoder did not start: %v", enc.name, err)
-						}
-						got := make([]byte, len(text))
-						if _, err := io.ReadFull(dec, got); err != nil || string(got) != text {
-							t.Fatalf("decoded %q (%v), want %q", got, err, text)
-						}
-						if !row.held {
-							if rest, err := io.ReadAll(dec); err != nil || len(rest) != 0 {
-								t.Fatalf("after the text: %q (%v), want the stream's end", rest, err)
-							}
-							wantStreamEnd(t, enc.decode, wire.Bytes(), true)
-							return
-						}
-						// The app waits on the rest until its own timeout, as at record.
-						if err := app.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
-							t.Fatal(err)
-						}
-						if n, err := dec.Read(make([]byte, 1)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
-							t.Fatalf("waiting on the rest decoded %d byte(s) (%v), want the app's own timeout: the stream's end came, which the app never saw", n, err)
-						}
-						// The decoder took every byte served before it waited.
-						wantStreamEnd(t, enc.decode, wire.Bytes(), false)
-						if err := app.(*net.TCPConn).CloseWrite(); err != nil {
-							t.Fatal(err)
-						}
-						select {
-						case err := <-done:
-							if err != nil {
-								t.Fatalf("decodeHTTP returned %v once the app closed, want nil", err)
-							}
-						case <-time.After(time.Minute): // the bound only turns a hang into a failure
-							t.Fatal("decodeHTTP did not return once the app closed the connection")
-						}
+				t.Run(enc.name+"/"+row.name+"/"+codec.name, func(t *testing.T) {
+					header := map[string]string{"Content-Encoding": enc.name}
+					for k, v := range row.header {
+						header[k] = v
+					}
+					body := enc.body(!row.held)
+					atRecord := stoppedReadingIf(row.held, len(body), row.sent)
+					resp, fault, err := codec.back(models.HTTPResp{StatusCode: 200, Header: header, Body: body}, atRecord)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if (fault != nil) != row.held || fault != nil && *fault != *atRecord || resp.Body != body {
+						t.Fatalf("the %s round trip gave back the fault %+v and a body of %d bytes, want %+v and %d", codec.name, fault, len(resp.Body), atRecord, len(body))
+					}
+					var mocks []*models.Mock
+					for _, name := range []string{"events-1", "events-2"} {
+						m := recorded(name, "/v1/events", nil, "")
+						m.Spec.HTTPReq.ProtoMajor, m.Spec.HTTPReq.ProtoMinor = 1, 1
+						r := resp
+						m.Spec.HTTPResp = &r
+						m.Spec.Fault = fault
+						mocks = append(mocks, m)
+					}
+					app, proxy := tcpPair(t)
+					boundAppReads(t, app)
+					h := &HTTP{Logger: zap.NewNop()}
+					done := runServe(t, proxy, func(ctx context.Context) error {
+						return h.decodeHTTP(ctx, []byte(request), proxy, nil,
+							&mockMemDb{mocks: mocks, updateUnFilteredReturn: true}, models.OutgoingOptions{})
 					})
-				}
+					served, err := http.ReadResponse(bufio.NewReader(app), nil)
+					if err != nil || served.StatusCode != 200 {
+						t.Fatalf("the call was answered %v (%v), want the recorded 200", served, err)
+					}
+					if row.held {
+						wantLength := int64(-1)
+						if row.length != 0 {
+							wantLength = row.length
+						}
+						if chunked := len(served.TransferEncoding) == 1 && served.TransferEncoding[0] == "chunked"; served.ContentLength != wantLength || chunked != row.chunked {
+							t.Fatalf("served with a length of %d, chunked %v; want %d, chunked %v", served.ContentLength, chunked, wantLength, row.chunked)
+						}
+					}
+					var wire bytes.Buffer
+					dec, err := enc.decode(io.TeeReader(served.Body, &wire))
+					if err != nil {
+						t.Fatalf("the app's %s decoder did not start: %v", enc.name, err)
+					}
+					got := make([]byte, len(text))
+					if _, err := io.ReadFull(dec, got); err != nil || string(got) != text {
+						t.Fatalf("decoded %q (%v), want %q", got, err, text)
+					}
+					if !row.held {
+						if rest, err := io.ReadAll(dec); err != nil || len(rest) != 0 {
+							t.Fatalf("after the text: %q (%v), want the stream's end", rest, err)
+						}
+						wantStreamEnd(t, enc.decode, wire.Bytes(), true)
+						return
+					}
+					// The app waits on the rest until its own timeout, as at record.
+					if err := app.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+						t.Fatal(err)
+					}
+					if n, err := dec.Read(make([]byte, 1)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+						t.Fatalf("waiting on the rest decoded %d byte(s) (%v), want the app's own timeout: the stream's end came, which the app never saw", n, err)
+					}
+					// The decoder took every byte served before it waited.
+					wantStreamEnd(t, enc.decode, wire.Bytes(), false)
+					if err := app.(*net.TCPConn).CloseWrite(); err != nil {
+						t.Fatal(err)
+					}
+					select {
+					case err := <-done:
+						if err != nil {
+							t.Fatalf("decodeHTTP returned %v once the app closed, want nil", err)
+						}
+					case <-time.After(time.Minute): // the bound only turns a hang into a failure
+						t.Fatal("decodeHTTP did not return once the app closed the connection")
+					}
+				})
 			}
 		}
 	}
@@ -959,9 +950,9 @@ func TestAHeldAnswerGoesOutFramedAsSentAndNothingAfterIt(t *testing.T) {
 			"HTTP/2.0 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n12\r\n" + events + "\r\n"},
 	} {
 		for _, way := range servedWays {
-			proven, pooled := way.proven, way.pooled
+			pooled := way.pooled
 			t.Run(row.name+way.suffix(), func(t *testing.T) {
-				checkHeldWire(t, proven, pooled, row.major, row.minor, row.body, len(row.body), row.sent, row.want)
+				checkHeldWire(t, pooled, row.major, row.minor, row.body, len(row.body), row.sent, row.want)
 			})
 		}
 	}
@@ -985,9 +976,9 @@ func TestAHeldAnswerServesOnlyTheBytesItsFaultSends(t *testing.T) {
 			"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n" + read},
 	} {
 		for _, way := range servedWays {
-			proven, pooled := way.proven, way.pooled
+			pooled := way.pooled
 			t.Run(row.name+way.suffix(), func(t *testing.T) {
-				checkHeldWire(t, proven, pooled, 1, 1, events, len(read), row.sent, row.want)
+				checkHeldWire(t, pooled, 1, 1, events, len(read), row.sent, row.want)
 			})
 		}
 	}
@@ -1019,30 +1010,27 @@ func TestAFaultAfterTheHeadIsServedFromAResponseKeptApart(t *testing.T) {
 		{"a timeout after the head", map[string]string{"Content-Length": "1000"}, &models.Fault{Kind: models.FaultTimeout, AfterHead: true, BodyBytes: int64(len(read))},
 			"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" + read},
 	} {
-		for _, proven := range []string{"", "1"} {
-			t.Run(row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
-				m := recorded("events-1", "/v1/events", nil, "")
-				m.Spec.HTTPReq.ProtoMajor, m.Spec.HTTPReq.ProtoMinor = 1, 1
-				m.Spec.HTTPResp, m.Spec.Fault = nil, row.fault
-				m.SetResponseHydrator(func() (*models.HTTPResp, []models.MongoResponse, error) {
-					return &models.HTTPResp{StatusCode: 200, Header: row.header, Body: events}, nil, nil
-				})
-				m.MarkPooled()
-				h := &HTTP{Logger: zap.NewNop()}
-				c, ctx := newWireConn(t) // the app closes once the answer is out
-				over, err := h.EnactFault(ctx, c, m)
-				if err != nil || !over {
-					t.Fatalf("EnactFault = %v, %v; want the fault served, the call over", over, err)
-				}
-				if got := c.out.String(); got != row.want {
-					t.Fatalf("served %q, want %q", got, row.want)
-				}
-				if m.Spec.HTTPResp != nil || !m.HasSpilledResponse() {
-					t.Fatal("the serve loaded the response into the mock handed in, which other connections may be matching; want it loaded into a copy")
-				}
+		t.Run(row.name, func(t *testing.T) {
+			m := recorded("events-1", "/v1/events", nil, "")
+			m.Spec.HTTPReq.ProtoMajor, m.Spec.HTTPReq.ProtoMinor = 1, 1
+			m.Spec.HTTPResp, m.Spec.Fault = nil, row.fault
+			m.SetResponseHydrator(func() (*models.HTTPResp, []models.MongoResponse, error) {
+				return &models.HTTPResp{StatusCode: 200, Header: row.header, Body: events}, nil, nil
 			})
-		}
+			m.MarkPooled()
+			h := &HTTP{Logger: zap.NewNop()}
+			c, ctx := newWireConn(t) // the app closes once the answer is out
+			over, err := h.EnactFault(ctx, c, m)
+			if err != nil || !over {
+				t.Fatalf("EnactFault = %v, %v; want the fault served, the call over", over, err)
+			}
+			if got := c.out.String(); got != row.want {
+				t.Fatalf("served %q, want %q", got, row.want)
+			}
+			if m.Spec.HTTPResp != nil || !m.HasSpilledResponse() {
+				t.Fatal("the serve loaded the response into the mock handed in, which other connections may be matching; want it loaded into a copy")
+			}
+		})
 	}
 }
 
@@ -1052,9 +1040,8 @@ func TestAFaultAfterTheHeadIsServedFromAResponseKeptApart(t *testing.T) {
 // then. The app sends its request over HTTP/1.1 to a mock below HTTP/1.0 (one
 // written with no proto_major) or above HTTP/1.1. It reads exactly the bytes
 // the serve wrote before it held the connection (servedBytes).
-func checkHeldWire(t *testing.T, proven string, pooled bool, major, minor int, body string, bodyBytes int, sent sentAs, want string) {
+func checkHeldWire(t *testing.T, pooled bool, major, minor int, body string, bodyBytes int, sent sentAs, want string) {
 	t.Helper()
-	t.Setenv("KEPLOY_PROVEN", proven)
 	m := recorded("events-1", "/v1/events", nil, "")
 	m.Spec.HTTPReq.ProtoMajor, m.Spec.HTTPReq.ProtoMinor = major, minor
 	m.Spec.HTTPResp = &models.HTTPResp{StatusCode: 200, Body: body,
