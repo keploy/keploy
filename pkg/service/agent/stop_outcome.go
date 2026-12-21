@@ -113,13 +113,12 @@ func (a *Agent) readStopOutcome(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read what each test of this replay did: %w", err)
 	}
-	// the agent then finishes its end of the run
-	// (its hooks' AfterTestRun), as the CLI has it do where it can still
-	// reach the agent (the mock service's settleRun), before the reads the
-	// verdict rests on: an enterprise agent writes the row of each process
-	// of the run it saw off the run's clock, the last test's among them.
-	// The account says whether it did (MockOutcome.Settled): a CLI under
-	// the switch does not judge a run without that word.
+	// The agent then finishes its end of the run (its hooks' AfterTestRun), as
+	// the CLI has it do where it can still reach the agent (the mock service's
+	// settleRun), before the reads the verdict rests on: an enterprise agent
+	// writes the row of each process of the run it saw off the run's clock, the
+	// last test's among them. The account says whether it did
+	// (MockOutcome.Settled): a CLI does not judge a run without that word.
 	settled, settleErr := false, ""
 	{
 		if err := ActiveHooks.AfterTestRun(ctx, "", nil, models.TestCoverage{}); err != nil {

@@ -176,28 +176,24 @@ func (m *mockService) setName() string {
 	return name
 }
 
-// agentEpilogueTimeout bounds, in older recordings, every agent read
-// made AFTER the wrapped runner has exited: the consumed/missed outcome, the
-// PID-map count and the captured-on-miss drain (epilogueRead), and a
-// record's per-test scope windows (agentWindows). A replay's windows are
-// never bounded: whatever the switch, they carry the begins keploy refused,
-// which fail the run (readWindows). Under the switch those reads are what
-// keploy's verdict rests on, and none has a deadline (design rule 15): the
-// agent's answer, the connection's close or the run's context ends each, and
-// the user ends the epilogueRead ones at a second interrupt.
+// A replay's windows are never bounded: whatever they carry the begins keploy
+// refused, which fail the run (readWindows). Those reads are what keploy's
+// verdict rests on, and none has a deadline (design rule 15): the agent's
+// answer, the connection's close or the run's context ends each, and the user
+// ends the epilogueRead ones at a second interrupt.
 //
 // Natively the agent is keploy's own sibling and is alive right through
 // teardown, so those reads always answer. Under compose the runner exiting is
 // what stops the whole project — the agent service included — so every one of
 // them is fired at an agent that is dying in that instant. (The replay's
 // outcome is the exception: the agent leaves it as it stops, and it is read
-// back from the stopped container instead -- ComposeOutcomeReader.) The agent client
-// refuseProvenDocker refuses a docker command (docker compose, docker run,
-// docker start) before anything starts. Inside a
-// container keploy cannot tell which process runs the tests (a test
-// process's claim is refused), and under compose the agent stops with the
-// project, before a record can read what each test did: a run that could
-// only end unjudged is refused up front instead.
+// back from the stopped container instead -- ComposeOutcomeReader.) The agent
+// client refuseProvenDocker refuses a docker command (docker compose, docker
+// run, docker start) before anything starts. Inside a container keploy cannot
+// tell which process runs the tests (a test process's claim is refused), and
+// under compose the agent stops with the project, before a record can read
+// what each test did: a run that could only end unjudged is refused up front
+// instead.
 func (m *mockService) refuseProvenDocker(verb string) error {
 	if !utils.IsDockerCmd(utils.CmdType(m.config.CommandType)) {
 		return nil

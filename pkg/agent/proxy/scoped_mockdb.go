@@ -599,19 +599,18 @@ func (s *scopedMockDb) RecordExcusedAbsentHeaderNames(mk *models.Mock, excusals 
 	integrations.RecordExcusedAbsentHeaderNames(s.MockMemDb, mk, excusals)
 }
 
-// passThrough reports whether this view passes every read and consume
-// straight to the store it wraps: while the store serves each test exactly
-// its own mocks (exact serving, exact serving), it alone decides what
-// every read shows and whether a consume may answer. A view made before
-// exact serving began, which serves its connection for the connection's
-// life, then narrows nothing by its worker's or start's scope, holds no
-// consumed recording of its own, keys no cursor or kept recording by its
-// scope, and hands each consume's answer, a refusal included, to the
-// parser, as the bare manager scopedFor hands a connection opened under
-// exact serving does. That holds while an agent serves one test process and
-// one open test at a time, as it does under the switch (scope_proven); once
-// workers run tests in parallel under it, the scoped cursors and kept
-// recordings this bypasses are needed again.
+// PassThrough reports whether this view passes every read and consume straight
+// to the store it wraps: while the store serves each test exactly its own
+// mocks (exact serving, exact serving), it alone decides what every read shows
+// and whether a consume may answer. A view made before exact serving began,
+// which serves its connection for the connection's life, then narrows nothing
+// by its worker's or start's scope, holds no consumed recording of its own,
+// keys no cursor or kept recording by its scope, and hands each consume's
+// answer, a refusal included, to the parser, as the bare manager scopedFor
+// hands a connection opened under exact serving does. That holds while an
+// agent serves one test process and one open test at a time, as it does
+// (scope_proven); once workers run tests in parallel under it, the scoped
+// cursors and kept recordings this bypasses are needed again.
 func (s *scopedMockDb) passThrough() bool { return s.ExactServing() }
 
 // ConsumedTestMocks forwards the store's answered test mocks

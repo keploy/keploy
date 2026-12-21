@@ -268,11 +268,6 @@ func ProvenFlakyValueOnlyHeaderNoise() map[string][]string {
 	return nm
 }
 
-// ProvenOnlyFlakyHeaders are the headers the static list holds under the
-// exact serving only: the HTTP/1 strict matcher's
-// (ProvenFlakyPresenceExcusedHeaderNoise), the legacy external contract
-// (ProvenFlakyHeaderNoise), and the learn step's, one list, so that without
-// the switch the list is as it was.
 var ProvenOnlyFlakyHeaders = []string{
 	// aws-sdk-java v1's retry header (<retries>/<last backoff ms>/<capacity>):
 	// its capacity falls after any retryable error in the client's life, so

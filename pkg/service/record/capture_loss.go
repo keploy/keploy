@@ -22,20 +22,18 @@ type CaptureLossReader interface {
 	GetCaptureLosses(ctx context.Context) (models.CaptureLosses, error)
 }
 
-// captureWatch is, keploy record's account of what
-// the agent could not capture (design v14 §3.2, rule 12): processes the
-// kernel refused a place in the agent's PID maps, client-side TLS handshakes
-// with keploy's proxy that failed other than by the client hanging up, TLS
-// upgrades keploy could not make, counted from the moment the agent began
-// capturing. A loss taints the test case being recorded when it happened and
-// every later one -- but for a test case's own kinds (models.PerTest), which
-// are the test case's they happened in -- so each test case is checked as it
-// is saved: every one whose check sees a loss is named at the end, and the
-// recording fails. A test case whose check could not be read is named as
-// unverified, and fails the recording too. Where a later pass judges each
-// test case (JudgeLossesLater), it fails nothing, and hands what it found to
-// that pass. With the switch off, or an agent that cannot count, it does
-// nothing.
+// CaptureWatch is, keploy record's account of what the agent could not capture
+// (design v14 §3.2, rule 12): processes the kernel refused a place in the
+// agent's PID maps, client-side TLS handshakes with keploy's proxy that failed
+// other than by the client hanging up, TLS upgrades keploy could not make,
+// counted from the moment the agent began capturing. A loss taints the test
+// case being recorded when it happened and every later one -- but for a test
+// case's own kinds (models.PerTest), which are the test case's they happened
+// in -- so each test case is checked as it is saved: every one whose check
+// sees a loss is named at the end, and the recording fails. A test case whose
+// check could not be read is named as unverified, and fails the recording too.
+// Where a later pass judges each test case (JudgeLossesLater), it fails
+// nothing, and hands what it found to that pass.
 type captureWatch struct {
 	logger *zap.Logger
 	reader CaptureLossReader
@@ -362,11 +360,9 @@ func (w *captureWatch) finishRun(testSetID string, realUncaptured bool, realUnre
 	return fail, fail || handed
 }
 
-// finishWith is finish with realUnread (finishRun), and whether what it
-// handed a later pass holds what fails a recording judged on its own
-// (RecordedLosses.Failing). A set is handed over when the watch ran, and,
-// where it did not (an agent that cannot count, the switch off), only for
-// mock.real connections lost or unread.
+// FinishWith is finish with realUnread (finishRun), and whether what it handed
+// a later pass holds what fails a recording judged on its own
+// (RecordedLosses.Failing).
 func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnread string) (fail, handed bool) {
 	judge := lossJudge.Load()
 	if w == nil || w.off {

@@ -160,10 +160,9 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 	}
 
 	r.Route(agentRoutePrefix, func(r chi.Router) {
-		// every answer names this agent process, so a
-		// client can tell an agent started again in its place, which holds
-		// none of what this one saw, from this one (models.AgentInstanceHeader).
-		// With the switch off the answers are as they were.
+		// Every answer names this agent process, so a client can tell an agent
+		// started again in its place, which holds none of what this one saw, from
+		// this one (models.AgentInstanceHeader).
 		r.Use(answersAs(processInstance))
 
 		r.Get("/health", a.Health)
@@ -196,21 +195,15 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		r.Post("/scope/begin", a.HandleScopeBegin)
 		r.Post("/scope/end", a.HandleScopeEnd)
 		// A value the open test gave the application (scope_proven.go).
-		// Any method: in older recordings the plain 404.
 		r.HandleFunc("/scope/given", a.HandleScopeGiven)
 		r.Get("/scope/windows", a.HandleScopeWindows)
 		r.Post("/scope/table", a.HandleScopeTable)
 		r.Post("/replay/gate", a.HandleScopeGate)
-		// The proven wire's instance claim (scope_proven.go): a test
-		// process's keploy integration claims the run before its first test.
-		// Every method is routed to it, so with the switch off the path is
-		// the plain 404 it was before the wire existed.
+		// Instance claim (scope_proven.go): a test process's keploy
+		// integration claims the run before its first test.
 		r.HandleFunc("/instance", a.HandleInstance)
-		// What an integration refused, for the run's verdict to name
-		// (scope_proven.go). The plain 404 with the switch off.
+		// What an integration refused, for the run's verdict to name (scope_proven.go).
 		r.HandleFunc("/refusal", a.HandleRefusal)
-		// Any method: in older recordings the handler answers the
-		// 404 this path had before it existed.
 		r.HandleFunc("/replay/clock", a.HandleTestBegins)
 		// The keploy CLI's container list, for a docker-mode agent that cannot
 		// read Docker itself (containerkey); .
@@ -219,8 +212,7 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		r.Get("/containers/settle", a.HandleSettleContainers)
 
 		// The run's mock.real, and what the run saw of it beyond its tests
-		// (real.go). Any method: with the switch off each answers the 404
-		// its path had before it existed.
+		// (real.go).
 		r.HandleFunc("/real", a.HandleRealDeps)
 		r.HandleFunc("/real/run", a.HandleRealRun)
 		r.HandleFunc("/real/test", a.HandleRealTest)

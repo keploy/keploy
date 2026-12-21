@@ -2395,53 +2395,58 @@ type WindowRewindCounter interface {
 // outlive the set's last test.
 //
 //   - AtSetEnd registers file, to run at each read of the set's end
-//     (models.WithSetEndRead), after the agent has settled the application's
-//     calls and before it reads the misses, until cancel (later calls do
-//     nothing). A registration cancelled before a read reaches it is not run
-//     by that read; a cancel that lands as the read reaches it may not stop
-//     it, nor one whose run has begun.
-//   - kind names the parser that registers (its models.Kind): the agent's
-//     log names it, in a warning at each beat a run of file has not
-//     returned through, and in the read's error when file panics.
-//   - ok is true only where a read of the set's end will run file: the run's
-//     store, in a replay session whose client reads each set's end
-//     (models.OutgoingOptions.ReadsSetEnds: keploy test and keploy mock under
 //
-// exact serving, which the agent passes on only to a Proxy that files
+// (models.WithSetEndRead), after the agent has settled the application's calls
+// and before it reads the misses, until cancel (later calls do nothing). A
+// registration cancelled before a read reaches it is not run by that read; a
+// cancel that lands as the read reaches it may not stop it, nor one whose run
+// has begun.
+//   - Kind names the parser that registers (its models.Kind): the agent's
 //
-//	  at that read, agent.SetEndFilingProxy). It is false, and nothing is
-//	  registered, on a test worker's store, which no such read asks; in a
-//	  session whose client does not set ReadsSetEnds (without the switch, or
-//	  from before the read); on a closed store; and for a nil
-//	  file or an empty kind. It is the word of the session handed to the
-//	  store last when AtSetEnd is called, and a registration outlives that
-//	  session: so the parser registers at each call it would hold past its
-//	  own window, holds that call only when ok, and cancels that
-//	  registration once the call is answered or its miss filed.
-//	- file runs on the reading goroutine, with the read's context: it files,
-//	  in-band (models.ReportMockMismatch on its connection's context, the
-//	  report's HeldPastWindow set), the miss of every call its connection
-//	  still holds for a test of the set, and returns once they are filed, so
-//	  the read takes them; or once ctx is done, and the read is then unread
-//	  (models.ErrUnmatchedCallsUnread), as it is if file panics. It must not
-//	  block on the connection's client.
-//	- The hook files nothing itself, and orders nothing against the
-//	  connection's own end. When the connection ends, the parser files the
-//	  miss of each call it still holds, in-band and HeldPastWindow set too,
-//	  before it cancels their registrations; and a run of file that races
-//	  that end returns only once the end's filing is pushed (both under the
-//	  lock the parser holds its calls by). Otherwise a read could pass a
-//	  registration the end cancelled, or a run that saw the connection gone,
-//	  and read before the end's filing lands. Between the two, each call's
-//	  miss is filed at most once.
-//	- The read settles the application's calls first, and waits for each
-//	  request a parser holds (HoldRequest). A parser that holds a call for a
-//	  later window releases that hold and marks the connection idle
-//	  (MarkIdle) while it waits, or the read waits on it until its settle
-//	  gives up. It calls AtSetEnd for that call before it releases the
-//	  hold or marks the connection idle: a read whose settle passes once
-//	  the hold is released may otherwise miss a registration made after,
-//	  and the call's miss then lands after the read, unreported.
+// Log names it, in a warning at each beat a run of file has not returned
+// through, and in the read's error when file panics.
+//   - Ok is true only where a read of the set's end will run file: the run's
+//
+// Store, in a replay session whose client reads each set's end
+// (models.OutgoingOptions.ReadsSetEnds: keploy test and keploy mock under
+//
+// # Exact serving, which the agent passes on only to a Proxy that files
+//
+// At that read, agent.SetEndFilingProxy). It is false, and nothing is
+// Registered, on a test worker's store, which no such read asks; in a
+// From before the read); on a closed store; and for a nil
+// File or an empty kind. It is the word of the session handed to the
+// Store last when AtSetEnd is called, and a registration outlives that
+// Session: so the parser registers at each call it would hold past its
+// Own window, holds that call only when ok, and cancels that
+// Registration once the call is answered or its miss filed.
+//   - File runs on the reading goroutine, with the read's context: it files,
+//
+// In-band (models.ReportMockMismatch on its connection's context, the
+// Report's HeldPastWindow set), the miss of every call its connection
+// Still holds for a test of the set, and returns once they are filed, so
+// The read takes them; or once ctx is done, and the read is then unread
+// (models.ErrUnmatchedCallsUnread), as it is if file panics. It must not
+// Block on the connection's client.
+//   - The hook files nothing itself, and orders nothing against the
+//
+// Connection's own end. When the connection ends, the parser files the
+// Miss of each call it still holds, in-band and HeldPastWindow set too,
+// Before it cancels their registrations; and a run of file that races
+// That end returns only once the end's filing is pushed (both under the
+// Lock the parser holds its calls by). Otherwise a read could pass a
+// Registration the end cancelled, or a run that saw the connection gone,
+// And read before the end's filing lands. Between the two, each call's
+// Miss is filed at most once.
+//   - The read settles the application's calls first, and waits for each
+//
+// Request a parser holds (HoldRequest). A parser that holds a call for a
+// Later window releases that hold and marks the connection idle
+// (MarkIdle) while it waits, or the read waits on it until its settle
+// Gives up. It calls AtSetEnd for that call before it releases the
+// Hold or marks the connection idle: a read whose settle passes once
+// The hold is released may otherwise miss a registration made after,
+// And the call's miss then lands after the read, unreported.
 //
 // A MockMemDb without it, or one whose AtSetEnd says !ok, never says the set
 // ended: a parser then does not hold, past its own window, a call it would

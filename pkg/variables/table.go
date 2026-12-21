@@ -542,39 +542,35 @@ func collides(inForce map[string]Binding, beside []Binding, b Binding, earlier [
 	return Binding{}, false
 }
 
-// TwoValues reports whether b may not be bound beside held, a binding in
-// force or bound with it, because they are two variables that were two values
-// when the test was recorded and now share one live value: held is not a
-// given value, and is not b's name. Two such variables may share a live value
-// when both are clock reads the learn step marked, made in one second as their
+// TwoValues reports whether b may not be bound beside held, a binding in force
+// or bound with it, because they are two variables that were two values when
+// the test was recorded and now share one live value: held is not a given
+// value, and is not b's name. Two such variables may share a live value when
+// both are clock reads the learn step marked, made in one second as their
 // recordings say (models.ReadInOneSecond, FD-3), or when both are proven time
 // variables under the T2 time default (TimeByForm, neither minted: in T2,
 // times are checked by type and format only and never refuse on coincidence).
 // BindAll and Bind refuse any other pair, and an adapter that checks a call
 // before it binds asks the same (http's and mongo's holdVariables).
 //
-// two bindings at words of values
-// (each with its WordRun, the value span its word is in: WordRuns) are set
-// side by side at the word they share, each span at its own word
-// (WordRunAt), and each pair of words they both hold there is read live and
-// as recorded (WordRunRecorded). A span holds only words the recording names
-// as one learned value: a neighbour that is, or may be, another value says
-// nothing of the shared word, so "<P>/7" and "<Q>/7", where "<B>/3" and
-// "<D>/5" were recorded, leave "7" its own value, refused as main refuses
-// it, whether the mocks hold "<B>" and "<D>" whole, the whole texts, or
-// nothing. A pair equal live that was two words when recorded is a copy:
+// Two bindings at words of values (each with its WordRun, the value span its
+// word is in: WordRuns) are set side by side at the word they share, each span
+// at its own word (WordRunAt), and each pair of words they both hold there is
+// read live and as recorded (WordRunRecorded). A span holds only words the
+// recording names as one learned value: a neighbour that is, or may be,
+// another value says nothing of the shared word, so "<P>/7" and "<Q>/7", where
+// "<B>/3" and "<D>/5" were recorded, leave "7" its own value, refused as main
+// refuses it, whether the mocks hold "<B>" and "<D>" whole, the whole texts,
+// or nothing. A pair equal live that was two words when recorded is a copy:
 // the application sent more than the one word where the recording had two
-// values, whole ("<X>" where "<A>" and "<C>" were recorded) or beside
-// another ("<X>" inside "<X>/<Y>", or "<P>/<X>" and "<Q>/<X>" where
-// "<B>/<A>" and "<D>/<C>" were), and it is refused. A pair recorded as one
-// word is one value at both places: no evidence either way. The shared word
-// is equal by chance (a group of two fresh UUIDs, or two groups of one), and
-// neither binding refused, only where no pair is a copy and at least one
-// pair differs both live and as recorded; with no such pair it is refused.
-// So a word binding is never bound where main's word by word check refuses
-// it, but inside a span. A word binding beside a binding of a value whole is
-// checked as two values whole, and with the switch off every pair is (main's
-// word by word check).
+// values, whole ("<X>" where "<A>" and "<C>" were recorded) or beside another
+// ("<X>" inside "<X>/<Y>", or "<P>/<X>" and "<Q>/<X>" where "<B>/<A>" and
+// "<D>/<C>" were), and it is refused. A pair recorded as one word is one value
+// at both places: no evidence either way. The shared word is equal by chance
+// (a group of two fresh UUIDs, or two groups of one), and neither binding
+// refused, only where no pair is a copy and at least one pair differs both
+// live and as recorded; with no such pair it is refused. So a word binding is
+// never bound where main's word by word check refuses it, but inside a span.
 func TwoValues(held, b Binding) bool {
 	if held.Given || held.Name == b.Name || held.Value != b.Value || held.Recorded == b.Recorded || models.ReadInOneSecond(held.Clock, b.Clock) {
 		return false

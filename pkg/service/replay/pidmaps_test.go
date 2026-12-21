@@ -454,7 +454,7 @@ func TestUnderTheSwitchASetWhoseCountIsLostIsNotJudged(t *testing.T) {
 	session := []models.MockState{{Name: "mock-session", Kind: models.HTTP, Lifetime: models.LifetimeSession}}
 	// A set that FAILED on its own is not judged either: its failures rest
 	// on a capture that cannot be told complete.
-	t.Run("switch true, a failing test", func(t *testing.T) {
+	t.Run("a failing test", func(t *testing.T) {
 		h := newPartialRunHarness(t, 3, 0)
 		h.replayer.hookImpl = prHooks{wrongBody: map[string]bool{"test-2": true}} // test-2 fails
 		h.replayer.config.Test.Mocking = true

@@ -677,19 +677,15 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 	}
 
 	// Compare grpc-status trailer — this is the canonical gRPC status code.
-	// HTTP/2 :status (always 200 for gRPC) is transport framing and must not
-	// be used as the gRPC status; grpc-status: 0 = OK, non-zero = error.
+	// HTTP/2:status (always 200 for gRPC) is transport framing and must not be
+	// used as the gRPC status; grpc-status: 0 = OK, non-zero = error.
 	//
-	// The recording's status is read as a gRPC client reads it, with the
-	// exact serving or off: off its trailers when it has any, else off its
-	// one header block when that block carries grpc-status, a Trailers-Only
-	// answer (models.GrpcResp.TrailersAsRead). Read off the trailers alone, a
-	// Trailers-Only answer kept as its headers alone (enterprise's low-latency
-	// recorder before its fix) had no status, which reads as 0 with the switch
-	// off: its recording of NOT_FOUND passed against an app answering OK.
-	// The answer's status is as keploy's replay client, grpc-go, read it
-	// (pkg.SimulateGRPC), or the recording's own where the app sent none (a
-	// stream it held open).
+	// The recording's status is read as a gRPC client reads it, with the exact
+	// serving or off: off its trailers when it has any, else off its one header
+	// block when that block carries grpc-status, a Trailers-Only answer
+	// (models.GrpcResp.TrailersAsRead). The answer's status is as keploy's replay
+	// client, grpc-go, read it (pkg.SimulateGRPC), or the recording's own where
+	// the app sent none (a stream it held open).
 	expectedStatusText := expectedResp.TrailersAsRead().OrdinaryHeaders["grpc-status"]
 	actualStatusText := actualResp.Trailers.OrdinaryHeaders["grpc-status"]
 	expectedGrpcStatus := parseGrpcStatus(expectedStatusText)
@@ -927,10 +923,8 @@ func printFailLine(tc *models.TestCase, logger *zap.Logger, out io.Writer) {
 	}
 }
 
-// parseGrpcStatus parses a grpc-status trailer value to int.
-// An empty string (trailer absent) is treated as 0 (OK). That is the
-// comparison in older recordings only: no gRPC client reads an answer
-// without grpc-status as OK (provenGrpcStatusMatch).
+// ParseGrpcStatus parses a grpc-status trailer value to int. An empty string
+// (trailer absent) is treated as 0 (OK).
 func parseGrpcStatus(s string) int {
 	if s == "" {
 		return 0

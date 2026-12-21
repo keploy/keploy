@@ -2,16 +2,10 @@ package models
 
 import "strconv"
 
-// Origin is where a recorded test or call came from, ;
-// nil when recorded without it, and then nothing is
-// written.
+// Origin is where a recorded test or call came from, nil when recorded without
+// it, and then nothing is written.
 //
-// Only a record under the switch sets one. A file's origin is read and carried
-// whatever the switch: every reader (YAML, JSON, gob) takes it, and every
-// rewrite of a mock or a test case (--remove-unused-mocks, the noise
-// write-back, templatize, normalize, an update) writes it back, so a run
-// without the switch never strips what a run with it recorded. Only its use
-// (routing, the reason lines) is under the switch.
+// Only a record sets one. Only its use (routing, the reason lines) is.
 //
 // A mock's origin is written as its document's top-level origin block
 // (yaml.NetworkTrafficDoc.Origin), a test case's likewise: Mock.Origin and
@@ -111,9 +105,7 @@ func (o *Origin) processText(withPID bool) string {
 }
 
 // Persisted is what of o a file holds: o without Unnamed, PID and Cmdline,
-// which only travel; nil when nothing is left, so a mock whose process keploy
-// would not name and whose clock is unset is written with no origin, as one
-// recorded without the switch is.
+// which only travel.
 func (o *Origin) Persisted() *Origin {
 	if o == nil || o.Unnamed == "" && o.PID == 0 && o.Cmdline == "" {
 		return o

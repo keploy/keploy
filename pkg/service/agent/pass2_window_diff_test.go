@@ -605,14 +605,9 @@ func TestPass2Window_AgentEndToEndDifferential_TinyVsMidVsOff(t *testing.T) {
 	}
 
 	printGoldens := os.Getenv("KEPLOY_PRINT_DIFF_GOLDENS") == "1"
-	mode := "1"
 	for _, v := range variants {
-		key := fmt.Sprintf("p%s/%s", mode, v.name)
-		if mode == "" {
-			key = fmt.Sprintf("p0/%s", v.name)
-		}
-		t.Run(fmt.Sprintf("PROVEN=%s/%s", mode, v.name), func(t *testing.T) {
-			_ = mode
+		key := fmt.Sprintf("p1/%s", v.name)
+		t.Run(v.name, func(t *testing.T) {
 
 			// Arm 1: window off (full-pool baseline).
 			t.Setenv(proxyPkg.EnvMockWindow, "off")
@@ -687,9 +682,8 @@ func TestPass2Window_GiantMySQLTimestampModeOrder(t *testing.T) {
 	first := base.Add(10 * time.Second)
 	const q = "SELECT v FROM giant_ts WHERE x = 1"
 
-	runArm := func(t *testing.T, mode, winEnv, budgetEnv string) (bool, string, bool, int) {
+	runArm := func(t *testing.T, winEnv, budgetEnv string) (bool, string, bool, int) {
 		t.Helper()
-		_ = mode
 		t.Setenv(proxyPkg.EnvMockWindow, winEnv)
 		t.Setenv(proxyPkg.EnvMockResidentBudget, budgetEnv)
 
@@ -741,21 +735,18 @@ func TestPass2Window_GiantMySQLTimestampModeOrder(t *testing.T) {
 		return ok, name, winActive, residentCount
 	}
 
-	mode := "1"
-	t.Run(fmt.Sprintf("PROVEN=%s", mode), func(t *testing.T) {
-		offOK, offName, offWin, _ := runArm(t, mode, "off", "")
-		winOK, winName, winActive, winRes := runArm(t, mode, "", "1MiB")
-		if offWin {
-			t.Fatal("window unexpectedly active with KEPLOY_MOCK_WINDOW=off")
-		}
-		if !winActive {
-			t.Fatal("expected Pass-2 window active under 1MiB budget")
-		}
-		if winRes <= 100 {
-			t.Fatalf("expected non-trivial resident timed mocks in giant MySQL cohort, got ResidentMocks=%d", winRes)
-		}
-		if !offOK || !winOK || offName != "gmy-4199-untimed" || winName != offName {
-			t.Fatalf("giant MySQL timestamp order mismatch: off=(%v,%q) win=(%v,%q)", offOK, offName, winOK, winName)
-		}
-	})
+	offOK, offName, offWin, _ := runArm(t, "off", "")
+	winOK, winName, winActive, winRes := runArm(t, "", "1MiB")
+	if offWin {
+		t.Fatal("window unexpectedly active with KEPLOY_MOCK_WINDOW=off")
+	}
+	if !winActive {
+		t.Fatal("expected Pass-2 window active under 1MiB budget")
+	}
+	if winRes <= 100 {
+		t.Fatalf("expected non-trivial resident timed mocks in giant MySQL cohort, got ResidentMocks=%d", winRes)
+	}
+	if !offOK || !winOK || offName != "gmy-4199-untimed" || winName != offName {
+		t.Fatalf("giant MySQL timestamp order mismatch: off=(%v,%q) win=(%v,%q)", offOK, offName, winOK, winName)
+	}
 }

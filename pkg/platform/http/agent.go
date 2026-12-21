@@ -2670,9 +2670,7 @@ func (a *AgentClient) GetCaptureLosses(ctx context.Context) (models.CaptureLosse
 
 // GetCaptureLossesAndAgent is GetCaptureLosses, and the agent process that
 // answered (models.AgentInstanceHeader): its counts are that process's, from
-// its start, and an agent started again in its place counts afresh. "" where
-// the answer names none (an agent with the switch off, or older than the
-// header).
+// its start, and an agent started again in its place counts afresh.
 //
 // The read ends at the agent's answer, the end of ctx, the interrupt that
 // gives a stop's waits up, or once keploy had captureLossStall of its own
@@ -4736,11 +4734,10 @@ func exportMockScopeEnv(logger *zap.Logger, opts models.SetupOptions, agentPort 
 		logger.Debug("failed to export KEPLOY_MOCK_SESSION", zap.Error(err))
 	}
 	// A claim marker inherited from an enclosing keploy run (this keploy was
-	// started by a test of another run) names a process of that run: left
-	// in place, this run's test processes would take themselves for its
-	// helpers and never claim, and their tests would pass unjudged. Only
-	// the proven wire has claims; with the switch off the environment is
-	// left as it was.
+	// started by a test of another run) names a process of that run: left in
+	// place, this run's test processes would take themselves for its helpers and
+	// never claim, and their tests would pass unjudged. Only the proven wire has
+	// claims.
 	{
 		if err := os.Unsetenv(models.TestPIDEnv); err != nil {
 			logger.Debug("failed to remove "+models.TestPIDEnv, zap.Error(err))
@@ -6278,17 +6275,16 @@ func (a *AgentClient) copyPcapStream(resp *http.Response, shownURL, recording, p
 	return copyErr, nil
 }
 
-// GetScopeWindows fetches the per-test scope windows the wrapped runner reported
-// during a `keploy mock record` session (via /agent/scope/*), so the CLI can
-// correlate captured mocks into mappings.yaml. A missing endpoint (older agent)
-// returns nil, degrading to suite-level recording; it
-// is an error. Under the switch the read is the run's last (?final=1), which
-// closes the run: call it only once the test command has exited.
+// GetScopeWindows fetches the per-test scope windows the wrapped runner
+// reported during a `keploy mock record` session (via /agent/scope/*), so the
+// CLI can correlate captured mocks into mappings.yaml. A missing endpoint
+// (older agent) returns nil, degrading to suite-level recording; it is an
+// error. The read is the run's last (?final=1), which closes the run: call it
+// only once the test command has exited.
 func (a *AgentClient) GetScopeWindows(ctx context.Context) ([]models.ScopeWindow, error) {
 	url := fmt.Sprintf("%s/scope/windows", a.conf.AgentURI())
-	// Every read the CLI makes is the run's last, once its command
-	// exited: the agent fails a test still open. With the switch off
-	// the read is the one keploy made before the switch.
+	// Every read the CLI makes is the run's last, once its command exited: the
+	// agent fails a test still open.
 	url += "?final=1"
 
 	req, err := newAgentRequest(ctx, http.MethodGet, url, nil)

@@ -24,7 +24,6 @@ import (
 	"go.uber.org/zap"
 )
 
-// ErrSetRealDepsNoSwitch refuses mock.real to an agent without the switch.
 var ErrSetRealDepsNoSwitch = errors.New("mock.real is not supported by this keploy agent")
 
 // realState is a run's mock.real as the proxy decides connections by it: the
@@ -186,7 +185,7 @@ func realUseOrigin(from realdeps.Origin) realdeps.Origin {
 	return from
 }
 
-// realList is the run's list when one is installed and the switch is on.
+// RealList is the run's list when one is installed and is on.
 func (p *Proxy) realList() *realState {
 	return p.real.Load()
 }

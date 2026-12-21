@@ -6,8 +6,8 @@ import (
 )
 
 // NoiseLookup answers, for one noise configuration, whether a JSON leaf of a
-// request is noise. An entry names whole fields: it matches where it occurs
-// in the leaf's path as a run of whole fields, at any depth, beginning at the
+// request is noise. An entry names whole fields: it matches where it occurs in
+// the leaf's path as a run of whole fields, at any depth, beginning at the
 // path's start or after a ".", and ending at its end, at a "." or at the "[]"
 // of an array (so a single-field entry is that field's name at any depth, and
 // what lies under a matched field is covered with it). It never matches part
@@ -16,14 +16,11 @@ import (
 // form field "user[id]", one name. Field names compare without case, as
 // keploy.yml's keys are read. The most specific entry wins; an entry with no
 // patterns excuses the leaf and its subtree, and one with patterns excuses
-// only a scalar value a pattern matches. Paths are in the
-// request matcher's dialect: object keys dot-joined, an array written "[]"
-// ("items[].id").
+// only a scalar value a pattern matches. Paths are in the request matcher's
+// dialect: object keys dot-joined, an array written "[]" ("items[].id").
 //
-// The request matcher in older recordings (ChangedJSONFieldPaths)
-// still reads an entry as a substring of the path; this lookup is the strict
-// comparison's (design v14 row S1), which must not excuse a field the entry
-// does not name.
+// This lookup is the strict comparison's (design v14 row S1), which must not
+// excuse a field the entry does not name.
 //
 // The learn step (package learn) reads keploy.yml's declared body noise
 // through it, so the requests it pairs are compared modulo exactly the noise

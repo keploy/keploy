@@ -33,12 +33,9 @@ type testCasesSetter interface {
 // HandleTestBegins installs when each test of the replayed recording began
 // (models.TestBeginsReq). A service that cannot take them, or a build that
 // freezes the run's clock but cannot move it per test (agent.ErrNoTestClock),
-// answers 501, so a replay that needs its tests on their recorded clocks
-// fails instead of running them on another one. An agent that does not
-// freeze the clock takes them: its tests run on the real clock, as always.
-//
-// The route is the proven model's: with the switch off it answers 404, as it
-// did before it existed, to every method.
+// answers 501, so a replay that needs its tests on their recorded clocks fails
+// instead of running them on another one. An agent that does not freeze the
+// clock takes them: its tests run on the real clock, as always.
 func (a *Agent) HandleTestBegins(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)

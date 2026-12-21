@@ -284,23 +284,18 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	// stores the json body after removing the noise
 	cleanExp, cleanAct := tc.HTTPResp.Body, actualResponse.Body
 
-	// bodyActuallyCompared distinguishes "the body was compared and passed" from
-	// "the body comparison never ran". `pass` starts true and SEVERAL paths below
-	// leave it that way without looking at a single byte: a non-JSON body with
-	// compareAll off, the skipBody sentinel, a wildcard noise entry, and the >1MB
-	// BodySkipped path whose actual body is deliberately cleared. Only a body that
-	// was really compared says anything about the bytes, and only that can justify
-	// forgiving a digest computed FROM those bytes.
+	// BodyActuallyCompared distinguishes "the body was compared and passed" from
+	// "the body comparison never ran". Only a body that was really compared says
+	// anything about the bytes, and only that can justify forgiving a digest
+	// computed FROM those bytes.
 	bodyActuallyCompared := false
 
-	// A body that is no JSON is compared byte for byte with --compare-all,
-	// (every part of a response is compared there),
-	// and whenever the recorded and the live body differ in kind: JSON
-	// against no JSON, or an empty body against a non-empty one. Left
-	// uncompared, a test that recorded {"n":7} passed on the app's 200 with
-	// keploy's plain-text "no matching mock" in its place, or with no body at
-	// all. Only a non-JSON body of the recorded kind, with the switch off and
-	// no --compare-all, is still not compared, as before.
+	// A body that is no JSON is compared byte for byte with --compare-all, (every
+	// part of a response is compared there), and whenever the recorded and the
+	// live body differ in kind: JSON against no JSON, or an empty body against a
+	// non-empty one. Left uncompared, a test that recorded {"n":7} passed on the
+	// app's 200 with keploy's plain-text "no matching mock" in its place, or with
+	// no body at all.
 	expectedJSON := jsonValid234([]byte(tc.HTTPResp.Body))
 
 	var jsonComparisonResult matcherUtils.JSONComparisonResult
@@ -498,13 +493,9 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		}
 
 		// If body matches but content-length differs, ignore the content-length
-		// difference. The body "matches" only when it was compared and was
-		// the same, when the test case's noise excludes it whole, or, with the
-		// switch off and no --compare-all, when it is a non-JSON body of the
-		// recorded kind, left uncompared and its length excused as before.
-		// A body of another kind is always compared, and under the switch
-		// every body is, so neither excuses a length that changed unless
-		// the test case's noise excludes the body whole.
+		// difference. A body of another kind is always compared, and every body is,
+		// so neither excuses a length that changed unless the test case's noise
+		// excludes the body whole.
 		if res.BodyResult[0].Normal {
 			for i := range res.HeadersResult {
 				if strings.ToLower(res.HeadersResult[i].Expected.Key) == "content-length" && !res.HeadersResult[i].Normal {
@@ -519,40 +510,36 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		// Same idea as Content-Length above, for headers that are a DIGEST of the
 		// body rather than its length.
 		//
-		// When the body comparison passed only BECAUSE a field was noised, the
-		// bytes still differ — so ETag / Content-MD5 / Digest, which the server
-		// computes from those bytes, differ too. Asserting them byte-for-byte
-		// silently re-imposes the exact equality the noise deliberately waived:
-		// noise on a body field is defeated by a header nobody configured. That is
-		// the residual node-jwt failure — a JWT whose `iat` lands either side of a
-		// second boundary changes the body, and the ETag with it.
+		// When the body comparison passed only BECAUSE a field was noised, the bytes
+		// still differ — so ETag / Content-MD5 / Digest, which the server computes
+		// from those bytes, differ too. Asserting them byte-for-byte silently re-
+		// imposes the exact equality the noise deliberately waived: noise on a body
+		// field is defeated by a header nobody configured. That is the residual
+		// node-jwt failure — a JWT whose `iat` lands either side of a second
+		// boundary changes the body, and the ETag with it.
 		//
 		// Deliberately NARROWER than the Content-Length rule: it also requires the
 		// raw bodies to actually DIFFER. If the bytes are identical and the digest
 		// is not, the server is minting a non-deterministic ETag, which is a real
 		// defect and must still fail. And this is not the same as adding "etag" to
 		// models.IsVolatileResponseHeader — that would ignore it unconditionally,
-		// including when the body failed. Here, if the body fails, everything
-		// still fails.
-		// Gated on the same opt-in as the volatile-header block above. Leaving it
-		// ungated would forgive ETag/Digest for a user who explicitly passed
-		// --disableAutoHeaderNoise, and for the enterprise and k8s-proxy callers
-		// that invoke Match with no MatchOption at all -- a silent behaviour change
-		// in another repo, which is the exact thing MatchOption exists to prevent.
+		// including when the body failed. Here, if the body fails, everything still
+		// fails. Gated on the same opt-in as the volatile-header block above.
+		// Leaving it ungated would forgive ETag/Digest for a user who explicitly
+		// passed --disableAutoHeaderNoise, and for the enterprise and k8s-proxy
+		// callers that invoke Match with no MatchOption at all -- a silent behaviour
+		// change in another repo, which is the exact thing MatchOption exists to
+		// prevent.
 		//
 		// Each remaining clause is load-bearing; I verified by differential sweep
 		// that dropping any one changes real verdicts:
 		//
-		//   bodyActuallyCompared  -- `pass` starts true, so BodyResult[0].Normal is
-		//     ALSO true on every path that never compared a body (non-JSON with
-		//     compareAll off, skipBody, wildcard noise, the >1MB BodySkipped path
-		//     whose actual body is cleared). Without this, a totally different HTML
-		//     body with NO noise configured would have its ETag forgiven -- and for
-		//     a non-JSON response that digest is the ONLY remaining signal that the
-		//     representation changed.
-		//   BodyResult[0].Normal  -- if the body failed, everything still fails.
-		//   raw bytes differ      -- identical bytes with a differing digest means a
-		//     non-deterministic ETag, which is a real defect and must still fail.
+		// Without this, a totally different HTML body with NO noise configured would
+		// have its ETag forgiven -- and for a non-JSON response that digest is the
+		// ONLY remaining signal that the representation changed.
+		// BodyResult[0].Normal -- if the body failed, everything still fails. raw
+		// bytes differ -- identical bytes with a differing digest means a non-
+		// deterministic ETag, which is a real defect and must still fail.
 		if mo.autoHeaderNoise && bodyActuallyCompared &&
 			res.BodyResult[0].Normal && tc.HTTPResp.Body != actualResponse.Body {
 			for i := range res.HeadersResult {

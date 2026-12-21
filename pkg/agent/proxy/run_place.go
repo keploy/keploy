@@ -239,9 +239,6 @@ func (m *MockManager) SeedRunPlaceWindows(ws []models.TestWindow) {
 	m.signalRunPlace()
 }
 
-// ReachRunTest notes that the replay began test (open) or ended it (!open):
-// keploy mock replay's scope begin and end, which in older recordings
-// serve no exact view to move the place (serveExactTest, ServeExactPool).
 func (m *MockManager) ReachRunTest(test string, open bool) { m.reachTest(test, open) }
 
 // EndRunTest notes that the replay has ended test: it has the test's answer,

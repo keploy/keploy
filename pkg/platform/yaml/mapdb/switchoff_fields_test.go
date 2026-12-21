@@ -98,42 +98,39 @@ func TestInsertReplacesOrKeepsEachSetSectionWhateverTheSwitch(t *testing.T) {
 	all := func(tag string) map[string][]string {
 		return map[string][]string{"suites": {tag}, "boots": {tag}, "runner": {tag}}
 	}
-	for _, sw := range []struct{ name, env string }{{"off", ""}, {"on", "1"}} {
-		for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
-			for _, sec := range []struct {
-				name string
-				only func(models.Mapping) models.Mapping
-			}{
-				{"suites", func(m models.Mapping) models.Mapping { return models.Mapping{Suites: m.Suites} }},
-				{"boots", func(m models.Mapping) models.Mapping { return models.Mapping{Boots: m.Boots} }},
-				{"runner", func(m models.Mapping) models.Mapping { return models.Mapping{Runner: m.Runner} }},
-			} {
-				t.Run("switch-"+sw.name+"/"+format.FileExtension()+"/"+sec.name, func(t *testing.T) {
-					db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", format)
-					insert := func(env string, m models.Mapping) {
-						t.Helper()
-						_ = env
-						m.TestSetID, m.TestCases = "s", tests
-						must(t, db.Insert(ctx, &m))
+	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
+		for _, sec := range []struct {
+			name string
+			only func(models.Mapping) models.Mapping
+		}{
+			{"suites", func(m models.Mapping) models.Mapping { return models.Mapping{Suites: m.Suites} }},
+			{"boots", func(m models.Mapping) models.Mapping { return models.Mapping{Boots: m.Boots} }},
+			{"runner", func(m models.Mapping) models.Mapping { return models.Mapping{Runner: m.Runner} }},
+		} {
+			t.Run(format.FileExtension()+"/"+sec.name, func(t *testing.T) {
+				db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", format)
+				insert := func(m models.Mapping) {
+					t.Helper()
+					m.TestSetID, m.TestCases = "s", tests
+					must(t, db.Insert(ctx, &m))
+				}
+				check := func(after string, want map[string][]string) {
+					t.Helper()
+					got, err := db.GetMapping(ctx, "s")
+					must(t, err)
+					if g := tags(got); !reflect.DeepEqual(g, want) {
+						t.Fatalf("after %s, the set's sections are %v; want %v", after, g, want)
 					}
-					check := func(after string, want map[string][]string) {
-						t.Helper()
-						got, err := db.GetMapping(ctx, "s")
-						must(t, err)
-						if g := tags(got); !reflect.DeepEqual(g, want) {
-							t.Fatalf("after %s, the set's sections are %v; want %v", after, g, want)
-						}
-					}
-					insert("1", sections("a"))
-					check("an Insert of a's three sections under the switch", all("a"))
-					want := all("a")
-					want[sec.name] = []string{"b"}
-					insert(sw.env, sec.only(sections("b")))
-					check("an Insert of b's "+sec.name+" alone with the switch "+sw.name, want)
-					insert(sw.env, models.Mapping{})
-					check("an Insert of no section with the switch "+sw.name, want)
-				})
-			}
+				}
+				insert(sections("a"))
+				check("an Insert of a's three sections", all("a"))
+				want := all("a")
+				want[sec.name] = []string{"b"}
+				insert(sec.only(sections("b")))
+				check("an Insert of b's "+sec.name+" alone", want)
+				insert(models.Mapping{})
+				check("an Insert of no section", want)
+			})
 		}
 	}
 }

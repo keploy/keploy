@@ -484,13 +484,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// named for the call in its view (follow.For), "" for
 				// none: the chain goes on only when it answers the call.
 				followed string
-				// db is the store the request's matcher and its miss read:
-				// under the switch held to call's staging
-				// (integrations.HoldToRound), so a request is never answered
-				// with, nor diagnosed against, a recording of a set the
-				// replay staged after its first read. The miss's lookup of a
-				// recording made elsewhere (notOwnedRecording) checks the
-				// staging last, and says that it moved.
+				// Db is the store the request's matcher and its miss read: held to call's
+				// staging (integrations.HoldToRound), so a request is never answered with,
+				// nor diagnosed against, a recording of a set the replay staged after its
+				// first read. The miss's lookup of a recording made elsewhere
+				// (notOwnedRecording) checks the staging last, and says that it moved.
 				db = mockDb
 				// restaged is the full round's hold's
 				// (integrations.HoldToRound): whether a read of it found
@@ -955,17 +953,15 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// report keeps its summary for the user's own view.
 				baseErr := fmt.Errorf("%w for %s", ErrMockNotMatched, models.WithPathTag(shapeSummary(request), missTag))
 				missErr := models.NewMockMismatchError(baseErr, report)
-				// The miss is queued for the test that made it before the app
-				// sees the 502. The replay reads a test's misses once the app
-				// has answered it (proxy.GetMockErrors), and the app answers
-				// only after it has read the 502, so a test that ends as soon
-				// as it reads the 502 still has its miss, and the next test is
-				// never charged with it. That holds in older recordings
-				// as well. Queued after the 502, as it was there, the miss
-				// raced the app's answer: an app that answered first had its
-				// miss charged to the test after it (enterprise pipeline
-				// 11651: get-quote-1's GET /fx filed under get-rates-1, and
-				// get-quote-1's difference learned as noise).
+				// The miss is queued for the test that made it before the app sees the
+				// 502. The replay reads a test's misses once the app has answered it
+				// (proxy.GetMockErrors), and the app answers only after it has read the
+				// 502, so a test that ends as soon as it reads the 502 still has its miss,
+				// and the next test is never charged with it. Queued after the 502, as it
+				// was there, the miss raced the app's answer: an app that answered first
+				// had its miss charged to the test after it (enterprise pipeline 11651:
+				// get-quote-1's GET /fx filed under get-rates-1, and get-quote-1's
+				// difference learned as noise).
 				reported := models.ReportMockMismatch(ctx, missErr)
 				if _, err := clientConn.Write([]byte(noMock)); err != nil {
 					h.Logger.Debug("failed to write 502 response to client", zap.Error(err), zap.Any("metadata", utils.GetReqMeta(ctx, request)))

@@ -302,11 +302,10 @@ type MockMismatchReport struct {
 	// are redacted by the producing parser before they land here.
 	ClosestMockReq string // rendered request of the closest mock
 	ReceivedReq    string // rendered request the app actually sent
-	// MissKind is MissExtraCall when the matcher found the call identical to
-	// one the open test's own mocks had already answered (exact serving,
-	// ), and Recorded is how many times that call was
-	// recorded for the test. The proxy files every other miss by where it was
-	// made. Empty without the switch.
+	// MissKind is MissExtraCall when the matcher found the call identical to one
+	// the open test's own mocks had already answered (exact serving, and Recorded
+	// is how many times that call was recorded for the test. The proxy files
+	// every other miss by where it was made.
 	MissKind string
 	Recorded int
 	// SkippedReads names, for a MissExtraCall, the reads of tests the
@@ -321,15 +320,11 @@ type MockMismatchReport struct {
 	// value: the reason keploy gives for a failed test names them (proven
 	// switch, design v14 §5.3). Set by the strict HTTP matcher (row S1).
 	Differs []string
-	// FieldReasons are, the fields of Differs a
-	// replay refused for a reason of their own, each with that reason: a
-	// place the learn step learned as a read of the application's clock at
-	// which the call carries no such read made in its window
-	// (learn.CheckClockRead). Each names its field as Differs does, and no
-	// value. Set by the strict HTTP matcher. Without the switch, the HTTP
-	// matcher's miss under strict enforcement sets them too: each request-body
-	// field keploy.yml's patterns guard whose value, on a side, is outside
-	// them, with that reason.
+	// FieldReasons are, the fields of Differs a replay refused for a reason of
+	// their own, each with that reason: a place the learn step learned as a read
+	// of the application's clock at which the call carries no such read made in
+	// its window (learn.CheckClockRead). Each names its field as Differs does,
+	// and no value. Set by the strict HTTP matcher.
 	FieldReasons []FieldReason
 	// VariablePlaces are, only, the URL path places
 	// (url.path[<n>]) of a test variable on this call: those declared by the
@@ -563,13 +558,13 @@ var ErrNoMockMatched = errors.New("no matching mock found")
 
 // ErrUnmatchedCallsUnread says a read of a test's unmatched calls is
 // incomplete: the agent could not vouch that every call no mock answered
-// reached the list it returned (its error drain stopped, the read was given up,
-// or a miss could not be queued), or the list could not be fetched at all. It
-// comes back WITH whatever was read, so a caller that only reports misses keeps
-// them, while one that judges must treat the test's evidence as unknown: under
-// exact serving the replayer marks the test FailureInfo.UnmatchedCallsUnread
-// and its test set is not judged; with it off, FailureInfo.MissesUnattributed.
-// An agent reports it with the switch on or off.
+// reached the list it returned (its error drain stopped, the read was given
+// up, or a miss could not be queued), or the list could not be fetched at all.
+// It comes back WITH whatever was read, so a caller that only reports misses
+// keeps them, while one that judges must treat the test's evidence as unknown:
+// under exact serving the replayer marks the test
+// FailureInfo.UnmatchedCallsUnread and its test set is not judged. An agent
+// reports it or off.
 var ErrUnmatchedCallsUnread = errors.New("the unmatched calls of this test could not all be read")
 
 // UnreadCause is why a read of the unmatched calls was incomplete: the text

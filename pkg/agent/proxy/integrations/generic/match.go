@@ -396,14 +396,11 @@ func (r *sentRequest) cutLikeRecorded(recorded []models.Payload) [][]byte {
 	return out
 }
 
-// recordedPieceLen is how many bytes a recorded request piece holds: its
+// RecordedPieceLen is how many bytes a recorded request piece holds: its
 // data's length for a piece kept as text (models.String), the length its
 // base64 decodes to for any other (encodePayload; the replay decodes a
 // response piece the same way). -1 when that data is not base64 of a whole
-// number of bytes, or the piece holds no message. A piece holding more than
-// one message is cut at its first's length, as before: under exact serving
-// the piece cut there is then refused (isRecordedBytes), and with the switch
-// off it is compared with that first message, so switch-off is unchanged.
+// number of bytes, or the piece holds no message.
 func recordedPieceLen(p models.Payload) int {
 	if len(p.Message) == 0 {
 		return -1

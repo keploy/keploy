@@ -252,16 +252,13 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		return err
 	}
 
-	// 3. Put the proxy in mock-serving mode with the miss policy and
-	// keploy.yml's matching settings, as keploy test's replay hands them:
-	// test.globalNoise's global entries with the set's own test-sets entry
-	// joined in (replay.PrepareMockNoiseConfig: its header, body,
-	// requestbody and url buckets, models.MockMatchingNoise), so a header,
-	// field or url part declared noise there is not compared, nor a declared
-	// header required to be present, when a call is matched to its mock;
-	// test.disableAutoHeaderNoise; and test.mockNoiseDetection and
-	// test.mockNoiseStrict. keploy mock record's judging rounds are runs of
-	// this replay and take them the same way.
+	// 3. Put the proxy in mock-serving mode with the miss policy and keploy.yml's
+	// matching settings, as keploy test's replay hands them: test.globalNoise's
+	// global entries with the set's own test-sets entry joined in
+	// (replay.PrepareMockNoiseConfig: its header, body, requestbody and url
+	// buckets, models.MockMatchingNoise), so a header, field or url part declared
+	// noise there is not compared, nor a declared header required to be present,
+	// when a call is matched to its mock; test.disableAutoHeaderNoise.
 	m.warnIgnoredDisableStatefulMocks()
 	if err := m.instrumentation.MockOutgoing(ctx, models.OutgoingOptions{
 		// A session of its own: what an agent kept from an earlier one
@@ -321,13 +318,10 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	}
 	// What the agent holds: the pools less what this keploy never sends it
 	// (models.AgentBound: the connection failures, which it does not replay).
-	// loaded counts exactly that, for the empty-set WARN, the "verified
-	// nothing" exit, the receipt and the metered count.
-	// every mock the set decoded, before what the
-	// agent never holds is left out: what a mapping may name
+	// loaded counts exactly that, for the empty-set WARN, the "verified nothing"
+	// exit, the receipt and the metered count. every mock the set decoded, before
+	// what the agent never holds is left out: what a mapping may name
 	// (pushProvenTable).
-	// With the switch off, the same: the recordings each test's recorded
-	// window is derived from (recordedTestWindows).
 	decoded := append(append([]*models.Mock(nil), filtered...), unfiltered...)
 	filtered, unfiltered = models.AgentBound(filtered), models.AgentBound(unfiltered)
 	loaded := len(filtered) + len(unfiltered)
@@ -524,14 +518,9 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 
 	// 10. Summarise what was served and missed.
 	all, werr := m.replayWindows(ctx)
-	// what each test did decides keploy's verdict: a
-	// replay that cannot read it did not complete. When keploy had already
-	// failed under the test command (its agent died), that is the reason,
-	// and the read failed because of it. With the switch off the windows
-	// decide no test's verdict, but they carry the begins keploy refused
-	// (below), and keploy cannot know of a refusal it could not read: the
-	// run goes on to report what it served and missed, and fails at its end
-	// (step 11), as keploy's own failure when its agent died.
+	// What each test did decides keploy's verdict: a replay that cannot read it
+	// did not complete. When keploy had already failed under the test command
+	// (its agent died), that is the reason, and the read failed because of it.
 	agentFailed := appErr.AppErrorType == models.ErrInternal && appErr.Err != nil
 	if werr != nil {
 		if agentFailed {
@@ -1104,8 +1093,6 @@ func (m *mockService) persistCaptured(ctx context.Context, name string) error {
 	return notAdded
 }
 
-// warnIgnoredDisableStatefulMocks warns when test.disableStatefulMocks is set:
-// a test's own mocks answer once each in recorded order, and the pool keeps its cursors.
 func (m *mockService) warnIgnoredDisableStatefulMocks() {
 	if !m.config.Test.DisableStatefulMocks {
 		return
@@ -2173,9 +2160,9 @@ type ScopeSkipPusher interface {
 	PushScopeSkips(ctx context.Context, skip map[string]string, needs map[string][]models.ScopeNeed, setFlags []string, cloudSet bool) error
 }
 
-// scopeSkips is the proven gate a replay read from its skip source
-// (ScopeSkipSource): read is false when the switch is off or no source is
-// installed, and err is the source's. leftOut is what the left-out source
+// ScopeSkips is the proven gate a replay read from its skip source
+// (ScopeSkipSource): read is false when is off or no source is installed, and
+// err is the source's. leftOut is what the left-out source
 // (ScopeLeftOutSource) named.
 type scopeSkips struct {
 	read     bool
@@ -2404,12 +2391,8 @@ type replayCounts struct {
 	consumed   int
 	missed     int
 	missedData int
-	// asAnother are the calls the agent answered with the recording of
-	// another call (models.AnsweredAsAnother), in older recordings:
-	// served, so missed does not count them, but nothing shows the call's
-	// own answer was served, so the run is not counted as proven
-	// (isolation) and --strict fails it. From a read that was incomplete
-	// (missesUnread), the calls it gave, each also said in its WARN.
+	// From a read that was incomplete (missesUnread), the calls it gave, each
+	// also said in its WARN.
 	asAnother []models.UnmatchedCall
 	// missesUnread is why the read of the calls no mock answered was
 	// incomplete (models.UnreadCause), when missed is -1.
@@ -2468,15 +2451,13 @@ type replayCounts struct {
 	ruleUses []ruleUse
 }
 
-// settleRun, calls the agent's AfterTestRun
-// (RunSettler), the hook keploy test's replay calls once its last test set
-// ends, once the test command has exited and before the run's outcome is
-// read: the agent then finishes what it still does for the run's tests, as
-// an enterprise agent writes the row of each process of the run it saw off
-// the run's clock, the last test's among them, which its verdict reads next.
-// Its error leaves the outcome unread: a verdict on it would rest on rows the
-// agent had not finished. Without the switch, or an agent client without the
-// hook, it does nothing, as before.
+// SettleRun, calls the agent's AfterTestRun (RunSettler), the hook keploy
+// test's replay calls once its last test set ends, once the test command has
+// exited and before the run's outcome is read: the agent then finishes what it
+// still does for the run's tests, as an enterprise agent writes the row of
+// each process of the run it saw off the run's clock, the last test's among
+// them, which its verdict reads next. Its error leaves the outcome unread: a
+// verdict on it would rest on rows the agent had not finished.
 func (m *mockService) settleRun(ctx context.Context) error {
 	s, ok := m.instrumentation.(RunSettler)
 	if !ok {
@@ -2703,9 +2684,6 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 			zap.String("next_step", "make the call once in each worker before its tests (a worker-scoped fixture, or beforeAll) and record the set again, or record and replay with one worker"))
 	}
 	{
-		// When each test began serves the proven flow's reading of a cut
-		// round (the last test begun): without the switch the receipt stays
-		// as it was.
 		counts.tests = withBegan(counts.tests, detail.windows)
 		// A once series with a timer bound is due only when the
 		// application's life, from its first call keploy saw, reached the
@@ -2810,8 +2788,6 @@ func sayMisses(w io.Writer, misses []models.UnmatchedCall, file string) {
 	}
 }
 
-// provenCount is n and nothing with it off, so a
-// receipt written with the switch off is exactly what it was before it.
 func provenCount(n int) *int {
 	return &n
 }
@@ -2907,19 +2883,18 @@ func withEvidence(tests []TestReceipt, windows []models.ScopeWindow) []TestRecei
 	return tests
 }
 
-// withRecordedIn names, on each miss of tests' evidence that is a recording
+// WithRecordedIn names, on each miss of tests' evidence that is a recording
 // its test does not own (NotOwned, ClosestMock), the other test that owns it
-// (owners: models.MockOwners of the table the replay pushed), as keploy
-// test's replay does (models.UnmatchedCall.NameRecordedIn), and on each that
-// names an earlier recording of its method and path (Earlier), that
-// recording's owner (models.UnmatchedCall.NameEarlierIn). A test a
-// parallel test worker ran (its window's Instance, in windows) made a
-// NotOwned call out of the order its worker recorded in: the miss is
-// order-dependent (models.UnmatchedCall.OrderDependent). The evidence is
-// withEvidence's own copy, never the windows'. It returns "test: call
-// (closest mock, recorded in test)" for each NotOwned call it named, a
-// worker's test's in orderDependent and any other's in named. With the
-// switch off owners is nil and no miss is NotOwned: nothing changes.
+// (owners: models.MockOwners of the table the replay pushed), as keploy test's
+// replay does (models.UnmatchedCall.NameRecordedIn), and on each that names an
+// earlier recording of its method and path (Earlier), that recording's owner
+// (models.UnmatchedCall.NameEarlierIn). A test a parallel test worker ran (its
+// window's Instance, in windows) made a NotOwned call out of the order its
+// worker recorded in: the miss is order-dependent
+// (models.UnmatchedCall.OrderDependent). The evidence is withEvidence's own
+// copy, never the windows'. It returns "test: call (closest mock, recorded in
+// test)" for each NotOwned call it named, a worker's test's in orderDependent
+// and any other's in named.
 //
 // Each line names the call by its shape and the path tag tagOf finds for it:
 // evidence keeps no tag, and the console and MissesFile print the call whole

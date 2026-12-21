@@ -134,17 +134,17 @@ func (t *Tools) locateTestSetDir(testSetID string) (string, error) {
 	return "", fmt.Errorf("%s not found in %s", testSetID, t.keployDir())
 }
 
-// refuseUnrecorded refuses, naming them, the named test sets that are not
-// recorded: not listed by the test store (recorded), as keploy test and
-// keploy templatize decide it. A name that is not was skipped with an error
-// line and the run exited 0, leaving the set the user meant unsanitized; and
-// a folder of the keploy folder is no test set by being a folder (-t reports,
-// -t schema, -t . and -t ../elsewhere each passed for one, and exited 0).
+// RefuseUnrecorded refuses, naming them, the named test sets that are not
+// recorded: not listed by the test store (recorded), as keploy test and keploy
+// templatize decide it. A name that is not was skipped with an error line and
+// the run exited 0, leaving the set the user meant unsanitized; and a folder
+// of the keploy folder is no test set by being a folder (-t reports, -t
+// schema, -t. and -t../elsewhere each passed for one, and exited 0).
 //
 // Every name here is the command line's (-t): ValidateFlags sets sanitize's
 // selection from -t alone, so keploy.yml's test.selectedTests never reaches
-// it. By the founder's ruling on P189 such a name is refused, with the proven
-// switch on or off, before anything is sanitized.
+// it. By the founder's ruling on P189 such a name is refused or off, before
+// anything is sanitized.
 func (t *Tools) refuseUnrecorded(names, recorded []string) error {
 	var unknown []string
 	for _, name := range names {

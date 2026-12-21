@@ -148,15 +148,12 @@ func (r *Replayer) tellSetEnd(testSetID string, status models.TestSetStatus, err
 	h.SetEnd(testSetID, end)
 }
 
-// UncheckedHook is an optional TestHooks extension: a hook that changes what
-// a test set's run reads (decrypts its recordings, say) tells keploy when it
-// could not, so that some of the set's tests could not be checked, and why.
-// a set that would be PASSED or FAILED, or is not
-// judged already, is not judged with that reason; any other (the switch
-// off, or a set that halted, was stopped or faulted) keeps its status, and
-// its report gives the reason first. Either way keploy writes nothing of
-// that run back to the recording: no mock prune, no mappings.yaml, nothing
-// its learn step learned.
+// UncheckedHook is an optional TestHooks extension: a hook that changes what a
+// test set's run reads (decrypts its recordings, say) tells keploy when it
+// could not, so that some of the set's tests could not be checked, and why. a
+// set that would be PASSED or FAILED, or is not judged already, is not judged
+// with that reason. Either way keploy writes nothing of that run back to the
+// recording: no mock prune, no mappings.yaml, nothing its learn step learned.
 type UncheckedHook interface {
 	// Unchecked is why this run of testSetID could not check every test it
 	// ran, "" when it could. It is asked once per run of the set, as that

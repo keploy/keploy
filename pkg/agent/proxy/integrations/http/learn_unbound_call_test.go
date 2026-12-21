@@ -109,7 +109,7 @@ func TestLearnMatchAStartUpCallNoPlanBindsNeverHidesAClientPlace(t *testing.T) {
 // Without the switch the start-up's call carries no variable of the test;
 // under it, the find's form field is no place a variable follows to.
 func TestLearnMatchARefusalNamesWhereTheRunSentTheValue(t *testing.T) {
-	t.Run("a longer value switch "+"1", func(t *testing.T) {
+	t.Run("a longer value", func(t *testing.T) {
 		served, miss, _ := startUpThenFind(t, "1", func(id string) string { return `{"note":"cluster ` + id + ` registered"}` }, nil, false)
 		want := "body.filter._id carries a value mock-s sent in the test set's start-up at body.note, inside a longer value"
 		if served != nil || miss == nil || !strings.Contains(miss.res.Why, want) {
@@ -198,19 +198,17 @@ func TestLearnMatchATestsOwnWholeCallBindsBeforeAClientTestsWholeBody(t *testing
 	body := func(k string) func(string) string {
 		return func(id string) string { return `{"` + k + `":"` + id + `"}` }
 	}
-	t.Run("switch "+"1", func(t *testing.T) {
-		served, miss, consumed := clientThenOwnCallThenFind(t, "1", unboundRecID, unboundFullID, body("cluster_id"), body("id"), func(id string) string { return `{"filter":{"_id":"` + id + `"}}` })
-		if served == nil || miss != nil || len(consumed) != 1 {
-			t.Fatalf("the find: served %v, miss %+v; want it served", served != nil, miss)
+	served, miss, consumed := clientThenOwnCallThenFind(t, "1", unboundRecID, unboundFullID, body("cluster_id"), body("id"), func(id string) string { return `{"filter":{"_id":"` + id + `"}}` })
+	if served == nil || miss != nil || len(consumed) != 1 {
+		t.Fatalf("the find: served %v, miss %+v; want it served", served != nil, miss)
+	}
+	binds := consumed[0].Spec.LearnedBinds()
+	if vs := binds["mock-a"]; len(vs) != 1 || len(binds["test case post-cluster-status-3"]) != 0 {
+		t.Fatalf("the find binds %+v; want one variable at mock-a, the test's own call that sent the id whole, none at the test case", binds)
+	}
+	for _, v := range binds["mock-a"] {
+		if v.Bind != "body.id" || v.Recorded != unboundRecID {
+			t.Fatalf("the find binds %s at mock-a's %s; want %s at body.id", v.Recorded, v.Bind, unboundRecID)
 		}
-		binds := consumed[0].Spec.LearnedBinds()
-		if vs := binds["mock-a"]; len(vs) != 1 || len(binds["test case post-cluster-status-3"]) != 0 {
-			t.Fatalf("the find binds %+v; want one variable at mock-a, the test's own call that sent the id whole, none at the test case", binds)
-		}
-		for _, v := range binds["mock-a"] {
-			if v.Bind != "body.id" || v.Recorded != unboundRecID {
-				t.Fatalf("the find binds %s at mock-a's %s; want %s at body.id", v.Recorded, v.Bind, unboundRecID)
-			}
-		}
-	})
+	}
 }

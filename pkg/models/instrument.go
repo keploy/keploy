@@ -173,45 +173,34 @@ type OutgoingOptions struct {
 	Backdate               time.Time                      // used to set backdate in cacert request
 	NoiseConfig            map[string]map[string][]string // noise configuration for mock matching (body, header, etc.)
 	DisableAutoHeaderNoise bool                           // when true, skip injecting default flaky headers (e.g. AWS SigV4) into noise
-	// DisableStatefulMocks turns OFF cursor-consumption of stateful data-plane
-	// mocks. Default (false) = ON: repeated identical dependency requests are
-	// served successive recorded responses in record order (then saturate on the
-	// last), so a stateful sequence (a counter, a created-then-read row) replays
-	// as 1,2,3 instead of 1,1,1. Set true to restore the legacy "serve the first
+	// Default (false) = ON: repeated identical dependency requests are served
+	// successive recorded responses in record order (then saturate on the last),
+	// so a stateful sequence (a counter, a created-then-read row) replays as
+	// 1,2,3 instead of 1,1,1. Set true to restore the legacy "serve the first
 	// recorded response every time" behaviour. Only affects mocks classified
 	// ConsumeCursorSaturate (DeriveLifetime rules #4/#5); at one recorded
 	// response it is a no-op.
 	DisableStatefulMocks bool
-	// DisableMockCorrelation turns OFF MongoDB v2 same-call request→response
-	// echo variable rendering (integrations/pkg/mongo/v2). Default (false) = ON.
-	// Legacy Spec.Correlations was removed in the proven-default flip;
-	// HTTP/gRPC/SQL echo rendering is controlled by learned variables.
+	// Default (false) = ON. Legacy Spec.Correlations was removed in the proven-
+	// default flip; HTTP/gRPC/SQL echo rendering is controlled by learned
+	// variables.
 	DisableMockCorrelation bool
-	// MockNoiseDetection / MockNoiseStrict are the canonical spelling.
-	//
-	// MockNoiseDetection: detect request-body field drift vs the recorded mock
-	// and record it as field-path noise (req_body_noise) on the matched mock.
-	//
-	// MockNoiseStrict (replay/enforcement path): a mock (any parser) that
-	// carries learned req_body_noise must match strictly — every request-body
-	// field must match except the learned-noise paths, so a non-noise drift
-	// rejects the mock.
+	// MockNoiseStrict (replay/enforcement path): a mock (any parser) that carries
+	// learned req_body_noise must match strictly — every request-body field must
+	// match except the learned-noise paths, so a non-noise drift rejects the
+	// mock.
 	MockNoiseDetection bool
 	MockNoiseStrict    bool
 
-	// SchemaNoiseDetection / SchemaNoiseStrict are the previous spelling, kept
-	// as a mirror rather than removed.
-	//
 	// Go has no field aliases, so unlike the package rename (see
 	// integrations/schemanoise) this cannot be solved with `=`. Both fields are
 	// therefore carried and NormalizeMockNoise reconciles them. An unmigrated
 	// producer — a k8s-proxy or enterprise build from before the rename, or a
 	// stored config written by one — sets only these, and its intent must
-	// survive: JSON/YAML decoding silently drops unknown keys, so a mismatch
-	// here is not an error anywhere, it is a toggle that quietly does nothing.
+	// survive: JSON/YAML decoding silently drops unknown keys, so a mismatch here
+	// is not an error anywhere, it is a toggle that quietly does nothing.
 	//
-	// Deprecated: set MockNoiseDetection / MockNoiseStrict. Read through
-	// NoiseDetection() / NoiseStrict(), never directly.
+	// Read through NoiseDetection / NoiseStrict, never directly.
 	SchemaNoiseDetection bool
 	SchemaNoiseStrict    bool
 	// RedisDrawn lists the Redis key shapes keploy.yaml declares as holding a
@@ -381,18 +370,13 @@ type OutgoingOptions struct {
 	// id ONLY when this is true; an older CLI keeps getting such test cases,
 	// and their mappings, with no name. Record path only.
 	SupportsCaptureIDs bool
-	// ReadsSetEnds is a capability flag set by the CLI on the replay
-	// session's /mock request: when true, the CLI reads each of its test
-	// sets' end with a set's end read (WithSetEndRead) and fails the set
-	// with a call it files there, as keploy test and keploy mock do under the
-	// exact serving. The run's mock manager takes a parser's
-	// set's end registration (integrations.SetEndFiler), which the parser
-	// makes at each call it would hold for a later test, ONLY in a session
-	// that sets it, so under a client that does not (without the switch,
-	// whose read of a set's end fails nothing; one from before the read) a
-	// parser holds no call for a later test: it misses it at once instead.
-	// The agent passes it on only to a Proxy that files those calls at the
-	// read (agent.SetEndFilingProxy), and false to any other. Replay path
+	// ReadsSetEnds is a capability flag set by the CLI on the replay session's
+	// /mock request: when true, the CLI reads each of its test sets' end with a
+	// set's end read (WithSetEndRead) and fails the set with a call it files
+	// there, as keploy test and keploy mock do under the exact serving. One from
+	// before the read) a parser holds no call for a later test: it misses it at
+	// once instead. The agent passes it on only to a Proxy that files those calls
+	// at the read (agent.SetEndFilingProxy), and false to any other. Replay path
 	// only.
 	ReadsSetEnds bool
 	// UpstreamTLSVerify mirrors config.Record.UpstreamTLS.Verify: when true,

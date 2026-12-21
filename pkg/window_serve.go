@@ -153,10 +153,8 @@ func (r serveRule) serve() WindowServe {
 	return NotServed
 }
 
-// serveRuleOf is the rule that routes p while w is open, in the order the
-// window filter applies them; the comments at filterByTimeStampInFlightAware
-// say why each is where it is. logger says when p's response is stamped
-// before its request (LeaveOutAnsweredBeforeAsked); nil says nothing.
+// ServeRuleOf is the rule that routes p while w is open, in the order the
+// window filter applies them; nil says nothing.
 func serveRuleOf(p *models.Mock, w ServeWindow) serveRule {
 	if models.WindowBound(p.Kind) {
 		switch placeWindowBound(p, w.Start, w.End, w.FirstStart) {

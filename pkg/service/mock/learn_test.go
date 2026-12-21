@@ -405,14 +405,13 @@ func (s settleInstr) GetConsumedMocks(ctx context.Context) ([]models.MockState, 
 // called, as before.
 func TestTheReplaysEndSettlesTheAgentBeforeItReadsTheOutcome(t *testing.T) {
 	for _, c := range []struct {
-		proven bool
-		err    error
-		want   []string
+		err  error
+		want []string
 	}{
-		{true, nil, []string{"AfterTestRun s", "GetConsumedMocks"}},
-		{true, errors.New("agent gone"), []string{"AfterTestRun s"}},
+		{nil, []string{"AfterTestRun s", "GetConsumedMocks"}},
+		{errors.New("agent gone"), []string{"AfterTestRun s"}},
 	} {
-		t.Run(fmt.Sprintf("proven=%v err=%v", c.proven, c.err), func(t *testing.T) {
+		t.Run(fmt.Sprintf("err=%v", c.err), func(t *testing.T) {
 			var calls []string
 			cfg := &config.Config{}
 			cfg.Mock.Name = "s"

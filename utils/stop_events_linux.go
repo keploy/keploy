@@ -795,9 +795,9 @@ func waitedFor(leader int, members []Reached) []Reached {
 	return waited
 }
 
-// stopGroupByEvents is interruptProcessTree's wait, under the switch, for a
-// process group it signalled: the exit event of each process its signal
-// reached (members, groupGone), while the group makes progress. It kills the group on a stall,
+// StopGroupByEvents is interruptProcessTree's wait for a process group it
+// signalled: the exit event of each process its signal reached (members,
+// groupGone), while the group makes progress. It kills the group on a stall,
 // or at the user's press, and says why; "" when the group exited, or was gone
 // by the kill.
 func stopGroupByEvents(logger *zap.Logger, leader int, members []Reached, moved *TeardownScope) (killed string) {

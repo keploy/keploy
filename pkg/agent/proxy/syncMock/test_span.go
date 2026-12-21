@@ -173,9 +173,6 @@ type TestScope struct {
 	ended   bool
 }
 
-// BeginTestScope opens, the scope of a test that
-// began at start (TestScope). nil with the switch off, a zero start, or a nil
-// manager: nothing waits on it, and its End notes nothing.
 func (m *SyncMockManager) BeginTestScope(start time.Time) *TestScope {
 	if m == nil || start.IsZero() {
 		return nil

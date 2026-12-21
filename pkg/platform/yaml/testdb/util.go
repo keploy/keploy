@@ -129,15 +129,12 @@ func readSpecMetadata(tc *models.TestCase, md map[string]string) {
 	}
 }
 
-// buildGrpcSpec is the gRPC spec both encoders (YAML and JSON) write. A test
+// BuildGrpcSpec is the gRPC spec both encoders (YAML and JSON) write. A test
 // case written again (normalize, an edit, a re-record) keeps every assertion
 // it carries -- status_code, json_contains, header checks -- and its
 // description, as an HTTP one does: only noise is rebuilt from tc.Noise.
 //
-// in older recordings it gets the time-shaped noise an HTTP case gets
-// (addTimeShapedNoise): every response header, trailer and body field whose
-// value reads as a time (grpcMatcher.TimeShapedNoise). Under the switch it
-// gets none, for the reason addTimeShapedNoise gives.
+// It gets none, for the reason addTimeShapedNoise gives.
 func buildGrpcSpec(tc models.TestCase) models.GrpcSpec {
 	noise := tc.Noise
 	return models.GrpcSpec{
@@ -364,8 +361,6 @@ func Decode(yamlTestcase *yaml.NetworkTrafficDoc, logger *zap.Logger) (*models.T
 		// update) keeps it; only exact serving uses it.
 		Origin: yamlTestcase.Origin,
 	}
-	// The mock.real destinations the case's recording used (design v14
-	// §4): not read without the switch.
 	tc.Real = yamlTestcase.Real
 
 	switch tc.Kind {
@@ -471,7 +466,7 @@ func DecodeJSON(doc *yaml.NetworkTrafficDocJSON, logger *zap.Logger) (*models.Te
 		LastUpdated: doc.LastUpdated,
 		Noise:       make(map[string][]string),
 		Assertions:  make(map[models.AssertionType]interface{}),
-		Origin:      doc.Origin, // as Decode reads it: whatever the switch
+		Origin:      doc.Origin, // As Decode reads it: whatever
 	}
 	tc.Real = doc.Real
 

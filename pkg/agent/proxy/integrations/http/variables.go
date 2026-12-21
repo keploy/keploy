@@ -1995,12 +1995,11 @@ func variableMismatchReport(request *http.Request, liveBody []byte, dest string,
 	return r, places
 }
 
-// withRoutePlaces is r carrying, the URL path places
-// a test variable holds on the call (routePathPlaces): segments that hold the
-// application's values, whatever else differs. The miss then names its path
-// escaped, as a place counts segments, so its shape writes them {}
-// (models.MissShape). A place of the closest mock off its route only writes
-// more {}. With the switch off, r is as built.
+// WithRoutePlaces is r carrying, the URL path places a test variable holds on
+// the call (routePathPlaces): segments that hold the application's values,
+// whatever else differs. The miss then names its path escaped, as a place
+// counts segments, so its shape writes them {} (models.MissShape). A place of
+// the closest mock off its route only writes more {}.
 func withRoutePlaces(r *models.MockMismatchReport, request *http.Request, closest *models.Mock, pool []*models.Mock, table *variables.Table, places redactedPlaces) *models.MockMismatchReport {
 	if r == nil || request.URL == nil {
 		return r

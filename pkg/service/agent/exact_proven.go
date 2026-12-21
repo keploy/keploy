@@ -49,8 +49,8 @@ import (
 // serving narrows every read to what it shows, so nothing staged widens what
 // a test is served.
 
-// exactServer is the proxy's exact serving; an agent whose proxy has none
-// cannot judge a test under the switch.
+// ExactServer is the proxy's exact serving; an agent whose proxy has none
+// cannot judge a test.
 func (a *Agent) exactServer() (coreAgent.ExactServer, error) {
 	es, ok := a.Proxy.(coreAgent.ExactServer)
 	if !ok || a.Proxy == nil {
@@ -145,14 +145,10 @@ func (a *Agent) mockBackgroundRules() string {
 	return models.RecordedWithS12Routing
 }
 
-// plainStartupNames is, of the set's background recordings (background: its
+// PlainStartupNames is, of the set's background recordings (background: its
 // worker: and startup: mocks, as the CLI's table names them), its plain
-// startup: mocks (models.MockFilterParams.
-// StartupMocks): the ones in no worker scope of any key. A declared
-// startup: true rule's recording is placed in worker: (mapdb's MoveToWorker),
-// and a recording made between tests is learned there, so neither is one.
-// nil with the switch off: every background recording is then the
-// background's in a test's window too, as before. Caller holds a.provenMu.
+// startup: mocks (models.MockFilterParams. StartupMocks): the ones in no
+// worker scope of any key. Caller holds a.provenMu.
 func plainStartupNames(background []string, worker map[string][]string) []string {
 	if len(background) == 0 {
 		return nil

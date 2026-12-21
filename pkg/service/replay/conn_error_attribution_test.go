@@ -128,9 +128,8 @@ func TestRunTestSetHoldsPruneAndMappingsOnSendAborted(t *testing.T) {
 		{"agent_reset", &pkg.SendAbortedError{Err: fmt.Errorf("agent disarm reset: %w", syscall.ECONNRESET)}},
 	}
 
-	mode := "1"
 	for _, sh := range shapes {
-		t.Run("proven="+mode+"/"+sh.name, func(t *testing.T) {
+		t.Run(sh.name, func(t *testing.T) {
 			h, set, _, _ := noAnswerHoldRun(t, "yaml")
 			// Simulate a set with no existing mappings.yaml so the create-if-absent
 			// mappings.yaml write path is exercised alongside whole-set pruning.

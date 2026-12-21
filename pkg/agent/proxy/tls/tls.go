@@ -195,18 +195,17 @@ type ClientEvents interface {
 	SilentHangUp(err error)
 }
 
-// HangUpHolder is a connection keploy's proxy keeps (its accepted ones)
-// that a test's end waits on, by events, while a client's hang-up on a TLS
-// handshake keploy makes over it is not yet told: from the handshake's
-// beginning until its failure is told (ClientEvents.HandshakeFailed), or,
-// until the client's first byte after it, or its
-// silent hang-up is told (SilentHangUp); without the switch, until the
-// handshake is done. While held, a socket that shows the client gone (its
-// end of the stream, or a reset, received and not yet told) holds work: a
-// handler that has not run since the client hung up -- on a loaded host, as
-// long as the scheduler makes it -- is waited for before the test's scope
-// ends, so the hang-up is told in the scope it happened in and charged to
-// that test, never dropped as one after it, nor counted in the next.
+// HangUpHolder is a connection keploy's proxy keeps (its accepted ones) that a
+// test's end waits on, by events, while a client's hang-up on a TLS handshake
+// keploy makes over it is not yet told: from the handshake's beginning until
+// its failure is told (ClientEvents.HandshakeFailed), or, until the client's
+// first byte after it, or its silent hang-up is told (SilentHangUp). While
+// held, a socket that shows the client gone (its end of the stream, or a
+// reset, received and not yet told) holds work: a handler that has not run
+// since the client hung up -- on a loaded host, as long as the scheduler makes
+// it -- is waited for before the test's scope ends, so the hang-up is told in
+// the scope it happened in and charged to that test, never dropped as one
+// after it, nor counted in the next.
 type HangUpHolder interface {
 	HoldHangUp() (release func())
 }

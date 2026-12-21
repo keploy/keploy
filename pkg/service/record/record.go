@@ -2073,9 +2073,8 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 	var mockCountMapMu sync.Mutex
 	domainSet := telemetry.NewDomainSet()
 	var recordingStarted bool
-	// capWatch checks, each saved test case against
-	// what the agent could not capture (capture_loss.go); nil until the agent
-	// is capturing, and then its methods are no-ops with the switch off.
+	// CapWatch checks, each saved test case against what the agent could not
+	// capture (capture_loss.go).
 	var capWatch *captureWatch
 	/*
 	 * WHEN CAPTURE ACTUALLY BEGAN, which is not when Start was entered.
@@ -2263,15 +2262,13 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 		// before the stack it is a service of is taken down.
 		composeAgent := r.config.CommandType == string(utils.DockerCompose)
 		if composeAgent {
-			// The app's stop is keploy's own and leaves the agent up, in
-			// every mode: the app is stopped first, so what it does as it
-			// stops is recorded with the rest, and the drain then takes it.
-			// keploy test reads the calls an app makes as it stops, in
-			// every mode, so a stop-time call the recording left out would
-			// be named a miss after the last test at every replay. A native
-			// or docker run app is stopped before its drain as well (the
-			// app's run below). Under the switch its stop says, in the
-			// app's run, whether it had to kill.
+			// The app's stop is keploy's own and leaves the agent up, in every mode:
+			// the app is stopped first, so what it does as it stops is recorded with
+			// the rest, and the drain then takes it. keploy test reads the calls an app
+			// makes as it stops, in every mode, so a stop-time call the recording left
+			// out would be named a miss after the last test at every replay. A native
+			// or docker run app is stopped before its drain as well (the app's run
+			// below). Its stop says, in the app's run, whether it had to kill.
 			if s, ok := r.instrumentation.(composeAppStopper); ok {
 				// An app that exited on its own needs no stop.
 				if _, err := s.StopComposeApp(context.WithoutCancel(ctx)); err != nil && !errors.Is(err, models.ErrAppExitedOnItsOwn) {

@@ -11,9 +11,9 @@ import (
 )
 
 // A test set's mappings derived from its recorded test windows: what a
-// recording made without --sync maps each test to
-// (design v14 row S3), and what each test owns in a replay under the switch
-// of a set with no mappings.yaml, which the replay never writes.
+// recording made without --sync maps each test to (design v14 row S3), and
+// what each test owns in a replay of a set with no mappings.yaml, which the
+// replay never writes.
 
 // RecordedWindow is the window a recorded test case opens when it runs: its
 // [request, response] span, for an HTTP or a gRPC test case. A test case of any
@@ -67,11 +67,10 @@ type WindowedMock struct {
 	ConsumerLoop   ConsumerLoopRole
 	ConsumerClient string
 	// Clock names the clock At is on: the mock's Origin.Clock, "" for an
-	// untrusted stamp. WriteKind is its write kind, by its
-	// parser's registration (WriteKindOf): "" for no by-kind write. Both come
-	// with the mock's origin, which only a record
-	// writes: a mock without one has neither, and its parser is not asked.
-	// Only the switch acts on either.
+	// untrusted stamp. WriteKind is its write kind, by its parser's registration
+	// (WriteKindOf): "" for no by-kind write. Both come with the mock's origin,
+	// which only a record writes: a mock without one has neither, and its parser
+	// is not asked. Only acts on either.
 	Clock     string
 	WriteKind string
 	// Comm and Exe are the process that made the call (Origin.Comm, Exe), for

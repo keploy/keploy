@@ -240,9 +240,6 @@ func (a *Agent) failLostScope(ctx context.Context, lost lostScope, at time.Time)
 	a.scopeMu.Unlock()
 	for _, o := range open {
 		a.closeWindow(o.name, int(o.pid), at)
-		// A worker pid's scope is no test worker's (scopeInstance): the
-		// wire sends a pid only with the switch off, and an in-process
-		// caller's is served on the run's manager.
 		if err := a.restorePool(ctx, o.name, int(o.pid), 0); err != nil {
 			a.logger.Debug("could not give back the pool of a test whose worker exited", zap.String("test", o.name), zap.Error(err))
 		}
@@ -298,15 +295,14 @@ func (a *Agent) closeSeqLocked(k scopeKey) uint64 {
 	return seq
 }
 
-// recordScopeLocked opens, in a recording the test
-// scope of the window k opened at start on the recording's mock manager
-// (syncMock.TestScope): keploy mock record's tests make calls and answer
-// none of keploy's, so no recorder opens a window for them, and without it
-// a recorder that asks what test a call was made in (the Generic recorder's
-// preambleHold) is told none, and states a connection made wholly inside a
-// test its preamble, served to every test. A window k already had leaves
-// its scope abandoned: its begin was replaced. Nothing with the switch off,
-// or in a replay. Caller holds scopeMu.
+// RecordScopeLocked opens, in a recording the test scope of the window k
+// opened at start on the recording's mock manager (syncMock.TestScope): keploy
+// mock record's tests make calls and answer none of keploy's, so no recorder
+// opens a window for them, and without it a recorder that asks what test a
+// call was made in (the Generic recorder's preambleHold) is told none, and
+// states a connection made wholly inside a test its preamble, served to every
+// test. A window k already had leaves its scope abandoned: its begin was
+// replaced. Caller holds scopeMu.
 func (a *Agent) recordScopeLocked(k scopeKey, start time.Time) {
 	a.abandonScopeLocked(k)
 	if a.config != nil && a.config.Agent.Mode == models.MODE_TEST {
@@ -374,8 +370,7 @@ func (a *Agent) BeginScope(ctx context.Context, name string, pid int) error {
 // EndScope closes a per-test scope. In record mode it records the [begin, now]
 // window (tagged with the worker PID) for later correlation. In test mode it
 // restores this worker's whole-pool view so a call made between tests still
-// matches; with no worker PID and the switch off, the whole pool less what
-// tests consumed (stageScope).
+// matches.
 func (a *Agent) EndScopeAt(ctx context.Context, name string, pid int, at time.Time) error {
 	if name == "" {
 		return nil
@@ -386,13 +381,12 @@ func (a *Agent) EndScopeAt(ctx context.Context, name string, pid int, at time.Ti
 		// the window that names it closes.
 		worker := a.scopeInstance(name)
 		closed := a.closeWindow(name, pid, at)
-		// Under the switch, only the end of a begin that opened a window gives
-		// the pool back: a test keploy refused or withdrew at its begin, or an
-		// end sent twice, narrowed nothing, and giving the pool back would
-		// widen the view of the test that holds the clock. The pool is
-		// restored before the clock moves back, so a clock that cannot move
-		// leaves no test's view narrowed. endTestClock moves only the clock
-		// this test holds, or its own move still in force.
+		// Only the end of a begin that opened a window gives the pool back: a test
+		// keploy refused or withdrew at its begin, or an end sent twice, narrowed
+		// nothing, and giving the pool back would widen the view of the test that
+		// holds the clock. The pool is restored before the clock moves back, so a
+		// clock that cannot move leaves no test's view narrowed. endTestClock moves
+		// only the clock this test holds, or its own move still in force.
 		var err error
 		if closed {
 			err = a.restorePool(ctx, name, pid, worker)
@@ -411,11 +405,8 @@ func (a *Agent) EndScopeAt(ctx context.Context, name string, pid int, at time.Ti
 	return nil
 }
 
-// restorePool gives a worker, or the whole run, back the whole pool after a
-// test whose mapping narrowed it (the whole run, with the switch off, less
-// what tests consumed: stageScope); under the proven wire, the current key's
-// pool slice after any test: of the test worker that ran it (worker), 0 in
-// the run of one test process.
+// Under the proven wire, the current key's pool slice after any test: of the
+// test worker that ran it (worker), 0 in the run of one test process.
 func (a *Agent) restorePool(ctx context.Context, name string, pid int, worker uint32) error {
 	a.scopeMu.Lock()
 	_, scoped := a.scopeTable[name]
@@ -438,9 +429,8 @@ func (a *Agent) restorePool(ctx context.Context, name string, pid int, worker ui
 		return nil
 	}
 	a.logger.Debug("scope end: restoring whole pool", zap.String("test", name))
-	// Only a negative pid under the switch, from an in-process caller,
-	// reaches here: any other pid under the switch served its pool slice
-	// exactly above.
+	// Only a negative pid from an in-process caller, reaches here: any other pid
+	// served its pool slice exactly above.
 	return a.UpdateMockParams(ctx, models.MockFilterParams{
 		AfterTime:  models.BaseTime,
 		BeforeTime: time.Now(),

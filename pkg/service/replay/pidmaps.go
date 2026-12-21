@@ -357,9 +357,8 @@ type captureLossMark struct {
 	agent string
 }
 
-// otherAgent reports whether two reads were answered by different agent
-// processes: both named one, and not the same. One that named none (an agent
-// with the switch off, or older than the header) says nothing either way.
+// OtherAgent reports whether two reads were answered by different agent
+// processes: both named one, and not the same.
 func otherAgent(a, b string) bool {
 	return a != "" && b != "" && a != b
 }

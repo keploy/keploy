@@ -1086,16 +1086,9 @@ func TestEveryWayAPlaceReachesTheRunIsBounded(t *testing.T) {
 			tr.Served(n, e)
 		}},
 	} {
-		switches := []string{"1"}
-		if c.startUp {
-			switches = append(switches, "0")
-		}
-		for _, on := range switches {
-			t.Run(c.name+", switch "+on, func(t *testing.T) {
-				_ = on
-				everyWayAPlaceReachesTheRunIsBounded(t, c.serve, big)
-			})
-		}
+		t.Run(c.name, func(t *testing.T) {
+			everyWayAPlaceReachesTheRunIsBounded(t, c.serve, big)
+		})
 	}
 }
 

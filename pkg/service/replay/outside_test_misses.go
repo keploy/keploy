@@ -16,19 +16,14 @@ import (
 // before the set's first test, or after its last) that no mock answers is
 // answered by keploy itself: a DNS lookup gets keploy's synthetic answer, a
 // connection is refused or closed. A call outside every test is served, not
-// required: it fails nothing that passed without it (in exact serving
-// on, a call that counts against a test still fails the set:
-// before_set_calls.go, unclaimed_calls.go). It was named nowhere: the agent
-// dropped those made before the set's first test with the switch off, and a
-// DNS lookup's with it on, and with the switch off no one read those made
-// after the set's last test (readAfterLastTest), so a start-up lookup made
-// only in a replay (a configuration that
-// differs from the recording's) could be neither seen nor corrected. The
-// set's report names each now (TestReport.OutsideTestMisses), by its shape,
-// the log says each with what to do, and the set's keploy test misses file
-// (localfile.TestMissesFile, local and git-ignored) names each whole. It is
-// keploy test's own: keploy mock replay's (localfile.MissesFile) is never
-// written or removed by a keploy test run.
+// required: it fails nothing that passed without it (in exact serving on, a
+// call that counts against a test still fails the set: before_set_calls.go,
+// unclaimed_calls.go). The set's report names each now
+// (TestReport.OutsideTestMisses), by its shape, the log says each with what to
+// do, and the set's keploy test misses file (localfile.TestMissesFile, local
+// and git-ignored) names each whole. It is keploy test's own: keploy mock
+// replay's (localfile.MissesFile) is never written or removed by a keploy test
+// run.
 
 // outsideWriter is keploy test, as a set's misses file names it.
 var outsideWriter = localfile.Writer{

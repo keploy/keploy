@@ -240,13 +240,13 @@ func ResolvePassThrough(userPorts, userHosts []PassThroughRule, host string, por
 	})
 }
 
-// ResolveProven is the egress passthrough decision
-// (design v14 §4, U19): as ResolvePassThrough, but a built-in path row
-// answers a call without a recording only when the call carries its
-// protocol's fingerprint, so any other call on such a path is an ordinary
-// dependency. The user's rules are read as they are: keploy mock's CLI
-// clears them under the switch (mock.real replaces them, U18), and keploy
-// record and keploy test keep theirs until they read mock.real.
+// ResolveProven is the egress passthrough decision (design v14 §4, U19): as
+// ResolvePassThrough, but a built-in path row answers a call without a
+// recording only when the call carries its protocol's fingerprint, so any
+// other call on such a path is an ordinary dependency. The user's rules are
+// read as they are: keploy mock's CLI clears them (mock.real replaces them,
+// U18), and keploy record and keploy test keep theirs until they read
+// mock.real.
 func ResolveProven(userPorts, userHosts []PassThroughRule, host string, port uint32, method, reqPath string, header map[string][]string) (PassThroughRule, bool) {
 	return resolvePassThrough(userPorts, userHosts, BuiltinTelemetryDefaults(), host, port, method, reqPath, func(r PassThroughRule) bool {
 		fp, ok := telemetryFingerprints[r.ID]
@@ -255,9 +255,8 @@ func ResolveProven(userPorts, userHosts []PassThroughRule, host string, port uin
 }
 
 // ResolvePassThroughEgress is the shared egress passthrough decision for live
-// HTTP proxy calls and loaded HTTP mock assertion checks. Under the proven
-// switch it delegates to ResolveProven; with the switch off it delegates to
-// ResolvePassThroughWithHeader.
+// HTTP proxy calls and loaded HTTP mock assertion checks. It delegates to
+// ResolveProven.
 func ResolvePassThroughEgress(userPorts, userHosts []PassThroughRule, host string, port uint32, method, reqPath string, header map[string][]string) (PassThroughRule, bool) {
 	return ResolveProven(userPorts, userHosts, host, port, method, reqPath, header)
 }

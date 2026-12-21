@@ -1,8 +1,7 @@
 package models
 
-// The kinds of a miss (design v14 §5.3): where the
-// call that no mock answered was made, and why none could. Every kind fails
-// the test it is charged to. Without the switch no miss carries a kind.
+// The kinds of a miss (design v14 §5.3): where the call that no mock answered
+// was made, and why none could. Every kind fails the test it is charged to.
 const (
 	// MissInTest is a call made while a test was open that none of the
 	// test's own mocks, nor any protocol-phase mock, answers.

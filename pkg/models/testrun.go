@@ -64,27 +64,22 @@ type TestReport struct {
 	// (UnmatchedCall.Held). They fail the set; JUnit fails a case of its own
 	// with them, and another with the held ones.
 	UnclaimedCalls []UnmatchedCall `json:"unclaimedCalls,omitempty" yaml:"unclaimed_calls,omitempty"`
-	// OutsideTestMisses are the calls the set's application made outside
-	// every test that no mock answered and that fail nothing, each once
-	// with how many times it was made, and what to do about it: with the
-	// older recordings, every one, made as it started, before the set's
-	// first test, or after its last (no parser holds a call for a later
-	// test then); with it on, those that count against no test (a DNS
-	// lookup, a background call), made before its first test, after its
-	// last, or held for a later test's recording. A call outside every test
-	// is served, not required: the set's verdict is what it would be
-	// without them. Each is named by its shape (OutsideTestMiss), as
-	// keploy's log lines name a call: the report may be uploaded.
+	// OutsideTestMisses are the calls the set's application made outside every
+	// test that no mock answered and that fail nothing, each once with how many
+	// times it was made, and what to do about it: with the older recordings,
+	// every one, made as it started, before the set's first test, or after its
+	// last (no parser holds a call for a later test then); those that count
+	// against no test (a DNS lookup, a background call), made before its first
+	// test, after its last, or held for a later test's recording. A call outside
+	// every test is served, not required: the set's verdict is what it would be
+	// without them. Each is named by its shape (OutsideTestMiss), as keploy's log
+	// lines name a call: the report may be uploaded.
 	OutsideTestMisses []OutsideTestMiss `json:"outsideTestMisses,omitempty" yaml:"outside_test_misses,omitempty"`
-	// OutsideOnly says, that keploy's replay failed
-	// the set for the calls its application made outside every test alone
-	// (UnclaimedCalls that are OutsideEveryTest: made between two tests, or
-	// made in a test and decided after it ended): with them left out, the
-	// set's reason is empty and it ends as its tests' verdicts end it
-	// (PASSED when none of them failed). Those calls fail the run and no
-	// test, so a reader that charges a set's own failure to every test of
-	// the set charges these tests nothing for them. false for every other
-	// set, and without the switch.
+	// OutsideOnly says, that keploy's replay failed the set for the calls its
+	// application made outside every test alone (UnclaimedCalls that are
+	// OutsideEveryTest: made between two tests, or made in a test and decided
+	// after it ended): with them left out, the set's reason is empty and it ends
+	// as its tests' verdicts end it (PASSED when none of them failed).
 	OutsideOnly bool `json:"outsideOnly,omitempty" yaml:"outside_only,omitempty"`
 	// AppNotStopped, says why keploy read the set's
 	// end with its application still running (a stack kept across test-sets,
@@ -92,11 +87,9 @@ type TestReport struct {
 	// application made after that read is not judged (P101-c). The set's
 	// verdict is what the read found.
 	AppNotStopped string `json:"appNotStopped,omitempty" yaml:"app_not_stopped,omitempty"`
-	// Proven says the set was run
-	// so its results carry the proven model's evidence: a report renders it
-	// from this, not from the switch of the process rendering it. Set on
-	// every report a set run under the switch writes; absent for a set run
-	// without it.
+	// Proven says the set was run so its results carry the proven model's
+	// evidence: a report renders it from this, not from of the process rendering
+	// it. Set on every report a set run writes; absent for a set run without it.
 	Proven bool `json:"proven,omitempty" yaml:"proven,omitempty"`
 	// SetAnswers are, the answered calls
 	// (UnmatchedCall.Answer) the set's end charged to the set, no test: made
@@ -166,10 +159,10 @@ const (
 	// place in the agent's PID map), so its dependency calls may have reached
 	// the real service unmocked. The set is FAILED for it.
 	CaptureIncompleteStatus CaptureVerificationStatus = "incomplete"
-	// CaptureUnverified: the agent counts untracked processes, but keploy
-	// could not read the count, so the capture could not be confirmed. With
-	// older recordings the set's pass/fail is left as decided (only
-	// mock mode's --strict fails on it); with it on the set is not judged.
+	// CaptureUnverified: the agent counts untracked processes, but keploy could
+	// not read the count, so the capture could not be confirmed. With older
+	// recordings the set's pass/fail is left as decided (only mock mode's
+	// --strict fails on it); the set is not judged.
 	CaptureUnverifiedStatus CaptureVerificationStatus = "unverified"
 )
 
@@ -280,11 +273,9 @@ type TestResult struct {
 	// bucket, attributed at excusal time by open test ID.
 	ExcusedAbsentHeaderNames []ExcusedAbsentHeader `json:"excusedAbsentHeaderNames,omitempty" yaml:"excused_absent_header_names,omitempty"`
 	// Answers are the answered calls (UnmatchedCall.Answer) charged to this
-	// test's window, or to the gap before it, as misses are: under the
-	// exact serving a pairing record's full round made and a background
-	// write answered by its kind; with it off a call answered with the
-	// recording of another call (AnsweredAsAnother: other_id,
-	// closest_body). They never fail the test, nor land in
+	// test's window, or to the gap before it, as misses are: under the exact
+	// serving a pairing record's full round made and a background write answered
+	// by its kind. They never fail the test, nor land in
 	// FailureInfo.UnmatchedCalls. Absent when there is none.
 	Answers []UnmatchedCall `json:"answers,omitempty" yaml:"answers,omitempty"`
 	// Rewritten are the places of the expected response a replay hook
@@ -366,56 +357,45 @@ type FailureInfo struct {
 	// test's evidence is unknown, so its test set is not judged. Set only under
 	// exact serving.
 	UnmatchedCallsUnread bool `json:"unmatched_calls_unread,omitempty" yaml:"unmatched_calls_unread,omitempty"`
-	// MissesUnattributed says, in older recordings, what
-	// UnmatchedCallsUnread says under it: the calls no mock answered during
-	// this test could not all be read, so a miss of this test may be missing
-	// from it, or have been read with another test's. With the switch off a
-	// miss fails no test, so the test's verdict stands, and nothing reads this
-	// as no verdict; but nothing may take a failed difference of its test set
-	// for noise, which may be that miss's (enterprise's auto-noise learns none
-	// for the set). Set only with the switch off.
+	// But nothing may take a failed difference of its test set for noise, which
+	// may be that miss's (enterprise's auto-noise learns none for the set).
 	MissesUnattributed bool `json:"misses_unattributed,omitempty" yaml:"misses_unattributed,omitempty"`
 	// TestMocksUnread says the mocks this test consumed could not be read
 	// from keploy's agent, so whether it made every call it recorded is
 	// unknown: it has no verdict, and its test set is not judged. Set only
 	// before any hook reads the result.
 	TestMocksUnread bool `json:"test_mocks_unread,omitempty" yaml:"test_mocks_unread,omitempty"`
-	// VariablesUnchecked says why what this test captured could not be
-	// checked against what its dependency calls carried (a keploy-side
-	// fault): it has no verdict, and its test set is not judged. Set only
-	// .
+	// VariablesUnchecked says why what this test captured could not be checked
+	// against what its dependency calls carried (a keploy-side fault): it has no
+	// verdict, and its test set is not judged. Set only.
 	VariablesUnchecked string `json:"variables_unchecked,omitempty" yaml:"variables_unchecked,omitempty"`
-	// UnconsumedMocks are,, the test mocks this test
-	// did not consume: the mocks of its recorded mapping its per-test
-	// assertion owns (data-plane mocks; connection failures and
-	// protocol-phase mocks are not owned) that it made no call for, each of
-	// which fails it (a recorded call was not made). In recorded order, every
-	// one: Result.DepResult caps its rows and names a target, not the mock.
-	// Empty with the switch off, and for a test that owned none or whose
-	// consumption was not read (TestMocksUnread).
+	// UnconsumedMocks are,, the test mocks this test did not consume: the mocks
+	// of its recorded mapping its per-test assertion owns (data-plane mocks;
+	// connection failures and protocol-phase mocks are not owned) that it made no
+	// call for, each of which fails it (a recorded call was not made). In
+	// recorded order, every one: Result.DepResult caps its rows and names a
+	// target, not the mock.
 	UnconsumedMocks []UnconsumedMock `json:"unconsumed_mocks,omitempty" yaml:"unconsumed_mocks,omitempty"`
-	// CaptureIncomplete is,, what keploy's agent could
-	// not capture that is charged to this test, each of which fails it:
-	//   - an agent-life kind (pid_map_refused, app_subtree_untracked, and any
-	//     other kind): what the agent lost since the test set began, as this
-	//     test ended. Such a loss taints the test running when it happened
-	//     and every later test of the set (design v14 §3.2); a process of the
-	//     application's that keploy could not place (AppLife) taints every
-	//     test since that application started, in this set or an earlier one
-	//     it served (--keep-app-alive), and one that outlives the application
-	//     every test since the run began.
-	//   - a test's own kind that is judged (CaptureLossKind.PerTest:
-	//     tls_handshake_failed, capture_unread, connection_unrecorded; the
-	//     other test's own kinds are not judged, CannotCapture, or evidence):
-	//     what the agent lost while this test ran, since the previous test
-	//     ended, for this test alone.
-	//   - real_uncaptured (class e, mock.real): the connections keploy could
-	//     neither capture nor relay as real that were undecided or used while
-	//     this test ran, counted for this test alone. One undecided across
-	//     several tests is charged to each; a test that never touched it is
-	//     not (§3.2 as amended for class e). keploy relays nothing of such a
-	//     connection, so no later test's calls escape capture through it.
-	// Empty with the switch off.
+	// CaptureIncomplete is,, what keploy's agent could not capture that is
+	// charged to this test, each of which fails it:
+	//   - An agent-life kind (pid_map_refused, app_subtree_untracked, and any
+	// Other kind): what the agent lost since the test set began, as this test
+	// ended. Such a loss taints the test running when it happened and every later
+	// test of the set (design v14 §3.2); a process of the application's that
+	// keploy could not place (AppLife) taints every test since that application
+	// started, in this set or an earlier one it served (--keep-app-alive), and
+	// one that outlives the application every test since the run began.
+	//   - A test's own kind that is judged (CaptureLossKind.PerTest:
+	// Tls_handshake_failed, capture_unread, connection_unrecorded; the other
+	// test's own kinds are not judged, CannotCapture, or evidence): what the
+	// agent lost while this test ran, since the previous test ended, for this
+	// test alone.
+	//   - Real_uncaptured (class e, mock.real): the connections keploy could
+	// Neither capture nor relay as real that were undecided or used while this
+	// test ran, counted for this test alone. One undecided across several tests
+	// is charged to each; a test that never touched it is not (§3.2 as amended
+	// for class e). keploy relays nothing of such a connection, so no later
+	// test's calls escape capture through it.
 	CaptureIncomplete CaptureLosses `json:"capture_incomplete,omitempty" yaml:"capture_incomplete,omitempty"`
 	// CaptureUnread says,, that keploy could not read
 	// whether its agent captured every call while this test ran (the count
@@ -448,13 +428,11 @@ type FailureInfo struct {
 	// verdict all the same (VerdictUnknown), nor has its set.
 	AnswerStalled string `json:"answer_stalled,omitempty" yaml:"answer_stalled,omitempty"`
 	// MappingStale says why an OBSOLETE test has no verdict: it answered
-	// differently from its recording while the dependency calls it made
-	// diverged from what its recorded mapping lists (a recorded mock of its
-	// mapping left unconsumed, or a mock outside it consumed). keploy cannot
-	// tell a regression from a stale mapping then, so the test is not
-	// judged, and neither is its set: never the silent pass an OBSOLETE once
-	// was (false-pass row 0). Set in older recordings, the only place
-	// a wrong answer is demoted.
+	// differently from its recording while the dependency calls it made diverged
+	// from what its recorded mapping lists (a recorded mock of its mapping left
+	// unconsumed, or a mock outside it consumed). keploy cannot tell a regression
+	// from a stale mapping then, so the test is not judged, and neither is its
+	// set: never the silent pass an OBSOLETE once was (false-pass row 0).
 	MappingStale string `json:"mapping_stale,omitempty" yaml:"mapping_stale,omitempty"`
 	// LearningNotKept says, in record's full round, why
 	// keploy did not keep what its agent learned on the mocks this test
@@ -478,13 +456,10 @@ type FailureInfo struct {
 const MappingStaleRemedy = "re-record the test-set, or run keploy test with --disable-mapping --update-test-mapping to replay it by recorded time and write its mapping afresh"
 
 // NotJudged is why the test has no verdict, whatever its status says: what
-// keploy could not read or check of it (UnmatchedCallsUnread,
-// TestMocksUnread, VariablesUnchecked, CaptureUnread, LearningNotKept), or
-// what it cannot capture at all (CannotCapture, decision 20), one reason
-// each.
-// Empty for a judged test. Each is set so a
-// result written without it is never unjudged, but for MappingStale, which is
-// set with it off, the only place a wrong answer is demoted to OBSOLETE.
+// keploy could not read or check of it (UnmatchedCallsUnread, TestMocksUnread,
+// VariablesUnchecked, CaptureUnread, LearningNotKept), or what it cannot
+// capture at all (CannotCapture, decision 20), one reason each. Empty for a
+// judged test.
 func (fi FailureInfo) NotJudged() []string {
 	var why []string
 	if fi.UnmatchedCallsUnread {
@@ -794,16 +769,8 @@ type UnmatchedCall struct {
 	// the call's (MadeAfter): the view keploy decided the miss under. A
 	// name, never a value.
 	MadeIn string `json:"made_in,omitempty" yaml:"made_in,omitempty"`
-	// ChargedTo names, the test whose end charged
-	// the call to it: the call counts against that test (CountsAgainstTest)
-	// and that test's evidence lists it. Empty for a call no test was
-	// charged with: one made before the test process claimed the run, one
-	// made outside every test (before the first, between two, or after the
-	// last), one that repeats a spent recording of the set's background
-	// (WindowOf), and every call without the switch. keploy mock's receipt
-	// lists those of them that count against a test
-	// (Receipt.UnchargedMisses), and the background misses no test's
-	// evidence lists (Receipt.BackgroundMisses).
+	// ChargedTo names, the test whose end charged the call to it: the call counts
+	// against that test (CountsAgainstTest) and that test's evidence lists it.
 	ChargedTo string `json:"charged_to,omitempty" yaml:"charged_to,omitempty"`
 	// WindowOf names, the test whose window a call
 	// was made in when keploy charged it to no test because it repeats a
@@ -1086,9 +1053,6 @@ const (
 	MissConcurrentConflict = "concurrent_conflict"
 )
 
-// The answers an answered call reports (UnmatchedCall.Answer,
-// MockMismatchReport.Answer, ReportAnswer): the first three under the proven
-// switch, the last two with it off.
 const (
 	// AnswerProvisional: record's full round paired the call with a recording
 	// another test owns and answered it with that recording.
@@ -1102,29 +1066,20 @@ const (
 	// request made before the write, consuming nothing. Nothing is learned
 	// from it; the report names it (BeforeWriteLines).
 	AnswerBeforeUnmadeWrite = "before_unmade_write"
-	// AnswerOtherID: in older recordings, no recording had the call's
-	// URL, and the call was answered with the recording of a URL that
-	// differs from it only at path segments or query values that look like
-	// ids (all digits, a uuid, long hex, a long token; a query's digit run
-	// of 10 or more), each of one shape on both sides: the recording of
-	// another call, GET /users/1 for GET /users/3, GET /orders?id=<uuid> for
-	// GET /orders?id=<another uuid>. ClosestMock names the recording, Diff
-	// names its call, and Differs the places (url.path.<i>,
-	// url.query.<name>). Where OutgoingOptions.DisableAutoURLDynamic is set,
-	// such a call is a miss instead.
+	// A query's digit run of 10 or more), each of one shape on both sides: the
+	// recording of another call, GET /users/1 for GET /users/3, GET
+	// /orders?id=<uuid> for GET /orders?id=<another uuid>. ClosestMock names the
+	// recording, Diff names its call, and Differs the places (url.path.<i>,
+	// url.query.<name>). Where OutgoingOptions.DisableAutoURLDynamic is set, such
+	// a call is a miss instead.
 	AnswerOtherID = "other_id"
-	// AnswerClosestBody: in older recordings, the call was answered
-	// with the recording whose request body is closest to the call's, of the
-	// recordings of its method and path, none of whose bodies is the call's
-	// outside its noise (keploy.yml's request-body noise and the noise the
-	// record learned; JSON compared field by field): the recording of
-	// another call. Where one recording of its method and path is left to
-	// serve it, only a field one of the two bodies holds and the other
-	// does not, outside that noise, makes it another call's; values alone
-	// that differ keep it served as the call's own, with no report.
-	// ClosestMock names the recording, Diff names its call,
-	// and Differs the body fields the call differs from it at ("body.ts"),
-	// or "body" for bodies with no fields to compare.
+	// JSON compared field by field): the recording of another call. Where one
+	// recording of its method and path is left to serve it, only a field one of
+	// the two bodies holds and the other does not, outside that noise, makes it
+	// another call's; values alone that differ keep it served as the call's own,
+	// with no report. ClosestMock names the recording, Diff names its call, and
+	// Differs the body fields the call differs from it at ("body.ts"), or "body"
+	// for bodies with no fields to compare.
 	AnswerClosestBody = "closest_body"
 	// AnswerHeaderExcused: the call was answered with its own recording after
 	// one or more outgoing request header or field differences ("header.<name>",
@@ -1134,11 +1089,8 @@ const (
 	// FieldReasons gives each field's rule and reason, and Diff summarizes
 	// the excusals.
 	AnswerHeaderExcused = "header_excused"
-	// AnswerHeaderAbsentTolerated: in older recordings and per-test
-	// TolerateAbsentHeaderKeys enabled, strict SchemaMatch left zero survivors
-	// and the call was answered by tolerating absent non-protected,
-	// non-discriminator recorded header keys. ClosestMock names the recording
-	// and Differs names "header.<key>" for each tolerated absent header key.
+	// ClosestMock names the recording and Differs names "header.<key>" for each
+	// tolerated absent header key.
 	AnswerHeaderAbsentTolerated = "header_absent_tolerated"
 )
 
@@ -1217,14 +1169,13 @@ type MockOutcome struct {
 	// counts" (an older agent, or hooks without PID maps), which a nil
 	// PIDMapRefusals alone cannot.
 	PIDMapRefusalsError string `json:"pidMapRefusalsError,omitempty"`
-	// Settled says that, the agent finished its end
-	// of the run (its hooks' AfterTestRun) before it read this account, as
-	// the CLI has it do where it can still reach the agent: an enterprise
-	// agent then writes the row of each process of the run it saw off the
-	// run's clock, the last test's among them. SettleError is why it could
-	// not. A CLI under the switch reads an account without Settled (an agent
-	// that failed it, or an older one) as a run the agent did not finish,
-	// and does not judge it. Without the switch neither is set.
+	// Settled says that, the agent finished its end of the run (its hooks'
+	// AfterTestRun) before it read this account, as the CLI has it do where it
+	// can still reach the agent: an enterprise agent then writes the row of each
+	// process of the run it saw off the run's clock, the last test's among them.
+	// SettleError is why it could not. A CLI reads an account without Settled (an
+	// agent that failed it, or an older one) as a run the agent did not finish,
+	// and does not judge it.
 	Settled     bool   `json:"settled,omitempty"`
 	SettleError string `json:"settleError,omitempty"`
 }
@@ -1491,8 +1442,8 @@ const (
 	// FailureInfo.UnmatchedCalls.
 	CallUnmatched FailureCategory = "UNMATCHED_CALL"
 	// CaptureIncompleteCategory: keploy's agent could not capture every call
-	// while this test or one before it in its test set ran, which fails it
-	//. The losses are in FailureInfo.CaptureIncomplete.
+	// while this test or one before it in its test set ran, which fails it.
+	// The losses are in FailureInfo.CaptureIncomplete.
 	CaptureIncompleteCategory FailureCategory = "CAPTURE_INCOMPLETE"
 	// TemplateVariable means a template variable place of the expected
 	// response was not satisfied by the answer (a {{capture ...}} that found

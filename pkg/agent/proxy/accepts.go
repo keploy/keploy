@@ -179,13 +179,12 @@ func (p *Proxy) noteMark(ln net.Listener, markErr error) {
 	}
 }
 
-// decideCounted records, once the canary has run and before the proxy says it
+// DecideCounted records, once the canary has run and before the proxy says it
 // is ready, whether the kernel counts the calls waiting for the proxy: the
 // listener is marked, the canary was counted, and, for a proxy that holds its
 // paired connections for their bytes (holdsPairedBytes), those bytes can be
 // read. A count lost later does not change it (a read that then cannot vouch
-// for every call says so: models.ErrProxyConnsUnsupported); with the switch
-// off a NAT'd connection does, for good (dropCounting).
+// for every call says so: models.ErrProxyConnsUnsupported).
 func (p *Proxy) decideCounted() {
 	if _, err := p.Accepted(); err != nil {
 		return

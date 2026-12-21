@@ -160,9 +160,8 @@ type Async struct {
 
 type Templatize struct {
 	TestSets []string `json:"testSets" yaml:"testSets" mapstructure:"testSets"`
-	// TestSetsFromCommandLine says TestSets is the command line's own
-	// (-t/--testsets), not keploy.yml's: in older recordings, only a
-	// name the command line gave that is not recorded is refused.
+	// TestSetsFromCommandLine says TestSets came from the command line
+	// (-t/--testsets) rather than keploy.yml.
 	TestSetsFromCommandLine bool `json:"-" yaml:"-" mapstructure:"-"`
 }
 
@@ -480,25 +479,23 @@ type Normalize struct {
 	EditedBy      string          `json:"-" yaml:"-" mapstructure:"-"`
 }
 
-// DefaultHealthPollTimeout is how long the pre-test wait asks for an HTTP
-// answer when test.healthPollTimeout is unset or non-positive (see
-// Test.HealthPollTimeout). It never ends the wait for the app to accept a
-// connection on its port: only the app's exit or the user's stop does.
+// It never ends the wait for the app to accept a connection on its port: only
+// the app's exit or the user's stop does.
 //
 // It lives here, not beside the gate, because the yaml default in
-// config/default.go and the code fallback are two sources of truth for the same
-// number and nothing else makes them agree — the same reasoning as
+// config/default.go and the code fallback are two sources of truth for the
+// same number and nothing else makes them agree — the same reasoning as
 // relay.DefaultConsumerStallGrace. config/default_test.go asserts the parsed
 // yaml against this constant, so changing one without the other fails a test
 // instead of silently shipping a keploy.yml that disagrees with the code.
 //
 // Three minutes, not one. The bound is paid ONLY by an app that is not yet
-// serving: a ready app satisfies the gate on its first probe, so raising it costs
-// a healthy run nothing. A cold application start on a loaded shared runner —
-// the condition the gate exists for — was measured at 17-28s for the process and
-// ~55s from spawn to first serve. Past it the wait settles for the app's TCP
-// accept and warns, so an over-generous value can never fail a run that would
-// otherwise pass.
+// serving: a ready app satisfies the gate on its first probe, so raising it
+// costs a healthy run nothing. A cold application start on a loaded shared
+// runner — the condition the gate exists for — was measured at 17-28s for the
+// process and ~55s from spawn to first serve. Past it the wait settles for the
+// app's TCP accept and warns, so an over-generous value can never fail a run
+// that would otherwise pass.
 const DefaultHealthPollTimeout = 3 * time.Minute
 
 // RedisConfig is keploy.yaml's redis block (enterprise-only: parsed here and
@@ -534,10 +531,8 @@ type Test struct {
 	HealthScheme      string              `json:"healthScheme" yaml:"healthScheme" mapstructure:"healthScheme"`                // optional override for the readiness probe scheme ("http" or "https"). Empty (the default) uses the scheme the recorded tests actually dial; only consulted when the app is probed over HTTP, and ignored entirely when healthUrl is set.
 	AppReadyProbeAddr string              `json:"appReadyProbeAddr" yaml:"appReadyProbeAddr" mapstructure:"appReadyProbeAddr"` // optional host:port TCP-polled after the --delay floor (bounded by healthPollTimeout) before firing the first test — the TCP-accept analog of healthUrl for apps with no HTTP health endpoint (e.g. a k8s replay pod's app Service, or a native app on a fixed port). Empty preserves the fixed --delay behavior. Unlike test.port it NEVER affects request routing; it is only a readiness probe.
 
-	// SelectedFromCommandLine says SelectedTests is the command line's own
-	// (-t/--test-sets), not keploy.yml's: in older recordings, only a
-	// name the command line gave that is not recorded is refused; one
-	// keploy.yml inherited is left out with a warning (Replayer.selectTestSets).
+	// SelectedFromCommandLine says SelectedTests came from the command line
+	// (-t/--test-sets) rather than keploy.yml (Replayer.selectTestSets).
 	SelectedFromCommandLine bool `json:"-" yaml:"-" mapstructure:"-"`
 
 	// APITimeoutSet says APITimeout is the user's own: --api-timeout, or
@@ -547,32 +542,25 @@ type Test struct {
 	// app's answer however long a loaded machine takes.
 	APITimeoutSet bool `json:"-" yaml:"-" mapstructure:"-"`
 
-	// DisableAppReadyProbe turns off the app-readiness probing that
-	// runs before the first test fires — the docker/compose
-	// published-port gates, AppReadyProbeAddr, and the resolved
-	// test-target fallback — and every other connect-then-close dial
-	// of the app's address: the reset re-send's readiness re-gate, and
-	// the wait of a test request the app refused. --health-url is still
-	// polled, as an explicit operator request rather than an inferred
-	// probe. For an app whose process keploy runs, its exit ends the
-	// waits, so they have no time limit: past HealthPollTimeout the
-	// health URL is polled on until it answers 2xx, saying every so
-	// often that it still waits, and a refused test request is sent
-	// again every so often instead of being preceded by a probe. For
-	// any other, the waits stay bounded: past HealthPollTimeout the
-	// fixed Delay, and the bounded re-sends of a refused request.
+	// DisableAppReadyProbe turns off the app-readiness probing that runs before
+	// the first test fires — the docker/compose published-port gates,
+	// AppReadyProbeAddr, and the resolved test-target fallback — and every other
+	// connect-then-close dial of the app's address: the reset re-send's readiness
+	// re-gate, and the wait of a test request the app refused. --health-url is
+	// still polled, as an explicit operator request rather than an inferred
+	// probe.
 	//
-	// It exists for embedders that drive replay as a library in an
-	// environment where a connect-then-close probe is DESTRUCTIVE.
-	// keploy/k8s-proxy is the motivating case: on its cluster-mode path
-	// the app is reached through a kubectl port-forward, and probing it
-	// can make kubelet's SPDY relay tear the session down ("lost
-	// connection to pod"), killing the app and agent forwards together.
+	// It exists for embedders that drive replay as a library in an environment
+	// where a connect-then-close probe is DESTRUCTIVE. keploy/k8s-proxy is the
+	// motivating case: on its cluster-mode path the app is reached through a
+	// kubectl port-forward, and probing it can make kubelet's SPDY relay tear the
+	// session down ("lost connection to pod"), killing the app and agent forwards
+	// together.
 	//
-	// Leaving a gate input unset is NOT a reliable way to express this:
-	// such a caller still sets Test.Host (it rewrites recorded request
-	// URLs), and the resolved-test-target fallback will reach for that
-	// address and probe it. Intent has to be stated, not inferred.
+	// Leaving a gate input unset is NOT a reliable way to express this: such a
+	// caller still sets Test.Host (it rewrites recorded request URLs), and the
+	// resolved-test-target fallback will reach for that address and probe it.
+	// Intent has to be stated, not inferred.
 	DisableAppReadyProbe   bool                `json:"disableAppReadyProbe" yaml:"disableAppReadyProbe" mapstructure:"disableAppReadyProbe"`
 	Host                   string              `json:"host" yaml:"host" mapstructure:"host"`
 	Port                   uint32              `json:"port" yaml:"port" mapstructure:"port"`
@@ -651,10 +639,9 @@ type Test struct {
 	// every mock (keploy record's auto-replay, whose sets were all just
 	// recorded).
 	LearnTests map[string]bool `json:"-" yaml:"-" mapstructure:"-"`
-	// MockNoiseDetection / MockNoiseStrict are the canonical spelling; the
-	// SchemaNoise* pair below is the previous one, kept so an existing
+	// The SchemaNoise* pair below is the previous one, kept so an existing
 	// keploy.yml keeps working. NormalizeMockNoise reconciles them — read via
-	// NoiseDetection() / NoiseStrict(), never off a field.
+	// NoiseDetection / NoiseStrict, never off a field.
 	MockNoiseStrict bool `json:"mockNoiseStrict" yaml:"mockNoiseStrict" mapstructure:"mockNoiseStrict"`
 	// Deprecated: use MockNoiseStrict.
 	SchemaNoiseStrict           bool          `json:"schemaNoiseStrict" yaml:"schemaNoiseStrict" mapstructure:"schemaNoiseStrict"`                                                   // replay-path enforcement: for a mock that already carries learned req_body_noise, match strictly — every request-body field must match except the learned-noise paths, so a non-noise drift fails the match. Left false on the auto-replay path so it can still learn noise leniently. Available to any parser implementing the shared schema-noise adapter.

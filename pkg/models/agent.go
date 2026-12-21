@@ -510,23 +510,21 @@ type ScopeTableReq struct {
 	SessionCalls *DeclaredSessionCalls `json:"sessionCalls,omitempty"`
 	Root         string                `json:"root,omitempty"`
 	Sets         map[string]SetTable   `json:"sets,omitempty"`
-	// Pool is, each key's pool slice: the names of
-	// the mocks recorded while no test was open, by the key of the claim
-	// then (PoolKeyNone for none, and for a mock recorded without a key).
-	// omitzero: an empty pool ({}) is sent, and means "serve no pool mock
-	// between tests"; only a nil one is left out (with the switch off).
+	// Pool is, each key's pool slice: the names of the mocks recorded while no
+	// test was open, by the key of the claim then (PoolKeyNone for none, and for
+	// a mock recorded without a key). omitzero: an empty pool ({}) is sent, and
+	// means "serve no pool mock between tests".
 	Pool map[string][]string `json:"pool,omitzero"`
-	// Windows is, the recorded window of every test
-	// of the set, the gated ones included: what keploy test's staging sends
-	// as MockFilterParams.RecordedWindows. keploy mock replay derives each
-	// from the set's mappings (the test's recorded begin and its own
-	// recordings), so the learn step tells a test's own recordings from
-	// another test's (integrations.TestWindows). With the switch off,
-	// keploy mock replay sends them too, derived the same way. Under either
-	// switch the agent reads them for the run's place (models.RunPlace) as
-	// RunWindows says: an answer recorded in a later test than its call is
-	// written once the replay reaches that test. Absent from an older CLI
-	// and from a set with no test: the agent then knows none.
+	// Windows is, the recorded window of every test of the set, the gated ones
+	// included: what keploy test's staging sends as
+	// MockFilterParams.RecordedWindows. keploy mock replay derives each from the
+	// set's mappings (the test's recorded begin and its own recordings), so the
+	// learn step tells a test's own recordings from another test's
+	// (integrations.TestWindows). Under either switch the agent reads them for
+	// the run's place (models.RunPlace) as RunWindows says: an answer recorded in
+	// a later test than its call is written once the replay reaches that test.
+	// Absent from an older CLI and from a set with no test: the agent then knows
+	// none.
 	Windows []TestWindow `json:"windows,omitempty"`
 	// Given is, the values each test gave when it
 	// was recorded (MappedTestCase.Given), by test ID: a replay's given is
@@ -985,10 +983,6 @@ type MockFilterParams struct {
 	// every other caller.
 	Variables []VariableBinding `json:"variables,omitempty"`
 
-	// Exact makes the call keploy test's exact serving, under the proven
-	// switch (design v14 §5.2): the agent stages nothing per test, and
-	// serves each test case exactly its own mocks. nil for every other
-	// caller, and always without the switch.
 	Exact *ExactServing `json:"exact,omitempty"`
 
 	// TestRequest is, on the filter that opens a test case in record's full
@@ -1075,11 +1069,9 @@ type MockFilterParams struct {
 	// refused with 422 on staging or pool calls.
 	ExcusedAbsentHeaderNames []string `json:"excusedAbsentHeaderNames,omitempty"`
 
-	// TolerateAbsentHeaderKeys opts the currently open test into the Pass-1
-	// guarded absent-header-key fallback tier in lax mode (off by default).
-	// Applies only outside Pass 2 (ModeVerification), or when no
-	// test is open. Only valid on filters that open a test
-	// (BeginsTestVariables == true); refused with 422 on staging or pool calls.
+	// Applies only outside Pass 2 (ModeVerification), or when no test is open.
+	// Only valid on filters that open a test (BeginsTestVariables == true);
+	// refused with 422 on staging or pool calls.
 	TolerateAbsentHeaderKeys bool `json:"tolerateAbsentHeaderKeys,omitempty" yaml:"tolerateAbsentHeaderKeys,omitempty"`
 }
 
@@ -1397,13 +1389,10 @@ const (
 	AbsentHeaderNamesAckV1     = "v1"
 )
 
-// TolerateAbsentHeaderKeysAckHeader is the /updatemockparams response header in
-// which an agent advertises that it understands
-// MockFilterParams.TolerateAbsentHeaderKeys (the Pass-1 guarded absent-header-key
-// fallback tier). It is a capability acknowledgement set on every accepted filter
-// ack — including filters that do not set the flag and agents running with
-// (which forces tolerance off). Callers must treat it as
-// "agent understands the field", never as "tolerance was applied".
+// It is a capability acknowledgement set on every accepted filter ack —
+// including filters that do not set the flag and agents running with (which
+// forces tolerance off). Callers must treat it as "agent understands the
+// field", never as "tolerance was applied".
 const (
 	TolerateAbsentHeaderKeysAckHeader = "X-Keploy-Tolerate-Absent-Header-Keys"
 	TolerateAbsentHeaderKeysAckV1     = "v1"

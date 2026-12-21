@@ -536,10 +536,7 @@ type GivenPlaces struct {
 	// answers: its recording holds an answer the word rule reads
 	// (holdsAnswer), where F may have given the application a word.
 	answers bool
-	// fView are the instants of the views of it that F's serves the read
-	// saw gave the application, read as answer is (Order.viewMoments):
-	// only, nil with it off.
-	fView []givenMoment
+	fView   []givenMoment
 }
 
 // PlacesOf is x as the offset rule and the word rule read it among the

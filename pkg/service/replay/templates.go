@@ -707,10 +707,9 @@ func (r *Replayer) failSetUnrun(ctx context.Context, testRunID, testSetID string
 	return nil
 }
 
-// requestVariables are the template variables tc's request sends, for the agent
-// to bind as tc begins (exact serving): a dependency call that the learn step
-// declared to use one is then asserted to send this run's value. None for a
-// set without templates, a test case that is not HTTP, or with the switch off.
+// RequestVariables are the template variables tc's request sends, for the
+// agent to bind as tc begins (exact serving): a dependency call that the learn
+// step declared to use one is then asserted to send this run's value.
 func requestVariables(run *templates.Run, tc *models.TestCase) []models.VariableBinding {
 	if run == nil || run.Empty() || tc == nil || tc.Kind != models.HTTP {
 		return nil

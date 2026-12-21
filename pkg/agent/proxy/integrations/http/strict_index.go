@@ -300,28 +300,27 @@ func storeReads(db integrations.MockMemDb) (perTest, session, combined []*models
 	return perTest, session, append(append(combined, perTest...), session...), nil
 }
 
-// strictIndexed answers, a call the strict pass
-// finds in its bucket of h's index of db's staging generation, for base (the
-// store db is held from: genIndexes.of), as strictServe would from a read.
-// served nil and retry false is no answer here: there is no index, the store
-// does not tell whose a recording is (integrations.TestOwner: every store
-// that serves under the switch does), or the call is a miss or a stateful
-// walk's miss, which a read decides (and names the closest recording of:
-// strictServe).
+// StrictIndexed answers, a call the strict pass finds in its bucket of h's
+// index of db's staging generation, for base (the store db is held from:
+// genIndexes.of), as strictServe would from a read. served nil and retry false
+// is no answer here: there is no index, the store does not tell whose a
+// recording is (integrations.TestOwner: every store that serves does), or the
+// call is a miss or a stateful walk's miss, which a read decides (and names
+// the closest recording of: strictServe).
 //
-// The recordings that declare variables (strictLook.variables) go through
-// the variable pass first, as matchCascade's read does: a hit is served as
-// there, and an answered stateful walk is the read's to report (no answer
-// here). A call no recording with variables answers goes on to the strict
-// pass's bucket, which a call whose variables did not hold in the recording
-// it fit may still find (exactOnly's comparison). scope is read before the
-// index, as matchCascade reads it before the pool.
+// The recordings that declare variables (strictLook.variables) go through the
+// variable pass first, as matchCascade's read does: a hit is served as there,
+// and an answered stateful walk is the read's to report (no answer here). A
+// call no recording with variables answers goes on to the strict pass's
+// bucket, which a call whose variables did not hold in the recording it fit
+// may still find (exactOnly's comparison). scope is read before the index, as
+// matchCascade reads it before the pool.
 //
-// retry is true when another connection took the recording first, or a
-// variable's bind met another's; the caller then reads the store. In the
-// exact view's verify mode the fits found through the index, and the
-// recordings the variable pass read, are compared with those of a read while
-// the generation holds, and a difference panics.
+// Retry is true when another connection took the recording first, or a
+// variable's bind met another's; the caller then reads the store. In the exact
+// view's verify mode the fits found through the index, and the recordings the
+// variable pass read, are compared with those of a read while the generation
+// holds, and a difference panics.
 func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrations.MockMemDb, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool) (served *models.Mock, retry bool, err error) {
 	owner, tells := db.(integrations.TestOwner)
 	if !tells {

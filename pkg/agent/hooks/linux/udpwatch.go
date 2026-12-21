@@ -104,10 +104,9 @@ type udpWatch struct {
 	drain *reportDrain
 }
 
-// startProvenUDP starts the UDP watch only, and
-// returns the agent-info flags that turn the kernel's side on: the programs
-// first, then the flag, so the kernel never registers what no reader drains.
-// With the switch off nothing is attached and no flag is returned.
+// StartProvenUDP starts the UDP watch only, and returns the agent-info flags
+// that turn the kernel's side on: the programs first, then the flag, so the
+// kernel never registers what no reader drains.
 func (h *Hooks) startProvenUDP(cg string) (uint32, error) {
 	w, err := startUDPWatch(&h.objects, cg)
 	if err != nil {

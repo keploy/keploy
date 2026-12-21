@@ -994,158 +994,142 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 	}
 
 	t.Run("ExpectContinueRefusedPinned", func(t *testing.T) {
-		mode := "1"
-		t.Run("PROVEN="+mode, func(t *testing.T) {
-			_ = mode
-			refused := makeHTTPWindowMock("refused-100", "POST", "http://api.internal/upload/big", `{"err":"too large"}`, base.Add(time.Hour))
-			refused.Spec.Metadata[models.MetadataExpectContinueRefused] = "true"
-			refused.Spec.HTTPReq.Header["Expect"] = "100-continue"
-			refused.Spec.HTTPReq.Header["Content-Length"] = "1024"
-			refused.Spec.HTTPResp.StatusCode = http.StatusRequestEntityTooLarge
-			pool := make([]*models.Mock, 0, 81)
-			for i := 0; i < 80; i++ {
-				pad := makeHTTPWindowMock(fmt.Sprintf("pad-%03d", i), "GET", fmt.Sprintf("http://api.internal/pad/%d", i), strings.Repeat("x", 1024), base.Add(time.Duration(i)*time.Millisecond))
-				pool = append(pool, pad)
-			}
-			pool = append(pool, refused)
+		refused := makeHTTPWindowMock("refused-100", "POST", "http://api.internal/upload/big", `{"err":"too large"}`, base.Add(time.Hour))
+		refused.Spec.Metadata[models.MetadataExpectContinueRefused] = "true"
+		refused.Spec.HTTPReq.Header["Expect"] = "100-continue"
+		refused.Spec.HTTPReq.Header["Content-Length"] = "1024"
+		refused.Spec.HTTPResp.StatusCode = http.StatusRequestEntityTooLarge
+		pool := make([]*models.Mock, 0, 81)
+		for i := 0; i < 80; i++ {
+			pad := makeHTTPWindowMock(fmt.Sprintf("pad-%03d", i), "GET", fmt.Sprintf("http://api.internal/pad/%d", i), strings.Repeat("x", 1024), base.Add(time.Duration(i)*time.Millisecond))
+			pool = append(pool, pad)
+		}
+		pool = append(pool, refused)
 
-			uMM, wMM := buildPair(t, pool, base, base.Add(time.Minute), 16<<10)
-			if !httpparser.HasExpectContinueRefusedForWindowTest(uMM) {
-				t.Fatal("baseline failed to detect Expect: 100-continue refused mock")
-			}
-			if !httpparser.HasExpectContinueRefusedForWindowTest(wMM) {
-				t.Fatal("windowed MockManager missed off-window Expect: 100-continue refused mock (must be permanently pinned)")
-			}
-			rCtx := httpparser.WithExpectContinueRefusedOnlyForWindowTest(context.Background())
-			hdrs := http.Header{
-				"Host":           {"api.internal"},
-				"Accept":         {"application/json"},
-				"Expect":         {"100-continue"},
-				"Content-Length": {"1024"},
-			}
-			uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(rCtx, "POST", "http://api.internal/upload/big", hdrs, nil, uMM, uMM, nil, false, false)
-			wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(rCtx, "POST", "http://api.internal/upload/big", hdrs, nil, wMM, wMM, nil, false, false)
-			if uErr != nil || wErr != nil || !uOk || !wOk || uStub.Name != "refused-100" || wStub.Name != "refused-100" {
-				t.Fatalf("refused match mismatch: unlim=(%v,%v,%v) win=(%v,%v,%v)", uOk, uStub, uErr, wOk, wStub, wErr)
-			}
-		})
+		uMM, wMM := buildPair(t, pool, base, base.Add(time.Minute), 16<<10)
+		if !httpparser.HasExpectContinueRefusedForWindowTest(uMM) {
+			t.Fatal("baseline failed to detect Expect: 100-continue refused mock")
+		}
+		if !httpparser.HasExpectContinueRefusedForWindowTest(wMM) {
+			t.Fatal("windowed MockManager missed off-window Expect: 100-continue refused mock (must be permanently pinned)")
+		}
+		rCtx := httpparser.WithExpectContinueRefusedOnlyForWindowTest(context.Background())
+		hdrs := http.Header{
+			"Host":           {"api.internal"},
+			"Accept":         {"application/json"},
+			"Expect":         {"100-continue"},
+			"Content-Length": {"1024"},
+		}
+		uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(rCtx, "POST", "http://api.internal/upload/big", hdrs, nil, uMM, uMM, nil, false, false)
+		wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(rCtx, "POST", "http://api.internal/upload/big", hdrs, nil, wMM, wMM, nil, false, false)
+		if uErr != nil || wErr != nil || !uOk || !wOk || uStub.Name != "refused-100" || wStub.Name != "refused-100" {
+			t.Fatalf("refused match mismatch: unlim=(%v,%v,%v) win=(%v,%v,%v)", uOk, uStub, uErr, wOk, wStub, wErr)
+		}
 	})
 
 	t.Run("EnvRewriteAutoPins", func(t *testing.T) {
 		t.Cleanup(func() { envrewrite.Register(nil, nil) })
 		envrewrite.Register(windowEnvRewriteMatcher{}, nil)
 
-		mode := "1"
-		t.Run("PROVEN="+mode, func(t *testing.T) {
-			_ = mode
-			rec := makeHTTPWindowMock("env-prod-item", "GET", "http://api.internal/tenant-prod/catalog", `{"items":[1]}`, base.Add(time.Hour))
-			pool := make([]*models.Mock, 0, 81)
-			for i := 0; i < 80; i++ {
-				pad := makeHTTPWindowMock(fmt.Sprintf("pad-env-%03d", i), "GET", fmt.Sprintf("http://api.internal/pad-env/%d", i), strings.Repeat("x", 1024), base.Add(time.Duration(i)*time.Millisecond))
-				pool = append(pool, pad)
-			}
-			pool = append(pool, rec)
+		rec := makeHTTPWindowMock("env-prod-item", "GET", "http://api.internal/tenant-prod/catalog", `{"items":[1]}`, base.Add(time.Hour))
+		pool := make([]*models.Mock, 0, 81)
+		for i := 0; i < 80; i++ {
+			pad := makeHTTPWindowMock(fmt.Sprintf("pad-env-%03d", i), "GET", fmt.Sprintf("http://api.internal/pad-env/%d", i), strings.Repeat("x", 1024), base.Add(time.Duration(i)*time.Millisecond))
+			pool = append(pool, pad)
+		}
+		pool = append(pool, rec)
 
-			uMM, wMM := buildPair(t, pool, base, base.Add(time.Minute), 16<<10)
-			rwCtx := models.WithEnvRewrites(context.Background(), []models.EnvRewrite{
-				{Key: "TENANT_ENV", Recorded: "tenant-prod", Replayed: "tenant-replay"},
-			})
-			hdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
-			uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(rwCtx, "GET", "http://api.internal/tenant-replay/catalog", hdrs, nil, uMM, uMM, nil, false, false)
-			wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(rwCtx, "GET", "http://api.internal/tenant-replay/catalog", hdrs, nil, wMM, wMM, nil, false, false)
-			if uErr != nil || wErr != nil || !uOk || !wOk || uStub.Name != "env-prod-item" || wStub.Name != "env-prod-item" {
-				t.Fatalf("envrewrite match mismatch: unlim=(%v,%v,%v) win=(%v,%v,%v)", uOk, uStub, uErr, wOk, wStub, wErr)
-			}
+		uMM, wMM := buildPair(t, pool, base, base.Add(time.Minute), 16<<10)
+		rwCtx := models.WithEnvRewrites(context.Background(), []models.EnvRewrite{
+			{Key: "TENANT_ENV", Recorded: "tenant-prod", Replayed: "tenant-replay"},
 		})
+		hdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
+		uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(rwCtx, "GET", "http://api.internal/tenant-replay/catalog", hdrs, nil, uMM, uMM, nil, false, false)
+		wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(rwCtx, "GET", "http://api.internal/tenant-replay/catalog", hdrs, nil, wMM, wMM, nil, false, false)
+		if uErr != nil || wErr != nil || !uOk || !wOk || uStub.Name != "env-prod-item" || wStub.Name != "env-prod-item" {
+			t.Fatalf("envrewrite match mismatch: unlim=(%v,%v,%v) win=(%v,%v,%v)", uOk, uStub, uErr, wOk, wStub, wErr)
+		}
 	})
 
 	t.Run("GiantCohort_RecordServedAbsentExcused_StrictAndLax", func(t *testing.T) {
-		mode := "1"
-		t.Run("PROVEN="+mode, func(t *testing.T) {
-			_ = mode
-			pool := make([]*models.Mock, 4200)
-			for i := 0; i < 4200; i++ {
-				m := makeHTTPWindowMock(fmt.Sprintf("giant-abs-%05d", i), "POST", "http://api.internal/v1/absent-giant", fmt.Sprintf(`{"id":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
-				m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
-				m.Spec.HTTPReq.Body = fmt.Sprintf(`{"seq":%d}`, i)
-				if i == 4199 {
-					m.Spec.HTTPReq.Header["X-Trace-Prop"] = "trace-val-4199"
-					m.Spec.Metadata[models.MetadataPropagatedHeaders] = "X-Trace-Prop"
-				}
-				pool[i] = m
+		pool := make([]*models.Mock, 4200)
+		for i := 0; i < 4200; i++ {
+			m := makeHTTPWindowMock(fmt.Sprintf("giant-abs-%05d", i), "POST", "http://api.internal/v1/absent-giant", fmt.Sprintf(`{"id":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
+			m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			m.Spec.HTTPReq.Body = fmt.Sprintf(`{"seq":%d}`, i)
+			if i == 4199 {
+				m.Spec.HTTPReq.Header["X-Trace-Prop"] = "trace-val-4199"
+				m.Spec.Metadata[models.MetadataPropagatedHeaders] = "X-Trace-Prop"
 			}
-			uMM, wMM := buildPair(t, pool, base, base.Add(10*time.Millisecond), 64<<10)
-			prop := map[string]string{"X-Trace-Prop": "trace-val-4199"}
-			uMM.SetOpenTestAbsentPropagated(prop)
-			wMM.SetOpenTestAbsentPropagated(prop)
+			pool[i] = m
+		}
+		uMM, wMM := buildPair(t, pool, base, base.Add(10*time.Millisecond), 64<<10)
+		prop := map[string]string{"X-Trace-Prop": "trace-val-4199"}
+		uMM.SetOpenTestAbsentPropagated(prop)
+		wMM.SetOpenTestAbsentPropagated(prop)
 
-			hdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}, "Content-Type": {"application/json"}}
-			body := []byte(`{"seq":4199}`)
-			uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(context.Background(), "POST", "http://api.internal/v1/absent-giant", hdrs, body, uMM, uMM, nil, false, false)
-			wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(context.Background(), "POST", "http://api.internal/v1/absent-giant", hdrs, body, wMM, wMM, nil, false, false)
-			if uErr != nil || wErr != nil || !uOk || !wOk || uStub.Name != "giant-abs-04199" || wStub.Name != "giant-abs-04199" {
-				t.Fatalf("giant absent match mismatch: unlim=(%v,%v,%v) win=(%v,%v,%v)", uOk, uStub, uErr, wOk, wStub, wErr)
-			}
-			hasExcused := func(mm *proxy.MockManager, name string) bool {
-				for _, st := range mm.GetConsumedMocks() {
-					if st.Name == name {
-						for _, k := range st.ExcusedAbsentHeaders {
-							if strings.EqualFold(k, "X-Trace-Prop") {
-								return true
-							}
+		hdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}, "Content-Type": {"application/json"}}
+		body := []byte(`{"seq":4199}`)
+		uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(context.Background(), "POST", "http://api.internal/v1/absent-giant", hdrs, body, uMM, uMM, nil, false, false)
+		wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(context.Background(), "POST", "http://api.internal/v1/absent-giant", hdrs, body, wMM, wMM, nil, false, false)
+		if uErr != nil || wErr != nil || !uOk || !wOk || uStub.Name != "giant-abs-04199" || wStub.Name != "giant-abs-04199" {
+			t.Fatalf("giant absent match mismatch: unlim=(%v,%v,%v) win=(%v,%v,%v)", uOk, uStub, uErr, wOk, wStub, wErr)
+		}
+		hasExcused := func(mm *proxy.MockManager, name string) bool {
+			for _, st := range mm.GetConsumedMocks() {
+				if st.Name == name {
+					for _, k := range st.ExcusedAbsentHeaders {
+						if strings.EqualFold(k, "X-Trace-Prop") {
+							return true
 						}
 					}
 				}
-				return false
 			}
-			if !hasExcused(uMM, "giant-abs-04199") {
-				t.Fatalf("baseline did not record ExcusedAbsentHeaders for giant-abs-04199: %+v", uMM.GetConsumedMocks())
-			}
-			if !hasExcused(wMM, "giant-abs-04199") {
-				t.Fatalf("windowed giant claim missed ExcusedAbsentHeaders for giant-abs-04199: %+v", wMM.GetConsumedMocks())
-			}
-		})
+			return false
+		}
+		if !hasExcused(uMM, "giant-abs-04199") {
+			t.Fatalf("baseline did not record ExcusedAbsentHeaders for giant-abs-04199: %+v", uMM.GetConsumedMocks())
+		}
+		if !hasExcused(wMM, "giant-abs-04199") {
+			t.Fatalf("windowed giant claim missed ExcusedAbsentHeaders for giant-abs-04199: %+v", wMM.GetConsumedMocks())
+		}
 	})
 
 	t.Run("ExpectContinueRefusedGiant_AutoPinsForOrderHook", func(t *testing.T) {
-		mode := "1"
-		t.Run("PROVEN="+mode, func(t *testing.T) {
-			_ = mode
-			pool := make([]*models.Mock, 0, 4281)
-			for i := 0; i < 80; i++ {
-				pad := makeHTTPWindowMock(fmt.Sprintf("pad-exp-%03d", i), "GET", fmt.Sprintf("http://api.internal/pad-exp/%d", i), strings.Repeat("x", 1024), base.Add(time.Duration(i)*time.Millisecond))
-				pool = append(pool, pad)
-			}
-			for i := 0; i < 4200; i++ {
-				m := makeHTTPWindowMock(fmt.Sprintf("acc-%05d", i), "POST", "http://api.internal/upload/giant", `{"ok":true}`, base.Add(time.Hour+time.Duration(i+1)*time.Millisecond))
-				m.Spec.HTTPReq.Header["Expect"] = "100-continue"
-				m.Spec.HTTPReq.Header["Content-Length"] = "16"
-				m.Spec.HTTPReq.Body = "0123456789abcdef"
-				pool = append(pool, m)
-			}
-			// Refused mock recorded AFTER the 4200 off-window accepted mocks:
-			// the earlier accepted mocks must preempt the refusal via
-			// withRefusedExpectOrderHook (requiring giant auto-pin).
-			refused := makeHTTPWindowMock("refused-late", "POST", "http://api.internal/upload/giant", `{"err":"denied"}`, base.Add(time.Hour+10*time.Second))
-			refused.Spec.Metadata[models.MetadataExpectContinueRefused] = "true"
-			refused.Spec.HTTPReq.Header["Expect"] = "100-continue"
-			refused.Spec.HTTPReq.Header["Content-Length"] = "16"
-			refused.Spec.HTTPResp.StatusCode = http.StatusForbidden
-			pool = append(pool, refused)
+		pool := make([]*models.Mock, 0, 4281)
+		for i := 0; i < 80; i++ {
+			pad := makeHTTPWindowMock(fmt.Sprintf("pad-exp-%03d", i), "GET", fmt.Sprintf("http://api.internal/pad-exp/%d", i), strings.Repeat("x", 1024), base.Add(time.Duration(i)*time.Millisecond))
+			pool = append(pool, pad)
+		}
+		for i := 0; i < 4200; i++ {
+			m := makeHTTPWindowMock(fmt.Sprintf("acc-%05d", i), "POST", "http://api.internal/upload/giant", `{"ok":true}`, base.Add(time.Hour+time.Duration(i+1)*time.Millisecond))
+			m.Spec.HTTPReq.Header["Expect"] = "100-continue"
+			m.Spec.HTTPReq.Header["Content-Length"] = "16"
+			m.Spec.HTTPReq.Body = "0123456789abcdef"
+			pool = append(pool, m)
+		}
+		// Refused mock recorded AFTER the 4200 off-window accepted mocks:
+		// the earlier accepted mocks must preempt the refusal via
+		// withRefusedExpectOrderHook (requiring giant auto-pin).
+		refused := makeHTTPWindowMock("refused-late", "POST", "http://api.internal/upload/giant", `{"err":"denied"}`, base.Add(time.Hour+10*time.Second))
+		refused.Spec.Metadata[models.MetadataExpectContinueRefused] = "true"
+		refused.Spec.HTTPReq.Header["Expect"] = "100-continue"
+		refused.Spec.HTTPReq.Header["Content-Length"] = "16"
+		refused.Spec.HTTPResp.StatusCode = http.StatusForbidden
+		pool = append(pool, refused)
 
-			uMM, wMM := buildPair(t, pool, base, base.Add(time.Millisecond), 64<<10)
-			rCtx := httpparser.WithExpectContinueRefusedOnlyForWindowTest(context.Background())
-			hdrs := http.Header{
-				"Host":           {"api.internal"},
-				"Accept":         {"application/json"},
-				"Expect":         {"100-continue"},
-				"Content-Length": {"16"},
-			}
-			uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(rCtx, "POST", "http://api.internal/upload/giant", hdrs, nil, uMM, uMM, nil, false, false)
-			wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(rCtx, "POST", "http://api.internal/upload/giant", hdrs, nil, wMM, wMM, nil, false, false)
-			if uErr != nil || wErr != nil || uOk || wOk {
-				t.Fatalf("expected earlier accepted mock to preempt refused-late in both arms: unlim=(%v,%v,%v) win=(%v,%v,%v)", uOk, uStub, uErr, wOk, wStub, wErr)
-			}
-		})
+		uMM, wMM := buildPair(t, pool, base, base.Add(time.Millisecond), 64<<10)
+		rCtx := httpparser.WithExpectContinueRefusedOnlyForWindowTest(context.Background())
+		hdrs := http.Header{
+			"Host":           {"api.internal"},
+			"Accept":         {"application/json"},
+			"Expect":         {"100-continue"},
+			"Content-Length": {"16"},
+		}
+		uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(rCtx, "POST", "http://api.internal/upload/giant", hdrs, nil, uMM, uMM, nil, false, false)
+		wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(rCtx, "POST", "http://api.internal/upload/giant", hdrs, nil, wMM, wMM, nil, false, false)
+		if uErr != nil || wErr != nil || uOk || wOk {
+			t.Fatalf("expected earlier accepted mock to preempt refused-late in both arms: unlim=(%v,%v,%v) win=(%v,%v,%v)", uOk, uStub, uErr, wOk, wStub, wErr)
+		}
 	})
 }

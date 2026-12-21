@@ -534,15 +534,14 @@ func (ys *MockYaml) prunePass(ctx context.Context, at os.FileInfo, path, mockFil
 	return st, pinned, rw.commitLive(lock, pinned)
 }
 
-// updateMocksGob implements RemoveUnusedMocks for mocks.gob. The
-// filter decision matches the YAML path exactly (keep config mocks,
-// mocks named in mockNames, post-replay mocks, and startup mocks
-// recorded before startupCutoffTime — prune everything else). The
-// rewrite rules are different because gob doesn't support append: the
-// kept mocks are streamed into a fresh single-encoder stream with the magic
-// header, which replaces the file once complete. An existing gob writer
-// on this MockYaml must be quiesced before we touch the file so a
-// concurrent InsertMock doesn't race the truncate-and-rewrite.
+// The filter decision matches the YAML path exactly (keep config mocks, mocks
+// named in mockNames, post-replay mocks, and startup mocks recorded before
+// startupCutoffTime — prune everything else). The rewrite rules are different
+// because gob doesn't support append: the kept mocks are streamed into a fresh
+// single-encoder stream with the magic header, which replaces the file once
+// complete. An existing gob writer on this MockYaml must be quiesced before we
+// touch the file so a concurrent InsertMock doesn't race the truncate-and-
+// rewrite.
 func (ys *MockYaml) updateMocksGob(ctx context.Context, testSetID, gobPath string, mockNames map[string]models.MockState, pruneBefore, startupCutoffTime time.Time) error {
 	ys.Logger.Debug("pruning unused mocks (gob)",
 		zap.Any("consumedMocks", mockNames),
@@ -669,13 +668,11 @@ func (ys *MockYaml) PersistLearned(ctx context.Context, testSetID string, mockSt
 	return ys.persistLearned(ctx, testSetID, mockStates)
 }
 
-// mergedOnto merges st onto mock (mergeLearned) and returns what it added
-// and whether it changed the mock. a merge can change
-// a mock and add nothing: an answer place on a variable the mock has, an echo
-// or a clock read that no longer holds, noise at a variable's place dropped;
-// the merge changes only the mock's variables and its request noise, which
-// are compared. Without the switch what it adds decides, as before (noise
-// only merges, and only a new place changes it).
+// MergedOnto merges st onto mock (mergeLearned) and returns what it added and
+// whether it changed the mock. a merge can change a mock and add nothing: an
+// answer place on a variable the mock has, an echo or a clock read that no
+// longer holds, noise at a variable's place dropped; the merge changes only
+// the mock's variables and its request noise, which are compared.
 func mergedOnto(mock *models.Mock, st models.MockState, binds models.MockVariables) ([]string, bool) {
 	vars, noise := mock.Spec.Variables.Clone(), learn.MergeReqBodyNoise(nil, mock.Spec.ReqBodyNoise)
 	a := mergeLearned(mock, st, binds)

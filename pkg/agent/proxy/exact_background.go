@@ -123,18 +123,17 @@ func (b *backgroundState) inPool(name string) bool {
 
 // StageExactBackground opens a set's staging under rules, before any view of
 // the staging is installed: the previous set's background goes, and when rules
-// is models.RecordedWithS12Routing () the views the
-// staging installs before its background is named (ServeExactBackground) read
-// the set as served by them (BackgroundCursorOf, RoundSnapshot.Background),
-// so a call those views refuse is never told the set was recorded without
-// proven routing. With the switch off the settling background is kept too,
-// and servedBackground serves it to no view and no read. Such a view names no recording of the background, since
-// the trees still hold the previous set's, whose names may be this set's
-// (names are unique only within a set), and pairs nothing (pairing). Any
-// other rules are today's, as ServeExactBackground's. Whatever the rules, a
-// view installed from now until ServeExactBackground settles the set is a
-// staging view: a call it refuses is told it was refused while the set's
-// mocks were being staged (exactMissStaging). It installs no view itself.
+// is models.RecordedWithS12Routing the views the staging installs before its
+// background is named (ServeExactBackground) read the set as served by them
+// (BackgroundCursorOf, RoundSnapshot.Background), so a call those views refuse
+// is never told the set was recorded without proven routing. Such a view names
+// no recording of the background, since the trees still hold the previous
+// set's, whose names may be this set's (names are unique only within a set),
+// and pairs nothing (pairing). Any other rules are today's, as
+// ServeExactBackground's. Whatever the rules, a view installed from now until
+// ServeExactBackground settles the set is a staging view: a call it refuses is
+// told it was refused while the set's mocks were being staged
+// (exactMissStaging). It installs no view itself.
 func (m *MockManager) StageExactBackground(rules string) {
 	m.exact.staging.Store(true)
 	if rules == models.RecordedWithS12Routing {
@@ -383,7 +382,7 @@ func (m *MockManager) inUnfilteredKind(kind models.Kind, name string) bool {
 	return false
 }
 
-// servedBackground is the one place in the manager that decides whether it
+// ServedBackground is the one place in the manager that decides whether it
 // serves its set's background (ServeExactBackground) by the background rules,
 // and so whether a call takes the exact background path. v is the exact view
 // being installed (installExactWith), which keeps the answer as exactView.bg
@@ -393,27 +392,24 @@ func (m *MockManager) inUnfilteredKind(kind models.Kind, name string) bool {
 // (consumeUnsetBackground). Nothing else reads m.exact.bg. A scopedMockDb
 // reads its manager through those methods, so the run's manager, each test
 // worker's (ServeInstance) and every scoped view of one decide by this alone.
-// Outside the manager, S12Background, ConsumeRefused and InBackground read
-// the answer through BackgroundCursor and InBackground; OwnRepeatRead and the
-// HTTP matcher keep their switch-on behavior and, with the switch off, act
-// only where S12Background says this predicate serves the background.
-// ExactServing reads only whether an exact view is armed.
+// Outside the manager, S12Background, ConsumeRefused and InBackground read the
+// answer through BackgroundCursor and InBackground. ExactServing reads only
+// whether an exact view is armed.
 //
 // It returns the background, and whether a call takes the exact background
 // path for it now (exact):
-//   - an exact view serves the background by the
-//     rules, a settling background too; with no exact view, nothing does
-//     (the agent arms the view before it names the background).
-//   - With the switch off, an exact view never does: a manager that serves
-//     exactly (a test worker's) reads S12Background, InBackground,
-//     ConsumeRefused and OwnRepeatRead as it does for a set without a
-//     background. With no exact view (one test process), the settled
-//     background is served by the rules to the background passes inside an
-//     open test only (exact); a test's own calls keep today's matching, since
-//     ExactServing stays false. Outside a test it is returned with exact
-//     false: a pool recording an evicting door consumes then through today's
-//     doors is spent for the background (consumeUnsetBackground), and
-//     nothing else reads it.
+//   - An exact view serves the background by the
+//
+// Rules, a settling background too; with no exact view, nothing does (the
+// agent arms the view before it names the background).
+// Exactly (a test worker's) reads S12Background, InBackground, ConsumeRefused
+// and OwnRepeatRead as it does for a set without a background. With no exact
+// view (one test process), the settled background is served by the rules to
+// the background passes inside an open test only (exact); a test's own calls
+// keep today's matching, since ExactServing stays false. Outside a test it is
+// returned with exact false: a pool recording an evicting door consumes then
+// through today's doors is spent for the background (consumeUnsetBackground),
+// and nothing else reads it.
 func (m *MockManager) servedBackground(v *exactView) (bg *backgroundState, exact bool) {
 	bg = m.exact.bg.Load()
 	if bg == nil {

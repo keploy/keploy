@@ -307,11 +307,11 @@ func buildJUnitSuiteOf(name string, rep *models.TestReport, explained bool) juni
 			})
 		}
 	}
-	// A set run under the switch that is INTERNAL_ERR for a reason no test
-	// carries (its capture count or its mock.real destinations could not be
-	// read, a result could not be written, its run ended part-way) has no
-	// verdict, whatever its cases say: a case of its own, an <error>, says
-	// so with the set's reason, as its NDJSON lines do.
+	// A set run that is INTERNAL_ERR for a reason no test carries (its capture
+	// count or its mock.real destinations could not be read, a result could not
+	// be written, its run ended part-way) has no verdict, whatever its cases say:
+	// a case of its own, an <error>, says so with the set's reason, as its NDJSON
+	// lines do.
 	if rep.Proven && rep.Status == string(models.TestSetStatusInternalErr) {
 		suite.Tests++
 		suite.Errors++
@@ -396,12 +396,12 @@ func buildJUnitSuiteOf(name string, rep *models.TestReport, explained bool) juni
 			},
 		})
 	}
-	// A set whose status fails the run (it failed, its app halted or
-	// faulted, keploy erred or a script faulted part-way, it had no tests to
-	// run) is never a green suite, with the switch on or off: when no case of
-	// it failed or is in error (the cases it ran passed, the rest never ran),
-	// a case of its own, an <error>, says the set did not pass, with its
-	// reason. Such a suite read green while the run exited non-zero.
+	// A set whose status fails the run (it failed, its app halted or faulted,
+	// keploy erred or a script faulted part-way, it had no tests to run) is never
+	// a green suite or off: when no case of it failed or is in error (the cases
+	// it ran passed, the rest never ran), a case of its own, an <error>, says the
+	// set did not pass, with its reason. Such a suite read green while the run
+	// exited non-zero.
 	if setFailsRun(rep.Status) && suite.Failures == 0 && suite.Errors == 0 && !explained {
 		suite.Tests++
 		suite.Errors++
@@ -454,10 +454,9 @@ func splitHeld(calls []models.UnmatchedCall) (outside, held []models.UnmatchedCa
 // carries, failed with the reason (buildJUnitSuite).
 const junitCaptureCase = "keploy capture"
 
-// junitVerdictCase is a suite's set-level verdict case: NotJudged (a set run
-// under the switch that keploy could not judge) or TestSetNotPassed (a set
-// that failed the run while no case of it failed). At most one per suite
-// (buildJUnitSuite).
+// JunitVerdictCase is a suite's set-level verdict case: NotJudged (a set run
+// that keploy could not judge) or TestSetNotPassed (a set that failed the run
+// while no case of it failed). At most one per suite (buildJUnitSuite).
 const junitVerdictCase = "keploy verdict"
 
 // notJudgedSetMessage is its <error message>.
@@ -503,8 +502,8 @@ func redCase(t models.TestResult) bool {
 // failed with the reason (buildJUnitSuite).
 const junitRealCase = "keploy mock.real"
 
-// buildFailure is a failed case's <failure>, naming the proven model's
-// evidence when the switch is on now (failureOf).
+// BuildFailure is a failed case's <failure>, naming the proven model's
+// evidence when is on now (failureOf).
 func buildFailure(t models.TestResult) *junitFailure {
 	return failureOf(t, true)
 }

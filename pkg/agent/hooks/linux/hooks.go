@@ -74,12 +74,10 @@ type Hooks struct {
 	// unix is the AF_UNIX connect report (unixconn.go), under unixMu.
 	unixMu sync.Mutex
 	unix   *unixConn
-	// udp is Exact serving's UDP watch (udpwatch.go), under udpMu; nil
-	// with the switch off.
+	// Udp is Exact serving's UDP watch (udpwatch.go), under udpMu.
 	udpMu sync.Mutex
 	udp   *udpWatch
-	// ready is Exact serving's readiness watch (readywatch.go), under
-	// readyMu; nil with the switch off.
+	// Ready is Exact serving's readiness watch (readywatch.go), under readyMu.
 	readyMu sync.Mutex
 	ready   *readyWatch
 	// clientPIDNS is the pid namespace the registered client said it runs

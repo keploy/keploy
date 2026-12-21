@@ -389,25 +389,25 @@ func describeTestSetVerdict(status models.TestSetStatus, testCaseResults []model
 	}
 }
 
-// scoredNothing reports whether a test-set loaded test cases and produced no
-// outcome for a single one of them: nothing passed, nothing failed, nothing was
-// ignored, nothing was marked obsolete.
+// ScoredNothing reports whether a test-set loaded test cases and produced no
+// outcome for a single one of them: nothing passed, nothing failed, nothing
+// was ignored, nothing was marked obsolete.
 //
-// testSetStatus starts at PASSED and is only ever downgraded, so such a run
+// TestSetStatus starts at PASSED and is only ever downgraded, so such a run
 // reaches the report still PASSED and is published as a green suite. Observed
-// on enterprise pipeline 9321: a dependency crashed the compose stack, keploy's
-// bring-up retry replaced the agent container so its mocks were gone, every
-// request timed out against the readiness ceiling, and the run printed
+// on enterprise pipeline 9321: a dependency crashed the compose stack,
+// keploy's bring-up retry replaced the agent container so its mocks were gone,
+// every request timed out against the readiness ceiling, and the run printed
 // "Total tests: 4, passed 0, failed 0" and exited 0. Nothing was verified, and
 // nothing said so.
 //
 // All FOUR counters, because each of the other three means the tests did run:
-//   - ignored: the user asked for those to be skipped.
-//   - obsolete: with StrictFailure off, a mock-set mismatch demotes a test that
-//     executed and answered. An all-obsolete set is drifted mocks, not a dead
-//     app — and calling it APP_FAULT would abort the remaining test-sets on the
-//     native and docker-run paths (shouldAbortTestRun), turning a re-record
-//     nudge into a halted run.
+//   - Ignored: the user asked for those to be skipped.
+//
+// Executed and answered. An all-obsolete set is drifted mocks, not a dead app
+// — and calling it APP_FAULT would abort the remaining test-sets on the native
+// and docker-run paths (shouldAbortTestRun), turning a re-record nudge into a
+// halted run.
 //
 // A set with no test cases at all is NOT this: it returns earlier as
 // NO_TESTS_TO_RUN, which is an honest answer to an honest question.
@@ -503,11 +503,8 @@ func (r *Replayer) mockOutgoingForTestSet(ctx context.Context, testSetID string,
 	// recorded consumed and nobody drained is the previous set's, which the
 	// set's staging drops (models.OutgoingOptions.StartsTestSet).
 	opts.StartsTestSet = true
-	// keploy test judges what each set's end read files only under the
-	// exact serving (unclaimedCalls; with it off the read names what it
-	// returns and fails nothing, readAfterLastTest): the agent's parsers may
-	// hold a call for a later test of the set only then
-	// (models.OutgoingOptions.ReadsSetEnds).
+	// Keploy test judges what each set's end read files only under the exact
+	// serving (unclaimedCalls.
 	opts.ReadsSetEnds = true
 	if r.config != nil && r.config.Test.KeepAppAlive {
 		opts.KeepAppAlive = true
@@ -589,11 +586,7 @@ type Replayer struct {
 	// drainClock is the clock the teardown's drains measure a stall on
 	// (teardownDrain): nil, keploy's own runnable time; a test drives its
 	// own.
-	drainClock stall.Clock
-	// unattributedSets are, in older recordings, the test sets of this
-	// run with a test whose misses keploy could not all read
-	// (MissesUnattributed): nothing may learn noise from them, which the
-	// run's end says by name.
+	drainClock       stall.Clock
 	unattributedMu   sync.Mutex
 	unattributedSets map[string]bool
 	// notJudgedSets are the test sets of this run that ended not judged
@@ -661,20 +654,16 @@ type Replayer struct {
 	// the app's container of a compose stack kept across sets, which the
 	// next set starts again (P101-c).
 	composeAppStopped bool
-	// keepAliveStop stops the application --keep-app-alive started once for
-	// the run (natively, or with docker run), waits for it, and says why it
-	// had to kill it, "" when it did not (P101-c). The last set's final
-	// attempt calls it before its end's read: the
-	// read that judges the set, with it off the read of the calls the app
-	// made after the run's last test, after the set's post-script
-	// (stopForSetEndRead). nil otherwise (docker compose).
+	// KeepAliveStop stops the application --keep-app-alive started once for the
+	// run (natively, or with docker run), waits for it, and says why it had to
+	// kill it, "" when it did not (P101-c).
 	keepAliveStop func() string
 
 	// exact is the set being replayed's exact serving, under the proven
 	// switch (exact.go); nil otherwise.
 	exact *exactPlan
-	// ignoredSaid holds the settings said ignored under the switch
-	// (noteIgnored), each once per run.
+	// IgnoredSaid holds the settings said ignored (noteIgnored), each once per
+	// run.
 	ignoredSaid sync.Map
 
 	// readySince is the agent's count of listens read before this set's
@@ -1651,18 +1640,12 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 					delete(setStopLogs, testSet)
 				}
 			case models.TestSetStatusUserAbort:
-				// A Ctrl+C does not un-fail the tests that already ran, nor
-				// pass a test that got no verdict before it: the defer at
-				// the top of Start records them.
+				// A Ctrl+C does not un-fail the tests that already ran, nor pass a test
+				// that got no verdict before it: the defer at the top of Start records
+				// them.
 				//
-				// It stays a nil return. in older recordings a run
-				// interrupted with nothing wrong yet, once a test got its
-				// verdict, still exits 0 -- cancelled is not failed, and that
-				// is the contract the rest of the CLI is built on (the
-				// enterprise binary reads its own `interrupted` reason for
-				// the same distinction). A run stopped before any test got a
-				// verdict tested nothing, and exits 128+N, and under the
-				// switch so does any run stopped before its verdict
+				// A run stopped before any test got a verdict tested nothing, and exits
+				// 128+N, and so does any run stopped before its verdict
 				// (armStoppedRunExitCode).
 				r.reportDB.ClearTestCaseResults(ctx, testRunID, testSet)
 				return nil
@@ -1753,8 +1736,8 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 	verdictReached = true
 	// A run none of whose tests got a verdict (every test set, or every test,
 	// ignored or quarantined) verified nothing, so it does not pass, as a run
-	// with no tests to run does not. With the switch on or off: its exit code
-	// was 0. A run that failed already says why.
+	// with no tests to run does not. Or off: its exit code was 0. A run that
+	// failed already says why.
 	r.completeTestReportMu.RLock()
 	judged := r.totalTestPassed + r.totalTestFailed + r.totalTestObsolete
 	failedTestCount := r.totalTestFailed
@@ -2666,10 +2649,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// composeRestart, set, starts this set's compose app again, which the
 	// last set's end stopped, once the set is staged on the agent.
 	var composeRestart composeAppStopper
-	// composeHalted: the set's end found its compose app exited on its own
-	// (models.ErrAppExitedOnItsOwn), its exit taking keploy's agent down
-	// with the stack: its end is not read, and under the switch, which
-	// stops it before the set is judged, the set is APP_HALTED.
+	// ComposeHalted: the set's end found its compose app exited on its own
+	// (models.ErrAppExitedOnItsOwn), its exit taking keploy's agent down with the
+	// stack: its end is not read, and which stops it before the set is judged,
+	// the set is APP_HALTED.
 	composeHalted := false
 	// appStopKilled is that why, as the app's run returned it; read once the
 	// run has returned. appLeftRunning is what of the app its stop left
@@ -2950,20 +2933,16 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 
 	if r.instrument && cmdType == utils.DockerCompose {
-		// Under the switch keploy stops the app's container at the set's
-		// end, its stack running on (keploy's agent among it), and reads the
-		// set's end from the live agent (P101-c), as P101-b does for an app
-		// it starts per set. A stack kept across sets has the app started
-		// again here, its pids marked afresh and its readiness waited for.
+		// Keploy stops the app's container at the set's end, its stack running on
+		// (keploy's agent among it), and reads the set's end from the live agent
+		// (P101-c), as P101-b does for an app it starts per set. A stack kept across
+		// sets has the app started again here, its pids marked afresh and its
+		// readiness waited for.
 		//
-		// With the switch off keploy stops the app's container the same
-		// way, its stack running on, but after the set's post-script, which
-		// runs with the app up, and before the set's report: the read for
-		// the report then takes the calls the app made as it stopped
-		// (stopForSetEndRead). Only a set after which no other set or
-		// attempt is served by the app is stopped: one the stack brings up
-		// for itself, or the run's last set that runs (noLaterSetRuns) on an
-		// attempt no other follows, as --keep-app-alive's app is stopped.
+		// Only a set after which no other set or attempt is served by the app is
+		// stopped: one the stack brings up for itself, or the run's last set that
+		// runs (noLaterSetRuns) on an attempt no other follows, as --keep-app-
+		// alive's app is stopped.
 		stopper, ok := r.instrumentation.(composeAppStopper)
 		// The app is started again below, once this set is staged on the
 		// agent and its pids are marked (composeRestart), as compose starts
@@ -3544,21 +3523,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 		return models.TestSetStatusUserAbort
 	}
-	// runEnded reports whether the run's context (ctx) has ended for its
-	// user's stop (Ctrl+C, SIGTERM), whatever the switch, or for the exit of
-	// the application kept across its sets (--keep-app-alive), and the status
-	// the set takes for it: an end of the set's own that came first
-	// (endedFirst), else USER_ABORT for the stop and the exit's for the exit
-	// (stoppedSetStatus, which notes the exit for the run's stop reason). The
-	// test loops stop before their next test on it, and the set's end reads
-	// it. The set's watch records the same, but on a goroutine of its own
-	// that nothing orders before the next test starts: without this, a test
-	// could be sent after the user's stop or to an application that had
-	// exited, and the set end FAILED or USER_ABORT by scheduling. It reads
-	// the run's context, not the set's: the watch of a per-set application
-	// cancels the set's as that application exits, and that end is the
-	// watch's to name. A test whose request the stop cut short keeps the
-	// verdict endedPartWay gives it: none under the switch, FAILED without it.
+	// RunEnded reports whether the run's context (ctx) has ended for its user's
+	// stop (Ctrl+C, SIGTERM), whatever or for the exit of the application kept
+	// across its sets (--keep-app-alive), and the status the set takes for it: an
+	// end of the set's own that came first (endedFirst), else USER_ABORT for the
+	// stop and the exit's for the exit (stoppedSetStatus, which notes the exit
+	// for the run's stop reason). The test loops stop before their next test on
+	// it, and the set's end reads it. The set's watch records the same, but on a
+	// goroutine of its own that nothing orders before the next test starts:
+	// without this, a test could be sent after the user's stop or to an
+	// application that had exited, and the set end FAILED or USER_ABORT by
+	// scheduling. It reads the run's context, not the set's: the watch of a per-
+	// set application cancels the set's as that application exits, and that end
+	// is the watch's to name. A test whose request the stop cut short keeps the
+	// verdict endedPartWay gives it: none FAILED without it.
 	runEnded := func(status models.TestSetStatus) (models.TestSetStatus, bool) {
 		if !stoppedByItsUser(ctx) && keptAppExit(ctx) == (models.AppError{}) {
 			return "", false
@@ -3581,26 +3559,24 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 		return getErrStatus()
 	}
-	// endedPartWay reports whether the context of a run with no agent has
-	// ended before its tests did, and the status the set ends with if so:
-	// USER_ABORT when its user stopped it, INTERNAL_ERR for anything else (a
-	// deadline, or a goroutine it waits on failing). The test loops stop on
-	// it, and a test whose request it cut short gets no verdict: the end of
-	// the run is what failed it, or cannot be told from what did. A run with an
-	// agent learns the same from the goroutine that watches its app, through
-	// exitLoopChan; one with no agent starts no app and has no such goroutine.
+	// EndedPartWay reports whether the context of a run with no agent has ended
+	// before its tests did, and the status the set ends with if so: USER_ABORT
+	// when its user stopped it, INTERNAL_ERR for anything else (a deadline, or a
+	// goroutine it waits on failing). The test loops stop on it, and a test whose
+	// request it cut short gets no verdict: the end of the run is what failed it,
+	// or cannot be told from what did. A run with an agent learns the same from
+	// the goroutine that watches its app, through exitLoopChan; one with no agent
+	// starts no app and has no such goroutine.
 	//
-	// a run with an agent stops on it too, for its
-	// user's stop only: the run's context (ctx, never the set's, which the
-	// watch of a per-set app cancels as that app exits) ended by its user.
-	// A request that stop cut short gets no verdict, so the run exits 128+N
-	// (armStoppedRunExitCode), not 1 for a test it failed. Any other end of
-	// such a run's context is the watch's to name (APP_HALTED for the app's
-	// exit). With the switch off such a request still fails its test, as
-	// before, and the run exits 1.
+	// A run with an agent stops on it too, for its user's stop only: the run's
+	// context (ctx, never the set's, which the watch of a per-set app cancels as
+	// that app exits) ended by its user. A request that stop cut short gets no
+	// verdict, so the run exits 128+N (armStoppedRunExitCode), not 1 for a test
+	// it failed. Any other end of such a run's context is the watch's to name
+	// (APP_HALTED for the app's exit).
 	//
-	// An end of the set's own that came before the user's stop (userStop)
-	// is not the stop's: the request it cut short is judged as with no stop.
+	// An end of the set's own that came before the user's stop (userStop) is not
+	// the stop's: the request it cut short is judged as with no stop.
 	endedPartWay := func() (models.TestSetStatus, bool) {
 		switch {
 		case runTestSetCtx.Err() == nil:
@@ -4099,15 +4075,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			lastInPass = r.lastSentOf(testsToRun, refusedTests)
 		}
 
-		// Labelled so the two type-assertion failure paths inside
-		// `switch testCase.Kind` can leave the LOOP. A bare `break` there exits
-		// only the switch, and execution falls through to the scoring switch
-		// with testPass=false/testResult=nil — counting the same test a second
-		// time and then persisting an "internal error: comparison returned no
-		// result" row for it, so a test that never ran shows up in the failure
-		// total. Their sibling at the simulate-error site is not inside a
-		// switch and has always exited the loop; these two differed only by
-		// accident of nesting.
+		// Labelled so the two type-assertion failure paths inside `switch
+		// testCase.Kind` can leave the LOOP. A bare `break` there exits only and
+		// execution falls through to the scoring switch with
+		// testPass=false/testResult=nil — counting the same test a second time and
+		// then persisting an "internal error: comparison returned no result" row for
+		// it, so a test that never ran shows up in the failure total. Their sibling
+		// at the simulate-error site is not inside a switch and has always exited
+		// the loop; these two differed only by accident of nesting.
 	testLoop:
 		for idx, testCase := range testsToRun {
 			tmplPass.reach(testCase)
@@ -4598,19 +4573,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// produce no warning at all.
 			r.warnDependencyAssertionInert(testSetID, useMappingBased, isMappingEnabled, instrumentConsumedFetchErr != nil, false, noEligibleDeps, &depAssertionInertWarned)
 
-			// A mock-set mismatch normally means "re-record", so the response
-			// diff is suppressed as noise. With --assert-dependencies the test
-			// is about to be marked FAILED instead of demoted to OBSOLETE, so
-			// suppressing its diffs would hand the user a red test with no
-			// explanation. Knob off (the default) is byte-identical to before.
-			// strict failure is always on, so a test
-			// whose mock set diverged is never demoted: its response diff is the
-			// explanation of its FAILED verdict and must be printed
-			// (assertTestMocks is on under the switch). --strict-failure keeps
-			// it FAILED too (resolveTestOutcome), so its diff is printed.
-			// Every failed answer's diff is printed: a wrong answer demoted to
-			// OBSOLETE is not judged and fails the run (FailureInfo.MappingStale),
-			// so what differed is what its user reads before re-recording.
+			// A mock-set mismatch normally means "re-record", so the response diff is
+			// suppressed as noise. With --assert-dependencies the test is about to be
+			// marked FAILED instead of demoted to OBSOLETE, so suppressing its diffs
+			// would hand the user a red test with no explanation. Knob off (the
+			// default) is byte-identical to before. strict failure is always on, so a
+			// test whose mock set diverged is never demoted: its response diff is the
+			// explanation of its FAILED verdict and must be printed (assertTestMocks is
+			// on ). --strict-failure keeps it FAILED too (resolveTestOutcome), so its
+			// diff is printed. Every failed answer's diff is printed: a wrong answer
+			// demoted to OBSOLETE is not judged and fails the run
+			// (FailureInfo.MappingStale), so what differed is what its user reads
+			// before re-recording.
 			emitFailureLogs := true
 
 			// This test's misses are read now, once, with its response in, so
@@ -4633,10 +4607,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// of a test before it) fails, as one with a miss does: read with
 			// its misses, before the comparison, so the verdict holds it.
 			lostCapture := read.failsOnCaptureLoss()
-			// The switch fails this test whatever its answer says when a call
-			// of it got no recorded answer, was not captured, or a recorded
-			// call of it was not made: a comparison that matches prints no
-			// pass line for it.
+			// Fails this test whatever its answer says when a call of it got no
+			// recorded answer, was not captured, or a recorded call of it was not made:
+			// a comparison that matches prints no pass line for it.
 			failedOnItsOwn := earlyMissed > 0 || lostCapture || mockSetMismatch
 			// A matching answer does not pass a test the verdict fails anyway.
 			// Its comparison prints no pass line; it is compared as before.
@@ -4745,38 +4718,34 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 			// THE PER-TEST VERDICT, in one call.
 			//
-			// resolveTestOutcome takes the PRE-PROMOTION response result and
-			// returns everything that follows from it: the persisted status,
-			// whether the test set goes red, whether the mismatch is recorded
-			// for the end-of-run report, and which log line explains it.
+			// ResolveTestOutcome takes the PRE-PROMOTION response result and returns
+			// everything that follows from it: the persisted status, whether the test
+			// set goes red, whether the mismatch is recorded for the end-of-run report,
+			// and which log line explains it.
 			//
-			// It is a seam on purpose. The promotions used to be inline
-			// `case testPass && <knob>:` arms of a switch inside this
-			// 3000-line function, and a reviewer demonstrated that replacing
-			// the --assert-dependencies arm with `testPass && false` left the
-			// entire five-package suite green — i.e. the knob's only reason to
-			// exist was unguarded. Every arm is now a table row in
-			// TestResolveTestOutcome.
+			// It is a seam on purpose. The promotions used to be inline `case testPass
+			// && <knob>:` arms of a switch inside this 3000-line function, and a
+			// reviewer demonstrated that replacing the --assert-dependencies arm with
+			// `testPass && false` left the entire five-package suite green — i.e. the
+			// knob's only reason to exist was unguarded. Every arm is now a table row
+			// in TestResolveTestOutcome.
 			//
 			// The three knobs it weighs:
 			//   - SchemaNoiseStrict: an expected mock was REJECTED because a
-			//     non-noise request-body field drifted.
+			// Non-noise request-body field drifted.
 			//   - AssertDependencies: an expected per-test mock was not
-			//     observed during this test's window, i.e. the app stopped
-			//     making an outgoing call the recording says it makes. The
-			//     response can still match — a deterministic dependency, a
-			//     cached value, a swallowed error — so the response check
-			//     alone cannot catch it, and today such a test passes. (One
-			//     whose response failed too is demoted to OBSOLETE, which
-			//     leaves it and its set not judged: false-pass row 0 of
-			//     keploy-consumer-design-v2.md §5, closed.)
-			//     DEFAULT OFF: every existing suite with a drifting mock pool
-			//     would flip red on upgrade otherwise. The DepResult rows are
-			//     written and rendered either way, so with the knob off the
-			//     missing dependency is still visible in the report / JUnit /
-			//     --format json — only the verdict differs.
-			//   - StrictFailure: the pre-existing veto of the OBSOLETE
-			//     demotion for a response-failing test.
+			// Observed during this test's window, i.e. the app stopped making an
+			// outgoing call the recording says it makes. The response can still match —
+			// a deterministic dependency, a cached value, a swallowed error — so the
+			// response check alone cannot catch it, and today such a test passes. (One
+			// whose response failed too is demoted to OBSOLETE, which leaves it and its
+			// set not judged: false-pass row 0 of keploy-consumer-design-v2.md §5,
+			// closed.) DEFAULT OFF: every existing suite with a drifting mock pool
+			// would flip red on upgrade otherwise. The DepResult rows are written and
+			// rendered either way, so with the knob off the missing dependency is still
+			// visible in the report / JUnit /
+			//     -Format json — only the verdict differs.
+			// Demotion for a response-failing test.
 			outcome := resolveTestOutcome(testPass, mockSetMismatch, r.config.Test.NoiseStrict(), true, true)
 			// A template failure is never demoted to OBSOLETE.
 			outcome = keepTemplateFailure(outcome, len(templateFailures) > 0)
@@ -4813,7 +4782,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					zap.Strings("expectedMocks", filteredExpectedNames),
 					zap.Strings("actualMocks", filteredMockNames))
 			case mismatchLogDependencyReject:
-				// The switch rejects it, whatever the flags say.
+				// Rejects it, whatever the flags say.
 				r.logger.Error("a recorded call of this test was not made during its window; failing testcase even though the response matched",
 					zap.String("testcase", testCase.Name),
 					zap.String("testset", testSetID),
@@ -5582,22 +5551,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			if r.instrument && useMappingBased && isMappingEnabled && hasExpectedMocks {
 				mockSetMismatch = !isMockSubsetWithConfig(streamAssertedConsumption(carryAttr.withoutStartupTraffic(consumedMocks, backgroundExcluded, tc.Name), reusableMockNames), expectedMocks)
 			}
-			// NOTE: in older recordings models.Result.DepResult is
-			// deliberately NOT populated on the deferred streaming path, for
-			// the same reason MockMismatches is not (see
-			// models.TestResult.MockMismatches). deferred.expectedMocks is an
-			// un-tier-filtered name slice built before the run, so
-			// reusable/startup-tier mocks would show up as per-test
-			// dependencies and go "missing" at random. Consumers must treat an
-			// absent DepResult as "not available for this run mode", never as
-			// "this test had no dependencies". Under the switch the rows are
-			// written (attachStreamDepResults), from the filtered list the
-			// streamed test's own verdict reads.
+			// Consumers must treat an absent DepResult as "not available for this run
+			// mode", never as "this test had no dependencies". The rows are written
+			// (attachStreamDepResults), from the filtered list the streamed test's own
+			// verdict reads.
 			//
-			// Under the switch, or --strict-failure, a diverged mock set
-			// demotes nothing, so the diff of a failed answer is printed as
-			// the main loop prints it.
-			// Every failed answer's diff is printed, as on the regular path.
+			// Or --strict-failure, a diverged mock set demotes nothing, so the diff of
+			// a failed answer is printed as the main loop prints it. Every failed
+			// answer's diff is printed, as on the regular path.
 			emitFailureLogs := true
 
 			if !ok {
@@ -6710,14 +6671,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	} else if resolvedStatus, ok := resolveTestSetStatus(cmdType, testSetStatus, getErrStatus(), nil); ok {
 		testSetStatus = resolvedStatus
 	}
-	// A set its user stopped is USER_ABORT, whatever the switch, however its
-	// test loop ended: a stop during its last test leaves no next test for
-	// the loop to stop before, and the app watcher's USER_ABORT may not be
-	// recorded yet (runEnded). Under the switch stoppedByUser has done
-	// this already. A set an end of its own ended first keeps that end
-	// (userStop), as resolveTestSetStatus has given it. So does a set in
-	// whose last test the application kept across the sets exited: the
-	// set's watch may not have recorded that exit yet either (runEnded).
+	// A set its user stopped is USER_ABORT, whatever however its test loop ended:
+	// a stop during its last test leaves no next test for the loop to stop
+	// before, and the app watcher's USER_ABORT may not be recorded yet
+	// (runEnded). StoppedByUser has done this already. A set an end of its own
+	// ended first keeps that end (userStop), as resolveTestSetStatus has given
+	// it. So does a set in whose last test the application kept across the sets
+	// exited: the set's watch may not have recorded that exit yet either
+	// (runEnded).
 	if testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed {
 		if status, ended := runEnded(testSetStatus); ended {
 			testSetStatus = status
@@ -6785,13 +6746,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 	// A hook that could not read what the set's tests read (its recordings'
 	// sealed values, say) says the set could not be checked, and why
-	// (UncheckedHook). a set with a verdict to give,
-	// or one not judged already (an application that never got ready among
-	// them), is not judged for it. Any other (the switch off, or a set that
-	// halted, was stopped or faulted) keeps its status, and its report gives
-	// the reason first (uncheckedFirst). Either way nothing of the run is
-	// written back to the recording: no prune, no mappings.yaml, nothing
-	// learned (below).
+	// (UncheckedHook). a set with a verdict to give, or one not judged already
+	// (an application that never got ready among them), is not judged for it.
+	// Either way nothing of the run is written back to the recording: no prune,
+	// no mappings.yaml, nothing learned (below).
 	unchecked := r.hookUnchecked(testSetID)
 	uncheckedFirst := ""
 	switch {
@@ -7017,14 +6975,13 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		testSetStatus = models.TestSetStatusFailed
 	}
 
-	// A wrong answer demoted to OBSOLETE (switch off) has no verdict
-	// (FailureInfo.MappingStale). A set that would read PASSED for it has
-	// none either: never the silent pass it was (false-pass row 0). One that
-	// has a verdict of its own keeps it, and its reason names the tests not
-	// judged: a FAILED test failed whatever another's mapping says, a set that
-	// stopped part-way (APP_FAULT, above) says so first, and so does one whose
-	// calls reached a real dependency (captureIncomplete, just above). Placed
-	// after those, so none is replaced by a remedy that re-records over it.
+	// A set that would read PASSED for it has none either: never the silent pass
+	// it was (false-pass row 0). One that has a verdict of its own keeps it, and
+	// its reason names the tests not judged: a FAILED test failed whatever
+	// another's mapping says, a set that stopped part-way (APP_FAULT, above) says
+	// so first, and so does one whose calls reached a real dependency
+	// (captureIncomplete, just above). Placed after those, so none is replaced by
+	// a remedy that re-records over it.
 	staleMapping := testsWithStaleMapping(testCaseResults)
 	// What record's full round learned, read before any test's verdict is
 	// taken: a test whose learning keploy does not keep (its agent did not
@@ -7142,10 +7099,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			r.markNotJudged(testSetID)
 		}
 	}
-	// a set whose capture could not be verified has
-	// no verdict, as one whose evidence could not be read: neither PASSED nor
-	// FAILED. With the switch off it keeps its status (no flag of keploy test
-	// asks for more), with the holds below.
+	// A set whose capture could not be verified has no verdict, as one whose
+	// evidence could not be read: neither PASSED nor FAILED.
 	if captureUnverified != "" && (testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed || notJudged != "") {
 		notJudged = alsoNotJudged(notJudged, captureUnverified)
 		r.logger.Error("test-set is not judged: keploy could not read whether its agent captured every call the application made; the run goes on to the next test-set",
@@ -7241,10 +7196,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// written whole in its misses file, since nothing else names them
 	// (outside_test_misses.go).
 	outsideTest := r.outsideTestMisses(testSetID)
-	// A set whose recording's agent dropped mocks: with the switch off a
-	// WARN names the drop beside a test's miss and these, every read of
-	// the set made; under the switch, beside these when no call the
-	// verdict counts already named it (above).
+	// Beside these when no call the verdict counts already named it (above).
 	r.sayMocksDroppedBesideMisses(conf.RecordMocksDropped, testSetID, missedTests, len(unclaimed))
 	shape := runShape{stoppedEarly: stoppedEarly, downgradedFromPassed: partialRunDowngrade, notJudged: notJudged, realWhy: realWhy, unclaimedWhy: unclaimedReason, notFoundWhy: notFoundWhy, staleWhy: staleWhy}
 	failureReason := withUnchecked(uncheckedFirst, withCaptureIncomplete(captureIncomplete, describeTestSetFailure(testSetStatus, testCaseResults, shape)))
@@ -7901,22 +7853,13 @@ func (r *Replayer) backgroundExcludedMockNames(ctx context.Context, testSetID st
 	return out
 }
 
-// backgroundMocksOf is backgroundMockNames (all), with, under the proven
-// switch, the names of its plain startup: mocks (startup,
-// models.MockFilterParams.StartupMocks): its startup: mocks in no worker:
-// entry of the file, a worker-mock rule's included, and not in the worker
-// scope this run serves. A declared rule's recording is in worker: (a
-// startup: true rule's, moved there with its Rule set; a worker-mock rule's),
-// and so is one learned between tests, so neither is one; the agent leaves
-// out the ones a keploy.yaml sessionCalls entry names. A test's call
-// identical to a plain one is the test's own call, and its miss counts
-// against the test. nil startup with the switch off: every background
-// recording is then the background's in a test's window too, as before.
-// derive is true only when GetMapping checked for mappings.yaml and found no
-// file (nil, nil) and no CLI exact plan (r.exact) was built, so the agent may
-// derive outside-window background recordings from RecordedWindows without
-// overriding an explicit mappings.yaml (even one with empty worker:/startup:)
-// or an exact plan.
+// BackgroundMocksOf is backgroundMockNames (all), with the names of its plain
+// startup: mocks (startup, models.MockFilterParams.StartupMocks): its startup:
+// mocks in no worker: entry of the file, a worker-mock rule's included, and
+// not in the worker scope this run serves. A declared rule's recording is in
+// worker: (a startup: true rule's, moved there with its Rule set; a worker-
+// mock rule's), and so is one learned between tests, so neither is one; the
+// agent leaves out the ones a keploy.yaml sessionCalls entry names.
 func (r *Replayer) backgroundMocksOf(ctx context.Context, testSetID string) (all, startup []string, derive bool) {
 	all, startup, _, derive = r.backgroundAndWorkerMocksOf(ctx, testSetID)
 	return all, startup, derive
@@ -8374,8 +8317,6 @@ func (r *Replayer) CompareHTTPResp(tc *models.TestCase, actualResponse *models.H
 	return r.compareHTTPResp(tc, actualResponse, testSetID, emitFailureLogs)
 }
 
-// warnIgnoredSchemaMatch warns once per run when test.schemaMatch is set:
-// every response body is compared value by value.
 func (r *Replayer) warnIgnoredSchemaMatch() {
 	if !r.config.Test.SchemaMatch {
 		return
@@ -9135,21 +9076,16 @@ func (r *Replayer) GetSelectedTestSets(ctx context.Context) ([]string, error) {
 	return r.selectTestSets(testSetIDs)
 }
 
-// selectTestSets is the recorded test sets (testSetIDs) a run replays: those
+// SelectTestSets is the recorded test sets (testSetIDs) a run replays: those
 // test.selectedTests names (-t/--test-sets, or keploy.yml), or every one when
 // it names none, in their natural order and then the configured one.
 //
-// A name that is no recorded test set was dropped silently: -t
-// "test-set-1,test-set-3" replayed test-set-1 alone and passed, and a
-// selection naming no recorded set at all replayed every set. Now it is
-// refused, naming it, and, with the switch off,
-// whenever the selection is the command line's own
-// (Test.SelectedFromCommandLine). With the switch off, a name keploy.yml's
-// test.selectedTests inherited is still left out, with a Warn naming it, so a
-// stale keploy.yml does not turn a run that passed red on upgrade; when it
-// leaves no name, every set is replayed, as before.
+// A name that is no recorded test set was dropped silently: -t "test-
+// set-1,test-set-3" replayed test-set-1 alone and passed, and a selection
+// naming no recorded set at all replayed every set. When it leaves no name,
+// every set is replayed, as before.
 //
-// keploy.yml's test.selectedTests arrives with its keys lowercased (viper
+// Keploy.yml's test.selectedTests arrives with its keys lowercased (viper
 // reads every key so: {MySet: []} is {myset: []}), so a name that is no
 // recorded set's, but one recorded set's alone in another case, names that
 // set, and the selection is keyed by it again, as the replay reads it per set.
@@ -9657,16 +9593,12 @@ func (r *Replayer) attachReadMockErrors(read testMisses, testSetID, testCaseName
 	}
 	mockErrors, err := read.calls, read.err
 	if err != nil {
-		// A test whose misses could not all be read is marked, and whatever
-		// was read is still attached. a miss fails its
-		// test, so such a test has no verdict and its test set is not judged
-		// (UnmatchedCallsUnread; see testsWithUnreadMisses), unless the read
-		// returned a miss: that miss was seen, and fails it. With the switch
-		// off the set is judged as before, but the test is marked
-		// MissesUnattributed: a miss may be missing from it, or have been read
-		// with another test's, so nothing may take a failed difference of its
-		// set for noise (enterprise's auto-noise reads the mark). It was
-		// dropped at Debug, and a miss that went unread was then masked.
+		// A test whose misses could not all be read is marked, and whatever was read
+		// is still attached. a miss fails its test, so such a test has no verdict
+		// and its test set is not judged (UnmatchedCallsUnread; see
+		// testsWithUnreadMisses), unless the read returned a miss: that miss was
+		// seen, and fails it. It was dropped at Debug, and a miss that went unread
+		// was then masked.
 		markUnmatchedCallsUnread(result)
 
 		fields := []zap.Field{
@@ -9719,21 +9651,21 @@ func (r *Replayer) attachReadMockErrors(read testMisses, testSetID, testCaseName
 	}
 }
 
-// defaultWorkerScope is the names of the mocks the set's worker-mock rules
+// DefaultWorkerScope is the names of the mocks the set's worker-mock rules
 // marked, when this run serves them on the default rules: the worker-scope
 // entries (models.Mapping.Worker) whose reason is a rule's
-// (models.WorkerRuleReason), calls the user said the application makes on
-// its own, typically once in each worker process (a JWKS fetch, a table's
-// column list). Which test makes one at replay depends on which process is
-// cold, not on the test's request, so each is served to every test.
+// (models.WorkerRuleReason), calls the user said the application makes on its
+// own, typically once in each worker process (a JWKS fetch, a table's column
+// list). Which test makes one at replay depends on which process is cold, not
+// on the test's request, so each is served to every test.
 //
-// Every other worker entry is left to Exact serving's rules
-// (provenMappings, newExactPlan), which serve a repeated call in its order: on
-// the default rules two such entries answering one request differently would
-// be served in no order. Under the switch, with mapping disabled, for a store
-// that cannot read the whole mapping (mappingReader), and for a read that
-// fails (which costs those mocks, not the run) it is nil. Unnamed entries are
-// dropped, and a name is given once.
+// Every other worker entry is left to Exact serving's rules (provenMappings,
+// newExactPlan), which serve a repeated call in its order: on the default
+// rules two such entries answering one request differently would be served in
+// no order. With mapping disabled, for a store that cannot read the whole
+// mapping (mappingReader), and for a read that fails (which costs those mocks,
+// not the run) it is nil. Unnamed entries are dropped, and a name is given
+// once.
 func (r *Replayer) defaultWorkerScope(ctx context.Context, testSetID string) []string {
 	if r.mappingDB == nil || r.exactServing() || (r.config != nil && r.config.DisableMapping) {
 		return nil

@@ -462,8 +462,7 @@ func refuseOpen(w http.ResponseWriter, r *http.Request, logger *zap.Logger, err 
 }
 
 // HandleTestVariables answers GET /agent/variables: the test variables the
-// current test has bound, (a 404 without it, as
-// before the switch existed).
+// current test has bound, (a 404 without it, as before existed).
 func (a *Agent) HandleTestVariables(w http.ResponseWriter, r *http.Request) {
 	s, ok := a.svc.(testVariables)
 	if !ok {

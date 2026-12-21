@@ -1944,7 +1944,7 @@ func TestStartupServeSummary_RunEndsBeforeFirstTest(t *testing.T) {
 }
 
 func TestStartupServeSummary_MultiSetRunAndMockTestScopedReplay(t *testing.T) {
-	t.Run("mock_test_scoped/proven="+"1", func(t *testing.T) {
+	t.Run("mock_test_scoped", func(t *testing.T) {
 		core, logs := observer.New(zap.InfoLevel)
 		logger := zap.New(core)
 
@@ -2009,7 +2009,7 @@ func TestStartupServeSummary_MultiSetRunAndMockTestScopedReplay(t *testing.T) {
 		}
 	})
 
-	t.Run("multi_set/proven="+"1", func(t *testing.T) {
+	t.Run("multi_set", func(t *testing.T) {
 		core, logs := observer.New(zap.InfoLevel)
 		logger := zap.New(core)
 
