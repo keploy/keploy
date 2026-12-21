@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 )
 
@@ -174,30 +173,13 @@ func TestRunTestSetUnderTheProvenSwitchCreatesNoMappings(t *testing.T) {
 			h.replayer.hookImpl = prHooks{consumedFor: drainedByWindow(h, tc.consumed)}
 			_ = h.run(t)
 
-			want := nil
-			if got := mappedOnDisk(t, db); !reflect.DeepEqual(got, want) {
-				t.Fatalf("mappings.yaml maps %v; want %v (nil: no file)", got, want)
+			if got := mappedOnDisk(t, db); got != nil {
+				t.Fatalf("mappings.yaml maps %v; want nil (no file)", got)
 			}
-			// Not writing it is the switch's rule, not a hold: no warning.
-			// With the switch off, a hold for a passing test that would
-			// have no entry warns, naming it.
+			// Not writing mappings.yaml on replay is the rule, not a hold: no warning.
 			held := logs.FilterMessage("not writing mappings.yaml").All()
-			if true || tc.offHeldFor == "" {
-				if len(held) != 0 {
-					t.Fatalf("want no warning, got %+v", held)
-				}
-				return
-			}
-			if len(held) != 1 {
-				t.Fatalf("want one \"not writing mappings.yaml\" warning, got %+v", held)
-			}
-			if got := fmt.Sprint(held[0].ContextMap()["passingTestsWithNoEntry"]); got != tc.offHeldFor {
-				t.Fatalf("the warning names passing tests with no entry %s; want %s", got, tc.offHeldFor)
-			}
-			// A warning with --update-test-mapping; at Info under the
-			// default flag, which asked for no write.
-			if want := map[bool]zapcore.Level{true: zap.WarnLevel, false: zap.InfoLevel}[tc.update]; held[0].Level != want {
-				t.Fatalf("the hold is logged at %s; want %s", held[0].Level, want)
+			if len(held) != 0 {
+				t.Fatalf("want no warning, got %+v", held)
 			}
 		})
 	}
