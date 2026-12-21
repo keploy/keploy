@@ -234,6 +234,19 @@ func (pm *IngressProxyManager) dialAppHere(ctx context.Context, d *net.Dialer, a
 	return conn, nil
 }
 
+// ipv6LoopbackFor is [::1] on target's port when target is 127.0.0.1 and
+// caller an IPv6 address (not an IPv4-mapped one), else "".
+func ipv6LoopbackFor(target string, caller netip.AddrPort) string {
+	if !caller.IsValid() || caller.Addr().Unmap().Is4() {
+		return ""
+	}
+	ap, err := netip.ParseAddrPort(target)
+	if err != nil || ap.Addr() != netip.AddrFrom4([4]byte{127, 0, 0, 1}) {
+		return ""
+	}
+	return netip.AddrPortFrom(netip.IPv6Loopback(), ap.Port()).String()
+}
+
 // offHost is nil for an address a connection to stays on the host: the
 // loopback's, the unspecified address (0.0.0.0 or ::, an IPv4-mapped one
 // too: a connect there is delivered to the loopback, on Linux and macOS
@@ -290,6 +303,22 @@ func (pm *IngressProxyManager) dialApp(ctx context.Context, addr string, client 
 		call.want = realCaller(client)
 	}
 	d := net.Dialer{Control: pm.appDialControl(false, call)}
+	if v6 := ipv6LoopbackFor(target, call.want); v6 != "" {
+		// An IPv6 caller, forwarded to 127.0.0.1: a tcp4 connection, whose
+		// caller NameCaller does not name. The forwarder of a dual-stack
+		// app ([::]) and the park dial there, and the app's [::] socket
+		// takes [::1] too: over it the app is shown the caller. An app that
+		// does not listen there refuses at once, and is dialed at target,
+		// as before.
+		call.named = netip.AddrPort{}
+		conn, err := pm.dialAppHere(ctx, &d, v6)
+		if err == nil {
+			return conn, call.named, nil
+		}
+		if ctx.Err() != nil {
+			return nil, netip.AddrPort{}, ctx.Err()
+		}
+	}
 	for {
 		call.named = netip.AddrPort{}
 		conn, err := pm.dialAppHere(ctx, &d, target)

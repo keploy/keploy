@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"strconv"
 	"testing"
 	"time"
@@ -262,5 +263,30 @@ func TestACallThatLeavesASharedWaitEndsAtOnceAndTheOthersWaitOn(t *testing.T) {
 	defer func() { _ = r.conn.Close() }()
 	if got := accepted(t, l); got != 1 {
 		t.Fatalf("the app saw %d connections for the one call that stayed", got)
+	}
+}
+
+// An IPv6 caller forwarded to 127.0.0.1 is dialed at [::1] first, on the same
+// port; any other caller or target is dialed as it is.
+func TestAnIPv6CallerSentTo127001IsDialedAtTheIPv6Loopback(t *testing.T) {
+	for _, r := range []struct {
+		target, caller, want string
+	}{
+		{"127.0.0.1:8080", "[2001:db8::7]:4242", "[::1]:8080"},
+		{"127.0.0.1:8080", "192.0.2.1:4242", ""},
+		{"127.0.0.1:8080", "[::ffff:192.0.2.1]:4242", ""},
+		{"127.0.0.1:8080", "", ""},
+		{"[::1]:8080", "[2001:db8::7]:4242", ""},
+		{"127.0.0.2:8080", "[2001:db8::7]:4242", ""},
+		{"192.0.2.9:8080", "[2001:db8::7]:4242", ""},
+		{"localhost:8080", "[2001:db8::7]:4242", ""},
+	} {
+		var caller netip.AddrPort
+		if r.caller != "" {
+			caller = netip.MustParseAddrPort(r.caller)
+		}
+		if got := ipv6LoopbackFor(r.target, caller); got != r.want {
+			t.Errorf("ipv6LoopbackFor(%q, %q) = %q, want %q", r.target, r.caller, got, r.want)
+		}
 	}
 }

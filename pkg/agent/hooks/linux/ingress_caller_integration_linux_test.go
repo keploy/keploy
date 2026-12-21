@@ -151,22 +151,46 @@ func checkAppSeesCallers(t *testing.T, h *Hooks) {
 		caller  string // the call's client; "" for one with no TCP address
 		shown   bool   // the app is shown caller; else keploy's address
 		counted string // the IngressCallerCounts slot the app's accept() and getpeername() count in
+		dual    bool   // the app listens on [::], and keploy forwards to 127.0.0.1 (the moved-bind forwarder's and the park's target for it)
 	}{
-		{"IPv4 caller", "tcp4", "10.244.0.68:38068", true, "named"},
-		{"IPv6 caller, IPv6 app", "tcp6", "[2001:db8::7]:4242", true, "named"},
-		{"IPv4 caller, IPv6 app", "tcp6", "10.244.0.68:38068", true, "named"},
-		{"no caller", "tcp4", "", false, "no_caller_written"},
+		{"IPv4 caller", "tcp4", "10.244.0.68:38068", true, "named", false},
+		{"IPv6 caller, IPv6 app", "tcp6", "[2001:db8::7]:4242", true, "named", false},
+		{"IPv4 caller, IPv6 app", "tcp6", "10.244.0.68:38068", true, "named", false},
+		{"no caller", "tcp4", "", false, "no_caller_written", false},
 		// keploy writes no IPv6 caller for a tcp4 dial (NameCaller), so the
-		// kernel finds no entry.
-		{"IPv6 caller, IPv4 app", "tcp4", "[2001:db8::7]:4242", false, "no_caller_written"},
+		// kernel finds no entry: the app at 127.0.0.1 alone does not take
+		// [::1], so keploy dials 127.0.0.1.
+		{"IPv6 caller, IPv4 app", "tcp4", "[2001:db8::7]:4242", false, "no_caller_written", false},
+		// keploy dials [::1] for an IPv6 caller sent to 127.0.0.1, which the
+		// app's [::] socket takes too, so the app is shown the caller.
+		{"IPv6 caller, dual-stack app at 127.0.0.1", "tcp6", "[2001:db8::7]:4242", true, "named", true},
+		{"IPv4 caller, dual-stack app at 127.0.0.1", "tcp6", "10.244.0.68:38068", true, "named", true},
 	} {
 		t.Run(r.name, func(t *testing.T) {
-			host := "127.0.0.1"
+			host, dialHost := "127.0.0.1", "127.0.0.1"
 			if r.network == "tcp6" {
-				host = "::1"
+				host, dialHost = "::1", "::1"
 			}
-			port := sharedPort(t)
-			app := listenShared(t, r.network, host, port)
+			if r.dual {
+				host, dialHost = "::", "127.0.0.1"
+			}
+			var port uint16
+			var app net.Listener
+			if r.dual {
+				// A dual-stack socket ("tcp" on the unspecified address; Go's
+				// "tcp6" sets IPV6_V6ONLY), on a port of its own: sharedPort's
+				// hold binds 0.0.0.0 too, which refuses 127.0.0.1, and keploy
+				// would find the app at [::1] by that refusal.
+				ln, err := net.Listen("tcp", ":0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = ln.Close() })
+				app, port = ln, uint16(ln.Addr().(*net.TCPAddr).Port)
+			} else {
+				port = sharedPort(t)
+				app = listenShared(t, r.network, host, port)
+			}
 
 			// The call's client connection: a real one, whose remote
 			// address the ingress reads as the caller.
@@ -195,7 +219,7 @@ func checkAppSeesCallers(t *testing.T, h *Hooks) {
 			served := make(chan struct{})
 			go func() {
 				defer close(served)
-				pm.ServeLive(ctx, client, net.JoinHostPort(host, strconv.Itoa(int(port))), port)
+				pm.ServeLive(ctx, client, net.JoinHostPort(dialHost, strconv.Itoa(int(port))), port)
 			}()
 			defer func() {
 				cancel()
