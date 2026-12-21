@@ -97,7 +97,8 @@ func TestAnAppThatExitsBeforeItAcceptsFailsItsSetSayingSo(t *testing.T) {
 			var exit sync.Once
 			core, _ := observer.New(zapcore.InfoLevel)
 			h.replayer.logger = zap.New(core, zap.Hooks(func(e zapcore.Entry) error {
-				if strings.Contains(e.Message, "waiting for the application to accept a connection on "+refusing) {
+				if strings.Contains(e.Message, "waiting for the application to accept a connection on "+refusing) ||
+					strings.Contains(e.Message, "the first test's address taking a connect decides") {
 					exit.Do(func() { close(h.instr.appStopped) })
 				}
 				return nil
@@ -203,10 +204,17 @@ func TestNeverReadyStatusIsTheExitsOrTheUsersStop(t *testing.T) {
 
 // notingInstr starts the application and notes its pid where keploy keeps it,
 // as ExecuteCommand does for a native command.
-type notingInstr struct{ *prInstr }
+type notingInstr struct {
+	*prInstr
+	once  sync.Once
+	noted chan struct{}
+}
 
 func (n *notingInstr) Run(ctx context.Context, opts models.RunOptions) models.AppError {
 	utils.NoteAppPID(ctx, 7)
+	if n.noted != nil {
+		n.once.Do(func() { close(n.noted) })
+	}
 	return n.prInstr.Run(ctx, opts)
 }
 
@@ -228,13 +236,30 @@ func (h *pidHooks) SimulateRequest(ctx context.Context, tc *models.TestCase, set
 // ports it listens on instead of the one they wait on.
 func TestTheKeptAppsPidIsTheOneEachSetsWaitsRead(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
-	h.replayer.instrumentation = &notingInstr{h.instr}
+	noted := make(chan struct{})
+	// Gate the stand-in app's readiness listener on notingInstr.Run having
+	// noted the pid, matching a real process that cannot answer HTTP probes
+	// before it has been spawned and its pid recorded.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-noted:
+		case <-r.Context().Done():
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(srv.Close)
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	for _, tc := range h.cases {
+		tc.HTTPReq.URL = "http://" + addr + "/" + tc.Name
+	}
+	h.replayer.instrumentation = &notingInstr{prInstr: h.instr, noted: noted}
 	hooks := &pidHooks{}
 	h.replayer.hookImpl = hooks
 	h.replayer.config.Command = "./app"
 	h.replayer.config.CommandType = string(utils.Native)
 	h.replayer.config.Test.KeepAppAlive = true
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	saved := utils.ErrCode
 	t.Cleanup(func() { utils.ErrCode = saved })
 	ctx, cancel := context.WithTimeout(context.Background(), prTimeout)

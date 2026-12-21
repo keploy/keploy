@@ -533,9 +533,8 @@ func TestPrintSummary_CountsDependenciesAndCategories(t *testing.T) {
 				// test's window: keploy can say it did not observe the call
 				// here, not that the app never made it.
 				"not observed during the test's own window",
-				"--assert-dependencies",
 			},
-			absent: []string{"FAILURE RISK DISTRIBUTION", "was never made"},
+			absent: []string{"FAILURE RISK DISTRIBUTION", "was never made", "--assert-dependencies"},
 		},
 		{
 			name: "DEPENDENCY_MISSING reaches the category block even with no risk and no failure",

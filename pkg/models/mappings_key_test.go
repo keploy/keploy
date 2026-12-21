@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"gopkg.in/yaml.v3"
 )
 
@@ -15,7 +14,6 @@ import (
 // field: a reader who moves one of its calls to worker: names the key from
 // it (MappedTestCase.Key).
 func TestMappedTestCaseKeyRoundTrip(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	in := Mapping{Version: "api.keploy.io/v1beta1", Kind: MappingKind, TestSetID: "set", TestCases: []MappedTestCase{
 		{ID: "a::TestA", Mocks: []MockEntry{{Name: "mock-0", Kind: "Http"}}, Key: "a"},
 		{ID: "b::TestB", Mocks: []MockEntry{{Name: "mock-1", Kind: "Http"}}, Key: "b"},
@@ -41,18 +39,15 @@ func TestMappedTestCaseKeyRoundTrip(t *testing.T) {
 // without it, and a string one is read, whatever the switch: a writer that
 // rewrites the file with the switch off keeps each test's key.
 func TestMappedTestCaseKeyIsReadWhateverTheSwitch(t *testing.T) {
-	for _, sw := range []string{"1", ""} {
-		t.Setenv(provenswitch.Env, sw)
-		var bad MappedTestCase
-		require.ErrorContains(t, yaml.Unmarshal([]byte("id: t1\nkey: [a]\nmock_entries:\n  - name: mock-0\n"), &bad), "claim key", "switch=%q", sw)
-		require.ErrorContains(t, json.Unmarshal([]byte(`{"id":"t1","key":{"a":1},"mock_entries":[{"name":"mock-0"}]}`), &bad), "claim key", "switch=%q", sw)
-		var y MappedTestCase
-		require.NoError(t, yaml.Unmarshal([]byte("id: t1\nkey: a\nmock_entries:\n  - name: mock-0\n"), &y))
-		require.Equal(t, "a", y.Key, "switch=%q", sw)
-		require.Equal(t, "mock-0", y.Mocks[0].Name)
-		var j MappedTestCase
-		require.NoError(t, json.Unmarshal([]byte(`{"id":"t1","key":"a","mock_entries":[{"name":"mock-0"}]}`), &j))
-		require.Equal(t, "a", j.Key, "switch=%q", sw)
-		require.Equal(t, "mock-0", j.Mocks[0].Name)
-	}
+	var bad MappedTestCase
+	require.ErrorContains(t, yaml.Unmarshal([]byte("id: t1\nkey: [a]\nmock_entries:\n  - name: mock-0\n"), &bad), "claim key", "switch=%q", "1")
+	require.ErrorContains(t, json.Unmarshal([]byte(`{"id":"t1","key":{"a":1},"mock_entries":[{"name":"mock-0"}]}`), &bad), "claim key", "switch=%q", "1")
+	var y MappedTestCase
+	require.NoError(t, yaml.Unmarshal([]byte("id: t1\nkey: a\nmock_entries:\n  - name: mock-0\n"), &y))
+	require.Equal(t, "a", y.Key, "switch=%q", "1")
+	require.Equal(t, "mock-0", y.Mocks[0].Name)
+	var j MappedTestCase
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"t1","key":"a","mock_entries":[{"name":"mock-0"}]}`), &j))
+	require.Equal(t, "a", j.Key, "switch=%q", "1")
+	require.Equal(t, "mock-0", j.Mocks[0].Name)
 }

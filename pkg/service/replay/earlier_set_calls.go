@@ -11,12 +11,11 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
 // The calls of an earlier test set that no mock answered, which keploy
-// decided only after that set had ended (under the proven switch). keploy
+// decided only after that set had ended (). keploy
 // test serves each test case by name, so the agent knows the test a call was
 // made in however late it decides the call. When that is after the set's end
 // was read, no read of the set can take it any more: the agent keeps it for
@@ -178,7 +177,7 @@ func (r *Replayer) takeEarlierSetCalls(read []models.UnmatchedCall) []models.Unm
 		}
 		if !said {
 			sayEarlierSetCall(r.console, c)
-			r.logger.Error("test run failed: an earlier test set made a call that no mock answered, which keploy decided only after that set had ended; it is charged to no test and no set, so it fails the run ("+provenswitch.Env+"=1)",
+			r.logger.Error("test run failed: an earlier test set made a call that no mock answered, which keploy decided only after that set had ended; it is charged to no test and no set, so it fails the run",
 				append(r.outsideFields(c.set, c.call.EarlierSetTest, c.call),
 					zap.String("read-in-test-set", readIn))...)
 		}
@@ -322,7 +321,7 @@ func (r *Replayer) passesEarlierSetCalls(pass bool) bool {
 	if len(late) == 0 {
 		return pass
 	}
-	r.logger.Error("test run failed: "+earlierSetCallsWhy(late)+" ("+provenswitch.Env+"=1)",
+	r.logger.Error("test run failed: "+earlierSetCallsWhy(late)+"",
 		zap.String("next_step", "each call is the set's it was made in, and the test's, where one is named: fix the application, or re-record that test (that set, for a call of no test) if the change is intended"))
 	return false
 }

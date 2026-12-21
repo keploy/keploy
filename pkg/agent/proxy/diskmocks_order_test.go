@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -117,8 +116,7 @@ func TestEveryReadOfTheDiskStoreKeepsTheRecordedOrderOfMocksThatShareATime(t *te
 		return models.RegisterRequestKeys(models.HTTP, func(m *models.Mock) []string { return []string{m.Spec.Metadata["half"]} })
 	}
 	proven := func() func() {
-		provenswitch.Pin(true)
-		return provenswitch.Unpin
+		return func() {}
 	}
 	// The keyed walk gathers each key's mocks in turn: a burst's odd ones
 	// before its even ones.
@@ -433,8 +431,6 @@ func TestTheDiskStoreCatalogsKeepTheFirstRecordedMockOfEachStatementAndDestinati
 // store holds at that add's offset: the keyed and by-kind walks visit it
 // there among the mocks of its time, as the window load lists that record.
 func TestTheDiskStoreWalksAMockAddedAgainWhereItsLastAddPutsIt(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	t.Cleanup(models.RegisterRequestKeys(models.HTTP, func(*models.Mock) []string { return []string{"k"} }))
 	s, err := NewDiskMocks(zap.NewNop())
 	if err != nil {

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/textcut"
 )
 
@@ -212,10 +211,6 @@ func buildJUnitSuite(name string, rep *models.TestReport) junitTestSuite {
 func buildJUnitSuiteOf(name string, rep *models.TestReport, explained bool) junitTestSuite {
 	cases := make([]junitTestCase, 0, len(rep.Tests))
 	var failures, errs, skipped int
-	// The proven model's evidence is rendered when the set was run under the
-	// switch (rep.Proven), whatever the switch of the process rendering it;
-	// for a report written before the marker, when the switch is on now.
-	proven := rep.Proven || provenswitch.On()
 
 	for _, t := range rep.Tests {
 		tc := junitTestCase{
@@ -242,7 +237,7 @@ func buildJUnitSuiteOf(name string, rep *models.TestReport, explained bool) juni
 		switch t.Status {
 		case models.TestStatusFailed:
 			failures++
-			tc.Failure = failureOf(t, proven)
+			tc.Failure = failureOf(t, true)
 		case models.TestStatusObsolete:
 			skipped++
 			tc.Skipped = &junitSkipped{
@@ -290,7 +285,7 @@ func buildJUnitSuiteOf(name string, rep *models.TestReport, explained bool) juni
 	// made). A JUnit consumer gates on <failure> elements, not on properties,
 	// so the suite gets one more test case, "keploy capture", failed with the
 	// reason: a FAILED set is never a green JUnit file. "unverified" adds no
-	// test case; the property says it. (Under the proven switch the set is
+	// test case; the property says it. (the set is
 	// also not judged: the "keploy verdict" case below says so.)
 	if cv := rep.CaptureVerification; cv != nil {
 		suite.Properties = &junitProperties{Property: []junitProperty{
@@ -312,11 +307,11 @@ func buildJUnitSuiteOf(name string, rep *models.TestReport, explained bool) juni
 			})
 		}
 	}
-	// A set run under the switch that is INTERNAL_ERR for a reason no test
-	// carries (its capture count or its mock.real destinations could not be
-	// read, a result could not be written, its run ended part-way) has no
-	// verdict, whatever its cases say: a case of its own, an <error>, says
-	// so with the set's reason, as its NDJSON lines do.
+	// A set run that is INTERNAL_ERR for a reason no test carries (its capture
+	// count or its mock.real destinations could not be read, a result could not
+	// be written, its run ended part-way) has no verdict, whatever its cases say:
+	// a case of its own, an <error>, says so with the set's reason, as its NDJSON
+	// lines do.
 	if rep.Proven && rep.Status == string(models.TestSetStatusInternalErr) {
 		suite.Tests++
 		suite.Errors++
@@ -401,12 +396,12 @@ func buildJUnitSuiteOf(name string, rep *models.TestReport, explained bool) juni
 			},
 		})
 	}
-	// A set whose status fails the run (it failed, its app halted or
-	// faulted, keploy erred or a script faulted part-way, it had no tests to
-	// run) is never a green suite, with the switch on or off: when no case of
-	// it failed or is in error (the cases it ran passed, the rest never ran),
-	// a case of its own, an <error>, says the set did not pass, with its
-	// reason. Such a suite read green while the run exited non-zero.
+	// A set whose status fails the run (it failed, its app halted or faulted,
+	// keploy erred or a script faulted part-way, it had no tests to run) is never
+	// a green suite or off: when no case of it failed or is in error (the cases
+	// it ran passed, the rest never ran), a case of its own, an <error>, says the
+	// set did not pass, with its reason. Such a suite read green while the run
+	// exited non-zero.
 	if setFailsRun(rep.Status) && suite.Failures == 0 && suite.Errors == 0 && !explained {
 		suite.Tests++
 		suite.Errors++
@@ -459,10 +454,9 @@ func splitHeld(calls []models.UnmatchedCall) (outside, held []models.UnmatchedCa
 // carries, failed with the reason (buildJUnitSuite).
 const junitCaptureCase = "keploy capture"
 
-// junitVerdictCase is a suite's set-level verdict case: NotJudged (a set run
-// under the switch that keploy could not judge) or TestSetNotPassed (a set
-// that failed the run while no case of it failed). At most one per suite
-// (buildJUnitSuite).
+// JunitVerdictCase is a suite's set-level verdict case: NotJudged (a set run
+// that keploy could not judge) or TestSetNotPassed (a set that failed the run
+// while no case of it failed). At most one per suite (buildJUnitSuite).
 const junitVerdictCase = "keploy verdict"
 
 // notJudgedSetMessage is its <error message>.
@@ -508,14 +502,14 @@ func redCase(t models.TestResult) bool {
 // failed with the reason (buildJUnitSuite).
 const junitRealCase = "keploy mock.real"
 
-// buildFailure is a failed case's <failure>, naming the proven model's
-// evidence when the switch is on now (failureOf).
+// BuildFailure is a failed case's <failure>, naming the proven model's
+// evidence when is on now (failureOf).
 func buildFailure(t models.TestResult) *junitFailure {
-	return failureOf(t, provenswitch.On())
+	return failureOf(t, true)
 }
 
 // failureOf is a failed case's <failure>; proven says the set was run under
-// the proven switch, whose evidence it then names.
+// exact serving, whose evidence it then names.
 func failureOf(t models.TestResult, proven bool) *junitFailure {
 	var parts []string
 
@@ -564,7 +558,7 @@ func failureOf(t models.TestResult, proven bool) *junitFailure {
 	// every report produced before it.
 	parts = append(parts, depFailureLines(t.Result.DepResult)...)
 
-	// Under the proven switch the evidence that fails a test on its calls is
+	// the evidence that fails a test on its calls is
 	// named: each call that got no recorded answer, and each recorded call it
 	// did not make, by mock.
 	if proven {
@@ -801,7 +795,7 @@ func fmtTestTime(timeTaken string) string {
 // test or one before it ran, its calls that got no recorded answer (DNS and
 // connections that sent nothing left out, as the verdict leaves them out:
 // models.UnmatchedCall.CountsAgainstTest) and its unconsumed test mocks, one
-// line each, under the proven switch. A call is named by its shape
+// line each, . A call is named by its shape
 // (models.MissShape), and a capture loss by its kind and destination
 // (models.CaptureLosses.Text, which shapes any path in it), as the proven
 // model's evidence names them: the JUnit file is a CI artifact, and a call's

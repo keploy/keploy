@@ -16,7 +16,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -108,7 +107,6 @@ const jobsCall = "GET /jobs/1 HTTP/1.1\r\nHost: deps.example\r\nContent-Type: ap
 // spent on the call before). Under replay's matcher and in record's full
 // round's learn step alike (today's rules: no pairing).
 func TestACallHeldWhileTheNextSetIsStagedNamesNoRecordingOfIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name string
 		opts models.OutgoingOptions
@@ -159,7 +157,6 @@ func TestACallHeldWhileTheNextSetIsStagedNamesNoRecordingOfIt(t *testing.T) {
 // and the recording, never spent, answers the next set's own call. On the
 // bare store and on a connection's view of it alike.
 func TestACallHeldWhileTheNextSetIsStagedIsNeverAnsweredFromIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	type mode struct {
 		name string
 		opts models.OutgoingOptions
@@ -225,7 +222,6 @@ func TestACallHeldWhileTheNextSetIsStagedIsNeverAnsweredFromIt(t *testing.T) {
 // under it, and the recording, never spent, answers the next set's own call
 // through its learned noise. On the bare store and on a connection's view.
 func TestALearnedMatchHeldWhileTheNextSetIsStagedIsNeverAnsweredFromIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, vw := range []struct {
 		name string
 		of   func(*heldFirstRead) integrations.MockMemDb
@@ -280,7 +276,6 @@ func TestALearnedMatchHeldWhileTheNextSetIsStagedIsNeverAnsweredFromIt(t *testin
 // read, which shows nothing of the next set's test. Under replay's matcher
 // and in record's full round's learn step alike.
 func TestACallHeldWhileTheNextSetIsStagedIsNoExtraCallOfItsTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name string
 		opts models.OutgoingOptions
@@ -340,7 +335,6 @@ func TestACallHeldWhileTheNextSetIsStagedIsNoExtraCallOfItsTest(t *testing.T) {
 // so the miss names no closest recording of the next set and no reason that
 // comes from one, and says the set was staged again under the call.
 func TestACallHeldWhileTheNextSetIsStagedIsDiagnosedAgainstNoRecordingOfIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	for _, tc := range []struct {
 		name string
@@ -404,7 +398,6 @@ func TestACallHeldWhileTheNextSetIsStagedIsDiagnosedAgainstNoRecordingOfIt(t *te
 // elsewhere, nor paired with it as another test's: the call is that test's,
 // not one judging moves to the worker scope.
 func TestACallWhoseTestEndedUnderItIsNotItsOwnRecordingMadeElsewhere(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name string
 		opts models.OutgoingOptions
@@ -483,7 +476,6 @@ func (w marksNoHold) FindStagedNotOwned(kind models.Kind, call integrations.Call
 // that it did. For HTTP and Generic, on the store and on a connection's view
 // of it.
 func TestACallMarkedByAStoreThatCannotHoldItIsNeverAnsweredFromIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, vw := range []struct {
 		name string
 		of   func(marksNoHold) integrations.MockMemDb

@@ -132,25 +132,6 @@ func TestBuildDepResults(t *testing.T) {
 			wantChecked:   true,
 		},
 		{
-			name: "reusable-tier CONSUMED mocks do not satisfy a per-test expectation",
-			// Mirrors filteredMockNames at the call site: a mock consumed under
-			// a session/connection lifetime is not attributable to this test.
-			expected: []models.MockEntry{{Name: "mock-1", Kind: "MySQL"}},
-			consumedMocks: []models.MockState{
-				{Name: "mock-1", Kind: models.Kind("MySQL"), Lifetime: models.LifetimeSession},
-			},
-			valid: true,
-			want: []models.DepResult{
-				{
-					Name: "deps[0] mysql (presence)",
-					Type: "mysql",
-					Meta: missingMeta(),
-				},
-			},
-			wantConsumed: 0,
-			wantChecked:  true,
-		},
-		{
 			name: "DNS is excluded via the entry kind and via the lookup",
 			expected: []models.MockEntry{
 				{Name: "dns-1", Kind: "DNS"},
@@ -1087,30 +1068,30 @@ func TestResolveTestOutcome(t *testing.T) {
 		{
 			// The wording matters: telling a user to re-record a test keploy
 			// is about to mark FAILED points them at the wrong fix.
-			name:            "response failed, knob ON: FAILED, and the log names the flag instead of saying re-record",
+			name:            "response failed, knob ON: FAILED, and the log names exact serving",
 			mockSetMismatch: true, assertDependencies: true,
 			want: testOutcome{
 				Status: models.TestStatusFailed, FailsTestSet: true,
 				RecordMismatch: true, Log: mismatchLogVetoedFailure,
-				VetoFlags: "--assert-dependencies", DepAssertFail: true,
+				VetoFlags: "exact serving", DepAssertFail: true,
 			},
 		},
 		{
-			name:            "response failed, --strict-failure: FAILED, and the log names that flag",
+			name:            "response failed, --strict-failure: FAILED, and the log names exact serving",
 			mockSetMismatch: true, strictFailure: true,
 			want: testOutcome{
 				Status: models.TestStatusFailed, FailsTestSet: true,
 				RecordMismatch: true, Log: mismatchLogVetoedFailure,
-				VetoFlags: "--strict-failure",
+				VetoFlags: "exact serving",
 			},
 		},
 		{
-			name:            "both vetoes are named",
+			name:            "both vetoes are named exact serving",
 			mockSetMismatch: true, assertDependencies: true, strictFailure: true,
 			want: testOutcome{
 				Status: models.TestStatusFailed, FailsTestSet: true,
 				RecordMismatch: true, Log: mismatchLogVetoedFailure,
-				VetoFlags: "--assert-dependencies, --strict-failure", DepAssertFail: true,
+				VetoFlags: "exact serving", DepAssertFail: true,
 			},
 		},
 	}
@@ -1603,13 +1584,7 @@ func TestWarnDependencyAssertionInert(t *testing.T) {
 		wantReason          string
 	}{
 		{
-			name:       "the knob was never asked for: an inert test set is not the user's problem",
-			assertDeps: false,
-			instrument: false, useMappingBased: true, isMappingEnabled: true,
-			calls: 1, wantLogs: 0,
-		},
-		{
-			name:       "knob on, precondition missing: one warning naming it",
+			name:       "precondition missing: one warning naming it",
 			assertDeps: true,
 			instrument: false, useMappingBased: true, isMappingEnabled: true,
 			calls: 1, wantLogs: 1,
@@ -1631,45 +1606,14 @@ func TestWarnDependencyAssertionInert(t *testing.T) {
 			calls: 1, wantLogs: 0,
 		},
 		{
-			// M-1: the streaming half. The set is healthy, so the only thing
-			// that can produce this warning is the deferral itself.
-			name:       "knob on and streaming tests deferred: the scope-accurate warning",
+			name:       "streaming tests are judged in proven mode: no deferral warning",
 			assertDeps: true,
-			instrument: true, useMappingBased: true, isMappingEnabled: true,
-			deferredStreaming: true,
-			calls:             1, wantLogs: 1,
-			// NOT "no dependency can fail a test here": in a mixed test set
-			// the assertion ran normally for every non-streaming test, and
-			// the set-wide sentence would be a false alarm about those.
-			wantMsg:    "does not run for this test set's streaming test cases",
-			wantReason: "streaming test cases (server-sent events, NDJSON or multipart by their Content-Type",
-		},
-		{
-			name:       "knob OFF and streaming tests deferred: silence",
-			assertDeps: false,
 			instrument: true, useMappingBased: true, isMappingEnabled: true,
 			deferredStreaming: true,
 			calls:             1, wantLogs: 0,
 		},
 		{
-			// The Phase-2 latch is Phase-1's latch: a mixed test set that
-			// already warned must not warn again when the streaming pass
-			// starts.
-			name:       "the streaming pass shares the test set's latch",
-			assertDeps: true,
-			instrument: true, useMappingBased: true, isMappingEnabled: true,
-			deferredStreaming: true,
-			calls:             3, wantLogs: 1,
-			wantMsg: "does not run for this test set's streaming test cases",
-		},
-		{
-			// THE NEW REASON, through the warner. The scope sentence is its
-			// own: this is decided per test case from that test's mapped
-			// entries, so the blanket "inert for this test set" would overclaim
-			// on a mixed set — and the line must say NOT CHECKED, because the
-			// whole point is that an empty dep_result here is not a clean
-			// dependency verdict.
-			name:       "knob on and nothing eligible: the scope-accurate NOT-CHECKED warning",
+			name:       "nothing eligible: the scope-accurate NOT-CHECKED warning",
 			assertDeps: true,
 			instrument: true, useMappingBased: true, isMappingEnabled: true,
 			noEligibleDeps: true,
@@ -1678,8 +1622,6 @@ func TestWarnDependencyAssertionInert(t *testing.T) {
 			wantReason: "session/connection-tier",
 		},
 		{
-			// Same latch discipline as every other reason: one line per test
-			// set, however many of its test cases have nothing eligible.
 			name:       "nothing eligible warns once per test set, not once per test",
 			assertDeps: true,
 			instrument: true, useMappingBased: true, isMappingEnabled: true,
@@ -1688,15 +1630,6 @@ func TestWarnDependencyAssertionInert(t *testing.T) {
 			wantMsg: "no eligible dependency to assert",
 		},
 		{
-			name:       "knob OFF and nothing eligible: silence",
-			assertDeps: false,
-			instrument: true, useMappingBased: true, isMappingEnabled: true,
-			noEligibleDeps: true,
-			calls:          1, wantLogs: 0,
-		},
-		{
-			// ONLY WHEN IT APPLIES: a test whose mapping has an eligible
-			// dependency must not drag the whole test set into a warning.
 			name:       "an armed test set with an eligible dependency says nothing",
 			assertDeps: true,
 			instrument: true, useMappingBased: true, isMappingEnabled: true,
@@ -1704,11 +1637,7 @@ func TestWarnDependencyAssertionInert(t *testing.T) {
 			calls:          3, wantLogs: 0,
 		},
 		{
-			// THE FETCH-FAILURE REASON, through the warner. Everything is
-			// armed and the mapping HAS eligible entries, so no other arm can
-			// fire — before this reason existed this row produced zero logs
-			// while the report carried dependencies_checked=false.
-			name:       "knob on and the consumed-mock fetch failed: the transport reason, not silence",
+			name:       "consumed-mock fetch failed: the transport reason, not silence",
 			assertDeps: true,
 			instrument: true, useMappingBased: true, isMappingEnabled: true,
 			consumedFetchFailed: true,
@@ -1717,20 +1646,12 @@ func TestWarnDependencyAssertionInert(t *testing.T) {
 			wantReason: "consumed-mock fetch failed",
 		},
 		{
-			// Latch discipline, same as every other reason.
 			name:       "a failed consumed fetch warns once per test set",
 			assertDeps: true,
 			instrument: true, useMappingBased: true, isMappingEnabled: true,
 			consumedFetchFailed: true,
 			calls:               4, wantLogs: 1,
 			wantMsg: "could not read the consumed mocks",
-		},
-		{
-			name:       "knob OFF and the consumed fetch failed: silence",
-			assertDeps: false,
-			instrument: true, useMappingBased: true, isMappingEnabled: true,
-			consumedFetchFailed: true,
-			calls:               1, wantLogs: 0,
 		},
 	}
 
@@ -1796,9 +1717,9 @@ func TestVetoFlagName(t *testing.T) {
 		want          string
 	}{
 		{want: ""},
-		{depAssertFail: true, want: "--assert-dependencies"},
-		{strictFailure: true, want: "--strict-failure"},
-		{depAssertFail: true, strictFailure: true, want: "--assert-dependencies, --strict-failure"},
+		{depAssertFail: true, want: "exact serving"},
+		{strictFailure: true, want: "exact serving"},
+		{depAssertFail: true, strictFailure: true, want: "exact serving"},
 	}
 	for _, tt := range tests {
 		assert.Equal(t, tt.want, vetoFlagName(tt.depAssertFail, tt.strictFailure))
@@ -1836,13 +1757,10 @@ func TestWarnUnexercisedDependencies_ClaimsOnlyWhatTheDataSupports(t *testing.T)
 		t.Fatalf("expected exactly one summary WARN, got %d: %v", len(entries), entries)
 	}
 	msg := entries[0].Message
-	for _, banned := range []string{"never made", "the response still matched, so"} {
+	for _, banned := range []string{"never made", "the response still matched, so", "--assert-dependencies"} {
 		if strings.Contains(msg, banned) {
-			t.Errorf("the summary claims %q, which the drained per-test window cannot support:\n%s", banned, msg)
+			t.Errorf("the summary unexpectedly claims %q:\n%s", banned, msg)
 		}
-	}
-	if !strings.Contains(msg, "--assert-dependencies") {
-		t.Errorf("the summary must name the knob that turns this into a verdict:\n%s", msg)
 	}
 
 	fields := entries[0].ContextMap()

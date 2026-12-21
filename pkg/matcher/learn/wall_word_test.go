@@ -7,7 +7,6 @@ import (
 	yamlv3 "gopkg.in/yaml.v3"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // utcStampForms are stamps whose zone after a space is UTC's, as an
@@ -34,7 +33,6 @@ var utcStampForms = []struct {
 // zone is not UTC's, an HTTP date that writes its zone after a space, and a
 // read outside client tests name none.
 func TestAClientTestsReadOfAUTCStampNamesTheWordOfItsDateAndTime(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	in := func(zone *time.Location, layout string) func(time.Time) string {
 		return func(r time.Time) string { return r.In(zone).Format(layout) }
 	}
@@ -107,7 +105,6 @@ word:
 // hold, never the Empty read of two forms of the value, which refuses every
 // value there.
 func TestAnOlderWordReadOfAUTCStampMeetsThisKeploysReadAsTheWordInUTC(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const p = "body.cmd.query.app.name"
 	var stored models.ClockOffset
 	if err := yamlv3.Unmarshal([]byte(olderWordRead), &stored); err != nil {

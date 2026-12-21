@@ -267,7 +267,7 @@ func IsFinalCaptureLossRead(ctx context.Context) bool {
 }
 
 // CaptureLossErrReporter is the optional extension implemented by hooks whose
-// count of a capture loss could not start (under the proven switch): while
+// count of a capture loss could not start (): while
 // CaptureLossesErr is not nil, what it would count is unknown, never 0, and
 // the agent reads no capture losses.
 type CaptureLossErrReporter interface {
@@ -275,7 +275,7 @@ type CaptureLossErrReporter interface {
 }
 
 // ReadinessReporter is the optional extension implemented by hooks that can
-// tell, under the proven switch, whether the application listens and whether
+// tell, whether the application listens and whether
 // its start is going on (models.AppReadiness). An error is "unknown", never
 // "not ready".
 type ReadinessReporter interface {
@@ -449,7 +449,7 @@ type ProxyConnsReporter interface {
 
 // ShimReporter is the optional extension implemented by hooks whose
 // interception is a library each process of the run loads (macOS's shim,
-// which says HELLO from every process it arms in). Under the proven switch the
+// which says HELLO from every process it arms in). the
 // agent asks it at each begin whether the test process carries the shim: one
 // that does not is neither captured nor on the run's clock, and its tests are
 // refused rather than judged. With hooks that do not implement it (Linux,
@@ -606,7 +606,7 @@ type ProxyConnCounter interface {
 }
 
 // InFlightReader is the optional extension of a proxy that tells, under the
-// proven switch, whether a test's calls are still in its hands once every
+// exact serving, whether a test's calls are still in its hands once every
 // connection the kernel completed to it was accepted (the end count, design
 // v14 §5.2): bytes an accepted connection holds unread, and, in a replay, a
 // request read and not yet answered. It waits by events, never by a clock.
@@ -780,13 +780,10 @@ type PairedBytesChecker interface {
 // CountingReporter says whether the kernel counted the calls waiting for the
 // proxy when it came up (its listener marked, its own check of the count
 // passed, and the bytes on its paired connections readable), and why, with
-// the proven switch off, they stopped being counted since (a NAT'd
+// older recordings, they stopped being counted since (a NAT'd
 // connection), nil while they are.
 type CountingReporter interface {
 	CountedFromStart() bool
-	// CountingLost is a channel closed once there is that reason, and the
-	// reason.
-	CountingLost() (<-chan struct{}, error)
 }
 
 type AuxiliaryProxyHook interface {
@@ -1002,13 +999,7 @@ type ConsumedRewindsSeeder interface {
 	SeedConsumedRewinds(n uint64)
 }
 
-// RunPlaceSeeder is the optional extension implemented by proxies that hold
-// an answer's write until the replay's run reaches its recorded place
-// (integrations.RunPlacer), for a replay that seeds no recorded windows
-// (keploy mock replay with the proven switch off): SeedRunPlaceWindows gives
-// the run's place the set's recorded test windows, and ReachRunTest moves it
-// at each test's begin (open) and end. An agent whose proxy lacks it writes
-// every answer at once, as before.
+// An agent whose proxy lacks it writes every answer at once, as before.
 type RunPlaceSeeder interface {
 	SeedRunPlaceWindows(ws []models.TestWindow)
 	ReachRunTest(test string, open bool)
@@ -1049,7 +1040,7 @@ type StatefulCursorResetter interface {
 
 // VariableResetter is the optional extension implemented by proxies whose mock
 // manager keeps the test variables a replay binds (package variables). Under
-// the proven switch the agent calls it when a scope begins: on the staging call
+// exact serving the agent calls it when a scope begins: on the staging call
 // of a test-set, and at the begin of each test of keploy mock replay. A proxy
 // that lacks it follows no variables, so it has none to forget.
 type VariableResetter interface {
@@ -1060,7 +1051,7 @@ type VariableResetter interface {
 // learn step reads a keploy test case's own request (models.TestRequest): the
 // agent hands it the request the filter that opens the test case carries,
 // before the test case's mocks go live (nil: the filter carried none, as a
-// keploy older than its agent sends it). Under the proven switch the learn
+// keploy older than its agent sends it). the learn
 // step reads it as the test's earliest place. A proxy that lacks it
 // reads none.
 //
@@ -1110,24 +1101,6 @@ type AbsentAgentHeadersSetter interface {
 // keep compiling without immediate changes.
 type AbsentHeaderNamesSetter interface {
 	SetOpenTestAbsentHeaderNames(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string)
-}
-
-// AbsentHeaderKeysToleratorSetter is the optional extension implemented by
-// proxies whose mock manager atomically installs the open test's absent-header
-// rules together with TolerateAbsentHeaderKeys (the Pass-1 guarded absent-key
-// fallback tier). Kept separate from AbsentHeaderNamesSetter so existing
-// proxies keep compiling without immediate changes.
-type AbsentHeaderKeysToleratorSetter interface {
-	SetOpenTestAbsentHeaderRules(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool)
-}
-
-// ExplicitWorkerStartupSetter is the optional extension implemented by proxies
-// whose mock manager records the mock names explicitly listed in
-// Mapping.Worker and Mapping.Startup on staging so the Pass-1 guarded
-// absent-header fallback tier can admit them while excluding unnamed
-// lifetime-less session mocks.
-type ExplicitWorkerStartupSetter interface {
-	SetExplicitWorkerStartupMocks(names []string)
 }
 
 // ExcusedAbsentHeaderNamesReader is the optional extension implemented by
@@ -1204,7 +1177,7 @@ type InFlightPlanner interface {
 }
 
 // ExactServer is the optional extension of a proxy that serves each test its
-// own mocks exactly, under the proven switch (design v14 §5.2): while a test
+// own mocks exactly, (design v14 §5.2): while a test
 // is open, each of its test mocks answers at most one request, in recorded
 // order, and the pool answers only protocol-phase requests; while none is,
 // the current key's pool slice answers. It is the one visibility path there:
@@ -1441,16 +1414,6 @@ type AppClockSetter interface {
 	SetAppClock(f func(real time.Time) (time.Time, bool))
 }
 
-// BackgroundClockSetter is an optional proxy capability: with the proven
-// switch off, SetBackgroundClock hands the proxy how to read the app's clock
-// at a real instant (false where the hooks cannot tell; nil for none), for
-// the check that a call no recording answered is one more run of the set's
-// background work alone (learn.CallSpanOf, learn.ServeClock). The learn
-// step reads no clock with the switch off, and is handed none here.
-type BackgroundClockSetter interface {
-	SetBackgroundClock(f func(real time.Time) (time.Time, bool))
-}
-
 // AppClockRunSetter is an optional proxy capability, beside AppClockSetter:
 // SetAppClockRun makes the learn step read, through f, the real instant
 // from which the app's clock has run as one to a real instant, as the
@@ -1493,7 +1456,7 @@ type PoolNamesSetter interface {
 // PoolTrailsSetter is implemented by a proxy whose learn step reads a
 // worker-scope call that trails an earlier test in that test's scope
 // (integrations.TrailedTests): SetPoolTrails installs, of keploy mock
-// replay's scope table under the proven switch, the test each worker-scope
+// replay's scope table the test each worker-scope
 // recording trails (models.ScopeTableReq.Trails), with the table's tests
 // (PoolNamesSetter).
 type PoolTrailsSetter interface {
@@ -1502,7 +1465,7 @@ type PoolTrailsSetter interface {
 
 // PoolSeriesSetter is implemented by a proxy that serves a series of
 // worker-scope recordings a declared rule placed: SetPoolSeries installs, of
-// keploy mock replay's scope table under the proven switch, each series'
+// keploy mock replay's scope table each series'
 // recordings in placement order (models.ScopeTableReq.Series).
 type PoolSeriesSetter interface {
 	SetPoolSeries(series map[string][]string) error
@@ -1510,7 +1473,7 @@ type PoolSeriesSetter interface {
 
 // PoolOnceSetter is implemented by a proxy that serves a series of
 // worker-scope recordings once in a run: SetPoolOnce installs, of keploy
-// mock replay's scope table under the proven switch, the series whose
+// mock replay's scope table the series whose
 // recordings each answer once, in a window or between tests, and never
 // again (models.ScopeTableReq.Once).
 type PoolOnceSetter interface {
@@ -1520,7 +1483,7 @@ type PoolOnceSetter interface {
 // PoolSourcesSetter is implemented by a proxy whose learn step decides a
 // field by the source a rule declared in keploy.yml gives it
 // (integrations.DeclaredSourcesOf): SetPoolSources installs, of keploy mock
-// replay's scope table under the proven switch, by recording name, the
+// replay's scope table by recording name, the
 // sources of its request's fields (models.ScopeTableReq.Sources).
 type PoolSourcesSetter interface {
 	SetPoolSources(sources map[string][]models.DeclaredSource) error
@@ -1529,7 +1492,7 @@ type PoolSourcesSetter interface {
 // PoolTimeFormSetter is implemented by a proxy whose learn step can check a
 // changed time by its form alone (the time default, learn.Input.TimeForm):
 // SetPoolTimeForm installs, of keploy mock replay's scope table under the
-// proven switch, whether it does (models.ScopeTableReq.TimeForm).
+// exact serving, whether it does (models.ScopeTableReq.TimeForm).
 type PoolTimeFormSetter interface {
 	SetPoolTimeForm(on bool) error
 }
@@ -1614,16 +1577,13 @@ type StartupPhaseEnder interface {
 	EndStartupPhase()
 }
 
-// ScopeStager is an optional Proxy capability: it stages the pool of a test
-// of keploy mock replay that its harness began (open) or ended (!open) without
-// a worker pid, with the proven switch off. Such a test is served the mocks
-// its mapping names, so its window has no recorded-time bounds; it is open
-// while the test runs. Between tests the pool is served as before the first
-// test, less every per-test mock served while a test was open, which the
-// proxy leaves out. A proxy without it is staged through WindowedProxy with
-// the models.BaseTime sentinel, which opens no window, so its tier-aware
-// parsers answer a test's calls from the startup tier, which then holds the
-// test's mocks and the reusable tier.
+// Such a test is served the mocks its mapping names, so its window has no
+// recorded-time bounds; it is open while the test runs. Between tests the pool
+// is served as before the first test, less every per-test mock served while a
+// test was open, which the proxy leaves out. A proxy without it is staged
+// through WindowedProxy with the models.BaseTime sentinel, which opens no
+// window, so its tier-aware parsers answer a test's calls from the startup
+// tier, which then holds the test's mocks and the reusable tier.
 type ScopeStager interface {
 	SetScopeMocks(ctx context.Context, filtered, unFiltered []*models.Mock, open bool) error
 }

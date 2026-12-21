@@ -31,7 +31,11 @@ func (c *captureInstr) BeginTestErrorCapture(context.Context) error {
 }
 
 func (c *captureInstr) UpdateMockParams(ctx context.Context, params models.MockFilterParams) error {
-	c.note("move")
+	if params.Exact != nil && !params.Exact.Stage && params.Exact.Test == "" {
+		c.note("close")
+	} else {
+		c.note("move")
+	}
 	return c.prInstr.UpdateMockParams(ctx, params)
 }
 
@@ -81,7 +85,7 @@ func TestRunTestSetOpensEachTestsCaptureBeforeMovingItsMockWindow(t *testing.T) 
 			if first < 0 {
 				t.Fatalf("no test opened a capture window: %s", events)
 			}
-			want := "begin move" + strings.Repeat(" "+tc.later+" move", 3)
+			want := "begin move close" + strings.Repeat(" "+tc.later+" move close", 3)
 			if got := events[first:]; got != want {
 				t.Fatalf("capture and mock-window events from the first test on:\n got %s\nwant %s", got, want)
 			}
@@ -133,7 +137,7 @@ func TestRunTestSetKeepsTheTestsCaptureOpenAcrossAResetResend(t *testing.T) {
 	if first < 0 {
 		t.Fatalf("no test opened a capture window: %s", events)
 	}
-	if got := events[first:]; got != "begin move continue move continue move" {
-		t.Fatalf("capture and mock-window events from the first test on:\n got %s\nwant begin move continue move continue move", got)
+	if got := events[first:]; got != "begin move close continue move close continue move close" {
+		t.Fatalf("capture and mock-window events from the first test on:\n got %s\nwant begin move close continue move close continue move close", got)
 	}
 }

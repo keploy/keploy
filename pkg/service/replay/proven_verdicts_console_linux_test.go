@@ -43,12 +43,12 @@ func TestRunTestSet_AProvenFailurePrintsNoPassLine(t *testing.T) {
 			captureLoss          bool
 		}{
 			{"nothing against it", true, false, false, true, false, false},
-			{"a miss, the switch off", false, true, false, true, false, false},
-			{"a miss", true, true, false, false, false, false},
+			// Under D5, an outgoing mock miss in T1 is reported under unmatched_calls
+			// without failing the test verdict, so a matching response still prints
+			// the pass line.
+			{"a miss", true, true, false, true, false, false},
 			{"an unconsumed test mock", true, false, true, false, false, false},
-			// --assert-dependencies fails it as the switch does.
-			{"an unconsumed test mock, --assert-dependencies, the switch off", false, false, true, false, true, false},
-			// The switch fails a test keploy's agent lost a call of.
+			// Proven mode fails a test keploy's agent lost a call of.
 			{"a capture loss", true, false, false, false, false, true},
 		} {
 			if c.assertDeps && path == "streamed" {
@@ -57,7 +57,6 @@ func TestRunTestSet_AProvenFailurePrintsNoPassLine(t *testing.T) {
 				continue
 			}
 			t.Run(path+"/"+c.name, func(t *testing.T) {
-				setSwitch(t, c.on)
 				app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 					mux.HandleFunc("/orders", func(w http.ResponseWriter, r *http.Request) {
 						a.record(r)
@@ -174,7 +173,6 @@ func TestRunTestSet_NoAdditiveAutoPassForATestFailedOnItsOwn(t *testing.T) {
 			name = "a miss"
 		}
 		t.Run(name, func(t *testing.T) {
-			setSwitch(t, true)
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 				mux.HandleFunc("/orders", func(w http.ResponseWriter, r *http.Request) {
 					a.record(r)

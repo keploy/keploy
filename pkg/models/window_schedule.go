@@ -14,7 +14,7 @@ type TestWindow struct {
 	TestCase string    `json:"testCase,omitempty"`
 	Start    time.Time `json:"start"`
 	End      time.Time `json:"end"`
-	// Clock names, under the proven switch, the clock Start is on: the test
+	// Clock names, the clock Start is on: the test
 	// case's Origin.Clock (RecordedWindow). "" is untrusted.
 	Clock string `json:"clock,omitempty"`
 	// Tests are, for a window several tests' windows were merged into (tests
@@ -22,6 +22,13 @@ type TestWindow struct {
 	// any of them begins, and passes its end once each of them has ended
 	// (models.RunPlace). Empty for one test's window.
 	Tests []string `json:"tests,omitempty"`
+	// HTTPMethod, HTTPPath, and HTTPPort carry the incoming HTTP test's
+	// request identity for window derivation so an outgoing self-call to the
+	// app's own listener is not misattributed as an in-flight call made by the
+	// very incoming request it triggered.
+	HTTPMethod string `json:"httpMethod,omitempty"`
+	HTTPPath   string `json:"httpPath,omitempty"`
+	HTTPPort   uint16 `json:"httpPort,omitempty"`
 }
 
 // RunWindows is ws, the windows keploy mock replay derives from a set's

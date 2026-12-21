@@ -2,6 +2,8 @@ package models
 
 import (
 	"container/heap"
+	"net"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -9,9 +11,9 @@ import (
 )
 
 // A test set's mappings derived from its recorded test windows: what a
-// recording made without --sync maps each test to under the proven switch
-// (design v14 row S3), and what each test owns in a replay under the switch
-// of a set with no mappings.yaml, which the replay never writes.
+// recording made without --sync maps each test to (design v14 row S3), and
+// what each test owns in a replay of a set with no mappings.yaml, which the
+// replay never writes.
 
 // RecordedWindow is the window a recorded test case opens when it runs: its
 // [request, response] span, for an HTTP or a gRPC test case. A test case of any
@@ -24,6 +26,8 @@ func RecordedWindow(tc *TestCase) TestWindow {
 	switch tc.Kind {
 	case HTTP:
 		w.Start, w.End = tc.HTTPReq.Timestamp, tc.HTTPResp.Timestamp
+		w.HTTPMethod = string(tc.HTTPReq.Method)
+		w.HTTPPath, w.HTTPPort = httpPathAndPort(tc.HTTPReq.URL, tc.AppPort, "")
 	case GRPC_EXPORT:
 		w.Start, w.End = tc.GrpcReq.Timestamp, tc.GrpcResp.Timestamp
 	}
@@ -63,11 +67,10 @@ type WindowedMock struct {
 	ConsumerLoop   ConsumerLoopRole
 	ConsumerClient string
 	// Clock names the clock At is on: the mock's Origin.Clock, "" for an
-	// untrusted stamp. WriteKind is its write kind, by its
-	// parser's registration (WriteKindOf): "" for no by-kind write. Both come
-	// with the mock's origin, which only a record under the proven switch
-	// writes: a mock without one has neither, and its parser is not asked.
-	// Only the switch acts on either.
+	// untrusted stamp. WriteKind is its write kind, by its parser's registration
+	// (WriteKindOf): "" for no by-kind write. Both come with the mock's origin,
+	// which only a record writes: a mock without one has neither, and its parser
+	// is not asked. Only acts on either.
 	Clock     string
 	WriteKind string
 	// Comm and Exe are the process that made the call (Origin.Comm, Exe), for
@@ -77,6 +80,12 @@ type WindowedMock struct {
 	Comm, Exe string
 	Unnamed   string
 	PID       uint32
+	// HTTPMethod, HTTPPath, and HTTPPort identify the outgoing HTTP call so a
+	// self-call to the app's own listener is not misattributed as an in-flight
+	// call made by the very incoming test request it triggered.
+	HTTPMethod string
+	HTTPPath   string
+	HTTPPort   uint16
 }
 
 // Process names the process that made the call as a log line does
@@ -114,7 +123,64 @@ func NewWindowedMock(m *Mock) WindowedMock {
 		w.Comm, w.Exe = m.Origin.Comm, m.Origin.Exe
 		w.Unnamed, w.PID = m.Origin.Unnamed, m.Origin.PID
 	}
+	if m.Kind == HTTP {
+		var rawURL string
+		if m.Spec.HTTPReq != nil {
+			w.HTTPMethod = string(m.Spec.HTTPReq.Method)
+			rawURL = m.Spec.HTTPReq.URL
+		} else if summary := MockSummaryFromSpec(m); summary != "" {
+			if method, rest, ok := strings.Cut(summary, " "); ok {
+				w.HTTPMethod = method
+				rawURL = rest
+			}
+		}
+		destAddr := ""
+		if m.Spec.Metadata != nil {
+			destAddr = m.Spec.Metadata["destAddr"]
+		}
+		w.HTTPPath, w.HTTPPort = httpPathAndPort(rawURL, 0, destAddr)
+	}
 	return w
+}
+
+func httpPathAndPort(rawURL string, explicitPort uint16, destAddr string) (string, uint16) {
+	var path string
+	port := explicitPort
+	if u, err := url.Parse(rawURL); err == nil && u != nil {
+		path = u.Path
+		if port == 0 {
+			if p := u.Port(); p != "" {
+				if n, err := strconv.ParseUint(p, 10, 16); err == nil {
+					port = uint16(n)
+				}
+			}
+		}
+	}
+	if port == 0 && destAddr != "" {
+		if _, p, err := net.SplitHostPort(destAddr); err == nil {
+			if n, err := strconv.ParseUint(p, 10, 16); err == nil {
+				port = uint16(n)
+			}
+		}
+	}
+	return path, port
+}
+
+// isSelfCallMirror reports whether outgoing HTTP mock m is the client half of
+// incoming HTTP test window w (same port, method, and path, and answered at or
+// after w ended). A startup self-check to the app's own port must stay in the
+// worker scope rather than being attributed to the incoming test it triggered.
+func (m WindowedMock) isSelfCallMirror(w TestWindow) bool {
+	if m.Kind != HTTP || m.HTTPPort == 0 || m.HTTPPort != w.HTTPPort {
+		return false
+	}
+	if m.HTTPMethod == "" || m.HTTPMethod != w.HTTPMethod || m.HTTPPath != w.HTTPPath {
+		return false
+	}
+	if m.Res.IsZero() || w.End.IsZero() {
+		return false
+	}
+	return !m.Res.Before(w.End)
 }
 
 // placed is where m sits: its Place, or At for one built without it.
@@ -281,9 +347,21 @@ func (c *WindowClassifier) IsWorker(m *Mock) bool {
 	at := w.placed()
 	next := sort.Search(len(c.ws), func(i int) bool { return c.ws[i].Start.After(at) })
 	if next > 0 && !c.sched.maxEnd[next-1].Before(at) {
+		sole := -1
+		for i := 0; i < next; i++ {
+			if !c.ws[i].End.Before(at) {
+				if sole >= 0 {
+					return false
+				}
+				sole = i
+			}
+		}
+		if sole >= 0 && w.isSelfCallMirror(c.ws[sole]) {
+			return true
+		}
 		return false
 	}
-	if w.InFlight && next < len(c.ws) && c.sched.InFlightInto(w.At, w.Res, c.ws[next].Start) {
+	if w.InFlight && next < len(c.ws) && c.sched.InFlightInto(w.At, w.Res, c.ws[next].Start) && !w.isSelfCallMirror(c.ws[next]) {
 		return false
 	}
 	return true
@@ -406,7 +484,7 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 			// (a consumer's long poll): that test's, as
 			// WindowSchedule.InFlightInto has it. Any other is the worker
 			// scope's, the app's start included.
-			if m.InFlight && next < len(ws) && sched.InFlightInto(m.At, m.Res, ws[next].Start) {
+			if m.InFlight && next < len(ws) && sched.InFlightInto(m.At, m.Res, ws[next].Start) && !m.isSelfCallMirror(ws[next]) {
 				if opts.routes(m, ws[next]) {
 					// Sent before the test began, on its window's clock:
 					// not the test's.
@@ -420,6 +498,10 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 			// No test's: the worker scope's, from the place it was recorded
 			// at.
 			out.Worker = append(out.Worker, m.placedAfter(ws, next))
+			continue
+		}
+		if ending.Len() == 1 && m.isSelfCallMirror(ws[open[0]]) {
+			out.Worker = append(out.Worker, m.placedAfter(ws, open[0]))
 			continue
 		}
 		owner := open[0]

@@ -154,8 +154,8 @@ jobs:
       # switch, as keploy's learn step runs (the plain run has it off).
       - name: Running Unit Tests (learn, every cache a set's, every payload lazy)
         run: |
-          KEPLOY_PROVEN=1 KEPLOY_LEARN_SET_EVERY_CACHE=1 go test -count=1 ./pkg/matcher/learn/
-          KEPLOY_PROVEN=1 KEPLOY_LEARN_LAZY_EVERY_RAW=1 go test -count=1 ./pkg/matcher/learn/
+          KEPLOY_LEARN_SET_EVERY_CACHE=1 go test -count=1 ./pkg/matcher/learn/
+          KEPLOY_LEARN_LAZY_EVERY_RAW=1 go test -count=1 ./pkg/matcher/learn/
 
       # The learn step's tracker is told of serves and exchanges on the
       # adapters' connection goroutines while other connections' calls read

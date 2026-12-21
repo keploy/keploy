@@ -17,7 +17,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -245,38 +244,22 @@ func TestTheLastRestartIsItsNameUpToTheNUL(t *testing.T) {
 	}
 }
 
-// With the switch off the readiness watch is never started: its maps load
-// at their smallest and the agent says it watches nothing.
-func TestTheReadinessWatchStaysOffWithoutTheSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "0")
+// The readiness watch is started only for keploy test (MODE_TEST): during
+// record or off mode, no fork/exec tracepoints are attached and AppReadiness
+// reports unsupported.
+func TestTheReadinessWatchStaysOffOutsideTestMode(t *testing.T) {
 	h := &Hooks{}
-	flags, err := h.startProvenReady("/nonexistent", false, models.MODE_TEST)
-	if err != nil || flags != 0 {
-		t.Fatalf("startProvenReady = %d, %v; want nothing started", flags, err)
+	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_OFF} {
+		flags, err := h.startProvenReady("/nonexistent", false, mode)
+		if err != nil || flags != 0 {
+			t.Fatalf("startProvenReady(mode=%q) = %d, %v; want 0, nil (only keploy test reads it)", mode, flags, err)
+		}
+		if h.ready != nil {
+			t.Fatalf("startProvenReady(mode=%q) set h.ready != nil", mode)
+		}
 	}
-	t.Setenv(provenswitch.Env, "1")
-	if flags, err := h.startProvenReady("/nonexistent", false, models.MODE_RECORD); err != nil || flags != 0 {
-		t.Fatalf("startProvenReady for a recording = %d, %v; want nothing started: only keploy test reads it", flags, err)
-	}
-	t.Setenv(provenswitch.Env, "0")
 	if _, err := h.AppReadiness(0); !errors.Is(err, models.ErrReadinessUnsupported) {
-		t.Fatalf("AppReadiness with the switch off: %v, want an agent that cannot watch (models.ErrReadinessUnsupported)", err)
-	}
-	spec, err := hookSpec()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"ready_socks", "ready_mains", "ready_live", "ready_listen_events"} {
-		m := spec.Maps[name]
-		if m == nil {
-			t.Fatalf("the object has no %s", name)
-		}
-		if want := uint32(1); name != "ready_listen_events" && m.MaxEntries != want {
-			t.Errorf("%s: %d entries with the switch off, want %d", name, m.MaxEntries, want)
-		}
-		if want := uint32(os.Getpagesize()); name == "ready_listen_events" && m.MaxEntries != want {
-			t.Errorf("%s: %d bytes with the switch off, want a page", name, m.MaxEntries)
-		}
+		t.Fatalf("AppReadiness with no watch started: %v, want models.ErrReadinessUnsupported", err)
 	}
 }
 

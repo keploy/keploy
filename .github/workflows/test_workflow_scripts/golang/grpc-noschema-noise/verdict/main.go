@@ -84,6 +84,7 @@ func learn(t models.TestResult, file string) {
 		fail(err.Error())
 	}
 	noise := mapAt(&doc, "spec", "assertions", "noise")
+	noise.Style = 0
 	for _, p := range paths {
 		key := "body." + p
 		if valueOf(noise, key) == nil {
@@ -114,6 +115,7 @@ func mapAt(doc *yaml.Node, keys ...string) *yaml.Node {
 			v = &yaml.Node{Kind: yaml.MappingNode}
 			setValue(n, k, v)
 		}
+		v.Style = 0
 		n = v
 	}
 	return n

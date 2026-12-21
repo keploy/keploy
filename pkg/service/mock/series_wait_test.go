@@ -27,7 +27,7 @@ import (
 // agent.
 func seriesWaitRun(t *testing.T, windows []models.ScopeWindow, reads [][]models.MockState, final []models.MockState, runsOn func() bool, stallLimit int) (int, *Receipt, *TestsReceipt, *observer.ObservedLogs, *composeInstr) {
 	t.Helper()
-	provenOn(t)
+	judgeReplaysForTest(t)
 	wake, limit := seriesWake, seriesStallLimit
 	t.Cleanup(func() { seriesWake, seriesStallLimit = wake, limit })
 	seriesStallLimit = stallLimit

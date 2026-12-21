@@ -23,7 +23,6 @@ import (
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -277,7 +276,6 @@ func (captureless) ExactTestOutcome() (string, []string, []string, bool) {
 // process's parent, so the test process and its children are the run's. The
 // proven switch is on: the wire is served only under it.
 func wireAgent(t *testing.T, mode models.Mode) (*Agent, *wireProxy) {
-	t.Setenv(provenswitch.Env, "1")
 	p := &wireProxy{served: map[string]uint64{}}
 	cfg := &config.Config{}
 	cfg.Agent.Mode = mode
@@ -2863,15 +2861,8 @@ func TestStoredMocksHandTheProxyTheHooksAppClock(t *testing.T) {
 	t.Cleanup(func() { ActiveHooks = prev })
 	at := time.Date(2026, 10, 20, 15, 50, 35, 0, time.UTC)
 
-	ActiveHooks = &AgentHook{}
-	a, p := wireAgent(t, models.MODE_TEST)
-	t.Setenv(provenswitch.Env, "")
-	a.finalizeClientMocks(context.Background(), &ClientMockStorage{})
-	require.Nil(t, p.appClock, "the switch off: no app clock, as before")
-
-	t.Setenv(provenswitch.Env, "1")
 	ActiveHooks = &otherHooks{}
-	a, p = wireAgent(t, models.MODE_TEST)
+	a, p := wireAgent(t, models.MODE_TEST)
 	a.finalizeClientMocks(context.Background(), &ClientMockStorage{})
 	require.Nil(t, p.appClock, "another build's hooks that report no app clock: keploy cannot tell it")
 
@@ -2917,7 +2908,6 @@ func (p *runProxy) SetAppClockRun(f func(time.Time) (time.Time, bool)) { p.set, 
 func TestStoredMocksHandTheProxyWhereTheAppsClocksRunBegan(t *testing.T) {
 	prev := ActiveHooks
 	t.Cleanup(func() { ActiveHooks = prev })
-	t.Setenv(provenswitch.Env, "1")
 	at := time.Date(2026, 10, 28, 9, 0, 0, 0, time.UTC)
 
 	ActiveHooks = &runClockHook{clockHook: clockHook{offset: time.Second}, began: at}
@@ -2953,10 +2943,6 @@ func TestStoredMocksHandTheProxyWhereTheAppsClocksRunBegan(t *testing.T) {
 	got, ok = p.run(at)
 	require.True(t, ok)
 	require.True(t, got.IsZero(), "the real clock's run began at %v; want the zero instant", got)
-
-	t.Setenv(provenswitch.Env, "")
-	a.finalizeClientMocks(context.Background(), &ClientMockStorage{})
-	require.Nil(t, p.run, "the switch off: no run")
 }
 
 // shownClockHook is runClockHook that also tells what the app's clock
@@ -3010,7 +2996,6 @@ func (p *testClockProxy) SetTestClockShown(f func(from, to time.Time) ([]learn.S
 func TestStoredMocksHandTheProxyWhatTheTestsPatchedClockShowed(t *testing.T) {
 	prev := ActiveHooks
 	t.Cleanup(func() { ActiveHooks = prev })
-	t.Setenv(provenswitch.Env, "1")
 	at := time.Date(2026, 11, 28, 16, 23, 41, 0, time.UTC)
 
 	ActiveHooks = &testClockHook{shownClockHook{runClockHook{clockHook: clockHook{offset: time.Second}, began: at}}}
@@ -3036,7 +3021,6 @@ func TestStoredMocksHandTheProxyWhatTheTestsPatchedClockShowed(t *testing.T) {
 func TestStoredMocksHandTheProxyWhatTheAppsClockShowed(t *testing.T) {
 	prev := ActiveHooks
 	t.Cleanup(func() { ActiveHooks = prev })
-	t.Setenv(provenswitch.Env, "1")
 	at := time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC)
 
 	ActiveHooks = &shownClockHook{runClockHook{clockHook: clockHook{offset: time.Second}, began: at}}
@@ -3286,29 +3270,26 @@ func TestAMissNamesItsDestinationAsTheRecordingDoes(t *testing.T) {
 // (a destination only an unfiltered mock names is noted too): with it off, a
 // stored set notes none.
 func TestStoringASetNotesItsDestinationsOnlyUnderTheSwitch(t *testing.T) {
-	for _, on := range []string{"0", "1"} {
-		for _, path := range []string{"StoreMocks", "StoreMocksStream"} {
-			t.Run(path+"/KEPLOY_PROVEN="+on, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, on)
-				m := &models.Mock{Name: "mock-1", Kind: models.HTTP, Spec: models.MockSpec{Metadata: map[string]string{"destAddr": "127.0.0.1:27017"}}}
-				u := &models.Mock{Name: "mock-2", Kind: models.HTTP, Spec: models.MockSpec{Metadata: map[string]string{"destAddr": "127.0.0.1:5432"}}}
-				a := newTestAgent()
-				if path == "StoreMocks" {
-					require.NoError(t, a.StoreMocks(context.Background(), []*models.Mock{m}, []*models.Mock{u}))
-				} else {
-					header, dec := readHeaderAndDecoder(t, encodeStreamBody(t, []*models.Mock{m}, []*models.Mock{u}))
-					require.NoError(t, a.StoreMocksStream(context.Background(), header, dec))
-				}
-				v, _ := a.clientMocks.Load(uint64(0))
-				s, _ := v.(*ClientMockStorage)
-				require.NotNil(t, s)
-				if on == "0" {
-					require.Nil(t, s.dests, "with the switch off, storing a set noted destinations")
-					return
-				}
-				require.Equal(t, recordedDests{"27017": {"127.0.0.1:27017"}, "5432": {"127.0.0.1:5432"}}, s.dests)
-			})
-		}
+	for _, path := range []string{"StoreMocks", "StoreMocksStream"} {
+		t.Run(path, func(t *testing.T) {
+			m := &models.Mock{Name: "mock-1", Kind: models.HTTP, Spec: models.MockSpec{Metadata: map[string]string{"destAddr": "127.0.0.1:27017"}}}
+			u := &models.Mock{Name: "mock-2", Kind: models.HTTP, Spec: models.MockSpec{Metadata: map[string]string{"destAddr": "127.0.0.1:5432"}}}
+			a := newTestAgent()
+			if path == "StoreMocks" {
+				require.NoError(t, a.StoreMocks(context.Background(), []*models.Mock{m}, []*models.Mock{u}))
+			} else {
+				header, dec := readHeaderAndDecoder(t, encodeStreamBody(t, []*models.Mock{m}, []*models.Mock{u}))
+				require.NoError(t, a.StoreMocksStream(context.Background(), header, dec))
+			}
+			v, _ := a.clientMocks.Load(uint64(0))
+			s, _ := v.(*ClientMockStorage)
+			require.NotNil(t, s)
+			if "1" == "0" {
+				require.Nil(t, s.dests, "with the switch off, storing a set noted destinations")
+				return
+			}
+			require.Equal(t, recordedDests{"27017": {"127.0.0.1:27017"}, "5432": {"127.0.0.1:5432"}}, s.dests)
+		})
 	}
 }
 

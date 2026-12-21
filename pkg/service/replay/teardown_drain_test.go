@@ -3,7 +3,6 @@ package replay
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -109,48 +108,43 @@ func (s stoppingAppInstr) Run(ctx context.Context, _ models.RunOptions) models.A
 // out, as before: the set's end stops waiting, and the drain waits while the
 // stop moves.
 func TestATestSetsDrainWaitsWhileItsTeardownMoves(t *testing.T) {
-	for _, proven := range []bool{false, true} {
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			start := func(t *testing.T, userStops bool) (*teardowntest.Stop, *stall.ManualClock, *observer.ObservedLogs, <-chan struct{}) {
-				provenOn(t, proven)
-				h := newPartialRunHarness(t, 2, 0)
-				core, logs := observer.New(zap.InfoLevel)
-				h.replayer.logger = zap.New(core)
-				stop := teardowntest.NewStop()
-				t.Cleanup(stop.Release)
-				ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
-				t.Cleanup(cancel)
-				instr := stoppingAppInstr{prInstr: h.instr, stop: stop}
-				if userStops {
-					instr.onStop = cancel
-				}
-				h.replayer.instrumentation = instr
-				clk := &stall.ManualClock{}
-				h.replayer.drainClock = clk
-				ended := make(chan struct{})
-				go func() {
-					defer close(ended)
-					_, _ = h.replayer.RunTestSet(ctx, "test-set-0", "test-run-0", false)
-				}()
-				return stop, clk, logs, ended
-			}
-			t.Run("while the app's stop moves", func(t *testing.T) {
-				stop, clk, logs, ended := start(t, false)
-				teardowntest.CheckWaitsWhileItMoves(t, clk, testSetDrainStall, stop, gaveUp(logs, "replay-testset"), ended)
-			})
-			t.Run("once it stops moving", func(t *testing.T) {
-				stop, clk, logs, ended := start(t, false)
-				teardowntest.CheckGivesUpOnTheBound(t, clk, testSetDrainStall, stop, gaveUp(logs, "replay-testset"), ended)
-				if n := len(logs.FilterMessageSnippet("teardown drain made no progress").All()); n != 1 {
-					t.Fatalf("the stop was given up %d times, want once", n)
-				}
-			})
-			t.Run("while it moves after the run's user stopped the run", func(t *testing.T) {
-				stop, clk, logs, ended := start(t, true)
-				teardowntest.CheckWaitsWhileItMoves(t, clk, testSetDrainStall, stop, gaveUp(logs, "replay-testset"), ended)
-			})
-		})
+	start := func(t *testing.T, userStops bool) (*teardowntest.Stop, *stall.ManualClock, *observer.ObservedLogs, <-chan struct{}) {
+		h := newPartialRunHarness(t, 2, 0)
+		core, logs := observer.New(zap.InfoLevel)
+		h.replayer.logger = zap.New(core)
+		stop := teardowntest.NewStop()
+		t.Cleanup(stop.Release)
+		ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
+		t.Cleanup(cancel)
+		instr := stoppingAppInstr{prInstr: h.instr, stop: stop}
+		if userStops {
+			instr.onStop = cancel
+		}
+		h.replayer.instrumentation = instr
+		clk := &stall.ManualClock{}
+		h.replayer.drainClock = clk
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			_, _ = h.replayer.RunTestSet(ctx, "test-set-0", "test-run-0", false)
+		}()
+		return stop, clk, logs, ended
 	}
+	t.Run("while the app's stop moves", func(t *testing.T) {
+		stop, clk, logs, ended := start(t, false)
+		teardowntest.CheckWaitsWhileItMoves(t, clk, testSetDrainStall, stop, gaveUp(logs, "replay-testset"), ended)
+	})
+	t.Run("once it stops moving", func(t *testing.T) {
+		stop, clk, logs, ended := start(t, false)
+		teardowntest.CheckGivesUpOnTheBound(t, clk, testSetDrainStall, stop, gaveUp(logs, "replay-testset"), ended)
+		if n := len(logs.FilterMessageSnippet("teardown drain made no progress").All()); n != 1 {
+			t.Fatalf("the stop was given up %d times, want once", n)
+		}
+	})
+	t.Run("while it moves after the run's user stopped the run", func(t *testing.T) {
+		stop, clk, logs, ended := start(t, true)
+		teardowntest.CheckWaitsWhileItMoves(t, clk, testSetDrainStall, stop, gaveUp(logs, "replay-testset"), ended)
+	})
 }
 
 // awaitAppExit, the wait of a set's end (or the run's last set's, for the app

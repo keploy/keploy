@@ -503,37 +503,35 @@ const ScopeTableServedOnce = "once"
 // runner's /agent/scope/begin calls can restrict the served pool per test.
 type ScopeTableReq struct {
 	Mappings map[string][]string `json:"mappings"`
-	// SessionCalls hands the agent, under the proven switch, the session
+	// SessionCalls hands the agent, the session
 	// calls the client declares (DeclaredSessionCalls): it installs them
 	// before it stages the set (ScopeTableServedSessionCalls). nil leaves
 	// the agent's as they are.
 	SessionCalls *DeclaredSessionCalls `json:"sessionCalls,omitempty"`
 	Root         string                `json:"root,omitempty"`
 	Sets         map[string]SetTable   `json:"sets,omitempty"`
-	// Pool is, under the proven switch, each key's pool slice: the names of
-	// the mocks recorded while no test was open, by the key of the claim
-	// then (PoolKeyNone for none, and for a mock recorded without a key).
-	// omitzero: an empty pool ({}) is sent, and means "serve no pool mock
-	// between tests"; only a nil one is left out (with the switch off).
+	// Pool is, each key's pool slice: the names of the mocks recorded while no
+	// test was open, by the key of the claim then (PoolKeyNone for none, and for
+	// a mock recorded without a key). omitzero: an empty pool ({}) is sent, and
+	// means "serve no pool mock between tests".
 	Pool map[string][]string `json:"pool,omitzero"`
-	// Windows is, under the proven switch, the recorded window of every test
-	// of the set, the gated ones included: what keploy test's staging sends
-	// as MockFilterParams.RecordedWindows. keploy mock replay derives each
-	// from the set's mappings (the test's recorded begin and its own
-	// recordings), so the learn step tells a test's own recordings from
-	// another test's (integrations.TestWindows). With the switch off,
-	// keploy mock replay sends them too, derived the same way. Under either
-	// switch the agent reads them for the run's place (models.RunPlace) as
-	// RunWindows says: an answer recorded in a later test than its call is
-	// written once the replay reaches that test. Absent from an older CLI
-	// and from a set with no test: the agent then knows none.
+	// Windows is, the recorded window of every test of the set, the gated ones
+	// included: what keploy test's staging sends as
+	// MockFilterParams.RecordedWindows. keploy mock replay derives each from the
+	// set's mappings (the test's recorded begin and its own recordings), so the
+	// learn step tells a test's own recordings from another test's
+	// (integrations.TestWindows). Under either switch the agent reads them for
+	// the run's place (models.RunPlace) as RunWindows says: an answer recorded in
+	// a later test than its call is written once the replay reaches that test.
+	// Absent from an older CLI and from a set with no test: the agent then knows
+	// none.
 	Windows []TestWindow `json:"windows,omitempty"`
-	// Given is, under the proven switch, the values each test gave when it
+	// Given is, the values each test gave when it
 	// was recorded (MappedTestCase.Given), by test ID: a replay's given is
 	// bound with the recorded value of its variable, so the learn step and
 	// the replay pair the two. Absent when no test gave any.
 	Given map[string][]GivenValue `json:"given,omitempty"`
-	// Worker is, under the proven switch, each key's worker scope as keploy
+	// Worker is, each key's worker scope as keploy
 	// mock replay reads the set's mappings.yaml (Mapping.Worker): the names
 	// of the key's pool slice that worker: lists. Unlike the rest of the
 	// slice, which answers only while no test is open, they answer whether a
@@ -542,14 +540,14 @@ type ScopeTableReq struct {
 	// no slice of its key holds is not served. Absent from an older CLI:
 	// worker: entries then answer between tests only, as the pool's.
 	Worker map[string][]string `json:"worker,omitempty"`
-	// Trails is, under the proven switch, the test each worker-scope
+	// Trails is, the test each worker-scope
 	// recording trails (MockEntry.Trails), by the recording's name: only
 	// names Worker holds, each naming a test of Mappings. The learn step
 	// reads the places that test's own list left the run as such a call's
 	// own (learn.Trail). Absent when no entry trails a test, and from an
 	// older CLI: every call then reads only its own test's places.
 	Trails map[string]string `json:"trails,omitempty"`
-	// Series is, under the proven switch, by series (MockEntry.Series), the
+	// Series is, by series (MockEntry.Series), the
 	// names of the worker-scope recordings a rule the user declared in
 	// keploy.yml placed there, in placement order: only names Worker holds.
 	// Every recording of one series answers one request with one answer.
@@ -561,7 +559,7 @@ type ScopeTableReq struct {
 	// (ScopeTableResp.Served) when it serves it; the CLI refuses an agent
 	// that does not.
 	Series map[string][]string `json:"series,omitempty"`
-	// Once is, under the proven switch, the series of Series whose
+	// Once is, the series of Series whose
 	// recordings each answer once in the run (MockEntry.Once): in a test's
 	// window or between tests, through any door, and never again, so no
 	// last-placed recording answers a repeat and a second call of the
@@ -570,7 +568,7 @@ type ScopeTableReq struct {
 	// it serves it; the CLI refuses an agent that does not: an older agent
 	// would answer the request again and again.
 	Once []string `json:"once,omitempty"`
-	// Sources is, under the proven switch, by recording name, the sources
+	// Sources is, by recording name, the sources
 	// rules the user declared in keploy.yml give fields of the recording's
 	// request (MockEntry.Sources): only names the agent holds. The learn
 	// step decides such a field by its source where learning alone could
@@ -580,7 +578,7 @@ type ScopeTableReq struct {
 	// of a kind it does not know (DeclaredSource.Check); the CLI refuses an
 	// agent that does not name it.
 	Sources map[string][]DeclaredSource `json:"sources,omitempty"`
-	// TimeForm, under the proven switch, turns on the learn step's time
+	// TimeForm, turns on the learn step's time
 	// default (learn.Input.TimeForm): a changed time passes with any value
 	// of the type and form it was recorded in. A caller that sets
 	// MockCmd.TimeForm (keploy's T2 commands, unless keploy.yml asks for
@@ -588,7 +586,7 @@ type ScopeTableReq struct {
 	// cannot take it decides times by the clock checks alone, as with none:
 	// it refuses more, never passes more.
 	TimeForm bool `json:"timeForm,omitempty"`
-	// RepeatReads is, under the proven switch, each test's repeated reads
+	// RepeatReads is, each test's repeated reads
 	// by test ID, as whatever names them for the replay named them
 	// (mock.RegisterRepeatReadNamer): recordings of one read the test made
 	// at least twice, every time with one answer. Exact serving answers
@@ -597,14 +595,14 @@ type ScopeTableReq struct {
 	// (TestModeInfo.RepeatRead). Absent when no test has one: every test
 	// is then served its exact count.
 	RepeatReads map[string][]RepeatRead `json:"repeatReads,omitempty"`
-	// NotRequired is, under the proven switch, by test ID, the names of the
+	// NotRequired is, by test ID, the names of the
 	// test's own list (Mappings) that keploy's judging marked served, not
 	// required (MockEntry.NotRequired): each answers that test as its other
 	// recordings do, and the test is not charged when its call is not made.
 	// An agent that cannot take it refuses a table that has one. Absent
 	// when no entry is marked.
 	NotRequired map[string][]string `json:"notRequired,omitempty"`
-	// SkippedReads is, under the proven switch, the names of Worker that
+	// SkippedReads is, the names of Worker that
 	// keploy mock replay moved there from the tests its gate skips: reads
 	// the app made once and kept (an HTTP GET, HEAD or OPTIONS a test
 	// recorded), made now in the window of whichever test runs first. Each
@@ -616,7 +614,7 @@ type ScopeTableReq struct {
 	// extra-call line names (UnmatchedCall.SkippedReads). Absent from an
 	// older CLI and when the gate skips no test.
 	SkippedReads map[string]string `json:"skippedReads,omitempty"`
-	// Background is, under the proven switch, the names of the set's
+	// Background is, the names of the set's
 	// background recordings, the calls the application made on its own
 	// rather than for a test's request: its mappings.yaml worker: mocks,
 	// then its startup: mocks, each a pool slice holds, as keploy test's
@@ -646,7 +644,7 @@ type RepeatRead struct {
 
 // TestBeginsReq is the body of POST /agent/replay/clock, which only the keploy
 // CLI sends: when each test of the replayed recording began
-// (MappedTestCase.At), by test name. Under the proven switch the agent moves
+// (MappedTestCase.At), by test name. the agent moves
 // the clock of the run's processes to a test's begin while the test is open,
 // and back to the run's start time after it (design v14 §3.4).
 type TestBeginsReq struct {
@@ -661,7 +659,7 @@ type TestBeginsReq struct {
 	Seeds map[string]string `json:"seeds,omitempty"`
 	// Cases is, by test, the requests its client test sent the application
 	// in its recording, in the order it sent them (MappedTestCase.Cases, each
-	// read from its test case): under the proven switch the agent pairs each
+	// read from its test case): the agent pairs each
 	// request of the test that reaches the application with one of them, as
 	// an earlier place of the test's calls (learn.Tracker.Incoming). Absent
 	// when no test's recording kept its requests.
@@ -738,7 +736,7 @@ type MockStats struct {
 	// InFlightCounted says this agent tracks in-flight outbound calls and
 	// populates InFlight on /agent/mock/stats. False when the proxy does not
 	// retain accepted connections for in-flight tracking (for example, default
-	// replay with KEPLOY_PROVEN unset and settle-reads off).
+	// replay unset and settle-reads off).
 	InFlightCounted bool `json:"inFlightCounted,omitempty"`
 	// SeriesCounted says the agent counts the calls in tests each series of
 	// a declared rule (ScopeTableReq.Series) answered past its recorded
@@ -913,7 +911,7 @@ type MockFilterParams struct {
 	DeriveBackgroundFromWindows bool `json:"deriveBackgroundFromWindows,omitempty"`
 	// StartupMocks names, of BackgroundMocks, the set's plain startup:
 	// mocks (BackgroundRecording.Startup): made before the first test and
-	// covered by no declared rule. Under the proven switch alone: keploy
+	// covered by no declared rule. alone: keploy
 	// mock replay's agent sets it from the set's scope table, and keploy
 	// test's staging call from its mappings.yaml, each as the set's
 	// startup: mocks less its worker scope (a startup: true rule's
@@ -968,7 +966,7 @@ type MockFilterParams struct {
 	// statements replay correctly under strict via LifetimeConnection
 	// (per-connID pool). Set false to fall back to legacy lax behaviour
 	// for older recordings that rely on implicit cross-test sharing.
-	// The process-wide env override KEPLOY_STRICT_MOCK_WINDOW is OR-ed
+	// Strict mock windows are enabled
 	// in: an enabling value forces strict; an explicit disabling value
 	// ("0") forces strict off regardless of the per-call flag.
 	StrictMockWindow bool `json:"strictMockWindow,omitempty"`
@@ -979,20 +977,16 @@ type MockFilterParams struct {
 	ExactStaging bool `json:"-"`
 
 	// Variables are the test variables the test's own request carries (its
-	// test case's template values), under the proven switch: a mock filter
+	// test case's template values), : a mock filter
 	// starts a test, and the agent binds these as the test begins, so a
 	// dependency call that uses one is asserted to send that value. Empty for
 	// every other caller.
 	Variables []VariableBinding `json:"variables,omitempty"`
 
-	// Exact makes the call keploy test's exact serving, under the proven
-	// switch (design v14 §5.2): the agent stages nothing per test, and
-	// serves each test case exactly its own mocks. nil for every other
-	// caller, and always without the switch.
 	Exact *ExactServing `json:"exact,omitempty"`
 
 	// TestRequest is, on the filter that opens a test case in record's full
-	// round (the learn step's round, under the proven switch), the test
+	// round (the learn step's round, ), the test
 	// case's own request: what the application was given before any call
 	// of the test. The agent's learn step reads it as the test's earliest
 	// place: a value the application took from it (a part of it, the next
@@ -1007,7 +1001,7 @@ type MockFilterParams struct {
 	TestRequest *TestRequest `json:"testRequest,omitempty"`
 
 	// LearnEnded is set, in record's full round (the learn step's round,
-	// under the proven switch), on every filter of a test set's cycle after
+	// ), on every filter of a test set's cycle after
 	// its first: keploy replay's mock-consistency retry cycles
 	// (config.RetryPassing) run the passing test cases again, test-1 after
 	// test-N, so recorded order is no longer replay order there. The agent's
@@ -1075,11 +1069,9 @@ type MockFilterParams struct {
 	// refused with 422 on staging or pool calls.
 	ExcusedAbsentHeaderNames []string `json:"excusedAbsentHeaderNames,omitempty"`
 
-	// TolerateAbsentHeaderKeys opts the currently open test into the Pass-1
-	// guarded absent-header-key fallback tier in lax mode (off by default).
-	// Never applies in KEPLOY_PROVEN=1, Pass 2 (ModeVerification), or when no
-	// test is open. Only valid on filters that open a test
-	// (BeginsTestVariables == true); refused with 422 on staging or pool calls.
+	// Applies only outside Pass 2 (ModeVerification), or when no test is open.
+	// Only valid on filters that open a test (BeginsTestVariables == true);
+	// refused with 422 on staging or pool calls.
 	TolerateAbsentHeaderKeys bool `json:"tolerateAbsentHeaderKeys,omitempty" yaml:"tolerateAbsentHeaderKeys,omitempty"`
 }
 
@@ -1131,7 +1123,7 @@ type TestRequestPart struct {
 }
 
 // ExactServing is what a keploy test filter asks of exact serving, under the
-// proven switch.
+// exact serving.
 type ExactServing struct {
 	// Stage is the set's staging call: the agent stages every mock of the
 	// set once (the rest of the filter says how, as without exact serving),
@@ -1202,14 +1194,14 @@ type ExactServing struct {
 	// Background names, on the staging call, the rules the set's background
 	// (Worker and Pool) is served by: RecordedWithS12Routing for the background rules, which
 	// the replay sends only for a set marked so (Mapping.RecordedWith), under
-	// the proven switch, in a build whose judging enables them
+	// exact serving, in a build whose judging enables them
 	// (replay.RegisterS12Serving); empty for today's. An agent that predates
 	// it ignores it, and serves by today's rules: never looser.
 	Background string `json:"background,omitempty"`
 }
 
 // ExactConcurrentHeader is the /storemocks response header in which an agent
-// with the proven switch on says it serves a test case the recordings it
+// in exact serving says it serves a test case the recordings it
 // shares with the tests that ran beside it (ExactServing.Concurrent).
 // ExactConcurrentServes is its value. An agent that does not send it is never
 // sent them.
@@ -1218,7 +1210,7 @@ const (
 	ExactConcurrentServes = "1"
 )
 
-// BeginsTestVariables reports whether, under the proven switch, the agent
+// BeginsTestVariables reports whether, the agent
 // begins a test's variables as it applies this filter: a filter that opens a
 // test case, with exact serving or without. Two filters begin none:
 //
@@ -1274,7 +1266,7 @@ const BackgroundRulesHeader = "X-Keploy-Background-Rules"
 
 // MockWindowHeader is the /updatemockparams response header in which an agent
 // says how it served the call's window (MockWindowMode.String): its strict
-// mock window mode, with its own KEPLOY_STRICT_MOCK_WINDOW folded in, and its
+// mock window mode, and its
 // per-test load mode. The agent's process reads that env, which the replay's
 // does not share: sudo drops it on the way to a native agent, a docker agent's
 // container is not given it, and a k8s-proxy agent runs in its own pod. An
@@ -1397,13 +1389,10 @@ const (
 	AbsentHeaderNamesAckV1     = "v1"
 )
 
-// TolerateAbsentHeaderKeysAckHeader is the /updatemockparams response header in
-// which an agent advertises that it understands
-// MockFilterParams.TolerateAbsentHeaderKeys (the Pass-1 guarded absent-header-key
-// fallback tier). It is a capability acknowledgement set on every accepted filter
-// ack — including filters that do not set the flag and agents running with
-// KEPLOY_PROVEN=1 (which forces tolerance off). Callers must treat it as
-// "agent understands the field", never as "tolerance was applied".
+// It is a capability acknowledgement set on every accepted filter ack —
+// including filters that do not set the flag and agents running with (which
+// forces tolerance off). Callers must treat it as "agent understands the
+// field", never as "tolerance was applied".
 const (
 	TolerateAbsentHeaderKeysAckHeader = "X-Keploy-Tolerate-Absent-Header-Keys"
 	TolerateAbsentHeaderKeysAckV1     = "v1"
@@ -1417,7 +1406,7 @@ type ExcusedAbsentHeadersResp struct {
 
 // ClientTestsReadHeader is the /mock response header in which an agent says,
 // answering a keploy mock session's MockOutgoing that turns its learn step on
-// (OutgoingOptions.Learn, under the proven switch), that the learn step reads
+// (OutgoingOptions.Learn, ), that the learn step reads
 // the session's tests as a test harness's client tests (ClientTestsRead):
 // there a changed instant is learned as noise only where its call's window
 // shows it a read of the application's clock. An agent that does not send
@@ -1441,7 +1430,7 @@ const AgentVersionHeader = "X-Keploy-Agent-Version"
 // UnmatchedCallsUnreadHeader is the /mockerrors response header in which an
 // agent says the list in the body is incomplete (ErrUnmatchedCallsUnread), with
 // why. The body is still the list that was read, so a client that does not know
-// the header reads it as before. Only an agent with the proven switch on sends
+// the header reads it as before. Only an agent in exact serving sends
 // it.
 const UnmatchedCallsUnreadHeader = "X-Keploy-Unmatched-Calls-Unread"
 
@@ -1452,7 +1441,7 @@ const UnmatchedCallsUnreadHeader = "X-Keploy-Unmatched-Calls-Unread"
 // and an agent started again in its place (kubelet restarting a crashed
 // sidecar, docker restarting a container) answers at the same address with
 // none of it. Two answers that name different processes say that happened
-// between them. Only an agent with the proven switch on sends it.
+// between them. Only an agent in exact serving sends it.
 const AgentInstanceHeader = "X-Keploy-Agent-Instance"
 
 // AgentReplacement is an agent process answering where another answered
@@ -1528,7 +1517,7 @@ type BeforeSimulateRequest struct {
 	TimeStamp    time.Time `json:"timestamp"`
 	TestSetID    string    `json:"testSetID"`
 	TestCaseName string    `json:"testCaseName"`
-	// Real, under the proven switch, is the mock.real destinations the test
+	// Real, is the mock.real destinations the test
 	// case's recording lists: its request runs on the real clock, not at
 	// TimeStamp (design v14 §3.4, F3).
 	Real []string `json:"real,omitempty"`

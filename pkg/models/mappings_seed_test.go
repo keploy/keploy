@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"gopkg.in/yaml.v3"
 )
 
@@ -16,7 +15,6 @@ import (
 // without one writes no field: its replay's begin is answered it
 // (MappedTestCase.Seed).
 func TestMappedTestCaseSeedRoundTrip(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	in := Mapping{Version: "api.keploy.io/v1beta1", Kind: MappingKind, TestSetID: "set", TestCases: []MappedTestCase{
 		{ID: "ui::tr", Mocks: []MockEntry{{Name: "mock-0", Kind: "Http"}}, Seed: "0123456789abcdef0123456789abcdef"},
 		{ID: "ui::history", Mocks: []MockEntry{{Name: "mock-1", Kind: "Http"}}, Seed: "01234567890123456789012345678901"},
@@ -44,20 +42,17 @@ func TestMappedTestCaseSeedRoundTrip(t *testing.T) {
 // fails the decode either way, never reads the entry without it (its replay
 // would draw other numbers than its recording).
 func TestMappedTestCaseSeedIsReadWhateverTheSwitch(t *testing.T) {
-	for _, sw := range []string{"1", ""} {
-		t.Setenv(provenswitch.Env, sw)
-		var bad MappedTestCase
-		require.ErrorContains(t, yaml.Unmarshal([]byte("id: t1\nseed: [a]\nmock_entries:\n  - name: mock-0\n"), &bad), "browser seed", "switch=%q", sw)
-		require.ErrorContains(t, json.Unmarshal([]byte(`{"id":"t1","seed":{"a":1},"mock_entries":[{"name":"mock-0"}]}`), &bad), "browser seed", "switch=%q", sw)
-		var y MappedTestCase
-		require.NoError(t, yaml.Unmarshal([]byte("id: t1\nseed: 0123456789abcdef\nmock_entries:\n  - name: mock-0\n"), &y))
-		require.Equal(t, "0123456789abcdef", y.Seed, "switch=%q", sw)
-		require.Equal(t, "mock-0", y.Mocks[0].Name)
-		var j MappedTestCase
-		require.NoError(t, json.Unmarshal([]byte(`{"id":"t1","seed":"0123456789abcdef","mock_entries":[{"name":"mock-0"}]}`), &j))
-		require.Equal(t, "0123456789abcdef", j.Seed, "switch=%q", sw)
-		require.Equal(t, "mock-0", j.Mocks[0].Name)
-	}
+	var bad MappedTestCase
+	require.ErrorContains(t, yaml.Unmarshal([]byte("id: t1\nseed: [a]\nmock_entries:\n  - name: mock-0\n"), &bad), "browser seed", "switch=%q", "1")
+	require.ErrorContains(t, json.Unmarshal([]byte(`{"id":"t1","seed":{"a":1},"mock_entries":[{"name":"mock-0"}]}`), &bad), "browser seed", "switch=%q", "1")
+	var y MappedTestCase
+	require.NoError(t, yaml.Unmarshal([]byte("id: t1\nseed: 0123456789abcdef\nmock_entries:\n  - name: mock-0\n"), &y))
+	require.Equal(t, "0123456789abcdef", y.Seed, "switch=%q", "1")
+	require.Equal(t, "mock-0", y.Mocks[0].Name)
+	var j MappedTestCase
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"t1","seed":"0123456789abcdef","mock_entries":[{"name":"mock-0"}]}`), &j))
+	require.Equal(t, "0123456789abcdef", j.Seed, "switch=%q", "1")
+	require.Equal(t, "mock-0", j.Mocks[0].Name)
 }
 
 // A begin's seed is kept in lower case when it is 8 to 64 hex digits, and

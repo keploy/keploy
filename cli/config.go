@@ -78,21 +78,15 @@ func Config(ctx context.Context, logger *zap.Logger, cfg *config.Config, service
 				}
 				// Consent to overwrite, and the three ways it can be settled.
 				//
-				// The gate used to read cfg.InCi, which is the SAME dead
-				// config.Config the --path fix above documents: root.go
-				// allocates one and ValidateFlags writes into the other, so
-				// InCi is permanently false -- and `config` never registered
-				// --in-ci anyway, so there was no way to set it. In CI the
-				// prompt was therefore always asked, stdin answered EOF,
-				// AskForConfirmation declined, and the command logged
-				// "Skipping" and exited 0. A pipeline step that regenerates
-				// the config recorded a success for having done nothing.
+				// In CI the prompt was therefore always asked, stdin answered EOF,
+				// AskForConfirmation declined, and the command logged "Skipping" and
+				// exited 0. A pipeline step that regenerates the config recorded a success
+				// for having done nothing.
 				//
-				// So: --force settles it outright; a human's "no" is a real
-				// answer and a real success; and an EOF -- nobody there to
-				// ask -- REFUSES out loud and names the flag that would have
-				// let it through. Silence is the one answer it must not give.
-				// EOF is the signal, not a TTY check: CI runners that
+				// So: --force settles it outright; a human's "no" is a real answer and a
+				// real success; and an EOF -- nobody there to ask -- REFUSES out loud and
+				// names the flag that would have let it through. Silence is the one answer
+				// it must not give. EOF is the signal, not a TTY check: CI runners that
 				// allocate a pty look interactive and still answer EOF.
 				if !force && utils.CheckFileExists(target) {
 					override, err := utils.AskForConfirmation(ctx, "Config file already exists. Do you want to override it?")

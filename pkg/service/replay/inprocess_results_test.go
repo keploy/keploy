@@ -57,7 +57,7 @@ func TestALearnerReadsAStoredGRPCResultAsTheReplayMadeIt(t *testing.T) {
 		r := &Replayer{config: cfg, logger: zap.NewNop()}
 		tc := grpcVerdictCase(path, recorded, noise)
 		act := grpcVerdictCase(path, replayed, nil).GrpcResp
-		pass, res := r.compareGRPCWithSchemas(tc, &act, "set-1", false, false, false)
+		pass, res := r.compareGRPCWithSchemas(tc, &act, "set-1", false, false)
 		if pass {
 			t.Fatal("the replayed answer passed")
 		}

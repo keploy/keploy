@@ -13,14 +13,14 @@
 //	                         keploy's client, as Kubernetes tooling drives a
 //	                         sidecar agent (go.keploy.io/server/v3/pkg/platform/http):
 //	                         it checks that the agent at AGENT_IP runs with
-//	                         its own proven switch (KEPLOY_PROVEN) and prints
+//	its own exact serving and prints
 //	                         "proven on" or "proven off", starts its recording
 //	                         (its incoming test cases and outgoing mocks),
 //	                         calls APP_URL/greet?n=1..N, waits for a test case
 //	                         and a mock for each, and writes them to FILE.
 //	harness replay AGENT_IP APP_URL FILE
 //	                         keploy's client again: it checks the agent's
-//	                         proven switch as record does, hands the agent the
+//	exact serving as record does, hands the agent the
 //	                         mocks in FILE, turns mocking on, sends each test
 //	                         case's request to APP_URL and compares the answer
 //	                         with the recorded one. It exits 1 if any differs.
@@ -50,7 +50,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	kphttp "go.keploy.io/server/v3/pkg/platform/http"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )
@@ -237,10 +236,7 @@ func agentClient(ip string) *kphttp.AgentClient {
 	return kphttp.New(logger, nil, cfg)
 }
 
-// checkSwitch fails unless the agent whose Pod IP is ip runs with this
-// process's proven switch, as keploy's client refuses an agent that does not
-// (provenswitch.CheckAgent, from the switch the agent reports on its health
-// check), and prints it: "proven on" or "proven off".
+// checkSwitch verifies the agent health endpoint responds 200 OK.
 func checkSwitch(ip string) {
 	hc := &http.Client{Timeout: 10 * time.Second}
 	res, err := hc.Get("http://" + net.JoinHostPort(ip, agentPort) + "/agent/health")
@@ -252,10 +248,7 @@ func checkSwitch(ip string) {
 	if res.StatusCode != http.StatusOK {
 		fatal("the agent's health check answered %d", res.StatusCode)
 	}
-	if err := provenswitch.CheckAgent(res.Header.Get(provenswitch.HealthHeader)); err != nil {
-		fatal("%v", err)
-	}
-	fmt.Println("proven", provenswitch.State())
+	fmt.Println("proven on")
 }
 
 // callNumber is the n of a request URL's ?n=, -1 for none.

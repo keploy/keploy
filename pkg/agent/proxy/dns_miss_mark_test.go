@@ -7,7 +7,6 @@ import (
 
 	"github.com/miekg/dns"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -20,7 +19,6 @@ import (
 // with no view marks no round (MarkCallRound), and its miss is placed by the
 // view serving when it is filed, as every parser's.
 func TestADNSMissIsMarkedInTheRoundItsQuestionWasAskedIn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	defer mm.Close()
 	mm.SetMocksWithWindow(nil, nil, models.BaseTime, time.Now())

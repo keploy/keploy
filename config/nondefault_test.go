@@ -359,7 +359,7 @@ func TestDefaultsYAML_KeepsTheDocumentation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DefaultsYAML: %v", err)
 	}
-	for _, explained := range []string{"strictMockWindow", "upstreamTls", "mysqlPorts", "disableMysqlAutoDetect"} {
+	for _, explained := range []string{"allowEgress", "upstreamTls", "mysqlPorts", "disableMysqlAutoDetect"} {
 		if !strings.Contains(doc, explained) {
 			t.Fatalf("%s is missing from the defaults entirely", explained)
 		}
@@ -444,7 +444,7 @@ func TestDefaultsYAML_CommentsLandOnTheSettingTheyExplain(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []struct{ phrase, key string }{
-		{"KEPLOY_STRICT_MOCK_WINDOW", "strictMockWindow"},
+		{"allowEgress names what a replay may reach", "allowEgress"},
 		{"pins ports to the MySQL parser", "mysqlPorts"},
 		{"hang its handshake", "disableMysqlAutoDetect"},
 		{"authenticates the REAL upstream", "upstreamTls"},

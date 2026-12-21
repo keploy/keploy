@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -21,7 +20,6 @@ func givenAppMock() *models.Mock {
 // carries another value is refused with evidence naming the given and where
 // the test gave it.
 func TestVariables_AGivenIsPassedOnOrTheCallIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: []*models.Mock{givenAppMock()}}
 	db.table.Start(nil)
@@ -42,7 +40,6 @@ func TestVariables_AGivenIsPassedOnOrTheCallIsRefused(t *testing.T) {
 // A use of a given the run's test did not give is refused saying so, not as
 // a use before its binding call: no call binds a given.
 func TestVariables_AGivenTheTestDidNotGiveIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: []*models.Mock{givenAppMock()}}
 	db.table.Start(nil)
@@ -53,7 +50,6 @@ func TestVariables_AGivenTheTestDidNotGiveIsRefused(t *testing.T) {
 // A recording of a given with another recorded value is another test's call,
 // not a declaration keploy cannot follow (as a template key's would be).
 func TestVariables_AGivenRecordedWithAnotherValueIsAnotherTestsCall(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: []*models.Mock{givenAppMock()}}
 	db.table.Start(nil)
@@ -73,7 +69,6 @@ func TestVariables_AGivenRecordedWithAnotherValueIsAnotherTestsCall(t *testing.T
 // JSON type, or this run's test did not give it before the call. A learned
 // variable's miss names no variable.
 func TestVariables_AGivensMissNamesTheGivenInItsEvidence(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	gave := func(value string) *varDb {
 		db := &varDb{perTest: []*models.Mock{givenAppMock()}}

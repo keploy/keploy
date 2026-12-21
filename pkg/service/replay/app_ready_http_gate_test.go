@@ -79,7 +79,11 @@ func countingListener(t *testing.T) (host, port string, conns *atomic.Int64) {
 
 func gateCfg(ceiling time.Duration) *config.Config {
 	c := &config.Config{}
-	c.Test.HealthPollTimeout = ceiling
+	if ceiling > 0 {
+		defaultHealthPollTimeout = ceiling
+	} else {
+		defaultHealthPollTimeout = config.DefaultHealthPollTimeout
+	}
 	return c
 }
 

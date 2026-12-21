@@ -1,7 +1,5 @@
 package proxy
 
-import "go.keploy.io/server/v3/pkg/provenswitch"
-
 // Process is a process of the run the proxy sees (OnProcess).
 type Process struct {
 	// Pid is the process's number in the agent's own PID namespace, by which
@@ -20,7 +18,7 @@ type Process struct {
 }
 
 // OnProcess, when a build sets it, is told each process of the run the proxy
-// sees, under the proven switch: the process of every connection it accepts,
+// sees, : the process of every connection it accepts,
 // and the owner of a listener of the run's own process tree that a connection
 // is addressed to, whether it is then relayed to it or answered from mocks
 // (a dependency the tests started; starts.Default.Dependency tells them
@@ -39,7 +37,7 @@ var OnProcess func(Process)
 // seeProcess tells OnProcess about p; one with no number at all (a
 // connection the kernel did not attribute) is no process.
 func seeProcess(p Process) {
-	if f := OnProcess; f != nil && (p.Pid != 0 || p.KernelPid != 0) && provenswitch.On() {
+	if f := OnProcess; f != nil && (p.Pid != 0 || p.KernelPid != 0) {
 		f(p)
 	}
 }

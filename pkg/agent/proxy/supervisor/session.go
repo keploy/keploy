@@ -2155,42 +2155,40 @@ type emitOrder struct {
 	most       time.Duration
 }
 
-// enforceReqMonotonic clamps m.Spec.ReqTimestampMock to at least the
-// session's latest request stamp + 1ns when a regression is detected, and
-// updates the session's latest stamp. In debug builds we panic instead so
-// regressions surface during testing. Thread-safe: holds emitMu while
-// comparing + writing back. When it raises m's request stamp it returns the
-// stamp m's parser gave it, and otherwise the zero time.
+// EnforceReqMonotonic clamps m.Spec.ReqTimestampMock to at least the session's
+// latest request stamp + 1ns when a regression is detected, and updates the
+// session's latest stamp. In debug builds we panic instead so regressions
+// surface during testing. Thread-safe: holds emitMu while comparing + writing
+// back. When it raises m's request stamp it returns the stamp m's parser gave
+// it, and otherwise the zero time.
 //
-// Zero-valued ReqTimestampMock values pass through untouched
-// (parsers that haven't populated them, e.g. tests with pre-built
-// minimal mocks, shouldn't trigger the clamp).
+// Zero-valued ReqTimestampMock values pass through untouched (parsers that
+// haven't populated them, e.g. tests with pre-built minimal mocks, shouldn't
+// trigger the clamp).
 //
-// Raising the request stamp can push it PAST the response stamp on a mock
-// that arrived perfectly well-ordered, and a replay without the proven switch
-// leaves out a mock answered before it was asked
-// (pkg.LeaveOutAnsweredBeforeAsked). Measured: a pair (req 17.820597769, res
-// 17.607310086) leaves EmitMock inverted by 79.4ms. Whether it does is known
-// only once the post-record hooks have run, so countClampedOut decides it
-// after them, and ReportClampedOut says it once for the connection.
+// Measured: a pair (req 17.820597769, res 17.607310086) leaves EmitMock
+// inverted by 79.4ms. Whether it does is known only once the post-record hooks
+// have run, so countClampedOut decides it after them, and ReportClampedOut
+// says it once for the connection.
 //
 // The clamp does not repair the response stamp, deliberately. Two attempts to
-// repair it by adjusting ResTimestampMock both regressed
-// go-memory-load-mongo, and the second one narrowly:
+// repair it by adjusting ResTimestampMock both regressed go-memory-load-mongo,
+// and the second one narrowly:
 //
-//   - clamping every inverted window resurrected mocks the filter had been
-//     discarding, and they were consumed ahead of the real ones: the lane
-//     went from green to 52 "no matching mock" failures.
-//   - carrying the response stamp along ONLY for the inversion introduced
-//     here still broke record_build_replay_latest with candidates=0, while
-//     record_build_replay_build passed. Same recording, different replay
-//     binary, different outcome -- i.e. it produced recordings the
-//     RELEASED replayer cannot consume. Those lanes exist to catch exactly
-//     that.
+//   - Clamping every inverted window resurrected mocks the filter had been
 //
-// So ResTimestampMock is load-bearing at replay in ways this call site
-// cannot see, and mutating it here is the wrong lever; a parser that knows
-// its stamps may (zookeeper's hook does).
+// Discarding, and they were consumed ahead of the real ones: the lane went
+// from green to 52 "no matching mock" failures.
+//   - Carrying the response stamp along ONLY for the inversion introduced
+//
+// Here still broke record_build_replay_latest with candidates=0, while
+// record_build_replay_build passed. Same recording, different replay binary,
+// different outcome -- i.e. it produced recordings the RELEASED replayer
+// cannot consume. Those lanes exist to catch exactly that.
+//
+// So ResTimestampMock is load-bearing at replay in ways this call site cannot
+// see, and mutating it here is the wrong lever; a parser that knows its stamps
+// may (zookeeper's hook does).
 func (s *Session) enforceReqMonotonic(m *models.Mock) (raisedFrom time.Time) {
 	req := m.Spec.ReqTimestampMock
 	if req.IsZero() {
@@ -2215,15 +2213,12 @@ func (s *Session) enforceReqMonotonic(m *models.Mock) (raisedFrom time.Time) {
 	return raisedFrom
 }
 
-// countClampedOut counts m, after the post-record hooks, when the clamp
-// raised its request stamp (enforceReqMonotonic, which gave raisedFrom, the
-// stamp its parser gave it) and left it answered before it was asked: its
-// parser stamped it well-ordered, and it is not any more. A replay without the
-// proven switch leaves such a mock out (pkg.LeaveOutAnsweredBeforeAsked),
-// unless its kind is placed by its window alone (models.WindowBound), which
-// that rule never asks of. One its parser stamped answered before asked is
-// warnAnsweredBeforeAsked's, said as it is recorded; one a hook carried back
-// into order loses nothing.
+// CountClampedOut counts m, after the post-record hooks, when the clamp raised
+// its request stamp (enforceReqMonotonic, which gave raisedFrom, the stamp its
+// parser gave it) and left it answered before it was asked: its parser stamped
+// it well-ordered, and it is not any more. One its parser stamped answered
+// before asked is warnAnsweredBeforeAsked's, said as it is recorded; one a
+// hook carried back into order loses nothing.
 func (s *Session) countClampedOut(m *models.Mock, raisedFrom time.Time) {
 	// A mock the clamp did not raise is not its to count, whatever a hook
 	// stamped on it since. One it raised has a session order to count in: the
@@ -2246,7 +2241,7 @@ func (s *Session) countClampedOut(m *models.Mock, raisedFrom time.Time) {
 }
 
 // ClampedOutMsg is the warning ReportClampedOut logs.
-const ClampedOutMsg = "keeping this connection's requests in order left mocks answered before they were asked: a replay without KEPLOY_PROVEN leaves them out"
+const ClampedOutMsg = "keeping this connection's requests in order left mocks answered before they were asked: report this parser bug"
 
 // ReportClampedOut says, once for the session, how many of its mocks the
 // request clamp left answered before they were asked (countClampedOut), and
@@ -2275,7 +2270,7 @@ func (s *Session) ReportClampedOut() {
 		zap.String("firstMock", first),
 		zap.Duration("mostAnsweredBeforeAskedBy", most),
 		zap.String("next_step", "the parser emitted these mocks out of their requests' order, and raising each one's request stamp "+
-			"to keep the order put it after its response; a replay with KEPLOY_PROVEN=1 keeps them. Report the kind with this line"))
+			"to keep the order put it after its response; a replay keeps them. Report the kind with this line"))
 }
 
 // AnsweredBeforeAskedMsg is the warning EmitMock logs for a mock its parser
@@ -2295,11 +2290,9 @@ var answeredBeforeAskedWarns = NewWarnLimiters(answeredBeforeAskedWarnEvery)
 // answered before it was asked: its response time before its request time. A
 // correct parser never does: its request is read before its answer is
 // written. The stamps are the parser's (an inversion enforceReqMonotonic, which
-// runs after, makes itself is countClampedOut's). What it costs depends on the replay:
-// one without the proven switch leaves a per-test mock like this out
-// (pkg.LeaveOutAnsweredBeforeAsked), so a call it recorded is answered by
-// another mock or by none, and said only there it is found as a miss, a
-// recording later, far from the parser that stamped it.
+// runs after, makes itself is countClampedOut's). Replay keeps such a mock in
+// its test window rather than dropping it, but the inverted timestamps still
+// indicate a recorder bug that should be reported.
 func (s *Session) warnAnsweredBeforeAsked(m *models.Mock) {
 	req, res := m.Spec.ReqTimestampMock, m.Spec.ResTimestampMock
 	if s.Logger == nil || req.IsZero() || res.IsZero() || !res.Before(req) {
@@ -2317,7 +2310,7 @@ func (s *Session) warnAnsweredBeforeAsked(m *models.Mock) {
 		fields = append(fields, zap.Uint64("sameWarningsHeldBack", held))
 	}
 	s.Logger.Warn(AnsweredBeforeAskedMsg, append(fields, zap.String("next_step",
-		"this kind's recorder stamped the request after its answer, a keploy bug: report it with this line. A replay without KEPLOY_PROVEN leaves a per-test mock like this out, and answers the call it recorded with another mock or with none"))...)
+		"this kind's recorder stamped the request after its answer, a keploy bug: report it with this line. A replay keeps a per-test mock like this in its test window instead of dropping it"))...)
 }
 
 // debugMonotonic, when true, causes enforceReqMonotonic to panic on

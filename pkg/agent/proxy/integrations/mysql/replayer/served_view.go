@@ -10,20 +10,18 @@ import (
 	"go.keploy.io/server/v3/pkg/models/mysql"
 )
 
-// stateServed says what F's serve of m, a command's recording the command
+// StateServed says what F's serve of m, a command's recording the command
 // phase just consumed (updateMock), gave the application, as the learn step
-// reads a recording F served (learn.Order.ServedView): live is the command
-// as the application sent it, and written the answer F writes for it (nil:
-// a command the server does not answer, which F answers with nothing). The
+// reads a recording F served (learn.Order.ServedView): live is the command as
+// the application sent it, and written the answer F writes for it (nil: a
+// command the server does not answer, which F answers with nothing). The
 // recording itself (learn.Tracker.ServedMockAsRecorded) where the command is
-// the recorded one, packet for packet, and the answer the recorded one,
-// packet for packet or but for the statement id F numbered in it (a
-// PREPARE's: servedView); otherwise the view the serve gave
-// (learn.Tracker.ServedMockLive, servedView). Without a statement a later
-// call of the set reads m as a serve no adapter stated, and refuses every
-// changed value that may stand there. It is told after the consume, which
-// numbered the serve, and only under the proven switch: with the switch off
-// nothing is stated, and the serve is as it was.
+// the recorded one, packet for packet, and the answer the recorded one, packet
+// for packet or but for the statement id F numbered in it (a PREPARE's:
+// servedView); otherwise the view the serve gave
+// (learn.Tracker.ServedMockLive, servedView). Without a statement a later call
+// of the set reads m as a serve no adapter stated, and refuses every changed
+// value that may stand there.
 func stateServed(ctx context.Context, m *models.Mock, live, written *mysql.PacketBundle) {
 	if m == nil || live == nil {
 		return

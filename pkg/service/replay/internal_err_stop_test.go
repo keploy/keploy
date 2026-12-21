@@ -24,7 +24,6 @@ func startTwoSets(t *testing.T, h *prRun) ([]string, string, int) {
 	h.replayer.testDB = twoPRSetsDB{h.replayer.testDB.(*prTestDB)}
 	h.replayer.config.Command = "./app"
 	h.replayer.config.CommandType = string(utils.Native)
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	core, logs := observer.New(zapcore.DebugLevel)
 	h.replayer.logger = zap.New(core)
 	saved := utils.ErrCode
@@ -96,7 +95,6 @@ func TestAnInternalErrorThatStopsTheRunIsItsStopReason(t *testing.T) {
 // not stop the run, and is no reason it stopped: the run goes on to its next
 // set, its report says why the set is not judged, and it exits 1.
 func TestANotJudgedSetIsNoReasonTheRunStopped(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 3, 0)
 	h.instr.mockErrorsFor = misses(nil, failedRead)
 	ran, reason, code := startTwoSets(t, h)
@@ -179,7 +177,6 @@ func TestEachInternalErrorThatEndsASetIsTheOneItNames(t *testing.T) {
 		}, stop: errors.New("a goroutine of the run failed"), want: "the run ended before the set's tests did: a goroutine of the run failed"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			setSwitch(t, c.on)
 			h := newPartialRunHarness(t, 3, 0)
 			c.arm(h)
 			ctx, cancel := context.WithTimeout(context.Background(), prTimeout)

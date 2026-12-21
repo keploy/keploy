@@ -140,10 +140,8 @@ func TestAHiddenApplicationSocketIsUnknownNotGone(t *testing.T) {
 					if l := lossesOf(p, models.CaptureLossAppBytesLost); l != 0 {
 						t.Fatalf("%d bytes losses, want none", l)
 					}
-				case p.holdsPairedBytes():
-					wantCloseUnknown(t, p, lines, app, proxySide, zapcore.WarnLevel, "cannot be seen from the proxy's network namespace")
 				default:
-					wantCloseUnknown(t, p, lines, app, proxySide, zapcore.DebugLevel, "cannot be seen from the proxy's network namespace")
+					wantCloseUnknown(t, p, lines, app, proxySide, zapcore.WarnLevel, "cannot be seen from the proxy's network namespace")
 				}
 				return
 			}

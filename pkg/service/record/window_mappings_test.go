@@ -12,7 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -179,7 +178,6 @@ func keepExitCode(t *testing.T) {
 // inside a window are not the test's, start-up traffic is nobody's, and a test
 // that made no call has an entry with none. One write, after the drain.
 func TestStart_ProvenRecordWithoutSyncMapsEachTestFromItsWindow(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	keepExitCode(t)
 	w := startWinRecording(t, &config.Config{}, nil, nil)
 
@@ -236,22 +234,15 @@ func TestStart_ProvenRecordWithoutSyncMapsEachTestFromItsWindow(t *testing.T) {
 func TestStart_OnlyAProvenRecordWithoutSyncMapsFromWindows(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		proven  bool
 		sync    bool
 		stream  bool
 		disable bool
 	}{
-		{name: "switch off"},
-		{name: "--sync under the switch", proven: true, sync: true, stream: true},
-		{name: "--sync under the switch, the agent streamed nothing", proven: true, sync: true},
-		{name: "--disable-mapping under the switch", proven: true, disable: true},
+		{name: "--sync", sync: true, stream: true},
+		{name: "--sync, the agent streamed nothing", sync: true},
+		{name: "--disable-mapping", disable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.proven {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
 			keepExitCode(t)
 			cfg := &config.Config{}
 			cfg.Record.Synchronous = tc.sync
@@ -279,7 +270,6 @@ func TestStart_OnlyAProvenRecordWithoutSyncMapsFromWindows(t *testing.T) {
 // window stay its own: they are not handed to the test whose window overlapped
 // it.
 func TestStart_ProvenWindowMappingsLeaveARevokedTestOut(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	keepExitCode(t)
 	w := startWinRecording(t, &config.Config{}, nil, nil)
 	w.mock(t, &models.Mock{Kind: models.RevokedTests, Spec: models.MockSpec{Metadata: map[string]string{"revoked_tests": "test-2"}}})
@@ -333,7 +323,6 @@ func (*failingMappingDB) UpsertBatch(context.Context, string, map[string][]model
 // A mappings.yaml the recording could not write fails the recording, and says
 // so: a test set without one replays with no test owning its calls.
 func TestStart_ProvenWindowMappingsWriteFailureFailsTheRecording(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	keepExitCode(t)
 	core, logs := observer.New(zap.ErrorLevel)
 	w := startWinRecording(t, &config.Config{}, &failingMappingDB{}, zap.New(core))
@@ -405,7 +394,6 @@ func TestWindowMappingsNameConcurrentTests(t *testing.T) {
 // static dedup resolves windows in the agent) keeps the agent's mappings and
 // derives none: both could list one call under two tests.
 func TestStart_ProvenWindowMappingsYieldToMappingsTheAgentStreamed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	keepExitCode(t)
 	core, logs := observer.New(zap.InfoLevel)
 	w := startWinRecording(t, &config.Config{}, nil, zap.New(core))
@@ -485,7 +473,6 @@ func TestWindowMappingsCollectOnlyTestMocks(t *testing.T) {
 // to the one that persisted. The failed insert ends the recording; the
 // mappings of what it kept are still written.
 func TestStart_ProvenWindowMappingsKeepTheWindowOfATestThatFailedToPersist(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	keepExitCode(t)
 	f := &fakeInstr{
 		mappings: make(chan models.TestMockMapping),
@@ -551,7 +538,6 @@ func TestStart_ProvenWindowMappingsKeepTheWindowOfATestThatFailedToPersist(t *te
 // while it and a later-started test were open goes to no test, not to the one
 // that persisted.
 func TestStart_ProvenWindowMappingsKeepTheWindowOfARefusedTestCase(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	keepExitCode(t)
 	mockDB := &recMockDB{unencodable: map[string]bool{}}
 	run := startRecording(t, mockDB, BaseRecordHooks{}, zap.NewNop(), func(r *Recorder) {
@@ -618,7 +604,6 @@ func (lossInstr) GetCaptureLosses(context.Context) (models.CaptureLosses, error)
 func TestStart_ProvenRecordChargesAnUnreadMockToItsTestCase(t *testing.T) {
 	for _, sync := range []bool{false, true} {
 		t.Run(fmt.Sprintf("sync=%v", sync), func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			keepExitCode(t)
 			core, logs := observer.New(zap.WarnLevel)
 			f := &fakeInstr{
@@ -751,7 +736,6 @@ func TestWindowMappingsMarkTheShutdownsCalls(t *testing.T) {
 // not note its stop wrote no such mark, and its replay waited on the
 // shutdown's calls as on the application's own, until the stall limit.
 func TestStart_ProvenRecordMarksTheCallsItsStopMade(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	keepExitCode(t)
 	w := startWinRecording(t, &config.Config{}, nil, nil)
 	// The agent stamps a call as it records it: this one, after the stop

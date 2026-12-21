@@ -13,14 +13,10 @@ import (
 // run's in its place, so the GET answers the account as recorded.
 func TestReadBackOfAPutStopsAtAnExcusedHeaderThatHoldsTheValue(t *testing.T) {
 	want := kpGetAnswer(kpRecKey, kpRecBy, kpLiveNano)
-	for _, proven := range []string{"1", "0"} {
-		t.Run("proven="+proven, func(t *testing.T) {
-			trace := map[string]string{"X-Correlation-Id": "owner-" + kpRecBy, "X-Vault-Request": "true"}
-			rec := learnRecorded("mock-2", 1200*time.Millisecond, "DELETE", "/v1/sys/audit/hold", "", trace, `{}`)
-			if got := kpBetween(t, proven, nil, rec, live("DELETE", "/v1/sys/audit/hold", "", trace), false); got != want {
-				t.Fatalf("a GET after a DELETE whose excused header held the recorded account answered\n%s\nwant\n%s", got, want)
-			}
-		})
+	trace := map[string]string{"X-Correlation-Id": "owner-" + kpRecBy, "X-Vault-Request": "true"}
+	rec := learnRecorded("mock-2", 1200*time.Millisecond, "DELETE", "/v1/sys/audit/hold", "", trace, `{}`)
+	if got := kpBetween(t, nil, rec, live("DELETE", "/v1/sys/audit/hold", "", trace), false); got != want {
+		t.Fatalf("a GET after a DELETE whose excused header held the recorded account answered\n%s\nwant\n%s", got, want)
 	}
 }
 
@@ -31,14 +27,10 @@ func TestReadBackOfAPutStopsAtAnExcusedHeaderThatHoldsTheValue(t *testing.T) {
 // which the call did not hold, as this run's PUT stored it.
 func TestReadBackOfAPutStopsAtAPartTheCallDidNotSend(t *testing.T) {
 	want := kpGetAnswer(kpRecKey, kpRecBy, kpLiveNano)
-	for _, proven := range []string{"1", "0"} {
-		t.Run("proven="+proven, func(t *testing.T) {
-			bag := map[string]string{"Baggage": "owner=" + kpRecBy, "X-Vault-Request": "true"}
-			rec := learnRecorded("mock-2", 1200*time.Millisecond, "DELETE", "/v1/sys/audit/hold", "", bag, `{}`)
-			if got := kpBetween(t, proven, nil, rec, live("DELETE", "/v1/sys/audit/hold", "", kpVault), false); got != want {
-				t.Fatalf("a GET after a DELETE recorded with the account in a header it did not send answered\n%s\nwant\n%s", got, want)
-			}
-		})
+	bag := map[string]string{"Baggage": "owner=" + kpRecBy, "X-Vault-Request": "true"}
+	rec := learnRecorded("mock-2", 1200*time.Millisecond, "DELETE", "/v1/sys/audit/hold", "", bag, `{}`)
+	if got := kpBetween(t, nil, rec, live("DELETE", "/v1/sys/audit/hold", "", kpVault), false); got != want {
+		t.Fatalf("a GET after a DELETE recorded with the account in a header it did not send answered\n%s\nwant\n%s", got, want)
 	}
 }
 
@@ -67,13 +59,9 @@ func TestSentAsWrittenReadsThePartsNoExchangeHolds(t *testing.T) {
 // the recorded account inside a longer value leaves the read-back as it is.
 func TestReadBackOfAPutHoldsOverAnAnswerElsewhereThatHoldsTheValue(t *testing.T) {
 	body := func(by string) string { return `{"data":{"cid":"keploy.io","createdBy":"` + by + `"}}` }
-	for _, proven := range []string{"1", "0"} {
-		t.Run("proven="+proven, func(t *testing.T) {
-			rec := learnRecorded("mock-2", 1200*time.Millisecond, "PUT", kpIndex(kpRecBy), body(kpRecBy), kpVault, `{"data":{"note":"owner `+kpRecBy+`","version":1}}`)
-			if got := kpBetween(t, proven, nil, rec, live("PUT", kpIndex(kpLiveBy), body(kpLiveBy), kpVault), false); got != kpLiveRecord {
-				t.Fatalf("a GET after the index's PUT answered with a note that holds the recorded account answered\n%s\nwant what this run's PUT stored\n%s", got, kpLiveRecord)
-			}
-		})
+	rec := learnRecorded("mock-2", 1200*time.Millisecond, "PUT", kpIndex(kpRecBy), body(kpRecBy), kpVault, `{"data":{"note":"owner `+kpRecBy+`","version":1}}`)
+	if got := kpBetween(t, nil, rec, live("PUT", kpIndex(kpLiveBy), body(kpLiveBy), kpVault), false); got != kpLiveRecord {
+		t.Fatalf("a GET after the index's PUT answered with a note that holds the recorded account answered\n%s\nwant what this run's PUT stored\n%s", got, kpLiveRecord)
 	}
 }
 
@@ -83,26 +71,24 @@ func TestReadBackOfAPutHoldsOverAnAnswerElsewhereThatHoldsTheValue(t *testing.T)
 // the PUT wrote, so the GET reads back; one that sent the recorded account
 // there answers the account as recorded, as it does with no noise.
 func TestReadBackOfAPutReadsAMaskedSegmentAsTheCallSentIt(t *testing.T) {
-	for _, proven := range []string{"1", "0"} {
-		for _, c := range []struct {
-			name, sent, want string
-		}{
-			{"sent-live", kpLiveBy, kpLiveRecord},
-			{"sent-as-recorded", kpRecBy, kpGetAnswer(kpRecKey, kpRecBy, kpLiveNano)},
-		} {
-			t.Run("proven="+proven+"/"+c.name, func(t *testing.T) {
-				m := kpMocks(kpGetAnswer(kpRecKey, kpRecBy, kpRecNano))
-				rec := learnRecorded("mock-2", 1200*time.Millisecond, "DELETE", kpOwners(kpRecBy), "", kpVault, `{}`)
-				calls := []*req{
-					live("PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpLiveBy, kpLiveNano), kpVault),
-					live("DELETE", kpOwners(c.sent), "", kpVault),
-					live("GET", kpPath(kpRecKey), "", kpVault),
-				}
-				_, served := kpRunWith(t, proven, nil, []string{`[0-9a-f]{24}`}, []*models.Mock{m[0], rec, m[1]}, calls)
-				if got := served[2].Spec.HTTPResp.Body; got != c.want {
-					t.Fatalf("a GET after a DELETE that sent %s in a masked segment answered\n%s\nwant\n%s", c.sent, got, c.want)
-				}
-			})
-		}
+	for _, c := range []struct {
+		name, sent, want string
+	}{
+		{"sent-live", kpLiveBy, kpLiveRecord},
+		{"sent-as-recorded", kpRecBy, kpGetAnswer(kpRecKey, kpRecBy, kpLiveNano)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := kpMocks(kpGetAnswer(kpRecKey, kpRecBy, kpRecNano))
+			rec := learnRecorded("mock-2", 1200*time.Millisecond, "DELETE", kpOwners(kpRecBy), "", kpVault, `{}`)
+			calls := []*req{
+				live("PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpLiveBy, kpLiveNano), kpVault),
+				live("DELETE", kpOwners(c.sent), "", kpVault),
+				live("GET", kpPath(kpRecKey), "", kpVault),
+			}
+			_, served := kpRunWith(t, nil, []string{`[0-9a-f]{24}`}, []*models.Mock{m[0], rec, m[1]}, calls)
+			if got := served[2].Spec.HTTPResp.Body; got != c.want {
+				t.Fatalf("a GET after a DELETE that sent %s in a masked segment answered\n%s\nwant\n%s", c.sent, got, c.want)
+			}
+		})
 	}
 }

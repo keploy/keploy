@@ -31,7 +31,7 @@ func MockOwners(owned map[string][]string) map[string][]string {
 // recording test does not own. owners (MockOwners) gives ClosestMock's
 // owners; the first is named. A recording test owns too, or one no test owns
 // (recorded between tests), names none, and so does a call that is not
-// NotOwned: it leaves c as it was. Under the proven switch only: without it
+// NotOwned: it leaves c as it was. only: without it
 // no call is NotOwned.
 func (c *UnmatchedCall) NameRecordedIn(test string, owners map[string][]string) bool {
 	by := owners[c.ClosestMock]
@@ -48,7 +48,7 @@ func (c *UnmatchedCall) NameRecordedIn(test string, owners map[string][]string) 
 // latest recording of the call's method and path before test's own. owners
 // (MockOwners) gives Earlier's owners; the first is named. A recording test
 // owns too, or one no test owns (recorded between tests), names none: it
-// leaves c as it was. Under the proven switch only: without it no miss names
+// leaves c as it was. only: without it no miss names
 // Earlier.
 func (c *UnmatchedCall) NameEarlierIn(test string, owners map[string][]string) bool {
 	by := owners[c.Earlier]

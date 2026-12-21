@@ -12,7 +12,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // stagedDb is a mockMemDb that stages more than its reads show
@@ -109,13 +108,8 @@ func TestAMissOnACallMadeElsewhereNamesItsRecording(t *testing.T) {
 		}
 		return withReport.MismatchReport()
 	}
-	t.Setenv(provenswitch.Env, "1")
 	if r := miss(t); !r.NotOwned || r.ClosestMock != "other-test-delete" {
 		t.Fatalf("under the switch the miss names %q (not owned: %v), want other-test-delete", r.ClosestMock, r.NotOwned)
-	}
-	t.Setenv(provenswitch.Env, "")
-	if r := miss(t); r.NotOwned {
-		t.Fatalf("without the switch the miss is named not owned: %+v", r)
 	}
 }
 

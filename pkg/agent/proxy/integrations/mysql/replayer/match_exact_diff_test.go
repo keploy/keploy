@@ -89,16 +89,6 @@ func recordedSet(n, conns int, seed int64) (preps []*models.Mock, tests [][]setC
 	return preps, tests
 }
 
-func setMocks(tests [][]setCommand) []*models.Mock {
-	var out []*models.Mock
-	for _, cmds := range tests {
-		for _, c := range cmds {
-			out = append(out, c.mock)
-		}
-	}
-	return out
-}
-
 // outsideStartCalls and outsideBetweenCalls are how many commands the app of
 // a recorded set made at start-up, and after each test of outsideTests
 // before the next.
@@ -274,11 +264,6 @@ func (s *setReplay) run(c setCommand) (*mysql.Response, error) {
 	}
 	return resp, err
 }
-
-// setOrders are the orders a test's commands are replayed in: as recorded,
-// and reversed, so each command finds, recorded before its own, recordings
-// of the statement with other parameters, and of the same request.
-var setOrders = []string{"recorded", "reversed"}
 
 // setRuns are the replays of a set: in each order, with and without strict
 // enforcement.

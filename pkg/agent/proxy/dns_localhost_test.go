@@ -15,7 +15,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/realdeps"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -366,7 +365,6 @@ func (w *recordingWriter) WriteMsg(m *dns.Msg) error {
 func TestALocalhostNameOnTheMockRealListIsAnsweredByKeploy(t *testing.T) {
 	up := newAskedUpstream(t)
 	p, logs := localhostTestProxy(t, up, &agent.Session{Mode: models.MODE_TEST, OutgoingOptions: models.OutgoingOptions{Mocking: true}})
-	t.Setenv(provenswitch.Env, "1")
 	list, err := realdeps.Parse([]string{"svc.localhost:443", "auth.test:443"})
 	if err != nil {
 		t.Fatal(err)

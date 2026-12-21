@@ -84,41 +84,34 @@ func takeMocks(h *v2Harness, want int) []*models.Mock {
 // Under both switches, and both ways a mock is handed on (the session's
 // channel, and the sync-mock manager the proxy routes mocks through).
 func TestRecordV2_BehindAtTheStopRecordsEveryExchangeCapturedWhole(t *testing.T) {
-	for _, proven := range []bool{false, true} {
-		for _, viaSyncMock := range []bool{false, true} {
-			t.Run(fmt.Sprintf("proven=%v, sync-mock=%v", proven, viaSyncMock), func(t *testing.T) {
-				if proven {
-					t.Setenv("KEPLOY_PROVEN", "1")
-				} else {
-					t.Setenv("KEPLOY_PROVEN", "")
+	for _, viaSyncMock := range []bool{false, true} {
+		t.Run(fmt.Sprintf(" sync-mock=%v", viaSyncMock), func(t *testing.T) {
+			const queries = 3
+			h := newV2Harness(t)
+			ctx, mgr := behindAtStop(t, h, queries, viaSyncMock)
+			if err := recordV2NoPanic(t, ctx, zaptest.NewLogger(t), h.sess); err != nil {
+				t.Fatalf("RecordV2 = %v, want nil: the streams' end ends the recording", err)
+			}
+			got := takeMocks(h, 1+queries)
+			if len(got) != 1+queries {
+				t.Fatalf("recorded %d mock(s), want the handshake's and the %d queries captured whole before the stop", len(got), queries)
+			}
+			if got[0].Spec.Metadata["type"] != "config" {
+				t.Fatalf("first mock is %q, want the handshake's (config)", got[0].Spec.Metadata["type"])
+			}
+			for i, m := range got[1:] {
+				qp, ok := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket)
+				if want := fmt.Sprintf("SELECT %d", i+1); !ok || qp.Query != want {
+					t.Fatalf("mock %d is of %+v, want the query %q", i+1, m.Spec.MySQLRequests[0].Message, want)
 				}
-				const queries = 3
-				h := newV2Harness(t)
-				ctx, mgr := behindAtStop(t, h, queries, viaSyncMock)
-				if err := recordV2NoPanic(t, ctx, zaptest.NewLogger(t), h.sess); err != nil {
-					t.Fatalf("RecordV2 = %v, want nil: the streams' end ends the recording", err)
+				if len(m.Spec.MySQLResponses) == 0 {
+					t.Fatalf("mock %d has no response", i+1)
 				}
-				got := takeMocks(h, 1+queries)
-				if len(got) != 1+queries {
-					t.Fatalf("recorded %d mock(s), want the handshake's and the %d queries captured whole before the stop", len(got), queries)
-				}
-				if got[0].Spec.Metadata["type"] != "config" {
-					t.Fatalf("first mock is %q, want the handshake's (config)", got[0].Spec.Metadata["type"])
-				}
-				for i, m := range got[1:] {
-					qp, ok := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket)
-					if want := fmt.Sprintf("SELECT %d", i+1); !ok || qp.Query != want {
-						t.Fatalf("mock %d is of %+v, want the query %q", i+1, m.Spec.MySQLRequests[0].Message, want)
-					}
-					if len(m.Spec.MySQLResponses) == 0 {
-						t.Fatalf("mock %d has no response", i+1)
-					}
-				}
-				if n := mgr.MocksLeftOut(); n != 0 {
-					t.Fatalf("%d mock(s) left out, want none: every exchange was captured whole", n)
-				}
-			})
-		}
+			}
+			if n := mgr.MocksLeftOut(); n != 0 {
+				t.Fatalf("%d mock(s) left out, want none: every exchange was captured whole", n)
+			}
+		})
 	}
 }
 

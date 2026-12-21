@@ -115,36 +115,3 @@ func (r *Replayer) failMissingSelected(ctx context.Context, testRunID, testSetID
 	}
 	return rows, nil
 }
-
-// notFoundUnsent reports whether res is a selected test case that is not on
-// disk: it was never sent, and there is no test case to remove or mend.
-func notFoundUnsent(res models.TestResult) bool {
-	return res.FailureInfo.NotFound != ""
-}
-
-// dropDeletedFromSelection takes the test cases --must-pass removed from a
-// set out of the set's selection, so the next attempt runs what is left of
-// it. It reports whether the set has anything left to run: false when the
-// removed test cases were all it selected. That selection is left as it was,
-// never emptied: an empty one runs every test case on disk.
-func (r *Replayer) dropDeletedFromSelection(testSetID string, deleted []string) bool {
-	selected := r.config.Test.SelectedTests[testSetID]
-	if len(selected) == 0 {
-		return true
-	}
-	gone := make(map[string]bool, len(deleted))
-	for _, name := range deleted {
-		gone[name] = true
-	}
-	left := make([]string, 0, len(selected))
-	for _, name := range selected {
-		if !gone[name] {
-			left = append(left, name)
-		}
-	}
-	if len(left) == 0 {
-		return false
-	}
-	r.config.Test.SelectedTests[testSetID] = left
-	return true
-}

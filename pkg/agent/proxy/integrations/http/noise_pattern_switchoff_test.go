@@ -13,129 +13,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
-
-// With the proven switch off and strict enforcement on, a recorded value the
-// obfuscator redacted under a keploy.yml request-body pattern holds the live
-// value to the pattern, as the switch's strict comparison does: in the
-// noise-aware exact body match (a whole one-key form the obfuscator's key
-// pattern matches, a form, a JSON body) and in mock serving's body check
-// (mocknoise: the form differ and the JSON diff). A live value outside the
-// pattern, or none, is not served; one inside is. Before, the redacted
-// recorded value excused the field whatever the live value.
-func TestWithTheSwitchOffARedactedRecordingHoldsTheLiveValueToKeployYmlPatterns(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	ct := map[string]string{"Content-Type": "application/json"}
-	form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
-	tok := requestBodyNoise(map[string][]string{"token": {`^t-\d$`}})
-	// The obfuscator's noise: a pattern for each value it redacts and, for a
-	// form value, one for the key's segment.
-	jsonNoise := []string{`^REDACTED_abc$`}
-	byKey := []string{`^REDACTED_abc$`, `^token=[^&]+$`}
-	for _, c := range []struct {
-		name      string
-		hdr       map[string]string
-		rec, live string
-		noise     []string
-		user      map[string][]string
-		served    bool
-	}{
-		{"a JSON field, the live value inside", ct, `{"token":"REDACTED_abc","n":1}`, `{"token":"t-1","n":1}`, jsonNoise, tok.Body, true},
-		{"a JSON field, the live value outside", ct, `{"token":"REDACTED_abc","n":1}`, `{"token":"evil","n":1}`, jsonNoise, tok.Body, false},
-		{"a JSON field the live body lacks", ct, `{"token":"REDACTED_abc","n":1}`, `{"n":1}`, jsonNoise, tok.Body, false},
-		{"a JSON field no pattern guards", ct, `{"token":"REDACTED_abc","n":1}`, `{"token":"evil","n":1}`, jsonNoise, nil, true},
-		{"a one-key form, the live value inside", form, `token=REDACTED_abc`, `token=t-1`, byKey, tok.Body, true},
-		{"a one-key form, the live value outside", form, `token=REDACTED_abc`, `token=evil`, byKey, tok.Body, false},
-		{"a one-key form no pattern guards", form, `token=REDACTED_abc`, `token=evil`, byKey, nil, true},
-		{"a form key, the live value inside", form, `token=REDACTED_abc&x=a`, `token=t-1&x=a`, byKey, tok.Body, true},
-		{"a form key, the live value outside", form, `token=REDACTED_abc&x=a`, `token=evil&x=a`, byKey, tok.Body, false},
-		{"an escaped redacted form value, the live value inside", form, `token=REDACTED%2Fabc%3D&x=a`, `token=t-1&x=a`, []string{`^REDACTED/abc=$`, `^token=[^&]+$`}, tok.Body, true},
-		{"a form key the live body lacks", form, `token=REDACTED_abc&x=a`, `x=a`, byKey, tok.Body, false},
-		{"a form key no pattern guards", form, `token=REDACTED_abc&x=a`, `token=evil&x=a`, byKey, nil, true},
-		{"a repeated form key, a recorded value inside", form, `token=REDACTED_abc&token=t-3`, `token=t-1&token=t-2`, byKey, tok.Body, true},
-		{"a repeated form key, a recorded value outside", form, `token=REDACTED_abc&token=bbbbbbb`, `token=t-1&token=t-2`, byKey, tok.Body, false},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			m := recorded("m", "/x", c.hdr, c.rec)
-			m.Noise = c.noise
-			db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-			ok, _, _, err := newHTTP().match(context.Background(), sent("/x", c.hdr, c.live), db, nil, c.user, nil, true, false, true, true, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if ok != c.served {
-				t.Errorf("served %v; want %v", ok, c.served)
-			}
-			allowed, drift := mocknoise.New(httpNoiseAdapter{}, true, true).StrictReject(m, []byte(c.live), c.user)
-			if allowed != c.served {
-				t.Errorf("mock serving's body check allowed %v (drift %v); want %v", allowed, drift, c.served)
-			}
-		})
-	}
-}
-
-// A body the obfuscator redacted whole is still served with the switch off,
-// a keploy.yml pattern on a field or not: it has no field the pattern names.
-func TestWithTheSwitchOffAWholeRedactedBodyIsServed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
-	tok := requestBodyNoise(map[string][]string{"token": {`^t-\d$`}})
-	m := recorded("m", "/x", form, `REDACTED_abc`)
-	m.Noise = []string{`^REDACTED_abc$`}
-	db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-	ok, _, _, err := newHTTP().match(context.Background(), sent("/x", form, `s3cr3t-tok`), db, nil, tok.Body, nil, true, false, true, true, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ok {
-		t.Fatal("a body the obfuscator redacted whole was not served")
-	}
-}
-
-// With the switch off, a form field keploy.yml's request-body pattern guards
-// is held to it under strict enforcement, a value the obfuscator redacted or
-// not: a form is not value-checked elsewhere there, so before, any form was
-// served by the fuzzy match. Without strict enforcement the patterns decide
-// nothing, as before.
-func TestWithTheSwitchOffAFormFieldOutsideKeployYmlPatterns(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
-	tok := requestBodyNoise(map[string][]string{"token": {`^t-\d$`}})
-	for _, strict := range []bool{true, false} {
-		m := recorded("m", "/x", form, `token=t-1&x=a`)
-		db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-		ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, `token=evil&x=a`), db, nil, tok.Body, nil, true, false, strict, true, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ok == strict {
-			t.Fatalf("strict enforcement %v: served %v", strict, ok)
-		}
-		if strict && (diag == nil || diag.phase != models.MatchPhaseStrict) {
-			t.Fatalf("the miss is %+v; want the strict phase", diag)
-		}
-	}
-}
-
-// With the switch off and strict enforcement on, the fuzzy match of a form
-// picks among the recordings keploy.yml's patterns hold: the closest one,
-// whose guarded field is outside them, is not served while another is.
-func TestWithTheSwitchOffTheFuzzyMatchPicksAmongTheRecordingsPatternsHold(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
-	tok := requestBodyNoise(map[string][]string{"token": {`^t-\d$`}})
-	outside := recorded("outside", "/x", form, `token=evim&x=a`)
-	held := recorded("held", "/x", form, `token=evil&x=bbbbbbbb`)
-	db := &mockMemDb{mocks: []*models.Mock{outside, held}, updateUnFilteredReturn: true}
-	ok, got, _, err := newHTTP().match(context.Background(), sent("/x", form, `token=evil&x=a`), db, nil, tok.Body, nil, true, false, true, true, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ok || got == nil || got.Name != "held" {
-		t.Fatalf("served %v %v; want the recording the patterns hold", ok, got)
-	}
-}
 
 // With the switch off and strict enforcement on, keploy.yml's request-body
 // entry with patterns decides a form key it names as the switch's comparison
@@ -173,11 +51,10 @@ func TestAFormKeyIsHeldToTheEntryThatNamesItWithTheSwitchOnAndOff(t *testing.T) 
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Run("switch off", func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "")
 				m := recorded("m", "/x", form, c.rec)
 				m.Noise = c.noise
 				db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-				ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, c.live), db, nil, c.user, nil, true, false, true, true, true)
+				ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, c.live), db, nil, c.user, nil, true)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -189,13 +66,11 @@ func TestAFormKeyIsHeldToTheEntryThatNamesItWithTheSwitchOnAndOff(t *testing.T) 
 					t.Errorf("mock serving's body check allowed %v (drift %v); want %v", allowed, drift, c.served)
 				}
 			})
-			t.Run("switch on", func(t *testing.T) {
-				m := recorded("m", "/x", form, c.rec)
-				m.Noise = c.noise
-				if got, diag := strictMatch(t, sent("/x", form, c.live), nil, c.user, nil, m); (got != nil) != c.served {
-					t.Errorf("served %v (differs %v); want %v", got != nil, differs(diag), c.served)
-				}
-			})
+			m := recorded("m", "/x", form, c.rec)
+			m.Noise = c.noise
+			if got, diag := strictMatch(t, sent("/x", form, c.live), nil, c.user, nil, m); (got != nil) != c.served {
+				t.Errorf("served %v (differs %v); want %v", got != nil, differs(diag), c.served)
+			}
 		})
 	}
 }
@@ -282,10 +157,9 @@ func holdsGuardedFormKey(t *testing.T, entry, pat, rec, live string, served, nam
 	form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
 	user := requestBodyNoise(map[string][]string{entry: {pat}}).Body
 	t.Run("switch off", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		m := recorded("m", "/x", form, rec)
 		db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-		ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, live), db, nil, user, nil, true, false, true, true, true)
+		ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, live), db, nil, user, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -342,12 +216,10 @@ func holdsGuardedFormKey(t *testing.T, entry, pat, rec, live string, served, nam
 			t.Errorf("reasons %v, diff %q; want %v and body.%s named", r.FieldReasons, r.Diff, want, entry)
 		}
 	})
-	t.Run("switch on", func(t *testing.T) {
-		m := recorded("m", "/x", form, rec)
-		if got, diag := strictMatch(t, sent("/x", form, live), nil, user, nil, m); (got != nil) != served {
-			t.Errorf("served %v (differs %v); want %v", got != nil, differs(diag), served)
-		}
-	})
+	m := recorded("m", "/x", form, rec)
+	if got, diag := strictMatch(t, sent("/x", form, live), nil, user, nil, m); (got != nil) != served {
+		t.Errorf("served %v (differs %v); want %v", got != nil, differs(diag), served)
+	}
 }
 
 // A form key no keploy.yml entry with patterns guards is read by its raw
@@ -371,11 +243,10 @@ func TestAFormKeyNoEntryGuardsIsReadByItsRawText(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			live := c.live
 			t.Run("switch off", func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "")
 				m := recorded("m", "/x", form, rec)
 				m.Noise = noise
 				db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-				ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, live), db, nil, c.user, nil, true, false, true, true, true)
+				ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, live), db, nil, c.user, nil, true)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -386,13 +257,11 @@ func TestAFormKeyNoEntryGuardsIsReadByItsRawText(t *testing.T) {
 					t.Errorf("mock serving's body check refused it (drift %v)", drift)
 				}
 			})
-			t.Run("switch on", func(t *testing.T) {
-				m := recorded("m", "/x", form, rec)
-				m.Noise = noise
-				if got, diag := strictMatch(t, sent("/x", form, live), nil, c.user, nil, m); got == nil {
-					t.Errorf("refused (differs %v)", differs(diag))
-				}
-			})
+			m := recorded("m", "/x", form, rec)
+			m.Noise = noise
+			if got, diag := strictMatch(t, sent("/x", form, live), nil, c.user, nil, m); got == nil {
+				t.Errorf("refused (differs %v)", differs(diag))
+			}
 		})
 	}
 	tok := requestBodyNoise(map[string][]string{"token": {`^t-\d$`}}).Body
@@ -401,70 +270,10 @@ func TestAFormKeyNoEntryGuardsIsReadByItsRawText(t *testing.T) {
 		{"a value escaped another way", `x=a+b&token=t-1`, `x=a%20b&token=t-1`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
 			if allowed, _ := mocknoise.New(httpNoiseAdapter{}, true, true).StrictReject(recorded("m", "/x", form, c.rec), []byte(c.live), tok); allowed {
 				t.Error("mock serving's body check allowed it")
 			}
 		})
-	}
-}
-
-// With the switch off, a call refused for one field while a redacted
-// recorded field's live value is inside its keploy.yml pattern names no
-// pattern for the redacted field: the patterns did not refuse it.
-func TestWithTheSwitchOffARedactedFieldInsideItsPatternIsNotNamed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	user := requestBodyNoise(map[string][]string{"token": {`^t-\d$`}}).Body
-	hdr := map[string]string{"Content-Type": "application/json"}
-	m := recorded("m", "/x", hdr, `{"token":"REDACTED_abc","n":1}`)
-	m.Noise = []string{`^REDACTED_abc$`}
-	live := `{"token":"t-1","n":2}`
-	db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-	ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", hdr, live), db, nil, user, nil, true, false, true, true, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok {
-		t.Fatal("served")
-	}
-	request, _ := http.NewRequest("POST", "http://api.example/x", strings.NewReader(live))
-	request.Header.Set("Content-Type", hdr["Content-Type"])
-	r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(live), &mockMemDb{mocks: []*models.Mock{m}}, nil, nil, user, diag)
-	if r == nil {
-		t.Fatal("no miss report")
-	}
-	if len(r.FieldReasons) != 0 {
-		t.Errorf("reasons %v; want none", r.FieldReasons)
-	}
-}
-
-// With the switch off, the reasons of a miss read keploy.yml's noise only:
-// noise learned on the closest mock that names a guarded field's container
-// does not hide the field the patterns refused.
-func TestWithTheSwitchOffLearnedNoiseDoesNotHideAPatternRefusal(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	user := requestBodyNoise(map[string][]string{"token": {`^t-\d$`}}).Body
-	hdr := map[string]string{"Content-Type": "application/json"}
-	m := recorded("m", "/x", hdr, `{"a":{"token":"t-1"},"n":1}`)
-	m.Spec.ReqBodyNoise = map[string][]string{"body.a": {}}
-	live := `{"a":{"token":"evil"},"n":1}`
-	db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-	ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", hdr, live), db, nil, user, nil, true, false, true, true, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok {
-		t.Fatal("served")
-	}
-	request, _ := http.NewRequest("POST", "http://api.example/x", strings.NewReader(live))
-	request.Header.Set("Content-Type", hdr["Content-Type"])
-	r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(live), &mockMemDb{mocks: []*models.Mock{m}}, nil, nil, user, diag)
-	if r == nil {
-		t.Fatal("no miss report")
-	}
-	want := []models.FieldReason{{Field: "body.a.token", Why: matcher.PatternWhy("body.a.token", []string{`^t-\d$`}, "live", matcher.StringShape(4))}}
-	if !reflect.DeepEqual(r.FieldReasons, want) {
-		t.Errorf("reasons %v; want %v", r.FieldReasons, want)
 	}
 }
 
@@ -489,11 +298,10 @@ func TestEveryUnredactedRecordedValueOfAnArrayIsHeldWithTheSwitchOnAndOff(t *tes
 	} {
 		t.Run(c.rec, func(t *testing.T) {
 			t.Run("switch off", func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "")
 				m := recorded("m", "/x", ct, c.rec)
 				m.Noise = []string{`^REDACTED_abc$`}
 				db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-				ok, _, _, err := newHTTP().match(context.Background(), sent("/x", ct, live), db, nil, tok, nil, true, false, true, true, true)
+				ok, _, _, err := newHTTP().match(context.Background(), sent("/x", ct, live), db, nil, tok, nil, true)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -501,109 +309,11 @@ func TestEveryUnredactedRecordedValueOfAnArrayIsHeldWithTheSwitchOnAndOff(t *tes
 					t.Errorf("served %v; want %v", ok, c.served)
 				}
 			})
-			t.Run("switch on", func(t *testing.T) {
-				m := recorded("m", "/x", ct, c.rec)
-				m.Noise = []string{`^REDACTED_abc$`}
-				if got, diag := strictMatch(t, sent("/x", ct, live), nil, tok, nil, m); (got != nil) != c.served {
-					t.Errorf("served %v (differs %v); want %v", got != nil, differs(diag), c.served)
-				}
-			})
-		})
-	}
-}
-
-// With the switch off, a call refused under strict enforcement for a field
-// keploy.yml's request-body patterns guard, its live value outside them,
-// has a miss that names the field, the patterns and the side, giving only
-// the value's kind and length, as the switch's does: a form's key, redacted
-// or not, and a redacted JSON field. Before, the miss gave no reason, and a
-// form's said nothing differed.
-func TestWithTheSwitchOffAPatternRefusalNamesTheField(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	tok := requestBodyNoise(map[string][]string{"token": {`^t-\d$`}}).Body
-	want := []models.FieldReason{{Field: "body.token", Why: matcher.PatternWhy("body.token", []string{`^t-\d$`}, "live", matcher.StringShape(4))}}
-	for _, c := range []struct {
-		name, ctype, rec, live string
-		noise                  []string
-	}{
-		{"a form key", "application/x-www-form-urlencoded", `token=t-1&x=a`, `token=evil&x=a`, nil},
-		{"a form key beside another that changed", "application/x-www-form-urlencoded", `token=t-1&x=a`, `token=evil&x=b`, nil},
-		{"a redacted form key", "application/x-www-form-urlencoded", `token=REDACTED_abc&x=a`, `token=evil&x=a`, []string{`^REDACTED_abc$`, `^token=[^&]+$`}},
-		{"a redacted JSON field", "application/json", `{"token":"REDACTED_abc","n":1}`, `{"token":"evil","n":1}`, []string{`^REDACTED_abc$`}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			hdr := map[string]string{"Content-Type": c.ctype}
-			m := recorded("m", "/x", hdr, c.rec)
-			m.Noise = c.noise
-			db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-			ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", hdr, c.live), db, nil, tok, nil, true, false, true, true, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if ok {
-				t.Fatal("served")
-			}
-			request, _ := http.NewRequest("POST", "http://api.example/x", strings.NewReader(c.live))
-			request.Header.Set("Content-Type", c.ctype)
-			r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(c.live), &mockMemDb{mocks: []*models.Mock{m}}, nil, nil, tok, diag)
-			if r == nil {
-				t.Fatal("no miss report")
-			}
-			if !reflect.DeepEqual(r.FieldReasons, want) {
-				t.Errorf("reasons %v; want %v", r.FieldReasons, want)
-			}
-			var named []string
-			for _, d := range r.FieldDiffs {
-				if strings.HasPrefix(d.Path, "body.") {
-					named = append(named, d.Path)
-				}
-			}
-			if !reflect.DeepEqual(named, []string{"body.token"}) || strings.Contains(r.Diff, "no field-level differences") {
-				t.Errorf("body diffs %v, diff %q; want body.token named once", named, r.Diff)
+			m := recorded("m", "/x", ct, c.rec)
+			m.Noise = []string{`^REDACTED_abc$`}
+			if got, diag := strictMatch(t, sent("/x", ct, live), nil, tok, nil, m); (got != nil) != c.served {
+				t.Errorf("served %v (differs %v); want %v", got != nil, differs(diag), c.served)
 			}
 		})
-	}
-}
-
-// A miss in another phase (here the path differs) gives no pattern's
-// reason: there the patterns refused nothing.
-func TestWithTheSwitchOffAMissOfAnotherPhaseNamesNoPattern(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
-	tok := requestBodyNoise(map[string][]string{"token": {`^t-\d$`}}).Body
-	m := recorded("m", "/x", form, `token=t-1&x=a`)
-	live := `token=evil&x=a`
-	db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-	ok, _, diag, err := newHTTP().match(context.Background(), sent("/y", form, live), db, nil, tok, nil, true, false, true, true, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok || diag == nil || diag.phase == models.MatchPhaseStrict {
-		t.Fatalf("served %v, miss %+v; want a miss before the strict phase", ok, diag)
-	}
-	request, _ := http.NewRequest("POST", "http://api.example/y", strings.NewReader(live))
-	request.Header.Set("Content-Type", form["Content-Type"])
-	if r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(live), &mockMemDb{mocks: []*models.Mock{m}}, nil, nil, tok, diag); r == nil || len(r.FieldReasons) > 0 {
-		t.Fatalf("report %+v; want no field reasons", r)
-	}
-}
-
-// A keploy.yml entry with no patterns holds no form key: with the switch off
-// under strict enforcement a form key it names by a field name, changed, is
-// still served, as before; only an entry with patterns holds a key's values.
-func TestWithTheSwitchOffAWholeFieldEntryHoldsNoFormKey(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
-	all := requestBodyNoise(map[string][]string{"token": {}}).Body
-	for _, c := range [][2]string{{`a.token=1&x=a`, `a.token=2&x=a`}, {`Token=1&x=a`, `Token=2&x=a`}} {
-		m := recorded("m", "/x", form, c[0])
-		db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-		ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, c[1]), db, nil, all, nil, true, false, true, true, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !ok {
-			t.Errorf("%s to %s: not served (miss %+v)", c[0], c[1], diag)
-		}
 	}
 }

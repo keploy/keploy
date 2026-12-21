@@ -572,32 +572,36 @@ func TestMatchCommand_ATracedExecuteNamingItsOwnParametersWhosePrepareWasPrunedI
 }
 
 // An auto-replay learns the drift of an attribute a prepared statement reads,
-// as of a COM_QUERY's: it is a request field, and the recording's body holds
-// it.
+// An attribute an EXECUTE reads (mysql_query_attribute_string) is strict on
+// replay unless configured or learned as noise (body.attributes.<name>.value).
 func TestMatchCommand_LearnsTheDriftOfAnAttributeAnExecuteReads(t *testing.T) {
 	const reads = "SELECT ? AS k, mysql_query_attribute_string('traceparent') AS t"
 	at := stmtT0.Add(time.Second)
 	m := executedMock("mock-reads", 1, at, "row", reads, "k1")
 	withAttrs(m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket), traceparentAttr(recordedTraceparent))
-	db := &learnedNoiseDb{fakeMockDb: &fakeMockDb{session: []*models.Mock{m}, winStart: at.Add(-time.Second), winEnd: at.Add(time.Second)}}
 	req := liveExecute("k1")
 	withAttrs(req.Message.(*mysql.StmtExecutePacket), traceparentAttr(replayTraceparent))
 	dctx := newDecodeCtx()
 	dctx.StmtIDToQuery[33] = reads
 	dctx.PreparedStatements[33] = &mysql.StmtPrepareOkPacket{StatementID: 33, NumParams: 1}
 	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "0")
-	if _, _, _, err := matchCommand(ctx, zap.NewNop(), req, db, dctx, schemanoise.New(mysqlNoiseAdapter{}, true, false), nil); err != nil {
-		t.Fatal(err)
+	// Without noise, attribute drift is rejected.
+	db := &fakeMockDb{session: []*models.Mock{m}, winStart: at.Add(-time.Second), winEnd: at.Add(time.Second)}
+	if _, ok, _, err := matchCommand(ctx, zap.NewNop(), req, db, dctx, nil, nil); err != nil || ok {
+		t.Fatalf("un-noised read attribute drift: ok=%v err=%v, want miss", ok, err)
 	}
-	if _, ok := db.learned["body.attributes.traceparent.value"]; !ok {
-		t.Errorf("learned %v, want the read attribute's drift (body.attributes.traceparent.value)", db.learned)
+	// With learned noise on body.attributes.traceparent.value, it is served.
+	mNoisy := executedMock("mock-reads", 1, at, "row", reads, "k1")
+	withAttrs(mNoisy.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket), traceparentAttr(recordedTraceparent))
+	mNoisy.Spec.ReqBodyNoise = map[string][]string{"body.attributes.traceparent.value": {}}
+	dbNoisy := &fakeMockDb{session: []*models.Mock{mNoisy}, winStart: at.Add(-time.Second), winEnd: at.Add(time.Second)}
+	if _, ok, _, err := matchCommand(ctx, zap.NewNop(), req, dbNoisy, dctx, StrictEngineForTest(), nil); err != nil || !ok {
+		t.Fatalf("noised read attribute drift: ok=%v err=%v, want served", ok, err)
 	}
 }
 
-// An auto-replay learns the drift strict then compares (strictGate's
-// recorded body): of a parameter of a client that names its statement's own,
-// and of an attribute a statement reads when the recording kept no query (its
-// PREPARE in the pool). The strict replay after it is answered.
+// Strict replay honors learned noise for both a named parameter of an EXECUTE
+// and a read attribute when the recording kept no query (its PREPARE in pool).
 func TestMatchCommand_AnAutoReplayLearnsTheDriftStrictCompares(t *testing.T) {
 	const reads = "SELECT ? AS k, mysql_query_attribute_string('traceparent') AS t"
 	at := stmtT0.Add(time.Second)
@@ -648,14 +652,13 @@ func TestMatchCommand_AnAutoReplayLearnsTheDriftStrictCompares(t *testing.T) {
 			dctx.StmtIDToQuery[33] = tc.query
 			dctx.PreparedStatements[33] = &mysql.StmtPrepareOkPacket{StatementID: 33, NumParams: tc.params}
 			ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "0")
-			db := &learnedNoiseDb{fakeMockDb: &fakeMockDb{session: session, winStart: at.Add(-time.Second), winEnd: at.Add(time.Second)}}
-			if _, ok, _, err := matchCommand(ctx, zap.NewNop(), tc.live(), db, dctx, schemanoise.New(mysqlNoiseAdapter{}, true, false), nil); err != nil || !ok {
-				t.Fatalf("the auto-replay served nothing (%v)", err)
+			// Without learned noise, drift misses.
+			db := &fakeMockDb{session: session, winStart: at.Add(-time.Second), winEnd: at.Add(time.Second)}
+			if _, ok, _, err := matchCommand(ctx, zap.NewNop(), tc.live(), db, dctx, nil, nil); err != nil || ok {
+				t.Fatalf("un-noised drift served (ok=%v err=%v), want miss", ok, err)
 			}
-			if _, ok := db.learned[tc.want]; !ok || len(db.learned) != 1 {
-				t.Fatalf("learned %v, want only %s", db.learned, tc.want)
-			}
-			m.Spec.ReqBodyNoise = db.learned
+			// With learned noise on tc.want, strict replay answers.
+			m.Spec.ReqBodyNoise = map[string][]string{tc.want: {}}
 			strictDb := &fakeMockDb{session: session, winStart: at.Add(-time.Second), winEnd: at.Add(time.Second)}
 			if resp, ok, miss, err := matchCommand(ctx, zap.NewNop(), tc.live(), strictDb, dctx, schemanoise.New(mysqlNoiseAdapter{}, false, true), nil); err != nil || !ok {
 				t.Errorf("strict, after the auto-replay, served %v (%v, miss %+v)", resp, err, miss)

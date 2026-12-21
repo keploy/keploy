@@ -6,7 +6,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/sigv4"
 )
 
-// AWS Signature Version 4 under the proven switch (founder decision 25).
+// AWS Signature Version 4 (founder decision 25).
 // The grammar and part-wise comparison live in pkg/agent/proxy/integrations/sigv4
 // so HTTP/1 strict compare and HTTP/2 exact serving share one implementation.
 

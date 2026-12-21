@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -426,7 +425,6 @@ func TestCaptureGRPC_OversizedCallIsNotLearnedByDedup(t *testing.T) {
 // to be resolved to it), and a handed-on call's span is noted under the
 // proven switch, but only once it is handed on.
 func TestCaptureGRPCWithoutSyncDecidesItsWindow(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	mgr := syncMock.New(zap.NewNop())
 	mgr.SetOutputChannel(make(chan *models.Mock, 16))
 	reqAt := time.Now().Add(-time.Minute)

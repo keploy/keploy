@@ -187,16 +187,14 @@ func BenchmarkHTTPReplayPerCall(b *testing.B) {
 	verify := exactViewVerify.Load()
 	exactViewVerify.Store(false)
 	b.Cleanup(func() { exactViewVerify.Store(verify) })
-	modes := []struct{ name, proven, view string }{
-		{"proven=0", "0", "none"},
-		{"proven=1/view=tests", "1", "tests"},
-		{"proven=1/view=test", "1", "test"},
-		{"proven=1/view=none", "1", "none"},
+	modes := []struct{ name, view string }{
+		{"view=tests", "tests"},
+		{"view=test", "test"},
+		{"view=none", "none"},
 	}
 	for _, mode := range modes {
 		for _, n := range []int{1000, 10000} {
 			b.Run(mode.name+"/n="+strconv.Itoa(n), func(b *testing.B) {
-				b.Setenv("KEPLOY_PROVEN", mode.proven)
 				const per = 256
 				at := time.Unix(1_700_000_000, 0)
 				h := httpint.New(zap.NewNop())

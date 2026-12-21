@@ -14,7 +14,6 @@ import (
 	"go.uber.org/zap"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // Under the proven switch every answer of the agent names its process
@@ -23,38 +22,31 @@ import (
 // builds. A client tells an agent started again in this one's place by its
 // answers alone. With the switch off no answer carries it.
 func TestEveryAnswerNamesTheAgentProcessUnderTheSwitch(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run(provenswitch.Env+"="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			for build := 1; build <= 2; build++ {
-				for _, tc := range []struct {
-					name string
-					svc  lossSvc
-					path string
-					code int
-				}{
-					{"an answer", lossSvc{}, "/agent/capturelosses", http.StatusOK},
-					{"a refusal", lossSvc{err: errors.New("bad file descriptor")}, "/agent/capturelosses", http.StatusInternalServerError},
-					{"no such route", lossSvc{}, "/agent/no-such-route", http.StatusNotFound},
-				} {
-					r := chi.NewRouter()
-					DefaultRoutes{}.New(r, tc.svc, zap.NewNop())
-					rec := httptest.NewRecorder()
-					r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
-					if rec.Code != tc.code {
-						t.Fatalf("router %d, %s: status %d, want %d", build, tc.name, rec.Code, tc.code)
-					}
-					got := rec.Header().Get(models.AgentInstanceHeader)
-					want := ""
-					if proven == "1" {
-						want = processInstance
-					}
-					if got != want {
-						t.Fatalf("router %d, %s: %s %q, want %q", build, tc.name, models.AgentInstanceHeader, got, want)
-					}
-				}
+	for build := 1; build <= 2; build++ {
+		for _, tc := range []struct {
+			name string
+			svc  lossSvc
+			path string
+			code int
+		}{
+			{"an answer", lossSvc{}, "/agent/capturelosses", http.StatusOK},
+			{"a refusal", lossSvc{err: errors.New("bad file descriptor")}, "/agent/capturelosses", http.StatusInternalServerError},
+			{"no such route", lossSvc{}, "/agent/no-such-route", http.StatusNotFound},
+		} {
+			r := chi.NewRouter()
+			DefaultRoutes{}.New(r, tc.svc, zap.NewNop())
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			if rec.Code != tc.code {
+				t.Fatalf("router %d, %s: status %d, want %d", build, tc.name, rec.Code, tc.code)
 			}
-		})
+			got := rec.Header().Get(models.AgentInstanceHeader)
+			want := ""
+			want = processInstance
+			if got != want {
+				t.Fatalf("router %d, %s: %s %q, want %q", build, tc.name, models.AgentInstanceHeader, got, want)
+			}
+		}
 	}
 	if processInstance == "" {
 		t.Fatal("the agent process has no instance")

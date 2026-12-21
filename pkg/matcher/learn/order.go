@@ -3241,9 +3241,14 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		}
 	}
 
-	if !provedClock && !dc.dr.clientTests && c.rm != nil && c.lm != nil && cutWhy == "" {
+	if !dc.dr.clientTests && c.rm != nil && c.lm != nil {
 		if wb := dc.in.Window.fromTestBegin(); wb != nil && wb.holdsRead(*c.rm, *c.lm, zone) {
-			provedClock = true
+			if !c.text && len(hs) == 0 {
+				return dc.clock(path, at, n, *c, models.ClockOffset{Res: max(c.rm.res, c.lm.res)}, "a read of the application's clock made since its test began in both runs, before its call's window", false)
+			}
+			if cutWhy == "" {
+				provedClock = true
+			}
 		}
 	}
 

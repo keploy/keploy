@@ -24,7 +24,7 @@ import (
 // read whole. keploy's own files are read a few entries at a time, and found
 // to hold no hand edit; a file a person edited is not.
 func TestAMappingsFileReadAFewEntriesAtATimeIsTheFileReadWhole(t *testing.T) {
-	eachSwitch(t, readAFewEntriesAtATime)
+	readAFewEntriesAtATime(t)
 }
 
 func readAFewEntriesAtATime(t *testing.T) {
@@ -210,60 +210,58 @@ func TestTheRoundsReadsAndWriteOfTheLiveMappingsFileAndTheNextFlushHoldLittleMor
 // alias to an anchor in another part of the list, a line at the entry's
 // key column that is no key, a comment at that column among the entries.
 func TestATestOfManyMocksReadAFewAtATimeIsTheTestReadWhole(t *testing.T) {
-	eachSwitch(t, func(t *testing.T) {
-		// Every value of entryValues, the block of text whose first line alone
-		// is indented among them: keploy/yaml writes it so it reads back.
-		big := manyMocks("", 3*chunkMocks+17, entryValues)
-		m := &models.Mapping{Version: string(models.V1Beta1), Kind: models.MappingKind, TestSetID: "set-0"}
-		m.TestCases = append(m.TestCases, big)
-		for i := 0; i < mappingChunk+5; i++ {
-			m.TestCases = append(m.TestCases, manyMocks(fmt.Sprintf("test-%d", i), 1+i%3, entryValues))
+	// Every value of entryValues, the block of text whose first line alone
+	// is indented among them: keploy/yaml writes it so it reads back.
+	big := manyMocks("", 3*chunkMocks+17, entryValues)
+	m := &models.Mapping{Version: string(models.V1Beta1), Kind: models.MappingKind, TestSetID: "set-0"}
+	m.TestCases = append(m.TestCases, big)
+	for i := 0; i < mappingChunk+5; i++ {
+		m.TestCases = append(m.TestCases, manyMocks(fmt.Sprintf("test-%d", i), 1+i%3, entryValues))
+	}
+	bare := manyMocks("last", chunkMocks+40, entryValues)
+	bare.Cases, bare.CaseMocks, bare.CaseSteps, bare.Dir, bare.Starts = nil, nil, nil, "", 0
+	bare.At, bare.End, bare.Real, bare.Given, bare.Key, bare.Seed = time.Time{}, time.Time{}, nil, nil, "", ""
+	m.TestCases = append(m.TestCases, bare)
+	enc, err := marshalMappingYAML(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{
+		"keploy's":                    enc,
+		"CRLF":                        []byte(strings.ReplaceAll(string(enc), "\n", "\r\n")),
+		"a comment among the entries": []byte(strings.Replace(string(enc), "        - name: mock-300\n", "        # a note\n        - name: mock-300\n", 1)),
+		"a field a person added":      []byte(strings.Replace(string(enc), "        - name: mock-300\n", "        - name: mock-300\n          owner: payments\n", 1)),
+		"an alias to another part":    []byte(strings.Replace(strings.Replace(string(enc), "        - name: mock-1\n", "        - name: &one mock-1\n", 1), "        - name: mock-700\n", "        - name: *one\n", 1)),
+		"a line at the key column that is no key":       []byte(strings.Replace(string(enc), "        - name: mock-300\n", "      - name: mock-300\n", 1)),
+		"a comment at the key column among the entries": []byte(strings.Replace(string(enc), "        - name: mock-300\n", "      # a note\n        - name: mock-300\n", 1)),
+	}
+	for name, data := range files {
+		var whole, chunked models.Mapping
+		wholeErr := yamlLib.Unmarshal(data, &whole)
+		if !decodeMappingYAML(data, &chunked) {
+			// Read whole by the caller, as it is read whole here.
+			continue
 		}
-		bare := manyMocks("last", chunkMocks+40, entryValues)
-		bare.Cases, bare.CaseMocks, bare.CaseSteps, bare.Dir, bare.Starts = nil, nil, nil, "", 0
-		bare.At, bare.End, bare.Real, bare.Given, bare.Key, bare.Seed = time.Time{}, time.Time{}, nil, nil, "", ""
-		m.TestCases = append(m.TestCases, bare)
-		enc, err := marshalMappingYAML(m)
-		if err != nil {
-			t.Fatal(err)
+		if wholeErr != nil {
+			t.Fatalf("%s: read a few at a time, though the whole file is refused: %v", name, wholeErr)
 		}
-		files := map[string][]byte{
-			"keploy's":                    enc,
-			"CRLF":                        []byte(strings.ReplaceAll(string(enc), "\n", "\r\n")),
-			"a comment among the entries": []byte(strings.Replace(string(enc), "        - name: mock-300\n", "        # a note\n        - name: mock-300\n", 1)),
-			"a field a person added":      []byte(strings.Replace(string(enc), "        - name: mock-300\n", "        - name: mock-300\n          owner: payments\n", 1)),
-			"an alias to another part":    []byte(strings.Replace(strings.Replace(string(enc), "        - name: mock-1\n", "        - name: &one mock-1\n", 1), "        - name: mock-700\n", "        - name: *one\n", 1)),
-			"a line at the key column that is no key":       []byte(strings.Replace(string(enc), "        - name: mock-300\n", "      - name: mock-300\n", 1)),
-			"a comment at the key column among the entries": []byte(strings.Replace(string(enc), "        - name: mock-300\n", "      # a note\n        - name: mock-300\n", 1)),
-		}
-		for name, data := range files {
-			var whole, chunked models.Mapping
-			wholeErr := yamlLib.Unmarshal(data, &whole)
-			if !decodeMappingYAML(data, &chunked) {
-				// Read whole by the caller, as it is read whole here.
-				continue
-			}
-			if wholeErr != nil {
-				t.Fatalf("%s: read a few at a time, though the whole file is refused: %v", name, wholeErr)
-			}
-			if !reflect.DeepEqual(whole, chunked) {
-				for i := range whole.TestCases {
-					if i < len(chunked.TestCases) && !reflect.DeepEqual(whole.TestCases[i], chunked.TestCases[i]) {
-						t.Fatalf("%s: test %d (%q) read a few mocks at a time differs from the test read whole: %d mocks against %d", name, i, whole.TestCases[i].ID, len(chunked.TestCases[i].Mocks), len(whole.TestCases[i].Mocks))
-					}
+		if !reflect.DeepEqual(whole, chunked) {
+			for i := range whole.TestCases {
+				if i < len(chunked.TestCases) && !reflect.DeepEqual(whole.TestCases[i], chunked.TestCases[i]) {
+					t.Fatalf("%s: test %d (%q) read a few mocks at a time differs from the test read whole: %d mocks against %d", name, i, whole.TestCases[i].ID, len(chunked.TestCases[i].Mocks), len(whole.TestCases[i].Mocks))
 				}
-				t.Fatalf("%s: the file read a few mocks at a time differs from the file read whole (%d tests against %d)", name, len(chunked.TestCases), len(whole.TestCases))
 			}
+			t.Fatalf("%s: the file read a few mocks at a time differs from the file read whole (%d tests against %d)", name, len(chunked.TestCases), len(whole.TestCases))
 		}
-		// keploy's own file is read a few mock entries at a time.
-		l, ok := findTests(enc)
-		if !ok {
-			t.Fatal("keploy's file is not in keploy's layout")
-		}
-		if _, ok := decodeLargeEntry(enc, l.entries[0], new([]byte)); !ok {
-			t.Fatal("the test of many mock entries in keploy's file was not read a few mock entries at a time")
-		}
-	})
+	}
+	// keploy's own file is read a few mock entries at a time.
+	l, ok := findTests(enc)
+	if !ok {
+		t.Fatal("keploy's file is not in keploy's layout")
+	}
+	if _, ok := decodeLargeEntry(enc, l.entries[0], new([]byte)); !ok {
+		t.Fatal("the test of many mock entries in keploy's file was not read a few mock entries at a time")
+	}
 }
 
 // A read of a mappings file holding a test of many mock entries holds little

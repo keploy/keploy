@@ -17,7 +17,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -455,7 +454,6 @@ func TestStart_AnAgentThatDiesUnderComposeFailsTheRecording(t *testing.T) {
 // (proven switch), and ends the process non-zero, as a recording whose agent
 // cannot start does: never a green CI job that recorded nothing.
 func TestStart_AnUnreadableMockRealFailsTheRun(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	cfg := &config.Config{}
 	cfg.Mock.Real = []string{"http://db:5432"}
 	r := &Recorder{logger: zap.NewNop(), config: cfg, instrumentation: newFakeInstr()}

@@ -11,7 +11,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"golang.org/x/sys/unix"
 )
 
@@ -22,7 +21,6 @@ func TestATestWhoseWorkerExitedLosesTheClock(t *testing.T) {
 	if _, err := os.Stat("/proc/self/stat"); err != nil {
 		t.Skip("needs /proc")
 	}
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newReplayAgent()
@@ -85,7 +83,6 @@ func exitedWorker(t *testing.T) (pid int, exit func(), reap func()) {
 // A worker that exited but is not reaped yet (a zombie) is gone: its test
 // loses the clock to the next.
 func TestAZombieWorkersTestLosesTheClock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newReplayAgent()
@@ -101,7 +98,6 @@ func TestAZombieWorkersTestLosesTheClock(t *testing.T) {
 // A lost worker's other open tests (a subtest) are recorded failed with it,
 // and nothing of the worker stays open.
 func TestALostWorkersOpenTestsAllFail(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	useHooks(t, &clockHooks{})
 	a := newReplayAgent()
 	a.Proxy = &workerPool{}
@@ -122,7 +118,6 @@ func TestALostWorkersOpenTestsAllFail(t *testing.T) {
 // A lost holder is recorded failed once, though the begin that found it
 // lost could not move the clock and the next begin does.
 func TestALostHolderFailsOnceWhenTheNextMoveFails(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a := newReplayAgent()
@@ -146,7 +141,6 @@ func TestAReusedPidIsANewWorker(t *testing.T) {
 	if procStartTime(os.Getpid()) == "" {
 		t.Skip("needs /proc")
 	}
-	t.Setenv(provenswitch.Env, "1")
 	for _, next := range []string{"pkg::TestA", "pkg::TestA/case", "pkg::TestB"} {
 		t.Run(next, func(t *testing.T) {
 			h := &clockHooks{}
@@ -172,7 +166,6 @@ func TestALostWorkersSweepSparesANewProcessOnItsPid(t *testing.T) {
 	if procStartTime(os.Getpid()) == "" {
 		t.Skip("needs /proc")
 	}
-	t.Setenv(provenswitch.Env, "1")
 	useHooks(t, &clockHooks{})
 	a := newReplayAgent()
 	a.Proxy = &workerPool{}
@@ -198,7 +191,6 @@ func TestALostWorkersSweepSparesANewProcessOnItsPid(t *testing.T) {
 // the next test's goes in, though only the subtest, not the test that held
 // the clock, had a mapping.
 func TestALostWorkersSubtestPoolIsGivenBack(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	useHooks(t, &clockHooks{})
 	a := newReplayAgent()
 	pool := &workerPool{}
@@ -255,7 +247,6 @@ func TestATestProcessIsLiveUntilEveryThreadOfItHasExited(t *testing.T) {
 // the clock, or whose pool cannot narrow once it moved, opens nothing, leaves
 // the clock where it was, and records the test failed.
 func TestTheWireMovesTheClockPerTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a, _ := wireAgent(t, models.MODE_TEST)
@@ -309,7 +300,6 @@ func TestTheWireMovesTheClockPerTest(t *testing.T) {
 // it back, under the wire, or every begin of the new session would be
 // refused while that forgotten test held it.
 func TestASessionResetGivesBackAClockTakenAfterTheRelease(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := &clockHooks{}
 	useHooks(t, h)
 	a, _ := wireAgent(t, models.MODE_TEST)

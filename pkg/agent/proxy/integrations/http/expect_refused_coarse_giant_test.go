@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -73,43 +72,34 @@ func TestHTTPWindow_RefusedOnly_CoarseGiant_OrderHook(t *testing.T) {
 	refused.Spec.HTTPResp.StatusCode = http.StatusForbidden
 	pool = append(pool, refused)
 
-	for _, mode := range []string{"", "1"} {
-		label := "proven_unset"
-		if mode == "1" {
-			label = "proven_1"
+	unlim, winMM, win := buildExpectRefusedWindowPair(t, base, pool, base, base.Add(time.Millisecond), 64<<10)
+	if !httpparser.HasExpectContinueRefusedForWindowTest(winMM) {
+		t.Fatalf("windowed arm lost the pinned refused mock")
+	}
+	rCtx := httpparser.WithExpectContinueRefusedOnlyForWindowTest(context.Background())
+	hdrs := http.Header{
+		"Host":           {"api.internal"},
+		"Accept":         {"application/json"},
+		"Expect":         {"100-continue"},
+		"Content-Length": {"16"},
+	}
+	uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(rCtx, "POST", "http://api.internal/upload/777", hdrs, nil, unlim, unlim, nil, true, false)
+	wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(rCtx, "POST", "http://api.internal/upload/777", hdrs, nil, winMM, winMM, nil, true, false)
+	name := func(m *models.Mock) string {
+		if m == nil {
+			return "<nil>"
 		}
-		t.Run(label, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, mode)
-			unlim, winMM, win := buildExpectRefusedWindowPair(t, base, pool, base, base.Add(time.Millisecond), 64<<10)
-			if !httpparser.HasExpectContinueRefusedForWindowTest(winMM) {
-				t.Fatalf("windowed arm lost the pinned refused mock")
-			}
-			rCtx := httpparser.WithExpectContinueRefusedOnlyForWindowTest(context.Background())
-			hdrs := http.Header{
-				"Host":           {"api.internal"},
-				"Accept":         {"application/json"},
-				"Expect":         {"100-continue"},
-				"Content-Length": {"16"},
-			}
-			uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(rCtx, "POST", "http://api.internal/upload/777", hdrs, nil, unlim, unlim, nil, true, false)
-			wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(rCtx, "POST", "http://api.internal/upload/777", hdrs, nil, winMM, winMM, nil, true, false)
-			name := func(m *models.Mock) string {
-				if m == nil {
-					return "<nil>"
-				}
-				return m.Name
-			}
-			t.Logf("unlim=(%v,%s,%v) win=(%v,%s,%v) resident=%d", uOk, name(uStub), uErr, wOk, name(wStub), wErr, win.Stats().ResidentMocks)
-			if win.Stats().ResidentMocks >= 4200 {
-				t.Fatalf("coarse cohort was admitted (resident=%d): test did not reach the giant path", win.Stats().ResidentMocks)
-			}
-			if uErr != nil || wErr != nil || uOk != wOk || name(uStub) != name(wStub) {
-				t.Fatalf("arms differ: unlim=(%v,%s,%v) win=(%v,%s,%v)", uOk, name(uStub), uErr, wOk, name(wStub), wErr)
-			}
-			if uOk {
-				t.Fatalf("earlier accepted acc-exact must preempt refused-late, got served %s", name(uStub))
-			}
-		})
+		return m.Name
+	}
+	t.Logf("unlim=(%v,%s,%v) win=(%v,%s,%v) resident=%d", uOk, name(uStub), uErr, wOk, name(wStub), wErr, win.Stats().ResidentMocks)
+	if win.Stats().ResidentMocks >= 4200 {
+		t.Fatalf("coarse cohort was admitted (resident=%d): test did not reach the giant path", win.Stats().ResidentMocks)
+	}
+	if uErr != nil || wErr != nil || uOk != wOk || name(uStub) != name(wStub) {
+		t.Fatalf("arms differ: unlim=(%v,%s,%v) win=(%v,%s,%v)", uOk, name(uStub), uErr, wOk, name(wStub), wErr)
+	}
+	if uOk {
+		t.Fatalf("earlier accepted acc-exact must preempt refused-late, got served %s", name(uStub))
 	}
 }
 

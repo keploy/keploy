@@ -6,7 +6,7 @@ import (
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 )
 
-// A test's end count (KEPLOY_PROVEN, design v14 §5.2) waits, in a replay,
+// A test's end count (design v14 §5.2) waits, in a replay,
 // until no accepted connection holds a request the proxy has read and not yet
 // answered. The proxy tells most of those apart by itself: a parser that
 // answers each request before it reads the next is working on one exactly
@@ -44,7 +44,7 @@ func WithRequestHolder(ctx context.Context, h RequestHolder) context.Context {
 
 // HoldRequest marks a request the parser of ctx's connection has read and
 // holds, until release is called. For a connection the proxy does not keep
-// (it keeps them under the proven switch, or for an agent settling reads), it
+// (it keeps them or for an agent settling reads), it
 // marks nothing.
 func HoldRequest(ctx context.Context) (release func()) {
 	if h, ok := ctx.Value(requestHolderKey{}).(RequestHolder); ok && h != nil {
@@ -67,7 +67,7 @@ type UnknownMarker interface {
 // moreToCome group, open until a later frame ends it, which may come only in
 // the next test. A test's end that finds the mark leaves the test not
 // verified, never passed, and does not wait for the mark to go. For a
-// connection the proxy does not keep (it keeps them under the proven switch,
+// connection the proxy does not keep (it keeps them
 // or for an agent settling reads), it marks nothing.
 //
 // The parser marks before it reads on with the state open, and releases the
@@ -100,7 +100,7 @@ type IdleMarker interface {
 // time, not keploy's work, so a test's end does not wait for it: while marked,
 // the connection's handler counts as waiting for the application, as one
 // blocked reading does. For a connection the proxy does not keep (it keeps
-// them under the proven switch, or for an agent settling reads), it marks
+// them or for an agent settling reads), it marks
 // nothing.
 //
 // The parser marks once it has chosen the answer and consumed what answers
@@ -189,7 +189,7 @@ func HoldsUnknown(t IntegrationType, p any) bool {
 }
 
 // FlightCarrier is a connection whose requests are told to the learn step
-// (learn.Flight), under the proven switch: InFlight is its request aloft
+// (learn.Flight), : InFlight is its request aloft
 // now, nil with none.
 type FlightCarrier interface {
 	InFlight() *learn.Flight

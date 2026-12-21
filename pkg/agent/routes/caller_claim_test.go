@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 )
@@ -194,7 +193,6 @@ func TestCallerPIDIsAnErrorWithNoConnection(t *testing.T) {
 // process (this test binary run again) hands the service that process's ID,
 // not the server's, and a pid in the body is ignored.
 func TestTheClaimReadsTheCallerFromTheConnection(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &wireSvc{}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	srv := httptest.NewServer(http.HandlerFunc(a.HandleInstance))

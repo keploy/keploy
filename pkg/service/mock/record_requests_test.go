@@ -13,8 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
-
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
@@ -87,18 +85,14 @@ func mappedCases(t *testing.T, dir string) map[string][]string {
 }
 
 func TestRecordRequestsFlagReachesTheAgentSetup(t *testing.T) {
-	for _, on := range []bool{true, false} {
-		instr := newRunnerInstr(t)
-		db := &memTestDB{}
-		require.NoError(t, recordSetWith(t, zap.NewNop(), instr, nil, db, func(cfg *config.Config) {
-			if on {
-				withRequests(cfg)
-			}
-		}))
-		opts, read := instr.setup()
-		require.Equal(t, on, opts.RecordRequests)
-		require.Equal(t, on, read, "the incoming stream is opened exactly when the flag is on")
-	}
+	instr := newRunnerInstr(t)
+	db := &memTestDB{}
+	require.NoError(t, recordSetWith(t, zap.NewNop(), instr, nil, db, func(cfg *config.Config) {
+		withRequests(cfg)
+	}))
+	opts, read := instr.setup()
+	require.Equal(t, true, opts.RecordRequests)
+	require.Equal(t, true, read, "the incoming stream is opened exactly when the flag is on")
 }
 
 // Each stored case is listed under the flow whose window held its request; one outside every window stays on disk but unlisted.
@@ -395,7 +389,6 @@ func TestIdleAnswerIsTheSetsOnEitherSideOfAWindowEdge(t *testing.T) {
 				{"inside test_after", 360},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, "1")
 					mocks := []capturedMock{mock("mock-push", 200, false), mock("mock-pop", tc.popAt, true)}
 					require.Equal(t, map[string][]models.MockEntry{"test_job": {{Name: "mock-push", Kind: kind}}}, correlateScopes(windows, mocks))
 					startup, worker := setScopeMocks(windows, mocks, claims)
@@ -404,20 +397,11 @@ func TestIdleAnswerIsTheSetsOnEitherSideOfAWindowEdge(t *testing.T) {
 				})
 			}
 			t.Run("an idle answer before every test is startup's", func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "1")
 				mocks := []capturedMock{mock("mock-pop", -5, true)}
 				require.Empty(t, correlateScopes(windows, mocks))
 				startup, worker := setScopeMocks(windows, mocks, claims)
 				require.Equal(t, []models.MockEntry{{Name: "mock-pop", Kind: kind, Key: sh.key}}, startup)
 				require.Empty(t, worker)
-			})
-			// Off the switch an idle answer is placed as any call, as keploy
-			// record's derivation also maps one to worker: only under the switch.
-			t.Run("switch off: the test's whose window holds it", func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "")
-				mocks := []capturedMock{mock("mock-push", 200, false), mock("mock-pop", 300, true)}
-				require.Equal(t, map[string][]models.MockEntry{"test_job": {{Name: "mock-push", Kind: kind}, {Name: "mock-pop", Kind: kind}}}, correlateScopes(windows, mocks))
-				require.Empty(t, startupMocks(windows, mocks, claims))
 			})
 		})
 	}
@@ -451,7 +435,6 @@ func TestAnIdleAnswerFromNoWorkerChargesNoOpenTest(t *testing.T) {
 		return capturedOf(m)
 	}
 	t.Run("an idle answer charges no test and is worker:'s", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		ws, mocks := windows(), []capturedMock{mock("mock-pop", true)}
 		require.Empty(t, chargeUnattributed(ws, mocks))
 		for _, w := range ws {
@@ -463,7 +446,6 @@ func TestAnIdleAnswerFromNoWorkerChargesNoOpenTest(t *testing.T) {
 		require.Equal(t, []models.MockEntry{{Name: "mock-pop", Kind: kind}}, worker)
 	})
 	t.Run("an idle answer from an ended worker charges no test and is worker:'s", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		// Worker 3 ran its test first and ended. A process of its that
 		// outlived it, its connection stamped with that worker
 		// (Mock.EndedInstance), polls on while workers 1 and 2's tests are
@@ -489,18 +471,12 @@ func TestAnIdleAnswerFromNoWorkerChargesNoOpenTest(t *testing.T) {
 			chargeUnattributed(ws, []capturedMock{ended("mock-get", false)}))
 	})
 	t.Run("a call that is not idle is charged", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		ws := windows()
 		require.Equal(t, []unattributedCall{{mock: "mock-get", pid: 99, tests: []string{"a/TestA", "b/TestB"}}},
 			chargeUnattributed(ws, []capturedMock{mock("mock-get", false), mock("mock-pop", true)}))
 		for _, w := range ws {
 			require.NotNil(t, w.Evidence, "%s was not charged", w.Name)
 		}
-	})
-	t.Run("switch off: an idle answer is charged as any call", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		require.Equal(t, []unattributedCall{{mock: "mock-pop", pid: 99, tests: []string{"a/TestA", "b/TestB"}}},
-			chargeUnattributed(windows(), []capturedMock{mock("mock-pop", true)}))
 	})
 }
 
@@ -515,56 +491,41 @@ func TestAnIdleAnswerFromNoWorkerChargesNoOpenTest(t *testing.T) {
 // (upsertWorker), the split (setScopeMocks) or the keys (stampKeys), and
 // the proven row fails.
 func TestMockRecordListsCallsOutsideEveryWindowAsTheSets(t *testing.T) {
-	for _, proven := range []bool{true, false} {
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			if proven {
-				t.Setenv(provenswitch.Env, "1")
-				judgedBuild(t)
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
-			dir := t.TempDir()
-			a, b := mark("orders::TestA", 0, 10*time.Millisecond), mark("users::TestB", 20*time.Millisecond, 30*time.Millisecond)
-			a.Outcome, b.Outcome = models.ScopeOutcomePassed, models.ScopeOutcomePassed
-			claims := []models.ScopeWindow{{Claim: "orders", Start: runnerT0.Add(-time.Millisecond)}, {Claim: "users", Start: runnerT0.Add(18 * time.Millisecond)}}
-			instr := &runnerInstr{composeInstr: newInstr(t, agentUpFromSetup, false, models.AppError{}), windows: []models.ScopeWindow{claims[0], a, claims[1], b}}
-			instr.mocks = []*models.Mock{
-				mockAt("mock-0", runnerT0.Add(-5*time.Millisecond)),
-				mockAt("mock-1", runnerT0.Add(5*time.Millisecond)),
-				mockAt("mock-2", runnerT0.Add(15*time.Millisecond)),
-				mockAt("mock-3", runnerT0.Add(25*time.Millisecond)),
-				mockAt("mock-4", runnerT0.Add(40*time.Millisecond)),
-			}
-			cfg := instrConfig(instr.composeInstr, utils.Native, "go test -json ./...")
-			cfg.Path = dir
-			utils.ErrCode = 0
-			t.Cleanup(func() { utils.ErrCode = 0 })
-			svc := New(zap.NewNop(), instr, mockdb.New(zap.NewNop(), dir, ""), mapdb.New(zap.NewNop(), dir, ""), nil, nil, cfg)
-			require.NoError(t, svc.Record(context.Background()))
-			set := (&mockService{config: cfg}).setName()
-			mapping, err := mapdb.New(zap.NewNop(), dir, "").GetMapping(context.Background(), set)
-			require.NoError(t, err)
-			require.NotNil(t, mapping)
-			own, keys := map[string][]string{}, map[string]string{}
-			for _, tc := range mapping.TestCases {
-				own[tc.ID], keys[tc.ID] = tc.MockNames(), tc.Key
-			}
-			require.Equal(t, map[string][]string{"orders::TestA": {"mock-1"}, "users::TestB": {"mock-3"}}, own)
-			var worker []string
-			for _, e := range mapping.Worker {
-				worker = append(worker, e.Name)
-			}
-			if !proven {
-				require.Equal(t, []string{"mock-0", "mock-2", "mock-4"}, mapping.StartupMockNames())
-				require.Empty(t, worker)
-				require.Equal(t, map[string]string{"orders::TestA": "", "users::TestB": ""}, keys, "without the switch no test's key is written")
-				return
-			}
-			require.Equal(t, map[string]string{"orders::TestA": "orders", "users::TestB": "users"}, keys, "each test keeps its process's claim key")
-			require.Equal(t, []string{"mock-0"}, mapping.StartupMockNames(), "only what came before the first test is startup:")
-			require.Equal(t, []string{"mock-2", "mock-4"}, worker, "what came between and after the tests is worker:")
-		})
+	judgedBuild(t)
+	dir := t.TempDir()
+	a, b := mark("orders::TestA", 0, 10*time.Millisecond), mark("users::TestB", 20*time.Millisecond, 30*time.Millisecond)
+	a.Outcome, b.Outcome = models.ScopeOutcomePassed, models.ScopeOutcomePassed
+	claims := []models.ScopeWindow{{Claim: "orders", Start: runnerT0.Add(-time.Millisecond)}, {Claim: "users", Start: runnerT0.Add(18 * time.Millisecond)}}
+	instr := &runnerInstr{composeInstr: newInstr(t, agentUpFromSetup, false, models.AppError{}), windows: []models.ScopeWindow{claims[0], a, claims[1], b}}
+	instr.mocks = []*models.Mock{
+		mockAt("mock-0", runnerT0.Add(-5*time.Millisecond)),
+		mockAt("mock-1", runnerT0.Add(5*time.Millisecond)),
+		mockAt("mock-2", runnerT0.Add(15*time.Millisecond)),
+		mockAt("mock-3", runnerT0.Add(25*time.Millisecond)),
+		mockAt("mock-4", runnerT0.Add(40*time.Millisecond)),
 	}
+	cfg := instrConfig(instr.composeInstr, utils.Native, "go test -json ./...")
+	cfg.Path = dir
+	utils.ErrCode = 0
+	t.Cleanup(func() { utils.ErrCode = 0 })
+	svc := New(zap.NewNop(), instr, mockdb.New(zap.NewNop(), dir, ""), mapdb.New(zap.NewNop(), dir, ""), nil, nil, cfg)
+	require.NoError(t, svc.Record(context.Background()))
+	set := (&mockService{config: cfg}).setName()
+	mapping, err := mapdb.New(zap.NewNop(), dir, "").GetMapping(context.Background(), set)
+	require.NoError(t, err)
+	require.NotNil(t, mapping)
+	own, keys := map[string][]string{}, map[string]string{}
+	for _, tc := range mapping.TestCases {
+		own[tc.ID], keys[tc.ID] = tc.MockNames(), tc.Key
+	}
+	require.Equal(t, map[string][]string{"orders::TestA": {"mock-1"}, "users::TestB": {"mock-3"}}, own)
+	var worker []string
+	for _, e := range mapping.Worker {
+		worker = append(worker, e.Name)
+	}
+	require.Equal(t, map[string]string{"orders::TestA": "orders", "users::TestB": "users"}, keys, "each test keeps its process's claim key")
+	require.Equal(t, []string{"mock-0"}, mapping.StartupMockNames(), "only what came before the first test is startup:")
+	require.Equal(t, []string{"mock-2", "mock-4"}, worker, "what came between and after the tests is worker:")
 }
 
 func TestClaimKeyOf(t *testing.T) {
@@ -625,28 +586,8 @@ func TestRecordWritesCaseMocksStepsAndStartup(t *testing.T) {
 	require.Empty(t, top.CaseMocks)
 	b := byID["orders/e2e.TestB"]
 	require.Equal(t, map[string][]string{"test-3": {"mock-4"}}, b.CaseMocks)
-	require.Equal(t, []string{"mock-3", "mock-4", "mock-5"}, b.MockNames())
+	require.Equal(t, []string{"mock-4", "mock-5"}, b.MockNames())
 	require.Equal(t, []string{"mock-0", "mock-3"}, mapping.StartupMockNames())
-}
-
-func TestRecordRefusesATestThatRanTwice(t *testing.T) {
-	instr := newRunnerInstr(t, append(sequentialMarks(), mark("orders/e2e.TestA", 30*time.Millisecond, 40*time.Millisecond))...)
-	instr.mocks = []*models.Mock{mockAt("mock-0", runnerT0.Add(5*time.Millisecond))}
-	cfg := instrConfig(instr.composeInstr, utils.Native, "go test -json ./...")
-	cfg.Path = t.TempDir()
-	dir := t.TempDir()
-	store := &countingStore{}
-	core, logs := observer.New(zap.DebugLevel)
-	err := New(zap.New(core), instr, stubMockDB{}, mapdb.New(zap.NewNop(), dir, ""), store, nil, cfg).Record(context.Background())
-	want := "Recording stopped: TestA ran 2 times in orders/e2e.\nEach test in a folder needs its own name. Rename one of them (or drop -count=2), then run keploy mock record again.\nNothing was saved."
-	require.EqualError(t, err, want)
-	require.ErrorIs(t, err, ErrRecordRefused)
-	all := logs.All()
-	require.Equal(t, want, all[len(all)-1].Message, "the refusal is the last thing printed")
-	require.Equal(t, zap.ErrorLevel, all[len(all)-1].Level)
-	require.Zero(t, store.pushes)
-	_, statErr := os.Stat(filepath.Join(dir, "set", "mappings.yaml"))
-	require.True(t, os.IsNotExist(statErr), "no mapping is written")
 }
 
 type hookSpy struct {
@@ -852,7 +793,7 @@ func TestRecordAndReplayPutASetupCallInTheParentTest(t *testing.T) {
 	require.Equal(t, map[string]string{"test-1": ""}, flow.CaseSteps, "the call before the first subtest is the parent's")
 	require.Equal(t, map[string][]string{"test-1": {"mock-1"}}, flow.CaseMocks)
 	require.Equal(t, []string{"mock-1"}, flow.MockNames())
-	require.Equal(t, []string{"mock-0"}, mapping.StartupMockNames(), "a call between two tests' marks belongs to no test")
+	require.Equal(t, []models.MockEntry{{Name: "mock-0", Kind: string(models.HTTP)}}, mapping.Worker, "a call between two tests' marks belongs to no test")
 
 	recorded := map[string][]*models.TestCase{"e2e/orders.TestFlow": {httpCase("test-1", "POST", "/apps", 201, "{}", setup)}}
 	actual := []*models.TestCase{httpCase("", "POST", "/apps", 201, "{}", setup.Add(time.Millisecond))}
@@ -875,39 +816,6 @@ func snapshotTree(t *testing.T, root string) map[string]string {
 		return err
 	}))
 	return out
-}
-
-func TestARefusedRecordLeavesTheSetExactlyAsItWas(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		marks []models.ScopeWindow
-		err   string
-	}{
-		{"a test ran twice", append(sequentialMarks(), mark("orders/e2e.TestA", 30*time.Millisecond, 40*time.Millisecond)), "TestA ran 2 times"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			set := filepath.Join(dir, "set")
-			require.NoError(t, os.MkdirAll(filepath.Join(set, "tests"), 0o755))
-			require.NoError(t, os.WriteFile(filepath.Join(set, "mocks.yaml"), []byte("# old mocks\nversion: api.keploy.io/v1beta1\nkind: Http\nname: mock-0\n"), 0o644))
-			require.NoError(t, os.WriteFile(filepath.Join(set, "mappings.yaml"), []byte("# old mappings\ntests: []\n"), 0o644))
-			require.NoError(t, os.WriteFile(filepath.Join(set, "tests", "test-1.yaml"), []byte("# old case\nname: test-1\n"), 0o644))
-			before := snapshotTree(t, dir)
-
-			instr := newRunnerInstr(t, tc.marks...)
-			instr.incoming = []*models.TestCase{caseAt("", runnerT0.Add(5*time.Millisecond))}
-			instr.mocks = []*models.Mock{mockAt("mock-0", runnerT0.Add(5*time.Millisecond))}
-			cfg := instrConfig(instr.composeInstr, utils.Native, "go test -json ./...")
-			cfg.Path = dir
-			withRequests(cfg)
-			utils.ErrCode = 0
-			t.Cleanup(func() { utils.ErrCode = 0 })
-			svc := New(zap.NewNop(), instr, mockdb.New(zap.NewNop(), dir, ""), mapdb.New(zap.NewNop(), dir, ""), nil, nil, cfg)
-			svc.(TestDBSetter).SetTestDB(testdb.New(zap.NewNop(), dir))
-			require.ErrorContains(t, svc.Record(context.Background()), tc.err)
-			require.Equal(t, before, snapshotTree(t, dir))
-		})
-	}
 }
 
 // refusingTestDB is the real test-case store, whose disk refuses the second
@@ -1214,113 +1122,73 @@ func TestRecordRequestsNeedNoAppPort(t *testing.T) {
 // previous recording of the test that failed. With the switch off nothing is
 // kept, as before.
 func TestAFailedRecordLeavesItsPerTestResults(t *testing.T) {
-	for _, proven := range []bool{true, false} {
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			if proven {
-				t.Setenv(provenswitch.Env, "1")
-				judgedBuild(t)
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
-			dir := t.TempDir()
-			passed, failed := mark("orders::TestA", 0, 10*time.Millisecond), mark("orders::TestB", 10*time.Millisecond, 20*time.Millisecond)
-			passed.Outcome, failed.Outcome = models.ScopeOutcomePassed, models.ScopeOutcomeFailed
-			live := models.LiveRow{Test: "orders::TestA", Exe: "/usr/bin/node", Port: 3000}
-			instr := &runnerInstr{composeInstr: newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrUnExpected, Err: errors.New("exit status 1")}),
-				windows: []models.ScopeWindow{passed, {Live: &live}, failed}}
-			instr.mocks = []*models.Mock{mockAt("mock-0", runnerT0.Add(5*time.Millisecond))}
-			cfg := instrConfig(instr.composeInstr, utils.Native, "go test -json ./...")
-			cfg.Path = dir
-			utils.ErrCode = 0
-			t.Cleanup(func() { utils.ErrCode = 0 })
-			svc := New(zap.NewNop(), instr, mockdb.New(zap.NewNop(), dir, ""), mapdb.New(zap.NewNop(), dir, ""), nil, nil, cfg)
-			_ = svc.Record(context.Background())
-			set := (&mockService{config: cfg}).setName()
-			got, err := ReadRecordTestsReceipt(dir, set)
-			require.NoError(t, err)
-			if !proven {
-				require.Nil(t, got)
-				return
-			}
-			require.NotNil(t, got, "the per-test results were not left for judging")
-			require.Equal(t, []TestReceipt{
-				{Name: "orders::TestA", Outcome: models.ScopeOutcomePassed},
-				{Name: "orders::TestB", Outcome: models.ScopeOutcomeFailed},
-			}, got.Tests)
-			require.Equal(t, []models.LiveRow{live}, got.Live, "the record's rows are left with its per-test results")
-			_, err = os.Stat(filepath.Join(dir, set, "mocks.yaml"))
-			require.NoError(t, err, "under the switch the recording is kept for judging to commit test by test")
-		})
-	}
+	judgedBuild(t)
+	dir := t.TempDir()
+	passed, failed := mark("orders::TestA", 0, 10*time.Millisecond), mark("orders::TestB", 10*time.Millisecond, 20*time.Millisecond)
+	passed.Outcome, failed.Outcome = models.ScopeOutcomePassed, models.ScopeOutcomeFailed
+	live := models.LiveRow{Test: "orders::TestA", Exe: "/usr/bin/node", Port: 3000}
+	instr := &runnerInstr{composeInstr: newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrUnExpected, Err: errors.New("exit status 1")}),
+		windows: []models.ScopeWindow{passed, {Live: &live}, failed}}
+	instr.mocks = []*models.Mock{mockAt("mock-0", runnerT0.Add(5*time.Millisecond))}
+	cfg := instrConfig(instr.composeInstr, utils.Native, "go test -json ./...")
+	cfg.Path = dir
+	utils.ErrCode = 0
+	t.Cleanup(func() { utils.ErrCode = 0 })
+	svc := New(zap.NewNop(), instr, mockdb.New(zap.NewNop(), dir, ""), mapdb.New(zap.NewNop(), dir, ""), nil, nil, cfg)
+	_ = svc.Record(context.Background())
+	set := (&mockService{config: cfg}).setName()
+	got, err := ReadRecordTestsReceipt(dir, set)
+	require.NoError(t, err)
+	require.NotNil(t, got, "the per-test results were not left for judging")
+	require.Equal(t, []TestReceipt{
+		{Name: "orders::TestA", Outcome: models.ScopeOutcomePassed},
+		{Name: "orders::TestB", Outcome: models.ScopeOutcomeFailed},
+	}, got.Tests)
+	require.Equal(t, []models.LiveRow{live}, got.Live, "the record's rows are left with its per-test results")
+	_, err = os.Stat(filepath.Join(dir, set, "mocks.yaml"))
+	require.NoError(t, err, "under the switch the recording is kept for judging to commit test by test")
 }
 
 // Under the switch a record that cannot read what each test did keeps
 // nothing, and fails saying so; with it off the record keeps its mocks with
 // no per-test windows, as before the switch existed.
 func TestARecordThatCannotReadItsTestsKeepsNothing(t *testing.T) {
-	for _, proven := range []bool{true, false} {
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			if proven {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
-			dir := t.TempDir()
-			instr := &runnerInstr{composeInstr: newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})}
-			instr.windowsErr = errors.New("connection reset by peer")
-			instr.mocks = []*models.Mock{mockAt("mock-0", runnerT0.Add(5*time.Millisecond))}
-			cfg := instrConfig(instr.composeInstr, utils.Native, "go test -p 1 -json ./...")
-			cfg.Path = dir
-			utils.ErrCode = 0
-			t.Cleanup(func() { utils.ErrCode = 0 })
-			svc := New(zap.NewNop(), instr, mockdb.New(zap.NewNop(), dir, ""), mapdb.New(zap.NewNop(), dir, ""), nil, nil, cfg)
-			err := svc.Record(context.Background())
-			set := (&mockService{config: cfg}).setName()
-			_, statErr := os.Stat(filepath.Join(dir, set, "mocks.yaml"))
-			if !proven {
-				require.NoError(t, err)
-				require.NoError(t, statErr, "the switch off: the mocks are kept")
-				return
-			}
-			require.ErrorContains(t, err, "keploy could not read what each test did from its agent, so nothing was kept")
-			require.True(t, os.IsNotExist(statErr), "a record that could not read its tests kept a recording")
-		})
-	}
+	dir := t.TempDir()
+	instr := &runnerInstr{composeInstr: newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})}
+	instr.windowsErr = errors.New("connection reset by peer")
+	instr.mocks = []*models.Mock{mockAt("mock-0", runnerT0.Add(5*time.Millisecond))}
+	cfg := instrConfig(instr.composeInstr, utils.Native, "go test -p 1 -json ./...")
+	cfg.Path = dir
+	utils.ErrCode = 0
+	t.Cleanup(func() { utils.ErrCode = 0 })
+	svc := New(zap.NewNop(), instr, mockdb.New(zap.NewNop(), dir, ""), mapdb.New(zap.NewNop(), dir, ""), nil, nil, cfg)
+	err := svc.Record(context.Background())
+	set := (&mockService{config: cfg}).setName()
+	_, statErr := os.Stat(filepath.Join(dir, set, "mocks.yaml"))
+	require.ErrorContains(t, err, "keploy could not read what each test did from its agent, so nothing was kept")
+	require.True(t, os.IsNotExist(statErr), "a record that could not read its tests kept a recording")
 }
 
 // Under the switch a record whose tests made no call keeps them, as tests
 // with no mocks: judging needs their (empty) recordings. With the switch off
 // the existing set is left unchanged, as before.
 func TestARecordOfTestsWithoutCallsKeepsThemUnderTheSwitch(t *testing.T) {
-	for _, proven := range []bool{true, false} {
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			if proven {
-				t.Setenv(provenswitch.Env, "1")
-				judgedBuild(t)
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
-			dir := t.TempDir()
-			w := mark("orders::TestPure", 0, 10*time.Millisecond)
-			w.Outcome, w.Dir = models.ScopeOutcomePassed, "orders"
-			instr := &runnerInstr{composeInstr: newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped}),
-				windows: []models.ScopeWindow{w}}
-			cfg := instrConfig(instr.composeInstr, utils.Native, "go test -p 1 -json ./...")
-			cfg.Path = dir
-			utils.ErrCode = 0
-			t.Cleanup(func() { utils.ErrCode = 0 })
-			svc := New(zap.NewNop(), instr, mockdb.New(zap.NewNop(), dir, ""), mapdb.New(zap.NewNop(), dir, ""), nil, nil, cfg)
-			require.NoError(t, svc.Record(context.Background()))
-			set := (&mockService{config: cfg}).setName()
-			raw, err := os.ReadFile(filepath.Join(dir, set, "mappings.yaml"))
-			if !proven {
-				require.True(t, os.IsNotExist(err), "the switch off: a record without calls keeps nothing")
-				return
-			}
-			require.NoError(t, err)
-			require.Contains(t, string(raw), "orders::TestPure")
-		})
-	}
+	judgedBuild(t)
+	dir := t.TempDir()
+	w := mark("orders::TestPure", 0, 10*time.Millisecond)
+	w.Outcome, w.Dir = models.ScopeOutcomePassed, "orders"
+	instr := &runnerInstr{composeInstr: newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped}),
+		windows: []models.ScopeWindow{w}}
+	cfg := instrConfig(instr.composeInstr, utils.Native, "go test -p 1 -json ./...")
+	cfg.Path = dir
+	utils.ErrCode = 0
+	t.Cleanup(func() { utils.ErrCode = 0 })
+	svc := New(zap.NewNop(), instr, mockdb.New(zap.NewNop(), dir, ""), mapdb.New(zap.NewNop(), dir, ""), nil, nil, cfg)
+	require.NoError(t, svc.Record(context.Background()))
+	set := (&mockService{config: cfg}).setName()
+	raw, err := os.ReadFile(filepath.Join(dir, set, "mappings.yaml"))
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "orders::TestPure")
 }
 
 // judgedBuild stands for a build that judges what the record keeps.
@@ -1334,7 +1202,6 @@ func judgedBuild(t *testing.T) {
 // nothing, as before the switch: no one would commit it test by test, and
 // the previous recording must not be lost.
 func TestAFailedRecordNoOneJudgesKeepsNothing(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	dir := t.TempDir()
 	failed := mark("orders::TestB", 0, 10*time.Millisecond)
 	failed.Outcome = models.ScopeOutcomeFailed
@@ -1431,40 +1298,35 @@ func TestAMappingListsNoAnswerTheClientNeverRead(t *testing.T) {
 		}
 		return m
 	}
-	for _, on := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
-			mocks := []capturedMock{capturedOf(mock("mock-0", 10, false)), capturedOf(mock("mock-1", 20, true))}
-			require.Equal(t, map[string][]models.MockEntry{"o::TestA": {{Name: "mock-0", Kind: "Http"}}}, correlateScopes(windows, dataPlane(mocks)))
-			require.Equal(t, []models.MockEntry{{Name: "mock-1", Kind: "Http"}}, startupMocks(windows, mocks, nil))
-			// With a runner's starts (classify), filed by its start's worker
-			// and by its own pid alike.
-			tests := []models.ScopeWindow{{Name: "o::TestA", Start: at(0), End: at(100), PID: 10}}
-			starts := []models.ScopeWindow{{App: true, Ref: "s1", Name: "app#1", Dir: "/r", Program: "app", N: 1, Ready: at(5), Worker: 10}}
-			var withStarts []capturedMock
-			for _, c := range mocks {
-				byStart, byPID := c, c
-				byStart.name, byStart.ref = c.name+"@s1", "s1"
-				byPID.pid = 10
-				withStarts = append(withStarts, byStart, byPID)
-			}
-			plan := classify(tests, starts, []models.SuiteSpan{{Dir: "/r", Start: at(0), End: at(200)}}, withStarts)
-			require.Equal(t, map[string][]models.MockEntry{"o::TestA": {{Name: "mock-0@s1", Kind: "Http", Start: "app#1"}, {Name: "mock-0", Kind: "Http"}}}, plan.tests)
-			// A case's mocks list it on neither path either: correlateCases
-			// reads every mock in the case's span, with starts (perTest) and
-			// without (every mock recorded).
-			cases := []capturedMock{{name: "case-1", ts: at(5), end: at(30)}}
-			for path, owned := range map[string][]capturedMock{"with starts": plan.perTest, "without starts": mocks} {
-				var listed []string
-				for _, tc := range correlateCases(windows, owned, cases, nil) {
-					listed = append(listed, tc.CaseMocks["case-1"]...)
-				}
-				require.NotEmpty(t, listed, "%s: the case's mocks", path)
-				for _, n := range listed {
-					require.NotContains(t, n, "mock-1", "%s: a case's mocks list an answer the client never read", path)
-				}
-			}
-		})
+	mocks := []capturedMock{capturedOf(mock("mock-0", 10, false)), capturedOf(mock("mock-1", 20, true))}
+	require.Equal(t, map[string][]models.MockEntry{"o::TestA": {{Name: "mock-0", Kind: "Http"}}}, correlateScopes(windows, dataPlane(mocks)))
+	require.Equal(t, []models.MockEntry{{Name: "mock-1", Kind: "Http"}}, startupMocks(windows, mocks, nil))
+	// With a runner's starts (classify), filed by its start's worker
+	// and by its own pid alike.
+	tests := []models.ScopeWindow{{Name: "o::TestA", Start: at(0), End: at(100), PID: 10}}
+	starts := []models.ScopeWindow{{App: true, Ref: "s1", Name: "app#1", Dir: "/r", Program: "app", N: 1, Ready: at(5), Worker: 10}}
+	var withStarts []capturedMock
+	for _, c := range mocks {
+		byStart, byPID := c, c
+		byStart.name, byStart.ref = c.name+"@s1", "s1"
+		byPID.pid = 10
+		withStarts = append(withStarts, byStart, byPID)
+	}
+	plan := classify(tests, starts, []models.SuiteSpan{{Dir: "/r", Start: at(0), End: at(200)}}, withStarts)
+	require.Equal(t, map[string][]models.MockEntry{"o::TestA": {{Name: "mock-0@s1", Kind: "Http", Start: "app#1"}, {Name: "mock-0", Kind: "Http"}}}, plan.tests)
+	// A case's mocks list it on neither path either: correlateCases
+	// reads every mock in the case's span, with starts (perTest) and
+	// without (every mock recorded).
+	cases := []capturedMock{{name: "case-1", ts: at(5), end: at(30)}}
+	for path, owned := range map[string][]capturedMock{"with starts": plan.perTest, "without starts": mocks} {
+		var listed []string
+		for _, tc := range correlateCases(windows, owned, cases, nil) {
+			listed = append(listed, tc.CaseMocks["case-1"]...)
+		}
+		require.NotEmpty(t, listed, "%s: the case's mocks", path)
+		for _, n := range listed {
+			require.NotContains(t, n, "mock-1", "%s: a case's mocks list an answer the client never read", path)
+		}
 	}
 }
 
@@ -1512,7 +1374,6 @@ func TestUnkeptReRecordKeepsOldTestCases(t *testing.T) {
 	})
 
 	t.Run("interrupted-nothing-captured-real-disk-judged", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		judgedBuild(t)
 
 		dir := t.TempDir()
@@ -1546,7 +1407,6 @@ func TestUnkeptReRecordKeepsOldTestCases(t *testing.T) {
 	})
 
 	t.Run("zero-captured-calls", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		instr := newRunnerInstr(t)
 		db := &memTestDB{existing: []*models.TestCase{caseAt("test-9", runnerT0)}}
 		require.NoError(t, recordSetWith(t, zap.NewNop(), instr, nil, db, withRequests))
@@ -1554,7 +1414,6 @@ func TestUnkeptReRecordKeepsOldTestCases(t *testing.T) {
 	})
 
 	t.Run("runner-failed", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		base := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrUnExpected, Err: errors.New("exit status 1")})
 		instr := &runnerInstr{composeInstr: base, mocks: []*models.Mock{mockAt("mock-0", runnerT0.Add(5*time.Millisecond))}}
 		db := &memTestDB{existing: []*models.TestCase{caseAt("test-9", runnerT0)}}

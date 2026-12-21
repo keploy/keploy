@@ -16,7 +16,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -102,7 +101,6 @@ func pooledPost(target, body string) string {
 // for minutes after a test began, its handler never went back to reading,
 // and the test's end gave up on the connection.
 func TestAPooledConnectionKeepsBeingAnsweredAfterATestBoundary(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	p.learnTracker.SetAppClock(func(r time.Time) (time.Time, bool) { return r, true })

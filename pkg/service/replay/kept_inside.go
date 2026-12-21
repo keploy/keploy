@@ -53,7 +53,7 @@ type keptInside struct {
 }
 
 // add counts misses made during a test (in-test reads). An answered call
-// (models.UnmatchedCall.Answer, proven switch) is no miss, and a connection
+// (models.UnmatchedCall.Answer, exact serving) is no miss, and a connection
 // that sent nothing (models.MatchPhaseNoRequest) asked for nothing.
 func (k *keptInside) add(read []models.UnmatchedCall) {
 	k.addClassified(read, false)

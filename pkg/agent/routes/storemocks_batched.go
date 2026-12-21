@@ -13,7 +13,6 @@ import (
 	"github.com/go-chi/render"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.keploy.io/server/v3/utils"
 )
@@ -204,7 +203,7 @@ func (a *Agent) StoreMocksCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s, ok := a.svc.(interface{ ServesExactConcurrent() bool }); ok && provenswitch.On() && s.ServesExactConcurrent() {
+	if s, ok := a.svc.(interface{ ServesExactConcurrent() bool }); ok && s.ServesExactConcurrent() {
 		w.Header().Set(models.ExactConcurrentHeader, models.ExactConcurrentServes)
 	}
 	respondAgent(w, r, http.StatusOK, nil)

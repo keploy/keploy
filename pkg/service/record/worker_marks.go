@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -41,7 +40,6 @@ type workerMarks struct {
 	logger  *zap.Logger
 	mu      sync.Mutex
 	pending []models.MockEntry
-	written int
 	// marked tracks the calls a rule marked already, keyed by digest of
 	// (rule id, normalized call key). Static calls mark once; calls whose
 	// key normalized time-typed values retain up to learn.MinEpochReads
@@ -62,7 +60,7 @@ const maxWorkerMarkCalls = 10000
 
 // newWorkerMarks is the marks of a recording under rules, into db: nil,
 // marking nothing, when there are none, when db cannot add to a set's worker
-// scope, and under the proven switch, which places the worker scope by its
+// scope, and which places the worker scope by its
 // own rules (windowMappings).
 func newWorkerMarks(rules []models.WorkerMockRule, db MappingDb, logger *zap.Logger) *workerMarks {
 	if len(rules) == 0 {
@@ -73,12 +71,9 @@ func newWorkerMarks(rules []models.WorkerMockRule, db MappingDb, logger *zap.Log
 			zap.Int("rules", len(rules)))
 		return nil
 	}
-	if provenswitch.On() {
-		logger.Info("worker-mock rules are not applied under the proven switch: it places the set's worker scope by its own rules",
-			zap.Int("rules", len(rules)))
-		return nil
-	}
-	return &workerMarks{rules: rules, logger: logger}
+	logger.Info("worker-mock rules are not applied: proven mode places the set's worker scope by its own rules",
+		zap.Int("rules", len(rules)))
+	return nil
 }
 
 // add marks m when a rule matches it. m is on disk: a worker entry must name a
@@ -246,9 +241,6 @@ func (w *workerMarks) flush(ctx context.Context, db MappingDb, testSetID string,
 		keep("writing the worker scope failed", err)
 		return
 	}
-	w.mu.Lock()
-	w.written += len(added)
-	w.mu.Unlock()
 	if len(added) > 0 {
 		w.logger.Debug("added mocks worker-mock rules matched to the worker scope",
 			zap.String("testSetID", testSetID), zap.Strings("mocks", added))
@@ -282,14 +274,4 @@ func (w *workerMarks) lost(testSetID, why string) {
 	w.logger.Warn("mocks a worker-mock rule matched were not added to the test set's worker scope; a test that reaches a cold worker at replay may miss their calls",
 		zap.String("testSetID", testSetID), zap.Int("mocks", n), zap.String("why", why),
 		zap.String("next_step", "re-record the test set, or mark the mocks as worker mocks on the recorded set"))
-}
-
-// count is how many marks were written to the worker scope.
-func (w *workerMarks) count() int {
-	if w == nil {
-		return 0
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.written
 }

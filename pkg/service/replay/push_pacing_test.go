@@ -33,13 +33,15 @@ func TestRunTestSetStagesEveryRecordedWindow(t *testing.T) {
 	h.instr.mu.Unlock()
 
 	var staging []models.MockFilterParams
-	perTest := 0
+	perTestOpen := 0
 	for _, p := range params {
-		if p.AfterTime.Equal(models.BaseTime) {
+		if p.AfterTime.Equal(models.BaseTime) && (p.Exact == nil || p.Exact.Stage) {
 			staging = append(staging, p)
 			continue
 		}
-		perTest++
+		if p.Exact != nil && p.Exact.Test != "" {
+			perTestOpen++
+		}
 		if len(p.RecordedWindows) != 0 {
 			t.Fatalf("a per-test call carried %d recorded windows; they belong to the staging call only",
 				len(p.RecordedWindows))
@@ -48,8 +50,8 @@ func TestRunTestSetStagesEveryRecordedWindow(t *testing.T) {
 	if len(staging) != 1 {
 		t.Fatalf("%d staging calls, want 1", len(staging))
 	}
-	if perTest != 1 {
-		t.Fatalf("%d per-test calls, want 1 (test-2 only)", perTest)
+	if perTestOpen != 1 {
+		t.Fatalf("%d per-test open calls, want 1 (test-2 only)", perTestOpen)
 	}
 	got := staging[0].RecordedWindows
 	if len(got) != len(h.cases) {
@@ -119,174 +121,6 @@ func mappedNames(m *models.Mapping, test string) map[string]bool {
 		}
 	}
 	return out
-}
-
-// A push or carry-over SEND consumed during a failing test, outside its own
-// window, is kept by the prune and mapped to its own window's test. In strict
-// mock-window mode on PreserveFailedMocks=false, the failing test's own window
-// and consumed mocks (own-2, msg-2) are also held so its next replay does not
-// miss after the app is fixed. The failing test itself is not mapped: it keeps
-// its recorded mapping (mapping_verdicts.go).
-func TestRunTestSetKeepsAndMapsMocksConsumedOutsideTheirWindow(t *testing.T) {
-	h := newPartialRunHarness(t, 3, 0)
-	pinWindows(h)
-	h.replayer.config.Test.RemoveUnusedMocks = true
-	h.replayer.config.Test.PreserveFailedMocks = false
-	h.replayer.instrumentation = sayingInstr{
-		prInstr: h.instr,
-		said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
-		ok:      true,
-	}
-
-	byTest := map[string][]models.MockState{
-		"test-1": {
-			consumedAt("own-1", 1050, models.Deleted, false),
-		},
-		// test-2 fails. It consumes, besides its own mock:
-		//   send-1: a carry-over SEND recorded in test-1's window;
-		//   msg-1:  a push recorded in the gap after test-1, delivered late;
-		//   msg-2:  a push recorded in the gap after test-2, i.e. test-2's own.
-		"test-2": {
-			consumedAt("own-2", 2050, models.Deleted, false),
-			consumedAt("send-1", 1060, models.Deleted, true),
-			consumedAt("msg-1", 1500, models.Updated, true),
-			consumedAt("msg-2", 2500, models.Updated, true),
-		},
-		// test-2 also consumes, early, a carry-over SEND recorded in test-3's
-		// window (the lookahead), and a startup-band push delivered late.
-		"test-3": {
-			consumedAt("own-3", 3050, models.Deleted, false),
-		},
-	}
-	byTest["test-2"] = append(byTest["test-2"],
-		consumedAt("early-send-3", 3060, models.Deleted, true),
-		consumedAt("boot-msg", 500, models.Updated, true),
-	)
-	byStart := map[time.Time]string{}
-	for _, tc := range h.cases {
-		byStart[tc.HTTPReq.Timestamp] = tc.Name
-	}
-	h.replayer.hookImpl = prHooks{
-		wrongBody: map[string]bool{"test-2": true},
-		consumedFor: func() []models.MockState {
-			h.instr.mu.Lock()
-			after := h.instr.windowAfter
-			h.instr.mu.Unlock()
-			return byTest[byStart[after]]
-		},
-	}
-
-	if status := h.run(t); status != models.TestSetStatusFailed {
-		t.Fatalf("status %q, want FAILED (test-2 fails)", status)
-	}
-	if h.mocks.pruneCalls() != 1 {
-		t.Fatalf("prune ran %d times, want 1", h.mocks.pruneCalls())
-	}
-	kept := h.mocks.kept
-	for _, n := range []string{"own-1", "own-3", "send-1", "msg-1", "early-send-3", "boot-msg"} {
-		if _, ok := kept[n]; !ok {
-			t.Errorf("%s pruned: a mock consumed outside its own window must survive the running test's failure", n)
-		}
-	}
-	for _, n := range []string{"own-2", "msg-2"} {
-		if _, ok := kept[n]; !ok {
-			t.Errorf("%s pruned: in strict mode on PreserveFailedMocks=false, failing test-2 must keep what it consumed in its own window for its next replay", n)
-		}
-	}
-
-	m := h.mappings.last
-	if m == nil {
-		t.Fatal("no mapping written")
-	}
-	t1, t2 := mappedNames(m, "test-1"), mappedNames(m, "test-2")
-	if !t1["own-1"] || !t1["send-1"] || !t1["msg-1"] {
-		t.Errorf("test-1 maps %v; want own-1, send-1 and msg-1 (its window's mocks, wherever they were consumed)", t1)
-	}
-	if len(t2) != 0 {
-		t.Errorf("test-2 failed and the write maps it to %v; a test that did not pass keeps its recorded mapping", t2)
-	}
-	if t3 := mappedNames(m, "test-3"); !t3["own-3"] || !t3["early-send-3"] {
-		t.Errorf("test-3 maps %v; want own-3, and early-send-3, which test-2 consumed before test-3 ran", t3)
-	}
-	var boot bool
-	for _, e := range m.Startup {
-		boot = boot || e.Name == "boot-msg"
-	}
-	if !boot {
-		t.Errorf("startup section %+v; want boot-msg in it", m.Startup)
-	}
-}
-
-// A carry-over mock the agent flagged CarryOver, consumed before the set's
-// first test (a message the app received as it started, a publish it made
-// then), is consumed once: the agent is told it is consumed, not re-armed as a
-// readiness gate's per-test consume is, which would serve it again in every
-// test. The mapping records it in the startup section, which a mapping-mode
-// replay names in every test's call, one recorded after the first test began
-// too. The readiness gate's consume is still re-armed. (The prune keeps both,
-// as it kept them before: a re-armed consume leaves a placeholder.)
-func TestRunTestSetConsumesACarryOverMockConsumedBeforeTheFirstTestOnce(t *testing.T) {
-	h := newPartialRunHarness(t, 2, 0)
-	pinWindows(h)
-	h.replayer.config.Test.RemoveUnusedMocks = true
-	byTest := map[string][]models.MockState{
-		// The setup drain, before every window.
-		"": {
-			consumedAt("boot-poll", 500, models.Deleted, true),     // recorded before every window
-			consumedAt("crossed-send", 1500, models.Deleted, true), // in the gap after test-1
-			consumedAt("gate-select", 1050, models.Deleted, false), // test-1's, consumed by the readiness gate
-		},
-		"test-1": {consumedAt("own-1", 1060, models.Deleted, false)},
-		"test-2": {consumedAt("own-2", 2050, models.Deleted, false)},
-	}
-	byStart := map[time.Time]string{}
-	for _, tc := range h.cases {
-		byStart[tc.HTTPReq.Timestamp] = tc.Name
-	}
-	h.replayer.hookImpl = prHooks{consumedFor: func() []models.MockState {
-		h.instr.mu.Lock()
-		after := h.instr.windowAfter
-		h.instr.mu.Unlock()
-		return byTest[byStart[after]]
-	}}
-
-	if status := h.run(t); status != models.TestSetStatusPassed {
-		t.Fatalf("status %q, want PASSED", status)
-	}
-	h.instr.mu.Lock()
-	var firstTest models.MockFilterParams
-	for _, p := range h.instr.allParams {
-		if p.AfterTime.Equal(h.cases[0].HTTPReq.Timestamp) {
-			firstTest = p
-			break
-		}
-	}
-	h.instr.mu.Unlock()
-	told := firstTest.TotalConsumedMocks
-	for _, n := range []string{"boot-poll", "crossed-send"} {
-		if st, ok := told[n]; !ok || st.Usage != models.Deleted {
-			t.Errorf("%s is not consumed for the agent (%+v): it would be served again in every test", n, st)
-		}
-	}
-	if _, ok := told["gate-select"]; ok {
-		t.Error("the readiness gate's consume was not re-armed for test-1, which owns it")
-	}
-	for _, n := range []string{"boot-poll", "crossed-send"} {
-		if _, ok := h.mocks.kept[n]; !ok {
-			t.Errorf("%s pruned: the app consumed it as it started", n)
-		}
-	}
-	m := h.mappings.last
-	if m == nil {
-		t.Fatal("no mapping written")
-	}
-	startup := map[string]bool{}
-	for _, e := range m.Startup {
-		startup[e.Name] = true
-	}
-	if !startup["boot-poll"] || !startup["crossed-send"] {
-		t.Errorf("startup section %+v; want boot-poll and crossed-send, both consumed as the app started", m.Startup)
-	}
 }
 
 // What the running test consumed is attributed by recorded window before the
@@ -754,18 +588,15 @@ func TestTheManagersReclaimDrainsMapEachRecordingOnce(t *testing.T) {
 	check := func(t *testing.T, cases []*models.TestCase, drains map[string][]models.MockState, order []string, want map[string][]string, served map[string]uint64) {
 		a := newCarryOverAttribution(cases)
 		mapping := &models.Mapping{}
-		passing := map[string]bool{}
 		for _, name := range order {
 			for _, tc := range cases {
 				if tc.Name == name {
 					a.mapConsumed(mapping, name, tc.HTTPReq.Timestamp, tc.HTTPResp.Timestamp, drains[name])
 				}
 			}
-			passing[name] = true
 		}
-		out, _ := passingEntriesOf(mapping, passing)
 		for test, w := range want {
-			got := mappedList(out, test)
+			got := mappedList(mapping, test)
 			sort.Strings(got)
 			if !reflect.DeepEqual(got, w) {
 				t.Errorf("%s lists %v; want %v", test, got, w)

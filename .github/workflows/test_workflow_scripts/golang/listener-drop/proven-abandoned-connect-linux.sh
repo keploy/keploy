@@ -180,7 +180,7 @@ mkdir -p rec && cd rec || exit 1
 ../ld-app -dep "127.0.0.1:$DEP" >dep.log 2>&1 &
 DEP_PID=$!
 wait_listen "$DEP" "$DEP_PID" || { echo "::error::the dependency did not start"; exit 1; }
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" record -c "../ld-app" \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "../ld-app" \
     --generateGithubActions=false --disable-tele >record.log 2>&1 </dev/null &
 REC_PID=$!
 wait_listen "$APP" "$REC_PID" || { echo "::error::the app did not start under keploy record"; tail -30 record.log; exit 1; }
@@ -199,7 +199,7 @@ grep -lq 'abandoned, dep said dep-ok' keploy/test-set-0/tests/*.yaml 2>/dev/null
 echo "== 2. keploy mock record: TestPing, TestAbandon, TestAfter, each in its window =="
 # A directory of its own: keploy test (step 3) replays every set in rec's.
 mkdir -p ../scope && cd ../scope || exit 1
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" mock record \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" mock record \
     -c "../ld-app -harness" --name ld-scope --disable-tele >scope.log 2>&1 </dev/null
 RC=$?
 own
@@ -212,7 +212,7 @@ wait "$DEP_PID" 2>/dev/null
 DEP_PID=""
 
 echo "== 3. keploy test of step 1's recording, the dependency down =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "../ld-app" \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "../ld-app" \
     --delay 2 --generateGithubActions=false --disable-tele >test.log 2>&1 </dev/null
 RC=$?
 own

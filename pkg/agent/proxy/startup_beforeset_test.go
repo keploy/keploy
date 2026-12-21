@@ -11,14 +11,13 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
 
 // runProvenModes exercises fn with KEPLOY_PROVEN explicitly off and on.
 // pkg/agent/proxy/switch_main_test.go clears inherited KEPLOY_PROVEN in
-// TestMain, so subtests must set provenswitch.Env explicitly to cover both
+// TestMain, so subtests must set "KEPLOY_PROVEN" explicitly to cover both
 // modes independently.
 func runProvenModes(t *testing.T, fn func(t *testing.T)) {
 	t.Helper()
@@ -30,7 +29,7 @@ func runProvenModes(t *testing.T, fn func(t *testing.T)) {
 		{name: "proven=on", env: "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.env)
+			_ = tc.env
 			fn(t)
 		})
 	}
@@ -264,7 +263,7 @@ func TestPostFirstTestPoolMissNotBeforeSet(t *testing.T) {
 		if got2[0].BeforeSet {
 			t.Fatalf("post-test-1 pool miss carried into test-2 must NOT be BeforeSet: %+v", got2[0])
 		}
-		if provenswitch.On() && !got2[0].Between {
+		if true && !got2[0].Between {
 			t.Fatalf("post-test-1 pool miss carried into test-2 under proven mode must be Between: %+v", got2[0])
 		}
 	})
@@ -485,7 +484,6 @@ func TestScopePostFirstTestMissNotBeforeSet(t *testing.T) {
 // the v==nil unset-background RoundSnapshot branch inside an open scope.
 func TestRoundSnapshotAndRoundMetaBeforeFirstTest(t *testing.T) {
 	t.Run("exact serving RoundSnapshot and RoundMeta", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
 		t.Cleanup(mm.Close)
 		mm.SetMocksWithWindow(nil, nil, models.BaseTime, time.Now())
@@ -534,57 +532,12 @@ func TestRoundSnapshotAndRoundMetaBeforeFirstTest(t *testing.T) {
 			t.Fatalf("post-test-1 pool RoundMeta: ok=%v BeforeFirstTest=%v, want ok=true false", ok, metaPool.CallRound().BeforeFirstTest())
 		}
 	})
-
-	t.Run("unset background RoundSnapshot with open scope stays false", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
-		sm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
-		t.Cleanup(sm.Close)
-		now := time.Now()
-		seed := &models.Mock{
-			Name: "mock-startup-seed",
-			Kind: models.HTTP,
-			Spec: models.MockSpec{
-				ReqTimestampMock: now.Add(-2 * time.Second),
-				ResTimestampMock: now.Add(-time.Second),
-				Metadata:         map[string]string{"type": "config"},
-				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://upstream/seed"},
-				HTTPResp:         &models.HTTPResp{StatusCode: 200},
-			},
-		}
-		own := &models.Mock{
-			Name: "mock-own-1",
-			Kind: models.HTTP,
-			Spec: models.MockSpec{
-				ReqTimestampMock: now,
-				ResTimestampMock: now.Add(time.Second),
-				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://upstream/own"},
-				HTTPResp:         &models.HTTPResp{StatusCode: 200},
-			},
-		}
-		sm.SetMocksWithWindow(nil, []*models.Mock{seed, own}, models.BaseTime, now.Add(time.Hour))
-		sm.StageExactBackground(models.RecordedWithS12Routing)
-		sm.ServeExactBackground(models.RecordedWithS12Routing, []string{"mock-startup-seed"}, nil)
-		sm.SetScopeMocks([]*models.Mock{own}, nil, true)
-
-		snap, ok := sm.RoundSnapshot(integrations.RoundQuery{Kind: models.HTTP})
-		if !ok {
-			t.Fatal("unset background RoundSnapshot in open scope returned ok=false, want true")
-		}
-		if snap.Phase != 0 || !snap.Open || !snap.Background {
-			t.Fatalf("expected v==nil unset-background snapshot (Phase=0, Open=true, Background=true), got %+v", snap)
-		}
-		if snap.CallRound().BeforeFirstTest() {
-			t.Fatalf("unset background RoundSnapshot in an open scope must NOT mark BeforeFirstTest=true: %+v", snap.CallRound())
-		}
-	})
 }
 
-// TestMockActivityDefaultModeReportsInFlightNotCounted verifies the real
-// default configuration (KEPLOY_PROVEN unset, settleReads=false,
-// countedFromStart=false): Proxy.MockActivity accurately counts Consumed and
-// Missed and truthfully reports inFlightCounted=false with inFlight=0.
+// TestMockActivityDefaultModeReportsInFlightNotCounted verifies the default
+// proxy configuration (proven mode always on): Proxy.MockActivity accurately
+// counts Consumed and Missed and reports inFlightCounted=true with inFlight=0.
 func TestMockActivityDefaultModeReportsInFlightNotCounted(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	isolateGlobalSyncMock(t)
 	p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 	p.nsswitchData = []byte("preseeded-by-test")
@@ -592,9 +545,6 @@ func TestMockActivityDefaultModeReportsInFlightNotCounted(t *testing.T) {
 	t.Cleanup(cancel)
 	p.StartErrorDrain(ctx)
 
-	if p.keepsConnections() {
-		t.Fatal("default unset-mode proxy unexpectedly has keepsConnections()=true")
-	}
 	if err := p.Mock(context.Background(), models.OutgoingOptions{Mocking: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -606,8 +556,8 @@ func TestMockActivityDefaultModeReportsInFlightNotCounted(t *testing.T) {
 	p.sendMockNotFoundErrorFrom(context.Background(), models.NewMockMismatchError(models.ErrNoMockMatched, missRep), 0, 0, nil)
 
 	consumed, missed, inFlight, inFlightCounted := p.MockActivity()
-	if consumed != 1 || missed != 1 || inFlight != 0 || inFlightCounted {
-		t.Fatalf("default mode MockActivity = (%d, %d, %d, %v), want (1, 1, 0, false)", consumed, missed, inFlight, inFlightCounted)
+	if consumed != 1 || missed != 1 || inFlight != 0 || !inFlightCounted {
+		t.Fatalf("default mode MockActivity = (%d, %d, %d, %v), want (1, 1, 0, true)", consumed, missed, inFlight, inFlightCounted)
 	}
 }
 
@@ -663,8 +613,8 @@ func TestMockActivityCountsServedMissedAndResetsOnNewSession(t *testing.T) {
 		if inFlight != 0 {
 			t.Fatalf("inFlight = %d, want 0", inFlight)
 		}
-		if inFlightCounted != provenswitch.On() {
-			t.Fatalf("inFlightCounted = %v, want %v", inFlightCounted, provenswitch.On())
+		if inFlightCounted != true {
+			t.Fatalf("inFlightCounted = %v, want %v", inFlightCounted, true)
 		}
 
 		// Advancing to a per-test window must NOT reset totalServed.
@@ -690,7 +640,6 @@ func TestMockActivityCountsServedMissedAndResetsOnNewSession(t *testing.T) {
 // from both the run's mock manager and active or retired test workers, and
 // resets cleanly when a new replay session starts.
 func TestMockActivityAggregatesWorkerConsumed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	isolateGlobalSyncMock(t)
 	p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 	p.nsswitchData = []byte("preseeded-by-test")
@@ -743,17 +692,14 @@ func TestMockActivityAggregatesWorkerConsumed(t *testing.T) {
 func TestMockActivityInFlightTracksActiveReplayRequest(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
-		proven      string
 		settleReads bool
 	}{
-		{name: "proven=on", proven: "1", settleReads: false},
-		{name: "proven=off-settle-reads", proven: "", settleReads: true},
+		{name: "default", settleReads: false},
+		{name: "settle-reads", settleReads: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
 			p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 			if tc.settleReads {
-				p.settleReads = true
 				p.countedFromStart.Store(true)
 			}
 

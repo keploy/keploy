@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // realInstr is the harness's agent with mock.real: the REAL rows every test
@@ -44,7 +43,6 @@ func TestRunTestSet_RealDestinationsTheRecordingsListMustBeReached(t *testing.T)
 		{"never used", models.RealTest{}, nil, models.TestSetStatusFailed, "mock.real destination db:5432, which its test cases' recordings list, was never reached"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			h := newPartialRunHarness(t, 2, 0)
 			h.replayer.config.Mock.Real = []string{"db:5432"}
 			h.cases[0].Real = []string{"db:5432"}
@@ -83,7 +81,6 @@ func TestRunTestSet_RealDestinationsTheRecordingsListMustBeReached(t *testing.T)
 // capture verdict: the set fails, the report's capture verification says
 // incomplete with what to change, and the prune and JUnit follow it.
 func TestRunTestSet_AConnectionKeployCouldNotCaptureOutsideEveryTestFailsTheSetsCapture(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newPartialRunHarness(t, 1, 0)
 	h.replayer.config.Mock.Real = []string{"db:5432"}
 	h.replayer.instrumentation = &realInstr{prInstr: h.instr, run: models.RealRun{

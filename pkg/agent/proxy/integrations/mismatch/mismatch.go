@@ -33,7 +33,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // Canonical protocol names. Parsers must use these so report consumers can
@@ -371,7 +370,7 @@ func (b *Builder) WithClosest(mockName string, diffs []models.MockFieldDiff) *Bu
 	b.diffs = diffs
 	if len(diffs) > maxFieldDiffs {
 		// A copy, so the report does not keep every diff alive.
-		diffs = slices.Clone(causesFirst(b.report.Protocol, diffs)[:maxFieldDiffs])
+		diffs = slices.Clone(diffs[:maxFieldDiffs])
 	}
 	b.report.FieldDiffs = diffs
 	return b
@@ -582,8 +581,8 @@ func RecordCommand() string {
 // it offers noise only when the report carries every cause: a remedy it
 // could not name whole would leave the call a miss.
 func defaultNextSteps(r *models.MockMismatchReport, all []models.MockFieldDiff, n noiseFacts) string {
-	diffs := causes(r.Protocol, all)
-	named := causes(r.Protocol, r.FieldDiffs)
+	diffs := all
+	named := r.FieldDiffs
 	more := len(diffs) - len(named)
 	onlyValueDrift := len(diffs) > 0
 	for _, d := range diffs {
@@ -659,7 +658,7 @@ func defaultNextSteps(r *models.MockMismatchReport, all []models.MockFieldDiff, 
 		return fmt.Sprintf("Only values drifted (%s). If the change is expected, %s.", drifted, rerecordRemedy(r))
 	case noiseOK:
 		// Not only value drift, and still in the noise's reach: an HTTP call
-		// that does not carry recorded headers, or (under the proven switch)
+		// that does not carry recorded headers, or ()
 		// carries headers its recording does not, beside any value drift the
 		// noise reaches (matchingNoise reaches no other missing field). The
 		// HTTP matcher compares those headers unless keploy.yml declares them
@@ -708,49 +707,6 @@ func defaultNextSteps(r *models.MockMismatchReport, all []models.MockFieldDiff, 
 	}
 }
 
-// causes are the field diffs, of a protocol's miss, that can be why its call
-// missed. Without the proven switch the HTTP matcher lets a call carry
-// headers its recording does not (HeadersContainKeys), so such a header is
-// reported and is no cause; under the switch every header is compared except
-// host, content-length and keploy* headers and those keploy's own or
-// keploy.yml's header noise names (the strict comparison's headerDiffs), so
-// one only the call carries is a cause.
-func causes(protocol string, diffs []models.MockFieldDiff) []models.MockFieldDiff {
-	if !carriedHeadersPass(protocol) {
-		return diffs
-	}
-	return slices.DeleteFunc(slices.Clone(diffs), carriedHeader)
-}
-
-// causesFirst is diffs with its causes ahead of the rest, each in its order,
-// so a report cut to maxFieldDiffs names why its call missed.
-func causesFirst(protocol string, diffs []models.MockFieldDiff) []models.MockFieldDiff {
-	if !carriedHeadersPass(protocol) {
-		return diffs
-	}
-	out := make([]models.MockFieldDiff, 0, len(diffs))
-	var carried []models.MockFieldDiff
-	for _, d := range diffs {
-		if carriedHeader(d) {
-			carried = append(carried, d)
-		} else {
-			out = append(out, d)
-		}
-	}
-	return append(out, carried...)
-}
-
-// carriedHeadersPass reports whether a protocol's matcher lets a call carry
-// headers its recording does not: HTTP's, without the proven switch.
-func carriedHeadersPass(protocol string) bool {
-	return protocol == ProtocolHTTP && !provenswitch.On()
-}
-
-// carriedHeader reports whether d is a header only the live call carries.
-func carriedHeader(d models.MockFieldDiff) bool {
-	return d.Kind == models.DiffKindMissingInMock && strings.HasPrefix(d.Path, "header.")
-}
-
 // matchingNoise is the keploy.yml noise that makes a call that differs in
 // diffs match, as the remedy the hint names (its verb included) by the
 // bucket the matcher reads for each field, and whether there is any.
@@ -760,22 +716,24 @@ func carriedHeader(d models.MockFieldDiff) bool {
 //     whose matcher reads none for it is offered no noise.
 //   - On HTTP, a header whose value drifted, that was recorded and the call
 //     does not carry, or that the call carries and its recording does not
-//     (a cause only under the proven switch: causes), is named under header
-//     by its lowercased name, once. Nothing else is offered there. A
-//     method, host or container drift has no noise remedy. A path or query
-//     drift has none named here: the url bucket the matcher reads holds
-//     regexes of the part of a path or query value that changes, which a
-//     field diff does not say, so it is offered only recording again. No
-//     noise is offered for an Authorization of any scheme, or a part of a
-//     SigV4 one ("header.authorization.region"): authorizationHeader. Nor
-//     for a dotted header name with a part that may be a value
-//     (models.FieldShape writes it otherwise): the miss's sanitizer would
-//     not shape it in the noise's example, and a name that holds a value
-//     differs call by call.
-//   - Outside HTTP, nothing but a request-body field is in a bucket's
-//     reach: no other protocol's matcher reads keploy.yml's noise for any
-//     other field but gRPC's and HTTP/2's for their headers, and neither
-//     reports a header's diff.
+//
+// (a cause : causes), is named under header
+//
+//	  by its lowercased name, once. Nothing else is offered there. A
+//	  method, host or container drift has no noise remedy. A path or query
+//	  drift has none named here: the url bucket the matcher reads holds
+//	  regexes of the part of a path or query value that changes, which a
+//	  field diff does not say, so it is offered only recording again. No
+//	  noise is offered for an Authorization of any scheme, or a part of a
+//	  SigV4 one ("header.authorization.region"): authorizationHeader. Nor
+//	  for a dotted header name with a part that may be a value
+//	  (models.FieldShape writes it otherwise): the miss's sanitizer would
+//	  not shape it in the noise's example, and a name that holds a value
+//	  differs call by call.
+//	- Outside HTTP, nothing but a request-body field is in a bucket's
+//	  reach: no other protocol's matcher reads keploy.yml's noise for any
+//	  other field but gRPC's and HTTP/2's for their headers, and neither
+//	  reports a header's diff.
 //
 // A field the parser named WithoutNoise is in no bucket's reach. A field it
 // named WithGuarded or WithPatternMisses is already declared with patterns,
@@ -999,7 +957,7 @@ var numericNoiseKey = regexp.MustCompile(`^[0-9][0-9.]*$`)
 // authorizationHeader reports whether a header's report name (its path less
 // "header.") is the Authorization header, or a part of a SigV4 one
 // ("authorization.region"), in any case. The hint offers no keploy.yml noise
-// for it, of any scheme. Under the proven switch the parts of a recorded
+// for it, of any scheme. the parts of a recorded
 // SigV4 Authorization are compared so that it may differ only in its access
 // key id, date and signature. keploy.yml's header noise, global or a test
 // set's (test.globalNoise.test-sets), applies to every recording it reaches,
