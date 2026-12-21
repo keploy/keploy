@@ -92,9 +92,6 @@ func buildWindowedHTTPManagers(t *testing.T, pool []*models.Mock, winStart, winE
 func TestHTTPWindowBackstop_SplitCursor_DynamicID_PassThrough_Strict_And_Miss(t *testing.T) {
 	// switchtest.Main strips inherited KEPLOY_PROVEN before tests run, so every
 	// HTTP window backstop test explicitly exercises both modes via t.Setenv.
-	if got := true; got != ("1" == "1") {
-		t.Fatalf("true=%v, want %v", got, "1" == "1")
-	}
 
 	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	winStart := base
@@ -211,9 +208,6 @@ func TestHTTPWindowBackstop_SplitCursor_DynamicID_PassThrough_Strict_And_Miss(t 
 // the exact canonical earliest mock ght-00000 (matching Unlimited) and admits
 // ONLY 1 served mock (never bulk-inserting 5,000).
 func TestHTTPWindowBackstop_GiantCohort_CanonicalOrder_And_1MiBDifferential(t *testing.T) {
-	if got := true; got != ("1" == "1") {
-		t.Fatalf("true=%v, want %v", got, "1" == "1")
-	}
 
 	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	const n = 5000
@@ -295,9 +289,6 @@ func TestHTTPWindowBackstop_GiantCohort_CanonicalOrder_And_1MiBDifferential(t *t
 //     (never shadowed by Chunk #1 fuzzy/schema g=0);
 //   - Startup order: m.startup HTTP mock strictly precedes off-heap giant mocks.
 func TestHTTPWindowBackstop_GiantCohort_FailureModesA_B_And_StartupOrder(t *testing.T) {
-	if got := true; got != ("1" == "1") {
-		t.Fatalf("true=%v, want %v", got, "1" == "1")
-	}
 
 	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	getHdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}

@@ -342,12 +342,8 @@ func TestOpeningAbsentHeaders_TolerateAbsentHeaderKeys_ThreadingAndAck(t *testin
 	// Provider returning TolerateAbsentHeaderKeys:true -> forwarded ONLY when KEPLOY_PROVEN="".
 	rProv := &Replayer{logger: zap.NewNop(), config: config.New(), hookImpl: stubTolerateOpeningHook{tolerate: true}}
 	open := rProv.openingOf(nil, "ts-0", tc)
-	if "1" == "" {
-		if !open.tolerateAbsentHeaderKeys {
-			t.Fatal("non-proven openingOf did not forward TolerateAbsentHeaderKeys from provider")
-		}
-	} else if open.tolerateAbsentHeaderKeys {
-		t.Fatal("KEPLOY_PROVEN=1 openingOf MUST NEVER forward TolerateAbsentHeaderKeys")
+	if open.tolerateAbsentHeaderKeys {
+		t.Fatal("openingOf MUST NEVER forward TolerateAbsentHeaderKeys")
 	}
 
 	// SendFilterWithAck reads X-Keploy-Tolerate-Absent-Header-Keys: v1.

@@ -116,16 +116,12 @@ func TestAServerFirstProtocolIsRelayedFromItsGreeting(t *testing.T) {
 		t.Fatalf("said %d times that keploy cannot record the destination, want once", len(said))
 	}
 	next := fmt.Sprint(said[0].ContextMap()["next_step"])
-	if want := map[string]string{"": "bypassRules", "1": "mock.real"}["1"]; !strings.Contains(next, want) {
-		t.Fatalf("next_step %q; want it to name %s, what reaches it by design with the switch %q", next, want, "1")
+	if !strings.Contains(next, "mock.real") {
+		t.Fatalf("next_step %q; want it to name mock.real", next)
 	}
 	counted := serverFirstLoss(p)
-	if "1" == "" {
-		if counted.Count != 0 {
-			t.Fatalf("without the switch a loss was counted: %+v", counted)
-		}
-	} else if counted.Count != 2 || counted.What != "to "+addr {
-		t.Fatalf("under the switch the loss is %+v; want the application's 2 sends counted, to %s, and not the greetings", counted, addr)
+	if counted.Count != 2 || counted.What != "to "+addr {
+		t.Fatalf("the loss is %+v; want the application's 2 sends counted, to %s, and not the greetings", counted, addr)
 	}
 
 	// A new recording session says it again.
@@ -623,7 +619,7 @@ func TestAMarkedDestinationThatIsAnotherServiceNowIsDispatchedAsOnMain(t *testin
 	if n := logs.FilterMessage("keploy cannot record " + addr + notRecorded).Len(); n != 1 {
 		t.Fatalf("said %d times it cannot record %s; the client-first service must not be said so", n, addr)
 	}
-	if c := serverFirstLoss(p); "1" != "" && c.Count != 2 {
+	if c := serverFirstLoss(p); c.Count != 2 {
 		t.Fatalf("server-first loss %+v; want the 2 SMTP sends only", c)
 	}
 }

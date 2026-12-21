@@ -634,7 +634,7 @@ func TestPlaceRankNamesAClientTestsWholeRequestBeforeALongerValue(t *testing.T) 
 		// client test's claim (2*cw-1 of the doubled ranks), its whole
 		// request and its word (2*cw+1), never hiding them.
 		r := placeRank(c.e, call, true)
-		if binds := c.e.Own || c.e.Run && "1" == "1"; binds && r >= cw || !binds && 2*r <= 2*cw+1 {
+		if binds := c.e.Own || c.e.Run; binds && r >= cw || !binds && 2*r <= 2*cw+1 {
 			t.Errorf("switch %q: %s call that sent the value whole (a plan binds it: %v) ranks %d; the client test's whole request ranks %d", "1", c.name, binds, r, cw)
 		}
 		// A call that sent it inside a longer value ranks after every call
