@@ -323,12 +323,13 @@ func (pm *IngressProxyManager) handleHttp1Connection(ctx context.Context, client
 	finalAppAddr := pm.getActualDestination(ctx, clientConn, newAppAddr, logger)
 
 	// Dial Upstream
-	upConn, err := pm.dialApp(ctx, finalAppAddr, clientConn)
+	upConn, shown, err := pm.dialApp(ctx, finalAppAddr, clientConn)
 	if err != nil {
 		pm.logAppDialFailure(logger, "Failed to connect to upstream application. Verify the application is listening on the resolved address.",
 			err, zap.String("final_app_addr", finalAppAddr))
 		return
 	}
+	ctx = withShownCaller(ctx, shown)
 	defer func() {
 		_ = upConn.Close()
 	}()
@@ -1339,6 +1340,11 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 	var upConnHolder atomic.Pointer[connHolder]
 	upConnHolder.Store(&connHolder{c: upConn})
 
+	// capCtx is ctx as a capture of a call on the current upstream
+	// connection takes it: with the caller that connection's dial showed the
+	// app (withShownCaller), which redial sets for its new connection.
+	capCtx := ctx
+
 	// On agent shutdown, close BOTH conns: closing the downstream
 	// unblocks http.ReadRequest in the loop's read phase; closing the
 	// upstream unblocks http.ReadResponse / req.Write if the loop is
@@ -1483,10 +1489,13 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 		// budget here timed out redials to a listener that existed on a
 		// loaded host (a SYN its full accept queue dropped is retried at
 		// 1 s and then 3 s) as "i/o timeout", an ERROR even while stopping.
-		newConn, err := pm.dialApp(ctx, upstreamAddr, clientConn)
+		newConn, shown, err := pm.dialApp(ctx, upstreamAddr, clientConn)
 		if err != nil {
 			return err
 		}
+		// The calls on the new connection keep the caller its dial showed
+		// the app, which a redial that waited for the app may not have.
+		capCtx = withShownCaller(ctx, shown)
 		upConn = newConn
 		upSide.release()
 		upSide = newDrainConn(upConn)
@@ -2180,6 +2189,7 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 			capturedRespTS := respTimestamp
 			actualPort := appPort
 			capturedWin := win
+			capturedCtx := capCtx
 			win = nil
 
 			// Being built until it is in the recorder's queue (or given
@@ -2228,7 +2238,7 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 				}
 				defer parsedReq.Body.Close()
 				defer parsedResp.Body.Close()
-				hooksUtils.CaptureHook(proxyWindowClock(syncMock.WithWindow(syncMock.WithIngressConn(ctx, connName), capturedWin)), logger, t, parsedReq, parsedResp, capturedReqTS, capturedRespTS, pm.loadIncomingOpts(), pm.synchronous, pm.mapping, actualPort)
+				hooksUtils.CaptureHook(proxyWindowClock(syncMock.WithWindow(syncMock.WithIngressConn(capturedCtx, connName), capturedWin)), logger, t, parsedReq, parsedResp, capturedReqTS, capturedRespTS, pm.loadIncomingOpts(), pm.synchronous, pm.mapping, actualPort)
 			}()
 		}
 		// Not captured: nothing will decide it. One whose window is still

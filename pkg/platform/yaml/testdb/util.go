@@ -41,6 +41,8 @@ func buildHTTPSchema(tc models.TestCase, logger *zap.Logger) models.HTTPSchema {
 		Response: tc.HTTPResp,
 		Created:  tc.Created,
 		AppPort:  tc.AppPort,
+		// The recorded call's client (recorded only: replay does not read it yet).
+		ClientAddr: tc.ClientAddr,
 		Assertions: func() map[models.AssertionType]interface{} {
 			a := map[models.AssertionType]interface{}{}
 			for k, v := range tc.Assertions {
@@ -245,6 +247,8 @@ func buildGrpcSpec(tc models.TestCase) models.GrpcSpec {
 		GrpcResp: tc.GrpcResp,
 		Created:  tc.Created,
 		AppPort:  tc.AppPort,
+		// The recorded call's client (recorded only: replay does not read it yet).
+		ClientAddr: tc.ClientAddr,
 		Assertions: func() map[models.AssertionType]interface{} {
 			a := map[models.AssertionType]interface{}{}
 			for k, v := range tc.Assertions {
@@ -582,6 +586,7 @@ func Decode(yamlTestcase *yaml.NetworkTrafficDoc, logger *zap.Logger) (*models.T
 		tc.HTTPResp = httpSpec.Response
 		readSpecMetadata(tc, httpSpec.Metadata)
 		tc.AppPort = httpSpec.AppPort
+		tc.ClientAddr = httpSpec.ClientAddr
 
 		// single map-based loop for all assertions
 		for key, raw := range httpSpec.Assertions {
@@ -619,6 +624,7 @@ func Decode(yamlTestcase *yaml.NetworkTrafficDoc, logger *zap.Logger) (*models.T
 		tc.GrpcReq = grpcSpec.GrpcReq
 		tc.GrpcResp = grpcSpec.GrpcResp
 		tc.AppPort = grpcSpec.AppPort
+		tc.ClientAddr = grpcSpec.ClientAddr
 		readSpecMetadata(tc, grpcSpec.Metadata)
 
 		for key, raw := range grpcSpec.Assertions {
@@ -688,6 +694,7 @@ func DecodeJSON(doc *yaml.NetworkTrafficDocJSON, logger *zap.Logger) (*models.Te
 		tc.HTTPResp = httpSpec.Response
 		readSpecMetadata(tc, httpSpec.Metadata)
 		tc.AppPort = httpSpec.AppPort
+		tc.ClientAddr = httpSpec.ClientAddr
 		expandAssertionsJSON(tc, httpSpec.Assertions)
 
 	case models.GRPC_EXPORT:
@@ -700,6 +707,7 @@ func DecodeJSON(doc *yaml.NetworkTrafficDocJSON, logger *zap.Logger) (*models.Te
 		tc.GrpcReq = grpcSpec.GrpcReq
 		tc.GrpcResp = grpcSpec.GrpcResp
 		tc.AppPort = grpcSpec.AppPort
+		tc.ClientAddr = grpcSpec.ClientAddr
 		readSpecMetadata(tc, grpcSpec.Metadata)
 		expandAssertionsJSON(tc, grpcSpec.Assertions)
 

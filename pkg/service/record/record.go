@@ -3149,6 +3149,11 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 		// case has none, and what names it is left out.
 		defer names.end()
 		for testCase := range frames.Incoming {
+			// Before anything reads the test case (the hooks, the store):
+			// with omitClientAddr, the caller's address is kept nowhere.
+			if r.config.Record.OmitClientAddr {
+				testCase.ClientAddr = ""
+			}
 			r.frameProgress.Add(1)
 			// The set the test goes to, by its request's time (setRoll).
 			set := roll.test(persistCtx, testCase)

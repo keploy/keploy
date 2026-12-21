@@ -174,6 +174,11 @@ type Record struct {
 	// IgnoreStaticAssets skips recording successful GET/HEAD responses for web
 	// static assets (CSS, JavaScript, fonts, images, audio, video) as test cases.
 	IgnoreStaticAssets bool `json:"ignoreStaticAssets" yaml:"ignoreStaticAssets" mapstructure:"ignoreStaticAssets"`
+	// OmitClientAddr leaves each recorded test case's client_addr (the
+	// caller's ip:port, the end user's) out of the test files. The app is
+	// still shown its real caller while it is recorded; only the copy in the
+	// test case is not kept. Defaults to false: client_addr is recorded.
+	OmitClientAddr bool `json:"omitClientAddr" yaml:"omitClientAddr" mapstructure:"omitClientAddr"`
 	// TestCaseNaming controls how default test case filenames are generated.
 	// "descriptive" (default) derives a slug from the HTTP method+path or gRPC service/method.
 	// "sequential" preserves the legacy `test-N.yaml` numbering.
