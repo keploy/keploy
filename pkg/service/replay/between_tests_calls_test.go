@@ -68,7 +68,6 @@ func outsideLines(logs *observer.ObservedLogs) []observer.LoggedEntry {
 }
 
 func TestRunTestSet_ACallBetweenTwoTestsFailsTheSetAndNoTest(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 3, 0)
 	logs := observeSetLogs(h)
 	h.instr.mockErrorsFor = misses(nil, betweenWrite)
@@ -125,7 +124,6 @@ func TestRunTestSet_ACallBetweenTwoTestsFailsTheSetAndNoTest(t *testing.T) {
 // and the fields it differs in (their shapes, never a value), and says to
 // record again only if the application changed it on purpose.
 func TestRunTestSet_ACallBetweenTestsNamesItsClosestRecordingsFields(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	logs := observeSetLogs(h)
 	h.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) {
@@ -157,7 +155,6 @@ func TestRunTestSet_ACallBetweenTestsNamesItsClosestRecordingsFields(t *testing.
 
 // Several calls between tests fail the set once, each named.
 func TestRunTestSet_SeveralCallsBetweenTestsFailTheSetOnceEachNamed(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 3, 0)
 	logs := observeSetLogs(h)
 	h.instr.mockErrorsFor = misses(nil, betweenWrite, func() ([]models.UnmatchedCall, error) {
@@ -191,7 +188,6 @@ func TestRunTestSet_SeveralCallsBetweenTestsFailTheSetOnceEachNamed(t *testing.T
 // background recordings fails nothing (unchanged): the application's
 // background work made it.
 func TestRunTestSet_ABackgroundCallBetweenTestsLeavesTheSetGreen(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	logs := observeSetLogs(h)
 	h.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) {
@@ -209,27 +205,30 @@ func TestRunTestSet_ABackgroundCallBetweenTestsLeavesTheSetGreen(t *testing.T) {
 }
 
 // A miss the next test's read carries that is not marked Between (made in a
-// test, or with no mark) is that test's, as before: it fails the test.
+// test, or with no mark) is that test's: it is reported in that test's
+// FailureInfo.UnmatchedCalls (not UnclaimedCalls) and never fails the test in T1.
 func TestRunTestSet_AnUnmarkedMissInTheNextTestsReadIsThatTests(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) {
 		return []models.UnmatchedCall{{Protocol: "Mongo", ActualSummary: "delete on sessions", Kind: models.MissInTest}}, nil
 	})
-	if status := h.run(t); status != models.TestSetStatusFailed {
-		t.Fatalf("status %s, want FAILED", status)
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status %s, want PASSED (T1 outgoing misses are reported, not failed)", status)
 	}
 	rep := h.report.report
 	if len(rep.UnclaimedCalls) != 0 {
 		t.Fatalf("unclaimed calls %+v; the test's own miss is no set's", rep.UnclaimedCalls)
 	}
 	for _, r := range rep.Tests {
-		want := models.TestStatusPassed
-		if r.TestCaseID == "test-2" {
-			want = models.TestStatusFailed
+		if r.Status != models.TestStatusPassed {
+			t.Fatalf("test %s is %s, want PASSED", r.TestCaseID, r.Status)
 		}
-		if r.Status != want {
-			t.Fatalf("test %s is %s, want %s", r.TestCaseID, r.Status, want)
+		wantMisses := 0
+		if r.TestCaseID == "test-2" {
+			wantMisses = 1
+		}
+		if len(r.FailureInfo.UnmatchedCalls) != wantMisses {
+			t.Fatalf("test %s has %d unmatched calls (%+v), want %d", r.TestCaseID, len(r.FailureInfo.UnmatchedCalls), r.FailureInfo.UnmatchedCalls, wantMisses)
 		}
 	}
 }
@@ -333,7 +332,6 @@ func TestBetweenFactsSayTheClosestRecording(t *testing.T) {
 // in, whose end was read without it, nor the test whose read took it. With
 // no mark naming its test, it is named under the test read before it.
 func TestRunTestSet_ALateInTestMissFailsTheSetNamedUnderItsTest(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 3, 0)
 	logs := observeSetLogs(h)
 	h.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) {
@@ -399,7 +397,6 @@ func TestRunTestSet_ALateInTestMissFailsTheSetNamedUnderItsTest(t *testing.T) {
 // held, and one made before the set's first test as made then: neither is
 // said as a call outside every test.
 func TestRunTestSet_ABackgroundOrHeldLateCallIsNoOutsideLine(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) {
 		return []models.UnmatchedCall{{Protocol: "Mongo", ActualSummary: "ping", Kind: models.MissInTest, Late: true, MadeIn: "test-1", Background: true}}, nil
@@ -469,14 +466,12 @@ func TestRunTestSet_ASetFailedOnlyOutsideEveryTestSaysSo(t *testing.T) {
 	}{
 		{name: "a call between two tests", reads: []func() ([]models.UnmatchedCall, error){nil, betweenWrite}, want: true},
 		{name: "a late in-test call", reads: []func() ([]models.UnmatchedCall, error){nil, read(late)}, want: true},
-		{name: "a call between two tests and a test's own miss", reads: []func() ([]models.UnmatchedCall, error){nil, betweenWrite, read(own)}, failed: "test-3", want: true},
+		{name: "a call between two tests and a test's own miss", reads: []func() ([]models.UnmatchedCall, error){nil, betweenWrite, read(own)}, want: true},
 		{name: "a call between two tests and one before the first", reads: []func() ([]models.UnmatchedCall, error){read(before), betweenWrite}},
 		{name: "a call between two tests and a held one", reads: []func() ([]models.UnmatchedCall, error){nil, betweenWrite, read(held)}},
 		{name: "a call between two tests and one after the last", reads: []func() ([]models.UnmatchedCall, error){nil, betweenWrite, nil, afterLast}},
-		{name: "a test's own miss alone", reads: []func() ([]models.UnmatchedCall, error){nil, read(own)}, failed: "test-2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			provenOn(t, true)
 			h := newPartialRunHarness(t, 3, 0)
 			h.instr.mockErrorsFor = misses(tc.reads...)
 			told := &setEndRecorder{TestHooks: h.replayer.GetTestHooks()}
@@ -542,7 +537,6 @@ func TestUnderTheSwitchASetWhoseWorkerScopeIsNotMadeIsNotOutsideOnly(t *testing.
 		{"the boot call never made", map[string][]models.MockState{"test-1": {mongoAt("mock-a", 1010)}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, true)
 			fastWorkerWait(t)
 			h := newPartialRunHarness(t, 2, 0)
 			pinWindows(h)

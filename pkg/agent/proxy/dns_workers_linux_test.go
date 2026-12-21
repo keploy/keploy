@@ -22,7 +22,6 @@ import (
 // the same answer: a recorded negative one is served while workers run, and
 // nothing is counted for it.
 func TestADNSMissWhileTestWorkersAreServedIsACallKeployCannotAttribute(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50093"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -98,7 +97,6 @@ func TestADNSMissWhileTestWorkersAreServedIsACallKeployCannotAttribute(t *testin
 // test, and never filed in the run's misses window, which no worker's test
 // reads.
 func TestADNSMissAfterEveryServedWorkerStoppedIsStillUnattributed(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50197"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

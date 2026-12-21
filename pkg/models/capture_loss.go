@@ -123,15 +123,14 @@ const (
 	// answered live, neither recorded nor mocked. Only under the proven
 	// switch.
 	CaptureLossUDPReply CaptureLossKind = "udp_reply"
-	// CaptureLossServerFirst (P250): a connection in record whose
-	// destination spoke first with a greeting keploy has no parser for (a
-	// server-first protocol: SMTP, FTP, POP3, IMAP, NATS) was relayed both
-	// ways, every byte, neither recorded nor mocked: each test the
-	// application sent data on it in made a call keploy cannot capture, and
-	// is NOT JUDGED (NotJudged), never failed. Counted once for each piece
-	// of the application's data sent on it, the test's it was sent in
-	// (PerTest); what the destination sends on its own charges nothing.
-	// Only under the proven switch.
+	// CaptureLossServerFirst (P250): a connection in record whose destination
+	// spoke first with a greeting keploy has no parser for (a server-first
+	// protocol: SMTP, FTP, POP3, IMAP, NATS) was relayed both ways, every byte,
+	// neither recorded nor mocked: each test the application sent data on it in
+	// made a call keploy cannot capture, and is NOT JUDGED (NotJudged), never
+	// failed. Counted once for each piece of the application's data sent on it,
+	// the test's it was sent in (PerTest); what the destination sends on its own
+	// charges nothing..
 	CaptureLossServerFirst CaptureLossKind = "server_first"
 	// CaptureLossRefusedAtAccept (P250): a connection in record whose
 	// destination refused it at accept (a RESP error, a MySQL ERR packet in
@@ -151,7 +150,7 @@ const (
 	// count charges a call matched to its own test (a replayed test's end
 	// settles its calls first). A record charges by the mock instead
 	// (ContainerUnreadMetadata), whenever its stamp came, and leaves the
-	// count out (Without). Only under the proven switch.
+	// count out (Without). .
 	CaptureLossContainerUnread CaptureLossKind = "container_unread"
 	// CaptureLossListenerDropped: the kernel dropped, at keploy's proxy
 	// listener, what can lose a connection while a test ran (a SYN or final
@@ -174,7 +173,7 @@ const (
 	// the set's. A drop is counted once both its counts have risen, so one whose
 	// second rise comes after a test's end is the next test's. What says why
 	// every drop at the listener counted, when keploy could not read its
-	// network namespace's count. Only under the proven switch.
+	// network namespace's count. .
 	CaptureLossListenerDropped CaptureLossKind = "listener_dropped"
 	// CaptureLossKernelSkip: the kernel skipped runs of a kernel program of
 	// keploy's that sees the application's connections, and nothing else
@@ -193,23 +192,22 @@ const (
 	// count (5.10) the same tests are judged the same, without it. As what
 	// it missed may be a connection, which outlives the test it was opened
 	// in (a TCP connect), it covers every test from it on (not PerTest).
-	// What names the programs. Only under the proven switch.
+	// What names the programs. .
 	CaptureLossKernelSkip CaptureLossKind = "kernel_skipped"
-	// CaptureLossUnclassified: keploy's backstop for skipped runs of its
-	// socket() hook (k_sock_create, a cgroup program the kernel runs for
-	// every event, 4.10 onwards) could not read a process's PID namespace,
-	// so the process is neither a member of the application nor excluded,
-	// as the hook would have made it: whether its calls were the
-	// application's cannot be told. Counted by that program itself
-	// (socket_classify_failures), on every kernel keploy supports, and so
-	// NOT JUDGED (NotJudged), from then on (not PerTest): the process lives
-	// on. Only under the proven switch.
+	// CaptureLossUnclassified: keploy's backstop for skipped runs of its socket
+	// hook (k_sock_create, a cgroup program the kernel runs for every event, 4.10
+	// onwards) could not read a process's PID namespace, so the process is
+	// neither a member of the application nor excluded, as the hook would have
+	// made it: whether its calls were the application's cannot be told. Counted
+	// by that program itself (socket_classify_failures), on every kernel keploy
+	// supports, and so NOT JUDGED (NotJudged), from then on (not PerTest): the
+	// process lives on.
 	CaptureLossUnclassified CaptureLossKind = "process_unclassified"
 	// CaptureLossKernelSkipCall: as CaptureLossKernelSkip, for a program
 	// whose skipped run can only have been one call's (a send's or a
 	// receive's data, not a connection's): EVIDENCE only (Evidence) on the
 	// test it happened in, a test's own kind (PerTest). A downstream build's
-	// data-plane programs count it. Only under the proven switch.
+	// data-plane programs count it. .
 	CaptureLossKernelSkipCall CaptureLossKind = "kernel_skipped_call"
 	// CaptureLossUnread: pieces of what the application's connections
 	// carried that a downstream build's capture marked lost because it could
@@ -218,14 +216,14 @@ const (
 	// bytes moved in calls it saw no end of; bytes the application discarded
 	// unread). Each is one call's bytes, which keploy saw and could not
 	// record whole: the test it happened in fails (judged), a test's own kind
-	// (PerTest). Only under the proven switch.
+	// (PerTest). .
 	CaptureLossUnread CaptureLossKind = "capture_unread"
 	// CaptureLossUnrecorded: a connection of the application's that a
 	// downstream build's capture stopped recording mid-stream (a capture hole
 	// its parser could not re-align across, or a parser that failed), counted
 	// once at the stop and once for each piece the connection carries after
 	// it: each test it carries traffic in fails (judged), a test's own kind
-	// (PerTest). Only under the proven switch.
+	// (PerTest). .
 	CaptureLossUnrecorded CaptureLossKind = "connection_unrecorded"
 	// CaptureLossAppSubtreeUntracked: processes forked in the application's
 	// subtree that a downstream build's capture could not mark as the
@@ -239,7 +237,7 @@ const (
 	// that forked it runs (AppLife): across test sets, where one application
 	// serves them (--keep-app-alive), until it is started again. A fork
 	// between two tests is the next test's. What names the map's bound and
-	// the latest such process. Only under the proven switch.
+	// the latest such process. .
 	CaptureLossAppSubtreeUntracked CaptureLossKind = "app_subtree_untracked"
 	// CaptureLossAgentStartedAgain: keploy's agent was started again (a new
 	// process answered where the one that counted before had) while a loss
@@ -264,7 +262,7 @@ const (
 	// test's own (PerTest), charged to each test the program runs in (the
 	// hooks count it when it starts, and again at each read of the counts
 	// it outlives). What names the latest program and its pid. Only under
-	// the proven switch.
+	// exact serving.
 	CaptureLossProcessUnshimmed CaptureLossKind = "process_unshimmed"
 	// CaptureLossUnattributed: in a run of test workers, the application
 	// made a call from a process in no test worker's keploy instance (one
@@ -1159,7 +1157,7 @@ func captureLossText(c CaptureLoss) string {
 }
 
 // CaptureLossesUnverified says, for a session whose capture-loss counts could
-// not be read although the agent keeps them (under the proven switch), what
+// not be read although the agent keeps them (), what
 // that leaves unproven: like CaptureUnverified, it is no evidence of a loss.
 func CaptureLossesUnverified(err error) string {
 	return fmt.Sprintf("capture unverified: keploy could not read whether the agent captured every call (%v), so it cannot prove that no call went unrecorded or unmocked. Check the agent's log for why its count could not be read", err)

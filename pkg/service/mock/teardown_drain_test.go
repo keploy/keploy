@@ -10,7 +10,6 @@ import (
 	"go.keploy.io/server/v3/internal/teardowntest"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	stallclock "go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
@@ -57,7 +56,6 @@ func TestAMockRunsDrainWaitsWhileItsTeardownMoves(t *testing.T) {
 		{"mock-replay", func(s Service, ctx context.Context) error { return s.Replay(ctx) }},
 	} {
 		start := func(t *testing.T) (*teardowntest.Stop, *stallclock.ManualClock, *observer.ObservedLogs, <-chan struct{}) {
-			t.Setenv(provenswitch.Env, "")
 			saved := utils.ErrCode
 			t.Cleanup(func() { utils.ErrCode = saved })
 			repo := t.TempDir()

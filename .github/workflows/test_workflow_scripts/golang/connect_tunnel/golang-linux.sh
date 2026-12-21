@@ -353,7 +353,7 @@ stop_recording() {
     if [ -n "$rec_pid" ]; then
         sudo kill -INT "$rec_pid" 2>/dev/null || true
         (
-            sleep 15
+            sleep 60
             if kill -0 "$rec_pid" 2>/dev/null; then
                 echo "===== FORCE KILLING KEPLOY RECORD PID $rec_pid ====="
                 sudo kill -9 "$rec_pid" 2>/dev/null || true

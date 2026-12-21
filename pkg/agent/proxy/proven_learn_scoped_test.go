@@ -14,12 +14,10 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
 func TestALearnStepVariableRidesAScopedHold(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	p.ContinueTestErrorCapture()
@@ -89,7 +87,6 @@ func TestALearnStepVariableRidesAScopedHold(t *testing.T) {
 // bare manager, from what exact serving shows the open test, never from the
 // view's stale allowlist. The open test's own drifted call is paired.
 func TestALearnStepOnAStaleScopedViewUnderExactServingPairsTheOpenTestsOwn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()

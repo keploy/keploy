@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -26,7 +25,6 @@ import (
 // own path.
 func s12Set(t *testing.T) (*MockManager, map[string]*models.Mock) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	ms := map[string]*models.Mock{
 		"own":     httpCall("own", 0, "/own"),
 		"other":   httpCall("other", time.Second, "/other"),
@@ -42,31 +40,6 @@ func s12Set(t *testing.T) (*MockManager, map[string]*models.Mock) {
 func sessionNames(mm *MockManager) string {
 	sess, _ := mm.GetSessionScopedMocks()
 	return strings.Join(exactNames(sess), ",")
-}
-
-// A set served by today's rules shows no background apart, and no pool in a
-// test: the background accessors answer nil.
-func TestTodaysRulesShowNoBackground(t *testing.T) {
-	mm, ms := s12Set(t)
-	mm.ServeExactBackground("", []string{"pool"}, []string{"w-boot", "w-later"})
-	mm.ServeExactWorker([]string{"w-boot"})
-	mm.ServeExactTest("T1", []*models.Mock{ms["own"]})
-	if got := sessionNames(mm); got != "own,w-boot" {
-		t.Fatalf("in a test today's rules show %s; want own,w-boot (no pool)", got)
-	}
-	if b := mm.Background(models.HTTP); b != nil {
-		t.Fatalf("today's rules show a background apart: %v", exactNames(b))
-	}
-	if s := mm.SpentBackground(models.HTTP); s != nil {
-		t.Fatalf("today's rules show a spent background: %v", exactNames(s))
-	}
-	// Nor does a set staged under the background rules without the proven switch.
-	t.Setenv(provenswitch.Env, "")
-	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
-	mm.ServeExactTest("T1", []*models.Mock{ms["own"]})
-	if b := mm.Background(models.HTTP); b != nil {
-		t.Fatalf("the background rules apply without the switch: %v", exactNames(b))
-	}
 }
 
 // Under the background rules the pool answers in a test too, after the test's own and
@@ -154,14 +127,6 @@ func TestPairingIsOffWithoutLearn(t *testing.T) {
 	if mm.ClaimPairing(ms["other"]) {
 		t.Fatal("today's rules claim a pairing")
 	}
-	// Nor without the switch.
-	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
-	mm.ServeExactTest("T1", []*models.Mock{ms["own"]})
-	t.Setenv(provenswitch.Env, "")
-	mm.SetPairing(true)
-	if c := mm.PairingCandidates(models.HTTP); c != nil {
-		t.Fatalf("a session without the switch has pairing candidates: %v", exactNames(c))
-	}
 }
 
 // Once the set's learn step has ended (SetLearnEnded: a retry cycle of
@@ -238,13 +203,6 @@ func TestAStagingReadsItsSetsRulesBeforeItsBackgroundIsNamed(t *testing.T) {
 	mm.ServeExactPool(models.PoolKeyNone, nil)
 	if integrations.S12Background(mm) {
 		t.Fatal("an unmarked set's staging reads the set as served by the background rules")
-	}
-	// And so does a marked one without the switch.
-	t.Setenv(provenswitch.Env, "")
-	mm.StageExactBackground(models.RecordedWithS12Routing)
-	mm.ServeExactPool(models.PoolKeyNone, nil)
-	if integrations.S12Background(mm) {
-		t.Fatal("without the switch a marked set's staging reads the set as served by the background rules")
 	}
 }
 
@@ -401,7 +359,6 @@ func TestPairingCandidatesReadTheDisk(t *testing.T) {
 // RangeKind visits the store's mocks of one kind, in recorded order, until
 // visit says stop, decoding only what visit loads.
 func TestDiskMocksRangeKind(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	disk, err := NewDiskMocks(zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
@@ -480,7 +437,6 @@ func TestDiskMocksRangeKind(t *testing.T) {
 // round's (OutgoingOptions.Learn), under the switch; a session after it that
 // does not learn pairs nothing.
 func TestAReplaySessionPairsOnlyWithLearn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := New(zap.NewNop(), nil, &config.Config{})
 	p.nsswitchData = []byte("preseeded-by-test") // Mock leaves the host's DNS alone
 	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
@@ -559,7 +515,6 @@ func TestALostAnswerReportIsSaidToBeNoMiss(t *testing.T) {
 // An async lane's pool recording keeps today's rules under the background rules: it is not
 // shown in a test, nor spent there, nor background.
 func TestS12LeavesAnAsyncPoolRecordingOutOfATest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	own := httpCall("own", 0, "/own")
 	lane := httpCall("lane", time.Second, "/lane")
 	lane.Spec.Async = &models.AsyncMeta{}
@@ -583,7 +538,6 @@ func TestS12LeavesAnAsyncPoolRecordingOutOfATest(t *testing.T) {
 // per-test tier (one of the two stagings puts them in the trees against
 // their recorded order).
 func TestS12ShowsThePoolInRecordedOrder(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, perTestOne := range []string{"pool-later", "pool-earlier"} {
 		t.Run(perTestOne+" per-test", func(t *testing.T) {
 			own := httpCall("own", 0, "/own")
@@ -839,7 +793,6 @@ func TestAByKindSpendFollowsTheViewTheCallWasReadIn(t *testing.T) {
 // the kind's whole background (KindBackground) leave it out, and no by-kind
 // answer spends it, whether its place is reached or not.
 func TestS12LeavesAnAsyncWorkerRecordingOutOfTheBackground(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	own := httpCall("own", 0, "/own")
 	lane := httpCall("w-lane", time.Second, "/lane")
 	lane.Spec.Async = &models.AsyncMeta{}
@@ -868,7 +821,6 @@ func TestS12LeavesAnAsyncWorkerRecordingOutOfTheBackground(t *testing.T) {
 // SpentBackground lists the staging's spent background in recorded order,
 // whatever order the calls spent it in: what a by-kind reuse answers with.
 func TestSpentBackgroundIsInRecordedOrder(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	// The per-test tier, which the trees read first, holds the
 	// later-recorded pool recording.
 	pool := httpCall("pool", 4*time.Second, "/pool")
@@ -1166,7 +1118,6 @@ func TestASpendInAnOpenViewDoesNotWait(t *testing.T) {
 // hide the test's own recording from it, nor read it as the background's.
 // The rest of the background stays the background.
 func TestARecordingJudgingMovedIntoTheTestIsNotTheBackgrounds(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	mk := func(name string) *models.Mock {
 		return &models.Mock{Name: name, Kind: models.HTTP, Spec: models.MockSpec{Metadata: map[string]string{"type": "mocks"}}}
 	}
@@ -1193,95 +1144,6 @@ func TestARecordingJudgingMovedIntoTheTestIsNotTheBackgrounds(t *testing.T) {
 	}
 }
 
-// TestWorkerManagerUnsetMatchesMainExactServingAndBackgroundOff permanently
-// embeds the Review-5 worker-manager probe (W1): with KEPLOY_PROVEN unset,
-// arming ServeExactPool on a worker MockManager after StageExactBackground /
-// ServeExactBackground MUST keep exactView, ExactServing, ConsumeRefused(own),
-// ConsumeRefused(bg), S12Background, Background, OwnRepeatRead, and
-// scopedMockDb.passThrough identical to main (never entering a mixed state).
-func TestWorkerManagerUnsetMatchesMainExactServingAndBackgroundOff(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	wm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
-	t.Cleanup(wm.Close)
-	seed := httpCall("mock-startup-seed", 0, "/seed")
-	own := httpCall("mock-own-1", time.Second, "/own")
-	wm.SetMocksWithWindow(nil, []*models.Mock{seed, own}, models.BaseTime, time.Now().Add(time.Hour))
-
-	wm.StageExactBackground(models.RecordedWithS12Routing)
-	wm.ServeExactPool(models.PoolKeyNone, nil)
-	wm.ServeExactBackground(models.RecordedWithS12Routing, []string{"mock-startup-seed"}, nil)
-	wm.ServeExactPool(models.PoolKeyNone, []string{"mock-startup-seed"})
-
-	if wm.exactView() == nil {
-		t.Fatal("exactView must be armed after ServeExactPool")
-	}
-	if wm.exactView().bg != nil {
-		t.Fatal("an exact view must never carry the background rules with KEPLOY_PROVEN unset")
-	}
-	if bg, exact := wm.servedBackground(wm.exactView()); bg != nil || exact {
-		t.Fatal("servedBackground must serve no background through an exact view with KEPLOY_PROVEN unset")
-	}
-	if bg, exact := wm.servedBackground(nil); bg != nil || exact {
-		t.Fatal("servedBackground must serve no background by the rules while an exact view is armed")
-	}
-	if !wm.ExactServing() {
-		t.Fatal("ExactServing must stay true when exactView is armed (identical to main)")
-	}
-	if why := integrations.UnheldWhy(wm); why != "" {
-		t.Fatalf("UnheldWhy = %q; want empty", why)
-	}
-	if !integrations.ConsumeRefused(wm, "mock-own-1") {
-		t.Fatal("ConsumeRefused(own) must stay true on an exact-view worker manager (identical to main)")
-	}
-	if !integrations.ConsumeRefused(wm, "mock-startup-seed") {
-		t.Fatal("ConsumeRefused(bg) must stay true on an exact-view worker manager (identical to main)")
-	}
-	if integrations.S12Background(wm) {
-		t.Fatal("S12Background must stay false on an exact-view worker manager with KEPLOY_PROVEN unset (identical to main)")
-	}
-	if bg := wm.Background(models.HTTP); bg != nil {
-		t.Fatalf("Background must be nil on an exact-view worker manager with KEPLOY_PROVEN unset; got %v", exactNames(bg))
-	}
-	if wrapped := integrations.OwnRepeatRead(wm, wm.MarkCallRound(), func() bool { return true }); integrations.OwnRepeat(wrapped) {
-		t.Fatal("OwnRepeatRead must remain a no-op on an exact-view worker manager with KEPLOY_PROVEN unset")
-	}
-	sc := &scopedMockDb{MockMemDb: wm}
-	if !sc.passThrough() {
-		t.Fatal("scopedMockDb.passThrough() must stay true over an exact-view worker manager (identical to main)")
-	}
-
-	// Single-process unset mode (exactView == nil): servedBackground serves
-	// the background by the rules ONLY inside an open test scope, keeping
-	// ExactServing and ConsumeRefused(own) false.
-	sm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
-	t.Cleanup(sm.Close)
-	sm.SetMocksWithWindow(nil, []*models.Mock{seed, own}, models.BaseTime, time.Now().Add(time.Hour))
-	sm.StageExactBackground(models.RecordedWithS12Routing)
-	sm.ServeExactBackground(models.RecordedWithS12Routing, []string{"mock-startup-seed"}, nil)
-	if integrations.S12Background(sm) || sm.InBackground("mock-startup-seed") {
-		t.Fatal("outside an open test scope in unset mode, servedBackground must not serve the background by the rules")
-	}
-	sm.SetScopeMocks([]*models.Mock{own}, nil, true)
-	if sm.ExactServing() || integrations.ConsumeRefused(sm, "mock-own-1") {
-		t.Fatal("inside an open test scope in unset mode, ExactServing and ConsumeRefused(own) must stay false")
-	}
-	if !integrations.S12Background(sm) || !integrations.ConsumeRefused(sm, "mock-startup-seed") {
-		t.Fatal("inside an open test scope in unset mode, S12Background and ConsumeRefused(bg) must be active")
-	}
-	if (&scopedMockDb{MockMemDb: sm}).passThrough() {
-		t.Fatal("scopedMockDb.passThrough() must stay false in single-process unset mode")
-	}
-	// StageExactBackground during an open scope clears the prior set's
-	// background until ServeExactBackground settles the next set.
-	sm.StageExactBackground(models.RecordedWithS12Routing)
-	if bg := sm.exact.bg.Load(); bg == nil || !bg.settling {
-		t.Fatal("StageExactBackground in unset mode must store settling backgroundState")
-	}
-	if integrations.S12Background(sm) {
-		t.Fatal("StageExactBackground in unset mode must mark background as settling (S12Background == false)")
-	}
-}
-
 // TestServedBackgroundDecidesEveryReadInBothModes pins servedBackground as the
 // one place in the manager that decides background serving, per KEPLOY_PROVEN
 // mode: with an exact view armed (a test worker's manager, or the run's under
@@ -1300,7 +1162,6 @@ func TestServedBackgroundDecidesEveryReadInBothModes(t *testing.T) {
 		// proven is KEPLOY_PROVEN; view arms an exact view (ServeExactPool);
 		// open opens a test scope (SetScopeMocks); settling stages the set
 		// (StageExactBackground) without naming its background.
-		proven                  string
 		view, open, settling    bool
 		wantBg, wantExact       bool
 		wantS12, wantInBackgrnd bool
@@ -1308,18 +1169,11 @@ func TestServedBackgroundDecidesEveryReadInBothModes(t *testing.T) {
 		// Under the switch the agent arms the view before it names the
 		// background; this row guards against the switch-off rules for a
 		// manager with no view ever running under the switch.
-		{name: "proven no view in a test", proven: "1", open: true},
-		{name: "proven exact view", proven: "1", view: true, wantBg: true, wantExact: true, wantS12: true, wantInBackgrnd: true},
-		{name: "proven exact view settling", proven: "1", view: true, settling: true, wantBg: true, wantExact: true, wantS12: true},
-		{name: "unset exact view between tests", proven: "", view: true},
-		{name: "unset exact view in a test", proven: "", view: true, open: true},
-		{name: "unset exact view settling", proven: "", view: true, settling: true},
-		{name: "unset no view between tests", proven: "", wantBg: true},
-		{name: "unset no view in a test", proven: "", open: true, wantBg: true, wantExact: true, wantS12: true, wantInBackgrnd: true},
-		{name: "unset no view in a test settling", proven: "", open: true, settling: true},
+		{name: "proven no view in a test", open: true},
+		{name: "proven exact view", view: true, wantBg: true, wantExact: true, wantS12: true, wantInBackgrnd: true},
+		{name: "proven exact view settling", view: true, settling: true, wantBg: true, wantExact: true, wantS12: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
 			m := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
 			t.Cleanup(m.Close)
 			m.SetMocksWithWindow(nil, []*models.Mock{seed, own}, models.BaseTime, time.Now().Add(time.Hour))

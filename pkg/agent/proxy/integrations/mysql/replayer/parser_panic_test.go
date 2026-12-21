@@ -87,7 +87,6 @@ func (c landsOnClose) Close() error {
 // the parser ends it first, as a TLS layer handed to it would need (its close
 // writes close_notify, which lands the request: landsOnClose).
 func TestAReplayWhoseParserPanicsEndsItsRequestAloftUntold(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	tr := learn.NewTracker()
 	tr.Begin()
 	k := &keptConn{f: tr.Lift()}

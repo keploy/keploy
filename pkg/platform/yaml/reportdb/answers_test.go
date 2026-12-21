@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -25,32 +24,29 @@ func TestAReportsAnswersRoundTrip(t *testing.T) {
 	byKind := models.UnmatchedCall{Protocol: "MongoDB", ActualSummary: "insert keploy.events", Kind: models.MissInTest,
 		Answer: models.AnswerByKind, Reused: true, WriteKind: "Mongo insert keploy.events", Source: &models.Origin{Comm: "sqs", Exe: "./sqs"}}
 	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
-		for _, on := range []string{"1", ""} {
-			t.Run(format.FileExtension()+"/switch="+on, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, on)
-				ctx := context.Background()
-				dir := t.TempDir()
-				want := goldenReport()
-				want.Tests[0].Answers = []models.UnmatchedCall{byKind}
-				want.SetAnswers = []models.UnmatchedCall{answer}
-				if err := NewWithFormat(zap.NewNop(), dir, format).InsertReport(ctx, "test-run-0", "test-set-0", &want); err != nil {
-					t.Fatal(err)
-				}
-				got, err := NewWithFormat(zap.NewNop(), dir, format).GetReport(ctx, "test-run-0", "test-set-0")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !reflect.DeepEqual(got.Tests[0].Answers, want.Tests[0].Answers) {
-					t.Errorf("the test's answers read back as %+v; want %+v", got.Tests[0].Answers, want.Tests[0].Answers)
-				}
-				if len(got.Tests[1].Answers) != 0 {
-					t.Errorf("a test with no answers read back with %+v", got.Tests[1].Answers)
-				}
-				if !reflect.DeepEqual(got.SetAnswers, want.SetAnswers) {
-					t.Errorf("the set's answers read back as %+v; want %+v", got.SetAnswers, want.SetAnswers)
-				}
-			})
-		}
+		t.Run(format.FileExtension(), func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			want := goldenReport()
+			want.Tests[0].Answers = []models.UnmatchedCall{byKind}
+			want.SetAnswers = []models.UnmatchedCall{answer}
+			if err := NewWithFormat(zap.NewNop(), dir, format).InsertReport(ctx, "test-run-0", "test-set-0", &want); err != nil {
+				t.Fatal(err)
+			}
+			got, err := NewWithFormat(zap.NewNop(), dir, format).GetReport(ctx, "test-run-0", "test-set-0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Tests[0].Answers, want.Tests[0].Answers) {
+				t.Errorf("the test's answers read back as %+v; want %+v", got.Tests[0].Answers, want.Tests[0].Answers)
+			}
+			if len(got.Tests[1].Answers) != 0 {
+				t.Errorf("a test with no answers read back with %+v", got.Tests[1].Answers)
+			}
+			if !reflect.DeepEqual(got.SetAnswers, want.SetAnswers) {
+				t.Errorf("the set's answers read back as %+v; want %+v", got.SetAnswers, want.SetAnswers)
+			}
+		})
 	}
 }
 

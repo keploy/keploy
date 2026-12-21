@@ -15,7 +15,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/testdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -27,7 +26,6 @@ import (
 // normalize reads the set's test cases -- and failed there before this, but
 // with an error that did not say the recordings could not be named.)
 func TestASetRewriteThatCannotListTheTestsStopsTheCommand(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ctx := context.Background()
 	testdb.SetRekeyer(&fileRekeyer{})
 	t.Cleanup(func() { testdb.SetRekeyer(nil) })

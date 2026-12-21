@@ -10,7 +10,6 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -19,7 +18,6 @@ import (
 // wins over it, also set false. The flag's default, read unguarded, dropped a
 // committed `mock.local: true`.
 func TestMockLocalRespectsKeployYml(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	original := NativeCommandSupported
 	t.Cleanup(func() { NativeCommandSupported = original })
 	RegisterNativeCommandSupport(func(string, string) bool { return true })
@@ -66,13 +64,11 @@ func TestMockLocalRespectsKeployYml(t *testing.T) {
 	}
 }
 
-// keploy.yml's mock.strict and mock.onMiss count as --strict and --on-miss do
-// on `keploy mock replay`, as does the environment; the flag, when given,
-// wins over both. The flags' defaults, read unguarded, dropped a committed
-// `mock.strict: true` (a replay that missed its mocks still passed) and
-// `mock.onMiss: passthrough`.
+// keploy.yml's mock.onMiss counts as --on-miss does on `keploy mock replay`,
+// as does the environment; the flag, when given, wins over both. Deleted
+// mock.strict / --strict is ignored in keploy.yml / env and refused as an
+// unknown flag on the CLI.
 func TestMockReplayStrictAndOnMissRespectKeployYml(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	original := NativeCommandSupported
 	t.Cleanup(func() { NativeCommandSupported = original })
 	RegisterNativeCommandSupport(func(string, string) bool { return true })
@@ -83,12 +79,12 @@ func TestMockReplayStrictAndOnMissRespectKeployYml(t *testing.T) {
 		flags       []string
 		strict      bool
 		onMiss      string
+		parseErr    string
 		errContains string
 	}{
-		{name: "keploy.yml mock.strict, no flag", yml: "mock:\n  strict: true\n", strict: true, onMiss: "fail"},
-		{name: "keploy.yml mock.strict, --strict=false", yml: "mock:\n  strict: true\n", flags: []string{"--strict=false"}, strict: false, onMiss: "fail"},
-		{name: "keploy.yml mock.strict false, --strict", yml: "mock:\n  strict: false\n", flags: []string{"--strict"}, strict: true, onMiss: "fail"},
-		{name: "MOCK_STRICT, no keploy.yml strict", yml: "mock:\n  name: orders\n", env: map[string]string{"MOCK_STRICT": "true"}, strict: true, onMiss: "fail"},
+		{name: "keploy.yml mock.strict ignored", yml: "mock:\n  strict: true\n", strict: false, onMiss: "fail"},
+		{name: "CLI --strict refused as unknown", yml: "mock:\n  name: orders\n", flags: []string{"--strict"}, parseErr: "unknown flag"},
+		{name: "MOCK_STRICT ignored", yml: "mock:\n  name: orders\n", env: map[string]string{"MOCK_STRICT": "true"}, strict: false, onMiss: "fail"},
 		{name: "keploy.yml mock.onMiss, no flag", yml: "mock:\n  onMiss: passthrough\n", onMiss: "passthrough"},
 		{name: "keploy.yml mock.onMiss, --on-miss fail", yml: "mock:\n  onMiss: passthrough\n", flags: []string{"--on-miss", "fail"}, onMiss: "fail"},
 		{name: "keploy.yml mock.onMiss spelled loosely", yml: "mock:\n  onMiss: \" Record \"\n", onMiss: "record"},
@@ -108,13 +104,20 @@ func TestMockReplayStrictAndOnMissRespectKeployYml(t *testing.T) {
 				t.Fatal(err)
 			}
 			cmd, cfg, c := mockVerbCmd(t, dir, "replay")
-			if err := cmd.ParseFlags(append([]string{"-c", "python app.py", "-p", dir}, tc.flags...)); err != nil {
+			err := cmd.ParseFlags(append([]string{"-c", "python app.py", "-p", dir}, tc.flags...))
+			if tc.parseErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.parseErr) {
+					t.Fatalf("ParseFlags error = %v, want one containing %q", err, tc.parseErr)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			if err := c.PreProcessFlags(cmd); err != nil {
 				t.Fatalf("PreProcessFlags: %v", err)
 			}
-			err := c.ValidateFlags(context.Background(), cmd)
+			err = c.ValidateFlags(context.Background(), cmd)
 			if tc.errContains != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.errContains) {
 					t.Fatalf("ValidateFlags error = %v, want one containing %q", err, tc.errContains)

@@ -19,7 +19,7 @@ type appStartNotifier interface {
 // for the test set testSetID, whose test cases are tcs, once its mocks are
 // stored and before the application starts (appStartsAnew reported it starts
 // anew). It reports a fact about the application process regardless of the
-// proven switch, because the agent keeps the wall clock from stepping back
+// exact serving, because the agent keeps the wall clock from stepping back
 // across test cases in both switch modes. A new application process has read
 // no earlier instant — whether its clock file is per-run or shared with a
 // docker/compose app container, since keploy injects the time shim into the

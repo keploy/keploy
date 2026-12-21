@@ -4,7 +4,6 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -19,7 +18,7 @@ type SetEndHook interface {
 	SetEnd(testSetID string, end models.SetEnd)
 }
 
-// SetCallsHook is an optional TestHooks extension, under the proven switch:
+// SetCallsHook is an optional TestHooks extension, :
 // it is told, with each run of each test set's end (SetEndHook's moment), the
 // calls no mock answered that the set's end charged to the set, no test: made
 // before its first test, or after its last, or held by a parser for a later
@@ -33,7 +32,7 @@ type SetCallsHook interface {
 	SetCalls(testSetID string, calls []models.UnmatchedCall)
 }
 
-// SetSharesHook is an optional TestHooks extension, under the proven switch:
+// SetSharesHook is an optional TestHooks extension, :
 // it is told, with each run of each test set's end (SetEndHook's moment),
 // what keploy record's full round settled of the recordings it shared between
 // the tests whose requests were open together while they were recorded
@@ -46,7 +45,7 @@ type SetSharesHook interface {
 	SetShares(testSetID string, shares models.SetShares)
 }
 
-// SetAnswersHook is an optional TestHooks extension, under the proven switch:
+// SetAnswersHook is an optional TestHooks extension, :
 // with each run of each set's end (SetCallsHook's moment) it is told the
 // answered calls that end charged to the set, no test (TestReport.SetAnswers):
 // made before its first test or after its last. A notification only.
@@ -128,7 +127,7 @@ func (r *Replayer) tellSetEnd(testSetID string, status models.TestSetStatus, err
 		}
 		h.SetCalls(testSetID, calls)
 	}
-	if h, ok := r.hookImpl.(SetAnswersHook); ok && provenswitch.On() {
+	if h, ok := r.hookImpl.(SetAnswersHook); ok {
 		var answers []models.UnmatchedCall
 		if noted := r.setEnd; noted != nil && noted.Status == status {
 			answers = append(answers, r.setEndAnswers...)
@@ -149,15 +148,12 @@ func (r *Replayer) tellSetEnd(testSetID string, status models.TestSetStatus, err
 	h.SetEnd(testSetID, end)
 }
 
-// UncheckedHook is an optional TestHooks extension: a hook that changes what
-// a test set's run reads (decrypts its recordings, say) tells keploy when it
-// could not, so that some of the set's tests could not be checked, and why.
-// Under the proven switch a set that would be PASSED or FAILED, or is not
-// judged already, is not judged with that reason; any other (the switch
-// off, or a set that halted, was stopped or faulted) keeps its status, and
-// its report gives the reason first. Either way keploy writes nothing of
-// that run back to the recording: no mock prune, no mappings.yaml, nothing
-// its learn step learned.
+// UncheckedHook is an optional TestHooks extension: a hook that changes what a
+// test set's run reads (decrypts its recordings, say) tells keploy when it
+// could not, so that some of the set's tests could not be checked, and why. a
+// set that would be PASSED or FAILED, or is not judged already, is not judged
+// with that reason. Either way keploy writes nothing of that run back to the
+// recording: no mock prune, no mappings.yaml, nothing its learn step learned.
 type UncheckedHook interface {
 	// Unchecked is why this run of testSetID could not check every test it
 	// ran, "" when it could. It is asked once per run of the set, as that

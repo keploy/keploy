@@ -13,13 +13,12 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/stall"
 )
 
 // AnswerStallGrace is the stall rule on a test's exchange with the app under
-// the proven switch when no clock bounds the app's answer (Unbounded: the
+// exact serving when no clock bounds the app's answer (Unbounded: the
 // user set no apiTimeout of their own; design v14 rule 15, row W1). Keploy
 // waits on the app this long of the time keploy's own process could run
 // (utils/stall's runnable clock) with the app making no progress, taking no
@@ -277,23 +276,20 @@ func keptOpenWithKeepalivesOnly() *AnswerStallError {
 	return &AnswerStallError{Answered: true, Keepalives: true, KeepalivesInBody: true}
 }
 
-// answerWatch is the stall rule on one test's exchange with the app
+// AnswerWatch is the stall rule on one test's exchange with the app
 // (AnswerStallGrace). It measures how long keploy waited on the app with no
-// progress: the time accrues only while keploy waits on the app (waiting:
-// for the answer's headers, a read of its body, a gRPC call), so a stream
-// keploy is slow to read is never the app's stall. Progress is what the app
-// does for the exchange, never a keepalive:
+// progress: the time accrues only while keploy waits on the app (waiting: for
+// the answer's headers, a read of its body, a gRPC call), so a stream keploy
+// is slow to read is never the app's stall. Progress is what the app does for
+// the exchange, never a keepalive:
 //   - HTTP: a byte of the request's body the transport took to write (it
-//     takes the next only once the app made room for it), the answer's
-//     headers, a byte of its body;
-//   - gRPC: the app's HEADERS, CONTINUATION, DATA, WINDOW_UPDATE,
-//     RST_STREAM and GOAWAY frames, and the request's DATA keploy wrote
-//     (pingWatch), never a PING, its ACK or a SETTINGS frame.
 //
-// When keploy waited the grace with none, the watch cuts the exchange (cut:
-// the HTTP request's context cancelled, the gRPC stream cancelled and its
-// connection closed) and says so (stalled). nil without the switch or with a
-// bound of the user's: nothing is watched.
+// Takes the next only once the app made room for it), the answer's headers, a
+// byte of its body;
+//   - GRPC: the app's HEADERS, CONTINUATION, DATA, WINDOW_UPDATE,
+//
+// RST_STREAM and GOAWAY frames, and the request's DATA keploy wrote
+// (pingWatch), never a PING, its ACK or a SETTINGS frame.
 type answerWatch struct {
 	meter *stall.Meter
 	// keys is the session the exchange runs in (AnswerStallError.keys).
@@ -331,10 +327,10 @@ type answerWatch struct {
 
 // newAnswerWatch starts the stall rule on an exchange with the app (describe
 // names it), made under ctx, whose session the error it gives names the
-// request's path tag under. nil when the switch is off or the user's own
-// bound applies (cfg.Unbounded false).
+// request's path tag under. Returns nil when the user's own bound applies
+// (cfg.Unbounded false).
 func newAnswerWatch(ctx context.Context, cfg SimulationConfig) *answerWatch {
-	if !cfg.Unbounded || !provenswitch.On() {
+	if !cfg.Unbounded {
 		return nil
 	}
 	grace := cfg.StallGrace

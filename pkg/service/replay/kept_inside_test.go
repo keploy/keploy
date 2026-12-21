@@ -157,7 +157,6 @@ func TestRunTestSetFeedsTheKeptInsideReport(t *testing.T) {
 		{name: "the read after the last test", on: true, reads: misses(nil, nil, afterLast), want: "broker:9099", calls: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			provenOn(t, tc.on)
 			h := newPartialRunHarness(t, 2, 0)
 			h.instr.mockErrorsFor = tc.reads
 

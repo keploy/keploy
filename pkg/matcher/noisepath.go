@@ -102,7 +102,7 @@ const (
 	// rule, ArrayReordered). An order difference is not a drifting value: noise
 	// on its fields would only hide the reorder, so the case stays failed and is
 	// judged as unstable order. Only produced where order is compared
-	// (ignoreOrdering off, the proven switch, or a gRPC repeated field read
+	// (ignoreOrdering off, exact serving, or a gRPC repeated field read
 	// with its schema).
 	NoiseSkipUnstableOrder NoiseSkipReason = "UNSTABLE_ORDER"
 	// NoiseSkipUnresolved — the derived entries do not make the matcher accept the
@@ -169,9 +169,8 @@ type NoiseSkip struct {
 // by position; elements no pairing tells apart are refused as
 // NoiseSkipOrderAmbiguous.
 //
-// With it unset, or under the proven switch (provenswitch.On, where response
-// arrays are compared in order whatever ignoreOrdering says), every array of
-// structured elements that differs is first put to the order rule
+// Response arrays are compared in order whatever ignoreOrdering says, so every
+// array of structured elements that differs is first put to the order rule
 // (ArrayReordered): a reordered array is refused as NoiseSkipUnstableOrder
 // rather than learned as noise, and its elements are then paired as above,
 // so a field that drifted inside them is still learned, by its index-free
@@ -224,7 +223,7 @@ func BodyNoiseFromJSONDiff(expJSON, actJSON string, known map[string][]string, i
 	}
 
 	// A replay that compares arrays in order (ignoreOrdering off, or the
-	// proven switch) judges every array that differs by the order rule: a
+	// exact serving) judges every array that differs by the order rule: a
 	// reorder is said as one (UNSTABLE_ORDER), never learned as drifts at
 	// the positions it moved. One that ignores order pairs the elements.
 	ignoreOrdering = ResponseIgnoreOrdering(ignoreOrdering)
@@ -332,7 +331,7 @@ type noiseCandidateWalk struct {
 	hasKnownGlobal  bool
 	ignoreOrdering  bool
 	// orderRule applies ArrayReordered to every array that differs (order
-	// compared: ignoreOrdering off, or the proven switch); ignoreOrdering is
+	// compared: ignoreOrdering off, or exact serving); ignoreOrdering is
 	// then false.
 	orderRule bool
 

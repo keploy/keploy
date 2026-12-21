@@ -21,7 +21,6 @@ import (
 	"weak"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/wiremessage"
 )
 
@@ -298,7 +297,6 @@ func costFind(sent, answer string, before, answered time.Duration) Raw {
 // window is an hour from F's second (:159-162): the begin's Clock or
 // refused, never a Value.
 func TestOutcomeCostAStartUpSiblingsSecondIsTheCallsOwnRead(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const path = "body.cmd.query.createdAt.$lt.$numberLong"
 	recT := strconv.FormatInt(eRecAt.Unix(), 10)
 	fAt := eRecAt.Add(FullRoundLead)

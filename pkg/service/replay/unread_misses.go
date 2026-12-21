@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -26,18 +25,14 @@ func markUnmatchedCallsUnread(result *models.TestResult) {
 	}
 }
 
-// testsWithUnreadMisses names the tests of a set whose unmatched calls could
+// TestsWithUnreadMisses names the tests of a set whose unmatched calls could
 // not all be read (FailureInfo.UnmatchedCallsUnread) and whose read returned
-// none, in result order. Under the proven switch a miss fails its test, so
-// such a test has no verdict and neither has its set: RunTestSet reports the
-// set INTERNAL_ERR, which is neither PASSED nor FAILED, and nothing reading
-// the report can take it for either. A read that returned a miss before it
-// failed saw that miss: the test fails on it whatever the rest of the read
-// could not tell, and is not named. With the switch off it is always nil.
+// none, in result order. a miss fails its test, so such a test has no verdict
+// and neither has its set: RunTestSet reports the set INTERNAL_ERR, which is
+// neither PASSED nor FAILED, and nothing reading the report can take it for
+// either. A read that returned a miss before it failed saw that miss: the test
+// fails on it whatever the rest of the read could not tell, and is not named.
 func testsWithUnreadMisses(results []models.TestResult) []string {
-	if !provenswitch.On() {
-		return nil
-	}
 	var out []string
 	for _, r := range results {
 		if r.FailureInfo.UnmatchedCallsUnread && len(r.FailureInfo.UnmatchedCalls) == 0 {
@@ -164,10 +159,6 @@ func (r *Replayer) forgetNotJudged(testSetID string) {
 	delete(r.neverReadyReasons, testSetID)
 }
 
-// testsWithNoVerdict names the tests of results that have no verdict
-// (TestResult.VerdictUnknown), in result order. With the proven switch off
-// the only one is a wrong answer demoted to OBSOLETE for a stale mapping
-// (FailureInfo.MappingStale): every other reason is set under the switch.
 func testsWithNoVerdict(results []models.TestResult) []string {
 	var out []string
 	for _, r := range results {
@@ -203,27 +194,11 @@ func (r *Replayer) forgetNoVerdicts() {
 	r.noVerdictSets = nil
 }
 
-// noVerdicts is, per test set of this run, its tests with no verdict
-// (markNoVerdict), a copy.
-func (r *Replayer) noVerdicts() map[string][]string {
-	r.notJudgedMu.Lock()
-	defer r.notJudgedMu.Unlock()
-	out := make(map[string][]string, len(r.noVerdictSets))
-	for set, tests := range r.noVerdictSets {
-		out[set] = slices.Clone(tests)
-	}
-	return out
-}
-
-// testsWithUnreadCapture names the tests of a set whose capture could not be
+// TestsWithUnreadCapture names the tests of a set whose capture could not be
 // told (FailureInfo.CaptureUnread: keploy could not read its agent's capture-
 // loss counts as the test ended, or at its set's mark), in result order. Under
-// the proven switch such a test has no verdict and neither has its set. With
-// the switch off it is always nil.
+// exact serving such a test has no verdict and neither has its set.
 func testsWithUnreadCapture(results []models.TestResult) []string {
-	if !provenswitch.On() {
-		return nil
-	}
 	var out []string
 	for _, r := range results {
 		if r.FailureInfo.CaptureUnread {
@@ -240,15 +215,12 @@ func unreadCaptureReason(tests []string) string {
 		len(tests), strings.Join(tests, ", "))
 }
 
-// testsWithStreamsHeldOpen names, under the proven switch, the tests of a set
+// testsWithStreamsHeldOpen names, the tests of a set
 // whose app kept its stream open on keepalives, past the recording or short
 // of it (FailureInfo.StreamHeldOpen, row W1), and that did not fail on what
 // came: they have no verdict, and the set is not judged. One whose frames
 // that came differed from the recording keeps its failure.
 func testsWithStreamsHeldOpen(results []models.TestResult) []string {
-	if !provenswitch.On() {
-		return nil
-	}
 	var out []string
 	for _, r := range results {
 		if r.FailureInfo.StreamHeldOpen != "" && len(r.VerdictUnknown()) > 0 {
@@ -263,9 +235,9 @@ func testsWithStreamsHeldOpen(results []models.TestResult) []string {
 // no verdict.
 const mappingStaleReason = "not judged: it answered differently from its recording, and the dependency calls it made diverged from its recorded mapping (it left a recorded mock of the mapping unconsumed, or consumed one outside it), so keploy cannot tell a regression from a stale mapping; " + models.MappingStaleRemedy
 
-// testsWithStaleMapping is the tests of results demoted to OBSOLETE for a wrong
-// answer (FailureInfo.MappingStale), which have no verdict, nor has their
-// set. Switch off: the only place a wrong answer is demoted.
+// TestsWithStaleMapping is the tests of results demoted to OBSOLETE for a
+// wrong answer (FailureInfo.MappingStale), which have no verdict, nor has
+// their set.
 func testsWithStaleMapping(results []models.TestResult) []string {
 	var out []string
 	for _, r := range results {
@@ -471,14 +443,11 @@ func (r *Replayer) startFailedRow(run *templates.Run, sent, view *models.TestCas
 	return nil, false
 }
 
-// testsWithStalledAnswers names, under the proven switch, the tests of a set
+// testsWithStalledAnswers names, the tests of a set
 // whose exchange ended with nothing of their answer to compare
 // (FailureInfo.AnswerStalled): they have no verdict, and the set is not
 // judged.
 func testsWithStalledAnswers(results []models.TestResult) []string {
-	if !provenswitch.On() {
-		return nil
-	}
 	var out []string
 	for _, r := range results {
 		if r.FailureInfo.AnswerStalled != "" {
@@ -527,15 +496,12 @@ func stalledAnswersReason(tests []string) string {
 // by keploy's stall bound.
 const stalledAnswersRemedy = "find why the app does not answer, or does not read the request; if it takes longer than that by design, give the tests a bound of your own with --api-timeout"
 
-// testsKeployCannotCapture names, under the proven switch, the tests of a set
+// testsKeployCannotCapture names, the tests of a set
 // during or after which the application called what keploy cannot capture at
 // all (FailureInfo.CannotCapture, decision 20: a Unix socket), or during which
 // a client abandoned its TLS handshake without a word, and says what: they
 // have no verdict, and the set is not judged. Never a failure.
 func testsKeployCannotCapture(results []models.TestResult) ([]string, models.CaptureLosses) {
-	if !provenswitch.On() {
-		return nil, nil
-	}
 	var out []string
 	var standing, own models.CaptureLosses
 	for _, r := range results {

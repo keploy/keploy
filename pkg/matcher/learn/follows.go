@@ -7,8 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A copy follows its source (founder decision, 2026-10-24; the recording is
@@ -309,7 +307,7 @@ func (f *follows) refute(x Raw, texts [2]string, keep bool, v *valueDrift, p Pla
 // dataflow made.
 //
 // Everywhere else the place stays where the value came from, as before: the
-// proven switch off (the rule's absence, as for the run's rule and the
+// older recordings (the rule's absence, as for the run's rule and the
 // start-up rule, classifyRead), a place F served (refute reads it),
 // an instant an answer gave the application (followed whole, a founder
 // decision: the caller hands only a sent one), a word of a connection's
@@ -319,7 +317,7 @@ func (f *follows) refute(x Raw, texts [2]string, keep bool, v *valueDrift, p Pla
 // echo of what F gave (echoRaw) reads a recorded text holding F's value
 // before the search reaches this rule, and no row reaches it.
 func (f *follows) notServed(x Raw, texts [2]string, v *valueDrift, p Place) bool {
-	if f == nil || x.served && !x.servedAfter || !provenswitch.On() {
+	if f == nil || x.served && !x.servedAfter {
 		return false
 	}
 	for _, text := range texts {
@@ -549,6 +547,13 @@ func (f *follows) tookElsewhere(v *valueDrift, t string) string {
 					continue
 				}
 				if ed := f.dc.of(s.Leaf.Value, s.Live); recorded && ed.recTok[i][w] || !recorded && ed.liveTok[i][w] {
+					srcText := s.Leaf.Value
+					if !recorded {
+						srcText = s.Live
+					}
+					if v.wordInsideAnotherID(srcText, w, recorded) {
+						continue
+					}
 					return lacks + v.wordOf(w, recorded) + " stands in " + e.Mock + " at " + s.Leaf.Path
 				}
 			}
@@ -559,7 +564,11 @@ func (f *follows) tookElsewhere(v *valueDrift, t string) string {
 			}
 			for _, y := range []Raw{x, f.liveOf(x, recorded)} {
 				if y.isRead() && f.dc.searchedTokens(y, keep)[i][w] {
-					if fd, _ := f.dc.fieldOf(y, f.dc.searched(y, keep), w); fd != "" {
+					texts := f.dc.searched(y, keep)
+					if insideAnotherID(v, texts, w, recorded) {
+						continue
+					}
+					if fd, _ := f.dc.fieldOf(y, texts, w); fd != "" {
 						return lacks + v.wordOf(w, recorded) + " stands in " + x.mock + " at " + fd
 					}
 					return lacks + v.wordOf(w, recorded) + " stands in " + x.mock + "'s payload"
@@ -569,6 +578,9 @@ func (f *follows) tookElsewhere(v *valueDrift, t string) string {
 		if op != nil {
 			for _, g := range op.words {
 				if as := g.inAnswer(i, w); as != "" {
+					if g.insideAnotherID(v, w, recorded) {
+						continue
+					}
 					return lacks + v.wordOf(w, recorded) + " stands in " + g.mock + "'s answer " + as
 				}
 			}

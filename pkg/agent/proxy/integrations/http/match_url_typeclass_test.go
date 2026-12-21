@@ -40,12 +40,12 @@ func TestMatchURLPath_AutoDynamicTypeAware(t *testing.T) {
 	h := newHTTP()
 	const uuid = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
 
-	// same class still matches (unchanged zero-config behavior)
-	if !h.MatchURLPath("http://svc/users/123", "/users/999", nil, true) {
-		t.Fatalf("digits->digits id drift must still match")
+	// Under exact serving, unconfigured path drift never auto-matches.
+	if h.MatchURLPath("http://svc/users/123", "/users/999", nil, true) {
+		t.Fatalf("digits->digits id drift must not auto-match under exact serving")
 	}
-	if !h.MatchURLPath("http://svc/items/"+uuid, "/items/6ba7b810-9dad-11d1-80b4-00c04fd430c8", nil, true) {
-		t.Fatalf("uuid->uuid id drift must still match")
+	if h.MatchURLPath("http://svc/items/"+uuid, "/items/6ba7b810-9dad-11d1-80b4-00c04fd430c8", nil, true) {
+		t.Fatalf("uuid->uuid id drift must not auto-match under exact serving")
 	}
 
 	// cross type-class must NOT match (different type = different resource)

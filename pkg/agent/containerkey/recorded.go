@@ -93,7 +93,7 @@ func (k *Keyer) RecordedAmbiguous(m *models.Mock) bool {
 }
 
 // RecordedContainer reports whether m came from a container destination
-// under the proven switch (Stamp wrote its instance), whether or not its key
+// (Stamp wrote its instance), whether or not its key
 // could be read.
 func RecordedContainer(m *models.Mock) bool {
 	return m != nil && m.Spec.Metadata[InstanceKey] != ""

@@ -51,7 +51,7 @@ type keptInside struct {
 }
 
 // add counts the misses of one read of the agent's misses. An answered call
-// (models.UnmatchedCall.Answer, proven switch) is no miss, and a connection
+// (models.UnmatchedCall.Answer, exact serving) is no miss, and a connection
 // that sent nothing (models.MatchPhaseNoRequest) asked for nothing.
 func (k *keptInside) add(read []models.UnmatchedCall) {
 	k.mu.Lock()

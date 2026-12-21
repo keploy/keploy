@@ -9,7 +9,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // The shape of api-server's TestAppCRUD (run 5's mock-199): a start-up call
@@ -79,30 +78,24 @@ func TestASameSecondClockReadOfAnEarlierCallIsNoSourceWhereThatCallMovedApart(t 
 		put      string
 		inTest   bool
 		recBegin time.Duration
-		// off: the proven switch is off. rec is the second the start-up
-		// and the PUT sent when recorded ("" for 1791972000).
-		off bool
+		// rec is the second the start-up and the PUT sent when recorded ("" for 1791972000).
 		rec string
 	}{
-		{"served with a view of another second", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972004")) }, true, false, "", "", false, 0, false, ""},
-		{"served as recorded", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockAsRecorded(m) }, true, false, "", "", false, 0, false, ""},
-		{"served with a view of the second this call sent", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972005")) }, true, false, "", "", false, 0, false, ""},
-		{"served with no view", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMock(m) }, false, false, "", "", false, 0, false, ""},
-		{"served with a view of the second this call sent, which its own window holds in the recording alone", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972004")) }, false, false, "", "1791972004", false, 0, false, ""},
-		{"served with a view of the second this call sent, and again in the test", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972005")) }, false, false, "", "", true, 0, false, ""},
-		{"served with a view of the second this call sent, the proven switch off", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972005")) }, false, false, "", "", false, 0, true, ""},
-		{"an expiry thirty days on, sent in the same second, with a view of the second this call sent", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1794564005")) }, false, false, "", "1794564005", false, 0, false, "1794564000"},
-		{"served with a view of the second this call sent, recorded after its test began", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972005")) }, false, false, "", "", false, 200 * time.Millisecond, false, ""},
-		{"the second in its answer, served as recorded", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockAsRecorded(m) }, false, true, "0", "", false, 0, false, ""},
-		{"the second in its request and its answer, served as recorded", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockAsRecorded(m) }, false, true, "1791972000", "", false, 0, false, ""},
-		{"the second in its request and its answer, with a view of the second this call sent", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972005")) }, false, true, "1791972000", "", false, 0, false, ""},
+		{"served with a view of another second", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972004")) }, true, false, "", "", false, 0, ""},
+		{"served as recorded", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockAsRecorded(m) }, true, false, "", "", false, 0, ""},
+		{"served with a view of the second this call sent", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972005")) }, true, false, "", "", false, 0, ""},
+		{"served with no view", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMock(m) }, false, false, "", "", false, 0, ""},
+		{"served with a view of the second this call sent, which its own window holds in the recording alone", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972004")) }, false, false, "", "1791972004", false, 0, ""},
+		{"served with a view of the second this call sent, and again in the test", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972005")) }, false, false, "", "", true, 0, ""},
+		{"an expiry thirty days on, sent in the same second, with a view of the second this call sent", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1794564005")) }, false, false, "", "1794564005", false, 0, "1794564000"},
+		{"served with a view of the second this call sent, recorded after its test began", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972005")) }, false, false, "", "", false, 200 * time.Millisecond, ""},
+		{"the second in its answer, served as recorded", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockAsRecorded(m) }, false, true, "0", "", false, 0, ""},
+		{"the second in its request and its answer, served as recorded", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockAsRecorded(m) }, false, true, "1791972000", "", false, 0, ""},
+		{"the second in its request and its answer, with a view of the second this call sent", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972005")) }, false, true, "1791972000", "", false, 0, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h, n, opts := learnOn(t)
-			if tc.off {
-				t.Setenv(provenswitch.Env, "0")
-			}
 			tr := learn.NewTracker()
 			tr.SetClientTests(true)
 			tr.SetAppClock(appClock)

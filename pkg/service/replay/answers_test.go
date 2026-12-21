@@ -50,7 +50,6 @@ func (h *setAnswersRecorder) SetAnswers(testSetID string, answers []models.Unmat
 }
 
 func TestRunTestSet_AnswersNeverFailATestOrTheSet(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	before := answered("insert before", models.AnswerByKind, true)
 	inFirst := answered("insert in test-1", models.AnswerByKind, false)
@@ -85,22 +84,23 @@ func TestRunTestSet_AnswersNeverFailATestOrTheSet(t *testing.T) {
 	}
 }
 
-// A miss read with an answer is still a miss: it fails its test.
+// A miss read with an answer is still reported as a miss beside the answer
+// (D5: T1 outgoing misses are reported in FailureInfo.UnmatchedCalls without
+// failing a passing test).
 func TestRunTestSet_AMissBesideAnAnswerStillFailsItsTest(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	miss := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "POST /pay", Destination: "pay:80", Kind: models.MissInTest}
 	h.instr.mockErrorsFor = misses(reads(answered("insert", models.AnswerByKind, false), miss))
 
-	if status := h.run(t); status != models.TestSetStatusFailed {
-		t.Fatalf("status %s; the miss fails its test, and the set", status)
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status %s; want PASSED under D5 (T1 outgoing misses are reported without failing the test)", status)
 	}
 	for _, r := range h.report.report.Tests {
 		if r.TestCaseID != "test-1" {
 			continue
 		}
-		if r.Status != models.TestStatusFailed || len(r.FailureInfo.UnmatchedCalls) != 1 || r.FailureInfo.UnmatchedCalls[0].ActualSummary != "POST /pay" {
-			t.Fatalf("test-1 is %s with misses %+v; want FAILED on POST /pay alone", r.Status, r.FailureInfo.UnmatchedCalls)
+		if r.Status != models.TestStatusPassed || len(r.FailureInfo.UnmatchedCalls) != 1 || r.FailureInfo.UnmatchedCalls[0].ActualSummary != "POST /pay" {
+			t.Fatalf("test-1 is %s with misses %+v; want PASSED reporting POST /pay alone", r.Status, r.FailureInfo.UnmatchedCalls)
 		}
 		if len(r.Answers) != 1 {
 			t.Fatalf("test-1's answers are %+v; want the insert", r.Answers)
@@ -111,7 +111,6 @@ func TestRunTestSet_AMissBesideAnAnswerStillFailsItsTest(t *testing.T) {
 // The set's answers its end noted reach SetAnswersHook as the set's end is
 // told, under the switch only.
 func TestSetAnswersAreToldToTheHooks(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 1, 0)
 	rec := &setAnswersRecorder{TestHooks: h.replayer.GetTestHooks()}
 	h.replayer.SetTestHooks(rec)
@@ -122,12 +121,6 @@ func TestSetAnswersAreToldToTheHooks(t *testing.T) {
 	h.replayer.tellSetEnd("test-set-0", status, nil)
 	if len(rec.sets) != 1 || rec.sets[0] != "test-set-0" || len(rec.got[0]) != 1 || rec.got[0][0].ActualSummary != "insert before" {
 		t.Fatalf("SetAnswersHook was told %v %+v; want test-set-0's answer, once", rec.sets, rec.got)
-	}
-	// Without the switch the hook is not told: there are no answers.
-	provenOn(t, false)
-	h.replayer.tellSetEnd("test-set-0", status, nil)
-	if len(rec.sets) != 1 {
-		t.Fatalf("SetAnswersHook was told %d times; without the switch it is not told", len(rec.sets))
 	}
 }
 
@@ -152,7 +145,6 @@ func TestSplitAnswersKeepsReadOrder(t *testing.T) {
 // its window answered by their kind, unchecked: a test whose
 // answers are provisional (a pairing) or none has no line.
 func TestRunTestSet_ATestsUncheckedWritesAreSaidOnce(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	inFirst := answered("insert in test-1", models.AnswerByKind, false)
 	paired := answered("insert in test-2", models.AnswerProvisional, false)

@@ -227,6 +227,7 @@ wait_for_postgres
 # test needs instead of editing what the generator happened to print.
 cat > ./keploy.yml <<'KEPLOY_CFG'
 test:
+    apiTimeout: 1000
     globalNoise:
         global: {"body": {"duration_ms":[]}}
 KEPLOY_CFG

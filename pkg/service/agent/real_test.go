@@ -206,7 +206,6 @@ func TestSetRealDepsNeedsAProxyThatRelaysThem(t *testing.T) {
 // case ran (before the first, between two) touched no case, and is the
 // run's.
 func TestKeployTestCasesCarryTheirRealRows(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	a, p := realAgent(t, models.MODE_TEST)
 	ctx := context.Background()
 	p.tracker.Incomplete(realdeps.Origin{}, "10.0.0.6:443", "the app's start-up") // before the first case: the run's

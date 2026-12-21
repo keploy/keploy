@@ -536,20 +536,15 @@ func pruneKeeps(mock *models.Mock, mockNames map[string]models.MockState, pruneB
 		return true
 	}
 	if st, ok := mockNames[mock.Name]; ok {
-		// Persist any request-body noise detected during schema-based
-		// auto-replay matching (config.Test.SchemaNoiseDetection) onto the
-		// disk-read mock before it is re-written. Stored uniformly on the
-		// kind-agnostic MockSpec.ReqBodyNoise for every parser (HTTP included).
-		// The learn step's variables ride the same way (mergeLearned); the
-		// variables bound at this mock by others were written by
+		// Stored uniformly on the kind-agnostic MockSpec.ReqBodyNoise for every
+		// parser (HTTP included). The learn step's variables ride the same way
+		// (mergeLearned); the variables bound at this mock by others were written by
 		// PersistLearned, before any prune.
 		mergeLearned(mock, st, nil)
 		return true
 	}
-	// Session read-through mocks (deduplicated read-only cache-warming calls)
-	// may not be consumed in every batch or subset replay, so RemoveUnusedMocks
-	// must retain them for future cold-cache replays. Checked AFTER mergeLearned
-	// so noise learned on a consumed read-through mock is still persisted.
+	// Checked AFTER mergeLearned so noise learned on a consumed read-through mock
+	// is still persisted.
 	if mock.IsReadThrough() {
 		return true
 	}

@@ -231,19 +231,12 @@ func TestStrictSigV4ReadsAPresignedURL(t *testing.T) {
 // The payload hash leaves the switched static list; without the switch every
 // header stays on the static list, as before.
 func TestStrictSigV4ThePayloadHashLeavesTheSwitchedList(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	for _, h := range models.PayloadHashHeaders {
 		if _, ok := models.ProvenFlakyHeaderNoise()[h]; ok {
 			t.Fatalf("%s is still on the switched static list", h)
 		}
 		if _, ok := flakyHeaderNoise()[h]; ok {
 			t.Fatalf("under the switch decode still treats %s as noise", h)
-		}
-	}
-	t.Setenv("KEPLOY_PROVEN", "")
-	for _, h := range models.PayloadHashHeaders {
-		if _, ok := flakyHeaderNoise()[h]; !ok {
-			t.Fatalf("without the switch %s left the static list", h)
 		}
 	}
 }
@@ -294,7 +287,6 @@ func TestStrictSigV4ALearnedAuthorizationKeepsTheScope(t *testing.T) {
 // Content-Encoding, and the payload hash is checked against that: a SigV4
 // call whose body the client gzipped is served under the switch.
 func TestDecodeHTTPChecksThePayloadHashAgainstTheBodyAsSent(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	body := `{"id":"a-1"}`
 	var gz bytes.Buffer
 	w := gzip.NewWriter(&gz)

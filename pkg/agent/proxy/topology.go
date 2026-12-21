@@ -7,7 +7,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-// TopologySink is told, under the proven switch, where the run's calls to
+// TopologySink is told, where the run's calls to
 // local listeners went (models.LiveRow, models.MockedRow; design v14 §3.1):
 // the agent's wire, which knows the test open at the moment and names it on
 // the row. Both are called on a connection's own goroutine, LIVE once for each

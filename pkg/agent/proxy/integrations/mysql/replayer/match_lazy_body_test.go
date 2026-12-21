@@ -120,10 +120,11 @@ func replayCorporaPerEngine(t *testing.T, seeds int64, sizes []int, sides [2]str
 			}
 			judged++
 			learned, rejected := tallies[i].learned.Load(), tallies[i].rejected.Load()
-			// Under strict, the drift detection learns from is a miss instead.
-			detects, stricts := ne.name == "detect", strings.Contains(ne.name, "strict")
-			if detects != (learned > 0) || stricts != (rejected > 0) {
-				t.Errorf("noise %s: %d commands learned noise and strict rejected candidates on %d", ne.name, learned, rejected)
+			// Under exact serving (the sole shipping path), un-noised drift is
+			// rejected under every noise setting and legacy detect-on-fallback
+			// never learns (proven Learn persists noise instead).
+			if learned != 0 || rejected == 0 {
+				t.Errorf("noise %s: %d commands learned noise and exact serving rejected candidates on %d (want learned==0, rejected>0)", ne.name, learned, rejected)
 			}
 		}
 		// With no -run or -skip, every subtest ran: every setting is judged.
@@ -246,16 +247,23 @@ func TestCommandBuildsItsBodyOnlyForStrictOrDetection(t *testing.T) {
 			want = 0
 		}
 		for _, tc := range []struct {
-			name string
-			req  mysql.Request
+			name      string
+			req       mysql.Request
+			driftBody bool
 		}{
-			{"COM_QUERY", queryReq(keyedSetText(77))},
-			{"COM_STMT_EXECUTE of a statement with 20 recordings", executeReq(8, "k3")},
-			{"COM_STMT_EXECUTE whose parameter drifted", executeReq(8, "never-recorded")},
+			{"COM_QUERY", queryReq(keyedSetText(77)), false},
+			{"COM_STMT_EXECUTE of a statement with 20 recordings", executeReq(8, "k3"), false},
+			{"COM_STMT_EXECUTE whose parameter drifted", executeReq(8, "never-recorded"), true},
 		} {
 			_, built := s.matchBody(context.Background(), tc.req, ne.eng(), false)
-			if built != want {
-				t.Errorf("noise %s, %s: built the live body %d times, want %d", ne.name, tc.name, built, want)
+			wantRow := want
+			if tc.driftBody {
+				// Drifted EXECUTE always checks allowsDrift (once) even when
+				// no external strict/detection engine is attached.
+				wantRow = 1
+			}
+			if built != wantRow {
+				t.Errorf("noise %s, %s: built the live body %d times, want %d", ne.name, tc.name, built, wantRow)
 			}
 		}
 	}

@@ -102,7 +102,7 @@ APPCMD="./daemonapp app 127.0.0.1:$APP 127.0.0.1:$UP"
 
 echo "== 1. record =="
 start_upstream up-record.log
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" record -c "$APPCMD" \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$APPCMD" \
     --generateGithubActions=false --disable-tele >record.log 2>&1 </dev/null &
 REC_PID=$!
 wait_listen "$APP" "$REC_PID" || { echo "::error::the app did not start under keploy record"; tail -30 record.log; exit 1; }
@@ -121,7 +121,7 @@ done
 
 echo "== 2. replay, the upstream up =="
 start_upstream up-replay.log
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "$APPCMD" \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "$APPCMD" \
     --delay 2 --generateGithubActions=false --disable-tele >replay.log 2>&1 </dev/null
 RC=$?
 verify_ran 1 replay.log || FAIL=$((FAIL + 1))
@@ -166,7 +166,7 @@ case "\$(cat "$WORK/server.ready")" in listen*) cat "$WORK/server.ready"; echo; 
 EOF
 hits() { grep -cx /hi "$HITS" 2>/dev/null || echo 0; }
 mock_run() {
-    sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" mock record -c "sh $WORK/fixture.sh" --name "$1" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" mock record -c "sh $WORK/fixture.sh" --name "$1" \
         --disable-tele >"$1.log" 2>&1 </dev/null
 }
 # Two runs, one after the other: the second's daemon listens on the port the
@@ -198,7 +198,7 @@ DAPP="env DAEMON_SRV=127.0.0.1:$DSRV DEAF=1 ../daemonapp app 127.0.0.1:$APP 127.
 mkdir -p "$WORK/sets" && cd "$WORK/sets" || exit 1
 start_upstream up-sets.log
 for set in 0 1; do
-    sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" record -c "$DAPP" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$DAPP" \
         --generateGithubActions=false --disable-tele >"record-$set.log" 2>&1 </dev/null &
     REC_PID=$!
     wait_listen "$APP" "$REC_PID" || { fail "set $set: the app did not start under keploy record"; tail -30 "record-$set.log"; break; }
@@ -216,7 +216,7 @@ for set in 0 1; do
     if listening "$DSRV"; then fail "record $set: the daemon still listens on $DSRV after the recording"; fi
 done
 stop_upstream
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "$DAPP" \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "$DAPP" \
     --delay 2 --generateGithubActions=false --disable-tele >replay-sets.log 2>&1 </dev/null
 RC=$?
 verify_ran 1 replay-sets.log || FAIL=$((FAIL + 1))

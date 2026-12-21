@@ -10,7 +10,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -293,7 +292,7 @@ func TestKeployYmlPatternWinsOverDetectedNoise(t *testing.T) {
 				t.Fatalf("strict enforcement allowed a value outside the pattern over learned %v", m.Spec.ReqBodyNoise)
 			}
 			db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-			ok, _, _, err := newHTTP().match(context.Background(), sent("/x", ct, c.call), db, noise.Header, noise.Body, noise.URL, true, false, true, true, true)
+			ok, _, _, err := newHTTP().match(context.Background(), sent("/x", ct, c.call), db, noise.Header, noise.Body, noise.URL, true)
 			if err != nil || ok {
 				t.Fatalf("served %v (err %v) a value outside the pattern over learned %v", ok, err, m.Spec.ReqBodyNoise)
 			}
@@ -333,7 +332,6 @@ func TestAWholeFieldEntryKeepsLearnedTypeEnforcement(t *testing.T) {
 // header, even where noise was learned. Before, the learned noise put the
 // recorded value back there and the call was served.
 func TestTheVariablePassHoldsKeployYmlPatternsOverLearnedNoise(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const recBody = `{"id":"ord-rec","ts":"t1","o":{"ts":"t1"},"items":[{"ts":"t1"}]}`
 	call := func(ts, ots, its, rq string) *req {
 		r := liveReq("POST", "/orders", `{"id":"ord-live","ts":"`+ts+`","o":{"ts":"`+ots+`"},"items":[{"ts":"`+its+`"}]}`)
@@ -369,7 +367,7 @@ func TestTheVariablePassHoldsKeployYmlPatternsOverLearnedNoise(t *testing.T) {
 				models.MockVariables{"orderId": bindV("ord-rec", "body.id", "body.id")}), 1)
 			m.Spec.HTTPReq.Header["X-Request-Id"] = "rq-1"
 			m.Spec.ReqBodyNoise = map[string][]string{c.learned: {}}
-			ok, _, _, err := newHTTP().match(context.Background(), c.call, &varDb{perTest: []*models.Mock{m}}, c.headerNoise, requestBodyNoise(c.bodyNoise).Body, nil, true, false, false, true, true)
+			ok, _, _, err := newHTTP().match(context.Background(), c.call, &varDb{perTest: []*models.Mock{m}}, c.headerNoise, requestBodyNoise(c.bodyNoise).Body, nil, true)
 			if err != nil {
 				t.Fatal(err)
 			}

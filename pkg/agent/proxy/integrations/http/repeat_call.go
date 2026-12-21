@@ -8,7 +8,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // repeatOfAnswered is, for a request no mock answered, the per-test recording
@@ -78,9 +77,8 @@ func ownRecordingUnder(mockDb integrations.MockMemDb, keys []string) bool {
 		return ownRecordingInRead(mockDb, keys)
 	}
 	ix := ownKeyIndexes[0]
-	if provenswitch.On() {
-		ix = ownKeyIndexes[1]
-	}
+	ix = ownKeyIndexes[1]
+
 	// What the whole read keeps (ownRecordingInRead): not spent, and the
 	// open test's own; in a store that does not tell, every recording of
 	// its per-test read is (openTestOwner).
@@ -108,7 +106,7 @@ func ownRecordingUnder(mockDb integrations.MockMemDb, keys []string) bool {
 
 // ownKeyIndexes file the HTTP recordings of a store's per-test tier under
 // their request keys (recordedRequestKeys), one index for each setting of
-// the proven switch, [0] off and [1] on: the keys of a recording whose learn
+// exact serving, [0] off and [1] on: the keys of a recording whose learn
 // step read the application's clock in its path differ between the two
 // (requestKeysIn). A call reads the index of the setting it runs under, so
 // what an index files depends on the recording alone (integrations.MockIndex).
@@ -196,11 +194,11 @@ func markRepeat(report *models.MockMismatchReport, a integrations.AnsweredCall, 
 // madeOutsideTests reports whether db says a, an earlier answered recording,
 // is one made outside every test: one no test lists, by keploy mock replay's
 // scope table (integrations.InPool), known only once the replay sent it.
-// Under the proven switch alone: without it a test is served such a
+// alone: without it a test is served such a
 // recording as it is between tests, so the note's word on why it was not
 // (models.RepeatNote.OutsideTests) would not hold.
 func madeOutsideTests(db integrations.MockMemDb, a integrations.AnsweredCall) bool {
-	if a.Mock == nil || !provenswitch.On() {
+	if a.Mock == nil {
 		return false
 	}
 	pool, known := integrations.InPool(db, a.Mock)

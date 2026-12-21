@@ -28,7 +28,6 @@ const recordingKill = "keploy stopped the application at the recording's end and
 // the set not judged, naming the recording's kill and the call, instead of
 // failing it. Without such a call the set is judged as any other.
 func TestRunTestSet_ACallAfterTheLastTestOfARecordingItsStopCutIsNotJudged(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.testSetConf = cutRecordingConf{why: recordingKill}
 	var reads atomic.Int32

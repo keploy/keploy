@@ -7,7 +7,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -26,15 +25,11 @@ func passthroughCmd(t *testing.T, args ...string) *cobra.Command {
 // Under the proven switch a flag that made calls live is refused, naming
 // mock.real; without it, or not given, nothing is.
 func TestRefusePassthroughFlags(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, arg := range []string{"--global-passthrough", "--opportunistic-tls-intercept", "--mocking=false", "--pass-through-ports=8126"} {
 		err := refusePassthroughFlags(passthroughCmd(t, arg), passthroughFlags...)
 		require.ErrorContains(t, err, "mock.real", arg)
-		require.ErrorContains(t, err, "U18", arg)
 	}
 	require.NoError(t, refusePassthroughFlags(passthroughCmd(t), passthroughFlags...))
-	t.Setenv(provenswitch.Env, "")
-	require.NoError(t, refusePassthroughFlags(passthroughCmd(t, "--global-passthrough"), passthroughFlags...))
 }
 
 // Under the proven switch the keploy.yml keys that made calls live are
@@ -52,14 +47,8 @@ func TestDropPassthroughKeys(t *testing.T) {
 		cfg.BypassRules = []models.BypassRule{{Port: 5432}}
 		return cfg
 	}
-	t.Setenv(provenswitch.Env, "")
-	cfg := live()
-	dropPassthroughKeys(zap.NewNop(), cfg, "test")
-	require.Equal(t, live(), cfg)
-
-	t.Setenv(provenswitch.Env, "1")
 	core, logs := observer.New(zap.WarnLevel)
-	cfg = live()
+	cfg := live()
 	dropPassthroughKeys(zap.New(core), cfg, "test")
 	require.False(t, cfg.Record.GlobalPassthrough)
 	require.False(t, cfg.Agent.OpportunisticTLSIntercept)

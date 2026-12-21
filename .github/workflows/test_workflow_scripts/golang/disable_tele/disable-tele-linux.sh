@@ -166,7 +166,7 @@ record() {
     shift
     mkdir -p "$WORK/$name" && cd "$WORK/$name" || exit 1
     LEG_FROM="$(mark "$name-start")" || exit 1
-    sudo env -u KEPLOY_PROVEN "${SUDO_ENV[@]}" "${env[@]}" PATH="$PATH" "$RECORD_BIN" record -c "$APP_CMD" "${MODE_FLAGS[@]}" "$@" \
+    sudo env "${SUDO_ENV[@]}" "${env[@]}" PATH="$PATH" "$RECORD_BIN" record -c "$APP_CMD" "${MODE_FLAGS[@]}" "$@" \
         --generateGithubActions=false >"record.log" 2>&1 </dev/null &
     REC_PID=$!
     # Ready is the app's answer, not its port: in Docker the published port
@@ -240,7 +240,7 @@ crash() {
     shift 2
     mkdir -p "$WORK/$name" && cd "$WORK/$name" || exit 1
     LEG_FROM="$(mark "$name-start")" || exit 1
-    sudo env -u KEPLOY_PROVEN "${SUDO_ENV[@]}" KEPLOY_E2E_CRASH="$where" PATH="$PATH" "$WORK/keploy-crash" record -c "$APP_CMD" "$@" \
+    sudo env "${SUDO_ENV[@]}" KEPLOY_E2E_CRASH="$where" PATH="$PATH" "$WORK/keploy-crash" record -c "$APP_CMD" "$@" \
         --generateGithubActions=false >"record.log" 2>&1 </dev/null
     # The window closes once the agent is gone too: a crashed agent reports
     # (and resolves the host) before it exits, and the CLI may return first.

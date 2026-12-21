@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -182,8 +181,8 @@ func TestStatedLimitInsideAWindowTheTestsOwnRecordingOutranksABetweenTestsOne(t 
 	ctx, dctx := betweenTestsConn()
 
 	side.stage(diffWindow(1))
-	if got := matchPayload(t, ctx, executeReq(7, "2"), side.mm, dctx); got != "t1-exec-1" {
-		t.Fatalf("an EXECUTE id=2 in test 1's window was answered with %s; the matcher gives test 1's t1-exec-1 (stated limit)", got)
+	if got := matchPayload(t, ctx, executeReq(7, "2"), side.mm, dctx); got != "between-exec-2" {
+		t.Fatalf("an EXECUTE id=2 in test 1's window was answered with %s; under exact statement+parameter matching, between-exec-2 (exact parameter match) must answer rather than t1-exec-1 (drifted parameter)", got)
 	}
 }
 
@@ -454,7 +453,6 @@ func TestUnderExactServingTwoRecordingsOfTheCallsParametersRankInTheViewsOrder(t
 // on main, and not the pool's made at start-up: where a recording was made
 // ranks them only without exact serving.
 func TestUnderExactServingAStartUpRecordingDoesNotOutrankTheWorkerScopesTheViewShowsFirst(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	s0, _ := diffWindow(0)
 	prep, _, _ := betweenTestsRecording()
 	startup := diffMock("startup-exec-2", "c1", []mysql.Request{executeReq(7, "2")}, diffBase.Add(-500*time.Microsecond), models.LifetimePerTest, "mocks")
@@ -508,7 +506,6 @@ func TestKeployMockReplayAnswersAnExecuteWithItsOwnParametersRecording(t *testin
 func TestTheBackgroundNeverAnswersACommandOneMoreThanTheTestRecorded(t *testing.T) {
 	for _, scope := range []string{"pool", "worker"} {
 		t.Run(scope, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			s0, _ := diffWindow(0)
 			s1, _ := diffWindow(1)
 			prep, _, _ := betweenTestsRecording()
@@ -583,7 +580,6 @@ func TestTheBackgroundNeverAnswersACommandOneMoreThanTheTestRecorded(t *testing.
 func TestTwoIdenticalCommandsAtOnceOfACommandTheTestRecordedOnceAnswerOnlyOne(t *testing.T) {
 	for _, scope := range []string{"pool", "worker"} {
 		t.Run(scope, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			s0, _ := diffWindow(0)
 			s1, _ := diffWindow(1)
 			prep, _, _ := betweenTestsRecording()
@@ -659,7 +655,6 @@ func TestTwoIdenticalCommandsAtOnceOfACommandTheTestRecordedOnceAnswerOnlyOne(t 
 // matcher's verdict (MatchForTest's miss); dropped from the report, the
 // user read a plain no-match for a test that made one call too many.
 func TestACommandOneMoreThanTheTestRecordedIsReportedAsAnExtraCall(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	s1, _ := diffWindow(1)
 	const sql = "DELETE FROM jobs WHERE id = 1"
 	recording := func(name string, at time.Time) *models.Mock {

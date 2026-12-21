@@ -182,7 +182,7 @@ replay() {
   sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${env[@]}" "$RECORD_BIN" test -c "docker compose up" --container-name "$APP" \
     --delay 5 "$@" --disable-tele --disable-ansi > "$log" 2>&1
   rc=$?
-  verify_ran "$(proven_of "${env[@]}")" "$log" || FAIL=$((FAIL + 1))
+  verify_ran 1 "$log" || FAIL=$((FAIL + 1))
   cleanup
   REPORT_STATUS=$(sudo sh -c 'cat keploy/reports/test-run-*/test-set-0-report.yaml 2>/dev/null' | sed -n 's/^status: //p' | tail -n 1)
   REPLAY_RC=$rc
@@ -199,17 +199,14 @@ if grep -q "cannot be replayed" remapped-record.log; then
   echo "FAIL: remapped: record warned that the tests cannot be replayed, while replay sends them to host port $HP"
   grep "cannot be replayed" remapped-record.log; FAIL=1
 fi
-for leg in "remapped-off" "remapped-on KEPLOY_PROVEN=1"; do
-  set -- $leg
-  replay "$@"
-  [ "$REPORT_STATUS" = PASSED ] && [ "$REPLAY_RC" -eq 0 ] ||
-    { echo "FAIL: $1: want the set PASSED and exit 0"; tail -60 "$1-test.log"; FAIL=1; }
-  n=$(grep -cF "$(redirect_line "$HP")" "$1-test.log")
-  [ "$n" -eq 1 ] || { echo "FAIL: $1: said the redirect $n times, want once"; FAIL=1; }
-  if grep -q "cannot be reached from the host" "$1-test.log"; then
-    echo "FAIL: $1: a test was said to be unreachable"; grep "cannot be reached" "$1-test.log" | head -3; FAIL=1
-  fi
-done
+replay remapped
+[ "$REPORT_STATUS" = PASSED ] && [ "$REPLAY_RC" -eq 0 ] ||
+  { echo "FAIL: remapped: want the set PASSED and exit 0"; tail -60 "remapped-test.log"; FAIL=1; }
+n=$(grep -cF "$(redirect_line "$HP")" "remapped-test.log")
+[ "$n" -eq 1 ] || { echo "FAIL: remapped: said the redirect $n times, want once"; FAIL=1; }
+if grep -q "cannot be reached from the host" "remapped-test.log"; then
+  echo "FAIL: remapped: a test was said to be unreachable"; grep "cannot be reached" "remapped-test.log" | head -3; FAIL=1
+fi
 
 echo "== 2. published as itself =="
 P=$(free_port) || exit 1

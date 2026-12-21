@@ -2,7 +2,7 @@
 // record or mock (design v14 §3.2, rule 12: capture is never silent): a TLS
 // client that rejected keploy's certificate, a STARTTLS upgrade keploy could
 // not make, and each later kind. The agent adds these counts to the ones its
-// hooks keep (Agent.CaptureLosses), and under the proven switch every test
+// hooks keep (Agent.CaptureLosses), and every test
 // that ends after a loss is charged with it -- but for a test's own kinds
 // (models.CaptureLossKind.PerTest), charged to the test they happened in.
 package captureloss

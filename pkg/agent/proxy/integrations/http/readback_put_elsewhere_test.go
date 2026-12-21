@@ -21,7 +21,7 @@ func kpIndex(by string) string {
 // kpBetween runs the PUT, then c (recorded as rec, at the given offset of
 // the recording), then the GET of the record, and returns what the GET
 // answered. before puts c before the PUT instead.
-func kpBetween(t *testing.T, proven string, bodyNoise map[string][]string, rec *models.Mock, c *req, before bool) string {
+func kpBetween(t *testing.T, bodyNoise map[string][]string, rec *models.Mock, c *req, before bool) string {
 	t.Helper()
 	m := kpMocks(kpGetAnswer(kpRecKey, kpRecBy, kpRecNano))
 	put := live("PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpLiveBy, kpLiveNano), kpVault)
@@ -30,7 +30,7 @@ func kpBetween(t *testing.T, proven string, bodyNoise map[string][]string, rec *
 	if before {
 		mocks, calls = []*models.Mock{rec, m[0], m[1]}, []*req{c, put, get}
 	}
-	_, served := kpRunWith(t, proven, bodyNoise, nil, mocks, calls)
+	_, served := kpRunWith(t, bodyNoise, nil, mocks, calls)
 	return served[2].Spec.HTTPResp.Body
 }
 
@@ -46,27 +46,25 @@ func TestReadBackOfAPutStopsWhereAnotherURLMayHaveWrittenIt(t *testing.T) {
 	want := kpGetAnswer(kpRecKey, kpRecBy, kpLiveNano)
 	owner := func(by string) string { return `{"owner":"` + by + `"}` }
 	text := map[string]string{"Content-Type": "text/plain", "X-Vault-Request": "true"}
-	for _, proven := range []string{"1", "0"} {
-		t.Run("proven="+proven+"/a-delete-endpoint-sent-as-recorded", func(t *testing.T) {
-			rec := learnRecorded("mock-2", 1200*time.Millisecond, "DELETE", kpOwners(kpRecBy), "", kpVault, `{}`)
-			if got := kpBetween(t, proven, nil, rec, live("DELETE", kpOwners(kpRecBy), "", kpVault), false); got != want {
-				t.Fatalf("a GET after a DELETE that named the recorded account answered\n%s\nwant\n%s", got, want)
-			}
-		})
-		t.Run("proven="+proven+"/a-post-to-another-url-sent-another-value", func(t *testing.T) {
-			rec := learnRecorded("mock-2", 1200*time.Millisecond, "POST", "/v1/sys/owners/transfer", owner(kpRecBy), kpVault, `{}`)
-			c := live("POST", "/v1/sys/owners/transfer", owner(other), kpVault)
-			if got := kpBetween(t, proven, map[string][]string{"owner": {}}, rec, c, false); got != want {
-				t.Fatalf("a GET after a POST to another URL that sent another account answered\n%s\nwant\n%s", got, want)
-			}
-		})
-		t.Run("proven="+proven+"/a-text-body-sent-as-recorded", func(t *testing.T) {
-			rec := learnRecorded("mock-2", 1200*time.Millisecond, "POST", "/v1/sys/owners/reset", "owner "+kpRecBy, text, `{}`)
-			if got := kpBetween(t, proven, nil, rec, live("POST", "/v1/sys/owners/reset", "owner "+kpRecBy, text), false); got != want {
-				t.Fatalf("a GET after a POST whose text body held the recorded account answered\n%s\nwant\n%s", got, want)
-			}
-		})
-	}
+	t.Run("a-delete-endpoint-sent-as-recorded", func(t *testing.T) {
+		rec := learnRecorded("mock-2", 1200*time.Millisecond, "DELETE", kpOwners(kpRecBy), "", kpVault, `{}`)
+		if got := kpBetween(t, nil, rec, live("DELETE", kpOwners(kpRecBy), "", kpVault), false); got != want {
+			t.Fatalf("a GET after a DELETE that named the recorded account answered\n%s\nwant\n%s", got, want)
+		}
+	})
+	t.Run("a-post-to-another-url-sent-another-value", func(t *testing.T) {
+		rec := learnRecorded("mock-2", 1200*time.Millisecond, "POST", "/v1/sys/owners/transfer", owner(kpRecBy), kpVault, `{}`)
+		c := live("POST", "/v1/sys/owners/transfer", owner(other), kpVault)
+		if got := kpBetween(t, map[string][]string{"owner": {}}, rec, c, false); got != want {
+			t.Fatalf("a GET after a POST to another URL that sent another account answered\n%s\nwant\n%s", got, want)
+		}
+	})
+	t.Run("a-text-body-sent-as-recorded", func(t *testing.T) {
+		rec := learnRecorded("mock-2", 1200*time.Millisecond, "POST", "/v1/sys/owners/reset", "owner "+kpRecBy, text, `{}`)
+		if got := kpBetween(t, nil, rec, live("POST", "/v1/sys/owners/reset", "owner "+kpRecBy, text), false); got != want {
+			t.Fatalf("a GET after a POST whose text body held the recorded account answered\n%s\nwant\n%s", got, want)
+		}
+	})
 }
 
 // The read-back holds over the calls to other URLs that wrote what the PUT
@@ -77,54 +75,52 @@ func TestReadBackOfAPutStopsWhereAnotherURLMayHaveWrittenIt(t *testing.T) {
 // naming the recorded account, a call that named it before the PUT, and a
 // PUT to the record's URL the store refused (it stored nothing).
 func TestReadBackOfAPutHoldsOverCallsElsewhereThatKeepTheRecord(t *testing.T) {
-	for _, proven := range []string{"1", "0"} {
-		whole := func(by string) string { return `{"data":{"cid":"keploy.io","createdBy":"` + by + `"}}` }
-		for _, c := range []struct {
-			name, answer string
-			body         func(by string) string
-		}{
-			{"whole", `{"data":{"version":1}}`, whole},
-			{"email", `{"data":{"version":1}}`, func(by string) string { return `{"data":{"cid":"keploy.io","email":"sa-` + by + `@keploy.io.svc"}}` }},
-			// An answer is what the store said, not what the call wrote.
-			{"answered-with-the-recorded-account", `{"data":{"owner":"` + kpRecBy + `","version":1}}`, whole},
-		} {
-			body := c.body
-			t.Run("proven="+proven+"/an-index-put-of-this-runs-account/"+c.name, func(t *testing.T) {
-				rec := learnRecorded("mock-2", 1200*time.Millisecond, "PUT", kpIndex(kpRecBy), body(kpRecBy), kpVault, c.answer)
-				if got := kpBetween(t, proven, nil, rec, live("PUT", kpIndex(kpLiveBy), body(kpLiveBy), kpVault), false); got != kpLiveRecord {
-					t.Fatalf("a GET after the index's PUT answered\n%s\nwant what this run's PUT stored\n%s", got, kpLiveRecord)
-				}
-			})
-		}
-		for _, method := range []string{"GET", "HEAD", "OPTIONS"} {
-			t.Run("proven="+proven+"/a-read-of-another-url/"+method, func(t *testing.T) {
-				rec := learnRecorded("mock-2", 1200*time.Millisecond, method, kpOwners(kpRecBy), "", kpVault, `{}`)
-				if got := kpBetween(t, proven, nil, rec, live(method, kpOwners(kpRecBy), "", kpVault), false); got != kpLiveRecord {
-					t.Fatalf("a GET after a %s of another URL answered\n%s\nwant what this run's PUT stored", method, got)
-				}
-			})
-		}
-		t.Run("proven="+proven+"/another-host", func(t *testing.T) {
-			host := map[string]string{"Host": "other.test"}
-			rec := learnRecorded("mock-2", 1200*time.Millisecond, "DELETE", kpOwners(kpRecBy), "", host, `{}`)
-			if got := kpBetween(t, proven, nil, rec, live("DELETE", kpOwners(kpRecBy), "", host), false); got != kpLiveRecord {
-				t.Fatalf("a GET after a DELETE to another Host answered\n%s\nwant what this run's PUT stored", got)
-			}
-		})
-		t.Run("proven="+proven+"/before-the-put", func(t *testing.T) {
-			rec := learnRecorded("mock-2", 1100*time.Millisecond, "DELETE", kpOwners(kpRecBy), "", kpVault, `{}`)
-			if got := kpBetween(t, proven, nil, rec, live("DELETE", kpOwners(kpRecBy), "", kpVault), true); got != kpLiveRecord {
-				t.Fatalf("a GET after a DELETE before the PUT answered\n%s\nwant what this run's PUT stored", got)
-			}
-		})
-		t.Run("proven="+proven+"/a-refused-put-to-the-url", func(t *testing.T) {
-			cas := `{"data":{"createdBy":"` + kpRecBy + `"},"options":{"cas":0}}`
-			rec := kpStatus(learnRecorded("mock-2", 1200*time.Millisecond, "PUT", kpPath(kpRecKey), cas, kpVault, `{"errors":["check-and-set parameter did not match"]}`), 400)
-			if got := kpBetween(t, proven, nil, rec, live("PUT", kpPath(kpRecKey), cas, kpVault), false); got != kpLiveRecord {
-				t.Fatalf("a GET after a refused PUT that named the recorded account answered\n%s\nwant what the PUT before it stored", got)
+	whole := func(by string) string { return `{"data":{"cid":"keploy.io","createdBy":"` + by + `"}}` }
+	for _, c := range []struct {
+		name, answer string
+		body         func(by string) string
+	}{
+		{"whole", `{"data":{"version":1}}`, whole},
+		{"email", `{"data":{"version":1}}`, func(by string) string { return `{"data":{"cid":"keploy.io","email":"sa-` + by + `@keploy.io.svc"}}` }},
+		// An answer is what the store said, not what the call wrote.
+		{"answered-with-the-recorded-account", `{"data":{"owner":"` + kpRecBy + `","version":1}}`, whole},
+	} {
+		body := c.body
+		t.Run("an-index-put-of-this-runs-account/"+c.name, func(t *testing.T) {
+			rec := learnRecorded("mock-2", 1200*time.Millisecond, "PUT", kpIndex(kpRecBy), body(kpRecBy), kpVault, c.answer)
+			if got := kpBetween(t, nil, rec, live("PUT", kpIndex(kpLiveBy), body(kpLiveBy), kpVault), false); got != kpLiveRecord {
+				t.Fatalf("a GET after the index's PUT answered\n%s\nwant what this run's PUT stored\n%s", got, kpLiveRecord)
 			}
 		})
 	}
+	for _, method := range []string{"GET", "HEAD", "OPTIONS"} {
+		t.Run("a-read-of-another-url/"+method, func(t *testing.T) {
+			rec := learnRecorded("mock-2", 1200*time.Millisecond, method, kpOwners(kpRecBy), "", kpVault, `{}`)
+			if got := kpBetween(t, nil, rec, live(method, kpOwners(kpRecBy), "", kpVault), false); got != kpLiveRecord {
+				t.Fatalf("a GET after a %s of another URL answered\n%s\nwant what this run's PUT stored", method, got)
+			}
+		})
+	}
+	t.Run("another-host", func(t *testing.T) {
+		host := map[string]string{"Host": "other.test"}
+		rec := learnRecorded("mock-2", 1200*time.Millisecond, "DELETE", kpOwners(kpRecBy), "", host, `{}`)
+		if got := kpBetween(t, nil, rec, live("DELETE", kpOwners(kpRecBy), "", host), false); got != kpLiveRecord {
+			t.Fatalf("a GET after a DELETE to another Host answered\n%s\nwant what this run's PUT stored", got)
+		}
+	})
+	t.Run("before-the-put", func(t *testing.T) {
+		rec := learnRecorded("mock-2", 1100*time.Millisecond, "DELETE", kpOwners(kpRecBy), "", kpVault, `{}`)
+		if got := kpBetween(t, nil, rec, live("DELETE", kpOwners(kpRecBy), "", kpVault), true); got != kpLiveRecord {
+			t.Fatalf("a GET after a DELETE before the PUT answered\n%s\nwant what this run's PUT stored", got)
+		}
+	})
+	t.Run("a-refused-put-to-the-url", func(t *testing.T) {
+		cas := `{"data":{"createdBy":"` + kpRecBy + `"},"options":{"cas":0}}`
+		rec := kpStatus(learnRecorded("mock-2", 1200*time.Millisecond, "PUT", kpPath(kpRecKey), cas, kpVault, `{"errors":["check-and-set parameter did not match"]}`), 400)
+		if got := kpBetween(t, nil, rec, live("PUT", kpPath(kpRecKey), cas, kpVault), false); got != kpLiveRecord {
+			t.Fatalf("a GET after a refused PUT that named the recorded account answered\n%s\nwant what the PUT before it stored", got)
+		}
+	})
 }
 
 // putWrittenElsewhere passes over a call served that is no HTTP call (a

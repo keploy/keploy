@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/proxy/synhold"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -167,7 +166,6 @@ func replayLocalPorts(t *testing.T, mockMode bool, store *DiskMocks) func(dest s
 // the test command started reached. A Mock after the store keeps them; a
 // recording forgets them.
 func TestAPortReachedOnlyInsideATestIsRecordedUnderTheProvenSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	plain, kid, never := testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp")
 	decide := replayLocalPorts(t, true, localPortsStore(t, plain, kid))
 	if got := decide(plain); got != synhold.Accept {
@@ -195,7 +193,6 @@ func TestAPortReachedOnlyInsideATestIsRecordedUnderTheProvenSwitch(t *testing.T)
 // recording reaches nothing a previous replay's store reached, so a call to a
 // stopped one of those ports is not left to the record path).
 func TestAProxysMockKeepsTheSeededPortsAndItsRecordForgetsThem(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	isolateGlobalSyncMock(t)
 	plain, kid := testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp")
 	store := localPortsStore(t, plain, kid)
@@ -231,42 +228,12 @@ func TestAProxysMockKeepsTheSeededPortsAndItsRecordForgetsThem(t *testing.T) {
 // keploy test's handshake hold refuses no local connect, with the switch on or
 // off: the same store and staging accept every one of them, as before.
 func TestKeployTestAcceptsTheLocalPortsOfTheSameStore(t *testing.T) {
-	for _, on := range []string{"1", "0"} {
-		t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
-			plain, kid, never := testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp")
-			decide := replayLocalPorts(t, false, localPortsStore(t, plain, kid))
-			for _, dest := range []string{plain, kid, never} {
-				if got := decide(dest); got != synhold.Accept {
-					t.Fatalf("keploy test, %s: %v, want accept", dest, got)
-				}
-			}
-		})
-	}
-}
-
-// Without the switch a set's ports are, as before, only what its stagings
-// staged: the store seeds none, so a port reached only inside a test is
-// refused until a staging of its test's window stages its mock, and recorded
-// from then on.
-func TestWithoutTheSwitchThePortsAreOnlyWhatIsStaged(t *testing.T) {
-	t.Setenv(provenswitch.Env, "0")
-	plain, kid := testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp")
-	store := localPortsStore(t, plain, kid)
-	if seed, err := store.LoadDestinations(); err != nil || len(seed) != 0 {
-		t.Fatalf("the store keeps %d destinations (%v); want none of an HTTP service off the default MySQL ports", len(seed), err)
-	}
-	decide := replayLocalPorts(t, true, store)
-	if got := decide(plain); got != synhold.Refuse {
-		t.Fatalf("before its test's staging: %v, want refuse, as before", got)
-	}
-	inTest, err := store.LoadWindow(time.Unix(15, 0), time.Unix(22, 0))
-	if err != nil || len(inTest) != 1 {
-		t.Fatalf("the test's window holds %d mocks (%v); want its one", len(inTest), err)
-	}
-	recorded.add(inTest)
-	if got := decide(plain); got != synhold.Accept {
-		t.Fatalf("after its test's staging: %v, want accept", got)
+	plain, kid, never := testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp")
+	decide := replayLocalPorts(t, false, localPortsStore(t, plain, kid))
+	for _, dest := range []string{plain, kid, never} {
+		if got := decide(dest); got != synhold.Accept {
+			t.Fatalf("keploy test, %s: %v, want accept", dest, got)
+		}
 	}
 }
 
@@ -277,34 +244,26 @@ func TestWithoutTheSwitchThePortsAreOnlyWhatIsStaged(t *testing.T) {
 // the switch the store seeds no port from it: its connect is refused before
 // its test's staging, as before.
 func TestAStoredLocalMySQLDestinationIsARecordedPortOnlyUnderTheSwitch(t *testing.T) {
-	for _, on := range []string{"1", "0"} {
-		t.Run(provenswitch.Env+"="+on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
-			db := testnet.RefusedAddr(t, "tcp")
-			s, err := NewDiskMocks(zap.NewNop())
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = s.Close() })
-			inTest := perTestMockAt("db-in-test", 20)
-			inTest.Kind = models.MySQL
-			inTest.Spec.Metadata = map[string]string{"destAddr": db}
-			if err := s.Add(inTest); err != nil {
-				t.Fatal(err)
-			}
-			s.Finalize()
-			if seed, err := s.LoadDestinations(); err != nil || len(seed) != 1 {
-				t.Fatalf("the store keeps %d destinations (%v); want the MySQL one, once", len(seed), err)
-			}
-			decide := replayLocalPorts(t, true, s)
-			want := synhold.Refuse
-			if on == "1" {
-				want = synhold.Accept
-			}
-			if got := decide(db); got != want {
-				t.Fatalf("a stopped local MySQL the recording reached only inside a test, before its test's staging: %v, want %v", got, want)
-			}
-		})
+	db := testnet.RefusedAddr(t, "tcp")
+	s, err := NewDiskMocks(zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	inTest := perTestMockAt("db-in-test", 20)
+	inTest.Kind = models.MySQL
+	inTest.Spec.Metadata = map[string]string{"destAddr": db}
+	if err := s.Add(inTest); err != nil {
+		t.Fatal(err)
+	}
+	s.Finalize()
+	if seed, err := s.LoadDestinations(); err != nil || len(seed) != 1 {
+		t.Fatalf("the store keeps %d destinations (%v); want the MySQL one, once", len(seed), err)
+	}
+	decide := replayLocalPorts(t, true, s)
+	want := synhold.Accept
+	if got := decide(db); got != want {
+		t.Fatalf("a stopped local MySQL the recording reached only inside a test, before its test's staging: %v, want %v", got, want)
 	}
 }
 
@@ -314,30 +273,22 @@ func TestAStoredLocalMySQLDestinationIsARecordedPortOnlyUnderTheSwitch(t *testin
 // it did when keploy mock replay staged the whole recording. Without the
 // switch only its test's staging does.
 func TestAMockOfNoKnownDestinationInsideATestCountsForEveryPort(t *testing.T) {
-	for _, on := range []string{"1", "0"} {
-		t.Run(provenswitch.Env+"="+on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
-			local := testnet.RefusedAddr(t, "tcp")
-			s, err := NewDiskMocks(zap.NewNop())
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = s.Close() })
-			inTest := perTestMockAt("no-address-in-test", 20)
-			inTest.Kind = models.GENERIC
-			if err := s.Add(inTest); err != nil {
-				t.Fatal(err)
-			}
-			s.Finalize()
-			decide := replayLocalPorts(t, true, s)
-			want := synhold.Refuse
-			if on == "1" {
-				want = synhold.Accept
-			}
-			if got := decide(local); got != want {
-				t.Fatalf("a local port, beside a mock of no known destination recorded inside a test: %v, want %v", got, want)
-			}
-		})
+	local := testnet.RefusedAddr(t, "tcp")
+	s, err := NewDiskMocks(zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	inTest := perTestMockAt("no-address-in-test", 20)
+	inTest.Kind = models.GENERIC
+	if err := s.Add(inTest); err != nil {
+		t.Fatal(err)
+	}
+	s.Finalize()
+	decide := replayLocalPorts(t, true, s)
+	want := synhold.Accept
+	if got := decide(local); got != want {
+		t.Fatalf("a local port, beside a mock of no known destination recorded inside a test: %v, want %v", got, want)
 	}
 }
 
@@ -357,7 +308,6 @@ func TestAPortAlsoReachedAsAnOutsideDependencyIsNoChild(t *testing.T) {
 		{"the started process's reach before the first test", 5},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			shared := testnet.RefusedAddr(t, "tcp")
 			s, err := NewDiskMocks(zap.NewNop())
 			if err != nil {
@@ -387,31 +337,26 @@ func TestAPortAlsoReachedAsAnOutsideDependencyIsNoChild(t *testing.T) {
 // off. A stopped local port the recording reached before the first test,
 // accepted while the set replays, is refused once a recording starts.
 func TestARecordingForgetsTheStagedPorts(t *testing.T) {
-	for _, on := range []string{"1", "0"} {
-		t.Run(provenswitch.Env+"="+on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
-			local := testnet.RefusedAddr(t, "tcp")
-			s, err := NewDiskMocks(zap.NewNop())
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = s.Close() })
-			boot := perTestMockAt("boot", 5)
-			boot.TestModeInfo.Lifetime = models.LifetimeSession
-			boot.Spec.Metadata = map[string]string{"destAddr": local}
-			if err := s.Add(boot); err != nil {
-				t.Fatal(err)
-			}
-			s.Finalize()
-			decide := replayLocalPorts(t, true, s)
-			if got := decide(local); got != synhold.Accept {
-				t.Fatalf("a stopped local port the staging staged: %v, want accept", got)
-			}
-			recorded.forget() // a Record
-			if got := decide(local); got != synhold.Refuse {
-				t.Fatalf("after a recording starts: %v, want refuse", got)
-			}
-		})
+	local := testnet.RefusedAddr(t, "tcp")
+	s, err := NewDiskMocks(zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	boot := perTestMockAt("boot", 5)
+	boot.TestModeInfo.Lifetime = models.LifetimeSession
+	boot.Spec.Metadata = map[string]string{"destAddr": local}
+	if err := s.Add(boot); err != nil {
+		t.Fatal(err)
+	}
+	s.Finalize()
+	decide := replayLocalPorts(t, true, s)
+	if got := decide(local); got != synhold.Accept {
+		t.Fatalf("a stopped local port the staging staged: %v, want accept", got)
+	}
+	recorded.forget() // a Record
+	if got := decide(local); got != synhold.Refuse {
+		t.Fatalf("after a recording starts: %v, want refuse", got)
 	}
 }
 
@@ -419,7 +364,6 @@ func TestARecordingForgetsTheStagedPorts(t *testing.T) {
 // by whether a process the test command started reached it, beside the
 // destinations' first mocks, each mock once.
 func TestLoadDestinationsKeepsTheFirstMockOfEachReachedPort(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	s, err := NewDiskMocks(zap.NewNop())
 	if err != nil {
 		t.Fatal(err)

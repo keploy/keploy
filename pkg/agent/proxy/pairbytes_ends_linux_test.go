@@ -15,7 +15,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // The application aborts a held connection (a reset: SO_LINGER 0, or a close
@@ -109,8 +108,6 @@ func TestTheProxysResetAfterTheBytesArrivedIsNoLoss(t *testing.T) {
 // tracked wrapper): a stale entry would be looked up at every end, forever,
 // and charged as lost once its sockets are gone.
 func TestTheAcceptLoopForgetsAPairedConnectionOnceItsHandlerIsDone(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	up, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

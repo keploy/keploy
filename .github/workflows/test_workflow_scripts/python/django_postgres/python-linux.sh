@@ -54,7 +54,7 @@ stop_recording() {
 dump_and_force_kill_if_stuck() {
     local record_pid="$1"
     (
-        sleep 15
+        sleep 120
         if [ -n "$record_pid" ] && kill -0 "$record_pid" 2>/dev/null; then
             # Find the keploy agent subprocess (child of the CLI)
             AGENT_PID="$(pgrep -P "$record_pid" -f 'keploy' 2>/dev/null || true)"

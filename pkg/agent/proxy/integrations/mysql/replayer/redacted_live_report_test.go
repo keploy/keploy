@@ -385,7 +385,7 @@ func TestMySQLLogsShowTheLiveStatementByItsShape(t *testing.T) {
 	}, {
 		name: "a value streamed to a statement, and the EXECUTE that binds one",
 		pool: []*models.Mock{preparedMock("mock-prepare", "0", 1, "SELECT name FROM users WHERE id = ? AND api_key = ?", stmtT0),
-			redacting(executedMock("mock-execute", 1, stmtT0.Add(time.Millisecond), "user row", "", "41", redactedPlaceholder))},
+			redacting(executedMock("mock-execute", 1, stmtT0.Add(time.Millisecond), "user row", "", "42", redactedPlaceholder))},
 		send: func(c mysqlClient) {
 			c.send(0, append([]byte{mysql.COM_STMT_PREPARE}, "SELECT name FROM users WHERE id = ? AND api_key = ?"...))
 			ok := c.read()

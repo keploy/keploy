@@ -19,7 +19,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap/zaptest"
 )
 
@@ -469,42 +468,37 @@ func runDecodeHTTPClientServer(t *testing.T, db integrations.MockMemDb, opts mod
 // if Read() is ever called, plus httptrace.Got100Continue asserting 100 Continue
 // is NEVER written before serving the recorded 413 mock.
 func TestDecodeHTTP_ExpectContinueRefused413_EndToEnd(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			m := newRefused413Mock("mock-413-169", "http://127.0.0.1:9101/early?i=169", 65536, `{"early":"169"}`, true)
-			db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
-			cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
+	m := newRefused413Mock("mock-413-169", "http://127.0.0.1:9101/early?i=169", 65536, `{"early":"169"}`, true)
+	db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
+	cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
 
-			poison := &poisonBodyReader{}
-			var got100 atomic.Bool
-			trace := &httptrace.ClientTrace{
-				Got100Continue: func() { got100.Store(true) },
-			}
-			req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), http.MethodPost, "http://127.0.0.1:9101/early?i=169", poison)
-			if err != nil {
-				t.Fatal(err)
-			}
-			req.ContentLength = 65536
-			req.Header.Set("Expect", "100-continue")
+	poison := &poisonBodyReader{}
+	var got100 atomic.Bool
+	trace := &httptrace.ClientTrace{
+		Got100Continue: func() { got100.Store(true) },
+	}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), http.MethodPost, "http://127.0.0.1:9101/early?i=169", poison)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = 65536
+	req.Header.Set("Expect", "100-continue")
 
-			resp, err := cli.Do(req)
-			if err != nil {
-				t.Fatalf("cli.Do failed: %v", err)
-			}
-			gotBody, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
+	resp, err := cli.Do(req)
+	if err != nil {
+		t.Fatalf("cli.Do failed: %v", err)
+	}
+	gotBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
 
-			if got100.Load() {
-				t.Fatal("replay proxy sent 100 Continue before serving a recorded 413 refusal")
-			}
-			if poison.reads.Load() != 0 {
-				t.Fatalf("poison body reader was read %d times (upload should never have been sent)", poison.reads.Load())
-			}
-			if resp.StatusCode != 413 || string(gotBody) != `{"early":"169"}` {
-				t.Fatalf("got status=%d body=%q, want 413 %q", resp.StatusCode, string(gotBody), `{"early":"169"}`)
-			}
-		})
+	if got100.Load() {
+		t.Fatal("replay proxy sent 100 Continue before serving a recorded 413 refusal")
+	}
+	if poison.reads.Load() != 0 {
+		t.Fatalf("poison body reader was read %d times (upload should never have been sent)", poison.reads.Load())
+	}
+	if resp.StatusCode != 413 || string(gotBody) != `{"early":"169"}` {
+		t.Fatalf("got status=%d body=%q, want 413 %q", resp.StatusCode, string(gotBody), `{"early":"169"}`)
 	}
 }
 
@@ -514,7 +508,6 @@ func TestDecodeHTTP_ExpectContinueRefused413_EndToEnd(t *testing.T) {
 // receives 100 Continue and 200 while the large request receives 413 without
 // 100 Continue.
 func TestDecodeHTTP_ExpectContinueMixedAcceptedAndRefusedSamePath(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	accepted := &models.Mock{
 		Version: models.GetVersion(),
 		Name:    "mock-small-200",
@@ -523,9 +516,15 @@ func TestDecodeHTTP_ExpectContinueMixedAcceptedAndRefusedSamePath(t *testing.T) 
 			Metadata: map[string]string{"type": "Http"},
 			HTTPReq: &models.HTTPReq{
 				Method: models.Method(http.MethodPost), ProtoMajor: 1, ProtoMinor: 1,
-				URL:    "http://127.0.0.1:9101/upload",
-				Header: map[string]string{"Host": "127.0.0.1:9101", "Expect": "100-continue", "Content-Length": "16"},
-				Body:   "small-valid-body",
+				URL: "http://127.0.0.1:9101/upload",
+				Header: map[string]string{
+					"Host":            "127.0.0.1:9101",
+					"Expect":          "100-continue",
+					"Content-Length":  "16",
+					"User-Agent":      "Go-http-client/1.1",
+					"Accept-Encoding": "gzip",
+				},
+				Body: "small-valid-body",
 			},
 			HTTPResp: &models.HTTPResp{
 				StatusCode: 200, StatusMessage: "OK", ProtoMajor: 1, ProtoMinor: 1,
@@ -581,7 +580,6 @@ func TestDecodeHTTP_ExpectContinueMixedAcceptedAndRefusedSamePath(t *testing.T) 
 // while a refused 413 without Connection: close keeps the connection alive so
 // a subsequent GET on the same TCP socket succeeds.
 func TestDecodeHTTP_ExpectContinueRefused_KeepAliveVsClose(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 
 	t.Run("keep-alive stays open for next GET", func(t *testing.T) {
 		refused := newRefused413Mock("mock-413-ka", "http://127.0.0.1:9101/early", 65536, `{"early":"ka"}`, false)
@@ -676,7 +674,6 @@ func TestDecodeHTTP_ExpectContinueRefused_KeepAliveVsClose(t *testing.T) {
 // refused with 413 replays without sending 100 Continue and without reading
 // any chunked body.
 func TestDecodeHTTP_ExpectContinueRefused_Chunked(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	m := &models.Mock{
 		Version: models.GetVersion(),
 		Name:    "mock-chunked-413",
@@ -767,69 +764,65 @@ func TestRecordAndReplay_ExpectContinueRefused_RoundTrip(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		for _, proven := range []string{"", "1"} {
-			t.Run(tc.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
-				now := time.Now()
-				respWire := fmt.Sprintf("HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", len(tc.respBody), tc.respBody)
-				recorded := runRecordV2ForExpectTest(t, func(
-					sendReq func([]byte, time.Time, time.Time),
-					closeReq func(),
-					sendResp func([]byte, time.Time, time.Time),
-					closeResp func(),
-				) {
-					sendReq([]byte(tc.reqHead), now, now)
-					sendResp([]byte(respWire), now.Add(time.Millisecond), now.Add(time.Millisecond))
-					closeResp()
-					closeReq()
-				})
-				if len(recorded) != 1 {
-					t.Fatalf("recordV2 produced %d mocks, want 1", len(recorded))
-				}
-				if recorded[0].Spec.Metadata[models.MetadataExpectContinueRefused] != "true" {
-					t.Fatalf("recorded metadata missing %s=true: %v", models.MetadataExpectContinueRefused, recorded[0].Spec.Metadata)
-				}
-
-				db := &mockMemDb{mocks: recorded, updateUnFilteredReturn: true, deleteFilteredReturn: true}
-				cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
-
-				poison := &poisonBodyReader{}
-				var got100 atomic.Bool
-				req, err := http.NewRequestWithContext(
-					httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{Got100Continue: func() { got100.Store(true) }}),
-					http.MethodPost, "http://127.0.0.1:9101"+tc.path, poison,
-				)
-				if err != nil {
-					t.Fatalf("NewRequest: %v", err)
-				}
-				req.ContentLength = tc.contentLength
-				req.Header.Set("Expect", "100-continue")
-				if tc.contentEncoding != "" {
-					req.Header.Set("Content-Encoding", tc.contentEncoding)
-				}
-
-				resp, err := cli.Do(req)
-				if err != nil {
-					t.Fatalf("replay cli.Do failed: %v", err)
-				}
-				body, _ := io.ReadAll(resp.Body)
-				_ = resp.Body.Close()
-
-				if resp.StatusCode != 413 || string(body) != tc.respBody {
-					t.Fatalf("replay got status=%d body=%q (got100=%v reads=%d), want 413 %q", resp.StatusCode, string(body), got100.Load(), poison.reads.Load(), tc.respBody)
-				}
-				if got100.Load() {
-					t.Fatal("replay wrote 100 Continue on recorded 413 refusal")
-				}
-				if poison.reads.Load() != 0 {
-					t.Fatalf("upload body was read %d times on recorded 413 refusal (status=%d body=%q)", poison.reads.Load(), resp.StatusCode, string(body))
-				}
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			respWire := fmt.Sprintf("HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", len(tc.respBody), tc.respBody)
+			recorded := runRecordV2ForExpectTest(t, func(
+				sendReq func([]byte, time.Time, time.Time),
+				closeReq func(),
+				sendResp func([]byte, time.Time, time.Time),
+				closeResp func(),
+			) {
+				sendReq([]byte(tc.reqHead), now, now)
+				sendResp([]byte(respWire), now.Add(time.Millisecond), now.Add(time.Millisecond))
+				closeResp()
+				closeReq()
 			})
-		}
+			if len(recorded) != 1 {
+				t.Fatalf("recordV2 produced %d mocks, want 1", len(recorded))
+			}
+			if recorded[0].Spec.Metadata[models.MetadataExpectContinueRefused] != "true" {
+				t.Fatalf("recorded metadata missing %s=true: %v", models.MetadataExpectContinueRefused, recorded[0].Spec.Metadata)
+			}
+
+			db := &mockMemDb{mocks: recorded, updateUnFilteredReturn: true, deleteFilteredReturn: true}
+			cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
+
+			poison := &poisonBodyReader{}
+			var got100 atomic.Bool
+			req, err := http.NewRequestWithContext(
+				httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{Got100Continue: func() { got100.Store(true) }}),
+				http.MethodPost, "http://127.0.0.1:9101"+tc.path, poison,
+			)
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.ContentLength = tc.contentLength
+			req.Header.Set("Expect", "100-continue")
+			if tc.contentEncoding != "" {
+				req.Header.Set("Content-Encoding", tc.contentEncoding)
+			}
+
+			resp, err := cli.Do(req)
+			if err != nil {
+				t.Fatalf("replay cli.Do failed: %v", err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+
+			if resp.StatusCode != 413 || string(body) != tc.respBody {
+				t.Fatalf("replay got status=%d body=%q (got100=%v reads=%d), want 413 %q", resp.StatusCode, string(body), got100.Load(), poison.reads.Load(), tc.respBody)
+			}
+			if got100.Load() {
+				t.Fatal("replay wrote 100 Continue on recorded 413 refusal")
+			}
+			if poison.reads.Load() != 0 {
+				t.Fatalf("upload body was read %d times on recorded 413 refusal (status=%d body=%q)", poison.reads.Load(), resp.StatusCode, string(body))
+			}
+		})
 	}
 
 	t.Run("keyed_index_fast_path_and_learn_mode", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		refused := newRefused413Mock("mock-keyed-413", "http://127.0.0.1:9101/early?i=169", 65536, `{"early":"keyed"}`, true)
 		accepted := &models.Mock{
 			Version: models.GetVersion(),

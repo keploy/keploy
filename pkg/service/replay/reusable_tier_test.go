@@ -116,9 +116,11 @@ func TestSubsetExcludesReusableTier(t *testing.T) {
 	}
 }
 
-// isMockSubsetWithConfig (streaming path) must ignore an extra consumed mock
-// of ANY reusable/startup tier (session/connection/config) or DNS — not just
-// config — so a reused mock can't falsely fail the streaming assertion.
+// isMockSubsetWithConfig (streaming path) delegates exclusion to
+// consumedOutsideAssertion: non-dataplane config/connection mocks, DNS,
+// read-through, and credited mocks are ignored, while data-plane mocks
+// (including session/connection lifetime data-plane calls) and extra per-test
+// mocks are enforced.
 func TestIsMockSubsetWithConfig_ReusableTiers(t *testing.T) {
 	expected := []string{"pt-1"}
 	cases := []struct {
@@ -126,15 +128,18 @@ func TestIsMockSubsetWithConfig_ReusableTiers(t *testing.T) {
 		consumed []models.MockState
 		want     bool
 	}{
-		{"extra session mock ignored", []models.MockState{
+		{"extra data-plane session mock enforced", []models.MockState{
 			{Name: "pt-1", Lifetime: models.LifetimePerTest},
 			{Name: "sess-1", Lifetime: models.LifetimeSession},
-		}, true},
-		{"extra connection mock ignored", []models.MockState{
-			{Name: "pt-1"}, {Name: "conn-1", Lifetime: models.LifetimeConnection},
+		}, false},
+		{"extra non-dataplane connection mock ignored", []models.MockState{
+			{Name: "pt-1"}, {Name: "conn-1", Type: "connection", Lifetime: models.LifetimeConnection},
 		}, true},
 		{"extra config mock ignored (legacy)", []models.MockState{
 			{Name: "pt-1"}, {Name: "cfg-1", Type: "config"},
+		}, true},
+		{"extra read-through mock ignored", []models.MockState{
+			{Name: "pt-1"}, {Name: "rt-1", ReadThrough: true},
 		}, true},
 		{"extra DNS mock ignored", []models.MockState{
 			{Name: "pt-1"}, {Name: "dns-1", Kind: models.DNS},

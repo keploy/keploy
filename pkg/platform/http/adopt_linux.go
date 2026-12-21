@@ -39,7 +39,7 @@ import (
 // the real dependency), and a call to its listener was mocked as an outside
 // dependency's.
 //
-// Under the proven switch the CLI makes itself the child subreaper of its
+// the CLI makes itself the child subreaper of its
 // descendants (PR_SET_CHILD_SUBREAPER), so an orphaned descendant is
 // reparented to the CLI and stays in the tree both walks read. A subreaper
 // must reap what it adopts, or every adopted daemon that exits stays a zombie

@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -60,7 +59,6 @@ func sdkNoise() RequestNoise { return NewRequestNoise(zap.NewNop(), models.Outgo
 // and a later call with another value where the variable is bound is not
 // served by it.
 func TestVariableMatch_AnotherParsersCallIsServedByTheVariablePass(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := sqsSend("mock-1", "dedup-rec", models.MockVariables{"dedup": bindV("dedup-rec", "body.MessageDeduplicationId")})
 	db := &varDb{perTest: []*models.Mock{m}}
@@ -93,18 +91,10 @@ func TestVariableMatch_AnotherParsersCallIsServedByTheVariablePass(t *testing.T)
 func TestVariableMatch_LeavesTheRestToTheCaller(t *testing.T) {
 	h := newHTTP()
 	plain := sqsSend("plain", "d", nil)
-	withVar := sqsSend("var", "dedup-rec", models.MockVariables{"dedup": bindV("dedup-rec", "body.MessageDeduplicationId")})
-	db := &varDb{perTest: []*models.Mock{plain, withVar}}
-	never := func(*models.Mock) bool { t.Fatal("consumed with the switch off"); return false }
+	db := &varDb{perTest: []*models.Mock{plain}}
+	never := func(*models.Mock) bool { t.Fatal("consumed a plain mock"); return false }
 
-	t.Setenv(provenswitch.Env, "")
-	res, err := h.VariableMatch(context.Background(), ReadVariableScope(db), sqsCall("x"), sdkNoise(), []*models.Mock{plain, withVar}, db, never, nil)
-	if err != nil || res.Outcome != VariableNone || len(res.Rest) != 2 {
-		t.Fatalf("with the switch off the pass ran: %+v, %v", res, err)
-	}
-
-	t.Setenv(provenswitch.Env, "1")
-	res, err = h.VariableMatch(context.Background(), ReadVariableScope(db), sqsCall("x"), sdkNoise(), []*models.Mock{plain}, db, never, nil)
+	res, err := h.VariableMatch(context.Background(), ReadVariableScope(db), sqsCall("x"), sdkNoise(), []*models.Mock{plain}, db, never, nil)
 	if err != nil || res.Outcome != VariableNone || len(res.Rest) != 1 || res.Rest[0] != plain {
 		t.Fatalf("a pool with no variables was not left whole to the caller: %+v, %v", res, err)
 	}
@@ -112,7 +102,6 @@ func TestVariableMatch_LeavesTheRestToTheCaller(t *testing.T) {
 
 // A recording another connection took first is checked again.
 func TestVariableMatch_ARecordingTakenFirstIsCheckedAgain(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := sqsSend("mock-1", "dedup-rec", models.MockVariables{"dedup": bindV("dedup-rec", "body.MessageDeduplicationId")})
 	db := &varDb{perTest: []*models.Mock{m}}
@@ -126,7 +115,6 @@ func TestVariableMatch_ARecordingTakenFirstIsCheckedAgain(t *testing.T) {
 // call: a miss, with why; checked again instead when a test began since the
 // scope was read.
 func TestVariableMatch_ARecordingThatCannotCarryItsVariableIsAMiss(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	bad := func() *models.Mock {
 		return sqsSend("mock-1", "dedup-rec", models.MockVariables{"dedup": bindV("dedup-rec", "body.MessageDeduplicationId", "body.Missing")})
@@ -153,7 +141,6 @@ func TestVariableMatch_ARecordingThatCannotCarryItsVariableIsAMiss(t *testing.T)
 // Compared without it, every header by value, no SDK call fit a recording,
 // and a call whose variable took a new value was a miss.
 func TestVariableMatch_AnSDKCallIsFittedOutsideTheRequestNoise(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := sqsSend("mock-1", "dedup-rec", models.MockVariables{"dedup": bindV("dedup-rec", "body.MessageDeduplicationId")})
 	db := &varDb{perTest: []*models.Mock{m}}
@@ -171,14 +158,9 @@ func TestVariableMatch_AnSDKCallIsFittedOutsideTheRequestNoise(t *testing.T) {
 // not at all with the switch off.
 func TestPinLiveDestination(t *testing.T) {
 	ctx := context.Background()
-	t.Setenv(provenswitch.Env, "")
-	if PinLiveDestination(ctx, sqsCall("x")) != ctx {
-		t.Fatal("the destination was pinned with the switch off")
-	}
-	t.Setenv(provenswitch.Env, "1")
 	pinned := PinLiveDestination(ctx, sqsCall("x"))
 	if _, ok := pinned.Value(liveDestKey{}).(destination); !ok {
-		t.Fatal("the destination was not pinned under the switch")
+		t.Fatal("the destination was not pinned")
 	}
 }
 
@@ -187,7 +169,6 @@ func TestPinLiveDestination(t *testing.T) {
 // the recording; one to another region, with another signed-header set, or
 // with another value of a header outside the noise is not.
 func TestStrictFitsHoldsAnotherParsersRecordingsToTheStrictRule(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	rec := sqsSend("plain", "d", nil)
 	fits := func(c VariableCall) bool {
@@ -234,7 +215,6 @@ func TestStrictFitsHoldsAnotherParsersRecordingsToTheStrictRule(t *testing.T) {
 // takes nothing, so the recording still answers a later call; one it writes
 // is the answer served.
 func TestVariableMatch_AskTheWrittenAnswerBeforeTheTake(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := sqsSend("mock-1", "dedup-rec", models.MockVariables{"dedup": bindV("dedup-rec", "body.MessageDeduplicationId")})
 	db := &varDb{perTest: []*models.Mock{m}}
@@ -297,7 +277,6 @@ func (d answeredVarDb) AnsweredRedacting(models.Kind) ([]*models.Mock, bool) {
 // answered recordings: then the why shows no value of the call. The caller's
 // pool is left as it was, past its end too.
 func TestVariableMatch_TheWhyShowsNoValueAtARedactedPlace(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct {
 		name string
 		// redacted: the recordings that declare the variable redacted its
@@ -375,7 +354,6 @@ func TestVariableMatch_TheWhyShowsNoValueAtARedactedPlace(t *testing.T) {
 // store's answered list, though the recording the why names did not. With
 // no recording that redacted it, the why shows them.
 func TestVariableMatch_TheWhyShowsNoValueAtARedactedPathSegment(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	call := func(method, path string) VariableCall {
 		u, _ := url.Parse("http://store" + path)
 		return VariableCall{Method: method, URL: u, Header: http.Header{"Host": {"store"}, "Content-Type": {"application/json"}}}

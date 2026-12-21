@@ -228,30 +228,31 @@ func CAReady() <-chan struct{} {
 	return caReadyCh
 }
 
-// CAStatus reports the current CA-readiness state in a single
-// non-blocking call. It is the preferred check for HTTP handlers and
-// other consumers that need to distinguish three states:
+// CAStatus reports the current CA-readiness state in a single non-blocking
+// call. It is the preferred check for HTTP handlers and other consumers that
+// need to distinguish three states:
 //
-//   - ready==true,  err==nil  : the CA bundle has been written to disk
-//     (shared volume in docker/k8s mode, or system CA store in native
-//     mode) and downstream consumers can proceed.
-//   - ready==false, err==nil  : SetupCA has not completed yet — the
-//     caller should back off and retry (typical boot-time race).
-//   - ready==false, err!=nil  : SetupCA completed with a terminal
-//     error. The CA will NOT become ready in this process lifetime;
-//     callers should surface a clear "misconfiguration" signal (e.g.
-//     HTTP 503 with the error message) so operators don't wait
-//     forever for readiness that will never come.
+//   - Ready==true, err==nil the CA bundle has been written to disk
+//
+// (shared volume in docker/k8s mode, or system CA store in native mode) and
+// downstream consumers can proceed.
+//   - Ready==false, err==nil SetupCA has not completed yet — the
+//
+// Caller should back off and retry (typical boot-time race).
+//   - Ready==false, err!=nil SetupCA completed with a terminal
+//
+// Error. The CA will NOT become ready in this process lifetime; callers should
+// surface a clear "misconfiguration" signal (e.g. HTTP 503 with the error
+// message) so operators don't wait forever for readiness that will never come.
 //
 // CAStatus is safe to call concurrently from any goroutine.
 //
 // Contract: (ready==true, err==nil) is the only "success" shape. If the
-// channel is closed we return nil error unconditionally, even if a
-// previous MarkCAFailed recorded one — a successful markCAReady supersedes
-// any earlier terminal failure (an upstream retry + success for example).
-// That keeps the three documented shapes mutually exclusive so callers
-// can switch on them without chasing a race between the signal fire
-// order and the readiness observation.
+// channel is closed we return nil error unconditionally, even if a previous
+// MarkCAFailed recorded one — a successful markCAReady supersedes any earlier
+// terminal failure (an upstream retry + success for example). That keeps the
+// three documented shapes mutually exclusive so callers can them without
+// chasing a race between the signal fire order and the readiness observation.
 func CAStatus() (ready bool, err error) {
 	if noCAMode.Load() {
 		return true, nil

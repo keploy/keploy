@@ -9,14 +9,13 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // matchWithURLNoise runs the matcher with keploy.yml's url noise and no
 // other.
 func matchWithURLNoise(t *testing.T, db *mockMemDb, r *req, urlNoise []string) (bool, *models.Mock, *matchDiag) {
 	t.Helper()
-	ok, stub, diag, err := newHTTP().match(context.Background(), r, db, nil, nil, urlNoise, true, false, false, true, true)
+	ok, stub, diag, err := newHTTP().match(context.Background(), r, db, nil, nil, urlNoise, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +24,6 @@ func matchWithURLNoise(t *testing.T, db *mockMemDb, r *req, urlNoise []string) (
 
 // a recording of another method is not this call.
 func TestStrictAnotherMethodMisses(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	rec := onHost("get-order", "/orders/1", "store")
 	db := &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}
 	live := getTo("/orders/1", "store")
@@ -37,7 +35,6 @@ func TestStrictAnotherMethodMisses(t *testing.T) {
 
 // a recorded query parameter the call does not send.
 func TestStrictAQueryParameterMissingFromTheCallMisses(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	rec := onHost("list", "/orders", "store")
 	rec.Spec.HTTPReq.URL = "/orders?status=open&owner=me"
 	db := &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}
@@ -51,7 +48,6 @@ func TestStrictAQueryParameterMissingFromTheCallMisses(t *testing.T) {
 // Differs names a field once, even when several array
 // elements differ there.
 func TestStrictDiffersNamesAFieldOnce(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	rec := onHost("batch", "/batch", "store")
 	rec.Spec.HTTPReq.Method = "POST"
 	rec.Spec.HTTPReq.Header["Content-Type"] = "application/json"
@@ -73,7 +69,6 @@ func TestStrictDiffersNamesAFieldOnce(t *testing.T) {
 // The turns survive a re-staging that renumbers the pool (TestModeInfo.ID is
 // a mock's index in a staging).
 func TestStrictTheTurnsSurviveARestaging(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	base := time.Unix(1_700_000_000, 0)
 	cm := func(name string, ts time.Time, id int) *models.Mock {
 		m := onHost(name, "/counter", "store")
@@ -102,7 +97,6 @@ func TestStrictTheTurnsSurviveARestaging(t *testing.T) {
 
 // repeated values keep their count.
 func TestStrictRepeatedValuesKeepTheirCount(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	rec := onHost("q", "/items", "store")
 	rec.Spec.HTTPReq.URL = "/items?id=1&id=1&id=2"
 	db := &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}
@@ -119,7 +113,6 @@ func TestStrictRepeatedValuesKeepTheirCount(t *testing.T) {
 
 // a multipart field renamed, its value the same.
 func TestStrictAMultipartFieldRenamedMisses(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	body := func(name string) string {
 		return "--B\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\nv\r\n--B--\r\n"
 	}
@@ -140,7 +133,6 @@ func TestStrictAMultipartFieldRenamedMisses(t *testing.T) {
 // keploy.yml's url noise widens a recording with
 // variables outside their places.
 func TestVariables_URLNoiseWidensTheComparison(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	read := at(varMock("read", "GET", "http://store/orders/ord-rec?ts=111", "", 200, `{}`,
 		models.MockVariables{"orderId": useV("ord-rec", []string{"url.path[1]"})}), 1)
@@ -148,7 +140,7 @@ func TestVariables_URLNoiseWidensTheComparison(t *testing.T) {
 		models.MockVariables{"orderId": bindV("ord-rec", "body.id")}), 0)
 	db := &varDb{perTest: []*models.Mock{create, read}}
 	call := func(r *req) bool {
-		ok, _, _, err := h.match(context.Background(), r, db, nil, nil, []string{`ts=\d+`, `^\d{3}$`}, true, false, false, true, true)
+		ok, _, _, err := h.match(context.Background(), r, db, nil, nil, []string{`ts=\d+`, `^\d{3}$`}, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -168,7 +160,6 @@ func TestVariables_URLNoiseWidensTheComparison(t *testing.T) {
 // (an email's @ as %40, a literal comma, lowercase hex) is put back as it was
 // recorded and the read-back is answered: the path is compared decoded.
 func TestVariables_APathVariableTheClientEncodedIsAnswered(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct{ name, recSeg, liveSeg, recVal string }{
 		{"email %40", "a%40rec.com", "b%40live.com", "a@rec.com"},
 		{"comma literal", "1,2", "3,4", "1,2"},
@@ -201,7 +192,6 @@ func TestVariables_APathVariableTheClientEncodedIsAnswered(t *testing.T) {
 // The variable pass compares the destination too: a recording with
 // variables made for one host answers no call to another.
 func TestVariables_ARecordingWithVariablesIsItsHostsOnly(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	onStore := at(varMock("on-store", "POST", "http://store/orders", `{"id":"ord-rec"}`, 201, `{"id":"ord-rec"}`,
 		models.MockVariables{"orderId": bindV("ord-rec", "body.id", "body.id")}), 1)

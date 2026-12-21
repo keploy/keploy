@@ -68,7 +68,7 @@ type Instrumentation interface {
 
 // RunSettler is an optional Instrumentation extension, which
 // pkg/platform/http.AgentClient has: the agent's end-of-run hook. Under the
-// proven switch Replay calls it once the test command has exited, before it
+// exact serving Replay calls it once the test command has exited, before it
 // reads what the agent served (settleRun).
 type RunSettler interface {
 	AfterTestRun(ctx context.Context, testRunID string, testSetIDs []string, coverage models.TestCoverage) error
@@ -132,9 +132,9 @@ type ScopePusher interface {
 }
 
 // ScopeBackgroundPusher is an optional extension of ScopePusher: with the
-// proven switch off, Replay uses it to also pass pool slices, worker-scope,
+// older recordings, Replay uses it to also pass pool slices, worker-scope,
 // @startup background mock names, series, once series, and whether a declared
-// startup rule applies so both KEPLOY_PROVEN modes share the exact same
+// startup rule applies so every path shares the same
 // ServeExactBackground engine.
 type ScopeBackgroundPusher interface {
 	ScopePusher
@@ -162,7 +162,7 @@ type SetPusher interface {
 }
 
 // ProvenTablePusher is the Instrumentation extension a replay under the
-// proven switch needs: it hands the agent the per-test table and each key's
+// exact serving needs: it hands the agent the per-test table and each key's
 // pool slice (models.ScopeTableReq.Pool) in one request, with the recorded
 // window of every test of the set (models.ScopeTableReq.Windows), each
 // key's worker scope (models.ScopeTableReq.Worker), the names of it that

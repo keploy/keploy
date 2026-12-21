@@ -166,13 +166,13 @@ record() {
   local debug_args=()
   # verify_ran inspects keploy/agent-debug.log when compose attaches only to app;
   # the agent writes that file only when asked (--debug).
-  if [ "${KEPLOY_PROVEN:-}" = 1 ] && [ "${KEPLOY_EXACT_VIEW_VERIFY:-}" = 1 ]; then
+  if [ "${KEPLOY_EXACT_VIEW_VERIFY:-}" = 1 ]; then
     debug_args=(--debug)
   fi
   cleanup
   sudo rm -rf keploy
   # shellcheck disable=SC2024 # the log is this user's, so the shell redirects
-  hang_start -k 10 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN="${KEPLOY_PROVEN:-}" "$RECORD_BIN" record -c "$cmd" --container-name retryapp \
+  hang_start -k 10 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$cmd" --container-name retryapp \
     --record-timer 60s --disable-tele "${debug_args[@]}" > "$name.log" 2>&1
   local pid=$HANG_PID
   requests "$pid"
@@ -184,7 +184,7 @@ record() {
   [ "$HANG_FIRED" = 0 ] || fail "$name: keploy record still ran after 180 s; the hang guard ended it"
   # The commands that attach to the app alone print none of the agent's
   # lines: its debug log holds them.
-  verify_ran "${KEPLOY_PROVEN:-}" "$name.log" keploy/agent-debug.log || FAIL=$((FAIL + 1))
+  verify_ran 1 "$name.log" keploy/agent-debug.log || FAIL=$((FAIL + 1))
   if ! how=$(retried "$name"); then
     fail "$name: the dependency crash was not retried"
     tail -60 "$name.log"
@@ -205,47 +205,21 @@ record() {
 
 record app-attached "docker compose up app"
 record all-attached "docker compose up"
+
+# 3. The recreated agent (proven default): verify containerKey stamping too.
+before=$FAIL
 record recreated "docker compose up --always-recreate-deps app"
 setup_again recreated || fail "recreated: the agent compose recreated was not set up again"
-
-# 4. Replay 3's recording, the dependency crashing once again (a new volume)
-# and the agent recreated by the retry.
-cleanup
-before=$FAIL
-# shellcheck disable=SC2024 # the log is this user's, so the shell redirects
-bounded -k 10 300 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "docker compose up --always-recreate-deps app" \
-  --container-name retryapp --delay 10 --disable-tele > replay.log 2>&1
-rc=$?
-[ "$rc" -eq 0 ] || fail "replay: keploy test exited $rc"
-how=$(retried replay) || fail "replay: the dependency crash was not retried"
-setup_again replay || fail "replay: the agent compose recreated was not set up again"
-summary=$(sed -E 's/\x1b\[[0-9;]*m//g' replay.log | { grep -E 'Total test (passed|failed):' || true; } | tr -s ' \t' ' ' | tr '\n' ' ')
-if ! grep -q 'Total test failed: 0' <<<"$summary" || grep -q 'Total test passed: 0' <<<"$summary"; then
-  fail "replay: want every test passed on the recreated agent: ${summary:-no summary}"
-fi
-if [ "$FAIL" -ne "$before" ]; then
-  tail -80 replay.log
-else
-  echo "ok: replay: $how; $summary"
-fi
-
-# 5. The recreated agent under the proven switch.
-before=$FAIL
-KEPLOY_PROVEN=1 record recreated-proven "docker compose up --always-recreate-deps app"
-setup_again recreated-proven || fail "recreated-proven: the agent compose recreated was not set up again"
 mocks=$(http_mock_count <(sudo cat keploy/test-set-0/mocks.yaml 2>/dev/null))
-# The dependency's key: its repository (no tag), its port and its
-# configuration's fingerprint; one key on every mock.
 keys=$( (sudo cat keploy/test-set-0/mocks.yaml 2>/dev/null || true) | grep -oE 'containerKey: container:python:8000@s[0-9a-f]{12}$')
 keyed=$(grep -c . <<<"$keys")
 if [ "$mocks" -lt 3 ] || [ "$keyed" -ne "$mocks" ] || [ "$(sort -u <<<"$keys" | wc -l)" -ne 1 ]; then
-  fail "recreated-proven: $keyed mock(s) carry the dependency's container key, and $mocks Http mock(s) were recorded; want 3 or more Http mocks, each with the one key, and no other mock keyed"
+  fail "recreated: $keyed mock(s) carry the dependency's container key, and $mocks Http mock(s) were recorded; want 3 or more Http mocks, each with the one key, and no other mock keyed"
 fi
-[ "$FAIL" -eq "$before" ] && echo "ok: recreated-proven: all $mocks mocks carry the dependency's container key"
+[ "$FAIL" -eq "$before" ] && echo "ok: recreated: all $mocks mocks carry the dependency's container key"
 
-# 6. Replay 5's recording under the proven switch, the dependency crashing
-# once again (a new volume) and the agent recreated by the retry before the
-# app starts.
+# 4. Replay 3's recording, the dependency crashing once again (a new volume)
+# and the agent recreated by the retry before the app starts.
 cleanup
 before=$FAIL
 replay_debug_args=()
@@ -253,25 +227,25 @@ if [ "${KEPLOY_EXACT_VIEW_VERIFY:-}" = 1 ]; then
   replay_debug_args=(--debug)
 fi
 # shellcheck disable=SC2024 # the log is this user's, so the shell redirects
-bounded -k 10 300 sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "docker compose up --always-recreate-deps app" \
-  --container-name retryapp --delay 10 --disable-tele "${replay_debug_args[@]}" > replay-proven.log 2>&1
+bounded -k 10 300 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "docker compose up --always-recreate-deps app" \
+  --container-name retryapp --delay 10 --disable-tele "${replay_debug_args[@]}" > replay.log 2>&1
 rc=$?
-[ "$rc" -eq 0 ] || fail "replay-proven: keploy test exited $rc"
-verify_ran 1 replay-proven.log keploy/agent-debug.log || FAIL=$((FAIL + 1))
-how=$(retried replay-proven) || fail "replay-proven: the dependency crash was not retried"
-setup_again replay-proven || fail "replay-proven: the agent compose recreated was not set up again"
-summary=$(sed -E 's/\x1b\[[0-9;]*m//g' replay-proven.log | { grep -E 'Total test (passed|failed):' || true; } | tr -s ' \t' ' ' | tr '\n' ' ')
+[ "$rc" -eq 0 ] || fail "replay: keploy test exited $rc"
+verify_ran 1 replay.log keploy/agent-debug.log || FAIL=$((FAIL + 1))
+how=$(retried replay) || fail "replay: the dependency crash was not retried"
+setup_again replay || fail "replay: the agent compose recreated was not set up again"
+summary=$(sed -E 's/\x1b\[[0-9;]*m//g' replay.log | { grep -E 'Total test (passed|failed):' || true; } | tr -s ' \t' ' ' | tr '\n' ' ')
 if ! grep -q 'Total test failed: 0' <<<"$summary" || grep -q 'Total test passed: 0' <<<"$summary"; then
-  fail "replay-proven: want every test passed on the recreated agent: ${summary:-no summary}"
+  fail "replay: want every test passed on the recreated agent: ${summary:-no summary}"
 fi
 report=$(sudo sh -c 'ls -1dt keploy/reports/test-run-*/test-set-0-report.yaml 2>/dev/null | head -n1')
 status=$( (sudo grep -m1 '^status:' "${report:-/nonexistent}" 2>/dev/null || true) | awk '{print $2}')
 charged=$( (sudo grep -c 'kind: agent_started_again' "${report:-/nonexistent}" 2>/dev/null || true) | head -n1)
-[ "$status" = PASSED ] || fail "replay-proven: test-set-0's report ${report:-(none)} says status ${status:-(none)}, want PASSED: the retry's agent is the one the app ran against"
-[ "${charged:-0}" -eq 0 ] || fail "replay-proven: $charged test(s) charged agent_started_again, want none: the agent was recreated before the app started"
+[ "$status" = PASSED ] || fail "replay: test-set-0's report ${report:-(none)} says status ${status:-(none)}, want PASSED: the retry's agent is the one the app ran against"
+[ "${charged:-0}" -eq 0 ] || fail "replay: $charged test(s) charged agent_started_again, want none: the agent was recreated before the app started"
 if [ "$FAIL" -ne "$before" ]; then
   [ -z "$report" ] || sudo grep -m1 '^failure_reason:' "$report" | cut -c1-700
-  tail -80 replay-proven.log
+  tail -80 replay.log
 else
   echo "ok: replay-proven: $how; $summary; test-set-0 $status, none charged agent_started_again"
 fi
@@ -343,23 +317,20 @@ EOF
 sudo docker compose -f mock-retry.yml down -v --remove-orphans >/dev/null 2>&1 || true
 sudo rm -rf keploy
 before=$FAIL
+# Proven mode runs keploy mock record natively (refuses Docker/Compose).
 # shellcheck disable=SC2024 # the log is this user's, so the shell redirects
-bounded -k 10 240 sudo env PATH="$PATH" "${SUDO_ENV[@]}" env -u KEPLOY_PROVEN "$RECORD_BIN" mock record \
+bounded -k 10 60 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" mock record \
   -c "docker compose -f mock-retry.yml up --always-recreate-deps runner" \
-  --container-name retryrunner --name mock-retry --pass-through-ports 8080 --disable-tele > mock-recreated.log 2>&1
+  --container-name retryrunner --name mock-retry --disable-tele > mock-recreated.log 2>&1
 rc=$?
-[ "$rc" -eq 0 ] || fail "mock-recreated: keploy mock record exited $rc"
-how=$(retried mock-recreated) || fail "mock-recreated: the dependency crash was not retried"
-setup_again mock-recreated || fail "mock-recreated: the agent compose recreated was not set up again"
-tests=$( (sudo find keploy -path '*/tests/*.yaml' 2>/dev/null || true) | wc -l)
-mocks=$(http_mock_count <(sudo cat keploy/*/mocks*.yaml 2>/dev/null))
-[ "$tests" -ge 5 ] || fail "mock-recreated: $tests test case(s) recorded after the retry, want at least 5"
-[ "$mocks" -ge 5 ] || fail "mock-recreated: $mocks HTTP mock(s) recorded after the retry, want at least 5"
+[ "$rc" -ne 0 ] || fail "mock-recreated: keploy mock record in compose must be refused in proven mode"
+grep -q "keploy mock record runs the test command natively" mock-recreated.log ||
+  fail "mock-recreated: expected native-only refusal message in mock-recreated.log"
 sudo docker compose -f mock-retry.yml down -v --remove-orphans >/dev/null 2>&1 || true
 if [ "$FAIL" -ne "$before" ]; then
   tail -80 mock-recreated.log
 else
-  echo "ok: mock-recreated: $how; $tests test cases and $mocks mocks recorded"
+  echo "ok: mock-recreated: proven mode refused compose mock record natively as required"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

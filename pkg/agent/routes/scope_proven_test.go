@@ -15,7 +15,6 @@ import (
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 )
 
@@ -89,30 +88,19 @@ func call(t *testing.T, handle http.HandlerFunc, body string) *httptest.Response
 	return rec
 }
 
-func TestTheWireIsServedOnlyUnderTheSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	svc := &wireSvc{}
+func TestTheWireIsServed(t *testing.T) {
+	svc := &wireSvc{beginResp: models.ScopeBeginResp{V: 1, Status: "ok"}}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	rec := call(t, a.HandleScopeBegin, `{"name":"TestA","canSkip":true}`)
-	if rec.Code != http.StatusOK || svc.oldBegun != "TestA" || len(svc.begun) != 0 {
-		t.Fatalf("switch off: status %d, old begin %q, wire begins %d", rec.Code, svc.oldBegun, len(svc.begun))
+	if rec.Code != http.StatusOK || svc.oldBegun != "" || len(svc.begun) != 1 {
+		t.Fatalf("status %d, old begin %q, wire begins %d", rec.Code, svc.oldBegun, len(svc.begun))
 	}
-	if strings.Contains(rec.Body.String(), `"v"`) {
-		t.Fatalf("switch off: the old answer carries no version, got %s", rec.Body.String())
-	}
-	// Off, /agent/instance is the plain 404 it was before the wire, for
-	// every method.
-	for _, method := range []string{http.MethodPost, http.MethodGet} {
-		rec := httptest.NewRecorder()
-		a.HandleInstance(rec, httptest.NewRequest(method, "/agent/instance", strings.NewReader(`{"key":"orders"}`)))
-		if rec.Code != http.StatusNotFound || rec.Body.String() != "404 page not found\n" {
-			t.Fatalf("switch off: %s /agent/instance answered %d %q", method, rec.Code, rec.Body.String())
-		}
+	if !strings.Contains(rec.Body.String(), `"v"`) {
+		t.Fatalf("the wire answer carries no version, got %s", rec.Body.String())
 	}
 }
 
 func TestBeginAndEndAnswerWithTheVersion(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &wireSvc{
 		beginResp: models.ScopeBeginResp{V: 1, Status: "ok", Action: models.ScopeActionSkip, Reason: "flaky: replay_only"},
 		endResp:   models.ScopeEndResp{V: 1, Status: "ok", Action: models.ScopeActionFail, Reason: "keploy: x"},
@@ -137,7 +125,6 @@ func TestBeginAndEndAnswerWithTheVersion(t *testing.T) {
 // connection only when the service asks (a run of more than one test
 // worker); the request's own connection is what is read.
 func TestBeginAndEndGiveTheServiceTheirCaller(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &wireSvc{beginResp: models.ScopeBeginResp{V: 1, Status: "ok"}, endResp: models.ScopeEndResp{V: 1, Status: "ok"}}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	call(t, a.HandleScopeBegin, `{"name":"TestA","canSkip":true}`)
@@ -154,7 +141,6 @@ func TestBeginAndEndGiveTheServiceTheirCaller(t *testing.T) {
 }
 
 func TestAWireErrorIsAStatusAndAJSONBody(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &wireSvc{beginErr: &models.ScopeError{Status: http.StatusUnprocessableEntity, Code: models.ScopeErrOneTestAtATime, Message: "two tests", Remedy: "serialize"}}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	rec := call(t, a.HandleScopeBegin, `{"name":"TestB","canSkip":true}`)
@@ -171,7 +157,6 @@ func TestAWireErrorIsAStatusAndAJSONBody(t *testing.T) {
 }
 
 func TestTheGateTakesTheSkipMapAndAcknowledgesIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &wireSvc{}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	rec := call(t, a.HandleScopeGate, `{"run":null,"skip":{"orders::TestToken":"flaky: replay_only"}}`)
@@ -209,7 +194,6 @@ func TestTheGateTakesTheSkipMapAndAcknowledgesIt(t *testing.T) {
 
 // Under the switch a run list is not part of the gate.
 func TestAProvenAgentRefusesARunList(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	a := &Agent{logger: zap.NewNop(), svc: &wireSvc{}}
 	rec := call(t, a.HandleScopeGate, `{"run":["TestA"]}`)
 	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "run list") {
@@ -222,23 +206,8 @@ func TestAProvenAgentRefusesARunList(t *testing.T) {
 	}
 }
 
-// An agent without the switch refuses a skip list it would ignore.
-func TestAnAgentWithoutTheSwitchRefusesASkipList(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	a := &Agent{logger: zap.NewNop(), svc: &wireSvc{}}
-	rec := call(t, a.HandleScopeGate, `{"run":null,"skip":{"a::T":"r"}}`)
-	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "KEPLOY_PROVEN") {
-		t.Fatalf("gate: %d %s", rec.Code, rec.Body.String())
-	}
-	rec = call(t, a.HandleScopeGate, `{"run":null,"needs":{"a::B":[{"test":"a::A","reason":"r"}]}}`)
-	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "KEPLOY_PROVEN") {
-		t.Fatalf("needs without the switch: %d %s", rec.Code, rec.Body.String())
-	}
-}
-
 // Under the wire every refusal is a JSON error, an unreadable body too.
 func TestAnUnreadableBodyIsAJSONErrorUnderTheWire(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	a := &Agent{logger: zap.NewNop(), svc: &wireSvc{}}
 	for _, h := range []http.HandlerFunc{a.HandleScopeBegin, a.HandleScopeEnd, a.HandleInstance} {
 		rec := call(t, h, `{`)
@@ -250,7 +219,6 @@ func TestAnUnreadableBodyIsAJSONErrorUnderTheWire(t *testing.T) {
 }
 
 func TestAnAppStartNeedsANewIntegrationUnderTheWire(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	a := &Agent{logger: zap.NewNop(), svc: &wireSvc{}}
 	rec := call(t, a.HandleAppStart, `{"pid":42}`)
 	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), models.ScopeErrUpgradeIntegration) {
@@ -280,7 +248,6 @@ func (s *refusingSvc) NoteRefusal(r models.RunRefusal) { s.refusals = append(s.r
 // integration can tell the agent what it refused; with the switch off the
 // refusal path is the plain 404.
 func TestRefusalsAreRecorded(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &refusingSvc{}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	// An httptest request comes from no connection: the agent cannot tell
@@ -294,10 +261,6 @@ func TestRefusalsAreRecorded(t *testing.T) {
 	require.Equal(t, models.ScopeErrNoCaller, svc.refusals[0].Code)
 	require.Equal(t, models.RunRefusal{Code: "go_test_parallel", Message: "go test runs up to 8 test binaries at once", Remedy: "add -p 1"}, svc.refusals[1])
 	require.Equal(t, http.StatusBadRequest, call(t, a.HandleRefusal, `{"code":""}`).Code)
-	t.Setenv(provenswitch.Env, "")
-	off := call(t, a.HandleRefusal, `{"code":"x","message":"y"}`)
-	require.Equal(t, http.StatusNotFound, off.Code)
-	require.Equal(t, "404 page not found\n", off.Body.String())
 }
 
 // Under the switch a begin or an end reads no pid, runner clock or folder
@@ -312,7 +275,6 @@ func TestTheWireReadsNoPidOrRunnerClock(t *testing.T) {
 		marks = append(marks, pid)
 		return 0
 	}
-	t.Setenv(provenswitch.Env, "1")
 	svc := &wireSvc{beginResp: models.ScopeBeginResp{V: 1, Status: "ok"}, endResp: models.ScopeEndResp{V: 1, Status: "ok"}}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	call(t, a.HandleScopeBegin, `{"name":"TestA","canSkip":true,"pid":4242,"at":"2026-10-14T09:00:00Z"}`)
@@ -323,19 +285,12 @@ func TestTheWireReadsNoPidOrRunnerClock(t *testing.T) {
 	if len(svc.begun) != 1 || svc.begun[0].Pid != 4242 || svc.begun[0].At.IsZero() || len(svc.ended) != 1 {
 		t.Fatalf("the body did not reach the wire as it came: %+v / %+v", svc.begun, svc.ended)
 	}
-
-	t.Setenv(provenswitch.Env, "")
-	call(t, a.HandleScopeBegin, `{"name":"TestB","canSkip":true,"pid":4242}`)
-	if len(marks) != 1 || marks[0] != 0 {
-		t.Fatalf("off the switch the begin marks the runner's clock as before, got %v", marks)
-	}
 }
 
 // An end the wire refuses because its integration predates the protocol is
 // recorded for the run's verdict to name, as a begin's is; an end of a test
 // that is not open refuses only that call.
 func TestAnEndFromAnOldIntegrationIsRecorded(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &refusingSvc{}
 	svc.endErr = &models.ScopeError{Status: http.StatusUnprocessableEntity, Code: models.ScopeErrUpgradeIntegration, Message: "this test harness sends pid", Remedy: "upgrade"}
 	a := &Agent{logger: zap.NewNop(), svc: svc}

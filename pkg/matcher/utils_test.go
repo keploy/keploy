@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -1113,7 +1112,6 @@ func TestLearnedIDKeyEntryIsExactUnderTheSwitch(t *testing.T) {
 	learned := "Options[]." + u + ".{ID}.T"
 	idx := buildNoiseIndex(map[string][]string{learned: {}}, nil)
 	idx.markTypeStrict(map[string]struct{}{learned: {}})
-	t.Setenv(provenswitch.Env, "1")
 	if _, noisy, strict := idx.matchKind("options[]." + v + "." + u + ".t"); !noisy || !strict {
 		t.Fatalf("the learned field under id keys: noisy=%v typeStrict=%v", noisy, strict)
 	}

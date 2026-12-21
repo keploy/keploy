@@ -12,7 +12,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/pathsafe"
 	"go.uber.org/zap"
@@ -171,15 +170,14 @@ func (db *MappingDb) Insert(ctx context.Context, mapping *models.Mapping) error 
 		newMapping.RecordedWith = mapping.RecordedWith
 	}
 	// The rebuild loses no field keploy writes that it does not write itself,
-	// whatever the proven switch: each test entry keeps what it holds beside
-	// its mocks (its cases, dir, starts, at, real, given, key, seed...), and
-	// the app starts, suites and runner sections are kept, replace-or-keep as
-	// the startup section. mapdb keeps every field keploy writes on a set
-	// whatever the switch; what acts on one checks the switch itself
-	// (models.MappedTestCase.At). A set keploy mock record wrote under the
-	// switch and keploy rewrote without it keeps every such field. What a hand
+	// whatever exact serving: each test entry keeps what it holds beside its
+	// mocks (its cases, dir, starts, at, real, given, key, seed...), and the app
+	// starts, suites and runner sections are kept, replace-or-keep as the startup
+	// section. mapdb keeps every field keploy writes on a set whatever; what acts
+	// on one checks itself (models.MappedTestCase.At). A set keploy mock record
+	// wrote and keploy rewrote without it keeps every such field. What a hand
 	// edit added (its comments, a person's own fields) is kept too, whatever
-	// the switch (encodeOver).
+	// (encodeOver).
 	keepEntries(newMapping, existingConfig.TestCases, mapping.TestCases)
 	if len(mapping.Suites) == 0 {
 		newMapping.Suites = existingConfig.Suites
@@ -580,44 +578,40 @@ func (db *MappingDb) AddToWorker(ctx context.Context, testSetID string, entries 
 
 // MoveToWorker bakes recordings into the set's worker scope
 // (models.Mapping.Worker), as record's judging does with a call it saw made
-// outside the window that recorded it (design v14, a2): each of moves
-// names a mock and the place it is to answer from (MockEntry.Place). A mock a
-// test case lists leaves that list and joins the scope at that place, with
-// its entry's kind and recorded times; one the scope lists already takes that
+// outside the window that recorded it (design v14, a2): each of moves names a
+// mock and the place it is to answer from (MockEntry.Place). A mock a test
+// case lists leaves that list and joins the scope at that place, with its
+// entry's kind and recorded times; one the scope lists already takes that
 // place. A mock neither lists is left alone. The scope stays in recorded
 // order, and every other section is kept as it is. It returns the names it
 // moved or placed, in moves' order; a set with no mapping file moves none.
 //
-// The caller decides each place: judging only ever moves a place earlier
-// than the one recorded, never later.
+// The caller decides each place: judging only ever moves a place earlier than
+// the one recorded, never later.
 //
-// Each move's Reason (MockEntry.Reason, under the proven switch: why judging
-// moved it, and its undo) is written on the entry as given: the entry's line
-// is the last placement's. So are its Drift (MockEntry.Drift: the move rests
-// on its owner's quarantine) and its Trails (MockEntry.Trails: the earlier
-// test whose call it trails, which only the move that proved it names), and
-// its Rule, Series, Read, Unchanged and Once (MockEntry.Rule, Series, Read,
-// Unchanged, Once: the declared rule that placed it, its series, whether
-// that series only reads, whether the write it recorded changed nothing,
-// and whether the series answers once in a run, which only that rule's
-// move names). Under the switch a mock taken out of a test's list
-// names that test as its Owner (MockEntry.Owner), unless the move names one;
-// a worker entry placed again keeps its owner unless the move names one.
-// Without the switch no owner is written, so a move writes what it wrote
-// before entries had one.
+// Each move's Reason (MockEntry.Reason, why judging moved it, and its undo) is
+// written on the entry as given: the entry's line is the last placement's. So
+// are its Drift (MockEntry.Drift: the move rests on its owner's quarantine)
+// and its Trails (MockEntry.Trails: the earlier test whose call it trails,
+// which only the move that proved it names), and its Rule, Series, Read,
+// Unchanged and Once (MockEntry.Rule, Series, Read, Unchanged, Once: the
+// declared rule that placed it, its series, whether that series only reads,
+// whether the write it recorded changed nothing, and whether the series
+// answers once in a run, which only that rule's move names). A mock taken out
+// of a test's list names that test as its Owner (MockEntry.Owner), unless the
+// move names one; a worker entry placed again keeps its owner unless the move
+// names one.
 //
-// The entry's claim key (MockEntry.Key), under which a replay serves it
-// while a test process of that key holds the run, is the move's when it
-// names one, as with the owner. Else a mock taken out of a test's list
-// takes that test's key (MappedTestCase.Key): the key of the test process
-// the test ran in when it was recorded. Of several tests whose lists held
-// it, the first gives it, as it gives the owner when the move names none.
-// A test's key is read whatever the switch, so a move with the switch off
-// gives it as one with it on. A test with no key leaves the entry's own,
-// and a worker entry placed again keeps its own.
-// The test's key is right for a call its own process made: a caller moving
-// a call made under another claim, or before any test process claimed the
-// run, names that key on the move (models.PoolKeyNone for none).
+// The entry's claim key (MockEntry.Key), under which a replay serves it while
+// a test process of that key holds the run, is the move's when it names one,
+// as with the owner. Else a mock taken out of a test's list takes that test's
+// key (MappedTestCase.Key): the key of the test process the test ran in when
+// it was recorded. Of several tests whose lists held it, the first gives it,
+// as it gives the owner when the move names none. A test with no key leaves
+// the entry's own, and a worker entry placed again keeps its own. The test's
+// key is right for a call its own process made: a caller moving a call made
+// under another claim, or before any test process claimed the run, names that
+// key on the move (models.PoolKeyNone for none).
 func (db *MappingDb) MoveToWorker(ctx context.Context, testSetID string, moves []models.MockEntry) ([]string, error) {
 	if len(moves) == 0 {
 		return nil, nil
@@ -744,10 +738,9 @@ func placeWorker(mapping *models.Mapping, mv models.MockEntry) bool {
 	case key != "":
 		entry.Key = key
 	}
-	switch {
-	case mv.Owner != "":
+	if mv.Owner != "" {
 		entry.Owner = mv.Owner
-	case provenswitch.On():
+	} else {
 		entry.Owner = owner
 	}
 	mapping.Worker = append(mapping.Worker, *entry)
@@ -1034,16 +1027,16 @@ func (db *MappingDb) UpsertCases(ctx context.Context, testSetID string, byTest m
 			tc.Seed = in.Seed
 		}
 		// What record's full round learned a client test's request binds
-		// (proven switch only), beside what it learned before in the round:
+		// (exact serving only), beside what it learned before in the round:
 		// none leaves them as they are.
 		tc.Variables = models.MergeVariables(tc.Variables, in.Variables)
 		// The mock.real destinations this record's run of the test used
-		// (proven switch only): they replace what an earlier record wrote.
+		// (exact serving only): they replace what an earlier record wrote.
 		if len(in.Real) > 0 {
 			tc.Real = in.Real
 		}
 		// The key of the claim this record's run of the test ran under
-		// (proven switch only): it replaces what an earlier record wrote.
+		// (exact serving only): it replaces what an earlier record wrote.
 		if in.Key != "" {
 			tc.Key = in.Key
 		}

@@ -19,7 +19,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -293,7 +292,6 @@ func (s *simInstr) BeforeSimulateReal(_ context.Context, _ *time.Time, _ string,
 // real clock that cannot be had fails the case; any other case is frozen as
 // before, its hook's failure only logged.
 func TestBeforeSimulatePutsARealTestCaseOnTheRealClock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	at := time.Now()
 	s := &simInstr{}
 	h := &Hooks{logger: zap.NewNop(), instrumentation: s}
@@ -309,12 +307,6 @@ func TestBeforeSimulatePutsARealTestCaseOnTheRealClock(t *testing.T) {
 	require.Equal(t, []string{"real"}, s.after, "what the hook began ends when the real clock cannot be had")
 	h.instrumentation = struct{ Instrumentation }{}
 	require.ErrorContains(t, h.beforeSimulate(context.Background(), real, &at, "set"), "real clock")
-
-	t.Setenv(provenswitch.Env, "")
-	s = &simInstr{}
-	h.instrumentation = s
-	require.NoError(t, h.beforeSimulate(context.Background(), real, &at, "set"))
-	require.Equal(t, []string{"real"}, s.frozen, "without the switch the list is not read")
 }
 
 // A run-level AfterTestRun whose run has no agent left (withoutAgent) does its
@@ -355,7 +347,6 @@ func TestAfterTestRunHandsOnTheAgentsFailureUnderTheSwitch(t *testing.T) {
 		return newHooks(zap.New(core), &config.Config{}, agent, false), agent, logs
 	}
 
-	t.Setenv(provenswitch.Env, "1")
 	h, agent, logs := newRun()
 	err := h.AfterTestRun(context.Background(), "test-run-0", []string{"test-set-0"}, models.TestCoverage{})
 	require.ErrorIs(t, err, refused)
@@ -374,12 +365,6 @@ func TestAfterTestRunHandsOnTheAgentsFailureUnderTheSwitch(t *testing.T) {
 	h, agent, _ = newRun()
 	require.NoError(t, h.AfterTestRun(withoutAgent(context.Background()), "test-run-0", nil, models.TestCoverage{}))
 	require.Zero(t, agent.afterTestRuns.Load(), "a run with no agent left calls none")
-
-	t.Setenv(provenswitch.Env, "")
-	h, agent, logs = newRun()
-	require.NoError(t, h.AfterTestRun(context.Background(), "test-run-0", nil, models.TestCoverage{}), "without the switch the agent's failure is only logged")
-	require.EqualValues(t, 1, agent.afterTestRuns.Load())
-	require.Equal(t, 1, logs.FilterMessage("failed to call AfterTestRun hook").Len())
 }
 
 // The line for a gRPC test keploy sends names the test case and its method by

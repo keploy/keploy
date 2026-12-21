@@ -67,7 +67,6 @@ func (a *addingStore) PersistLearned(_ context.Context, _ string, states map[str
 // says the taught recording apart, under the test whose recording it is
 // (the set's recorded mapping), with the window that taught it.
 func TestRunTestSet_KeployRecordWritesWhatACallInAnotherWindowTaughtOntoTheRecording(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.config.Test.Learn = true
 	store := &addingStore{prMockDB: h.mocks}

@@ -127,7 +127,7 @@ REC_PID=""
 cleanup() { [ -n "$REC_PID" ] && stop_pid "$REC_PID"; }
 trap cleanup EXIT
 
-sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "env LABEL=fixed ./idkeys-app" \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "env LABEL=fixed ./idkeys-app" \
     --generateGithubActions=false --disable-tele >record.log 2>&1 </dev/null &
 REC_PID=$!
 wait_listen "$APP" "$REC_PID" || { echo "::error::the app did not start under keploy record"; tail -30 record.log; exit 1; }
@@ -189,7 +189,7 @@ replay() {
     shift $(($# < 4 ? $# : 4))
     before="$(newest_run)"
     # shellcheck disable=SC2024 # the log is this user's, in its own work dir
-    sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "env LABEL=$label ROOMS=$rooms STAMP=$stamp ./idkeys-app" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "env LABEL=$label ROOMS=$rooms STAMP=$stamp ./idkeys-app" \
         --delay 1 --health-path /healthz --generateGithubActions=false --disable-tele "$@" >"$name.log" 2>&1 </dev/null
     RC=$?
     own

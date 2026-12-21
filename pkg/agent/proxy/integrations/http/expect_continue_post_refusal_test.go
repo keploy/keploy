@@ -19,7 +19,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 )
@@ -168,14 +167,9 @@ func TestExpectContinue_BodySentAfterKeepAliveRefusal_RecordAndReplay(t *testing
 				t.Fatalf("mock[1] corrupted by post-refusal body: method=%q url=%q", ms[1].Spec.HTTPReq.Method, ms[1].Spec.HTTPReq.URL)
 			}
 
-			for _, proven := range []string{"", "1"} {
-				t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, proven)
-					s1, b1, s2, b2, rerr := runRawKeepAliveReplay(t, ms, tc.head, tc.body+string(reqNext))
-					if rerr != nil || s1 != 413 || b1 != `{"e":"413"}` || s2 != 200 || b2 != "ok" {
-						t.Fatalf("replay mismatch: s1=%d b1=%q s2=%d b2=%q err=%v", s1, b1, s2, b2, rerr)
-					}
-				})
+			s1, b1, s2, b2, rerr := runRawKeepAliveReplay(t, ms, tc.head, tc.body+string(reqNext))
+			if rerr != nil || s1 != 413 || b1 != `{"e":"413"}` || s2 != 200 || b2 != "ok" {
+				t.Fatalf("replay mismatch: s1=%d b1=%q s2=%d b2=%q err=%v", s1, b1, s2, b2, rerr)
 			}
 		})
 	}
@@ -201,47 +195,42 @@ func TestExpectContinue_SplitMethodChunkAfterRefusal(t *testing.T) {
 	if err != nil || len(ms) != 2 || ms[1].Spec.HTTPReq.Method != models.Method(http.MethodGet) || !strings.HasSuffix(ms[1].Spec.HTTPReq.URL, "/next") {
 		t.Fatalf("split-method keep-alive failed: err=%v len=%d", err, len(ms))
 	}
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			db := &mockMemDb{mocks: ms, updateUnFilteredReturn: true, deleteFilteredReturn: true}
-			_, addr := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
-			conn, derr := net.DialTimeout("tcp", addr, 2*time.Second)
-			if derr != nil {
-				t.Fatalf("dial: %v", derr)
-			}
-			defer func() { _ = conn.Close() }()
-			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-			if _, werr := conn.Write([]byte(head)); werr != nil {
-				t.Fatalf("write head: %v", werr)
-			}
-			br := bufio.NewReader(conn)
-			r1, rerr := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
-			if rerr != nil {
-				t.Fatalf("read r1: %v", rerr)
-			}
-			_, _ = io.ReadAll(r1.Body)
-			_ = r1.Body.Close()
-			if r1.StatusCode != 413 {
-				t.Fatalf("r1 status=%d, want 413", r1.StatusCode)
-			}
-			if _, werr := conn.Write([]byte("GE")); werr != nil {
-				t.Fatalf("write split 1: %v", werr)
-			}
-			time.Sleep(15 * time.Millisecond)
-			if _, werr := conn.Write([]byte("T /next HTTP/1.1\r\nHost: 127.0.0.1:9101\r\n\r\n")); werr != nil {
-				t.Fatalf("write split 2: %v", werr)
-			}
-			r2, rerr := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
-			if rerr != nil {
-				t.Fatalf("read r2: %v", rerr)
-			}
-			b2, _ := io.ReadAll(r2.Body)
-			_ = r2.Body.Close()
-			if r2.StatusCode != 200 || string(b2) != "ok" {
-				t.Fatalf("r2 got %d %q, want 200 ok", r2.StatusCode, string(b2))
-			}
-		})
+	db := &mockMemDb{mocks: ms, updateUnFilteredReturn: true, deleteFilteredReturn: true}
+	_, addr := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
+	conn, derr := net.DialTimeout("tcp", addr, 2*time.Second)
+	if derr != nil {
+		t.Fatalf("dial: %v", derr)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, werr := conn.Write([]byte(head)); werr != nil {
+		t.Fatalf("write head: %v", werr)
+	}
+	br := bufio.NewReader(conn)
+	r1, rerr := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+	if rerr != nil {
+		t.Fatalf("read r1: %v", rerr)
+	}
+	_, _ = io.ReadAll(r1.Body)
+	_ = r1.Body.Close()
+	if r1.StatusCode != 413 {
+		t.Fatalf("r1 status=%d, want 413", r1.StatusCode)
+	}
+	if _, werr := conn.Write([]byte("GE")); werr != nil {
+		t.Fatalf("write split 1: %v", werr)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if _, werr := conn.Write([]byte("T /next HTTP/1.1\r\nHost: 127.0.0.1:9101\r\n\r\n")); werr != nil {
+		t.Fatalf("write split 2: %v", werr)
+	}
+	r2, rerr := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if rerr != nil {
+		t.Fatalf("read r2: %v", rerr)
+	}
+	b2, _ := io.ReadAll(r2.Body)
+	_ = r2.Body.Close()
+	if r2.StatusCode != 200 || string(b2) != "ok" {
+		t.Fatalf("r2 got %d %q, want 200 ok", r2.StatusCode, string(b2))
 	}
 }
 
@@ -265,14 +254,9 @@ func TestExpectContinue_417KeepAliveRetryWithoutExpect(t *testing.T) {
 	if err != nil || len(ms) != 2 || ms[1].Spec.HTTPReq.Body != "0123456789abcdef" {
 		t.Fatalf("417 retry record failed: err=%v len=%d", err, len(ms))
 	}
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			s1, _, s2, b2, rerr := runRawKeepAliveReplay(t, ms, head, retryReq)
-			if rerr != nil || s1 != 417 || s2 != 200 || b2 != "ok" {
-				t.Fatalf("417 retry replay failed: s1=%d s2=%d b2=%q err=%v", s1, s2, b2, rerr)
-			}
-		})
+	s1, _, s2, b2, rerr := runRawKeepAliveReplay(t, ms, head, retryReq)
+	if rerr != nil || s1 != 417 || s2 != 200 || b2 != "ok" {
+		t.Fatalf("417 retry replay failed: s1=%d s2=%d b2=%q err=%v", s1, s2, b2, rerr)
 	}
 }
 
@@ -330,30 +314,25 @@ func TestExpectContinue_AcceptedThenRefusedSameHead_PreservesOrder(t *testing.T)
 	}
 	ms[0].Name = "mock-accepted-1"
 	ms[1].Name = "mock-refused-2"
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			db := &consumingPerTestMemDb{
-				mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
-				perTest:   []*models.Mock{ms[0], ms[1]},
-			}
-			cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
-			var got []string
-			for i := 0; i < 2; i++ {
-				req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:9101/part", bytes.NewReader([]byte(body)))
-				req.Header.Set("Expect", "100-continue")
-				resp, derr := cli.Do(req)
-				if derr != nil {
-					t.Fatalf("call %d failed: %v", i, derr)
-				}
-				b, _ := io.ReadAll(resp.Body)
-				_ = resp.Body.Close()
-				got = append(got, fmt.Sprintf("%d %s", resp.StatusCode, string(b)))
-			}
-			if len(got) != 2 || got[0] != "200 accepted" || got[1] != "429 slowdwn" {
-				t.Fatalf("order mismatch: got %v, want [200 accepted, 429 slowdwn]", got)
-			}
-		})
+	db := &consumingPerTestMemDb{
+		mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+		perTest:   []*models.Mock{ms[0], ms[1]},
+	}
+	cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
+	var got []string
+	for i := 0; i < 2; i++ {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:9101/part", bytes.NewReader([]byte(body)))
+		req.Header.Set("Expect", "100-continue")
+		resp, derr := cli.Do(req)
+		if derr != nil {
+			t.Fatalf("call %d failed: %v", i, derr)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		got = append(got, fmt.Sprintf("%d %s", resp.StatusCode, string(b)))
+	}
+	if len(got) != 2 || got[0] != "200 accepted" || got[1] != "429 slowdwn" {
+		t.Fatalf("order mismatch: got %v, want [200 accepted, 429 slowdwn]", got)
 	}
 }
 
@@ -390,26 +369,21 @@ func TestExpectContinue_EarlierAcceptedDifferentHeader_DoesNotPreemptRefusal(t *
 	refused.Spec.HTTPResp.StatusCode = 403
 	refused.Spec.HTTPResp.StatusMessage = "Forbidden"
 
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			db := &mockMemDb{mocks: []*models.Mock{accepted, refused}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
-			cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
-			poison := &poisonBodyReader{}
-			req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:9101/part", poison)
-			req.ContentLength = 16
-			req.Header.Set("Expect", "100-continue")
-			req.Header.Set("X-Key", "b")
-			resp, err := cli.Do(req)
-			if err != nil {
-				t.Fatalf("cli.Do: %v", err)
-			}
-			b, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode != 403 || string(b) != "denied" || poison.reads.Load() != 0 {
-				t.Fatalf("got status=%d body=%q poisonReads=%d; want 403 denied reads=0", resp.StatusCode, string(b), poison.reads.Load())
-			}
-		})
+	db := &mockMemDb{mocks: []*models.Mock{accepted, refused}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
+	cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
+	poison := &poisonBodyReader{}
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:9101/part", poison)
+	req.ContentLength = 16
+	req.Header.Set("Expect", "100-continue")
+	req.Header.Set("X-Key", "b")
+	resp, err := cli.Do(req)
+	if err != nil {
+		t.Fatalf("cli.Do: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 403 || string(b) != "denied" || poison.reads.Load() != 0 {
+		t.Fatalf("got status=%d body=%q poisonReads=%d; want 403 denied reads=0", resp.StatusCode, string(b), poison.reads.Load())
 	}
 }
 
@@ -477,40 +451,35 @@ func TestExpectContinue_RefusedMockDoesNotShadowPostBodyMatch(t *testing.T) {
 			},
 		},
 	}
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			// Only refused mock (CL 65536) in store: a 16-byte Expect POST misses
-			// the pre-continue framing probe, reads its body, and must NOT match
-			// the refused mock in post-body primary matching.
-			dbOnlyRefused := &mockMemDb{mocks: []*models.Mock{refused}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
-			cliRef, _ := runDecodeHTTPClientServer(t, dbOnlyRefused, models.OutgoingOptions{})
-			req0, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:9101/upload", bytes.NewReader([]byte("0123456789abcdef")))
-			req0.Header.Set("Expect", "100-continue")
-			resp0, err := cliRef.Do(req0)
-			if err == nil {
-				b0, _ := io.ReadAll(resp0.Body)
-				_ = resp0.Body.Close()
-				if resp0.StatusCode == 413 {
-					t.Fatalf("refused mock shadowed post-body Expect POST: status=%d body=%q", resp0.StatusCode, string(b0))
-				}
-			}
+	// Only refused mock (CL 65536) in store: a 16-byte Expect POST misses
+	// the pre-continue framing probe, reads its body, and must NOT match
+	// the refused mock in post-body primary matching.
+	dbOnlyRefused := &mockMemDb{mocks: []*models.Mock{refused}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
+	cliRef, _ := runDecodeHTTPClientServer(t, dbOnlyRefused, models.OutgoingOptions{})
+	req0, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:9101/upload", bytes.NewReader([]byte("0123456789abcdef")))
+	req0.Header.Set("Expect", "100-continue")
+	resp0, err := cliRef.Do(req0)
+	if err == nil {
+		b0, _ := io.ReadAll(resp0.Body)
+		_ = resp0.Body.Close()
+		if resp0.StatusCode == 413 {
+			t.Fatalf("refused mock shadowed post-body Expect POST: status=%d body=%q", resp0.StatusCode, string(b0))
+		}
+	}
 
-			// With both mocks present (refused earlier), 16-byte Expect POST must match accepted.
-			dbBoth := &mockMemDb{mocks: []*models.Mock{refused, accepted}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
-			cliBoth, _ := runDecodeHTTPClientServer(t, dbBoth, models.OutgoingOptions{})
-			req1, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:9101/upload", bytes.NewReader([]byte("0123456789abcdef")))
-			req1.Header.Set("Expect", "100-continue")
-			resp1, err := cliBoth.Do(req1)
-			if err != nil {
-				t.Fatalf("cliBoth.Do: %v", err)
-			}
-			b1, _ := io.ReadAll(resp1.Body)
-			_ = resp1.Body.Close()
-			if resp1.StatusCode != 200 || string(b1) != "accepted" {
-				t.Fatalf("got status=%d body=%q; want 200 accepted", resp1.StatusCode, string(b1))
-			}
-		})
+	// With both mocks present (refused earlier), 16-byte Expect POST must match accepted.
+	dbBoth := &mockMemDb{mocks: []*models.Mock{refused, accepted}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
+	cliBoth, _ := runDecodeHTTPClientServer(t, dbBoth, models.OutgoingOptions{})
+	req1, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:9101/upload", bytes.NewReader([]byte("0123456789abcdef")))
+	req1.Header.Set("Expect", "100-continue")
+	resp1, err := cliBoth.Do(req1)
+	if err != nil {
+		t.Fatalf("cliBoth.Do: %v", err)
+	}
+	b1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != 200 || string(b1) != "accepted" {
+		t.Fatalf("got status=%d body=%q; want 200 accepted", resp1.StatusCode, string(b1))
 	}
 }
 
@@ -524,25 +493,20 @@ func TestExpectContinue_LegacyRefusedMockWithoutMetadataHeuristic(t *testing.T) 
 	if !isExpectContinueRefused(legacyRefused) {
 		t.Fatal("expected compat heuristic to recognize legacy refused mock without metadata")
 	}
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			db := &mockMemDb{mocks: []*models.Mock{legacyRefused}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
-			cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
-			poison := &poisonBodyReader{}
-			req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:9101/early", poison)
-			req.ContentLength = 16
-			req.Header.Set("Expect", "100-continue")
-			resp, err := cli.Do(req)
-			if err != nil {
-				t.Fatalf("cli.Do: %v", err)
-			}
-			b, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode != 413 || string(b) != "legacy-413" || poison.reads.Load() != 0 {
-				t.Fatalf("legacy heuristic failed: status=%d body=%q poisonReads=%d", resp.StatusCode, string(b), poison.reads.Load())
-			}
-		})
+	db := &mockMemDb{mocks: []*models.Mock{legacyRefused}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
+	cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
+	poison := &poisonBodyReader{}
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:9101/early", poison)
+	req.ContentLength = 16
+	req.Header.Set("Expect", "100-continue")
+	resp, err := cli.Do(req)
+	if err != nil {
+		t.Fatalf("cli.Do: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 413 || string(b) != "legacy-413" || poison.reads.Load() != 0 {
+		t.Fatalf("legacy heuristic failed: status=%d body=%q poisonReads=%d", resp.StatusCode, string(b), poison.reads.Load())
 	}
 }
 
@@ -592,31 +556,26 @@ func TestExpectContinue_AcceptedThenRefused_JSONAndChunked_PreservesOrder(t *tes
 		}
 		ms[0].Name = "mock-json-acc"
 		ms[1].Name = "mock-json-ref"
-		for _, proven := range []string{"", "1"} {
-			t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
-				db := &consumingPerTestMemDb{
-					mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
-					perTest:   []*models.Mock{ms[0], ms[1]},
-				}
-				cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
-				var got []string
-				for i := 0; i < 2; i++ {
-					req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:9101/json", bytes.NewReader([]byte(body)))
-					req.Header.Set("Content-Type", "application/json")
-					req.Header.Set("Expect", "100-continue")
-					resp, derr := cli.Do(req)
-					if derr != nil {
-						t.Fatalf("call %d failed: %v", i, derr)
-					}
-					b, _ := io.ReadAll(resp.Body)
-					_ = resp.Body.Close()
-					got = append(got, fmt.Sprintf("%d %s", resp.StatusCode, string(b)))
-				}
-				if len(got) != 2 || got[0] != "200 accepted" || got[1] != "429 slowdwn" {
-					t.Fatalf("json order mismatch: got %v, want [200 accepted, 429 slowdwn]", got)
-				}
-			})
+		db := &consumingPerTestMemDb{
+			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+			perTest:   []*models.Mock{ms[0], ms[1]},
+		}
+		cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
+		var got []string
+		for i := 0; i < 2; i++ {
+			req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:9101/json", bytes.NewReader([]byte(body)))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Expect", "100-continue")
+			resp, derr := cli.Do(req)
+			if derr != nil {
+				t.Fatalf("call %d failed: %v", i, derr)
+			}
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			got = append(got, fmt.Sprintf("%d %s", resp.StatusCode, string(b)))
+		}
+		if len(got) != 2 || got[0] != "200 accepted" || got[1] != "429 slowdwn" {
+			t.Fatalf("json order mismatch: got %v, want [200 accepted, 429 slowdwn]", got)
 		}
 	})
 
@@ -639,32 +598,27 @@ func TestExpectContinue_AcceptedThenRefused_JSONAndChunked_PreservesOrder(t *tes
 		}
 		ms[0].Name = "mock-ch-acc"
 		ms[1].Name = "mock-ch-ref"
-		for _, proven := range []string{"", "1"} {
-			t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
-				db := &consumingPerTestMemDb{
-					mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
-					perTest:   []*models.Mock{ms[0], ms[1]},
-				}
-				cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
-				var got []string
-				for i := 0; i < 2; i++ {
-					req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:9101/chunked", io.NopCloser(strings.NewReader(bodyJSON)))
-					req.ContentLength = -1 // force chunked Transfer-Encoding
-					req.Header.Set("Content-Type", "application/json")
-					req.Header.Set("Expect", "100-continue")
-					resp, derr := cli.Do(req)
-					if derr != nil {
-						t.Fatalf("chunked call %d failed: %v", i, derr)
-					}
-					b, _ := io.ReadAll(resp.Body)
-					_ = resp.Body.Close()
-					got = append(got, fmt.Sprintf("%d %s", resp.StatusCode, string(b)))
-				}
-				if len(got) != 2 || got[0] != "200 accepted" || got[1] != "429 slowdwn" {
-					t.Fatalf("chunked order mismatch: got %v, want [200 accepted, 429 slowdwn]", got)
-				}
-			})
+		db := &consumingPerTestMemDb{
+			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+			perTest:   []*models.Mock{ms[0], ms[1]},
+		}
+		cli, _ := runDecodeHTTPClientServer(t, db, models.OutgoingOptions{})
+		var got []string
+		for i := 0; i < 2; i++ {
+			req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:9101/chunked", io.NopCloser(strings.NewReader(bodyJSON)))
+			req.ContentLength = -1 // force chunked Transfer-Encoding
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Expect", "100-continue")
+			resp, derr := cli.Do(req)
+			if derr != nil {
+				t.Fatalf("chunked call %d failed: %v", i, derr)
+			}
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			got = append(got, fmt.Sprintf("%d %s", resp.StatusCode, string(b)))
+		}
+		if len(got) != 2 || got[0] != "200 accepted" || got[1] != "429 slowdwn" {
+			t.Fatalf("chunked order mismatch: got %v, want [200 accepted, 429 slowdwn]", got)
 		}
 	})
 }
@@ -674,7 +628,6 @@ func TestExpectContinue_AcceptedThenRefused_JSONAndChunked_PreservesOrder(t *tes
 // X-Amz-Content-Sha256 header match refused mocks before the body is read and
 // preserve accepted-then-refused order.
 func TestExpectContinue_SigV4PayloadHash_ProvenMode(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	body := []byte("0123456789abcdef")
 	sum := sha256.Sum256(body)
 	payloadHash := hex.EncodeToString(sum[:])
@@ -993,10 +946,6 @@ func (db *onceChainMockDb) OnceLink(mock string) (integrations.OnceLink, bool) {
 
 func TestDecodeHTTP_ExpectContinueRefused_CarriesOnceChainToNextCall(t *testing.T) {
 	t.Parallel()
-	if !provenswitch.On() {
-		// OnceChainOnConn forwarding runs under KEPLOY_PROVEN=1.
-		return
-	}
 	now := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
 
 	refused := newRefused413Mock("chain-ref-1", "http://127.0.0.1:9102/upload", 13, "too-big", false)
@@ -1107,124 +1056,6 @@ func TestDecodeHTTP_ExpectContinueRefused_CarriesOnceChainToNextCall(t *testing.
 	}
 }
 
-type backgroundExpectMockDb struct {
-	*mockMemDb
-	bg []*models.Mock
-}
-
-func (db *backgroundExpectMockDb) Background(kind models.Kind) []*models.Mock {
-	if kind != models.HTTP {
-		return nil
-	}
-	return db.bg
-}
-
-func (db *backgroundExpectMockDb) SpentBackground(models.Kind) []*models.Mock {
-	return nil
-}
-
-func (db *backgroundExpectMockDb) BackgroundCursor() (integrations.MockCursor, bool) {
-	return nil, true
-}
-
-func TestExpectContinueRefused_S12BackgroundYieldsToEarlierPrimaryAccepted(t *testing.T) {
-	t.Parallel()
-	if provenswitch.On() {
-		// S12Background fallback runs only when KEPLOY_PROVEN is unset.
-		return
-	}
-	now := time.Date(2026, 12, 4, 15, 5, 0, 0, time.UTC)
-
-	makeAccepted := func(name string) *models.Mock {
-		return &models.Mock{
-			Version: models.GetVersion(),
-			Name:    name,
-			Kind:    models.HTTP,
-			Spec: models.MockSpec{
-				Metadata:         map[string]string{"type": models.HTTPClient},
-				ReqTimestampMock: now,
-				ResTimestampMock: now.Add(time.Millisecond),
-				HTTPReq: &models.HTTPReq{
-					Method: models.Method(http.MethodPost), ProtoMajor: 1, ProtoMinor: 1,
-					URL:    "http://127.0.0.1:9103/upload",
-					Header: map[string]string{"Host": "127.0.0.1:9103", "Content-Length": "13", "Expect": "100-continue"},
-					Body:   `{"a":"hello"}`,
-				},
-				HTTPResp: &models.HTTPResp{
-					StatusCode: 200, StatusMessage: "OK",
-					Header: map[string]string{"Content-Length": "2"},
-					Body:   "ok",
-				},
-			},
-		}
-	}
-	makeBgRefused := func(name string) *models.Mock {
-		m := newRefused413Mock(name, "http://127.0.0.1:9103/upload", 13, "too-big", false)
-		m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:9103", "Content-Length": "13", "Expect": "100-continue"}
-		m.Spec.ReqTimestampMock = now.Add(5 * time.Millisecond)
-		m.Spec.ResTimestampMock = now.Add(6 * time.Millisecond)
-		return m
-	}
-
-	rawReq := []byte("POST /upload HTTP/1.1\r\nHost: 127.0.0.1:9103\r\nContent-Length: 13\r\nExpect: 100-continue\r\n\r\n")
-	u, _ := url.Parse("http://127.0.0.1:9103/upload")
-	in := &req{
-		method: http.MethodPost,
-		url:    u,
-		header: http.Header{"Host": {"127.0.0.1:9103"}, "Content-Length": {"13"}, "Expect": {"100-continue"}},
-		raw:    rawReq,
-	}
-	refusedCtx := context.WithValue(context.Background(), expectContinueRefusedOnlyKey{}, true)
-	h := &HTTP{Logger: zaptest.NewLogger(t)}
-
-	t.Run("control_background_refused_matches_without_earlier_primary", func(t *testing.T) {
-		db := &backgroundExpectMockDb{
-			mockMemDb: &mockMemDb{deleteFilteredReturn: true},
-			bg:        []*models.Mock{makeBgRefused("bg-ref")},
-		}
-		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false, false, false, false, false)
-		if err != nil {
-			t.Fatalf("match error: %v", err)
-		}
-		if !ok || stub == nil || stub.Name != "bg-ref" {
-			t.Fatalf("control: background refused mock must match when no earlier primary accepted upload exists, got ok=%v stub=%v", ok, stub)
-		}
-	})
-
-	t.Run("no_primary_refused_mocks_fallback", func(t *testing.T) {
-		db := &backgroundExpectMockDb{
-			mockMemDb: &mockMemDb{mocks: []*models.Mock{makeAccepted("pri-acc")}, deleteFilteredReturn: true},
-			bg:        []*models.Mock{makeBgRefused("bg-ref")},
-		}
-		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false, false, false, false, false)
-		if err != nil {
-			t.Fatalf("match error: %v", err)
-		}
-		if ok || stub != nil {
-			t.Fatalf("background refused mock must yield to earlier primary accepted upload, got ok=%v stub=%v", ok, stub)
-		}
-	})
-
-	t.Run("primary_refused_miss_then_background_fallback", func(t *testing.T) {
-		otherRef := newRefused413Mock("pri-other-ref", "http://127.0.0.1:9103/different", 13, "other", false)
-		otherRef.Spec.HTTPReq.Header["Host"] = "127.0.0.1:9103"
-		otherRef.Spec.ReqTimestampMock = now.Add(10 * time.Millisecond)
-		otherRef.Spec.ResTimestampMock = now.Add(11 * time.Millisecond)
-
-		db := &backgroundExpectMockDb{
-			mockMemDb: &mockMemDb{mocks: []*models.Mock{makeAccepted("pri-acc"), otherRef}, deleteFilteredReturn: true},
-			bg:        []*models.Mock{makeBgRefused("bg-ref")},
-		}
-		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false, false, false, false, false)
-		if err != nil {
-			t.Fatalf("match error: %v", err)
-		}
-		if ok || stub != nil {
-			t.Fatalf("background refused fallback after primary miss must yield to earlier primary accepted upload, got ok=%v stub=%v", ok, stub)
-		}
-	})
-}
-
 func TestExpectContinueRefused_StrictOrderingHookRequiresExactHeaderMatch(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 4, 15, 10, 0, 0, time.UTC)
@@ -1298,14 +1129,12 @@ func TestExpectContinueRefused_StrictOrderingHookRequiresExactHeaderMatch(t *tes
 		t.Fatalf("useStrict=false hook expected to defer laterRefused when earlier accepted mock matches lax schema")
 	}
 
-	if provenswitch.On() {
-		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false, false, false, false, false)
-		if err != nil {
-			t.Fatalf("match error in proven mode: %v", err)
-		}
-		if !ok || stub == nil || stub.Name != "ref-beta" {
-			t.Fatalf("proven mode must serve ref-beta when earlier accepted mock differs on User-Agent, got ok=%v stub=%v", ok, stub)
-		}
+	ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false)
+	if err != nil {
+		t.Fatalf("match error in proven mode: %v", err)
+	}
+	if !ok || stub == nil || stub.Name != "ref-beta" {
+		t.Fatalf("proven mode must serve ref-beta when earlier accepted mock differs on User-Agent, got ok=%v stub=%v", ok, stub)
 	}
 }
 

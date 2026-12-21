@@ -23,7 +23,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/telemetry"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/realclient"
 
 	"go.keploy.io/server/v3/utils"
@@ -906,7 +905,7 @@ type Recorder struct {
 	// write mocks the recording captured (mocksNotWritten): the recording is
 	// incomplete, and ends as failed.
 	captureLost atomic.Bool
-	// endCut, under the proven switch, is why the recording's end is cut:
+	// endCut, is why the recording's end is cut:
 	// keploy's agent went before it had handed over what it captured (its
 	// stream ended without its end marker, or its drain stalled). The
 	// test-set's config says so, as for a stop that killed the app (P101-b-k,
@@ -919,7 +918,7 @@ type Recorder struct {
 	// mock store's writing (closeMockStore): the cleanup does not wait for
 	// it again.
 	mockWriteStopped atomic.Bool
-	// realUncaptured is set, under the proven switch with a mock.real list,
+	// realUncaptured is set, with a mock.real list,
 	// when keploy could neither capture nor relay as real a connection of
 	// the recording, and realUnread when it could not read whether it did
 	// (reportRealRun): the recording is incomplete, and ends as failed, as
@@ -1541,13 +1540,7 @@ func (d *droppedMockSet) addAt(tempID string, at time.Time) bool {
 	return true
 }
 
-// take reports whether tempID is in the set, and removes it.
-func (d *droppedMockSet) take(tempID string) bool {
-	_, ok := d.takeAt(tempID)
-	return ok
-}
-
-// takeAt is take, with the mock's request time addAt was given.
+// takeAt reports whether tempID is in the set, removes it, and returns the mock's request time addAt was given.
 func (d *droppedMockSet) takeAt(tempID string) (time.Time, bool) {
 	v, ok := d.ids.LoadAndDelete(tempID)
 	if !ok {
@@ -2021,7 +2014,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 	// defining all the channels and variables required for the record
 	var runAppError models.AppError
 	// stopKilled is why keploy's stop of the app at the recording's end had
-	// to kill it, under the proven switch (models.AppError.StopKilled): set
+	// to kill it, (models.AppError.StopKilled): set
 	// by the app's runner, read by the stop once the runner is drained.
 	var stopKilled atomic.Pointer[string]
 	var appErrChan = make(chan models.AppError, 1)
@@ -2080,9 +2073,8 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 	var mockCountMapMu sync.Mutex
 	domainSet := telemetry.NewDomainSet()
 	var recordingStarted bool
-	// capWatch checks, under the proven switch, each saved test case against
-	// what the agent could not capture (capture_loss.go); nil until the agent
-	// is capturing, and then its methods are no-ops with the switch off.
+	// CapWatch checks, each saved test case against what the agent could not
+	// capture (capture_loss.go).
 	var capWatch *captureWatch
 	/*
 	 * WHEN CAPTURE ACTUALLY BEGAN, which is not when Start was entered.
@@ -2120,7 +2112,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 	// stream the agent ended without its end marker. Started with the
 	// test-case loop, ended at teardown before the revokes left are applied.
 	var live *liveRevokes
-	// Under the proven switch a recording made without --sync writes its
+	// a recording made without --sync writes its
 	// mappings.yaml at the end, derived from its test windows; nil otherwise.
 	windowMaps := r.newWindowMappings()
 	// The marks of the user's worker-mock rules (config record.workerMocks),
@@ -2141,9 +2133,14 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 	// shutdown begins: what it records from then on is the shutdown's
 	// (MockEntry.AtStop).
 	if windowMaps != nil {
+		stopNoteDone := make(chan struct{})
+		defer close(stopNoteDone)
 		go func() {
-			<-ctx.Done()
-			roll.noteStop(time.Now())
+			select {
+			case <-ctx.Done():
+				roll.noteStop(time.Now())
+			case <-stopNoteDone:
+			}
 		}()
 	}
 
@@ -2196,7 +2193,6 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 					capWatch.afterTestCases(ctx)
 				}
 				joined := drainFrames()
-				capWatch.waitForReads() // while the agent is up
 				if e, ok := r.instrumentation.(composeAgentEnder); ok {
 					// A drain given up on a stall may hold its stream open,
 					// and the agent waits for that stream: it is told to go.
@@ -2208,7 +2204,6 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 			if recordingStarted {
 				r.reportRealRun(ctx)
 				capWatch.afterTestCases(ctx)
-				capWatch.waitForReads() // before the stack, and the agent with it, goes
 			}
 		})
 	}
@@ -2267,15 +2262,13 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 		// before the stack it is a service of is taken down.
 		composeAgent := r.config.CommandType == string(utils.DockerCompose)
 		if composeAgent {
-			// The app's stop is keploy's own and leaves the agent up, in
-			// every mode: the app is stopped first, so what it does as it
-			// stops is recorded with the rest, and the drain then takes it.
-			// keploy test reads the calls an app makes as it stops, in
-			// every mode, so a stop-time call the recording left out would
-			// be named a miss after the last test at every replay. A native
-			// or docker run app is stopped before its drain as well (the
-			// app's run below). Under the switch its stop says, in the
-			// app's run, whether it had to kill.
+			// The app's stop is keploy's own and leaves the agent up, in every mode:
+			// the app is stopped first, so what it does as it stops is recorded with
+			// the rest, and the drain then takes it. keploy test reads the calls an app
+			// makes as it stops, in every mode, so a stop-time call the recording left
+			// out would be named a miss after the last test at every replay. A native
+			// or docker run app is stopped before its drain as well (the app's run
+			// below). Its stop says, in the app's run, whether it had to kill.
 			if s, ok := r.instrumentation.(composeAppStopper); ok {
 				// An app that exited on its own needs no stop.
 				if _, err := s.StopComposeApp(context.WithoutCancel(ctx)); err != nil && !errors.Is(err, models.ErrAppExitedOnItsOwn) {
@@ -2300,7 +2293,6 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 				capWatch.afterTestCases(ctx)
 			}
 			drainFrames()
-			capWatch.waitForReads() // before the agent stops
 		}
 		// The stop had to kill the app, or the agent went before it had
 		// handed over what it captured: the recording's end is cut, and the
@@ -2680,7 +2672,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 		// Test cases stored without a form part's file: every insert is
 		// over (the drains above), so the list is whole.
 		r.sayFormPartsLeftOut(newTestSetID)
-		// Under the proven switch: test cases recorded while the agent could
+		// : test cases recorded while the agent could
 		// not capture every call, or that could not be checked, and
 		// connections to a mock.real destination neither captured nor
 		// relayed, fail the run, unless a later pass judges each test case
@@ -3044,7 +3036,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 	 *
 	 * The consumers that drain them are spawned three
 	 * hundred lines below, and between here and there is exactly ONE
-	 * return: the agent's refusal of this keploy's proven switch. On that
+	 * return: the agent's refusal of exact serving. On that
 	 * path the forwarders are alive with nobody reading, and each one ends
 	 * by handing over the item it has already taken from the agent. That
 	 * hand-over used to park forever: a 30s DrainErrGroup timeout on Ctrl+C
@@ -3120,14 +3112,12 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 		r.logger.Debug("Making keploy-agent ready for docker compose...")
 
 		err := r.instrumentation.MakeAgentReadyForDockerCompose(ctx)
-		if errors.Is(err, provenswitch.ErrAgentSwitch) {
-			// The agent and this keploy are on different proven paths:
-			// recording against it would capture under the wrong rules.
-			stopReason = "keploy's agent does not have this keploy's proven switch"
-			return err
-		}
 		if err != nil {
 			utils.LogError(r.logger, err, "Failed to make the request to make agent ready for the docker compose")
+			if ctx.Err() == nil {
+				stopReason = "failed to make agent ready for docker compose"
+				return err
+			}
 		}
 	}
 
@@ -3938,7 +3928,7 @@ func (r *Recorder) GetTestAndMockChans(ctx context.Context) (FrameChan, error) {
 		tlsPrivateKey = string(keyBytes)
 	}
 
-	// Under the proven switch the agent is handed the run's mock.real first
+	// the agent is handed the run's mock.real first
 	// (design v14 §4): its destinations are reached for real, never
 	// recorded, and each test case lists those its request used.
 	if err := realclient.Push(mockCtx, r.logger, r.instrumentation, r.mockReal()); err != nil {
@@ -4338,7 +4328,7 @@ func (r *Recorder) GetTestAndMockChans(ctx context.Context) (FrameChan, error) {
 					 * mappingIdleGrace after the frame drains ended, and not
 					 * during a hand-over, while Abandon fires the moment
 					 * Start returns -- which on the no-consumer path (the
-					 * agent's refusal of this keploy's proven switch) is
+					 * agent's refusal of exact serving) is
 					 * immediately. So the outer arm below wins
 					 * every time, and the wedge table cannot drive this one
 					 * without a state the current ordering cannot produce.

@@ -8,7 +8,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-// An agent with the proven switch on names, in every answer, the process that
+// An agent in exact serving names, in every answer, the process that
 // gives it (models.AgentInstanceHeader). What a test set is judged on (the
 // calls no mock answered, what its tests consumed, what keploy could not
 // capture) is held in that process's memory, and an agent started again in
@@ -37,9 +37,7 @@ func (t *instanceTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		// the entry of the Setup that set it up at this address), whether
 		// or not the answer names its process.
 		answeredAt(req.URL.Host)
-		// An answer that names no process says nothing about which one
-		// answered: an agent with the switch off, or one older than the
-		// header. It neither keeps a watch to a process nor ends one.
+		// It neither keeps a watch to a process nor ends one.
 		if instance := res.Header.Get(models.AgentInstanceHeader); instance != "" {
 			instancesAt(req.URL.Host).answered(instance)
 		}

@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func TestJSONFieldDiffs_KindsValuesAndNoise(t *testing.T) {
@@ -92,7 +91,7 @@ func TestJSONFieldDiffsWithTypeStrict_ReportsMissingAndTypeChangePreservingValue
 		{name: "proven_1", env: "1"},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, mode.env)
+			_ = mode.env
 
 			known := map[string][]string{"ts": {}, "meta": {}, "user_skip": {}}
 			ts := map[string]struct{}{"ts": {}, "meta": {}}

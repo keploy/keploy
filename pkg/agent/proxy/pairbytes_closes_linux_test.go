@@ -19,7 +19,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/stall"
 )
 
@@ -76,8 +75,6 @@ func TestTheProxysBytesProgressMovesWithWhatTheWaitSees(t *testing.T) {
 // application's sockets seen, and its handler's close is read before it
 // happens (beforeClose wired at the accept).
 func TestTheAcceptLoopReadsAPairedConnectionsCloseFirst(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	up, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

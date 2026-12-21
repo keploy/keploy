@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // startUpCall is a recording of GET http://deps<path>, answered body, stated
@@ -60,7 +59,6 @@ func TestUnderTheSwitchATestsCallIdenticalToAHiddenStartUpRecordingNamesIt(t *te
 			want: []string{"This request is mock-0"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			declareSessionCalls(t, c.rules...)
 			rates := startUpCall("mock-0", 0, "/echo/rates", "R0")
 			other := startUpCall("mock-1", 5*time.Second, "/echo/quote", "Q1")
@@ -109,7 +107,6 @@ func TestUnderTheSwitchATestsCallIdenticalToAHiddenStartUpRecordingNamesIt(t *te
 // (and its place in the bound's queue), so a later test's miss measures its
 // gap from the last answer.
 func TestAStartUpRecordingThatAnswersAgainIsNotedOnceAtItsLastAnswer(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	declareSessionCalls(t, models.SessionCallRule{Host: "deps", Method: "GET", PathPrefix: "/echo"})
 	rates := startUpCall("mock-0", 0, "/echo/rates", "R0")
 	mm := stagedManager(t, nil, []*models.Mock{rates})
@@ -142,7 +139,6 @@ func TestAStartUpRecordingThatAnswersAgainIsNotedOnceAtItsLastAnswer(t *testing.
 // session-call hint too: once its own recordings are spent, a declared
 // call's start-up recording answers it.
 func TestAnExtraCallsMissKeepsTheSessionCallHint(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	declareSessionCalls(t)
 	own := startUpCall("own", 5*time.Second, "/echo/rates", "R1")
 	mm := stagedManager(t, nil, []*models.Mock{own})
@@ -208,7 +204,6 @@ func TestAKeptDoorNotesOnlyAPoolRecordingUnderExactServing(t *testing.T) {
 			}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			declareSessionCalls(t, models.SessionCallRule{Host: "deps", Method: "GET", PathPrefix: "/echo"})
 			rates := startUpCall("mock-0", 0, "/echo/rates", "R0")
 			mm := stagedManager(t, nil, []*models.Mock{rates})

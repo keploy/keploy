@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // pooledEarlierDb is an earlierDb whose replay sent a scope table
@@ -83,12 +82,8 @@ func TestARepeatOfARecordingMadeOutsideEveryTestNamesItAndHowToServeIt(t *testin
 		{name: "switch on, a skipped test's read", proven: true, pool: true, known: true, skipped: true,
 			want: []string{"the read of a test this replay skips"},
 			not:  []string{"a recording made outside every test"}},
-		{name: "switch off", proven: false, pool: true, known: true,
-			want: []string{"a recording of an earlier test of this set", "If another test recorded this call"},
-			not:  []string{"a recording made outside every test"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[bool]string{false: "0", true: "1"}[c.proven])
 			models.SetSessionCalls(nil)
 			if c.declared {
 				models.SetSessionCalls([]models.SessionCallRule{{Host: "127.0.0.1", Method: "GET", PathPrefix: path}})
@@ -133,7 +128,6 @@ func TestARepeatOfARecordingMadeOutsideEveryTestNamesItAndHowToServeIt(t *testin
 // note takes it over.
 func TestAMissWithNoRepeatKeepsTheSessionCallHint(t *testing.T) {
 	const addr, host = "127.0.0.1:18094", "127.0.0.1:18094"
-	t.Setenv(provenswitch.Env, "1")
 	models.SetSessionCalls(nil)
 	near := onHost("mock-1", "/echo/quote", host)
 	near.Spec.Metadata = map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest}

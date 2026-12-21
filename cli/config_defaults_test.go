@@ -47,7 +47,7 @@ func TestConfigDefaults_PrintsEverySetting(t *testing.T) {
 		}
 	}
 	// ...and the documentation for the ones that need it.
-	for _, explained := range []string{"strictMockWindow", "upstreamTls", "mysqlPorts"} {
+	for _, explained := range []string{"allowEgress", "upstreamTls", "mysqlPorts"} {
 		if !strings.Contains(got, explained) {
 			t.Errorf("the listing omits %q", explained)
 		}

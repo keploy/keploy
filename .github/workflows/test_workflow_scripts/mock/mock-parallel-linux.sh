@@ -401,32 +401,32 @@ line_of() {
 }
 
 if half on; then
-echo "== 1. under the proven switch: one test process, two tests one after the other, passes =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" mock record -c "python3 rec.py $PORT" --name p-proven --disable-tele 2>&1 | tee rec-proven.log
+echo "== 1. one test process, two tests one after the other, passes =="
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" mock record -c "python3 rec.py $PORT" --name p-proven --disable-tele 2>&1 | tee rec-proven.log
 RC=${PIPESTATUS[0]}
 verify_ran 1 rec-proven.log || FAIL=1
-[ "$RC" -eq 0 ] || fail "under the switch, one test process running two tests in turn should record (exit 0), got $RC"
-[ "$(line_of rec-proven.log CLAIM)" = v1 ] || fail "under the switch the agent did not take the claim on scope protocol v1 (claim: '$(line_of rec-proven.log CLAIM)')"
-grep -q "RECORD_OK" rec-proven.log || fail "the record driver did not complete under the switch"
-[ "$(mocks_of rec-proven.log)" = "2" ] || fail "under the switch, expected 2 recorded mocks, got $(mocks_of rec-proven.log)"
+[ "$RC" -eq 0 ] || fail "one test process running two tests in turn should record (exit 0), got $RC"
+[ "$(line_of rec-proven.log CLAIM)" = v1 ] || fail "the agent did not take the claim on scope protocol v1 (claim: '$(line_of rec-proven.log CLAIM)')"
+grep -q "RECORD_OK" rec-proven.log || fail "the record driver did not complete"
+[ "$(mocks_of rec-proven.log)" = "2" ] || fail "expected 2 recorded mocks, got $(mocks_of rec-proven.log)"
 # Each test's ID names its file, and its mapping its own one mock.
 python3 - keploy/p-proven/mappings.yaml <<'PY' || FAIL=1
 import re, sys
 try:
     t = open(sys.argv[1]).read()
 except OSError as e:
-    sys.exit("FAIL: under the switch the record wrote no mapping: %s" % e)
+    sys.exit("FAIL: the record wrote no mapping: %s" % e)
 got = {}
 for block in re.split(r"\n(?=\s*- id: )", t):
     m = re.search(r"- id: (\S+)", block)
     if m:
         got[m.group(1)] = re.findall(r"- name: (\S+)", block)
 if sorted(got) != ["rec.py::t1", "rec.py::t2"] or any(len(v) != 1 for v in got.values()) or got["rec.py::t1"] == got["rec.py::t2"]:
-    sys.exit("FAIL: under the switch want rec.py::t1 and rec.py::t2 each mapped to its own one mock, got %s" % got)
+    sys.exit("FAIL: want rec.py::t1 and rec.py::t2 each mapped to its own one mock, got %s" % got)
 PY
 
-echo "== 2. under the proven switch: two test processes, and two tests at once, are refused =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" mock record -c "python3 refuse.py $PORT" --name p-refused --disable-tele 2>&1 | tee refused.log
+echo "== 2. two test processes, and two tests at once, are refused =="
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" mock record -c "python3 refuse.py $PORT" --name p-refused --disable-tele 2>&1 | tee refused.log
 RC=${PIPESTATUS[0]}
 verify_ran 1 refused.log || FAIL=1
 A_PID=$(line_of refused.log A_PID)
@@ -460,91 +460,6 @@ grep -qx "EXITS=1,1" refused.log || fail "each refused test process should fail 
 grep -q "tests failed; the recording was not kept" refused.log ||
   fail "keploy did not say the refused run's recording was not kept"
 [ -e keploy/p-refused/mocks.yaml ] && fail "keploy kept a recording of a run it refused"
-fi
-
-if half off; then
-echo "== 3. without the switch: record two endpoints under two pid scopes, with the suite mark and without it, and through the boot-pool app =="
-# record_off NAME [marks]: records NAME without the switch.
-record_off() {
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= "$RECORD_BIN" mock record -c "python3 rec.py $PORT ${2:-}" --name "$1" --disable-tele 2>&1 | tee "rec-$1.log"
-  local rc=${PIPESTATUS[0]}
-  [ "$rc" -eq 0 ] || fail "without the switch the record of $1 should pass (exit 0), got $rc"
-  case "$(line_of "rec-$1.log" CLAIM)" in
-    legacy) ;;
-    "") fail "without the switch the record driver of $1 never claimed the run" ;;
-    *) fail "without the switch the agent took the claim of $1 ($(line_of "rec-$1.log" CLAIM)): it has no claim route without the switch" ;;
-  esac
-  grep -q "RECORD_OK" "rec-$1.log" || fail "the record driver of $1 did not complete without the switch"
-  [ "$(mocks_of "rec-$1.log")" = "2" ] || fail "expected 2 recorded mocks in $1, got $(mocks_of "rec-$1.log")"
-}
-record_off p marks
-record_off p-bare
-grep -q "^suites:" keploy/p/mappings.yaml || fail "the record with the suite mark kept no suite in its mapping"
-grep -q "^suites:" keploy/p-bare/mappings.yaml && fail "the record without the suite mark kept a suite in its mapping"
-( cd "$MOCK_DIR/boot-pool" && go build -o "$WORK/bootpool" . ) || fail "could not build the boot-pool app"
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= "$RECORD_BIN" mock record -c "python3 rpool.py $PORT" --name pb --disable-tele 2>&1 | tee rec-pb.log
-[ "${PIPESTATUS[0]}" -eq 0 ] || fail "without the switch the record of the boot-pool app should pass (exit 0)"
-grep -q "RECORD_OK" rec-pb.log || fail "the boot-pool app's record driver did not complete"
-[ "$(mocks_of rec-pb.log)" = "2" ] || fail "expected 2 recorded mocks in pb, got $(mocks_of rec-pb.log)"
-kill "$DP" 2>/dev/null
-wait "$DP" 2>/dev/null
-
-echo "== 4. without the switch, with the marks: two concurrent workers, both hitting /b, dependency DOWN =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= "$REPLAY_BIN" mock replay -c "python3 run.py $PORT" --name p --disable-tele 2>&1 | tee rep.log
-grep -q "t2=SERVED:BBB" rep.log || fail "the worker scoped to t2 was NOT served /b"
-grep -q "t1=MISS"       rep.log || fail "the worker scoped to t1 was NOT isolated (it saw another test's mock)"
-
-echo "== 5. without the switch, without the marks: a test that begins with a pid is refused, and fails the run =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= "$REPLAY_BIN" mock replay -c "python3 bare.py $PORT" --name p-bare --disable-tele 2>&1 | tee bare.log
-RC=${PIPESTATUS[0]}
-BARE_PID=$(line_of bare.log BARE_PID)
-[ "$(line_of bare.log BARE_STATUS)" = 422 ] ||
-  fail "a pid begin in a run without the marks was not refused with 422 (got '$(line_of bare.log BARE_STATUS)', $(grep -E '^BARE_(SERVED|MISS)' bare.log))"
-[ -n "$BARE_PID" ] && head -1 bare-body.txt | grep -F "t1 began with the pid $BARE_PID: keploy narrows a test to its own mocks by the pid of its test process only in a run recorded with the suite mark or an app-start mark" >/dev/null ||
-  fail "the refusal does not name the test and its pid (pid $BARE_PID): $(head -c 400 bare-body.txt)"
-MARKS_WAY="Either add the suite mark, at record and at replay: begin a scope with \"suite\": true and the pid before the first test and end it after the last; when the tests start the app, also POST /agent/app/start {\"pid\": <the app's pid>} each time they do."
-PIDLESS_WAY="Or send the begin without a pid, and run the tests one at a time: keploy then narrows every connection to the open test."
-grep -qxF -- "$MARKS_WAY" bare-body.txt ||
-  fail "the refusal does not give the marks, with the calls to make, as one way out on a line of its own: $(cat bare-body.txt)"
-grep -qxF -- "$PIDLESS_WAY" bare-body.txt ||
-  fail "the refusal does not give a pid-less begin, one test at a time, as the other way out on a line of its own: $(cat bare-body.txt)"
-[ "$RC" -ne 0 ] || fail "a replay whose test was refused passed (keploy exited 0)"
-
-echo "== 5b. without the switch, without the marks: a harness that ignores the refusal and runs the test is served nothing, and the replay fails =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= "$REPLAY_BIN" mock replay -c "python3 ignore.py $PORT" --name p-bare --disable-tele 2>&1 | tee ignore.log
-RC=${PIPESTATUS[0]}
-sed 's/\x1b\[[0-9;]*m//g' ignore.log > ignore-plain.log
-[ "$(line_of ignore.log IGN_STATUS)" = 422 ] ||
-  fail "the ignoring harness's pid begin was not refused with 422 (got '$(line_of ignore.log IGN_STATUS)')"
-grep -qx "IGN_B=MISS" ignore.log ||
-  fail "the test keploy refused at its begin was served another test's recording: $(grep '^IGN_B=' ignore.log)"
-grep -F "keploy serves no recording to a call of a test it refused at its begin" ignore-plain.log >/dev/null ||
-  fail "the agent did not say why it refused the refused test's call"
-grep -P '\tWARN\tkeploy refused a test at its begin' ignore-plain.log | grep -F '"test": "t1"' >/dev/null ||
-  fail "the agent did not log the refusal of t1 at WARN"
-grep -P '\tERROR\treplay failed: keploy refused a test at its begin' ignore-plain.log | grep -F '"test": "t1"' >/dev/null ||
-  fail "keploy mock replay did not say, as an ERROR naming t1, that a test it refused fails the run"
-grep -qx "runnerExitCode: 0" keploy/p-bare/last-replay.yaml ||
-  fail "the ignoring harness should exit 0 (receipt: $(grep -E '^(exitCode|runnerExitCode|failedBy):' keploy/p-bare/last-replay.yaml | tr '\n' ' '))"
-grep -qx "failedBy: begin_refused" keploy/p-bare/last-replay.yaml ||
-  fail "the receipt does not say a test keploy refused at its begin failed the run: $(grep -E '^(exitCode|runnerExitCode|failedBy):' keploy/p-bare/last-replay.yaml | tr '\n' ' ')"
-[ "$RC" -ne 0 ] || fail "a replay whose harness ran a test keploy refused at its begin passed (keploy exited 0, as the harness did)"
-echo "== 6. without the switch, with the marks: an app's boot connection, of no test process, while one test is open and while two are =="
-rm -f app.in app.out app2.in app2.out && mkfifo app.in app.out app2.in app2.out || fail "could not make the boot-pool apps' pipes"
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN= "$REPLAY_BIN" mock replay \
-  -c "bash -c './bootpool 127.0.0.1:$PORT <app.in >app.out & ./bootpool 127.0.0.1:$PORT <app2.in >app2.out & python3 shared.py; rc=\$?; wait; exit \$rc'" \
-  --name pb --disable-tele 2>&1 | tee shared.log
-APP_PID=$(line_of shared.log APP_PID)
-grep -qx "ONE_OPEN:/b=SERVED:BBB:boot" shared.log ||
-  fail "with only t2 open, the app's call of t2's /b on its boot connection was not served: $(grep '^ONE_OPEN:/b' shared.log)"
-grep -qx "BOOT2_ONE_OPEN:/a=MISS:boot" shared.log ||
-  fail "with only t2 open, an app's boot connection was served t1's /a: $(grep '^BOOT2_ONE_OPEN:' shared.log)"
-grep -qx "TWO_OPEN:/b=MISS:boot" shared.log ||
-  fail "with two tests open, the app's boot connection, of neither test's process, was not refused: $(grep '^TWO_OPEN:' shared.log)"
-[ -n "$APP_PID" ] && sed 's/\x1b\[[0-9;]*m//g' shared.log | grep -F "keploy cannot tell which test the call from pid $APP_PID belongs to: 2 tests are open" >/dev/null ||
-  fail "the agent did not say why it refused the app's call (pid '$APP_PID')"
-grep -qE "^ONE_OPEN:/a=MISS:" shared.log ||
-  fail "with only t2 open, the app was served t1's /a: $(grep '^ONE_OPEN:/a' shared.log)"
 fi
 
 [ "$FAIL" = 0 ] && echo "MOCK PARALLEL E2E: PASSED" || echo "MOCK PARALLEL E2E: FAILED"

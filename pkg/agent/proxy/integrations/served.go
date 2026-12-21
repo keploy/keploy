@@ -2,7 +2,7 @@ package integrations
 
 import "context"
 
-// A connection to a local destination is listed mocked under KEPLOY_PROVEN
+// A connection to a local destination is listed mocked
 // (proxy.TopologySink, design v14 §3.1) only where keploy records or mocks
 // its calls: one it passes through reaches its server for real, and listing it
 // would claim an isolation that did not happen. A parser that passes some of

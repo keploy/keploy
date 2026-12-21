@@ -14,7 +14,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -54,7 +53,7 @@ type DiskMocks struct {
 	placed []diskEntry
 
 	// destinations is, for each recorded destination a mock on disk reached
-	// (destinationKey) and, under the proven switch, each port one reached
+	// (destinationKey) and, each port one reached
 	// (reachedPortKey), the entry of the first one recorded
 	// (LoadDestinations). One entry per destination and port, resident.
 	destinations map[string]diskEntry
@@ -95,20 +94,20 @@ type DiskMocks struct {
 
 	// byKind names, by kind, every mock on disk, in the order Add took them
 	// (RangeKind), each name once under the kind it was last added as
-	// (kindOf); kept under the proven switch, and in either switch mode for
+	// (kindOf); kept and in either switch mode for
 	// a kind placed at its answer (models.AnswerPlacedKind).
 	byKind map[models.Kind][]string
 	kindOf map[string]models.Kind
 
 	// phase names the mocks on disk that are protocol-phase
 	// (models.Mock.IsProtocolPhase at Add): few, so only those are listed
-	// (RangeTimes); kept under the proven switch only. nil while none is.
+	// (RangeTimes); kept only. nil while none is.
 	phase map[string]bool
 
 	// clockOf is, of each mock on disk on a clock (models.Origin.Clock), its
 	// clock's place in clocks (RangeTimes); a mock on none is not listed.
 	// One record run stamps its mocks on one clock, so clocks holds few.
-	// Kept under the proven switch only, nil while no mock is on a clock.
+	// Kept only, nil while no mock is on a clock.
 	clockOf map[string]uint16
 	clocks  []string
 
@@ -400,11 +399,10 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	}
 	if d.compact != nil {
 		var meta compactAddMeta
-		meta.listedKind = diskListsKind(m.Kind)
-		if provenswitch.On() {
-			meta.protocolPhase = m.IsProtocolPhase()
-			meta.clockID, meta.hasClock = d.internClockLocked(mockClock(m))
-		}
+		meta.listedKind = true
+		meta.protocolPhase = m.IsProtocolPhase()
+		meta.clockID, meta.hasClock = d.internClockLocked(mockClock(m))
+
 		if reqKeys := models.RequestKeys(m); len(reqKeys) > 0 {
 			meta.requestKeys = make([]string, 0, len(reqKeys))
 			for _, k := range reqKeys {
@@ -424,31 +422,28 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	} else {
 		d.byName[m.Name] = e
 		d.entries = append(d.entries, e)
-		// Listed by kind (RangeKind) for the kinds diskListsKind names.
-		if diskListsKind(m.Kind) {
-			if d.byKind == nil {
-				d.byKind, d.kindOf = make(map[models.Kind][]string), make(map[string]models.Kind)
-			}
-			// A mock added again under its name is listed once; added as another
-			// kind, it is that kind's (RangeKind skips the stale listing).
-			if prev, again := d.kindOf[m.Name]; !again || prev != m.Kind {
-				d.byKind[m.Kind] = append(d.byKind[m.Kind], m.Name)
-				d.kindOf[m.Name] = m.Kind
-			}
+		// Listed by kind (RangeKind) for all kinds.
+		if d.byKind == nil {
+			d.byKind, d.kindOf = make(map[models.Kind][]string), make(map[string]models.Kind)
+		}
+		// A mock added again under its name is listed once; added as another
+		// kind, it is that kind's (RangeKind skips the stale listing).
+		if prev, again := d.kindOf[m.Name]; !again || prev != m.Kind {
+			d.byKind[m.Kind] = append(d.byKind[m.Kind], m.Name)
+			d.kindOf[m.Name] = m.Kind
 		}
 		// The teardown bound reads which are protocol-phase (RangeTimes), under
-		// the proven switch only.
-		if provenswitch.On() {
-			if m.IsProtocolPhase() {
-				if d.phase == nil {
-					d.phase = make(map[string]bool)
-				}
-				d.phase[m.Name] = true
-			} else {
-				delete(d.phase, m.Name)
+		// exact serving only.
+		if m.IsProtocolPhase() {
+			if d.phase == nil {
+				d.phase = make(map[string]bool)
 			}
-			d.noteClockLocked(m.Name, mockClock(m))
+			d.phase[m.Name] = true
+		} else {
+			delete(d.phase, m.Name)
 		}
+		d.noteClockLocked(m.Name, mockClock(m))
+
 		for _, k := range models.RequestKeys(m) {
 			if d.byKey == nil {
 				d.byKey = make(map[string][]string)
@@ -484,14 +479,13 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	if models.IsAnswerPlaced(m) {
 		d.placed = append(d.placed, e)
 	}
-	// Under the proven switch the store also keeps the first mock of each
+	// the store also keeps the first mock of each
 	// port the recording reached (reachedPortKey), for the loopback rules
 	// keploy mock replay reads (recordedPorts.seed): its staging reads only
 	// what was recorded before the set's first test.
 	keys := []string{destinationKey(m)}
-	if provenswitch.On() {
-		keys = append(keys, reachedPortKey(m))
-	}
+	keys = append(keys, reachedPortKey(m))
+
 	for _, k := range keys {
 		if k == "" {
 			continue
@@ -1307,7 +1301,7 @@ func (d *DiskMocks) LoadStatements() ([]*models.Mock, error) {
 }
 
 // LoadDestinations returns, in recorded order, the first mock on disk of
-// each recorded destination (destinationKey) and, under the proven switch, of
+// each recorded destination (destinationKey) and, of
 // each port the recording reached (reachedPortKey), each mock once: what the
 // recording says of its destinations, bounded by how many it reached, for the
 // proxy's destination rules to read before any of them is staged
@@ -1474,19 +1468,6 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 	return nil
 }
 
-// diskListsKind reports whether the on-disk store lists kind's mocks by kind
-// (Add, RangeKind). Record's full round pairs by kind under the proven switch:
-// every replay under the switch keeps the index (a name per on-disk mock), so
-// that one can. Without the switch it lists only the kinds whose parser holds
-// a call while the set still holds an unserved recording of it
-// (models.AnswerPlacedKind), which reads them by kind. The set as recorded
-// (MockManager.RangeRecordedSet) tells a whole set only for a kind this
-// names, so a kind the disk does not list is never told whole with its
-// on-disk recordings missing.
-func diskListsKind(kind models.Kind) bool {
-	return provenswitch.On() || models.AnswerPlacedKind(kind)
-}
-
 // RangeKind calls visit, in recorded order (request time), with each on-disk
 // mock of kind, once each, until visit returns false: its name, and load,
 // which decodes it. Only what visit loads is decoded. What record's full
@@ -1557,7 +1538,7 @@ func (d *DiskMocks) RangeKind(kind models.Kind, visit func(name string, load fun
 // its name, its place (models.PlaceOf, as Add computed it; the zero time for
 // a mock with none, which bounds nothing), whether it is
 // protocol-phase (models.Mock.IsProtocolPhase) and its clock
-// (models.Origin.Clock, "" for none; both told under the proven switch
+// (models.Origin.Clock, "" for none; both told
 // only, the only one the teardown bound reads them under), until visit
 // returns false. Nothing is decoded: the places are the store's own, kept
 // as each mock was added. It

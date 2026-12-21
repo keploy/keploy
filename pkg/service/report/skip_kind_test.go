@@ -14,7 +14,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 )
@@ -23,23 +22,6 @@ const (
 	thisRunOnlyReason     = "flaky/flipped: keploy test --judge suggested it"
 	untilRerecordedReason = "no mapping entry: auto-replay vouched for no mocks of this test, so the replay is not served any; re-record it"
 )
-
-func forEachSwitchMode(t *testing.T, f func(t *testing.T)) {
-	for _, on := range []bool{true, false} {
-		name := "switch off"
-		if on {
-			name = "switch on"
-		}
-		t.Run(name, func(t *testing.T) {
-			if on {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
-			f(t)
-		})
-	}
-}
 
 // aLaterKind is a kind of skip this keploy does not know, as a later keploy
 // could write into a report.
@@ -64,50 +46,46 @@ var skipKindLines = []struct {
 // their status, with their reason, and neither is called quarantined; a
 // quarantine beside them says what it said.
 func TestPrintTests_EachSkipIsSaidAsItsKind(t *testing.T) {
-	forEachSwitchMode(t, func(t *testing.T) {
-		r := New(zap.NewNop(), &config.Config{DisableANSI: true}, nil, nil)
-		var buf bytes.Buffer
-		r.out = bufio.NewWriter(&buf)
-		err := r.printTests(context.Background(), []models.TestResult{
-			{TestCaseID: "q", Name: "test-set-0", Status: models.TestStatusIgnored, SkipReason: quarantineReason},
-			{TestCaseID: "r", Name: "test-set-0", Status: models.TestStatusIgnored, SkipReason: thisRunOnlyReason, SkipKind: models.SkipThisRunOnly},
-			{TestCaseID: "u", Name: "test-set-0", Status: models.TestStatusIgnored, SkipReason: untilRerecordedReason, SkipKind: models.SkipUntilRerecorded},
-		})
-		if err != nil {
-			t.Fatalf("printTests: %v", err)
-		}
-		out := buf.String()
-		for _, want := range []string{
-			"Testcase \"q\" (test-set-0) IGNORED ⏭️ ()\n  quarantined by keploy (" + quarantineReason + ")\n",
-			"Testcase \"r\" (test-set-0) IGNORED ⏭️ ()\n  skipped by keploy for this run only (" + thisRunOnlyReason + ")\n",
-			"Testcase \"u\" (test-set-0) IGNORED ⏭️ ()\n  skipped by keploy until it is re-recorded (" + untilRerecordedReason + ")\n",
-		} {
-			if !strings.Contains(out, want) {
-				t.Fatalf("want %q:\n%s", want, out)
-			}
-		}
-		if strings.Count(out, "quarantined by keploy") != 1 {
-			t.Fatalf("want only the quarantine called quarantined:\n%s", out)
-		}
+	r := New(zap.NewNop(), &config.Config{DisableANSI: true}, nil, nil)
+	var buf bytes.Buffer
+	r.out = bufio.NewWriter(&buf)
+	err := r.printTests(context.Background(), []models.TestResult{
+		{TestCaseID: "q", Name: "test-set-0", Status: models.TestStatusIgnored, SkipReason: quarantineReason},
+		{TestCaseID: "r", Name: "test-set-0", Status: models.TestStatusIgnored, SkipReason: thisRunOnlyReason, SkipKind: models.SkipThisRunOnly},
+		{TestCaseID: "u", Name: "test-set-0", Status: models.TestStatusIgnored, SkipReason: untilRerecordedReason, SkipKind: models.SkipUntilRerecorded},
 	})
+	if err != nil {
+		t.Fatalf("printTests: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"Testcase \"q\" (test-set-0) IGNORED ⏭️ ()\n  quarantined by keploy (" + quarantineReason + ")\n",
+		"Testcase \"r\" (test-set-0) IGNORED ⏭️ ()\n  skipped by keploy for this run only (" + thisRunOnlyReason + ")\n",
+		"Testcase \"u\" (test-set-0) IGNORED ⏭️ ()\n  skipped by keploy until it is re-recorded (" + untilRerecordedReason + ")\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("want %q:\n%s", want, out)
+		}
+	}
+	if strings.Count(out, "quarantined by keploy") != 1 {
+		t.Fatalf("want only the quarantine called quarantined:\n%s", out)
+	}
 }
 
 // JUnit's <skipped message> of each case says its kind of skip, with its
 // reason on one line; the body keeps the whole reason.
 func TestBuildJUnitSuites_EachSkipIsSaidAsItsKind(t *testing.T) {
-	forEachSwitchMode(t, func(t *testing.T) {
-		tests := make([]models.TestResult, 0, len(skipKindLines))
-		for _, k := range skipKindLines {
-			tests = append(tests, models.TestResult{TestCaseID: "tc-" + string(k.kind), Status: models.TestStatusIgnored, SkipReason: "manual: two\nlines", SkipKind: k.kind})
+	tests := make([]models.TestResult, 0, len(skipKindLines))
+	for _, k := range skipKindLines {
+		tests = append(tests, models.TestResult{TestCaseID: "tc-" + string(k.kind), Status: models.TestStatusIgnored, SkipReason: "manual: two\nlines", SkipKind: k.kind})
+	}
+	cases := buildJUnitSuites(map[string]*models.TestReport{"test-set-1": {Total: len(tests), Ignored: len(tests), Tests: tests}}).Suites[0].Cases
+	for i, k := range skipKindLines {
+		s := cases[i].Skipped
+		if s == nil || s.Message != k.words+"manual: two lines)" || s.Text != "manual: two\nlines" {
+			t.Fatalf("kind %q: %+v; want %q and the whole reason", k.kind, s, k.words+"manual: two lines)")
 		}
-		cases := buildJUnitSuites(map[string]*models.TestReport{"test-set-1": {Total: len(tests), Ignored: len(tests), Tests: tests}}).Suites[0].Cases
-		for i, k := range skipKindLines {
-			s := cases[i].Skipped
-			if s == nil || s.Message != k.words+"manual: two lines)" || s.Text != "manual: two\nlines" {
-				t.Fatalf("kind %q: %+v; want %q and the whole reason", k.kind, s, k.words+"manual: two lines)")
-			}
-		}
-	})
+	}
 }
 
 // The message of a case of every kind of skip is bounded: a long reason is
@@ -166,45 +144,41 @@ func wantSkipKindSummary(t *testing.T, out, set string) {
 
 // `keploy report --summary` counts and lists each kind of skip apart.
 func TestGenerateReport_SummaryListsEachKindOfSkipApart(t *testing.T) {
-	forEachSwitchMode(t, func(t *testing.T) {
-		rdb, tdb := skipKindFixture()
-		r := New(zap.NewNop(), &config.Config{Report: config.Report{Summary: true}}, rdb, tdb)
-		var buf bytes.Buffer
-		r.out = bufio.NewWriter(&buf)
-		if err := r.GenerateReport(context.Background()); err != nil {
-			t.Fatalf("GenerateReport: %v", err)
-		}
-		wantSkipKindSummary(t, buf.String(), "test-set-1")
-	})
+	rdb, tdb := skipKindFixture()
+	r := New(zap.NewNop(), &config.Config{Report: config.Report{Summary: true}}, rdb, tdb)
+	var buf bytes.Buffer
+	r.out = bufio.NewWriter(&buf)
+	if err := r.GenerateReport(context.Background()); err != nil {
+		t.Fatalf("GenerateReport: %v", err)
+	}
+	wantSkipKindSummary(t, buf.String(), "test-set-1")
 }
 
 // The kind is in the report file, so `keploy report --report-path` says the
 // same; an empty kind (every quarantine) writes nothing, so a report whose
 // skips are all quarantines is the file it was.
 func TestGenerateReportFromFile_ASkipKeepsItsKind(t *testing.T) {
-	forEachSwitchMode(t, func(t *testing.T) {
-		rdb, _ := skipKindFixture()
-		rep := rdb.reports["test-set-1"]
-		rep.Name = "test-run-0"
-		data, err := yaml.Marshal(rep)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if n := strings.Count(string(data), "skip_kind:"); n != 2 || !strings.Contains(string(data), "skip_kind: this_run_only\n") || !strings.Contains(string(data), "skip_kind: until_rerecorded\n") {
-			t.Fatalf("want two skip_kinds in the file, this_run_only's and until_rerecorded's:\n%s", data)
-		}
-		path := filepath.Join(t.TempDir(), "test-set-1-report.yaml")
-		if err := os.WriteFile(path, data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		r := New(zap.NewNop(), &config.Config{Report: config.Report{Summary: true}}, nil, nil)
-		var buf bytes.Buffer
-		r.out = bufio.NewWriter(&buf)
-		if err := r.generateReportFromFile(context.Background(), path); err != nil {
-			t.Fatalf("generateReportFromFile: %v", err)
-		}
-		wantSkipKindSummary(t, buf.String(), rep.Name)
-	})
+	rdb, _ := skipKindFixture()
+	rep := rdb.reports["test-set-1"]
+	rep.Name = "test-run-0"
+	data, err := yaml.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(data), "skip_kind:"); n != 2 || !strings.Contains(string(data), "skip_kind: this_run_only\n") || !strings.Contains(string(data), "skip_kind: until_rerecorded\n") {
+		t.Fatalf("want two skip_kinds in the file, this_run_only's and until_rerecorded's:\n%s", data)
+	}
+	path := filepath.Join(t.TempDir(), "test-set-1-report.yaml")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := New(zap.NewNop(), &config.Config{Report: config.Report{Summary: true}}, nil, nil)
+	var buf bytes.Buffer
+	r.out = bufio.NewWriter(&buf)
+	if err := r.generateReportFromFile(context.Background(), path); err != nil {
+		t.Fatalf("generateReportFromFile: %v", err)
+	}
+	wantSkipKindSummary(t, buf.String(), rep.Name)
 }
 
 // A result's JSON (the run report a cloud replay uploads) carries a kind only
@@ -257,18 +231,16 @@ const quarantineOnlySummary = "<=========================================>\n" +
 // A report whose skips are all quarantines prints the summary it printed
 // before skips had kinds, byte for byte.
 func TestGenerateReport_AQuarantineOnlySummaryIsWhatItWas(t *testing.T) {
-	forEachSwitchMode(t, func(t *testing.T) {
-		rdb, tdb := quarantineFixture(true)
-		r := New(zap.NewNop(), &config.Config{DisableANSI: true, Report: config.Report{Summary: true}}, rdb, tdb)
-		var buf bytes.Buffer
-		r.out = bufio.NewWriter(&buf)
-		if err := r.GenerateReport(context.Background()); err != nil {
-			t.Fatalf("GenerateReport: %v", err)
-		}
-		if got := buf.String(); got != quarantineOnlySummary {
-			t.Fatalf("summary\n%q\nwant what it printed before kinds\n%q", got, quarantineOnlySummary)
-		}
-	})
+	rdb, tdb := quarantineFixture(true)
+	r := New(zap.NewNop(), &config.Config{DisableANSI: true, Report: config.Report{Summary: true}}, rdb, tdb)
+	var buf bytes.Buffer
+	r.out = bufio.NewWriter(&buf)
+	if err := r.GenerateReport(context.Background()); err != nil {
+		t.Fatalf("GenerateReport: %v", err)
+	}
+	if got := buf.String(); got != quarantineOnlySummary {
+		t.Fatalf("summary\n%q\nwant what it printed before kinds\n%q", got, quarantineOnlySummary)
+	}
 }
 
 // A report whose skips with a reason are all of one kind that is no
@@ -277,33 +249,31 @@ func TestGenerateReport_AQuarantineOnlySummaryIsWhatItWas(t *testing.T) {
 func TestGenerateReport_SkipsOfOneKindHaveNoOtherKindsLines(t *testing.T) {
 	for _, k := range skipKindLines[1:] {
 		t.Run(string(k.kind), func(t *testing.T) {
-			forEachSwitchMode(t, func(t *testing.T) {
-				rdb, tdb := skipKindFixture()
-				rep := rdb.reports["test-set-1"]
-				for i := range rep.Tests {
-					if rep.Tests[i].SkipReason != "" {
-						rep.Tests[i].SkipKind = k.kind
-					}
+			rdb, tdb := skipKindFixture()
+			rep := rdb.reports["test-set-1"]
+			for i := range rep.Tests {
+				if rep.Tests[i].SkipReason != "" {
+					rep.Tests[i].SkipKind = k.kind
 				}
-				r := New(zap.NewNop(), &config.Config{Report: config.Report{Summary: true}}, rdb, tdb)
-				var buf bytes.Buffer
-				r.out = bufio.NewWriter(&buf)
-				if err := r.GenerateReport(context.Background()); err != nil {
-					t.Fatalf("GenerateReport: %v", err)
-				}
-				out := buf.String()
-				total, heading := skipSummaryWords(k.kind)
-				want := "\n" + heading + "\n\t- test-set-1/test-q: flaky/replay_only: failed the replay after record\n\t- test-set-1/test-u: " + untilRerecordedReason + "\n\t- test-set-1/test-r: " + thisRunOnlyReason + "\n"
-				if !strings.Contains(out, "\t"+total+": 3\n") || !strings.Contains(out, want) {
-					t.Fatalf("want the three tests counted and listed under %q:\n%s", heading, out)
-				}
-				if n := strings.Count(out, "Total test skipped") + strings.Count(out, "Total test quarantined"); n != 1 {
-					t.Fatalf("want one count of skipped tests, its kind's:\n%s", out)
-				}
-				if n := strings.Count(out, "TEST CASES:") + strings.Count(out, "TEST CASES SKIPPED"); n != 2 {
-					t.Fatalf("want the failed list and one list of skipped tests, its kind's:\n%s", out)
-				}
-			})
+			}
+			r := New(zap.NewNop(), &config.Config{Report: config.Report{Summary: true}}, rdb, tdb)
+			var buf bytes.Buffer
+			r.out = bufio.NewWriter(&buf)
+			if err := r.GenerateReport(context.Background()); err != nil {
+				t.Fatalf("GenerateReport: %v", err)
+			}
+			out := buf.String()
+			total, heading := skipSummaryWords(k.kind)
+			want := "\n" + heading + "\n\t- test-set-1/test-q: flaky/replay_only: failed the replay after record\n\t- test-set-1/test-u: " + untilRerecordedReason + "\n\t- test-set-1/test-r: " + thisRunOnlyReason + "\n"
+			if !strings.Contains(out, "\t"+total+": 3\n") || !strings.Contains(out, want) {
+				t.Fatalf("want the three tests counted and listed under %q:\n%s", heading, out)
+			}
+			if n := strings.Count(out, "Total test skipped") + strings.Count(out, "Total test quarantined"); n != 1 {
+				t.Fatalf("want one count of skipped tests, its kind's:\n%s", out)
+			}
+			if n := strings.Count(out, "TEST CASES:") + strings.Count(out, "TEST CASES SKIPPED"); n != 2 {
+				t.Fatalf("want the failed list and one list of skipped tests, its kind's:\n%s", out)
+			}
 		})
 	}
 }
@@ -323,27 +293,25 @@ func (w *failingWriter) Write(p []byte) (int, error) {
 // A write of a skipped test's lines that fails is returned at that write,
 // naming what it was printing.
 func TestASkippedTestsFailedWriteIsReturned(t *testing.T) {
-	forEachSwitchMode(t, func(t *testing.T) {
-		newReport := func(room int) *Report {
-			r := New(zap.NewNop(), &config.Config{DisableANSI: true}, nil, nil)
-			r.out = bufio.NewWriterSize(&failingWriter{room: room}, 16)
-			return r
-		}
-		row := models.TestResult{Kind: models.HTTP, TestCaseID: "test-r", Name: "test-set-1", Status: models.TestStatusIgnored, SkipReason: thisRunOnlyReason, SkipKind: models.SkipThisRunOnly}
-		if err := newReport(0).printTests(context.Background(), []models.TestResult{row}); err == nil || !strings.Contains(err.Error(), "why a test was skipped") {
-			t.Fatalf("printTests: %v; want the failed write of the skip's line", err)
-		}
-		rdb, _ := skipKindFixture()
-		if err := newReport(0).printSummary(rdb.reports); err == nil || !strings.Contains(err.Error(), "count of skipped tests") {
-			t.Fatalf("printSummary: %v; want the failed write of the count of skipped tests", err)
-		}
-		// Room for all of a quarantine-only summary but its list, which is
-		// the write that fails.
-		rdb, _ = quarantineFixture(true)
-		if err := newReport(strings.Index(quarantineOnlySummary, "\nQUARANTINED TEST CASES:")).printSummary(rdb.reports); err == nil || !strings.Contains(err.Error(), "the skipped tests") {
-			t.Fatalf("printSummary: %v; want the failed write of the list of skipped tests", err)
-		}
-	})
+	newReport := func(room int) *Report {
+		r := New(zap.NewNop(), &config.Config{DisableANSI: true}, nil, nil)
+		r.out = bufio.NewWriterSize(&failingWriter{room: room}, 16)
+		return r
+	}
+	row := models.TestResult{Kind: models.HTTP, TestCaseID: "test-r", Name: "test-set-1", Status: models.TestStatusIgnored, SkipReason: thisRunOnlyReason, SkipKind: models.SkipThisRunOnly}
+	if err := newReport(0).printTests(context.Background(), []models.TestResult{row}); err == nil || !strings.Contains(err.Error(), "why a test was skipped") {
+		t.Fatalf("printTests: %v; want the failed write of the skip's line", err)
+	}
+	rdb, _ := skipKindFixture()
+	if err := newReport(0).printSummary(rdb.reports); err == nil || !strings.Contains(err.Error(), "count of skipped tests") {
+		t.Fatalf("printSummary: %v; want the failed write of the count of skipped tests", err)
+	}
+	// Room for all of a quarantine-only summary but its list, which is
+	// the write that fails.
+	rdb, _ = quarantineFixture(true)
+	if err := newReport(strings.Index(quarantineOnlySummary, "\nQUARANTINED TEST CASES:")).printSummary(rdb.reports); err == nil || !strings.Contains(err.Error(), "the skipped tests") {
+		t.Fatalf("printSummary: %v; want the failed write of the list of skipped tests", err)
+	}
 }
 
 // A kind keploy does not know (one a later keploy wrote into a report) is
@@ -351,51 +319,49 @@ func TestASkippedTestsFailedWriteIsReturned(t *testing.T) {
 // skipped it, and the summary counts and lists it apart from a quarantine
 // beside it, after the kinds keploy knows.
 func TestAnUnknownSkipKindIsSaidAsSkippedNotQuarantined(t *testing.T) {
-	forEachSwitchMode(t, func(t *testing.T) {
-		row := models.TestResult{Kind: models.HTTP, TestCaseID: "test-u", Name: "test-set-1", Status: models.TestStatusIgnored, SkipReason: "why u", SkipKind: aLaterKind}
-		r := New(zap.NewNop(), &config.Config{DisableANSI: true}, nil, nil)
-		var buf bytes.Buffer
-		r.out = bufio.NewWriter(&buf)
-		if err := r.printTests(context.Background(), []models.TestResult{row}); err != nil {
-			t.Fatalf("printTests: %v", err)
-		}
-		if out := buf.String(); !strings.Contains(out, "  skipped by keploy (why u)\n") || strings.Contains(out, "quarantined") {
-			t.Fatalf("the test's line:\n%s", out)
-		}
-		if s := ignoredSkip(row); s.Message != "skipped by keploy (why u)" {
-			t.Fatalf("JUnit message %q", s.Message)
-		}
+	row := models.TestResult{Kind: models.HTTP, TestCaseID: "test-u", Name: "test-set-1", Status: models.TestStatusIgnored, SkipReason: "why u", SkipKind: aLaterKind}
+	r := New(zap.NewNop(), &config.Config{DisableANSI: true}, nil, nil)
+	var buf bytes.Buffer
+	r.out = bufio.NewWriter(&buf)
+	if err := r.printTests(context.Background(), []models.TestResult{row}); err != nil {
+		t.Fatalf("printTests: %v", err)
+	}
+	if out := buf.String(); !strings.Contains(out, "  skipped by keploy (why u)\n") || strings.Contains(out, "quarantined") {
+		t.Fatalf("the test's line:\n%s", out)
+	}
+	if s := ignoredSkip(row); s.Message != "skipped by keploy (why u)" {
+		t.Fatalf("JUnit message %q", s.Message)
+	}
 
-		// Read back from a report file, beside a quarantine.
-		raw := "tests:\n" +
-			"  - kind: Http\n    name: test-set-1\n    status: IGNORED\n    test_case_id: test-q\n    skip_reason: \"manual: why q\"\n" +
-			"  - kind: Http\n    name: test-set-1\n    status: IGNORED\n    test_case_id: test-u\n    skip_reason: why u\n    skip_kind: a_later_kind\n"
-		var rep models.TestReport
-		if err := yaml.Unmarshal([]byte(raw), &rep); err != nil {
-			t.Fatalf("read the report: %v", err)
+	// Read back from a report file, beside a quarantine.
+	raw := "tests:\n" +
+		"  - kind: Http\n    name: test-set-1\n    status: IGNORED\n    test_case_id: test-q\n    skip_reason: \"manual: why q\"\n" +
+		"  - kind: Http\n    name: test-set-1\n    status: IGNORED\n    test_case_id: test-u\n    skip_reason: why u\n    skip_kind: a_later_kind\n"
+	var rep models.TestReport
+	if err := yaml.Unmarshal([]byte(raw), &rep); err != nil {
+		t.Fatalf("read the report: %v", err)
+	}
+	if len(rep.Tests) != 2 || rep.Tests[1].SkipKind != aLaterKind {
+		t.Fatalf("read back %+v; want the later kind kept", rep.Tests)
+	}
+	reports := map[string]*models.TestReport{"test-set-1": &rep}
+	skipped := skippedTests(reports)
+	if len(skipped[models.SkipQuarantined]) != 1 || len(skipped[models.SkipOther]) != 1 || len(skipped) != 2 {
+		t.Fatalf("summary: %v; want the quarantine and the later kind apart", skipped)
+	}
+	buf.Reset()
+	r.out = bufio.NewWriter(&buf)
+	if err := r.printSummary(reports); err != nil {
+		t.Fatalf("printSummary: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"\tTotal test quarantined: 1\n\tTotal test skipped by keploy for other reasons: 1\n",
+		"\nQUARANTINED TEST CASES:\n\t- test-set-1/test-q: manual: why q\n" +
+			"\nTEST CASES SKIPPED BY KEPLOY FOR OTHER REASONS:\n\t- test-set-1/test-u: why u\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("want %q:\n%s", want, out)
 		}
-		if len(rep.Tests) != 2 || rep.Tests[1].SkipKind != aLaterKind {
-			t.Fatalf("read back %+v; want the later kind kept", rep.Tests)
-		}
-		reports := map[string]*models.TestReport{"test-set-1": &rep}
-		skipped := skippedTests(reports)
-		if len(skipped[models.SkipQuarantined]) != 1 || len(skipped[models.SkipOther]) != 1 || len(skipped) != 2 {
-			t.Fatalf("summary: %v; want the quarantine and the later kind apart", skipped)
-		}
-		buf.Reset()
-		r.out = bufio.NewWriter(&buf)
-		if err := r.printSummary(reports); err != nil {
-			t.Fatalf("printSummary: %v", err)
-		}
-		out := buf.String()
-		for _, want := range []string{
-			"\tTotal test quarantined: 1\n\tTotal test skipped by keploy for other reasons: 1\n",
-			"\nQUARANTINED TEST CASES:\n\t- test-set-1/test-q: manual: why q\n" +
-				"\nTEST CASES SKIPPED BY KEPLOY FOR OTHER REASONS:\n\t- test-set-1/test-u: why u\n",
-		} {
-			if !strings.Contains(out, want) {
-				t.Fatalf("want %q:\n%s", want, out)
-			}
-		}
-	})
+	}
 }

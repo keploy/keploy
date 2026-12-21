@@ -4,11 +4,10 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // ONE CALL MORE THAN THE OPEN TEST RECORDED, AND THE BACKGROUND (under the
-// proven switch: a set served by the background rules, S12Background, or any
+// exact serving: a set served by the background rules, S12Background, or any
 // view that shows a test the worker scope the run reached,
 // SequenceView.Worker).
 //
@@ -96,7 +95,7 @@ func InBackground(db MockMemDb, name string) bool {
 	return ok && b.InBackground(name)
 }
 
-// StartupOwner is an optional MockMemDb capability under the proven switch:
+// StartupOwner is an optional MockMemDb capability :
 // whether a recording, by name, is one of the set's plain startup:
 // recordings (models.BackgroundRecording.Startup) that call, read in a
 // test's window, is that test's own call of: made outside every test, so a
@@ -155,7 +154,7 @@ func OwnsStartup(db MockMemDb, call CallRound, name string) bool {
 // test's own, so they are never in the owned list and stay readable to the
 // call either way.
 func OwnRepeatRead(db MockMemDb, call CallRound, owns func() bool) MockMemDb {
-	if (!provenswitch.On() && !S12Background(db)) || !ShowsBackgroundIn(call, db) {
+	if !ShowsBackgroundIn(call, db) {
 		return db
 	}
 	h, ok := db.(BackgroundHider)
