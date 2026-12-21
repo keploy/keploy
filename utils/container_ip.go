@@ -26,9 +26,24 @@ type containerIface struct {
 // which its network plugin sets once and checks for duplicates before the Pod
 // starts, does.
 func GetContainerIP() (net.IP, error) {
-	interfaces, err := net.Interfaces()
+	ipv4, ipv6, err := GetContainerIPs()
 	if err != nil {
 		return nil, err
+	}
+	if ipv4 != nil {
+		return ipv4, nil
+	}
+	return ipv6, nil
+}
+
+// GetContainerIPs returns the container's first non-loopback IPv4 address and
+// first global-unicast IPv6 address (unique local fc00::/7 included) found on
+// up, non-loopback interfaces. Either returned IP may be nil on single-stack
+// networks; ErrEnvironmentUnsupported is returned only when both are absent.
+func GetContainerIPs() (ipv4, ipv6 net.IP, err error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return nil, nil, err
 	}
 	ifaces := make([]containerIface, 0, len(interfaces))
 	for _, i := range interfaces {
@@ -39,7 +54,7 @@ func GetContainerIP() (net.IP, error) {
 		}
 		ifaces = append(ifaces, c)
 	}
-	return containerIP(ifaces)
+	return containerIPs(ifaces)
 }
 
 // usableIface says an interface may carry the container's address: it is up
@@ -56,7 +71,20 @@ func usableIface(flags net.Flags) bool {
 // interface, so it could not be made. A container with neither has nowhere
 // its applications reach it, and the error says so.
 func containerIP(ifaces []containerIface) (net.IP, error) {
-	var ipv6 net.IP
+	ipv4, ipv6, err := containerIPs(ifaces)
+	if err != nil {
+		return nil, err
+	}
+	if ipv4 != nil {
+		return ipv4, nil
+	}
+	return ipv6, nil
+}
+
+// containerIPs picks the first non-loopback IPv4 address and the first
+// global-unicast IPv6 address (unique local fc00::/7 included, link-local
+// fe80::/10 excluded) across all up, non-loopback interfaces in order.
+func containerIPs(ifaces []containerIface) (ipv4, ipv6 net.IP, err error) {
 	for _, i := range ifaces {
 		if !usableIface(i.flags) {
 			continue
@@ -67,15 +95,18 @@ func containerIP(ifaces []containerIface) (net.IP, error) {
 				continue
 			}
 			if ip4 := ipnet.IP.To4(); ip4 != nil {
-				return ip4, nil
+				if ipv4 == nil {
+					ipv4 = ip4
+				}
+				continue
 			}
 			if ipv6 == nil && ipnet.IP.IsGlobalUnicast() {
 				ipv6 = ipnet.IP
 			}
 		}
 	}
-	if ipv6 != nil {
-		return ipv6, nil
+	if ipv4 != nil || ipv6 != nil {
+		return ipv4, ipv6, nil
 	}
 
 	// Tagged, so the agent that cannot start without it says so in its exit
@@ -84,5 +115,5 @@ func containerIP(ifaces []containerIface) (net.IP, error) {
 	// the environment to change, not a privilege to grant. Only an agent
 	// started with --is-docker asks (its hooks, as they load). A native one
 	// is reached over loopback and needs no address of its own.
-	return nil, fmt.Errorf("%w: could not find a non-loopback IP for the container: it has no IPv4 address but loopback's, and no IPv6 address but loopback and link-local (fe80::/10) ones, which a redirected connection cannot be sent to", ErrEnvironmentUnsupported)
+	return nil, nil, fmt.Errorf("%w: could not find a non-loopback IP for the container: it has no IPv4 address but loopback's, and no IPv6 address but loopback and link-local (fe80::/10) ones, which a redirected connection cannot be sent to", ErrEnvironmentUnsupported)
 }

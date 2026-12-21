@@ -57,10 +57,14 @@ type Hooks struct {
 	m         sync.Mutex
 
 	// agentInfo is what SendAgentInfo last sent the kernel (agentInfoSent),
-	// for SetProxyPorts to send again with the proxy's ports.
-	agentInfoMu   sync.Mutex
-	agentInfo     structs.AgentInfo
-	agentInfoSent bool
+	// for SetProxyPorts and SetProxyLoopbackV6 to update atomically.
+	// wantLoopbackV6 is true on non-Docker hosts with IPv6 redirect enabled,
+	// instructing RedirectTargets to attempt binding [::1] (OptionalV6=true)
+	// and SetProxyLoopbackV6 to publish ::1 only once [::1] actually binds.
+	agentInfoMu    sync.Mutex
+	agentInfo      structs.AgentInfo
+	agentInfoSent  bool
+	wantLoopbackV6 bool
 
 	// Linux-specific fields
 	objectsMutex sync.RWMutex // Protects eBPF objects during load/unload operations
@@ -114,6 +118,7 @@ type Hooks struct {
 	udp4Sendmsg link.Link
 	udp4Recvmsg link.Link
 	gp4         link.Link
+	setsockopt  link.Link
 	connect6    link.Link
 	udp6Sendmsg link.Link
 	udp6Recvmsg link.Link
@@ -750,6 +755,10 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	}
 	h.gp4 = gp4
 
+	if err := h.attachSetsockopt(cGroupPath, objs, link.AttachCgroup); err != nil {
+		return err
+	}
+
 	c6, err := link.AttachCgroup(link.CgroupOptions{
 		Path:    cGroupPath,
 		Attach:  ebpf.AttachCGroupInet6Connect,
@@ -866,8 +875,11 @@ func (h *Hooks) resolveProxyInfo(ctx context.Context, setupOpts config.Agent, op
 	}
 	var ip4 [4]byte
 	binary.BigEndian.PutUint32(ip4[:], info.IP4)
+	h.agentInfoMu.Lock()
 	h.proxyIP4 = net.IP(ip4[:]).String()
 	h.proxyIP6 = info.IP6
+	h.wantLoopbackV6 = !setupOpts.IsDocker && !bindaddr.HostNetworkEnabled() && os.Getenv("KEPLOY_DAEMONSET_ENABLED") != "true" && (setupOpts.EnableIPv6Redirect || opts.Port != 0)
+	h.agentInfoMu.Unlock()
 	return info, nil
 }
 
@@ -881,15 +893,21 @@ func (h *Hooks) ProxyIPv4() string {
 }
 
 // ProxyIPv6 is the native IPv6 address the application reaches the proxy at,
-// once Load has returned, or "" when the proxy uses an IPv4-mapped, loopback
-// (::1), or unset IPv6 address (in which case IPv6 DNS slots fall back to ::1).
+// once published (::1 on non-Docker hosts after SetProxyLoopbackV6(true)
+// confirms [::1] bound, or the container's global-unicast IPv6 in dual-stack
+// or single-stack IPv6 Docker mode), or "" when the proxy uses an IPv4-mapped
+// (including hostNetwork sidecars and DaemonSet agents) or unset IPv6 address
+// (in which case IPv6 DNS slots fall back to ::1).
 func (h *Hooks) ProxyIPv6() string {
+	h.agentInfoMu.Lock()
+	ip6Words := h.proxyIP6
+	h.agentInfoMu.Unlock()
 	var b [16]byte
 	for i := 0; i < 4; i++ {
-		binary.BigEndian.PutUint32(b[i*4:], h.proxyIP6[i])
+		binary.BigEndian.PutUint32(b[i*4:], ip6Words[i])
 	}
 	ip := net.IP(b[:])
-	if ip.IsUnspecified() || ip.To4() != nil || ip.IsLoopback() {
+	if ip.IsUnspecified() || ip.To4() != nil {
 		return ""
 	}
 	return ip.String()
@@ -898,9 +916,10 @@ func (h *Hooks) ProxyIPv6() string {
 // RedirectTargets returns the exact concrete IP addresses for proxy and DNS
 // listeners, derived from the same proxy_info written into the eBPF maps.
 //
-//   - Proxy: 127.0.0.1 in native/hostNetwork mode, {127.0.0.1, containerIP} in
-//     Docker bridge mode (when ProxyIPv4() is a non-loopback container IP), plus
-//     ProxyIPv6() when native IPv6 is configured.
+//   - Proxy: 127.0.0.1 (plus optional ::1 on non-Docker hosts with IPv6
+//     redirect enabled), {127.0.0.1, containerIP} in Docker bridge mode (when
+//     ProxyIPv4() is a non-loopback container IP), plus ProxyIPv6() when native
+//     IPv6 is configured.
 //   - DNS: IPv4 is ProxyIPv4(); IPv6 is ProxyIPv6() if native IPv6 else ::1
 //     (matching keploy/ebpf/headers/k_tcpv4.h, which always redirects native
 //     IPv6 DNS queries to ProxyIPv6() or ::1 in every mode).
@@ -919,6 +938,10 @@ func (h *Hooks) RedirectTargets() agent.RedirectTargets {
 			nativeV6 = true
 		}
 	}
+	h.agentInfoMu.Lock()
+	wantLoop6 := h.wantLoopbackV6
+	h.agentInfoMu.Unlock()
+
 	var proxyAddrs []bindaddr.SpecificAddr
 	if v4 != bindaddr.Loopback4() {
 		proxyAddrs = append(proxyAddrs, bindaddr.Loopback4(), v4)
@@ -927,12 +950,14 @@ func (h *Hooks) RedirectTargets() agent.RedirectTargets {
 	}
 	if nativeV6 {
 		proxyAddrs = append(proxyAddrs, v6)
+	} else if wantLoop6 {
+		proxyAddrs = append(proxyAddrs, bindaddr.Loopback6())
 	}
 	dnsAddrs := []bindaddr.SpecificAddr{v4, v6}
 	return agent.RedirectTargets{
 		Proxy:      proxyAddrs,
 		DNS:        dnsAddrs,
-		OptionalV6: !nativeV6,
+		OptionalV6: !nativeV6 || v6.Addr().IsLoopback(),
 	}
 }
 
@@ -943,6 +968,7 @@ var (
 	_ agent.ProxyAddressReporter     = (*Hooks)(nil)
 	_ agent.ProxyIPv6AddressReporter = (*Hooks)(nil)
 	_ agent.RedirectTargetReporter   = (*Hooks)(nil)
+	_ agent.ProxyLoopbackV6Setter    = (*Hooks)(nil)
 )
 
 func (h *Hooks) unLoad(_ context.Context, opts agent.HookCfg) {
@@ -988,6 +1014,12 @@ func (h *Hooks) unLoad(_ context.Context, opts agent.HookCfg) {
 	if h.connect6 != nil {
 		if err := h.connect6.Close(); err != nil {
 			utils.LogError(h.logger, err, "failed to close the connect6")
+		}
+	}
+
+	if h.setsockopt != nil {
+		if err := h.setsockopt.Close(); err != nil {
+			utils.LogError(h.logger, err, "failed to close the setsockopt hook")
 		}
 	}
 
@@ -1191,9 +1223,10 @@ func logKernelPassThroughEgress(ctx context.Context, logger *zap.Logger, opts co
 	}
 }
 
-// containerAddress is the address the container of an agent started with
-// --is-docker is reached at (utils.GetContainerIP); a test sets another.
-var containerAddress = utils.GetContainerIP
+// containerAddresses are the IPv4 and/or IPv6 addresses the container of an
+// agent started with --is-docker is reached at (utils.GetContainerIPs); a test
+// sets another.
+var containerAddresses = utils.GetContainerIPs
 
 func (h *Hooks) GetProxyInfo(ctx context.Context, opts config.Agent, cfg agent.HookCfg) (structs.ProxyInfo, error) {
 	port := opts.ProxyPort
@@ -1202,27 +1235,17 @@ func (h *Hooks) GetProxyInfo(ctx context.Context, opts config.Agent, cfg agent.H
 	}
 
 	// Use 127.0.0.1 for native mode and hostNetwork sidecars (where every
-	// redirected app shares the agent's network namespace). DaemonSet agents
-	// run hostNetwork: true while intercepted pods live in their own network
-	// namespaces, so DaemonSet mode must keep resolving the node/container IP.
+	// redirected app shares the agent's network namespace). On non-Docker
+	// hosts, start with ::ffff:127.0.0.1 as a safe fallback until Proxy
+	// confirms [::1] actually bound (SetProxyLoopbackV6), which promotes
+	// proxy_info.ip6 to native ::1. hostNetwork sidecars and DaemonSet agents
+	// keep their existing IPv4-mapped behaviour unchanged.
 	if !opts.IsDocker || (bindaddr.HostNetworkEnabled() && os.Getenv("KEPLOY_DAEMONSET_ENABLED") != "true") {
 		proxyIP, err := IPv4ToUint32("127.0.0.1")
 		if err != nil {
 			return structs.ProxyInfo{}, err
 		}
 
-		// Non-docker v6 redirect: when EnableIPv6Redirect is set (the
-		// default) we publish ::ffff:127.0.0.1 so the BPF cgroup program
-		// rewrites ::1 and other IPv6 destinations to the v4-mapped proxy
-		// address. Without this, modern Linux distros (glibc resolves
-		// localhost → ::1 before 127.0.0.1) would have their traffic
-		// silently bypass the proxy because the cgroup program cannot
-		// redirect to an all-zero address.
-		//
-		// The explicit cfg.Port override path kept the pre-existing
-		// behaviour (non-zero when a per-app port override was given) as
-		// a safety net; with the default flipped, that branch is now
-		// subsumed by the flag but we honour the override unconditionally.
 		var proxyIPv6 [4]uint32
 		if opts.EnableIPv6Redirect || cfg.Port != 0 {
 			proxyIPv6, err = ToIPv4MappedIPv6("127.0.0.1")
@@ -1239,21 +1262,32 @@ func (h *Hooks) GetProxyInfo(ctx context.Context, opts config.Agent, cfg agent.H
 
 		return proxyInfo, nil
 	}
-	containerIP, err := containerAddress() // in case of docker we will get the container's IP fron within the container
+	isDaemonSet := os.Getenv("KEPLOY_DAEMONSET_ENABLED") == "true"
+	containerIP4, containerIP6, err := containerAddresses()
 	if err != nil {
 		return structs.ProxyInfo{}, err
 	}
-	if containerIP.To4() == nil {
-		return ipv6OnlyProxyInfo(containerIP, port), nil
+	if containerIP4 == nil {
+		return ipv6OnlyProxyInfo(containerIP6, port), nil
 	}
-	AgentIP := containerIP.String()
+	AgentIP := containerIP4.String()
 	ipv4, err := IPv4ToUint32(AgentIP)
 	if err != nil {
 		return structs.ProxyInfo{}, err
 	}
 
 	var ipv6 [4]uint32
-	if opts.IsDocker {
+	if containerIP6 != nil && !isDaemonSet && !bindaddr.HostNetworkEnabled() {
+		// Dual-stack Docker / Pod container: publish the container's native
+		// IPv6 address so v6-only sockets (Go tcp6, bindv6only=1) redirect
+		// cleanly over IPv6. DaemonSet agents stay on IPv4-mapped so IPv4-only
+		// pods do not lose their route to the node's global IPv6.
+		ipv6 = nativeIPv6Words(containerIP6)
+		h.logger.Debug(fmt.Sprintf("Native IPv6 for container is %s (%08x:%08x:%08x:%08x)\n", containerIP6.String(), ipv6[0], ipv6[1], ipv6[2], ipv6[3]))
+	} else {
+		// IPv4-only container (or DaemonSet): fall back to IPv4-mapped IPv6 for
+		// dual-stack sockets; k_setsockopt + k_connect6 pass v6-only sockets
+		// through unmodified so they never hit ENETUNREACH.
 		ipv6, err = ToIPv4MappedIPv6(AgentIP)
 		if err != nil {
 			return structs.ProxyInfo{}, fmt.Errorf("failed to convert ipv4:%v to ipv4 mapped ipv6 in docker env:%v", ipv4, err)
@@ -1270,6 +1304,18 @@ func (h *Hooks) GetProxyInfo(ctx context.Context, opts config.Agent, cfg agent.H
 	return proxyInfo, nil
 }
 
+// nativeIPv6Words converts an IPv6 address to 4 host-order uint32 words, as
+// ToIPv4MappedIPv6 gives them: the BPF programs turn each word to network order
+// as they rewrite the destination.
+func nativeIPv6Words(ip net.IP) [4]uint32 {
+	b := ip.To16()
+	var ip6 [4]uint32
+	for i := range ip6 {
+		ip6[i] = binary.BigEndian.Uint32(b[4*i:])
+	}
+	return ip6
+}
+
 // ipv6OnlyProxyInfo is where an agent started with --is-docker whose container
 // has no IPv4 address but loopback's (a single-stack IPv6 Pod) has the kernel
 // send the applications' connections: an IPv6 one to the container's own IPv6
@@ -1278,16 +1324,9 @@ func (h *Hooks) GetProxyInfo(ctx context.Context, opts config.Agent, cfg agent.H
 // application in the agent container's), where loopback reaches the proxy;
 // and on a network with no IPv4 no other IPv4 address could.
 func ipv6OnlyProxyInfo(ip net.IP, port uint32) structs.ProxyInfo {
-	b := ip.To16()
-	var ip6 [4]uint32
-	for i := range ip6 {
-		// Host order, as ToIPv4MappedIPv6 gives it: the programs turn each
-		// word to network order as they rewrite the destination.
-		ip6[i] = binary.BigEndian.Uint32(b[4*i:])
-	}
 	return structs.ProxyInfo{
 		IP4:  0x7f000001, // 127.0.0.1
-		IP6:  ip6,
+		IP6:  nativeIPv6Words(ip),
 		Port: port,
 	}
 }
@@ -1364,6 +1403,55 @@ func (h *Hooks) SetProxyPorts(proxyPort, dnsPort uint32) error {
 		info.DNSPort = int32(dnsPort)
 	}
 	return h.sendAgentInfoLocked(info)
+}
+
+// SetProxyLoopbackV6 publishes native ::1 into keploy_agent_registration_map
+// once the proxy listener actually bound [::1] on a non-Docker host, or keeps
+// the IPv4-mapped ::ffff:127.0.0.1 fallback if [::1] was unavailable. No-op
+// outside non-Docker hosts with IPv6 redirect enabled.
+func (h *Hooks) SetProxyLoopbackV6(bound bool) error {
+	h.agentInfoMu.Lock()
+	defer h.agentInfoMu.Unlock()
+	if !h.wantLoopbackV6 {
+		return nil
+	}
+	var target [4]uint32
+	if bound {
+		target = [4]uint32{0, 0, 0, 1}
+	} else {
+		var err error
+		target, err = ToIPv4MappedIPv6("127.0.0.1")
+		if err != nil {
+			return err
+		}
+	}
+	if h.agentInfoSent {
+		info := h.agentInfo
+		info.Proxy.IP6 = target
+		if err := h.sendAgentInfoLocked(info); err != nil {
+			return err
+		}
+	}
+	h.wantLoopbackV6 = bound
+	h.proxyIP6 = target
+	return nil
+}
+
+// attachSetsockopt attaches k_setsockopt (cgroup/setsockopt) to record
+// IPV6_V6ONLY per socket so k_connect6 never rewrites a v6-only socket's native
+// IPv6 connect to a v4-mapped proxy target.
+func (h *Hooks) attachSetsockopt(cGroupPath string, objs bpfObjects, attach func(link.CgroupOptions) (link.Link, error)) error {
+	so, err := attach(link.CgroupOptions{
+		Path:    cGroupPath,
+		Attach:  ebpf.AttachCGroupSetsockopt,
+		Program: objs.K_setsockopt,
+	})
+	if err != nil {
+		utils.LogError(h.logger, err, "failed to attach the setsockopt cgroup hook")
+		return err
+	}
+	h.setsockopt = so
+	return nil
 }
 
 // attachDNSHooks attaches the cgroup hooks that redirect and SNAT unconnected

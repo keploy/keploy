@@ -65,7 +65,7 @@ func TestEveryProgramIsInTheSkipCoverageMap(t *testing.T) {
 // guard-free itself.
 func TestTheSkipCoverageMapAgreesWithTheProgramTypes(t *testing.T) {
 	guardFreeTypes := map[ebpf.ProgramType]bool{
-		ebpf.CGroupSockAddr: true, ebpf.CGroupSock: true, ebpf.CGroupSKB: true, ebpf.SockOps: true, ebpf.SocketFilter: true,
+		ebpf.CGroupSockAddr: true, ebpf.CGroupSock: true, ebpf.CGroupSKB: true, ebpf.CGroupSockopt: true, ebpf.SockOps: true, ebpf.SocketFilter: true,
 	}
 	guardedTypes := map[ebpf.ProgramType]bool{
 		ebpf.TracePoint: true, ebpf.RawTracepoint: true, ebpf.Tracing: true, ebpf.Kprobe: true,
