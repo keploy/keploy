@@ -47,7 +47,7 @@ func (r *Replayer) unclaimedCalls(ctx context.Context) (calls, answered []models
 	// the calls they hold for a test of the set, which no test is left to
 	// answer (models.WithSetEndRead).
 	read, err := r.instrumentation.GetMockErrors(models.WithSetEndRead(ctx))
-	r.keptInside.add(read)
+	r.keptInside.addOutsideTest(read)
 	// A call an earlier set's test made is the run's, not this set's
 	// (earlier_set_calls.go).
 	read = r.takeEarlierSetCalls(read)

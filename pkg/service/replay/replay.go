@@ -11289,7 +11289,17 @@ func (r *Replayer) readMockErrors(ctx context.Context, test string) testMisses {
 	// test's end, so an answer recorded after test is written now, with the
 	// proven switch off too (models.WithTestEndRead).
 	calls, err := r.instrumentation.GetMockErrors(models.WithTestEndRead(ctx, test))
-	r.keptInside.add(calls)
+	// Record earlier-set misses in keptInside before takeEarlierSetCalls strips
+	// them from this test's read, and classify them alongside outside-test calls.
+	var earlierCalls []models.UnmatchedCall
+	for _, c := range calls {
+		if c.EarlierSet > 0 {
+			earlierCalls = append(earlierCalls, c)
+		}
+	}
+	if len(earlierCalls) > 0 {
+		r.keptInside.addOutsideTest(earlierCalls)
+	}
 	// A call an earlier set's test made is the run's, not this test's nor
 	// this set's (earlier_set_calls.go).
 	calls = r.takeEarlierSetCalls(calls)
@@ -11297,7 +11307,10 @@ func (r *Replayer) readMockErrors(ctx context.Context, test string) testMisses {
 	// a later test that none answered (its connection ended in this test),
 	// and a call made between the previous test and this one, are the set's,
 	// not this test's (before_set_calls.go).
-	calls = r.setCalls.takeOf(calls, test)
+	var takenOutside []models.UnmatchedCall
+	calls, takenOutside = r.setCalls.takeOfSplit(calls, test)
+	r.keptInside.addOutsideTest(takenOutside)
+	r.keptInside.add(calls)
 	// An answered call is no miss: it is the test's answer (TestResult.Answers).
 	calls, answers := splitAnswers(calls)
 	r.wholeSetIdx.enrichCalls(calls, test) //nolint:contextcheck // models.OnDiskView.Summary does not take a context

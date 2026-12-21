@@ -113,3 +113,18 @@ func giveLogToSudoUser(f *os.File) error {
 	}
 	return nil
 }
+
+// isOwnLogFileInfo reports whether fi belongs to the invoking user (or the
+// current effective uid) so temp-dir pruning never attempts to touch another
+// user's log files in a shared /tmp.
+func isOwnLogFileInfo(fi os.FileInfo) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	if st.Uid == uint32(os.Geteuid()) {
+		return true
+	}
+	uid, err := invokingUID()
+	return err == nil && st.Uid == uid
+}
