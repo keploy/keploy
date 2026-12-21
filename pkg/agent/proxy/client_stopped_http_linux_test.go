@@ -64,14 +64,7 @@ func TestRecordViaSupervisor_AResponseTheAppStoppedReadingIsRecordedAsFarAsItRea
 		{name: "the server closes after the app's FIN, without the last chunk", beforeClose: head + data, stopped: true},
 		{name: "the app closes before the head came whole", beforeClose: head[:20], leftOut: true},
 	} {
-		name := row.name
-		name += ", KEPLOY_PROVEN on"
-		t.Run(name, func(t *testing.T) {
-			v := ""
-			if proven {
-				v = "1"
-			}
-			_ = v
+		t.Run(row.name, func(t *testing.T) {
 			supervisor.ResetLeftOutWarningsForTest()
 			core, logs := observer.New(zapcore.DebugLevel)
 			logger := zap.New(core)

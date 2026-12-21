@@ -83,11 +83,7 @@ func TestTheSinkNamesTheProcessOfEachCallUnderTheSwitchOnly(t *testing.T) {
 		switch {
 		case c.ActualSummary == "GET /x":
 			if c.Source == nil || *c.Source != *named {
-				t.Errorf("switch=%v: the parser's name became %+v", true, c.Source)
-			}
-		case !on:
-			if c.Source != nil {
-				t.Errorf("without the switch a miss names the process %+v", c.Source)
+				t.Errorf("the parser's name became %+v", c.Source)
 			}
 		case c.Source == nil || *c.Source != want:
 			t.Errorf("answer=%q: Source = %+v; want %+v", c.Answer, c.Source, want)

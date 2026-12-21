@@ -66,7 +66,7 @@ func kpRunNoise(t *testing.T, urlNoise []string, mocks []*models.Mock, calls []*
 
 // kpRunWith is kpRun under keploy.yml's body noise bodyNoise and url noise
 // urlNoise.
-func kpRunWith(t *testing.T, _ string, bodyNoise map[string][]string, urlNoise []string, mocks []*models.Mock, calls []*req) (*learnDb, []*models.Mock) {
+func kpRunWith(t *testing.T, bodyNoise map[string][]string, urlNoise []string, mocks []*models.Mock, calls []*req) (*learnDb, []*models.Mock) {
 	t.Helper()
 	h, _, opts := learnOn(t)
 	n := h.newLearnNoise(opts, bodyNoise, urlNoise)

@@ -86,7 +86,7 @@ func TestV2_AnAnswerInPartsIsRecordedWhole(t *testing.T) {
 		for _, withNext := range []bool{true, false} {
 			for _, viaSyncMock := range []bool{false, true} {
 				name := a.name + "/next=" + map[bool]string{false: "end", true: "request"}[withNext] +
-					"/proven=" + proven + "/viaSyncMock=" + map[bool]string{false: "no", true: "yes"}[viaSyncMock]
+					"/viaSyncMock=" + map[bool]string{false: "no", true: "yes"}[viaSyncMock]
 				t.Run(name, func(t *testing.T) {
 					chunks, lastSent := partsChunks(a.parts, withNext)
 					want := map[bool]int{false: 1, true: 2}[withNext]
