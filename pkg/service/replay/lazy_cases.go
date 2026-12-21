@@ -83,6 +83,11 @@ type lazyCases struct {
 	// whole, with why (checkOrder): it is refused when the set loads
 	// (refuseUnread), and fails unsent whatever a later read finds (read).
 	unreadAtCheck map[string]error
+	// unreadAtLast is each test case lastSentOf could not read whole, with
+	// why (readable): it was passed over for the run's last request, so the
+	// run fails it unsent whatever a later read finds (read), and no request
+	// goes after the one that carries KEPLOY-LAST-TESTCASE.
+	unreadAtLast map[string]error
 	// checkedBodies is, for each templated test case the template check read
 	// whole, a hash of its bodies as the check read them (bodiesHash): the
 	// run sends only what was checked (read).
@@ -289,6 +294,9 @@ func (l *lazyCases) read(ctx context.Context, slim *models.TestCase) (*models.Te
 	if err := l.unreadAtCheck[slim.Name]; err != nil {
 		return nil, err
 	}
+	if err := l.unreadAtLast[slim.Name]; err != nil {
+		return nil, err
+	}
 	if tc, ok := l.kept[slim]; ok {
 		delete(l.kept, slim)
 		tc.IsLast = slim.IsLast
@@ -314,6 +322,19 @@ func (l *lazyCases) dropKept(entry *models.TestCase) {
 	if l != nil {
 		delete(l.kept, entry)
 	}
+}
+
+// refusedAtLoad is why the template check refused the test case named name
+// when the set loaded (refused), for a test case read lazily whose read
+// failed: that refusal, not the read, is its verdict, as a set read whole
+// gives it. A test case refused only because the check could not read it
+// (refuseUnread, unreadAtCheck) has none here: the read is its reason. nil
+// for a set read whole.
+func (l *lazyCases) refusedAtLoad(name string, refused map[string][]templates.Refusal) []templates.Refusal {
+	if l == nil || l.unreadAtCheck[name] != nil {
+		return nil
+	}
+	return refused[name]
 }
 
 // refuseUnread refuses, in check, each test case the template check could
@@ -344,6 +365,12 @@ func (l *lazyCases) readable(ctx context.Context) func(*models.TestCase) bool {
 	return func(tc *models.TestCase) bool {
 		whole, err := l.read(ctx, tc)
 		if err != nil {
+			// Remembered, so the run fails it unsent as lastSentOf passed
+			// over it, even if a later read would succeed (unreadAtLast).
+			if l.unreadAtLast == nil {
+				l.unreadAtLast = map[string]error{}
+			}
+			l.unreadAtLast[tc.Name] = err
 			return false
 		}
 		// Sent from this read (read), so the test case lastSentOf picks is

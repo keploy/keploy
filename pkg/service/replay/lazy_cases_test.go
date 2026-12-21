@@ -1065,3 +1065,73 @@ func TestSetLazyRunSpillOffWithOtherHooksOrReportDB(t *testing.T) {
 		t.Error("the spill stayed on with another ReportDB")
 	}
 }
+
+// A last test case lastSentOf could not read (a passing error: too many
+// open files) fails unsent even though a later read would succeed: the test
+// before it carries KEPLOY-LAST-TESTCASE and is the last request sent, so
+// the run is not finalized before a request that goes after it.
+func TestRunTestSetLazyLastTestUnreadOnceIsNotSentAfterTheLast(t *testing.T) {
+	h := newPartialRunHarness(t, 5, 0)
+	h.replayer.noLaterSetRuns = true
+	var last, sent []string
+	h.replayer.hookImpl = caseChangingHooks{sentLast: &last, sent: &sent}
+	db := &lazyDB{prTestDB: prTestDB{cases: h.cases}}
+	db.change = func(name string, n int, tc *models.TestCase) (*models.TestCase, error) {
+		if name == "test-5" && n == 1 {
+			return nil, fmt.Errorf("failed to read test case %q: %w", name, &fs.PathError{Op: "open", Path: "test-5.yaml", Err: syscall.EMFILE})
+		}
+		return tc, nil
+	}
+	useLazyDB(h.replayer, db)
+	h.run(t)
+	if !reflect.DeepEqual(last, []string{"test-4"}) {
+		t.Fatalf("sent as the run's last: %v; want [test-4]", last)
+	}
+	if len(sent) == 0 || sent[len(sent)-1] != "test-4" || slices.Contains(sent, "test-5") {
+		t.Fatalf("sent %v; want test-4 last and test-5 never", sent)
+	}
+	r := resultsOf(h.report.results)["test-5"]
+	if r.Status != models.TestStatusFailed || len(r.TemplateFailures) != 1 || !strings.Contains(r.TemplateFailures[0].Why, errTestCaseUnread.Error()) {
+		t.Errorf("test-5: %s %+v; want FAILED unsent with the read error", r.Status, r.TemplateFailures)
+	}
+}
+
+// A test case the template check refused whose file then changed fails with
+// its refusal, as a set read whole fails it, not as a changed file.
+func TestRunTestSetLazyRefusedTestWhoseFileChangedKeepsItsRefusal(t *testing.T) {
+	app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+		mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+			a.record(r)
+			writeJSON(w, http.StatusOK, `{"token":"T1live0001"}`)
+		})
+	})
+	tmpl := map[string]interface{}{"token": "T0rec00001"}
+	cs := []*models.TestCase{
+		// A capture with no type is refused when the set loads.
+		tmplCase(1, app.addr, "POST", "/login", map[string]string{"Content-Type": "application/json"}, `{"user":"alice"}`,
+			recorded(200, nil, `{"token":"{{capture .token}}"}`, tmpl)),
+	}
+	h := newTmplHarness(t, &tmplConf{stored: models.TestSet{Template: tmpl}}, cs, nil)
+	db := &lazyDB{prTestDB: prTestDB{cases: cs}}
+	// The check reads it (first read); then its file changes.
+	db.change = func(_ string, n int, tc *models.TestCase) (*models.TestCase, error) {
+		if n > 1 {
+			tc.HTTPReq.Timestamp = tc.HTTPReq.Timestamp.Add(time.Hour)
+		}
+		return tc, nil
+	}
+	useLazyDB(h.r, db)
+	h.run(t)
+	r := resultsOf(h.report.results)["test-1"]
+	if r.Status != models.TestStatusFailed || !hasCategory(r, models.TemplateVariable) || hasCategory(r, models.TestCaseRefused) {
+		t.Fatalf("test-1: %s %+v; want FAILED as TEMPLATE_VARIABLE, its refusal, not a changed file", r.Status, r.TemplateFailures)
+	}
+	for _, f := range r.TemplateFailures {
+		if strings.Contains(f.Why, errTestCaseChanged.Error()) {
+			t.Errorf("test-1's reason names a changed file: %q", f.Why)
+		}
+	}
+	if got := app.sent("POST", "/login"); len(got) != 0 {
+		t.Errorf("the refused test case was sent %d times", len(got))
+	}
+}

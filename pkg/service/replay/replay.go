@@ -4643,6 +4643,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					}
 					currentFailures++
 					testSetStatus = models.TestSetStatusFailed
+					// Refused when the set loaded: that is its verdict,
+					// whatever its file holds now (lazyCases.refusedAtLoad).
+					if why := lazy.refusedAtLoad(indexCase.Name, refusedTests); len(why) > 0 {
+						if loopErr = r.failRefusedTest(runTestSetCtx, testRunID, testSetID, indexCase, why); loopErr != nil {
+							break
+						}
+						continue
+					}
 					if loopErr = r.failUnreadTest(runTestSetCtx, testRunID, testSetID, indexCase, err); loopErr != nil {
 						break
 					}
@@ -5899,6 +5907,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					}
 					failure++
 					testSetStatus = models.TestSetStatusFailed
+					// Refused when the set loaded: that is its verdict,
+					// whatever its file holds now (lazyCases.refusedAtLoad).
+					if why := lazy.refusedAtLoad(tc.Name, refusedTests); len(why) > 0 {
+						if loopErr = r.failRefusedTest(runTestSetCtx, testRunID, testSetID, tc, why); loopErr != nil {
+							break
+						}
+						continue
+					}
 					if loopErr = r.failUnreadTest(runTestSetCtx, testRunID, testSetID, tc, err); loopErr != nil {
 						break
 					}
