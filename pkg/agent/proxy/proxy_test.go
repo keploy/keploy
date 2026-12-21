@@ -626,10 +626,7 @@ func TestHandleConnectionNamesAContainerDestination(t *testing.T) {
 			saw := awaitEvent(t, probe.saw, "the parser being handed the connection")
 			awaitEvent(t, done, "handleConnection returning")
 
-			want := ""
-			if on {
-				want = "container:localstack/localstack:4566@0123456789ab"
-			}
+			want := "container:localstack/localstack:4566@0123456789ab"
 			if saw.fromCtx != want || saw.stamped != want {
 				t.Fatalf("while open, the parser's context carried %q and its connection's mock was stamped %q, want %q", saw.fromCtx, saw.stamped, want)
 			}
