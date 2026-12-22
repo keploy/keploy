@@ -2118,14 +2118,7 @@ func unaccountedWith(dc *DriftCache, v *valueDrift, at time.Time, served []Earli
 	word := v.wordOf
 	held := dc.wordsHeld(v, keep, raw)
 	return v.eachChanged(func(i int, t string, recorded bool) string {
-		if skipShort && (recorded && v.chanceShortSubPart(t, v.rec) || !recorded && v.chanceShortSubPart(t, v.live)) {
-			for j, x := range raw {
-				if x.earlierThan(at) {
-					_ = held.of(j)
-				}
-			}
-			return ""
-		}
+		shortSub := skipShort && (recorded && v.chanceShortSubPart(t, v.rec) || !recorded && v.chanceShortSubPart(t, v.live))
 		for _, e := range served {
 			// The run's exchange (Earlier.Run) is an earlier place of every
 			// test of the set: the set's start-up's, or an earlier test's
@@ -2169,6 +2162,9 @@ func unaccountedWith(dc *DriftCache, v *valueDrift, at time.Time, served []Earli
 					if fol != nil && v.wordInsideAnotherID(srcText, t, recorded) {
 						continue
 					}
+					if shortSub {
+						continue
+					}
 					return why
 				}
 				if s.Undeclared && gluedIn(ed, t, recorded) {
@@ -2191,6 +2187,9 @@ func unaccountedWith(dc *DriftCache, v *valueDrift, at time.Time, served []Earli
 				place += note
 				why := word(t, recorded) + " appears in an earlier recording, in " + place + ": keploy cannot tell whether it came from there; " + notClock(v) + ". " + correction(x.mock, !x.served)
 				if fol.excusedRaw(x, v, i, t, at, why, place) {
+					continue
+				}
+				if shortSub && (fol == nil || !strings.Contains(fol.refused, "at one instant")) {
 					continue
 				}
 				return why
