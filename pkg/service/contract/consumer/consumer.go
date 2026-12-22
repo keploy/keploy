@@ -4,6 +4,7 @@ package consumer
 import (
 	"fmt"
 	"os"
+	"sort"
 
 	"github.com/fatih/color"
 	"github.com/olekukonko/tablewriter"
@@ -130,7 +131,14 @@ func (s *consumer) ValidateMockAgainstTests(scores map[string]map[string]map[str
 
 	// Loop through the services in the scores map
 	// Each "service" represents a consumer service being validated
-	for service, mockSetIDs := range scores {
+	services := make([]string, 0, len(scores))
+	for service := range scores {
+		services = append(services, service)
+	}
+	sort.Strings(services)
+
+	for _, service := range services {
+		mockSetIDs := scores[service]
 		// Create a new service summary for each service
 		var serviceSummary models.ServiceSummary
 		serviceSummary.TestSets = make(map[string]models.Status)
@@ -144,14 +152,28 @@ func (s *consumer) ValidateMockAgainstTests(scores map[string]map[string]map[str
 		fmt.Println("==========================================")
 
 		// Iterate over the mockSetIDs for each service (mock set contains multiple mocks)
-		for mockSetID, mockTest := range mockSetIDs {
+		mockSetNames := make([]string, 0, len(mockSetIDs))
+		for mockSetID := range mockSetIDs {
+			mockSetNames = append(mockSetNames, mockSetID)
+		}
+		sort.Strings(mockSetNames)
+
+		for _, mockSetID := range mockSetNames {
+			mockTest := mockSetIDs[mockSetID]
 			if _, ok := serviceSummary.TestSets[mockSetID]; !ok {
 				// Initialize the Status struct if it doesn't already exist for the mockSetID
 				serviceSummary.TestSets[mockSetID] = models.Status{}
 			}
 
 			// Iterate over each mock in the mockTest map
-			for _, mockInfo := range mockTest {
+			mockNames := make([]string, 0, len(mockTest))
+			for mockName := range mockTest {
+				mockNames = append(mockNames, mockName)
+			}
+			sort.Strings(mockNames)
+
+			for _, mockName := range mockNames {
+				mockInfo := mockTest[mockName]
 
 				// Print validation information only if the score is not zero
 				if mockInfo.Score != 0.0 {
