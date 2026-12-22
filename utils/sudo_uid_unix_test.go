@@ -33,6 +33,32 @@ func TestParseSudoUID(t *testing.T) {
 	}
 }
 
+func TestParseSudoGID(t *testing.T) {
+	tests := []struct {
+		raw    string
+		want   uint32
+		wantOK bool
+	}{
+		{"", 0, false},
+		{"   ", 0, false},
+		{"-1", 0, false},
+		{"nobody", 0, false},
+		{"2147483648", 0, false},
+		{"4294967295", 0, false},
+		{"0", 0, true},
+		{"1", 1, true},
+		{"1001", 1001, true},
+		{" 4242 \n", 4242, true},
+		{"2147483647", 2147483647, true},
+	}
+	for _, tc := range tests {
+		got, ok := ParseSudoGID(tc.raw)
+		if ok != tc.wantOK || got != tc.want {
+			t.Errorf("ParseSudoGID(%q) = (%d, %v), want (%d, %v)", tc.raw, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}
+
 func TestIsOwnedByEffectiveOrSudoUser(t *testing.T) {
 	euid := uint32(os.Geteuid())
 	if !IsOwnedByEffectiveOrSudoUser(euid) {

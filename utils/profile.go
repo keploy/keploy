@@ -7,11 +7,11 @@ import (
 )
 
 // OpenProfileFile opens path for pprof output with mode 0600, handing file
-// ownership back to SUDO_USER only when this call created the file. Existing
-// files are opened without os.O_CREATE (with O_NOFOLLOW|O_NONBLOCK on Unix),
-// verified as single-link regular files owned by the effective user or
-// SUDO_UID, tightened to 0600 on the open descriptor if group or other bits
-// are set, and truncated.
+// ownership back to SUDO_UID (and SUDO_GID when set) only when this call
+// created the file as root. Existing files are opened without os.O_CREATE
+// (with O_NOFOLLOW|O_NONBLOCK on Unix), verified as single-link regular files
+// owned by the effective user or SUDO_UID, tightened to 0600 on the open
+// descriptor if group or other bits are set, and truncated.
 func OpenProfileFile(logger *zap.Logger, path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|profileOpenExtraFlags, 0o600)
 	if err == nil {
