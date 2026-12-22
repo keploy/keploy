@@ -7,6 +7,10 @@ package http
 // these rows drive the rest of it in process, with the agent's HTTP side a
 // stand-in server and its process a child of this test binary, so no Docker
 // daemon and no real keploy agent is needed.
+//
+// These tests swap package-level seams (newNativeAgentCommand, nativeAgentBinary,
+// hostPort, perfEventParanoidPath), so they must stay sequential: do not add
+// t.Parallel() here.
 
 import (
 	"context"
