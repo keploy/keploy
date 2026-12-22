@@ -640,6 +640,7 @@ type varScope struct {
 	// a recording with variables is compared under, as the strict pass
 	// compares every other call.
 	rules declaredRules
+	db    integrations.MockMemDb
 }
 
 // readVarScope reads the scopes of mockDb, before the pool is read: a scope
@@ -647,6 +648,7 @@ type varScope struct {
 // (variables.Table.BindAll).
 func readVarScope(mockDb integrations.MockMemDb) varScope {
 	var s varScope
+	s.db = mockDb
 	s.table = variableTable(mockDb)
 	s.rules = declaredIn(mockDb)
 	if s.table != nil {
@@ -690,7 +692,7 @@ func (h *HTTP) variablePass(ctx context.Context, input *req, pool []*models.Mock
 			return nil, nil, ctx.Err()
 		}
 		table, gen := scope.of(m)
-		hit, problem := h.fitVariables(ctx, input, live, m, table, scope.rules, headerNoise, userBodyNoise, urlNoise)
+		hit, problem := h.fitVariablesIn(ctx, input, live, m, table, scope.rules, scope.db, headerNoise, userBodyNoise, urlNoise)
 		switch {
 		case hit != nil:
 			hit.table, hit.gen = table, gen
@@ -711,6 +713,10 @@ func (h *HTTP) variablePass(ctx context.Context, input *req, pool []*models.Mock
 // evidence why a mock the call fits cannot answer it, or neither when the call
 // is not this mock's.
 func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *models.Mock, table *variables.Table, rules declaredRules, headerNoise, userBodyNoise map[string][]string, urlNoise []string) (*varHit, *varProblem) {
+	return h.fitVariablesIn(ctx, input, live, m, table, rules, nil, headerNoise, userBodyNoise, urlNoise)
+}
+
+func (h *HTTP) fitVariablesIn(ctx context.Context, input *req, live reqView, m *models.Mock, table *variables.Table, rules declaredRules, mockDb integrations.MockMemDb, headerNoise, userBodyNoise map[string][]string, urlNoise []string) (*varHit, *varProblem) {
 	if m.Spec.HTTPReq == nil {
 		return nil, nil
 	}
@@ -916,6 +922,9 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 	// those patterns decide it in the comparison below, and no noise
 	// learned there excuses a value they refuse.
 	user := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise)
+	if mockDb != nil {
+		user = user.withSources(mockDb)
+	}
 	user.declaredRules = rules
 	for k := range m.Spec.ReqBodyNoise {
 		raw, ok := learn.VarPlace(learn.Leaf{Path: k}, jsonBody)
@@ -1377,6 +1386,12 @@ func (h *HTTP) variableStage(ctx context.Context, input *req, mockDb integration
 		if commitCursor != nil {
 			commitCursor()
 		}
+		strict := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+		if strict.absentNames != nil {
+			if exc := excusedAbsentHeaderNamesForStrict(ctx, served, input.header, liveHost(input), strict.header, strict.headerPats, strict.absentVerdictFor(served), strict.absentNameOK(), strict.effectiveAbsentBucket(ctx)); len(exc) > 0 {
+				strict.absentNames.RecordExcusedAbsentHeaderNames(served, exc)
+			}
+		}
 		return varStage{served: served}, nil
 	}
 	if problem != nil {
@@ -1556,7 +1571,7 @@ func (h *HTTP) variableMember(ctx context.Context, input *req, scope varScope, h
 			live = &v
 		}
 		table, _ := scope.of(m)
-		hit, problem := h.fitVariables(ctx, input, *live, m, table, scope.rules, headerNoise, userBodyNoise, urlNoise)
+		hit, problem := h.fitVariablesIn(ctx, input, *live, m, table, scope.rules, scope.db, headerNoise, userBodyNoise, urlNoise)
 		return hit != nil || problem != nil
 	}
 }

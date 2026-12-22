@@ -242,7 +242,7 @@ func runPostRecordLearnRound(logger *zap.Logger, cfg *config.Config, serviceFact
 	prevLearn, prevPool, prevLearnsNoise := cfg.Test.Learn, cfg.Test.LearnPool, cfg.Test.LearnsNoise
 	prevSelected := cfg.Test.SelectedTests
 	prevSkipCov, prevDisableLineCov := cfg.Test.SkipCoverage, cfg.Test.DisableLineCoverage
-	prevMocking, prevAPITimeout := cfg.Test.Mocking, cfg.Test.APITimeout
+	prevMocking, prevAPITimeout, prevAPITimeoutSet := cfg.Test.Mocking, cfg.Test.APITimeout, cfg.Test.APITimeoutSet
 	cfg.Test.Learn = true
 	cfg.Test.LearnPool = true
 	cfg.Test.LearnsNoise = true
@@ -251,6 +251,7 @@ func runPostRecordLearnRound(logger *zap.Logger, cfg *config.Config, serviceFact
 	cfg.Test.DisableLineCoverage = true
 	cfg.Test.Mocking = true
 	cfg.Test.APITimeout = learnRoundAPITimeout(cfg.Path, selected, cfg.Test.APITimeout)
+	cfg.Test.APITimeoutSet = true
 	defer func() {
 		cfg.Test.Learn = prevLearn
 		cfg.Test.LearnPool = prevPool
@@ -260,6 +261,7 @@ func runPostRecordLearnRound(logger *zap.Logger, cfg *config.Config, serviceFact
 		cfg.Test.DisableLineCoverage = prevDisableLineCov
 		cfg.Test.Mocking = prevMocking
 		cfg.Test.APITimeout = prevAPITimeout
+		cfg.Test.APITimeoutSet = prevAPITimeoutSet
 	}()
 
 	svc, err := serviceFactory.GetService(learnCtx, "test")

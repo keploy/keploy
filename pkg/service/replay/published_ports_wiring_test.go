@@ -174,7 +174,7 @@ func TestTheFirstGRPCDialIsWhereTheTestGoes(t *testing.T) {
 		{"a replaceWith naming the port", withReplace(map[string]string{"api:50051": "localhost:50051"}), grpcTest("api:50051", 50051), published, "localhost:50051"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, h, p, ok := firstDialTarget(context.Background(), tc.cfg, []*models.TestCase{tc.tc}, "test-set-0", zap.NewNop(), tc.pub)
+			_, h, p, ok := firstDialTarget(context.Background(), tc.cfg, []*models.TestCase{tc.tc}, "test-set-0", zap.NewNop(), nil, tc.pub)
 			if !ok || net.JoinHostPort(h, p) != tc.want {
 				t.Fatalf("first dial %s:%s (%v), want %s", h, p, ok, tc.want)
 			}

@@ -35,6 +35,7 @@ func (m *MockManager) rangePerTestMocksWithKeyIn(v *exactView, ix *integrations.
 	m.swapMu.RLock()
 	m.treesMu.RLock()
 	tree := m.filtered
+	startup := m.startup
 	m.treesMu.RUnlock()
 	if v == nil {
 		m.windowMu.RLock()
@@ -53,6 +54,37 @@ func (m *MockManager) rangePerTestMocksWithKeyIn(v *exactView, ix *integrations.
 		return nil
 	}
 	if !v.rangeUnansweredWithKey(ix, key, fn) {
+		return nil
+	}
+	if v.sharedPool != nil && v.test != "" {
+		stopped := false
+		var seen map[*models.Mock]struct{}
+		if tree != nil {
+			v.rangeShownKeyed(tree, ix, key, func(mk *models.Mock) bool {
+				if startup != nil {
+					if seen == nil {
+						seen = make(map[*models.Mock]struct{})
+					}
+					seen[mk] = struct{}{}
+				}
+				if !fn(v.learned(mk)) {
+					stopped = true
+					return false
+				}
+				return true
+			})
+		}
+		if !stopped && startup != nil {
+			v.rangeShownKeyed(startup, ix, key, func(mk *models.Mock) bool {
+				if mk == nil || mk.IsProtocolPhase() || (!v.isWorker(mk.Name) && !v.inSharedPool(mk)) {
+					return true
+				}
+				if _, dup := seen[mk]; dup {
+					return true
+				}
+				return fn(v.learned(mk))
+			})
+		}
 		return nil
 	}
 	for _, mk := range v.keepPerTest(v.shownOf(tree, ""), m.exactFromStartup(v, "")) {
@@ -105,4 +137,28 @@ func (s *scopedMockDb) RangePerTestMocksWithKey(ix *integrations.MockIndex, key 
 	return r.RangePerTestMocksWithKey(ix, key, func(mk *models.Mock) bool {
 		return !visibleIn(v, mk) || (gone != nil && gone(mk.Name)) || fn(mk)
 	})
+}
+
+// SharedPoolActive implements integrations.SharedPoolChecker.
+func (m *MockManager) SharedPoolActive() bool {
+	v := m.exactView()
+	return v != nil && v.sharedPool != nil && v.test != ""
+}
+
+// SharedPoolActive implements integrations.SharedPoolChecker on heldScope.
+func (h *heldScope) SharedPoolActive() bool {
+	if h.moved() {
+		return false
+	}
+	v := h.readView()
+	return v != nil && v.sharedPool != nil && v.test != ""
+}
+
+// SharedPoolActive implements integrations.SharedPoolChecker on scopedMockDb.
+func (s *scopedMockDb) SharedPoolActive() bool {
+	if !s.passThrough() {
+		return false
+	}
+	c, ok := s.MockMemDb.(integrations.SharedPoolChecker)
+	return ok && c.SharedPoolActive()
 }

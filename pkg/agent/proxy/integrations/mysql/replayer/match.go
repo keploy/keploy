@@ -1276,14 +1276,18 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	windowReader, hasWindowReader := mockDb.(integrations.SessionWindowReader)
 	switch {
 	case keyedPass:
-		// A store that hands the per-test tier over one mock at a time
-		// (integrations.PerTestRanger) is read that way, and the walk stops
-		// where the command settles: under exact serving, at the open test's
-		// next recording, so a test that owns thousands of mocks costs each
-		// of its commands what a test that owns a few does. Another store's
-		// per-test tier is read whole, once per command.
+		// Under explicit disableMapping sharedPool, narrow the per-test tier by
+		// key index (integrations.PerTestKeyRanger) so tens of thousands of
+		// shared-pool mocks are never scanned linearly per command. Under
+		// normal owned exact serving, keep PerTestRanger so owned mocks are
+		// walked directly without building a key index over m.filtered.
+		ptKeyReader, hasPTKey := mockDb.(integrations.PerTestKeyRanger)
+		if hasPTKey {
+			spc, ok := mockDb.(integrations.SharedPoolChecker)
+			hasPTKey = ok && spc.SharedPoolActive()
+		}
 		ranger, ranges := mockDb.(integrations.PerTestRanger)
-		if ranges {
+		if hasPTKey || ranges {
 			var err error
 			if connectionTier, err = fetchConnectionTier(); err != nil {
 				return nil, false, nil, err
@@ -1292,13 +1296,23 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			return nil, false, nil, err
 		}
 		key, index := scanKey, scanIndex
-		// The per-test and connection tiers are walked whole, unless the
-		// command settles first. Under exact serving the per-test tier leads
-		// with the open test's unanswered mocks, which the keyed walk of the
-		// session tier leaves out.
+		// The per-test and connection tiers are walked first, unless the
+		// command settles before the session tier. Under exact serving the
+		// per-test tier leads with the open test's unanswered mocks (or the
+		// keyed shared-pool slice), which the keyed walk of the session tier
+		// leaves out.
 		candidates = func(yield func(*models.Mock) bool) {
 			stopped := false
-			if ranges {
+			switch {
+			case hasPTKey:
+				if err := ptKeyReader.RangePerTestMocksWithKey(index, key, func(mk *models.Mock) bool {
+					stopped = !yield(mk)
+					return !stopped
+				}); err != nil {
+					walkErr = err
+					return
+				}
+			case ranges:
 				if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
 					stopped = !yield(mk)
 					return !stopped
@@ -1306,7 +1320,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					walkErr = err
 					return
 				}
-			} else {
+			default:
 				for _, mk := range perTestTier {
 					if stopped = !yield(mk); stopped {
 						break

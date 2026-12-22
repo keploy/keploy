@@ -3792,11 +3792,12 @@ func (dc *decider) exactTypedClockEcho(c changedInstant) ([]variables.Address, b
 		if !typed || a.Value != c.r {
 			return nil, false
 		}
-		place, err := variables.Parse(a.Path)
-		if err != nil {
+		addr := dc.in.AddressOf(a, true)
+		if addr.Place.Part == 0 || len(addr.Steps) > 0 {
 			return nil, false
 		}
-		out = append(out, variables.Address{Place: place, Word: -1})
+		addr.Word = -1
+		out = append(out, addr)
 	}
 	return out, len(out) > 0
 }
