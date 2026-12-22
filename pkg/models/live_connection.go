@@ -16,10 +16,10 @@ type LiveConnectionUse struct {
 	// Kind is how the application used the connection: LiveConnectionReverseHTTP2,
 	// LiveConnectionReverseHTTP1, LiveConnectionOpaque or
 	// LiveConnectionOpensChannel.
-	Kind string `json:"kind" yaml:"kind" bson:"kind"`
+	Kind string `json:"kind" yaml:"kind" bson:"kind,omitempty"`
 	// Link is how the recorder tied that use to this test's request:
 	// LiveLinkContent, LiveLinkTime or LiveLinkUnreadable.
-	Link string `json:"link" yaml:"link" bson:"link"`
+	Link string `json:"link" yaml:"link" bson:"link,omitempty"`
 	// Path is the method and path of the question the application sent down
 	// the connection, where it could be read: no query values, no body.
 	Path string `json:"path,omitempty" yaml:"path,omitempty" bson:"path,omitempty"`
