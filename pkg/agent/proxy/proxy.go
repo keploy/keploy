@@ -1172,6 +1172,11 @@ func caSetupNextStep(goos string) string {
 // exercise StartProxy without modifying host trust stores.
 var SkipCAForTest bool
 
+// SkipNsswitchForTest disables /etc/nsswitch.conf modification in Mock and
+// restoration during StartProxy teardown. Package-level seam for callers that
+// manage /etc/nsswitch.conf externally and cross-package integration tests.
+var SkipNsswitchForTest bool
+
 // NoCATLSPassthroughInfo describes an outgoing TLS ClientHello spliced raw to
 // its real upstream (zero MITM, zero CA) while no-CA record capture is active.
 type NoCATLSPassthroughInfo struct {
@@ -3015,7 +3020,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 		// references drop.
 		utils.TeardownStep()
 		p.nsSwitchMutex.Lock()
-		if string(p.nsswitchData) != "" {
+		if !SkipNsswitchForTest && string(p.nsswitchData) != "" {
 			if err := p.resetNsSwitchConfig(); err != nil {
 				utils.LogError(p.logger, err, "failed to reset the nsswitch config, please retry shutdown or restore the resolver configuration manually from /etc/nsswitch.conf")
 			}
@@ -3188,7 +3193,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 		}
 
 		p.nsSwitchMutex.Lock()
-		if string(p.nsswitchData) != "" {
+		if !SkipNsswitchForTest && string(p.nsswitchData) != "" {
 			// reset the hosts config in nsswitch.conf of the system (in test mode)
 			err = p.resetNsSwitchConfig()
 			if err != nil {
@@ -5478,7 +5483,7 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 
 	p.nsSwitchMutex.Lock()
 	defer p.nsSwitchMutex.Unlock()
-	if string(p.nsswitchData) == "" {
+	if !SkipNsswitchForTest && string(p.nsswitchData) == "" {
 		// setup the nsswitch config to redirect the DNS queries to the proxy
 		err := p.setupNsswitchConfig()
 		if err != nil {
