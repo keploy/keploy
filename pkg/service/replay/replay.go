@@ -7431,7 +7431,13 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// testRunID, so when Start calls this the two name the same run.
 	if r.noSetFollows && r.instrument && cmdType == utils.DockerCompose {
 		r.afterTestRunCalled = true
-		if hookErr := r.hookImpl.AfterTestRun(ctx, testRunID, r.testRunTestSets, models.TestCoverage{}); hookErr != nil {
+		afterCtx := ctx
+		var afterCancel context.CancelFunc
+		if ctx.Err() != nil {
+			afterCtx, afterCancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer afterCancel()
+		}
+		if hookErr := r.hookImpl.AfterTestRun(afterCtx, testRunID, r.testRunTestSets, models.TestCoverage{}); hookErr != nil {
 			utils.LogError(r.logger, hookErr, "failed to execute after test run hook")
 		}
 	}

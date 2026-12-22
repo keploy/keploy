@@ -119,7 +119,7 @@ const (
 // and check a time in a claim of a JWT by its form (ClaimByForm:
 // learn.HoldsClaimByForm at a models.ClockOffset.Claim place). An adapter
 // that does not set ClaimByForm gets such a time refused, as before.
-type Caps struct{ BindAtWord, AnswerAtWord, FViewStated, ClaimByForm bool }
+type Caps struct{ BindAtWord, AnswerAtWord, FViewStated, ClaimByForm, EchoClock bool }
 
 // Scope is where mappings.yaml names a mock, as models.Mapping.MockPlaces
 // writes it: "test <name>" for a test's own list, "startup:", "worker:", or

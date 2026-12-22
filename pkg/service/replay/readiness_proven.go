@@ -198,6 +198,15 @@ type provenReadiness struct {
 	stalledAt *progressMark
 	// onStall, when set, is told the progress a stall ended the wait at.
 	onStall func(progressMark)
+	// onListened, when set, is called once when the app first listens on its
+	// target port while a --health-url is active (before probe-induced misses
+	// accumulate), so real boot misses are preserved before any fallback drain.
+	onListened func()
+	// onHealthFallback, when set, is called when --health-url did not return
+	// 2xx within healthFallbackTimeout and wait falls back to port readiness,
+	// so BeforeSet misses caused by keploy's own failed health probes are
+	// drained rather than failing the test-set.
+	onHealthFallback func()
 	// warm: the application is one kept alive from an earlier set; ready at
 	// the first look, no --delay is added.
 	warm bool
@@ -290,10 +299,18 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 	// health URL pointing at a per-test mocked endpoint (returning non-2xx
 	// forever before test-1 starts) falls back cleanly to listen readiness
 	// after healthFallbackTimeout instead of hanging until the 10-minute stall.
-	healthFallbackTimeout := defaultHealthPollTimeout
+	// Cap the default fallback wait to 15s once the app is already listening
+	// (honoring any explicit HealthPollTimeout) and pace HTTP health retries
+	// to 500ms so a non-2xx health URL never storms the agent's miss buffer.
+	healthFallbackTimeout := 15 * time.Second
 	if p.cfg != nil && p.cfg.Test.HealthPollTimeout > 0 {
 		healthFallbackTimeout = p.cfg.Test.HealthPollTimeout
 	}
+	healthRetryEvery := 500 * time.Millisecond
+	if healthFallbackTimeout < healthRetryEvery {
+		healthRetryEvery = 0
+	}
+	var lastHealthProbeAt time.Time
 	canFallbackHealth := health != "" && !healthAny && (p.cfg == nil || !p.cfg.Test.DisableAppReadyProbe)
 	var listenedAt time.Time
 	var listenedPort uint16
@@ -306,6 +323,12 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 	startProbe := func() {
 		if probing || (health == "" && !p.dial) {
 			return
+		}
+		if health != "" && healthRetryEvery > 0 && !lastHealthProbeAt.IsZero() && time.Since(lastHealthProbeAt) < healthRetryEvery {
+			return
+		}
+		if health != "" {
+			lastHealthProbeAt = time.Now()
 		}
 		probing, probeFrom = true, wakes
 		go func() {
@@ -437,6 +460,9 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 					if listenedAt.IsZero() {
 						listenedAt = time.Now()
 						listenedPort = port
+						if p.onListened != nil {
+							p.onListened()
+						}
 					}
 				} else {
 					listenedAt = time.Time{}
@@ -515,6 +541,9 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 			lastProbe = r.what // the next probe at the next wake-up
 			if canFallbackHealth {
 				if !listenedAt.IsZero() && time.Since(listenedAt) >= healthFallbackTimeout {
+					if p.onHealthFallback != nil {
+						p.onHealthFallback()
+					}
 					p.logger.Info("the health URL has not answered 2xx within the poll timeout; falling back to the application listening on its port",
 						zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(health))),
 						zap.Uint16("port", listenedPort),
@@ -525,6 +554,9 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 				}
 				if p.agent == nil && p.host != "" && p.port != "" && time.Since(waitStart) >= healthFallbackTimeout {
 					if ok, what := takesConnect(pctx, net.JoinHostPort(p.host, p.port)); ok {
+						if p.onHealthFallback != nil {
+							p.onHealthFallback()
+						}
 						p.logger.Info("the health URL has not answered 2xx within the poll timeout; falling back to the application accepting connections",
 							zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(health))),
 							zap.String("address", p.keys.HostLogName(net.JoinHostPort(p.host, p.port))),
@@ -1283,6 +1315,37 @@ func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, t
 		p.stalledAt = r.readyStalledAt
 	}
 	p.onStall = func(m progressMark) { r.readyStalledAt = &m }
+	if health != "" && r.instrument && !r.noAgent && r.instrumentation != nil {
+		// Preserve any real boot misses recorded before the app started
+		// listening; if --health-url hits a per-test-mocked endpoint and falls
+		// back to listen readiness, drain only the BeforeSet misses generated
+		// by keploy's own failed health probes.
+		var drainedBoot bool
+		p.onListened = func() {
+			if drainedBoot {
+				return
+			}
+			drainedBoot = true
+			if calls, err := r.instrumentation.GetMockErrors(ctx); err == nil && len(calls) > 0 {
+				r.setCalls.take(calls)
+			}
+		}
+		p.onHealthFallback = func() {
+			calls, err := r.instrumentation.GetMockErrors(ctx)
+			if err != nil || len(calls) == 0 {
+				return
+			}
+			var keep []models.UnmatchedCall
+			for _, c := range calls {
+				if !c.BeforeSet {
+					keep = append(keep, c)
+				}
+			}
+			if len(keep) > 0 {
+				r.setCalls.take(keep)
+			}
+		}
+	}
 	p.tally = r.readyTally
 	if n, err := strconv.ParseUint(p.port, 10, 16); err == nil {
 		if p.docker {

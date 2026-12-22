@@ -1395,6 +1395,16 @@ func asciiUpper(s string) string {
 func inConstantOffsetClockSpan(rec, live string, recorded bool, st, en int, w *Window) bool {
 	recUp, liveUp := asciiUpper(rec), asciiUpper(live)
 	hasWin := w != nil && !w.Rec.From.IsZero() && !w.Rec.To.IsZero() && !w.F.From.IsZero() && !w.F.To.IsZero()
+	winOverlaps := func(win *Window, rt, lt time.Time, rres, lres time.Duration) bool {
+		if win == nil || win.Rec.From.IsZero() || win.Rec.To.IsZero() || win.F.From.IsZero() || win.F.To.IsZero() {
+			return false
+		}
+		rMin := rt.Sub(win.Rec.To)
+		rMax := rt.Add(rres).Sub(win.Rec.From)
+		lMin := lt.Sub(win.F.To)
+		lMax := lt.Add(lres).Sub(win.F.From)
+		return rMin <= lMax && lMin <= rMax
+	}
 	for _, lay := range clockLayouts {
 		if lay.wraps {
 			continue
@@ -1421,11 +1431,9 @@ func inConstantOffsetClockSpan(rec, live string, recorded bool, st, en int, w *W
 				if lres <= 0 {
 					lres = time.Nanosecond
 				}
-				rMin := rt.Sub(w.Rec.To)
-				rMax := rt.Add(rres).Sub(w.Rec.From)
-				lMin := lt.Sub(w.F.To)
-				lMax := lt.Add(lres).Sub(w.F.From)
-				if rMin <= lMax && lMin <= rMax {
+				if winOverlaps(w, rt, lt, rres, lres) ||
+					winOverlaps(w.fromTestBegin(), rt, lt, rres, lres) ||
+					winOverlaps(w.sinceBegin(), rt, lt, rres, lres) {
 					return true
 				}
 				continue
