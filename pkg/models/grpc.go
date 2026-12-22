@@ -174,14 +174,14 @@ type GrpcResp struct {
 	// BodySkipped records that response message payloads were not stored
 	// inline (for example, a stream whose wire size exceeded the inline cap).
 	// omitempty keeps it off disk for every inline response.
-	BodySkipped bool `json:"body_skipped,omitempty" yaml:"body_skipped,omitempty"`
+	BodySkipped bool `json:"body_skipped,omitempty" yaml:"body_skipped,omitempty" bson:"bodyskipped,omitempty"`
 	// BodySize records the total wire byte size of the response when
 	// BodySkipped is true or measured during streaming. omitempty keeps it
 	// off disk when zero.
-	BodySize int64 `json:"body_size,omitempty" yaml:"body_size,omitempty"`
+	BodySize int64 `json:"body_size,omitempty" yaml:"body_size,omitempty" bson:"bodysize,omitempty"`
 	// OmittedMessages records the count of trailing excess stream messages
 	// omitted past the inline cap. omitempty keeps it off disk when zero.
-	OmittedMessages int         `json:"omitted_messages,omitempty" yaml:"omitted_messages,omitempty"`
+	OmittedMessages int         `json:"omitted_messages,omitempty" yaml:"omitted_messages,omitempty" bson:"omittedmessages,omitempty"`
 	Trailers        GrpcHeaders `json:"trailers" yaml:"trailers"`
 	Timestamp       time.Time   `json:"timestamp" yaml:"timestamp"`
 }
