@@ -197,13 +197,16 @@ func parseAndMergeConfig(existingConfig string, keploySettings map[string]string
 	return strings.Join(result, "\n")
 }
 
-// extractSettingName extracts the setting name from a configuration line
+// extractSettingName returns the option name of a configuration line as
+// coverage.py's configparser reads it: everything before the first "=" or
+// ":", trimmed and lowercased. Matching it that way lets a Keploy setting
+// replace "parallel: True" or "Parallel = True" instead of adding a second
+// one, which configparser rejects with DuplicateOptionError.
 func extractSettingName(line string) string {
-	parts := strings.SplitN(line, "=", 2)
-	if len(parts) > 0 {
-		return strings.TrimSpace(parts[0])
+	if i := strings.IndexAny(line, "=:"); i >= 0 {
+		line = line[:i]
 	}
-	return ""
+	return strings.ToLower(strings.TrimSpace(line))
 }
 
 // addMissingKeploySettings adds any Keploy settings that weren't found in the existing config
