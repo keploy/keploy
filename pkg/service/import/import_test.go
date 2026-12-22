@@ -3,6 +3,8 @@ package postmanimport
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,6 +16,8 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestItemsContainerUnmarshal_DoesNotTreatFoldersAsRequests(t *testing.T) {
@@ -924,4 +928,22 @@ func TestConstructRequestResolvesHyphenatedVariableInURLAndCurl(t *testing.T) {
 	if !strings.Contains(curl, "https://example.test/users") {
 		t.Fatalf("curl command does not carry the resolved url: %q", curl)
 	}
+}
+
+func TestCaptureMissingResponseWithCanceledContext(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("capture sent a request after cancellation")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	core, logs := observer.New(zapcore.DebugLevel)
+	importer := NewPostmanImporter(ctx, zap.New(core))
+	item := TestData{Request: PostmanRequest{Method: http.MethodGet, URL: server.URL}}
+	require.ErrorIs(t, importer.processEmptyResponse(&item, nil, ""), context.Canceled)
+	require.Empty(t, item.Response)
+	assert.Empty(t, logs.FilterLevelExact(zapcore.ErrorLevel).All(),
+		"cancellation should not be logged as an error")
 }
