@@ -2224,13 +2224,15 @@ func (p *Proxy) stopDNSServers() error {
 	return errors.Join(errs...)
 }
 
-const (
-	nsSwitchConfig = "/etc/nsswitch.conf"
-	nsSwitchPerm   = 0644
-)
+var nsSwitchConfig = "/etc/nsswitch.conf"
+
+const nsSwitchPerm = 0644
 
 // setting up the dns routing for the linux system
 func (p *Proxy) setupNsswitchConfig() error {
+	if SkipNsswitchForTest {
+		return nil
+	}
 	if _, err := os.Stat(nsSwitchConfig); err == nil {
 		data, err := os.ReadFile(nsSwitchConfig)
 		if err != nil {
@@ -2261,6 +2263,9 @@ func (p *Proxy) setupNsswitchConfig() error {
 
 // resetNsSwitchConfig resets the hosts config of nsswitch of the system
 func (p *Proxy) resetNsSwitchConfig() error {
+	if SkipNsswitchForTest {
+		return nil
+	}
 	data := p.nsswitchData
 
 	err := writeNsswitchConfig(p.logger, nsSwitchConfig, data, nsSwitchPerm)
