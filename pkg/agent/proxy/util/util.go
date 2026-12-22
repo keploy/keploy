@@ -147,10 +147,16 @@ func (c *Conn) NetConn() net.Conn { return c.Conn }
 func (c *Conn) Read(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(p) == 0 {
+	if len(p) == 0 && c.Logger != nil {
 		c.Logger.Debug("the length is 0 for the reading from customConn")
 	}
-	return c.Reader.Read(p)
+	if c.Reader != nil {
+		return c.Reader.Read(p)
+	}
+	if c.Conn != nil {
+		return c.Conn.Read(p)
+	}
+	return 0, net.ErrClosed
 }
 
 type Peer string
