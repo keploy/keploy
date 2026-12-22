@@ -581,7 +581,12 @@ python3 - "$T2" <<'ASSERTION'
 import re, sys
 t = sys.argv[1]
 s = open(t).read()
-s = re.sub(r"(?m)^([ \t]*)assertions:[ \t]*\n([ \t]+)noise:", r"\1assertions:\n\2header_equal:\n\2    X-User: '{{string .id}}'\n\2noise:", s, count=1)
+if re.search(r"(?m)^([ \t]*)assertions:[ \t]*\n([ \t]+)noise:", s):
+    s = re.sub(r"(?m)^([ \t]*)assertions:[ \t]*\n([ \t]+)noise:", r"\1assertions:\n\2header_equal:\n\2    X-User: '{{string .id}}'\n\2noise:", s, count=1)
+elif re.search(r"(?m)^([ \t]*)assertions:[ \t]*\{\}[ \t]*$", s):
+    s = re.sub(r"(?m)^([ \t]*)assertions:[ \t]*\{\}[ \t]*$", r"\1assertions:\n\1    header_equal:\n\1        X-User: '{{string .id}}'", s, count=1)
+else:
+    s = re.sub(r"(?m)^([ \t]*)assertions:[ \t]*$", r"\1assertions:\n\1    header_equal:\n\1        X-User: '{{string .id}}'", s, count=1)
 open(t, "w").write(s)
 ASSERTION
 grep -q "X-User: '{{string .id}}'" "$T2" || fail "could not write the variable into the read-back's assertions: $(grep -A4 'assertions:' "$T2")"

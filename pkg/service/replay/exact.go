@@ -937,6 +937,7 @@ func (r *Replayer) serveExactTest(ctx context.Context, plan *exactPlan, name str
 		AbsentHopMintedHeaders:   open.absentHopMinted,
 		AbsentMintedAgentKeys:    open.absentMintedKeys,
 		ExcusedAbsentHeaderNames: open.excusedAbsentNames,
+		TolerateAbsentHeaderKeys: open.tolerateAbsentHeaderKeys,
 		Exact:                    ex,
 		LearnEnded:               plan.learnEnded,
 		ConsumedRewinds:          plan.rewinds,

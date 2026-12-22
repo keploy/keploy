@@ -277,7 +277,7 @@ if [ "$strict_phase" = true ]; then
     echo "reversed the recorded location array of: ${reordered_tests[*]}"
 
     rm -rf ./proven-order-run/keploy/reports
-    "$REPLAY_BIN" test -c "./http-pokeapi" --path ./proven-order-run --delay 7 --generateGithubActions=false 2>&1 | tee "test_logs_order.txt"
+    "$REPLAY_BIN" test -c "./http-pokeapi" --path ./proven-order-run --delay 7 --ignore-ordering=false --generateGithubActions=false 2>&1 | tee "test_logs_order.txt"
     if grep "WARNING: DATA RACE" "test_logs_order.txt"; then
         echo "::error::Race condition detected in the in-order replay"
         exit 1
