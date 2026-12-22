@@ -2247,6 +2247,43 @@ func (tfs *TestFailureStore) AddUnmatchedCallForTest(testSetID string, testCaseI
 	tfs.failures = append(tfs.failures, failure)
 }
 
+type testFailureStoreSnapshot struct {
+	failures    []TestFailure
+	unmadeCalls map[[2]string][]TestFailure
+}
+
+func (tfs *TestFailureStore) snapshot() testFailureStoreSnapshot {
+	if tfs == nil {
+		return testFailureStoreSnapshot{}
+	}
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	snap := testFailureStoreSnapshot{
+		failures: append([]TestFailure(nil), tfs.failures...),
+	}
+	if len(tfs.unmadeCalls) > 0 {
+		snap.unmadeCalls = make(map[[2]string][]TestFailure, len(tfs.unmadeCalls))
+		for k, v := range tfs.unmadeCalls {
+			snap.unmadeCalls[k] = append([]TestFailure(nil), v...)
+		}
+	}
+	return snap
+}
+
+func (tfs *TestFailureStore) restore(snap testFailureStoreSnapshot) {
+	if tfs == nil {
+		return
+	}
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	tfs.failures = snap.failures
+	if snap.unmadeCalls == nil {
+		tfs.unmadeCalls = make(map[[2]string][]TestFailure)
+	} else {
+		tfs.unmadeCalls = snap.unmadeCalls
+	}
+}
+
 func (tfs *TestFailureStore) GetFailures() []TestFailure {
 	tfs.mu.Lock()
 	defer tfs.mu.Unlock()

@@ -835,6 +835,11 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if err := a.serveWorkerExactly(es); err != nil {
 			return err
 		}
+		if sp, ok := es.(coreAgent.ExactSharedPoolServer); ok {
+			if err := sp.SetExactSharedPool(ex.SharedPool); err != nil {
+				return err
+			}
+		}
 		return es.ServeExactPool(models.PoolKeyNone, append([]string(nil), ex.Pool...))
 	case ex.Test != "":
 		var owned []*models.Mock

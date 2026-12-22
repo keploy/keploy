@@ -411,6 +411,15 @@ func (s instanceExact) ServeExactBackground(rules string, pool, worker []string)
 	return nil
 }
 
+func (s instanceExact) SetExactSharedPool(on bool) error {
+	m, err := s.mgr()
+	if err != nil {
+		return err
+	}
+	m.SetExactSharedPool(on)
+	return nil
+}
+
 func (s instanceExact) RestartExactKey(key string, names []string) error {
 	m, err := s.mgr()
 	if err != nil {
@@ -455,6 +464,7 @@ var (
 	_ agent.ExactAheadServer      = instanceExact{}
 	_ agent.ExactWorkerServer     = instanceExact{}
 	_ agent.ExactBackgroundServer = instanceExact{}
+	_ agent.ExactSharedPoolServer = instanceExact{}
 	_ agent.ExactKeyRestarter     = instanceExact{}
 
 	_ agent.ExactTestInstallReader = instanceExact{}

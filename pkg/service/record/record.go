@@ -1235,7 +1235,7 @@ func (r *Recorder) drainProgress() uint64 {
 // teardownDrainStall bounds the drains of the recording's stop that wait on
 // its teardown moving (drainProgress): how long, in time keploy could run,
 // it may make no progress.
-const teardownDrainStall = 30 * time.Second
+const teardownDrainStall = 60 * time.Second
 
 // drainProgressEvery is how often a stop that is still saving what the agent
 // captured says so.
@@ -3315,6 +3315,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 		// finish does what follows a mock's write: its loss, or its hooks,
 		// mappings and counts. On this goroutine, in the order the mocks came.
 		finish := func(mock *models.Mock, tempID string, set *rollSet, encoded []byte, encodedFormat string, err error) {
+			r.frameProgress.Add(1)
 			if err != nil {
 				if ctx.Err() != nil {
 					// See the sibling note on the test-case insert: insertMockErrChan

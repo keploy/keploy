@@ -151,7 +151,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 	prevIgnored := r.totalTestIgnored
 	prevTimeTaken := r.totalTestTimeTaken
 	prevSetRefusal := r.setRefusal
-	var prevConsumed map[string]struct{}
+	prevConsumed := map[string]struct{}(nil)
 	if r.consumedMockNames != nil {
 		prevConsumed = make(map[string]struct{}, len(r.consumedMockNames))
 		for k := range r.consumedMockNames {
@@ -159,6 +159,8 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 		}
 	}
 	r.completeTestReportMu.RUnlock()
+	prevFailures := r.mockMismatchFailures.snapshot()
+	prevKept := r.keptInside.save()
 
 	learnRunID := "migrate-learn"
 	if testRunID != "" {
@@ -192,6 +194,8 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 		r.setRefusal = prevSetRefusal
 		r.consumedMockNames = prevConsumed
 		r.completeTestReportMu.Unlock()
+		r.mockMismatchFailures.restore(prevFailures)
+		r.keptInside.restore(prevKept)
 
 		if r.reportDB != nil {
 			r.reportDB.ClearTestCaseResults(ctx, learnRunID, testSetID)
