@@ -28,6 +28,10 @@ type Config struct {
 	JSONOutput        bool       `json:"jsonOutput" yaml:"jsonOutput" mapstructure:"jsonOutput"`
 	InDocker          bool       `json:"inDocker" yaml:"-" mapstructure:"inDocker"`
 	ContainerName     string     `json:"containerName" yaml:"containerName" mapstructure:"containerName"`
+	// LocalCLILogs opts a local interactive CLI process into clear sanitized
+	// health URLs and destination host:port in replay logs. Embedded callers
+	// (such as k8s-proxy) leave this false so replay logs stay {}-shaped.
+	LocalCLILogs bool `json:"-" yaml:"-" mapstructure:"-"`
 	// FromContainer names an already-running container to record against.
 	// Mutually exclusive with Command: keploy re-creates that container under
 	// its own namespaces through the Engine API instead of running a command.

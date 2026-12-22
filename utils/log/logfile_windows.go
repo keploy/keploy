@@ -44,3 +44,6 @@ func openClientLogFile(path string) (*os.File, error) {
 // giveLogToSudoUser does nothing: there is no sudo, and the log is the
 // user's own.
 func giveLogToSudoUser(*os.File) error { return nil }
+
+// isOwnLogFileInfo reports true on Windows, where os.TempDir is per-user.
+func isOwnLogFileInfo(os.FileInfo) bool { return true }
