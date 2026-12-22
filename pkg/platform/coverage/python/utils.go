@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -147,8 +149,29 @@ func parseAndMergeConfig(existingConfig string, keploySettings map[string]string
 	runSectionProcessed := false
 	processedSettings := make(map[string]bool) // Track which Keploy settings have been processed
 
+	// configparser reads a non-blank line indented deeper than the option
+	// line above it as more of that option's value, even when it looks like
+	// a setting or a section header; blank and comment lines do not end a
+	// value. A replaced setting's continuation lines are dropped,
+	// or configparser would append them to Keploy's value.
+	optionIndent := -1     // indent of the current option line, -1 when there is none
+	droppingValue := false // whether the current option was replaced by Keploy's
+
 	for _, line := range lines {
 		trimmedLine := strings.TrimSpace(line)
+
+		if trimmedLine == "" || strings.HasPrefix(trimmedLine, "#") || strings.HasPrefix(trimmedLine, ";") {
+			result = append(result, line)
+			continue
+		}
+		indent := indentWidth(line)
+		if optionIndent >= 0 && indent > optionIndent {
+			if !droppingValue {
+				result = append(result, line)
+			}
+			continue
+		}
+		optionIndent, droppingValue = -1, false
 
 		// Detect section headers
 		if strings.HasPrefix(trimmedLine, "[") && strings.HasSuffix(trimmedLine, "]") {
@@ -159,6 +182,8 @@ func parseAndMergeConfig(existingConfig string, keploySettings map[string]string
 				// We're leaving the [run] section, add any missing Keploy settings
 				result = append(result, addMissingKeploySettings(keploySettings, processedSettings)...)
 				runSectionProcessed = true
+				// An indented header would read as more of the last added value.
+				line = trimmedLine
 			}
 			result = append(result, line)
 			continue
@@ -171,16 +196,20 @@ func parseAndMergeConfig(existingConfig string, keploySettings map[string]string
 			// Check if this is a Keploy required setting
 			if keployValue, isKeploySetting := keploySettings[settingName]; isKeploySetting {
 				if settingName != "omit" {
-					// Override with Keploy value
-					result = append(result, fmt.Sprintf("%s = %s", settingName, keployValue))
+					// Override with Keploy value, at the user's indent: at column 0 it
+					// would make an indented option after it part of Keploy's value.
+					lead := line[:len(line)-len(strings.TrimLeftFunc(line, unicode.IsSpace))]
+					result = append(result, fmt.Sprintf("%s%s = %s", lead, settingName, keployValue))
 					logger.Debug("Overriding setting with Keploy requirement", zap.String("setting", settingName), zap.String("value", keployValue))
 					processedSettings[settingName] = true // Mark as processed
+					optionIndent, droppingValue = indent, true
 					continue
 				}
 			}
 		}
 
 		// Add the original line if not processed above
+		optionIndent = indent
 		result = append(result, line)
 	}
 
@@ -207,6 +236,16 @@ func extractSettingName(line string) string {
 		line = line[:i]
 	}
 	return strings.ToLower(strings.TrimSpace(line))
+}
+
+// indentWidth counts the characters before the first non-space one, as
+// configparser measures a line's indent.
+func indentWidth(line string) int {
+	i := strings.IndexFunc(line, func(r rune) bool { return !unicode.IsSpace(r) })
+	if i < 0 {
+		return 0
+	}
+	return utf8.RuneCountInString(line[:i])
 }
 
 // addMissingKeploySettings adds any Keploy settings that weren't found in the existing config
