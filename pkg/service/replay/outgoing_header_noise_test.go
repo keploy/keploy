@@ -372,6 +372,42 @@ func TestOpeningAbsentHeaders_TolerateAbsentHeaderKeys_ThreadingAndAck(t *testin
 			}
 		}
 	})
+
+	// serveExactTest must forward open.tolerateAbsentHeaderKeys to the agent's
+	// /updatemockparams payload so Pass-1 auto-replay header-noise detection
+	// works under exact serving (M11/M13).
+	t.Run("serveExactTest_forwards_TolerateAbsentHeaderKeys", func(t *testing.T) {
+		var sawTolerate bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req models.UpdateMockParamsReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.FilterParams.OpenTestID == "test-1" && req.FilterParams.TolerateAbsentHeaderKeys {
+				sawTolerate = true
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(models.AbsentHeaderNamesAckHeader, models.AbsentHeaderNamesAckV1)
+			w.Header().Set(models.TolerateAbsentHeaderKeysAckHeader, models.TolerateAbsentHeaderKeysAckV1)
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(models.AgentResp{IsSuccess: true})
+		}))
+		t.Cleanup(srv.Close)
+
+		cfg := config.New()
+		cfg.Agent.AgentURI = srv.URL + "/agent"
+		r := &Replayer{
+			logger:          zap.NewNop(),
+			config:          cfg,
+			instrumentation: agenthttp.New(zap.NewNop(), nil, cfg),
+			instrument:      true,
+		}
+		plan := &exactPlan{owned: map[string][]string{"test-1": {"mock-0"}}}
+		if err := r.serveExactTest(context.Background(), plan, "test-1", open); err != nil {
+			t.Fatalf("serveExactTest: %v", err)
+		}
+		if !sawTolerate {
+			t.Fatal("serveExactTest did not forward TolerateAbsentHeaderKeys=true in MockFilterParams")
+		}
+	})
 }
 
 // TestSendFilter_DropsProtectedExcusedAbsentHeaderNamesWithWarn verifies that
