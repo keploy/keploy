@@ -720,6 +720,7 @@ func TestAMySQLHandshakeNoMockMatchesIsAMissOfItsTest(t *testing.T) {
 func TestAMySQLStatementNoMockMatchesIsAnsweredAndAMissOfItsTest(t *testing.T) {
 	eachSwitchState(t, func(t *testing.T) {
 		misses := mysqlReplayMisses(t, []*models.Mock{mysqlTestNative("mock-0", time.Now(), false)}, func(app net.Conn) {
+			defer func() { _ = app.Close() }()
 			_ = app.SetDeadline(time.Now().Add(20 * time.Second))
 			if _, err := readOneMySQLPacket(app); err != nil {
 				t.Errorf("reading the greeting: %v", err)
@@ -745,6 +746,9 @@ func TestAMySQLStatementNoMockMatchesIsAnsweredAndAMissOfItsTest(t *testing.T) {
 			if got, err := readOneMySQLPacket(app); err != nil || got[4] != mysqlmodels.ERR {
 				t.Errorf("the application read % x, %v after its query; want an error packet on an open connection", got, err)
 				return
+			} else if len(got) < 13 || uint16(got[5])|uint16(got[6])<<8 != 1644 || string(got[7:13]) != "#HY000" {
+				t.Errorf("the application read ERR packet % x; want code 1644 and SQLSTATE #HY000", got)
+				return
 			}
 			// One more statement on the same connection: it is read, so
 			// the connection serves on after the miss.
@@ -754,6 +758,9 @@ func TestAMySQLStatementNoMockMatchesIsAnsweredAndAMissOfItsTest(t *testing.T) {
 			}
 			if got, err := readOneMySQLPacket(app); err != nil || got[4] != mysqlmodels.ERR {
 				t.Errorf("the application read % x, %v after its second query; want its error", got, err)
+				return
+			} else if len(got) < 13 || uint16(got[5])|uint16(got[6])<<8 != 1644 || string(got[7:13]) != "#HY000" {
+				t.Errorf("the application read second ERR packet % x; want code 1644 and SQLSTATE #HY000", got)
 				return
 			}
 			_ = app.Close()
