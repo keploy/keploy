@@ -147,11 +147,12 @@ func parseAndMergeConfig(existingConfig string, keploySettings map[string]string
 
 // extractSettingName extracts the setting name from a configuration line
 func extractSettingName(line string) string {
-	parts := strings.SplitN(line, "=", 2)
-	if len(parts) > 0 {
-		return strings.TrimSpace(parts[0])
+	// coverage.py uses configparser, which accepts both '=' and ':' as
+	// delimiters and treats option names case-insensitively.
+	if separator := strings.IndexAny(line, "=:"); separator >= 0 {
+		return strings.ToLower(strings.TrimSpace(line[:separator]))
 	}
-	return ""
+	return strings.ToLower(strings.TrimSpace(line))
 }
 
 // addMissingKeploySettings adds any Keploy settings that weren't found in the existing config
