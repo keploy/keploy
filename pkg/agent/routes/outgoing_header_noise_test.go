@@ -259,23 +259,23 @@ func TestUpdateMockParams_TolerateAbsentHeaderKeys_RoutesAndCapabilityHeader(t *
 		t.Fatalf("pool call with tolerateAbsentHeaderKeys status = %d, want 422 (body=%s)", rr.Code, rr.Body.String())
 	}
 
-	// 4. Clean staging succeeds and does NOT advertise X-Keploy-Tolerate-Absent-Header-Keys (Pass-1 fallback is permanently deleted).
+	// 4. Clean staging succeeds and advertises X-Keploy-Tolerate-Absent-Header-Keys: v1.
 	cleanStaging := `{"filterParams":{"exact":{"stage":true}}}`
 	rrStage := post(cleanStaging)
 	if rrStage.Code != http.StatusOK {
 		t.Fatalf("clean staging status = %d, want 200 (body=%s)", rrStage.Code, rrStage.Body.String())
 	}
-	if got := rrStage.Header().Get(models.TolerateAbsentHeaderKeysAckHeader); got != "" {
-		t.Fatalf("staging ack header %s = %q, want empty (Pass-1 fallback deleted)", models.TolerateAbsentHeaderKeysAckHeader, got)
+	if got := rrStage.Header().Get(models.TolerateAbsentHeaderKeysAckHeader); got != models.TolerateAbsentHeaderKeysAckV1 {
+		t.Fatalf("staging ack header %s = %q, want %q", models.TolerateAbsentHeaderKeysAckHeader, got, models.TolerateAbsentHeaderKeysAckV1)
 	}
 
-	// 5. Valid test-opening call succeeds and does NOT advertise the deleted Pass-1 ack header.
+	// 5. Valid test-opening call succeeds and advertises X-Keploy-Tolerate-Absent-Header-Keys: v1.
 	openWithFlag := `{"filterParams":{"openTestId":"test-1","exact":{"test":"test-1","owned":["m1"]},"tolerateAbsentHeaderKeys":true}}`
 	rrOpen := post(openWithFlag)
 	if rrOpen.Code != http.StatusOK {
 		t.Fatalf("open with tolerateAbsentHeaderKeys status = %d, want 200 (body=%s)", rrOpen.Code, rrOpen.Body.String())
 	}
-	if got := rrOpen.Header().Get(models.TolerateAbsentHeaderKeysAckHeader); got != "" {
-		t.Fatalf("open ack header %s = %q, want empty (Pass-1 fallback deleted)", models.TolerateAbsentHeaderKeysAckHeader, got)
+	if got := rrOpen.Header().Get(models.TolerateAbsentHeaderKeysAckHeader); got != models.TolerateAbsentHeaderKeysAckV1 {
+		t.Fatalf("open ack header %s = %q, want %q", models.TolerateAbsentHeaderKeysAckHeader, got, models.TolerateAbsentHeaderKeysAckV1)
 	}
 }

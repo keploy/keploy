@@ -104,26 +104,24 @@ func TestLegacyHostlessHTTP11MigrationAndStrictNotice(t *testing.T) {
 	rawLive := "POST /v1/graphql HTTP/1.1\r\nHost: hasura.local:8080\r\nAccept: application/json\r\nContent-Type: application/json\r\nUser-Agent: axios/1.7.2\r\nContent-Length: 28\r\n\r\n" + body
 	rawOtherHost := "POST /v1/graphql HTTP/1.1\r\nHost: other.local:8080\r\nAccept: application/json\r\nContent-Type: application/json\r\nUser-Agent: axios/1.7.2\r\nContent-Length: 28\r\n\r\n" + body
 
-	t.Run("strict replay before migration stays fail-closed and logs one-line notice", func(t *testing.T) {
-		core, logs := observer.New(zap.WarnLevel)
-		logger := zap.New(core)
+	t.Run("strict replay resolves pre-2025 hostless HTTP/1.1 mock on load without needing a prior learn pass", func(t *testing.T) {
+		logger := zap.NewNop()
 		m := legacyHostlessMock("mock-0", 1, 1, "")
 		mm := proxy.NewMockManager(proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), logger)
 		mm.SetFilteredMocks([]*models.Mock{m})
 
 		code := runMockOutgoingOnce(t, logger, mm, models.OutgoingOptions{}, rawLive)
-		if code != 502 {
-			t.Fatalf("strict replay before migration status = %d; want 502 (fail-closed)", code)
+		if code != 200 {
+			t.Fatalf("strict replay of legacy hostless HTTP/1.1 mock status = %d; want 200", code)
 		}
-		foundNotice := false
-		for _, entry := range logs.All() {
-			if strings.Contains(entry.Message, "pre-2025 HTTP/1.1 recording lacks a recorded Host header/destination") {
-				foundNotice = true
-				break
-			}
-		}
-		if !foundNotice {
-			t.Fatalf("expected clear WARN notice for pre-2025 hostless HTTP/1.1 recording, got logs: %+v", logs.All())
+
+		// Host-bearing mock must remain 100% strict: a mock for api.example.com
+		// must NEVER answer a request to hasura.local:8080.
+		mHost := legacyHostlessMock("mock-host-strict", 1, 1, "api.example.com")
+		mmHost := proxy.NewMockManager(proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), proxy.NewTreeDb(func(a, b interface{}) int { return 0 }), logger)
+		mmHost.SetFilteredMocks([]*models.Mock{mHost})
+		if got := runMockOutgoingOnce(t, logger, mmHost, models.OutgoingOptions{}, rawLive); got != 502 {
+			t.Fatalf("strict replay across mismatched recorded hosts = %d; want 502", got)
 		}
 	})
 
@@ -235,7 +233,7 @@ func TestLegacyHostlessHTTP11MigrationAndStrictNotice(t *testing.T) {
 		}
 	})
 
-	t.Run("strict learnedMatchOf stays fail-closed for unmigrated hostless mock with learned noise", func(t *testing.T) {
+	t.Run("strict learnedMatchOf resolves hostless HTTP/1.1 mock with learned noise without prior learn pass", func(t *testing.T) {
 		logger := zap.NewNop()
 		m := legacyHostlessMock("mock-noise-0", 1, 1, "")
 		m.Spec.ReqBodyNoise = map[string][]string{"header.user-agent": nil}
@@ -244,9 +242,9 @@ func TestLegacyHostlessHTTP11MigrationAndStrictNotice(t *testing.T) {
 		mm.ServeExactTest("t1", []*models.Mock{m})
 
 		// Strict replay (!Learn) enters learnedMatchOf -> learnedGroup/scopeOfEntries;
-		// destOf MUST stay fail-closed and reject hostless mocks.
-		if got := runMockOutgoingOnce(t, logger, mm, models.OutgoingOptions{}, rawLive); got != 502 {
-			t.Fatalf("strict replay via learnedMatchOf failed open on hostless mock: got %d; want 502", got)
+		// legacy host-less HTTP/1.1 mocks resolve cleanly on load.
+		if got := runMockOutgoingOnce(t, logger, mm, models.OutgoingOptions{}, rawLive); got != 200 {
+			t.Fatalf("strict replay via learnedMatchOf on hostless HTTP/1.1 mock: got %d; want 200", got)
 		}
 	})
 

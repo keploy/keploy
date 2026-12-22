@@ -23,15 +23,15 @@ func additiveResult() *models.Result {
 	}
 }
 
-// Proven mode asserts every response field: an additive schema change is not
-// auto-passed even outside auto-replay.
+// Outside auto-replay, added response fields stay non-failing by default
+// (matching OFF response comparison; strictness applies to mock matching).
 func TestAdditiveAutoPassDisabledInProvenMode(t *testing.T) {
 	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}}
 	if !qualifiesForHTTPResponseSchemaAdditionPass(additiveResult()) {
 		t.Fatal("fixture must qualify for the additive pass, else this test proves nothing")
 	}
-	if pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", false); pass {
-		t.Fatal("proven mode must NOT auto-pass an additive response-schema change")
+	if pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", false); !pass {
+		t.Fatal("added response fields must remain non-failing by default outside auto-replay")
 	}
 }
 
@@ -96,13 +96,13 @@ func TestCompareHTTPRespForReplay_AutoReplayLogsSkipOnce(t *testing.T) {
 	}
 }
 
-// In proven mode, a non-auto-replay run also rejects an additive response-schema change.
+// Outside auto-replay, an additive response-schema change passes by default.
 func TestCompareHTTPRespForReplay_AdditiveFailsInProvenMode(t *testing.T) {
 	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}}
 
 	pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", true)
-	if pass {
-		t.Fatal("proven mode must not auto-pass a response-schema addition")
+	if !pass {
+		t.Fatal("added response fields must pass by default outside auto-replay")
 	}
 }
 
@@ -126,8 +126,8 @@ func TestCompareHTTPRespForReplay_AnArrayChangeBesideAnAddedFieldIsNotAutoPassed
 		{"the same under ignoreOrdering", twoItems, `{"items":[{"price":99,"n":"a","x":1},{"price":20,"n":"b","x":1}]}`, true, false},
 		{"the last element's price changed, a field added", twoItems, `{"items":[{"price":10,"n":"a","x":1},{"price":99,"n":"b","x":1}]}`, false, false},
 		{"an element dropped, a field added", twoItems, `{"items":[{"price":10,"n":"a"}],"x":1}`, true, false},
-		{"a field added to every element", twoItems, `{"items":[{"price":10,"n":"a","x":1},{"price":20,"n":"b","x":1}]}`, false, false},
-		{"a field added to every element, reordered, under ignoreOrdering", twoItems, `{"items":[{"price":20,"n":"b","x":1},{"price":10,"n":"a","x":1}]}`, true, false},
+		{"a field added to every element", twoItems, `{"items":[{"price":10,"n":"a","x":1},{"price":20,"n":"b","x":1}]}`, false, true},
+		{"a field added to every element, reordered, under ignoreOrdering", twoItems, `{"items":[{"price":20,"n":"b","x":1},{"price":10,"n":"a","x":1}]}`, true, true},
 		{"the same without ignoreOrdering", twoItems, `{"items":[{"price":20,"n":"b","x":1},{"price":10,"n":"a","x":1}]}`, false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {

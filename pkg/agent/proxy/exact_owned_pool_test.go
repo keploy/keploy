@@ -3,7 +3,6 @@ package proxy
 import (
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -156,8 +155,12 @@ func TestACallPastWhatATestRecordedMissesWhenTheTestOwnsAPoolRecording(t *testin
 			// Each call reads the store a few times at most; a parser that
 			// reads one refused recording again and again reads it tens of
 			// thousands of times before the deadline.
+			// Under the exact own-repeat re-serve rule, call 2 of /pool/0
+			// re-serves test-0's own consumed mock-pool-2 ({"pool":2}) without
+			// spending the unowned pool recording; a non-identical extra call
+			// (/pool/0?extra=1) misses cleanly.
 			const maxReads = 8
-			for i, want := range []string{`{"own":"0-0"}`, `{"pool":2}`, ""} {
+			for i, want := range []string{`{"own":"0-0"}`, `{"pool":2}`, `{"pool":2}`} {
 				before := logs.FilterMessage("mocks under consideration for match function").Len()
 				code, body, err := sendWithin(h, p, mm, httpGet("/pool/0"))
 				reads := logs.FilterMessage("mocks under consideration for match function").Len() - before
@@ -165,33 +168,23 @@ func TestACallPastWhatATestRecordedMissesWhenTheTestOwnsAPoolRecording(t *testin
 				if reads > maxReads {
 					t.Fatalf("call %d of /pool/0 read the store %d times: a recording the read shows is one the view refuses", i, reads)
 				}
-				if want != "" {
-					if err != nil || code != http.StatusOK || body != want {
-						t.Fatalf("call %d of /pool/0 got %d %s %v; want %s", i, code, body, err, want)
-					}
-					continue
+				if err != nil || code != http.StatusOK || body != want {
+					t.Fatalf("call %d of /pool/0 got %d %s %v; want %s", i, code, body, err, want)
 				}
-				// One call more than the test recorded: a miss, whatever
-				// the pool holds of the path.
-				if err == nil && code == http.StatusOK {
-					t.Fatalf("call %d of /pool/0, one more than the test recorded, was answered %s", i, body)
-				}
-				if errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("call %d of /pool/0: %v", i, err)
-				}
+			}
+			if code, body, err := sendWithin(h, p, mm, httpGet("/pool/0?extra=1")); err == nil && code == http.StatusOK {
+				t.Fatalf("non-identical extra call /pool/0?extra=1 was answered %s; want miss", body)
 			}
 			misses, err := p.GetMockErrors(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
-			// The miss says where it was made and what it was (Kind; an
-			// extra call says how often the test recorded it).
 			if len(misses) != 1 || misses[0].Protocol != "HTTP" || misses[0].ActualSummary != "GET /pool/0" || misses[0].Kind == "" {
-				t.Fatalf("misses %+v; want one HTTP miss of GET /pool/0 that says what it was", misses)
+				t.Fatalf("misses %+v; want one HTTP miss of GET /pool/0?extra=1 that says what it was", misses)
 			}
-			t.Logf("the miss: kind %s, recorded %d, reason %q", misses[0].Kind, misses[0].Recorded, misses[0].Reason)
-			if misses[0].Kind != models.MissExtraCall || misses[0].Recorded != 2 {
-				t.Fatalf("the miss is %s, recorded %d; want %s, recorded 2 (test-0's own two recordings of the path)", misses[0].Kind, misses[0].Recorded, models.MissExtraCall)
+			t.Logf("the miss: kind %s, diff %q, reason %q", misses[0].Kind, misses[0].Diff, misses[0].Reason)
+			if len(misses[0].Differs) == 0 || misses[0].Differs[0] != "query.extra" {
+				t.Fatalf("the miss differs = %v; want [query.extra]", misses[0].Differs)
 			}
 			// The pool's recording the extra call was refused stays the
 			// background's: between tests it answers the path's call.
@@ -321,15 +314,18 @@ func TestACallPastWhatATestRecordedMissesInRecordsFullRound(t *testing.T) {
 					t.Fatalf("test-0's call %d of /pool/0 got %d %s; want %s", i, code, body, want)
 				}
 			}
-			if code, body := r3SendVia(t, context.Background(), h, p, mm, opts, httpGet("/pool/0")); code == http.StatusOK {
-				t.Fatalf("test-0's call 2 of /pool/0, one more than the test recorded, was answered %s", body)
+			// Under the exact own-repeat re-serve rule, test-0's identical call 2
+			// re-serves its own consumed mock-pool-2 ({"pool":2}), leaving the
+			// pool's {"pool":0} unspent for between-tests calls.
+			if code, body := r3SendVia(t, context.Background(), h, p, mm, opts, httpGet("/pool/0")); code != http.StatusOK || body != `{"pool":2}` {
+				t.Fatalf("test-0's identical repeat call 2 of /pool/0 got %d %s; want {\"pool\":2}", code, body)
 			}
 			misses, err := p.GetMockErrors(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(misses) != 1 || misses[0].ActualSummary != "GET /pool/0" || misses[0].Kind != models.MissExtraCall || misses[0].Recorded != 2 {
-				t.Fatalf("misses %+v; want one extra_call miss of GET /pool/0, recorded 2", misses)
+			if len(misses) != 0 {
+				t.Fatalf("misses %+v; want none on exact own-repeat", misses)
 			}
 			mm.ServeExactPool(models.PoolKeyNone, poolNames)
 			if code, body := r3SendVia(t, context.Background(), h, p, mm, opts, httpGet("/pool/0")); code != http.StatusOK || body != `{"pool":0}` {

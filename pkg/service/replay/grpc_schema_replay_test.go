@@ -80,10 +80,13 @@ func shapeSource(t *testing.T, withQty bool, label string) *fakeSchemas {
 	return &fakeSchemas{recorded: map[string]*protoschema.Schema{"test-set-0": ordersSchema(t, proto)}, recordedLabel: label}
 }
 
-// In proven mode every gRPC response field is asserted: an answer that gained
-// a field fails regardless of whether the recorded release's proto defines it,
-// in regular replay, auto-replay, and --schema-match alike.
-func TestAGRPCAnswerThatGainedAFieldFailsInProvenMode(t *testing.T) {
+// A gRPC answer that only gained a field passes, said, when the build added
+// that field: the proto uploaded for the release the case was recorded on
+// does not define it. proto3 writes no field at zero, so with no such proto
+// (a plain keploy test, a release none was uploaded for, main's proto in its
+// place) or one that defines the field (its value left zero), it fails, as
+// one that changed a value does. Never in auto-replay, nor under --schema-match.
+func TestAGRPCAnswerThatOnlyGainedAFieldPasses(t *testing.T) {
 	app := newShapeApp(t)
 	tc := app.call(t, "test-1", "/orders.Orders/Get", nil)
 	runWith := func(mode int32, src GrpcSchemaSource, tune func(*config.Config)) (models.TestSetStatus, models.TestResult) {
@@ -97,8 +100,8 @@ func TestAGRPCAnswerThatGainedAFieldFailsInProvenMode(t *testing.T) {
 		return st, h.result(t, "test-1")
 	}
 	added := shapeSource(t, false, "release:orders:v1")
-	if st, r := runWith(shapeAdded, added, nil); st != models.TestSetStatusFailed {
-		t.Fatalf("an answer that gained a field must fail in proven mode: %s, %s", st, why(r))
+	if st, r := runWith(shapeAdded, added, nil); st != models.TestSetStatusPassed {
+		t.Fatalf("an answer that gained a field its recorded release's proto lacks: %s, %s", st, why(r))
 	}
 	for name, src := range map[string]GrpcSchemaSource{
 		"no proto for the recording":         nil,
@@ -116,12 +119,41 @@ func TestAGRPCAnswerThatGainedAFieldFailsInProvenMode(t *testing.T) {
 	if st, _ := runWith(shapeAdded, added, func(c *config.Config) { c.Test.AutoReplay = true }); st != models.TestSetStatusFailed {
 		t.Fatalf("auto-replay passed an added field: %s, want FAILED", st)
 	}
+	// --schema-match does not auto-pass a gRPC answer, and compares it as
+	// recorded (it has no shape comparison for gRPC): a changed value fails.
 	if st, _ := runWith(shapeAdded, added, func(c *config.Config) { c.Test.SchemaMatch = true }); st != models.TestSetStatusFailed {
 		t.Fatalf("--schema-match passed an added gRPC field: %s, want FAILED", st)
 	}
 }
 
 // A field path is defined by a proto when every number on it is, through
+// nested messages and map entries.
+func TestDefinesFieldPath(t *testing.T) {
+	s := ordersSchema(t, `syntax = "proto3";
+package p;
+service S { rpc M(A) returns (A); }
+message B { int32 z = 1; }
+message A { int32 x = 1; B b = 2; map<string, B> m = 3; repeated B l = 4; bytes blob = 5; }
+`)
+	_, md, err := s.MessageTypes("/p.S/M")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]bool{
+		"1#0": true, "2#0.1#0": true, "3#0.1#0": true, "3#0.2#0.1#0": true, "4#1.1#0": true,
+		"9#0": false, "2#0.9#0": false, "x": false,
+		// Past int32: no field, never wrapped onto field 1 (2^32+1).
+		"4294967297#0": false,
+		// Under a defined field that is no message (x, an int; bytes a
+		// reading took for a message): its value, so defined.
+		"1#0.1#0": true, "5#0.2#0": true,
+	} {
+		if got := definesFieldPath(md, path); got != want {
+			t.Errorf("definesFieldPath(%q) = %v, want %v", path, got, want)
+		}
+	}
+}
+
 // orderApp is a stand-in gRPC app's address, and the recording of a call to
 // it (call): what shapeApp answers from.
 type orderApp struct {
@@ -149,7 +181,27 @@ func (a *orderApp) call(t *testing.T, name, method string, md map[string]string)
 	return tc
 }
 
-// A gRPC answer equal to its recording is said once as a pass.
+// An answer the additive auto-pass passes is said once, as a pass: the
+// console never shows it failing first.
+func TestAnAutoPassedGRPCAnswerIsSaidOnceAsAPass(t *testing.T) {
+	app := newShapeApp(t)
+	tc := app.call(t, "test-1", "/orders.Orders/Get", nil)
+	app.mode.Store(shapeAdded)
+	h := newTmplHarness(t, &tmplConf{}, []*models.TestCase{tc}, nil)
+	h.r.SetGrpcSchemaSource(shapeSource(t, false, "release:orders:v1"))
+	var out bytes.Buffer
+	h.r.SetConsole(&out)
+	if st := h.run(t); st != models.TestSetStatusPassed {
+		t.Fatalf("status %s", st)
+	}
+	got := out.String()
+	if strings.Contains(got, "Testrun failed") || strings.Count(got, "Testrun passed for testcase") != 1 {
+		t.Fatalf("console (%d bytes):\n%q\nwant one pass line and no failure", len(got), got)
+	}
+}
+
+// A gRPC answer equal to its recording is said once as a pass, as before
+// the quiet compare that precedes the auto-pass.
 func TestAGRPCAnswerThatPassesIsSaidOnce(t *testing.T) {
 	app := newShapeApp(t)
 	tc := app.call(t, "test-1", "/orders.Orders/Get", nil)
@@ -161,5 +213,26 @@ func TestAGRPCAnswerThatPassesIsSaidOnce(t *testing.T) {
 	}
 	if got := out.String(); strings.Count(got, "Testrun passed for testcase") != 1 {
 		t.Fatalf("console (%d bytes):\n%q\nwant one pass line", len(got), got)
+	}
+}
+
+// The additive auto-pass is kept from a test only when it failed on its own
+// (a template's place, its own failure), as HTTP's is; a test merely
+// printing no pass line (its mock set diverged) is still auto-passed, and
+// its outcome is decided after, as for HTTP.
+func TestTheAutoPassIsKeptOnlyFromATestThatFailedOnItsOwn(t *testing.T) {
+	app := newShapeApp(t)
+	tc := app.call(t, "test-1", "/orders.Orders/Get", nil)
+	h := newTmplHarness(t, &tmplConf{}, []*models.TestCase{tc}, nil)
+	h.r.SetGrpcSchemaSource(shapeSource(t, false, "release:orders:v1"))
+	answer := tc.GrpcResp
+	msgs := answer.AllMessages()
+	msgs[0].DecodedData += "2: 7\n"
+	answer.SetMessages(msgs)
+	if pass, _ := h.r.compareGRPCWithSchemas(tc, &answer, "test-set-0", false, true, false); !pass {
+		t.Fatal("a test printing no pass line (diverged mocks) was not auto-passed")
+	}
+	if pass, _ := h.r.compareGRPCWithSchemas(tc, &answer, "test-set-0", false, true, true); pass {
+		t.Fatal("a test that failed on its own was auto-passed")
 	}
 }

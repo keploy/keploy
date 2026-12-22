@@ -4708,7 +4708,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				// comparison's pass line.
 				templateFailures = reportFailures(r.grpcTemplateFailures(tmplRun, &tmplCheck, &sent, grpcResp, testSetID))
 				// The protos never decide the verdict (grpc_proto_view.go).
-				testPass, testResult = r.compareGRPCWithSchemas(grpcExpected, &respCopy, testSetID, emitFailureLogs, len(templateFailures) > 0 || noPassLine)
+				testPass, testResult = r.compareGRPCWithSchemas(grpcExpected, &respCopy, testSetID, emitFailureLogs, len(templateFailures) > 0 || noPassLine, len(templateFailures) > 0 || failedOnItsOwn)
 				if len(templateFailures) > 0 {
 					testPass = false
 					markTemplateFailures(testResult)
@@ -8001,6 +8001,7 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 		params.AbsentHopMintedHeaders = open.absentHopMinted
 		params.AbsentMintedAgentKeys = open.absentMintedKeys
 		params.ExcusedAbsentHeaderNames = open.excusedAbsentNames
+		params.TolerateAbsentHeaderKeys = open.tolerateAbsentHeaderKeys
 	}
 	// the set's staging call (no mapping, from
 	// BaseTime) stages the set once, and the agent then serves its pool
@@ -8331,11 +8332,10 @@ func (r *Replayer) CompareHTTPResp(tc *models.TestCase, actualResponse *models.H
 	return r.compareHTTPResp(tc, actualResponse, testSetID, emitFailureLogs)
 }
 
-func (r *Replayer) warnIgnoredSchemaMatch() {
-	if !r.config.Test.SchemaMatch {
-		return
-	}
-	r.noteIgnored("schemaMatch (--schema-match)", "every response body is compared, value by value")
+// schemaMatch reports whether a response is compared by its body's schema
+// alone (test.schemaMatch, --schema-match).
+func (r *Replayer) schemaMatch() bool {
+	return r.config.Test.SchemaMatch
 }
 
 // SetEnvRewrites sets the admission-rewritten environment variable pairs for
@@ -8377,7 +8377,11 @@ func (r *Replayer) compareHTTPResp(tc *models.TestCase, actualResponse *models.H
 	noiseConfig := r.httpNoiseConfig(testSetID, tc)
 	originalBodySize := originalHTTPRespBodySize(tc, actualResponse)
 
-	r.warnIgnoredSchemaMatch()
+	if r.schemaMatch() {
+		pass, result := httpMatcher.MatchSchema(tc, actualResponse, r.logger, opts...)
+		normalizeHTTPRespForReport(tc, actualResponse, originalBodySize)
+		return pass, result
+	}
 
 	pass, result := httpMatcher.Match(tc, actualResponse, noiseConfig, r.config.Test.IgnoreOrdering, r.config.Test.CompareAll, r.logger, emitFailureLogs, opts...)
 	normalizeHTTPRespForReport(tc, actualResponse, originalBodySize)
@@ -8399,12 +8403,36 @@ func (r *Replayer) compareHTTPRespForReplay(tc *models.TestCase, actualResponse 
 	noiseConfig := r.httpNoiseConfig(testSetID, tc)
 	originalBodySize := originalHTTPRespBodySize(tc, actualResponse)
 
-	r.warnIgnoredSchemaMatch()
+	if r.schemaMatch() {
+		pass, result := httpMatcher.MatchSchema(tc, actualResponse, r.logger, opts...)
+		normalizeHTTPRespForReport(tc, actualResponse, originalBodySize)
+		return pass, result
+	}
+
+	if emitFailureLogs {
+		pass, result := httpMatcher.Match(tc, cloneHTTPResp(actualResponse), noiseConfig, r.config.Test.IgnoreOrdering, r.config.Test.CompareAll, r.logger, false, opts...)
+		if pass {
+			// The quiet pre-match prints nothing, its pass line included:
+			// print it here, as Match does when it emits its logs.
+			httpMatcher.PrintPassLine(tc, r.logger, opts...)
+			normalizeHTTPRespForReport(tc, actualResponse, originalBodySize)
+			return pass, result
+		}
+		// Skipped outright when the auto-pass is off (auto-replay) rather than
+		// left to the helper: this quiet pre-match exists only so the auto-pass
+		// gets its shot before failure logs are emitted, and calling the helper
+		// here as well as below would log the skip twice for the same test case.
+		if !r.additiveAutoPassOff() && r.autoPassHTTPResponseSchemaAddition(tc, actualResponse, testSetID, noiseConfig, result) {
+			httpMatcher.PrintPassLine(tc, r.logger, opts...)
+			normalizeHTTPRespForReport(tc, actualResponse, originalBodySize)
+			return true, result
+		}
+	}
 
 	pass, result := httpMatcher.Match(tc, actualResponse, noiseConfig, r.config.Test.IgnoreOrdering, r.config.Test.CompareAll, r.logger, emitFailureLogs, opts...)
 	normalizeHTTPRespForReport(tc, actualResponse, originalBodySize)
-	if !pass {
-		r.logSkippedAdditiveSchemaPass(tc, testSetID, result)
+	if !pass && r.autoPassHTTPResponseSchemaAddition(tc, actualResponse, testSetID, noiseConfig, result) {
+		return true, result
 	}
 
 	return pass, result
@@ -8511,6 +8539,22 @@ func deepCopyNoiseConfig(src map[string]map[string][]string) map[string]map[stri
 	return dst
 }
 
+func cloneHTTPResp(resp *models.HTTPResp) *models.HTTPResp {
+	if resp == nil {
+		return nil
+	}
+
+	clone := *resp
+	if resp.Header != nil {
+		clone.Header = make(map[string]string, len(resp.Header))
+		for key, value := range resp.Header {
+			clone.Header[key] = value
+		}
+	}
+
+	return &clone
+}
+
 func originalHTTPRespBodySize(tc *models.TestCase, actualResponse *models.HTTPResp) int64 {
 	if tc == nil || actualResponse == nil || !tc.HTTPResp.BodySkipped {
 		return 0
@@ -8530,19 +8574,56 @@ func normalizeHTTPRespForReport(tc *models.TestCase, actualResponse *models.HTTP
 	actualResponse.BodyRaw = nil
 }
 
-func (r *Replayer) logSkippedAdditiveSchemaPass(tc *models.TestCase, testSetID string, result *models.Result) {
-	if !qualifiesForHTTPResponseSchemaAdditionPass(result) {
-		return
-	}
+func (r *Replayer) autoPassHTTPResponseSchemaAddition(tc *models.TestCase, actualResponse *models.HTTPResp, testSetID string, noiseConfig map[string]map[string][]string, result *models.Result) bool {
+	// Auto-replay never auto-passes an additive change. The pass is for a NEWER
+	// build that legitimately grew a response field; auto-replay runs the binary
+	// it just recorded, so it cannot have grown one. An addition here is
+	// nondeterminism or a mock served from the wrong window, and waving it
+	// through hides exactly the class of defect auto-replay exists to catch. Let
+	// it fall through to the normal verdict so the caller grades it instead.
 	if r.config.Test.AutoReplay {
-		r.logger.Info("skipping additive response-schema auto-pass during auto-replay",
-			zap.String("testcase", tc.Name),
-			zap.String("testset", testSetID))
-		return
+		if qualifiesForHTTPResponseSchemaAdditionPass(result) {
+			r.logger.Info("skipping additive response-schema auto-pass during auto-replay",
+				zap.String("testcase", tc.Name),
+				zap.String("testset", testSetID))
+		}
+		return false
 	}
-	r.logger.Info("not auto-passing an additive response-schema change: every response field is asserted",
+	if !qualifiesForHTTPResponseSchemaAdditionPass(result) {
+		return false
+	}
+
+	assessment, assessmentErr := matcherUtils.ComputeFailureAssessmentJSON(
+		tc.HTTPResp.Body,
+		actualResponse.Body,
+		bodyNoiseForTestCase(tc.Noise, noiseConfig),
+		r.config.Test.IgnoreOrdering,
+	)
+
+	fields := []zap.Field{
+		zap.String("protocol", "http"),
 		zap.String("testcase", tc.Name),
-		zap.String("testset", testSetID))
+		zap.String("testset", testSetID),
+	}
+	if assessment != nil {
+		if len(assessment.AddedFields) > 0 {
+			fields = append(fields, zap.Strings("added_fields", models.FieldShapes(assessment.AddedFields)))
+		}
+		if len(assessment.Reasons) > 0 {
+			fields = append(fields, zap.Strings("assessment_reasons", assessment.Reasons))
+		}
+	}
+	if assessmentErr != nil {
+		fields = append(fields, zap.NamedError("assessment_error", assessmentErr))
+	}
+
+	r.logger.Info(
+		"Additive response schema change detected. Passing testcase by default because only new response fields were added. Verify downstream consumers are not affected by the schema expansion.",
+		fields...,
+	)
+
+	normalizePassingHTTPResult(result)
+	return true
 }
 
 func qualifiesForHTTPResponseSchemaAdditionPass(result *models.Result) bool {
@@ -8635,6 +8716,45 @@ func hasOnlyContentLengthDiff(headers []models.HeaderResult) bool {
 	return foundDiff
 }
 
+func normalizePassingHTTPResult(result *models.Result) {
+	if result == nil {
+		return
+	}
+
+	result.FailureInfo = models.FailureInfo{}
+	result.StatusCode.Normal = true
+	// Only a size that was compared (a body over 1 MB skipped) is marked:
+	// a result that never compared one (a gRPC result, an HTTP body read
+	// whole) keeps none, and leaves it out of the report (IntResult.IsZero).
+	if !result.BodySizeResult.IsZero() {
+		result.BodySizeResult.Normal = true
+	}
+
+	for i := range result.HeadersResult {
+		result.HeadersResult[i].Normal = true
+	}
+	for i := range result.BodyResult {
+		result.BodyResult[i].Normal = true
+	}
+	for i := range result.TrailerResult {
+		result.TrailerResult[i].Normal = true
+	}
+}
+
+func bodyNoiseForTestCase(testCaseNoise map[string][]string, noiseConfig map[string]map[string][]string) map[string][]string {
+	bodyNoise := matcherUtils.CloneNoiseMap(noiseConfig["body"])
+
+	// nil logger on purpose: Match already ran SplitNoise for this same test
+	// case and emitted any warning, so passing one here would only duplicate it.
+	tcBodyNoise, _, _ := matcherUtils.SplitNoise(testCaseNoise, nil)
+	for field, regexArr := range tcBodyNoise {
+		// SplitNoise already returns freshly-allocated slices.
+		bodyNoise[field] = regexArr
+	}
+
+	return bodyNoise
+}
+
 func (r *Replayer) CompareGRPCResp(tc *models.TestCase, actualResp *models.GrpcResp, testSetID string, emitFailureLogs bool) (bool, *models.Result) {
 	return r.compareGRPCResp(tc, actualResp, testSetID, emitFailureLogs, false)
 }
@@ -8657,6 +8777,39 @@ func (r *Replayer) compareGRPCResp(tc *models.TestCase, actualResp *models.GrpcR
 	}
 	opts = append(opts, extra...)
 	return grpcMatcher.Match(tc, actualResp, noiseConfig, r.config.Test.IgnoreOrdering, r.logger, emitFailureLogs, opts...)
+}
+
+// autoPassGRPCResponseSchemaAddition passes a gRPC test case that failed only
+// because the answer added fields to its messages, as an HTTP one is passed
+// (autoPassHTTPResponseSchemaAddition): every recorded field, status, header
+// and trailer as recorded, at least one field more (grpcMatcher.
+// AddedFieldsOnly). Never in auto-replay (the binary it just recorded cannot
+// have grown a field), and never under --schema-match, which already passes it.
+func (r *Replayer) autoPassGRPCResponseSchemaAddition(tc *models.TestCase, actual *models.GrpcResp, testSetID string, result *models.Result, opts ...grpcMatcher.MatchOption) bool {
+	if r.additiveAutoPassOff() || r.schemaMatch() || grpcMatcher.AssertionsReplaceComparison(tc) {
+		return false
+	}
+	noiseConfig := r.config.Test.GlobalNoise.Global
+	if tsNoise, ok := r.config.Test.GlobalNoise.Testsets[testSetID]; ok {
+		noiseConfig = LeftJoinNoise(r.config.Test.GlobalNoise.Global, tsNoise)
+	}
+	added, ok := grpcMatcher.AddedFieldsOnly(tc, actual, noiseConfig, result, r.config.Test.IgnoreOrdering, opts...)
+	if !ok || !r.fieldsNewSinceRecording(tc, testSetID, added) {
+		return false
+	}
+	names := make([]string, len(added))
+	for i, f := range added {
+		names[i] = f.String()
+	}
+	r.logger.Info(
+		"Additive response schema change detected. Passing testcase by default because only new response fields were added. Verify downstream consumers are not affected by the schema expansion.",
+		zap.String("protocol", "grpc"),
+		zap.String("testcase", tc.Name),
+		zap.String("testset", testSetID),
+		zap.Strings("added_fields", names),
+	)
+	normalizePassingHTTPResult(result)
+	return true
 }
 
 func (r *Replayer) printSummary(_ context.Context, _ bool) {
@@ -9006,7 +9159,7 @@ func (r *Replayer) CreateFailedTestResult(testCase *models.TestCase, testSetID s
 		// The protos never decide the verdict (grpc_proto_view.go).
 		// The test has failed (no answer): no pass line and no auto-pass, as
 		// HTTP's compare beside it.
-		_, result = r.compareGRPCWithSchemas(testCase, &respCopy, testSetID, true, true)
+		_, result = r.compareGRPCWithSchemas(testCase, &respCopy, testSetID, true, true, true)
 
 		testCaseResult.GrpcReq = testCase.GrpcReq
 		testCaseResult.GrpcRes = *actualResponse

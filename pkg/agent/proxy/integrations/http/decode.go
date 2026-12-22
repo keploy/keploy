@@ -666,6 +666,19 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						zap.String("test", again.Test), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)), zap.String("read", again.Mock.TestModeInfo.ReadMark().Name), zap.Int("recorded", again.Recorded), zap.String("mock", again.Mock.Name))
 					stub, ok, diag, lmiss, repeat = again.Mock, true, nil, nil, true
 				}
+				// Consistent exact own-repeat re-serve rule: a call that
+				// EXACTLY matches a mock already consumed by the SAME open
+				// test is re-served (never fuzzy, never another test's mock,
+				// never a near-match, never after the test closed or restaged).
+				if !ok && extra > 0 && len(extraMatched) > 0 {
+					if candidates := filterExactOwnRepeatCandidates(extraMatched); len(candidates) > 0 {
+						if own, yes := integrations.AnswerOwnRepeat(db, candidates); yes {
+							if rendered := h.renderOwnRepeat(reqCtx, input, db, own, headerNoise, bodyNoise, urlNoise); rendered != nil {
+								stub, ok, diag, lmiss, repeat = rendered, true, nil, nil, true
+							}
+						}
+					}
+				}
 				// Deduplicated session read-through exact fallback: runs
 				// strictly AFTER primary matching, OwnRepeat, extra-call
 				// diagnosis, and AnswerRepeatRead miss, and never masks an
@@ -700,6 +713,33 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					}
 					if oOK && oStub != nil {
 						stub, ok, diag, lmiss = oStub, true, nil, nil
+					}
+				}
+				// Opt-in Pass-1 guarded absent-header-key fallback (OFF by
+				// default): runs strictly AFTER every strict pass,
+				// AnswerRepeatRead, exact own-repeat re-serve, session
+				// tryReadThrough, and open-at-stop have all missed with zero
+				// strict candidates, and never on expectContinueRefusedOnly.
+				if !ok && (lmiss == nil || !lmiss.moved) && canRunAbsentHeaderFallback(diag, db) {
+					var toleratedKeys []string
+					fbCtx := context.WithValue(reqCtx, absentHeaderFallbackOnlyKey{}, true)
+					fbCtx = context.WithValue(fbCtx, absentHeaderToleratedOutKey{}, &toleratedKeys)
+					fbOK, fbStub, _, fbErr := h.matchOf(fbCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableStatefulMocks)
+					if errors.Is(fbErr, errClientGone) {
+						h.Logger.Debug("the client left while matching absent-header fallback http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+						errCh <- io.EOF
+						return
+					}
+					if fbErr != nil {
+						utils.LogError(h.Logger, fbErr, "error while matching absent-header fallback http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+						errCh <- fbErr
+						return
+					}
+					if fbOK && fbStub != nil {
+						stub, ok, diag, lmiss = fbStub, true, nil, nil
+						if len(toleratedKeys) > 0 {
+							reportHeaderAbsentTolerated(reqCtx, input, stub, toleratedKeys, call)
+						}
 					}
 				}
 			}

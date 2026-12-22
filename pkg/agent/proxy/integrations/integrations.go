@@ -552,6 +552,28 @@ func AnswerRepeatRead(db MockMemDb, matched []*models.Mock) (RepeatReadAnswer, b
 	return r.AnswerRepeatRead(matched)
 }
 
+// OwnRepeatAnswerer is an optional MockMemDb extension of a store that serves
+// each test its own mocks exactly. Under the exact own-repeat re-serve rule, a
+// call that EXACTLY matches a mock already consumed by the SAME open test is
+// re-served (never fuzzy, never another test's mock, never a near-match, never
+// after the test closed or the staging moved). matched are the open test's
+// already-consumed recordings that the call matched strictly; AnswerOwnRepeat
+// returns the last such recording owned and consumed by the currently open
+// test, or (nil, false) otherwise.
+type OwnRepeatAnswerer interface {
+	AnswerOwnRepeat(matched []*models.Mock) (*models.Mock, bool)
+}
+
+// AnswerOwnRepeat re-serves an already-consumed recording of the same open
+// test when db implements OwnRepeatAnswerer and matched contains one.
+func AnswerOwnRepeat(db MockMemDb, matched []*models.Mock) (*models.Mock, bool) {
+	r, ok := db.(OwnRepeatAnswerer)
+	if !ok || len(matched) == 0 {
+		return nil, false
+	}
+	return r.AnswerOwnRepeat(matched)
+}
+
 // CallViewTeller is an optional capability of a store HoldToRound returned
 // under exact serving. CallViewMoved reports whether the view the store reads
 // its call in may not be the one it read it in before: true when the call

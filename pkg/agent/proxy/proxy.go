@@ -7221,6 +7221,23 @@ func (p *Proxy) SetOpenTestAbsentHeaderNames(testID string, propagated, hopMinte
 	}
 }
 
+// SetOpenTestAbsentHeaderRules atomically installs or clears the open test ID,
+// Rule 1 absent agent-header sets, per-test ExcusedAbsentHeaderNames, and
+// TolerateAbsentHeaderKeys on the proxy's mock manager.
+func (p *Proxy) SetOpenTestAbsentHeaderRules(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool) {
+	if m := p.getMockManager(); m != nil {
+		m.SetOpenTestAbsentHeaderRules(testID, propagated, hopMinted, mintedKeys, excusedNames, tolerateAbsentKeys)
+	}
+}
+
+// SetExplicitWorkerStartupMocks records the mock names explicitly listed in
+// Mapping.Worker and Mapping.Startup on the proxy's mock manager.
+func (p *Proxy) SetExplicitWorkerStartupMocks(names []string) {
+	if m := p.getMockManager(); m != nil {
+		m.SetExplicitWorkerStartupMocks(names)
+	}
+}
+
 // DrainExcusedAbsentHeaderNames returns and clears the absent-header-name
 // excusals recorded for testID on the proxy's mock manager.
 func (p *Proxy) DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader {

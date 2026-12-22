@@ -730,9 +730,21 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 	a.seedConsumedRewinds(params)
 	switch {
 	case ex.Stage:
-		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil)
+		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
 		staging := params
 		staging.Exact = nil
+		if ew, ok := a.Proxy.(coreAgent.ExplicitWorkerStartupSetter); ok {
+			workerNames := entryNames(ex.Worker)
+			var explicit []string
+			if n := len(params.BackgroundMocks) + len(params.StartupMocks) + len(params.WorkerRuleMocks) + len(workerNames); n > 0 {
+				explicit = make([]string, 0, n)
+				explicit = append(explicit, params.BackgroundMocks...)
+				explicit = append(explicit, params.StartupMocks...)
+				explicit = append(explicit, params.WorkerRuleMocks...)
+				explicit = append(explicit, workerNames...)
+			}
+			ew.SetExplicitWorkerStartupMocks(explicit)
+		}
 		// Exact serving goes on, with no pool, before the stage lands: no
 		// staged mock is ever served outside it, and none still staged from
 		// the previous set answers under one of this set's pool names
@@ -839,7 +851,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if err := a.serveWorkerExactly(es); err != nil {
 			return err
 		}
-		a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames)
+		a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, params.TolerateAbsentHeaderKeys)
 		if len(ex.Concurrent) > 0 {
 			return a.serveTestConcurrently(es, ex, owned, open)
 		}
@@ -860,7 +872,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		// Exact serving's pool call begins no test: replace the active absent
 		// agent-header sets with nil before pool/ahead mocks go live so
 		// the previous test's values never leak into between-test calls.
-		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil)
+		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
 		if err := a.servePoolAhead(es, pool, ex.Ahead); err != nil {
 			return err
 		}

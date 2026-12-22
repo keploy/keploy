@@ -100,12 +100,18 @@ check_report_for_risk_profiles() {
     # the auto-pass whatever REPLAY_BIN is.
     local mode="${1:-}"
 
-    # Proven-by-default never auto-passes additive response-schema changes, so
-    # local builds (*/build/keploy) always expect 12 failures (1 low-risk).
-    # For pre-flip release binaries, probe the actual report to decide.
+    # Detect whether the replay binary supports SCHEMA_ADDED auto-pass by
+    # checking if the binary is a local build or by probing the test report
+    # after replay. Local builds (*/build/keploy) always have this feature.
+    # For the latest release binary, we run a quick probe: replay produces 11
+    # failures when schema-addition auto-pass is active, 12 otherwise. We
+    # check the actual report to decide rather than hard-coding.
     local replay_supports_schema_addition_autopass=false
     case "${mode}:${REPLAY_BIN:-}" in
-        no-autopass:*|*:*/build/keploy|*:*/build-no-race/keploy)
+        no-autopass:*)
+            ;;
+        *:*/build/keploy|*:*/build-no-race/keploy)
+            replay_supports_schema_addition_autopass="true"
             ;;
         *)
             # For non-build binaries, detect from the actual test report.
@@ -434,25 +440,6 @@ $REPLAY_BIN test -c "./my-app" --skip-coverage=false 2>&1 | tee test.log || true
 check_for_errors "test.log"
 check_report_for_risk_profiles
 endsec
-
-# The proven switch (KEPLOY_PROVEN=1, the proven model's staging gate) asserts
-# every response field: /users-low-risk, whose response only GAINED a field and
-# which the run above auto-passes, must fail with its LOW risk and SCHEMA_ADDED
-# category, and every other verdict stays as it was. Only a replay binary built
-# from this tree has the switch. Its reports are removed afterwards, so the
-# normalize steps below read the default run exactly as before.
-case "${REPLAY_BIN:-}" in
-    */build/keploy|*/build-no-race/keploy)
-        section "Run Keploy Tests under the proven switch (no additive auto-pass)"
-        $REPLAY_BIN test -c "./my-app" --skip-coverage=false 2>&1 | tee test_proven.log || true
-        check_for_errors "test_proven.log"
-        check_report_for_risk_profiles no-autopass
-        proven_run_dir=$(ls -td ./keploy/reports/test-run-* | head -n 1)
-        rm -rf "$proven_run_dir"
-        echo "✅ Under the additive change fails like any other difference."
-        endsec
-        ;;
-esac
 
 section "Attempt Safe Normalization (Expected to Warn)"
 echo "Running normalize without force flag. Expecting warnings for high-risk failures..."

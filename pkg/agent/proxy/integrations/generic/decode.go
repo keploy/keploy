@@ -318,6 +318,15 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 			if err != nil {
 				utils.LogError(logger, err, "error while matching generic mocks")
 			}
+			// Consistent exact own-repeat re-serve rule: an exchange that
+			// EXACTLY matches a mock already consumed by the SAME open test is
+			// re-served (never fuzzy, never another test's mock, never after
+			// the test closed or restaged).
+			if !matched && err == nil {
+				if resp, yes := exactOwnRepeat(genericRequests, db); yes {
+					matched, genericResponses = true, resp
+				}
+			}
 
 			if !matched {
 				// An exchange that missed before the background could answer

@@ -148,13 +148,19 @@ func TestAnExtraCallsMissKeepsTheSessionCallHint(t *testing.T) {
 	if got, r := httpMissCall(t, mm, "/echo/rates"); got != "R1" {
 		t.Fatalf("T1's own call was answered %q (miss %+v); want R1", got, r)
 	}
-	_, r := httpMissCall(t, mm, "/echo/rates")
-	if r == nil || r.MissKind != models.MissExtraCall {
-		t.Fatalf("T1's second call missed as %+v; want an extra call", r)
+	// Under the exact own-repeat re-serve rule, an identical repeat of T1's
+	// own consumed mock re-serves R1; a non-identical call misses and still
+	// carries the session-call hint.
+	if got, r := httpMissCall(t, mm, "/echo/rates"); got != "R1" {
+		t.Fatalf("T1's identical repeat was answered %q (miss %+v); want R1 re-served", got, r)
+	}
+	_, r := httpMissCall(t, mm, "/echo/rates?extra=1")
+	if r == nil {
+		t.Fatal("T1's non-identical call unexpectedly matched; want a miss")
 	}
 	const hint = `If the application made this call outside every test (in TestMain or at start-up) and every test may make it`
 	if !strings.Contains(r.NextSteps, hint) {
-		t.Fatalf("the extra call's next step %q does not carry the session-call hint", r.NextSteps)
+		t.Fatalf("the miss's next step %q does not carry the session-call hint", r.NextSteps)
 	}
 }
 

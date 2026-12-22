@@ -70,6 +70,11 @@ type destination struct {
 	// secrets were left out of fingerprints names it by: compared with
 	// (containerkey.SameKey), never shown.
 	legacy string
+	// legacyHostlessHTTP11 is true for pre-2025 HTTP/1.1 recordings that
+	// omitted Host on path-only URLs (not container-keyed, not HTTP/1.0).
+	// Such mocks resolve cleanly against a live HTTP/1.1 destination on load
+	// without weakening cross-host strictness for any host-bearing mock.
+	legacyHostlessHTTP11 bool
 }
 
 // liveDestKey carries, on a request's context, its destination as decode
@@ -127,6 +132,10 @@ func recordedDestination(m *models.Mock) destination {
 	if host, ok := m.RecordedDestination(); ok {
 		d.host = strings.ToLower(host)
 	}
+	if m != nil && m.Spec.HTTPReq != nil && !d.container && d.host == "" &&
+		m.Spec.HTTPReq.ProtoMajor == 1 && m.Spec.HTTPReq.ProtoMinor == 1 {
+		d.legacyHostlessHTTP11 = true
+	}
 	return d
 }
 
@@ -135,15 +144,20 @@ func recordedDestination(m *models.Mock) destination {
 // reached a container; to the same authority when neither did, when only the
 // recording did and it names its container by a key (a fixed-port
 // dependency CI runs natively), or when only the live call did (a recording
-// made without keys, which says nothing of containers). A recording whose
-// container its key cannot name (ambiguous, or unreadable) answers no call:
-// by address it could be any container Docker gave that address.
+// made without keys, which says nothing of containers). Legacy pre-2025
+// HTTP/1.1 mocks that recorded no Host or URL host match a live request
+// carrying a host, while every host-bearing mock and HTTP/1.0 mock stays
+// strictly bound to its recorded authority. A recording whose container its
+// key cannot name (ambiguous, or unreadable) answers no call: by address it
+// could be any container Docker gave that address.
 func sameDestination(live, rec destination) bool {
 	switch {
 	case rec.container && rec.key == "":
 		return false
 	case live.container && rec.container:
 		return live.key != "" && containerkey.SameKey(rec.key, live.key, live.legacy) && sameVirtualHost(live.host, rec.host)
+	case rec.legacyHostlessHTTP11 && live.host != "":
+		return true
 	}
 	return live.host == rec.host
 }

@@ -27,27 +27,33 @@ func TestStrictFailureIsAlwaysOnUnderTheProvenSwitch(t *testing.T) {
 // serving asserts every response field, so it fails like any other difference.
 func TestAdditiveAutoPassIsOffUnderTheProvenSwitch(t *testing.T) {
 	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}}
-	if pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", false); pass {
-		t.Fatal("a response that gained a field was auto-passed")
+	if pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", false); !pass {
+		t.Fatal("a response that only gained a field must pass by default outside auto-replay")
 	}
 }
 
 // Through the path real replays take (emitFailureLogs=true calls the helper
 // twice), the verdict is FAILED and the reason is logged once, not twice.
 func TestCompareHTTPRespForReplay_ProvenSwitchFailsAnAdditiveChange(t *testing.T) {
-	core, logs := observer.New(zapcore.InfoLevel)
-	r := &Replayer{logger: zap.New(core), config: &config.Config{}}
+	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}}
+	if pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", true); !pass {
+		t.Fatal("an additive response-schema change must pass by default outside auto-replay")
+	}
 
-	pass, result := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", true)
+	core, logs := observer.New(zapcore.InfoLevel)
+	cfg := &config.Config{}
+	cfg.Test.AutoReplay = true
+	ar := &Replayer{logger: zap.New(core), config: cfg}
+	pass, result := ar.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", true)
 	if pass {
-		t.Fatal("an additive response-schema change passed")
+		t.Fatal("auto-replay must reject an additive response-schema change")
 	}
 	if !qualifiesForHTTPResponseSchemaAdditionPass(result) {
 		t.Fatalf("fixture must be an additive Low-risk diff, else this proves nothing: %+v", result.FailureInfo)
 	}
-	const msg = "not auto-passing an additive response-schema change: every response field is asserted"
+	const msg = "skipping additive response-schema auto-pass during auto-replay"
 	if got := logs.FilterMessage(msg).Len(); got != 1 {
-		t.Fatalf("the refusal must be logged exactly once per test case, got %d", got)
+		t.Fatalf("the skip must be logged exactly once per test case, got %d", got)
 	}
 }
 

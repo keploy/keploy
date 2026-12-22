@@ -255,7 +255,10 @@ func TestNoOnceChainInProgressLeavesTheOpenTestsOwnFirst(t *testing.T) {
 		calls []string
 		want  []string
 	}{
-		{"no chain begun on the connection", true, []string{chainGet(chainRead), chainGet(chainRead)}, []string{answerV2, "a miss"}},
+		// Under the exact own-repeat re-serve rule, an identical 2nd call of the
+		// open test's own consumed mock re-serves answerV2 (still never starting
+		// a once chain).
+		{"no chain begun on the connection", true, []string{chainGet(chainRead), chainGet(chainRead)}, []string{answerV2, answerV2}},
 		{"another call between ends the chain", true, []string{chainGet(chainByID), chainGet(chainApps), chainGet(chainRead)}, []string{answerByID, answerApps, answerV2}},
 		{"a series not marked once begins none", false, []string{chainGet(chainByID), chainGet(chainRead)}, []string{answerByID, answerV2}},
 	} {

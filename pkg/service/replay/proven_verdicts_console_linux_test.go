@@ -162,15 +162,16 @@ func provenGRPCResp() models.GrpcResp {
 	return r
 }
 
-// A test the switch fails on its own (a miss) is compared as written: the
-// additive-schema auto-pass, which passes an answer that only gained fields,
-// does not run for it, so its rows say the answer differed and nothing says it
-// passed. With strict comparison under the switch (O-SF) it runs for no test.
+// A test that failed on its own (mock-set divergence) is compared as written:
+// the additive-schema auto-pass, which passes an answer that only gained
+// fields, does not run for it, so its rows say the answer differed and nothing
+// says it passed. When nothing is against the test, an answer that only gained
+// fields is auto-passed by default.
 func TestRunTestSet_NoAdditiveAutoPassForATestFailedOnItsOwn(t *testing.T) {
-	for _, miss := range []bool{false, true} {
+	for _, failOwn := range []bool{false, true} {
 		name := "nothing against it"
-		if miss {
-			name = "a miss"
+		if failOwn {
+			name = "mock set diverged"
 		}
 		t.Run(name, func(t *testing.T) {
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
@@ -180,10 +181,12 @@ func TestRunTestSet_NoAdditiveAutoPassForATestFailedOnItsOwn(t *testing.T) {
 				})
 			})
 			h := newTmplHarness(t, &tmplConf{}, []*models.TestCase{tmplCase(1, app.addr, "GET", "/orders", nil, "", recorded(200, nil, `{"ok":true}`, nil))}, nil)
-			if miss {
-				h.r.instrumentation.(*prInstr).mockErrorsFor = missesByTest(func() ([]models.UnmatchedCall, error) {
-					return []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /quotes"}}, nil
-				})
+			if failOwn {
+				h.r.mappingDB = &prMappingDB{
+					onDisk: map[string][]models.MockEntry{
+						"test-1": {{Name: "mock-recorded", Kind: string(models.HTTP)}},
+					},
+				}
 			}
 			core, logs := observer.New(zap.InfoLevel)
 			h.r.logger = zap.New(core)
@@ -191,11 +194,9 @@ func TestRunTestSet_NoAdditiveAutoPassForATestFailedOnItsOwn(t *testing.T) {
 			autoPassed := len(logs.FilterMessageSnippet("Passing testcase by default").All()) > 0
 			r := h.result(t, "test-1")
 			bodyNormal := len(r.Result.BodyResult) > 0 && r.Result.BodyResult[0].Normal
-			// Under the switch O-SF turns the additive auto-pass off for every
-			// test (additiveAutoPassOff), so neither row is auto-passed: an
-			// answer that only gained a field fails like any other difference.
-			if autoPassed || bodyNormal {
-				t.Fatalf("auto-passed %v, body row normal %v; want neither under the switch", autoPassed, bodyNormal)
+			wantAutoPass := !failOwn
+			if autoPassed != wantAutoPass || bodyNormal != wantAutoPass {
+				t.Fatalf("failOwn=%v: auto-passed %v, body row normal %v; want both %v", failOwn, autoPassed, bodyNormal, wantAutoPass)
 			}
 		})
 	}

@@ -2775,10 +2775,14 @@ func (a *Agent) UpdateMockParams(ctx context.Context, params models.MockFilterPa
 }
 
 // setOpenTestAbsentHeaders atomically replaces the open test ID, all three
-// Rule 1 absent agent-header sets, and per-test ExcusedAbsentHeaderNames on
-// the proxy's mock manager. Passing empty testID and all nil clears the active
-// snapshot.
-func (a *Agent) setOpenTestAbsentHeaders(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string) {
+// Rule 1 absent agent-header sets, per-test ExcusedAbsentHeaderNames, and
+// TolerateAbsentHeaderKeys on the proxy's mock manager. Passing empty testID,
+// all nil, and tolerateAbsentKeys=false clears the active snapshot.
+func (a *Agent) setOpenTestAbsentHeaders(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool) {
+	if s, ok := a.Proxy.(coreAgent.AbsentHeaderKeysToleratorSetter); ok {
+		s.SetOpenTestAbsentHeaderRules(testID, propagated, hopMinted, mintedKeys, excusedNames, tolerateAbsentKeys)
+		return
+	}
 	if s, ok := a.Proxy.(coreAgent.AbsentHeaderNamesSetter); ok {
 		s.SetOpenTestAbsentHeaderNames(testID, propagated, hopMinted, mintedKeys, excusedNames)
 		return
@@ -2939,13 +2943,25 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 	// swapping the test window so no in-flight call on the outgoing window can
 	// observe the incoming test's tolerance. On a test-opening call, install
 	// the new rules only after the new window is live and staging succeeded.
-	a.setOpenTestAbsentHeaders("", nil, nil, nil, nil)
+	a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
 	if params.BeginsTestVariables() {
 		defer func() {
 			if retErr == nil {
-				a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames)
+				a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, params.TolerateAbsentHeaderKeys)
 			}
 		}()
+	}
+	if params.StagesSet() || params.ExactStaging {
+		if ew, ok := a.Proxy.(coreAgent.ExplicitWorkerStartupSetter); ok {
+			var explicit []string
+			if n := len(params.BackgroundMocks) + len(params.StartupMocks) + len(params.WorkerRuleMocks); n > 0 {
+				explicit = make([]string, 0, n)
+				explicit = append(explicit, params.BackgroundMocks...)
+				explicit = append(explicit, params.StartupMocks...)
+				explicit = append(explicit, params.WorkerRuleMocks...)
+			}
+			ew.SetExplicitWorkerStartupMocks(explicit)
+		}
 	}
 
 	// Atomically update mocks AND the active test window when the proxy
