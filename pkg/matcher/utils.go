@@ -160,6 +160,10 @@ type noiseIndex struct {
 	// idKeys is set when any entry names id keys, so a lookup collapses the
 	// traversal key only for an index that can use it.
 	idKeys bool
+	// valuesOnly is set by a values-only body entry (takeValuesOnly): every
+	// value is ignored but the structure is compared, so a field recorded as
+	// null and replayed as an object or array still fails.
+	valuesOnly bool
 }
 
 func buildNoiseIndex(mp map[string][]string, logger *zap.Logger) noiseIndex {
@@ -513,7 +517,8 @@ func looksLikeRegex(value string) bool {
 // and Global noise (e.g. "timestamp") to be ignored everywhere.
 func JSONDiffWithNoiseControl(validatedJSON ValidatedJSON, noise map[string][]string, ignoreOrdering bool, logger *zap.Logger) (JSONComparisonResult, error) {
 	idx, globalKeys := splitJSONNoise(noise, logger)
-	return matchJSONWithNoiseHandlingIndexed("", validatedJSON.expected, validatedJSON.actual, idx, globalKeys, ignoreOrdering, takeValuesOnly(globalKeys), nil)
+	idx.valuesOnly = takeValuesOnly(globalKeys)
+	return matchJSONWithNoiseHandlingIndexed("", validatedJSON.expected, validatedJSON.actual, idx, globalKeys, ignoreOrdering, idx.valuesOnly, nil)
 }
 
 // takeValuesOnly reports whether the body noise holds the bare key "*" with no
@@ -529,6 +534,13 @@ func takeValuesOnly(globalKeys map[string][]*regexp.Regexp) bool {
 	}
 	delete(globalKeys, "*")
 	return true
+}
+
+// valuesOnlyNoise reports whether a body noise map holds the values-only
+// entry takeValuesOnly reads: the bare key "*" with no patterns.
+func valuesOnlyNoise(noise map[string][]string) bool {
+	regs, ok := noise["*"]
+	return ok && len(regs) == 0
 }
 
 // containmentBudget is how many element pairs JSONContainsWithNoiseControl
@@ -553,8 +565,9 @@ var containmentBudget = 1 << 20
 // never takes an undecided answer for containment.
 func JSONContainsWithNoiseControl(validatedJSON ValidatedJSON, noise map[string][]string, ignoreOrdering bool, logger *zap.Logger) (contains, decided bool, err error) {
 	idx, globalKeys := splitJSONNoise(noise, logger)
+	idx.valuesOnly = takeValuesOnly(globalKeys)
 	c := &containment{budget: containmentBudget}
-	res, err := matchJSONWithNoiseHandlingIndexed("", validatedJSON.expected, validatedJSON.actual, idx, globalKeys, ignoreOrdering, takeValuesOnly(globalKeys), c)
+	res, err := matchJSONWithNoiseHandlingIndexed("", validatedJSON.expected, validatedJSON.actual, idx, globalKeys, ignoreOrdering, idx.valuesOnly, c)
 	if c.budget < 0 {
 		return false, false, nil
 	}
@@ -706,8 +719,9 @@ func matchJSONWithNoiseHandlingIndexed(key string, expected, actual interface{},
 		}
 		// null replaced by a container: no single value for a pattern to match,
 		// and a retype is a schema change, so only an unconditional entry covers
-		// it. Same rule as a scalar replaced by a container.
-		if regs, noisy := ni.match(strings.ToLower(key)); ancestorNoisy || (noisy && len(regs) == 0) {
+		// it. Same rule as a scalar replaced by a container. A values-only entry
+		// keeps the structure, so there the noisy ancestor does not cover it.
+		if regs, noisy := ni.match(strings.ToLower(key)); (ancestorNoisy && !ni.valuesOnly) || (noisy && len(regs) == 0) {
 			out.matches, out.isExact = true, true
 		}
 		return out, nil

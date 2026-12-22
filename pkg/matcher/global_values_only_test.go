@@ -77,6 +77,27 @@ func TestJSONDiffWithNoiseControl_GlobalStarIgnoresValuesKeepsStructure(t *testi
 			wantMatch: false,
 		},
 		{
+			name:      "null replaced by a scalar",
+			expected:  `{"a":null}`,
+			actual:    `{"a":"x"}`,
+			noise:     valuesOnly,
+			wantMatch: true,
+		},
+		{
+			name:      "null replaced by an object",
+			expected:  `{"a":null}`,
+			actual:    `{"a":{"b":1}}`,
+			noise:     valuesOnly,
+			wantMatch: false,
+		},
+		{
+			name:      "null replaced by an array",
+			expected:  `{"a":null}`,
+			actual:    `{"a":[1]}`,
+			noise:     valuesOnly,
+			wantMatch: false,
+		},
+		{
 			name:      "without the entry a changed value still fails",
 			expected:  `{"id":1}`,
 			actual:    `{"id":2}`,
@@ -142,4 +163,37 @@ func TestSplitNoise_GlobalBodyStarBecomesBodyKey(t *testing.T) {
 	assert.Truef(t, ok, "bodyNoise[\"*\"] present: got %v, want true (bodyNoise=%v)", ok, bodyNoise)
 	assert.Truef(t, len(regs) == 0, "patterns: got %v, want none", regs)
 	assert.Truef(t, !skipBody, "skipBody: got %v, want false", skipBody)
+}
+
+// A test that ignores every value can only fail on structure, so the failure
+// report must not name a value change as the cause.
+func TestComputeFailureAssessmentJSON_GlobalStarLeavesOutValueChanges(t *testing.T) {
+	assess, err := ComputeFailureAssessmentJSON(`{"a":[1,2],"t":"x"}`, `{"a":[1],"t":"y"}`, map[string][]string{"*": {}}, false)
+	require.NoError(t, err)
+	require.NotNil(t, assess)
+
+	assert.Truef(t, len(assess.ValueChanges) == 0, "ValueChanges: got %v, want none", assess.ValueChanges)
+	for _, r := range assess.Reasons {
+		assert.Truef(t, r != "Schema identical; only values changed.", "Reasons: got %v, want no value-only reason", assess.Reasons)
+	}
+}
+
+// Auto-noise must not propose paths a values-only entry already covers.
+func TestBodyNoiseFromJSONDiff_GlobalStarCoversEveryValue(t *testing.T) {
+	tests := []struct {
+		name      string
+		known     map[string][]string
+		wantPaths bool
+	}{
+		{name: "values-only entry covers the drift", known: map[string][]string{"*": {}}, wantPaths: false},
+		{name: "without it the drift is proposed", known: map[string][]string{}, wantPaths: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			paths, _ := BodyNoiseFromJSONDiff(`{"id":1,"name":"a"}`, `{"id":2,"name":"b"}`, tt.known, false)
+			got := len(paths) > 0
+			assert.Truef(t, got == tt.wantPaths, "paths proposed: got %v (%v), want %v", got, paths, tt.wantPaths)
+		})
+	}
 }
