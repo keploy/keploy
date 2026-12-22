@@ -627,7 +627,15 @@ func (s Span) holds(t time.Time, res time.Duration) bool {
 	if res <= 0 {
 		res = time.Nanosecond
 	}
-	return !t.After(s.To) && t.Add(res).After(s.From)
+	upper := s.To
+	// Writers that round half-up to sub-second or second precision (e.g., GORM's
+	// MySQL dialector time.Now().Round(time.Millisecond)) can emit a timestamp up
+	// to res/2 after s.To; allow that rounding slack while keeping coarse units
+	// (>= 1m, 24h) and exact instants (res <= 1ns) strict.
+	if res > time.Nanosecond && res <= time.Second {
+		upper = upper.Add(res / 2)
+	}
+	return !t.After(upper) && t.Add(res).After(s.From)
 }
 
 // holds reports whether recorded and live, an instant in layout lay each,

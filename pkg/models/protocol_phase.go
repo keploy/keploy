@@ -43,12 +43,12 @@ func (m *Mock) IsProtocolPhase() bool {
 	}
 	// The Generic recorder states each exchange's lifetime too: a
 	// connection's first exchange, its preamble, session; every later one
-	// per-test (generic.exchangeLifetime), and under the proven switch the
+	// per-test (generic.exchangeLifetime), and the
 	// first too when the connection lay wholly inside one test
 	// (generic.preambleHold). Its type tag stays "config", and
 	// serving does not read the statement (DeriveLifetime keeps every Generic
 	// mock session, as before the recorder made it), so a per-test exchange is
-	// a test mock here only: owned, and judged, under the proven switch.
+	// a test mock here only: owned, and judged, .
 	if m.Kind == GENERIC && m.Spec.Metadata[MetadataLifetimeKey] == MetadataLifetimePerTest {
 		return false
 	}

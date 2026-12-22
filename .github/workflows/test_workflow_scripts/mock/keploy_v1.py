@@ -144,13 +144,12 @@ def post(path, body, auth=True):
 
 
 def switch_state():
-    """The agent's proven switch from its health check: "on", "off", or ""
-    for an agent from before the switch, which does not say."""
+    """Checks that the agent answers its health check."""
     _check_url()
-    status, headers, raw = _send(urllib.request.Request(AGENT + "/agent/health", method="GET"))
+    status, _, raw = _send(urllib.request.Request(AGENT + "/agent/health", method="GET"))
     if status != 200:
         raise AgentError("keploy: the keploy agent answered %s to its health check: %r" % (status, raw[:512]))
-    return (headers.get("X-Keploy-Proven") or "").strip()
+    return ""
 
 
 def _call(path, body, versioned):
@@ -198,11 +197,8 @@ def claim(key=".", dir=None):
     except Refused as e:
         if e.status != 404:
             raise
-        # No claim route: the scope API as it was, but only from an agent
-        # whose switch is off (or that predates it).
-        state = switch_state()
-        if state not in ("off", ""):
-            raise AgentError("keploy: the keploy agent says its proven switch is %r, yet it has no claim route (/agent/instance answered 404)" % state)
+        # No claim route: the legacy scope API (older agent).
+        switch_state()
         _mode = LEGACY
         return _mode
     if a.get("instance") != "run":

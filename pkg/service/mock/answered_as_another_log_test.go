@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -72,7 +73,7 @@ func TestACallAnsweredWithAnotherCallsRecordingIsLoggedByItsShape(t *testing.T) 
 	}
 	utils.ErrCode = 0
 	t.Cleanup(func() { utils.ErrCode = 0 })
-	svc := New(zap.New(core), instr, loadedMockDB{n: 2}, nil, nil, nil, cfg)
+	svc := New(zap.New(core), instr, loadedMockDB{n: 2}, mapdb.New(zap.NewNop(), cfg.Path, ""), nil, nil, cfg)
 	var console bytes.Buffer
 	svc.(ConsoleSetter).SetConsole(&console)
 	if err := svc.Replay(context.Background()); err != nil {
@@ -90,7 +91,7 @@ func TestACallAnsweredWithAnotherCallsRecordingIsLoggedByItsShape(t *testing.T) 
 		switch e.Message {
 		case "this replay did not prove the tests run with the dependencies off":
 			reason, _ = e.ContextMap()["reason"].(string)
-		case "an outgoing call was answered with the recording of another call, not its own: this replay is not counted as proven, and --strict fails it":
+		case "an outgoing call was answered with the recording of another call, not its own: this replay is not counted as proven":
 			nextSteps = append(nextSteps, e.ContextMap()["next_step"].(string))
 			for _, f := range e.Context {
 				if f.Key == "differs" {
@@ -139,15 +140,15 @@ func TestACallAnsweredWithAnotherCallsRecordingIsLoggedByItsShape(t *testing.T) 
 	}
 }
 
-// A replay not proven for a reason of its own (here passthrough), with no call
+// A replay not proven for a reason of its own (here a bypass rule), with no call
 // answered with another call's recording, logs that reason as the receipt
 // holds it: the log form of another call's answers is for those alone.
 func TestAReplayNotProvenForAnotherReasonLogsItsOwnNote(t *testing.T) {
-	keployDir, _, logs := replayIn(t, replayCase{onMiss: "passthrough"})
+	keployDir, _, logs := replayIn(t, replayCase{bypass: []models.BypassRule{{Port: 5432}}})
 	r := mustReceipt(t, keployDir)
 	infos := logs.FilterMessage("this replay did not prove the tests run with the dependencies off").All()
 	if len(infos) != 1 || r.Isolated || r.IsolationNote == "" || len(r.AnsweredAsAnother) != 0 {
-		t.Fatalf("a passthrough replay logged %d reason lines with receipt isolated=%v note %q answeredAsAnother %+v, want one, not isolated, a note and none", len(infos), r.Isolated, r.IsolationNote, r.AnsweredAsAnother)
+		t.Fatalf("a bypassed replay logged %d reason lines with receipt isolated=%v note %q answeredAsAnother %+v, want one, not isolated, a note and none", len(infos), r.Isolated, r.IsolationNote, r.AnsweredAsAnother)
 	}
 	if reason, _ := infos[0].ContextMap()["reason"].(string); reason != r.IsolationNote {
 		t.Errorf("the reason logged is %q, want the receipt's isolation note %q", reason, r.IsolationNote)

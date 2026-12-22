@@ -39,61 +39,58 @@ func TestRecordV2_ThroughTheRelayTheMockOfAnAnswerTheAppStoppedReadingIsTheSameW
 		{name: "the upstream's close", read: "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n01234",
 			rest: "56789abcdefghij", body: "01234", sent: sentByClose},
 	} {
-		for _, proven := range []string{"", "1"} {
-			t.Run(shape.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
-				var first string
-				for _, order := range []string{"silent", "the rest after the FIN", "the rest before the FIN", "a reset after the FIN"} {
-					c := newRelayedConn(t)
-					var held *readsHeldAfter
-					if order == "the rest before the FIN" {
-						held = &readsHeldAfter{n: len(shape.read), release: make(chan struct{})}
-						c.wrapDst = func(u net.Conn) net.Conn { held.Conn = u; return held }
-					}
-					c.start(t)
-					if held != nil {
-						t.Cleanup(held.let)
-					}
-					write(t, c.app, c.src, jdkRequest(7))
-					relayed(t, c.dest, jdkRequest(7))
-					if _, err := c.dest.Write([]byte(shape.read)); err != nil {
-						t.Fatal(err)
-					}
-					relayed(t, c.app, shape.read)
-					if held != nil {
-						// At the proxy's socket, unread, until the FIN is in.
-						write(t, c.dest, c.dst, shape.rest)
-					}
-					if err := c.app.Close(); err != nil {
-						t.Fatal(err)
-					}
-					awaitFIN(t, c.dest)
-					switch order {
-					case "the rest before the FIN":
-						held.let()
-					case "the rest after the FIN":
-						if _, err := c.dest.Write([]byte(shape.rest)); err != nil {
-							t.Fatal(err)
-						}
-					case "a reset after the FIN":
-						resetConn(t, c.dest)
-					}
-					mocks := c.end(t)
-					if len(mocks) != 1 {
-						t.Fatalf("%s: recorded %d mocks, want the one exchange, as far as the app read it", order, len(mocks))
-					}
-					wantStoppedReading(t, mocks[0], shape.body, shape.sent)
-					got := mockShape(t, mocks[0])
-					if first == "" {
-						first = got
-						continue
-					}
-					if got != first {
-						t.Fatalf("%s: recorded\n%s\nwant the mock recorded when the upstream was silent:\n%s", order, got, first)
-					}
+		t.Run(shape.name, func(t *testing.T) {
+			var first string
+			for _, order := range []string{"silent", "the rest after the FIN", "the rest before the FIN", "a reset after the FIN"} {
+				c := newRelayedConn(t)
+				var held *readsHeldAfter
+				if order == "the rest before the FIN" {
+					held = &readsHeldAfter{n: len(shape.read), release: make(chan struct{})}
+					c.wrapDst = func(u net.Conn) net.Conn { held.Conn = u; return held }
 				}
-			})
-		}
+				c.start(t)
+				if held != nil {
+					t.Cleanup(held.let)
+				}
+				write(t, c.app, c.src, jdkRequest(7))
+				relayed(t, c.dest, jdkRequest(7))
+				if _, err := c.dest.Write([]byte(shape.read)); err != nil {
+					t.Fatal(err)
+				}
+				relayed(t, c.app, shape.read)
+				if held != nil {
+					// At the proxy's socket, unread, until the FIN is in.
+					write(t, c.dest, c.dst, shape.rest)
+				}
+				if err := c.app.Close(); err != nil {
+					t.Fatal(err)
+				}
+				awaitFIN(t, c.dest)
+				switch order {
+				case "the rest before the FIN":
+					held.let()
+				case "the rest after the FIN":
+					if _, err := c.dest.Write([]byte(shape.rest)); err != nil {
+						t.Fatal(err)
+					}
+				case "a reset after the FIN":
+					resetConn(t, c.dest)
+				}
+				mocks := c.end(t)
+				if len(mocks) != 1 {
+					t.Fatalf("%s: recorded %d mocks, want the one exchange, as far as the app read it", order, len(mocks))
+				}
+				wantStoppedReading(t, mocks[0], shape.body, shape.sent)
+				got := mockShape(t, mocks[0])
+				if first == "" {
+					first = got
+					continue
+				}
+				if got != first {
+					t.Fatalf("%s: recorded\n%s\nwant the mock recorded when the upstream was silent:\n%s", order, got, first)
+				}
+			}
+		})
 	}
 }
 
@@ -107,39 +104,34 @@ func TestRecordV2_ThroughTheRelayTheMockOfAnAnswerTheAppStoppedReadingIsTheSameW
 // mock, and recordV2 returns nil.
 func TestRecordV2_ThroughTheRelayAnAnswerTheRecordingsStopCutIsLeftOut(t *testing.T) {
 	const read = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 20\r\n\r\n01234"
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
-			c := newRelayedConn(t)
-			c.start(t)
-			write(t, c.app, c.src, jdkRequest(7))
-			relayed(t, c.dest, jdkRequest(7))
-			if _, err := c.dest.Write([]byte(read)); err != nil {
-				t.Fatal(err)
-			}
-			relayed(t, c.app, read)
-			c.stopBegun.Store(true)
-			if err := c.app.Close(); err != nil {
-				t.Fatal(err)
-			}
-			awaitFIN(t, c.dest)
-			if _, err := c.dest.Write([]byte("56789abcdefghij")); err != nil {
-				t.Fatal(err)
-			}
-			awaitStopped := time.Now().Add(10 * time.Second)
-			for !c.sess.EndedWhereClientStopped() && time.Now().Before(awaitStopped) {
-				time.Sleep(time.Millisecond)
-			}
-			if !c.sess.EndedWhereClientStopped() {
-				t.Fatal("the relay did not end the stream where the client stopped taking it")
-			}
-			if mocks := c.end(t); len(mocks) != 0 {
-				t.Fatalf("recorded %d mocks, want none: the recording's stop, not the app, cut the answer (fault %v)", len(mocks), mocks[0].Spec.Fault)
-			}
-			if got := c.leftOut(supervisor.LeftOutPartwayAtStop); len(got) != 1 {
-				t.Fatalf("said %d times that the exchange was left out under %q, want once", len(got), supervisor.LeftOutPartwayAtStop)
-			}
-		})
+	c := newRelayedConn(t)
+	c.start(t)
+	write(t, c.app, c.src, jdkRequest(7))
+	relayed(t, c.dest, jdkRequest(7))
+	if _, err := c.dest.Write([]byte(read)); err != nil {
+		t.Fatal(err)
+	}
+	relayed(t, c.app, read)
+	c.stopBegun.Store(true)
+	if err := c.app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	awaitFIN(t, c.dest)
+	if _, err := c.dest.Write([]byte("56789abcdefghij")); err != nil {
+		t.Fatal(err)
+	}
+	awaitStopped := time.Now().Add(10 * time.Second)
+	for !c.sess.EndedWhereClientStopped() && time.Now().Before(awaitStopped) {
+		time.Sleep(time.Millisecond)
+	}
+	if !c.sess.EndedWhereClientStopped() {
+		t.Fatal("the relay did not end the stream where the client stopped taking it")
+	}
+	if mocks := c.end(t); len(mocks) != 0 {
+		t.Fatalf("recorded %d mocks, want none: the recording's stop, not the app, cut the answer (fault %v)", len(mocks), mocks[0].Spec.Fault)
+	}
+	if got := c.leftOut(supervisor.LeftOutPartwayAtStop); len(got) != 1 {
+		t.Fatalf("said %d times that the exchange was left out under %q, want once", len(got), supervisor.LeftOutPartwayAtStop)
 	}
 }
 
@@ -153,39 +145,34 @@ func TestRecordV2_ThroughTheRelayAnAnswerTheRecordingsStopCutIsLeftOut(t *testin
 // first bytes would be a whole, shorter 200, served complete at replay.
 func TestRecordV2_ThroughTheRelayAnAnswerCutAtACaptureHoleWhereTheAppStoppedIsLeftOut(t *testing.T) {
 	const read = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n01234"
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
-			c := newRelayedConn(t)
-			c.start(t)
-			write(t, c.app, c.src, jdkRequest(7))
-			relayed(t, c.dest, jdkRequest(7))
-			if _, err := c.dest.Write([]byte(read)); err != nil {
-				t.Fatal(err)
-			}
-			relayed(t, c.app, read)
-			c.sess.MarkEndedAtHole(fakeconn.FromDest, "per_conn_cap")
-			if err := c.app.Close(); err != nil {
-				t.Fatal(err)
-			}
-			awaitFIN(t, c.dest)
-			if _, err := c.dest.Write([]byte("56789abcdefghij")); err != nil {
-				t.Fatal(err)
-			}
-			awaitStopped := time.Now().Add(10 * time.Second)
-			for !c.sess.EndedWhereClientStopped() && time.Now().Before(awaitStopped) {
-				time.Sleep(time.Millisecond)
-			}
-			if !c.sess.EndedWhereClientStopped() {
-				t.Fatal("the relay did not end the stream where the client stopped taking it")
-			}
-			if mocks := c.end(t); len(mocks) != 0 {
-				t.Fatalf("recorded %d mocks, want none: the stream ended at a capture hole (fault %v)", len(mocks), mocks[0].Spec.Fault)
-			}
-			if got := c.leftOut(supervisor.LeftOutClientClosedPartway); len(got) != 1 {
-				t.Fatalf("said %d times that the exchange was left out under %q, want once", len(got), supervisor.LeftOutClientClosedPartway)
-			}
-		})
+	c := newRelayedConn(t)
+	c.start(t)
+	write(t, c.app, c.src, jdkRequest(7))
+	relayed(t, c.dest, jdkRequest(7))
+	if _, err := c.dest.Write([]byte(read)); err != nil {
+		t.Fatal(err)
+	}
+	relayed(t, c.app, read)
+	c.sess.MarkEndedAtHole(fakeconn.FromDest, "per_conn_cap")
+	if err := c.app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	awaitFIN(t, c.dest)
+	if _, err := c.dest.Write([]byte("56789abcdefghij")); err != nil {
+		t.Fatal(err)
+	}
+	awaitStopped := time.Now().Add(10 * time.Second)
+	for !c.sess.EndedWhereClientStopped() && time.Now().Before(awaitStopped) {
+		time.Sleep(time.Millisecond)
+	}
+	if !c.sess.EndedWhereClientStopped() {
+		t.Fatal("the relay did not end the stream where the client stopped taking it")
+	}
+	if mocks := c.end(t); len(mocks) != 0 {
+		t.Fatalf("recorded %d mocks, want none: the stream ended at a capture hole (fault %v)", len(mocks), mocks[0].Spec.Fault)
+	}
+	if got := c.leftOut(supervisor.LeftOutClientClosedPartway); len(got) != 1 {
+		t.Fatalf("said %d times that the exchange was left out under %q, want once", len(got), supervisor.LeftOutClientClosedPartway)
 	}
 }
 

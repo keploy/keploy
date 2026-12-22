@@ -29,7 +29,6 @@ import (
 	"github.com/docker/docker/pkg/stdcopy"
 	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 
 	"go.keploy.io/server/v3/pkg/platform/docker"
@@ -125,14 +124,15 @@ type App struct {
 	agentBlindSince time.Time
 	// setEndKill is why the latest stop at a test set's end had to kill the
 	// app (setend_stop.go), until run reports it; nil when it did not.
-	setEndKill     atomic.Pointer[string]
-	logger         *zap.Logger
-	docker         docker.Client
-	cmd            utils.AppCommand
-	kind           utils.CmdType
-	opts           models.SetupOptions
-	container      string
-	composeService string
+	setEndKill          atomic.Pointer[string]
+	logger              *zap.Logger
+	docker              docker.Client
+	cmd                 utils.AppCommand
+	kind                utils.CmdType
+	opts                models.SetupOptions
+	container           string
+	verifiedContainerID string
+	composeService      string
 	// composeAbort is what the user's compose up abort flags say, which
 	// keploy does on its watch (compose_userabort.go).
 	composeAbort     composeAbortRule
@@ -202,7 +202,7 @@ type App struct {
 	// service's container after compose stopped it.
 	stopped stoppedAgent
 	// stopReached is what the latest stop of a native app reached with its
-	// interrupt, under the proven switch, until TakeStopReached takes it.
+	// interrupt, until TakeStopReached takes it.
 	stopReached atomic.Pointer[[]utils.Reached]
 	// composeApp is what keploy knows of a compose app's container, which it
 	// stops and watches itself (compose_appstop.go).
@@ -2747,11 +2747,10 @@ func (a *App) run(ctx context.Context) models.AppError {
 			// keploy's stop at a test set's end (setend_stop.go) is the
 			// teardown's stop, which says whether it had to kill the app.
 			setEnd := a.kind != utils.DockerCompose && stopsForSetEnd(ctx)
-			// keploy record's stop of the app, under the switch, says
-			// when it had to kill too: what the app would have done as it
-			// stopped is then not in the recording (P101-b-k).
-			// A compose app's stop is keploy's own (compose_appstop.go),
-			// so it says so too.
+			// Keploy record's stop of the app says when it had to kill too: what the
+			// app would have done as it stopped is then not in the recording
+			// (P101-b-k). A compose app's stop is keploy's own (compose_appstop.go), so
+			// it says so too.
 			recordEnd := !setEnd && a.StopsARecording()
 			if a.kind == utils.DockerCompose {
 				// It says a recording's kill itself.
@@ -2767,6 +2766,24 @@ func (a *App) run(ctx context.Context) models.AppError {
 					askCtx, askCancel := context.WithTimeout(context.Background(), appRemovalAskBudget)
 					appRemoval.Watch(askCtx)
 					askCancel()
+				}
+				// Resolve and pin the running container's verified ID before
+				// signaling the docker client so teardown waits/kills by ID
+				// rather than mutable name, and can distinguish a verified
+				// --rm container from an unverified/mismatched name.
+				a.verifiedContainerID = ""
+				if a.docker != nil {
+					name := a.container
+					if name == "" {
+						name = dockerRunName
+					}
+					if name != "" {
+						ictx, icancel := context.WithTimeout(context.Background(), appRemovalAskBudget)
+						if info, ierr := a.docker.ContainerInspect(ictx, name); ierr == nil && info.ContainerJSONBase != nil && info.ID != "" {
+							a.verifiedContainerID = info.ID
+						}
+						icancel()
+					}
 				}
 				a.logger.Debug("sending SIGINT to the container", zap.Any("cmd.Process.Pid", cmd.Process.Pid))
 				err := utils.SendSignal(a.logger, -cmd.Process.Pid, syscall.SIGINT)
@@ -2786,30 +2803,26 @@ func (a *App) run(ctx context.Context) models.AppError {
 				}
 				return err
 			}
+			// What the interrupt reached and acts on is stopping:
+			// the stop of what the app leaves behind waits for it
+			// rather than ask it again (TakeStopReached), and ends
+			// what it left to its caller, as it ignored the
+			// interrupt (stopHanded).
 			var killed string
 			var err error
-			if provenswitch.On() {
-				// What the interrupt reached and acts on is stopping:
-				// the stop of what the app leaves behind waits for it
-				// rather than ask it again (TakeStopReached), and ends
-				// what it left to its caller, as it ignored the
-				// interrupt (stopHanded).
-				var reached []utils.Reached
-				if setEnd || recordEnd {
-					// The stop waits on the app's exit, and kills only
-					// on the stall rule, or at the user's Ctrl+C
-					// (setend_stop.go); the drains wait for it.
-					killed, reached, err = func() (string, []utils.Reached, error) {
-						defer utils.BeginAppStop()()
-						return utils.InterruptProcessTreeStop(a.logger, cmd.Process.Pid, syscall.SIGINT, a.teardown.Load())
-					}()
-				} else {
-					killed, reached, err = utils.InterruptProcessTreeReached(a.logger, cmd.Process.Pid, syscall.SIGINT)
-				}
-				a.stopReached.Store(&reached)
+			var reached []utils.Reached
+			if setEnd || recordEnd {
+				// The stop waits on the app's exit, and kills only
+				// on the stall rule, or at the user's Ctrl+C
+				// (setend_stop.go); the drains wait for it.
+				killed, reached, err = func() (string, []utils.Reached, error) {
+					defer utils.BeginAppStop()()
+					return utils.InterruptProcessTreeStop(a.logger, cmd.Process.Pid, syscall.SIGINT, a.teardown.Load())
+				}()
 			} else {
-				killed, err = utils.InterruptProcessTreeKilled(a.logger, cmd.Process.Pid, syscall.SIGINT)
+				killed, reached, err = utils.InterruptProcessTreeReached(a.logger, cmd.Process.Pid, syscall.SIGINT)
 			}
+			a.stopReached.Store(&reached)
 			a.noteStopKill(setEnd, recordEnd, killed)
 			return err
 		}
@@ -3081,7 +3094,7 @@ func composeCommand(ctx context.Context, args ...string) *exec.Cmd {
 // sent to: it gives it graceBudget to exit, then kills its container and the
 // docker client. killed says it came to that.
 //
-// setEnd (the stop at a test set's end, under the proven switch) also takes a
+// setEnd (the stop at a test set's end, ) also takes a
 // container docker is removing, or has removed, for one that exited, once
 // this stop has seen it: the docker client of a --rm container waits for the
 // removal before it exits, so on a loaded daemon the grace can run out with

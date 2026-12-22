@@ -208,7 +208,7 @@ send_request(){
     sleep 10
     app_started=false
     for attempt in $(seq 1 30); do
-        if curl --fail --silent -X GET http://localhost:${APP_PORT}/CJBKJd92 >/dev/null 2>&1; then
+        if curl --silent -o /dev/null -X GET http://localhost:${APP_PORT}/CJBKJd92 >/dev/null 2>&1; then
             app_started=true
             break
         fi
@@ -254,6 +254,7 @@ do_record_iteration() {
     local label="${extra_flags:+_json}"
     local container_name="ginApp_${JOB_ID}_${i}${label}"
     send_request &
+    local send_pid=$!
     # shellcheck disable=SC2086
     $RECORD_BIN record $extra_flags \
       -c "docker run -p ${APP_PORT}:${APP_PORT} --net ${NETWORK_NAME} --rm --name $container_name ${APP_IMAGE}" \
@@ -264,6 +265,8 @@ do_record_iteration() {
       --keploy-container "$KEPLOY_CONTAINER" \
       --record-timer "40s" \
       2>&1 | tee "${container_name}.txt"
+    kill "$send_pid" 2>/dev/null || true
+    wait "$send_pid" 2>/dev/null || true
 
     if grep "WARNING: DATA RACE" "${container_name}.txt"; then
         echo "Race condition detected in recording, stopping pipeline..."

@@ -5,6 +5,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"strings"
 	"sync"
 	"syscall"
@@ -27,7 +28,13 @@ type canaryCounter struct {
 	err  error
 }
 
+var _ agent.AppSendCounter = (*canaryCounter)(nil)
+
 func (c *canaryCounter) MarkProxyListener(syscall.RawConn) error { return nil }
+
+func (c *canaryCounter) AppSent(netip.AddrPort) (uint64, uint64, uint32, error) {
+	return 0, 0, 0, nil
+}
 
 func (c *canaryCounter) ProxyConnPair(syscall.RawConn) (agent.ProxyConnPairing, error) {
 	c.mu.Lock()

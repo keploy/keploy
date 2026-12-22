@@ -11,7 +11,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -39,7 +38,6 @@ func TestTheScopeTableHandsTheAgentTheDeclaredSessionCalls(t *testing.T) {
 		covered, named := models.SessionCallDeclared("GET", host, path)
 		return covered && named
 	}
-	t.Setenv(provenswitch.Env, "1")
 	big := make([]models.SessionCallRule, 2500)
 	for i := range big {
 		big[i] = models.SessionCallRule{Host: fmt.Sprintf("svc-%05d.internal.example.com", i), Method: "GET", PathPrefix: fmt.Sprintf("/v1/config/%05d/settings", i)}
@@ -65,11 +63,6 @@ func TestTheScopeTableHandsTheAgentTheDeclaredSessionCalls(t *testing.T) {
 	rec = post(`{"mappings":{},"pool":{},"sessionCalls":{"rules":"not a list"}}`)
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	require.True(t, models.SessionCallsDeclared(), "an unreadable declaration changed the agent's")
-
-	// With the switch off it is not read.
-	t.Setenv(provenswitch.Env, "")
-	require.Equal(t, http.StatusOK, post(table(nil)).Code)
-	require.True(t, models.SessionCallsDeclared(), "off the switch the table's declaration was installed")
 }
 
 // orderSvc is poolSvc that notes, as each setter of the table is called,
@@ -119,7 +112,6 @@ func (s *orderSvc) SetScopePool(ctx context.Context, p map[string][]string) erro
 // that stages the set.
 func TestTheScopeTableInstallsTheDeclaredSessionCallsBeforeItStagesTheSet(t *testing.T) {
 	t.Cleanup(func() { models.SetSessionCalls(nil) })
-	t.Setenv(provenswitch.Env, "1")
 	models.SetSessionCalls(nil)
 	svc := &orderSvc{poolSvc: &poolSvc{}, declaredAt: map[string]bool{}}
 	b, err := json.Marshal(models.ScopeTableReq{

@@ -68,7 +68,7 @@ cleanup() {
 trap cleanup EXIT
 
 docker pull -q busybox:1.36 >/dev/null || { echo "::error::busybox pull failed"; exit 1; }
-sudo env -u KEPLOY_PROVEN PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$APP_CMD" --container-name docker-dns-app \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$APP_CMD" --container-name docker-dns-app \
     --disable-tele --generateGithubActions=false >record.log 2>&1 </dev/null &
 REC_PID=$!
 resolv=""

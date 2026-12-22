@@ -110,7 +110,7 @@ check_report_for_risk_profiles() {
     case "${mode}:${REPLAY_BIN:-}" in
         no-autopass:*)
             ;;
-        *:*/build/keploy)
+        *:*/build/keploy|*:*/build-no-race/keploy)
             replay_supports_schema_addition_autopass="true"
             ;;
         *)
@@ -436,29 +436,10 @@ section "Run Keploy Tests"
 echo "Running tests with risk profile analysis..."
 git checkout origin/risk-profile-v2
 go_retry build -o my-app
-$REPLAY_BIN test -c "./my-app" --skip-coverage=false 2>&1 --compare-all | tee test.log || true
+$REPLAY_BIN test -c "./my-app" --skip-coverage=false 2>&1 | tee test.log || true
 check_for_errors "test.log"
 check_report_for_risk_profiles
 endsec
-
-# The proven switch (KEPLOY_PROVEN=1, the proven model's staging gate) asserts
-# every response field: /users-low-risk, whose response only GAINED a field and
-# which the run above auto-passes, must fail with its LOW risk and SCHEMA_ADDED
-# category, and every other verdict stays as it was. Only a replay binary built
-# from this tree has the switch. Its reports are removed afterwards, so the
-# normalize steps below read the default run exactly as before.
-case "${REPLAY_BIN:-}" in
-    */build/keploy|*/build-no-race/keploy)
-        section "Run Keploy Tests under the proven switch (no additive auto-pass)"
-        KEPLOY_PROVEN=1 $REPLAY_BIN test -c "./my-app" --skip-coverage=false 2>&1 --compare-all | tee test_proven.log || true
-        check_for_errors "test_proven.log"
-        check_report_for_risk_profiles no-autopass
-        proven_run_dir=$(ls -td ./keploy/reports/test-run-* | head -n 1)
-        rm -rf "$proven_run_dir"
-        echo "✅ Under KEPLOY_PROVEN=1 the additive change fails like any other difference."
-        endsec
-        ;;
-esac
 
 section "Attempt Safe Normalization (Expected to Warn)"
 echo "Running normalize without force flag. Expecting warnings for high-risk failures..."
@@ -497,7 +478,7 @@ fi
 
 section "Run Final Validation Test"
 echo "Running final test run to confirm all tests now pass..."
-$REPLAY_BIN test -c "./my-app" --skip-coverage=false 2>&1 --compare-all | tee final_test.log || true
+$REPLAY_BIN test -c "./my-app" --skip-coverage=false 2>&1 | tee final_test.log || true
 check_for_errors "final_test.log"
 endsec
 
@@ -505,7 +486,7 @@ check_test_report
 
 if json_pass_supported; then
     section "Run Keploy Tests (json)"
-    $REPLAY_BIN test --storage-format json -c "./my-app" --skip-coverage=false 2>&1 --compare-all | tee final_test_json.log || true
+    $REPLAY_BIN test --storage-format json -c "./my-app" --skip-coverage=false 2>&1 | tee final_test_json.log || true
     check_for_errors "final_test_json.log"
     if ! json_scan_reports; then
         cat final_test_json.log

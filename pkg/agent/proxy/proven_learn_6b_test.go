@@ -8,7 +8,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -16,7 +15,6 @@ import (
 // set served is no earlier place of the learn step's in the new set, whose
 // mocks reuse its names (mock-0 again).
 func TestALearnStepForgetsThePreviousSetAtMock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 	// Preseeded so Mock() leaves the host's /etc/nsswitch.conf alone (see
 	// testProxy).

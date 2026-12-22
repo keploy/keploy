@@ -54,7 +54,7 @@ type Config struct {
 	// declaring it here serves it to every test, without recording again.
 	// Each rule names a host, and optionally a method and either an exact
 	// path or a path prefix (path and pathPrefix are mutually exclusive).
-	// Under the proven switch (KEPLOY_PROVEN) a rule serves every test only
+	// a rule serves every test only
 	// a recording made outside every test (in TestMain or at start-up), of
 	// a call it names exactly: its method, and the whole path as path (or
 	// as pathPrefix).
@@ -93,7 +93,7 @@ type Config struct {
 	// are genuinely non-deterministic that is the answer wanted, but when
 	// the query was recorded with other values (another user's row) it is
 	// another call's answer. Turned off, such a query is a miss. Under
-	// KEPLOY_PROVEN=1 the fallback serves only the recording of the live
+	// the fallback serves only the recording of the live
 	// values.
 	DisablePgTimeSliceCohort bool `json:"disablePgTimeSliceCohort" yaml:"disablePgTimeSliceCohort" mapstructure:"disablePgTimeSliceCohort"`
 	// DisableMysqlEndpointDrift stops replay from serving recorded MySQL
@@ -164,9 +164,8 @@ type Async struct {
 
 type Templatize struct {
 	TestSets []string `json:"testSets" yaml:"testSets" mapstructure:"testSets"`
-	// TestSetsFromCommandLine says TestSets is the command line's own
-	// (-t/--testsets), not keploy.yml's: with the proven switch off, only a
-	// name the command line gave that is not recorded is refused.
+	// TestSetsFromCommandLine says TestSets came from the command line
+	// (-t/--testsets) rather than keploy.yml.
 	TestSetsFromCommandLine bool `json:"-" yaml:"-" mapstructure:"-"`
 }
 
@@ -450,8 +449,8 @@ type MockCmd struct {
 	// and never mocked, in record, in judging and in CI, for keploy mock and
 	// keploy test alike (design v14 §4): address entries (localhost:5432,
 	// 10.0.4.7:6379), name entries (auth.example.com:8443) and container
-	// entries (container:redis). Read only under the proven switch
-	// (KEPLOY_PROVEN=1); without it the key is ignored.
+	// entries (container:redis). Read
+	//; without it the key is ignored.
 	Real []string `json:"real,omitempty" yaml:"real,omitempty" mapstructure:"real"`
 	// TimeForm turns on the learn step's time default under the proven
 	// switch (models.ScopeTableReq.TimeForm, learn.Input.TimeForm): a
@@ -484,25 +483,23 @@ type Normalize struct {
 	EditedBy      string          `json:"-" yaml:"-" mapstructure:"-"`
 }
 
-// DefaultHealthPollTimeout is how long the pre-test wait asks for an HTTP
-// answer when test.healthPollTimeout is unset or non-positive (see
-// Test.HealthPollTimeout). It never ends the wait for the app to accept a
-// connection on its port: only the app's exit or the user's stop does.
+// It never ends the wait for the app to accept a connection on its port: only
+// the app's exit or the user's stop does.
 //
 // It lives here, not beside the gate, because the yaml default in
-// config/default.go and the code fallback are two sources of truth for the same
-// number and nothing else makes them agree — the same reasoning as
+// config/default.go and the code fallback are two sources of truth for the
+// same number and nothing else makes them agree — the same reasoning as
 // relay.DefaultConsumerStallGrace. config/default_test.go asserts the parsed
 // yaml against this constant, so changing one without the other fails a test
 // instead of silently shipping a keploy.yml that disagrees with the code.
 //
 // Three minutes, not one. The bound is paid ONLY by an app that is not yet
-// serving: a ready app satisfies the gate on its first probe, so raising it costs
-// a healthy run nothing. A cold application start on a loaded shared runner —
-// the condition the gate exists for — was measured at 17-28s for the process and
-// ~55s from spawn to first serve. Past it the wait settles for the app's TCP
-// accept and warns, so an over-generous value can never fail a run that would
-// otherwise pass.
+// serving: a ready app satisfies the gate on its first probe, so raising it
+// costs a healthy run nothing. A cold application start on a loaded shared
+// runner — the condition the gate exists for — was measured at 17-28s for the
+// process and ~55s from spawn to first serve. Past it the wait settles for the
+// app's TCP accept and warns, so an over-generous value can never fail a run
+// that would otherwise pass.
 const DefaultHealthPollTimeout = 3 * time.Minute
 
 // RedisConfig is keploy.yaml's redis block (enterprise-only: parsed here and
@@ -539,45 +536,36 @@ type Test struct {
 	HealthScheme      string              `json:"healthScheme" yaml:"healthScheme" mapstructure:"healthScheme"`                // optional override for the readiness probe scheme ("http" or "https"). Empty (the default) uses the scheme the recorded tests actually dial; only consulted when the app is probed over HTTP, and ignored entirely when healthUrl is set.
 	AppReadyProbeAddr string              `json:"appReadyProbeAddr" yaml:"appReadyProbeAddr" mapstructure:"appReadyProbeAddr"` // optional host:port TCP-polled after the --delay floor (bounded by healthPollTimeout) before firing the first test — the TCP-accept analog of healthUrl for apps with no HTTP health endpoint (e.g. a k8s replay pod's app Service, or a native app on a fixed port). Empty preserves the fixed --delay behavior. Unlike test.port it NEVER affects request routing; it is only a readiness probe.
 
-	// SelectedFromCommandLine says SelectedTests is the command line's own
-	// (-t/--test-sets), not keploy.yml's: with the proven switch off, only a
-	// name the command line gave that is not recorded is refused; one
-	// keploy.yml inherited is left out with a warning (Replayer.selectTestSets).
+	// SelectedFromCommandLine says SelectedTests came from the command line
+	// (-t/--test-sets) rather than keploy.yml (Replayer.selectTestSets).
 	SelectedFromCommandLine bool `json:"-" yaml:"-" mapstructure:"-"`
 
 	// APITimeoutSet says APITimeout is the user's own: --api-timeout, or
-	// test.apiTimeout in keploy.yml. Under the proven switch it is the only
+	// test.apiTimeout in keploy.yml. it is the only
 	// bound on the app's answer to a test case. keploy sets none of its
 	// own (design v14 rule 15, row W1): without it a test waits for the
 	// app's answer however long a loaded machine takes.
 	APITimeoutSet bool `json:"-" yaml:"-" mapstructure:"-"`
 
-	// DisableAppReadyProbe turns off the app-readiness probing that
-	// runs before the first test fires — the docker/compose
-	// published-port gates, AppReadyProbeAddr, and the resolved
-	// test-target fallback — and every other connect-then-close dial
-	// of the app's address: the reset re-send's readiness re-gate, and
-	// the wait of a test request the app refused. --health-url is still
-	// polled, as an explicit operator request rather than an inferred
-	// probe. For an app whose process keploy runs, its exit ends the
-	// waits, so they have no time limit: past HealthPollTimeout the
-	// health URL is polled on until it answers 2xx, saying every so
-	// often that it still waits, and a refused test request is sent
-	// again every so often instead of being preceded by a probe. For
-	// any other, the waits stay bounded: past HealthPollTimeout the
-	// fixed Delay, and the bounded re-sends of a refused request.
+	// DisableAppReadyProbe turns off the app-readiness probing that runs before
+	// the first test fires — the docker/compose published-port gates,
+	// AppReadyProbeAddr, and the resolved test-target fallback — and every other
+	// connect-then-close dial of the app's address: the reset re-send's readiness
+	// re-gate, and the wait of a test request the app refused. --health-url is
+	// still polled, as an explicit operator request rather than an inferred
+	// probe.
 	//
-	// It exists for embedders that drive replay as a library in an
-	// environment where a connect-then-close probe is DESTRUCTIVE.
-	// keploy/k8s-proxy is the motivating case: on its cluster-mode path
-	// the app is reached through a kubectl port-forward, and probing it
-	// can make kubelet's SPDY relay tear the session down ("lost
-	// connection to pod"), killing the app and agent forwards together.
+	// It exists for embedders that drive replay as a library in an environment
+	// where a connect-then-close probe is DESTRUCTIVE. keploy/k8s-proxy is the
+	// motivating case: on its cluster-mode path the app is reached through a
+	// kubectl port-forward, and probing it can make kubelet's SPDY relay tear the
+	// session down ("lost connection to pod"), killing the app and agent forwards
+	// together.
 	//
-	// Leaving a gate input unset is NOT a reliable way to express this:
-	// such a caller still sets Test.Host (it rewrites recorded request
-	// URLs), and the resolved-test-target fallback will reach for that
-	// address and probe it. Intent has to be stated, not inferred.
+	// Leaving a gate input unset is NOT a reliable way to express this: such a
+	// caller still sets Test.Host (it rewrites recorded request URLs), and the
+	// resolved-test-target fallback will reach for that address and probe it.
+	// Intent has to be stated, not inferred.
 	DisableAppReadyProbe   bool                `json:"disableAppReadyProbe" yaml:"disableAppReadyProbe" mapstructure:"disableAppReadyProbe"`
 	Host                   string              `json:"host" yaml:"host" mapstructure:"host"`
 	Port                   uint32              `json:"port" yaml:"port" mapstructure:"port"`
@@ -599,9 +587,6 @@ type Test struct {
 	IgnoredTests           map[string][]string `json:"ignoredTests" yaml:"ignoredTests" mapstructure:"ignoredTests"`
 	DisableLineCoverage    bool                `json:"disableLineCoverage" yaml:"disableLineCoverage" mapstructure:"disableLineCoverage"`
 	UpdateTemplate         bool                `json:"updateTemplate" yaml:"updateTemplate" mapstructure:"updateTemplate"`
-	MustPass               bool                `json:"mustPass" yaml:"mustPass" mapstructure:"mustPass"`
-	MaxFailAttempts        uint32              `json:"maxFailAttempts" yaml:"maxFailAttempts" mapstructure:"maxFailAttempts"`
-	MaxFlakyChecks         uint32              `json:"maxFlakyChecks" yaml:"maxFlakyChecks" mapstructure:"maxFlakyChecks"`
 	ProtoFile              string              `json:"protoFile" yaml:"protoFile" mapstructure:"protoFile"`
 	ProtoDir               string              `json:"protoDir" yaml:"protoDir" mapstructure:"protoDir"`
 	ProtoInclude           []string            `json:"protoInclude" yaml:"protoInclude" mapstructure:"protoInclude"`
@@ -631,7 +616,7 @@ type Test struct {
 	// from keploy.yml.
 	LearnsNoise bool `json:"-" yaml:"-" mapstructure:"-"`
 	// Learn runs the learn step in this replay (design v14 §7.2, row L;
-	// models.OutgoingOptions.Learn), under the proven switch: the agent pairs
+	// models.OutgoingOptions.Learn), : the agent pairs
 	// a call no recorded mock answers exactly with the mock it drifted from,
 	// and the replay writes what it learned onto the recording. Only record's
 	// full round sets it, in memory: the round that replays the build that
@@ -643,7 +628,7 @@ type Test struct {
 	LearnPool bool `json:"-" yaml:"-" mapstructure:"-"`
 	// ShareConcurrent shares, in this replay, the recordings made while
 	// several tests' requests were open (models.Mapping.Groups) between those
-	// tests, under the proven switch and beside Learn: each answers whichever
+	// tests, and beside Learn: each answers whichever
 	// of them makes its call, at most once, and the set's end settles which
 	// test made each (models.SetShares). Only the replay whose round pins
 	// what it settles onto mappings.yaml sets it, in memory: keploy record's
@@ -659,29 +644,25 @@ type Test struct {
 	// every mock (keploy record's auto-replay, whose sets were all just
 	// recorded).
 	LearnTests map[string]bool `json:"-" yaml:"-" mapstructure:"-"`
-	// MockNoiseDetection / MockNoiseStrict are the canonical spelling; the
-	// SchemaNoise* pair below is the previous one, kept so an existing
+	// The SchemaNoise* pair below is the previous one, kept so an existing
 	// keploy.yml keeps working. NormalizeMockNoise reconciles them — read via
-	// NoiseDetection() / NoiseStrict(), never off a field.
-	MockNoiseDetection bool `json:"mockNoiseDetection" yaml:"mockNoiseDetection" mapstructure:"mockNoiseDetection"` // detect request-body fields that drift between recording and replay and persist them as field-path noise (req_body_noise) during auto-replay matching; available to any parser implementing the shared mock-noise adapter
-	MockNoiseStrict    bool `json:"mockNoiseStrict" yaml:"mockNoiseStrict" mapstructure:"mockNoiseStrict"`          // replay-path enforcement: for a mock that already carries learned req_body_noise, match strictly — every request-body field must match except the learned-noise paths, so a non-noise drift fails the match
-	// Deprecated: use MockNoiseDetection.
-	SchemaNoiseDetection bool `json:"schemaNoiseDetection" yaml:"schemaNoiseDetection" mapstructure:"schemaNoiseDetection"` // detect request-body fields that drift between recording and replay and persist them as field-path noise (req_body_noise) during auto-replay matching; available to any parser implementing the shared schema-noise adapter
+	// NoiseDetection / NoiseStrict, never off a field.
+	MockNoiseStrict bool `json:"mockNoiseStrict" yaml:"mockNoiseStrict" mapstructure:"mockNoiseStrict"`
 	// Deprecated: use MockNoiseStrict.
 	SchemaNoiseStrict           bool          `json:"schemaNoiseStrict" yaml:"schemaNoiseStrict" mapstructure:"schemaNoiseStrict"`                                                   // replay-path enforcement: for a mock that already carries learned req_body_noise, match strictly — every request-body field must match except the learned-noise paths, so a non-noise drift fails the match. Left false on the auto-replay path so it can still learn noise leniently. Available to any parser implementing the shared schema-noise adapter.
-	StrictFailure               bool          `json:"strictFailure" yaml:"strictFailure" mapstructure:"strictFailure"`                                                               // when true, a response-failing test (testPass=false) is marked FAILED even if the consumed mock set diverged from the recorded mapping. Default false keeps the demotion: response failures with mock-set mismatch are marked OBSOLETE, which says the recorded mapping may be stale, and such a test has no verdict (FailureInfo.MappingStale): its test set is not judged and keploy exits non-zero, never a silent pass; re-record, or run with --disable-mapping --update-test-mapping. Set true to surface every response divergence as a real test failure for CI gating; the per-test OBSOLETE label is replaced by FAILED but the mappingDiff (expected vs actual mocks, missing calls) is still written to the report for diagnostics.
-	AssertDependencies          bool          `json:"assertDependencies" yaml:"assertDependencies" mapstructure:"assertDependencies"`                                                // when true, a per-test dependency the recording says this test exercised (a mapped, non-reusable-tier mock) that goes UNCONSUMED during replay fails the test: FAILED status, failed test set, non-zero exit. DEFAULT FALSE ON PURPOSE — today such a test passes when its response still matched, so defaulting this true would flip every existing suite red on upgrade (one whose response also failed is demoted to OBSOLETE and reported not judged, its test set not judged and keploy exiting non-zero: keploy-consumer-design-v2.md §5 false-pass row 0, "worker stops producing -> expected mock unconsumed -> OBSOLETE, exit 0, verified_green", closed). See also §7 slice 4. Independent of strictFailure: that flag only promotes a test whose RESPONSE also failed, so it cannot catch the response-matched-but-dependency-vanished case this flag exists for. Regardless of this flag the DepResult rows are always written and always rendered, so the missing dependency is visible in the report / JUnit / --format json either way, and they are the same size either way — this flag changes the verdict only, never what is persisted. CAVEAT on what "unconsumed" can prove: the per-test consumed-mock set is drained the moment the response comes back, so an outgoing call the app makes AFTER writing its response (audit write, analytics POST, cache set, async token refresh) is attributed to the NEXT test and reads as missing here. The signal is "not observed during this test's window", not "never made". PRECONDITIONS — the signal it keys off (an armed per-test mock mapping) is not computed unless ALL hold: instrument mode (`keploy test -c "<cmd>"`, not --base-path / remote-agent), mapping enabled (NOT test.disableMapping), and the test set has a usable mappings.yaml (re-record, or run once with --update-test-mapping, for test sets recorded before mappings existed). ELIGIBILITY — even with all of those, only PER-TEST tier mocks are asserted. Session/connection-tier mocks are excluded (recorded once at app boot, shared across every test, so a per-test presence assertion on them fails healthy tests at random) and so is DNS (non-deterministic resolution order). models.Mock.DeriveLifetime classifies an UNTAGGED HTTP / HTTP2 / Postgres / MySQL / Generic mock as session-tier, so a recording whose mocks carry no per-test tier tag has NOTHING eligible: every test is reported dependencies_checked=false (NOT CHECKED — not "checked and clean") and this flag cannot fail anything, with one WARN per test set naming that reason. SCOPE — streaming test cases (pkg.IsHTTPStreamingTestCase: server-sent events, NDJSON or multipart by their Content-Type, and application/stream+json under KEPLOY_PROVEN=1, or a text or binary body the recording kept as frames; never a response on its Transfer-Encoding alone) are exempt whatever the preconditions say: RunTestSet defers them to a second pass that populates no DepResult and never resolves a dependency verdict, so this flag cannot fail a streaming test. When a precondition fails, or a test set defers streaming test cases, the replayer logs one WARN per test set naming the reason, rather than reporting a green run for an assertion that never executed. COVERAGE TODAY, recorded here so it is a decision rather than a support-thread discovery: DeriveLifetime's kind fallback (rule 4) catches the untagged case and its lax-mode promotion (rule 5) catches EVERY non-canonical tag for the same kind list, so under default settings there is no tag value that makes an HTTP / HTTP2 / MySQL / Postgres / PostgresV2 / Generic mock per-test tier — measured across all 42 kind x tag combinations. Since only per-test tier is eligible, this flag cannot fail a test in an HTTP, MySQL, Postgres or Generic suite; it reaches the checked branch only for Mongo / Redis / gRPC-style recordings, or when KEPLOY_STRICT_MOCK_WINDOW is set to an enabling value (a disk-load-time env gate that StrictMockWindow below deliberately does NOT control — see the Scope note on laxKindFallbackDisabled in pkg/models/lifetime.go). For every other suite the flag is inert by construction and its only signal is the one WARN per test set. Widening that is a FOLLOW-UP and needs one of: the tier taggers emitting a canonical per-test tag for HTTP/Postgres/MySQL, or the lax kind fallback being disabled for newly-recorded test sets. Until one of those lands, release notes for this flag must say which recordings it actually covers.
-	StrictMockWindow            bool          `json:"strictMockWindow" yaml:"strictMockWindow" mapstructure:"strictMockWindow"`                                                      // Strict containment: per-test (LifetimePerTest) mocks whose request timestamp falls outside the outer test window are DROPPED rather than promoted to the cross-test unfiltered pool, which eliminates cross-test mock bleed. Default TRUE now that every stateful-protocol recorder classifies mocks finely enough (session vs per-test for connection-alive commands, per-connection data mocks) that legitimate cross-test sharing is encoded as session/connection lifetime rather than implicit out-of-window reuse. Opt out by setting this to false in keploy.yaml, or export KEPLOY_STRICT_MOCK_WINDOW=0 at process start — the env var wins over config.
+	StrictFailure               bool          `json:"strictFailure" yaml:"strictFailure" mapstructure:"strictFailure"`                                                               // Always true in exact serving (proven-default flip); response failures are always FAILED.
+	AssertDependencies          bool          `json:"assertDependencies" yaml:"assertDependencies" mapstructure:"assertDependencies"`                                                // Always true in exact serving (proven-default flip); recorded per-test dependencies are always asserted.
+	StrictMockWindow            bool          `json:"strictMockWindow" yaml:"strictMockWindow" mapstructure:"strictMockWindow"`                                                      // Always true in exact serving (proven-default flip); strict per-test mock window containment is always on.
 	KeepAppAlive                bool          `json:"keepAppAlive" yaml:"keepAppAlive" mapstructure:"keepAppAlive"`                                                                  // Start the user app ONCE on the outer errgroup at Start() time instead of restarting it per test-set. Skips the per-test-set RunApplication spawn + NotifyGracefulShutdown (reuses the existing serveTest gating) and skips the --delay wait on every test-set after the first (the app is already warm after the boundary). Matches the production globality autoreplay shape where a single user-app process serves every test-set back-to-back; required for cross-test-set bugs that need a long-lived TCP connection (asyncpg pool, JDBC HikariCP pool, etc.) to surface — see keploy/integrations#203 for the session-tier staleness case. Works for every cmdType that manages a user application (docker-compose, docker-run, docker-start, native); cmdType == Empty (no -c) short-circuits the one-shot spawn since there's nothing to manage. Default FALSE preserves the historical per-test-set restart behaviour.
 	ConnectionPoolIdleRetention time.Duration `json:"connectionPoolIdleRetention,omitempty" yaml:"connectionPoolIdleRetention,omitempty" mapstructure:"connectionPoolIdleRetention"` // How long a per-connID connection-scoped mock pool survives without activity before the idle sweeper reclaims it. Default 5m — enough for HikariCP-style pooled connections bridging test boundaries without activity. Extend for long-running integration tests that may idle a connection between requests for more than 5 minutes; shorter values make the sweeper more aggressive at cost of potentially reclaiming active connections. Zero / negative reverts to the default.
-	DisableStatefulMocks        bool          `json:"disableStatefulMocks" yaml:"disableStatefulMocks" mapstructure:"disableStatefulMocks"`                                          // Turn OFF cursor consumption of stateful data-plane mocks. Default FALSE (stateful on): repeated identical dependency requests are served successive recorded responses in record order, then saturate on the last, so a stateful sequence (a counter, a created-then-read row) replays as 1,2,3 instead of 1,1,1. Set true to restore the legacy "serve the first recorded response every time" behaviour. Only affects mocks classified ConsumeCursorSaturate (untagged/lax data-plane kinds, and HTTP mocks a recorder stated perTest); at one recorded response it is a no-op. For a recording that states lifetimes, a test's own HTTP recordings are then each served once, as other per-test mocks are, so a repeat beyond them misses; recordings no open test owns are served every time.
-	DisableMockCorrelation      bool          `json:"disableMockCorrelation" yaml:"disableMockCorrelation" mapstructure:"disableMockCorrelation"`                                    // Turn OFF request→response echo correlation. Default FALSE (on): when the app mints a random value (UUID/nonce/idempotency key), sends it to a dependency, and the dependency echoes it back, replay captures the live request value and renders it into the served response instead of replaying the stale recorded value (a mismatch) or masking it as noise (which hides regressions). Set true to serve the recorded value. Only affects mocks carrying learned correlations.
+	DisableStatefulMocks        bool          `json:"disableStatefulMocks" yaml:"disableStatefulMocks" mapstructure:"disableStatefulMocks"`                                          // Always false in exact serving (proven-default flip); stateful mock ordering is always on.
+	DisableMockCorrelation      bool          `json:"disableMockCorrelation" yaml:"disableMockCorrelation" mapstructure:"disableMockCorrelation"`                                    // Turn OFF MongoDB v2 same-call request→response echo variable rendering (integrations/pkg/mongo/v2). Default FALSE (on): when an app mints a random value and MongoDB echoes it back on the same call, replay renders the live value into the served response; set true to serve the recorded value. Legacy Spec.Correlations was removed in the proven-default flip; HTTP/gRPC/SQL echo rendering is controlled by learned variables, not this flag.
 	CmdUsed                     string        `json:"-" yaml:"-" mapstructure:"-"`                                                                                                   // Full command used for the test run (set at runtime)
 	// SkipReasons is why a test the run skips is skipped: test set -> test case
 	// -> reason. Set at run time by whatever fills IgnoredTests with a reason
 	// (the proven model's verdicts gate, or a cloud replay skipping a test with
 	// no mapping entry), never read from keploy.yml. The replayer writes it
-	// into the IGNORED result's SkipReason, with the proven switch on or off.
+	// into the IGNORED result's SkipReason.
 	SkipReasons map[string]map[string]string `json:"-" yaml:"-" mapstructure:"-"`
 	// SkipKinds names the kind of each skip SkipReasons gives a reason for, by
 	// the same test set -> test case, so the run does not call a skip that is

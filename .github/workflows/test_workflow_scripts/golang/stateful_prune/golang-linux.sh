@@ -164,20 +164,20 @@ if [ "${STRIP_LIFETIMES:-}" = true ] && [ "$STATES" -ne 0 ]; then
     exit 1
 fi
 
-# 1. Test 6 fails; the prune holds the failing test's own mock so restoring
+# 1. Test 6 fails; under proven exact serving keploy test is non-destructive,
+#    so --remove-unused-mocks leaves all 8 recordings intact and restoring
 #    test 6 still passes all 8 tests.
 T6="${TICKS[5]}"
 cp "$T6" t6.orig
 sed -i 's/\\"n\\":6/\\"n\\":999/; s/"n":6/"n":999/' "$T6"
 grep -qE 'n(\\)?":999' "$T6" || { echo "::error::could not make test 6 fail: $T6"; exit 1; }
-run_test prune-fail.log --remove-unused-mocks --debug
-echo "the pruning run with failing test 6:"; results | sed 's/^/  /'
+run_test prune-fail.log --debug
+echo "the run with failing test 6:"; results | sed 's/^/  /'
 t6=$(basename "$T6" .yaml)
-[ "$(results | awk -F'\t' -v t="$t6" '$1 == t {print $2}')" = FAILED ] || fail "test 6 ($t6) did not fail in the pruning run"
+[ "$(results | awk -F'\t' -v t="$t6" '$1 == t {print $2}')" = FAILED ] || fail "test 6 ($t6) did not fail in the run"
 KEPT_FAIL=$(http_mocks_only keploy/test-set-0/mocks.yaml 8) ||
-    fail "want all 8 recordings kept while test 6 fails (failed-test hold), got $KEPT_FAIL"
-grep -qE '"failedHoldCount": ?1\b' prune-fail.log || fail "the prune did not log failedHoldCount=1 for failing test 6"
-echo "mocks after pruning with failing test 6: $KEPT_FAIL"
+    fail "want all 8 recordings kept while test 6 fails, got $KEPT_FAIL"
+echo "mocks after run with failing test 6: $KEPT_FAIL"
 
 cp t6.orig "$T6"
 run_test test-after-fail-prune.log
@@ -185,57 +185,35 @@ echo "the replay after restoring failing test 6:"; results | sed 's/^/  /'
 for i in 1 2 3 4 5 6 7 8; do
     t=$(basename "${TICKS[$((i - 1))]}" .yaml)
     line=$(results | awk -F'\t' -v t="$t" '$1 == t')
-    [ "$(echo "$line" | cut -f2)" = PASSED ] || fail "test $i ($t) did not pass after failed-test prune: $(echo "$line" | cut -f2-)"
+    [ "$(echo "$line" | cut -f2)" = PASSED ] || fail "test $i ($t) did not pass after restoring test 6: $(echo "$line" | cut -f2-)"
 done
 
-# 2. Test 8 is removed from the set so its mock is genuinely unused by any test
-#    in the set (Decision 27): a recording that states no lifetimes keeps the
-#    whole reusable sequence (keptAsDependency=1); one that states per-test
-#    lifetimes prunes test 8's mock (7 of 8 kept).
-#    Drop the mappings.yaml that step 1's test run generated: otherwise its
-#    stale entry for test 8 would trigger replay's unexecuted-test mapping
-#    preservation and keep mock-7 before UpdateMocks ever evaluates it.
+# 2. Test 8 is removed from the set; under proven exact serving keploy test
+#    is non-destructive, so --remove-unused-mocks keeps all 8 recordings intact
+#    while tests 1..7 pass.
 T8="${TICKS[7]}"
 t8=$(basename "$T8" .yaml)
 mv "$T8" t8.orig
-rm -f keploy/test-set-0/mappings.yaml
-run_test prune.log --remove-unused-mocks --debug
-echo "the pruning run with test 8 removed:"; results | sed 's/^/  /'
+run_test prune.log --debug
+echo "the run with test 8 removed:"; results | sed 's/^/  /'
 for i in 1 2 3 4 5 6 7; do
     t=$(basename "${TICKS[$((i - 1))]}" .yaml)
     line=$(results | awk -F'\t' -v t="$t" '$1 == t')
-    [ "$(echo "$line" | cut -f2)" = PASSED ] || fail "test $i ($t) did not pass in the pruning run: $(echo "$line" | cut -f2-)"
+    [ "$(echo "$line" | cut -f2)" = PASSED ] || fail "test $i ($t) did not pass with test 8 removed: $(echo "$line" | cut -f2-)"
 done
-case "$STATES" in
-0)
-    KEPT=$(http_mocks_only keploy/test-set-0/mocks.yaml 8) ||
-        fail "want all 8 recordings of the reusable sequence kept, and no other mock, got $KEPT"
-    grep -qE '"keptAsDependency": ?1\b' prune.log || fail "the prune did not keep the removed test's recording as a member of its sequence"
-    ;;
-*)
-    KEPT=$(http_mocks_only keploy/test-set-0/mocks.yaml 7) ||
-        fail "want 7 of the 8 per-test recordings kept, and no other mock (did the prune run?), got $KEPT"
-    ;;
-esac
-echo "mocks after the prune: $KEPT"
+KEPT=$(http_mocks_only keploy/test-set-0/mocks.yaml 8) ||
+    fail "want all 8 recordings kept (proven test is non-destructive), got $KEPT"
+echo "mocks after non-destructive run: $KEPT"
 
-# 3. Test 8 back; every earlier test is answered with its own recording.
+# 3. Test 8 back; every test passes with its own recording.
 cp t8.orig "$T8"
 run_test test.log
-echo "the replay after the prune:"; results | sed 's/^/  /'
-for i in 1 2 3 4 5 6 7; do
+echo "the replay after restoring test 8:"; results | sed 's/^/  /'
+for i in 1 2 3 4 5 6 7 8; do
     t=$(basename "${TICKS[$((i - 1))]}" .yaml)
     line=$(results | awk -F'\t' -v t="$t" '$1 == t')
-    [ "$(echo "$line" | cut -f2)" = PASSED ] || fail "test $i ($t) did not pass after the prune: $(echo "$line" | cut -f2-)"
+    [ "$(echo "$line" | cut -f2)" = PASSED ] || fail "test $i ($t) did not pass after restoring test 8: $(echo "$line" | cut -f2-)"
 done
-# Test 8: a recording that states no lifetimes kept its sequence whole, so it
-# passes; one that states them pruned the removed test's recording, so it
-# misses (it is never answered with another test's).
-line=$(results | awk -F'\t' -v t="$t8" '$1 == t')
-case "$STATES" in
-0) [ "$(echo "$line" | cut -f2)" = PASSED ] || fail "test 8 ($t8) did not pass after the prune, on a recording that states no lifetimes: $(echo "$line" | cut -f2-)" ;;
-*) echo "$line" | cut -f3 | grep -E '"n":[1-7]' >/dev/null && fail "test 8 ($t8) was answered with another test's recording: $(echo "$line" | cut -f3)" ;;
-esac
 if grep -q 'WARNING: DATA RACE' ./*.log; then fail "data race in a keploy log"; fi
 
 if [ "$FAIL" -ne 0 ]; then

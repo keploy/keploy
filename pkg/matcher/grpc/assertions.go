@@ -14,7 +14,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -44,7 +43,7 @@ func AssertionsReplaceComparison(tc *models.TestCase) bool {
 // gRPC-specific mapping of the shared assertion types:
 //   - status_code / status_code_in target the grpc-status trailer, which is the
 //     canonical gRPC status. The HTTP/2 :status pseudo-header is transport
-//     framing and is deliberately not used. Under KEPLOY_PROVEN=1 or on an
+//     framing and is deliberately not used. Under or on an
 //     empty/unreached response, an absent grpc-status trailer fails closed.
 //   - json_equal / json_contains run against unary message 0's decoded payload.
 //     Streaming responses fail closed on json_equal rather than silently
@@ -315,7 +314,7 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 // status code and whether the response carried a valid status that can satisfy
 // status_code / status_code_in assertions.
 //
-// Absent status fails closed (ok=false, code=-1) under KEPLOY_PROVEN=1 and on
+// Absent status fails closed (ok=false, code=-1) and on
 // an empty/unreached synthetic GrpcResp (no headers or trailers at all).
 // Non-numeric grpc-status always fails closed (ok=false, code=-1) so it cannot
 // match a synthetic -1 assertion.
@@ -325,16 +324,7 @@ func resolveGrpcAssertionStatus(resp *models.GrpcResp) (int, bool) {
 	}
 	statusText := resp.TrailersAsRead().OrdinaryHeaders["grpc-status"]
 	if statusText == "" {
-		if provenswitch.On() {
-			return provenGrpcStatusCode(statusText), false
-		}
-		if len(resp.Headers.PseudoHeaders) == 0 &&
-			len(resp.Headers.OrdinaryHeaders) == 0 &&
-			len(resp.Trailers.PseudoHeaders) == 0 &&
-			len(resp.Trailers.OrdinaryHeaders) == 0 {
-			return -1, false
-		}
-		return 0, true
+		return provenGrpcStatusCode(statusText), false
 	}
 	n, err := strconv.Atoi(statusText)
 	if err != nil {

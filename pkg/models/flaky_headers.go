@@ -195,7 +195,7 @@ func FlakyValueOnlyHeaderNoise() map[string][]string {
 }
 
 // CredentialHeaders are the request headers that say who is calling, or make
-// a call the one it is: under the proven switch they leave the static list and
+// a call the one it is: they leave the static list and
 // are compared (design v14 §7.2 item 8). A token minted earlier in the test is
 // a variable, one from the environment binds, one that drifts at record's
 // full round is learned as noise, and anything else must be the recorded one.
@@ -208,7 +208,7 @@ var CredentialHeaders = []string{
 }
 
 // PayloadHashHeaders are the request headers that carry a hash of the
-// request's own body, which a signature covers: under the proven switch they
+// request's own body, which a signature covers: they
 // leave the static list too, and the strict matcher compares each with the
 // body it hashes (founder decision 25): a hash must be the hash of the body
 // the client sent, a literal (UNSIGNED-PAYLOAD) the recorded one.
@@ -240,7 +240,7 @@ func ProvenFlakyHeaderNoise() map[string][]string {
 // ProvenFlakyPresenceExcusedHeaderNoise is FlakyPresenceExcusedHeaderNoise
 // without CredentialHeaders and PayloadHashHeaders, plus
 // ProvenOnlyFlakyHeaders: the presence-and-value static list a presence-aware
-// HTTP/1 matcher uses under the proven switch.
+// HTTP/1 matcher uses .
 func ProvenFlakyPresenceExcusedHeaderNoise() map[string][]string {
 	nm := FlakyPresenceExcusedHeaderNoise()
 	for _, h := range CredentialHeaders {
@@ -256,7 +256,7 @@ func ProvenFlakyPresenceExcusedHeaderNoise() map[string][]string {
 }
 
 // ProvenFlakyValueOnlyHeaderNoise is FlakyValueOnlyHeaderNoise without
-// CredentialHeaders: under the proven switch, CredentialHeaders are compared
+// CredentialHeaders: CredentialHeaders are compared
 // by both presence and value, while the remaining signature/credential headers
 // in FlakyValueOnlyHeaders require presence and ignore rotated values when
 // present on both sides.
@@ -268,11 +268,6 @@ func ProvenFlakyValueOnlyHeaderNoise() map[string][]string {
 	return nm
 }
 
-// ProvenOnlyFlakyHeaders are the headers the static list holds under the
-// proven switch only: the HTTP/1 strict matcher's
-// (ProvenFlakyPresenceExcusedHeaderNoise), the legacy external contract
-// (ProvenFlakyHeaderNoise), and the learn step's, one list, so that without
-// the switch the list is as it was.
 var ProvenOnlyFlakyHeaders = []string{
 	// aws-sdk-java v1's retry header (<retries>/<last backoff ms>/<capacity>):
 	// its capacity falls after any retryable error in the client's life, so

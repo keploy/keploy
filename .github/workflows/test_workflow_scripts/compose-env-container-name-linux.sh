@@ -159,7 +159,7 @@ record() {
   local name=$1 cmd=$2 ctr=$3 not=${4:-} log="$1.log" pid rc before=$FAIL n
   sudo rm -rf keploy
   : > "$log"
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" ${KEPLOY_PROVEN:+"KEPLOY_PROVEN=$KEPLOY_PROVEN"} "$RECORD_BIN" record -c "$cmd" --container-name "$ctr" \
+  sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$cmd" --container-name "$ctr" \
     --disable-tele --debug > "$log" 2>&1 &
   pid=$!
   if await "$log" "$pid" "APP LISTENING" 1; then
@@ -187,7 +187,7 @@ record() {
     echo "FAIL: $name: keploy did not find the container compose named $ctr"
     FAIL=1
   fi
-  verify_ran "${KEPLOY_PROVEN:-}" "$log" || FAIL=$((FAIL + 1))
+  verify_ran 1 "$log" || FAIL=$((FAIL + 1))
   [ "$FAIL" -eq "$before" ] || tail -60 "$log"
 }
 
@@ -274,7 +274,7 @@ record_multi_and_check_teardown() {
   local name=$1 outvar=$2 log="$1.log" pid rc before=$FAIL n dbid="" leftover netleft
   sudo rm -rf keploy
   : > "$log"
-  sudo env PATH="$PATH" "${SUDO_ENV[@]}" ${KEPLOY_PROVEN:+"KEPLOY_PROVEN=$KEPLOY_PROVEN"} "$RECORD_BIN" record \
+  sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record \
     -c "CECN_REQ=1 COMPOSE_FILE=base.yml:override.yml docker compose up" --container-name "cecn-multi-$ID" \
     --disable-tele --debug > "$log" 2>&1 &
   pid=$!
@@ -317,7 +317,7 @@ record_multi_and_check_teardown() {
   if [ -n "$netleft" ]; then
     echo "FAIL: $name: keploy teardown left project networks behind: $netleft"; FAIL=1
   fi
-  verify_ran "${KEPLOY_PROVEN:-}" "$log" || FAIL=$((FAIL + 1))
+  verify_ran 1 "$log" || FAIL=$((FAIL + 1))
   [ "$FAIL" -eq "$before" ] || tail -60 "$log"
   printf -v "$outvar" '%s' "$dbid"
 }

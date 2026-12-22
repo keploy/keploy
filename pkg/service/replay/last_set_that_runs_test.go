@@ -122,44 +122,37 @@ func (h *lastCaseHooks) seen() (last, afterRuns []string) {
 // a test case sent in the set's first phase and for one recorded as a stream,
 // which the set sends after the others, last.
 func TestOnlyTheLastSetThatRunsSendsTheLastTestCaseHeader(t *testing.T) {
-	for _, on := range []bool{true, false} {
-		for _, shape := range lastSetShapes {
-			for _, streaming := range []bool{false, true} {
-				name := shape.name
-				if streaming {
-					name += "/its last test case a stream"
-				}
-				if !on {
-					name += "/switch off"
-				}
-				t.Run(name, func(t *testing.T) {
-					provenOn(t, on)
-					h := newPartialRunHarness(t, 2, 0)
-					if streaming {
-						h.streaming("test-2")
-					}
-					reports := &setsReportDB{prReportDB: h.report}
-					h.replayer.reportDB = reports
-					shape.apply(h)
-					h.replayer.config.Command = "./app"
-					h.replayer.config.CommandType = string(utils.Native)
-					h.replayer.config.Test.MaxFlakyChecks = 1
-					h.replayer.config.DisableANSI = true
-					hooks := &lastCaseHooks{}
-					h.replayer.hookImpl = hooks
-
-					_, statuses := startEarlierSetRun(t, h, reports)
-					last, _ := hooks.seen()
-					if want := []string{shape.want + "/test-2"}; !slices.Equal(last, want) {
-						t.Fatalf("the test cases sent with KEPLOY-LAST-TESTCASE: %v, want %v: the last test case of the last set that runs, alone", last, want)
-					}
-					for _, set := range shape.ids {
-						if shape.runs(set) && statuses[set] != string(models.TestSetStatusPassed) {
-							t.Fatalf("%s is %q (all %v), want PASSED", set, statuses[set], statuses)
-						}
-					}
-				})
+	for _, shape := range lastSetShapes {
+		for _, streaming := range []bool{false, true} {
+			name := shape.name
+			if streaming {
+				name += "/its last test case a stream"
 			}
+			t.Run(name, func(t *testing.T) {
+				h := newPartialRunHarness(t, 2, 0)
+				if streaming {
+					h.streaming("test-2")
+				}
+				reports := &setsReportDB{prReportDB: h.report}
+				h.replayer.reportDB = reports
+				shape.apply(h)
+				h.replayer.config.Command = "./app"
+				h.replayer.config.CommandType = string(utils.Native)
+				h.replayer.config.DisableANSI = true
+				hooks := &lastCaseHooks{}
+				h.replayer.hookImpl = hooks
+
+				_, statuses := startEarlierSetRun(t, h, reports)
+				last, _ := hooks.seen()
+				if want := []string{shape.want + "/test-2"}; !slices.Equal(last, want) {
+					t.Fatalf("the test cases sent with KEPLOY-LAST-TESTCASE: %v, want %v: the last test case of the last set that runs, alone", last, want)
+				}
+				for _, set := range shape.ids {
+					if shape.runs(set) && statuses[set] != string(models.TestSetStatusPassed) {
+						t.Fatalf("%s is %q (all %v), want PASSED", set, statuses[set], statuses)
+					}
+				}
+			})
 		}
 	}
 }
@@ -172,47 +165,40 @@ func TestOnlyTheLastSetThatRunsSendsTheLastTestCaseHeader(t *testing.T) {
 // after the run, its call to the agent left out: never in the last set that
 // runs, before a later set has written its report.
 func TestAComposeRunCallsAfterTestRunInTheLastSetByItsPlace(t *testing.T) {
-	for _, on := range []bool{true, false} {
-		for _, shape := range lastSetShapes {
-			name := shape.name
-			if !on {
-				name += "/switch off"
-			}
-			t.Run(name, func(t *testing.T) {
-				provenOn(t, on)
-				h := newPartialRunHarness(t, 2, 0)
-				reports := &setsReportDB{prReportDB: h.report}
-				h.replayer.reportDB = reports
-				shape.apply(h)
-				h.replayer.config.Command = "docker compose up"
-				h.replayer.config.CommandType = string(utils.DockerCompose)
-				h.replayer.config.Test.Mocking = false
-				h.replayer.config.Test.MaxFlakyChecks = 1
-				h.replayer.config.DisableANSI = true
-				// A set that brings its stack up waits for the agent in it to
-				// answer /health first.
-				agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
-				t.Cleanup(agent.Close)
-				h.replayer.config.Agent.AgentURI = agent.URL
-				hooks := &lastCaseHooks{}
-				h.replayer.hookImpl = hooks
+	for _, shape := range lastSetShapes {
+		name := shape.name
+		t.Run(name, func(t *testing.T) {
+			h := newPartialRunHarness(t, 2, 0)
+			reports := &setsReportDB{prReportDB: h.report}
+			h.replayer.reportDB = reports
+			shape.apply(h)
+			h.replayer.config.Command = "docker compose up"
+			h.replayer.config.CommandType = string(utils.DockerCompose)
+			h.replayer.config.Test.Mocking = false
+			h.replayer.config.DisableANSI = true
+			// A set that brings its stack up waits for the agent in it to
+			// answer /health first.
+			agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+			t.Cleanup(agent.Close)
+			h.replayer.config.Agent.AgentURI = agent.URL
+			hooks := &lastCaseHooks{}
+			h.replayer.hookImpl = hooks
 
-				_, statuses := startEarlierSetRun(t, h, reports)
-				_, afterRuns := hooks.seen()
-				want := []string{shape.want + " (no agent)"}
-				if last := shape.ids[len(shape.ids)-1]; shape.runs(last) {
-					want = []string{last}
+			_, statuses := startEarlierSetRun(t, h, reports)
+			_, afterRuns := hooks.seen()
+			want := []string{shape.want + " (no agent)"}
+			if last := shape.ids[len(shape.ids)-1]; shape.runs(last) {
+				want = []string{last}
+			}
+			if !slices.Equal(afterRuns, want) {
+				t.Fatalf("the run's AfterTestRun calls, each by the set it came in: %v, want %v: once, in the last set by its place, its agent up, or after the run when that set runs nothing", afterRuns, want)
+			}
+			for _, set := range shape.ids {
+				if shape.runs(set) && statuses[set] != string(models.TestSetStatusPassed) {
+					t.Fatalf("%s is %q (all %v), want PASSED", set, statuses[set], statuses)
 				}
-				if !slices.Equal(afterRuns, want) {
-					t.Fatalf("the run's AfterTestRun calls, each by the set it came in: %v, want %v: once, in the last set by its place, its agent up, or after the run when that set runs nothing", afterRuns, want)
-				}
-				for _, set := range shape.ids {
-					if shape.runs(set) && statuses[set] != string(models.TestSetStatusPassed) {
-						t.Fatalf("%s is %q (all %v), want PASSED", set, statuses[set], statuses)
-					}
-				}
-			})
-		}
+			}
+		})
 	}
 }
 
@@ -261,49 +247,43 @@ func (c *composeStopsInstr) StopComposeApp(ctx context.Context) (string, error) 
 // returned before it, and the app stopped only with the run, after every
 // read.
 func TestAReusedComposeStackStopsItsAppOnceAtTheLastSetThatRuns(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		for _, last := range []string{"ignored", "empty"} {
-			name := "the last set " + last
-			if on {
-				name += "/switch on"
+	for _, last := range []string{"ignored", "empty"} {
+		name := "the last set " + last
+		name += "/switch on"
+		t.Run(name, func(t *testing.T) {
+			h := newPartialRunHarness(t, 2, 0)
+			reports := &setsReportDB{prReportDB: h.report}
+			h.replayer.reportDB = reports
+			shape := lastSetShape{ids: []string{"test-set-0", "test-set-1"}}
+			want := models.TestSetStatusNoTestsToRun
+			if last == "ignored" {
+				shape.ignored = map[string][]string{"test-set-1": {}}
+				want = models.TestSetStatusIgnored
+			} else {
+				shape.empty = "test-set-1"
 			}
-			t.Run(name, func(t *testing.T) {
-				provenOn(t, on)
-				h := newPartialRunHarness(t, 2, 0)
-				reports := &setsReportDB{prReportDB: h.report}
-				h.replayer.reportDB = reports
-				shape := lastSetShape{ids: []string{"test-set-0", "test-set-1"}}
-				want := models.TestSetStatusNoTestsToRun
-				if last == "ignored" {
-					shape.ignored = map[string][]string{"test-set-1": {}}
-					want = models.TestSetStatusIgnored
-				} else {
-					shape.empty = "test-set-1"
-				}
-				shape.apply(h)
-				h.replayer.config.Command = "docker compose up"
-				h.replayer.config.CommandType = string(utils.DockerCompose)
-				h.replayer.config.Test.Mocking = true
-				h.replayer.config.Test.MaxFlakyChecks = 1
-				h.replayer.config.DisableANSI = true
-				agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
-				t.Cleanup(agent.Close)
-				h.replayer.config.Agent.AgentURI = agent.URL
-				c := &composeStopsInstr{composeInstr: &composeInstr{prInstr: h.instr}, reports: reports}
-				h.replayer.instrumentation = c
+			shape.apply(h)
+			h.replayer.config.Command = "docker compose up"
+			h.replayer.config.CommandType = string(utils.DockerCompose)
+			h.replayer.config.Test.Mocking = true
+			h.replayer.config.DisableANSI = true
+			agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+			t.Cleanup(agent.Close)
+			h.replayer.config.Agent.AgentURI = agent.URL
+			c := &composeStopsInstr{composeInstr: &composeInstr{prInstr: h.instr}, reports: reports}
+			h.replayer.instrumentation = c
 
-				_, statuses := startEarlierSetRun(t, h, reports)
-				c.smu.Lock()
-				stoppedIn, reportedAtStop := slices.Clone(c.stoppedIn), c.reportedAtStop
-				c.smu.Unlock()
-				if !slices.Equal(stoppedIn, []string{"test-set-0"}) || reportedAtStop {
-					t.Fatalf("the app's container was stopped in the sessions %v, test-set-0's report written first: %v; want it stopped once, in test-set-0, before its report", stoppedIn, reportedAtStop)
-				}
-				if statuses["test-set-0"] != string(models.TestSetStatusPassed) || statuses["test-set-1"] != string(want) {
-					t.Fatalf("statuses %v; want test-set-0 PASSED and test-set-1 %s", statuses, want)
-				}
-			})
-		}
+			_, statuses := startEarlierSetRun(t, h, reports)
+			c.smu.Lock()
+			stoppedIn, reportedAtStop := slices.Clone(c.stoppedIn), c.reportedAtStop
+			c.smu.Unlock()
+			if !slices.Equal(stoppedIn, []string{"test-set-0"}) || reportedAtStop {
+				t.Fatalf("the app's container was stopped in the sessions %v, test-set-0's report written first: %v; want it stopped once, in test-set-0, before its report", stoppedIn, reportedAtStop)
+			}
+			if statuses["test-set-0"] != string(models.TestSetStatusPassed) || statuses["test-set-1"] != string(want) {
+				t.Fatalf("statuses %v; want test-set-0 PASSED and test-set-1 %s", statuses, want)
+			}
+		})
 	}
 }
 
@@ -343,53 +323,47 @@ func (h *reportsAtAfterRunHooks) AfterTestRun(ctx context.Context, testRunID str
 // writes its report as it returns, after the set before it: called in the
 // last set that runs, the hook found none for it.
 func TestAComposeRunsAfterTestRunFindsEverySetsReport(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		for _, mocking := range []bool{false, true} {
-			for _, last := range []string{"runs", "ignored", "empty"} {
-				name := "a stack per set"
-				if mocking {
-					name = "a reused stack"
-				}
-				name += "/the last set " + last
-				if on {
-					name += "/switch on"
-				}
-				t.Run(name, func(t *testing.T) {
-					provenOn(t, on)
-					h := newPartialRunHarness(t, 2, 0)
-					reports := &setsReportDB{prReportDB: h.report}
-					h.replayer.reportDB = reports
-					shape := lastSetShape{ids: []string{"test-set-0", "test-set-1"}}
-					switch last {
-					case "ignored":
-						shape.ignored = map[string][]string{"test-set-1": {}}
-					case "empty":
-						shape.empty = "test-set-1"
-					}
-					shape.apply(h)
-					h.replayer.config.Command = "docker compose up"
-					h.replayer.config.CommandType = string(utils.DockerCompose)
-					h.replayer.config.Test.Mocking = mocking
-					h.replayer.config.Test.MaxFlakyChecks = 1
-					h.replayer.config.DisableANSI = true
-					agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
-					t.Cleanup(agent.Close)
-					h.replayer.config.Agent.AgentURI = agent.URL
-					if mocking {
-						h.replayer.instrumentation = &composeInstr{prInstr: h.instr}
-					}
-					hooks := &reportsAtAfterRunHooks{reports: reports}
-					h.replayer.hookImpl = hooks
-
-					_, statuses := startEarlierSetRun(t, h, reports)
-					hooks.mu.Lock()
-					calls, missing := hooks.calls, slices.Clone(hooks.missing)
-					hooks.mu.Unlock()
-					if calls != 1 || len(missing) != 0 {
-						t.Fatalf("AfterTestRun called %d time(s), the sets with no final report at it: [%s] (statuses after the run %v); want one call, every set's report written", calls, strings.Join(missing, ","), statuses)
-					}
-				})
+	for _, mocking := range []bool{false, true} {
+		for _, last := range []string{"runs", "ignored", "empty"} {
+			name := "a stack per set"
+			if mocking {
+				name = "a reused stack"
 			}
+			name += "/the last set " + last
+			name += "/switch on"
+			t.Run(name, func(t *testing.T) {
+				h := newPartialRunHarness(t, 2, 0)
+				reports := &setsReportDB{prReportDB: h.report}
+				h.replayer.reportDB = reports
+				shape := lastSetShape{ids: []string{"test-set-0", "test-set-1"}}
+				switch last {
+				case "ignored":
+					shape.ignored = map[string][]string{"test-set-1": {}}
+				case "empty":
+					shape.empty = "test-set-1"
+				}
+				shape.apply(h)
+				h.replayer.config.Command = "docker compose up"
+				h.replayer.config.CommandType = string(utils.DockerCompose)
+				h.replayer.config.Test.Mocking = mocking
+				h.replayer.config.DisableANSI = true
+				agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+				t.Cleanup(agent.Close)
+				h.replayer.config.Agent.AgentURI = agent.URL
+				if mocking {
+					h.replayer.instrumentation = &composeInstr{prInstr: h.instr}
+				}
+				hooks := &reportsAtAfterRunHooks{reports: reports}
+				h.replayer.hookImpl = hooks
+
+				_, statuses := startEarlierSetRun(t, h, reports)
+				hooks.mu.Lock()
+				calls, missing := hooks.calls, slices.Clone(hooks.missing)
+				hooks.mu.Unlock()
+				if calls != 1 || len(missing) != 0 {
+					t.Fatalf("AfterTestRun called %d time(s), the sets with no final report at it: [%s] (statuses after the run %v); want one call, every set's report written", calls, strings.Join(missing, ","), statuses)
+				}
+			})
 		}
 	}
 }
@@ -402,57 +376,51 @@ func TestAComposeRunsAfterTestRunFindsEverySetsReport(t *testing.T) {
 // writes no report. Looked for among every recorded set, test-set-1 would be
 // the last that runs, and no set the run runs would do either.
 func TestARunOfSelectedSetsEndsAtTheLastSelectedSetThatRuns(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		for _, compose := range []bool{false, true} {
-			name := "native"
-			if compose {
-				name = "a reused docker compose stack"
-			}
-			if on {
-				name += "/switch on"
-			}
-			t.Run(name, func(t *testing.T) {
-				provenOn(t, on)
-				h := newPartialRunHarness(t, 2, 0)
-				reports := &setsReportDB{prReportDB: h.report}
-				h.replayer.reportDB = reports
-				lastSetShape{ids: []string{"test-set-0", "test-set-1"}}.apply(h)
-				h.replayer.config.Test.SelectedTests = map[string][]string{"test-set-0": {}}
-				h.replayer.config.Command = "./app"
-				h.replayer.config.CommandType = string(utils.Native)
-				h.replayer.config.Test.MaxFlakyChecks = 1
-				h.replayer.config.DisableANSI = true
-				var c *composeStopsInstr
-				if compose {
-					h.replayer.config.Command = "docker compose up"
-					h.replayer.config.CommandType = string(utils.DockerCompose)
-					h.replayer.config.Test.Mocking = true
-					agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
-					t.Cleanup(agent.Close)
-					h.replayer.config.Agent.AgentURI = agent.URL
-					c = &composeStopsInstr{composeInstr: &composeInstr{prInstr: h.instr}, reports: reports}
-					h.replayer.instrumentation = c
-				}
-				hooks := &lastCaseHooks{}
-				h.replayer.hookImpl = hooks
-
-				_, statuses := startEarlierSetRun(t, h, reports)
-				if last, _ := hooks.seen(); !slices.Equal(last, []string{"test-set-0/test-2"}) {
-					t.Fatalf("the test cases sent with KEPLOY-LAST-TESTCASE: %v, want [test-set-0/test-2]: the last test case of the last selected set that runs", last)
-				}
-				if _, ran := statuses["test-set-1"]; ran || statuses["test-set-0"] != string(models.TestSetStatusPassed) {
-					t.Fatalf("statuses %v; want test-set-0 PASSED and no report of test-set-1, which the run did not select", statuses)
-				}
-				if c == nil {
-					return
-				}
-				c.smu.Lock()
-				stoppedIn, reportedAtStop := slices.Clone(c.stoppedIn), c.reportedAtStop
-				c.smu.Unlock()
-				if !slices.Equal(stoppedIn, []string{"test-set-0"}) || reportedAtStop {
-					t.Fatalf("the app's container was stopped in the sessions %v, test-set-0's report written first: %v; want it stopped once, in test-set-0, before its report", stoppedIn, reportedAtStop)
-				}
-			})
+	for _, compose := range []bool{false, true} {
+		name := "native"
+		if compose {
+			name = "a reused docker compose stack"
 		}
+		name += "/switch on"
+		t.Run(name, func(t *testing.T) {
+			h := newPartialRunHarness(t, 2, 0)
+			reports := &setsReportDB{prReportDB: h.report}
+			h.replayer.reportDB = reports
+			lastSetShape{ids: []string{"test-set-0", "test-set-1"}}.apply(h)
+			h.replayer.config.Test.SelectedTests = map[string][]string{"test-set-0": {}}
+			h.replayer.config.Command = "./app"
+			h.replayer.config.CommandType = string(utils.Native)
+			h.replayer.config.DisableANSI = true
+			var c *composeStopsInstr
+			if compose {
+				h.replayer.config.Command = "docker compose up"
+				h.replayer.config.CommandType = string(utils.DockerCompose)
+				h.replayer.config.Test.Mocking = true
+				agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+				t.Cleanup(agent.Close)
+				h.replayer.config.Agent.AgentURI = agent.URL
+				c = &composeStopsInstr{composeInstr: &composeInstr{prInstr: h.instr}, reports: reports}
+				h.replayer.instrumentation = c
+			}
+			hooks := &lastCaseHooks{}
+			h.replayer.hookImpl = hooks
+
+			_, statuses := startEarlierSetRun(t, h, reports)
+			if last, _ := hooks.seen(); !slices.Equal(last, []string{"test-set-0/test-2"}) {
+				t.Fatalf("the test cases sent with KEPLOY-LAST-TESTCASE: %v, want [test-set-0/test-2]: the last test case of the last selected set that runs", last)
+			}
+			if _, ran := statuses["test-set-1"]; ran || statuses["test-set-0"] != string(models.TestSetStatusPassed) {
+				t.Fatalf("statuses %v; want test-set-0 PASSED and no report of test-set-1, which the run did not select", statuses)
+			}
+			if c == nil {
+				return
+			}
+			c.smu.Lock()
+			stoppedIn, reportedAtStop := slices.Clone(c.stoppedIn), c.reportedAtStop
+			c.smu.Unlock()
+			if !slices.Equal(stoppedIn, []string{"test-set-0"}) || reportedAtStop {
+				t.Fatalf("the app's container was stopped in the sessions %v, test-set-0's report written first: %v; want it stopped once, in test-set-0, before its report", stoppedIn, reportedAtStop)
+			}
+		})
 	}
 }

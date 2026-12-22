@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -142,7 +141,6 @@ func (*captureCountingSetupInstr) GetCaptureLosses(ctx context.Context) (models.
 // checked against, which failed the recording the user stopped as "not
 // verified".
 func TestStart_AStopBeforeTheConsumersRunLeavesNoTestCaseUnverified(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	saved := utils.ErrCode
 	utils.ErrCode = 0
 	t.Cleanup(func() { utils.ErrCode = saved })

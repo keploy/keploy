@@ -345,7 +345,7 @@ func (r *restartingAgent) handler(t *testing.T) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		r.mu.Lock()
 		if r.down {
-			if req.URL.Path != "/agent/health" {
+			if req.URL.Path != "/agent/health" && req.URL.Path != "/agent/containers/settle" {
 				r.downCalls++
 			}
 			r.mu.Unlock()
@@ -420,6 +420,7 @@ func newRestartingClient(t *testing.T, restartable bool) (*AgentClient, *restart
 	t.Cleanup(srv.Close)
 	cfg := &config.Config{}
 	cfg.Agent.AgentURI = srv.URL + "/agent"
+	t.Cleanup(func() { containerPushers.Delete(cfg.Agent.AgentURI) })
 	client := New(zap.NewNop(), nil, cfg)
 	storeSession(t, cfg.Agent.AgentURI, restartable)
 	return client, agent
@@ -495,6 +496,7 @@ func TestStreamsReconnectToARestartedAgent(t *testing.T) {
 // The agent's container runs before its server listens: nothing is reconnected
 // to it or made again on it until it answers, and then all of it is.
 func TestRestartedAgentIsSetUpOnceItAnswers(t *testing.T) {
+	withNoDockerDaemon(t)
 	client, agent := newRestartingClient(t, true)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()

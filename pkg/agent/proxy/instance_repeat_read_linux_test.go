@@ -17,7 +17,6 @@ import (
 // nothing charged, as on the run's own manager
 // (TestARepeatedReadIsProvedUnderTheSessionsHeaderNoise).
 func TestEveryTestWorkerProvesARepeatedReadUnderTheSessionsHeaderNoise(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	p, _ := storeProxy(t, ipv4Dest(t, "127.0.0.1:50211"))
 	ctx := context.Background()
 	if err := p.SetMocks(ctx, nil, nil); err != nil {

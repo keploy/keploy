@@ -4,37 +4,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
-	"reflect"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg"
-	"go.keploy.io/server/v3/pkg/matcher"
-	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	yamlLib "gopkg.in/yaml.v3"
 )
 
-// buildHTTPSchema assembles the HTTPSchema that will live in a doc's Spec,
-// plus, with the proven switch off, performs the time-shaped noisy-field
-// detection that mutates tc.Noise (addTimeShapedNoise; a case with no noise
-// map gets the noise in a map of its own). This is the "meaningful work"
-// shared between the YAML and JSON encode paths; it does not touch any
-// yaml.Node or produce any serialized bytes.
-func buildHTTPSchema(tc models.TestCase, logger *zap.Logger) models.HTTPSchema {
+// buildHTTPSchema assembles the HTTPSchema that will live in a doc's Spec.
+// This is the "meaningful work" shared between the YAML and JSON encode paths;
+// it does not touch any yaml.Node or produce any serialized bytes.
+func buildHTTPSchema(tc models.TestCase) models.HTTPSchema {
 	noise := tc.Noise
-	if !provenswitch.On() {
-		noise = addTimeShapedNoise(tc, noise, logger)
-	}
 
 	httpSchema := models.HTTPSchema{
 		Request:  tc.HTTPReq,
@@ -60,81 +48,6 @@ func buildHTTPSchema(tc models.TestCase, logger *zap.Logger) models.HTTPSchema {
 	}
 	httpSchema.Metadata = specMetadata(tc)
 	return httpSchema
-}
-
-// addTimeShapedNoise adds to noise every response header and body field whose
-// value reads as a time (pkg.IsTime), as match-anything noise. It goes by the
-// value's shape alone: a date-formatted string, or any number within a day of
-// now read as epoch nanoseconds.
-//
-// With the proven switch off, every test case keploy writes (at record, and
-// each time a test case is written again) gets this noise, as it always has.
-// Under the switch it gets none: a field is noise only when it is declared, or
-// when the learn step of record's full round F saw it drift (F replays every
-// test about a minute past its recording, learn.FullRoundLead, so a value the
-// app reads from its clock drifts there and is learned from the drift). A
-// date-shaped value that stays the same from record to replay (a created_at
-// read back from a mocked database) is then asserted. Noised by its shape, a
-// change to it would pass.
-// The Date header a server mints on every answer is not asserted either way:
-// the replay forgives it by its name (models.IsVolatileResponseHeader, unless
-// --disableAutoHeaderNoise), never by its value.
-//
-// It returns the map it added to: noise itself, or a new one when noise is
-// nil. A test case can come with no noise map at all (one created from the
-// dashboard, whose form sends none, read back from the store), and an entry
-// assigned in a nil map panics.
-func addTimeShapedNoise(tc models.TestCase, noise map[string][]string, logger *zap.Logger) map[string][]string {
-	m, err := FlattenHTTPResponse(pkg.ToHTTPHeader(tc.HTTPResp.Header), tc.HTTPResp.Body)
-	if err != nil {
-		utils.LogError(logger, err, "error in flattening http response")
-	}
-	isTime := func(vals []string) bool {
-		for _, v := range vals {
-			if pkg.IsTime(v) {
-				return true
-			}
-		}
-		return pkg.IsTime(strings.Join(vals, ", "))
-	}
-	// A case with no noise map gets one here, before the header loop's first
-	// write; every exit below returns it.
-	if noise == nil {
-		noise = map[string][]string{}
-	}
-	// A body field under a map keyed by ids is written once, naming every id
-	// key (matcher.NoiseIDKey), when it reads as a time under every one of
-	// them and that one entry silences, of this response's keys, exactly what
-	// the per-id ones would (matcher.CollapseIDKeyedPaths), and per id
-	// otherwise: one entry per id made a response keyed by a few dozen ids
-	// carry hundreds of entries for a handful of fields. A key a replay adds,
-	// a new id or the field under an id that lacked it, is never excused by
-	// it.
-	jsonBody := false
-	for k, vals := range m {
-		if strings.HasPrefix(k, "body.") {
-			jsonBody = true
-			continue
-		}
-		if isTime(vals) {
-			noise[k] = []string{}
-		}
-	}
-	if !jsonBody {
-		return noise
-	}
-	// The rule walks the parsed body: it judges the one entry against every
-	// node the entry would reach, objects, empty ones and nulls included,
-	// which the flattened map does not all list.
-	var doc interface{}
-	if err := json.Unmarshal([]byte(tc.HTTPResp.Body), &doc); err != nil {
-		utils.LogError(logger, err, "error in parsing http response body")
-		return noise
-	}
-	for _, rel := range matcher.CollapseIDKeyedPaths(doc, func(rel string) bool { return isTime(m["body."+rel]) }) {
-		noise["body."+rel] = []string{}
-	}
-	return noise
 }
 
 // piiNotes are the anchors that tell a reader what PII masking did to a test
@@ -216,31 +129,14 @@ func readSpecMetadata(tc *models.TestCase, md map[string]string) {
 	}
 }
 
-// buildGrpcSpec is the gRPC spec both encoders (YAML and JSON) write. A test
+// BuildGrpcSpec is the gRPC spec both encoders (YAML and JSON) write. A test
 // case written again (normalize, an edit, a re-record) keeps every assertion
 // it carries -- status_code, json_contains, header checks -- and its
 // description, as an HTTP one does: only noise is rebuilt from tc.Noise.
 //
-// With the proven switch off it gets the time-shaped noise an HTTP case gets
-// (addTimeShapedNoise): every response header, trailer and body field whose
-// value reads as a time (grpcMatcher.TimeShapedNoise). Under the switch it
-// gets none, for the reason addTimeShapedNoise gives.
+// It gets none, for the reason addTimeShapedNoise gives.
 func buildGrpcSpec(tc models.TestCase) models.GrpcSpec {
 	noise := tc.Noise
-	if !provenswitch.On() {
-		if keys := grpcMatcher.TimeShapedNoise(tc.GrpcResp); len(keys) > 0 {
-			merged := make(map[string][]string, len(noise)+len(keys))
-			for k, v := range noise {
-				merged[k] = v
-			}
-			for _, k := range keys {
-				if _, set := merged[k]; !set {
-					merged[k] = []string{}
-				}
-			}
-			noise = merged
-		}
-	}
 	return models.GrpcSpec{
 		Metadata: specMetadata(tc),
 		GrpcReq:  tc.GrpcReq,
@@ -310,7 +206,7 @@ func EncodeTestcaseJSON(tc models.TestCase, logger *zap.Logger) (*yaml.NetworkTr
 			return nil, err
 		}
 		doc.Curl = tc.Curl
-		specBytes, err := json.Marshal(buildHTTPSchema(tc, logger))
+		specBytes, err := json.Marshal(buildHTTPSchema(tc))
 		if err != nil {
 			utils.LogError(logger, err, "failed to marshal HTTPSchema to JSON")
 			return nil, err
@@ -361,7 +257,7 @@ func EncodeTestcase(tc models.TestCase, logger *zap.Logger) (*yaml.NetworkTraffi
 		logger.Debug("Encoding HTTP test case")
 		doc.Curl = tc.Curl
 
-		httpSchema := buildHTTPSchema(tc, logger)
+		httpSchema := buildHTTPSchema(tc)
 		err := yaml.EncodeNode(&doc.Spec, httpSchema)
 		if err != nil {
 			utils.LogError(logger, err, "failed to encode testcase into a yaml doc")
@@ -396,106 +292,6 @@ func EncodeTestcase(tc models.TestCase, logger *zap.Logger) (*yaml.NetworkTraffi
 		return nil, errors.New("type of testcases is invalid")
 	}
 	return doc, nil
-}
-
-func FindNoisyFields(m map[string][]string, comparator func(string, []string) bool) []string {
-	var noise []string
-	for k, v := range m {
-		if comparator(k, v) {
-			noise = append(noise, k)
-		}
-	}
-	return noise
-}
-
-func FlattenHTTPResponse(h http.Header, body string) (map[string][]string, error) {
-	m := map[string][]string{}
-	for k, v := range h {
-		m["header."+k] = []string{strings.Join(v, "")}
-	}
-	err := AddHTTPBodyToMap(body, m)
-	if err != nil {
-		return m, err
-	}
-	return m, nil
-}
-
-func AddHTTPBodyToMap(body string, m map[string][]string) error {
-	// add body
-	if json.Valid([]byte(body)) {
-		var result interface{}
-
-		err := json.Unmarshal([]byte(body), &result)
-		if err != nil {
-			return err
-		}
-		j := Flatten(result)
-		for k, v := range j {
-			nk := "body"
-			if k != "" {
-				nk = nk + "." + k
-			}
-			m[nk] = v
-		}
-	} else {
-		// add it as raw text
-		m["body"] = []string{body}
-	}
-	return nil
-}
-
-// Flatten takes a map and returns a new one where nested maps are replaced
-// by dot-delimited keys.
-// examples of valid jsons - https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/parse#examples
-func Flatten(j interface{}) map[string][]string {
-	if j == nil {
-		return map[string][]string{"": {""}}
-	}
-	o := make(map[string][]string)
-	x := reflect.ValueOf(j)
-	switch x.Kind() {
-	case reflect.Map:
-		m, ok := j.(map[string]interface{})
-		if !ok {
-			return map[string][]string{}
-		}
-		for k, v := range m {
-			nm := Flatten(v)
-			for nk, nv := range nm {
-				fk := k
-				if nk != "" {
-					fk = fk + "." + nk
-				}
-				o[fk] = nv
-			}
-		}
-	case reflect.Bool:
-		o[""] = []string{strconv.FormatBool(x.Bool())}
-	case reflect.Float64:
-		o[""] = []string{strconv.FormatFloat(x.Float(), 'E', -1, 64)}
-	case reflect.String:
-		o[""] = []string{x.String()}
-	case reflect.Slice:
-		child, ok := j.([]interface{})
-		if !ok {
-			return map[string][]string{}
-		}
-		for _, av := range child {
-			nm := Flatten(av)
-			for nk, nv := range nm {
-				if ov, exists := o[nk]; exists {
-					o[nk] = append(ov, nv...)
-				} else {
-					o[nk] = nv
-				}
-			}
-		}
-	}
-	// A value of another kind (none that encoding/json decodes into an
-	// interface{}: AddHTTPBodyToMap's) adds no key, as matcher.Flatten's
-	// does, and is never printed: it is the application's, and an embedded
-	// Replayer's stdout may be a log.
-	return o
 }
 
 func ContainsMatchingURL(urlMethods []string, urlStr string, requestURL string, requestMethod models.Method) (bool, error) {
@@ -562,14 +358,10 @@ func Decode(yamlTestcase *yaml.NetworkTrafficDoc, logger *zap.Logger) (*models.T
 		Assertions:  make(map[models.AssertionType]interface{}),
 		// The clock its window start is on: read whatever the
 		// switch, so a rewrite of the case (templatize, normalize, an
-		// update) keeps it; only the proven switch uses it.
+		// update) keeps it; only exact serving uses it.
 		Origin: yamlTestcase.Origin,
 	}
-	if provenswitch.On() {
-		// The mock.real destinations the case's recording used (design v14
-		// §4): not read without the switch.
-		tc.Real = yamlTestcase.Real
-	}
+	tc.Real = yamlTestcase.Real
 
 	switch tc.Kind {
 	case models.HTTP:
@@ -674,11 +466,9 @@ func DecodeJSON(doc *yaml.NetworkTrafficDocJSON, logger *zap.Logger) (*models.Te
 		LastUpdated: doc.LastUpdated,
 		Noise:       make(map[string][]string),
 		Assertions:  make(map[models.AssertionType]interface{}),
-		Origin:      doc.Origin, // as Decode reads it: whatever the switch
+		Origin:      doc.Origin, // As Decode reads it: whatever
 	}
-	if provenswitch.On() {
-		tc.Real = doc.Real
-	}
+	tc.Real = doc.Real
 
 	switch tc.Kind {
 	case models.HTTP:

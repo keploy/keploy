@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 )
@@ -46,7 +45,6 @@ func TestScopeTableCarriesTheTimeDefault(t *testing.T) {
 		return rec
 	}
 	withTimeForm := `{"mappings":{"o::TestA":["mock-3"]},"pool":{"o":["mock-2"]},"timeForm":true}`
-	t.Setenv(provenswitch.Env, "1")
 	ps, on := &poolSvc{}, false
 	rec := post(timeFormSvc{workerSvc{ps}, &on, nil}, withTimeForm)
 	if rec.Code != http.StatusOK || !on || !slices.Equal(ps.order, []string{"windows", "worker", "timeForm", "pool"}) {
@@ -63,10 +61,5 @@ func TestScopeTableCarriesTheTimeDefault(t *testing.T) {
 	ps = &poolSvc{}
 	if rec := post(workerSvc{ps}, withTimeForm); rec.Code != http.StatusOK || !slices.Contains(ps.order, "pool") {
 		t.Fatalf("an agent without the time default answered %d and installed %v; want the table taken", rec.Code, ps.order)
-	}
-	t.Setenv(provenswitch.Env, "")
-	ps, on = &poolSvc{}, false
-	if rec := post(timeFormSvc{workerSvc{ps}, &on, nil}, withTimeForm); rec.Code != http.StatusOK || on || len(ps.order) != 0 {
-		t.Fatalf("switch off: status %d, time default %v, installed %v", rec.Code, on, ps.order)
 	}
 }

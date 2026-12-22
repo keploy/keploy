@@ -28,7 +28,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
 	kdocker "go.keploy.io/server/v3/pkg/platform/docker"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/log"
@@ -161,13 +160,11 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 	}
 
 	r.Route(agentRoutePrefix, func(r chi.Router) {
-		// Under the proven switch every answer names this agent process, so a
-		// client can tell an agent started again in its place, which holds
-		// none of what this one saw, from this one (models.AgentInstanceHeader).
-		// With the switch off the answers are as they were.
-		if provenswitch.On() {
-			r.Use(answersAs(processInstance))
-		}
+		// Every answer names this agent process, so a client can tell an agent
+		// started again in its place, which holds none of what this one saw, from
+		// this one (models.AgentInstanceHeader).
+		r.Use(answersAs(processInstance))
+
 		r.Get("/health", a.Health)
 		r.Get("/ca", a.CACert)
 		r.Post("/incoming", a.HandleIncoming)
@@ -198,32 +195,24 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		r.Post("/scope/begin", a.HandleScopeBegin)
 		r.Post("/scope/end", a.HandleScopeEnd)
 		// A value the open test gave the application (scope_proven.go).
-		// Any method: with the proven switch off the plain 404.
 		r.HandleFunc("/scope/given", a.HandleScopeGiven)
 		r.Get("/scope/windows", a.HandleScopeWindows)
 		r.Post("/scope/table", a.HandleScopeTable)
 		r.Post("/replay/gate", a.HandleScopeGate)
-		// The proven wire's instance claim (scope_proven.go): a test
-		// process's keploy integration claims the run before its first test.
-		// Every method is routed to it, so with the switch off the path is
-		// the plain 404 it was before the wire existed.
+		// Instance claim (scope_proven.go): a test process's keploy
+		// integration claims the run before its first test.
 		r.HandleFunc("/instance", a.HandleInstance)
-		// What an integration refused, for the run's verdict to name
-		// (scope_proven.go). The plain 404 with the switch off.
+		// What an integration refused, for the run's verdict to name (scope_proven.go).
 		r.HandleFunc("/refusal", a.HandleRefusal)
-		// Any method: with the proven switch off the handler answers the
-		// 404 this path had before it existed.
 		r.HandleFunc("/replay/clock", a.HandleTestBegins)
 		// The keploy CLI's container list, for a docker-mode agent that cannot
-		// read Docker itself (containerkey); only under the proven switch.
-		if provenswitch.On() {
-			r.Get("/containers", a.HandleTakesContainers)
-			r.Post("/containers", a.HandleContainers)
-			r.Get("/containers/settle", a.HandleSettleContainers)
-		}
+		// read Docker itself (containerkey); .
+		r.Get("/containers", a.HandleTakesContainers)
+		r.Post("/containers", a.HandleContainers)
+		r.Get("/containers/settle", a.HandleSettleContainers)
+
 		// The run's mock.real, and what the run saw of it beyond its tests
-		// (real.go). Any method: with the switch off each answers the 404
-		// its path had before it existed.
+		// (real.go).
 		r.HandleFunc("/real", a.HandleRealDeps)
 		r.HandleFunc("/real/run", a.HandleRealRun)
 		r.HandleFunc("/real/test", a.HandleRealTest)
@@ -239,7 +228,7 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		// incomplete. See pkg/agent/routes/pidmaps.go.
 		r.Get("/pidmaps", a.HandlePIDMapRefusals)
 		// Every kind of capture loss, for the per-test taint under the
-		// proven switch. See pkg/agent/routes/capturelosses.go.
+		// exact serving. See pkg/agent/routes/capturelosses.go.
 		r.Get("/capturelosses", a.HandleCaptureLosses)
 		// What of it no test was charged with (a loss after the last test).
 		r.Get("/capturelosses/uncharged", a.HandleUnchargedCaptureLosses)
@@ -247,7 +236,7 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		r.Post("/capturelosses/drain", a.HandleDrainCaptureLosses)
 		r.Get("/app/listen-addrs", a.HandleAppListenAddrs)
 		// The application's listens and its start's progress, for keploy
-		// test's readiness under the proven switch (readiness.go).
+		// test's readiness (readiness.go).
 		r.Get("/app/readiness", a.HandleAppReadiness)
 		r.Post("/app/readiness/mark", a.HandleAppReadinessMark)
 		r.Get("/mock/captured", a.HandleCapturedMocks)
@@ -411,7 +400,7 @@ func (a *Agent) HandleBeforeSimulate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	real := provenswitch.On() && len(req.Real) > 0
+	real := len(req.Real) > 0
 	if req.Reanchor {
 		if real {
 			http.Error(w, "reanchor is not supported for mock.real test cases", http.StatusBadRequest)
@@ -507,10 +496,6 @@ func (a *Agent) Health(w http.ResponseWriter, r *http.Request) {
 	// Tells the client that /storemocks takes a zstd-compressed stream
 	// (RFC 7694). An agent without this header gets the stream uncompressed.
 	w.Header().Set("Accept-Encoding", models.MockStreamEncodingZstd)
-	// Whether this agent's proven switch is on, as it pinned it from its
-	// --proven flag; the CLI refuses an agent whose switch is not its own
-	// (provenswitch.CheckAgent).
-	w.Header().Set(provenswitch.HealthHeader, provenswitch.State())
 	if _, ok := a.svc.(stagedStoreMocksService); ok {
 		w.Header().Set(models.StoreMocksProtocolHeader, models.StoreMocksProtocolBatchedV1)
 	}
@@ -744,8 +729,8 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 
 	// keploy record names each test case's mock.real destinations by when
 	// they were used: the uses are kept while this stream is open, and none
-	// after (proven switch only).
-	if k, ok := a.svc.(realUseKeeper); ok && provenswitch.On() {
+	// after (exact serving only).
+	if k, ok := a.svc.(realUseKeeper); ok {
 		k.KeepRealUses(true)
 		defer k.KeepRealUses(false)
 	}
@@ -1090,11 +1075,11 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 			return true
 		}
 
-		// Under the proven switch, the mock.real destinations its request
+		// the mock.real destinations its request
 		// used, named as its mocks are, by time (design v14 §4): the
 		// test case's recording lists them, and its replay runs on the
 		// real clock.
-		if u, ok := a.svc.(realUseReader); ok && provenswitch.On() {
+		if u, ok := a.svc.(realUseReader); ok {
 			from, to := testCaseWindow(t)
 			t.Real = u.RealUsedDuring(from, to)
 		}

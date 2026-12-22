@@ -50,19 +50,23 @@ func buildMySQLWindowProbeFixture() (pool []*models.Mock, winStart, winEnd time.
 		base.Add(-45*time.Second), models.LifetimeSession, "mocks",
 	))
 
-	// 3. Non-DML literal-drift COM_QUERY twin (60s before active test).
-	pool = append(pool, diffMock(
+	// 3. Non-DML literal-drift COM_QUERY twin (60s before active test, literal noised).
+	litDrift := diffMock(
 		"wp-literal-drift-60s", "c1",
 		[]mysql.Request{queryReq("SELECT payload FROM wp_drift WHERE req_id = 'rec-111'")},
 		base.Add(-60*time.Second), models.LifetimeSession, "mocks",
-	))
+	)
+	litDrift.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+	pool = append(pool, litDrift)
 
-	// 4. DML AST-drift COM_QUERY twin (60s before active test).
-	pool = append(pool, diffMock(
+	// 4. DML AST-drift COM_QUERY twin (60s before active test, literals noised).
+	dmlDrift := diffMock(
 		"wp-dml-drift-60s", "c1",
 		[]mysql.Request{queryReq("INSERT INTO wp_audit (id, tag) VALUES (1, 'rec')")},
 		base.Add(-60*time.Second), models.LifetimeSession, "mocks",
-	))
+	)
+	dmlDrift.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}, "body.query.literals.1": {}}
+	pool = append(pool, dmlDrift)
 
 	// 5. Tie-breaker pair: identical exact query at -60s AND inside active test (+100ms).
 	pool = append(pool, diffMock(

@@ -471,7 +471,6 @@ func TestTheReleaseOfAHealthyAgentThatBlipsIsNotGivenUpOn(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(srv.Close)
-	t.Setenv("KEPLOY_PROVEN", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*giveUpWithin)
 	defer cancel()
 	if err := clientFor(srv.URL).MakeAgentReadyForDockerCompose(ctx); err != nil {
@@ -494,7 +493,6 @@ func TestAFrozenAgentAtItsReleaseIsSaidAtWarn(t *testing.T) {
 		http.Error(w, "not yet", http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(srv.Close)
-	t.Setenv("KEPLOY_PROVEN", "")
 	host := strings.TrimPrefix(srv.URL, "http://")
 	core, logs := observer.New(zapcore.InfoLevel)
 	a := New(zap.New(core), nil, &config.Config{Agent: config.Agent{AgentURI: "http://:s3aled-t0ken@" + host}})

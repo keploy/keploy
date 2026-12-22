@@ -14,12 +14,12 @@ import (
 
 	"github.com/distribution/reference"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/agentargs"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/pkg/platform/telemetry"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -482,7 +482,7 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 			appPortsStr +
 			" --cap-add=BPF --cap-add=PERFMON --cap-add=NET_ADMIN --cap-add=SYS_RESOURCE --cap-add=SYS_PTRACE" + agentSecurityOptFlags() + " " + Volumes +
 			" -e KEPLOY_LAUNCH_MODE=docker -v /sys/fs/cgroup:/sys/fs/cgroup -v /sys/kernel/debug:/sys/kernel/debug -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/bpf:/run/keploy/host-bpffs " +
-			" --rm " + imgWord + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() + " --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + settleReadsSuffix(opts) + provenSuffix() + rootSuffix(conf)
+			" --rm " + imgWord + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() + " --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + provenSuffix() + rootSuffix(conf)
 
 		if opts.EnableTesting {
 			alias += " --enable-testing"
@@ -553,7 +553,7 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 				" --cap-add=BPF --cap-add=PERFMON --cap-add=NET_ADMIN --cap-add=SYS_RESOURCE --cap-add=SYS_PTRACE " + Volumes +
 				" -e KEPLOY_LAUNCH_MODE=docker -v /sys/fs/cgroup:/sys/fs/cgroup -v /sys/kernel/debug:/sys/kernel/debug -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/bpf:/run/keploy/host-bpffs " +
 				" --rm " + imgWord + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() +
-				" --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + settleReadsSuffix(opts) + provenSuffix() + rootSuffix(conf)
+				" --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + provenSuffix() + rootSuffix(conf)
 
 			if opts.EnableTesting {
 				alias += " --enable-testing"
@@ -610,7 +610,7 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 			" --cap-add=BPF --cap-add=PERFMON --cap-add=NET_ADMIN --cap-add=SYS_RESOURCE --cap-add=SYS_PTRACE " + Volumes +
 			" -e KEPLOY_LAUNCH_MODE=docker -v /sys/fs/cgroup:/sys/fs/cgroup -v debugfs:/sys/kernel/debug:rw -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/bpf:/run/keploy/host-bpffs " +
 			" --rm " + imgWord + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() +
-			" --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + settleReadsSuffix(opts) + provenSuffix() + rootSuffix(conf)
+			" --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + provenSuffix() + rootSuffix(conf)
 
 		if opts.EnableTesting {
 			alias += " --enable-testing"
@@ -682,7 +682,7 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 				" --cap-add=BPF --cap-add=PERFMON --cap-add=NET_ADMIN --cap-add=SYS_RESOURCE --cap-add=SYS_PTRACE " + Volumes +
 				" -e KEPLOY_LAUNCH_MODE=docker -v /sys/fs/cgroup:/sys/fs/cgroup -v /sys/kernel/debug:/sys/kernel/debug -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/bpf:/run/keploy/host-bpffs " +
 				" --rm " + imgWord + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() +
-				" --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + settleReadsSuffix(opts) + provenSuffix() + rootSuffix(conf)
+				" --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + provenSuffix() + rootSuffix(conf)
 
 			if opts.EnableTesting {
 				alias += " --enable-testing"
@@ -738,7 +738,7 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 			" --cap-add=BPF --cap-add=PERFMON --cap-add=NET_ADMIN --cap-add=SYS_RESOURCE --cap-add=SYS_PTRACE " + Volumes +
 			" -e KEPLOY_LAUNCH_MODE=docker -v /sys/fs/cgroup:/sys/fs/cgroup -v debugfs:/sys/kernel/debug:rw -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/bpf:/run/keploy/host-bpffs " +
 			" --rm " + imgWord + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() +
-			" --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + settleReadsSuffix(opts) + provenSuffix() + rootSuffix(conf)
+			" --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + provenSuffix() + rootSuffix(conf)
 
 		if opts.EnableTesting {
 			alias += " --enable-testing"
@@ -838,11 +838,9 @@ func clientPIDNSSuffix() string {
 	return ""
 }
 
-// provenSuffix carries the proven model's staging switch into the agent
-// container, which is not given KEPLOY_PROVEN: " --proven" when the switch is
-// on, "" otherwise, so the alias is byte-identical to before with it off.
+// provenSuffix forwards --exact-view-verify when KEPLOY_EXACT_VIEW_VERIFY=1.
 func provenSuffix() string {
-	args := provenswitch.AgentArgs()
+	args := proxy.ExactViewVerifyAgentArgs()
 	if len(args) == 0 {
 		return ""
 	}
@@ -858,16 +856,6 @@ func provenSuffix() string {
 // splits the same on every platform.
 func rootSuffix(conf *config.Config) string {
 	return " " + strings.Join(agentargs.Root(conf), " ")
-}
-
-// settleReadsSuffix returns " --settle-reads" for a run that learns noise
-// (models.SetupOptions.SettleReads), "" otherwise, so the alias is
-// byte-identical to before for every other run.
-func settleReadsSuffix(opts models.SetupOptions) string {
-	if !opts.SettleReads {
-		return ""
-	}
-	return " --settle-reads"
 }
 
 // mockModeSuffix returns " --mock-mode" when the session is a `keploy mock`

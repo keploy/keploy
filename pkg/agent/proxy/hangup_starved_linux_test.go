@@ -16,7 +16,6 @@ import (
 	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // starvedConn is the proxy's side of a connection whose handler a loaded host
@@ -60,7 +59,6 @@ func (c *starvedConn) Read(b []byte) (int, error) {
 // a handshake a SafeConn today (the upgrader unwraps one first), but the
 // walk says it sees through Unwrap, so a row holds it to that.
 func TestAHangUpItsStarvedHandlerHasNotToldIsChargedToItsTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	wrap := func(c net.Conn) net.Conn { return &util.Conn{Conn: c, Reader: c, Logger: zap.NewNop()} }
 	hands := []struct {
 		name string
@@ -190,7 +188,6 @@ func TestAHangUpItsStarvedHandlerHasNotToldIsChargedToItsTest(t *testing.T) {
 // keeps a test's end waiting. Its first byte releases the hold: a later
 // hang-up is an ordinary close, not a silent one.
 func TestAHangUpHoldHoldsNoWorkWhileItsClientIsThere(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := &Proxy{logger: zap.NewNop()}
 	app, side := tcpPair(t)
 	tracked := p.inflight.track(side)

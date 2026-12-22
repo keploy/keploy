@@ -11,7 +11,6 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // ownedTaker is an instrumentation that hands keploy test, in turn, each of
@@ -44,7 +43,6 @@ func (o *ownedTaker) TakeOwnedCaptureLosses(context.Context) ([]models.OwnedCapt
 // case whose file names it nothing. A take that failed is the set's error;
 // an agent that has none to tell apart adds nothing.
 func TestKeployTestReadsTheLossesACutShortEndOwned(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	loss := func(test string) models.OwnedCaptureLoss {
 		return models.OwnedCaptureLoss{Test: test, Loss: models.CaptureLoss{Kind: models.CaptureLossAppBytesLost, Count: 1, What: "from 127.0.0.1:50912, written " + test}}
 	}
@@ -96,13 +94,6 @@ func TestKeployTestReadsTheLossesACutShortEndOwned(t *testing.T) {
 	if set, err := failed.applyOwnedLosses(nil); len(set) != 0 || err != nil {
 		t.Fatalf("a take that failed, applied again: %v, %v; want each once", set, err)
 	}
-
-	t.Setenv(provenswitch.Env, "")
-	off := &Replayer{instrumentation: &ownedTaker{takes: []ownedTake{{owned: []models.OwnedCaptureLoss{loss("test-1")}}}}}
-	off.takeOwnedLosses(context.Background())
-	if set, _ := off.applyOwnedLosses(results); len(set) != 0 {
-		t.Fatalf("with the switch off: %v, want none taken", set)
-	}
 }
 
 // prOwnedInstr is a run's instrumentation whose agent hands keploy test, at
@@ -131,7 +122,6 @@ func (o *prOwnedInstr) TakeOwnedCaptureLosses(context.Context) ([]models.OwnedCa
 // next test case's end, or at the set's end, and fails the set naming it.
 // The test case open when it was counted passes: it is not its loss.
 func TestKeployTestFailsTheSetOnTheGapsLostBytes(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	gap := models.CaptureLoss{Kind: models.CaptureLossAppBytesLost, Count: 1,
 		What: "from [::ffff:127.0.0.1]:50912, written between test cases, where keploy's wait for them was cut short"}
 	// Taken at test-2's end (the second take), and at the set's end (the
@@ -203,7 +193,6 @@ func TestOwnedLossesASetLeftUnappliedReachNoLaterSet(t *testing.T) {
 		{"an untold close, taken as it returns", 4, models.CaptureLossAppBytesUntold, "keploy could not tell whether a connection of this test-set's"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			h := newPartialRunHarness(t, 3, 0)
 			h.replayer.config.Test.Mocking = true
 			h.replayer.testSetConf = postScriptFails{}
@@ -286,7 +275,6 @@ func TestOwnedLossesAComposeSetLeftUnappliedReachNoLaterSet(t *testing.T) {
 				name = "a reused stack/" + c.name
 			}
 			t.Run(name, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "1")
 				ci := &composeInstr{}
 				h := composeHarness(t, ci) // two test cases
 				// As Start runs them: keploy mocking the dependencies reuses

@@ -215,17 +215,6 @@ func TestABackgroundCallWithNoBoundHasNoEarlierSpans(t *testing.T) {
 		t.Fatalf("spans = %+v,%v (shown asked: %v) mid-move with no bound; want none", spans, ok, asked)
 	}
 
-	sc := &ServeClock{}
-	sc.SetClock(func(r time.Time) (time.Time, bool) { return r, true })
-	sctx := WithServeClock(context.Background(), sc)
-	sc.Served()
-	if spans, ok := CallSpansOf(sctx, time.Now().Add(time.Second)); ok || spans != nil {
-		t.Fatalf("spans = %+v,%v with a serve and no set begun; want none", spans, ok)
-	}
-	sc.NewSet()
-	if spans, ok := CallSpansOf(sctx, time.Now().Add(time.Second)); !ok || len(spans) != 1 {
-		t.Fatalf("spans = %+v,%v once a set began; want its one span", spans, ok)
-	}
 	if spans, ok := CallSpansOf(nil, arrival); ok || spans != nil { //nolint:staticcheck // a nil ctx tells none
 		t.Fatalf("spans = %+v,%v of a nil ctx; want none", spans, ok)
 	}

@@ -16,7 +16,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -87,90 +86,84 @@ func TestARepeatOfACallAnAnsweredRedactingRecordingServedStaysRedacted(t *testin
 		}},
 	}
 	for _, sc := range scenarios {
-		for _, on := range []bool{false, true} {
-			if sc.exact && !on {
-				continue
-			}
-			mode, env := "off", ""
-			if on {
-				mode, env = "on", "1"
-			}
-			t.Run(sc.name+"/"+mode, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, env)
-				const dst = "10.96.0.9:80"
-				p := replayProxyTo(t, dst, models.OutgoingOptions{})
-				mm := NewMockManager(nil, nil, zap.NewNop())
-				t.Cleanup(mm.Close)
-				p.mockManager = mm
-				again := sc.stage(mm, recording())
-				core, logs := observer.New(zap.DebugLevel)
-				p.logger = zap.New(core)
-				p.errChannel = make(chan error, 4)
-				p.Integrations = map[integrations.IntegrationType]integrations.Integrations{integrations.HTTP: httpint.New(zap.New(core))}
-				p.integrationsPriority = []ParserPriority{{Priority: 1, ParserType: integrations.HTTP}}
-				body := `{"assertion":"` + secret + `","x":"alpha1"}`
-				send := func() (int, string) {
-					app, src := acceptedConn(t)
-					done := make(chan error, 1)
-					go func() { done <- p.handleConnection(context.Background(), src) }()
-					call := "POST /x HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
-					if _, err := app.Write([]byte(call)); err != nil {
-						t.Fatal(err)
-					}
-					status, got := 0, ""
-					if resp, err := http.ReadResponse(bufio.NewReader(app), nil); err == nil {
-						b, _ := io.ReadAll(resp.Body)
-						_ = resp.Body.Close()
-						status, got = resp.StatusCode, string(b)
-					}
-					_ = app.Close()
-					_ = awaitEvent(t, done, "handleConnection returning after the client left")
-					return status, got
-				}
-				if status, got := send(); status != 200 || got != `{"from":"recording"}` {
-					t.Fatalf("the redacting recording did not answer the first call: %d %q; logs: %v", status, got, logs.All())
-				}
-				again()
-				if status, got := send(); got == `{"from":"recording"}` {
-					t.Fatalf("the repeat was answered by the recording again (%d)", status)
-				}
-
-				if n := logs.FilterMessageSnippet("mock mismatch: no matching mock for outgoing call").Len(); n != 1 {
-					t.Fatalf("mismatch log lines = %d, want 1: %v", n, logs.All())
-				}
-				for _, e := range logs.All() {
-					if strings.Contains(e.Message, secret) {
-						t.Errorf("log %q carries the secret", e.Message)
-					}
-					for k, v := range e.ContextMap() {
-						if strings.Contains(fmt.Sprint(v), secret) {
-							t.Errorf("log %q field %s carries the secret: %v", e.Message, k, v)
-						}
-					}
-				}
-				var kept []*models.MockMismatchReport
-				for len(p.errChannel) > 0 {
-					var pe models.ParserError
-					if err := <-p.errChannel; errors.As(err, &pe) && pe.MismatchReport != nil {
-						kept = append(kept, pe.MismatchReport)
-					}
-				}
-				if len(kept) != 1 {
-					t.Fatalf("misses kept for the test = %d, want 1", len(kept))
-				}
-				all, err := json.Marshal(kept[0])
-				if err != nil {
+		t.Run(sc.name+"/on", func(t *testing.T) {
+			const dst = "10.96.0.9:80"
+			p := replayProxyTo(t, dst, models.OutgoingOptions{})
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			p.mockManager = mm
+			again := sc.stage(mm, recording())
+			core, logs := observer.New(zap.DebugLevel)
+			p.logger = zap.New(core)
+			p.errChannel = make(chan error, 4)
+			p.Integrations = map[integrations.IntegrationType]integrations.Integrations{integrations.HTTP: httpint.New(zap.New(core))}
+			p.integrationsPriority = []ParserPriority{{Priority: 1, ParserType: integrations.HTTP}}
+			body := `{"assertion":"` + secret + `","x":"alpha1"}`
+			sendTo := func(path string) (int, string) {
+				app, src := acceptedConn(t)
+				done := make(chan error, 1)
+				go func() { done <- p.handleConnection(context.Background(), src) }()
+				call := "POST " + path + " HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
+				if _, err := app.Write([]byte(call)); err != nil {
 					t.Fatal(err)
 				}
-				if strings.Contains(string(all), secret) {
-					t.Errorf("the miss kept for the test carries the secret: %s", all)
+				status, got := 0, ""
+				if resp, err := http.ReadResponse(bufio.NewReader(app), nil); err == nil {
+					b, _ := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					status, got = resp.StatusCode, string(b)
 				}
-				// Precision: the rest of the call still shows.
-				if sc.shown && !strings.Contains(string(all), "alpha1") {
-					t.Errorf("the miss kept for the test does not show the call's other field: %s", all)
+				_ = app.Close()
+				_ = awaitEvent(t, done, "handleConnection returning after the client left")
+				return status, got
+			}
+			if status, got := sendTo("/x"); status != 200 || got != `{"from":"recording"}` {
+				t.Fatalf("the redacting recording did not answer the first call: %d %q; logs: %v", status, got, logs.All())
+			}
+			again()
+			// Under the exact own-repeat re-serve rule, an identical POST /x
+			// while the test is open would re-serve; send a non-identical path
+			// (/x?retry=1) carrying the same secret so it misses and verifies
+			// the answered redacting recording still redacts the miss.
+			if status, got := sendTo("/x?retry=1"); got == `{"from":"recording"}` {
+				t.Fatalf("the non-identical retry was answered by the recording again (%d)", status)
+			}
+
+			if n := logs.FilterMessageSnippet("mock mismatch: no matching mock for outgoing call").Len(); n != 1 {
+				t.Fatalf("mismatch log lines = %d, want 1: %v", n, logs.All())
+			}
+			for _, e := range logs.All() {
+				if strings.Contains(e.Message, secret) {
+					t.Errorf("log %q carries the secret", e.Message)
 				}
-			})
-		}
+				for k, v := range e.ContextMap() {
+					if strings.Contains(fmt.Sprint(v), secret) {
+						t.Errorf("log %q field %s carries the secret: %v", e.Message, k, v)
+					}
+				}
+			}
+			var kept []*models.MockMismatchReport
+			for len(p.errChannel) > 0 {
+				var pe models.ParserError
+				if err := <-p.errChannel; errors.As(err, &pe) && pe.MismatchReport != nil {
+					kept = append(kept, pe.MismatchReport)
+				}
+			}
+			if len(kept) != 1 {
+				t.Fatalf("misses kept for the test = %d, want 1", len(kept))
+			}
+			all, err := json.Marshal(kept[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(all), secret) {
+				t.Errorf("the miss kept for the test carries the secret: %s", all)
+			}
+			// Precision: the rest of the call still shows.
+			if sc.shown && !strings.Contains(string(all), "alpha1") {
+				t.Errorf("the miss kept for the test does not show the call's other field: %s", all)
+			}
+		})
 	}
 }
 
@@ -210,7 +203,6 @@ func TestARepeatOfTheNextSetsSameNamedRedactingRecordingStaysRedacted(t *testing
 			for _, identical := range []bool{false, true} {
 				name := mode + map[bool]string{false: "/no-set-start", true: "/set-start"}[fenced] + map[bool]string{false: "/another-field", true: "/identical"}[identical]
 				t.Run(name, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, map[string]string{"off": "", "on": "1"}[mode])
 					const dst = "10.96.0.9:80"
 					p := replayProxyTo(t, dst, models.OutgoingOptions{})
 					mm := NewMockManager(nil, nil, zap.NewNop())

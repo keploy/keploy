@@ -505,7 +505,7 @@ func (m *MockManager) bumpStagingEpoch() {
 // (ResetForReplaySession), and a retry cycle of keploy test, which the agent
 // hands the manager as a higher count of the set's consumed-history rewinds
 // (SeedConsumedRewinds) before the cycle's first test is served. A staging is
-// a set's (keploy test's, or an attempt of it), and with the proven switch
+// a set's (keploy test's, or an attempt of it), and in exact serving
 // off also each begin and end of a keploy mock replay test that has no worker
 // pid (SetScopeMocks): those stage the pool again, so what it carries is
 // delivered once per such test. The deferred streaming tests going back to
@@ -1767,6 +1767,23 @@ func (h *heldScope) AnswerRepeatRead(matched []*models.Mock) (integrations.Repea
 	}
 	return m.AnswerRepeatRead(matched)
 }
+
+// AnswerOwnRepeat implements integrations.OwnRepeatAnswerer while the staging
+// and open test view are still h's call's.
+func (h *heldScope) AnswerOwnRepeat(matched []*models.Mock) (*models.Mock, bool) {
+	m := h.MockManager
+	m.lockRound()
+	if ok, _ := m.guardLocked(&h.g, nil); !ok {
+		return nil, false
+	}
+	defer m.exact.round.mu.Unlock()
+	if h.CallViewMoved() {
+		return nil, false
+	}
+	return m.AnswerOwnRepeat(matched)
+}
+
+var _ integrations.OwnRepeatAnswerer = (*heldScope)(nil)
 
 // CallViewMoved implements integrations.CallViewTeller: whether h's call
 // reads the view in force (readView: one marked from a round snapshot, one

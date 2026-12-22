@@ -11,7 +11,7 @@ import (
 )
 
 // A READ BEFORE A WRITE THE REPLAY HAS NOT MADE (under exact serving: the
-// proven switch).
+// exact serving).
 //
 // An application that keeps a copy of what it read for a span of time (a
 // cache with a time to live) reads its dependency again only when the copy
@@ -169,17 +169,17 @@ func (b BeforeUnmadeWrite) Note() string {
 	}
 	if b.Again != nil {
 		return fmt.Sprintf("one call more than the test recorded: an extra read before %s, of the request %s was recorded for after that write, and an earlier read before the write already stood in for %s. "+
-			"Under exact serving (KEPLOY_PROVEN) each recording answers one call, and a read answered from before a write the replay has not made stands in for one: a build that makes the read more often than the recording did misses",
+			"Under exact serving each recording answers one call, and a read answered from before a write the replay has not made stands in for one: a build that makes the read more often than the recording did misses",
 			b.writeName(), b.Again.Name, b.Again.Name)
 	}
 	if b.Made != nil {
 		return fmt.Sprintf("an extra read before %s, after %s: no read was recorded between %s and %s. "+
 			"The first is a write the replay has made, the second one the test recorded before this read's recording that the replay has not made yet; both can change what this read reads. "+
-			"Under exact serving (KEPLOY_PROVEN) a read is never answered with a recording made after a write the replay has not made, nor with one made before a write it has made",
+			"Under exact serving a read is never answered with a recording made after a write the replay has not made, nor with one made before a write it has made",
 			b.writeName(), b.madeName(), b.madeName(), b.writeName())
 	}
 	return fmt.Sprintf("an extra read before %s (a write the test recorded before this read's recording, which the replay has not made yet, and which can change what this read reads); "+
-		"the recording has no answer from before it. Under exact serving (KEPLOY_PROVEN) a read is never answered with a recording made after a write the replay has not made",
+		"the recording has no answer from before it. Under exact serving a read is never answered with a recording made after a write the replay has not made",
 		b.writeName())
 }
 

@@ -181,7 +181,7 @@ func TestAChanceWordOfWhatTheFullRoundGaveIsOrderedWithTheOtherSources(t *testin
 		{"and another test's chance word, served at a place keploy does not know", func(dc *DriftCache) []Raw {
 			return []Raw{
 				dc.RawOf(receiveOf("mock-31", recID, before), true).ServedAs(3).ServedLive(dc.RawOf(receiveOf("mock-31", liveID, before), true)),
-				dc.RawOf(receiveOf("mock-32", "aaaaaaaa-1f2d-4222-8333-bbbbbbbbbbbb", before.Add(5*time.Second)), true).ServedAsRecorded(),
+				dc.RawOf(receiveOf("mock-32", "1f2d", before.Add(5*time.Second)), true).ServedAsRecorded(),
 			}
 		}, "keploy does not know where record's full round served mock-"},
 	} {

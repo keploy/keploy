@@ -257,7 +257,7 @@ func placesOf(in Input) (ps []evPlace, unread string, byWords []Earlier) {
 			}
 		}
 		if bad != "" {
-			if e.unreadWords != nil {
+			if e.unreadWords != nil || e.unreadBinary != nil {
 				byWords = append(byWords, e)
 				continue
 			}

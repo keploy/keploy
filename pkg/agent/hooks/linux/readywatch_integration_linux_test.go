@@ -22,7 +22,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 )
@@ -200,7 +199,6 @@ func provenReadyHooks(t *testing.T, docker bool) (*Hooks, string) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(provenswitch.Env, "1")
 	spec, err := hookSpec()
 	if err != nil {
 		t.Fatal(err)

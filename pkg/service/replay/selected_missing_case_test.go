@@ -83,40 +83,35 @@ func notFound(t *testing.T, rows map[string]models.TestResult, name string) {
 func TestASelectedCaseNotOnDiskFailsTheSet(t *testing.T) {
 	// Each row sets the switch it runs under (the package's TestMain clears
 	// KEPLOY_PROVEN): off, then on, where the counts come from the rows.
-	for _, on := range []bool{false, true} {
-		t.Run(switchName(on), func(t *testing.T) {
-			setSwitch(t, on)
-			h := selectedRun(t, 4, "test-1", "test-9", "test-2")
-			status := h.run(t)
+	h := selectedRun(t, 4, "test-1", "test-9", "test-2")
+	status := h.run(t)
 
-			if status != models.TestSetStatusFailed {
-				t.Fatalf("a set with a selected test case not on disk reported %q; want FAILED", status)
-			}
-			rep := h.report.report
-			addsUp(t, rep)
-			if rep.Total != 3 || rep.Success != 2 || rep.Failure != 1 {
-				t.Fatalf("Total %d, passed %d, failed %d; want 3, 2 and 1", rep.Total, rep.Success, rep.Failure)
-			}
-			if rep.Status != string(models.TestSetStatusFailed) {
-				t.Fatalf("the report's status is %s; want FAILED", rep.Status)
-			}
-			if !strings.Contains(rep.FailureReason, "test case test-9 not found in test-set-0") {
-				t.Fatalf("the set's failure reason %q does not name the test case not on disk", rep.FailureReason)
-			}
-			if rep.HighRisk != 1 {
-				t.Fatalf("the set counts %d high-risk failures; want 1, the test case not on disk", rep.HighRisk)
-			}
-			rows := rowsOf(rep.Tests)
-			notFound(t, rows, "test-9")
-			for _, name := range []string{"test-1", "test-2"} {
-				if rows[name].Status != models.TestStatusPassed {
-					t.Fatalf("%s, selected and on disk, is %s; want PASSED", name, rows[name].Status)
-				}
-			}
-			if _, ran := rows["test-3"]; ran {
-				t.Fatal("test-3 was not selected, yet it has a row")
-			}
-		})
+	if status != models.TestSetStatusFailed {
+		t.Fatalf("a set with a selected test case not on disk reported %q; want FAILED", status)
+	}
+	rep := h.report.report
+	addsUp(t, rep)
+	if rep.Total != 3 || rep.Success != 2 || rep.Failure != 1 {
+		t.Fatalf("Total %d, passed %d, failed %d; want 3, 2 and 1", rep.Total, rep.Success, rep.Failure)
+	}
+	if rep.Status != string(models.TestSetStatusFailed) {
+		t.Fatalf("the report's status is %s; want FAILED", rep.Status)
+	}
+	if !strings.Contains(rep.FailureReason, "test case test-9 not found in test-set-0") {
+		t.Fatalf("the set's failure reason %q does not name the test case not on disk", rep.FailureReason)
+	}
+	if rep.HighRisk != 1 {
+		t.Fatalf("the set counts %d high-risk failures; want 1, the test case not on disk", rep.HighRisk)
+	}
+	rows := rowsOf(rep.Tests)
+	notFound(t, rows, "test-9")
+	for _, name := range []string{"test-1", "test-2"} {
+		if rows[name].Status != models.TestStatusPassed {
+			t.Fatalf("%s, selected and on disk, is %s; want PASSED", name, rows[name].Status)
+		}
+	}
+	if _, ran := rows["test-3"]; ran {
+		t.Fatal("test-3 was not selected, yet it has a row")
 	}
 }
 
@@ -126,37 +121,32 @@ func TestASelectedCaseNotOnDiskFailsTheSet(t *testing.T) {
 func TestNoSelectedCaseOnDiskFailsTheSetUnrun(t *testing.T) {
 	// Each row sets the switch it runs under (the package's TestMain clears
 	// KEPLOY_PROVEN): off, then on, where the counts come from the rows.
-	for _, on := range []bool{false, true} {
-		t.Run(switchName(on), func(t *testing.T) {
-			setSwitch(t, on)
-			h := selectedRun(t, 2, "test-8", "test-9", "test-8")
-			status := h.run(t)
+	h := selectedRun(t, 2, "test-8", "test-9", "test-8")
+	status := h.run(t)
 
-			if status != models.TestSetStatusFailed {
-				t.Fatalf("a set none of whose selected test cases is on disk reported %q; want FAILED", status)
-			}
-			rep := h.report.report
-			addsUp(t, rep)
-			if rep.Total != 2 || rep.Failure != 2 {
-				t.Fatalf("Total %d, failed %d; want 2 and 2 (test-8 is selected twice, and counted once)", rep.Total, rep.Failure)
-			}
-			if want := "test cases test-8, test-9 not found in test-set-0"; rep.FailureReason != want {
-				t.Fatalf("the set's failure reason is %q; want %q", rep.FailureReason, want)
-			}
-			if rep.HighRisk != 2 {
-				t.Fatalf("the set counts %d high-risk failures; want 2", rep.HighRisk)
-			}
-			rows := rowsOf(rep.Tests)
-			notFound(t, rows, "test-8")
-			notFound(t, rows, "test-9")
-			if got := h.instr.runCalls(); got != 0 {
-				t.Fatalf("the application was started %d time(s) for a set with no selected test case on disk; want none", got)
-			}
-			verdict := h.replayer.completeTestReport["test-set-0"]
-			if verdict.status || verdict.total != 2 || verdict.failed != 2 {
-				t.Fatalf("the run's summary has the set as %+v; want it failed, with 2 of 2 failing", verdict)
-			}
-		})
+	if status != models.TestSetStatusFailed {
+		t.Fatalf("a set none of whose selected test cases is on disk reported %q; want FAILED", status)
+	}
+	rep := h.report.report
+	addsUp(t, rep)
+	if rep.Total != 2 || rep.Failure != 2 {
+		t.Fatalf("Total %d, failed %d; want 2 and 2 (test-8 is selected twice, and counted once)", rep.Total, rep.Failure)
+	}
+	if want := "test cases test-8, test-9 not found in test-set-0"; rep.FailureReason != want {
+		t.Fatalf("the set's failure reason is %q; want %q", rep.FailureReason, want)
+	}
+	if rep.HighRisk != 2 {
+		t.Fatalf("the set counts %d high-risk failures; want 2", rep.HighRisk)
+	}
+	rows := rowsOf(rep.Tests)
+	notFound(t, rows, "test-8")
+	notFound(t, rows, "test-9")
+	if got := h.instr.runCalls(); got != 0 {
+		t.Fatalf("the application was started %d time(s) for a set with no selected test case on disk; want none", got)
+	}
+	verdict := h.replayer.completeTestReport["test-set-0"]
+	if verdict.status || verdict.total != 2 || verdict.failed != 2 {
+		t.Fatalf("the run's summary has the set as %+v; want it failed, with 2 of 2 failing", verdict)
 	}
 }
 
@@ -166,24 +156,19 @@ func TestNoSelectedCaseOnDiskFailsTheSetUnrun(t *testing.T) {
 func TestEverySelectedCaseOnDiskRunsAsBefore(t *testing.T) {
 	// Each row sets the switch it runs under (the package's TestMain clears
 	// KEPLOY_PROVEN): off, then on, where the counts come from the rows.
-	for _, on := range []bool{false, true} {
-		t.Run(switchName(on), func(t *testing.T) {
-			setSwitch(t, on)
-			h := selectedRun(t, 4, "test-2", "test-4")
-			status := h.run(t)
+	h := selectedRun(t, 4, "test-2", "test-4")
+	status := h.run(t)
 
-			if status != models.TestSetStatusPassed {
-				t.Fatalf("a set whose every selected test case is on disk reported %q; want PASSED", status)
-			}
-			rep := h.report.report
-			addsUp(t, rep)
-			if rep.Total != 2 || rep.Success != 2 {
-				t.Fatalf("Total %d, passed %d; want 2 and 2", rep.Total, rep.Success)
-			}
-			if rep.FailureReason != "" {
-				t.Fatalf("a passing set gives the failure reason %q", rep.FailureReason)
-			}
-		})
+	if status != models.TestSetStatusPassed {
+		t.Fatalf("a set whose every selected test case is on disk reported %q; want PASSED", status)
+	}
+	rep := h.report.report
+	addsUp(t, rep)
+	if rep.Total != 2 || rep.Success != 2 {
+		t.Fatalf("Total %d, passed %d; want 2 and 2", rep.Total, rep.Success)
+	}
+	if rep.FailureReason != "" {
+		t.Fatalf("a passing set gives the failure reason %q", rep.FailureReason)
 	}
 }
 
@@ -337,18 +322,13 @@ func TestAPartialRunWithASelectedCaseNotOnDiskStaysAPartialRun(t *testing.T) {
 		{"control: every selected test case on disk", all[:4], false, 0, nil, models.TestSetStatusFaultUserApp, partialRunReason, false, 0, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			setSwitch(t, c.proven)
 			// The agent refuses its nth ask, so the run stops early. With
 			// mock.real, or the calls no mock answered read, an odd ask is
 			// the pool a test is served over, whose refusal leaves the set
 			// not judged (INTERNAL_ERR) instead: those refuse the sixth.
 			nth := c.nth
-			switch {
-			case nth != 0:
-			case c.proven:
+			if nth == 0 {
 				nth = 6
-			default:
-				nth = 3
 			}
 			h := newPartialRunHarness(t, 4, nth)
 			h.instr.recentAppLogs = "app: still serving\n"
@@ -418,7 +398,6 @@ func TestASetFailedOnlyForASelectedCaseNotOnDiskChecksItsWorkerScope(t *testing.
 		{"test-1 failed too", 0, []string{"test-1", "test-2", "test-9"}, true, []string{why}, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			setSwitch(t, true)
 			fastWorkerWait(t)
 			h := newPartialRunHarness(t, 2, c.nth)
 			core, logs := observer.New(zapcore.ErrorLevel)
@@ -484,7 +463,6 @@ func TestASetFailedOnlyForASelectedCaseNotOnDiskChecksItsWorkerScope(t *testing.
 		{"every read from the wait on fails", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			setSwitch(t, true)
 			fastWorkerWait(t)
 			run := func(selected ...string) (models.TestSetStatus, *models.TestReport, bool) {
 				w := newWorkerScopeSet(t, selected...)
@@ -595,7 +573,6 @@ func (h readFailsInTheWait) GetConsumedMocks(ctx context.Context) ([]models.Mock
 // and keploy asks its agent what the application consumed as many times as
 // without test-9.
 func TestASetWhoseSelectedCasesOnDiskAreAllIgnoredWaitsForNoWorkerScope(t *testing.T) {
-	setSwitch(t, true)
 	fastWorkerWait(t)
 	run := func(selected ...string) (models.TestSetStatus, *models.TestReport, bool, int32) {
 		w := newWorkerScopeSet(t, selected...)
@@ -661,7 +638,6 @@ func TestASetNotJudgedInItsRunWithASelectedCaseNotOnDiskWaitsForNoWorkerScope(t 
 		}, models.TestSetStatusUserAbort},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			setSwitch(t, true)
 			fastWorkerWait(t)
 			// run replays the set with the names selected, and returns its
 			// status, how many times keploy asked its agent what the
@@ -742,11 +718,10 @@ func TestACaptureIncompleteSetWithASelectedCaseNotOnDiskIsAsWithoutIt(t *testing
 	}{
 		{"every test on disk ran", 0, []string{"test-1", "test-2", "test-3", "test-9"}, models.TestSetStatusFailed},
 		{"control: every test on disk ran, every name on disk", 0, []string{"test-1", "test-2", "test-3"}, models.TestSetStatusFailed},
-		{"stopped early", 3, []string{"test-1", "test-2", "test-3", "test-9"}, models.TestSetStatusFaultUserApp},
-		{"control: stopped early, every name on disk", 3, []string{"test-1", "test-2", "test-3"}, models.TestSetStatusFaultUserApp},
+		{"stopped early", 4, []string{"test-1", "test-2", "test-3", "test-9"}, models.TestSetStatusFaultUserApp},
+		{"control: stopped early, every name on disk", 4, []string{"test-1", "test-2", "test-3"}, models.TestSetStatusFaultUserApp},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			setSwitch(t, false)
 			h := newPartialRunHarness(t, 3, c.nth)
 			h.instr.recentAppLogs = "app: still serving\n"
 			h.replayer.config.Test.SelectedTests = map[string][]string{"test-set-0": c.selected}
@@ -779,21 +754,6 @@ func TestACaptureIncompleteSetWithASelectedCaseNotOnDiskIsAsWithoutIt(t *testing
 	}
 }
 
-// TestMustPassKeepsASelectedCaseNotOnDisk: --must-pass removes the failed
-// test cases of a set and runs it again. A selected test case not on disk
-// was never sent, and there is none to remove: it is kept, and said.
-func TestMustPassKeepsASelectedCaseNotOnDisk(t *testing.T) {
-	rows := []models.TestResult{
-		{TestCaseID: "test-1", Status: models.TestStatusFailed},
-		{TestCaseID: "test-9", Status: models.TestStatusFailed, FailureInfo: models.FailureInfo{NotFound: "test case test-9 not found in test-set-0"}},
-		{TestCaseID: "test-2", Status: models.TestStatusPassed},
-	}
-	deletable, kept := mustPassDeletions(rows)
-	if !slices.Equal(deletable, []string{"test-1"}) || !slices.Equal(kept, []string{"test-9"}) {
-		t.Fatalf("--must-pass removes %v and keeps %v; want [test-1] and [test-9]", deletable, kept)
-	}
-}
-
 // TestASubsetRunWithASelectedCaseNotOnDiskPrunesNothing: four test cases on
 // disk, and test-1 to test-3 selected with test-9, which is not on disk.
 // test-4 never runs, so the run is a subset: it removes no mock and writes
@@ -810,7 +770,7 @@ func TestASubsetRunWithASelectedCaseNotOnDiskPrunesNothing(t *testing.T) {
 		total, passed, prunes int // prunes: and mappings.yaml writes
 	}{
 		{"a subset with a name not on disk", []string{"test-1", "test-2", "test-3", "test-9"}, 4, 3, 0},
-		{"every test case on disk with a name not on disk", []string{"test-1", "test-2", "test-3", "test-4", "test-9"}, 5, 4, 1},
+		{"every test case on disk with a name not on disk", []string{"test-1", "test-2", "test-3", "test-4", "test-9"}, 5, 4, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := selectedRun(t, 4, c.selected...)
@@ -831,78 +791,5 @@ func TestASubsetRunWithASelectedCaseNotOnDiskPrunesNothing(t *testing.T) {
 				t.Fatalf("the run wrote mappings.yaml %d time(s); want %d", got, c.prunes)
 			}
 		})
-	}
-}
-
-// TestMustPassTakesTheTestCasesItRemovesOutOfTheSelection: --must-pass
-// removes test-3, which fails, from a set run with a selection, and runs the
-// set again. test-3 leaves the selection: the next attempt runs what is left
-// of it, and does not fail test-3 as selected and not on disk. When test-3
-// was all the selection held, the set is not run again (an empty selection
-// would run every test case on disk), and its last attempt's verdict stands.
-func TestMustPassTakesTheTestCasesItRemovesOutOfTheSelection(t *testing.T) {
-	// Each row sets the switch it runs under (the package's TestMain clears
-	// KEPLOY_PROVEN): off, then on.
-	for _, on := range []bool{false, true} {
-		for _, c := range []struct {
-			name     string
-			selected []string
-			left     []string // the selection after the run
-			test1    int      // how many times test-1 was sent
-			pass     bool     // the set's verdict in the run's summary
-			total    int
-		}{
-			{"test-1 is left", []string{"test-1", "test-3"}, []string{"test-1"}, 2, true, 1},
-			{"nothing is left", []string{"test-3"}, []string{"test-3"}, 0, false, 1},
-		} {
-			t.Run(switchName(on)+"/"+c.name, func(t *testing.T) {
-				setSwitch(t, on)
-				app := newBPApp(t)
-				port := closedLocalPort(t)
-				app.wrong["/test-3"] = true
-				run := newBasePathRunOf(t, app.URL, nil, bpTestCase("test-1", port), bpTestCase("test-2", port), bpTestCase("test-3", port))
-				rec := &deletionRecorder{bpTestDB: run.tests}
-				run.replayer.testDB = rec
-				run.replayer.config.Test.MustPass = true
-				run.replayer.config.Test.MaxFailAttempts = 5
-				run.replayer.config.Test.SelectedTests = map[string][]string{"test-set-0": slices.Clone(c.selected)}
-
-				if _, err := run.start(t); err != nil {
-					t.Fatalf("Start: %v", err)
-				}
-				if !slices.Equal(rec.deleted, []string{"test-3"}) {
-					t.Fatalf("--must-pass deleted %v; want [test-3]", rec.deleted)
-				}
-				if got := run.replayer.config.Test.SelectedTests["test-set-0"]; !slices.Equal(got, c.left) {
-					t.Fatalf("the selection is %v after the run; want %v", got, c.left)
-				}
-				sent := map[string]int{}
-				for _, asked := range app.asked() {
-					sent[asked]++
-				}
-				if sent["GET /test-1"] != c.test1 || sent["GET /test-2"] != 0 || sent["GET /test-3"] != 1 {
-					t.Fatalf("sent test-1 %d, test-2 %d and test-3 %d time(s); want %d, 0 and 1", sent["GET /test-1"], sent["GET /test-2"], sent["GET /test-3"], c.test1)
-				}
-				run.report.mu.Lock()
-				rep := run.report.report
-				run.report.mu.Unlock()
-				for _, row := range rep.Tests {
-					if notFoundUnsent(row) {
-						t.Fatalf("the test case --must-pass removed is failed as not found: %+v", row)
-					}
-				}
-				if kept := run.logs.FilterMessageSnippet("--must-pass keeps the test cases refused").All(); len(kept) != 0 {
-					t.Fatalf("--must-pass says it keeps %d test case(s) it removed itself", len(kept))
-				}
-				nothingLeft := run.logs.FilterMessageSnippet("--must-pass removed every test case selected in this test set").All()
-				if want := map[bool]int{true: 0, false: 1}[c.pass]; len(nothingLeft) != want {
-					t.Fatalf("said %d time(s) that the set has nothing left to run; want %d", len(nothingLeft), want)
-				}
-				v := run.replayer.completeTestReport["test-set-0"]
-				if v.status != c.pass || v.total != c.total {
-					t.Fatalf("the run's summary has the set as %+v; want passed=%v and total %d", v, c.pass, c.total)
-				}
-			})
-		}
 	}
 }

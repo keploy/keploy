@@ -11,7 +11,6 @@ import (
 // manager, whose next opening of the test takes them: the run's manager is
 // left none. A worker no longer served takes none, and says so.
 func TestATestWorkersVariablesAnsweredAsRecordedAreItsOwnManagers(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	const slow = "run-appId0-13"
 	dest := ipv4Dest(t, "127.0.0.1:50062")
 	dest.KernelPid = uint32(os.Getpid())

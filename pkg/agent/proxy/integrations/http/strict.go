@@ -1,6 +1,7 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -21,7 +22,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// Strict HTTP matching under the proven switch (design v14 row S1; §9's
+// Strict HTTP matching (design v14 row S1; §9's
 // "every call keploy mocks is held"): a recorded request answers a live one
 // only when it went to the same place.
 //
@@ -69,6 +70,11 @@ type destination struct {
 	// secrets were left out of fingerprints names it by: compared with
 	// (containerkey.SameKey), never shown.
 	legacy string
+	// legacyHostlessHTTP11 is true for pre-2025 HTTP/1.1 recordings that
+	// omitted Host on path-only URLs (not container-keyed, not HTTP/1.0).
+	// Such mocks resolve cleanly against a live HTTP/1.1 destination on load
+	// without weakening cross-host strictness for any host-bearing mock.
+	legacyHostlessHTTP11 bool
 }
 
 // liveDestKey carries, on a request's context, its destination as decode
@@ -126,6 +132,10 @@ func recordedDestination(m *models.Mock) destination {
 	if host, ok := m.RecordedDestination(); ok {
 		d.host = strings.ToLower(host)
 	}
+	if m != nil && m.Spec.HTTPReq != nil && !d.container && d.host == "" &&
+		m.Spec.HTTPReq.ProtoMajor == 1 && m.Spec.HTTPReq.ProtoMinor == 1 {
+		d.legacyHostlessHTTP11 = true
+	}
 	return d
 }
 
@@ -134,15 +144,20 @@ func recordedDestination(m *models.Mock) destination {
 // reached a container; to the same authority when neither did, when only the
 // recording did and it names its container by a key (a fixed-port
 // dependency CI runs natively), or when only the live call did (a recording
-// made without keys, which says nothing of containers). A recording whose
-// container its key cannot name (ambiguous, or unreadable) answers no call:
-// by address it could be any container Docker gave that address.
+// made without keys, which says nothing of containers). Legacy pre-2025
+// HTTP/1.1 mocks that recorded no Host or URL host match a live request
+// carrying a host, while every host-bearing mock and HTTP/1.0 mock stays
+// strictly bound to its recorded authority. A recording whose container its
+// key cannot name (ambiguous, or unreadable) answers no call: by address it
+// could be any container Docker gave that address.
 func sameDestination(live, rec destination) bool {
 	switch {
 	case rec.container && rec.key == "":
 		return false
 	case live.container && rec.container:
 		return live.key != "" && containerkey.SameKey(rec.key, live.key, live.legacy) && sameVirtualHost(live.host, rec.host)
+	case rec.legacyHostlessHTTP11 && live.host != "":
+		return true
 	}
 	return live.host == rec.host
 }
@@ -209,7 +224,7 @@ func sameDestinationMocks(live destination, mocks []*models.Mock) []*models.Mock
 	return out
 }
 
-// strictServe answers the live request, under the proven switch, with the
+// strictServe answers the live request, with the
 // first recording in pool that is this very call (strictDiff), in the pool's
 // order: the test's own mocks first. A request recorded several times answers
 // with each of its recordings in turn (strictCursorPick). There is no lenient
@@ -220,6 +235,7 @@ func sameDestinationMocks(live destination, mocks []*models.Mock) []*models.Mock
 // report says was compared.
 func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, diag *matchDiag, retry bool, err error) {
 	live := liveDestination(ctx, input)
+	pool = filterKeptForRepeats(mockDb, input.body, pool)
 	fits, err := strictFits(ctx, input, live, pool, n, h.verifying())
 	if err != nil {
 		return nil, nil, false, err
@@ -282,7 +298,11 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	if answered != nil {
 		return nil, answered, false, nil
 	}
-	served, claimed, err := h.claim(ctx, picked, mockDb, nil, nil)
+	claimCtx := ctx
+	if !integrations.ExactServing(mockDb) && picked.Spec.HTTPReq != nil && bytes.Equal(input.body, []byte(picked.Spec.HTTPReq.EffectiveBody())) {
+		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+	}
+	served, claimed, err := h.claim(claimCtx, picked, mockDb)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -634,7 +654,8 @@ func (h *HTTP) strictCursorPick(fits []*models.Mock, own func(*models.Mock) bool
 	}
 	group, cs, bg, ofBand := statefulBand(first, group, own, mockDb, cs)
 	sort.SliceStable(group, func(i, j int) bool { return recordedBefore(group[i], group[j]) })
-	i, commit, answered := bandPick(group, cs, bg, mockDb, statefulMember(member, ofBand))
+	ownPerTest := !bg && own != nil && own(first) && first.TestModeInfo.Lifetime == models.LifetimePerTest
+	i, commit, answered := bandPickWith(group, cs, bg, ownPerTest, mockDb, statefulMember(member, ofBand))
 	if answered != nil {
 		return nil, nil, answered
 	}
@@ -648,7 +669,7 @@ func statefulMember(member, ofBand func(*models.Mock) bool) func(*models.Mock) b
 		return nil
 	}
 	return func(m *models.Mock) bool {
-		return m.TestModeInfo.Consume == models.ConsumeCursorSaturate && ofBand(m) && member(m)
+		return !isOpenAtStop(m) && !isExpectContinueRefused(m) && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && ofBand(m) && member(m)
 	}
 }
 
@@ -656,11 +677,41 @@ func statefulMember(member, ofBand func(*models.Mock) bool) func(*models.Mock) b
 // cs; under exact serving it is bandWalk's, over one view. answered is
 // servedWalk's miss.
 func bandPick(group []*models.Mock, cs integrations.MockCursor, bg bool, mockDb integrations.MockMemDb, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
+	return bandPickWith(group, cs, bg, false, mockDb, member)
+}
+
+func bandPickWith(group []*models.Mock, cs integrations.MockCursor, bg, ownPerTest bool, mockDb integrations.MockMemDb, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
 	if sv, exact := integrations.SequenceViewOf(mockDb); exact {
 		return bandWalk(group, cs, bg, sv, mockDb, member)
 	}
+	if ownPerTest {
+		i, commit := servedPickKeyed(group, cs, perTestServedKey)
+		return i, commit, nil
+	}
 	i, commit := servedPick(group, cs)
 	return i, commit, nil
+}
+
+// filterKeptForRepeats drops mocks kept for a test's byte-identical repeats
+// (integrations.RepeatKeeper) when the live request body is not byte-equal to
+// the mock's recorded body.
+func filterKeptForRepeats(mockDb integrations.MockMemDb, liveBody []byte, mocks []*models.Mock) []*models.Mock {
+	rk, ok := mockDb.(integrations.RepeatKeeper)
+	if !ok {
+		return mocks
+	}
+	kept := rk.KeptForRepeats()
+	if kept == nil {
+		return mocks
+	}
+	out := make([]*models.Mock, 0, len(mocks))
+	for _, m := range mocks {
+		if m != nil && kept(m.Name) && (m.Spec.HTTPReq == nil || !bytes.Equal(liveBody, []byte(m.Spec.HTTPReq.EffectiveBody()))) {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 // bandWalk is servedWalk over a band (statefulBand) under exact serving,
@@ -709,6 +760,10 @@ func bandWalk(group []*models.Mock, cs integrations.MockCursor, bg bool, sv inte
 	}
 	switch {
 	case bg:
+		if member != nil && sv.Offers != nil {
+			of, offers := member, sv.Offers
+			member = func(m *models.Mock) bool { return of(m) && offers(m) }
+		}
 		sv = integrations.SequenceView{Cursor: cs}
 	case sv.Worker != nil && allOf(group, sv.Worker):
 		worker := sv.Worker
@@ -772,6 +827,22 @@ func statefulBand(first *models.Mock, group []*models.Mock, own func(*models.Moc
 	epochOK := startupBootEpochFilter(first, group, own, integrations.StartupCutoffOf(mockDb))
 	bg, s12 := integrations.BackgroundCursorOf(mockDb)
 	if !s12 || own == nil {
+		if own != nil && first.TestModeInfo.Lifetime == models.LifetimePerTest && first.StatesLifetime() {
+			firstOwn := own(first)
+			ofBand := func(m *models.Mock) bool {
+				if firstOwn {
+					return own(m)
+				}
+				return !own(m) && epochOK(m)
+			}
+			band := make([]*models.Mock, 0, len(group))
+			for _, m := range group {
+				if ofBand(m) {
+					band = append(band, m)
+				}
+			}
+			return band, cs, false, ofBand
+		}
 		ofBand := func(m *models.Mock) bool {
 			return (own != nil && own(m)) || epochOK(m)
 		}
@@ -848,7 +919,7 @@ func patternMisses(fields []strictField) []mismatch.PatternMiss {
 
 // payloadHashPaths are the report paths of the headers that carry a hash of
 // the request's body (models.PayloadHashHeaders), for the hint to offer no
-// keploy.yml noise for. Under the proven switch each is compared with the body
+// keploy.yml noise for. each is compared with the body
 // the client sent (samePayloadHash); declaring it noise would stop that
 // comparison for every recording. One keploy.yml serves both modes, so
 // neither offers it.

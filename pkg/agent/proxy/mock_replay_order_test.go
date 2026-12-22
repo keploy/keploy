@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -38,7 +37,6 @@ func TestAnOutOfOrderBeginEndsLearningSoALaterRecordedTestsLateCallMisses(t *tes
 	} {
 		rerun := c.rerun
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			p := startedDrainProxyLogging(t, 100, zap.NewNop())
 			p.learnTracker = learn.NewTracker()
 			now := time.Now()
@@ -141,7 +139,6 @@ func TestAnOutOfOrderBeginEndsLearningSoALaterRecordedTestsLateCallMisses(t *tes
 // refused as a word that may stand in mock-own1 (a false red in every
 // partial record whose later fresh test had a value to learn).
 func TestAKeptTestsHeldLearnStepPairsNothingAndItsReleaseLearnsAgain(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxyLogging(t, 100, zap.NewNop())
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -231,7 +228,6 @@ func TestAProxyHoldsItsLearnStepOnlyWithAMockManager(t *testing.T) {
 
 	// A session's start: a hold the previous session's test left is
 	// released on the mock store and on the tracker both.
-	t.Setenv(provenswitch.Env, "1")
 	p = New(zap.NewNop(), nil, &config.Config{})
 	p.nsswitchData = []byte("preseeded-by-test") // Mock leaves the host's DNS alone
 	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
@@ -263,7 +259,6 @@ func TestAHeldLearnStepPairsNoCallWithAnotherTestsRecording(t *testing.T) {
 	now := time.Now()
 	for _, held := range []bool{false, true} {
 		t.Run(map[bool]string{false: "a fresh test pairs", true: "a kept test pairs nothing"}[held], func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			p := startedDrainProxy(t, 100)
 			p.learnTracker = learn.NewTracker()
 			mm := NewMockManager(nil, nil, zap.NewNop())

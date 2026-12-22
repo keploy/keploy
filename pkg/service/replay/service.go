@@ -193,7 +193,7 @@ type TestCaseMutator interface {
 // OpeningVariablesProvider is an optional extension to TestHooks.
 // RunTestSet detects it via type assertion when building a test case's opening
 // after BeforeTestCaseRun, and merges any returned VariableBindings into the
-// opening's Variables (FilterParams.Variables) under the proven switch,
+// opening's Variables (FilterParams.Variables)
 // keeping existing template bindings intact.
 type OpeningVariablesProvider interface {
 	OpeningVariables(testSetID, testCaseName string) []models.VariableBinding

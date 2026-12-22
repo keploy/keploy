@@ -10,31 +10,28 @@ import (
 
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // TestPass1AbsentHeaderFallback_GiantCoarseKeepsStrictFirst verifies that on
-// the giant coarse-cohort path (>4096 recordings sharing the dynamic-id shape,
-// Failure Mode A), strict SchemaMatch including coarse autoURLDynamic still
-// runs before the Pass-1 absent-header-key fallback — matching both the
-// resident arm and the flag-OFF giant arm — and that the deferred fallback
-// still serves the resident exact recording when coarse dynamic-id finds no
-// strict survivor.
+// the giant exact-cohort path (>4096 recordings sharing the same endpoint),
+// strict exact matching runs before the Pass-1 absent-header-key fallback —
+// matching both the resident arm and the flag-OFF giant arm — and that the
+// deferred fallback still serves the resident recording when the giant cohort
+// misses.
 func TestPass1AbsentHeaderFallback_GiantCoarseKeepsStrictFirst(t *testing.T) {
 	models.RegisterAbsentHeaderNamePolicy(func(name string, _ []string) bool {
 		return !models.IsProtectedHeader(name)
 	})
 	t.Cleanup(func() { models.RegisterAbsentHeaderNamePolicy(nil) })
-	t.Setenv(provenswitch.Env, "")
 	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 
-	t.Run("coarse_dynamic_id_beats_fallback", func(t *testing.T) {
+	t.Run("giant_strict_beats_fallback", func(t *testing.T) {
 		pool := make([]*models.Mock, 0, 4300)
 		for i := 0; i < 80; i++ {
 			pool = append(pool, makeHTTPWindowMock(fmt.Sprintf("pad-%03d", i), "GET", fmt.Sprintf("http://api.internal/pad/%d", i), strings.Repeat("x", 1024), base.Add(time.Duration(i)*time.Millisecond)))
 		}
 		for i := 0; i < 4200; i++ {
-			pool = append(pool, makeHTTPWindowMock(fmt.Sprintf("acc-g-%05d", i), "GET", fmt.Sprintf("http://api.internal/users/%d", 100000+i), `{"from":"dyn"}`, base.Add(time.Hour+time.Duration(i+1)*time.Millisecond)))
+			pool = append(pool, makeHTTPWindowMock(fmt.Sprintf("acc-g-%05d", i), "GET", "http://api.internal/users/777", `{"from":"strict"}`, base.Add(time.Hour+time.Duration(i+1)*time.Millisecond)))
 		}
 		winStart, winEnd := base.Add(3*time.Hour), base.Add(3*time.Hour+time.Second)
 		own := func() *models.Mock {
@@ -95,10 +92,10 @@ func TestPass1AbsentHeaderFallback_GiantCoarseKeepsStrictFirst(t *testing.T) {
 		for i := 0; i < 80; i++ {
 			pool = append(pool, makeHTTPWindowMock(fmt.Sprintf("pad-%03d", i), "GET", fmt.Sprintf("http://api.internal/pad/%d", i), strings.Repeat("x", 1024), base.Add(time.Duration(i)*time.Millisecond)))
 		}
-		// Coarse cohort shares /users/{id} shape, but every recording requires
-		// X-Coarse-Only so strict coarse dynamic-ID matching misses with phase schema.
+		// Giant cohort shares /users/777, but every recording requires
+		// X-Coarse-Only so strict matching misses with absent-header diff.
 		for i := 0; i < 4200; i++ {
-			m := makeHTTPWindowMock(fmt.Sprintf("acc-g-%05d", i), "GET", fmt.Sprintf("http://api.internal/users/%d", 100000+i), `{"from":"dyn"}`, base.Add(time.Hour+time.Duration(i+1)*time.Millisecond))
+			m := makeHTTPWindowMock(fmt.Sprintf("acc-g-%05d", i), "GET", "http://api.internal/users/777", `{"from":"dyn"}`, base.Add(time.Hour+time.Duration(i+1)*time.Millisecond))
 			m.Spec.HTTPReq.Header["X-Coarse-Only"] = "1"
 			pool = append(pool, m)
 		}

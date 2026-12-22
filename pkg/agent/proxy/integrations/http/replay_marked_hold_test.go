@@ -100,103 +100,100 @@ func TestAHoldOfAnAppThatEndedItsSideFirstOutlastsItsFIN(t *testing.T) {
 				if !marked && end == "its FIN before the answer" {
 					continue // the look at the socket decides it (replay_half_close_test.go)
 				}
-				for _, proven := range []string{"", "1"} {
-					name := kind.name + "/app_ended_first=" +
-						map[bool]string{true: "yes", false: "no"}[marked] + "/" + end + "/KEPLOY_PROVEN=" + proven
-					t.Run(name, func(t *testing.T) {
-						t.Setenv("KEPLOY_PROVEN", proven)
-						f := kind.fault
-						f.AppEndedFirst = marked
-						m := &models.Mock{Name: "mock-held", Kind: models.HTTP, Spec: models.MockSpec{
-							HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://pay.example/charge", ProtoMajor: 1, ProtoMinor: 1,
-								Header: map[string]string{"Host": "pay.example"}},
-							HTTPResp: &models.HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Length": "10"}, Body: "0123456789"},
-							Fault:    &f,
-						}}
-						app, proxy := tcpPair(t)
-						t.Cleanup(func() { _ = app.Close() })
-						if _, err := app.Write([]byte(request)); err != nil {
+				name := kind.name + "/app_ended_first=" +
+					map[bool]string{true: "yes", false: "no"}[marked] + "/" + end + "/KEPLOY_PROVEN=" + "1"
+				t.Run(name, func(t *testing.T) {
+					f := kind.fault
+					f.AppEndedFirst = marked
+					m := &models.Mock{Name: "mock-held", Kind: models.HTTP, Spec: models.MockSpec{
+						HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://pay.example/charge", ProtoMajor: 1, ProtoMinor: 1,
+							Header: map[string]string{"Host": "pay.example"}},
+						HTTPResp: &models.HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Length": "10"}, Body: "0123456789"},
+						Fault:    &f,
+					}}
+					app, proxy := tcpPair(t)
+					t.Cleanup(func() { _ = app.Close() })
+					if _, err := app.Write([]byte(request)); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := readFullConn(proxy, len(request)); err != nil {
+						t.Fatal(err)
+					}
+					if end == "its FIN before the answer" {
+						if err := app.(*net.TCPConn).CloseWrite(); err != nil {
 							t.Fatal(err)
 						}
-						if _, err := readFullConn(proxy, len(request)); err != nil {
+					}
+					marks := newIdleMarks()
+					ctx, cancel := context.WithCancel(integrations.WithRequestHolder(context.Background(), marks))
+					t.Cleanup(cancel)
+					done := make(chan error, 1)
+					core, logs := observer.New(zapcore.InfoLevel)
+					go func() {
+						err := (&HTTP{Logger: zap.New(core)}).decodeHTTP(ctx, []byte(request), proxy, nil,
+							&mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}, models.OutgoingOptions{})
+						_ = proxy.Close()
+						done <- err
+					}()
+					got, err := readsThenNothing(app, kind.want, 200*time.Millisecond)
+					if got != kind.want || !errors.Is(err, os.ErrDeadlineExceeded) {
+						t.Fatalf("the app read %q, then %v; want %q, then nothing until its own timeout", got, err, kind.want)
+					}
+					awaitServed(t, logs)
+					switch end {
+					case "its reset":
+						if err := app.(*net.TCPConn).SetLinger(0); err != nil {
 							t.Fatal(err)
 						}
-						if end == "its FIN before the answer" {
-							if err := app.(*net.TCPConn).CloseWrite(); err != nil {
-								t.Fatal(err)
-							}
+						_ = app.Close()
+					case "its FIN after the answer":
+						if err := app.(*net.TCPConn).CloseWrite(); err != nil {
+							t.Fatal(err)
 						}
-						marks := newIdleMarks()
-						ctx, cancel := context.WithCancel(integrations.WithRequestHolder(context.Background(), marks))
-						t.Cleanup(cancel)
-						done := make(chan error, 1)
-						core, logs := observer.New(zapcore.InfoLevel)
-						go func() {
-							err := (&HTTP{Logger: zap.New(core)}).decodeHTTP(ctx, []byte(request), proxy, nil,
-								&mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}, models.OutgoingOptions{})
-							_ = proxy.Close()
-							done <- err
-						}()
-						got, err := readsThenNothing(app, kind.want, 200*time.Millisecond)
-						if got != kind.want || !errors.Is(err, os.ErrDeadlineExceeded) {
-							t.Fatalf("the app read %q, then %v; want %q, then nothing until its own timeout", got, err, kind.want)
-						}
-						awaitServed(t, logs)
-						switch end {
-						case "its reset":
-							if err := app.(*net.TCPConn).SetLinger(0); err != nil {
-								t.Fatal(err)
-							}
-							_ = app.Close()
-						case "its FIN after the answer":
-							if err := app.(*net.TCPConn).CloseWrite(); err != nil {
-								t.Fatal(err)
-							}
-						}
-						if end == "its reset" || !marked {
-							select {
-							case err := <-done:
-								if err != nil {
-									t.Fatalf("decodeHTTP = %v once the app ended (%s), want nil", err, end)
-								}
-							case <-time.After(10 * time.Second): // turns a hang into a failure
-								t.Fatalf("decodeHTTP did not return at %s", end)
-							}
-							if markedAt(marks) {
-								t.Fatalf("the serve marked the connection idle at %s; want it let go", end)
-							}
-							return
-						}
-						select {
-						case <-marks.marked:
-						case err := <-done:
-							t.Fatalf("decodeHTTP returned %v at %s: the app is let go with an end it may never have had", err, end)
-						case <-time.After(10 * time.Second): // turns a hang into a failure
-							t.Fatalf("the serve neither held the connection past %s nor returned", end)
-						}
+					}
+					if end == "its reset" || !marked {
 						select {
 						case err := <-done:
-							t.Fatalf("decodeHTTP returned %v past %s, before the run's end; want the connection held", err, end)
-						case <-marks.released:
-							t.Fatalf("the idle mark was released past %s, before the run's end", end)
-						default:
-						}
-						cancel()
-						select {
-						case err := <-done:
-							if err != nil && !errors.Is(err, context.Canceled) {
-								t.Fatalf("decodeHTTP = %v at the run's end", err)
+							if err != nil {
+								t.Fatalf("decodeHTTP = %v once the app ended (%s), want nil", err, end)
 							}
 						case <-time.After(10 * time.Second): // turns a hang into a failure
-							t.Fatal("decodeHTTP did not return at the run's end")
+							t.Fatalf("decodeHTTP did not return at %s", end)
 						}
-						select {
-						case <-marks.released:
-						default:
-							t.Fatal("decodeHTTP returned at the run's end with its idle mark still taken")
+						if markedAt(marks) {
+							t.Fatalf("the serve marked the connection idle at %s; want it let go", end)
 						}
-					})
-				}
+						return
+					}
+					select {
+					case <-marks.marked:
+					case err := <-done:
+						t.Fatalf("decodeHTTP returned %v at %s: the app is let go with an end it may never have had", err, end)
+					case <-time.After(10 * time.Second): // turns a hang into a failure
+						t.Fatalf("the serve neither held the connection past %s nor returned", end)
+					}
+					select {
+					case err := <-done:
+						t.Fatalf("decodeHTTP returned %v past %s, before the run's end; want the connection held", err, end)
+					case <-marks.released:
+						t.Fatalf("the idle mark was released past %s, before the run's end", end)
+					default:
+					}
+					cancel()
+					select {
+					case err := <-done:
+						if err != nil && !errors.Is(err, context.Canceled) {
+							t.Fatalf("decodeHTTP = %v at the run's end", err)
+						}
+					case <-time.After(10 * time.Second): // turns a hang into a failure
+						t.Fatal("decodeHTTP did not return at the run's end")
+					}
+					select {
+					case <-marks.released:
+					default:
+						t.Fatal("decodeHTTP returned at the run's end with its idle mark still taken")
+					}
+				})
 			}
 		}
 	}

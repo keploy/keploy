@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -16,7 +15,6 @@ import (
 // calls in flight bind in (AheadVariables) is read by no background call,
 // and keeps none.
 func TestTheManagerKeepsWhatEachExactTestBoundByItsName(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	own1 := varMockOf("own-1", "/apps", "app-1", true, models.LifetimePerTest)
 	own2 := varMockOf("own-2", "/apps", "app-2", true, models.LifetimePerTest)
 	mm := stagedManager(t, []*models.Mock{own1, own2}, nil)

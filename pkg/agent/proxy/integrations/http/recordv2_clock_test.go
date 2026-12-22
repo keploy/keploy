@@ -10,7 +10,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap/zaptest"
 )
 
@@ -90,10 +89,8 @@ func TestRecordV2NamesTheClockOfTheRequestsStamp(t *testing.T) {
 		{"under the switch, the request on the proxy's clock", true, fakeconn.ClockProxy, fakeconn.ClockUnset, proxy},
 		{"under the switch, the request on the ktime clock", true, fakeconn.ClockKtime, fakeconn.ClockKtime, ktime},
 		{"under the switch, the request's stamp vouched for by no producer", true, fakeconn.ClockUnset, fakeconn.ClockProxy, ""},
-		{"without the switch", false, fakeconn.ClockProxy, fakeconn.ClockProxy, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[bool]string{false: "0", true: "1"}[c.on])
 			m := recordClocked(t, c.reqClock, c.respClock)
 			if got := clockOf(m); got != c.want {
 				t.Fatalf("the recorded call names clock %q, want %q", got, c.want)

@@ -483,10 +483,21 @@ func (a *App) streamContainerLogs(ctx context.Context) <-chan struct{} {
 		// stream id, so on a raw stream it fails on the app's first line of
 		// output (and, for a byte in 0x00-0x03, sizes an allocation from
 		// app-controlled bytes).
+		outDst := io.Writer(os.Stdout)
+		errDst := io.Writer(os.Stderr)
+		if utils.ChildOutputSuppressed(ctx) {
+			if capW := utils.ChildOutputCapture(ctx); capW != nil {
+				outDst = capW
+				errDst = capW
+			} else {
+				outDst = io.Discard
+				errDst = io.Discard
+			}
+		}
 		if tty {
-			_, err = io.Copy(os.Stdout, logs)
+			_, err = io.Copy(outDst, logs)
 		} else {
-			_, err = stdcopy.StdCopy(os.Stdout, os.Stderr, logs)
+			_, err = stdcopy.StdCopy(outDst, errDst, logs)
 		}
 		if err != nil && !errors.Is(err, io.EOF) && ctx.Err() == nil {
 			a.logger.Debug("the app log stream ended with an error", zap.Error(err))

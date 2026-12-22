@@ -577,12 +577,12 @@ func (r *Replayer) compareGRPCWithSchemas(tc *models.TestCase, actual *models.Gr
 			return string(exp.JSON), string(act.JSON), true
 		}))
 	}
-	// Compared quietly first: an answer that only gained fields passes, as
-	// an HTTP one does (unless the test case failed on its own, a template
-	// variable's place), and is said once as a pass, never as a failure
-	// first. The console then gets one line: the pass, or the failure. The
-	// quiet compare prints no pass line of its own (the matcher prints one
-	// whenever it passes, logs or not): the switch below says it.
+	// Compared quietly first: an answer that only gained fields passes, as an
+	// HTTP one does (unless the test case failed on its own, a template
+	// variable's place), and is said once as a pass, never as a failure first.
+	// The console then gets one line: the pass, or the failure. The quiet compare
+	// prints no pass line of its own (the matcher prints one whenever it passes,
+	// logs or not): below says it.
 	pass, res := r.compareGRPCResp(compared, actual, testSetID, false, true, extra...)
 	switch {
 	case pass:

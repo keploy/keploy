@@ -32,13 +32,17 @@ func TestKeployMockWorkerScopeNeverAnswersATestsExtraCall(t *testing.T) {
 	require.NoError(t, a.SetScopeWorker(ctx, map[string][]string{"o": {"mock-2", "mock-3"}}))
 	require.NoError(t, a.SetScopePool(ctx, map[string][]string{"o": {"mock-2", "mock-3"}}))
 	claimSelf(t, a)
-	got, e := runTest(t, a, p, "TestA", "/x", "/x", "/y")
+	// Under the exact own-repeat re-serve rule, an identical repeat of TestA's
+	// own consumed /x re-serves "own" (never borrowing worker mock-2), while a
+	// non-identical extra call (/x?extra=1) misses cleanly and fails TestA.
+	got, e := runTest(t, a, p, "TestA", "/x", "/x", "/x?extra=1", "/y")
 	t.Logf("TestA got %v action=%q reason=%q", got, e.Action, e.Reason)
 	require.Equal(t, "200 own", got[0])
-	require.True(t, strings.HasPrefix(got[1], "502"), "the worker scope answered the test's extra /x: %s", got[1])
-	require.Equal(t, "200 worker-y", got[2], "a call the test never recorded is still the worker scope's")
-	require.Equal(t, models.ScopeActionFail, e.Action, "the extra call must fail the test")
-	require.Contains(t, e.Reason, "was called 2 times, recorded 1")
+	require.Equal(t, "200 own", got[1], "identical repeat must re-serve own mock, never borrow worker scope: %s", got[1])
+	require.True(t, strings.HasPrefix(got[2], "502"), "the worker scope answered the test's non-identical extra /x?extra=1: %s", got[2])
+	require.Equal(t, "200 worker-y", got[3], "a call the test never recorded is still the worker scope's")
+	require.Equal(t, models.ScopeActionFail, e.Action, "the non-identical extra call must fail the test")
+	require.Contains(t, e.Reason, "GET /x to 127.0.0.1:18093 had no recorded answer (query.extra differs)")
 	code, body := p.call(t, "/x")
 	require.Equal(t, "200 worker", fmt.Sprintf("%d %s", code, body), "the worker recording stays unspent and answers between tests")
 }
@@ -61,7 +65,9 @@ func TestKeployMockSkippedTestsReadAnswersATestsCallOnceMore(t *testing.T) {
 		pass  bool
 	}{
 		{"the skipped test's read answers the second /x", []string{"/x", "/x"}, true},
-		{"a third /x is one past what the skipped test recorded", []string{"/x", "/x", "/x"}, false},
+		// Identical 3rd /x re-serves TestA's own consumed mock; a non-identical
+		// extra call (/x?extra=1) misses and fails TestA.
+		{"a third /x re-serves own while a non-identical extra call misses", []string{"/x", "/x", "/x", "/x?extra=1"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, _ := wireAgent(t, models.MODE_TEST)
@@ -85,9 +91,10 @@ func TestKeployMockSkippedTestsReadAnswersATestsCallOnceMore(t *testing.T) {
 				require.NotEqual(t, models.ScopeActionFail, e.Action, "TestA made only its own read and the skipped test's: %s", e.Reason)
 				return
 			}
-			require.True(t, strings.HasPrefix(got[2], "502"), "a /x past the skipped test's one recording was answered: %s", got[2])
-			require.Equal(t, models.ScopeActionFail, e.Action, "the call past the bound must fail the test")
-			require.Contains(t, e.Reason, "GET /x to 127.0.0.1:18093 was called 3 times: 1 recorded, 1 answered by o::TestCRUD's read mock-1 (that test is skipped), 1 extra")
+			require.Equal(t, "200 own", got[2], "identical repeat re-serves TestA's own consumed mock")
+			require.True(t, strings.HasPrefix(got[3], "502"), "non-identical extra call was answered: %s", got[3])
+			require.Equal(t, models.ScopeActionFail, e.Action, "the non-identical extra call must fail the test")
+			require.Contains(t, e.Reason, "GET /x to 127.0.0.1:18093 had no recorded answer (query.extra differs)")
 		})
 	}
 }

@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // concurrent_shares_runtestset_test.go: the shares through OSS's own replay
@@ -173,7 +172,6 @@ func shareRun(t *testing.T, test config.Test, serves bool, calls ...map[string]s
 // recording listed under test-1, and the set's end pins each to the test that
 // made it.
 func TestRunTestSet_TheFullRoundSharesTheRecordingsOfTestsRecordedTogether(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h, instr := shareRun(t, config.Test{Learn: true, ShareConcurrent: true}, true)
 	assertStatus(t, h, "test-1", models.TestStatusPassed, "it made its own call, and is not required to make test-2's")
 	assertStatus(t, h, "test-2", models.TestStatusPassed, "its call's recording, listed under test-1, was shared with it")
@@ -191,7 +189,6 @@ func TestRunTestSet_TheFullRoundSharesTheRecordingsOfTestsRecordedTogether(t *te
 // after them pins what a shared round settles, so their verdicts are strict
 // keploy test's, test for test, which CI gives too.
 func TestRunTestSet_ALearnRoundThatPinsNothingSharesNothing(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	strict, _ := shareRun(t, config.Test{}, true)
 	learnOnly, instr := shareRun(t, config.Test{Learn: true}, true)
 	if instr.shared != 0 {
@@ -204,9 +201,14 @@ func TestRunTestSet_ALearnRoundThatPinsNothingSharesNothing(t *testing.T) {
 		}
 	}
 	// The fixture is one strict keploy test fails as recorded: test-1 is
-	// required to make test-2's call, and test-2 has no recording of its own.
+	// required to make test-2's call (unconsumed c2 fails test-1), and test-2
+	// has no recording of its own (reported in UnmatchedCalls without failing
+	// test-2 in T1).
 	assertStatus(t, strict, "test-1", models.TestStatusFailed, "it lists test-2's call")
-	assertStatus(t, strict, "test-2", models.TestStatusFailed, "it lists no recording of its call")
+	assertStatus(t, strict, "test-2", models.TestStatusPassed, "T1 outgoing misses are reported without failing a passing test")
+	if got := strict.result(t, "test-2").FailureInfo.UnmatchedCalls; len(got) != 1 {
+		t.Fatalf("test-2 has %d unmatched calls (%+v), want 1 reported", len(got), got)
+	}
 	// And says why, truly: time alone listed c2 under test-1, and a strict
 	// replay shares nothing. Never that the tests shared it and made none.
 	var c2 *models.UnconsumedMock
@@ -229,7 +231,6 @@ func TestRunTestSet_ALearnRoundThatPinsNothingSharesNothing(t *testing.T) {
 // with the evidence. Here test-2 makes no call: c2, shared between both tests,
 // was made by neither, and each is charged with it.
 func TestRunTestSet_TheSettlementChargesBeforeAnyHookReadsTheResults(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h, _ := shareRun(t, config.Test{Learn: true, ShareConcurrent: true}, true, map[string]string{"test-1": "c1"})
 	seen := h.r.hookImpl.(*seenHooks).seen
 	if len(seen) == 0 {

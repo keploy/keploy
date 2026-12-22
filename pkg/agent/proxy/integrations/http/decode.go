@@ -22,7 +22,6 @@ import (
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -231,13 +230,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				tls:     isHTTPExchangeTLS(dstCfg, clientConn, opts.TLS, request.URL),
 			}
 
-			// Under the proven switch the request's destination is read once,
+			// the request's destination is read once,
 			// as it comes: a use of its connection's container in the scope
 			// open now (containerkey), which every match of it then reads.
 			reqCtx := ctx
-			if provenswitch.On() {
-				reqCtx = withLiveDestination(ctx, liveDestination(ctx, input))
-			}
+			reqCtx = withLiveDestination(ctx, liveDestination(ctx, input))
 
 			if enc := input.header.Get("Content-Encoding"); enc != "" {
 				input.encoded = input.body
@@ -487,25 +484,20 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// named for the call in its view (follow.For), "" for
 				// none: the chain goes on only when it answers the call.
 				followed string
-				// db is the store the request's matcher and its miss read:
-				// under the switch held to call's staging
-				// (integrations.HoldToRound), so a request is never answered
-				// with, nor diagnosed against, a recording of a set the
-				// replay staged after its first read. The miss's lookup of a
-				// recording made elsewhere (notOwnedRecording) checks the
-				// staging last, and says that it moved.
+				// Db is the store the request's matcher and its miss read: held to call's
+				// staging (integrations.HoldToRound), so a request is never answered with,
+				// nor diagnosed against, a recording of a set the replay staged after its
+				// first read. The miss's lookup of a recording made elsewhere
+				// (notOwnedRecording) checks the staging last, and says that it moved.
 				db = mockDb
 				// restaged is the full round's hold's
 				// (integrations.HoldToRound): whether a read of it found
 				// the staging moved since the call's first read; never
 				// elsewhere.
 				restaged = func() bool { return false }
-				// how records how matchServing answered the call (for
-				// reportServedAnother and strict background header excusals).
-				how servedAs
 			)
 			switch {
-			case provenswitch.On() && opts.Learn && !integrations.LearnEnded(mockDb):
+			case opts.Learn && !integrations.LearnEnded(mockDb):
 				// Record's full round: the learn step decides every request
 				// (design v14 §7.2), and its first pass is the request's
 				// first read of the round. Once the set's learn step ended
@@ -544,7 +536,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// stays one.
 					ownHeld := db
 					held := integrations.OwnRepeatRead(db, call, func() bool {
-						return h.ownCall(reqCtx, input, ownHeld, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseStrict())
+						return h.ownCall(reqCtx, input, ownHeld, mockDb, headerNoise, bodyNoise, urlNoise)
 					})
 					vstub, vdiag, decided, verr := h.fullRoundVariables(reqCtx, input, held, headerNoise, bodyNoise, urlNoise, !opts.DisableStatefulMocks)
 					if decided {
@@ -564,7 +556,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// recording to the worker scope on its account. A call
 					// whose test recorded none of its kind still pairs; one
 					// whose view moved (-1) pairs nothing.
-					extra, extraAt, extraMatched = h.extraCallOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
+					extra, extraAt, extraMatched = h.extraCallOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise)
 					strict := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(mockDb)
 					if extra == 0 {
 						if answer, x := h.pairExactlyFrom(reqCtx, input, mockDb, strict, call); answer != nil {
@@ -580,88 +572,62 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// the learn step's first pass read, and in its view
 				// (integrations.DiagnoseInCallView, below).
 			default:
-				// Under the switch a replay first honours what the learn step
-				// learned onto the recording; anything else goes on to the
-				// matcher as before.
-				proven := provenswitch.On()
-				if proven {
-					// The request's first read of the round, before any
-					// matcher reads the store: its staging and view, kept
-					// in O(1) for a miss to be asked of.
-					call = integrations.MarkCallRound(mockDb)
-					// Every matcher reads the store held to it: once the
-					// replay stages another set, the request finds nothing
-					// to be answered with, and misses saying so.
-					db, _ = integrations.HoldToRound(mockDb, call)
-					// On a connection whose once chain is in progress, the
-					// chain's next recording answers the call first when the
-					// call is that recording, whatever the open test owns of
-					// it, and a line says the chain decided it (chainNext).
-					// A chain carried on in another view (a test began or
-					// ended since its last call) ends here, said: the call
-					// is answered as any call is, the open test's own first.
-					followed = follow.For(call)
-					if follow.Next != "" && followed == "" {
-						h.Logger.Info("a once series' chain ended: the replay's view moved since this connection's last call of the series (a test began or ended, or a test set was staged), so the series' next recording does not answer this call ahead of the open test's own; the call is answered as any call is",
-							zap.String("series", follow.Series), zap.String("next", follow.Next), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)))
-					}
-					if followed != "" {
-						stub, err = h.chainNext(reqCtx, input, db, chainCall{next: followed, series: follow.Series, call: shapeSummary(request), tag: models.URLPathTag(ctx, request.Method, request.URL)},
-							h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), func() bool {
-								return h.ownCall(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseStrict())
-							})
-						ok = stub != nil
-					}
-					if !ok && err == nil {
-						// A call one of the open test's own recordings is,
-						// answered or not (ownCall), is read with the set's
-						// background hidden once the background is about to
-						// answer it: no pool or worker recording answers a
-						// call one more than the test recorded, which then
-						// misses as such (extraCall), its background copy left
-						// unspent, even when two of them are made at once. A
-						// call the test's own recordings answer never asks.
-						held := db
-						db = integrations.OwnRepeatRead(db, call, func() bool {
-							return h.ownCall(reqCtx, input, held, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseStrict())
+				// The request's first read of the round, before any
+				// matcher reads the store: its staging and view, kept
+				// in O(1) for a miss to be asked of.
+				call = integrations.MarkCallRound(mockDb)
+				// Every matcher reads the store held to it: once the
+				// replay stages another set, the request finds nothing
+				// to be answered with, and misses saying so.
+				db, _ = integrations.HoldToRound(mockDb, call)
+				// On a connection whose once chain is in progress, the
+				// chain's next recording answers the call first when the
+				// call is that recording, whatever the open test owns of
+				// it, and a line says the chain decided it (chainNext).
+				// A chain carried on in another view (a test began or
+				// ended since its last call) ends here, said: the call
+				// is answered as any call is, the open test's own first.
+				followed = follow.For(call)
+				if follow.Next != "" && followed == "" {
+					h.Logger.Info("a once series' chain ended: the replay's view moved since this connection's last call of the series (a test began or ended, or a test set was staged), so the series' next recording does not answer this call ahead of the open test's own; the call is answered as any call is",
+						zap.String("series", follow.Series), zap.String("next", follow.Next), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)))
+				}
+				if followed != "" {
+					stub, err = h.chainNext(reqCtx, input, db, chainCall{next: followed, series: follow.Series, call: shapeSummary(request), tag: models.URLPathTag(ctx, request.Method, request.URL)},
+						h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), func() bool {
+							return h.ownCall(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise)
 						})
-						stub, err = h.learnedMatchOf(reqCtx, input, db, mockDb, h.newLearnNoise(opts, bodyNoise, urlNoise).withSources(mockDb), opts)
-						ok = stub != nil
-					}
+					ok = stub != nil
 				}
 				if !ok && err == nil {
-					// Under the switch the learn step of record's full round
-					// is the one request-noise learner, and what it learned is
-					// always followed (design v14 §7.2 step 10; U18): no other
-					// replay learns noise, and a learned correlation is never
-					// switched off.
-					detect, correlate := opts.NoiseDetection(), !opts.DisableMockCorrelation
-					if proven {
-						detect, correlate = false, true
-					}
-					// With the switch off a call served the recording of
-					// another call (a path that differs at an id segment,
-					// or the closest of several bodies) is reported as
-					// answered so (reportServedAnother), never as its own.
-					// how holds such an answer only for a call a pass
-					// served (each pass notes it as it returns the
-					// recording), and under the switch, where the matcher
-					// serves only a call's own recording, no pass notes
-					// one: a miss, an error and a call served its own are
-					// reported nothing. The report carries the call's
-					// round where the call was marked (call), as its miss
-					// would.
-					how = servedAs{}
-					ok, stub, diag, err = h.matchServing(reqCtx, &how, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate) // calling match function to match mocks
-					reportServedAnother(reqCtx, input, stub, how, call, urlNoise)
+					// A call one of the open test's own recordings is,
+					// answered or not (ownCall), is read with the set's
+					// background hidden once the background is about to
+					// answer it: no pool or worker recording answers a
+					// call one more than the test recorded, which then
+					// misses as such (extraCall), its background copy left
+					// unspent, even when two of them are made at once. A
+					// call the test's own recordings answer never asks.
+					held := db
+					db = integrations.OwnRepeatRead(db, call, func() bool {
+						return h.ownCall(reqCtx, input, held, mockDb, headerNoise, bodyNoise, urlNoise)
+					})
+					stub, err = h.learnedMatchOf(reqCtx, input, db, mockDb, h.newLearnNoise(opts, bodyNoise, urlNoise).withSources(mockDb), opts)
+					ok = stub != nil
+				}
+				if !ok && err == nil {
+					// The learn step of record's full round is the sole
+					// request-noise learner, and learned correlations are
+					// always active.
+					ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableStatefulMocks) // calling match function to match mocks
 					// A call that missed before the background could answer
 					// it asks now whether it is one of the open test's own
 					// (integrations.OwnRepeat): one is matched again as it
 					// reads the store, with the background hidden, so its
 					// miss is diagnosed as one call more than the test
 					// recorded, never against the background.
-					if proven && !ok && err == nil && integrations.OwnRepeat(db) {
-						ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
+					if !ok && err == nil && integrations.OwnRepeat(db) {
+						ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableStatefulMocks)
 					}
 				}
 			}
@@ -690,7 +656,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// again.
 			if !ok {
 				if extra < 0 {
-					extra, extraAt, extraMatched = h.extraCallOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
+					extra, extraAt, extraMatched = h.extraCallOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise)
 				}
 				if again, yes := integrations.AnswerRepeatRead(db, extraMatched); yes {
 					// One line per read a replay answers once more, as it
@@ -699,6 +665,19 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					h.Logger.Info("answered a repeated read once more than its test recorded it: the test's mapping names it a read recorded at least twice, every time with one answer",
 						zap.String("test", again.Test), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)), zap.String("read", again.Mock.TestModeInfo.ReadMark().Name), zap.Int("recorded", again.Recorded), zap.String("mock", again.Mock.Name))
 					stub, ok, diag, lmiss, repeat = again.Mock, true, nil, nil, true
+				}
+				// Consistent exact own-repeat re-serve rule: a call that
+				// EXACTLY matches a mock already consumed by the SAME open
+				// test is re-served (never fuzzy, never another test's mock,
+				// never a near-match, never after the test closed or restaged).
+				if !ok && extra > 0 && len(extraMatched) > 0 {
+					if candidates := h.filterExactOwnRepeatCandidates(reqCtx, input, db, extraMatched, headerNoise, bodyNoise, urlNoise); len(candidates) > 0 {
+						if own, yes := integrations.AnswerOwnRepeat(db, candidates); yes {
+							if rendered := h.renderOwnRepeat(reqCtx, input, db, own, headerNoise, bodyNoise, urlNoise); rendered != nil {
+								stub, ok, diag, lmiss, repeat = rendered, true, nil, nil, true
+							}
+						}
+					}
 				}
 				// Deduplicated session read-through exact fallback: runs
 				// strictly AFTER primary matching, OwnRepeat, extra-call
@@ -716,16 +695,12 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// when the recording stopped (Fault.OpenAtStop). Excluded from every primary pass so an
 				// open-at-stop copy can never shadow an answered recording of
 				// the same request; matched here under the same noise,
-				// provenswitch, and window rules. On a hit, matchOf has
+				// exact-match, and window rules. On a hit, matchOf has
 				// already marked/consumed the mock and it flows into the
 				// normal matched path (answerFault -> serveFault -> hold).
 				if !ok && (lmiss == nil || !lmiss.moved) && h.hasOpenAtStopHTTPMocks(db) {
-					detect, correlate := opts.NoiseDetection(), !opts.DisableMockCorrelation
-					if provenswitch.On() {
-						detect, correlate = false, true
-					}
 					openCtx := context.WithValue(reqCtx, openAtStopOnlyKey{}, true)
-					oOK, oStub, _, oErr := h.matchOf(openCtx, input, db, nil, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
+					oOK, oStub, _, oErr := h.matchOf(openCtx, input, db, nil, headerNoise, bodyNoise, urlNoise, !opts.DisableStatefulMocks)
 					if errors.Is(oErr, errClientGone) {
 						h.Logger.Debug("the client left while its call was being matched", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 						errCh <- io.EOF
@@ -741,16 +716,15 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					}
 				}
 				// Opt-in Pass-1 guarded absent-header-key fallback (OFF by
-				// default): runs strictly AFTER every strict pass (primary
-				// exact, dynamic-ID, giant coarse, env-rewrite, S12
-				// background), AnswerRepeatRead, session tryReadThrough, and
-				// open-at-stop (keeping today's order: held open first) have
-				// all missed with zero strict schema survivors, and never
-				// under KEPLOY_PROVEN=1 or expectContinueRefusedOnly.
+				// default): runs strictly AFTER every strict pass,
+				// AnswerRepeatRead, exact own-repeat re-serve, session
+				// tryReadThrough, and open-at-stop have all missed with zero
+				// strict candidates, and never on expectContinueRefusedOnly.
 				if !ok && (lmiss == nil || !lmiss.moved) && canRunAbsentHeaderFallback(diag, db) {
+					var toleratedKeys []string
 					fbCtx := context.WithValue(reqCtx, absentHeaderFallbackOnlyKey{}, true)
-					fbHow := servedAs{}
-					fbOK, fbStub, _, fbErr := h.matchServing(fbCtx, &fbHow, input, db, mockDb, headerNoise, bodyNoise, urlNoise, false, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, !opts.DisableMockCorrelation)
+					fbCtx = context.WithValue(fbCtx, absentHeaderToleratedOutKey{}, &toleratedKeys)
+					fbOK, fbStub, _, fbErr := h.matchOf(fbCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableStatefulMocks)
 					if errors.Is(fbErr, errClientGone) {
 						h.Logger.Debug("the client left while matching absent-header fallback http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 						errCh <- io.EOF
@@ -763,8 +737,8 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					}
 					if fbOK && fbStub != nil {
 						stub, ok, diag, lmiss = fbStub, true, nil, nil
-						if len(fbHow.toleratedAbsentKeys) > 0 {
-							reportHeaderAbsentTolerated(reqCtx, input, stub, fbHow.toleratedAbsentKeys, call)
+						if len(toleratedKeys) > 0 {
+							reportHeaderAbsentTolerated(reqCtx, input, stub, toleratedKeys, call)
 						}
 					}
 				}
@@ -785,7 +759,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// begin or end replaced it, so the miss names no recording of
 				// another test's view, or the pool's, as its closest.
 				db = integrations.DiagnoseInCallView(db)
-				if lmiss == nil && provenswitch.On() && bytes.IndexByte(input.body, '[') >= 0 {
+				if lmiss == nil && bytes.IndexByte(input.body, '[') >= 0 {
 					// A call that came with an array in another order is
 					// unstable_order in every round, not only the full one.
 					// input.body is already decompressed per Content-Encoding
@@ -814,7 +788,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// view move sees it moved from then on.
 				n, nAt := extra, extraAt
 				if n < 0 {
-					n, nAt = h.extraCall(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
+					n, nAt = h.extraCall(reqCtx, input, db, headerNoise, bodyNoise, urlNoise)
 				}
 				if n == 0 && lmiss == nil {
 					// (A learn-step miss names the candidate it refused.)
@@ -824,13 +798,13 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				if noise.HasAbsentHeaderBucket() {
 					missCtx = withAbsentHeaderBucket(ctx, noise.absentBucket())
 				}
-				report, hint := h.buildHTTPMismatchReportHinted(missCtx, request, input.body, db, nil, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, diag)
+				report, hint := h.buildHTTPMismatchReportHinted(missCtx, request, input.body, db, nil, headerNoise, bodyNoise, urlNoise, diag)
 				if hint != "" {
 					report.NextSteps = strings.TrimSpace(report.NextSteps + " " + hint)
 				}
 				if n > 0 && report != nil {
 					report.MissKind, report.Recorded = models.MissExtraCall, n
-					report.SkippedReads = h.skippedReadsOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
+					report.SkippedReads = h.skippedReadsOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise)
 				}
 				// The miss was decided where the request first read the
 				// round: whether that read found a staging is told from it.
@@ -852,7 +826,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// cannot place the test's own (nAt zero).
 				var elsewhere *models.Mock
 				staged := false
-				if report != nil && provenswitch.On() && (n == 0 || !nAt.IsZero()) {
+				if report != nil && (n == 0 || !nAt.IsZero()) {
 					elsewhere, staged = notOwnedRecordingBefore(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), call, nAt)
 				} else if report != nil {
 					// A call no lookup is asked for (its view moved, or
@@ -890,7 +864,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// skipped that test, whose write the call's change then
 				// likely follows. The miss stays the test's own.
 				var earlierRec *models.Mock
-				if elsewhere == nil && !staged && n == 0 && report != nil && provenswitch.On() {
+				if elsewhere == nil && !staged && n == 0 && report != nil {
 					earlierRec = earlierRecording(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), call)
 				}
 				// The call's view went after the call was decided: a
@@ -1019,31 +993,23 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// report keeps its summary for the user's own view.
 				baseErr := fmt.Errorf("%w for %s", ErrMockNotMatched, models.WithPathTag(shapeSummary(request), missTag))
 				missErr := models.NewMockMismatchError(baseErr, report)
-				// The miss is queued for the test that made it before the app
-				// sees the 502. The replay reads a test's misses once the app
-				// has answered it (proxy.GetMockErrors), and the app answers
-				// only after it has read the 502, so a test that ends as soon
-				// as it reads the 502 still has its miss, and the next test is
-				// never charged with it. That holds with the proven switch off
-				// as well. Queued after the 502, as it was there, the miss
-				// raced the app's answer: an app that answered first had its
-				// miss charged to the test after it (enterprise pipeline
-				// 11651: get-quote-1's GET /fx filed under get-rates-1, and
-				// get-quote-1's difference learned as noise).
+				// The miss is queued for the test that made it before the app sees the
+				// 502. The replay reads a test's misses once the app has answered it
+				// (proxy.GetMockErrors), and the app answers only after it has read the
+				// 502, so a test that ends as soon as it reads the 502 still has its miss,
+				// and the next test is never charged with it. Queued after the 502, as it
+				// was there, the miss raced the app's answer: an app that answered first
+				// had its miss charged to the test after it (enterprise pipeline 11651:
+				// get-quote-1's GET /fx filed under get-rates-1, and get-quote-1's
+				// difference learned as noise).
 				reported := models.ReportMockMismatch(ctx, missErr)
 				if _, err := clientConn.Write([]byte(noMock)); err != nil {
 					h.Logger.Debug("failed to write 502 response to client", zap.Error(err), zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 				}
-				switch {
-				case reported && provenswitch.On():
+				if reported {
 					// Reported, it is not returned again.
 					errCh <- nil
-				case reported:
-					// Returned as well, as reported: the connection ends and
-					// the miss is logged as they always were with the switch
-					// off, and it is not reported a second time.
-					errCh <- models.MismatchReported{Err: missErr}
-				default:
+				} else {
 					errCh <- missErr
 				}
 				return
@@ -1060,7 +1026,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// writing the response to the client so the test's read never races
 			// the answer.
 			if envrewrite.Active(reqCtx) {
-				if hdrExcusals, fieldExcusals := h.collectWinningExcusals(reqCtx, input, stub, headerNoise, bodyNoise, urlNoise, mockDb, provenswitch.On() || how.strictBg); len(hdrExcusals) > 0 || len(fieldExcusals) > 0 {
+				if hdrExcusals, fieldExcusals := h.collectWinningExcusals(reqCtx, input, stub, headerNoise, bodyNoise, urlNoise, mockDb, true); len(hdrExcusals) > 0 || len(fieldExcusals) > 0 {
 					reportFieldExcusals(reqCtx, input, stub, hdrExcusals, fieldExcusals, call)
 				}
 			}
@@ -1098,7 +1064,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// another of its test's recordings is the matcher's dry
 			// judgement, as an extra call's is (answeredMatch).
 			same := func(twins []*models.Mock) bool {
-				return h.answeredMatch(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)(twins)
+				return h.answeredMatch(reqCtx, input, db, headerNoise, bodyNoise, urlNoise)(twins)
 			}
 			if held, err := h.heldAnswerOf(stub, request, mockDb, repeat, same); err != nil {
 				wireTee.finish(false)
@@ -1234,9 +1200,7 @@ func (h *HTTP) tryServeExpectContinueRefused(
 		tls:     isHTTPExchangeTLS(dstCfg, clientConn, opts.TLS, request.URL),
 	}
 	reqCtx := ctx
-	if provenswitch.On() {
-		reqCtx = withLiveDestination(ctx, liveDestination(ctx, input))
-	}
+	reqCtx = withLiveDestination(ctx, liveDestination(ctx, input))
 
 	noise := requestNoiseFor(h.Logger, opts)
 	headerNoise, bodyNoise, urlNoise := noise.Header, noise.Body, noise.URL
@@ -1246,17 +1210,11 @@ func (h *HTTP) tryServeExpectContinueRefused(
 	}
 
 	db := mockDb
-	if provenswitch.On() {
-		call = integrations.MarkCallRound(mockDb)
-		db, _ = integrations.HoldToRound(mockDb, call)
-	}
+	call = integrations.MarkCallRound(mockDb)
+	db, _ = integrations.HoldToRound(mockDb, call)
 
-	detect, correlate := opts.NoiseDetection(), !opts.DisableMockCorrelation
-	if provenswitch.On() {
-		detect, correlate = false, true
-	}
 	refusedCtx := context.WithValue(reqCtx, expectContinueRefusedOnlyKey{}, true)
-	ok, stub, _, merr := h.matchOf(refusedCtx, input, db, nil, headerNoise, bodyNoise, urlNoise, false, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
+	ok, stub, _, merr := h.matchOf(refusedCtx, input, db, nil, headerNoise, bodyNoise, urlNoise, !opts.DisableStatefulMocks)
 	if errors.Is(merr, errClientGone) {
 		h.Logger.Debug("the client left while matching refused 100-continue mock", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 		return "", call, false, false, io.EOF
@@ -1271,7 +1229,7 @@ func (h *HTTP) tryServeExpectContinueRefused(
 
 	integrations.CallServed(ctx)
 	if envrewrite.Active(reqCtx) {
-		if hdrExcusals, fieldExcusals := h.collectWinningExcusals(reqCtx, input, stub, headerNoise, bodyNoise, urlNoise, mockDb, provenswitch.On()); len(hdrExcusals) > 0 || len(fieldExcusals) > 0 {
+		if hdrExcusals, fieldExcusals := h.collectWinningExcusals(reqCtx, input, stub, headerNoise, bodyNoise, urlNoise, mockDb, true); len(hdrExcusals) > 0 || len(fieldExcusals) > 0 {
 			reportFieldExcusals(reqCtx, input, stub, hdrExcusals, fieldExcusals, call)
 		}
 	}
@@ -1674,7 +1632,7 @@ func NewRequestNoise(logger *zap.Logger, opts models.OutgoingOptions) RequestNoi
 
 // requestNoiseMemo is the request noise requestNoiseFor built last, beside
 // what it was built from: a copy of the options' noise configuration, their
-// auto-header-noise setting and the proven switch's state (flakyHeaderNoise).
+// auto-header-noise setting and Exact serving's state (flakyHeaderNoise).
 type requestNoiseMemo struct {
 	cfg         map[string]map[string][]string
 	disableAuto bool
@@ -1690,16 +1648,15 @@ var requestNoiseBuilds atomic.Int64
 
 // requestNoiseFor is NewRequestNoise(logger, opts), built once per options
 // value: a call whose options carry the noise configuration, the
-// auto-header-noise setting and the proven switch's state the last build was
+// auto-header-noise setting and Exact serving's state the last build was
 // made from gets that build. The configuration is compared by content, not by
 // the map's identity, so options changed in place get a build of their own.
 // The noise is shared by every call it is handed to, so no reader writes it
 // (the matchers only read it). Building it on every request was about 15% of
 // a served call's CPU.
 func requestNoiseFor(logger *zap.Logger, opts models.OutgoingOptions) RequestNoise {
-	proven := provenswitch.On()
 	policyGen := models.AbsentHeaderNamePolicyGeneration()
-	if m := lastRequestNoise.Load(); m != nil && m.proven == proven && m.policyGen == policyGen &&
+	if m := lastRequestNoise.Load(); m != nil && m.policyGen == policyGen &&
 		m.disableAuto == opts.DisableAutoHeaderNoise && sameNoiseConfig(m.cfg, opts.NoiseConfig) {
 		return m.noise
 	}
@@ -1711,7 +1668,7 @@ func requestNoiseFor(logger *zap.Logger, opts models.OutgoingOptions) RequestNoi
 		DisableAutoHeaderNoise: opts.DisableAutoHeaderNoise,
 	})
 	lastRequestNoise.Store(&requestNoiseMemo{cfg: cloneNoiseConfig(opts.NoiseConfig),
-		disableAuto: opts.DisableAutoHeaderNoise, proven: proven, policyGen: policyGen, noise: noise})
+		disableAuto: opts.DisableAutoHeaderNoise, proven: true, policyGen: policyGen, noise: noise})
 	return noise
 }
 

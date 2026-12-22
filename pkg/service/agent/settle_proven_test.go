@@ -14,7 +14,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -546,15 +545,10 @@ func TestChargeDropsChargesWhatCanLoseAConnection(t *testing.T) {
 // With the proven switch off the watchdog counts as it always did: every
 // accept and application connection is the wait's progress.
 func TestTheSettleWatchdogIsNotFedByConnectionsOpenedAfterTheEndBegan(t *testing.T) {
-	for _, proven := range []bool{true, false} {
-		t.Run(map[bool]string{true: "switch on", false: "switch off"}[proven], func(t *testing.T) {
-			testSettleWatchdogNotFed(t, proven)
-		})
-	}
+	testSettleWatchdogNotFed(t, true)
 }
 
 func testSettleWatchdogNotFed(t *testing.T, proven bool) {
-	t.Setenv(provenswitch.Env, map[bool]string{true: "1", false: ""}[proven])
 	for _, tc := range []struct {
 		name string
 		// connStuck: the end's second application connection never
@@ -639,7 +633,6 @@ func testSettleWatchdogNotFed(t *testing.T, proven bool) {
 // sent once the settle is blocked waiting for the next accept (stallWake),
 // so it is weighed against the accepts the wait waits for.
 func TestTheSettleWatchdogWeighsTheAcceptsTheEndWaitsFor(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	w := stallWake(t)
 	wake, woken := w.wake, w.woken
 	a, h, p := settleAgent()
@@ -768,7 +761,6 @@ func (f proxyScope) Behind() ([]string, func()) {
 // with only (InFlightScope): one the application keeps busy after (a timer's
 // calls) never holds it, and one of its own still holds it.
 func TestTheSettleWaitsOnlyForTheConnectionsItBeganWith(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	_ = manualWake(t)
 	a, h, p := settleAgent()
 	sp := &scopedProxy{settleProxy: p}
@@ -792,40 +784,10 @@ func TestTheSettleWaitsOnlyForTheConnectionsItBeganWith(t *testing.T) {
 	require.NoError(t, <-done)
 }
 
-// With the proven switch off a settle (a read's, for an agent that settles
-// its reads) waits for every connection the proxy keeps, as it always did:
-// it never keeps to a scope.
-func TestWithTheSwitchOffASettleWaitsForEveryConnection(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	_ = manualWake(t)
-	a, h, p := settleAgent()
-	sp := &scopedProxy{settleProxy: p}
-	a.Proxy = sp
-	h.established = 1
-	p.set(1, 1)
-	done := make(chan error, 1)
-	go func() {
-		_, err := a.settle(context.Background(), true)
-		done <- err
-	}()
-	p.set(1, 1)
-	select {
-	case err := <-done:
-		t.Fatalf("settled while a connection the proxy keeps held work: %v", err)
-	default:
-	}
-	p.set(1, 0)
-	require.NoError(t, <-done)
-	sp.fmu.Lock()
-	defer sp.fmu.Unlock()
-	require.Zero(t, sp.scopes, "with the switch off a settle keeps to no scope")
-}
-
 // A test's end whose watchdog finds one of its connections stuck gives up on
 // it: the test carries the loss, its reason naming the connection and what
 // it held, and the next test's begin does not wait for it again.
 func TestAnEndThatGivesUpOnAConnectionCarriesItAndTheNextBeginGoesOn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	w := stallWake(t)
 	a, h, p := settleAgent()
 	sp := &scopedProxy{settleProxy: p, stuck: map[uint64]uint64{7: 1}}
@@ -851,7 +813,6 @@ func TestAnEndThatGivesUpOnAConnectionCarriesItAndTheNextBeginGoesOn(t *testing.
 // caller tells only the test's failing, and a run's kept agent log is where
 // the lines of the calls on that connection are.
 func TestAnEndThatGivesUpSaysWhichConnectionsAtWarn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	w := stallWake(t)
 	a, h, p := settleAgent()
 	core, logs := observer.New(zap.WarnLevel)
@@ -882,7 +843,6 @@ func (missesProxy) GetMockErrors(context.Context) ([]models.UnmatchedCall, error
 // and says at WARN which connections it gave up on and what each held: its
 // caller reports the misses unknown and points to the agent's log for why.
 func TestAMissesReadThatGivesUpSaysWhichConnectionsAtWarn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	w := stallWake(t)
 	a, h, p := settleAgent()
 	core, logs := observer.New(zap.WarnLevel)
@@ -906,7 +866,6 @@ func TestAMissesReadThatGivesUpSaysWhichConnectionsAtWarn(t *testing.T) {
 // told answered: a begin does not wait for them and leaves them to the next
 // end, which is not verified with them and charges them, once.
 func TestCallsQueuedBehindLostWorkAreTheNextEndsLoss(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	_ = manualWake(t)
 	a, h, p := settleAgent()
 	sp := &scopedProxy{settleProxy: p, behind: []string{"connection 7 received 20 byte(s) after keploy gave up on it"}}
@@ -932,7 +891,6 @@ func TestCallsQueuedBehindLostWorkAreTheNextEndsLoss(t *testing.T) {
 // read closes the test's drops' window: the next window opens at it, so
 // abandoned connects (the listener's count alone) after it charge nothing.
 func TestAnEndWithCallsBehindLostWorkStillClosesItsDropsWindow(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	_ = manualWake(t)
 	a, h, p := settleAgent()
 	sp := &scopedProxy{settleProxy: p, behind: []string{"connection 7 received 20 byte(s) after keploy gave up on it"}}
@@ -1055,7 +1013,6 @@ func cancelledEnd(w *settleWaker, a *Agent) error {
 // the begin goes on (the test whose end failed carried it); the end after
 // does not wait for it again.
 func TestABeginThatGivesUpOnThePreviousTestsWorkGoesOn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	w := stallWake(t)
 	a, h, p := settleAgent()
 	sp := &scopedProxy{settleProxy: p, stuck: map[uint64]uint64{7: 1}, ownCuts: true}
@@ -1084,7 +1041,6 @@ func TestABeginThatGivesUpOnThePreviousTestsWorkGoesOn(t *testing.T) {
 // end reads fresh counts, so it waits for that connection again (a stated
 // limit) until it is paired.
 func TestAGiveUpBeforeTheCountsSettleIsNotPerConnection(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	w := stallWake(t)
 	a, h, p := settleAgent()
 	sp := &scopedProxy{settleProxy: p}
@@ -1116,7 +1072,6 @@ func TestAGiveUpBeforeTheCountsSettleIsNotPerConnection(t *testing.T) {
 // one that moved at every wake-up is kept (the end's reason does not name
 // it, and later waits still wait for it).
 func TestAGiveUpKeepsTheConnectionsThatMoved(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	w := stallWake(t)
 	a, h, p := settleAgent()
 	sp := &scopedProxy{settleProxy: p, stuck: map[uint64]uint64{7: 1, 8: 1}}
@@ -1145,7 +1100,6 @@ func TestAGiveUpKeepsTheConnectionsThatMoved(t *testing.T) {
 // holds a begin, nor does one before the first test; the ending test's own
 // last call still holds its end.
 func TestABeginDoesNotWaitForCallsMadeAfterThePreviousEndsCut(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	w := stallWake(t)
 	a, h, p := settleAgent()
 	sp := &scopedProxy{settleProxy: p, ownCuts: true}
@@ -1197,7 +1151,6 @@ func TestABeginDoesNotWaitForCallsMadeAfterThePreviousEndsCut(t *testing.T) {
 // was cancelled) leaves them to the next begin, which waits until they
 // settle.
 func TestABeginWaitsForWhatThePreviousEndLeftHeld(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	w := stallWake(t)
 	a, h, p := settleAgent()
 	sp := &scopedProxy{settleProxy: p, ownCuts: true}
@@ -1229,7 +1182,6 @@ func TestABeginWaitsForWhatThePreviousEndLeftHeld(t *testing.T) {
 // application connection was still on its way to the proxy) cuts as it
 // fails: the next begin waits for the work its connections then held.
 func TestABeginWaitsForWhatAnEndThatFailedBeforeItsCutLeft(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	w := stallWake(t)
 	a, h, p := settleAgent()
 	sp := &scopedProxy{settleProxy: p, ownCuts: true}
@@ -1256,34 +1208,4 @@ func TestABeginWaitsForWhatAnEndThatFailedBeforeItsCutLeft(t *testing.T) {
 	sp.fmu.Lock()
 	defer sp.fmu.Unlock()
 	require.Equal(t, 1, sp.scopes, "the end cut as it failed, and the begin cut none")
-}
-
-// With the proven switch off a begin settles as it always did: it waits for
-// every connection the proxy keeps, and keeps to no scope.
-func TestWithTheSwitchOffABeginWaitsForEveryConnection(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	w := stallWake(t)
-	a, h, p := settleAgent()
-	sp := &scopedProxy{settleProxy: p}
-	a.Proxy = sp
-	h.established = 1
-	p.set(1, 0)
-	require.NoError(t, a.settledSince(context.Background(), true, 0, "TestEnd"))
-	p.set(1, 1)
-	begun := make(chan error, 1)
-	go func() {
-		_, err := a.settleBegin(context.Background(), true, 0)
-		begun <- err
-	}()
-	<-w.blocked
-	select {
-	case err := <-begun:
-		t.Fatalf("the begin went on while a connection the proxy keeps held work: %v", err)
-	default:
-	}
-	p.set(1, 0)
-	require.NoError(t, <-begun)
-	sp.fmu.Lock()
-	defer sp.fmu.Unlock()
-	require.Zero(t, sp.scopes, "with the switch off a settle keeps to no scope")
 }

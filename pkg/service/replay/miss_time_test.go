@@ -217,47 +217,38 @@ func TestTheMismatchReportCopiesTheBoundPlacesOfTheMiss(t *testing.T) {
 // block with (occurred x5), never leaking live document values and never
 // altering MissShape.
 func TestPrintFailuresTableRows_ZeroRecordingMatchBodyFoldsIntoSingleBlock(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		mode := "proven=off"
-		if proven == "1" {
-			mode = "proven=on"
+	s := NewTestFailureStore()
+	rows := make([]TestFailure, 0, 5)
+	for i := 0; i < 5; i++ {
+		rep := &models.MockMismatchReport{
+			Protocol:      "MongoDB",
+			ActualSummary: "insert on audit_logs",
+			MatchPhase:    models.MatchPhaseNoMocks,
+			NextSteps:     "No recorded MongoDB mock matched this insert.",
 		}
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
-			s := NewTestFailureStore()
-			rows := make([]TestFailure, 0, 5)
-			for i := 0; i < 5; i++ {
-				rep := &models.MockMismatchReport{
-					Protocol:      "MongoDB",
-					ActualSummary: "insert on audit_logs",
-					MatchPhase:    models.MatchPhaseNoMocks,
-					NextSteps:     "No recorded MongoDB mock matched this insert.",
-				}
-				rep.SetMatchBody(fmt.Sprintf(`{"cmd":{"insert":"audit_logs","$db":"api-server"},"docs":{"identifier":"documents","msgs":{"0":{"_id":"audit-%d","secret":"pod-S3CR3T-%d"}}}}`, i, i))
-				rows = append(rows, TestFailure{
-					TestSetID:      "test-set-0",
-					TestID:         "test-1",
-					FailureReason:  models.ErrMockNotFound,
-					MismatchReport: rep,
-				})
-			}
-			var buf bytes.Buffer
-			s.PrintFailuresTableRows(&buf, rows)
-			out := buf.String()
-			if n := strings.Count(out, "Mock mismatch: [MongoDB] insert on audit_logs"); n != 1 {
-				t.Fatalf("expected 5 no-closest misses with distinct MatchBody to fold into 1 block, got %d:\n%s", n, out)
-			}
-			if !strings.Contains(out, "(occurred x5)") {
-				t.Fatalf("expected (occurred x5) in folded mismatch block:\n%s", out)
-			}
-			if strings.Contains(out, "pod-S3CR3T-") || strings.Contains(out, "audit-0") {
-				t.Fatalf("live MatchBody value leaked into CLI mismatch output:\n%s", out)
-			}
-			// MissShape stays unchanged when ReceivedReq is empty.
-			uc := models.UnmatchedCall{Protocol: "MongoDB", ActualSummary: "insert on audit_logs", MatchPhase: models.MatchPhaseNoMocks}
-			if got := models.MissShape(uc); got != "insert on audit_logs" {
-				t.Fatalf("MissShape = %q, want %q", got, "insert on audit_logs")
-			}
+		rep.SetMatchBody(fmt.Sprintf(`{"cmd":{"insert":"audit_logs","$db":"api-server"},"docs":{"identifier":"documents","msgs":{"0":{"_id":"audit-%d","secret":"pod-S3CR3T-%d"}}}}`, i, i))
+		rows = append(rows, TestFailure{
+			TestSetID:      "test-set-0",
+			TestID:         "test-1",
+			FailureReason:  models.ErrMockNotFound,
+			MismatchReport: rep,
 		})
+	}
+	var buf bytes.Buffer
+	s.PrintFailuresTableRows(&buf, rows)
+	out := buf.String()
+	if n := strings.Count(out, "Mock mismatch: [MongoDB] insert on audit_logs"); n != 1 {
+		t.Fatalf("expected 5 no-closest misses with distinct MatchBody to fold into 1 block, got %d:\n%s", n, out)
+	}
+	if !strings.Contains(out, "(occurred x5)") {
+		t.Fatalf("expected (occurred x5) in folded mismatch block:\n%s", out)
+	}
+	if strings.Contains(out, "pod-S3CR3T-") || strings.Contains(out, "audit-0") {
+		t.Fatalf("live MatchBody value leaked into CLI mismatch output:\n%s", out)
+	}
+	// MissShape stays unchanged when ReceivedReq is empty.
+	uc := models.UnmatchedCall{Protocol: "MongoDB", ActualSummary: "insert on audit_logs", MatchPhase: models.MatchPhaseNoMocks}
+	if got := models.MissShape(uc); got != "insert on audit_logs" {
+		t.Fatalf("MissShape = %q, want %q", got, "insert on audit_logs")
 	}
 }

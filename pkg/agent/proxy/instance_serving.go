@@ -260,7 +260,7 @@ func (p *Proxy) ServeInstance(inst uint32) (agent.ExactServer, error) {
 	}
 	w := &missWindow{}
 	if set := p.setStarts.Load(); set > 0 {
-		// Served in a running test set, under the proven switch: the
+		// Served in a running test set, : the
 		// worker's calls are that set's from its manager's staging here,
 		// before any read of its window (missWindow.keptAsEarlierSet).
 		w.noteSetStart(setStart{epoch: wm.StagingEpoch(), set: set})
@@ -411,6 +411,15 @@ func (s instanceExact) ServeExactBackground(rules string, pool, worker []string)
 	return nil
 }
 
+func (s instanceExact) SetExactSharedPool(on bool) error {
+	m, err := s.mgr()
+	if err != nil {
+		return err
+	}
+	m.SetExactSharedPool(on)
+	return nil
+}
+
 func (s instanceExact) RestartExactKey(key string, names []string) error {
 	m, err := s.mgr()
 	if err != nil {
@@ -455,6 +464,7 @@ var (
 	_ agent.ExactAheadServer      = instanceExact{}
 	_ agent.ExactWorkerServer     = instanceExact{}
 	_ agent.ExactBackgroundServer = instanceExact{}
+	_ agent.ExactSharedPoolServer = instanceExact{}
 	_ agent.ExactKeyRestarter     = instanceExact{}
 
 	_ agent.ExactTestInstallReader = instanceExact{}

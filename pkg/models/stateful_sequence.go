@@ -25,7 +25,7 @@ const perTestSequencePrefix = "perTest\x00"
 // replay further narrows a per-test sequence to the open test's own
 // recordings, or to those no open test owns.
 //
-// It is not the identity of every walk. Under the proven switch the strict
+// It is not the identity of every walk. the strict
 // and variable passes (strictCursorPick, pickHit) walk every cursor recording
 // that fits the call, which can differ at a noise-excused body field or at a
 // variable's place, and so have different keys: those walks have no fixed

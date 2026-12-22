@@ -20,10 +20,10 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	mysqlutils "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
+
 	// vitesslog must load before any vitess code logs: see that package.
 	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/vitesslog"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/schemanoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/lru"
 	"go.keploy.io/server/v3/pkg/models"
@@ -208,7 +208,7 @@ func querySigOf(sig string) string {
 // recording's own noise (the noise.req list of its document in mocks.yaml,
 // MockSpec.ReqBodyNoise): one recording, which a re-record discards. Nothing
 // learns MySQL noise there: the drifted recording is never served, so
-// detect-on-serve never sees it, and the proven switch's learn round does
+// detect-on-serve never sees it, and Exact serving's learn round does
 // not cover MySQL.
 const exactDriftNextSteps = "Each recording of this statement was made with other parameters (the listed fields), which are not noise: keploy does not answer a call with another call's rows. If the application sends a value that changes on every run, mark the listed field as noise, written as listed, in keploy.yml, under test.globalNoise.global.requestBody: {\"body.parameters.0.value\": []}. Or, for one recording, add it to the noise.req list of the recording's document in mocks.yaml. Otherwise the call changed since it was recorded: re-record the test."
 
@@ -467,6 +467,9 @@ type matchOptions struct {
 	// served, when set, is written with the recording the command was
 	// answered with, for the connection rule (bindAfter).
 	served *servedRecording
+	// learn enables round-F MySQL learn pairing via learn.Tracker when exact
+	// matching misses (only during active learn rounds, never normal replay).
+	learn bool
 }
 
 // matchCommand matches one live command-phase request against the mock pool.
@@ -483,7 +486,11 @@ type matchOptions struct {
 // with, nor compared with, and misses saying so (restagedCommandNote). A
 // store that marks the command's round but cannot hold it reads nothing for
 // it, and the miss says why (integrations.UnheldWhy).
-func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext, noiseEngine *schemanoise.Engine, userBodyNoise map[string][]string) (*mysql.Response, bool, *mockMiss, error) {
+func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext, noiseEngine *mocknoise.Engine, userBodyNoise map[string][]string) (*mysql.Response, bool, *mockMiss, error) {
+	return matchCommandLearn(ctx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise, false)
+}
+
+func matchCommandLearn(ctx context.Context, logger *zap.Logger, req mysql.Request, mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext, noiseEngine *mocknoise.Engine, userBodyNoise map[string][]string, learnAllowed bool) (*mysql.Response, bool, *mockMiss, error) {
 	call := integrations.MarkCallRound(mockDb)
 	db, restaged := integrations.HoldToRound(mockDb, call)
 	// A command one of the open test's own recordings is, answered or not,
@@ -501,7 +508,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		return len(ownRepeats(ctx, req, held, own, decodeCtx, noiseEngine, userBodyNoise, 1)) > 0
 	})
 	var served servedRecording
-	opts := matchOptions{restaged: restaged, served: &served}
+	opts := matchOptions{restaged: restaged, served: &served, learn: learnAllowed}
 	resp, ok, miss, err := matchCommandWith(ctx, logger, req, db, decodeCtx, noiseEngine, userBodyNoise, opts)
 	// A consume the store refused (integrations.ConsumeRefused: under exact
 	// serving, a test mock that already answered, perhaps on another
@@ -595,7 +602,8 @@ func (e *refusedConsume) Unwrap() error { return errConsumeRefused }
 const restagedCommandNote = "keploy replay staged a test set again while it decided this command, so keploy answered it with no recording: a command is never answered with, nor compared with, a recording of a staging made after it began."
 
 // matchCommandWith is matchCommand with test options.
-func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request, mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext, noiseEngine *schemanoise.Engine, userBodyNoise map[string][]string, opts matchOptions) (*mysql.Response, bool, *mockMiss, error) {
+func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request, mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext, noiseEngine *mocknoise.Engine, userBodyNoise map[string][]string, opts matchOptions) (*mysql.Response, bool, *mockMiss, error) {
+	arrived := time.Now()
 	// Precompute string constants once (avoid frequent map lookups)
 	var (
 		sCOM_QUIT       = mysql.CommandStatusToString(mysql.COM_QUIT)
@@ -766,40 +774,32 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		return (status&serverStatusInTrans != 0) == decodeCtx.InTx
 	}
 
-	// sameStatementOnly is the rule of a fallback under exact serving: a
-	// recording that is not a match on the command's statement and every
-	// parameter answers it only when it ran the command's own statement.
-	// For a COM_QUERY or COM_STMT_PREPARE that is the same text once inline
-	// literals are masked (maskSQLLiterals: a COM_QUERY's literals are its
-	// parameters), and a COM_QUERY's recording answers only when every
-	// literal that differs, by position, and every query attribute the
-	// statement reads, by name (readAttributes: the others it is sent with
-	// are not compared), is configured or learned noise, comments aside
-	// (strictGate.allowsLiterals): with another literal it is the rows of
-	// another call. That holds for a recording of the same text too when
-	// the statement reads its query attributes (liveReadsAttributes): the
-	// text does not hold them, and with another value of one it is another
-	// call's rows (another tenant's). A PREPARE's recording answers with
-	// another literal: its answer is the statement's metadata, and each
-	// EXECUTE of the statement is matched on the live text. For a
-	// COM_STMT_EXECUTE it is the same prepared statement
-	// (queryExact: sqlStatementIdentity, case-insensitive), which the FIFO
-	// candidate is, so no EXECUTE is answered by score; and the FIFO
-	// candidate answers only when every parameter that differs is
+	// Every fallback enforces the statement rule: a recording that is not a
+	// match on the command's statement and every parameter answers it only when
+	// it ran the command's own statement. For a COM_QUERY or COM_STMT_PREPARE
+	// that is the same text once inline literals are masked (maskSQLLiterals: a
+	// COM_QUERY's literals are its parameters), and a COM_QUERY's recording
+	// answers only when every literal that differs, by position, and every query
+	// attribute the statement reads, by name (readAttributes: the others it is
+	// sent with are not compared), is configured or learned noise, comments
+	// aside (strictGate.allowsLiterals): with another literal it is the rows of
+	// another call. That holds for a recording of the same text too when the
+	// statement reads its query attributes (liveReadsAttributes): the text does
+	// not hold them, and with another value of one it is another call's rows
+	// (another tenant's). A PREPARE's recording answers with another literal:
+	// its answer is the statement's metadata, and each EXECUTE of the statement
+	// is matched on the live text. For a COM_STMT_EXECUTE it is the same
+	// prepared statement (queryExact: sqlStatementIdentity, case-insensitive),
+	// which the FIFO candidate is, so no EXECUTE is answered by score; and the
+	// FIFO candidate answers only when every parameter that differs is
 	// configured or learned noise (strictGate.allowsDrift): with another
 	// parameter it is the rows of another call. A recording of another
 	// statement of the same shape (getQueryStructure is identifier-blind:
-	// another table, other columns), or, for an EXECUTE, of a statement
-	// unknown on either side, never answers there: it was served by score,
-	// and the app read rows its statement never returned. An EXECUTE
-	// recorded without its statement answers with every parameter equal
-	// (paramsOnlyMock) only when the command's statement is unknown too:
-	// against a known one it may be another statement's rows. Without
-	// exact serving those still answer, as before: keploy test's lenient
-	// tier. A recording of another statement of another shape never
-	// scores, in either mode (matchStmtExecutePacketQueryAware,
-	// matchQueryLive).
-	sameStatementOnly := exactServing
+	// another table, other columns), or, for an EXECUTE, of a statement unknown
+	// on either side, never answers: it would serve rows the statement never
+	// returned. An EXECUTE recorded without its statement answers with every
+	// parameter equal (paramsOnlyMock) only when the command's statement is
+	// unknown too: against a known one it may be another statement's rows.
 	// testsOwn reports whether an EXECUTE candidate is the open test's own,
 	// the one the EXECUTE ranking below prefers to every other recording.
 	// While a window is active that is a recording inside it. Under exact
@@ -1276,14 +1276,18 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	windowReader, hasWindowReader := mockDb.(integrations.SessionWindowReader)
 	switch {
 	case keyedPass:
-		// A store that hands the per-test tier over one mock at a time
-		// (integrations.PerTestRanger) is read that way, and the walk stops
-		// where the command settles: under exact serving, at the open test's
-		// next recording, so a test that owns thousands of mocks costs each
-		// of its commands what a test that owns a few does. Another store's
-		// per-test tier is read whole, once per command.
+		// Under explicit disableMapping sharedPool, narrow the per-test tier by
+		// key index (integrations.PerTestKeyRanger) so tens of thousands of
+		// shared-pool mocks are never scanned linearly per command. Under
+		// normal owned exact serving, keep PerTestRanger so owned mocks are
+		// walked directly without building a key index over m.filtered.
+		ptKeyReader, hasPTKey := mockDb.(integrations.PerTestKeyRanger)
+		if hasPTKey {
+			spc, ok := mockDb.(integrations.SharedPoolChecker)
+			hasPTKey = ok && spc.SharedPoolActive()
+		}
 		ranger, ranges := mockDb.(integrations.PerTestRanger)
-		if ranges {
+		if hasPTKey || ranges {
 			var err error
 			if connectionTier, err = fetchConnectionTier(); err != nil {
 				return nil, false, nil, err
@@ -1292,13 +1296,23 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			return nil, false, nil, err
 		}
 		key, index := scanKey, scanIndex
-		// The per-test and connection tiers are walked whole, unless the
-		// command settles first. Under exact serving the per-test tier leads
-		// with the open test's unanswered mocks, which the keyed walk of the
-		// session tier leaves out.
+		// The per-test and connection tiers are walked first, unless the
+		// command settles before the session tier. Under exact serving the
+		// per-test tier leads with the open test's unanswered mocks (or the
+		// keyed shared-pool slice), which the keyed walk of the session tier
+		// leaves out.
 		candidates = func(yield func(*models.Mock) bool) {
 			stopped := false
-			if ranges {
+			switch {
+			case hasPTKey:
+				if err := ptKeyReader.RangePerTestMocksWithKey(index, key, func(mk *models.Mock) bool {
+					stopped = !yield(mk)
+					return !stopped
+				}); err != nil {
+					walkErr = err
+					return
+				}
+			case ranges:
 				if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
 					stopped = !yield(mk)
 					return !stopped
@@ -1306,7 +1320,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					walkErr = err
 					return
 				}
-			} else {
+			default:
 				for _, mk := range perTestTier {
 					if stopped = !yield(mk); stopped {
 						break
@@ -1662,7 +1676,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	}
 	// fallbacks are a COM_STMT_EXECUTE's FIFO and score candidates, gated
 	// after the walk, in the selection's rank (execFallbacks).
-	fallbacks := execFallbacks{gate: gate, sameStatementOnly: sameStatementOnly, testsOwn: testsOwn, ownerRank: ownerRank, eager: opts.eagerGate}
+	fallbacks := execFallbacks{gate: gate, testsOwn: testsOwn, ownerRank: ownerRank, eager: opts.eagerGate}
 
 	var (
 		// Score-based candidate tracking. Every non-definitive matcher returns
@@ -1853,7 +1867,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			}
 		}
 		ok, c, id := matchQueryLive(logger, recorded, req.PacketBundle, lq, getQuery)
-		if sameStatementOnly && !ok && c > 0 && maskSQLLiterals(id) != lq.maskedLiterals() {
+		if !ok && c > 0 && maskSQLLiterals(id) != lq.maskedLiterals() {
 			c = 0
 		}
 		if firstPass && evaluated != nil {
@@ -2023,7 +2037,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						// depend on them), so it is not compared: a statement
 						// vitess cannot parse is compared whole, and a changed
 						// leading comment would refuse it.
-						if !gate.allows(mock) || (sameStatementOnly && liveReadsAttributes && !gate.allowsLiterals(mock)) {
+						if !gate.allows(mock) || (liveReadsAttributes && !gate.allowsLiterals(mock)) {
 							// A strict-rejected exact-text candidate is still the
 							// closest mock for the mismatch report (parity with
 							// the EXECUTE branch) — without this the miss diff
@@ -2100,7 +2114,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							// made with other inline literals answers only when
 							// every literal that differs is noise
 							// (sameStatementOnly, allowsLiterals).
-							if sameStatementOnly && !gate.allowsLiterals(mock) {
+							if !gate.allowsLiterals(mock) {
 								continue
 							}
 							// Structure-matched-but-text-drifted candidate: under
@@ -2206,7 +2220,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						}
 
 						ev.ok, ev.score, ev.queryExact = matchStmtExecuteLive(logger, mockReq.PacketBundle, req.PacketBundle, expectedQuery, liveExec, liveStatementParams, mock.Name, util.NewNoiseChecker(mock.Noise))
-						if sameStatementOnly && !ev.ok {
+						if !ev.ok {
 							ev.score = 0
 						}
 						ev.recorded = expectedQuery
@@ -2262,7 +2276,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						}
 						inWindow := testsOwn(mock)
 						switch {
-						case expectedQuery == "" && sameStatementOnly && liveStmtQuery != "":
+						case expectedQuery == "" && liveStmtQuery != "":
 							// Under exact serving a recording whose
 							// statement is lost does not answer a command
 							// whose statement is known: equal parameters
@@ -2344,6 +2358,12 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						// pick (execFallbacks).
 						if queryExact || c > 0 {
 							fallbacks.add(mock, c, queryExact)
+						} else if expectedQuery == "" && noiseEngine.StrictEnabled() && sameParameterShape(expMsg, actMsg, liveStatementParams) {
+							// Diagnostic-only strict gate check for lost-statement
+							// EXECUTEs: walkGate never admits !queryExact, so this
+							// never serves the mock, while diagnose() preserves its
+							// strictRejected count and fieldDiffs on a miss.
+							fallbacks.add(mock, 1, false)
 						}
 					}
 
@@ -2615,20 +2635,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		}
 		if chosenMock != nil {
 			if debugOn {
-				if scored := fallbacks.scorePick(); scored != chosenMock {
-					name := "<none>"
-					if scored != nil {
-						name = scored.Name
-					}
-					logger.Debug("COM_STMT_EXECUTE FIFO fallback selected next unconsumed mock in recorded order",
-						zap.String("mock_name", chosenMock.Name),
-						zap.Bool("in_window", inWindow),
-						zap.String("score_based_mock", name))
-				}
+				logger.Debug("COM_STMT_EXECUTE FIFO fallback selected next unconsumed mock in recorded order",
+					zap.String("mock_name", chosenMock.Name),
+					zap.Bool("in_window", inWindow))
 			}
 			matchedResp, matchedMock = chosenResp, chosenMock
-		} else if matchedMock = fallbacks.scorePick(); matchedMock != nil {
-			matchedResp = recordedResponse(matchedMock)
 		} else {
 			// A miss: its report reads the gate's diagnostics as the walk
 			// gave them.
@@ -2668,6 +2679,30 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			*opts.probed = matchedMock
 		}
 		return nil, false, nil, nil
+	}
+
+	var learnedDelta mysqlLearnedDelta
+	if matchedResp == nil && opts.probed == nil && opts.learn && !integrations.LearnEnded(mockDb) {
+		if pool == nil {
+			if err := loadPool(); err != nil {
+				return nil, false, nil, err
+			}
+		}
+		resolveCandQuery := func(cand *models.Mock) string {
+			if cand == nil || len(cand.Spec.MySQLRequests) != 1 {
+				return ""
+			}
+			b := &cand.Spec.MySQLRequests[0].PacketBundle
+			if expMsg, ok := b.Message.(*mysql.StmtExecutePacket); ok && expMsg != nil {
+				if q, err := statementQuery(b, cand.Spec.Metadata["connID"], expMsg.StatementID); err == nil && q != "" {
+					return q
+				}
+			}
+			return b.StoredQuery()
+		}
+		if lMock, lResp, delta := tryMySQLLearn(ctx, logger, mockDb, pool, req, decodeCtx, userBodyNoise, testsOwn, resolveCandQuery, arrived); lMock != nil && lResp != nil {
+			matchedMock, matchedResp, learnedDelta = lMock, lResp, delta
+		}
 	}
 
 	if matchedResp == nil {
@@ -3039,6 +3074,20 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		places := logged.places().or(placesOf(closest)).or(gate.closestPlaces)
 		var unknown *mockMiss
 		if len(lost) > 0 {
+			// When strict noise is off and the closest rejected candidate belongs
+			// to another test (not the open test), one of this test's own
+			// lost-statement EXECUTEs may be the command's own mock: report the
+			// lost-statement miss naming lost[0] and the refused other-test mock.
+			if !noiseEngine.StrictEnabled() && closest != nil && !testsOwn(closest) {
+				u := unknownStatementsMiss(lost, closest, mysqlCandidates)
+				u.places = places.or(u.places)
+				integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+					Kind:        models.MySQL,
+					Matched:     false,
+					ClosestMock: u.closestMock,
+				})
+				return nil, false, u, nil
+			}
 			// The test's own mock may be one whose statement is lost: say so,
 			// and, when nothing else explains the miss, what to do about it.
 			// The report names those recordings too: their places are its.
@@ -3092,7 +3141,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// (utility commands). The learn is carried out on fresh copies inside
 	// updateMock, never on the shared pooled mock.
 	var detectedNoise map[string][]string
-	if noiseEngine.DetectionEnabled() && gate.hasLiveBody() {
+	if len(learnedDelta.noise) > 0 {
+		detectedNoise = learnedDelta.noise
+	} else if noiseEngine.DetectionEnabled() && gate.hasLiveBody() {
 		if body, ok := gate.bodyFor(matchedMock); ok {
 			// The recording as strict compares it (strictGate.recordedBody),
 			// so what is learned is what a strict replay then excuses.
@@ -3118,7 +3169,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if len(mysqlWinKeys) > 0 {
 			_ = integrations.AdmitWindowMock(mockDb, matchedMock)
 		}
-		if okk := updateMock(ctx, logger, matchedMock, mockDb, detectedNoise); !okk {
+		if okk := updateMockWithLearned(ctx, logger, matchedMock, mockDb, detectedNoise, learnedDelta); !okk {
 			logger.Debug("failed to update the matched mock")
 			return nil, false, nil, &refusedConsume{mock: matchedMock}
 		}
@@ -4105,25 +4156,6 @@ func paramValueEqual(a, b interface{}, nc *util.NoiseChecker) bool {
 }
 
 // matching for utility commands
-func matchQuitPacket(_ context.Context, _ *zap.Logger, expected, actual mysql.PacketBundle) int {
-	matchCount := 0
-	// Match the type and return zero if the types are not equal
-	if expected.Header.Type != actual.Header.Type {
-		return 0
-	}
-	// Match the header
-	if matchHeader(*expected.Header.Header, *actual.Header.Header) {
-		matchCount += 2
-	}
-	expectedMessage, _ := expected.Message.(*mysql.QuitPacket)
-	actualMessage, _ := actual.Message.(*mysql.QuitPacket)
-	// Match the command for quit packet
-	if expectedMessage.Command == actualMessage.Command {
-		matchCount++
-	}
-	return matchCount
-}
-
 func matchInitDbPacket(_ context.Context, _ *zap.Logger, expected, actual mysql.PacketBundle) int {
 	matchCount := 0
 	// Match the type and return zero if the types are not equal
@@ -4254,13 +4286,18 @@ func matchResetConnectionPacket(_ context.Context, _ *zap.Logger, expected, actu
 // request (integrations.ServingIn), so a request aloft on another connection
 // that reads no recording leaves this one's serve in its order.
 func updateMock(ctx context.Context, logger *zap.Logger, matchedMock *models.Mock, mockDb integrations.MockMemDb, detectedNoise map[string][]string) bool {
+	return updateMockWithLearned(ctx, logger, matchedMock, mockDb, detectedNoise, mysqlLearnedDelta{})
+}
+
+func updateMockWithLearned(ctx context.Context, logger *zap.Logger, matchedMock *models.Mock, mockDb integrations.MockMemDb, detectedNoise map[string][]string, learned mysqlLearnedDelta) bool {
 	mockDb = integrations.ServingIn(ctx, mockDb)
 	updatedMock := *matchedMock
 	updatedMock.TestModeInfo.IsFiltered = false
 	updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 	if len(detectedNoise) > 0 {
-		updatedMock.Spec.ReqBodyNoise = schemanoise.MergeLearned(updatedMock.Spec.ReqBodyNoise, detectedNoise)
+		updatedMock.Spec.ReqBodyNoise = mocknoise.MergeLearned(updatedMock.Spec.ReqBodyNoise, detectedNoise)
 	}
+	applyMySQLLearnedDelta(&updatedMock.Spec, learned)
 
 	lifetime := updatedMock.TestModeInfo.Lifetime
 	rawConfig := false
@@ -4284,8 +4321,9 @@ func updateMock(ctx context.Context, logger *zap.Logger, matchedMock *models.Moc
 		}
 		used := *matchedMock
 		if len(detectedNoise) > 0 {
-			used.Spec.ReqBodyNoise = schemanoise.MergeLearned(used.Spec.ReqBodyNoise, detectedNoise)
+			used.Spec.ReqBodyNoise = mocknoise.MergeLearned(used.Spec.ReqBodyNoise, detectedNoise)
 		}
+		applyMySQLLearnedDelta(&used.Spec, learned)
 		return mockDb.MarkMockAsUsed(used)
 	}
 
@@ -4312,8 +4350,9 @@ func updateMock(ctx context.Context, logger *zap.Logger, matchedMock *models.Moc
 	// the noise gets reported on the consumed per-test mock (mirrors HTTP).
 	deleteMock := *matchedMock
 	if len(detectedNoise) > 0 {
-		deleteMock.Spec.ReqBodyNoise = schemanoise.MergeLearned(deleteMock.Spec.ReqBodyNoise, detectedNoise)
+		deleteMock.Spec.ReqBodyNoise = mocknoise.MergeLearned(deleteMock.Spec.ReqBodyNoise, detectedNoise)
 	}
+	applyMySQLLearnedDelta(&deleteMock.Spec, learned)
 	// Once taken out it is in no later read of the pool: a miss of the
 	// test redacts what it redacted all the same (answeredPlaces). It is
 	// noted before it is taken out, so a miss whose pool read no longer

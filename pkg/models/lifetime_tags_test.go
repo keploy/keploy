@@ -58,12 +58,8 @@ func TestDeriveLifetimeTakesTheStatedLifetime(t *testing.T) {
 	}
 
 	// Without the key, the same mocks derive as they always did: reusable
-	// under the lax fallback (KEPLOY_STRICT_MOCK_WINDOW not enabling, the
-	// default), per-test with it enabled.
-	legacy := LifetimeSession
-	if laxKindFallbackDisabled() {
-		legacy = LifetimePerTest
-	}
+	// under the lax fallback.
+	const legacy = LifetimeSession
 	for _, m := range []*Mock{
 		{Kind: HTTP, Spec: MockSpec{Metadata: map[string]string{"type": string(HTTPClient)}}},
 		{Kind: MySQL, Spec: MockSpec{Metadata: map[string]string{"type": "mocks", "connID": "c1"}}},
@@ -126,11 +122,9 @@ func TestStatefulSequenceKeyOfStatedRecordings(t *testing.T) {
 	if other, ok := StatefulSequenceKey(call(MetadataLifetimePerTest, "HTTP_CLIENT", "x")); !ok || other == perTest {
 		t.Fatalf("a recording with another body: key %q ok %v; want a sequence of its own", other, ok)
 	}
-	if !laxKindFallbackDisabled() {
-		reusable, ok := StatefulSequenceKey(call("", "HTTP_CLIENT", ""))
-		if !ok || IsPerTestSequenceKey(reusable) || reusable == perTest {
-			t.Fatalf("a recording made before: key %q ok %v; want a reusable sequence apart from the per-test one", reusable, ok)
-		}
+	reusable, ok := StatefulSequenceKey(call("", "HTTP_CLIENT", ""))
+	if !ok || IsPerTestSequenceKey(reusable) || reusable == perTest {
+		t.Fatalf("a recording made before: key %q ok %v; want a reusable sequence apart from the per-test one", reusable, ok)
 	}
 	if _, ok := StatefulSequenceKey(call(MetadataLifetimeSession, "config", "")); ok {
 		t.Fatal("a recordOne representative (stated session) is no cursor recording")
@@ -194,45 +188,35 @@ func TestALegacyPreparedStatementLifecycleIsItsConnections(t *testing.T) {
 		}
 		return &Mock{Kind: MySQL, Spec: MockSpec{Metadata: md, MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: command}}}}}}
 	}
-	for _, strict := range []bool{true, false} {
-		t.Run(map[bool]string{true: "strict", false: "lax"}[strict], func(t *testing.T) {
-			prev := laxKindFallbackDisabledCache
-			laxKindFallbackDisabledCache = strict
-			t.Cleanup(func() { laxKindFallbackDisabledCache = prev })
-			data := LifetimePerTest
-			if !strict {
-				data = LifetimeSession // the lax kind fallback, as before
-			}
-			two := mysqlMock("mocks", "COM_STMT_PREPARE", "c1", "")
-			two.Spec.MySQLRequests = append(two.Spec.MySQLRequests, two.Spec.MySQLRequests[0])
-			for _, tc := range []struct {
-				name string
-				mock *Mock
-				want Lifetime
-			}{
-				{"PREPARE on a connection", mysqlMock("mocks", "COM_STMT_PREPARE", "c1", ""), LifetimeConnection},
-				{"CLOSE on a connection", mysqlMock("mocks", "COM_STMT_CLOSE", "c1", ""), LifetimeConnection},
-				{"RESET on a connection", mysqlMock("mocks", "COM_STMT_RESET", "c1", ""), LifetimeConnection},
-				{"an untagged PREPARE", mysqlMock("", "COM_STMT_PREPARE", "c1", ""), LifetimeConnection},
-				{"PREPARE naming no connection", mysqlMock("mocks", "COM_STMT_PREPARE", "", ""), LifetimeSession},
-				{"EXECUTE", mysqlMock("mocks", "COM_STMT_EXECUTE", "c1", ""), data},
-				{"a query", mysqlMock("mocks", "COM_QUERY", "c1", ""), data},
-				{"PREPARE stated per-test", mysqlMock("mocks", "COM_STMT_PREPARE", "c1", MetadataLifetimePerTest), LifetimePerTest},
-				{"two requests", two, data},
-			} {
-				tc.mock.DeriveLifetime()
-				if got := tc.mock.TestModeInfo.Lifetime; got != tc.want {
-					t.Errorf("%s: Lifetime = %v, want %v", tc.name, got, tc.want)
-				}
-			}
-			// Another kind's mock with a PREPARE header is not MySQL's.
-			other := mysqlMock("mocks", "COM_STMT_PREPARE", "c1", "")
-			other.Kind = Postgres
-			other.DeriveLifetime()
-			if other.TestModeInfo.Lifetime == LifetimeConnection {
-				t.Error("a non-MySQL mock with a PREPARE header was made its connection's")
-			}
-		})
+	const data = LifetimeSession
+	two := mysqlMock("mocks", "COM_STMT_PREPARE", "c1", "")
+	two.Spec.MySQLRequests = append(two.Spec.MySQLRequests, two.Spec.MySQLRequests[0])
+	for _, tc := range []struct {
+		name string
+		mock *Mock
+		want Lifetime
+	}{
+		{"PREPARE on a connection", mysqlMock("mocks", "COM_STMT_PREPARE", "c1", ""), LifetimeConnection},
+		{"CLOSE on a connection", mysqlMock("mocks", "COM_STMT_CLOSE", "c1", ""), LifetimeConnection},
+		{"RESET on a connection", mysqlMock("mocks", "COM_STMT_RESET", "c1", ""), LifetimeConnection},
+		{"an untagged PREPARE", mysqlMock("", "COM_STMT_PREPARE", "c1", ""), LifetimeConnection},
+		{"PREPARE naming no connection", mysqlMock("mocks", "COM_STMT_PREPARE", "", ""), LifetimeSession},
+		{"EXECUTE", mysqlMock("mocks", "COM_STMT_EXECUTE", "c1", ""), data},
+		{"a query", mysqlMock("mocks", "COM_QUERY", "c1", ""), data},
+		{"PREPARE stated per-test", mysqlMock("mocks", "COM_STMT_PREPARE", "c1", MetadataLifetimePerTest), LifetimePerTest},
+		{"two requests", two, data},
+	} {
+		tc.mock.DeriveLifetime()
+		if got := tc.mock.TestModeInfo.Lifetime; got != tc.want {
+			t.Errorf("%s: Lifetime = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// Another kind's mock with a PREPARE header is not MySQL's.
+	other := mysqlMock("mocks", "COM_STMT_PREPARE", "c1", "")
+	other.Kind = Postgres
+	other.DeriveLifetime()
+	if other.TestModeInfo.Lifetime == LifetimeConnection {
+		t.Error("a non-MySQL mock with a PREPARE header was made its connection's")
 	}
 	// An untagged one counts in the legacy-fallback telemetry, as the kind
 	// fallback it replaces did; a tagged one does not.

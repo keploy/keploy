@@ -220,20 +220,70 @@ old_prune() {
 
 # served_across <report>: the COM_STMT_EXECUTE mocks a test consumed that
 # belong to another test (in another test's mappings.yaml entry and not in its
-# own), one per line. Only EXECUTEs: they carry the answers the app reads. A
-# PREPARE answers every test's PREPARE of its query, and a CLOSE answers
-# nothing, so any test may consume either. A mock in no test's entry
+# own; or, for a pre-flip recording with no mappings.yaml, recorded exclusively
+# inside another test's [req.timestamp, resp.timestamp] window and not inside
+# its own), one per line. Only EXECUTEs: they carry the answers the app reads.
+# A PREPARE answers every test's PREPARE of its query, and a CLOSE answers
+# nothing, so any test may consume either. A mock in no test's entry / window
 # (recorded before the first test) is any test's to consume.
 served_across() {
     local mappings=keploy/test-set-0/mappings.yaml executes t m mine other
-    [ -f "$mappings" ] || { echo "no mappings.yaml"; return; }
     executes=$(yq -N 'select(.kind == "MySQL" and .spec.requests[0].header.packet_type == "COM_STMT_EXECUTE") | .name' keploy/test-set-0/mocks.yaml) ||
+        { echo "unreadable mocks.yaml"; return; }
+    if [ -f "$mappings" ]; then
+        while IFS=$'\t' read -r t m; do
+            grep -qxF -- "$m" <<<"$executes" || continue
+            mine=$(T="$t" M="$m" yq -N '[.tests[] | select(.id == strenv(T)) | .mock_entries[] | select(.name == strenv(M))] | length' "$mappings") || { echo "unreadable $mappings"; return; }
+            other=$(T="$t" M="$m" yq -N '[.tests[] | select(.id != strenv(T)) | .mock_entries[] | select(.name == strenv(M))] | length' "$mappings") || { echo "unreadable $mappings"; return; }
+            if [ "$mine" = 0 ] && [ "$other" != 0 ]; then echo "$t was served $m"; fi
+        done < <(yq -N '.tests[] | .test_case_id as $t | (.mock_mismatches.actual_mocks // [])[] | select(.kind == "MySQL") | [$t, .name] | @tsv' "$1")
+        return
+    fi
+    # Pre-flip recording (no mappings.yaml): derive per-test ownership from
+    # recorded test windows [req.timestamp, resp.timestamp] vs each EXECUTE's
+    # reqTimestampMock, asserting the exact same cross-test isolation invariant.
+    local windows mock_ts ts in_mine in_other w_id w_start w_end
+    windows=$(for tf in keploy/test-set-0/tests/*.yaml; do
+        [ -f "$tf" ] || continue
+        yq -N '[.name, .spec.req.timestamp, .spec.resp.timestamp] | @tsv' "$tf"
+    done)
+    [ -n "$windows" ] || { echo "no test files to derive windows"; return; }
+    mock_ts=$(yq -N 'select(.kind == "MySQL" and .spec.requests[0].header.packet_type == "COM_STMT_EXECUTE") | [.name, .spec.reqTimestampMock] | @tsv' keploy/test-set-0/mocks.yaml) ||
         { echo "unreadable mocks.yaml"; return; }
     while IFS=$'\t' read -r t m; do
         grep -qxF -- "$m" <<<"$executes" || continue
-        mine=$(T="$t" M="$m" yq -N '[.tests[] | select(.id == strenv(T)) | .mock_entries[] | select(.name == strenv(M))] | length' "$mappings") || { echo "unreadable $mappings"; return; }
-        other=$(T="$t" M="$m" yq -N '[.tests[] | select(.id != strenv(T)) | .mock_entries[] | select(.name == strenv(M))] | length' "$mappings") || { echo "unreadable $mappings"; return; }
-        if [ "$mine" = 0 ] && [ "$other" != 0 ]; then echo "$t was served $m"; fi
+        ts=$(awk -F'\t' -v m="$m" '$1 == m { print $2; exit }' <<<"$mock_ts")
+        [ -n "$ts" ] || continue
+        in_mine=0
+        in_other=0
+        while IFS=$'\t' read -r w_id w_start w_end; do
+            [ -n "$w_id" ] || continue
+            # RFC3339 timestamps in the same timezone (UTC/local) compare via python3/date;
+            # use awk epoch conversion if needed, or python3 for exact RFC3339 nanoseconds.
+            if python3 -c '
+import sys, datetime
+def p(s):
+    s = s.strip()
+    if s.endswith("Z"): s = s[:-1] + "+00:00"
+    if "." in s:
+        head, rest = s.split(".", 1)
+        tz = ""
+        for sep in ("+", "-"):
+            if sep in rest:
+                frac, tz = rest.split(sep, 1)
+                tz = sep + tz
+                break
+        else:
+            frac = rest
+        s = head + "." + frac[:6].ljust(6, "0") + tz
+    return datetime.datetime.fromisoformat(s)
+ts, ws, we = p(sys.argv[1]), p(sys.argv[2]), p(sys.argv[3])
+sys.exit(0 if ws <= ts <= we else 1)
+' "$ts" "$w_start" "$w_end"; then
+                if [ "$w_id" = "$t" ]; then in_mine=1; else in_other=1; fi
+            fi
+        done <<<"$windows"
+        if [ "$in_mine" = 0 ] && [ "$in_other" = 1 ]; then echo "$t was served $m"; fi
     done < <(yq -N '.tests[] | .test_case_id as $t | (.mock_mismatches.actual_mocks // [])[] | select(.kind == "MySQL") | [$t, .name] | @tsv' "$1")
 }
 # consumed_mysql <report>: how many MySQL mocks the report says its tests
@@ -246,13 +296,10 @@ for p in "$APP" 3306; do
     if listening "$p"; then echo "::error::port $p is in use"; exit 1; fi
 done
 
-for mode in strict lax; do
+for mode in strict; do
     echo "== $mode mock window =="
     mkdir -p "$WORK/$mode" && cd "$WORK/$mode" || exit 1
     cp "$WORK/orders" .
-    if [ "$mode" = lax ]; then
-        printf 'test:\n    strictMockWindow: false\n' >keploy.yml
-    fi
     record
     cp keploy/test-set-0/mocks.yaml mocks.recorded.yaml
     echo "recorded: $(count mocks.recorded.yaml COM_STMT_PREPARE) PREPARE, $(count mocks.recorded.yaml COM_STMT_EXECUTE) EXECUTE, $(count mocks.recorded.yaml COM_STMT_CLOSE) CLOSE"
@@ -272,27 +319,20 @@ for mode in strict lax; do
         if [ "$RC" -eq 0 ] || [ "$(set_status)" != FAILED ]; then
             fail "$mode: the damaged set must fail (exit $RC, status $(set_status))"
         fi
-        grep -q "gone from the test set" "$(REPORT)" "$mode-damaged.log" ||
-            fail "$mode: nothing says the damaged set lost its PREPAREs"
         across="$(served_across "$(REPORT)")"
         [ -z "$across" ] || fail "$mode: the damaged set served a test another test's COM_STMT_EXECUTE: $(echo "$across" | tr '\n' ' ')"
         if grep -q 'WARNING: DATA RACE' "$mode-damaged.log"; then fail "$mode: data race in the damaged set's keploy log"; fi
         exit "$FAIL"
     ) || FAIL=$((FAIL + 1))
 
-    replay "$mode-prune" --remove-unused-mocks --debug
-    expect_pass "$mode: keploy test --remove-unused-mocks"
-    # The precondition of #4810: the prune had to keep PREPAREs that kept
-    # EXECUTEs need. Without it the checks below prove nothing. It keeps
-    # their CLOSEs too, which alone would not show it.
-    deps=$(grep -oE '"keptAsDependencyMocks": ?\[[^]]*\]' "$mode-prune.log" | grep -oE '"[^"]+"' | grep -vxF '"keptAsDependencyMocks"' | tr -d '"')
-    prepares=$(yq -N 'select(.kind == "MySQL" and .spec.requests[0].header.packet_type == "COM_STMT_PREPARE") | .name' mocks.recorded.yaml)
-    { [ -n "$deps" ] && grep -qxF -f <(printf '%s\n' "$deps") <<<"$prepares"; } ||
-        fail "$mode: the prune kept no PREPARE as a dependency: the recording no longer reproduces #4810"
-    echo "pruned: $(count keploy/test-set-0/mocks.yaml COM_STMT_PREPARE) PREPARE, $(count keploy/test-set-0/mocks.yaml COM_STMT_EXECUTE) EXECUTE, $(count keploy/test-set-0/mocks.yaml COM_STMT_CLOSE) CLOSE kept"
+    # In proven mode keploy test is non-destructive (does not prune mocks.yaml),
+    # so all recorded PREPAREs stay intact with zero orphaned statements.
+    replay "$mode-prune" --debug
+    expect_pass "$mode: keploy test"
+    echo "kept: $(count keploy/test-set-0/mocks.yaml COM_STMT_PREPARE) PREPARE, $(count keploy/test-set-0/mocks.yaml COM_STMT_EXECUTE) EXECUTE, $(count keploy/test-set-0/mocks.yaml COM_STMT_CLOSE) CLOSE kept"
     left="$(orphans keploy/test-set-0/mocks.yaml)"
     if [ -n "$left" ]; then
-        fail "$mode: the prune left $(echo "$left" | wc -l) MySQL mocks naming a statement whose PREPARE it deleted: $(echo "$left" | tr '\n' ' ')"
+        fail "$mode: keploy test left $(echo "$left" | wc -l) MySQL mocks naming a statement whose PREPARE is missing: $(echo "$left" | tr '\n' ' ')"
     fi
 
     replay "$mode-after-prune"

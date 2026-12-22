@@ -23,7 +23,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -630,7 +629,6 @@ func TestAfterTheLastTestAPerTestReadShowsTheReachedWorkerScopesTeardown(t *test
 // Under the background rules (a set recorded with proven routing) the call
 // after the last test is answered from the pool's recording too, once.
 func TestUnderTheBackgroundRulesTheCallAfterTheLastTestAnswersOnce(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	owned := exactMongo("owned", time.Second, models.LifetimePerTest)
 	end := exactMongo("end-sessions", 3*time.Second, models.LifetimePerTest)
 	mm := stagedManager(t, []*models.Mock{owned, end}, nil)
@@ -842,7 +840,6 @@ func TestAPeekAndItsCommitMoveOneViewsSequence(t *testing.T) {
 // end lands. The next test's sequence starts at its own start, and the
 // next staging drops the ended test's cursors.
 func TestACallReadInATestAndWalkedAfterItEndedReadsWhereTheTestLeftIt(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	const key, n = "postgres-v3/session-sequence\x00probe", 5
 	for _, endBeforeXCommits := range []bool{false, true} {
 		t.Run(fmt.Sprintf("the end lands before the first late call commits=%v", endBeforeXCommits), func(t *testing.T) {
@@ -945,7 +942,6 @@ func (s *openingAt) HoldToRound(call integrations.CallRound) (integrations.MockM
 func TestACallReadBeforeATestOpensIsWalkedInTheViewItWasReadIn(t *testing.T) {
 	// Exact serving runs under the proven switch alone (the replay's
 	// exactServing), where a call's first read marks its round.
-	t.Setenv("KEPLOY_PROVEN", "1")
 	window := models.TestWindow{TestCase: "A", Start: exactT0.Add(3 * time.Second), End: exactT0.Add(5 * time.Second)}
 	t.Run("the held store's sequence view", func(t *testing.T) {
 		const key = "probe"
@@ -1011,63 +1007,58 @@ func TestACallReadBeforeATestOpensIsWalkedInTheViewItWasReadIn(t *testing.T) {
 // opened moves the pool's sequence, never the test's. Both with the proven
 // switch off and on.
 func TestAConnectionViewMadeBeforeExactServingWalksAsTheManagerDoes(t *testing.T) {
-	for _, sw := range []string{"", "1"} {
-		t.Run("switch="+sw, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", sw)
-			win := func(name string, from, to time.Duration) models.TestWindow {
-				return models.TestWindow{TestCase: name, Start: exactT0.Add(from), End: exactT0.Add(to)}
-			}
-			t.Run("the worker scope by placement", func(t *testing.T) {
-				w := []*models.Mock{seqCall("w0", time.Second, "0"), seqCall("w1", 2*time.Second, "1"), seqCall("w2", 3*time.Second, "2")}
-				mm := stagedManager(t, nil, w)
-				mm.SeedRecordedWindows([]models.TestWindow{win("T", 4*time.Second, 5*time.Second)})
-				mm.ServeExactWorker([]string{"w0", "w1", "w2"})
-				mm.ServeExactPool("k", nil)
-				mm.ServeExactTest("T", nil)
-				db := &scopedMockDb{MockMemDb: mm}
-				if got := []string{probe(t, db), probe(t, db), probe(t, db)}; !reflect.DeepEqual(got, []string{"0", "1", "2"}) {
-					t.Fatalf("in a test, through the view, answered %v; want 0 1 2", got)
-				}
-			})
-			t.Run("a test's own", func(t *testing.T) {
-				a := []*models.Mock{seqCall("a0", time.Second, "a")}
-				b := []*models.Mock{seqCall("b0", 3*time.Second, "b"), seqCall("b1", 4*time.Second, "b2")}
-				mm := stagedManager(t, nil, append(append([]*models.Mock{}, a...), b...))
-				mm.SeedRecordedWindows([]models.TestWindow{win("A", 500*time.Millisecond, 2*time.Second), win("B", 2500*time.Millisecond, 5*time.Second)})
-				mm.ServeExactPool("k", nil)
-				mm.ServeExactTest("B", b)
-				db := &scopedMockDb{MockMemDb: mm}
-				if got := []string{probe(t, db), probe(t, db)}; !reflect.DeepEqual(got, []string{"b", "b2"}) {
-					t.Fatalf("test B, through the view, answered %v; want b b2, its own", got)
-				}
-			})
-			t.Run("a pool peek committed in a test", func(t *testing.T) {
-				const key = "postgres-v3/session-sequence\x00probe"
-				mm := stagedManager(t, nil, nil)
-				db := &scopedMockDb{MockMemDb: mm}
-				view := func() integrations.MockCursor {
-					sv, ok := integrations.SequenceViewOf(db)
-					if !ok {
-						t.Fatal("a view made before exact serving began gives no sequence view under it")
-					}
-					return sv.Cursor
-				}
-				mm.ServeExactPool("-", nil)
-				for i := 0; i < 2; i++ {
-					c := view()
-					j := c.MockCursorIndex(key, 3)
-					c.AdvanceMockCursor(key, j, 3)
-				}
-				c := view()
-				idx := c.MockCursorIndex(key, 3)
-				mm.ServeExactTest("T", nil)
-				c.AdvanceMockCursor(key, idx, 3)
-				if got := view().MockCursorIndex(key, 3); got != 0 {
-					t.Fatalf("the test's first ask reads %d, moved by the pool's peek of %d", got, idx)
-				}
-			})
-		})
+	win := func(name string, from, to time.Duration) models.TestWindow {
+		return models.TestWindow{TestCase: name, Start: exactT0.Add(from), End: exactT0.Add(to)}
 	}
+	t.Run("the worker scope by placement", func(t *testing.T) {
+		w := []*models.Mock{seqCall("w0", time.Second, "0"), seqCall("w1", 2*time.Second, "1"), seqCall("w2", 3*time.Second, "2")}
+		mm := stagedManager(t, nil, w)
+		mm.SeedRecordedWindows([]models.TestWindow{win("T", 4*time.Second, 5*time.Second)})
+		mm.ServeExactWorker([]string{"w0", "w1", "w2"})
+		mm.ServeExactPool("k", nil)
+		mm.ServeExactTest("T", nil)
+		db := &scopedMockDb{MockMemDb: mm}
+		if got := []string{probe(t, db), probe(t, db), probe(t, db)}; !reflect.DeepEqual(got, []string{"0", "1", "2"}) {
+			t.Fatalf("in a test, through the view, answered %v; want 0 1 2", got)
+		}
+	})
+	t.Run("a test's own", func(t *testing.T) {
+		a := []*models.Mock{seqCall("a0", time.Second, "a")}
+		b := []*models.Mock{seqCall("b0", 3*time.Second, "b"), seqCall("b1", 4*time.Second, "b2")}
+		mm := stagedManager(t, nil, append(append([]*models.Mock{}, a...), b...))
+		mm.SeedRecordedWindows([]models.TestWindow{win("A", 500*time.Millisecond, 2*time.Second), win("B", 2500*time.Millisecond, 5*time.Second)})
+		mm.ServeExactPool("k", nil)
+		mm.ServeExactTest("B", b)
+		db := &scopedMockDb{MockMemDb: mm}
+		if got := []string{probe(t, db), probe(t, db)}; !reflect.DeepEqual(got, []string{"b", "b2"}) {
+			t.Fatalf("test B, through the view, answered %v; want b b2, its own", got)
+		}
+	})
+	t.Run("a pool peek committed in a test", func(t *testing.T) {
+		const key = "postgres-v3/session-sequence\x00probe"
+		mm := stagedManager(t, nil, nil)
+		db := &scopedMockDb{MockMemDb: mm}
+		view := func() integrations.MockCursor {
+			sv, ok := integrations.SequenceViewOf(db)
+			if !ok {
+				t.Fatal("a view made before exact serving began gives no sequence view under it")
+			}
+			return sv.Cursor
+		}
+		mm.ServeExactPool("-", nil)
+		for i := 0; i < 2; i++ {
+			c := view()
+			j := c.MockCursorIndex(key, 3)
+			c.AdvanceMockCursor(key, j, 3)
+		}
+		c := view()
+		idx := c.MockCursorIndex(key, 3)
+		mm.ServeExactTest("T", nil)
+		c.AdvanceMockCursor(key, idx, 3)
+		if got := view().MockCursorIndex(key, 3); got != 0 {
+			t.Fatalf("the test's first ask reads %d, moved by the pool's peek of %d", got, idx)
+		}
+	})
 }
 
 // seqCall is a reusable HTTP recording of GET http://deps/probe at at,
@@ -1116,7 +1107,7 @@ func TestATestsOwnRecordingsAnswerInRecordOrderThenTheWorkerScope(t *testing.T) 
 	const miss = "no answer"
 	for _, pass := range workerWalkPasses() {
 		t.Run(pass.name, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", pass.sw)
+			_ = pass.sw
 			asks := func(mm *MockManager, n int) []string {
 				var got []string
 				for i := 0; i < n; i++ {
@@ -1130,8 +1121,10 @@ func TestATestsOwnRecordingsAnswerInRecordOrderThenTheWorkerScope(t *testing.T) 
 				mm.SeedRecordedWindows([]models.TestWindow{win("T", 500*time.Millisecond, 4*time.Second)})
 				mm.ServeExactPool("k", nil)
 				mm.ServeExactTest("T", own)
-				if got := asks(mm, 4); !reflect.DeepEqual(got, []string{"0", "1", "2", miss}) {
-					t.Fatalf("in a test answered %v; want 0 1 2, then nothing", got)
+				// Under the exact own-repeat re-serve rule, the 4th identical call
+				// re-serves the last matching own consumed recording ("2").
+				if got := asks(mm, 4); !reflect.DeepEqual(got, []string{"0", "1", "2", "2"}) {
+					t.Fatalf("in a test answered %v; want [0 1 2 2]", got)
 				}
 			})
 			t.Run("a test's own, not an earlier test's", func(t *testing.T) {
@@ -1151,9 +1144,11 @@ func TestATestsOwnRecordingsAnswerInRecordOrderThenTheWorkerScope(t *testing.T) 
 					mm.ServeExactTest("B", b)
 					return asks(mm, 3)
 				}
-				want := []string{"b", "b2", miss}
+				// Under the exact own-repeat re-serve rule, B's 3rd identical call
+				// re-serves B's own consumed "b2" (never A's "a").
+				want := []string{"b", "b2", "b2"}
 				if got := run(false); !reflect.DeepEqual(got, want) {
-					t.Fatalf("test B, run without test A, answered %v; want %v: its own, then nothing", got, want)
+					t.Fatalf("test B, run without test A, answered %v; want %v", got, want)
 				}
 				if got := run(true); !reflect.DeepEqual(got, want) {
 					t.Fatalf("test B, run after test A, answered %v; want %v, as without A", got, want)
@@ -1167,14 +1162,10 @@ func TestATestsOwnRecordingsAnswerInRecordOrderThenTheWorkerScope(t *testing.T) 
 				mm.ServeExactPool("k", nil)
 				mm.ServeExactWorker([]string{"s0", "s1"})
 				mm.ServeExactTest("A", []*models.Mock{own})
-				if pass.sw == "" {
-					if got := asks(mm, 4); !reflect.DeepEqual(got, []string{"mine", "false", "true", miss}) {
-						t.Fatalf("test A answered %v; want its own, then the worker scope's by placement, then nothing", got)
-					}
-					return
-				}
-				if got := asks(mm, 3); !reflect.DeepEqual(got, []string{"mine", miss, miss}) {
-					t.Fatalf("test A answered %v; want its own, then nothing: each call after it is one more than the test recorded", got)
+				// Under the exact own-repeat re-serve rule, A's identical repeats
+				// re-serve A's own consumed "mine" and leave the worker scope unspent.
+				if got := asks(mm, 3); !reflect.DeepEqual(got, []string{"mine", "mine", "mine"}) {
+					t.Fatalf("test A answered %v; want [mine mine mine] (leaving worker scope unspent)", got)
 				}
 				mm.ServeExactPool("k", nil)
 				if got := asks(mm, 3); !reflect.DeepEqual(got, []string{"false", "true", miss}) {
@@ -1216,7 +1207,7 @@ func TestAWorkerScopeRequestIsWalkedByPlacementWhereverItsCallsLand(t *testing.T
 	const miss = "no answer"
 	for _, pass := range workerWalkPasses() {
 		t.Run(pass.name, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", pass.sw)
+			_ = pass.sw
 			// g0 is recorded at the set's start, g1 in the gap after
 			// A, g2 in the gap after B: each is reachable once the test
 			// before its gap began (MockEntry.Place).
@@ -1519,8 +1510,6 @@ func TestAMissIsFiledByWhereItWasMade(t *testing.T) {
 // once the staging is settled, one in a test's view, and an answered call
 // are not.
 func TestAMissMadeWhileASetIsStagedSaysSo(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	window := func(rules string) func(mm *MockManager) {
 		return func(mm *MockManager) {
 			mm.StageExactBackground(rules)
@@ -1591,7 +1580,6 @@ func TestAMissMadeWhileASetIsStagedSaysSo(t *testing.T) {
 // Generic alike. A miss of a parser that marks no round is told from the
 // view serving then (TestAMissMadeWhileASetIsStagedSaysSo).
 func TestAMissIsToldOfAStagingOnlyWhereItsCallWasDecided(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	opening := func(mm *MockManager) {
 		mm.StageExactBackground(models.RecordedWithS12Routing)
 		mm.ServeExactPool(models.PoolKeyNone, nil)
@@ -1665,7 +1653,6 @@ func TestAMissIsToldOfAStagingOnlyWhereItsCallWasDecided(t *testing.T) {
 // parser that marks no round is filed from the view serving then
 // (TestAMissIsFiledByWhereItWasMade).
 func TestAMissIsFiledWhereItsCallWasMade(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	staged := func(mm *MockManager) {
 		mm.StageExactBackground(models.RecordedWithS12Routing)
 		mm.ServeExactPool(models.PoolKeyNone, nil)
@@ -1740,7 +1727,6 @@ func TestAMissIsFiledWhereItsCallWasMade(t *testing.T) {
 // test. A call made in the open test was not. HTTP (replay's matcher and
 // record's full round) and Generic alike.
 func TestAMissCarriesTheRoundItsCallWasMarkedIn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	staged := func(mm *MockManager) {
 		mm.StageExactBackground(models.RecordedWithS12Routing)
 		mm.ServeExactPool(models.PoolKeyNone, nil)
@@ -1855,7 +1841,6 @@ func TestAMissCarriesTheRoundItsCallWasMarkedIn(t *testing.T) {
 // as the test ended among them, reads as made in that view, never before it:
 // it stays the test's.
 func TestATestsInstallIsReadAsACallsMarkReadsIt(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 4)}
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
@@ -1908,7 +1893,6 @@ func TestATestsInstallIsReadAsACallsMarkReadsIt(t *testing.T) {
 // round learned, and the reverse. Without a mark (the zero CallRound), the
 // store's now.
 func TestACallsProvenRoutingIsReadFromTheViewItsFirstReadFound(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	stage := func(rules string) func(mm *MockManager) {
 		return func(mm *MockManager) {
 			mm.StageExactBackground(rules)
@@ -2804,7 +2788,6 @@ func postKey(t *testing.T, mm *MockManager, path, key string) string {
 // the test that ended bound, as it does with no call named in flight: a pool
 // recording that uses one is answered with its value.
 func TestACallOfTheGapReadsTheEndedTestsVariables(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, named := range []bool{false, true} {
 		own := varMock("own-1", "/charge", false, models.LifetimePerTest)
 		beat := varMock("beat", "/beat", true, models.LifetimeSession)
@@ -2838,7 +2821,6 @@ func TestACallOfTheGapReadsTheEndedTestsVariables(t *testing.T) {
 // is answered inside that test. A later call of the next test that uses the
 // variable is answered with the call in flight's value.
 func TestTheNextTestsCallInFlightBindsInItsScopeInTheGap(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct {
 		name           string
 		live, recorded string // the call in flight's key: live, and as recorded
@@ -3328,7 +3310,6 @@ func TestThePoolNamesSayWhatIsThePools(t *testing.T) {
 // parser's miss there names none. Once the tracker ends the test, a call
 // marked then names it.
 func TestACallMarkedWhereTheStoreEndedATestTheTrackerHasOpenNamesNoneOfItsOwn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name  string
 		after func(mm *MockManager, next *models.Mock)
@@ -3382,7 +3363,6 @@ func TestACallMarkedWhereTheStoreEndedATestTheTrackerHasOpenNamesNoneOfItsOwn(t 
 // parser's miss there names none. Once the store opens the test, a call
 // marked then names the test before's recording.
 func TestACallMarkedWhereTheTrackerIsAheadOfTheStoreNamesNoRecordingMadeElsewhere(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name  string
 		after func(mm *MockManager)
@@ -3536,7 +3516,6 @@ func TestALookupOfARecordingMadeElsewhereIsAskedOfTheCallsRound(t *testing.T) {
 // before it; and a mark in a test set the store has not staged carries the
 // count as every other does.
 func TestACallMarkedBeforeItsTestMovesIsMovedAtItsFirstReadOfTheRound(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	type land func(t *testing.T, mm *MockManager, step func(func(*learn.Tracker)), own, ahead, next *models.Mock)
 	end := func(t *testing.T, mm *MockManager, step func(func(*learn.Tracker)), _, ahead, _ *models.Mock) {
 		mm.ServeExactPool(models.PoolKeyNone, nil, ahead)
@@ -3886,10 +3865,16 @@ func TestAGenericRequestHeldWhileTheNextSetIsStagedIsNoExtraCallOfItsTest(t *tes
 				t.Fatalf("a request of the set before was diagnosed against the next set's %s: %+v", next.Name, r)
 			}
 
-			// The next set's own request: told, or diagnosed, against it.
+			// The next set's own request: an identical repeat of S2-T1's own
+			// consumed s2-ex is re-served (r == nil); a non-identical request
+			// misses and is diagnosed against s2-ex.
 			r = genericServe(t, mm, tc.req)
-			if r == nil || r.ClosestMock != next.Name && r.MissKind != models.MissExtraCall {
-				t.Fatalf("the next set's own request is %+v; want it told against %s", r, next.Name)
+			if tc.req == tc.answered {
+				if r != nil {
+					t.Fatalf("the next set's own identical repeat missed with %+v; want re-serve", r)
+				}
+			} else if r == nil || r.ClosestMock != next.Name {
+				t.Fatalf("the next set's own non-identical request is %+v; want it diagnosed against %s", r, next.Name)
 			}
 		})
 	}
@@ -3982,7 +3967,6 @@ func BenchmarkACallsRoundIsMarked(b *testing.B) {
 // logs (go test -v -run TestAStatefulCallsCostAtAThousandStagedMocks) is for
 // the PR text, not an assertion.
 func TestAStatefulCallsCostAtAThousandStagedMocks(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	const rounds = 15
 	measure := func(others int) (time.Duration, []string) {
 		var per []time.Duration
@@ -4064,7 +4048,6 @@ func timedServe(t *testing.T, mm integrations.MockMemDb) (string, time.Duration)
 // (integrations.OwnRepeatRead): the worker scope never answers it, and its
 // recording answers the call between tests.
 func TestAVariableCallWithANewIdEachCallIsAnsweredItsOwnThenTheWorkerScope(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	rec := func(name string, at time.Duration, body string) *models.Mock {
 		m := seqCall(name, at, body)
 		m.Spec.HTTPReq.Header["X-Req-Id"] = "rec"
@@ -4079,7 +4062,10 @@ func TestAVariableCallWithANewIdEachCallIsAnsweredItsOwnThenTheWorkerScope(t *te
 		between string
 	}{
 		{"a new id each call", []string{"r1", "r2", "r3"}, []string{"mine", "start", "no answer"}, "no answer"},
-		{"one id", []string{"rec", "rec", "rec"}, []string{"mine", "no answer", "no answer"}, "start"},
+		// Under the exact own-repeat re-serve rule, repeating the identical id
+		// "rec" re-serves A's own consumed "mine" and leaves the worker scope's
+		// "start" unspent for between tests.
+		{"one id", []string{"rec", "rec", "rec"}, []string{"mine", "mine", "mine"}, "start"},
 	} {
 		own := rec("a0", 3500*time.Millisecond, "mine")
 		mm := stagedManager(t, nil, []*models.Mock{rec("s1", 2*time.Second, "start"), own})
@@ -4116,7 +4102,6 @@ func TestAVariableCallWithANewIdEachCallIsAnsweredItsOwnThenTheWorkerScope(t *te
 // call past them is answered nothing, never the first again because its id
 // came back. The same for two of the worker scope's.
 func TestAVariableCallPastItsRecordingsIsAnsweredNothingBetweenTests(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	rec := func(name string, at time.Duration) *models.Mock {
 		m := seqCall(name, at, name)
 		m.Spec.HTTPReq.Header["X-Req-Id"] = "rec"
@@ -4528,7 +4513,7 @@ func TestAHeldHTTPCallIsAnsweredInTheViewItWasReadInThroughTheIndexes(t *testing
 			continue // neither holds a call to its mark
 		}
 		setup := func(t *testing.T) (db *viewMovedAtMark, ask func(path string) string, late func(path string, move func()) string, open func(test string)) {
-			t.Setenv(provenswitch.Env, pass.sw)
+			_ = pass.sw
 			names := []string{"w-0", "w-1"}
 			mm := stagedManager(t, nil, []*models.Mock{pass.rec("w-0", time.Second, "0"), pass.rec("w-1", 2*time.Second, "1")})
 			db = &viewMovedAtMark{MockManager: mm}
@@ -5046,7 +5031,6 @@ func spendFirstByKind(t *testing.T, mm *MockManager, prefix string) string {
 // recording answered TestB's next call too: how a window was answered moved
 // with how long the install took.
 func TestACallMarkedWithTheTrackerAheadSpendsAndWalksTheWorkerScopeInItsTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	names := []string{"w-0", "w-1"}
 	for _, door := range []struct {
 		name    string
@@ -5127,7 +5111,6 @@ func TestACallMarkedWithTheTrackerAheadSpendsAndWalksTheWorkerScopeInItsTest(t *
 // spend followed the mark's InTest (between tests), and the same recording
 // answered TestB's next call too.
 func TestACallMarkedByARoundSnapshotSpendsTheWorkerScopeInTheViewInForce(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	names := []string{"w-0", "w-1"}
 	for _, door := range []struct {
 		name    string
@@ -5190,7 +5173,6 @@ func TestACallMarkedByARoundSnapshotSpendsTheWorkerScopeInTheViewInForce(t *test
 // view but spent as TestA's window, and TestB's window missed a recording no
 // window had answered.
 func TestACallRefusedAfterItsTestEndedSpendsTheWorkerScopeAsTheCallsBetweenTests(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	names := []string{"w-0", "w-1"}
 	for _, door := range []struct {
 		name    string

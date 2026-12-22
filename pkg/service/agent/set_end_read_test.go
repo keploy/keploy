@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -116,7 +115,6 @@ func (p settlingSetEndProxy) GetMockErrors(context.Context) ([]models.UnmatchedC
 // the run's set: an answer held for a later place is written, and the
 // settle waits for the calls it makes.
 func TestGetMockErrors_ASetEndReadFilesAfterTheSettle(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	a, h, p := settleAgent()
 	a.config = config.New()
 	a.config.Agent.Mode = models.MODE_TEST
@@ -135,7 +133,6 @@ func TestGetMockErrors_ASetEndReadFilesAfterTheSettle(t *testing.T) {
 // A test's read under the switch settles and reads, and does not end the
 // set: an answer held for a later test of the set still waits.
 func TestGetMockErrors_ATestsReadDoesNotEndTheSet(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	a, h, p := settleAgent()
 	a.config = config.New()
 	a.config.Agent.Mode = models.MODE_TEST

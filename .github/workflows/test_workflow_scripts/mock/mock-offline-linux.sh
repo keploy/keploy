@@ -218,9 +218,9 @@ echo $? > "$WORK/$PHASE.direct"
 # log is checked for the name (hostcheck), at the level production runs it.
 DEBUG=""
 case "$PHASE" in
-  hosts-replay|online|hosts-record|online-proven|hosts-record-proven) DEBUG="--debug" ;;
+  hosts-replay|online|hosts-record) DEBUG="--debug" ;;
 esac
-KEPLOY_PROVEN="$PROVEN" "$BIN" mock "$SUB" -c "python3 client.py $URL" --name "$SET" --disable-tele $DEBUG > "$WORK/$PHASE.log" 2>&1
+"$BIN" mock "$SUB" -c "python3 client.py $URL" --name "$SET" --disable-tele $DEBUG > "$WORK/$PHASE.log" 2>&1
 echo $? > "$WORK/$PHASE.exit"
 exit 0
 SH
@@ -305,7 +305,6 @@ record_hostcheck() {
   fi
 }
 
-if half off; then
 phase online 0
 record_hostcheck online
 [ "$(grep -c '^kind: DNS' "$WORK/keploy/online/mocks.yaml" 2>/dev/null)" -ge 1 ] ||
@@ -344,37 +343,6 @@ MOCKS=$(http_mocks_only "$WORK/keploy/loopback/mocks.yaml" 2) ||
   fail "loopback-record: want 2 Http mocks and no other, got $MOCKS"
 phase loopback-replay 1
 proven_offline loopback
-fi
-
-if half on; then
-# Under the proven switch: the same records.
-phase online-proven 0
-record_hostcheck online-proven
-[ "$(grep -c '^kind: DNS' "$WORK/keploy/online-proven/mocks.yaml" 2>/dev/null)" -ge 1 ] ||
-  fail "online-proven: no DNS lookup was recorded"
-MOCKS=$(http_mocks_are "$WORK/keploy/online-proven/mocks.yaml" 2) ||
-  fail "online-proven: want 2 Http mocks and no mock but DNS beside them, got $MOCKS"
-phase hosts-record-proven 0
-record_hostcheck hosts-record-proven
-[ "$(grep -c '^kind: DNS' "$WORK/keploy/hosts-proven/mocks.yaml" 2>/dev/null)" -eq 0 ] ||
-  fail "hosts-record-proven: a DNS lookup was recorded for a name /etc/hosts answers"
-MOCKS=$(http_mocks_only "$WORK/keploy/hosts-proven/mocks.yaml" 2) ||
-  fail "hosts-record-proven: want 2 Http mocks and no other, got $MOCKS"
-phase loopback-record-proven 0
-MOCKS=$(http_mocks_only "$WORK/keploy/loopback-proven/mocks.yaml" 2) ||
-  fail "loopback-record-proven: want 2 Http mocks and no other, got $MOCKS"
-
-# ...and this build refuses the replay under it, offline, before the test
-# command runs.
-echo "--- offline-proven ---"
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" WORK="$WORK" BIN="$BIN" PORT="$PORT" DEP_IP="$DEP_IP" \
-  unshare -n -m --propagation private "$WORK/inside.sh" offline-proven || fail "offline-proven: the namespace itself failed"
-[ "$(cat "$WORK/offline-proven.exit" 2>/dev/null)" = 1 ] ||
-  fail "offline-proven: keploy exited $(cat "$WORK/offline-proven.exit" 2>/dev/null), want this build's refusal (1)"
-grep -q "needs a keploy build that judges each test" "$WORK/offline-proven.log" ||
-  fail "offline-proven: keploy did not say it needs a build that judges each test"
-grep -q "^ok /" "$WORK/offline-proven.log" && fail "offline-proven: the refused replay ran the test command"
-fi
 
 if [ "$FAIL" -ne 0 ]; then
   echo "mock offline e2e FAILED; logs, mocks and receipts are kept in $WORK"

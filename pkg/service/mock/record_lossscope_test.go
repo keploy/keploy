@@ -18,7 +18,6 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -50,7 +49,6 @@ func stall(n uint64) models.CaptureLosses {
 // answers); pid, when set, is the agent's PID-map count.
 func recordWithLosses(t *testing.T, evA, evB *models.ScopeEvidence, after models.CaptureLosses, afterErr error, uncharged models.CaptureLosses, unchargedErr error, pid *pidMapCounter) (error, *TestsReceipt, string) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	judgedBuild(t)
 	dir := t.TempDir()
 	a := mark("orders::TestA", 0, 10*time.Millisecond)
@@ -287,7 +285,6 @@ func (g *gapRunner) GetUnchargedCaptureLosses(context.Context) (models.CaptureLo
 // drop, which kept only the judged part of what it read: the drop was in
 // nothing the record wrote.
 func TestADropAfterAMockRecordsLastTestIsInWhatItCannotCapture(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	judgedBuild(t)
 	drop := models.CaptureLoss{Kind: models.CaptureLossListenerDropped, Count: 1}
 	tls := models.CaptureLoss{Kind: models.CaptureLossTLSAbandoned, Count: 1, What: "to 10.0.0.1:443"}

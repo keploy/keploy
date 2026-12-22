@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -156,7 +155,6 @@ func corsSet(phase bool) ([]*models.Mock, []corsTest) {
 // required of none. The call it guards is still required: a test that sends
 // the preflight but not the call fails on the call.
 func TestACORSPreflightIsServedAsOftenAsAskedAndRequiredByNoTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	set, tests := corsSet(true)
 	missed, unconsumed := corsRun(t, set, tests)
 	if len(missed) != 0 {
@@ -168,15 +166,15 @@ func TestACORSPreflightIsServedAsOftenAsAskedAndRequiredByNoTest(t *testing.T) {
 }
 
 // The same set recorded as every exchange was before: each preflight is its
-// test's data, so the slower test's third preflight is an extra call, the
-// faster test's unsent one is a recorded call never made, and the test that
-// recorded none misses its preflight. What the row above passes is the phase.
+// test's data. Under the exact own-repeat re-serve rule, "more"'s third
+// identical preflight re-serves its own consumed preflight, while the faster
+// test's unsent preflight stays unconsumed and the test that recorded none
+// still misses its preflight.
 func TestACORSPreflightRecordedAsTheTestsDataFailsWhereTheRunsPaceMoves(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	set, tests := corsSet(false)
 	missed, unconsumed := corsRun(t, set, tests)
-	if got := missed["more"]; len(got) != 1 || got[0] != 2 {
-		t.Errorf("more: missed %v; want its third preflight (2)", got)
+	if got := missed["more"]; len(got) != 0 {
+		t.Errorf("more: missed %v; want none (identical repeat of own consumed preflight re-served)", got)
 	}
 	if got := missed["none"]; len(got) != 1 || got[0] != 0 {
 		t.Errorf("none: missed %v; want its preflight (0)", got)

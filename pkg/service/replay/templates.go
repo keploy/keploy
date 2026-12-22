@@ -15,7 +15,6 @@ import (
 	httpMatcher "go.keploy.io/server/v3/pkg/matcher/http"
 	"go.keploy.io/server/v3/pkg/models"
 	setfile "go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.keploy.io/server/v3/pkg/variables"
 	"go.keploy.io/server/v3/utils"
@@ -688,7 +687,7 @@ func (r *Replayer) failSetUnrun(ctx context.Context, testRunID, testSetID string
 		Tests:         results,
 		TimeTaken:     timeTaken.String(),
 		CmdUsed:       r.config.Test.CmdUsed,
-		Proven:        provenswitch.On(),
+		Proven:        true,
 	}
 	r.noteSetEnd(report)
 	if err := r.reportDB.InsertReport(ctx, testRunID, testSetID, report); err != nil {
@@ -710,45 +709,11 @@ func (r *Replayer) failSetUnrun(ctx context.Context, testRunID, testSetID string
 	return nil
 }
 
-// mustPassDeletions splits the failed test cases of a run in two for
-// --must-pass: those it removes, and those never sent, which are kept: those
-// refused when their set loaded (every template failure a refusal), and
-// those selected that are not on disk (notFoundUnsent), with nothing to
-// remove.
-func mustPassDeletions(results []models.TestResult) (deletable, refused []string) {
-	for _, res := range results {
-		if res.Status != models.TestStatusFailed {
-			continue
-		}
-		if refusedUnsent(res) || notFoundUnsent(res) {
-			refused = append(refused, res.TestCaseID)
-			continue
-		}
-		deletable = append(deletable, res.TestCaseID)
-	}
-	return deletable, refused
-}
-
-// refusedUnsent reports whether res is a test case refused when its set
-// loaded: it has template failures, and each is a refusal.
-func refusedUnsent(res models.TestResult) bool {
-	if len(res.TemplateFailures) == 0 {
-		return false
-	}
-	for _, f := range res.TemplateFailures {
-		if !f.Refused {
-			return false
-		}
-	}
-	return true
-}
-
-// requestVariables are the template variables tc's request sends, for the agent
-// to bind as tc begins (proven switch): a dependency call that the learn step
-// declared to use one is then asserted to send this run's value. None for a
-// set without templates, a test case that is not HTTP, or with the switch off.
+// RequestVariables are the template variables tc's request sends, for the
+// agent to bind as tc begins (exact serving): a dependency call that the learn
+// step declared to use one is then asserted to send this run's value.
 func requestVariables(run *templates.Run, tc *models.TestCase) []models.VariableBinding {
-	if !provenswitch.On() || run == nil || run.Empty() || tc == nil || tc.Kind != models.HTTP {
+	if run == nil || run.Empty() || tc == nil || tc.Kind != models.HTTP {
 		return nil
 	}
 	var out []models.VariableBinding
@@ -759,7 +724,7 @@ func requestVariables(run *templates.Run, tc *models.TestCase) []models.Variable
 }
 
 // testOpening is what the mock filter that opens a test case carries for it
-// (proven switch): the values its request gives (requestVariables), absent
+// (exact serving): the values its request gives (requestVariables), absent
 // agent-header excusal rules (both modes), and, in record's full round, its
 // request itself (testRequestOf), which the agent's learn step reads.
 type testOpening struct {
@@ -774,7 +739,7 @@ type testOpening struct {
 	absentReasons            map[string]AbsentHeaderReason
 }
 
-// openingOf is tc's opening for testSetID. Under the proven switch (outside
+// openingOf is tc's opening for testSetID. (outside
 // record's learning round, so declared bindings are never learned onto disk)
 // it carries template request bindings plus any declared bindings from an
 // OpeningVariablesProvider hook, deduplicated by name so template bindings
@@ -791,9 +756,7 @@ func (r *Replayer) openingOf(run *templates.Run, testSetID string, tc *models.Te
 			o.absentHopMinted = ah.HopMinted
 			o.absentMintedKeys = ah.MintedKeys
 			o.excusedAbsentNames = ah.ExcusedAbsentHeaderNames
-			if !provenswitch.On() {
-				o.tolerateAbsentHeaderKeys = ah.TolerateAbsentHeaderKeys
-			}
+			o.tolerateAbsentHeaderKeys = ah.TolerateAbsentHeaderKeys
 			o.absentReasons = ah.Reasons
 			r.absentExcused.recordReasons(ah.Reasons)
 		} else if prov, ok := r.hookImpl.(OpeningAbsentPropagatedHeadersProvider); ok {
@@ -814,7 +777,7 @@ func (r *Replayer) openingOf(run *templates.Run, testSetID string, tc *models.Te
 			}
 		}
 	}
-	if provenswitch.On() && !r.learning() && tc != nil {
+	if !r.learning() && tc != nil {
 		if prov, ok := r.hookImpl.(OpeningVariablesProvider); ok {
 			o.vars = mergeOpeningVariables(r.logger, testSetID, tc.Name, o.vars, prov.OpeningVariables(testSetID, tc.Name))
 		}
@@ -936,13 +899,15 @@ func testRequestOf(run *templates.Run, tc *models.TestCase, keployPath string) *
 		// A body kept as its bytes (BodyRaw) is read by those bytes, so a
 		// binary one is refused for its media type as before (learn's
 		// bodyUnread). Kept as its client sent it under a Content-Encoding,
-		// inline or beside the test case, it is still encoded: its bytes are
-		// not the words the application was given.
+		// inline or beside the test case, it stays marked unread for general
+		// text learning while still carrying its wire parts (within
+		// maxTestRequest) so learn.GivenRequest can decode supported
+		// Content-Encodings when checking minted ObjectIDs.
 		if rec.BodyUndecoded {
 			for k, v := range rec.Header {
 				if strings.EqualFold(k, "Content-Encoding") && strings.TrimSpace(v) != "" && !strings.EqualFold(strings.TrimSpace(v), "identity") {
 					out.Unread = "its body is kept as its client sent it, still encoded (Content-Encoding " + strconv.Quote(v) + "), which keploy does not read for a test's request"
-					return out
+					break
 				}
 			}
 		}
@@ -1057,7 +1022,7 @@ type variableReader interface {
 }
 
 // testVariables reads back the test variables the agent bound while tc ran
-// (proven switch, with an agent), and checks each value tc's response captured
+// (exact serving, with an agent), and checks each value tc's response captured
 // against them: a capture of a key a dependency call bound must have taken
 // the value the app sent that dependency (the app answered the id it stored,
 // not another), a failure of the test case logged with its next step.
@@ -1070,7 +1035,7 @@ type variableReader interface {
 // test case that captured nothing only loses its report rows, said once per
 // set (warned).
 func (r *Replayer) testVariables(ctx context.Context, run *templates.Run, tc *models.TestCase, caps []templates.Capture, openingVars []models.VariableBinding, warned *bool) (bound []models.VariableBinding, fails []models.TemplateFailure, unjudged string) {
-	if !provenswitch.On() || !r.instrument || tc == nil || tc.Kind != models.HTTP {
+	if !r.instrument || tc == nil || tc.Kind != models.HTTP {
 		return nil, nil, ""
 	}
 	err := errors.New("this keploy cannot read the variables its agent bound")

@@ -431,7 +431,7 @@ origin — scheme + host [+ port], and nothing else.
 
 Not "is not a web origin": the scheme allowlist that used to be here was
 DELETED — not relocated, and joinability has no replacement for it — so
-capacitor://, ionic://, chrome-extension:// and whatever the next
+capacitor:// Ionic://, chrome-extension:// and whatever the next
 webview calls itself are accepted. What is checked is the SHAPE, which
 no correct producer gets wrong whatever the scheme.
 
@@ -1889,16 +1889,15 @@ func uiJoinSlice(v interface{}) ([]interface{}, bool) {
 	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
 		return nil, false
 	}
-	// REFUSE byte slices, even though they have slice Kind. Every non-zero
-	// byte is a valid TCP port, so a binary blob landing on ingressPorts
-	// would decode into plausible numbers with no error anywhere — the
-	// [0 0] failure this reader exists to prevent, wearing a different
-	// shape.
+	// REFUSE byte slices, even though they have slice Kind. Every non-zero byte
+	// is a valid TCP port, so a binary blob landing on ingressPorts would decode
+	// into plausible numbers with no error anywhere — the [0 0] failure this
+	// reader exists to prevent, wearing a different shape.
 	//
-	// Tested on the ELEMENT KIND rather than by listing types: a type
-	// switch on `[]byte, json.RawMessage` matched neither `type Blob
-	// []byte` nor any future alias, and having to name json.RawMessage
-	// separately was the evidence that enumeration does not hold.
+	// Tested on the ELEMENT KIND rather than by listing types: a type `[]byte,
+	// json.RawMessage` matched neither `type Blob []byte` nor any future alias,
+	// and having to name json.RawMessage separately was the evidence that
+	// enumeration does not hold.
 	switch rv.Type().Elem().Kind() {
 	case reflect.Uint8, reflect.Int8:
 		// Both byte widths. Every non-zero byte is a valid TCP port, so a
@@ -1973,7 +1972,7 @@ THE SCHEME IS ECHOED TOO, and the argument above does not cover it. An
 earlier version of this paragraph listed the scheme among the deliberate
 echoes and then defended only the host, so `TOKEN://api.internal` prints
 `TOKEN`. It is accepted because the scheme allowlist was deliberately
-removed — capacitor://, ionic://, chrome-extension:// and app:// are
+removed — capacitor:// Ionic://, chrome-extension:// and app:// are
 real origins from real producers — and net/url restricts a scheme to
 alphanumerics plus `+-.`, so it cannot carry userinfo, an at-sign or a
 percent. A secret spelled as a scheme is a secret the operator invented;

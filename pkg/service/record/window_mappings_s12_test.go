@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/replay"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -62,7 +61,6 @@ func s12Windows() *windowMappings {
 // flight into a test on its window's clock to the worker scope, at the set's
 // start, with the line that says why and how to undo it, and marks the set.
 func TestWindowMappingsRouteAnInFlightWriteAndMarkTheSet(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t.Cleanup(replay.RegisterS12Serving(func() bool { return true }))
 	db := &markingMappingDB{}
 	s12Recording(t).write(context.Background(), zap.NewNop(), db, "test-set-0", true, 0)
@@ -96,22 +94,15 @@ func TestWindowMappingsRouteAnInFlightWriteAndMarkTheSet(t *testing.T) {
 func TestWindowMappingsRouteOnlyForASetTheyMark(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		on   bool
 		// enabled is what a registered func says; nil registers none.
 		enabled *bool
 		store   MappingDb
 	}{
-		{"background serving not registered", true, nil, &markingMappingDB{}},
-		{"background serving registered off", true, new(false), &markingMappingDB{}},
-		{"no switch", false, new(true), &markingMappingDB{}},
-		{"a store without the mark", true, new(true), &recMappingDB{}},
+		{"background serving not registered", nil, &markingMappingDB{}},
+		{"background serving registered off", new(false), &markingMappingDB{}},
+		{"a store without the mark", new(true), &recMappingDB{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.on {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
 			if tc.enabled != nil {
 				enabled := *tc.enabled
 				t.Cleanup(replay.RegisterS12Serving(func() bool { return enabled }))
@@ -146,7 +137,6 @@ func TestWindowMappingsRouteOnlyForASetTheyMark(t *testing.T) {
 // A recording the agent mapped itself is marked all the same, once drained:
 // record's judging judges what its background answers.
 func TestWindowMappingsMarkASetTheAgentMapped(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t.Cleanup(replay.RegisterS12Serving(func() bool { return true }))
 	db := &markingMappingDB{}
 	s12Recording(t).write(context.Background(), zap.NewNop(), db, "test-set-0", true, 3)
@@ -208,7 +198,6 @@ func TestProcessOfNamesCommAndArgv0(t *testing.T) {
 // recordings of one app commit one line, whatever pid its process had. The
 // record log's line gives the pid.
 func TestARoutedWritesLineSaysKeployRunsInAPIDNamespaceOfItsOwn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t.Cleanup(replay.RegisterS12Serving(func() bool { return true }))
 	t.Cleanup(models.RegisterWriteKind(testWrites, func(*models.Mock) (string, bool) { return "Test insert keploy.events", true }))
 	const clock = "proxy:run-1"
@@ -247,7 +236,6 @@ func TestARoutedWritesLineSaysKeployRunsInAPIDNamespaceOfItsOwn(t *testing.T) {
 // A write routed out of a test the recording did not keep says so, and its
 // undo is to delete the entry, never to move it under a test the set has not.
 func TestARoutedWritesLineForATestNotKeptUndoesByDeleting(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t.Cleanup(replay.RegisterS12Serving(func() bool { return true }))
 	db := &markingMappingDB{}
 	w := s12Recording(t)
@@ -270,7 +258,6 @@ func TestARoutedWritesLineForATestNotKeptUndoesByDeleting(t *testing.T) {
 // a build that enables that serving, it says, with how to record one that
 // does. A recording that derives windows says nothing of it.
 func TestARecordingWithNoWindowsSaysItIsNotMarked(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t.Cleanup(replay.RegisterS12Serving(func() bool { return true }))
 	for _, tc := range []struct {
 		name          string

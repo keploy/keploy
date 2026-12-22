@@ -207,10 +207,11 @@ func (v *exactView) sharesRestTo(mk *models.Mock, windowed bool) bool {
 		return false
 	}
 	if v.test != "" {
-		// Under the background rules the pool answers in a test too,
-		// after the test's own and the worker scope (keep); an async
-		// lane's recording keeps today's rules.
-		return v.declaredInPool(mk) || v.bg.inPool(mk.Name) && !mk.IsAsync()
+		// Under the background rules or explicit disableMapping sharedPool,
+		// the pool answers in a test too, after the test's own and the worker
+		// scope (keep); an async lane's recording keeps today's rules under
+		// background rules.
+		return v.declaredInPool(mk) || v.inSharedPool(mk) || v.bg.inPool(mk.Name) && !mk.IsAsync()
 	}
 	if _, ok := v.pool[mk.Name]; ok {
 		return true
@@ -261,13 +262,16 @@ func (v *exactView) extraLocked(db *TreeDb, ix *integrations.MockIndex, key stri
 		return s.extra
 	}
 	shownBuilds.Add(1)
-	var pool, bgPool, declared map[string]struct{}
+	var pool, bgPool, declared, shared map[string]struct{}
 	if v.test != "" {
 		if v.bg != nil {
 			pool = v.bg.pool
 		}
 		if v.declared != nil {
 			declared = v.declared.names
+		}
+		if v.sharedPool != nil {
+			shared = v.sharedPool.names
 		}
 	} else {
 		pool = v.pool
@@ -276,7 +280,7 @@ func (v *exactView) extraLocked(db *TreeDb, ix *integrations.MockIndex, key stri
 		}
 	}
 	var extra []keyedEntry
-	if looks := len(v.worker) + len(pool) + len(bgPool) + len(declared); looks < len(p.rest) {
+	if looks := len(v.worker) + len(pool) + len(bgPool) + len(declared) + len(shared); looks < len(p.rest) {
 		keyedExamined.Add(uint64(looks))
 		var pos []int
 		for name := range v.worker {
@@ -289,6 +293,9 @@ func (v *exactView) extraLocked(db *TreeDb, ix *integrations.MockIndex, key stri
 			pos = append(pos, p.byName[name]...)
 		}
 		for name := range declared {
+			pos = append(pos, p.byName[name]...)
+		}
+		for name := range shared {
 			pos = append(pos, p.byName[name]...)
 		}
 		slices.Sort(pos)

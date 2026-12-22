@@ -12,7 +12,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 )
@@ -35,7 +34,6 @@ func (s *beginsSvc) SetTestBegins(_ context.Context, begins map[string]time.Time
 // /agent/replay/clock hands the service the tests' recorded begins; a service
 // that cannot take them answers 501, and a body it cannot read 400.
 func TestHandleTestBegins(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	svc := &beginsSvc{}
 	a := &Agent{logger: zap.NewNop(), svc: svc}
 	send := func(a *Agent, body string) int {
@@ -87,7 +85,6 @@ func (s *seedsSvc) SetTestSeeds(_ context.Context, seeds map[string]string) { s.
 // seeds, given some, takes neither and answers 501: its tests' browsers would
 // draw other numbers than their recordings'.
 func TestHandleTestBeginsHandsTheServiceEachTestsSeed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	send := func(a *Agent, body string) int {
 		rec := httptest.NewRecorder()
 		a.HandleTestBegins(rec, httptest.NewRequest(http.MethodPost, "/agent/replay/clock", strings.NewReader(body)))
@@ -130,7 +127,6 @@ func (s *casesSvc) SetTestCases(_ context.Context, cases map[string][]models.Cli
 // none, and a service that keeps begins but no requests still takes the
 // begins: it learns as it did before it could.
 func TestHandleTestBeginsHandsTheServiceEachClientTestsRequests(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	send := func(a *Agent, body string) int {
 		rec := httptest.NewRecorder()
 		a.HandleTestBegins(rec, httptest.NewRequest(http.MethodPost, "/agent/replay/clock", strings.NewReader(body)))
@@ -190,32 +186,12 @@ func TestReplayClockRouteIsTheSwitchs(t *testing.T) {
 		r.ServeHTTP(rec, httptest.NewRequest(method, "/agent/replay/clock", strings.NewReader(`{"begins":{"pkg::TestA":"2026-10-06T09:01:00Z"}}`)))
 		return rec
 	}
-	unknown := func() *httptest.ResponseRecorder {
-		r := chi.NewRouter()
-		DefaultRoutes{}.New(r, &beginsSvc{}, zap.NewNop())
-		rec := httptest.NewRecorder()
-		r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/agent/no-such-route", nil))
-		return rec
-	}()
 
-	t.Setenv(provenswitch.Env, "")
-	for _, m := range []string{http.MethodPost, http.MethodGet, http.MethodPut} {
-		svc := &beginsSvc{}
-		rec := serve(svc, m)
-		if rec.Code != unknown.Code || rec.Body.String() != unknown.Body.String() {
-			t.Fatalf("switch off, %s: %d %q, want the unknown path's %d %q", m, rec.Code, rec.Body.String(), unknown.Code, unknown.Body.String())
-		}
-		if svc.begins != nil {
-			t.Fatalf("switch off, %s: the service got begins %v", m, svc.begins)
-		}
-	}
-
-	t.Setenv(provenswitch.Env, "1")
 	svc := &beginsSvc{}
 	if rec := serve(svc, http.MethodPost); rec.Code != http.StatusOK || len(svc.begins) != 1 {
-		t.Fatalf("switch on, POST: %d, begins %v", rec.Code, svc.begins)
+		t.Fatalf("POST: %d, begins %v", rec.Code, svc.begins)
 	}
 	if rec := serve(&beginsSvc{}, http.MethodGet); rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("switch on, GET: %d", rec.Code)
+		t.Fatalf("GET: %d", rec.Code)
 	}
 }

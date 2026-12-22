@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // A declared startup: true background rule moves a createIndexes recorded
@@ -61,7 +60,6 @@ func TestAStartupRuleRecordingAnsweredAtBootIsNotAnsweredAgainInATest(t *testing
 		name   string
 		proven string
 	}{
-		{"KEPLOY_PROVEN_unset", ""},
 		{"KEPLOY_PROVEN=1", "1"},
 	} {
 		for _, tc := range []struct {
@@ -77,14 +75,12 @@ func TestAStartupRuleRecordingAnsweredAtBootIsNotAnsweredAgainInATest(t *testing
 			{"once_series_spent_at_boot_through_a_door_that_does_not_evict", []string{series}, false, true},
 			{"plain_worker_answers_the_windows_apart", nil, true, false},
 		} {
-			if tc.mark && mode.proven == "1" {
+			if tc.mark {
 				continue
 			}
 			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
 				ctx := context.Background()
 				a, _ := wireAgent(t, models.MODE_TEST)
-				t.Setenv(provenswitch.Env, mode.proven)
-				require.Equal(t, mode.proven == "1", provenswitch.On())
 				p := &onceServingProxy{newServingProxy()}
 				t.Cleanup(p.mm.Close)
 				a.Proxy = p
@@ -94,13 +90,8 @@ func TestAStartupRuleRecordingAnsweredAtBootIsNotAnsweredAgainInATest(t *testing
 				require.NoError(t, a.StoreMocks(ctx, []*models.Mock{boot, own}, nil))
 				applyScopeTable(t, a, tableWith(tc.once))
 
-				if mode.proven == "1" {
-					_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "."}, os.Getpid())
-					require.Nil(t, serr)
-				} else {
-					// The replay's first staging, before any test (replay.go).
-					require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{AfterTime: models.BaseTime, BeforeTime: time.Now()}))
-				}
+				_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "."}, os.Getpid())
+				require.Nil(t, serr)
 
 				// Boot: the application's createIndexes, no test open,
 				// answered as the Mongo parser answers it: by its background
@@ -128,12 +119,8 @@ func TestAStartupRuleRecordingAnsweredAtBootIsNotAnsweredAgainInATest(t *testing
 				}
 
 				// A test opens, and its window makes the identical createIndexes.
-				if mode.proven == "1" {
-					_, serr := a.ProvenBegin(ctx, models.ScopeReq{Name: "TestAppCRUD", CanSkip: true})
-					require.Nil(t, serr)
-				} else {
-					require.NoError(t, a.BeginScope(ctx, ".::TestAppCRUD", 0))
-				}
+				_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestAppCRUD", CanSkip: true})
+				require.Nil(t, serr)
 				require.True(t, integrations.S12Background(p.mm), "the test's window is served the set's background")
 
 				snap, ok := integrations.SnapshotRound(p.mm, integrations.RoundQuery{Kind: models.Mongo})
@@ -172,16 +159,6 @@ func applyScopeTable(t *testing.T, a *Agent, req models.ScopeTableReq) {
 	require.NoError(t, a.SetScopeTable(ctx, req.Mappings))
 	require.NoError(t, a.SetRunPlaceWindows(ctx, req.Windows))
 	require.NoError(t, a.SetScopeStartupRules(ctx, req.StartupRules))
-	if !provenswitch.On() {
-		if len(req.Background) > 0 {
-			require.NoError(t, a.SetScopeWorker(ctx, req.Worker))
-			require.NoError(t, a.SetScopeSeries(ctx, req.Series))
-			require.NoError(t, a.SetScopeOnce(ctx, req.Once))
-			require.NoError(t, a.SetScopeBackground(ctx, req.Background))
-			require.NoError(t, a.SetScopePool(ctx, req.Pool))
-		}
-		return
-	}
 	require.NoError(t, a.SetRecordedWindows(ctx, req.Windows))
 	require.NoError(t, a.SetScopeWorker(ctx, req.Worker))
 	require.NoError(t, a.SetScopeSeries(ctx, req.Series))

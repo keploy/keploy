@@ -98,6 +98,21 @@ func protoscopeFields(s string) (map[string]protoscopeField, bool) {
 	return out, protoscopeFieldsOf(s, "", 0, out) == walkOK
 }
 
+// allFields reports whether every non-comment top-level block in inner begins
+// with a field number.
+func allFields(inner string) bool {
+	for _, block := range splitTopLevelBlocks(strings.TrimSpace(inner)) {
+		block = strings.TrimSpace(block)
+		if block == "" || strings.HasPrefix(block, "#") {
+			continue
+		}
+		if blockFieldNumber(block) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // protoscopeFieldsOf walks s's fields into out: walkOK, walkInvalid (s is
 // not wholly fields) or walkLimit (s is too large or deep to walk, which no
 // reading of a field as bytes may hide).
@@ -1160,4 +1175,22 @@ func sortedKeys(set map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// nestedMessage is the inside of a block's braces when they hold a message,
+// not a string (protoscope writes a string as quoted pieces in braces).
+func nestedMessage(block string) (string, bool) {
+	open := indexFirstOpenBrace(block)
+	if open < 0 {
+		return "", false
+	}
+	closeIdx := findMatchingCloseBrace(block, open)
+	if closeIdx <= open {
+		return "", false
+	}
+	inner := block[open+1 : closeIdx]
+	if _, isString := joinQuotedPieces(strings.TrimSpace(inner)); isString {
+		return "", false
+	}
+	return inner, true
 }

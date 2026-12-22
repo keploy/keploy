@@ -536,10 +536,7 @@ type GivenPlaces struct {
 	// answers: its recording holds an answer the word rule reads
 	// (holdsAnswer), where F may have given the application a word.
 	answers bool
-	// fView are the instants of the views of it that F's serves the read
-	// saw gave the application, read as answer is (Order.viewMoments):
-	// under the proven switch only, nil with it off.
-	fView []givenMoment
+	fView   []givenMoment
 }
 
 // PlacesOf is x as the offset rule and the word rule read it among the
@@ -735,6 +732,59 @@ func echoedPair(echoed []echoMatch, p driftedInstant) bool {
 // a place of the call's own test is searched (wordsHeld): holds.
 type answerLists struct{ words, stamped [][]string }
 
+// heldAsID reports whether any idByte token in l holds w as its own id or
+// inside an id sharing another word from others.
+func (l answerLists) heldAsID(w string, others map[string]bool, keep bool) bool {
+	id := len(readings) - 1
+	check := func(list []string) bool {
+		for _, tok := range list {
+			if heldAsID(tok, w, others) {
+				return true
+			}
+		}
+		return false
+	}
+	if id < len(l.words) && check(l.words[id]) {
+		return true
+	}
+	if keep && id < len(l.stamped) && check(l.stamped[id]) {
+		return true
+	}
+	return false
+}
+
+// insideAnotherID reports whether w, a sub-word of an all-changed id in v,
+// appears in g's answers/views only inside unrelated ids (!heldAsID).
+// Checks stamped tokens unconditionally to match g.inAnswer (which always
+// searches g.words, g.stamped, and g.gave).
+func (g givenWords) insideAnotherID(v *valueDrift, w string, recorded bool) bool {
+	side := 1
+	if recorded {
+		side = 0
+	}
+	others, ok := v.idParts[side][w]
+	if !ok {
+		return false
+	}
+	if g.heldAsID(w, others, true) || g.view.heldAsID(w, others, true) {
+		return false
+	}
+	for _, l := range g.views {
+		if l.heldAsID(w, others, true) {
+			return false
+		}
+	}
+	id := len(readings) - 1
+	if id < len(g.gave) {
+		for _, tok := range g.gave[id] {
+			if heldAsID(tok, w, others) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // answerListsOf is x's answer's answerLists, every word a copy, with its
 // words read with its stamps blanked (plain: answerWords(x, false)).
 func (dc *DriftCache) answerListsOf(x Raw) (l answerLists, plain []map[string]bool) {
@@ -905,10 +955,18 @@ func (dc *DriftCache) sameWords(x Raw, words []map[string]bool) []map[string]boo
 	for i := range words {
 		held[i], bad[i] = map[string]bool{}, map[string]bool{}
 	}
+	xb := x.payload()
+	apart := answerApart(xb.fields)
 	// One side's field holding a word: the other's field of its path must
-	// hold it too, or the word is not given there alike.
+	// hold it too, or the word is not given there alike. When the protocol
+	// holds its answer apart from its request (answerApart), compare answer
+	// fields only so changed request bindings do not taint unchanged answer
+	// words.
 	read := func(fields []rawField, text string, other []rawField, otherText string, recorded bool) {
 		for _, f := range fields {
+			if apart && !answerPath(f.path) {
+				continue
+			}
 			own, ok := tokensAt(fields, text, f)
 			if !ok {
 				continue
@@ -932,7 +990,6 @@ func (dc *DriftCache) sameWords(x Raw, words []map[string]bool) []map[string]boo
 			}
 		}
 	}
-	xb := x.payload()
 	read(xb.fields, rec, x.live.payload().fields, live, true)
 	read(x.live.payload().fields, live, xb.fields, rec, false)
 	for i := range words {
@@ -1171,6 +1228,10 @@ type setPlaces struct {
 type viewLists struct {
 	answerLists
 	gave [][]string
+	// same are the words of the recording's answer that this view gave at the
+	// exact same answer fields (DriftCache.sameWords), computed once with the
+	// view so single-view Order.GivenPlaces reads match PlacesOf(x).
+	same [][]string
 	// moments are its answer's instants (viewAnswerMoments), read with its
 	// words so that the set reads the view once (Order.viewMoments).
 	moments []givenMoment
@@ -1256,8 +1317,11 @@ func (o Order) statedWords(m *models.Mock, w givenWords, answers bool) givenWord
 	w.unstated, w.unread, w.gave, w.view, w.views, w.fAfter = !ok, ok && unread, nil, answerLists{}, nil, after
 	// Every serve told as recorded gave the recording itself
 	// (Raw.ServedAsRecorded): keploy reads it, where F gave it before the
-	// call.
+	// call, and every recorded answer word was given identically.
 	w.fRead = ok && !unread && len(loads) == 0 && !after
+	if w.fRead {
+		w.same = w.words
+	}
 	if !ok || unread || len(loads) == 0 {
 		return w
 	}
@@ -1270,8 +1334,11 @@ func (o Order) statedWords(m *models.Mock, w givenWords, answers bool) givenWord
 		}
 		if !recorded && len(loads) == 1 {
 			// The one view, read (Raw.ServedLive): keploy reads it, where
-			// F gave it before the call.
+			// F gave it before the call, and carries its identical answer words.
 			w.gave, w.view, w.fRead = words.gave, words.answerLists, !after
+			if !after {
+				w.same = words.same
+			}
 			return w
 		}
 		views = append(views, words.answerLists)
@@ -1305,7 +1372,16 @@ func (c *setPlaces) viewWords(m *models.Mock, id string, k int, load func() (*mo
 	if !ok {
 		return viewLists{}, false
 	}
-	words := NewDriftCache().viewListsOf(*lv)
+	dc := NewDriftCache()
+	words := dc.viewListsOf(*lv)
+	if recRaw, err := ReadRaw(m, true); err == nil {
+		recRaw.served = true
+		recRaw.live = lv
+		_, plain := dc.answerListsOf(recRaw)
+		for _, same := range dc.sameWords(recRaw, plain) {
+			words.same = append(words.same, sortedWords(same, nil))
+		}
+	}
 	words.moments = viewAnswerMoments(*lv)
 	if c != nil {
 		c.mu.Lock()

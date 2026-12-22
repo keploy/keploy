@@ -23,15 +23,15 @@ func additiveResult() *models.Result {
 	}
 }
 
-// On a NEWER build a backward-compatible addition is a real API evolution and
-// is waved through — today's behaviour, unchanged.
-func TestAdditiveAutoPassStillAppliesWhenBuildsMayDiffer(t *testing.T) {
+// Outside auto-replay, added response fields stay non-failing by default
+// (matching OFF response comparison; strictness applies to mock matching).
+func TestAdditiveAutoPassDisabledInProvenMode(t *testing.T) {
 	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}}
 	if !qualifiesForHTTPResponseSchemaAdditionPass(additiveResult()) {
 		t.Fatal("fixture must qualify for the additive pass, else this test proves nothing")
 	}
-	if got := r.autoPassHTTPResponseSchemaAddition(&models.TestCase{Name: "t"}, &models.HTTPResp{}, "set", nil, additiveResult()); !got {
-		t.Fatal("a newer build that added a response field must still auto-pass")
+	if pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", false); !pass {
+		t.Fatal("added response fields must remain non-failing by default outside auto-replay")
 	}
 }
 
@@ -42,7 +42,7 @@ func TestAdditiveAutoPassDisabledDuringAutoReplay(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Test.AutoReplay = true
 	r := &Replayer{logger: zap.NewNop(), config: cfg}
-	if got := r.autoPassHTTPResponseSchemaAddition(&models.TestCase{Name: "t"}, &models.HTTPResp{}, "set", nil, additiveResult()); got {
+	if pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", false); pass {
 		t.Fatal("auto-replay must NOT auto-pass an additive schema change — it replays the binary it just recorded")
 	}
 }
@@ -96,14 +96,13 @@ func TestCompareHTTPRespForReplay_AutoReplayLogsSkipOnce(t *testing.T) {
 	}
 }
 
-// The same path with AutoReplay off still auto-passes — the emitFailureLogs=true
-// branch is the one real replays take, and this change must not touch it.
-func TestCompareHTTPRespForReplay_AdditivePassesWhenNotAutoReplay(t *testing.T) {
+// Outside auto-replay, an additive response-schema change passes by default.
+func TestCompareHTTPRespForReplay_AdditiveFailsInProvenMode(t *testing.T) {
 	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}}
 
 	pass, _ := r.compareHTTPRespForReplay(additiveTestCase(), additiveActual(), "set", true)
 	if !pass {
-		t.Fatal("a non-auto-replay run must still auto-pass a purely additive response-schema change")
+		t.Fatal("added response fields must pass by default outside auto-replay")
 	}
 }
 

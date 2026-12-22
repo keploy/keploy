@@ -146,14 +146,10 @@ case "$BASE" in
     # refuse before it gets that far.
     mount -t tracefs nodev /sys/kernel/tracing || exit 1
     unset KEPLOY_AGENT_TOKEN KEPLOY_AGENT_INSECURE_NO_AUTH
-    PROVEN=""
-    [ "$CASE" != "$BASE" ] && PROVEN="--proven"
-    # shellcheck disable=SC2086 # $PROVEN is a flag or nothing
-    bash /work/hang_guard.sh -s INT -k 30 120 /work/keploy agent --mode record $PROVEN > "$D/agent-native.log" 2>&1
+    bash /work/hang_guard.sh -s INT -k 30 120 /work/keploy agent --mode record > "$D/agent-native.log" 2>&1
     echo $? > "$D/agent-native.exit"
     echo "agent-native" >> "$D/runs"
-    # shellcheck disable=SC2086 # $PROVEN is a flag or nothing
-    KUBERNETES_SERVICE_HOST=10.96.0.1 bash /work/hang_guard.sh -s INT -k 30 120 /work/keploy agent --is-docker --mode record $PROVEN > "$D/agent-in-cluster.log" 2>&1
+    KUBERNETES_SERVICE_HOST=10.96.0.1 bash /work/hang_guard.sh -s INT -k 30 120 /work/keploy agent --is-docker --mode record > "$D/agent-in-cluster.log" 2>&1
     echo $? > "$D/agent-in-cluster.exit"
     echo "agent-in-cluster" >> "$D/runs"
     exit 0
@@ -285,40 +281,17 @@ no_token_remedies() {
   fi
 }
 
-if half off; then
-check agent-no-token 1 "$NO_TOKEN" --privileged
-no_token_remedies agent-no-token
-check unprivileged 3 "keploy does not have the kernel privileges it needs"
-check no-tracefs 6 "neither debugfs nor tracefs are mounted" --privileged
-# The agent has to have failed on the BTF, not on anything else that exits 1.
-ALSO_SAYS="load kernel spec: load vmlinux: parsing .BTF header" \
-  check bad-btf 1 "the keploy agent exited before it became ready" --privileged
-check agent-no-ipv4 6 "could not find a non-loopback IP for the container" --privileged
-# Mounting over the knob takes CAP_SYS_ADMIN, and a mount AppArmor allows.
-CAPS=(--cap-add BPF --cap-add PERFMON --cap-add NET_ADMIN --cap-add SYS_RESOURCE --cap-add SYS_PTRACE
-  --cap-add SYS_ADMIN --security-opt apparmor=unconfined)
-check docker-unprivileged 3 "keploy does not have the kernel privileges it needs: missing required capabilities" \
-  -e AGENT_EXIT=0
-check docker-sysctl-refused 3 "keploy does not have the kernel privileges it needs: open /proc/sys/kernel/perf_event_paranoid: read-only file system" \
-  "${CAPS[@]}" -e PIN_PARANOID=4 -e PIN_READ_ONLY=1 -e AGENT_EXIT=0
-check docker-sysctl-relaxed 6 "this environment lacks something keploy needs" \
-  "${CAPS[@]}" -e PIN_PARANOID=2 -e PIN_READ_ONLY=1 -e AGENT_EXIT=6
-check docker-3 3 "keploy does not have the kernel privileges it needs" --privileged -e PIN_PARANOID=4 -e AGENT_EXIT=3
-check docker-6 6 "this environment lacks something keploy needs" --privileged -e PIN_PARANOID=4 -e AGENT_EXIT=6
-check docker-0 1 "the keploy agent exited before it became ready" --privileged -e PIN_PARANOID=4 -e AGENT_EXIT=0
-fi
-
 # check_proven <case> <record exit> <what record says> <replay exit> <what
-# replay says> <docker flags...>: the case under the proven switch, as
-# <case>-proven. `keploy test` and `keploy record` (run in every case but a
-# docker one) fail as `keploy mock record` does, on the agent.
+# replay says> <docker flags...>: runs the case as <case>-proven. `keploy test`
+# and `keploy record` (run in every case but a docker one) fail as `keploy mock
+# record` does, on the agent.
 check_proven() {
   local name="$1-proven" run got want says runs expect="mock-record mock-replay test record"
   local want_record=$2 says_record=$3 want_replay=$4 says_replay=$5
   shift 5
   case "$name" in docker-*) expect="mock-record mock-replay" ;; esac
   echo "--- $name: expecting exit $want_replay from its mock replay run and $want_record from the others ---"
-  docker run --rm --network none "$@" -e KEPLOY_PROVEN=1 -e HOSTUID="$(id -u):$(id -g)" \
+  docker run --rm --network none "$@" -e HOSTUID="$(id -u):$(id -g)" \
     -v "$WORK:/work" "$IMAGE" /work/inside.sh "$name" || fail "$name: the container itself failed"
   runs="$(tr '\n' ' ' < "$WORK/$name/runs" 2>/dev/null)"
   [ "${runs% }" = "$expect" ] || fail "$name: ran \"${runs% }\", want \"$expect\""
@@ -334,21 +307,25 @@ check_proven() {
       fail "$name: the $run run's log does not say \"$says\""
   done
   [ -e "$WORK/$name/ran" ] && fail "$name: the test command ran, with no agent to record or replay it"
-  [ -e "$WORK/$name/docker-called" ] && fail "$name: keploy called docker before refusing docker mode under the switch"
+  [ -e "$WORK/$name/docker-called" ] && fail "$name: keploy called docker before refusing docker mode"
   if [ -f "$WORK/$name/perf_event_paranoid" ] && [ "$(cat "$WORK/$name/perf_event_paranoid")" != 4 ]; then
-    fail "$name: keploy changed perf_event_paranoid to $(cat "$WORK/$name/perf_event_paranoid") before refusing docker mode under the switch"
+    fail "$name: keploy changed perf_event_paranoid to $(cat "$WORK/$name/perf_event_paranoid") before refusing docker mode"
   fi
 }
 
 if half on; then
 check agent-no-token-proven 1 "$NO_TOKEN" --privileged
 no_token_remedies agent-no-token-proven
-JUDGES="keploy mock replay under KEPLOY_PROVEN needs a keploy build that judges each test (keploy enterprise)"
-check_proven unprivileged 3 "keploy does not have the kernel privileges it needs" 1 "$JUDGES"
-check_proven no-tracefs 6 "neither debugfs nor tracefs are mounted" 1 "$JUDGES" --privileged
-NATIVELY="keploy mock record with KEPLOY_PROVEN runs the test command natively in this release"
-check_proven docker-unprivileged 1 "$NATIVELY" 1 "$JUDGES" -e AGENT_EXIT=0
-check_proven docker-3 1 "$NATIVELY" 1 "$JUDGES" --privileged -e PIN_PARANOID=4 -e AGENT_EXIT=3
+check_proven unprivileged 3 "keploy does not have the kernel privileges it needs" 3 "keploy does not have the kernel privileges it needs"
+check_proven no-tracefs 6 "neither debugfs nor tracefs are mounted" 6 "neither debugfs nor tracefs are mounted" --privileged
+# The agent has to have failed on the BTF, not on anything else that exits 1.
+ALSO_SAYS="load kernel spec: load vmlinux: parsing .BTF header" \
+  check bad-btf 1 "the keploy agent exited before it became ready" --privileged
+check agent-no-ipv4 6 "could not find a non-loopback IP for the container" --privileged
+NATIVELY_RECORD="keploy mock record runs the test command natively:"
+NATIVELY_REPLAY="keploy mock replay runs the test command natively:"
+check_proven docker-unprivileged 1 "$NATIVELY_RECORD" 1 "$NATIVELY_REPLAY" -e AGENT_EXIT=0
+check_proven docker-3 1 "$NATIVELY_RECORD" 1 "$NATIVELY_REPLAY" --privileged -e PIN_PARANOID=4 -e AGENT_EXIT=3
 fi
 
 rm -rf "$WORK"

@@ -21,12 +21,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"go.keploy.io/server/v3/pkg"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -272,7 +270,6 @@ func TestMockReplayStagesOnlyWhatNoTestOwns(t *testing.T) {
 // advice is keploy test's. Debug is recorded too: keploy test's "strict
 // mock-window containment is on" line is logged at Debug.
 func TestMockReplayStagingPrintsNoStrictWindowNotice(t *testing.T) {
-	require.True(t, pkg.IsStrictMockWindow(true), "precondition: the strict window is on in this process")
 	a, _ := diskReplayAgent(t)
 	core, logs := observer.New(zap.DebugLevel)
 	a.logger = zap.New(core)
@@ -296,34 +293,26 @@ func TestMockReplayStagingPrintsNoStrictWindowNotice(t *testing.T) {
 func TestMockReplayHoldsAsMuchWithTheStrictWindowOff(t *testing.T) {
 	const child = "KEPLOY_TEST_STRICT_OFF_CHILD"
 	if os.Getenv(child) == "1" {
-		require.False(t, pkg.IsStrictMockWindow(true), "precondition: KEPLOY_STRICT_MOCK_WINDOW=0 turns the strict window off in this process")
 		replaysOneTestsRecordingsAtATime(t, true)
 		return
 	}
 	t.Run("config", func(t *testing.T) {
 		replaysOneTestsRecordingsAtATime(t, false)
 	})
-	// Only keploy mock replay's agent under the switch keeps the store with
-	// the strict window off: keploy test's lax filter reads every per-test
-	// mock for each test, and with the switch off the agent is main's.
+	// Under unconditional proven mode every agent keeps the on-disk per-test
+	// mock store regardless of StrictMockWindow, MockMode, or Mode.
 	t.Run("only mock replay's agent", func(t *testing.T) {
 		for _, c := range []struct {
-			name           string
-			proven, mockMd bool
-			mode           models.Mode
-			wantDisk       bool
+			name     string
+			mockMd   bool
+			mode     models.Mode
+			wantDisk bool
 		}{
-			{"mock replay", true, true, models.MODE_TEST, true},
-			{"keploy test", true, false, models.MODE_TEST, false},
-			{"mock record", true, true, models.MODE_RECORD, false},
-			{"switch off", false, true, models.MODE_TEST, false},
+			{"mock replay", true, models.MODE_TEST, true},
+			{"keploy test", false, models.MODE_TEST, true},
+			{"mock record", true, models.MODE_RECORD, true},
 		} {
 			t.Run(c.name, func(t *testing.T) {
-				if c.proven {
-					t.Setenv(provenswitch.Env, "1")
-				} else {
-					t.Setenv(provenswitch.Env, "0")
-				}
 				a := strictAgent(false)
 				a.config.Agent.MockMode = c.mockMd
 				a.config.Agent.Mode = c.mode
@@ -333,8 +322,7 @@ func TestMockReplayHoldsAsMuchWithTheStrictWindowOff(t *testing.T) {
 				if disk != nil {
 					t.Cleanup(func() { _ = disk.Close() })
 				}
-				// An enabling KEPLOY_STRICT_MOCK_WINDOW keeps it for every agent.
-				require.Equal(t, c.wantDisk || pkg.IsStrictMockWindow(false), disk != nil, "on-disk store kept")
+				require.Equal(t, c.wantDisk, disk != nil, "on-disk store kept")
 			})
 		}
 	})
@@ -576,7 +564,6 @@ func TestMockReplayAnswersTheCallAfterTheLastTest(t *testing.T) {
 // names its run's clock, so it bounds that clock alone (the agent hands the
 // proxy the scope table), never the older run's.
 func TestMockReplayAnswersAnOlderRunsCallAfterTheLastTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	a, p := diskReplayAgent(t)
 	on := func(clock string, m *models.Mock) *models.Mock {
 		m.Origin = &models.Origin{Clock: clock}

@@ -163,7 +163,6 @@ func TestADeclaredClockIsCheckedInARecordingNoLearningRead(t *testing.T) {
 		{name: "strict: a test's own place learned with its range and form, in the window", sources: both, own: true, learned: rangedForm, lastUsed: now, updated: recAt},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", "1")
 			m, call := patTouch(recAt)
 			m.Spec.Clocks = c.learned
 			if c.recording != nil {
@@ -183,7 +182,7 @@ func TestADeclaredClockIsCheckedInARecordingNoLearningRead(t *testing.T) {
 			in.arrived = base.Add(2 * time.Second)
 			db := sourcedDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}, sources: map[string][]models.DeclaredSource{"mock-220": c.sources},
 				background: map[string]bool{"mock-220": !c.own}, timeForm: c.timeForm}
-			ok, stub, diag, err := newHTTP().match(clockConn(true, base), in, db, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+			ok, stub, diag, err := newHTTP().match(clockConn(true, base), in, db, models.ProvenFlakyHeaderNoise(), nil, nil, true)
 			if err != nil {
 				t.Fatalf("match: %v", err)
 			}
@@ -220,14 +219,6 @@ func TestADeclaredClockIsReadUnderTheProvenSwitchOnly(t *testing.T) {
 	db := sourcedDb{mockMemDb: &mockMemDb{}, sources: map[string][]models.DeclaredSource{
 		"mock-220": {{Rule: "pat-last-used-at", Kind: models.DeclaredSourceClock, Field: "body.data.lastUsedAt", Clock: plain}},
 	}, background: map[string]bool{"mock-220": true}}
-	t.Setenv("KEPLOY_PROVEN", "")
-	if got := clocksWith(m, declaredIn(db)); len(got) != 0 {
-		t.Fatalf("switch off: %v; want none", got)
-	}
-	if got := declaredClockFields(m, declaredIn(db)); len(got) != 0 {
-		t.Fatalf("switch off: declared fields %v; want none", got)
-	}
-	t.Setenv("KEPLOY_PROVEN", "1")
 	if got := clocksWith(m, declaredIn(db)); len(got) != 1 || got["body.data.lastUsedAt"] != (models.ClockOffset{Res: time.Second}) {
 		t.Fatalf("switch on: %v; want body.data.lastUsedAt at a cut of 1s", got)
 	}

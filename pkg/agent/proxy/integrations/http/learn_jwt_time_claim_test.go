@@ -273,7 +273,6 @@ func TestAJWTsTimeClaimsLearnedByFormAreCheckedAtReplay(t *testing.T) {
 		{name: "times moved, a content type of another parameter", token: claimJWT(hs256Head, moved, liveSig), header: map[string]string{"Content-Type": "application/json; charset=utf-8"}, timeForm: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", "1")
 			rm := *m
 			body := notifyBody(c.token)
 			if c.body != "" {
@@ -291,7 +290,7 @@ func TestAJWTsTimeClaimsLearnedByFormAreCheckedAtReplay(t *testing.T) {
 			for k, v := range c.headerPats {
 				hn[k] = v
 			}
-			ok, stub, diag, err := newHTTP().match(clockConn(true, base), in, db, hn, c.bodyPats, nil, true, false, false, true, true)
+			ok, stub, diag, err := newHTTP().match(clockConn(true, base), in, db, hn, c.bodyPats, nil, true)
 			if err != nil {
 				t.Fatalf("match: %v", err)
 			}
@@ -447,7 +446,6 @@ func TestAJWTInAFormOrMultipartFieldIsCheckedByItsClaimTimes(t *testing.T) {
 				}
 				for _, c := range cases {
 					t.Run(c.name, func(t *testing.T) {
-						t.Setenv("KEPLOY_PROVEN", "1")
 						rm := *m
 						grant := jwtBearer
 						if c.grant != "" {
@@ -461,7 +459,7 @@ func TestAJWTInAFormOrMultipartFieldIsCheckedByItsClaimTimes(t *testing.T) {
 						in.arrived = base.Add(2 * time.Second)
 						db := sourcedDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{&rm}, updateUnFilteredReturn: true}, timeForm: c.timeForm,
 							sources: map[string][]models.DeclaredSource{rm.Name: c.sources}}
-						ok, stub, diag, err := newHTTP().match(clockConn(true, base), in, db, models.ProvenFlakyHeaderNoise(), c.bodyPats, nil, true, false, false, true, true)
+						ok, stub, diag, err := newHTTP().match(clockConn(true, base), in, db, models.ProvenFlakyHeaderNoise(), c.bodyPats, nil, true)
 						if err != nil {
 							t.Fatalf("match: %v", err)
 						}
@@ -651,7 +649,6 @@ func TestAClockRuleBarredJSONFieldNamesItsRule(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", "1")
 			m, call := patTouch(recAt)
 			m.Spec.ReqBodyNoise = map[string][]string{"body.data.lastUsedAt": {}}
 			in := call(now, recAt)
@@ -665,7 +662,7 @@ func TestAClockRuleBarredJSONFieldNamesItsRule(t *testing.T) {
 				background: map[string]bool{"mock-220": c.background},
 				timeForm:   true,
 			}
-			ok, _, diag, err := newHTTP().match(clockConn(true, base), in, db, models.ProvenFlakyHeaderNoise(), c.bodyPats, nil, true, false, false, true, true)
+			ok, _, diag, err := newHTTP().match(clockConn(true, base), in, db, models.ProvenFlakyHeaderNoise(), c.bodyPats, nil, true)
 			if err != nil {
 				t.Fatalf("match: %v", err)
 			}

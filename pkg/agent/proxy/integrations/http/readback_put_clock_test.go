@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // kpStamped is the key record with its stamps read of the application's
@@ -25,10 +24,9 @@ func kpStamped(by, nano string, at time.Time) string {
 // rules at the PUT's createdAt and updatedAt (api-server's), under the time
 // default: recorded, the record is stamped 120 ms into the test; in this
 // run, ten minutes later, at the same point of the test.
-func kpStampRun(t *testing.T, proven string) *learnDb {
+func kpStampRun(t *testing.T, _ string) *learnDb {
 	t.Helper()
 	h, _, opts := learnOn(t)
-	t.Setenv(provenswitch.Env, proven)
 	n := h.newLearnNoise(opts, nil, nil)
 	n.sources = func(mock string) []models.DeclaredSource {
 		if mock != "mock-0" {
@@ -93,39 +91,35 @@ func kpStampRun(t *testing.T, proven string) *learnDb {
 // every later replay. No variable is bound at a place the PUT checks as a
 // clock, and those checks stay.
 func TestReadBackLeavesAPutsClockStampsToTheirCheck(t *testing.T) {
-	for _, proven := range []string{"1", "0"} {
-		t.Run("proven="+proven, func(t *testing.T) {
-			db := kpStampRun(t, proven)
-			put, get := db.consumed[0], db.consumed[1]
-			for _, f := range []string{"body.data.createdAt", "body.data.updatedAt", "body.data.expiresAt"} {
-				if _, ok := put.Spec.Clocks[f]; !ok {
-					t.Fatalf("the PUT learned no read of the clock at %s: %v", f, put.Spec.Clocks)
-				}
+	db := kpStampRun(t, "1")
+	put, get := db.consumed[0], db.consumed[1]
+	for _, f := range []string{"body.data.createdAt", "body.data.updatedAt", "body.data.expiresAt"} {
+		if _, ok := put.Spec.Clocks[f]; !ok {
+			t.Fatalf("the PUT learned no read of the clock at %s: %v", f, put.Spec.Clocks)
+		}
+	}
+	for mock, vars := range get.Spec.LearnedBinds() {
+		for name, v := range vars {
+			if _, clock := put.Spec.Clocks[v.Bind]; mock == put.Name && clock {
+				t.Fatalf("the GET binds %s at the PUT's %s, a place the PUT checks as a read of the clock", name, v.Bind)
 			}
-			for mock, vars := range get.Spec.LearnedBinds() {
-				for name, v := range vars {
-					if _, clock := put.Spec.Clocks[v.Bind]; mock == put.Name && clock {
-						t.Fatalf("the GET binds %s at the PUT's %s, a place the PUT checks as a read of the clock", name, v.Bind)
-					}
-				}
-			}
-			answered := map[string]bool{}
-			for _, v := range get.Spec.Learned() {
-				for _, a := range v.Answer {
-					answered[a] = true
-				}
-			}
-			for _, f := range []string{"body.data.data.createdAt", "body.data.data.updatedAt", "body.data.data.expiresAt"} {
-				if answered[f] {
-					t.Fatalf("the GET answers %s with a variable, want it as recorded", f)
-				}
-			}
-			for _, f := range []string{"body.data.data.createdBy", "body.data.data.name#6"} {
-				if !answered[f] {
-					t.Fatalf("the GET answers %v, want %s read back from the PUT", answered, f)
-				}
-			}
-		})
+		}
+	}
+	answered := map[string]bool{}
+	for _, v := range get.Spec.Learned() {
+		for _, a := range v.Answer {
+			answered[a] = true
+		}
+	}
+	for _, f := range []string{"body.data.data.createdAt", "body.data.data.updatedAt", "body.data.data.expiresAt"} {
+		if answered[f] {
+			t.Fatalf("the GET answers %s with a variable, want it as recorded", f)
+		}
+	}
+	for _, f := range []string{"body.data.data.createdBy", "body.data.data.name#6"} {
+		if !answered[f] {
+			t.Fatalf("the GET answers %v, want %s read back from the PUT", answered, f)
+		}
 	}
 }
 

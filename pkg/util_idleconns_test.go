@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -135,7 +134,6 @@ func TestATestRequestsStreamClosedBeforeItsEndClosesWithItsRestCome(t *testing.T
 // Under the proven switch with no apiTimeout the answer watch wraps the body
 // (answerBody, answerReader); its Close reaches connClosingBody all the same.
 func TestATestRequestsConnectionClosesUnderTheAnswerWatch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, stream := range []bool{false, true} {
 		url, closed := keepAliveApp(t, stream, false, http.StatusOK)
 		test := &models.TestCase{Name: "t", Kind: models.HTTP, HTTPReq: models.HTTPReq{Method: "GET", URL: url + "/x", Header: map[string]string{"Connection": "keep-alive"}}}

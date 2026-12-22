@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -165,17 +164,6 @@ func psCase(recBody, liveBody string, recHeader, liveHeader map[string]string, s
 	return tc, &models.HTTPResp{StatusCode: status, Header: liveHeader, Body: liveBody}
 }
 
-// eachSwitch runs a row with the proven switch off and on: the grammar is the
-// same under both.
-func eachSwitch(t *testing.T, row func(t *testing.T)) {
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			row(t)
-		})
-	}
-}
-
 func psMatch(tc *models.TestCase, live *models.HTTPResp) bool {
 	ok, _ := Match(tc, live, nil, false, false, zap.NewNop(), false, WithAutoHeaderNoise(true))
 	return ok
@@ -241,16 +229,14 @@ func TestMatch_PresignedURLSignedWithTheStandInSecretMatches(t *testing.T) {
 	}
 	for _, r := range rows {
 		t.Run(r.name, func(t *testing.T) {
-			eachSwitch(t, func(t *testing.T) {
-				tc, actual := r.tc(t)
-				if tc.HTTPResp.Body == actual.Body && tc.HTTPResp.Header["Location"] == actual.Header["Location"] {
-					t.Fatal("the row compares nothing that differs")
-				}
-				if !psMatch(tc, actual) {
-					t.Fatalf("a presigned URL that differs only in its signature and session token failed\nrecorded: %s %v\nreplayed: %s %v",
-						tc.HTTPResp.Body, tc.HTTPResp.Header, actual.Body, actual.Header)
-				}
-			})
+			tc, actual := r.tc(t)
+			if tc.HTTPResp.Body == actual.Body && tc.HTTPResp.Header["Location"] == actual.Header["Location"] {
+				t.Fatal("the row compares nothing that differs")
+			}
+			if !psMatch(tc, actual) {
+				t.Fatalf("a presigned URL that differs only in its signature and session token failed\nrecorded: %s %v\nreplayed: %s %v",
+					tc.HTTPResp.Body, tc.HTTPResp.Header, actual.Body, actual.Header)
+			}
 		})
 	}
 }
@@ -281,16 +267,14 @@ func TestMatch_PresignedURLStillComparesEverythingButTheSignature(t *testing.T) 
 	}
 	for name, liveURL := range rows {
 		t.Run(name, func(t *testing.T) {
-			eachSwitch(t, func(t *testing.T) {
-				tc, actual := psCase(jsonBody(t, map[string]string{"url": recURL}), jsonBody(t, map[string]string{"url": liveURL}), nil, nil, 200)
-				if psMatch(tc, actual) {
-					t.Fatalf("a presigned URL with %s matched the recording's", name)
-				}
-				tc, actual = psCase("", "", map[string]string{"Location": recURL}, map[string]string{"Location": liveURL}, 302)
-				if psMatch(tc, actual) {
-					t.Fatalf("a Location header's presigned URL with %s matched the recording's", name)
-				}
-			})
+			tc, actual := psCase(jsonBody(t, map[string]string{"url": recURL}), jsonBody(t, map[string]string{"url": liveURL}), nil, nil, 200)
+			if psMatch(tc, actual) {
+				t.Fatalf("a presigned URL with %s matched the recording's", name)
+			}
+			tc, actual = psCase("", "", map[string]string{"Location": recURL}, map[string]string{"Location": liveURL}, 302)
+			if psMatch(tc, actual) {
+				t.Fatalf("a Location header's presigned URL with %s matched the recording's", name)
+			}
 		})
 	}
 }
@@ -316,12 +300,10 @@ func TestMatch_APresignedURLOutsideTheGrammarIsComparedWhole(t *testing.T) {
 	}
 	for name, urls := range rows {
 		t.Run(name, func(t *testing.T) {
-			eachSwitch(t, func(t *testing.T) {
-				tc, actual := psCase(jsonBody(t, map[string]string{"url": urls[0]}), jsonBody(t, map[string]string{"url": urls[1]}), nil, nil, 200)
-				if psMatch(tc, actual) {
-					t.Fatalf("two URLs with %s, differing only in their signature and token, matched", name)
-				}
-			})
+			tc, actual := psCase(jsonBody(t, map[string]string{"url": urls[0]}), jsonBody(t, map[string]string{"url": urls[1]}), nil, nil, 200)
+			if psMatch(tc, actual) {
+				t.Fatalf("two URLs with %s, differing only in their signature and token, matched", name)
+			}
 		})
 	}
 }
@@ -331,13 +313,11 @@ func TestMatch_ASigV4APresignedURLIsComparedWhole(t *testing.T) {
 	sigV4A := func(u string) string {
 		return strings.Replace(u, "X-Amz-Algorithm=AWS4-HMAC-SHA256", "X-Amz-Algorithm=AWS4-ECDSA-P256-SHA256", 1)
 	}
-	eachSwitch(t, func(t *testing.T) {
-		tc, actual := psCase(jsonBody(t, map[string]string{"url": sigV4A(presign(psDefaults(psSecret, psToken)))}),
-			jsonBody(t, map[string]string{"url": sigV4A(presign(psDefaults(psStandIn, psTokenAlt)))}), nil, nil, 200)
-		if psMatch(tc, actual) {
-			t.Fatal("a SigV4A URL with another signature and token matched")
-		}
-	})
+	tc, actual := psCase(jsonBody(t, map[string]string{"url": sigV4A(presign(psDefaults(psSecret, psToken)))}),
+		jsonBody(t, map[string]string{"url": sigV4A(presign(psDefaults(psStandIn, psTokenAlt)))}), nil, nil, 200)
+	if psMatch(tc, actual) {
+		t.Fatal("a SigV4A URL with another signature and token matched")
+	}
 }
 
 // No false green for a presigned POST: its fields and its policy's conditions
@@ -378,27 +358,23 @@ func TestMatch_PresignedPOSTStillComparesItsPolicyAndFields(t *testing.T) {
 
 	for name, live := range rows {
 		t.Run(name, func(t *testing.T) {
-			eachSwitch(t, func(t *testing.T) {
-				tc, actual := psCase(jsonBody(t, rec), jsonBody(t, live), nil, nil, 200)
-				if psMatch(tc, actual) {
-					t.Fatalf("a presigned POST with %s matched the recording's", name)
-				}
-			})
+			tc, actual := psCase(jsonBody(t, rec), jsonBody(t, live), nil, nil, 200)
+			if psMatch(tc, actual) {
+				t.Fatalf("a presigned POST with %s matched the recording's", name)
+			}
 		})
 	}
 
 	// An object that is no presigned POST's form, here one with no
 	// X-Amz-Algorithm, is compared whole: its signature and token differ.
 	t.Run("a form with no algorithm", func(t *testing.T) {
-		eachSwitch(t, func(t *testing.T) {
-			r := presignPost(t, psDefaults(psSecret, psToken), "user-7/avatar.png", false)
-			l := presignPost(t, psDefaults(psStandIn, psTokenAlt), "user-7/avatar.png", false)
-			delete(r["fields"].(map[string]interface{}), "X-Amz-Algorithm")
-			delete(l["fields"].(map[string]interface{}), "X-Amz-Algorithm")
-			tc, actual := psCase(jsonBody(t, r), jsonBody(t, l), nil, nil, 200)
-			if psMatch(tc, actual) {
-				t.Fatal("an object that is no presigned POST's form matched with another signature and token")
-			}
-		})
+		r := presignPost(t, psDefaults(psSecret, psToken), "user-7/avatar.png", false)
+		l := presignPost(t, psDefaults(psStandIn, psTokenAlt), "user-7/avatar.png", false)
+		delete(r["fields"].(map[string]interface{}), "X-Amz-Algorithm")
+		delete(l["fields"].(map[string]interface{}), "X-Amz-Algorithm")
+		tc, actual := psCase(jsonBody(t, r), jsonBody(t, l), nil, nil, 200)
+		if psMatch(tc, actual) {
+			t.Fatal("an object that is no presigned POST's form matched with another signature and token")
+		}
 	})
 }

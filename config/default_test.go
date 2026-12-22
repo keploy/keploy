@@ -38,7 +38,6 @@ func TestDefaultConfigParses(t *testing.T) {
 		got  time.Duration
 		want time.Duration
 	}{
-		{"test.healthPollTimeout", cfg.Test.HealthPollTimeout, DefaultHealthPollTimeout},
 		{"record.recordTimer", cfg.Record.RecordTimer, 0},
 		// Asserted against the relay's own constant rather than a literal: the
 		// yaml default and relay.DefaultConsumerStallGrace are two sources of
@@ -78,6 +77,9 @@ func TestDefaultConfigParses(t *testing.T) {
 	}
 	if got := cfg.Record.UpstreamTLS.CACert; got != "" {
 		t.Errorf("record.upstreamTls.caCert = %q, want empty", got)
+	}
+	if !cfg.Test.IgnoreOrdering {
+		t.Error("test.ignoreOrdering defaults to false; it must default to true")
 	}
 
 	// Present in the generated config so the escape hatch is

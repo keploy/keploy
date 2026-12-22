@@ -2,7 +2,7 @@ package integrations
 
 import "go.keploy.io/server/v3/pkg/models"
 
-// OnceChains is an optional MockMemDb capability under the proven switch:
+// OnceChains is an optional MockMemDb capability :
 // where a recording stands in the once series keploy mock replay's scope
 // table names (models.ScopeTableReq.Series and Once), in placement order. A
 // declared rule's once series is its chain, the calls the application made

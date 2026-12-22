@@ -141,7 +141,7 @@ starve_docker || { echo "::error::could not starve the Docker daemon of CPU"; ex
 echo "starved: $STARVED"
 
 echo "== 1. recording, Docker starved =="
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$RECORD_BIN" record -c "docker run --rm --name $NAME $STARVED_APP -p $APP:$APP $IMAGE" --container-name "$NAME" \
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "docker run --rm --name $NAME $STARVED_APP -p $APP:$APP $IMAGE" --container-name "$NAME" \
     --generateGithubActions=false --disable-tele >record.log 2>&1 </dev/null &
 REC_PID=$!
 # The port is the agent's (keploy moves -p to it), so it accepts before the
@@ -164,7 +164,7 @@ replay() {
     local name=$1 before
     shift
     before="$(newest_run)"
-    sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" test -c "docker run --rm --name $NAME $* -p $APP:$APP $IMAGE" --container-name "$NAME" \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "docker run --rm --name $NAME $* -p $APP:$APP $IMAGE" --container-name "$NAME" \
         --delay 2 --generateGithubActions=false --disable-tele >"$name.log" 2>&1 </dev/null
     RC=$?
     verify_ran 1 "$name.log" || FAIL=$((FAIL + 1))

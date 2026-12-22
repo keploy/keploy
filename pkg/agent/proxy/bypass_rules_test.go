@@ -22,7 +22,6 @@ import (
 	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -464,7 +463,6 @@ func TestKeployRecordPassesAServerFirstConnectionARuleCannotDecideThrough(t *tes
 		{"the port learned not to speak MySQL", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			resetBypassRulesWarned(t)
 			served := make(chan string, 8)
 			addr, conns, _ := acceptingServer(t, smtpServer(served))

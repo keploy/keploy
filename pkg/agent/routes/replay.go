@@ -16,7 +16,6 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"go.keploy.io/server/v3/pkg/agent/ids"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -51,7 +50,7 @@ func (a *Agent) MockOutgoing(w http.ResponseWriter, r *http.Request) {
 }
 
 // clientTestsReader says whether the agent's learn step reads its tests as
-// keploy mock's client tests (proven switch).
+// keploy mock's client tests (exact serving).
 type clientTestsReader interface {
 	ReadsClientTests() bool
 }
@@ -85,7 +84,7 @@ func (a *Agent) GetConsumedMocks(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if r.URL.Query().Get(models.SetEndReadQuery) == "1" {
 		// The read of what was consumed after a set's last test, with the
-		// proven switch off (models.WithSetEndRead).
+		// older recordings (models.WithSetEndRead).
 		ctx = models.WithSetEndRead(ctx)
 	}
 	consumedMocks, err := a.svc.GetConsumedMocks(ctx)
@@ -119,7 +118,7 @@ func (a *Agent) GetMockErrors(w http.ResponseWriter, r *http.Request) {
 	}
 	// An incomplete read still hands back what was read, as the body every
 	// client decodes, and says it is incomplete in a header (see
-	// Proxy.GetMockErrors), with the proven switch on or off.
+	// Proxy.GetMockErrors).
 	if err != nil {
 		w.Header().Set(models.UnmatchedCallsUnreadHeader, headerSafe(err.Error()))
 	}
@@ -256,10 +255,10 @@ func (a *Agent) StoreMocks(w http.ResponseWriter, r *http.Request) {
 		writeErr(http.StatusInternalServerError, err)
 		return
 	}
-	// Under the proven switch, an agent that serves a test the recordings it
+	// an agent that serves a test the recordings it
 	// shares with the tests that ran beside it says so (a header, which a
 	// client that predates it never reads): the client sends them only then.
-	if s, ok := a.svc.(interface{ ServesExactConcurrent() bool }); ok && provenswitch.On() && s.ServesExactConcurrent() {
+	if s, ok := a.svc.(interface{ ServesExactConcurrent() bool }); ok && s.ServesExactConcurrent() {
 		w.Header().Set(models.ExactConcurrentHeader, models.ExactConcurrentServes)
 	}
 	w.WriteHeader(http.StatusOK)
@@ -289,7 +288,7 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 
 	// A test set's staging and exact serving's pool call begin no test
 	// (BeginsTestVariables below): values they gave would be bound nowhere.
-	if provenswitch.On() && !updateParamsReq.FilterParams.BeginsTestVariables() && len(updateParamsReq.FilterParams.Variables) > 0 {
+	if !updateParamsReq.FilterParams.BeginsTestVariables() && len(updateParamsReq.FilterParams.Variables) > 0 {
 		respondAgent(w, r, http.StatusUnprocessableEntity, errors.New("a filter that stages a test set or serves the pool between test cases begins no test, and gives no values to bind"))
 		return
 	}
@@ -319,7 +318,7 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 				zap.Strings("dropped_headers", fresh))
 		}
 	}
-	// Under the proven switch a test case's mock filter a client sends
+	// a test case's mock filter a client sends
 	// starts a test: keploy test sends one per test case, before the test
 	// case is sent, so a test case begins with none of the previous test
 	// case's variables bound (the run's stay: MockManager.NewVariableSet).
@@ -332,7 +331,7 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 	// set's variables began at its Mock, and what its start-up binds after
 	// the staging is the run's, which every test of the set reads
 	// (MockFilterParams.BeginsTestVariables).
-	opens := provenswitch.On() && updateParamsReq.FilterParams.BeginsTestVariables()
+	opens := updateParamsReq.FilterParams.BeginsTestVariables()
 	opener, oneStep := a.svc.(testCaseOpener)
 	if opens && !oneStep {
 		// An agent that cannot open a test case in one step opens none whose
@@ -416,7 +415,7 @@ type mockWindowSayer interface {
 // agent does not hold (models.ConsumedSyncResync).
 var errConsumedResync = errors.New("the agent does not hold the consumed history this filter builds on; send the whole history")
 
-// testCaseOpener opens a keploy test case in one step (proven switch): its
+// testCaseOpener opens a keploy test case in one step (exact serving): its
 // mock filter applies, and the test's variables begin with the values its
 // request gave bound, as its mocks go live.
 type testCaseOpener interface {
@@ -424,18 +423,18 @@ type testCaseOpener interface {
 }
 
 // testRequestReader says whether the agent's OpenTestCase hands the test
-// case's request its filter carries to the learn step (proven switch).
+// case's request its filter carries to the learn step (exact serving).
 type testRequestReader interface {
 	ReadsTestRequest() bool
 }
 
 // variableStarter begins a test's variables with the values its test case's
-// request gave bound (proven switch).
+// request gave bound (exact serving).
 type variableStarter interface {
 	StartTestVariables(given []models.VariableBinding) error
 }
 
-// testVariables is the agent's side of a test's variables (proven switch).
+// testVariables is the agent's side of a test's variables (exact serving).
 type testVariables interface {
 	variableStarter
 	TestVariables() ([]models.VariableBinding, bool)
@@ -464,11 +463,10 @@ func refuseOpen(w http.ResponseWriter, r *http.Request, logger *zap.Logger, err 
 }
 
 // HandleTestVariables answers GET /agent/variables: the test variables the
-// current test has bound, under the proven switch (a 404 without it, as
-// before the switch existed).
+// current test has bound, (a 404 without it, as before existed).
 func (a *Agent) HandleTestVariables(w http.ResponseWriter, r *http.Request) {
 	s, ok := a.svc.(testVariables)
-	if !provenswitch.On() || !ok {
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}

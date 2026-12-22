@@ -16,7 +16,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -64,7 +63,7 @@ func makeHTTPRespMock(name, method, host, path string, headers map[string]string
 
 // TestPass1AbsentHeaderFallback_LifecycleAndWrappers verifies:
 //   - default OFF;
-//   - enabled only when KEPLOY_PROVEN="" and a test window is active;
+//   - enabled only when opted in and a test window is active;
 //   - cleared on CloseActiveTestWindow, staging clear, next-test-without-flag,
 //     and ResetForReplaySession;
 //   - forwarded through scopedMockDb and heldScope (failing closed when moved);
@@ -72,94 +71,87 @@ func makeHTTPRespMock(name, method, host, path string, headers map[string]string
 func TestPass1AbsentHeaderFallback_LifecycleAndWrappers(t *testing.T) {
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
 
-			mm := NewMockManager(nil, nil, zap.NewNop())
-			t.Cleanup(mm.Close)
+	if mm.TolerateAbsentHeaderKeys() {
+		t.Fatal("default TolerateAbsentHeaderKeys() = true, want false")
+	}
 
-			if mm.TolerateAbsentHeaderKeys() {
-				t.Fatal("default TolerateAbsentHeaderKeys() = true, want false")
-			}
+	// Flag set without an active test window MUST stay false.
+	mm.SetOpenTestAbsentHeaderRules("test-1", nil, nil, nil, nil, true)
+	if mm.TolerateAbsentHeaderKeys() {
+		t.Fatal("TolerateAbsentHeaderKeys() = true with no open test window, want false")
+	}
 
-			// Flag set without an active test window MUST stay false.
-			mm.SetOpenTestAbsentHeaderRules("test-1", nil, nil, nil, nil, true)
-			if mm.TolerateAbsentHeaderKeys() {
-				t.Fatal("TolerateAbsentHeaderKeys() = true with no open test window, want false")
-			}
+	mk := makeHTTPRespMock("m-1", "GET", "api.local", "/v1/items", map[string]string{"X-Apm-Span": "1"}, "", `{"v":1}`, nil, models.LifetimePerTest, t0)
+	mm.SetMocksWithWindow([]*models.Mock{mk}, nil, t0.Add(-time.Second), t0.Add(time.Second))
+	mm.SetOpenTestAbsentHeaderRules("test-1", nil, nil, nil, nil, true)
 
-			mk := makeHTTPRespMock("m-1", "GET", "api.local", "/v1/items", map[string]string{"X-Apm-Span": "1"}, "", `{"v":1}`, nil, models.LifetimePerTest, t0)
-			mm.SetMocksWithWindow([]*models.Mock{mk}, nil, t0.Add(-time.Second), t0.Add(time.Second))
-			mm.SetOpenTestAbsentHeaderRules("test-1", nil, nil, nil, nil, true)
+	if !mm.TolerateAbsentHeaderKeys() {
+		t.Fatal("TolerateAbsentHeaderKeys() = false, want true")
+	}
 
-			wantActive := proven == ""
-			if got := mm.TolerateAbsentHeaderKeys(); got != wantActive {
-				t.Fatalf("TolerateAbsentHeaderKeys() = %v, want %v", got, wantActive)
-			}
+	// scopedMockDb forwards both TolerateAbsentHeaderKeys and IsExplicitWorkerOrStartup.
+	mm.SetExplicitWorkerStartupMocks([]string{"worker-1", "startup-1"})
+	scoped := &scopedMockDb{MockMemDb: mm}
+	if !scoped.TolerateAbsentHeaderKeys() {
+		t.Fatal("scopedMockDb.TolerateAbsentHeaderKeys() = false, want true")
+	}
+	if !scoped.IsExplicitWorkerOrStartup("worker-1") || !scoped.IsExplicitWorkerOrStartup("startup-1") {
+		t.Fatal("scopedMockDb did not forward IsExplicitWorkerOrStartup for explicit names")
+	}
+	if scoped.IsExplicitWorkerOrStartup("unnamed-session") {
+		t.Fatal("scopedMockDb admitted unnamed session mock as explicit worker/startup")
+	}
 
-			// scopedMockDb forwards both TolerateAbsentHeaderKeys and IsExplicitWorkerOrStartup.
-			mm.SetExplicitWorkerStartupMocks([]string{"worker-1", "startup-1"})
-			scoped := &scopedMockDb{MockMemDb: mm}
-			if got := scoped.TolerateAbsentHeaderKeys(); got != wantActive {
-				t.Fatalf("scopedMockDb.TolerateAbsentHeaderKeys() = %v, want %v", got, wantActive)
-			}
-			if !scoped.IsExplicitWorkerOrStartup("worker-1") || !scoped.IsExplicitWorkerOrStartup("startup-1") {
-				t.Fatal("scopedMockDb did not forward IsExplicitWorkerOrStartup for explicit names")
-			}
-			if scoped.IsExplicitWorkerOrStartup("unnamed-session") {
-				t.Fatal("scopedMockDb admitted unnamed session mock as explicit worker/startup")
-			}
+	// heldScope forwards while staging matches and fails closed once staging moves.
+	call := mm.MarkCallRound()
+	heldDb, _ := mm.HoldToRound(call)
+	if !integrations.TolerateAbsentHeaderKeysFor(heldDb) {
+		t.Fatal("heldScope.TolerateAbsentHeaderKeys() = false, want true")
+	}
+	if !integrations.IsExplicitWorkerOrStartupFor(heldDb, "worker-1") {
+		t.Fatal("heldScope did not forward IsExplicitWorkerOrStartup")
+	}
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Second))
+	mm.SetOpenTestAbsentHeaderRules("test-after-stage", nil, nil, nil, nil, true)
+	if integrations.TolerateAbsentHeaderKeysFor(heldDb) {
+		t.Fatal("heldScope.TolerateAbsentHeaderKeys() must fail closed after staging moves")
+	}
+	if integrations.IsExplicitWorkerOrStartupFor(heldDb, "worker-1") {
+		t.Fatal("heldScope.IsExplicitWorkerOrStartup() must fail closed after staging moves")
+	}
 
-			// heldScope forwards while staging matches and fails closed once staging moves.
-			call := mm.MarkCallRound()
-			heldDb, _ := mm.HoldToRound(call)
-			if got := integrations.TolerateAbsentHeaderKeysFor(heldDb); got != wantActive {
-				t.Fatalf("heldScope.TolerateAbsentHeaderKeys() = %v, want %v", got, wantActive)
-			}
-			if !integrations.IsExplicitWorkerOrStartupFor(heldDb, "worker-1") {
-				t.Fatal("heldScope did not forward IsExplicitWorkerOrStartup")
-			}
-			mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Second))
-			mm.SetOpenTestAbsentHeaderRules("test-after-stage", nil, nil, nil, nil, true)
-			if integrations.TolerateAbsentHeaderKeysFor(heldDb) {
-				t.Fatal("heldScope.TolerateAbsentHeaderKeys() must fail closed after staging moves")
-			}
-			if integrations.IsExplicitWorkerOrStartupFor(heldDb, "worker-1") {
-				t.Fatal("heldScope.IsExplicitWorkerOrStartup() must fail closed after staging moves")
-			}
+	// CloseActiveTestWindow clears TolerateAbsentHeaderKeys.
+	mm.CloseActiveTestWindow()
+	if mm.TolerateAbsentHeaderKeys() {
+		t.Fatal("CloseActiveTestWindow did not clear TolerateAbsentHeaderKeys")
+	}
 
-			// CloseActiveTestWindow clears TolerateAbsentHeaderKeys.
-			mm.CloseActiveTestWindow()
-			if mm.TolerateAbsentHeaderKeys() {
-				t.Fatal("CloseActiveTestWindow did not clear TolerateAbsentHeaderKeys")
-			}
+	// Re-open with flag, then clear via staging/pool clear.
+	mm.SetMocksWithWindow([]*models.Mock{mk}, nil, t0.Add(-time.Second), t0.Add(time.Second))
+	mm.SetOpenTestAbsentHeaderRules("test-2", nil, nil, nil, nil, true)
+	mm.SetOpenTestAbsentHeaderRules("", nil, nil, nil, nil, false)
+	if mm.TolerateAbsentHeaderKeys() {
+		t.Fatal("staging/pool clear did not clear TolerateAbsentHeaderKeys")
+	}
 
-			// Re-open with flag, then clear via staging/pool clear.
-			mm.SetMocksWithWindow([]*models.Mock{mk}, nil, t0.Add(-time.Second), t0.Add(time.Second))
-			mm.SetOpenTestAbsentHeaderRules("test-2", nil, nil, nil, nil, true)
-			mm.SetOpenTestAbsentHeaderRules("", nil, nil, nil, nil, false)
-			if mm.TolerateAbsentHeaderKeys() {
-				t.Fatal("staging/pool clear did not clear TolerateAbsentHeaderKeys")
-			}
+	// Re-open with flag, then open next test WITHOUT flag -> cleared.
+	mm.SetOpenTestAbsentHeaderRules("test-3", nil, nil, nil, nil, true)
+	mm.SetOpenTestAbsentHeaderNames("test-4", nil, nil, nil, nil)
+	if mm.TolerateAbsentHeaderKeys() {
+		t.Fatal("opening next test without flag did not clear TolerateAbsentHeaderKeys")
+	}
 
-			// Re-open with flag, then open next test WITHOUT flag -> cleared.
-			mm.SetOpenTestAbsentHeaderRules("test-3", nil, nil, nil, nil, true)
-			mm.SetOpenTestAbsentHeaderNames("test-4", nil, nil, nil, nil)
-			if mm.TolerateAbsentHeaderKeys() {
-				t.Fatal("opening next test without flag did not clear TolerateAbsentHeaderKeys")
-			}
-
-			// ResetForReplaySession clears both flag and explicit worker/startup names.
-			mm.SetOpenTestAbsentHeaderRules("test-5", nil, nil, nil, nil, true)
-			mm.ResetForReplaySession()
-			if mm.TolerateAbsentHeaderKeys() {
-				t.Fatal("ResetForReplaySession did not clear TolerateAbsentHeaderKeys")
-			}
-			if mm.IsExplicitWorkerOrStartup("worker-1") {
-				t.Fatal("ResetForReplaySession did not clear explicit worker/startup names")
-			}
-		})
+	// ResetForReplaySession clears both flag and explicit worker/startup names.
+	mm.SetOpenTestAbsentHeaderRules("test-5", nil, nil, nil, nil, true)
+	mm.ResetForReplaySession()
+	if mm.TolerateAbsentHeaderKeys() {
+		t.Fatal("ResetForReplaySession did not clear TolerateAbsentHeaderKeys")
+	}
+	if mm.IsExplicitWorkerOrStartup("worker-1") {
+		t.Fatal("ResetForReplaySession did not clear explicit worker/startup names")
 	}
 }
 
@@ -170,12 +162,11 @@ func TestPass1AbsentHeaderFallback_LifecycleAndWrappers(t *testing.T) {
 func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 	installTestAbsentHeaderNamePolicy(t, allowNonProtectedExceptAccessKey)
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
-	opts := models.OutgoingOptions{DisableAutoHeaderNoise: true}
+	opts := models.OutgoingOptions{}
 
 	// Strict-first cascade MUST remain byte-identical whenever strict
 	// matching finds >= 1 survivor (even a session mock!).
 	t.Run("strict_first_wins_over_lenient", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		p := startedDrainProxy(t, 10)
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
@@ -200,11 +191,9 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 			t.Fatalf("strict match must record zero pass1_tolerated excusals, got %+v", drained)
 		}
 
-		// Also exercise laxPasses directly (body differs from strict recording so
-		// keyedExactBody misses and enters laxPasses, where strict SchemaMatch
-		// still finds a survivor and must NOT enter the lenient tier).
+		// Also verify strict body match wins over lenient per-test recording.
 		perTestBody := makeHTTPRespMock("m-pertest-body-lenient", "POST", "api.local", "/v1/submit", map[string]string{"X-Apm-Span": "1"}, `{"id":"live","kind":"ok"}`, `{"from":"lenient"}`, nil, models.LifetimePerTest, t0)
-		strictBody := makeHTTPRespMock("m-session-body-strict", "POST", "api.local", "/v1/submit", nil, `{"id":"rec","kind":"ok"}`, `{"from":"strict"}`, map[string]string{"type": "config"}, models.LifetimeSession, t0.Add(time.Millisecond))
+		strictBody := makeHTTPRespMock("m-session-body-strict", "POST", "api.local", "/v1/submit", nil, `{"id":"live","kind":"ok"}`, `{"from":"strict"}`, map[string]string{"type": "config"}, models.LifetimeSession, t0.Add(time.Millisecond))
 		mm.SetMocksWithWindow([]*models.Mock{perTestBody}, []*models.Mock{strictBody}, t0.Add(-time.Second), t0.Add(time.Second))
 		mm.SetOpenTestAbsentHeaderRules("test-strict-first-lax", nil, nil, nil, nil, true)
 		p.ContinueTestErrorCapture()
@@ -213,17 +202,16 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 		reqLax := fmt.Sprintf("POST /v1/submit HTTP/1.1\r\nHost: api.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
 		codeLax, bodyLax := r3SendVia(t, context.Background(), httpint.New(zap.NewNop()), p, mm, opts, reqLax)
 		if codeLax != http.StatusOK || bodyLax != `{"from":"strict"}` {
-			t.Fatalf("laxPasses strict survivor must win over lenient candidate: code=%d body=%q", codeLax, bodyLax)
+			t.Fatalf("strict survivor must win over lenient candidate: code=%d body=%q", codeLax, bodyLax)
 		}
 		if errs, _ := p.GetMockErrors(context.Background()); len(errs) != 0 {
-			t.Fatalf("laxPasses strict match must emit zero AnswerHeaderAbsentTolerated reports, got %+v", errs)
+			t.Fatalf("strict match must emit zero AnswerHeaderAbsentTolerated reports, got %+v", errs)
 		}
 	})
 
 	// Lenient tier NEVER combines with autoURLDynamic AND NEVER reaches
 	// fuzzy Levenshtein-body selection (both JSON multi-candidate and non-JSON).
 	t.Run("never_combines_with_autoURLDynamic_or_fuzzy", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 
 		t.Run("blocks_autoURLDynamic", func(t *testing.T) {
 			p := startedDrainProxy(t, 10)
@@ -288,7 +276,6 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 
 	// Presence-discriminator deny list MUST refuse lenient excusal.
 	t.Run("presence_discriminator_deny_list_refused", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		for _, hdr := range []string{
 			"Prefer",
 			"api-version",
@@ -323,7 +310,6 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 	// Protected headers, Rule 1 refusals, and envrewrite-recognised headers
 	// MUST NEVER be excused in the lenient tier.
 	t.Run("protected_rule1_and_envrewrite_refusals_final", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 
 		for _, hdr := range []string{"Authorization", "Cookie", "X-Api-Key", "X-Amz-Target", "Grpc-Status", "Grpc-Trace-Bin"} {
 			t.Run("protected_"+hdr, func(t *testing.T) {
@@ -397,7 +383,6 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 	//   - out-of-window per-test mocks (beyond OSS's 100us edge allowance) MUST be refused;
 	//   - explicitly named Mapping.Worker / Mapping.Startup mocks MUST be admitted.
 	t.Run("candidate_pool_restriction", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 
 		t.Run("refuses_unnamed_session_and_connection_mocks", func(t *testing.T) {
 			p := startedDrainProxy(t, 10)
@@ -468,7 +453,6 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 	// Record order (first unconsumed, consume-on-serve, NOT wall-clock
 	// distance) AND differing absent-key set ambiguity refusal.
 	t.Run("record_order_consume_and_ambiguity_refusal", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 
 		t.Run("record_order_consume_on_serve", func(t *testing.T) {
 			p := startedDrainProxy(t, 10)
@@ -526,7 +510,6 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 	// Reporting (header_absent_tolerated Answer, pass1_tolerated trail,
 	// ServedWithHeaderExcusal=true) AND zero req_body_noise learned on reusable mock!
 	t.Run("reporting_and_zero_req_body_noise_on_reusable_mock", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		p := startedDrainProxy(t, 10)
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
@@ -544,10 +527,10 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 		mm.SetOpenTestAbsentHeaderRules("test-reporting", nil, nil, nil, nil, true)
 		p.ContinueTestErrorCapture()
 
-		// 1. Tolerated serve with drifted body field req_id and noise detection ON.
-		driftedBody := `{"req_id":"live-999","kind":"check"}`
-		tolReq := fmt.Sprintf("POST /v1/check HTTP/1.1\r\nHost: api.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(driftedBody), driftedBody)
-		detectOpts := models.OutgoingOptions{DisableAutoHeaderNoise: true, MockNoiseDetection: true}
+		// 1. Tolerated serve with exact body and absent telemetry headers.
+		exactBody := `{"req_id":"rec-1","kind":"check"}`
+		tolReq := fmt.Sprintf("POST /v1/check HTTP/1.1\r\nHost: api.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(exactBody), exactBody)
+		detectOpts := models.OutgoingOptions{}
 		code, body := r3SendVia(t, context.Background(), httpint.New(zap.NewNop()), p, mm, detectOpts, tolReq)
 		if code != http.StatusOK || body != `{"ok":true}` {
 			t.Fatalf("tolerated serve failed: code=%d body=%q", code, body)
@@ -638,9 +621,9 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 		}
 	})
 
-	// KEPLOY_PROVEN=1 must NEVER enter the lenient fallback even if requested.
-	t.Run("proven_mode_never_tolerates", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
+	// Exact serving with TolerateAbsentHeaderKeys=true on the open test MUST
+	// tolerate an absent telemetry header as last-resort fallback.
+	t.Run("exact_serving_tolerates_when_opted_in", func(t *testing.T) {
 		p := startedDrainProxy(t, 10)
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
@@ -654,9 +637,9 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 		p.ContinueTestErrorCapture()
 
 		req := "GET /v1/prov HTTP/1.1\r\nHost: api.local\r\n\r\n"
-		code, _ := r3SendVia(t, context.Background(), httpint.New(zap.NewNop()), p, mm, opts, req)
-		if code != http.StatusBadGateway {
-			t.Fatalf("KEPLOY_PROVEN=1 tolerated absent header key: status=%d, want 502", code)
+		code, body := r3SendVia(t, context.Background(), httpint.New(zap.NewNop()), p, mm, opts, req)
+		if code != http.StatusOK || body != `{"ok":true}` {
+			t.Fatalf("exact serving with TolerateAbsentHeaderKeys=true got (%d, %q), want (200, ok)", code, body)
 		}
 	})
 }
@@ -666,7 +649,6 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 // allocations on both the real MockManager and scopedMockDb across every
 // lifecycle state.
 func TestPass1AbsentHeaderFallback_RealMockManagerFastPathZeroAlloc(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
@@ -702,20 +684,6 @@ func TestPass1AbsentHeaderFallback_RealMockManagerFastPathZeroAlloc(t *testing.T
 			if a != 0 || b != 0 {
 				t.Errorf("state %s db %s: fast path allocates (tolerate=%v, worker=%v), want 0", st.name, d.name, a, b)
 			}
-		}
-	}
-
-	// Under KEPLOY_PROVEN=1, even an open window with the flag installed must
-	// report false with zero allocations.
-	t.Setenv(provenswitch.Env, "1")
-	mm.SetMocksWithWindow(nil, nil, t0, t0.Add(time.Second))
-	mm.SetOpenTestAbsentHeaderRules("t1", nil, nil, nil, nil, true)
-	for _, d := range dbs {
-		if integrations.TolerateAbsentHeaderKeysFor(d.db) {
-			t.Errorf("proven=1 db %s: TolerateAbsentHeaderKeysFor=true, want false", d.name)
-		}
-		if a := testing.AllocsPerRun(200, func() { _ = integrations.TolerateAbsentHeaderKeysFor(d.db) }); a != 0 {
-			t.Errorf("proven=1 db %s: fast path allocates %v, want 0", d.name, a)
 		}
 	}
 }
@@ -771,7 +739,6 @@ func sendPass1RawHTTP(t *testing.T, p *Proxy, db integrations.MockMemDb, mm *Moc
 // scopedMockDb).
 func TestPass1AbsentHeaderFallback_ReadThroughExactMatchKeepsStrictFirst(t *testing.T) {
 	installTestAbsentHeaderNamePolicy(t, allowNonProtectedExceptAccessKey)
-	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	run := func(flag, scoped bool) pass1RawOut {
 		p := startedDrainProxy(t, 10)
@@ -811,7 +778,6 @@ func TestPass1AbsentHeaderFallback_ReadThroughExactMatchKeepsStrictFirst(t *test
 // session read-through.
 func TestPass1AbsentHeaderFallback_FlagOnPreservesTwoCallPassingTest(t *testing.T) {
 	installTestAbsentHeaderNamePolicy(t, allowNonProtectedExceptAccessKey)
-	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	for _, stated := range []bool{false, true} {
 		run := func(flag bool) (pass1RawOut, pass1RawOut) {
@@ -853,7 +819,6 @@ func TestPass1AbsentHeaderFallback_FlagOnPreservesTwoCallPassingTest(t *testing.
 // the Pass-1 absent-header fallback ahead of a strictly matching accepted upload.
 func TestPass1AbsentHeaderFallback_ExpectContinueRefusedPassKeepsStrictFirst(t *testing.T) {
 	installTestAbsentHeaderNamePolicy(t, allowNonProtectedExceptAccessKey)
-	t.Setenv(provenswitch.Env, "")
 	run := func(flag bool) (string, []string) {
 		p := startedDrainProxy(t, 10)
 		mm := NewMockManager(nil, nil, zap.NewNop())
@@ -896,7 +861,6 @@ func TestPass1AbsentHeaderFallback_ExpectContinueRefusedPassKeepsStrictFirst(t *
 // flag ON does not alter calls answered today by an open-at-stop recording.
 func TestPass1AbsentHeaderFallback_OpenAtStopKeepsStrictFirst(t *testing.T) {
 	installTestAbsentHeaderNamePolicy(t, allowNonProtectedExceptAccessKey)
-	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	run := func(flag bool, shape string) pass1RawOut {
 		p := startedDrainProxy(t, 10)
@@ -908,13 +872,13 @@ func TestPass1AbsentHeaderFallback_OpenAtStopKeepsStrictFirst(t *testing.T) {
 		var per, open *models.Mock
 		var raw string
 		switch shape {
-		case "dynamic_id":
+		case "exact_path":
 			per = makeHTTPRespMock("pt-lenient", "GET", "api.local", "/watch/1111", map[string]string{"X-Apm-Span": "1"}, "", `{"from":"per-test-missing-header"}`, nil, models.LifetimePerTest, t0)
-			open = makeHTTPRespMock("open-watch", "GET", "api.local", "/watch/2222", nil, "", "", nil, models.LifetimePerTest, t0.Add(time.Millisecond))
+			open = makeHTTPRespMock("open-watch", "GET", "api.local", "/watch/1111", nil, "", "", nil, models.LifetimePerTest, t0.Add(time.Millisecond))
 			raw = "GET /watch/1111 HTTP/1.1\r\nHost: api.local\r\n\r\n"
-		case "body":
+		case "exact_body":
 			per = makeHTTPRespMock("pt-lenient", "POST", "api.local", "/poll", map[string]string{"X-Apm-Span": "1"}, `{"cursor":"a"}`, `{"from":"per-test-missing-header"}`, nil, models.LifetimePerTest, t0)
-			open = makeHTTPRespMock("open-watch", "POST", "api.local", "/poll", nil, `{"cursor":"b"}`, "", nil, models.LifetimePerTest, t0.Add(time.Millisecond))
+			open = makeHTTPRespMock("open-watch", "POST", "api.local", "/poll", nil, `{"cursor":"a"}`, "", nil, models.LifetimePerTest, t0.Add(time.Millisecond))
 			raw = "POST /poll HTTP/1.1\r\nHost: api.local\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n" + `{"cursor":"a"}`
 		}
 		open.Spec.HTTPResp = nil
@@ -923,7 +887,7 @@ func TestPass1AbsentHeaderFallback_OpenAtStopKeepsStrictFirst(t *testing.T) {
 		mm.SetOpenTestAbsentHeaderRules("t-oas", nil, nil, nil, nil, flag)
 		return sendPass1RawHTTP(t, p, mm, mm, "t-oas", raw, 800*time.Millisecond)
 	}
-	for _, shape := range []string{"dynamic_id", "body"} {
+	for _, shape := range []string{"exact_path", "exact_body"} {
 		off, on := run(false, shape), run(true, shape)
 		if on.code != off.code || on.body != off.body || len(on.trail) != 0 {
 			t.Fatalf("shape=%s flag ON altered open-at-stop order: off=%+v on=%+v", shape, off, on)

@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -250,8 +249,19 @@ func exactUpperLimit(smallDistinct int, minSim float64) int {
 //   - If both sides are large (> shinglePartitionTarget bytes), the bijective
 //     mix64 shingle space is partitioned into P powers-of-two buckets so each
 //     pass holds only ~1/P of distinct shingles (~16 MiB per side).
+func adaptiveK(length, minK, maxK, n int) int {
+	k := length / n
+	if k < minK {
+		return minK
+	}
+	if k > maxK {
+		return maxK
+	}
+	return k
+}
+
 func exactJaccardStreams(recLen int, recStream byteStream, liveLen int, liveStream byteStream, minSim float64) float64 {
-	k := util.AdaptiveK(liveLen, 3, 8, 5)
+	k := adaptiveK(liveLen, 3, 8, 5)
 	if recLen < k || liveLen < k {
 		return 0.0
 	}
@@ -346,38 +356,6 @@ func sortedJaccard(a, b []uint64) float64 {
 		return 0.0
 	}
 	return float64(inter) / float64(union)
-}
-
-// base64PiecesStream prepares a streaming view over the non-noisy base64-valid
-// pieces of recorded (matching origin/main's bytesSimilarity semantics where
-// non-base64 pieces yield 0 bytes). Returns (totalDecodedLen, stream, noisy, ok).
-func base64PiecesStream(recorded []models.Payload, nc *util.NoiseChecker, scratch []byte) (int, byteStream, bool, bool) {
-	validIdx := make([]int, 0, len(recorded))
-	totalLen := 0
-	noisy := false
-	for i, p := range recorded {
-		if len(p.Message) == 0 {
-			return 0, nil, false, false
-		}
-		mockData := p.Message[0].Data
-		if nc != nil && nc.IsNoisy(mockData) {
-			noisy = true
-			continue
-		}
-		n, ok := base64PieceValidAndLen(mockData, scratch)
-		if ok && n > 0 {
-			validIdx = append(validIdx, i)
-			totalLen += n
-		}
-	}
-	stream := func(emit func([]byte) bool) {
-		for _, i := range validIdx {
-			if !streamBase64String(recorded[i].Message[0].Data, scratch, emit) {
-				return
-			}
-		}
-	}
-	return totalLen, stream, noisy, true
 }
 
 // typedPiecesStream prepares a streaming view over recorded for mismatch

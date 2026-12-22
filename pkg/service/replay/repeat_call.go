@@ -189,7 +189,7 @@ func recordedStarts(testCases []*models.TestCase) map[string]time.Time {
 
 // markUnmadeRepeats is markRepeatOf's mirror, for a replay faster than the
 // recording. It notes, on each unconsumed test mock of the set's results
-// (FailureInfo.UnconsumedMocks, which the proven switch reports) that has no
+// (FailureInfo.UnconsumedMocks, which exact serving reports) that has no
 // other explanation (no sibling consumed it, no concurrent share charged it),
 // the newest identical recording (models.Mock.RequestFingerprint) another
 // test of the set recorded before it that answered that test's call at this

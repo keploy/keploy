@@ -73,8 +73,12 @@ func TestWhatIsNoReadInTheCallsWindowIsNoClockRead(t *testing.T) {
 		{"an instant a recorded answer carries", recRead, recReceive.Add(-10 * time.Millisecond)},
 		{"read before the previous call, recorded", recReceive.Add(-time.Millisecond), live},
 		{"read before the previous call, in F", recRead, w.F.From.Add(-time.Millisecond)},
-		{"after the call reached keploy, in F", recRead, w.F.To.Add(time.Millisecond)},
-		{"after the call reached keploy, recorded", recInsert.Add(time.Millisecond), live},
+		// +2ms so that even after millisecond truncation on a .875ms bound
+		// (.274875 + 2ms -> .276, +1.124ms past s.To), the value lies strictly
+		// past the +res/2 half-up rounding slack needed by writers like GORM's
+		// time.Now().Round(time.Millisecond) (see TestSpanHolds_HalfUpRoundedMillisecondClock).
+		{"after the call reached keploy, in F", recRead, w.F.To.Add(2 * time.Millisecond)},
+		{"after the call reached keploy, recorded", recInsert.Add(2 * time.Millisecond), live},
 	} {
 		// In epoch milliseconds, and in RFC 3339 with milliseconds: each at
 		// its own resolution, not the second's.

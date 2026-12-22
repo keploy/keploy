@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -100,43 +99,37 @@ func TestAppTimeoutSingleLineAndCategory(t *testing.T) {
 // A failed replay run must never log stopping Keploy with
 // reason="replay completed successfully".
 func TestFailedRunNeverLogsCompletedSuccessfully(t *testing.T) {
-	for _, proven := range []bool{false, true} {
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			provenOn(t, proven)
-			h := newPartialRunHarness(t, 1, 0)
-			h.cases[0].HTTPResp.StatusCode = 200
-			h.cases[0].HTTPResp.Body = `{"ok":true}`
-			h.replayer.hookImpl = statusHooks{
-				respByTest: map[string]*models.HTTPResp{
-					h.cases[0].Name: {StatusCode: 500, Body: `{"error":"boom"}`},
-				},
-			}
-			h.replayer.config.Command = "./app"
-			h.replayer.config.CommandType = string(utils.Native)
-			h.replayer.config.Test.MaxFlakyChecks = 1
+	h := newPartialRunHarness(t, 1, 0)
+	h.cases[0].HTTPResp.StatusCode = 200
+	h.cases[0].HTTPResp.Body = `{"ok":true}`
+	h.replayer.hookImpl = statusHooks{
+		respByTest: map[string]*models.HTTPResp{
+			h.cases[0].Name: {StatusCode: 500, Body: `{"error":"boom"}`},
+		},
+	}
+	h.replayer.config.Command = "./app"
+	h.replayer.config.CommandType = string(utils.Native)
 
-			core, logs := observer.New(zapcore.InfoLevel)
-			h.replayer.logger = zap.New(core)
-			saved := utils.ErrCode
-			utils.ErrCode = 0
-			t.Cleanup(func() { utils.ErrCode = saved })
+	core, logs := observer.New(zapcore.InfoLevel)
+	h.replayer.logger = zap.New(core)
+	saved := utils.ErrCode
+	utils.ErrCode = 0
+	t.Cleanup(func() { utils.ErrCode = saved })
 
-			ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
-			defer cancel()
-			_ = h.replayer.Start(ctx)
+	ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
+	defer cancel()
+	_ = h.replayer.Start(ctx)
 
-			if utils.ErrCode == 0 {
-				t.Fatalf("precondition failed: expected non-zero exit code for failed test")
-			}
-			stops := logs.FilterMessage("stopping Keploy").All()
-			if len(stops) != 1 {
-				t.Fatalf("expected 1 'stopping Keploy' line, got %d: %v", len(stops), stops)
-			}
-			reason := fmt.Sprint(stops[0].ContextMap()["reason"])
-			if reason == runCompletedReason {
-				t.Errorf("failed run logged stopping Keploy reason=%q, must not say completed successfully", reason)
-			}
-		})
+	if utils.ErrCode == 0 {
+		t.Fatalf("precondition failed: expected non-zero exit code for failed test")
+	}
+	stops := logs.FilterMessage("stopping Keploy").All()
+	if len(stops) != 1 {
+		t.Fatalf("expected 1 'stopping Keploy' line, got %d: %v", len(stops), stops)
+	}
+	reason := fmt.Sprint(stops[0].ContextMap()["reason"])
+	if reason == runCompletedReason {
+		t.Errorf("failed run logged stopping Keploy reason=%q, must not say completed successfully", reason)
 	}
 }
 
@@ -206,17 +199,13 @@ func TestFinalStopReasonNamesRealCauseWhenNoTestFailed(t *testing.T) {
 func TestFailureBlameWholeSetLookupAndDerivedNextStep(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
-		proven     bool
 		realOwner  bool
 		wantClause string
 	}{
-		{name: "heuristic/proven=false", proven: false, realOwner: false, wantClause: "A call to the same endpoint was recorded in post-events-1 (mock-3238)."},
-		{name: "heuristic/proven=true", proven: true, realOwner: false, wantClause: "A call to the same endpoint was recorded in post-events-1 (mock-3238)."},
-		{name: "real-owner/proven=false", proven: false, realOwner: true, wantClause: "This call was recorded in post-events-1 (mock-3238)."},
-		{name: "real-owner/proven=true", proven: true, realOwner: true, wantClause: "This call was recorded in post-events-1 (mock-3238)."},
+		{name: "heuristic", realOwner: false, wantClause: "A call to the same endpoint was recorded in post-events-1 (mock-3238)."},
+		{name: "real-owner", realOwner: true, wantClause: "This call was recorded in post-events-1 (mock-3238)."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			provenOn(t, tc.proven)
 			h := newPartialRunHarness(t, 2, 0)
 			h.cases[0].Name = "post-events-1"
 			h.cases[1].Name = "post-events-2"
@@ -234,7 +223,6 @@ func TestFailureBlameWholeSetLookupAndDerivedNextStep(t *testing.T) {
 			h.replayer.config.Test.StrictFailure = true
 			h.replayer.config.Command = "./app"
 			h.replayer.config.CommandType = string(utils.Native)
-			h.replayer.config.Test.MaxFlakyChecks = 1
 
 			// Whole mock set includes mock-3238 (POST /v3/oauth/token) owned by post-events-1.
 			t0 := time.Date(2026, 9, 24, 10, 0, 0, 0, time.UTC)
@@ -350,10 +338,7 @@ func TestFailureBlameWholeSetLookupAndDerivedNextStep(t *testing.T) {
 				t.Errorf("expected per-test ERROR leading with 'response 200 -> 500 ... got no recorded answer', got errors: %v", errEntries)
 			}
 
-			wantSummaryMsg := "Failed tests also made outgoing calls that did not match the recorded mocks (see each test's response diff for why it failed)."
-			if tc.proven {
-				wantSummaryMsg = "Some testsets failed due to mock differences."
-			}
+			wantSummaryMsg := "Some testsets failed due to mock differences."
 			summaryLines := logs.FilterMessage(wantSummaryMsg).All()
 			if len(summaryLines) != 1 {
 				t.Fatalf("expected 1 end-of-run mock-differences line (%q), got %d: %v", wantSummaryMsg, len(summaryLines), logs.All())
@@ -547,75 +532,47 @@ func TestWholeSetLookupSkipsOwnPayloadDiffAndNeverMislabelsOwnMockOutsideWindow(
 		}
 	})
 
-	t.Run("MissExtraCall on repeated per-test HTTP/2 poll suggests real UI action and round-trip valid literal sessionCalls when KEPLOY_PROVEN is off", func(t *testing.T) {
-		sessionCallsRe := regexp.MustCompile(`sessionCalls: \[\{host: "([^"]*)", method: "([^"]*)", pathPrefix: "([^"]*)"\}\]`)
-		for _, proven := range []string{"", "1"} {
-			t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
-				calls := []models.UnmatchedCall{{
-					Protocol:      "HTTP2",
-					ActualSummary: "GET /v1/items/12345/values?token=secret99",
-					Destination:   "user:pass@config.example:8443/ignored?x=1",
-					ClosestMock:   "mock-own",
-					Kind:          models.MissExtraCall,
-					Recorded:      1,
-					MatchPhase:    models.MatchPhaseNoMocks,
-					NextSteps:     "The test made one more call than recorded.",
-					Whole:         &models.WholeCall{NextStep: "The test made one more call than recorded."},
-				}}
-				idx.enrichCalls(calls, "tc-1")
-				got := calls[0].NextSteps
-				for _, want := range []string{
-					"Recordings page",
-					"'Mark as worker mock'",
-					"'Also save as a rule'",
-					"'Worker mocks'",
-					"GET",
-					"config.example:8443",
-				} {
-					if !strings.Contains(got, want) {
-						t.Fatalf("NextSteps = %q; want %q", got, want)
-					}
-				}
-				for _, forbid := range []string{"secret99", "user:pass", "12345", "Kubernetes UI", "Worker-mock rule"} {
-					if strings.Contains(got, forbid) {
-						t.Fatalf("NextSteps = %q; must not contain %q", got, forbid)
-					}
-				}
-				if calls[0].Whole == nil || calls[0].Whole.NextStep != got {
-					t.Fatalf("Whole.NextStep = %v; want %q", calls[0].Whole, got)
-				}
-				logged := models.MissLogNextStep(&models.MockMismatchReport{NextSteps: got})
-				if !strings.Contains(logged, "'Mark as worker mock'") || strings.Contains(logged, "withheld") {
-					t.Fatalf("MissLogNextStep = %q; must keep UI guidance readable and not withhold", logged)
-				}
-
-				if proven == "1" {
-					if strings.Contains(got, "sessionCalls") || strings.Contains(got, "pathPrefix") {
-						t.Fatalf("KEPLOY_PROVEN=1 NextSteps = %q; must not suggest sessionCalls for a per-test recording", got)
-					}
-					return
-				}
-
-				m := sessionCallsRe.FindStringSubmatch(got)
-				if m == nil {
-					t.Fatalf("KEPLOY_PROVEN unset NextSteps = %q; want parseable sessionCalls YAML snippet", got)
-				}
-				if strings.Contains(m[3], "{}") {
-					t.Fatalf("suggested pathPrefix = %q; must never contain PathShape placeholder {}", m[3])
-				}
-				models.SetSessionCalls([]models.SessionCallRule{{Host: m[1], Method: m[2], PathPrefix: m[3]}})
-				t.Cleanup(func() { models.SetSessionCalls(nil) })
-				covered, _ := models.SessionCallDeclared("GET", "config.example:8443", "/v1/items/12345/values")
-				if !covered {
-					t.Fatalf("suggested rule {host:%q method:%q pathPrefix:%q} does not cover GET config.example:8443 /v1/items/12345/values", m[1], m[2], m[3])
-				}
-			})
+	t.Run("MissExtraCall on repeated per-test HTTP/2 poll suggests real UI action without sessionCalls in proven mode", func(t *testing.T) {
+		calls := []models.UnmatchedCall{{
+			Protocol:      "HTTP2",
+			ActualSummary: "GET /v1/items/12345/values?token=secret99",
+			Destination:   "user:pass@config.example:8443/ignored?x=1",
+			ClosestMock:   "mock-own",
+			Kind:          models.MissExtraCall,
+			Recorded:      1,
+			MatchPhase:    models.MatchPhaseNoMocks,
+			NextSteps:     "The test made one more call than recorded.",
+			Whole:         &models.WholeCall{NextStep: "The test made one more call than recorded."},
+		}}
+		idx.enrichCalls(calls, "tc-1")
+		got := calls[0].NextSteps
+		for _, want := range []string{
+			"Recordings page",
+			"'Mark as worker mock'",
+			"'Also save as a rule'",
+			"'Worker mocks'",
+			"GET",
+			"config.example:8443",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("NextSteps = %q; want %q", got, want)
+			}
+		}
+		for _, forbid := range []string{"secret99", "user:pass", "12345", "Kubernetes UI", "Worker-mock rule", "sessionCalls", "pathPrefix"} {
+			if strings.Contains(got, forbid) {
+				t.Fatalf("NextSteps = %q; must not contain %q", got, forbid)
+			}
+		}
+		if calls[0].Whole == nil || calls[0].Whole.NextStep != got {
+			t.Fatalf("Whole.NextStep = %v; want %q", calls[0].Whole, got)
+		}
+		logged := models.MissLogNextStep(&models.MockMismatchReport{NextSteps: got})
+		if !strings.Contains(logged, "'Mark as worker mock'") || strings.Contains(logged, "withheld") {
+			t.Fatalf("MissLogNextStep = %q; must keep UI guidance readable and not withhold", logged)
 		}
 	})
 
-	t.Run("MissExtraCall on static path prints whole literal path that names the call", func(t *testing.T) {
-		t.Setenv("KEPLOY_PROVEN", "")
+	t.Run("MissExtraCall on static path names the call without sessionCalls", func(t *testing.T) {
 		c := models.UnmatchedCall{
 			Protocol:      "HTTP2",
 			ActualSummary: "GET /v1/settings?env=prod",
@@ -625,20 +582,15 @@ func TestWholeSetLookupSkipsOwnPayloadDiffAndNeverMislabelsOwnMockOutsideWindow(
 			MatchPhase:    models.MatchPhaseNoMocks,
 		}
 		got := repeatedPollNextStep(c)
-		m := regexp.MustCompile(`pathPrefix: "([^"]*)"`).FindStringSubmatch(got)
-		if m == nil || m[1] != "/v1/settings" {
-			t.Fatalf("static path hint = %q; want pathPrefix %q", got, "/v1/settings")
+		if !strings.Contains(got, "'Mark as worker mock'") || !strings.Contains(got, "config.example:8443") || !strings.Contains(got, "re-record with 'keploy record'") {
+			t.Fatalf("static path hint = %q; want worker-mock mark, host, and re-record guidance", got)
 		}
-		models.SetSessionCalls([]models.SessionCallRule{{Host: "config.example:8443", Method: "GET", PathPrefix: m[1]}})
-		t.Cleanup(func() { models.SetSessionCalls(nil) })
-		covered, named := models.SessionCallDeclared("GET", "config.example:8443", "/v1/settings")
-		if !covered || !named {
-			t.Fatalf("static pathPrefix %q: covered=%v named=%v; want both true", m[1], covered, named)
+		if strings.Contains(got, "sessionCalls") || strings.Contains(got, "env=prod") {
+			t.Fatalf("static path hint = %q; must omit sessionCalls and query string", got)
 		}
 	})
 
-	t.Run("MissExtraCall on root or variable-first path never emits root pathPrefix", func(t *testing.T) {
-		t.Setenv("KEPLOY_PROVEN", "")
+	t.Run("MissExtraCall on root or variable-first path strips query and ID", func(t *testing.T) {
 		for _, summary := range []string{"GET /?secret=abc", "GET /987654/values?secret=abc"} {
 			calls := []models.UnmatchedCall{{
 				Protocol:      "HTTP2",
@@ -650,45 +602,16 @@ func TestWholeSetLookupSkipsOwnPayloadDiffAndNeverMislabelsOwnMockOutsideWindow(
 			}}
 			idx.enrichCalls(calls, "tc-1")
 			got := calls[0].NextSteps
-			if !strings.Contains(got, "'Mark as worker mock'") || !strings.Contains(got, "sessionCalls") || !strings.Contains(got, "config.example:8443") {
-				t.Fatalf("%s NextSteps = %q; want worker-mock mark, sessionCalls, and host", summary, got)
+			if !strings.Contains(got, "'Mark as worker mock'") || !strings.Contains(got, "config.example:8443") {
+				t.Fatalf("%s NextSteps = %q; want worker-mock mark and host", summary, got)
 			}
-			if strings.Contains(got, `pathPrefix: "/"`) || strings.Contains(got, "pathPrefix:") || strings.Contains(got, "secret=abc") || strings.Contains(got, "987654") {
-				t.Fatalf("%s NextSteps = %q; must omit pathPrefix snippet on root/variable-first path and strip query/ID", summary, got)
-			}
-		}
-	})
-
-	t.Run("MissExtraCall with redacted path segment cuts prefix before redaction marker", func(t *testing.T) {
-		t.Setenv("KEPLOY_PROVEN", "")
-		calls := []models.UnmatchedCall{{
-			Protocol:      "HTTP2",
-			ActualSummary: "GET /v1/tokens/REDACTED/status",
-			Destination:   "config.example:8443",
-			Kind:          models.MissExtraCall,
-			Recorded:      1,
-			MatchPhase:    models.MatchPhaseNoMocks,
-		}}
-		idx.enrichCalls(calls, "tc-1")
-		got := calls[0].NextSteps
-		m := regexp.MustCompile(`sessionCalls: \[\{host: "([^"]*)", method: "([^"]*)", pathPrefix: "([^"]*)"\}\]`).FindStringSubmatch(got)
-		if m == nil {
-			t.Fatalf("redacted-segment NextSteps = %q; want parseable sessionCalls snippet", got)
-		}
-		if m[3] != "/v1/tokens/" {
-			t.Fatalf("redacted-segment pathPrefix = %q; want %q (cut before REDACTED)", m[3], "/v1/tokens/")
-		}
-		models.SetSessionCalls([]models.SessionCallRule{{Host: m[1], Method: m[2], PathPrefix: m[3]}})
-		t.Cleanup(func() { models.SetSessionCalls(nil) })
-		for _, p := range []string{"/v1/tokens/REDACTED/status", "/v1/tokens/live-secret/status"} {
-			if covered, _ := models.SessionCallDeclared("GET", "config.example:8443", p); !covered {
-				t.Fatalf("suggested rule {host:%q method:%q pathPrefix:%q} does not cover %s", m[1], m[2], m[3], p)
+			if strings.Contains(got, "sessionCalls") || strings.Contains(got, "pathPrefix:") || strings.Contains(got, "secret=abc") || strings.Contains(got, "987654") {
+				t.Fatalf("%s NextSteps = %q; must omit sessionCalls/pathPrefix and strip query/ID", summary, got)
 			}
 		}
 	})
 
 	t.Run("cross-test call with existing sessionCalls keeps UI clause without duplicating sessionCalls", func(t *testing.T) {
-		t.Setenv("KEPLOY_PROVEN", "")
 		calls := []models.UnmatchedCall{{
 			Protocol:      "HTTP",
 			ActualSummary: "POST /v1/orders",
@@ -707,7 +630,6 @@ func TestWholeSetLookupSkipsOwnPayloadDiffAndNeverMislabelsOwnMockOutsideWindow(
 	})
 
 	t.Run("CLI hints omit Recordings page UI while k8s platform hints include it", func(t *testing.T) {
-		t.Setenv("KEPLOY_PROVEN", "")
 		cliIdx := newWholeSetMockIndex(lookup, mappings, nil, cases)
 		cliIdx.setUIHint(false)
 		calls := []models.UnmatchedCall{{
@@ -722,8 +644,8 @@ func TestWholeSetLookupSkipsOwnPayloadDiffAndNeverMislabelsOwnMockOutsideWindow(
 		if strings.Contains(calls[0].NextSteps, "Recordings page") || strings.Contains(calls[0].NextSteps, "Mark as worker mock") {
 			t.Fatalf("CLI hint must not reference Recordings UI: %q", calls[0].NextSteps)
 		}
-		if !strings.Contains(calls[0].NextSteps, `pathPrefix: "/v1/items/"`) {
-			t.Fatalf("CLI hint = %q; want literal sessionCalls pathPrefix", calls[0].NextSteps)
+		if !strings.Contains(calls[0].NextSteps, "re-record with 'keploy record'") {
+			t.Fatalf("CLI hint = %q; want re-record guidance", calls[0].NextSteps)
 		}
 
 		failures := []TestFailure{{
@@ -746,25 +668,16 @@ func TestWholeSetLookupSkipsOwnPayloadDiffAndNeverMislabelsOwnMockOutsideWindow(
 	t.Run("MissExtraCall with CLI-only HTTP/2 parser hint appends UI only when includeUI is true", func(t *testing.T) {
 		for _, tc := range []struct {
 			name             string
-			proven           string
 			parserHint       string
 			wantSessionCount int
 		}{
 			{
-				name:             "proven_off",
-				proven:           "",
-				parserHint:       `The test made one more call than recorded. If GET config.example:8443 /v1/items/{}/values is a repeated background poll or shared call recorded per-test, declare it under sessionCalls in keploy.yaml (sessionCalls: [{host: "config.example:8443", method: "GET", pathPrefix: "/v1/items/"}]).`,
-				wantSessionCount: 1,
-			},
-			{
 				name:             "proven_on",
-				proven:           "1",
 				parserHint:       `The test made one more call than recorded. If GET config.example:8443 /v1/items/{}/values is a repeated background poll or shared call recorded per-test, re-record with 'keploy record' so this test captures every call it makes.`,
 				wantSessionCount: 0,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", tc.proven)
 				for _, includeUI := range []bool{false, true} {
 					t.Run(fmt.Sprintf("includeUI=%v", includeUI), func(t *testing.T) {
 						uiIdx := newWholeSetMockIndex(lookup, mappings, nil, cases)
@@ -835,94 +748,81 @@ func TestK8sPlatformReplayUIGateWiring(t *testing.T) {
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
-			for _, proven := range []bool{false, true} {
-				t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-					provenOn(t, proven)
-					cliParserHint := `The test made one more call than recorded. If GET config.example:8443 /v1/items/{}/values is a repeated background poll or shared call recorded per-test, declare it under sessionCalls in keploy.yaml (sessionCalls: [{host: "config.example:8443", method: "GET", pathPrefix: "/v1/items/"}]).`
-					wantSessionCount := 1
-					if proven {
-						cliParserHint = `The test made one more call than recorded. If GET config.example:8443 /v1/items/{}/values is a repeated background poll or shared call recorded per-test, re-record with 'keploy record' so this test captures every call it makes.`
-						wantSessionCount = 0
+			cliParserHint := `The test made one more call than recorded. If GET config.example:8443 /v1/items/{}/values is a repeated background poll or shared call recorded per-test, re-record with 'keploy record' so this test captures every call it makes.`
+			wantSessionCount := 0
+			for _, seed := range []struct {
+				label     string
+				nextSteps string
+			}{
+				{
+					label:     "generic_miss",
+					nextSteps: "The test made one more call than recorded.",
+				},
+				{
+					label:     "cli_only_h2_parser_hint",
+					nextSteps: cliParserHint,
+				},
+			} {
+				t.Run(seed.label, func(t *testing.T) {
+					h := newPartialRunHarness(t, 1, 0)
+					h.cases[0].Name = "tc-1"
+					h.cases[0].HTTPResp.StatusCode = 200
+					h.cases[0].HTTPResp.Body = `{"ok":true}`
+					h.replayer.hookImpl = statusHooks{
+						respByTest: map[string]*models.HTTPResp{
+							"tc-1": {StatusCode: 500, Body: `{"error":"miss"}`},
+						},
 					}
-					for _, seed := range []struct {
-						label     string
-						nextSteps string
-					}{
-						{
-							label:     "generic_miss",
-							nextSteps: "The test made one more call than recorded.",
-						},
-						{
-							label:     "cli_only_h2_parser_hint",
-							nextSteps: cliParserHint,
-						},
-					} {
-						t.Run(seed.label, func(t *testing.T) {
-							h := newPartialRunHarness(t, 1, 0)
-							h.cases[0].Name = "tc-1"
-							h.cases[0].HTTPResp.StatusCode = 200
-							h.cases[0].HTTPResp.Body = `{"ok":true}`
-							h.replayer.hookImpl = statusHooks{
-								respByTest: map[string]*models.HTTPResp{
-									"tc-1": {StatusCode: 500, Body: `{"error":"miss"}`},
-								},
-							}
-							h.replayer.config.Command = "./app"
-							h.replayer.config.CommandType = string(utils.Native)
-							h.replayer.config.Test.MaxFlakyChecks = 1
-							if mode.console {
-								h.replayer.SetConsole(stdoutConsole{})
-							} else {
-								h.replayer.SetConsole(nil)
-							}
+					h.replayer.config.Command = "./app"
+					h.replayer.config.CommandType = string(utils.Native)
+					if mode.console {
+						h.replayer.SetConsole(stdoutConsole{})
+					} else {
+						h.replayer.SetConsole(nil)
+					}
 
-							miss := models.UnmatchedCall{
-								Protocol:      "HTTP2",
-								ActualSummary: "GET /v1/items/12345/values",
-								Destination:   "config.example:8443",
-								Kind:          models.MissExtraCall,
-								Recorded:      1,
-								MatchPhase:    models.MatchPhaseNoMocks,
-								NextSteps:     seed.nextSteps,
-							}
-							h.instr.mockErrorsFor = misses(reads(miss))
+					miss := models.UnmatchedCall{
+						Protocol:      "HTTP2",
+						ActualSummary: "GET /v1/items/12345/values",
+						Destination:   "config.example:8443",
+						Kind:          models.MissExtraCall,
+						Recorded:      1,
+						MatchPhase:    models.MatchPhaseNoMocks,
+						NextSteps:     seed.nextSteps,
+					}
+					h.instr.mockErrorsFor = misses(reads(miss))
 
-							core, logs := observer.New(zapcore.InfoLevel)
-							h.replayer.logger = zap.New(core)
-							saved := utils.ErrCode
-							utils.ErrCode = 0
-							t.Cleanup(func() { utils.ErrCode = saved })
+					core, logs := observer.New(zapcore.InfoLevel)
+					h.replayer.logger = zap.New(core)
+					saved := utils.ErrCode
+					utils.ErrCode = 0
+					t.Cleanup(func() { utils.ErrCode = saved })
 
-							ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
-							defer cancel()
-							_ = h.replayer.Start(ctx)
+					ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
+					defer cancel()
+					_ = h.replayer.Start(ctx)
 
-							if h.report.report == nil || len(h.report.report.Tests) == 0 || len(h.report.report.Tests[0].FailureInfo.UnmatchedCalls) == 0 {
-								t.Fatalf("missing UnmatchedCalls on tc-1 result: %+v", h.report.report)
-							}
-							perCall := h.report.report.Tests[0].FailureInfo.UnmatchedCalls[0].NextSteps
-							hasPerCallUI := strings.Contains(perCall, "Recordings page") && strings.Contains(perCall, "'Mark as worker mock'")
-							if hasPerCallUI != mode.wantUI {
-								t.Errorf("per-call NextSteps UI=%v, want %v; got %q", hasPerCallUI, mode.wantUI, perCall)
-							}
-							if seed.label == "cli_only_h2_parser_hint" && strings.Count(perCall, "sessionCalls:") != wantSessionCount {
-								t.Errorf("per-call NextSteps sessionCalls count=%d, want %d; got %q", strings.Count(perCall, "sessionCalls:"), wantSessionCount, perCall)
-							}
+					if h.report.report == nil || len(h.report.report.Tests) == 0 || len(h.report.report.Tests[0].FailureInfo.UnmatchedCalls) == 0 {
+						t.Fatalf("missing UnmatchedCalls on tc-1 result: %+v", h.report.report)
+					}
+					perCall := h.report.report.Tests[0].FailureInfo.UnmatchedCalls[0].NextSteps
+					hasPerCallUI := strings.Contains(perCall, "Recordings page") && strings.Contains(perCall, "'Mark as worker mock'")
+					if hasPerCallUI != mode.wantUI {
+						t.Errorf("per-call NextSteps UI=%v, want %v; got %q", hasPerCallUI, mode.wantUI, perCall)
+					}
+					if seed.label == "cli_only_h2_parser_hint" && strings.Count(perCall, "sessionCalls:") != wantSessionCount {
+						t.Errorf("per-call NextSteps sessionCalls count=%d, want %d; got %q", strings.Count(perCall, "sessionCalls:"), wantSessionCount, perCall)
+					}
 
-							wantSummaryMsg := "Failed tests also made outgoing calls that did not match the recorded mocks (see each test's response diff for why it failed)."
-							if proven {
-								wantSummaryMsg = "Some testsets failed due to mock differences."
-							}
-							summaryLines := logs.FilterMessage(wantSummaryMsg).All()
-							if len(summaryLines) != 1 {
-								t.Fatalf("expected 1 end-of-run mock-differences line (%q), got %d: %v", wantSummaryMsg, len(summaryLines), logs.All())
-							}
-							endStep := fmt.Sprint(summaryLines[0].ContextMap()["next_step"])
-							hasEndUI := strings.Contains(endStep, "Recordings page") && strings.Contains(endStep, "'Mark as worker mock'")
-							if hasEndUI != mode.wantUI {
-								t.Errorf("end-of-run next_step UI=%v, want %v; got %q", hasEndUI, mode.wantUI, endStep)
-							}
-						})
+					wantSummaryMsg := "Some testsets failed due to mock differences."
+					summaryLines := logs.FilterMessage(wantSummaryMsg).All()
+					if len(summaryLines) != 1 {
+						t.Fatalf("expected 1 end-of-run mock-differences line (%q), got %d: %v", wantSummaryMsg, len(summaryLines), logs.All())
+					}
+					endStep := fmt.Sprint(summaryLines[0].ContextMap()["next_step"])
+					hasEndUI := strings.Contains(endStep, "Recordings page") && strings.Contains(endStep, "'Mark as worker mock'")
+					if hasEndUI != mode.wantUI {
+						t.Errorf("end-of-run next_step UI=%v, want %v; got %q", hasEndUI, mode.wantUI, endStep)
 					}
 				})
 			}

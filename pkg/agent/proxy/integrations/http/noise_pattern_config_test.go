@@ -99,7 +99,7 @@ func TestKeployYmlRequestBodyPatternUnderStrictEnforcement(t *testing.T) {
 	} {
 		noise := requestBodyNoise(map[string][]string{"id": {c.pattern}})
 		db := &mockMemDb{mocks: []*models.Mock{recorded("m", "/x", ct, `{"id":1,"name":"a"}`)}, updateUnFilteredReturn: true}
-		ok, _, _, err := newHTTP().match(context.Background(), sent("/x", ct, `{"id":2,"name":"a"}`), db, noise.Header, noise.Body, noise.URL, true, false, true, true, true)
+		ok, _, _, err := newHTTP().match(context.Background(), sent("/x", ct, `{"id":2,"name":"a"}`), db, noise.Header, noise.Body, noise.URL, true)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -100,17 +100,105 @@ type learnNoise struct {
 	// candidate; one held LearnEchoOnly is learned only as an echo
 	// (heldLearned).
 	hold func(leaf string) LearnHold
+	// Outgoing-only absent request-header excusal state (mirrors strictNoise):
+	// absentBucket is parsed from opts.NoiseConfig["requestheader"]; absent,
+	// absentVerdict, and absentNames come from the MockMemDb via withSources.
+	absentBucket  models.RequestHeaderAbsentNoise
+	absent        integrations.AbsentPropagatedMatcher
+	absentVerdict integrations.AbsentVerdictMatcher
+	absentNames   integrations.AbsentNamesMatcher
+	// liveHost and liveQuery hold the current live HTTP call's host and query
+	// parameters (populated by withCall) for absent-header host matching and
+	// AWS SigV4 presigned query parameter comparison in httpKnown.ExcusedPair.
+	liveHost  string
+	liveQuery map[string][]string
 }
 
 // withSources is n reading what db's scope table declares of each
-// recording (declaredIn).
+// recording (declaredIn), plus any absent-header matchers db implements.
 func (n learnNoise) withSources(db integrations.MockMemDb) learnNoise {
 	n.declaredRules = declaredIn(db)
+	return n.withAbsentSources(db)
+}
+
+// withAbsentSources wires db's absent-header matchers onto n without touching
+// declaredRules (which callers or tests may have pre-populated on n).
+func (n learnNoise) withAbsentSources(db integrations.MockMemDb) learnNoise {
+	if ap, ok := db.(integrations.AbsentPropagatedMatcher); ok {
+		n.absent = ap
+	}
+	if av, ok := db.(integrations.AbsentVerdictMatcher); ok {
+		n.absentVerdict = av
+	}
+	if an, ok := db.(integrations.AbsentNamesMatcher); ok {
+		n.absentNames = an
+	}
 	return n
 }
 
+func (n learnNoise) withCall(ctx context.Context, live httpParts) learnNoise {
+	n.liveHost = live.host
+	n.liveQuery = live.query
+	if n.absentBucket.Empty() {
+		if cb := absentHeaderBucketFrom(ctx); !cb.Empty() {
+			n.absentBucket = cb
+		}
+	}
+	return n
+}
+
+func (n learnNoise) absentVerdictFor(mock *models.Mock) func(key, recVal string) integrations.AbsentHeaderVerdict {
+	if n.absentVerdict != nil {
+		return n.absentVerdict.AbsentVerdict(mock)
+	}
+	if n.absent == nil {
+		return nil
+	}
+	fn := n.absent.AbsentOK(mock)
+	if fn == nil {
+		return nil
+	}
+	return func(key, recVal string) integrations.AbsentHeaderVerdict {
+		if fn(key, recVal) {
+			return integrations.AbsentVerdictExcused
+		}
+		return integrations.AbsentVerdictNotGoverned
+	}
+}
+
+func (n learnNoise) absentNameOK() func(key string) bool {
+	if n.absentNames == nil || !n.absentNames.HasAbsentNames() {
+		return nil
+	}
+	return n.absentNames.AbsentNameOK
+}
+
+func (n learnNoise) effectiveAbsentBucket(ctx context.Context) models.RequestHeaderAbsentNoise {
+	if !n.absentBucket.Empty() {
+		return n.absentBucket
+	}
+	return absentHeaderBucketFrom(ctx)
+}
+
+func (n learnNoise) recordExcusedAbsentHeaders(ctx context.Context, m *models.Mock, input *req) {
+	if n.absentNames == nil || m == nil || input == nil {
+		return
+	}
+	bucket := n.effectiveAbsentBucket(ctx)
+	if !n.absentNames.HasAbsentNames() && bucket.Empty() {
+		return
+	}
+	if exc := excusedAbsentHeaderNamesForStrict(ctx, m, input.header, liveHost(input), n.headers, n.headerPats, n.absentVerdictFor(m), n.absentNameOK(), bucket); len(exc) > 0 {
+		n.absentNames.RecordExcusedAbsentHeaderNames(m, exc)
+	}
+}
+
 func (h *HTTP) newLearnNoise(opts models.OutgoingOptions, bodyNoise map[string][]string, urlNoise []string) learnNoise {
-	n := learnNoise{body: matcher.NewNoiseLookup(bodyNoise), url: compileURLNoise(h.Logger, urlNoise)}
+	n := learnNoise{
+		body:         matcher.NewNoiseLookup(bodyNoise),
+		url:          compileURLNoise(h.Logger, urlNoise),
+		absentBucket: models.ParseRequestHeaderNoise(opts.NoiseConfig),
+	}
 	n.headers, n.headerPats = splitHeaderNoise(h.Logger, opts.NoiseConfig["header"])
 	n.ownHeaders = map[string]bool{}
 	n.valueOnlyHeaders = map[string]bool{}
@@ -157,6 +245,56 @@ type httpParts struct {
 	body      []byte
 	// dest is where the request went, as the strict matcher reads it (S1).
 	dest destination
+	// legacyHostlessHTTP11 is true for pre-2025 HTTP/1.1 recordings that
+	// omitted the Host header, had a path-only URL, and carried no container
+	// key. Only the learn/migration pass pairs them so Host can be backfilled
+	// onto disk; strict replay (!Learn) keeps sameDestination fail-closed.
+	legacyHostlessHTTP11 bool
+}
+
+// isLegacyHostlessHTTP11 reports whether m is a pre-2025 HTTP/1.1 recording
+// that carries no destination anywhere (no Host header, path-only URL, no
+// container key). HTTP/1.0 calls without Host are excluded.
+func isLegacyHostlessHTTP11(m *models.Mock) bool {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	r := m.Spec.HTTPReq
+	if r.ProtoMajor != 1 || r.ProtoMinor != 1 {
+		return false
+	}
+	d := recordedDestination(m)
+	return !d.container && d.host == ""
+}
+
+// legacyBackfillHost returns the live destination host to backfill onto a
+// pre-2025 host-less HTTP/1.1 mock during automatic migration, preferring the
+// live Host header and falling back to the live connection's destination host.
+func legacyBackfillHost(ctx context.Context, in *req) string {
+	if in != nil && in.header != nil {
+		if lh := strings.TrimSpace(in.header.Get("Host")); lh != "" {
+			return lh
+		}
+	}
+	d := liveDestination(ctx, in)
+	if d.host != "" {
+		return d.host
+	}
+	return ""
+}
+
+// maybeBackfillLegacyHost populates plan.backfillHost when m is a pre-2025
+// host-less HTTP/1.1 recording and the live request carries a real destination
+// host, logging the backfill once per matched mock.
+func (h *HTTP) maybeBackfillLegacyHost(ctx context.Context, in *req, m *models.Mock, plan *pairing) {
+	if !isLegacyHostlessHTTP11(m) {
+		return
+	}
+	if lh := legacyBackfillHost(ctx, in); lh != "" {
+		plan.backfillHost = lh
+		h.Logger.Info("migrating legacy pre-Host HTTP/1.1 mock: backfilling missing Host header from live destination",
+			zap.String("mock", m.Name), zap.String("host", lh))
+	}
 }
 
 func liveParts(ctx context.Context, in *req) httpParts {
@@ -201,6 +339,7 @@ func parseRecordedParts(m *models.Mock) httpParts {
 	}
 	p.host = strings.ToLower(p.header["host"])
 	p.mediaType = mediaTypeOf(p.header["content-type"])
+	p.legacyHostlessHTTP11 = r.ProtoMajor == 1 && r.ProtoMinor == 1 && !p.dest.container && p.dest.host == ""
 	return p
 }
 
@@ -222,8 +361,28 @@ const sameDest = "="
 // destOf is the destination in a recorded request's operation key, for the
 // live request live: the same one as the strict matcher's (sameDestination,
 // S1), else the recording's own (its container's key, or its authority).
+// Host-bearing mocks stay strictly bound to their recorded host, while legacy
+// pre-2025 host-less HTTP/1.1 mocks resolve cleanly via sameDestination.
 func destOf(live, rec httpParts) string {
 	if sameDestination(live.dest, rec.dest) {
+		return sameDest
+	}
+	if rec.dest.container {
+		return "container " + rec.dest.key
+	}
+	return rec.dest.host
+}
+
+// destOfLearn is destOf for the learn/migration pass only: pre-2025 HTTP/1.1
+// recordings that omitted Host on path-only URLs may pair with a live HTTP/1.1
+// call carrying a real destination host (including keyed/container calls) so
+// maybeBackfillLegacyHost backfills Host onto the mock. Strict replay never
+// calls destOfLearn.
+func destOfLearn(live, rec httpParts) string {
+	if sameDestination(live.dest, rec.dest) {
+		return sameDest
+	}
+	if rec.legacyHostlessHTTP11 && live.dest.host != "" {
 		return sameDest
 	}
 	if rec.dest.container {
@@ -485,7 +644,7 @@ func multipartLeaves(p httpParts, leaves map[string]learn.Leaf, fixed map[string
 // known is what a comparison with the recorded mock m excuses: keploy.yml's
 // noise, the noise learned onto m, and m's obfuscated values (Mock.Noise).
 func (n learnNoise) known(m *models.Mock) learn.Known {
-	return httpKnown{n: n, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules)}
+	return httpKnown{n: n, mock: m, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules)}
 }
 
 // declaredClocksOf is learned, the drifted leaves of a call paired with m,
@@ -566,11 +725,12 @@ func claimTimesOf(learned []learn.Learned, w *learn.Window, timeForm bool) []lea
 // knownAsRecorded is known without the noise learned onto m: the recording
 // as the learn step first compared it, for a spent mock (learn.Candidate).
 func (n learnNoise) knownAsRecorded(m *models.Mock) learn.Known {
-	return httpKnown{n: n, values: util.NewNoiseChecker(m.Noise)}
+	return httpKnown{n: n, mock: m, values: util.NewNoiseChecker(m.Noise)}
 }
 
 type httpKnown struct {
 	n       learnNoise
+	mock    *models.Mock
 	learned map[string][]string
 	values  *util.NoiseChecker
 	// clocks are the places an earlier learning learned as reads of the
@@ -619,6 +779,25 @@ func (k httpKnown) ExcusedPair(rec, live learn.Leaf, inRec, inLive bool) (bool, 
 			return ok && len(diffs) == 0, false
 		}
 	}
+	// AWS SigV4 presigned URL query parameters (founder decision 25, matching
+	// strict_compare.go and sigV4PartsHold): a presigned URL re-signed with
+	// the same credential scope (region, service, terminator) is exact on its
+	// grammar-owned query parameters (X-Amz-Credential, X-Amz-Date,
+	// X-Amz-Signature, X-Amz-Security-Token) so none of them drifts into
+	// learned noise or a cross-call variable (e.g. X-Amz-Date colliding with
+	// an earlier PutObject header.X-Amz-Date in the same second), while a
+	// changed scope is never excused by learned noise.
+	if !guarded && strings.HasPrefix(ref.Noise, "url.query.") && (!inRec || k.values == nil || !k.values.IsNoisy(rec.Value)) {
+		if k.mock != nil && k.mock.Spec.HTTPReq != nil && (strings.Contains(k.mock.Spec.HTTPReq.URL, "X-Amz-Signature") || k.mock.Spec.HTTPReq.URLParams["X-Amz-Signature"] != "") {
+			qname := strings.TrimPrefix(ref.Noise, "url.query.")
+			rq := recordedParts(k.mock).query
+			if _, recPresigned := parsePresignedSigV4(url.Values(rq)); recPresigned {
+				if byGrammar, diffs := presignedDiffs(url.Values(rq), url.Values(k.n.liveQuery)); byGrammar[qname] {
+					return len(diffs) == 0, false
+				}
+			}
+		}
+	}
 	_, clock := k.clocks[ref.Path]
 	_, declared := k.declared[ref.Path]
 	if !guarded && !clock && !declared && (learnedCovers(k.learned, ref.Path) || ref.Noise != ref.Path && hasKey(k.learned, ref.Noise)) {
@@ -636,8 +815,29 @@ func (k httpKnown) ExcusedPair(rec, live learn.Leaf, inRec, inLive bool) (bool, 
 			return true, false
 		}
 	case strings.HasPrefix(ref.Noise, "header."):
-		if k.n.headerCovers(strings.TrimPrefix(ref.Noise, "header."), rec.Value, live.Value, both) {
+		name := strings.TrimPrefix(ref.Noise, "header.")
+		if k.n.headerCovers(name, rec.Value, live.Value, both) {
 			return true, false
+		}
+		// Outgoing-only absent request-header excusal: applies ONLY when
+		// recorded holds the header and live omits it (inRec && !inLive),
+		// honoring AbsentVerdict (Rule 1 / never-excuse), per-test
+		// AbsentNamesFor, and the global/host requestheader bucket (matching
+		// strict_compare.go:1577-1600). Present headers are still compared
+		// strictly.
+		if inRec && !inLive && !guarded {
+			verdict := integrations.AbsentVerdictNotGoverned
+			if fn := k.n.absentVerdictFor(k.mock); fn != nil {
+				verdict = fn(name, rec.Value)
+			}
+			if verdict == integrations.AbsentVerdictExcused {
+				return true, false
+			}
+			if verdict != integrations.AbsentVerdictRefused {
+				if (k.n.absentNames != nil && k.n.absentNames.AbsentNameOK(name)) || k.n.absentBucket.Excuses(name, k.n.liveHost) {
+					return true, false
+				}
+			}
 		}
 	}
 	if scalarLeaf(ref) && k.values != nil && k.values.IsNoisy(ref.Value) {
@@ -1040,6 +1240,7 @@ func (h *HTTP) learnScope(mockDb integrations.MockMemDb, tracker *learn.Tracker,
 	if err != nil {
 		return scope{}, err
 	}
+	r.allowLegacyHostless = true
 	return r.scope(live, liveShape, n, pool), nil
 }
 
@@ -1056,7 +1257,8 @@ func (h *HTTP) learnReads(mockDb integrations.MockMemDb, tracker *learn.Tracker)
 		return scopeReads{}, errors.New("error while matching the request with the mocks")
 	}
 	r := h.learnRules(mockDb, tracker)
-	r.perTest, r.session = perTest, session
+	r.perTest = integrations.WithoutSpent(mockDb, perTest)
+	r.session = integrations.WithoutSpent(mockDb, session)
 	return r, nil
 }
 
@@ -1131,10 +1333,11 @@ func (h *HTTP) learnScopeIn(snap integrations.RoundSnapshot, live httpParts, liv
 	r := scopeReads{
 		perTest: snap.PerTest, session: snap.Session, open: snap.Open,
 		windows: snap, inFlight: snap, pools: snap,
-		exactBackground: snap.ExactBackground(),
-		background:      snap.InBackground,
-		answered:        func(name string) bool { return answered[name] != nil },
-		answeredMocks:   func() []*models.Mock { return order },
+		exactBackground:     snap.ExactBackground(),
+		background:          snap.InBackground,
+		answered:            func(name string) bool { return answered[name] != nil },
+		answeredMocks:       func() []*models.Mock { return order },
+		allowLegacyHostless: true,
 	}
 	return r.scope(live, liveShape, n, pool)
 }
@@ -1166,6 +1369,17 @@ type scopeReads struct {
 	// verify is the handler's verify mode (HTTP.verifying), for
 	// learnedGroup.
 	verify bool
+	// allowLegacyHostless enables pre-2025 host-less HTTP/1.1 pairing during
+	// learn/migration passes only; strict replay (learnedMatchOf /
+	// learnedGroup) keeps this false so host-less mocks stay fail-closed.
+	allowLegacyHostless bool
+}
+
+func (r scopeReads) dest(live, rec httpParts) string {
+	if r.allowLegacyHostless {
+		return destOfLearn(live, rec)
+	}
+	return destOf(live, rec)
 }
 
 // scope is the scope r reads.
@@ -1188,7 +1402,7 @@ func (r scopeReads) scope(live httpParts, liveShape learn.Shape, n learnNoise, p
 		}
 		learnVisits.Add(1)
 		rp := recordedParts(m)
-		d := destOf(live, rp)
+		d := r.dest(live, rp)
 		masked := n.maskedPath(rp.path)
 		// The key first: a body is decoded only for a candidate.
 		if operationKey(rp.method, d, segmentCount(masked)) != liveShape.Key {
@@ -1213,7 +1427,7 @@ func (r scopeReads) scope(live httpParts, liveShape learn.Shape, n learnNoise, p
 		}
 		for _, m := range inRecordedOrder(gone) {
 			rp := recordedParts(m)
-			d := destOf(live, rp)
+			d := r.dest(live, rp)
 			masked := n.maskedPath(rp.path)
 			if operationKey(rp.method, d, segmentCount(masked)) != liveShape.Key {
 				continue
@@ -1704,7 +1918,7 @@ func givenEarlier(paired *models.Mock, set, served, given []*models.Mock, earlie
 	}
 }
 
-// orderMiss is the order rule's reading, under the proven switch outside
+// orderMiss is the order rule's reading, outside
 // record's full round, of a request no mock answered: when the recorded call
 // it most resembles holds an array it sent with the recorded elements in
 // another order, the miss is unstable_order in any round (design §7.3), and
@@ -1725,7 +1939,7 @@ func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.Mo
 }
 
 // learnMatch decides a request of record's full round (opts.Learn, under the
-// proven switch) with the learn step (design §7.2): the first mock that
+// exact serving) with the learn step (design §7.2): the first mock that
 // matches it exactly, modulo what is known, is served; otherwise the unique
 // closest unconsumed mock it drifted from is served, and what drifted is
 // learned onto that mock (noise or a variable, an echo included: learnPlan);
@@ -1753,6 +1967,7 @@ func (h *HTTP) learnMatch(ctx context.Context, input *req, mockDb integrations.M
 func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations.MockMemDb, n learnNoise, opts models.OutgoingOptions, mark integrations.CallRound, call *integrations.CallRound) (*models.Mock, *learnMiss, error) {
 	tracker := learn.TrackerFrom(ctx)
 	live := liveParts(ctx, input)
+	n = n.withAbsentSources(mockDb).withCall(ctx, live)
 	liveShape := n.shape(live, sameDest)
 	// unclaimed are the mocks this call's claim failed on, each with the
 	// store's revision read before the pass that failed read its scope. A
@@ -2048,7 +2263,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			}
 			if picked != m {
 				rp := recordedParts(picked)
-				rec = n.shape(rp, destOf(live, rp))
+				rec = n.shape(rp, destOfLearn(live, rp))
 			}
 			if stuck(picked, read.at) {
 				return refused(picked, res, sc)
@@ -2068,6 +2283,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 						st.retake = true
 						continue
 					}
+					h.maybeBackfillLegacyHost(ctx, input, picked, &plan)
 					out, claimed, why, err := h.claimLearned(ctx, picked, claimDb, plan, sc.owner(), input.written)
 					if err != nil || why != "" || !claimed {
 						tracker.Unanswer(test, picked.Name)
@@ -2087,6 +2303,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 					if e, ok := n.servedExchange(tracker.Drifts(), picked, answered, rec, recordedParts(picked), liveShape, input, live, out, own, h.learnedView(picked, plan)); ok {
 						tracker.Served(test, learn.Named(e, plan.vars, plan.clocks))
 					}
+					n.recordExcusedAbsentHeaders(ctx, out, input)
 					return out, nil, nil
 				}
 			}
@@ -2130,17 +2347,18 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			// matcher's does: a stated recording no open test owns is a
 			// reusable one, kept and served in turn (cursorPick), never
 			// used up.
+			h.maybeBackfillLegacyHost(ctx, input, picked, &plan)
 			var out *models.Mock
 			var claimed bool
 			var err error
-			if len(plan.vars) > 0 || len(plan.binds) > 0 {
+			if len(plan.vars) > 0 || len(plan.binds) > 0 || plan.backfillHost != "" {
 				var why string
 				if out, claimed, why, err = h.claimLearned(ctx, picked, claimDb, plan, sc.owner(), input.written); why != "" {
 					plan, answered = pairing{}, nil
 				}
 			}
-			if len(plan.vars) == 0 && len(plan.binds) == 0 {
-				out, claimed, err = h.claim(context.WithValue(ctx, ownedKey{}, sc.owner()), picked, claimDb, nil, nil)
+			if len(plan.vars) == 0 && len(plan.binds) == 0 && plan.backfillHost == "" {
+				out, claimed, err = h.claim(context.WithValue(ctx, ownedKey{}, sc.owner()), picked, claimDb)
 			}
 			if err != nil || !claimed {
 				if own {
@@ -2157,6 +2375,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			if e, ok := n.servedExchange(tracker.Drifts(), picked, answered, rec, recordedParts(picked), liveShape, input, live, out, own, h.learnedView(picked, plan)); ok {
 				tracker.Served(test, learn.Named(e, plan.vars, plan.clocks))
 			}
+			n.recordExcusedAbsentHeaders(ctx, out, input)
 			return out, nil, nil
 
 		case learn.Paired:
@@ -2307,6 +2526,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 				st.retake = true
 				continue
 			}
+			h.maybeBackfillLegacyHost(ctx, input, m, &plan)
 			out, claimed, why, err := h.claimLearned(ctx, m, claimDb, plan, sc.owner(), input.written)
 			if own && (err != nil || why != "" || !claimed) {
 				tracker.Unanswer(test, m.Name)
@@ -2340,6 +2560,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			if e, ok := n.servedExchange(tracker.Drifts(), m, answered, c.Shape, recordedParts(m), liveShape, input, live, out, own, h.learnedView(m, plan)); ok {
 				tracker.Served(test, learn.Named(e, plan.vars, plan.clocks))
 			}
+			n.recordExcusedAbsentHeaders(ctx, out, input)
 			return out, nil, nil
 		}
 		miss := &learnMiss{res: res, pool: sc.http}
@@ -2387,7 +2608,7 @@ func exactlyElsewhere(input *req, mockDb integrations.MockMemDb, sc scope, live 
 			return true
 		}
 		rp := recordedParts(m)
-		d := destOf(live, rp)
+		d := destOfLearn(live, rp)
 		if operationKey(rp.method, d, len(n.segments(rp.path))) != liveShape.Key {
 			return true
 		}
@@ -2673,10 +2894,11 @@ type pairing struct {
 	// clocks are the places learned as a read of the app's clock, plain or
 	// plus a constant offset (learn.Learned.Clock): still compared, at a
 	// replay, against the call's window on the app's clock, so never noise.
-	clocks map[string]models.ClockOffset
-	vars   models.MockVariables
-	binds  map[string]models.MockVariables
-	values map[string]variables.Binding
+	clocks       map[string]models.ClockOffset
+	vars         models.MockVariables
+	binds        map[string]models.MockVariables
+	values       map[string]variables.Binding
+	backfillHost string
 }
 
 // newPairing is a pairing that learned nothing yet.
@@ -2873,7 +3095,7 @@ func learnPlanWith(tracker *learn.Tracker, test uint64, m *models.Mock, rec lear
 			case !own || !from.Client && !from.CallBinds():
 				// A value the run made, sent by the set's start-up or an
 				// earlier test's own call (from.Run), is the run's variable:
-				// bound there, used here, under the proven switch; without
+				// bound there, used here, ; without
 				// it only a test's own calls carry its variables.
 				return p, r.Path + " carries a value " + from.Mock + " sent " + learn.SentWhere(from) + ", and only a test's own calls carry its variables"
 			}
@@ -3273,6 +3495,9 @@ func (h *HTTP) claimLearned(ctx context.Context, m *models.Mock, mockDb integrat
 		if len(p.vars) > 0 || len(p.binds) > 0 {
 			spec.SetLearned(mergeVariables(spec.Learned(), p.vars), mergeBinds(spec.LearnedBinds(), p.binds))
 		}
+		if p.backfillHost != "" {
+			spec.SetLearnedHost(p.backfillHost)
+		}
 	})
 	return served, claimed, "", nil
 }
@@ -3341,20 +3566,6 @@ func recordedFirst(a, b *models.Mock) bool {
 	return a.Name < b.Name
 }
 
-// leafPaths are leaves' exact paths, sorted, without repeats.
-func leafPaths(ls []learn.Leaf) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, l := range ls {
-		if !seen[l.Path] {
-			seen[l.Path] = true
-			out = append(out, l.Path)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
 // servedExchange is the exchange F served from m (paired as rec, recorded
 // as rp; the live request live, read as liveShape) as a later request of the
 // test reads it: earlierOf, with the header values the comparison excuses
@@ -3393,7 +3604,7 @@ func (n learnNoise) servedExchange(dc *learn.DriftCache, m, recorded *models.Moc
 	if len(n.url) > 0 {
 		unmasked := n
 		unmasked.url = nil
-		rec, liveShape = unmasked.shape(rp, destOf(live, rp)), unmasked.shape(live, sameDest)
+		rec, liveShape = unmasked.shape(rp, destOfLearn(live, rp)), unmasked.shape(live, sameDest)
 	}
 	if in != nil && in.written != nil && served != nil {
 		served, av = in.written(served), writtenView(av, in.written)
@@ -3605,7 +3816,7 @@ func withExcused(e learn.Earlier, n learnNoise, live, rec httpParts) learn.Earli
 	return e
 }
 
-// learnedMatch serves, under the proven switch outside record's full round, a
+// learnedMatch serves, outside record's full round, a
 // request whose first exact match, modulo what is known, carries noise the
 // learn step learned: the replays after F honour what F learned, in every
 // part of the request (its path, query, headers and body). The test's own
@@ -3624,6 +3835,7 @@ func (h *HTTP) learnedMatch(ctx context.Context, input *req, mockDb integrations
 // the reads of while its staging is the call's (learnIndexes.of).
 func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base integrations.MockMemDb, n learnNoise, opts models.OutgoingOptions) (*models.Mock, error) {
 	live := liveParts(ctx, input)
+	n = n.withAbsentSources(mockDb).withCall(ctx, live)
 	liveShape := n.shape(live, sameDest)
 	// reread: a claim of the pass before failed (another call took the
 	// recording first): the call reads the store itself from then on, so a
@@ -3645,7 +3857,19 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 		if len(hit.Spec.ReqBodyNoise) == 0 {
 			return nil, nil
 		}
-		picked, commit, answered := h.cursorPick(hit, group, owner, mockDb, !opts.DisableStatefulMocks)
+		var picked *models.Mock
+		var commit func()
+		var answered *answeredSequence
+		if _, exact := integrations.SequenceViewOf(mockDb); exact {
+			picked, commit, answered = h.cursorPick(hit, group, owner, mockDb, !opts.DisableStatefulMocks)
+		} else {
+			if learn.TrackerFrom(ctx) == nil {
+				if o, ok := mockDb.(integrations.TestOwner); ok {
+					owner = o.OwnedByOpenTest
+				}
+			}
+			picked, commit, answered = h.strictCursorPick(group, owner, mockDb, !opts.DisableStatefulMocks, nil)
+		}
 		if answered != nil {
 			// Each recording the walk holds has answered: the strict pass
 			// decides the call, and misses it the same way.
@@ -3657,7 +3881,7 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 			// decision 25), so this call is its to decide.
 			return nil, nil
 		}
-		served, claimed, err := h.claim(context.WithValue(ctx, ownedKey{}, owner), picked, mockDb, nil, nil)
+		served, claimed, err := h.claim(context.WithValue(ctx, ownedKey{}, owner), picked, mockDb)
 		if err != nil {
 			return nil, err
 		}
@@ -3665,6 +3889,7 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 			if commit != nil {
 				commit()
 			}
+			n.recordExcusedAbsentHeaders(ctx, served, input)
 			return served, nil
 		}
 		reread = true
@@ -3675,26 +3900,44 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 // SigV4 Authorization header whose credential scope, signed headers, or scheme
 // changed in record's full round (founder decision 25).
 func (n learnNoise) sigV4Why(drift []string, rec, live httpParts, m *models.Mock) string {
-	if n.headers["authorization"] || !slices.Contains(drift, "header.authorization") {
-		return ""
+	if !n.headers["authorization"] && slices.Contains(drift, "header.authorization") {
+		if _, guarded := n.userPatterns("header.authorization"); !guarded {
+			rv := rec.header["authorization"]
+			if rv != "" && !util.NewNoiseChecker(m.Noise).IsNoisy(rv) {
+				if _, recSigV4 := parseSigV4Authorization(rv); recSigV4 {
+					diffs, ok := sigV4AuthorizationDiffs(rv, live.header["authorization"])
+					if !ok {
+						return "header.authorization is not AWS SigV4 as recorded, and keploy does not learn that as noise"
+					}
+					if len(diffs) > 0 {
+						part := strings.TrimPrefix(diffs[0].diff.Path, "header.authorization.")
+						return "header.authorization changed its AWS SigV4 " + part + ", and keploy does not learn that as noise"
+					}
+				}
+			}
+		}
 	}
-	if _, guarded := n.userPatterns("header.authorization"); guarded {
-		return ""
-	}
-	rv := rec.header["authorization"]
-	if rv == "" || util.NewNoiseChecker(m.Noise).IsNoisy(rv) {
-		return ""
-	}
-	if _, recSigV4 := parseSigV4Authorization(rv); !recSigV4 {
-		return ""
-	}
-	diffs, ok := sigV4AuthorizationDiffs(rv, live.header["authorization"])
-	if !ok {
-		return "header.authorization is not AWS SigV4 as recorded, and keploy does not learn that as noise"
-	}
-	if len(diffs) > 0 {
-		part := strings.TrimPrefix(diffs[0].diff.Path, "header.authorization.")
-		return "header.authorization changed its AWS SigV4 " + part + ", and keploy does not learn that as noise"
+	if _, recPresigned := parsePresignedSigV4(url.Values(rec.query)); recPresigned {
+		byGrammar, diffs := presignedDiffs(url.Values(rec.query), url.Values(live.query))
+		for _, path := range drift {
+			qname, ok := strings.CutPrefix(path, "url.query.")
+			if !ok {
+				continue
+			}
+			if _, guarded := n.userPatterns(path); guarded {
+				continue
+			}
+			if byGrammar == nil {
+				if qname == "X-Amz-Credential" || qname == "X-Amz-Date" || qname == "X-Amz-Signature" || qname == "X-Amz-Security-Token" {
+					return path + " is not an AWS SigV4 presigned URL as recorded, and keploy does not learn that as noise"
+				}
+				continue
+			}
+			if byGrammar[qname] && len(diffs) > 0 {
+				part := strings.TrimPrefix(diffs[0].diff.Path, "query.X-Amz-Credential.")
+				return path + " changed its AWS SigV4 " + part + ", and keploy does not learn that as noise"
+			}
+		}
 	}
 	return ""
 }

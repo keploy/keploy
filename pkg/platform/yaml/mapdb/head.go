@@ -32,7 +32,7 @@ const (
 
 // encodeOver encodes mapping in format to replace old, the file's bytes
 // before (nil for a new file), as a writer of the file (testSetID's) writes
-// it, whatever the proven switch. doc is the YAML document old parses to,
+// it, whatever exact serving. doc is the YAML document old parses to,
 // which the writer decoded its mapping from (decodeInto; nil when old holds
 // none). A YAML file keeps what a hand edit added to old (EncodeOver), and
 // keploy says what it could not keep, so an edit is never lost without a

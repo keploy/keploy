@@ -85,7 +85,6 @@ func (c landsOnClose) Close() error {
 // with pUtil.RecoverInto's close first the request landed on it, so the serve
 // read as one the application had its answer to (1,1).
 func TestAReplayWhoseParserPanicsEndsItsRequestAloftUntold(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	tr := learn.NewTracker()
 	tr.Begin()
 	k := &keptConn{f: tr.Lift()}

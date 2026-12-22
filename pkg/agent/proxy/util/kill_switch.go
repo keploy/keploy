@@ -16,21 +16,21 @@ import (
 // expected to change).
 const envDisableParsing = "KEPLOY_DISABLE_PARSING"
 
-// KillSwitch is a process-wide flag that disables parser dispatch
-// in record mode. When Enabled returns true, the proxy's dispatcher
-// should route new connections straight to raw passthrough and skip
-// all parser matching and recording.
+// KillSwitch is a process-wide flag that disables parser dispatch in record
+// mode. When Enabled returns true, the proxy's dispatcher should route new
+// connections straight to raw passthrough and skip all parser matching and
+// recording.
 //
-// The switch is tripped by any of:
-//   - env var KEPLOY_DISABLE_PARSING set to "1"/"true"/"yes" at process start
+// Is tripped by any of:
+//   - Env var KEPLOY_DISABLE_PARSING set to "1"/"true"/"yes" at process start
 //   - SIGUSR1 delivered to the process (Unix only)
-//   - Trip() called explicitly (for admin HTTP endpoints)
+//   - Trip called explicitly (for admin HTTP endpoints)
 //
-// Reset() clears the flag (useful for tests and for admin endpoints
-// that want to re-enable parsing without a restart).
+// Reset clears the flag (useful for tests and for admin endpoints that want to
+// re-enable parsing without a restart).
 //
-// The default KillSwitch is [DefaultKillSwitch]. Tests may construct
-// their own via [New].
+// The default KillSwitch is [DefaultKillSwitch]. Tests may construct their own
+// via [New].
 type KillSwitch struct {
 	tripped    atomic.Bool
 	signalOnce sync.Once
@@ -48,14 +48,14 @@ func New() *KillSwitch {
 	return &KillSwitch{}
 }
 
-// NewFromEnv constructs a KillSwitch, reads KEPLOY_DISABLE_PARSING
-// and trips if truthy, and installs a SIGUSR1 handler on Unix.
+// NewFromEnv constructs a KillSwitch, reads KEPLOY_DISABLE_PARSING and trips
+// if truthy, and installs a SIGUSR1 handler on Unix.
 //
-// If installing the signal handler fails for any reason (the
-// Unix-only path calls into os/signal which should not fail, but we
-// stay defensive), the error is written to stderr and the switch is
-// returned in whatever state the env var produced. Callers are not
-// expected to treat startup-time signal wiring as fatal.
+// If installing the signal handler fails for any reason (the Unix-only path
+// calls into os/signal which should not fail, but we stay defensive), the
+// error is written to stderr and is returned in whatever state the env var
+// produced. Callers are not expected to treat startup-time signal wiring as
+// fatal.
 func NewFromEnv() *KillSwitch {
 	ks := New()
 	if isTruthy(os.Getenv(envDisableParsing)) {
@@ -70,12 +70,12 @@ func (k *KillSwitch) Enabled() bool {
 	return k.tripped.Load()
 }
 
-// Trip sets the switch to "parsing disabled".
+// Trip sets to "parsing disabled".
 func (k *KillSwitch) Trip() {
 	k.tripped.Store(true)
 }
 
-// Reset clears the switch.
+// Reset clears.
 func (k *KillSwitch) Reset() {
 	k.tripped.Store(false)
 }

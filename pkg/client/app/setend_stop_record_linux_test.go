@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -52,7 +51,6 @@ func runNativeAs(t *testing.T, mode models.Mode, script string) models.AppError 
 // stop says nothing.
 func TestTheRecordingsStopSaysWhenItKilledTheApp(t *testing.T) {
 	ignores := `trap "" INT; touch started; exec sleep 600`
-	t.Setenv(provenswitch.Env, "1")
 	// The stop under the switch waits on the exit event, and kills on the
 	// stall rule: a short one here.
 	budget := utils.StopStallBudget
@@ -67,10 +65,6 @@ func TestTheRecordingsStopSaysWhenItKilledTheApp(t *testing.T) {
 	}
 	if appErr := runNativeAs(t, models.MODE_TEST, ignores); appErr.StopKilled != "" {
 		t.Fatalf("a replay's teardown: run says %q", appErr.StopKilled)
-	}
-	t.Setenv(provenswitch.Env, "")
-	if appErr := runNativeAs(t, models.MODE_RECORD, ignores); appErr.StopKilled != "" {
-		t.Fatalf("with the switch off: run says %q", appErr.StopKilled)
 	}
 }
 

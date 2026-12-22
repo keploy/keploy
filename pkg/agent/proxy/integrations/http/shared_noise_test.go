@@ -13,7 +13,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 	"go.uber.org/zap"
 )
@@ -191,11 +190,10 @@ func TestNoServedCallWritesTheSharedRequestNoise(t *testing.T) {
 			{readBackCall("ord-oth-7"), map[string]int{"off": 502, "on": 502, "learn": 200, "mock noise": 502}}}},
 	}
 	for _, row := range []struct {
-		name, proven     string
+		name             string
 		learn, mockNoise bool
-	}{{"off", "0", false, false}, {"on", "1", false, false}, {"learn", "1", true, false}, {"mock noise", "0", false, true}} {
+	}{{"on", false, false}, {"learn", true, false}} {
 		t.Run(row.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, row.proven)
 			learnRound = row.learn
 			opts := sharedNoiseOpts(row.learn)
 			opts.MockNoiseDetection, opts.MockNoiseStrict = row.mockNoise, row.mockNoise

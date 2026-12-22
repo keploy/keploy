@@ -395,21 +395,14 @@ func app(args []string) {
 		_, err := net.DefaultResolver.LookupHost(context.Background(), "startup-probe.invalid-replay-isolation.test")
 		outcome("dns-startup-lookup", err)
 	}
-	// A name looked up as the app stops, so after its last test, which no
-	// recording holds (the recording's args leave -stop-lookup off). keploy
-	// test stops the app before it reads the calls made after the set's last
-	// test (with the switch off after the set's post-script, before its
-	// report), so that read takes it: the report names it as made after the
-	// last test by its shape, and the misses file names it whole (the
-	// after-last rows). Bounded, so the stop is prompt.
-	// With -stop-recorded it first looks up a name the recording holds, made
-	// as the app stops at record too: keploy record stops the app before it
-	// saves what the agent captured, so the recording holds that NXDOMAIN, the
-	// replay serves it, and no report or misses file names it (the
-	// stop-recorded rows).
-	// With -stop-hold it stops answering at once, before those lookups, and
-	// stays up that long after them: a watcher beside it sees it gone while
-	// keploy's stop of it still waits on it (the compose watch rows).
+	// Bounded, so the stop is prompt. With -stop-recorded it first looks up a
+	// name the recording holds, made as the app stops at record too: keploy
+	// record stops the app before it saves what the agent captured, so the
+	// recording holds that NXDOMAIN, the replay serves it, and no report or
+	// misses file names it (the stop-recorded rows). With -stop-hold it stops
+	// answering at once, before those lookups, and stays up that long after them:
+	// a watcher beside it sees it gone while keploy's stop of it still waits on
+	// it (the compose watch rows).
 	srv := &http.Server{Addr: *listen}
 	if *stopLookup || *stopRecorded || *stopHold > 0 {
 		stop := make(chan os.Signal, 1)

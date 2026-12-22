@@ -19,13 +19,13 @@ type AppError struct {
 	// The mock record/replay flows propagate this as keploy's own exit code
 	// so a wrapped `pytest`/`go test` failure fails the keploy process too.
 	ExitCode int
-	// StopKilled, under the proven switch, says why keploy had to kill the
+	// StopKilled, says why keploy had to kill the
 	// application it stopped at its test set's end (ErrAppStoppedForSetEnd),
 	// or at a recording's end (P101-b-k): it had not exited when the stop's
 	// grace ran out. "" when it exited within it, or when the stop was
 	// another's.
 	StopKilled string
-	// LeftRunning, under the proven switch, says what of the application's
+	// LeftRunning, says what of the application's
 	// daemons its stop may have left running, with their pids where it has
 	// them: one keploy cannot see (not dumpable, or another user's), which it
 	// does not stop; one the kernel holds after its kill, this stop's or an
@@ -39,14 +39,14 @@ type AppError struct {
 }
 
 // ErrAppStoppedForSetEnd is the cause keploy cancels an application's run
-// with when, under the proven switch, it stops the app at its test set's end
+// with when, it stops the app at its test set's end
 // to read what the app did after the set's last test once it has exited
 // (P101-b). The app's runner stops it as its teardown does, and says in
 // AppError.StopKilled whether that had to kill it.
 var ErrAppStoppedForSetEnd = errors.New("keploy stopped the application at its test set's end")
 
 // ErrAppExitedOnItsOwn is what keploy's stop of an application it watches
-// (a docker compose app, under the proven switch: P101-c) answers when the
+// (a docker compose app, : P101-c) answers when the
 // app had exited on its own before keploy asked it to stop: a halt, not a
 // stop. Its set is APP_HALTED, as compose's abort on the app's exit made it.
 var ErrAppExitedOnItsOwn = errors.New("the application exited on its own before keploy stopped it")
@@ -103,13 +103,13 @@ type MockFieldDiff struct {
 // right remediation (re-record vs add noise vs fix candidate selection).
 const (
 	MatchPhaseNoMocks    = "no_mocks"             // no mocks were available to compare for this protocol: the pool is empty, or none survived filtering
-	MatchPhaseSchema     = "no_schema_candidates" // nothing matched method/path/header-keys/query-keys (and, under the proven switch, the host)
+	MatchPhaseSchema     = "no_schema_candidates" // nothing matched method/path/header-keys/query-keys (and, the host)
 	MatchPhaseBody       = "body_mismatch"        // schema candidates existed, request body ruled them all out
 	MatchPhaseStrict     = "strict_noise_reject"  // candidates rejected by strict req-body-noise enforcement
 	MatchPhaseExhausted  = "no_match"             // full cascade ran and nothing matched
 	MatchPhaseProtoError = "protocol_error"       // matching aborted on a protocol/decode error
 	// MatchPhaseVariable: a recorded call fit this one except that a test
-	// variable it carries does not hold (proven switch): the call sent another
+	// variable it carries does not hold (exact serving): the call sent another
 	// value than the one the variable was bound to this run, used it before
 	// the call that binds it, or the mock declares a place keploy cannot follow.
 	MatchPhaseVariable = "variable_mismatch"
@@ -126,7 +126,7 @@ const (
 // call was made, and a dependency's TCP health check closes the same way), and
 // a background miss (Background: the same request as one of the set's
 // background recordings, which the application's background work makes, not
-// a test). An answered call (Answer, under the proven switch) is no miss, and
+// a test). An answered call (Answer, ) is no miss, and
 // counts against nothing. Every verdict, count and evidence line that judges
 // misses reads this, under either switch, and so does the set's: a background
 // miss made before the set's first test fails no set either.
@@ -285,7 +285,7 @@ type MockMismatchReport struct {
 	// ClosestOnAnotherRoute says the closest mock named (ClosestMock) is a
 	// recording of another route than the call's, by the matcher's own rule
 	// for a route: its method and path, with url noise and id segments
-	// relaxed as the matcher relaxes them, and under the proven switch its
+	// relaxed as the matcher relaxes them, and its
 	// destination too. Its field diffs then say which recording was nearest,
 	// not what drifted, and no recording of the call's route answered it: the
 	// miss is the call's own, never a drift for noise. The HTTP parser sets
@@ -302,11 +302,10 @@ type MockMismatchReport struct {
 	// are redacted by the producing parser before they land here.
 	ClosestMockReq string // rendered request of the closest mock
 	ReceivedReq    string // rendered request the app actually sent
-	// MissKind is MissExtraCall when the matcher found the call identical to
-	// one the open test's own mocks had already answered (exact serving,
-	// under the proven switch), and Recorded is how many times that call was
-	// recorded for the test. The proxy files every other miss by where it was
-	// made. Empty without the switch.
+	// MissKind is MissExtraCall when the matcher found the call identical to one
+	// the open test's own mocks had already answered (exact serving, and Recorded
+	// is how many times that call was recorded for the test. The proxy files
+	// every other miss by where it was made.
 	MissKind string
 	Recorded int
 	// SkippedReads names, for a MissExtraCall, the reads of tests the
@@ -321,17 +320,13 @@ type MockMismatchReport struct {
 	// value: the reason keploy gives for a failed test names them (proven
 	// switch, design v14 §5.3). Set by the strict HTTP matcher (row S1).
 	Differs []string
-	// FieldReasons are, under the proven switch, the fields of Differs a
-	// replay refused for a reason of their own, each with that reason: a
-	// place the learn step learned as a read of the application's clock at
-	// which the call carries no such read made in its window
-	// (learn.CheckClockRead). Each names its field as Differs does, and no
-	// value. Set by the strict HTTP matcher. Without the switch, the HTTP
-	// matcher's miss under strict enforcement sets them too: each request-body
-	// field keploy.yml's patterns guard whose value, on a side, is outside
-	// them, with that reason.
+	// FieldReasons are, the fields of Differs a replay refused for a reason of
+	// their own, each with that reason: a place the learn step learned as a read
+	// of the application's clock at which the call carries no such read made in
+	// its window (learn.CheckClockRead). Each names its field as Differs does,
+	// and no value. Set by the strict HTTP matcher.
 	FieldReasons []FieldReason
-	// VariablePlaces are, under the proven switch only, the URL path places
+	// VariablePlaces are, only, the URL path places
 	// (url.path[<n>]) of a test variable on this call: those declared by the
 	// closest mock or by a mock on the call's route (DeclaredPathPlaces), the
 	// place a variable miss names, and the segments that hold a value the
@@ -339,7 +334,7 @@ type MockMismatchReport struct {
 	// which the miss's shape writes {} (MissShape); the summary then names
 	// the path escaped, as a place counts segments.
 	VariablePlaces []string
-	// BoundIn is, under the proven switch, of a miss whose closest
+	// BoundIn is, of a miss whose closest
 	// recording the variable pass refused (a variable miss,
 	// MatchPhaseVariable, or a MongoDB call whose recorded answer gives a
 	// variable another value than this run bound), where this run bound
@@ -357,14 +352,14 @@ type MockMismatchReport struct {
 	// each matcher's variable check that names them (the HTTP and MongoDB
 	// matchers').
 	BoundIn []string
-	// Given is, under the proven switch, the given (GivenVariable) a
+	// Given is, the given (GivenVariable) a
 	// variable miss is about: the call carried another value than the one the
 	// test gave, or a value of another JSON type, or this run's test did not
 	// give the value before the call. It is the test's own name for a value
 	// it chose, never a value, and the miss's evidence names it
 	// (UnmatchedCall.Sanitized). Set by the HTTP matcher's variable check.
 	Given string
-	// VariableWhy is, under the proven switch, why the variable pass refused
+	// VariableWhy is, why the variable pass refused
 	// the call as ClosestMock's own call (MatchPhaseVariable): which of that
 	// recording's variables does not hold in this run, at which place, and
 	// which recording or test bound it, by their names, never a value. A
@@ -373,12 +368,12 @@ type MockMismatchReport struct {
 	// (UnmatchedCall.Sanitized), so the next step a reader of the run gets
 	// says what to fix.
 	VariableWhy string
-	// NotOwned says, under the proven switch, the call is ClosestMock, a
+	// NotOwned says, the call is ClosestMock, a
 	// recording the open test does not own (byte for byte, or at the per-test
 	// similarity): likely one another test recorded, which the replay names
 	// (UnmatchedCall.RecordedIn).
 	NotOwned bool
-	// HeldPastWindow says, under the proven switch, the parser held the call
+	// HeldPastWindow says, the parser held the call
 	// past its own window for a later test's recording, and files its miss
 	// because none answered it by the set's end or its connection's end
 	// (integrations.SetEndFiler). Such a call may have been made in a test
@@ -406,7 +401,7 @@ type MockMismatchReport struct {
 	// own test bound before it (BackgroundBinding). Empty when the call is
 	// that recording's request apart from noise and clock reads alone.
 	BackgroundBound []BackgroundBinding
-	// TrailsOf names, under the proven switch, the test whose kept value the
+	// TrailsOf names, the test whose kept value the
 	// missed call carries: the call is of a worker: recording's command and
 	// collection that trails that test (mappings.yaml trails:), and at each
 	// use place of every variable of that test the recording holds, the call
@@ -424,7 +419,7 @@ type MockMismatchReport struct {
 	// Concurrent is UnmatchedCall.Concurrent: what the learn step knows of
 	// the tests the call's recordings were made beside.
 	Concurrent *ConcurrentNote
-	// Answer, under the proven switch, says the call WAS answered, and how;
+	// Answer, says the call WAS answered, and how;
 	// "" for a miss. AnswerProvisional: record's full round answered it with
 	// ClosestMock, a recording another test owns (a pairing),
 	// which judging then moves to the set's background; RecordedIn stays
@@ -448,7 +443,7 @@ type MockMismatchReport struct {
 	// parser fills it: it stays empty on an answer (see Answer), and on a
 	// miss the replay names the owner (UnmatchedCall.RecordedIn).
 	RecordedIn string `json:"recorded_in,omitempty" yaml:"recorded_in,omitempty"`
-	// Earlier names, under the proven switch, for a call of the open test's
+	// Earlier names, for a call of the open test's
 	// own that changed (the test recorded the same method and path to the
 	// same destination, and no recording answered the call), the latest
 	// recording another test made of that method and path to that
@@ -461,7 +456,7 @@ type MockMismatchReport struct {
 	// (UnmatchedCall.EarlierIn).
 	Earlier string `json:"earlier,omitempty" yaml:"earlier,omitempty"`
 	// Mark is where the call's parser found it when the call first read the
-	// round (integrations.StampMark), under the proven switch: the miss was
+	// round (integrations.StampMark), : the miss was
 	// decided there, so the proxy says whether it was made while the set's
 	// mocks were being staged from it, never from the view serving when the
 	// miss reaches the proxy, which can be the next staging's. RoundUnmarked
@@ -563,13 +558,13 @@ var ErrNoMockMatched = errors.New("no matching mock found")
 
 // ErrUnmatchedCallsUnread says a read of a test's unmatched calls is
 // incomplete: the agent could not vouch that every call no mock answered
-// reached the list it returned (its error drain stopped, the read was given up,
-// or a miss could not be queued), or the list could not be fetched at all. It
-// comes back WITH whatever was read, so a caller that only reports misses keeps
-// them, while one that judges must treat the test's evidence as unknown: under
-// the proven switch the replayer marks the test FailureInfo.UnmatchedCallsUnread
-// and its test set is not judged; with it off, FailureInfo.MissesUnattributed.
-// An agent reports it with the switch on or off.
+// reached the list it returned (its error drain stopped, the read was given
+// up, or a miss could not be queued), or the list could not be fetched at all.
+// It comes back WITH whatever was read, so a caller that only reports misses
+// keeps them, while one that judges must treat the test's evidence as unknown:
+// under exact serving the replayer marks the test
+// FailureInfo.UnmatchedCallsUnread and its test set is not judged. An agent
+// reports it or off.
 var ErrUnmatchedCallsUnread = errors.New("the unmatched calls of this test could not all be read")
 
 // UnreadCause is why a read of the unmatched calls was incomplete: the text
@@ -589,7 +584,7 @@ type ParserError struct {
 	At              time.Time           // when the miss reached the proxy; a miss with no report has only this to say when it happened
 	// MissKind is where the miss was made (MissInTest, MissExtraCall,
 	// MissOutsideTest), set by the proxy under exact serving; empty without
-	// the proven switch.
+	// exact serving.
 	MissKind string
 	// Instance is the test worker whose process made the call, as the
 	// kernel stamped its connection (0: no worker): its tests alone are
