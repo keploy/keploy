@@ -51,9 +51,14 @@ func TestReport_IsPrintedInAStableOrder(t *testing.T) {
 			for _, name := range []string{"mock-a", "mock-b"} {
 				var mock models.OpenAPI
 				mock.Info.Title = name
-				// Score 0 is a missed mock, which the summary table also lists.
-				scores[service][set][name] = models.SchemaInfo{Data: mock}
-				want = append(want, "("+set+")/'"+name+"'")
+				// Score 1.0 is a passed mock, so every mock prints a Validating line.
+				scores[service][set][name] = models.SchemaInfo{
+					Score:     1.0,
+					TestSetID: "test-set-0",
+					Name:      "test-" + name,
+					Data:      mock,
+				}
+				want = append(want, "("+set+")/"+name+" for (test-set-0)/test-"+name)
 			}
 		}
 	}
