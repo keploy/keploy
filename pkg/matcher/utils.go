@@ -513,7 +513,22 @@ func looksLikeRegex(value string) bool {
 // and Global noise (e.g. "timestamp") to be ignored everywhere.
 func JSONDiffWithNoiseControl(validatedJSON ValidatedJSON, noise map[string][]string, ignoreOrdering bool, logger *zap.Logger) (JSONComparisonResult, error) {
 	idx, globalKeys := splitJSONNoise(noise, logger)
-	return matchJSONWithNoiseHandlingIndexed("", validatedJSON.expected, validatedJSON.actual, idx, globalKeys, ignoreOrdering, false, nil)
+	return matchJSONWithNoiseHandlingIndexed("", validatedJSON.expected, validatedJSON.actual, idx, globalKeys, ignoreOrdering, takeValuesOnly(globalKeys), nil)
+}
+
+// takeValuesOnly reports whether the body noise holds the bare key "*" with no
+// patterns (`body: {"*": []}` in global noise) and removes it from globalKeys.
+// That entry asks for every value to be ignored while the structure is still
+// compared, so the walk starts as if under a noisy ancestor: any leaf value is
+// accepted, but a key added, removed or retyped is still reported. Kept as a
+// global key it would only match a field literally named "*".
+func takeValuesOnly(globalKeys map[string][]*regexp.Regexp) bool {
+	regs, ok := globalKeys["*"]
+	if !ok || len(regs) != 0 {
+		return false
+	}
+	delete(globalKeys, "*")
+	return true
 }
 
 // containmentBudget is how many element pairs JSONContainsWithNoiseControl
@@ -539,7 +554,7 @@ var containmentBudget = 1 << 20
 func JSONContainsWithNoiseControl(validatedJSON ValidatedJSON, noise map[string][]string, ignoreOrdering bool, logger *zap.Logger) (contains, decided bool, err error) {
 	idx, globalKeys := splitJSONNoise(noise, logger)
 	c := &containment{budget: containmentBudget}
-	res, err := matchJSONWithNoiseHandlingIndexed("", validatedJSON.expected, validatedJSON.actual, idx, globalKeys, ignoreOrdering, false, c)
+	res, err := matchJSONWithNoiseHandlingIndexed("", validatedJSON.expected, validatedJSON.actual, idx, globalKeys, ignoreOrdering, takeValuesOnly(globalKeys), c)
 	if c.budget < 0 {
 		return false, false, nil
 	}
