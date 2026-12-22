@@ -771,6 +771,9 @@ var defaultHealthPollTimeout = config.DefaultHealthPollTimeout
 
 func gateOnAppAddressStatus(ctx context.Context, logger *zap.Logger, cfg *config.Config, host, port, label string, probe httpProbeTarget) (bool, string) {
 	ceiling := defaultHealthPollTimeout
+	if cfg != nil && cfg.Test.HealthPollTimeout > 0 {
+		ceiling = cfg.Test.HealthPollTimeout
+	}
 	httpCeiling := ceiling
 	if pkg.AppExitEnds(ctx) {
 		if waitForAccept(ctx, logger, label, host, port) != nil {
@@ -1358,9 +1361,9 @@ func waitForAppReadyStatus(ctx context.Context, logger *zap.Logger, cfg *config.
 	}
 
 	if healthURL != "" {
-		pollCeiling := cfg.Test.HealthPollTimeout
-		if pollCeiling <= 0 {
-			pollCeiling = config.DefaultHealthPollTimeout
+		pollCeiling := defaultHealthPollTimeout
+		if cfg != nil && cfg.Test.HealthPollTimeout > 0 {
+			pollCeiling = cfg.Test.HealthPollTimeout
 		}
 		clean := sanitizeHealthURL(healthURL)
 		logger.Info("polling application health endpoint before firing tests",

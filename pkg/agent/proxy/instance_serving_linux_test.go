@@ -777,8 +777,11 @@ func TestServeInstancePlainStartupServesOwnCallsIdenticallyToMain(t *testing.T) 
 			if st, body := callWorker(t, p, dest, 1, "/items/1001"); st != 200 || body != "own-1" {
 				t.Fatalf("worker 1 own exact call (%s): got %d:%q; want 200:own-1", mode.name, st, body)
 			}
-			if st, body := callWorker(t, p, dest, 1, "/items/1001"); st == 200 {
-				t.Fatalf("worker 1 own repeat call (%s): must miss under exact serving, got 200:%q", mode.name, body)
+			// Under the exact own-repeat re-serve rule, worker 1's identical
+			// repeat of its own consumed /items/1001 re-serves "own-1", while
+			// drifted /items/9999 still misses!
+			if st, body := callWorker(t, p, dest, 1, "/items/1001"); st != 200 || body != "own-1" {
+				t.Fatalf("worker 1 own exact repeat call (%s): got %d:%q; want 200:own-1", mode.name, st, body)
 			}
 			if st, body := callWorker(t, p, dest, 1, "/items/9999"); st == 200 {
 				t.Fatalf("worker 1 own drifted call (%s): must miss under exact serving, got 200:%q", mode.name, body)

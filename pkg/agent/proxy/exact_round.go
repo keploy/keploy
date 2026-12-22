@@ -1494,6 +1494,26 @@ func (h *heldScope) RecordExcusedAbsentHeaderNames(mk *models.Mock, excusals []m
 	h.MockManager.RecordExcusedAbsentHeaderNames(mk, excusals)
 }
 
+// TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator on
+// heldScope, failing closed (returning false) once the staging has moved.
+func (h *heldScope) TolerateAbsentHeaderKeys() bool {
+	if h.moved() {
+		return false
+	}
+	return h.MockManager.TolerateAbsentHeaderKeys()
+}
+
+// IsExplicitWorkerOrStartup implements integrations.Pass1AbsentTolerator on
+// heldScope, failing closed (returning false) once the staging has moved.
+func (h *heldScope) IsExplicitWorkerOrStartup(name string) bool {
+	if h.moved() {
+		return false
+	}
+	return h.MockManager.IsExplicitWorkerOrStartup(name)
+}
+
+var _ integrations.Pass1AbsentTolerator = (*heldScope)(nil)
+
 func (h *heldScope) RevisionByKind(kind models.Kind) uint64 {
 	return h.generation(h.MockManager.RevisionByKind(kind))
 }
@@ -1747,6 +1767,23 @@ func (h *heldScope) AnswerRepeatRead(matched []*models.Mock) (integrations.Repea
 	}
 	return m.AnswerRepeatRead(matched)
 }
+
+// AnswerOwnRepeat implements integrations.OwnRepeatAnswerer while the staging
+// and open test view are still h's call's.
+func (h *heldScope) AnswerOwnRepeat(matched []*models.Mock) (*models.Mock, bool) {
+	m := h.MockManager
+	m.lockRound()
+	if ok, _ := m.guardLocked(&h.g, nil); !ok {
+		return nil, false
+	}
+	defer m.exact.round.mu.Unlock()
+	if h.CallViewMoved() {
+		return nil, false
+	}
+	return m.AnswerOwnRepeat(matched)
+}
+
+var _ integrations.OwnRepeatAnswerer = (*heldScope)(nil)
 
 // CallViewMoved implements integrations.CallViewTeller: whether h's call
 // reads the view in force (readView: one marked from a round snapshot, one

@@ -285,6 +285,19 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 	probes := make(chan probeResult, 1)
 	probing := false
 	lastProbe := ""
+	// When --health-url is set (not --health-path) and probing the app's
+	// address is enabled, track when the app began listening on p.listen so a
+	// health URL pointing at a per-test mocked endpoint (returning non-2xx
+	// forever before test-1 starts) falls back cleanly to listen readiness
+	// after healthFallbackTimeout instead of hanging until the 10-minute stall.
+	healthFallbackTimeout := defaultHealthPollTimeout
+	if p.cfg != nil && p.cfg.Test.HealthPollTimeout > 0 {
+		healthFallbackTimeout = p.cfg.Test.HealthPollTimeout
+	}
+	canFallbackHealth := health != "" && !healthAny && (p.cfg == nil || !p.cfg.Test.DisableAppReadyProbe)
+	var listenedAt time.Time
+	var listenedPort uint16
+	waitStart := time.Now()
 	// wakes counts the watchdog's wake-ups, and probeFrom and readFrom
 	// their count when the probe and the read in flight began: 0 for the
 	// first look, begun at the wait's start, however many wake-ups came
@@ -415,10 +428,19 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 			if readFrom == 0 {
 				firstSt = &r.st
 			}
-			if health == "" && resolved {
+			if resolved {
 				if port, ok := p.listened(st); ok {
-					ready, why := p.afterEvent(ctx, fmt.Sprintf("the application listens on :%d", port), atFirstLook())
-					return ready, why, true
+					if health == "" {
+						ready, why := p.afterEvent(ctx, fmt.Sprintf("the application listens on :%d", port), atFirstLook())
+						return ready, why, true
+					}
+					if listenedAt.IsZero() {
+						listenedAt = time.Now()
+						listenedPort = port
+					}
+				} else {
+					listenedAt = time.Time{}
+					listenedPort = 0
 				}
 			}
 			mark = p.progressOf(st, restarts0)
@@ -491,6 +513,28 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 				return p.afterEvent(ctx, r.what, probeFrom == 0)
 			}
 			lastProbe = r.what // the next probe at the next wake-up
+			if canFallbackHealth {
+				if !listenedAt.IsZero() && time.Since(listenedAt) >= healthFallbackTimeout {
+					p.logger.Info("the health URL has not answered 2xx within the poll timeout; falling back to the application listening on its port",
+						zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(health))),
+						zap.Uint16("port", listenedPort),
+						zap.Duration("pollTimeout", healthFallbackTimeout),
+						zap.String("lastProbe", lastProbe),
+					)
+					return p.afterEvent(ctx, fmt.Sprintf("the application listens on :%d (%s did not answer 2xx within %s)", listenedPort, targetLogName(ctx, sanitizeHealthURL(health)), healthFallbackTimeout), false)
+				}
+				if p.agent == nil && p.host != "" && p.port != "" && time.Since(waitStart) >= healthFallbackTimeout {
+					if ok, what := takesConnect(pctx, net.JoinHostPort(p.host, p.port)); ok {
+						p.logger.Info("the health URL has not answered 2xx within the poll timeout; falling back to the application accepting connections",
+							zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(health))),
+							zap.String("address", p.keys.HostLogName(net.JoinHostPort(p.host, p.port))),
+							zap.Duration("pollTimeout", healthFallbackTimeout),
+							zap.String("lastProbe", lastProbe),
+						)
+						return p.afterEvent(ctx, what, false)
+					}
+				}
+			}
 		case r := <-reads:
 			if ready, why, done := onRead(r); done {
 				return ready, why

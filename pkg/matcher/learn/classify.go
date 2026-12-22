@@ -3,6 +3,7 @@ package learn
 import (
 	"encoding/json"
 	"iter"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -3640,7 +3641,7 @@ func newDrift(rec, live string, w *Window, lead bool, call time.Time, zone *time
 		default:
 			script = escapedScriptWhy
 		}
-		if why := unparsed(f[0], f[1], d.clock, script); why != "" {
+		if why := unparsed(f[0], f[1], d.clock, w, script); why != "" {
 			d.unparsed = why
 			break
 		}
@@ -5071,9 +5072,12 @@ func rawOfNow(m *models.Mock, served bool) Raw {
 	}
 	// The payload's own text, not its JSON: a JSON string escapes what
 	// separates a value from its neighbours ("\r\n" of a RESP frame), and a
-	// value after an escape would be no token there.
+	// value after an escape would be no token there. Go struct field names of
+	// models.MockSpec (such as "postgresV3", "query", "response") are omitted
+	// so YAML/JSON schema keywords never masquerade as application data, while
+	// user-data map keys (headers, parameterStatus, BSON docs) are kept.
 	payload := dropKeys(v, 0)
-	r.rText, r.rFields = textFields(payload)
+	r.rText, r.rFields = textFieldsForSpec(payload)
 	if r.startUp {
 		for i, f := range r.rFields {
 			r.rFields[i].conn = !f.key && connFields[f.path]
@@ -5229,22 +5233,52 @@ func putBack(v interface{}, kept []keptBody) bool {
 // reached the application on record, a clock as its resTimestampMock is.
 // spec is not changed: the copy is.
 func payloadSpec(spec models.MockSpec) models.MockSpec {
+	// DNS resolution is infrastructure transport (rcode=0, qclass=1, qtype=1,
+	// TTL, container IPs), never application business data handed to the app.
+	spec.DNSReq = nil
+	spec.DNSResp = nil
 	if r := spec.HTTPResp; r != nil && r.Marks != nil {
 		c := *r
 		c.Marks = nil
 		spec.HTTPResp = &c
 	}
-	if pg := spec.PostgresV3; pg != nil && pg.Query != nil {
-		q := *pg.Query
-		q.InvocationID = ""
-		if r := q.Response; r != nil && (r.TimeZone != "" || r.DateStyle != "" || r.IntervalStyle != "") {
-			c := *r
-			c.TimeZone, c.DateStyle, c.IntervalStyle = "", "", ""
-			q.Response = &c
-		}
-		q.SQLNormalized = pgMarkersBlanked(q.SQLNormalized, len(q.BindValues)+len(q.Literals))
+	if pg := spec.PostgresV3; pg != nil {
 		p := *pg
-		p.Query = &q
+		// Keploy's internal mock discriminator ("query", "session", "catalog",
+		// "data", "generator") is never application data.
+		p.Type = ""
+		if p.Session != nil {
+			s := *p.Session
+			// Wire handshake framing (3.0, S/N, observed auth mode) is never
+			// application data; keep ServerVersion, ParameterStatus, and
+			// BackendProcessID/BackendSecretKey (connFields).
+			s.ProtocolVersion = ""
+			s.SSLResponse = ""
+			s.ObservedAuthMode = ""
+			p.Session = &s
+		}
+		if p.Query != nil {
+			q := *p.Query
+			q.Class = ""
+			q.Lifetime = ""
+			q.SQLAstHash = ""
+			q.ParamOIDs = nil
+			q.VolatilePositions = nil
+			q.InvocationID = ""
+			q.PrecedingTxState = ""
+			q.BindFormats = nil
+			q.ResultFormats = nil
+			if r := q.Response; r != nil && (r.TimeZone != "" || r.DateStyle != "" || r.IntervalStyle != "" || len(r.RowDescription) > 0) {
+				c := *r
+				c.TimeZone, c.DateStyle, c.IntervalStyle = "", "", ""
+				// RowDescription carries Postgres wire column metadata (typeOid,
+				// tableOid, typeSize, format), never application row values.
+				c.RowDescription = nil
+				q.Response = &c
+			}
+			q.SQLNormalized = pgMarkersBlanked(q.SQLNormalized, len(q.BindValues)+len(q.Literals))
+			p.Query = &q
+		}
 		spec.PostgresV3 = &p
 	}
 	if len(spec.MongoRequests) > 0 {
@@ -5291,40 +5325,63 @@ func unframed(p *mysql.PacketInfo) *mysql.PacketInfo {
 	return &mysql.PacketInfo{Type: p.Type}
 }
 
-// textOf writes v's keys and scalars to sb, each on a line of its own, in a
-// stable order.
+// textOf writes a decoded models.MockSpec payload's non-struct keys and scalars
+// to sb, each on a line of its own, in a stable order — matching textFieldsForSpec.
 func textOf(v interface{}, sb *strings.Builder) {
-	switch t := v.(type) {
-	case map[string]interface{}:
-		keys := make([]string, 0, len(t))
-		for k := range t {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			sb.WriteString(k)
+	var walk func(v interface{}, path string)
+	walk = func(v interface{}, path string) {
+		switch t := v.(type) {
+		case map[string]interface{}:
+			keys := make([]string, 0, len(t))
+			for k := range t {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				p := k
+				if path != "" {
+					p = path + "." + k
+				}
+				if !isSpecStructPath(p) {
+					sb.WriteString(k)
+					sb.WriteByte('\n')
+				}
+				walk(t[k], p)
+			}
+		case []interface{}:
+			for i, child := range t {
+				walk(child, path+"["+strconv.Itoa(i)+"]")
+			}
+		case string:
+			sb.WriteString(t)
 			sb.WriteByte('\n')
-			textOf(t[k], sb)
+		case json.Number:
+			sb.WriteString(t.String())
+			sb.WriteByte('\n')
+		case bool:
+			sb.WriteString(strconv.FormatBool(t))
+			sb.WriteByte('\n')
 		}
-	case []interface{}:
-		for _, child := range t {
-			textOf(child, sb)
-		}
-	case string:
-		sb.WriteString(t)
-		sb.WriteByte('\n')
-	case json.Number:
-		sb.WriteString(t.String())
-		sb.WriteByte('\n')
-	case bool:
-		sb.WriteString(strconv.FormatBool(t))
-		sb.WriteByte('\n')
 	}
+	walk(v, "")
 }
 
 // textFields is v's text as textOf writes it, with where each of its
 // scalars and keys stands in it (rawField).
 func textFields(v interface{}) (string, []rawField) {
+	return textFieldsWithFilter(v, false)
+}
+
+// textFieldsForSpec is textFields for a decoded models.MockSpec payload:
+// Go struct field names of models.MockSpec (such as "postgresV3", "query",
+// "response") are omitted from the text and field slice so Keploy's own YAML
+// schema keywords never match as data handed to the app, while map keys that
+// carry real user data (HTTP headers, parameterStatus, BSON/JSON keys) remain.
+func textFieldsForSpec(v interface{}) (string, []rawField) {
+	return textFieldsWithFilter(v, true)
+}
+
+func textFieldsWithFilter(v interface{}, skipSpecStructKeys bool) (string, []rawField) {
 	var sb strings.Builder
 	var fields []rawField
 	var walk func(v interface{}, path string)
@@ -5347,7 +5404,9 @@ func textFields(v interface{}) (string, []rawField) {
 				if path != "" {
 					p = path + "." + k
 				}
-				scalar(k, p, true)
+				if !skipSpecStructKeys || !isSpecStructPath(p) {
+					scalar(k, p, true)
+				}
 				walk(t[k], p)
 			}
 		case []interface{}:
@@ -5364,6 +5423,85 @@ func textFields(v interface{}) (string, []rawField) {
 	}
 	walk(v, "")
 	return sb.String(), fields
+}
+
+var (
+	specStructPathsOnce sync.Once
+	specStructPathsMap  map[string]bool
+)
+
+func specStructPaths() map[string]bool {
+	specStructPathsOnce.Do(func() {
+		specStructPathsMap = make(map[string]bool)
+		collectStructJSONPaths(reflect.TypeOf(models.MockSpec{}), "", make(map[reflect.Type]bool), specStructPathsMap)
+	})
+	return specStructPathsMap
+}
+
+func collectStructJSONPaths(t reflect.Type, prefix string, active map[reflect.Type]bool, out map[string]bool) {
+	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct || active[t] {
+		return
+	}
+	active[t] = true
+	defer delete(active, t)
+
+	for i := 0; i < t.NumField(); i++ {
+		sf := t.Field(i)
+		if !sf.IsExported() {
+			continue
+		}
+		tag := sf.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" && sf.Anonymous {
+			collectStructJSONPaths(sf.Type, prefix, active, out)
+			continue
+		}
+		if name == "" {
+			name = sf.Name
+		}
+		p := name
+		if prefix != "" {
+			p = prefix + "." + name
+		}
+		out[p] = true
+		ft := sf.Type
+		for ft.Kind() == reflect.Pointer || ft.Kind() == reflect.Slice || ft.Kind() == reflect.Array {
+			ft = ft.Elem()
+		}
+		if ft.Kind() == reflect.Struct {
+			collectStructJSONPaths(ft, p, active, out)
+		}
+	}
+}
+
+func isSpecStructPath(path string) bool {
+	if !strings.ContainsRune(path, '[') {
+		return specStructPaths()[path]
+	}
+	var b strings.Builder
+	b.Grow(len(path))
+	inBracket := false
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if c == '[' {
+			inBracket = true
+			continue
+		}
+		if inBracket {
+			if c == ']' {
+				inBracket = false
+			}
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return specStructPaths()[b.String()]
 }
 
 // fieldOf is the field of x's text, as searched (texts: its text and its

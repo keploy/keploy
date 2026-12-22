@@ -136,6 +136,33 @@ func extraCall(reqBuffs [][]byte, mockDb integrations.MockMemDb) int {
 	return max(n, 1)
 }
 
+// exactOwnRepeat checks whether reqBuffs EXACTLY matches a Generic mock
+// already consumed by the SAME open test (and not a shared/concurrent mock of
+// another test) while the call's view has not moved. When matched, it returns
+// a copy of the last matching consumed recording's responses for re-serve.
+func exactOwnRepeat(reqBuffs [][]byte, mockDb integrations.MockMemDb) ([]models.Payload, bool) {
+	answered, oneView := answeredExchanges(mockDb)
+	if !oneView || len(answered) == 0 {
+		return nil, false
+	}
+	var matched []*models.Mock
+	for _, mk := range answered {
+		if mk == nil || mk.TestModeInfo.Concurrent {
+			continue
+		}
+		if findExactMatch([]*models.Mock{mk}, reqBuffs) != -1 {
+			matched = append(matched, mk)
+		}
+	}
+	picked, ok := integrations.AnswerOwnRepeat(mockDb, matched)
+	if !ok || picked == nil {
+		return nil, false
+	}
+	resp := make([]models.Payload, len(picked.Spec.GenericResponses))
+	copy(resp, picked.Spec.GenericResponses)
+	return resp, true
+}
+
 // answeredExchanges are, under exact serving (exact serving), the open
 // test's Generic mocks that have answered, in the order they did: in no read
 // any more, each answers once. None when exact serving is off. oneView is

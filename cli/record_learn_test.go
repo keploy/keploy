@@ -11,6 +11,7 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	replaySvc "go.keploy.io/server/v3/pkg/service/replay"
+	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
@@ -32,19 +33,23 @@ func (s *stubConfigServiceFactory) GetService(_ context.Context, cmd string) (in
 
 type stubLearnReplayer struct {
 	replaySvc.Service
-	cfg          *config.Config
-	started      bool
-	sawLearn     bool
-	sawLearnPool bool
-	sawSkipCov   bool
-	sawSelected  map[string][]string
+	cfg               *config.Config
+	started           bool
+	sawLearn          bool
+	sawLearnPool      bool
+	sawSkipCov        bool
+	sawSuppressOutput bool
+	sawAPITimeout     uint64
+	sawSelected       map[string][]string
 }
 
-func (r *stubLearnReplayer) Start(_ context.Context) error {
+func (r *stubLearnReplayer) Start(ctx context.Context) error {
 	r.started = true
 	r.sawLearn = r.cfg.Test.Learn
 	r.sawLearnPool = r.cfg.Test.LearnPool
 	r.sawSkipCov = r.cfg.Test.SkipCoverage
+	r.sawSuppressOutput = utils.ChildOutputSuppressed(ctx)
+	r.sawAPITimeout = r.cfg.Test.APITimeout
 	r.sawSelected = r.cfg.Test.SelectedTests
 	return nil
 }
@@ -93,9 +98,9 @@ func TestRunPostRecordLearnRoundUsesNewTestSetAndRestoresConfig(t *testing.T) {
 	if !replayer.started {
 		t.Fatal("expected post-record learn round to invoke replayer.Start")
 	}
-	if !replayer.sawLearn || !replayer.sawLearnPool || !replayer.sawSkipCov {
-		t.Fatalf("learn flags during round = (learn=%v, pool=%v, skipCov=%v), want all true",
-			replayer.sawLearn, replayer.sawLearnPool, replayer.sawSkipCov)
+	if !replayer.sawLearn || !replayer.sawLearnPool || !replayer.sawSkipCov || !replayer.sawSuppressOutput {
+		t.Fatalf("learn flags during round = (learn=%v, pool=%v, skipCov=%v, suppressOut=%v), want all true",
+			replayer.sawLearn, replayer.sawLearnPool, replayer.sawSkipCov, replayer.sawSuppressOutput)
 	}
 	if _, ok := replayer.sawSelected["test-set-0"]; !ok {
 		t.Fatalf("selected test sets = %v, want test-set-0", replayer.sawSelected)
@@ -195,4 +200,67 @@ func TestWaitForContainerTeardownUsesEngineEvents(t *testing.T) {
 		}
 		waitForContainerTeardown(context.Background(), zap.NewNop(), cfg)
 	})
+}
+
+func TestRunPostRecordLearnRoundRaisesAPITimeoutForSlowRecordedTests(t *testing.T) {
+	keployDir := t.TempDir()
+	live := config.New()
+	live.Path = keployDir
+	live.Command = "./app"
+	live.Test.APITimeout = 0
+
+	before := snapshotRecordedTestSets(live)
+	testsDir := filepath.Join(keployDir, "test-set-0", "tests")
+	if err := os.MkdirAll(testsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A 22-second recorded test must raise the learn round timeout above 30s
+	// (22 + 15 = 37s) instead of clamping at 5s, and restore 0 afterward.
+	slowTest := `kind: Http
+spec:
+  req:
+    timestamp: 2026-12-22T10:00:00Z
+  resp:
+    timestamp: 2026-12-22T10:00:22Z
+`
+	if err := os.WriteFile(filepath.Join(testsDir, "test-slow.yaml"), []byte(slowTest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	replayer := &stubLearnReplayer{cfg: live}
+	sf := &stubConfigServiceFactory{liveCfg: live, replayer: replayer}
+
+	runPostRecordLearnRound(zap.NewNop(), live, sf, before)
+
+	if !replayer.started {
+		t.Fatal("expected post-record learn round to invoke replayer.Start")
+	}
+	if replayer.sawAPITimeout != 37 {
+		t.Fatalf("learn round APITimeout = %d, want 37 (22s recorded + 15s headroom)", replayer.sawAPITimeout)
+	}
+	if live.Test.APITimeout != 0 {
+		t.Fatalf("APITimeout was not restored after learn round: got %d, want 0", live.Test.APITimeout)
+	}
+
+	// Fast tests (e.g. 5.1s overlap hold) get at least the 30s floor.
+	fastDir := filepath.Join(keployDir, "test-set-1", "tests")
+	if err := os.MkdirAll(fastDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	overlapTest := `kind: Http
+spec:
+  req:
+    timestamp: 2026-12-22T10:00:00Z
+  resp:
+    timestamp: 2026-12-22T10:00:05.1Z
+`
+	if err := os.WriteFile(filepath.Join(fastDir, "test-overlap.yaml"), []byte(overlapTest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := learnRoundAPITimeout(keployDir, map[string][]string{"test-set-1": {}}, 0); got != 30 {
+		t.Fatalf("learnRoundAPITimeout(5.1s) = %d, want 30", got)
+	}
+	if got := learnRoundAPITimeout(keployDir, map[string][]string{"test-set-1": {}}, 60); got != 60 {
+		t.Fatalf("learnRoundAPITimeout(configured 60) = %d, want 60", got)
+	}
 }

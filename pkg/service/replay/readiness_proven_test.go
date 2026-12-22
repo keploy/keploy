@@ -456,6 +456,37 @@ func TestUnderTheSwitchAHealthURLIsReadyOnItsFirst2xx(t *testing.T) {
 	}
 }
 
+// --health-url pointing at a per-test mocked endpoint that returns HTTP 500
+// forever while the app IS already listening on its port falls back to listen
+// readiness after HealthPollTimeout instead of stalling for 10 minutes.
+func TestUnderTheSwitchAHealthURLReturning500FallsBackWhenAppListens(t *testing.T) {
+	wake := manualWake(t)
+	stallLimit(t, 1000)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	cfg := testCfg()
+	cfg.Test.HealthURL = srv.URL + "/companies"
+	cfg.Test.HealthPollTimeout = 150 * time.Millisecond
+	a := &fakeAgent{answers: []models.AppReadiness{{Listens: []models.AppListen{{Port: 8080, Here: true, Live: true}}}}}
+	res := startWait(provenReadiness{logger: zap.NewNop(), cfg: cfg, agent: a, host: "localhost", port: "8080", listen: 8080})
+	var r waitResult
+	for done := false; !done; {
+		select {
+		case r = <-res:
+			done = true
+		case wake <- struct{}{}:
+			time.Sleep(20 * time.Millisecond)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the wait did not fall back after HealthPollTimeout while app was listening")
+		}
+	}
+	if !r.ready {
+		t.Fatalf("wait = %+v, want ready via listen fallback after health poll timeout", r)
+	}
+}
+
 // --health-path: any HTTP answer will do.
 func TestUnderTheSwitchAHealthPathIsReadyOnAnyAnswer(t *testing.T) {
 	wake := manualWake(t)

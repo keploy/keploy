@@ -209,7 +209,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 		return pass, res
 	}
 
-	// response arrays are compared in order.
+	// Honour the configured test.ignoreOrdering (true by default).
 	ignoreOrdering = matcher.ResponseIgnoreOrdering(ignoreOrdering)
 	expectedResp := tc.GrpcResp
 	result := &models.Result{
@@ -1447,11 +1447,11 @@ func useIndexedKeys(expMsgs, actMsgs []models.GrpcLengthPrefixedMessage) bool {
 
 // reorderedRepeatedMessage says a gRPC message's decoded data differs only in
 // the order of a repeated field's elements, which are compared in order when
-// order is kept (test.ignoreOrdering off, or exact serving). Protoscope
+// order is kept (test.ignoreOrdering off). Protoscope
 // text carries no schema, so a map field's entries are compared in order too,
 // unless the run's protos (local or uploaded for the release) name the field
 // a map (WithUnorderedFields).
-const reorderedRepeatedMessage = "decoded data mismatch: a repeated field's elements came back in another order (repeated fields are compared in order); a map field is compared in any order when the run has the service's protos (--proto-file or --proto-dir, or uploaded for the release), which say which fields are maps"
+const reorderedRepeatedMessage = "decoded data mismatch: a repeated field's elements came back in another order (test.ignoreOrdering is off, so repeated fields are compared in order); a map field is compared in any order when the run has the service's protos (--proto-file or --proto-dir, or uploaded for the release), which say which fields are maps"
 
 // invalidNoiseWarned remembers which invalid gRPC noise entries were already
 // reported, so a global entry is said once, not on every test case.

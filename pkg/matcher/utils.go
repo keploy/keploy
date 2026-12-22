@@ -1853,6 +1853,72 @@ func (d *DiffsPrinter) RenderAppender() error {
 	return nil
 }
 
+// SchemaError represents a single schema mismatch.
+type SchemaError struct {
+	Reason   string
+	Expected string
+	Actual   string
+}
+
+// SchemaDiffPrinter for printing schema mismatch errors.
+type SchemaDiffPrinter struct {
+	out      io.Writer
+	testCase string
+	errors   []SchemaError
+}
+
+func NewSchemaDiffPrinter(testCase string) SchemaDiffPrinter {
+	return NewSchemaDiffPrinterOut(os.Stdout, testCase)
+}
+
+// NewSchemaDiffPrinterOut is a printer of testCase's schema diff on out. A
+// nil out prints nothing, as NewDiffsPrinterOut's does.
+func NewSchemaDiffPrinterOut(out io.Writer, testCase string) SchemaDiffPrinter {
+	if out == nil {
+		out = io.Discard
+	}
+	return SchemaDiffPrinter{
+		out:      out,
+		testCase: testCase,
+		errors:   []SchemaError{},
+	}
+}
+
+func (s *SchemaDiffPrinter) PushError(reason, expected, actual string) {
+	s.errors = append(s.errors, SchemaError{
+		Reason:   reason,
+		Expected: expected,
+		Actual:   actual,
+	})
+}
+
+func (s *SchemaDiffPrinter) Render() error {
+	if len(s.errors) == 0 {
+		return nil
+	}
+
+	var opts []tablewriter.Option
+	opts = append(opts, tablewriter.WithHeaderAutoWrap(tw.WrapNone))
+	opts = append(opts, tablewriter.WithHeaderAlignment(tw.AlignLeft))
+	opts = append(opts, tablewriter.WithRowAutoWrap(tw.WrapNone))
+	opts = append(opts, tablewriter.WithTrimSpace(tw.Off))
+	if !models.IsAnsiDisabled {
+		opts = append(opts, tablewriter.WithRenderer(newDiffTableRenderer()))
+	}
+	opts = append(opts, tablewriter.WithRowAlignment(tw.AlignLeft))
+	table := tablewriter.NewTable(s.out, opts...)
+	table.Header([]string{"Schema Check Failed", "Expected", "Actual"})
+
+	for _, e := range s.errors {
+		_ = table.Append([]string{e.Reason, e.Expected, e.Actual})
+	}
+
+	_, _ = fmt.Fprintf(s.out, "\nTestrun failed for testcase with id: %s\n", s.testCase)
+	_ = table.Render()
+	_, _ = fmt.Fprintln(s.out)
+	return nil
+}
+
 // stripANSI removes ANSI escape sequences for accurate emptiness checks.
 func stripANSI(s string) string {
 	if s == "" {

@@ -78,6 +78,9 @@ func TestDefaultConfigParses(t *testing.T) {
 	if got := cfg.Record.UpstreamTLS.CACert; got != "" {
 		t.Errorf("record.upstreamTls.caCert = %q, want empty", got)
 	}
+	if !cfg.Test.IgnoreOrdering {
+		t.Error("test.ignoreOrdering defaults to false; it must default to true")
+	}
 
 	// Present in the generated config so the escape hatch is
 	// discoverable, and false so nothing changes for anyone who does not

@@ -9,7 +9,7 @@ import (
 )
 
 // ResponseIgnoreOrdering is the ignoreOrdering a response comparison uses: the
-// configured value (test.ignoreOrdering, off by default). When false, response
+// configured value (test.ignoreOrdering, on by default). When false, response
 // arrays and gRPC repeated fields are compared in order and judging tells an
 // unstable order apart from a drifting value with ArrayReordered instead of
 // forgiving it.

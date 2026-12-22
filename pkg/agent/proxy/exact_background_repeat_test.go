@@ -97,12 +97,18 @@ func TestABackgroundNoteNeverNamesATestsOwnRecordingOrItsExtraCall(t *testing.T)
 	if got, miss := httpMissCall(t, mm, "/x"); got != "own-b" {
 		t.Fatalf("test-b's GET /x was answered %q (miss %+v); want its own", got, miss)
 	}
-	got, miss := httpMissCall(t, mm, "/x")
-	if got != "" {
-		t.Fatalf("test-b's second GET /x, one more than it recorded, was answered %q", got)
+	// Under the exact own-repeat re-serve rule, an identical repeat of test-b's
+	// own consumed GET /x is re-served with own-b (never the background copy);
+	// a non-identical extra call misses with no background repeat note.
+	if got, miss := httpMissCall(t, mm, "/x"); got != "own-b" {
+		t.Fatalf("test-b's identical repeat GET /x was answered %q (miss %+v); want own-b re-served", got, miss)
 	}
-	if miss.MissKind != models.MissExtraCall || miss.Recorded != 1 || miss.Repeat != nil {
-		t.Fatalf("test-b's second GET /x missed as %q, recorded %d, note %+v; want %q, recorded 1, no note", miss.MissKind, miss.Recorded, miss.Repeat, models.MissExtraCall)
+	got, miss := httpMissCall(t, mm, "/x?extra=1")
+	if got != "" {
+		t.Fatalf("test-b's non-identical GET /x?extra=1 was answered %q; want miss", got)
+	}
+	if miss.Repeat != nil {
+		t.Fatalf("test-b's non-identical GET /x?extra=1 has note %+v; want no note", miss.Repeat)
 	}
 	got, miss = httpMissCall(t, mm, "/y")
 	if got != "" {

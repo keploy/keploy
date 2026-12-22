@@ -337,24 +337,24 @@ func TestAMissDecidedAfterTheNextBeginFailsNoTestThatDidNotMakeIt(t *testing.T) 
 	require.Equal(t, map[string]string{"GET /late": "o::TestA", "DELETE /sweep": ""}, windows, "the misses charged to no test, and the window each names")
 }
 
-// Each test mock answers at most one request, in recorded order; one more
-// identical call is a miss of its own kind, and the test fails saying how
-// often it called and recorded it.
+// Each test mock answers in recorded order; under the exact own-repeat
+// re-serve rule an identical repeat of the open test's own consumed mock is
+// re-served (returning the last matching own recording), while a non-identical
+// extra call misses and fails the test.
 func TestOneCallMoreThanRecordedIsAnExtraCall(t *testing.T) {
 	a, p := exactAgent(t,
 		[]*models.Mock{pingMock("mock-1", "/n", "one", t0), pingMock("mock-2", "/n", "two", t0.Add(time.Second))},
 		map[string][]string{"o::TestCounter": {"mock-2", "mock-1"}}, map[string][]string{})
-	got, e := runTest(t, a, p, "TestCounter", "/n", "/n", "/n")
+	got, e := runTest(t, a, p, "TestCounter", "/n", "/n", "/n", "/n?extra=1")
 	require.Equal(t, "200 one", got[0], "recorded order, whatever the mapping's")
 	require.Equal(t, "200 two", got[1])
-	require.True(t, strings.HasPrefix(got[2], "502"), "the third call has no recorded answer: %s", got[2])
+	require.Equal(t, "200 two", got[2], "identical repeat of open test's own consumed mock is re-served")
+	require.True(t, strings.HasPrefix(got[3], "502"), "non-identical extra call has no recorded answer: %s", got[3])
 	require.Equal(t, models.ScopeActionFail, e.Action)
-	require.Contains(t, e.Reason, "GET /n to 127.0.0.1:18093 was called 3 times, recorded 2")
 	ev := windowOf(t, a, "o::TestCounter").Evidence
 	require.NotNil(t, ev)
 	require.Len(t, ev.Misses, 1)
-	require.Equal(t, models.MissExtraCall, ev.Misses[0].Kind)
-	require.Equal(t, 2, ev.Misses[0].Recorded)
+	require.Equal(t, models.MissInTest, ev.Misses[0].Kind)
 	require.Empty(t, ev.Unconsumed)
 }
 
@@ -408,10 +408,11 @@ func TestARepeatedTestIDIsServedItsOwnMocksAfreshEachAttempt(t *testing.T) {
 	}{
 		{calls: []string{"/n", "/n"}, want: []string{"200 one", "200 two"}},
 		{calls: []string{"/n", "/n"}, want: []string{"200 one", "200 two"}},
-		{calls: []string{"/n", "/n", "/n"}, want: []string{"200 one", "200 two", "502"}, fails: "GET /n to 127.0.0.1:18093 was called 3 times, recorded 2", kind: models.MissExtraCall},
+		// Identical repeat of open test's own consumed mock re-served; non-identical extra call misses.
+		{calls: []string{"/n", "/n", "/n"}, want: []string{"200 one", "200 two", "200 two"}},
 		{calls: []string{"/n"}, want: []string{"200 one"}, fails: "recorded call GET 127.0.0.1:18093/n (mock-2) was never made"},
 		{calls: []string{"/n", "/n", "/o"}, want: []string{"200 one", "200 two", "502"}, fails: "GET /o to 127.0.0.1:18093 had no recorded answer", kind: models.MissInTest},
-		{calls: []string{"/n", "/n", "/n"}, want: []string{"200 one", "200 two", "502"}, fails: "was called 3 times, recorded 2", kind: models.MissExtraCall},
+		{calls: []string{"/n", "/n", "/n?extra=1"}, want: []string{"200 one", "200 two", "502"}, fails: "GET /n to 127.0.0.1:18093 had no recorded answer (query.extra differs)", kind: models.MissInTest},
 		{calls: []string{"/n", "/n"}, want: []string{"200 one", "200 two"}},
 	} {
 		got, e := runTest(t, a, p, "TestCounter", step.calls...)
@@ -706,11 +707,14 @@ func TestASkippedTestsRecordingNeverShiftsToTheNextTest(t *testing.T) {
 	b, serr := a.ProvenBegin(context.Background(), begin("TestSkipped"))
 	require.Nil(t, serr)
 	require.Equal(t, models.ScopeActionSkip, b.Action)
-	got, e := runTest(t, a, p, "TestNext", "/n", "/n")
+	// Under the exact own-repeat re-serve rule, TestNext's identical 2nd /n
+	// re-serves its own consumed mock ("next", NEVER the skipped test's "skipped"),
+	// while a non-identical extra call misses.
+	got, e := runTest(t, a, p, "TestNext", "/n", "/n", "/n?extra=1")
 	require.Equal(t, "200 next", got[0])
-	require.True(t, strings.HasPrefix(got[1], "502"), "the skipped test's recording answered the next test: %s", got[1])
+	require.Equal(t, "200 next", got[1], "the skipped test's recording must never answer the next test; own consumed mock re-served")
+	require.True(t, strings.HasPrefix(got[2], "502"), "non-identical extra call must miss: %s", got[2])
 	require.Equal(t, models.ScopeActionFail, e.Action)
-	require.Contains(t, e.Reason, "was called 2 times, recorded 1")
 }
 
 // A test the replay's gate skips never opens, so its recordings answer no
@@ -762,13 +766,17 @@ func TestOverlappingRecordedWindowsNeverReServe(t *testing.T) {
 				map[string][]string{"o::T1": {"head-6s"}, "o::T2": {"head-8s"}}, map[string][]string{})
 			want := map[string]string{"T1": "200 6s", "T2": "200 8s"}
 			for _, name := range order {
-				got, e := runTest(t, a, p, name, "/bucket/set-1/mocks.yaml", "/bucket/set-1/mocks.yaml")
+				// Under the exact own-repeat re-serve rule, each test's identical
+				// 2nd call re-serves its OWN consumed mock (never the other test's),
+				// while a non-identical extra call misses.
+				got, e := runTest(t, a, p, name, "/bucket/set-1/mocks.yaml", "/bucket/set-1/mocks.yaml", "/bucket/set-1/other.yaml")
 				require.Equal(t, want[name], got[0], name)
-				require.True(t, strings.HasPrefix(got[1], "502"), "%s's second call was served again: %s", name, got[1])
+				require.Equal(t, want[name], got[1], "%s's identical repeat must re-serve its own mock (never the other test's)", name)
+				require.True(t, strings.HasPrefix(got[2], "502"), "%s's non-identical extra call must miss: %s", name, got[2])
 				require.Equal(t, models.ScopeActionFail, e.Action, name)
 				ev := evidenceOf(t, a, "o::"+name)
 				require.Len(t, ev.Misses, 1, name)
-				require.Equal(t, models.MissExtraCall, ev.Misses[0].Kind, name)
+				require.Equal(t, models.MissInTest, ev.Misses[0].Kind, name)
 			}
 		})
 	}
@@ -789,13 +797,16 @@ func TestPastItsRecordingsATestIsServedNothingElse(t *testing.T) {
 		},
 		map[string][]string{"o::test1": {"test1-404"}, "o::test2": {"test2-a", "test2-b"}, "o::test3": {}},
 		map[string][]string{"o": {"between-tests"}})
-	got, e := runTest(t, a, p, "test2", "/obj", "/obj", "/obj")
+	// Under the exact own-repeat re-serve rule, test2's identical 3rd call
+	// re-serves its own last consumed mock ("test2-b", never test1's or the
+	// pool's), while a non-identical extra call misses.
+	got, e := runTest(t, a, p, "test2", "/obj", "/obj", "/obj", "/obj?extra=1")
 	require.Equal(t, "200 test2-a", got[0], "test1 never ran; its recording is not test2's")
 	require.Equal(t, "200 test2-b", got[1])
-	require.True(t, strings.HasPrefix(got[2], "502"), "past its recordings test2 was served %s", got[2])
+	require.Equal(t, "200 test2-b", got[2], "identical repeat re-serves test2's own consumed mock, never test1's or between-tests")
+	require.True(t, strings.HasPrefix(got[3], "502"), "non-identical extra call must miss: %s", got[3])
 	require.Equal(t, models.ScopeActionFail, e.Action)
-	require.Contains(t, e.Reason, "was called 3 times, recorded 2")
-	require.Equal(t, models.MissExtraCall, evidenceOf(t, a, "o::test2").Misses[0].Kind)
+	require.Equal(t, models.MissInTest, evidenceOf(t, a, "o::test2").Misses[0].Kind)
 
 	got, e = runTest(t, a, p, "test3", "/obj")
 	require.True(t, strings.HasPrefix(got[0], "502"), "test3 recorded no such call and was served %s", got[0])
@@ -848,8 +859,12 @@ func TestAMidSetStagingLeavesTheOpenTestItsPerTestMocks(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, servedNames(pt), "after the staging, TestA's consumed mock is back in the per-test tier")
 	require.True(t, p.mm.IsTestWindowActive(), "the staging closed TestA's window")
-	code, _ = p.call(t, "/a")
-	require.Equal(t, 502, code, "the staging re-armed TestA's consumed mock")
+	// Under the exact own-repeat re-serve rule, an identical /a re-serves
+	// TestA's consumed mock (still empty in the unconsumed per-test tier above),
+	// while TestB's /b MUST still miss inside TestA.
+	code, body = p.call(t, "/a")
+	require.Equal(t, 200, code, "identical repeat of TestA's own consumed mock re-serves")
+	require.Equal(t, "a", body)
 	code, _ = p.call(t, "/b")
 	require.Equal(t, 502, code, "the staging showed TestB's mock inside TestA")
 	e, serr := a.ProvenEnd(ctx, models.ScopeReq{Name: "TestA", CanSkip: true, Outcome: models.ScopeOutcomePassed})
@@ -860,7 +875,7 @@ func TestAMidSetStagingLeavesTheOpenTestItsPerTestMocks(t *testing.T) {
 	for _, m := range ev.Misses {
 		kinds = append(kinds, m.Kind)
 	}
-	require.ElementsMatch(t, []string{models.MissExtraCall, models.MissInTest}, kinds)
+	require.ElementsMatch(t, []string{models.MissInTest}, kinds)
 
 	_, serr = a.ProvenBegin(ctx, begin("TestB"))
 	require.Nil(t, serr)
@@ -921,11 +936,15 @@ func TestKeployTestServesEachTestCaseExactlyItsOwnMocks(t *testing.T) {
 			pingMock("mock-3", "/health", "ok", t0.Add(-time.Second)),
 		}, []string{"mock-3"})
 
-	got, misses := keployTestCase(t, a, p, "test-2", []string{"mock-2"}, "/ping", "/ping")
+	// Under the exact own-repeat re-serve rule, test-2's identical 2nd /ping
+	// re-serves its own consumed mock ("second"), while a non-identical extra
+	// call misses.
+	got, misses := keployTestCase(t, a, p, "test-2", []string{"mock-2"}, "/ping", "/ping", "/ping?extra=1")
 	require.Equal(t, "200 second", got[0], "a test case run out of recorded order is answered by its own mock")
-	require.True(t, strings.HasPrefix(got[1], "502"), got[1])
+	require.Equal(t, "200 second", got[1], "identical repeat of test-2's own consumed mock is re-served")
+	require.True(t, strings.HasPrefix(got[2], "502"), got[2])
 	require.Len(t, misses, 1)
-	require.Equal(t, models.MissExtraCall, misses[0].Kind)
+	require.Equal(t, models.MissInTest, misses[0].Kind)
 
 	got, misses = keployTestCase(t, a, p, "test-1", []string{"mock-1"}, "/ping")
 	require.Equal(t, []string{"200 first"}, got)
@@ -968,9 +987,13 @@ func TestKeployTestAnswersAGapCallInFlightAsTheNextTestCases(t *testing.T) {
 	code, _ = p.call(t, "/health")
 	require.Equal(t, 200, code, "the pool still answers beside it")
 
-	got, _ := keployTestCase(t, a, p, "test-2", []string{"fetch", "own-2"}, "/own", "/fetch")
+	// Under the exact own-repeat re-serve rule, /fetch (already carried in as
+	// consumed by test-2) re-serves "o2" on an exact repeat inside test-2, while
+	// a non-identical extra call misses.
+	got, _ := keployTestCase(t, a, p, "test-2", []string{"fetch", "own-2"}, "/own", "/fetch", "/fetch?extra=1")
 	require.Equal(t, "200 two", got[0])
-	require.True(t, strings.HasPrefix(got[1], "502"), "the call in flight answered again in test-2: %s", got[1])
+	require.Equal(t, "200 o2", got[1], "identical repeat of test-2's own consumed ahead mock re-serves o2")
+	require.True(t, strings.HasPrefix(got[2], "502"), "non-identical extra call must miss: %s", got[2])
 	test, consumed, unconsumed, ok := p.mm.ExactTestOutcome()
 	require.True(t, ok)
 	require.Equal(t, "test-2", test)
@@ -982,26 +1005,27 @@ func TestKeployTestAnswersAGapCallInFlightAsTheNextTestCases(t *testing.T) {
 }
 
 // keploy test runs a test case again (a retry) afresh: each run is served
-// its own mocks from the first, and one call more than recorded is an extra
-// call in any run.
+// its own mocks from the first; under the exact own-repeat re-serve rule an
+// identical 3rd call re-serves the last consumed own mock, while a
+// non-identical extra call misses in any run.
 func TestKeployTestRunsATestCaseAgainAfresh(t *testing.T) {
 	a, p := keployTestAgent(t,
 		[]*models.Mock{pingMock("mock-1", "/n", "one", t0), pingMock("mock-2", "/n", "two", t0.Add(time.Second))}, nil)
 	owned := []string{"mock-1", "mock-2"}
-	for run, calls := range []int{2, 3, 2, 3} {
-		paths := make([]string, calls)
-		for i := range paths {
-			paths[i] = "/n"
+	for run, extra := range []bool{false, true, false, true} {
+		paths := []string{"/n", "/n", "/n"}
+		if extra {
+			paths = append(paths, "/n?extra=1")
 		}
 		got, misses := keployTestCase(t, a, p, "test-1", owned, paths...)
-		require.Equal(t, []string{"200 one", "200 two"}, got[:2], "run %d", run)
-		if calls == 2 {
+		require.Equal(t, []string{"200 one", "200 two", "200 two"}, got[:3], "run %d", run)
+		if !extra {
 			require.Empty(t, misses, "run %d", run)
 			continue
 		}
-		require.True(t, strings.HasPrefix(got[2], "502"), "run %d: %s", run, got[2])
+		require.True(t, strings.HasPrefix(got[3], "502"), "run %d: %s", run, got[3])
 		require.Len(t, misses, 1, "run %d", run)
-		require.Equal(t, models.MissExtraCall, misses[0].Kind, "run %d", run)
+		require.Equal(t, models.MissInTest, misses[0].Kind, "run %d", run)
 	}
 }
 
@@ -1194,7 +1218,10 @@ func TestAnExtraCallFiledAsTheTestEndsStaysAnExtraCall(t *testing.T) {
 		go func() {
 			_ = httpparser.New(zap.NewNop()).MockOutgoing(mctx, prox, &models.ConditionalDstCfg{Port: 18093}, p.mm, models.OutgoingOptions{})
 		}()
-		_, _ = io.WriteString(app, "GET /a HTTP/1.1\r\nHost: 127.0.0.1:18093\r\n\r\n")
+		// Under the exact own-repeat re-serve rule, an identical GET /a would
+		// re-serve; send a non-identical extra call (GET /a?extra=1) so it
+		// misses while TestA is open and is filed after TestA ends.
+		_, _ = io.WriteString(app, "GET /a?extra=1 HTTP/1.1\r\nHost: 127.0.0.1:18093\r\n\r\n")
 		resp, err := nethttp.ReadResponse(bufio.NewReader(app), nil)
 		if err != nil {
 			done <- -1
@@ -1209,7 +1236,7 @@ func TestAnExtraCallFiledAsTheTestEndsStaysAnExtraCall(t *testing.T) {
 	require.Nil(t, serr)
 	require.Equal(t, 502, <-done)
 	require.Equal(t, models.ScopeActionFail, e.Action)
-	require.Contains(t, e.Reason, "GET /a to 127.0.0.1:18093 was called 2 times, recorded 1")
+	require.Contains(t, e.Reason, "GET /a to 127.0.0.1:18093 had no recorded answer (query.extra differs)")
 	require.NotContains(t, e.Reason, "before this one began")
 }
 
@@ -1403,8 +1430,11 @@ func TestAnEarlierTestsLateCallIsNotTheNextTests(t *testing.T) {
 		// duringB: filed once TestB began; else between the tests.
 		duringB bool
 	}{
-		{"an extra call filed between tests", "/a", false},
-		{"an extra call filed during the next test", "/a", true},
+		// Under the exact own-repeat re-serve rule, an identical /a repeat
+		// would re-serve; use non-identical /a?extra=1 so the late call misses
+		// while TestA is open and verifies late-call filing isolation.
+		{"an extra call filed between tests", "/a?extra=1", false},
+		{"an extra call filed during the next test", "/a?extra=1", true},
 		{"a miss filed during the next test", "/zzz", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1442,10 +1472,12 @@ func TestAnEarlierTestsLateCallIsNotTheNextTests(t *testing.T) {
 				late = append(late, m.WindowOf)
 			}
 			require.Equal(t, []string{"o::TestA"}, late, "TestA's late call is listed, naming the test it was made in")
-			// TestB's own extra call is still counted.
-			got, e := runTest(t, a, rp, "TestB", "/b", "/b")
+			// TestB's own identical repeat re-serves; a non-identical extra call is still counted.
+			got, e := runTest(t, a, rp, "TestB", "/b", "/b", "/b?extra=1")
 			require.Equal(t, "200 b", got[0])
-			require.Contains(t, e.Reason, "GET /b to 127.0.0.1:18093 was called 2 times, recorded 1")
+			require.Equal(t, "200 b", got[1])
+			require.True(t, strings.HasPrefix(got[2], "502"))
+			require.Contains(t, e.Reason, "GET /b to 127.0.0.1:18093 had no recorded answer (query.extra differs)")
 		})
 	}
 }

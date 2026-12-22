@@ -1121,8 +1121,10 @@ func TestATestsOwnRecordingsAnswerInRecordOrderThenTheWorkerScope(t *testing.T) 
 				mm.SeedRecordedWindows([]models.TestWindow{win("T", 500*time.Millisecond, 4*time.Second)})
 				mm.ServeExactPool("k", nil)
 				mm.ServeExactTest("T", own)
-				if got := asks(mm, 4); !reflect.DeepEqual(got, []string{"0", "1", "2", miss}) {
-					t.Fatalf("in a test answered %v; want 0 1 2, then nothing", got)
+				// Under the exact own-repeat re-serve rule, the 4th identical call
+				// re-serves the last matching own consumed recording ("2").
+				if got := asks(mm, 4); !reflect.DeepEqual(got, []string{"0", "1", "2", "2"}) {
+					t.Fatalf("in a test answered %v; want [0 1 2 2]", got)
 				}
 			})
 			t.Run("a test's own, not an earlier test's", func(t *testing.T) {
@@ -1142,9 +1144,11 @@ func TestATestsOwnRecordingsAnswerInRecordOrderThenTheWorkerScope(t *testing.T) 
 					mm.ServeExactTest("B", b)
 					return asks(mm, 3)
 				}
-				want := []string{"b", "b2", miss}
+				// Under the exact own-repeat re-serve rule, B's 3rd identical call
+				// re-serves B's own consumed "b2" (never A's "a").
+				want := []string{"b", "b2", "b2"}
 				if got := run(false); !reflect.DeepEqual(got, want) {
-					t.Fatalf("test B, run without test A, answered %v; want %v: its own, then nothing", got, want)
+					t.Fatalf("test B, run without test A, answered %v; want %v", got, want)
 				}
 				if got := run(true); !reflect.DeepEqual(got, want) {
 					t.Fatalf("test B, run after test A, answered %v; want %v, as without A", got, want)
@@ -1158,8 +1162,10 @@ func TestATestsOwnRecordingsAnswerInRecordOrderThenTheWorkerScope(t *testing.T) 
 				mm.ServeExactPool("k", nil)
 				mm.ServeExactWorker([]string{"s0", "s1"})
 				mm.ServeExactTest("A", []*models.Mock{own})
-				if got := asks(mm, 3); !reflect.DeepEqual(got, []string{"mine", miss, miss}) {
-					t.Fatalf("test A answered %v; want its own, then nothing: each call after it is one more than the test recorded", got)
+				// Under the exact own-repeat re-serve rule, A's identical repeats
+				// re-serve A's own consumed "mine" and leave the worker scope unspent.
+				if got := asks(mm, 3); !reflect.DeepEqual(got, []string{"mine", "mine", "mine"}) {
+					t.Fatalf("test A answered %v; want [mine mine mine] (leaving worker scope unspent)", got)
 				}
 				mm.ServeExactPool("k", nil)
 				if got := asks(mm, 3); !reflect.DeepEqual(got, []string{"false", "true", miss}) {
@@ -3859,10 +3865,16 @@ func TestAGenericRequestHeldWhileTheNextSetIsStagedIsNoExtraCallOfItsTest(t *tes
 				t.Fatalf("a request of the set before was diagnosed against the next set's %s: %+v", next.Name, r)
 			}
 
-			// The next set's own request: told, or diagnosed, against it.
+			// The next set's own request: an identical repeat of S2-T1's own
+			// consumed s2-ex is re-served (r == nil); a non-identical request
+			// misses and is diagnosed against s2-ex.
 			r = genericServe(t, mm, tc.req)
-			if r == nil || r.ClosestMock != next.Name && r.MissKind != models.MissExtraCall {
-				t.Fatalf("the next set's own request is %+v; want it told against %s", r, next.Name)
+			if tc.req == tc.answered {
+				if r != nil {
+					t.Fatalf("the next set's own identical repeat missed with %+v; want re-serve", r)
+				}
+			} else if r == nil || r.ClosestMock != next.Name {
+				t.Fatalf("the next set's own non-identical request is %+v; want it diagnosed against %s", r, next.Name)
 			}
 		})
 	}
@@ -4050,7 +4062,10 @@ func TestAVariableCallWithANewIdEachCallIsAnsweredItsOwnThenTheWorkerScope(t *te
 		between string
 	}{
 		{"a new id each call", []string{"r1", "r2", "r3"}, []string{"mine", "start", "no answer"}, "no answer"},
-		{"one id", []string{"rec", "rec", "rec"}, []string{"mine", "no answer", "no answer"}, "start"},
+		// Under the exact own-repeat re-serve rule, repeating the identical id
+		// "rec" re-serves A's own consumed "mine" and leaves the worker scope's
+		// "start" unspent for between tests.
+		{"one id", []string{"rec", "rec", "rec"}, []string{"mine", "mine", "mine"}, "start"},
 	} {
 		own := rec("a0", 3500*time.Millisecond, "mine")
 		mm := stagedManager(t, nil, []*models.Mock{rec("s1", 2*time.Second, "start"), own})

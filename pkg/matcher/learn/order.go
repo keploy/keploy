@@ -636,7 +636,7 @@ func (dc *decider) oneToken(path string, bare variables.Address, rec, live strin
 	}
 	paired := !rd.ChangedShape && len(rd.Separators) == 0 && !slices.ContainsFunc(rd.Words, func(w readWord) bool { return w.RecIdx < 0 || w.LiveIdx < 0 })
 	copied := false
-	if paired && (!stdGroups(rec, live) || len(rd.Words) != len(rd.RecWords) || len(rd.Words) != len(rd.LiveWords) || !shown && held(0)) {
+	if paired && !sameBcrypt(rec, live) && (!stdGroups(rec, live) || len(rd.Words) != len(rd.RecWords) || len(rd.Words) != len(rd.LiveWords) || !shown && held(0)) {
 		if !shown {
 			return Decision{}, false
 		}
@@ -852,29 +852,56 @@ func randomToken(rec, live string) bool {
 	return wordBits(lettersOf(r)) >= tokenBits && wordBits(lettersOf(l)) >= tokenBits && b64Text(rec, nil) == "" && b64Text(live, nil) == ""
 }
 
-// lettersOf is s without the standard base64 alphabet's '+' and '/', which
+// lettersOf is s without base64/bcrypt punctuation ('+', '/', '.'), which
 // wordBits would count as 8 bits each: a token's bits are its letters' and
 // digits'.
 func lettersOf(s string) string {
 	return strings.Map(func(c rune) rune {
-		if c == '+' || c == '/' {
+		if c == '+' || c == '/' || c == '.' {
 			return -1
 		}
 		return c
 	}, s)
 }
 
-// tokenAlphabet reports whether rec and live are both of one base64
-// alphabet: the URL-safe one ('-' and '_' among the letters), or the
-// standard one ('+' and '/'), whole groups of four characters there with the
-// same '=' padding in each run (Go's base64.StdEncoding, a 256-bit key's 44
-// characters). A text that mixes the two alphabets is neither.
+// tokenAlphabet reports whether rec and live are both of one token alphabet:
+// the URL-safe base64 alphabet ('-' and '_' among the letters), the standard
+// base64 alphabet ('+' and '/', whole groups of four with matching '='
+// padding), or a matching 60-character bcrypt hash ($2[abxy]$NN$<53 chars of
+// [./A-Za-z0-9]> with the same version and cost prefix).
 func tokenAlphabet(rec, live string) bool {
 	const letters = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	if strings.Trim(rec, "-_"+letters) == "" && strings.Trim(live, "-_"+letters) == "" {
 		return true
 	}
-	return stdGroups(rec, live)
+	if stdGroups(rec, live) {
+		return true
+	}
+	return sameBcrypt(rec, live)
+}
+
+// bcryptHash reports whether s is a standard 60-character modular crypt bcrypt
+// hash: $2[abxy]$[0-9][0-9]$ followed by 53 characters from [./A-Za-z0-9].
+func bcryptHash(s string) bool {
+	if len(s) != 60 || s[0] != '$' || s[1] != '2' || s[3] != '$' || s[6] != '$' {
+		return false
+	}
+	switch s[2] {
+	case 'a', 'b', 'x', 'y':
+	default:
+		return false
+	}
+	if s[4] < '0' || s[4] > '9' || s[5] < '0' || s[5] > '9' {
+		return false
+	}
+	const bcryptAlphabet = "./0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	return strings.Trim(s[7:], bcryptAlphabet) == ""
+}
+
+// sameBcrypt reports whether rec and live are both valid 60-character bcrypt
+// hashes sharing the same version and cost prefix ($2[abxy]$NN$).
+func sameBcrypt(rec, live string) bool {
+	return bcryptHash(rec) && bcryptHash(live) && rec[:7] == live[:7]
 }
 
 // stdGroups reports whether rec and live are both of the standard base64
