@@ -69,9 +69,9 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 	// startApplicationWithSpawn invokes the starter with NativeProcessSpawn so
 	// the process can be created suspended inside the ConPTY, instrumented,
 	// and resumed synchronously before we wait on it.
-	var conOut io.Writer = os.Stdout
+	conOut := os.Stdout
 	if ChildOutputSuppressed(ctx) {
-		conOut = io.Discard
+		conOut = nil
 	}
 	sess, osProc, err := startInConPTY(logger, cmd, kind, stdin, conOut, o.outputTee)
 	if err != nil {
