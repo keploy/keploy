@@ -75,6 +75,14 @@ type TestCase struct {
 	// verdict asks that the run reach them. Written and read only under the
 	// proven switch.
 	Real []string `json:"real,omitempty" bson:"real,omitempty" yaml:"real,omitempty"`
+	// LiveConnection is set by the recorder when, while the test's request
+	// ran, the application asked questions on a connection someone else had
+	// opened to it (a reverse tunnel, a WebSocket): the answer needed that
+	// live connection, which a replay never has, so the test cannot be
+	// replayed as recorded (LiveConnectionUse). nil for every other test
+	// case. Its file holds it as the document's live_connection block
+	// (yaml.NetworkTrafficDoc.LiveConnection).
+	LiveConnection *LiveConnectionUse `json:"live_connection,omitempty" bson:"live_connection,omitempty" yaml:"live_connection,omitempty"`
 	// Origin is, under the proven switch, the clock the test case's window
 	// start (HTTPReq/GrpcReq.Timestamp) is on; its Comm and Exe
 	// are unused. Only a record under the switch sets it; a file's is read and

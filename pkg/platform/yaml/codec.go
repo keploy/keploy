@@ -73,6 +73,9 @@ type NetworkTrafficDocJSON struct {
 	// Real is NetworkTrafficDoc.Real.
 	Real []string `json:"real,omitempty"`
 
+	// LiveConnection is NetworkTrafficDoc.LiveConnection.
+	LiveConnection *models.LiveConnectionUse `json:"live_connection,omitempty"`
+
 	// Origin is NetworkTrafficDoc.Origin.
 	Origin *models.Origin `json:"origin,omitempty"`
 }
@@ -90,7 +93,7 @@ func DocToJSON(doc *NetworkTrafficDoc) (*NetworkTrafficDocJSON, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal spec to JSON: %w", err)
 	}
-	return &NetworkTrafficDocJSON{
+	out := &NetworkTrafficDocJSON{
 		Version:      doc.Version,
 		Kind:         doc.Kind,
 		Name:         doc.Name,
@@ -106,7 +109,9 @@ func DocToJSON(doc *NetworkTrafficDoc) (*NetworkTrafficDocJSON, error) {
 		Real:         doc.Real,
 		Authored:     doc.Authored,
 		Origin:       doc.Origin,
-	}, nil
+	}
+	out.LiveConnection = doc.LiveConnection
+	return out, nil
 }
 
 // MarshalDoc serializes a NetworkTrafficDoc to bytes in the specified format.
@@ -178,6 +183,7 @@ func jsonDocToYamlDoc(jsonDoc *NetworkTrafficDocJSON) (*NetworkTrafficDoc, error
 		Authored:     jsonDoc.Authored,
 		Origin:       jsonDoc.Origin,
 	}
+	doc.LiveConnection = jsonDoc.LiveConnection
 
 	// Convert json.RawMessage to a generic interface, then encode into yaml.Node
 	if len(jsonDoc.Spec) > 0 {

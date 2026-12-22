@@ -84,6 +84,11 @@ type NetworkTrafficDoc struct {
 	// proven switch.
 	Real []string `json:"real,omitempty" yaml:"real,omitempty"`
 
+	// LiveConnection, on a test case, says its request needed a live
+	// connection someone else had opened to the application
+	// (models.TestCase.LiveConnection); omitted for every other test case.
+	LiveConnection *models.LiveConnectionUse `json:"live_connection,omitempty" yaml:"live_connection,omitempty"`
+
 	// Origin is, under the proven switch, where the recorded call or test
 	// came from (models.Mock.Origin, models.TestCase.Origin): the clock its
 	// opening stamp is on and, on a mock, the process that made it. Read and

@@ -285,6 +285,7 @@ func EncodeTestcaseJSON(tc models.TestCase, logger *zap.Logger) (*yaml.NetworkTr
 		Real:        tc.Real,
 		Origin:      tc.Origin.Persisted(),
 	}
+	doc.LiveConnection = tc.LiveConnection
 	switch tc.Kind {
 	case models.HTTP:
 		// encoding/json has no lossless form for a string that is not UTF-8:
@@ -355,6 +356,9 @@ func EncodeTestcase(tc models.TestCase, logger *zap.Logger) (*yaml.NetworkTraffi
 		Real:        tc.Real,
 		Origin:      tc.Origin.Persisted(),
 	}
+	// Written whatever the switch: the recorder's mark that the test needs a
+	// live connection (models.TestCase.LiveConnection).
+	doc.LiveConnection = tc.LiveConnection
 
 	switch tc.Kind {
 	case models.HTTP:
@@ -570,6 +574,8 @@ func Decode(yamlTestcase *yaml.NetworkTrafficDoc, logger *zap.Logger) (*models.T
 		// §4): not read without the switch.
 		tc.Real = yamlTestcase.Real
 	}
+	// Read whatever the switch, as it is written.
+	tc.LiveConnection = yamlTestcase.LiveConnection
 
 	switch tc.Kind {
 	case models.HTTP:
@@ -679,6 +685,7 @@ func DecodeJSON(doc *yaml.NetworkTrafficDocJSON, logger *zap.Logger) (*models.Te
 	if provenswitch.On() {
 		tc.Real = doc.Real
 	}
+	tc.LiveConnection = doc.LiveConnection
 
 	switch tc.Kind {
 	case models.HTTP:
