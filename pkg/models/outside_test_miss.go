@@ -28,11 +28,11 @@ type OutsideTestMiss struct {
 	// NextStep is what to do about it, in keploy's words.
 	NextStep string `json:"nextStep" yaml:"next_step"`
 	// ClosestMock names the closest recorded mock when the matcher found one.
-	ClosestMock string `json:"closestMock,omitempty" yaml:"closest_mock,omitempty"`
+	ClosestMock string `json:"closestMock,omitempty" yaml:"closest_mock,omitempty" bson:"closestmock,omitempty"`
 	// FieldDiffs carries value-free closest-mock field differences (Path and
 	// Kind only, with body paths collapsed to "body" so no customer value
 	// ever enters the report).
-	FieldDiffs []MockFieldDiff `json:"fieldDiffs,omitempty" yaml:"field_diffs,omitempty"`
+	FieldDiffs []MockFieldDiff `json:"fieldDiffs,omitempty" yaml:"field_diffs,omitempty" bson:"fielddiffs,omitempty"`
 }
 
 // When an outside-test miss was made (OutsideTestMiss.When).
