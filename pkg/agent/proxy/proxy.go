@@ -6315,6 +6315,18 @@ func (p *Proxy) ServeExactBackground(rules string, pool, worker []string) error 
 
 var _ agent.ExactBackgroundServer = (*Proxy)(nil)
 
+// SetExactSharedPool implements agent.ExactSharedPoolServer (exact.go).
+func (p *Proxy) SetExactSharedPool(on bool) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.SetExactSharedPool(on)
+	return nil
+}
+
+var _ agent.ExactSharedPoolServer = (*Proxy)(nil)
+
 // SetRecordedOfKind implements agent.RecordedOfKindSetter
 // (exact_background.go).
 func (p *Proxy) SetRecordedOfKind(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) error {

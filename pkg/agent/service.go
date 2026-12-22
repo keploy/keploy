@@ -1247,6 +1247,14 @@ type ExactBackgroundServer interface {
 	ServeExactBackground(rules string, pool, worker []string) error
 }
 
+// ExactSharedPoolServer is implemented by a proxy that serves the set's staged
+// pool across open test windows when disableMapping: true is explicitly set:
+// every data-plane mock stays strictly matched and consumed at most once per
+// staging without per-test mapping ownership.
+type ExactSharedPoolServer interface {
+	SetExactSharedPool(on bool) error
+}
+
 // RecordedOfKindSetter is implemented by a proxy whose pairing (record's full
 // round), and whose finder of a held call's unserved recordings
 // (integrations.UnservedRecordingFinder), read, beside what is staged, the

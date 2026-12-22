@@ -105,12 +105,11 @@ func TestUnderTheSwitchEachTestCaseIsServedExactly(t *testing.T) {
 	}
 }
 
-// Under the switch a mappings.yaml that cannot be read refuses the set:
-// nothing is replayed from a whole pool instead. disableMapping does not
-// apply: the mapping is read all the same.
+// Under exact serving a mappings.yaml that cannot be read refuses the set:
+// nothing is replayed from a whole pool instead.
 func TestUnderTheSwitchAnUnreadableMappingRefusesTheSet(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
-	h.replayer.config.DisableMapping = true
+	h.replayer.config.DisableMapping = false
 	mappingFile(t, h, nil)
 	dir := filepath.Join(h.replayer.config.Path, "test-set-0")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -129,6 +128,64 @@ func TestUnderTheSwitchAnUnreadableMappingRefusesTheSet(t *testing.T) {
 		if p.Exact != nil && p.Exact.Test != "" {
 			t.Fatalf("a test case was served from an unreadable mapping: %+v", p)
 		}
+	}
+}
+
+// Explicit disableMapping: true is honored under exact serving: the set skips
+// reading mappings.yaml, places all recorded mocks in the staged shared exact
+// pool (ExactServing.SharedPool == true), and opens each test with no per-test
+// mapping ownership.
+func TestExactServing_HonorsDisableMappingSharedPool(t *testing.T) {
+	h := newPartialRunHarness(t, 2, 0)
+	h.replayer.config.DisableMapping = true
+	h.mocks.filtered = []*models.Mock{
+		{Name: "mock-a", Kind: models.HTTP},
+		{Name: "mock-b", Kind: models.HTTP},
+		{Name: "mock-boot", Kind: models.HTTP},
+	}
+	// Write an unreadable mappings.yaml to prove disableMapping: true never
+	// reads or refuses on mappings.yaml.
+	dir := filepath.Join(h.replayer.config.Path, "test-set-0")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "mappings.yaml"), []byte("tests: [unclosed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	status, err := h.replayer.RunTestSet(context.Background(), "test-set-0", "test-run-0", false)
+	if err != nil || status != models.TestSetStatusPassed {
+		t.Fatalf("status %q, err %v; want PASSED under disableMapping: true", status, err)
+	}
+	h.instr.mu.Lock()
+	defer h.instr.mu.Unlock()
+	var staged *models.ExactServing
+	var openedTests []string
+	for _, p := range h.instr.allParams {
+		if p.Exact == nil {
+			continue
+		}
+		if p.Exact.Stage {
+			staged = p.Exact
+		}
+		if p.Exact.Test != "" {
+			openedTests = append(openedTests, p.Exact.Test)
+			if len(p.Exact.Owned) != 0 {
+				t.Fatalf("test %s unexpectedly carried Owned=%v under disableMapping: true", p.Exact.Test, p.Exact.Owned)
+			}
+		}
+	}
+	if staged == nil {
+		t.Fatalf("expected staging ExactServing call")
+	}
+	if !staged.SharedPool {
+		t.Fatalf("expected staging ExactServing.SharedPool=true under disableMapping: true")
+	}
+	wantPool := []string{"mock-a", "mock-b", "mock-boot"}
+	if !reflect.DeepEqual(staged.Pool, wantPool) {
+		t.Fatalf("staged Pool = %v, want %v", staged.Pool, wantPool)
+	}
+	if len(openedTests) != 2 {
+		t.Fatalf("opened tests = %v, want 2", openedTests)
 	}
 }
 

@@ -760,6 +760,10 @@ func bandWalk(group []*models.Mock, cs integrations.MockCursor, bg bool, sv inte
 	}
 	switch {
 	case bg:
+		if member != nil && sv.Offers != nil {
+			of, offers := member, sv.Offers
+			member = func(m *models.Mock) bool { return of(m) && offers(m) }
+		}
 		sv = integrations.SequenceView{Cursor: cs}
 	case sv.Worker != nil && allOf(group, sv.Worker):
 		worker := sv.Worker

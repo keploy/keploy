@@ -133,6 +133,42 @@ func (d keptDest) logName() string {
 	}
 }
 
+// keptInsideState is a deep snapshot of keptInside so a silent migration learn
+// pass can restore pre-pass state without leaking misses into the real replay.
+type keptInsideState struct {
+	dests            map[string]*keptDest
+	order            []string
+	inTestCalls      int
+	outsideTestCalls int
+}
+
+func (k *keptInside) save() keptInsideState {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	s := keptInsideState{
+		order:            append([]string(nil), k.order...),
+		inTestCalls:      k.inTestCalls,
+		outsideTestCalls: k.outsideTestCalls,
+	}
+	if len(k.dests) > 0 {
+		s.dests = make(map[string]*keptDest, len(k.dests))
+		for key, d := range k.dests {
+			cp := *d
+			s.dests[key] = &cp
+		}
+	}
+	return s
+}
+
+func (k *keptInside) restore(s keptInsideState) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.dests = s.dests
+	k.order = s.order
+	k.inTestCalls = s.inTestCalls
+	k.outsideTestCalls = s.outsideTestCalls
+}
+
 // snapshot returns the destinations in the order each was first missed, plus
 // the exact breakdown between in-test and outside-test misses.
 func (k *keptInside) snapshot() (dests []keptDest, inTest, outsideTest int) {

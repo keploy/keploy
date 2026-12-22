@@ -157,6 +157,11 @@ type exactView struct {
 	// Either view tells the declared ones to a stateful walk
 	// (sequenceViewOf: integrations.SequenceView.Declared). nil otherwise.
 	declared *poolSlice
+	// sharedPool is, on a view installed while SetExactSharedPool(true) is
+	// active (disableMapping: true), the pool slice of the staged pool view
+	// (O(1) pointer copy): every data-plane mock in it is visible across open
+	// test windows, strictly matched, and consumed at most once per staging.
+	sharedPool *poolSlice
 	// sourcesReplaced names, on a test view, the recordings the open test's
 	// derived mocks replace in it (models.ReplacedBy): the view never shows
 	// them, wherever they are staged, and every other view does.
@@ -465,6 +470,10 @@ type exactState struct {
 	// StageExactBackground to its ServeExactBackground (exact_background.go).
 	// A view installed meanwhile is a staging view (exactView.staging).
 	staging atomic.Bool
+	// sharedPool is set when the replay explicitly disabled per-test mapping
+	// ownership (disableMapping: true): every installed view copies lastPool
+	// as its sharedPool (O(1)).
+	sharedPool atomic.Bool
 	// poolCursor is the key of the pool view installed last: the cursors
 	// the calls between tests advance are under it (cursorSlotIn), and so
 	// are the background's (BackgroundCursor) and, in a test, the worker
@@ -2811,6 +2820,12 @@ func (m *MockManager) ServeExactPool(key string, names []string, ahead ...*model
 	}
 }
 
+// SetExactSharedPool toggles shared exact-pool serving across open test
+// windows (used when the user explicitly configured disableMapping: true).
+func (m *MockManager) SetExactSharedPool(on bool) {
+	m.exact.sharedPool.Store(on)
+}
+
 // ServeExactWorker names the set's worker-scope mocks its run has reached the
 // place of (models.Mapping.Worker), cumulative: each view installed after it
 // shows them, whether a test is open or not (agent.ExactWorkerServer). It
@@ -2908,6 +2923,9 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	// test (sharedViews).
 	if models.SessionCallsDeclared() {
 		v.declared = m.exact.lastPool.Load()
+	}
+	if m.exact.sharedPool.Load() {
+		v.sharedPool = m.exact.lastPool.Load()
 	}
 	w := m.exact.worker.Load()
 	if w != nil {
@@ -3648,14 +3666,21 @@ func (v *exactView) inBackgroundPool(mk *models.Mock) bool {
 	return v.test != "" && v.spendsAsPool(mk)
 }
 
+// inSharedPool reports whether mk belongs to the set's shared exact pool
+// (explicit disableMapping: true).
+func (v *exactView) inSharedPool(mk *models.Mock) bool {
+	return mk != nil && v.sharedPool != nil && v.sharedPool.has(mk.Name)
+}
+
 // spendsAsPool reports whether mk is one of the pool's data-plane recordings
-// under the background rules, in a test or between tests: one answers at
-// most one call in the staging, through whichever door a parser consumes it
-// (exactConsumeIn). An async lane's recording keeps today's rules, and so
-// does one a keploy.yaml sessionCalls entry names served to every test
-// (models.Mock.DeclaredSessionCall): spent once, it would answer one test.
+// under the background rules or explicit disableMapping sharedPool, in a test
+// or between tests: one answers at most one call in the staging, through
+// whichever door a parser consumes it (exactConsumeIn). An async lane's
+// recording keeps today's rules, and so does one a keploy.yaml sessionCalls
+// entry names served to every test (models.Mock.DeclaredSessionCall): spent
+// once, it would answer one test.
 func (v *exactView) spendsAsPool(mk *models.Mock) bool {
-	return v.bg.inPool(mk.Name) && !mk.IsProtocolPhase() && !mk.IsAsync() && !mk.DeclaredSessionCall()
+	return (v.bg.inPool(mk.Name) || v.inSharedPool(mk)) && !mk.IsProtocolPhase() && !mk.IsAsync() && !mk.DeclaredSessionCall()
 }
 
 // isWorker reports whether name is one of the set's worker-scope mocks the
@@ -4338,7 +4363,7 @@ func (m *MockManager) perTestFromStartup(v *exactView, startup []*models.Mock, f
 func (v *exactView) windowWorker(startup []*models.Mock) []*models.Mock {
 	var out []*models.Mock
 	for _, mk := range startup {
-		if mk != nil && v.isWorker(mk.Name) && !mk.IsProtocolPhase() {
+		if mk != nil && (v.isWorker(mk.Name) || v.inSharedPool(mk)) && !mk.IsProtocolPhase() {
 			out = append(out, mk)
 		}
 	}

@@ -22,7 +22,10 @@ import (
 //   - A test case owns the mocks its mapping lists (the agent keeps the
 // Data-plane ones). A test case the mapping omits, or lists with none, owns
 // none, and so does every test case of an all-empty mapping: a call it makes
-// is a miss. disableMapping does not apply.
+// is a miss. When the user explicitly sets disableMapping: true, all recorded
+// mocks are placed in a shared exact pool visible across open test windows
+// (strict request/body/clock/variable matching, each data-plane mock consumed
+// at most once per staging).
 // One keploy test wrote from what a replay consumed rather than keploy record
 // (models.MappingSourceKeployTest), owns what its test windows held: each test
 // case the test mocks recorded inside its own window, derived as keploy record
@@ -49,6 +52,10 @@ type exactPlan struct {
 	learnEnded bool
 	owned      map[string][]string
 	pool       []string
+	// sharedPool is true when the user explicitly configured disableMapping:
+	// true: all recorded mocks are placed in pool and remain visible across
+	// open test windows with strict matching and one-shot consumption.
+	sharedPool bool
 	// worker is the set's worker scope (models.Mapping.Worker): the mocks of
 	// it the agent holds, in recorded order, each with its place. The
 	// staging call hands it to the agent, which serves each from its place
@@ -789,10 +796,16 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 		p.owned[test] = names
 	}
 	idle := map[string]bool{}
+	openAtStop := map[string]bool{}
 	for _, list := range stored {
 		for _, mk := range list {
-			if mk != nil && mk.Name != "" && models.IsIdleAnswer(mk) {
-				idle[mk.Name] = true
+			if mk != nil && mk.Name != "" {
+				if models.IsIdleAnswer(mk) {
+					idle[mk.Name] = true
+				}
+				if mk.Spec.Fault != nil && mk.Spec.Fault.OpenAtStop {
+					openAtStop[mk.Name] = true
+				}
 			}
 		}
 	}
@@ -823,7 +836,7 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			}
 			p.idle[e.Name] = true
 		}
-		if e.Optional {
+		if e.Optional || openAtStop[e.Name] {
 			if p.optional == nil {
 				p.optional = map[string]bool{}
 			}
@@ -1137,11 +1150,6 @@ func (r *Replayer) logNotBegun(testSetID string, err error) {
 		zap.String("test-set", testSetID),
 		zap.String("reason", err.Error()),
 		zap.String("next_step", "check the agent's log for why it did not answer and whether it is still running, then run the test-set again"))
-}
-
-// NoteMappingAlwaysUsed says once per run that disableMapping does not apply.
-func (r *Replayer) noteMappingAlwaysUsed() {
-	r.noteIgnored("disableMapping (--disable-mapping)", "each test case is served exactly the mocks its mapping lists")
 }
 
 // The settings exact serving deletes (design v14 §10, U18 rows):

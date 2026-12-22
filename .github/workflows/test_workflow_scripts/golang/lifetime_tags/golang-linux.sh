@@ -343,8 +343,7 @@ between_read() {
 # miss lines among them (expect_miss). RC is its exit code.
 replay() {
     local name="$1" mapping="$2" only="${3:-}" declare="${4:-}" before
-    local switch=() debug=()
-    [ -n "${PROVEN_REPLAY:-}" ] && switch=(KEPLOY_PROVEN=1)
+    local debug=()
     [ -n "${DEBUG_REPLAY:-}" ] && debug=(--debug)
     [ "$mapping" = fresh ] && rm -f keploy/test-set-0/mappings.yaml
     rm -f keploy.yml
@@ -364,7 +363,7 @@ replay() {
     } >keploy.yml
     before="$(newest_run)"
     named_env
-    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${NAMED_ENV[@]}" "${switch[@]}" "$REPLAY_BIN" test -c "./shop" --delay 1 --health-path /healthz \
+    sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${NAMED_ENV[@]}" "$REPLAY_BIN" test -c "./shop" --delay 1 --health-path /healthz \
         --generateGithubActions=false --disable-tele "${debug[@]}" >"$name.log" 2>&1 </dev/null
     RC=$?
     own
@@ -544,50 +543,47 @@ replay all fresh && expect_pass "the whole set" all.log
 # 2. get-orders-count-1 alone: the connection's setup and the startup traffic
 #    are shared.
 replay only-count fresh get-orders-count-1 && expect_pass "get-orders-count-1 alone" only-count.log
-# 3. get-profile-1 alone: the token call only post-orders-1 recorded.
+# 3. get-profile-1 alone: the token call was recorded inside post-orders-1's
+#    window, never outside every test. Under exact serving, per-test isolation
+#    holds unconditionally regardless of whether the recorder stated lifetimes:
+#    get-profile-1 misses POST /oauth/token and FAILS.
 if DEBUG_REPLAY=1 replay only-profile fresh get-profile-1; then
     if [ "$judged" = false ]; then
         echo "get-profile-1 alone, replayed by a release: exit $RC, status $(set_status) (not judged)"
-    elif [ "$states" = true ]; then
-        expect_miss "get-profile-1 alone" get-profile-1 FAILED only-profile.log "${TOKEN_MISS[@]}" "$TOKEN_CALL" hint
     else
-        expect_pass "get-profile-1 alone, on a recording made before" only-profile.log
+        expect_miss "get-profile-1 alone" get-profile-1 FAILED only-profile.log "${TOKEN_MISS[@]}" "$TOKEN_CALL"
     fi
 fi
-# 4. get-quote-1 alone: the rate only post-orders-1 read.
+# 4. get-quote-1 alone: the tax rate read was recorded only inside
+#    post-orders-1's window, so exact serving refuses to steal it regardless of
+#    whether the recorder stated lifetimes: get-quote-1 misses and FAILS.
 if DEBUG_REPLAY=1 replay only-quote fresh get-quote-1; then
     if [ "$judged" = false ]; then
         echo "get-quote-1 alone, replayed by a release: exit $RC, status $(set_status) (not judged)"
-    elif [ "$states" = true ]; then
+    else
         expect_miss "get-quote-1 alone" get-quote-1 FAILED only-quote.log "${RATE_MISS[@]}" "$RATE_CALL"
-    else
-        expect_pass "get-quote-1 alone, on a recording made before" only-quote.log
     fi
 fi
-# 5. get-profile-1 alone, the token call declared shared.
+# 5. get-profile-1 alone with sessionCalls declaring POST /oauth/token: under
+#    exact serving sessionCalls shares ONLY recordings made outside every test
+#    (startup/pool), never another test's own recording. post-orders-1's token
+#    call stays isolated to post-orders-1, so get-profile-1 still misses and
+#    FAILS rather than silently stealing another test's mock.
 if [ "$judged" = true ] && [ "$states" = true ]; then
-    replay only-profile-declared fresh get-profile-1 declare &&
-        expect_pass "get-profile-1 alone, with the token call declared in keploy.yaml" only-profile-declared.log
-fi
-# 6. With the mappings a replay of the whole set writes.
-replay all-mapping fresh && expect_pass "the whole set, writing its mappings" all-mapping.log
-[ -s keploy/test-set-0/mappings.yaml ] || fail "the replay of the whole set wrote no mappings.yaml"
-if DEBUG_REPLAY=1 replay mapped-profile mapped get-profile-1; then
-    if [ "$judged" = false ]; then
-        echo "get-profile-1 alone by its mapping, replayed by a release: exit $RC, status $(set_status) (not judged)"
-    elif [ "$states" = true ]; then
-        expect_miss "get-profile-1 alone by its mapping" get-profile-1 FAILED mapped-profile.log "${TOKEN_MISS[@]}" "$TOKEN_CALL" hint
-    else
-        expect_miss "get-profile-1 alone by its mapping, on a recording made before" get-profile-1 FAILED mapped-profile.log "${TOKEN_MISS[@]}" "$TOKEN_CALL"
+    if DEBUG_REPLAY=1 replay only-profile-declared fresh get-profile-1 declare; then
+        expect_miss "get-profile-1 alone, with sessionCalls not stealing another test's token call" get-profile-1 FAILED only-profile-declared.log "${TOKEN_MISS[@]}" "$TOKEN_CALL"
     fi
 fi
-# 7. By its mapping, the token call declared shared.
-if [ "$judged" = true ] && [ "$states" = true ]; then
-    replay mapped-profile-declared mapped get-profile-1 declare &&
-        expect_pass "get-profile-1 alone by its mapping, with the token call declared in keploy.yaml" mapped-profile-declared.log
+# 6. Under exact serving, keploy test is strictly read-only on mappings.yaml
+#    (only keploy record writes it). Replaying without mappings.yaml still
+#    passes the whole set via window ownership and never synthesizes
+#    mappings.yaml on disk.
+replay all-mapping fresh && expect_pass "the whole set, without synthesizing mappings.yaml" all-mapping.log
+if [ "$judged" = true ] && [ -e keploy/test-set-0/mappings.yaml ]; then
+    fail "exact-serving keploy test must not write mappings.yaml (only keploy record writes it)"
 fi
 
-# 9. Under the proven switch, a recording made with --sync: every test is
+# 9. Under exact serving, a recording made with --sync: every test is
 #    served exactly the mocks its mapping names, and passes. The connection's
 #    setup (SET) and post-orders-1's transaction (START TRANSACTION, COMMIT)
 #    are stated session, so they are protocol-phase, not calls a test must
@@ -602,7 +598,7 @@ if is_build "$RECORD_BIN" && [ "$judged" = true ]; then
         [ -n "$(lifetimes keploy/test-set-0/mocks.yaml | awk -F'\t' -v q="$q" '$1 == "MySQL" && $3 == q && $4 == "session"')" ] ||
             fail "the --sync recording holds no $q stated session"
     done
-    PROVEN_REPLAY=1 replay proven-all mapped && expect_pass "the whole set under the proven switch" proven-all.log
+    replay proven-all mapped && expect_pass "the whole set under exact serving" proven-all.log
     # The pool test, by name: keploy names the fifth request test-5.
     pool_url=$(yq -N '.spec.req.url' keploy/test-set-0/tests/test-5.yaml 2>/dev/null)
     case "$pool_url" in
@@ -610,13 +606,13 @@ if is_build "$RECORD_BIN" && [ "$judged" = true ]; then
         *) fail "the --sync recording's test-5 is '$pool_url', want GET /pool" ;;
     esac
     if [ "$(test_status test-5)" != PASSED ]; then
-        fail "under the proven switch GET /pool (test-5) must pass: each call of the pool its own recorded answer (status $(test_status test-5))"
+        fail "under exact serving GET /pool (test-5) must pass: each call of the pool its own recorded answer (status $(test_status test-5))"
         # What the app answered: the calls that read another id's row or failed.
         T=test-5 yq -N '.tests[] | select(.test_case_id == strenv(T)) | .result.body_result[].actual' "$(REPORT)" 2>/dev/null | head -c 4000
         echo
     fi
     refused=$(grep -ac 'failed to update matched mock' proven-all.log)
-    [ "$refused" -eq 0 ] || fail "under the proven switch the MySQL matcher failed $refused command(s) with a consume the store refused (failed to update matched mock)"
+    [ "$refused" -eq 0 ] || fail "under exact serving the MySQL matcher failed $refused command(s) with a consume the store refused (failed to update matched mock)"
 
     # 12. The pool's prepared read changed since it was recorded. Each replay
     #     starts from the mappings step 9 replayed with. changed_read NAME
@@ -630,22 +626,22 @@ if is_build "$RECORD_BIN" && [ "$judged" = true ]; then
         shift 3
         local failing=" $* "
         cp mappings.step9 keploy/test-set-0/mappings.yaml
-        PROVEN_REPLAY=1 replay "$name" mapped
-        [ "$RC" -ne 0 ] || fail "under the proven switch, $what: keploy test exited 0"
+        replay "$name" mapped
+        [ "$RC" -ne 0 ] || fail "under exact serving, $what: keploy test exited 0"
         for t in test-1 test-2 test-3 test-4 test-5; do
             case "$failing" in
                 *" $t "*)
                     [ "$(test_status "$t")" = FAILED ] ||
-                        fail "under the proven switch, $what: $t must be FAILED (exit $RC, status $(test_status "$t"))" ;;
+                        fail "under exact serving, $what: $t must be FAILED (exit $RC, status $(test_status "$t"))" ;;
                 *)
                     [ "$(test_status "$t")" = PASSED ] ||
-                        fail "under the proven switch, $what: $t must still pass (status $(test_status "$t"))" ;;
+                        fail "under exact serving, $what: $t must still pass (status $(test_status "$t"))" ;;
             esac
         done
-        # Under the proven switch a miss is logged at debug only: the report
+        # Under exact serving a miss is logged at debug only: the report
         # names it, as the test's unmatched call.
         T="$first" S="$call" yq -e '[.tests[] | select(.test_case_id == strenv(T)) | .failure_info.unmatched_calls[]?.actual_summary] | any_c(contains(strenv(S)))' "$(REPORT)" >/dev/null ||
-            fail "under the proven switch, $what: the report names no unmatched call of $first '$call' ($(T="$first" yq -N -o=json -I=0 '[.tests[] | select(.test_case_id == strenv(T)) | .failure_info.unmatched_calls[]?.actual_summary]' "$(REPORT)" 2>/dev/null))"
+            fail "under exact serving, $what: the report names no unmatched call of $first '$call' ($(T="$first" yq -N -o=json -I=0 '[.tests[] | select(.test_case_id == strenv(T)) | .failure_info.unmatched_calls[]?.actual_summary]' "$(REPORT)" 2>/dev/null))"
     }
     n=0
     for changed in 'SELECT id, name, price FROM items_v2 WHERE id = ?' \
@@ -666,11 +662,11 @@ if is_build "$RECORD_BIN" && [ "$judged" = true ]; then
     # passes.
     for key in body.query.literals.0 query.literals.0; do
         cp mappings.step9 keploy/test-set-0/mappings.yaml
-        PROVEN_REPLAY=1 NOISE_KEY="$key" replay "proven-changed-literal-noise-$key" mapped
-        [ "$RC" -eq 0 ] || fail "under the proven switch, the tax rate's read inlining another key, with '$key' configured as noise: keploy test exited $RC"
+        NOISE_KEY="$key" replay "proven-changed-literal-noise-$key" mapped
+        [ "$RC" -eq 0 ] || fail "under exact serving, the tax rate's read inlining another key, with '$key' configured as noise: keploy test exited $RC"
         for t in test-1 test-2 test-3 test-4 test-5; do
             [ "$(test_status "$t")" = PASSED ] ||
-                fail "under the proven switch, the tax rate's read inlining another key, with '$key' configured as noise: $t must pass (status $(test_status "$t"))"
+                fail "under exact serving, the tax rate's read inlining another key, with '$key' configured as noise: $t must pass (status $(test_status "$t"))"
         done
     done
     unset SHOP_RATE_KEY
@@ -678,39 +674,25 @@ if is_build "$RECORD_BIN" && [ "$judged" = true ]; then
 fi
 
 # 11. A prepared read before any test, the same statement read in a test with
-#     other parameters.
+#     other parameters, plus a between-tests read recorded outside every test:
+#     under exact serving, each startup read and each test's read gets its own
+#     row by parameter value, never another request's row.
 if [ "$judged" = true ]; then
-    mkdir -p "$WORK/by-key" && cd "$WORK/by-key" || exit 1
+    mkdir -p "$WORK/by-key-proven" && cd "$WORK/by-key-proven" || exit 1
     cp "$WORK/shop" "$WORK/upstream" .
-    export SHOP_SETTINGS_BY_KEY=1 SHOP_PIDFILE="$WORK/by-key/shop.pid"
+    export SHOP_SETTINGS_BY_KEY=1 SHOP_PIDFILE="$WORK/by-key-proven/shop.pid" SHOP_BETWEEN_ON_SIGNAL_ONLY=1
     rm -f "$SHOP_PIDFILE"
-    record
+    record proven
     grep -q 'between-tests setting boot_retries = 5' record.log ||
-        fail "while recording, the app's between-tests read did not read the boot retries"
-    # The recording holds each read once: the startup ones, and
-    # post-orders-1's.
+        fail "while recording with --sync, the app's between-tests read did not read the boot retries"
     for kn in boot_limit:1 boot_retries:2 tax_rate:1; do
         [ "$(K="${kn%%:*}" yq -N 'select(.kind == "MySQL" and .spec.requests[0].header.packet_type == "COM_STMT_EXECUTE" and
             .spec.requests[0].message.parameters[0].value == strenv(K)) | .name' keploy/test-set-0/mocks.yaml | grep -c .)" -eq "${kn##*:}" ] ||
             fail "the recording with settings read by key holds not ${kn##*:} prepared read(s) of ${kn%%:*}"
     done
-    replay by-key fresh && expect_pass "the whole set, its startup reads prepared" by-key.log
-    if grep -n 'got the row of' by-key.log; then
-        fail "a prepared read was answered with another request's row"
-    fi
-    grep -q 'between-tests setting boot_retries = 5' by-key.log || fail "by-key.log: the app's between-tests read did not read the boot retries"
-    # Under the proven switch, a recording made with --sync.
-    mkdir -p "$WORK/by-key-proven" && cd "$WORK/by-key-proven" || exit 1
-    cp "$WORK/shop" "$WORK/upstream" .
-    SHOP_PIDFILE="$WORK/by-key-proven/shop.pid"
-    export SHOP_BETWEEN_ON_SIGNAL_ONLY=1
-    rm -f "$SHOP_PIDFILE"
-    record proven
-    grep -q 'between-tests setting boot_retries = 5' record.log ||
-        fail "while recording with --sync, the app's between-tests read did not read the boot retries"
-    PROVEN_REPLAY=1 replay by-key-proven mapped && expect_pass "the whole set, its startup reads prepared and a between-tests read recorded, under the proven switch" by-key-proven.log
+    replay by-key-proven mapped && expect_pass "the whole set, its startup reads prepared and a between-tests read recorded, under exact serving" by-key-proven.log
     if grep -n 'got the row of' by-key-proven.log; then
-        fail "under the proven switch, a prepared read was answered with another request's row"
+        fail "under exact serving, a prepared read was answered with another request's row"
     fi
     for kv in 'boot_limit = 7' 'boot_retries = 5'; do
         grep -q "startup setting $kv" by-key-proven.log || fail "by-key-proven.log: the app's startup read did not log $kv"

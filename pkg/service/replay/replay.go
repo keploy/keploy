@@ -2678,15 +2678,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// mock names excluded from per-test unconsumed-mock assertions on both the
 	// expected and consumed sides.
 	var backgroundExcluded []string
-	var isMappingEnabled bool
-	isMappingEnabled = !r.config.DisableMapping
-	if r.exactServing() {
-		// a test case is served its mapping, always.
-		if !isMappingEnabled {
-			r.noteMappingAlwaysUsed()
-		}
-		isMappingEnabled = true
-	}
+	isMappingEnabled := !r.config.DisableMapping
 	r.exact = nil
 	selectedTests := matcherUtils.ArrayToMap(r.config.Test.SelectedTests[testSetID])
 	// Map mock name to Kind for DNS filtering (mappings may have empty Kind)
@@ -2784,32 +2776,40 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		var s12Background bool
 		var returnedMoves map[string]string
 		if r.exactServing() {
-			// the mapping decides what each test
-			// case owns, and a mapping that cannot be read refuses the set.
-			var recordedWith []string
-			if expectedTestMockMappings, workerScope, conc, recordedWith, windowsWhy, err = r.provenMappingsOf(ctx, testSetID); err != nil {
-				return nil, nil, err
-			}
-			s12Background = r.s12Serves(testSetID, recordedWith)
-			useMappingBased = true
-			fromWindows = len(expectedTestMockMappings) == 0
-			// A drift move whose owner this run runs goes back to the owner
-			// (the compatibility audit's B4), whatever serves the set. A set
-			// whose windows give what each test owns derives its worker
-			// scope from them too: no move of the file's is read.
-			if !fromWindows {
-				ignored := matcherUtils.ArrayToMap(r.config.Test.IgnoredTests[testSetID])
-				// What the loop opens: selected, neither ignored nor refused
-				// (a refused test fails unsent, and never opens).
-				runs := func(name string) bool {
-					if _, skip := ignored[name]; skip || len(refusedTests[name]) > 0 {
-						return false
-					}
-					_, chosen := selectedTests[name]
-					return chosen || len(selectedTests) == 0
+			if !isMappingEnabled {
+				// Explicit disableMapping: true — skip per-test mappings.yaml
+				// and serve all recorded data-plane mocks from a shared exact
+				// pool across open test windows (still strictly matched and
+				// consumed at most once per staging).
+				useMappingBased = false
+			} else {
+				// the mapping decides what each test
+				// case owns, and a mapping that cannot be read refuses the set.
+				var recordedWith []string
+				if expectedTestMockMappings, workerScope, conc, recordedWith, windowsWhy, err = r.provenMappingsOf(ctx, testSetID); err != nil {
+					return nil, nil, err
 				}
-				if expectedTestMockMappings, workerScope, returnedMoves = returnStaleMoves(expectedTestMockMappings, workerScope, testCases, runs); len(returnedMoves) > 0 {
-					r.logReturnedMoves(testSetID, returnedMoves)
+				s12Background = r.s12Serves(testSetID, recordedWith)
+				useMappingBased = true
+				fromWindows = len(expectedTestMockMappings) == 0
+				// A drift move whose owner this run runs goes back to the owner
+				// (the compatibility audit's B4), whatever serves the set. A set
+				// whose windows give what each test owns derives its worker
+				// scope from them too: no move of the file's is read.
+				if !fromWindows {
+					ignored := matcherUtils.ArrayToMap(r.config.Test.IgnoredTests[testSetID])
+					// What the loop opens: selected, neither ignored nor refused
+					// (a refused test fails unsent, and never opens).
+					runs := func(name string) bool {
+						if _, skip := ignored[name]; skip || len(refusedTests[name]) > 0 {
+							return false
+						}
+						_, chosen := selectedTests[name]
+						return chosen || len(selectedTests) == 0
+					}
+					if expectedTestMockMappings, workerScope, returnedMoves = returnStaleMoves(expectedTestMockMappings, workerScope, testCases, runs); len(returnedMoves) > 0 {
+						r.logReturnedMoves(testSetID, returnedMoves)
+					}
 				}
 			}
 		}
@@ -2905,28 +2905,35 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 		perTestRegion = pkg.PerTestRegion(filtered)
 		if r.exactServing() {
-			r.exact = newExactPlanWithExcluded(expectedTestMockMappings, workerScope, passThroughMockNames, filtered, unfiltered)
-			r.exact.noteAhead(expectedTestMockMappings, testCases)
-			r.exact.order, r.exact.mainPass = passOrder(testCases)
-			if r.exact.share, err = newSharePlan(ctx, conc, workerScope, filtered, unfiltered); err != nil {
-				return nil, nil, err
+			if !isMappingEnabled {
+				r.exact = newExactPlanWithExcluded(nil, nil, passThroughMockNames, filtered, unfiltered)
+				r.exact.sharedPool = true
+				r.exact.order, r.exact.mainPass = passOrder(testCases)
+				r.exact.bootSeen = r.instrument && !serveTest && (strings.TrimSpace(conf.AppCommand) != "" || strings.TrimSpace(r.config.Command) != "")
+			} else {
+				r.exact = newExactPlanWithExcluded(expectedTestMockMappings, workerScope, passThroughMockNames, filtered, unfiltered)
+				r.exact.noteAhead(expectedTestMockMappings, testCases)
+				r.exact.order, r.exact.mainPass = passOrder(testCases)
+				if r.exact.share, err = newSharePlan(ctx, conc, workerScope, filtered, unfiltered); err != nil {
+					return nil, nil, err
+				}
+				// keploy record's full round shares the recordings made while
+				// several tests' requests were open between those tests, when
+				// the agent serves them (models.ExactConcurrentHeader, read
+				// from the StoreMocks just above): each test is then required
+				// to make only its own (definite) recordings. Any other replay,
+				// or an agent that does not say it serves them, keeps the
+				// recorded ownership whole.
+				expectedTestMockMappings = r.planShares(testSetID, expectedTestMockMappings)
+				r.exact.background = s12Background
+				r.exact.returned = returnedMoves
+				r.exact.stopsDerived = fromWindows
+				// The set's start is reached only when keploy starts its
+				// application for it: an application kept alive from an earlier
+				// set, or one keploy does not start, booted before this set.
+				r.exact.bootSeen = r.instrument && !serveTest && (strings.TrimSpace(conf.AppCommand) != "" || strings.TrimSpace(r.config.Command) != "")
+				r.noteOwnsNothing(testSetID)
 			}
-			// keploy record's full round shares the recordings made while
-			// several tests' requests were open between those tests, when
-			// the agent serves them (models.ExactConcurrentHeader, read
-			// from the StoreMocks just above): each test is then required
-			// to make only its own (definite) recordings. Any other replay,
-			// or an agent that does not say it serves them, keeps the
-			// recorded ownership whole.
-			expectedTestMockMappings = r.planShares(testSetID, expectedTestMockMappings)
-			r.exact.background = s12Background
-			r.exact.returned = returnedMoves
-			r.exact.stopsDerived = fromWindows
-			// The set's start is reached only when keploy starts its
-			// application for it: an application kept alive from an earlier
-			// set, or one keploy does not start, booted before this set.
-			r.exact.bootSeen = r.instrument && !serveTest && (strings.TrimSpace(conf.AppCommand) != "" || strings.TrimSpace(r.config.Command) != "")
-			r.noteOwnsNothing(testSetID)
 		}
 		// Exclude the set's startup, background, and worker-scoped mocks from
 		// per-test unconsumed-mock assertions (eligibleExpectedEntries,
@@ -8016,7 +8023,7 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 	// BaseTime) stages the set once, and the agent then serves its pool
 	// (exact.go).
 	if r.exact != nil && afterTime.Equal(models.BaseTime) && len(expectedMockMapping) == 0 {
-		params.Exact = &models.ExactServing{Stage: true, Pool: append([]string(nil), r.exact.pool...), Worker: r.exact.staged(), Order: r.exact.stagedOrder()}
+		params.Exact = &models.ExactServing{Stage: true, Pool: append([]string(nil), r.exact.pool...), SharedPool: r.exact.sharedPool, Worker: r.exact.staged(), Order: r.exact.stagedOrder()}
 		if r.exact.background {
 			params.Exact.Background = models.RecordedWithS12Routing
 		}

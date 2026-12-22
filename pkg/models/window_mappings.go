@@ -210,12 +210,16 @@ func (m WindowedMock) entryIn(group string) MockEntry {
 }
 
 // placedAfter is the mock as the worker scope lists it: placed after the
-// window that began last before it, ws[began-1] (began is how many of ws, in
-// start order, had begun), or at the set's start when none had.
-func (m WindowedMock) placedAfter(ws []TestWindow, began int) MockEntry {
+// last non-self-call-mirror window that began before it, or at the set's
+// start when none had.
+func (m WindowedMock) placedAfter(ws []TestWindow, began int, selfCallWindows []bool) MockEntry {
 	e := m.entry()
-	if began > 0 {
-		e.Place = ws[began-1].TestCase
+	for i := began - 1; i >= 0; i-- {
+		if i < len(selfCallWindows) && selfCallWindows[i] {
+			continue
+		}
+		e.Place = ws[i].TestCase
+		break
 	}
 	return e
 }
@@ -446,6 +450,7 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 	// it. A window that ended before a mock ended before every later one.
 	var open []int
 	ending := &windowEnds{ws: ws}
+	selfCallWindows := make([]bool, len(ws))
 	next := 0
 	for _, m := range ms {
 		at := m.placed()
@@ -462,7 +467,7 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 		}
 		if m.Idle {
 			// An idle answer: the worker scope's, inside a window or not.
-			out.Worker = append(out.Worker, m.placedAfter(ws, next))
+			out.Worker = append(out.Worker, m.placedAfter(ws, next, selfCallWindows))
 			continue
 		}
 		if bgConsumers[consumerKey{m.Kind, m.ConsumerClient}] && m.ConsumerLoop == ConsumerLoopBookkeeping {
@@ -473,18 +478,28 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 			// stalls set end. Data polls stay placed at their answer and
 			// required there (in-window owned by that test, outside-window
 			// required in Worker).
-			e := m.placedAfter(ws, next)
+			e := m.placedAfter(ws, next, selfCallWindows)
 			e.Optional = true
 			out.Worker = append(out.Worker, e)
 			continue
 		}
 		if len(open) == 0 {
+			// A startup self-check to the app's own port starts just before
+			// its incoming mirror window ws[next] and finishes after ws[next]
+			// ends. Mark ws[next] as a self-call mirror so subsequent boot
+			// self-checks are not place-gated behind an incoming mirror test
+			// that cannot run until boot finishes.
+			if next < len(ws) && m.isSelfCallMirror(ws[next]) {
+				selfCallWindows[next] = true
+				out.Worker = append(out.Worker, m.placedAfter(ws, next, selfCallWindows))
+				continue
+			}
 			// The gap between two tests. A call sent here and answered at or
 			// after the next test's start was in flight when that test began
 			// (a consumer's long poll): that test's, as
 			// WindowSchedule.InFlightInto has it. Any other is the worker
 			// scope's, the app's start included.
-			if m.InFlight && next < len(ws) && sched.InFlightInto(m.At, m.Res, ws[next].Start) && !m.isSelfCallMirror(ws[next]) {
+			if m.InFlight && next < len(ws) && sched.InFlightInto(m.At, m.Res, ws[next].Start) {
 				if opts.routes(m, ws[next]) {
 					// Sent before the test began, on its window's clock:
 					// not the test's.
@@ -497,11 +512,12 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 			}
 			// No test's: the worker scope's, from the place it was recorded
 			// at.
-			out.Worker = append(out.Worker, m.placedAfter(ws, next))
+			out.Worker = append(out.Worker, m.placedAfter(ws, next, selfCallWindows))
 			continue
 		}
 		if ending.Len() == 1 && m.isSelfCallMirror(ws[open[0]]) {
-			out.Worker = append(out.Worker, m.placedAfter(ws, open[0]))
+			selfCallWindows[open[0]] = true
+			out.Worker = append(out.Worker, m.placedAfter(ws, open[0], selfCallWindows))
 			continue
 		}
 		owner := open[0]

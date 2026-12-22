@@ -1133,6 +1133,12 @@ type ExactServing struct {
 	// case's mapping lists. It answers between test cases, beside the
 	// protocol-phase mocks.
 	Pool []string `json:"pool,omitempty"`
+	// SharedPool is, on the staging call, true when the user explicitly
+	// configured disableMapping: true. Every recorded data-plane mock is
+	// placed in Pool and remains visible across open test windows (still
+	// matched strictly by request/body/clock/variable rules and consumed at
+	// most once per staging) without per-test mapping ownership.
+	SharedPool bool `json:"sharedPool,omitempty"`
 	// Test opens this test case, which owns the data-plane mocks of Owned
 	// (its mapping). Without Stage, an empty Test serves the pool again.
 	Test  string   `json:"test,omitempty"`
