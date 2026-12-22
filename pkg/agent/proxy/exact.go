@@ -3680,7 +3680,19 @@ func (v *exactView) inSharedPool(mk *models.Mock) bool {
 // entry names served to every test (models.Mock.DeclaredSessionCall): spent
 // once, it would answer one test.
 func (v *exactView) spendsAsPool(mk *models.Mock) bool {
-	return (v.bg.inPool(mk.Name) || v.inSharedPool(mk)) && !mk.IsProtocolPhase() && !mk.IsAsync() && !mk.DeclaredSessionCall()
+	if mk == nil || mk.IsProtocolPhase() || mk.IsAsync() || mk.DeclaredSessionCall() {
+		return false
+	}
+	// Between tests / at startup (v.test == ""), a background pool recording
+	// tagged ConsumeCursorSaturate (stateful poller such as GET /status)
+	// advances on its background cursor and saturates on the last recorded
+	// answer; spending it on non-evicting MarkMockAsUsed would evict the last
+	// answer before saturation. Inside an open test (v.test != ""), undeclared
+	// pool recordings stay single-use as before.
+	if v.test == "" && v.bg.inPool(mk.Name) && mk.TestModeInfo.Consume == models.ConsumeCursorSaturate && mk.StatesLifetime() && !models.IsMessageDelivery(mk) {
+		return false
+	}
+	return v.bg.inPool(mk.Name) || v.inSharedPool(mk)
 }
 
 // isWorker reports whether name is one of the set's worker-scope mocks the

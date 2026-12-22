@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/utils"
@@ -958,9 +959,12 @@ func answers(ctx context.Context, target string, anyAnswer bool) (bool, string) 
 	return false, fmt.Sprintf("last answer: %d", resp.StatusCode)
 }
 
-// firstDialTarget is where the set's first test that says dials: an HTTP
-// test's resolved URL (with its scheme), a gRPC test's host and port.
-func firstDialTarget(ctx context.Context, testCfg config.Test, testCases []*models.TestCase, testSetID string, logger *zap.Logger, published func(context.Context, string, uint16) uint16) (scheme, host, port string, ok bool) {
+// firstDialTarget is where the set's first reachable test dials: an HTTP
+// test's resolved URL (with its scheme), a gRPC test's host and port. Tests
+// whose resolved target is unreachable from the host (e.g. an unpublished
+// container port) are skipped just as probeTargetForSet skips them so the
+// readiness gate waits for the reachable port where tests actually go.
+func firstDialTarget(ctx context.Context, testCfg config.Test, testCases []*models.TestCase, testSetID string, logger *zap.Logger, reach pkg.AppPortReachability, published func(context.Context, string, uint16) uint16) (scheme, host, port string, ok bool) {
 	for _, tc := range testCases {
 		if tc == nil {
 			continue
@@ -968,10 +972,16 @@ func firstDialTarget(ctx context.Context, testCfg config.Test, testCases []*mode
 		switch tc.Kind {
 		case models.HTTP:
 			if sc, h, p, ok := resolveProbeTarget(ctx, testCfg, tc, testSetID, logger, published); ok {
+				if reach != nil && probeTargetUnreachable(ctx, reach, h, p, tc.AppPort) {
+					continue
+				}
 				return sc, h, p, true
 			}
 		case models.GRPC_EXPORT:
 			if h, p, ok := resolveGRPCProbeTarget(ctx, testCfg, tc, testSetID, logger, published); ok {
+				if reach != nil && probeTargetUnreachable(ctx, reach, h, p, tc.AppPort) {
+					continue
+				}
 				return "", h, p, true
 			}
 		}
@@ -1250,7 +1260,7 @@ func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, t
 		return ready, why
 	}
 	p := provenReadiness{logger: r.logger, cfg: r.config, docker: utils.IsDockerCmd(utils.CmdType(r.config.CommandType)), keys: models.LogKeys(ctx)}
-	scheme, host, port, ok := firstDialTarget(ctx, r.config.Test, testCases, testSetID, r.logger, publishedPortsOf(r.logger, r.instrumentation).of(testSetID))
+	scheme, host, port, ok := firstDialTarget(ctx, r.config.Test, testCases, testSetID, r.logger, appPortReachabilityOf(r.instrumentation), publishedPortsOf(r.logger, r.instrumentation).of(testSetID))
 	if ok {
 		p.scheme, p.host, p.port = scheme, host, port
 	}

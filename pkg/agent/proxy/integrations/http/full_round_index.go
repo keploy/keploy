@@ -427,6 +427,7 @@ func (h *HTTP) tryExactLearnMatch(
 	if e, ok := n.servedExchange(tracker.Drifts(), picked, nil, rec, rp, liveShape, input, live, out, firstOwn, answerView{}); ok {
 		tracker.Served(meta.Learn.Number, learn.Named(e, nil, nil))
 	}
+	n.recordExcusedAbsentHeaders(ctx, out, input)
 	fullRoundFastHits.Add(1)
 	return fullRoundOutcome{step: fullRoundServed, out: out, callRound: cr, setCall: setCall}, nil
 }

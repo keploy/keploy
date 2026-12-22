@@ -7171,6 +7171,17 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			testSetStatus = models.TestSetStatusInternalErr
 		} else {
 			r.setLearnPersisted = true
+			// For a disableMapping set (no mappings.yaml by design), record the
+			// one-time migration marker after a clean post-record learn pass so
+			// subsequent `keploy test --disable-mapping` runs do not redundantly
+			// re-run the automatic legacy migration learn pass.
+			if r.config != nil && r.config.DisableMapping && !r.legacyMigrating {
+				if err := writeLegacyMigrationMarker(r.config.Path, testSetID); err != nil {
+					r.logger.Debug("failed to write migration marker after disableMapping learn pass",
+						zap.String("testSetID", testSetID),
+						zap.Error(err))
+				}
+			}
 		}
 	}
 

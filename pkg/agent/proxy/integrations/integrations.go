@@ -2175,6 +2175,16 @@ type PerTestRanger interface {
 	RangePerTestMocksInWindow(fn func(*models.Mock) bool) error
 }
 
+// SharedPoolChecker is an optional MockMemDb extension reporting whether the
+// active exact view serves a shared per-test pool across open test windows
+// (explicit disableMapping: true). Parsers with keyed indexes (e.g. MySQL)
+// use PerTestKeyRanger in that mode to avoid scanning tens of thousands of
+// shared-pool mocks linearly per command, while normal owned exact serving
+// keeps PerTestRanger so zero per-test keys are computed for owned mocks.
+type SharedPoolChecker interface {
+	SharedPoolActive() bool
+}
+
 // MockReader is the read-only facet of MockMemDb. Parsers that need
 // to enumerate mocks from the in-memory pool but never mutate or
 // consume on match should take this interface directly. Includes both

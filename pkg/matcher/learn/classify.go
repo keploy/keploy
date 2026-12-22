@@ -1879,7 +1879,9 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 			fol = &follows{dc: dc, rec: r.Value, live: l.Value, at: at, served: rdServed, raw: raw, places: places}
 		}
 		if r.Value != "" {
-			if from, ok := appearedIn(dc, dc.ofIn(r.Value, l.Value, w, at), at, rdPlaced, raw, fol, eh); ok && skip&skipSource == 0 {
+			echo := Echoes(dc, r, resp)
+			hasEcho := len(echo) > 0
+			if from, ok := appearedInWith(dc, dc.ofIn(r.Value, l.Value, w, at), at, rdPlaced, raw, fol, eh, fol != nil && !hasEcho); ok && skip&skipSource == 0 {
 				ln.Kind, ln.From = KindVariable, from
 				if from.Side == "" || from.Echo {
 					ln.Why = evidence(dc.ofIn(r.Value, l.Value, w, at), from)
@@ -1904,7 +1906,7 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 						ln.From.SetAside, ln.Why = true, why
 					}
 				}
-			} else if echo := Echoes(dc, r, resp); len(echo) > 0 {
+			} else if hasEcho {
 				ln.Kind, ln.Echo = KindEcho, echo
 			}
 		}
@@ -1936,7 +1938,7 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 				// any lead or window excuses its words (offset.go).
 				why = offsetWhy(m)
 				offWhy = why
-			} else if why = unaccounted(dc, v, at, rdServed, raw, fol, eh); why != "" {
+			} else if why = unaccountedWith(dc, v, at, rdServed, raw, fol, eh, fol != nil && ln.Kind != KindEcho); why != "" {
 				sourced = true
 				if fol != nil && fol.refused != "" {
 					why += "; " + fol.refused
@@ -1947,7 +1949,7 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 				// an instant of it copied from there, or picked from it,
 				// which the word rule leaves to the clock (the echo of
 				// those places).
-				if why = givenWhy(dc, v, at, rdServed, raw, places, fol); why == "" {
+				if why = givenWhyWith(dc, v, at, rdServed, raw, places, fol, fol != nil && ln.Kind != KindEcho); why == "" {
 					why = dc.echoedElsewhere(v.instants, at, inst, raw, places)
 				} else if fol != nil && fol.refused != "" {
 					why += "; " + fol.refused
@@ -4219,6 +4221,10 @@ func appeared(dc *DriftCache, recorded, now string, at time.Time, served []Earli
 // given whole when recorded and another value in the full round stays the
 // given's, refused naming it, never learned as noise.
 func appearedIn(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, raw []Raw, fol *follows, eh *earlierHeld) (Place, bool) {
+	return appearedInWith(dc, v, at, served, raw, fol, eh, fol != nil)
+}
+
+func appearedInWith(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, raw []Raw, fol *follows, eh *earlierHeld, skipShort bool) (Place, bool) {
 	recorded := v.rec
 	// The place is where the value was sent whole, not where it was answered or
 	// sent inside a longer value (a variable is bound where the application sent
@@ -4503,6 +4509,9 @@ func appearedIn(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, r
 				}
 				if w == recorded {
 					return p, true
+				}
+				if skipShort && v.chanceShortSubPart(w, recorded) && !rawHoldsLiveGain(x, v) {
+					continue
 				}
 				if !parted {
 					part, parted = p, true
@@ -6055,6 +6064,69 @@ func (d *valueDrift) readIDParts(forms [][2]string) {
 			}
 		}
 	}
+}
+
+// minSubPartLen is the minimum rune length for a sub-word or sub-piece sliced
+// out of a longer multi-part value that changed in multiple non-clock words
+// (e.g. a random decimal "123.45" -> "789.12", numeric "12.34" -> "56.78", IP,
+// JSONB with multiple random fields, or composite random token) to be treated
+// as provenance against earlier places or payloads. Whole-value matches
+// (part == whole), single-word counter/prefix drifts ("k-1" -> "k-3",
+// "batch-00" -> "batch-07", "q-1" -> "q-2"), timestamps/instants, and decoded
+// runs are never suppressed.
+const minSubPartLen = 3
+
+func (v *valueDrift) hasMultipleChangedWords() bool {
+	if v.decoded || len(v.instants) > 0 || len(v.lost) == 0 || len(v.gained) == 0 {
+		return false
+	}
+	recChanged := 0
+	for t := range v.lost[0] {
+		if !clockWord(t, true, v, v.clock) {
+			recChanged++
+			if recChanged >= 2 {
+				break
+			}
+		}
+	}
+	if recChanged < 2 {
+		return false
+	}
+	liveChanged := 0
+	for t := range v.gained[0] {
+		if !clockWord(t, false, v, v.clock) {
+			liveChanged++
+			if liveChanged >= 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (v *valueDrift) chanceShortSubPart(part, whole string) bool {
+	return part != whole && utf8.RuneCountInString(part) < minSubPartLen && v.hasMultipleChangedWords()
+}
+
+// rawHoldsLiveGain reports whether x was served with a stated live view that
+// holds a word v gained, showing x co-drifted with v rather than colliding by
+// chance on a 1-2 character sub-part.
+func rawHoldsLiveGain(x Raw, v *valueDrift) bool {
+	if !x.served || !x.Live() {
+		return false
+	}
+	liveText := x.live.payload().text
+	if liveText == "" {
+		return false
+	}
+	for i := range readings {
+		for g := range v.gained[i] {
+			if ContainsToken(liveText, g) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // randomTokenChanceMaxLen is the maximum length of a delimiter-split sub-word

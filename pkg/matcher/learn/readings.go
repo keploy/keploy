@@ -2100,6 +2100,10 @@ func nonASCIIRuns(s string) []string {
 // place, appearedIn), is refused before any lead or window excuses its words:
 // what F saw came from what F served, whatever moved it.
 func unaccounted(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, raw []Raw, fol *follows, eh *earlierHeld) string {
+	return unaccountedWith(dc, v, at, served, raw, fol, eh, fol != nil)
+}
+
+func unaccountedWith(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, raw []Raw, fol *follows, eh *earlierHeld, skipShort bool) string {
 	if v.unparsed != "" {
 		return v.unparsed
 	}
@@ -2114,6 +2118,14 @@ func unaccounted(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, 
 	word := v.wordOf
 	held := dc.wordsHeld(v, keep, raw)
 	return v.eachChanged(func(i int, t string, recorded bool) string {
+		if skipShort && (recorded && v.chanceShortSubPart(t, v.rec) || !recorded && v.chanceShortSubPart(t, v.live)) {
+			for j, x := range raw {
+				if x.earlierThan(at) {
+					_ = held.of(j)
+				}
+			}
+			return ""
+		}
 		for _, e := range served {
 			// The run's exchange (Earlier.Run) is an earlier place of every
 			// test of the set: the set's start-up's, or an earlier test's
@@ -2269,12 +2281,15 @@ func unseenWhy(dc *DriftCache, x Raw, held, keep bool, named, t string, at time.
 // at such a place before the call, which one of the two values lacks, is no
 // word the value copied there and is let go (follows.excusedGiven): a group
 // of a random id that another test's random id holds by chance.
-func givenWhy(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, raw []Raw, places func() *offsetPlaces, fol *follows) string {
+func givenWhyWith(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, raw []Raw, places func() *offsetPlaces, fol *follows, skipShort bool) string {
 	keep, kept := false, false
 	return v.eachChanged(func(i int, t string, recorded bool) string {
 		op := places()
 		if op.unread != "" {
 			return op.unread
+		}
+		if skipShort && (recorded && v.chanceShortSubPart(t, v.rec) || !recorded && v.chanceShortSubPart(t, v.live)) {
+			return ""
 		}
 		for _, g := range op.words {
 			// A word the value was recorded with, in a recording made

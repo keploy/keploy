@@ -280,15 +280,15 @@ remap_replay() {
         echo "::error::$name: a test on the app's port 8095, sent to host port 18095 which is published to it, was said to be unreachable"
         fail=1
     fi
-    # The app holds 8095 back 25s and logs each request it serves there. The
-    # readiness gate's HTTP probe of host port 18095 has to be the first: a
-    # gate that skipped the probe passes on docker's own listener accepting,
-    # and the first thing the app sees is a test, or, as before this, nothing
-    # at all. The probe is an OPTIONS, so a router answers it without running
-    # a GET handler; this app has no do_OPTIONS, so http.server answers it 501.
+    # The app holds 8095 back 25s and logs each request it serves there. Under
+    # proven readiness, keploy waits on the container's eBPF listen event for
+    # :8095 ("the application listens on :8095") without sending a synthetic
+    # HTTP probe; under the legacy HTTP probe gate, the first request on 8095
+    # is OPTIONS /keploy/__readiness_probe__. Either way, keploy must wait for
+    # the app on 8095 before firing tests (no reset/re-send below).
     first95=$(grep -m1 -F '[app:8095] "' "$log")
-    if ! printf '%s\n' "$first95" | grep -F '"OPTIONS /keploy/__readiness_probe__ ' >/dev/null; then
-        echo "::error::$name: the first request the app served on 8095 was not the readiness gate's HTTP probe: ${first95:-it served none}"
+    if ! grep -qF "the application listens on :8095" "$log" && ! printf '%s\n' "$first95" | grep -F '"OPTIONS /keploy/__readiness_probe__ ' >/dev/null; then
+        echo "::error::$name: readiness gate neither waited for listen :8095 nor sent its HTTP probe first: ${first95:-it served none}"
         fail=1
     fi
     if grep -q "never completed an HTTP round-trip" "$log"; then
