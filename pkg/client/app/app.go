@@ -19,10 +19,12 @@ import (
 	"syscall"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/errdefs"
 	"github.com/docker/docker/pkg/stdcopy"
 	"go.keploy.io/server/v3/pkg/agent/token"
@@ -1140,6 +1142,18 @@ func (a *App) ComposeDown() {
 
 	a.waitContainersRemoved(append([]string{a.keployContainer, a.container}, stragglers...), reapBarrierBudget)
 
+	// Reap Keploy's own ephemeral project volumes (labeled io.keploy.ephemeral=true,
+	// e.g. generated compose keploy-sockets-vol and keploy-tls-certs) once containers
+	// are gone. On Linux with composelib, composelib.Down already handles this on a
+	// clean down; on macOS (darwin), Windows, and non-composelib Linux builds (or
+	// after a cut-short down where a straggler held a volume), `docker compose
+	// down --timeout 1` leaves named volumes behind unless we sweep them here.
+	// User-declared named volumes never carry io.keploy.ephemeral=true and are
+	// untouched.
+	if !a.useComposeLibrary() || !downSucceeded {
+		a.sweepProjectEphemeralVolumes(project)
+	}
+
 	// A down cut short leaves the project's networks too: compose removes
 	// them last, once the containers on them are gone. The sweep above
 	// removed those containers; their networks go now.
@@ -1458,6 +1472,46 @@ func (a *App) sweepProjectNetworks(project string) {
 	}
 }
 
+const (
+	ephemeralVolumeLabel      = "io.keploy.ephemeral"
+	ephemeralVolumeLabelValue = "true"
+)
+
+// sweepProjectEphemeralVolumes removes Docker volumes belonging strictly to
+// project that carry io.keploy.ephemeral=true (such as generated compose
+// keploy-sockets-vol and keploy-tls-certs), leaving every user-declared named
+// volume and every other project's volumes untouched.
+func (a *App) sweepProjectEphemeralVolumes(project string) {
+	if project == "" || a.docker == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), projectSweepBudget)
+	defer cancel()
+	list, err := a.docker.VolumeList(ctx, volume.ListOptions{
+		Filters: filters.NewArgs(
+			filters.Arg("label", composeProjectLabelKey+"="+project),
+			filters.Arg("label", ephemeralVolumeLabel+"="+ephemeralVolumeLabelValue),
+		),
+	})
+	if err != nil {
+		a.logger.Warn("could not list the compose project's ephemeral volumes after down",
+			zap.String("project", project), zap.Error(err))
+		return
+	}
+	for _, v := range list.Volumes {
+		if v == nil || v.Name == "" {
+			continue
+		}
+		if v.Labels[composeProjectLabelKey] != project || v.Labels[ephemeralVolumeLabel] != ephemeralVolumeLabelValue {
+			continue
+		}
+		if err := a.docker.VolumeRemove(ctx, v.Name, false); err != nil && !cerrdefs.IsNotFound(err) {
+			a.logger.Warn("could not remove an ephemeral compose volume after down",
+				zap.String("project", project), zap.String("volume", v.Name), zap.Error(err))
+		}
+	}
+}
+
 // setComposeSource records the compose source this run will drive, and the
 // service list that goes with it, in ONE place.
 //
@@ -1685,7 +1739,8 @@ func (a *App) forceRemoveContainers(ids []string) {
 // 30s even when the daemon is saturated: the app's stop (StopComposeApp,
 // given up once it has had no news of the app for utils.StopStallBudget),
 // and, once the down ends, 2×forceRemoveBudget + 2×projectSweepBudget + reapBarrierBudget +
-// projectSweepBudget (the network sweep) ≈ 5 + 2×2 + 2×2 + 3 + 2 ≈ 18s with
+// projectSweepBudget (ephemeral volume sweep) + projectSweepBudget (network sweep) ≈
+// 5 + 2×2 + 2×2 + 3 + 2 + 2 ≈ 20s with
 // every single call timed out, the drain's bound starting again at the down's
 // end. The margin
 // matters more than it looks: reaching the SIGKILL is not the end of the
