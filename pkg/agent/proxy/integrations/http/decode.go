@@ -1355,8 +1355,13 @@ func (h *HTTP) tryServeExpectContinueRefused(
 		}
 	}
 
-	wireTee, writeConn := beginStartupWireTee(mockDb, clientConn, stub)
-	_, werr := h.writeMockResponse(ctx, writeConn, stub)
+	hydratedStub, herr := withResponse(stub)
+	if herr != nil {
+		utils.LogError(h.Logger, herr, "failed to hydrate spilled 100-continue refusal mock response", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+		return "", call, false, false, herr
+	}
+	wireTee, writeConn := beginStartupWireTee(mockDb, clientConn, hydratedStub)
+	_, werr := h.writeMockResponse(ctx, writeConn, hydratedStub)
 	wireTee.finish(werr == nil)
 	if werr != nil {
 		if ctx.Err() != nil {
@@ -1365,7 +1370,7 @@ func (h *HTTP) tryServeExpectContinueRefused(
 		utils.LogError(h.Logger, werr, "failed to write the refused 100-continue mock output to the user application", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 		return stub.Name, call, false, false, werr
 	}
-	return stub.Name, call, true, request.Close || mockResponseClosesConn(stub), nil
+	return stub.Name, call, true, request.Close || mockResponseClosesConn(hydratedStub), nil
 }
 
 // nextRequest returns the start of the client's next request: rest, what it

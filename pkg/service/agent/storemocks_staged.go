@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,6 +40,30 @@ const (
 	batchSpillThresholdBytes int64 = 8 << 20
 	batchSpillMinRespBytes   int   = 8 * 1024
 )
+
+// hardResidentBudgetBytes returns the enforced HTTP 507 resident-mock ceiling
+// derived from real limits:
+//   - returns 0 (unbounded) on unlimited hosts where ResolveMockMemoryBudget
+//     fell back to its synthetic default-1GiB cache sizing;
+//   - honors BudgetBytes verbatim when the operator explicitly configured
+//     KEPLOY_MOCK_RESIDENT_BUDGET (env-bytes / env-percent);
+//   - otherwise derives an OOM-imminent ceiling (85% of effective GOMEMLIMIT),
+//     decoupled from the 30% cache-sizing budget used to trigger lazy spilling,
+//     so workloads that fit inside GOMEMLIMIT on main (non-spillable protocols
+//     or unavailable /tmp fallback) continue to pass while OOM-imminent corpora
+//     still fail fast with HTTP 507.
+func hardResidentBudgetBytes(resBudget proxyPkg.MockMemoryBudget) int64 {
+	if !resBudget.Bounded {
+		return 0
+	}
+	if strings.HasPrefix(resBudget.Source, "env-bytes") || strings.HasPrefix(resBudget.Source, "env-percent") {
+		return resBudget.BudgetBytes
+	}
+	if resBudget.LimitBytes > 0 {
+		return (resBudget.LimitBytes * 85) / 100
+	}
+	return resBudget.BudgetBytes
+}
 
 func diskStoreMemBudgetBytes(resBudget proxyPkg.MockMemoryBudget) int64 {
 	capBytes := defaultDiskStoreMemCapBytes
@@ -154,9 +179,7 @@ func spillableResponseSize(m *models.Mock) int {
 	}
 	switch m.Kind {
 	case models.HTTP:
-		if m.Spec.HTTPResp != nil {
-			return len(m.Spec.HTTPResp.Body)
-		}
+		return models.HTTPResponsePayloadBytes(m.Spec.HTTPResp)
 	case models.Mongo:
 		n := 0
 		for i := range m.Spec.MongoResponses {
@@ -167,16 +190,32 @@ func spillableResponseSize(m *models.Mock) int {
 						n += len(sec)
 					}
 				}
+			case models.MongoOpMessage:
+				for _, sec := range v.Sections {
+					n += len(sec)
+				}
 			case *models.MongoOpReply:
 				if v != nil {
 					for _, doc := range v.Documents {
 						n += len(doc)
 					}
 				}
+			case models.MongoOpReply:
+				for _, doc := range v.Documents {
+					n += len(doc)
+				}
 			case *models.MongoOpCompressed:
 				if v != nil {
 					n += len(v.CompressedData)
 				}
+			case models.MongoOpCompressed:
+				n += len(v.CompressedData)
+			case *models.MongoOpUnknown:
+				if v != nil {
+					n += len(v.Data)
+				}
+			case models.MongoOpUnknown:
+				n += len(v.Data)
 			}
 		}
 		return n
@@ -197,6 +236,12 @@ var (
 	// ErrStoreMocksIncomplete reports a commit before all declared mocks have
 	// been ingested.
 	ErrStoreMocksIncomplete = errors.New("storemocks: staging upload incomplete")
+
+	// ErrStoreMocksSpillBudgetExceeded reports that resident mocks (including
+	// non-spillable protocol kinds, large resident request payloads, or
+	// unspilled fallback mocks when on-disk spilling fails) exceed the agent's
+	// mock memory budget.
+	ErrStoreMocksSpillBudgetExceeded = errors.New("storemocks: resident mocks exceed memory budget")
 )
 
 // StoreMocksSeqConflictError reports an out-of-order batch sequence number
@@ -210,17 +255,29 @@ func (e *StoreMocksSeqConflictError) Error() string {
 	return fmt.Sprintf("storemocks: out-of-order batch seq %d (expected %d)", e.GotSeq, e.ExpectedSeq)
 }
 
+type mockIngestState struct {
+	storage               *ClientMockStorage
+	disk                  *proxyPkg.DiskMocks
+	unfilteredDisk        *proxyPkg.DiskMocks
+	strictDisk            bool
+	diskInitAttempted     bool
+	diskInitErr           error
+	unfilteredDiskInitErr error
+	resBudget             proxyPkg.MockMemoryBudget
+	resBudgetBytes        int64
+	residentBytes         int64
+	laxResidentRespBytes  int64
+}
+
 type storeMocksStage struct {
-	id             string
-	header         models.MockStreamHeader
-	total          int
-	storage        *ClientMockStorage
-	disk           *proxyPkg.DiskMocks
-	unfilteredDisk *proxyPkg.DiskMocks
-	asyncMocks     []*models.Mock
-	wantAsync      bool
-	proven         bool
-	tally          containerkey.RecordedTally
+	mockIngestState
+	id         string
+	header     models.MockStreamHeader
+	total      int
+	asyncMocks []*models.Mock
+	wantAsync  bool
+	proven     bool
+	tally      containerkey.RecordedTally
 
 	mu         sync.Mutex
 	nextSeq    int
@@ -277,10 +334,15 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 	}
 
 	resBudget := proxyPkg.ResolveMockMemoryBudget(a.logger)
+	strictDisk := pkg.IsStrictMockWindow(a.config != nil && a.config.Test.StrictMockWindow) || a.stagesMockReplay()
 	var disk *proxyPkg.DiskMocks
-	if pkg.IsStrictMockWindow(a.config != nil && a.config.Test.StrictMockWindow) || a.stagesMockReplay() {
+	var diskInitErr error
+	diskInitAttempted := false
+	if strictDisk {
+		diskInitAttempted = true
 		d, diskErr := proxyPkg.NewDiskMocksWithBudget(a.logger, diskStoreMemBudgetBytes(resBudget))
 		if diskErr != nil {
+			diskInitErr = diskErr
 			a.logger.Warn("on-disk mock store unavailable; keeping per-test mocks resident", zap.Error(diskErr))
 		} else {
 			d.SetIndexBudget(resBudget.IndexBudgetBytes)
@@ -291,13 +353,15 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 		}
 	}
 	var unfilteredDisk *proxyPkg.DiskMocks
-	if req.UnfilteredCount > 0 && (disk != nil || req.UnfilteredCount > unfilteredResidentLimit || int64(req.UnfilteredCount)*3072 > resBudget.BudgetBytes) {
+	var unfilteredDiskInitErr error
+	if req.UnfilteredCount > 0 && (disk != nil || diskInitErr != nil || req.UnfilteredCount > unfilteredResidentLimit || int64(req.UnfilteredCount)*3072 > resBudget.BudgetBytes) {
 		unfMemCap := int64(unfilteredDiskBudgetBytes)
 		if scaled := resBudget.BudgetBytes / 16; scaled > 0 && scaled < unfMemCap {
 			unfMemCap = scaled
 		}
 		ud, udErr := proxyPkg.NewDiskMocksWithBudget(a.logger, unfMemCap)
 		if udErr != nil {
+			unfilteredDiskInitErr = udErr
 			a.logger.Warn("on-disk unfiltered mock store unavailable; keeping unfiltered mocks resident", zap.Error(udErr))
 		} else {
 			ud.SetIndexBudget(resBudget.IndexBudgetBytes)
@@ -324,14 +388,22 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 
 	id := rand.Text()
 	st := &storeMocksStage{
-		id:             id,
-		header:         models.MockStreamHeader{FilteredCount: req.FilteredCount, UnfilteredCount: req.UnfilteredCount},
-		total:          total,
-		storage:        storage,
-		disk:           disk,
-		unfilteredDisk: unfilteredDisk,
-		wantAsync:      a.wantsAsyncMocks(),
-		proven:         proven,
+		id:     id,
+		header: models.MockStreamHeader{FilteredCount: req.FilteredCount, UnfilteredCount: req.UnfilteredCount},
+		total:  total,
+		mockIngestState: mockIngestState{
+			storage:               storage,
+			disk:                  disk,
+			unfilteredDisk:        unfilteredDisk,
+			strictDisk:            strictDisk,
+			diskInitAttempted:     diskInitAttempted,
+			diskInitErr:           diskInitErr,
+			unfilteredDiskInitErr: unfilteredDiskInitErr,
+			resBudget:             resBudget,
+			resBudgetBytes:        hardResidentBudgetBytes(resBudget),
+		},
+		wantAsync: a.wantsAsyncMocks(),
+		proven:    proven,
 	}
 
 	ttl := a.stageTTL()
@@ -382,10 +454,215 @@ func (a *Agent) lookupStage(stagingID string) (*storeMocksStage, bool) {
 	return st, ok
 }
 
+func approxResidentMockBytes(m *models.Mock) int64 {
+	if m == nil {
+		return 0
+	}
+	payload := models.EstimateMockPayloadBytes(m)
+	if payload > math.MaxInt64-1024 {
+		return math.MaxInt64
+	}
+	return 1024 + payload
+}
+
+func (a *Agent) shouldLazySpillLax(disk *proxyPkg.DiskMocks, respBytes *int64, residentBytes int64, resBudgetBytes int64, m *models.Mock) bool {
+	if disk != nil {
+		return true
+	}
+	*respBytes += int64(spillableResponseSize(m))
+	if resBudgetBytes <= 0 {
+		return false
+	}
+	return *respBytes > resBudgetBytes/2 || residentBytes+approxResidentMockBytes(m) > resBudgetBytes/2
+}
+
+func (a *Agent) ensureSpillDisk(disk **proxyPkg.DiskMocks, storage *ClientMockStorage, attempted *bool, initErr *error, resBudget proxyPkg.MockMemoryBudget) (*proxyPkg.DiskMocks, bool) {
+	if *disk != nil || *attempted {
+		return *disk, false
+	}
+	*attempted = true
+	d, err := proxyPkg.NewDiskMocksWithBudget(a.logger, diskStoreMemBudgetBytes(resBudget))
+	if err != nil {
+		*initErr = err
+		a.logger.Warn("on-disk mock response spill store unavailable; keeping mock responses resident", zap.Error(err))
+		return nil, false
+	}
+	d.SetIndexBudget(resBudget.IndexBudgetBytes)
+	if capBytes := resBudget.BudgetBytes / 4; capBytes > 0 && capBytes < (128<<20) {
+		d.SetStartupCacheBudget(capBytes)
+	}
+	*disk = d
+	if storage != nil {
+		storage.diskMocks = d
+	}
+	return d, true
+}
+
+func firstNonNilErr(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkResidentMockBudget accounts for m's current resident memory footprint
+// (after any DiskMocks.SpillResponseInPlace has cleared spilled response
+// payloads) and enforces residentBytes <= budgetBytes across all protocols,
+// modes, and disk health states whenever a real memory limit or explicit
+// KEPLOY_MOCK_RESIDENT_BUDGET is in force (budgetBytes > 0).
+func checkResidentMockBudget(residentBytes *int64, budgetBytes int64, m *models.Mock, spillCause error) error {
+	added := approxResidentMockBytes(m)
+	if *residentBytes > math.MaxInt64-added {
+		*residentBytes = math.MaxInt64
+	} else {
+		*residentBytes += added
+	}
+	if budgetBytes <= 0 || *residentBytes <= budgetBytes {
+		return nil
+	}
+	if spillCause != nil {
+		return fmt.Errorf("%w (on-disk mock spill failed; resident=%d bytes > budget=%d bytes; raise %s or increase the container memory limit): %v",
+			ErrStoreMocksSpillBudgetExceeded, *residentBytes, budgetBytes, proxyPkg.EnvMockResidentBudget, spillCause)
+	}
+	return fmt.Errorf("%w (resident=%d bytes > budget=%d bytes; raise %s or increase the container memory limit)",
+		ErrStoreMocksSpillBudgetExceeded, *residentBytes, budgetBytes, proxyPkg.EnvMockResidentBudget)
+}
+
+// retroactivelySpillResident spills any already-buffered spillable HTTP/Mongo
+// mocks in storage.filtered and storage.unfiltered when lazy spill disk
+// initialization triggers in lax mode, subtracting the freed response bytes
+// from st.residentBytes.
+func (a *Agent) retroactivelySpillResident(st *mockIngestState) error {
+	if st == nil || st.disk == nil || st.storage == nil {
+		return nil
+	}
+	spillSlice := func(mocks []*models.Mock) error {
+		for _, pm := range mocks {
+			if !proxyPkg.EligibleForInPlaceResponseSpill(pm) {
+				continue
+			}
+			before := approxResidentMockBytes(pm)
+			spilled, err := st.disk.SpillResponseInPlace(pm)
+			if err != nil {
+				a.logger.Warn("retroactive on-disk response spill failed; keeping prior mock response resident",
+					zap.String("mock", pm.Name), zap.Error(err))
+				return err
+			}
+			if spilled {
+				after := approxResidentMockBytes(pm)
+				if freed := before - after; freed > 0 {
+					st.residentBytes -= freed
+					if st.residentBytes < 0 {
+						st.residentBytes = 0
+					}
+				}
+			}
+		}
+		return nil
+	}
+	if err := spillSlice(st.storage.filtered); err != nil {
+		return err
+	}
+	return spillSlice(st.storage.unfiltered)
+}
+
+func (a *Agent) maybeSpillInPlace(st *mockIngestState, mock *models.Mock, priorInitErr error) error {
+	spillThreshold := st.resBudget.BudgetBytes
+	if spillThreshold <= 0 {
+		spillThreshold = st.resBudgetBytes
+	}
+	if proxyPkg.EligibleForInPlaceResponseSpill(mock) &&
+		a.shouldLazySpillLax(st.disk, &st.laxResidentRespBytes, st.residentBytes, spillThreshold, mock) {
+		d, created := a.ensureSpillDisk(&st.disk, st.storage, &st.diskInitAttempted, &st.diskInitErr, st.resBudget)
+		if d == nil {
+			return firstNonNilErr(priorInitErr, st.diskInitErr)
+		}
+		var retroErr error
+		if created {
+			retroErr = a.retroactivelySpillResident(st)
+		}
+		if _, err := d.SpillResponseInPlace(mock); err != nil {
+			a.logger.Warn("on-disk response spill failed; keeping mock response resident",
+				zap.String("mock", mock.Name), zap.Error(err))
+			return err
+		}
+		return retroErr
+	}
+	// If a non-spillable mock (e.g. Postgres/MySQL/Generic) would push total
+	// residentBytes over budget while earlier spillable HTTP/Mongo responses
+	// are still buffered in RAM, lazily initialize DiskMocks and retroactively
+	// spill those buffered responses first so mixed corpora are order-independent.
+	if st.disk == nil && st.laxResidentRespBytes > 0 && st.resBudgetBytes > 0 &&
+		st.residentBytes+approxResidentMockBytes(mock) > st.resBudgetBytes {
+		d, created := a.ensureSpillDisk(&st.disk, st.storage, &st.diskInitAttempted, &st.diskInitErr, st.resBudget)
+		if d == nil {
+			return firstNonNilErr(priorInitErr, st.diskInitErr)
+		}
+		if created {
+			if err := a.retroactivelySpillResident(st); err != nil {
+				return err
+			}
+		}
+	}
+	return priorInitErr
+}
+
+// routeAndBoundMock routes one decoded mock to disk, in-place response spill,
+// or resident storage and enforces the unified resident memory budget on every
+// mock that retains bytes in RAM (filtered or unfiltered, strict or lax,
+// healthy /tmp or broken /tmp). Shared by StoreMocksBatch and StoreMocksStream.
+func (a *Agent) routeAndBoundMock(st *mockIngestState, mock *models.Mock, isFiltered bool) error {
+	if isFiltered {
+		if st.strictDisk && st.disk != nil && proxyPkg.EligibleForDisk(mock) {
+			if err := st.disk.Add(mock); err != nil {
+				if bErr := checkResidentMockBudget(&st.residentBytes, st.resBudgetBytes, mock, err); bErr != nil {
+					return bErr
+				}
+				a.logger.Warn("on-disk mock write failed; keeping mock resident",
+					zap.String("mock", mock.Name), zap.Error(err))
+				st.storage.filtered = append(st.storage.filtered, mock)
+			}
+			return nil
+		}
+		spillErr := a.maybeSpillInPlace(st, mock, st.diskInitErr)
+		if bErr := checkResidentMockBudget(&st.residentBytes, st.resBudgetBytes, mock, spillErr); bErr != nil {
+			return bErr
+		}
+		st.storage.filtered = append(st.storage.filtered, mock)
+		return nil
+	}
+
+	if isUnfilteredWindowSensitive(mock) {
+		st.storage.unfilteredWindowSensitive = true
+	}
+	if isUnfilteredModeSensitive(mock) {
+		st.storage.unfilteredModeSensitive = true
+	}
+	if st.unfilteredDisk != nil {
+		if err := st.unfilteredDisk.Add(mock); err != nil {
+			if bErr := checkResidentMockBudget(&st.residentBytes, st.resBudgetBytes, mock, err); bErr != nil {
+				return bErr
+			}
+			a.logger.Warn("on-disk unfiltered mock write failed; keeping mock resident",
+				zap.String("mock", mock.Name), zap.Error(err))
+			st.storage.unfiltered = append(st.storage.unfiltered, mock)
+		}
+		return nil
+	}
+	spillErr := a.maybeSpillInPlace(st, mock, firstNonNilErr(st.unfilteredDiskInitErr, st.diskInitErr))
+	if bErr := checkResidentMockBudget(&st.residentBytes, st.resBudgetBytes, mock, spillErr); bErr != nil {
+		return bErr
+	}
+	st.storage.unfiltered = append(st.storage.unfiltered, mock)
+	return nil
+}
+
 // ingestStagedMockLocked mirrors StoreMocksStream's per-mock processing so
 // batched and legacy streaming produce identical ClientMockStorage state.
 // Caller holds st.mu.
-func (a *Agent) ingestStagedMockLocked(st *storeMocksStage, mock *models.Mock, idx int) {
+func (a *Agent) ingestStagedMockLocked(st *storeMocksStage, mock *models.Mock, idx int) error {
 	mock.TestModeInfo.LoadSeq = uint32(idx + 1)
 	mock.DeriveLifetime()
 	mocknoise.MaterializeCorrelations(a.logger, mock)
@@ -395,38 +672,12 @@ func (a *Agent) ingestStagedMockLocked(st *storeMocksStage, mock *models.Mock, i
 	}
 	if st.proven && !a.followable(mock) {
 		st.storage.noteRefused(mock)
-		return
+		return nil
 	}
 	if st.wantAsync && mock.IsAsync() {
 		st.asyncMocks = append(st.asyncMocks, mock)
 	}
-	if idx < st.header.FilteredCount {
-		if st.disk != nil && proxyPkg.EligibleForDisk(mock) {
-			if err := st.disk.Add(mock); err != nil {
-				a.logger.Warn("on-disk mock write failed; keeping mock resident",
-					zap.String("mock", mock.Name), zap.Error(err))
-				st.storage.filtered = append(st.storage.filtered, mock)
-			}
-		} else {
-			st.storage.filtered = append(st.storage.filtered, mock)
-		}
-	} else {
-		if isUnfilteredWindowSensitive(mock) {
-			st.storage.unfilteredWindowSensitive = true
-		}
-		if isUnfilteredModeSensitive(mock) {
-			st.storage.unfilteredModeSensitive = true
-		}
-		if st.unfilteredDisk != nil {
-			if err := st.unfilteredDisk.Add(mock); err != nil {
-				a.logger.Warn("on-disk unfiltered mock write failed; keeping mock resident",
-					zap.String("mock", mock.Name), zap.Error(err))
-				st.storage.unfiltered = append(st.storage.unfiltered, mock)
-			}
-		} else {
-			st.storage.unfiltered = append(st.storage.unfiltered, mock)
-		}
-	}
+	return a.routeAndBoundMock(&st.mockIngestState, mock, idx < st.header.FilteredCount)
 }
 
 // StoreMocksBatch decodes and atomically ingests one bounded batch into an
@@ -603,7 +854,11 @@ func (a *Agent) StoreMocksBatch(ctx context.Context, stagingID string, seq int, 
 				return models.StoreMocksBatchResp{}, fmt.Errorf("storemocks batch %d: restore spilled mock %d/%d: %w", seq, j+1, len(batch), err)
 			}
 		}
-		a.ingestStagedMockLocked(st, mock, baseIdx+j)
+		if err := a.ingestStagedMockLocked(st, mock, baseIdx+j); err != nil {
+			st.closeLocked()
+			removeStage = true
+			return models.StoreMocksBatchResp{}, fmt.Errorf("storemocks batch %d: ingest mock %d/%d: %w", seq, j+1, len(batch), err)
+		}
 		batch[j] = nil
 	}
 	st.ingested += len(batch)

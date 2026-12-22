@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -85,89 +86,13 @@ func estimateMockBytes(m *models.Mock) int {
 	if n := m.PayloadDiskBytes(); n > 0 {
 		return n
 	}
-	est := 512 + len(m.Name)
-	if m.Spec.HTTPReq != nil {
-		est += len(m.Spec.HTTPReq.URL) + len(m.Spec.HTTPReq.Body)
+	payload := models.EstimateMockPayloadBytes(m)
+	if payload > int64(math.MaxInt)-512 {
+		return storeMocksBatchMaxBytes
 	}
-	if m.Spec.HTTPResp != nil {
-		est += len(m.Spec.HTTPResp.Body)
-	}
-	if m.Spec.GRPCReq != nil {
-		est += len(m.Spec.GRPCReq.Body.DecodedData)
-	}
-	if m.Spec.GRPCResp != nil {
-		est += len(m.Spec.GRPCResp.Body.DecodedData)
-	}
-	if m.Spec.HTTP2Req != nil {
-		est += len(m.Spec.HTTP2Req.URL) + len(m.Spec.HTTP2Req.Body)
-	}
-	if m.Spec.HTTP2Resp != nil {
-		est += len(m.Spec.HTTP2Resp.Body)
-	}
-	for i := range m.Spec.GenericRequests {
-		for j := range m.Spec.GenericRequests[i].Message {
-			est += len(m.Spec.GenericRequests[i].Message[j].Data)
-		}
-	}
-	for i := range m.Spec.GenericResponses {
-		for j := range m.Spec.GenericResponses[i].Message {
-			est += len(m.Spec.GenericResponses[i].Message[j].Data)
-		}
-	}
-	for i := range m.Spec.MongoRequests {
-		est += estimateMongoMessageBytes(m.Spec.MongoRequests[i].Message)
-	}
-	for i := range m.Spec.MongoResponses {
-		est += estimateMongoMessageBytes(m.Spec.MongoResponses[i].Message)
-	}
-	est += len(m.Spec.MySQLRequests) * 512
-	for i := range m.Spec.MySQLResponses {
-		est += 256 + len(m.Spec.MySQLResponses[i].Payload)
-	}
-	return est
-}
-
-func estimateMongoMessageBytes(msg any) int {
-	est := 256
-	switch v := msg.(type) {
-	case *models.MongoOpMessage:
-		if v != nil {
-			for _, s := range v.Sections {
-				est += len(s)
-			}
-		}
-	case *models.MongoOpReply:
-		if v != nil {
-			for _, d := range v.Documents {
-				est += len(d)
-			}
-		}
-	case *models.MongoOpQuery:
-		if v != nil {
-			est += len(v.FullCollectionName) + len(v.Query) + len(v.ReturnFieldsSelector)
-		}
-	case *models.MongoOpInsert:
-		if v != nil {
-			est += len(v.FullCollectionName)
-			for _, d := range v.Documents {
-				est += len(d)
-			}
-		}
-	case *models.MongoOpUpdate:
-		if v != nil {
-			est += len(v.FullCollectionName) + len(v.Selector) + len(v.Update)
-		}
-	case *models.MongoOpDelete:
-		if v != nil {
-			est += len(v.FullCollectionName) + len(v.Selector)
-		}
-	case *models.MongoOpCompressed:
-		if v != nil {
-			est += len(v.CompressedData)
-			if int(v.UncompressedSize) > len(v.CompressedData) {
-				est += int(v.UncompressedSize)
-			}
-		}
+	est := 512 + int(payload)
+	if est < 0 {
+		return storeMocksBatchMaxBytes
 	}
 	return est
 }
@@ -443,6 +368,14 @@ func (a *AgentClient) beginStoreMocks(ctx context.Context, filteredCount, unfilt
 			return "", "", fmt.Errorf("read storemocks begin response: %w", readErr)
 		}
 
+		if res.StatusCode == http.StatusInsufficientStorage {
+			var resp models.StoreMocksBeginResp
+			if err := json.Unmarshal(respBody, &resp); err == nil && resp.ErrorMsg != "" {
+				return "", "", fmt.Errorf("storemocks begin failed (status %d): %s", res.StatusCode, resp.ErrorMsg)
+			}
+			return "", "", fmt.Errorf("storemocks begin failed (status %d): %s", res.StatusCode, strings.TrimSpace(string(respBody)))
+		}
+
 		var resp models.StoreMocksBeginResp
 		if decErr := json.Unmarshal(respBody, &resp); decErr != nil {
 			return "", "", fmt.Errorf("storemocks begin http %d: decode response: %w", res.StatusCode, decErr)
@@ -522,6 +455,15 @@ func (a *AgentClient) sendStoreMocksBatch(ctx context.Context, stagingID string,
 				return "", retries, refusal
 			}
 		}
+		// HTTP 507 Insufficient Storage is a terminal storage/memory-budget
+		// failure on the agent: never retry the batch or restart staging.
+		if res.StatusCode == http.StatusInsufficientStorage {
+			var resp models.StoreMocksBatchResp
+			if err := json.Unmarshal(respBody, &resp); err == nil && resp.ErrorMsg != "" {
+				return "", retries, fmt.Errorf("storemocks batch %d failed (status %d): %s", seq, res.StatusCode, resp.ErrorMsg)
+			}
+			return "", retries, fmt.Errorf("storemocks batch %d failed (status %d): %s", seq, res.StatusCode, strings.TrimSpace(string(respBody)))
+		}
 
 		var resp models.StoreMocksBatchResp
 		decErr := json.Unmarshal(respBody, &resp)
@@ -594,6 +536,14 @@ func (a *AgentClient) commitStoreMocks(ctx context.Context, stagingID string, ex
 		}
 		if res.StatusCode == http.StatusNotFound {
 			return false, fmt.Sprintf("staging session %q lost (404) at commit", stagingID), retries, nil
+		}
+		// HTTP 507 Insufficient Storage is terminal: never retry or restart.
+		if res.StatusCode == http.StatusInsufficientStorage {
+			var resp models.AgentResp
+			if err := json.Unmarshal(respBody, &resp); err == nil && resp.ErrorMsg != "" {
+				return false, "", retries, fmt.Errorf("storemocks commit failed (status %d): %s", res.StatusCode, resp.ErrorMsg)
+			}
+			return false, "", retries, fmt.Errorf("storemocks commit failed (status %d): %s", res.StatusCode, strings.TrimSpace(string(respBody)))
 		}
 
 		var resp models.AgentResp

@@ -531,7 +531,7 @@ func ambiguousRedactedURLFits(input *req, fits []*models.Mock, urlNoise []*regex
 		if p != firstPath || !equalQueryValues(firstQuery, q) {
 			diffURL = true
 		}
-		if !sameHTTPRespAnswer(first.Spec.HTTPResp, m.Spec.HTTPResp) {
+		if !sameMockHTTPRespAnswer(first, m) {
 			diffResp = true
 		}
 		if diffURL && diffResp {
@@ -539,6 +539,30 @@ func ambiguousRedactedURLFits(input *req, fits []*models.Mock, urlNoise []*regex
 		}
 	}
 	return false
+}
+
+// sameMockHTTPRespAnswer compares two candidate mocks' HTTP responses,
+// handling mocks whose HTTPResp was spilled in place (Spec.HTTPResp == nil).
+// Uses precomputed response digests to reject clearly different responses
+// without disk hydration, and hydrates lazily only when digests match.
+func sameMockHTTPRespAnswer(a, b *models.Mock) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.HasSpilledResponse() || b.HasSpilledResponse() {
+		aSize, aDigest := models.ResponsePayloadDigest(a)
+		bSize, bDigest := models.ResponsePayloadDigest(b)
+		if aSize != bSize || aDigest != bDigest {
+			return false
+		}
+		ha, errA := withResponse(a)
+		hb, errB := withResponse(b)
+		if errA != nil || errB != nil {
+			return false
+		}
+		return sameHTTPRespAnswer(ha.Spec.HTTPResp, hb.Spec.HTTPResp)
+	}
+	return sameHTTPRespAnswer(a.Spec.HTTPResp, b.Spec.HTTPResp)
 }
 
 func sameHTTPRespAnswer(a, b *models.HTTPResp) bool {
