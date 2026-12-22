@@ -140,8 +140,6 @@ func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integration
 }
 
 // bindsVariable reports whether m binds any fresh variable from the request.
-// Re-matching a consumed mock that has a Bind would accept a different live
-// payload (e.g. a 3rd distinct charge {"key":"x-3"}) instead of an exact repeat.
 func bindsVariable(m *models.Mock) bool {
 	if m == nil {
 		return false
@@ -154,13 +152,55 @@ func bindsVariable(m *models.Mock) bool {
 	return false
 }
 
+// bindToUseClone returns a shallow copy of m whose Bind variables are pinned
+// to Use assertions against the already-bound live values in the test's
+// variable table (and Echo variables are omitted so strict comparison checks
+// exact equality). That ensures an exact own-repeat re-serves ONLY when the
+// live request carries the exact same bound value (e.g. X-Req-Id: "rec"
+// matching bound "rec") and NEVER accepts a different payload (e.g. a 3rd
+// distinct charge {"key":"x-3"} != bound "x-1"/"x-2").
+func bindToUseClone(m *models.Mock) *models.Mock {
+	if m == nil || !bindsVariable(m) {
+		return m
+	}
+	cp := *m
+	vars := make(models.MockVariables, len(m.Spec.Variables))
+	for name, v := range m.Spec.Variables {
+		if v.Bind != "" {
+			if v.Echo {
+				// Echo variables are not persisted across calls in the variable
+				// table; omitting them falls back to strict byte-for-byte
+				// equality against the recorded request.
+				continue
+			}
+			nv := v
+			nv.Use = append(append([]string(nil), v.Use...), v.Bind)
+			nv.Bind = ""
+			vars[name] = nv
+		} else {
+			vars[name] = v
+		}
+	}
+	cp.Spec.Variables = vars
+	return &cp
+}
+
 // filterExactOwnRepeatCandidates keeps only consumed mocks of the open test
-// that do not bind a fresh variable (plain exact mocks and Use-only mocks
-// whose bound values already match).
-func filterExactOwnRepeatCandidates(mocks []*models.Mock) []*models.Mock {
+// that exactly match the live request without binding any new value: plain
+// exact mocks, Use-only mocks, and Bind mocks whose Bind places strictly equal
+// the already-bound values from when the mock was consumed.
+func (h *HTTP) filterExactOwnRepeatCandidates(ctx context.Context, input *req, mockDb integrations.MockMemDb, mocks []*models.Mock, headerNoise, bodyNoise map[string][]string, urlNoise []string) []*models.Mock {
 	var out []*models.Mock
+	var dry func([]*models.Mock) bool
 	for _, m := range mocks {
 		if !bindsVariable(m) {
+			out = append(out, m)
+			continue
+		}
+		if dry == nil {
+			dry = h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise)
+		}
+		if dry([]*models.Mock{bindToUseClone(m)}) {
 			out = append(out, m)
 		}
 	}
@@ -169,20 +209,24 @@ func filterExactOwnRepeatCandidates(mocks []*models.Mock) []*models.Mock {
 
 // renderOwnRepeat returns the mock to re-serve for an exact own-repeat match
 // of an already-consumed recording of the open test: for variable-bearing
-// recordings it re-runs the read-only variable match to render response
-// bindings; for plain recordings it returns own directly.
+// recordings it re-runs the read-only variable match (with Bind pinned to Use)
+// to render response bindings; for plain recordings it returns own directly.
 func (h *HTTP) renderOwnRepeat(ctx context.Context, input *req, mockDb integrations.MockMemDb, own *models.Mock, headerNoise, bodyNoise map[string][]string, urlNoise []string) *models.Mock {
-	if own == nil || own.Spec.HTTPReq == nil || bindsVariable(own) {
+	if own == nil || own.Spec.HTTPReq == nil {
 		return nil
 	}
 	if !hasVariables(own) {
+		return own
+	}
+	candidate := bindToUseClone(own)
+	if !hasVariables(candidate) {
 		return own
 	}
 	v := variableTable(mockDb)
 	if v != nil {
 		v = v.Clone()
 	}
-	matched, mk, _, err := h.match(ctx, input, answeredOnly{MockMemDb: mockDb, mocks: []*models.Mock{own}, vars: v}, headerNoise, bodyNoise, urlNoise, false)
+	matched, mk, _, err := h.match(ctx, input, answeredOnly{MockMemDb: mockDb, mocks: []*models.Mock{candidate}, vars: v}, headerNoise, bodyNoise, urlNoise, false)
 	if err != nil || !matched || mk == nil || mk.Spec.HTTPReq == nil {
 		return nil
 	}

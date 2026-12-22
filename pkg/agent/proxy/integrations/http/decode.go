@@ -671,7 +671,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// test is re-served (never fuzzy, never another test's mock,
 				// never a near-match, never after the test closed or restaged).
 				if !ok && extra > 0 && len(extraMatched) > 0 {
-					if candidates := filterExactOwnRepeatCandidates(extraMatched); len(candidates) > 0 {
+					if candidates := h.filterExactOwnRepeatCandidates(reqCtx, input, db, extraMatched, headerNoise, bodyNoise, urlNoise); len(candidates) > 0 {
 						if own, yes := integrations.AnswerOwnRepeat(db, candidates); yes {
 							if rendered := h.renderOwnRepeat(reqCtx, input, db, own, headerNoise, bodyNoise, urlNoise); rendered != nil {
 								stub, ok, diag, lmiss, repeat = rendered, true, nil, nil, true

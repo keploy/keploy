@@ -781,6 +781,10 @@ func spawnSingleConPTY(logger *zap.Logger, cmd *exec.Cmd, extraFlags uint32, std
 
 	// 8. Start the output pump (VT filter -> ChildOutputWriter redaction -> sinks).
 	keepSGR, releaseVT := acquireStdoutVTMode(consoleDst)
+	var sinkDst io.Writer = consoleDst
+	if consoleDst == nil {
+		sinkDst = io.Discard
+	}
 	var teeDst io.Writer
 	if teeFn != nil {
 		teeDst = teeFn()
@@ -793,7 +797,7 @@ func spawnSingleConPTY(logger *zap.Logger, cmd *exec.Cmd, extraFlags uint32, std
 	if hasStdin {
 		// Child stdout/stderr flow over pipeOutRead; drain outRead to discard
 		// so conhost.exe can never stall on an unread ConPTY output pipe.
-		outWriter := newConPTYOutputWriter(consoleDst, teeDst, keepSGR)
+		outWriter := newConPTYOutputWriter(sinkDst, teeDst, keepSGR)
 		pipeCopy = startChildOutputCopyCustom(outWriter, pipeOutRead, true)
 		go func() {
 			<-pipeCopy.Done()
@@ -806,7 +810,7 @@ func spawnSingleConPTY(logger *zap.Logger, cmd *exec.Cmd, extraFlags uint32, std
 			_ = outRead.Close()
 		}()
 	} else {
-		outWriter := newConPTYOutputWriter(consoleDst, teeDst, keepSGR)
+		outWriter := newConPTYOutputWriter(sinkDst, teeDst, keepSGR)
 		outCopy = startChildOutputCopyCustom(outWriter, outRead, true)
 		go func() {
 			<-outCopy.Done()
