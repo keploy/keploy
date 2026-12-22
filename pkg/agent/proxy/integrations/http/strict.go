@@ -669,7 +669,7 @@ func statefulMember(member, ofBand func(*models.Mock) bool) func(*models.Mock) b
 		return nil
 	}
 	return func(m *models.Mock) bool {
-		return m.TestModeInfo.Consume == models.ConsumeCursorSaturate && ofBand(m) && member(m)
+		return !isOpenAtStop(m) && !isExpectContinueRefused(m) && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && ofBand(m) && member(m)
 	}
 }
 

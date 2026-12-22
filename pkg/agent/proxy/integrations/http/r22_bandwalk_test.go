@@ -55,3 +55,26 @@ func TestBandWalk_BackgroundExcludesUnreachedOffers(t *testing.T) {
 		t.Fatalf("bandWalk picked index %d; want 1 (mock-2)", idx)
 	}
 }
+
+func TestStatefulMember_ExcludesOpenAtStopMock(t *testing.T) {
+	answered := &models.Mock{
+		Name:         "mock-1",
+		Kind:         models.HTTP,
+		TestModeInfo: models.TestModeInfo{Consume: models.ConsumeCursorSaturate},
+	}
+	openAtStop := &models.Mock{
+		Name: "mock-3",
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			Fault: &models.Fault{OpenAtStop: true},
+		},
+		TestModeInfo: models.TestModeInfo{Consume: models.ConsumeCursorSaturate},
+	}
+	fn := statefulMember(func(*models.Mock) bool { return true }, func(*models.Mock) bool { return true })
+	if !fn(answered) {
+		t.Fatal("expected answered ConsumeCursorSaturate mock to be included in statefulMember")
+	}
+	if fn(openAtStop) {
+		t.Fatal("expected OpenAtStop fault mock to be excluded from statefulMember so saturation is not blocked")
+	}
+}

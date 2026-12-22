@@ -803,7 +803,7 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 				if models.IsIdleAnswer(mk) {
 					idle[mk.Name] = true
 				}
-				if mk.Spec.Fault != nil && mk.Spec.Fault.OpenAtStop {
+				if f := mk.FaultOf(); f != nil && f.OpenAtStop {
 					openAtStop[mk.Name] = true
 				}
 			}
