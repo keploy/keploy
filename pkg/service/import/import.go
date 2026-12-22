@@ -150,16 +150,6 @@ func (pi *PostmanImporter) extractGlobalVariables(variables []map[string]interfa
 	return resolveGlobalVariables(globalVariables)
 }
 
-// resolveGlobalVariables expands {{name}} references until the values stop
-// changing. One pass is not enough: a chain a -> b -> c -> d resolves fully
-// only when the map happens to be walked in dependency order, and Go
-// randomises that order, so the same collection imported to different tests
-// from one run to the next.
-//
-// Each pass reads the values left by the previous one, so the result does not
-// depend on iteration order. A cycle never reaches a fixed point; the loop is
-// bounded by the number of variables and stops with the reference left as
-// written instead of spinning.
 // resolveGlobalVariables expands every {{name}} so a chain a -> b -> c -> d
 // resolves fully. Each variable is expanded once from its recorded value and
 // memoised, walking into the variables it references depth-first, which makes
