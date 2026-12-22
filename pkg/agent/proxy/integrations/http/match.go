@@ -1238,7 +1238,7 @@ func (h *HTTP) cursorPick(bestMatch *models.Mock, schemaMatched []*models.Mock, 
 		// the strict and variable passes walk it.
 		band, bcs, bg, ofBand := statefulBand(bestMatch, group, own, mockDb, cs)
 		i, commit, answered := bandWalk(band, bcs, bg, sv, mockDb, func(m *models.Mock) bool {
-			return sameCursorRequest(m, bestMatch) && inBand(m) && ofBand(m) && !hasVariables(m)
+			return !isOpenAtStop(m) && !isExpectContinueRefused(m) && sameCursorRequest(m, bestMatch) && inBand(m) && ofBand(m) && !hasVariables(m)
 		})
 		if answered != nil {
 			return nil, nil, answered

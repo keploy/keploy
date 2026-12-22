@@ -156,4 +156,65 @@ func TestR24_ShortSubPartDoesNotFalsePositiveOnMultiWordDrift(t *testing.T) {
 			t.Fatalf("single-word counter drift matching startup: got %s (%q), want KindUnaccounted", got.Kind, got.Why)
 		}
 	})
+
+	t.Run("multi-word Celery JSON with embedded timestamp does not false-positive on 2-char sub-word in earlier test", func(t *testing.T) {
+		// Models doccano-postgres mock-55 bind.$4: a large Celery JSON payload
+		// carrying multiple random UUID/task tokens AND an embedded timestamp,
+		// where a 2-char sub-word ("7f") appears at shifted positions in both
+		// runs (so follows.excusedGiven cannot excuse it) and collides by
+		// chance with another test's served recording (givenWhyWith).
+		recPayload := `{"body":"W1tdfSwge30sIHsiY2FsbGJhY2tzIjogbnVsbH1d","content-encoding":"utf-8","content-type":"application/json","headers":{"lang":"py","task":"data_import.celery_tasks.import_dataset","id":"a1b2c3d4-7f-4a11-9b22-112233445566","root_id":"e5f6a7b8-1234-4b22-8c33-665544332211","origin":"gen42@worker","stamped":"2026-12-22T10:00:00Z"},"properties":{"correlation_id":"a1b2c3d4-7f-4a11-9b22-112233445566","reply_to":"c9d8e7f6-5678-4c33-9d44-aabbccddeeff","delivery_tag":"99887766-1111-4d44-8e55-ffeeddccbbaa"}}`
+		livePayload := `{"body":"W1tdfSwge30sIHsiY2FsbGJhY2tzIjogbnVsbH1d","content-encoding":"utf-8","content-type":"application/json","headers":{"lang":"py","task":"data_import.celery_tasks.import_dataset","id":"9988aabb-9c-4e55-8a66-778899001122","root_id":"ccddeeff-5678-4f66-9b77-221100998877","origin":"gen42@worker","stamped":"2026-12-22T10:05:17Z"},"properties":{"correlation_id":"9988aabb-9c-4e55-8a66-778899001122","reply_to":"11223344-7f-4a77-8c88-001122334455","delivery_tag":"55443322-3333-4b88-9d99-667788990011"}}`
+		otherTestMock := &models.Mock{
+			Name: "mock-1",
+			Kind: models.PostgresV3,
+			Spec: models.MockSpec{
+				ReqTimestampMock: base.Add(-10 * time.Second),
+				ResTimestampMock: base.Add(-9 * time.Second),
+				PostgresV3: &models.PostgresV3Spec{
+					Type: models.PostgresV3TypeQuery,
+					Query: &models.PostgresV3QuerySpec{
+						SQLNormalized: "SELECT token FROM auth_session",
+						Response: &models.PostgresV3Response{
+							Rows: []models.PostgresV3Cells{
+								{{Value: "prefix-7f-suffix"}},
+							},
+						},
+					},
+				},
+			},
+		}
+		elsewhere := RawOf(otherTestMock, true).ServedAs(1).ServedAsRecorded().OfAnotherTest()
+		got := run(recPayload, livePayload, nil, []Raw{elsewhere})
+		if got.Kind != KindNoise {
+			t.Fatalf("multi-word Celery JSON with embedded timestamp: got %s (%q), want KindNoise", got.Kind, got.Why)
+		}
+	})
+
+	t.Run("whole-value timestamp still never suppressed by chanceShortSubPart", func(t *testing.T) {
+		other := &models.Mock{
+			Name: "mock-1",
+			Kind: models.PostgresV3,
+			Spec: models.MockSpec{
+				ReqTimestampMock: base.Add(-10 * time.Second),
+				ResTimestampMock: base.Add(-9 * time.Second),
+				PostgresV3: &models.PostgresV3Spec{
+					Type: models.PostgresV3TypeQuery,
+					Query: &models.PostgresV3QuerySpec{
+						SQLNormalized: "SELECT ts FROM schedule",
+						Response: &models.PostgresV3Response{
+							Rows: []models.PostgresV3Cells{
+								{{Value: "2026-12-22T10:00:00Z"}},
+							},
+						},
+					},
+				},
+			},
+		}
+		elsewhere := RawOf(other, true).ServedAs(1).ServedAsRecorded().OfAnotherTest()
+		got := run("2026-12-22T10:00:00Z", "2026-12-22T10:05:17Z", nil, []Raw{elsewhere})
+		if got.Kind == KindNoise {
+			t.Fatalf("whole-value timestamp must never be suppressed to KindNoise: got %s (%q)", got.Kind, got.Why)
+		}
+	})
 }

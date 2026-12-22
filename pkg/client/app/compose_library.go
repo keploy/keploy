@@ -145,11 +145,16 @@ func (a *App) runComposeInProcess(ctx context.Context, composeDown func()) utils
 	// the CLI raised the level.
 	composeOut := io.Writer(os.Stdout)
 	composeErr := io.Writer(os.Stderr)
-	if log.IsQuietMode() || utils.ChildOutputSuppressed(ctx) {
-		composeOut = io.Discard
-	}
 	if utils.ChildOutputSuppressed(ctx) {
-		composeErr = io.Discard
+		if capW := utils.ChildOutputCapture(ctx); capW != nil {
+			composeOut = capW
+			composeErr = capW
+		} else {
+			composeOut = io.Discard
+			composeErr = io.Discard
+		}
+	} else if log.IsQuietMode() {
+		composeOut = io.Discard
 	}
 	err = runner.Up(upCtx, opts, composeOut, composeErr)
 	close(upDone)

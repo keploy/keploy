@@ -644,11 +644,7 @@ func multipartLeaves(p httpParts, leaves map[string]learn.Leaf, fixed map[string
 // known is what a comparison with the recorded mock m excuses: keploy.yml's
 // noise, the noise learned onto m, and m's obfuscated values (Mock.Noise).
 func (n learnNoise) known(m *models.Mock) learn.Known {
-	var rq map[string][]string
-	if m != nil && m.Spec.HTTPReq != nil {
-		rq = recordedParts(m).query
-	}
-	return httpKnown{n: n, mock: m, recQuery: rq, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules)}
+	return httpKnown{n: n, mock: m, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules)}
 }
 
 // declaredClocksOf is learned, the drifted leaves of a call paired with m,
@@ -729,19 +725,14 @@ func claimTimesOf(learned []learn.Learned, w *learn.Window, timeForm bool) []lea
 // knownAsRecorded is known without the noise learned onto m: the recording
 // as the learn step first compared it, for a spent mock (learn.Candidate).
 func (n learnNoise) knownAsRecorded(m *models.Mock) learn.Known {
-	var rq map[string][]string
-	if m != nil && m.Spec.HTTPReq != nil {
-		rq = recordedParts(m).query
-	}
-	return httpKnown{n: n, mock: m, recQuery: rq, values: util.NewNoiseChecker(m.Noise)}
+	return httpKnown{n: n, mock: m, values: util.NewNoiseChecker(m.Noise)}
 }
 
 type httpKnown struct {
-	n        learnNoise
-	mock     *models.Mock
-	recQuery map[string][]string
-	learned  map[string][]string
-	values   *util.NoiseChecker
+	n       learnNoise
+	mock    *models.Mock
+	learned map[string][]string
+	values  *util.NoiseChecker
 	// clocks are the places an earlier learning learned as reads of the
 	// application's clock (clocksOf): no learned noise excuses them, so the
 	// learn step reads each again, in this call's window.
@@ -797,10 +788,13 @@ func (k httpKnown) ExcusedPair(rec, live learn.Leaf, inRec, inLive bool) (bool, 
 	// an earlier PutObject header.X-Amz-Date in the same second), while a
 	// changed scope is never excused by learned noise.
 	if !guarded && strings.HasPrefix(ref.Noise, "url.query.") && (!inRec || k.values == nil || !k.values.IsNoisy(rec.Value)) {
-		qname := strings.TrimPrefix(ref.Noise, "url.query.")
-		if _, recPresigned := parsePresignedSigV4(url.Values(k.recQuery)); recPresigned {
-			if byGrammar, diffs := presignedDiffs(url.Values(k.recQuery), url.Values(k.n.liveQuery)); byGrammar[qname] {
-				return len(diffs) == 0, false
+		if k.mock != nil && k.mock.Spec.HTTPReq != nil && (strings.Contains(k.mock.Spec.HTTPReq.URL, "X-Amz-Signature") || k.mock.Spec.HTTPReq.URLParams["X-Amz-Signature"] != "") {
+			qname := strings.TrimPrefix(ref.Noise, "url.query.")
+			rq := recordedParts(k.mock).query
+			if _, recPresigned := parsePresignedSigV4(url.Values(rq)); recPresigned {
+				if byGrammar, diffs := presignedDiffs(url.Values(rq), url.Values(k.n.liveQuery)); byGrammar[qname] {
+					return len(diffs) == 0, false
+				}
 			}
 		}
 	}

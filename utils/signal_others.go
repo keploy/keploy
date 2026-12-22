@@ -114,7 +114,7 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 	// requested by ctx (e.g. post-record learn round).
 	var console *ChildConsole
 	if ChildOutputSuppressed(ctx) {
-		console, err = SetChildConsoleSuppressed(cmd, o.outputTee)
+		console, err = SetChildConsoleSuppressed(cmd, CombineOutputTee(o.outputTee, ChildOutputCapture(ctx)))
 	} else {
 		console, err = SetChildConsoleTee(cmd, o.outputTee)
 	}
@@ -180,11 +180,14 @@ func executeWithPTY(ctx context.Context, logger *zap.Logger, cmd *exec.Cmd, user
 	// Trigger initial resize
 	resizeCh <- syscall.SIGWINCH
 
-	// Copy PTY output to real stdout (or discard when suppressed), cut as
-	// ChildConsole's would be, and to the tee when one is set (WithOutputTee).
+	// Copy PTY output to real stdout (or capture/discard when suppressed), cut
+	// as ChildConsole's would be, and to the tee when one is set (WithOutputTee).
 	var ptyOut io.Writer = os.Stdout
 	if ChildOutputSuppressed(ctx) {
 		ptyOut = io.Discard
+		if capW := ChildOutputCapture(ctx); capW != nil {
+			ptyOut = capW
+		}
 	}
 	output := StartChildOutputCopy(teeTo(ptyOut, tee), ptmx, false)
 

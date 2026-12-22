@@ -1,12 +1,14 @@
 package utils
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +16,108 @@ import (
 )
 
 type suppressChildOutputKey struct{}
+type childOutputCaptureKey struct{}
+
+// ChildOutputTail is a thread-safe bounded writer that retains the last
+// maxBytes written to it so suppressed child output (e.g., during keploy
+// record's post-record learn round) can be surfaced when the round fails or
+// crash-loops.
+type ChildOutputTail struct {
+	mu        sync.Mutex
+	maxBytes  int
+	buf       []byte
+	truncated bool
+}
+
+// NewChildOutputTail returns a ChildOutputTail keeping up to maxBytes of the
+// most recent output.
+func NewChildOutputTail(maxBytes int) *ChildOutputTail {
+	if maxBytes <= 0 {
+		maxBytes = 16 << 10
+	}
+	return &ChildOutputTail{maxBytes: maxBytes}
+}
+
+func (t *ChildOutputTail) Write(p []byte) (int, error) {
+	if t == nil || len(p) == 0 {
+		return len(p), nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(p) >= t.maxBytes {
+		t.buf = append(t.buf[:0], p[len(p)-t.maxBytes:]...)
+		t.truncated = true
+		return len(p), nil
+	}
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.maxBytes {
+		drop := len(t.buf) - t.maxBytes
+		copy(t.buf, t.buf[drop:])
+		t.buf = t.buf[:t.maxBytes]
+		t.truncated = true
+	}
+	return len(p), nil
+}
+
+// Len returns the number of bytes currently held in the tail buffer.
+func (t *ChildOutputTail) Len() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.buf)
+}
+
+// String returns the captured output trimmed of surrounding whitespace,
+// prefixed with a truncation marker if older bytes were dropped.
+func (t *ChildOutputTail) String() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	trimmed := strings.TrimSpace(string(bytes.Trim(t.buf, "\x00")))
+	if trimmed == "" {
+		return ""
+	}
+	if t.truncated {
+		return "...(truncated)...\n" + trimmed
+	}
+	return trimmed
+}
+
+// WithChildOutputCapture attaches w to ctx so suppressed child application
+// output is buffered into w instead of discarded, allowing callers to surface
+// why a suppressed run (such as a post-record learn round) failed.
+func WithChildOutputCapture(ctx context.Context, w io.Writer) context.Context {
+	if w == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, childOutputCaptureKey{}, w)
+}
+
+// ChildOutputCapture returns the capture writer attached by
+// WithChildOutputCapture, or nil if none was set.
+func ChildOutputCapture(ctx context.Context) io.Writer {
+	if ctx == nil {
+		return nil
+	}
+	w, _ := ctx.Value(childOutputCaptureKey{}).(io.Writer)
+	return w
+}
+
+// CombineOutputTee combines an optional existing tee factory with an extra
+// writer (such as ChildOutputCapture(ctx)).
+func CombineOutputTee(existing func() io.Writer, extra io.Writer) func() io.Writer {
+	if extra == nil {
+		return existing
+	}
+	if existing == nil {
+		return func() io.Writer { return extra }
+	}
+	return func() io.Writer { return TeeWriter(existing(), extra) }
+}
 
 // WithSuppressChildOutput returns a context under which child application
 // stdout/stderr is discarded instead of written to keploy's console (while

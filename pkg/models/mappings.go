@@ -251,6 +251,11 @@ const (
 	// (no call matched it exactly, two pair with it, retries differed, a
 	// call drifted from it): it stays with a test the round charged for it.
 	MockEntryUnresolvedUnproven = "unproven"
+	// MockEntryUnresolvedOrderAssumed: overlapping tests made byte-identical
+	// requests with distinct answers, and their recorded responses did not
+	// yield a unique pairing. Served in recorded order (exact request match)
+	// and labeled "order assumed" (not failed, not counted as proven).
+	MockEntryUnresolvedOrderAssumed = "order assumed"
 )
 
 // ConcurrencyGroup is one set of tests whose requests were open together

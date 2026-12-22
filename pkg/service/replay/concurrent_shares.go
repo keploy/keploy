@@ -234,6 +234,14 @@ type sharePlan struct {
 	read   map[string]int
 	// uses are the consumes of the recordings the shares read, by name.
 	uses map[string][]shareUse
+	// recordedResp holds the structured leaf values extracted strictly from
+	// each test case's RECORDED response (never live responses), used at learn
+	// time to uniquely pair byte-identical concurrent requests with different
+	// recorded answers.
+	recordedResp map[string]recordedTestResp
+	// prePaired holds candidate mocks whose ownership was uniquely proven from
+	// the recording before serving in shareConcurrent.
+	prePaired map[string]string
 	// settled is what the set's end settled (settleShares), for the hook.
 	settled models.SetShares
 }
@@ -352,13 +360,72 @@ func (p *exactPlan) shareConcurrent(mappings map[string][]models.MockEntry) map[
 		}
 		return names[i] < names[j]
 	})
+	// Pre-pair any byte-identical concurrent class whose recorded answers map
+	// uniquely to the tests' RECORDED responses (never live responses), so each
+	// test receives its own proven answer regardless of replay order.
+	sp.prePaired = map[string]string{}
+	if len(sp.recordedResp) > 0 {
+		type preClassKey struct {
+			groupID string
+			stmt    string
+			reqKey  string
+		}
+		preGroups := map[preClassKey][]string{}
+		preTests := map[preClassKey][]string{}
+		for _, name := range names {
+			g, ok := sp.conc.group(name)
+			if !ok || len(g.Tests) < 2 {
+				continue
+			}
+			in := sp.info[name]
+			if in == nil {
+				continue
+			}
+			rk, ok := in.keys.Request(in.mock, nil)
+			if !ok {
+				continue
+			}
+			ck := preClassKey{groupID: g.ID, stmt: in.statement, reqKey: rk}
+			preGroups[ck] = append(preGroups[ck], name)
+			preTests[ck] = g.Tests
+		}
+		for ck, class := range preGroups {
+			tests := preTests[ck]
+			if len(class) < 2 || len(class) != len(tests) {
+				continue
+			}
+			answers := map[string]bool{}
+			for _, n := range class {
+				in := sp.info[n]
+				a, ok := in.keys.Answer(in.mock, nil)
+				if !ok {
+					a = "\x00unkeyed\x00" + n
+				}
+				answers[a] = true
+			}
+			if len(answers) < 2 {
+				continue
+			}
+			if pairing, ok := pairClassFromRecording(class, tests, sp.info, sp.recordedResp); ok {
+				for mockName, ownerTest := range pairing {
+					sp.prePaired[mockName] = ownerTest
+				}
+			}
+		}
+	}
+
 	shared := map[string]bool{}
 	for _, name := range names {
 		g, _ := sp.conc.group(name)
-		for _, t := range g.Tests {
-			sp.cands[t] = append(sp.cands[t], name)
+		if owner, ok := sp.prePaired[name]; ok {
+			sp.cands[owner] = append(sp.cands[owner], name)
+			sp.candOf[name] = []string{owner}
+		} else {
+			for _, t := range g.Tests {
+				sp.cands[t] = append(sp.cands[t], name)
+			}
+			sp.candOf[name] = append([]string(nil), g.Tests...)
 		}
-		sp.candOf[name] = append([]string(nil), g.Tests...)
 		if sp.conc.entries[name].listedBy == "" {
 			shared[name] = true
 		}
@@ -520,6 +587,15 @@ type settlement struct {
 	resolved map[string]bool
 	// ambiguous are the shared recordings of an ambiguous class.
 	ambiguous map[string]bool
+	// recordedPaired are shared recordings uniquely paired from the recorded
+	// test responses (proven, pinned to their owning test).
+	recordedPaired map[string]string
+	// orderAssumed are shared recordings of a byte-identical class whose
+	// answers could not be uniquely paired from the recording; served in
+	// recorded order without failing or counting as proven.
+	orderAssumed map[string]bool
+	// orderAssumedTests are tests that consumed an orderAssumed recording.
+	orderAssumedTests map[string]bool
 }
 
 // charge charges test with call.
@@ -654,7 +730,8 @@ func (p *exactPlan) settleShares(keys *models.LogKeySession, results []models.Te
 		}
 	}
 	s := &settlement{keys: keys, p: p, sp: sp, lookup: lookup, ran: map[string]bool{}, charges: map[string]*shareCharge{},
-		shares: models.SetShares{State: models.SharesComplete}, resolved: map[string]bool{}, ambiguous: map[string]bool{}}
+		shares: models.SetShares{State: models.SharesComplete}, resolved: map[string]bool{}, ambiguous: map[string]bool{},
+		recordedPaired: map[string]string{}, orderAssumed: map[string]bool{}, orderAssumedTests: map[string]bool{}}
 	for _, r := range results {
 		if r.Status != models.TestStatusIgnored {
 			s.ran[r.TestCaseID] = true
@@ -787,6 +864,70 @@ func (p *exactPlan) settleShares(keys *models.LogKeySession, results []models.Te
 				continue
 			}
 			sort.Strings(class)
+			// Check whether all mocks in class are candidates that were
+			// consumed cleanly (no retries, no learned noise) and recorded
+			// test responses are available:
+			//   1. Unique bijection from recorded responses => proven (pinned).
+			//   2. Byte-identical requests (len(L) == 0) with no unique
+			//      pairing => serve in recorded order and label 'order assumed'
+			//      (not failed, not counted as proven).
+			allCand, allConsumed, anyLearned := true, true, false
+			testSet := map[string]bool{}
+			for _, n := range class {
+				if !isCand(n) {
+					allCand = false
+				}
+				t, ok := consumer[n]
+				if !ok || retried[n] {
+					allConsumed = false
+				} else {
+					testSet[t] = true
+					if learnedOn(state[n]) {
+						anyLearned = true
+					}
+				}
+				if g, ok := sp.conc.group(n); ok {
+					for _, gt := range g.Tests {
+						testSet[gt] = true
+					}
+				}
+			}
+			if allCand && allConsumed && !anyLearned && len(sp.recordedResp) > 0 {
+				// First check if shareConcurrent already uniquely pre-paired all
+				// members of class from the recording.
+				allPrePaired := true
+				for _, n := range class {
+					if sp.prePaired[n] == "" {
+						allPrePaired = false
+						break
+					}
+				}
+				if allPrePaired {
+					for _, n := range class {
+						s.recordedPaired[n] = sp.prePaired[n]
+					}
+					continue
+				}
+				// Otherwise attempt exact unique pairing from the RECORDING only.
+				classTests := keysSorted(testSet)
+				if len(classTests) == len(class) {
+					if pairing, ok := pairClassFromRecording(class, classTests, sp.info, sp.recordedResp); ok {
+						for _, n := range class {
+							s.recordedPaired[n] = pairing[n]
+						}
+						continue
+					}
+				}
+				// No unique pairing from recording: if requests are byte-identical
+				// (exact match, len(L) == 0), serve in recorded order and label
+				// the tests 'order assumed' instead of failing or claiming proven.
+				if len(L) == 0 {
+					for _, n := range class {
+						s.orderAssumed[n] = true
+					}
+					continue
+				}
+			}
 			for _, n := range class {
 				classNote[n] = class
 				if isCand(n) {
@@ -953,6 +1094,15 @@ func (p *exactPlan) settleShares(keys *models.LogKeySession, results []models.Te
 			}
 		case notOwn[n]:
 			s.move(n, t, models.MockEntryUnresolvedUnproven)
+		case s.orderAssumed[n] && consumed:
+			s.move(n, t, models.MockEntryUnresolvedOrderAssumed)
+			s.orderAssumedTests[t] = true
+		case s.recordedPaired[n] != "":
+			if s.shares.Pins == nil {
+				s.shares.Pins = map[string]string{}
+			}
+			s.shares.Pins[n] = s.recordedPaired[n]
+			s.resolved[n] = true
 		case consumed:
 			if s.shares.Pins == nil {
 				s.shares.Pins = map[string]string{}
@@ -969,11 +1119,11 @@ func (p *exactPlan) settleShares(keys *models.LogKeySession, results []models.Te
 			}
 		}
 	}
-	// Every candidate ends pinned, shared, or with a charged test: no test
-	// the settlement did not charge keeps a call it did not make.
+	// Every candidate ends pinned, shared, order-assumed, or with a charged
+	// test: no test the settlement did not charge keeps a call it did not make.
 	for _, n := range cands {
 		if s.resolved[n] {
-			if mv, ok := s.shares.Moves[n]; ok && s.charges[mv.To] == nil {
+			if mv, ok := s.shares.Moves[n]; ok && mv.Marker != models.MockEntryUnresolvedOrderAssumed && s.charges[mv.To] == nil {
 				sp.settled = models.SetShares{State: models.SharesIncomplete, Why: n + " would stay with " + mv.To + ", which made no call of it and was not charged"}
 				return nil
 			}
@@ -1029,6 +1179,14 @@ func (s *settlement) apply(results []models.TestResult) []string {
 			r.FailureInfo.Category = appendCategoryUnique(r.FailureInfo.Category, models.DependencyMissing)
 		}
 		charged = append(charged, t)
+	}
+	for t := range s.orderAssumedTests {
+		for j := range results {
+			if results[j].TestCaseID != t || results[j].Status == models.TestStatusIgnored {
+				continue
+			}
+			results[j].OrderAssumed = true
+		}
 	}
 	return charged
 }
@@ -1150,7 +1308,14 @@ func (p *exactPlan) annotateConcurrent(keys *models.LogKeySession, results []mod
 		}
 		for _, name := range keysSorted(sp.conc.entries) {
 			e := sp.conc.entries[name]
-			if e.listedBy != test || e.entry.Unresolved != models.MockEntryUnresolvedAmbiguous {
+			if e.listedBy != test {
+				continue
+			}
+			if e.entry.Unresolved == models.MockEntryUnresolvedOrderAssumed {
+				r.OrderAssumed = true
+				continue
+			}
+			if e.entry.Unresolved != models.MockEntryUnresolvedAmbiguous {
 				continue
 			}
 			s := &settlement{keys: keys, sp: sp, lookup: lookup}

@@ -785,6 +785,12 @@ type outsideState struct {
 	spendMu sync.Mutex
 	// spent holds the names consumed: the first consume of one wins.
 	spent sync.Map
+	// poolStartupSpent holds the names of background pool recordings with
+	// ConsumeCursorSaturate that answered between tests / at startup via a
+	// non-evicting door (MarkMockAsUsed): they stay available between tests
+	// for cursor saturation (poll #4) while being spent inside open tests so
+	// an open test never reuses a spent startup recording.
+	poolStartupSpent sync.Map
 	// inTests holds the names of the worker scope's recordings consumed in
 	// a test's window: each answers at most one call in the windows of the
 	// staging. The windows read it alone for the worker scope (spent does
@@ -856,8 +862,14 @@ func outsideSpent(st *outsideState, series *seriesIndex, trails *map[string]stri
 		}
 		return false
 	}
-	_, spent := st.spent.Load(name)
-	return spent
+	if _, spent := st.spent.Load(name); spent {
+		return true
+	}
+	if windowed {
+		_, spent := st.poolStartupSpent.Load(name)
+		return spent
+	}
+	return false
 }
 
 func (st *outsideState) lookupStaged(name string) *models.Mock {
@@ -1060,6 +1072,7 @@ func (m *MockManager) RestartExactKey(key string, names []string) {
 		st.spendMu.Lock()
 		for _, n := range names {
 			st.spent.Delete(n)
+			st.poolStartupSpent.Delete(n)
 			st.inTests.Delete(n)
 			st.trailUsed.Delete(n)
 			st.deliveryUsed.Delete(n)
@@ -1182,6 +1195,41 @@ func (m *MockManager) consumeBetween(mk *models.Mock) (verdict exactVerdict, fir
 	if !was {
 		st.betweenN.Add(1)
 	}
+	st.spendMu.Unlock()
+	return exactServed, !was
+}
+
+// consumePoolStartupSaturate records a non-evicting startup/between-test
+// consume of a background pool recording with ConsumeCursorSaturate: it stays
+// available between tests for cursor saturation (e.g. GET /status poll #4)
+// while marking mk spent inside open test windows (poolStartupSpent) so an
+// open test cannot reuse a spent startup recording.
+func (m *MockManager) consumePoolStartupSaturate(mk *models.Mock) (verdict exactVerdict, first bool) {
+	st := m.outsideNow()
+	if st == nil {
+		return exactRefused, false
+	}
+	staged := m.resolveOutsideStaged(st, mk)
+	if staged == nil || staged.Kind != mk.Kind || !staged.Spec.ReqTimestampMock.Equal(mk.Spec.ReqTimestampMock) ||
+		!staged.Spec.ResTimestampMock.Equal(mk.Spec.ResTimestampMock) {
+		return exactRefused, false
+	}
+	series := m.exact.poolSeries.Load()
+	trails := m.exact.poolTrails.Load()
+	once := answersOnceIn(trails, series, mk.Name)
+	deliv := !series.has(mk.Name) && (models.IsMessageDelivery(staged) || models.IsMessageDelivery(mk))
+	st.spendMu.Lock()
+	if outsideSpent(st, series, trails, mk.Name, false, false) {
+		st.spendMu.Unlock()
+		return exactRefused, false
+	}
+	if once {
+		st.trailUsed.Store(mk.Name, true)
+	}
+	if deliv {
+		st.deliveryUsed.Store(mk.Name, true)
+	}
+	_, was := st.poolStartupSpent.LoadOrStore(mk.Name, true)
 	st.spendMu.Unlock()
 	return exactServed, !was
 }
@@ -3680,19 +3728,17 @@ func (v *exactView) inSharedPool(mk *models.Mock) bool {
 // entry names served to every test (models.Mock.DeclaredSessionCall): spent
 // once, it would answer one test.
 func (v *exactView) spendsAsPool(mk *models.Mock) bool {
-	if mk == nil || mk.IsProtocolPhase() || mk.IsAsync() || mk.DeclaredSessionCall() {
-		return false
-	}
-	// Between tests / at startup (v.test == ""), a background pool recording
-	// tagged ConsumeCursorSaturate (stateful poller such as GET /status)
-	// advances on its background cursor and saturates on the last recorded
-	// answer; spending it on non-evicting MarkMockAsUsed would evict the last
-	// answer before saturation. Inside an open test (v.test != ""), undeclared
-	// pool recordings stay single-use as before.
-	if v.test == "" && v.bg.inPool(mk.Name) && mk.TestModeInfo.Consume == models.ConsumeCursorSaturate && mk.StatesLifetime() && !models.IsMessageDelivery(mk) {
-		return false
-	}
-	return v.bg.inPool(mk.Name) || v.inSharedPool(mk)
+	return mk != nil && (v.bg.inPool(mk.Name) || v.inSharedPool(mk)) && !mk.IsProtocolPhase() && !mk.IsAsync() && !mk.DeclaredSessionCall()
+}
+
+// saturatesPoolBetween reports whether mk is a background pool recording with
+// ConsumeCursorSaturate (stateful poller such as GET /status) consumed between
+// tests / at startup (v.test == "" && !windowed) via a non-evicting door: it
+// stays available between tests for cursor saturation while being marked spent
+// for open test windows (poolStartupSpent).
+func (v *exactView) saturatesPoolBetween(mk *models.Mock, windowed bool) bool {
+	return !windowed && v.test == "" && mk != nil && !mk.IsProtocolPhase() && !mk.IsAsync() && !mk.DeclaredSessionCall() &&
+		v.bg.inPool(mk.Name) && mk.TestModeInfo.Consume == models.ConsumeCursorSaturate && mk.StatesLifetime() && !models.IsMessageDelivery(mk)
 }
 
 // isWorker reports whether name is one of the set's worker-scope mocks the
@@ -4742,6 +4788,26 @@ func (m *MockManager) exactConsumeIn(v *exactView, mk *models.Mock, evicts bool,
 		}
 		return exactServed, nil, func() { m.noteExactReusableUsed(mk) }
 	}
+	if !evicts && v.saturatesPoolBetween(mk, windowed) {
+		v.mu.Lock()
+		if wait := v.closedWait(); wait != nil {
+			v.mu.Unlock()
+			return exactRefused, wait, nil
+		}
+		verdict, first := m.consumePoolStartupSaturate(mk)
+		v.mu.Unlock()
+		if verdict != exactServed {
+			return verdict, nil, nil
+		}
+		if first {
+			m.takeLocked(integrations.Take{Mock: m.stagedRecording(mk), How: integrations.TakeSpent, Gen: v.round, Test: v.test})
+			return exactPass, nil, func() {
+				m.noteExactSpent(mk)
+				m.noteBackgroundSpent(mk, models.RepeatBackgroundPool)
+			}
+		}
+		return exactPass, nil, nil
+	}
 	worker := v.spendsInTests(mk, windowed)
 	bootDelivery := v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk)
 	if !evicts && !worker && !v.spendsAsPool(mk) && !bootDelivery {
@@ -5081,14 +5147,19 @@ func (m *MockManager) SequenceView() (integrations.SequenceView, bool) {
 // background rules, which offers it the whole pool) never fixes what the
 // declaration serves.
 func (m *MockManager) sequenceViewOf(v *exactView) integrations.SequenceView {
-	sv := integrations.SequenceView{Cursor: viewCursor{m: m, v: v}, Test: v.test, Start: v.winStart, End: v.winEnd}
+	sv := integrations.SequenceView{
+		Cursor: viewCursor{m: m, v: v},
+		Test:   v.test,
+		Start:  v.winStart,
+		End:    v.winEnd,
+		Offers: func(mk *models.Mock) bool { return mk != nil && (v.holds(mk.Name) || v.showsStatic(mk)) },
+	}
 	if v.test != "" && len(v.worker) > 0 {
 		sv.Worker = func(mk *models.Mock) bool { return mk != nil && !mk.IsProtocolPhase() && v.isWorker(mk.Name) }
 		sv.Between = windowsCursor{m: m}
 	}
 	if v.declared != nil && len(v.declared.names) > 0 {
 		sv.Declared = func(mk *models.Mock) bool { return mk != nil && !mk.IsProtocolPhase() && v.declaredInPool(mk) }
-		sv.Offers = func(mk *models.Mock) bool { return mk != nil && (v.holds(mk.Name) || v.showsStatic(mk)) }
 	}
 	return sv
 }

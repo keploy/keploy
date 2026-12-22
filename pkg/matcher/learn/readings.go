@@ -2118,7 +2118,7 @@ func unaccountedWith(dc *DriftCache, v *valueDrift, at time.Time, served []Earli
 	word := v.wordOf
 	held := dc.wordsHeld(v, keep, raw)
 	return v.eachChanged(func(i int, t string, recorded bool) string {
-		shortSub := skipShort && (recorded && v.chanceShortSubPart(t, v.rec) || !recorded && v.chanceShortSubPart(t, v.live))
+		shortSub := skipShort && (recorded && v.chanceShortSubPart(t, v.rec, true) || !recorded && v.chanceShortSubPart(t, v.live, false))
 		for _, e := range served {
 			// The run's exchange (Earlier.Run) is an earlier place of every
 			// test of the set: the set's start-up's, or an earlier test's
@@ -2287,7 +2287,7 @@ func givenWhyWith(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier,
 		if op.unread != "" {
 			return op.unread
 		}
-		if skipShort && (recorded && v.chanceShortSubPart(t, v.rec) || !recorded && v.chanceShortSubPart(t, v.live)) {
+		if skipShort && (recorded && v.chanceShortSubPart(t, v.rec, true) || !recorded && v.chanceShortSubPart(t, v.live, false)) {
 			return ""
 		}
 		for _, g := range op.words {

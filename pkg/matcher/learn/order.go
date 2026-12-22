@@ -380,9 +380,19 @@ const unnamedWhy = "no path names this field alone: its key holds '.', '[' or ']
 // could not read; "" where none may.
 func (dc *decider) unreadByWords(rec, live Leaf) string {
 	var c valueChange
-	for i, e := range dc.byWords {
-		if i == 0 {
-			c = dc.dr.changeOf(rec, live)
+	cRead := false
+	for _, e := range dc.byWords {
+		if e.unreadBinary != nil {
+			if e.unreadBinary.blocksLeaf(rec, live) {
+				if e.unreadBinary.holdsObjectIDLeaf(rec, live) {
+					return unreadName(e.Mock, e) + " (" + binaryObjectIDHeldWhy + ")"
+				}
+				return unreadName(e.Mock, e) + " (" + e.Unread + ")"
+			}
+			continue
+		}
+		if !cRead {
+			c, cRead = dc.dr.changeOf(rec, live), true
 		}
 		if e.unreadWords.mayHold(c) {
 			return unreadName(e.Mock, e) + " (" + e.Unread + ")"

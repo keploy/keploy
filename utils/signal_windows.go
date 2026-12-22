@@ -70,10 +70,12 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 	// the process can be created suspended inside the ConPTY, instrumented,
 	// and resumed synchronously before we wait on it.
 	conOut := os.Stdout
+	tee := o.outputTee
 	if ChildOutputSuppressed(ctx) {
 		conOut = nil
+		tee = CombineOutputTee(o.outputTee, ChildOutputCapture(ctx))
 	}
-	sess, osProc, err := startInConPTY(logger, cmd, kind, stdin, conOut, o.outputTee)
+	sess, osProc, err := startInConPTY(logger, cmd, kind, stdin, conOut, tee)
 	if err != nil {
 		return CmdError{Type: Init, Err: err}
 	}

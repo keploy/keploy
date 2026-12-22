@@ -282,9 +282,25 @@ func runPostRecordLearnRound(logger *zap.Logger, cfg *config.Config, serviceFact
 	logger.Info("running post-record learn round to learn dynamic fields for exact replay")
 	// Suppress child application stdout/stderr during the post-record learn
 	// round so keploy record's stdout contains only the recording session's
-	// application output.
-	if err := replayer.Start(utils.WithSuppressChildOutput(learnCtx)); err != nil && learnCtx.Err() == nil {
-		logger.Warn("post-record learn round finished with error", zap.Error(err))
+	// application output, while buffering the last 16 KiB so a crash-looping
+	// or failing learn round surfaces WHY the application failed.
+	learnOut := utils.NewChildOutputTail(16 << 10)
+	learnRunCtx := utils.WithChildOutputCapture(utils.WithSuppressChildOutput(learnCtx), learnOut)
+	learnErr := replayer.Start(learnRunCtx)
+	if learnErr != nil && learnCtx.Err() == nil {
+		logger.Warn("post-record learn round finished with error", zap.Error(learnErr))
+	}
+
+	failSummary := learnRoundFailureSummary(reportsDir, beforeReports)
+	if (learnErr != nil || failSummary != "") && learnCtx.Err() == nil {
+		if tail := learnOut.String(); tail != "" {
+			logger.Warn("post-record learn round did not pass; surfacing captured application output",
+				zap.String("reason", failSummary),
+				zap.String("app_output", tail))
+		} else if failSummary != "" {
+			logger.Warn("post-record learn round did not pass",
+				zap.String("reason", failSummary))
+		}
 	}
 
 	// Persist learned response body and header noise from the ephemeral learn
@@ -310,6 +326,63 @@ func runPostRecordLearnRound(logger *zap.Logger, cfg *config.Config, serviceFact
 			}
 		}
 	}
+}
+
+// learnRoundFailureSummary inspects ephemeral test-run reports created by the
+// post-record learn round and returns a concise summary when any test-set
+// finished with a non-PASSED status (e.g. APP_HALTED, FAULT_USER_APP,
+// INTERNAL_ERR, FAILED), or "" when all new reports passed (or none exist).
+func learnRoundFailureSummary(reportsDir string, beforeReports map[string]struct{}) string {
+	entries, err := os.ReadDir(reportsDir)
+	if err != nil {
+		return ""
+	}
+	type learnReportDoc struct {
+		Name            string `yaml:"name"`
+		Status          string `yaml:"status"`
+		NotJudgedReason string `yaml:"not_judged_reason"`
+	}
+	var failures []string
+	for _, ae := range entries {
+		if !ae.IsDir() || !strings.HasPrefix(ae.Name(), "test-run-") {
+			continue
+		}
+		if _, existed := beforeReports[ae.Name()]; existed {
+			continue
+		}
+		runDir := filepath.Join(reportsDir, ae.Name())
+		files, fErr := os.ReadDir(runDir)
+		if fErr != nil {
+			continue
+		}
+		for _, f := range files {
+			if f.IsDir() || !strings.HasSuffix(f.Name(), "-report.yaml") {
+				continue
+			}
+			data, rErr := os.ReadFile(filepath.Join(runDir, f.Name()))
+			if rErr != nil {
+				continue
+			}
+			var doc learnReportDoc
+			if yErr := yaml.Unmarshal(data, &doc); yErr != nil {
+				continue
+			}
+			status := strings.TrimSpace(doc.Status)
+			if status == "" || status == "PASSED" {
+				continue
+			}
+			label := strings.TrimSpace(doc.Name)
+			if label == "" {
+				label = strings.TrimSuffix(f.Name(), "-report.yaml")
+			}
+			part := label + ": " + status
+			if reason := strings.TrimSpace(doc.NotJudgedReason); reason != "" {
+				part += " (" + reason + ")"
+			}
+			failures = append(failures, part)
+		}
+	}
+	return strings.Join(failures, "; ")
 }
 
 // learnRoundAPITimeout computes a safe per-test API timeout for the

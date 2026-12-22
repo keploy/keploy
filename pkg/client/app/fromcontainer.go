@@ -486,8 +486,13 @@ func (a *App) streamContainerLogs(ctx context.Context) <-chan struct{} {
 		outDst := io.Writer(os.Stdout)
 		errDst := io.Writer(os.Stderr)
 		if utils.ChildOutputSuppressed(ctx) {
-			outDst = io.Discard
-			errDst = io.Discard
+			if capW := utils.ChildOutputCapture(ctx); capW != nil {
+				outDst = capW
+				errDst = capW
+			} else {
+				outDst = io.Discard
+				errDst = io.Discard
+			}
 		}
 		if tty {
 			_, err = io.Copy(outDst, logs)

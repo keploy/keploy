@@ -321,7 +321,7 @@ func (e Earlier) Words() *RequestWords {
 // could not read that keeps its words (Earlier.unreadWords).
 func unreadWordsIn(served []Earlier) bool {
 	for _, e := range served {
-		if e.unreadWords != nil {
+		if e.unreadWords != nil || e.unreadBinary != nil {
 			return true
 		}
 	}
@@ -330,13 +330,21 @@ func unreadWordsIn(served []Earlier) bool {
 
 // requestUnreadOf is requestUnread of served for one value's change from r
 // to l: a client test's request keploy could not read whose words cannot
-// hold the change (mayHold) is no source of it, and the value is read
-// as it is where that request never came.
+// hold the change (mayHold), or a binary test request body that does not hold
+// a drifted 24-hex ObjectID (blocksLeaf), is no source of it, and the value is
+// read as it is where that request never came.
 func (dc *DriftCache) requestUnreadOf(served []Earlier, r, l Leaf) string {
 	var c valueChange
 	read := false
 	for _, e := range served {
-		if e.unreadWords != nil {
+		if e.unreadBinary != nil {
+			if !e.unreadBinary.blocksLeaf(r, l) {
+				continue
+			}
+			if e.unreadBinary.holdsObjectIDLeaf(r, l) {
+				return unreadRequestWhy(binaryObjectIDHeldWhy)
+			}
+		} else if e.unreadWords != nil {
 			if !read {
 				c, read = dc.changeOf(r, l), true
 			}

@@ -78,6 +78,14 @@ func hasOnDiskMocksFile(basePath, testSetID string) bool {
 	return false
 }
 
+func hasOnDiskTestSetDir(basePath, testSetID string) bool {
+	if basePath == "" || testSetID == "" {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(basePath, testSetID))
+	return err == nil && st.IsDir()
+}
+
 // maybeMigrateLegacyTestSet checks whether testSetID is an unmarked legacy
 // recording (its mappings.yaml lacks models.RecordedWithS12Routing, or it is
 // an instrumented on-disk recording with no mappings.yaml at all) and, when
@@ -106,8 +114,17 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 		if !r.instrument || !hasOnDiskMocksFile(r.config.Path, testSetID) || hasLegacyMigrationMarker(r.config.Path, testSetID) {
 			return
 		}
-	} else if m.WasRecordedWith(models.RecordedWithS12Routing) || m.WasRecordedWith(models.RecordedWithProvenMigrated) {
-		return
+	} else {
+		if m.WasRecordedWith(models.RecordedWithS12Routing) || m.WasRecordedWith(models.RecordedWithProvenMigrated) {
+			return
+		}
+		// A mockless on-disk test set (e.g. recorded with --disableAutoReplay
+		// so mappings.yaml exists without s12-routing, and no mocks file exists
+		// on disk) has no mocks to learn or migrate; running a second pass of
+		// the app would only duplicate side-effects such as clock reads.
+		if hasOnDiskTestSetDir(r.config.Path, testSetID) && !hasOnDiskMocksFile(r.config.Path, testSetID) {
+			return
+		}
 	}
 	r.migratedSets[testSetID] = true
 

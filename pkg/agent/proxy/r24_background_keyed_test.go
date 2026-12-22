@@ -115,4 +115,52 @@ func TestR24_S12StartupSaturatingPollerStaysAliveBetweenTests(t *testing.T) {
 	if mm.MarkMockAsUsed(*inTestPool) {
 		t.Fatal("expected second in-test MarkMockAsUsed(in-test-pool) to be refused (single-use inside open test)")
 	}
+	// A startup pool mock consumed before test-1 opened must NOT be reused inside test-1.
+	if mm.MarkMockAsUsed(*p1) {
+		t.Fatal("expected startup-spent pool mock poll-1 to be refused inside open test-1")
+	}
+}
+
+// TestR25_SequenceViewAlwaysPopulatesOffers verifies that SequenceView().Offers
+// is populated even when no sessionCalls are declared, so bandWalk excludes
+// unoffered per-test recordings (such as test-1's GET /status in E7) when
+// saturating startup polls before test-1 opens.
+func TestR25_SequenceViewAlwaysPopulatesOffers(t *testing.T) {
+	base := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	mk := func(name string, offset time.Duration) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
+				ReqTimestampMock: base.Add(offset),
+				ResTimestampMock: base.Add(offset + time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime: models.LifetimePerTest,
+				Consume:  models.ConsumeCursorSaturate,
+			},
+		}
+	}
+	boot1 := mk("boot-1", 1*time.Second)
+	boot2 := mk("boot-2", 2*time.Second)
+	test1 := mk("test-1-status", 3*time.Second)
+
+	mm := stagedManager(t, []*models.Mock{test1}, []*models.Mock{boot1, boot2})
+	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"boot-1", "boot-2"}, nil)
+	mm.ServeExactPool(models.PoolKeyNone, []string{"boot-1", "boot-2"})
+
+	sv, ok := mm.SequenceView()
+	if !ok {
+		t.Fatal("expected SequenceView to be active under exact serving")
+	}
+	if sv.Offers == nil {
+		t.Fatal("SequenceView().Offers is nil without sessionCalls; bandWalk cannot filter out unoffered per-test mocks during startup saturation")
+	}
+	if !sv.Offers(boot1) || !sv.Offers(boot2) {
+		t.Fatal("expected startup pool mocks boot-1 and boot-2 to be offered in pool view")
+	}
+	if sv.Offers(test1) {
+		t.Fatal("expected test-1's own mock not to be offered in startup pool view")
+	}
 }

@@ -100,6 +100,25 @@ type ServeWindow struct {
 	split bool
 }
 
+// ServeInWindow is how the agent serves m, a mock of the set's per-test pool
+// (session false) or its session pool (session true), while w is open.
+//
+// The session pool's mocks all go to the session pool, unless the filter
+// leaves one out; the per-test pool's go where the filter routes them.
+func ServeInWindow(m *models.Mock, session bool, w ServeWindow) WindowServe {
+	if m == nil {
+		return NotServed
+	}
+	if session {
+		w.InFlightFrom, w.StrictWindow, w.Recorded, w.Windows = time.Time{}, false, nil, nil
+		if serveRuleOf(m, w).serve() == NotServed {
+			return NotServed
+		}
+		return ServedSession
+	}
+	return serveRuleOf(m, w).serve()
+}
+
 // StageInWindow is how the mock manager stages m, a mock of the per-test slice
 // it is handed, as window w opens (MockManager.SetMocksWithWindow): the pool
 // ServeInWindow names, by the same rule (serveRuleOf), so that the manager

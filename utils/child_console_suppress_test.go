@@ -61,3 +61,44 @@ func TestSetChildConsoleSuppressedFeedsTeeWithoutConsole(t *testing.T) {
 	}
 	cc2.Exited()
 }
+
+func TestChildOutputTailAndCaptureContext(t *testing.T) {
+	if ChildOutputCapture(context.Background()) != nil {
+		t.Fatal("background context must have nil capture writer")
+	}
+	tail := NewChildOutputTail(16)
+	ctx := WithChildOutputCapture(WithSuppressChildOutput(context.Background()), tail)
+	if ChildOutputCapture(ctx) != tail {
+		t.Fatal("WithChildOutputCapture did not attach tail writer")
+	}
+	_, _ = tail.Write([]byte("0123456789"))
+	if got := tail.String(); got != "0123456789" {
+		t.Fatalf("short write = %q, want %q", got, "0123456789")
+	}
+	_, _ = tail.Write([]byte("ABCDEFGHIJ"))
+	got := tail.String()
+	if !strings.HasPrefix(got, "...(truncated)...\n") || !strings.HasSuffix(got, "456789ABCDEFGHIJ") {
+		t.Fatalf("truncated tail = %q, want truncated suffix 456789ABCDEFGHIJ", got)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	capTail := NewChildOutputTail(4096)
+	cmd := exec.Command("sh", "-c", "echo boot-ok; echo 'fatal: db connection refused' >&2")
+	cc, err := SetChildConsoleSuppressed(cmd, CombineOutputTee(nil, capTail))
+	if err != nil {
+		t.Fatalf("SetChildConsoleSuppressed: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		cc.Started()
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	cc.Started()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("cmd.Wait: %v", err)
+	}
+	cc.Exited()
+	if out := capTail.String(); !strings.Contains(out, "fatal: db connection refused") || !strings.Contains(out, "boot-ok") {
+		t.Fatalf("captured suppressed output = %q, want both stdout and stderr lines", out)
+	}
+}

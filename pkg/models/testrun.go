@@ -290,6 +290,11 @@ type TestResult struct {
 	// and, when active, the instant the application's clock was frozen to.
 	// Absent when not recorded.
 	ClockFreeze *ClockFreezeInfo `json:"clock_freeze,omitempty" yaml:"clock_freeze,omitempty"`
+	// OrderAssumed reports that this test relied on recorded order to resolve
+	// an ambiguous overlapping-test mock class whose recorded responses did
+	// not uniquely pair each answer with its test. When true, the test is
+	// labeled "order assumed": not failed, and not counted as proven.
+	OrderAssumed bool `json:"order_assumed,omitempty" yaml:"order_assumed,omitempty" bson:"order_assumed,omitempty"`
 }
 
 // AppliedTransform records one declarative replay transform applied during a

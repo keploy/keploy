@@ -899,13 +899,15 @@ func testRequestOf(run *templates.Run, tc *models.TestCase, keployPath string) *
 		// A body kept as its bytes (BodyRaw) is read by those bytes, so a
 		// binary one is refused for its media type as before (learn's
 		// bodyUnread). Kept as its client sent it under a Content-Encoding,
-		// inline or beside the test case, it is still encoded: its bytes are
-		// not the words the application was given.
+		// inline or beside the test case, it stays marked unread for general
+		// text learning while still carrying its wire parts (within
+		// maxTestRequest) so learn.GivenRequest can decode supported
+		// Content-Encodings when checking minted ObjectIDs.
 		if rec.BodyUndecoded {
 			for k, v := range rec.Header {
 				if strings.EqualFold(k, "Content-Encoding") && strings.TrimSpace(v) != "" && !strings.EqualFold(strings.TrimSpace(v), "identity") {
 					out.Unread = "its body is kept as its client sent it, still encoded (Content-Encoding " + strconv.Quote(v) + "), which keploy does not read for a test's request"
-					return out
+					break
 				}
 			}
 		}

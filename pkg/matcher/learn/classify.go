@@ -157,6 +157,14 @@ type Earlier struct {
 	// value whose change they cannot hold (RequestWords.mayHold) reads
 	// the place as no source of it, not as unread (requestUnreadOf).
 	unreadWords *RequestWords
+	// unreadBinary, of a test case's request whose body is binary (GivenRequest),
+	// holds the decoded recorded and live body bytes (after decoding declared
+	// Content-Encoding) plus non-body parts when complete and decodable. Used
+	// ONLY to check whether a drifted 24-hex ObjectID was given by the client
+	// (as 24-hex ASCII, 12 raw bytes, or base64 of those 12 bytes). Every
+	// non-ObjectID change and every missing/truncated/undecodable body still
+	// fails closed as Unread.
+	unreadBinary *binaryRequestBody
 	// coming, of an incoming place whose body was still coming as the place
 	// was read (Tracker.IncomingComing; Unread is then ComingUnread), is what
 	// keploy read of the request as it arrived and the words of its body
@@ -4510,7 +4518,7 @@ func appearedInWith(dc *DriftCache, v *valueDrift, at time.Time, served []Earlie
 				if w == recorded {
 					return p, true
 				}
-				if skipShort && v.chanceShortSubPart(w, recorded) && !rawHoldsLiveGain(x, v) {
+				if skipShort && v.chanceShortSubPart(w, recorded, true) && !rawHoldsLiveGain(x, v) {
 					continue
 				}
 				if !parted {
@@ -6076,15 +6084,70 @@ func (d *valueDrift) readIDParts(forms [][2]string) {
 // runs are never suppressed.
 const minSubPartLen = 3
 
+// instantWordSet returns whether any instant span covers all of s, and the
+// set of isWord tokens inside every instant span of s.
+func instantWordSet(s string) (whole bool, words map[string]bool) {
+	spans := instantSpans(s)
+	if len(spans) == 0 {
+		return false, nil
+	}
+	words = map[string]bool{}
+	for _, sp := range spans {
+		if sp.start == 0 && sp.end == len(s) {
+			whole = true
+		}
+		for w := range tokensBy(s[sp.start:sp.end], isWord) {
+			words[w] = true
+		}
+	}
+	return whole, words
+}
+
+func (v *valueDrift) inInstantToken(t string, recorded bool) bool {
+	if len(v.instants) == 0 {
+		return false
+	}
+	s := v.rec
+	if !recorded {
+		s = v.live
+	}
+	_, words := instantWordSet(s)
+	return words[t]
+}
+
+func isClockToken(part string, recorded bool, cs clockSet) bool {
+	if clockSide(part, recorded, []clockSet{cs}) {
+		return true
+	}
+	for w := range tokensBy(part, isWord) {
+		if clockSide(w, recorded, []clockSet{cs}) {
+			return true
+		}
+	}
+	return false
+}
+
 func (v *valueDrift) hasMultipleChangedWords() bool {
-	if v.decoded || len(v.instants) > 0 || len(v.lost) == 0 || len(v.gained) == 0 {
+	if v.clock.whole || len(v.lost) == 0 || len(v.gained) == 0 {
 		return false
 	}
 	recSet := tokensBy(v.rec, isWord)
 	liveSet := tokensBy(v.live, isWord)
+	if (v.decoded || len(v.instants) > 0) && (len(recSet) < 4 || len(liveSet) < 4) {
+		return false
+	}
+	var recInstWords, liveInstWords map[string]bool
+	if len(v.instants) > 0 {
+		recWhole, rw := instantWordSet(v.rec)
+		liveWhole, lw := instantWordSet(v.live)
+		if recWhole || liveWhole {
+			return false
+		}
+		recInstWords, liveInstWords = rw, lw
+	}
 	recChanged := 0
 	for t := range recSet {
-		if !liveSet[t] && !clockWord(t, true, v, v.clock) {
+		if !liveSet[t] && !isClockToken(t, true, v.clock) && !recInstWords[t] {
 			recChanged++
 			if recChanged >= 2 {
 				break
@@ -6096,7 +6159,7 @@ func (v *valueDrift) hasMultipleChangedWords() bool {
 	}
 	liveChanged := 0
 	for t := range liveSet {
-		if !recSet[t] && !clockWord(t, false, v, v.clock) {
+		if !recSet[t] && !isClockToken(t, false, v.clock) && !liveInstWords[t] {
 			liveChanged++
 			if liveChanged >= 2 {
 				return true
@@ -6106,8 +6169,17 @@ func (v *valueDrift) hasMultipleChangedWords() bool {
 	return false
 }
 
-func (v *valueDrift) chanceShortSubPart(part, whole string) bool {
-	return part != whole && utf8.RuneCountInString(part) < minSubPartLen && v.hasMultipleChangedWords()
+func (v *valueDrift) chanceShortSubPart(part, whole string, recorded bool) bool {
+	if part == whole || utf8.RuneCountInString(part) >= minSubPartLen {
+		return false
+	}
+	if isClockToken(part, recorded, v.clock) || v.inInstantToken(part, recorded) {
+		return false
+	}
+	if v.decoded && !tokensBy(whole, isWord)[part] {
+		return false
+	}
+	return v.hasMultipleChangedWords()
 }
 
 // rawHoldsLiveGain reports whether x was served with a stated live view that

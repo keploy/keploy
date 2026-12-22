@@ -1386,10 +1386,13 @@ func (h *HTTP) variableStage(ctx context.Context, input *req, mockDb integration
 		if commitCursor != nil {
 			commitCursor()
 		}
-		strict := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
-		if strict.absentNames != nil {
-			if exc := excusedAbsentHeaderNamesForStrict(ctx, served, input.header, liveHost(input), strict.header, strict.headerPats, strict.absentVerdictFor(served), strict.absentNameOK(), strict.effectiveAbsentBucket(ctx)); len(exc) > 0 {
-				strict.absentNames.RecordExcusedAbsentHeaderNames(served, exc)
+		if an, ok := mockDb.(integrations.AbsentNamesMatcher); ok {
+			bucket := absentHeaderBucketFrom(ctx)
+			if an.HasAbsentNames() || !bucket.Empty() {
+				strict := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+				if exc := excusedAbsentHeaderNamesForStrict(ctx, served, input.header, liveHost(input), strict.header, strict.headerPats, strict.absentVerdictFor(served), strict.absentNameOK(), strict.effectiveAbsentBucket(ctx)); len(exc) > 0 {
+					strict.absentNames.RecordExcusedAbsentHeaderNames(served, exc)
+				}
 			}
 		}
 		return varStage{served: served}, nil

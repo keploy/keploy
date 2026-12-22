@@ -2312,6 +2312,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// context. Harmless for today's two implementations, which ignore ctx, and
 	// a trap for the next one.
 	reportVerdict := func(ctx context.Context, tc *models.TestCase, res *models.TestResult) {
+		if r.legacyMigrating {
+			return
+		}
 		reporter, ok := r.hookImpl.(TestCaseReporter)
 		if !ok {
 			return
@@ -2917,6 +2920,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				if r.exact.share, err = newSharePlan(ctx, conc, workerScope, filtered, unfiltered); err != nil {
 					return nil, nil, err
 				}
+				r.exact.share.setRecordedResponses(testCases)
 				// keploy record's full round shares the recordings made while
 				// several tests' requests were open between those tests, when
 				// the agent serves them (models.ExactConcurrentHeader, read
@@ -6227,10 +6231,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// The evidence against each test, as the loop wrote it, before any hook can
 	// Snapshot the evidence before BeforeTestResult so no hook can clear it.
 	evidence := snapshotEvidence(testCaseResults)
-	err = r.hookImpl.BeforeTestResult(ctx, testRunID, testSetID, testCaseResults)
-	if err != nil {
-		stopReason := fmt.Sprintf("failed to run before test result hook: %v", err)
-		utils.LogError(r.logger, err, stopReason)
+	if !r.legacyMigrating {
+		err = r.hookImpl.BeforeTestResult(ctx, testRunID, testSetID, testCaseResults)
+		if err != nil {
+			stopReason := fmt.Sprintf("failed to run before test result hook: %v", err)
+			utils.LogError(r.logger, err, stopReason)
+		}
 	}
 	// the per-test verdicts, as the hook left them,
 	// drive the set: its counters, its status, and so the report, JUnit and the
@@ -6467,8 +6473,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			r.markNotJudged(testSetID)
 		case realRun != nil:
 			realListed = realListedBy(testCases, testCaseResults)
-			if h, ok := r.hookImpl.(RealRunHook); ok {
-				h.SetRealRun(testSetID, realRun, realListed)
+			if !r.legacyMigrating {
+				if h, ok := r.hookImpl.(RealRunHook); ok {
+					h.SetRealRun(testSetID, realRun, realListed)
+				}
 			}
 			if why := realSetFailure(realRun, realListed, realUsedBy(testCaseResults)); why != "" {
 				realWhy = why
@@ -7272,8 +7280,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		AbsentHeaderNamesUnsupported: r.absentHeaderNames.isUnsupported(),
 	}
 	reportCtx := context.WithoutCancel(runTestSetCtx)
-	if fin, ok := r.hookImpl.(TestReportAbsentHeadersFinalizer); ok {
-		fin.FinalizeAbsentHeadersReport(reportCtx, testSetID, testReport)
+	if !r.legacyMigrating {
+		if fin, ok := r.hookImpl.(TestReportAbsentHeadersFinalizer); ok {
+			fin.FinalizeAbsentHeadersReport(reportCtx, testSetID, testReport)
+		}
 	}
 	r.noteSetEnd(testReport)
 
