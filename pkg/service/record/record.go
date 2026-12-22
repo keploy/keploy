@@ -3168,7 +3168,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 			}
 			live.inSet(capture, set.id, set.windows)
 			// Skip curl generation for either form data requests or large body (>1MB)
-			if len(testCase.HTTPReq.Body) <= 1*1024*1024 && len(testCase.HTTPReq.Form) == 0 {
+			if len(testCase.HTTPReq.EffectiveBodyBytes()) <= 1*1024*1024 && len(testCase.HTTPReq.Form) == 0 {
 				testCase.Curl = pkg.MakeCurlCommand(testCase.HTTPReq)
 			}
 			domainSet.AddAll(telemetry.ExtractDomainsFromTestCase(testCase))

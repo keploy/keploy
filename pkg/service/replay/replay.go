@@ -3203,6 +3203,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			utils.LogError(r.logger, err, "failed to store mocks on agent")
 			return nil, nil, err
 		}
+		if obs, ok := r.hookImpl.(MocksStoredHook); ok {
+			obs.AfterMocksStored(ctx, testSetID)
+		}
 		perTestRegion = pkg.PerTestRegion(filtered)
 		if r.exactServing() {
 			r.exact = newExactPlanWithExcluded(expectedTestMockMappings, workerScope, passThroughMockNames, filtered, unfiltered)
@@ -9436,6 +9439,9 @@ func (r *Replayer) ensureAgentHoldsStoredMocks(ctx context.Context, testRunID, t
 		}
 		return fmt.Errorf("keploy-agent was replaced during the docker compose bring-up and re-registering test set %q's mocks failed at StoreMocks: %w", testSetID, err)
 	}
+	if obs, ok := r.hookImpl.(MocksStoredHook); ok {
+		obs.AfterMocksStored(ctx, testSetID)
+	}
 	if err := r.SendMockFilterParamsToAgent(ctx, []string{}, models.BaseTime, time.Now(), totalConsumedMocks, pkg.PerTestRegion(filteredMocks), useMappingBased, r.recordedSetShape(ctx, testSetID, testCases), nil); err != nil {
 		if exitErr := r.appExitFailure(ctx, testSetID, err); exitErr != nil {
 			return exitErr
@@ -11289,7 +11295,17 @@ func (r *Replayer) readMockErrors(ctx context.Context, test string) testMisses {
 	// test's end, so an answer recorded after test is written now, with the
 	// proven switch off too (models.WithTestEndRead).
 	calls, err := r.instrumentation.GetMockErrors(models.WithTestEndRead(ctx, test))
-	r.keptInside.add(calls)
+	// Record earlier-set misses in keptInside before takeEarlierSetCalls strips
+	// them from this test's read, and classify them alongside outside-test calls.
+	var earlierCalls []models.UnmatchedCall
+	for _, c := range calls {
+		if c.EarlierSet > 0 {
+			earlierCalls = append(earlierCalls, c)
+		}
+	}
+	if len(earlierCalls) > 0 {
+		r.keptInside.addOutsideTest(earlierCalls)
+	}
 	// A call an earlier set's test made is the run's, not this test's nor
 	// this set's (earlier_set_calls.go).
 	calls = r.takeEarlierSetCalls(calls)
@@ -11297,7 +11313,10 @@ func (r *Replayer) readMockErrors(ctx context.Context, test string) testMisses {
 	// a later test that none answered (its connection ended in this test),
 	// and a call made between the previous test and this one, are the set's,
 	// not this test's (before_set_calls.go).
-	calls = r.setCalls.takeOf(calls, test)
+	var takenOutside []models.UnmatchedCall
+	calls, takenOutside = r.setCalls.takeOfSplit(calls, test)
+	r.keptInside.addOutsideTest(takenOutside)
+	r.keptInside.add(calls)
 	// An answered call is no miss: it is the test's answer (TestResult.Answers).
 	calls, answers := splitAnswers(calls)
 	r.wholeSetIdx.enrichCalls(calls, test) //nolint:contextcheck // models.OnDiskView.Summary does not take a context

@@ -263,8 +263,9 @@ type tcsInfo struct {
 }
 
 func (ts *TestYaml) InsertTestCase(ctx context.Context, tc *models.TestCase, testSetID string, enableLog bool) error {
-	// Skip curl generation for either form data requests or large body (>1MB)
-	if len(tc.HTTPReq.Body) <= LargeBodyThreshold && len(tc.HTTPReq.Form) == 0 {
+	// Skip curl generation for either form data requests or large body (>1MB),
+	// a body kept as its bytes included
+	if len(tc.HTTPReq.EffectiveBodyBytes()) <= LargeBodyThreshold && len(tc.HTTPReq.Form) == 0 {
 		tc.Curl = pkg.MakeCurlCommand(tc.HTTPReq)
 	}
 	tcsInfo, err := ts.upsert(ctx, testSetID, tc)
@@ -1553,16 +1554,38 @@ func (ts *TestYaml) TakeFormPartsLeftOut() (parts []models.FormPartLeftOut, more
 	return parts, more
 }
 
+// contentEncoded reports whether headers name a Content-Encoding other than
+// identity.
+func contentEncoded(headers map[string]string) bool {
+	for k, v := range headers {
+		if strings.EqualFold(k, "Content-Encoding") {
+			v = strings.TrimSpace(v)
+			return v != "" && !strings.EqualFold(v, "identity")
+		}
+	}
+	return false
+}
+
 func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName string) error {
-	// 1. Offload large request body (>1MB) to assets directory
-	if len(tc.HTTPReq.Body) > LargeBodyThreshold {
+	// 1. Offload large request body (>1MB) to assets directory. A body kept as
+	// its bytes (BodyRaw) is offloaded the same way, as those bytes, and keeps
+	// BodyUndecoded, when its request carries no Content-Encoding: its asset is
+	// then the body the application gets, and the replay sends it as it is
+	// (pkg's prepareHTTPRequest). One still encoded under its Content-Encoding
+	// (one keploy could not decode, or a binary body kept as it came) stays in
+	// BodyRaw, as before: the stores that bring an offloaded body back
+	// (keploy/k8s-proxy storedform.InlineBodyRef, keploy/enterprise's sandbox)
+	// put its bytes in Body and do not read BodyUndecoded, so such a body would
+	// reach them refused, or as an empty body, where BodyRaw replays it.
+	if reqBody := tc.HTTPReq.EffectiveBodyBytes(); len(reqBody) > LargeBodyThreshold &&
+		(!tc.HTTPReq.BodyUndecoded || !contentEncoded(tc.HTTPReq.Header)) {
 		assetDir := filepath.Join(ts.TcsPath, testSetID, "assets", tcsName)
 		if err := yaml.MkdirAllInRecording(ts.TcsPath, assetDir, 0o755); err != nil {
 			utils.LogError(ts.logger, err, "failed to create assets directory for body", zap.String("path", assetDir))
 			return err
 		}
 		bodyPath := filepath.Join(assetDir, "body.txt")
-		bodyBytes := []byte(tc.HTTPReq.Body)
+		bodyBytes := reqBody
 		if err := yaml.WriteFileInRecording(ts.TcsPath, bodyPath, bodyBytes, 0o644); err != nil {
 			utils.LogError(ts.logger, err, "failed to write request body asset", zap.String("path", bodyPath))
 			return err
@@ -1577,6 +1600,7 @@ func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName st
 			Size: int64(len(bodyBytes)),
 		}
 		tc.HTTPReq.Body = "" // clear the body since it's now stored in assets
+		tc.HTTPReq.BodyRaw = nil
 		ts.logger.Debug("offloaded large request body to assets",
 			zap.String("testcase", tcsName),
 			zap.Int64("size", tc.HTTPReq.BodyRef.Size),

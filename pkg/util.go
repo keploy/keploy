@@ -3745,6 +3745,11 @@ func MakeCurlCommand(tc models.HTTPReq) string {
 			value := form.Values[0]
 			curl = curl + fmt.Sprintf("  --form '%s=%s' \\\n", key, value)
 		}
+	} else if tc.BodyUndecoded && len(tc.BodyRaw) > 0 {
+		// A body kept as its bytes may hold any byte, NUL included, which no
+		// shell argument carries: the command decodes it from base64 and curl
+		// sends it from stdin as it is, under the request's Content-Encoding.
+		curl = fmt.Sprintf("echo '%s' | base64 -d | ", base64.StdEncoding.EncodeToString(tc.BodyRaw)) + curl + "  --data-binary @-"
 	} else if tc.Body != "" {
 		curl = curl + fmt.Sprintf("  --data %s", strconv.Quote(tc.Body))
 	}
