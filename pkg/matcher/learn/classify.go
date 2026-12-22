@@ -6080,9 +6080,11 @@ func (v *valueDrift) hasMultipleChangedWords() bool {
 	if v.decoded || len(v.instants) > 0 || len(v.lost) == 0 || len(v.gained) == 0 {
 		return false
 	}
+	recSet := tokensBy(v.rec, isWord)
+	liveSet := tokensBy(v.live, isWord)
 	recChanged := 0
-	for t := range v.lost[0] {
-		if !clockWord(t, true, v, v.clock) {
+	for t := range recSet {
+		if !liveSet[t] && !clockWord(t, true, v, v.clock) {
 			recChanged++
 			if recChanged >= 2 {
 				break
@@ -6093,8 +6095,8 @@ func (v *valueDrift) hasMultipleChangedWords() bool {
 		return false
 	}
 	liveChanged := 0
-	for t := range v.gained[0] {
-		if !clockWord(t, false, v, v.clock) {
+	for t := range liveSet {
+		if !recSet[t] && !clockWord(t, false, v, v.clock) {
 			liveChanged++
 			if liveChanged >= 2 {
 				return true
