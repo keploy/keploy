@@ -198,7 +198,7 @@ func runPostRecordLearnRound(logger *zap.Logger, cfg *config.Config, serviceFact
 
 	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
-	learnCtx, cancelLearn := context.WithTimeout(sigCtx, 10*time.Minute)
+	learnCtx, cancelLearn := context.WithTimeout(sigCtx, 12*time.Minute)
 	defer cancelLearn()
 
 	// Preserve keploy record's own exit code: a failure or signal during the

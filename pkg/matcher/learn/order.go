@@ -3487,8 +3487,16 @@ func (dc *decider) clock(path string, at variables.Address, n int, c changedInst
 		// a coarse copy (copied), which the order reads after the clock.
 		return dc.noPayloadRefusal(path, at, n, r, l)
 	}
+	var clockEcho []variables.Address
 	if echo := dc.instantEchoed(c); echo != "" {
-		return dc.heldRead(dc.cannotCheck(path, at, n, r, l, "keploy cannot check a clock read its own call's recorded answer holds ("+echo+"): it would serve that answer's recorded moment"))
+		if dc.in.Caps.EchoClock && !c.text && c.unnamed == "" {
+			if addrs, ok := dc.exactTypedClockEcho(c); ok {
+				clockEcho = addrs
+			}
+		}
+		if len(clockEcho) == 0 {
+			return dc.heldRead(dc.cannotCheck(path, at, n, r, l, "keploy cannot check a clock read its own call's recorded answer holds ("+echo+"): it would serve that answer's recorded moment"))
+		}
 	}
 	if c.text {
 		lay := models.ClockOffset{Layout: clockTextLayout(r)}.MeetLayout(clockTextLayout(l))
@@ -3554,6 +3562,7 @@ func (dc *decider) clock(path string, at variables.Address, n int, c changedInst
 		off.Why = d.Line
 	}
 	d.Clock = &off
+	d.Echo = clockEcho
 	return d
 }
 
@@ -3745,7 +3754,52 @@ func (dc *decider) instantEchoed(c changedInstant) string {
 	return ""
 }
 
-// httpDateHeader reports whether path is an HTTP answer's Date header.
+// exactTypedClockEcho reports whether every recorded answer leaf that echoes c
+// (other than HTTP's Date header) is a typed Instant leaf carrying c.r verbatim
+// (exact precision, never coarsened or reformatted text), returning the whole-
+// field addresses of those answer leaves so an adapter with Caps.EchoClock can
+// check the live clock window and rewrite every echoing answer leaf cleanly.
+func (dc *decider) exactTypedClockEcho(c changedInstant) ([]variables.Address, bool) {
+	type ask struct {
+		key      instantKey
+		unit     time.Duration
+		text     string
+		declared bool
+	}
+	held := map[ask]bool{}
+	var out []variables.Address
+	for _, a := range dc.in.Resp {
+		if httpDateHeader(a.Path) {
+			continue
+		}
+		typed := a.Type == Instant
+		t := dc.x.text(a.Value)
+		echoed := textHoldsInstant(t, c.r, false) || c.rm != nil && dc.echoesMoment(t, *c.rm, func(e moment, unit time.Duration, w string, declared bool) bool {
+			if typed {
+				w = ""
+			}
+			k := ask{e.key, unit, w, declared}
+			h, ok := held[k]
+			if !ok {
+				h = dc.heldElsewhere(e, *c.rm, unit, w, declared)
+				held[k] = h
+			}
+			return h
+		})
+		if !echoed {
+			continue
+		}
+		if !typed || a.Value != c.r {
+			return nil, false
+		}
+		place, err := variables.Parse(a.Path)
+		if err != nil {
+			return nil, false
+		}
+		out = append(out, variables.Address{Place: place, Word: -1})
+	}
+	return out, len(out) > 0
+}
 func httpDateHeader(path string) bool {
 	name, ok := strings.CutPrefix(path, "header.")
 	return ok && strings.EqualFold(name, "Date")
