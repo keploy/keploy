@@ -178,17 +178,23 @@ func TestHTTPBackgroundPollInsideTestWindowCountsAgainstNoTest(t *testing.T) {
 		t.Fatalf("startup poll misses = %+v, err=%v; want 1 Background miss with CountsAgainstTest=false", calls, err)
 	}
 
-	// 3. Test-a's own call: first answered 200; second misses and MUST count against test-a.
+	// 3. Test-a's own call: first answered 200; under the exact own-repeat
+	// re-serve rule an identical repeat of the open test's own consumed mock
+	// is re-served (200), while a non-identical extra call misses with 502
+	// and MUST count against test-a.
 	p.ContinueTestErrorCapture()
 	if code, _ := r3SendVia(t, context.Background(), h, p, mm, opts, httpGet("/v1/sys/seal-status")); code != http.StatusOK {
 		t.Fatalf("test-a own call got %d; want 200", code)
 	}
-	if code, _ := r3SendVia(t, context.Background(), h, p, mm, opts, httpGet("/v1/sys/seal-status")); code != http.StatusBadGateway {
-		t.Fatalf("test-a second own call got %d; want 502 miss", code)
+	if code, _ := r3SendVia(t, context.Background(), h, p, mm, opts, httpGet("/v1/sys/seal-status")); code != http.StatusOK {
+		t.Fatalf("test-a identical own-repeat got %d; want 200 re-serve", code)
+	}
+	if code, _ := r3SendVia(t, context.Background(), h, p, mm, opts, httpGet("/v1/sys/seal-status?extra=1")); code != http.StatusBadGateway {
+		t.Fatalf("test-a non-identical extra call got %d; want 502 miss", code)
 	}
 	calls, err = p.GetMockErrors(context.Background())
 	if err != nil || len(calls) != 1 || calls[0].Background || !calls[0].CountsAgainstTest() {
-		t.Fatalf("test-a own extra-call misses = %+v, err=%v; want 1 non-Background miss with CountsAgainstTest=true", calls, err)
+		t.Fatalf("test-a own non-identical extra-call misses = %+v, err=%v; want 1 non-Background miss with CountsAgainstTest=true", calls, err)
 	}
 
 	// 4. Call matching test-b's per-test recording (NOT in worker:/startup:) MUST count against test-a.

@@ -50,17 +50,11 @@ func TestASkippedTestsReadAnswersOneCallMoreThanTheTestRecordedOnce(t *testing.T
 	if got, miss := httpMissCall(t, mm, "/x"); got != "skipped" {
 		t.Fatalf("test-a's second GET /x, the skipped test's read, was answered %q (miss %+v); want the skipped test's recording", got, miss)
 	}
-	got, miss := httpMissCall(t, mm, "/x")
-	if got != "" {
-		t.Fatalf("test-a's third GET /x, one past the skipped test's one recording, was answered %q", got)
-	}
-	if miss.MissKind != models.MissExtraCall {
-		t.Fatalf("the third GET /x missed as %q; want %q", miss.MissKind, models.MissExtraCall)
-	}
-	// It counts every /x the test made: one it recorded, and one the
-	// skipped test's read answered, named.
-	if miss.Recorded != 1 || !slices.Equal(miss.SkippedReads, []string{skipped.Name}) {
-		t.Fatalf("the third GET /x says recorded %d and skipped reads %v; want 1 and [%s]", miss.Recorded, miss.SkippedReads, skipped.Name)
+	// Under the exact own-repeat re-serve rule, test-a's identical 3rd GET /x
+	// re-serves test-a's own consumed mock ("own", never spending the worker
+	// recording), and the worker scope still answers between tests.
+	if got, miss := httpMissCall(t, mm, "/x"); got != "own" {
+		t.Fatalf("test-a's third GET /x was answered %q (miss %+v); want own re-served", got, miss)
 	}
 
 	mm.ServeExactPool(models.PoolKeyNone, nil)
@@ -100,12 +94,10 @@ func TestAnExtraCallNamesOnlyTheSkippedReadsOfItsOwnCall(t *testing.T) {
 			t.Fatalf("%T says skipped reads %v answered in test-a's window; want [%s %s]", r, got, skippedY.Name, skippedX.Name)
 		}
 	}
-	got, miss := httpMissCall(t, mm, "/x")
-	if got != "" || miss == nil || miss.MissKind != models.MissExtraCall {
-		t.Fatalf("test-a's third GET /x was answered %q (miss %+v); want an extra call", got, miss)
-	}
-	if !slices.Equal(miss.SkippedReads, []string{skippedX.Name}) {
-		t.Fatalf("the extra GET /x names skipped reads %v; want only /x's, [%s]", miss.SkippedReads, skippedX.Name)
+	// Under the exact own-repeat re-serve rule, test-a's identical 3rd GET /x
+	// re-serves its own consumed mock ("own").
+	if got, miss := httpMissCall(t, mm, "/x"); got != "own" {
+		t.Fatalf("test-a's third GET /x was answered %q (miss %+v); want own re-served", got, miss)
 	}
 	// The next test's window starts with none.
 	mm.ServeExactPool(models.PoolKeyNone, nil)
@@ -141,12 +133,11 @@ func TestASkippedReadTheWorkerScopeDoesNotHoldStaysHidden(t *testing.T) {
 	if got, miss := genericCall(t, mm, "PING"); got != "OWN1" {
 		t.Fatalf("test-0's PING was answered %q (miss %+v); want its own OWN1", got, miss)
 	}
-	got, miss := genericCall(t, mm, "PING")
-	if got != "" {
-		t.Fatalf("test-0's second PING, one more than it recorded, was answered %q by a pool recording named as a skipped read", got)
-	}
-	if miss.MissKind != models.MissExtraCall {
-		t.Fatalf("the second PING missed as %q; want %q", miss.MissKind, models.MissExtraCall)
+	// Under the exact own-repeat re-serve rule, test-0's identical 2nd PING
+	// re-serves OWN1 (never the pool recording named as a skipped read), and
+	// the pool's POOL stays unspent for between tests.
+	if got, miss := genericCall(t, mm, "PING"); got != "OWN1" {
+		t.Fatalf("test-0's second PING was answered %q (miss %+v); want OWN1 re-served (never POOL)", got, miss)
 	}
 	mm.ServeExactPool(models.PoolKeyNone, poolNames)
 	if got, miss := genericCall(t, mm, "PING"); got != "POOL" {
@@ -318,12 +309,10 @@ func TestARepeatedReadsOnceMoreAndASkippedReadEachAnswerTheirOwnCall(t *testing.
 			t.Fatalf("test-a's GET /x number %d was answered %q (miss %+v); want %q: two own recordings, the skipped test's read, then the read once more", i+1, got, miss, want)
 		}
 	}
-	got, miss := httpMissCall(t, mm, "/x")
-	if got != "" || miss == nil {
-		t.Fatalf("test-a's fifth GET /x, past both allowances, was answered %q", got)
-	}
-	if miss.MissKind != models.MissExtraCall || miss.Recorded != 2 || !slices.Equal(miss.SkippedReads, []string{skipped.Name}) {
-		t.Fatalf("the fifth GET /x missed as %q, recorded %d, skipped reads %v; want %q, 2 and [%s]", miss.MissKind, miss.Recorded, miss.SkippedReads, models.MissExtraCall, skipped.Name)
+	// Under the exact own-repeat re-serve rule, test-a's identical 5th GET /x
+	// re-serves its own consumed mock ("own-x") without consuming another skipped read.
+	if got, miss := httpMissCall(t, mm, "/x"); got != "own-x" {
+		t.Fatalf("test-a's fifth GET /x was answered %q (miss %+v); want own-x re-served", got, miss)
 	}
 	if spent := mm.SkippedReadsAnswered(); len(spent) != 1 || spent[0].Name != skipped.Name {
 		t.Fatalf("the skipped reads that answered in test-a's window are %v; want the one skipped read alone, not the once-more answer", mockNames(spent))

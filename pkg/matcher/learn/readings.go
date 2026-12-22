@@ -1323,7 +1323,7 @@ const (
 // ("41+00:00" of an aware datetime) is read, whatever runs it makes. script
 // is the reason to give where the form's text of a script keploy reads only
 // whole changed (scriptWhy and its kin: where that text stands).
-func unparsed(rec, live string, clock clockSet, script string) string {
+func unparsed(rec, live string, clock clockSet, w *Window, script string) string {
 	if rec == live {
 		return ""
 	}
@@ -1335,10 +1335,12 @@ func unparsed(rec, live string, clock clockSet, script string) string {
 	}
 	r, l := b64Runs(rec), b64Runs(live)
 	for _, side := range []struct {
-		own, other map[string]bool
-		recorded   bool
-	}{{r, l, true}, {l, r, false}} {
-		for t := range side.own {
+		text     string
+		other    map[string]bool
+		recorded bool
+	}{{rec, l, true}, {live, r, false}} {
+		for st, en, ok := nextB64Run(side.text, 0); ok; st, en, ok = nextB64Run(side.text, en) {
+			t := side.text[st:en]
 			// A run of the standard alphabet ('+', '=' padding, never '-'
 			// or '_') that changed.
 			if side.other[t] || !strings.ContainsAny(t, "+=") || strings.ContainsAny(t, "-_") {
@@ -1356,12 +1358,84 @@ func unparsed(rec, live string, clock clockSet, script string) string {
 					changedClock = false
 				}
 			}
-			if !changedClock {
+			if !changedClock && !inConstantOffsetClockSpan(rec, live, side.recorded, st, en, w) {
 				return "it changed in a run of the base64 alphabet that does not decode"
 			}
 		}
 	}
 	return ""
+}
+
+// asciiUpper uppercases ASCII letters byte-for-byte so byte offsets remain
+// identical to s even when s contains multi-byte UTF-8 runes.
+func asciiUpper(s string) string {
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			if b == nil {
+				b = []byte(s)
+			}
+			b[i] = c - ('a' - 'A')
+		}
+	}
+	if b == nil {
+		return s
+	}
+	return string(b)
+}
+
+// inConstantOffsetClockSpan reports whether byte span [st, en) on the given
+// side of (rec, live) lies inside a paired, valid clockLayouts timestamp whose
+// recorded and live instants share a constant offset from w (for example, a
+// future aware ISO-8601 expiry "2026-12-21T22:20:03.557813+00:00" at call+3s
+// whose ".557813+00" sub-run contains '+' and is not base64). An instant whose
+// offset from w differs between the two runs returns false so unparsed stays
+// fail-closed.
+func inConstantOffsetClockSpan(rec, live string, recorded bool, st, en int, w *Window) bool {
+	recUp, liveUp := asciiUpper(rec), asciiUpper(live)
+	hasWin := w != nil && !w.Rec.From.IsZero() && !w.Rec.To.IsZero() && !w.F.From.IsZero() && !w.F.To.IsZero()
+	for _, lay := range clockLayouts {
+		if lay.wraps {
+			continue
+		}
+		rm := lay.matches(lay.re, recUp, 0, len(recUp))
+		lm := lay.matches(lay.re, liveUp, 0, len(liveUp))
+		for j := 0; j < len(rm) && j < len(lm); j++ {
+			m := rm[j]
+			if !recorded {
+				m = lm[j]
+			}
+			if st < m[0] || en > m[1] {
+				continue
+			}
+			rt, rres, ok1 := lay.read(recUp[rm[j][0]:rm[j][1]])
+			lt, lres, ok2 := lay.read(liveUp[lm[j][0]:lm[j][1]])
+			if !ok1 || !ok2 {
+				continue
+			}
+			if hasWin {
+				if rres <= 0 {
+					rres = time.Nanosecond
+				}
+				if lres <= 0 {
+					lres = time.Nanosecond
+				}
+				rMin := rt.Sub(w.Rec.To)
+				rMax := rt.Add(rres).Sub(w.Rec.From)
+				lMin := lt.Sub(w.F.To)
+				lMax := lt.Add(lres).Sub(w.F.From)
+				if rMin <= lMax && lMin <= rMax {
+					return true
+				}
+				continue
+			}
+			if leadMoved(rt, lt, rres, lres, false) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // b64Runs are the runs of the base64 alphabets in s, with their padding.

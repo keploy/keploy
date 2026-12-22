@@ -94,18 +94,20 @@ func TestALearnStepCountsAnAheadAnswerCarriedIntoItsTestAsSpent(t *testing.T) {
 			if _, consumed, _, _ := mm.ExactTestOutcome(); len(consumed) != 1 || consumed[0] != "mock-a" {
 				t.Fatalf("precondition: test-2 opened with %v answered", consumed)
 			}
-			// The app sends the call in flight again.
+			// The app sends the call in flight again: under the exact own-repeat
+			// re-serve rule it re-serves mock-a ({"order":1}) without touching or
+			// learning onto mock-b.
 			code, got := r3Send(t, p, mm, opts, roundPost(`{"item":"apple"}`))
 			st := r3States(mm)
-			if code == http.StatusOK || len(st["mock-b"].ReqBodyNoise) > 0 {
-				t.Fatalf("the call mock-a answered already was paired with mock-b: answered %d %s, mock-b learned %v", code, got, st["mock-b"].ReqBodyNoise)
+			if code != http.StatusOK || got != `{"order":1}` || len(st["mock-b"].ReqBodyNoise) > 0 {
+				t.Fatalf("identical repeat of carried-in mock-a got (%d, %s), mock-b learned %v; want (200, order:1, empty noise)", code, got, st["mock-b"].ReqBodyNoise)
 			}
 			misses, err := p.GetMockErrors(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(misses) != 1 || misses[0].ClosestMock != "mock-a" || !strings.Contains(misses[0].NextSteps, "one call more") {
-				t.Fatalf("the miss does not name mock-a as the call answered already: %+v", misses)
+			if len(misses) != 0 {
+				t.Fatalf("unexpected misses on exact own-repeat: %+v", misses)
 			}
 			// test-2's own call of mock-b is still answered from it, in
 			// test-2 on both the store and the tracker. (A tracker begin

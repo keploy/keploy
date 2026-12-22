@@ -430,14 +430,15 @@ func TestMockReplayRepeatsOwnNeverBorrowsStartup(t *testing.T) {
 			require.Equal(t, 200, status1)
 			require.Equal(t, "test-cfg", body1)
 
-			// 2nd GET /config:
-			// - Under KEPLOY_PROVEN=1, own recording was consumed once so the
-			//   repeat must fail closed and NEVER borrow mock-startup-cfg.
-			// - With KEPLOY_PROVEN unset, HTTP own recordings stay on main's
-			//   legacy reusable tier (200 "test-cfg" again) and NEVER touch
-			//   mock-startup-cfg either.
-			status2, _ := p.call(t, "/config")
-			require.NotEqual(t, 200, status2, "repeat of open test's own recording must fail closed, never borrow @startup")
+			// 2nd GET /config: under the exact own-repeat re-serve rule, an
+			// identical repeat of TestCfg's own consumed mock re-serves
+			// "test-cfg" and NEVER borrows mock-startup-cfg; a non-identical
+			// extra call fails closed and also never borrows mock-startup-cfg.
+			status2, body2 := p.call(t, "/config")
+			require.Equal(t, 200, status2)
+			require.Equal(t, "test-cfg", body2, "repeat of open test's own recording must re-serve own mock, never borrow @startup")
+			status3, _ := p.call(t, "/config?extra=1")
+			require.NotEqual(t, 200, status3, "non-identical extra call must fail closed, never borrow @startup")
 
 			// And mock-startup-cfg must STILL be unspent in the background pool.
 			bg := p.mm.Background(models.HTTP)

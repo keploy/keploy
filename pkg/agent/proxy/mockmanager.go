@@ -583,6 +583,12 @@ type MockManager struct {
 	// (BackgroundRecordingsIn). Stored under swapMu, read lock-free.
 	background       atomic.Pointer[backgroundInstall]
 	backgroundSeeded map[models.Kind][]models.BackgroundRecording
+	// explicitWorkerStartup holds the set of mock names explicitly listed in
+	// Mapping.Worker and Mapping.Startup for the current test set (never
+	// derived outside-window mocks or unnamed session mocks). Like background,
+	// a seed at a set boundary is parked until staging commits it.
+	explicitWorkerStartup       atomic.Pointer[map[string]struct{}]
+	explicitWorkerStartupSeeded *map[string]struct{}
 	// boundKept is the bound values of the set whose variables the last new
 	// set forgot (NewVariableSet), for that set's calls keploy decides after
 	// (BoundValuesIn), and scopeEnded the scope table's trails and tests the
@@ -1225,6 +1231,8 @@ func (m *MockManager) ResetForReplaySession() {
 	m.testWindowsSeeded = nil
 	m.placeWindowsSeeded = nil
 	m.backgroundSeeded = nil
+	m.explicitWorkerStartupSeeded = nil
+	m.explicitWorkerStartup.Store(nil)
 	m.startupBandCutoff = time.Time{}
 	m.startupBootFilteredCount = 0
 	m.startupDeleted.Store(false)
@@ -2738,6 +2746,8 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		if m.boundaryPending {
 			m.installBackgroundLocked(m.backgroundSeeded, m.stagingEpoch.Load()+1)
 			m.backgroundSeeded = nil
+			m.explicitWorkerStartup.Store(m.explicitWorkerStartupSeeded)
+			m.explicitWorkerStartupSeeded = nil
 		}
 		// Every staging call starts a new epoch, boundary or not: whatever a
 		// consumer built from the previous staging snapshot is stale now.
@@ -6861,6 +6871,46 @@ func (m *MockManager) SeedBackgroundRecordings(recs []models.BackgroundRecording
 	m.installBackgroundLocked(byKind, m.stagingEpoch.Load())
 }
 
+// SetExplicitWorkerStartupMocks records the mock names explicitly listed in
+// Mapping.Worker and Mapping.Startup for the current test set (at once, or
+// parked at a set boundary until staging commits). Passing nil or empty clears
+// the set. Never populated from derived outside-window mocks or unnamed
+// lifetime-less session mocks.
+func (m *MockManager) SetExplicitWorkerStartupMocks(names []string) {
+	var set *map[string]struct{}
+	if len(names) > 0 {
+		s := make(map[string]struct{}, len(names))
+		for _, n := range names {
+			if n != "" {
+				s[n] = struct{}{}
+			}
+		}
+		if len(s) > 0 {
+			set = &s
+		}
+	}
+	m.swapMu.Lock()
+	defer m.swapMu.Unlock()
+	if m.boundaryPending {
+		m.explicitWorkerStartupSeeded = set
+		return
+	}
+	m.explicitWorkerStartup.Store(set)
+}
+
+// IsExplicitWorkerOrStartup implements integrations.Pass1AbsentTolerator.
+func (m *MockManager) IsExplicitWorkerOrStartup(name string) bool {
+	if name == "" {
+		return false
+	}
+	s := m.explicitWorkerStartup.Load()
+	if s == nil {
+		return false
+	}
+	_, ok := (*s)[name]
+	return ok
+}
+
 // backgroundInstall is one install of a set's background recordings by kind
 // (byKind, nil: none), in force from the staging epoch from on, and the
 // install it replaced (prev, which keeps none before it).
@@ -8638,11 +8688,12 @@ var _ integrations.AbsentNamesMatcher = (*MockManager)(nil)
 // agent-header and per-test absent-name excusal rules installed for the
 // currently open test.
 type openTestAbsentHeaders struct {
-	testID       string              // open test ID for per-test excusal attribution
-	propagated   map[string]string   // propagated: lowercased key -> normalized incoming value
-	hopMinted    map[string]string   // hop-minted: lowercased key -> normalized test-response value
-	mintedKeys   map[string]struct{} // minted agent keys: lowercased key-only set
-	excusedNames map[string]struct{} // per-test ExcusedAbsentHeaderNames: lowercased key-only set
+	testID             string              // open test ID for per-test excusal attribution
+	propagated         map[string]string   // propagated: lowercased key -> normalized incoming value
+	hopMinted          map[string]string   // hop-minted: lowercased key -> normalized test-response value
+	mintedKeys         map[string]struct{} // minted agent keys: lowercased key-only set
+	excusedNames       map[string]struct{} // per-test ExcusedAbsentHeaderNames: lowercased key-only set
+	tolerateAbsentKeys bool                // opt-in Pass-1 guarded absent-header-key fallback tier
 }
 
 func cloneNoiseMap(src map[string][]string) map[string][]string {
@@ -8731,11 +8782,21 @@ func normalizeExcusedAbsentHeaderNames(in []string) map[string]struct{} {
 
 // SetOpenTestAbsentHeaderNames atomically replaces the open test ID, all three
 // Rule 1 absent agent-header sets, and the per-test ExcusedAbsentHeaderNames
-// set. Passing empty testID and all empty/nil clears the active snapshot.
-// Rule 1 fields drop models.IsProtectedHeader fail-closed; per-test
-// ExcusedAbsentHeaderNames drops any name refused by
-// models.AllowsAbsentHeaderName fail-closed.
+// set, leaving TolerateAbsentHeaderKeys disabled. Passing empty testID and all
+// empty/nil clears the active snapshot. Rule 1 fields drop
+// models.IsProtectedHeader fail-closed; per-test ExcusedAbsentHeaderNames
+// drops any name refused by models.AllowsAbsentHeaderName fail-closed.
 func (m *MockManager) SetOpenTestAbsentHeaderNames(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string) {
+	m.SetOpenTestAbsentHeaderRules(testID, propagated, hopMinted, mintedKeys, excusedNames, false)
+}
+
+// SetOpenTestAbsentHeaderRules atomically replaces the open test ID, all three
+// Rule 1 absent agent-header sets, per-test ExcusedAbsentHeaderNames, and
+// TolerateAbsentHeaderKeys. Passing empty testID, all empty/nil, and
+// tolerateAbsentKeys=false clears the active snapshot. Rule 1 fields drop
+// models.IsProtectedHeader fail-closed; per-test ExcusedAbsentHeaderNames
+// drops any name refused by models.AllowsAbsentHeaderName fail-closed.
+func (m *MockManager) SetOpenTestAbsentHeaderRules(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool) {
 	testID = strings.TrimSpace(testID)
 	prop := normalizeAbsentHeaderMap(propagated)
 	hop := normalizeAbsentHeaderMap(hopMinted)
@@ -8746,18 +8807,32 @@ func (m *MockManager) SetOpenTestAbsentHeaderNames(testID string, propagated, ho
 		delete(m.excusedAbsentNamesByTest, testID)
 		m.consumedMu.Unlock()
 	}
-	if testID == "" && len(prop) == 0 && len(hop) == 0 && len(minted) == 0 && len(excused) == 0 {
+	if testID == "" && len(prop) == 0 && len(hop) == 0 && len(minted) == 0 && len(excused) == 0 && !tolerateAbsentKeys {
 		m.openTestAbsent.Store(nil)
 		return
 	}
 	m.openTestAbsent.Store(&openTestAbsentHeaders{
-		testID:       testID,
-		propagated:   prop,
-		hopMinted:    hop,
-		mintedKeys:   minted,
-		excusedNames: excused,
+		testID:             testID,
+		propagated:         prop,
+		hopMinted:          hop,
+		mintedKeys:         minted,
+		excusedNames:       excused,
+		tolerateAbsentKeys: tolerateAbsentKeys,
 	})
 }
+
+// TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator.
+// Pure read: returns true only when the open test snapshot opted into
+// TolerateAbsentHeaderKeys and a test window is active.
+func (m *MockManager) TolerateAbsentHeaderKeys() bool {
+	snap := m.openTestAbsent.Load()
+	if snap == nil || !snap.tolerateAbsentKeys {
+		return false
+	}
+	return m.IsTestWindowActive()
+}
+
+var _ integrations.Pass1AbsentTolerator = (*MockManager)(nil)
 
 // AbsentVerdict implements integrations.AbsentVerdictMatcher.
 // Pure read: never mutates MockState and enforces models.IsProtectedHeader

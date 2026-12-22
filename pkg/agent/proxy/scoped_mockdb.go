@@ -554,6 +554,8 @@ var (
 	_ integrations.AbsentPropagatedMatcher = (*scopedMockDb)(nil)
 	_ integrations.AbsentVerdictMatcher    = (*scopedMockDb)(nil)
 	_ integrations.AbsentNamesMatcher      = (*scopedMockDb)(nil)
+	_ integrations.Pass1AbsentTolerator    = (*scopedMockDb)(nil)
+	_ integrations.OwnRepeatAnswerer       = (*scopedMockDb)(nil)
 )
 
 // AbsentOK forwards integrations.AbsentPropagatedMatcher through scopedMockDb.
@@ -599,6 +601,18 @@ func (s *scopedMockDb) RecordExcusedAbsentHeaderNames(mk *models.Mock, excusals 
 	integrations.RecordExcusedAbsentHeaderNames(s.MockMemDb, mk, excusals)
 }
 
+// TolerateAbsentHeaderKeys forwards integrations.Pass1AbsentTolerator through
+// scopedMockDb.
+func (s *scopedMockDb) TolerateAbsentHeaderKeys() bool {
+	return integrations.TolerateAbsentHeaderKeysFor(s.MockMemDb)
+}
+
+// IsExplicitWorkerOrStartup forwards integrations.Pass1AbsentTolerator through
+// scopedMockDb.
+func (s *scopedMockDb) IsExplicitWorkerOrStartup(name string) bool {
+	return integrations.IsExplicitWorkerOrStartupFor(s.MockMemDb, name)
+}
+
 // PassThrough reports whether this view passes every read and consume straight
 // to the store it wraps: while the store serves each test exactly its own
 // mocks (exact serving, exact serving), it alone decides what every read shows
@@ -629,6 +643,11 @@ func (s *scopedMockDb) ConsumedTestMocks() []*models.Mock {
 // none.
 func (s *scopedMockDb) AnswerRepeatRead(matched []*models.Mock) (integrations.RepeatReadAnswer, bool) {
 	return integrations.AnswerRepeatRead(s.MockMemDb, matched)
+}
+
+// AnswerOwnRepeat forwards integrations.OwnRepeatAnswerer through scopedMockDb.
+func (s *scopedMockDb) AnswerOwnRepeat(matched []*models.Mock) (*models.Mock, bool) {
+	return integrations.AnswerOwnRepeat(s.MockMemDb, matched)
 }
 
 // CallViewMoved forwards the held store's answer (integrations.CallViewTeller)

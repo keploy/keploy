@@ -1355,11 +1355,13 @@ func TestAPairedCallsRepeatNoteFollowsTheMissesRule(t *testing.T) {
 	if code, got := r3Send(t, p, mm, opts, get); code != http.StatusOK {
 		t.Fatalf("test-2's call 1: %d %s", code, got)
 	}
-	if code, got, err := callWithinOpts(httpint.New(zap.NewNop()), p, mm, opts, get, true); err == nil && code == http.StatusOK {
-		t.Fatalf("test-2's call 2, one more than it recorded, was answered %s; want a miss, never another test's recording paired", got)
+	// Under the exact own-repeat re-serve rule, test-2's identical 2nd call
+	// re-serves test-2's own consumed mock-t (200) and NEVER pairs mock-u/mock-v.
+	if code, got, err := callWithinOpts(httpint.New(zap.NewNop()), p, mm, opts, get, true); err != nil || code != http.StatusOK || got != `{"rate":1.1}` {
+		t.Fatalf("test-2's identical repeat call 2 got (%d, %s, %v); want own mock-t re-served", code, got, err)
 	}
-	if calls, err := p.GetMockErrors(context.Background()); err != nil || len(calls) != 1 || calls[0].Answer != "" || calls[0].Kind != models.MissExtraCall || calls[0].Recorded != 1 || calls[0].Repeat != nil {
-		t.Fatalf("test-2's reports are %+v (%v); want one extra_call miss, recorded 1, with no repeat note", calls, err)
+	if calls, err := p.GetMockErrors(context.Background()); err != nil || len(calls) != 0 {
+		t.Fatalf("test-2's reports are %+v (%v); want zero pairings/misses on exact own-repeat", calls, err)
 	}
 	p.ContinueTestErrorCapture()
 	mm.ServeExactTest("test-4", nil)

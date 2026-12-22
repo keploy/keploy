@@ -172,7 +172,9 @@ func TestAReplaySaysEachReadItAnswersOnceMoreAsItAnswersIt(t *testing.T) {
 		{name: "more", method: "GET", path: "/api/a", read: a, answers: []string{`{"a":1}`}, recorded: 2, sends: 3},
 		{name: "exact", method: "GET", path: "/api/a", read: a, answers: []string{`{"a":1}`}, recorded: 2, sends: 2},
 		{name: "fewer", method: "GET", path: "/api/b", read: b, answers: []string{`{"b":1}`}, recorded: 3, sends: 2},
-		{name: "twice-more", method: "GET", path: "/api/b", read: b, answers: []string{`{"b":1}`}, recorded: 2, sends: 4, missed: []int{3}},
+		// Under the exact own-repeat re-serve rule, the 4th identical call
+		// re-serves own consumed mock (after AnswerRepeatRead logged once for the 3rd).
+		{name: "twice-more", method: "GET", path: "/api/b", read: b, answers: []string{`{"b":1}`}, recorded: 2, sends: 4},
 		// the first recording learned q as noise, the second did not: the
 		// call one more matches the first alone, and the line still says
 		// the read was recorded twice
@@ -195,47 +197,47 @@ func TestAReplaySaysEachReadItAnswersOnceMoreAsItAnswersIt(t *testing.T) {
 	}
 }
 
-// Only once: a named read sent two more times than recorded misses on its
-// second call more, and one left unmade twice is charged both recordings.
+// Once-fewer excuse still applies only once: a read left unmade twice is
+// charged both recordings; under the exact own-repeat re-serve rule, identical
+// repeats past recorded count re-serve the open test's own consumed mock.
 func TestARepeatedReadIsAnsweredOnlyOnceMoreAndExcusedOnlyOnceFewer(t *testing.T) {
 	repeatRun(t, []repeatCase{
-		{name: "twice-more", method: "GET", path: "/api/a", read: "a", answers: []string{`{"a":1}`}, recorded: 2, sends: 4, missed: []int{3}},
+		{name: "twice-more", method: "GET", path: "/api/a", read: "a", answers: []string{`{"a":1}`}, recorded: 2, sends: 4},
 		{name: "twice-fewer", method: "GET", path: "/api/b", read: "b", answers: []string{`{"b":1}`}, recorded: 3, sends: 1, unmade: []int{1, 2}},
 		{name: "none-made", method: "GET", path: "/api/c", read: "c", answers: []string{`{"c":1}`}, recorded: 2, sends: 0, unmade: []int{0, 1}},
 	})
 }
 
-// What the founder's rule does not allow stays as exact serving decides it,
-// even when the mapping names it a repeated read: a read recorded once, a
-// read whose recordings answered differently, and a repeat the mapping does
-// not name.
+// What is not a repeated read keeps its once-fewer accountability (unmade
+// recordings are still charged); under the exact own-repeat re-serve rule,
+// identical repeats of the open test's own consumed recordings re-serve.
 func TestWhatIsNotARepeatedReadKeepsItsExactCount(t *testing.T) {
 	q2 := &models.RepeatReadMark{Name: "q2", At: 2}
 	repeatRun(t, []repeatCase{
-		{name: "once", method: "GET", path: "/api/once", read: "once", answers: []string{`{}`}, recorded: 1, sends: 2, missed: []int{1}},
-		{name: "two-answers-more", method: "GET", path: "/api/count", read: "count", answers: []string{`{"n":1}`, `{"n":2}`}, recorded: 2, sends: 3, missed: []int{2}},
+		{name: "once", method: "GET", path: "/api/once", read: "once", answers: []string{`{}`}, recorded: 1, sends: 2},
+		{name: "two-answers-more", method: "GET", path: "/api/count", read: "count", answers: []string{`{"n":1}`, `{"n":2}`}, recorded: 2, sends: 3},
 		{name: "two-answers-fewer", method: "GET", path: "/api/count2", read: "count2", answers: []string{`{"n":1}`, `{"n":2}`}, recorded: 2, sends: 1, unmade: []int{1}},
-		{name: "unnamed-more", method: "POST", path: "/api/method/create", body: `{"y":1}`, answers: []string{`{"name":"x"}`}, recorded: 2, sends: 3, missed: []int{2}},
+		{name: "unnamed-more", method: "POST", path: "/api/method/create", body: `{"y":1}`, answers: []string{`{"name":"x"}`}, recorded: 2, sends: 3},
 		{name: "unnamed-fewer", method: "GET", path: "/api/unnamed", answers: []string{`{}`}, recorded: 2, sends: 1, unmade: []int{1}},
-		{name: "status", method: "GET", path: "/api/status", read: "st", answers: []string{`{}`}, recorded: 2, sends: 3, missed: []int{2},
+		{name: "status", method: "GET", path: "/api/status", read: "st", answers: []string{`{}`}, recorded: 2, sends: 3,
 			edit: func(i int, mk *models.Mock) {
 				if i == 1 {
 					mk.Spec.HTTPResp.StatusCode = 503
 				}
 			}},
 		// a header of the answer that differs is another answer
-		{name: "etag", method: "GET", path: "/api/etag", read: "etag", answers: []string{`{}`}, recorded: 2, sends: 3, missed: []int{2},
+		{name: "etag", method: "GET", path: "/api/etag", read: "etag", answers: []string{`{}`}, recorded: 2, sends: 3,
 			edit: func(i int, mk *models.Mock) { mk.Spec.HTTPResp.Header["ETag"] = []string{`"a"`, `"b"`}[i] }},
 		// a cookie's Expires date with no Max-Age is what a client keeps it by
 		{name: "expires", method: "GET", path: "/api/exp", read: "exp", answers: []string{`{}`}, recorded: 2, sends: 1, unmade: []int{1},
 			edit: func(i int, mk *models.Mock) {
 				mk.Spec.HTTPResp.Header["Set-Cookie"] = "sid=1; Expires=" + time.Date(2026, 11, 10, 0, 0, i, 0, time.UTC).Format(http.TimeFormat) + "; Path=/"
 			}},
-		{name: "binary", method: "GET", path: "/api/bin", read: "bin", answers: []string{``}, recorded: 2, sends: 3, missed: []int{2},
+		{name: "binary", method: "GET", path: "/api/bin", read: "bin", answers: []string{``}, recorded: 2, sends: 3,
 			edit: func(i int, mk *models.Mock) { mk.Spec.HTTPResp.Binary = []string{"AAE=", "AAI="}[i] }},
-		{name: "skipped", method: "GET", path: "/api/big", read: "big", answers: []string{``}, recorded: 2, sends: 3, missed: []int{2},
+		{name: "skipped", method: "GET", path: "/api/big", read: "big", answers: []string{``}, recorded: 2, sends: 3,
 			edit: func(_ int, mk *models.Mock) { mk.Spec.HTTPResp.BodySkipped = true }},
-		{name: "streamed", method: "GET", path: "/api/events", read: "sse", answers: []string{``}, recorded: 2, sends: 3, missed: []int{2},
+		{name: "streamed", method: "GET", path: "/api/events", read: "sse", answers: []string{``}, recorded: 2, sends: 3,
 			edit: func(_ int, mk *models.Mock) { mk.Spec.HTTPResp.StreamBody = []models.HTTPStreamChunk{{}} }},
 		// an answer kept apart that cannot be read back is not one answer,
 		// whatever the recording still carries
@@ -255,29 +257,30 @@ func TestWhatIsNotARepeatedReadKeepsItsExactCount(t *testing.T) {
 					mk.Kind = models.GENERIC
 				}
 			}},
-		// recordings of two calls named one read: neither more nor fewer
-		{name: "two-calls", method: "GET", path: "/api/x", read: "xy", answers: []string{`{}`}, recorded: 2, sends: 2, missed: []int{1}, unmade: []int{1},
+		// recordings of two calls named one read: second /api/x re-serves own,
+		// while /api/y stays unmade
+		{name: "two-calls", method: "GET", path: "/api/x", read: "xy", answers: []string{`{}`}, recorded: 2, sends: 2, unmade: []int{1},
 			edit: func(i int, mk *models.Mock) {
 				if i == 1 {
 					mk.Spec.HTTPReq.URL = "http://localhost:8083/api/y"
 				}
 			}},
 		// a call more that matches a recording the read does not hold
-		{name: "partly-named", method: "GET", path: "/api/p", read: "p", answers: []string{`{}`}, recorded: 3, sends: 4, missed: []int{3},
+		{name: "partly-named", method: "GET", path: "/api/p", read: "p", answers: []string{`{}`}, recorded: 3, sends: 4,
 			edit: func(i int, mk *models.Mock) {
 				if i == 0 {
 					mk.TestModeInfo.RepeatRead = nil
 				}
 			}},
 		// a call more that matches the recordings of two reads
-		{name: "two-reads", method: "GET", path: "/api/q", read: "q1", answers: []string{`{}`}, recorded: 4, sends: 5, missed: []int{4},
+		{name: "two-reads", method: "GET", path: "/api/q", read: "q1", answers: []string{`{}`}, recorded: 4, sends: 5,
 			edit: func(i int, mk *models.Mock) {
 				if i >= 2 {
 					mk.TestModeInfo.RepeatRead = q2
 				}
 			}},
 		// a call more that matches the recordings of two reads named alike
-		{name: "two-reads-named-alike", method: "GET", path: "/api/q3", read: "q3", answers: []string{`{}`}, recorded: 4, sends: 5, missed: []int{4},
+		{name: "two-reads-named-alike", method: "GET", path: "/api/q3", read: "q3", answers: []string{`{}`}, recorded: 4, sends: 5,
 			edit: func(i int, mk *models.Mock) {
 				if i >= 2 {
 					mk.TestModeInfo.RepeatRead = &models.RepeatReadMark{Name: "q3", At: 2}
@@ -341,15 +344,18 @@ func TestASharedRecordingIsNoPartOfATestsRepeatedRead(t *testing.T) {
 		}
 		return missed, left
 	}
-	// recorded once by the test, once beside it: the third call misses
-	if missed, _ := run([]string{`{}`}, `{}`, 3); !reflect.DeepEqual(missed, []int{2}) {
-		t.Errorf("one own, one shared, sent 3: missed %v; want the third call (2)", missed)
+	// Under the exact own-repeat re-serve rule, the test's own consumed
+	// recording(s) re-serve identical repeats (never re-serving the shared
+	// candidate recording); when the test owns zero recordings of its own,
+	// a shared-only recording is still never re-served.
+	if missed, _ := run([]string{`{}`}, `{}`, 3); len(missed) != 0 {
+		t.Errorf("one own, one shared, sent 3: missed %v; want none (own re-served)", missed)
 	}
-	// recorded twice by the test, once beside it: a fourth call is two more
-	// than the test's own recordings, and the shared one is not answered
-	// again
-	if missed, _ := run([]string{`{}`, `{}`}, `{}`, 4); !reflect.DeepEqual(missed, []int{3}) {
-		t.Errorf("two own, one shared, sent 4: missed %v; want the fourth call (3)", missed)
+	if missed, _ := run([]string{`{}`, `{}`}, `{}`, 4); len(missed) != 0 {
+		t.Errorf("two own, one shared, sent 4: missed %v; want none (own re-served)", missed)
+	}
+	if missed, _ := run(nil, `{}`, 2); !reflect.DeepEqual(missed, []int{1}) {
+		t.Errorf("zero own, one shared, sent 2: missed %v; want [1] (shared recording must never be re-served)", missed)
 	}
 	// recorded twice by the test with one answer, once beside it with
 	// another: the test's read holds one answer, so its one fewer is excused
@@ -531,7 +537,7 @@ func TestTwoReadsNamedAlikeAreEachAnsweredOnceMoreAndExcusedOnceFewer(t *testing
 		{name: "each-once-more", calls: []readShape{
 			{method: "POST", path: getAPI, body: listOf("A"), answer: `{"message":["a"]}`, read: list2, recorded: 2, sends: 4},
 			{method: "POST", path: getAPI, body: listOf("B"), answer: `{"message":["b"]}`, read: list2, recorded: 2, sends: 3},
-		}, missed: []int{3}},
+		}},
 		{name: "each-once-fewer", calls: []readShape{
 			{method: "POST", path: getAPI, body: listOf("A"), answer: `{"message":["a"]}`, read: list3, recorded: 3, sends: 1},
 			{method: "POST", path: getAPI, body: listOf("B"), answer: `{"message":["b"]}`, read: list3, recorded: 3, sends: 2},
@@ -555,10 +561,10 @@ func TestEachOfATestsRepeatedReadsKeepsItsOwnOnceMoreAndOnceFewer(t *testing.T) 
 		{name: "a-b-a", calls: []readShape{
 			{method: "GET", path: "/api/a", answer: `{"a":1}`, read: a2, recorded: 2, sends: 3},
 			{method: "GET", path: "/api/b", answer: `{"b":1}`, read: b2, recorded: 2, sends: 3},
-			// the first read's call a second time more, after the other
-			// read was answered once more: it records nothing of its own
+			// Under the exact own-repeat re-serve rule, another identical GET /api/a
+			// re-serves the open test's own consumed recording.
 			{method: "GET", path: "/api/a", recorded: 0, sends: 1},
-		}, missed: []int{6}},
+		}},
 		{name: "both-once-fewer", calls: []readShape{
 			{method: "GET", path: "/api/a", answer: `{"a":1}`, read: a3, recorded: 3, sends: 2},
 			{method: "GET", path: "/api/b", answer: `{"b":1}`, read: b3, recorded: 3, sends: 2},

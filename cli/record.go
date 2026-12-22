@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	replaySvc "go.keploy.io/server/v3/pkg/service/replay"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
+	"gopkg.in/yaml.v3"
 )
 
 func init() {
@@ -248,9 +250,7 @@ func runPostRecordLearnRound(logger *zap.Logger, cfg *config.Config, serviceFact
 	cfg.Test.SkipCoverage = true
 	cfg.Test.DisableLineCoverage = true
 	cfg.Test.Mocking = true
-	if cfg.Test.APITimeout == 0 {
-		cfg.Test.APITimeout = 5
-	}
+	cfg.Test.APITimeout = learnRoundAPITimeout(cfg.Path, selected, cfg.Test.APITimeout)
 	defer func() {
 		cfg.Test.Learn = prevLearn
 		cfg.Test.LearnPool = prevPool
@@ -278,7 +278,10 @@ func runPostRecordLearnRound(logger *zap.Logger, cfg *config.Config, serviceFact
 	}
 
 	logger.Info("running post-record learn round to learn dynamic fields for exact replay")
-	if err := replayer.Start(learnCtx); err != nil && learnCtx.Err() == nil {
+	// Suppress child application stdout/stderr during the post-record learn
+	// round so keploy record's stdout contains only the recording session's
+	// application output.
+	if err := replayer.Start(utils.WithSuppressChildOutput(learnCtx)); err != nil && learnCtx.Err() == nil {
 		logger.Warn("post-record learn round finished with error", zap.Error(err))
 	}
 
@@ -305,4 +308,59 @@ func runPostRecordLearnRound(logger *zap.Logger, cfg *config.Config, serviceFact
 			}
 		}
 	}
+}
+
+// learnRoundAPITimeout computes a safe per-test API timeout for the
+// post-record learn round so slow/overlapping recorded requests (e.g. a 5s
+// overlap hold) never time out prematurely at a 5s floor and skip learning.
+func learnRoundAPITimeout(basePath string, selected map[string][]string, configured uint64) uint64 {
+	const (
+		minLearnTimeoutSec = 30
+		headroomSec        = 15
+	)
+	type testTimestampDoc struct {
+		Spec struct {
+			Req struct {
+				Timestamp time.Time `yaml:"timestamp"`
+			} `yaml:"req"`
+			Resp struct {
+				Timestamp time.Time `yaml:"timestamp"`
+			} `yaml:"resp"`
+		} `yaml:"spec"`
+	}
+	var maxRecordedSec uint64
+	for setID := range selected {
+		testsDir := filepath.Join(basePath, setID, "tests")
+		entries, err := os.ReadDir(testsDir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() || (!strings.HasSuffix(e.Name(), ".yaml") && !strings.HasSuffix(e.Name(), ".yml")) {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(testsDir, e.Name()))
+			if err != nil {
+				continue
+			}
+			var doc testTimestampDoc
+			if err := yaml.Unmarshal(raw, &doc); err != nil {
+				continue
+			}
+			if !doc.Spec.Req.Timestamp.IsZero() && doc.Spec.Resp.Timestamp.After(doc.Spec.Req.Timestamp) {
+				secs := uint64(math.Ceil(doc.Spec.Resp.Timestamp.Sub(doc.Spec.Req.Timestamp).Seconds()))
+				if secs > maxRecordedSec {
+					maxRecordedSec = secs
+				}
+			}
+		}
+	}
+	target := uint64(minLearnTimeoutSec)
+	if needed := maxRecordedSec + headroomSec; needed > target {
+		target = needed
+	}
+	if configured > target {
+		target = configured
+	}
+	return target
 }

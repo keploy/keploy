@@ -273,8 +273,8 @@ const sameDest = "="
 // destOf is the destination in a recorded request's operation key, for the
 // live request live: the same one as the strict matcher's (sameDestination,
 // S1), else the recording's own (its container's key, or its authority).
-// Strict replay (learnedMatchOf / scopeOfEntries) calls destOf directly and
-// stays fail-closed for pre-2025 host-less HTTP/1.1 mocks.
+// Host-bearing mocks stay strictly bound to their recorded host, while legacy
+// pre-2025 host-less HTTP/1.1 mocks resolve cleanly via sameDestination.
 func destOf(live, rec httpParts) string {
 	if sameDestination(live.dest, rec.dest) {
 		return sameDest

@@ -1370,13 +1370,16 @@ func TestHTTPRecordLearnConcurrentIdenticalOwn(t *testing.T) {
 			}
 			wg.Wait()
 			mm.Close()
-			if len(got) != k || misses != 3 {
-				t.Fatalf("fast=%v rep %d: %d distinct answers (want %d), %d misses (want 3): %v", fast, rep, len(got), k, misses, got)
+			// Under the exact own-repeat re-serve rule, all k own recordings are
+			// consumed once and the 3 additional identical concurrent calls
+			// re-serve an already-consumed own recording (0 misses, k+3 total
+			// answers across all k distinct recordings).
+			totalServed := 0
+			for _, n := range got {
+				totalServed += n
 			}
-			for b, n := range got {
-				if n != 1 {
-					t.Fatalf("fast=%v rep %d: answer %s served %d times", fast, rep, b, n)
-				}
+			if len(got) != k || misses != 0 || totalServed != k+3 {
+				t.Fatalf("fast=%v rep %d: %d distinct answers (want %d), totalServed=%d (want %d), %d misses (want 0): %v", fast, rep, len(got), k, totalServed, k+3, misses, got)
 			}
 		}
 	}

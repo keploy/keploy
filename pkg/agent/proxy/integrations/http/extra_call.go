@@ -139,6 +139,56 @@ func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integration
 	}
 }
 
+// bindsVariable reports whether m binds any fresh variable from the request.
+// Re-matching a consumed mock that has a Bind would accept a different live
+// payload (e.g. a 3rd distinct charge {"key":"x-3"}) instead of an exact repeat.
+func bindsVariable(m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	for _, v := range m.Spec.Variables {
+		if v.Bind != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// filterExactOwnRepeatCandidates keeps only consumed mocks of the open test
+// that do not bind a fresh variable (plain exact mocks and Use-only mocks
+// whose bound values already match).
+func filterExactOwnRepeatCandidates(mocks []*models.Mock) []*models.Mock {
+	var out []*models.Mock
+	for _, m := range mocks {
+		if !bindsVariable(m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// renderOwnRepeat returns the mock to re-serve for an exact own-repeat match
+// of an already-consumed recording of the open test: for variable-bearing
+// recordings it re-runs the read-only variable match to render response
+// bindings; for plain recordings it returns own directly.
+func (h *HTTP) renderOwnRepeat(ctx context.Context, input *req, mockDb integrations.MockMemDb, own *models.Mock, headerNoise, bodyNoise map[string][]string, urlNoise []string) *models.Mock {
+	if own == nil || own.Spec.HTTPReq == nil || bindsVariable(own) {
+		return nil
+	}
+	if !hasVariables(own) {
+		return own
+	}
+	v := variableTable(mockDb)
+	if v != nil {
+		v = v.Clone()
+	}
+	matched, mk, _, err := h.match(ctx, input, answeredOnly{MockMemDb: mockDb, mocks: []*models.Mock{own}, vars: v}, headerNoise, bodyNoise, urlNoise, false)
+	if err != nil || !matched || mk == nil || mk.Spec.HTTPReq == nil {
+		return nil
+	}
+	return mk
+}
+
 // answeredDiag widens the diagnosis of a miss, under exact serving (the
 // exact serving), to the open test's answered mocks. Each test mock answers
 // once and is then in no read, so a call a test makes after the recording
@@ -247,10 +297,20 @@ func (a answeredOnly) AbsentNameOK(key string) bool {
 // a no-op so dry matching on answeredOnly never mutates per-test attribution.
 func (answeredOnly) RecordExcusedAbsentHeaderNames(*models.Mock, []models.ExcusedAbsentHeader) {}
 
+// TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator
+// fail-closed: answeredOnly dry matching (ownCall / extraCall) never enters
+// the Pass-1 absent-header fallback tier.
+func (answeredOnly) TolerateAbsentHeaderKeys() bool { return false }
+
+// IsExplicitWorkerOrStartup implements integrations.Pass1AbsentTolerator
+// fail-closed on answeredOnly.
+func (answeredOnly) IsExplicitWorkerOrStartup(string) bool { return false }
+
 var (
 	_ integrations.AbsentPropagatedMatcher = answeredOnly{}
 	_ integrations.AbsentVerdictMatcher    = answeredOnly{}
 	_ integrations.AbsentNamesMatcher      = answeredOnly{}
+	_ integrations.Pass1AbsentTolerator    = answeredOnly{}
 )
 
 func (a answeredOnly) GetPerTestMocksInWindow() ([]*models.Mock, error) { return a.mocks, nil }

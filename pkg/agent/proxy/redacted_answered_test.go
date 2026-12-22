@@ -99,11 +99,11 @@ func TestARepeatOfACallAnAnsweredRedactingRecordingServedStaysRedacted(t *testin
 			p.Integrations = map[integrations.IntegrationType]integrations.Integrations{integrations.HTTP: httpint.New(zap.New(core))}
 			p.integrationsPriority = []ParserPriority{{Priority: 1, ParserType: integrations.HTTP}}
 			body := `{"assertion":"` + secret + `","x":"alpha1"}`
-			send := func() (int, string) {
+			sendTo := func(path string) (int, string) {
 				app, src := acceptedConn(t)
 				done := make(chan error, 1)
 				go func() { done <- p.handleConnection(context.Background(), src) }()
-				call := "POST /x HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
+				call := "POST " + path + " HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
 				if _, err := app.Write([]byte(call)); err != nil {
 					t.Fatal(err)
 				}
@@ -117,12 +117,16 @@ func TestARepeatOfACallAnAnsweredRedactingRecordingServedStaysRedacted(t *testin
 				_ = awaitEvent(t, done, "handleConnection returning after the client left")
 				return status, got
 			}
-			if status, got := send(); status != 200 || got != `{"from":"recording"}` {
+			if status, got := sendTo("/x"); status != 200 || got != `{"from":"recording"}` {
 				t.Fatalf("the redacting recording did not answer the first call: %d %q; logs: %v", status, got, logs.All())
 			}
 			again()
-			if status, got := send(); got == `{"from":"recording"}` {
-				t.Fatalf("the repeat was answered by the recording again (%d)", status)
+			// Under the exact own-repeat re-serve rule, an identical POST /x
+			// while the test is open would re-serve; send a non-identical path
+			// (/x?retry=1) carrying the same secret so it misses and verifies
+			// the answered redacting recording still redacts the miss.
+			if status, got := sendTo("/x?retry=1"); got == `{"from":"recording"}` {
+				t.Fatalf("the non-identical retry was answered by the recording again (%d)", status)
 			}
 
 			if n := logs.FilterMessageSnippet("mock mismatch: no matching mock for outgoing call").Len(); n != 1 {

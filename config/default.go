@@ -61,7 +61,7 @@ test:
   apiTimeout: 5
   skipCoverage: false
   coverageReportPath: ""
-  ignoreOrdering: false
+  ignoreOrdering: true
   mongoPassword: ""
   language: ""
   jacocoAgentPath: ""

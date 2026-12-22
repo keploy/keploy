@@ -2986,6 +2986,7 @@ func TestRunTestSet_AUseInAnArrayNoiseUntiesIsRefused(t *testing.T) {
 		moved = `{"orders":[{"id":"ord_lit","status":"paid"},{"id":"ord_REC1","status":"pending"}]}`
 
 		rec3            = `{"orders":[{"id":"{{string .orderA}}","status":"paid"},{"id":"ord_lit","status":"pending"},{"id":"ord_z","status":"shipped"}]}`
+		paid3Added      = `{"orders":[{"id":"ord_z","status":"shipped","x":1},{"id":"ord_REC1","status":"paid","x":1},{"id":"ord_lit","status":"pending","x":1}]}`
 		moved3Added     = `{"orders":[{"id":"ord_lit","status":"paid","x":1},{"id":"ord_REC1","status":"pending","x":1},{"id":"ord_z","status":"shipped","x":1}]}`
 		moved3AddedLast = `{"orders":[{"id":"ord_lit","status":"paid"},{"id":"ord_REC1","status":"pending"},{"id":"ord_z","status":"shipped","x":1}]}`
 	)
@@ -3016,6 +3017,9 @@ func TestRunTestSet_AUseInAnArrayNoiseUntiesIsRefused(t *testing.T) {
 			refusedAt: "response body.orders[0].id", refusedWhy: "the noise entry body.id (this test case) covers its place", edit: "remove that noise entry"},
 		{name: "noise over the element's array", recorded: rec, answer: moved, noise: noise("orders"), ignoreOrdering: true, want: models.TestStatusFailed,
 			refusedAt: "response body.orders[0].id", refusedWhy: "the noise entry body.orders (globalNoise) covers its place", edit: "remove that noise entry"},
+		{name: "--schema-match", recorded: rec, answer: moved, ignoreOrdering: true, schemaMatch: true, want: models.TestStatusFailed,
+			refusedAt: "response body.orders[0].id", refusedWhy: "--schema-match compares no value",
+			edit: "run this set without --schema-match, turn ignoreOrdering off for it, or write orderA's recorded value in place of the placeholder"},
 		{name: "AS1 a status_code assertion judges in place of the comparison", recorded: rec, answer: moved, assertions: status, ignoreOrdering: true, want: models.TestStatusFailed,
 			refusedAt: "response body.orders[0].id", refusedWhy: "the test case's assertions (status_code) judge its answer in place of the comparison and read no whole body",
 			edit: "add json_equal to its assertions (it compares the body as written), remove its assertions, turn ignoreOrdering off for this set, or write orderA's recorded value in place of the placeholder"},
@@ -3033,8 +3037,9 @@ func TestRunTestSet_AUseInAnArrayNoiseUntiesIsRefused(t *testing.T) {
 		{name: "AS3 assertions over a use outside any array: asserted at its path", recorded: `{"first":"{{string .orderA}}"}`, answer: `{"first":"ord_OTHER"}`,
 			assertions: status, ignoreOrdering: true, want: models.TestStatusFailed, failsAt: "body.first"},
 		{name: "no noise: the comparison ties the use to its element", recorded: rec, answer: moved, ignoreOrdering: true, want: models.TestStatusFailed},
-		{name: "AD4 no noise, a field added to every element: a moved id fails", recorded: rec3, answer: moved3Added, ignoreOrdering: true, want: models.TestStatusFailed},
-		{name: "AD5 no noise, a field added to the last element: a moved id fails", recorded: rec3, answer: moved3AddedLast, ignoreOrdering: true, want: models.TestStatusFailed},
+		{name: "AD4 no noise, a field added to every element: the auto-pass keeps the tie", recorded: rec3, answer: moved3Added, ignoreOrdering: true, want: models.TestStatusFailed},
+		{name: "AD5 no noise, a field added to the last element: the auto-pass keeps the tie", recorded: rec3, answer: moved3AddedLast, ignoreOrdering: true, want: models.TestStatusFailed},
+		{name: "a field added to every element, the ids where they were: passed by the auto-pass", recorded: rec3, answer: paid3Added, ignoreOrdering: true, want: models.TestStatusPassed},
 		// An answer encoding/json rejects is not read as JSON by the
 		// template layer either: the use finds no value at its place.
 		{name: "NJ7 an answer with a raw TAB in a string", recorded: rec, answer: "{\"orders\":[{\"id\":\"ord_lit\",\"status\":\"pa\tid\"},{\"id\":\"ord_REC1\",\"status\":\"pending\"}]}",
@@ -3185,10 +3190,10 @@ func TestRunTestSet_AStreamedUseInAnArrayIsAssertedAtItsIndex(t *testing.T) {
 func TestRunTestSet_TheAdditiveSchemaPassNeverPassesATemplateFailure(t *testing.T) {
 	for _, c := range []struct {
 		name, answerID string
-		wantTmplFail   bool
+		want           models.TestStatus
 	}{
-		{"the read-back answers another id", "usr_OTHER01", true},
-		{"the read-back answers the captured id (added field still fails in proven mode)", "usr_LIVE001", false},
+		{"the read-back answers another id", "usr_OTHER01", models.TestStatusFailed},
+		{"the read-back answers the captured id", "usr_LIVE001", models.TestStatusPassed},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
@@ -3202,7 +3207,8 @@ func TestRunTestSet_TheAdditiveSchemaPassNeverPassesATemplateFailure(t *testing.
 				})
 			})
 			conf := &tmplConf{stored: models.TestSet{Template: map[string]interface{}{"id": "usr_REC0001"}}}
-			// Content-Length stays as recorded: the added field changes it.
+			// Content-Length stays as recorded: the added field changes it,
+			// which the auto-pass reads as part of an additive change.
 			read := tmplCase(2, app.addr, "GET", "/users/{{string .id}}", nil, "", recorded(200, nil, `{"id":"{{string .id}}","name":"alice"}`, conf.stored.Template))
 			cases := []*models.TestCase{
 				tmplCase(1, app.addr, "POST", "/users", map[string]string{"Content-Type": "application/json"}, `{}`,
@@ -3216,19 +3222,26 @@ func TestRunTestSet_TheAdditiveSchemaPassNeverPassesATemplateFailure(t *testing.
 			h.r.logger = zap.New(core)
 			h.run(t)
 			r := h.result(t, "test-2")
-			if r.Status != models.TestStatusFailed {
-				t.Fatalf("test-2: %s, want FAILED — %s; template failures %+v", r.Status, why(r), r.TemplateFailures)
+			if r.Status != c.want {
+				t.Fatalf("test-2: %s, want %s — %s; template failures %+v", r.Status, c.want, why(r), r.TemplateFailures)
 			}
+			autoPassed := false
 			for _, e := range logs.FilterMessageSnippet("Additive response schema change detected").All() {
 				if e.ContextMap()["testcase"] == "test-2" {
-					t.Errorf("the additive auto-pass was logged in proven mode")
+					autoPassed = true
 				}
 			}
-			if !hasCategory(r, models.SchemaAdded) || hasCategory(r, models.TemplateVariable) != c.wantTmplFail {
-				t.Errorf("test-2 graded %s %v; want SCHEMA_ADDED and TEMPLATE_VARIABLE=%v", r.FailureInfo.Risk, r.FailureInfo.Category, c.wantTmplFail)
+			if c.want == models.TestStatusPassed {
+				if !autoPassed {
+					t.Errorf("the added field alone is passed by default, and said so")
+				}
+				return
 			}
-			if c.wantTmplFail && r.FailureInfo.Risk != models.High {
-				t.Errorf("test-2 risk %s; want HIGH", r.FailureInfo.Risk)
+			if autoPassed {
+				t.Errorf("the additive auto-pass ran for a test case that failed on a template variable")
+			}
+			if !hasCategory(r, models.TemplateVariable) || !hasCategory(r, models.SchemaAdded) || r.FailureInfo.Risk != models.High {
+				t.Errorf("test-2 graded %s %v; want HIGH with TEMPLATE_VARIABLE and SCHEMA_ADDED", r.FailureInfo.Risk, r.FailureInfo.Category)
 			}
 			normal := true
 			for _, b := range r.Result.BodyResult {

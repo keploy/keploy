@@ -84,16 +84,8 @@ echo "$OUTPUT"
 PASS_COUNT=$(echo "$OUTPUT" | grep -c "Testrun passed" || true)
 FAIL_COUNT=$(echo "$OUTPUT" | grep -c "Testrun failed" || true)
 
-# In proven mode --schema-match is ignored and every response field is asserted,
-# so 5 unchanged tests pass and 8 changed tests fail. When replaying against a
-# pre-flip `latest` release (still exposing --must-pass), --schema-match passes
-# the 3 schema-compatible value/additive changes (8 pass and 5 fail).
-EXP_PASS=5
-EXP_FAIL=8
-if "$REPLAY_BIN" test --help 2>&1 | grep -q -- '--must-pass'; then
-    EXP_PASS=8
-    EXP_FAIL=5
-fi
+EXP_PASS=8
+EXP_FAIL=5
 echo "------------------------------------------------"
 echo "Results Summary: $PASS_COUNT PASSED, $FAIL_COUNT FAILED"
 echo "Expected Results: $EXP_PASS PASSED, $EXP_FAIL FAILED"
