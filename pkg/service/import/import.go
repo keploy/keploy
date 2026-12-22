@@ -386,7 +386,7 @@ func (pi *PostmanImporter) processEmptyResponse(testItem *TestData, globalVariab
 		return nil
 	}
 
-	req := constructRequest(&testItem.Request, globalVariables)
+	req := constructRequest(pi.logger, &testItem.Request, globalVariables)
 	if req.URL != "" {
 		resp, err := pi.sendRequest(req, basePath)
 		if err != nil {
@@ -420,9 +420,9 @@ func (pi *PostmanImporter) writeTestData(testItem TestData, root, testsPath stri
 	for _, response := range testItem.Response {
 		testName := fmt.Sprintf("test-%d", *testCounter+1)
 
-		requestSchema := constructRequest(response.OriginalRequest, globalVariables)
+		requestSchema := constructRequest(pi.logger, response.OriginalRequest, globalVariables)
 		if response.OriginalRequest == nil {
-			requestSchema = constructRequest(&testItem.Request, globalVariables)
+			requestSchema = constructRequest(pi.logger, &testItem.Request, globalVariables)
 		}
 
 		responseSchema := constructResponse(response)
@@ -456,7 +456,7 @@ func (pi *PostmanImporter) writeTestData(testItem TestData, root, testsPath stri
 	return nil
 }
 
-func constructRequest(req *PostmanRequest, variables map[string]string) models.HTTPReq {
+func constructRequest(logger *zap.Logger, req *PostmanRequest, variables map[string]string) models.HTTPReq {
 	if req == nil {
 		return models.HTTPReq{}
 	}
@@ -478,6 +478,11 @@ func constructRequest(req *PostmanRequest, variables map[string]string) models.H
 		requestSchema.Body = processUrlencodedBody(req.Body.Urlencoded)
 	case "formdata":
 		requestSchema.Form = processFormdataBody(req.Body.Formdata)
+	case "graphql":
+		requestSchema.Body = processGraphQLBody(logger, req.Body.GraphQL, variables)
+		if !hasHeader(headers, "Content-Type") {
+			headers["Content-Type"] = "application/json"
+		}
 	}
 
 	return requestSchema
@@ -507,6 +512,44 @@ func extractURL(url interface{}) string {
 	default:
 		return ""
 	}
+}
+
+// processGraphQLBody builds the JSON body Postman sends for a request in
+// graphql mode, after substituting {{placeholders}} in the query and the
+// variables. The variables are left out when empty, or with a warning when
+// they are still not valid JSON after substitution.
+func processGraphQLBody(logger *zap.Logger, body *PostmanGraphQLBody, variables map[string]string) string {
+	if body == nil {
+		return ""
+	}
+
+	payload := struct {
+		Query     string          `json:"query"`
+		Variables json.RawMessage `json:"variables,omitempty"`
+	}{Query: replaceTemplateVars(body.Query, variables)}
+
+	if vars := strings.TrimSpace(replaceTemplateVars(body.variablesText(), variables)); vars != "" {
+		if json.Valid([]byte(vars)) {
+			payload.Variables = json.RawMessage(vars)
+		} else {
+			logger.Warn("GraphQL variables are not valid JSON after variable substitution, importing the request without them")
+		}
+	}
+
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	return string(out)
+}
+
+func hasHeader(headers map[string]string, name string) bool {
+	for key := range headers {
+		if strings.EqualFold(key, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func processUrlencodedBody(body []map[string]interface{}) string {
@@ -714,7 +757,24 @@ type PostmanRequestBody struct {
 	Raw        string                   `json:"raw"`
 	Urlencoded []map[string]interface{} `json:"urlencoded"`
 	Formdata   []map[string]interface{} `json:"formdata"`
+	GraphQL    *PostmanGraphQLBody      `json:"graphql"`
 	Options    map[string]interface{}   `json:"options"`
+}
+
+type PostmanGraphQLBody struct {
+	Query string `json:"query"`
+	// Variables is a JSON string in Postman exports; some converters write
+	// an inline object instead.
+	Variables json.RawMessage `json:"variables"`
+}
+
+// variablesText returns the variables as JSON text, unquoting the string form.
+func (b *PostmanGraphQLBody) variablesText() string {
+	var s string
+	if err := json.Unmarshal(b.Variables, &s); err == nil {
+		return s
+	}
+	return string(b.Variables)
 }
 
 type PostmanResponse struct {
