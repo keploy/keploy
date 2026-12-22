@@ -253,6 +253,10 @@ func (a *Agent) StoreMocks(w http.ResponseWriter, r *http.Request) {
 			writeBatchedJSON(w, r, http.StatusUnprocessableEntity, refused)
 			return
 		}
+		if errors.Is(err, agent.ErrStoreMocksSpillBudgetExceeded) {
+			writeErr(http.StatusInsufficientStorage, err)
+			return
+		}
 		writeErr(http.StatusInternalServerError, err)
 		return
 	}

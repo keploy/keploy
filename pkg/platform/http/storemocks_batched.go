@@ -22,13 +22,29 @@ import (
 )
 
 const (
-	storeMocksBatchMaxMocks = 500
-	storeMocksBatchMaxBytes = 8 << 20 // 8 MiB uncompressed target per batch
-	storeMocksBatchTimeout  = 120 * time.Second
-	storeMocksAbortTimeout  = 5 * time.Second
-	storeMocksMaxRetries    = 5
-	storeMocksMaxRestarts   = 3
+	storeMocksBatchMaxMocks  = 500
+	storeMocksBatchMaxBytes  = 8 << 20 // 8 MiB uncompressed target per batch
+	storeMocksBatchTimeout   = 120 * time.Second
+	storeMocksCommitMaxWait  = 10 * time.Minute
+	storeMocksAbortTimeout   = 5 * time.Second
+	storeMocksMaxRetries     = 5
+	storeMocksMaxRestarts    = 3
 )
+
+// storeMocksCommitTimeoutFor scales the CommitStoreMocks RPC deadline with the
+// uploaded corpus size so finalizing large on-disk stores (Flush + Finalize +
+// LoadStatements) on 1-CPU replay sidecars does not spuriously time out at 120s.
+func storeMocksCommitTimeoutFor(totalMocks int, totalRawBytes int64) time.Duration {
+	extra := time.Duration(totalRawBytes/(8<<20))*time.Second + time.Duration(totalMocks/250)*time.Second
+	timeout := storeMocksBatchTimeout + extra
+	if timeout < storeMocksBatchTimeout {
+		return storeMocksBatchTimeout
+	}
+	if timeout > storeMocksCommitMaxWait {
+		return storeMocksCommitMaxWait
+	}
+	return timeout
+}
 
 // storeMocksRetryBaseDelay is the base exponential backoff delay between
 // transient batch retries (capped at storeMocksRetryMaxDelay). Variable so
@@ -75,6 +91,32 @@ func (a *AgentClient) probeStoreMocksCaps(ctx context.Context) storeMocksCaps {
 	return caps
 }
 
+func estimateStringMapBytes(m map[string]string) int {
+	est := 0
+	for k, v := range m {
+		est += 16 + len(k) + len(v)
+	}
+	return est
+}
+
+func estimatePostgresV3CellsBytes(rows []models.PostgresV3Cells) int {
+	est := 0
+	for _, row := range rows {
+		est += 32
+		for _, cell := range row {
+			switch v := cell.Value.(type) {
+			case string:
+				est += 16 + len(v)
+			case []byte:
+				est += 16 + len(v)
+			default:
+				est += 32
+			}
+		}
+	}
+	return est
+}
+
 // estimateMockBytes returns an approximate uncompressed byte size for m so
 // batches stay bounded to <= storeMocksBatchMaxBytes without reading payloads
 // off disk ahead of time.
@@ -86,23 +128,34 @@ func estimateMockBytes(m *models.Mock) int {
 		return n
 	}
 	est := 512 + len(m.Name)
+	est += estimateStringMapBytes(m.Spec.Metadata)
 	if m.Spec.HTTPReq != nil {
-		est += len(m.Spec.HTTPReq.URL) + len(m.Spec.HTTPReq.Body)
+		est += len(m.Spec.HTTPReq.URL) + len(m.Spec.HTTPReq.Body) + estimateStringMapBytes(m.Spec.HTTPReq.Header)
 	}
 	if m.Spec.HTTPResp != nil {
-		est += len(m.Spec.HTTPResp.Body)
+		est += len(m.Spec.HTTPResp.Body) + estimateStringMapBytes(m.Spec.HTTPResp.Header)
 	}
 	if m.Spec.GRPCReq != nil {
-		est += len(m.Spec.GRPCReq.Body.DecodedData)
+		est += len(m.Spec.GRPCReq.Body.DecodedData) +
+			estimateStringMapBytes(m.Spec.GRPCReq.Headers.PseudoHeaders) +
+			estimateStringMapBytes(m.Spec.GRPCReq.Headers.OrdinaryHeaders)
+		for i := range m.Spec.GRPCReq.AdditionalMessages {
+			est += 32 + len(m.Spec.GRPCReq.AdditionalMessages[i].DecodedData)
+		}
 	}
 	if m.Spec.GRPCResp != nil {
-		est += len(m.Spec.GRPCResp.Body.DecodedData)
+		est += len(m.Spec.GRPCResp.Body.DecodedData) +
+			estimateStringMapBytes(m.Spec.GRPCResp.Headers.PseudoHeaders) +
+			estimateStringMapBytes(m.Spec.GRPCResp.Headers.OrdinaryHeaders)
+		for i := range m.Spec.GRPCResp.AdditionalMessages {
+			est += 32 + len(m.Spec.GRPCResp.AdditionalMessages[i].DecodedData)
+		}
 	}
 	if m.Spec.HTTP2Req != nil {
-		est += len(m.Spec.HTTP2Req.URL) + len(m.Spec.HTTP2Req.Body)
+		est += len(m.Spec.HTTP2Req.URL) + len(m.Spec.HTTP2Req.Body) + estimateStringMapBytes(m.Spec.HTTP2Req.Headers)
 	}
 	if m.Spec.HTTP2Resp != nil {
-		est += len(m.Spec.HTTP2Resp.Body)
+		est += len(m.Spec.HTTP2Resp.Body) + estimateStringMapBytes(m.Spec.HTTP2Resp.Headers) + estimateStringMapBytes(m.Spec.HTTP2Resp.Trailers)
 	}
 	for i := range m.Spec.GenericRequests {
 		for j := range m.Spec.GenericRequests[i].Message {
@@ -120,9 +173,33 @@ func estimateMockBytes(m *models.Mock) int {
 	for i := range m.Spec.MongoResponses {
 		est += estimateMongoMessageBytes(m.Spec.MongoResponses[i].Message)
 	}
-	est += len(m.Spec.MySQLRequests) * 512
+	for i := range m.Spec.MySQLRequests {
+		est += 512 + estimateStringMapBytes(m.Spec.MySQLRequests[i].Meta)
+	}
 	for i := range m.Spec.MySQLResponses {
-		est += 256 + len(m.Spec.MySQLResponses[i].Payload)
+		est += 256 + len(m.Spec.MySQLResponses[i].Payload) + estimateStringMapBytes(m.Spec.MySQLResponses[i].Meta)
+	}
+	for i := range m.Spec.PostgresRequestsV2 {
+		for j := range m.Spec.PostgresRequestsV2[i].Packets {
+			est += 256 + estimateStringMapBytes(m.Spec.PostgresRequestsV2[i].Packets[j].Meta)
+		}
+	}
+	for i := range m.Spec.PostgresResponsesV2 {
+		est += 256 + len(m.Spec.PostgresResponsesV2[i].Payload)
+		for j := range m.Spec.PostgresResponsesV2[i].Packets {
+			est += 256 + estimateStringMapBytes(m.Spec.PostgresResponsesV2[i].Packets[j].Meta)
+		}
+	}
+	if pg3 := m.Spec.PostgresV3; pg3 != nil {
+		if pg3.Data != nil {
+			est += 256 + estimatePostgresV3CellsBytes(pg3.Data.Rows)
+		}
+		if pg3.Query != nil {
+			est += 256 + len(pg3.Query.SQLNormalized)
+			if pg3.Query.Response != nil {
+				est += estimatePostgresV3CellsBytes(pg3.Query.Response.Rows)
+			}
+		}
 	}
 	return est
 }
@@ -370,7 +447,7 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 			continue
 		}
 
-		concurrent, restartReason, retries, err := a.commitStoreMocks(ctx, stagingID, instanceID)
+		concurrent, restartReason, retries, err := a.commitStoreMocks(ctx, stagingID, instanceID, len(all), totalRaw)
 		retriesUsed += retries
 		if restartReason != "" {
 			lastRestartReason = restartReason
@@ -546,8 +623,9 @@ func (a *AgentClient) sendStoreMocksBatch(ctx context.Context, stagingID string,
 	return "", retries, fmt.Errorf("storemocks batch %d exhausted retries", seq)
 }
 
-func (a *AgentClient) commitStoreMocks(ctx context.Context, stagingID string, expectedInstance string) (concurrent bool, restartReason string, retries int, err error) {
+func (a *AgentClient) commitStoreMocks(ctx context.Context, stagingID string, expectedInstance string, totalMocks int, totalRawBytes int64) (concurrent bool, restartReason string, retries int, err error) {
 	endpoint := fmt.Sprintf("%s/storemocks/commit?id=%s", a.conf.AgentURI(), url.QueryEscape(stagingID))
+	commitTimeout := storeMocksCommitTimeoutFor(totalMocks, totalRawBytes)
 
 	for attempt := 0; attempt <= storeMocksMaxRetries; attempt++ {
 		if attempt > 0 {
@@ -557,7 +635,7 @@ func (a *AgentClient) commitStoreMocks(ctx context.Context, stagingID string, ex
 			}
 		}
 
-		reqCtx, cancel := context.WithTimeout(ctx, storeMocksBatchTimeout)
+		reqCtx, cancel := context.WithTimeout(ctx, commitTimeout)
 		req, err := newAgentRequest(reqCtx, http.MethodPost, endpoint, nil)
 		if err != nil {
 			cancel()

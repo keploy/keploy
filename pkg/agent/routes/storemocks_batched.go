@@ -167,6 +167,8 @@ func (a *Agent) StoreMocksBatch(w http.ResponseWriter, r *http.Request) {
 		case errors.As(err, &conflict):
 			resp.ExpectedSeq = conflict.ExpectedSeq
 			writeBatchedJSON(w, r, http.StatusConflict, resp)
+		case errors.Is(err, agent.ErrStoreMocksSpillBudgetExceeded):
+			writeBatchedJSON(w, r, http.StatusInsufficientStorage, resp)
 		default:
 			writeBatchedJSON(w, r, http.StatusInternalServerError, resp)
 		}
