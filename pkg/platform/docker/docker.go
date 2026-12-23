@@ -1533,6 +1533,11 @@ func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Nod
 
 	// If either profiling is enabled, updated environment and volumes
 	if len(pprofEnv) > 0 {
+		// Forward the non-root host caller's UID/GID so the root keploy-agent
+		// container hands newly created 0600 profile files back to the caller
+		// and can reopen them on subsequent runs.
+		pprofEnv = append(pprofEnv, profileCallerEnv()...)
+
 		// 1. Append Env Vars
 		// Find environment node
 		var envNode *yaml.Node
