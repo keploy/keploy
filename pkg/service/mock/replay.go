@@ -171,8 +171,10 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	if m.config.Mock.Strict {
 		return errors.New("--strict is not used: keploy's verdict fails a run on every call the recording did not answer, charged to a test or not")
 	}
-	if err := m.refuseProvenDocker("replay"); err != nil {
-		return err
+	if !wholeRunMode.Load() {
+		if err := m.refuseProvenDocker("replay"); err != nil {
+			return err
+		}
 	}
 	if err := m.checkRealDeps(); err != nil {
 		return err
@@ -184,7 +186,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	if policy == "" {
 		policy = models.MissFail
 	}
-	if policy != models.MissFail {
+	if policy != models.MissFail && !wholeRunMode.Load() {
 		// A call served live is not a miss, so it would reach no test's
 		// evidence and no verdict: a test that called real infra would pass.
 		return fmt.Errorf("--on-miss %s is not supported: keploy judges each test by the calls the recording answers, so a miss must fail it (--on-miss fail)", policy)

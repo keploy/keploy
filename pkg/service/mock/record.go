@@ -70,6 +70,20 @@ var replaysJudged atomic.Bool
 // recorded answer does not fail the command.
 func JudgeReplays() { replaysJudged.Store(true) }
 
+// wholeRunMode marks an active mock record/replay invocation whose caller is
+// judging a project without per-test SDK boundaries as a single run (Case 23).
+// Strict matching in the proxy/agent stays 100% on; only the per-test-only
+// docker/--from-container and --on-miss!=fail refusals are lifted.
+var wholeRunMode atomic.Bool
+
+// SetWholeRunMode sets whole-run unit mode for the active mock record/replay
+// call and returns a restore function. Per-test mode (the default) keeps all
+// per-test refusals intact.
+func SetWholeRunMode(on bool) func() {
+	prev := wholeRunMode.Swap(on)
+	return func() { wholeRunMode.Store(prev) }
+}
+
 // Record runs the wrapped test command and captures every outgoing dependency
 // call into the configured named mock set. It writes ONLY mocks (no incoming
 // test cases), overwrites the set in place so a re-record produces a clean
@@ -86,8 +100,10 @@ func (m *mockService) Record(ctx context.Context) error {
 	name := m.setName()
 	requests := m.requests()
 	started := time.Now()
-	if err := m.refuseProvenDocker("record"); err != nil {
-		return err
+	if !wholeRunMode.Load() {
+		if err := m.refuseProvenDocker("record"); err != nil {
+			return err
+		}
 	}
 	if err := m.checkRealDeps(); err != nil {
 		return err
