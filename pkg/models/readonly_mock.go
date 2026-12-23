@@ -597,9 +597,13 @@ func sqlCallsOnlyAllowlistedPureFunctions(norm string) bool {
 		if isSQLIdentStart(ch) {
 			start := i
 			hasDot := false
+			hasNonASCII := false
 			for i < n && (isSQLIdentPart(norm[i]) || norm[i] == '.') {
 				if norm[i] == '.' {
 					hasDot = true
+				}
+				if norm[i] >= 0x80 {
+					hasNonASCII = true
 				}
 				i++
 			}
@@ -609,8 +613,13 @@ func sqlCallsOnlyAllowlistedPureFunctions(norm string) bool {
 				j++
 			}
 			if j < n && norm[j] == '(' {
-				// Reject schema-qualified function calls (including spaced "public . count(...)").
-				if hasDot {
+				// Reject schema-qualified calls (including spaced "public . count(...)"),
+				// non-ASCII function identifiers (prevents Unicode ToUpper spoofing like
+				// U+017F "ſum" -> "SUM"), and digit-prefixed MySQL identifiers ("1count(...)").
+				if hasDot || hasNonASCII {
+					return false
+				}
+				if start > 0 && norm[start-1] >= '0' && norm[start-1] <= '9' {
 					return false
 				}
 				k := start - 1

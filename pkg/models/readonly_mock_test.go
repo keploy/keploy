@@ -421,6 +421,10 @@ func TestIsReadOnlyDataMock_HTTPConditionsFailClosed(t *testing.T) {
 		{"mariadb_exec_comment_for_update", "SELECT id FROM orders /*M! FOR UPDATE */"},
 		{"mariadb_exec_comment_lower_delete", "SELECT id FROM orders /*m!100001 ; DELETE FROM orders */"},
 		{"mysql_session_var_assign", "SELECT @counter := @counter + 1 FROM orders"},
+		{"unicode_long_s_sum_spoof", "SELECT \u017fum(id) FROM orders"},
+		{"unicode_long_s_coalesce_spoof", "SELECT coale\u017fce(id, 0) FROM orders"},
+		{"mysql_digit_prefix_count_spoof", "SELECT 1count(id) FROM orders"},
+		{"mysql_digit_prefix_sum_spoof", "SELECT 0sum(id) FROM orders"},
 	} {
 		if IsReadOnlyDataMock(makePGQueryMock("pg-"+tc.name, tc.sql)) {
 			t.Fatalf("PostgresV3 %s (%q) must NOT be read-only", tc.name, tc.sql)
