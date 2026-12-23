@@ -51,7 +51,7 @@ func TestRecordedGivensAreTheTestsThatGaveAny(t *testing.T) {
 // recordedGivens): without either, every given binds with no recorded value
 // and each call that carries one misses.
 func TestARecordKeepsTheGivensAndItsReplayPushesThem(t *testing.T) {
-	judgeReplaysForTest(t)
+	provenOn(t)
 	g := []models.GivenValue{{Name: "given:nonce", Value: "1761609600123456789", Source: "a_test.go:20"}, {Name: "given:nonce#2", Value: "1761609600123456790"}}
 
 	dir := t.TempDir()
@@ -103,7 +103,7 @@ func TestARecordKeepsTheGivensAndItsReplayPushesThem(t *testing.T) {
 // every replayed test's browser would draw other numbers than its
 // recording's.
 func TestARecordKeepsEachTestsSeedAndItsReplayPushesIt(t *testing.T) {
-	judgeReplaysForTest(t)
+	provenOn(t)
 	const seed = "0123456789abcdef0123456789abcdef"
 	dir := t.TempDir()
 	w := mark("ui::tr", 0, 10*time.Millisecond)

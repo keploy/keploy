@@ -22,7 +22,7 @@ import (
 // count.
 
 // RepeatReadNamer names the repeated reads of each test of mock set set that
-// a replay serves . noise is the header noise the
+// a replay serves under the proven switch. noise is the header noise the
 // agent matches the set's calls with (httpint.NewRepeatReadNoise), which a
 // read's proof (httpint.RepeatReadOf) excuses and no other. owned is, by
 // test ID, the test's own recordings the agent holds, in the order its

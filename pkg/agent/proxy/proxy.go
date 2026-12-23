@@ -5350,6 +5350,11 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// Whether this session's client reads its sets' ends, on the run's
 	// manager alone: no set's end read asks a test worker's (AtSetEnd).
 	p.getMockManager().SetReadsSetEnds(opts.ReadsSetEnds)
+	// Whole-run (non-per-test) mock replay enables closed-allowlist inline
+	// per-run changing-value matching on strict misses.
+	p.stage(p.getMockManager(), "whole-run-changing", func(m *MockManager) {
+		m.SetWholeRunChangingValues(opts.WholeRunChangingValues)
+	})
 	// A new test set, as for the learn step above: its variables begin
 	// with none bound, the previous set's run's neither (its mocks
 	// reuse the names), and what its start-up binds before its first

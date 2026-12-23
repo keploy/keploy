@@ -27,6 +27,7 @@ import (
 // none. Mutation: drop the folder's copy into the test's entry, or name it as
 // the window gives it (absolute), and every row fails.
 func TestARecordNamesEachClaimedTestsFolderFromTheRepositorysTop(t *testing.T) {
+	setPerTestModeForTest(t, true)
 	judgedBuild(t)
 	at := func(ms int) time.Time { return runnerT0.Add(time.Duration(ms) * time.Millisecond) }
 	for _, nested := range []bool{false, true} {

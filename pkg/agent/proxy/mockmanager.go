@@ -651,6 +651,15 @@ type MockManager struct {
 	// without it AtSetEnd registers nothing.
 	readsSetEnds atomic.Bool
 
+	// wholeRunChanging enables the closed-allowlist inline per-run changing-
+	// values fallback for whole-run (non-per-test) mock replay sessions.
+	wholeRunChanging      atomic.Bool
+	wholeRunClearOverflow atomic.Bool
+	wholeRunClearMu       sync.RWMutex
+	wholeRunClearValues   map[string]struct{}
+	wholeRunFieldsMu      sync.Mutex
+	wholeRunMatchedFields map[string]struct{}
+
 	// place is where the replay's run is among the set's recorded windows
 	// (RunPlace, run_place.go).
 	place runPlace
@@ -1055,6 +1064,7 @@ func (m *MockManager) IsClosed() bool {
 // references to the cleared trees still observe valid (empty) trees
 // rather than panicking.
 func (m *MockManager) ResetForReplaySession() {
+	m.resetWholeRunChangingState()
 	m.bootPhase.Store(false)
 	m.resetStartupSummary()
 	m.startupLoggedMu.Lock()
@@ -7209,6 +7219,100 @@ var _ integrations.SetEndFiler = (*MockManager)(nil)
 // session; a registration AtSetEnd took in an earlier session stays.
 func (m *MockManager) SetReadsSetEnds(reads bool) {
 	m.readsSetEnds.Store(reads)
+}
+
+var _ integrations.WholeRunChangingValuesReader = (*MockManager)(nil)
+
+// SetWholeRunChangingValues configures whole-run inline per-run changing-value
+// matching for the replay session and resets per-session clear-value and
+// matched-field tracking.
+func (m *MockManager) SetWholeRunChangingValues(on bool) {
+	m.wholeRunChanging.Store(on)
+	m.resetWholeRunChangingState()
+}
+
+func (m *MockManager) resetWholeRunChangingState() {
+	m.wholeRunClearOverflow.Store(false)
+	m.wholeRunClearMu.Lock()
+	m.wholeRunClearValues = nil
+	m.wholeRunClearMu.Unlock()
+	m.wholeRunFieldsMu.Lock()
+	m.wholeRunMatchedFields = nil
+	m.wholeRunFieldsMu.Unlock()
+}
+
+// WholeRunChangingValues implements integrations.WholeRunChangingValuesReader.
+func (m *MockManager) WholeRunChangingValues() bool {
+	return m.wholeRunChanging.Load()
+}
+
+// RecordWholeRunClearValues implements integrations.WholeRunChangingValuesReader.
+// Bounded to 4096 entries so long-lived whole-run replays cannot grow unbounded.
+func (m *MockManager) RecordWholeRunClearValues(values []string) {
+	if len(values) == 0 || !m.wholeRunChanging.Load() {
+		return
+	}
+	const maxClearValues = 4096
+	m.wholeRunClearMu.Lock()
+	if m.wholeRunClearValues == nil {
+		m.wholeRunClearValues = make(map[string]struct{}, len(values))
+	}
+	for _, v := range values {
+		if v == "" {
+			continue
+		}
+		if _, exists := m.wholeRunClearValues[v]; !exists && len(m.wholeRunClearValues) >= maxClearValues {
+			m.wholeRunClearOverflow.Store(true)
+			break
+		}
+		m.wholeRunClearValues[v] = struct{}{}
+	}
+	m.wholeRunClearMu.Unlock()
+}
+
+// MarkWholeRunClearOverflow implements integrations.WholeRunChangingValuesReader.
+func (m *MockManager) MarkWholeRunClearOverflow() {
+	if !m.wholeRunChanging.Load() {
+		return
+	}
+	m.wholeRunClearOverflow.Store(true)
+}
+
+// SeenWholeRunClearValue implements integrations.WholeRunChangingValuesReader.
+func (m *MockManager) SeenWholeRunClearValue(value string) bool {
+	if value == "" {
+		return false
+	}
+	if m.wholeRunClearOverflow.Load() {
+		return true
+	}
+	m.wholeRunClearMu.RLock()
+	_, ok := m.wholeRunClearValues[value]
+	m.wholeRunClearMu.RUnlock()
+	return ok
+}
+
+// RecordWholeRunMatchedFields implements integrations.WholeRunChangingValuesReader.
+func (m *MockManager) RecordWholeRunMatchedFields(fields []string) []string {
+	if len(fields) == 0 {
+		return nil
+	}
+	m.wholeRunFieldsMu.Lock()
+	defer m.wholeRunFieldsMu.Unlock()
+	if m.wholeRunMatchedFields == nil {
+		m.wholeRunMatchedFields = make(map[string]struct{}, len(fields))
+	}
+	var added []string
+	for _, f := range fields {
+		if f == "" {
+			continue
+		}
+		if _, exists := m.wholeRunMatchedFields[f]; !exists {
+			m.wholeRunMatchedFields[f] = struct{}{}
+			added = append(added, f)
+		}
+	}
+	return added
 }
 
 // AtSetEnd implements integrations.SetEndFiler: file runs at each read of a

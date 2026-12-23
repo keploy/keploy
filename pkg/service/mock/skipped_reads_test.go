@@ -39,7 +39,7 @@ func httpMock(name, method string) *models.Mock {
 // test's write stays its own, served to no test, and a test that runs keeps
 // its reads.
 func TestASkippedTestsReadAnswersWhicheverTestMakesIt(t *testing.T) {
-	judgeReplaysForTest(t)
+	provenOn(t)
 	RegisterScopeSkipSource(func(context.Context, ScopeGateRequest) (map[string]string, map[string][]models.ScopeNeed, error) {
 		return map[string]string{"o::TestCRUD": "flaky: flipped"}, nil, nil
 	})
@@ -83,7 +83,7 @@ func TestASkippedTestsReadAnswersWhicheverTestMakesIt(t *testing.T) {
 // The skipped test's write keeps its mark under its test, and a test that
 // runs keeps its marks.
 func TestASkippedTestsMarkedReadMovesToWorkerAndIsMarkedForNoTest(t *testing.T) {
-	judgeReplaysForTest(t)
+	provenOn(t)
 	RegisterScopeSkipSource(func(context.Context, ScopeGateRequest) (map[string]string, map[string][]models.ScopeNeed, error) {
 		return map[string]string{"o::TestCRUD": "flaky: flipped"}, nil, nil
 	})
@@ -113,7 +113,7 @@ func TestASkippedTestsMarkedReadMovesToWorkerAndIsMarkedForNoTest(t *testing.T) 
 // answers at most one call: served to whichever test makes the call first, it
 // would be taken from the test that lists it.
 func TestASkippedReadATestThatRunsListsStaysThatTestsWithItsMark(t *testing.T) {
-	judgeReplaysForTest(t)
+	provenOn(t)
 	RegisterScopeSkipSource(func(context.Context, ScopeGateRequest) (map[string]string, map[string][]models.ScopeNeed, error) {
 		return map[string]string{"o::TestCRUD": "flaky: flipped"}, nil, nil
 	})
@@ -148,7 +148,7 @@ func TestASkippedReadATestThatRunsListsStaysThatTestsWithItsMark(t *testing.T) {
 func TestTheReceiptNamesTheSkippedTestACallPastItsReadIsOneMoreThan(t *testing.T) {
 	for _, skips := range []bool{true, false} {
 		t.Run(map[bool]string{true: "the gate skips TestCRUD", false: "the gate skips none"}[skips], func(t *testing.T) {
-			judgeReplaysForTest(t)
+			provenOn(t)
 			RegisterScopeSkipSource(func(context.Context, ScopeGateRequest) (map[string]string, map[string][]models.ScopeNeed, error) {
 				if !skips {
 					return nil, nil, nil
@@ -240,7 +240,7 @@ func TestReadOnlyKnowsAnHTTPReadByItsMethod(t *testing.T) {
 // the worker scope's for the replay, no longer the test's, so it is not
 // handed over as the skipped test's, and a read named of it is not sent.
 func TestANamerIsNotHandedTheReadsASkippedTestMovedToWorker(t *testing.T) {
-	judgeReplaysForTest(t)
+	provenOn(t)
 	RegisterScopeSkipSource(func(context.Context, ScopeGateRequest) (map[string]string, map[string][]models.ScopeNeed, error) {
 		return map[string]string{"o::TestCRUD": "flaky: flipped"}, nil, nil
 	})
@@ -284,7 +284,7 @@ func TestANamerIsNotHandedTheReadsASkippedTestMovedToWorker(t *testing.T) {
 func TestTheReceiptNamesTheSkippedReadsThatAnsweredATest(t *testing.T) {
 	for _, skips := range []bool{true, false} {
 		t.Run(map[bool]string{true: "the gate skips TestCRUD", false: "the gate skips none"}[skips], func(t *testing.T) {
-			judgeReplaysForTest(t)
+			provenOn(t)
 			RegisterScopeSkipSource(func(context.Context, ScopeGateRequest) (map[string]string, map[string][]models.ScopeNeed, error) {
 				if !skips {
 					return nil, nil, nil
@@ -336,7 +336,7 @@ func TestTheReceiptNamesTheSkippedReadsThatAnsweredATest(t *testing.T) {
 // two go side by side as maps of one type, and each keeps its own names. A
 // moved read trails no test: skippedReads gives it none.
 func TestAMovedReadTrailsNoTestAndATrailStaysBesideIt(t *testing.T) {
-	judgeReplaysForTest(t)
+	provenOn(t)
 	RegisterScopeSkipSource(func(context.Context, ScopeGateRequest) (map[string]string, map[string][]models.ScopeNeed, error) {
 		return map[string]string{"o::TestCRUD": "flaky: flipped"}, nil, nil
 	})
@@ -366,7 +366,7 @@ func TestAMovedReadTrailsNoTestAndATrailStaysBesideIt(t *testing.T) {
 // skips it, a skipped test the source does not name still moves its read,
 // and a name the skip source did not skip changes nothing.
 func TestASkippedTestTheLeftOutSourceNamesKeepsItsReadsForNoTest(t *testing.T) {
-	judgeReplaysForTest(t)
+	provenOn(t)
 	skip := map[string]string{"o::TestCRUD": "flaky: flipped", "o::TestBig": "too large"}
 	RegisterScopeSkipSource(func(context.Context, ScopeGateRequest) (map[string]string, map[string][]models.ScopeNeed, error) {
 		return skip, nil, nil

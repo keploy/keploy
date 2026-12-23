@@ -44,10 +44,11 @@ func TestMockReplayReadsSetEndOnlyUnderTheSwitch(t *testing.T) {
 		env  string
 		want bool
 	}{
+		{"switch off", "", false},
 		{"switch on", "1", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = tc.env
+			setPerTestModeForTest(t, tc.env == "1")
 			instr := &setEndReadInstr{runnerInstr: newRunnerInstr(t)}
 			repo := t.TempDir()
 			t.Chdir(repo)

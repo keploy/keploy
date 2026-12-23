@@ -121,7 +121,7 @@ func TestReplayOutcomeCarriesTheCasesAndTheMocksPerTest(t *testing.T) {
 	withRequests(cfg)
 	utils.ErrCode = 0
 	t.Cleanup(func() { utils.ErrCode = 0 })
-	svc := New(zap.NewNop(), instr, named("mock-0"), mapDB, nil, nil, cfg)
+	svc := New(zap.NewNop(), instr, stubMockDB{}, mapDB, nil, nil, cfg)
 	svc.(TestDBSetter).SetTestDB(db)
 	require.NoError(t, svc.Replay(context.Background()))
 
@@ -773,6 +773,37 @@ func (g *gatePusher) PushScopeGate(_ context.Context, run []string, reason strin
 	return g.err
 }
 
+// A replay always tells the agent which tests to run — with no gate source,
+// every test (a nil list), so a long-lived agent never keeps an earlier gate.
+// The source learns which recording the replay serves.
+func TestPushScopeGate(t *testing.T) {
+	g := &gatePusher{}
+	m := &mockService{logger: zap.NewNop(), instrumentation: g, config: &config.Config{}}
+	require.Equal(t, requestedGate{}, m.pushScopeGate(context.Background(), "set", "d1"))
+	require.True(t, g.pushed)
+	require.Nil(t, g.run)
+
+	var asked ScopeGateRequest
+	RegisterScopeGateSource(func(_ context.Context, req ScopeGateRequest) ([]string, string) {
+		asked = req
+		return []string{req.Set + "/proven"}, "not yet proven"
+	})
+	t.Cleanup(func() { RegisterScopeGateSource(nil) })
+	require.Equal(t, requestedGate{run: []string{"set/proven"}, reason: "not yet proven"}, m.pushScopeGate(context.Background(), "set", "d1"))
+	require.Equal(t, ScopeGateRequest{Set: "set", MocksDigest: "d1"}, asked)
+	require.Equal(t, []string{"set/proven"}, g.run)
+
+	// The user's --run-only wins over the installed policy.
+	m.config = &config.Config{}
+	m.config.Mock.RunOnly = []string{"TestMine"}
+	require.Equal(t, requestedGate{run: []string{"TestMine"}, reason: "not in --run-only"}, m.pushScopeGate(context.Background(), "set", "d1"))
+	require.Equal(t, []string{"TestMine"}, g.run)
+
+	// A gate the agent could not install was not asked for.
+	g.err = models.ErrScopeGateUnsupported
+	require.Equal(t, requestedGate{}, m.pushScopeGate(context.Background(), "set", "d1"))
+}
+
 // A gate that held says nothing; one that no harness could honour — no scope
 // reported, or a test outside the list ran, verdict or not — is called out, so
 // a run of the full suite is never mistaken for the subset asked for.
@@ -798,6 +829,31 @@ func TestGateReport(t *testing.T) {
 	note, ungated = gateReport(g, []models.ScopeWindow{w("TestA", ""), w("TestB", ""), w("TestC", ""), w("TestC", "")})
 	require.Contains(t, note, "2 test(s) outside the run list ran")
 	require.Equal(t, 2, ungated)
+}
+
+// A --run-only name lets a recorded test run when it is the test or a parent
+// of its subtests; anything else matches nothing.
+func TestGateNamesAny(t *testing.T) {
+	recorded := map[string][]models.MockEntry{"TestA": nil, "TestB/case_1": nil}
+	require.True(t, gateNamesAny("TestA", recorded))
+	require.True(t, gateNamesAny("TestB", recorded))
+	require.False(t, gateNamesAny("TestAX", recorded))
+	require.False(t, gateNamesAny("TestB/case_2", recorded))
+}
+
+// An agent that cannot gate is fine when there is nothing to gate, and said
+// out loud when there is: the run is not the one the gate asked for.
+func TestPushScopeGateToAnAgentThatCannot(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	g := &gatePusher{err: models.ErrScopeGateUnsupported}
+	m := &mockService{logger: zap.New(core), instrumentation: g, config: &config.Config{}}
+	m.pushScopeGate(context.Background(), "set", "")
+	require.Zero(t, logs.Len(), "no gate asked for: nothing to say")
+
+	RegisterScopeGateSource(func(context.Context, ScopeGateRequest) ([]string, string) { return []string{"t"}, "r" })
+	t.Cleanup(func() { RegisterScopeGateSource(nil) })
+	m.pushScopeGate(context.Background(), "set", "")
+	require.Equal(t, 1, logs.FilterMessageSnippet("every test runs this replay").Len())
 }
 
 // An --on-miss record run appends mocks to the set, naming each past the
@@ -986,6 +1042,61 @@ func TestOnMissRecordSaysWhenTheCapturedCallsWereNotWritten(t *testing.T) {
 	require.Contains(t, errs[0].Message, "failed to add a call captured on miss to the mock set")
 	require.Contains(t, errs[1].Message, "were not all added to the mock set")
 	require.Zero(t, s.pushes)
+}
+
+// A replay under --on-miss record whose captured calls the mock set refused
+// (here a set with two mock files) fails as keploy's, whatever the test
+// command did: exit 1, the cause in the error and the receipt. It used to
+// exit 0, and a CI job that ran it to grow the set went green while the set
+// did not grow.
+func TestOnMissRecordThatAddsNothingFailsTheRun(t *testing.T) {
+	refused := fmt.Errorf("%w: /keploy/set/mocks.gob and /keploy/set/mocks.yaml: %w", mockdb.ErrMixedMockFiles, models.ErrMocksNotWritten)
+	keployDir, code, logs := replayIn(t, replayCase{onMiss: string(models.MissRecord), keployFails: true,
+		captured: []*models.Mock{httpTo("http://dep/new")}, insertErr: refused})
+	require.Equal(t, utils.ExitKeployError, code)
+	require.Zero(t, logs.FilterMessageSnippet("appended new dependency calls").Len())
+	r := mustReceipt(t, keployDir)
+	require.Equal(t, FailedByKeploy, r.FailedBy)
+	require.Equal(t, utils.ExitKeployError, r.ExitCode)
+	require.Contains(t, r.Error, "mocks.gob and /keploy/set/mocks.yaml")
+	require.False(t, r.Isolated)
+
+	// The same run whose captured calls were added passes.
+	_, code, _ = replayIn(t, replayCase{onMiss: string(models.MissRecord), captured: []*models.Mock{httpTo("http://dep/new")}})
+	require.Zero(t, code)
+}
+
+// A test command that failed keeps its exit code when --on-miss record also
+// did not add its captured calls, as keploy mirrors the runner's exit
+// everywhere else: exit 3 stays 3, not 1. The run is still keploy's failure,
+// named in the error and the receipt, and Replay returns it.
+func TestOnMissRecordThatAddsNothingKeepsTheTestCommandsExit(t *testing.T) {
+	refused := fmt.Errorf("%w: /keploy/set/mocks.gob and /keploy/set/mocks.yaml: %w", mockdb.ErrMixedMockFiles, models.ErrMocksNotWritten)
+	keployDir, code, _ := replayIn(t, replayCase{onMiss: string(models.MissRecord), keployFails: true,
+		runExit:  models.AppError{AppErrorType: models.ErrCommandError, ExitCode: 3},
+		captured: []*models.Mock{httpTo("http://dep/new")}, insertErr: refused})
+	require.Equal(t, 3, code)
+	r := mustReceipt(t, keployDir)
+	require.Equal(t, 3, r.ExitCode)
+	require.Equal(t, 3, r.RunnerExitCode)
+	require.Equal(t, FailedByKeploy, r.FailedBy)
+	require.Contains(t, r.Error, "mocks.gob and /keploy/set/mocks.yaml")
+}
+
+// A keploy failure decided before --on-miss record's append failed keeps its
+// name in the receipt: the root cause, not the append, is what triage reads.
+// The append failure is still said, at ERROR.
+func TestOnMissRecordThatAddsNothingKeepsAnEarlierKeployFailuresName(t *testing.T) {
+	refused := fmt.Errorf("%w: /keploy/set/mocks.gob and /keploy/set/mocks.yaml: %w", mockdb.ErrMixedMockFiles, models.ErrMocksNotWritten)
+	keployDir, code, logs := replayIn(t, replayCase{onMiss: string(models.MissRecord), keployFails: true,
+		runExit:  models.AppError{AppErrorType: models.ErrInternal, Err: errors.New("the app runner panicked")},
+		captured: []*models.Mock{httpTo("http://dep/new")}, insertErr: refused})
+	require.NotZero(t, code)
+	r := mustReceipt(t, keployDir)
+	require.Equal(t, FailedByKeploy, r.FailedBy)
+	require.Equal(t, "the app runner panicked", r.Error)
+	refusals := logs.FilterMessageSnippet("failed to add a call captured on miss").FilterLevelExact(zapcore.ErrorLevel)
+	require.Equal(t, 1, refusals.Len(), "the append failure was not said at ERROR")
 }
 
 // Calls the agent captured on miss that it could not hand over are not in

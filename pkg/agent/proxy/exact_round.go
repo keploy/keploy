@@ -1258,10 +1258,11 @@ var (
 	_ integrations.TestOwner = (*heldScope)(nil)
 	// A call held to its round reads keyed only while the manager's
 	// replay declares no sources (the manager's, promoted).
-	_ integrations.SourcesDeclarer         = (*heldScope)(nil)
-	_ integrations.AbsentPropagatedMatcher = (*heldScope)(nil)
-	_ integrations.AbsentVerdictMatcher    = (*heldScope)(nil)
-	_ integrations.AbsentNamesMatcher      = (*heldScope)(nil)
+	_ integrations.SourcesDeclarer              = (*heldScope)(nil)
+	_ integrations.AbsentPropagatedMatcher      = (*heldScope)(nil)
+	_ integrations.AbsentVerdictMatcher         = (*heldScope)(nil)
+	_ integrations.AbsentNamesMatcher           = (*heldScope)(nil)
+	_ integrations.WholeRunChangingValuesReader = (*heldScope)(nil)
 )
 
 // heldScope is the manager held to one call's staging (HoldToRound): its
@@ -1475,6 +1476,52 @@ func (h *heldScope) AbsentVerdict(mk *models.Mock) func(key, recVal string) inte
 		return nil
 	}
 	return h.MockManager.AbsentVerdict(mk)
+}
+
+// WholeRunChangingValues implements integrations.WholeRunChangingValuesReader
+// on heldScope, failing closed (returning false) once the staging has moved.
+func (h *heldScope) WholeRunChangingValues() bool {
+	if h.moved() {
+		return false
+	}
+	return h.MockManager.WholeRunChangingValues()
+}
+
+// RecordWholeRunClearValues implements integrations.WholeRunChangingValuesReader
+// on heldScope, ignoring calls after the staging has moved.
+func (h *heldScope) RecordWholeRunClearValues(values []string) {
+	if h.moved() {
+		return
+	}
+	h.MockManager.RecordWholeRunClearValues(values)
+}
+
+// MarkWholeRunClearOverflow implements integrations.WholeRunChangingValuesReader
+// on heldScope, ignoring calls after the staging has moved.
+func (h *heldScope) MarkWholeRunClearOverflow() {
+	if h.moved() {
+		return
+	}
+	h.MockManager.MarkWholeRunClearOverflow()
+}
+
+// SeenWholeRunClearValue implements integrations.WholeRunChangingValuesReader
+// on heldScope, failing closed (returning true so generic tokens are refused)
+// once the staging has moved.
+func (h *heldScope) SeenWholeRunClearValue(value string) bool {
+	if h.moved() {
+		return true
+	}
+	return h.MockManager.SeenWholeRunClearValue(value)
+}
+
+// RecordWholeRunMatchedFields implements integrations.WholeRunChangingValuesReader
+// on heldScope, ignoring calls after the staging has moved.
+func (h *heldScope) RecordWholeRunMatchedFields(fields []string) []string {
+	if h.moved() {
+		return nil
+	}
+	return h.MockManager.RecordWholeRunMatchedFields(fields)
 }
 
 // HasAbsentNames implements integrations.AbsentNamesMatcher on heldScope,

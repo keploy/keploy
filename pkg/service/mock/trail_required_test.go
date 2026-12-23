@@ -31,7 +31,7 @@ func trailRun(t *testing.T, windows []models.ScopeWindow, consumed []models.Mock
 // trailRunExit is trailRun with the test command ending as exit says.
 func trailRunExit(t *testing.T, exit models.AppError, windows []models.ScopeWindow, consumed []models.MockState, consumedErr error) (int, *Receipt, *TestsReceipt, *observer.ObservedLogs) {
 	t.Helper()
-	judgeReplaysForTest(t)
+	provenOn(t)
 	repo := t.TempDir()
 	t.Chdir(repo)
 	keployDir := filepath.Join(repo, "keploy")

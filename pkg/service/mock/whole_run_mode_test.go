@@ -10,7 +10,7 @@ import (
 )
 
 func TestSetWholeRunMode_LiftsPerTestOnlyRefusalsAndRestores(t *testing.T) {
-	judgeReplaysForTest(t)
+	setPerTestModeForTest(t, true)
 	require.False(t, wholeRunMode.Load(), "default must keep per-test refusals active")
 
 	// Per-test mode keeps both docker and --on-miss != fail refusals intact.
@@ -55,4 +55,17 @@ func TestSetWholeRunMode_LiftsPerTestOnlyRefusalsAndRestores(t *testing.T) {
 	errPerTest := replayThrough(t, strictPerTest, strictPerTest, utils.Native, "", func(c *config.Config) { c.Mock.Strict = true })
 	require.Error(t, errPerTest)
 	require.Contains(t, errPerTest.Error(), "--strict is not used")
+}
+
+func TestTestsReceiptEmptyPreservesCaptureLossesAndCannotCapture(t *testing.T) {
+	require.True(t, (TestsReceipt{}).empty())
+	require.False(t, (TestsReceipt{
+		CannotCapture: models.CaptureLosses{{Kind: "udp", Count: 1}},
+	}).empty(), "CannotCapture must prevent receipt from being treated as empty")
+	require.False(t, (TestsReceipt{
+		CaptureLosses: models.CaptureLosses{{Kind: "ringbuf", Count: 1}},
+	}).empty(), "CaptureLosses must prevent receipt from being treated as empty")
+	require.False(t, (TestsReceipt{
+		CaptureLossesUnread: "agent closed",
+	}).empty(), "CaptureLossesUnread must prevent receipt from being treated as empty")
 }

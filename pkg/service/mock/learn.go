@@ -19,9 +19,9 @@ import (
 
 // learning reports whether this replay runs the learn step (design v14 §7.2,
 // row L; package matcher/learn): `keploy mock record`'s full round, which the
-// record marks in memory (config.Test.Learn), .
+// record marks in memory (config.Test.Learn), under the proven switch.
 func (m *mockService) learning() bool {
-	return m.config.Test.Learn
+	return m.perTestReplay() && m.config.Test.Learn
 }
 
 // learningPool reports whether the learn step may pair pool mocks too: only

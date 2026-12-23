@@ -13,16 +13,27 @@ import (
 type RealDepsAgent = realclient.Agent
 
 // checkRealDeps refuses, before anything runs, a mock.real keploy cannot read.
-func (m *mockService) checkRealDeps() error { return realclient.Check(m.config.Mock.Real) }
+func (m *mockService) checkRealDeps() error {
+	if !m.perTestMode() {
+		return nil
+	}
+	return realclient.Check(m.config.Mock.Real)
+}
 
 // pushRealDeps hands the agent the run's mock.real (realclient.Push).
 func (m *mockService) pushRealDeps(ctx context.Context) error {
+	if !m.perTestMode() {
+		return nil
+	}
 	return realclient.Push(ctx, m.logger, m.instrumentation, m.config.Mock.Real)
 }
 
 // realRun reads what the run saw of mock.real beyond its tests
 // (realclient.Run).
 func (m *mockService) realRun(ctx context.Context) (*models.RealRun, error) {
+	if !m.perTestMode() {
+		return nil, nil
+	}
 	return realclient.Run(ctx, m.instrumentation, m.config.Mock.Real)
 }
 

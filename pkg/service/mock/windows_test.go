@@ -1,11 +1,13 @@
 package mock
 
 import (
+	"context"
 	"reflect"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 func windowMock(name string, t0 time.Time, req, res int) *models.Mock {
@@ -301,6 +303,65 @@ func TestARecordingWithNoPlaceMovesNoWindow(t *testing.T) {
 		if got := recordedTestWindows(nil, table, decoded); !reflect.DeepEqual(got, want) {
 			t.Errorf("%v: windows\n %v\nwant\n %v", list, got, want)
 		}
+	}
+}
+
+// scopeTableDB is a set's mappings, read both ways.
+type scopeTableDB struct {
+	MappingDB
+	mapping *models.Mapping
+}
+
+func (d scopeTableDB) Get(context.Context, string) (map[string][]models.MockEntry, bool, error) {
+	out := map[string][]models.MockEntry{}
+	for _, tc := range d.mapping.TestCases {
+		out[tc.ID] = tc.Mocks
+	}
+	return out, true, nil
+}
+
+func (d scopeTableDB) GetMapping(context.Context, string) (*models.Mapping, error) {
+	return d.mapping, nil
+}
+
+// scopeTablePusher keeps what the replay pushed (ScopePusher).
+type scopeTablePusher struct {
+	Instrumentation
+	table   map[string][]string
+	windows []models.TestWindow
+}
+
+func (p *scopeTablePusher) PushScopeTable(_ context.Context, table map[string][]string, windows []models.TestWindow) error {
+	p.table, p.windows = table, windows
+	return nil
+}
+
+// With the proven switch off, keploy mock replay sends the agent every test's
+// recorded window with the per-test table, derived from the set's mappings
+// as under the switch (recordedTestWindows): the run's place an answer
+// recorded in a later window than its call is written at. A recording the
+// agent never holds still places its test's window. A test's recorded begin
+// is read only under the switch, so each window starts at its test's first
+// recording.
+func TestScopeTableCarriesTheRecordedWindowsWithTheSwitchOff(t *testing.T) {
+	setPerTestModeForTest(t, false)
+	t0 := time.Date(2026, 11, 6, 0, 0, 0, 0, time.UTC)
+	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+	decoded := []*models.Mock{windowMock("a-1", t0, 1, 2), windowMock("b-1", t0, 21, 22), windowMock("b-2", t0, 25, 26)}
+	p := &scopeTablePusher{}
+	m := &mockService{logger: zap.NewNop(), instrumentation: p, mappingDB: scopeTableDB{mapping: &models.Mapping{TestCases: []models.MappedTestCase{
+		{ID: "o::TestA", At: at(0), Mocks: []models.MockEntry{{Name: "a-1"}}},
+		{ID: "o::TestB", At: at(20), Mocks: []models.MockEntry{{Name: "b-1"}, {Name: "b-2"}}},
+	}}}}
+	if err := m.pushScopeTable(context.Background(), "rec", decoded[:2], nil, decoded, nil); err != nil {
+		t.Fatal(err)
+	}
+	want := []models.TestWindow{{TestCase: "o::TestA", Start: at(1), End: at(1)}, {TestCase: "o::TestB", Start: at(21), End: at(25)}}
+	if !reflect.DeepEqual(p.windows, want) {
+		t.Fatalf("windows\n %v\nwant\n %v", p.windows, want)
+	}
+	if len(p.table) != 2 {
+		t.Fatalf("table %v", p.table)
 	}
 }
 

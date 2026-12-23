@@ -7,7 +7,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-// recordedTestWindows is, the recorded window of
+// recordedTestWindows is, under the proven switch, the recorded window of
 // every test of a mock set, the ones a replay gates included: what keploy
 // test's staging sends the agent from its test cases
 // (models.MockFilterParams.RecordedWindows), here from what keploy mock

@@ -65,9 +65,18 @@ func TestAMockRunsCaptureLossesAreWhatGrewWhileItRan(t *testing.T) {
 	tls := models.CaptureLoss{Kind: models.CaptureLossTLSAbort, Count: 3, What: "to 10.0.0.1:443"}
 	pid := models.CaptureLoss{Kind: models.CaptureLossPIDMap, Count: 5}
 
-	c := &lossCounter{before: models.CaptureLosses{{Kind: models.CaptureLossTLSAbort, Count: 1}}, after: models.CaptureLosses{tls, pid}}
-	m := lossService(c)
+	setPerTestModeForTest(t, false)
+	off := &lossCounter{after: models.CaptureLosses{tls}}
+	m := lossService(off)
 	lost, err := m.captureLossesDuring(ctx, m.captureLossBaseline(ctx))
+	require.NoError(t, err)
+	require.Empty(t, lost)
+	require.Zero(t, off.reads, "nothing is read with the switch off")
+
+	setPerTestModeForTest(t, true)
+	c := &lossCounter{before: models.CaptureLosses{{Kind: models.CaptureLossTLSAbort, Count: 1}}, after: models.CaptureLosses{tls, pid}}
+	m = lossService(c)
+	lost, err = m.captureLossesDuring(ctx, m.captureLossBaseline(ctx))
 	require.NoError(t, err)
 	require.Equal(t, models.CaptureLosses{{Kind: models.CaptureLossTLSAbort, Count: 2, What: "to 10.0.0.1:443"}}, lost,
 		"what grew, PID-map refusals left to their own check")
@@ -85,6 +94,14 @@ func TestAMockRunsCaptureLossesAreWhatGrewWhileItRan(t *testing.T) {
 		_, err = m.captureLossesDuring(ctx, m.captureLossBaseline(ctx))
 		require.Error(t, err, "a count lost at read %d is an error, never 'nothing lost'", at)
 	}
+
+	compose := &lossCounter{after: models.CaptureLosses{tls}}
+	m = lossService(compose)
+	m.config.CommandType = "docker-compose"
+	lost, err = m.captureLossesDuring(ctx, m.captureLossBaseline(ctx))
+	require.NoError(t, err)
+	require.Empty(t, lost)
+	require.Zero(t, compose.reads, "under compose the agent stops with the project: not checked")
 }
 
 // A receipt keeps one loss per kind, the latest attempt's (the counts are
@@ -101,28 +118,114 @@ func TestMergeCaptureLossesKeepsOnePerKind(t *testing.T) {
 	}, mergeCaptureLosses(a, b))
 }
 
+// Under the proven switch, a replay during which keploy lost a call fails as
+// capture incomplete, as keploy's failure, whatever the tests said; with the
+// switch off the same agent's count is not read and the run is what it was.
+func TestAReplayThatLostACallFailsUnderTheSwitchOnly(t *testing.T) {
+	tls := models.CaptureLosses{{Kind: models.CaptureLossTLSAbort, Count: 1, What: "to db:5432"}}
+
+	setPerTestModeForTest(t, false)
+	off := &lossCounter{after: tls}
+	dir, code, _ := replayIn(t, replayCase{losses: off})
+	require.Zero(t, code)
+	require.Zero(t, off.reads, "the switch off: not read")
+	r := mustReceipt(t, dir)
+	require.True(t, r.Isolated)
+	require.Empty(t, r.FailedBy)
+	require.Empty(t, r.CaptureIncomplete)
+	// A run that lost nothing names no such field, in the receipt's file or
+	// its JSON (keploy mock status --json): older readers see what they did.
+	raw, err := os.ReadFile(filepath.Join(dir, "set", ReceiptFile))
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "captureIncomplete")
+	j, err := json.Marshal(r)
+	require.NoError(t, err)
+	require.NotContains(t, string(j), "captureIncomplete")
+
+	provenOn(t)
+	on := &lossCounter{after: tls}
+	dir, code, logs := replayIn(t, replayCase{losses: on, mapped: true, keployFails: true})
+	require.Equal(t, 1, code)
+	require.Equal(t, 2, on.reads, "read before and after the test command")
+	r = mustReceipt(t, dir)
+	require.Equal(t, FailedByCaptureIncomplete, r.FailedBy)
+	require.False(t, r.Isolated)
+	require.Contains(t, logged(logs), "keploy could not capture every call the test command made")
+	require.Equal(t, tls, r.CaptureIncomplete, "the receipt keeps the run's loss as data")
+
+	// A PID map's refusal and another loss in one run: the receipt keeps
+	// both as data, the refusal with its own errno, as its note says both.
+	refused := models.PIDMapRefusals{Target: 2, LastTargetErr: -7}
+	dir, code, _ = replayIn(t, replayCase{losses: &lossCounter{after: tls}, pidMaps: &pidMapCounter{after: refused}, mapped: true, keployFails: true})
+	require.Equal(t, 1, code)
+	r = mustReceipt(t, dir)
+	require.Equal(t, FailedByCaptureIncomplete, r.FailedBy)
+	require.Equal(t, models.CaptureLosses{{Kind: models.CaptureLossPIDMap, Count: 2, What: refused.CaptureIncomplete(), Err: -7}, tls[0]}, r.CaptureIncomplete)
+	require.Contains(t, r.IsolationNote, refused.CaptureIncomplete())
+	require.Contains(t, r.IsolationNote, "to db:5432")
+
+	// A loss keploy judges, one it cannot capture at all and the kernel's
+	// evidence, in one run: only the judged loss fails the run, so only it is
+	// the receipt's CaptureIncomplete; the one keploy cannot capture is its
+	// CannotCapture alone, and the evidence is neither.
+	unix := models.CaptureLoss{Kind: models.CaptureLossUnixSocket, Count: 1, What: "/var/run/postgresql/.s.PGSQL.5432"}
+	skip := models.CaptureLoss{Kind: models.CaptureLossKernelSkip, Count: 3}
+	dir, code, _ = replayIn(t, replayCase{losses: &lossCounter{after: models.CaptureLosses{tls[0], unix, skip}}, mapped: true, keployFails: true})
+	require.Equal(t, 1, code)
+	r = mustReceipt(t, dir)
+	require.Equal(t, FailedByCaptureIncomplete, r.FailedBy)
+	require.Equal(t, tls, r.CaptureIncomplete, "only what fails the run")
+	require.Equal(t, models.CaptureLosses{unix}, r.CannotCapture)
+
+	// Lost before the test command ran: not this run's.
+	before := &lossCounter{before: tls, after: tls}
+	dir, code, _ = replayIn(t, replayCase{losses: before, mapped: true})
+	require.Zero(t, code)
+	require.Empty(t, mustReceipt(t, dir).FailedBy)
+}
+
 // Under the proven switch a recording during which keploy lost a call is not
 // kept; the existing set is left as it was.
 func TestARecordingThatLostACallIsNotKeptUnderTheSwitch(t *testing.T) {
 	const set = "orders"
 	tls := models.CaptureLosses{{Kind: models.CaptureLossParserStall, Count: 2, What: "to db:3306"}}
-	core, logs := observer.New(zapcore.DebugLevel)
-	db := newStatefulMockDB()
-	db.sets[set] = []string{"old-0"}
-	c := &lossCounter{after: tls}
-	inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
-	cfg := &config.Config{}
-	cfg.Mock.Name = set
-	utils.ErrCode = 0
-	t.Cleanup(func() { utils.ErrCode = 0 })
+	for _, on := range []bool{false, true} {
+		t.Run(fmt.Sprint("switch ", on), func(t *testing.T) {
+			if on {
+				setPerTestModeForTest(t, true)
+			} else {
+				setPerTestModeForTest(t, false)
+			}
+			core, logs := observer.New(zapcore.DebugLevel)
+			db := newStatefulMockDB()
+			db.sets[set] = []string{"old-0"}
+			c := &lossCounter{after: tls}
+			inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+			cfg := &config.Config{}
+			cfg.Mock.Name = set
+			utils.ErrCode = 0
+			t.Cleanup(func() { utils.ErrCode = 0 })
 
-	err := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg).Record(context.Background())
-	got := db.get(set)
-	require.ErrorContains(t, err, "the recording is incomplete")
-	require.Equal(t, utils.ExitKeployError, utils.ErrCode)
-	require.Equal(t, []string{"old-0"}, got, "the old recording untouched")
-	require.Empty(t, db.get(stagingSetID(set)), "nothing left staged")
-	require.Contains(t, logged(logs), "the recording was not kept: keploy could not capture every call")
+			err := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg).Record(context.Background())
+			got := db.get(set)
+			if !on {
+				require.NoError(t, err)
+				require.Zero(t, utils.ErrCode)
+				require.Len(t, got, 2, "kept")
+				require.Equal(t, []bool{false, true}, c.flags, "default mode takes unmarked baseline and one final read")
+				warns := logs.FilterLevelExact(zapcore.WarnLevel).FilterMessageSnippet("keploy's agent could not capture every call while this mock recording ran").All()
+				require.Len(t, warns, 1, "default mode warns once on judged capture losses without failing")
+				require.Equal(t, "[parser_stalled]", fmt.Sprint(warns[0].ContextMap()["kinds"]))
+				require.Equal(t, uint64(2), warns[0].ContextMap()["count"])
+				return
+			}
+			require.ErrorContains(t, err, "the recording is incomplete")
+			require.Equal(t, utils.ExitKeployError, utils.ErrCode)
+			require.Equal(t, []string{"old-0"}, got, "the old recording untouched")
+			require.Empty(t, db.get(stagingSetID(set)), "nothing left staged")
+			require.Contains(t, logged(logs), "the recording was not kept: keploy could not capture every call")
+		})
+	}
 }
 
 // lossReplayInstr is replayIn's runner (every optional extension it has kept)
@@ -151,7 +254,7 @@ func (l lossRecordInstr) GetCaptureLosses(ctx context.Context) (models.CaptureLo
 // test command ran leaves the replay unverified, said as what it is: not a
 // count of processes.
 func TestAReplayWhoseLossCountIsLostIsUnverified(t *testing.T) {
-	judgeReplaysForTest(t)
+	provenOn(t)
 	lost := &lossCounter{errAt: map[int]error{2: errors.New("connection reset")}}
 	dir, code, logs := replayIn(t, replayCase{losses: lost, mapped: true})
 	require.Zero(t, code, "no --strict: an unverified replay passes")
@@ -181,7 +284,7 @@ type pidLossReplayInstr struct {
 // count was read or no process was refused, or set the PID-map one only
 // when no capture loss failed the run.
 func TestAReceiptKeepsEachUnreadCountAsData(t *testing.T) {
-	judgeReplaysForTest(t)
+	provenOn(t)
 	tracking := errors.New("agent returned 500: read pid_map_insert_failures[target_namespace_pids]: bad file descriptor")
 	capture := errors.New("connection reset")
 	missed := []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x"}}
@@ -260,7 +363,7 @@ func TestAReceiptKeepsEachUnreadCountAsData(t *testing.T) {
 // and its receipt does not certify it isolated (--strict is refused under the
 // switch). A recording is kept, with a WARN.
 func TestACallKeployCannotCaptureLeavesAMockRunUnverified(t *testing.T) {
-	judgeReplaysForTest(t)
+	provenOn(t)
 	db := models.CaptureLosses{{Kind: models.CaptureLossUnixSocket, Count: 1, What: "/var/run/postgresql/.s.PGSQL.5432"}}
 
 	dir, code, logs := replayIn(t, replayCase{losses: &lossCounter{after: db}, mapped: true})
@@ -283,6 +386,7 @@ func TestACallKeployCannotCaptureLeavesAMockRunUnverified(t *testing.T) {
 }
 
 func TestACallKeployCannotCaptureLeavesARecordingKept(t *testing.T) {
+	setPerTestModeForTest(t, true)
 	db := models.CaptureLosses{{Kind: models.CaptureLossUnixSocket, Count: 1, What: "/var/run/postgresql/.s.PGSQL.5432"}}
 	const set = "orders"
 	core, rlogs := observer.New(zapcore.DebugLevel)
@@ -331,6 +435,7 @@ type runnerLossInstr struct {
 // keploy cannot capture it at all (TestsReceipt.CannotCapture), so whatever
 // judges the recording does not take it as fully captured.
 func TestARecordsTestsFileCarriesWhatKeployCannotCapture(t *testing.T) {
+	setPerTestModeForTest(t, true)
 	judgedBuild(t)
 	db := models.CaptureLosses{{Kind: models.CaptureLossUnixSocket, Count: 1, What: "/var/run/postgresql/.s.PGSQL.5432"}}
 	dir := t.TempDir()
@@ -358,6 +463,7 @@ func TestARecordsTestsFileCarriesWhatKeployCannotCapture(t *testing.T) {
 // each open test, and only those, with the call, which leaves them without a
 // verdict; a build that does not judge it keeps no recording, and fails.
 func TestARecordChargesEachTestOpenAtACallFromNoWorker(t *testing.T) {
+	setPerTestModeForTest(t, true)
 	passed := models.AppError{AppErrorType: models.ErrAppStopped}
 	run := func(t *testing.T, appErr models.AppError) (*mockService, string, error) {
 		dir := t.TempDir()
@@ -428,7 +534,7 @@ func TestTheRunsPIDMapLossesCarryEachMapsOwnErrno(t *testing.T) {
 // which outlives the session, keeps it whole with no tag. An agent that lists
 // no hosts has its loss logged by its size, and named whole on the console.
 func TestAReplayThatLostACallNamesItsHostByItsTag(t *testing.T) {
-	judgeReplaysForTest(t)
+	provenOn(t)
 	agent := models.NewLogKeySession()
 	host := "orders-svc:443"
 	tag := agent.HostTag(host)
@@ -461,6 +567,7 @@ func TestAReplayThatLostACallNamesItsHostByItsTag(t *testing.T) {
 // its caller logs; keploy's console names it whole beside that tag.
 func TestARecordingThatLostACallNamesItsHostByItsTag(t *testing.T) {
 	const set = "orders"
+	setPerTestModeForTest(t, true)
 	agent := models.NewLogKeySession()
 	host := "1234567.suitetalk.api.netsuite.com:443"
 	tag := agent.HostTag(host)
@@ -541,6 +648,7 @@ func (f *mockCaptureOnlyFinalInstr) GetCaptureLosses(ctx context.Context) (model
 }
 
 func TestMockRecordMarksOnlyFinalEndReadAsFinal(t *testing.T) {
+	setPerTestModeForTest(t, true)
 	ctx := context.Background()
 
 	t.Run("capture-only reader marks end read final", func(t *testing.T) {
@@ -585,70 +693,198 @@ func TestMockRecordMarksOnlyFinalEndReadAsFinal(t *testing.T) {
 		require.Equal(t, []bool{true}, instr.unchargedFlags)
 		require.Equal(t, []bool{false, true}, instr.captureFlags, "fallback GetCaptureLosses must be marked final when uncharged fails")
 	})
+
+	t.Run("default mode marks only final end read and warns with byte detail", func(t *testing.T) {
+		setPerTestModeForTest(t, false)
+		const set = "orders-default"
+		keys := models.NewLogKeySession()
+		w := keys.LossText().Say("winsock_passive: left_in_ring to ").Host("orders-svc:8443").Say(": 4096 unnamed bytes (pid 1234)")
+		after := models.CaptureLosses{
+			{Kind: models.CaptureLossUnrecorded, Count: 1, What: w.String(), Hosts: w.Hosts(), HostsListed: true},
+			{Kind: models.CaptureLossContainerUnread, Count: 2, What: "container pg"},
+			{Kind: models.CaptureLossKernelSkip, Count: 3, What: "k_connect"},
+		}
+		core, logs := observer.New(zapcore.WarnLevel)
+		db := newStatefulMockDB()
+		c := &lossCounter{after: after}
+		inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+		cfg := &config.Config{}
+		cfg.Mock.Name = set
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		svc := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg)
+		var console bytes.Buffer
+		svc.(ConsoleSetter).SetConsole(&console)
+
+		err := svc.Record(context.Background())
+		require.NoError(t, err)
+		require.Zero(t, utils.ErrCode)
+		require.Len(t, db.get(set), 2, "default mode keeps the recording")
+		require.Equal(t, []bool{false, true}, c.flags, "baseline must be unmarked and final end read must be marked final")
+
+		warns := logs.FilterMessageSnippet("keploy's agent could not capture every call while this mock recording ran").All()
+		require.Len(t, warns, 1)
+		f := warns[0].ContextMap()
+		require.Equal(t, set, f["mock-set"])
+		require.Equal(t, "[connection_unrecorded]", fmt.Sprint(f["kinds"]), "only judged losses should warn; container_unread and kernel_skipped are excluded")
+		require.Equal(t, uint64(1), f["count"])
+		reason, _ := f["reason"].(string)
+		require.Contains(t, reason, "4096 unnamed bytes")
+		require.Contains(t, reason, "left_in_ring")
+		require.NotContains(t, reason, "orders-svc", "log must redact listed host")
+		require.Contains(t, console.String(), "to orders-svc:8443 "+models.HostTagLabel(keys.HostTag("orders-svc"))+": 4096 unnamed bytes")
+	})
+
+	t.Run("default mode ignores unsupported or non-judged losses without warning", func(t *testing.T) {
+		setPerTestModeForTest(t, false)
+		const set = "orders-clean"
+		core, logs := observer.New(zapcore.WarnLevel)
+		db := newStatefulMockDB()
+		c := &lossCounter{after: models.CaptureLosses{
+			{Kind: models.CaptureLossContainerUnread, Count: 1, What: "container pg"},
+			{Kind: models.CaptureLossKernelSkip, Count: 2, What: "k_connect"},
+		}}
+		inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+		cfg := &config.Config{}
+		cfg.Mock.Name = set
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		err := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg).Record(context.Background())
+		require.NoError(t, err)
+		require.Zero(t, utils.ErrCode)
+		require.Equal(t, []bool{false, true}, c.flags)
+		require.Empty(t, logs.FilterMessageSnippet("keploy's agent could not capture every call").All())
+	})
 }
 
-// A replay during which keploy lost a call fails as capture incomplete, as
-// keploy's failure, whatever the tests said; a run that lost nothing omits
-// captureIncomplete from the receipt file and JSON, and a loss recorded before
-// the test command started is not attributed to this run.
-func TestAReplayThatLostACallFails(t *testing.T) {
-	judgeReplaysForTest(t)
-	tls := models.CaptureLosses{{Kind: models.CaptureLossTLSAbort, Count: 1, What: "to db:5432"}}
+func TestDefaultMockRecordWarnsOnFailedReadsAndExcludesPIDMapKinds(t *testing.T) {
+	t.Run("failed starting baseline read warns once and keeps recording", func(t *testing.T) {
+		setPerTestModeForTest(t, false)
+		const set = "orders-base-fail"
+		core, logs := observer.New(zapcore.WarnLevel)
+		db := newStatefulMockDB()
+		c := &lossCounter{errAt: map[int]error{1: errors.New("agent unreachable")}}
+		inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+		cfg := &config.Config{}
+		cfg.Mock.Name = set
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
 
-	// Clean run with no loss omits captureIncomplete from receipt file and JSON.
-	clean := &lossCounter{}
-	dir, code, _ := replayIn(t, replayCase{losses: clean, mapped: true})
-	require.Zero(t, code)
-	require.Equal(t, 2, clean.reads, "read before and after the test command")
-	r := mustReceipt(t, dir)
-	require.True(t, r.Isolated)
-	require.Empty(t, r.FailedBy)
-	require.Empty(t, r.CaptureIncomplete)
-	raw, err := os.ReadFile(filepath.Join(dir, "set", ReceiptFile))
-	require.NoError(t, err)
-	require.NotContains(t, string(raw), "captureIncomplete")
-	j, err := json.Marshal(r)
-	require.NoError(t, err)
-	require.NotContains(t, string(j), "captureIncomplete")
+		err := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg).Record(context.Background())
+		require.NoError(t, err)
+		require.Zero(t, utils.ErrCode)
+		require.Len(t, db.get(set), 2, "recording must be kept in default mode")
+		require.Equal(t, []bool{false}, c.flags, "no final read when baseline failed")
 
-	// TLS abort loss during replay fails as capture incomplete.
-	on := &lossCounter{after: tls}
-	dir, code, logs := replayIn(t, replayCase{losses: on, mapped: true, keployFails: true})
-	require.Equal(t, 1, code)
-	require.Equal(t, 2, on.reads, "read before and after the test command")
-	r = mustReceipt(t, dir)
-	require.Equal(t, FailedByCaptureIncomplete, r.FailedBy)
-	require.False(t, r.Isolated)
-	require.Contains(t, logged(logs), "keploy could not capture every call the test command made")
-	require.Equal(t, tls, r.CaptureIncomplete, "the receipt keeps the run's loss as data")
+		warns := logs.FilterMessageSnippet("starting capture-loss baseline").All()
+		require.Len(t, warns, 1)
+		require.Equal(t, "agent unreachable", warns[0].ContextMap()["error"])
+	})
 
-	// A PID map's refusal and another loss in one run: the receipt keeps
-	// both as data, the refusal with its own errno, as its note says both.
-	refused := models.PIDMapRefusals{Target: 2, LastTargetErr: -7}
-	dir, code, _ = replayIn(t, replayCase{losses: &lossCounter{after: tls}, pidMaps: &pidMapCounter{after: refused}, mapped: true, keployFails: true})
-	require.Equal(t, 1, code)
-	r = mustReceipt(t, dir)
-	require.Equal(t, FailedByCaptureIncomplete, r.FailedBy)
-	require.Equal(t, models.CaptureLosses{{Kind: models.CaptureLossPIDMap, Count: 2, What: refused.CaptureIncomplete(), Err: -7}, tls[0]}, r.CaptureIncomplete)
-	require.Contains(t, r.IsolationNote, refused.CaptureIncomplete())
-	require.Contains(t, r.IsolationNote, "to db:5432")
+	t.Run("unsupported starting baseline read stays quiet", func(t *testing.T) {
+		setPerTestModeForTest(t, false)
+		const set = "orders-base-unsupported"
+		core, logs := observer.New(zapcore.WarnLevel)
+		db := newStatefulMockDB()
+		c := &lossCounter{errAt: map[int]error{1: fmt.Errorf("%w: 404", models.ErrCaptureLossesUnsupported)}}
+		inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+		cfg := &config.Config{}
+		cfg.Mock.Name = set
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
 
-	// A loss keploy judges, one it cannot capture at all and the kernel's
-	// evidence, in one run: only the judged loss fails the run, so only it is
-	// the receipt's CaptureIncomplete; the one keploy cannot capture is its
-	// CannotCapture alone, and the evidence is neither.
-	unix := models.CaptureLoss{Kind: models.CaptureLossUnixSocket, Count: 1, What: "/var/run/postgresql/.s.PGSQL.5432"}
-	skip := models.CaptureLoss{Kind: models.CaptureLossKernelSkip, Count: 3}
-	dir, code, _ = replayIn(t, replayCase{losses: &lossCounter{after: models.CaptureLosses{tls[0], unix, skip}}, mapped: true, keployFails: true})
-	require.Equal(t, 1, code)
-	r = mustReceipt(t, dir)
-	require.Equal(t, FailedByCaptureIncomplete, r.FailedBy)
-	require.Equal(t, tls, r.CaptureIncomplete, "only what fails the run")
-	require.Equal(t, models.CaptureLosses{unix}, r.CannotCapture)
+		err := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg).Record(context.Background())
+		require.NoError(t, err)
+		require.Zero(t, utils.ErrCode)
+		require.Len(t, db.get(set), 2)
+		require.Equal(t, []bool{false}, c.flags)
+		require.Empty(t, logs.FilterMessageSnippet("capture-loss").All())
+		require.Empty(t, logs.FilterMessageSnippet("captured every call").All())
+	})
 
-	// Lost before the test command ran: not this run's.
-	before := &lossCounter{before: tls, after: tls}
-	dir, code, _ = replayIn(t, replayCase{losses: before, mapped: true})
-	require.Zero(t, code)
-	require.Empty(t, mustReceipt(t, dir).FailedBy)
+	t.Run("failed final read warns and keeps recording", func(t *testing.T) {
+		setPerTestModeForTest(t, false)
+		const set = "orders-final-fail"
+		core, logs := observer.New(zapcore.WarnLevel)
+		db := newStatefulMockDB()
+		c := &lossCounter{errAt: map[int]error{2: errors.New("agent dead")}}
+		inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+		cfg := &config.Config{}
+		cfg.Mock.Name = set
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		err := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg).Record(context.Background())
+		require.NoError(t, err)
+		require.Zero(t, utils.ErrCode)
+		require.Len(t, db.get(set), 2, "recording must be kept when final read fails in default mode")
+		require.Equal(t, []bool{false, true}, c.flags)
+
+		warns := logs.FilterMessageSnippet("keploy could not read whether its agent captured every call at the end of this mock recording").All()
+		require.Len(t, warns, 1)
+		require.Equal(t, set, warns[0].ContextMap()["mock-set"])
+		require.Equal(t, "agent dead", warns[0].ContextMap()["error"])
+	})
+
+	t.Run("unsupported final read stays quiet", func(t *testing.T) {
+		setPerTestModeForTest(t, false)
+		const set = "orders-final-unsupported"
+		core, logs := observer.New(zapcore.WarnLevel)
+		db := newStatefulMockDB()
+		c := &lossCounter{errAt: map[int]error{2: fmt.Errorf("%w: 404", models.ErrCaptureLossesUnsupported)}}
+		inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+		cfg := &config.Config{}
+		cfg.Mock.Name = set
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		err := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg).Record(context.Background())
+		require.NoError(t, err)
+		require.Zero(t, utils.ErrCode)
+		require.Len(t, db.get(set), 2)
+		require.Equal(t, []bool{false, true}, c.flags)
+		require.Empty(t, logs.FilterMessageSnippet("captured every call").All())
+	})
+
+	t.Run("PID-map kinds do not emit duplicate WARN", func(t *testing.T) {
+		setPerTestModeForTest(t, false)
+		const set = "orders-pidmap-only"
+		core, logs := observer.New(zapcore.WarnLevel)
+		db := newStatefulMockDB()
+		c := &lossCounter{after: models.CaptureLosses{
+			{Kind: models.CaptureLossPIDMap, Count: 2, What: "target map full"},
+			{Kind: models.CaptureLossPIDMapExcluded, Count: 1, What: "excluded map full"},
+		}}
+		inst := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c}
+		cfg := &config.Config{}
+		cfg.Mock.Name = set
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		err := New(zap.New(core), inst, db, nil, FileStore{}, nil, cfg).Record(context.Background())
+		require.NoError(t, err)
+		require.Zero(t, utils.ErrCode)
+		require.Equal(t, []bool{false, true}, c.flags)
+		require.Empty(t, logs.FilterMessageSnippet("keploy's agent could not capture every call").All(),
+			"PID-map kinds are reported by the PID-map check and must not duplicate-warn here")
+
+		// When a non-PID-map judged loss accompanies PID-map kinds, only the
+		// non-PID-map judged loss is warned.
+		core2, logs2 := observer.New(zapcore.WarnLevel)
+		db2 := newStatefulMockDB()
+		c2 := &lossCounter{after: models.CaptureLosses{
+			{Kind: models.CaptureLossPIDMap, Count: 2, What: "target map full"},
+			{Kind: models.CaptureLossPIDMapExcluded, Count: 1, What: "excluded map full"},
+			{Kind: models.CaptureLossUnrecorded, Count: 1, What: "4096 unnamed bytes", HostsListed: true},
+		}}
+		inst2 := lossRecordInstr{&drainInstrumentation{out: make(chan *models.Mock, 4), emitAfter: 5 * time.Millisecond}, c2}
+		err = New(zap.New(core2), inst2, db2, nil, FileStore{}, nil, cfg).Record(context.Background())
+		require.NoError(t, err)
+		warns := logs2.FilterMessageSnippet("keploy's agent could not capture every call").All()
+		require.Len(t, warns, 1)
+		require.Equal(t, "[connection_unrecorded]", fmt.Sprint(warns[0].ContextMap()["kinds"]))
+		require.Equal(t, uint64(1), warns[0].ContextMap()["count"])
+	})
 }

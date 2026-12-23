@@ -35,6 +35,7 @@ func TestAJudgedRecordSaysHowManyTestWorkersItsClaimsDeclared(t *testing.T) {
 		{"one test process", []models.ScopeWindow{{Claim: "orders", Start: runnerT0, End: runnerT0}}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			setPerTestModeForTest(t, true)
 			judgedBuild(t)
 			dir := t.TempDir()
 			a := mark("orders::TestA", 2*time.Millisecond, 10*time.Millisecond)

@@ -27,6 +27,7 @@ import (
 // onto mock-3 is said once, where its owner reads it, never dropped and never
 // with the set's.
 func TestTheReceiptListsWhatWasLearnedOntoATestsRecordingOnlyAnotherTestConsumedOnItsOwnersLine(t *testing.T) {
+	setPerTestModeForTest(t, true)
 	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
 	serve := func(name string, lt models.Lifetime) {

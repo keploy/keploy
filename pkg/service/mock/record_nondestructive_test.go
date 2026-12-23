@@ -99,9 +99,6 @@ func (e *emptyInstrumentation) Run(_ context.Context, _ models.RunOptions) model
 }
 
 func (e *emptyInstrumentation) NotifyGracefulShutdown(context.Context) error { return nil }
-func (e *emptyInstrumentation) GetScopeWindows(context.Context) ([]models.ScopeWindow, error) {
-	return nil, nil
-}
 
 // TestRecord_ZeroCaptureDoesNotDestroyExistingSet reproduces the destructive-
 // record data loss (design §P0b, gaps W1/W14 "destructive half"): today
@@ -230,9 +227,6 @@ func (c *captureThenInterruptInstrumentation) Run(context.Context, models.RunOpt
 
 func (c *captureThenInterruptInstrumentation) NotifyGracefulShutdown(context.Context) error {
 	return nil
-}
-func (c *captureThenInterruptInstrumentation) GetScopeWindows(context.Context) ([]models.ScopeWindow, error) {
-	return nil, nil
 }
 
 // TestRecord_InterruptAfterCaptureSavesMocks guards the from-container regression

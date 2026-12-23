@@ -19,7 +19,7 @@ import (
 
 func startupRuleRun(t *testing.T, mappingsYAML string, windows []models.ScopeWindow, consumed []models.MockState) (int, *Receipt, *observer.ObservedLogs) {
 	t.Helper()
-	judgeReplaysForTest(t)
+	provenOn(t)
 	repo := t.TempDir()
 	t.Chdir(repo)
 	keployDir := filepath.Join(repo, "keploy")
@@ -145,4 +145,52 @@ func TestHasDeclaredStartupRuleIgnoresPlainStartupEntries(t *testing.T) {
 	require.True(t, hasDeclaredStartupRule(&models.Mapping{
 		Worker: []models.MockEntry{{Name: "mock-idx-1", Rule: "startup-index-builds-create@ac330c15", Series: "startup-index-builds-create/-/1", Place: ""}},
 	}), "declared startup: true rule entry in worker: (Place empty) must report true")
+}
+
+// TestWithoutSourceBoundWorkerSeriesOmitsClockChainsInUnsetMode verifies the
+// whole-run unset-mode contract: worker: series carrying declared dynamic Sources
+// (kind: clock / kind: minted, evaluated only under KEPLOY_PROVEN=1) are
+// omitted whole (every sibling in the Series, such as a once: GET->GET->PUT
+// chain) from unset-mode background routing so unset replay never serves
+// earlier chain steps only to fail closed on live clock fields, while
+// source-free worker: rules and all startup: entries remain active.
+func TestWithoutSourceBoundWorkerSeriesOmitsClockChainsInUnsetMode(t *testing.T) {
+	mp := &models.Mapping{
+		Startup: []models.MockEntry{
+			{Name: "mock-boot-1"},
+		},
+		Worker: []models.MockEntry{
+			{Name: "mock-idx-list", Rule: "startup-index-builds-list@11111111", Series: "startup-index-builds-list/-/1"},
+			{Name: "mock-idx-create", Rule: "startup-index-builds-create@22222222", Series: "startup-index-builds-create/-/1"},
+			{Name: "mock-ui-del", Rule: "app-ui-joins-delete-emptied@33333333", Series: "app-ui-joins-delete-emptied/-/1"},
+			// 3-step once: chain whose PUT carries declared clock Sources.
+			{Name: "mock-pat-get1", Rule: "pat-last-use-touch@44444444", Series: "pat-last-use-touch/-/1", Once: true},
+			{Name: "mock-pat-get2", Rule: "pat-last-use-touch@44444444", Series: "pat-last-use-touch/-/1", Once: true},
+			{
+				Name:    "mock-pat-put",
+				Rule:    "pat-last-use-touch@44444444",
+				Series:  "pat-last-use-touch/-/1",
+				Once:    true,
+				Sources: []models.DeclaredSource{{Kind: "clock", Field: "body.data.lastUsedAt"}},
+			},
+			// Standalone source-bearing worker entry with no Series.
+			{
+				Name:    "mock-poll-clock",
+				Rule:    "ptw-reconcile-poll@55555555",
+				Sources: []models.DeclaredSource{{Kind: "clock", Field: "body.cmd.update.$set.claimedAt.$numberLong"}},
+			},
+		},
+	}
+	filtered := withoutSourceBoundWorkerSeries(mp)
+	require.Len(t, filtered.Startup, 1)
+	require.Equal(t, "mock-boot-1", filtered.Startup[0].Name)
+
+	var kept []string
+	for _, e := range filtered.Worker {
+		kept = append(kept, e.Name)
+	}
+	require.Equal(t, []string{"mock-idx-list", "mock-idx-create", "mock-ui-del"}, kept,
+		"source-bound worker series and standalone source-bearing worker entries must be omitted in unset mode")
+	// Original mapping must not be mutated.
+	require.Len(t, mp.Worker, 7)
 }

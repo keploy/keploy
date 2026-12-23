@@ -17,6 +17,7 @@ import (
 // test does, so `--allow-egress dns` opens the same egress on both replays and
 // a replay without it keeps a DNS miss inside its own network.
 func TestMockReplayHandsAllowEgressToTheAgent(t *testing.T) {
+	setPerTestModeForTest(t, false)
 	for _, allow := range [][]string{nil, {models.AllowEgressDNS}} {
 		instr := newRunnerInstr(t)
 		repo := t.TempDir()

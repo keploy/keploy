@@ -56,6 +56,7 @@ func TestAMockRunsDrainWaitsWhileItsTeardownMoves(t *testing.T) {
 		{"mock-replay", func(s Service, ctx context.Context) error { return s.Replay(ctx) }},
 	} {
 		start := func(t *testing.T) (*teardowntest.Stop, *stallclock.ManualClock, *observer.ObservedLogs, <-chan struct{}) {
+			setPerTestModeForTest(t, false)
 			saved := utils.ErrCode
 			t.Cleanup(func() { utils.ErrCode = saved })
 			repo := t.TempDir()

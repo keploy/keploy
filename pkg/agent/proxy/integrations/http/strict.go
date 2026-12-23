@@ -241,6 +241,13 @@ func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool [
 	if err != nil {
 		return nil, nil, false, err
 	}
+	var wholeRunMatchedFields []string
+	if len(fits) == 0 {
+		if cand, fields := h.wholeRunChangingFallback(ctx, input, live, pool, mockDb, n); cand != nil {
+			fits = []*models.Mock{cand}
+			wholeRunMatchedFields = fields
+		}
+	}
 	if len(fits) == 0 {
 		// A miss: find the closest recording in pool, matching strictCompare's
 		// order and tie-breaking without comparing recordings that cannot beat
@@ -273,11 +280,24 @@ func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool [
 		if closest != nil && routeMatched {
 			diag.schemaMatched = []*models.Mock{closest}
 		}
+		if out, _ := ctx.Value(wholeRunMatchedOutKey{}).(*[]string); out == nil {
+			recordWholeRunLiveClearValues(mockDb, input, nil)
+		}
 		return nil, diag, false, nil
 	}
 	served, answered, retry, err := h.strictServeFits(ctx, input, live, fits, ownedBy(ctx), mockDb, n, statefulMocks)
 	if answered != nil {
 		return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+	}
+	if served != nil {
+		if out, _ := ctx.Value(wholeRunMatchedOutKey{}).(*[]string); out != nil {
+			*out = wholeRunMatchedFields
+		} else {
+			recordWholeRunLiveClearValues(mockDb, input, wholeRunMatchedFields)
+		}
+		if len(wholeRunMatchedFields) > 0 {
+			h.logWholeRunChangingMatch(mockDb, served.Name, wholeRunMatchedFields)
+		}
 	}
 	return served, nil, retry, err
 }

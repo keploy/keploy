@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -44,6 +43,11 @@ func TestAReplayAnsweredWithAnotherCallsRecordingSaysSoAndStrictFailsIt(t *testi
 		wantFailedBy string
 	}{
 		{name: "answered with another call's recording", read: []models.UnmatchedCall{other}},
+		{name: "answered with another call's recording, --strict", read: []models.UnmatchedCall{other}, strict: true, wantExit: 1, wantFailedBy: FailedByStrict},
+		// The suite's own failure keeps its name and its exit.
+		{name: "answered with another call's recording, --strict, the tests failed", read: []models.UnmatchedCall{other}, strict: true,
+			runner: models.AppError{AppErrorType: models.ErrUnExpected, ExitCode: 7}, wantExit: 7, wantFailedBy: FailedByRunner},
+		{name: "control: every call its own answer, --strict", strict: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			core, logs := observer.New(zapcore.DebugLevel)
@@ -65,7 +69,7 @@ func TestAReplayAnsweredWithAnotherCallsRecordingSaysSoAndStrictFailsIt(t *testi
 			}
 			utils.ErrCode = 0
 			t.Cleanup(func() { utils.ErrCode = 0 })
-			svc := New(zap.New(core), instr, loadedMockDB{n: 2}, mapdb.New(zap.NewNop(), cfg.Path, ""), nil, nil, cfg)
+			svc := New(zap.New(core), instr, loadedMockDB{n: 2}, nil, nil, nil, cfg)
 			var console bytes.Buffer
 			svc.(ConsoleSetter).SetConsole(&console)
 			if err := svc.Replay(context.Background()); err != nil {
@@ -155,7 +159,7 @@ func TestAnIncompleteReadKeepsTheCallsAnsweredWithAnotherCallsRecordingItGave(t 
 	}
 	utils.ErrCode = 0
 	t.Cleanup(func() { utils.ErrCode = 0 })
-	_ = New(zap.New(core), instr, loadedMockDB{n: 1}, mapdb.New(zap.NewNop(), cfg.Path, ""), nil, nil, cfg).Replay(context.Background())
+	_ = New(zap.New(core), instr, loadedMockDB{n: 1}, nil, nil, nil, cfg).Replay(context.Background())
 	if !strings.Contains(logged(logs), "an outgoing call was answered with the recording of another call") {
 		t.Errorf("no WARN names the call read")
 	}

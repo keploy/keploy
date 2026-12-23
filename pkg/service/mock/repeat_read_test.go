@@ -104,7 +104,7 @@ func TestARegisteredNamerNamesEachTestsRepeatedReads(t *testing.T) {
 // namedRepeatReads): without them the agent serves each such read its exact
 // count.
 func TestAReplayPushesTheNamedRepeatedReadsWithTheTable(t *testing.T) {
-	judgeReplaysForTest(t)
+	provenOn(t)
 	repo := t.TempDir()
 	t.Chdir(repo)
 	keployDir := filepath.Join(repo, "keploy")

@@ -141,11 +141,24 @@ func (h *HTTP) match(ctx context.Context, input *req, mockDb integrations.MockMe
 // staging generation is kept for base (strictIndexed). A nil base keeps none.
 func (h *HTTP) matchOf(ctx context.Context, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool) (bool, *models.Mock, *matchDiag, error) {
 	ctx = context.WithValue(ctx, statefulMocksKey{}, statefulMocks)
+	var wholeRunMatched []string
+	trackWholeRunClear := wholeRunChangingReader(mockDb) != nil
+	if trackWholeRunClear {
+		ctx = context.WithValue(ctx, wholeRunMatchedOutKey{}, &wholeRunMatched)
+	}
 	ok, stub, diag, err := h.matchCascade(ctx, input, mockDb, base, headerNoise, userBodyNoise, urlNoise, statefulMocks)
 	if errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		// Only its client's end (admit) cancels a match its caller's
 		// context still runs.
 		err = errClientGone
+	}
+	if err == nil && trackWholeRunClear {
+		// Record clear live scalar values on EVERY matchCascade outcome
+		// (including exact hits via strictIndexed, keyedStrictRead,
+		// variableStage, matchGiantStrict, strictServe, and misses) so an
+		// application value sent in clear on an earlier exact-hit request
+		// can never later be accepted as a generic opaque token.
+		recordWholeRunLiveClearValues(mockDb, input, wholeRunMatched)
 	}
 	if diag != nil {
 		// a miss names where the call went too

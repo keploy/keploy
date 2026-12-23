@@ -286,7 +286,7 @@ func TestTheMissesFileIsWrittenOnlyOnceBothEntriesAreIgnored(t *testing.T) {
 // that run's calls under that run's key, must not stand beside a receipt that
 // says this run missed nothing it could count.
 func TestAFailedReplayRemovesTheLastRunsMissesFile(t *testing.T) {
-	judgeReplaysForTest(t)
+	provenOn(t)
 	instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
 	instr.windowsErr = errors.New("connection reset by peer")
 	var stale string

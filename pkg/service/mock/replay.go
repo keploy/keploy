@@ -107,7 +107,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 			At:             started.UTC().Truncate(time.Second),
 			Command:        m.userCommand.WholeUnredacted(),
 			OnMiss:         m.config.Mock.OnMiss,
-			Strict:         false,
+			Strict:         m.config.Mock.Strict,
 			ExitCode:       code,
 			RunnerExitCode: runner,
 			FailedBy:       failed,
@@ -115,7 +115,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 			Loaded:         -1,
 			Consumed:       -1,
 			Missed:         -1,
-			MissedData:     provenCount(-1),
+			MissedData:     m.provenCount(-1),
 			IsolationNote:  note,
 			MocksDigest:    MocksDigest(m.config.Path, name),
 			MinCoverage:    m.config.Mock.MinCoverage,
@@ -156,44 +156,35 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	workDir, _ := os.Getwd()
 	coverageBefore := report.Snapshot(workDir, m.config.Mock.CoverageReport, m.userCommand.WholeUnredacted())
 
-	if !replaysJudged.Load() {
-		return fmt.Errorf("keploy mock replay needs a keploy build that judges each test: this one exits with the test command's code, so a test keploy failed after it ended, or a call no test made that got no recorded answer, would pass")
-	}
 	// 0. Materialise the set locally (registry download in enterprise; no-op on files).
 	if err := m.store.Pull(ctx, name); err != nil {
 		utils.LogError(m.logger, err, "failed to fetch the mock set", zap.String("mock-set", name))
 		return err
 	}
 
-	if len(m.config.Mock.RunOnly) > 0 {
-		return errors.New("--run-only is not used: select the tests with your own test command; keploy skips only the tests verdicts.yaml quarantines")
+	if m.perTestReplay() && len(m.config.Mock.RunOnly) > 0 {
+		return errors.New("--run-only is not used in per-test judged mode: select the tests with your own test command; keploy skips only the tests verdicts.yaml quarantines")
 	}
-	if m.config.Mock.Strict && !wholeRunMode.Load() {
-		return errors.New("--strict is not used: keploy's verdict fails a run on every call the recording did not answer, charged to a test or not")
+	if m.perTestReplay() && m.config.Mock.Strict {
+		return errors.New("--strict is not used in per-test judged mode: keploy's verdict fails a run on every call the recording did not answer, charged to a test or not")
 	}
-	if m.config.Mock.Strict && wholeRunMode.Load() {
-		m.logger.Info("--strict is already enabled by default in whole-run mode; every missed call fails under --on-miss fail",
-			zap.String("mock-set", name))
-	}
-	if !wholeRunMode.Load() {
-		if err := m.refuseProvenDocker("replay"); err != nil {
-			return err
-		}
+	if err := m.refuseProvenDocker("replay"); err != nil {
+		return err
 	}
 	if err := m.checkRealDeps(); err != nil {
 		return err
 	}
 	policy := models.MissPolicy(m.config.Mock.OnMiss)
-	if !policy.Valid() {
-		return fmt.Errorf("invalid --on-miss value %q: allowed values are fail, passthrough, record", m.config.Mock.OnMiss)
-	}
 	if policy == "" {
 		policy = models.MissFail
 	}
-	if policy != models.MissFail && !wholeRunMode.Load() {
+	if !policy.Valid() {
+		return fmt.Errorf("invalid --on-miss value %q: allowed values are fail, passthrough, record", m.config.Mock.OnMiss)
+	}
+	if m.perTestReplay() && policy != models.MissFail {
 		// A call served live is not a miss, so it would reach no test's
 		// evidence and no verdict: a test that called real infra would pass.
-		return fmt.Errorf("--on-miss %s is not supported: keploy judges each test by the calls the recording answers, so a miss must fail it (--on-miss fail)", policy)
+		return fmt.Errorf("--on-miss %s is not used in per-test judged mode: keploy judges each test by the calls the recording answers, so a miss must fail it (--on-miss fail)", policy)
 	}
 
 	m.logger.Info("Replaying mocks for your test command",
@@ -248,7 +239,33 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		return err
 	}
 
-	// The run's mock.real, before the proxy serves:
+	// 2. Docker compose inverts this function's normal order: putting the
+	//    proxy in mock-serving mode (step 3) needs a live agent, but under
+	//    compose the agent is a service inside the compose project keploy
+	//    generates, so it does not exist until the wrapped `docker compose up`
+	//    runs. startComposeApp brings the project up and waits for the agent
+	//    to answer; the app itself stays parked at the agent's healthcheck
+	//    until step 7 releases it, so it cannot make a dependency call before
+	//    the mocks are loaded. Its exit is collected at step 8 instead of
+	//    being started there.
+	//
+	//    Without this the run dialled an agent that was never started and
+	//    failed before serving a single mock.
+	composeAppExit, err := m.startComposeApp(ctx, errGrp, "replay", nil)
+	if err != nil {
+		if parent.Err() != nil {
+			// The user's Ctrl+C. An errgroup-derived cancel is NOT that: the
+			// group cancels whenever any goroutine in it fails, so testing
+			// `ctx` here reported keploy's own internal failure as an
+			// interrupt -- exit 0, and the previous receipt left standing as
+			// proof of a run that had just failed.
+			return nil
+		}
+		utils.LogError(m.logger, err, "failed to bring up the keploy-agent compose service")
+		return err
+	}
+
+	// The run's mock.real (proven switch only), before the proxy serves:
 	// those destinations are reached for real from the first connection.
 	if err := m.pushRealDeps(ctx); err != nil {
 		if parent.Err() != nil {
@@ -258,19 +275,22 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		return err
 	}
 
-	// 3. Put the proxy in mock-serving mode with the miss policy and keploy.yml's
-	// matching settings, as keploy test's replay hands them: test.globalNoise's
-	// global entries with the set's own test-sets entry joined in
-	// (replay.PrepareMockNoiseConfig: its header, body, requestbody and url
-	// buckets, models.MockMatchingNoise), so a header, field or url part declared
-	// noise there is not compared, nor a declared header required to be present,
-	// when a call is matched to its mock; test.disableAutoHeaderNoise.
-	m.warnIgnoredDisableStatefulMocks()
+	// 3. Put the proxy in mock-serving mode with the miss policy and
+	// keploy.yml's matching settings, as keploy test's replay hands them:
+	// test.globalNoise's global entries with the set's own test-sets entry
+	// joined in (replay.PrepareMockNoiseConfig: its header, body,
+	// requestbody and url buckets, models.MockMatchingNoise), so a header,
+	// field or url part declared noise there is not compared, nor a declared
+	// header required to be present, when a call is matched to its mock;
+	// test.disableAutoHeaderNoise; and test.mockNoiseDetection and
+	// test.mockNoiseStrict. keploy mock record's judging rounds are runs of
+	// this replay and take them the same way.
 	if err := m.instrumentation.MockOutgoing(ctx, models.OutgoingOptions{
 		// A session of its own: what an agent kept from an earlier one
 		// recorded consumed is that session's.
 		StartsTestSet:             true,
-		ReadsSetEnds:              true,
+		ReadsSetEnds:              m.perTestReplay(),
+		WholeRunChangingValues:    !m.perTestReplay(),
 		RedisDrawn:                m.config.Redis.DrawnKeys(),
 		Rules:                     m.config.BypassRules,
 		MongoPassword:             m.config.Test.MongoPassword,
@@ -284,7 +304,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		DisablePgTimeSliceCohort:  m.config.DisablePgTimeSliceCohort,
 		PassThroughPorts:          m.config.Record.PassThroughPorts,
 		PassThroughHosts:          m.config.Record.PassThroughHosts,
-		DisableStatefulMocks:      false,
+		DisableStatefulMocks:      m.statefulMocksDisabled(),
 		DisableMockCorrelation:    m.config.Test.DisableMockCorrelation,
 		NoiseConfig:               m.matchNoise(name).NoiseConfig,
 		DisableAutoHeaderNoise:    m.matchNoise(name).DisableAutoHeaderNoise,
@@ -324,10 +344,13 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	}
 	// What the agent holds: the pools less what this keploy never sends it
 	// (models.AgentBound: the connection failures, which it does not replay).
-	// loaded counts exactly that, for the empty-set WARN, the "verified nothing"
-	// exit, the receipt and the metered count. every mock the set decoded, before
-	// what the agent never holds is left out: what a mapping may name
+	// loaded counts exactly that, for the empty-set WARN, the "verified
+	// nothing" exit, the receipt and the metered count.
+	// Under the proven switch, every mock the set decoded, before what the
+	// agent never holds is left out: what a mapping may name
 	// (pushProvenTable).
+	// With the switch off, the same: the recordings each test's recorded
+	// window is derived from (recordedTestWindows).
 	decoded := append(append([]*models.Mock(nil), filtered...), unfiltered...)
 	filtered, unfiltered = models.AgentBound(filtered), models.AgentBound(unfiltered)
 	loaded := len(filtered) + len(unfiltered)
@@ -346,40 +369,66 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 
 	// 5. Hand the agent the per-test table so the runner's /agent/scope/begin
 	//    calls can narrow the served pool per test (best-effort / optional;
-	// each test is judged by it, so required).
+	//    under the proven switch each test is judged by it, so required).
 	//    The gate's skips are read first, once: the table serves the reads
 	//    of the tests it skips to whichever test makes them (skippedReads),
 	//    but for those whose recordings no test is served (leftOut).
-	skips := readScopeSkips(ctx, name, digest, m.config.Path)
+	skips := m.readScopeSkips(ctx, name, digest, m.config.Path)
 	if err := m.pushScopeTable(ctx, name, filtered, unfiltered, decoded, skips.moving()); err != nil {
 		return err
 	}
-	{
+	if m.perTestReplay() {
 		if err := m.pushTestBegins(ctx, name); err != nil {
 			utils.LogError(m.logger, err, "keploy cannot run the tests on the clocks they were recorded on", zap.String("mock-set", name))
 			return err
 		}
-
 	}
-	// the deny list is the only gate: a run list
+	// In per-test judged mode the deny list is the only gate: a run list
 	// (--run-only, or a wrapping build's ScopeGateSource) is not pushed.
 	var gate requestedGate
+	if !m.perTestReplay() {
+		gate = m.pushScopeGate(ctx, name, digest)
+	}
 	if err := m.pushSkips(ctx, name, skips); err != nil {
 		utils.LogError(m.logger, err, "refusing to replay", zap.String("mock-set", name))
 		return err
 	}
 
 	// 6. Stage the whole pool as the initial serving window (BaseTime..now, no
-	//    mapping) — same call RunTestSet makes before the first test. Under
-	// exact serving the table push already armed the pool slice of
+	//    mapping) — same call RunTestSet makes before the first test. In
+	//    per-test judged mode the table push already armed the pool slice of
 	//    calls made before any claim; arming the whole pool would let any
 	//    test's mock answer them.
+	if !m.perTestReplay() {
+		if err := m.instrumentation.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime:  models.BaseTime,
+			BeforeTime: time.Now(),
+		}); err != nil {
+			utils.LogError(m.logger, err, "failed to arm the mock pool")
+			return err
+		}
+	}
 
 	// 6a. What the agent had already refused a place in its PID maps before
 	//     the test command runs: the run's own refusals are what it grows by
 	//     (PIDMapReader). Read here, with the compose app still parked.
-	pidBase := m.pidMapBaseline(ctx)
+	pidBase := m.pidMapBaseline(ctx, "replay")
 	lossesBase := m.captureLossBaseline(ctx)
+
+	// 7. Release the compose app now that the mock pool is armed. This is the
+	//    post-arm half of step 2 — see releaseComposeApp.
+	if err := m.releaseComposeApp(ctx); err != nil {
+		if parent.Err() != nil {
+			// The user's Ctrl+C. An errgroup-derived cancel is NOT that: the
+			// group cancels whenever any goroutine in it fails, so testing
+			// `ctx` here reported keploy's own internal failure as an
+			// interrupt -- exit 0, and the previous receipt left standing as
+			// proof of a run that had just failed.
+			return nil
+		}
+		utils.LogError(m.logger, err, "failed to release the app behind the keploy-agent healthcheck")
+		return err
+	}
 
 	// 7a. With --emit-mock-events, report each mock as it is first served so a
 	//     client can show mocked egress live. Off by default; see MockCmd.
@@ -390,19 +439,31 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		})
 	}
 
-	// 8. Block until the wrapped runner exits.
+	// 8. Block until the wrapped runner exits. Under compose it was already
+	//    started at step 2, so wait on that same exit rather than starting it
+	//    a second time.
+	//    A plain receive is the same wait the native branch does: Run returns
+	//    only once the app is fully down (its errgroup Wait is deferred), and
+	//    the sender is the goroutine running exactly that Run.
+	var appErr models.AppError
+	// run is the test command's run (replayDetail.run): measured only where
+	// keploy starts the command itself.
 	var run commandRun
-	runOpts := models.RunOptions{AppCommand: m.config.Command}
-	if len(m.series) > 0 {
-		// The series a declared rule requires, which what the test
-		// command leaves running may still make once it exited.
-		runOpts.BeforeStop = m.awaitRequiredSeries
+	if composeAppExit != nil {
+		appErr = <-composeAppExit
+	} else {
+		opts := models.RunOptions{AppCommand: m.config.Command}
+		if m.perTestReplay() && len(m.series) > 0 {
+			// The series a declared rule requires, which what the test
+			// command leaves running may still make once it exited.
+			opts.BeforeStop = m.awaitRequiredSeries
+		}
+		run.began = commandClock()
+		appErr = m.instrumentation.Run(ctx, opts)
+		// Run returns once what the command started is down: no
+		// application it started lived longer (models.MockEntry.Due).
+		run.ended = commandClock()
 	}
-	run.began = commandClock()
-	appErr := m.instrumentation.Run(ctx, runOpts)
-	// Run returns once what the command started is down: no
-	// application it started lived longer (models.MockEntry.Due).
-	run.ended = commandClock()
 
 	if parent.Err() != nil { // user Ctrl+C / a signal interrupted the replay
 		// Stopped before it finished: not judged, 128+N (the deferred rule
@@ -412,7 +473,13 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	}
 	// Either way the cause is returned as keploy's own failure (see
 	// keployFailure below), and logged once, by the caller that receives it.
-	if ctx.Err() != nil && (appErr.AppErrorType == models.ErrCtxCanceled || appErr.AppErrorType == "") {
+	if cause := m.composeAgentFailure(); cause != nil {
+		// The agent died under the test command. Under compose that stops the
+		// whole project, test command included, and the exit that arrived
+		// above is compose's stop, not the suite's verdict: mirrored, it
+		// failed a suite that never finished, in the suite's name.
+		appErr = models.AppError{AppErrorType: models.ErrInternal, Err: cause}
+	} else if ctx.Err() != nil && (appErr.AppErrorType == models.ErrCtxCanceled || appErr.AppErrorType == "") {
 		// Not the user: something in the run's own errgroup failed while the
 		// test command ran -- the agent died under it -- and the runner was
 		// stopped with it. That is keploy not completing the run. Left as a
@@ -469,7 +536,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 			// judged: a stop that reached the agent too ends its stream (a
 			// replay's agent does not hold its stop for the watch), and the
 			// run ends unjudged, 128+N.
-			ownAgent := startedAgent(m.instrumentation)
+			ownAgent := !m.isDockerCompose() && startedAgent(m.instrumentation)
 			strict := func() bool { return ownAgent && !utils.Interrupted() }
 			var refused error
 			lost, refused = m.endRound(watchRound, strict, []roundStream{{kind: models.TestCaseStream, done: actual.done}}, replayDrainWords)
@@ -524,17 +591,28 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 
 	// 10. Summarise what was served and missed.
 	all, werr := m.replayWindows(ctx)
-	// What each test did decides keploy's verdict: a replay that cannot read it
-	// did not complete. When keploy had already failed under the test command
-	// (its agent died), that is the reason, and the read failed because of it.
+	// Under the proven switch what each test did decides keploy's verdict: a
+	// replay that cannot read it did not complete. When keploy had already
+	// failed under the test command (its agent died), that is the reason,
+	// and the read failed because of it. With the switch off the windows
+	// decide no test's verdict, but they carry the begins keploy refused
+	// (below), and keploy cannot know of a refusal it could not read: the
+	// run goes on to report what it served and missed, and fails at its end
+	// (step 11), as keploy's own failure when its agent died.
+	var windowsUnread error
 	agentFailed := appErr.AppErrorType == models.ErrInternal && appErr.Err != nil
-	if werr != nil {
-		if agentFailed {
-			return fmt.Errorf("keploy did not complete the run: %w", appErr.Err)
-		}
+	switch {
+	case werr == nil:
+	case agentFailed && m.perTestReplay():
+		return fmt.Errorf("keploy did not complete the run: %w", appErr.Err)
+	case agentFailed:
+		// Whole-run mode: reported, and failed as keploy's own (step 11).
+	case m.perTestReplay():
 		return fmt.Errorf("keploy could not read what each test did from its agent: %w", werr)
+	default:
+		windowsUnread = fmt.Errorf("keploy could not read what each test did from its agent: %w", werr)
 	}
-	// What the run saw of mock.real beyond its tests (exact serving only),
+	// What the run saw of mock.real beyond its tests (proven switch only),
 	// once its last test ended: rule 4's reached destinations, and evidence
 	// charged to no test, which the verdict needs as much as the windows.
 	realRun, rerr := m.realRun(ctx)
@@ -562,8 +640,10 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		faults:      faultMocks(filtered, unfiltered),
 	}
 	counts := m.reportOutcome(ctx, loaded, detail, func() bool { return parent.Err() != nil })
+	missesKnown := counts.missed >= 0
 
-	// 11. Exit code: mirror the runner; exact serving fails on unanswered calls.
+	// 11. Exit code: mirror the runner; with --strict also fail on a miss
+	//     that counts against a test.
 	// The learn step's findings not kept means keploy did not complete the
 	// round, whatever the test command did: that is the exit, and the
 	// receipt's.
@@ -651,7 +731,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		m.logger.Info(RulesLine(counts.ruleUses), zap.String("mock-set", name))
 	}
 	// What the run compares is short of requests the agent captured, or,
-	// the agent did not finish checking the run's
+	// under the proven switch, the agent did not finish checking the run's
 	// tests (settleRun: its end-of-run hook refused, or the agent was gone),
 	// as when it could not write the row of a program it saw off the run's
 	// clock: keploy did not complete the run, whatever the test command did
@@ -659,6 +739,20 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	// A failure keploy already named keeps its name; the user's interrupt is
 	// no agent failure, and the run ends unjudged on it (below).
 	incomplete := requestsShort
+	if windowsUnread != nil {
+		// With the switch off: a test keploy refused at its begin fails the
+		// run (above), and this run's refusals could not be read, so it must
+		// not pass on the test command's exit (its exit is kept, and a
+		// passing one becomes 1).
+		m.logger.Error("replay failed: keploy could not read what each test did from its agent, so it cannot tell whether it refused a test at its begin",
+			zap.String("mock-set", name), zap.Error(windowsUnread),
+			zap.String("next_step", "check the agent logs for why the read failed, then replay again"))
+		utils.SetExitCodeOnce(utils.ExitKeployError)
+		if incomplete != "" {
+			incomplete += "; "
+		}
+		incomplete += windowsUnread.Error()
+	}
 	if counts.settleErr != nil && failedBy != FailedByKeploy && parent.Err() == nil {
 		m.logger.Error("replay failed: keploy's agent did not finish checking the run's tests, so they are not judged",
 			zap.String("mock-set", name), zap.Error(counts.settleErr),
@@ -703,7 +797,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	// incompleteLosses are captureIncomplete's losses as data, for the
 	// receipt (Receipt.CaptureIncomplete).
 	var incompleteLosses models.CaptureLosses
-	pidCheck := m.pidMapRefusedDuring(ctx, pidBase)
+	pidCheck := m.pidMapRefusedDuring(ctx, pidBase, "replay")
 	if refused := pidCheck.refused; pidCheck.known && refused.Any() {
 		captureIncomplete = refused.CaptureIncomplete()
 		captureIncompleteLog = captureIncomplete // names no host
@@ -721,7 +815,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		}
 		m.logger.Error(msg, append(pidMapFields(refused), zap.String("mock-set", name), zap.String("reason", captureIncomplete))...)
 	}
-	// every other loss of capture during the run
+	// Under the proven switch, every other loss of capture during the run
 	// fails it the same way: the test running at it already failed with it
 	// (and each later one, but for a failed TLS handshake), and this covers
 	// a loss outside every test too.
@@ -760,12 +854,84 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		utils.SayWhole(m.console, "mock set "+name+", what keploy could not capture", lost.LogText(), lost.Text())
 	}
 
+	// --strict means "fail unless every recorded call was matched". An
+	// unreadable miss list is not proof of that, so it fails too: a
+	// verification flag that passes when it could not verify is worse than no
+	// flag at all. Loud beats quietly green.
+	//
+	// And it is keploy's failure, not the suite's, so Replay returns it: a
+	// returned error is how a caller -- the enterprise run result, and the
+	// editor reading it -- tells keploy's own 1 from a test command's. Left as
+	// a bare exit 1, an unverifiable run read as a failing suite.
+	if m.config.Mock.Strict && !missesKnown && utils.ErrCode == 0 {
+		utils.ErrCode = 1
+		failedBy = FailedByStrict
+		keployFailure = errors.New("--strict could not verify this replay: the agent could not report every call no recorded mock answered")
+		m.logger.Error("replay failed under --strict: the agent could not report every call no recorded mock answered, so a clean run could not be proven",
+			zap.String("why", counts.missesUnread),
+			zap.String("next_step", "drop --strict to accept an unverified run, or remove the cause named in why and replay again"))
+	}
+	// Misses that WERE reported fail the run whatever else went unread.
+	// Only a miss that counts against a test (models.UnmatchedCall.
+	// CountsAgainstTest): not a DNS lookup's, which the proxy answers itself,
+	// nor one on a connection whose client sent nothing, which made no call (a
+	// MySQL client waiting at a port keploy could not tie to the recording, or
+	// a dependency's TCP health check). Each is still told, with its next
+	// step, above.
+	if m.config.Mock.Strict && counts.missedData > 0 && utils.ErrCode == 0 {
+		utils.ErrCode = 1
+		failedBy = FailedByStrict
+		m.logger.Error("replay failed under --strict: recorded dependency calls were missed",
+			zap.Int("missed", counts.missedData),
+			zap.String("next_step", "a dependency contract drifted; re-record the set (keploy mock record) or add the new calls with --on-miss record"))
+	}
+	// A call answered with another call's recording passed on an answer
+	// that is not its own: --strict, which fails unless every call was
+	// answered from the recording, fails on it as on a miss.
+	if m.config.Mock.Strict && len(counts.asAnother) > 0 && utils.ErrCode == 0 {
+		utils.ErrCode = 1
+		failedBy = FailedByStrict
+		m.logger.Error("replay failed under --strict: calls were answered with the recording of another call, not their own",
+			zap.Int("answered_as_another", len(counts.asAnother)),
+			zap.String("next_step", "follow each call's next step above: record a new input (keploy mock record), or mark as noise in keploy.yml what changes on every run, so each call is answered with its own recording"))
+	}
+
+	// A replay that served NONE of the recorded calls verified nothing: the test
+	// command never exercised the recording, so a green exit would be a false
+	// pass (gap H2). This is the failure --strict cannot catch -- --strict is
+	// about recorded calls that were MISSED, and a run that makes no matching
+	// call at all misses nothing -- so it is enforced on its own, regardless of
+	// --strict. It applies to the VERIFICATION policy only (--on-miss fail, the
+	// default): --on-miss passthrough deliberately lets calls reach the real
+	// service and never claims isolation, so a run that happened to match none
+	// of the recording is that user's accepted outcome, not a false pass; and
+	// --on-miss record consumes nothing while it extends the set. Also guarded
+	// so it fires only when there WERE mocks to verify (loaded > 0; an empty set
+	// is already warned loudly above, not failed here), the agent actually
+	// reported the count (consumed is 0, not -1 "unknown"), and nothing else has
+	// already failed the run (a crashed runner keeps its own, more useful
+	// reason). Like a reported miss, it is the suite's contract, not keploy's own
+	// failure, so it sets the exit code but is not returned as a keployFailure.
+	// Under the proven switch the verdict's first rule (no test ran) takes
+	// its place: a test recorded with no call serves nothing, and passes.
+	if !m.perTestReplay() && policy == models.MissFail && loaded > 0 && counts.consumed == 0 && utils.ErrCode == 0 {
+		utils.ErrCode = 1
+		failedBy = FailedByNothingVerified
+		m.logger.Error("replay verified nothing: the test command served none of the recorded calls",
+			zap.String("mock-set", name),
+			zap.Int("loaded", loaded),
+			zap.String("next_step", "check the test command actually makes the recorded dependency calls, and that the recording is not stale -- re-record it with keploy mock record if it is"))
+	}
+
 	// Last, because it is the weakest evidence: a count of untracked
 	// processes that could not be read, from an agent that counts them (one
 	// that never does is "unknown" and passes, as before), proves neither a
-	// loss nor its absence. It is said at WARN, and the receipt does not
-	// certify the run as isolated (below).
-	// A capture-loss count that could not be read is reported the same way.
+	// loss nor its absence. A reported miss or a run that verified nothing
+	// claims the failure first and keeps its name. Only --strict fails on it;
+	// without --strict it is said, and the receipt does not certify the run
+	// as isolated (below).
+	// Under the proven switch, a capture-loss count that could not be read
+	// is the same verdict as a lost PID-map count, said as what it is.
 	// Each count that could not be read is also kept on the receipt as
 	// data (Receipt.ProcessTrackingUnread, CallCaptureUnread), whatever
 	// reason its isolation note keeps.
@@ -787,11 +953,23 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 			captureUnverified = models.CaptureLossesUnverified(pidCheck.unreadable)
 			unread, next = "captured every call the test command made", "check the agent logs for why its count could not be read"
 		}
-		m.logger.Warn("this replay is not verified: keploy could not read whether the agent "+unread+", so a call may have reached the real dependency unmocked",
-			zap.String("mock-set", name), zap.Error(pidCheck.unreadable), zap.String("next_step", next))
+		if m.config.Mock.Strict && utils.ErrCode == 0 { // a failure already decided keeps its name
+			utils.ErrCode = 1
+			failedBy = FailedByStrict
+			keployFailure = errors.New("--strict could not verify this replay: " + captureUnverified)
+			m.logger.Error("replay failed under --strict: keploy could not read whether the agent "+unread+", so a clean run could not be proven",
+				zap.String("mock-set", name), zap.Error(pidCheck.unreadable),
+				zap.String("next_step", "drop --strict to accept an unverified run, or check the agent logs for why its count could not be read"))
+		} else {
+			if !m.config.Mock.Strict {
+				next += "; --strict fails such a run"
+			}
+			m.logger.Warn("this replay is not verified: keploy could not read whether the agent "+unread+", so a call may have reached the real dependency unmocked",
+				zap.String("mock-set", name), zap.Error(pidCheck.unreadable), zap.String("next_step", next))
+		}
 	}
 	// The test command called what keploy cannot capture at all (decision
-	// 20: a Unix socket; only counted where the
+	// 20: a Unix socket; only counted under the proven switch, where the
 	// tests it served are not judged): no loss of what keploy saw, so not a
 	// failure, but nothing proves the run isolated either.
 	if t := lostNotJudged.Untagged().NotJudgedText(); t != "" && captureIncomplete == "" && captureUnverified == "" {
@@ -879,7 +1057,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		At:              started.UTC().Truncate(time.Second),
 		Command:         m.userCommand.WholeUnredacted(),
 		OnMiss:          string(policy),
-		Strict:          false,
+		Strict:          m.config.Mock.Strict,
 		ExitCode:        utils.ErrCode,
 		RunnerExitCode:  runnerExit,
 		FailedBy:        failedBy,
@@ -887,7 +1065,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		Loaded:          loaded,
 		Consumed:        counts.consumed,
 		Missed:          counts.missed,
-		MissedData:      provenCount(counts.missedData),
+		MissedData:      m.provenCount(counts.missedData),
 		Tests:           tests,
 		Bypass:          bypass,
 		Isolated:        isolated,
@@ -1014,10 +1192,10 @@ func (m *mockService) persistCaptured(ctx context.Context, name string) error {
 	if !ok {
 		return nil
 	}
-	// An epilogue read: no deadline (epilogueRead),
+	// An epilogue read: no deadline under the proven switch (epilogueRead),
 	// should --on-miss record ever run under it (it is refused there today).
 	var captured []*models.Mock
-	err := epilogueRead(ctx, m.logger,
+	err := m.epilogueRead(ctx,
 		"waiting for keploy's agent to hand over the calls it captured on miss",
 		"press Ctrl+C again to stop now: they are then not added to the mock set",
 		func(ctx context.Context) error {
@@ -1099,12 +1277,19 @@ func (m *mockService) persistCaptured(ctx context.Context, name string) error {
 	return notAdded
 }
 
-func (m *mockService) warnIgnoredDisableStatefulMocks() {
+// statefulMocksDisabled is test.disableStatefulMocks, ignored under the proven
+// switch (design v14 §10, a U18 row): a test's own mocks answer once
+// each in recorded order, and the pool keeps its cursors. The flip deletes it.
+func (m *mockService) statefulMocksDisabled() bool {
 	if !m.config.Test.DisableStatefulMocks {
-		return
+		return false
 	}
-	m.logger.Warn("disableStatefulMocks is ignored: a test's own mocks answer once each, in recorded order",
-		zap.String("next_step", "remove it from the configuration"))
+	if m.perTestReplay() {
+		m.logger.Warn("disableStatefulMocks is ignored in per-test judged mode: a test's own mocks answer once each, in recorded order",
+			zap.String("next_step", "remove it from the configuration"))
+		return false
+	}
+	return true
 }
 
 // loadMocks reads the mock set's per-test and session pools over the widest
@@ -1180,11 +1365,72 @@ func (m *mockService) highestMockIndex(ctx context.Context, name string) (int64,
 
 // pushScopeTable reads mappings.yaml for the set (if per-test mappings exist)
 // and hands the agent the name→mock-names table so per-test scoping works.
-// it is pushProvenTable: loaded are the mocks the
+// Under the proven switch it is pushProvenTable: loaded are the mocks the
 // agent holds, decoded every mock the set decoded, and skipped the tests the
 // replay's gate skips (ScopeSkipSource).
 func (m *mockService) pushScopeTable(ctx context.Context, name string, filtered, unfiltered, decoded []*models.Mock, skipped map[string]string) error {
-	return m.pushProvenTable(ctx, name, append(append([]*models.Mock(nil), filtered...), unfiltered...), decoded, skipped)
+	if m.perTestReplay() {
+		return m.pushProvenTable(ctx, name, append(append([]*models.Mock(nil), filtered...), unfiltered...), decoded, skipped)
+	}
+	if m.mappingDB == nil {
+		return nil
+	}
+	if m.pushSetTable(ctx, name) {
+		return nil
+	}
+	pusher, ok := m.instrumentation.(ScopePusher)
+	if !ok {
+		return nil
+	}
+	mappings, meaningful, err := m.mappingDB.Get(ctx, name)
+	if err != nil || len(mappings) == 0 || !meaningful {
+		return nil
+	}
+	table := make(map[string][]string, len(mappings))
+	for testName, entries := range mappings {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name)
+		}
+		table[testName] = names
+	}
+	// Every test's recorded window, as under the switch, for the run's
+	// place alone: an answer recorded in a later test than its call is
+	// written once the replay reaches that test (models.RunWindows). A
+	// test's recorded begin (at:) is read only under the switch, so each
+	// window starts at its test's first recording.
+	windows := recordedTestWindows(nil, table, decoded)
+	if bgPusher, ok := m.instrumentation.(ScopeBackgroundPusher); ok {
+		var pool, worker, series map[string][]string
+		var bg, once []string
+		var startupRules bool
+		if reader, ok := m.mappingDB.(MappingReader); ok {
+			if mp, mpErr := mockSetMapping(ctx, reader, name); mpErr == nil && mp != nil {
+				startupRules = hasDeclaredStartupRule(mp)
+				unsetMP := withoutSourceBoundWorkerSeries(mp)
+				loaded := append(append([]*models.Mock(nil), filtered...), unfiltered...)
+				pool, _ = poolSlices(unsetMP, table, loaded, decoded)
+				worker = workerSlices(unsetMP, pool)
+				bg = backgroundNames(unsetMP, pool)
+				series = workerSeries(unsetMP, worker)
+				once = onceSeries(unsetMP, worker)
+			}
+		}
+		if len(bg) > 0 || startupRules {
+			if err := bgPusher.PushScopeTableWithBackground(ctx, table, windows, pool, worker, bg, series, once, startupRules); err != nil {
+				m.logger.Debug("failed to push per-test scope table; per-test scoping disabled for this run", zap.Error(err))
+				return nil
+			}
+			m.logger.Info("per-test scoping enabled", zap.Int("tests", len(table)), zap.Int("recorded test windows", len(windows)), zap.String("mock-set", name))
+			return nil
+		}
+	}
+	if err := pusher.PushScopeTable(ctx, table, windows); err != nil {
+		m.logger.Debug("failed to push per-test scope table; per-test scoping disabled for this run", zap.Error(err))
+		return nil
+	}
+	m.logger.Info("per-test scoping enabled", zap.Int("tests", len(table)), zap.Int("recorded test windows", len(windows)), zap.String("mock-set", name))
+	return nil
 }
 
 // recordedGivens is, by test ID, the values each test of mp gave when it was
@@ -1218,7 +1464,7 @@ func (m *mockService) matchNoise(name string) models.OutgoingOptions {
 	}
 }
 
-// pushProvenTable hands the agent, what each test
+// pushProvenTable hands the agent, under the proven switch, what each test
 // owns and each key's pool slice (design v14 §5.2): the one view the agent
 // serves a replay from. A test owns exactly the mocks its mapping lists (the
 // agent keeps the data-plane ones); a test the mapping omits, or a set with
@@ -1298,8 +1544,8 @@ func (m *mockService) pushProvenTable(ctx context.Context, name string, loaded, 
 		m.logger.Info("the reads that the tests this replay skips recorded answer whichever test makes them, a test that recorded the same read included, each at most once, and no test is required to make them", zap.Int("reads", len(moved)), zap.Int("skipped tests", len(skipped)), zap.String("mock-set", name))
 	}
 	table = heldOnly(table, loaded)
-	if !ownsTestMocks(table, loaded) && !wholeRunMode.Load() {
-		m.logger.Warn("no test of this mock set owns a recorded call: it has no mappings.yaml, or its mapping lists no data-plane mock the agent holds, so every call a test makes to a dependency misses",
+	if !ownsTestMocks(table, loaded) {
+		m.logger.Warn("in per-test judged mode no test of this mock set owns a recorded call: it has no mappings.yaml, or its mapping lists no data-plane mock the agent holds, so every call a test makes to a dependency misses",
 			zap.String("mock-set", name),
 			zap.String("next_step", "record the set again with this keploy: keploy mock record writes mappings.yaml"))
 	}
@@ -1670,6 +1916,43 @@ func hasDeclaredStartupRule(mp *models.Mapping) bool {
 		}
 	}
 	return false
+}
+
+// withoutSourceBoundWorkerSeries returns a shallow copy of mp omitting from
+// Worker any entry that declares dynamic sources (e.Sources — kind: clock or
+// kind: minted rules evaluated only under KEPLOY_PROVEN=1) together with any
+// sibling worker: entries sharing its declared Series (such as a once: chain
+// whose write carries live clock fields). In KEPLOY_PROVEN unset mode,
+// SetScopeSources is not active, so serving earlier steps of a source-bound
+// chain exact-only would force the app into a later step that fails closed on
+// live timestamps.
+func withoutSourceBoundWorkerSeries(mp *models.Mapping) *models.Mapping {
+	if mp == nil || len(mp.Worker) == 0 {
+		return mp
+	}
+	dropSeries := make(map[string]bool)
+	hasDrop := false
+	for _, e := range mp.Worker {
+		if len(e.Sources) > 0 {
+			hasDrop = true
+			if e.Series != "" {
+				dropSeries[e.Series] = true
+			}
+		}
+	}
+	if !hasDrop {
+		return mp
+	}
+	cp := *mp
+	kept := make([]models.MockEntry, 0, len(mp.Worker))
+	for _, e := range mp.Worker {
+		if len(e.Sources) > 0 || (e.Series != "" && dropSeries[e.Series]) {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	cp.Worker = kept
+	return &cp
 }
 
 // skippedReads is mp and table with each read (readOnly) that a test the
@@ -2083,11 +2366,20 @@ func testBegins(mapping *models.Mapping) map[string]time.Time {
 	return begins
 }
 
-// replayWindows are the per-test windows of this replay, read from the agent
-// with no deadline (readWindows). A failed read is an error: they carry the
-// begins keploy refused, which fail the run, so a read that failed is never
-// "no tests".
+// replayWindows are the per-test windows of this replay. Under docker compose
+// the agent was stopped with the runner, so they come from the account it left
+// as it stopped (see reportOutcome); otherwise from the agent itself, with
+// no deadline (readWindows). A failed read is an error whatever the proven
+// switch: they carry the begins keploy refused, which fail the run, so a
+// read that failed is never "no tests".
 func (m *mockService) replayWindows(ctx context.Context) ([]models.ScopeWindow, error) {
+	if r, ok := m.instrumentation.(ComposeOutcomeReader); ok && m.isDockerCompose() {
+		outcome, err := r.ComposeAgentOutcome()
+		if err != nil {
+			return nil, err
+		}
+		return m.takeRunWindows(outcome.Windows), nil
+	}
 	return m.readWindows(ctx)
 }
 
@@ -2101,6 +2393,20 @@ type ScopeGateRequest struct {
 	MocksDigest string
 	// Path is the keploy folder the set lives in.
 	Path string
+}
+
+// ScopeGateSource names the tests a replay should run, and why the rest
+// should not; run == nil runs every test. A wrapping build (enterprise)
+// installs one from init(), for instance to run only the tests an earlier
+// replay of the same recording proved pass with every dependency mocked. OSS
+// installs none, so every test runs.
+type ScopeGateSource func(ctx context.Context, req ScopeGateRequest) (run []string, reason string)
+
+var scopeGateSource ScopeGateSource
+
+// RegisterScopeGateSource installs the gate source. A nil fn removes it.
+func RegisterScopeGateSource(fn ScopeGateSource) {
+	scopeGateSource = fn
 }
 
 // ScopeSkipSource is the proven model's gate (design v14 §6.1): the tests a
@@ -2166,9 +2472,9 @@ type ScopeSkipPusher interface {
 	PushScopeSkips(ctx context.Context, skip map[string]string, needs map[string][]models.ScopeNeed, setFlags []string, cloudSet bool) error
 }
 
-// ScopeSkips is the proven gate a replay read from its skip source
-// (ScopeSkipSource): read is false when is off or no source is installed, and
-// err is the source's. leftOut is what the left-out source
+// scopeSkips is the proven gate a replay read from its skip source
+// (ScopeSkipSource): read is false when the switch is off or no source is
+// installed, and err is the source's. leftOut is what the left-out source
 // (ScopeLeftOutSource) named.
 type scopeSkips struct {
 	read     bool
@@ -2198,8 +2504,8 @@ func (g scopeSkips) moving() map[string]string {
 // readScopeSkips reads the proven gate of the replay of set name, once per
 // replay: the agent's gate (pushSkips) is handed the list, and the table
 // (skippedReads) the part of it whose reads move (scopeSkips.moving).
-func readScopeSkips(ctx context.Context, name, digest, path string) scopeSkips {
-	if scopeSkipSource == nil {
+func (m *mockService) readScopeSkips(ctx context.Context, name, digest, path string) scopeSkips {
+	if !m.perTestReplay() || scopeSkipSource == nil {
 		return scopeSkips{}
 	}
 	req := ScopeGateRequest{Set: name, MocksDigest: digest, Path: path}
@@ -2217,10 +2523,10 @@ func readScopeSkips(ctx context.Context, name, digest, path string) scopeSkips {
 	return g
 }
 
-// pushScopeSkips hands the agent the proven gate, and
+// pushScopeSkips hands the agent the proven gate, under the proven switch and
 // when a skip source is installed. Its failure refuses the replay.
 func (m *mockService) pushScopeSkips(ctx context.Context, name, digest string) error {
-	return m.pushSkips(ctx, name, readScopeSkips(ctx, name, digest, m.config.Path))
+	return m.pushSkips(ctx, name, m.readScopeSkips(ctx, name, digest, m.config.Path))
 }
 
 // pushSkips is pushScopeSkips for a gate already read.
@@ -2261,6 +2567,77 @@ type requestedGate struct {
 	reason string
 }
 
+// pushScopeGate tells the agent which tests should run this replay, and
+// returns what it asked for. It pushes even when nothing is gated — run == nil
+// clears the gate — so a long-lived agent never carries a gate into this
+// replay.
+func (m *mockService) pushScopeGate(ctx context.Context, name, digest string) requestedGate {
+	pusher, ok := m.instrumentation.(ScopeGatePusher)
+	if !ok {
+		return requestedGate{}
+	}
+	var g requestedGate
+	switch {
+	case len(m.config.Mock.RunOnly) > 0:
+		// The user's own choice wins over any policy a wrapping build installs.
+		g = requestedGate{run: m.config.Mock.RunOnly, reason: "not in --run-only"}
+		m.warnUnknownRunOnly(ctx, name)
+	case scopeGateSource != nil:
+		g.run, g.reason = scopeGateSource(ctx, ScopeGateRequest{Set: name, MocksDigest: digest})
+	}
+	err := pusher.PushScopeGate(ctx, g.run, g.reason)
+	switch {
+	case err == nil:
+		if g.run != nil {
+			// A request: only a harness that can skip a test honours it, and
+			// gateReport says afterwards whether it did.
+			m.logger.Info("asking the test runner's harness to run only some tests", zap.Int("tests", len(g.run)), zap.String("mock-set", name), zap.String("reason", g.reason))
+		}
+		return g
+	case g.run == nil && errors.Is(err, models.ErrScopeGateUnsupported):
+		// Nothing to gate, and nothing a gate-less agent could carry over.
+	default:
+		m.logger.Warn("could not tell the agent which tests to run; every test runs this replay",
+			zap.String("mock-set", name), zap.Error(err),
+			zap.String("next_step", "run the keploy-agent of this keploy version"))
+	}
+	return requestedGate{}
+}
+
+// warnUnknownRunOnly warns about a --run-only name that no recorded test of
+// the set has: a typo there gates out every test it meant to keep.
+func (m *mockService) warnUnknownRunOnly(ctx context.Context, name string) {
+	if m.mappingDB == nil {
+		return
+	}
+	mappings, meaningful, err := m.mappingDB.Get(ctx, name)
+	if err != nil || !meaningful || len(mappings) == 0 {
+		return
+	}
+	var unknown []string
+	for _, want := range m.config.Mock.RunOnly {
+		if !gateNamesAny(want, mappings) {
+			unknown = append(unknown, want)
+		}
+	}
+	if len(unknown) > 0 {
+		m.logger.Warn("--run-only names tests this mock set's mappings do not have: a typo? (a test that recorded no dependency call, or was added since the recording, is not in them, and still runs)",
+			zap.Strings("tests", unknown), zap.String("mock-set", name),
+			zap.String("next_step", "compare with the names the test runner's harness reports, as in keploy/"+name+"/mappings.yaml"))
+	}
+}
+
+// gateNamesAny reports whether name, as a gate entry, lets any recorded test
+// run: the test itself or one of its subtests.
+func gateNamesAny(name string, recorded map[string][]models.MockEntry) bool {
+	for test := range recorded {
+		if test == name || strings.HasPrefix(test, name+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // gateAllows reports whether a gate's run list lets the named test run: it, or
 // a test it is a subtest of, is listed.
 func gateAllows(run []string, name string) bool {
@@ -2297,6 +2674,71 @@ func gateReport(g requestedGate, windows []models.ScopeWindow) (note string, ung
 		return fmt.Sprintf("%d test(s) outside the run list ran: the test runner's harness cannot skip a test", len(outside)), len(outside)
 	}
 	return "", 0
+}
+
+func (m *mockService) pushSetTable(ctx context.Context, name string) bool {
+	reader, ok := m.mappingDB.(MappingReader)
+	if !ok {
+		return false
+	}
+	pusher, ok := m.instrumentation.(SetPusher)
+	if !ok {
+		return false
+	}
+	mapping, err := mockSetMapping(ctx, reader, name)
+	if err != nil || mapping == nil || (len(mapping.Boots) == 0 && len(mapping.Suites) == 0) {
+		return false
+	}
+	root := gitTop()
+	sets := setTable(mapping, root)
+	if err := pusher.PushSetTable(ctx, root, sets); err != nil {
+		m.logger.Warn("could not send the agent each set's mocks and recorded start; using the per-test mocks instead", zap.Error(err))
+		return false
+	}
+	m.logger.Info("sent the agent each set's mocks and recorded start", zap.Int("sets", len(sets)), zap.String("mock-set", name))
+	return true
+}
+
+func setTable(mapping *models.Mapping, root string) map[string]models.SetTable {
+	sets := map[string]models.SetTable{}
+	get := func(dir string) models.SetTable {
+		set := setName(dir, root)
+		st, ok := sets[set]
+		if !ok {
+			st = models.SetTable{Boots: map[string][]string{}, Tests: map[string][]models.Owned{}}
+		}
+		return st
+	}
+	for _, b := range mapping.Boots {
+		st := get(b.Dir)
+		names := make([]string, 0, len(b.Mocks))
+		for _, e := range b.Mocks {
+			names = append(names, e.Name)
+		}
+		if b.Key == "" {
+			st.Runner = append(st.Runner, names...)
+		} else {
+			st.Boots[b.Key] = names
+		}
+		sets[setName(b.Dir, root)] = st
+	}
+	for _, tc := range mapping.TestCases {
+		st := get(tc.Dir)
+		owned := make([]models.Owned, 0, len(tc.Mocks))
+		for _, e := range tc.Mocks {
+			owned = append(owned, models.Owned{Name: e.Name, Start: e.Start})
+		}
+		st.Tests[tc.ID] = owned
+		sets[setName(tc.Dir, root)] = st
+	}
+	for _, su := range mapping.Suites {
+		k := setName(su.Dir, root)
+		if st, ok := sets[k]; ok && !su.Start.IsZero() && (st.Start.IsZero() || su.Start.Before(st.Start)) {
+			st.Start = su.Start
+			sets[k] = st
+		}
+	}
+	return sets
 }
 
 func ranSets(windows []models.ScopeWindow) []string {
@@ -2397,14 +2839,18 @@ type replayCounts struct {
 	consumed   int
 	missed     int
 	missedData int
-	// From a read that was incomplete (missesUnread), the calls it gave, each
-	// also said in its WARN.
+	// asAnother are the calls the agent answered with the recording of
+	// another call (models.AnsweredAsAnother), with the proven switch off:
+	// served, so missed does not count them, but nothing shows the call's
+	// own answer was served, so the run is not counted as proven
+	// (isolation) and --strict fails it. From a read that was incomplete
+	// (missesUnread), the calls it gave, each also said in its WARN.
 	asAnother []models.UnmatchedCall
 	// missesUnread is why the read of the calls no mock answered was
 	// incomplete (models.UnreadCause), when missed is -1.
 	missesUnread string
 	tests        []TestReceipt
-	// windows are, the run's test windows
+	// windows are, under the proven switch, the run's test windows
 	// (TestsReceipt.Windows).
 	windows []TestWindow
 	// answered is every recording served, with where and when it answered
@@ -2418,11 +2864,11 @@ type replayCounts struct {
 	// learnErr is why what the learn step learned could not be written: the
 	// round did not complete.
 	learnErr error
-	// uncharged are, the misses missedData counts
+	// uncharged are, under the proven switch, the misses missedData counts
 	// that no test was charged with (Receipt.UnchargedMisses); nil when the
 	// misses were not read.
 	uncharged []UnchargedMiss
-	// background are, the background misses no
+	// background are, under the proven switch, the background misses no
 	// test's evidence lists (Receipt.BackgroundMisses); nil when the misses
 	// were not read.
 	background []UnchargedMiss
@@ -2433,17 +2879,17 @@ type replayCounts struct {
 	// what the run consumed could not be read: whether each was made is not
 	// known, and each is left unread. nil for none.
 	trailsUnread map[string]bool
-	// requiredNotMade are, the series declared
+	// requiredNotMade are, under the proven switch, the series declared
 	// rules placed in the worker scope that were due in the run and that it
 	// never answered (requiredNotMade): a trailing one failed its test, and
 	// each fails the run. nil for none.
 	requiredNotMade []RequiredNotMade
-	// requiredNotDue are, the series of once rules
+	// requiredNotDue are, under the proven switch, the series of once rules
 	// with a timer bound that the run reached and never answered, and did
 	// not require: the application exited before the bound (notYetDue).
 	// nil for none.
 	requiredNotDue []RequiredNotMade
-	// life is, the application's life in the run
+	// life is, under the proven switch, the application's life in the run
 	// that requiredNotDue was read against (lifeOf); its RULE NOT DUE lines
 	// say it.
 	life appLife
@@ -2451,22 +2897,24 @@ type replayCounts struct {
 	// run consumed could not be read: whether the run made it is not known,
 	// and the run fails. nil for none.
 	seriesUnread []string
-	// ruleUses is, what each rule's series did in
+	// ruleUses is, under the proven switch, what each rule's series did in
 	// the run (ruleUses): its RULE USED line and the RULES line. nil when no
 	// rule placed a series.
 	ruleUses []ruleUse
 }
 
-// SettleRun, calls the agent's AfterTestRun (RunSettler), the hook keploy
-// test's replay calls once its last test set ends, once the test command has
-// exited and before the run's outcome is read: the agent then finishes what it
-// still does for the run's tests, as an enterprise agent writes the row of
-// each process of the run it saw off the run's clock, the last test's among
-// them, which its verdict reads next. Its error leaves the outcome unread: a
-// verdict on it would rest on rows the agent had not finished.
+// settleRun, under the proven switch, calls the agent's AfterTestRun
+// (RunSettler), the hook keploy test's replay calls once its last test set
+// ends, once the test command has exited and before the run's outcome is
+// read: the agent then finishes what it still does for the run's tests, as
+// an enterprise agent writes the row of each process of the run it saw off
+// the run's clock, the last test's among them, which its verdict reads next.
+// Its error leaves the outcome unread: a verdict on it would rest on rows the
+// agent had not finished. Without the switch, or an agent client without the
+// hook, it does nothing, as before.
 func (m *mockService) settleRun(ctx context.Context) error {
 	s, ok := m.instrumentation.(RunSettler)
-	if !ok {
+	if !ok || !m.perTestReplay() {
 		return nil
 	}
 	if err := s.AfterTestRun(ctx, "", []string{m.setName()}, models.TestCoverage{}); err != nil {
@@ -2475,6 +2923,18 @@ func (m *mockService) settleRun(ctx context.Context) error {
 		return models.AgentRunUnfinished(ctx, err)
 	}
 	return nil
+}
+
+// composeUnsettled is why a proven replay under docker compose is not judged
+// when the agent's account (models.MockOutcome) does not say it finished its
+// end of the run as it stopped: why, its own word for its failure, or "" for
+// an account that says nothing of it (an agent older than this keploy: one
+// whose switch differs is refused before the replay starts).
+func composeUnsettled(why string) error {
+	if why == "" {
+		why = "its account of the replay does not say it did (an agent older than this keploy)"
+	}
+	return fmt.Errorf("keploy's agent did not finish checking the run's tests as it stopped: %s", why)
 }
 
 // reportOutcome logs which mocks were consumed and which outgoing calls matched
@@ -2491,42 +2951,77 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 	var elsewhere []models.MockState
 	var misses []models.UnmatchedCall
 	var consumedErr, missesErr, settleErr error
-	// Epilogue reads: no deadline, since they are what keploy's verdict rests
-	// on (epilogueRead). Each read's error is its own; the user's interrupt
-	// that gives them up is the run's (stopped).
-	_ = epilogueRead(ctx, m.logger,
-		"waiting for keploy's agent to report what it served and missed",
-		replayDrainWords.stopNow,
-		func(outcomeCtx context.Context) error {
-			// The agent first finishes what it still does for the run's
-			// tests (settleRun); unfinished, what it served is not read,
-			// so no test is judged on it.
-			settleErr = m.settleRun(outcomeCtx)
-			if consumedErr = settleErr; consumedErr == nil {
-				var read []models.MockState
-				read, consumedErr = m.instrumentation.GetConsumedMocks(outcomeCtx)
-				m.consumed.add(read)
-			}
-			if len(m.placed) > 0 {
-				m.repeats = readSeriesRepeats(outcomeCtx, m.instrumentation)
-			}
-			if consumedErr == nil && m.learning() {
-				elsewhere = learn.ReadLearnedElsewhere(outcomeCtx, m.instrumentation, m.logger)
-			}
-			missCtx := models.WithSetEndRead(outcomeCtx)
-
-			misses, missesErr = m.instrumentation.GetMockErrors(missCtx)
-			if reader, ok := m.instrumentation.(idPairReader); ok {
-				if pairs, err := reader.GetIDPairs(outcomeCtx); err == nil {
-					// How many, never the ids: they are the app's values.
-					m.logger.Debug("ids this run made in place of recorded ones", zap.Int("pairs", len(pairs)))
-					m.ids = ids.New(pairs)
-				} else {
-					m.logger.Debug("failed to read the ids this run made", zap.Error(err))
+	// Under docker compose the runner exiting is what stops the whole project,
+	// the agent service included, so by now there is no agent left to ask. It
+	// says what it served and missed as it is stopped, and that account is
+	// read here instead.
+	composeOutcome, fromCompose := m.instrumentation.(ComposeOutcomeReader)
+	fromCompose = fromCompose && m.isDockerCompose()
+	if fromCompose {
+		outcome, err := composeOutcome.ComposeAgentOutcome()
+		// The account is the run's end's read, added to what the run read
+		// before it as that read is.
+		m.consumed.add(outcome.Consumed)
+		misses, consumedErr, missesErr = outcome.Missed, err, err
+		elsewhere = outcome.LearnedElsewhere
+		// The agent stopped with the project: its account carries no count
+		// of the series' repeats, and the RULE USED lines say so.
+		m.repeats = seriesRepeats{unread: "under docker compose the agent stops with the run, and its account of the run does not carry them"}
+		if err == nil && outcome.MissedUnread != "" {
+			// As the agent's own read would have said it: incomplete, with
+			// what was read.
+			missesErr = fmt.Errorf("%w: %s", models.ErrUnmatchedCallsUnread, outcome.MissedUnread)
+		}
+		// Under the proven switch the agent finishes its end of the run as
+		// it is stopped (settleRun's, in its own account): an account
+		// without that word is a run it did not finish, read as settleRun's
+		// failure is. One it never left (killed, or crashed) is unread
+		// above, and judged on nothing either.
+		if err == nil && m.perTestReplay() && !outcome.Settled {
+			settleErr = composeUnsettled(outcome.SettleError)
+			consumedErr = settleErr
+		}
+	} else {
+		// Epilogue reads: no deadline under the proven switch, where they are
+		// what keploy's verdict rests on (epilogueRead). Each read's error is
+		// its own; the user's interrupt that gives them up is the run's
+		// (stopped).
+		_ = m.epilogueRead(ctx,
+			"waiting for keploy's agent to report what it served and missed",
+			replayDrainWords.stopNow,
+			func(outcomeCtx context.Context) error {
+				// The agent first finishes what it still does for the run's
+				// tests (settleRun); unfinished, what it served is not read,
+				// so no test is judged on it.
+				settleErr = m.settleRun(outcomeCtx)
+				if consumedErr = settleErr; consumedErr == nil {
+					var read []models.MockState
+					read, consumedErr = m.instrumentation.GetConsumedMocks(outcomeCtx)
+					m.consumed.add(read)
 				}
-			}
-			return nil
-		})
+				if len(m.placed) > 0 {
+					m.repeats = readSeriesRepeats(outcomeCtx, m.instrumentation)
+				}
+				if consumedErr == nil && m.learning() {
+					elsewhere = learn.ReadLearnedElsewhere(outcomeCtx, m.instrumentation, m.logger)
+				}
+				missCtx := outcomeCtx
+				if m.perTestReplay() {
+					missCtx = models.WithSetEndRead(outcomeCtx)
+				}
+				misses, missesErr = m.instrumentation.GetMockErrors(missCtx)
+				if reader, ok := m.instrumentation.(idPairReader); ok {
+					if pairs, err := reader.GetIDPairs(outcomeCtx); err == nil {
+						// How many, never the ids: they are the app's values.
+						m.logger.Debug("ids this run made in place of recorded ones", zap.Int("pairs", len(pairs)))
+						m.ids = ids.New(pairs)
+					} else {
+						m.logger.Debug("failed to read the ids this run made", zap.Error(err))
+					}
+				}
+				return nil
+			})
+	}
 	// What the run consumed is every read's, each recording once
 	// (consumedReads): what the wait for the owed series read was served,
 	// whatever the end's read gives. A read cut short still names each fault
@@ -2584,6 +3079,18 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 		m.logger.Debug("mock replay summary (incomplete: the user stopped the replay while keploy read it)", summary...)
 	} else {
 		next := "check the agent logs for why it stopped before the run ended"
+		if fromCompose && consumedErr == nil {
+			// The agent left its account, but its read of the calls no mock
+			// answered was incomplete: that is what to look into.
+			summary = append(summary, zap.NamedError("reason", missesErr))
+			next = "the keploy-agent container could not read every call no mock answered as compose stopped it; check its logs above for why"
+		} else if fromCompose {
+			// Compose stopping the agent is the normal end of the run, not
+			// the thing to look into: the agent writes its account as it
+			// stops, and what needs explaining is why this one did not.
+			summary = append(summary, zap.NamedError("reason", consumedErr))
+			next = "the keploy-agent container writes what it served and missed as compose stops it; check its logs above for why this one did not, and that its image is the one this keploy version runs"
+		}
 		m.logger.Warn("mock replay summary (incomplete: the agent did not report the whole outcome)",
 			append(summary, zap.String("next_step", next))...)
 	}
@@ -2649,7 +3156,7 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 	if missesErr != nil {
 		counts.missed, counts.missedData = -1, -1
 		counts.missesUnread = models.UnreadCause(missesErr)
-	} else {
+	} else if m.perTestReplay() {
 		counts.uncharged = unchargedMisses(misses)
 	}
 	// A test's count of answers and the recordings that gave them are known
@@ -2658,7 +3165,7 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 	// carries (withWorkerAnswersUnread).
 	placed := consumedErr == nil && answersPlaced(consumed)
 	counts.tests = withEnded(withRealListed(withReal(withEvidence(withWorkerAnswersUnread(testReceipts(flows, placed, missesErr == nil), detail.windows), detail.windows), detail.windows), m.realListed), detail.windows)
-	if missesErr == nil {
+	if missesErr == nil && m.perTestReplay() {
 		counts.background = backgroundMisses(misses, counts.tests)
 	}
 	// Every answer, where and when, whatever test it fell in or none: one a
@@ -2667,7 +3174,7 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 	if placed {
 		counts.answered = answeredWhere(consumed, detail.windows)
 	}
-	// a miss whose closest recording another test
+	// Under the proven switch a miss whose closest recording another test
 	// owns names that test, as keploy test's replay does (markRecordedIn):
 	// judging lists it as the root of the test's entry.
 	named, orderDependent := withRecordedIn(counts.tests, m.mockOwners, detail.windows, missTagOf(misses))
@@ -2689,7 +3196,10 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 			zap.Strings("calls", orderDependent[:min(len(orderDependent), 20)]),
 			zap.String("next_step", "make the call once in each worker before its tests (a worker-scoped fixture, or beforeAll) and record the set again, or record and replay with one worker"))
 	}
-	{
+	if m.perTestReplay() {
+		// When each test began serves the proven flow's reading of a cut
+		// round (the last test begun): without the switch the receipt stays
+		// as it was.
 		counts.tests = withBegan(counts.tests, detail.windows)
 		// A once series with a timer bound is due only when the
 		// application's life, from its first call keploy saw, reached the
@@ -2701,7 +3211,6 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 		counts.tests = failUnmadeTrails(counts.tests, notMadeByName(counts.requiredNotMade), counts.trailsUnread)
 		counts.ruleUses = ruleUses(placed, counts.tests, consumed, consumedErr == nil, m.repeats, misses, missesErr == nil)
 		counts.windows = testWindowsOf(detail.windows)
-
 	}
 	withLearned(counts.tests, learned)
 	counts.learnedPool = learned.pool
@@ -2794,7 +3303,12 @@ func sayMisses(w io.Writer, misses []models.UnmatchedCall, file string) {
 	}
 }
 
-func provenCount(n int) *int {
+// provenCount is n under the proven switch, and nothing with it off, so a
+// receipt written with the switch off is exactly what it was before it.
+func (m *mockService) provenCount(n int) *int {
+	if !m.perTestReplay() {
+		return nil
+	}
 	return &n
 }
 
@@ -2889,18 +3403,19 @@ func withEvidence(tests []TestReceipt, windows []models.ScopeWindow) []TestRecei
 	return tests
 }
 
-// WithRecordedIn names, on each miss of tests' evidence that is a recording
+// withRecordedIn names, on each miss of tests' evidence that is a recording
 // its test does not own (NotOwned, ClosestMock), the other test that owns it
-// (owners: models.MockOwners of the table the replay pushed), as keploy test's
-// replay does (models.UnmatchedCall.NameRecordedIn), and on each that names an
-// earlier recording of its method and path (Earlier), that recording's owner
-// (models.UnmatchedCall.NameEarlierIn). A test a parallel test worker ran (its
-// window's Instance, in windows) made a NotOwned call out of the order its
-// worker recorded in: the miss is order-dependent
-// (models.UnmatchedCall.OrderDependent). The evidence is withEvidence's own
-// copy, never the windows'. It returns "test: call (closest mock, recorded in
-// test)" for each NotOwned call it named, a worker's test's in orderDependent
-// and any other's in named.
+// (owners: models.MockOwners of the table the replay pushed), as keploy
+// test's replay does (models.UnmatchedCall.NameRecordedIn), and on each that
+// names an earlier recording of its method and path (Earlier), that
+// recording's owner (models.UnmatchedCall.NameEarlierIn). A test a
+// parallel test worker ran (its window's Instance, in windows) made a
+// NotOwned call out of the order its worker recorded in: the miss is
+// order-dependent (models.UnmatchedCall.OrderDependent). The evidence is
+// withEvidence's own copy, never the windows'. It returns "test: call
+// (closest mock, recorded in test)" for each NotOwned call it named, a
+// worker's test's in orderDependent and any other's in named. With the
+// switch off owners is nil and no miss is NotOwned: nothing changes.
 //
 // Each line names the call by its shape and the path tag tagOf finds for it:
 // evidence keeps no tag, and the console and MissesFile print the call whole

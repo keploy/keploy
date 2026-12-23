@@ -379,6 +379,11 @@ type OutgoingOptions struct {
 	// at the read (agent.SetEndFilingProxy), and false to any other. Replay path
 	// only.
 	ReadsSetEnds bool
+	// WholeRunChangingValues enables the closed-allowlist inline per-run dynamic
+	// value matcher on strict misses during whole-run (non-per-test) mock replay.
+	// Never enabled in per-test judged mode or `keploy test`; strict matching
+	// always runs first with zero overhead on exact hits. Replay path only.
+	WholeRunChangingValues bool
 	// UpstreamTLSVerify mirrors config.Record.UpstreamTLS.Verify: when true,
 	// keploy's own dial to the REAL destination validates the server's
 	// certificate chain and hostname instead of skipping verification.

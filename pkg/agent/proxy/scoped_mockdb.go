@@ -548,14 +548,15 @@ var _ integrations.StartupOwner = (*scopedMockDb)(nil)
 func (s *scopedMockDb) Unheld() string { return integrations.UnheldWhy(s.MockMemDb) }
 
 var (
-	_ integrations.RoundHolder             = (*scopedMockDb)(nil)
-	_ integrations.UnheldTeller            = (*scopedMockDb)(nil)
-	_ integrations.TestOwner               = (*scopedMockDb)(nil)
-	_ integrations.AbsentPropagatedMatcher = (*scopedMockDb)(nil)
-	_ integrations.AbsentVerdictMatcher    = (*scopedMockDb)(nil)
-	_ integrations.AbsentNamesMatcher      = (*scopedMockDb)(nil)
-	_ integrations.Pass1AbsentTolerator    = (*scopedMockDb)(nil)
-	_ integrations.OwnRepeatAnswerer       = (*scopedMockDb)(nil)
+	_ integrations.RoundHolder                  = (*scopedMockDb)(nil)
+	_ integrations.UnheldTeller                 = (*scopedMockDb)(nil)
+	_ integrations.TestOwner                    = (*scopedMockDb)(nil)
+	_ integrations.AbsentPropagatedMatcher      = (*scopedMockDb)(nil)
+	_ integrations.AbsentVerdictMatcher         = (*scopedMockDb)(nil)
+	_ integrations.AbsentNamesMatcher           = (*scopedMockDb)(nil)
+	_ integrations.Pass1AbsentTolerator         = (*scopedMockDb)(nil)
+	_ integrations.OwnRepeatAnswerer            = (*scopedMockDb)(nil)
+	_ integrations.WholeRunChangingValuesReader = (*scopedMockDb)(nil)
 )
 
 // AbsentOK forwards integrations.AbsentPropagatedMatcher through scopedMockDb.
@@ -585,6 +586,44 @@ func (s *scopedMockDb) HasAbsentNames() bool {
 		return am.HasAbsentNames()
 	}
 	return false
+}
+
+// WholeRunChangingValues forwards integrations.WholeRunChangingValuesReader through scopedMockDb.
+func (s *scopedMockDb) WholeRunChangingValues() bool {
+	if r := integrations.WholeRunChangingValuesFor(s.MockMemDb); r != nil {
+		return r.WholeRunChangingValues()
+	}
+	return false
+}
+
+// RecordWholeRunClearValues forwards integrations.WholeRunChangingValuesReader through scopedMockDb.
+func (s *scopedMockDb) RecordWholeRunClearValues(values []string) {
+	if r := integrations.WholeRunChangingValuesFor(s.MockMemDb); r != nil {
+		r.RecordWholeRunClearValues(values)
+	}
+}
+
+// MarkWholeRunClearOverflow forwards integrations.WholeRunChangingValuesReader through scopedMockDb.
+func (s *scopedMockDb) MarkWholeRunClearOverflow() {
+	if r := integrations.WholeRunChangingValuesFor(s.inner); r != nil {
+		r.MarkWholeRunClearOverflow()
+	}
+}
+
+// SeenWholeRunClearValue forwards integrations.WholeRunChangingValuesReader through scopedMockDb.
+func (s *scopedMockDb) SeenWholeRunClearValue(value string) bool {
+	if r := integrations.WholeRunChangingValuesFor(s.MockMemDb); r != nil {
+		return r.SeenWholeRunClearValue(value)
+	}
+	return false
+}
+
+// RecordWholeRunMatchedFields forwards integrations.WholeRunChangingValuesReader through scopedMockDb.
+func (s *scopedMockDb) RecordWholeRunMatchedFields(fields []string) []string {
+	if r := integrations.WholeRunChangingValuesFor(s.MockMemDb); r != nil {
+		return r.RecordWholeRunMatchedFields(fields)
+	}
+	return nil
 }
 
 // AbsentNameOK forwards integrations.AbsentNamesMatcher through scopedMockDb.

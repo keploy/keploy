@@ -14,7 +14,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -191,7 +190,7 @@ func TestReplayDuringWhichAProcessWasNotTrackedFails(t *testing.T) {
 			utils.ErrCode = 0
 			t.Cleanup(func() { utils.ErrCode = 0 })
 
-			err := New(zap.New(core), pidMapReplayInstr{instr, tc.counter}, loadedMockDB{n: 1}, mapdb.New(zap.NewNop(), cfg.Path, ""), nil, nil, cfg).Replay(context.Background())
+			err := New(zap.New(core), pidMapReplayInstr{instr, tc.counter}, loadedMockDB{n: 1}, nil, nil, nil, cfg).Replay(context.Background())
 			if failed := tc.wantFailedBy != ""; (err != nil) != failed {
 				t.Fatalf("Replay returned %v; want an error: %v", err, failed)
 			}
@@ -250,10 +249,13 @@ func TestReplayWhoseUntrackedCountIsLostIsUnverified(t *testing.T) {
 		wantIsolated bool
 		wantLog      string
 	}{
+		{name: "lost after the run, --strict: failed", counter: &pidMapCounter{afterErr: lost}, strict: true, wantExit: 1, wantFailedBy: FailedByStrict, wantLog: "replay failed under --strict: keploy could not read whether the agent tracked every process"},
+		{name: "lost before the run, --strict: failed", counter: &pidMapCounter{err: lost}, strict: true, wantExit: 1, wantFailedBy: FailedByStrict, wantLog: "replay failed under --strict: keploy could not read whether the agent tracked every process"},
 		{name: "lost after the run: passes, said, not isolated", counter: &pidMapCounter{afterErr: lost}, wantLog: "this replay is not verified"},
 		{name: "lost before the run: passes, said, not isolated", counter: &pidMapCounter{err: lost}, wantLog: "this replay is not verified"},
-		{name: "an agent that cannot count: passes", counter: &pidMapCounter{err: unsupported}, wantIsolated: true},
-		{name: "counted, nothing refused: passes", counter: &pidMapCounter{}, wantIsolated: true},
+		// Controls: nothing was lost.
+		{name: "an agent that cannot count, --strict: passes", counter: &pidMapCounter{err: unsupported}, strict: true, wantIsolated: true},
+		{name: "counted, nothing refused, --strict: passes", counter: &pidMapCounter{}, strict: true, wantIsolated: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			core, logs := observer.New(zapcore.DebugLevel)
@@ -269,7 +271,7 @@ func TestReplayWhoseUntrackedCountIsLostIsUnverified(t *testing.T) {
 			utils.ErrCode = 0
 			t.Cleanup(func() { utils.ErrCode = 0 })
 
-			err := New(zap.New(core), pidMapReplayInstr{instr, tc.counter}, loadedMockDB{n: 1}, mapdb.New(zap.NewNop(), cfg.Path, ""), nil, nil, cfg).Replay(context.Background())
+			err := New(zap.New(core), pidMapReplayInstr{instr, tc.counter}, loadedMockDB{n: 1}, nil, nil, nil, cfg).Replay(context.Background())
 			if failed := tc.wantFailedBy != ""; (err != nil) != failed {
 				t.Fatalf("Replay returned %v; want an error: %v", err, failed)
 			}
@@ -307,6 +309,151 @@ func TestReplayWhoseUntrackedCountIsLostIsUnverified(t *testing.T) {
 			}
 			if r.CallCaptureUnread != "" {
 				t.Errorf("receipt callCaptureUnread %q, with the switch off, where nothing reads that count", r.CallCaptureUnread)
+			}
+		})
+	}
+}
+
+// A failing runner's own exit code and failedBy survive a lost count under
+// --strict: the lost count is the weakest evidence, so it must not relabel a
+// run the suite already failed (B1 reorder; mutant MK8). Here the test command
+// fails with exit 7 while the agent's count is lost; the receipt must still
+// say FailedByRunner and exit 7, and keploy must not return the run as its own
+// failure -- while still SAYING the capture was not verified.
+func TestReplayUnderStrictWithAFailingRunnerAndALostCountKeepsFailedByRunner(t *testing.T) {
+	lost := errors.New("agent returned 500: bad file descriptor")
+	core, logs := observer.New(zapcore.DebugLevel)
+	instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrUnExpected, ExitCode: 7})
+	instr.consumedMocks = []models.MockState{{Name: "mock-0"}}
+	cfg := instrConfig(instr, utils.Native, "pytest -q")
+	cfg.Mock.OnMiss = string(models.MissFail)
+	cfg.Mock.Strict = true
+	cfg.Path = t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cfg.Path, "set"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	utils.ErrCode = 0
+	t.Cleanup(func() { utils.ErrCode = 0 })
+
+	err := New(zap.New(core), pidMapReplayInstr{instr, &pidMapCounter{afterErr: lost}}, loadedMockDB{n: 1}, nil, nil, nil, cfg).Replay(context.Background())
+	if err != nil {
+		t.Fatalf("Replay returned %v; a failing runner is the suite's failure, not keploy's, so no error is returned", err)
+	}
+	if utils.ErrCode != 7 {
+		t.Errorf("exit code %d, want the runner's 7", utils.ErrCode)
+	}
+	r, rerr := ReadReceipt(cfg.Path, "set")
+	if rerr != nil || r == nil {
+		t.Fatalf("no receipt: %v", rerr)
+	}
+	if r.FailedBy != FailedByRunner || r.ExitCode != 7 || r.RunnerExitCode != 7 {
+		t.Errorf("receipt failedBy %q exit %d runner %d, want %q, 7, 7 (the lost count must not relabel the runner's failure)",
+			r.FailedBy, r.ExitCode, r.RunnerExitCode, FailedByRunner)
+	}
+	// The lost count is still said, even though it did not decide the verdict.
+	if !strings.Contains(logged(logs), "this replay is not verified") {
+		t.Errorf("the lost count was not reported; want a \"not verified\" line")
+	}
+}
+
+// Under --strict, a run whose agent REPORTED a missed call fails as the suite's
+// contract (exit 1, no returned error, the misses named). A lost PID-map count
+// -- no evidence of anything -- must not take that name away: it is the
+// weakest evidence and is decided last (the reviewer's B1 case).
+func TestStrictReportedMissKeepsItsNameOverALostCount(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		counter *pidMapCounter
+	}{
+		{"control: count read, nothing refused", &pidMapCounter{}},
+		{"count lost after the run", &pidMapCounter{afterErr: errors.New("agent returned 500: bad file descriptor")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core, logs := observer.New(zapcore.DebugLevel)
+			instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
+			instr.consumedMocks = []models.MockState{{Name: "mock-0"}}
+			instr.mockErrors = []models.UnmatchedCall{{Protocol: "http", Destination: "dep:80"}}
+			cfg := instrConfig(instr, utils.Native, "pytest -q")
+			cfg.Mock.OnMiss = string(models.MissFail)
+			cfg.Mock.Strict = true
+			cfg.Path = t.TempDir()
+			if err := os.MkdirAll(filepath.Join(cfg.Path, "set"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			utils.ErrCode = 0
+			t.Cleanup(func() { utils.ErrCode = 0 })
+			err := New(zap.New(core), pidMapReplayInstr{instr, tc.counter}, loadedMockDB{n: 1}, nil, nil, nil, cfg).Replay(context.Background())
+			if err != nil {
+				t.Errorf("a suite's reported miss was returned as keploy's own failure: %v", err)
+			}
+			if utils.ErrCode != 1 {
+				t.Errorf("exit code %d, want 1", utils.ErrCode)
+			}
+			if !strings.Contains(logged(logs), "recorded dependency calls were missed") {
+				t.Errorf("the reported miss was never named at ERROR")
+			}
+			if r, rerr := ReadReceipt(cfg.Path, "set"); rerr != nil || r == nil || r.FailedBy != FailedByStrict {
+				t.Errorf("receipt %+v (%v): want failedBy %q, the miss's", r, rerr, FailedByStrict)
+			}
+		})
+	}
+}
+
+// Under compose the agent has stopped with the project by the time the run
+// ends, so the run's refusals come from the account it left on stopping.
+func TestComposeReplayReadsRefusalsFromWhatTheStoppedAgentLeft(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		left     *models.PIDMapRefusals
+		lostErr  string
+		liveErr  error // the live (pre-run) read's error, for an agent that never counts
+		strict   bool
+		wantExit int
+	}{
+		{name: "it left refusals: capture incomplete", left: &models.PIDMapRefusals{Target: 2}, wantExit: 1},
+		{name: "it left none", left: &models.PIDMapRefusals{}, wantExit: 0},
+		// The live agent counted before the run, but its stop account says
+		// nothing: a count that was lost (the agent restarted, perhaps to an
+		// older image), not "never counts" -- unverified, which only --strict
+		// fails.
+		{name: "it counted live, but its stop account says nothing: unverified, passes", left: nil, wantExit: 0},
+		{name: "it counted live, but its stop account says nothing, --strict: failed", left: nil, strict: true, wantExit: 1},
+		// An agent too old to count at all answers the live read 404/501, so
+		// no base is ever known: unknown, never failed, --strict included.
+		{name: "an agent too old to count at all, --strict: unknown, not failed", left: nil, liveErr: fmt.Errorf("%w: agent returned 404", models.ErrPIDMapRefusalsUnsupported), strict: true, wantExit: 0},
+		// The stopping agent could not read its count: unverified, which only
+		// --strict fails.
+		{name: "it left why its count was lost, --strict: failed", lostErr: "bad file descriptor", strict: true, wantExit: 1},
+		{name: "it left why its count was lost: passes", lostErr: "bad file descriptor", wantExit: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core, logs := observer.New(zapcore.DebugLevel)
+			instr := newInstr(t, agentUpAfterRun, false, models.AppError{AppErrorType: models.ErrAppStopped})
+			instr.runUntilReady = true
+			instr.consumedErr = errors.New("connection refused")
+			instr.mockErrorsErr = errors.New("connection refused")
+			instr.leftOutcome = models.MockOutcome{Consumed: []models.MockState{{Name: "mock-0"}}, PIDMapRefusals: tc.left, PIDMapRefusalsError: tc.lostErr}
+			// Live, the agent answers only the read before the app runs.
+			counter := &pidMapCounter{err: tc.liveErr}
+			cfg := instrConfig(instr, utils.DockerCompose, "docker compose up")
+			cfg.Mock.OnMiss = string(models.MissFail)
+			cfg.Mock.Strict = tc.strict
+			cfg.Path = t.TempDir()
+			if err := os.MkdirAll(filepath.Join(cfg.Path, "set"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			utils.ErrCode = 0
+			t.Cleanup(func() { utils.ErrCode = 0 })
+
+			_ = New(zap.New(core), pidMapReplayInstr{instr, counter}, loadedMockDB{n: 1}, nil, nil, nil, cfg).Replay(context.Background())
+			if utils.ErrCode != tc.wantExit {
+				t.Errorf("exit code %d, want %d; logs:\n%s", utils.ErrCode, tc.wantExit, logged(logs))
+			}
+			if counter.reads != 1 {
+				t.Errorf("the live agent was asked %d times, want once, before the app ran: after, it has stopped", counter.reads)
+			}
+			if r, rerr := ReadReceipt(cfg.Path, "set"); tc.lostErr != "" && (rerr != nil || r == nil || r.Isolated || !strings.Contains(r.IsolationNote, "bad file descriptor")) {
+				t.Errorf("a lost count left receipt %+v (%v); want it not isolated, saying why", r, rerr)
 			}
 		})
 	}
@@ -433,6 +580,7 @@ func (h hangingPIDMapReader) GetPIDMapRefusals(ctx context.Context) (models.PIDM
 // the stop's signal that comes before that offer (sudo hands its own on) ends
 // nothing.
 func TestASwitchedCountReadEndsAtTheUsersNextInterrupt(t *testing.T) {
+	setPerTestModeForTest(t, true)
 	defer func(d time.Duration) { mockDrainNotice = d }(mockDrainNotice)
 	mockDrainNotice = 20 * time.Millisecond
 	utils.ResetInterruptedAgain()
@@ -475,5 +623,54 @@ func TestASwitchedCountReadEndsAtTheUsersNextInterrupt(t *testing.T) {
 	utils.MarkInterruptedAgain() // the user's answer
 	if err := <-done; err == nil || !strings.Contains(err.Error(), "given up at the user's interrupt") {
 		t.Fatalf("read error %v, want one naming the user's interrupt", err)
+	}
+}
+
+// composeInstrWithOutcome is a compose agent that counts, and leaves on
+// stopping the account a replay reads.
+type composeInstrWithOutcome struct {
+	*pidMapCounter
+	outcomeReads int
+}
+
+func (c *composeInstrWithOutcome) ComposeAgentOutcome() (models.MockOutcome, error) {
+	c.outcomeReads++
+	return models.MockOutcome{}, nil
+}
+
+// Under compose the agent stops with the project and leaves no account of a
+// recording: a recording is not checked, and says so only at Debug, while a
+// replay reads the account the agent left.
+func TestAComposeRecordingIsNotCheckedForUntrackedProcesses(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	reader := &composeInstrWithOutcome{pidMapCounter: &pidMapCounter{}}
+	m := &mockService{logger: zap.New(core), instrumentation: struct {
+		Instrumentation
+		*composeInstrWithOutcome
+	}{nil, reader}, config: &config.Config{CommandType: string(utils.DockerCompose)}}
+	// Not read before the run either: a read that failed would WARN about a
+	// count nothing checks.
+	reader.pidMapCounter.err = errors.New("agent returned 500")
+	if b := m.pidMapBaseline(context.Background(), "record"); b.known || b.unreadable != nil || reader.reads != 0 {
+		t.Fatalf("a compose recording's baseline is %+v after %d read(s), want none read", b, reader.reads)
+	}
+	reader.pidMapCounter.err = nil
+	base := pidMapBase{known: true}
+
+	if check := m.pidMapRefusedDuring(context.Background(), base, "record"); check.known || check.unreadable != nil {
+		t.Fatalf("a compose recording's check is %+v, want unchecked (neither known nor unreadable)", check)
+	}
+	if reader.outcomeReads != 0 {
+		t.Fatalf("a compose recording read the stopped agent's account %d time(s): the agent leaves none for a recording", reader.outcomeReads)
+	}
+	if n := logs.FilterLevelExact(zapcore.WarnLevel).Len(); n != 0 {
+		t.Fatalf("%d WARN line(s) for a compose recording, which cannot be checked: %v", n, logs.All())
+	}
+
+	// A replay reads it: this one left no count, from hooks that do not
+	// count, after a count was read at the start, so the count was lost.
+	check := m.pidMapRefusedDuring(context.Background(), base, "replay")
+	if reader.outcomeReads != 1 || check.unreadable == nil {
+		t.Fatalf("a compose replay read the account %d time(s), check %+v; want one read, and a lost count", reader.outcomeReads, check)
 	}
 }

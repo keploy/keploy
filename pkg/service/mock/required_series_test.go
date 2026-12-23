@@ -54,7 +54,7 @@ func seriesRunOf(t *testing.T, mappings string, windows []models.ScopeWindow, co
 // (its stats, its misses); a nil with changes nothing.
 func seriesRunWith(t *testing.T, mappings string, windows []models.ScopeWindow, consumed []models.MockState, consumedErr error, with func(*composeInstr)) (int, *Receipt, *TestsReceipt, *observer.ObservedLogs) {
 	t.Helper()
-	judgeReplaysForTest(t)
+	provenOn(t)
 	repo := t.TempDir()
 	t.Chdir(repo)
 	keployDir := filepath.Join(repo, "keploy")

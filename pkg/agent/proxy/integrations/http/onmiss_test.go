@@ -250,7 +250,9 @@ func TestServeOnMissReportsMismatchWhileServingLive(t *testing.T) {
 			if len(reported) != 1 {
 				t.Fatalf("reported %d misses, want 1", len(reported))
 			}
-			var reporter interface{ MismatchReport() *models.MockMismatchReport }
+			var reporter interface {
+				MismatchReport() *models.MockMismatchReport
+			}
 			if !errors.As(reported[0], &reporter) || reporter.MismatchReport() == nil {
 				t.Fatalf("reported error %T (%v) missing MismatchReport()", reported[0], reported[0])
 			}
