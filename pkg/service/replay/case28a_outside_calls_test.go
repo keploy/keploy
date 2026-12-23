@@ -199,6 +199,7 @@ func TestCase28a_NotOwnedOutsideCallStillReachesSetCallsHook(t *testing.T) {
 	// Verify a subsequent early-return set (NO_TESTS_TO_RUN) never inherits
 	// test-set-0's stale outside-of-test NotOwned calls.
 	h.cases = nil
+	h.replayer.testDB = &prTestDB{}
 	status2 := h.run(t)
 	if status2 != models.TestSetStatusNoTestsToRun {
 		t.Fatalf("second set status = %s, want NO_TESTS_TO_RUN", status2)
