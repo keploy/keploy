@@ -78,7 +78,7 @@ func (c *callWindows) started(b []byte, at time.Time, paused bool) {
 			}
 		}
 		c.mu.Unlock()
-		if c.synchronous && !paused {
+		if (c.synchronous || c.mgr.BufferOnFirstRequest()) && !paused {
 			c.mgr.SetFirstRequestSignaled()
 		}
 	}

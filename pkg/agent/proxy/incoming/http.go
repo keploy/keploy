@@ -633,8 +633,15 @@ func (pm *IngressProxyManager) handleHttp1WithConn(ctx context.Context, clientCo
 		// The exchange may be captured: open its window before the request
 		// reaches the app, so no egress call it makes is ever older than it.
 		// One that cannot be captured opens none: nothing would decide it.
+		// Signal first-request before forwarding so Test #1's egress mocks are
+		// buffered rather than bypassing straight to outChan whenever --sync
+		// or per-request buffering (e.g. static dedup) is active.
 		if captureEnabled {
-			win = syncMock.FromContextOrGlobal(ctx).OpenWindow(reqTimestamp, nil)
+			mgr := syncMock.FromContextOrGlobal(ctx)
+			win = mgr.OpenWindow(reqTimestamp, nil)
+			if (!pm.sampling || acquiredLock) && (pm.synchronous || mgr.BufferOnFirstRequest()) && !mgr.FirstReqSeenFast() && !hooksUtils.IsFiltered(logger, req, pm.loadIncomingOpts()) {
+				mgr.SetFirstRequestSignaled()
+			}
 		}
 		// A pause read as the request comes is counted at once, as the
 		// zero-copy loop counts it: the exchange opens no window, so a stop's
@@ -657,11 +664,6 @@ func (pm *IngressProxyManager) handleHttp1WithConn(ctx context.Context, clientCo
 				// genuinely oversized streams.
 				releaseLock()
 				streamingExchange = true
-			} else if captureEnabled && pm.synchronous && acquiredLock {
-				mgr := syncMock.Get()
-				if !mgr.GetFirstReqSeen() {
-					mgr.SetFirstRequestSignaled()
-				}
 			}
 
 			// Mark the connection closed for keep-alive in these modes even if
@@ -1656,8 +1658,16 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 		// recording) and before the request reaches the app, so no egress call
 		// it makes is ever older than it. One that cannot be captured opens
 		// none: nothing would decide it, and a tunnel can last for hours.
+		// When per-request buffering is active without --sync (e.g. static
+		// dedup), signal first-request BEFORE forwarding Test #1 to the app so
+		// its egress calls enter the buffer and are mapped to Test #1 instead
+		// of bypassing to outChan unmapped.
 		if captureEnabled {
-			win = syncMock.FromContextOrGlobal(ctx).OpenWindow(reqTimestamp, nil)
+			mgr := syncMock.FromContextOrGlobal(ctx)
+			win = mgr.OpenWindow(reqTimestamp, nil)
+			if (pm.synchronous || mgr.BufferOnFirstRequest()) && !mgr.FirstReqSeenFast() && !hooksUtils.IsFiltered(logger, req, pm.loadIncomingOpts()) {
+				mgr.SetFirstRequestSignaled()
+			}
 		}
 
 		// MSG_PEEK before reusing a pooled upstream conn.
