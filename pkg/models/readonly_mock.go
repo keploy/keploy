@@ -338,11 +338,6 @@ func sqlHasRawLexerHazard(sql string, allowBackticks bool) bool {
 		if ch == '`' && !allowBackticks {
 			return true
 		}
-		if ch == '$' && allowBackticks {
-			// MySQL/MariaDB have no $1 positional parameters; '$' outside quotes
-			// can form unquoted UDF names such as 1$1(...) or $1(...).
-			return true
-		}
 		if ch == '\'' || ch == '"' || ch == '`' {
 			quote := ch
 			i++
