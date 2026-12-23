@@ -958,6 +958,20 @@ type SyncMockManager struct {
 	sending      map[uint64]time.Time
 	sendingByPtr map[*models.Mock]uint64
 
+	// Bounded startup-window protection under memory pressure (startup_pressure.go).
+	// startupMu is a strict leaf lock guarding startupHeldByPtr, startupDestHeld,
+	// and startupDroppedByDest; it never acquires any other lock, logs, or runs
+	// callbacks. startupHeldCount provides a zero-lock fast path in calm runs.
+	startupPool            *startupPressurePool
+	hasPressure            atomic.Bool
+	startupHeldCount       atomic.Int64
+	startupMu              sync.Mutex
+	startupHeldByPtr       map[*models.Mock]startupCharge
+	startupDestHeld        map[string]int64
+	startupDroppedByDest   map[string]uint64
+	startupDestCapOverride int64
+	startupMockSizer       func(*models.Mock) int64
+
 	// loggerMu guards logger so SetLogger and the drop path can run
 	// concurrently without a data race. The read lock is taken only
 	// on the (sampled, cold) Error path, so contention is negligible.
@@ -981,10 +995,11 @@ type pressureRange struct {
 // startup mock sent for a claim (noteSentClaimedLocked), whose send's end is
 // told to its note (sentClaimDone): the test that takes it is its owner.
 type ownedMock struct {
-	mock   *models.Mock
-	owner  string
-	noted  bool
-	sendID uint64
+	mock          *models.Mock
+	owner         string
+	noted         bool
+	sendID        uint64
+	startupCharge startupCharge
 }
 
 // mergeByRequestTime merges sorted, which is in request order, into arrived,
@@ -1017,6 +1032,7 @@ func init() {
 		buffer:       make([]*models.Mock, 0, defaultMockBufferCapacity),
 		firstReqSeen: false,
 		pool:         processHold,
+		startupPool:  &processStartupPressure,
 	})
 }
 
@@ -1073,6 +1089,7 @@ func New(logger *zap.Logger) *SyncMockManager {
 		firstReqSeen: false,
 		dedupQueue:   NewDedupQueue(),
 		pool:         processHold,
+		startupPool:  &processStartupPressure,
 	}
 	if logger != nil {
 		m.logger = logger
@@ -1675,6 +1692,7 @@ func (m *SyncMockManager) ForgetDestination(dest string) {
 	m.mu.Lock()
 	delete(m.destTCs, dest)
 	m.mu.Unlock()
+	m.clearStartupDroppedForDest(dest)
 	m.sharedLossMu.Lock()
 	defer m.sharedLossMu.Unlock()
 	delete(m.sentTCs.lists, dest)
@@ -4416,6 +4434,7 @@ func (m *SyncMockManager) noteTaken(batch []ownedMock) {
 			id := m.sendingSeq
 			m.sending[id] = batch[i].mock.Spec.ReqTimestampMock
 			batch[i].sendID = id
+			batch[i].startupCharge = m.transferStartupCharge(batch[i].mock)
 		}
 	}
 	if n := len(m.sending); n > m.sendingPeak {
@@ -4431,8 +4450,20 @@ func (m *SyncMockManager) sendTaken(batch []ownedMock) {
 	for i := range batch {
 		om := batch[i]
 		// Read before the send: once delivered or spilled, the mock must not be
-		// pinned on heap by the done closure.
+		// pinned on heap by the done closure. Keep the common (bytes == 0)
+		// closure identical in size so OutQueueSpill heap accounting is unchanged.
 		name, at, noted, sendID := om.mock.Name, om.mock.Spec.ReqTimestampMock, om.noted, om.sendID
+		if om.startupCharge.bytes > 0 {
+			charge := om.startupCharge
+			m.sendFor(om.mock, om.owner, func(delivered bool, epoch uint64) {
+				m.releaseStartupCharge(charge)
+				if noted {
+					m.sentClaimDoneFor(name, at, delivered, epoch)
+				}
+				m.sentID(sendID)
+			})
+			continue
+		}
 		m.sendFor(om.mock, om.owner, func(delivered bool, epoch uint64) {
 			if noted {
 				m.sentClaimDoneFor(name, at, delivered, epoch)
@@ -5091,37 +5122,117 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 	if mock != nil {
 		dest, known = m.mockDest(mock)
 	}
+	// Size potentially pressure-protected startup mocks OUTSIDE m.mu so
+	// mockSize's reflection walk never blocks concurrent AddMock/ResolveRange
+	// callers. SetMemoryPressure(true) sets hasPressure before acquiring m.mu,
+	// so calm runs never run mockSize, and ceiling-exceeded / full-pool fast
+	// paths skip reflection completely.
+	pool := m.activeStartupPool()
+	var preSized int64
+	if isStartupPressureEligible(mock) && m.hasPressure.Load() {
+		at := mock.Spec.ReqTimestampMock
+		over := false
+		if !at.IsZero() {
+			over, _ = m.pressure.Overlaps(at, at)
+		}
+		if over && !pool.ceilingExceeded.Load() {
+			if procCap := pool.effectiveLimit(); procCap > 0 && pool.heldBytes.Load() < procCap {
+				preDestKey := ""
+				if m.destOf.Load() != nil && known {
+					preDestKey = dest
+				}
+				if destCap := m.startupDestCap(procCap); destCap > 0 && m.StartupPressureDestHeldBytes(preDestKey) < destCap {
+					preSized = m.sizeStartupMock(mock)
+				}
+			}
+		}
+	}
 	m.mu.Lock()
+	// Tag startup-window traffic before evaluating memory pressure so startup-
+	// window mocks can be preserved up to the bounded held-byte budget while
+	// keeping m.mu held without unlocking (preserving strict arrival order).
+	// Keep main's exact IsStartup tagging (including undelivered answers);
+	// isStartupPressureEligible excludes undelivered mocks from protection.
+	isStartup := mock != nil && (mock.TestModeInfo.IsStartup || m.startupLocked(dest, known))
+	if isStartup {
+		mock.TestModeInfo.IsStartup = true
+	}
+	var charge startupCharge
 	if m.lostToPressureLocked(mock) {
-		m.mu.Unlock()
-		m.reportPressureDrop(mock, string(MockDroppedUnderPressure))
-		return MockDroppedUnderPressure
+		if !isStartup || !isStartupPressureEligible(mock) {
+			m.mu.Unlock()
+			m.reportPressureDrop(mock, string(MockDroppedUnderPressure))
+			return MockDroppedUnderPressure
+		}
+		_, closed := m.outChanStatus()
+		if !closed {
+			dKey := ""
+			if m.destOf.Load() != nil && known {
+				dKey = dest
+			}
+			procCap := pool.effectiveLimit()
+			destCap := m.startupDestCap(procCap)
+			ceilingExceeded := pool.ceilingExceeded.Load()
+			var dropReason string
+			var sz, destHeld, procHeld int64
+			if ceilingExceeded {
+				dropReason = "memory guard ceiling exceeded"
+				procHeld = pool.heldBytes.Load()
+				destHeld = m.StartupPressureDestHeldBytes(dKey)
+			} else if procCap <= 0 || destCap <= 0 {
+				dropReason = "process-wide startup-pressure byte budget exhausted"
+				procHeld = pool.heldBytes.Load()
+				destHeld = m.StartupPressureDestHeldBytes(dKey)
+			} else if procHeldNow := pool.heldBytes.Load(); procHeldNow >= procCap {
+				dropReason = "process-wide startup-pressure byte budget exhausted"
+				procHeld = procHeldNow
+				destHeld = m.StartupPressureDestHeldBytes(dKey)
+			} else {
+				m.startupMu.Lock()
+				curDestHeld := m.startupDestHeld[dKey]
+				m.startupMu.Unlock()
+				if curDestHeld >= destCap {
+					dropReason = "per-destination startup-pressure byte budget exhausted"
+					destHeld = curDestHeld
+					procHeld = pool.heldBytes.Load()
+				} else {
+					sz = preSized
+					if sz <= 0 {
+						// Only reachable on the single transition-edge mock
+						// that entered AddMock before SetMemoryPressure stored
+						// hasPressure; never unlock m.mu.
+						sz = m.sizeStartupMock(mock)
+					}
+					m.startupMu.Lock()
+					curDestHeld = m.startupDestHeld[dKey]
+					switch {
+					case sz > destCap || curDestHeld > destCap-sz:
+						dropReason = "per-destination startup-pressure byte budget exhausted"
+						destHeld = curDestHeld
+						procHeld = pool.heldBytes.Load()
+					case !pool.tryReserve(sz, procCap):
+						dropReason = "process-wide startup-pressure byte budget exhausted"
+						destHeld = curDestHeld
+						procHeld = pool.heldBytes.Load()
+					default:
+						if m.startupDestHeld == nil {
+							m.startupDestHeld = make(map[string]int64)
+						}
+						m.startupDestHeld[dKey] = curDestHeld + sz
+						charge = startupCharge{dest: dKey, bytes: sz}
+					}
+					m.startupMu.Unlock()
+				}
+			}
+			if dropReason != "" {
+				m.mu.Unlock()
+				m.reportStartupPressureDrop(mock, dKey, dropReason, sz, destHeld, destCap, procHeld, procCap, ceilingExceeded)
+				return MockDroppedUnderPressure
+			}
+		}
 	}
 	// Mock is being kept — count it as successfully added.
 	m.totalAdded.Add(1)
-
-	// Tag startup-window traffic. A mock is "startup" when it is captured
-	// either (a) before the first inbound request — classic app-bootstrap
-	// traffic (e.g. an AWS Secret Manager fetch at boot) that ran before any
-	// test window exists — or (b) while we are still inside the startup window,
-	// i.e. fewer than models.StartupMockTestCaseWindow unique test cases have
-	// been recorded. Case (b) widens the old "before firstReqSeen" rule so the
-	// boot-through-Nth-test mock corpus is preserved wholesale: the IsStartup
-	// tag is the single signal every reaper below keys off (dedup DeleteMocks-
-	// StrictlyBefore, the ResolveRange keep=false / out-of-window / stale-cutoff
-	// rescues, FlushOwnedWindows, and the memory-pressure wipe), so tagging here
-	// makes static-dedup pruning a no-op until the (N+1)-th test case. (firstReqSeen
-	// is subsumed by the count test — count is 0 before the first request — but
-	// is kept explicit so the boot case still holds if the window is ever 0.)
-	//
-	// A manager whose mocks go to several recordings (SetDestinationOf) reads
-	// the count of the recording the mock goes to (startupLocked): one whose
-	// recording it cannot tell, or whose recording's requests it does not
-	// resolve itself, stays tagged. Whether one is served to any test is then
-	// the first test case of its own recording's to say (servedToAnyTest).
-	if mock != nil && m.startupLocked(dest, known) {
-		mock.TestModeInfo.IsStartup = true
-	}
 	m.stampOutsideRequestsLocked(mock)
 
 	// Decide forward vs buffer vs drop under a single snapshot of
@@ -5156,6 +5267,9 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 	switch {
 	case closed:
 		m.mu.Unlock()
+		if charge.bytes > 0 {
+			m.releaseStartupCharge(charge)
+		}
 		// Counted and said as every capacity drop is (dropOut: the
 		// summary's mocks_dropped_capacity), naming the mock. It usually
 		// fires only
@@ -5175,8 +5289,18 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 		// Dropped at once (the output closed since outChanStatus, or the
 		// byte bound) or taken: delivered, or queued for the drainer, whose
 		// drop of it later is said there (dropOut), not here.
+		if charge.bytes > 0 {
+			c := charge
+			return m.send(mock, "", func(bool) {
+				m.releaseStartupCharge(c)
+				m.sentID(sendID)
+			})
+		}
 		return m.send(mock, "", func(bool) { m.sentID(sendID) })
 	default:
+		if charge.bytes > 0 {
+			m.recordBufferedStartupCharge(mock, charge)
+		}
 		m.buffer = append(m.buffer, mock)
 		m.mu.Unlock()
 		// !bound here means outChan was never wired (closed was handled
@@ -5532,6 +5656,7 @@ func (m *SyncMockManager) flushLocked(outChanBound bool, tally *dropTally) (mock
 			// whose streams are no longer bound: no stream of its own
 			// takes it, and the next recording's is no place for it.
 			m.goneLetGo.Add(1)
+			m.releaseBufferedStartup(mock)
 			continue
 		case flushReusable:
 			// Reusable across tests; flush verbatim (never renamed),
@@ -5552,6 +5677,7 @@ func (m *SyncMockManager) flushLocked(outChanBound bool, tally *dropTally) (mock
 			} else {
 				if !m.holdOrDropLocked(mock, droppedDuplicateLeftover, openFrom, open, tally, refs.of(shared, behind)) {
 					m.offerReadThroughLocked(mock, outChanBound, &mocksToSend)
+					m.releaseBufferedStartup(mock)
 				}
 			}
 			continue
@@ -6140,6 +6266,7 @@ func (m *SyncMockManager) dropHeldBeforeLocked(from time.Time, dropAll bool, t *
 			m.owed = append(m.owed, owedMock{mock: h.mock, to: h.owner})
 			return
 		}
+		m.releaseBufferedStartup(h.mock)
 		if !givenUp {
 			m.queueReadThroughLocked(h.mock)
 		}
@@ -6381,6 +6508,7 @@ func (m *SyncMockManager) handOwedLocked(outChanBound bool, send *[]ownedMock, l
 			// streams are no longer bound: the next recording's is no
 			// place for it.
 			m.owedLetGo.Add(1)
+			m.releaseBufferedStartup(o.mock)
 			continue
 		}
 		n++
@@ -6517,6 +6645,7 @@ func (m *SyncMockManager) fitHoldLocked(t *dropTally) (gaveUp []*Window) {
 					m.owed = append(m.owed, owedMock{mock: h.mock, to: h.owner})
 					return
 				}
+				m.releaseBufferedStartup(h.mock)
 				deferred := h.mock != nil && m.discarded.contains(h.mock.Spec.ReqTimestampMock)
 				m.heldCut = append(m.heldCut, cutHeld{mock: h.mock, epoch: epoch, deferred: deferred, givenUp: true})
 				m.letGo.Store(true)
@@ -6719,6 +6848,9 @@ func (m *SyncMockManager) StartRecordSession() {
 	m.discarded.reset()
 	m.recordingFrom.Store(time.Now().UnixNano())
 	m.mu.Unlock()
+	// Clear per-destination drop counts for the new session while keeping any
+	// still-held startup-pressure bytes intact until those mocks drain or drop.
+	m.clearAllStartupDropped()
 	m.EndStoppedRecording()
 	m.clearDeferredCutRecordingEnded()
 	m.resetRecordingStop()
@@ -6836,6 +6968,9 @@ func (m *SyncMockManager) EndStoppedRecording() {
 	letGo := len(m.owed) // no stream of the ended recording is bound to take them
 	if letGo > 0 {
 		m.owedStopLetGo.Add(uint64(letGo))
+		for _, o := range m.owed {
+			m.releaseBufferedStartup(o.mock)
+		}
 	}
 	m.owed = nil
 	m.recording++
@@ -7353,7 +7488,11 @@ func (m *SyncMockManager) SetMemoryPressure(enabled bool) {
 
 	// time.Now() OUTSIDE the lock: cheap, and avoids holding mu across the
 	// syscall. The span a transition to pressure opens starts here; its closer
-	// ends it no earlier (Spans).
+	// ends it no earlier (Spans). Set hasPressure before taking m.mu so
+	// concurrent AddMock calls size startup mocks outside m.mu.
+	if enabled {
+		m.hasPressure.Store(true)
+	}
 	now := time.Now()
 
 	m.mu.Lock()
@@ -7410,6 +7549,7 @@ func (m *SyncMockManager) SetMemoryPressure(enabled bool) {
 				continue
 			}
 			wiped = append(wiped, mk)
+			m.releaseBufferedStartup(mk)
 		}
 		for i := len(keep); i < before; i++ {
 			m.buffer[i] = nil
@@ -8188,6 +8328,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 				// A late mock of a test case of a recording that has ended,
 				// whose streams are no longer bound: let go.
 				m.goneLetGo.Add(1)
+				m.releaseBufferedStartup(mock)
 			} else if ok && ownerW.keep {
 				// This duplicate's window overlaps an earlier KEPT window that
 				// also contains the mock (concurrent sync-mode requests): the
@@ -8233,6 +8374,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 				// offer read-only calls to the deduplicated read-through tier.
 				if !m.holdOrDropLocked(mock, droppedDuplicateLeftover, openFrom, open, &tally, refs.of(shared, behind)) {
 					m.offerReadThroughLocked(mock, outChanBound, &mocksToSend)
+					m.releaseBufferedStartup(mock)
 				}
 			}
 			// We successfully matched and handled this mock.
@@ -8266,6 +8408,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 			// A late mock of a test case of a recording that has ended,
 			// whose streams are no longer bound: let go.
 			m.goneLetGo.Add(1)
+			m.releaseBufferedStartup(mock)
 			continue
 		}
 		if !ownerOK && claimedAway {
@@ -8295,6 +8438,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 				} else {
 					if !m.holdOrDropLocked(mock, droppedDuplicateLeftover, openFrom, open, &tally, refs.of(shared, behind)) {
 						m.offerReadThroughLocked(mock, outChanBound, &mocksToSend)
+						m.releaseBufferedStartup(mock)
 					}
 				}
 				continue
@@ -8377,6 +8521,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 			// warmers) are copied once per canonical key into the session
 			// read-through tier while preserving original cut/loss accounting.
 			m.offerReadThroughLocked(mock, outChanBound, &mocksToSend)
+			m.releaseBufferedStartup(mock)
 			// Always collect into cut so leaveOutCut still records cutLost and
 			// revokes any already-sent kept test case. When deferred is true,
 			// cutDroppedItems holds back OnDrop unless leaveOutCut proves a
@@ -8656,6 +8801,7 @@ func (m *SyncMockManager) DeleteMocksStrictlyBefore(timestamp time.Time) {
 			// A late mock of a test case of a recording that has ended,
 			// whose streams are no longer bound: let go.
 			m.goneLetGo.Add(1)
+			m.releaseBufferedStartup(mock)
 			continue
 		}
 		if ok && w.keep {
@@ -8703,6 +8849,7 @@ func (m *SyncMockManager) DeleteMocksStrictlyBefore(timestamp time.Time) {
 		// Otherwise offer read-only calls to the deduplicated read-through tier.
 		if !m.holdOrDropLocked(mock, droppedDuplicateLeftover, openFrom, open, &tally, refs.of(shared, behind)) {
 			m.offerReadThroughLocked(mock, outChanBound, &mocksToSend)
+			m.releaseBufferedStartup(mock)
 		}
 	}
 
