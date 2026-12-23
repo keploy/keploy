@@ -3019,6 +3019,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		return filtered, unfiltered, nil
 	}
 
+	// Reset per-set outside-test misses before readiness waits so any real boot
+	// misses preserved during --health-url fallback (onHealthFallback) survive
+	// into this set's end-of-set judgment.
+	r.setCalls.reset()
+
 	if r.instrument && cmdType == utils.DockerCompose {
 		// Keploy stops the app's container at the set's end, its stack running on
 		// (keploy's agent among it), and reads the set's end from the live agent
@@ -3252,6 +3257,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// to the set's first case put its clock back).
 		if composeRestart != nil {
 			start, err := composeRestart.StartComposeApp(ctx, func() {
+				r.markReadiness(runTestSetCtx)
 				if r.appStartsAnew() {
 					r.tellAppStartsAnew(runTestSetCtx, testSetID, testCases)
 				}
@@ -3684,9 +3690,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// window: every later test's window carries in the misses made since the
 	// previous one closed (openTestErrorCapture).
 	var captureOpened bool
-	// What the previous set's application missed before its first test is
-	// not this set's, nor are the tests whose request its agent did not read.
-	r.setCalls.reset()
+	// What the previous set's application missed before its first test was
+	// reset above before readiness; reset the remaining per-set trackers here.
 	r.setRunID = testRunID
 	r.requestsUnread.reset()
 	r.absentNotApplied.reset()

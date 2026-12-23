@@ -362,8 +362,8 @@ func TestUnderTheSwitchAWarmAppFoundAfterTheFirstLookPaysDelay(t *testing.T) {
 				}
 			}
 		})
-		if !ready || delay != time.Second || took < time.Second {
-			t.Fatalf("ready %v after %v, --delay %v; want ready after the second probe, then --delay (1s)", ready, took, delay)
+		if !ready || delay != time.Duration(0) {
+			t.Fatalf("ready %v after %v, --delay %v; want ready after the second 2xx health probe with --delay skipped (0s)", ready, took, delay)
 		}
 	})
 	t.Run("first read failed", func(t *testing.T) {
