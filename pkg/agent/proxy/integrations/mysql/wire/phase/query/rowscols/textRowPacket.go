@@ -13,6 +13,9 @@ import (
 //ref: https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_com_query_response_text_resultset_row.html
 
 func DecodeTextRow(_ context.Context, _ *zap.Logger, data []byte, columns []*mysql.ColumnDefinition41) (*mysql.TextRow, int, error) {
+	if len(data) < 4 {
+		return nil, 0, fmt.Errorf("text row packet too short: %d bytes", len(data))
+	}
 	offset := 0
 	row := &mysql.TextRow{
 		Header: mysql.Header{
@@ -23,7 +26,12 @@ func DecodeTextRow(_ context.Context, _ *zap.Logger, data []byte, columns []*mys
 
 	offset += 4
 
-	for _, col := range columns {
+	for i, col := range columns {
+		// A row cut short (misframed, or a capture hole) is an error, not a
+		// panic: a panic kills the recorder for the rest of its connection.
+		if offset >= len(data) {
+			return nil, offset, fmt.Errorf("text row has %d of its %d values", i, len(columns))
+		}
 		dataLength := data[offset]
 		if dataLength == 0xfb { // NULL
 			row.Values = append(row.Values, mysql.ColumnEntry{
@@ -52,12 +60,26 @@ func DecodeTextRow(_ context.Context, _ *zap.Logger, data []byte, columns []*mys
 
 // rowscols/textRowPacket.go
 
-func EncodeTextRow(_ context.Context, _ *zap.Logger, row *mysql.TextRow, columns []*mysql.ColumnDefinition41) ([]byte, error) {
+func EncodeTextRow(_ context.Context, logger *zap.Logger, row *mysql.TextRow, columns []*mysql.ColumnDefinition41) ([]byte, error) {
 	body := new(bytes.Buffer)
 
 	// Write each column's value into the body
-	for i := range columns {
-		v := row.Values[i].Value
+	for i, col := range columns {
+		// Guard against rows whose Values slice is shorter than the column
+		// list (e.g. malformed mock fixture, or matched mock from a query
+		// that returned a different number of columns). Treat the missing
+		// entry as SQL NULL so the wire packet stays well-formed and the
+		// proxy connection isn't torn down by a recovered panic.
+		var v interface{}
+		if i < len(row.Values) {
+			v = row.Values[i].Value
+		} else {
+			logger.Warn("text row has fewer values than columns; padding with NULL",
+				zap.String("column", col.Name),
+				zap.Int("column_index", i),
+				zap.Int("row_values", len(row.Values)),
+				zap.Int("columns", len(columns)))
+		}
 		switch x := v.(type) {
 		case nil:
 			// NULL is 0xfb

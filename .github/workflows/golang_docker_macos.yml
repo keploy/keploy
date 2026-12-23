@@ -1,20 +1,20 @@
 name: Golang On Docker (macOS)
 on:
   workflow_call:
-    inputs:
-      image_tag:            
-        description: "Docker image tag or digest to pull"
-        required: false
-        type: string
     secrets:
       MAC_RUNNER_USER_PASSWORD:
         description: "Keychain password for macOS runner"
         required: true
 
+# keploy's own CI: the keploy it runs marks its telemetry internal, out of the customer metrics.
+env:
+  KEPLOY_INTERNAL: "1"
+
 jobs:
   golang_docker_macos:
 
     runs-on: [self-hosted, macOS, native]
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -27,8 +27,8 @@ jobs:
             script_dir: gin_mongo
         config:
           - job: record_build_replay_build
-            record_src: build
-            replay_src: build
+            record_src: build-darwin
+            replay_src: build-darwin
     name: ${{ matrix.app.name }} (${{ matrix.config.job }}) (macOS)
 
     steps:
@@ -43,15 +43,38 @@ jobs:
         if: always()
         continue-on-error: true
         run: |
-          rm -rf ~/.gitconfig
+          # Use unset instead of rm -rf ~/.gitconfig to avoid racing with
+          # concurrent jobs that also need gitconfig.
+          git config --global --unset-all url."git@github.com:".insteadOf 2>/dev/null || true
+          git config --global --unset-all url."ssh://git@github.com/".insteadOf 2>/dev/null || true
+          git config --global --unset-all core.sshCommand 2>/dev/null || true
 
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify bindaddr and portholder on macOS host
+        if: matrix.app.name == 'echo-sql'
+        shell: bash
+        run: |
+          if ! command -v go >/dev/null 2>&1; then
+            echo "ERROR: go toolchain not found on macOS runner PATH; cannot run bindaddr/portholder host gate" >&2
+            exit 1
+          fi
+          go test -count=1 -v ./utils/bindaddr ./utils/portholder
+
+      - name: Verify Docker Desktop is running (macOS)
+        run: |
+          if ! docker info >/dev/null 2>&1; then
+            echo "ERROR: Docker Desktop is not running."
+            echo "Ensure Docker Desktop is configured as a Login Item on the self-hosted runner."
+            exit 1
+          fi
+          echo "Docker Desktop is running."
+
       - id: image
         uses: ./.github/actions/download-image
         with:
-          image_tag: ${{ inputs.image_tag }}
+          artifact_name: docker-image-linux-arm64
           version: ${{ github.sha }}
 
       - id: record
@@ -59,7 +82,16 @@ jobs:
         with:
           src: ${{ matrix.config.record_src }}
 
+      # Downloaded only when it is another artifact than the record binary
+      # (in every cell today it is the same one), as golang_docker_windows.yml
+      # does. download-binary uses download-artifact v8, so the record
+      # download has already put the whole binary in place or failed the
+      # step, and a second download of the same artifact to the same path
+      # over this runner's slow, at times dropping network can only add a
+      # failure. (On v4, in run 39760264652, one stopped part-way and left
+      # part of keploy where the whole binary had been.)
       - id: replay
+        if: matrix.config.replay_src != matrix.config.record_src
         uses: ./.github/actions/download-binary
         with:
           src: ${{ matrix.config.replay_src }}
@@ -69,7 +101,7 @@ jobs:
         with:
           repository: keploy/samples-go
           path: samples-go
-        
+
       - name: Ensure Docker Compose is available (macOS)
         shell: bash
         run: |
@@ -82,7 +114,6 @@ jobs:
             echo "docker-compose (v1) found."
             exit 0
           fi
-          # Install docker-compose (v1) via Homebrew as a fallback
           brew update
           brew install docker-compose
           echo "Installed docker-compose."
@@ -90,8 +121,8 @@ jobs:
       - name: Run ${{ matrix.app.name }} application (macOS)
         env:
           RECORD_BIN: ${{ steps.record.outputs.path }}
-          REPLAY_BIN: ${{ steps.replay.outputs.path }}
-          JOB_ID: ${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
+          REPLAY_BIN: ${{ steps.replay.outputs.path || steps.record.outputs.path }}
+          JOB_ID: ${{ github.run_id }}-${{ matrix.app.name }}-${{ github.run_attempt }}
         shell: bash
         run: |
           cd samples-go/${{ matrix.app.path }}
@@ -103,8 +134,26 @@ jobs:
         run: |
           pkill -f "bash $GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/golang/${{ matrix.app.script_dir }}/golang-docker-macos.sh" || true
 
+      - name: Clean up Docker artifacts
+        if: always()
+        continue-on-error: true
+        env:
+          JOB_ID: ${{ github.run_id }}-${{ matrix.app.name }}-${{ github.run_attempt }}
+        run: |
+          # Only remove containers scoped to THIS job's JOB_ID.
+          echo "Cleaning up Docker artifacts for JOB_ID=${JOB_ID}..."
+          for prefix in ginApp_ mongoDb_ keploy_ginmongo_ echoApp_ postgresDb_ keploy_; do
+            ids=$(docker ps -aq --filter "name=${prefix}${JOB_ID}" 2>/dev/null || true)
+            if [ -n "$ids" ]; then
+              docker rm -f $ids 2>/dev/null || true
+            fi
+          done
+          docker network rm "keploy-network-${JOB_ID}" 2>/dev/null || true
+
       - name: Clean up git config
         if: always()
         continue-on-error: true
         run: |
-          git config --global --unset url."git@github.com:".insteadOf
+          git config --global --unset-all url."git@github.com:".insteadOf 2>/dev/null || true
+          git config --global --unset-all url."ssh://git@github.com/".insteadOf 2>/dev/null || true
+          git config --global --unset-all core.sshCommand 2>/dev/null || true

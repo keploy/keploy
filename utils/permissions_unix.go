@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -35,7 +36,7 @@ func CheckKeployFolderPermissions(logger *zap.Logger, keployPath string) ([]Perm
 
 	// Folder exists, check if it's a directory
 	if !info.IsDir() {
-		return nil, fmt.Errorf("keploy path %s exists but is not a directory", keployPath)
+		return nil, notAFolderError(keployPath)
 	}
 
 	// Walk the directory tree and check permissions
@@ -153,7 +154,7 @@ func FixKeployFolderPermissions(ctx context.Context, logger *zap.Logger, keployP
 
 	// Log the files with permission issues
 	fmt.Println()
-	logger.Warn("The keploy folder contains files not accessible by current user (likely from running an older version with sudo).")
+	logger.Info("The keploy folder contains files not accessible by current user (likely from running an older version with sudo).")
 
 	// Show the problematic files (up to 5, then "and X more...")
 	if len(permErrors) > 0 {
@@ -190,8 +191,8 @@ func FixKeployFolderPermissions(ctx context.Context, logger *zap.Logger, keployP
 				return context.Canceled
 			}
 		}
-		logger.Warn(fmt.Sprintf("Failed to authenticate sudo: %v", err))
-		logger.Warn(fmt.Sprintf("To fix manually, run: sudo chown -R %s %s", currentUser.Username, keployPath))
+		logger.Info(fmt.Sprintf("Failed to authenticate sudo: %v", err))
+		logger.Info(fmt.Sprintf("To fix manually, run: sudo chown -R %s %s", currentUser.Username, keployPath))
 		return fmt.Errorf("sudo authentication failed")
 	}
 
@@ -201,8 +202,8 @@ func FixKeployFolderPermissions(ctx context.Context, logger *zap.Logger, keployP
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		logger.Warn(fmt.Sprintf("Failed to fix permissions: %v", err))
-		logger.Warn(fmt.Sprintf("To fix manually, run: sudo chown -R %s %s", currentUser.Username, keployPath))
+		logger.Info(fmt.Sprintf("Failed to fix permissions: %v", err))
+		logger.Info(fmt.Sprintf("To fix manually, run: sudo chown -R %s %s", currentUser.Username, keployPath))
 		return fmt.Errorf("failed to fix permissions")
 	}
 
@@ -311,7 +312,7 @@ func FixFilePermission(ctx context.Context, logger *zap.Logger, filePath string)
 		return fmt.Errorf("failed to get current user: %w", err)
 	}
 
-	logger.Warn("Cannot access file (likely owned by root from older keploy version)",
+	logger.Debug("Cannot access file (likely owned by root from older keploy version)",
 		zap.String("path", filePath))
 	logger.Info(fmt.Sprintf("Running: sudo chown %s %s", currentUser.Username, filePath))
 
@@ -352,6 +353,69 @@ func EnsureKeployFolderPermissions(ctx context.Context, logger *zap.Logger, kepl
 	return FixKeployFolderPermissions(ctx, logger, keployPath, permErrors)
 }
 
+// RestoreFileOwnership gives one file back to the user who invoked sudo.
+//
+// A file created while running as root belongs to root. keploy.yml is written
+// 0644 -- readable by everyone, writable by its owner -- so without this the
+// developer cannot edit the config the command just generated FOR them, and on
+// Linux Keploy re-execs itself under sudo for docker mode without being asked.
+func RestoreFileOwnership(logger *zap.Logger, path string) {
+	sudoUser := os.Getenv("SUDO_USER")
+	if sudoUser == "" {
+		return
+	}
+	uid, gid := os.Getenv("SUDO_UID"), os.Getenv("SUDO_GID")
+	if uid == "" || gid == "" {
+		return
+	}
+	u, uErr := strconv.Atoi(uid)
+	g, gErr := strconv.Atoi(gid)
+	if uErr != nil || gErr != nil {
+		return
+	}
+	if err := os.Chown(path, u, g); err != nil {
+		logger.Debug("could not give the generated file back to the invoking user",
+			zap.String("path", path), zap.String("user", sudoUser), zap.Error(err))
+	}
+}
+
+// permGeteuid and permFchown are os.Geteuid and (*os.File).Chown; tests swap
+// them in to exercise root ownership handback unprivileged.
+var (
+	permGeteuid = os.Geteuid
+	permFchown  = (*os.File).Chown
+)
+
+// RestoreFileOwnershipOf is RestoreFileOwnership on an OPEN descriptor.
+//
+// os.Chown follows links, so giving a file back by name re-resolves the path
+// after the write -- and a link swapped in there hands the invoking user
+// whatever it points at. Running as root, which is when this function does
+// anything at all, that is an arbitrary file's ownership. A descriptor cannot
+// be redirected. `path` is only for the log line.
+//
+// Ownership handback is keyed on SUDO_UID (validated via ParseSudoUID) and
+// optional SUDO_GID (validated via ParseSudoGID, falling back to -1 to keep
+// the existing group) rather than SUDO_USER so a root agent container handed
+// only numeric caller IDs can return files to the host caller.
+func RestoreFileOwnershipOf(logger *zap.Logger, f *os.File, path string) {
+	if permGeteuid() != 0 {
+		return
+	}
+	u, ok := ParseSudoUID(os.Getenv("SUDO_UID"))
+	if !ok {
+		return
+	}
+	gid := -1
+	if g, ok := ParseSudoGID(os.Getenv("SUDO_GID")); ok {
+		gid = int(g)
+	}
+	if err := permFchown(f, int(u), gid); err != nil && logger != nil {
+		logger.Debug("could not give the generated file back to the invoking user",
+			zap.String("path", path), zap.Uint32("uid", u), zap.Int("gid", gid), zap.Error(err))
+	}
+}
+
 // RestoreKeployFolderOwnership restores ownership of the keploy folder to the original user
 // after running with sudo. This is called at the end of Docker mode execution.
 // If SUDO_USER is set, it means we're running under sudo and should restore ownership.
@@ -378,7 +442,7 @@ func RestoreKeployFolderOwnership(logger *zap.Logger, keployPath string) {
 	cmd.Stderr = os.Stderr
 
 	if err := cmd.Run(); err != nil {
-		logger.Warn("Failed to restore keploy folder ownership",
+		logger.Debug("Failed to restore keploy folder ownership",
 			zap.String("user", sudoUser),
 			zap.String("path", keployPath),
 			zap.Error(err))

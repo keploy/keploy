@@ -4,13 +4,17 @@
 set -Eeuo pipefail
 set -o errtrace
 
+source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_scripts/docker-build-retry.sh"
+source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_scripts/mongo-ci.sh"
 section() { echo "::group::$*"; }
 endsec()  { echo "::endgroup::"; }
 
 die() {
   rc=$?
   echo "::error::Pipeline failed (exit=$rc). Dumping context…"
-  echo "== docker ps =="; docker ps || true
+  # -a: start_mongo runs MongoDB without --rm, so one that exited mid-run is
+  # still there, and only -a lists it, with its exit code.
+  echo "== docker ps -a =="; docker ps -a || true
   echo "== mongo logs (complete) =="; docker logs mongoDb || true
   echo "== workspace tree (depth 3) =="; find . -maxdepth 3 -type d -print | sort || true
   echo "== keploy tree (depth 4) =="; find ./keploy -maxdepth 4 -type f -print 2>/dev/null | sort || true
@@ -21,43 +25,32 @@ die() {
 }
 trap die ERR
 
-wait_for_mongo() {
-  section "Wait for Mongo readiness"
-  for i in {1..90}; do
-    if docker exec mongoDb mongosh --quiet --eval "db.adminCommand('ping').ok" >/dev/null 2>&1; then
-      echo "Mongo responds to ping."
-      endsec; return 0
-    fi
-    if (echo > /dev/tcp/127.0.0.1/27017) >/dev/null 2>&1; then
-      echo "Mongo TCP port open."
-      endsec; return 0
-    fi
-    sleep 1
-  done
-  echo "::error::Mongo did not become ready in time"
-  endsec
-  return 1
-}
-
-wait_for_http() {
-  local url="$1" tries="${2:-60}"
-  for _ in $(seq 1 "$tries"); do
-    if curl -fsS "$url" >/dev/null; then return 0; fi
-    sleep 1
-  done
-  return 1
+# The app is up once it answers /students with a success. curl asks again
+# while the connection is refused (the app is not listening yet) or the answer
+# is one curl counts as transient: HTTP 408, 429, 500, 502, 503 or 504, or a
+# timeout. It does so for up to 120 s. Any other answer ends the wait, and it
+# must be a success.
+#
+# When the app cannot reach MongoDB, /students answers 400 once mongoose's 10 s
+# buffering timeout runs out. That 400 is final: the app connects to MongoDB
+# once, as it starts, and mongoose does not try a failed first connection
+# again, so asking again cannot turn it into a success. The loop this replaces
+# asked 120 times, each answer held 10 s by that timeout, and gave up after
+# 21 minutes with what the first 400 already said. The error now quotes the
+# app's answer.
+wait_for_app() {
+  local url="$1" body
+  if ! body=$(curl -sS --fail-with-body --retry 120 --retry-delay 1 --retry-max-time 120 --retry-connrefused "$url"); then
+    echo "::error::the app did not answer $url with a success; its answer: ${body:-<none>}"
+    return 1
+  fi
 }
 
 send_request() {
   local kp_pid="$1"
 
-  if ! wait_for_http "http://localhost:8000/students" 120; then
-    echo "::error::App did not become healthy at /students"
-    # Let the pipeline fail by returning non-zero
-    return 1
-  else
-    echo "good! App started"
-  fi
+  wait_for_app "http://localhost:8000/students"
+  echo "good! App started"
 
   # Drive a bit of traffic (best-effort)
   curl -sS --request POST --url http://localhost:8000/students \
@@ -83,8 +76,9 @@ send_request() {
 source ./../../.github/workflows/test_workflow_scripts/test-iid.sh
 
 section "Start Mongo"
-docker run --name mongoDb --rm -p 27017:27017 -d mongo
-wait_for_mongo
+# start_mongo prints MongoDB's state and logs when it fails; die would print
+# the logs again.
+start_mongo || { endsec; exit 1; }
 endsec
 
 section "Prepare app"
@@ -93,48 +87,54 @@ sed -i "s/mongoDb:27017/localhost:27017/" "src/db/connection.js"
 rm -rf keploy/
 [[ -f "./keploy.yml" ]] && rm ./keploy.yml
 
-# Generate the keploy-config file.
-sudo "$RECORD_BIN" config --generate
-
 # Update the global noise to page (ignore changes to this field)
 config_file="./keploy.yml"
-sed -i 's/global: {}/global: {"body": {"page":[]}}/' "$config_file"
+# Keploy's config now carries only the settings that DIFFER from its
+# defaults, so patching a default value out of the generated file with
+# `sed` silently patched nothing: the noise rule vanished and every
+# replay diffed on the fields it was meant to mask. Write what this
+# test needs instead of editing what the generator happened to print.
+cat > "$config_file" <<'KEPLOY_CFG'
+test:
+    globalNoise:
+        global: {"body": {"page":[]}}
+KEPLOY_CFG
 endsec
 
-for i in 1 2; do
-  section "Record iteration $i"
-  app_name="nodeApp_${i}"
+do_record_iteration() {
+  local i="$1"
+  local extra_flags="${2:-}"
+  local label="${extra_flags:+_json}"
+  local app_name="nodeApp_${i}${label}"
+  section "Record iteration $i${label:+ (json)}"
 
-  # Start keploy recording in background, capture PID
-  "$RECORD_BIN" record -c 'npm start' \
+  # shellcheck disable=SC2086
+  "$RECORD_BIN" record $extra_flags -c 'npm start' \
     > "${app_name}.txt" 2>&1 &
-  KEPLOY_PID=$!
+  local KEPLOY_PID=$!
 
-  # Drive traffic and stop keploy (will fail the pipeline if health never comes up)
   send_request "$KEPLOY_PID"
 
   cat "${app_name}.txt"
 
-  # Wait + capture rc
   set +e
   wait "$KEPLOY_PID"
-  rc=$?
+  local rc=$?
   set -e
   echo "Record exit code: $rc"
 
-  # Fail hard like the reference script
   if grep -q "WARNING: DATA RACE" "${app_name}.txt"; then
     echo "::error::Data race detected in ${app_name}.txt"
     cat "${app_name}.txt"
     exit 1
   fi
   if grep -q "ERROR" "${app_name}.txt"; then
-    echo "::error::Error found during recording (iteration $i)"
+    echo "::error::Error found during recording (iteration $i${label:+ json})"
     cat "${app_name}.txt"
     exit 1
   fi
   if [[ $rc -ne 0 ]]; then
-    echo "::error::Keploy record exited non-zero (iteration $i)"
+    echo "::error::Keploy record exited non-zero (iteration $i${label:+ json})"
     cat "${app_name}.txt" || true
     exit "$rc"
   fi
@@ -142,23 +142,41 @@ for i in 1 2; do
   echo "== keploy artifacts (depth 3) =="
   find ./keploy -maxdepth 3 -type f | sort || true
 
-  # Ensure at least one test/mocks were produced for this iteration
-  if ! find ./keploy -type f -name 'test-*.yaml' -o -name 'mocks-*.yaml' | grep -q .; then
-    echo "::error::No tests/mocks produced in iteration $i"
+  # Ensure at least one test was produced for this iteration.
+  # Match any *.yaml under a tests/ dir so we are agnostic to the testcase
+  # naming scheme (legacy "test-N.yaml" or descriptive slugs).
+  if ! find ./keploy -type f -path '*/tests/*.yaml' -print -quit 2>/dev/null | grep . >/dev/null; then
+    echo "::error::No tests produced in iteration $i"
     cat "${app_name}.txt" || true
     exit 1
   fi
 
   endsec
-  echo "Recorded test case and mocks for iteration ${i}"
+  echo "Recorded test case and mocks for iteration ${i}${label:+ (json)}"
+}
+
+for i in 1 2; do
+  do_record_iteration "$i"
 done
 
-# Optional tweak to a mock; guard if file exists
-mocks_file="keploy/test-set-0/tests/test-5.yaml"
-if [[ -f "$mocks_file" ]]; then
-  sed -i 's/"page":1/"page":4/' "$mocks_file"
+# shellcheck disable=SC1091
+source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_scripts/json-pass-helpers.sh"
+
+if json_pass_supported; then
+  for i in 1 2; do
+    do_record_iteration "$i" "--storage-format json"
+  done
+fi
+
+# Tweak the testcase whose recorded body contains "page":1, flipping it
+# to "page":4. Located by content rather than filename so this works
+# under both legacy (test-N.yaml) and descriptive testcase naming.
+target_test=$(grep -l '"page":1' keploy/test-set-0/tests/*.yaml 2>/dev/null | head -n1 || true)
+if [[ -n "$target_test" ]]; then
+  echo "Patching $target_test: page:1 -> page:4"
+  sed -i 's/"page":1/"page":4/' "$target_test"
 else
-  echo "::warning::$mocks_file not found; skipping page change"
+  echo "::notice::no recorded testcase contains \"page\":1; skipping page change"
 fi
 
 # ---- Replays ----
@@ -263,14 +281,60 @@ run_replay() {
 run_replay 1
 run_replay 2 "--testsets test-set-0"
 
-# enable selected tests in keploy.yml (guarded)
+# Enable selectedTests with the first two recorded testcase IDs.
+# The IDs are derived from the on-disk filenames so this is naming-scheme
+# agnostic (legacy test-N or descriptive slugs both work).
 if [[ -f "./keploy.yml" ]]; then
-  sed -i 's/selectedTests: {}/selectedTests: {"test-set-0": ["test-1", "test-2"]}/' "./keploy.yml" || true
+  shopt -s nullglob
+  recorded_files=( ./keploy/test-set-0/tests/*.yaml )
+  shopt -u nullglob
+  if (( ${#recorded_files[@]} >= 2 )); then
+    id1=$(basename "${recorded_files[0]}" .yaml)
+    id2=$(basename "${recorded_files[1]}" .yaml)
+    echo "Setting selectedTests to [\"$id1\", \"$id2\"]"
+    # selectedTests is a default too, so there was no line here to edit: the
+    # config holds only what this test set. Rewrite it with both settings.
+    cat > "./keploy.yml" <<KEPLOY_CFG
+test:
+    selectedTests: {"test-set-0": ["$id1", "$id2"]}
+    globalNoise:
+        global: {"body": {"page":[]}}
+KEPLOY_CFG
+  else
+    echo "::notice::fewer than 2 recorded testcases; skipping selectedTests"
+  fi
 else
-  echo "::warning::keploy.yml missing; cannot set selectedTests"
+  echo "::notice::keploy.yml missing; cannot set selectedTests"
 fi
 
 run_replay 3 "--apiTimeout 30"
+
+if json_pass_supported; then
+  section "Replay (json)"
+  set +e
+  "$REPLAY_BIN" test --storage-format json -c 'npm start' --delay 10 \
+    > test_logs_json.txt 2>&1
+  rc=$?
+  set -e
+  echo "json replay exit code: $rc"
+  cat test_logs_json.txt || true
+  if grep -q "WARNING: DATA RACE" "test_logs_json.txt"; then
+    echo "::error::Data race detected in json replay"
+    exit 1
+  fi
+  if grep -q "ERROR" "test_logs_json.txt"; then
+    echo "::error::Error found in json replay"
+    exit 1
+  fi
+  if ! json_scan_reports; then
+    cat test_logs_json.txt
+    exit 1
+  fi
+  if [[ $rc -ne 0 ]]; then
+    exit "$rc"
+  fi
+  endsec
+fi
 
 echo "All replays completed and PASSED."
 exit 0

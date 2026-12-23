@@ -1,0 +1,116 @@
+name: Schema Noise Detection On Linux
+
+# Exercises schema-based request-body noise detection end-to-end using the real
+# keploy/samples-go "mux-elasticsearch" app (patched to stamp a server-side
+# created_at, so the outgoing Elasticsearch request body drifts every run):
+#
+#   --schema-noise-detection -> detect the drifting field (body.created_at) and
+#                               persist it under noise.req on the ES mock.
+#   test.schemaNoiseStrict    -> a drift on a NON-noise field is rejected.
+#
+# Phases D and E of the same script also guard --remove-unused-mocks: a replay
+# where a request got no answer (client timeout), or one stopped mid-set (the
+# keploy agent stopped), must not prune any recorded mock or create
+# mappings.yaml, a clean replay must still prune an unused mock, and a full
+# replay after the stop must pass every test and map every one of them.
+#
+# Phase F guards both rewrites (--remove-unused-mocks and the noise write-back):
+# mock documents this keploy cannot decode (an enterprise-only kind, a
+# ConnectionFailure from a newer format) must be kept byte for byte, not
+# dropped, and the replay's results must not change.
+
+on:
+  push:
+    branches:
+      - 'feat/schema-noise-detection-mocks'
+    paths:
+      - 'pkg/agent/proxy/integrations/http/**'
+      - 'pkg/matcher/**'
+      - 'pkg/models/http.go'
+      - 'pkg/models/mock.go'
+      - 'pkg/platform/yaml/mockdb/**'
+      - 'pkg/platform/yaml/mockreader.go'
+      - 'pkg/models/connfailure.go'
+      - 'pkg/service/replay/**'
+      - 'cli/provider/cmd.go'
+      - 'config/config.go'
+      - '.github/workflows/schema_noise_detection_linux.yml'
+      - '.github/workflows/test_workflow_scripts/golang/mux_elasticsearch_schema_noise/**'
+  pull_request:
+    paths:
+      - 'pkg/agent/proxy/integrations/http/**'
+      - 'pkg/matcher/**'
+      - 'pkg/models/http.go'
+      - 'pkg/models/mock.go'
+      - 'pkg/platform/yaml/mockdb/**'
+      - 'pkg/platform/yaml/mockreader.go'
+      - 'pkg/models/connfailure.go'
+      - 'pkg/service/replay/**'
+      - 'cli/provider/cmd.go'
+      - 'config/config.go'
+      - '.github/workflows/schema_noise_detection_linux.yml'
+      - '.github/workflows/test_workflow_scripts/golang/mux_elasticsearch_schema_noise/**'
+  workflow_call:
+    inputs:
+      runner:
+        description: 'The type of runner to use for this job'
+        type: string
+        required: false
+        default: 'ubuntu-latest'
+
+# keploy's own CI: the keploy it runs marks its telemetry internal, out of the customer metrics.
+env:
+  KEPLOY_INTERNAL: "1"
+
+jobs:
+  schema_noise_detection_linux:
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 20
+
+    services:
+      elasticsearch:
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.14.3
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: 'false'
+          ES_JAVA_OPTS: -Xms512m -Xmx512m
+        ports:
+          - 9200:9200
+        options: >-
+          --health-cmd "curl -fs http://localhost:9200/_cluster/health || exit 1"
+          --health-interval 10s --health-timeout 5s --health-retries 20
+
+    steps:
+      - name: Checkout keploy
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Build keploy from this branch
+        run: |
+          # keploy's own module graph is far larger than the sample's, and this
+          # runs first in the same job — leaving it bare would keep the exposure
+          # the sample-side wrap removes.
+          source "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/go-retry.sh"
+          go_retry build -tags=viper_bind_struct -o /usr/local/bin/keploy .
+          keploy --version || true
+
+      - name: Checkout the samples-go repository
+        uses: actions/checkout@v4
+        with:
+          repository: keploy/samples-go
+          path: samples-go
+          # The mux-elasticsearch schema-noise demo mode (env STAMP_CREATED_AT)
+          # lives on this branch until keploy/samples-go#234 merges. Switch back
+          # to `main` once that PR is merged.
+          ref: feat/mux-elasticsearch-schema-noise
+
+      - name: Run schema-noise-detection test (mux-elasticsearch)
+        env:
+          KEPLOY_BIN: /usr/local/bin/keploy
+        run: |
+          cd samples-go/mux-elasticsearch
+          source $GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/golang/mux_elasticsearch_schema_noise/golang-linux.sh

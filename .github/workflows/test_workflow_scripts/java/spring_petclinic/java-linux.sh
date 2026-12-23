@@ -3,6 +3,8 @@
 
 set -Eeuo pipefail
 
+source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_scripts/docker-build-retry.sh"
+source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_scripts/keploy-start-wait.sh"
 section() { echo "::group::$*"; }
 endsec()  { echo "::endgroup::"; }
 
@@ -26,13 +28,26 @@ http_code() {
 
 wait_for_postgres() {
   section "Wait for Postgres readiness"
+  # The official postgres image starts the server before running POSTGRES_DB
+  # creation and entrypoint init scripts. pg_isready returns 0 as soon as the
+  # server accepts connections, which can be *before* the "petclinic" database
+  # exists. To avoid the race we wait for the entrypoint to finish by looking
+  # for its completion log line, then verify the database is queryable.
   for i in {1..120}; do
-    if docker exec mypostgres pg_isready -U petclinic -d petclinic >/dev/null 2>&1; then
-      echo "Postgres is ready."
-      endsec; return 0
+    # The official postgres image runs a TEMP server (which logs the FIRST
+    # "ready to accept connections") to create POSTGRES_DB and run init scripts,
+    # then restarts into the REAL server (the SECOND "ready"). Matching only the
+    # first "ready" races the restart: the temp server already has petclinic so
+    # SELECT 1 passes, the check returns "ready", and the next client immediately
+    # hits "FATAL: the database system is starting up". Require the line at least
+    # twice = the temp server has shut down and the real server is up.
+    if [ "$(docker logs mypostgres 2>&1 | grep -c 'database system is ready to accept connections')" -ge 2 ]; then
+      # Real server up — verify the target DB is queryable right now.
+      if docker exec mypostgres psql -U petclinic -d petclinic -c "SELECT 1" >/dev/null 2>&1; then
+        echo "Postgres is ready and petclinic database is available."
+        endsec; return 0
+      fi
     fi
-    # Fallback probe
-    docker exec mypostgres psql -U petclinic -d petclinic -c "SELECT 1" >/dev/null 2>&1 && { echo "Postgres responded."; endsec; return 0; }
     sleep 1
   done
   echo "::error::Postgres did not become ready in time"
@@ -51,6 +66,36 @@ wait_for_http_port() {
     sleep 1
   done
   echo "::error::App did not open HTTP port on 9966"
+  save_keploy_start_evidence
+  endsec; return 1
+}
+
+wait_for_port_free() {
+  # This job launches the app on the fixed port 9966 four times in sequence
+  # (yaml record, json record, yaml replay, json replay). Stopping keploy with
+  # `sudo kill` only signals keploy; the spring-boot JVM grandchild can still be
+  # closing its :9966 listening socket when the NEXT launch tries to bind it,
+  # and spring does not set SO_REUSEADDR — so the next app dies with
+  # "Port 9966 was already in use" (flaky, worse under loaded runners). Poll the
+  # actual kernel socket state until the port is free before each (re)launch,
+  # reaping a lingering JVM after a short grace so a wedged shutdown can't stall.
+  local port="${1:-9966}"
+  section "Ensure port ${port} is free before (re)launch"
+  local reaped=0
+  for i in $(seq 1 60); do
+    if ! ss -ltn "sport = :${port}" 2>/dev/null | grep LISTEN >/dev/null; then
+      echo "Port ${port} is free."
+      endsec; return 0
+    fi
+    if [[ "$i" -ge 5 && "$reaped" -eq 0 ]]; then
+      echo "Port ${port} still bound after ${i}s; reaping lingering spring-petclinic JVM"
+      sudo pkill -f 'spring-petclinic-rest.*jar' 2>/dev/null || true
+      reaped=1
+    fi
+    sleep 1
+  done
+  echo "::error::Port ${port} still bound after 60s"
+  ss -ltnp "sport = :${port}" 2>/dev/null || true
   endsec; return 1
 }
 
@@ -78,6 +123,27 @@ detect_api_prefix() {
     echo "/api"; return 0
   fi
   echo ""
+  return 1
+}
+
+run_maven_build() {
+  : > mvn_build.log
+
+  for attempt in 1 2 3; do
+    if {
+      echo "===== Maven build attempt ${attempt}/3 ====="
+      mvn -B -U clean install -Dmaven.test.skip=true
+    } 2>&1 | tee -a mvn_build.log; then
+      return 0
+    fi
+
+    echo "Maven build failed on attempt ${attempt}/3. Retrying after backoff; if this keeps failing, review mvn_build.log for the underlying error."
+    if [[ "$attempt" -lt 3 ]]; then
+      sleep $((attempt * 10))
+    fi
+  done
+
+  echo "::error::Maven build failed after 3 attempts. Review mvn_build.log for the underlying error, fix the build, and rerun the workflow."
   return 1
 }
 
@@ -593,11 +659,17 @@ send_request() {
   # Run the user's transaction logic
   run_transactions
 
-  # Let keploy persist, then stop it
+  # Let keploy persist, then stop it and its JVM child deterministically.
   sleep 10
   echo "$kp_pid Keploy PID"
   echo "Killing keploy"
   sudo kill "$kp_pid" 2>/dev/null || true
+  # Wait for keploy to exit gracefully, then reap the spring-boot JVM grandchild
+  # and hard-kill keploy as a fallback, so port 9966 is actually released before
+  # the next launch rather than depending on incidental latency.
+  for _ in $(seq 1 15); do kill -0 "$kp_pid" 2>/dev/null || break; sleep 1; done
+  sudo pkill -f 'spring-petclinic-rest.*jar' 2>/dev/null || true
+  sudo kill -9 "$kp_pid" 2>/dev/null || true
 }
 
 # ----- main -----
@@ -610,6 +682,7 @@ git checkout petclinic-script
 endsec
 
 section "Start Postgres"
+docker_pull_retry postgres:latest
 docker run -d --name mypostgres -e POSTGRES_USER=petclinic -e POSTGRES_PASSWORD=petclinic \
   -e POSTGRES_DB=petclinic -p 5432:5432 postgres:latest
 wait_for_postgres
@@ -625,36 +698,35 @@ endsec
 # Clean once (keep artifacts across iterations)
 sudo rm -rf keploy/
 
-for i in 1; do
-  section "Record iteration $i"
+do_record_iteration() {
+  local i="$1"
+  local extra_flags="${2:-}"
+  local label="${extra_flags:+_json}"
+  local app_name="javaApp_${i}${label}"
+  section "Record iteration $i${label:+ (json)}"
 
-  # Build app (captured to log)
-  mvn clean install -Dmaven.test.skip=true | tee -a mvn_build.log
+  run_maven_build
 
-  app_name="javaApp_${i}"
+  wait_for_port_free 9966
 
-  # Start keploy in background, capture PID
-  "$RECORD_BIN" record \
+  # shellcheck disable=SC2086
+  "$RECORD_BIN" record $extra_flags \
     -c 'java -jar target/spring-petclinic-rest-3.0.2.jar' \
     > "${app_name}.txt" 2>&1 &
-  KEPLOY_PID=$!
+  local KEPLOY_PID=$!
 
-  # Drive traffic and stop keploy
+  # The app starts once keploy's agent is ready: its wait, with its full
+  # budget, starts there (keploy-start-wait.sh).
+  await_agent_ready "${app_name}.txt" "$KEPLOY_PID" || exit 1
   send_request "$KEPLOY_PID"
 
-  # Wait for keploy exit and capture code
   set +e
   wait "$KEPLOY_PID"
-  rc=$?
+  local rc=$?
   set -e
   echo "Record exit code: $rc"
-  [[ $rc -ne 0 ]] && echo "::warning::Keploy record exited non-zero (iteration $i)"
+  [[ $rc -ne 0 ]] && echo "::warning::Keploy record exited non-zero (iteration $i${label:+ json})"
 
-  # Quick sanity: ensure something was written
-  echo "== keploy artifacts after record =="
-  find ./keploy -maxdepth 3 -type f | wc -l || true
-
-  # Surface issues from record logs
   if grep -q "WARNING: DATA RACE" "${app_name}.txt"; then
     echo "::error::Data race detected in ${app_name}.txt"
     cat "${app_name}.txt"
@@ -666,8 +738,39 @@ for i in 1; do
   fi
 
   endsec
-  echo "Recorded test case and mocks for iteration ${i}"
+  echo "Recorded test case and mocks for iteration ${i}${label:+ (json)}"
+}
+
+for i in 1; do
+  do_record_iteration "$i"
 done
+
+# shellcheck disable=SC1091
+source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_scripts/json-pass-helpers.sh"
+
+if json_pass_supported; then
+  # State-bleed guard. The yaml record pass populated postgres with rows
+  # whose IDs/timestamps/sequences depend on the empty-DB starting state.
+  # Recording the same client traffic again with a non-empty DB would
+  # capture a different set of "expected" responses (409 conflicts on
+  # re-creates, advanced sequence values, etc.) — which then fail at
+  # replay time when the DB starts fresh again. Reset postgres to the
+  # same starting state the yaml pass had so the json testset captures
+  # the same testcases, just in a different on-disk encoding.
+  section "Reset Postgres before json record pass"
+  docker rm -f mypostgres
+  docker_pull_retry postgres:latest
+  docker run -d --name mypostgres -e POSTGRES_USER=petclinic -e POSTGRES_PASSWORD=petclinic \
+    -e POSTGRES_DB=petclinic -p 5432:5432 postgres:latest
+  wait_for_postgres
+  docker cp ./src/main/resources/db/postgresql/initDB.sql mypostgres:/initDB.sql
+  docker exec mypostgres psql -U petclinic -d petclinic -f /initDB.sql
+  endsec
+
+  for i in 1; do
+    do_record_iteration "$i" "--storage-format json"
+  done
+fi
 
 sleep 5
 
@@ -678,11 +781,13 @@ docker rm mypostgres || true
 echo "Postgres stopped - Keploy should now use mocks for database interactions"
 endsec
 
+wait_for_port_free 9966
+
 section "Replay"
 set +e
 "$REPLAY_BIN" test \
   -c 'java -jar target/spring-petclinic-rest-3.0.2.jar' \
-  --delay 20 --api-timeout 200 \
+  --delay 20 --api-timeout 60 \
   2>&1 | tee test_logs.txt
 REPLAY_RC=$?
 set -e
@@ -719,21 +824,56 @@ fi
 echo "Using reports from: $RUN_DIR"
 
 all_passed=true
+# found_any, because the glob falls through to `continue` when RUN_DIR holds no
+# yaml reports at all. This branch is the only gate that can fail it: the
+# REPLAY_RC check below downgrades a non-zero replay to a ::warning::, so with
+# an empty RUN_DIR the lane printed "All tests passed" and exited 0 having
+# scanned nothing. Eight sibling report loops in this tree already ship this
+# guard.
+found_any=false
 for rpt in "$RUN_DIR"/test-set-*-report.yaml; do
   [[ -f "$rpt" ]] || continue
+  found_any=true
   status=$(awk '/^status:/{print $2; exit}' "$rpt")
   echo "Test status for $(basename "$rpt"): ${status:-<missing>}"
   [[ "$status" == "PASSED" ]] || all_passed=false
 done
 endsec
 
-if [[ "$all_passed" == "true" ]]; then
-  if [[ $REPLAY_RC -ne 0 ]]; then
-      echo "::warning::Replay exited with code $REPLAY_RC but all tests passed. Ignoring exit code."
-  fi
-  echo "All tests passed"
-  exit 0
+if [[ "$found_any" != "true" ]]; then
+  echo "::error::No test-set report files found in $RUN_DIR"
+  exit 1
 fi
 
-echo "::error::Some tests failed or replay exited non-zero"
-exit 1
+if [[ "$all_passed" != "true" ]]; then
+  echo "::error::Some tests failed or replay exited non-zero"
+  exit 1
+fi
+
+if [[ $REPLAY_RC -ne 0 ]]; then
+    echo "::warning::Replay exited with code $REPLAY_RC but all tests passed. Ignoring exit code."
+fi
+
+if json_pass_supported; then
+  wait_for_port_free 9966
+
+  section "Replay (json)"
+  set +e
+  "$REPLAY_BIN" test --storage-format json \
+    -c 'java -jar target/spring-petclinic-rest-3.0.2.jar' \
+    --delay 20 --api-timeout 60 \
+    2>&1 | tee test_logs_json.txt
+  REPLAY_RC_JSON=$?
+  set -e
+  echo "Replay (json) exit code: $REPLAY_RC_JSON"
+  endsec
+
+  if ! json_scan_reports; then
+    cat test_logs_json.txt
+    exit 1
+  fi
+  echo "All tests passed (yaml + json)"
+else
+  echo "All tests passed (yaml only — json pass skipped for compat-matrix cell)"
+fi
+exit 0

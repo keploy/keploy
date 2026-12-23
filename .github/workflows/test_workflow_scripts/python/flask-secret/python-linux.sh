@@ -1,6 +1,7 @@
 #!/bin/bash
 
 source $GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/test-iid.sh
+source $GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/keploy-start-wait.sh
 
 # Function to cleanup any remaining keploy processes
 cleanup_keploy() {
@@ -23,40 +24,85 @@ cleanup_keploy() {
 # Set trap to cleanup on script exit
 trap cleanup_keploy EXIT
 
+wait_for_health() {
+    local mode="$1"
+    for attempt in {1..40}; do
+        if curl -fsS --max-time 5 http://127.0.0.1:8000/health >/dev/null; then
+            echo "App started for mode: $mode"
+            return 0
+        fi
+        echo "Waiting for app health for mode $mode (attempt $attempt/40)"
+        sleep 3
+    done
+
+    echo "::error::App health endpoint did not become ready within 120 seconds for mode: $mode"
+    save_keploy_start_evidence
+    cleanup_keploy
+    return 1
+}
+
+wait_for_port_free() {
+    # The app (python3 main.py) is relaunched on the fixed port 8000 for every
+    # record/replay cycle. keploy is stopped between cycles, but the flask child
+    # can still be holding :8000 when the next launch tries to bind it, so the
+    # app dies at startup with "Address already in use" ->
+    # "user application terminated unexpectedly" (flaky, worse under load). Poll
+    # the actual socket state until the port is free before each (re)launch,
+    # reaping a lingering app after a short grace so a wedged shutdown can't stall.
+    local port="${1:-8000}"
+    for i in $(seq 1 60); do
+        if ! ss -ltn "sport = :${port}" 2>/dev/null | grep -q LISTEN; then
+            return 0
+        fi
+        if [ "$i" -ge 5 ]; then
+            sudo pkill -f 'python3 main.py' 2>/dev/null || true
+        fi
+        sleep 1
+    done
+    echo "::error::Port ${port} still bound after 60s"
+    ss -ltnp "sport = :${port}" 2>/dev/null || true
+    return 1
+}
+
 # Add coverage to requirements.txt
 echo "coverage" >> requirements.txt
 
 # Install dependencies
-pip3 install -r requirements.txt
+python -m pip install -r requirements.txt
 
 rm -rf keploy.yml
 
 # Database migrations
-$RECORD_BIN config --generate
+# The step above removed any config, so this always generates; the guard is
+# here so the line stays correct if that removal is ever dropped.
+[ -f keploy.yml ] || $RECORD_BIN config --generate
 rm -rf keploy/  # Clean old test data
 sleep 5  # Allow time for configuration changes
 
 send_request(){
     mode="$1"
 
+    # The app starts once keploy's agent is ready: its wait, with its full
+    # budget, starts there (keploy-start-wait.sh). keploy, in the
+    # foreground, writes its PID to ${app_name}.pid (exec_noting_pid), so a
+    # keploy that exits first fails the wait at once.
+    # Stopped as on the app's wait's failure: nothing else stops it.
+    await_agent_ready "${app_name}.txt" "@${app_name}.pid" || { cleanup_keploy; return 1; }
     # wait for app to be ready
     sleep 10
-    until curl -fsS http://127.0.0.1:8000/health >/dev/null; do
-        sleep 3
-    done
-    echo "App started for mode: $mode"
+    wait_for_health "$mode" || return 1
 
     if [ "$mode" = "astro" ]; then
-        curl -sS http://127.0.0.1:8000/astro >/dev/null
+        curl -fsS --max-time 10 http://127.0.0.1:8000/astro >/dev/null || return 1
     elif [ "$mode" = "secrets" ]; then
         for ep in secret1 secret2 secret3; do
             echo "GET /$ep"
-            curl -sS "http://127.0.0.1:8000/$ep" >/dev/null
+            curl -fsS --max-time 10 "http://127.0.0.1:8000/$ep" >/dev/null || return 1
         done
     else # This handles the "misc" case
         for ep in jwtlab curlmix cdn; do
             echo "GET /$ep"
-            curl -sS "http://127.0.0.1:8000/$ep" >/dev/null
+            curl -fsS --max-time 10 "http://127.0.0.1:8000/$ep" >/dev/null || return 1
         done
     fi
 
@@ -98,12 +144,21 @@ send_request(){
 # --- Record cycles for secret endpoints (2 sets, unchanged behavior) ---
 for i in 1 2; do
     app_name="flaskSecret_${i}"
+    # Emptied and removed first: the driver waits for this run's ready line
+    # in the log, and for this run's keploy by the PID file.
+    : >"${app_name}.txt"
+    rm -f "${app_name}.pid"
     send_request "secrets" &
-    $RECORD_BIN record -c "python3 main.py" --metadata "suite=secrets,run=$i" 2>&1 | tee ${app_name}.txt
+    request_pid=$!
+    wait_for_port_free 8000 || true
+    exec_noting_pid "${app_name}.pid" $RECORD_BIN record -c "python3 main.py" --metadata "suite=secrets,run=$i" 2>&1 | tee ${app_name}.txt
     if grep "ERROR" "${app_name}.txt"; then exit 1; fi
     if grep "WARNING: DATA RACE" "${app_name}.txt"; then exit 1; fi
     sleep 5
-    wait
+    if ! wait "$request_pid"; then
+        echo "::error::Request driver failed while recording secrets iteration ${i}"
+        exit 1
+    fi
     echo "Recorded test case and mocks for iteration ${i}"
 done
 
@@ -114,12 +169,21 @@ sleep 5
 
 # --- Record cycle for the new /astro endpoint (its own test set) ---
 app_name="flaskAstro"
+# Emptied and removed first: the driver waits for this run's ready line
+# in the log, and for this run's keploy by the PID file.
+: >"${app_name}.txt"
+rm -f "${app_name}.pid"
 send_request "astro" &
-$RECORD_BIN record -c "python3 main.py" --metadata "suite=astro,endpoint=/astro" 2>&1 | tee ${app_name}.txt
+request_pid=$!
+wait_for_port_free 8000 || true
+exec_noting_pid "${app_name}.pid" $RECORD_BIN record -c "python3 main.py" --metadata "suite=astro,endpoint=/astro" 2>&1 | tee ${app_name}.txt
 if grep "ERROR" "${app_name}.txt"; then exit 1; fi
 if grep "WARNING: DATA RACE" "${app_name}.txt"; then exit 1; fi
 sleep 5
-wait
+if ! wait "$request_pid"; then
+    echo "::error::Request driver failed while recording astro"
+    exit 1
+fi
 echo "Recorded astro test case and mocks"
 
 echo "Shutting down flask before test mode..."
@@ -137,6 +201,7 @@ else
 fi
 
 # Testing phase
+wait_for_port_free 8000 || true
 $REPLAY_BIN test -c "python3 main.py" --delay 10 2>&1 | tee test_logs.txt
 if grep "ERROR" "test_logs.txt"; then exit 1; fi
 if grep "WARNING: DATA RACE" "test_logs.txt"; then exit 1; fi
@@ -177,6 +242,7 @@ fi
 
 # Run test with config path pointing to the new location
 echo "Running test with --config-path $CONFIG_TEST_DIR"
+wait_for_port_free 8000 || true
 $REPLAY_BIN test -c "python3 main.py" --delay 10 --config-path "$CONFIG_TEST_DIR" 2>&1 | tee config_path_test_logs.txt
 
 # Check if keploy.yml was created in the original location (should NOT happen)
@@ -219,6 +285,7 @@ echo "Removing astro test-set-2 to focus normalize on secret sets"
 rm -rf keploy/test-set-2
 
 echo "Running test again, this will fail as expected"
+wait_for_port_free 8000 || true
 $REPLAY_BIN test -c "python3 main.py" --delay 10 2>&1 | tee test_logs_fail.txt
 
 echo "Running the normalize command"
@@ -226,6 +293,7 @@ $REPLAY_BIN normalize 2>&1 | tee normalize_logs.txt
 if grep "ERROR" "normalize_logs.txt"; then exit 1; fi
 
 echo "Running test again, this time it will pass"
+wait_for_port_free 8000 || true
 $REPLAY_BIN test -c "python3 main.py" --delay 10 2>&1 | tee test_logs_pass.txt
 if grep "ERROR" "test_logs_pass.txt"; then exit 1; fi
 
@@ -259,8 +327,14 @@ rm -rf keploy
 
 # Record the "misc" endpoints as a new test suite
 app_name="flaskMisc"
+# Emptied and removed first: the driver waits for this run's ready line
+# in the log, and for this run's keploy by the PID file.
+: >"${app_name}.txt"
+rm -f "${app_name}.pid"
 send_request "misc" &
-$RECORD_BIN record -c "python3 main.py" --metadata "suite=misc" 2>&1 | tee ${app_name}.txt
+request_pid=$!
+wait_for_port_free 8000 || true
+exec_noting_pid "${app_name}.pid" $RECORD_BIN record -c "python3 main.py" --metadata "suite=misc" 2>&1 | tee ${app_name}.txt
 if grep "ERROR" "${app_name}.txt"; then
     echo "Error found in misc recording..."
     cat "${app_name}.txt"
@@ -272,8 +346,34 @@ if grep "WARNING: DATA RACE" "${app_name}.txt"; then
     exit 1
 fi
 sleep 5
-wait
+if ! wait "$request_pid"; then
+    echo "::error::Request driver failed while recording misc"
+    exit 1
+fi
 echo "Recorded misc test case and mocks"
+
+# shellcheck disable=SC1091
+source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_scripts/json-pass-helpers.sh"
+
+if json_pass_supported; then
+    app_name="flaskMisc_json"
+    # Emptied and removed first: the driver waits for this run's ready line
+    # in the log, and for this run's keploy by the PID file.
+    : >"${app_name}.txt"
+    rm -f "${app_name}.pid"
+    send_request "misc" &
+    request_pid=$!
+    wait_for_port_free 8000 || true
+    exec_noting_pid "${app_name}.pid" $RECORD_BIN record --storage-format json -c "python3 main.py" --metadata "suite=misc" 2>&1 | tee ${app_name}.txt
+    if grep "ERROR" "${app_name}.txt"; then exit 1; fi
+    if grep "WARNING: DATA RACE" "${app_name}.txt"; then exit 1; fi
+    sleep 5
+    if ! wait "$request_pid"; then
+        echo "::error::Request driver failed while recording misc (json)"
+        exit 1
+    fi
+    echo "Recorded misc test case and mocks (json)"
+fi
 
 # Sanitize the newly created test cases
 $RECORD_BIN sanitize 2>&1 | tee sanitize_logs_misc.txt
@@ -285,6 +385,7 @@ fi
 
 # Final testing phase
 echo "Running test on the new 'misc' test suite..."
+wait_for_port_free 8000 || true
 $REPLAY_BIN test -c "python3 main.py" --delay 10 2>&1 | tee final_test_logs.txt
 if grep "ERROR" "final_test_logs.txt"; then
     echo "Error found in final test run..."
@@ -347,12 +448,29 @@ else
     fi
 fi
 
-# Check the overall test status and exit accordingly
-if [ "$final_test_passed" = true ]; then
-    echo "All final tests passed successfully!"
-    exit 0
-else
+if [ "$final_test_passed" != true ]; then
     echo "The final test run failed."
     cat "final_test_logs.txt"
     exit 1
 fi
+
+if json_pass_supported; then
+    wait_for_port_free 8000 || true
+    $REPLAY_BIN test --storage-format json -c "python3 main.py" --delay 10 2>&1 | tee final_test_logs_json.txt
+    if grep "ERROR" "final_test_logs_json.txt"; then
+        cat final_test_logs_json.txt
+        exit 1
+    fi
+    if grep "WARNING: DATA RACE" "final_test_logs_json.txt"; then
+        cat final_test_logs_json.txt
+        exit 1
+    fi
+    if ! json_scan_reports; then
+        cat final_test_logs_json.txt
+        exit 1
+    fi
+    echo "All final tests passed successfully (yaml + json)!"
+else
+    echo "All final tests passed successfully (yaml only)!"
+fi
+exit 0

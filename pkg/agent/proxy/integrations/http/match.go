@@ -1,22 +1,46 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
+	"mime"
+	"net"
 	"net/http"
 	"net/url"
+	"reflect"
+	"regexp"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
 
 	"github.com/agnivade/levenshtein"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/schemanoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
+	"go.keploy.io/server/v3/pkg/envrewrite"
+	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
+
+// flakyHeaders is retained for this package's tests, which enumerate the list.
+// models.FlakyHeaders is the definition; production code here reaches it via
+// flakyHeaderNoise().
+var flakyHeaders = models.FlakyHeaders
 
 type req struct {
 	method string
@@ -24,88 +48,3529 @@ type req struct {
 	header http.Header
 	body   []byte
 	raw    []byte
+	// client is the connection the call came on, watched for its end while
+	// a heavy call waits and is matched (admit); nil for none.
+	client net.Conn
+	// encoded is the body as the client sent it, before its Content-Encoding
+	// was undone into body; nil when it had none.
+	encoded []byte
+	// arrived is when keploy had read the whole request (zero: unknown):
+	// the app sent it, and read whatever clock it carries, no later.
+	arrived time.Time
+	// tls is true when the live outgoing HTTP request arrived over a TLS
+	// connection (dstCfg.TLSCfg != nil, *tls.Conn, or explicit https scheme).
+	tls bool
+	// headerValueOnly holds lowercased header names whose values are ignored
+	// when present on both recorded and live requests while presence remains
+	// strictly enforced (populated from RequestNoise.HeaderValueOnly with zero
+	// extra per-request allocation).
+	headerValueOnly map[string]bool
+	// written is, for a call of another parser that the learn step decides
+	// (LearnMatch), the answer that parser writes for a recording the learn
+	// step serves it: it may write another one than the learn step gives it
+	// (SQS sets a send's digests over the message sent), or none (nil),
+	// which the learn step asks before it takes the recording, and then
+	// refuses it. nil written: the answer served is the one written. The
+	// learn step states its view of a serve with the answer written
+	// (servedExchange).
+	written func(served *models.Mock) *models.Mock
 }
 
-func (h *HTTP) match(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise map[string][]string) (bool, *models.Mock, error) {
+// sentBody is the body as the client sent it: what a hash of the payload
+// it sent (x-amz-content-sha256) is a hash of.
+func (r *req) sentBody() []byte {
+	if r.encoded != nil {
+		return r.encoded
+	}
+	return r.body
+}
+
+// matchDiag captures where the match cascade stopped when no mock matched, so
+// the mismatch report can tell the user WHICH stage ruled everything out and
+// diff the live request against the candidates that were still alive there —
+// instead of the canned "headers or body differ".
+type matchDiag struct {
+	phase         string         // models.MatchPhase* constant
+	keptOnly      bool           // exact-URL schema matched only kept-for-repeats recordings (do not fall back to autoURLDynamic)
+	candidates    int            // HTTP mocks considered
+	schemaMatched []*models.Mock // candidates alive after schema match (nil if none)
+	// pool is the FULL set match() walked for this attempt (per-test mocks in
+	// window + session mocks, filtered to HTTP) — the literal "compared set".
+	// len(pool) == candidates by construction.
+	//
+	// It exists so the destination-scope diagnostic can answer "did anything
+	// we compared even target this upstream?" on EVERY miss, including the
+	// schema-survivor paths where buildHTTPMismatchReport deliberately does
+	// not reload the pool (it diffs against the survivors instead). Without
+	// it, an out-of-scope call whose method+path happens to schema-match an
+	// application mock — the shared paths, /health, /metrics, /oauth/token,
+	// on a different host — was the ONE case the diagnostic could not see,
+	// and precisely the case where a closest-mock diff against another
+	// upstream is most confusing.
+	//
+	// Carrying the slice out costs one pointer copy on the miss path and
+	// changes nothing about matching: it is a reference to a set match() has
+	// already finished with, attached to a struct only ever built on the
+	// no-match return.
+	pool []*models.Mock
+	// variable is the evidence of a mock that fits the call but whose
+	// variables do not hold (proven switch; see variables.go): the miss is
+	// reported as that, whatever else the cascade found.
+	variable *varProblem
+	// live is where the live request went, set under the proven switch
+	// (strict.go), so the report can name a destination that differs.
+	live *destination
+	// closest and differs are, under the proven switch, the recording the
+	// strict comparison found closest to the call and the fields in which
+	// it differs (strictServe): the report diffs against that, with those.
+	closest *models.Mock
+	differs []strictField
+	// answered is, under exact serving, a stateful walk's miss: each
+	// recording of the call the walk holds has answered (answeredSequence),
+	// and the report says so, whatever else the cascade found.
+	answered *answeredSequence
+}
+
+// match returns (matched, mock, diag, err). diag is non-nil only when
+// matched is false and no error occurred. userBodyNoise carries the user's
+// test.globalNoise body bucket (root-relative dotted paths, lowercased) so
+// manual noise config participates in mock matching with the same vocabulary
+// as response assertions.
+func (h *HTTP) match(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
+	return h.matchOf(ctx, input, mockDb, nil, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, statefulMocks, mockCorrelation)
+}
+
+// matchOf is match reading mockDb, held to the call from base
+// (integrations.HoldToRound), or base itself: the strict pass's index of a
+// staging generation is kept for base (strictIndexed). A nil base keeps none.
+func (h *HTTP) matchOf(ctx context.Context, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
+	return h.matchServing(ctx, nil, input, mockDb, base, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, statefulMocks, mockCorrelation)
+}
+
+// matchServing is matchOf for the match that serves the call (decodeHTTP's
+// replay), noting in how, when it is not nil, how matchCascade served it
+// (servedAs). The matcher's other reads of the store, which only diagnose a
+// call (ownCall, answeredMatch), pass none, so nothing they match is
+// reported as served.
+func (h *HTTP) matchServing(ctx context.Context, how *servedAs, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
+	ctx = context.WithValue(ctx, statefulMocksKey{}, statefulMocks)
+	ok, stub, diag, err := h.matchCascade(ctx, how, input, mockDb, base, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, statefulMocks, mockCorrelation)
+	if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+		// Only its client's end (admit) cancels a match its caller's
+		// context still runs.
+		err = errClientGone
+	}
+	if diag != nil && provenswitch.On() {
+		// Under the proven switch a miss names where the call went too
+		// (strict.go), so its report can name a destination that differs.
+		live := liveDestination(ctx, input)
+		diag.live = &live
+	}
+	if err == nil && integrations.HasCallOutcomeRecorder(mockDb) {
+		if ok && stub != nil {
+			integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+				Kind:     models.HTTP,
+				Matched:  true,
+				MockName: stub.Name,
+			})
+		} else if !ok {
+			closest := ""
+			if diag != nil && diag.closest != nil {
+				closest = diag.closest.Name
+			}
+			integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+				Kind:                models.HTTP,
+				Matched:             false,
+				ClosestMock:         closest,
+				ClosestResidentOnly: integrations.WindowMissAnnotation(mockDb, models.HTTP) != "",
+			})
+		}
+	}
+	return ok, stub, diag, err
+}
+
+// statefulMocksKey carries, on a match's context, whether stateful mocks are
+// on for it (models.OutgoingOptions.DisableStatefulMocks), for updateMock.
+type statefulMocksKey struct{}
+
+// keepForRepeatsKey marks, on a claim's context, a match made by the
+// exact-body pass, which may keep a per-test recording for its test's
+// byte-identical repeats (updateMock).
+type keepForRepeatsKey struct{}
+
+// ownedKey carries, on a match's context, whether a per-test recording is the
+// open test's own (openTestOwner), for updateMock.
+type ownedKey struct{}
+
+// storeKey carries, in a match's context, the store the match reads
+// (storeOf), for a debug line of a pass that is handed the pool alone.
+type storeKey struct{}
+
+// openAtStopOnlyKey marks, on a match's context, decodeHTTP's last-resort
+// fallback pass that considers only HTTP mocks recorded with Fault.OpenAtStop.
+// When unset (every primary match), OpenAtStop mocks are left out of the
+// candidate set so they never compete with or shadow answered mocks.
+type openAtStopOnlyKey struct{}
+
+func openAtStopOnly(ctx context.Context) bool {
+	v, _ := ctx.Value(openAtStopOnlyKey{}).(bool)
+	return v
+}
+
+// absentHeaderFallbackOnlyKey marks, on a match's context, decodeHTTP's
+// opt-in Pass-1 guarded absent-header-key fallback pass (off by default).
+// It runs strictly AFTER primary strict passes (exact, dynamic-ID, giant
+// coarse, env-rewrite, S12 background), AnswerRepeatRead, session
+// tryReadThrough, and open-at-stop have all missed with zero strict schema
+// survivors, and never under KEPLOY_PROVEN=1 or expectContinueRefusedOnly.
+type absentHeaderFallbackOnlyKey struct{}
+
+func absentHeaderFallbackOnly(ctx context.Context) bool {
+	v, _ := ctx.Value(absentHeaderFallbackOnlyKey{}).(bool)
+	return v
+}
+
+// isOpenAtStop reports whether m is a recording of a call still waiting for
+// its answer when the recording stopped: for its first byte, or, with
+// Fault.AfterHead, for the rest of its body after the head (and any BodyBytes
+// delivered before the upstream went quiet), which m's response holds.
+func isOpenAtStop(m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	f := m.FaultOf()
+	return f != nil && f.OpenAtStop
+}
+
+// filterOpenAtStop keeps only elements of mocks whose OpenAtStop state matches
+// wantOpen.
+func filterOpenAtStop(mocks []*models.Mock, wantOpen bool) []*models.Mock {
+	var out []*models.Mock
+	for _, m := range mocks {
+		if m != nil && isOpenAtStop(m) == wantOpen {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// openAtStopIndex indexes HTTP recordings with Fault.OpenAtStop under a single
+// constant key so hasOpenAtStopHTTPMocks can check presence in O(1) without
+// scanning or caching pointers to per-test store views.
+var openAtStopIndex = &integrations.MockIndex{Keys: openAtStopIndexKeys}
+
+func openAtStopIndexKeys(m *models.Mock) []string {
+	if m == nil || m.Kind != models.HTTP || !isOpenAtStop(m) {
+		return nil
+	}
+	return []string{"1"}
+}
+
+// expectContinueRefusedOnlyKey marks, on a match's context, decodeHTTP's
+// pre-continue headers-only probe that considers only HTTP mocks whose
+// Expect: 100-continue handshake was refused with a final response (e.g. 413)
+// so no request body was sent. When unset, refused mocks are excluded from
+// primary post-body matching so they cannot shadow accepted uploads.
+type expectContinueRefusedOnlyKey struct{}
+
+func expectContinueRefusedOnly(ctx context.Context) bool {
+	v, _ := ctx.Value(expectContinueRefusedOnlyKey{}).(bool)
+	return v
+}
+
+// isExpectContinueRefused reports whether m is an HTTP mock recorded when the
+// client sent Expect: 100-continue with a body and the server answered without
+// sending 100 Continue (a final status >= 300 refusal, or an answer-before-body
+// 2xx explicitly stamped with MetadataExpectContinueRefused).
+func isExpectContinueRefused(m *models.Mock) bool {
+	if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+		return false
+	}
+	if m.Spec.Metadata[models.MetadataExpectContinueRefused] == "true" {
+		return true
+	}
+	// Compatibility fallback for older or hand-authored mocks that lack the
+	// explicit metadata flag: Expect: 100-continue + positive Content-Length +
+	// empty recorded body + final refusal status >= 300.
+	if m.Spec.HTTPResp == nil || m.Spec.HTTPResp.StatusCode < http.StatusMultipleChoices {
+		return false
+	}
+	if len(m.Spec.HTTPReq.Body) > 0 || len(m.Spec.HTTPReq.BodyRaw) > 0 || m.Spec.HTTPReq.BodyRef.Path != "" || m.Spec.HTTPReq.Binary != "" {
+		return false
+	}
+	var hasExpect100, hasPosCL bool
+	for k, v := range m.Spec.HTTPReq.Header {
+		switch strings.ToLower(k) {
+		case "expect":
+			hasExpect100 = hasToken([]byte(v), "100-continue")
+		case "content-length":
+			if n, err := contentLengthValue(strings.TrimSpace(v)); err == nil && n > 0 {
+				hasPosCL = true
+			}
+		}
+	}
+	return hasExpect100 && hasPosCL
+}
+
+// sameExpectContinueFraming verifies that a live Expect: 100-continue request
+// has the same body framing (chunked vs identical Content-Length, unless
+// Content-Length is explicitly configured as header noise) as a refused mock.
+// This prevents a small upload (Content-Length: 16) from matching a large
+// refused mock (Content-Length: 65536) on the same path.
+func sameExpectContinueFraming(input *req, m *models.Mock, headerNoise map[string][]string) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	clNoise := false
+	for k, pats := range headerNoise {
+		if strings.EqualFold(k, "content-length") && len(pats) == 0 {
+			clNoise = true
+			break
+		}
+	}
+	liveTE := strings.ToLower(strings.TrimSpace(input.header.Get("Transfer-Encoding")))
+	liveChunked := strings.Contains(liveTE, "chunked")
+	liveCL := strings.TrimSpace(input.header.Get("Content-Length"))
+
+	var recTE, recCL, recExpect string
+	for k, v := range m.Spec.HTTPReq.Header {
+		switch strings.ToLower(k) {
+		case "transfer-encoding":
+			recTE = strings.ToLower(strings.TrimSpace(v))
+		case "content-length":
+			recCL = strings.TrimSpace(v)
+		case "expect":
+			recExpect = strings.ToLower(strings.TrimSpace(v))
+		}
+	}
+	// Go's http.ReadRequest strips Transfer-Encoding from req.Header on
+	// accepted chunked requests (leaving both recTE and recCL empty while
+	// Expect: 100-continue remains). Treat an Expect: 100-continue mock with
+	// no Content-Length as chunked so accepted-then-refused chunked uploads
+	// match framing identically to live chunked headers.
+	recChunked := strings.Contains(recTE, "chunked") ||
+		(recCL == "" && (m.Spec.Metadata[models.MetadataExpectContinueRefused] == "true" || strings.Contains(recExpect, "100-continue")))
+	if liveChunked != recChunked {
+		return false
+	}
+	if liveChunked || clNoise {
+		return true
+	}
+	return liveCL == recCL
+}
+
+// filterHTTPExpectContinueRefused keeps only refused Expect: 100-continue HTTP
+// mocks (not OpenAtStop) whose framing matches input.
+func filterHTTPExpectContinueRefused(mocks []*models.Mock, input *req, headerNoise map[string][]string) []*models.Mock {
+	var out []*models.Mock
+	for _, m := range mocks {
+		if m == nil || m.Kind != models.Kind(models.HTTP) || isOpenAtStop(m) || !isExpectContinueRefused(m) {
+			continue
+		}
+		if !sameExpectContinueFraming(input, m, headerNoise) {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// filterNotExpectContinueRefused drops refused Expect: 100-continue HTTP mocks
+// from a candidate pool.
+func filterNotExpectContinueRefused(mocks []*models.Mock) []*models.Mock {
+	var out []*models.Mock
+	for _, m := range mocks {
+		if m != nil && !isExpectContinueRefused(m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// expectContinueRefusedIndex indexes refused Expect: 100-continue HTTP mocks
+// under a constant key so hasExpectContinueRefusedHTTPMocks runs in O(1).
+var expectContinueRefusedIndex = &integrations.MockIndex{Keys: expectContinueRefusedIndexKeys}
+
+func expectContinueRefusedIndexKeys(m *models.Mock) []string {
+	if !isExpectContinueRefused(m) || isOpenAtStop(m) {
+		return nil
+	}
+	return []string{"1"}
+}
+
+// hasExpectContinueRefusedHTTPMocks reports whether mockDb currently holds at
+// least one refused Expect: 100-continue HTTP mock.
+func (h *HTTP) hasExpectContinueRefusedHTTPMocks(mockDb integrations.MockMemDb) bool {
+	if mockDb == nil {
+		return false
+	}
+	if pr, ok1 := mockDb.(integrations.PerTestKeyRanger); ok1 {
+		if sr, ok2 := mockDb.(integrations.SessionKeyReader); ok2 {
+			found := false
+			stop := func(*models.Mock) bool {
+				found = true
+				return false
+			}
+			if err := pr.RangePerTestMocksWithKey(expectContinueRefusedIndex, "1", stop); err == nil {
+				if found {
+					return true
+				}
+				if err := sr.RangeSessionMocksWithKey(expectContinueRefusedIndex, "1", stop); err == nil {
+					if found {
+						return true
+					}
+					if !provenswitch.On() && integrations.S12Background(mockDb) {
+						for _, m := range integrations.Background(mockDb, models.HTTP) {
+							if m != nil && !isOpenAtStop(m) && isExpectContinueRefused(m) {
+								return true
+							}
+						}
+					}
+					return false
+				}
+			}
+		}
+	}
+	if filtered, err := mockDb.GetPerTestMocksInWindow(); err == nil {
+		for _, m := range filtered {
+			if m != nil && m.Kind == models.HTTP && !isOpenAtStop(m) && isExpectContinueRefused(m) {
+				return true
+			}
+		}
+	}
+	//nolint:staticcheck // SA1019: union of startup + session is the intended reusable pool.
+	if unfiltered, err := mockDb.GetSessionMocks(); err == nil {
+		for _, m := range unfiltered {
+			if m != nil && m.Kind == models.HTTP && !isOpenAtStop(m) && isExpectContinueRefused(m) {
+				return true
+			}
+		}
+	}
+	if !provenswitch.On() && integrations.S12Background(mockDb) {
+		for _, m := range integrations.Background(mockDb, models.HTTP) {
+			if m != nil && !isOpenAtStop(m) && isExpectContinueRefused(m) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasOpenAtStopHTTPMocks reports whether mockDb currently holds at least one
+// HTTP mock recorded with Fault.OpenAtStop. On stores supporting keyed reads
+// (every real MockManager and scoped view), it checks openAtStopIndex in O(1)
+// with zero whole-store reads and zero pointer retention.
+func (h *HTTP) hasOpenAtStopHTTPMocks(mockDb integrations.MockMemDb) bool {
+	if mockDb == nil {
+		return false
+	}
+	if pr, ok1 := mockDb.(integrations.PerTestKeyRanger); ok1 {
+		if sr, ok2 := mockDb.(integrations.SessionKeyReader); ok2 {
+			found := false
+			stop := func(*models.Mock) bool {
+				found = true
+				return false
+			}
+			if err := pr.RangePerTestMocksWithKey(openAtStopIndex, "1", stop); err == nil {
+				if found {
+					return true
+				}
+				if err := sr.RangeSessionMocksWithKey(openAtStopIndex, "1", stop); err == nil {
+					return found
+				}
+			}
+		}
+	}
+	if filtered, err := mockDb.GetPerTestMocksInWindow(); err == nil {
+		for _, m := range filtered {
+			if m != nil && m.Kind == models.HTTP && isOpenAtStop(m) {
+				return true
+			}
+		}
+	}
+	//nolint:staticcheck // SA1019: union of startup + session is the intended reusable pool.
+	if unfiltered, err := mockDb.GetSessionMocks(); err == nil {
+		for _, m := range unfiltered {
+			if m != nil && m.Kind == models.HTTP && isOpenAtStop(m) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// openAtStopHTTPMocks returns all HTTP mocks recorded with Fault.OpenAtStop
+// currently visible in mockDb, using openAtStopIndex when supported.
+func (h *HTTP) openAtStopHTTPMocks(mockDb integrations.MockMemDb) []*models.Mock {
+	if mockDb == nil {
+		return nil
+	}
+	var out []*models.Mock
+	if pr, ok1 := mockDb.(integrations.PerTestKeyRanger); ok1 {
+		if sr, ok2 := mockDb.(integrations.SessionKeyReader); ok2 {
+			collect := func(m *models.Mock) bool {
+				if m != nil && m.Kind == models.HTTP && isOpenAtStop(m) {
+					out = append(out, m)
+				}
+				return true
+			}
+			if err := pr.RangePerTestMocksWithKey(openAtStopIndex, "1", collect); err == nil {
+				if err := sr.RangeSessionMocksWithKey(openAtStopIndex, "1", collect); err == nil {
+					return out
+				}
+			}
+			out = nil
+		}
+	}
+	if filtered, err := mockDb.GetPerTestMocksInWindow(); err == nil {
+		for _, m := range filtered {
+			if m != nil && m.Kind == models.HTTP && isOpenAtStop(m) {
+				out = append(out, m)
+			}
+		}
+	}
+	//nolint:staticcheck // SA1019: union of startup + session is the intended reusable pool.
+	if unfiltered, err := mockDb.GetSessionMocks(); err == nil {
+		for _, m := range unfiltered {
+			if m != nil && m.Kind == models.HTTP && isOpenAtStop(m) {
+				out = append(out, m)
+			}
+		}
+	}
+	return out
+}
+
+// openAtStopOutranksAsyncEpoch reports whether mockDb holds an open-at-stop
+// HTTP mock that specifically matches input better than an async poll lane's
+// currently effective epochMock — either because epochMock is for a different
+// method/path while an open-at-stop mock matches input's exact method, path,
+// and non-keploy query parameters, or because both share method+path and the
+// open-at-stop mock strictly outranks epochMock on at least one non-noise
+// header, query parameter, or body. Identical answered twins keep winning
+// (returns false).
+func (h *HTTP) openAtStopOutranksAsyncEpoch(input *req, epochMock *models.Mock, mockDb integrations.MockMemDb, headerNoise map[string][]string) bool {
+	if input == nil || input.url == nil || epochMock == nil || epochMock.Spec.HTTPReq == nil || !h.hasOpenAtStopHTTPMocks(mockDb) {
+		return false
+	}
+	openMocks := h.openAtStopHTTPMocks(mockDb)
+	if len(openMocks) == 0 {
+		return false
+	}
+	epochReq := epochMock.Spec.HTTPReq
+	if _, err := parseRecordedURL(epochReq.URL); err == nil && string(epochReq.Method) == input.method && openAtStopPathMatches(rawURLPathOnly(epochReq.URL), input.url.EscapedPath(), epochMock.Noise) {
+		cands := make([]*models.Mock, 0, len(openMocks)+1)
+		cands = append(cands, openMocks...)
+		cands = append(cands, epochMock)
+		return shouldHoldOpenAtStopRearmFrom(input, cands, headerNoise)
+	}
+	liveQ := input.url.Query()
+	for _, op := range openMocks {
+		if op.Spec.HTTPReq == nil || string(op.Spec.HTTPReq.Method) != input.method {
+			continue
+		}
+		if _, uerr := parseRecordedURL(op.Spec.HTTPReq.URL); uerr != nil || !openAtStopPathMatches(rawURLPathOnly(op.Spec.HTTPReq.URL), input.url.EscapedPath(), op.Noise) {
+			continue
+		}
+		if nonKeployQueryEqualWithRedacted(liveQ, queryOf(op.Spec.HTTPReq), op.Noise) && op.Spec.HTTPReq.Body == string(input.body) {
+			return true
+		}
+	}
+	return false
+}
+
+func openAtStopPathMatches(mockRawPath, liveRawPath string, mockNoise []string) bool {
+	if mockRawPath == liveRawPath {
+		return true
+	}
+	_, ok := pathSegmentsMatchRedacted(mockRawPath, liveRawPath, nil, mockNoise)
+	return ok
+}
+
+func nonKeployQueryEqualWithRedacted(live, rec url.Values, recNoise []string) bool {
+	seen := make(map[string]struct{}, len(live)+len(rec))
+	for k := range live {
+		if !strings.HasPrefix(strings.ToLower(k), "keploy") {
+			seen[k] = struct{}{}
+		}
+	}
+	for k := range rec {
+		if !strings.HasPrefix(strings.ToLower(k), "keploy") {
+			seen[k] = struct{}{}
+		}
+	}
+	for k := range seen {
+		lv, rv := live.Get(k), rec.Get(k)
+		if lv == rv {
+			continue
+		}
+		if redactedURLValueMatches(recNoise, URLRedactionSite{Kind: URLRedactionQueryParam, Name: k}, rv, lv) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// shouldHoldOpenAtStopRearmFrom reports whether an open-at-stop HTTP recording
+// of the same method and path in candidates strictly outranks every answered
+// recording on that method and path for input: for each answered candidate,
+// the open-at-stop recording differs on at least one non-noise header, query
+// parameter, or body, and agrees with the live request on every such differing
+// field. When true, primary matching yields a miss so decodeHTTP's open-at-stop
+// fallback holds the re-armed watch instead of re-serving a stale boot/session
+// answer. Operates purely on already-read candidate slices (zero store reads).
+func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, headerNoise map[string][]string) bool {
+	if input == nil || input.url == nil || len(candidates) < 2 {
+		return false
+	}
+	hasOpen := false
+	for _, m := range candidates {
+		if m != nil && m.Kind == models.HTTP && isOpenAtStop(m) {
+			hasOpen = true
+			break
+		}
+	}
+	if !hasOpen {
+		return false
+	}
+	var open, answered []*models.Mock
+	for _, m := range candidates {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+			continue
+		}
+		if string(m.Spec.HTTPReq.Method) != input.method {
+			continue
+		}
+		if _, err := parseRecordedURL(m.Spec.HTTPReq.URL); err != nil || !openAtStopPathMatches(rawURLPathOnly(m.Spec.HTTPReq.URL), input.url.EscapedPath(), m.Noise) {
+			continue
+		}
+		if isOpenAtStop(m) {
+			open = append(open, m)
+		} else {
+			answered = append(answered, m)
+		}
+	}
+	if len(open) == 0 || len(answered) == 0 {
+		return false
+	}
+	ignoreHdr := make(map[string]bool, len(headerNoise)+16)
+	for k := range flakyHeaderNoise() {
+		ignoreHdr[strings.ToLower(k)] = true
+	}
+	for k := range headerNoise {
+		ignoreHdr[strings.ToLower(k)] = true
+	}
+	ignoreHdr["host"] = true
+	ignoreHdr["content-length"] = true
+	ignoreHdr["connection"] = true
+	ignoreHdr["accept-encoding"] = true
+
+	valueOnly := make(map[string]bool, len(models.FlakyValueOnlyHeaders))
+	for k := range flakyValueOnlyHeaderNoise() {
+		lk := strings.ToLower(k)
+		if !ignoreHdr[lk] {
+			valueOnly[lk] = true
+		}
+	}
+
+	liveHdr := make(map[string]string, len(input.header))
+	for k, vals := range input.header {
+		lk := strings.ToLower(k)
+		if ignoreHdr[lk] {
+			continue
+		}
+		if valueOnly[lk] {
+			liveHdr[lk] = "\x00present"
+			continue
+		}
+		liveHdr[lk] = strings.Join(vals, ",")
+	}
+	liveQ := input.url.Query()
+	liveBody := string(input.body)
+
+	for _, op := range open {
+		outranksAll := true
+		for _, ans := range answered {
+			if !openAtStopOutranksAnswered(liveHdr, liveQ, liveBody, op.Spec.HTTPReq, ans.Spec.HTTPReq, op.Noise, ans.Noise, ignoreHdr, valueOnly) {
+				outranksAll = false
+				break
+			}
+		}
+		if outranksAll {
+			return true
+		}
+	}
+	return false
+}
+
+func openAtStopOutranksAnswered(liveHdr map[string]string, liveQ url.Values, liveBody string, openReq, ansReq *models.HTTPReq, openNoise, ansNoise []string, ignoreHdr, valueOnly map[string]bool) bool {
+	openHdr := normalizedNonNoiseHeaders(openReq.Header, ignoreHdr, valueOnly)
+	ansHdr := normalizedNonNoiseHeaders(ansReq.Header, ignoreHdr, valueOnly)
+	seenHdr := make(map[string]struct{}, len(openHdr)+len(ansHdr))
+	for k := range openHdr {
+		seenHdr[k] = struct{}{}
+	}
+	for k := range ansHdr {
+		seenHdr[k] = struct{}{}
+	}
+	sawDiff := false
+	for k := range seenHdr {
+		ov, av := openHdr[k], ansHdr[k]
+		if ov == av {
+			continue
+		}
+		sawDiff = true
+		if liveHdr[k] != ov {
+			return false
+		}
+	}
+
+	openQ := queryOf(openReq)
+	ansQ := queryOf(ansReq)
+	seenQ := make(map[string]struct{}, len(openQ)+len(ansQ))
+	for k := range openQ {
+		if !strings.HasPrefix(strings.ToLower(k), "keploy") {
+			seenQ[k] = struct{}{}
+		}
+	}
+	for k := range ansQ {
+		if !strings.HasPrefix(strings.ToLower(k), "keploy") {
+			seenQ[k] = struct{}{}
+		}
+	}
+	for k := range seenQ {
+		ov, av := openQ.Get(k), ansQ.Get(k)
+		if ov == av {
+			continue
+		}
+		lv := liveQ.Get(k)
+		site := URLRedactionSite{Kind: URLRedactionQueryParam, Name: k}
+		openMatches := ov == lv || redactedURLValueMatches(openNoise, site, ov, lv)
+		ansMatches := av == lv || redactedURLValueMatches(ansNoise, site, av, lv)
+		if ansMatches && av == lv && ov != lv {
+			return false
+		}
+		if openMatches && ansMatches && ov != lv && av != lv {
+			continue
+		}
+		sawDiff = true
+		if !openMatches {
+			return false
+		}
+	}
+
+	if openReq.Body != ansReq.Body {
+		sawDiff = true
+		if liveBody != openReq.Body {
+			return false
+		}
+	}
+	return sawDiff
+}
+
+func normalizedNonNoiseHeaders(hdr map[string]string, ignoreHdr, valueOnly map[string]bool) map[string]string {
+	out := make(map[string]string, len(hdr))
+	for k, v := range hdr {
+		lk := strings.ToLower(k)
+		if ignoreHdr[lk] {
+			continue
+		}
+		if valueOnly[lk] {
+			out[lk] = "\x00present"
+			continue
+		}
+		out[lk] = v
+	}
+	return out
+}
+
+// filterHTTPPrimary keeps only HTTP mocks that are not OpenAtStop and not
+// refused Expect: 100-continue exchanges: the primary candidate set for
+// post-body matching.
+func filterHTTPPrimary(mocks []*models.Mock) []*models.Mock {
+	var httpMocks []*models.Mock
+	for _, mock := range mocks {
+		if mock == nil || mock.Kind != models.Kind(models.HTTP) || isOpenAtStop(mock) || isExpectContinueRefused(mock) {
+			continue
+		}
+		httpMocks = append(httpMocks, mock)
+	}
+	return httpMocks
+}
+
+// filterHTTPOpenAtStop keeps only HTTP mocks recorded with Fault.OpenAtStop:
+// the last-resort fallback candidate set when no primary mock matches.
+func filterHTTPOpenAtStop(mocks []*models.Mock) []*models.Mock {
+	var httpMocks []*models.Mock
+	for _, mock := range mocks {
+		if mock == nil || mock.Kind != models.Kind(models.HTTP) || !isOpenAtStop(mock) {
+			continue
+		}
+		httpMocks = append(httpMocks, mock)
+	}
+	return httpMocks
+}
+
+// storeOf is the store ctx's match reads; nil for none.
+func storeOf(ctx context.Context) integrations.MockMemDb {
+	db, _ := ctx.Value(storeKey{}).(integrations.MockMemDb)
+	return db
+}
+
+// openTestOwner returns whether a mock is the open test's own recording, as
+// the store tells it (integrations.TestOwner), from whichever pool it is
+// served; a store that does not tell owns the mocks of the per-test pool it
+// serves for the test (perTest). A test's rules for its recordings, consumed
+// once served or kept for its byte-identical repeats, and a cursor that starts
+// over with each test, apply to its own only; every other recording, as with
+// no test open, is served as a reusable one. For one match's goroutine.
+func openTestOwner(mockDb integrations.MockMemDb, perTest []*models.Mock) func(*models.Mock) bool {
+	if o, tells := mockDb.(integrations.TestOwner); tells {
+		return o.OwnedByOpenTest
+	}
+	var pool map[*models.Mock]struct{}
+	return func(m *models.Mock) bool {
+		if pool == nil {
+			pool = make(map[*models.Mock]struct{}, len(perTest))
+			for _, p := range perTest {
+				pool[p] = struct{}{}
+			}
+		}
+		_, in := pool[m]
+		return in
+	}
+}
+
+// ownedBy is the owner a match's context carries (openTestOwner); a claim made
+// outside the cascade, which sets none, owns its per-test recordings.
+func ownedBy(ctx context.Context) func(*models.Mock) bool {
+	if own, ok := ctx.Value(ownedKey{}).(func(*models.Mock) bool); ok {
+		return own
+	}
+	return func(*models.Mock) bool { return true }
+}
+
+// matchCascade is match without its proven-switch report additions.
+func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
+	// Hold the in-flight window guard from before EnsureWindowCohort /
+	// pool read until the consume settles or misses.
+	defer integrations.BeginWindowCall(mockDb)()
+
+	// Admit the full exact pathKey + coarse idKey(method, path) cohort
+	// (or auto-pin HTTP/1 when urlNoise is active) before ANY HTTP pass
+	// (strictIndexed, keyedExactBody, keyedLaxRead, keyedStrictRead, cursorPick).
+	httpWinKeys, err := h.ensureHTTPWindowCohort(ctx, mockDb, input, urlNoise)
+	if err != nil {
+		return false, nil, nil, err
+	}
+	var exactWinKey, coarseWinKey string
+	if len(httpWinKeys) > 0 {
+		exactWinKey = httpWinKeys[0]
+		coarseWinKey = httpWinKeys[len(httpWinKeys)-1]
+	}
+	exactGiant := exactWinKey != "" && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, exactWinKey)
+	coarseGiant := coarseWinKey != "" && coarseWinKey != exactWinKey && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, coarseWinKey)
+	giantHTTP := exactGiant || coarseGiant
+
+	// Mock-noise engine for this match, built from HTTP's own adapter so it is
+	// ALWAYS present. keploy.yml request-body patterns (PatternDrift) are a user
+	// feature that must hold whether or not schema-noise detection/strict are on,
+	// so the engine cannot come from ctx (the proxy attaches none when both noise
+	// flags are off) — it is built here, like main, with the flags gating only
+	// learning and strict enforcement. The per-call schemaNoiseDetection turns
+	// learning OFF for THIS match (never on): the proven-switch fallback and the
+	// dry own/extra-call matches pass false because record's learn step is the
+	// one noise learner. Other parsers (MySQL) read the proxy's ctx-attached
+	// engine via EngineFrom; HTTP's match path is also driven directly in tests
+	// with no ctx engine, so it owns its construction from the same adapter.
+	// h.MockNoise() (not the httpNoiseAdapter{} literal) so the declaration and
+	// the use stay one source of truth; it never returns nil for HTTP, so New
+	// cannot be handed a nil adapter here.
+	noiseEngine := mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+
+	// Under the proven switch no path segment or query value is relaxed for
+	// its shape (design v14 row S1): what may differ between record and
+	// replay is declared or learned, never guessed from how it looks. (The
+	// variable and strict passes answer every call before the passes below;
+	// this holds if one is ever reached under the switch.)
+	var strict strictNoise
+	if provenswitch.On() {
+		autoURLDynamic = false
+		strict = h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+	}
+
+	// reread: a claim through the strict pass's index failed (another call
+	// took the recording first): the call reads the store itself from then
+	// on, so a recording the index still lists and the store no longer hands
+	// out is never chosen again.
+	reread := false
+	openOnly := openAtStopOnly(ctx)
+	refusedOnly := expectContinueRefusedOnly(ctx)
+	fallbackOnly := absentHeaderFallbackOnly(ctx)
+	if fallbackOnly {
+		if provenswitch.On() || openOnly || refusedOnly || !integrations.TolerateAbsentHeaderKeysFor(mockDb) {
+			return false, nil, nil, nil
+		}
+		autoURLDynamic = false
+	}
+	if refusedOnly {
+		autoURLDynamic = false
+	}
+	// endTurn ends the call's turn (admit), taken once, before the first pass
+	// that reads every recording's body.
+	var endTurn func()
+	defer func() {
+		if endTurn != nil {
+			endTurn()
+		}
+	}()
+	envActive := envrewrite.Active(ctx)
 	for {
 		if ctx.Err() != nil {
-			return false, nil, ctx.Err()
+			return false, nil, nil, ctx.Err()
 		}
 
-		// Fetch and filter HTTP mocks
-		mocks, err := mockDb.GetUnFilteredMocks()
-		if err != nil {
-			utils.LogError(h.Logger, err, "failed to get unfilteredMocks mocks")
-			return false, nil, errors.New("error while matching the request with the mocks")
-		}
-		unfilteredMocks := FilterHTTPMocks(mocks)
-
-		// Log all mock names in a single line for better readability
-		mockNames := make([]string, len(unfilteredMocks))
-		for i, mock := range unfilteredMocks {
-			mockNames[i] = mock.Name
-		}
-		h.Logger.Debug("mocks under consideration for match function", zap.Strings("mock names", mockNames))
-
-		h.Logger.Debug(fmt.Sprintf("Length of unfilteredMocks:%v", len(unfilteredMocks)))
-
-		// Matching process
-		schemaMatched, err := h.SchemaMatch(ctx, input, unfilteredMocks, headerNoise)
-		if err != nil {
-			return false, nil, err
-		}
-
-		if len(schemaMatched) == 0 {
-			return false, nil, nil
-		}
-
-		// Exact body match
-		ok, bestMatch := h.ExactBodyMatch(input.body, schemaMatched)
-		if ok {
-			h.Logger.Debug("exact body match found", zap.String("mock name", bestMatch.Name))
-			if !h.updateMock(ctx, bestMatch, mockDb) {
+		// Under the proven switch a call the variable pass or the strict
+		// pass finds through the staging generation's index is answered from
+		// it, as from the read below (strictIndexed); a miss, and a call a
+		// recording with variables answers but cannot serve (an answered
+		// stateful walk, a refused render or bind), reads the store.
+		if !openOnly && !refusedOnly && !exactGiant && provenswitch.On() && base != nil && !reread {
+			served, retry, err := h.strictIndexed(ctx, input, mockDb, base, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks)
+			if err != nil {
+				return false, nil, nil, err
+			}
+			if retry {
+				reread = true
 				continue
 			}
-			return true, bestMatch, nil
+			if served != nil {
+				return true, served, nil, nil
+			}
 		}
 
-		shortListed := schemaMatched
-		// Schema match for JSON bodies
-		if pkg.IsJSON(input.body) {
-			bodyMatched, err := h.PerformBodyMatch(ctx, schemaMatched, input.body)
+		// With the switch off a call that is a recording's very request is
+		// answered from the recordings of that request alone (keyedExactBody),
+		// as the exact-body pass below would answer it; any other reads the
+		// whole pool.
+		if !openOnly && !refusedOnly && !fallbackOnly && !exactGiant {
+			kh, err := h.keyedExactBody(ctx, input, mockDb, headerNoise, urlNoise, statefulMocks, endTurn == nil)
+			if kh.end != nil {
+				endTurn = kh.end
+			}
+			ctx = kh.ctx
 			if err != nil {
-				return false, nil, err
+				return false, nil, nil, err
 			}
-
-			if len(bodyMatched) == 0 {
-				h.Logger.Debug("No mock found with body schema match")
-				return false, nil, nil
+			if kh.holdRearm {
+				return false, nil, nil, nil
 			}
-
-			if len(bodyMatched) == 1 {
-				h.Logger.Debug("body match found", zap.String("mock name", bodyMatched[0].Name))
-				if !h.updateMock(ctx, bodyMatched[0], mockDb) {
+			if kh.found {
+				if kh.served == nil {
 					continue
 				}
-				return true, bodyMatched[0], nil
+				return true, kh.served, nil, nil
 			}
-
-			// More than one match, perform fuzzy match
-			shortListed = bodyMatched
 		}
 
-		h.Logger.Debug("Performing fuzzy match for req buffer")
-		// Perform fuzzy match on the request
-		isMatched, bestMatch := h.PerformFuzzyMatch(shortListed, input.raw)
-		if isMatched {
-			h.Logger.Debug("fuzzy match found a matching mock", zap.String("mock name", bestMatch.Name))
-			if !h.updateMock(ctx, bestMatch, mockDb) {
+		// With KEPLOY_PROVEN unset on a set carrying background rules
+		// (S12Background), keep main's exact unfilteredMocks pool intact for
+		// test-own and reusable session calls (never stripping reusable
+		// unfiltered mocks), and run exact-only strictServe over
+		// integrations.Background only as a fallback after the primary pass
+		// misses (for per-test @startup / worker: recordings not in the open
+		// test's narrowed view).
+		tryExactBackground := func(bctx context.Context, ownDiag *matchDiag, primaryPool []*models.Mock) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
+			var bgAll []*models.Mock
+			var bgMocks []*models.Mock
+			if !provenswitch.On() && integrations.S12Background(mockDb) {
+				bgAll = integrations.Background(mockDb, models.HTTP)
+				if refusedOnly {
+					bgMocks = filterHTTPExpectContinueRefused(bgAll, input, headerNoise)
+				} else {
+					bgMocks = filterOpenAtStop(bgAll, openOnly)
+					if !openOnly {
+						bgMocks = filterNotExpectContinueRefused(bgMocks)
+					}
+				}
+			}
+			if len(bgMocks) == 0 {
+				return false, nil, ownDiag, false, nil
+			}
+			if h.ownCall(bctx, input, mockDb, base, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict) {
+				return false, nil, ownDiag, false, nil
+			}
+			var compared []*models.Mock
+			if ownDiag != nil {
+				compared = ownDiag.pool
+			}
+			bgStrict := h.newStrictNoiseFor(bctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+			bgCtx := bctx
+			if refusedOnly {
+				orderPool := bgAll
+				if len(primaryPool) > 0 {
+					orderPool = make([]*models.Mock, 0, len(primaryPool)+len(bgAll))
+					orderPool = append(orderPool, primaryPool...)
+					orderPool = append(orderPool, bgAll...)
+				}
+				bgCtx = h.withRefusedExpectOrderHook(bctx, mockDb, input, orderPool, ownedBy(bctx), headerNoise, urlNoise, bgStrict, true)
+			}
+			served, bgDiag, retry, err := h.strictServe(bgCtx, input, bgMocks, compared, mockDb, bgStrict, statefulMocks)
+			if errors.Is(err, errClaimPreempted) {
+				return false, nil, ownDiag, false, nil
+			}
+			if err != nil {
+				return false, nil, nil, false, err
+			}
+			if retry {
+				return false, nil, nil, true, nil
+			}
+			if served != nil {
+				if how != nil {
+					how.strictBg = true
+				}
+				return true, served, nil, false, nil
+			}
+			if ownDiag != nil && ownDiag.phase != models.MatchPhaseNoMocks {
+				return false, nil, ownDiag, false, nil
+			}
+			return false, nil, bgDiag, false, nil
+		}
+
+		// With the switch off any other call is compared with the
+		// recordings of its own method and path (keyedLaxRead), as the
+		// passes below compare the whole pool. When env rewrites are active
+		// and the keyed path misses, fall through to the full pool so mocks
+		// whose path/URL changed under an env rewrite can still match without
+		// disabling the keyed fast path for unaffected calls.
+		if !openOnly && !refusedOnly && !giantHTTP {
+			if rd, own, ok := h.keyedLaxRead(input, mockDb, headerNoise, urlNoise); ok {
+				if rd.holdRearm {
+					return false, nil, nil, nil
+				}
+				kctx := context.WithValue(context.WithValue(ctx, ownedKey{}, own), storeKey{}, mockDb)
+				rd.absentFallbackOnly = fallbackOnly
+				matched, served, diag, retry, err := h.laxPasses(kctx, how, input, mockDb, rd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
+				if err != nil {
+					return false, nil, nil, err
+				}
+				if retry {
+					continue
+				}
+				if matched {
+					return true, served, nil, nil
+				}
+				if !envActive {
+					if fallbackOnly {
+						return false, nil, diag, nil
+					}
+					okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(kctx, diag, nil)
+					if retryBg {
+						continue
+					}
+					return okBg, servedBg, diagBg, errBg
+				}
+			}
+		}
+
+		// The variables' scope this attempt checks against is read before
+		// the pool: a test that begins after this read (its pool swapped in,
+		// then its scope begun) makes this attempt's binds stale, so a call
+		// checked against the previous test's mocks never binds in the next
+		// test (variables.Table.BindAll).
+		var scope varScope
+		if provenswitch.On() {
+			scope = readVarScope(mockDb)
+			// Under the switch with no exact view a call is compared with
+			// the recordings that may be it (keyedStrictRead), as the
+			// passes below compare the whole pool; one they do not answer
+			// reads it.
+			if !openOnly && !refusedOnly && !exactGiant {
+				served, retry, err := h.keyedStrictRead(ctx, input, mockDb, scope, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks)
+				if err != nil {
+					return false, nil, nil, err
+				}
+				if retry {
+					continue
+				}
+				if served != nil {
+					return true, served, nil, nil
+				}
+			}
+		}
+
+		// Fetch HTTP mocks from BOTH pools:
+		//   - Per-test mocks (Lifetime=PerTest): test-specific app
+		//     HTTP calls, window-filtered at ingest, consumed on
+		//     match. These are the MORE SPECIFIC match for the
+		//     current request — they were recorded for exactly this
+		//     test's behaviour.
+		//   - Session mocks (Lifetime=Session): auth/SigV4/SQS
+		//     handshake, reusable across every test, not window-
+		//     filtered, not consumed.
+		//
+		// Ordering: per-test FIRST. If a per-test mock matches, it
+		// wins over any session mock that "sort of" matches at the
+		// same score — a session mock should only be chosen when no
+		// per-test mock matches at all. This prevents the subtle
+		// regression where a per-test mock for the current test gets
+		// passed over in favour of a session mock that tied on
+		// schema but wasn't recorded for this test.
+		//
+		// Pre-unification this parser only consumed session mocks
+		// (via GetUnFilteredMocks returning the full unfiltered pool
+		// that included untagged HTTP as session-by-kind). Post-
+		// Phase-3 tag-only routing, per-test HTTP mocks land in the
+		// per-test pool — they need to be reachable here.
+		perTestMocks, err := mockDb.GetPerTestMocksInWindow()
+		if err != nil {
+			utils.LogError(h.Logger, err, "failed to get per-test mocks")
+			return false, nil, nil, errors.New("error while matching the request with the mocks")
+		}
+		own := openTestOwner(mockDb, perTestMocks)
+		ctx = context.WithValue(ctx, ownedKey{}, own)
+		ctx = context.WithValue(ctx, storeKey{}, mockDb)
+		sessionMocks, err := mockDb.GetSessionMocks()
+		if err != nil {
+			utils.LogError(h.Logger, err, "failed to get session mocks")
+			return false, nil, nil, errors.New("error while matching the request with the mocks")
+		}
+		combined := make([]*models.Mock, 0, len(perTestMocks)+len(sessionMocks))
+		combined = append(combined, perTestMocks...)
+		combined = append(combined, sessionMocks...)
+		// Less what a test kept for its repeats and is over with.
+		combined = integrations.WithoutSpent(mockDb, combined)
+		if !openOnly && !refusedOnly && shouldHoldOpenAtStopRearmFrom(input, combined, headerNoise) {
+			return false, nil, nil, nil
+		}
+		var unfilteredMocks []*models.Mock
+		var refusedOrderPool []*models.Mock
+		matchCtx := ctx
+		switch {
+		case refusedOnly:
+			unfilteredMocks = filterHTTPExpectContinueRefused(combined, input, headerNoise)
+			refusedOrderPool = append([]*models.Mock(nil), combined...)
+			matchCtx = h.withRefusedExpectOrderHook(ctx, mockDb, input, refusedOrderPool, own, headerNoise, urlNoise, strict, provenswitch.On())
+		case openOnly:
+			unfilteredMocks = filterHTTPOpenAtStop(combined)
+		default:
+			unfilteredMocks = filterHTTPPrimary(combined)
+		}
+
+		if debugOn(h.Logger) {
+			// Log all mock names in a single line for better readability
+			h.Logger.Debug("mocks under consideration for match function", zap.Strings("mock names", mockNamesOf(unfilteredMocks)))
+
+			h.Logger.Debug(fmt.Sprintf("Length of unfilteredMocks:%v", len(unfilteredMocks)))
+		}
+
+		hasGiantPool := exactGiant || (!provenswitch.On() && coarseGiant)
+		if len(unfilteredMocks) == 0 && !hasGiantPool {
+			phase := models.MatchPhaseNoMocks
+			if integrations.WindowKindActive(mockDb, models.HTTP) && integrations.WindowTotalByKind(mockDb, models.HTTP) > 0 {
+				phase = models.MatchPhaseSchema
+			}
+			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, &matchDiag{phase: phase}, refusedOrderPool)
+			if retryBg {
 				continue
 			}
-			return true, bestMatch, nil
+			return okBg, servedBg, diagBg, errBg
 		}
-		return false, nil, nil
+
+		// Under the proven switch a mock that declares variable places is
+		// served by the variable pass alone (variables.go): no later pass
+		// sees it, so it is never served on a call whose variables do not
+		// hold. With the switch off nothing here runs.
+		comparedPool := unfilteredMocks
+		if provenswitch.On() {
+			vs, err := h.variableStage(matchCtx, input, mockDb, scope, unfilteredMocks, headerNoise, userBodyNoise, urlNoise, statefulMocks)
+			if errors.Is(err, errClaimPreempted) {
+				return false, nil, nil, nil
+			}
+			if err != nil {
+				return false, nil, nil, err
+			}
+			if vs.retry {
+				continue
+			}
+			if vs.served != nil {
+				return true, vs.served, nil, nil
+			}
+			if vs.diag != nil {
+				return false, nil, vs.diag, nil
+			}
+			if len(vs.rest) == 0 && !exactGiant {
+				// Every recording declares variables, and none fits.
+				return false, nil, &matchDiag{phase: models.MatchPhaseSchema, candidates: len(comparedPool), pool: comparedPool}, nil
+			}
+			unfilteredMocks = vs.rest
+		}
+
+		// Under the proven switch the rest are answered only by a recording
+		// of this very call, outside known noise (strict.go,
+		// strict_compare.go): no lenient pass, no closest match and no fuzzy
+		// fallback below (design v14 row S1).
+		if provenswitch.On() {
+			if exactGiant {
+				matched, served, diag, retry, err := h.matchGiantStrict(matchCtx, input, mockDb, perTestMocks, comparedPool, exactWinKey, openOnly, strict, statefulMocks, own)
+				if errors.Is(err, errClaimPreempted) {
+					return false, nil, nil, nil
+				}
+				if err != nil {
+					return false, nil, nil, err
+				}
+				if retry {
+					continue
+				}
+				return matched, served, diag, nil
+			}
+			served, diag, retry, err := h.strictServe(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks)
+			if errors.Is(err, errClaimPreempted) {
+				return false, nil, nil, nil
+			}
+			if err != nil {
+				return false, nil, nil, err
+			}
+			if retry {
+				continue
+			}
+			if served == nil {
+				return false, nil, diag, nil
+			}
+			return true, served, nil, nil
+		}
+
+		// Giant-cohort streaming (!KEPLOY_PROVEN): kept in its own
+		// helper method so its streaming closures do not cause matchCascade's
+		// stack locals (noiseEngine, endTurn, ctx) to escape on the normal
+		// non-giant hot path (decode_cost_test.go).
+		if giantHTTP {
+			if fallbackOnly {
+				// Failure Mode B (exactGiant, exact cohort > 4096) stays
+				// fail-closed and never runs the absent-header fallback.
+				// Failure Mode A (!exactGiant) runs the fallback over the
+				// resident exact-path pool only.
+				if exactGiant || len(unfilteredMocks) == 0 {
+					return false, nil, nil, nil
+				}
+				fbWhole := laxRead{
+					pass1:              unfilteredMocks,
+					compared:           comparedPool,
+					absentFallbackOnly: true,
+				}
+				fbMatched, fbServed, fbDiag, fbRetry, fbErr := h.laxPasses(matchCtx, how, input, mockDb, fbWhole, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
+				if errors.Is(fbErr, errClaimPreempted) {
+					return false, nil, nil, nil
+				}
+				if fbErr != nil {
+					return false, nil, nil, fbErr
+				}
+				if fbRetry {
+					continue
+				}
+				if fbMatched {
+					return true, fbServed, nil, nil
+				}
+				return false, nil, fbDiag, nil
+			}
+			nextCtx, newEndTurn, matched, served, diag, retry, tryBg, err := h.matchGiantLax(
+				matchCtx, how, input, mockDb, perTestMocks, unfilteredMocks, comparedPool,
+				exactWinKey, coarseWinKey, exactGiant, coarseGiant, openOnly, own, endTurn,
+				schemaNoiseDetection, schemaNoiseStrict, headerNoise, userBodyNoise, urlNoise,
+				autoURLDynamic, statefulMocks, mockCorrelation,
+			)
+			if newEndTurn != nil {
+				endTurn = newEndTurn
+			}
+			ctx = nextCtx
+			if errors.Is(err, errClaimPreempted) {
+				return false, nil, nil, nil
+			}
+			if err != nil {
+				return false, nil, nil, err
+			}
+			if retry {
+				continue
+			}
+			if matched {
+				return true, served, nil, nil
+			}
+			if !tryBg {
+				return false, nil, diag, nil
+			}
+			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, diag, refusedOrderPool)
+			if retryBg {
+				continue
+			}
+			return okBg, servedBg, diagBg, errBg
+		}
+
+		// The passes read the whole pool without allocating closures.
+		whole := laxRead{
+			pass1:              unfilteredMocks,
+			compared:           comparedPool,
+			absentFallbackOnly: fallbackOnly,
+		}
+		matched, served, diag, retry, err := h.laxPasses(matchCtx, how, input, mockDb, whole, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
+		if errors.Is(err, errClaimPreempted) {
+			return false, nil, nil, nil
+		}
+		if err != nil {
+			return false, nil, nil, err
+		}
+		if retry {
+			continue
+		}
+		if matched {
+			return true, served, nil, nil
+		}
+		if fallbackOnly {
+			return false, nil, diag, nil
+		}
+		okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, diag, refusedOrderPool)
+		if retryBg {
+			continue
+		}
+		return okBg, servedBg, diagBg, errBg
 	}
+}
+
+// matchGiantStrict handles proven-switch strict matching when the exact HTTP
+// window cohort exceeds the resident threshold and streams off-heap chunks.
+// Kept out of matchCascade so its streaming closures do not cause matchCascade
+// locals to escape on the non-giant hot path.
+func (h *HTTP) matchGiantStrict(
+	ctx context.Context,
+	input *req,
+	mockDb integrations.MockMemDb,
+	perTestMocks []*models.Mock,
+	comparedPool []*models.Mock,
+	exactWinKey string,
+	openOnly bool,
+	strict strictNoise,
+	statefulMocks bool,
+	own func(*models.Mock) bool,
+) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
+	live := liveDestination(ctx, input)
+	sieve := newStrictSieve(input, strict)
+	filterStrictChunk := func(raw []*models.Mock) []*models.Mock {
+		ch := integrations.WithoutSpent(mockDb, raw)
+		if openOnly {
+			ch = filterHTTPOpenAtStop(ch)
+		} else {
+			ch = filterHTTPPrimary(ch)
+		}
+		if len(ch) == 0 {
+			return nil
+		}
+		out := ch[:0]
+		for _, m := range ch {
+			if !hasVariables(m) {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	var (
+		bootInit      bool
+		startupCutoff time.Time
+		maxBootEpoch  int
+		maxBootKnown  bool
+		firstFit      *models.Mock
+		bestSlots     = -1
+		bestTier      []*models.Mock
+		bestNear      nearest
+		streamErr     error
+	)
+	if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, []string{exactWinKey}, 2048, func(rawChunk []*models.Mock) bool {
+		if !bootInit {
+			// Read cutoff and max boot epoch after mergeHTTPGiantChunks has
+			// snapshotted startup/session tiers so a concurrent staging cannot
+			// leave a newly published epoch unobserved by this call.
+			startupCutoff = integrations.StartupCutoffOf(mockDb)
+			maxBootEpoch, maxBootKnown = integrations.MaxStartupBootEpochOf(mockDb, startupCutoff, models.HTTP, exactWinKey)
+			bootInit = true
+		}
+		ch := filterStrictChunk(rawChunk)
+		if len(ch) == 0 {
+			return true
+		}
+		fits, fErr := strictFits(ctx, input, live, ch, strict, h.verifying())
+		if fErr != nil {
+			streamErr = fErr
+			return false
+		}
+		if len(fits) > 0 {
+			if hasURLRedaction() {
+				chunkBest, chunkSlots := preferFewerRedactedURLFits(input, fits, strict.url)
+				if bestSlots < 0 || chunkSlots < bestSlots {
+					bestSlots = chunkSlots
+					bestTier = append(bestTier[:0], chunkBest...)
+					firstFit = nil
+				} else if chunkSlots == bestSlots {
+					bestTier = append(bestTier, chunkBest...)
+				} else {
+					return true
+				}
+				chunkBest = preferLatestStartupBoot(chunkBest, own, startupCutoff)
+				if firstFit == nil || betterStartupBootCandidate(firstFit, chunkBest[0], own, startupCutoff) {
+					firstFit = chunkBest[0]
+				}
+				// Only early-stop on a 0-slot (literal) fit; a redacted fit
+				// (>0 slots) must scan remaining chunks so a later literal
+				// recording still outranks it and equal-tier ambiguity is caught.
+				if bestSlots == 0 && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(firstFit, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+					return false
+				}
+				return true
+			}
+			if maxBootKnown && maxBootEpoch <= 0 {
+				firstFit = fits[0]
+				return false
+			}
+			fits = preferLatestStartupBoot(fits, own, startupCutoff)
+			if betterStartupBootCandidate(firstFit, fits[0], own, startupCutoff) {
+				firstFit = fits[0]
+			}
+			if giantFitFinal(firstFit, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+				return false
+			}
+			return true
+		}
+		if firstFit != nil {
+			return true
+		}
+		near, nErr := strictClosest(ctx, input, live, ch, strict, h.verifying())
+		if nErr != nil {
+			streamErr = nErr
+			return false
+		}
+		if near.closerThan(bestNear) {
+			bestNear = near
+		}
+		return true
+	}); sErr != nil {
+		return false, nil, nil, false, sErr
+	}
+	if streamErr != nil {
+		return false, nil, nil, false, streamErr
+	}
+	if bestSlots > 0 {
+		bestTier = preferLatestStartupBoot(bestTier, own, startupCutoff)
+		if ambiguousRedactedURLFits(input, bestTier, strict.url, bestSlots) {
+			return false, nil, nil, false, errAmbiguousRedactedURL
+		}
+	}
+	if firstFit == nil {
+		phase := models.MatchPhaseStrict
+		if !bestNear.route {
+			phase = models.MatchPhaseSchema
+		}
+		for _, r := range fieldReasons(bestNear.diffs) {
+			if r.clock {
+				h.Logger.Warn("a learned read of the application's clock does not hold", zap.String("mock", bestNear.mock.Name), zap.String("field", r.Field), zap.String("reason", r.Why))
+				continue
+			}
+			h.Logger.Warn("a keploy.yml noise pattern does not excuse a field", zap.String("mock", bestNear.mock.Name), zap.String("field", r.Field), zap.String("reason", r.Why))
+		}
+		d := &matchDiag{phase: phase, candidates: len(comparedPool), pool: comparedPool, live: &live, closest: bestNear.mock, differs: bestNear.diffs}
+		if bestNear.mock != nil && bestNear.route {
+			d.schemaMatched = []*models.Mock{bestNear.mock}
+		}
+		return false, nil, d, false, nil
+	}
+	picked := firstFit
+	var commit func()
+	var answered *answeredSequence
+	if statefulMocks && firstFit.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+		var cErr error
+		picked, commit, answered, cErr = h.resolveGiantStrictCursor(ctx, input, live, sieve, firstFit, perTestMocks, exactWinKey, filterStrictChunk, own, mockDb, strict)
+		if cErr != nil {
+			return false, nil, nil, false, cErr
+		}
+		if answered != nil {
+			return false, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+		}
+	}
+	sv, claimed, cErr := h.claim(ctx, picked, mockDb, nil, nil)
+	if cErr != nil {
+		return false, nil, nil, false, cErr
+	}
+	if !claimed {
+		return false, nil, nil, true, nil
+	}
+	if strict.absent != nil {
+		if absentOK := strict.absent.AbsentOK(picked); absentOK != nil {
+			if keys := excusedAbsentHeadersForStrict(picked, input.header, strict.header, strict.headerPats, absentOK); len(keys) > 0 {
+				strict.absent.RecordServedAbsentExcused(picked, keys)
+			}
+		}
+	}
+	if strict.absentNames != nil {
+		absentBucket := strict.effectiveAbsentBucket(ctx)
+		absentNames := strict.absentNameOK()
+		if absentNames != nil || !absentBucket.Empty() {
+			if exc := excusedAbsentHeaderNamesForStrict(ctx, picked, input.header, liveHost(input), strict.header, strict.headerPats, strict.absentVerdictFor(picked), absentNames, absentBucket); len(exc) > 0 {
+				strict.absentNames.RecordExcusedAbsentHeaderNames(picked, exc)
+			}
+		}
+	}
+	if commit != nil {
+		commit()
+	}
+	return true, sv, nil, false, nil
+}
+
+// matchGiantLax handles giant-cohort streaming (!KEPLOY_PROVEN) using the real
+// mockDb (zero wrapper, preserving SpentReader/SequenceViewer/MockCursor/
+// TestOwner/WithoutKept/S12Background/m.startup) and strict pass-tier priority
+// across all chunks:
+//  1. Exact-URL pass first (resident if !exactGiant, else exact-body across all
+//     exactKey chunks before any exact-URL lax fallback);
+//  2. Coarse dynamic-ID pass only if exact-URL found zero match and
+//     autoURLDynamic is enabled.
+//
+// Kept out of matchCascade (and constructing its own noiseEngine) so its
+// streaming closures do not cause matchCascade's locals to escape on the
+// non-giant hot path.
+func (h *HTTP) matchGiantLax(
+	ctx context.Context,
+	how *servedAs,
+	input *req,
+	mockDb integrations.MockMemDb,
+	perTestMocks []*models.Mock,
+	unfilteredMocks []*models.Mock,
+	comparedPool []*models.Mock,
+	exactWinKey string,
+	coarseWinKey string,
+	exactGiant bool,
+	coarseGiant bool,
+	openOnly bool,
+	own func(*models.Mock) bool,
+	endTurn func(),
+	schemaNoiseDetection bool,
+	schemaNoiseStrict bool,
+	headerNoise map[string][]string,
+	userBodyNoise map[string][]string,
+	urlNoise []string,
+	autoURLDynamic bool,
+	statefulMocks bool,
+	mockCorrelation bool,
+) (outCtx context.Context, outEndTurn func(), matched bool, served *models.Mock, diag *matchDiag, retry bool, tryBg bool, err error) {
+	noiseEngine := mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+	localEndTurn := endTurn
+
+	filterChunk := func(raw []*models.Mock) []*models.Mock {
+		ch := integrations.WithoutSpent(mockDb, raw)
+		if openOnly {
+			return filterHTTPOpenAtStop(ch)
+		}
+		return filterHTTPPrimary(ch)
+	}
+	// Helper: try exact-body match across all canonical chunks of streamKeys
+	// BEFORE any fuzzy/schema fallback runs on chunk #1 (Failure Mode B).
+	// For stateful ConsumeCursorSaturate mocks, resolveGiantLaxCursor walks
+	// mergeHTTPGiantByReqTime in O(1) RAM so cursor indices advance cleanly
+	// across all chunks and never drop SortOrder-bumped resident mocks.
+	streamExactBody := func(streamKeys []string, dynID bool) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
+		var (
+			bootInit         bool
+			startupCutoff    time.Time
+			maxBootEpoch     int
+			maxBootKnown     bool
+			best             *models.Mock
+			bestSlots        = -1
+			bestFromPass1    bool
+			bestTier         []*models.Mock
+			unnoisedLitBest  *models.Mock
+			minFallbackSlots = -1
+			streamCallBody   = callBodyRead{raw: input.body}
+			urlRes           []*regexp.Regexp
+			urlResBuilt      bool
+			streamErr        error
+		)
+		if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
+			if !bootInit {
+				startupCutoff = integrations.StartupCutoffOf(mockDb)
+				maxBootEpoch, maxBootKnown = integrations.MaxStartupBootEpochOf(mockDb, startupCutoff, models.HTTP, streamKeys...)
+				bootInit = true
+			}
+			ch := filterChunk(raw)
+			if len(ch) == 0 {
+				return true
+			}
+			sm, mErr := h.SchemaMatch(ctx, input, ch, headerNoise, urlNoise, dynID)
+			if mErr != nil {
+				streamErr = mErr
+				return false
+			}
+			if len(sm) == 0 {
+				return true
+			}
+			heldFn := func(m *models.Mock) bool {
+				return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
+			}
+			if hasURLRedaction() {
+				if !urlResBuilt {
+					urlRes, urlResBuilt = compileURLNoise(h.Logger, urlNoise), true
+				}
+				if !maxBootKnown || maxBootEpoch > 0 {
+					sm = preferLatestStartupBoot(sm, own, startupCutoff)
+				}
+				sortByRedactedURLSlots(input, sm, urlRes)
+				p1, p2, unnoised := h.exactBodyChunkForRedactionCtx(ctx, input, urlRes, sm, heldFn)
+				if !bestFromPass1 && len(unnoised) > 0 {
+					if !maxBootKnown || maxBootEpoch > 0 {
+						unnoised = preferLatestStartupBoot(unnoised, own, startupCutoff)
+					}
+					if unnoisedLitBest == nil || betterStartupBootCandidate(unnoisedLitBest, unnoised[0], own, startupCutoff) {
+						unnoisedLitBest = unnoised[0]
+					}
+				}
+				if minFallbackSlots != 0 {
+					var fbPeers []*models.Mock
+					for _, m := range sm {
+						slots := httpURLRedactedSlots(input, m, urlRes)
+						if minFallbackSlots < 0 || slots < minFallbackSlots {
+							fbPeers = append(fbPeers, m)
+						}
+					}
+					if len(fbPeers) > 0 {
+						fbPeers = integrations.WithoutKept(mockDb, fbPeers)
+					}
+					if len(fbPeers) > 0 {
+						for _, m := range h.sameCallBodies(fbPeers, streamCallBody.get(), userBodyNoise) {
+							if s := httpURLRedactedSlots(input, m, urlRes); minFallbackSlots < 0 || s < minFallbackSlots {
+								minFallbackSlots = s
+							}
+						}
+						if minFallbackSlots != 0 && mockCorrelation && !provenswitch.On() && len(input.body) > 0 {
+							for _, ch := range h.correlationMatches(input.body, fbPeers, true) {
+								if s := httpURLRedactedSlots(input, ch.mock, urlRes); minFallbackSlots < 0 || s < minFallbackSlots {
+									minFallbackSlots = s
+								}
+							}
+						}
+					}
+				}
+				var matchedBodies []*models.Mock
+				fromPass1 := false
+				if len(p1) > 0 {
+					matchedBodies = p1
+					fromPass1 = true
+				} else if !bestFromPass1 && len(p2) > 0 {
+					matchedBodies = p2
+				}
+				if len(matchedBodies) == 0 {
+					return true
+				}
+				chunkBest, chunkSlots := preferFewerRedactedURLFits(input, matchedBodies, urlRes)
+				if (fromPass1 && !bestFromPass1) || bestSlots < 0 || chunkSlots < bestSlots {
+					bestFromPass1 = fromPass1
+					bestSlots = chunkSlots
+					bestTier = append(bestTier[:0], chunkBest...)
+					best = nil
+				} else if fromPass1 == bestFromPass1 && chunkSlots == bestSlots {
+					bestTier = append(bestTier, chunkBest...)
+				} else {
+					return true
+				}
+				if !maxBootKnown || maxBootEpoch > 0 {
+					chunkBest = preferLatestStartupBoot(chunkBest, own, startupCutoff)
+				}
+				if best == nil || betterStartupBootCandidate(best, chunkBest[0], own, startupCutoff) {
+					best = chunkBest[0]
+				}
+				if bestFromPass1 && bestSlots == 0 && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+					return false
+				}
+				return true
+			}
+			if !maxBootKnown || maxBootEpoch > 0 {
+				sm = preferLatestStartupBoot(sm, own, startupCutoff)
+			}
+			okB, cand := h.exactBodyMatch(input.body, sm, heldFn)
+			if !okB {
+				return true
+			}
+			if maxBootKnown && maxBootEpoch <= 0 {
+				best = cand
+				return false
+			}
+			if betterStartupBootCandidate(best, cand, own, startupCutoff) {
+				best = cand
+			}
+			if giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+				return false
+			}
+			return true
+		}); sErr != nil {
+			return false, nil, nil, false, sErr
+		}
+		if streamErr != nil {
+			return false, nil, nil, false, streamErr
+		}
+		if best != nil && !bestFromPass1 && bestSlots > 0 && unnoisedLitBest != nil {
+			best = unnoisedLitBest
+			bestSlots = 0
+			bestTier = []*models.Mock{unnoisedLitBest}
+		}
+		if best != nil && bestSlots > 0 && minFallbackSlots >= 0 && minFallbackSlots < bestSlots {
+			return false, nil, nil, false, nil
+		}
+		if bestSlots > 0 {
+			bestTier = preferLatestStartupBoot(bestTier, own, startupCutoff)
+			if ambiguousRedactedURLFits(input, bestTier, urlRes, bestSlots) {
+				return false, nil, nil, false, errAmbiguousRedactedURL
+			}
+		}
+		if best == nil {
+			return false, nil, nil, false, nil
+		}
+		var (
+			commitCursor func()
+			answered     *answeredSequence
+		)
+		if statefulMocks && best.TestModeInfo.Consume == models.ConsumeCursorSaturate && best.Spec.HTTPReq != nil {
+			var cErr error
+			best, commitCursor, answered, cErr = h.resolveGiantLaxCursor(ctx, input, best, perTestMocks, streamKeys, filterChunk, own, mockDb, headerNoise, urlNoise, dynID)
+			if cErr != nil {
+				return false, nil, nil, false, cErr
+			}
+			if answered != nil {
+				return false, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, answered: answered}, false, nil
+			}
+		}
+		sv, claimed, cErr := h.claim(context.WithValue(ctx, keepForRepeatsKey{}, true), best, mockDb, nil, nil)
+		if cErr != nil {
+			return false, nil, nil, false, cErr
+		}
+		if !claimed {
+			return false, nil, nil, true, nil
+		}
+		recordServedAbsentExcusedForHTTP(ctx, mockDb, best, input, headerNoise, false)
+		if commitCursor != nil {
+			commitCursor()
+		}
+		noteServedAs(how, dynID, false)
+		return true, sv, nil, false, nil
+	}
+	// Helper: 3-tier cross-chunk lax matching in O(1) RAM:
+	//  Tier 1: correlationMatch (first match across all chunks wins immediately);
+	//  Tier 2: JSON PerformBodyMatch (+ optional strict noise) / non-JSON strict
+	//          + sameCallBodies (first sameCall match across all chunks beats any
+	//          fuzzy match in an earlier chunk);
+	//  Tier 3: global best performFuzzyMatch across all chunks (pairwise O(1) RAM).
+	streamLax := func(streamKeys []string, dynID bool) (matched bool, served *models.Mock, lastDiag *matchDiag, retry bool, err error) {
+		if localEndTurn == nil {
+			turn, end, aErr := admit(ctx, input.client, int64(len(input.body)))
+			localEndTurn = end
+			if aErr != nil {
+				return false, nil, nil, false, aErr
+			}
+			ctx = turn
+		}
+		callBody := callBodyRead{raw: input.body}
+		isJSON := pkg.IsJSON(input.body)
+		wantCorr := mockCorrelation && !provenswitch.On()
+
+		var (
+			bootInit         bool
+			startupCutoff    time.Time
+			maxBootEpoch     int
+			maxBootKnown     bool
+			corrBest         *models.Mock
+			corrBindings     map[string]string
+			corrSlots        = -1
+			corrTier         []*models.Mock
+			sameCallBest     *models.Mock
+			sameCallSlots    = -1
+			sameCallTier     []*models.Mock
+			singleBodyBest   *models.Mock
+			totalBodyMatched int
+			fuzzyBest        *models.Mock
+			fuzzySlots       = -1
+			fuzzyTier        []*models.Mock
+			urlRes           []*regexp.Regexp
+			urlResBuilt      bool
+			totalShortListed int
+			sawSchema        bool
+			sawAfterKept     bool
+			sawBeforeStrict  bool
+			sawBodyMatched   bool
+			streamErr        error
+		)
+		if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
+			if !bootInit {
+				startupCutoff = integrations.StartupCutoffOf(mockDb)
+				maxBootEpoch, maxBootKnown = integrations.MaxStartupBootEpochOf(mockDb, startupCutoff, models.HTTP, streamKeys...)
+				bootInit = true
+			}
+			ch := filterChunk(raw)
+			if len(ch) == 0 {
+				return true
+			}
+			sm, mErr := h.SchemaMatch(ctx, input, ch, headerNoise, urlNoise, dynID)
+			if mErr != nil {
+				streamErr = mErr
+				return false
+			}
+			if len(sm) == 0 {
+				return true
+			}
+			sawSchema = true
+			sm = integrations.WithoutKept(mockDb, sm)
+			if len(sm) == 0 {
+				return true
+			}
+			sawAfterKept = true
+			if !maxBootKnown || maxBootEpoch > 0 {
+				sm = preferLatestStartupBoot(sm, own, startupCutoff)
+			}
+			if hasURLRedaction() {
+				if !urlResBuilt {
+					urlRes, urlResBuilt = compileURLNoise(h.Logger, urlNoise), true
+				}
+				sortByRedactedURLSlots(input, sm, urlRes)
+			}
+
+			// Tier 1: correlation match (highest priority across all chunks).
+			if wantCorr {
+				if hasURLRedaction() {
+					if corrHits := h.correlationMatches(input.body, sm, true); len(corrHits) > 0 {
+						corrMocks := make([]*models.Mock, len(corrHits))
+						bindingsByMock := make(map[*models.Mock]map[string]string, len(corrHits))
+						for i, ch := range corrHits {
+							corrMocks[i] = ch.mock
+							bindingsByMock[ch.mock] = ch.bindings
+						}
+						chunkBest, chunkSlots := preferFewerRedactedURLFits(input, corrMocks, urlRes)
+						if corrSlots < 0 || chunkSlots < corrSlots {
+							corrSlots = chunkSlots
+							corrTier = append(corrTier[:0], chunkBest...)
+							corrBest = nil
+							corrBindings = nil
+						} else if chunkSlots == corrSlots {
+							corrTier = append(corrTier, chunkBest...)
+						}
+						if chunkSlots == corrSlots {
+							if !maxBootKnown || maxBootEpoch > 0 {
+								chunkBest = preferLatestStartupBoot(chunkBest, own, startupCutoff)
+							}
+							if corrBest == nil || betterStartupBootCandidate(corrBest, chunkBest[0], own, startupCutoff) {
+								corrBest = chunkBest[0]
+								corrBindings = bindingsByMock[corrBest]
+							}
+							if corrSlots == 0 && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(corrBest, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+								return false
+							}
+						}
+					}
+				} else if okC, bestC, bindings := h.correlationMatch(input.body, sm, true); okC {
+					if maxBootKnown && maxBootEpoch <= 0 {
+						corrBest = bestC
+						corrBindings = bindings
+						return false
+					}
+					if betterStartupBootCandidate(corrBest, bestC, own, startupCutoff) {
+						corrBest = bestC
+						corrBindings = bindings
+					}
+					if giantFitFinal(corrBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+						return false
+					}
+				}
+			}
+
+			// If Tier 2 already has a final literal winner, skip Tier 2/3 work
+			// while scanning remaining chunks for Tier 1.
+			if (!hasURLRedaction() || sameCallSlots == 0) && giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+				return true
+			}
+
+			shortListed := sm
+			if isJSON {
+				bodyMatched, bErr := h.PerformBodyMatch(ctx, sm, input.body)
+				if bErr != nil {
+					streamErr = bErr
+					return false
+				}
+				if len(bodyMatched) > 0 {
+					sawBeforeStrict = true
+				}
+				if schemaNoiseStrict {
+					bodyMatched = h.filterStrictNoiseMatches(bodyMatched, callBody.get(), userBodyNoise)
+				}
+				if len(bodyMatched) == 0 {
+					return true
+				}
+				sawBodyMatched = true
+				if totalBodyMatched == 0 {
+					singleBodyBest = bodyMatched[0]
+				}
+				totalBodyMatched += len(bodyMatched)
+				shortListed = bodyMatched
+			} else if schemaNoiseStrict {
+				var held []*models.Mock
+				for _, m := range shortListed {
+					if len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0 {
+						held = append(held, m)
+					}
+				}
+				if len(held) == 0 {
+					return true
+				}
+				shortListed = held
+			}
+
+			totalShortListed += len(shortListed)
+
+			// Tier 2: sameCallBodies (first match across all chunks wins over any fuzzy,
+			// while still letting a later pre-cutoff boot epoch or strictly fewer
+			// redacted URL slots replace an earlier candidate).
+			if sc := h.sameCallBodies(shortListed, callBody.get(), userBodyNoise); len(sc) > 0 {
+				if hasURLRedaction() {
+					scBest, scSlots := preferFewerRedactedURLFits(input, sc, urlRes)
+					if sameCallSlots < 0 || scSlots < sameCallSlots {
+						sameCallSlots = scSlots
+						sameCallTier = append(sameCallTier[:0], scBest...)
+						sameCallBest = nil
+					} else if scSlots == sameCallSlots {
+						sameCallTier = append(sameCallTier, scBest...)
+					} else {
+						return true
+					}
+					if !maxBootKnown || maxBootEpoch > 0 {
+						scBest = preferLatestStartupBoot(scBest, own, startupCutoff)
+					}
+					if sameCallBest == nil || betterStartupBootCandidate(sameCallBest, scBest[0], own, startupCutoff) {
+						sameCallBest = scBest[0]
+					}
+					if sameCallSlots == 0 && !wantCorr && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+						return false
+					}
+					return true
+				}
+				if maxBootKnown && maxBootEpoch <= 0 {
+					sameCallBest = sc[0]
+					return wantCorr
+				}
+				if betterStartupBootCandidate(sameCallBest, sc[0], own, startupCutoff) {
+					sameCallBest = sc[0]
+				}
+				if !wantCorr && giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+					return false
+				}
+				return true
+			}
+
+			// Tier 3: pairwise O(1)-RAM global best fuzzy match across all chunks.
+			fuzzyCands := shortListed
+			if hasURLRedaction() {
+				fzBest, fzSlots := preferFewerRedactedURLFits(input, shortListed, urlRes)
+				if fuzzySlots < 0 || fzSlots < fuzzySlots {
+					fuzzySlots = fzSlots
+					fuzzyTier = append(fuzzyTier[:0], fzBest...)
+					fuzzyBest = nil
+					fuzzyCands = fzBest
+				} else if fzSlots == fuzzySlots {
+					fuzzyTier = append(fuzzyTier, fzBest...)
+					fuzzyCands = fzBest
+				} else {
+					return true
+				}
+			}
+			okF, chunkBest, fErr := h.performFuzzyMatch(ctx, fuzzyCands, input.body)
+			if fErr != nil {
+				streamErr = fErr
+				return false
+			}
+			if okF && chunkBest != nil {
+				if fuzzyBest == nil {
+					fuzzyBest = chunkBest
+				} else {
+					pair := []*models.Mock{fuzzyBest, chunkBest}
+					if !maxBootKnown || maxBootEpoch > 0 {
+						pair = preferLatestStartupBoot(pair, own, startupCutoff)
+					}
+					okCmp, cmpBest, cErr := h.performFuzzyMatch(ctx, pair, input.body)
+					if cErr != nil {
+						streamErr = cErr
+						return false
+					}
+					if okCmp && cmpBest != nil {
+						fuzzyBest = cmpBest
+					}
+				}
+			}
+			return true
+		}); sErr != nil {
+			return false, nil, nil, false, sErr
+		}
+		if streamErr != nil {
+			return false, nil, nil, false, streamErr
+		}
+
+		// Resolve winner strictly by tier priority: Tier 1 > Tier 2 / SingleBody > Tier 3.
+		if corrBest != nil {
+			if corrSlots > 0 {
+				corrTier = preferLatestStartupBoot(corrTier, own, startupCutoff)
+				if ambiguousRedactedURLFits(input, corrTier, urlRes, corrSlots) {
+					return false, nil, nil, false, errAmbiguousRedactedURL
+				}
+			}
+			sv, claimed, cErr := h.claim(ctx, corrBest, mockDb, nil, corrBindings)
+			if cErr != nil {
+				return false, nil, nil, false, cErr
+			}
+			if !claimed {
+				return false, nil, nil, true, nil
+			}
+			recordServedAbsentExcusedForHTTP(ctx, mockDb, corrBest, input, headerNoise, false)
+			noteServedAs(how, dynID, false)
+			return true, sv, nil, false, nil
+		}
+		if sameCallSlots > 0 {
+			sameCallTier = preferLatestStartupBoot(sameCallTier, own, startupCutoff)
+			if ambiguousRedactedURLFits(input, sameCallTier, urlRes, sameCallSlots) {
+				return false, nil, nil, false, errAmbiguousRedactedURL
+			}
+		}
+		if sameCallBest == nil && fuzzySlots > 0 {
+			fuzzyTier = preferLatestStartupBoot(fuzzyTier, own, startupCutoff)
+			if ambiguousRedactedURLFits(input, fuzzyTier, urlRes, fuzzySlots) {
+				return false, nil, nil, false, errAmbiguousRedactedURL
+			}
+		}
+		if isJSON && totalBodyMatched == 1 && singleBodyBest != nil {
+			detected, _ := noiseEngine.Detect(singleBodyBest, input.body, userBodyNoise)
+			if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, singleBodyBest, input, headerNoise) {
+				detected = nil
+			}
+			sv, claimed, cErr := h.claim(ctx, singleBodyBest, mockDb, detected, nil)
+			if cErr != nil {
+				return false, nil, nil, false, cErr
+			}
+			if !claimed {
+				return false, nil, nil, true, nil
+			}
+			recordServedAbsentExcusedForHTTP(ctx, mockDb, singleBodyBest, input, headerNoise, false)
+			noteServedAs(how, dynID, false)
+			h.noteFieldsOnOneSide(how, singleBodyBest, callBody.get(), userBodyNoise)
+			return true, sv, nil, false, nil
+		}
+		var bestMatch *models.Mock
+		isClosestGuess := false
+		if sameCallBest != nil {
+			bestMatch = sameCallBest
+		} else if fuzzyBest != nil {
+			bestMatch = fuzzyBest
+			isClosestGuess = totalShortListed > 1
+		}
+		if bestMatch != nil {
+			detected, _ := noiseEngine.Detect(bestMatch, input.body, userBodyNoise)
+			if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, bestMatch, input, headerNoise) {
+				detected = nil
+			}
+			sv, claimed, cErr := h.claim(ctx, bestMatch, mockDb, detected, nil)
+			if cErr != nil {
+				return false, nil, nil, false, cErr
+			}
+			if !claimed {
+				return false, nil, nil, true, nil
+			}
+			recordServedAbsentExcusedForHTTP(ctx, mockDb, bestMatch, input, headerNoise, false)
+			noteServedAs(how, dynID, isClosestGuess)
+			if how != nil && how.answer == models.AnswerClosestBody {
+				how.fields = h.bodyFieldsDiffering(bestMatch, callBody.get(), userBodyNoise)
+			}
+			h.noteFieldsOnOneSide(how, bestMatch, callBody.get(), userBodyNoise)
+			return true, sv, nil, false, nil
+		}
+		phase := models.MatchPhaseExhausted
+		keptOnly := false
+		switch {
+		case !sawSchema:
+			phase = models.MatchPhaseSchema
+		case !sawAfterKept:
+			phase = models.MatchPhaseSchema
+			keptOnly = true
+		case isJSON && !sawBodyMatched:
+			if sawBeforeStrict {
+				phase = models.MatchPhaseStrict
+			} else {
+				phase = models.MatchPhaseBody
+			}
+		case !isJSON && schemaNoiseStrict && totalShortListed == 0:
+			phase = models.MatchPhaseStrict
+		}
+		return false, nil, &matchDiag{phase: phase, keptOnly: keptOnly, candidates: len(comparedPool), pool: comparedPool}, false, nil
+	}
+
+	var lastDiag *matchDiag
+	if !exactGiant {
+		// Failure Mode A: exact pathKey cohort is <=4096 (100% resident).
+		// Run exact-URL passes on resident real mockDb FIRST so an exact
+		// path match ALWAYS wins over a coarse dynamic-ID match.
+		if len(unfilteredMocks) > 0 {
+			wholeExact := laxRead{pass1: unfilteredMocks, compared: comparedPool}
+			okM, sv, d, rt, lErr := h.laxPasses(ctx, how, input, mockDb, wholeExact, own, &localEndTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
+			if lErr != nil {
+				return ctx, localEndTurn, false, nil, nil, false, false, lErr
+			}
+			if rt {
+				return ctx, localEndTurn, false, nil, nil, true, false, nil
+			}
+			if okM {
+				return ctx, localEndTurn, true, sv, nil, false, false, nil
+			}
+			lastDiag = d
+		}
+	} else {
+		// Failure Mode B: exact pathKey cohort is >4096. Run exact-URL +
+		// exact-body across ALL canonical chunks BEFORE any lax fallback.
+		// streamLax uses strict SchemaMatch directly and intentionally stays
+		// fail-closed without running the Pass-1 absent-header-key fallback.
+		okM, sv, d, rt, eErr := streamExactBody([]string{exactWinKey}, false)
+		if eErr != nil {
+			return ctx, localEndTurn, false, nil, nil, false, false, eErr
+		}
+		if rt {
+			return ctx, localEndTurn, false, nil, nil, true, false, nil
+		}
+		if okM {
+			return ctx, localEndTurn, true, sv, nil, false, false, nil
+		}
+		if d != nil && d.phase == models.MatchPhaseExhausted {
+			return ctx, localEndTurn, false, nil, d, false, false, nil
+		}
+		okM, sv, d, rt, lErr := streamLax([]string{exactWinKey}, false)
+		if lErr != nil {
+			return ctx, localEndTurn, false, nil, nil, false, false, lErr
+		}
+		if rt {
+			return ctx, localEndTurn, false, nil, nil, true, false, nil
+		}
+		if okM {
+			return ctx, localEndTurn, true, sv, nil, false, false, nil
+		}
+		if d != nil {
+			lastDiag = d
+		}
+	}
+	// Coarse dynamic-ID fallback ONLY after exact-URL found zero schema
+	// matches (matching laxPasses: never fall back after kept-for-repeats,
+	// body_mismatch, strict_noise_reject, or exhausted).
+	if autoURLDynamic && coarseWinKey != "" && (coarseGiant || exactGiant) &&
+		(lastDiag == nil || (lastDiag.phase == models.MatchPhaseSchema && !lastDiag.keptOnly)) {
+		okM, sv, d, rt, eErr := streamExactBody([]string{coarseWinKey}, true)
+		if eErr != nil {
+			return ctx, localEndTurn, false, nil, nil, false, false, eErr
+		}
+		if rt {
+			return ctx, localEndTurn, false, nil, nil, true, false, nil
+		}
+		if okM {
+			return ctx, localEndTurn, true, sv, nil, false, false, nil
+		}
+		if d != nil && d.phase == models.MatchPhaseExhausted {
+			return ctx, localEndTurn, false, nil, d, false, false, nil
+		}
+		okM, sv, d, rt, lErr := streamLax([]string{coarseWinKey}, true)
+		if lErr != nil {
+			return ctx, localEndTurn, false, nil, nil, false, false, lErr
+		}
+		if rt {
+			return ctx, localEndTurn, false, nil, nil, true, false, nil
+		}
+		if okM {
+			return ctx, localEndTurn, true, sv, nil, false, false, nil
+		}
+		if d != nil {
+			lastDiag = d
+		}
+	}
+	if lastDiag == nil {
+		lastDiag = &matchDiag{phase: models.MatchPhaseSchema, candidates: len(comparedPool), pool: comparedPool}
+	}
+	return ctx, localEndTurn, false, nil, lastDiag, false, true, nil
+}
+
+// laxRead is what the passes of a call with the proven switch off read
+// (laxPasses): the recordings the first pass compares, those the second
+// compares (when nil, pass1 is reused with no closure allocation), and the
+// miss a pass reports, completed with the pool the call was compared against
+// (when missed is nil, compared is used directly).
+type laxRead struct {
+	pass1              []*models.Mock
+	compared           []*models.Mock
+	pass2              func() ([]*models.Mock, error)
+	missed             func(*matchDiag) (*matchDiag, error)
+	holdRearm          bool
+	absentFallbackOnly bool
+}
+
+// canRunAbsentHeaderFallback reports whether decodeHTTP's last-resort Pass-1
+// absent-header-key fallback may run after all strict passes (primary exact,
+// dynamic-ID, env-rewrite, S12 background, AnswerRepeatRead, tryReadThrough,
+// and open-at-stop) missed with zero strict schema survivors.
+func canRunAbsentHeaderFallback(diag *matchDiag, mockDb integrations.MockMemDb) bool {
+	if provenswitch.On() || !integrations.TolerateAbsentHeaderKeysFor(mockDb) {
+		return false
+	}
+	return diag == nil || (diag.phase == models.MatchPhaseSchema && !diag.keptOnly)
+}
+
+// miss is laxPasses' answer for a call no recording answers: d, completed.
+func (rd laxRead) miss(d *matchDiag) (bool, *models.Mock, *matchDiag, bool, error) {
+	if rd.missed == nil {
+		d.candidates, d.pool = len(rd.compared), rd.compared
+		return false, nil, d, false, nil
+	}
+	d, err := rd.missed(d)
+	if err != nil {
+		return false, nil, nil, false, err
+	}
+	return false, nil, d, false, nil
+}
+
+// laxPasses are matchCascade's passes with the proven switch off, over the
+// recordings rd reads: the schema match (exact path or url noise, then
+// auto-detected id segments), the exact body, the correlation, the body
+// schema and the fuzzy match. retry: a claim was lost to another call,
+// which then reads the store again. endTurn holds the call's turn (admit),
+// taken here when the call holds none. how notes when a call is served with
+// another call's recording (noteServedAs, reportServedAnother).
+func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb integrations.MockMemDb, rd laxRead, own func(*models.Mock) bool, endTurn *func(), noiseEngine *mocknoise.Engine, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, bool, error) {
+	if *endTurn == nil {
+		turn, end, err := admit(ctx, input.client, int64(len(input.body))+recordedBytes(rd.pass1, models.Method(input.method)))
+		*endTurn = end
+		if err != nil {
+			return false, nil, nil, false, err
+		}
+		ctx = turn
+	}
+
+	// The call's body, read once for this match, the first time a check
+	// reads it (callBodyRead): every check below that compares it with
+	// recordings (filterStrictNoiseMatches, noteFieldsOnOneSide,
+	// sameCallBodies, bodyFieldsDiffering) reads this one, and a call
+	// served before any of them makes none.
+	callBody := callBodyRead{raw: input.body}
+
+	// Matching process
+	var schemaMatched []*models.Mock
+	var err error
+	idVaried := false
+	if !rd.absentFallbackOnly {
+		// Pass 1: exact URL + configured url-noise only. Deterministic and
+		// genuinely-distinct calls match here and are never relaxed.
+		schemaMatched, err = h.SchemaMatch(ctx, input, rd.pass1, headerNoise, urlNoise, false)
+		if err != nil {
+			return false, nil, nil, false, err
+		}
+		// Pass 2 (zero-config DEFAULT): only when nothing matched the URL exactly
+		// or under url-noise, retry allowing auto-detected dynamic id segments
+		// (numeric/uuid/hex/long token) to vary — so a non-deterministic path id
+		// doesn't 502 with no config. Disable via OutgoingOptions.DisableAutoURLDynamic.
+		// A recording this pass finds is of another path: the call is
+		// served with it, and reported as answered with another call's
+		// recording (noteServedAs, reportServedAnother), never as its own.
+		if len(schemaMatched) == 0 && autoURLDynamic {
+			pass2 := rd.pass1
+			if rd.pass2 != nil {
+				pass2, err = rd.pass2()
+				if err != nil {
+					return false, nil, nil, false, err
+				}
+			}
+			schemaMatched, err = h.SchemaMatch(ctx, input, pass2, headerNoise, urlNoise, true)
+			if err != nil {
+				return false, nil, nil, false, err
+			}
+			if len(schemaMatched) > 0 {
+				idVaried = true
+				if ce := h.Logger.Check(zap.DebugLevel, "http url: matched via auto-detected dynamic path segment(s) after no exact/url-noise match"); ce != nil {
+					ce.Write(zap.Int("candidates", len(schemaMatched)))
+				}
+			}
+		}
+	}
+
+	// Pass 3 (Pass-1 guarded absent-header-key fallback, OFF by default):
+	// runs ONLY when explicitly requested via absentFallbackOnly (from
+	// decodeHTTP after every strict pass, tryReadThrough, and open-at-stop
+	// missed with zero strict schema survivors), KEPLOY_PROVEN is off, and the
+	// open test opted into TolerateAbsentHeaderKeys. Re-runs SchemaMatch with
+	// absent non-protected, non-discriminator header keys excused over ONLY
+	// the per-test pool plus explicitly named Mapping.Worker/Startup mocks
+	// (never autoURLDynamic, never fuzzy Levenshtein-body selection).
+	headerTolerated := false
+	var toleratedKeys []string
+	if rd.absentFallbackOnly && !provenswitch.On() && integrations.TolerateAbsentHeaderKeysFor(mockDb) {
+		schemaMatched, toleratedKeys, err = h.schemaMatchTolerateAbsentHeaders(ctx, input, rd.pass1, own, mockDb, headerNoise, urlNoise)
+		if err != nil {
+			return false, nil, nil, false, err
+		}
+		if len(schemaMatched) > 0 {
+			headerTolerated = true
+		}
+	}
+
+	if len(schemaMatched) == 0 {
+		return rd.miss(&matchDiag{phase: models.MatchPhaseSchema})
+	}
+
+	if ce := h.Logger.Check(zap.DebugLevel, "http mock schema match results"); ce != nil {
+		ce.Write(zap.Int("schema_matched", len(schemaMatched)),
+			zap.Int("total_http_mocks", len(rd.pass1)))
+	}
+
+	schemaMatched = preferLatestStartupBoot(schemaMatched, own, integrations.StartupCutoffOf(mockDb))
+	var urlRes []*regexp.Regexp
+	if hasURLRedaction() {
+		urlRes = compileURLNoise(h.Logger, urlNoise)
+		sortByRedactedURLSlots(input, schemaMatched, urlRes)
+	}
+
+	// Exact body match
+	// A value the obfuscator redacted is excused there, but one that
+	// keploy.yml's request-body patterns guard holds the live value.
+	heldFn := func(m *models.Mock) bool {
+		return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
+	}
+	var (
+		ok        bool
+		bestMatch *models.Mock
+	)
+	if hasURLRedaction() {
+		matchedBodies := h.exactBodyMatchesForRedactionCtx(ctx, input, urlRes, schemaMatched, heldFn)
+		if len(matchedBodies) > 0 {
+			bestTier, minSlots := preferFewerRedactedURLFits(input, matchedBodies, urlRes)
+			// Do not let a redacted-URL Pass-2 match short-circuit ahead of a
+			// strictly more specific (lower-slot) literal-URL mock that matches
+			// via learned/user ReqBodyNoise (sameCallBodies) or Spec.Correlations.
+			yieldToLowerSlot := false
+			if minSlots > 0 {
+				var lowerSlot []*models.Mock
+				for _, m := range schemaMatched {
+					if httpURLRedactedSlots(input, m, urlRes) < minSlots {
+						lowerSlot = append(lowerSlot, m)
+					}
+				}
+				if len(lowerSlot) > 0 {
+					lowerFresh := integrations.WithoutKept(mockDb, lowerSlot)
+					if len(lowerFresh) > 0 {
+						if mockCorrelation && !provenswitch.On() && len(input.body) > 0 && len(h.correlationMatches(input.body, lowerFresh, true)) > 0 {
+							yieldToLowerSlot = true
+						} else if len(h.sameCallBodies(lowerFresh, callBody.get(), userBodyNoise)) > 0 {
+							yieldToLowerSlot = true
+						}
+					}
+				}
+			}
+			if !yieldToLowerSlot {
+				if ambiguousRedactedURLFits(input, bestTier, urlRes, minSlots) {
+					return false, nil, nil, false, errAmbiguousRedactedURL
+				}
+				bestTier = preferLatestStartupBoot(bestTier, own, integrations.StartupCutoffOf(mockDb))
+				bestMatch = bestTier[0]
+				schemaMatched = bestTier
+				ok = true
+			}
+		}
+	} else {
+		ok, bestMatch = h.exactBodyMatchCtx(ctx, input.body, schemaMatched, heldFn)
+	}
+	if ok {
+		var commitCursor func()
+		if !headerTolerated {
+			// Stateful dependency: when several recorded responses share this
+			// exact request (a counter, a created-then-read row), serve them in
+			// record order via a per-request cursor instead of always the first,
+			// then saturate on the last. No-op for a single recording.
+			var answered *answeredSequence
+			bestMatch, commitCursor, answered = h.cursorPick(bestMatch, schemaMatched, own, mockDb, statefulMocks)
+			if answered != nil {
+				return rd.miss(&matchDiag{phase: models.MatchPhaseExhausted, schemaMatched: schemaMatched, answered: answered})
+			}
+		} else if own != nil && !own(bestMatch) {
+			bestMatch, commitCursor = h.cursorPickSessionOnly(bestMatch, schemaMatched, own, mockDb, statefulMocks)
+		}
+		if ce := h.Logger.Check(zap.DebugLevel, "exact body match found"); ce != nil {
+			ce.Write(zap.String("mock name", bestMatch.Name))
+		}
+		// Exact (byte-equal) body — nothing drifted, so no noise to detect.
+		// A per-test recording served here is kept for its test's
+		// byte-identical repeats (updateMock), except in the Pass-1 guarded
+		// absent-header fallback tier where record-order consume-on-serve
+		// applies strictly.
+		claimCtx := ctx
+		if !headerTolerated {
+			claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+		}
+		served, claimed, err := h.claim(claimCtx, bestMatch, mockDb, nil, nil)
+		if err != nil {
+			return false, nil, nil, false, err
+		}
+		if !claimed {
+			return false, nil, nil, true, nil
+		}
+		recordServedAbsentExcusedForHTTP(ctx, mockDb, bestMatch, input, headerNoise, false)
+		if headerTolerated {
+			recordPass1ToleratedAbsentHeaders(ctx, how, mockDb, bestMatch, input, toleratedKeys)
+		}
+		// Advance the cursor only now the response is actually served, so a
+		// failed claim + retry does not skip a recorded response.
+		if commitCursor != nil {
+			commitCursor()
+		}
+		noteServedAs(how, idVaried, false)
+		return true, served, nil, false, nil
+	}
+
+	// A per-test recording kept for its test's repeats (updateMock) answers
+	// a byte-identical repeat only, through the exact-body pass above: no
+	// later pass, which matches requests that differ, may serve it again.
+	schemaMatched = integrations.WithoutKept(mockDb, schemaMatched)
+	if len(schemaMatched) == 0 {
+		return rd.miss(&matchDiag{phase: models.MatchPhaseSchema, keptOnly: true})
+	}
+
+	// App-random → dependency-echo correlation: a mock whose request carries
+	// an app-minted random value the dependency reflects back won't byte-match
+	// (the live value differs). Select it by matching every non-correlated
+	// field, capture the live value, and render it into the served response —
+	// run BEFORE the lenient key-schema / fuzzy passes so a correlated mock is
+	// not served stale or rejected by strict noise.
+	// Under the proven switch an echo is a variable of its call, followed
+	// by the variable pass; shape-detected correlations are not honoured.
+	var (
+		okC      bool
+		bestC    *models.Mock
+		bindings map[string]string
+	)
+	if hasURLRedaction() {
+		if corrHits := h.correlationMatches(input.body, schemaMatched, mockCorrelation && !provenswitch.On()); len(corrHits) > 0 {
+			corrMocks := make([]*models.Mock, len(corrHits))
+			bindingsByMock := make(map[*models.Mock]map[string]string, len(corrHits))
+			for i, ch := range corrHits {
+				corrMocks[i] = ch.mock
+				bindingsByMock[ch.mock] = ch.bindings
+			}
+			bestTier, minSlots := preferFewerRedactedURLFits(input, corrMocks, urlRes)
+			if minSlots > 0 && ambiguousRedactedURLFits(input, bestTier, urlRes, minSlots) {
+				return false, nil, nil, false, errAmbiguousRedactedURL
+			}
+			bestTier = preferLatestStartupBoot(bestTier, own, integrations.StartupCutoffOf(mockDb))
+			bestC = bestTier[0]
+			bindings = bindingsByMock[bestC]
+			okC = true
+		}
+	} else {
+		okC, bestC, bindings = h.correlationMatch(input.body, schemaMatched, mockCorrelation && !provenswitch.On())
+	}
+	if okC {
+		if ce := h.Logger.Check(zap.DebugLevel, "correlation match found"); ce != nil {
+			ce.Write(zap.String("mock name", bestC.Name))
+		}
+		served, claimed, err := h.claim(ctx, bestC, mockDb, nil, bindings)
+		if err != nil {
+			return false, nil, nil, false, err
+		}
+		if !claimed {
+			return false, nil, nil, true, nil
+		}
+		recordServedAbsentExcusedForHTTP(ctx, mockDb, bestC, input, headerNoise, false)
+		if headerTolerated {
+			recordPass1ToleratedAbsentHeaders(ctx, how, mockDb, bestC, input, toleratedKeys)
+		}
+		noteServedAs(how, idVaried, false)
+		return true, served, nil, false, nil
+	}
+
+	shortListed := schemaMatched
+	// Schema match for JSON bodies
+	if pkg.IsJSON(input.body) {
+		bodyMatched, err := h.PerformBodyMatch(ctx, schemaMatched, input.body)
+		if err != nil {
+			return false, nil, nil, false, err
+		}
+
+		// Strict enforcement (replay path): a candidate's recorded body
+		// must be the call's, both ways and whole, except the user's
+		// configured body noise and any learned req_body_noise paths. A
+		// drift on a non-noise field, a field only one side holds among
+		// them, rejects that candidate, so a changed-but-unmarked field
+		// fails the test instead of being silently served. This applies
+		// even to candidates with no learned noise — strict mode value-checks
+		// the whole body, not just the lenient key/schema match above.
+		beforeStrict := len(bodyMatched)
+		if schemaNoiseStrict {
+			bodyMatched = h.filterStrictNoiseMatches(bodyMatched, callBody.get(), userBodyNoise)
+		}
+
+		if len(bodyMatched) == 0 {
+			h.Logger.Debug("No mock found with body schema match")
+			phase := models.MatchPhaseBody
+			if beforeStrict > 0 {
+				phase = models.MatchPhaseStrict
+			}
+			return rd.miss(&matchDiag{phase: phase, schemaMatched: schemaMatched})
+		}
+
+		if len(bodyMatched) == 1 {
+			if ce := h.Logger.Check(zap.DebugLevel, "body match found"); ce != nil {
+				ce.Write(zap.String("mock name", bodyMatched[0].Name))
+			}
+			var detected map[string][]string
+			if !headerTolerated {
+				detected, _ = noiseEngine.Detect(bodyMatched[0], input.body, userBodyNoise)
+				if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, bodyMatched[0], input, headerNoise) {
+					detected = nil
+				}
+			}
+			served, claimed, err := h.claim(ctx, bodyMatched[0], mockDb, detected, nil)
+			if err != nil {
+				return false, nil, nil, false, err
+			}
+			if !claimed {
+				return false, nil, nil, true, nil
+			}
+			recordServedAbsentExcusedForHTTP(ctx, mockDb, bodyMatched[0], input, headerNoise, false)
+			if headerTolerated {
+				recordPass1ToleratedAbsentHeaders(ctx, how, mockDb, bodyMatched[0], input, toleratedKeys)
+			}
+			// The one recording whose body keys the call's holds is
+			// another call's where a field only one of the two
+			// bodies holds is outside noise (noteFieldsOnOneSide).
+			noteServedAs(how, idVaried, false)
+			h.noteFieldsOnOneSide(how, bodyMatched[0], callBody.get(), userBodyNoise)
+			return true, served, nil, false, nil
+		}
+
+		// More than one match, perform fuzzy match
+		shortListed = bodyMatched
+	} else if schemaNoiseStrict {
+		// A body that is not JSON (a form) is value-checked only where
+		// keploy.yml's request-body patterns guard a field: they hold
+		// both values, or the live one where the obfuscator redacted
+		// the recorded one.
+		var held []*models.Mock
+		for _, m := range shortListed {
+			if len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0 {
+				held = append(held, m)
+			}
+		}
+		if len(held) == 0 {
+			return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: schemaMatched})
+		}
+		shortListed = held
+	}
+
+	// A recording whose body is the call's outside the noise keploy.yml
+	// declares and the record learned (sameCallBodies: compared both
+	// ways and whole, so key order and spacing are no difference while
+	// a field only one side holds is) is a recording
+	// of this very call, and the call is served as its own: the first
+	// of them in the order the store holds them (the test's own in
+	// recorded order, then the session's), never the closest string,
+	// so a noise value that changes on every run never changes which
+	// recording serves it. Only when none is, the closest of several
+	// recordings is a guess between calls.
+	sameCall := h.sameCallBodies(shortListed, callBody.get(), userBodyNoise)
+	isMatched := len(sameCall) > 0
+	if isMatched {
+		if hasURLRedaction() && len(sameCall) > 1 {
+			bestTier, minSlots := preferFewerRedactedURLFits(input, sameCall, urlRes)
+			if ambiguousRedactedURLFits(input, bestTier, urlRes, minSlots) {
+				return false, nil, nil, false, errAmbiguousRedactedURL
+			}
+			sameCall = bestTier
+		}
+		bestMatch = sameCall[0]
+	} else {
+		// Pass-1 guarded absent-header fallback never reaches fuzzy
+		// Levenshtein-body selection.
+		if headerTolerated {
+			return rd.miss(&matchDiag{phase: models.MatchPhaseBody, schemaMatched: shortListed})
+		}
+		if hasURLRedaction() && len(shortListed) > 1 {
+			bestTier, minSlots := preferFewerRedactedURLFits(input, shortListed, urlRes)
+			if ambiguousRedactedURLFits(input, bestTier, urlRes, minSlots) {
+				return false, nil, nil, false, errAmbiguousRedactedURL
+			}
+			shortListed = bestTier
+		}
+		h.Logger.Debug("Performing fuzzy match for req buffer")
+		isMatched, bestMatch, err = h.performFuzzyMatch(ctx, shortListed, input.body)
+		if err != nil {
+			return false, nil, nil, false, err
+		}
+	}
+	if isMatched {
+		if ce := h.Logger.Check(zap.DebugLevel, "fuzzy match found a matching mock"); ce != nil {
+			ce.Write(zap.String("mock name", bestMatch.Name))
+		}
+		var detected map[string][]string
+		if !headerTolerated {
+			detected, _ = noiseEngine.Detect(bestMatch, input.body, userBodyNoise)
+			if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, bestMatch, input, headerNoise) {
+				detected = nil
+			}
+		}
+		served, claimed, err := h.claim(ctx, bestMatch, mockDb, detected, nil)
+		if err != nil {
+			return false, nil, nil, false, err
+		}
+		if !claimed {
+			return false, nil, nil, true, nil
+		}
+		recordServedAbsentExcusedForHTTP(ctx, mockDb, bestMatch, input, headerNoise, false)
+		if headerTolerated {
+			recordPass1ToleratedAbsentHeaders(ctx, how, mockDb, bestMatch, input, toleratedKeys)
+		}
+		// The closest of several recordings, none of which is the
+		// call's outside noise (sameCall), is a guess between calls: it is
+		// another call's recording, and the report names the body
+		// fields it differs at (bodyFieldsDiffering). One recording
+		// left is another call's, as the body-keys pass's one match
+		// is, where a field only one of the two bodies holds is outside
+		// noise (noteFieldsOnOneSide).
+		noteServedAs(how, idVaried, len(sameCall) == 0 && len(shortListed) > 1)
+		if how != nil && how.answer == models.AnswerClosestBody {
+			how.fields = h.bodyFieldsDiffering(bestMatch, callBody.get(), userBodyNoise)
+		}
+		h.noteFieldsOnOneSide(how, bestMatch, callBody.get(), userBodyNoise)
+		return true, served, nil, false, nil
+	}
+	return rd.miss(&matchDiag{phase: models.MatchPhaseExhausted, schemaMatched: shortListed})
+}
+
+// cursorPick advances a stateful dependency through its recorded responses. When
+// stateful mocks are enabled and bestMatch is a cursor-consumption mock
+// (ConsumeCursorSaturate), it gathers every schema-matched mock carrying the
+// SAME request (method + URL + body), orders them by record time, and returns
+// the cursor-th one so repeated identical requests get served 1,2,3,… and then
+// saturate on the last. It returns a commit closure the caller must call once
+// the response is actually served (after a successful claim), so a failed/
+// retried match does not skip a recording; commit is nil when no cursoring
+// applies. Returns bestMatch unchanged (commit nil) when stateful mocks are off,
+// the store exposes no cursor, or there is only one recorded response for the
+// request (the common case, where cursor == reuse — byte-identical to legacy).
+// Under exact serving the walk is servedWalk's, over every recording of the
+// request the store stages: answered, non-nil, is the call's miss (no
+// recording) when each the walk holds has answered and the last can answer
+// no more.
+//
+// Scope: the group is gathered by BYTE-EXACT request body, which covers stateful
+// dependencies whose repeated requests are identical (a counter, a created-then-
+// read row). A stateful request that carries a noisy/rotating field in its body
+// (so the recordings are NOT byte-equal) is not grouped here and replays as the
+// first recording; that case is handled by request→response correlation (masked
+// grouping), tracked separately — see correlation-auto-replay. This is a known,
+// documented limit, not a silent catch-all.
+func (h *HTTP) cursorPick(bestMatch *models.Mock, schemaMatched []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, statefulMocks bool) (*models.Mock, func(), *answeredSequence) {
+	if !statefulMocks || bestMatch == nil || bestMatch.TestModeInfo.Consume != models.ConsumeCursorSaturate {
+		return bestMatch, nil, nil
+	}
+	if bestMatch.Spec.HTTPReq == nil {
+		return bestMatch, nil, nil
+	}
+	sv, exact := integrations.SequenceViewOf(mockDb)
+	cs, ok := mockDb.(integrations.MockCursor)
+	if !ok && !exact {
+		return bestMatch, nil, nil
+	}
+	group, key, inBand := cursorGroup(bestMatch, schemaMatched, own, integrations.StartupCutoffOf(mockDb))
+	if exact {
+		// Under exact serving each recording carries its served mark in
+		// the view's cursor, and the test's sequence is fixed by every
+		// recording of the request the store stages, from the test's
+		// recorded window on: a recording another call spent leaves the
+		// group without moving the rest, which a position into the group
+		// would skip, and without moving the window. One recording left
+		// may be outside it, so even one is walked. Under the background
+		// rules the background is walked on its own cursor over every
+		// recording of it the store stages (statefulBand, bandWalk), as
+		// the strict and variable passes walk it.
+		band, bcs, bg, ofBand := statefulBand(bestMatch, group, own, mockDb, cs)
+		variables := provenswitch.On()
+		i, commit, answered := bandWalk(band, bcs, bg, sv, mockDb, func(m *models.Mock) bool {
+			return sameCursorRequest(m, bestMatch) && inBand(m) && ofBand(m) && (!variables || !hasVariables(m))
+		})
+		if answered != nil {
+			return nil, nil, answered
+		}
+		return band[i], commit, nil
+	}
+	if len(group) <= 1 {
+		return bestMatch, nil, nil // single recording: nothing to advance through
+	}
+	idx := cs.MockCursorIndex(key, len(group))
+	if idx < 0 || idx >= len(group) {
+		return bestMatch, nil, nil
+	}
+	n := len(group)
+	return group[idx], func() { cs.AdvanceMockCursor(key, idx, n) }, nil
+}
+
+// cursorPickSessionOnly advances a stateful explicit Mapping.Worker /
+// Mapping.Startup session survivor through its own schema-matched survivor
+// group via MockCursor without consulting SequenceView (so non-worker session
+// recordings are never admitted during the Pass-1 absent-header fallback).
+func (h *HTTP) cursorPickSessionOnly(bestMatch *models.Mock, schemaMatched []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, statefulMocks bool) (*models.Mock, func()) {
+	if !statefulMocks || bestMatch == nil || bestMatch.Spec.HTTPReq == nil || bestMatch.TestModeInfo.Consume != models.ConsumeCursorSaturate {
+		return bestMatch, nil
+	}
+	cs, ok := mockDb.(integrations.MockCursor)
+	if !ok {
+		return bestMatch, nil
+	}
+	group, key, _ := cursorGroup(bestMatch, schemaMatched, own, integrations.StartupCutoffOf(mockDb))
+	if len(group) <= 1 {
+		return bestMatch, nil
+	}
+	idx := cs.MockCursorIndex(key, len(group))
+	if idx < 0 || idx >= len(group) {
+		return bestMatch, nil
+	}
+	n := len(group)
+	return group[idx], func() { cs.AdvanceMockCursor(key, idx, n) }
+}
+
+// resolveGiantStrictCursor resolves stateful ConsumeCursorSaturate cursoring on
+// a giant HTTP cohort (>4096) under KEPLOY_PROVEN=1 in O(1) RAM by streaming
+// mergeHTTPGiantByReqTime (ReqTimestampMock order) so served resident mocks
+// stay in their original recorded slot and cursoring never saturates at chunk #1.
+func (h *HTTP) resolveGiantStrictCursor(ctx context.Context, input *req, live destination, sieve strictSieve, firstFit *models.Mock, perTestMocks []*models.Mock, exactWinKey string, filterStrictChunk func([]*models.Mock) []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, strict strictNoise) (*models.Mock, func(), *answeredSequence, error) {
+	sv, exact := integrations.SequenceViewOf(mockDb)
+	cs, hasCS := mockDb.(integrations.MockCursor)
+	if !hasCS && !exact {
+		return firstFit, nil, nil, nil
+	}
+	_, bcs, bg, ofBand := statefulBand(firstFit, []*models.Mock{firstFit}, own, mockDb, cs)
+	matchesFit := func(m *models.Mock) bool {
+		return m != nil && m.Spec.HTTPReq != nil &&
+			m.TestModeInfo.Consume == models.ConsumeCursorSaturate &&
+			ofBand(m) && sieve.mayBe(m) && len(strictDiff(ctx, input, live, m, strict)) == 0
+	}
+	if exact {
+		return streamExactSequenceWalk(mockDb, perTestMocks, []string{exactWinKey}, filterStrictChunk,
+			func(ch []*models.Mock) ([]*models.Mock, error) {
+				var out []*models.Mock
+				for _, m := range ch {
+					if m != nil && m.Spec.HTTPReq != nil && isOpenAtStop(m) == isOpenAtStop(firstFit) && !hasVariables(m) && matchesFit(m) {
+						out = append(out, m)
+					}
+				}
+				return out, nil
+			},
+			func(ch []*models.Mock) ([]*models.Mock, error) { return ch, nil },
+			sv, bcs, bg, firstFit)
+	}
+	var (
+		firstInOrder *models.Mock
+		picked       *models.Mock
+		lastMatch    *models.Mock
+		commit       func()
+	)
+	if err := mergeHTTPGiantByReqTime(mockDb, perTestMocks, []string{exactWinKey}, 2048, func(raw []*models.Mock) bool {
+		for _, m := range filterStrictChunk(raw) {
+			if !matchesFit(m) {
+				continue
+			}
+			if firstInOrder == nil {
+				firstInOrder = m
+			}
+			lastMatch = m
+			key := servedKey(m)
+			switch idx := bcs.MockCursorIndex(key, 2); {
+			case idx < 0:
+				picked = firstInOrder
+				return false
+			case idx == 0:
+				picked = m
+				commit = func() { bcs.AdvanceMockCursor(key, 0, 2) }
+				return false
+			}
+		}
+		return true
+	}); err != nil {
+		return nil, nil, nil, err
+	}
+	if picked == nil {
+		picked = lastMatch
+	}
+	if picked == nil {
+		picked = firstFit
+	}
+	return picked, commit, nil, nil
+}
+
+// resolveGiantLaxCursor resolves stateful ConsumeCursorSaturate cursoring on a
+// giant HTTP cohort (>4096) in O(1) RAM by streaming mergeHTTPGiantByReqTime
+// (ReqTimestampMock order) so SortOrder-bumped resident mocks stay in their
+// original recorded slot and cursor indices advance cleanly across all chunks
+// up to the true cohort size.
+func (h *HTTP) resolveGiantLaxCursor(ctx context.Context, input *req, best *models.Mock, perTestMocks []*models.Mock, streamKeys []string, filterChunk func([]*models.Mock) []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, headerNoise map[string][]string, urlNoise []string, dynID bool) (*models.Mock, func(), *answeredSequence, error) {
+	sv, exact := integrations.SequenceViewOf(mockDb)
+	cs, hasCS := mockDb.(integrations.MockCursor)
+	if !hasCS && !exact {
+		return best, nil, nil, nil
+	}
+	epochOK := startupBootEpochFilter(best, nil, own, integrations.StartupCutoffOf(mockDb))
+	inBand := func(m *models.Mock) bool { return (own != nil && own(m)) || epochOK(m) }
+	ownBand := true
+	if best.TestModeInfo.Lifetime == models.LifetimePerTest && own != nil {
+		ownBand = own(best)
+		if ownBand {
+			inBand = func(m *models.Mock) bool { return own(m) }
+		} else {
+			inBand = func(m *models.Mock) bool { return !own(m) && epochOK(m) }
+		}
+	}
+	key, ok := models.StatefulSequenceKey(best)
+	if !ok {
+		key = cursorKey(string(best.Spec.HTTPReq.Method), best.Spec.HTTPReq.URL, best.Spec.HTTPReq.EffectiveBody())
+	}
+	if !ownBand {
+		key = outsideWindowCursorPrefix + key
+	}
+	selectChunk := func(ch []*models.Mock, extra func(*models.Mock) bool) ([]*models.Mock, error) {
+		var cand []*models.Mock
+		for _, m := range ch {
+			if sameCursorRequest(m, best) && inBand(m) && (extra == nil || extra(m)) {
+				cand = append(cand, m)
+			}
+		}
+		if len(cand) == 0 {
+			return nil, nil
+		}
+		return h.SchemaMatch(ctx, input, cand, headerNoise, urlNoise, dynID)
+	}
+	if exact {
+		_, bcs, bg, ofBand := statefulBand(best, []*models.Mock{best}, own, mockDb, cs)
+		variables := provenswitch.On()
+		return streamExactSequenceWalk(mockDb, perTestMocks, streamKeys, filterChunk,
+			func(ch []*models.Mock) ([]*models.Mock, error) {
+				var out []*models.Mock
+				for _, m := range ch {
+					if m != nil && m.Spec.HTTPReq != nil && isOpenAtStop(m) == isOpenAtStop(best) &&
+						sameCursorRequest(m, best) && inBand(m) && ofBand(m) && (!variables || !hasVariables(m)) {
+						out = append(out, m)
+					}
+				}
+				return out, nil
+			},
+			func(ch []*models.Mock) ([]*models.Mock, error) {
+				if len(ch) == 0 {
+					return nil, nil
+				}
+				return h.SchemaMatch(ctx, input, ch, headerNoise, urlNoise, dynID)
+			},
+			sv, bcs, bg, best)
+	}
+	curVal := cs.MockCursorIndex(key, math.MaxInt)
+	if curVal < 0 {
+		return best, nil, nil, nil
+	}
+	var (
+		target     *models.Mock
+		lastMatch  *models.Mock
+		totalCount int
+		streamErr  error
+	)
+	if err := mergeHTTPGiantByReqTime(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
+		ch := filterChunk(raw)
+		if len(ch) == 0 {
+			return true
+		}
+		sm, mErr := selectChunk(ch, nil)
+		if mErr != nil {
+			streamErr = mErr
+			return false
+		}
+		for _, m := range sm {
+			if totalCount == curVal {
+				target = m
+			}
+			lastMatch = m
+			totalCount++
+			if totalCount >= curVal+2 {
+				return false
+			}
+		}
+		return true
+	}); err != nil {
+		return nil, nil, nil, err
+	}
+	if streamErr != nil {
+		return nil, nil, nil, streamErr
+	}
+	if totalCount == 0 {
+		return best, nil, nil, nil
+	}
+	if totalCount <= 1 {
+		return lastMatch, nil, nil, nil
+	}
+	if target != nil {
+		n := totalCount
+		idx := curVal
+		return target, func() { cs.AdvanceMockCursor(key, idx, n) }, nil, nil
+	}
+	return lastMatch, nil, nil, nil
+}
+
+// streamExactSequenceWalk performs an O(1)-RAM bandWalk + stagedGroup +
+// SequenceView.Span + servedWalk over a giant HTTP cohort in recordedBefore
+// order:
+//   - Mirrors bandWalk's declaredMember (anyOf(live, sv.Declared) -> sv.Offers)
+//     and worker-scope rule (allOf(live, sv.Worker) -> sv.Between + sv.Worker);
+//   - Streams ALL staged recordings (spent or unoffered included) via
+//     mergeHTTPGiantStagedByReqTime so Span [lo, hi) is fixed by every staged
+//     member of the call, while testing liveness per member;
+//   - Saturates on full[hi-1] ONLY when full[hi-1] is live; otherwise returns
+//     *answeredSequence (MatchPhaseExhausted), matching servedWalk byte for byte.
+func streamExactSequenceWalk(
+	mockDb integrations.MockMemDb,
+	perTestMocks []*models.Mock,
+	keys []string,
+	filterChunk func([]*models.Mock) []*models.Mock,
+	selectStaged func([]*models.Mock) ([]*models.Mock, error),
+	selectLive func([]*models.Mock) ([]*models.Mock, error),
+	sv integrations.SequenceView,
+	bcs integrations.MockCursor,
+	bg bool,
+	fallback *models.Mock,
+) (*models.Mock, func(), *answeredSequence, error) {
+	// Pre-index live per-test mocks (which come from exactView.unanswered(),
+	// not from exactView.shows/FilterWindowChunk), filtering through selectLive
+	// (SchemaMatch / strict check) so a non-matching per-test/worker recording
+	// is never treated as live.
+	ptCand := filterChunk(perTestMocks)
+	if len(ptCand) > 0 {
+		var ptErr error
+		ptCand, ptErr = selectLive(ptCand)
+		if ptErr != nil {
+			return nil, nil, nil, ptErr
+		}
+	}
+	perTestLive := make(map[string]*models.Mock, len(ptCand))
+	for _, m := range ptCand {
+		if m != nil && m.Name != "" {
+			perTestLive[m.Name] = m
+		}
+	}
+	chunkFilter, hasChunkFilter := mockDb.(integrations.WindowChunkFilter)
+
+	// Step 1: When sv.Declared or sv.Worker is active, inspect the live band in
+	// O(1) RAM to mirror bandWalk's anyOf(live, sv.Declared) and allOf(live, sv.Worker).
+	var memberNarrow func(*models.Mock) bool
+	if (sv.Declared != nil && sv.Offers != nil) || (!bg && sv.Worker != nil) {
+		hasDeclared := false
+		allWorker := true
+		liveCount := 0
+		var probeErr error
+		if err := mergeHTTPGiantByReqTime(mockDb, perTestMocks, keys, 2048, func(raw []*models.Mock) bool {
+			ch := filterChunk(raw)
+			if len(ch) == 0 {
+				return true
+			}
+			mems, mErr := selectStaged(ch)
+			if mErr != nil {
+				probeErr = mErr
+				return false
+			}
+			liveMems, lErr := selectLive(mems)
+			if lErr != nil {
+				probeErr = lErr
+				return false
+			}
+			for _, m := range liveMems {
+				liveCount++
+				if sv.Declared != nil && sv.Declared(m) {
+					hasDeclared = true
+				}
+				if sv.Worker != nil && !sv.Worker(m) {
+					allWorker = false
+				}
+			}
+			if !allWorker && (sv.Declared == nil || hasDeclared) {
+				return false
+			}
+			return true
+		}); err != nil {
+			return nil, nil, nil, err
+		}
+		if probeErr != nil {
+			return nil, nil, nil, probeErr
+		}
+		if sv.Declared != nil && sv.Offers != nil && hasDeclared {
+			offers := sv.Offers
+			memberNarrow = offers
+		}
+		if bg {
+			sv = integrations.SequenceView{Cursor: bcs}
+		} else if sv.Worker != nil && liveCount > 0 && allWorker {
+			worker := sv.Worker
+			sv = integrations.SequenceView{Cursor: sv.Between}
+			prev := memberNarrow
+			if prev == nil {
+				memberNarrow = worker
+			} else {
+				memberNarrow = func(m *models.Mock) bool { return worker(m) && prev(m) }
+			}
+		}
+	} else if bg {
+		sv = integrations.SequenceView{Cursor: bcs}
+	}
+
+	// Step 2: Walk ALL staged members (live, spent, and unoffered) in exact
+	// recordedBefore order, computing Span [lo, hi) over full and picking the
+	// first live unserved member in [lo, hi), else saturating on full[hi-1]
+	// iff full[hi-1] is live, else returning *answeredSequence.
+	windowed := sv.Test != "" && !sv.Start.IsZero()
+	var (
+		firstFull          *models.Mock
+		firstFullLive      *models.Mock
+		lastBeforeFull     *models.Mock
+		lastBeforeFullLive *models.Mock
+		spanCount          int
+		firstInSpan        *models.Mock
+		lastInSpan         *models.Mock
+		lastInSpanLive     *models.Mock
+		picked             *models.Mock
+		commitPicked       func()
+		streamErr          error
+	)
+	if err := mergeHTTPGiantStagedByReqTime(mockDb, perTestMocks, keys, 2048, func(raw []*models.Mock) bool {
+		mems, mErr := selectStaged(raw)
+		if mErr != nil {
+			streamErr = mErr
+			return false
+		}
+		if memberNarrow != nil && len(mems) > 0 {
+			narrowed := mems[:0]
+			for _, m := range mems {
+				if memberNarrow(m) {
+					narrowed = append(narrowed, m)
+				}
+			}
+			mems = narrowed
+		}
+		if len(mems) == 0 {
+			return true
+		}
+
+		// Determine which members in this chunk are currently LIVE (offered + unspent).
+		liveByName := make(map[string]*models.Mock, len(mems))
+		var nonPT []*models.Mock
+		for _, m := range mems {
+			if lm, ok := perTestLive[m.Name]; ok {
+				liveByName[m.Name] = lm
+			} else {
+				nonPT = append(nonPT, m)
+			}
+		}
+		if len(nonPT) > 0 {
+			if hasChunkFilter {
+				nonPT = chunkFilter.FilterWindowChunk(nonPT)
+			}
+			if len(nonPT) > 0 {
+				nonPT = filterChunk(nonPT)
+			}
+			if len(nonPT) > 0 {
+				var lErr error
+				nonPT, lErr = selectLive(nonPT)
+				if lErr != nil {
+					streamErr = lErr
+					return false
+				}
+				for _, lm := range nonPT {
+					liveByName[lm.Name] = lm
+				}
+			}
+		}
+
+		for _, m := range mems {
+			lm := liveByName[m.Name]
+			if firstFull == nil {
+				firstFull = m
+				firstFullLive = lm
+			}
+			if windowed {
+				ts := m.Spec.ReqTimestampMock
+				if ts.Before(sv.Start) {
+					lastBeforeFull = m
+					lastBeforeFullLive = lm
+					continue
+				}
+				if !sv.End.IsZero() && ts.After(sv.End) {
+					return false
+				}
+			}
+			if spanCount == 0 {
+				firstInSpan = m
+			}
+			spanCount++
+			lastInSpan = m
+			lastInSpanLive = lm
+			if picked == nil && lm != nil {
+				if sv.Cursor == nil {
+					picked = lm
+					return false
+				}
+				key := servedKey(lm)
+				switch idx := sv.Cursor.MockCursorIndex(key, 2); {
+				case idx < 0:
+					picked = lm
+					return false
+				case idx == 0:
+					picked = lm
+					commitPicked = func() { sv.Cursor.AdvanceMockCursor(key, 0, 2) }
+					return false
+				}
+			}
+		}
+		return true
+	}); err != nil {
+		return nil, nil, nil, err
+	}
+	if streamErr != nil {
+		return nil, nil, nil, streamErr
+	}
+	if picked != nil {
+		return picked, commitPicked, nil, nil
+	}
+
+	var (
+		held       int
+		loMock     *models.Mock
+		hiLast     *models.Mock
+		hiLastLive *models.Mock
+	)
+	if spanCount > 0 {
+		held = spanCount
+		loMock = firstInSpan
+		hiLast = lastInSpan
+		hiLastLive = lastInSpanLive
+	} else if lastBeforeFull != nil {
+		held = 1
+		loMock = lastBeforeFull
+		hiLast = lastBeforeFull
+		hiLastLive = lastBeforeFullLive
+	} else if firstFull != nil {
+		held = 1
+		loMock = firstFull
+		hiLast = firstFull
+		hiLastLive = firstFullLive
+	}
+	if hiLastLive != nil {
+		if spanCount == 0 && sv.Cursor != nil {
+			key := servedKey(hiLastLive)
+			if sv.Cursor.MockCursorIndex(key, 2) == 0 {
+				return hiLastLive, func() { sv.Cursor.AdvanceMockCursor(key, 0, 2) }, nil, nil
+			}
+		}
+		return hiLastLive, nil, nil, nil
+	}
+	if held > 0 || fallback == nil {
+		a := &answeredSequence{test: sv.Test, held: held}
+		if held > 0 && hiLast != nil {
+			a.last, a.lastMock = hiLast.Name, hiLast
+			w := sv.Test != "" && !sv.Start.IsZero() && !loMock.Spec.ReqTimestampMock.Before(sv.Start)
+			a.inWindow = w && (sv.End.IsZero() || !loMock.Spec.ReqTimestampMock.After(sv.End))
+			a.after = w && !a.inWindow
+		}
+		return nil, nil, a, nil
+	}
+	return fallback, nil, nil, nil
+}
+
+// servedPick picks, among a call's reusable recordings (in record order), the
+// first not yet served, else the last (a call past them stays on it), and
+// returns its index with the commit that marks it served once the call is
+// answered (nil when it already is, or when the store keeps no cursor: then
+// the first answers, as without the capability). A recording's mark is kept
+// in the stateful cursor's store under its own key, so it is reset with the
+// cursors and holds whichever other recordings a later call fits. The commit
+// follows the peek of its own key, the last peek made (MockCursor).
+func servedPick(group []*models.Mock, cs integrations.MockCursor) (int, func()) {
+	for i, m := range group {
+		key := servedKey(m)
+		switch idx := cs.MockCursorIndex(key, 2); {
+		case idx < 0:
+			return 0, nil
+		case idx == 0:
+			return i, func() { cs.AdvanceMockCursor(key, 0, 2) }
+		}
+	}
+	return len(group) - 1, nil
+}
+
+// servedWalk is servedPick under exact serving, over one view (sv). live
+// are one request's recordings that can answer the call now, and full every
+// recording of the request the store stages (stagedGroup: live and those
+// spent or not offered), both in record order. Of full, the view's sequence
+// walks those SequenceView.Span gives (in a test, the ones its recorded
+// window holds; with none in it, the one in force when the test began),
+// fixed whichever of them earlier calls spent: it answers the first of them
+// that is live and not served in the view, else the last of them again,
+// while it is live. When the last can answer no more (spent: one of the
+// worker scope's answers at most one request in the windows of the staging;
+// or not offered) the call is answered nothing (answered, the miss's reason), never
+// a recording outside them: an earlier one again, which would take the
+// sequence back, or another test's. The index is into live; the commit
+// marks the answer served in the same view's cursor, whichever view is in
+// force when it lands.
+func servedWalk(live, full []*models.Mock, sv integrations.SequenceView) (int, func(), *answeredSequence) {
+	at := make(map[string]int, len(live))
+	for i, m := range live {
+		at[m.Name] = i
+	}
+	lo, hi := sv.Span(len(full), func(i int) time.Time { return full[i].Spec.ReqTimestampMock })
+	for _, m := range full[lo:hi] {
+		i, ok := at[m.Name]
+		if !ok {
+			continue // spent, or not offered
+		}
+		if sv.Cursor == nil {
+			return i, nil, nil
+		}
+		key := servedKey(m)
+		switch idx := sv.Cursor.MockCursorIndex(key, 2); {
+		case idx < 0:
+			return i, nil, nil
+		case idx == 0:
+			return i, func() { sv.Cursor.AdvanceMockCursor(key, 0, 2) }, nil
+		}
+	}
+	if hi > lo {
+		if i, ok := at[full[hi-1].Name]; ok {
+			return i, nil, nil
+		}
+	}
+	a := &answeredSequence{test: sv.Test, held: hi - lo}
+	if hi > lo {
+		a.last, a.lastMock = full[hi-1].Name, full[hi-1]
+		windowed := sv.Test != "" && !sv.Start.IsZero() && !full[lo].Spec.ReqTimestampMock.Before(sv.Start)
+		a.inWindow = windowed && (sv.End.IsZero() || !full[lo].Spec.ReqTimestampMock.After(sv.End))
+		a.after = windowed && !a.inWindow
+	}
+	return -1, nil, a
+}
+
+// stagedGroup is live (one call's recordings that can answer it now, in
+// record order) with every other recording the store stages that is the
+// call's too (member), spent or not offered, in record order (recordedBefore):
+// exact serving spends a recording without taking it out of its tree
+// (stagedOf), so the set a test's sequence walks (servedWalk) is fixed by
+// what the test recorded, whichever of it earlier calls spent. Only their
+// names and record times are read: none of them is handed out. member nil
+// reads none.
+func stagedGroup(mockDb integrations.MockMemDb, live []*models.Mock, member func(*models.Mock) bool) []*models.Mock {
+	out := append(make([]*models.Mock, 0, len(live)), live...)
+	if member == nil {
+		return out
+	}
+	seen := make(map[string]bool, len(live))
+	for _, m := range live {
+		seen[m.Name] = true
+	}
+	wantOpenAtStop := len(live) > 0 && isOpenAtStop(live[0])
+	wantRefused := len(live) > 0 && isExpectContinueRefused(live[0])
+	for _, m := range stagedOf(mockDb) {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || isOpenAtStop(m) != wantOpenAtStop || isExpectContinueRefused(m) != wantRefused || seen[m.Name] || !member(m) {
+			continue
+		}
+		seen[m.Name] = true
+		out = append(out, m)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return recordedBefore(out[i], out[j]) })
+	return out
+}
+
+// answeredSequence is a stateful walk's miss under exact serving
+// (servedWalk): every recording of the call the walk holds has answered, and
+// the last of them can answer no more.
+type answeredSequence struct {
+	test     string // the open test, "" between tests
+	last     string // the last recording the walk holds
+	held     int    // how many it holds
+	inWindow bool   // whether they are the test's recorded window's
+	after    bool   // whether it is the first recorded after the window (none in or before it)
+
+	// lastMock is the last itself: the miss redacts the places it redacted.
+	lastMock *models.Mock
+}
+
+// why is the miss's reason. It names recordings, never a value.
+func (a *answeredSequence) why() string {
+	switch {
+	case a.test == "":
+		return fmt.Sprintf("each of the %d recordings of this call has answered, and the last, %s, can answer no more (each answers once in the replay)", a.held, a.last)
+	case a.inWindow:
+		return fmt.Sprintf("test %s recorded this call %d time(s) in its recorded window; each has answered, and the last, %s, can answer no more (it answers once in the replay)", a.test, a.held, a.last)
+	case a.after:
+		return fmt.Sprintf("test %s recorded no such call in or before its recorded window; the first recorded after it, %s, has answered and can answer no more (it answers once in the replay)", a.test, a.last)
+	default:
+		return fmt.Sprintf("test %s recorded no such call in its recorded window; the recording in force when it began, %s, has answered and can answer no more (it answers once in the replay)", a.test, a.last)
+	}
+}
+
+// next is the miss's next step.
+func (a *answeredSequence) next() string {
+	return fmt.Sprintf("The application made this call more times than the recording holds. If it should, record again with '%s' so the recording holds every call; keploy never answers it with a recording of another moment.", mismatch.RecordCommand())
+}
+
+// servedKey is the stateful cursor store's key of m's served mark, apart from
+// every request's cursor key (cursorKey). A recording's name is unique in its
+// test set, whose staging resets the store.
+func servedKey(m *models.Mock) string {
+	return "served\x00" + m.Name
+}
+
+// isStartupBootCandidate reports whether m belongs to the pre-first-test
+// startup window (or any recording when no startup cutoff is seeded).
+func isStartupBootCandidate(m *models.Mock, startupCutoff time.Time) bool {
+	if m == nil {
+		return false
+	}
+	if startupCutoff.IsZero() {
+		return true
+	}
+	return !m.Spec.ReqTimestampMock.IsZero() && m.Spec.ReqTimestampMock.Before(startupCutoff)
+}
+
+// preferLatestStartupBoot orders matched non-owned startup candidates by
+// descending recorded boot epoch (models.BootEpochOf) across tiers and
+// lifetimes (for example, a boot-1 recording reclassed to LifetimeSession in
+// the unfiltered tier ahead of a boot-0 LifetimePerTest recording in the
+// startup tier), while keeping owned open-test recordings first and
+// post-cutoff session recordings after pre-cutoff startup recordings.
+// Zero-allocation fast path when no non-owned startup candidate has a
+// non-zero boot epoch.
+func preferLatestStartupBoot(candidates []*models.Mock, own func(*models.Mock) bool, startupCutoff time.Time) []*models.Mock {
+	if len(candidates) <= 1 {
+		return candidates
+	}
+	hasMultiBoot := false
+	for _, m := range candidates {
+		if own != nil && own(m) {
+			continue
+		}
+		if isStartupBootCandidate(m, startupCutoff) && models.BootEpochOf(m) > 0 {
+			hasMultiBoot = true
+			break
+		}
+	}
+	if !hasMultiBoot {
+		return candidates
+	}
+	out := make([]*models.Mock, len(candidates))
+	copy(out, candidates)
+	sort.SliceStable(out, func(i, j int) bool {
+		mi, mj := out[i], out[j]
+		ownI := own != nil && own(mi)
+		ownJ := own != nil && own(mj)
+		if ownI != ownJ {
+			return ownI
+		}
+		if ownI {
+			return false
+		}
+		preI := isStartupBootCandidate(mi, startupCutoff)
+		preJ := isStartupBootCandidate(mj, startupCutoff)
+		if preI != preJ {
+			return preI
+		}
+		if !preI {
+			return false
+		}
+		ei, ej := models.BootEpochOf(mi), models.BootEpochOf(mj)
+		if ei != ej {
+			return ei > ej
+		}
+		return false
+	})
+	return out
+}
+
+// betterStartupBootCandidate reports whether cand should replace cur when
+// streaming candidates across chunks: owned open-test recordings beat
+// non-owned, pre-cutoff startup recordings beat post-cutoff, and higher
+// pre-cutoff boot epochs beat earlier boots (preserving the first candidate on
+// ties).
+func betterStartupBootCandidate(cur, cand *models.Mock, own func(*models.Mock) bool, startupCutoff time.Time) bool {
+	if cand == nil {
+		return false
+	}
+	if cur == nil {
+		return true
+	}
+	ownCur := own != nil && own(cur)
+	ownCand := own != nil && own(cand)
+	if ownCur != ownCand {
+		return ownCand
+	}
+	if ownCur {
+		return false
+	}
+	preCur := isStartupBootCandidate(cur, startupCutoff)
+	preCand := isStartupBootCandidate(cand, startupCutoff)
+	if preCur != preCand {
+		return preCand
+	}
+	if preCur {
+		return models.BootEpochOf(cand) > models.BootEpochOf(cur)
+	}
+	return false
+}
+
+// giantFitFinal reports whether best is already a final winner for giant-cohort
+// streaming so the caller can stop reading further off-heap chunks immediately.
+// When no eligible pre-cutoff recording for the cohort carries boot_epoch > 0
+// (maxBootKnown && maxBootEpoch <= 0), single-boot, legacy, and post-cutoff-
+// only recordings stop at the first fit. When eligible multi-boot recordings
+// exist, streaming stops once best is owned by the open test, is post-cutoff
+// (non-zero cutoff), or already has BootEpochOf(best) >= maxBootEpoch.
+func giantFitFinal(best *models.Mock, own func(*models.Mock) bool, startupCutoff time.Time, maxBootEpoch int, maxBootKnown bool) bool {
+	if best == nil {
+		return false
+	}
+	if maxBootKnown && maxBootEpoch <= 0 {
+		return true
+	}
+	if (own != nil && own(best)) || (!startupCutoff.IsZero() && !isStartupBootCandidate(best, startupCutoff)) {
+		return true
+	}
+	return maxBootKnown && models.BootEpochOf(best) >= maxBootEpoch
+}
+
+// startupBootEpochFilter returns a predicate that excludes earlier-boot
+// pre-cutoff startup mocks from stateful cursor groups while always keeping
+// post-cutoff session mocks (regardless of their boot epoch, e.g. untagged or
+// mid-test restart recordings).
+func startupBootEpochFilter(first *models.Mock, group []*models.Mock, own func(*models.Mock) bool, startupCutoff time.Time) func(*models.Mock) bool {
+	wantEpoch := models.BootEpochOf(first)
+	if !isStartupBootCandidate(first, startupCutoff) {
+		wantEpoch = 0
+		for _, m := range group {
+			if (own == nil || !own(m)) && isStartupBootCandidate(m, startupCutoff) {
+				if ep := models.BootEpochOf(m); ep > wantEpoch {
+					wantEpoch = ep
+				}
+			}
+		}
+	}
+	return func(m *models.Mock) bool {
+		if !startupCutoff.IsZero() && !isStartupBootCandidate(m, startupCutoff) {
+			return true
+		}
+		return models.BootEpochOf(m) == wantEpoch
+	}
+}
+
+// cursorGroup returns the recordings of schemaMatched that are bestMatch's
+// request for the stateful cursor, in record order, the cursor's key, and
+// whether a recording is of the group's band (inBand).
+//
+// A per-test recording's group is drawn from one band: the open test's own
+// recordings (own, openTestOwner), whose cursor starts over each time a test
+// is staged; or else the recordings no open test owns, the startup band
+// (calls the app made before the first test), those mapped to no test and,
+// with no test open, every test's: their cursor runs across stagings. A
+// test's call is never answered with the startup band's recording ahead of
+// its own.
+func cursorGroup(bestMatch *models.Mock, schemaMatched []*models.Mock, own func(*models.Mock) bool, startupCutoff time.Time) ([]*models.Mock, string, func(*models.Mock) bool) {
+	epochOK := startupBootEpochFilter(bestMatch, schemaMatched, own, startupCutoff)
+	inBand := func(m *models.Mock) bool { return (own != nil && own(m)) || epochOK(m) }
+	ownBand := true
+	if bestMatch.TestModeInfo.Lifetime == models.LifetimePerTest {
+		ownBand = own(bestMatch)
+		if ownBand {
+			inBand = func(m *models.Mock) bool { return own(m) }
+		} else {
+			inBand = func(m *models.Mock) bool { return !own(m) && epochOK(m) }
+		}
+	}
+	group := make([]*models.Mock, 0, 4)
+	for _, m := range schemaMatched {
+		if sameCursorRequest(m, bestMatch) && inBand(m) {
+			group = append(group, m)
+		}
+	}
+	sort.SliceStable(group, func(i, j int) bool { return recordedBefore(group[i], group[j]) })
+	// The sequence's identity (models.StatefulSequenceKey), shared with what
+	// removes mocks: a per-test sequence's cursor starts over each time a
+	// test is staged.
+	key, ok := models.StatefulSequenceKey(bestMatch)
+	if !ok {
+		key = cursorKey(string(bestMatch.Spec.HTTPReq.Method), bestMatch.Spec.HTTPReq.URL, bestMatch.Spec.HTTPReq.EffectiveBody())
+	}
+	if !ownBand {
+		// No open test's own: a sequence of its own, which a staging does
+		// not start over.
+		key = outsideWindowCursorPrefix + key
+	}
+	return group, key, inBand
+}
+
+// outsideWindowCursorPrefix keys the cursor of per-test recordings no open
+// test owns (cursorGroup), apart from the test's own.
+const outsideWindowCursorPrefix = "outsideWindow" + "\x00"
+
+// sameCursorRequest reports whether m is a recording of want's request for the
+// stateful cursor: both ConsumeCursorSaturate and of the same lifetime, with
+// the same method, URL and body. Method+URL matter because the auto-dynamic
+// URL pass can schema-match recordings of DIFFERENT endpoints that share a
+// body; grouping those would cursor across unrelated resources. The lifetime
+// keeps a test's own recordings (per-test) apart from reusable ones, so its
+// sequence never runs into, or saturates on, a recording it may not be served
+// alone.
+func sameCursorRequest(m, want *models.Mock) bool {
+	if m == nil || m.Spec.HTTPReq == nil || want == nil || want.Spec.HTTPReq == nil {
+		return false
+	}
+	return m.TestModeInfo.Consume == models.ConsumeCursorSaturate &&
+		m.TestModeInfo.Consume == want.TestModeInfo.Consume &&
+		m.TestModeInfo.Lifetime == want.TestModeInfo.Lifetime &&
+		isOpenAtStop(m) == isOpenAtStop(want) &&
+		isExpectContinueRefused(m) == isExpectContinueRefused(want) &&
+		m.Spec.HTTPReq.Method == want.Spec.HTTPReq.Method &&
+		m.Spec.HTTPReq.URL == want.Spec.HTTPReq.URL &&
+		m.Spec.HTTPReq.EffectiveBody() == want.Spec.HTTPReq.EffectiveBody()
+}
+
+// recordedBefore orders recordings as they were recorded: the request
+// timestamp is stable across replay (SortOrder is mutated on every match, so
+// it cannot be used); the number mockdb gave each as it wrote it
+// (models.CompareRecordedNumbers) breaks a tie, the order of the reads of
+// one write (an HTTP/1.1 pipeline), and ID then Name break the ties left.
+// The number comes before ID, which a tier stamps from its own slice and the
+// startup tier not at all.
+func recordedBefore(a, b *models.Mock) bool {
+	ta, tb := a.Spec.ReqTimestampMock, b.Spec.ReqTimestampMock
+	if !ta.Equal(tb) {
+		return ta.Before(tb)
+	}
+	if c := models.CompareRecordedNumbers(a.Name, b.Name); c != 0 {
+		return c < 0
+	}
+	if a.TestModeInfo.ID != b.TestModeInfo.ID {
+		return a.TestModeInfo.ID < b.TestModeInfo.ID
+	}
+	return a.Name < b.Name
+}
+
+// cursorKey builds a stable per-request key so repeated identical requests share
+// one cursor. Method + URL + a hash of the request body is enough: the group is
+// gathered by the same method/URL/body, so the key must agree with it. It is
+// models.HTTPSequenceKey, the request part of models.StatefulSequenceKey,
+// which the mock prune also keys on.
+func cursorKey(method, url, body string) string {
+	return models.HTTPSequenceKey(method, url, body)
 }
 
 // FilterHTTPMocks Filter mocks to only HTTP mocks
@@ -122,26 +3587,501 @@ func FilterHTTPMocks(mocks []*models.Mock) []*models.Mock {
 
 // MatchBodyType Body type match check (content type matching)
 func (h *HTTP) MatchBodyType(mockBody string, reqBody []byte) bool {
-	if mockBody == "" && string(reqBody) == "" {
+	if mockBody == "" && len(reqBody) == 0 {
 		return true
 	}
-	mockBodyType := pkg.GuessContentType([]byte(mockBody))
+	var mockBytes []byte
+	if len(mockBody) > 0 {
+		mockBytes = unsafe.Slice(unsafe.StringData(mockBody), len(mockBody))
+	}
+	if bytes.Equal(mockBytes, reqBody) {
+		return true
+	}
+	mockBodyType := pkg.GuessContentType(mockBytes)
 	reqBodyType := pkg.GuessContentType(reqBody)
-	h.Logger.Debug("mock body type", zap.Any("mock body type", mockBodyType), zap.Any("req body type", reqBodyType))
+	if ce := h.Logger.Check(zap.DebugLevel, "mock body type"); ce != nil {
+		ce.Write(zap.Any("mock body type", mockBodyType), zap.Any("req body type", reqBodyType))
+	}
 	return mockBodyType == reqBodyType
 }
 
-func (h *HTTP) MatchURLPath(mockURL, reqPath string) bool {
-	parsedURL, err := url.Parse(mockURL)
-	if err != nil {
-		return false
+// matchMockBodyType compares mock's recorded body type with reqBody while
+// short-circuiting on byte-identical bodies (zero copy, zero parse), caching
+// mock's guessed BodyType in recordedBodyTypes, and guessing reqBody at most
+// once per SchemaMatch call.
+func (h *HTTP) matchMockBodyType(mock *models.Mock, reqBody []byte, reqBodyType *models.BodyType, reqBodyTypeRead *bool) bool {
+	mockBytes := recordedBody(mock.Spec.HTTPReq)
+	if len(mockBytes) == 0 && len(reqBody) == 0 {
+		return true
 	}
-	h.Logger.Debug("parsed URL", zap.Any("parsed URL", parsedURL.Path), zap.Any("req path", reqPath))
-	return parsedURL.Path == reqPath
+	if bytes.Equal(mockBytes, reqBody) {
+		return true
+	}
+	mockBodyType := recordedBodyType(mock)
+	if !*reqBodyTypeRead {
+		*reqBodyType = pkg.GuessContentType(reqBody)
+		*reqBodyTypeRead = true
+	}
+	if ce := h.Logger.Check(zap.DebugLevel, "mock body type"); ce != nil {
+		ce.Write(zap.Any("mock body type", mockBodyType), zap.Any("req body type", *reqBodyType))
+	}
+	return mockBodyType == *reqBodyType
 }
 
-// relaxed header key matcher (presence-only)
-func (h *HTTP) HeadersContainKeys(expected map[string]string, actual http.Header, headerNoise map[string][]string) bool {
+// recordedPaths memoises the path of each recorded request URL. SchemaMatch
+// checks every mock of the pool on every proxied call, and parsing the mock's
+// URL was the largest share of that (49% of agent CPU at a pool of 10k
+// mocks: about 0.75 us and 7 allocations per mock, every call). The URL of a
+// recording does not change and parseRecordedURL is a pure function of it, so each
+// URL is parsed once and its path (or that it does not parse) is read back.
+// Keyed by the URL string, not the mock, so it holds no mock alive; bounded
+// by recordedPathsCap entries, emptied when full (the URLs of the pool in use
+// are then parsed again, once each).
+var recordedPaths struct {
+	m sync.Map     // recorded URL -> recordedPath
+	n atomic.Int64 // entries stored since the last empty
+}
+
+// recordedPath is parseRecordedURL(URL).Path of a recorded URL; ok is false when the
+// URL does not parse, which matches no request path.
+type recordedPath struct {
+	path string
+	ok   bool
+}
+
+const recordedPathsCap = 1 << 16
+
+// recordedPathParses counts parseRecordedURL calls of recorded URLs; the rows read it.
+var recordedPathParses atomic.Int64
+
+// recordedURLPath returns parseRecordedURL(mockURL).Path, and false when it does not
+// parse, parsing each URL once.
+func recordedURLPath(mockURL string) (string, bool) {
+	if v, ok := recordedPaths.m.Load(mockURL); ok {
+		p := v.(*recordedPath)
+		return p.path, p.ok
+	}
+	recordedPathParses.Add(1)
+	// A copy, so the memo keeps no larger buffer the URL may sit in alive.
+	key := strings.Clone(mockURL)
+	p := &recordedPath{}
+	if parsed, err := parseRecordedURL(key); err == nil {
+		p.path, p.ok = parsed.Path, true
+	}
+	if recordedPaths.n.Add(1) > recordedPathsCap {
+		recordedPaths.m.Clear()
+		recordedPaths.n.Store(1)
+	}
+	recordedPaths.m.Store(key, p)
+	return p.path, p.ok
+}
+
+func (h *HTTP) MatchURLPath(mockURL, reqPath string, urlNoise []string, autoDynamic bool) bool {
+	return h.matchURLPathCtx(context.Background(), mockURL, reqPath, urlNoise, autoDynamic)
+}
+
+func (h *HTTP) matchURLPathCtx(ctx context.Context, mockURL, reqPath string, urlNoise []string, autoDynamic bool) bool {
+	return h.matchURLPathWithNoise(ctx, mockURL, reqPath, urlNoise, nil, autoDynamic)
+}
+
+func (h *HTTP) matchURLPathWithNoise(ctx context.Context, mockURL, reqPath string, urlNoise, mockNoise []string, autoDynamic bool) bool {
+	return h.matchURLPathWithRawNoise(ctx, mockURL, reqPath, reqPath, urlNoise, mockNoise, autoDynamic)
+}
+
+func (h *HTTP) matchURLPathWithRawNoise(ctx context.Context, mockURL, reqPath, liveRawPath string, urlNoise, mockNoise []string, autoDynamic bool) bool {
+	mockPath, ok := recordedURLPath(mockURL)
+	if !ok {
+		return false
+	}
+	if ce := h.Logger.Check(zap.DebugLevel, "parsed URL"); ce != nil {
+		// Both paths in their shape: a segment of either can hold a token
+		// (a reset link's, a signed URL's), the recording's as much as the
+		// call's. No path tag: no method is at hand, and a tag of a path
+		// alone is one no console or report line prints (models.PathTag).
+		ce.Write(zap.Any("parsed URL", utils.URLPathShape(&url.URL{Path: mockPath})), zap.Any("req path", utils.URLPathShape(&url.URL{Path: reqPath})))
+	}
+	if mockPath == reqPath {
+		return true
+	}
+	if _, matched := envrewrite.MatchValue(ctx, mockPath, reqPath); matched {
+		return true
+	}
+	// URL-path noise (test.globalNoise.url): the only request field keploy
+	// matched by EXACT value with no noise hook — so a non-deterministic path
+	// segment (an id / uuid / timestamp / object key that changes every run,
+	// e.g. S3 PutObject receipts/<user>/<uuid>.txt) rejected the recorded mock
+	// and produced a "no matching mock -> 502" on replay. Bring the URL path in
+	// line with the key+noise model used for headers/body: replace every
+	// configured noise pattern with a placeholder in BOTH the mock path and the
+	// live request path, then compare. A variable segment thus matches while the
+	// rest of the path stays strict. No url noise configured => exact match as
+	// before (fully backward compatible).
+	//
+	// SCOPE PATTERNS TO THEIR PATH CONTEXT. A pattern is applied as a substring
+	// replace over the whole path, so a BARE value pattern over-matches: "[0-9]+"
+	// wildcards EVERY numeric run — a /users/55 id, a sibling /orders/100 id, and
+	// even the "1" inside /v1 — which can collapse distinct calls onto one mock.
+	// Anchor it to the surrounding path instead:
+	//   "/users/[0-9]+"  -> wildcards only the user-id segment; /orders/100 and
+	//                       /v1 stay strict, so a different order or version still
+	//                       does NOT match.
+	// UUIDs/hashes are specific enough to use unanchored. Whole-path substring
+	// replacement is deliberate — it is what lets a partial-segment key like
+	// "<uuid>.txt" match; the trade-off is that bare value patterns need
+	// anchoring (see TestMatchURLPath_NumericIDScoping).
+	if len(urlNoise) > 0 {
+		noiseRes := compileURLNoise(h.Logger, urlNoise)
+		if maskURLNoise(mockPath, noiseRes) == maskURLNoise(reqPath, noiseRes) {
+			return true
+		}
+	}
+	// A path segment redacted by the secret obfuscator is listed in Mock.Noise
+	// as an exact regex. Match segment-by-segment so non-redacted segments
+	// remain strict while redacted segments still match on replay.
+	if len(mockNoise) > 0 && pathMatchesModuloRedactedRaw(rawURLPathOnly(mockURL), mockPath, reqPath, liveRawPath, urlNoise, mockNoise, h.Logger) {
+		return true
+	}
+	// Auto-detected dynamic segments — the zero-config DEFAULT. Used only as a
+	// fallback (autoDynamic is set on the second matching pass, after an exact +
+	// url-noise pass found nothing), so deterministic and genuinely-distinct calls
+	// are never relaxed. A differing segment is wildcarded only when it looks like
+	// a machine id on BOTH sides (see looksDynamicSegment) and every other segment
+	// is identical — so a non-deterministic id (numeric/uuid/hash/long token)
+	// matches without any config, while a different resource still does not.
+	// Disable via OutgoingOptions.DisableAutoURLDynamic. The url-noise config above
+	// covers corner cases the heuristic intentionally leaves alone (e.g. a
+	// word-like variable slug).
+	if autoDynamic && pathMatchesModuloDynamicSegments(mockPath, reqPath) {
+		return true
+	}
+	return false
+}
+
+// pathMatchesModuloDynamicSegments reports whether mockPath and reqPath are
+// identical except for one or more segments that look like machine-generated ids
+// on both sides. Same segment count is required, and every non-id segment must be
+// exactly equal, so it relaxes only the id-shaped positions.
+func pathMatchesModuloDynamicSegments(mockPath, reqPath string) bool {
+	ms := strings.Split(mockPath, "/")
+	rs := strings.Split(reqPath, "/")
+	if len(ms) != len(rs) {
+		return false
+	}
+	differed := false
+	for i := range ms {
+		if ms[i] == rs[i] {
+			continue
+		}
+		// Relax a differing segment only when BOTH sides are the SAME dynamic
+		// type-class — so /users/123 matches /users/456 (digits) but NOT
+		// /users/<uuid>: a segment that changed TYPE is a different resource, not
+		// the same id drifting. Was "both look dynamic (any shape)", which let a
+		// numeric id match a uuid/hash and collapse distinct calls onto one mock.
+		//
+		// The class is derived from each value's characters, so it is a proxy for
+		// "same id type", not a guarantee: a short (~16-char) hex-alphabet id that
+		// is coincidentally all-decimal on one side can class differently (digits
+		// vs hex) and false-reject. That is the loud, safe direction (a replay
+		// "mock missed" you can see), traded against the silent false-accept — the
+		// wrong mock served — that the old any-shape relax allowed. Longer
+		// hashes/uuids/nanoids are not realistically affected.
+		if c := urlSegmentTypeClass(ms[i]); c != "" && c == urlSegmentTypeClass(rs[i]) {
+			differed = true
+			continue
+		}
+		return false // a non-id segment, or a type change, -> genuinely different path
+	}
+	return differed
+}
+
+// pathMatchesModuloRedactedRaw preserves raw percent-encoded path boundaries
+// (such as %2F) before segment splitting when either raw path contains '%'.
+func pathMatchesModuloRedactedRaw(mockRawPath, mockPath, reqPath, liveRawPath string, urlNoise, mockNoise []string, logger *zap.Logger) bool {
+	if len(mockNoise) == 0 || !hasURLRedaction() {
+		return false
+	}
+	if strings.IndexByte(mockRawPath, '%') >= 0 || strings.IndexByte(liveRawPath, '%') >= 0 {
+		var noiseRes []*regexp.Regexp
+		if len(urlNoise) > 0 {
+			noiseRes = compileURLNoise(logger, urlNoise)
+		}
+		slots, ok := pathSegmentsMatchRedacted(mockRawPath, liveRawPath, noiseRes, mockNoise)
+		return ok && slots > 0
+	}
+	return pathMatchesModuloRedacted(mockPath, reqPath, urlNoise, mockNoise, logger)
+}
+
+// pathMatchesModuloRedacted reports whether mockPath and reqPath match after
+// applying any configured urlNoise to the whole paths and verifying every
+// differing segment via the registered URLRedaction callback against an exact
+// anchored literal in mockNoise. Fails closed when no callback is registered.
+func pathMatchesModuloRedacted(mockPath, reqPath string, urlNoise, mockNoise []string, logger *zap.Logger) bool {
+	if len(mockNoise) == 0 || !hasURLRedaction() {
+		return false
+	}
+	maskedMock, maskedReq := mockPath, reqPath
+	if len(urlNoise) > 0 {
+		noiseRes := compileURLNoise(logger, urlNoise)
+		maskedMock = maskURLNoise(mockPath, noiseRes)
+		maskedReq = maskURLNoise(reqPath, noiseRes)
+	}
+	ms := strings.Split(maskedMock, "/")
+	rs := strings.Split(maskedReq, "/")
+	if len(ms) != len(rs) {
+		return false
+	}
+	rawMS := strings.Split(mockPath, "/")
+	rawRS := strings.Split(reqPath, "/")
+	alignedRaw := len(rawMS) == len(ms) && len(rawRS) == len(rs)
+	site := URLRedactionSite{Kind: URLRedactionPathSegment}
+	redactedAny := false
+	for i := range ms {
+		if ms[i] == rs[i] {
+			continue
+		}
+		if rs[i] == "" || (alignedRaw && rawRS[i] == "") {
+			return false
+		}
+		if redactedURLValueMatches(mockNoise, site, ms[i], rs[i]) ||
+			(alignedRaw && redactedURLValueMatches(mockNoise, site, rawMS[i], rawRS[i])) {
+			redactedAny = true
+			continue
+		}
+		return false
+	}
+	return redactedAny
+}
+
+// queryValuesMatchModuloRedacted reports whether recVals and liveVals have the
+// same cardinality and match as multisets when allowing exact anchored-literal
+// entries in mockNoise to match non-empty live values verified by the
+// registered URLRedaction callback at Site{Kind: URLRedactionQueryParam, Name: key}.
+func queryValuesMatchModuloRedacted(key string, recVals, liveVals []string, noiseRes []*regexp.Regexp, mockNoise []string) bool {
+	if len(mockNoise) == 0 || !hasURLRedaction() || len(recVals) != len(liveVals) || len(recVals) == 0 {
+		return false
+	}
+	site := URLRedactionSite{Kind: URLRedactionQueryParam, Name: key}
+	if len(recVals) == 1 {
+		return redactedURLValueMatches(mockNoise, site, recVals[0], liveVals[0])
+	}
+	f := urlRedaction.Load()
+	if f == nil {
+		return false
+	}
+	// First pair exact (or urlNoise-masked) literals one-to-one so unredacted
+	// values and live values already equal to recorded stand-ins consume first.
+	liveCounts := make(map[string]int, len(liveVals))
+	for _, lv := range liveVals {
+		liveCounts[maskURLNoise(lv, noiseRes)]++
+	}
+	var remRec []string
+	for _, rv := range recVals {
+		mrv := maskURLNoise(rv, noiseRes)
+		if liveCounts[mrv] > 0 {
+			liveCounts[mrv]--
+			continue
+		}
+		if !noiseHasURLLiteral(mockNoise, rv) {
+			return false
+		}
+		remRec = append(remRec, rv)
+	}
+	if len(remRec) == 0 {
+		return true
+	}
+	// Every remaining recorded value must match a distinct remaining live value
+	// through the deterministic callback (bijection on multisets).
+	remRecCounts := make(map[string]int, len(remRec))
+	for _, rv := range remRec {
+		remRecCounts[rv]++
+	}
+	matchedLive := make(map[string]int, len(recVals))
+	for _, rv := range recVals {
+		matchedLive[maskURLNoise(rv, noiseRes)]++
+	}
+	for _, rv := range remRec {
+		matchedLive[maskURLNoise(rv, noiseRes)]--
+	}
+	for _, lv := range liveVals {
+		mlv := maskURLNoise(lv, noiseRes)
+		if matchedLive[mlv] > 0 {
+			matchedLive[mlv]--
+			continue
+		}
+		if lv == "" {
+			return false
+		}
+		red, ok := (*f)(site, lv)
+		if !ok || remRecCounts[red] == 0 {
+			return false
+		}
+		remRecCounts[red]--
+	}
+	for _, left := range remRecCounts {
+		if left != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// urlNoisePlaceholder is what a url-noise match is replaced with on BOTH the
+// recorded and the live side before they are compared, so a covered substring
+// stops distinguishing the two.
+const urlNoisePlaceholder = "{{keploy.urlnoise}}"
+
+// urlNoisePlaceholderOf is the placeholder for the i-th compiled url-noise
+// pattern: distinct per pattern so two whole-path entries (such as
+// "^/users/[0-9]+$" and "^/orders/[^/]+$") never collapse their matched paths
+// onto the same masked string. Index 0 keeps urlNoisePlaceholder so a
+// single-pattern configuration keeps its placeholder bytes unchanged.
+// Indices >= 1 are spelled in lowercase ASCII letters only (no digits), so
+// queryValueTypeClass classifies every placeholder as "" (never "token") and
+// pass 2 never relaxes one pattern's masked value against another pattern's
+// or against an unmasked token.
+func urlNoisePlaceholderOf(i int) string {
+	if i <= 0 {
+		return urlNoisePlaceholder
+	}
+	var buf [16]byte
+	pos := len(buf)
+	for n := i; n > 0; {
+		n--
+		pos--
+		buf[pos] = byte('a' + n%26)
+		n /= 26
+	}
+	return "{{keploy.urlnoise." + string(buf[pos:]) + "}}"
+}
+
+// urlNoiseCache memoizes compiled url-noise patterns. MatchURLPath and
+// QueryParamsMatch both run once per CANDIDATE MOCK per proxied request, so
+// compiling the configured patterns inline cost O(mocks x patterns)
+// regexp.Compile calls on every request — measured at ~12us and ~18KB of
+// garbage per QueryParamsMatch call with five patterns configured, against
+// ~240ns with none. The patterns come from config (test.globalNoise.url) and
+// are fixed for the process lifetime, so compile each one once and share it.
+// An invalid pattern is cached as a nil entry: it is logged once and never
+// re-attempted.
+var urlNoiseCache sync.Map // pattern string -> *regexp.Regexp (nil = invalid)
+
+// compileURLNoise returns the compiled form of the configured url-noise
+// patterns, skipping (and logging once) any that do not compile.
+func compileURLNoise(logger *zap.Logger, urlNoise []string) []*regexp.Regexp {
+	if len(urlNoise) == 0 {
+		return nil
+	}
+	res := make([]*regexp.Regexp, 0, len(urlNoise))
+	for _, pat := range urlNoise {
+		if cached, ok := urlNoiseCache.Load(pat); ok {
+			if re, _ := cached.(*regexp.Regexp); re != nil {
+				res = append(res, re)
+			}
+			continue
+		}
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			logger.Debug("skipping invalid url-noise regex", zap.String("pattern", pat), zap.Error(err))
+			urlNoiseCache.Store(pat, (*regexp.Regexp)(nil))
+			continue
+		}
+		urlNoiseCache.Store(pat, re)
+		res = append(res, re)
+	}
+	return res
+}
+
+// maskURLNoise replaces every url-noise match in s with its pattern's own
+// placeholder, so two strings compare equal only where the same patterns
+// masked the same places.
+func maskURLNoise(s string, noiseRes []*regexp.Regexp) string {
+	for i, re := range noiseRes {
+		s = re.ReplaceAllLiteralString(s, urlNoisePlaceholderOf(i))
+	}
+	return s
+}
+
+var (
+	reSegAllDigits = regexp.MustCompile(`^[0-9]+$`)
+	reSegUUID      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	reSegLongHex   = regexp.MustCompile(`^[0-9a-fA-F]{16,}$`)
+)
+
+// looksDynamicSegment reports whether a single URL path segment looks like a
+// machine-generated identifier that legitimately varies between record and
+// replay. Kept CONSERVATIVE (precision over recall): it covers the unambiguous
+// shapes — all-digit ids/timestamps, UUIDs, long hex hashes / Mongo ObjectIds,
+// and LONG (>=16) tokens that mix letters and digits (base62/ULID-ish ids and
+// composite keys like "amit_1781794443438_47ona3" or "<uuid>.txt"). It does NOT
+// match plain alphabetic segments ("users", "profile"), short composite tokens
+// ("v1alpha1", "oauth2"), or word-like slugs — all ambiguous with static path
+// components and left to explicit url-noise config (test.globalNoise.url).
+func looksDynamicSegment(s string) bool {
+	return urlSegmentTypeClass(s) != ""
+}
+
+// urlSegmentTypeClass classifies a dynamic-looking URL path segment into a stable
+// type-class, or "" when the segment is not dynamic-looking. The classes mirror
+// looksDynamicSegment's recognized shapes so a LEARNED-dynamic segment can be
+// matched on TYPE (its value ignored, its class required to match) instead of the
+// value being re-guessed per request. Returning "" for every non-dynamic shape
+// keeps looksDynamicSegment byte-for-byte equivalent. See looksDynamicSegment for
+// why each shape is (or isn't) treated as dynamic.
+func urlSegmentTypeClass(s string) string {
+	switch {
+	case s == "":
+		return ""
+	case reSegAllDigits.MatchString(s):
+		return "digits"
+	case reSegUUID.MatchString(s):
+		return "uuid"
+	case reSegLongHex.MatchString(s):
+		return "hex"
+	}
+	if len(s) >= 16 {
+		hasDigit, hasAlpha := false, false
+		for _, r := range s {
+			switch {
+			case r >= '0' && r <= '9':
+				hasDigit = true
+			case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+				hasAlpha = true
+			}
+		}
+		if hasDigit && hasAlpha {
+			return "token"
+		}
+	}
+	return ""
+}
+
+func liveHost(input *req) string {
+	if input == nil {
+		return ""
+	}
+	h := ""
+	if input.header != nil {
+		h = input.header.Get("Host")
+	}
+	if h == "" && input.url != nil {
+		h = input.url.Host
+	}
+	return strings.ToLower(strings.TrimSpace(h))
+}
+
+// relaxed header key matcher (presence-only). absentOK, when non-nil, may
+// excuse a recorded header key absent from actual when its recorded value
+// matches the open test's incoming value.
+func (h *HTTP) HeadersContainKeys(expected map[string]string, actual http.Header, headerNoise map[string][]string, absentOK func(key, recVal string) bool) bool {
+	ok, _ := h.headersContainKeysWithAbsentCtx(context.Background(), expected, actual, headerNoise, nil, adaptAbsentOK(absentOK), nil, models.RequestHeaderAbsentNoise{}, "")
+	return ok
+}
+
+func (h *HTTP) headersContainKeysCtx(ctx context.Context, expected map[string]string, actual http.Header, headerNoise map[string][]string, mockMeta map[string]string, absentOK func(key, recVal string) bool) (bool, []envrewrite.HeaderExcusal) {
+	return h.headersContainKeysWithAbsentCtx(ctx, expected, actual, headerNoise, mockMeta, adaptAbsentOK(absentOK), nil, models.RequestHeaderAbsentNoise{}, "")
+}
+
+func (h *HTTP) headersContainKeysWithAbsentCtx(ctx context.Context, expected map[string]string, actual http.Header, headerNoise map[string][]string, mockMeta map[string]string, absentVerdict func(key, recVal string) integrations.AbsentHeaderVerdict, absentNames func(key string) bool, absentBucket models.RequestHeaderAbsentNoise, host string) (bool, []envrewrite.HeaderExcusal) {
 	shouldIgnore := func(k string) bool {
 		lk := strings.ToLower(k)
 		// Ignore keploy headers
@@ -163,63 +4103,621 @@ func (h *HTTP) HeadersContainKeys(expected map[string]string, actual http.Header
 		actualKeys[strings.ToLower(k)] = struct{}{}
 	}
 
+	var excusals []envrewrite.HeaderExcusal
 	// Ensure every non-ignored expected key exists in the request
-	for k := range expected {
+	for k, recVal := range expected {
 		if shouldIgnore(k) {
-			h.Logger.Debug("header key is ignored", zap.String("header key", k))
+			if ce := h.Logger.Check(zap.DebugLevel, "header key is ignored"); ce != nil {
+				ce.Write(zap.String("header key", k))
+			}
 			continue
 		}
-		if _, ok := actualKeys[strings.ToLower(k)]; !ok {
-			return false
+		lk := strings.ToLower(k)
+		if _, ok := actualKeys[lk]; !ok {
+			verdict := integrations.AbsentVerdictNotGoverned
+			if absentVerdict != nil {
+				verdict = absentVerdict(lk, recVal)
+			}
+			if verdict == integrations.AbsentVerdictExcused {
+				continue
+			}
+			if ex, excused := envrewrite.MatchOutgoingHeader(ctx, k, recVal, "", true, false, mockMeta); excused {
+				excusals = append(excusals, ex)
+				continue
+			}
+			// Rule 1/2/3 refusals are final: a header marked by Rule 1's stamp
+			// or recognised by envrewrite must never be excused by the per-test
+			// list or the requestheader bucket.
+			if verdict != integrations.AbsentVerdictRefused && !envrewrite.RecognizesOutgoingHeader(ctx, k, recVal, mockMeta) {
+				if (absentNames != nil && absentNames(lk)) || absentBucket.Excuses(lk, host) {
+					continue
+				}
+			}
+			return false, nil
 		}
 	}
-	return true
+	return true, excusals
 }
 
-func (h *HTTP) MapsHaveSameKeys(map1 map[string]string, map2 map[string][]string) bool {
-	// Helper function to check if a header should be ignored
-	shouldIgnoreHeader := func(key string) bool {
-		lkey := strings.ToLower(key)
-		return strings.HasPrefix(lkey, "keploy")
+// headersContainKeysToleratingAbsentCtx evaluates expected recorded header keys
+// against actual for the Pass-1 guarded absent-header-key fallback tier.
+// Absent non-ignored keys not already excused by Rule 1, envrewrite, the
+// per-test list, or the requestheader bucket are tolerated ONLY when Rule 1 did
+// not refuse them, envrewrite does not recognise them, and they are neither
+// protected nor presence discriminators (models.IsPass1AbsentHeaderDenied).
+func (h *HTTP) headersContainKeysToleratingAbsentCtx(ctx context.Context, expected map[string]string, actual http.Header, headerNoise map[string][]string, mockMeta map[string]string, absentVerdict func(key, recVal string) integrations.AbsentHeaderVerdict, absentNames func(key string) bool, absentBucket models.RequestHeaderAbsentNoise, host string) (bool, []string) {
+	actualKeys := make(map[string]struct{}, len(actual))
+	for k := range actual {
+		actualKeys[strings.ToLower(k)] = struct{}{}
+	}
+	var tolerated []string
+	var seen map[string]struct{}
+	for k, recVal := range expected {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "keploy") {
+			continue
+		}
+		if headerNoise != nil {
+			if _, exists := headerNoise[lk]; exists {
+				continue
+			}
+		}
+		if _, ok := actualKeys[lk]; ok {
+			continue
+		}
+		verdict := integrations.AbsentVerdictNotGoverned
+		if absentVerdict != nil {
+			verdict = absentVerdict(lk, recVal)
+		}
+		if verdict == integrations.AbsentVerdictExcused {
+			continue
+		}
+		if _, excused := envrewrite.MatchOutgoingHeader(ctx, k, recVal, "", true, false, mockMeta); excused {
+			continue
+		}
+		if verdict == integrations.AbsentVerdictRefused || envrewrite.RecognizesOutgoingHeader(ctx, k, recVal, mockMeta) {
+			return false, nil
+		}
+		if (absentNames != nil && absentNames(lk)) || absentBucket.Excuses(lk, host) {
+			continue
+		}
+		if models.IsPass1AbsentHeaderDenied(lk) {
+			return false, nil
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, 4)
+		}
+		if _, dup := seen[lk]; !dup {
+			seen[lk] = struct{}{}
+			tolerated = append(tolerated, lk)
+		}
+	}
+	if len(tolerated) > 1 {
+		slices.Sort(tolerated)
+	}
+	return true, tolerated
+}
+
+func sortMocksByRecordOrder(mocks []*models.Mock) {
+	if len(mocks) <= 1 {
+		return
+	}
+	slices.SortStableFunc(mocks, func(a, b *models.Mock) int {
+		at, bt := a.Spec.ReqTimestampMock, b.Spec.ReqTimestampMock
+		aZero, bZero := at.IsZero(), bt.IsZero()
+		if aZero && bZero {
+			return 0
+		}
+		if aZero {
+			return 1
+		}
+		if bZero {
+			return -1
+		}
+		return at.Compare(bt)
+	})
+}
+
+// schemaMatchTolerateAbsentHeaders executes the Pass-1 guarded absent-header-key
+// fallback tier after strict SchemaMatch left zero survivors.
+//
+// Candidates are restricted strictly to OSS's existing per-test pool
+// (own(m) && LifetimePerTest) plus mocks explicitly listed in Mapping.Worker /
+// Mapping.Startup (never unnamed lifetime-less session/connection mocks).
+// Matching never combines with autoURLDynamic (autoDynamic=false), refuses
+// whenever multiple survivors require different absent-key sets, and returns
+// survivors in record order (never wall-clock distance).
+func (h *HTTP) schemaMatchTolerateAbsentHeaders(ctx context.Context, input *req, candidates []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, headerNoise map[string][]string, urlNoise []string) ([]*models.Mock, []string, error) {
+	if provenswitch.On() || len(candidates) == 0 {
+		return nil, nil, nil
+	}
+	tolerator, ok := mockDb.(integrations.Pass1AbsentTolerator)
+	if !ok || !tolerator.TolerateAbsentHeaderKeys() {
+		return nil, nil, nil
 	}
 
-	// Count non-ignored keys in map1
-	map1Count := 0
-	for key := range map1 {
-		if !shouldIgnoreHeader(key) {
-			map1Count++
+	reqQuery := input.url.Query()
+	inputCTValues := input.header.Values("Content-Type")
+	var inputMediaTypes []string
+	inputMediaTypesRead := false
+	var reqBodyType models.BodyType
+	reqBodyTypeRead := false
+
+	absentNames := integrations.AbsentNamesFor(mockDb)
+	absentBucket := absentHeaderBucketFrom(ctx)
+	host := liveHost(input)
+	method := models.Method(input.method)
+
+	var perTestSurvivors []*models.Mock
+	var workerStartupSurvivors []*models.Mock
+	var sharedTolerated []string
+
+	for _, mock := range candidates {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		if mock == nil || mock.Spec.HTTPReq == nil {
+			continue
+		}
+		isPerTest := own != nil && own(mock) && mock.TestModeInfo.Lifetime == models.LifetimePerTest
+		isWorkerStartup := !isPerTest && tolerator.IsExplicitWorkerOrStartup(mock.Name)
+		if !isPerTest && !isWorkerStartup {
+			continue
+		}
+		if mock.Spec.HTTPReq.Method != method {
+			continue
+		}
+		if !h.matchURLPathWithRawNoise(ctx, mock.Spec.HTTPReq.URL, input.url.Path, input.url.EscapedPath(), urlNoise, mock.Noise, false) {
+			continue
+		}
+		mockCT := mock.Spec.HTTPReq.Header["Content-Type"]
+		if len(inputCTValues) > 0 && mockCT != "" {
+			mockMediaTypes := parseMediaTypes(mockCT)
+			if !inputMediaTypesRead {
+				inputMediaTypes = parseMediaTypes(strings.Join(inputCTValues, ","))
+				inputMediaTypesRead = true
+			}
+			if mediaTypesRefused(mockMediaTypes, inputMediaTypes) {
+				continue
+			}
+		}
+		if !expectContinueRefusedOnly(ctx) && !h.matchMockBodyType(mock, input.body, &reqBodyType, &reqBodyTypeRead) {
+			continue
+		}
+		absentVerdict := integrations.AbsentVerdictFor(mockDb, mock)
+		hdrOK, tolerated := h.headersContainKeysToleratingAbsentCtx(ctx, mock.Spec.HTTPReq.Header, input.header, headerNoise, mock.Spec.Metadata, absentVerdict, absentNames, absentBucket, host)
+		if !hdrOK || len(tolerated) == 0 {
+			continue
+		}
+		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, false) {
+			matchedViaURLQuery := false
+			if (len(mock.Spec.HTTPReq.URLParams) == 0 || len(mock.Noise) > 0) && hasURLRedaction() && len(reqQuery) > 0 {
+				if recU, pErr := parseRecordedURL(mock.Spec.HTTPReq.URL); pErr == nil && recU.RawQuery != "" {
+					if recURLQuery := recU.Query(); len(recURLQuery) > 0 {
+						joined := make(map[string]string, len(recURLQuery))
+						for k, vs := range recURLQuery {
+							joined[k] = strings.Join(vs, ", ")
+						}
+						matchedViaURLQuery = h.queryParamsMatchWithNoise(ctx, joined, reqQuery, urlNoise, mock.Noise, false)
+					}
+				}
+			}
+			if !matchedViaURLQuery {
+				continue
+			}
+		}
+		if sharedTolerated == nil {
+			sharedTolerated = tolerated
+		} else if !slices.Equal(sharedTolerated, tolerated) {
+			return nil, nil, nil
+		}
+		if isPerTest {
+			perTestSurvivors = append(perTestSurvivors, mock)
+		} else {
+			workerStartupSurvivors = append(workerStartupSurvivors, mock)
 		}
 	}
 
-	// Count non-ignored keys in map2
-	map2Count := 0
-	for key := range map2 {
-		if !shouldIgnoreHeader(key) {
-			map2Count++
+	if len(perTestSurvivors) == 0 && len(workerStartupSurvivors) == 0 {
+		return nil, nil, nil
+	}
+	sortMocksByRecordOrder(perTestSurvivors)
+	sortMocksByRecordOrder(workerStartupSurvivors)
+	out := make([]*models.Mock, 0, len(perTestSurvivors)+len(workerStartupSurvivors))
+	out = append(out, perTestSurvivors...)
+	out = append(out, workerStartupSurvivors...)
+	if hasURLRedaction() && len(out) > 1 {
+		sortByRedactedURLSlots(input, out, compileURLNoise(h.Logger, urlNoise))
+	}
+	return out, sharedTolerated, nil
+}
+
+func recordPass1ToleratedAbsentHeaders(ctx context.Context, how *servedAs, mockDb integrations.MockMemDb, mock *models.Mock, input *req, toleratedKeys []string) {
+	if len(toleratedKeys) == 0 || mock == nil {
+		return
+	}
+	host := liveHost(input)
+	entries := make([]models.ExcusedAbsentHeader, len(toleratedKeys))
+	for i, k := range toleratedKeys {
+		entries[i] = models.ExcusedAbsentHeader{
+			Name:   k,
+			Source: models.ExcusedAbsentHeaderSourcePass1Tolerated,
+			Host:   host,
 		}
 	}
+	integrations.RecordExcusedAbsentHeaderNames(mockDb, mock, entries)
+	if how != nil {
+		how.toleratedAbsentKeys = toleratedKeys
+	} else {
+		reportHeaderAbsentTolerated(ctx, input, mock, toleratedKeys, integrations.CallRound{})
+	}
+}
 
-	// Check if counts match
-	if map1Count != map2Count {
+// hasExcusedAbsentHeaderNamesForHTTP reports whether serving mock for input
+// relies on any per-test ExcusedAbsentHeaderNames entry or requestheader bucket
+// entry (so callers skip req_body_noise detection on that serve).
+func hasExcusedAbsentHeaderNamesForHTTP(ctx context.Context, mockDb integrations.MockMemDb, mock *models.Mock, input *req, headerNoise map[string][]string) bool {
+	if mock == nil || input == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
 		return false
 	}
+	absentNames := integrations.AbsentNamesFor(mockDb)
+	absentBucket := absentHeaderBucketFrom(ctx)
+	if absentNames == nil && absentBucket.Empty() {
+		return false
+	}
+	absentVerdict := integrations.AbsentVerdictFor(mockDb, mock)
+	return len(excusedAbsentHeaderNamesForHTTP(ctx, mock, input.header, liveHost(input), headerNoise, absentVerdict, absentNames, absentBucket)) > 0
+}
 
-	// Check if all non-ignored keys in map1 exist in map2
-	for key := range map1 {
-		if shouldIgnoreHeader(key) {
+// recordServedAbsentExcusedForHTTP records both Rule 1 absent agent-header
+// excusals and per-test-list / requestheader-bucket excusals for the single
+// winning mock that was claimed and served.
+func recordServedAbsentExcusedForHTTP(ctx context.Context, mockDb integrations.MockMemDb, mock *models.Mock, input *req, headerNoise map[string][]string, strict bool) {
+	if mock == nil || input == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
+		return
+	}
+	if ap, ok := mockDb.(integrations.AbsentPropagatedMatcher); ok {
+		if absentOK := ap.AbsentOK(mock); absentOK != nil {
+			if keys := excusedAbsentHeadersForHTTP(mock, input.header, headerNoise, absentOK, strict); len(keys) > 0 {
+				ap.RecordServedAbsentExcused(mock, keys)
+			}
+		}
+	}
+	if am, ok := mockDb.(integrations.AbsentNamesMatcher); ok {
+		absentBucket := absentHeaderBucketFrom(ctx)
+		var absentNames func(string) bool
+		if am.HasAbsentNames() {
+			absentNames = am.AbsentNameOK
+		}
+		if absentNames != nil || !absentBucket.Empty() {
+			absentVerdict := integrations.AbsentVerdictFor(mockDb, mock)
+			if exc := excusedAbsentHeaderNamesForHTTP(ctx, mock, input.header, liveHost(input), headerNoise, absentVerdict, absentNames, absentBucket); len(exc) > 0 {
+				am.RecordExcusedAbsentHeaderNames(mock, exc)
+			}
+		}
+	}
+}
+
+func excusedAbsentHeaderNamesForHTTP(ctx context.Context, mock *models.Mock, live http.Header, host string, headerNoise map[string][]string, absentVerdict func(key, recVal string) integrations.AbsentHeaderVerdict, absentNames func(key string) bool, absentBucket models.RequestHeaderAbsentNoise) []models.ExcusedAbsentHeader {
+	if (absentNames == nil && absentBucket.Empty()) || mock == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
+		return nil
+	}
+	liveKeys := make(map[string]struct{}, len(live))
+	for k := range live {
+		liveKeys[strings.ToLower(k)] = struct{}{}
+	}
+	var out []models.ExcusedAbsentHeader
+	seen := make(map[string]struct{})
+	for _, k := range sortedStringKeys(mock.Spec.HTTPReq.Header) {
+		lk := strings.ToLower(k)
+		if _, dup := seen[lk]; dup {
 			continue
 		}
-		if _, exists := map2[key]; !exists {
+		seen[lk] = struct{}{}
+		if strings.HasPrefix(lk, "keploy") {
+			continue
+		}
+		if headerNoise != nil {
+			if _, exists := headerNoise[lk]; exists {
+				continue
+			}
+		}
+		if _, inLive := liveKeys[lk]; inLive {
+			continue
+		}
+		rv := mock.Spec.HTTPReq.Header[k]
+		verdict := integrations.AbsentVerdictNotGoverned
+		if absentVerdict != nil {
+			verdict = absentVerdict(lk, rv)
+		}
+		if verdict == integrations.AbsentVerdictExcused || verdict == integrations.AbsentVerdictRefused {
+			continue
+		}
+		if _, excused := envrewrite.MatchOutgoingHeader(ctx, k, rv, "", true, false, mock.Spec.Metadata); excused {
+			continue
+		}
+		if envrewrite.RecognizesOutgoingHeader(ctx, k, rv, mock.Spec.Metadata) {
+			continue
+		}
+		if absentNames != nil && absentNames(lk) {
+			out = append(out, models.ExcusedAbsentHeader{
+				Name:   lk,
+				Source: models.ExcusedAbsentHeaderSourceList,
+				Host:   host,
+			})
+			continue
+		}
+		if absentBucket.Excuses(lk, host) {
+			out = append(out, models.ExcusedAbsentHeader{
+				Name:   lk,
+				Source: models.ExcusedAbsentHeaderSourceBucket,
+				Host:   host,
+			})
+		}
+	}
+	return out
+}
+
+func excusedAbsentHeadersForHTTP(mock *models.Mock, live http.Header, headerNoise map[string][]string, absentOK func(key, recVal string) bool, strict bool) []string {
+	if absentOK == nil || mock == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
+		return nil
+	}
+	liveKeys := make(map[string]struct{}, len(live))
+	for k := range live {
+		liveKeys[strings.ToLower(k)] = struct{}{}
+	}
+	var strictWhole map[string]bool
+	if strict && len(headerNoise) > 0 {
+		strictWhole = make(map[string]bool, len(headerNoise))
+		for k, v := range headerNoise {
+			if len(v) == 0 {
+				strictWhole[strings.ToLower(k)] = true
+			}
+		}
+	}
+	var excused []string
+	seen := make(map[string]struct{})
+	for _, k := range sortedStringKeys(mock.Spec.HTTPReq.Header) {
+		lk := strings.ToLower(k)
+		if _, dup := seen[lk]; dup {
+			continue
+		}
+		seen[lk] = struct{}{}
+		if strings.HasPrefix(lk, "keploy") {
+			continue
+		}
+		if strict {
+			if lk == "host" || lk == "content-length" || strictWhole[lk] {
+				continue
+			}
+		} else if headerNoise != nil {
+			if _, exists := headerNoise[lk]; exists {
+				continue
+			}
+		}
+		if _, inLive := liveKeys[lk]; inLive {
+			continue
+		}
+		if absentOK(lk, mock.Spec.HTTPReq.Header[k]) {
+			excused = append(excused, lk)
+		}
+	}
+	return excused
+}
+
+// queryValueTypeClass classifies a query-param VALUE into the dynamic
+// type-class it belongs to ("digits" / "uuid" / "hex" / "token"), or "" when it
+// is not machine-generated enough to treat as dynamic. It mirrors the path
+// classifier urlSegmentTypeClass but is deliberately STRICTER about bare
+// integers: in a path, position gives a number its meaning (/users/55 is
+// unmistakably an id), whereas a bare small integer in a query is overwhelmingly
+// a page / limit / offset / count, and collapsing ?page=2 onto ?page=3 would
+// re-open the very "wrong recorded response" bug this gate exists to close. So a
+// digit run counts as dynamic ("digits") only when it is LONG (epoch
+// seconds/millis, snowflake ids and the like); a short one is static ("").
+//
+// The class is what makes the auto-dynamic query relaxation TYPE-AWARE: a
+// differing value is tolerated only when both sides share the same class, so a
+// rotating ?id=<uuid> no longer collapses onto a numeric ?id=<10-digit> (a
+// different value space, hence a different resource).
+const minDynamicQueryDigits = 10
+
+func queryValueTypeClass(s string) string {
+	if reSegAllDigits.MatchString(s) {
+		if len(s) >= minDynamicQueryDigits {
+			return "digits"
+		}
+		return "" // short bare integer: page / limit / offset — never dynamic
+	}
+	return urlSegmentTypeClass(s)
+}
+
+// looksDynamicQueryValue reports whether a query-param VALUE looks like a
+// machine-generated token that legitimately varies between record and replay.
+// It is the boolean view of queryValueTypeClass and stays byte-for-byte
+// equivalent to "class != \"\"".
+func looksDynamicQueryValue(s string) bool {
+	return queryValueTypeClass(s) != ""
+}
+
+// maskAndSort applies url noise to every member and sorts the result, so two
+// value sets can be compared order-independently.
+func maskAndSort(vals []string, noiseRes []*regexp.Regexp) []string {
+	out := make([]string, len(vals))
+	for i, v := range vals {
+		out[i] = maskURLNoise(v, noiseRes)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// QueryParamsMatch reports whether the recorded query params (mockParams) and the
+// live request's query (reqQuery) match on BOTH key set AND value.
+//
+// MapsHaveSameKeys — the previous gate here — compared only key presence/counts,
+// never VALUES: a mock recorded for /search?id=A would satisfy a live request for
+// /search?id=B, so a distinct query could be served the wrong recorded response.
+// QueryParamsMatch keeps the exact same bidirectional key-set contract (ignoring
+// keploy-prefixed keys) and additionally compares each shared key's value.
+//
+// Values are compared in the recorded form: pkg.URLParams stores a recorded param
+// as ", "-joined (map[string]string), so the live side is joined the same way
+// (strings.Join(reqQuery[key], ", ")). Note this join is lossy — ?q=a,%20b (one
+// value) and ?q=a&q=b (two values) both record as "a, b" and therefore compare
+// equal. That ambiguity predates this gate (it is inherent to pkg.URLParams) and
+// only bounds how strict the value check can be; it never makes a genuinely
+// different value match.
+//
+// urlNoise is applied to BOTH sides before comparison using the same
+// compile-and-replace-with-placeholder approach MatchURLPath uses, so a param
+// value covered by url noise still matches while a genuinely different value does
+// not. The patterns are compiled lazily and memoized (see compileURLNoise): the
+// exact fast path settles every param of a request that did not drift, so a
+// configured noise list costs nothing until a value actually differs.
+//
+// A REPEATED param (same key more than once) is compared ORDER-INDEPENDENTLY:
+// the recorded ", "-joined value is split back into its members, each side is
+// url-noise-masked per member and sorted before comparison. This
+// mirrors pkg.CompareMultiValueHeaders so repeated query params and repeated
+// headers agree — a reorder of the same values (e.g. ?tag=a&tag=b vs
+// ?tag=b&tag=a, which are the same request per HTTP) still matches, while a
+// genuinely different value does not. Single-value params (the common case) take
+// the exact fast path and are unaffected.
+//
+// autoDynamic mirrors MatchURLPath's auto-detected dynamic path segments and is
+// the zero-config DEFAULT for values, set only on SchemaMatch's SECOND pass —
+// after an exact + url-noise pass over every mock found nothing, i.e. when the
+// alternative is a "no matching mock" 502. Without it a rotating value that
+// needs no config in the path (/items/<uuid>) would hard-fail in the query
+// (?id=<uuid>), which is the same non-deterministic-id 502 that pass 2 exists to
+// prevent. A differing member is tolerated only when it looks machine-generated
+// AND shares the same dynamic type-class on BOTH sides (see
+// queryValueTypeClass), so deterministic queries, genuinely-distinct values, and
+// cross-type drift (a uuid vs a number) are never relaxed. Disable via
+// OutgoingOptions.DisableAutoURLDynamic.
+func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Values, urlNoise []string, autoDynamic bool) bool {
+	return h.queryParamsMatchCtx(context.Background(), mockParams, reqQuery, urlNoise, autoDynamic)
+}
+
+func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise []string, autoDynamic bool) bool {
+	return h.queryParamsMatchWithNoise(ctx, mockParams, reqQuery, urlNoise, nil, autoDynamic)
+}
+
+func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise, mockNoise []string, autoDynamic bool) bool {
+	shouldIgnore := func(key string) bool {
+		return strings.HasPrefix(strings.ToLower(key), "keploy")
+	}
+
+	// Enforce the same bidirectional key-set contract as MapsHaveSameKeys,
+	// excusing a recorded query parameter omitted on replay only when its
+	// recorded value matches an admission-emptied env var.
+	for key, recorded := range mockParams {
+		if shouldIgnore(key) {
+			continue
+		}
+		if _, exists := reqQuery[key]; !exists {
+			if _, emptied := envrewrite.MatchEmptied(ctx, recorded); emptied {
+				continue
+			}
+			return false
+		}
+	}
+	for key := range reqQuery {
+		if shouldIgnore(key) {
+			continue
+		}
+		if _, exists := mockParams[key]; !exists {
 			return false
 		}
 	}
 
-	// Check if all non-ignored keys in map2 exist in map1
-	for key := range map2 {
-		if shouldIgnoreHeader(key) {
+	// A SigV4 presigned URL whose recording redacted its credential still
+	// keeps its scope: another region, service or terminator is another call.
+	if len(mockNoise) > 0 && hasURLRedaction() && mockParamRedacted(mockParams, amzCredential, mockNoise) {
+		rec := make(url.Values, len(mockParams))
+		for k, v := range mockParams {
+			rec[k] = strings.Split(v, ", ")
+		}
+		if _, diffs := presignedDiffs(rec, reqQuery); len(diffs) > 0 {
+			return false
+		}
+	}
+
+	// Value compare for each shared, non-keploy key.
+	var (
+		noiseRes      []*regexp.Regexp
+		noiseCompiled bool
+	)
+	for key, recorded := range mockParams {
+		if shouldIgnore(key) {
 			continue
 		}
-		if _, exists := map1[key]; !exists {
+		liveVals, exists := reqQuery[key]
+		if !exists {
+			continue // already verified as admission-emptied above
+		}
+		actual := strings.Join(liveVals, ", ")
+		if recorded == actual {
+			continue // exact match — covers every single-value param
+		}
+		if _, matched := envrewrite.MatchValue(ctx, recorded, actual); matched {
+			continue
+		}
+		// Something drifted on this key: compile the noise patterns now (once
+		// per call, memoized process-wide) rather than on every candidate mock.
+		if !noiseCompiled {
+			noiseRes, noiseCompiled = compileURLNoise(h.Logger, urlNoise), true
+		}
+		// Values differ as-joined. If the recorded value is a single redacted
+		// stand-in for the whole joined parameter text, verify it directly.
+		if len(mockNoise) > 0 && hasURLRedaction() && redactedURLValueMatches(mockNoise, URLRedactionSite{Kind: URLRedactionQueryParam, Name: key}, recorded, actual) {
+			continue
+		}
+		// Compare order-independently: split the recorded value back into
+		// members, mask each side with url noise, and sort before comparing
+		// (mirrors CompareMultiValueHeaders). A reorder of the same values
+		// matches; a real difference still fails.
+		recVals := strings.Split(recorded, ", ")
+		if len(recVals) != len(liveVals) {
+			return false
+		}
+		if len(mockNoise) > 0 && hasURLRedaction() {
+			if queryValuesMatchModuloRedacted(key, recVals, liveVals, noiseRes, mockNoise) {
+				continue
+			}
+		}
+		rv, av := maskAndSort(recVals, noiseRes), maskAndSort(liveVals, noiseRes)
+		for i := range rv {
+			if rv[i] == av[i] {
+				continue
+			}
+			if _, matched := envrewrite.MatchValue(ctx, rv[i], av[i]); matched {
+				continue
+			}
+			// Fallback only (pass 2): tolerate a member that looks
+			// machine-generated on BOTH sides AND shares the SAME dynamic
+			// type-class — so a rotating ?id=<uuid> matches another uuid but NOT a
+			// numeric ?id=<10-digit>: a value that changed TYPE is a different
+			// resource, not the same id drifting (mirrors MatchURLPath's
+			// type-aware path relax). Was "both look dynamic (any shape)", which
+			// let a uuid collapse onto a long int / hash and serve the wrong
+			// recorded response. Sorting can misalign two multi-value sets that
+			// each carry a dynamic member, so this is a best-effort relaxation for
+			// repeated params; the single-value case (len 1, the one that matters)
+			// is exact.
+			//
+			// Same proxy-not-guarantee trade-off as the path classifier: a
+			// ~16-char hex id coincidentally all-decimal on one side can class
+			// differently and false-reject (~1/900, negligible for longer ids) —
+			// the loud, safe direction versus the silent wrong-mock this replaces.
+			if c := queryValueTypeClass(rv[i]); autoDynamic && c != "" && c == queryValueTypeClass(av[i]) {
+				// The param's name and the class only: its values are
+				// the application's content (a rotating token, most often).
+				if ce := h.Logger.Check(zap.DebugLevel, "http query: value treated as auto-detected dynamic"); ce != nil {
+					ce.Write(zap.String("param", models.KeyShape(key)), zap.String("type class", c))
+				}
+				continue
+			}
 			return false
 		}
 	}
@@ -227,90 +4725,484 @@ func (h *HTTP) MapsHaveSameKeys(map1 map[string]string, map2 map[string][]string
 	return true
 }
 
-// SchemaMatch match the schema of the request with the mocks
-func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*models.Mock, headerNoise map[string][]string) ([]*models.Mock, error) {
-	var schemaMatched []*models.Mock
+func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*models.Mock, headerNoise map[string][]string, urlNoise []string, autoDynamic bool) ([]*models.Mock, error) {
+	var (
+		schemaMatched []*models.Mock
+		redactedSlots []int
+		hasRedacted   bool
+		urlNoiseRes   []*regexp.Regexp
+		urlNoiseBuilt bool
+	)
 
+	// Parse the live query once, not once per candidate mock: url.Query()
+	// re-parses and re-allocates the whole query string on every call and this
+	// loop runs over the full mock set on every proxied request.
+	reqQuery := input.url.Query()
+
+	// Under the proven switch a recorded request answers only a request to
+	// the same place (strict.go): the same authority.
+	proven := provenswitch.On()
+	var live destination
+	if proven {
+		live = liveDestination(ctx, input)
+	}
+
+	// The request's side of the content-type check, read once for the pool.
+	inputCTValues := input.header.Values("Content-Type")
+	var inputMediaTypes []string
+	inputMediaTypesRead := false
+	var reqBodyType models.BodyType
+	reqBodyTypeRead := false
+
+	db := storeOf(ctx)
+	absentNames := integrations.AbsentNamesFor(db)
+	absentBucket := absentHeaderBucketFrom(ctx)
+	host := liveHost(input)
+
+	// Method and path are checked first. Each check below is a filter of its
+	// own, so their order changes no result, only which check a debug line
+	// names for a mock that fails several. These two cost a string compare
+	// and a read of the parsed path (recordedURLPath) and reject nearly every
+	// mock of a large pool, so the costlier checks run only on the mocks of
+	// this call's method and path. Under url noise or auto-dynamic matching
+	// the path check is MatchURLPath's full compare, mock by mock, as before.
+	method := models.Method(input.method)
 	for _, mock := range unfilteredMocks {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 
-		// Content type check
-		if input.header.Get("Content-Type") != "" {
-			if !pkg.CompareMultiValueHeaders(mock.Spec.HTTPReq.Header["Content-Type"], input.header.Values("Content-Type")) {
-				h.Logger.Debug("The content type of mock and request aren't the same", zap.String("mock name", mock.Name), zap.Any("input header", input.header.Values("Content-Type")), zap.Any("mock header content-type", mock.Spec.HTTPReq.Header["Content-Type"]))
-				continue
+		// HTTP method match
+		if mock.Spec.HTTPReq.Method != method {
+			if ce := h.Logger.Check(zap.DebugLevel, "The method of mock and request aren't the same"); ce != nil {
+				ce.Write(zap.String("mock name", mock.Name))
 			}
-		}
-		// Body type check
-		if !h.MatchBodyType(mock.Spec.HTTPReq.Body, input.body) {
-			h.Logger.Debug("The body of mock and request aren't of same type", zap.String("mock name", mock.Name))
 			continue
 		}
 
 		// URL path match
-		if !h.MatchURLPath(mock.Spec.HTTPReq.URL, input.url.Path) {
-			h.Logger.Debug("The url path of mock and request aren't the same", zap.String("mock name", mock.Name), zap.Any("input url", input.url.Path), zap.Any("mock url", mock.Spec.HTTPReq.URL))
+		if !h.matchURLPathWithRawNoise(ctx, mock.Spec.HTTPReq.URL, input.url.Path, input.url.EscapedPath(), urlNoise, mock.Noise, autoDynamic) {
+			if ce := h.Logger.Check(zap.DebugLevel, "The url path of mock and request aren't the same"); ce != nil {
+				// Both paths in their shape: a segment of either can hold
+				// a token, whatever a recording redacted.
+				mockPath, _ := recordedURLPath(mock.Spec.HTTPReq.URL)
+				recorded := &url.URL{Path: mockPath}
+				// The call by its path tag, which the console and the report
+				// print beside it where it misses; the recording's path by
+				// its shape alone: no console or report line prints a
+				// recording's path beside a tag.
+				ce.Write(zap.String("mock name", mock.Name), zap.String("input path", utils.URLPathShape(input.url)), utils.PathTagField(models.URLPathTag(ctx, input.method, input.url)),
+					zap.String("mock path", utils.URLPathShape(recorded)),
+					zap.Int("differs at segment", pathDiffersAt(recorded.EscapedPath(), input.url.EscapedPath())))
+			}
 			continue
 		}
 
-		// HTTP method match
-		if mock.Spec.HTTPReq.Method != models.Method(input.method) {
-			h.Logger.Debug("The method of mock and request aren't the same", zap.String("mock name", mock.Name))
+		// Content type check — only enforced when both the request and
+		// the mock specify a Content-Type. Compares only the media type
+		// (ignoring parameters like charset) so that trivial differences
+		// such as "application/json" vs "application/json;charset=UTF-8"
+		// don't prevent a match. If either side omits Content-Type,
+		// matching falls through to the other criteria.
+		mockCT := mock.Spec.HTTPReq.Header["Content-Type"]
+		if len(inputCTValues) > 0 && mockCT != "" {
+			mockMediaTypes := parseMediaTypes(mockCT)
+			if !inputMediaTypesRead {
+				inputMediaTypes = parseMediaTypes(strings.Join(inputCTValues, ","))
+				inputMediaTypesRead = true
+			}
+			if mediaTypesRefused(mockMediaTypes, inputMediaTypes) {
+				if ce := h.Logger.Check(zap.DebugLevel, "The content type of mock and request aren't the same"); ce != nil {
+					ce.Write(zap.String("mock name", mock.Name),
+						zap.Strings("input media types", inputMediaTypes),
+						zap.Strings("mock media types", mockMediaTypes))
+				}
+				continue
+			}
+		}
+		// Body type check (skipped during headers-only pre-100-continue checks
+		// where input.body has not been read yet).
+		if !expectContinueRefusedOnly(ctx) && !h.matchMockBodyType(mock, input.body, &reqBodyType, &reqBodyTypeRead) {
+			if ce := h.Logger.Check(zap.DebugLevel, "The body of mock and request aren't of same type"); ce != nil {
+				ce.Write(zap.String("mock name", mock.Name))
+			}
+			continue
+		}
+
+		if proven && !sameDestination(live, recordedDestination(mock)) {
+			if ce := h.Logger.Check(zap.DebugLevel, "the mock was recorded for another destination"); ce != nil {
+				ce.Write(zap.String("mock name", mock.Name))
+			}
 			continue
 		}
 
 		// Header key match (presence-only; extra request headers allowed)
-		if !h.HeadersContainKeys(mock.Spec.HTTPReq.Header, input.header, headerNoise) {
-			h.Logger.Debug("headers missing required keys for mock name",
-				zap.String("mock name", mock.Name),
-				zap.Any("expected header keys", mock.Spec.HTTPReq.Header),
-				zap.Any("input header", input.header))
+		absentVerdict := integrations.AbsentVerdictFor(db, mock)
+		if ok, _ := h.headersContainKeysWithAbsentCtx(ctx, mock.Spec.HTTPReq.Header, input.header, headerNoise, mock.Spec.Metadata, absentVerdict, absentNames, absentBucket, host); !ok {
+			if ce := h.Logger.Check(zap.DebugLevel, "headers missing required keys for mock name"); ce != nil {
+				ce.Write(zap.String("mock name", mock.Name),
+					zap.Strings("expected header keys", headerNames(mock.Spec.HTTPReq.Header)),
+					zap.Strings("input header keys", headerNames(input.header)))
+			}
 			continue
 		}
 
-		// Query parameter match
-		if !h.MapsHaveSameKeys(mock.Spec.HTTPReq.URLParams, input.url.Query()) {
-			h.Logger.Debug("The query params of mock and request aren't the same", zap.String("mock name", mock.Name))
-			continue
+		// Query parameter match (key set AND value; url noise aware).
+		// When URLParams recorded a repeated key as a single redacted joined
+		// string while URL holds the individual redacted values, fall back to
+		// the parsed URL query parameters.
+		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, autoDynamic) {
+			matchedViaURLQuery := false
+			if (len(mock.Spec.HTTPReq.URLParams) == 0 || len(mock.Noise) > 0) && hasURLRedaction() && len(reqQuery) > 0 {
+				if recU, pErr := parseRecordedURL(mock.Spec.HTTPReq.URL); pErr == nil && recU.RawQuery != "" {
+					if recURLQuery := recU.Query(); len(recURLQuery) > 0 {
+						joined := make(map[string]string, len(recURLQuery))
+						for k, vs := range recURLQuery {
+							joined[k] = strings.Join(vs, ", ")
+						}
+						matchedViaURLQuery = h.queryParamsMatchWithNoise(ctx, joined, reqQuery, urlNoise, mock.Noise, autoDynamic)
+					}
+				}
+			}
+			if !matchedViaURLQuery {
+				if ce := h.Logger.Check(zap.DebugLevel, "The query params of mock and request aren't the same"); ce != nil {
+					ce.Write(zap.String("mock name", mock.Name))
+				}
+				continue
+			}
 		}
 
+		// Track redacted URL slot count so exact-literal URL matches (0 slots)
+		// strictly outrank 1-slot redacted matches, which outrank 2-slot, etc.
 		schemaMatched = append(schemaMatched, mock)
+		if hasURLRedaction() {
+			slots := 0
+			if len(mock.Noise) > 0 {
+				if !urlNoiseBuilt {
+					urlNoiseRes, urlNoiseBuilt = compileURLNoise(h.Logger, urlNoise), true
+				}
+				slots = httpURLRedactedSlots(input, mock, urlNoiseRes)
+				if slots > 0 {
+					hasRedacted = true
+				}
+			}
+			redactedSlots = append(redactedSlots, slots)
+		}
+	}
+
+	if hasRedacted && len(schemaMatched) > 1 {
+		type ranked struct {
+			m     *models.Mock
+			slots int
+		}
+		items := make([]ranked, len(schemaMatched))
+		for i, m := range schemaMatched {
+			items[i] = ranked{m: m, slots: redactedSlots[i]}
+		}
+		sort.SliceStable(items, func(i, j int) bool {
+			return items[i].slots < items[j].slots
+		})
+		for i, it := range items {
+			schemaMatched[i] = it.m
+		}
 	}
 
 	return schemaMatched, nil
 }
 
-// ExactBodyMatch Exact body match
-func (h *HTTP) ExactBodyMatch(body []byte, schemaMatched []*models.Mock) (bool, *models.Mock) {
-	// Log all mock names in a single line for better readability
-	mockNames := make([]string, len(schemaMatched))
-	for i, mock := range schemaMatched {
-		mockNames[i] = mock.Name
-	}
-	h.Logger.Debug("mocks under consideration for exact body match", zap.Strings("mock names", mockNames), zap.String("req body", string(body)))
-
-	for _, mock := range schemaMatched {
-		if mock.Spec.HTTPReq.Body == string(body) {
-			return true, mock
+// byteEqualBody is the first of mocks whose recorded body is body, byte for
+// byte: the exact-body pass's first answer (exactBodyMatch, keyedExactBody).
+func (h *HTTP) byteEqualBody(body []byte, mocks []*models.Mock) *models.Mock {
+	for _, mock := range mocks {
+		if mock.Spec.HTTPReq.EffectiveBody() == string(body) {
+			if ce := h.Logger.Check(zap.DebugLevel, "http mock matched"); ce != nil {
+				ce.Write(zap.String("mock", mock.Name),
+					zap.Float64("match_percentage", 100.0),
+					zap.String("match_type", "exact_body"))
+			}
+			return mock
 		}
 	}
+	return nil
+}
+
+// ExactBodyMatch performs exact body matching with noise awareness.
+// First pass: fast string equality.
+// Second pass: noise-aware comparison that skips obfuscated fields identified
+// by Mock.Noise patterns. Three body shapes are handled in the second pass:
+//  1. A mock body that is itself entirely a noise value — auto-match.
+//  2. application/x-www-form-urlencoded — per-segment noise check (see
+//     formBodiesMatchModuloNoise). Lets a noise regex of the shape
+//     ^<key>=[^&]+$ wildcard a rotating field (IRSA WebIdentityToken=…,
+//     OAuth client_assertion=…, etc.) without depending on the SDK to
+//     produce byte-identical request bodies at replay.
+//  3. JSON — field-by-field comparison via JSONBodyMatchScore.
+func (h *HTTP) ExactBodyMatch(body []byte, schemaMatched []*models.Mock) (bool, *models.Mock) {
+	return h.exactBodyMatch(body, schemaMatched, func(*models.Mock) bool { return true })
+}
+
+// exactBodyMatch is ExactBodyMatch whose second pass, which excuses the
+// values the obfuscator redacted, matches a mock only when held allows it:
+// the replay holds keploy.yml's request-body patterns there (PatternDrift).
+func (h *HTTP) exactBodyMatch(body []byte, schemaMatched []*models.Mock, held func(*models.Mock) bool) (bool, *models.Mock) {
+	return h.exactBodyMatchCtx(context.Background(), body, schemaMatched, held)
+}
+
+func (h *HTTP) exactBodyMatchCtx(ctx context.Context, body []byte, schemaMatched []*models.Mock, held func(*models.Mock) bool) (bool, *models.Mock) {
+	// Log all mock names in a single line for better readability
+	if ce := h.Logger.Check(zap.DebugLevel, "mocks under consideration for exact body match"); ce != nil {
+		ce.Write(zap.Strings("mock names", mockNamesOf(schemaMatched)), zap.Int("req body bytes", len(body)))
+	}
+
+	// First pass: exact string match (fastest path)
+	if mock := h.byteEqualBody(body, schemaMatched); mock != nil {
+		return true, mock
+	}
+
+	// Auto-replay admission-rewritten env pass: match a unique body whose only
+	// differences are exact admission env rewrites, before mocknoise learns.
+	if envrewrite.Active(ctx) {
+		reqBodyStr := string(body)
+		isJSON := pkg.IsJSON(body)
+		var envMatched *models.Mock
+		envMatches := 0
+		for _, mock := range schemaMatched {
+			mockBody := mock.Spec.HTTPReq.EffectiveBody()
+			matched := false
+			if isJSON && pkg.IsJSON([]byte(mockBody)) {
+				matched = envrewrite.MatchJSONBody(ctx, []byte(mockBody), body)
+			} else {
+				_, matched = envrewrite.MatchValue(ctx, mockBody, reqBodyStr)
+			}
+			if matched && held(mock) {
+				envMatched = mock
+				envMatches++
+			}
+		}
+		if envMatches == 1 {
+			return true, envMatched
+		}
+	}
+
+	// Second pass: noise-aware match for mocks with obfuscated values.
+	// Pre-compute request-side properties once so we don't re-derive them per
+	// candidate mock: JSON unmarshaling for the JSON-noise path, and the
+	// form-encoded heuristic (which itself runs url.ParseQuery) for the
+	// form-body path.
+	reqBodyStr := string(body)
+	isReqJSON := pkg.IsJSON(body)
+	var reqData interface{}
+	if isReqJSON {
+		if err := json.Unmarshal(body, &reqData); err != nil {
+			isReqJSON = false
+		}
+	}
+	reqIsForm := !isReqJSON && looksLikeFormEncoded(reqBodyStr)
+
+	for _, mock := range schemaMatched {
+		nc := util.NewNoiseChecker(mock.Noise)
+		if nc == nil {
+			continue // no noise patterns → already checked in first pass
+		}
+
+		mockBody := mock.Spec.HTTPReq.EffectiveBody()
+
+		// If the entire body is a single noisy value, auto-match
+		// (schema match already filtered by URL, method, headers)
+		if nc.IsNoisy(mockBody) && held(mock) {
+			if ce := h.Logger.Check(zap.DebugLevel, "http mock matched"); ce != nil {
+				ce.Write(zap.String("mock", mock.Name),
+					zap.Float64("match_percentage", 100.0),
+					zap.Int("noisy_fields_skipped", 1),
+					zap.String("match_type", "exact_body_fully_noisy"))
+			}
+			return true, mock
+		}
+
+		// Form-encoded noise-aware comparison. Each "key=value" segment is
+		// tested against the mock's noise patterns; a match wildcards that
+		// segment. The remaining keys must be the same set on both sides
+		// and each non-wildcarded value(s) must be byte-equal.
+		if reqIsForm && looksLikeFormEncoded(mockBody) {
+			if formBodiesMatchModuloNoise(mockBody, reqBodyStr, nc) && held(mock) {
+				if ce := h.Logger.Check(zap.DebugLevel, "http mock matched"); ce != nil {
+					ce.Write(zap.String("mock", mock.Name),
+						zap.Float64("match_percentage", 100.0),
+						zap.String("match_type", "exact_body_form_noise_aware"))
+				}
+				return true, mock
+			}
+			// Mock body is form-encoded — JSON path can't fire, skip to
+			// the next mock.
+			continue
+		}
+
+		// JSON-level comparison skipping noisy fields
+		if !isReqJSON || !pkg.IsJSON([]byte(mockBody)) {
+			continue
+		}
+
+		var mockData interface{}
+		if err := json.Unmarshal([]byte(mockBody), &mockData); err != nil {
+			continue
+		}
+
+		matched, total, noisy := util.JSONBodyMatchScore(mockData, reqData, nc)
+
+		pct := 100.0
+		if total > 0 {
+			pct = float64(matched) / float64(total) * 100
+		}
+		if ce := h.Logger.Check(zap.DebugLevel, "http mock match score (noise-aware)"); ce != nil {
+			ce.Write(zap.String("mock", mock.Name),
+				zap.Int("matched_fields", matched),
+				zap.Int("total_fields", total),
+				zap.Int("noisy_fields_skipped", noisy),
+				zap.Float64("match_percentage", pct))
+		}
+
+		if matched == total {
+			// Verify the request has no extra non-noisy keys beyond
+			// what the mock defines — otherwise this isn't truly exact.
+			if !util.HasExtraNonNoisyKeys(mockData, reqData, nc) && held(mock) {
+				return true, mock
+			}
+		}
+	}
+
 	return false, nil
 }
 
-func (h *HTTP) bodyMatch(mockBody, reqBody []byte) (bool, error) {
+// exactBodyChunkForRedactionCtx splits exact-body matching across Pass 1
+// (byte-equal / unique env-rewrite), Pass 2 (noise-aware obfuscated/form/JSON
+// mocks with Mock.Noise), and zero-redacted-slot un-noised mocks whose body
+// matches canonically (reordered JSON or form-encoded/Unix-timestamp params).
+// Keeping unnoisedLit separate lets Pass 2 never steal a literal-URL mock
+// whose Mock.Noise is empty, without altering Pass 2 when no noised mock matches.
+func (h *HTTP) exactBodyChunkForRedactionCtx(ctx context.Context, input *req, urlRes []*regexp.Regexp, schemaMatched []*models.Mock, held func(*models.Mock) bool) (pass1, pass2, unnoisedLit []*models.Mock) {
+	reqBodyStr := string(input.body)
+	for _, m := range schemaMatched {
+		if m != nil && m.Spec.HTTPReq != nil && m.Spec.HTTPReq.EffectiveBody() == reqBodyStr {
+			pass1 = append(pass1, m)
+		}
+	}
+	if len(pass1) > 0 {
+		return pass1, nil, nil
+	}
+	if envrewrite.Active(ctx) {
+		isJSON := pkg.IsJSON(input.body)
+		var envHits []*models.Mock
+		for _, m := range schemaMatched {
+			if m == nil || m.Spec.HTTPReq == nil {
+				continue
+			}
+			mockBody := m.Spec.HTTPReq.EffectiveBody()
+			matched := false
+			if isJSON && pkg.IsJSON([]byte(mockBody)) {
+				matched = envrewrite.MatchJSONBody(ctx, []byte(mockBody), input.body)
+			} else {
+				_, matched = envrewrite.MatchValue(ctx, mockBody, reqBodyStr)
+			}
+			if matched && held(m) {
+				envHits = append(envHits, m)
+			}
+		}
+		if len(envHits) == 1 {
+			return envHits, nil, nil
+		}
+	}
+	isReqJSON := pkg.IsJSON(input.body)
+	var reqData interface{}
+	if isReqJSON {
+		if err := json.Unmarshal(input.body, &reqData); err != nil {
+			isReqJSON = false
+		}
+	}
+	reqIsForm := !isReqJSON && looksLikeFormEncoded(reqBodyStr)
+	for _, mock := range schemaMatched {
+		if mock == nil || mock.Spec.HTTPReq == nil {
+			continue
+		}
+		mockBody := mock.Spec.HTTPReq.EffectiveBody()
+		nc := util.NewNoiseChecker(mock.Noise)
+		if nc == nil {
+			if httpURLRedactedSlots(input, mock, urlRes) == 0 {
+				if reqIsForm && looksLikeFormEncoded(mockBody) {
+					if formBodiesMatchModuloNoise(mockBody, reqBodyStr, nil) && held(mock) {
+						unnoisedLit = append(unnoisedLit, mock)
+					}
+					continue
+				}
+				if isReqJSON && pkg.IsJSON([]byte(mockBody)) {
+					var mockData interface{}
+					if json.Unmarshal([]byte(mockBody), &mockData) == nil && reflect.DeepEqual(mockData, reqData) && held(mock) {
+						unnoisedLit = append(unnoisedLit, mock)
+					}
+				}
+			}
+			continue
+		}
+		if nc.IsNoisy(mockBody) && held(mock) {
+			pass2 = append(pass2, mock)
+			continue
+		}
+		if reqIsForm && looksLikeFormEncoded(mockBody) {
+			if formBodiesMatchModuloNoise(mockBody, reqBodyStr, nc) && held(mock) {
+				pass2 = append(pass2, mock)
+			}
+			continue
+		}
+		if !isReqJSON || !pkg.IsJSON([]byte(mockBody)) {
+			continue
+		}
+		var mockData interface{}
+		if err := json.Unmarshal([]byte(mockBody), &mockData); err != nil {
+			continue
+		}
+		matched, total, _ := util.JSONBodyMatchScore(mockData, reqData, nc)
+		if matched == total && !util.HasExtraNonNoisyKeys(mockData, reqData, nc) && held(mock) {
+			pass2 = append(pass2, mock)
+		}
+	}
+	return nil, pass2, unnoisedLit
+}
 
+// exactBodyMatchesForRedactionCtx returns every mock in schemaMatched that
+// matches input.body on the winning exact-body pass when URL redaction is
+// active, including zero-slot un-noised canonical form/JSON peers whenever
+// Pass 2 matched only redacted-URL (>0 slot) mocks.
+func (h *HTTP) exactBodyMatchesForRedactionCtx(ctx context.Context, input *req, urlRes []*regexp.Regexp, schemaMatched []*models.Mock, held func(*models.Mock) bool) []*models.Mock {
+	pass1, pass2, unnoisedLit := h.exactBodyChunkForRedactionCtx(ctx, input, urlRes, schemaMatched, held)
+	if len(pass1) > 0 {
+		return pass1
+	}
+	if len(pass2) == 0 {
+		return nil
+	}
+	if len(unnoisedLit) > 0 {
+		if _, minSlots := preferFewerRedactedURLFits(input, pass2, urlRes); minSlots > 0 {
+			return append(pass2, unnoisedLit...)
+		}
+	}
+	return pass2
+}
+
+// bodyMatch reports whether the call's body reqBody has every top-level key
+// of mock's recorded body. A body that does not read as a JSON object is
+// logged by its size alone.
+func (h *HTTP) bodyMatch(mock *models.Mock, reqBody []byte) (bool, error) {
+	mockBody := mock.Spec.HTTPReq.EffectiveBodyBytes()
 	var mockData map[string]any
 	var reqData map[string]any
 	err := json.Unmarshal(mockBody, &mockData)
 	if err != nil {
-		utils.LogError(h.Logger, err, "failed to unmarshal the mock request body", zap.String("Req", string(mockBody)))
+		// Sizes only, here and below: a body is the application's data.
+		utils.LogError(h.Logger, err, "failed to unmarshal the mock request body", zap.Int("body_bytes", len(mockBody)))
 		return false, err
 	}
 	err = json.Unmarshal(reqBody, &reqData)
 	if err != nil {
-		utils.LogError(h.Logger, err, "failed to unmarshal the request body", zap.String("Req", string(reqBody)))
+		utils.LogError(h.Logger, err, "failed to unmarshal the request body", zap.Int("body_bytes", len(reqBody)))
 		return false, err
 	}
 
@@ -323,16 +5215,15 @@ func (h *HTTP) bodyMatch(mockBody, reqBody []byte) (bool, error) {
 	return true, nil
 }
 
-// PerformBodyMatch Perform body match for JSON data
+// PerformBodyMatch Perform body match for JSON data. A reqBody that does
+// not read as a JSON object is logged by its size alone.
 func (h *HTTP) PerformBodyMatch(ctx context.Context, schemaMatched []*models.Mock, reqBody []byte) ([]*models.Mock, error) {
 	h.Logger.Debug("Performing schema match for body")
 
 	// Log all mock names in a single line for better readability
-	mockNames := make([]string, len(schemaMatched))
-	for i, mock := range schemaMatched {
-		mockNames[i] = mock.Name
+	if ce := h.Logger.Check(zap.DebugLevel, "mocks under consideration for PerformBodyMatch function"); ce != nil {
+		ce.Write(zap.Strings("mock names", mockNamesOf(schemaMatched)))
 	}
-	h.Logger.Debug("mocks under consideration for PerformBodyMatch function", zap.Strings("mock names", mockNames))
 
 	var bodyMatched []*models.Mock
 	for _, mock := range schemaMatched {
@@ -340,7 +5231,7 @@ func (h *HTTP) PerformBodyMatch(ctx context.Context, schemaMatched []*models.Moc
 			return nil, ctx.Err()
 		}
 
-		ok, err := h.bodyMatch([]byte(mock.Spec.HTTPReq.Body), reqBody)
+		ok, err := h.bodyMatch(mock, reqBody)
 		if err != nil {
 			h.Logger.Error("failed to do schema matching on request body", zap.Error(err))
 			break
@@ -348,97 +5239,1349 @@ func (h *HTTP) PerformBodyMatch(ctx context.Context, schemaMatched []*models.Moc
 
 		if ok {
 			bodyMatched = append(bodyMatched, mock)
-			h.Logger.Debug("found a mock with body schema match", zap.String("mock name", mock.Name))
+			if ce := h.Logger.Check(zap.DebugLevel, "found a mock with body schema match"); ce != nil {
+				ce.Write(zap.String("mock name", mock.Name))
+			}
 		}
 	}
+
+	if ce := h.Logger.Check(zap.DebugLevel, "http mock body key match results"); ce != nil {
+		ce.Write(zap.Int("body_key_matched", len(bodyMatched)),
+			zap.Int("schema_matched", len(schemaMatched)))
+	}
+
 	return bodyMatched, nil
 }
 
-// Fuzzy match helper for string matching
-func (h *HTTP) findStringMatch(req string, mockStrings []string) int {
-	minDist := int(^uint(0) >> 1)
-	bestMatch := -1
-	for idx, mock := range mockStrings {
-		if !util.IsASCII(mock) {
+// parseMediaTypes splits a (possibly comma-joined) Content-Type header
+// value into individual media types using mime.ParseMediaType. Malformed
+// entries are skipped so that a single non-conformant value (e.g. a
+// trailing semicolon or vendor quirk) does not prevent matching on the
+// remaining valid types.
+func parseMediaTypes(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		ct := strings.TrimSpace(part)
+		if ct == "" {
 			continue
 		}
-		dist := levenshtein.ComputeDistance(req, mock)
-		if dist == 0 {
-			return 0
+		mt, _, err := mime.ParseMediaType(ct)
+		if err != nil || mt == "" {
+			continue
 		}
-		if dist < minDist {
-			minDist = dist
-			bestMatch = idx
-		}
+		out = append(out, mt)
 	}
-	return bestMatch
+	return out
 }
 
-// TODO: generalize the function to work with any type of integration
-func (h *HTTP) findBinaryMatch(mocks []*models.Mock, reqBuff []byte) int {
-
-	mxSim := -1.0
-	mxIdx := -1
-	// find the fuzzy hash of the mocks
-	for idx, mock := range mocks {
-		encoded, _ := decode(mock.Spec.HTTPReq.Body)
-		k := util.AdaptiveK(len(reqBuff), 3, 8, 5)
-		shingles1 := util.CreateShingles(encoded, k)
-		shingles2 := util.CreateShingles(reqBuff, k)
-		similarity := util.JaccardSimilarity(shingles1, shingles2)
-
-		// log.Debugf("Jaccard Similarity:%f\n", similarity)
-
-		if mxSim < similarity {
-			mxSim = similarity
-			mxIdx = idx
-		}
-	}
-	return mxIdx
+// mediaTypesRefused reports whether the schema phase refuses a recording for
+// a call by the media types their Content-Types name (rec, live): the two
+// share none (a side that names none that parses shares none).
+func mediaTypesRefused(rec, live []string) bool {
+	return !mediaTypesOverlap(rec, live)
 }
 
-// PerformFuzzyMatch Perform fuzzy match on the request
-func (h *HTTP) PerformFuzzyMatch(tcsMocks []*models.Mock, reqBuff []byte) (bool, *models.Mock) {
-	// Log all mock names in a single line for better readability
-	mockNames := make([]string, len(tcsMocks))
-	for i, mock := range tcsMocks {
-		mockNames[i] = mock.Name
+// schemaTypeDiffs are the differences in Content-Type and body type the
+// schema phase refuses a recording on (SchemaMatch), which no keploy.yml noise
+// changes: a Content-Type both sides send whose media types the phase
+// refuses, and a body whose type (pkg.GuessContentType, as MatchBodyType
+// reads it) is another.
+func (h *HTTP) schemaTypeDiffs(rec *models.HTTPReq, live http.Header, liveBody []byte) []models.MockFieldDiff {
+	var out []models.MockFieldDiff
+	liveCT := live.Values("Content-Type")
+	if recCT := rec.Header["Content-Type"]; recCT != "" && len(liveCT) > 0 &&
+		mediaTypesRefused(parseMediaTypes(recCT), parseMediaTypes(strings.Join(liveCT, ","))) {
+		out = append(out, models.MockFieldDiff{Path: "header.Content-Type", Kind: models.DiffKindValueChanged, Expected: recCT, Actual: strings.Join(liveCT, ",")})
 	}
-	h.Logger.Debug("mocks under consideration for performfuzzyMatch function", zap.Strings("mock names", mockNames))
-
-	encodedReq := encode(reqBuff)
-	for _, mock := range tcsMocks {
-		encodedMock, _ := decode(mock.Spec.HTTPReq.Body)
-		if string(encodedMock) == string(reqBuff) || mock.Spec.HTTPReq.Body == encodedReq {
-			h.Logger.Debug("exact match found", zap.String("mock name", mock.Name))
-			return true, mock
-		}
+	recBody := rec.EffectiveBody()
+	if !h.MatchBodyType(recBody, liveBody) {
+		out = append(out, models.MockFieldDiff{Path: "body", Kind: models.DiffKindTypeChanged,
+			Expected: string(pkg.GuessContentType([]byte(recBody))), Actual: string(pkg.GuessContentType(liveBody))})
 	}
-	// String-based fuzzy matching
-	mockStrings := make([]string, len(tcsMocks))
-	for i := range tcsMocks {
-		mockStrings[i] = tcsMocks[i].Spec.HTTPReq.Body
-	}
-	if util.IsASCII(string(reqBuff)) {
-		idx := h.findStringMatch(string(reqBuff), mockStrings)
-		if idx != -1 {
-			h.Logger.Debug("string match found", zap.String("mock name", tcsMocks[idx].Name))
-			return true, tcsMocks[idx]
-		}
-	}
-	idx := h.findBinaryMatch(tcsMocks, reqBuff)
-	if idx != -1 {
-		h.Logger.Debug("binary match found", zap.String("mock name", tcsMocks[idx].Name))
-		return true, tcsMocks[idx]
-	}
-	return false, nil
+	return out
 }
 
-// Update the matched mock (delete or update)
-func (h *HTTP) updateMock(_ context.Context, matchedMock *models.Mock, mockDb integrations.MockMemDb) bool {
-	originalMatchedMock := *matchedMock
-	matchedMock.TestModeInfo.IsFiltered = false
-	matchedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
-	updated := mockDb.UpdateUnFilteredMock(&originalMatchedMock, matchedMock)
-	return updated
+// mediaTypesOverlap returns true if any media type in a matches any in b
+// (case-insensitive).
+func mediaTypesOverlap(a, b []string) bool {
+	for _, ma := range a {
+		for _, mb := range b {
+			if strings.EqualFold(ma, mb) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// looksLikeFormEncoded heuristically classifies body as application/
+// x-www-form-urlencoded payload. Used by the noise-aware ExactBodyMatch
+// pass to decide whether to take the form-segment path. Heuristic mirrors
+// enterprise/pkg/secret's same-named helper: must contain '=', must not
+// start with a JSON or XML marker, and must parse via url.ParseQuery.
+func looksLikeFormEncoded(body string) bool {
+	if !strings.Contains(body, "=") {
+		return false
+	}
+	trimmed := strings.TrimSpace(body)
+	if len(trimmed) > 0 && (trimmed[0] == '<' || trimmed[0] == '{' || trimmed[0] == '[') {
+		return false
+	}
+	_, err := url.ParseQuery(body)
+	return err == nil
+}
+
+// valueHasUnixTimestamp reports whether s contains a decimal run that looks
+// like a modern unix timestamp — 10 digits in [1_500_000_000, 2_500_000_000]
+// (seconds, 2017-07-14 → 2049-03-22) or 13 digits in
+// [1_500_000_000_000, 2_500_000_000_000] (milliseconds, same range). Used
+// by formBodiesMatchModuloNoise to wildcard form segments whose value
+// embeds a record-time timestamp the recorder didn't tag as noise.
+//
+// The 10/13-digit gate is deliberate: 11- and 12-digit runs (e.g. 12-digit
+// AWS account IDs) are not plausible unix timestamps in either unit and
+// must not be wildcarded.
+func valueHasUnixTimestamp(s string) bool {
+	const (
+		secMin uint64 = 1_500_000_000
+		secMax uint64 = 2_500_000_000
+		msMin  uint64 = 1_500_000_000_000
+		msMax  uint64 = 2_500_000_000_000
+	)
+	n := len(s)
+	for i := 0; i < n; {
+		if s[i] < '0' || s[i] > '9' {
+			i++
+			continue
+		}
+		j := i
+		for j < n && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		runLen := j - i
+		if runLen == 10 || runLen == 13 {
+			var v uint64
+			for k := i; k < j; k++ {
+				v = v*10 + uint64(s[k]-'0')
+			}
+			if runLen == 10 && v >= secMin && v <= secMax {
+				return true
+			}
+			if runLen == 13 && v >= msMin && v <= msMax {
+				return true
+			}
+		}
+		i = j
+	}
+	return false
+}
+
+// formBodiesMatchModuloNoise compares two form-encoded bodies treating any
+// individual "key=value" segment that matches a Mock.Noise regex as a
+// wildcard. Noise is evaluated *per occurrence*, not per key: a body like
+// `a=NOISY&a=2` keeps the second 'a' occurrence as a non-noisy, must-match
+// value even though the first occurrence is wildcarded.
+//
+// Match semantics: for every key, collect the ordered list of non-noisy
+// values on each side. Both sides must declare the same key set (modulo
+// keys whose every occurrence is noisy and absent on the other side), and
+// the surviving non-noisy values for each key must match byte-for-byte in
+// order.
+//
+// Splitting is done on raw bytes (Split on '&', IndexByte on '=') rather
+// than via url.ParseQuery so the segment passed to nc.IsNoisy carries the
+// same URL-encoded form the obfuscator's formKeyNoiseRegex anchored on
+// (^<raw_key>=[^&]+$).
+func formBodiesMatchModuloNoise(mockBody, reqBody string, nc *util.NoiseChecker) bool {
+	// nonNoisyByKey returns, per key, the ordered list of values whose
+	// "key=value" segment does NOT match any noise pattern. Keys whose
+	// every occurrence is noisy still appear in the map (with a nil/empty
+	// slice) so the cross-side presence check treats them as "declared
+	// but fully wildcarded" rather than missing.
+	nonNoisyByKey := func(body string) map[string][]string {
+		out := make(map[string][]string)
+		if body == "" {
+			return out
+		}
+		for _, seg := range strings.Split(body, "&") {
+			if seg == "" {
+				continue
+			}
+			eqIdx := strings.IndexByte(seg, '=')
+			var key, val string
+			if eqIdx < 0 {
+				key = seg
+			} else {
+				key = seg[:eqIdx]
+				val = seg[eqIdx+1:]
+			}
+			if _, exists := out[key]; !exists {
+				out[key] = nil
+			}
+			if nc != nil && nc.IsNoisy(key+"="+val) {
+				continue
+			}
+			// Stop-gap until the recorder emits explicit noise patterns
+			// for rotating-timestamp keys (botocore RoleSessionName,
+			// OAuth nonces, …): wildcard any segment whose value
+			// embeds a modern unix timestamp. valueHasUnixTimestamp's
+			// digit-width gate (10 or 13 only) keeps 12-digit AWS
+			// account IDs out of scope.
+			if valueHasUnixTimestamp(val) {
+				continue
+			}
+			out[key] = append(out[key], val)
+		}
+		return out
+	}
+	sliceEqual := func(a, b []string) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i] != b[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	mockKV := nonNoisyByKey(mockBody)
+	reqKV := nonNoisyByKey(reqBody)
+
+	// Cross-check both directions: same declared key set, same non-noisy
+	// values per key in order. A key that is fully wildcarded on the mock
+	// side (every occurrence noisy → entry present, slice empty) still
+	// requires the request to declare the key; the inverse holds too. This
+	// prevents a permissive mock from silently absorbing requests that
+	// omit or add a non-noisy key.
+	for k, mv := range mockKV {
+		rv, ok := reqKV[k]
+		if !ok {
+			return false
+		}
+		if !sliceEqual(mv, rv) {
+			return false
+		}
+	}
+	for k := range reqKV {
+		if _, ok := mockKV[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// claim takes the matched mock m for this request: it loads m's response
+// (withResponse), then records the match (updateMock), which consumes a
+// per-test mock. Loading comes first so that a response that cannot be loaded
+// leaves the mock unconsumed rather than reported as served. It returns the
+// mock to serve, m or a copy of it with the response loaded, and claimed=false
+// when another connection took m first.
+func (h *HTTP) claim(ctx context.Context, m *models.Mock, mockDb integrations.MockMemDb, detectedNoise map[string][]string, bindings map[string]string) (served *models.Mock, claimed bool, err error) {
+	if allow := beforeClaimHook(ctx); allow != nil && !allow(m) {
+		return nil, false, errClaimPreempted
+	}
+	served, err = withResponse(m)
+	if err != nil {
+		return nil, false, err
+	}
+	if !h.updateMock(ctx, m, mockDb, detectedNoise) {
+		return nil, false, nil
+	}
+	// Honor request→response correlations: render the live values captured from
+	// this request into the served response (on a copy; never the pooled mock).
+	served = renderCorrelations(served, bindings)
+	return served, true, nil
+}
+
+// updateMock processes the matched mock based on its Lifetime.
+// Per-test mocks are CONSUMED on match (DeleteFilteredMock); session /
+// connection mocks are RETAINED and updated in place (UpdateUnFilteredMock).
+// See the MySQL equivalent in replayer/match.go for the pre- vs post-
+// Phase-2 routing rationale.
+//
+// Concurrency: matchedMock is a pointer handed out of the shared mock
+// pool. Two requests matching the same session-lifetime mock receive
+// the SAME pointer; mutating matchedMock.TestModeInfo in place races
+// with the other goroutine's read of that same struct (proxy-stress-
+// test surfaced this under -race as "DATA RACE during replay" on
+// match.go:723-725). We build a fresh copy, mutate the copy, and pass
+// (old=matchedMock, new=&updatedMock) to the mock DB — which already
+// takes treesMu internally to swap the pointer atomically.
+func (h *HTTP) updateMock(ctx context.Context, matchedMock *models.Mock, mockDb integrations.MockMemDb, detectedNoise map[string][]string) bool {
+	return h.consumeWith(ctx, matchedMock, mockDb, func(spec *models.MockSpec) {
+		if len(detectedNoise) > 0 {
+			spec.ReqBodyNoise = mergeReqBodyNoise(spec.ReqBodyNoise, detectedNoise)
+		}
+	})
+}
+
+// consumeWith is updateMock with what this match attaches to the consumed
+// mock's state written by attach, onto the copies it hands the mock DB
+// (never the shared pooled mock): detected noise, or what the learn step
+// learned.
+//
+// What it consumes is told to the learn step as served in this connection's
+// request (integrations.ServingIn), so a request aloft on another connection
+// that reads no recording leaves this one's serve in F's order.
+func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb integrations.MockMemDb, attach func(spec *models.MockSpec)) bool {
+	if integrations.WindowKindActive(mockDb, models.HTTP) {
+		_ = integrations.AdmitWindowMock(mockDb, matchedMock)
+	}
+	mockDb = integrations.ServingIn(ctx, mockDb)
+	updatedMock := *matchedMock
+	updatedMock.TestModeInfo.IsFiltered = false
+	updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+
+	// Attach any request-body noise detected this match onto a FRESH map on the
+	// copy (never the shared pooled mock's map — see the concurrency note above).
+	// flagMockAsUsed reads updatedMock.Spec.ReqBodyNoise to carry it out on the
+	// MockState; mockdb.UpdateMocks persists it. Stored on the kind-agnostic
+	// MockSpec.ReqBodyNoise, same as every other parser.
+	attach(&updatedMock.Spec)
+
+	lifetime := updatedMock.TestModeInfo.Lifetime
+	rawConfig := false
+	if updatedMock.Spec.Metadata != nil {
+		rawConfig = updatedMock.Spec.Metadata["type"] == "config"
+	}
+	isSessionOrConnection := lifetime == models.LifetimeSession ||
+		lifetime == models.LifetimeConnection ||
+		(lifetime == models.LifetimePerTest && rawConfig)
+
+	if isOpenAtStop(matchedMock) {
+		// An open-at-stop hold mock is never evicted when served so a watch
+		// that times out and re-arms during the same test or a later test
+		// still matches and holds; MarkMockAsUsed / UpdateUnFilteredMock still
+		// records consumption so --remove-unused-mocks keeps it and
+		// FaultsServed reports it.
+		used := *matchedMock
+		attach(&used.Spec)
+		if mockDb.MarkMockAsUsed(used) {
+			return true
+		}
+		return mockDb.UpdateUnFilteredMock(matchedMock, &updatedMock)
+	}
+	if isSessionOrConnection {
+		return mockDb.UpdateUnFilteredMock(matchedMock, &updatedMock)
+	}
+	// A per-test recording of a stateful dependency, as a recorder that states
+	// lifetimes writes it (ConsumeCursorSaturate). Message deliveries (e.g.
+	// SQS ReceiveMessage with Messages) are single-consume events and must
+	// never take the keeping/cursor-saturate path.
+	if lifetime == models.LifetimePerTest && updatedMock.TestModeInfo.Consume == models.ConsumeCursorSaturate && matchedMock.StatesLifetime() && !models.IsMessageDelivery(matchedMock) {
+		used := *matchedMock
+		attach(&used.Spec)
+		// No open test's own (openTestOwner: no test is open, or every test
+		// may be served it): served as a reusable recording is, marked used
+		// and neither consumed nor kept, so whichever call comes next may be
+		// served it too.
+		if !ownedBy(ctx)(matchedMock) {
+			return mockDb.MarkMockAsUsed(used)
+		}
+		// The open test's own, matched byte for byte by the exact-body pass,
+		// with stateful mocks on: the cursor that picked it advances, and it
+		// is kept, so the test's byte-identical repeats of the request are
+		// served the next recording and then the last one again. It is
+		// marked used, so it counts as consumed, and kept (KeepForRepeats),
+		// so no pass that matches a different request serves it again. A
+		// match by any other pass consumes it below, as a per-test mock is.
+		stateful, _ := ctx.Value(statefulMocksKey{}).(bool)
+		if exactBody, _ := ctx.Value(keepForRepeatsKey{}).(bool); stateful && exactBody {
+			if !mockDb.MarkMockAsUsed(used) {
+				return false
+			}
+			integrations.KeepForRepeats(mockDb, matchedMock.Name)
+			return true
+		}
+	}
+	// Per-test: consume via DeleteFilteredMock, with fallback to
+	// UpdateUnFilteredMock for mocks staged into the session pool
+	// during the initial pre-first-test window.
+	//
+	// DeleteFilteredMock keys the tree lookup on TestModeInfo, so the
+	// delete-key mock MUST keep the original (unmutated) TestModeInfo —
+	// we pass a copy that retains it but carries the detected noise on a
+	// fresh MockSpec.ReqBodyNoise map, so flagMockAsUsed reports the noise on
+	// the consumed per-test mock (it would otherwise be lost: the original
+	// matchedMock has no noise, and updatedMock's mutated TestModeInfo wouldn't
+	// match the tree node).
+	deleteMock := *matchedMock
+	attach(&deleteMock.Spec)
+	if mockDb.DeleteFilteredMock(deleteMock) {
+		return true
+	}
+	return mockDb.UpdateUnFilteredMock(matchedMock, &updatedMock)
+}
+
+// filterStrictNoiseMatches enforces strict request-body matching on the
+// replay path: it keeps only the candidates that are recordings of this very
+// call, those whose recorded body is the call's outside the known-noise set
+// (configured global/user body noise and anything the mock learned, a
+// learned path still held to its type), compared both ways and whole
+// (mocknoise.SameCallDrift, as sameCallBodies compares them). A field only
+// the call holds, a field only the recording holds, an unmarked value or type
+// that changed, or an array with another element or length drops the
+// candidate, so a changed-but-unmarked input fails the match instead of
+// being served another call's recording as the call's own. A candidate with
+// no learned noise passes only so too: only fields explicitly marked as
+// noise may differ.
+//
+// Each recording's body is read whole once (ownRead.json), the call's
+// (live) once per match; the drift names the offending field path(s) for the rejection log, and the
+// miss's report names them as JSONBodyDiffs reads them.
+func (h *HTTP) filterStrictNoiseMatches(candidates []*models.Mock, live *mocknoise.JSONBody, userBodyNoise map[string][]string) []*models.Mock {
+	var kept []*models.Mock
+	for _, m := range candidates {
+		recorded, ok := h.ownBodies.read(m)
+		drift := mocknoise.SameCallDrift(httpNoiseAdapter{}, m, recorded.json(), ok, live, userBodyNoise)
+		if len(drift) == 0 {
+			kept = append(kept, m)
+			continue
+		}
+		if ce := h.Logger.Check(zap.DebugLevel, "strict req-body match rejected mock: non-noise field drift"); ce != nil {
+			// The drifted fields by their shape: a body's keys can be
+			// values (a session id); never the patterns or values.
+			ce.Write(zap.String("mock name", m.Name), zap.Strings("drift", models.FieldShapes(slices.Sorted(maps.Keys(drift)))))
+		}
+	}
+	return kept
+}
+
+// stripBodyPrefix returns a copy of the noise map with the leading "body."
+// trimmed from each key, so the keys align with the matcher's root-relative
+// path convention used by ChangedJSONFieldPaths.
+func stripBodyPrefix(in map[string][]string) map[string][]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(in))
+	for k, v := range in {
+		out[strings.TrimPrefix(k, "body.")] = v
+	}
+	return out
+}
+
+// isFormURLEncoded reports whether the request Content-Type is
+// application/x-www-form-urlencoded.
+func isFormURLEncoded(header map[string]string) bool {
+	for k, v := range header {
+		if strings.EqualFold(k, "Content-Type") &&
+			strings.Contains(strings.ToLower(v), "application/x-www-form-urlencoded") {
+			return true
+		}
+	}
+	return false
+}
+
+// obfuscatedKey reports whether one of a recorded form key's raw values is in
+// a "key=value" segment the obfuscator's patterns match: per occurrence, on
+// the full raw segment, as Mock.Noise is read for form bodies.
+func obfuscatedKey(rawKey string, mv []string, isObfuscated func(string) bool) bool {
+	for _, v := range mv {
+		if isObfuscated(rawKey + "=" + v) {
+			return true
+		}
+	}
+	return false
+}
+
+// unobfuscated are the raw form values of mv the obfuscator did not redact,
+// in their order: each value it redacts matches a pattern of its own, as
+// it reads decoded.
+func unobfuscated(mv []string, isObfuscated func(string) bool) []string {
+	var out []string
+	for _, v := range mv {
+		// A value that does not unescape reads "", which no value the
+		// obfuscator redacted is.
+		if d, _ := url.QueryUnescape(v); !isObfuscated(d) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// formReqBodyNoise diffs two form-encoded bodies key-by-key and returns the
+// drifted/removed keys as body.<key> field-path noise. Keys covered by the
+// obfuscator value-regexes are skipped, and so are keys known with no
+// patterns. A key known with patterns is skipped only when both bodies hold
+// it and each of its values, on each side, matches one (formValuesMatch):
+// otherwise its values are compared. The entry with patterns that decides a
+// key is found as the strict comparison and PatternDrift find it
+// (formGuards: on the decoded key, without case, whole fields at any depth).
+// Such a key is read on both sides by its decoded key, raw spellings that
+// decode alike as one key, their values read in body order and compared as
+// the strict comparison compares them (sameFormValues: decoded, in any
+// order, where both bodies parse), and its drift is named by it, which
+// PatternDrift's filter reads. Any other key is read by its raw text and its
+// raw values are compared in order, as before. It is skipped where an entry
+// with no patterns names it, as written or by its decoded key as the strict
+// comparison reads it (formKeyExcused: keploy.yml writes a key in any case,
+// and keploy reads it in lower case). byName names its drift by its decoded
+// key (formKeyName), as the strict comparison names a field, so an entry
+// naming that drift excuses the key; else as written, as before.
+func formReqBodyNoise(mockBody, reqBody string, known map[string][]string, isObfuscated func(string) bool, byName bool) map[string][]string {
+	// Split on raw bytes (Split on '&', IndexByte on '=') rather than via
+	// url.ParseQuery so the "key=value" segment handed to isObfuscated carries
+	// the same URL-encoded form the obfuscator's formKeyNoiseRegex anchored on
+	// (^<raw_key>=[^&]+$) — exactly as formBodiesMatchModuloNoise does. Passing
+	// only the decoded value here would never match a key-anchored regex, so
+	// obfuscated form fields would be wrongly re-flagged as schema noise.
+	// The raw values of each key, in body order, the key as name gives it.
+	rawValuesByKey := func(body string, name func(string) string) map[string][]string {
+		out := map[string][]string{}
+		for _, seg := range strings.Split(body, "&") {
+			if seg == "" {
+				continue
+			}
+			key, val := seg, ""
+			if i := strings.IndexByte(seg, '='); i >= 0 {
+				key, val = seg[:i], seg[i+1:]
+			}
+			out[name(key)] = append(out[name(key)], val)
+		}
+		return out
+	}
+	asWritten := func(k string) string { return k }
+	mockVals := rawValuesByKey(mockBody, asWritten)
+	reqVals := rawValuesByKey(reqBody, asWritten)
+	// By decoded key, built for the first key an entry with patterns guards.
+	var mockByName, reqByName map[string][]string
+	if isObfuscated == nil {
+		isObfuscated = func(string) bool { return false } // no value-regex noise on the mock
+	}
+
+	guards := formGuards(known)
+	excused := formKeyExcused(known)
+	read := map[string]bool{} // decoded keys a guarded key was read under
+	out := map[string][]string{}
+	for rawKey, mv := range mockVals {
+		key := "body." + rawKey
+		pats, ok := known[key]
+		rv, inLive := reqVals[rawKey]
+		gp := guards(rawKey)
+		if len(gp) > 0 {
+			name := formKeyName(rawKey)
+			if read[name] {
+				continue
+			}
+			read[name] = true
+			if mockByName == nil {
+				mockByName, reqByName = rawValuesByKey(mockBody, formKeyName), rawValuesByKey(reqBody, formKeyName)
+			}
+			pats, ok, key = gp, true, "body."+name
+			mv = mockByName[name]
+			rv, inLive = reqByName[name]
+		} else if byName {
+			key = "body." + formKeyName(rawKey)
+		}
+		if ok && len(pats) == 0 || excused(rawKey, false) {
+			continue
+		}
+		if len(pats) > 0 {
+			// The patterns decide the key, before the obfuscator's
+			// exclusion: a recorded value it redacted is not held to them
+			// (it matches a pattern of its own), the key's other recorded
+			// values and the live ones are.
+			if inLive && formValuesMatch(unobfuscated(mv, isObfuscated), pats) && formValuesMatch(rv, pats) {
+				continue
+			}
+		} else if obfuscatedKey(rawKey, mv, isObfuscated) {
+			continue
+		}
+		if !inLive {
+			out[key] = []string{} // key dropped on replay
+			continue
+		}
+		if len(gp) > 0 {
+			// A key the patterns guard is compared as the strict
+			// comparison compares it, so a miss and the switch agree.
+			if !sameFormValues(mv, rv, mockBody, reqBody) {
+				out[key] = []string{} // value drifted
+			}
+			continue
+		}
+		// Compare occurrences element-wise (order-sensitive) rather than
+		// joining: a join is lossy when values embed the separator or the
+		// repeated-key cardinality differs (["a","bc"] vs ["a,bc"]), which
+		// would miss or falsely report drift. Mirrors formBodiesMatchModuloNoise.
+		drifted := len(rv) != len(mv)
+		for i := 0; !drifted && i < len(mv); i++ {
+			if rv[i] != mv[i] {
+				drifted = true
+			}
+		}
+		if drifted {
+			out[key] = []string{} // value drifted
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// sameFormValues reports whether a form key's raw values a, of the form
+// body rec, and b, of live, are the same values as the strict comparison
+// reads them (formDiffs). Where url.ParseQuery reads both bodies, they are
+// compared as the application sent them (URL-decoded), in any order
+// (sameMembers): a value escaped another way ("+" or "%20" for a space) or a
+// repeated key's values in another order are the same values. Otherwise
+// (the strict comparison reads such a body, changed, as changed whole) they
+// are the same only as written, in order.
+func sameFormValues(a, b []string, rec, live string) bool {
+	if slices.Equal(a, b) {
+		return true
+	}
+	return formParses(rec) && formParses(live) && sameMembers(decodedFormValues(a), decodedFormValues(b))
+}
+
+// decodedFormValues are raw form values of a body url.ParseQuery reads,
+// URL-decoded (each does), in their order.
+func decodedFormValues(raw []string) []string {
+	out := make([]string, len(raw))
+	for i, v := range raw {
+		out[i], _ = url.QueryUnescape(v)
+	}
+	return out
+}
+
+// formParses reports whether url.ParseQuery reads body, as the strict
+// comparison reads a form; it does not where, for example, a segment holds
+// a ';', a key or a value does not decode, or the body holds more
+// parameters than it reads.
+func formParses(body string) bool {
+	_, err := url.ParseQuery(body)
+	return err == nil
+}
+
+// formGuards returns, for a raw form key, the patterns of the entry of known
+// ("body."-prefixed) that names its decoded key as matcher.NoiseLookup reads
+// it; none where no entry does, or the one that does has none (an entry with
+// none is read by its exact key, as before).
+func formGuards(known map[string][]string) func(rawKey string) []string {
+	for _, pats := range known {
+		if len(pats) > 0 {
+			lookup := matcher.NewNoiseLookup(stripBodyPrefix(known))
+			return func(rawKey string) []string {
+				pats, _ := lookup.Patterns(formKeyName(rawKey))
+				return pats
+			}
+		}
+	}
+	return func(string) []string { return nil }
+}
+
+// formKeyExcused returns, for a raw form key, whether an entry of known
+// ("body."-prefixed) with no patterns names its decoded key as the strict
+// comparison's formDiffs reads it (matcher.NoiseLookup: without case, whole
+// fields at any depth), so the key is no drift whatever it holds. For a key
+// only the live body holds (added), that entry must not name id keys, as
+// NoiseLookup.CoversAdded reads it: one that does speaks for the recorded
+// keys.
+func formKeyExcused(known map[string][]string) func(rawKey string, added bool) bool {
+	lookup := matcher.NewNoiseLookup(stripBodyPrefix(known))
+	return func(rawKey string, added bool) bool {
+		if added {
+			return lookup.CoversAdded(formKeyName(rawKey))
+		}
+		return lookup.Covers(formKeyName(rawKey), "", false)
+	}
+}
+
+// formKeyName is a raw form key as the application named it (URL-decoded),
+// or as written when it does not decode.
+func formKeyName(rawKey string) string {
+	if d, err := url.QueryUnescape(rawKey); err == nil {
+		return d
+	}
+	return rawKey
+}
+
+// formValuesMatch reports whether each of a form key's raw values, read as
+// the application sent it (URL-decoded), matches one of patterns. A pattern
+// that does not compile matches nothing.
+func formValuesMatch(raw []string, patterns []string) bool {
+	for _, v := range raw {
+		if d, err := url.QueryUnescape(v); err == nil {
+			v = d
+		}
+		if ok, _ := matcher.MatchesAnyRegex(v, patterns); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// mergeReqBodyNoise returns a fresh map combining existing and newly-detected
+// request-body noise. Existing entries win on key collision (noise is
+// monotonic — once a field is flagged it stays flagged), and every slice is
+// copied so the result shares no backing storage with its inputs. It delegates
+// to the shared schema-noise engine so HTTP, Pulsar and the on-disk persistence
+// all merge learned noise through one implementation.
+func mergeReqBodyNoise(existing, detected map[string][]string) map[string][]string {
+	return schemanoise.MergeLearned(existing, detected)
+}
+
+// buildHTTPMismatchReport finds the closest HTTP mock to the given request
+// and returns a structured field-level diff report. liveBody is the live
+// request body (may be nil for body-less requests); headerNoise/userBodyNoise
+// are the same noise sets the matcher used, so the report never flags a field
+// the matcher would have ignored. diag (from match()) tells the builder how
+// far the cascade got and which candidates were still alive, so the diff is
+// computed against a candidate the matcher actually considered close — not
+// just the lowest-Levenshtein path. If httpMocks is nil, it fetches from
+// mockDb; otherwise it uses the pre-fetched slice to avoid a redundant read.
+func (h *HTTP) buildHTTPMismatchReport(ctx context.Context, request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, diag *matchDiag) *models.MockMismatchReport {
+	return h.buildHTTPMismatchReportRouted(ctx, request, liveBody, mockDb, httpMocks, headerNoise, userBodyNoise, nil, true, diag)
+}
+
+// buildHTTPMismatchReportRouted is buildHTTPMismatchReport with the url noise
+// and the auto-dynamic switch the call was matched under, by which the report
+// says whether its closest mock is on another route (ClosestOnAnotherRoute).
+func (h *HTTP) buildHTTPMismatchReportRouted(ctx context.Context, request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, diag *matchDiag) *models.MockMismatchReport {
+	r, hint := h.buildHTTPMismatchReportHinted(ctx, request, liveBody, mockDb, httpMocks, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, diag)
+	if hint != "" {
+		r.NextSteps = strings.TrimSpace(r.NextSteps + " " + hint)
+	}
+	return r
+}
+
+// buildHTTPMismatchReportHinted is buildHTTPMismatchReport with the hint for
+// a call shared across tests (sessionCallHint) apart, not yet in the next
+// steps: "" when the recording does not state its HTTP mocks' lifetimes. A
+// repeat note keeps it (markRepeat), so the hint outlives the note's own
+// next step.
+func (h *HTTP) buildHTTPMismatchReportHinted(ctx context.Context, request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, diag *matchDiag) (*models.MockMismatchReport, string) {
+	r, places := h.buildHTTPMismatchReportOf(ctx, request, liveBody, mockDb, httpMocks, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, diag)
+	if r != nil && request != nil {
+		// The call's path tag, of its method and the path it sent, in the
+		// session of ctx, the connection's: the summary may write a segment
+		// a recording redacted {}, and the agent's other lines about the
+		// request (utils.GetReqMeta) tag the path it sent.
+		r.PathTag = models.URLPathTag(ctx, request.Method, request.URL)
+	}
+	if r == nil || !statesHTTPLifetimes(mockDb, httpMocks) {
+		return r, ""
+	}
+	return r, sessionCallHint(request, places, provenswitch.On())
+}
+
+// viewless makes r the miss of a call whose view a test's begin or end
+// replaced before keploy finished diagnosing it
+// (integrations.CallViewGoneWhy): it drops all that r read of a recording,
+// whichever view the read was of. That is the closest recording, its
+// rendered request, the diff, the field diffs and their reasons, and the
+// compared set's destination scope, and its next steps: each is advice from
+// that comparison (record again, declare noise), which a call keploy could
+// not compare in its own view does not take. The caller says why it has
+// none (CallViewGoneWhy). The call's own summary and rendering stay
+// redacted by the places r was built with.
+func viewless(r *models.MockMismatchReport) {
+	plain := mismatch.NewReport(r.Protocol, r.ActualSummary).
+		WithDestination(r.Destination).
+		WithPhase(r.MatchPhase, r.CandidateCount).Build()
+	r.ClosestMock, r.ClosestMockReq, r.Diff = "", "", ""
+	r.FieldDiffs, r.Differs, r.FieldReasons = nil, nil, nil
+	r.DestinationScope, r.NextSteps = plain.DestinationScope, ""
+	r.ClosestOnAnotherRoute = false
+}
+
+// sessionCallHint tells how to serve a call to every test, for a recording
+// that serves each test its own HTTP calls only: a test that never recorded
+// a call misses it though another test, or the application outside every
+// test, recorded it. Without the proven switch a declared call is served to
+// every test from any test's recording of it; under the switch from a
+// recording made outside every test only (in TestMain or at start-up), of a
+// call a keploy.yaml entry names exactly, by its method and whole path
+// (models.SessionCallDeclared), and another test's recording of it stays
+// that test's. Under the switch, a call an entry names is told what the
+// declaration serves, and one an entry covers only by a path prefix or with
+// no method the exact entry to declare. places are the report's
+// (poolPlaces): a path the hint names stops before the first segment a
+// recording of the pool redacted (redactedPlaces.pathPrefix).
+func sessionCallHint(request *http.Request, places redactedPlaces, proven bool) string {
+	host := request.Host
+	if host == "" && request.URL != nil {
+		host = request.URL.Host
+	}
+	// buildHTTPMismatchReportOf gave the request a URL when it had none.
+	path := "/"
+	if prefix := places.pathPrefix(request.URL.EscapedPath()); prefix != "" {
+		path = prefix
+	}
+	record := mismatch.RecordCommand()
+	if !proven {
+		return fmt.Sprintf("Each test is served the HTTP calls it recorded. If another test recorded this call and every test may make it (a token, a shared configuration read), declare it in keploy.yaml to serve it to every test (sessionCalls: [{host: %q, method: %q, pathPrefix: %q}]), or record again with '%s' so this test records it.",
+			host, request.Method, path, record)
+	}
+	// The rules read the call's real path; the hint names only the part of
+	// it the report may show.
+	covered, named := models.SessionCallDeclared(request.Method, host, request.URL.Path)
+	entry := exactSessionCall(host, request.Method, path, strings.Contains(places.decodedPath(request.URL.EscapedPath()), valueRedacted))
+	switch {
+	case named:
+		return fmt.Sprintf("keploy.yaml declares this call a session call, which serves a recording of it made outside every test (in TestMain or at start-up) to every test; a recording another test made of it is served to that test only. Record again with '%s' so this test records it.", record)
+	case covered:
+		return fmt.Sprintf("A keploy.yaml sessionCalls entry covers this call only by a path prefix or with no method. Under the proven switch a recording made outside every test (in TestMain or at start-up) is served to every test only for a call an entry names exactly, by its method and whole path, so that no recording is served to a call no one declared: to serve this one so, declare %s. A recording another test made of it is served to that test only, declared or not. Or record again with '%s' so this test records it.",
+			entry, record)
+	}
+	return fmt.Sprintf("Each test is served the HTTP calls it recorded. If the application made this call outside every test (in TestMain or at start-up) and every test may make it (a token, a shared configuration read), declare it in keploy.yaml to serve that recording to every test (%s); a recording another test made of it is served to that test only, declared or not. Or record again with '%s' so this test records it.",
+		entry, record)
+}
+
+// exactSessionCall is the keploy.yaml sessionCalls entry that names a call
+// of method to host exactly, as a hint shows it: path is the call's path up
+// to the first segment a recording redacted, and cut says one did, so the
+// entry's pathPrefix is said to go on with the rest of the call's path,
+// which the hint does not show.
+func exactSessionCall(host, method, path string, cut bool) string {
+	if cut {
+		return fmt.Sprintf("sessionCalls: [{host: %q, method: %q, pathPrefix: the call's whole path}], a path that begins %q and goes on with segments a recording redacted, which keploy does not show", host, method, path)
+	}
+	return fmt.Sprintf("sessionCalls: [{host: %q, method: %q, pathPrefix: %q}]", host, method, path)
+}
+
+// statesHTTPLifetimes reports whether the recording being replayed states its
+// HTTP mocks' lifetimes (models.MetadataLifetimeKey), so its HTTP calls are
+// served to their own test only: an HTTP mock of the compared pool says so,
+// or the mock db does (integrations.StatesLifetimes).
+func statesHTTPLifetimes(mockDb integrations.MockMemDb, compared []*models.Mock) bool {
+	for _, m := range compared {
+		if m != nil && m.Kind == models.HTTP && m.StatesLifetime() {
+			return true
+		}
+	}
+	return integrations.StatesLifetimes(mockDb, models.HTTP)
+}
+
+// buildHTTPMismatchReportOf is buildHTTPMismatchReport without the hint for a
+// call shared across tests; closest is the recording the report names the
+// call against (nil: none), whose redacted places the report redacts.
+//
+// places are those the report is redacted by (poolPlaces), for the hint
+// buildHTTPMismatchReport adds. When the pool cannot be read, the summary
+// names the call's path by its shape only (shapeSummary): keploy cannot tell
+// there which segment holds a secret.
+func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, diag *matchDiag) (r *models.MockMismatchReport, places redactedPlaces) {
+	// Defensive: this diagnostic builder and its callees (pickClosestCandidate,
+	// renderLiveRequest) — plus decode.go's 502 error line — dereference
+	// request.URL throughout. http.ReadRequest always sets a non-nil URL on the
+	// live path, but normalize here so a hand-built request (tests / future
+	// callers) can never panic the agent on the error path.
+	if request.URL == nil {
+		request.URL = &url.URL{}
+	}
+	// The report names the operation the call carries in a field of its
+	// own (MockMismatchReport.Operation), never in its summary. Every
+	// return below builds a report.
+	liveOp := liveOperation(request, liveBody)
+	defer func() {
+		if r == nil {
+			return
+		}
+		r.Operation = liveOp
+		if ann := integrations.WindowMissAnnotation(mockDb, models.HTTP); ann != "" {
+			if r.Diff != "" {
+				r.Diff += "\n" + ann
+			} else {
+				r.Diff = ann
+			}
+		}
+	}()
+	// Destination identifies WHICH upstream this missed call targeted; the same
+	// method+path can hit several hosts. Host header first, URL authority next.
+	dest := request.Host
+	if dest == "" {
+		dest = request.URL.Host
+	}
+	if httpMocks == nil && (diag == nil || len(diag.schemaMatched) == 0) {
+		// Mirror match()'s pool-merging + ordering strategy so
+		// mismatch diagnostics see the same candidate set in the
+		// same order the matcher saw. Per-test FIRST, session second.
+		perTestMocks, err := mockDb.GetPerTestMocksInWindow()
+		if err != nil {
+			return withRoutePlaces(mismatch.NewReport(mismatch.ProtocolHTTP, shapeSummary(request)).
+				WithDestination(dest).
+				WithNextSteps("Failed to read mock database. Check logs for errors and retry.").Build(), request, nil, nil, variableTable(mockDb), unreadPlaces()), unreadPlaces()
+		}
+		sessionMocks, err := mockDb.GetSessionMocks()
+		if err != nil {
+			return withRoutePlaces(mismatch.NewReport(mismatch.ProtocolHTTP, shapeSummary(request)).
+				WithDestination(dest).
+				WithNextSteps("Failed to read mock database. Check logs for errors and retry.").Build(), request, nil, nil, variableTable(mockDb), unreadPlaces()), unreadPlaces()
+		}
+		mocks := make([]*models.Mock, 0, len(perTestMocks)+len(sessionMocks))
+		mocks = append(mocks, perTestMocks...)
+		mocks = append(mocks, sessionMocks...)
+		httpMocks = FilterHTTPMocks(mocks)
+	}
+
+	if diag != nil && diag.answered != nil {
+		// Each recording of the call the stateful walk holds has answered
+		// (servedWalk): the miss names the last, and no request diff, as
+		// the call is that recording's. Its path shows the segments that
+		// recording redacted redacted.
+		last := diag.answered.lastMock
+		places := heldPlaces(mockDb, last, diag.pool, request.URL.EscapedPath())
+		return withRoutePlaces(mismatch.NewReport(mismatch.ProtocolHTTP, places.summary(request.Method, request.URL.EscapedPath())).
+			WithDestination(dest).
+			WithComparedDestinations(comparedDestinations(diag.pool, diag.candidates)).
+			WithPhase(diag.phase, diag.candidates).
+			WithClosest(diag.answered.last, nil).
+			WithDiff(diag.answered.why()).
+			WithNextSteps(diag.answered.next()).Build(), request, last, diag.pool, variableTable(mockDb), places), places
+	}
+	if diag != nil && diag.variable != nil {
+		// A variable's place counts the segments of the escaped path
+		// (variables.go), so this miss names its path escaped too: a %2F
+		// stays inside its segment, and the place names the segment the
+		// miss's shape writes {} (models.MissShape).
+		return variableMismatchReport(request, liveBody, dest, diag, httpMocks, mockDb)
+	}
+
+	phase := models.MatchPhaseExhausted
+	candidateCount := len(httpMocks)
+	var schemaSurvivors []*models.Mock
+	if diag != nil {
+		if diag.phase != "" {
+			phase = diag.phase
+		}
+		if diag.candidates > 0 {
+			candidateCount = diag.candidates
+		}
+		schemaSurvivors = diag.schemaMatched
+	}
+
+	if candidateCount == 0 && len(schemaSurvivors) == 0 {
+		// No recording is left to compare: the call is named redacted by
+		// the places of those of the set that answered before (heldPlaces),
+		// as it is sent when none redacted anything.
+		places := heldPlaces(mockDb, nil, nil, request.URL.EscapedPath())
+		return withRoutePlaces(mismatch.NewReport(mismatch.ProtocolHTTP, places.summary(request.Method, request.URL.EscapedPath())).
+			WithDestination(dest).
+			WithPhase(models.MatchPhaseNoMocks, 0).Build(), request, nil, nil, variableTable(mockDb), places), places
+	}
+
+	// Does anything the matcher just compared against even target this
+	// upstream? Answered from the compared set and nothing else — see
+	// comparedDestinations for why the wider "was it ever recorded?" question
+	// is not asked.
+	//
+	// diag.pool is the set match() literally walked, so it is preferred over
+	// httpMocks: on the schema-survivor path httpMocks is nil (the pool is
+	// deliberately not reloaded, the diff comes from the survivors), and on
+	// the other path httpMocks is a fresh re-read that a concurrent
+	// consumption on another connection can have shrunk since the match. Only
+	// the caller-supplied / re-read pool is used when the diag carries none —
+	// a hand-built diag in a test, or diag == nil.
+	comparedPool := httpMocks
+	if diag != nil && diag.pool != nil {
+		comparedPool = diag.pool
+	}
+	comparedDests := comparedDestinations(comparedPool, candidateCount)
+
+	// Pick the candidate to diff against. Preference order:
+	//  1. a schema-match survivor (method+path+keys already matched — the
+	//     interesting drift is in query values, headers, or the body)
+	//  2. the lowest-Levenshtein "METHOD path" mock from the pool.
+	if diag != nil && diag.closest != nil && diag.closest.Spec.HTTPReq != nil {
+		// Under the proven switch: the strict comparison's closest recording,
+		// and the fields it found differ.
+		places := heldPlaces(mockDb, diag.closest, comparedPool, request.URL.EscapedPath())
+		sr := strictMismatchReport(request, liveBody, dest, diag, comparedDests, phase, candidateCount, places)
+		if sr != nil {
+			// The strict comparison names a recording of another route
+			// (method, destination, path) only as a schema miss
+			// (strict.go, answeredDiag).
+			sr.ClosestOnAnotherRoute = phase == models.MatchPhaseSchema
+		}
+		return withRoutePlaces(sr, request, diag.closest, comparedPool, variableTable(mockDb), places), places
+	}
+	closestPool := httpMocks
+	if diag != nil && diag.live != nil {
+		// Under the proven switch the closest recorded request is one to
+		// the same place, when there is one: a diff against another
+		// upstream's request explains nothing.
+		if same := sameDestinationMocks(*diag.live, httpMocks); len(same) > 0 {
+			closestPool = same
+		}
+	}
+	closestMock := pickClosestCandidate(request, liveOp, schemaSurvivors, closestPool)
+	if closestMock == nil || closestMock.Spec.HTTPReq == nil {
+		// Named redacted by the places of every recording compared.
+		places := heldPlaces(mockDb, nil, comparedPool, request.URL.EscapedPath())
+		return withRoutePlaces(mismatch.NewReport(mismatch.ProtocolHTTP, places.summary(request.Method, request.URL.EscapedPath())).
+			WithDestination(dest).
+			WithComparedDestinations(comparedDests).
+			WithPhase(phase, candidateCount).Build(), request, nil, comparedPool, variableTable(mockDb), places), places
+	}
+	// The call the field diffs are computed from: under the proven switch a
+	// closest mock with variables is diffed with its recorded values at their
+	// places, so a variable's place is never named as the difference. The
+	// report still renders the call as it was received.
+	diffReq, diffBody := request, liveBody
+	if provenswitch.On() {
+		diffReq, diffBody = asRecordedForDiff(request, liveBody, closestMock)
+	}
+
+	mockReq := closestMock.Spec.HTTPReq
+	var fieldDiffs []models.MockFieldDiff
+	if diag != nil && diag.live != nil {
+		fieldDiffs = append(fieldDiffs, destinationDiff(*diag.live, closestMock)...)
+	}
+
+	// method / path pseudo-fields
+	if string(mockReq.Method) != diffReq.Method {
+		fieldDiffs = append(fieldDiffs, models.MockFieldDiff{
+			Path: "method", Kind: models.DiffKindValueChanged,
+			Expected: string(mockReq.Method), Actual: diffReq.Method,
+		})
+	}
+	mockPath := mockReq.URL
+	var mockQuery url.Values
+	if parsed, err := parseRecordedURL(mockReq.URL); err == nil {
+		mockPath = parsed.Path
+		mockQuery = parsed.Query()
+	}
+	if mockPath != diffReq.URL.Path {
+		fieldDiffs = append(fieldDiffs, models.MockFieldDiff{
+			Path: "path", Kind: models.DiffKindValueChanged,
+			Expected: mockPath, Actual: diffReq.URL.Path,
+		})
+	}
+
+	// Recorded URLParams take precedence over the parsed URL query (some
+	// recorders store params only there); fall back to the parsed query.
+	recordedQuery := map[string][]string{}
+	if len(mockReq.URLParams) > 0 {
+		for k, v := range mockReq.URLParams {
+			recordedQuery[k] = []string{v}
+		}
+	} else {
+		recordedQuery = mockQuery
+	}
+	fieldDiffs = append(fieldDiffs, mismatch.QueryParamDiffs(recordedQuery, diffReq.URL.Query())...)
+	absentVerdict := integrations.AbsentVerdictFor(mockDb, closestMock)
+	absentNames := integrations.AbsentNamesFor(mockDb)
+	absentBucket := absentHeaderBucketFrom(ctx)
+	for _, d := range mismatch.HeaderKeyDiffs(mockReq.Header, diffReq.Header, headerNoise) {
+		if name, ok := strings.CutPrefix(d.Path, "header."); ok {
+			switch d.Kind {
+			case models.DiffKindMissingInLive:
+				if recVal, ok := mockReq.Header[name]; ok {
+					lk := strings.ToLower(name)
+					verdict := integrations.AbsentVerdictNotGoverned
+					if absentVerdict != nil {
+						verdict = absentVerdict(lk, recVal)
+					}
+					if verdict == integrations.AbsentVerdictExcused {
+						continue
+					}
+					if _, excused := envrewrite.MatchOutgoingHeader(ctx, name, recVal, "", true, false, closestMock.Spec.Metadata); excused {
+						continue
+					}
+					if verdict != integrations.AbsentVerdictRefused && !envrewrite.RecognizesOutgoingHeader(ctx, name, recVal, closestMock.Spec.Metadata) {
+						if (absentNames != nil && absentNames(lk)) || absentBucket.Excuses(lk, dest) {
+							continue
+						}
+					}
+				}
+			case models.DiffKindMissingInMock:
+				if liveVals, ok := diffReq.Header[name]; ok {
+					if _, excused := envrewrite.MatchOutgoingHeader(ctx, name, "", strings.Join(liveVals, ","), false, true, closestMock.Spec.Metadata); excused {
+						continue
+					}
+				}
+			}
+		}
+		fieldDiffs = append(fieldDiffs, d)
+	}
+	// Without the proven switch the schema phase also refuses a recording on
+	// its Content-Type's media type and its body's type, whatever keploy.yml's
+	// noise says: the miss names them, and the hint offers no noise for them.
+	// (Under the switch the strict comparison reads both, noise aware.)
+	var schemaTyped []string
+	if !provenswitch.On() {
+		for _, d := range h.schemaTypeDiffs(mockReq, diffReq.Header, diffBody) {
+			fieldDiffs = append(fieldDiffs, d)
+			schemaTyped = append(schemaTyped, d.Path)
+		}
+	}
+
+	places = heldPlaces(mockDb, closestMock, comparedPool, request.URL.EscapedPath())
+
+	// Body diffs: JSON bodies get field-level diffs using the same noise sets
+	// strict enforcement applies: user body noise keeps full-ignore / pattern
+	// semantics, while learned req_body_noise is type-strict so value drift
+	// stays ignored but a missing field or type change is still named.
+	// Value redaction runs inside the diff builder BEFORE the 256-byte cut so
+	// placeholders and secrets of any length are never truncated before
+	// anchored noise patterns or secret regexes inspect them.
+	if len(diffBody) > 0 && pkg.IsJSON([]byte(mockReq.Body)) && pkg.IsJSON(diffBody) {
+		ignore, typeStrict := mocknoise.StrictNoise(userBodyNoise, closestMock.Spec.ReqBodyNoise)
+		fieldDiffs = append(fieldDiffs, mismatch.JSONBodyDiffsWithTypeStrictRedacted(mockReq.Body, string(diffBody), ignore, typeStrict, places.shouldRedactValue)...)
+	}
+
+	// A refusal under strict enforcement without the switch (the switch's
+	// own is reported above) can be of a field keploy.yml's request-body
+	// patterns guard, a side's value outside them (PatternDrift,
+	// StrictReject): the miss names it, the patterns and that side, as the
+	// switch's does. Its diff replaces any lossy kernel diff at the same path
+	// (e.g. folded array elements or a shape change) so the diff and its
+	// FieldReasons always agree.
+	var guarded []strictField
+	if phase == models.MatchPhaseStrict {
+		guarded = patternRefusals(closestMock, request.Header, liveBody, userBodyNoise)
+		type diffKey struct {
+			path string
+			kind models.MockFieldDiffKind
+		}
+		seen := make(map[diffKey]bool, len(guarded))
+		replaced := make(map[string]bool, len(guarded))
+		for _, f := range guarded {
+			key := diffKey{path: f.diff.Path, kind: f.diff.Kind}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			diff := f.diff
+			if diff.Kind == models.DiffKindTypeChanged {
+				fieldDiffs = slices.DeleteFunc(fieldDiffs, func(d models.MockFieldDiff) bool {
+					return matcher.HasAncestorPath(d.Path, []string{diff.Path})
+				})
+			}
+			if !replaced[diff.Path] {
+				replaced[diff.Path] = true
+				if idx := slices.IndexFunc(fieldDiffs, func(d models.MockFieldDiff) bool { return d.Path == diff.Path }); idx >= 0 {
+					if diff.Kind == fieldDiffs[idx].Kind {
+						if diff.Expected == "" {
+							diff.Expected = fieldDiffs[idx].Expected
+						}
+						if diff.Actual == "" {
+							diff.Actual = fieldDiffs[idx].Actual
+						}
+						if diff.Kind == models.DiffKindTypeChanged &&
+							matchesTypeKind(fieldDiffs[idx].Expected, diff.Expected) &&
+							matchesTypeKind(fieldDiffs[idx].Actual, diff.Actual) {
+							diff.Expected = fieldDiffs[idx].Expected
+							diff.Actual = fieldDiffs[idx].Actual
+						}
+					}
+					fieldDiffs[idx] = diff
+					continue
+				}
+			}
+			fieldDiffs = append(fieldDiffs, diff)
+		}
+		// The strict check compares JSON bodies both ways and whole
+		// (filterStrictNoiseMatches): a field it refused at that the
+		// diffs above do not name (an array element before the last, a
+		// learned field of another type) is named too, by its path alone.
+		// A form is refused only by the patterns that guard it (named
+		// above); its other fields are no reason. (A call that is not JSON
+		// against a JSON recording differs whole, which names no field.)
+		// A field only one side holds is named missing on the other
+		// (sides.kind), any other as changed in value.
+		if pkg.IsJSON([]byte(mockReq.Body)) {
+			live := mocknoise.NewJSONBody(diffBody)
+			recorded, _ := h.ownBodies.read(closestMock) // mockReq is its request
+			oneSide := fieldsOnOneSide(closestMock, recorded.json(), live)
+			for _, p := range h.bodyFieldsDiffering(closestMock, live, userBodyNoise) {
+				if !slices.ContainsFunc(fieldDiffs, func(d models.MockFieldDiff) bool { return d.Path == p }) {
+					fieldDiffs = append(fieldDiffs, models.MockFieldDiff{Path: p, Kind: oneSide[p].kind()})
+				}
+			}
+		}
+	}
+
+	// Redact secret / obfuscated values out of the structured diffs before they
+	// are attached — they (and the Diff string derived from them) are persisted
+	// into the report YAML and the platform API.
+	redactFieldDiffs(fieldDiffs, places, diffReq.URL.EscapedPath())
+
+	b := mismatch.NewReport(mismatch.ProtocolHTTP, places.summary(request.Method, request.URL.EscapedPath())).
+		WithDestination(dest).
+		WithComparedDestinations(comparedDests).
+		WithPhase(phase, candidateCount).
+		WithClosest(closestMock.Name, fieldDiffs).
+		WithPatternMisses(patternMisses(guarded)...).
+		WithoutNoise(schemaTyped...).
+		WithoutNoise(payloadHashPaths()...).
+		// Whole-request renders for the CLI side-by-side diff. Mock.Noise is
+		// passed so obfuscated values stay redacted on both sides.
+		WithRenderedRequests(
+			renderMockRequest(mockReq, closestMock.Noise),
+			renderLiveRequest(request, liveBody, places),
+		)
+	if len(fieldDiffs) == 0 {
+		// Nothing structurally differs vs the closest candidate, yet the
+		// matcher rejected everything — point the user at the phase instead
+		// of the misleading legacy "headers or body differ".
+		b = b.WithDiff(fmt.Sprintf("closest mock %q has no field-level differences; match stopped at phase %q", closestMock.Name, phase))
+	}
+	r = b.Build()
+	// The closest mock is on another route by the rule the lax matcher reads
+	// a route by (SchemaMatch): another method, or a path MatchURLPath does
+	// not take for the call's, url noise and id segments relaxed as the
+	// match relaxed them (the proven switch relaxes no id segment).
+	r.ClosestOnAnotherRoute = string(mockReq.Method) != request.Method ||
+		!h.matchURLPathWithRawNoise(context.Background(), mockReq.URL, request.URL.Path, request.URL.EscapedPath(), urlNoise, closestMock.Noise, autoURLDynamic && !provenswitch.On())
+	if r != nil {
+		r.FieldReasons = reasonsOf(guarded)
+	}
+	return withRoutePlaces(r, request, closestMock, comparedPool, variableTable(mockDb), places), places
+}
+
+// matchesTypeKind reports whether a matcher type_changed diff side (either a
+// bare container kind such as "object" or a scalar "<type>: <value>") has JSON
+// type kind.
+func matchesTypeKind(side, kind string) bool {
+	return side == kind || strings.HasPrefix(side, kind+": ")
+}
+
+// patternRefusals are the fields of m's recorded request body that
+// keploy.yml's request-body entry with patterns (userBodyNoise) guards and a
+// side's value is outside of, each with its reason (matcher.PatternWhy), as
+// the strict comparison reads them: a recorded value the obfuscator redacted
+// is not held to the patterns, the live one is.
+func patternRefusals(m *models.Mock, header http.Header, liveBody []byte, userBodyNoise map[string][]string) []strictField {
+	k := strictKnown{n: strictNoise{body: matcher.NewNoiseLookup(userBodyNoise)}, values: util.NewNoiseChecker(m.Noise)}
+	var out []strictField
+	for _, f := range k.bodyDiffs(m.Spec.HTTPReq, &req{header: header, body: liveBody}) {
+		if f.why != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// comparedDestinations returns the upstream authority of every mock in the
+// pool this report was built against, or nil when the "does anything here
+// target the live upstream?" question cannot be answered from it — nil means
+// undecidable, and an undecidable check leaves today's message exactly as it
+// was (mismatch.WithComparedDestinations carries the full WHY).
+//
+// The claim it feeds is strictly LOCAL: "no mock in the compared set targets
+// this host". It is deliberately NOT the stronger "this host was never
+// recorded". That stronger claim needs global, consumption-immune knowledge
+// of the whole test set, and keploy does not have it here: HTTP per-test
+// mocks are consumed on match (updateMock -> DeleteFilteredMock) and the
+// agent then strips every consumed mock from the pool it sends for all later
+// tests (pkg/service/agent/agent.go filterOutDeleted over TotalConsumedMocks).
+// Once a host's last mock has been served it is gone from every pool while
+// having been recorded all along — so an absence read off any pool, however
+// carefully assembled, eventually accuses the application's own upstream. The
+// weaker claim costs a sentence of precision and is always true.
+//
+// nil (undecidable) when:
+//   - the pool is empty — there is nothing to have compared against. In
+//     production this is the diag-less path (a caller that supplied no
+//     matchDiag) and the mockDb-read-failed path; on the schema-survivor path
+//     the builder does NOT reload the pool, but matchDiag.pool carries the
+//     compared set out of match() so that path is decidable too;
+//   - the pool holds fewer mocks than the matcher reported comparing, so what
+//     is in hand is a subset of the compared set and "none of them" would
+//     overreach. matchDiag.pool never trips this (len(pool) == candidates by
+//     construction); it fires for a caller that hands over a partial pool —
+//     a test, or a future parser reusing this builder — and for the re-read
+//     path if a concurrent consumption shrank the pool between the match and
+//     the report. Kept as the defence for those callers, not as a live
+//     production branch.
+//   - any mock in it carries no readable destination — that mock could be the
+//     one that targeted the live call, so the set proves nothing.
+//
+// This runs only on the miss path, where a report is already being rendered,
+// so the walk never touches the matching hot path.
+func comparedDestinations(pool []*models.Mock, candidateCount int) []string {
+	if len(pool) == 0 || len(pool) < candidateCount {
+		return nil
+	}
+	// Sized for distinct UPSTREAMS, not for mocks: a recorded test set has
+	// single-digit distinct hosts behind hundreds of mocks, so len(pool)
+	// would over-allocate by two orders of magnitude on every miss.
+	const typicalDistinctHosts = 8
+	seen := make(map[string]struct{}, typicalDistinctHosts)
+	dests := make([]string, 0, typicalDistinctHosts)
+	for _, mock := range pool {
+		dest, ok := mock.RecordedDestination()
+		if !ok {
+			return nil
+		}
+		if _, dup := seen[dest]; dup {
+			continue
+		}
+		seen[dest] = struct{}{}
+		dests = append(dests, dest)
+	}
+	return dests
+}
+
+// pickClosestCandidate prefers a schema-match survivor (already same
+// method/path/keys) and falls back to the lowest-Levenshtein "METHOD path"
+// candidate across the pool, same-method candidates first. A call that
+// carries an operation (liveOp, its models.HTTPOperationLabel) is diffed
+// against a recording of the same operation where there is one: the first
+// survivor of it, else the first survivor; in the pool, each key is named
+// with its operation (models.WithHTTPOperation), so one of the same
+// operation is nearer. A recording's operation and key are read once
+// (recordedOperations, recordedRoutes).
+func pickClosestCandidate(request *http.Request, liveOp string, schemaSurvivors, pool []*models.Mock) *models.Mock {
+	var survivor *models.Mock
+	for _, m := range schemaSurvivors {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		if liveOp == "" || recordedOperations.of(m.Spec.HTTPReq) == liveOp {
+			return m
+		}
+		if survivor == nil {
+			survivor = m
+		}
+	}
+	if survivor != nil {
+		return survivor
+	}
+	actualKey := models.WithHTTPOperation(request.Method+" "+request.URL.Path, liveOp)
+	bestDist := -1
+	var closest *models.Mock
+	for pass := 0; pass < 2; pass++ {
+		for _, mock := range pool {
+			if mock == nil || mock.Spec.HTTPReq == nil {
+				continue
+			}
+			if pass == 0 && string(mock.Spec.HTTPReq.Method) != request.Method {
+				continue
+			}
+			dist := levenshtein.ComputeDistance(actualKey, recordedRoutes.of(mock.Spec.HTTPReq))
+			if bestDist < 0 || dist < bestDist {
+				bestDist = dist
+				closest = mock
+			}
+			if bestDist == 0 {
+				// No later recording is nearer: the first of the call's
+				// own route is the closest.
+				break
+			}
+		}
+		if closest != nil {
+			break
+		}
+	}
+	return closest
+}
+
+// The former isTelemetryEgress / telemetryEgressPaths legacy bypass ({/v1/traces,
+// /ingest} POST) was removed: both paths are built-in telemetry defaults now, so
+// models.ResolvePassThrough handles them — and, unlike the legacy check, it
+// honours a user mode:"off" override instead of unconditionally re-skipping.
+
+// mockNamesOf is the names of mocks, in order, for a debug entry.
+func mockNamesOf(mocks []*models.Mock) []string {
+	names := make([]string, len(mocks))
+	for i, m := range mocks {
+		names[i] = m.Name
+	}
+	return names
 }

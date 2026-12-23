@@ -10,14 +10,13 @@ import (
 	incoming "go.keploy.io/server/v3/pkg/agent/proxy/incoming"
 
 	"go.keploy.io/server/v3/pkg/platform/docker"
-	"go.keploy.io/server/v3/pkg/service"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.keploy.io/server/v3/utils"
 
 	"go.uber.org/zap"
 )
 
-func GetAgent(ctx context.Context, cmd string, cfg *config.Config, logger *zap.Logger, _ service.Auth) (interface{}, error) {
+func GetAgent(ctx context.Context, cmd string, cfg *config.Config, logger *zap.Logger) (interface{}, error) {
 
 	var client docker.Client
 	var err error
@@ -31,6 +30,10 @@ func GetAgent(ctx context.Context, cmd string, cfg *config.Config, logger *zap.L
 	h := hooks.New(logger, cfg)
 	p := proxy.New(logger, h, cfg)
 	ip := incoming.New(logger, h, cfg)
+	p.SetLiveHandler(ip.ServeLive)
+	// The learn step reads a client test's requests as places of its calls:
+	// the ingress gives it each one before the app is given it.
+	ip.SetRequestTaker(p)
 
 	instrumentation := agent.New(logger, h, p, client, ip, cfg)
 

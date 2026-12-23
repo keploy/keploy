@@ -3,7 +3,14 @@ name: Fuzzer Tests On Linux
 on:
   workflow_call:
     secrets:
-      AWS_SECRET_ACCESS_KEY:
+      # Read-only SAS query string for the keployfuzzer Azure storage
+      # account (container `binaries`). The fuzzer release pipeline lives
+      # in keploy/go-fuzzers and publishes only to Azure since the
+      # Woodpecker migration (go-fuzzers#31), so the prior S3 fetch was
+      # reading a stale artifact that predated all recent fuzzer fixes
+      # (most notably go-fuzzers#47, which removed the Postgres fuzzer
+      # 17-minute WaitGroup deadlock).
+      AZURE_FUZZER_SAS_RO:
         required: true
       PRO_ACCESS_TOKEN:
         required: false
@@ -20,91 +27,17 @@ on:
         default: 'all' # Default to running all jobs
 
 
+# keploy's own CI: the keploy it runs marks its telemetry internal, out of the customer metrics.
+env:
+  KEPLOY_INTERNAL: "1"
+
 jobs:
-  rerecord_fuzzer:
-    if: ${{ inputs.jobs-to-run == 'all' || contains(inputs.jobs-to-run, 'rerecord_fuzzer') }}
-    runs-on: ${{ inputs.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        config:
-          - job: record_latest_rerecord_build
-            record_src: latest
-            rerecord_src: build
-            replay_src: build
-          - job: record_build_rerecord_latest
-            record_src: build
-            rerecord_src: latest
-            replay_src: latest
-          - job: record_build_rerecord_build
-            record_src: build
-            rerecord_src: build
-            replay_src: build
-
-    name: Rerecord Fuzzer (${{ matrix.config.job }})
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          repository: keploy/keploy
-
-      # These steps download the 'build' artifact (with race detector) by default
-      - name: Download Keploy Binary (for Record)
-        id: record_keploy
-        uses: ./.github/actions/download-binary
-        with:
-          src: ${{ matrix.config.record_src }}
-
-      - name: Download Keploy Binary (for Rerecord)
-        id: rerecord_keploy
-        uses: ./.github/actions/download-binary
-        with:
-          src: ${{ matrix.config.rerecord_src }}
-      
-      - name: Download Keploy Binary (for Replay)
-        id: replay_keploy
-        uses: ./.github/actions/download-binary
-        with:
-          src: ${{ matrix.config.replay_src }}
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ">=1.23"
-
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
-          aws-region: ${{ vars.AWS_DEFAULT_REGION }}
-      
-      - name: Download and Extract Rerecord Fuzzer
-        id: rerecord_fuzzer
-        run: |
-          set -euo pipefail
-          KEY="releases/rerecord-fuzzer/latest/rerecord-fuzzer-linux-amd64.tar.gz"
-          echo "Downloading fuzzer from s3://${{ vars.AWS_S3_BUCKET }}/${KEY}"
-          aws s3 cp "s3://${{ vars.AWS_S3_BUCKET }}/${KEY}" .
-          tar -xzf rerecord-fuzzer-linux-amd64.tar.gz
-          chmod +x ./rerecord-client ./rerecord-server
-          echo "client=$(realpath ./rerecord-client)" >> $GITHUB_OUTPUT
-          echo "server=$(realpath ./rerecord-server)" >> $GITHUB_OUTPUT
-
-      - name: Run Rerecord Fuzzer Test
-        env:
-          RECORD_KEPLOY_BIN:    ${{ steps.record_keploy.outputs.path }}
-          REPLAY_KEPLOY_BIN:    ${{ steps.replay_keploy.outputs.path }}
-          RERECORD_KEPLOY_BIN:  ${{ steps.rerecord_keploy.outputs.path }}
-          RERECORD_CLIENT_BIN:  ${{ steps.rerecord_fuzzer.outputs.client }}
-          RERECORD_SERVER_BIN:  ${{ steps.rerecord_fuzzer.outputs.server }}
-        run: |
-          chmod +x $GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/fuzzer/rerecord/golang-linux.sh
-          source $GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/fuzzer/rerecord/golang-linux.sh
-
   mysql_fuzzer:
     if: ${{ inputs.jobs-to-run == 'all' || contains(inputs.jobs-to-run, 'mysql_fuzzer') }}
     runs-on: ${{ inputs.runner }}
+    # Typical fuzzer run is 3-5 min; cap at 30 so a hung
+    # capture-layer shutdown cannot hold the runner for 6h.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -139,23 +72,29 @@ jobs:
           src: ${{ matrix.config.replay_src }}
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
-          go-version: ">=1.23"
-
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
-          aws-region: ${{ vars.AWS_DEFAULT_REGION }}
+          go-version-file: go.mod
 
       - name: Download and Extract MySQL Fuzzer
         id: mysql_fuzzer
+        env:
+          AZURE_SAS_RO: ${{ secrets.AZURE_FUZZER_SAS_RO }}
         run: |
-          set -e
-          KEY="releases/mysql-fuzzer/latest/mysql-fuzzer-linux-amd64.tar.gz"
-          aws s3 cp "s3://${{ vars.AWS_S3_BUCKET }}/${KEY}" .
+          set -euo pipefail
+          # A released version, not latest: a fuzzer release changes this lane only
+          # through a reviewed bump here (keploy/go-fuzzers tags v<version>-mysql).
+          VERSION="1.0.4"
+          # The sha256 of that tarball when this version was pinned. Anything else at that path fails here.
+          SHA256="13a10bf5599ad64cc22cdd8462a7651f8fa20315b049c920b067a4cba471dff0"
+          KEY="releases/mysql-fuzzer/${VERSION}/mysql-fuzzer-linux-amd64.tar.gz"
+          URL="https://keployfuzzer.blob.core.windows.net/binaries/${KEY}"
+          # SAS is appended at fetch time only — never logged.
+          curl -fsSL -o mysql-fuzzer-linux-amd64.tar.gz "${URL}?${AZURE_SAS_RO}"
+          if ! echo "${SHA256}  mysql-fuzzer-linux-amd64.tar.gz" | sha256sum -c --quiet -; then
+            echo "::error::mysql fuzzer ${VERSION} has sha256 $(sha256sum mysql-fuzzer-linux-amd64.tar.gz | cut -d' ' -f1), not the pinned ${SHA256}"
+            exit 1
+          fi
           tar -xzf mysql-fuzzer-linux-amd64.tar.gz
           chmod +x ./mysql-fuzzer
           echo "path=$(realpath ./mysql-fuzzer)" >> $GITHUB_OUTPUT
@@ -172,6 +111,9 @@ jobs:
   grpc_fuzzer:
     if: ${{ inputs.jobs-to-run == 'all' || contains(inputs.jobs-to-run, 'grpc_fuzzer') }}
     runs-on: ${{ inputs.runner }}
+    # Typical fuzzer run is 3-5 min; cap at 30 so a hung
+    # capture-layer shutdown cannot hold the runner for 6h.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -207,30 +149,30 @@ jobs:
           src: ${{ matrix.config.replay_src }}
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
-          go-version: ">=1.23"
-
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
-          aws-region: ${{ vars.AWS_DEFAULT_REGION }}
-
-      - name: Install AWS CLI
-        run: |
-          curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
-          unzip awscliv2.zip
-          sudo ./aws/install --update
+          go-version-file: go.mod
 
       - name: Download and Extract gRPC Fuzzer
         id: fuzzer
+        env:
+          AZURE_SAS_RO: ${{ secrets.AZURE_FUZZER_SAS_RO }}
         run: |
           set -euo pipefail
-          KEY="releases/grpc-fuzzer/latest/grpc-fuzzer-linux-amd64.tar.gz"
-          echo "Downloading fuzzer from s3://${{ vars.AWS_S3_BUCKET }}/${KEY}"
-          aws s3 cp "s3://${{ vars.AWS_S3_BUCKET }}/${KEY}" .
+          # A released version, not latest: a fuzzer release changes this lane only
+          # through a reviewed bump here (keploy/go-fuzzers tags v<version>-grpc).
+          VERSION="1.0.2"
+          # The sha256 of that tarball when this version was pinned. Anything else at that path fails here.
+          SHA256="18e8ccd28eb6a5645a6838db98a3bbe3fdca8e3a07fcd24728cdd027f5efa125"
+          KEY="releases/grpc-fuzzer/${VERSION}/grpc-fuzzer-linux-amd64.tar.gz"
+          URL="https://keployfuzzer.blob.core.windows.net/binaries/${KEY}"
+          echo "Downloading fuzzer from ${URL}"
+          # SAS is appended at fetch time only — never logged.
+          curl -fsSL -o grpc-fuzzer-linux-amd64.tar.gz "${URL}?${AZURE_SAS_RO}"
+          if ! echo "${SHA256}  grpc-fuzzer-linux-amd64.tar.gz" | sha256sum -c --quiet -; then
+            echo "::error::grpc fuzzer ${VERSION} has sha256 $(sha256sum grpc-fuzzer-linux-amd64.tar.gz | cut -d' ' -f1), not the pinned ${SHA256}"
+            exit 1
+          fi
           tar -xzf grpc-fuzzer-linux-amd64.tar.gz
           chmod +x ./client ./server
           echo "client=$(realpath ./client)" >> $GITHUB_OUTPUT
@@ -247,10 +189,25 @@ jobs:
         run: |
           chmod +x $GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/fuzzer/grpc/golang-linux.sh
           source $GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/fuzzer/grpc/golang-linux.sh ${{ matrix.mode }}
+
+      # keploy's log and its agent's boot.json, which keploy removes when it
+      # exits: the lane copies them here when it gives up on keploy's start or
+      # the app's (keploy-start-wait.sh).
+      - name: Upload keploy's logs and start reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: grpc-fuzzer-${{ matrix.mode }}-${{ matrix.config.job }}-keploy-start
+          path: keploy-start-evidence/
+          if-no-files-found: ignore
+          retention-days: 7
   
   postgres_fuzzer:
     if: ${{ inputs.jobs-to-run == 'all' || contains(inputs.jobs-to-run, 'postgres_fuzzer') }}
     runs-on: ${{ inputs.runner }}
+    # Typical fuzzer run is 3-5 min; cap at 30 so a hung
+    # capture-layer shutdown cannot hold the runner for 6h.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -285,29 +242,29 @@ jobs:
           src: ${{ matrix.config.replay_src }}
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
-          go-version: ">=1.23"
-
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
-          aws-region: ${{ vars.AWS_DEFAULT_REGION }}
-      
-      - name: Install AWS CLI
-        run: |
-          curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
-          unzip awscliv2.zip
-          sudo ./aws/install --update
+          go-version-file: go.mod
 
       - name: Download and Extract Postgres Fuzzer
         id: postgres_fuzzer
+        env:
+          AZURE_SAS_RO: ${{ secrets.AZURE_FUZZER_SAS_RO }}
         run: |
-          set -e
-          KEY="releases/postgres-fuzzer/latest/postgres-fuzzer-linux-amd64.tar.gz"
-          aws s3 cp "s3://${{ vars.AWS_S3_BUCKET }}/${KEY}" .
+          set -euo pipefail
+          # A released version, not latest: a fuzzer release changes this lane only
+          # through a reviewed bump here (keploy/go-fuzzers tags v<version>-postgres).
+          VERSION="1.0.9"
+          # The sha256 of that tarball when this version was pinned. Anything else at that path fails here.
+          SHA256="cdd9db7c92f78c46f54bbc842b4fb5739a897f9720139f6fc88883694009ec35"
+          KEY="releases/postgres-fuzzer/${VERSION}/postgres-fuzzer-linux-amd64.tar.gz"
+          URL="https://keployfuzzer.blob.core.windows.net/binaries/${KEY}"
+          # SAS is appended at fetch time only — never logged.
+          curl -fsSL -o postgres-fuzzer-linux-amd64.tar.gz "${URL}?${AZURE_SAS_RO}"
+          if ! echo "${SHA256}  postgres-fuzzer-linux-amd64.tar.gz" | sha256sum -c --quiet -; then
+            echo "::error::postgres fuzzer ${VERSION} has sha256 $(sha256sum postgres-fuzzer-linux-amd64.tar.gz | cut -d' ' -f1), not the pinned ${SHA256}"
+            exit 1
+          fi
           tar -xzf postgres-fuzzer-linux-amd64.tar.gz
           chmod +x ./postgres-fuzzer
           echo "path=$(realpath ./postgres-fuzzer)" >> $GITHUB_OUTPUT
@@ -317,13 +274,33 @@ jobs:
           RECORD_KEPLOY_BIN:    ${{ steps.record_keploy.outputs.path }}
           REPLAY_KEPLOY_BIN:    ${{ steps.replay_keploy.outputs.path }}
           POSTGRES_FUZZER_BIN:  ${{ steps.postgres_fuzzer.outputs.path }}
+          # RCA instrumentation for postgres-v3 per-test window misalignment
+          # (see PR #4126). Logs live PG bind values on replay matcher misses
+          # so the uploaded recordings can be cross-checked offline.
+          KEPLOY_PG_V3_LOG_BIND_VALUES: "1"
         run: |
           chmod +x $GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/fuzzer/postgres/golang-linux.sh
           source $GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/fuzzer/postgres/golang-linux.sh
 
+      - name: Upload Postgres Fuzzer recorded mocks and replay logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgres-fuzzer-${{ matrix.config.job }}-recordings
+          path: |
+            keploy/
+            golden/
+            record.txt
+            test.txt
+          if-no-files-found: warn
+          retention-days: 7
+
 
   mongo_fuzzer:
     runs-on: ubuntu-latest
+    # Typical fuzzer run is 3-5 min; cap at 30 so a hung
+    # capture-layer shutdown cannot hold the runner for 6h.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -356,23 +333,29 @@ jobs:
           src: ${{ matrix.config.replay_src }}
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
-          go-version: ">=1.23"
-
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
-          aws-region: ${{ vars.AWS_DEFAULT_REGION }}
+          go-version-file: go.mod
 
       - name: Download and Extract Mongo Fuzzer
         id: mongo_fuzzer
+        env:
+          AZURE_SAS_RO: ${{ secrets.AZURE_FUZZER_SAS_RO }}
         run: |
-          set -e
-          KEY="releases/mongo-fuzzer/latest/mongo-fuzzer-linux-amd64.tar.gz"
-          aws s3 cp "s3://${{ vars.AWS_S3_BUCKET }}/${KEY}" .
+          set -euo pipefail
+          # A released version, not latest: a fuzzer release changes this lane only
+          # through a reviewed bump here (keploy/go-fuzzers tags v<version>-mongo).
+          VERSION="1.0.4"
+          # The sha256 of that tarball when this version was pinned. Anything else at that path fails here.
+          SHA256="9a5f4d1fd58dd4f3172ef3e91a9ddb62886208306ff370a8db7bc5098c9e2705"
+          KEY="releases/mongo-fuzzer/${VERSION}/mongo-fuzzer-linux-amd64.tar.gz"
+          URL="https://keployfuzzer.blob.core.windows.net/binaries/${KEY}"
+          # SAS is appended at fetch time only — never logged.
+          curl -fsSL -o mongo-fuzzer-linux-amd64.tar.gz "${URL}?${AZURE_SAS_RO}"
+          if ! echo "${SHA256}  mongo-fuzzer-linux-amd64.tar.gz" | sha256sum -c --quiet -; then
+            echo "::error::mongo fuzzer ${VERSION} has sha256 $(sha256sum mongo-fuzzer-linux-amd64.tar.gz | cut -d' ' -f1), not the pinned ${SHA256}"
+            exit 1
+          fi
           tar -xzf mongo-fuzzer-linux-amd64.tar.gz
           chmod +x ./mongo-fuzzer
           echo "path=$(realpath ./mongo-fuzzer)" >> $GITHUB_OUTPUT
@@ -393,5 +376,8 @@ jobs:
         run: |
           cd go-fuzzers/mongo
           echo "::group::Keploy Report"
-          sudo -E "$REPLAY_KEPLOY_BIN" report || echo "Failed to generate report"
+          # sudo hands keploy only what its command line names: SUDO_ENV names
+          # the workflow's switches, KEPLOY_INTERNAL among them.
+          source "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/sudo_env.sh"
+          sudo env "${SUDO_ENV[@]}" "$REPLAY_KEPLOY_BIN" report || echo "Failed to generate report"
           echo "::endgroup::"

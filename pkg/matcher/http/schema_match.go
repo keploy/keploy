@@ -1,11 +1,12 @@
 package http
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"reflect"
 
-	"github.com/k0kubun/pp/v3"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/utils"
@@ -13,7 +14,11 @@ import (
 )
 
 // MatchSchema checks if the actual response matches the expected response schema.
-func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *zap.Logger) (bool, *models.Result) {
+//
+// Of opts it honours WithoutPassLine: a test case the caller has already
+// failed on its own (a template variable's place) prints no pass line when
+// its schema matches.
+func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *zap.Logger, opts ...MatchOption) (bool, *models.Result) {
 	// If the response body was skipped during recording (>1MB), compute body size comparison
 	// and clear the actual body so the normal comparison runs (empty vs empty).
 	var bodySizeResult models.IntResult
@@ -27,10 +32,11 @@ func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *z
 			zap.Int64("actual_size", actualBodySize),
 			zap.Bool("size_match", bodySizeMatch))
 
-		// Log actual response body as debug before clearing
+		// Its size, never the body: it is the app's answer, a token or a
+		// user's data among it.
 		logger.Debug("actual response body (skipped during recording)",
 			zap.String("testcase", tc.Name),
-			zap.String("body", actualResponse.Body))
+			zap.Int("body_bytes", len(actualResponse.Body)))
 
 		bodySizeResult = models.IntResult{
 			Normal:   bodySizeMatch,
@@ -43,6 +49,16 @@ func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *z
 	}
 
 	pass := true
+	undecodedBody := tc.HTTPResp.BodyUndecoded || actualResponse.BodyUndecoded
+	expDisplay := tc.HTTPResp.Body
+	if tc.HTTPResp.BodyUndecoded {
+		expDisplay = base64.StdEncoding.EncodeToString(tc.HTTPResp.BodyRaw)
+	}
+	actDisplay := actualResponse.Body
+	if actualResponse.BodyUndecoded {
+		actDisplay = base64.StdEncoding.EncodeToString(actualResponse.BodyRaw)
+	}
+
 	result := &models.Result{
 		StatusCode: models.IntResult{
 			Normal:   false,
@@ -51,8 +67,8 @@ func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *z
 		},
 		BodyResult: []models.BodyResult{{
 			Normal:   false,
-			Expected: tc.HTTPResp.Body,
-			Actual:   actualResponse.Body,
+			Expected: expDisplay,
+			Actual:   actDisplay,
 		}},
 		BodySizeResult: bodySizeResult,
 	}
@@ -69,43 +85,85 @@ func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *z
 		pass = false
 	}
 
-	// Body Schema Match
-	var expObj, actObj interface{}
-	errExp := json.Unmarshal([]byte(tc.HTTPResp.Body), &expObj)
-	errAct := json.Unmarshal([]byte(actualResponse.Body), &actObj)
-
 	var schemaErrors []matcher.SchemaError
 
-	if errExp == nil && errAct == nil {
-		result.BodyResult[0].Type = models.JSON
-		schemaErrors = schemaMatchRecursive(expObj, actObj, "body", logger)
-		if len(schemaErrors) > 0 {
+	if undecodedBody {
+		result.BodyResult[0].Type = models.Binary
+		bodyMatch := tc.HTTPResp.BodyUndecoded == actualResponse.BodyUndecoded &&
+			bytes.Equal(tc.HTTPResp.EffectiveBodyBytes(), actualResponse.EffectiveBodyBytes())
+		result.BodyResult[0].Normal = bodyMatch
+		if !bodyMatch {
 			pass = false
-		}
-		result.BodyResult[0].Normal = len(schemaErrors) == 0
-	} else {
-		if (errExp == nil) != (errAct == nil) {
-			pass = false
-			result.BodyResult[0].Normal = false
 			schemaErrors = append(schemaErrors, matcher.SchemaError{
-				Reason: "One of the body is json and other is not",
+				Reason: "Body mismatch (undecoded binary)",
 			})
-		} else {
-			// Both non-JSON: fallback to strict equality.
-			bodyMatch := tc.HTTPResp.Body == actualResponse.Body
-			result.BodyResult[0].Normal = bodyMatch
-			if !bodyMatch {
+		}
+	} else {
+		// Body Schema Match
+		var expObj, actObj interface{}
+		errExp := json.Unmarshal([]byte(tc.HTTPResp.Body), &expObj)
+		errAct := json.Unmarshal([]byte(actualResponse.Body), &actObj)
+
+		if errExp == nil && errAct == nil {
+			result.BodyResult[0].Type = models.JSON
+			schemaErrors = schemaMatchRecursive(expObj, actObj, "body", logger)
+			if len(schemaErrors) > 0 {
 				pass = false
-				schemaErrors = append(schemaErrors, matcher.SchemaError{
-					Reason: "Body mismatch (non-JSON)",
-				})
 			}
+			result.BodyResult[0].Normal = len(schemaErrors) == 0
+		} else {
+			if (errExp == nil) != (errAct == nil) {
+				pass = false
+				result.BodyResult[0].Normal = false
+				schemaErrors = append(schemaErrors, matcher.SchemaError{
+					Reason: "One of the body is json and other is not",
+				})
+			} else {
+				// Both non-JSON: fallback to strict equality.
+				bodyMatch := tc.HTTPResp.Body == actualResponse.Body
+				result.BodyResult[0].Normal = bodyMatch
+				if !bodyMatch {
+					pass = false
+					schemaErrors = append(schemaErrors, matcher.SchemaError{
+						Reason: "Body mismatch (non-JSON)",
+					})
+				}
+			}
+		}
+	}
+
+	// Header existence check runs BEFORE the pass/fail print block so that:
+	// (a) the banner reflects the final result,
+	// (b) result.HeadersResult is populated for the report YAML, and
+	// (c) missing headers are surfaced in the diff printer output.
+	for k, v := range tc.HTTPResp.Header {
+		actualVal, ok := actualResponse.Header[k]
+		var actualVals []string
+		if ok {
+			actualVals = []string{actualVal}
+		}
+		result.HeadersResult = append(result.HeadersResult, models.HeaderResult{
+			Normal:   ok,
+			Expected: models.Header{Key: k, Value: []string{v}},
+			Actual:   models.Header{Key: k, Value: actualVals},
+		})
+		if !ok {
+			pass = false
+			schemaErrors = append(schemaErrors, matcher.SchemaError{
+				Reason:   fmt.Sprintf("missing header %q in response", k),
+				Expected: k,
+				Actual:   "(missing)",
+			})
 		}
 	}
 
 	// Logging similar to Match() in match.go
 	if !pass {
-		printer := matcher.NewSchemaDiffPrinter(tc.Name)
+		var mo matchOptions
+		for _, o := range opts {
+			o(&mo)
+		}
+		printer := matcher.NewSchemaDiffPrinterOut(mo.console, tc.Name)
 		for _, err := range schemaErrors {
 			printer.PushError(err.Reason, err.Expected, err.Actual)
 		}
@@ -113,22 +171,7 @@ func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *z
 			utils.LogError(logger, err, "failed to print schema diffs")
 		}
 	} else {
-		newLogger := pp.New()
-		newLogger.WithLineInfo = false
-		newLogger.SetColorScheme(models.GetPassingColorScheme())
-		var log2 = ""
-		log2 += newLogger.Sprintf("Testrun passed for testcase with id: %s\n\n--------------------------------------------------------------------\n\n", tc.Name)
-		_, err := newLogger.Printf(log2)
-		if err != nil {
-			utils.LogError(logger, err, "failed to print the logs")
-		}
-	}
-
-	// Check headers existence
-	for k := range tc.HTTPResp.Header {
-		if _, ok := actualResponse.Header[k]; !ok {
-			pass = false
-		}
+		PrintPassLine(tc, logger, opts...)
 	}
 
 	return pass, result
@@ -224,10 +267,7 @@ func schemaMatchRecursive(expected, actual interface{}, path string, logger *zap
 		expSlice := reflect.ValueOf(expected)
 		actSlice := reflect.ValueOf(actual)
 
-		minLen := expSlice.Len()
-		if actSlice.Len() < minLen {
-			minLen = actSlice.Len()
-		}
+		minLen := min(actSlice.Len(), expSlice.Len())
 
 		for i := 0; i < minLen; i++ {
 			vExp := expSlice.Index(i).Interface()

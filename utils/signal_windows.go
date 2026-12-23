@@ -7,74 +7,124 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"syscall"
 	"time"
 
 	"go.uber.org/zap"
-	"golang.org/x/sys/windows"
 )
 
+// SendSignal delivers SIGINT to a Windows child launched by ExecuteCommand by
+// writing ASCII ETX (0x03) to its dedicated ConPTY input pipe. It never
+// attaches to or mutates Keploy's own console.
 func SendSignal(logger *zap.Logger, pid int, sig syscall.Signal) error {
 	if sig != syscall.SIGINT {
-		// For others you can fall back to TerminateProcess if you want
 		return fmt.Errorf("only SIGINT supported on Windows for console ctrl events")
 	}
-
-	// Negative PID: treat as process group in your abstraction
 	if pid < 0 {
 		pid = -pid
 	}
 
-	// This sends CTRL_BREAK_EVENT (less dangerous than CTRL_C_EVENT)
-	if err := windows.GenerateConsoleCtrlEvent(windows.CTRL_BREAK_EVENT, uint32(pid)); err != nil {
-		logger.Error("GenerateConsoleCtrlEvent failed", zap.Int("pid", pid), zap.Error(err))
+	sess := lookupConPTY(pid)
+	if sess == nil {
+		err := fmt.Errorf("no active pseudo console for pid %d", pid)
+		logger.Debug("ConPTY Ctrl+C send failed", zap.Int("pid", pid), zap.Error(err))
 		return err
 	}
-
+	if err := sess.sendCtrlC(); err != nil {
+		logger.Error("ConPTY Ctrl+C write failed", zap.Int("pid", pid), zap.Error(err))
+		return err
+	}
+	logger.Debug("sent Ctrl+C (0x03) through application pseudo console", zap.Int("pid", pid))
 	return nil
 }
 
-//	func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, cancel func(cmd *exec.Cmd) func() error, waitDelay time.Duration) CmdError {
-//		return CmdError{Type: Init, Err: errors.New("not implemented")}
-//	}
-
-func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, cancel func(cmd *exec.Cmd) func() error, waitDelay time.Duration) CmdError {
-	// On Windows, commands are typically executed via 'cmd /C' or 'powershell -Command'
-	// to handle complex shell-like logic in 'userCmd'. 'cmd /C' is the most robust default.
-	cmd := exec.CommandContext(ctx, "cmd", "/C", userCmd)
-
-	// Set the custom cancel function for the command
-	cmd.Cancel = cancel(cmd)
-
-	// cmd.WaitDelay is ignored on Windows, but we set it for consistency with the signature.
-	cmd.WaitDelay = waitDelay
-
-	// Use Windows-specific system call attributes.
-	// CREATE_NEW_PROCESS_GROUP helps ensure that when the process is terminated
-	// (usually via a job object managed by the Go runtime on context cancellation),
-	// the entire process tree started by 'cmd /C' is terminated, mimicking the
-	// effect of Setpgid on Linux.
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
+func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kind CmdType, cancel func(cmd *exec.Cmd) func() error, waitDelay time.Duration, stdin []byte, extraEnv []string, opts ...ExecOption) CmdError {
+	if ctx != nil && ctx.Err() != nil {
+		return CmdError{Type: Init, Err: ctx.Err()}
 	}
 
-	// Set the output of the command
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	o := execOptionsOf(opts)
+	// On Windows, commands are executed via 'cmd /S /C "..."' so complex
+	// shell-like logic in userCmd works as typed. What starts is
+	// SysProcAttr.CmdLine below; these arguments are what is logged.
+	cmd := exec.CommandContext(ctx, "cmd", "/C", userCmd)
+	cmd.Cancel = cancel(cmd)
 
-	logger.Info("Starting Application (Windows):", zap.String("executing_cli", cmd.String()))
+	// Always seed cmd.Env with the inherited environment plus extraEnv so a
+	// registered NativeAppStarter that appends to cmd.Env (e.g. JAVA_TOOL_OPTIONS)
+	// never accidentally drops PATH/SystemRoot when extraEnv is empty.
+	cmd.Env = append(os.Environ(), extraEnv...)
 
-	// Start the command
-	err := cmd.Start()
+	cmd.WaitDelay = waitDelay
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		// As the user typed it, not escaped again by os/exec (windowsCommandLine).
+		CmdLine: windowsCommandLine(userCmd, regularFileIn(cmd.Dir)),
+	}
+
+	logAppStart(logger, startingApplicationWindows, NewAppCommand(userCmd), "executing_cli", cmd.Args)
+
+	// Start the command inside a dedicated Windows pseudo console (ConPTY).
+	// On a native run with a registered starter (e.g. Enterprise shim),
+	// startApplicationWithSpawn invokes the starter with NativeProcessSpawn so
+	// the process can be created suspended inside the ConPTY, instrumented,
+	// and resumed synchronously before we wait on it.
+	sess, osProc, err := startInConPTY(logger, cmd, kind, stdin, os.Stdout, o.outputTee)
 	if err != nil {
 		return CmdError{Type: Init, Err: err}
 	}
 
-	// Wait for the command to finish
-	err = cmd.Wait()
-	if err != nil {
-		return CmdError{Type: Runtime, Err: err}
+	type waitResult struct {
+		ps  *os.ProcessState
+		err error
+	}
+	waitCh := make(chan waitResult, 1)
+	go func() {
+		ps, werr := osProc.Wait()
+		// Signal session exit BEFORE waking the cancel watcher so an in-flight
+		// stopWindowsProcessTree waiting on <-sess.exited wakes immediately.
+		sess.markExited()
+		waitCh <- waitResult{ps: ps, err: werr}
+	}()
+
+	// Watch ctx.Done() and invoke cmd.Cancel, honouring waitDelay if the
+	// cancel callback does not terminate the process tree.
+	cancelDone := make(chan struct{})
+	if ctx != nil && ctx.Done() != nil {
+		go func() {
+			defer close(cancelDone)
+			select {
+			case <-ctx.Done():
+				if cmd.Cancel != nil {
+					_ = cmd.Cancel()
+				}
+				if waitDelay > 0 && !sess.hasExited() {
+					t := time.NewTimer(waitDelay)
+					defer t.Stop()
+					select {
+					case <-sess.exited:
+					case <-t.C:
+						_ = exec.Command("taskkill", "/PID", strconv.Itoa(sess.pid), "/T", "/F").Run()
+						_ = sess.forceTerminate()
+					}
+				}
+			case <-sess.exited:
+			}
+		}()
+	} else {
+		close(cancelDone)
 	}
 
+	res := <-waitCh
+	<-cancelDone
+	// ClosePseudoConsole ONLY after process exit, flushing final output.
+	sess.closeAfterExit()
+
+	if res.err != nil {
+		return CmdError{Type: Runtime, Err: res.err}
+	}
+	if res.ps != nil && !res.ps.Success() {
+		return CmdError{Type: Runtime, Err: &exec.ExitError{ProcessState: res.ps}}
+	}
 	return CmdError{}
 }

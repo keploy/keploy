@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 
 	"github.com/spf13/cobra"
 	"go.keploy.io/server/v3/config"
@@ -34,46 +35,56 @@ func Contract(ctx context.Context, logger *zap.Logger, _ *config.Config, service
 
 func Generate(ctx context.Context, logger *zap.Logger, serviceFactory ServiceFactory, cmdConfigurator CmdConfigurator) *cobra.Command {
 	var cmd = &cobra.Command{
-		Use:     "generate",
-		Short:   "Generate contract for specified services",
-		Example: `keploy contract generate --service="email,notify"`,
+		Use:          "generate",
+		Short:        "Generate OpenAPI contract from recorded test cases",
+		Example:      `keploy contract generate --path .`,
+		SilenceUsage: true,
 		PreRunE: func(cmd *cobra.Command, _ []string) error {
 			return cmdConfigurator.Validate(ctx, cmd)
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			logger.Info("`keploy contract generate` is a community-maintained OpenAPI spec generator; a fully managed, production-grade version is available as part of Keploy Enterprise")
+
 			svc, err := serviceFactory.GetService(ctx, "contract")
 			if err != nil {
 				utils.LogError(logger, err, "failed to get service", zap.String("command", cmd.Name()))
-				return nil
+				return err
 			}
 			var contract contractSvc.Service
 			var ok bool
 			if contract, ok = svc.(contractSvc.Service); !ok {
-				utils.LogError(logger, nil, "service doesn't satisfy contract service interface")
-				return nil
+				err := errors.New("service doesn't satisfy contract service interface")
+				utils.LogError(logger, err, "service doesn't satisfy contract service interface")
+				return err
 			}
-			// Extract services from the flag
 
-			err = contract.Generate(ctx, true)
+			infer, _ := cmd.Flags().GetBool("infer")
+			if infer {
+				err = contract.GenerateFromTests(ctx)
+			} else {
+				err = contract.Generate(ctx, true)
+			}
 
 			if err != nil {
 				utils.LogError(logger, err, "failed to generate contract")
-				return nil
+				return err
 			}
 
 			return nil
 		},
 	}
 
-	return cmd
+	cmd.Flags().Bool("infer", false, "Infer OpenAPI contract from recorded traffic (opt-in; the default path is service-mapping based generation)")
 
+	return cmd
 }
 
 func Download(ctx context.Context, logger *zap.Logger, serviceFactory ServiceFactory, cmdConfigurator CmdConfigurator) *cobra.Command {
 	var cmd = &cobra.Command{
-		Use:     "download",
-		Short:   "Download contract for specified services",
-		Example: `keploy contract download --service="email,notify" --path /local/path`,
+		Use:          "download",
+		Short:        "Download contract for specified services",
+		Example:      `keploy contract download --services="email,notify" --path /local/path`,
+		SilenceUsage: true,
 		PreRunE: func(cmd *cobra.Command, _ []string) error {
 			return cmdConfigurator.Validate(ctx, cmd)
 		},
@@ -81,18 +92,20 @@ func Download(ctx context.Context, logger *zap.Logger, serviceFactory ServiceFac
 			svc, err := serviceFactory.GetService(ctx, "contract")
 			if err != nil {
 				utils.LogError(logger, err, "failed to get service", zap.String("command", cmd.Name()))
-				return nil
+				return err
 			}
 			var contract contractSvc.Service
 			var ok bool
 			if contract, ok = svc.(contractSvc.Service); !ok {
-				utils.LogError(logger, nil, "service doesn't satisfy contract service interface")
-				return nil
+				err := errors.New("service doesn't satisfy contract service interface")
+				utils.LogError(logger, err, "service doesn't satisfy contract service interface")
+				return err
 			}
 			err = contract.Download(ctx, true)
 
 			if err != nil {
 				utils.LogError(logger, err, "failed to download contract")
+				return err
 			}
 			return nil
 		},
@@ -103,9 +116,10 @@ func Download(ctx context.Context, logger *zap.Logger, serviceFactory ServiceFac
 
 func Validate(ctx context.Context, logger *zap.Logger, serviceFactory ServiceFactory, cmdConfigurator CmdConfigurator) *cobra.Command {
 	var cmd = &cobra.Command{
-		Use:     "test",
-		Short:   "Validate contract for specified services",
-		Example: `keploy contract test --service="email,notify" --path /local/path`,
+		Use:          "test",
+		Short:        "Validate contract for specified services",
+		Example:      `keploy contract test --services="email,notify" --path /local/path`,
+		SilenceUsage: true,
 
 		PreRunE: func(cmd *cobra.Command, _ []string) error {
 			return cmdConfigurator.Validate(ctx, cmd)
@@ -114,17 +128,19 @@ func Validate(ctx context.Context, logger *zap.Logger, serviceFactory ServiceFac
 			svc, err := serviceFactory.GetService(ctx, "contract")
 			if err != nil {
 				utils.LogError(logger, err, "failed to get service", zap.String("command", cmd.Name()))
-				return nil
+				return err
 			}
 			var contract contractSvc.Service
 			var ok bool
 			if contract, ok = svc.(contractSvc.Service); !ok {
-				utils.LogError(logger, nil, "service doesn't satisfy contract service interface")
-				return nil
+				err := errors.New("service doesn't satisfy contract service interface")
+				utils.LogError(logger, err, "service doesn't satisfy contract service interface")
+				return err
 			}
 			err = contract.Validate(ctx)
 			if err != nil {
 				utils.LogError(logger, err, "failed to validate contract")
+				return err
 			}
 			return nil
 		},

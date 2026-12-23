@@ -27,7 +27,7 @@
     <img src="https://img.shields.io/badge/CNCF%20Landscape-5699C6?logo=cncf&style=social" alt="Keploy CNCF Landscape" />
   </a>
 
-[![Slack](https://img.shields.io/badge/Slack-4A154B?style=for-the-badge&logo=slack&logoColor=white)](https://join.slack.com/t/keploy/shared_invite/zt-357qqm9b5-PbZRVu3Yt2rJIa6ofrwWNg)
+[![Slack](https://img.shields.io/badge/Slack-4A154B?style=for-the-badge&logo=slack&logoColor=white)](https://join.slack.com/t/keploy/shared_invite/zt-3zcnuqfgl-WYK1NMhslVHsCtNcA1ULwA)
 [![LinkedIn](https://img.shields.io/badge/linkedin-%230077B5.svg?style=for-the-badge&logo=linkedin&logoColor=white)](https://www.linkedin.com/company/keploy/)
 [![YouTube](https://img.shields.io/badge/YouTube-%23FF0000.svg?style=for-the-badge&logo=YouTube&logoColor=white)](https://www.youtube.com/channel/UC6OTg7F4o0WkmNtSoob34lg)
 [![X](https://img.shields.io/badge/X-%231DA1F2.svg?style=for-the-badge&logo=X&logoColor=white)](https://x.com/Keployio)
@@ -44,17 +44,6 @@ Keploy n'enregistre pas seulement les appels d'API, mais également les appels d
 
 > 🐰 **Fun fact:** Keploy se teste lui-même ! Admirez notre superbe badge de couverture : [![Coverage Status](https://coveralls.io/repos/github/keploy/keploy/badge.svg?branch=main&kill_cache=1)](https://coveralls.io/github/keploy/keploy?branch=main&kill_cache=1) &nbsp;
 
-## 🚨 Ici pour le [générateur de tests unitaires](README-UnitGen.md) (ut-gen) ? 
-Keploy a récemment lancé le tout premier générateur de tests unitaires (ut-gen) au monde, implémentant le [Meta LLM research paper](https://arxiv.org/pdf/2402.09171), il comprend la sémantique du code et génère des tests unitaires pertinents, visant à :
-
-- **Automatiser la génération de tests unitaires (UTG)** : Générer rapidement des tests unitaires complets et réduire les tests manuels redondants.
-
-- **Améliorer les cas limites** : Étendre la portée des tests automatisés pour couvrir des scénarios complexes souvent oubliés.
-
-- **Augmenter la couverture de tests** : Assurer une couverture exhaustive à mesure que les bases de code grandissent.
-
-### 📜 Consultez le [README du générateur de tests unitaires](README-UnitGen.md) ! ✅
-
 ## 📘 Documentation !
 Maîtrisez Keploy grâce à la **[Documentation Keploy](https://keploy.io/docs/)**.
 
@@ -65,7 +54,7 @@ Maîtrisez Keploy grâce à la **[Documentation Keploy](https://keploy.io/docs/)
 Intégrez Keploy en installant l'agent localement. Aucun changement de code n'est requis.
 
 ```shell
-curl --silent -O -L https://keploy.io/install.sh && source install.sh
+source /dev/stdin <<<"$(curl -fsSL https://keploy.io/install.sh || echo 'echo Keploy installer download failed >&2; return 1')"
 ```
 
 ##  🎬 Enregistrer les cas de test
@@ -103,7 +92,7 @@ Configurez et lancez Keploy rapidement, aucune installation sur la machine local
 ## 🤔 Des questions?
 N'hésitez pas à nous contacter. Nous sommes là pour vous aider !
 
-[![Slack](https://img.shields.io/badge/Slack-4A154B?style=for-the-badge&logo=slack&logoColor=white)](https://join.slack.com/t/keploy/shared_invite/zt-357qqm9b5-PbZRVu3Yt2rJIa6ofrwWNg)
+[![Slack](https://img.shields.io/badge/Slack-4A154B?style=for-the-badge&logo=slack&logoColor=white)](https://join.slack.com/t/keploy/shared_invite/zt-3zcnuqfgl-WYK1NMhslVHsCtNcA1ULwA)
 [![LinkedIn](https://img.shields.io/badge/linkedin-%230077B5.svg?style=for-the-badge&logo=linkedin&logoColor=white)](https://www.linkedin.com/company/keploy/)
 [![YouTube](https://img.shields.io/badge/YouTube-%23FF0000.svg?style=for-the-badge&logo=YouTube&logoColor=white)](https://www.youtube.com/channel/UC6OTg7F4o0WkmNtSoob34lg)
 [![X](https://img.shields.io/badge/X-%231DA1F2.svg?style=for-the-badge&logo=X&logoColor=white)](https://x.com/Keployio)

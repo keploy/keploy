@@ -6,16 +6,29 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
-var teleURL = "https://telemetry.keploy.io/analytics"
+const defaultTeleURL = "https://telemetry.keploy.io/analytics"
+
+// teleURL resolves the telemetry sink at startup. KEPLOY_TELEMETRY_URL lets
+// local-dev point at a self-hosted receiver (e.g. http://localhost:3030/analytics).
+var teleURL = func() string {
+	if v := os.Getenv("KEPLOY_TELEMETRY_URL"); v != "" {
+		return v
+	}
+	return defaultTeleURL
+}()
 
 type Telemetry struct {
 	Enabled        bool
@@ -23,17 +36,29 @@ type Telemetry struct {
 	logger         *zap.Logger
 	InstallationID string
 	KeployVersion  string
+	Edition        string
 	GlobalMap      *sync.Map
 	client         *http.Client
-	mu             sync.Mutex // guards closed + inflight.Add to prevent Add/Wait race
+	mu             sync.Mutex // guards closed + inflight.Add + pingWg.Add to prevent Add/Wait race
 	inflight       sync.WaitGroup
 	inflightN      atomic.Int64
+	pingWg         sync.WaitGroup
 	closed         atomic.Bool
+
+	// Batched counters for high-frequency recording events.
+	// Instead of spawning a goroutine per event, these are incremented atomically
+	// and flushed periodically by a single background goroutine.
+	recordedTests atomic.Int64
+	recordedMocks atomic.Int64
+	flushOnce     sync.Once
+	flushDone     chan struct{} // closed when flush loop exits; initialized in NewTelemetry
+	closeCh       chan struct{} // signals the flush loop to stop
 }
 
 type Options struct {
 	Enabled        bool
 	Version        string
+	Edition        string
 	GlobalMap      *sync.Map
 	InstallationID string
 }
@@ -43,41 +68,113 @@ func NewTelemetry(logger *zap.Logger, opt Options) *Telemetry {
 	if gm == nil {
 		gm = &sync.Map{}
 	}
+	edition := strings.ToLower(strings.TrimSpace(opt.Edition))
+	if edition == "" {
+		edition = utils.CurrentEdition()
+	}
 	return &Telemetry{
 		Enabled:        opt.Enabled,
 		logger:         logger,
 		KeployVersion:  opt.Version,
+		Edition:        edition,
 		GlobalMap:      gm,
 		InstallationID: opt.InstallationID,
 		client:         &http.Client{Timeout: 2 * time.Second}, // matches Shutdown drain timeout
+		flushDone:      make(chan struct{}),
+		closeCh:        make(chan struct{}),
 	}
 }
 
+// pingInterval bounds how often a long-running process (for example keploy
+// agent) emits Ping heartbeats. Rate-limited to once per hour and deduplicated
+// process-wide so multiple GetService calls never spawn duplicate Ping loops.
+var (
+	pingInterval = time.Hour
+	nowFunc      = time.Now
+	pingGateMu   sync.Mutex
+	lastPingAt   time.Time
+)
+
+func currentPingInterval() time.Duration {
+	pingGateMu.Lock()
+	defer pingGateMu.Unlock()
+	return pingInterval
+}
+
+func currentNow() time.Time {
+	pingGateMu.Lock()
+	fn := nowFunc
+	pingGateMu.Unlock()
+	return fn()
+}
+
+func allowPing(now time.Time) bool {
+	pingGateMu.Lock()
+	defer pingGateMu.Unlock()
+	if !lastPingAt.IsZero() && now.Sub(lastPingAt) < pingInterval {
+		return false
+	}
+	lastPingAt = now
+	return true
+}
+
+// sendPingIfAllowed atomically verifies the Telemetry instance is still open,
+// consumes the process-wide ping rate-limit window, and reserves an inflight
+// slot so Shutdown() always drains the Ping instead of dropping it while
+// locking out concurrent Telemetry instances for the rest of pingInterval.
+func (tel *Telemetry) sendPingIfAllowed() bool {
+	targetURL := teleURL
+	if !tel.Enabled || !sendsTo(targetURL) {
+		return false
+	}
+	tel.mu.Lock()
+	if tel.closed.Load() {
+		tel.mu.Unlock()
+		return false
+	}
+	if !allowPing(currentNow().UTC()) {
+		tel.mu.Unlock()
+		return false
+	}
+	tel.inflight.Add(1)
+	tel.inflightN.Add(1)
+	tel.mu.Unlock()
+
+	tel.dispatchEvent(targetURL, "Ping", true)
+	return true
+}
+
 func (tel *Telemetry) Ping(ctx context.Context) {
-	if !tel.Enabled {
+	if !tel.Enabled || ctx.Err() != nil {
 		return
 	}
+	// Send the initial Ping synchronously (non-blocking HTTP dispatch, tracked
+	// on tel.inflight) before spawning the periodic loop so short-lived CLI
+	// invocations and concurrent Shutdown() calls never drop the sole allowed
+	// Ping for the window.
+	tel.sendPingIfAllowed()
+
+	interval := currentPingInterval()
+	tel.mu.Lock()
+	if tel.closed.Load() {
+		tel.mu.Unlock()
+		return
+	}
+	tel.pingWg.Add(1)
+	tel.mu.Unlock()
+
 	go func() {
-		ticker := time.NewTicker(5 * time.Minute)
+		defer tel.pingWg.Done()
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		select {
-		case <-ctx.Done():
-			return
-		default:
-			if tel.closed.Load() {
-				return
-			}
-			tel.SendTelemetry("Ping")
-		}
 		for {
-			if tel.closed.Load() {
-				return
-			}
 			select {
 			case <-ctx.Done():
 				return
+			case <-tel.closeCh:
+				return
 			case <-ticker.C:
-				tel.SendTelemetry("Ping")
+				tel.sendPingIfAllowed()
 			}
 		}
 	}()
@@ -93,17 +190,18 @@ func (tel *Telemetry) TestSetRun(success int, failure int, testSet string, runSt
 	tel.sendTracked("TestSetRun", dataMap)
 }
 
-func (tel *Telemetry) TestRun(success int, failure int, testSets int, runStatus string, metadata map[string]interface{}) {
+func (tel *Telemetry) TestRun(success int, failure int, testSets int, mocksConsumed int, runStatus string, metadata map[string]interface{}) {
 	dataMap := map[string]interface{}{
-		"Passed-Tests": success,
-		"Failed-Tests": failure,
-		"Test-Sets":    testSets,
-		"Run-Status":   runStatus,
+		"Passed-Tests":   success,
+		"Failed-Tests":   failure,
+		"Test-Sets":      testSets,
+		"Mocks-Consumed": mocksConsumed,
+		"Run-Status":     runStatus,
 	}
 	for k, v := range metadata {
 		dataMap[k] = v
 	}
-	tel.sendTracked("TestRun", dataMap)
+	tel.sendTracked(models.TeleEventTestRun, dataMap)
 }
 
 func (tel *Telemetry) MockTestRun(utilizedMocks int) {
@@ -111,6 +209,39 @@ func (tel *Telemetry) MockTestRun(utilizedMocks int) {
 		"Utilized-Mocks": utilizedMocks,
 	}
 	tel.sendTracked("MockTestRun", dataMap)
+}
+
+// RecordSessionCompleted fires at the end of any record session that
+// actually started recording (frame channels were created and data
+// flowed). status is "completed" for a clean exit (or user Ctrl+C)
+// and "aborted" for an error path that surfaced a stopReason. Record
+// always captures one test-set per invocation, so a test-set count is
+// intentionally omitted.
+func (tel *Telemetry) RecordSessionCompleted(testCount, mockCount int64, durationMs int64, status string, stopReason string) {
+	dataMap := map[string]interface{}{
+		"test_count":  testCount,
+		"mock_count":  mockCount,
+		"duration_ms": durationMs,
+		"status":      status,
+		// Categorized (low-cardinality) reason the session ended — powers the
+		// "where do record sessions get stuck" funnel. Raw reason text is not
+		// sent; hard crashes go to Sentry. See CategorizeStopReason.
+		"stop_reason": CategorizeStopReason(stopReason),
+	}
+	tel.sendTracked(models.TeleEventRecordSessionCompleted, dataMap)
+}
+
+// TestRunAborted fires when a replay (`keploy test`) invocation stops
+// gracefully BEFORE the normal TestRun summary is emitted — e.g. setup or
+// instrumentation failed before any test set ran. It carries the same
+// categorized stop_reason so the replay funnel can show where test runs die
+// on the way in. Not emitted on user interrupt or on a completed run.
+func (tel *Telemetry) TestRunAborted(stopReason string) {
+	dataMap := map[string]interface{}{
+		"status":      "aborted",
+		"stop_reason": CategorizeStopReason(stopReason),
+	}
+	tel.sendTracked(models.TeleEventTestRunAborted, dataMap)
 }
 
 func (tel *Telemetry) RecordedTestSuite(testSet string, testsTotal int, mockTotal map[string]int, metadata map[string]interface{}) {
@@ -130,14 +261,11 @@ func (tel *Telemetry) RecordedTestSuite(testSet string, testsTotal int, mockTota
 }
 
 func (tel *Telemetry) RecordedTestAndMocks() {
-	dataMap := map[string]interface{}{
-		"mocks": make(map[string]int),
+	if !tel.Enabled {
+		return
 	}
-	tel.SendTelemetry("RecordedTestAndMocks", dataMap)
-}
-
-func (tel *Telemetry) GenerateUT() {
-	tel.SendTelemetry("GenerateUT")
+	tel.recordedTests.Add(1)
+	tel.ensureFlushLoop()
 }
 
 func (tel *Telemetry) RecordedMocks(mockTotal map[string]int) {
@@ -152,10 +280,49 @@ func (tel *Telemetry) RecordedMocks(mockTotal map[string]int) {
 }
 
 func (tel *Telemetry) RecordedTestCaseMock(mockType string) {
-	dataMap := map[string]interface{}{
-		"mock": mockType,
+	if !tel.Enabled {
+		return
 	}
-	tel.SendTelemetry("RecordedTestCaseMock", dataMap)
+	tel.recordedMocks.Add(1)
+	tel.ensureFlushLoop()
+}
+
+// ensureFlushLoop starts a single background goroutine that periodically
+// flushes batched recording counters. This replaces the per-event goroutine
+// pattern that previously spawned thousands of goroutines under load.
+func (tel *Telemetry) ensureFlushLoop() {
+	tel.flushOnce.Do(func() {
+		go func() {
+			defer close(tel.flushDone)
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					tel.flushRecordingCounters()
+				case <-tel.closeCh:
+					tel.flushRecordingCounters() // final flush
+					return
+				}
+			}
+		}()
+	})
+}
+
+// flushRecordingCounters sends a single batched telemetry event with
+// accumulated test and mock counts, then resets the counters.
+// Uses sendTracked so Shutdown() waits for the HTTP request to complete.
+func (tel *Telemetry) flushRecordingCounters() {
+	tests := tel.recordedTests.Swap(0)
+	mocks := tel.recordedMocks.Swap(0)
+	if tests == 0 && mocks == 0 {
+		return
+	}
+	dataMap := map[string]interface{}{
+		"recorded_tests": tests,
+		"recorded_mocks": mocks,
+	}
+	tel.sendTracked("RecordedBatch", dataMap)
 }
 
 func (tel *Telemetry) SendTelemetry(eventType string, output ...map[string]interface{}) {
@@ -167,7 +334,8 @@ func (tel *Telemetry) sendTracked(eventType string, output ...map[string]interfa
 }
 
 func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[string]interface{}) {
-	if !tel.Enabled {
+	targetURL := teleURL
+	if !tel.Enabled || !sendsTo(targetURL) {
 		return
 	}
 
@@ -184,26 +352,51 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 		return
 	}
 
+	tel.dispatchEvent(targetURL, eventType, tracked, output...)
+}
+
+func (tel *Telemetry) dispatchEvent(targetURL, eventType string, tracked bool, output ...map[string]interface{}) {
 	event := models.TeleEvent{
 		EventType: eventType,
-		CreatedAt: time.Now().Unix(),
+		CreatedAt: currentNow().UTC().Unix(),
 	}
+	meta := make(map[string]interface{})
 	if len(output) > 0 && output[0] != nil {
-		event.Meta = output[0]
-	} else {
-		event.Meta = map[string]interface{}{}
+		for k, v := range output[0] {
+			if !isReservedMetaKey(k) {
+				meta[k] = v
+			}
+		}
+	}
+	if tel.GlobalMap != nil {
+		tel.GlobalMap.Range(func(key, value interface{}) bool {
+			if k, ok := key.(string); ok && !isReservedMetaKey(k) {
+				meta[k] = value
+			}
+			return true
+		})
+	}
+	// Attach raw environment and host facts without making any client-side
+	// internal/customer verdict. Here, before the goroutine, on a fresh map
+	// so caller maps are never mutated.
+	attachRawFacts(meta)
+	if bpfsafety.UnprotectedTrampolinesActive() {
+		meta["bpf_unprotected_trampolines"] = true
+	}
+	if bpfsafety.StaleTrampolineDetected() {
+		meta["bpf_stale_trampoline"] = true
 	}
 
-	tel.GlobalMap.Range(func(key, value interface{}) bool {
-		if k, ok := key.(string); ok {
-			event.Meta[k] = value
-		}
-		return true
-	})
-
+	edition := strings.ToLower(strings.TrimSpace(tel.Edition))
+	if edition == "" {
+		edition = utils.CurrentEdition()
+	}
 	event.InstallationID = tel.InstallationID
 	event.OS = runtime.GOOS
 	event.KeployVersion = tel.KeployVersion
+	event.Edition = edition
+	meta["edition"] = edition
+	event.Meta = meta
 	event.Arch = runtime.GOARCH
 
 	go func() {
@@ -216,27 +409,33 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 
 		func() {
 			defer func() { _ = recover() }()
-			event.IsCI, event.CIProvider = detectCI()
+			event.IsCI, event.CIProvider = detectCIOrInvoker()
 			event.GitRepo = detectGitRepo()
+			if hostSentinelPresentBounded() {
+				event.Meta[internalBoxSentinelKey] = true
+			}
 		}()
+
+		event.SentAt = currentNow().UTC().Format(time.RFC3339)
 
 		bin, err := marshalEvent(event)
 		if err != nil {
 			return
 		}
 
-		req, err := http.NewRequest(http.MethodPost, teleURL, bytes.NewBuffer(bin))
+		req, err := http.NewRequest(http.MethodPost, targetURL, bytes.NewBuffer(bin))
 		if err != nil {
 			return
 		}
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		utils.SetClientVersionHeadersFor(req.Header, event.KeployVersion, event.Edition)
 
 		resp, err := tel.client.Do(req)
 		if err != nil {
 			return
 		}
 		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}()
 }
 
@@ -244,12 +443,32 @@ func (tel *Telemetry) Shutdown() {
 	if !tel.Enabled {
 		return
 	}
+
+	// Flush remaining recording counters BEFORE setting closed,
+	// since sendTracked rejects events when closed is true.
+	tel.flushRecordingCounters()
+
 	tel.mu.Lock()
 	if !tel.closed.CompareAndSwap(false, true) {
 		tel.mu.Unlock()
 		return
 	}
 	tel.mu.Unlock()
+
+	// Signal the flush loop and any Ping ticker goroutines to exit.
+	close(tel.closeCh)
+
+	// Wait for Ping ticker goroutines to exit so Shutdown leaves no stray
+	// Ping loops racing against process exit or test cleanup.
+	tel.pingWg.Wait()
+
+	// Wait for the flush loop goroutine to finish so it doesn't leak.
+	// Uses a short timeout to avoid blocking shutdown if the loop never started.
+	select {
+	case <-tel.flushDone:
+	case <-time.After(500 * time.Millisecond):
+	}
+
 	if tel.inflightN.Load() == 0 {
 		return
 	}

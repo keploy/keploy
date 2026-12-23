@@ -2,37 +2,51 @@ package mapdb
 
 import (
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.uber.org/zap"
-	yamlLib "gopkg.in/yaml.v3"
+	"sort"
 )
 
 // EncodeMapping encodes a mapping structure into a YAML document
 func EncodeMapping(mapping *models.Mapping, logger *zap.Logger) ([]byte, error) {
-	yamlData, err := yamlLib.Marshal(mapping)
+	return EncodeMappingF(mapping, logger, yaml.FormatYAML)
+}
+
+func EncodeMappingF(mapping *models.Mapping, logger *zap.Logger, format yaml.Format) ([]byte, error) {
+	data, err := marshalMapping(format, mapping)
 	if err != nil {
-		logger.Error("failed to marshal mapping to yaml", zap.Error(err))
+		logger.Error("failed to marshal mapping", zap.Error(err))
 		return nil, err
 	}
-	return yamlData, nil
+	return data, nil
 }
 
 // DecodeMapping decodes YAML data into a mapping structure
 func DecodeMapping(yamlData []byte, logger *zap.Logger) (*models.Mapping, error) {
+	return DecodeMappingF(yamlData, logger, yaml.FormatYAML)
+}
+
+// DecodeMappingF decodes data, a mappings file in format, as
+// yaml.UnmarshalGeneric does: a YAML file in the layout keploy writes a few
+// test entries at a time (chunked.go).
+func DecodeMappingF(data []byte, logger *zap.Logger, format yaml.Format) (*models.Mapping, error) {
 	var mapping models.Mapping
-	err := yamlLib.Unmarshal(yamlData, &mapping)
+	if format != yaml.FormatJSON && decodeMappingYAML(data, &mapping) {
+		return &mapping, nil
+	}
+	err := yaml.UnmarshalGeneric(format, data, &mapping)
 	if err != nil {
-		logger.Error("failed to unmarshal yaml to mapping", zap.Error(err))
+		logger.Error("failed to unmarshal mapping data", zap.Error(err))
 		return nil, err
 	}
 	return &mapping, nil
 }
 
-// GetMappings converts models.Mapping to map[string][]string
-func GetMappings(mapping *models.Mapping, logger *zap.Logger) map[string][]string {
-	testMockMappings := make(map[string][]string)
+func GetMappings(mapping *models.Mapping, logger *zap.Logger) map[string][]models.MockEntry {
+	testMockMappings := make(map[string][]models.MockEntry)
 
-	for _, test := range mapping.Tests {
-		testMockMappings[test.ID] = test.Mocks.ToSlice()
+	for _, test := range mapping.TestCases {
+		testMockMappings[test.ID] = test.Mocks
 	}
 
 	logger.Debug("Converted mapping to test-mock mappings",
@@ -42,21 +56,29 @@ func GetMappings(mapping *models.Mapping, logger *zap.Logger) map[string][]strin
 	return testMockMappings
 }
 
-// CreateMappings converts map[string][]string to models.Mapping
-func CreateMappingStructure(testSetID string, testMockMappings map[string][]string, logger *zap.Logger) *models.Mapping {
+// CreateMappingStructure converts map[string][]models.MockEntry to models.Mapping
+func CreateMappingStructure(testSetID string, testMockMappings map[string][]models.MockEntry, logger *zap.Logger) *models.Mapping {
 	mapping := &models.Mapping{
 		Version:   string(models.V1Beta1),
 		Kind:      models.MappingKind,
 		TestSetID: testSetID,
 	}
 
-	// Convert the map to the structured format
-	for testName, mockNames := range testMockMappings {
-		test := models.Test{
+	// Sorted, because Go randomises map iteration and mappings.yaml is a recorded
+	// artifact that gets diffed, reviewed and committed. Without this every
+	// rewrite reshuffles `tests:` and produces a large diff with no content
+	// change. UpsertBatch already sorts its appends for the same reason.
+	testNames := make([]string, 0, len(testMockMappings))
+	for testName := range testMockMappings {
+		testNames = append(testNames, testName)
+	}
+	sort.Strings(testNames)
+
+	for _, testName := range testNames {
+		mapping.TestCases = append(mapping.TestCases, models.MappedTestCase{
 			ID:    testName,
-			Mocks: models.FromSlice(mockNames),
-		}
-		mapping.Tests = append(mapping.Tests, test)
+			Mocks: testMockMappings[testName],
+		})
 	}
 
 	return mapping

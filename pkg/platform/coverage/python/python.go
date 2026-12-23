@@ -4,6 +4,7 @@ package python
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/coverage"
+	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
@@ -37,10 +39,19 @@ func (p *Python) PreProcess(_ bool) (string, error) {
 	cmd := exec.Command("coverage")
 	err := cmd.Run()
 	if err != nil {
-		p.logger.Warn("coverage tool not found, skipping coverage caluclation. Please install coverage tool using 'pip install coverage'")
+		p.logger.Info("coverage tool not found, skipping coverage calculation. Please install coverage tool using 'pip install coverage'")
 		return p.cmd, err
 	}
-	createPyCoverageConfig(p.logger)
+	if err := createPyCoverageConfig(p.logger); err != nil {
+		if errors.Is(err, errNonStandaloneCoverageRC) {
+			p.logger.Warn(
+				"skipping .coveragerc update because .coveragerc is a symlink, hardlink, or non-regular file; Python coverage for this run may be empty until .coveragerc is replaced with a regular file",
+				zap.Error(err),
+			)
+		} else {
+			p.logger.Warn("skipping .coveragerc update; Python coverage for this run may be incomplete", zap.Error(err))
+		}
+	}
 
 	// Split the command into parts to handle environment variables and other prefixes
 	parts := strings.Fields(p.cmd)
@@ -58,7 +69,7 @@ func (p *Python) PreProcess(_ bool) (string, error) {
 		// Fallback to original behavior if executable not found as separate part
 		covCmd := fmt.Sprintf("%s -m coverage run", p.executable)
 		str := strings.Replace(p.cmd, p.executable, covCmd, 1)
-		p.logger.Debug("PreProcess command for Python coverage (fallback)", zap.String("command", str))
+		p.logger.Debug("PreProcess command for Python coverage (fallback)", zap.String("command", utils.RedactCommandLine(str)))
 		return str, nil
 	}
 
@@ -69,7 +80,7 @@ func (p *Python) PreProcess(_ bool) (string, error) {
 	newParts = append(newParts, parts[executableIndex+1:]...) // Add remaining parts
 
 	str := strings.Join(newParts, " ")
-	p.logger.Debug("PreProcess command for Python coverage", zap.String("command", str), zap.String("executable", p.executable))
+	p.logger.Debug("PreProcess command for Python coverage", zap.String("command", utils.RedactCommandLine(str)), zap.String("executable", p.executable))
 	return str, nil
 }
 
@@ -121,7 +132,7 @@ func (p *Python) GetCoverage() (models.TestCoverage, error) {
 		return testCov, fmt.Errorf("glob failed for .coverage.keploy.*: %w", err)
 	}
 	if len(matches) == 0 {
-		p.logger.Warn("no per-process .coverage files found – nothing to combine")
+		p.logger.Debug("no per-process .coverage files found – nothing to combine")
 		return testCov, nil
 	}
 

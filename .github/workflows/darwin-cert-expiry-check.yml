@@ -1,0 +1,42 @@
+name: macOS Signing Certificate Expiry Check
+
+on:
+  schedule:
+    # Weekly Monday 09:00 UTC check against the latest published macOS release
+    # binary so upcoming Developer ID leaf certificate expiry surfaces well
+    # ahead of any release cut without touching Apple signing secrets.
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# keploy's own CI: the keploy it runs marks its telemetry internal, out of the customer metrics.
+env:
+  KEPLOY_INTERNAL: "1"
+
+jobs:
+  check-darwin-cert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Inspect latest release macOS binary signing certificate
+        # This weekly check gates nothing, so FAIL_DAYS == WARN_DAYS == 60 makes
+        # the scheduled run fail loudly (triggering GitHub notification emails)
+        # once the certificate is within 60 days of expiry.
+        # Note: this inspects the last RELEASED darwin binary (releases/latest),
+        # so it lags a certificate renewal until the next release tag is cut.
+        env:
+          NOTARIZE_CERT_WARN_DAYS: "60"
+          NOTARIZE_CERT_FAIL_DAYS: "60"
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 5 \
+            https://github.com/keploy/keploy/releases/latest/download/keploy_darwin_arm64.tar.gz \
+            -o "$tmp/keploy_darwin_arm64.tar.gz"
+          tar -xzf "$tmp/keploy_darwin_arm64.tar.gz" -C "$tmp" keploy
+          bash .github/scripts/macos/notarize-darwin.sh check-macho-cert "$tmp/keploy"

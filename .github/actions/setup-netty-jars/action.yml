@@ -1,0 +1,46 @@
+name: setup-netty-jars
+description: "Restore or fetch the pinned Netty 4.1.118.Final JARs keyed on SHA256SUMS, with Retry-After backoff, Maven Central mirror fallback, and mandatory SHA-256 verification"
+
+# Netty JARs are platform-independent Java bytecode (~3.5 MiB total), so a
+# single Actions cache entry keyed on the SHA-256 of SHA256SUMS serves both
+# linux/amd64 and linux/arm64 runners and avoids hitting Maven Central's
+# HTTP 429 rate limits on GitHub-hosted runner IP pools.
+#
+# Like setup-java-maven, entries are saved under KEY-<suffix> and restored via
+# restore-keys: KEY- so concurrent matrix jobs never collide on cold cache saves
+# and a corrupt cache heals in one run instead of staying pinned for 7 days.
+#
+# Its tests (fetch-netty-jars.tests.sh) run in golangci-lint.yml.
+runs:
+  using: composite
+  steps:
+    - name: Compute pinned Netty JAR cache key
+      id: pin
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/fetch-netty-jars.sh" pin
+
+    - name: Restore pinned Netty JARs from Actions cache
+      id: cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.pin.outputs.dir }}
+        key: ${{ steps.pin.outputs.key }}
+        restore-keys: ${{ steps.pin.outputs.restore_prefix }}
+
+    - name: Verify cached Netty JARs or download with backoff
+      id: fetch
+      shell: bash
+      env:
+        NETTY_CACHE_MATCHED_KEY: ${{ steps.cache.outputs.cache-matched-key }}
+      run: bash "$GITHUB_ACTION_PATH/fetch-netty-jars.sh" fetch
+
+    # Only save after every JAR passed SHA-256 verification above.
+    # continue-on-error prevents a transient Actions cache service error from
+    # failing the job once verified JARs are already on disk.
+    - name: Save verified Netty JARs to Actions cache
+      if: steps.fetch.outputs.save == 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.pin.outputs.dir }}
+        key: ${{ steps.fetch.outputs.save_key }}
