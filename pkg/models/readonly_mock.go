@@ -153,7 +153,7 @@ func isReadOnlyMySQLMock(m *Mock) bool {
 	default:
 		return false
 	}
-	return isStrictReadOnlySQLSelect(query)
+	return isStrictReadOnlySQLSelect(query, true)
 }
 
 func isReadOnlyPostgresV3Mock(m *Mock) bool {
@@ -173,7 +173,7 @@ func isReadOnlyPostgresV3Mock(m *Mock) bool {
 	if q.Response == nil || q.Response.Error != nil || q.Response.CopyIn != nil || q.Response.CopyOut != nil {
 		return false
 	}
-	return isStrictReadOnlySQLSelect(q.SQLNormalized)
+	return isStrictReadOnlySQLSelect(q.SQLNormalized, false)
 }
 
 func isReadOnlyMongoMock(m *Mock) bool {
@@ -258,19 +258,19 @@ func mongoValueHasDisallowedStage(v any) bool {
 // precede '(' without invoking a function.
 var sqlNonFuncKeywords = map[string]bool{
 	"ALL": true, "AND": true, "ANY": true, "ARRAY": true, "AS": true,
-	"BETWEEN": true, "BIGINT": true, "BIT": true, "BOOLEAN": true, "BYTEA": true,
+	"BETWEEN": true, "BIGINT": true, "BIT": true, "BOOLEAN": true,
 	"CASE": true, "CAST": true, "CHAR": true, "CHARACTER": true,
 	"DATE": true, "DECIMAL": true, "DISTINCT": true, "DOUBLE": true,
 	"ELSE": true, "EXCEPT": true, "EXISTS": true, "EXTRACT": true,
 	"FETCH": true, "FILTER": true, "FLOAT": true, "FROM": true,
 	"GROUP": true, "HAVING": true, "ILIKE": true, "IN": true, "INT": true,
 	"INTEGER": true, "INTERSECT": true, "INTERVAL": true, "IS": true,
-	"JOIN": true, "JSON": true, "JSONB": true, "LIKE": true, "LIMIT": true,
+	"JOIN": true, "LIKE": true, "LIMIT": true,
 	"NOT": true, "NUMERIC": true, "OFFSET": true, "ON": true, "OR": true,
 	"ORDER": true, "OVER": true, "PARTITION": true, "PRECISION": true,
 	"REAL": true, "ROW": true, "SELECT": true, "SMALLINT": true, "SOME": true,
-	"TEXT": true, "THEN": true, "TIME": true, "TIMESTAMP": true,
-	"TIMESTAMPTZ": true, "UNION": true, "USING": true, "UUID": true,
+	"THEN": true, "TIME": true, "TIMESTAMP": true,
+	"TIMESTAMPTZ": true, "UNION": true, "USING": true,
 	"VALUES": true, "VARCHAR": true, "VARYING": true, "WHEN": true,
 	"WHERE": true, "WINDOW": true, "ZONE": true,
 }
@@ -304,7 +304,10 @@ var strictReadOnlySQLFunctions = map[string]bool{
 // FROM, no locking clauses, no SELECT INTO, no CALL/EXPLAIN/WITH/DML/DDL, no
 // TVF/LATERAL in FROM/JOIN) PLUS a strict allowlist on every function call
 // anywhere in the statement.
-func isStrictReadOnlySQLSelect(sql string) bool {
+func isStrictReadOnlySQLSelect(sql string, allowBackticks bool) bool {
+	if sqlHasRawLexerHazard(sql, allowBackticks) {
+		return false
+	}
 	if !isReadOnlySQLSelect(sql) {
 		return false
 	}
@@ -316,6 +319,100 @@ func isStrictReadOnlySQLSelect(sql string) bool {
 		return false
 	}
 	return sqlCallsOnlyAllowlistedPureFunctions(norm)
+}
+
+// sqlHasRawLexerHazard runs BEFORE normalizeSQLForReadCheck to reject raw SQL
+// constructs whose comment, quote, or operator semantics diverge between
+// PostgreSQL and MySQL/MariaDB:
+//   - '`' outside quotes when !allowBackticks (PostgreSQL operator char),
+//   - '#' outside quotes (PostgreSQL operator vs MySQL line comment),
+//   - ':=' outside quotes (MySQL session user-variable assignment),
+//   - '--' outside quotes not followed by whitespace/EOF, or containing bare
+//     '\r' not followed by '\n' (PostgreSQL CR comment termination vs MySQL),
+//   - '/*!', '/*M!', '/*m!' executable comments, or nested/unclosed '/*', and
+//   - backslashes or unclosed quotes inside '...', "...", or `...`.
+func sqlHasRawLexerHazard(sql string, allowBackticks bool) bool {
+	n := len(sql)
+	for i := 0; i < n; {
+		ch := sql[i]
+		if ch == '`' && !allowBackticks {
+			return true
+		}
+		if ch == '\'' || ch == '"' || ch == '`' {
+			quote := ch
+			i++
+			closed := false
+			for i < n {
+				if sql[i] == '\\' {
+					return true
+				}
+				if sql[i] == quote {
+					if i+1 < n && sql[i+1] == quote {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return true
+			}
+			continue
+		}
+		if ch == '#' {
+			return true
+		}
+		if ch == ':' && i+1 < n && sql[i+1] == '=' {
+			return true
+		}
+		if ch == '-' && i+1 < n && sql[i+1] == '-' {
+			if i+2 < n {
+				next := sql[i+2]
+				if next != ' ' && next != '\t' && next != '\n' && !(next == '\r' && i+3 < n && sql[i+3] == '\n') {
+					return true
+				}
+			}
+			i += 2
+			for i < n && sql[i] != '\n' {
+				if sql[i] == '\r' && (i+1 >= n || sql[i+1] != '\n') {
+					return true
+				}
+				i++
+			}
+			continue
+		}
+		if ch == '/' && i+1 < n && sql[i+1] == '*' {
+			if i+2 < n && sql[i+2] == '!' {
+				return true
+			}
+			if i+3 < n && (sql[i+2] == 'M' || sql[i+2] == 'm') && sql[i+3] == '!' {
+				return true
+			}
+			i += 2
+			closed := false
+			for i+1 < n {
+				if sql[i] == '/' && sql[i+1] == '*' {
+					// Reject nested block comment opener fail-closed.
+					return true
+				}
+				if sql[i] == '*' && sql[i+1] == '/' {
+					i += 2
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return true
+			}
+			continue
+		}
+		i++
+	}
+	return false
 }
 
 // sqlHasDollarQuoteOrSubqueryLockOutsideStrings fails closed on:
@@ -385,8 +482,12 @@ func sqlHasDollarQuoteOrSubqueryLockOutsideStrings(norm string) bool {
 			continue
 		}
 		if ch == '$' {
-			// Allow only pure ASCII positional parameters $[1-9][0-9]*; fail
-			// closed on $$, $tag$, non-ASCII $é$, or any other '$' token.
+			// Allow only standalone ASCII positional parameters $[1-9][0-9]*;
+			// fail closed on $$, $tag$, non-ASCII $é$, digit/ident-prefixed
+			// 1$1, or any $1(...) call-like form.
+			if i > 0 && (isSQLIdentPart(norm[i-1]) || norm[i-1] >= 0x80) {
+				return true
+			}
 			j := i + 1
 			if j >= n || norm[j] < '1' || norm[j] > '9' {
 				return true
@@ -395,6 +496,13 @@ func sqlHasDollarQuoteOrSubqueryLockOutsideStrings(norm string) bool {
 				j++
 			}
 			if j < n && (isSQLIdentPart(norm[j]) || norm[j] >= 0x80 || norm[j] == '$') {
+				return true
+			}
+			k := j
+			for k < n && norm[k] == ' ' {
+				k++
+			}
+			if k < n && norm[k] == '(' {
 				return true
 			}
 			words = append(words, "")
@@ -415,6 +523,9 @@ func sqlHasDollarQuoteOrSubqueryLockOutsideStrings(norm string) bool {
 		i++
 	}
 	for i := 0; i < len(words); i++ {
+		if words[i] == "INTO" || words[i] == "UESCAPE" {
+			return true
+		}
 		if words[i] == "FOR" {
 			if i+1 < len(words) && (words[i+1] == "UPDATE" || words[i+1] == "SHARE") {
 				return true
@@ -437,7 +548,8 @@ func sqlCallsOnlyAllowlistedPureFunctions(norm string) bool {
 	n := len(norm)
 	for i := 0; i < n; {
 		ch := norm[i]
-		// Skip single-quoted string literals.
+		// Skip single-quoted string literals, but fail closed if immediately
+		// followed by '(' (e.g. Postgres U&"fn" UESCAPE '!' (...)).
 		if ch == '\'' {
 			i++
 			for i < n {
@@ -454,6 +566,13 @@ func sqlCallsOnlyAllowlistedPureFunctions(norm string) bool {
 					break
 				}
 				i++
+			}
+			j := i
+			for j < n && norm[j] == ' ' {
+				j++
+			}
+			if j < n && norm[j] == '(' {
+				return false
 			}
 			continue
 		}
@@ -486,12 +605,29 @@ func sqlCallsOnlyAllowlistedPureFunctions(norm string) bool {
 			}
 			continue
 		}
+		if (ch >= '0' && ch <= '9') || ch == '$' {
+			for i < n && ((norm[i] >= '0' && norm[i] <= '9') || norm[i] == '$') {
+				i++
+			}
+			j := i
+			for j < n && norm[j] == ' ' {
+				j++
+			}
+			if j < n && norm[j] == '(' {
+				return false
+			}
+			continue
+		}
 		if isSQLIdentStart(ch) {
 			start := i
 			hasDot := false
+			hasNonASCII := false
 			for i < n && (isSQLIdentPart(norm[i]) || norm[i] == '.') {
 				if norm[i] == '.' {
 					hasDot = true
+				}
+				if norm[i] >= 0x80 {
+					hasNonASCII = true
 				}
 				i++
 			}
@@ -501,8 +637,13 @@ func sqlCallsOnlyAllowlistedPureFunctions(norm string) bool {
 				j++
 			}
 			if j < n && norm[j] == '(' {
-				// Reject schema-qualified function calls (including spaced "public . count(...)").
-				if hasDot {
+				// Reject schema-qualified calls (including spaced "public . count(...)"),
+				// non-ASCII function identifiers (prevents Unicode ToUpper spoofing like
+				// U+017F "ſum" -> "SUM"), and digit-prefixed MySQL identifiers ("1count(...)").
+				if hasDot || hasNonASCII {
+					return false
+				}
+				if start > 0 && ((norm[start-1] >= '0' && norm[start-1] <= '9') || norm[start-1] == '$') {
 					return false
 				}
 				k := start - 1
@@ -525,7 +666,7 @@ func sqlCallsOnlyAllowlistedPureFunctions(norm string) bool {
 }
 
 func isSQLIdentStart(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80
 }
 
 func isSQLIdentPart(b byte) bool {

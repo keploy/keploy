@@ -314,6 +314,10 @@ type TestResult struct {
 	// not uniquely pair each answer with its test. When true, the test is
 	// labeled "order assumed": not failed, and not counted as proven.
 	OrderAssumed bool `json:"order_assumed,omitempty" yaml:"order_assumed,omitempty" bson:"order_assumed,omitempty"`
+	// MappingNotice carries a one-line informational note when a hand-edited
+	// test absent from mappings.yaml was answered from the whole test set; it
+	// does not change the test's status or introduce a new verdict.
+	MappingNotice string `json:"mapping_notice,omitempty" yaml:"mapping_notice,omitempty" bson:"mapping_notice,omitempty"`
 }
 
 // AppliedTransform records one declarative replay transform applied during a
