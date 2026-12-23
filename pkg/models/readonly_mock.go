@@ -509,19 +509,6 @@ func sqlHasDollarQuoteOrSubqueryLockOutsideStrings(norm string) bool {
 			i = j
 			continue
 		}
-		if (ch >= '0' && ch <= '9') || ch == '$' {
-			for i < n && ((norm[i] >= '0' && norm[i] <= '9') || norm[i] == '$') {
-				i++
-			}
-			j := i
-			for j < n && norm[j] == ' ' {
-				j++
-			}
-			if j < n && norm[j] == '(' {
-				return false
-			}
-			continue
-		}
 		if isSQLIdentStart(ch) {
 			start := i
 			for i < n && (isSQLIdentStart(norm[i]) || (norm[i] >= '0' && norm[i] <= '9')) {
@@ -656,7 +643,7 @@ func sqlCallsOnlyAllowlistedPureFunctions(norm string) bool {
 				if hasDot || hasNonASCII {
 					return false
 				}
-				if start > 0 && norm[start-1] >= '0' && norm[start-1] <= '9' {
+				if start > 0 && ((norm[start-1] >= '0' && norm[start-1] <= '9') || norm[start-1] == '$') {
 					return false
 				}
 				k := start - 1
