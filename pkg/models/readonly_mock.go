@@ -258,19 +258,19 @@ func mongoValueHasDisallowedStage(v any) bool {
 // precede '(' without invoking a function.
 var sqlNonFuncKeywords = map[string]bool{
 	"ALL": true, "AND": true, "ANY": true, "ARRAY": true, "AS": true,
-	"BETWEEN": true, "BIGINT": true, "BIT": true, "BOOLEAN": true, "BYTEA": true,
+	"BETWEEN": true, "BIGINT": true, "BIT": true, "BOOLEAN": true,
 	"CASE": true, "CAST": true, "CHAR": true, "CHARACTER": true,
 	"DATE": true, "DECIMAL": true, "DISTINCT": true, "DOUBLE": true,
 	"ELSE": true, "EXCEPT": true, "EXISTS": true, "EXTRACT": true,
 	"FETCH": true, "FILTER": true, "FLOAT": true, "FROM": true,
 	"GROUP": true, "HAVING": true, "ILIKE": true, "IN": true, "INT": true,
 	"INTEGER": true, "INTERSECT": true, "INTERVAL": true, "IS": true,
-	"JOIN": true, "JSON": true, "JSONB": true, "LIKE": true, "LIMIT": true,
+	"JOIN": true, "LIKE": true, "LIMIT": true,
 	"NOT": true, "NUMERIC": true, "OFFSET": true, "ON": true, "OR": true,
 	"ORDER": true, "OVER": true, "PARTITION": true, "PRECISION": true,
 	"REAL": true, "ROW": true, "SELECT": true, "SMALLINT": true, "SOME": true,
-	"TEXT": true, "THEN": true, "TIME": true, "TIMESTAMP": true,
-	"TIMESTAMPTZ": true, "UNION": true, "USING": true, "UUID": true,
+	"THEN": true, "TIME": true, "TIMESTAMP": true,
+	"TIMESTAMPTZ": true, "UNION": true, "USING": true,
 	"VALUES": true, "VARCHAR": true, "VARYING": true, "WHEN": true,
 	"WHERE": true, "WINDOW": true, "ZONE": true,
 }
@@ -336,6 +336,11 @@ func sqlHasRawLexerHazard(sql string, allowBackticks bool) bool {
 	for i := 0; i < n; {
 		ch := sql[i]
 		if ch == '`' && !allowBackticks {
+			return true
+		}
+		if ch == '$' && allowBackticks {
+			// MySQL/MariaDB have no $1 positional parameters; '$' outside quotes
+			// can form unquoted UDF names such as 1$1(...) or $1(...).
 			return true
 		}
 		if ch == '\'' || ch == '"' || ch == '`' {
@@ -482,8 +487,12 @@ func sqlHasDollarQuoteOrSubqueryLockOutsideStrings(norm string) bool {
 			continue
 		}
 		if ch == '$' {
-			// Allow only pure ASCII positional parameters $[1-9][0-9]*; fail
-			// closed on $$, $tag$, non-ASCII $é$, or any other '$' token.
+			// Allow only standalone ASCII positional parameters $[1-9][0-9]*;
+			// fail closed on $$, $tag$, non-ASCII $é$, digit/ident-prefixed
+			// 1$1, or any $1(...) call-like form.
+			if i > 0 && (isSQLIdentPart(norm[i-1]) || norm[i-1] >= 0x80) {
+				return true
+			}
 			j := i + 1
 			if j >= n || norm[j] < '1' || norm[j] > '9' {
 				return true
@@ -494,8 +503,28 @@ func sqlHasDollarQuoteOrSubqueryLockOutsideStrings(norm string) bool {
 			if j < n && (isSQLIdentPart(norm[j]) || norm[j] >= 0x80 || norm[j] == '$') {
 				return true
 			}
+			k := j
+			for k < n && norm[k] == ' ' {
+				k++
+			}
+			if k < n && norm[k] == '(' {
+				return true
+			}
 			words = append(words, "")
 			i = j
+			continue
+		}
+		if (ch >= '0' && ch <= '9') || ch == '$' {
+			for i < n && ((norm[i] >= '0' && norm[i] <= '9') || norm[i] == '$') {
+				i++
+			}
+			j := i
+			for j < n && norm[j] == ' ' {
+				j++
+			}
+			if j < n && norm[j] == '(' {
+				return false
+			}
 			continue
 		}
 		if isSQLIdentStart(ch) {
@@ -583,6 +612,19 @@ func sqlCallsOnlyAllowlistedPureFunctions(norm string) bool {
 					i++
 					break
 				}
+				i++
+			}
+			j := i
+			for j < n && norm[j] == ' ' {
+				j++
+			}
+			if j < n && norm[j] == '(' {
+				return false
+			}
+			continue
+		}
+		if (ch >= '0' && ch <= '9') || ch == '$' {
+			for i < n && ((norm[i] >= '0' && norm[i] <= '9') || norm[i] == '$') {
 				i++
 			}
 			j := i

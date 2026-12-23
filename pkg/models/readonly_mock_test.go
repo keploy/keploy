@@ -425,6 +425,11 @@ func TestIsReadOnlyDataMock_HTTPConditionsFailClosed(t *testing.T) {
 		{"unicode_long_s_coalesce_spoof", "SELECT coale\u017fce(id, 0) FROM orders"},
 		{"mysql_digit_prefix_count_spoof", "SELECT 1count(id) FROM orders"},
 		{"mysql_digit_prefix_sum_spoof", "SELECT 0sum(id) FROM orders"},
+		{"mysql_digit_dollar_udf", "SELECT 1$1(id) FROM orders"},
+		{"dollar_param_as_udf", "SELECT $1(id) FROM orders"},
+		{"dollar_param_spaced_udf", "SELECT $1 (id) FROM orders"},
+		{"type_name_bytea_udf", "SELECT bytea(id) FROM orders"},
+		{"type_name_jsonb_udf", "SELECT jsonb(id) FROM orders"},
 	} {
 		if IsReadOnlyDataMock(makePGQueryMock("pg-"+tc.name, tc.sql)) {
 			t.Fatalf("PostgresV3 %s (%q) must NOT be read-only", tc.name, tc.sql)
@@ -432,6 +437,9 @@ func TestIsReadOnlyDataMock_HTTPConditionsFailClosed(t *testing.T) {
 		if IsReadOnlyDataMock(makeMySQLQueryMock("mysql-"+tc.name, tc.sql)) {
 			t.Fatalf("MySQL %s (%q) must NOT be read-only", tc.name, tc.sql)
 		}
+	}
+	if !IsReadOnlyDataMock(makePGQueryMock("pg-cast-text-uuid", "SELECT CAST(id AS TEXT), CAST(id AS UUID) FROM orders WHERE id = $1")) {
+		t.Fatal("PostgresV3 CAST(id AS TEXT/UUID) with $1 should remain read-only")
 	}
 	// PostgreSQL backtick is an operator char, NOT an identifier quote: fail closed
 	// for PostgresV3 while still allowing MySQL backtick-quoted identifiers.
