@@ -93,38 +93,43 @@ func hasOnDiskTestSetDir(basePath, testSetID string) bool {
 // not already running a learn round, triggers either the registered
 // LegacyMigrationHook or an automatic in-place learn pass so existing
 // recordings upgrade cleanly without a manual re-record.
-func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, testRunID string, effectiveKeepAlive bool) {
+//
+// Returns true when the user stopped the automatic learn pass (e.g. Ctrl+C /
+// context cancellation not caused by a kept app exit) so the caller can write
+// a USER_ABORT ("stopped by user") report instead of falling through to
+// RunTestSet on an already-cancelled context (which leaves NO_REPORT).
+func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, testRunID string, effectiveKeepAlive bool) (abortedByUser bool) {
 	if r == nil || r.config == nil || r.config.Test.Learn || r.config.Test.AutoReplay || r.mappingDB == nil {
-		return
+		return false
 	}
 	if r.migratedSets == nil {
 		r.migratedSets = make(map[string]bool)
 	}
 	if r.migratedSets[testSetID] {
-		return
+		return false
 	}
 	mr, ok := r.mappingDB.(mappingReader)
 	if !ok {
-		return
+		return false
 	}
 	m, err := mr.GetMapping(ctx, testSetID)
 	if err != nil {
-		return
+		return false
 	}
 	if m == nil {
 		if !r.instrument || !hasOnDiskMocksFile(r.config.Path, testSetID) || hasLegacyMigrationMarker(r.config.Path, testSetID) {
-			return
+			return false
 		}
 	} else {
 		if (m.WasRecordedWith(models.RecordedWithS12Routing) || m.WasRecordedWith(models.RecordedWithProvenMigrated)) && !hasUnsettledConcurrentGroups(m) {
-			return
+			return false
 		}
 		// A mockless on-disk test set (e.g. recorded with --disableAutoReplay
 		// so mappings.yaml exists without s12-routing, and no mocks file exists
 		// on disk) has no mocks to learn or migrate; running a second pass of
 		// the app would only duplicate side-effects such as clock reads.
 		if hasOnDiskTestSetDir(r.config.Path, testSetID) && !hasOnDiskMocksFile(r.config.Path, testSetID) {
-			return
+			return false
 		}
 	}
 	r.migratedSets[testSetID] = true
@@ -132,11 +137,16 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 	if hook := registeredLegacyMigrationHook(); hook != nil {
 		r.logger.Info("migrating legacy test-set via registered auto-learn migration hook",
 			zap.String("test-set", testSetID))
-		if err := hook(ctx, testSetID); err != nil {
+		err := hook(ctx, testSetID)
+		if stoppedByItsUser(ctx) {
+			delete(r.migratedSets, testSetID)
+			return true
+		}
+		if err != nil {
 			r.logger.Warn("legacy test-set migration hook failed; continuing with exact replay",
 				zap.String("test-set", testSetID),
 				zap.Error(err))
-			return
+			return false
 		}
 		if m == nil {
 			if after, afterErr := mr.GetMapping(ctx, testSetID); afterErr == nil && after == nil {
@@ -147,7 +157,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 				}
 			}
 		}
-		return
+		return false
 	}
 
 	r.logger.Info("upgrading unmarked legacy test-set via automatic learn pass",
@@ -169,6 +179,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 	prevIgnored := r.totalTestIgnored
 	prevTimeTaken := r.totalTestTimeTaken
 	prevSetRefusal := r.setRefusal
+	prevCompleteReport, hadCompleteReport := r.completeTestReport[testSetID]
 	prevConsumed := map[string]struct{}(nil)
 	if r.consumedMockNames != nil {
 		prevConsumed = make(map[string]struct{}, len(r.consumedMockNames))
@@ -212,13 +223,21 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 		r.totalTestIgnored = prevIgnored
 		r.totalTestTimeTaken = prevTimeTaken
 		r.setRefusal = prevSetRefusal
+		if hadCompleteReport {
+			if r.completeTestReport == nil {
+				r.completeTestReport = make(map[string]TestReportVerdict)
+			}
+			r.completeTestReport[testSetID] = prevCompleteReport
+		} else if r.completeTestReport != nil {
+			delete(r.completeTestReport, testSetID)
+		}
 		r.consumedMockNames = prevConsumed
 		r.completeTestReportMu.Unlock()
 		r.mockMismatchFailures.restore(prevFailures)
 		r.keptInside.restore(prevKept)
 
 		if r.reportDB != nil {
-			r.reportDB.ClearTestCaseResults(ctx, learnRunID, testSetID)
+			r.reportDB.ClearTestCaseResults(context.WithoutCancel(ctx), learnRunID, testSetID)
 		}
 		if r.config.Path != "" && filepath.Base(learnRunID) == learnRunID {
 			_ = os.RemoveAll(filepath.Join(r.config.Path, "reports", learnRunID))
@@ -247,6 +266,13 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 	migrateOut := utils.NewChildOutputTail(16 << 10)
 	migrateCtx := utils.WithChildOutputCapture(utils.WithSuppressChildOutput(ctx), migrateOut)
 	learnStatus, learnErr := runSet(migrateCtx, testSetID, learnRunID, effectiveKeepAlive)
+	if stoppedByItsUser(ctx) {
+		delete(r.migratedSets, testSetID)
+		r.logger.Info("automatic legacy learn pass stopped by user; skipping proven-migrated stamp",
+			zap.String("test-set", testSetID),
+			zap.String("status", string(learnStatus)))
+		return true
+	}
 	if learnErr != nil || r.setInternalErr != nil || learnStatus != models.TestSetStatusPassed || !r.setLearnPersisted {
 		fields := []zap.Field{
 			zap.String("test-set", testSetID),
@@ -259,7 +285,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 			fields = append(fields, zap.String("app_output", tail))
 		}
 		r.logger.Warn("automatic legacy learn pass did not pass and persist cleanly; skipping proven-migrated stamp and continuing with replay", fields...)
-		return
+		return false
 	}
 
 	// For a legacy recording without mappings.yaml: if settled concurrent
@@ -270,7 +296,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 	// subsequent `keploy test` processes never re-run Learn mode.
 	if m == nil {
 		if r.setSharesWrittenToDisk {
-			return
+			return false
 		}
 		markerPath := filepath.Join(r.config.Path, testSetID, legacyMigrationMarkerName)
 		if err := writeLegacyMigrationMarker(r.config.Path, testSetID); err != nil {
@@ -278,26 +304,26 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 				r.logger.Info("could not write legacy migration marker (read-only filesystem); continuing with replay",
 					zap.String("test-set", testSetID),
 					zap.String("file", markerPath))
-				return
+				return false
 			}
 			r.logger.Debug("failed to write legacy migration marker for mappingless test-set",
 				zap.String("test-set", testSetID),
 				zap.Error(err))
-			return
+			return false
 		}
 		if r.config.Path != "" {
 			r.logger.Info("wrote legacy migration marker on disk",
 				zap.String("test-set", testSetID),
 				zap.String("file", markerPath))
 		}
-		return
+		return false
 	}
 
 	// If m already carried RecordedWithS12Routing or RecordedWithProvenMigrated
 	// (we ran only to settle unsettled concurrent groups), keep its existing
 	// recordedWith mark intact.
 	if m.WasRecordedWith(models.RecordedWithS12Routing) || m.WasRecordedWith(models.RecordedWithProvenMigrated) {
-		return
+		return false
 	}
 
 	mapPath := filepath.Join(r.config.Path, testSetID, "mappings.yaml")
@@ -311,17 +337,17 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 				r.logger.Info("could not stamp mappings.yaml with proven-migrated (read-only filesystem); continuing with replay",
 					zap.String("test-set", testSetID),
 					zap.String("file", mapPath))
-				return
+				return false
 			}
 			r.logger.Debug("failed to stamp migrated test-set mappings.yaml via MarkRecordedWith",
 				zap.String("test-set", testSetID),
 				zap.Error(err))
-			return
+			return false
 		}
 		r.logger.Info("updated mappings.yaml on disk with proven-migrated stamp",
 			zap.String("test-set", testSetID),
 			zap.String("file", mapPath))
-		return
+		return false
 	}
 	if cur, curErr := mr.GetMapping(ctx, testSetID); curErr == nil && cur != nil {
 		m = cur
@@ -337,14 +363,43 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 			r.logger.Info("could not stamp mappings.yaml with proven-migrated (read-only filesystem); continuing with replay",
 				zap.String("test-set", testSetID),
 				zap.String("file", mapPath))
-			return
+			return false
 		}
 		r.logger.Debug("failed to stamp migrated test-set mappings.yaml",
 			zap.String("test-set", testSetID),
 			zap.Error(err))
-		return
+		return false
 	}
 	r.logger.Info("updated mappings.yaml on disk with proven-migrated stamp",
 		zap.String("test-set", testSetID),
 		zap.String("file", mapPath))
+	return false
+}
+
+// recordInterruptedLegacyMigrationAbort writes a USER_ABORT ("stopped by user")
+// test report for testSetID when the user stops an unmarked legacy recording's
+// automatic learn pass (e.g. via Ctrl+C), instead of falling through to
+// RunTestSet on an already-cancelled context and leaving NO_REPORT.
+func (r *Replayer) recordInterruptedLegacyMigrationAbort(ctx context.Context, testSetID, testRunID string) models.TestSetStatus {
+	if r != nil {
+		cmdUsed := ""
+		if r.config != nil {
+			cmdUsed = r.config.Test.CmdUsed
+		}
+		abortReport := &models.TestReport{
+			Version:       models.GetVersion(),
+			TestSet:       testSetID,
+			Status:        string(models.TestSetStatusUserAbort),
+			FailureReason: "stopped by user",
+			CmdUsed:       cmdUsed,
+			Proven:        true,
+		}
+		r.noteSetEnd(abortReport)
+		if r.reportDB != nil {
+			if repErr := r.reportDB.InsertReport(context.WithoutCancel(ctx), testRunID, testSetID, abortReport); repErr != nil {
+				utils.LogError(r.logger, repErr, "failed to insert user-abort report after interrupted legacy learn pass")
+			}
+		}
+	}
+	return models.TestSetStatusUserAbort
 }

@@ -563,3 +563,195 @@ spec:
 		t.Fatalf("expected one-line INFO notice naming testSetID=test-set-legacy-pg-lits and mocks=1; got logs=%v", obsLogs.All())
 	}
 }
+
+// Ctrl+C during the automatic learn pass of an unmarked legacy recording must
+// report USER_ABORT ("stopped by user") instead of falling through to RunTestSet
+// on a cancelled context and leaving NO_REPORT, and must not stamp the set as
+// migrated.
+func TestMaybeMigrateLegacyTestSet_UserAbortReturnsTrueAndDoesNotStamp(t *testing.T) {
+	keployDir := t.TempDir()
+	setDir := filepath.Join(keployDir, "test-set-0")
+	if err := os.MkdirAll(setDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(setDir, "mocks.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: Http\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := config.New()
+	cfg.Path = keployDir
+	r := &Replayer{
+		logger:             zap.NewNop(),
+		config:             cfg,
+		mappingDB:          &shMappingDB{prMappingDB: &prMappingDB{}, mapping: nil},
+		instrument:         true,
+		completeTestReport: map[string]TestReportVerdict{},
+	}
+	r.legacyLearnRunner = func(context.Context, string, string, bool) (models.TestSetStatus, error) {
+		r.completeTestReportMu.Lock()
+		r.completeTestReport["test-set-0"] = TestReportVerdict{total: 1, failed: 1}
+		r.completeTestReportMu.Unlock()
+		cancel()
+		return models.TestSetStatusUserAbort, context.Canceled
+	}
+	aborted := r.maybeMigrateLegacyTestSet(ctx, "test-set-0", "run-abort", false)
+	if !aborted {
+		t.Fatal("maybeMigrateLegacyTestSet returned aborted=false on Ctrl+C, want true")
+	}
+	if hasLegacyMigrationMarker(keployDir, "test-set-0") {
+		t.Fatal("interrupted learn pass must not write .proven-migrated marker")
+	}
+	if r.migratedSets["test-set-0"] {
+		t.Fatal("interrupted learn pass must clear in-memory migratedSets entry")
+	}
+	if _, leaked := r.completeTestReport["test-set-0"]; leaked {
+		t.Fatal("interrupted learn pass must restore completeTestReport map")
+	}
+
+	// Recording the abort writes a real USER_ABORT ("stopped by user") report
+	// even though ctx is already cancelled (never NO_REPORT) and records
+	// r.setEnd for tellSetEnd.
+	var inserted *models.TestReport
+	r.reportDB = &stubAbortReportDB{onInsert: func(rep *models.TestReport) { inserted = rep }}
+	status := r.recordInterruptedLegacyMigrationAbort(ctx, "test-set-0", "run-abort")
+	if status != models.TestSetStatusUserAbort {
+		t.Fatalf("status = %s, want %s", status, models.TestSetStatusUserAbort)
+	}
+	if inserted == nil {
+		t.Fatal("expected USER_ABORT report to be inserted, got nil (NO_REPORT)")
+	}
+	if inserted.Status != string(models.TestSetStatusUserAbort) {
+		t.Fatalf("report.Status = %q, want %q", inserted.Status, models.TestSetStatusUserAbort)
+	}
+	if inserted.FailureReason != "stopped by user" {
+		t.Fatalf("report.FailureReason = %q, want %q", inserted.FailureReason, "stopped by user")
+	}
+	if inserted.TestSet != "test-set-0" {
+		t.Fatalf("report.TestSet = %q, want test-set-0", inserted.TestSet)
+	}
+	if r.setEnd == nil || r.setEnd.Status != models.TestSetStatusUserAbort || r.setEnd.Why != "stopped by user" {
+		t.Fatalf("r.setEnd = %+v, want Status=USER_ABORT Why=\"stopped by user\"", r.setEnd)
+	}
+}
+
+// Non-user cancellations (deadline exceeded, kept-app exit cause, or a live
+// context whose inner RunTestSet returned USER_ABORT after a container exit)
+// must NOT be misclassified as a user Ctrl+C abort.
+func TestMaybeMigrateLegacyTestSet_NonUserAbortCausesReturnFalse(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func() (context.Context, func(), models.TestSetStatus, error)
+	}{
+		{
+			name: "deadline_exceeded",
+			setup: func() (context.Context, func(), models.TestSetStatus, error) {
+				ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				return ctx, cancel, models.TestSetStatusFailed, context.DeadlineExceeded
+			},
+		},
+		{
+			name: "kept_app_exit",
+			setup: func() (context.Context, func(), models.TestSetStatus, error) {
+				ctx, cancel := context.WithCancelCause(context.Background())
+				cancel(models.AppError{AppErrorType: models.ErrAppStopped, Err: errors.New("app crashed")})
+				return ctx, func() {}, models.TestSetStatusFailed, context.Canceled
+			},
+		},
+		{
+			name: "live_ctx_inner_user_abort",
+			setup: func() (context.Context, func(), models.TestSetStatus, error) {
+				return context.Background(), func() {}, models.TestSetStatusUserAbort, nil
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			keployDir := t.TempDir()
+			setDir := filepath.Join(keployDir, "test-set-0")
+			if err := os.MkdirAll(setDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(setDir, "mocks.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: Generic\nname: mock-0\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cleanup, st, runErr := tc.setup()
+			defer cleanup()
+			cfg := config.New()
+			cfg.Path = keployDir
+			r := &Replayer{
+				logger:     zap.NewNop(),
+				config:     cfg,
+				mappingDB:  &shMappingDB{prMappingDB: &prMappingDB{}, mapping: nil},
+				instrument: true,
+			}
+			r.legacyLearnRunner = func(context.Context, string, string, bool) (models.TestSetStatus, error) {
+				return st, runErr
+			}
+			if aborted := r.maybeMigrateLegacyTestSet(ctx, "test-set-0", "run-"+tc.name, false); aborted {
+				t.Fatalf("%s: maybeMigrateLegacyTestSet returned aborted=true, want false", tc.name)
+			}
+		})
+	}
+}
+
+// A registered LegacyMigrationHook interrupted by Ctrl+C must return
+// aborted=true and never write .proven-migrated — even when the hook returns
+// nil after cancellation.
+func TestMaybeMigrateLegacyTestSet_HookUserAbortNilAndErr(t *testing.T) {
+	for _, hookErr := range []error{nil, context.Canceled} {
+		name := "nil_err"
+		if hookErr != nil {
+			name = "canceled_err"
+		}
+		t.Run(name, func(t *testing.T) {
+			keployDir := t.TempDir()
+			setDir := filepath.Join(keployDir, "test-set-0")
+			if err := os.MkdirAll(setDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(setDir, "mocks.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: Generic\nname: mock-0\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			unreg := RegisterLegacyMigrationHook(func(context.Context, string) error {
+				cancel()
+				return hookErr
+			})
+			t.Cleanup(unreg)
+
+			cfg := config.New()
+			cfg.Path = keployDir
+			r := &Replayer{
+				logger:     zap.NewNop(),
+				config:     cfg,
+				mappingDB:  &shMappingDB{prMappingDB: &prMappingDB{}, mapping: nil},
+				instrument: true,
+			}
+			if aborted := r.maybeMigrateLegacyTestSet(ctx, "test-set-0", "run-hook", false); !aborted {
+				t.Fatalf("hook (%s): aborted=false, want true", name)
+			}
+			if hasLegacyMigrationMarker(keployDir, "test-set-0") {
+				t.Fatalf("hook (%s): must not write .proven-migrated marker on Ctrl+C", name)
+			}
+			if r.migratedSets["test-set-0"] {
+				t.Fatalf("hook (%s): must clear in-memory migratedSets entry on Ctrl+C", name)
+			}
+		})
+	}
+}
+
+type stubAbortReportDB struct {
+	ReportDB
+	onInsert func(*models.TestReport)
+}
+
+func (s *stubAbortReportDB) InsertReport(ctx context.Context, _, _ string, rep *models.TestReport) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.onInsert != nil {
+		s.onInsert(rep)
+	}
+	return nil
+}

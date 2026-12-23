@@ -1586,8 +1586,13 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			// makes one tells its end hooks no earlier set's shares.
 			r.exact = nil
 			r.finalAttempt = true
-			r.maybeMigrateLegacyTestSet(ctx, testSet, testRunID, effectiveKeepAlive)
-			testSetStatus, err := r.RunTestSet(ctx, testSet, testRunID, effectiveKeepAlive)
+			var testSetStatus models.TestSetStatus
+			var err error
+			if r.maybeMigrateLegacyTestSet(ctx, testSet, testRunID, effectiveKeepAlive) {
+				testSetStatus = r.recordInterruptedLegacyMigrationAbort(ctx, testSet, testRunID)
+			} else {
+				testSetStatus, err = r.RunTestSet(ctx, testSet, testRunID, effectiveKeepAlive)
+			}
 			r.tellSetEnd(testSet, testSetStatus, err)
 			// Each attempt runs once.
 			if err != nil {
