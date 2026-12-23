@@ -2895,16 +2895,15 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if fromWindows {
 			expectedTestMockMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, filtered, unfiltered)
 		} else if r.exactServing() && isMappingEnabled {
-			if !s12Background {
-				// Sets whose mappings.yaml lacks recordedWith: s12-routing
-				// (e.g. OSS keploy record without auto-replay background
-				// judging) assign mocks purely by wall-clock window. Route
-				// in-window mocks that are strictly read-only AND identical to
-				// an outside-window worker mock to optional worker scope so a
-				// periodic read-only ticker coinciding with a test window
-				// never causes phase-dependent failures on replay.
-				workerScope, _ = routeCoincidentReadOnlyWorkerMocks(r.logger, testSetID, expectedTestMockMappings, workerScope, filtered, unfiltered)
-			}
+			// Even when mappings.yaml exists (including OSS keploy record
+			// sets stamped recordedWith: s12-routing without auto-replay
+			// judging), wall-clock window derivation can place a periodic
+			// read-only background worker tick inside a test's window. Route
+			// an in-window mock to optional worker scope ONLY when it passes
+			// strict models.IsReadOnlyDataMock AND matches BOTH request and
+			// recorded answer of an outside-window worker mock, with a
+			// user-visible notice naming every routed mock.
+			workerScope, _ = routeCoincidentReadOnlyWorkerMocks(r.logger, testSetID, expectedTestMockMappings, workerScope, filtered, unfiltered)
 			absentFallback, conc = r.scopeAbsentTestCases(testSetID, testCases, expectedTestMockMappings, workerScope, mocksThatHaveMappings, passThroughMockNames, conc, skipped.windowed, filtered, unfiltered)
 			if r.sharing() && conc == nil {
 				conc = synthesizeOverlapConcurrency(testCases, expectedTestMockMappings, filtered, unfiltered)
