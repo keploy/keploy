@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -624,8 +625,13 @@ func TestRecordV2_OversizedHeaderForwardsLiveTrafficUnchanged(t *testing.T) {
 		largeRespSpillThreshold = 4 << 10
 		t.Cleanup(func() { largeRespSpillThreshold = origThresh })
 
+		opener, _ := newTestTempBodySpillOpener(t, 1<<20)
+		spillCtx := supervisor.WithBodySpillOpener(context.Background(), opener)
+
 		c := newRelayedConn(t)
-		c.start(t)
+		c.startRelay(t)
+		c.sess.Ctx = spillCtx
+		go func() { c.done <- (&HTTP{Logger: c.sess.Logger}).recordV2(spillCtx, c.sess) }()
 
 		wantReq := []byte("GET /big-spilled-resp HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\n\r\n")
 		wantResp := buildExactResponseHeader(capBytes+1, strings.Repeat("Z", 12<<10))
