@@ -119,8 +119,8 @@ func TestARecordingsEndTakesWhatMockRealFound(t *testing.T) {
 				if w.off == counts {
 					t.Fatalf("the watch is off %v for an agent that counts %v", w.off, counts)
 				}
-				if fail, incomplete := r.finishCapture(w, "test-set-0"); !fail || !incomplete {
-					t.Fatalf("judged on its own: fail %v, incomplete %v; want both", fail, incomplete)
+				if fail, incomplete := r.finishCapture(w, "test-set-0"); fail || !incomplete {
+					t.Fatalf("judged on its own: fail %v, incomplete %v; want not failed, incomplete", fail, incomplete)
 				}
 				got := judgeLater(t)
 				w = watchCaptureLosses(context.Background(), zap.NewNop(), agent())

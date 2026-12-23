@@ -24,18 +24,22 @@ func tlsFailed(n uint64, to string) models.CaptureLosses {
 
 const caWarn = "TLS handshake(s) with keploy's proxy failed while this recording ran (a client that does not trust keploy's CA rejects keploy's certificate); those calls are not recorded"
 
-// In proven mode (now the sole default), the legacy switch-off WARN is not
-// said: a failed handshake fails the recording directly (captureWatch).
+// Standalone record warns once on a failed TLS handshake without failing the
+// recording (matching v3.8.9 exit-0 behavior) and does not emit the legacy
+// switch-off CA warning.
 func TestWithTheSwitchOnTheCAWarnIsNotSaid(t *testing.T) {
 	core, logs := observer.New(zapcore.WarnLevel)
 	instr := &countingInstr{answers: []models.CaptureLosses{nil, tlsFailed(1, "to a:443")}}
 	w := watchCaptureLosses(context.Background(), zap.New(core), instr)
 	w.afterTestCase(context.Background(), "test-1")
 	w.afterTestCases(context.Background())
-	if !w.finish("test-set-0", false) {
-		t.Fatal("a failed handshake must fail the recording")
+	if w.finish("test-set-0", false) {
+		t.Fatal("standalone record must keep exit 0 when a capture loss occurs")
 	}
 	if n := logs.FilterMessageSnippet(caWarn).Len(); n != 0 {
 		t.Fatalf("the switch-off WARN was said %d times", n)
+	}
+	if logs.FilterLevelExact(zapcore.WarnLevel).Len() == 0 {
+		t.Fatal("standalone record must log one warning line on a capture loss")
 	}
 }

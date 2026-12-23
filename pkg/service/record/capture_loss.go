@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
@@ -30,10 +31,11 @@ type CaptureLossReader interface {
 // case being recorded when it happened and every later one -- but for a test
 // case's own kinds (models.PerTest), which are the test case's they happened
 // in -- so each test case is checked as it is saved: every one whose check
-// sees a loss is named at the end, and the recording fails. A test case whose
-// check could not be read is named as unverified, and fails the recording too.
-// Where a later pass judges each test case (JudgeLossesLater), it fails
-// nothing, and hands what it found to that pass.
+// sees a loss is named in a warning at the end while standalone record keeps
+// the saved recording and exits 0. A test case whose check could not be read
+// is named as unverified with a warning too.
+// Where a later pass judges each test case (JudgeLossesLater), it hands what
+// it found to that pass.
 type captureWatch struct {
 	logger *zap.Logger
 	reader CaptureLossReader
@@ -61,9 +63,10 @@ type captureWatch struct {
 	// whose excess over charged no test case is charged with (a test case
 	// the drain saves after the final read is checked, and charged, after
 	// it); finalErr is why that read failed.
-	charged  models.CaptureLosses
-	final    models.CaptureLosses
-	finalErr error
+	charged   models.CaptureLosses
+	final     models.CaptureLosses
+	finalErr  error
+	finalDone bool
 	// chargedNotJudged and finalNotJudged are charged's and final's
 	// counterparts for what leaves a test case without a verdict: an
 	// abandoned TLS handshake beyond the most the checks saw was after the
@@ -127,12 +130,34 @@ type agentInstanceWatcher interface {
 	WatchAgentInstance() models.AgentInstanceWatch
 }
 
+// captureLossRetryDelay is how long captureWatch waits before retrying a
+// short transient GetCaptureLosses error once. A var so tests keep it fast.
+var captureLossRetryDelay = 25 * time.Millisecond
+
+// readCaptureLossesWithRetry reads capture losses from reader, retrying once
+// after a short pause on a transient read error (never retrying
+// ErrCaptureLossesUnsupported or a cancelled/stopped context).
+func readCaptureLossesWithRetry(ctx context.Context, reader CaptureLossReader) (models.CaptureLosses, error) {
+	got, err := reader.GetCaptureLosses(ctx)
+	if err == nil || errors.Is(err, models.ErrCaptureLossesUnsupported) || ctx.Err() != nil {
+		return got, err
+	}
+	select {
+	case <-ctx.Done():
+		return nil, err
+	case <-utils.StopNow():
+		return nil, err
+	case <-time.After(captureLossRetryDelay):
+	}
+	return reader.GetCaptureLosses(ctx)
+}
+
 // watchCaptureLosses marks the count the recording's test cases are checked
 // against. Called once the agent is capturing and before the app starts.
 func watchCaptureLosses(ctx context.Context, logger *zap.Logger, instr Instrumentation) *captureWatch {
 	w := &captureWatch{logger: logger}
 	reader, ok := instr.(CaptureLossReader)
-	if !ok {
+	if !ok || ctx.Err() != nil {
 		w.off = true
 		return w
 	}
@@ -159,7 +184,7 @@ func watchCaptureLosses(ctx context.Context, logger *zap.Logger, instr Instrumen
 		case <-readCtx.Done():
 		}
 	}()
-	base, err := reader.GetCaptureLosses(readCtx)
+	base, err := readCaptureLossesWithRetry(readCtx, reader)
 	switch {
 	case errors.Is(err, models.ErrCaptureLossesUnsupported):
 		logger.Debug("the agent cannot say whether it captured every call; capture completeness is not checked", zap.Error(err))
@@ -194,12 +219,27 @@ func (w *captureWatch) afterTestCase(ctx context.Context, name string) {
 	// ends it, or the interrupt that gives the stop's waits up, or an agent
 	// that made no answer while keploy had stall.HangBudget of its own
 	// runnable time (the agent client's bound, AgentClient.GetCaptureLosses):
-	// the test case is then not verified, and the recording fails.
-	now, err := w.reader.GetCaptureLosses(context.WithoutCancel(ctx))
+	// the test case is then marked unverified and warned at the end.
+	readCtx, cancelRead := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelRead()
+	go func() {
+		select {
+		case <-utils.StopNow():
+			cancelRead()
+		case <-readCtx.Done():
+		}
+	}()
+	now, err := readCaptureLossesWithRetry(readCtx, w.reader)
 	now = now.Without(models.CaptureLossContainerUnread) // charged by its mock (mapped)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err != nil {
+		// If the final read already succeeded before drain-saved trailing test
+		// cases finished and the agent has since exited, that clean final read
+		// already covers this test case.
+		if w.finalDone && w.finalErr == nil {
+			return
+		}
 		w.unverified = append(w.unverified, name)
 		if w.readErr == nil {
 			w.readErr = err
@@ -312,7 +352,7 @@ func (w *captureWatch) afterTestCases(ctx context.Context) {
 	// answer ends it, or the second interrupt, which gives the stop's waits
 	// up, or an agent that made no answer while keploy had stall.HangBudget
 	// of its own runnable time (the agent client's bound); the read is then
-	// "not verified", and the recording fails.
+	// "not verified" and warned at the end.
 	readCtx, cancelRead := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelRead()
 	go func() {
@@ -322,7 +362,7 @@ func (w *captureWatch) afterTestCases(ctx context.Context) {
 		case <-readCtx.Done():
 		}
 	}()
-	now, err := w.reader.GetCaptureLosses(coreAgent.WithFinalCaptureLossRead(readCtx))
+	now, err := readCaptureLossesWithRetry(coreAgent.WithFinalCaptureLossRead(readCtx), w.reader)
 	now = now.Without(models.CaptureLossContainerUnread) // charged by its mock (mapped)
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -330,19 +370,19 @@ func (w *captureWatch) afterTestCases(ctx context.Context) {
 		w.finalErr = err
 		return
 	}
+	w.finalDone = true
 	w.final, w.finalNotJudged = now.Since(w.base).Split()
 	w.finalEvidence = now.Since(w.base).Evidence()
 }
 
-// finish says, at ERROR, which test cases were recorded while the agent could
-// not capture every call, or could not be checked, and reports whether the
-// recording is to fail for it: for that, or for realUncaptured (connections
-// to a mock.real destination keploy could neither capture nor relay). Where
-// a later pass judges each recorded test case (JudgeLossesLater), it fails
-// nothing: what it would fail on it says in one WARN, and hands to that pass
-// with the rest (RecordedLosses). What fails nothing either way (a call
-// keploy cannot capture, an abandoned handshake, a container not named,
-// data passed through, runs of keploy's programs the kernel skipped, a
+// finish warns which test cases were recorded while the agent could not
+// capture every call, or could not be checked, and reports whether the
+// recording is to exit non-zero (always false for standalone record, keeping
+// the saved recording and exit 0). Where a later pass judges each recorded
+// test case (JudgeLossesLater), it says what it found in one WARN and hands
+// it to that pass with the rest (RecordedLosses). What warns nothing either
+// way (a call keploy cannot capture, an abandoned handshake, a container not
+// named, data passed through, runs of keploy's programs the kernel skipped, a
 // process keploy could not classify) is said as it always is.
 func (w *captureWatch) finish(testSetID string, realUncaptured bool) bool {
 	fail, _ := w.finishWith(testSetID, realUncaptured, "")
@@ -351,23 +391,25 @@ func (w *captureWatch) finish(testSetID string, realUncaptured bool) bool {
 
 // finishRun is finish as a recording's end takes it, with realUnread, why
 // keploy could not read which mock.real connections it could neither
-// capture nor relay ("" when it could), which fails it as realUncaptured
-// does: whether the run fails, and whether the recording is incomplete,
-// which it is too when what would have failed it was handed to a later
-// pass.
+// capture nor relay ("" when it could): whether the run fails (always false
+// for standalone record), and whether the recording is incomplete (true when
+// any loss, restart, or read failure occurred, standalone or handed to a
+// later pass).
 func (w *captureWatch) finishRun(testSetID string, realUncaptured bool, realUnread string) (fail, incomplete bool) {
 	fail, handed := w.finishWith(testSetID, realUncaptured, realUnread)
 	return fail, fail || handed
 }
 
-// FinishWith is finish with realUnread (finishRun), and whether what it handed
-// a later pass holds what fails a recording judged on its own
-// (RecordedLosses.Failing).
-func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnread string) (fail, handed bool) {
+// finishWith reports whether the recording should exit non-zero (fail, always
+// false for standalone keploy record so recordings with capture losses, agent
+// restarts, or read failures still save and exit 0 with one clear warning line)
+// and whether the recording had any incomplete/unverified condition.
+func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnread string) (fail, incomplete bool) {
 	judge := lossJudge.Load()
 	if w == nil || w.off {
-		if judge == nil || !realUncaptured && realUnread == "" {
-			return realUncaptured || realUnread != "", false
+		lossy := realUncaptured || realUnread != ""
+		if judge == nil || !lossy {
+			return false, lossy
 		}
 		// Nothing was counted (an agent that cannot count): the mock.real
 		// connections are all there is to hand over.
@@ -376,7 +418,7 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 		return false, l.Failing()
 	}
 	w.mu.Lock()
-	failed := realUncaptured || realUnread != ""
+	lossy := realUncaptured || realUnread != ""
 	// Unlocked before a judge is handed what was found.
 	locked := true
 	defer func() {
@@ -385,8 +427,8 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 		}
 	}()
 	if len(w.tainted) > 0 && judge == nil {
-		failed = true
-		w.logger.Error("the recording is incomplete: keploy's agent could not capture every call while these test cases were recorded, so their calls may be missing from the mocks",
+		lossy = true
+		w.logger.Warn("the recording is incomplete: keploy's agent could not capture every call while these test cases were recorded, so their calls may be missing from the mocks (recording saved)",
 			zap.String("testSetID", testSetID),
 			zap.Strings("testCases", w.tainted),
 			zap.String("reason", w.lost.LogText()),
@@ -469,16 +511,16 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 		sayWhole(w.console, "test set "+testSetID+", a TLS handshake abandoned after the last test case", abandonedLate.NotJudgedLogText(), abandonedLate.NotJudgedText())
 	}
 	if afterLast := w.final.Since(w.charged); len(afterLast) > 0 && judge == nil {
-		failed = true
-		w.logger.Error("the recording is incomplete: keploy's agent could not capture every call after the last test case was recorded, and no test case holds what those calls carried",
+		lossy = true
+		w.logger.Warn("the recording is incomplete: keploy's agent could not capture every call after the last test case was recorded, and no test case holds what those calls carried (recording saved)",
 			zap.String("testSetID", testSetID),
 			zap.String("reason", afterLast.LogText()),
 			zap.String("next_step", "fix what the reason names, then re-record"))
 		sayWhole(w.console, "test set "+testSetID+", calls lost after the last test case", afterLast.LogText(), afterLast.Text())
 	}
 	if w.finalErr != nil && judge == nil {
-		failed = true
-		w.logger.Error("the recording is not verified: keploy could not read whether its agent captured every call after the last test case was recorded",
+		lossy = true
+		w.logger.Warn("the recording is not verified: keploy could not read whether its agent captured every call after the last test case was recorded (recording saved)",
 			zap.String("testSetID", testSetID),
 			zap.Error(w.finalErr),
 			zap.String("next_step", "check the agent's log for why its count could not be read, then re-record"))
@@ -490,8 +532,8 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 		if rep, replaced := w.agent.Replacement(); replaced && judge != nil {
 			restarted = "the agent (" + rep.First + ") was started again while it recorded, as " + rep.Next + ": what it counted it could not capture, and what it captured but had not handed over, went with it"
 		} else if replaced {
-			failed = true
-			w.logger.Error("the recording is not verified: keploy's agent was started again while it recorded, and what the agent before counted it could not capture, and what it captured but had not handed over, went with it",
+			lossy = true
+			w.logger.Warn("the recording is not verified: keploy's agent was started again while it recorded, and what the agent before counted it could not capture, and what it captured but had not handed over, went with it (recording saved)",
 				zap.String("testSetID", testSetID),
 				zap.String("agentProcess", rep.First),
 				zap.String("startedAgainAs", rep.Next),
@@ -501,19 +543,19 @@ func (w *captureWatch) finishWith(testSetID string, realUncaptured bool, realUnr
 		w.agent = nil
 	}
 	if len(w.unverified) > 0 && judge == nil {
-		failed = true
+		lossy = true
 		why := w.baseErr
 		if why == nil {
 			why = w.readErr
 		}
-		w.logger.Error("the recording is not verified: keploy could not read whether its agent captured every call while these test cases were recorded",
+		w.logger.Warn("the recording is not verified: keploy could not read whether its agent captured every call while these test cases were recorded (recording saved)",
 			zap.String("testSetID", testSetID),
 			zap.Strings("testCases", w.unverified),
 			zap.Error(why),
 			zap.String("next_step", "check the agent's log for why its count could not be read, then re-record"))
 	}
 	if judge == nil {
-		return failed, false
+		return false, lossy
 	}
 	l := w.recordedLocked(testSetID, realUncaptured, realUnread, restarted)
 	locked = false
