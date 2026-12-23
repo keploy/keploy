@@ -17,7 +17,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -48,8 +47,6 @@ func buildProxyTestReq(totalHdr int, body string) []byte {
 func TestHandleConnection_OversizedPartialHTTPHeader_Replay431AndRecovery(t *testing.T) {
 	const capBytes = 8192
 	t.Setenv("KEPLOY_HTTP_MAX_HEADER_BYTES", strconv.Itoa(capBytes))
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 
 	upstream, _, _ := echoUpstream(t)
 	dest := ipv4Dest(t, upstream)
@@ -289,8 +286,6 @@ func TestHandleConnection_OversizedPartialHTTPHeader_RecordPassthroughAndRecover
 // "\r\n\r" + "\n" split across ReadInitialBuf and the next read finds the
 // header terminator without stalling.
 func TestHandleConnection_PartialHTTPHeader_PrefixBoundarySplit(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 
 	upstream, _, _ := echoUpstream(t)
 	dest := ipv4Dest(t, upstream)

@@ -19,7 +19,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -224,10 +223,8 @@ func TestDecodeHTTP_OversizedHeaderReturns431AndReportsMismatch(t *testing.T) {
 	const capBytes = 8192
 	t.Setenv("KEPLOY_HTTP_MAX_HEADER_BYTES", strconv.Itoa(capBytes))
 
-	for _, proven := range []bool{false, true} {
+	for _, proven := range []bool{true} {
 		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			provenswitch.Pin(proven)
-			t.Cleanup(provenswitch.Unpin)
 
 			var mu sync.Mutex
 			var reported []error
@@ -385,8 +382,6 @@ func TestDecodeHTTP_OversizedHeaderReturns431AndReportsMismatch(t *testing.T) {
 	}
 
 	t.Run("no_reporter_returns_mismatch_report_error", func(t *testing.T) {
-		provenswitch.Pin(false)
-		t.Cleanup(provenswitch.Unpin)
 
 		h := &HTTP{Logger: zap.NewNop()}
 		db := &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true}
@@ -431,8 +426,6 @@ func TestDecodeHTTP_OversizedHeaderReturns431AndReportsMismatch(t *testing.T) {
 	})
 
 	t.Run("report_mismatch_invoked_before_431_written", func(t *testing.T) {
-		provenswitch.Pin(true)
-		t.Cleanup(provenswitch.Unpin)
 
 		reportEntered := make(chan struct{})
 		allowReport := make(chan struct{})

@@ -90,10 +90,8 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						h.Logger.Debug("failed to write 431 response to client", zap.Error(werr))
 					}
 					switch {
-					case reported && provenswitch.On():
-						errCh <- nil
 					case reported:
-						errCh <- models.MismatchReported{Err: missErr}
+						errCh <- nil
 					default:
 						errCh <- missErr
 					}
