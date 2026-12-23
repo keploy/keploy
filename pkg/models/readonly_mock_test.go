@@ -16,6 +16,7 @@ func pgQueryMock(sql string) *Mock {
 				Type: PostgresV3TypeQuery,
 				Query: &PostgresV3QuerySpec{
 					SQLNormalized: sql,
+					Response:      &PostgresV3Response{CommandComplete: "SELECT 1"},
 				},
 			},
 		},
@@ -288,5 +289,40 @@ func TestIsReadOnlyDataMock_SurvivesLeavePayloadOnDisk(t *testing.T) {
 		if sig, ok := ReadOnlyCallSignature(m); ok || sig != "" {
 			t.Fatalf("writeCases[%d] after LeavePayloadOnDisk must have empty signature; got %q", i, sig)
 		}
+	}
+}
+
+func TestReadOnlyCallSignature_DifferentAnswersNeverCollide(t *testing.T) {
+	// Probe (b): same request signature, different recorded answer MUST produce
+	// different ReadOnlyCallSignature values so an in-window test read with a
+	// different answer is NEVER moved to worker scope.
+	h1 := httpReadMock("GET", "", map[string]string{"Accept": "application/json"})
+	h1.Spec.HTTPResp.Body = `{"ver":1}`
+	h2 := httpReadMock("GET", "", map[string]string{"Accept": "application/json"})
+	h2.Spec.HTTPResp.Body = `{"ver":2}`
+	s1, ok1 := ReadOnlyCallSignature(h1)
+	s2, ok2 := ReadOnlyCallSignature(h2)
+	if !ok1 || !ok2 || s1 == s2 {
+		t.Fatalf("HTTP same request different body collided: ok=(%v,%v) s1=%q s2=%q", ok1, ok2, s1, s2)
+	}
+
+	p1 := pgQueryMock("SELECT val FROM cfg WHERE id = $1")
+	p1.Spec.PostgresV3.Query.Response = &PostgresV3Response{CommandComplete: "SELECT 1", Rows: []PostgresV3Cells{{{Value: "v1"}}}}
+	p2 := pgQueryMock("SELECT val FROM cfg WHERE id = $1")
+	p2.Spec.PostgresV3.Query.Response = &PostgresV3Response{CommandComplete: "SELECT 1", Rows: []PostgresV3Cells{{{Value: "v2"}}}}
+	ps1, pok1 := ReadOnlyCallSignature(p1)
+	ps2, pok2 := ReadOnlyCallSignature(p2)
+	if !pok1 || !pok2 || ps1 == ps2 {
+		t.Fatalf("Postgres same request different rows collided: ok=(%v,%v) s1=%q s2=%q", pok1, pok2, ps1, ps2)
+	}
+
+	r1 := redisCommandMock("GET", "cfg")
+	r1.Spec.GenericResponses = []Payload{{Message: []OutputBinary{{Type: "utf-8", Data: "$2\r\nv1\r\n"}}}}
+	r2 := redisCommandMock("GET", "cfg")
+	r2.Spec.GenericResponses = []Payload{{Message: []OutputBinary{{Type: "utf-8", Data: "$2\r\nv2\r\n"}}}}
+	rs1, rok1 := ReadOnlyCallSignature(r1)
+	rs2, rok2 := ReadOnlyCallSignature(r2)
+	if !rok1 || !rok2 || rs1 == rs2 {
+		t.Fatalf("Redis same request different answer collided: ok=(%v,%v) s1=%q s2=%q", rok1, rok2, rs1, rs2)
 	}
 }

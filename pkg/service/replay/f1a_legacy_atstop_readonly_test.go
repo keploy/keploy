@@ -6,6 +6,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestF1a_LegacyAtStopReadOnlyWorkerRelaxedWritesStillFailClosed(t *testing.T) {
@@ -161,6 +162,12 @@ func TestF1a_LegacyWindowOwnershipRoutesCoincidentReadOnlyWorkerTicksOnly(t *tes
 				mkHTTP("mock-out-read-tick", "GET", "http://127.0.0.1:19101/worker/tick", "", base.Add(400*time.Millisecond)),
 				mkHTTP("mock-out-write", "POST", "http://127.0.0.1:19101/worker/flush", `{"n":1}`, base.Add(500*time.Millisecond)),
 				mkHTTP("mock-in-read-tick", "GET", "http://127.0.0.1:19101/worker/tick", "", base.Add(1020*time.Millisecond)),
+				// Probe (b): same request signature as outReadTick, DIFFERENT recorded answer -> MUST stay owned by test-1!
+				func() *models.Mock {
+					m := mkHTTP("mock-in-diff-answer", "GET", "http://127.0.0.1:19101/worker/tick", "", base.Add(1030*time.Millisecond))
+					m.Spec.HTTPResp.Body = `{"ok":false,"from":"test-specific-answer"}`
+					return m
+				}(),
 				mkHTTP("mock-in-own-read", "GET", "http://127.0.0.1:19101/orders/1", "", base.Add(1040*time.Millisecond)),
 				mkHTTP("mock-in-write", "POST", "http://127.0.0.1:19101/worker/flush", `{"n":1}`, base.Add(1060*time.Millisecond)),
 				mkHTTP("mock-in-get-body", "GET", "http://127.0.0.1:19101/worker/tick", `{"mutate":true}`, base.Add(1070*time.Millisecond)),
@@ -171,7 +178,8 @@ func TestF1a_LegacyWindowOwnershipRoutesCoincidentReadOnlyWorkerTicksOnly(t *tes
 				}
 			}
 
-			r := &Replayer{logger: zap.NewNop()}
+			core, logs := observer.New(zap.InfoLevel)
+			r := &Replayer{logger: zap.New(core)}
 			owned, worker, _ := r.windowOwnershipOf("test-set-0", []*models.TestCase{tc1}, "no mappings.yaml", nil, mocks)
 
 			gotOwned := map[string]bool{}
@@ -181,7 +189,7 @@ func TestF1a_LegacyWindowOwnershipRoutesCoincidentReadOnlyWorkerTicksOnly(t *tes
 			if gotOwned["mock-in-read-tick"] {
 				t.Fatalf("coincident read-only worker tick must be routed out of test-1 owned list; got %+v", owned["test-1"])
 			}
-			for _, wantOwn := range []string{"mock-in-own-read", "mock-in-write", "mock-in-get-body"} {
+			for _, wantOwn := range []string{"mock-in-diff-answer", "mock-in-own-read", "mock-in-write", "mock-in-get-body"} {
 				if !gotOwned[wantOwn] {
 					t.Fatalf("%s must remain strictly owned by test-1; got %+v", wantOwn, owned["test-1"])
 				}
@@ -195,6 +203,11 @@ func TestF1a_LegacyWindowOwnershipRoutesCoincidentReadOnlyWorkerTicksOnly(t *tes
 			}
 			if !foundOpt {
 				t.Fatalf("mock-in-read-tick must appear in worker scope with Optional=true; worker=%+v", worker)
+			}
+			// Probe (a): user-visible notice names the routed call and test case.
+			notices := logs.FilterMessageSnippet("routed in-window read-only calls").All()
+			if len(notices) != 1 {
+				t.Fatalf("expected 1 user-visible routing notice, got %d (%+v)", len(notices), notices)
 			}
 		})
 	}

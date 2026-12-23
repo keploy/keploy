@@ -726,7 +726,7 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 	for _, tc := range derived.Tests {
 		out[tc.ID] = tc.Mocks
 	}
-	derived.Worker = routeCoincidentReadOnlyWorkerMocks(out, derived.Worker, stored...)
+	derived.Worker, _ = routeCoincidentReadOnlyWorkerMocks(r.logger, testSetID, out, derived.Worker, stored...)
 	mapped := 0
 	for _, entries := range out {
 		mapped += len(entries)
@@ -779,12 +779,15 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 // keeping the recording available to serve the worker via exact matching.
 //
 // Fail-closed: only mocks passing models.IsReadOnlyDataMock (strict allowlist)
-// whose canonical ReadOnlyCallSignature matches a mock already recorded in the
-// outside-window worker scope are moved. Writes, non-read-only calls, and
-// test-only reads are never moved.
-func routeCoincidentReadOnlyWorkerMocks(mappings map[string][]models.MockEntry, worker []models.MockEntry, stored ...[]*models.Mock) []models.MockEntry {
+// whose canonical ReadOnlyCallSignature (request AND recorded response) matches
+// a mock already recorded in the outside-window worker scope are moved. Writes,
+// non-read-only calls, test-only reads, and in-window reads whose recorded
+// answer differs from the outside-window background call are NEVER moved.
+// Returns the updated worker slice and the list of routed "testID:mockName"
+// entries, logging a clear user-visible notice whenever any mock is routed.
+func routeCoincidentReadOnlyWorkerMocks(logger *zap.Logger, testSetID string, mappings map[string][]models.MockEntry, worker []models.MockEntry, stored ...[]*models.Mock) ([]models.MockEntry, []string) {
 	if len(worker) == 0 || len(mappings) == 0 {
-		return worker
+		return worker, nil
 	}
 	byName := make(map[string]*models.Mock)
 	for _, list := range stored {
@@ -801,10 +804,17 @@ func routeCoincidentReadOnlyWorkerMocks(mappings map[string][]models.MockEntry, 
 		}
 	}
 	if len(outsideReadOnlySigs) == 0 {
-		return worker
+		return worker, nil
 	}
 	outWorker := worker
-	for tcID, entries := range mappings {
+	var routed []string
+	tcIDs := make([]string, 0, len(mappings))
+	for tcID := range mappings {
+		tcIDs = append(tcIDs, tcID)
+	}
+	sort.Strings(tcIDs)
+	for _, tcID := range tcIDs {
+		entries := mappings[tcID]
 		var kept []models.MockEntry
 		moved := false
 		for _, e := range entries {
@@ -812,6 +822,7 @@ func routeCoincidentReadOnlyWorkerMocks(mappings map[string][]models.MockEntry, 
 				opt := e
 				opt.Optional = true
 				outWorker = append(outWorker, opt)
+				routed = append(routed, tcID+":"+e.Name)
 				moved = true
 				continue
 			}
@@ -824,7 +835,14 @@ func routeCoincidentReadOnlyWorkerMocks(mappings map[string][]models.MockEntry, 
 			mappings[tcID] = kept
 		}
 	}
-	return outWorker
+	if len(routed) > 0 && logger != nil {
+		logger.Info("routed in-window read-only calls identical (request and answer) to outside-window background worker calls to optional worker scope (equal to previous default, now visible)",
+			zap.String("testSetID", testSetID),
+			zap.Int("count", len(routed)),
+			zap.Strings("routed", routed),
+			zap.String("next_step", "record with keploy enterprise s12-routing to separate background worker calls at record time"))
+	}
+	return outWorker, routed
 }
 
 // newExactPlan is the plan for a set whose test cases own mappings, whose

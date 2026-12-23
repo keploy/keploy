@@ -2903,7 +2903,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				// an outside-window worker mock to optional worker scope so a
 				// periodic read-only ticker coinciding with a test window
 				// never causes phase-dependent failures on replay.
-				workerScope = routeCoincidentReadOnlyWorkerMocks(expectedTestMockMappings, workerScope, filtered, unfiltered)
+				workerScope, _ = routeCoincidentReadOnlyWorkerMocks(r.logger, testSetID, expectedTestMockMappings, workerScope, filtered, unfiltered)
 			}
 			absentFallback, conc = r.scopeAbsentTestCases(testSetID, testCases, expectedTestMockMappings, workerScope, mocksThatHaveMappings, passThroughMockNames, conc, skipped.windowed, filtered, unfiltered)
 			if r.sharing() && conc == nil {
