@@ -4386,6 +4386,10 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		// Read more data from the TCP connection to get the complete HTTP headers.
 		headerBuf, err := util.ReadHTTPHeadersUntilEnd(parserCtx, p.logger, srcConn)
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				logger.Debug("client closed connection before completing HTTP headers", zap.Error(err))
+				return io.EOF
+			}
 			// Log the error if we fail to read the complete HTTP headers.
 			utils.LogError(logger, err, "failed to read the complete HTTP headers from client")
 			return err
